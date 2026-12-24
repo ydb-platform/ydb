@@ -143,7 +143,7 @@ struct TChunkWriterConfig
 {
     i64 BlockSize;
 
-    i64 MaxSegmentValueCount;
+    int MaxSegmentValueCount;
 
     i64 MaxBufferSize;
 

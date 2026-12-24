@@ -327,7 +327,7 @@ private:
     std::optional<TPathId> WatchingSubDomainPathId;
 
     friend struct TTxWriteSubDomainPathId;
-    bool SubDomainOutOfSpace = false;
+    NKikimrPQ::TEvSubDomainStatus SubDomainStatus;
 
     TPartitionGraph PartitionGraph;
     std::vector<ui32> ActivePartitions;

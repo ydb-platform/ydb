@@ -1,6 +1,7 @@
 YQL_LIBRARY()
 
 SRCS(
+    kqp_generic_plan.cpp
     kqp_opt.cpp
     kqp_opt_build_phy_query.cpp
     kqp_opt_build_txs.cpp

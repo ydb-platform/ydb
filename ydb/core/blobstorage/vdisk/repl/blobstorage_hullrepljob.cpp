@@ -69,7 +69,7 @@ namespace NKikimr {
             RecoveryMachine = std::make_unique<TRecoveryMachine>(ReplCtx, ReplInfo);
 
             // request for snapshot
-            Send(ReplCtx->SkeletonId, new TEvTakeHullSnapshot(true));
+            Send(ReplCtx->SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(true));
 
             // switch state func
             Become(&TThis::StateFunc);
@@ -92,7 +92,7 @@ namespace NKikimr {
                 // iterate over queue items and match them with iterator
                 for (; !BlobsToReplicatePtr->IsEmpty() && AddingTasks; BlobsToReplicatePtr->PopFront()) {
                     if (++counter % 1024 == 0 && GetCycleCountFast() >= plannedEndTime) {
-                        Send(ReplCtx->SkeletonId, new TEvTakeHullSnapshot(true));
+                        Send(ReplCtx->SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(true));
                         return;
                     } else {
                         const TLogoBlobID& key = BlobsToReplicatePtr->Front();
@@ -117,7 +117,7 @@ namespace NKikimr {
                     if (++counter % 1024 == 0 && GetCycleCountFast() >= plannedEndTime) {
                         // we have event processing timer expired, restart processing later with new snapshot starting
                         // with current key
-                        Send(ReplCtx->SkeletonId, new TEvTakeHullSnapshot(true));
+                        Send(ReplCtx->SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(true));
                         return true;
                     }
                     return false;
@@ -178,7 +178,7 @@ namespace NKikimr {
             }
 
             // the planning stage has finished, issue reply to the job actor
-            Send(Recipient, new TEvReplPlanFinished(std::move(RecoveryMachine), KeyToResumeNextTime.value_or(TLogoBlobID()),
+            Send(Recipient, NActors::NewEvent<TEvReplPlanFinished>(std::move(RecoveryMachine), KeyToResumeNextTime.value_or(TLogoBlobID()),
                 eof, std::move(DroppedBlobs), std::move(MilestoneQueue)));
 
             // finish processing for this actor
@@ -363,7 +363,7 @@ namespace NKikimr {
                 YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "sending phantoms"),
                     {"marker", "BSVR06"},
                     {"numPhantoms", Phantoms.size()});
-                Send(ReplCtx->SkeletonId, new TEvDetectedPhantomBlob(std::exchange(Phantoms, {})));
+                Send(ReplCtx->SkeletonId, NActors::NewEvent<TEvDetectedPhantomBlob>(std::exchange(Phantoms, {})));
             }
         }
 
@@ -377,7 +377,7 @@ namespace NKikimr {
             TimeAccount.SetState(ETimeState::COUNT);
             TimeAccount.UpdateInfo(*ReplInfo);
 
-            Send(ParentId, new TEvReplFinished(ReplInfo));
+            Send(ParentId, NActors::NewEvent<TEvReplFinished>(ReplInfo));
             PassAway();
         }
 
@@ -431,7 +431,7 @@ namespace NKikimr {
             }
 
             // we will receive TEvReplResume from the Recipient a bit later
-            Send(ParentId, new TEvReplStarted);
+            Send(ParentId, NActors::NewEvent<TEvReplStarted>());
             TimeAccount.SetState(ETimeState::TOKEN_WAIT);
             Become(&TThis::StateToken);
         }
@@ -552,7 +552,7 @@ namespace NKikimr {
                             batch.Queries[index++].Set(TLogoBlobID(task.Id, j + 1));
                         }
                     }
-                    if (!Send(MakeBlobStorageReplBrokerID(), new TEvQueryReplMemToken(batch.Bytes), 0, cookie)) {
+                    if (!Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvQueryReplMemToken>(batch.Bytes), 0, cookie)) {
                         SendPeerRead(cookie, batch);
                     }
                 } else {
@@ -565,7 +565,7 @@ namespace NKikimr {
 
         void SendPeerRead(ui64 cookie, TPeerRead& batch) {
             const TInstant deadline = ReplCtx->VDiskCfg->ReplRequestTimeout.ToDeadLine(TAppData::TimeProvider->Now());
-            auto get = std::make_unique<TEvBlobStorage::TEvGet>(batch.Queries, batch.NumQueries, deadline,
+            auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(batch.Queries, batch.NumQueries, deadline,
                 NKikimrBlobStorage::AsyncRead);
             get->ReplicationTarget = GInfo->GetOrderNumber(ReplCtx->VCtx->ShortSelfVDisk);
             get->ReplicationQueues = ReplicationQueues;
@@ -584,15 +584,15 @@ namespace NKikimr {
             auto& batch = PeerReads.at(ev->Cookie);
             batch.Result.reset(ev->Release().Release());
             if (batch.Token) {
-                Send(MakeBlobStorageReplBrokerID(), new TEvUpdateReplMemToken(*batch.Token, batch.Result->PayloadSizeBytes()));
+                Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvUpdateReplMemToken>(*batch.Token, batch.Result->PayloadSizeBytes()));
             }
             if (const auto& stat = batch.Result->ReplicationStat) {
                 PeerStat += *stat;
             }
             // Peer queues charge the incoming VGet bytes, including late replies to accelerated requests.
             // Wait for that traffic here, outside the GET deadline.
-            TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplNodeRequestQuoter, std::make_unique<IEventHandle>(
-                SelfId(), SelfId(), new TEvents::TEvWakeup(ev->Cookie)), 0, 0,
+            TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplNodeRequestQuoter, IEventHandle::CreateUnique(
+                SelfId(), SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(ev->Cookie)), 0, 0,
                 ReplCtx->MonGroup.ReplNodeRequestThrottledMicrosecondsPtr());
         }
 
@@ -600,7 +600,7 @@ namespace NKikimr {
             auto& batch = PeerReads.at(ev->Get()->Tag);
             // The writer can be blocked on disk space. Only bounded prefetch remains after admission.
             if (batch.Token) {
-                Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplMemToken(*batch.Token));
+                Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvReleaseReplMemToken>(*batch.Token));
             }
             batch.Ready = true;
             Merge();
@@ -681,7 +681,7 @@ namespace NKikimr {
                             const ui64 bytes = write->PartsPtr ? write->PartsPtr->ByteSize() : 0;
                             ReplInfo->SstBytesWritten += bytes;
                             // and check if we have to postpone it
-                            TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, std::make_unique<IEventHandle>(
+                            TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, IEventHandle::CreateUnique(
                                 ReplCtx->PDiskCtx->PDiskId, SelfId(), msg.release()), bytes, 0, ReplCtx->MonGroup.ReplPDiskWriteThrottledMicrosecondsPtr()
                             );
                         } else {
@@ -816,7 +816,7 @@ namespace NKikimr {
                     PhantomChecksPending.pop_front();
                 }
 
-                auto ev = std::make_unique<TEvBlobStorage::TEvGet>(queries, numItems, TInstant::Max(),
+                auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(queries, numItems, TInstant::Max(),
                     NKikimrBlobStorage::EGetHandleClass::AsyncRead);
                 ev->PhantomCheck = true;
                 ev->ForceGroupGeneration = GInfo->GroupGeneration;
@@ -894,7 +894,7 @@ namespace NKikimr {
             if (!looksLikePhantom && !std::exchange(ReplInfo->UnrecoveredNonphantomBlobs, true)) {
                 // Revoke the previous pass's phantom-only verdict as soon as contrary evidence is known,
                 // even if other work prevents this quantum from finishing.
-                TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvReplDone, 0, ParentId,
+                TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvReplDone, 0, ParentId,
                     SelfId(), nullptr, static_cast<ui64>(EReplDone::NonPhantomsRemain)));
             }
         }
@@ -934,8 +934,8 @@ namespace NKikimr {
                     ReplCtx->MonGroup.ReplHugeBlobBytesRecovered() += front.Data.GetSize();
 
                     const ui64 bytes = front.Data.GetSize();
-                    TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, std::make_unique<IEventHandle>(
-                        ReplCtx->SkeletonId, SelfId(), new TEvRecoveredHugeBlob(front.Id, std::move(front.Data))),
+                    TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, IEventHandle::CreateUnique(
+                        ReplCtx->SkeletonId, SelfId(), NActors::NewEvent<TEvRecoveredHugeBlob>(front.Id, std::move(front.Data))),
                         bytes, 0, ReplCtx->MonGroup.ReplPDiskWriteThrottledMicrosecondsPtr());
 
                     RecoveryQueue.pop();
@@ -1034,10 +1034,8 @@ namespace NKikimr {
         void ScheduleSpaceCheck() {
             ui8 owner = ReplCtx->PDiskCtx->Dsk->Owner;
             ui64 ownerRound = ReplCtx->PDiskCtx->Dsk->OwnerRound;
-            std::unique_ptr<IEventHandle> ev = std::make_unique<IEventHandle>(
-                    ReplCtx->PDiskCtx->PDiskId, SelfId(), new NPDisk::TEvCheckSpace(owner, ownerRound));
-
-            TActivationContext::Schedule(OOSRecoveryRetryDelay, ev.release());
+            TActivationContext::Schedule(OOSRecoveryRetryDelay, IEventHandle::Create(
+                    ReplCtx->PDiskCtx->PDiskId, SelfId(), NActors::NewEvent<NPDisk::TEvCheckSpace>(owner, ownerRound)));
         }
 
         template <class TYardEventPtr>
@@ -1067,7 +1065,7 @@ namespace NKikimr {
         void PassAway() override {
             if (PeerReadOwner) {
                 PeerReadOwner.reset();
-                Send(MakeBlobStorageReplBrokerID(), new TEvPruneQueue);
+                Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvPruneQueue>());
             }
             ActiveActors.KillAndClear(ActorContext());
             TActorBootstrapped::PassAway();

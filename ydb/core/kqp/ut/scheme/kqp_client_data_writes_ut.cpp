@@ -1,3 +1,4 @@
+#include <ydb/core/blobstorage/base/blobstorage_database_space_events.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
@@ -7,7 +8,11 @@
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/protos/index_builder.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/tablet_helpers/runtime.h>
+#include <ydb/core/tx/data_events/common/error_codes.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/scheme_board/events.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 #include <ydb/public/api/protos/ydb_scripting.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_scripting.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/export/export.h>
@@ -289,6 +294,114 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         auto batch = arrow::RecordBatch::Make(schema, 1, NArrow::Finish(std::move(builders)));
         CheckWrite(client.BulkUpsert("/Root/Test", NYdb::NTable::EDataFormat::ApacheArrow,
             NArrow::SerializeBatchNoCompression(batch), NArrow::SerializeSchema(*schema)).GetValueSync(), enableClientModifications);
+    }
+
+    Y_UNIT_TEST_TWIN(BulkUpsertColumnTableSpaceErrors, separate) {
+        auto settings = Settings(true).SetUseRealThreads(false).SetAuthToken("root@builtin");
+        settings.AppConfig.MutableGRpcConfig()->SetGRpcProxyCount(1);
+        TKikimrRunner kikimr(settings);
+        auto& server = kikimr.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        auto client = kikimr.GetTableClient(NYdb::NTable::TClientSettings()
+            .RetrySettings(NYdb::NRetry::TRetryOperationSettings().MaxRetries(0)));
+        auto session = kikimr.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        kikimr.RunCall([&] { CreateTable(session, true); });
+
+        const auto proxy = runtime.GetLocalServiceId(NGRpcService::CreateGRpcRequestProxyId());
+        bool exhausted = false;
+        auto observer = runtime.AddObserver<TSchemeBoardEvents::TEvNotifyUpdate>([&](const auto& ev) {
+            if (ev->Recipient == proxy && ev->Get()->Path == "/Root") {
+                const auto& state = ev->Get()->DescribeSchemeResult.GetPathDescription().GetDomainDescription().GetDomainState();
+                exhausted = state.GetStorageSpaceExhausted() && state.GetSeparateStorageSpaceErrors() == separate;
+            }
+        });
+        const auto schemeShard = Tests::ChangeStateStorage(Tests::SchemeRoot, server.GetSettings().Domain);
+        ForwardToTablet(runtime, schemeShard, runtime.AllocateEdgeActor(),
+            new TEvBlobStorage::TEvControllerDatabaseSpaceState(TPathId(schemeShard, 1), true, separate));
+        runtime.WaitFor("storage exhaustion at the gRPC proxy", [&] { return exhausted; });
+
+        const auto check = [](const NYdb::TStatus& result) {
+            const auto& issues = result.GetIssues();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::UNAVAILABLE, issues.ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(issues.Size(), 1, issues.ToString());
+            const auto& issue = *issues.begin();
+            if constexpr (separate) {
+                UNIT_ASSERT_VALUES_EQUAL(issue.GetCode(), static_cast<ui32>(NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED));
+                UNIT_ASSERT_VALUES_EQUAL(issue.GetMessage(), "Database storage space exhausted");
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(issue.GetCode(), static_cast<ui32>(NYql::TIssuesIds::DEFAULT_ERROR));
+                UNIT_ASSERT_STRING_CONTAINS(issue.GetMessage(), "database is out of disk space");
+            }
+        };
+        auto rows = NYdb::TValueBuilder().BeginList().AddListItem().BeginStruct()
+            .AddMember("Key").Uint64(1).AddMember("Value").Utf8("one")
+            .EndStruct().EndList().Build();
+        check(runtime.WaitFuture(client.BulkUpsert("/Root/Test", std::move(rows))));
+        Ydb::Formats::CsvSettings csv;
+        csv.set_header(true);
+        check(runtime.WaitFuture(client.BulkUpsert("/Root/Test", NYdb::NTable::EDataFormat::CSV,
+            "Key,Value\n2,two\n", {}, NYdb::NTable::TBulkUpsertSettings().FormatSettings(csv.SerializeAsString()))));
+    }
+
+    Y_UNIT_TEST(UploadRowsSpaceErrors) {
+        TKikimrRunner kikimr(Settings(true).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetTableClient(NYdb::NTable::TClientSettings()
+            .RetrySettings(NYdb::NRetry::TRetryOperationSettings().MaxRetries(0)));
+        auto session = kikimr.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        kikimr.RunCall([&] { CreateTable(session); });
+        NYdb::NImport::TImportClient import(kikimr.GetDriver());
+
+        // Simulate replies from tablets with and without structured space issues.
+        const auto check = [&](bool quota, bool storage, bool structured) {
+            auto observer = runtime.AddObserver<TEvDataShard::TEvUploadRowsResponse>([&](const auto& ev) {
+                auto& record = ev->Get()->Record;
+                record.SetStatus(quota ? NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED
+                                       : NKikimrTxDataShard::TError::DATABASE_STORAGE_SPACE_EXHAUSTED);
+                if (structured) {
+                    NYql::IssuesToMessage(NEvWrite::NErrorCodes::DatabaseSpaceIssues(quota, storage), record.MutableIssues());
+                } else {
+                    record.SetErrorDescription("Cannot perform writes: database is out of disk space");
+                }
+            });
+            const auto checkResult = [&](const NYdb::TStatus& result) {
+                const auto& issues = result.GetIssues();
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::UNAVAILABLE, issues.ToString());
+                UNIT_ASSERT_VALUES_EQUAL_C(issues.Size(), quota && storage ? 2 : 1, issues.ToString());
+                auto issue = issues.begin();
+                if (quota && !structured) {
+                    UNIT_ASSERT_VALUES_EQUAL(issue->GetCode(), static_cast<ui32>(NYql::TIssuesIds::DEFAULT_ERROR));
+                    UNIT_ASSERT_STRING_CONTAINS(issue->GetMessage(), "database is out of disk space");
+                    return;
+                }
+                if (quota) {
+                    UNIT_ASSERT_VALUES_EQUAL(issue->GetCode(), static_cast<ui32>(NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED));
+                    UNIT_ASSERT_VALUES_EQUAL(issue->GetMessage(), "Database disk space quota exceeded");
+                    ++issue;
+                }
+                if (storage) {
+                    UNIT_ASSERT_VALUES_EQUAL(issue->GetCode(), static_cast<ui32>(NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED));
+                    UNIT_ASSERT_VALUES_EQUAL(issue->GetMessage(), "Database storage space exhausted");
+                }
+            };
+            auto rows = NYdb::TValueBuilder().BeginList().AddListItem().BeginStruct()
+                .AddMember("Key").Uint64(1).AddMember("Value").Utf8("one")
+                .EndStruct().EndList().Build();
+            checkResult(runtime.WaitFuture(client.BulkUpsert("/Root/Test", std::move(rows))));
+            const auto imported = runtime.WaitFuture(import.ImportData("/Root/Test", TString("1,\"one\"\n"),
+                NYdb::NImport::TImportYdbDumpDataSettings().AppendColumns("Key").AppendColumns("Value")));
+            if (quota && !structured) {
+                UNIT_ASSERT_VALUES_EQUAL(imported.GetStatus(), NYdb::EStatus::INTERNAL_ERROR);
+                UNIT_ASSERT_STRING_CONTAINS(imported.GetIssues().ToString(), "database is out of disk space");
+            } else {
+                checkResult(imported);
+            }
+        };
+        for (bool structured : {false, true}) {
+            check(true, false, structured);
+            check(false, true, structured);
+        }
+        check(true, true, true);
     }
 
     Y_UNIT_TEST_TWIN(LocalBulkUpsert, enableClientModifications) {

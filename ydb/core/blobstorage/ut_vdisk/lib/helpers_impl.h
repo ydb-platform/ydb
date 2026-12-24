@@ -25,7 +25,7 @@ namespace NKikimr {
 
         void Handle(TEvBlobStorage::TEvVGetResult::TPtr &ev, const TActorContext &ctx) {
             CheckResponseFunc(ev, ctx);
-            ctx.Send(NotifyID, new TEvents::TEvCompleted());
+            ctx.Send(NotifyID, NActors::NewEvent<TEvents::TEvCompleted>());
             TThis::Die(ctx);
         }
 

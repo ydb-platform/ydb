@@ -128,7 +128,7 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::SendPDiskWrite(std::unique_ptr<TDirectIoOpBase> op) {
         const ui64 cookie = NextCookie++;
-        Send(BaseInfo.PDiskActorID, new NPDisk::TEvChunkWriteRaw(
+        Send(BaseInfo.PDiskActorID, NActors::NewEvent<NPDisk::TEvChunkWriteRaw>(
             PDiskParams->Owner,
             PDiskParams->OwnerRound,
             op->GetChunkIdx(),
@@ -142,7 +142,7 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::SendPDiskRead(std::unique_ptr<TDirectIoOpBase> op) {
         const ui64 cookie = NextCookie++;
-        Send(BaseInfo.PDiskActorID, new NPDisk::TEvChunkReadRaw(
+        Send(BaseInfo.PDiskActorID, NActors::NewEvent<NPDisk::TEvChunkReadRaw>(
             PDiskParams->Owner,
             PDiskParams->OwnerRound,
             op->GetChunkIdx(),
@@ -589,13 +589,13 @@ namespace NKikimr::NDDisk {
             error ? std::optional<TString>(std::move(error)) : std::nullopt);
         Counters.Interface.Write.Reply(ok, write.Selector.Size,
             HPMilliSecondsFloat(HPNow() - write.StartTs));
-        auto h = std::make_unique<IEventHandle>(write.Reply.OriginalRequester, SelfId(), reply.release(),
+        auto h = IEventHandle::CreateUnique(write.Reply.OriginalRequester, SelfId(), reply.release(),
             0, write.Reply.Cookie, nullptr, write.Span.GetTraceId());
         if (write.Reply.InterconnectSession) {
             h->Rewrite(TEvInterconnect::EvForward, write.Reply.InterconnectSession);
         }
         write.Span.End();
-        TActivationContext::Send(h.release());
+        TActivationContext::Send(std::move(h));
     }
 
 	void TDDiskActor::Handle(NPDisk::TEvChunkWriteRawResult::TPtr ev) {
@@ -977,13 +977,13 @@ namespace NKikimr::NDDisk {
             error ? std::optional<TString>(std::move(error)) : std::nullopt,
             ok ? std::move(data) : TRope{}, ok ? TConstArrayRef<ui64>(result.Checksums) : TConstArrayRef<ui64>{});
         Counters.Interface.Read.Reply(ok, result.TotalSize, HPMilliSecondsFloat(HPNow() - read.StartTs));
-        auto handle = std::make_unique<IEventHandle>(read.Reply.OriginalRequester, SelfId(), reply.release(),
+        auto handle = IEventHandle::CreateUnique(read.Reply.OriginalRequester, SelfId(), reply.release(),
             0, read.Reply.Cookie, nullptr, read.Span.GetTraceId());
         if (read.Reply.InterconnectSession) {
             handle->Rewrite(TEvInterconnect::EvForward, read.Reply.InterconnectSession);
         }
         read.Span.End();
-        TActivationContext::Send(handle.release());
+        TActivationContext::Send(std::move(handle));
     }
 
 	void TDDiskActor::Handle(NPDisk::TEvChunkReadRawResult::TPtr ev) {
@@ -1068,7 +1068,7 @@ namespace NKikimr::NDDisk {
             // and would violate the I/O-thread producer side of the op pool.
             op.reset(rawOp);
             FailDirectIoOp(std::move(op), "io_uring router stopped before submission");
-            Send(SelfId(), new TEvPrivate::TEvBeginStopping);
+            Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvBeginStopping>());
         }
 #else
         Y_UNUSED(op);
@@ -1146,7 +1146,7 @@ namespace NKikimr::NDDisk {
         const auto delay = TDuration::MilliSeconds(Min<ui32>(1u << (op->RetryCount - 1), 100));
         const ui64 id = ++NextRetryId;
         DelayedRetries.emplace(id, TPendingIoOp(std::move(op)));
-        Schedule(delay, new TEvPrivate::TEvRetryIODelayed(id));
+        Schedule(delay, NActors::NewEvent<TEvPrivate::TEvRetryIODelayed>(id));
     }
 
     void TDDiskActor::HandleRetryIODelayed(TEvPrivate::TEvRetryIODelayed::TPtr ev) {
@@ -1167,6 +1167,10 @@ namespace NKikimr::NDDisk {
         switch (ev->Get()->Tag) {
             case EWakeupTag::WakeupCollectMemoryMetrics: {
                 CollectMemoryMetrics();
+                break;
+            }
+            case EWakeupTag::WakeupCollectMonRates: {
+                CollectMonRates();
                 break;
             }
             case EWakeupTag::WakeupUpdateFreeSpaceInfo: {

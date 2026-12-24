@@ -47,7 +47,7 @@ struct TCheckIntegrityEnvBase {
         const auto edge = Env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
 
         Env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, Info->GroupID, new TEvBlobStorage::TEvCheckIntegrity
+            SendToBSProxy(edge, Info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvCheckIntegrity>
                 (Id, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead));
         });
 
@@ -75,7 +75,7 @@ struct TCheckIntegrityEnvBase {
             VDiskIDFromVDiskID(vDiskId, record.MutableVDiskID());
 
             Env.Runtime->Send(
-                new IEventHandle(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie),
+                IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie),
                 ev->Sender.NodeId());
             return false;
         }

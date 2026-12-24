@@ -2,7 +2,9 @@
 #include <yt/yql/providers/yt/lib/yt_rpc_helpers/yt_rpc_writer.h>
 
 #include <library/cpp/testing/common/scope.h>
+
 #include <library/cpp/testing/unittest/registar.h>
+
 #include <library/cpp/yson/node/node_io.h>
 
 #include <util/generic/yexception.h>
@@ -12,14 +14,41 @@ namespace NYql::NDqs {
     Y_UNIT_TEST_SUITE(TDqWriterQueryOptions) {
         Y_UNIT_TEST(RoundTripBothTransports) {
             for (bool useRpcWriter : {false, true}) {
-                const auto serialized = SerializeDqWriterOptions(useRpcWriter);
-                const auto document = NYT::NodeFromYsonString(serialized);
+                const auto document = MakeDqWriterOptions(useRpcWriter);
                 UNIT_ASSERT(document.IsMap());
                 UNIT_ASSERT_VALUES_EQUAL(document.AsMap().size(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(document["use_rpc_writer"].AsBool(), useRpcWriter);
-                const auto parsed = ParseDqWriterOptions(serialized);
-                UNIT_ASSERT_VALUES_EQUAL(parsed, useRpcWriter);
+                const auto parsed = ParseDqWriterOptions(NYT::NodeToYsonString(document));
+                UNIT_ASSERT_VALUES_EQUAL(parsed["use_rpc_writer"].AsBool(), useRpcWriter);
+                UNIT_ASSERT(!parsed.HasKey("writer_timeout_ms"));
             }
+        }
+
+        Y_UNIT_TEST(ParsesLegacyOptions) {
+            const auto rpc = ParseDqWriterOptions("{use_rpc_writer=%true;}");
+            const auto http = ParseDqWriterOptions("{use_rpc_writer=%false;}");
+            UNIT_ASSERT(rpc["use_rpc_writer"].AsBool());
+            UNIT_ASSERT(!http["use_rpc_writer"].AsBool());
+            UNIT_ASSERT(!rpc.HasKey("writer_timeout_ms"));
+            UNIT_ASSERT(!http.HasKey("writer_timeout_ms"));
+        }
+
+        Y_UNIT_TEST(RoundTripExplicitWriterTimeout) {
+            for (bool useRpcWriter : {false, true}) {
+                for (auto timeout : {TDuration::Zero(), TDuration::MicroSeconds(500), TDuration::MicroSeconds(1500), TDuration::Seconds(600)}) {
+                    const auto document = MakeDqWriterOptions(useRpcWriter, timeout);
+                    const auto parsed = ParseDqWriterOptions(NYT::NodeToYsonString(document));
+                    UNIT_ASSERT_VALUES_EQUAL(parsed["use_rpc_writer"].AsBool(), useRpcWriter);
+                    UNIT_ASSERT_VALUES_EQUAL(parsed["writer_timeout_ms"].AsUint64(), timeout.MilliSeconds());
+                }
+            }
+        }
+
+        Y_UNIT_TEST(AcceptsAdditionalOptionsAndSignedMilliseconds) {
+            const auto options = ParseDqWriterOptions("{use_rpc_writer=%false;writer_timeout_ms=1250;unknown=%true;}");
+            UNIT_ASSERT(!options["use_rpc_writer"].AsBool());
+            UNIT_ASSERT_VALUES_EQUAL(options["writer_timeout_ms"].AsUint64(), 1250u);
+            UNIT_ASSERT(options["unknown"].AsBool());
         }
 
         Y_UNIT_TEST(RejectsMissingOrMistypedFields) {
@@ -29,8 +58,21 @@ namespace NYql::NDqs {
                      "{unknown=%true;}",
                      "{use_rpc_writer=\"true\";}",
                      "{use_rpc_writer=1;}",
-                     "{use_rpc_writer=%true;unknown=%true;}"}) {
+                     "{writer_timeout_ms=1u;}"}) {
                 UNIT_ASSERT_EXCEPTION(ParseDqWriterOptions(options), yexception);
+            }
+        }
+
+        Y_UNIT_TEST(InvalidWriterTimeoutReportsFieldName) {
+            for (const TStringBuf options : {
+                     "{use_rpc_writer=%true;writer_timeout_ms=-1;}",
+                     "{use_rpc_writer=%true;writer_timeout_ms=1.5;}",
+                     "{use_rpc_writer=%true;writer_timeout_ms=%true;}",
+                     "{use_rpc_writer=%true;writer_timeout_ms=\"1\";}",
+                     "{use_rpc_writer=%true;writer_timeout_ms=#;}",
+                     "{use_rpc_writer=%true;writer_timeout_ms=18446744073709552u;}",
+                     "{use_rpc_writer=%false;writer_timeout_ms=-1;unknown=%true;}"}) {
+                UNIT_ASSERT_EXCEPTION_CONTAINS(ParseDqWriterOptions(options), yexception, "writer_timeout_ms");
             }
         }
 

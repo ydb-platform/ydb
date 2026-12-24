@@ -48,7 +48,7 @@ TConclusion<std::vector<INormalizerTask::TPtr>> TPortionsNormalizerBase::DoInit(
         }
     }
     {
-        auto conclusion = InitColumns(tablesManager, db, portions);
+        auto conclusion = InitColumns(db, portions);
         if (conclusion.IsFail()) {
             return conclusion;
         }
@@ -66,13 +66,13 @@ TConclusion<std::vector<INormalizerTask::TPtr>> TPortionsNormalizerBase::DoInit(
 
     std::vector<TPortionDataAccessor> package;
 
-    ui64 brokenPortioncCount = 0;
+    ui64 portionsToCheck = 0;
     for (auto&& portionConstructor : portions) {
         auto portionInfo = portionConstructor.second.Build(false);
-        if (CheckPortion(tablesManager, *portionInfo)) {
+        if (ShouldSkipPortion(tablesManager, *portionInfo)) {
             continue;
         }
-        ++brokenPortioncCount;
+        ++portionsToCheck;
         package.emplace_back(*portionInfo);
         if (package.size() == 1000) {
             std::vector<TPortionDataAccessor> local;
@@ -92,7 +92,7 @@ TConclusion<std::vector<INormalizerTask::TPtr>> TPortionsNormalizerBase::DoInit(
     }
     YDB_LOG_INFO_COMP(NActors::NStructuredLog::TLogStack::GetComponent(), "",
         {"normalizer", "TPortionsNormalizer"},
-        {"message", TStringBuilder() << brokenPortioncCount << " portions found"});
+        {"message", TStringBuilder() << portionsToCheck << " portions to check"});
     return tasks;
 }
 
@@ -112,10 +112,8 @@ TConclusionStatus TPortionsNormalizerBase::InitPortions(
     return TConclusionStatus::Success();
 }
 
-TConclusionStatus TPortionsNormalizerBase::InitColumns(
-    const NColumnShard::TTablesManager& tablesManager, NIceDb::TNiceDb& db, THashMap<ui64, TPortionAccessorConstructor>& portions) {
+TConclusionStatus TPortionsNormalizerBase::InitColumns(NIceDb::TNiceDb& db, THashMap<ui64, TPortionAccessorConstructor>& portions) {
     using namespace NColumnShard;
-    auto columnsFilter = GetColumnsFilter(tablesManager.GetPrimaryIndexSafe().GetVersionedIndex().GetLastSchema());
     auto rowset = db.Table<Schema::IndexColumnsV2>().Select();
     if (!rowset.IsReady()) {
         return TConclusionStatus::Fail("Not ready");
@@ -153,6 +151,12 @@ TConclusionStatus TPortionsNormalizerBase::InitIndexes(NIceDb::TNiceDb& db, THas
         }
     }
     return TConclusionStatus::Success();
+}
+
+bool TPortionsRemovalNormalizer::ShouldSkipPortion(const NColumnShard::TTablesManager&, const TPortionDataAccessor& portion) const {
+    // Only the owning transaction can decide the fate of an uncommitted portion.
+    const auto& info = portion.GetPortionInfo();
+    return !info.IsCommitted() || info.HasRemoveSnapshot();
 }
 
 }   // namespace NKikimr::NOlap

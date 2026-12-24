@@ -8,6 +8,11 @@ namespace NKikimr {
 
     class TEvHullHugeBlobLogged;
 
+    enum class EHullLogMode {
+        Single,
+        MultiLogItem,
+    };
+
     namespace NPDisk {
         struct TEvLog;
         struct TCommitRecord;
@@ -26,7 +31,8 @@ namespace NKikimr {
                                              void *cookie,
                                              std::unique_ptr<IEventBase> syncLogMsg,
                                              std::unique_ptr<TEvHullHugeBlobLogged> hugeKeeperNotice,
-                                             TWriteSource writeSource);
+                                             TWriteSource writeSource,
+                                             EHullLogMode mode = EHullLogMode::Single);
 
     std::unique_ptr<NPDisk::TEvLog> CreateHullUpdate(const std::shared_ptr<THullLogCtx> &hullLogCtx,
                                              TLogSignature signature,
@@ -44,7 +50,8 @@ namespace NKikimr {
                                              void *cookie,
                                              std::unique_ptr<IEventBase> syncLogMsg,
                                              std::unique_ptr<TEvHullHugeBlobLogged> hugeKeeperNotice,
-                                             TWriteSource writeSource);
+                                             TWriteSource writeSource,
+                                             EHullLogMode mode = EHullLogMode::Single);
 
     std::unique_ptr<NPDisk::TEvLog> CreateHullUpdate(const std::shared_ptr<THullLogCtx> &hullLogCtx,
                                              TLogSignature signature,

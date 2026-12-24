@@ -15,12 +15,15 @@ namespace NKikimr {
         Y_UNIT_TEST(RecoveryBasePreservesPendingAllocations) {
             TLsnMngr manager(20, 0, false);
             const TLsnSeg pending = manager.AllocLsnForHullAndSyncLog();
+            manager.AllocLsnForHull();
             manager.AdvanceSyncLogRecoveryBase(9);
+            UNIT_ASSERT_VALUES_EQUAL(manager.GetLastAllocatedLsnForSyncLog(), pending.Last);
             UNIT_ASSERT_VALUES_EQUAL(manager.GetConfirmedLsnForSyncLog(), 9);
             manager.AdvanceSyncLogRecoveryBase(5);
             UNIT_ASSERT_VALUES_EQUAL(manager.GetConfirmedLsnForSyncLog(), 9);
             manager.ConfirmLsnForHull(pending, true);
             UNIT_ASSERT_VALUES_EQUAL(manager.GetConfirmedLsnForSyncLog(), pending.Last);
+            UNIT_ASSERT_VALUES_EQUAL(manager.GetLastAllocatedLsnForSyncLog(), pending.Last);
         }
 
         Y_UNIT_TEST(Test1) {

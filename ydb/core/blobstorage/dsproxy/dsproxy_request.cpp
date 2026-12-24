@@ -24,7 +24,7 @@ namespace NKikimr {
 
     void TBlobStorageGroupProxy::ScheduleDeadlineCheck() {
         DeadlineChecksStarted = true;
-        Schedule(DeadlineCheckInterval, new TEvCheckDeadlines(++DeadlineCheckGeneration));
+        Schedule(DeadlineCheckInterval, NActors::NewEvent<TEvCheckDeadlines>(++DeadlineCheckGeneration));
     }
 
     bool TBlobStorageGroupProxy::CanEnterDormant() const {
@@ -52,7 +52,7 @@ namespace NKikimr {
             Mon->ResetThroughput();
         }
         if (MonActor) {
-            Send(MonActor, new TEvSetProxyDormant(IsDormant));
+            Send(MonActor, NActors::NewEvent<TEvSetProxyDormant>(IsDormant));
         }
         if (!IsDormant && GroupStatUpdatesStarted) {
             ScheduleUpdateGroupStat();
@@ -79,7 +79,7 @@ namespace NKikimr {
         const TInstant now = TActivationContext::Now();
         std::multimap<TInstant, TActorId>::iterator it;
         for (it = DeadlineMap.begin(); it != DeadlineMap.end() && it->first <= now; ++it) {
-            TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvDeadline, 0, it->second, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvDeadline, 0, it->second, SelfId(), nullptr, 0));
             auto jt = ActiveRequests.find(it->second);
             Y_ABORT_UNLESS(jt != ActiveRequests.end());
             jt->second = {};
@@ -298,8 +298,7 @@ namespace NKikimr {
         Mon->CountPutEvent(bytes);
 
         auto replyError = [&](TString errorReason) {
-            std::unique_ptr<TEvBlobStorage::TEvPutResult> result(
-                    new TEvBlobStorage::TEvPutResult(NKikimrProto::ERROR, ev->Get()->Id, 0, GroupId, 0.f));
+            auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvPutResult>(NKikimrProto::ERROR, ev->Get()->Id, 0, GroupId, 0.f);
             result->ErrorReason = errorReason;
             result->ExecutionRelay = std::move(ev->Get()->ExecutionRelay);
             YDB_LOG_ERROR_COMP(NKikimrServices::BS_PROXY, "HandleNormal",
@@ -879,7 +878,7 @@ namespace NKikimr {
 
     void TBlobStorageGroupRequestActor::Registered(TActorSystem *as, const TActorId& parentId) {
         ProxyActorId = parentId;
-        as->Send(new IEventHandle(TEvents::TSystem::Bootstrap, 0, SelfId(), parentId, nullptr, 0));
+        as->Send(IEventHandle::Create(TEvents::TSystem::Bootstrap, 0, SelfId(), parentId, nullptr, 0));
         TActor::Registered(as, parentId);
     }
 
@@ -958,7 +957,7 @@ namespace NKikimr {
                 return done(NKikimrProto::ERROR, "incorrect RecentGroup for RACE response");
             }
             RacingGeneration = Max(RacingGeneration, vdiskId.GroupGeneration);
-            Send(nodeWardenId, new TEvBlobStorage::TEvUpdateGroupInfo(vdiskId.GroupID, vdiskId.GroupGeneration,
+            Send(nodeWardenId, NActors::NewEvent<TEvBlobStorage::TEvUpdateGroupInfo>(vdiskId.GroupID, vdiskId.GroupGeneration,
                 group ? std::make_optional(*group) : std::nullopt));
         }
 
@@ -992,7 +991,7 @@ namespace NKikimr {
             }
             ++*Mon->NodeMon->RestartHisto[Min<size_t>(Mon->NodeMon->RestartHisto.size() - 1, RestartCounter)];
             const TActorId& proxyId = MakeBlobStorageProxyID(Info->GroupID);
-            TActivationContext::Send(new IEventHandle(nodeWardenId, Source, q.release(), 0, Cookie, &proxyId, Span.GetTraceId()));
+            TActivationContext::Send(IEventHandle::Create(nodeWardenId, Source, q.release(), 0, Cookie, &proxyId, Span.GetTraceId()));
         }
         PassAway();
         return true;
@@ -1113,7 +1112,7 @@ namespace NKikimr {
 
     void TBlobStorageGroupRequestActor::SendLatencyReport() {
         if (Latency.Count) {
-            SendToProxy(std::make_unique<TEvLatencyReport>(Latency));
+            SendToProxy(NActors::MakeEventUnique<TEvLatencyReport>(Latency));
             Latency.Count = 0;
         }
     }
@@ -1126,12 +1125,12 @@ namespace NKikimr {
         Y_ABORT_UNLESS(!std::exchange(Dead, true));
         GetActiveCounter()->Dec();
         if (DoSendDeathNote) {
-            SendToProxy(std::make_unique<TEvDeathNote>(Responsiveness, Latency));
+            SendToProxy(NActors::MakeEventUnique<TEvDeathNote>(Responsiveness, Latency));
         } else {
             SendLatencyReport();
         }
         for (auto& [nodeId, sessionId] : NodeSubscriptions) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0,
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
                 sessionId ?: TActivationContext::InterconnectProxy(nodeId), SelfId(), nullptr, 0));
         }
         TActor::PassAway();
@@ -1186,7 +1185,7 @@ namespace NKikimr {
         }
 
         if (timeStats) {
-            SendToProxy(std::make_unique<TEvTimeStats>(std::move(*timeStats)));
+            SendToProxy(NActors::MakeEventUnique<TEvTimeStats>(std::move(*timeStats)));
         }
 
         if (Latency.Kind) {
@@ -1389,7 +1388,7 @@ namespace NKikimr {
 
     void TBlobStorageGroupProxy::Handle(TEvGetQueuesInfo::TPtr ev) {
         ui32 groupSize = Info->GetTotalVDisksNum();
-        std::unique_ptr<TEvQueuesInfo> res = std::make_unique<TEvQueuesInfo>(groupSize);
+        std::unique_ptr<TEvQueuesInfo> res = NActors::MakeEventUnique<TEvQueuesInfo>(groupSize);
         if (Sessions && Sessions->GroupQueues) {
             for (ui32 orderNum = 0; orderNum < groupSize; ++orderNum) {
                 TGroupQueues::TVDisk* vdisk = Sessions->GroupQueues->DisksByOrderNumber[orderNum];

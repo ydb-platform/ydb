@@ -210,7 +210,7 @@ namespace NKikimr::NStorage {
         CancelStateStorageSelfHealRefresh();
         StateStorageSelfHealRefreshStarted = false;
         if (StateStorageSelfHealActor) {
-            Send(new IEventHandle(TEvents::TSystem::Poison, 0, StateStorageSelfHealActor.value(), SelfId(), nullptr, 0));
+            Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, StateStorageSelfHealActor.value(), SelfId(), nullptr, 0));
             StateStorageSelfHealActor.reset();
         }
         DisconnectFromConsole();
@@ -226,7 +226,7 @@ namespace NKikimr::NStorage {
         RootState = ERootState::ERROR_TIMEOUT;
         ErrorReason = reason;
         const TDuration timeout = TDuration::FromValue(ErrorTimeout.GetValue() * (25 + RandomNumber(51u)) / 50);
-        TActivationContext::Schedule(timeout, new IEventHandle(TEvPrivate::EvErrorTimeout, 0, SelfId(), {}, nullptr, 0));
+        TActivationContext::Schedule(timeout, IEventHandle::Create(TEvPrivate::EvErrorTimeout, 0, SelfId(), {}, nullptr, 0));
     }
 
     void TDistributedConfigKeeper::StopRootActivities(const TString& reason) {
@@ -262,18 +262,18 @@ namespace NKikimr::NStorage {
         ErrorReason = {};
         InvokeQ = std::exchange(InvokePending, {});
         if (!InvokeQ.empty()) {
-            TActivationContext::Send(new IEventHandle(TEvPrivate::EvExecuteQuery, 0, InvokeQ.front().ActorId, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvExecuteQuery, 0, InvokeQ.front().ActorId, {}, nullptr, 0));
         }
     }
 
     void TDistributedConfigKeeper::UndoCurrentPropositionNodeChange(TProposition& proposition) {
         if (!proposition.AddedOrChangedNodeIdentifiers.empty()) {
-            Send(GetNameserviceActorId(), new TEvNodeWardenStorageConfig(StorageConfig, SelfManagementEnabled, BridgeInfo));
+            Send(GetNameserviceActorId(), NActors::NewEvent<TEvNodeWardenStorageConfig>(StorageConfig, SelfManagementEnabled, BridgeInfo));
             if (Cfg->BridgeConfig) {
-                Send(MakeDistconfBridgeConnectionCheckerActorId(), new TEvNodeWardenStorageConfig(
+                Send(MakeDistconfBridgeConnectionCheckerActorId(), NActors::NewEvent<TEvNodeWardenStorageConfig>(
                     StorageConfig, SelfManagementEnabled, BridgeInfo, CommittedStorageConfig));
                 Send(MakeDistconfBridgeConnectionCheckerActorId(),
-                    new TEvPrivate::TEvUpdateBridgeFeatureRequirement(std::nullopt));
+                    NActors::NewEvent<TEvPrivate::TEvUpdateBridgeFeatureRequirement>(std::nullopt));
             }
             for (const auto& node : proposition.AddedOrChangedNodeIdentifiers) {
                 UnsubscribeQueue.insert(node.NodeId());
@@ -1040,7 +1040,7 @@ namespace NKikimr::NStorage {
             if (proposition.Ballot) {
                 RequestConfigRecovery(true);
             }
-            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(error), noQuorum));
+            Send(proposition.ActorId, NActors::NewEvent<TEvPrivate::TEvConfigProposed>(std::move(error), noQuorum));
         };
 
         std::vector<TSuccessfulDisk> successfulDisks;
@@ -1090,7 +1090,7 @@ namespace NKikimr::NStorage {
                     {"generation", proposition.StorageConfig.GetGeneration()},
                     {"wait", gate - now});
                 proposition.GatedGather.emplace(std::move(*res));
-                TActivationContext::Schedule(gate, new IEventHandle(TEvPrivate::EvPileLeaseGate, 0, SelfId(), {},
+                TActivationContext::Schedule(gate, IEventHandle::Create(TEvPrivate::EvPileLeaseGate, 0, SelfId(), {},
                     nullptr, proposition.ScatterCookie));
                 CurrentProposition.emplace(std::move(proposition));
                 return;
@@ -1116,7 +1116,7 @@ namespace NKikimr::NStorage {
 
             // this proposition came from actor -- we notify that actor and finish operation
             const bool ballotCommitted = proposition.Ballot && UsesConfigBallot(proposition.StorageConfig);
-            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(proposition.StorageConfig), ballotCommitted));
+            Send(proposition.ActorId, NActors::NewEvent<TEvPrivate::TEvConfigProposed>(std::move(proposition.StorageConfig), ballotCommitted));
         } else {
             YDB_LOG_DEBUG("No quorum for ProposedStorageConfig",
                 {"marker", "NWDC47"},
@@ -1148,7 +1148,7 @@ namespace NKikimr::NStorage {
             DeadActorWaitingForProposition = false;
 
             if (!InvokeQ.empty()) {
-                TActivationContext::Send(new IEventHandle(TEvPrivate::EvExecuteQuery, 0, InvokeQ.front().ActorId,
+                TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvExecuteQuery, 0, InvokeQ.front().ActorId,
                     SelfId(), nullptr, 0));
             }
         }
@@ -1232,11 +1232,11 @@ namespace NKikimr::NStorage {
             validation->MutableConfig()->CopyFrom(Meta);
             validation->SetScatterCookie(ScatterCookie);
             validation->SetTaskId(TaskId);
-            auto handle = std::make_unique<IEventHandle>(Origin.Sender, SelfId(), request.release(), 0, 1);
+            auto handle = IEventHandle::CreateUnique(Origin.Sender, SelfId(), request.release(), 0, 1);
             Y_ABORT_UNLESS(Origin.InterconnectSessionId);
             handle->Rewrite(TEvInterconnect::EvForward, Origin.InterconnectSessionId);
-            TActivationContext::Send(handle.release());
-            Schedule(TDuration::Seconds(30), new TEvents::TEvWakeup);
+            TActivationContext::Send(std::move(handle));
+            Schedule(TDuration::Seconds(30), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     };
 
@@ -1775,7 +1775,7 @@ namespace NKikimr::NStorage {
         }
         if (configSent && Scepter && !ConfigPropagationRetryScheduled) {
             ConfigPropagationRetryScheduled = true;
-            TActivationContext::Schedule(ConfigPropagationRetryDelay, new IEventHandle(TEvPrivate::EvRetryConfigPropagation, 0,
+            TActivationContext::Schedule(ConfigPropagationRetryDelay, IEventHandle::Create(TEvPrivate::EvRetryConfigPropagation, 0,
                                                                                      SelfId(), {}, nullptr, ScepterCounter));
             ConfigPropagationRetryDelay = Min(ConfigPropagationRetryDelay * 2, TDuration::Seconds(30));
         }
@@ -1914,12 +1914,12 @@ namespace NKikimr::NStorage {
         std::ranges::sort(addedOrChangedNodeIdentifiers, {}, &TNodeIdentifier::NodeId);
 
         if (!addedOrChangedNodeIdentifiers.empty()) {
-            Send(GetNameserviceActorId(), new TEvNodeWardenStorageConfig(
+            Send(GetNameserviceActorId(), NActors::NewEvent<TEvNodeWardenStorageConfig>(
                 std::make_shared<NKikimrBlobStorage::TStorageConfig>(proposed),
                 SelfManagementEnabled,
                 Cfg->BridgeConfig ? GenerateBridgeInfo(proposed) : nullptr));
             if (Cfg->BridgeConfig) {
-                Send(MakeDistconfBridgeConnectionCheckerActorId(), new TEvPrivate::TEvUpdateBridgeFeatureRequirement(
+                Send(MakeDistconfBridgeConnectionCheckerActorId(), NActors::NewEvent<TEvPrivate::TEvUpdateBridgeFeatureRequirement>(
                     GetRequiredBridgeFeatureLevel(proposed)));
             }
         }

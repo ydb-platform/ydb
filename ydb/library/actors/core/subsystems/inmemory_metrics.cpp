@@ -70,7 +70,7 @@ namespace NActors {
             Registry->Backend.UpdateSelfMetrics();
             // Snapshot release returns memory atomically without calling a dead
             // backend. Retry pinned-capacity shortages even with no new writes.
-            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+            Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         TInMemoryMetricsRegistry* const Registry;
@@ -156,16 +156,16 @@ namespace NActors {
                     Backend.SetCommonLabels(request->Labels);
                     break;
                 case TRequest::EType::LineSnapshotById:
-                    system->Send(new IEventHandle(request->Recipient, sender,
-                        new TEvInMemoryMetricsSnapshot(Backend.CaptureSnapshot(request->LineId), Backend.GetStats()), 0, request->Cookie));
+                    system->Send(IEventHandle::Create(request->Recipient, sender,
+                        NActors::NewEvent<TEvInMemoryMetricsSnapshot>(Backend.CaptureSnapshot(request->LineId), Backend.GetStats()), 0, request->Cookie));
                     break;
                 case TRequest::EType::LineSnapshotByKey:
-                    system->Send(new IEventHandle(request->Recipient, sender,
-                        new TEvInMemoryMetricsSnapshot(Backend.CaptureSnapshot(request->Key.Name, request->Key.Labels), Backend.GetStats()), 0, request->Cookie));
+                    system->Send(IEventHandle::Create(request->Recipient, sender,
+                        NActors::NewEvent<TEvInMemoryMetricsSnapshot>(Backend.CaptureSnapshot(request->Key.Name, request->Key.Labels), Backend.GetStats()), 0, request->Cookie));
                     break;
                 case TRequest::EType::Snapshot:
-                    system->Send(new IEventHandle(request->Recipient, sender,
-                        new TEvInMemoryMetricsSnapshot(Backend.CaptureSnapshot(), Backend.GetStats()), 0, request->Cookie));
+                    system->Send(IEventHandle::Create(request->Recipient, sender,
+                        NActors::NewEvent<TEvInMemoryMetricsSnapshot>(Backend.CaptureSnapshot(), Backend.GetStats()), 0, request->Cookie));
                     break;
             }
             request.reset();
@@ -178,7 +178,7 @@ namespace NActors {
 
     void TInMemoryMetricsRegistry::NotifyMaintenance() {
         if (TActorSystem* system = Impl->System.load(std::memory_order_acquire)) {
-            system->Send(new IEventHandle(Impl->ManagerId, TActorId(), new TEvProcessMetrics()));
+            system->Send(IEventHandle::Create(Impl->ManagerId, TActorId(), NActors::NewEvent<TEvProcessMetrics>()));
         }
     }
 
@@ -187,7 +187,7 @@ namespace NActors {
         Impl->System.store(&system, std::memory_order_release);
         // Bootstrap may already have run. Kick unconditionally after publishing
         // the endpoint to pick up commands queued before registration completed.
-        system.Send(new IEventHandle(Impl->ManagerId, TActorId(), new TEvProcessMetrics()));
+        system.Send(IEventHandle::Create(Impl->ManagerId, TActorId(), NActors::NewEvent<TEvProcessMetrics>()));
     }
 
     void TInMemoryMetricsRegistry::OnBeforeStop(TActorSystem&) {

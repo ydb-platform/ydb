@@ -83,7 +83,8 @@ void AddHyperedges(
     const TVector<TJoinColumn>& leftJoinKeys,
     const TVector<TJoinColumn>& rightJoinKeys
 ) {
-    if (joinNode->JoinType != EJoinKind::InnerJoin || leftJoinKeys.size() <= 1) {
+    // ANY selects a representative using the entire tuple of ON keys.
+    if (joinNode->JoinType != EJoinKind::InnerJoin || joinNode->LeftAny || joinNode->RightAny || leftJoinKeys.size() <= 1) {
         graph.AddEdge(MakeHyperedge(graph, joinNode, subtreeNodes, leftJoinKeys, rightJoinKeys));
         return;
     }

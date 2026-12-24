@@ -29,7 +29,7 @@ namespace NKikimr {
 
         private:
             TAutoPtr<IEventHandle> AfterRegister(const TActorId& self, const TActorId& parentId) override {
-                return new IEventHandle(self, parentId, new TEvents::TEvBootstrap);
+                return IEventHandle::Create(self, parentId, NActors::NewEvent<TEvents::TEvBootstrap>());
             }
 
             void Handle(TEvents::TEvBootstrap::TPtr& ev, const TActorContext& ctx) {
@@ -38,13 +38,13 @@ namespace NKikimr {
                 // in index-only mode read just index; otherwise read the full block
                 ui32 offset = IndexOnly ? State.BlocksInDataSection * State.BlockSize : 0;
                 ui32 size = IndexOnly ? State.BlocksInIndexSection * State.BlockSize : State.PDiskParams->ChunkSize;
-                ctx.Send(State.Settings.PDiskActorId, new NPDisk::TEvChunkRead(State.PDiskParams->Owner,
+                ctx.Send(State.Settings.PDiskActorId, NActors::NewEvent<NPDisk::TEvChunkRead>(State.PDiskParams->Owner,
                         State.PDiskParams->OwnerRound, ChunkIdx, offset, size, NPriRead::HullLoad, nullptr));
             }
 
             void SendReplyAndDie(NKikimrProto::EReplyStatus status, TVector<TBlobIndexRecord>&& index, bool indexValid,
                     const TActorContext& ctx) {
-                auto result = std::make_unique<TEvIncrHugeScanResult>();
+                auto result = NActors::MakeEventUnique<TEvIncrHugeScanResult>();
                 result->Status = status;
                 result->Index = std::move(index);
                 result->ChunkIdx = ChunkIdx;

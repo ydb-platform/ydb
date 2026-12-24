@@ -7,23 +7,23 @@
         "args":
           [
             {
-              "op_name":"HashShuffle",
+              "op_name":"LeftSemiJoin (BlockHash)",
               "args":
                 [
                   {
-                    "op_name":"LeftSemiJoin (BlockHash)",
+                    "op_name":"HashShuffle",
                     "args":
                       [
                         {
-                          "op_name":"HashShuffle",
+                          "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
                               {
-                                "op_name":"InnerJoin (BlockHash)",
+                                "op_name":"HashShuffle",
                                 "args":
                                   [
                                     {
-                                      "op_name":"HashShuffle",
+                                      "op_name":"InnerJoin (BlockHash)",
                                       "args":
                                         [
                                           {
@@ -31,44 +31,38 @@
                                             "args":
                                               [
                                                 {
-                                                  "op_name":"InnerJoin (BlockHash)",
-                                                  "args":
-                                                    [
-                                                      {
-                                                        "op_name":"TableFullScan",
-                                                        "table":"catalog_sales"
-                                                      },
-                                                      {
-                                                        "op_name":"TableFullScan",
-                                                        "table":"date_dim"
-                                                      }
-                                                    ]
+                                                  "op_name":"TableFullScan",
+                                                  "table":"catalog_sales"
                                                 },
                                                 {
                                                   "op_name":"TableFullScan",
-                                                  "table":"call_center"
+                                                  "table":"date_dim"
                                                 }
                                               ]
+                                          },
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"call_center"
                                           }
                                         ]
-                                    },
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"customer_address"
                                     }
                                   ]
-                              }
-                            ]
-                        },
-                        {
-                          "op_name":"HashShuffle",
-                          "args":
-                            [
+                              },
                               {
                                 "op_name":"TableFullScan",
-                                "table":"catalog_sales"
+                                "table":"customer_address"
                               }
                             ]
+                        }
+                      ]
+                  },
+                  {
+                    "op_name":"HashShuffle",
+                    "args":
+                      [
+                        {
+                          "op_name":"TableFullScan",
+                          "table":"catalog_sales"
                         }
                       ]
                   }
@@ -91,23 +85,23 @@
         "args":
           [
             {
-              "op_name":"HashShuffle",
+              "op_name":"LeftSemiJoin (BlockHash)",
               "args":
                 [
                   {
-                    "op_name":"LeftSemiJoin (BlockHash)",
+                    "op_name":"HashShuffle",
                     "args":
                       [
                         {
-                          "op_name":"HashShuffle",
+                          "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
                               {
-                                "op_name":"InnerJoin (BlockHash)",
+                                "op_name":"HashShuffle",
                                 "args":
                                   [
                                     {
-                                      "op_name":"HashShuffle",
+                                      "op_name":"InnerJoin (BlockHash)",
                                       "args":
                                         [
                                           {
@@ -115,44 +109,38 @@
                                             "args":
                                               [
                                                 {
-                                                  "op_name":"InnerJoin (BlockHash)",
-                                                  "args":
-                                                    [
-                                                      {
-                                                        "op_name":"TableFullScan",
-                                                        "table":"catalog_sales"
-                                                      },
-                                                      {
-                                                        "op_name":"TableFullScan",
-                                                        "table":"date_dim"
-                                                      }
-                                                    ]
+                                                  "op_name":"TableFullScan",
+                                                  "table":"catalog_sales"
                                                 },
                                                 {
                                                   "op_name":"TableFullScan",
-                                                  "table":"call_center"
+                                                  "table":"date_dim"
                                                 }
                                               ]
+                                          },
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"call_center"
                                           }
                                         ]
-                                    },
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"customer_address"
                                     }
                                   ]
-                              }
-                            ]
-                        },
-                        {
-                          "op_name":"HashShuffle",
-                          "args":
-                            [
+                              },
                               {
                                 "op_name":"TableFullScan",
-                                "table":"catalog_sales"
+                                "table":"customer_address"
                               }
                             ]
+                        }
+                      ]
+                  },
+                  {
+                    "op_name":"HashShuffle",
+                    "args":
+                      [
+                        {
+                          "op_name":"TableFullScan",
+                          "table":"catalog_sales"
                         }
                       ]
                   }

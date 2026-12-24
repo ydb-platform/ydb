@@ -1,4 +1,5 @@
 #include "dq_type_ann.h"
+#include "dq_native_aggregation.h"
 
 #include <ydb/library/yql/dq/common/dq_common.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
@@ -634,7 +635,7 @@ bool EnsureHashJoinCoreKindAndKeys(const TExprNode& joinTypeNode, TExprNode& lef
                                 "Specifying key columns is not allowed for cross join"));
             return false;
         }
-    } else if (joinType != "Full" && leftKeysNode.ChildrenSize() == 0) {
+    } else if ((joinType == "Inner" || joinType == MarkJoinKind) && leftKeysNode.ChildrenSize() == 0) {
         ctx.AddError(TIssue(ctx.GetPosition(leftKeysNode.Pos()), "At least one key column must be specified"));
         return false;
     }
@@ -1509,6 +1510,13 @@ TStatus AnnotateDqPhyLength(const TExprNode::TPtr& node, TExprContext& ctx) {
 
 TStatus AnnotateDqHashCombine(const TExprNode::TPtr& input, TExprContext& ctx) {
     if (!EnsureMinArgsCount(*input, 6, ctx)) {
+        return TStatus::Error;
+    }
+
+    NKikimr::NMiniKQL::TDqNativeAggregationParams native;
+    TString metadataError;
+    if (!ParseNativeAggregationMetadata(*input, native, metadataError)) {
+        ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), metadataError));
         return TStatus::Error;
     }
 

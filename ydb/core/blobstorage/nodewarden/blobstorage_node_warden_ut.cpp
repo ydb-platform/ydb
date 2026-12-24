@@ -464,7 +464,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         if (!nodeWarden) {
             nodeWarden = MakeBlobStorageNodeWardenID(nodeId);
         }
-        runtime.Send(new IEventHandle(nodeWarden, TActorId(), ev.release()));
+        runtime.Send(IEventHandle::Create(nodeWarden, TActorId(), ev.release()));
 
         return pdiskId;
     }
@@ -481,7 +481,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         if (!nodeWarden) {
             nodeWarden = MakeBlobStorageNodeWardenID(nodeId);
         }
-        runtime.Send(new IEventHandle(nodeWarden, TActorId(), ev.release()));
+        runtime.Send(IEventHandle::Create(nodeWarden, TActorId(), ev.release()));
     }
 
     void Put(TTestActorRuntime &runtime, TActorId &sender, ui32 groupId, TLogoBlobID logoBlobId, TString data, NKikimrProto::EReplyStatus expectAnsver = NKikimrProto::OK) {
@@ -490,8 +490,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         ui32 nodeId = sender.NodeId();
         TActorId nodeWarden = MakeBlobStorageNodeWardenID(nodeId);
         ui64 cookie = 6543210;
-        runtime.Send(new IEventHandle(proxy, sender,
-            new TEvBlobStorage::TEvPut(logoBlobId, data, TInstant::Max()),
+        runtime.Send(IEventHandle::Create(proxy, sender,
+            NActors::NewEvent<TEvBlobStorage::TEvPut>(logoBlobId, data, TInstant::Max()),
             IEventHandle::FlagForwardOnNondelivery, cookie, &nodeWarden), sender.NodeId() - runtime.GetNodeId(0));
 
         TAutoPtr<IEventHandle> handle;
@@ -555,8 +555,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 if (boot == 0) {
                     Put(runtime, sender, groupId, id, payloads[i]);
                 }
-                runtime.Send(new IEventHandle(MakeBlobStorageProxyID(groupId), sender,
-                    new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
+                runtime.Send(IEventHandle::Create(MakeBlobStorageProxyID(groupId), sender,
+                    NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                         NKikimrBlobStorage::EGetHandleClass::FastRead),
                     IEventHandle::FlagForwardOnNondelivery, 0, &nodeWarden));
                 auto response = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetResult>(sender);
@@ -609,8 +609,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
 
         inject = true;
         const auto nodeWarden = MakeBlobStorageNodeWardenID(nodeId);
-        runtime.Send(new IEventHandle(MakeBlobStorageProxyID(groupId), sender,
-            new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead),
+        runtime.Send(IEventHandle::Create(MakeBlobStorageProxyID(groupId), sender,
+            NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead),
             IEventHandle::FlagForwardOnNondelivery, 0, &nodeWarden));
         TDispatchOptions waitForError;
         waitForError.CustomFinalCondition = [&] { return vdiskErrors > 0; };
@@ -662,7 +662,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
 
         TActorId recipient = MakeBlobStorageProxyID(groupId);
         TActorId nodeWarden = MakeBlobStorageNodeWardenID(sender.NodeId());
-        return runtime.Send(new IEventHandle(recipient, sender, ev,
+        return runtime.Send(IEventHandle::Create(recipient, sender, ev,
             flags, cookie, &nodeWarden, {}), sender.NodeId() - runtime.GetNodeId(0));
     }
 
@@ -813,7 +813,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             UNIT_ASSERT_VALUES_EQUAL_C(mode.second, stripe ? 1 : 0, orderNumber);
         }
 
-        runtime.Send(new IEventHandle(MakeBlobStorageVDiskID(runtime.GetNodeId(0), 0, 0), {}, new TEvents::TEvPoisonPill()), 0);
+        runtime.Send(IEventHandle::Create(MakeBlobStorageVDiskID(runtime.GetNodeId(0), 0, 0), {}, new TEvents::TEvPoisonPill()), 0);
         TDispatchOptions options;
         options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::TSystem::Gone));
         runtime.DispatchEvents(options);
@@ -829,7 +829,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
 
     void BlockGroup(TTestBasicRuntime& runtime, TActorId sender, ui64 tabletId, ui32 groupId, ui32 generation, bool isMonitored,
             NKikimrProto::EReplyStatus expectAnsver = NKikimrProto::EReplyStatus::OK) {
-        auto request = std::make_unique<TEvBlobStorage::TEvBlock>(tabletId, generation, TInstant::Max());
+        auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvBlock>(tabletId, generation, TInstant::Max());
         request->IsMonitored = isMonitored;
         SendToBsProxy(runtime, sender, groupId, request.release());
         auto reply = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvBlockResult>(sender);
@@ -838,7 +838,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
 
     void CollectGroup(TTestBasicRuntime& runtime, TActorId sender, ui64 tabletId, ui32 groupId, bool isMonitored,
             NKikimrProto::EReplyStatus expectAnsver = NKikimrProto::EReplyStatus::OK) {
-        auto request = std::make_unique<TEvBlobStorage::TEvCollectGarbage>(tabletId, Max<ui32>(), Max<ui32>(), ui32(0),
+        auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(tabletId, Max<ui32>(), Max<ui32>(), ui32(0),
                                                                      true, Max<ui32>(), Max<ui32>(),
                                                                      nullptr, nullptr, TInstant::Max(),
                                                                      true, TWriteSource::Unknown, true);
@@ -1274,7 +1274,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         ui32 nodeId = runtime.GetNodeId(0);
         TActorId pdiskActor = MakeBlobStoragePDiskID(nodeId, pdiskId);
         TVDiskID vdiskId;
-        runtime.Send(new IEventHandle(pdiskActor, edge, new NPDisk::TEvYardInit(1, vdiskId, guid1)), 0);
+        runtime.Send(IEventHandle::Create(pdiskActor, edge, NActors::NewEvent<NPDisk::TEvYardInit>(1, vdiskId, guid1)), 0);
         auto initResult = runtime.GrabEdgeEventRethrow<NPDisk::TEvYardInitResult>(edge, TDuration::Seconds(1));
         UNIT_ASSERT(initResult && initResult->Get());
         auto record = initResult->Get();
@@ -1295,7 +1295,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         THttpRequestMock HttpRequest;
         NMonitoring::TMonService2HttpRequest monService2HttpRequest(nullptr, &HttpRequest, nullptr, nullptr, path,
                 nullptr);
-        runtime.Send(new IEventHandle(nodeWarden, edge, new NMon::TEvHttpInfo(monService2HttpRequest)), 0);
+        runtime.Send(IEventHandle::Create(nodeWarden, edge, NActors::NewEvent<NMon::TEvHttpInfo>(monService2HttpRequest)), 0);
         auto httpInfoRes = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(edge, TDuration::Seconds(1));
         UNIT_ASSERT(httpInfoRes && httpInfoRes->Get());
         TStringStream out;
@@ -1385,8 +1385,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         const auto edge = runtime.AllocateEdgeActor();
         // A single comprehensive update must retire the omitted actors and start the replacement. No replay,
         // manual PDisk insertion, DESTROY record or controller reconnect supplies the missing recovery step.
-        runtime.Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), edge,
-            new TEvNodeWardenStorageConfig(config, true, nullptr)), 0);
+        runtime.Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge,
+            NActors::NewEvent<TEvNodeWardenStorageConfig>(config, true, nullptr)), 0);
         runtime.WaitForEdgeEvents([](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
             return ev->GetTypeRewrite() == TEvBlobStorage::EvNodeWardenStorageConfigConfirm;
         }, {edge});
@@ -1411,15 +1411,15 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
 
         for (const auto& vdisk : ss.GetVDisks()) {
             const auto& loc = vdisk.GetVDiskLocation();
-            runtime.Send(new IEventHandle(MakeBlobStorageVDiskID(nodeId, replacementPDiskId, loc.GetVDiskSlotID()),
+            runtime.Send(IEventHandle::Create(MakeBlobStorageVDiskID(nodeId, replacementPDiskId, loc.GetVDiskSlotID()),
                 edge, new TEvBlobStorage::TEvVStatus(VDiskIDFromVDiskID(vdisk.GetVDiskID()))), 0);
             const auto response = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVStatusResult>(edge,
                 TDuration::Seconds(30));
             UNIT_ASSERT(response);
             UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), NKikimrProto::VDISK_ERROR_STATE);
         }
-        runtime.Send(new IEventHandle(MakeBlobStoragePDiskID(nodeId, replacementPDiskId), edge,
-            new NPDisk::TEvYardInit(1, TVDiskID(replacementGroupId, 1, 0, 0, 0), replacementGuid)), 0);
+        runtime.Send(IEventHandle::Create(MakeBlobStoragePDiskID(nodeId, replacementPDiskId), edge,
+            NActors::NewEvent<NPDisk::TEvYardInit>(1, TVDiskID(replacementGroupId, 1, 0, 0, 0), replacementGuid)), 0);
         const auto init = runtime.GrabEdgeEventRethrow<NPDisk::TEvYardInitResult>(edge, TDuration::Seconds(30));
         UNIT_ASSERT(init);
         UNIT_ASSERT_VALUES_EQUAL(init->Get()->Status, NKikimrProto::CORRUPTED);
@@ -1479,8 +1479,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         for (const auto *startup : {&noGroups, &obsolete}) {
             auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
             config->MutableBlobStorageConfig()->MutableServiceSet()->CopyFrom(*startup);
-            runtime.Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), edge,
-                new TEvNodeWardenStorageConfig(config, false, nullptr)), 0);
+            runtime.Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge,
+                NActors::NewEvent<TEvNodeWardenStorageConfig>(config, false, nullptr)), 0);
             runtime.WaitForEdgeEvents([](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
                 return ev->GetTypeRewrite() == TEvBlobStorage::EvNodeWardenStorageConfigConfirm;
             }, {edge});
@@ -1489,7 +1489,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         }
 
         // an ejected group would reply NO_GROUP to any request
-        SendToBsProxy(runtime, edge, running.GetGroups(0).GetGroupID(), new TEvBlobStorage::TEvStatus(TInstant::Max()));
+        SendToBsProxy(runtime, edge, running.GetGroups(0).GetGroupID(), NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max()));
         const auto status =runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvStatusResult>(edge, TDuration::Seconds(30));
         UNIT_ASSERT(status);
         UNIT_ASSERT_UNEQUAL(status->Get()->Status, NKikimrProto::NO_GROUP);
@@ -1605,14 +1605,14 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
 
         runtime.RegisterService(pdiskServiceId, pdiskActorId);
 
-        runtime.Send(new IEventHandle(nodeWarden, pdiskActorId, new TEvBlobStorage::TEvAskWardenRestartPDisk(pdiskId, false), 0, cookie), nodeId);
+        runtime.Send(IEventHandle::Create(nodeWarden, pdiskActorId, NActors::NewEvent<TEvBlobStorage::TEvAskWardenRestartPDisk>(pdiskId, false), 0, cookie), nodeId);
 
         auto responseEvent = new TEvBlobStorage::TEvControllerConfigResponse();
 
         auto res = responseEvent->Record.MutableResponse();
         res->SetSuccess(false);
         res->SetErrorDescription("Fake error");
-        runtime.Send(new IEventHandle(nodeWarden, fakeBSC, responseEvent, 0, 1), nodeId);
+        runtime.Send(IEventHandle::Create(nodeWarden, fakeBSC, responseEvent, 0, 1), nodeId);
 
         auto evPtr = runtime.WaitForEdgeActorEvent<TEvBlobStorage::TEvAskWardenRestartPDiskResult>(pdiskActorId);
         auto restartPDiskEv = evPtr->Get();
@@ -1762,7 +1762,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             const auto warden = MakeBlobStorageNodeWardenID(runtime.GetNodeId(0));
             const auto send = [&](TWrite* request) {
                 const auto edge = runtime.AllocateEdgeActor();
-                runtime.Send(new IEventHandle(warden, edge, request));
+                runtime.Send(IEventHandle::Create(warden, edge, request));
                 return edge;
             };
             const auto receive = [&](TActorId edge, bool rejected = false, ui64 higherRound = 0) {
@@ -1781,7 +1781,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 return std::move(result->Get()->Record);
             };
             const auto checkNewRoot = [&] {
-                const auto record = receive(send(new TWrite(path, newRoot, std::nullopt)), false, restarted ? newRoot.GetRound() : 0);
+                const auto record = receive(send(NActors::NewEvent<TWrite>(path, newRoot, std::nullopt)), false, restarted ? newRoot.GetRound() : 0);
                 UNIT_ASSERT(record);
                 UNIT_ASSERT_VALUES_EQUAL(record->GetPromisedBallot().SerializeAsString(), newRoot.SerializeAsString());
                 UNIT_ASSERT_VALUES_EQUAL(record->GetAcceptedBallot().SerializeAsString(), oldRoot.SerializeAsString());
@@ -1790,18 +1790,18 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             };
 
             if (restarted) {
-                receive(send(new TWrite(path, oldRoot, std::nullopt)), true, newRoot.GetRound());
+                receive(send(NActors::NewEvent<TWrite>(path, oldRoot, std::nullopt)), true, newRoot.GetRound());
                 checkNewRoot();
                 auto competingRoot = newRoot;
                 ActorIdToProto(TActorId(256, 0, 256, 1), competingRoot.MutableRootId());
-                receive(send(new TWrite(path, competingRoot, std::nullopt)));
-                receive(send(new TWrite(path, newRoot, std::nullopt)), true, competingRoot.GetRound());
-                receive(send(new TWrite(path, newRoot, x)), true, competingRoot.GetRound());
-                receive(send(new TWrite(path, competingRoot, x)));
+                receive(send(NActors::NewEvent<TWrite>(path, competingRoot, std::nullopt)));
+                receive(send(NActors::NewEvent<TWrite>(path, newRoot, std::nullopt)), true, competingRoot.GetRound());
+                receive(send(NActors::NewEvent<TWrite>(path, newRoot, x)), true, competingRoot.GetRound());
+                receive(send(NActors::NewEvent<TWrite>(path, competingRoot, x)));
                 auto nextRound = competingRoot;
                 nextRound.SetRound(competingRoot.GetRound() + 1);
-                receive(send(new TWrite(path, nextRound, std::nullopt)));
-                receive(send(new TWrite(path, competingRoot, x)), true, nextRound.GetRound());
+                receive(send(NActors::NewEvent<TWrite>(path, nextRound, std::nullopt)));
+                receive(send(NActors::NewEvent<TWrite>(path, competingRoot, x)), true, nextRound.GetRound());
                 const auto childOf = [&](const TStorageConfig& parent, ui64 generation) {
                     TStorageConfig child = parent;
                     child.SetGeneration(generation);
@@ -1811,47 +1811,47 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 };
                 const auto g3 = childOf(*base, 3);
                 const auto g4 = childOf(g3, 4);
-                auto chosen = receive(send(new TWrite(path, nextRound, g4, true)));
+                auto chosen = receive(send(NActors::NewEvent<TWrite>(path, nextRound, g4, true)));
                 UNIT_ASSERT(chosen);
                 UNIT_ASSERT_VALUES_EQUAL(chosen->GetCommittedStorageConfig().GetFingerprint(), base->GetFingerprint());
                 UNIT_ASSERT_VALUES_EQUAL(chosen->GetCommitPendingFingerprint(), g4.GetFingerprint());
                 UNIT_ASSERT_VALUES_EQUAL(chosen->GetAcceptedBallot().SerializeAsString(), nextRound.SerializeAsString());
                 auto recovered = nextRound;
                 recovered.SetRound(nextRound.GetRound() + 1);
-                const auto prepared = receive(send(new TWrite(path, recovered, std::nullopt)));
+                const auto prepared = receive(send(NActors::NewEvent<TWrite>(path, recovered, std::nullopt)));
                 UNIT_ASSERT(prepared);
                 UNIT_ASSERT_VALUES_EQUAL(prepared->GetCommitPendingFingerprint(), g4.GetFingerprint());
-                receive(send(new TWrite(path, recovered, x)), true);
-                receive(send(new TWrite(path, recovered, x, true)), true);
-                receive(send(new TWrite(path, recovered, g4)));
+                receive(send(NActors::NewEvent<TWrite>(path, recovered, x)), true);
+                receive(send(NActors::NewEvent<TWrite>(path, recovered, x, true)), true);
+                receive(send(NActors::NewEvent<TWrite>(path, recovered, g4)));
                 const auto g5 = childOf(g4, 5);
-                const auto child = receive(send(new TWrite(path, recovered, g5)));
+                const auto child = receive(send(NActors::NewEvent<TWrite>(path, recovered, g5)));
                 UNIT_ASSERT(child && child->GetCommitPendingFingerprint().empty());
                 UNIT_ASSERT_VALUES_EQUAL(child->GetCommittedStorageConfig().GetFingerprint(), g4.GetFingerprint());
                 UNIT_ASSERT_VALUES_EQUAL(child->GetProposedStorageConfig().GetFingerprint(), g5.GetFingerprint());
                 ui32 writes = 0;
                 auto observeWrites = runtime.AddObserver<NPDisk::TEvWriteMetadata>([&](const auto&) { ++writes; });
-                receive(send(new TWrite(path, nextRound, g4, true)), true, recovered.GetRound());
+                receive(send(NActors::NewEvent<TWrite>(path, nextRound, g4, true)), true, recovered.GetRound());
                 {
                     auto uncertain = runtime.AddObserver<NPDisk::TEvReadMetadataResult>([](auto& ev) { ev->Get()->Uncertain = true; });
-                    const auto edge = send(new TWrite(path, recovered, g4, true));
+                    const auto edge = send(NActors::NewEvent<TWrite>(path, recovered, g4, true));
                     const auto result = runtime.GrabEdgeEventRethrow<TResult>(edge);
                     UNIT_ASSERT(result && result->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::ERROR);
                     UNIT_ASSERT(!result->Get()->Rejected && !result->Get()->Record);
                 }
-                const auto duplicate = receive(send(new TWrite(path, recovered, g4, true)));
+                const auto duplicate = receive(send(NActors::NewEvent<TWrite>(path, recovered, g4, true)));
                 UNIT_ASSERT(duplicate);
                 UNIT_ASSERT_VALUES_EQUAL(duplicate->SerializeAsString(), child->SerializeAsString());
                 UNIT_ASSERT_VALUES_EQUAL(writes, 0u);
-                const auto pending = receive(send(new TWrite(path, recovered, g5, true)));
+                const auto pending = receive(send(NActors::NewEvent<TWrite>(path, recovered, g5, true)));
                 UNIT_ASSERT(pending && pending->GetCommitPendingFingerprint() == g5.GetFingerprint());
                 UNIT_ASSERT_VALUES_EQUAL(writes, 1u);
-                const auto repeated = receive(send(new TWrite(path, recovered, g5, true)));
+                const auto repeated = receive(send(NActors::NewEvent<TWrite>(path, recovered, g5, true)));
                 UNIT_ASSERT(repeated);
                 UNIT_ASSERT_VALUES_EQUAL(repeated->SerializeAsString(), pending->SerializeAsString());
                 UNIT_ASSERT_VALUES_EQUAL(writes, 1u);
                 const auto later = childOf(childOf(g5, 6), 7);
-                const auto advanced = receive(send(new TWrite(path, recovered, later, true)));
+                const auto advanced = receive(send(NActors::NewEvent<TWrite>(path, recovered, later, true)));
                 UNIT_ASSERT(advanced);
                 UNIT_ASSERT_VALUES_EQUAL(advanced->GetCommittedStorageConfig().GetFingerprint(), g4.GetFingerprint());
                 UNIT_ASSERT_VALUES_EQUAL(advanced->GetCommitPendingFingerprint(), later.GetFingerprint());
@@ -1859,27 +1859,27 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             }
             auto pending = initial;
             pending.MutableProposedStorageConfig()->CopyFrom(x);
-            receive(send(new TWrite(path, pending)));
-            receive(send(new TWrite(path, oldRoot, std::nullopt)), true);
-            receive(send(new TWrite(path, initial)));
+            receive(send(NActors::NewEvent<TWrite>(path, pending)));
+            receive(send(NActors::NewEvent<TWrite>(path, oldRoot, std::nullopt)), true);
+            receive(send(NActors::NewEvent<TWrite>(path, initial)));
             const TString snapshot = initial.SerializeAsString();
             TBlockEvents<NPDisk::TEvWriteMetadata> legacyWrites(runtime, [&](const auto& ev) {
                 return TStringBuf(ev->Get()->Metadata) == snapshot;
             });
-            const auto legacy = send(new TWrite(path, initial));
-            const auto republish = send(new TWrite(path, initial, true));
+            const auto legacy = send(NActors::NewEvent<TWrite>(path, initial));
+            const auto republish = send(NActors::NewEvent<TWrite>(path, initial, true));
             runtime.WaitFor("two legacy snapshots", [&] { return legacyWrites.size() == 2; });
             legacyWrites.Stop();
             for (const auto& invalidId : {TActorId{}, warden}) {
                 auto invalid = oldRoot;
                 ActorIdToProto(invalidId, invalid.MutableRootId());
-                receive(send(new TWrite(path, invalid, std::nullopt)), true);
+                receive(send(NActors::NewEvent<TWrite>(path, invalid, std::nullopt)), true);
             }
             auto incomplete = oldRoot;
             incomplete.MutableRootId()->ClearRawX2();
-            receive(send(new TWrite(path, incomplete, std::nullopt)), true);
-            receive(send(new TWrite(path, oldRoot, x)), true);
-            receive(send(new TWrite(path, oldRoot, std::nullopt)));
+            receive(send(NActors::NewEvent<TWrite>(path, incomplete, std::nullopt)), true);
+            receive(send(NActors::NewEvent<TWrite>(path, oldRoot, x)), true);
+            receive(send(NActors::NewEvent<TWrite>(path, oldRoot, std::nullopt)));
             {
                 bool injected = false;
                 auto fallback = runtime.AddObserver<NPDisk::TEvReadMetadataResult>([&](auto& ev) {
@@ -1889,7 +1889,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                         injected = true;
                     }
                 });
-                const auto edge = send(new TWrite(path, oldRoot, x));
+                const auto edge = send(NActors::NewEvent<TWrite>(path, oldRoot, x));
                 const auto result = runtime.GrabEdgeEventRethrow<TResult>(edge);
                 UNIT_ASSERT(result && injected);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::ERROR);
@@ -1898,13 +1898,13 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             auto wrongParent = x;
             wrongParent.MutablePrevConfig()->SetFingerprint("another parent");
             NStorage::TDistributedConfigKeeper::UpdateFingerprint(&wrongParent);
-            receive(send(new TWrite(path, oldRoot, wrongParent)), true);
-            receive(send(new TWrite(path, oldRoot, x)));
-            receive(send(new TWrite(path, oldRoot, x)));
-            receive(send(new TWrite(path, oldRoot, y)), true);
+            receive(send(NActors::NewEvent<TWrite>(path, oldRoot, wrongParent)), true);
+            receive(send(NActors::NewEvent<TWrite>(path, oldRoot, x)));
+            receive(send(NActors::NewEvent<TWrite>(path, oldRoot, x)));
+            receive(send(NActors::NewEvent<TWrite>(path, oldRoot, y)), true);
             TBlockEvents<NPDisk::TEvWriteMetadata> delayed(runtime,
                 [](const auto& ev) { return ev->Get()->ExpectedMetadata.has_value(); });
-            const auto stale = send(new TWrite(path, oldRoot, x));
+            const auto stale = send(NActors::NewEvent<TWrite>(path, oldRoot, x));
             runtime.WaitFor("old root's conditional write", [&] { return !delayed.empty(); });
             delayed.Stop();
             checkNewRoot();
@@ -1948,7 +1948,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             const auto warden = MakeBlobStorageNodeWardenID(runtime.GetNodeId(0));
             const auto edge = runtime.AllocateEdgeActor();
             const auto write = [&](TWrite* request, bool rejected = false) {
-                runtime.Send(new IEventHandle(warden, edge, request));
+                runtime.Send(IEventHandle::Create(warden, edge, request));
                 const auto result = runtime.GrabEdgeEventRethrow<TResult>(edge);
                 UNIT_ASSERT(result);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, rejected
@@ -1962,11 +1962,11 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 config->MutableSelfManagementConfig()->SetEnabled(true);
                 config->MutableSelfManagementConfig()->SetEnableDistconfCommitBarrier(true);
                 NStorage::TDistributedConfigKeeper::UpdateFingerprint(config);
-                write(new TWrite(path, std::move(voting), true), true);
-                runtime.Send(new IEventHandle(warden, edge, new NStorage::TEvNodeWardenReadMetadata(path)));
+                write(NActors::NewEvent<TWrite>(path, std::move(voting), true), true);
+                runtime.Send(IEventHandle::Create(warden, edge, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)));
                 const auto empty = runtime.GrabEdgeEventRethrow<NStorage::TEvNodeWardenReadMetadataResult>(edge);
                 UNIT_ASSERT(empty && empty->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::NO_METADATA);
-                write(new TWrite(path, initial));
+                write(NActors::NewEvent<TWrite>(path, initial));
                 const auto checkForeignCheckpoints = [&] {
                     for (bool differentAssembly : {false, true}) {
                         auto parent = published.GetCommittedStorageConfig();
@@ -1980,7 +1980,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&parent);
                         TPDiskMetadataRecord foreign;
                         *foreign.MutableCommittedStorageConfig() = successor(parent);
-                        write(new TWrite(path, std::move(foreign), true), true);
+                        write(NActors::NewEvent<TWrite>(path, std::move(foreign), true), true);
                     }
                 };
                 checkForeignCheckpoints();
@@ -1993,7 +1993,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                     *proposed = successor(*config);
                     proposed->SetConfigComposite(TString(8_MB, 'x'));
                     NStorage::TDistributedConfigKeeper::UpdateFingerprint(proposed);
-                    runtime.Send(new IEventHandle(warden, edge, new TWrite(path, std::move(oversized), true)));
+                    runtime.Send(IEventHandle::Create(warden, edge, NActors::NewEvent<TWrite>(path, std::move(oversized), true)));
                     const auto failed = runtime.GrabEdgeEventRethrow<TResult>(edge);
                     UNIT_ASSERT(failed && failed->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::ERROR);
                     UNIT_ASSERT(!failed->Get()->Rejected && !failed->Get()->Record);
@@ -2003,22 +2003,22 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 }
                 auto previous = promise;
                 previous.SetRound(7);
-                write(new TWrite(path, previous, std::nullopt));
+                write(NActors::NewEvent<TWrite>(path, previous, std::nullopt));
                 checkForeignCheckpoints();
                 TBlockEvents<NPDisk::TEvWriteMetadata> delayed(runtime,
                     [](const auto& ev) { return ev->Get()->ExpectedMetadata.has_value(); });
                 const auto attempt = runtime.AllocateEdgeActor();
-                runtime.Send(new IEventHandle(warden, attempt, new TWrite(path, published, true)));
+                runtime.Send(IEventHandle::Create(warden, attempt, NActors::NewEvent<TWrite>(path, published, true)));
                 runtime.WaitFor("checkpoint CAS", [&] { return !delayed.empty(); });
                 delayed.Stop();
-                write(new TWrite(path, promise, std::nullopt));
+                write(NActors::NewEvent<TWrite>(path, promise, std::nullopt));
                 delayed.Unblock();
                 auto race = runtime.GrabEdgeEventRethrow<TResult>(attempt);
                 UNIT_ASSERT(race && race->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::ERROR);
                 UNIT_ASSERT(!race->Get()->Rejected && !race->Get()->Record);
-                write(new TWrite(path, published, true));
-                write(new TWrite(path, promise, next));
-                const auto chosen = write(new TWrite(path, promise, next, true));
+                write(NActors::NewEvent<TWrite>(path, published, true));
+                write(NActors::NewEvent<TWrite>(path, promise, next));
+                const auto chosen = write(NActors::NewEvent<TWrite>(path, promise, next, true));
                 UNIT_ASSERT(chosen);
                 UNIT_ASSERT_VALUES_EQUAL(chosen->GetCommitPendingFingerprint(), next.GetFingerprint());
                 UNIT_ASSERT_VALUES_EQUAL(chosen->GetCommittedStorageConfig().GetFingerprint(), published.GetCommittedStorageConfig().GetFingerprint());
@@ -2026,8 +2026,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             }
             auto stale = promise;
             stale.SetRound(7);
-            write(new TWrite(path, stale, std::nullopt), true);
-            const auto accepted = write(new TWrite(path, promise, next));
+            write(NActors::NewEvent<TWrite>(path, stale, std::nullopt), true);
+            const auto accepted = write(NActors::NewEvent<TWrite>(path, promise, next));
             UNIT_ASSERT(accepted && accepted->GetAcceptedBallot().GetRound() == 8);
             UNIT_ASSERT_VALUES_EQUAL(accepted->GetCommitPendingFingerprint(), next.GetFingerprint());
             UNIT_ASSERT_VALUES_EQUAL(accepted->GetCommittedStorageConfig().GetFingerprint(), published.GetCommittedStorageConfig().GetFingerprint());
@@ -2036,30 +2036,30 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             config->CopyFrom(next);
             config->SetSelfAssemblyUUID("conflicting value");
             NStorage::TDistributedConfigKeeper::UpdateFingerprint(config);
-            write(new TWrite(path, checkpoint, true), true);
+            write(NActors::NewEvent<TWrite>(path, checkpoint, true), true);
             const auto child = successor(next);
             config->CopyFrom(child);
             config->SetConfigComposite(TString(8_MB, 'x'));
             NStorage::TDistributedConfigKeeper::UpdateFingerprint(config);
-            runtime.Send(new IEventHandle(warden, edge, new TWrite(path, checkpoint, true)));
+            runtime.Send(IEventHandle::Create(warden, edge, NActors::NewEvent<TWrite>(path, checkpoint, true)));
             const auto full = runtime.GrabEdgeEventRethrow<TResult>(edge);
             UNIT_ASSERT(full && full->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::ERROR && !full->Get()->Rejected);
             UNIT_ASSERT(!full->Get()->Record && full->Get()->CheckpointRetry == NStorage::ECheckpointRetry::TryNext);
             config->CopyFrom(successor(child));
-            write(new TWrite(path, checkpoint, true), true);
-            const auto stillAccepted = write(new TWrite(path, published, true));
+            write(NActors::NewEvent<TWrite>(path, checkpoint, true), true);
+            const auto stillAccepted = write(NActors::NewEvent<TWrite>(path, published, true));
             UNIT_ASSERT(stillAccepted);
             UNIT_ASSERT_VALUES_EQUAL(stillAccepted->GetAcceptedBallot().SerializeAsString(), promise.SerializeAsString());
             UNIT_ASSERT_VALUES_EQUAL(stillAccepted->GetProposedStorageConfig().GetFingerprint(), next.GetFingerprint());
             TBlockEvents<NPDisk::TEvWriteMetadata> delayed(runtime,
                 [](const auto& ev) { return ev->Get()->ExpectedMetadata.has_value(); });
             const auto attempt = runtime.AllocateEdgeActor();
-            runtime.Send(new IEventHandle(warden, attempt, new TWrite(path, promise, child)));
+            runtime.Send(IEventHandle::Create(warden, attempt, NActors::NewEvent<TWrite>(path, promise, child)));
             runtime.WaitFor("child accept CAS", [&] { return !delayed.empty(); });
             delayed.Stop();
             config->CopyFrom(next);
-            write(new TWrite(path, checkpoint, true));
-            const auto state = write(new TWrite(path, promise, std::nullopt));
+            write(NActors::NewEvent<TWrite>(path, checkpoint, true));
+            const auto state = write(NActors::NewEvent<TWrite>(path, promise, std::nullopt));
             UNIT_ASSERT(state && !state->HasAcceptedBallot() && !state->HasProposedStorageConfig());
             UNIT_ASSERT_VALUES_EQUAL(state->GetPromisedBallot().SerializeAsString(), promise.SerializeAsString());
             UNIT_ASSERT_VALUES_EQUAL(state->GetCommittedStorageConfig().GetFingerprint(), next.GetFingerprint());
@@ -2069,7 +2069,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             UNIT_ASSERT_VALUES_EQUAL(recovered->Get()->Record->GetAcceptedBallot().SerializeAsString(), promise.SerializeAsString());
             UNIT_ASSERT_VALUES_EQUAL(recovered->Get()->Record->GetProposedStorageConfig().GetFingerprint(), child.GetFingerprint());
             config->CopyFrom(successor(child));
-            const auto advanced = write(new TWrite(path, checkpoint, true));
+            const auto advanced = write(NActors::NewEvent<TWrite>(path, checkpoint, true));
             UNIT_ASSERT(advanced && !advanced->HasAcceptedBallot() && !advanced->HasProposedStorageConfig());
             UNIT_ASSERT_VALUES_EQUAL(advanced->GetCommittedStorageConfig().GetFingerprint(), config->GetFingerprint());
             UNIT_ASSERT_VALUES_EQUAL(advanced->GetPromisedBallot().SerializeAsString(), promise.SerializeAsString());
@@ -2092,7 +2092,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             if (request->Vote) {
                 request->Vote->VotingCluster.emplace("assembly");
             }
-            runtime.Send(new IEventHandle(warden, client, request));
+            runtime.Send(IEventHandle::Create(warden, client, request));
             const auto result = runtime.GrabEdgeEventRethrow<TResult>(client);
             UNIT_ASSERT(result && result->Get()->Outcome == (rejected ? EOutcome::ERROR : EOutcome::OK));
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Rejected, rejected);
@@ -2113,30 +2113,30 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         const auto initial = next({}, false);
         const auto active = next(initial, true);
         const auto disabled = next(active, false);
-        write(new TWrite(path, initial));
-        write(new TWrite(path, active, true));
+        write(NActors::NewEvent<TWrite>(path, initial));
+        write(NActors::NewEvent<TWrite>(path, active, true));
         TConfigBallot ballot;
         ballot.SetRound(8);
         ActorIdToProto(TActorId(1, 0, 256, 1), ballot.MutableRootId());
-        write(new TWrite(path, ballot, std::nullopt));
+        write(NActors::NewEvent<TWrite>(path, ballot, std::nullopt));
         const auto accepted = next(active, minority);
-        write(new TWrite(path, ballot, accepted.GetCommittedStorageConfig()));
+        write(NActors::NewEvent<TWrite>(path, ballot, accepted.GetCommittedStorageConfig()));
         if (minority) {
-            auto pending = write(new TWrite(path, ballot, std::nullopt));
+            auto pending = write(NActors::NewEvent<TWrite>(path, ballot, std::nullopt));
             pending->SetCommitPendingFingerprint(accepted.GetCommittedStorageConfig().GetFingerprint());
             UNIT_ASSERT(!NStorage::StageLegacyCheckpoint(*pending, disabled.GetCommittedStorageConfig()));
         }
         auto foreign = disabled;
         foreign.MutableCommittedStorageConfig()->SetClusterUUID("foreign");
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(foreign.MutableCommittedStorageConfig());
-        write(new TWrite(path, foreign, true), true);
-        const auto clean = write(new TWrite(path, disabled, true));
+        write(NActors::NewEvent<TWrite>(path, foreign, true), true);
+        const auto clean = write(NActors::NewEvent<TWrite>(path, disabled, true));
         UNIT_ASSERT(clean && clean->SerializeAsString() == disabled.SerializeAsString());
-        write(new TWrite(path, ballot, std::nullopt), true);
+        write(NActors::NewEvent<TWrite>(path, ballot, std::nullopt), true);
         auto proposal = disabled;
         *proposal.MutableProposedStorageConfig() = next(disabled, false).GetCommittedStorageConfig();
-        write(new TWrite(path, proposal));
-        write(new TWrite(path, disabled, true), true);
+        write(NActors::NewEvent<TWrite>(path, proposal));
+        write(NActors::NewEvent<TWrite>(path, disabled, true), true);
     }
 
     Y_UNIT_TEST(OfflineMetadataReadRejectsUncertainRecord) {
@@ -2163,23 +2163,23 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             });
             using TWrite = NStorage::TEvNodeWardenWriteMetadata;
             const auto write = [&](TWrite* request) {
-                runtime.Send(new IEventHandle(warden, edge, request));
+                runtime.Send(IEventHandle::Create(warden, edge, request));
                 const auto reply = runtime.GrabEdgeEventRethrow<NStorage::TEvNodeWardenWriteMetadataResult>(edge, TDuration::Seconds(30));
                 UNIT_ASSERT(reply && reply->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
             };
-            write(new TWrite(path, record));
+            write(NActors::NewEvent<TWrite>(path, record));
             auto* promise = record.MutablePromisedBallot();
             promise->SetRound(8);
             ActorIdToProto(TActorId(1, 0, 256, 1), promise->MutableRootId());
-            write(new TWrite(path, *promise, std::nullopt));
+            write(NActors::NewEvent<TWrite>(path, *promise, std::nullopt));
             auto* proposal = record.MutableProposedStorageConfig();
             proposal->SetGeneration(42);
             NStorage::SetStorageConfigParent(*proposal, *base);
             NStorage::TDistributedConfigKeeper::UpdateFingerprint(proposal);
             record.MutableAcceptedBallot()->CopyFrom(record.GetPromisedBallot());
-            write(new TWrite(path, *promise, *proposal));
+            write(NActors::NewEvent<TWrite>(path, *promise, *proposal));
             UNIT_ASSERT(disk);
-            runtime.Send(new IEventHandle(disk, edge, new NPDisk::TEvYardControl(NPDisk::TEvYardControl::GetPDiskPointer, nullptr)));
+            runtime.Send(IEventHandle::Create(disk, edge, NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::GetPDiskPointer, nullptr)));
             auto pointer = runtime.GrabEdgeEventRethrow<NPDisk::TEvYardControlResult>(edge, TDuration::Seconds(30));
             UNIT_ASSERT(pointer && pointer->Get()->Status == NKikimrProto::OK);
             auto* pdisk = reinterpret_cast<NPDisk::TPDisk*>(pointer->Get()->Cookie);
@@ -2220,7 +2220,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         // The stranding decorator holds simulated progress until this request
         // completes. Unlike periodic metrics, metadata reads wait for startup.
         const auto sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(pdisk, sender, new NPDisk::TEvReadMetadata()));
+        runtime.Send(IEventHandle::Create(pdisk, sender, NActors::NewEvent<NPDisk::TEvReadMetadata>()));
         const auto response = runtime.GrabEdgeEventRethrow<NPDisk::TEvReadMetadataResult>(sender);
         const auto outcome = response->Get()->Outcome;
         UNIT_ASSERT_C(outcome == NPDisk::EPDiskMetadataOutcome::OK
@@ -2347,8 +2347,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
 
         auto applyConfig = [&](std::shared_ptr<const NKikimrBlobStorage::TStorageConfig> config) {
             const TActorId sender = runtime.AllocateEdgeActor();
-            runtime.Send(new IEventHandle(nodeWarden, sender,
-                new TEvNodeWardenStorageConfig(std::move(config), true, nullptr)));
+            runtime.Send(IEventHandle::Create(nodeWarden, sender,
+                NActors::NewEvent<TEvNodeWardenStorageConfig>(std::move(config), true, nullptr)));
             runtime.WaitForEdgeEvents([](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
                 return ev->GetTypeRewrite() == TEvBlobStorage::EvNodeWardenStorageConfigConfirm;
             }, {sender});
@@ -2429,14 +2429,14 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             }
             bridgeInfo->Piles[0].IsPrimary = true;
             bridgeInfo->PrimaryPile = bridgeInfo->SelfNodePile = &bridgeInfo->Piles[0];
-            runtime.Send(new IEventHandle(nodeWarden, sender,
-                new TEvNodeWardenStorageConfig(current, true, std::move(bridgeInfo))));
+            runtime.Send(IEventHandle::Create(nodeWarden, sender,
+                NActors::NewEvent<TEvNodeWardenStorageConfig>(current, true, std::move(bridgeInfo))));
             runtime.WaitForEdgeEvents([](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
                 return ev->GetTypeRewrite() == TEvBlobStorage::EvNodeWardenStorageConfigConfirm;
             }, {sender});
         };
         auto checkReplicas = [&](IEventBase* request, size_t expectedGroups) {
-            runtime.Send(new IEventHandle(MakeStateStorageProxyID(), sender, request));
+            runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), sender, request));
             auto response = runtime.GrabEdgeEventRethrow<TEvStateStorage::TEvResolveReplicasList>(sender);
             UNIT_ASSERT_VALUES_EQUAL(response->Get()->ReplicaGroups.size(), expectedGroups);
             for (ui32 pile = 0; pile < expectedGroups; ++pile) {
@@ -2447,21 +2447,21 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             }
         };
         auto checkAllReplicas = [&](size_t expectedGroups) {
-            checkReplicas(new TEvStateStorage::TEvResolveReplicas(tabletId), expectedGroups);
-            checkReplicas(new TEvStateStorage::TEvResolveBoard("/Root/database"), expectedGroups);
-            checkReplicas(new TEvStateStorage::TEvResolveSchemeBoard("/Root/database"), expectedGroups);
+            checkReplicas(NActors::NewEvent<TEvStateStorage::TEvResolveReplicas>(tabletId), expectedGroups);
+            checkReplicas(NActors::NewEvent<TEvStateStorage::TEvResolveBoard>("/Root/database"), expectedGroups);
+            checkReplicas(NActors::NewEvent<TEvStateStorage::TEvResolveSchemeBoard>("/Root/database"), expectedGroups);
         };
 
         // The second node has no NodeWarden or replicas. Boot must use the live pile alone.
         applyConfig(config);
         checkAllReplicas(1);
         TEvStateStorage::TProxyOptions options(TEvStateStorage::TProxyOptions::SigSync);
-        runtime.Send(new IEventHandle(MakeStateStorageProxyID(), sender,
-            new TEvStateStorage::TEvLookup(tabletId, 0, options)));
+        runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), sender,
+            NActors::NewEvent<TEvStateStorage::TEvLookup>(tabletId, 0, options)));
         auto lookup = runtime.GrabEdgeEventRethrow<TEvStateStorage::TEvInfo>(sender);
         UNIT_ASSERT_VALUES_EQUAL(lookup->Get()->Status, NKikimrProto::NODATA);
-        runtime.Send(new IEventHandle(MakeStateStorageProxyID(), sender,
-            new TEvStateStorage::TEvLock(tabletId, 0, sender, 1, lookup->Get()->Signature, options)));
+        runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), sender,
+            NActors::NewEvent<TEvStateStorage::TEvLock>(tabletId, 0, sender, 1, lookup->Get()->Signature, options)));
         auto locked = runtime.GrabEdgeEventRethrow<TEvStateStorage::TEvInfo>(sender);
         UNIT_ASSERT_VALUES_EQUAL(locked->Get()->Status, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(locked->Get()->CurrentGeneration, 1);
@@ -2473,7 +2473,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         const auto replica = boardInfo->RingGroups.front().Rings.front().Replicas.front();
         const ui64 schemeShardId = MakeTabletID(false, 0x840000);
         using namespace NSchemeBoard;
-        runtime.Send(new IEventHandle(replica, sender, new NInternalEvents::TEvHandshakeRequest(schemeShardId, 1)));
+        runtime.Send(IEventHandle::Create(replica, sender, new NInternalEvents::TEvHandshakeRequest(schemeShardId, 1)));
         UNIT_ASSERT(runtime.GrabEdgeEventRethrow<NInternalEvents::TEvHandshakeResponse>(sender, TDuration::Seconds(10)));
 
         NKikimrScheme::TEvDescribeSchemeResult describe;
@@ -2493,12 +2493,12 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         domain->SetSchemeShard(schemeShardId);
         domain->SetPathId(1);
         auto description = MakeOpaquePathDescription("", describe);
-        auto update = std::make_unique<NInternalEvents::TEvUpdateBuilder>(schemeShardId, 1, description);
+        auto update = NActors::MakeEventUnique<NInternalEvents::TEvUpdateBuilder>(schemeShardId, 1, description);
         update->SetDescribeSchemeResultSerialized(std::move(description.DescribeSchemeResultSerialized));
         update->Record.SetNeedAck(true);
-        runtime.Send(new IEventHandle(replica, sender, update.release()));
+        runtime.Send(IEventHandle::Create(replica, sender, update.release()));
         UNIT_ASSERT(runtime.GrabEdgeEventRethrow<NSchemeshardEvents::TEvUpdateAck>(sender, TDuration::Seconds(10)));
-        runtime.Send(new IEventHandle(replica, sender, new NInternalEvents::TEvCommitRequest(schemeShardId, 1)));
+        runtime.Send(IEventHandle::Create(replica, sender, new NInternalEvents::TEvCommitRequest(schemeShardId, 1)));
         UNIT_ASSERT(runtime.GrabEdgeEventRethrow<NInternalEvents::TEvCommitResponse>(sender, TDuration::Seconds(10)));
 
         auto cacheConfig = MakeIntrusive<NSchemeCache::TSchemeCacheConfig>();
@@ -2511,8 +2511,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         entry.Path = {"Root", "database"};
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
         entry.SyncVersion = true;
-        runtime.Send(new IEventHandle(schemeCache, sender,
-            new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.Release())), 0, true);
+        runtime.Send(IEventHandle::Create(schemeCache, sender,
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(navigate.Release())), 0, true);
         const auto result = runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(sender,
             TDuration::Seconds(10));
         UNIT_ASSERT(result);
@@ -2551,7 +2551,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
 
         void Handle(NPDisk::TEvSlay::TPtr ev) {
             const auto *msg = ev->Get();
-            Send(Observer, new NPDisk::TEvSlay(msg->VDiskId, msg->SlayOwnerRound, msg->PDiskId, msg->VSlotId));
+            Send(Observer, NActors::NewEvent<NPDisk::TEvSlay>(msg->VDiskId, msg->SlayOwnerRound, msg->PDiskId, msg->VSlotId));
         }
 
         STRICT_STFUNC(StateFunc,
@@ -2612,7 +2612,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
 
     void StopMetadataTestPDisk(TTestActorSystem& runtime, TActorId pdisk) {
         const auto poison = runtime.WaitForEdgeActorEvent<TEvents::TEvPoison>(pdisk, false);
-        runtime.Send(new IEventHandle(poison->Sender, pdisk, new TEvents::TEvPoisonTaken, 0, poison->Cookie), 1);
+        runtime.Send(IEventHandle::Create(poison->Sender, pdisk, NActors::NewEvent<TEvents::TEvPoisonTaken>(), 0, poison->Cookie), 1);
         runtime.Sim([&] { return runtime.HasImmediateEvents(); });
     }
 
@@ -2630,8 +2630,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         record.MutableCommittedStorageConfig()->SetGeneration(generation);
         TString data;
         UNIT_ASSERT(record.SerializeToString(&data));
-        runtime.Send(new IEventHandle(request.Sender, pdisk,
-            new NPDisk::TEvReadMetadataResult(TRcBuf(std::move(data)), 123)), 1);
+        runtime.Send(IEventHandle::Create(request.Sender, pdisk,
+            NActors::NewEvent<NPDisk::TEvReadMetadataResult>(TRcBuf(std::move(data)), 123)), 1);
     }
 
     CUSTOM_UNIT_TEST(FailedCheckpointCASRetriesAcceptedValue) {
@@ -2663,21 +2663,21 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         UNIT_ASSERT(NStorage::ApplyConfigBallot(old, ballot, nullptr));
         UNIT_ASSERT(NStorage::ApplyConfigBallot(old, ballot, published));
         const auto client = runtime.AllocateEdgeActor(1);
-        runtime.Send(new IEventHandle(warden, client, new TWrite(path, next, true)), 1);
+        runtime.Send(IEventHandle::Create(warden, client, NActors::NewEvent<TWrite>(path, next, true)), 1);
         const auto guarded = runtime.WaitForEdgeActorEvent<NPDisk::TEvWriteMetadata>(pdisk, false);
         UNIT_ASSERT(guarded->Get()->Guard);
-        runtime.Send(new IEventHandle(guarded->Sender, pdisk,
-            new NPDisk::TEvWriteMetadataResult(EOutcome::ERROR, id, true)), 1);
+        runtime.Send(IEventHandle::Create(guarded->Sender, pdisk,
+            NActors::NewEvent<NPDisk::TEvWriteMetadataResult>(EOutcome::ERROR, id, true)), 1);
         const auto read = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
-        runtime.Send(new IEventHandle(read->Sender, pdisk,
-            new NPDisk::TEvReadMetadataResult(TRcBuf(old.SerializeAsString()), id)), 1);
+        runtime.Send(IEventHandle::Create(read->Sender, pdisk,
+            NActors::NewEvent<NPDisk::TEvReadMetadataResult>(TRcBuf(old.SerializeAsString()), id)), 1);
         const auto cas = runtime.WaitForEdgeActorEvent({client, pdisk});
         UNIT_ASSERT_VALUES_EQUAL(cas->GetTypeRewrite(), NPDisk::TEvWriteMetadata::EventType);
         const auto& update = *cas->Get<NPDisk::TEvWriteMetadata>();
         UNIT_ASSERT(update.ExpectedMetadata && TStringBuf(*update.ExpectedMetadata) == old.SerializeAsString());
         UNIT_ASSERT(NStorage::ApplyConfigCheckpoint(old, *published));
         UNIT_ASSERT(TStringBuf(update.Metadata) == old.SerializeAsString());
-        runtime.Send(new IEventHandle(cas->Sender, pdisk, new NPDisk::TEvWriteMetadataResult(EOutcome::ERROR, id, true)), 1);
+        runtime.Send(IEventHandle::Create(cas->Sender, pdisk, NActors::NewEvent<NPDisk::TEvWriteMetadataResult>(EOutcome::ERROR, id, true)), 1);
         const auto result = runtime.WaitForEdgeActorEvent<TResult>(client);
         UNIT_ASSERT(result->Get()->Outcome == EOutcome::ERROR && !result->Get()->Rejected);
         UNIT_ASSERT(result->Get()->CheckpointRetry == ERetry::RetryAccepted);
@@ -2736,10 +2736,10 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             NStorage::TDistributedConfigKeeper::UpdateFingerprint(config);
             for (std::optional<ui64> guid : {std::optional<ui64>{}, std::optional<ui64>{id + 1}}) {
                 const auto client = runtime.AllocateEdgeActor(1);
-                runtime.Send(new IEventHandle(warden, client, new TWrite(path, checkpoint, true)), 1);
+                runtime.Send(IEventHandle::Create(warden, client, NActors::NewEvent<TWrite>(path, checkpoint, true)), 1);
                 const auto read = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
-                runtime.Send(new IEventHandle(read->Sender, pdisk,
-                    new NPDisk::TEvReadMetadataResult(EOutcome::NO_METADATA, guid)), 1);
+                runtime.Send(IEventHandle::Create(read->Sender, pdisk,
+                    NActors::NewEvent<NPDisk::TEvReadMetadataResult>(EOutcome::NO_METADATA, guid)), 1);
                 const auto failed = runtime.WaitForEdgeActorEvent<TResult>(client);
                 UNIT_ASSERT(failed->Get()->Outcome == EOutcome::ERROR);
                 UNIT_ASSERT_VALUES_EQUAL(failed->Get()->Rejected, guid.has_value());
@@ -2793,13 +2793,13 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         enum class EReply { Unavailable, NotFresh, Newer, Advance, Confirmed };
         const auto attempt = [&](EReply reply) {
             const auto client = runtime.AllocateEdgeActor(1);
-            runtime.Send(new IEventHandle(warden, client, new TWrite(path, checkpoint, true)), 1);
+            runtime.Send(IEventHandle::Create(warden, client, NActors::NewEvent<TWrite>(path, checkpoint, true)), 1);
             if (state == EReplicaState::MissedVotingExit) {
                 const auto guarded = runtime.WaitForEdgeActorEvent<NPDisk::TEvWriteMetadata>(pdisk, false);
                 const TRcBuf current(original);
                 UNIT_ASSERT(guarded->Get()->Guard && !guarded->Get()->Guard(&current));
-                runtime.Send(new IEventHandle(guarded->Sender, pdisk,
-                    new NPDisk::TEvWriteMetadataResult(EOutcome::ERROR, id, true)), 1);
+                runtime.Send(IEventHandle::Create(guarded->Sender, pdisk,
+                    NActors::NewEvent<NPDisk::TEvWriteMetadataResult>(EOutcome::ERROR, id, true)), 1);
             }
             const auto read = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
             bool queried = false;
@@ -2821,7 +2821,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                     UNIT_ASSERT(queried && !advanced && reply == EReply::Advance);
                     UNIT_ASSERT(request.GetAdvanceGeneration().GetRestoreVoterBase().GetFingerprint() == config->GetFingerprint());
                     advanced = true;
-                    runtime.Send(new IEventHandle(ev->Sender, warden, result.release()), node);
+                    runtime.Send(IEventHandle::Create(ev->Sender, warden, result.release()), node);
                     return false;
                 }
                 UNIT_ASSERT(request.GetQueryConfig().GetRequireFresh());
@@ -2836,14 +2836,14 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                     query->MutableConfig()->SetGeneration(config->GetGeneration() + 1);
                     NStorage::TDistributedConfigKeeper::UpdateFingerprint(query->MutableConfig());
                 }
-                runtime.Send(new IEventHandle(ev->Sender, warden, result.release()), node);
+                runtime.Send(IEventHandle::Create(ev->Sender, warden, result.release()), node);
                 return false;
             };
             Y_DEFER { runtime.FilterFunction = {}; };
             auto* result = state == EReplicaState::EmptyAtExit
-                ? new NPDisk::TEvReadMetadataResult(EOutcome::NO_METADATA, id)
-                : new NPDisk::TEvReadMetadataResult(TRcBuf(original), id);
-            runtime.Send(new IEventHandle(read->Sender, pdisk, result), 1);
+                ? NActors::NewEvent<NPDisk::TEvReadMetadataResult>(EOutcome::NO_METADATA, id)
+                : NActors::NewEvent<NPDisk::TEvReadMetadataResult>(TRcBuf(original), id);
+            runtime.Send(IEventHandle::Create(read->Sender, pdisk, result), 1);
             const auto event = runtime.WaitForEdgeActorEvent({client, pdisk});
             UNIT_ASSERT(queried);
             if (reply == EReply::Confirmed) {
@@ -2857,7 +2857,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                     *expected.MutablePromisedBallot() = previous.GetPromisedBallot();
                 }
                 UNIT_ASSERT(TStringBuf(write.Metadata) == expected.SerializeAsString());
-                runtime.Send(new IEventHandle(event->Sender, pdisk, new NPDisk::TEvWriteMetadataResult(EOutcome::OK, id)), 1);
+                runtime.Send(IEventHandle::Create(event->Sender, pdisk, NActors::NewEvent<NPDisk::TEvWriteMetadataResult>(EOutcome::OK, id)), 1);
                 UNIT_ASSERT(runtime.WaitForEdgeActorEvent<TResult>(client)->Get()->Outcome == EOutcome::OK);
             } else {
                 UNIT_ASSERT_VALUES_EQUAL(event->GetTypeRewrite(), TResult::EventType);
@@ -2919,15 +2919,15 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
 
         for (const bool empty : {false, true}) {
             const auto client = runtime.AllocateEdgeActor(1);
-            runtime.Send(new IEventHandle(warden, client, new NStorage::TEvNodeWardenReadMetadata(path)), 1);
+            runtime.Send(IEventHandle::Create(warden, client, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), 1);
             const auto request = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
             NKikimrBlobStorage::TPDiskMetadataRecord record;
             if (!empty) {
                 record.MutableCommittedStorageConfig()->SetGeneration(1);
             }
-            auto read = std::make_unique<NPDisk::TEvReadMetadataResult>(TRcBuf(record.SerializeAsString()), id);
+            auto read = NActors::MakeEventUnique<NPDisk::TEvReadMetadataResult>(TRcBuf(record.SerializeAsString()), id);
             read->Uncertain = true;
-            runtime.Send(new IEventHandle(request->Sender, pdisk, read.release()), 1);
+            runtime.Send(IEventHandle::Create(request->Sender, pdisk, read.release()), 1);
             const auto result = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(client);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::ERROR);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.ByteSizeLong(), 0u);
@@ -2948,12 +2948,12 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             return true;
         };
         const auto retiredRequester = runtime.AllocateEdgeActor(1);
-        runtime.Send(new IEventHandle(warden, retiredRequester, new NStorage::TEvNodeWardenReadMetadata(path)), 1);
+        runtime.Send(IEventHandle::Create(warden, retiredRequester, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), 1);
         const auto blockedRead = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
         runtime.DestroyActor(retiredRequester);
         const auto requester = runtime.AllocateEdgeActor(1);
         for (ui32 attempt = 0; attempt != 100; ++attempt) {
-            runtime.Send(new IEventHandle(warden, requester, new NStorage::TEvNodeWardenReadMetadata(path), 0, attempt), 1);
+            runtime.Send(IEventHandle::Create(warden, requester, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path), 0, attempt), 1);
             const auto response = runtime.WaitForEdgeActorEvent({requester, pdisk});
             UNIT_ASSERT_C(response->GetTypeRewrite() == NStorage::TEvNodeWardenReadMetadataResult::EventType,
                 "a retired reader allowed another physical metadata read");
@@ -2966,7 +2966,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         const auto healthyPDisk = runtime.AllocateEdgeActor(1);
         AddMetadataTestPDisk(runtime, warden, pdiskId + 1, path + "-healthy");
         runtime.RegisterService(MakeBlobStoragePDiskID(1, pdiskId + 1), healthyPDisk);
-        runtime.Send(new IEventHandle(warden, requester, new NStorage::TEvNodeWardenReadMetadata(path + "-healthy")), 1);
+        runtime.Send(IEventHandle::Create(warden, requester, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path + "-healthy")), 1);
         const auto healthyRead = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(healthyPDisk, false);
         ReplyMetadataTestRead(runtime, *healthyRead, healthyPDisk, 7);
         const auto healthyResult = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(requester, false);
@@ -2975,7 +2975,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
 
         ReplyMetadataTestRead(runtime, *blockedRead, pdisk, 8);
         runtime.Sim([&] { return GetMetadataTestPDiskRefs(runtime, warden, pdiskId) != 0; });
-        runtime.Send(new IEventHandle(warden, requester, new NStorage::TEvNodeWardenReadMetadata(path), 0, 101), 1);
+        runtime.Send(IEventHandle::Create(warden, requester, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path), 0, 101), 1);
         const auto freshRead = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
         ReplyMetadataTestRead(runtime, *freshRead, pdisk, 9);
         const auto freshResult = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(requester, false);
@@ -3005,7 +3005,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             NKikimrBlobStorage::TConfigBallot ballot;
             ballot.SetRound(round);
             ActorIdToProto(client, ballot.MutableRootId());
-            runtime.Send(new IEventHandle(warden, client, new TWrite(path, ballot, commit ? config : nullptr, commit),
+            runtime.Send(IEventHandle::Create(warden, client, NActors::NewEvent<TWrite>(path, ballot, commit ? config : nullptr, commit),
                 0, round), 1);
         };
         sendVote(1, false);
@@ -3024,17 +3024,17 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         }
         UNIT_ASSERT_VALUES_EQUAL(GetMetadataTestPDiskRefs(runtime, warden, id), 2);
         for (const auto& actor : {prepare->Sender, commit->Sender}) {
-            runtime.Send(new IEventHandle(actor, pdisk,
-                new NPDisk::TEvReadMetadataResult(NPDisk::EPDiskMetadataOutcome::ERROR, id)), 1);
+            runtime.Send(IEventHandle::Create(actor, pdisk,
+                NActors::NewEvent<NPDisk::TEvReadMetadataResult>(NPDisk::EPDiskMetadataOutcome::ERROR, id)), 1);
             runtime.WaitForEdgeActorEvent<TResult>(client, false);
         }
         sendVote(12, false);
         const auto next = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
         NKikimrBlobStorage::TPDiskMetadataRecord record;
         record.MutableCommittedStorageConfig()->CopyFrom(*config);
-        runtime.Send(new IEventHandle(next->Sender, pdisk, new NPDisk::TEvReadMetadataResult(TRcBuf(record.SerializeAsString()), id)), 1);
+        runtime.Send(IEventHandle::Create(next->Sender, pdisk, NActors::NewEvent<NPDisk::TEvReadMetadataResult>(TRcBuf(record.SerializeAsString()), id)), 1);
         const auto write = runtime.WaitForEdgeActorEvent<NPDisk::TEvWriteMetadata>(pdisk, false);
-        runtime.Send(new IEventHandle(write->Sender, pdisk, new NPDisk::TEvWriteMetadataResult(NPDisk::EPDiskMetadataOutcome::OK, id)), 1);
+        runtime.Send(IEventHandle::Create(write->Sender, pdisk, NActors::NewEvent<NPDisk::TEvWriteMetadataResult>(NPDisk::EPDiskMetadataOutcome::OK, id)), 1);
         const auto result = runtime.WaitForEdgeActorEvent<TResult>(client);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record->GetPromisedBallot().GetRound(), 12u);
@@ -3051,23 +3051,23 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         const auto oldRequester = runtime.AllocateEdgeActor(1);
         const auto requester = runtime.AllocateEdgeActor(1);
         const auto writer = runtime.AllocateEdgeActor(1);
-        runtime.Send(new IEventHandle(warden, oldRequester, new NStorage::TEvNodeWardenReadMetadata(path)), 1);
+        runtime.Send(IEventHandle::Create(warden, oldRequester, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), 1);
         const auto oldRead = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
         NKikimrBlobStorage::TPDiskMetadataRecord record;
         record.MutableCommittedStorageConfig()->SetGeneration(2);
-        runtime.Send(new IEventHandle(warden, writer, new NStorage::TEvNodeWardenWriteMetadata(path, record)), 1);
+        runtime.Send(IEventHandle::Create(warden, writer, NActors::NewEvent<NStorage::TEvNodeWardenWriteMetadata>(path, record)), 1);
         const auto write = runtime.WaitForEdgeActorEvent<NPDisk::TEvWriteMetadata>(pdisk, false);
-        runtime.Send(new IEventHandle(warden, requester, new NStorage::TEvNodeWardenReadMetadata(path)), 1);
+        runtime.Send(IEventHandle::Create(warden, requester, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), 1);
         const auto busy = runtime.WaitForEdgeActorEvent({requester, pdisk});
         UNIT_ASSERT(busy->GetTypeRewrite() == NStorage::TEvNodeWardenReadMetadataResult::EventType);
         UNIT_ASSERT(busy->Get<NStorage::TEvNodeWardenReadMetadataResult>()->Outcome == NPDisk::EPDiskMetadataOutcome::ERROR);
         ReplyMetadataTestRead(runtime, *oldRead, pdisk, 1);
         const auto oldResult = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(oldRequester, false);
         UNIT_ASSERT_VALUES_EQUAL(oldResult->Get()->Record.GetCommittedStorageConfig().GetGeneration(), 1);
-        runtime.Send(new IEventHandle(warden, requester, new NStorage::TEvNodeWardenReadMetadata(path)), 1);
+        runtime.Send(IEventHandle::Create(warden, requester, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), 1);
         const auto freshRead = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
-        runtime.Send(new IEventHandle(write->Sender, pdisk,
-            new NPDisk::TEvWriteMetadataResult(NPDisk::EPDiskMetadataOutcome::OK, 123)), 1);
+        runtime.Send(IEventHandle::Create(write->Sender, pdisk,
+            NActors::NewEvent<NPDisk::TEvWriteMetadataResult>(NPDisk::EPDiskMetadataOutcome::OK, 123)), 1);
         const auto written = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(writer, false);
         UNIT_ASSERT(written->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
         ReplyMetadataTestRead(runtime, *freshRead, pdisk, 2);
@@ -3100,9 +3100,9 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         if (write) {
             NKikimrBlobStorage::TPDiskMetadataRecord record;
             record.MutableCommittedStorageConfig()->SetGeneration(3);
-            runtime.Send(new IEventHandle(warden, requester, new NStorage::TEvNodeWardenWriteMetadata(path, record), 0, 57), 1);
+            runtime.Send(IEventHandle::Create(warden, requester, NActors::NewEvent<NStorage::TEvNodeWardenWriteMetadata>(path, record), 0, 57), 1);
         } else {
-            runtime.Send(new IEventHandle(warden, requester, new NStorage::TEvNodeWardenReadMetadata(path), 0, 57), 1);
+            runtime.Send(IEventHandle::Create(warden, requester, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path), 0, 57), 1);
         }
         runtime.Sim([&] { return !undelivered; });
         UNIT_ASSERT_VALUES_EQUAL(GetMetadataTestPDiskRefs(runtime, warden, pdiskId), 1);
@@ -3113,8 +3113,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         UNIT_ASSERT_C(retried->GetTypeRewrite() == requestType, "metadata retry did not reach PDisk");
         UNIT_ASSERT_VALUES_EQUAL(GetMetadataTestPDiskRefs(runtime, warden, pdiskId), 1);
         if (write) {
-            runtime.Send(new IEventHandle(retried->Sender, pdisk,
-                new NPDisk::TEvWriteMetadataResult(NPDisk::EPDiskMetadataOutcome::OK, 123)), 1);
+            runtime.Send(IEventHandle::Create(retried->Sender, pdisk,
+                NActors::NewEvent<NPDisk::TEvWriteMetadataResult>(NPDisk::EPDiskMetadataOutcome::OK, 123)), 1);
             const auto result = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(requester, false);
             UNIT_ASSERT(result->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
             UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 57);
@@ -3171,20 +3171,20 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         // An edge actor would crash upon an unexpected early failure of these requests.
         const auto requester = runtime.AllocateEdgeActor(1);
         NKikimrBlobStorage::TPDiskMetadataRecord record;
-        runtime.Send(new IEventHandle(warden, requester, new NStorage::TEvNodeWardenReadMetadata(path)), 1);
-        runtime.Send(new IEventHandle(warden, requester, new NStorage::TEvNodeWardenWriteMetadata(path, record)), 1);
+        runtime.Send(IEventHandle::Create(warden, requester, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), 1);
+        runtime.Send(IEventHandle::Create(warden, requester, NActors::NewEvent<NStorage::TEvNodeWardenWriteMetadata>(path, record)), 1);
         const auto voter = runtime.AllocateEdgeActor(1);
         NKikimrBlobStorage::TConfigBallot ballot;
         ballot.SetRound(1);
         ActorIdToProto(voter, ballot.MutableRootId());
-        runtime.Send(new IEventHandle(warden, voter, new NStorage::TEvNodeWardenWriteMetadata(path, ballot, std::nullopt)), 1);
+        runtime.Send(IEventHandle::Create(warden, voter, NActors::NewEvent<NStorage::TEvNodeWardenWriteMetadata>(path, ballot, std::nullopt)), 1);
         const auto busy = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(voter);
         UNIT_ASSERT_VALUES_EQUAL(busy->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::ERROR);
         UNIT_ASSERT_VALUES_EQUAL(busy->Get()->VotePath, path);
         runtime.Sim([&] { return runtime.HasImmediateEvents(); });
         UNIT_ASSERT_VALUES_EQUAL(reads + writes, 0);
 
-        runtime.Send(new IEventHandle(poison->Sender, oldPDisk, new TEvents::TEvPoisonTaken, 0, poison->Cookie), 1);
+        runtime.Send(IEventHandle::Create(poison->Sender, oldPDisk, NActors::NewEvent<TEvents::TEvPoisonTaken>(), 0, poison->Cookie), 1);
         runtime.Sim([&] { return !reads || !writes; });
         UNIT_ASSERT_VALUES_EQUAL(reads, 1);
         UNIT_ASSERT_VALUES_EQUAL(writes, 1);
@@ -3199,7 +3199,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         const auto oldPDisk = runtime.AllocateEdgeActor(1);
         runtime.RegisterService(MakeBlobStoragePDiskID(1, pdiskId), oldPDisk);
         const auto oldRequester = runtime.AllocateEdgeActor(1);
-        runtime.Send(new IEventHandle(warden, oldRequester, new NStorage::TEvNodeWardenReadMetadata(path)), 1);
+        runtime.Send(IEventHandle::Create(warden, oldRequester, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), 1);
         const auto oldRead = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(oldPDisk, false);
         runtime.WrapInActorContext(warden, [&](IActor* actor) {
             dynamic_cast<NStorage::TNodeWarden*>(actor)->DestroyLocalPDisk(pdiskId);
@@ -3210,14 +3210,14 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         runtime.RegisterService(MakeBlobStoragePDiskID(1, pdiskId), pdisk);
         const auto requester = runtime.AllocateEdgeActor(1);
         const auto overlapping = runtime.AllocateEdgeActor(1);
-        runtime.Send(new IEventHandle(warden, requester, new NStorage::TEvNodeWardenReadMetadata(path)), 1);
+        runtime.Send(IEventHandle::Create(warden, requester, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), 1);
         const auto freshRead = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
         ReplyMetadataTestRead(runtime, *oldRead, oldPDisk, 1);
         const auto oldResult = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(oldRequester, false);
         UNIT_ASSERT(oldResult->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::ERROR);
         UNIT_ASSERT(!oldResult->Get()->Record.HasCommittedStorageConfig());
         UNIT_ASSERT_VALUES_EQUAL(GetMetadataTestPDiskRefs(runtime, warden, pdiskId), 1);
-        runtime.Send(new IEventHandle(warden, overlapping, new NStorage::TEvNodeWardenReadMetadata(path)), 1);
+        runtime.Send(IEventHandle::Create(warden, overlapping, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), 1);
         const auto busy = runtime.WaitForEdgeActorEvent({overlapping, pdisk});
         UNIT_ASSERT(busy->GetTypeRewrite() == NStorage::TEvNodeWardenReadMetadataResult::EventType);
         UNIT_ASSERT(busy->Get<NStorage::TEvNodeWardenReadMetadataResult>()->Outcome == NPDisk::EPDiskMetadataOutcome::ERROR);
@@ -3270,8 +3270,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             const auto oldRequester = runtime.AllocateEdgeActor(1);
             NKikimrBlobStorage::TPDiskMetadataRecord record;
             record.MutableCommittedStorageConfig()->SetGeneration(1);
-            runtime.Send(new IEventHandle(warden, oldRequester,
-                new NStorage::TEvNodeWardenWriteMetadata(path, record), 0, 71), 1);
+            runtime.Send(IEventHandle::Create(warden, oldRequester,
+                NActors::NewEvent<NStorage::TEvNodeWardenWriteMetadata>(path, record), 0, 71), 1);
             std::unique_ptr<IEventHandle> oldWrite;
             if (delayedBootstrap) {
                 runtime.Sim([&] { return !heldBootstrap; });
@@ -3302,11 +3302,11 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 pdisk = runtime.AllocateEdgeActor(1);
                 runtime.RegisterService(MakeBlobStoragePDiskID(1, pdiskId), pdisk);
                 record.MutableCommittedStorageConfig()->SetGeneration(2);
-                runtime.Send(new IEventHandle(warden, requester,
-                    new NStorage::TEvNodeWardenWriteMetadata(path, record), 0, 72), 1);
+                runtime.Send(IEventHandle::Create(warden, requester,
+                    NActors::NewEvent<NStorage::TEvNodeWardenWriteMetadata>(path, record), 0, 72), 1);
                 freshWrite = runtime.WaitForEdgeActorEvent<NPDisk::TEvWriteMetadata>(pdisk, false);
-                runtime.Send(new IEventHandle(warden, reader,
-                    new NStorage::TEvNodeWardenReadMetadata(path), 0, 73), 1);
+                runtime.Send(IEventHandle::Create(warden, reader,
+                    NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path), 0, 73), 1);
                 freshRead = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
                 UNIT_ASSERT_VALUES_EQUAL(GetMetadataTestPDiskRefs(runtime, warden, pdiskId), 2);
             };
@@ -3322,8 +3322,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             if (undelivered) {
                 runtime.Send(droppedWrite.release(), 1);
             } else {
-                runtime.Send(new IEventHandle(oldWrite->Sender, oldPDisk,
-                    new NPDisk::TEvWriteMetadataResult(NPDisk::EPDiskMetadataOutcome::OK, 123)), 1);
+                runtime.Send(IEventHandle::Create(oldWrite->Sender, oldPDisk,
+                    NActors::NewEvent<NPDisk::TEvWriteMetadataResult>(NPDisk::EPDiskMetadataOutcome::OK, 123)), 1);
             }
             const auto stale = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(oldRequester, false);
             runtime.Sim([&] { return runtime.HasImmediateEvents(); });
@@ -3338,8 +3338,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             }
             UNIT_ASSERT_VALUES_EQUAL(GetMetadataTestPDiskRefs(runtime, warden, pdiskId), 2);
 
-            runtime.Send(new IEventHandle(freshWrite->Sender, pdisk,
-                new NPDisk::TEvWriteMetadataResult(NPDisk::EPDiskMetadataOutcome::OK, 123)), 1);
+            runtime.Send(IEventHandle::Create(freshWrite->Sender, pdisk,
+                NActors::NewEvent<NPDisk::TEvWriteMetadataResult>(NPDisk::EPDiskMetadataOutcome::OK, 123)), 1);
             const auto written = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(requester, false);
             UNIT_ASSERT(written->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
             UNIT_ASSERT_VALUES_EQUAL(written->Get()->Guid.value(), 123);
@@ -3353,11 +3353,11 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             UNIT_ASSERT_VALUES_EQUAL(GetMetadataTestPDiskRefs(runtime, warden, pdiskId), 0);
 
             record.MutableCommittedStorageConfig()->SetGeneration(3);
-            runtime.Send(new IEventHandle(warden, requester,
-                new NStorage::TEvNodeWardenWriteMetadata(path, record), 0, 74), 1);
+            runtime.Send(IEventHandle::Create(warden, requester,
+                NActors::NewEvent<NStorage::TEvNodeWardenWriteMetadata>(path, record), 0, 74), 1);
             const auto nextWrite = runtime.WaitForEdgeActorEvent<NPDisk::TEvWriteMetadata>(pdisk, false);
-            runtime.Send(new IEventHandle(nextWrite->Sender, pdisk,
-                new NPDisk::TEvWriteMetadataResult(NPDisk::EPDiskMetadataOutcome::OK, 123)), 1);
+            runtime.Send(IEventHandle::Create(nextWrite->Sender, pdisk,
+                NActors::NewEvent<NPDisk::TEvWriteMetadataResult>(NPDisk::EPDiskMetadataOutcome::OK, 123)), 1);
             const auto next = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(requester, false);
             UNIT_ASSERT(next->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
             UNIT_ASSERT_VALUES_EQUAL(next->Cookie, 74);
@@ -3512,7 +3512,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         for (ui32 generation : {0u, 1u, 2u}) {
             TVDiskID target = vdiskId;
             target.GroupGeneration = generation;
-            runtime.Send(new IEventHandle(slot.GetVDiskServiceId(), edge,
+            runtime.Send(IEventHandle::Create(slot.GetVDiskServiceId(), edge,
                 new TEvBlobStorage::TEvVStatus(target)), 1);
             const std::unique_ptr<TEventHandle<TEvBlobStorage::TEvVStatusResult>> response =
                 runtime.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge, false);
@@ -3572,10 +3572,10 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         });
 
         const TActorId probeActor = runtime.AllocateEdgeActor(nodeId);
-        runtime.Send(new IEventHandle(nodeWardenId, MakeBlobStoragePDiskID(nodeId, pdiskId),
-            new NPDisk::TEvSlayResult(NKikimrProto::OK, 0, vdiskId, slay->Get()->SlayOwnerRound,
-                pdiskId, vdiskSlotId, {})), nodeId);
-        runtime.Send(new IEventHandle(probeActor, nodeWardenId, new TEvents::TEvWakeup), nodeId);
+        runtime.Send(IEventHandle::Create(nodeWardenId, MakeBlobStoragePDiskID(nodeId, pdiskId),
+            NActors::NewEvent<NPDisk::TEvSlayResult>(NKikimrProto::OK, 0, vdiskId, slay->Get()->SlayOwnerRound,
+                pdiskId, vdiskSlotId, TString{})), nodeId);
+        runtime.Send(IEventHandle::Create(probeActor, nodeWardenId, NActors::NewEvent<TEvents::TEvWakeup>()), nodeId);
         runtime.WaitForEdgeActorEvent<TEvents::TEvWakeup>(probeActor);
 
         runtime.WrapInActorContext(nodeWardenId, [&](IActor *actor) {
@@ -3635,15 +3635,15 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         });
 
         auto first = runtime.WaitForEdgeActorEvent<NPDisk::TEvSlay>(pdiskActor, false);
-        runtime.Send(new IEventHandle(nodeWardenId, pdiskActor,
-            new NPDisk::TEvSlayResult(NKikimrProto::NOTREADY, 0, vdiskId,
+        runtime.Send(IEventHandle::Create(nodeWardenId, pdiskActor,
+            NActors::NewEvent<NPDisk::TEvSlayResult>(NKikimrProto::NOTREADY, 0, vdiskId,
                 first->Get()->SlayOwnerRound, pdiskId, vdiskSlotId, "PDisk is initializing")), nodeId);
 
         auto retry = runtime.WaitForEdgeActorEvent<NPDisk::TEvSlay>(pdiskActor, false);
         UNIT_ASSERT_UNEQUAL(retry->Get()->SlayOwnerRound, first->Get()->SlayOwnerRound);
 
         runtime.Schedule(TDuration::Seconds(5),
-            new IEventHandle(probeActor, nodeWardenId, new TEvents::TEvWakeup), nullptr, nodeId);
+            IEventHandle::Create(probeActor, nodeWardenId, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, nodeId);
         auto next = runtime.WaitForEdgeActorEvent({pdiskActor, probeActor});
         UNIT_ASSERT_VALUES_EQUAL(next->GetTypeRewrite(), TEvents::TEvWakeup::EventType);
 
@@ -3746,7 +3746,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         });
         runtime.WaitForEdgeActorEvent<TEvents::TEvPoison>(first, false);
         runtime.WaitForEdgeActorEvent<TEvents::TEvPoison>(second, false);
-        runtime.Send(new IEventHandle(wardenId, first, new TEvents::TEvGone()), 1);
+        runtime.Send(IEventHandle::Create(wardenId, first, NActors::NewEvent<TEvents::TEvGone>()), 1);
         bool firstGone = false;
         runtime.Sim([&] {
             runtime.WrapInActorContext(wardenId, [&](IActor* actor) {
@@ -3760,8 +3760,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             UNIT_ASSERT_VALUES_EQUAL(warden.PDiskRestartInFlight.at(pdiskId).WaitingFor.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(permissions, 0);
         });
-        runtime.Send(new IEventHandle(wardenId, first, new TEvents::TEvGone()), 1);
-        runtime.Send(new IEventHandle(wardenId, second, new TEvents::TEvGone()), 1);
+        runtime.Send(IEventHandle::Create(wardenId, first, NActors::NewEvent<TEvents::TEvGone>()), 1);
+        runtime.Send(IEventHandle::Create(wardenId, second, NActors::NewEvent<TEvents::TEvGone>()), 1);
         auto forwarded = runtime.WaitForEdgeActorEvent<TEvBlobStorage::TEvAskWardenRestartPDiskResult>(pdiskActor, false);
         UNIT_ASSERT_VALUES_EQUAL(forwarded->Get()->Config->ExpectedSlotCount, 42);
         runtime.WrapInActorContext(wardenId, [&](IActor* actor) {
@@ -3784,9 +3784,9 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         auto next = runtime.WaitForEdgeActorEvent<TEvBlobStorage::TEvAskWardenRestartPDiskResult>(pdiskActor, false);
         UNIT_ASSERT_VALUES_EQUAL(next->Get()->Config->ExpectedSlotCount, 43);
         UNIT_ASSERT_VALUES_EQUAL(permissions, 2);
-        runtime.Send(new IEventHandle(wardenId, second, new TEvents::TEvGone()), 1);
+        runtime.Send(IEventHandle::Create(wardenId, second, NActors::NewEvent<TEvents::TEvGone>()), 1);
         const auto barrier = runtime.AllocateEdgeActor(1);
-        runtime.Send(new IEventHandle(barrier, {}, new TEvents::TEvWakeup()), 1);
+        runtime.Send(IEventHandle::Create(barrier, {}, NActors::NewEvent<TEvents::TEvWakeup>()), 1);
         runtime.WaitForEdgeActorEvent<TEvents::TEvWakeup>(barrier, false);
         UNIT_ASSERT_VALUES_EQUAL(permissions, 2);
         runtime.FilterEnqueue = {};
@@ -3824,7 +3824,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             if (hasDDisk) {
                 runtime.WaitForEdgeActorEvent<TEvents::TEvPoison>(ddisk, false);
                 runtime.WaitForEdgeActorEvent<TEvents::TEvPoison>(pdiskActor, false);
-                runtime.Send(new IEventHandle(wardenId, ddisk, new TEvents::TEvGone()), 1);
+                runtime.Send(IEventHandle::Create(wardenId, ddisk, NActors::NewEvent<TEvents::TEvGone>()), 1);
             } else {
                 runtime.WaitForEdgeActorEvent<TEvBlobStorage::TEvAskWardenRestartPDiskResult>(pdiskActor, false);
             }
@@ -3869,20 +3869,20 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         const auto generation = reminders.front().first;
         for (ui32 count = 1; count <= 2; ++count) {
             const auto due = reminders.back().second;
-            runtime.Schedule(due, new IEventHandle(clockEdge, {}, new TEvents::TEvWakeup()), nullptr, 1);
+            runtime.Schedule(due, IEventHandle::Create(clockEdge, {}, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, 1);
             runtime.WaitForEdgeActorEvent<TEvents::TEvWakeup>(clockEdge, false);
-            runtime.Send(new IEventHandle(wardenId, {}, new TReminder(pdiskId, generation)), 1);
-            runtime.Send(new IEventHandle(clockEdge, {}, new TEvents::TEvWakeup()), 1);
+            runtime.Send(IEventHandle::Create(wardenId, {}, NActors::NewEvent<TReminder>(pdiskId, generation)), 1);
+            runtime.Send(IEventHandle::Create(clockEdge, {}, NActors::NewEvent<TEvents::TEvWakeup>()), 1);
             runtime.WaitForEdgeActorEvent<TEvents::TEvWakeup>(clockEdge, false);
             UNIT_ASSERT_VALUES_EQUAL(reminders.size(), count + 1);
             UNIT_ASSERT_VALUES_EQUAL(reminders.back().first, generation);
             UNIT_ASSERT_VALUES_EQUAL(reminders.back().second, due + TDuration::Seconds(30));
         }
-        runtime.Send(new IEventHandle(wardenId, ddisk, new TEvents::TEvGone()), 1);
+        runtime.Send(IEventHandle::Create(wardenId, ddisk, NActors::NewEvent<TEvents::TEvGone>()), 1);
         runtime.WaitForEdgeActorEvent<TEvBlobStorage::TEvAskWardenRestartPDiskResult>(pdiskActor, false);
         auto deliverStale = [&] {
-            runtime.Send(new IEventHandle(wardenId, {}, new TReminder(pdiskId, generation)), 1);
-            runtime.Send(new IEventHandle(clockEdge, {}, new TEvents::TEvWakeup()), 1);
+            runtime.Send(IEventHandle::Create(wardenId, {}, NActors::NewEvent<TReminder>(pdiskId, generation)), 1);
+            runtime.Send(IEventHandle::Create(clockEdge, {}, NActors::NewEvent<TEvents::TEvWakeup>()), 1);
             runtime.WaitForEdgeActorEvent<TEvents::TEvWakeup>(clockEdge, false);
         };
         deliverStale();
@@ -3903,8 +3903,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             static_cast<TWarden*>(actor)->DestroyLocalPDisk(pdiskId);
         });
         runtime.WaitForEdgeActorEvent<TEvents::TEvPoison>(pdiskActor, false);
-        runtime.Send(new IEventHandle(wardenId, ddisk, new TEvents::TEvGone()), 1);
-        runtime.Send(new IEventHandle(wardenId, {}, new TReminder(pdiskId, reminders.back().first)), 1);
+        runtime.Send(IEventHandle::Create(wardenId, ddisk, NActors::NewEvent<TEvents::TEvGone>()), 1);
+        runtime.Send(IEventHandle::Create(wardenId, {}, NActors::NewEvent<TReminder>(pdiskId, reminders.back().first)), 1);
         deliverStale();
         UNIT_ASSERT_VALUES_EQUAL(reminders.size(), 4);
         bool restartExists = true;
@@ -3931,7 +3931,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             record.ShutdownPending = true;
             record.ShutdownActorId = replacement;
         });
-        runtime.Send(new IEventHandle(wardenId, oldActor, new TEvents::TEvGone()), 1);
+        runtime.Send(IEventHandle::Create(wardenId, oldActor, NActors::NewEvent<TEvents::TEvGone>()), 1);
         bool removed = false;
         runtime.Sim([&] {
             runtime.WrapInActorContext(wardenId, [&](IActor* actor) {
@@ -4054,7 +4054,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         inferRotSettings->SetPreferInferredSettingsOverExplicit(preferInferredSettings);
 
         TActorId sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(realNodeWarden, sender, request.release()));
+        runtime.Send(IEventHandle::Create(realNodeWarden, sender, request.release()));
 
         auto response = runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(sender);
         Y_UNUSED(response);
@@ -4073,7 +4073,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         inferRotSettings->SetPreferInferredSettingsOverExplicit(preferInferredSettings);
 
         TActorId sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(realNodeWarden, sender, request.release()));
+        runtime.Send(IEventHandle::Create(realNodeWarden, sender, request.release()));
 
         auto response = runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(sender);
         Y_UNUSED(response);
@@ -4139,7 +4139,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             auto& record = request->Record;
             record.MutableConfig()->MutableBlobStorageConfig();
             TActorId sender = runtime.AllocateEdgeActor();
-            runtime.Send(new IEventHandle(realNodeWarden, sender, request.release()));
+            runtime.Send(IEventHandle::Create(realNodeWarden, sender, request.release()));
             runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(sender);
         }
         CheckInferredPDiskSettings(runtime, fakeWhiteboard, fakeNodeWarden,
@@ -4293,7 +4293,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         THttpRequestMock httpRequest;
         NMonitoring::TMonService2HttpRequest monService2HttpRequest(nullptr, &httpRequest, nullptr, nullptr, "",
             nullptr);
-        runtime.Send(new IEventHandle(realNodeWarden, edge, new NMon::TEvHttpInfo(monService2HttpRequest)), 0);
+        runtime.Send(IEventHandle::Create(realNodeWarden, edge, NActors::NewEvent<NMon::TEvHttpInfo>(monService2HttpRequest)), 0);
         auto httpInfoRes = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(edge, TDuration::Seconds(1));
         UNIT_ASSERT(httpInfoRes && httpInfoRes->Get());
 
@@ -4339,7 +4339,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         THttpRequestMock httpRequest;
         NMonitoring::TMonService2HttpRequest monService2HttpRequest(nullptr, &httpRequest, nullptr, nullptr, "",
             nullptr);
-        runtime.Send(new IEventHandle(realNodeWarden, edge, new NMon::TEvHttpInfo(monService2HttpRequest)), 0);
+        runtime.Send(IEventHandle::Create(realNodeWarden, edge, NActors::NewEvent<NMon::TEvHttpInfo>(monService2HttpRequest)), 0);
         auto httpInfoRes = runtime.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(edge, TDuration::Seconds(1));
         UNIT_ASSERT(httpInfoRes && httpInfoRes->Get());
 
@@ -4678,7 +4678,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         }
 
         void RestartDDisk() {
-            Runtime.Send(new IEventHandle(NodeWardenId, {}, new TEvBlobStorage::TEvAskRestartVDisk(PDiskId, VDiskId)),
+            Runtime.Send(IEventHandle::Create(NodeWardenId, {}, NActors::NewEvent<TEvBlobStorage::TEvAskRestartVDisk>(PDiskId, VDiskId)),
                 NodeId);
         }
 
@@ -4703,11 +4703,11 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         {
             NPDisk::TMainKey key{.Keys = {NPDisk::YdbDefaultPDiskSequence}, .IsInitialized = true};
             Send(MakeBlobStoragePDiskID(NodeId, PDiskId),
-                new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStart, &key));
+                NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStart, &key));
             auto started = Grab<NPDisk::TEvYardControlResult>();
             UNIT_ASSERT_VALUES_EQUAL_C(started->Get()->Status, NKikimrProto::OK, started->Get()->ErrorReason);
             Send(MakeBlobStoragePDiskID(NodeId, PDiskId),
-                new NPDisk::TEvYardControl(NPDisk::TEvYardControl::GetPDiskPointer, nullptr));
+                NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::GetPDiskPointer, nullptr));
             auto pointer = Grab<NPDisk::TEvYardControlResult>();
             UNIT_ASSERT_VALUES_EQUAL(pointer->Get()->Status, NKikimrProto::OK);
             auto* pdisk = reinterpret_cast<NPDisk::TPDisk*>(pointer->Get()->Cookie);
@@ -4748,7 +4748,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         }
 
         void Send(TActorId recipient, IEventBase* event, ui64 cookie = 0) {
-            Runtime.Send(new IEventHandle(recipient, Edge, event, 0, cookie), NodeId);
+            Runtime.Send(IEventHandle::Create(recipient, Edge, event, 0, cookie), NodeId);
         }
         template<class TEvent>
         std::unique_ptr<TEventHandle<TEvent>> Grab() { return Runtime.WaitForEdgeActorEvent<TEvent>(Edge, false); }
@@ -4830,8 +4830,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             Write(true, pbCreds, 'B', 1);
             WriteReply(true);
             // Keep a real additional initialization result alive across restart.
-            Send(MakeBlobStoragePDiskID(NodeId, PDiskId), new NPDisk::TEvYardInit(
-                3, TVDiskID(GroupId + 1, 1, 0, 0, 0), 12345, {}, {}, 2, 0, true));
+            Send(MakeBlobStoragePDiskID(NodeId, PDiskId), NActors::NewEvent<NPDisk::TEvYardInit>(
+                3, TVDiskID(GroupId + 1, 1, 0, 0, 0), 12345, TActorId{}, TActorId{}, 2, 0, true));
             Cerr << "requested restart: retain init" << Endl;
             RetainedInit = Grab<NPDisk::TEvYardInitResult>();
             UNIT_ASSERT_VALUES_EQUAL(RetainedInit->Get()->Status, NKikimrProto::OK);
@@ -5047,9 +5047,9 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         setup.DispatchUntil([&] { return bool(gone); }, "The real DDisk must publish Gone");
         setup.DispatchUntil([&] { return bool(slay); }, "Slot deletion must request PDisk slay");
         const auto* request = slay->Get<NPDisk::TEvSlay>();
-        setup.Runtime.Send(new IEventHandle(setup.NodeWardenId, slay->Recipient,
-            new NPDisk::TEvSlayResult(NKikimrProto::OK, 0, request->VDiskId,
-                request->SlayOwnerRound, setup.PDiskId, setup.VDiskSlotId, {})), setup.NodeId);
+        setup.Runtime.Send(IEventHandle::Create(setup.NodeWardenId, slay->Recipient,
+            NActors::NewEvent<NPDisk::TEvSlayResult>(NKikimrProto::OK, 0, request->VDiskId,
+                request->SlayOwnerRound, setup.PDiskId, setup.VDiskSlotId, TString{})), setup.NodeId);
         setup.DispatchUntil([&] {
             bool complete = false;
             setup.Runtime.WrapInActorContext(setup.NodeWardenId, [&](IActor* actor) {
@@ -5138,11 +5138,10 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                 auto& warden = *dynamic_cast<NStorage::TNodeWarden*>(wardenActor);
                 TActorId sender = Runtime.AllocateEdgeActor(NodeId);
                 TActorId proxyId = MakeBlobStorageProxyID(StaticGroupId);
-                auto ev = std::make_unique<TEvBlobStorage::TEvStatus>(TInstant::Max());
-                TAutoPtr<IEventHandle> handle(new IEventHandle(
+                TAutoPtr<IEventHandle> handle(IEventHandle::Create(
                     warden.SelfId(),
                     sender,
-                    ev.release(),
+                    NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max()),
                     IEventHandle::FlagForwardOnNondelivery,
                     0,
                     &proxyId
@@ -5159,7 +5158,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         const auto send = [&](const NKikimrBlobStorage::TYamlConfig& yaml) {
             auto ev = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(NKikimrProto::OK, setup.NodeId);
             ev->Record.MutableYamlConfig()->CopyFrom(yaml);
-            setup.Runtime.Send(new IEventHandle(setup.NodeWardenId, {}, ev.release()), setup.NodeId);
+            setup.Runtime.Send(IEventHandle::Create(setup.NodeWardenId, {}, ev.release()), setup.NodeId);
             setup.Runtime.Sim([&] { return setup.Runtime.HasImmediateEvents(); });
         };
 
@@ -5233,7 +5232,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         const auto request = runtime.WaitForEdgeActorEvent<TEvInterconnect::TEvListNodes>(nameservice, false);
         UNIT_ASSERT_VALUES_EQUAL(request->Sender, resolverId);
         runtime.SetWallClockOffset(TDuration::Hours(2));
-        runtime.Send(new IEventHandle(resolverId, nameservice, new TEvInterconnect::TEvNodesInfo(nodes)), 1);
+        runtime.Send(IEventHandle::Create(resolverId, nameservice, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes)), 1);
 
         auto waitQuery = [&]() -> ui32 {
             auto query = runtime.WaitForEdgeActorEvent(wardenEdges);
@@ -5249,8 +5248,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
 
         constexpr ui32 retriedNode = 2;
         if (disconnectRetry) {
-            runtime.Send(new IEventHandle(resolverId, nameservice,
-                new TEvInterconnect::TEvNodeDisconnected(retriedNode)), 1);
+            runtime.Send(IEventHandle::Create(resolverId, nameservice,
+                NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(retriedNode)), 1);
             runtime.Sim([&] { return runtime.HasImmediateEvents(); });
         }
 
@@ -5290,8 +5289,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         const TActorId sender = setup.Runtime.AllocateEdgeActor(setup.NodeId);
         const auto deadline = setup.Runtime.GetClock() + TDuration::Seconds(5);
         for (ui64 cookie : {41, 42}) {
-            setup.Runtime.Send(new IEventHandle(proxyService, sender,
-                new TEvBlobStorage::TEvStatus(TInstant::Max()), IEventHandle::FlagForwardOnNondelivery,
+            setup.Runtime.Send(IEventHandle::Create(proxyService, sender,
+                NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max()), IEventHandle::FlagForwardOnNondelivery,
                 cookie, &nodeWardenService), setup.NodeId);
         }
 
@@ -5313,8 +5312,8 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             group = *warden.Groups.at(setup.StaticGroupId).Group;
         });
         group.SetGroupID(groupId);
-        setup.Runtime.Send(new IEventHandle(setup.NodeWardenId, sender,
-            new TEvBlobStorage::TEvUpdateGroupInfo(TGroupId::FromValue(groupId),
+        setup.Runtime.Send(IEventHandle::Create(setup.NodeWardenId, sender,
+            NActors::NewEvent<TEvBlobStorage::TEvUpdateGroupInfo>(TGroupId::FromValue(groupId),
                 group.GetGroupGeneration(), group)), setup.NodeId);
 
         for (ui64 cookie : {41, 42}) {

@@ -17,6 +17,7 @@ SET(ORIG_SOURCES
 )
 
 PEERDIR(
+    yt/cpp/mapreduce/interface/raw_io_interface
     yql/essentials/minikql
     yql/essentials/public/udf
     yql/essentials/utils

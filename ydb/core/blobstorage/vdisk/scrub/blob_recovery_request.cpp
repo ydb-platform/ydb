@@ -35,7 +35,7 @@ namespace NKikimr {
 
         // create timer to process deadlines if not yet created
         if (!WakeupScheduled) {
-            Schedule(msg->Deadline, new TEvents::TEvWakeup);
+            Schedule(msg->Deadline, NActors::NewEvent<TEvents::TEvWakeup>());
             WakeupScheduled = true;
         }
     }
@@ -57,7 +57,7 @@ namespace NKikimr {
 
         // reschedule timer
         if (it != InFlight.end()) {
-            Schedule(it->first, new TEvents::TEvWakeup);
+            Schedule(it->first, NActors::NewEvent<TEvents::TEvWakeup>());
         } else {
             WakeupScheduled = false;
         }

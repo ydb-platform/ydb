@@ -292,6 +292,8 @@ void AbortRelatedOperations(TOperationId operationId, const THashSet<TTxId>& rel
 // Creates an ACL that interrupts inheritance from the parent, keeping only the DescribeSchema grant.
 TString InterruptInheritanceExceptDescribe(const TString& initialAcl);
 
+bool IsValidSecretMode(const NKikimrSchemeOp::TSecretSchemaOp& secret);
+
 bool IsAsyncReplicationFeed(const TPath& path);
 
 } // namespace NKikimr::NSchemeShard

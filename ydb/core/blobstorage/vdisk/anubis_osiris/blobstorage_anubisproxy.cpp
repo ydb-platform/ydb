@@ -63,7 +63,7 @@ namespace NKikimr {
             }
 
             // reply with result
-            ctx.Send(RequestFrom, new TEvAnubisVGetResult(TargetVDiskIdShort, ev));
+            ctx.Send(RequestFrom, NActors::NewEvent<TEvAnubisVGetResult>(TargetVDiskIdShort, ev));
             RequestFrom = TActorId();
         }
 

@@ -1,73 +1,38 @@
 #include "mkql_counting_test_stream.h"
+#include "mkql_program_builder_test_utils.h"
 
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
-#include <yql/essentials/minikql/computation/mkql_computation_node_impl.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
-#include <library/cpp/testing/unittest/registar.h>
+
+#include <util/string/cast.h>
 
 namespace NKikimr::NMiniKQL::NTest {
-namespace {
 
-class TTestStreamWrapper: public TMutableComputationNode<TTestStreamWrapper> {
-    using TBaseComputation = TMutableComputationNode<TTestStreamWrapper>;
+TType* MakeCountingStreamType(TProgramBuilder& builder) {
+    return builder.NewStreamType(builder.NewTupleType({ConvertToMinikqlType<ui32>(builder), ConvertToMinikqlType<TStringBuf>(builder)}));
+}
 
-public:
-    class TStreamValue: public TComputationValue<TStreamValue> {
-    public:
-        using TBase = TComputationValue<TStreamValue>;
-
-        TStreamValue(TMemoryUsageInfo* memInfo, TComputationContext& compCtx, TTestStreamParams& params)
-            : TBase(memInfo)
-            , CompCtx_(compCtx)
-            , Params_(params)
-        {
-        }
-
-    private:
-        NUdf::EFetchStatus Fetch(NUdf::TUnboxedValue& result) override {
-            ++TotalFetches_;
-            ++Params_.Fetches;
-
-            UNIT_ASSERT_LE(TotalFetches_, Params_.MaxAllowedNumberOfFetches);
-
-            if (TotalFetches_ > Params_.StreamSize) {
-                return NUdf::EFetchStatus::Finish;
-            }
-
-            NUdf::TUnboxedValue* items = nullptr;
-            result = CompCtx_.HolderFactory.CreateDirectArrayHolder(2, items);
-            items[0] = NUdf::TUnboxedValuePod(TotalFetches_);
-            items[1] = MakeString(ToString(TotalFetches_) * 5);
-
-            return NUdf::EFetchStatus::Ok;
-        }
-
-        TComputationContext& CompCtx_;
-        TTestStreamParams& Params_;
-        ui64 TotalFetches_ = 0;
-    };
-
-    TTestStreamWrapper(TComputationMutables& mutables, TTestStreamParams& params)
-        : TBaseComputation(mutables)
-        , Params_(params)
-    {
+TCountingStream::TCountingStream(const THolderFactory& factory, ui32 rowCount)
+    : TComputationValue(&factory.GetMemInfo())
+    , Rows_(Reserve(rowCount))
+{
+    constexpr size_t TextRepeats = 5;
+    for (ui32 index = 0; index < rowCount; ++index) {
+        const ui32 key = index + 1;
+        NUdf::TUnboxedValue* fields = nullptr;
+        Rows_.push_back(factory.CreateDirectArrayHolder(2, fields));
+        fields[0] = NUdf::TUnboxedValuePod(key);
+        fields[1] = MakeString(ToString(key) * TextRepeats);
     }
+}
 
-    NUdf::TUnboxedValuePod DoCalculate(TComputationContext& ctx) const {
-        return ctx.HolderFactory.Create<TStreamValue>(ctx, Params_);
+NUdf::EFetchStatus TCountingStream::Fetch(NUdf::TUnboxedValue& result) {
+    const auto index = FetchCount_++;
+    if (index >= Rows_.size()) {
+        return NUdf::EFetchStatus::Finish;
     }
-
-private:
-    void RegisterDependencies() const final {
-    }
-
-    TTestStreamParams& Params_;
-};
-
-} // namespace
-
-IComputationNode* WrapTestStream(const TComputationNodeFactoryContext& ctx, TTestStreamParams& params) {
-    return new TTestStreamWrapper(ctx.Mutables, params);
+    result = Rows_[index];
+    return NUdf::EFetchStatus::Ok;
 }
 
 } // namespace NKikimr::NMiniKQL::NTest

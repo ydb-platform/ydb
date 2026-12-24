@@ -45,7 +45,7 @@ public:
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartDiscover;
-        auto ev = std::make_unique<TEvBlobStorage::TEvDiscover>(TabletId, MinGeneration, ReadBody,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscover>(TabletId, MinGeneration, ReadBody,
             DiscoverBlockedGeneration, Deadline, ForceBlockedGeneration, FromLeader);
         ev->RestartCounter = counter;
         return ev;
@@ -65,7 +65,7 @@ public:
         Become(&TBlobStorageGroupMirror3of4DiscoverRequest::StateFunc);
 
         if (Deadline != TInstant::Max()) {
-            Schedule(Deadline - TActivationContext::Now(), new TEvents::TEvWakeup);
+            Schedule(Deadline - TActivationContext::Now(), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         // start discovery by issuing range-read queries to all disks of a group
@@ -94,8 +94,8 @@ public:
             << " Status# " << NKikimrProto::EReplyStatus_Name(status)
             << " ErrorReason# " << (ErrorReason ? ErrorReason : "<none>")
             << " FailedGroupDisks# " << formatFailedGroupDisks());
-        std::unique_ptr<TEvBlobStorage::TEvDiscoverResult> response(new TEvBlobStorage::TEvDiscoverResult(status, MinGeneration,
-            0U));
+        auto response = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(status, MinGeneration,
+            0U);
         response->ErrorReason = ErrorReason;
         SendResponseAndDie(std::move(response));
     }
@@ -284,7 +284,7 @@ public:
                 case TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY:
                 case TBlobStorageGroupInfo::EBS_FULL: {
                     // we have to process this blob
-                    auto query = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, Deadline, HandleClass, true, !ReadBody, TEvBlobStorage::TEvGet::TForceBlockTabletData(TabletId, ForceBlockedGeneration));
+                    auto query = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(id, 0, 0, Deadline, HandleClass, true, !ReadBody, TEvBlobStorage::TEvGet::TForceBlockTabletData(TabletId, ForceBlockedGeneration));
                     query->IsInternal = true;
                     SendToProxy(std::move(query));
                     GetIssuedFor = id;
@@ -310,7 +310,7 @@ public:
             allFinished &= disk.State == EDiskState::FINISHED;
         }
         if (allFinished) {
-            SendResponseAndDie(std::make_unique<TEvBlobStorage::TEvDiscoverResult>(NKikimrProto::NODATA, MinGeneration,
+            SendResponseAndDie(NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(NKikimrProto::NODATA, MinGeneration,
                 BlockedGeneration));
         }
     }
@@ -339,7 +339,7 @@ public:
                 break;
 
             case NKikimrProto::OK:
-                SendResponseAndDie(std::make_unique<TEvBlobStorage::TEvDiscoverResult>(resp.Id, MinGeneration,
+                SendResponseAndDie(NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(resp.Id, MinGeneration,
                     resp.Buffer.ConvertToString(), BlockedGeneration));
                 break;
 

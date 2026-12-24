@@ -81,7 +81,6 @@ TComplexTypeYsonScanner CreateVariantScanner(
                 alternatives.size());
         }
         cursor->Next();
-        EnsureVariantValuePresent(descriptor, *cursor);
 
         applier.OnVariantAlternative(alternatives[tag], cursor, consumer);
 

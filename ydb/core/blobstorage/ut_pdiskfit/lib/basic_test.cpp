@@ -361,7 +361,7 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         Become(&TFakeVDisk::StateFunc);
-        SendPDiskRequest(ctx, new NPDisk::TEvYardInit(2, VDiskId, PDiskGuid), [] {});
+        SendPDiskRequest(ctx, NActors::NewEvent<NPDisk::TEvYardInit>(2, VDiskId, PDiskGuid), [] {});
     }
 
     void Handle(NPDisk::TEvYardInitResult::TPtr& ev, const TActorContext& ctx) {
@@ -399,7 +399,7 @@ public:
     }
 
     void IssueReadLogRequest(const TActorContext& ctx) {
-        SendPDiskRequest(ctx, new NPDisk::TEvReadLog(PDiskParams->Owner, PDiskParams->OwnerRound, ReadLogPosition), [] {});
+        SendPDiskRequest(ctx, NActors::NewEvent<NPDisk::TEvReadLog>(PDiskParams->Owner, PDiskParams->OwnerRound, ReadLogPosition), [] {});
     }
 
     void Handle(NPDisk::TEvReadLogResult::TPtr& ev, const TActorContext& ctx) {
@@ -494,7 +494,7 @@ public:
         ++Lsn;
 
         for (const auto& pair : Recovered.Chunks) {
-            SendPDiskRequest(ctx, new NPDisk::TEvChunkRead(PDiskParams->Owner, PDiskParams->OwnerRound,
+            SendPDiskRequest(ctx, NActors::NewEvent<NPDisk::TEvChunkRead>(PDiskParams->Owner, PDiskParams->OwnerRound,
                     pair.first, 0, PDiskParams->ChunkSize, NPriRead::HullLoad, nullptr), [] {});
             ++ReadMsgPending;
         }
@@ -537,7 +537,7 @@ public:
             } else if ((option -= writeScore) < forgetScore) {
                 const size_t index = RandomNumber(ChunksToForget.size());
                 ui32& chunk = ChunksToForget[index];
-                SendPDiskRequest(ctx, new NPDisk::TEvChunkForget(PDiskParams->Owner, PDiskParams->OwnerRound, {chunk}), [] {});
+                SendPDiskRequest(ctx, NActors::NewEvent<NPDisk::TEvChunkForget>(PDiskParams->Owner, PDiskParams->OwnerRound, TVector<NKikimr::TChunkIdx>{chunk}), [] {});
                 std::swap(chunk, ChunksToForget.back());
                 ChunksToForget.pop_back();
             } else {
@@ -624,7 +624,7 @@ public:
         }
 
         auto lsn = Lsn++;
-        SendPDiskRequest(ctx, new NPDisk::TEvLog(PDiskParams->Owner, PDiskParams->OwnerRound, signature, cr, data,
+        SendPDiskRequest(ctx, NActors::NewEvent<NPDisk::TEvLog>(PDiskParams->Owner, PDiskParams->OwnerRound, signature, cr, data,
             TLsnSeg(lsn, lsn), info), [&] {
                 State.InFlight.insert(*info);
                 if (cr.FirstLsnToKeep) {
@@ -687,7 +687,7 @@ public:
     }
 
     void IssueAllocateRequest(const TActorContext& ctx) {
-        SendPDiskRequest(ctx, new NPDisk::TEvChunkReserve(PDiskParams->Owner, PDiskParams->OwnerRound, 1), [] {});
+        SendPDiskRequest(ctx, NActors::NewEvent<NPDisk::TEvChunkReserve>(PDiskParams->Owner, PDiskParams->OwnerRound, 1), [] {});
     }
 
     void Handle(NPDisk::TEvChunkReserveResult::TPtr& ev, const TActorContext& ctx) {
@@ -786,7 +786,7 @@ public:
 
         void *cookie = reinterpret_cast<void *>(NextWriteCookie++);
 
-        SendPDiskRequest(ctx, new NPDisk::TEvChunkWrite(PDiskParams->Owner, PDiskParams->OwnerRound, it->first,
+        SendPDiskRequest(ctx, NActors::NewEvent<NPDisk::TEvChunkWrite>(PDiskParams->Owner, PDiskParams->OwnerRound, it->first,
                 offsetInBlocks * PDiskParams->AppendBlockSize, new NPDisk::TEvChunkWrite::TAlignedParts(TString(data)),
                 cookie, true, NPriWrite::HullHugeAsyncBlob), [&] {
             State.WritesInFlight.push_back(TWriteRecord{it->first, offsetInBlocks, numBlocks, std::move(checksums),

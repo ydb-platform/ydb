@@ -50,12 +50,6 @@ bool CanPropagateSortOverMap(const TIntrusivePtr<TOpSort>& sort, const TIntrusiv
     });
 }
 
-bool CanPushSortToStage(const TIntrusivePtr<TOpSort>& sort, const TIntrusivePtr<IOperator>& input) {
-    const auto sortStageId = *sort->Props.StageId;
-    const auto inputStageId = *input->Props.StageId;
-    return !(sortStageId == inputStageId || input->Kind == EOperator::Replicate);
-}
-
 bool IsSuitableToPropagateTopSortThroughStage(const TIntrusivePtr<IOperator>& input, TExprContext& ctx) {
     if (input->GetKind() != EOperator::Sort) {
         return false;
@@ -413,7 +407,7 @@ TIntrusivePtr<IOperator> TPropagateTopSortThroughStageRule::SimpleMatchAndApply(
     const auto sortInput = sort->GetInput();
     ui32 sortDirecion = ESortDir::None;
 
-    if (CanPushSortToStage(sort, sortInput)) {
+    if (TShareRowReadsStage::CanFuseWithInput(*sort, ctx, props)) {
         return MaybePushToStageAndUpdateConnection(sort, sortInput, ctx.ExprCtx, props);
     } else if (IsOverOrderedLookupStream(sort, props)) {
         YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Top sort over an ordered index lookup stream becomes a limit per task";

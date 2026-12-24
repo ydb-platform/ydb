@@ -4,7 +4,8 @@
 #include "client_method_options.h"
 #include "operation.h"
 
-#include <yt/cpp/mapreduce/interface/abortable_stream.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/abortable_stream.h>
+#include <yt/cpp/mapreduce/interface/raw_io_interface/table_reader_statistics.h>
 
 #include <yt/cpp/mapreduce/http/context.h>
 
@@ -19,6 +20,23 @@ class IOutputStreamWithResponse
 {
 public:
     virtual TString GetResponse() const = 0;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+enum class EIOStatistics
+{
+    /// ReadTable returns streams implementing ITableReaderStatisticsSource.
+    TableReader,
+};
+
+/// Implemented by table streams returned by clients with table reader statistics.
+struct ITableReaderStatisticsSource
+{
+    virtual ~ITableReaderStatisticsSource() = default;
+
+    /// Returns the cumulative timing snapshot for this stream alone.
+    virtual TTableReaderStatistics::TTiming GetTimingStatistics() const = 0;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -428,6 +446,8 @@ public:
     virtual IRawClientPtr Clone() = 0;
 
     virtual IRawClientPtr Clone(const TClientContext& context) = 0;
+
+    virtual bool SupportsIOStatistics(EIOStatistics statistics) const = 0;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

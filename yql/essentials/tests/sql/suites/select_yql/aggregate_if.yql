@@ -34,20 +34,6 @@ FROM
 ;
 
 SELECT
-    key,
-    SumIf(source.value + 1, source.accepted AND source.id > 0) AS conditional_sum,
-    AvgIf(source.value, source.accepted) AS conditional_avg
-FROM
-    AS_TABLE($rows) AS source
-GROUP BY
-    key
-HAVING
-    SumIf(value, accepted) > 0
-ORDER BY
-    AvgIf(value, accepted)
-;
-
-SELECT
     SumIf(value, accepted) AS conditional_sum,
     AvgIf(value, accepted) AS conditional_avg
 FROM

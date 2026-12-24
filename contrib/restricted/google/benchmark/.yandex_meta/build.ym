@@ -1,0 +1,11 @@
+{% extends '//builtin/nix.ym' %}
+
+{% block current_version %}1.10.0{% endblock %}
+
+{% block peerdir_policy %}
+# Use G_BENCHMARK() and include <library/cpp/testing/gbenchmark/benchmark.h>.
+PEERDIR_FROM_POLICY(
+    ALLOW
+    library/cpp/testing/gbenchmark
+)
+{% endblock %}

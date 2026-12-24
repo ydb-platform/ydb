@@ -535,38 +535,59 @@ public:
         Y_ENSURE(array->buffers.size() == 1);
         Y_ENSURE(array->child_data.size() == 1);
 
-        return Inner_->GetColumnsDataConst(array->child_data[0]);
+        TVector<const ui8*> data{nullptr};
+        auto innerData = Inner_->GetColumnsDataConst(array->child_data[0]);
+        data.insert(data.end(), innerData.begin(), innerData.end());
+        return data;
     }
 
     TVector<const ui8*> GetNullBitmapConst(std::shared_ptr<arrow::ArrayData> array, TVector<std::shared_ptr<arrow::Buffer>>& nullBitmapRelocationBuffer) override {
         Y_ENSURE(array->buffers.size() > 0);
+        Y_ENSURE(array->child_data.size() == 1);
 
-        return Inner_->GetNullBitmapConst(array, nullBitmapRelocationBuffer);
+        const ui8* ownBitmap = nullptr;
+        if (const auto& bitmap = array->buffers[0]) {
+            if (!array->offset) {
+                ownBitmap = bitmap->data();
+            } else {
+                auto result = CopyBitmap(Pool_, bitmap, array->offset, array->length);
+                nullBitmapRelocationBuffer.push_back(result);
+                ownBitmap = result->data();
+            }
+        }
+
+        TVector<const ui8*> data{ownBitmap};
+        auto innerData = Inner_->GetNullBitmapConst(array->child_data[0], nullBitmapRelocationBuffer);
+        data.insert(data.end(), innerData.begin(), innerData.end());
+        return data;
     }
 
     TVector<ui8*> GetColumnsData(std::shared_ptr<arrow::ArrayData> array) override {
         Y_ENSURE(array->buffers.size() == 1);
         Y_ENSURE(array->child_data.size() == 1);
 
-        return Inner_->GetColumnsData(array->child_data[0]);
+        TVector<ui8*> data{nullptr};
+        auto innerData = Inner_->GetColumnsData(array->child_data[0]);
+        data.insert(data.end(), innerData.begin(), innerData.end());
+        return data;
     }
 
     TVector<ui8*> GetNullBitmap(std::shared_ptr<arrow::ArrayData> array) override {
         Y_ENSURE(array->buffers.size() > 0);
+        Y_ENSURE(array->child_data.size() == 1);
 
-        return Inner_->GetNullBitmap(array);
+        TVector<ui8*> data{array->GetMutableValues<ui8>(0)};
+        auto innerData = Inner_->GetNullBitmap(array->child_data[0]);
+        data.insert(data.end(), innerData.begin(), innerData.end());
+        return data;
     }
 
     ui32 GetElementSize() override {
-        return Inner_->GetElementSize();
+        return 0;
     }
 
     NPackedTuple::EColumnSizeType GetElementSizeType() override {
-        return Inner_->GetElementSizeType();
-    }
-
-    bool IsFloatingPoint() override {
-        return Inner_->IsFloatingPoint();
+        return NPackedTuple::EColumnSizeType::Fixed;
     }
 
     std::shared_ptr<arrow::ArrayData> ReserveArray(const TVector<ui64>& bytes, ui32 len, [[maybe_unused]] bool isBitmapNull = false) override {
@@ -574,13 +595,15 @@ public:
         if (!isBitmapNull) {
             nullBitmap = NUdf::AllocateBitmapWithReserve(len, Pool_);
         }
-        auto reservedInner = Inner_->ReserveArray(bytes, len);
+        TVector<ui64> innerBytes(bytes.begin() + 1, bytes.end());
+        auto reservedInner = Inner_->ReserveArray(innerBytes, len);
 
         return arrow::ArrayData::Make(ArrowType_, len, {std::move(nullBitmap)}, {std::move(reservedInner)});
     }
 
     void AppendInnerExtractors(std::vector<IColumnDataExtractor*>& extractors) override {
         extractors.push_back(this);
+        Inner_->AppendInnerExtractors(extractors);
     }
 
 private:

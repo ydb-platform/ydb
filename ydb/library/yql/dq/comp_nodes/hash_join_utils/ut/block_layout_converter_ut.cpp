@@ -487,6 +487,98 @@ Y_UNIT_TEST_SUITE(TBlockLayoutConverterTest) {
         UNIT_ASSERT(!bool(item2));
     }
 
+    Y_UNIT_TEST(TestNestedOptional) {
+        TBlockLayoutConverterTestData data;
+
+        auto* optInt32 = data.PgmBuilder.NewDataType(NUdf::EDataSlot::Int32, true);
+        auto* tupleType = data.PgmBuilder.NewTupleType({optInt32, optInt32});
+        auto* nestedIntType = data.PgmBuilder.NewOptionalType(optInt32);
+        auto* nestedTupleType = data.PgmBuilder.NewOptionalType(data.PgmBuilder.NewOptionalType(tupleType));
+
+        TBlockItem tuple0[2] = {TBlockItem(i32(10)), TBlockItem(i32(1))};
+        TBlockItem tuple1[2] = {TBlockItem(), TBlockItem(i32(2))};
+        TBlockItem tuple2[2] = {TBlockItem(i32(10)), TBlockItem(i32(1))};
+
+        struct TCase {
+            NMiniKQL::TType* Type;
+            TVector<TBlockItem> Items;
+            TVector<bool> SelfMatch;
+        };
+        const TVector<TCase> cases = {
+            {nestedIntType,
+             {TBlockItem(), TBlockItem().MakeOptional(), TBlockItem(i32(5)).MakeOptional().MakeOptional(),
+              TBlockItem(i32(5)).MakeOptional().MakeOptional(), TBlockItem()},
+             {false, false, true, true, false}},
+            {nestedTupleType,
+             {TBlockItem(), TBlockItem().MakeOptional(), TBlockItem(tuple1).MakeOptional().MakeOptional(),
+              TBlockItem(tuple0).MakeOptional().MakeOptional(), TBlockItem(tuple2).MakeOptional().MakeOptional()},
+             {false, false, false, true, true}},
+        };
+
+        for (const auto& test : cases) {
+            for (bool slice : {false, true}) {
+                for (bool asKey : {true, false}) {
+                TVector<NKikimr::NMiniKQL::TType*> types{test.Type};
+                TVector<NPackedTuple::EColumnRole> roles{asKey ? NPackedTuple::EColumnRole::Key : NPackedTuple::EColumnRole::Payload};
+                size_t blockLen = NMiniKQL::CalcBlockLen(NMiniKQL::CalcMaxBlockItemSize(test.Type));
+                auto builder = MakeArrayBuilder(NMiniKQL::TTypeInfoHelper(), test.Type, *data.ArrowPool, blockLen, nullptr);
+                for (const auto& item : test.Items) {
+                    builder->Add(item);
+                }
+                auto datum = builder->Build(true);
+                if (slice) {
+                    datum = arrow::Datum(DeepSlice(*datum.array(), 1, test.Items.size() - 2));
+                }
+                const size_t count = datum.array()->length;
+                const size_t shift = slice ? 1 : 0;
+
+                auto converter = MakeBlockLayoutConverter(NMiniKQL::TTypeInfoHelper(), types, roles, data.ArrowPool);
+                TPackResult packRes;
+                converter->Pack({datum}, packRes);
+                UNIT_ASSERT_VALUES_EQUAL(packRes.NTuples, count);
+
+                if (asKey) {
+                    const auto* layout = converter->GetTupleLayout();
+                    for (size_t i = 0; i < count; ++i) {
+                        const ui8* row = packRes.PackedTuples.data() + i * layout->TotalRowSize;
+                        UNIT_ASSERT_VALUES_EQUAL_C(layout->KeysEqual(row, packRes.Overflow.data(), row, packRes.Overflow.data()),
+                                                   test.SelfMatch[i + shift], "row " << i);
+                    }
+                }
+
+                TVector<arrow::Datum> unpacked;
+                converter->Unpack(packRes, unpacked);
+                UNIT_ASSERT_VALUES_EQUAL(unpacked.size(), 1);
+                auto reader = MakeBlockReader(NMiniKQL::TTypeInfoHelper(), test.Type);
+                for (size_t i = 0; i < count; ++i) {
+                    const auto expected = reader->GetItem(*datum.array(), i);
+                    const auto actual = reader->GetItem(*unpacked[0].array(), i);
+                    UNIT_ASSERT_VALUES_EQUAL_C(bool(expected), bool(actual), "row " << i);
+                    if (!expected) {
+                        continue;
+                    }
+                    const auto expectedInner = expected.GetOptionalValue();
+                    const auto actualInner = actual.GetOptionalValue();
+                    UNIT_ASSERT_VALUES_EQUAL_C(bool(expectedInner), bool(actualInner), "row " << i);
+                    if (!expectedInner) {
+                        continue;
+                    }
+                    if (test.Type == nestedIntType) {
+                        UNIT_ASSERT_VALUES_EQUAL(expectedInner.Get<i32>(), actualInner.Get<i32>());
+                    } else {
+                        for (ui32 e = 0; e < 2; ++e) {
+                            UNIT_ASSERT_VALUES_EQUAL_C(bool(expectedInner.GetElement(e)), bool(actualInner.GetElement(e)), "row " << i);
+                            if (expectedInner.GetElement(e)) {
+                                UNIT_ASSERT_VALUES_EQUAL(expectedInner.GetElement(e).Get<i32>(), actualInner.GetElement(e).Get<i32>());
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(TestTzDate) {
         TBlockLayoutConverterTestData data;
         using TDtLayout = NUdf::TDataType<TTzDatetime>::TLayout;

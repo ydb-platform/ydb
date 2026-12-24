@@ -2850,9 +2850,22 @@ private:
                 auto collector = MakeUniqueKeyCollector(lookupInfo);
                 std::vector<TOwnedCellVec> extractedRows;
                 lookupInfo.Lookup->ExtractResult(Cookie, [&](TConstArrayRef<TCell> cells) {
+                    if (IsError()) {
+                        return;
+                    }
                     extractedRows.emplace_back(cells);
+<<<<<<< HEAD
                     AFL_ENSURE(collector.AddSecondaryTableRow(extractedRows.back()));
+=======
+                    // An online UNIQUE index can expose duplicate keys before validation finishes.
+                    if (!collector.AddSecondaryTableRow(extractedRows.back())) {
+                        Error = ConflictWithExistingKeyErrorText;
+                    }
+>>>>>>> 6c260bb0e9b (Fix INTERNAL_ERROR in Unique index (#64546))
                 });
+                if (IsError()) {
+                    return false;
+                }
 
                 for (const auto& write : Writes) {
                     for (const auto& row : GetRows(write.Batch)) {

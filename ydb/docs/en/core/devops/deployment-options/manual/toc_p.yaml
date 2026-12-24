@@ -12,6 +12,8 @@ items:
   href: update-executable.md
 - name: Managing a cluster in bridge mode
   href: bridge-management.md
+- name: Managing a cluster with YDB Bridge Skipper
+  href: bridge-skipper.md
 - name: Managing a cluster's disk subsystem
   include:
     mode: link

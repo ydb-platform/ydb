@@ -4,6 +4,8 @@
 
 Below are typical operations for converting a cluster to [bridge mode](../../../concepts/bridge.md) and managing it using the [corresponding {{ ydb-short-name }} CLI commands](../../../reference/ydb-cli/commands/bridge/index.md).
 
+If [YDB Bridge Skipper](bridge-skipper.md) manages your cluster, switch it to [Observe mode](bridge-skipper.md#modes) and verify that all earlier requests have completed before making changes through the CLI. This prevents concurrent changes by Skipper and the CLI operator.
+
 ## Creating a bridge {#create}
 
 ### Convert an ordinary cluster to a single-pile bridge {#convert}

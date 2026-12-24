@@ -460,8 +460,30 @@ public:
             nullBitmap = NUdf::AllocateBitmapWithReserve(len, Pool_);
         }
         std::vector<std::shared_ptr<arrow::ArrayData>> reservedChildren;
-        for (size_t i = 0; i < Children_.size(); i++) {
-            reservedChildren.push_back(Children_[i]->ReserveArray({bytes[i]}, len)); // TODO: handle recursive tuple, only one level of nesting is available now
+        reservedChildren.reserve(Children_.size());
+        if (bytes.size() == Children_.size()) {
+            // Common case: every child is a single packed column.
+            for (size_t i = 0; i < Children_.size(); i++) {
+                reservedChildren.push_back(Children_[i]->ReserveArray({bytes[i]}, len));
+            }
+        } else {
+            size_t offset = 0;
+            for (size_t i = 0; i < Children_.size(); i++) {
+                std::vector<IColumnDataExtractor*> innerExtractors;
+                Children_[i]->AppendInnerExtractors(innerExtractors);
+                Y_ENSURE(offset + innerExtractors.size() <= static_cast<size_t>(bytes.size()),
+                         "Not enough column sizes to reserve a nested tuple or struct");
+
+                TVector<ui64> childBytes;
+                childBytes.reserve(innerExtractors.size());
+                for (size_t j = 0; j < innerExtractors.size(); ++j) {
+                    childBytes.push_back(bytes[offset + j]);
+                }
+                reservedChildren.push_back(Children_[i]->ReserveArray(childBytes, len));
+                offset += innerExtractors.size();
+            }
+            Y_ENSURE(offset == static_cast<size_t>(bytes.size()),
+                     "Unused column sizes while reserving a nested tuple or struct");
         }
 
         return arrow::ArrayData::Make(ArrowType_, len, {std::move(nullBitmap)}, std::move(reservedChildren));

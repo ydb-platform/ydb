@@ -437,6 +437,162 @@ Y_UNIT_TEST_SUITE(TBlockLayoutConverterTest) {
         }
     }
 
+    Y_UNIT_TEST(TestNestedTuple) {
+        TBlockLayoutConverterTestData data;
+
+        const auto int64Type = data.PgmBuilder.NewDataType(NUdf::EDataSlot::Int64);
+        const auto stringType = data.PgmBuilder.NewDataType(NUdf::EDataSlot::String);
+        const auto optionalInt64Type = data.PgmBuilder.NewDataType(NUdf::EDataSlot::Int64, true);
+        const auto innerTupleType = data.PgmBuilder.NewTupleType({int64Type, stringType});
+        const auto nestedTupleType = data.PgmBuilder.NewTupleType({innerTupleType, optionalInt64Type});
+        const auto tupleType = data.PgmBuilder.NewTupleType({nestedTupleType, int64Type});
+        TVector<NMiniKQL::TType*> types{tupleType};
+        TVector<NPackedTuple::EColumnRole> roles{NPackedTuple::EColumnRole::Key};
+
+        size_t itemSize = NMiniKQL::CalcMaxBlockItemSize(tupleType);
+        size_t blockLen = NMiniKQL::CalcBlockLen(itemSize);
+        Y_ENSURE(blockLen > 8);
+
+        constexpr auto testSize = 256;
+        auto builder = MakeArrayBuilder(NMiniKQL::TTypeInfoHelper(), tupleType, *data.ArrowPool, blockLen, nullptr);
+        auto converter = MakeBlockLayoutConverter(NMiniKQL::TTypeInfoHelper(), types, roles, data.ArrowPool);
+
+        std::string testString(testSize, '\0');
+        std::vector<TBlockItem*> allocated;
+        for (size_t i = 0; i < testSize; i++) {
+            testString[i] = static_cast<char>(i);
+
+            auto* innerItems = new TBlockItem[2];
+            auto* nestedItems = new TBlockItem[2];
+            auto* outerItems = new TBlockItem[2];
+            allocated.push_back(innerItems);
+            allocated.push_back(nestedItems);
+            allocated.push_back(outerItems);
+
+            innerItems[0] = TBlockItem(static_cast<i64>(i));
+            innerItems[1] = TBlockItem(TStringRef(testString.data(), i + 1));
+            nestedItems[0] = TBlockItem(innerItems);
+            nestedItems[1] = i % 2 ? TBlockItem(static_cast<i64>(i * 3)) : TBlockItem();
+            outerItems[0] = TBlockItem(nestedItems);
+            outerItems[1] = TBlockItem(static_cast<i64>(i + 7));
+            builder->Add(TBlockItem(outerItems));
+        }
+
+        auto datum = builder->Build(true);
+        Y_ENSURE(datum.is_array());
+        TVector<arrow::Datum> columns{datum};
+
+        TPackResult packRes;
+        converter->Pack(columns, packRes);
+        UNIT_ASSERT_VALUES_EQUAL_C(packRes.NTuples, testSize, "Expected the same dataset sizes after conversion");
+
+        TVector<arrow::Datum> columnsAfterConversion;
+        converter->Unpack(packRes, columnsAfterConversion);
+        UNIT_ASSERT_VALUES_EQUAL_C(columnsAfterConversion.size(), columns.size(), "Expected the one column after conversion");
+        Y_ENSURE(columnsAfterConversion.front().is_array());
+
+        auto reader = MakeBlockReader(NMiniKQL::TTypeInfoHelper(), tupleType);
+        for (size_t elemIdx = 0; elemIdx < testSize; elemIdx++) {
+            TBlockItem lhs = reader->GetItem(*columns.front().array(), elemIdx);
+            TBlockItem rhs = reader->GetItem(*columnsAfterConversion.front().array(), elemIdx);
+
+            const auto lhsNested = lhs.GetElement(0);
+            const auto rhsNested = rhs.GetElement(0);
+            const auto lhsInner = lhsNested.GetElement(0);
+            const auto rhsInner = rhsNested.GetElement(0);
+
+            UNIT_ASSERT_VALUES_EQUAL(lhsInner.GetElement(0).Get<i64>(), rhsInner.GetElement(0).Get<i64>());
+            UNIT_ASSERT_VALUES_EQUAL(lhsInner.GetElement(1).AsStringRef(), rhsInner.GetElement(1).AsStringRef());
+            UNIT_ASSERT_VALUES_EQUAL(bool(lhsNested.GetElement(1)), bool(rhsNested.GetElement(1)));
+            if (lhsNested.GetElement(1)) {
+                UNIT_ASSERT_VALUES_EQUAL(lhsNested.GetElement(1).Get<i64>(), rhsNested.GetElement(1).Get<i64>());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(lhs.GetElement(1).Get<i64>(), rhs.GetElement(1).Get<i64>());
+        }
+
+        for (auto* items : allocated) {
+            delete[] items;
+        }
+    }
+
+    Y_UNIT_TEST(TestNestedStruct) {
+        TBlockLayoutConverterTestData data;
+
+        const auto int64Type = data.PgmBuilder.NewDataType(NUdf::EDataSlot::Int64);
+        const auto stringType = data.PgmBuilder.NewDataType(NUdf::EDataSlot::String);
+        const auto optionalInt64Type = data.PgmBuilder.NewDataType(NUdf::EDataSlot::Int64, true);
+        const auto innerStructType = data.PgmBuilder.NewStructType({{"id", int64Type}, {"name", stringType}});
+        const auto nestedStructType = data.PgmBuilder.NewStructType({{"inner", innerStructType}, {"opt", optionalInt64Type}});
+        const auto structType = data.PgmBuilder.NewStructType({{"nested", nestedStructType}, {"tail", int64Type}});
+        TVector<NMiniKQL::TType*> types{structType};
+        TVector<NPackedTuple::EColumnRole> roles{NPackedTuple::EColumnRole::Payload};
+
+        size_t itemSize = NMiniKQL::CalcMaxBlockItemSize(structType);
+        size_t blockLen = NMiniKQL::CalcBlockLen(itemSize);
+        Y_ENSURE(blockLen > 8);
+
+        constexpr auto testSize = 256;
+        auto builder = MakeArrayBuilder(NMiniKQL::TTypeInfoHelper(), structType, *data.ArrowPool, blockLen, nullptr);
+        auto converter = MakeBlockLayoutConverter(NMiniKQL::TTypeInfoHelper(), types, roles, data.ArrowPool);
+
+        std::string testString(testSize, '\0');
+        std::vector<TBlockItem*> allocated;
+        for (size_t i = 0; i < testSize; i++) {
+            testString[i] = static_cast<char>(i);
+
+            auto* innerItems = new TBlockItem[2];
+            auto* nestedItems = new TBlockItem[2];
+            auto* outerItems = new TBlockItem[2];
+            allocated.push_back(innerItems);
+            allocated.push_back(nestedItems);
+            allocated.push_back(outerItems);
+
+            innerItems[0] = TBlockItem(static_cast<i64>(i));
+            innerItems[1] = TBlockItem(TStringRef(testString.data(), i + 1));
+            nestedItems[0] = TBlockItem(innerItems);
+            nestedItems[1] = i % 2 ? TBlockItem(static_cast<i64>(i * 3)) : TBlockItem();
+            outerItems[0] = TBlockItem(nestedItems);
+            outerItems[1] = TBlockItem(static_cast<i64>(i + 7));
+            builder->Add(TBlockItem(outerItems));
+        }
+
+        auto datum = builder->Build(true);
+        Y_ENSURE(datum.is_array());
+        TVector<arrow::Datum> columns{datum};
+
+        TPackResult packRes;
+        converter->Pack(columns, packRes);
+        UNIT_ASSERT_VALUES_EQUAL_C(packRes.NTuples, testSize, "Expected the same dataset sizes after conversion");
+
+        TVector<arrow::Datum> columnsAfterConversion;
+        converter->Unpack(packRes, columnsAfterConversion);
+        UNIT_ASSERT_VALUES_EQUAL_C(columnsAfterConversion.size(), columns.size(), "Expected the one column after conversion");
+        Y_ENSURE(columnsAfterConversion.front().is_array());
+
+        auto reader = MakeBlockReader(NMiniKQL::TTypeInfoHelper(), structType);
+        for (size_t elemIdx = 0; elemIdx < testSize; elemIdx++) {
+            TBlockItem lhs = reader->GetItem(*columns.front().array(), elemIdx);
+            TBlockItem rhs = reader->GetItem(*columnsAfterConversion.front().array(), elemIdx);
+
+            const auto lhsNested = lhs.GetElement(0);
+            const auto rhsNested = rhs.GetElement(0);
+            const auto lhsInner = lhsNested.GetElement(0);
+            const auto rhsInner = rhsNested.GetElement(0);
+
+            UNIT_ASSERT_VALUES_EQUAL(lhsInner.GetElement(0).Get<i64>(), rhsInner.GetElement(0).Get<i64>());
+            UNIT_ASSERT_VALUES_EQUAL(lhsInner.GetElement(1).AsStringRef(), rhsInner.GetElement(1).AsStringRef());
+            UNIT_ASSERT_VALUES_EQUAL(bool(lhsNested.GetElement(1)), bool(rhsNested.GetElement(1)));
+            if (lhsNested.GetElement(1)) {
+                UNIT_ASSERT_VALUES_EQUAL(lhsNested.GetElement(1).Get<i64>(), rhsNested.GetElement(1).Get<i64>());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(lhs.GetElement(1).Get<i64>(), rhs.GetElement(1).Get<i64>());
+        }
+
+        for (auto* items : allocated) {
+            delete[] items;
+        }
+    }
+
     Y_UNIT_TEST(TestTzDate) {
         TBlockLayoutConverterTestData data;
         using TDtLayout = NUdf::TDataType<TTzDatetime>::TLayout;

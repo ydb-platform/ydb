@@ -2,6 +2,7 @@
 #include "source.h"
 
 #include <ydb/core/formats/arrow/container/container.h>
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/tx/columnshard/engines/reader/common_reader/constructor/read_metadata.h>
 #include <ydb/core/tx/columnshard/engines/reader/tracing/data_source_probes.h>
 #include <ydb/core/tx/columnshard/engines/scheme/abstract/index_info.h>
@@ -10,27 +11,11 @@
 
 #include <ydb/library/formats/arrow/simple_arrays_cache.h>
 
-#include <algorithm>
-#include <array>
-
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_SCAN
 
 namespace NKikimr::NOlap::NReader::NCommon {
 
 LWTRACE_USING(YDB_CS_DATA_SOURCE);
-
-namespace {
-
-constexpr auto MemTypeByProto = [] {
-    using TDetails = NColumnShard::TReserveMemoryDetails;
-    std::array<EMemType, TDetails::EMemType_ARRAYSIZE> types{};
-    types[TDetails::SERIALIZED_DATA] = EMemType::Blob;
-    types[TDetails::MATERIALIZED_DATA] = EMemType::Raw;
-    types[TDetails::SEQUENTIAL_MATERIALIZED_DATA] = EMemType::RawSequential;
-    return types;
-}();
-
-}   // namespace
 
 void TColumnBlobsFetchingStep::ReportTracing(IDataSource& source, const TFetchingScriptCursor& step, const TDuration executionDurationMs,
     const ui64 blobBytes, const ui64 rawBytes) const {
@@ -159,13 +144,6 @@ void TAllocateMemoryStep::ReportTracing(
 TConclusion<TExecutionResult> TAllocateMemoryStep::DoExecuteInplace(IDataSource& source, const TFetchingScriptCursor& step) const {
     const TMonotonic start = TMonotonic::Now();
     ui64 size = PredefinedSize.value_or(0);
-    std::optional<NColumnShard::TStep> description;
-    const auto& stepCounters = source.GetStepCounters();
-    if (GetMetastepKind() != NColumnShard::UNSPECIFIED && stepCounters) {
-        description.emplace().SetName(GetName());
-        auto* requested = description->MutableReserveMemory()->MutableRequestedBytesByMemType();
-        requested->Resize(NColumnShard::TReserveMemoryDetails::EMemType_ARRAYSIZE, 0);
-    }
     for (auto&& i : Packs) {
         ui64 sizeLocal = source.GetColumnsVolume(i.GetColumns().GetColumnIds(), i.GetMemType());
         if (source.GetStageData().GetUseFilter() && i.GetMemType() != EMemType::Blob && source.GetContext()->GetReadMetadata()->HasLimit() &&
@@ -177,15 +155,14 @@ TConclusion<TExecutionResult> TAllocateMemoryStep::DoExecuteInplace(IDataSource&
             }
         }
         size += sizeLocal;
-        if (description) {
-            const auto type = std::ranges::find(MemTypeByProto, i.GetMemType());
-            YDB_LOG_VERIFY(type != MemTypeByProto.end());
-            (*description->MutableReserveMemory()->MutableRequestedBytesByMemType())[type - MemTypeByProto.begin()] += sizeLocal;
-        }
     }
     ReportTracing(source, step, TMonotonic::Now() - start, size);
-    if (description) {
-        stepCounters->AddStepDetails(GetMetastepKind(), *description);
+    const auto& stepCounters = source.GetStepCounters();
+    if (GetMetastepKind() != NColumnShard::UNSPECIFIED && stepCounters) {
+        NColumnShard::TStep description;
+        description.SetName(GetName());
+        NKqp::SetSingleMeasurement(*description.MutableReserveMemory(), size);
+        stepCounters->AddStepDetails(GetMetastepKind(), description);
     }
     FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, source.AddEvent("smalloc"));
     return TExecutionResult::Pending(std::make_shared<TFetchingStepAllocation::TStartJob>(size, step, StageIndex, true));

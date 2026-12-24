@@ -5,7 +5,6 @@
 #include <util/datetime/base.h>
 
 #include <algorithm>
-#include <functional>
 #include <ranges>
 #include <tuple>
 
@@ -126,12 +125,9 @@ namespace NKikimr::NKqp {
 
     void MergeStepDetails(NColumnShard::TStep& target, const NColumnShard::TStep& source) {
         switch (source.GetDetailsCase()) {
-            case NColumnShard::TStep::kReserveMemory: {
-                auto& bytesByType = *target.MutableReserveMemory()->MutableRequestedBytesByMemType();
-                bytesByType.Resize(NColumnShard::TReserveMemoryDetails::EMemType_ARRAYSIZE, 0);
-                std::ranges::transform(bytesByType, source.GetReserveMemory().GetRequestedBytesByMemType(), bytesByType.begin(), std::plus{});
+            case NColumnShard::TStep::kReserveMemory:
+                MergeMeasurement(*target.MutableReserveMemory(), source.GetReserveMemory());
                 break;
-            }
             case NColumnShard::TStep::kFetchColumns: {
                 auto& bytesByColumn = *target.MutableFetchColumns()->MutableReadBytesPerColumn();
                 MergeColumns(bytesByColumn, source.GetFetchColumns().GetReadBytesPerColumn(),

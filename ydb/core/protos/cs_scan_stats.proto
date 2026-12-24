@@ -34,17 +34,6 @@ message TAssembleDetails {
     repeated TColumnAssemblerInfo Columns = 1;
 }
 
-message TReserveMemoryDetails {
-    enum EMemType {
-        SERIALIZED_DATA = 0; // NCommon::EMemType::Blob
-        MATERIALIZED_DATA = 1; // NCommon::EMemType::Raw
-        SEQUENTIAL_MATERIALIZED_DATA = 2; // NCommon::EMemType::RawSequential
-    }
-
-    // One entry per EMemType, indexed by its numeric value.
-    repeated uint64 RequestedBytesByMemType = 1;
-}
-
 message TPKFilterDetails {
     TMeasurement InputRows = 1;
     TMeasurement OutputRows = 2;
@@ -80,7 +69,7 @@ message TStep {
     uint64 ActiveTimeUs = 3;
     uint64 WaitTimeUs = 4;
     oneof Details {
-        TReserveMemoryDetails ReserveMemory = 18;
+        TMeasurement ReserveMemory = 18; // Requested bytes per allocation step invocation.
         TFetchColumnsDetails FetchColumns = 19;
         TAssembleDetails Assemble = 20;
         TPKFilterDetails PKFilter = 21;

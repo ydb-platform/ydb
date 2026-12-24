@@ -24,10 +24,13 @@ TString LookupQuery(const TString& input, const TString& output, const TString& 
     return TStringBuilder() << R"(
         CREATE STREAMING QUERY Enrich AS DO BEGIN
             PRAGMA ydb.MaxTasksPerStage = "2";
-            INSERT INTO Source.`)" << output << R"(`
+            INSERT INTO Source.`)"
+                            << output << R"(`
             SELECT s.Data || ':' || (r.v ?? 'missing')
-            FROM Source.`)" << input << R"(` AS s
-            LEFT JOIN /*+ streamlookup()" << options << R"() */ SljLookup AS r
+            FROM Source.`)" << input
+                            << R"(` AS s
+            LEFT JOIN /*+ streamlookup()"
+                            << options << R"() */ SljLookup AS r
                 ON s.Data = r.k;
         END DO;)";
 }

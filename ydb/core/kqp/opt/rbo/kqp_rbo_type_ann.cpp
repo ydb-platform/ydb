@@ -887,7 +887,7 @@ TStatus TOpRoot::ComputeTypes(TRBOContext& ctx) {
             if (!replicate || it->second != replicate) {
                 ctx.ExprCtx.AddError(TIssue(ctx.ExprCtx.GetPosition(op->Pos),
                     TStringBuilder() << "Shared RBO " << op->GetExplainName()
-                        << ": sharing requires distinct ports of the same Replicate"));
+                        << ": sharing requires distinct outputs of the same Replicate"));
                 return TStatus::Error;
             }
             continue;

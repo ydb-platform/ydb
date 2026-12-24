@@ -44,6 +44,52 @@ std::optional<TOrderedIUs<>> GetInputShuffling(const IOperator& op, const TPlanP
     return input ? input->ShuffledByColumns : std::nullopt;
 }
 
+// A stage fed by several Map connections can claim only a shuffle shared by
+// all of them. Follow the input bindings through any operators in this stage
+// so parallel edges from the same producer are checked independently.
+bool TrySetCommonMapShuffle(IOperator& op, const TPlanProps& props) {
+    const auto& edges = props.StageGraph.IncomingEdges(props.GetStage(op));
+    const auto isMap = [](const TStageEdge* edge) { return IsConnection<TMapConnection>(edge->Connection()); };
+    if (std::count_if(edges.begin(), edges.end(), isMap) < 2) {
+        return false;
+    }
+
+    TVector<const IOperator*> pending{&op};
+    THashSet<const IOperator*> visited;
+    THashSet<TStageEdgeId> maps;
+    std::optional<TOrderedIUs<>> common;
+    while (!pending.empty()) {
+        const auto* current = pending.back();
+        pending.pop_back();
+        if (!visited.insert(current).second) {
+            continue;
+        }
+        for (ui32 i = 0; i < current->GetChildCount(); ++i) {
+            const auto& input = current->GetChild(i);
+            if (input->Props.StageId == op.Props.StageId) {
+                pending.push_back(input.Get());
+                continue;
+            }
+            const auto* edge = props.GetStageInputEdge(*current, i);
+            if (!edge || !isMap(edge) || !maps.insert(edge->Id()).second) {
+                continue;
+            }
+            const auto& metadata = input->Props.Metadata;
+            if (maps.size() == 1) {
+                common = metadata ? metadata->ShuffledByColumns : std::nullopt;
+            } else if (!metadata || common != metadata->ShuffledByColumns) {
+                op.Props.Metadata->ShuffledByColumns.reset();
+                return true;
+            }
+        }
+    }
+    if (maps.size() < 2) {
+        return false;
+    }
+    op.Props.Metadata->ShuffledByColumns = std::move(common);
+    return true;
+}
+
 void InheritInputMetadata(IUnaryOperator& op, const TPlanProps& props) {
     op.Props.Metadata = op.GetInput()->Props.Metadata;
     if (op.Props.Metadata && op.Props.StageId) {
@@ -981,6 +1027,10 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     }
     Props.Metadata->SourceStatsColumns.IntersectWith(outputs);
 
+    if (Props.StageId && TrySetCommonMapShuffle(*this, planProps)) {
+        return;
+    }
+
     // Unmatched rows from different tasks can all have NULLs in the opposite
     // side's keys. Neither side alone partitions a full or exclusion join.
     if (JoinKind == "Full" || JoinKind == "Exclusion") {
@@ -1103,7 +1153,7 @@ void TOpDependentJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps
 
 void TOpUnionAll::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     // Before assignment, predict the connections chosen by AssignStages.
-    // Once assigned, every branch must gather for the result to have shuffle [].
+    // Once assigned, inspect the actual connections on each branch.
     bool gathered = Props.StageId.has_value() || !ctx.KqpCtx.Config->GetEnableParallelUnionAllConnectionsForExtend();
     for (ui32 i = 0; i < GetChildCount(); ++i) {
         if (!GetChild(i)->Props.Metadata) {
@@ -1116,6 +1166,9 @@ void TOpUnionAll::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 
     Props.Metadata = TRBOMetadata();
     Props.Metadata->ColumnsCount = GetOutputIUs().Size();
+    if (Props.StageId && TrySetCommonMapShuffle(*this, planProps)) {
+        return;
+    }
     if (gathered) {
         Props.Metadata->ShuffledByColumns.emplace();
     }

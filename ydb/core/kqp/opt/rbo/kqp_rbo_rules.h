@@ -656,12 +656,12 @@ public:
     void RunStage(TOpRoot& root, TRBOContext& ctx) override;
 };
 
-class TShareRowReadsStage final : public IRBOStage {
+class TShareTableReadsStage final : public IRBOStage {
 public:
     static bool CanFuseWithInput(const IUnaryOperator& op, const TRBOContext& ctx, const TPlanProps& props);
 
-    explicit TShareRowReadsStage(bool allowChannelSpilling)
-        : IRBOStage("Share row table reads")
+    explicit TShareTableReadsStage(bool allowChannelSpilling)
+        : IRBOStage("Share table reads")
         , AllowChannelSpilling(allowChannelSpilling)
     {
         Props = ERuleProperties::RequireParents;

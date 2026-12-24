@@ -52,13 +52,13 @@ using TReads = TVector<TIntrusivePtr<TOpRead>>;
 using TColumnIds = TMap<TString, TInfoUnitId>;
 
 std::optional<TReadKey> GetShareableReadKey(const TOpRead& read, const TRBOContext& ctx) {
-    if (read.GetTableStorageType() != NYql::EStorageType::RowStorage || read.Parents.empty()
-        || read.OlapFilterLambda || read.Limit || read.RequireSortedRead || read.SortDir != ESortDir::None
+    if (read.Parents.empty() || read.OlapFilterLambda || read.Limit || read.RequireSortedRead || read.SortDir != ESortDir::None
         || read.ForcePrimary || !read.ForceIndex.empty()) {
         return std::nullopt;
     }
 
-    // Only literal ranges can be read directly without other dependencies.
+    // A literal range captures the bounds for either storage. Other pushed predicates
+    // and computed ranges cannot be compared by the read key.
     auto range = read.GetLiteralRange();
     if ((read.RangeInfo || read.OriginalPredicate) && !range) {
         return std::nullopt;
@@ -69,7 +69,14 @@ std::optional<TReadKey> GetShareableReadKey(const TOpRead& read, const TRBOConte
         return std::nullopt;
     }
     const auto& desc = ctx.KqpCtx.Tables->ExistingTable(ctx.KqpCtx.Cluster, table.Path().Value());
-    if (!desc.Metadata || desc.Metadata->Kind != NYql::EKikimrTableKind::Datashard) {
+    if (!desc.Metadata) {
+        return std::nullopt;
+    }
+    const auto storage = read.GetTableStorageType();
+    const auto kind = desc.Metadata->Kind;
+    const bool rowTable = storage == NYql::EStorageType::RowStorage && kind == NYql::EKikimrTableKind::Datashard;
+    const bool columnTable = storage == NYql::EStorageType::ColumnStorage && kind == NYql::EKikimrTableKind::Olap;
+    if (!rowTable && !columnTable) {
         return std::nullopt;
     }
     return TReadKey{table.Path().Value(), table.PathId().Value(), table.Version().Value(), std::move(range)};
@@ -451,7 +458,7 @@ bool ShareReadGroup(const TReads& reads, TInfoUnitRegistry& registry, bool allow
 
 } // anonymous namespace
 
-bool TShareRowReadsStage::CanFuseWithInput(const IUnaryOperator& op, const TRBOContext& ctx, const TPlanProps& props) {
+bool TShareTableReadsStage::CanFuseWithInput(const IUnaryOperator& op, const TRBOContext& ctx, const TPlanProps& props) {
     const auto& input = *op.GetInput();
     if (op.Props.StageId == input.Props.StageId) {
         return false;
@@ -475,7 +482,7 @@ bool TShareRowReadsStage::CanFuseWithInput(const IUnaryOperator& op, const TRBOC
     return CanFuseWithoutRowCheck(consumer);
 }
 
-void TShareRowReadsStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
+void TShareTableReadsStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
     if (root.PlanProps.WithEffects) {
         return;
     }

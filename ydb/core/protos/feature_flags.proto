@@ -502,4 +502,5 @@ message TFeatureFlags {
     // PersQueue cluster discovery returns only the local cluster.
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
     optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
+    optional bool EnableFederationDiscoveryReturnEmptySelfLocation = 446 [default = false];
 }

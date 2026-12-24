@@ -9,7 +9,6 @@
 #include "keyvalue_simple_db_flat.h"
 #include "keyvalue_state.h"
 
-#include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
@@ -427,18 +426,14 @@ protected:
         }
     };
 
-    struct TTxPersistDiskQuota;
+    class TSpaceWatcher;
+    TSpaceWatcher* SpaceWatcher = nullptr;
     void StartSpaceWatcher();
+    void StopSpaceWatcher();
+    void PersistDiskQuota();
     void Handle(NSchemeShard::TEvSchemeShard::TEvFindTabletSubDomainPathIdResult::TPtr& ev);
-    void Handle(TEvNodeWardenGroupInfo::TPtr& ev);
     void Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated::TPtr& ev);
-    TActorId SpaceWatcherId;
     void ReportStorageUsage();
-    TPathId QuotaPathId;
-    THashMap<TString, TString> StoragePoolKindsByName;
-    THashMap<ui32, TString> HistoricalGroupPools;
-    TString LastStorageStats;
-    ui64 StorageStatsRound = 0;
 
     TKeyValueState State;
     TDeque<TAutoPtr<IEventHandle>> InitialEventsQueue;
@@ -833,10 +828,7 @@ public:
             ctx.Send(CopyBlobActorId, new TEvents::TEvPoisonPill);
         }
 
-        if (SpaceWatcherId) {
-            ctx.Send(SpaceWatcherId, new TEvents::TEvPoison);
-        }
-
+        StopSpaceWatcher();
         State.Terminate(ctx);
         Die(ctx);
     }
@@ -900,7 +892,6 @@ public:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxProxySchemeCache::TEvWatchNotifyUpdated, Handle);
             hFunc(NSchemeShard::TEvSchemeShard::TEvFindTabletSubDomainPathIdResult, Handle);
-            hFunc(TEvNodeWardenGroupInfo, Handle);
             hFunc(TEvKeyValue::TEvRead, Handle);
             hFunc(TEvKeyValue::TEvReadRange, Handle);
             hFunc(TEvKeyValue::TEvExecuteTransaction, Handle);

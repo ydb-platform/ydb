@@ -43,7 +43,6 @@ message TEvPeriodicKeyValueStats {
     uint64 round = 3;
     // Full snapshot including external storage. The empty kind holds unclassified bytes.
     NKikimrTableStats.TStoragePoolsStats storage_pools = 4;
-    uint64 sub_domain_path_id = 5;
 }
 
 message StorageStatusFlags {

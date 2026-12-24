@@ -79,7 +79,7 @@ struct TSchemeShard::TTxStoreKeyValueUsage : NTabletFlatExecutor::TTransactionBa
             const auto& report = it->second->Get()->Record;
             // A volume may have been dropped or adopted while the report was queued.
             const auto target = FindTarget(Self, report);
-            if (target && (!report.sub_domain_path_id() || report.sub_domain_path_id() == target->DomainId.LocalPathId)) {
+            if (target) {
                 if (IsFresh(report, *target)) {
                     Persist(db, report, *target);
                 }
@@ -107,17 +107,10 @@ struct TSchemeShard::TTxStoreKeyValueUsage : NTabletFlatExecutor::TTransactionBa
     void Complete(const TActorContext&) override {}
 };
 
-void TSchemeShard::Handle(TEvKeyValue::TEvPeriodicKeyValueStatsPtr& ev, const TActorContext& ctx) {
+void TSchemeShard::Handle(TEvKeyValue::TEvPeriodicKeyValueStatsPtr& ev, const TActorContext&) {
     const auto& report = ev->Get()->Record;
     const auto target = TTxStoreKeyValueUsage::FindTarget(this, report);
     if (!target) {
-        return;
-    }
-
-    if (report.sub_domain_path_id() && report.sub_domain_path_id() != target->DomainId.LocalPathId) {
-        // Repair a missed adoption notification even when the partition data is unchanged.
-        ctx.Send(ev->Sender, new TEvSchemeShard::TEvFindTabletSubDomainPathIdResult(
-            report.tablet_id(), target->DomainId.OwnerId, target->DomainId.LocalPathId));
         return;
     }
 

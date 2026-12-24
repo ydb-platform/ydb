@@ -2,16 +2,8 @@
 #include "keyvalue_helpers.h"
 #include "keyvalue_const.h"
 
-#include <algorithm>
-#include <cstddef>
-#include <cstring>
-
 namespace NKikimr {
 namespace NKeyValue {
-
-// Older tablets validate the checksum of this prefix and skip trailing fields.
-static constexpr size_t LegacyStateSize = offsetof(TKeyValueStoredStateData, DiskQuotaExceeded);
-static_assert(LegacyStateSize == 50);
 
 TKeyValueStoredStateData::TKeyValueStoredStateData() {
     Clear();
@@ -28,15 +20,6 @@ void TKeyValueStoredStateData::Clear() {
     ChannelGeneration = 0;
     ChannelStep = 0;
     DiskQuotaExceeded = 0;
-}
-
-void TKeyValueStoredStateData::Load(TStringBuf value) {
-    Y_ABORT_UNLESS(value.size() >= LegacyStateSize);
-    DiskQuotaExceeded = 0;
-    std::memcpy(this, value.data(), std::min(value.size(), sizeof(*this)));
-    Y_ABORT_UNLESS(DataHeader.ItemType == EIT_STATE);
-    Y_ABORT_UNLESS(CheckChecksum());
-    Y_ABORT_UNLESS(DiskQuotaExceeded <= 1);
 }
 
 void TKeyValueStoredStateData::UpdateChecksum() {

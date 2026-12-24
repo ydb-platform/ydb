@@ -1,7 +1,9 @@
 #include <ydb/core/keyvalue/keyvalue_const.h>
 #include <ydb/core/keyvalue/keyvalue_events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/library/testlib/helpers.h>
 #include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
 using namespace NKikimr;
@@ -463,7 +465,7 @@ Y_UNIT_TEST(AdoptedPartitionsKeepOneSnapshotPerTablet) {
     env.CheckUsage(9, false);
 }
 
-Y_UNIT_TEST(AdoptedTabletFollowsDestinationQuota) {
+Y_UNIT_TEST_TWIN(AdoptedTabletFollowsDestinationQuota, missInitialLookup) {
     TEnv env;
     TestCreateSubDomain(env.Runtime, ++env.TxId, "/MyRoot", R"(
         Name: "Other"
@@ -478,6 +480,31 @@ Y_UNIT_TEST(AdoptedTabletFollowsDestinationQuota) {
     env.ReportUsage(100, 1, {{"ssd", 8}});
     env.CheckUsage(8, false);
 
+    // Drop the adoption hint for one tablet, but let its watcher recheck the owner.
+    const ui64 missed = env.Tablets.back();
+    bool dropped = false;
+    ui32 lookups = 0;
+    auto observer = env.Runtime.AddObserver<NSchemeShard::TEvSchemeShard::TEvFindTabletSubDomainPathIdResult>([&](auto& ev) {
+        if (ev->Get()->Record.GetTabletId() != missed) {
+            return;
+        }
+
+        if (!ev->Cookie) {
+            dropped = true;
+            ev.Reset();
+            return;
+        }
+
+        env.Runtime.EnableScheduleForActor(ev->Recipient);
+        ++lookups;
+        if (missInitialLookup && lookups == 1) {
+            ev->Get()->Record.SetStatus(NKikimrScheme::TEvFindTabletSubDomainPathIdResult::SHARD_NOT_FOUND);
+        }
+    });
+    RebootTablet(env.Runtime, missed, env.Edge);
+    env.Refresh(missed);
+    UNIT_ASSERT_VALUES_EQUAL(lookups, 1);
+
     const auto source = DescribePath(env.Runtime, "/MyRoot/Tenant/KV");
     const auto target = TakeTabletsFromAnotherSolomonVol("Adopted", source.DebugString());
     TestCreateSolomon(env.Runtime, ++env.TxId, "/MyRoot/Other", target.DebugString());
@@ -488,8 +515,7 @@ Y_UNIT_TEST(AdoptedTabletFollowsDestinationQuota) {
     UNIT_ASSERT_VALUES_EQUAL(domain.GetDiskSpaceUsage().GetKeyValue().GetTotalSize(), 8);
     UNIT_ASSERT(domain.GetDomainState().GetDiskQuotaExceeded());
 
-    const ui64 tablet = env.Tablets.front();
-    const auto write = [&] {
+    const auto write = [&](ui64 tablet) {
         auto* request = new TEvKeyValue::TEvExecuteTransaction;
         auto* cmd = request->Record.add_commands()->mutable_write();
         cmd->set_key("k");
@@ -498,13 +524,20 @@ Y_UNIT_TEST(AdoptedTabletFollowsDestinationQuota) {
         return env.Request<TEvKeyValue::TEvExecuteTransaction, TEvKeyValue::TEvExecuteTransactionResponse>(tablet, request).status();
     };
 
+    const ui64 tablet = env.Tablets.front();
     env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
-    UNIT_ASSERT(write() == NKikimrKeyValue::Statuses::RSTATUS_BLOCKED);
+    UNIT_ASSERT(write(tablet) == NKikimrKeyValue::Statuses::RSTATUS_BLOCKED);
+    UNIT_ASSERT(dropped);
+    env.Runtime.AdvanceCurrentTime(TDuration::Minutes(10));
+    env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT(lookups > 1);
+    UNIT_ASSERT(write(missed) == NKikimrKeyValue::Statuses::RSTATUS_BLOCKED);
+
     RebootTablet(env.Runtime, tablet, env.Edge);
     env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
-    UNIT_ASSERT(write() == NKikimrKeyValue::Statuses::RSTATUS_BLOCKED);
+    UNIT_ASSERT(write(tablet) == NKikimrKeyValue::Statuses::RSTATUS_BLOCKED);
     env.ReportUsage(100, 2, {});
-    UNIT_ASSERT(write() == NKikimrKeyValue::Statuses::RSTATUS_OK);
+    UNIT_ASSERT(write(tablet) == NKikimrKeyValue::Statuses::RSTATUS_OK);
 }
 
 } // Y_UNIT_TEST_SUITE

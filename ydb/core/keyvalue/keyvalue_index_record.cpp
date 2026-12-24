@@ -17,12 +17,20 @@ TIndexRecord::TChainItem::TChainItem(TRope&& inlineData, ui64 offset)
 {
 }
 
+bool TIndexRecord::TChainItem::IsInline() const {
+    return !LogoBlobId.IsValid();
+}
+
 ui64 TIndexRecord::TChainItem::GetSize() const {
     if (LogoBlobId.IsValid()) {
         return LogoBlobId.BlobSize();
     } else {
         return InlineData.size();
     }
+}
+
+ui64 TIndexRecord::TChainItem::GetSerializedSize() const {
+    return IsInline() ? sizeof(ui64) + sizeof(ui32) + InlineData.size() : sizeof(TLogoBlobID);
 }
 
 // ordering operator for LowerBound

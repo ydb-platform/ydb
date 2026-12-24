@@ -21,6 +21,8 @@
 #include <util/generic/algorithm.h>
 #include <util/string/escape.h>
 #include <util/charset/utf8.h>
+#include <algorithm>
+#include <cstring>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KEYVALUE
 
@@ -654,7 +656,12 @@ void TKeyValueState::Load(const TString &key, const TString& value) {
             Y_ABORT_UNLESS(!IsStatePresent);
             IsStatePresent = true;
             Y_ABORT_UNLESS(arbitraryPart.size() == 0);
-            StoredState.Load(value);
+            Y_ABORT_UNLESS(value.size() >= LegacyStateSize);
+            StoredState.DiskQuotaExceeded = 0;
+            std::memcpy(&StoredState, value.data(), std::min(value.size(), sizeof(StoredState)));
+            Y_ABORT_UNLESS(StoredState.CheckChecksum());
+            Y_ABORT_UNLESS(StoredState.DataHeader.ItemType == EIT_STATE);
+            Y_ABORT_UNLESS(StoredState.DiskQuotaExceeded <= 1);
             break;
         }
         case EIT_VACUUM_GENERATION: {

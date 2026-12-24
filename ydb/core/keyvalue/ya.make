@@ -31,6 +31,7 @@ SRCS(
     keyvalue_simple_db_flat.cpp
     keyvalue_simple_db_flat.h
     keyvalue_simple_db.h
+    keyvalue_space_watcher.cpp
     keyvalue_state.cpp
     keyvalue_state.h
     keyvalue_state_collect.cpp

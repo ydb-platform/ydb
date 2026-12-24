@@ -169,12 +169,8 @@ struct TSchemeShard::TTxDeleteTabletReply : public TSchemeShard::TRwTxBase {
             }
 
             TabletId = shardInfo.TabletID;
-            if (tabletType == ETabletType::KeyValue) {
-                // Dropping the source volume after adoption must preserve the new owner.
-                Self->TabletIdToShardIdx.emplace(TabletId, ShardIdx);
-            } else {
-                Self->TabletIdToShardIdx[TabletId] = ShardIdx;
-            }
+            // After adoption the same tablet may already belong to a newer shard.
+            Self->TabletIdToShardIdx.try_emplace(TabletId, ShardIdx);
 
             Self->ShardInfos.erase(ShardIdx);
 

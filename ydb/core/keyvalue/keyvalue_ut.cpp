@@ -2601,6 +2601,12 @@ Y_UNIT_TEST(TestDiskQuotaStateSerialization) {
         UNIT_ASSERT_VALUES_EQUAL(loaded.GetDiskQuotaExceeded(), exceeded);
         loaded.PersistState(db);
         UNIT_ASSERT_VALUES_EQUAL(db.Value, expected);
+
+        TKeyValueState extended;
+        extended.Load(key, expected + "extra");
+        UNIT_ASSERT_VALUES_EQUAL(extended.GetDiskQuotaExceeded(), exceeded);
+        extended.PersistState(db);
+        UNIT_ASSERT_VALUES_EQUAL(db.Value, expected);
     }
 }
 

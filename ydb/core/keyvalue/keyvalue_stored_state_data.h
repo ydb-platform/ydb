@@ -1,8 +1,8 @@
 #pragma once
 #include "defs.h"
 #include "keyvalue_data_header.h"
-#include <util/generic/strbuf.h>
 #include <util/system/unaligned_mem.h>
+#include <cstddef>
 
 namespace NKikimr {
 namespace NKeyValue {
@@ -58,11 +58,14 @@ struct TKeyValueStoredStateData {
 
     TKeyValueStoredStateData();
     void Clear();
-    void Load(TStringBuf value);
     void UpdateChecksum();
     bool CheckChecksum() const;
 };
 #pragma pack(pop)
+
+// Older tablets validate the checksum of this prefix and skip trailing fields.
+inline constexpr size_t LegacyStateSize = offsetof(TKeyValueStoredStateData, DiskQuotaExceeded);
+static_assert(LegacyStateSize == 50);
 
 } // NKeyValue
 } // NKikimr

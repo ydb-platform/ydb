@@ -7,8 +7,9 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_node_builder.h>
+#include <yql/essentials/public/udf/arrow/args_dechunker.h>
 
-#include <arrow/util/bitmap_ops.h>
+#include <algorithm>
 
 namespace NKikimr {
 namespace NMiniKQL {
@@ -24,17 +25,10 @@ public:
     }
 
     arrow::Status Exec(arrow::compute::KernelContext* ctx, const arrow::compute::ExecBatch& batch, arrow::Datum* res) const {
-        bool allScalars = true;
-        size_t length = 0;
-        for (const auto& x : batch.values) {
-            if (!x.is_scalar()) {
-                allScalars = false;
-                length = x.array()->length;
-                break;
-            }
-        }
-
-        if (allScalars) {
+        const size_t scalarCount = std::count_if(batch.values.begin(), batch.values.end(), [](const auto& value) {
+            return value.is_scalar();
+        });
+        if (scalarCount == batch.values.size()) {
             // return scalar too
             std::vector<std::shared_ptr<arrow::Scalar>> arrowValue;
             for (const auto& x : batch.values) {
@@ -45,24 +39,42 @@ public:
             return arrow::Status::OK();
         }
 
-        auto newArrayData = arrow::ArrayData::Make(ReturnArrowType, length, {nullptr}, 0, 0);
         MKQL_ENSURE(ArgTypes.size() == batch.values.size(), "Mismatch batch columns");
-        for (ui32 i = 0; i < batch.values.size(); ++i) {
-            const auto& datum = batch.values[i];
-            if (datum.is_scalar()) {
-                // expand scalar to array
-                auto expandedArray = MakeArrayFromScalar(*datum.scalar(), length, AS_TYPE(TBlockType, ArgTypes[i])->GetItemType(), *ctx->memory_pool());
-                newArrayData->child_data.push_back(expandedArray.array());
-            } else {
-                newArrayData->child_data.push_back(datum.array());
+        if (!scalarCount) {
+            *res = MakeContainer(batch.values, batch.length);
+            return arrow::Status::OK();
+        }
+
+        auto columns = batch.values;
+        for (size_t i = 0; i < columns.size(); ++i) {
+            if (columns[i].is_scalar()) {
+                auto* itemType = AS_TYPE(TBlockType, ArgTypes[i])->GetItemType();
+                columns[i] = MakeArrayFromScalar(*columns[i].scalar(), batch.length, itemType, *ctx->memory_pool());
             }
         }
 
-        *res = arrow::Datum(newArrayData);
+        // Expanded strings can split at different rows. Align all fields before building each struct.
+        NYql::NUdf::TArgsDechunker dechunker(std::move(columns));
+        std::vector<arrow::Datum> chunk;
+        TVector<std::shared_ptr<arrow::ArrayData>> containers;
+        ui64 chunkLen;
+        while (dechunker.Next(chunk, chunkLen)) {
+            containers.push_back(MakeContainer(chunk, chunkLen));
+        }
+        *res = MakeArray(containers);
         return arrow::Status::OK();
     }
 
 private:
+    std::shared_ptr<arrow::ArrayData> MakeContainer(const std::vector<arrow::Datum>& columns, size_t length) const {
+        auto data = arrow::ArrayData::Make(ReturnArrowType, length, {nullptr}, 0, 0);
+        data->child_data.reserve(columns.size());
+        for (const auto& column : columns) {
+            data->child_data.push_back(column.array());
+        }
+        return data;
+    }
+
     const TVector<TType*> ArgTypes;
     const std::shared_ptr<arrow::DataType> ReturnArrowType;
 };

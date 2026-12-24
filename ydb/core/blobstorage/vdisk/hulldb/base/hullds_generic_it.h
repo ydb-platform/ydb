@@ -260,11 +260,11 @@ namespace NKikimr {
         TGenericNWayForwardIterator(TGenericNWayForwardIterator &&) = default;
         TGenericNWayForwardIterator &operator=(TGenericNWayForwardIterator &&) = default;
         TGenericNWayForwardIterator(const TGenericNWayForwardIterator &c) {
-            NHullPrivate::Copy<TPQueue, TIter>(Iters, PQueue, c.Iters);
+            CopyFrom(c);
         }
         TGenericNWayForwardIterator &operator=(const TGenericNWayForwardIterator &c) {
             if (this != &c) {
-                NHullPrivate::Copy<TPQueue, TIter>(Iters, PQueue, c.Iters);
+                CopyFrom(c);
             }
             return *this;
         }
@@ -283,16 +283,14 @@ namespace NKikimr {
 
         TKey GetCurKey() const {
             Y_DEBUG_ABORT_UNLESS(Valid());
-            return PQueue.top()->GetCurKey();
+            return PQueue.top().Key;
         }
 
         void SeekToFirst() {
             TPQueue().swap(PQueue); // clear PQueue
             for (auto &x : Iters) {
                 x->SeekToFirst();
-                if (x->Valid()) {
-                    PQueue.push(x.get());
-                }
+                Push(x.get());
             }
         }
 
@@ -300,34 +298,36 @@ namespace NKikimr {
             TPQueue().swap(PQueue); // clear PQueue
             for (auto &x : Iters) {
                 x->Seek(key);
-                if (x->Valid()) {
-                    PQueue.push(x.get());
-                }
+                Push(x.get());
             }
         }
 
         void Next() {
-            TIter* it = PQueue.top();
-            PQueue.pop();
-            Y_DEBUG_ABORT_UNLESS(it->Valid());
-            TKey curKey = it->GetCurKey();
-            it->Next();
-            if (it->Valid()) {
-                PQueue.push(it);
-            }
-
-            while (!PQueue.empty() && curKey == (it = PQueue.top())->GetCurKey()) {
+            const TKey curKey = PQueue.top().Key;
+            do {
+                TIter* it = PQueue.top().Iter;
                 PQueue.pop();
+                Y_DEBUG_ABORT_UNLESS(it->Valid());
                 it->Next();
-                if (it->Valid()) {
-                    PQueue.push(it);
-                }
-            }
+                Push(it);
+            } while (!PQueue.empty() && curKey == PQueue.top().Key);
         }
 
         template <class TRecordMerger>
         void PutToMerger(TRecordMerger *merger) {
-            NHullPrivate::PutToMerger<TKey, TIter, TRecordMerger, TPQueue>(merger, PQueue);
+            Y_DEBUG_ABORT_UNLESS(!PQueue.empty());
+            TStackVec<TItem, 32> tmp;
+            const TKey curKey = PQueue.top().Key;
+            do {
+                tmp.push_back(PQueue.top());
+                PQueue.pop();
+                tmp.back().Iter->PutToMerger(merger);
+            } while (!PQueue.empty() && curKey == PQueue.top().Key);
+
+            // return iterators back
+            for (const auto& x : tmp) {
+                PQueue.push(x);
+            }
         }
 
         template <class THeap>
@@ -338,17 +338,47 @@ namespace NKikimr {
         }
 
         TString ToString() const {
-            return NHullPrivate::ToString<TKey, TIter, TPQueue>(PQueue);
+            TStringStream str;
+            TPQueue pqueue = PQueue;
+            Y_DEBUG_ABORT_UNLESS(!pqueue.empty());
+            const TKey curKey = pqueue.top().Key;
+            do {
+                str << (str.Empty() ? "" : " ") << pqueue.top().Iter->ToString();
+                pqueue.pop();
+            } while (!pqueue.empty() && curKey == pqueue.top().Key);
+            return str.Str();
         }
 
     private:
+        // the current key of each iterator is cached, so that the queue's comparisons do not decode it again
+        struct TItem {
+            TKey Key;
+            TIter* Iter;
+        };
+
         class TGreater {
         public:
-            bool operator () (const TIter* c1, const TIter* c2) const {
-                return c2->GetCurKey() < c1->GetCurKey();
+            bool operator () (const TItem& c1, const TItem& c2) const {
+                return c2.Key < c1.Key;
             }
         };
-        using TPQueue = TPriorityQueue<TIter*, TVector<TIter*>, TGreater>;
+        using TPQueue = TPriorityQueue<TItem, TVector<TItem>, TGreater>;
+
+        void Push(TIter* it) {
+            if (it->Valid()) {
+                PQueue.push(TItem{it->GetCurKey(), it});
+            }
+        }
+
+        void CopyFrom(const TGenericNWayForwardIterator &c) {
+            PQueue.clear();
+            Iters.clear();
+            Iters.reserve(c.Iters.size());
+            for (const auto &x : c.Iters) {
+                Iters.push_back(std::make_unique<TIter>(*x));
+                Push(Iters.back().get());
+            }
+        }
 
         TVector<std::unique_ptr<TIter>> Iters;
         mutable TPQueue PQueue;

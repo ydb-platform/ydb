@@ -15,11 +15,7 @@ namespace NKikimr::NTest {
     {
         auto sst = MakeIntrusive<TLevelSegment<TKey, TMemRec>>(vctx);
         const ui64 items = index.size();
-        if constexpr (std::is_same_v<TKey, TKeyLogoBlob>) {
-            sst->LoadLinearIndex(index);
-        } else {
-            sst->LoadedIndex = std::move(index);
-        }
+        sst->LoadLinearIndex(std::move(index));
         for (const auto& part : outbound) {
             sst->LoadedOutbound.push_back(part);
         }

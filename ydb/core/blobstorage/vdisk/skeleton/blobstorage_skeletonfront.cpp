@@ -806,6 +806,8 @@ namespace NKikimr {
                         baseInfo.ReplPDiskReadQuoter, baseInfo.ReplPDiskWriteQuoter, baseInfo.ReplNodeRequestQuoter,
                         baseInfo.ReplNodeResponseQuoter);
 
+            VCtx->SstIndexFormPolicy = Config->SstIndexFormPolicy;
+
             // create IntQueues
             IntQueueAsyncGets = std::make_unique<TIntQueueClass>(
                     VCtx->VDiskLogPrefix,

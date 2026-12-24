@@ -499,17 +499,5 @@ message TFeatureFlags {
     optional bool EnableColumnShardExtendedTtlTypes = 366 [default = false];
     // PersQueue cluster discovery returns only the local cluster.
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
-<<<<<<< HEAD
-=======
-    // Enable periodic storage usage reports from KeyValue tablets to SchemeShard for disk quota accounting.
-    optional bool EnablePeriodicKeyValueStats = 442 [default = false];
-    optional bool EnableStreamingQueryConsumerHint = 443 [default = false];
-    // Enable only after all KQP nodes understand TEvStartKqpTasksRequest.StagePrograms.
-    // TODO(KIKIMR-27292): when all older readers get updated, remove the flag.
-    optional bool EnableKqpStageProgramSharing = 444 [default = false];
-
-    // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
-    optional bool EnableCdcReplication = 445 [default = false];
     optional bool EnableFederationDiscoveryReturnEmptySelfLocation = 446 [default = false];
->>>>>>> 32de34c986c (add feature flag on returning empty self location (#64624))
 }

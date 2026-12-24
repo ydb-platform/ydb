@@ -131,13 +131,14 @@ bool NeedsMetadataSnapshot(const TVDiskGroupConfig& config) {
 }
 
 bool CanConfirmLocalFinal(const TVDiskGroupConfig& config, ui32 selfRealm) {
-    // The survey still requires matching Final replies from a local read
-    // quorum. This permission never applies to election or GUID publication.
+    // PrepareMetadataSync retains a checkpoint only for the same incarnation
+    // and placement. Its age and incremental source mask do not constrain a
+    // read of LocalFinal. The survey still needs matching Final replies from
+    // a local read quorum. GenerationSync independently gates durability.
     const auto& group = config.GetCurrentGroup();
     return selfRealm < 3 && group.RingsSize() == 3 && IsIncluded(group.GetRings(selfRealm).GetState())
         && config.GetIncarnationGuid() && config.GetMetadataGeneration()
-        && config.GetMetadataGeneration() <= group.GetGroupGeneration()
-        && (config.GetMetadataSourceRealms() & (1u << selfRealm));
+        && config.GetMetadataGeneration() <= group.GetGroupGeneration();
 }
 
 class TMetadataActor : public TActor<TMetadataActor> {

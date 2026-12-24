@@ -443,7 +443,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         env.CheckBlob(service, current->GetVDiskId(env.Initial->GetOrderNumber(primary)), TLogoBlobID(id, part + 1), encrypted);
     }
 
-    Y_UNIT_TEST(OfflineAcrossFailureNeedsGuidAndMetadataBeforeSolo) {
+    Y_UNIT_TEST(OfflineAcrossFailureConfirmsGuidAndInheritsKeepLocally) {
         using G = NKikimrBlobStorage::TGroupState;
         using TEv = TEvBlobStorage;
         TSoloRecoveryEnv env;
@@ -480,6 +480,8 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         env.ConnectOther(false);
 
         std::set<ui32> finals, localSnapshots;
+        std::unique_ptr<IEventHandle> lastFinal;
+        bool releaseFinal = false;
         bool intact = false;
         bool committed = false;
         bool hold = true;
@@ -496,6 +498,10 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                 if (peer.GroupGeneration == generation && peer.FailRealm == a
                         && reply->State == NKikimrBlobStorage::TSyncGuidInfo::Final) {
                     finals.insert(peer.FailDomain);
+                    if (finals.size() == 3 && !releaseFinal) {
+                        lastFinal = std::move(event);
+                        return false;
+                    }
                 }
             } else if (type == TEv::EvSyncGuidRecoveryDone) {
                 intact |= event->Get<TEvSyncGuidRecoveryDone>()->IntactRestart;
@@ -517,21 +523,21 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         env.StartNode(node);
         env.SetPolicy({a});
         env.Sim(TDuration::Minutes(1));
-        UNIT_ASSERT_GE(finals.size(), 2u);
+        // INV1 requires all three Final replies in A. Keep B disconnected
+        // throughout both GUID recovery and the subsequent FullSync.
+        UNIT_ASSERT_VALUES_EQUAL(finals.size(), 3u);
+        UNIT_ASSERT(lastFinal);
         UNIT_ASSERT(!intact);
         UNIT_ASSERT(!committed);
         UNIT_ASSERT_VALUES_EQUAL(env.CurrentGroup()->GroupGeneration, generation);
-
-        // Restore GUID quorum, then lose B again before releasing only
-        // the two local full snapshots. No B report can count towards sync.
-        env.ConnectOther(true);
+        releaseFinal = true;
+        env.Runtime->Schedule(env.Runtime->GetClock(), lastFinal.release(), nullptr, node);
         env.Sim(TDuration::Minutes(1));
         UNIT_ASSERT(intact);
         UNIT_ASSERT_VALUES_EQUAL(localSnapshots.size(), 2u);
         UNIT_ASSERT(!delayed.empty());
         UNIT_ASSERT(!committed);
         UNIT_ASSERT_VALUES_EQUAL(env.CurrentGroup()->GroupGeneration, generation);
-        env.ConnectOther(false);
         hold = false;
         for (auto& event : delayed) {
             env.Runtime->Schedule(env.Runtime->GetClock(), event.release(), nullptr, node);
@@ -868,8 +874,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         const auto start = env.CurrentGroup();
         UNIT_ASSERT(start->GetMirror3dcState().State == (rejoin ? G::DC_SOLO_INV1 : G::DC_FAILURE_INV1));
         const ui32 generation = start->GroupGeneration + (rejoin ? 3 : pending ? 1 : inv2 ? 2 : 0);
-        bool requireOther = rejoin;
-        bool hold = pending;
+        bool hold = pending || rejoin;
         bool restarting = false;
         bool conflict = false;
         ui32 blocked = 0;
@@ -881,7 +886,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
             const auto type = event->GetTypeRewrite();
             if (type == TEv::EvPeerSyncedForGeneration && env.Realms.at(dst) == survivor) {
                 const auto& peer = event->Get<TEvPeerSyncedForGeneration>()->Peer;
-                if (peer.GroupGeneration == generation && (hold || requireOther)) {
+                if (peer.GroupGeneration == generation && hold) {
                     ++blocked;
                     delayed.emplace_back(dst, std::move(event));
                     return false;
@@ -902,7 +907,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                 const auto& status = event->Get<TEv::TEvVStatusResult>()->Record;
                 const auto& disk = status.GetVDiskID();
                 if (disk.GetGroupGeneration() == generation && disk.GetRing() == survivor && status.GetDurabilityReplicated()) {
-                    UNIT_ASSERT(!hold && !requireOther);
+                    UNIT_ASSERT(!hold);
                     confirmed.insert(disk.GetDomain());
                 }
             }
@@ -926,26 +931,9 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         UNIT_ASSERT_VALUES_EQUAL(gc->Get()->Status, NKikimrProto::OK);
         env.ConnectOther(false);
         restarting = true;
-        if (rejoin) {
-            // The new group is on disk but the first checkpoint is missing.
-            // FullSync does not replace the GUID quorum on restart.
-            delayed.clear();
-            RestartRealm(env, *before, survivor);
-            env.SetPolicy({survivor});
-            env.Sim(TDuration::Seconds(30));
-            UNIT_ASSERT_VALUES_EQUAL(env.CurrentGroup()->GroupGeneration, generation);
-            UNIT_ASSERT(confirmed.empty());
-            env.ConnectOther(true);
-            requireOther = false;
-            env.SetPolicy({survivor, other});
-            env.Sim(TDuration::Minutes(2));
-            UNIT_ASSERT_VALUES_EQUAL(env.CurrentGroup()->GroupGeneration, generation);
-            UNIT_ASSERT_VALUES_EQUAL(restarts.size(), 3u);
-            env.ConnectOther(false);
-        }
         // An incompatible GUID cannot establish a read of LocalFinal. Retry with
         // all three intact VDisks and no second realm.
-        if (!rejoin && !inv2 && !pending) {
+        if (!inv2 && !pending) {
             conflict = true;
             RestartRealm(env, *before, survivor);
             UNIT_ASSERT(conflicts);

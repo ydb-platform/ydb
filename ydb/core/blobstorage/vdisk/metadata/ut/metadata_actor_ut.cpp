@@ -142,7 +142,8 @@ Y_UNIT_TEST(OnlySurvivingSourcesUntilDurableSync) {
             UNIT_ASSERT_VALUES_EQUAL(next.GetMetadataSourceRealms(), 0b001u);
             UNIT_ASSERT_VALUES_EQUAL(NeedsMetadataSnapshot(next), generation > 11);
             UNIT_ASSERT(CanConfirmLocalFinal(next, 0));
-            UNIT_ASSERT(!CanConfirmLocalFinal(next, 1));
+            // The rejoined realm may confirm its GUID before inheriting metadata.
+            UNIT_ASSERT(CanConfirmLocalFinal(next, 1));
             disk = std::move(next);
         }
         MarkMetadataSynced(disk);
@@ -175,7 +176,7 @@ Y_UNIT_TEST(EveryTransitionUsesPhysicalIncludedIntersection) {
     }
 }
 
-Y_UNIT_TEST(UnknownHistoryForcesSnapshotAndRejectsLocalConfirmation) {
+Y_UNIT_TEST(IntactGapAllowsGuidConfirmationButStillRequiresSnapshot) {
     using G = NKikimrBlobStorage::TGroupState;
     auto before = ConfigFor(G::DC_FAILURE, 10);
     MarkMetadataSynced(before);
@@ -194,7 +195,7 @@ Y_UNIT_TEST(UnknownHistoryForcesSnapshotAndRejectsLocalConfirmation) {
         UNIT_ASSERT_VALUES_EQUAL(restarted.GetMetadataGeneration(), 10);
         UNIT_ASSERT(!restarted.HasMetadataSourceRealms());
         UNIT_ASSERT(NeedsMetadataSnapshot(restarted));
-        UNIT_ASSERT(!CanConfirmLocalFinal(restarted, 0));
+        UNIT_ASSERT(CanConfirmLocalFinal(restarted, 0));
         gap = std::move(restarted);
     }
     check(ConfigFor(G::DC_FAILURE_INV1, 11, 456)); // new incarnation

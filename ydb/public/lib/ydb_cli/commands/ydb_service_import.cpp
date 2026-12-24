@@ -254,12 +254,13 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
             enum class EObjectKind { Unknown, Directory, Leaf };
             struct TMarkers {
                 EObjectKind Kind = EObjectKind::Unknown;
+                TString MappedSource;
                 bool Metadata = false;
                 bool Scheme = false;
                 bool Table = false;
             };
             TMap<TString, TMarkers> objects;
-            THashMap<TString, TString> mappedRoots;
+            TMap<TString, TString> mappedRoots;
             do {
                 auto listResult = s3Client->ListObjectKeys(item.Source, token);
                 token = listResult.NextToken;
@@ -269,7 +270,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                         // Each nested backup has a distinct selected root.
                         const TString rootKey = TString(key) + "/root";
                         key.RNextTok('/');
-                        mappedRoots.emplace(rootKey, TString(key));
+                        mappedRoots.emplace(TString(key), rootKey);
                     } else if (IsSupportedObject(fileName)) {
                         auto& marker = objects[TString(key)];
                         marker.Scheme = true;
@@ -288,21 +289,59 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 }
                 return it->second;
             };
+            const auto hasSelectedChildren = [&](const TString& key, const TString& ignore = {}) {
+                const TString prefix = key + "/";
+                for (auto child = objects.lower_bound(prefix); child != objects.end() && child->first.StartsWith(prefix); ++child) {
+                    if (child->first != ignore && !IsExcluded(child->first.c_str(), ExclusionPatterns)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            // Resolve mapped directory roots before walking their children.
+            // A backup header (and possibly a stale scheme.pb) occupies the
+            // logical prefix, while its directory object lives at SchemaMapping/root.
+            for (const auto& [root, source] : mappedRoots) {
+                const auto* marker = objects.FindPtr(source);
+                if (!marker || !marker->Metadata) {
+                    continue;
+                }
+                // Do not fetch excluded metadata unless it is needed to classify
+                // a stale scheme or independent objects under this prefix.
+                const bool excluded = IsExcluded(source.c_str(), ExclusionPatterns)
+                    || (!marker->Scheme && IsExcluded(root.c_str(), ExclusionPatterns));
+                const auto* header = objects.FindPtr(root);
+                if (excluded && (!header || !header->Scheme) && !hasSelectedChildren(root, source)) {
+                    objects.erase(source);
+                    continue;
+                }
+                // Legacy exports can use SchemaMapping/root for an ordinary table.
+                if (!s3Client->IsDirectoryBackup(source + "/metadata.json")) {
+                    continue;
+                }
+                objects.erase(source);
+                if (mappingFor(root).HasMappedRoot) {
+                    objects[root].MappedSource = source;
+                }
+            }
+
             // A directory can replace a table without removing its private index
             // files. Only inspect mappings for ambiguous implementation table names.
             const auto isStaleIndex = [&](const TString& key, TStringBuf parent, TStringBuf directory) {
                 bool mappedDirectory = false;
                 TStringBuf current = parent;
                 while (true) {
-                    const TString prefix = current ? TString(current) + "/" : TString{};
-                    if (const auto* root = mappedRoots.FindPtr(prefix + "SchemaMapping/root")) {
-                        const auto& exported = mappingFor(*root).ExportPrefixes;
+                    const TString root(current);
+                    if (mappedRoots.contains(root)) {
+                        const auto& mapping = mappingFor(root);
+                        const auto& exported = mapping.ExportPrefixes;
                         if (exported.contains(key)) {
                             return false;
                         }
                         // Nested exports can overlap. A positive match in any
                         // enclosing mapping takes precedence over an omission.
-                        mappedDirectory = mappedDirectory || exported.contains(TString(directory));
+                        mappedDirectory = mappedDirectory || exported.contains(TString(directory))
+                            || (root == directory && mapping.HasMappedRoot);
                     }
                     if (!current) {
                         break;
@@ -330,30 +369,22 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 const bool underLeaf = ancestor && ancestor->Kind == EObjectKind::Leaf;
                 const auto* owner = underLeaf ? objects.FindPtr(TString(parent)) : nullptr;
                 const bool nestedDirectory = owner && owner->Kind == EObjectKind::Directory;
-                const auto* root = mappedRoots.FindPtr(key);
-                const bool excludedRoot = root && IsExcluded(root->c_str(), ExclusionPatterns);
-                const bool excluded = IsExcluded(key.c_str(), ExclusionPatterns) || (excludedRoot && !marker.Scheme);
+                const auto& source = marker.MappedSource ? marker.MappedSource : key;
+                const bool excluded = IsExcluded(key.c_str(), ExclusionPatterns)
+                    || (marker.MappedSource && IsExcluded(source.c_str(), ExclusionPatterns));
                 // A stale scheme.pb may survive when a directory replaces a table.
                 // Match SchemeShard's metadata-first decision before pruning children.
                 // Ordinary leaf tables require no additional S3 reads.
-                const auto hasSelectedChildren = [&] {
-                    const TString prefix = key + "/";
-                    for (auto child = objects.lower_bound(prefix); child != objects.end() && child->first.StartsWith(prefix); ++child) {
-                        if (!IsExcluded(child->first.c_str(), ExclusionPatterns)) {
-                            return true;
-                        }
-                    }
-                    return false;
-                };
                 // An excluded parent's type can still determine whether its
                 // children are independent objects or private index tables.
                 const bool indexName = marker.Table && NKikimr::NTableIndex::IsPersistentImplTable(name);
                 const bool possibleIndex = indexName && ancestor && ancestor->Table
                     && (ancestor->Kind == EObjectKind::Directory || nestedDirectory)
-                    && (!excluded || hasSelectedChildren());
-                const bool classify = (!excluded && (!marker.Scheme || root || possibleIndex || underLeaf))
-                    || (marker.Metadata && hasSelectedChildren());
-                const bool directory = marker.Metadata && classify && s3Client->IsDirectoryBackup(key + "/metadata.json");
+                    && (!excluded || hasSelectedChildren(key));
+                const bool classify = (!excluded && (!marker.Scheme || possibleIndex || underLeaf))
+                    || (marker.Metadata && hasSelectedChildren(key));
+                const bool directory = marker.MappedSource
+                    || (marker.Metadata && classify && s3Client->IsDirectoryBackup(key + "/metadata.json"));
                 if (directory) {
                     // Independent backups can be nested below an excluded table.
                     // A directory cannot be a private implementation table.
@@ -372,20 +403,10 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                     continue;
                 }
 
-                // Legacy exports can use SchemaMapping/root for an ordinary
-                // table. Only directory metadata participates in root remapping.
-                const auto& logical = directory && root ? *root : key;
-                if (directory && root) {
-                    // A subsequent export can leave an obsolete root in S3.
-                    // Only the current mapping may assign it to the destination.
-                    if (excludedRoot || !mappingFor(*root).HasMappedRoot) {
-                        continue;
-                    }
-                }
-                const TString destination = logical.size() <= item.Source.size()
+                const TString destination = key.size() <= item.Source.size()
                     ? NormalizePath(item.Destination)
-                    : item.Destination + logical.substr(item.Source.size());
-                settings.AppendItem({key, destination});
+                    : item.Destination + key.substr(item.Source.size());
+                settings.AppendItem({source, destination});
             }
         }
     } catch (...) {

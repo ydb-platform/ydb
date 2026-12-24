@@ -605,6 +605,7 @@ Y_UNIT_TEST_SUITE(ImportTest) {
     Y_UNIT_TEST_F(ImportDirectoryAtBackupRoot, TImportFixture) {
         const TString prefix = "/" + TEST_BUCKET + "/backup/";
         const TString directory = R"({"object_type":"directory"})";
+        PutS3TableExport("backup"); // A previous export wrote a table at this prefix.
         PutS3Object(prefix + "metadata.json", R"({"kind":"SimpleExportV0"})");
         PutS3Object(prefix + "SchemaMapping/mapping.json",
             R"({"exportedObjects":{"":{"exportPrefix":"SchemaMapping/root"},"empty":{"exportPrefix":"empty"}}})");
@@ -650,6 +651,12 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         PutS3Object(prefix + "metadata.json", R"({"object_type":"directory"})");
         PutS3Object(prefix + "empty/metadata.json", R"({"object_type":"directory"})");
         PutS3TableExport("archive/orders/independent/live");
+        const TString mapped = "/" + TEST_BUCKET + "/archive/orders/mapped/";
+        PutS3Object(mapped + "metadata.json", R"({"kind":"SimpleExportV0"})");
+        PutS3Object(mapped + "SchemaMapping/mapping.json",
+            R"({"exportedObjects":{"":{"exportPrefix":"SchemaMapping/root"},"live":{"exportPrefix":"live"}}})");
+        PutS3Object(mapped + "SchemaMapping/root/metadata.json", R"({"object_type":"directory"})");
+        PutS3TableExport("archive/orders/mapped/live");
         PutS3TableExport("archive/other");
         const auto endpoint = GetS3Endpoint();
         Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(endpoint)
@@ -659,6 +666,8 @@ Y_UNIT_TEST_SUITE(ImportTest) {
             .ExpectItem("archive/orders/independent", "/test_database/restored/orders/independent")
             .ExpectItem("archive/orders/independent/empty", "/test_database/restored/orders/independent/empty")
             .ExpectItem("archive/orders/independent/live", "/test_database/restored/orders/independent/live")
+            .ExpectItem("archive/orders/mapped/SchemaMapping/root", "/test_database/restored/orders/mapped")
+            .ExpectItem("archive/orders/mapped/live", "/test_database/restored/orders/mapped/live")
             .ExpectItem("archive/orders/next", "/test_database/restored/orders/next")
             .ExpectItem("archive/other", "/test_database/restored/other");
         RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "import", "s3",

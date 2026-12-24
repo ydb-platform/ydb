@@ -14,12 +14,30 @@
 
 #include <algorithm>
 #include <util/generic/scope.h>
+#include <util/generic/size_literals.h>
 #include <util/system/hp_timer.h>
 
 namespace NKikimr::NKqp {
 namespace {
 
+namespace NVectorExecutionConstants {
+
+constexpr ui32 MaxTopK = 1024;
+constexpr ui32 MaxProbesPerLevel = 64;
+constexpr ui32 MaxIndexLevels = 8;
+constexpr ui32 MaxVectorDimension = 4096;
+constexpr int MaxOutputColumns = 16;
+
+constexpr ui64 ResultBatchOverheadBytes = 1_KB;
+constexpr ui64 ResultBytesPerProjectedValue = 64;
+
+constexpr double DefaultMemoryPoolPercent = 100.0;
+constexpr ui64 DefaultWorkspaceBytes = 1_MB;
+constexpr ui64 SchedulerQuotaStepBytes = 1_MB;
+constexpr ui64 LegacyQuotaStepBytes = 1;
 constexpr ui64 VectorSearchTaskId = 1;
+
+} // namespace NVectorExecutionConstants
 
 class TSingleVectorStream : public NMiniKQL::TComputationValue<TSingleVectorStream> {
 public:
@@ -79,13 +97,17 @@ std::unique_ptr<TKqpVectorExecution> TKqpVectorExecution::Prepare(
     auto settings = *graph.CreateVectorSearchSettings(stageInfo, search);
     // Bound native workspace and the single result batch. Larger searches use
     // normal compute actors with their incremental quota and flow control.
-    if (!settings.GetPostingCovers() || settings.GetHasPrefix() || settings.GetTopK() > 1024
-        || settings.GetLevelTop() > 64 || settings.GetIndexLevels() > 8
-        || settings.GetIndexSettings().vector_dimension() > 4096 || settings.OutputColumnsSize() > 16) {
+    if (!settings.GetPostingCovers() || settings.GetHasPrefix()
+        || settings.GetTopK() > NVectorExecutionConstants::MaxTopK
+        || settings.GetLevelTop() > NVectorExecutionConstants::MaxProbesPerLevel
+        || settings.GetIndexLevels() > NVectorExecutionConstants::MaxIndexLevels
+        || settings.GetIndexSettings().vector_dimension() > NVectorExecutionConstants::MaxVectorDimension
+        || settings.OutputColumnsSize() > NVectorExecutionConstants::MaxOutputColumns) {
         return nullptr;
     }
     // Let DQ stream the result when it may exceed one chunk.
-    const ui64 resultBound = 1024 + ui64(settings.GetTopK()) * plan->ProjectionSize() * 64;
+    const ui64 resultBound = NVectorExecutionConstants::ResultBatchOverheadBytes
+        + ui64(settings.GetTopK()) * plan->ProjectionSize() * NVectorExecutionConstants::ResultBytesPerProjectedValue;
     const ui64 chunkLimit = request.OutputChunkMaxSize ? request.OutputChunkMaxSize
         : NYql::NDq::GetDqExecutionSettings().FlowControl.MaxOutputChunkSize;
     if (resultBound > chunkLimit) {
@@ -162,7 +184,7 @@ TMaybe<TString> TKqpVectorExecution::Start(const TActorId& parent, NYql::NDq::ID
     Y_DEFER { CpuTimeUs += NHPTimer::GetSeconds(GetCycleCountFast() - started) * 1'000'000; };
     const bool schedulerMemory = NScheduler::IsMemoryScheduled();
     const double memoryPoolPercent = !schedulerMemory && Context->PoolConfig
-        ? Context->PoolConfig->TotalMemoryLimitPercentPerNode : 100;
+        ? Context->PoolConfig->TotalMemoryLimitPercentPerNode : NVectorExecutionConstants::DefaultMemoryPoolPercent;
     auto resourceManager = Request.ResourceManager_;
     auto tx = MakeIntrusive<NRm::TTxState>(resourceManager, TxId, TInstant::Now(), Context->PoolId,
         memoryPoolPercent, Settings.GetDatabase(), Request.CaFactory_->GetVerboseMemoryLimitException());
@@ -177,7 +199,7 @@ TMaybe<TString> TKqpVectorExecution::Start(const TActorId& parent, NYql::NDq::ID
     }
     ui64 limit = Request.CaFactory_->MkqlLightProgramMemoryLimit.load();
     if (!limit) {
-        limit = 1_MB;
+        limit = NVectorExecutionConstants::DefaultWorkspaceBytes;
     }
     if (Request.MkqlMemoryLimit) {
         limit = std::min(limit, Request.MkqlMemoryLimit);
@@ -191,7 +213,9 @@ TMaybe<TString> TKqpVectorExecution::Start(const TActorId& parent, NYql::NDq::ID
     }
     // In legacy mode, charge the exact allocator limit, even when it is below
     // the default task quota allocation step.
-    auto taskQuota = CreateTaskQuotaManager(Quota, VectorSearchTaskId, guaranteedMemory, schedulerMemory ? 1_MB : 1);
+    const ui64 quotaStepBytes = schedulerMemory ? NVectorExecutionConstants::SchedulerQuotaStepBytes
+        : NVectorExecutionConstants::LegacyQuotaStepBytes;
+    auto taskQuota = CreateTaskQuotaManager(Quota, NVectorExecutionConstants::VectorSearchTaskId, guaranteedMemory, quotaStepBytes);
     if (!taskQuota->AllocateQuota(limit, false)) {
         return "Not enough memory to reserve the vector execution workspace";
     }
@@ -224,7 +248,7 @@ TMaybe<TString> TKqpVectorExecution::Start(const TActorId& parent, NYql::NDq::ID
         .InputIndex = 0,
         .StatsLevel = NYql::NDq::TCollectStatsLevel::Basic,
         .TxId = Quota->GetTx()->TxId,
-        .TaskId = VectorSearchTaskId,
+        .TaskId = NVectorExecutionConstants::VectorSearchTaskId,
         .TransformInput = stream,
         .SecureParams = empty,
         .TaskParams = empty,

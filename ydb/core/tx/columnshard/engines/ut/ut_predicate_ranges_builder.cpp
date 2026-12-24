@@ -7,9 +7,13 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/client.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
+#include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/strbuf.h>
 #include <util/generic/vector.h>
+
+#include <optional>
+#include <set>
 
 namespace NKikimr {
 
@@ -66,6 +70,130 @@ bool TableRangesEqual(const TTableRange& a, const TTableRange& b) {
 
 TConstArrayRef<NScheme::TTypeInfo> KeyTypesRef(const TVector<NScheme::TTypeInfo>& v) {
     return TConstArrayRef<NScheme::TTypeInfo>(v.data(), v.size());
+}
+
+std::vector<TNameTypeInfo> MakeInt64Pk(const std::vector<TString>& names) {
+    std::vector<TNameTypeInfo> result;
+    for (const TString& name : names) {
+        result.emplace_back(name, NScheme::TTypeInfo(NScheme::NTypeIds::Int64));
+    }
+    return result;
+}
+
+// The cells of a key or of its prefix.
+using TNullableKey = std::vector<std::optional<i64>>;
+
+// Eight keys (a, b) in key order: NULL is the smallest value of a cell.
+std::vector<TNullableKey> NullKeyRows() {
+    constexpr std::nullopt_t Null = std::nullopt;
+    return { { Null, Null }, { Null, 0 }, { Null, 5 }, { 0, Null }, { 0, 3 }, { 1, Null }, { 1, 5 }, { 2, Null } };
+}
+
+// Twelve keys (a, b, c) in key order, with NULL in every cell and most of all in the middle one.
+std::vector<TNullableKey> NullKeyRowsOfThreeColumns() {
+    constexpr std::nullopt_t Null = std::nullopt;
+    return { { Null, Null, Null }, { Null, Null, 5 }, { Null, 0, Null }, { 1, Null, Null }, { 1, Null, 5 }, { 1, Null, 7 }, { 1, 0, Null },
+        { 1, 0, 5 }, { 1, 5, Null }, { 2, Null, Null }, { 2, Null, 5 }, { 2, 0, 5 } };
+}
+
+std::shared_ptr<arrow::RecordBatch> MakeKeysBatch(const std::vector<TNameTypeInfo>& ydbPk, const std::vector<TNullableKey>& rows) {
+    arrow::FieldVector fields;
+    arrow::ArrayVector columns;
+    for (ui32 column = 0; column < ydbPk.size(); ++column) {
+        arrow::Int64Builder builder;
+        for (const TNullableKey& row : rows) {
+            UNIT_ASSERT_VALUES_EQUAL(row.size(), ydbPk.size());
+            UNIT_ASSERT((row[column] ? builder.Append(*row[column]) : builder.AppendNull()).ok());
+        }
+        std::shared_ptr<arrow::Array> array;
+        UNIT_ASSERT(builder.Finish(&array).ok());
+        fields.push_back(arrow::field(std::string(ydbPk[column].first.data(), ydbPk[column].first.size()), arrow::int64()));
+        columns.push_back(array);
+    }
+    return arrow::RecordBatch::Make(arrow::schema(fields), rows.size(), columns);
+}
+
+// A key range as a scan request carries it: the bounds are key prefixes, an empty To is the open end.
+struct TKeyRange {
+    TNullableKey From;
+    bool FromInclusive = false;
+    TNullableKey To;
+    bool ToInclusive = false;
+};
+
+TString SerializeKeyPrefix(const TNullableKey& cells) {
+    TVector<TCell> result;
+    for (const std::optional<i64>& cell : cells) {
+        result.push_back(cell ? TCell::Make<i64>(*cell) : TCell());
+    }
+    return TSerializedCellVec::Serialize(result);
+}
+
+TConclusion<NOlap::TPKRangesFilter> BuildRangesFilter(
+    const std::vector<TNameTypeInfo>& ydbPk, const std::shared_ptr<arrow::Schema>& pkSchema, const std::vector<TKeyRange>& ranges) {
+    NOlap::TRangesBuilder builder(ydbPk, pkSchema);
+    for (const TKeyRange& range : ranges) {
+        builder.AddRange(
+            TSerializedTableRange(SerializeKeyPrefix(range.From), SerializeKeyPrefix(range.To), range.FromInclusive, range.ToInclusive));
+    }
+    return builder.Finish();
+}
+
+// Which of the rows, given in key order and numbered from 0, the key ranges must select.
+struct TKeyRangesCase {
+    TString Name;
+    std::vector<TKeyRange> Ranges;
+    std::set<ui32> Rows;
+};
+
+NOlap::TPKRangeFilter::EUsageClass UsageOfRows(
+    const std::vector<TNameTypeInfo>& ydbPk, const std::vector<TNullableKey>& rows, const TKeyRange& range, const ui32 first, const ui32 last) {
+    const auto batch = MakeKeysBatch(ydbPk, rows);
+    auto built = BuildRangesFilter(ydbPk, NArrow::MakeArrowSchema(ydbPk, {}).ValueOrDie(), { range });
+    UNIT_ASSERT_C(built.IsSuccess(), built.GetErrorMessage());
+    return built->GetUsageClass(
+        NArrow::NMerger::TSortableBatchPosition(batch, first, false), NArrow::NMerger::TSortableBatchPosition(batch, last, false));
+}
+
+// The same answer is required of the row filter and of the point check, and the portion check must agree with it for
+// every run of consecutive rows taken as a portion.
+void CheckKeyRangesSelect(
+    const std::vector<TNameTypeInfo>& ydbPk, const std::vector<TNullableKey>& rows, const std::vector<TKeyRangesCase>& cases) {
+    const auto pkSchema = NArrow::MakeArrowSchema(ydbPk, {}).ValueOrDie();
+    const auto batch = MakeKeysBatch(ydbPk, rows);
+    const auto container = std::make_shared<NArrow::TGeneralContainer>(batch);
+
+    for (const TKeyRangesCase& testCase : cases) {
+        auto built = BuildRangesFilter(ydbPk, pkSchema, testCase.Ranges);
+        UNIT_ASSERT_C(built.IsSuccess(), testCase.Name << ": " << built.GetErrorMessage());
+        const NOlap::TPKRangesFilter& filter = *built;
+        UNIT_ASSERT_VALUES_EQUAL_C(filter.Size(), testCase.Ranges.size(), testCase.Name);
+
+        const std::vector<bool> mask = filter.BuildFilter(container).BuildSimpleFilter();
+        UNIT_ASSERT_VALUES_EQUAL_C(mask.size(), rows.size(), testCase.Name);
+        for (ui32 i = 0; i < rows.size(); ++i) {
+            const TString row = TStringBuilder() << testCase.Name << ", row " << i << ", filter " << filter.DebugString();
+            UNIT_ASSERT_VALUES_EQUAL_C(mask[i], testCase.Rows.contains(i), row);
+            UNIT_ASSERT_VALUES_EQUAL_C(
+                filter.CheckPoint(NArrow::NMerger::TSortableBatchPosition(batch, i, false)), testCase.Rows.contains(i), row);
+        }
+
+        for (ui32 first = 0; first < rows.size(); ++first) {
+            for (ui32 last = first; last < rows.size(); ++last) {
+                ui32 selected = 0;
+                for (ui32 i = first; i <= last; ++i) {
+                    selected += testCase.Rows.contains(i);
+                }
+                const auto usage = filter.GetUsageClass(
+                    NArrow::NMerger::TSortableBatchPosition(batch, first, false), NArrow::NMerger::TSortableBatchPosition(batch, last, false));
+                const TString portion = TStringBuilder() << testCase.Name << ", portion of the rows " << first << ".." << last << ", filter "
+                                                         << filter.DebugString();
+                // a portion that has selected rows must be read, and only a portion with nothing but selected rows may skip the filter
+                UNIT_ASSERT_C(!selected || usage != NOlap::TPKRangeFilter::EUsageClass::NoUsage, portion);
+                UNIT_ASSERT_C(usage != NOlap::TPKRangeFilter::EUsageClass::FullUsage || selected == last - first + 1, portion);
+            }
+        }
+    }
 }
 
 }   // namespace
@@ -953,6 +1081,102 @@ Y_UNIT_TEST_SUITE(TColumnShardPredicateRangesBuilder) {
         auto filter = builder.Finish();
         UNIT_ASSERT(!filter.IsSuccess());
         UNIT_ASSERT_C(filter.GetErrorMessage().Contains("not sorted sequence"), filter.GetErrorMessage());
+    }
+
+    // Key ranges over a key with nullable columns, as KQP sends them for a table with the key (a Int64, b Int64).
+    // A NULL cell of a bound is the value NULL, the smallest one, and not an open end. Each case says which rows of
+    // NullKeyRows() the ranges select.
+    Y_UNIT_TEST(TRangesBuilder_NullCellsInBounds) {
+        const auto ydbPk = MakeInt64Pk({ "a", "b" });
+        const auto pkSchema = NArrow::MakeArrowSchema(ydbPk, {}).ValueOrDie();
+        const std::vector<TNullableKey> rows = NullKeyRows();
+        constexpr std::nullopt_t Null = std::nullopt;
+
+        CheckKeyRangesSelect(ydbPk, rows,
+            {
+                { "a IS NULL", { { { Null, Null }, true, { Null }, true } }, { 0, 1, 2 } },
+                { "a = 0", { { { 0, Null }, true, { 0 }, true } }, { 3, 4 } },   // a point, not the prefix a = 1
+                { "a = 1 AND b IS NULL", { { { 1, Null }, true, { 1, Null }, true } }, { 5 } },
+                { "a IS NULL AND b IS NULL", { { { Null, Null }, true, { Null, Null }, true } }, { 0 } },
+                { "a IS NULL AND b IS NOT NULL", { { { Null, Null }, false, { Null }, true } }, { 1, 2 } },
+                { "a IS NULL AND b > 0", { { { Null, 0 }, false, { Null }, true } }, { 2 } },
+                { "a IS NULL AND b < 5", { { { Null, Null }, false, { Null, 5 }, false } }, { 1 } },
+                { "a = 1 AND b <= 5", { { { 1, Null }, false, { 1, 5 }, true } }, { 6 } },
+                { "a > 0", { { { 0 }, false, {}, false } }, { 5, 6, 7 } },
+                { "a IS NOT NULL", { { { Null }, false, {}, false } }, { 3, 4, 5, 6, 7 } },
+                { "a < 1", { { { Null }, false, { 1, Null }, false } }, { 3, 4 } },
+                { "a <= 1", { { { Null }, false, { 1 }, true } }, { 3, 4, 5, 6 } },
+                { "everything", { { { Null, Null }, true, {}, false } }, { 0, 1, 2, 3, 4, 5, 6, 7 } },
+                { "a IS NULL OR (a = 1 AND b IS NULL) OR a = 2",
+                    { { { Null, Null }, true, { Null }, true }, { { 1, Null }, true, { 1, Null }, true }, { { 2, Null }, true, { 2 }, true } },
+                    { 0, 1, 2, 5, 7 } },   // the second range starts at the key the first one ends before
+                { "(a IS NULL AND b < 5) OR (a IS NULL AND b = 5)",
+                    { { { Null, Null }, false, { Null, 5 }, false }, { { Null, 5 }, true, { Null, 5 }, true } }, { 1, 2 } },
+            });
+
+        // portions that lie apart from the range are not read at all
+        const TKeyRange nullPrefix = { { Null, Null }, true, { Null }, true };
+        const TKeyRange pointWithNull = { { 1, Null }, true, { 1, Null }, true };
+        UNIT_ASSERT(UsageOfRows(ydbPk, rows, nullPrefix, 3, 7) == NOlap::TPKRangeFilter::EUsageClass::NoUsage);
+        UNIT_ASSERT(UsageOfRows(ydbPk, rows, pointWithNull, 0, 4) == NOlap::TPKRangeFilter::EUsageClass::NoUsage);
+        UNIT_ASSERT(UsageOfRows(ydbPk, rows, pointWithNull, 6, 7) == NOlap::TPKRangeFilter::EUsageClass::NoUsage);
+
+        // ranges must come in key order and must not intersect; NULL cells take part in that order as values
+        UNIT_ASSERT(!BuildRangesFilter(ydbPk, pkSchema, { pointWithNull, nullPrefix }).IsSuccess());
+        UNIT_ASSERT(!BuildRangesFilter(ydbPk, pkSchema, { nullPrefix, { { Null, 5 }, true, { Null, 5 }, true } }).IsSuccess());
+    }
+
+    // The same for the key (a Int64, b Int64, c Int64): a NULL cell in the middle of a point, of a prefix and of a
+    // bound. Each case says which rows of NullKeyRowsOfThreeColumns() the ranges select.
+    Y_UNIT_TEST(TRangesBuilder_NullCellsInBoundsOfThreeColumnKey) {
+        const auto ydbPk = MakeInt64Pk({ "a", "b", "c" });
+        const auto pkSchema = NArrow::MakeArrowSchema(ydbPk, {}).ValueOrDie();
+        const std::vector<TNullableKey> rows = NullKeyRowsOfThreeColumns();
+        constexpr std::nullopt_t Null = std::nullopt;
+
+        CheckKeyRangesSelect(ydbPk, rows,
+            {
+                { "a = 1", { { { 1, Null, Null }, true, { 1 }, true } }, { 3, 4, 5, 6, 7, 8 } },
+                // a prefix of two columns, not the prefix a = 1
+                { "a = 1 AND b IS NULL", { { { 1, Null, Null }, true, { 1, Null }, true } }, { 3, 4, 5 } },
+                // a point, not the prefix (1, NULL)
+                { "a = 1 AND b IS NULL AND c IS NULL", { { { 1, Null, Null }, true, { 1, Null, Null }, true } }, { 3 } },
+                { "a = 1 AND b IS NULL AND c = 5", { { { 1, Null, 5 }, true, { 1, Null, 5 }, true } }, { 4 } },
+                { "a = 1 AND b IS NULL AND c > 5", { { { 1, Null, 5 }, false, { 1, Null }, true } }, { 5 } },
+                { "a = 1 AND b IS NULL AND c >= 5", { { { 1, Null, 5 }, true, { 1, Null }, true } }, { 4, 5 } },
+                { "a = 1 AND b IS NULL AND c IS NOT NULL", { { { 1, Null, Null }, false, { 1, Null }, true } }, { 4, 5 } },
+                { "a = 1 AND b IS NULL AND c < 7", { { { 1, Null, Null }, false, { 1, Null, 7 }, false } }, { 4 } },
+                { "a = 1 AND b IS NOT NULL", { { { 1, Null }, false, { 1 }, true } }, { 6, 7, 8 } },
+                { "a = 1 AND b = 0 AND c IS NULL", { { { 1, 0, Null }, true, { 1, 0, Null }, true } }, { 6 } },
+                { "a = 1 AND b > 0", { { { 1, 0 }, false, { 1 }, true } }, { 8 } },
+                { "a = 1 AND b < 5", { { { 1, Null }, false, { 1, 5, Null }, false } }, { 6, 7 } },
+                { "a IS NULL", { { { Null, Null, Null }, true, { Null }, true } }, { 0, 1, 2 } },
+                { "a IS NULL AND b IS NULL", { { { Null, Null, Null }, true, { Null, Null }, true } }, { 0, 1 } },
+                { "a IS NULL AND b IS NULL AND c IS NULL", { { { Null, Null, Null }, true, { Null, Null, Null }, true } }, { 0 } },
+                { "a IS NULL AND b IS NULL AND c IS NOT NULL", { { { Null, Null, Null }, false, { Null, Null }, true } }, { 1 } },
+                { "a > 1", { { { 1 }, false, {}, false } }, { 9, 10, 11 } },
+                { "everything", { { { Null, Null, Null }, true, {}, false } }, { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 } },
+                { "(a = 1 AND b IS NULL AND c = 5) OR (a = 2 AND b IS NULL)",
+                    { { { 1, Null, 5 }, true, { 1, Null, 5 }, true }, { { 2, Null, Null }, true, { 2, Null }, true } }, { 4, 9, 10 } },
+                { "b IS NULL AND c IS NULL for every a",
+                    { { { Null, Null, Null }, true, { Null, Null, Null }, true }, { { 1, Null, Null }, true, { 1, Null, Null }, true },
+                        { { 2, Null, Null }, true, { 2, Null, Null }, true } },
+                    { 0, 3, 9 } },   // the second range starts at the key the first one ends before
+                { "(a = 1 AND b IS NULL AND c < 7) OR (a = 1 AND b IS NULL AND c = 7)",
+                    { { { 1, Null, Null }, false, { 1, Null, 7 }, false }, { { 1, Null, 7 }, true, { 1, Null, 7 }, true } }, { 4, 5 } },
+            });
+
+        // portions that lie apart from the range are not read at all
+        const TKeyRange prefixWithNull = { { 1, Null, Null }, true, { 1, Null }, true };
+        const TKeyRange pointWithNull = { { 1, Null, 5 }, true, { 1, Null, 5 }, true };
+        UNIT_ASSERT(UsageOfRows(ydbPk, rows, prefixWithNull, 0, 2) == NOlap::TPKRangeFilter::EUsageClass::NoUsage);
+        UNIT_ASSERT(UsageOfRows(ydbPk, rows, prefixWithNull, 6, 11) == NOlap::TPKRangeFilter::EUsageClass::NoUsage);
+        UNIT_ASSERT(UsageOfRows(ydbPk, rows, pointWithNull, 0, 3) == NOlap::TPKRangeFilter::EUsageClass::NoUsage);
+        UNIT_ASSERT(UsageOfRows(ydbPk, rows, pointWithNull, 5, 11) == NOlap::TPKRangeFilter::EUsageClass::NoUsage);
+
+        // ranges must come in key order and must not intersect; NULL cells take part in that order as values
+        UNIT_ASSERT(!BuildRangesFilter(ydbPk, pkSchema, { pointWithNull, prefixWithNull }).IsSuccess());
+        UNIT_ASSERT(!BuildRangesFilter(ydbPk, pkSchema, { prefixWithNull, pointWithNull }).IsSuccess());
     }
 }
 

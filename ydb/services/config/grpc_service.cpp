@@ -35,7 +35,7 @@ void TConfigGRpcService::SetupIncomingRequests(NYdbGrpc::TLoggerPtr logger) {
 #endif
 
 #define SETUP_BS_METHOD(methodName, methodCallback, rlMode, requestType, auditMode) \
-    SETUP_METHOD(methodName, methodCallback, rlMode, requestType, config, auditMode, EEmptyDatabaseMode::EmptyDatabaseAllowed)
+    SETUP_METHOD(methodName, methodCallback, rlMode, requestType, config, auditMode, EEmptyDatabaseMode::AllowCertificateAuthWithoutSchemeBoard)
 
 #define SETUP_BOOTSTRAP_CLUSTER_METHOD(methodName, methodCallback, rlMode, requestType, auditMode) \
     SETUP_RUNTIME_EVENT_METHOD(methodName,                 \

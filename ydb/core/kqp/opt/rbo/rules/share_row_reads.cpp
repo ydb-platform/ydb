@@ -169,7 +169,7 @@ struct TReadGroup {
 TReadGroup ClassifyReads(const TReads& reads, const TInfoUnitRegistry& registry, bool allowChannelSpilling) {
     TReadGroup group;
     for (const auto& read : reads) {
-        // A port can supply only one output ID per source column.
+        // Each Replicate output can bind a source column to only one ID.
         if (!HasUniqueColumns(*read, registry)) {
             continue;
         }
@@ -186,7 +186,7 @@ TReadGroup ClassifyReads(const TReads& reads, const TInfoUnitRegistry& registry,
         }
 
         const auto& parents = current.get().Parents;
-        if (parents.empty() || !IsMaterializedPort(*parents.front().first)) {
+        if (parents.empty() || !IsMaterializedReplicateOutput(*parents.front().first)) {
             if (allowChannelSpilling) {
                 group.Ordinary.push_back(read);
             }
@@ -233,7 +233,7 @@ TReads SelectOrdinaryReads(const TReads& reads, const TInfoUnitRegistry& registr
         return {};
     }
 
-    // Keep the named source and its ports in place.
+    // Keep the named source and its outputs in place.
     const auto named = std::ranges::find_if(selected, [](const auto& read) { return HasReplicateParent(*read); });
     if (named != selected.end()) {
         std::iter_swap(selected.begin(), named);
@@ -279,7 +279,7 @@ TIntrusivePtr<TReplicate> GetOrCreateReplicate(TOpRead& read, TInfoUnitRegistry&
 }
 
 void AttachRead(const TOpRead& read, TReplicate& replicate, const TColumnIds& columns, const TInfoUnitRegistry& registry) {
-    // Preserve each consumer's original IDs. Liveness drops the other columns on its port.
+    // Preserve each consumer's original IDs. Liveness drops the other columns on its output.
     const auto attach = [&](const IOperator& branch, const TSubstitutions& oldBindings) {
         TSubstitutions bindings;
         for (const auto id : read.GetColumns()) {
@@ -292,8 +292,8 @@ void AttachRead(const TOpRead& read, TReplicate& replicate, const TColumnIds& co
     // Attach named references directly so they don't send the whole read over an extra channel.
     if (HasReplicateParent(read) && AllOf(read.Parents, [](const auto& edge) { return edge.first->Parents.size() == 1; })) {
         for (const auto& edge : read.Parents) {
-            auto& port = CastOperator<TOpReplicate>(*edge.first);
-            attach(port, port.GetRebindings());
+            auto& replicateOutput = CastOperator<TOpReplicate>(*edge.first);
+            attach(replicateOutput, replicateOutput.GetRebindings());
         }
     } else {
         attach(read, {});
@@ -359,11 +359,11 @@ std::optional<TProbeKey> GetShareableProbeKey(const TOpJoin& join, const TInfoUn
 }
 
 void CollectLookupProbes(const TOpRead& read, TProbeGroups& probes, const TInfoUnitRegistry& registry) {
-    for (const auto& [port, _] : read.Parents) {
-        if (port->Parents.size() != 1 || !CastOperator<TOpReplicate>(*port).IsPrimary()) {
+    for (const auto& [replicateOutput, _] : read.Parents) {
+        if (replicateOutput->Parents.size() != 1 || !CastOperator<TOpReplicate>(*replicateOutput).IsPrimary()) {
             continue;
         }
-        const auto [parent, index] = port->Parents.front();
+        const auto [parent, index] = replicateOutput->Parents.front();
         if (index != 0 || parent->Kind != EOperator::Join) {
             continue;
         }
@@ -431,7 +431,7 @@ bool ShareReadGroup(const TReads& reads, TInfoUnitRegistry& registry, bool allow
         return shared || collected;
     }
 
-    // Identify identical probes before changing the ports of the original scans.
+    // Identify identical probes before changing the outputs of the original scans.
     TProbeGroups probes;
     if (allowChannelSpilling && group.Materialized.size() > 1) {
         for (const auto& read : group.Materialized) {
@@ -459,18 +459,18 @@ bool TShareRowReadsStage::CanFuseWithInput(const IUnaryOperator& op, const TRBOC
     if (input.Kind != EOperator::Replicate) {
         return true;
     }
-    const auto& port = CastOperator<TOpReplicate>(input);
-    if (port.GetReplicate().Mode == TReplicate::EMode::CollectOutputs) {
+    const auto& replicateOutput = CastOperator<TOpReplicate>(input);
+    if (replicateOutput.GetReplicate().Mode == TReplicate::EMode::CollectOutputs) {
         return IsMapOrFilter(op.Kind);
     }
-    const auto& producer = port.GetInput();
+    const auto& producer = replicateOutput.GetInput();
     if (props.WithEffects || producer->Kind != EOperator::Source || !GetShareableReadKey(CastOperator<TOpRead>(*producer), ctx)) {
         return false;
     }
     // A branch-local sort or limit is lowered inside the Switch, before the channel.
-    const auto consumer = GetBranchConsumer(port);
+    const auto consumer = GetBranchConsumer(replicateOutput);
     if (IsSortOrLimit(consumer)) {
-        return CanEvaluateExtraRows(port);
+        return CanEvaluateExtraRows(replicateOutput);
     }
     return CanFuseWithoutRowCheck(consumer);
 }

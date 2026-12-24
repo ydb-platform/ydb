@@ -560,10 +560,6 @@ NThreading::TFuture<void> TKqpNewRBOTransformer::DoGetAsyncFuture(const TExprNod
     return ColumnStatisticsReadiness;
 }
 
-bool TKqpNewRBOTransformer::IsSuitableToCollectStatistics(IOperator* op) const {
-    return op->Props.Metadata.has_value();
-}
-
 void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(IOperator* op, const TColumnLineage& lineage) {
     if (MatchOperator<TOpFilter>(op)) {
         const auto& filter = CastOperator<TOpFilter>(*op);
@@ -754,9 +750,7 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(TExprContext& ctx) {
     for (auto & root : Roots) {
         root->ComputePlanMetadata(rboCtx);
         for (const auto& it : *root) {
-            if (IsSuitableToCollectStatistics(it.Current)) {
-                CollectTablesAndColumnsNames(it.Current, root->PlanProps.ColumnLineage);
-            }
+            CollectTablesAndColumnsNames(it.Current, root->PlanProps.ColumnLineage);
         }
     }
 }

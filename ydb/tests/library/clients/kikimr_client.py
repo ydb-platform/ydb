@@ -367,10 +367,8 @@ class KiKiMRMessageBusClient(object):
     def tablet_kill(self, tablet_id, assert_success=False):
         request = RestartTabletRequest(tablet_id=tablet_id)
         response = self.tablet_service.RestartTablet(request)
-        if assert_success:
-            assert response.status == StatusIds.SUCCESS
-            if response.status != StatusIds.SUCCESS:
-                raise RuntimeError('ERROR: {status} {issues}'.format(status=response.status, issues=response.issues))
+        if assert_success and response.status != StatusIds.SUCCESS:
+            raise AssertionError("RestartTablet({}) failed: {}".format(tablet_id, response))
         return response
 
     def tablet_state(self, tablet_type=None, tablet_ids=()):

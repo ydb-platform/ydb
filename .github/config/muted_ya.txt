@@ -1,3 +1,4 @@
+ydb/core/blobstorage/dsproxy/ut_fat TBlobStorageProxyTest.TestPutGetRestoreDropped_CrcNone_ErasureMirror3of4
 ydb/core/blobstorage/ut_blobstorage SpaceCheckForDiskReassign.Basic
 ydb/core/blobstorage/ut_blobstorage unittest.[*/*] chunk
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepot.AsyncS3RetiresHistoricalPutWatchesWithoutDelayingGC
@@ -20,6 +21,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.Recommis
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionLosesTargetNode+sealed
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionLosesTargetNode-sealed
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionPrivateRoutingAndLateCleanup
+ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionQueuesUntilPublication
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot unittest.[*/*] chunk
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot unittest.sole chunk
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeLocalLeases.RecoveredTakedownWaitsOutPileLease
@@ -30,6 +32,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_cluster_balancing unittest.sole chunk
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.PartiallyWrittenWithOfflineDataCenter_mirror3dc
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.PhantomWithOfflineDataCenter_mirror3dc
 ydb/core/blobstorage/ut_blobstorage/ut_vdisk_leader VDiskLeaderIntegration.PersistedVoteRejectsConflictingSameTermRequestAfterRestart
+ydb/core/blobstorage/ut_vdisk/ut_selector_coro SelectorEquivalence.DeleteHugeBlobsAfterYield
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.LocalSyncDataUnsuccessfulFullRecoveryDoesNotExhaustLogChunks
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.SyncLogMemOverflowSwapsDoNotFragmentDiskIndex
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.VCompactCutLogPassesRecordInFlightToKeeper
@@ -74,6 +77,7 @@ ydb/core/persqueue/pqtablet/partition/mlp/ut TMLPConsumerTests.FetchThrottledAtM
 ydb/core/persqueue/public/schema/ut DlqAcl.AlterTopicWithMlpConsumerFailsWhenDlqTopicDoesNotExist
 ydb/core/persqueue/public/schema/ut DlqAcl.CreateTopicWithMlpConsumerSucceedsWithOnlyAlterSchemaOnDlqTopic
 ydb/core/persqueue/public/schema/ut DlqAcl.CreateTopicWithSqsStyleDlqSkipsSchemeCheck
+ydb/core/persqueue/public/schema/ut SchemaOps.AlterAutoPartitioningAndCodecs
 ydb/core/persqueue/ut/ut_with_sdk TAccountWriteWeights.PQv0WriteOverrideOnDisabledCluster+removeOverride
 ydb/core/persqueue/ut/ut_with_sdk TAccountWriteWeights.PQv1WriteOverrideOnDisabledCluster+removeOverride
 ydb/core/persqueue/ut/ut_with_sdk TAccountWriteWeights.TopicWriteOverrideOnDisabledCluster+removeOverride
@@ -90,10 +94,12 @@ ydb/core/tx/datashard/ut_stats DataShardStats.CpuUsageAttributedToKeyedOperation
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSet-GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSetAfterRestart-GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedIndexStreamDropBacksOffAfterTableDropped
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootWithoutSourceConnectionCancelsDstCreate
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DropAndRecreateKeepsOnlyNewMessages
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.MergeReportsTopicIssueWithSplitReplayEnabled
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithLaterMessageReportsDataLoss
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithoutLaterMessageReportsDataLoss
+ydb/core/tx/schemeshard/ut_subdomain TSchemeShardSubDomainTest.LS
 ydb/library/query_actor/ut QueryActorTest.StreamQuery
 ydb/library/query_actor/ut unittest.sole chunk
 ydb/library/yql/providers/common/http_gateway/ut_large unittest.sole chunk

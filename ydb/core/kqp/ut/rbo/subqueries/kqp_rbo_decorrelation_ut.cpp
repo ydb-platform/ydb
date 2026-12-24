@@ -102,8 +102,8 @@ struct TPlan {
     }
 };
 
-TInfoUnitId PortId(TOpReplicate& port, TInfoUnitId source) {
-    return port.IsPrimary() ? source : *port.GetRebindings().Find(source);
+TInfoUnitId ReplicateOutputColumnId(TOpReplicate& replicateOutput, TInfoUnitId source) {
+    return replicateOutput.IsPrimary() ? source : *replicateOutput.GetRebindings().Find(source);
 }
 
 // A caller and a subplan that reads the caller's Outer column through Capture.
@@ -237,8 +237,8 @@ Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
         UNIT_ASSERT_VALUES_EQUAL(rebound.GetDependencies().Find(local)->Outer, key);
         UNIT_ASSERT_VALUES_EQUAL(rebound.GetDependencies().Find(other)->Outer, outer);
         UNIT_ASSERT(join.Dependencies == TUnorderedIUs{key});
-        auto& port = CastOperator<TOpReplicate>(*CastOperator<TOpAggregate>(join.GetDomain())->GetInput());
-        UNIT_ASSERT(&port.GetReplicate() == &CastOperator<TOpReplicate>(*caller).GetReplicate());
+        auto& replicateOutput = CastOperator<TOpReplicate>(*CastOperator<TOpAggregate>(join.GetDomain())->GetInput());
+        UNIT_ASSERT(&replicateOutput.GetReplicate() == &CastOperator<TOpReplicate>(*caller).GetReplicate());
     }
 
     // Each branch reads its own copy of the domain and of the shared producer,
@@ -254,7 +254,7 @@ Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
                 first.Swap(second);
             }
             TUnionAllIUs columns(TUnionInputPolicy{2});
-            columns.Add(output, TUnionInputRow{{PortId(*first, value), PortId(*second, value)}});
+            columns.Add(output, TUnionInputRow{{ReplicateOutputColumnId(*first, value), ReplicateOutputColumnId(*second, value)}});
             plan.Attach(MakeIntrusive<TOpUnionAll>(std::move(first), std::move(second), plan.Pos, std::move(columns)),
                 {parameter});
 
@@ -283,7 +283,7 @@ Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
         auto hub = TReplicate::Create(plan.Producer(parameter, local, value),
             plan.Pos, plan.Root.PlanProps.InfoUnitRegistry);
         auto left = hub->AddOutput(), right = hub->AddOutput();
-        const auto rightValue = PortId(*right, value);
+        const auto rightValue = ReplicateOutputColumnId(*right, value);
         auto predicate = MakeBinaryPredicate(">", plan.Column(value), plan.Column(rightValue));
         plan.Attach(MakeIntrusive<TOpJoin>(std::move(left), std::move(right), plan.Pos, "Cross",
             TPairedIUs{}, TVector<TExpression>{predicate}), {parameter});
@@ -323,7 +323,7 @@ Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
         auto hub = TReplicate::Create(plan.Producer(parameter, local, value),
             plan.Pos, plan.Root.PlanProps.InfoUnitRegistry);
         auto first = hub->AddOutput(), second = hub->AddOutput();
-        const auto secondValue = PortId(*second, value);
+        const auto secondValue = ReplicateOutputColumnId(*second, value);
         TUnionAllIUs columns(TUnionInputPolicy{2});
         columns.Add(output, TUnionInputRow{{firstCount, secondCount}});
         auto left = plan.Count(std::move(first), value, firstCount);
@@ -516,10 +516,10 @@ Y_UNIT_TEST_SUITE(KqpRboDecorrelation) {
         auto& copy = CastOperator<TOpAggregate>(*CastOperator<TOpDependentJoin>(*rewritten).GetInput());
         UNIT_ASSERT(&copy != producer.Get());
         UNIT_ASSERT(!copy.GetAggregationTraits().Keys().Contains(result));
-        auto& originalPort = CastOperator<TOpReplicate>(*producer->GetInput());
-        auto& copiedPort = CastOperator<TOpReplicate>(*copy.GetInput());
-        UNIT_ASSERT(&originalPort.GetReplicate() == &copiedPort.GetReplicate());
-        UNIT_ASSERT(originalPort.GetInput() == input);
+        auto& originalReplicateOutput = CastOperator<TOpReplicate>(*producer->GetInput());
+        auto& copiedReplicateOutput = CastOperator<TOpReplicate>(*copy.GetInput());
+        UNIT_ASSERT(&originalReplicateOutput.GetReplicate() == &copiedReplicateOutput.GetReplicate());
+        UNIT_ASSERT(originalReplicateOutput.GetInput() == input);
     }
 
     Y_UNIT_TEST(ExistsPullUpTurnsPredicatesIntoJoinConditions) {

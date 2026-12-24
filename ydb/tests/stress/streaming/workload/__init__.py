@@ -9,6 +9,7 @@ import random
 import logging
 from typing import Iterable
 
+from .checkpoints import completed_checkpoints
 from .streamlookup import StreamLookupWorkload
 
 logger = logging.getLogger(__name__)
@@ -25,10 +26,12 @@ class Workload:
         monitoring_endpoints: Iterable[str] = (),
         seed: int = 0,
         streamlookup: bool = False,
+        auth_token: str | None = None,
     ):
         self.database = database
         self.endpoint = endpoint
-        self.driver = ydb.Driver(ydb.DriverConfig(endpoint, database))
+        self.driver = ydb.Driver(ydb.DriverConfig(endpoint, database, auth_token=auth_token))
+        self.monitoring_endpoints = tuple(monitoring_endpoints)
         self.pool = InstrumentedQuerySessionPool(self.driver)
         self.duration = duration
         self.prefix = prefix
@@ -38,8 +41,19 @@ class Workload:
         self.consumer_name = 'consumer_name'
         self.partitions_count = partitions_count
         self.receive_message_timeout_sec = 1
-        self.slj = StreamLookupWorkload(self, monitoring_endpoints, seed) if streamlookup else None
+        self.slj = StreamLookupWorkload(self, self.monitoring_endpoints, seed) if streamlookup else None
         logger.info("Workload::init")
+
+    def wait_for_checkpoints(self, queries, count=2, timeout=120, poll_interval=0.5):
+        paths = {f"{self.database.rstrip('/')}/{name}": name for name in queries}
+        before = completed_checkpoints(self.monitoring_endpoints, paths)
+        deadline = time.monotonic() + timeout
+        while True:
+            current = completed_checkpoints(self.monitoring_endpoints, paths)
+            if all(current[name] >= before[name] + count for name in queries):
+                return
+            assert time.monotonic() < deadline, f"Checkpoint progress stalled for {queries}: {before}, {current}"
+            time.sleep(poll_interval)
 
     def create_topics(self):
         logger.info("Workload::create_topics")

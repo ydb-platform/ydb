@@ -81,6 +81,7 @@ struct TUnionAllConnection: public TConnection {
         : TConnection("UnionAll", outputIndex)
         , Parallel(parallel) {
     }
+    bool IsParallel() const { return Parallel; }
     virtual NYql::TExprNode::TPtr BuildConnection(NYql::TExprNode::TPtr inputStage, NYql::TPositionHandle pos, NYql::TExprContext& ctx, const TPhysicalNames& names) const override;
     virtual NJson::TJsonValue ToJson(const TInfoUnitRegistry& registry) const override;
 
@@ -195,6 +196,10 @@ struct TSequencerConnection: public TConnection {
 template <typename T>
 bool IsConnection(const TConnection& connection) {
     return dynamic_cast<const T*>(&connection);
+}
+
+inline bool PreservesPartitioning(const TConnection& connection) {
+    return IsConnection<TMapConnection>(connection) || IsConnection<TStreamLookupConnection>(connection);
 }
 
 // Stage IDs are unique within an allocator; graphs sharing an allocator therefore

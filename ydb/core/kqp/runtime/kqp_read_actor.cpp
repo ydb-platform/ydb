@@ -8,6 +8,7 @@
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/base/tablet_vector_read_pipecache.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
@@ -460,6 +461,13 @@ public:
 
     void StartTableScan() {
         ScanStarted = true;
+        if (UseFollowers && Settings->HasVectorTopK() && Settings->GetVectorTopK().HasHnswIndexId()
+                && Settings->GetVectorTopK().HasHnswEfSearch()
+                && AppData()->FeatureFlags.GetEnableHnswIndex()) {
+            // Each cache keeps its own pipe to the tablet. Keep this selection
+            // for retries, ACKs and cleanup of the same read.
+            PipeCacheId = MakeVectorReadFollowerPipeCacheID(SelfId().Hash() % VectorReadFollowerPipeCacheCount);
+        }
         THolder<TShardState> stateHolder = MakeHolder<TShardState>(Settings->GetShardIdHint());
         PendingShards.PushBack(stateHolder.Get());
         auto& state = *stateHolder.Release();
@@ -1803,10 +1811,7 @@ public:
             for (size_t i = 0; i < Reads.size(); ++i) {
                 ResetRead(i);
             }
-            Send(::MainPipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
-            if (UseFollowers) {
-                Send(::FollowersPipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
-            }
+            Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
         }
         if (ReadActorSpan) {
             AddReadTraceAttributes(ReadActorSpan, Settings->GetTable().GetTablePath(), ReceivedRowCount, TotalRetries);

@@ -1353,7 +1353,6 @@ void TExecutor::ApplyFollowerUpdate(THolder<TEvTablet::TFUpdateBody> update) {
             if (proto.HasIntroducedParts() || proto.HasIntroducedTxStatus()) {
                 Y_ENSURE(nextAuxIdx < auxProto.BySwitchAuxSize());
                 aux = &auxProto.GetBySwitchAux(nextAuxIdx++);
-                Owner->OnFollowerPartsReplaced(proto.GetTableId());
             }
 
             const ui32 followerGcStep = update->NeedFollowerGcAck ? Step0 : 0;
@@ -2057,6 +2056,11 @@ void TExecutor::ApplyExternalPartSwitch(TPendingPartSwitch &partSwitch) {
         }
     }
 
+    if (FollowerId && (partSwitch.FollowerUpdateStep || newParts || newColdParts || newTxStatus
+            || partSwitch.Changed || partSwitch.Deltas || partSwitch.Moves)) {
+        Owner->OnFollowerPartsReplaced(partSwitch.TableId);
+    }
+
     if (partSwitch.Moves) {
         struct TMoveState {
             TVector<TLogoBlobID> Bundles;
@@ -2085,6 +2089,9 @@ void TExecutor::ApplyExternalPartSwitch(TPendingPartSwitch &partSwitch) {
 
             // Remove source parts from the source table
             Database->Replace(sourceTable, *srcSubset, { }, { });
+            if (FollowerId) {
+                Owner->OnFollowerPartsReplaced(sourceTable);
+            }
 
             if (CompactionLogic) {
                 CompactionLogic->RemovedParts(sourceTable, state.Bundles);

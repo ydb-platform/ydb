@@ -125,6 +125,36 @@ public:
         return false;
     }
 
+    bool CanUseStaleHnswRead() const {
+        if (Request.IsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_STALE
+                || !AppData()->FeatureFlags.GetEnableHnswIndex()) {
+            return false;
+        }
+
+        // A single covered, unprefixed search reads the mutable posting table
+        // only. Other reads in the same execution may require a shared snapshot.
+        bool hasSearch = false;
+        for (const auto& task : TasksGraph.GetTasks()) {
+            if ((task.Meta.Reads && !task.Meta.Reads->empty()) || task.Meta.Writes) {
+                return false;
+            }
+            for (const auto& input : task.Inputs) {
+                if (input.Type() == TTaskInputType::Source) {
+                    return false;
+                }
+                if (input.Transform) {
+                    const auto* search = input.Meta.VectorSearchSettings;
+                    if (hasSearch || !search || !search->HasHnswEfSearch()
+                            || search->GetHasPrefix() || !search->GetPostingCovers()) {
+                        return false;
+                    }
+                    hasSearch = true;
+                }
+            }
+        }
+        return hasSearch;
+    }
+
     bool ForceAcquireSnapshot() const {
         const bool forceSnapshot = (
             !GetSnapshot().IsValid() &&
@@ -132,7 +162,8 @@ public:
             !ImmediateTx &&
             !HasPersistentChannels &&
             !HasOlapTable &&
-            (!Database.empty() || AppData()->EnableMvccSnapshotWithLegacyDomainRoot)
+            (!Database.empty() || AppData()->EnableMvccSnapshotWithLegacyDomainRoot) &&
+            !CanUseStaleHnswRead()
         );
         YDB_LOG_ENSURE(!forceSnapshot || Request.IsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW);
 

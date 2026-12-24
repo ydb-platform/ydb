@@ -215,8 +215,7 @@ namespace NKikimr::NDataShard {
                 }
             }
         }
-        if (!current || IsFollower() || IsStopping() || State != TShardState::Ready
-                || !AppData()->FeatureFlags.GetEnableHnswIndex() || !scanned.Result.Success) {
+        if (!current || !CanBuildHnswIndex() || !scanned.Result.Success) {
             auto result = NActors::MakeEventUnique<TEvPrivate::TEvHnswIndexBuildResult>();
             result->LocalTid = scanned.LocalTid;
             result->IndexId = scanned.IndexId;

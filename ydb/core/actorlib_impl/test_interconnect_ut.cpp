@@ -78,12 +78,12 @@ Y_UNIT_TEST_SUITE(TInterconnectTest) {
         }
 
         TAutoPtr<IEventHandle> AfterRegister(const TActorId &self, const TActorId& parentId) noexcept override {
-            return new IEventHandle(self, parentId, new TEvents::TEvBootstrap, 0);
+            return IEventHandle::Create(self, parentId, NActors::NewEvent<TEvents::TEvBootstrap>(), 0);
         }
 
         void OnStart(const NActors::TActorContext &ctx) noexcept {
             Become(&TThis::WaitFunc);
-            ctx.Send(TActivationContext::InterconnectProxy(Peer.NodeId()), new TEvInterconnect::TEvConnectNode, true);
+            ctx.Send(TActivationContext::InterconnectProxy(Peer.NodeId()), NActors::NewEvent<TEvInterconnect::TEvConnectNode>(), true);
         }
 
         void OnConnect(const NActors::TActorContext &ctx) noexcept {
@@ -99,7 +99,7 @@ Y_UNIT_TEST_SUITE(TInterconnectTest) {
             UNIT_ASSERT_EQUAL(Responses, ev->Cookie);
 
             if (++Responses == Counter) {
-               Send(Edge, new TEvents::TEvWakeup);
+               Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
                YDB_LOG_NOTICE("Done");
             }
         }
@@ -172,7 +172,7 @@ Y_UNIT_TEST_SUITE(TInterconnectTest) {
         TTestBasicRuntime runtime(2);
         runtime.Initialize(TAppPrepare().Unwrap());
         const auto edge = runtime.AllocateEdgeActor(0);
-        runtime.Send(new IEventHandle(runtime.GetInterconnectProxy(0, 1), edge, new TEvInterconnect::TEvConnectNode), 0, true);
+        runtime.Send(IEventHandle::Create(runtime.GetInterconnectProxy(0, 1), edge, NActors::NewEvent<TEvInterconnect::TEvConnectNode>()), 0, true);
 
         TAutoPtr<IEventHandle> handle;
         {
@@ -240,7 +240,7 @@ Y_UNIT_TEST_SUITE(TInterconnectTest) {
 
         const TString blob(10000000, '#');
 
-        runtime.Send(new IEventHandle(runtime.GetInterconnectProxy(0, 1), edge0, new TEvInterconnect::TEvConnectNode), 0, true);
+        runtime.Send(IEventHandle::Create(runtime.GetInterconnectProxy(0, 1), edge0, NActors::NewEvent<TEvInterconnect::TEvConnectNode>()), 0, true);
 
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEvent<TEvInterconnect::TEvNodeConnected>(handle);
@@ -289,7 +289,7 @@ Y_UNIT_TEST_SUITE(TInterconnectTest) {
         const auto edge = runtime.AllocateEdgeActor(0);
         const auto wall = runtime.Register(new TWall, 1);
 
-        runtime.Send(new IEventHandle(runtime.GetInterconnectProxy(0, 1), edge, new TEvInterconnect::TEvConnectNode), 0, true);
+        runtime.Send(IEventHandle::Create(runtime.GetInterconnectProxy(0, 1), edge, NActors::NewEvent<TEvInterconnect::TEvConnectNode>()), 0, true);
 
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEvent<TEvInterconnect::TEvNodeConnected>(handle);
@@ -316,30 +316,30 @@ Y_UNIT_TEST_SUITE(TInterconnectTest) {
 
         TAutoPtr<IEventHandle> handle;
 
-        runtime.Send(new IEventHandle(runtime.GetInterconnectProxy(1, 0), edge1, new TEvInterconnect::TEvConnectNode), 1, true);
+        runtime.Send(IEventHandle::Create(runtime.GetInterconnectProxy(1, 0), edge1, NActors::NewEvent<TEvInterconnect::TEvConnectNode>()), 1, true);
 
         {
             const auto event = runtime.GrabEdgeEvent<TEvInterconnect::TEvNodeConnected>(handle);
             UNIT_ASSERT_EQUAL(event->NodeId, runtime.GetNodeId(0));
         }
 
-        runtime.Send(new IEventHandle(handle->Sender, edge0, new TEvents::TEvUnsubscribe), 1, true);
+        runtime.Send(IEventHandle::Create(handle->Sender, edge0, NActors::NewEvent<TEvents::TEvUnsubscribe>()), 1, true);
 
-        runtime.Send(new IEventHandle(runtime.GetInterconnectProxy(1, 2), edge1, new TEvents::TEvSubscribe), 1, true);
+        runtime.Send(IEventHandle::Create(runtime.GetInterconnectProxy(1, 2), edge1, NActors::NewEvent<TEvents::TEvSubscribe>()), 1, true);
 
         {
             const auto event = runtime.GrabEdgeEvent<TEvInterconnect::TEvNodeConnected>(handle);
             UNIT_ASSERT_EQUAL(event->NodeId, runtime.GetNodeId(2));
         }
 
-        runtime.Send(new IEventHandle(runtime.GetInterconnectProxy(0, 1), edge0, new TEvInterconnect::TEvConnectNode), 0, true);
+        runtime.Send(IEventHandle::Create(runtime.GetInterconnectProxy(0, 1), edge0, NActors::NewEvent<TEvInterconnect::TEvConnectNode>()), 0, true);
 
         {
             const auto event = runtime.GrabEdgeEvent<TEvInterconnect::TEvNodeConnected>(handle);
             UNIT_ASSERT_EQUAL(event->NodeId, runtime.GetNodeId(1));
         }
 
-        runtime.Send(new IEventHandle(runtime.GetInterconnectProxy(0, 2), edge0, new TEvents::TEvSubscribe), 0, true);
+        runtime.Send(IEventHandle::Create(runtime.GetInterconnectProxy(0, 2), edge0, NActors::NewEvent<TEvents::TEvSubscribe>()), 0, true);
 
         {
             const auto event = runtime.GrabEdgeEvent<TEvInterconnect::TEvNodeConnected>(handle);
@@ -347,7 +347,7 @@ Y_UNIT_TEST_SUITE(TInterconnectTest) {
         }
 
 
-        runtime.Send(new IEventHandle(runtime.GetInterconnectProxy(0, 1), edge0, new TEvents::TEvUnsubscribe), 0, true);
+        runtime.Send(IEventHandle::Create(runtime.GetInterconnectProxy(0, 1), edge0, NActors::NewEvent<TEvents::TEvUnsubscribe>()), 0, true);
         runtime.Send(new IEventHandle(handle->Sender, edge0, new TEvents::TEvPoisonPill));
 
         {
@@ -371,7 +371,7 @@ Y_UNIT_TEST_SUITE(TInterconnectTest) {
         const auto edge = runtime.AllocateEdgeActor(0);
         const auto wall = runtime.Register(new TWall, 1);
 
-        runtime.Send(new IEventHandle(runtime.GetInterconnectProxy(0, 1), edge, new TEvInterconnect::TEvConnectNode), 0, true);
+        runtime.Send(IEventHandle::Create(runtime.GetInterconnectProxy(0, 1), edge, NActors::NewEvent<TEvInterconnect::TEvConnectNode>()), 0, true);
 
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEvent<TEvInterconnect::TEvNodeConnected>(handle);
@@ -510,9 +510,9 @@ Y_UNIT_TEST_SUITE(TInterconnectTest) {
         runtime.Initialize(TAppPrepare().Unwrap());
         const auto edge = runtime.AllocateEdgeActor(0);
 
-        runtime.Send(new IEventHandle(runtime.GetInterconnectProxy(0, 1),
+        runtime.Send(IEventHandle::Create(runtime.GetInterconnectProxy(0, 1),
                                       edge,
-                                      new TEvInterconnect::TEvConnectNode),
+                                      NActors::NewEvent<TEvInterconnect::TEvConnectNode>()),
                      0, true);
 
         TAutoPtr<IEventHandle> handle;
@@ -639,10 +639,10 @@ Y_UNIT_TEST_SUITE(TInterconnectTest) {
         TTestBasicRuntime runtime(2);
         runtime.Initialize(TAppPrepare().Unwrap());
         const auto edge = runtime.AllocateEdgeActor(0);
-        auto event = new TEvResolveAddress;
+        auto event = NActors::NewEvent<TEvResolveAddress>();
         event->Address = "localhost";
         event->Port = 80;
-        runtime.Send(new IEventHandle(GetNameserviceActorId(), edge, event), 0);
+        runtime.Send(IEventHandle::Create(GetNameserviceActorId(), edge, event), 0);
         TAutoPtr<IEventHandle> handle;
         const auto reply = runtime.GrabEdgeEvent<TEvAddressInfo>(handle);
         UNIT_ASSERT_VALUES_EQUAL(NAddr::PrintHostAndPort(*reply->Address),
@@ -735,7 +735,7 @@ Y_UNIT_TEST_SUITE(TInterconnectTest) {
         runtime.Initialize(TAppPrepare().Unwrap());
 
         const auto edge = runtime.AllocateEdgeActor(0);
-        runtime.Send(new IEventHandle(runtime.GetInterconnectProxy(0, 1), edge, new TEvInterconnect::TEvConnectNode), 0, true);
+        runtime.Send(IEventHandle::Create(runtime.GetInterconnectProxy(0, 1), edge, NActors::NewEvent<TEvInterconnect::TEvConnectNode>()), 0, true);
 
         TAutoPtr<IEventHandle> handle;
         {
@@ -858,7 +858,7 @@ Y_UNIT_TEST_SUITE(TInterconnectTest) {
         using TPair = std::pair<ui32, ui32>;
         for (auto [node1, node2] : {TPair{0, 1}, TPair{1, 0}}) {
             const auto edge = runtime.AllocateEdgeActor(node1);
-            runtime.Send(new IEventHandle(runtime.GetInterconnectProxy(node1, node2), edge, new TEvInterconnect::TEvConnectNode), node1, true);
+            runtime.Send(IEventHandle::Create(runtime.GetInterconnectProxy(node1, node2), edge, NActors::NewEvent<TEvInterconnect::TEvConnectNode>()), node1, true);
 
             TAutoPtr<IEventHandle> handle;
             {

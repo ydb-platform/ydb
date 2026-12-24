@@ -40,7 +40,7 @@ public:
         , Path(std::move(path))
         , Database(std::move(database))
         , Token(std::move(token))
-        , Response(MakeHolder<TEvPQProxy::TEvPartitionLocationResponse>())
+        , Response(NActors::NewEvent<TEvPQProxy::TEvPartitionLocationResponse>())
     {
     }
 
@@ -48,7 +48,7 @@ public:
         // Unauthenticated Metadata is rejected in kafka_connection (SASL) before this
         // actor is created. Per-request ACL is DescribeSchema via the describer.
         RequestStart = TActivationContext::Now();
-        Schedule(RequestTimeout, new TEvents::TEvWakeup(TimeoutTag));
+        Schedule(RequestTimeout, NActors::NewEvent<TEvents::TEvWakeup>(TimeoutTag));
 
         TIntrusiveConstPtr<NACLib::TUserToken> userToken;
         if (!Token.empty()) {
@@ -228,7 +228,7 @@ private:
             return;
         }
         RetryPending = true;
-        Schedule(Backoff.Next(), new TEvents::TEvWakeup(RetryTag));
+        Schedule(Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>(RetryTag));
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
@@ -320,7 +320,7 @@ void TKafkaMetadataActor::Bootstrap(const TActorContext& ctx) {
 
     Become(&TKafkaMetadataActor::StateWork);
     TimeoutTimerActorId = CreateLongTimer(ctx, RequestTimeout,
-        new IEventHandle(SelfId(), SelfId(), new TEvents::TEvWakeup()));
+        IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvents::TEvWakeup>()));
     RespondIfRequired(ctx);
 }
 
@@ -679,7 +679,7 @@ void TKafkaMetadataActor::RespondIfRequired(const TActorContext& ctx) {
     auto Respond = [&] {
         EnsureBrokersAndController();
         CancelRequestTimeout();
-        Send(Context->ConnectionId, new TEvKafka::TEvResponse(CorrelationId, Response, ErrorCode));
+        Send(Context->ConnectionId, NActors::NewEvent<TEvKafka::TEvResponse>(CorrelationId, Response, ErrorCode));
         Die(ctx);
     };
 
@@ -721,7 +721,7 @@ void TKafkaMetadataActor::RespondWithTimeout(const TActorContext& ctx) {
     }
 
     CancelRequestTimeout();
-    Send(Context->ConnectionId, new TEvKafka::TEvResponse(CorrelationId, Response, ErrorCode));
+    Send(Context->ConnectionId, NActors::NewEvent<TEvKafka::TEvResponse>(CorrelationId, Response, ErrorCode));
     Die(ctx);
 }
 

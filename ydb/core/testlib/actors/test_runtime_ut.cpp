@@ -40,7 +40,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
         runtime.Initialize(MakeEgg());
         TActorId sender = runtime.AllocateEdgeActor();
         TActorId actorId = runtime.Register(new TMyActor(sender));
-        runtime.Send(new IEventHandle(actorId, sender, new TEvents::TEvWakeup));
+        runtime.Send(IEventHandle::Create(actorId, sender, NActors::NewEvent<TEvents::TEvWakeup>()));
     }
 
     Y_UNIT_TEST(TestDie) {
@@ -148,7 +148,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
             STFUNC(StateFunc)
             {
                 Y_UNUSED(ev);
-                Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
             }
         };
 
@@ -210,7 +210,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         auto actor = new TMyActor;
         TActorId actorId = runtime.Register(actor);
-        runtime.Send(new IEventHandle(actorId, sender, new TEvents::TEvWakeup));
+        runtime.Send(IEventHandle::Create(actorId, sender, NActors::NewEvent<TEvents::TEvWakeup>()));
         auto events = runtime.CaptureEvents();
         bool passed = false;
         for (const auto& event : events) {
@@ -306,7 +306,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
             {
                 switch (ev->GetTypeRewrite()) {
                 case TEvents::THelloWorld::Ping:
-                    Schedule(TDuration::MilliSeconds(1000), new TEvents::TEvWakeup);
+                    Schedule(TDuration::MilliSeconds(1000), NActors::NewEvent<TEvents::TEvWakeup>());
                     Sender = ev->Sender;
                     break;
                 case TEvents::TSystem::Wakeup:
@@ -412,7 +412,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
                 TProducerActor* actor = (TProducerActor*)(param);
                 for (ui32 i = 0; i < actor->Count; ++i) {
                     for (const auto& recip : actor->Recipents) {
-                        actor->ActorSystem->Send(new IEventHandle(recip, actor->SelfId(), new TEvCounter(i)));
+                        actor->ActorSystem->Send(IEventHandle::Create(recip, actor->SelfId(), NActors::NewEvent<TEvCounter>(i)));
                         if ((i % (1 + rand() % 100)) == 0) {
                             Sleep(TDuration::MilliSeconds(1 + rand() % 10));
                         }
@@ -491,12 +491,12 @@ Y_UNIT_TEST_SUITE(TActorTest) {
             }
 
             void Handle(TEvents::TEvBootstrap::TPtr& ev, const TActorContext& ctx) {
-                ctx.Send(ev->Sender, new TEvents::TEvCompleted());
+                ctx.Send(ev->Sender, NActors::NewEvent<TEvents::TEvCompleted>());
             }
 
             void Handle(TEvents::TEvPing::TPtr&, const TActorContext& ctx) {
                 ctx.Schedule(TDuration::MilliSeconds(400), new TEvents::TEvPong());
-                ctx.Schedule(TDuration::MilliSeconds(500), new TEvents::TEvCompleted());
+                ctx.Schedule(TDuration::MilliSeconds(500), NActors::NewEvent<TEvents::TEvCompleted>());
             }
 
             void Handle(TEvents::TEvPong::TPtr&, const TActorContext&) {
@@ -515,11 +515,11 @@ Y_UNIT_TEST_SUITE(TActorTest) {
         TMyActor* myActor = new TMyActor;
         TActorId actorId = runtime.Register(myActor);
         runtime.EnableScheduleForActor(actorId);
-        runtime.Send(new IEventHandle(actorId, sender, new TEvents::TEvBootstrap()));
+        runtime.Send(IEventHandle::Create(actorId, sender, NActors::NewEvent<TEvents::TEvBootstrap>()));
         TAutoPtr<IEventHandle> handle;
         UNIT_ASSERT(runtime.GrabEdgeEventRethrow<TEvents::TEvCompleted>(handle));
         runtime.Send(new IEventHandle(actorId, TActorId(), new TEvents::TEvPing()));
-        runtime.Schedule(new IEventHandle(sender, TActorId(), new TEvents::TEvWakeup()),
+        runtime.Schedule(IEventHandle::Create(sender, TActorId(), NActors::NewEvent<TEvents::TEvWakeup>()),
             TDuration::MilliSeconds(1000000));
         do {
             runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(handle);
@@ -551,14 +551,14 @@ Y_UNIT_TEST_SUITE(TActorTest) {
             {}
 
             void Bootstrap(const TActorContext& ctx) {
-                ctx.Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+                ctx.Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
                 Become(&TThis::StateWork);
             }
 
             void Handle(const TEvents::TEvWakeup::TPtr&, const TActorContext& ctx) {
                 size_t index = Counter++ % Targets.size();
-                ctx.Send(Targets[index], new TEvCounter(Counter));
-                ctx.Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+                ctx.Send(Targets[index], NActors::NewEvent<TEvCounter>(Counter));
+                ctx.Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
             }
 
             STFUNC(StateWork) {
@@ -641,7 +641,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
             {}
 
             void Bootstrap() {
-                Schedule(TDuration::Seconds(1), new TEvTrigger);
+                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvTrigger>());
                 Become(&TThis::StateWork);
             }
 
@@ -689,7 +689,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
             {}
 
             void Bootstrap() {
-                Schedule(TDuration::Seconds(1), new TEvTrigger);
+                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvTrigger>());
                 Become(&TThis::StateWork);
             }
 
@@ -766,7 +766,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
 
             void Bootstrap() {
                 Become(&TThis::StateWork);
-                Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
             }
 
         private:
@@ -777,8 +777,8 @@ Y_UNIT_TEST_SUITE(TActorTest) {
             }
 
             void Handle(TEvents::TEvWakeup::TPtr&) {
-                Send(Target, new TEvTrigger(++Counter));
-                Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+                Send(Target, NActors::NewEvent<TEvTrigger>(++Counter));
+                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
             }
 
         private:
@@ -849,7 +849,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
 
             void Bootstrap() {
                 Become(&TThis::StateWork);
-                Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
             }
 
         private:
@@ -860,8 +860,8 @@ Y_UNIT_TEST_SUITE(TActorTest) {
             }
 
             void Handle(TEvents::TEvWakeup::TPtr&) {
-                Send(Target, new TEvTrigger(++Counter));
-                Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+                Send(Target, NActors::NewEvent<TEvTrigger>(++Counter));
+                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
             }
 
         private:

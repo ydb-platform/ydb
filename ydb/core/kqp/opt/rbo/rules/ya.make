@@ -5,6 +5,7 @@ SRCS(
     eliminate_zero_limit.cpp
     expand_insert_revert.cpp
     expand_replicate.cpp
+    fuse_column_read.cpp
     inline_join_filters.cpp
     materialize_join_key_casts.cpp
     kqp_rbo_index_selection.cpp

@@ -45,7 +45,7 @@ void TMirrorDescriber::StartInit(const TActorContext& ctx) {
     if (auto initializer = std::exchange(CredentialsInitializer, {})) {
         ctx.Send(initializer, new TEvents::TEvPoisonPill());
     }
-    ctx.Send(SelfId(), new TEvPQ::TEvInitCredentials, 0, DescribeGeneration);
+    ctx.Send(SelfId(), NActors::NewEvent<TEvPQ::TEvInitCredentials>(), 0, DescribeGeneration);
 }
 
 void TMirrorDescriber::Handle(TEvents::TEvPoisonPill::TPtr&, const TActorContext& ctx) {
@@ -116,7 +116,7 @@ void TMirrorDescriber::HandleDescriptionResult(TEvPQ::TEvMirrorTopicDescription:
         {"description", debugTopicDescriptionString(description.value().GetTopicDescription())}
     );
     ctx.Send(TabletActorId, ev->Release());
-    ctx.Schedule(DESCRIBE_RETRY_TIMEOUT_MAX, new TEvents::TEvWakeup());
+    ctx.Schedule(DESCRIBE_RETRY_TIMEOUT_MAX, NActors::NewEvent<TEvents::TEvWakeup>());
 }
 
 void TMirrorDescriber::DescribeTopic(const TActorContext& ctx) {
@@ -138,16 +138,16 @@ void TMirrorDescriber::DescribeTopic(const TActorContext& ctx) {
             const bool hasValue = result.HasValue();
             if (hasValue) {
                 const auto& value = result.GetValue();
-                ev = MakeHolder<TEvPQ::TEvMirrorTopicDescription>(value);
-                actorSystem->Send(new NActors::IEventHandle(selfId, selfId, ev.Release(), 0, generation));
+                ev = THolder(NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(value));
+                actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev.Release(), 0, generation));
                 return;
             }
             try {
-                ev = MakeHolder<TEvPQ::TEvMirrorTopicDescription>(result.GetValue());
+                ev = THolder(NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(result.GetValue()));
             } catch (...) {
-                ev = MakeHolder<TEvPQ::TEvMirrorTopicDescription>(CurrentExceptionMessage());
+                ev = THolder(NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(CurrentExceptionMessage()));
             }
-            actorSystem->Send(new NActors::IEventHandle(selfId, selfId, ev.Release(), 0, generation));
+            actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev.Release(), 0, generation));
         }
     );
     DescribeTopicRequestInFlight = true;
@@ -194,8 +194,8 @@ void TMirrorDescriber::HandleCredentialsCreated(TEvPQ::TEvCredentialsCreated::TP
             "Cannot initialize credentials",
             {"provider", ev->Get()->Error.value()}
         );
-        ctx.Schedule(CredentialsInitInterval, std::make_unique<IEventHandle>(
-            SelfId(), SelfId(), new TEvPQ::TEvInitCredentials(), 0, DescribeGeneration
+        ctx.Schedule(CredentialsInitInterval, IEventHandle::CreateUnique(
+            SelfId(), SelfId(), NActors::NewEvent<TEvPQ::TEvInitCredentials>(), 0, DescribeGeneration
         ));
         CredentialsInitInterval = Min(CredentialsInitInterval * 2, INIT_INTERVAL_MAX);
         return;

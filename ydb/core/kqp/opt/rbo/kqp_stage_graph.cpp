@@ -2,6 +2,7 @@
 
 #include <yql/essentials/utils/log/log.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/guid.h>
 
 namespace NKikimr::NKqp {
@@ -161,7 +162,7 @@ const TStage& TStageGraph::GetStage(TStageId id) const {
 
 TStageEdge& TStageGraph::GetEdge(TStageEdgeId id) {
     const auto index = static_cast<ui32>(id);
-    Y_ENSURE(index < Edges_.size(), "Unknown stage edge " << index);
+    Y_ENSURE(index < Edges_.size() && Edges_[index], "Unknown stage edge " << index);
     return *Edges_[index];
 }
 
@@ -212,7 +213,7 @@ TStageEdge* TStageGraph::FindUniqueEdge(const TStage& producer, const TStage& co
 
 const TStageEdge& TStageGraph::GetEdge(TStageEdgeId id) const {
     const auto index = static_cast<ui32>(id);
-    Y_ENSURE(index < Edges_.size(), "Unknown stage edge " << index);
+    Y_ENSURE(index < Edges_.size() && Edges_[index], "Unknown stage edge " << index);
     return *Edges_[index];
 }
 
@@ -281,6 +282,36 @@ TStageEdge& TStageGraph::Connect(const TStage& producer, const TStage& consumer,
     Incoming_.at(consumer.Id()).push_back(&result);
     Between_[std::make_pair(producer.Id(), consumer.Id())].push_back(&result);
     return result;
+}
+
+bool TStageGraph::TryFuseColumnRead(const TStageEdge& edge) {
+    Y_ENSURE(&GetEdge(edge.Id()) == &edge, "Edge belongs to another graph");
+    const auto& source = edge.Producer();
+    auto& consumer = MutableStage(edge.Consumer());
+    if (!IsConnection<TMapConnection>(edge.Connection()) || source.StorageType() != NYql::EStorageType::ColumnStorage
+        || consumer.IsSource() || consumer.IsSink() || !Incoming_.at(source.Id()).empty() || Outgoing_.at(source.Id()).size() != 1) {
+        return false;
+    }
+    auto& inputs = Incoming_.at(consumer.Id());
+    // The scan fixes task placement. A second Map requires its own producer's layout.
+    if (AnyOf(inputs, [&](const auto* other) { return other != &edge && IsConnection<TMapConnection>(other->Connection()); })) {
+        return false;
+    }
+
+    consumer.StorageType_ = source.StorageType_;
+    consumer.FusedRead_ = true;
+
+    const auto sourceId = source.Id();
+    Between_.erase(std::make_pair(sourceId, consumer.Id()));
+    Outgoing_.erase(sourceId);
+    EraseIf(inputs, [&](const auto* e) { return e == &edge; });
+    Incoming_.erase(sourceId);
+    EraseIf(EdgeOrder_, [&](const auto* e) { return e == &edge; });
+    EraseIf(StageOrder_, [&](const auto* s) { return s == &source; });
+    // Edge IDs index this vector and are also stored in operator input bindings.
+    Edges_[static_cast<ui32>(edge.Id())].reset();
+    Stages_.erase(sourceId);
+    return true;
 }
 
 void TStageEdge::ReplaceConnection(TIntrusivePtr<TConnection> connection) {

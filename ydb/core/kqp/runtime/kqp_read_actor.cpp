@@ -600,7 +600,7 @@ public:
         ReadActorStateSpan = NWilson::TSpan(TWilsonKqp::ReadActorShardsResolve, ReadActorSpan.GetTraceId(),
             "Locate shards", NWilson::EFlags::AUTO_END);
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request), 0, 0, ReadActorStateSpan.GetTraceId());
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request), 0, 0, ReadActorStateSpan.GetTraceId());
     }
 
     void HandleResolve(TEvTxProxySchemeCache::TEvResolveKeySetResult::TPtr& ev) {
@@ -931,7 +931,7 @@ public:
             {"logPrefix", this->LogPrefix},
             {"readId", id},
             {"delay", delay});
-        TlsActivationContext->Schedule(delay, new IEventHandle(SelfId(), SelfId(), new TEvRetryShard(id, Reads[id].LastSeqNo)));
+        TlsActivationContext->Schedule(delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvRetryShard>(id, Reads[id].LastSeqNo)));
     }
 
     void DoRetryRead(ui64 id) {
@@ -1097,12 +1097,12 @@ public:
         FirstShardStarted = true;
 
         if (auto delay = ShardTimeout()) {
-            TlsActivationContext->Schedule(*delay, new IEventHandle(SelfId(), SelfId(), new TEvRetryShard(id, Reads[id].LastSeqNo)));
+            TlsActivationContext->Schedule(*delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvRetryShard>(id, Reads[id].LastSeqNo)));
         }
     }
 
     void NotifyCA() {
-        Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
+        Send(ComputeActorId, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex));
     }
 
     TString DebugPrintContinuationToken(TString s) {
@@ -1129,7 +1129,7 @@ public:
             << "Read from column index " << columnIndex << ": got NULL from NOT NULL column");
         NYql::TIssues issues;
         issues.AddIssue(std::move(issue));
-        Send(ComputeActorId, new TEvAsyncInputError(InputIndex, std::move(issues), NYql::NDqProto::StatusIds::INTERNAL_ERROR));
+        Send(ComputeActorId, NActors::NewEvent<TEvAsyncInputError>(InputIndex, std::move(issues), NYql::NDqProto::StatusIds::INTERNAL_ERROR));
     }
 
     void HandleRead(TEvDataShard::TEvReadResult::TPtr ev) {
@@ -1705,7 +1705,7 @@ public:
                             IEventHandle::FlagTrackDelivery);
 
                         if (auto delay = ShardTimeout()) {
-                            TlsActivationContext->Schedule(*delay, new IEventHandle(SelfId(), SelfId(), new TEvRetryShard(id, Reads[id].LastSeqNo)));
+                            TlsActivationContext->Schedule(*delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvRetryShard>(id, Reads[id].LastSeqNo)));
                         }
                     } else {
                         Reads[id].Finished = true;
@@ -1803,9 +1803,9 @@ public:
             for (size_t i = 0; i < Reads.size(); ++i) {
                 ResetRead(i);
             }
-            Send(::MainPipeCacheId, new TEvPipeCache::TEvUnlink(0));
+            Send(::MainPipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
             if (UseFollowers) {
-                Send(::FollowersPipeCacheId, new TEvPipeCache::TEvUnlink(0));
+                Send(::FollowersPipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
             }
         }
         if (ReadActorSpan) {
@@ -1833,7 +1833,7 @@ public:
             ReadActorSpan.EndError(issues.ToOneLineString());
         }
 
-        Send(ComputeActorId, new TEvAsyncInputError(InputIndex, std::move(issues), statusCode));
+        Send(ComputeActorId, NActors::NewEvent<TEvAsyncInputError>(InputIndex, std::move(issues), statusCode));
     }
 
     TMaybe<google::protobuf::Any> ExtraData() override {

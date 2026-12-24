@@ -259,7 +259,7 @@ class TRewriteRightJoinRule : public ISimplifiedRule {
 class TRewriteJoinToIndexLookupJoinRule: public ISimplifiedRule {
 public:
     TRewriteJoinToIndexLookupJoinRule()
-        : ISimplifiedRule("Rewrite join into index lookup join", ERuleProperties::RequireParents | ERuleProperties::RequireTypes) {
+        : ISimplifiedRule("Rewrite join into index lookup join", ERuleProperties::RequireParents | ERuleProperties::RequireTypes | ERuleProperties::RequireMetadata) {
     }
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
@@ -681,6 +681,14 @@ class TAssignStagesStage final: public IRBOStage {
         Props = ERuleProperties::RequireParents | ERuleProperties::RequireMetadata | ERuleProperties::RequireTypes;
     }
     void RunStage(TOpRoot& root, TRBOContext& ctx) override;
+};
+
+class TFuseColumnReadRule final : public IRule {
+public:
+    TFuseColumnReadRule() : IRule("Fuse a column read with its Map consumer", ERuleProperties::RequireParents) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
 };
 
 /**

@@ -61,7 +61,7 @@ private:
 
 private:
     void Die(const TActorContext &ctx) override {
-        Send(Services.LeaderPipeCache, new TEvPipeCache::TEvUnlink(0));
+        Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
 
         TActor::Die(ctx);
     }
@@ -113,7 +113,7 @@ public:
 
         // Schedule execution timeout
         {
-            THolder<IEventHandle> wakeupEv = MakeHolder<IEventHandle>(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup());
+            THolder<IEventHandle> wakeupEv = THolder(IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvents::TEvWakeup>()));
             ExecTimeoutCookieHolder.Reset(ISchedulerCookie::Make2Way());
 
             CreateLongTimer(ctx, ExecTimeoutPeriod, wakeupEv, AppData(ctx)->SystemPoolId, ExecTimeoutCookieHolder.Get());
@@ -309,7 +309,7 @@ private:
             if (UserCtx != nullptr) {
                 UserCtx->SerializeToEvent(event->Record);
             }
-            Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(event, shardId, true));
+            Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(event, shardId, true));
 
             state.AffectedFlags |= TPerShardState::AffectedRead;
             state.Status = TPerShardState::EStatus::Wait;
@@ -455,7 +455,7 @@ private:
                 ExtractDatashardErrors(record);
                 CancelProposal(shardId);
                 ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardNotAvailable, NKikimrIssues::TStatusIds::REJECTED, true, ctx);
-                Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), new TEvents::TEvWakeup);
+                Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), NActors::NewEvent<TEvents::TEvWakeup>());
                 TxProxyMon->TxResultError->Inc();
                 return HandlePrepareErrors(ev, ctx);
             case NKikimrTxDataShard::TEvProposeTransactionResult::ABORTED:
@@ -537,7 +537,7 @@ private:
             ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardUnknown, NKikimrIssues::TStatusIds::TIMEOUT, true, ctx);
         }
 
-        Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), new TEvents::TEvWakeup);
+        Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), NActors::NewEvent<TEvents::TEvWakeup>());
         TxProxyMon->ClientConnectedError->Inc();
         return HandlePrepareErrors(ev, ctx);
     }
@@ -896,7 +896,7 @@ private:
     void TryToInvalidateTable(TTableId tableId, const TActorContext& ctx) {
         const bool notYetInvalidated = InvalidatedTables.insert(tableId).second;
         if (notYetInvalidated) {
-            ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(tableId, TActorId()));
+            ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvInvalidateTable>(tableId, TActorId()));
         }
     }
 

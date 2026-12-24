@@ -4,6 +4,8 @@ import logging
 import os
 import pytest
 import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
 
 from ydb.tests.fq.streaming_common.common import (
     MessageAcceptor,
@@ -11,6 +13,7 @@ from ydb.tests.fq.streaming_common.common import (
     wait_completed_checkpoints,
     wait_zero_checkpoint,
 )
+from ydb.tests.library.common.wait_for import wait_for
 from ydb.tests.library.compatibility.fixtures import (
     MixedClusterFixture,
     RestartToAnotherVersionFixture,
@@ -619,3 +622,159 @@ class TestStreamingPartitionGrowthCompatibility(StreamingTestBase, RollingUpgrad
         finally:
             with ydb.QuerySessionPool(self.driver) as session_pool:
                 session_pool.execute_with_retries(f"DROP STREAMING QUERY `{self.query_name}`;")
+
+
+class ReadFromTestBase(StreamingTestBase):
+    query_name = "my_queries/read_from"
+    input_consumer = "replay_reader"
+
+    @pytest.fixture(autouse=True, scope="function")
+    def setup(self):
+        if min(self.versions) < (26, 4):
+            pytest.skip("Streaming query READ_FROM is available since 26.4")
+        yield from self.setup_cluster(extra_feature_flags=["enable_streaming_query_read_from"])
+
+    def execute(self, query):
+        # Version changes replace the driver, so sessions cannot span two steps.
+        with ydb.QuerySessionPool(self.driver) as pool:
+            pool.execute_with_retries(query)
+
+    def write(self, message):
+        with self.driver.topic_client.writer(self.input_topic, partition_id=0) as writer:
+            writer.write_with_ack(message, timeout=60)
+        self.history.append(message)
+
+    def write_and_expect(self, message):
+        self.write(message)
+        self.expect([message])
+
+    def wait_for_consumer(self, offset, active):
+        def stats():
+            description = self.driver.topic_client.describe_consumer(
+                self.input_topic, self.input_consumer, include_stats=True
+            )
+            return description.partitions[0].partition_consumer_stats
+
+        def ready():
+            current = stats()
+            return current and current.committed_offset == offset and bool(current.read_session_id) == active
+
+        assert wait_for(ready, timeout_seconds=60, step_seconds=0.5), (offset, active, stats())
+
+    def expect(self, messages):
+        # Start a new expectation for each replay. An earlier delivery of the
+        # same payload must not satisfy the current READ_FROM.
+        acceptor = MessageAcceptor()
+        acceptor.accept(messages)
+        read_and_check_data(
+            self,
+            self.query_path,
+            acceptor,
+            f"localhost:{self.cluster.nodes[1].port}",
+            self.database_path,
+            self.consumer_name,
+            self.output_topic,
+        )
+        wait_completed_checkpoints(self.cluster, self.query_path)
+        if self.with_consumer:
+            self.wait_for_consumer(offset=len(self.history), active=True)
+        # read_and_check_data commits exactly the expected output. Check for
+        # extra replay even when this is the last assertion before teardown.
+        output = self.driver.topic_client.describe_consumer(self.output_topic, self.consumer_name, include_stats=True)
+        partition = output.partitions[0]
+        assert partition.partition_consumer_stats.committed_offset == partition.partition_stats.partition_end, output
+
+    @contextmanager
+    def running_query(self, external, with_consumer):
+        self.create_objects(external, with_precompute=False)
+        self.query_path = f"{self.database_path}/{self.query_name}"
+        self.with_consumer = with_consumer
+        self.history = []
+        pragma = ""
+        if with_consumer:
+            self.execute(f"ALTER TOPIC `{self.input_topic}` ADD CONSUMER {self.input_consumer};")
+            pragma = f'PRAGMA pq.Consumer = "{self.input_consumer}";'
+
+        self.write(message="before-cutoff")
+        # Topic write times have millisecond precision. Keep the two writes
+        # on opposite sides of the cutoff even on a fast local cluster.
+        time.sleep(0.01)
+        cutoff = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        self.read_from = f'Timestamp("{cutoff}")'
+        self.write(message="after-cutoff")
+
+        if with_consumer:
+            self.driver.topic_client.commit_offset(
+                self.input_topic, self.input_consumer, partition_id=0, offset=len(self.history)
+            )
+            self.wait_for_consumer(offset=len(self.history), active=False)
+
+        self.execute(f"""
+            CREATE STREAMING QUERY IF NOT EXISTS `{self.query_name}` WITH (READ_FROM = {self.read_from}) AS DO BEGIN
+                {pragma}
+                INSERT INTO {self.output_object} SELECT Data FROM {self.input_object};
+            END DO;
+        """)
+        try:
+            self.expect(self.history[1:])
+            yield
+        finally:
+            if self.driver is not None:
+                self.execute(f"DROP STREAMING QUERY IF EXISTS `{self.query_name}`;")
+
+
+class TestReadFromMixedCluster(ReadFromTestBase, MixedClusterFixture):
+    @pytest.mark.parametrize("external", [False, True], ids=["local", "external"])
+    def test_latest_then_rewind_past_consumer_commit(self, external):
+        with self.running_query(external, with_consumer=True):
+            self.execute(f"ALTER STREAMING QUERY `{self.query_name}` SET (RUN = FALSE);")
+            self.wait_for_consumer(offset=len(self.history), active=False)
+            self.write(message="skip-on-latest")
+            self.execute(f"ALTER STREAMING QUERY `{self.query_name}` SET (RUN = TRUE, READ_FROM = LATEST);")
+            self.wait_for_consumer(offset=len(self.history) - 1, active=True)
+            self.write_and_expect(message="live")
+
+            self.execute(f"ALTER STREAMING QUERY `{self.query_name}` SET (READ_FROM = EARLIEST);")
+            self.expect(self.history)
+
+
+class TestReadFromRestart(ReadFromTestBase, RestartToAnotherVersionFixture):
+    @pytest.mark.parametrize("external", [False, True], ids=["local", "external"])
+    def test_restore_then_override_checkpoint(self, external):
+        with self.running_query(external, with_consumer=True):
+            self.change_cluster_version()
+            self.write_and_expect(message="after-version-change")
+
+            self.execute(f"""
+                ALTER STREAMING QUERY `{self.query_name}`
+                SET (READ_FROM = CurrentUtcTimestamp() - Interval("PT1H"));
+            """)
+            self.expect(self.history)
+            self.execute(f"ALTER STREAMING QUERY `{self.query_name}` SET (RUN = FALSE);")
+            self.wait_for_consumer(offset=len(self.history), active=False)
+            self.write(message="while-stopped")
+            self.execute(f"ALTER STREAMING QUERY `{self.query_name}` SET (RUN = TRUE);")
+            self.expect([self.history[-1]])
+
+
+class TestReadFromRolling(ReadFromTestBase, RollingUpgradeAndDowngradeFixture):
+    @pytest.mark.parametrize(
+        "external, with_consumer",
+        [(False, False), (False, True), (True, True)],
+        ids=["local-no-consumer", "local-consumer", "external-consumer"],
+    )
+    def test_read_from_during_upgrade_and_downgrade(self, external, with_consumer):
+        # With no consumer, only the saved checkpoint can prevent a replay.
+        with self.running_query(external, with_consumer):
+            nodes = len(self.cluster.nodes) + len(self.cluster.slots)
+            for step, _ in enumerate(self.roll()):
+                self.write_and_expect(f"rolling-step-{step}")
+
+                # roll() yields once before changing any node. Exercise ALTER
+                # on the first mixed cluster in each direction.
+                if step == 1:
+                    self.execute(f"ALTER STREAMING QUERY `{self.query_name}` SET (READ_FROM = EARLIEST);")
+                    self.expect(self.history)
+                elif step == nodes + 1:
+                    self.execute(f"ALTER STREAMING QUERY `{self.query_name}` SET (READ_FROM = {self.read_from});")
+                    self.expect(self.history[1:])

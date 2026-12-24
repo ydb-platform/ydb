@@ -192,11 +192,11 @@ class TTestMkqlInvoker {
         if (CompilationRetried || !TextProgramForCompilation)
             return nullptr;
 
-        auto *compEv = new TMiniKQLCompileServiceEvents::TEvCompile(TextProgramForCompilation);
+        auto *compEv = NActors::NewEvent<TMiniKQLCompileServiceEvents::TEvCompile>(TextProgramForCompilation);
         compEv->ForceRefresh = false;
         compEv->CompileResolveCookies = std::move(CompileResolveCookies);
 
-        Runtime->Send(new IEventHandle(
+        Runtime->Send(IEventHandle::Create(
             GetMiniKQLCompileServiceID(),
             Sender,
             compEv
@@ -385,10 +385,10 @@ public:
             if (mkqlTx.HasProgram() && mkqlTx.GetProgram().HasText()) {
                 TextProgramForCompilation = mkqlTx.GetProgram().GetText();
                 const bool forceRefresh = (mkqlTx.GetMode() == NKikimrTxUserProxy::TMiniKQLTransaction::COMPILE);
-                auto* compEv = new TMiniKQLCompileServiceEvents::TEvCompile(TextProgramForCompilation);
+                auto* compEv = NActors::NewEvent<TMiniKQLCompileServiceEvents::TEvCompile>(TextProgramForCompilation);
                 compEv->ForceRefresh = forceRefresh;
 
-                Runtime->Send(new IEventHandle(
+                Runtime->Send(IEventHandle::Create(
                     GetMiniKQLCompileServiceID(),
                     Sender,
                     compEv
@@ -1020,7 +1020,7 @@ namespace Tests {
         pipeConfig.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
 
         //get NodesInfo, nodes hostname and port are interested
-        Runtime->Send(new IEventHandle(GetNameserviceActorId(), sender, new TEvInterconnect::TEvListNodes));
+        Runtime->Send(IEventHandle::Create(GetNameserviceActorId(), sender, NActors::NewEvent<TEvInterconnect::TEvListNodes>()));
         TAutoPtr<IEventHandle> handleNodesInfo;
         auto nodesInfo = Runtime->GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(handleNodesInfo);
 
@@ -2979,10 +2979,10 @@ namespace Tests {
         auto& entry = request->ResultSet.emplace_back();
         entry.Path = SplitPath(path);
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
-        runtime->Send(new IEventHandle(
+        runtime->Send(IEventHandle::Create(
             MakeSchemeCacheID(),
             sender,
-            new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release())),
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request))),
             nodeIdx);
         auto ev = runtime->GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(sender);
         Y_ABORT_UNLESS(ev);

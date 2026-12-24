@@ -435,6 +435,9 @@ bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* i
     TMemoryProfileGuard g("TTablesManager/InitFromDB::Other");
     for (auto&& i : Tables) {
         PrimaryIndex->RegisterTableToLoad(i.first);
+        if (i.second.IsDropped()) {
+            MutablePrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(i.first).MarkDropped();
+        }
     }
 
     using TTruncates = Schema::TableTruncateMarkers;
@@ -523,6 +526,7 @@ void TTablesManager::DropTable(
     table->SetDropVersion(schemeShardLocalPathId, version);
     if (table->IsDropped()) {
         YDB_LOG_VERIFY(PathsToDrop[table->GetDropVersionVerified()].emplace(pathId).second);
+        MutablePrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(pathId).MarkDropped();
     }
     if (isReadOnly) {
         RebuildReadOnlyTablesSnapshots();

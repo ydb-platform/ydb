@@ -252,6 +252,9 @@ std::vector<std::shared_ptr<TPortionInfo>> TGranuleMeta::GetActivePortions() con
 }
 
 void TGranuleMeta::BuildActualizationTasks(NActualizer::TTieringProcessContext& context, const TDuration actualizationLag) const {
+    if (IsDropped()) {
+        return;
+    }
     if (context.GetActualInstant() < NextActualizations) {
         YDB_LOG_DEBUG("",
             {"event", "skip_actualization"},

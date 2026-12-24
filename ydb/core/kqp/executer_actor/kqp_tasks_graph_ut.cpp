@@ -658,8 +658,7 @@ private:
 
 } // namespace
 
-// N = 0: GetUsableThreads() reads the real actor-system user-pool size
-//        (falls back to NSystemInfo::NumberOfCpus() if pool is unset).
+// N = 0: use the simulated runtime for tests that do not need a specific pool size.
 // N > 0: actor-system user pool is pinned to N threads so that
 //        TStagePredictor::GetUsableThreads() returns exactly N.
 //        Path: GetUsableThreads()
@@ -668,9 +667,7 @@ private:
 //          → TBasicExecutorPool::DefaultFullThreadCount
 //          → ActorSystemConfig.Executor[UserExecutor].Threads
 //
-// Always uses UseRealThreads=true: with UseRealThreads=false the simulated
-// single-threaded dispatcher conflicts with the real pool threads created by
-// a custom ActorSystemConfig, causing SysViews roster init to time out.
+// A custom ActorSystemConfig needs real threads to initialize the SysViews roster.
 //
 // Usage:
 //   Y_UNIT_TEST_F(MyTest, TKqpTasksGraphBuildFixture<8>) { ... }
@@ -681,7 +678,7 @@ public:
     void SetUp(NUnitTest::TTestContext& /* unused */) override {
         TKikimrSettings settings = TKikimrSettings()
             .SetWithSampleTables(false)
-            .SetUseRealThreads(true);
+            .SetUseRealThreads(N > 0);
         settings.AppConfig.MutableFeatureFlags()->SetEnableColumnStatistics(true);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
 

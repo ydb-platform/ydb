@@ -335,6 +335,7 @@ THealthEvaluation EvaluatePiles(
     std::vector<TObservation> bsc;
     std::vector<TObservation> fallback;
     bool modeSwitch = false;
+    bool newTruncatedBsc = false;
     for (const auto& reply : replies.SelfChecks) {
         const auto* endpoint = FindEndpoint(replies, reply.Endpoint);
         // Identity comes from the latest reply's pile (IsEndpointValid). A
@@ -351,6 +352,7 @@ THealthEvaluation EvaluatePiles(
         if (mode == ESelfCheckMode::Bsc) {
             // The first BSC replies after a restart can be clean by omission (Ov 3.2.5).
             modeSwitch |= !first && previous->second.Mode == ESelfCheckMode::Fallback;
+            newTruncatedBsc |= isNew && reply.Classification.Truncated;
             bsc.push_back({&reply, isNew});
         } else {
             fallback.push_back({&reply, isNew});
@@ -381,11 +383,12 @@ THealthEvaluation EvaluatePiles(
         }
     }
 
+    // These observations invalidate older clean replies for every pile,
+    // including those that have not reached stage two yet.
+    const bool resetAll = newHostFallback || newTruncatedBsc || (bsc.empty() && newFallback);
     std::set<TString> keptPiles;
     for (const auto& [pile, pileState] : view.Piles) {
-        // A host fallback invalidates older BSC evidence even for piles
-        // that have not reached stage two yet.
-        if (newHostFallback) {
+        if (resetAll) {
             state.CleanEvidenceFrom[pile] = now;
         }
         auto participation = IsParticipating(pile, pileState, evaluation.Connectivity);
@@ -461,7 +464,7 @@ THealthEvaluation EvaluatePiles(
         bool allRedOrReplicating = !bsc.empty();
         bool anyReplicating = false;
         bool clean = !bsc.empty() && !hostFallback && participation.value_or(false);
-        bool newConflict = bsc.empty() && newFallback;
+        bool newConflict = false;
         TMonotonic newestBsc;
         for (const auto& [reply, isNew] : bsc) {
             const auto part = Part(*reply, pile);
@@ -470,7 +473,7 @@ THealthEvaluation EvaluatePiles(
             anyReplicating |= part == EPart::ReplicatingPart;
             const bool cleanPart = !part && !reply->Classification.Truncated;
             clean &= cleanPart;
-            newConflict |= isNew && !cleanPart;
+            newConflict |= isNew && part.has_value();
             newestBsc = std::max(newestBsc, reply->SentAt);
         }
         const bool hasEvidence = !bsc.empty() || !fallback.empty();

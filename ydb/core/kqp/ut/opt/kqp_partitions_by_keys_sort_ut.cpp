@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/library/yql/dq/expr_nodes/dq_expr_nodes.h>
 
@@ -14,8 +15,8 @@ using namespace NYdb::NTable;
 
 namespace {
 
-void CheckWindowFunctionAst(const TString& selectBody, bool useSortForPartitionsByKeys) {
-    NKikimrConfig::TAppConfig appConfig;
+void CheckWindowFunctionAst(const TString& selectBody, bool useSortForPartitionsByKeys, TMaybe<bool> newRbo = Nothing()) {
+    auto appConfig = newRbo ? RowTablePlanConfig(*newRbo) : NKikimrConfig::TAppConfig();
     appConfig.MutableTableServiceConfig()->SetEnableWindowFunctionsV2(useSortForPartitionsByKeys);
     TKikimrRunner kikimr(appConfig);
     auto db = kikimr.GetTableClient();
@@ -34,7 +35,8 @@ void CheckWindowFunctionAst(const TString& selectBody, bool useSortForPartitions
          << (useSortForPartitionsByKeys ? "true" : "false")
          << " ===\n" << ast << Endl;
 
-    if (useSortForPartitionsByKeys) {
+    // New RBO uses a sorted stream for supported ordered windows even with V2 disabled.
+    if (useSortForPartitionsByKeys || newRbo.GetOrElse(false)) {
         UNIT_ASSERT_C(ast.Contains("WideSort"), ast);
         UNIT_ASSERT_C(ast.Contains("Chopper"), ast);
         UNIT_ASSERT_C(ast.Contains("HashShuffle"), ast);
@@ -46,8 +48,8 @@ void CheckWindowFunctionAst(const TString& selectBody, bool useSortForPartitions
     }
 }
 
-void CheckFullFrameSumPlan(const TString& selectBody, bool windowFunctionsV2, bool fromJoin = false) {
-    NKikimrConfig::TAppConfig appConfig;
+void CheckFullFrameSumPlan(const TString& selectBody, bool windowFunctionsV2, bool newRbo, bool fromJoin = false) {
+    auto appConfig = RowTablePlanConfig(newRbo);
     auto* tableServiceConfig = appConfig.MutableTableServiceConfig();
     tableServiceConfig->SetEnableWindowFunctionsV2(windowFunctionsV2);
     if (fromJoin) {
@@ -77,9 +79,16 @@ void CheckFullFrameSumPlan(const TString& selectBody, bool windowFunctionsV2, bo
 
     if (windowFunctionsV2) {
         UNIT_ASSERT_C(!ast.Contains("WinFramesCollector"), ast);
-        UNIT_ASSERT_C(ast.Contains("WideSort"), ast);
         UNIT_ASSERT_C(!ast.Contains("SqueezeToList"), ast);
-        UNIT_ASSERT_C(ast.Contains("WideCondense1") || ast.Contains("Condense1"), ast);
+        if (newRbo) {
+            // Share the input between the original rows and the per-partition SUM.
+            UNIT_ASSERT_C(ast.Contains("Switch"), ast);
+            UNIT_ASSERT_C(ast.Contains("DqPhyHashCombine"), ast);
+            UNIT_ASSERT_C(ast.Contains("AggrAdd"), ast);
+        } else {
+            UNIT_ASSERT_C(ast.Contains("WideSort"), ast);
+            UNIT_ASSERT_C(ast.Contains("WideCondense1") || ast.Contains("Condense1"), ast);
+        }
         UNIT_ASSERT_C(ast.Contains("MapJoin") || ast.Contains("EquiJoin")
             || ast.Contains("GraceJoin") || ast.Contains("BlockHashJoin")
             || ast.Contains("ScalarHashJoin"), ast);
@@ -91,6 +100,11 @@ void CheckFullFrameSumPlan(const TString& selectBody, bool windowFunctionsV2, bo
             }
             UNIT_ASSERT_VALUES_EQUAL_C(streamLookups, 1, ast);
         }
+    } else if (newRbo) {
+        UNIT_ASSERT_C(ast.Contains("WideSort"), ast);
+        UNIT_ASSERT_C(ast.Contains("WideChopper"), ast);
+        UNIT_ASSERT_C(ast.Contains("Fold1"), ast);
+        UNIT_ASSERT_C(!ast.Contains("DqPhyHashCombine"), ast);
     } else {
         UNIT_ASSERT_C(ast.Contains("WinFramesCollector"), ast);
     }
@@ -150,10 +164,38 @@ bool HasMember(const NYql::TExprNode::TPtr& program, TStringBuf name) {
     }));
 }
 
+void CheckWindowAggregateInput(const TString& ast, bool newRbo, bool narrow, bool ordered = false) {
+    UNIT_ASSERT_C(ast.Contains("unused_fat_col"), ast);
+    NYql::TExprContext ctx;
+    const auto program = FindStageProgram(ast, ctx, "AggrAdd");
+    if (!newRbo) {
+        UNIT_ASSERT_C(HasMember(program, "Data"), ast);
+        if (ordered) {
+            UNIT_ASSERT_C(HasMember(program, "Key"), ast);
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(HasMember(program, "unused_fat_col"), !narrow, ast);
+        return;
+    }
+
+    // The stage also emits the original rows. Only the projection feeding SUM must be narrow.
+    const auto combine = NYql::FindNode(program, [](const NYql::TExprNode::TPtr& node) {
+        return node->IsCallable("DqPhyHashCombine");
+    });
+    UNIT_ASSERT_C(combine, ast);
+    const auto expand = NYql::FindNode(combine->HeadPtr(), [](const NYql::TExprNode::TPtr& node) {
+        return node->IsCallable("ExpandMap");
+    });
+    UNIT_ASSERT_C(expand, ast);
+    const auto& projection = expand->Tail();
+    UNIT_ASSERT_VALUES_EQUAL_C(projection.ChildrenSize(), 3, ast);
+    UNIT_ASSERT_C(projection.Child(1)->IsCallable("Member") && projection.Child(1)->Tail().Content().StartsWith("/Root/EightShard.Text"), ast);
+    UNIT_ASSERT_C(projection.Child(2)->IsCallable("Member") && projection.Child(2)->Tail().Content().StartsWith("/Root/EightShard.Data"), ast);
+}
+
 void CheckNarrowWindowAggregateResults(const TString& query,
-    const std::function<void(const TString& ast, bool narrow)>& checkAst = {})
+    const std::function<void(const TString& ast, bool narrow)>& checkAst = {},
+    NKikimrConfig::TAppConfig appConfig = {})
 {
-    NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableTableServiceConfig()->SetEnableWindowFunctionsV2(true);
     TKikimrRunner kikimr(appConfig);
     auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
@@ -179,8 +221,8 @@ void CheckNarrowWindowAggregateResults(const TString& query,
     }
 }
 
-void CheckNarrowWindowAggregateServiceConfig(TMaybe<bool> enableNarrow, bool expectNarrow) {
-    NKikimrConfig::TAppConfig appConfig;
+void CheckNarrowWindowAggregateServiceConfig(TMaybe<bool> enableNarrow, bool newRbo) {
+    auto appConfig = RowTablePlanConfig(newRbo);
     appConfig.MutableTableServiceConfig()->SetEnableWindowFunctionsV2(true);
     if (enableNarrow) {
         appConfig.MutableTableServiceConfig()->SetEnableNarrowWindowAggregateInput(*enableNarrow);
@@ -199,16 +241,13 @@ void CheckNarrowWindowAggregateServiceConfig(TMaybe<bool> enableNarrow, bool exp
         NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).GetValueSync();
     UNIT_ASSERT_VALUES_EQUAL_C(explain.GetStatus(), EStatus::SUCCESS, explain.GetIssues().ToString());
     const TString ast = *explain.GetStats()->GetAst();
-    NYql::TExprContext ctx;
-    const auto aggregate = FindStageProgram(ast, ctx, "AggrAdd");
-    UNIT_ASSERT_C(HasMember(aggregate, "Data"), ast);
-    UNIT_ASSERT_VALUES_EQUAL_C(HasMember(aggregate, "unused_fat_col"), !expectNarrow, ast);
+    CheckWindowAggregateInput(ast, newRbo, enableNarrow.GetOrElse(false));
 
     auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
     UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 }
 
-void CheckStandardWindowFunctionAst(const TString& projection, bool useSortForPartitionsByKeys) {
+void CheckStandardWindowFunctionAst(const TString& projection, bool useSortForPartitionsByKeys, TMaybe<bool> newRbo = Nothing()) {
     CheckWindowFunctionAst(
         TStringBuilder()
             << "SELECT Key, Text, Data,\n"
@@ -218,44 +257,44 @@ void CheckStandardWindowFunctionAst(const TString& projection, bool useSortForPa
             << "    PARTITION BY Text\n"
             << "    ORDER BY Key\n"
             << ");\n",
-        useSortForPartitionsByKeys);
+        useSortForPartitionsByKeys, newRbo);
 }
 
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpPartitionsByKeysSort) {
 
-    Y_UNIT_TEST_TWIN(WindowFunctionAst, UseSortForPartitionsByKeys) {
+    Y_UNIT_TEST_QUAD(WindowFunctionAst, UseSortForPartitionsByKeys, NewRbo) {
         CheckWindowFunctionAst(
             "SELECT Key, Text,\n"
             "    row_number() OVER (PARTITION BY Text ORDER BY Key) AS rn\n"
             "FROM `/Root/EightShard`\n"
             "WHERE Text = 'Value2';\n",
-            UseSortForPartitionsByKeys);
+            UseSortForPartitionsByKeys, NewRbo);
     }
 
-    Y_UNIT_TEST_TWIN(WindowFunctionMultiSortKeyAst, UseSortForPartitionsByKeys) {
+    Y_UNIT_TEST_QUAD(WindowFunctionMultiSortKeyAst, UseSortForPartitionsByKeys, NewRbo) {
         CheckWindowFunctionAst(
             "SELECT Key, Text, Data,\n"
             "    row_number() OVER (PARTITION BY Text ORDER BY Data, Key) AS rn\n"
             "FROM `/Root/EightShard`;\n",
-            UseSortForPartitionsByKeys);
+            UseSortForPartitionsByKeys, NewRbo);
     }
 
-    Y_UNIT_TEST_TWIN(WindowFunctionExpressionSortKeyAst, UseSortForPartitionsByKeys) {
+    Y_UNIT_TEST_QUAD(WindowFunctionExpressionSortKeyAst, UseSortForPartitionsByKeys, NewRbo) {
         CheckWindowFunctionAst(
             "SELECT Key, Text, Data,\n"
             "    row_number() OVER (PARTITION BY Text ORDER BY Key + 1) AS rn\n"
             "FROM `/Root/EightShard`;\n",
-            UseSortForPartitionsByKeys);
+            UseSortForPartitionsByKeys, NewRbo);
     }
 
-    Y_UNIT_TEST_TWIN(WindowFunctionMixedDirectionsAst, UseSortForPartitionsByKeys) {
+    Y_UNIT_TEST_QUAD(WindowFunctionMixedDirectionsAst, UseSortForPartitionsByKeys, NewRbo) {
         CheckWindowFunctionAst(
             "SELECT Key, Text, Data,\n"
             "    row_number() OVER (PARTITION BY Text ORDER BY Data DESC, Key) AS rn\n"
             "FROM `/Root/EightShard`;\n",
-            UseSortForPartitionsByKeys);
+            UseSortForPartitionsByKeys, NewRbo);
     }
 
     Y_UNIT_TEST_TWIN(WindowFunctionRepeatedKeyAst, UseSortForPartitionsByKeys) {
@@ -278,7 +317,7 @@ Y_UNIT_TEST_SUITE(KqpPartitionsByKeysSort) {
             UseSortForPartitionsByKeys);
     }
 
-    Y_UNIT_TEST_TWIN(WindowFunctionAggregateSumAst, UseSortForPartitionsByKeys) {
+    Y_UNIT_TEST_QUAD(WindowFunctionAggregateSumAst, UseSortForPartitionsByKeys, NewRbo) {
         CheckWindowFunctionAst(
             "SELECT Key, Text, Data,\n"
             "    SUM(Data) OVER w AS running_total\n"
@@ -288,7 +327,7 @@ Y_UNIT_TEST_SUITE(KqpPartitionsByKeysSort) {
             "    ORDER BY Key\n"
             "    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\n"
             ");\n",
-            UseSortForPartitionsByKeys);
+            UseSortForPartitionsByKeys, NewRbo);
     }
 
     Y_UNIT_TEST_TWIN(WindowFunctionLeadAst, UseSortForPartitionsByKeys) {
@@ -307,12 +346,12 @@ Y_UNIT_TEST_SUITE(KqpPartitionsByKeysSort) {
         CheckStandardWindowFunctionAst("NTH_VALUE(Data, 2) OVER w AS second_data", UseSortForPartitionsByKeys);
     }
 
-    Y_UNIT_TEST_TWIN(WindowFunctionRankAst, UseSortForPartitionsByKeys) {
-        CheckStandardWindowFunctionAst("RANK() OVER w AS r", UseSortForPartitionsByKeys);
+    Y_UNIT_TEST_QUAD(WindowFunctionRankAst, UseSortForPartitionsByKeys, NewRbo) {
+        CheckStandardWindowFunctionAst("RANK() OVER w AS r", UseSortForPartitionsByKeys, NewRbo);
     }
 
-    Y_UNIT_TEST_TWIN(WindowFunctionDenseRankAst, UseSortForPartitionsByKeys) {
-        CheckStandardWindowFunctionAst("DENSE_RANK() OVER w AS dr", UseSortForPartitionsByKeys);
+    Y_UNIT_TEST_QUAD(WindowFunctionDenseRankAst, UseSortForPartitionsByKeys, NewRbo) {
+        CheckStandardWindowFunctionAst("DENSE_RANK() OVER w AS dr", UseSortForPartitionsByKeys, NewRbo);
     }
 
     Y_UNIT_TEST_TWIN(WindowFunctionPercentRankAst, UseSortForPartitionsByKeys) {
@@ -327,15 +366,15 @@ Y_UNIT_TEST_SUITE(KqpPartitionsByKeysSort) {
         CheckStandardWindowFunctionAst("CUME_DIST() OVER w AS dist", UseSortForPartitionsByKeys);
     }
 
-    Y_UNIT_TEST_TWIN(WindowFunctionFullFrameAggregateAst, WindowFunctionsV2) {
+    Y_UNIT_TEST_QUAD(WindowFunctionFullFrameAggregateAst, WindowFunctionsV2, NewRbo) {
         CheckFullFrameSumPlan(
             "SELECT Key, Text, Data,\n"
             "    SUM(Data) OVER (PARTITION BY Text) AS tot\n"
             "FROM `/Root/EightShard`;\n",
-            WindowFunctionsV2);
+            WindowFunctionsV2, NewRbo);
     }
 
-    Y_UNIT_TEST(NarrowWindowAggregateInputDropsUnusedColumn) {
+    Y_UNIT_TEST_TWIN(NarrowWindowAggregateInputDropsUnusedColumn, NewRbo) {
         for (bool ordered : {false, true}) {
             const TStringBuf order = ordered ? "ORDER BY Key ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" : "";
             CheckNarrowWindowAggregateResults(TStringBuilder() << R"(
@@ -345,15 +384,8 @@ Y_UNIT_TEST_SUITE(KqpPartitionsByKeysSort) {
                 SELECT Key, Text, Data, unused_fat_col, SUM(Data) OVER w AS total
                 FROM $input WINDOW w AS (PARTITION BY Text
             )" << order << ");", [&](const TString& ast, bool narrow) {
-                UNIT_ASSERT_C(ast.Contains("unused_fat_col"), ast);
-                NYql::TExprContext ctx;
-                const auto aggregate = FindStageProgram(ast, ctx, "AggrAdd");
-                UNIT_ASSERT_C(HasMember(aggregate, "Data"), ast);
-                if (ordered) {
-                    UNIT_ASSERT_C(HasMember(aggregate, "Key"), ast);
-                }
-                UNIT_ASSERT_VALUES_EQUAL_C(HasMember(aggregate, "unused_fat_col"), !narrow, ast);
-            });
+                CheckWindowAggregateInput(ast, NewRbo, narrow, ordered);
+            }, RowTablePlanConfig(NewRbo));
         }
     }
 
@@ -388,12 +420,12 @@ Y_UNIT_TEST_SUITE(KqpPartitionsByKeysSort) {
         )");
     }
 
-    Y_UNIT_TEST(NarrowWindowAggregateInputDisabledByDefault) {
-        CheckNarrowWindowAggregateServiceConfig(Nothing(), false);
+    Y_UNIT_TEST_TWIN(NarrowWindowAggregateInputDisabledByDefault, NewRbo) {
+        CheckNarrowWindowAggregateServiceConfig(Nothing(), NewRbo);
     }
 
-    Y_UNIT_TEST(NarrowWindowAggregateInputEnabledByServiceConfig) {
-        CheckNarrowWindowAggregateServiceConfig(true, true);
+    Y_UNIT_TEST_TWIN(NarrowWindowAggregateInputEnabledByServiceConfig, NewRbo) {
+        CheckNarrowWindowAggregateServiceConfig(true, NewRbo);
     }
 
     // Random(TableRow()) adds DependsOn(row) to the window aggregate lambdas; narrowing must keep the query valid.
@@ -408,13 +440,12 @@ Y_UNIT_TEST_SUITE(KqpPartitionsByKeysSort) {
         )");
     }
 
-    Y_UNIT_TEST(WindowFunctionFullFrameFromJoinAst) {
+    Y_UNIT_TEST_TWIN(WindowFunctionFullFrameFromJoinAst, NewRbo) {
         CheckFullFrameSumPlan(
             "SELECT a.Key, a.Text, a.Data, SUM(a.Data) OVER (PARTITION BY a.Text) AS tot\n"
             "FROM `/Root/EightShard` AS a\n"
             "INNER JOIN `/Root/EightShard` AS b ON a.Key = b.Key;\n",
-            true,
-            true);
+            /*windowFunctionsV2=*/true, NewRbo, /*fromJoin=*/true);
     }
 }
 

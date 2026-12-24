@@ -1,5 +1,8 @@
 #pragma once
 
+#include <ydb/core/protos/config.pb.h>
+#include <ydb/core/protos/table_service_config.pb.h>
+
 namespace NKikimr::NKqp {
 
 inline void DisableRowTableDmlFallbacks(auto& tableService) {
@@ -9,6 +12,15 @@ inline void DisableRowTableDmlFallbacks(auto& tableService) {
     if constexpr (requires { tableService.SetEnableFallbackOnRowTables(false); }) {
         tableService.SetEnableFallbackOnRowTables(false);
     }
+}
+
+// Exercise row-table SELECTs with the requested optimizer regardless of the rollout defaults.
+inline NKikimrConfig::TAppConfig RowTablePlanConfig(bool newRbo, NKikimrConfig::TAppConfig appConfig = {}) {
+    auto& config = *appConfig.MutableTableServiceConfig();
+    config.SetEnableNewRBO(newRbo);
+    config.SetNewRBORolloutRatio(1.0);
+    config.SetEnableFallbackOnRowTables(false);
+    return appConfig;
 }
 
 } // namespace NKikimr::NKqp

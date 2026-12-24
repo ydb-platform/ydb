@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <util/generic/size_literals.h>
@@ -586,8 +587,8 @@ Y_UNIT_TEST_SUITE(KqpMergeCn) {
             [["2021-02-02"];["2021-07-31T02:02:02Z"]]])", StreamResultToYson(result));
     }
 
-    Y_UNIT_TEST(SortBy_PK_Uint64_Desc) {
-        TKikimrSettings ksettings;
+    Y_UNIT_TEST_TWIN(SortBy_PK_Uint64_Desc, NewRbo) {
+        TKikimrSettings ksettings(RowTablePlanConfig(NewRbo));
         ksettings.AppConfig.MutableTableServiceConfig()->SetEnableKqpScanQuerySourceRead(false);
 
         TKikimrRunner kikimr{ksettings};
@@ -605,7 +606,19 @@ Y_UNIT_TEST_SUITE(KqpMergeCn) {
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
         auto res = CollectStreamResult(result);
-        CheckPlanForMergeCn(res.PlanJson, false, "Sort");
+        if (NewRbo) {
+            // The row source can read the primary key backwards and merge the ordered streams.
+            UNIT_ASSERT(res.PlanJson);
+            NJson::TJsonValue plan;
+            NJson::ReadJsonTree(*res.PlanJson, &plan, true);
+            auto merge = FindPlanNodeByKv(plan, "Node Type", "Merge");
+            UNIT_ASSERT_C(merge.IsDefined(), *res.PlanJson);
+            auto read = FindPlanNodeByKv(merge, "Name", "TableFullScan");
+            UNIT_ASSERT_VALUES_EQUAL(read["SortDirection"].GetStringSafe(), "desc");
+            UNIT_ASSERT(!FindPlanNodeByKv(merge, "Name", "Sort").IsDefined());
+        } else {
+            CheckPlanForMergeCn(res.PlanJson, false, "Sort");
+        }
 
         result = db.StreamExecuteScanQuery(query).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());

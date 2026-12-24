@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
 
@@ -32,8 +33,8 @@ using NYql::TExprNode;
 
 Y_UNIT_TEST_SUITE(KqpLocksTricky) {
 
-    Y_UNIT_TEST(TestNoLocksIssue) {
-        TKikimrSettings settings;
+    Y_UNIT_TEST_TWIN(TestNoLocksIssue, NewRbo) {
+        TKikimrSettings settings(RowTablePlanConfig(NewRbo));
         settings.SetUseRealThreads(false);
 
         TKikimrRunner kikimr(settings);
@@ -86,11 +87,8 @@ Y_UNIT_TEST_SUITE(KqpLocksTricky) {
             });
 
 
-            // basically the query runs using two executors and two stages.
-            // the first stage runs the specified select over the table and index,
-            // and the second stage runs the operation with locks.
-            // since we want to emulate the spurious transaction locks invalidated issue,
-            // we are pausing the first stage by the capturing the EvKqpExecuter::TEvTxResponse event.
+            // Hold the snapshot read response until the concurrent write commits.
+            // Legacy RBO then assembles the result in a separate phase.
             runtime.DispatchEvents(opts);
             Y_VERIFY_S(executerResponses.size() > 0, "empty executer responses???");
 
@@ -124,8 +122,21 @@ Y_UNIT_TEST_SUITE(KqpLocksTricky) {
             auto result = runtime.WaitFuture(future);
             // select must be successful. no transaction locks invalidated issues.
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            auto& stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
-            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 2);
+            CompareYson("[[0u];[0u]]", FormatResultSetYson(result.GetResultSet(0)));
+            const auto& stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
+            UNIT_ASSERT_VALUES_EQUAL(stats.query_phases_size(), NewRbo ? 1 : 2);
+            const auto& reads = stats.query_phases(0).table_access();
+            UNIT_ASSERT_VALUES_EQUAL(reads.size(), 2);
+            THashSet<TString> tables;
+            for (const auto& access : reads) {
+                tables.insert(access.name());
+                UNIT_ASSERT_VALUES_EQUAL(access.reads().rows(), 0);
+            }
+            UNIT_ASSERT(tables.contains("/Root/SecondaryKeys"));
+            UNIT_ASSERT(tables.contains("/Root/SecondaryKeys/Index/indexImplTable"));
+            if (!NewRbo) {
+                UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(1).table_access_size(), 0);
+            }
         }
     }
 

@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/rbo/effects/kqp_effects_helpers.h>
 #include <ydb/core/kqp/runtime/kqp_read_iterator_common.h>
@@ -202,19 +203,21 @@ void PrepareTables(TSession session) {
     )", TTxControl::BeginTx().CommitTx()).GetValueSync().IsSuccess());
 }
 
-void ValidateStats(const auto& result, size_t rightTableReads,  size_t leftTableReads = 7) {
+void ValidateStats(const auto& result, TMaybe<size_t> rightTableReads, size_t leftTableReads = 7) {
 
     auto& stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
     UNIT_ASSERT_VALUES_EQUAL(stats.query_phases().size(), 1);
 
-    UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), 2);
+    // An eliminated join has no right-side access, even to an empty table.
+    UNIT_ASSERT_VALUES_EQUAL(stats.query_phases(0).table_access().size(), rightTableReads ? 2 : 1);
 
     for (const auto& tableStat : stats.query_phases(0).table_access()) {
         if (tableStat.name() == "/Root/Left") {
             UNIT_ASSERT_VALUES_EQUAL(tableStat.reads().rows(), leftTableReads);
         } else {
             UNIT_ASSERT_VALUES_EQUAL(tableStat.name(), "/Root/Right");
-            UNIT_ASSERT_VALUES_EQUAL(tableStat.reads().rows(), rightTableReads);
+            UNIT_ASSERT(rightTableReads);
+            UNIT_ASSERT_VALUES_EQUAL(tableStat.reads().rows(), *rightTableReads);
         }
     }
 }
@@ -223,17 +226,15 @@ class TTester {
 public:
     TString Query;
     TString Answer;
-    size_t RightTableReads = 0;
+    TMaybe<size_t> RightTableReads = 0;
     size_t LeftTableReads = 7;
     bool DoValidateStats = true;
     bool OnlineReadOnly = false;
     NYdb::TParamsBuilder ParamsBuilder;
     bool NeedParams = false;
 
-    TTester& Run() {
-        auto settings = TKikimrSettings();
-
-        TKikimrRunner kikimr(settings);
+    TTester& Run(const NKikimrConfig::TAppConfig& appConfig = {}) {
+        TKikimrRunner kikimr(appConfig);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -568,16 +569,16 @@ Y_UNIT_TEST(LeftJoinOnlyRightColumn) {
         ])", 4);
 }
 
-Y_UNIT_TEST(LeftJoinOnlyLeftColumn) {
-    Test(
-        R"(
+Y_UNIT_TEST_TWIN(LeftJoinOnlyLeftColumn, NewRbo) {
+    TTester tester{
+        .Query = R"(
             SELECT l.Fk
             FROM `/Root/Left` AS l
             LEFT JOIN `/Root/Right` AS r
                ON l.Fk = r.Key
             ORDER BY l.Fk;
         )",
-        R"([
+        .Answer = R"([
             [#];
             [#];
             [[101]];
@@ -585,7 +586,10 @@ Y_UNIT_TEST(LeftJoinOnlyLeftColumn) {
             [[103]];
             [[104]];
             [[105]]
-        ])", 4);
+        ])",
+        .RightTableReads = NewRbo ? Nothing() : TMaybe<size_t>(4),
+    };
+    tester.Run(RowTablePlanConfig(NewRbo));
 }
 
 Y_UNIT_TEST(SimpleLeftOnlyJoin) {
@@ -1089,12 +1093,13 @@ Y_UNIT_TEST(JoinByComplexKeyWithNullComponents) {
 }
 
 
-Y_UNIT_TEST(LeftJoinOnRightTableOverIndex) {
+Y_UNIT_TEST_TWIN(LeftJoinOnRightTableOverIndex, NewRbo) {
     auto tester = TTester{
         .Query=R"(
             SELECT x.a, x.b, y.a, y.b, y.c
             FROM X AS x LEFT JOIN Y VIEW ix_a AS y ON x.a=y.a AND x.b=y.b
-            WHERE x.a=3;
+            WHERE x.a=3
+            ORDER BY x.b;
         )",
         .Answer=R"([
             [[3];[1];[3];[1];[4]];
@@ -1103,11 +1108,11 @@ Y_UNIT_TEST(LeftJoinOnRightTableOverIndex) {
         ])",
         .DoValidateStats=false,
     };
-    tester.Run();
+    tester.Run(RowTablePlanConfig(NewRbo));
 }
 
 
-Y_UNIT_TEST(StreamLookupJoin_RowSeqNoCollision_Repro) {
+Y_UNIT_TEST_TWIN(StreamLookupJoin_RowSeqNoCollision_Repro, NewRbo) {
     // Regression for YQL cookie packing bug that may lead to:
     // ydb/core/kqp/runtime/kqp_compute.cpp:163: Condition violated: `it != state.AllRowsAreNull.end()`
     //
@@ -1130,7 +1135,8 @@ Y_UNIT_TEST(StreamLookupJoin_RowSeqNoCollision_Repro) {
         SetReadIteratorBackoffSettings(MakeIntrusive<TIteratorReadBackoffSettings>());
     };
 
-    TKikimrSettings settings;
+    TKikimrSettings settings(RowTablePlanConfig(NewRbo));
+    settings.SetWithSampleTables(false);
     // Enable the fixed (v1) cookie format so RowSeqNo no longer overflows for taskId >= 16.
     settings.AppConfig.MutableTableServiceConfig()->SetEnableStreamLookupJoinCookieV2(true);
     TKikimrRunner kikimr(settings);
@@ -1138,7 +1144,9 @@ Y_UNIT_TEST(StreamLookupJoin_RowSeqNoCollision_Repro) {
     auto session = tableClient.CreateSession().GetValueSync().GetSession();
 
     {
-        const TString scheme = R"(
+        // A non-covering LEFT join uses a hash join in new RBO. Cover the
+        // residual key so both plans exercise multi-row stream lookup cookies.
+        const TString scheme = fmt::format(R"(
             CREATE TABLE `/Root/CollideLeft` (
                 pk Uint32 NOT NULL,
                 a  Uint32 NOT NULL,
@@ -1158,9 +1166,9 @@ Y_UNIT_TEST(StreamLookupJoin_RowSeqNoCollision_Repro) {
                 a  Uint32 NOT NULL,
                 b  Uint32 NOT NULL,
                 PRIMARY KEY (id),
-                INDEX ix_a GLOBAL ON (a)
+                INDEX ix_a GLOBAL ON (a){}
             );
-        )";
+        )", NewRbo ? " COVER (b)" : "");
         UNIT_ASSERT_C(session.ExecuteSchemeQuery(scheme).GetValueSync().IsSuccess(), "failed to create tables");
     }
 
@@ -1241,9 +1249,9 @@ Y_UNIT_TEST(StreamLookupJoin_RowSeqNoCollision_Repro) {
             SELECT pk, a, b FROM `/Root/CollideLeft` WHERE b % 4u = 3u
         );
 
-        SELECT COUNT(*) AS cnt
+        SELECT COUNT(*) AS cnt, COUNT(matched) AS matches
         FROM (
-            SELECT l.pk
+            SELECT l.pk, r.a AS matched
             FROM $left AS l
             LEFT JOIN `/Root/CollideRight` VIEW ix_a AS r
                 ON l.a = r.a AND l.b = r.b
@@ -1264,36 +1272,28 @@ Y_UNIT_TEST(StreamLookupJoin_RowSeqNoCollision_Repro) {
 
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         UNIT_ASSERT_C(result.GetStats(), "Expected stats (StatsMode::Full)");
-        const TString ast = *result.GetStats()->GetAst();
+        const TString ast = result.GetStats()->GetAst().value();
         if (attempt == 0) {
             Cerr << "AST:\n" << ast << Endl;
-            if (result.GetStats()->GetPlan()) {
-                Cerr << "Plan:\n" << *result.GetStats()->GetPlan() << Endl;
-
-                // Sanity: ensure planner actually created enough tasks to allow RowSeqNo collisions
-                // between taskIds that differ by 16.
-                NJson::TJsonValue plan;
-                UNIT_ASSERT_C(NJson::ReadJsonTree(*result.GetStats()->GetPlan(), &plan), "Failed to parse plan JSON");
-                ui64 maxTasks = 0;
-                std::function<void(const NJson::TJsonValue&)> walk = [&](const NJson::TJsonValue& n) {
-                    if (n.GetMap().contains("Stats") && n["Stats"].GetMap().contains("Tasks")) {
-                        maxTasks = std::max<ui64>(maxTasks, n["Stats"]["Tasks"].GetUIntegerSafe());
-                    }
-                    if (n.GetMap().contains("Plans")) {
-                        for (const auto& child : n["Plans"].GetArraySafe()) {
-                            walk(child);
-                        }
-                    }
-                };
-                walk(plan);
-                // UNIT_ASSERT_C(maxTasks >= 17, TStringBuilder() << "Expected >=17 tasks in some plan node, got " << maxTasks);
+            const auto planJson = result.GetStats()->GetPlan();
+            UNIT_ASSERT(planJson);
+            // Cookie collisions require task IDs that differ by 16.
+            NJson::TJsonValue plan;
+            UNIT_ASSERT(NJson::ReadJsonTree(*planJson, &plan));
+            ui64 maxTasks = 0;
+            for (const auto& tasks : FindPlanNodes(plan["Plan"], "Stats.Tasks")) {
+                maxTasks = std::max<ui64>(maxTasks, tasks.GetUIntegerSafe());
             }
+            UNIT_ASSERT_C(maxTasks >= 17, "Expected at least 17 tasks in one stage, got " << maxTasks);
         }
+        // Legacy RBO merges lookup results before KqpIndexLookupJoin, so RowSeqNo values
+        // from different tasks can collide in the same join. New RBO joins per task and
+        // merges only partial counts, so its twin checks parallel lookup correctness.
         UNIT_ASSERT_C(ast.Contains("KqpIndexLookupJoin"),
             "AST does not contain KqpIndexLookupJoin, test is not exercising the intended runtime path");
         UNIT_ASSERT_C(ast.Contains("DqCnUnionAll"),
             "AST does not contain DqCnUnionAll, test is not merging multiple upstream streams");
-        CompareYson(R"([[4096u]])", FormatResultSetYson(result.GetResultSet(0)));
+        CompareYson(R"([[4096u;2048u]])", FormatResultSetYson(result.GetResultSet(0)));
     }
 }
 

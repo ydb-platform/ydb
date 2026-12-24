@@ -375,6 +375,27 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST(RowTableFallbackDefaults) {
+        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false));
+        CreateSimpleTable(kikimr);
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+
+        auto write = session.ExecuteQuery("INSERT INTO `/Root/t1` (a, b) VALUES (1, 10);",
+            NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(write.GetIssues().ToString(), "Fallback due to DML fallback flag");
+
+        const auto before = GetNewRBOCompileCounters(kikimr);
+        auto read = session.ExecuteQuery("SELECT a FROM `/Root/t1` WHERE b = 10;",
+            NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        UNIT_ASSERT_C(!HasFallbackIssue(read.GetIssues()), read.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(read.GetResultSet(0)), "[[1]]");
+        const auto after = GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + 1);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+    }
+
     Y_UNIT_TEST_TWIN(RowTableFallback, FallbackOnRowTables) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

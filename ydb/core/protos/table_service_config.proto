@@ -659,7 +659,7 @@ message TTableServiceConfig {
 
     // Reject row-table reads in the new RBO to trigger fallback to the YQL optimizer.
     // Implicitly enables EnableFallbackToYqlOptimizer.
-    optional bool EnableFallbackOnRowTables = 157 [default = true, (InvalidateCompileCache) = true];
+    optional bool EnableFallbackOnRowTables = 157 [default = false, (InvalidateCompileCache) = true];
 
     optional bool EnableNarrowWindowAggregateInput = 158 [default = false, (InvalidateCompileCache) = true];
 

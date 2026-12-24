@@ -35,6 +35,14 @@ bool ValidateExportPrefixes(const TVector<TExportObjectPrefix>& items, const TEx
     }
 
     const auto conflict = [&](const TString& path) -> const TString* {
+        // An empty reserved path denotes a leaf owning the whole bucket.
+        // Directories reserve only their files, even at the bucket root.
+        if (path.empty()) {
+            return occupied.empty() ? nullptr : &occupied.begin()->second;
+        }
+        if (const auto* owner = occupied.FindPtr(TString())) {
+            return owner;
+        }
         for (TStringBuf parent = path; parent; parent.RNextTok('/')) {
             if (const auto* owner = occupied.FindPtr(TString(parent))) {
                 return owner;
@@ -47,14 +55,14 @@ bool ValidateExportPrefixes(const TVector<TExportObjectPrefix>& items, const TEx
     for (const auto& item : items) {
         // The S3 client drops empty URI segments when serializing the object key.
         const TString prefix = layout.IsS3 ? NormalizeItemPath(item.Prefix) : item.Prefix;
-        if (prefix.empty()) {
+        if (prefix.empty() && (!layout.IsS3 || layout.WriteSchemaMapping)) {
             error = TStringBuilder() << "Destination for " << item.SourcePath << " resolves to the backup root";
             return false;
         }
         const auto reserve = [&](const TString& path) {
             if (const auto* owner = conflict(path)) {
                 error = TStringBuilder() << "Export destination for " << item.SourcePath
-                    << " conflicts with " << *owner << " at " << path;
+                    << " conflicts with " << *owner << " at " << (path.empty() ? "/" : path);
                 return false;
             }
             occupied.emplace(path, item.SourcePath);
@@ -62,7 +70,7 @@ bool ValidateExportPrefixes(const TVector<TExportObjectPrefix>& items, const TEx
         };
         if (item.Directory) {
             for (const auto& file : GetExportMetadataFiles(layout.Permissions)) {
-                const TString path = TStringBuilder() << prefix << '/' << file.Name;
+                const TString path = prefix.empty() ? TString(file.Name) : prefix + '/' + file.Name;
                 if (!reserve(ExportFileName(path, layout.Encrypted)) || (layout.Checksums && !reserve(ChecksumKey(path)))) {
                     return false;
                 }

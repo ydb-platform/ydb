@@ -1,6 +1,7 @@
 #include "topic_workload_stats_collector.h"
 
 #include "topic_workload_defines.h"
+#include <ydb/public/lib/ydb_cli/commands/workload_stats_loop.h>
 
 #include "util/stream/format.h"
 
@@ -89,6 +90,7 @@ void TTopicWorkloadStatsCollector::PrintHeader(bool total) const {
 }
 
 void TTopicWorkloadStatsCollector::Init() {
+    ValidateWorkloadWindow(WindowSec);
     WarmupTime = Now() + TDuration::Seconds(WarmupSec);
 }
 
@@ -97,21 +99,13 @@ void TTopicWorkloadStatsCollector::PrintWindowStatsLoop() {
 
     PrintHeader();
 
-    auto startTime = Now();
-    auto stopTime = startTime + TDuration::Seconds(TotalSec + 1);
-
-    int windowIt = 1;
-    auto windowDuration = TDuration::Seconds(WindowSec);
-    while (Now() < stopTime && !*ErrorFlag) {
-        auto windowTime = [startTime, windowDuration](int index) {
-            return startTime + index * windowDuration;
-        };
-        if (Now() > windowTime(windowIt) && !*ErrorFlag) {
+    const auto startTime = Now();
+    const auto stopTime = startTime + TDuration::Seconds(TotalSec + 1);
+    RunWorkloadStatsLoop(startTime, stopTime, TDuration::Seconds(WindowSec),
+        [this](ui32 window) {
             CollectThreadEvents();
-            PrintWindowStats(windowIt++);
-        }
-        Sleep(std::max(TDuration::Zero(), Now() - windowTime(windowIt)));
-    }
+            PrintWindowStats(window);
+        }, WaitForStatsDeadline, ErrorFlag.get());
 
     CollectThreadEvents();
 }

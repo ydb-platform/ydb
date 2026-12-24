@@ -13,6 +13,9 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <chrono>
+#include <future>
+
 TVector<NYdb::NTopic::ECodec> NYdb::NConsoleClient::InitAllowedCodecs() {
     return {
         NYdb::NTopic::ECodec::RAW,
@@ -175,6 +178,29 @@ namespace NYdb::NConsoleClient {
             scenario.InitStatsCollector(/*writerCount=*/1, /*readerCount=*/1);
 
             UNIT_ASSERT(scenario.StatsCollector);
+        }
+
+        Y_UNIT_TEST(StatsIncludeRequestsCompletedAfterDeadline) {
+            TSqsWorkloadScenario scenario;
+            scenario.Quiet = true;
+            scenario.WindowSec = TDuration::Minutes(1);
+            scenario.TotalSec = TDuration::Seconds(1);
+            scenario.InitStatsCollector(1, 0);
+            auto& collector = *scenario.StatsCollector;
+            collector.AddPushAsyncRequestTaskToQueueEvent({});
+
+            TManualEvent finished;
+            auto stats = std::async(std::launch::async, [&] {
+                const auto stop = Now();
+                collector.PrintWindowStatsLoop(stop - scenario.TotalSec, stop, finished);
+            });
+            const auto status = stats.wait_for(std::chrono::milliseconds(20));
+            collector.AddSentMessagesEvent({900, 3});
+            finished.Signal();
+            stats.get();
+
+            UNIT_ASSERT(status == std::future_status::timeout);
+            UNIT_ASSERT_VALUES_EQUAL(collector.GetTotalWriteMessages(), 3);
         }
 
         Y_UNIT_TEST(InitStatsCollectorUsesDefaultPrintTimestampAndPercentile) {
@@ -341,7 +367,10 @@ namespace NYdb::NConsoleClient {
             const auto empty = scenario.SqsClient->ReceiveMessage(receive);
             UNIT_ASSERT(empty.IsSuccess() && empty.GetResult().GetMessages().empty());
             // Drain the collected events synchronously. An empty poll must not count as a delivery.
-            scenario.StatsCollector->PrintWindowStatsLoop(std::make_shared<std::atomic_bool>(true));
+            TManualEvent finished;
+            finished.Signal();
+            const auto start = Now();
+            scenario.StatsCollector->PrintWindowStatsLoop(start, start + scenario.TotalSec, finished);
             UNIT_ASSERT_VALUES_EQUAL(scenario.StatsCollector->GetTotalReadMessages(), 1);
 
             http.Reply = R"({"Messages":[{"MessageId":"m0","ReceiptHandle":"receipt-0","Body":"1_old",

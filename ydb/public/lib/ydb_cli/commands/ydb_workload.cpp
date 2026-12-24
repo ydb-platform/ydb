@@ -1,4 +1,5 @@
 #include "ydb_workload.h"
+#include "workload_stats_loop.h"
 
 #include <ydb/public/lib/ydb_cli/common/query_stats.h>
 #include "ydb_workload_import.h"
@@ -304,6 +305,7 @@ void TWorkloadCommand::WorkerFn(int taskId, NYdbWorkload::IWorkloadQueryGenerato
 }
 
 int TWorkloadCommand::RunWorkload(NYdbWorkload::IWorkloadQueryGenerator& workloadGen, const int type) {
+    ValidateWorkloadWindow(WindowSec);
     if (!Quiet) {
         std::cout << "Window\t" << std::setw(7) << "Txs" << "\tTxs/Sec\tRetries\tErrors\tp50(ms)\tp95(ms)\tp99(ms)\tpMax(ms)";
         if (PrintTimestamp) {
@@ -325,24 +327,18 @@ int TWorkloadCommand::RunWorkload(NYdbWorkload::IWorkloadQueryGenerator& workloa
         }
     }, 0, Threads, NPar::TLocalExecutor::MED_PRIORITY);
 
-    int windowIt = 1;
-    auto windowDuration = TDuration::Seconds(WindowSec);
-    while (Now() < StopTime) {
-        if (StartTime + windowIt * windowDuration < Now()) {
-            PrintWindowStats(windowIt++);
-        }
-        Sleep(std::max(TDuration::Zero(), Now() - StartTime - windowIt * windowDuration));
-    }
+    const auto windowIt = RunWorkloadStatsLoop(StartTime, StopTime, TDuration::Seconds(WindowSec),
+        [this](ui32 window) { PrintWindowStats(window); }, WaitForStatsDeadline);
 
     for (auto f : futures) {
         f.Wait();
     }
 
-    PrintWindowStats(windowIt++);
+    PrintWindowStats(windowIt);
 
     auto stats = GetWorkloadStats(TotalHist);
     std::cout << std::endl << "Total\t" << std::setw(7) << "Txs" << "\tTxs/Sec\tRetries\tErrors\tp50(ms)\tp95(ms)\tp99(ms)\tpMax(ms)" << std::endl
-        << windowIt - 1 << "\t"
+        << windowIt << "\t"
         << std::setw(7) << stats.OpsCount << "\t" << stats.OpsCount / (TotalSec * 1.0) << "\t" << TotalRetries.load() << "\t"
         << TotalErrors.load() << "\t" << stats.Percentile50 << "\t" << stats.Percentile95 << "\t"
         << stats.Percentile99 << "\t" << stats.Percentile100 << std::endl;

@@ -2,6 +2,7 @@
 
 #include "sqs_workload_stats.h"
 
+#include <util/system/event.h>
 #include <util/thread/lfqueue.h>
 #include <ydb/public/lib/ydb_cli/common/command.h>
 
@@ -15,7 +16,7 @@ namespace NYdb::NConsoleClient {
                                    ui32 warmupSec, double percentile,
                                    std::shared_ptr<std::atomic_bool> errorFlag);
 
-        void PrintWindowStatsLoop(std::shared_ptr<std::atomic_bool> finishedFlag);
+        void PrintWindowStatsLoop(TInstant startTime, TInstant stopTime, TManualEvent& finished);
 
         void PrintHeader(bool total = false) const;
         void PrintTotalStats() const;

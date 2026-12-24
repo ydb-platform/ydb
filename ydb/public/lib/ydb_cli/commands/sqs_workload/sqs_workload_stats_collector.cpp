@@ -1,5 +1,7 @@
 #include "sqs_workload_stats_collector.h"
 
+#include <ydb/public/lib/ydb_cli/commands/workload_stats_loop.h>
+
 #include <fmt/format.h>
 
 using namespace NYdb::NConsoleClient;
@@ -19,6 +21,7 @@ TSqsWorkloadStatsCollector::TSqsWorkloadStatsCollector(
     ErrorFlag(errorFlag),
     WindowStats(MakeHolder<TSqsWorkloadStats>())
 {
+    ValidateWorkloadWindow(windowDurationSec);
     SendRequestDoneEventQueue = MakeHolder<
         TAutoLockFreeQueue<TSqsWorkloadStats::SendRequestDoneEvent>>();
     ReceiveRequestDoneEventQueue = MakeHolder<
@@ -120,25 +123,20 @@ void TSqsWorkloadStatsCollector::PrintHeader(bool total) const {
 }
 
 void TSqsWorkloadStatsCollector::PrintWindowStatsLoop(
-    std::shared_ptr<std::atomic_bool> finishedFlag) {
+    TInstant startTime, TInstant stopTime, TManualEvent& finished) {
     PrintHeader();
-
-    auto startTime = Now();
     WarmupTime = startTime + TDuration::Seconds(WarmupSec);
+    const auto windowDuration = TDuration::Seconds(WindowSec);
+    const auto lastWindow = RunWorkloadStatsLoop(startTime, stopTime, windowDuration,
+        [this](ui32 window) { PrintWindowStats(window); },
+        [&finished](TInstant deadline) { return finished.WaitD(deadline); }, ErrorFlag.get());
 
-    int windowIt = 1;
-    auto windowDuration = TDuration::Seconds(WindowSec);
-    while (!*ErrorFlag && !finishedFlag->load()) {
-        auto windowTime = [startTime, windowDuration](int index) {
-            return startTime + index * windowDuration;
-        };
-        if (Now() > windowTime(windowIt) && !*ErrorFlag) {
-            PrintWindowStats(windowIt++);
-        }
-        Sleep(std::max(TDuration::Zero(), Now() - windowTime(windowIt)));
-    }
-
+    // Requests issued before the deadline can still enqueue events after it.
+    finished.WaitI();
     CollectEvents();
+    if (!*ErrorFlag && startTime + lastWindow * windowDuration == stopTime && Now() >= stopTime) {
+        PrintStats(lastWindow);
+    }
 }
 
 void TSqsWorkloadStatsCollector::PrintWindowStats(ui32 windowIt) {

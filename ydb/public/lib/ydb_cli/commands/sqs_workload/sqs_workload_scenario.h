@@ -8,9 +8,31 @@
 #include <aws/core/utils/threading/Executor.h>
 #include <aws/sqs/SQSClient.h>
 #include <library/cpp/logger/log.h>
+#include <util/generic/scope.h>
+#include <util/system/event.h>
 #include <ydb/public/lib/ydb_cli/common/command.h>
 
+#include <future>
+
 namespace NYdb::NConsoleClient {
+
+    template <class TParams>
+    void RunSqsWorkload(const TParams& params, void (*runLoop)(const TParams&, TInstant)) {
+        const auto startTime = Now();
+        const auto stopTime = startTime + params.TotalSec;
+        TManualEvent finished;
+        auto stats = std::async(std::launch::async, [&] {
+            params.StatsCollector->PrintWindowStatsLoop(startTime, stopTime, finished);
+        });
+
+        {
+            Y_DEFER { finished.Signal(); };
+            runLoop(params, stopTime);
+            std::unique_lock lock(*params.Mutex);
+            params.FinishedCond->wait(lock, [&] { return *params.StartedCount == 0; });
+        }
+        stats.get();
+    }
 
     struct TSqsWorkloadScenario {
         TSqsWorkloadScenario();

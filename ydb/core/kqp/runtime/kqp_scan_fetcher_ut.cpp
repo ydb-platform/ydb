@@ -134,7 +134,10 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
             UNIT_ASSERT_VALUES_EQUAL(stats.GetMetasteps(0).StepsSize(), 1);
             const auto& step = stats.GetMetasteps(0).GetSteps(0);
             UNIT_ASSERT_VALUES_EQUAL(step.GetName(), "FETCHING_COLUMNS");
-            UNIT_ASSERT_VALUES_EQUAL(step.GetFetchColumns().GetReadBytesPerColumn().at(columnId), expectedBytes);
+            UNIT_ASSERT_VALUES_EQUAL(step.GetFetchColumns().ReadBytesPerColumnSize(), 1);
+            const auto& column = step.GetFetchColumns().GetReadBytesPerColumn(0);
+            UNIT_ASSERT_VALUES_EQUAL(column.GetColumnId(), columnId);
+            UNIT_ASSERT_VALUES_EQUAL(column.GetReadBytes(), expectedBytes);
         };
         TSet<ui64> tablets;
         for (size_t i = 0; i < 2; ++i) {
@@ -156,7 +159,9 @@ Y_UNIT_TEST_SUITE(TKqpScanFetcher) {
                 metastep->SetKind(NColumnShard::FETCH_PROJECTION_COLUMNS);
                 auto* step = metastep->AddSteps();
                 step->SetName("FETCHING_COLUMNS");
-                (*step->MutableFetchColumns()->MutableReadBytesPerColumn())[columnId] = readBytes;
+                auto* column = step->MutableFetchColumns()->AddReadBytesPerColumn();
+                column->SetColumnId(columnId);
+                column->SetReadBytes(readBytes);
                 return data;
             };
             startScan();

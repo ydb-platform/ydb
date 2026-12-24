@@ -180,9 +180,10 @@ public:
 
 class TColumnBlobsFetchingStep: public IFetchingStep {
     void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext*) const override {
-        auto& bytes = *step.MutableFetchColumns()->MutableReadBytesPerColumn();
+        auto* bytes = step.MutableFetchColumns()->MutableReadBytesPerColumn();
+        bytes->Reserve(Columns.GetColumnsCount());
         for (const ui32 id : Columns.GetColumnIds()) {
-            bytes[id] = 0;
+            bytes->Add()->SetColumnId(id);
         }
     }
 

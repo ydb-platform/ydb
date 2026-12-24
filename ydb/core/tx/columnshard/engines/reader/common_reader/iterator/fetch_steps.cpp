@@ -10,11 +10,27 @@
 
 #include <ydb/library/formats/arrow/simple_arrays_cache.h>
 
+#include <algorithm>
+#include <array>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_SCAN
 
 namespace NKikimr::NOlap::NReader::NCommon {
 
 LWTRACE_USING(YDB_CS_DATA_SOURCE);
+
+namespace {
+
+constexpr auto MemTypeByProto = [] {
+    using TDetails = NColumnShard::TReserveMemoryDetails;
+    std::array<EMemType, TDetails::EMemType_ARRAYSIZE> types{};
+    types[TDetails::SERIALIZED_DATA] = EMemType::Blob;
+    types[TDetails::MATERIALIZED_DATA] = EMemType::Raw;
+    types[TDetails::SEQUENTIAL_MATERIALIZED_DATA] = EMemType::RawSequential;
+    return types;
+}();
+
+}   // namespace
 
 void TColumnBlobsFetchingStep::ReportTracing(IDataSource& source, const TFetchingScriptCursor& step, const TDuration executionDurationMs,
     const ui64 blobBytes, const ui64 rawBytes) const {
@@ -162,7 +178,9 @@ TConclusion<TExecutionResult> TAllocateMemoryStep::DoExecuteInplace(IDataSource&
         }
         size += sizeLocal;
         if (description) {
-            (*description->MutableReserveMemory()->MutableRequestedBytesByMemType())[static_cast<int>(i.GetMemType())] += sizeLocal;
+            const auto type = std::ranges::find(MemTypeByProto, i.GetMemType());
+            YDB_LOG_VERIFY(type != MemTypeByProto.end());
+            (*description->MutableReserveMemory()->MutableRequestedBytesByMemType())[type - MemTypeByProto.begin()] += sizeLocal;
         }
     }
     ReportTracing(source, step, TMonotonic::Now() - start, size);

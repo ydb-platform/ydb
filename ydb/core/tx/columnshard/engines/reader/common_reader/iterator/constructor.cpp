@@ -5,6 +5,8 @@
 #include <ydb/core/tx/conveyor/usage/service.h>
 #include <ydb/core/tx/conveyor_composite/usage/service.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_SCAN
 
 namespace NKikimr::NOlap::NReader::NCommon {
@@ -27,8 +29,12 @@ void TBlobsFetcherTask::DoOnDataReady(const std::shared_ptr<NResourceBroker::NSu
         description.SetName(fetching.GetName());
         fetching.BuildStatisticsDetails(description, source.GetContext().get());
         auto& bytes = *description.MutableFetchColumns()->MutableReadBytesPerColumn();
+        // BuildStatisticsDetails emits the requested column IDs in ascending order.
         for (const auto& [address, data] : chunks) {
-            bytes[address.GetColumnId()] += data.size();
+            const auto id = address.GetColumnId();
+            const auto column = std::ranges::lower_bound(bytes, id, {}, &NColumnShard::TFetchColumnsDetails::TColumnReadBytes::GetColumnId);
+            YDB_LOG_VERIFY(column != bytes.end() && column->GetColumnId() == id);
+            column->SetReadBytes(column->GetReadBytes() + data.size());
         }
         stepCounters->AddStepDetails(fetching.GetMetastepKind(), description);
     }

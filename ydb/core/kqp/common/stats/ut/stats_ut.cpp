@@ -9,6 +9,8 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <algorithm>
+
 namespace NKikimr::NKqp {
 
 Y_UNIT_TEST_SUITE(KqpPublicQueryStats) {
@@ -64,7 +66,9 @@ Y_UNIT_TEST_SUITE(KqpCsScanStats) {
             step->SetCalls(calls);
             step->SetActiveTimeUs(active);
             step->SetWaitTimeUs(wait);
-            (*step->MutableFetchColumns()->MutableReadBytesPerColumn())[columnId] = bytes;
+            auto* column = step->MutableFetchColumns()->AddReadBytesPerColumn();
+            column->SetColumnId(columnId);
+            column->SetReadBytes(bytes);
             return stats;
         };
         const auto addSharding = [](TScanStats& stats) {
@@ -74,17 +78,22 @@ Y_UNIT_TEST_SUITE(KqpCsScanStats) {
             step->SetName("SHARDING");
             return step->MutableShardingFilter();
         };
-        const auto addAssemble = [](TScanStats& stats, const char* encoding, ui64 bytes) {
+        const auto addColumn = [](TAssembleDetails& details, const char* codec) {
+            auto* column = details.AddColumns();
+            column->SetColumnId(1);
+            column->SetCodec(codec);
+            return column;
+        };
+        const auto addAssemble = [&](TScanStats& stats, const char* encoding, ui64 bytes) {
             auto* step = stats.MutableMetasteps(0)->AddSteps();
             step->SetName("ASSEMBLER::LAST");
-            auto& column = (*step->MutableAssemble()->MutableColumns())[1];
-            auto& info = (*column.MutableByCodec())["zstd"];
+            auto& info = *addColumn(*step->MutableAssemble(), "zstd");
             info.AddEncodings(encoding);
             info.MutableInputBytes()->SetCount(1);
             info.MutableInputBytes()->SetSum(bytes);
             info.MutableOutputBytes()->SetCount(1);
             info.MutableOutputBytes()->SetSum(bytes * 2);
-            return column.MutableByCodec();
+            return step->MutableAssemble();
         };
 
         auto merged = makeSnapshot(1, 27, 2, 10, 4);
@@ -98,14 +107,16 @@ Y_UNIT_TEST_SUITE(KqpCsScanStats) {
         MergeScanStats(merged, makeSnapshot(3, 0, 9, 100, 40));
 
         auto repeat = makeSnapshot(2, 0, 3, 5, 6);
-        auto* repeatFetch = repeat.MutableMetasteps(0)->MutableSteps(0)->MutableFetchColumns();
-        (*repeatFetch->MutableReadBytesPerColumn())[1] = 13;
-        auto& byCodec = *addAssemble(repeat, "Plain", 30);
-        byCodec["zstd"].AddEncodings("Dictionary");
-        byCodec["lz4"].MutableInputBytes()->SetCount(1);
-        byCodec["lz4"].MutableInputBytes()->SetSum(7);
-        byCodec[""].MutableOutputBytes()->SetSum(13);
-        byCodec["UNCOMPRESSED"].MutableOutputBytes()->SetSum(19);
+        auto* repeatFetch = repeat.MutableMetasteps(0)->MutableSteps(0)->MutableFetchColumns()->AddReadBytesPerColumn();
+        repeatFetch->SetColumnId(1);
+        repeatFetch->SetReadBytes(13);
+        auto& assemble = *addAssemble(repeat, "Plain", 30);
+        assemble.MutableColumns(0)->AddEncodings("Dictionary");
+        auto* lz4 = addColumn(assemble, "lz4");
+        lz4->MutableInputBytes()->SetCount(1);
+        lz4->MutableInputBytes()->SetSum(7);
+        addColumn(assemble, "")->MutableOutputBytes()->SetSum(13);
+        addColumn(assemble, "UNCOMPRESSED")->MutableOutputBytes()->SetSum(19);
         auto* repeatFilter = addSharding(repeat);
         repeatFilter->MutableOutputRows()->SetCount(1);
         repeatFilter->AddColumnIds(2);
@@ -120,16 +131,24 @@ Y_UNIT_TEST_SUITE(KqpCsScanStats) {
         UNIT_ASSERT_VALUES_EQUAL(step.GetWaitTimeUs(), 50);
         const auto& bytes = step.GetFetchColumns().GetReadBytesPerColumn();
         UNIT_ASSERT_VALUES_EQUAL(bytes.size(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(bytes.at(1), 40);
-        UNIT_ASSERT_VALUES_EQUAL(bytes.at(2), 0);
-        UNIT_ASSERT_VALUES_EQUAL(bytes.at(3), 0);
+        for (ui32 id : {1u, 2u, 3u}) {
+            const auto it = std::ranges::find(bytes, id, &TFetchColumnsDetails::TColumnReadBytes::GetColumnId);
+            UNIT_ASSERT(it != bytes.end());
+            UNIT_ASSERT_VALUES_EQUAL(it->GetReadBytes(), id == 1 ? 40 : 0);
+        }
         const auto& assembled = merged.GetMetasteps(0).GetSteps(1).GetAssemble();
-        UNIT_ASSERT_VALUES_EQUAL(assembled.ColumnsSize(), 1);
-        const auto& codecs = assembled.GetColumns().at(1).GetByCodec();
-        UNIT_ASSERT_VALUES_EQUAL(codecs.size(), 4);
-        UNIT_ASSERT_VALUES_EQUAL(codecs.at("").GetOutputBytes().GetSum(), 13);
-        UNIT_ASSERT_VALUES_EQUAL(codecs.at("UNCOMPRESSED").GetOutputBytes().GetSum(), 19);
-        const auto& zstdStats = codecs.at("zstd");
+        UNIT_ASSERT_VALUES_EQUAL(assembled.ColumnsSize(), 4);
+        const auto findCodec = [&](TStringBuf codec) -> const TAssembleDetails::TColumnAssemblerInfo& {
+            const auto& columns = assembled.GetColumns();
+            const auto it = std::ranges::find_if(columns, [&](const auto& column) {
+                return column.GetColumnId() == 1 && column.GetCodec() == codec;
+            });
+            UNIT_ASSERT(it != columns.end());
+            return *it;
+        };
+        UNIT_ASSERT_VALUES_EQUAL(findCodec("").GetOutputBytes().GetSum(), 13);
+        UNIT_ASSERT_VALUES_EQUAL(findCodec("UNCOMPRESSED").GetOutputBytes().GetSum(), 19);
+        const auto& zstdStats = findCodec("zstd");
         UNIT_ASSERT_VALUES_EQUAL(zstdStats.EncodingsSize(), 2);
         UNIT_ASSERT_VALUES_EQUAL(zstdStats.GetEncodings(0), "Dictionary");
         UNIT_ASSERT_VALUES_EQUAL(zstdStats.GetEncodings(1), "Plain");
@@ -137,7 +156,7 @@ Y_UNIT_TEST_SUITE(KqpCsScanStats) {
         UNIT_ASSERT_VALUES_EQUAL(zstdStats.GetInputBytes().GetSum(), 40);
         UNIT_ASSERT_VALUES_EQUAL(zstdStats.GetOutputBytes().GetCount(), 2);
         UNIT_ASSERT_VALUES_EQUAL(zstdStats.GetOutputBytes().GetSum(), 80);
-        const auto& lz4Stats = codecs.at("lz4");
+        const auto& lz4Stats = findCodec("lz4");
         UNIT_ASSERT_VALUES_EQUAL(lz4Stats.GetInputBytes().GetCount(), 1);
         UNIT_ASSERT_VALUES_EQUAL(lz4Stats.GetInputBytes().GetSum(), 7);
         UNIT_ASSERT(!lz4Stats.HasOutputBytes());

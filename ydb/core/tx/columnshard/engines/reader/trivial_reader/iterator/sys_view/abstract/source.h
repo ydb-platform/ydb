@@ -44,8 +44,8 @@ private:
             }
             auto accessor = std::make_shared<NArrow::NAccessor::TTrivialArray>(array);
             if (assemblerStats) {
-                auto& column = (*assemblerStats->MutableColumns())[i];
-                auto& info = (*column.MutableByCodec())[""];
+                auto& info = *assemblerStats->AddColumns();
+                info.SetColumnId(i);
                 if (const auto loader = SourceSchema->GetColumnLoaderOptional(i)) {
                     info.AddEncodings(loader->GetAccessorConstructor()->GetClassName());
                 }

@@ -195,6 +195,22 @@ const NColumnShard::TStep& FindStep(const NColumnShard::TScanStats& snapshot, NC
     ythrow yexception() << "Missing step " << name;
 }
 
+ui64 ReadBytesForColumn(const NColumnShard::TFetchColumnsDetails& details, ui32 columnId) {
+    const auto& columns = details.GetReadBytesPerColumn();
+    const auto it = std::ranges::find(columns, columnId, &NColumnShard::TFetchColumnsDetails::TColumnReadBytes::GetColumnId);
+    UNIT_ASSERT(it != columns.end());
+    return it->GetReadBytes();
+}
+
+const auto& FindAssembledColumn(const NColumnShard::TAssembleDetails& details, ui32 columnId, TStringBuf codec) {
+    const auto& columns = details.GetColumns();
+    const auto it = std::ranges::find_if(columns, [&](const auto& column) {
+        return column.GetColumnId() == columnId && column.GetCodec() == codec;
+    });
+    UNIT_ASSERT(it != columns.end());
+    return *it;
+}
+
 NColumnShard::TStep MakeStep(const char* name) {
     NColumnShard::TStep step;
     step.SetName(name);
@@ -219,8 +235,9 @@ NColumnShard::TStep MakeAssembleStep(std::initializer_list<ui32> columns, const 
     auto step = MakeStep("ASSEMBLER::LAST");
     auto* details = step.MutableAssemble();
     for (const ui32 id : columns) {
-        auto& column = (*details->MutableColumns())[id];
-        auto& info = (*column.MutableByCodec())["zstd"];
+        auto& info = *details->AddColumns();
+        info.SetColumnId(id);
+        info.SetCodec("zstd");
         info.AddEncodings(encoding);
         info.MutableInputBytes()->SetCount(1);
         info.MutableInputBytes()->SetSum(bytes);
@@ -349,8 +366,8 @@ Y_UNIT_TEST_SUITE(TestStatsBuilding) {
         UNIT_ASSERT_VALUES_EQUAL(metastep.GetSteps(1).GetName(), script->GetStep(1)->GetName());
         const auto& fetched = metastep.GetSteps(1).GetFetchColumns();
         UNIT_ASSERT_VALUES_EQUAL(fetched.ReadBytesPerColumnSize(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(fetched.GetReadBytesPerColumn().at(1), 0);
-        UNIT_ASSERT_VALUES_EQUAL(fetched.GetReadBytesPerColumn().at(2), 0);
+        UNIT_ASSERT_VALUES_EQUAL(ReadBytesForColumn(fetched, 1), 0);
+        UNIT_ASSERT_VALUES_EQUAL(ReadBytesForColumn(fetched, 2), 0);
 
         RecordExecution(counters, *script->GetStep(2));
         const auto updated = counters.TakeStepStats().value();
@@ -452,8 +469,8 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         const auto& fetch = FindStep(both, FETCH_PROJECTION_COLUMNS, "FETCHING_COLUMNS");
         UNIT_ASSERT_VALUES_EQUAL(fetch.GetCalls(), 2);
         UNIT_ASSERT_VALUES_EQUAL(fetch.GetFetchColumns().ReadBytesPerColumnSize(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(fetch.GetFetchColumns().GetReadBytesPerColumn().at(ProbeColumnId), firstBlobSize);
-        UNIT_ASSERT_VALUES_EQUAL(fetch.GetFetchColumns().GetReadBytesPerColumn().at(ProbeValueColumnId), secondBlobSize);
+        UNIT_ASSERT_VALUES_EQUAL(ReadBytesForColumn(fetch.GetFetchColumns(), ProbeColumnId), firstBlobSize);
+        UNIT_ASSERT_VALUES_EQUAL(ReadBytesForColumn(fetch.GetFetchColumns(), ProbeValueColumnId), secondBlobSize);
         UNIT_ASSERT(fetch.GetActiveTimeUs() > 0);
         UNIT_ASSERT(fetch.GetWaitTimeUs() > 0);
         const auto legacy = counters.ReadStepsCounters().at(fetch.GetName());
@@ -496,7 +513,7 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         UNIT_ASSERT_VALUES_EQUAL(fetch.GetCalls(), 1);
         UNIT_ASSERT_VALUES_EQUAL(fetch.GetWaitTimeUs(), 0);
         UNIT_ASSERT_VALUES_EQUAL(fetch.GetFetchColumns().ReadBytesPerColumnSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(fetch.GetFetchColumns().GetReadBytesPerColumn().at(ProbeValueColumnId), 0);
+        UNIT_ASSERT_VALUES_EQUAL(ReadBytesForColumn(fetch.GetFetchColumns(), ProbeValueColumnId), 0);
     }
 
     Y_UNIT_TEST(DeletionWithoutFlagPreservesFilteredRows) {
@@ -534,7 +551,7 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         UNIT_ASSERT_VALUES_EQUAL(deletion.GetOutputRows().GetSum(), ProbeRows - 1);
     }
 
-    Y_UNIT_TEST(ReserveRequestIsRecordedByCursor) {
+    Y_UNIT_TEST_TWIN(ReserveRequestIsRecordedByCursor, Sequential) {
         using namespace NColumnShard;
         using EStage = NArrow::NSSA::IMemoryCalculationPolicy::EStage;
         const auto index = MakeProbeIndex();
@@ -547,8 +564,10 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
             auto source = MakeProbeSource(readContext, 1, blobBytes);
             const NCommon::TColumnsSetIds columns(std::vector<ui32>{ ProbeColumnId });
             auto builder = NCommon::TFetchingScriptBuilder::MakeForTests(index->GetLastSchema());
-            builder.AddStep(
-                std::make_shared<NCommon::TAllocateMemoryStep>(columns, NCommon::EMemType::Blob, EStage::Fetching, FETCH_PROJECTION_COLUMNS));
+            auto allocation =
+                std::make_shared<NCommon::TAllocateMemoryStep>(columns, NCommon::EMemType::Blob, EStage::Fetching, FETCH_PROJECTION_COLUMNS);
+            allocation->AddAllocation(columns, Sequential ? NCommon::EMemType::RawSequential : NCommon::EMemType::Raw);
+            builder.AddStep(allocation);
             builder.AddStep(std::make_shared<TResumeProbeStep>());
             source->SetMemoryGroupId(1);
             auto job = RunUntilPending(*source, std::move(builder));
@@ -559,9 +578,10 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
             UNIT_ASSERT_VALUES_EQUAL(pending.GetWaitTimeUs(), 0);
             const auto& requested = pending.GetReserveMemory().GetRequestedBytesByMemType();
             UNIT_ASSERT_VALUES_EQUAL(requested.size(), TReserveMemoryDetails::EMemType_ARRAYSIZE);
-            UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::BLOB], blobBytes);
-            UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::RAW], 0);
-            UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::RAW_SEQUENTIAL], 0);
+            constexpr ui64 rawBytes = ProbeRows * sizeof(ui64);
+            UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::SERIALIZED_DATA], blobBytes);
+            UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::MATERIALIZED_DATA], Sequential ? 0 : rawBytes);
+            UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::SEQUENTIAL_MATERIALIZED_DATA], Sequential ? rawBytes : 0);
 
             readContext->AddPendingStats(std::move(beforeResume));
             job->Start(std::make_unique<NCommon::TDataSourceLease>(source));
@@ -585,21 +605,21 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         auto before = source.TakeStepStats().value();
         UNIT_ASSERT_VALUES_EQUAL(FindStep(before, FETCH_PROJECTION_COLUMNS, "ASSEMBLER::LAST").GetAssemble().ColumnsSize(), 2);
         auto second = MakeAssembleStep({ 2, 3 }, "Plain", 30);
-        auto& byCodec = *(*second.MutableAssemble()->MutableColumns())[2].MutableByCodec();
-        byCodec["zstd"].AddEncodings("Dictionary");
-        byCodec["lz4"].MutableInputBytes()->SetCount(1);
-        byCodec["lz4"].MutableInputBytes()->SetSum(7);
+        second.MutableAssemble()->MutableColumns(0)->AddEncodings("Dictionary");
+        auto* lz4 = second.MutableAssemble()->AddColumns();
+        lz4->SetColumnId(2);
+        lz4->SetCodec("lz4");
+        lz4->MutableInputBytes()->SetCount(1);
+        lz4->MutableInputBytes()->SetSum(7);
         source.AddStepExecution(FETCH_PROJECTION_COLUMNS, second, TDuration::MicroSeconds(2));
         const auto stats = source.TakeStepStats(std::move(before)).value();
         const auto& step = FindStep(stats, FETCH_PROJECTION_COLUMNS, "ASSEMBLER::LAST");
         UNIT_ASSERT_VALUES_EQUAL(step.GetName(), "ASSEMBLER::LAST");
         UNIT_ASSERT_VALUES_EQUAL(step.GetCalls(), 2);
         const auto& assembled = step.GetAssemble();
-        UNIT_ASSERT_VALUES_EQUAL(assembled.ColumnsSize(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(assembled.GetColumns().at(1).GetByCodec().at("zstd").GetInputBytes().GetSum(), 10);
-        const auto& codecs = assembled.GetColumns().at(2).GetByCodec();
-        UNIT_ASSERT_VALUES_EQUAL(codecs.size(), 2);
-        const auto& column = codecs.at("zstd");
+        UNIT_ASSERT_VALUES_EQUAL(assembled.ColumnsSize(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(FindAssembledColumn(assembled, 1, "zstd").GetInputBytes().GetSum(), 10);
+        const auto& column = FindAssembledColumn(assembled, 2, "zstd");
         UNIT_ASSERT_VALUES_EQUAL(column.EncodingsSize(), 2);
         UNIT_ASSERT_VALUES_EQUAL(column.GetEncodings(0), "Dictionary");
         UNIT_ASSERT_VALUES_EQUAL(column.GetEncodings(1), "Plain");
@@ -607,8 +627,8 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetSum(), 40);
         UNIT_ASSERT_VALUES_EQUAL(column.GetOutputBytes().GetCount(), 2);
         UNIT_ASSERT_VALUES_EQUAL(column.GetOutputBytes().GetSum(), 80);
-        UNIT_ASSERT_VALUES_EQUAL(assembled.GetColumns().at(3).GetByCodec().at("zstd").GetInputBytes().GetSum(), 30);
-        const auto& lz4Stats = codecs.at("lz4");
+        UNIT_ASSERT_VALUES_EQUAL(FindAssembledColumn(assembled, 3, "zstd").GetInputBytes().GetSum(), 30);
+        const auto& lz4Stats = FindAssembledColumn(assembled, 2, "lz4");
         UNIT_ASSERT_VALUES_EQUAL(lz4Stats.GetInputBytes().GetCount(), 1);
         UNIT_ASSERT_VALUES_EQUAL(lz4Stats.GetInputBytes().GetSum(), 7);
         UNIT_ASSERT(!lz4Stats.HasOutputBytes());
@@ -683,23 +703,20 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
 
     Y_UNIT_TEST(StepDetailsReserveMemory) {
         using namespace NKikimr::NColumnShard;
-        static_assert(static_cast<int>(NCommon::EMemType::Blob) == TReserveMemoryDetails::BLOB);
-        static_assert(static_cast<int>(NCommon::EMemType::Raw) == TReserveMemoryDetails::RAW);
-        static_assert(static_cast<int>(NCommon::EMemType::RawSequential) == TReserveMemoryDetails::RAW_SEQUENTIAL);
 
         TMetastepCounters counters;
-        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::RAW, 5));
-        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::BLOB, 7));
+        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::MATERIALIZED_DATA, 5));
+        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::SERIALIZED_DATA, 7));
         auto first = counters.TakeStepStats();
-        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::BLOB, 3));
-        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::RAW_SEQUENTIAL, 2));
+        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::SERIALIZED_DATA, 3));
+        counters.AddStepDetails(FETCH_FILTER_INPUTS, MakeReserveStep(TReserveMemoryDetails::SEQUENTIAL_MATERIALIZED_DATA, 2));
         const auto stats = counters.TakeStepStats(std::move(first)).value();
         const auto& details = FindStep(stats, FETCH_FILTER_INPUTS, "ALLOCATE_MEMORY::FILTER").GetReserveMemory();
         const auto& requested = details.GetRequestedBytesByMemType();
         UNIT_ASSERT_VALUES_EQUAL(requested.size(), TReserveMemoryDetails::EMemType_ARRAYSIZE);
-        UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::RAW], 5);
-        UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::BLOB], 10);
-        UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::RAW_SEQUENTIAL], 2);
+        UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::MATERIALIZED_DATA], 5);
+        UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::SERIALIZED_DATA], 10);
+        UNIT_ASSERT_VALUES_EQUAL(requested[TReserveMemoryDetails::SEQUENTIAL_MATERIALIZED_DATA], 2);
     }
 
     Y_UNIT_TEST(StepStatisticsAggregateAcrossDrains) {
@@ -717,7 +734,9 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
 
         source.AddStepExecution(SHARDING_FILTER, fetch, TDuration::MicroSeconds(4));
         source.AddStepWait(SHARDING_FILTER, fetch.GetName(), TDuration::MicroSeconds(11));
-        (*fetch.MutableFetchColumns()->MutableReadBytesPerColumn())[ProbeColumnId] = 13;
+        auto* column = fetch.MutableFetchColumns()->AddReadBytesPerColumn();
+        column->SetColumnId(ProbeColumnId);
+        column->SetReadBytes(13);
         source.AddStepDetails(FETCH_FILTER_INPUTS, fetch);
         const auto stats = source.TakeStepStats(std::move(before)).value();
         UNIT_ASSERT(!source.TakeStepStats());
@@ -734,7 +753,7 @@ Y_UNIT_TEST_SUITE(TestStepStatsCollecting) {
         const auto& secondStats = FindStep(stats, FETCH_FILTER_INPUTS, "FETCHING_COLUMNS");
         UNIT_ASSERT_VALUES_EQUAL(secondStats.GetName(), "FETCHING_COLUMNS");
         UNIT_ASSERT_VALUES_EQUAL(secondStats.GetCalls(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(secondStats.GetFetchColumns().GetReadBytesPerColumn().at(ProbeColumnId), 13);
+        UNIT_ASSERT_VALUES_EQUAL(ReadBytesForColumn(secondStats.GetFetchColumns(), ProbeColumnId), 13);
     }
 
     Y_UNIT_TEST(QueuedPagesKeepTheirOwnDeltasAcrossResume) {
@@ -916,9 +935,7 @@ Y_UNIT_TEST_SUITE(TAssemblerChunkStatsTest) {
             const auto observed = prepared.AssembleToGeneralContainer(sequential, &assemblerStats);
             UNIT_ASSERT_C(observed.IsSuccess(), observed.GetErrorMessage());
             UNIT_ASSERT_VALUES_EQUAL(assemblerStats.ColumnsSize(), 1);
-            const auto& codecs = assemblerStats.GetColumns().at(columnId).GetByCodec();
-            UNIT_ASSERT_VALUES_EQUAL(codecs.size(), 1);
-            const auto& column = codecs.at(CompressedSchema ? "LZ4" : "UNCOMPRESSED");
+            const auto& column = FindAssembledColumn(assemblerStats, columnId, CompressedSchema ? "LZ4" : "UNCOMPRESSED");
             UNIT_ASSERT_VALUES_EQUAL(column.EncodingsSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(column.GetEncodings(0), "PLAIN");
             UNIT_ASSERT_VALUES_EQUAL(column.GetInputBytes().GetCount(), 1);

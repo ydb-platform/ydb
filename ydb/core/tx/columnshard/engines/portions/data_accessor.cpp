@@ -36,9 +36,10 @@ TColumnAssemblerInfo* InitColumnStats(NColumnShard::TAssembleDetails* assemblerS
     if (!assemblerStats) {
         return nullptr;
     }
-    auto& column = (*assemblerStats->MutableColumns())[loader.GetColumnId()];
+    auto& info = *assemblerStats->AddColumns();
+    info.SetColumnId(loader.GetColumnId());
     const auto codec = loader.GetSerializer()->GetCompressionCodec();
-    auto& info = (*column.MutableByCodec())[codec ? to_upper(TString(codec->name())) : "UNCOMPRESSED"];
+    info.SetCodec(codec ? to_upper(TString(codec->name())) : "UNCOMPRESSED");
     info.AddEncodings(loader.GetAccessorConstructor()->GetClassName());
     info.MutableInputBytes()->SetCount(1);
     info.MutableOutputBytes()->SetCount(1);

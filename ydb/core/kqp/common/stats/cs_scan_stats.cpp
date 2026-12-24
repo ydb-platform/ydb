@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <functional>
 #include <ranges>
+#include <utility>
 
 namespace NKikimr::NKqp {
 
@@ -26,26 +27,43 @@ namespace NKikimr::NKqp {
             target.SetCount(target.GetCount() + source.GetCount());
         }
 
-        void MergeAssemble(NColumnShard::TAssembleDetails& target, const NColumnShard::TAssembleDetails& source) {
-            auto& columns = *target.MutableColumns();
-            for (const auto& [columnId, column] : source.GetColumns()) {
-                auto& byCodec = *columns[columnId].MutableByCodec();
-                for (const auto& [codec, incoming] : column.GetByCodec()) {
-                    auto& current = byCodec[codec];
-                    auto& encodings = *current.MutableEncodings();
-                    for (const auto& encoding : incoming.GetEncodings()) {
-                        if (std::ranges::find(encodings, encoding) == encodings.end()) {
-                            *encodings.Add() = encoding;
-                        }
-                    }
-                    if (incoming.HasInputBytes()) {
-                        MergeMeasurement(*current.MutableInputBytes(), incoming.GetInputBytes());
-                    }
-                    if (incoming.HasOutputBytes()) {
-                        MergeMeasurement(*current.MutableOutputBytes(), incoming.GetOutputBytes());
-                    }
+        template <class T>
+        void MergeColumns(google::protobuf::RepeatedPtrField<T>& target, const google::protobuf::RepeatedPtrField<T>& source,
+                          auto key, auto merge) {
+            if (target.empty()) {
+                target.CopyFrom(source);
+                return;
+            }
+            for (int i = 0; i < source.size(); ++i) {
+                const auto& incoming = source.Get(i);
+                const auto id = key(incoming);
+                auto current = i < target.size() && key(target.Get(i)) == id ? target.begin() + i : std::ranges::find(target, id, key);
+                if (current == target.end()) {
+                    *target.Add() = incoming;
+                } else {
+                    merge(*current, incoming);
                 }
             }
+        }
+
+        void MergeAssemble(NColumnShard::TAssembleDetails& target, const NColumnShard::TAssembleDetails& source) {
+            const auto key = [](const auto& column) {
+                return std::pair{column.GetColumnId(), TStringBuf(column.GetCodec())};
+            };
+            MergeColumns(*target.MutableColumns(), source.GetColumns(), key, [](auto& current, const auto& incoming) {
+                auto& encodings = *current.MutableEncodings();
+                for (const auto& encoding : incoming.GetEncodings()) {
+                    if (std::ranges::find(encodings, encoding) == encodings.end()) {
+                        *encodings.Add() = encoding;
+                    }
+                }
+                if (incoming.HasInputBytes()) {
+                    MergeMeasurement(*current.MutableInputBytes(), incoming.GetInputBytes());
+                }
+                if (incoming.HasOutputBytes()) {
+                    MergeMeasurement(*current.MutableOutputBytes(), incoming.GetOutputBytes());
+                }
+            });
         }
 
         template <class T>
@@ -104,9 +122,9 @@ namespace NKikimr::NKqp {
             }
             case NColumnShard::TStep::kFetchColumns: {
                 auto& bytesByColumn = *target.MutableFetchColumns()->MutableReadBytesPerColumn();
-                for (const auto& [columnId, bytes] : source.GetFetchColumns().GetReadBytesPerColumn()) {
-                    bytesByColumn[columnId] += bytes;
-                }
+                MergeColumns(bytesByColumn, source.GetFetchColumns().GetReadBytesPerColumn(),
+                             [](const auto& column) { return column.GetColumnId(); },
+                             [](auto& current, const auto& incoming) { current.SetReadBytes(current.GetReadBytes() + incoming.GetReadBytes()); });
                 break;
             }
             case NColumnShard::TStep::kAssemble:

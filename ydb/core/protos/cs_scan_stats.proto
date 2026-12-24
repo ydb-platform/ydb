@@ -10,29 +10,36 @@ message TMeasurement {
 }
 
 message TFetchColumnsDetails {
-    map<uint32, uint64> ReadBytesPerColumn = 1;
+    message TColumnReadBytes {
+        uint32 ColumnId = 1;
+        uint64 ReadBytes = 2;
+    }
+
+    // One entry per requested ColumnId, including columns with zero bytes read.
+    // Merge by ColumnId, summing ReadBytes.
+    repeated TColumnReadBytes ReadBytesPerColumn = 1;
 }
 
 message TAssembleDetails {
     message TColumnAssemblerInfo {
-        repeated string Encodings = 1;
-        TMeasurement InputBytes = 2;
-        TMeasurement OutputBytes = 3;
+        uint32 ColumnId = 1;
+        // An empty string means the codec is unknown. UNCOMPRESSED is a separate value.
+        string Codec = 2;
+        // Set of distinct encodings observed for this column and codec.
+        repeated string Encodings = 3;
+        TMeasurement InputBytes = 4;
+        TMeasurement OutputBytes = 5;
     }
 
-    message TColumnInfo {
-        // An empty key means the codec is unavailable. UNCOMPRESSED is a separate key.
-        map<string, TColumnAssemblerInfo> ByCodec = 1;
-    }
-
-    map<uint32, TColumnInfo> Columns = 1;
+    // One entry per (ColumnId, Codec). Merge measurements and union encodings by this key.
+    repeated TColumnAssemblerInfo Columns = 1;
 }
 
 message TReserveMemoryDetails {
     enum EMemType {
-        BLOB = 0;
-        RAW = 1;
-        RAW_SEQUENTIAL = 2;
+        SERIALIZED_DATA = 0; // NCommon::EMemType::Blob
+        MATERIALIZED_DATA = 1; // NCommon::EMemType::Raw
+        SEQUENTIAL_MATERIALIZED_DATA = 2; // NCommon::EMemType::RawSequential
     }
 
     // One entry per EMemType, indexed by its numeric value.
@@ -42,12 +49,14 @@ message TReserveMemoryDetails {
 message TPKFilterDetails {
     TMeasurement InputRows = 1;
     TMeasurement OutputRows = 2;
+    // Set of column IDs used by the primary key filters.
     repeated uint32 ColumnIds = 3;
 }
 
 message TShardingFilterDetails {
     TMeasurement InputRows = 1;
     TMeasurement OutputRows = 2;
+    // Set of column IDs used by the sharding filters.
     repeated uint32 ColumnIds = 3;
 }
 
@@ -99,9 +108,11 @@ enum EMetastepKind {
 
 message TMetastep {
     EMetastepKind Kind = 1;
+    // Steps in script order, aggregated by name within this metastep.
     repeated TStep Steps = 2;
 }
 
 message TScanStats {
+    // One entry per observed metastep kind, in EMetastepKind order.
     repeated TMetastep Metasteps = 1;
 }

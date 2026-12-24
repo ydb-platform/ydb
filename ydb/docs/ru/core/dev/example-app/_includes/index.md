@@ -12,7 +12,7 @@
 - [Python](../python/index.md)
 - [Rust](../rust/index.md)
 
-Пример работы со справочником сериалов через ODBC см. в разделе [Тестовое приложение на PHP](../../../reference/languages-and-apis/odbc-driver.md#example).
+[Пример на Haskell](../../../reference/languages-and-apis/odbc-driver.md#example) работает со справочником сериалов через ODBC.
 
 {% note info %}
 

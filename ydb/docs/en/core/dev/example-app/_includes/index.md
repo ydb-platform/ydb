@@ -15,7 +15,7 @@ This section outlines the implementation of example applications, all designed t
 - [Python](../python/index.md)
 - [Rust](../rust/index.md)
 
-To query the same TV series data through ODBC, see the [PHP example application](../../../reference/languages-and-apis/odbc-driver.md#example).
+The [Haskell example](../../../reference/languages-and-apis/odbc-driver.md#example) queries the same TV series data through ODBC.
 
 {% note info %}
 

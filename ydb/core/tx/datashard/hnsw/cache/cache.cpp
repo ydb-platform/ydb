@@ -100,7 +100,7 @@ private:
             if (!Registered) {
                 Registered = true;
                 Send(NMemory::MakeMemoryControllerId(),
-                    new NMemory::TEvConsumerRegister(NMemory::EMemoryConsumerKind::SharedCache, true),
+                    new NMemory::TEvConsumerRegister(NMemory::EMemoryConsumerKind::SharedCache, 0, Max<ui64>(), true),
                     IEventHandle::FlagTrackDelivery);
             }
         }

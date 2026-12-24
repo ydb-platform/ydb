@@ -1,4 +1,5 @@
 #include "consumer_collection.h"
+#include "limit_budget.h"
 
 namespace NKikimr::NMemory {
 
@@ -37,13 +38,13 @@ TIntrusivePtr<TRegistrantConsumer> TConsumerCollection::Register(TActorId regist
     // A fresh object even for the same actor: a pointer handed out earlier may outlive the registration that got it
     auto& slot = Registrants[registrant];
     Retiring.erase(registrant);
-    slot = MakeIntrusive<TRegistrantConsumer>(demandOnly);
-    return slot;
+    slot = {.Consumer = MakeIntrusive<TRegistrantConsumer>(demandOnly)};
+    return slot.Consumer;
 }
 
 bool TConsumerCollection::Unregister(TActorId registrant, bool retainUntilUnused) {
     const auto* consumer = Registrants.FindPtr(registrant);
-    if (consumer && (retainUntilUnused || (*consumer)->DemandOnly) && (*consumer)->GetReport().Used) {
+    if (consumer && (retainUntilUnused || consumer->Consumer->DemandOnly) && consumer->Consumer->GetReport().Used) {
         Retiring.insert(registrant);
         return true;
     }
@@ -51,33 +52,56 @@ bool TConsumerCollection::Unregister(TActorId registrant, bool retainUntilUnused
     return Registrants.erase(registrant) > 0;
 }
 
-void TConsumerCollection::CollectRetired() {
+TVector<TActorId> TConsumerCollection::CollectRetired() {
+    TVector<TActorId> result;
     for (auto it = Retiring.begin(); it != Retiring.end();) {
         const auto* consumer = Registrants.FindPtr(*it);
-        if (!consumer || !(*consumer)->GetReport().Used) {
+        if (!consumer || !consumer->Consumer->GetReport().Used) {
+            result.push_back(*it);
             Registrants.erase(*it);
             Retiring.erase(it++);
         } else {
             ++it;
         }
     }
+    return result;
+}
+
+bool TConsumerCollection::SetDesired(TActorId registrant, std::optional<ui64> desired, ui64 requestOrder) {
+    if (Retiring.contains(registrant)) {
+        return false;
+    }
+    if (auto* entry = Registrants.FindPtr(registrant)) {
+        if (entry->Desired != desired) {
+            entry->Desired = desired;
+            entry->RequestOrder = requestOrder;
+        }
+        return true;
+    }
+    return false;
 }
 
 TConsumerCollection::TReport TConsumerCollection::GetReport() const {
     TReport collectionReport;
     collectionReport.Entries.reserve(Registrants.size());
-    for (const auto& [registrant, consumer] : Registrants) {
-        auto report = consumer->GetReport();
+    for (const auto& [registrant, slot] : Registrants) {
+        auto report = slot.Consumer->GetReport();
+        report.LimitCap = Min(report.LimitCap, slot.Consumer->GetLimitCeiling());
         const bool retiring = Retiring.contains(registrant);
         if (retiring) {
             report.Demand = report.Used;
         }
-        collectionReport.Total.Used += report.Used;
-        collectionReport.Total.Demand += report.Demand;
-        collectionReport.Total.Reclaimable += report.Reclaimable;
-        collectionReport.Total.MetadataBytes += report.MetadataBytes;
-        collectionReport.BootstrapConsumers += !consumer->DemandOnly;
-        collectionReport.Entries.push_back({ registrant, report, consumer->DemandOnly, retiring });
+        collectionReport.Total.Used = SaturatingAdd(collectionReport.Total.Used, report.Used);
+        collectionReport.Total.Demand = SaturatingAdd(collectionReport.Total.Demand, report.Demand);
+        collectionReport.Total.Reclaimable = SaturatingAdd(collectionReport.Total.Reclaimable, report.Reclaimable);
+        collectionReport.Total.MetadataBytes = SaturatingAdd(collectionReport.Total.MetadataBytes, report.MetadataBytes);
+        const auto desired = retiring ? std::nullopt : slot.Desired;
+        if (!desired) {
+            collectionReport.BootstrapConsumers += !slot.Consumer->DemandOnly;
+            collectionReport.AutomaticDemand = SaturatingAdd(collectionReport.AutomaticDemand, report.Demand);
+        }
+        collectionReport.Entries.push_back({registrant, report, slot.Consumer->DemandOnly, retiring,
+            desired, slot.RequestOrder, desired.value_or(0)});
     }
     return collectionReport;
 }
@@ -91,13 +115,13 @@ public:
         if (!kindLimit && !retentionLimit.value_or(0)) {
             return;
         }
-        Base.FinalizeDemand(report.BootstrapConsumers, report.Total.Demand);
-        Retention.FinalizeDemand(report.BootstrapConsumers, report.Total.Demand);
+        Base.FinalizeDemand(report.BootstrapConsumers, report.AutomaticDemand);
+        Retention.FinalizeDemand(report.BootstrapConsumers, report.AutomaticDemand);
 
         // Redistribute only cap forfeiture. Rounding and retiring shares stay unassigned.
         if (report.Entries.size() > 1) {
             for (const auto& entry : report.Entries) {
-                if (!entry.Retiring) {
+                if (!entry.Retiring && !entry.Desired) {
                     Base.CountForfeiture(entry);
                     Retention.CountForfeiture(entry);
                 }
@@ -108,6 +132,9 @@ public:
     }
 
     ui64 TakeShare(const TEntry& entry) {
+        if (entry.Desired) {
+            return entry.PlannedLimit;
+        }
         ui64 share = Base.TakeShare(entry);
         if (RetainUsed) {
             share = Max(share, Min(entry.Report.Used, Retention.TakeShare(entry)));

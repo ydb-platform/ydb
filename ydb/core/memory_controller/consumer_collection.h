@@ -59,16 +59,20 @@ public:
         ui64 GetGrowthReservation(ui64 limitBytes) const;
         ui64 GetUsageAfterReclaim(ui64 limitBytes) const;
 
-    private:
-        friend class TConsumerCollection;
-
         struct TEntry {
             TActorId Registrant;
             TConsumerReport Report;
             bool DemandOnly;
             bool Retiring;
+            std::optional<ui64> Desired;
+            ui64 RequestOrder;
+            ui64 PlannedLimit;
         };
 
+        TVector<TEntry> Entries;
+
+    private:
+        friend class TConsumerCollection;
         class TLimitShares;
 
         template <class TVisitor>
@@ -77,7 +81,7 @@ public:
             std::optional<ui64> proportionalLimit,
             const TVisitor& visit) const;
 
-        TVector<TEntry> Entries;
+        ui64 AutomaticDemand = 0;
         TConsumerReport Total;
         size_t BootstrapConsumers = 0;
     };
@@ -87,7 +91,14 @@ public:
 
     // Drops the registrant's entry; false for an actor that holds none.
     bool Unregister(TActorId registrant, bool retainUntilUnused = false);
-    void CollectRetired();
+    TVector<TActorId> CollectRetired();
+
+    bool IsRetiring(TActorId registrant) const {
+        return Retiring.contains(registrant);
+    }
+
+    // A request belongs to this registration, independently of its usage report.
+    bool SetDesired(TActorId registrant, std::optional<ui64> desired, ui64 requestOrder = 0);
 
     bool IsEmpty() const {
         return Registrants.empty();
@@ -98,7 +109,13 @@ public:
     TReport GetReport() const;
 
 private:
-    TMap<TActorId, TIntrusivePtr<TRegistrantConsumer>> Registrants;
+    struct TRegistrant {
+        TIntrusivePtr<TRegistrantConsumer> Consumer;
+        std::optional<ui64> Desired;
+        ui64 RequestOrder = 0;
+    };
+    TMap<TActorId, TRegistrant> Registrants;
+
     THashSet<TActorId> Retiring;
 };
 

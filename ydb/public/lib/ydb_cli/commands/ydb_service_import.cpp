@@ -255,6 +255,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
             struct TMarkers {
                 EObjectKind Kind = EObjectKind::Unknown;
                 TString MappedSource;
+                std::unique_ptr<TS3BackupMetadata> Contents;
                 bool Metadata = false;
                 bool Scheme = false;
                 bool Table = false;
@@ -281,11 +282,23 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 }
             } while (token);
 
+            using EMetadata = TS3BackupMetadata::EKind;
+            const auto readMetadata = [&](const TString& key, TMarkers& marker) {
+                if (!marker.Contents) {
+                    marker.Contents = std::make_unique<TS3BackupMetadata>(s3Client->ReadBackupMetadata(key + "/metadata.json"));
+                }
+                return marker.Contents->Kind;
+            };
             THashMap<TString, TS3BackupMapping> mappings;
             const auto mappingFor = [&](const TString& root) -> const TS3BackupMapping& {
                 auto [it, inserted] = mappings.try_emplace(root);
                 if (inserted) {
-                    it->second = s3Client->ReadBackupMapping(root ? root + "/" : TString{});
+                    // A standalone export can overwrite the backup header
+                    // without deleting the former mapping or its root files.
+                    auto* header = objects.FindPtr(root);
+                    if (!header || !header->Metadata || readMetadata(root, *header) == EMetadata::Export) {
+                        it->second = s3Client->ReadBackupMapping(root ? root + "/" : TString{});
+                    }
                 }
                 return it->second;
             };
@@ -338,7 +351,7 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                     continue;
                 }
                 // Legacy exports can use SchemaMapping/root for an ordinary table.
-                if (!s3Client->IsDirectoryBackup(source + "/metadata.json")) {
+                if (readMetadata(source, *marker) != EMetadata::Directory) {
                     continue;
                 }
                 if (mappingFor(root).HasMappedRoot) {
@@ -377,10 +390,23 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 const bool possibleIndex = indexName && ancestor && ancestor->Table
                     && (ancestor->Kind == EObjectKind::Directory || nestedDirectory)
                     && (!excluded || hasSelectedChildren(key));
-                const bool classify = (!excluded && (!marker.Scheme || possibleIndex || underLeaf))
+                const bool classify = (!excluded && (!marker.Scheme || possibleIndex || underLeaf || mappedRoots.contains(key)))
                     || (marker.Metadata && hasSelectedChildren(key));
                 const bool directory = marker.Kind == EObjectKind::Directory || marker.MappedSource
-                    || (marker.Metadata && classify && s3Client->IsDirectoryBackup(key + "/metadata.json"));
+                    || (marker.Metadata && classify && readMetadata(key, marker) == EMetadata::Directory);
+                if (!directory && marker.Contents && marker.Contents->Kind == EMetadata::Export) {
+                    // A backup header is not a table, even if an old scheme.pb survived.
+                    continue;
+                }
+                if (underLeaf && ancestor->Contents && !excluded) {
+                    const TString suffix = key.substr(grandparent.size() + 1);
+                    if (ancestor->Contents->IndexPrefixes.contains(suffix)) {
+                        if (directory || matchMapping(key, grandparent) == EMappingMatch::Object) {
+                            throw TMisuseException() << "Conflicting index and object metadata at " << key;
+                        }
+                        continue;
+                    }
+                }
                 if (directory) {
                     // Independent backups can be nested below an excluded table.
                     // A directory cannot be a private implementation table.

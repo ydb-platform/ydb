@@ -602,6 +602,46 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         UNIT_ASSERT_STRING_CONTAINS(error, "Unsupported backup object type in archive/empty/metadata.json");
     }
 
+    Y_UNIT_TEST_F(StandaloneObjectReplacesMappedDirectory, TImportFixture) {
+        const TString prefix = "/" + TEST_BUCKET + "/backup/";
+        PutS3Object(prefix + "SchemaMapping/mapping.json", R"({"exportedObjects":{"":{"exportPrefix":"SchemaMapping/root"}}})");
+        PutS3Object(prefix + "SchemaMapping/root/metadata.json", R"({"object_type":"directory"})");
+        const auto endpoint = GetS3Endpoint();
+        for (const bool table : {false, true}) {
+            if (table) {
+                PutS3TableExport("backup");
+            }
+            PutS3Object(prefix + "metadata.json", table ? R"({"version":1})" : R"({"object_type":"directory"})");
+            Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(endpoint)
+                .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
+                .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+                .ExpectDisableVirtualAddressing(true)
+                .ExpectItem("backup", "/test_database/restored");
+            RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "import", "s3",
+                "--bucket", TEST_BUCKET, "--s3-endpoint", endpoint, "--scheme", "http",
+                "--access-key", "test-key", "--secret-key", "test-access-key", "--use-virtual-addressing", "false",
+                "--item", "src=backup,dst=/test_database/restored"});
+        }
+    }
+
+    Y_UNIT_TEST_F(RejectMappedTableConflictingWithIndex, TImportFixture) {
+        const TString prefix = "/" + TEST_BUCKET + "/archive/";
+        PutS3Object(prefix + "metadata.json", R"({"kind":"SimpleExportV0"})");
+        PutS3Object(prefix + "SchemaMapping/mapping.json",
+            R"({"exportedObjects":{"user":{"exportPrefix":"orders/idx/indexImplTable"}}})");
+        PutS3TableExport("archive/orders");
+        PutS3Object(prefix + "orders/metadata.json", R"({"indexes":[{"export_prefix":"idx/indexImplTable"}]})");
+        PutS3TableExport("archive/orders/idx/indexImplTable");
+        Service<TImportImpl>().ExpectNoImportCall();
+        ExpectFail();
+        TString error;
+        RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "import", "s3",
+            "--bucket", TEST_BUCKET, "--s3-endpoint", GetS3Endpoint(), "--scheme", "http",
+            "--access-key", "test-key", "--secret-key", "test-access-key", "--use-virtual-addressing", "false",
+            "--item", "src=archive,dst=/test_database/restored", "--exclude", "^archive/orders$"}, {}, {}, &error);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Conflicting index and object metadata at archive/orders/idx/indexImplTable");
+    }
+
     Y_UNIT_TEST_F(ImportDirectoryAtBackupRoot, TImportFixture) {
         const TString prefix = "/" + TEST_BUCKET + "/backup/";
         const TString directory = R"({"object_type":"directory"})";

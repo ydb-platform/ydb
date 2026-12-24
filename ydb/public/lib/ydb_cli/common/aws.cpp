@@ -104,16 +104,23 @@ public:
         return result;
     }
 
-    bool IsDirectoryBackup(const TString& metadataKey) override {
+    TS3BackupMetadata ReadBackupMetadata(const TString& metadataKey) override {
         const auto metadata = ReadJson(metadataKey);
-        if (!metadata.Has("object_type")) {
-            return false;
+        TS3BackupMetadata result;
+        if (metadata.Has("object_type")) {
+            const auto& type = metadata["object_type"];
+            if (!type.IsString() || type.GetStringSafe() != "directory") {
+                throw TMisuseException() << "Unsupported backup object type in " << metadataKey;
+            }
+            result.Kind = TS3BackupMetadata::EKind::Directory;
+        } else if (metadata["kind"].GetString() == "SimpleExportV0") {
+            result.Kind = TS3BackupMetadata::EKind::Export;
+        } else {
+            for (const auto& index : metadata["indexes"].GetArray()) {
+                result.IndexPrefixes.insert(index["export_prefix"].GetStringSafe());
+            }
         }
-        const auto& type = metadata["object_type"];
-        if (!type.IsString() || type.GetStringSafe() != "directory") {
-            throw TMisuseException() << "Unsupported backup object type in " << metadataKey;
-        }
-        return true;
+        return result;
     }
 
     TS3BackupMapping ReadBackupMapping(const TString& prefix) override {

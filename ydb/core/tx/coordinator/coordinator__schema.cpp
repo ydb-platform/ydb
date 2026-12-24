@@ -12,14 +12,6 @@ struct TTxCoordinator::TTxSchema : public TTransactionBase<TTxCoordinator> {
 
     bool Execute(TTransactionContext &txc, const TActorContext&) override {
         NIceDb::TNiceDb(txc.DB).Materialize<Schema>();
-
-        // Batch concurrent commits, but flush by sending an event to ourselves
-        // instead of waiting for a timer on the transaction planning path.
-        const auto& executor = txc.DB.GetScheme().Executor;
-        if (!executor.AllowLogBatching || executor.LogFlushPeriod != TDuration::Zero()) {
-            txc.DB.Alter().SetExecutorAllowLogBatching(true)
-                .SetExecutorLogFlushPeriod(TDuration::Zero());
-        }
         return true;
     }
 

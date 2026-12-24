@@ -3667,7 +3667,7 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         ctx.SpillerFactory = canSpill ? spiller : nullptr;
         const TSides<const NPackedTuple::TTupleLayout*> layouts{sources.Build.Layout, sources.Probe.Layout};
         NJoinPackedTuples::THybridHashJoin<TAnyJoinTestSource, Settings, Join> join(
-            std::move(sources), ctx, "AnyJoin", layouts, any, /* canHaveNullBuildKeys */ true);
+            std::move(sources), ctx, "AnyJoin", layouts, any, true);
         for (;;) {
             auto status = join.MatchRows(ctx, consume, [] { return false; });
             if (status == EFetchResult::Finish) {

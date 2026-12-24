@@ -1778,14 +1778,12 @@ inline TVector<ui32> HashJoinEqualNullsKeys(const TBlockHashJoinSettings& settin
     return keys;
 }
 
-// Use the input types before outer joins add Optional for null padding.
 inline bool CanHaveNullBuildKeys(const TVector<TType*>& types, const TVector<ui32>& keyColumns,
                                  const TVector<ui32>& equalNullsKeys) {
     for (ui32 i = 0; i < keyColumns.size(); ++i) {
         if (std::ranges::find(equalNullsKeys, i) != equalNullsKeys.end()) {
             continue;
         }
-        // A non-optional tuple can still expand into nullable packed columns.
         if (!SkipTaggedType(types[keyColumns[i]])->IsData()) {
             return true;
         }

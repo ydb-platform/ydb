@@ -22,6 +22,7 @@ RECURSE_FOR_TESTS(
     query
     scan
     scheme
+    scheme_columns
     service
     stream_lookup
     runtime

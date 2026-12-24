@@ -54,13 +54,13 @@ def prepare_feature_flags(extra_feature_flags, disabled_feature_flags):
     return extra_feature_flags, disabled_feature_flags
 
 
-def prepare_table_service_config(table_service_config):
-    table_service_config = copy.copy(table_service_config or {})
-
-    if "enable_compile_cache_warmup" not in table_service_config:
-        table_service_config["enable_compile_cache_warmup"] = False
-
-    return table_service_config
+def prepare_table_service_config(table_service_config, versions):
+    config = copy.copy(table_service_config or {})
+    # The YAML is shared across restarts. 25.4 and early 26.1 reject even a
+    # disabled warmup field, and a custom binary may have no known version.
+    if all(version is not None and version >= (26, 2) for version in versions):
+        config.setdefault("enable_compile_cache_warmup", False)
+    return config
 
 
 current_binary_path = os.environ.get('YDB_CURRENT_BINARY_PATH', yatest.common.binary_path("ydb/tests/library/compatibility/binaries/ydbd-target"))
@@ -268,7 +268,7 @@ class RestartToAnotherVersionFixture(CompatibilityReadinessMixin):
             use_in_memory_pdisks=kwargs.pop("use_in_memory_pdisks", False),
             extra_feature_flags=extra_feature_flags,
             disabled_feature_flags=disabled_feature_flags,
-            table_service_config=prepare_table_service_config(kwargs.pop("table_service_config", {})),
+            table_service_config=prepare_table_service_config(kwargs.pop("table_service_config", {}), self.versions),
             **kwargs,
         )
 
@@ -355,7 +355,7 @@ class MixedClusterFixture:
             suppress_version_check=not all_versions_numbered,
             extra_feature_flags=extra_feature_flags,
             disabled_feature_flags=disabled_feature_flags,
-            table_service_config=prepare_table_service_config(kwargs.pop("table_service_config", {})),
+            table_service_config=prepare_table_service_config(kwargs.pop("table_service_config", {}), self.versions),
             **kwargs,
         )
 
@@ -421,7 +421,7 @@ class RollingUpgradeAndDowngradeFixture(CompatibilityReadinessMixin):
             use_in_memory_pdisks=kwargs.pop("use_in_memory_pdisks", False),
             extra_feature_flags=extra_feature_flags,
             disabled_feature_flags=disabled_feature_flags,
-            table_service_config=prepare_table_service_config(kwargs.pop("table_service_config", {})),
+            table_service_config=prepare_table_service_config(kwargs.pop("table_service_config", {}), self.versions),
             **kwargs,
         )
 

@@ -50,11 +50,17 @@ namespace NKikimr::NDataShard {
             }
 
             EScan Feed(TArrayRef<const TCell> key, const TRow& row) override {
+                return Feed(key, *row);
+            }
+
+            EScan Feed(TArrayRef<const TCell> key, TArrayRef<const TCell> cells) {
+                if (Failed) {
+                    return EScan::Final;
+                }
                 if (Cancelled && Cancelled->load(std::memory_order_relaxed)) {
                     Failed = true;
                     return EScan::Final;
                 }
-                const auto cells = *row;
                 if (cells.empty() || cells[0].IsNull() || !THnswIndex::IsValidVector(cells[0].AsBuf(), Settings.vector_dimension())) {
                     return EScan::Feed;
                 }
@@ -93,6 +99,11 @@ namespace NKikimr::NDataShard {
             }
 
             TAutoPtr<IDestructable> Finish(EStatus status) override {
+                CompleteScan(status);
+                return this; // The executor owns and destroys the scan product.
+            }
+
+            void CompleteScan(EStatus status) {
                 THnswSnapshotScanResult result;
                 result.MemoryExhausted = MemoryExhausted;
                 result.Success = !Failed && status == EStatus::Done
@@ -126,7 +137,6 @@ namespace NKikimr::NDataShard {
                 Rows.clear();
                 Reservation.reset();
                 OnFinish(std::move(result));
-                return this; // The executor owns and destroys the scan product.
             }
 
             void Describe(IOutputStream& out) const override {
@@ -206,10 +216,143 @@ namespace NKikimr::NDataShard {
     }
 
     TRowVersion TDataShard::GetHnswBuildVersion() const {
+        if (IsFollower()) {
+            const auto [edge, repeatable] = SnapshotManager.GetFollowerReadEdge();
+            return !edge || repeatable ? edge : edge.Prev();
+        }
         // Include already applied immediate writes, even before their replies.
         // Starting from an old requested snapshot would miss writes predating the journal.
         return Max(GetMvccTxVersion(EMvccTxMode::ReadOnly), SnapshotManager.GetImmediateWriteEdge());
     }
+
+    bool TDataShard::CanBuildHnswIndex() const {
+        return AppData()->FeatureFlags.GetEnableHnswIndex() && !IsStopping()
+            && State == (IsFollower() ? TShardState::Readonly : TShardState::Ready);
+    }
+
+    NTable::IRedoObserver* TDataShard::GetFollowerRedoObserver() {
+        // Keep invalidating existing graphs during a feature flag transition.
+        return HnswIndexCache.empty() ? nullptr : this;
+    }
+
+    void TDataShard::OnRedoUpdate(ui32 localTid, NTable::ERowOp, TArrayRef<const TRawTypeValue>,
+        TArrayRef<const NTable::TUpdateOp>, TArrayRef<const NPageCollection::TMemGlob>,
+        TRowVersion, ui64 txId, ui32)
+    {
+        if (!txId) {
+            InvalidateFollowerHnswTable(localTid);
+        }
+    }
+
+    void TDataShard::OnRedoCommit(ui32 localTid, ui64, TRowVersion) {
+        InvalidateFollowerHnswTable(localTid);
+    }
+
+    void TDataShard::OnTruncate(ui32 localTid) {
+        InvalidateFollowerHnswTable(localTid);
+    }
+
+    void TDataShard::OnFollowerPartsReplaced(ui32 localTid) {
+        InvalidateFollowerHnswTable(localTid);
+    }
+
+    void TDataShard::InvalidateFollowerHnswTable(ui32 localTid) {
+        if (const auto* indexes = HnswIndexCache.FindPtr(localTid)) {
+            for (const auto& [indexId, entry] : *indexes) {
+                if (entry.Changes->Valid) {
+                    InvalidateHnswIndex(localTid, indexId);
+                }
+            }
+        }
+    }
+
+    class TDataShard::TTxScanFollowerHnswIndex final : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
+    public:
+        TTxScanFollowerHnswIndex(TDataShard* self, ui32 localTid, TPathId indexId, ui64 token,
+                TUserTable::TCPtr table, std::unique_ptr<THnswSnapshotScan> scan, TSerializedCellVec cursor = {})
+            : TBase(self)
+            , LocalTid(localTid)
+            , IndexId(indexId)
+            , Token(token)
+            , Table(std::move(table))
+            , Scan(std::move(scan))
+            , Cursor(std::move(cursor))
+        {}
+
+        TTxType GetTxType() const override { return TXTYPE_READ; }
+        bool IsKeyedOperation() const override { return false; }
+
+        bool Execute(TTransactionContext& txc, const TActorContext&) override {
+            if (!Self->IsFollower() || !Self->CanBuildHnswIndex()
+                    || !Self->IsHnswBuildCurrent(LocalTid, Token, IndexId)
+                    || !txc.DB.GetScheme().GetTableInfo(LocalTid)) {
+                return true;
+            }
+            auto& entry = *Self->FindHnswIndexEntry(LocalTid, IndexId);
+            auto makeKey = [&](TConstArrayRef<TCell> cells, bool padWithNulls) {
+                TVector<TRawTypeValue> key;
+                for (size_t i = 0; i < cells.size(); ++i) {
+                    key.emplace_back(cells[i].AsRef(), Table->KeyColumnTypes[i].GetTypeId());
+                }
+                if (!cells.empty() && padWithNulls) {
+                    key.resize(Table->KeyColumnTypes.size());
+                }
+                return key;
+            };
+            const auto range = Table->Range.ToTableRange();
+            const auto start = Cursor;
+            const bool resumed = !start.GetCells().empty();
+            const auto min = resumed ? makeKey(start.GetCells(), false) : makeKey(range.From, range.InclusiveFrom);
+            const auto max = makeKey(range.Point ? range.From : range.To, !range.InclusiveTo);
+            const NTable::TKeyRange keys{min, max, !resumed && (min.empty() || range.InclusiveFrom),
+                max.empty() || range.InclusiveTo};
+            const ui32 tag = entry.VectorColumnTag;
+            auto iter = txc.DB.IterateRange(LocalTid, keys, {&tag, 1});
+            // Read the local committed head and record the greatest row version
+            // seen, including tombstones. An earlier repeatable snapshot may
+            // differ even when no new redo arrives during the scan.
+            constexpr ui32 RowsPerBatch = 1024;
+            for (ui32 count = 0; count < RowsPerBatch; ++count) {
+                const auto ready = iter->Next(NTable::ENext::All);
+                if (ready != NTable::EReady::Data) {
+                    Exhausted = ready == NTable::EReady::Gone;
+                    return Exhausted;
+                }
+                const auto key = iter->GetKey().Cells();
+                Cursor = TSerializedCellVec(key);
+                const auto rowOp = iter->GetKeyState();
+                if (rowOp != NTable::ERowOp::Absent) {
+                    entry.BuildVersion = Max(entry.BuildVersion, iter->GetRowVersion());
+                    if (rowOp != NTable::ERowOp::Erase
+                            && Scan->Feed(key, iter->GetValues().Cells()) == NTable::EScan::Final) {
+                        return true;
+                    }
+                }
+            }
+            Continue = true;
+            return true;
+        }
+
+        void Complete(const TActorContext&) override {
+            if (Continue) {
+                Self->EnqueueLowPriority(new TTxScanFollowerHnswIndex(Self, LocalTid, IndexId, Token,
+                    std::move(Table), std::move(Scan), std::move(Cursor)));
+            } else {
+                using EStatus = NTable::IScan::EStatus;
+                Scan->CompleteScan(Exhausted ? EStatus::Done : EStatus::Term);
+            }
+        }
+
+    private:
+        const ui32 LocalTid;
+        const TPathId IndexId;
+        const ui64 Token;
+        TUserTable::TCPtr Table;
+        std::unique_ptr<THnswSnapshotScan> Scan;
+        TSerializedCellVec Cursor;
+        bool Exhausted = false;
+        bool Continue = false;
+    };
 
     void TDataShard::StartHnswSnapshotScan(ui32 localTid, TUserTable::TCPtr table,
                                            TRowVersion base, TTransactionContext& txc, THnswSnapshotScanCallback finish, TPathId indexId, std::shared_ptr<THnswSnapshotScanControl> control) {
@@ -232,7 +375,9 @@ namespace NKikimr::NDataShard {
                 TActivationContext::Send(IEventHandle::Create(replyTo, TActorId(), event.release()));
             };
         }
-        PromoteImmediatePostExecuteEdges(base, EPromotePostExecuteEdges::RepeatableRead, txc);
+        if (!IsFollower()) {
+            PromoteImmediatePostExecuteEdges(base, EPromotePostExecuteEdges::RepeatableRead, txc);
+        }
         // Exactly one transaction outcome owns completion. Rollback must also
         // wake an eager job that is waiting for its scan to be queued.
         auto completion = std::make_shared<THnswSnapshotScanCallback>(std::move(finish));
@@ -260,13 +405,22 @@ namespace NKikimr::NDataShard {
 
     void TDataShard::Handle(TEvPrivate::TEvStartHnswSnapshotScan::TPtr& ev, const TActorContext&) {
         auto& request = *ev->Get();
-        if ((request.Control && request.Control->Cancelled) || IsFollower() || !IsHnswBuildCurrent(request.LocalTid, request.BuildToken, request.IndexId) || !AppData()->FeatureFlags.GetEnableHnswIndex() || IsStopping() || State != TShardState::Ready) {
+        if ((request.Control && request.Control->Cancelled) || !CanBuildHnswIndex()
+                || !IsHnswBuildCurrent(request.LocalTid, request.BuildToken, request.IndexId)) {
             request.Finish(THnswSnapshotScanResult{});
             return;
         }
         auto& entry = *FindHnswIndexEntry(request.LocalTid, request.IndexId);
         auto* scan = new THnswSnapshotScan(*request.Table, entry.VectorColumnTag, entry.Settings,
                                            HnswCacheMemoryTracker, entry.MemoryOwner, bool(entry.Index), entry.CancelBuild, std::move(request.Finish));
+        if (IsFollower()) {
+            // Follower executors cannot queue a snapshot scan, which writes
+            // a leader GC barrier. Each batch instead reads local storage in a
+            // read-only transaction and revalidates the build token on resume.
+            EnqueueLowPriority(new TTxScanFollowerHnswIndex(this, request.LocalTid, request.IndexId,
+                request.BuildToken, std::move(request.Table), std::unique_ptr<THnswSnapshotScan>(scan)));
+            return;
+        }
         entry.ScanId = Executor()->QueueScan(request.LocalTid, scan, 0, NTabletFlatExecutor::TScanOptions().SetReadPrio(NTabletFlatExecutor::TScanOptions::EReadPrio::Low).SetReadAhead(0, 512_KB).SetSnapshotRowVersion(request.BaseVersion));
         if (request.Control) {
             request.Control->ScanId = entry.ScanId;
@@ -287,8 +441,7 @@ namespace NKikimr::NDataShard {
             if (auto* entry = Self->FindHnswIndexEntry(LocalTid, IndexId)) {
                 entry->RebuildScheduled = false;
             }
-            if (Self->IsFollower() || Self->IsStopping() || Self->State != TShardState::Ready
-                    || !AppData()->FeatureFlags.GetEnableHnswIndex()) {
+            if (!Self->CanBuildHnswIndex()) {
                 return true;
             }
             TUserTable::TCPtr table;
@@ -362,7 +515,9 @@ namespace NKikimr::NDataShard {
             }
             // Actual reservation failures can still request a larger grant.
             Self->HnswCacheMemoryTracker->Request(Min(entry.RetryMemoryBytes, limit), entry.MemoryOwner);
-            Self->TrackHnswOpenTransactions(LocalTid, txc.DB, IndexId);
+            if (!Self->IsFollower()) {
+                Self->TrackHnswOpenTransactions(LocalTid, txc.DB, IndexId);
+            }
             if (!entry.Changes->Valid || !entry.UntrackedTransactions.empty()) {
                 Self->HnswCacheMemoryTracker->ResetDemand(entry.MemoryOwner);
                 Retry = true;
@@ -370,7 +525,7 @@ namespace NKikimr::NDataShard {
             }
             const auto base = WaitingBase.value_or(Self->GetHnswBuildVersion());
             if ((entry.Index && base <= entry.Index->GetBaseVersion()) || base < Self->SnapshotManager.GetLowWatermark()
-                    || base >= Self->Pipeline.GetUnreadableEdge()) {
+                    || (!Self->IsFollower() && base >= Self->Pipeline.GetUnreadableEdge())) {
                 Self->HnswCacheMemoryTracker->ResetDemand(entry.MemoryOwner);
                 Retry = true;
                 return true;
@@ -386,7 +541,9 @@ namespace NKikimr::NDataShard {
                 if (InitialBuild) {
                     --entry.InitialBuildAttemptsLeft;
                 }
-                Self->TrackHnswOpenTransactions(LocalTid, txc.DB, IndexId);
+                if (!Self->IsFollower()) {
+                    Self->TrackHnswOpenTransactions(LocalTid, txc.DB, IndexId);
+                }
                 if (Self->IsHnswBuildCurrent(LocalTid, Self->GetHnswBuildToken(LocalTid, IndexId), IndexId)) {
                     Self->StartHnswSnapshotScan(LocalTid, table, base, txc, {}, IndexId);
                 } else {
@@ -432,9 +589,6 @@ namespace NKikimr::NDataShard {
                                                          const Ydb::Table::VectorIndexSettings& settings, bool useCachedHnswParameters,
                                                          TRowVersion readVersion, TPathId indexId) const {
         indexId = ResolveHnswIndexId(localTid, indexId);
-        if (IsFollower()) {
-            return {};
-        }
         const auto* it = FindHnswIndexEntry(localTid, indexId);
         if (!it) {
             return {};
@@ -456,7 +610,7 @@ namespace NKikimr::NDataShard {
 
     void TDataShard::RequestHnswIndexBuild(ui32 localTid, ui32 vectorColumnTag,
         const Ydb::Table::VectorIndexSettings& settings, TPathId indexId) {
-        if (!AppData()->FeatureFlags.GetEnableHnswIndex() || IsFollower() || IsStopping() || State != TShardState::Ready) {
+        if (!CanBuildHnswIndex()) {
             return;
         }
         const auto* metadata = FindHnswIndexInfo(localTid, indexId);
@@ -489,7 +643,7 @@ namespace NKikimr::NDataShard {
     bool TDataShard::TryStartHnswIndexBuild(ui32 localTid, ui32 vectorColumnTag,
                                             const Ydb::Table::VectorIndexSettings& settings, TRowVersion baseVersion, TPathId indexId) {
         indexId = ResolveHnswIndexId(localTid, indexId);
-        if (IsFollower() || IsStopping() || State != TShardState::Ready || !AppData()->FeatureFlags.GetEnableHnswIndex()) {
+        if (!CanBuildHnswIndex()) {
             return false;
         }
         const auto* metadata = FindHnswIndexInfo(localTid, indexId);
@@ -749,7 +903,7 @@ namespace NKikimr::NDataShard {
         if (buildToken && !IsHnswBuildCurrent(localTid, buildToken, indexId)) {
             return;
         }
-        if (IsFollower() || IsStopping() || State != TShardState::Ready || !AppData()->FeatureFlags.GetEnableHnswIndex()) {
+        if (!CanBuildHnswIndex()) {
             InvalidateHnswIndex(localTid, indexId);
             DeferHnswIndexBuild(localTid, TDuration::Zero(), indexId);
             return;
@@ -1174,7 +1328,7 @@ namespace NKikimr::NDataShard {
 
     void TDataShard::ScheduleHnswRebuild(ui32 localTid, TPathId indexId) {
         indexId = ResolveHnswIndexId(localTid, indexId);
-        if (!AppData()->FeatureFlags.GetEnableHnswIndex() || IsFollower()) {
+        if (!CanBuildHnswIndex()) {
             return;
         }
         auto* cached = FindHnswIndexEntry(localTid, indexId);

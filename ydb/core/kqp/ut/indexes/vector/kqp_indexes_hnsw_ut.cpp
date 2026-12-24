@@ -1,5 +1,7 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/base/tablet_vector_read_pipecache.h>
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
@@ -27,6 +29,92 @@ TDataQueryResult ExecuteDataQuery(TSession& session, const TString& query) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
+    Y_UNIT_TEST(HnswStaleReadsDistributeAcrossFollowers) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableTableServiceConfig()->SetEnableVectorSearchActor(true);
+        config.MutableMemoryControllerConfig()->SetSharedCacheMinBytes(64_MB);
+        config.MutableMemoryControllerConfig()->SetSharedCacheMaxBytes(64_MB);
+        TKikimrRunner kikimr{TKikimrSettings(config).SetEnableHnswIndex(true)
+            .SetNeedsStatsCollectors(true).SetUseRealThreads(false)};
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+        auto scheme = [&](const TString& query) {
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).ExtractValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        scheme(R"(
+            CREATE TABLE `/Root/HnswRouting` (pk Uint64 NOT NULL, emb String, PRIMARY KEY (pk),
+                INDEX idx GLOBAL USING hnsw ON (emb)
+                WITH (distance=euclidean, vector_type=float, vector_dimension=2,
+                      levels=1, clusters=1, min_rows=1));
+        )");
+        const auto write = kikimr.RunCall([&] { return ExecuteDataQuery(session, R"(
+            UPSERT INTO `/Root/HnswRouting` (pk, emb) VALUES
+                (1u, Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector")),
+                (2u, Untag(Knn::ToBinaryStringFloat([2.0f, 0.0f]), "FloatVector"));
+        )"); });
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        scheme(R"(
+            ALTER TABLE `/Root/HnswRouting/idx/indexImplPostingTable`
+                SET (READ_REPLICAS_SETTINGS = "PER_AZ:3");
+        )");
+        runtime.SimulateSleep(TDuration::Seconds(2));
+
+        THashSet<TActorId> vectorCaches;
+        for (ui32 i = 0; i < VectorReadFollowerPipeCacheCount; ++i) {
+            const auto actor = runtime.GetLocalServiceId(MakeVectorReadFollowerPipeCacheID(i));
+            UNIT_ASSERT(actor && vectorCaches.insert(actor).second);
+        }
+        THashMap<TActorId, TActorId> selectedCaches;
+        THashSet<ui32> followers;
+        bool stale = true;
+        auto observer = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvPipeCache::TEvForward::EventType) {
+                const auto* read = dynamic_cast<const TEvDataShard::TEvRead*>(ev->Get<TEvPipeCache::TEvForward>()->Ev.Get());
+                if (read && read->Record.HasVectorTopK() && read->Record.GetVectorTopK().HasHnswIndexId()) {
+                    const auto cache = ev->GetRecipientRewrite();
+                    UNIT_ASSERT_VALUES_EQUAL(vectorCaches.contains(cache), stale);
+                    const auto [it, inserted] = selectedCaches.emplace(ev->Sender, cache);
+                    UNIT_ASSERT(inserted || it->second == cache);
+                }
+            } else if (ev->GetTypeRewrite() == TEvPipeCache::TEvUnlink::EventType) {
+                if (const auto* selected = selectedCaches.FindPtr(ev->Sender)) {
+                    UNIT_ASSERT_VALUES_EQUAL(ev->GetRecipientRewrite(), *selected);
+                }
+            } else if (ev->GetTypeRewrite() == TEvDataShard::TEvRead::EventType) {
+                const auto& read = ev->Get<TEvDataShard::TEvRead>()->Record;
+                if (read.HasVectorTopK() && read.GetVectorTopK().HasHnswIndexId()) {
+                    const auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ev->GetRecipientRewrite()));
+                    if (shard && shard->IsFollower()) {
+                        UNIT_ASSERT(stale);
+                        followers.insert(shard->FollowerId());
+                    }
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+        Y_DEFER { runtime.SetObserverFunc(observer); };
+
+        auto search = [&](const TTxSettings& tx) {
+            const auto result = kikimr.RunCall([&] { return session.ExecuteDataQuery(R"(
+                SELECT pk FROM `/Root/HnswRouting` VIEW idx
+                ORDER BY Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([1.0f, 0.0f])) LIMIT 1;
+            )", TTxControl::BeginTx(tx).CommitTx()).ExtractValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), "[[1u]]");
+        };
+        for (ui32 i = 0; i < 48 && followers.size() < 2; ++i) {
+            search(TTxSettings::StaleRO());
+            runtime.SimulateSleep(TDuration::MilliSeconds(200));
+        }
+        UNIT_ASSERT_GE(followers.size(), 2u);
+        stale = false;
+        const size_t reads = selectedCaches.size();
+        search(TTxSettings::SnapshotRO());
+        UNIT_ASSERT_GT(selectedCaches.size(), reads);
+    }
+
     void CheckRankedScoreTransport(TStringBuf metricDDL, TStringBuf metricFunction, bool ascending, bool enableScoreTransport = true) {
         const bool innerProduct = metricFunction == "Knn::InnerProductSimilarity";
         const bool cosine = metricFunction == "Knn::CosineDistance" || metricFunction == "Knn::CosineSimilarity";

@@ -53,6 +53,7 @@
 #include <ydb/core/tablet/tablet_pipe_client_cache.h>
 #include <ydb/core/tablet/tablet_counters.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
+#include <ydb/core/tablet_flat/flat_redo_observer.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tablet_flat/tablet_flat_executor.h>
 #include <ydb/core/tablet_flat/flat_page_iface.h>
@@ -173,6 +174,7 @@ struct TIndexBuildUploadTarget {
 class TDataShard
     : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TDataShard>>
     , public NTabletFlatExecutor::TTabletExecutedFlat
+    , private NTable::IRedoObserver
 {
     class TTxStopGuard;
     class TTxGetShardState;
@@ -2095,6 +2097,7 @@ public:
     void CheckHnswBuildGates(const TActorContext& ctx);
     TInstant NextHnswBuildGateCheck;
     void TrackHnswOpenTransactions(ui32 localTid, const NTable::TDatabase& db, TPathId indexId = {});
+    bool CanBuildHnswIndex() const;
     TRowVersion GetHnswBuildVersion() const;
     void StartHnswSnapshotScan(ui32 localTid, TUserTable::TCPtr table, TRowVersion base,
         TTransactionContext& txc, THnswSnapshotScanCallback finish = {}, TPathId indexId = {},
@@ -2102,6 +2105,7 @@ public:
     void Handle(TEvPrivate::TEvRebuildHnswIndex::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvStartHnswSnapshotScan::TPtr& ev, const TActorContext& ctx);
     class TTxRebuildHnswIndex;
+    class TTxScanFollowerHnswIndex;
 
     void DeferHnswIndexBuild(ui32 localTid, TDuration delay, TPathId indexId = {}, bool keepDemand = false) {
         if (auto* entry = FindHnswIndexEntry(localTid, indexId)) {
@@ -2345,6 +2349,15 @@ public:
     void OnRejectProbabilityRelaxed() override;
     void OnFollowersCountChanged() override;
     void OnFollowerDataUpdated() override;
+    NTable::IRedoObserver* GetFollowerRedoObserver() override;
+    void OnFollowerPartsReplaced(ui32 localTid) override;
+    void InvalidateFollowerHnswTable(ui32 localTid);
+    void OnRedoUpdate(ui32 localTid, NTable::ERowOp, TArrayRef<const TRawTypeValue>,
+        TArrayRef<const NTable::TUpdateOp>, TArrayRef<const NPageCollection::TMemGlob>,
+        TRowVersion, ui64 txId, ui32) override;
+    void OnRedoCommit(ui32 localTid, ui64, TRowVersion) override;
+    void OnRedoRemove(ui32, ui64) override {}
+    void OnTruncate(ui32 localTid) override;
     ui64 GetMemoryUsage() const override;
 
     bool HasPipeServer(const TActorId& pipeServerId);
@@ -3342,7 +3355,7 @@ private:
     // logical index path id. Multiple indexes may use the same embedding column.
     //
     // Committed leader writes maintain versioned per-key deltas. Followers
-    // retain the scan path until graph replication and readiness are implemented.
+    // build from their local rows and invalidate on changes to those rows.
     struct THnswIndexCacheEntry {
         TString GraphKey;
         static constexpr ui64 PendingTransactionBytes = 256;

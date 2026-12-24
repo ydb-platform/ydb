@@ -29,6 +29,7 @@ ydb/core/tx/schemeshard/ut_ttl TSchemeShardColumnTableTTL.AlterColumnTable_Negat
 ydb/core/tx/schemeshard/ut_ttl TSchemeShardTTLTests.ConditionalEraseRemovesRowWithNullEmbedding
 ydb/core/tx/schemeshard/ut_ttl unittest.[*/*] chunk
 ydb/core/tx/tx_proxy/ut_base_tenant TSubDomainTest.CoordinatorRunAtSubdomainNodeWhenAvailable
+ydb/core/viewer/tests test.py.TestViewer.test_topic_data_cdc
 ydb/core/viewer/ut Viewer.TabletMerging
 ydb/library/yql/providers/common/http_gateway/ut_large unittest.sole chunk
 ydb/library/yql/providers/generic/connector/tests/datasource/mysql py3test.sole chunk

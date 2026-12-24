@@ -599,6 +599,28 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         return tabletId;
     }
 
+    void WaitForPhysicalTabletRemoval(TTestActorRuntime& runtime, ui64 hive, ui64 tabletId) {
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto deadline = runtime.GetCurrentTime() + TDuration::Seconds(10);
+        for (;;) {
+            auto query = MakeHolder<TEvTablet::TEvLocalMKQL>();
+            query->Record.MutableProgram()->MutableProgram()->SetText(TStringBuilder()
+                << "((let row (SelectRow 'Tablet '('('ID (Uint64 '" << tabletId << "))) '('ID)))"
+                << "(return (AsList (SetResult 'row row))))");
+            runtime.SendToPipe(hive, edge, query.Release(), 0, GetPipeConfigWithRetries());
+            const auto reply = runtime.GrabEdgeEventRethrow<TEvTablet::TEvLocalMKQLResponse>(edge);
+            const auto& record = reply->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(record.GetStatus(), NKikimrProto::OK, record.ShortDebugString());
+            const auto& result = record.GetExecutionEngineEvaluatedResponse().GetValue().GetStruct(0);
+            UNIT_ASSERT(result.HasOptional());
+            if (!result.GetOptional().HasOptional()) {
+                return;
+            }
+            UNIT_ASSERT_C(runtime.GetCurrentTime() < deadline, "Hive did not delete tablet " << tabletId);
+            runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        }
+    }
+
     bool SendDeleteTestTablet(TTestActorRuntime &runtime, ui64 hiveTablet,
             THolder<TEvHive::TEvDeleteTablet> ev, ui32 nodeIndex = 0,
             std::optional<NKikimrProto::EReplyStatus> expectedStatus = NKikimrProto::OK) {
@@ -3882,6 +3904,83 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(reply.ResultsSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(reply.GetResults(0).GetStatus(), NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(reply.GetResults(0).GetTabletID(), tablet);
+    }
+
+    Y_UNIT_TEST(TestBackupCreateFenceSurvivesRestart) {
+        TTestBasicRuntime runtime;
+        Setup(runtime, true, 1, [](TAppPrepare& app) {
+            app.FeatureFlags.SetEnablePacedBackupExport(true);
+        });
+        const ui64 hive = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        const auto sender = runtime.AllocateEdgeActor();
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hive, TTabletTypes::Hive), &CreateDefaultHive);
+
+        auto create = [&](ui64 index, ui64 generation, ui64 round, bool batch = true) {
+            auto request = MakeHolder<TEvHive::TEvCreateTablet>(owner, index, TTabletTypes::Dummy, BINDED_CHANNELS);
+            if (batch) {
+                request->Record.SetCount(1);
+                request->Record.SetIsBackup(true);
+                if (generation) {
+                    request->Record.MutableBackupCreateSeqNo()->SetGeneration(generation);
+                    request->Record.MutableBackupCreateSeqNo()->SetRound(round);
+                }
+            }
+            runtime.SendToPipe(hive, sender, request.Release(), 0, GetPipeConfigWithRetries());
+            const auto response = runtime.GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(sender)->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), NKikimrProto::OK);
+            if (!batch) {
+                return std::pair{response.GetStatus(), ui64(response.GetTabletID())};
+            }
+            UNIT_ASSERT_VALUES_EQUAL(response.ResultsSize(), 1);
+            const auto& member = response.GetResults(0);
+            UNIT_ASSERT_VALUES_EQUAL(member.GetOwnerIdx(), index);
+            return std::pair{member.GetStatus(), ui64(member.GetTabletID())};
+        };
+        auto advance = [&](ui64 generation, ui64 round) {
+            auto request = MakeHolder<TEvHive::TEvAdvanceBackupCreateFence>();
+            request->Record.SetOwner(owner);
+            request->Record.MutableSeqNo()->SetGeneration(generation);
+            request->Record.MutableSeqNo()->SetRound(round);
+            runtime.SendToPipe(hive, sender, request.Release(), 0, GetPipeConfigWithRetries());
+            const auto reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvAdvanceBackupCreateFenceReply>(sender);
+            const auto& ack = reply->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(ack.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(ack.GetOrigin(), hive);
+            UNIT_ASSERT_VALUES_EQUAL(ack.GetOwner(), owner);
+            UNIT_ASSERT_VALUES_EQUAL(ack.GetSeqNo().GetGeneration(), generation);
+            UNIT_ASSERT_VALUES_EQUAL(ack.GetSeqNo().GetRound(), round);
+        };
+
+        const auto original = create(41, 1, 1);
+        UNIT_ASSERT_VALUES_EQUAL(original.first, NKikimrProto::OK);
+        UNIT_ASSERT(original.second);
+        UNIT_ASSERT(create(41, 1, 1) == original);
+        auto erase = MakeHolder<TEvHive::TEvDeleteTablet>();
+        erase->Record.SetShardOwnerId(owner);
+        erase->Record.AddShardLocalIdx(41);
+        erase->Record.AddTabletID(original.second);
+        runtime.SendToPipe(hive, sender, erase.Release(), 0, GetPipeConfigWithRetries());
+        UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEventRethrow<TEvHive::TEvDeleteTabletReply>(sender)->Get()->Record.GetStatus(), NKikimrProto::OK);
+        WaitForPhysicalTabletRemoval(runtime, hive, original.second);
+        UNIT_ASSERT_VALUES_EQUAL(create(41, 1, 1).first, NKikimrProto::TRYLATER);
+
+        // Key 42 has never been created. Cancel can finish even if its first
+        // create is still in transit. An older fence must not undo the newer one.
+        advance(2, 5);
+        advance(2, 3);
+        RebootTablet(runtime, hive, sender);
+        UNIT_ASSERT_VALUES_EQUAL(create(42, 2, 4).first, NKikimrProto::TRYLATER);
+        UNIT_ASSERT_VALUES_EQUAL(create(42, 0, 0).first, NKikimrProto::TRYLATER);
+        UNIT_ASSERT_VALUES_EQUAL(create(43, 2, 6).first, NKikimrProto::OK);
+        // A live export whose first request arrived behind another export
+        // retries its own missing key with a fresh sequence number.
+        UNIT_ASSERT_VALUES_EQUAL(create(44, 2, 5).first, NKikimrProto::TRYLATER);
+        const auto retried = create(44, 2, 7);
+        UNIT_ASSERT_VALUES_EQUAL(retried.first, NKikimrProto::OK);
+        UNIT_ASSERT(retried.second);
+        UNIT_ASSERT(create(44, 2, 5) == retried);
+        UNIT_ASSERT_VALUES_EQUAL(create(41, 0, 0, false).first, NKikimrProto::OK);
     }
 
     Y_UNIT_TEST(TestCreateTabletBatchValidation) {

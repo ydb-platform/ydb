@@ -16,6 +16,7 @@
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/util/pb.h>
+#include <ydb/library/actors/core/log.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -5149,6 +5150,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         rowset.GetValueOrDefault<Schema::Exports::EnableTableChecksum>(false);
                     exportInfo->EnablePermissions = rowset.GetValueOrDefault<Schema::Exports::EnablePermissions>(false);
                     exportInfo->IncludeIndexData = rowset.GetValueOrDefault<Schema::Exports::IncludeIndexData>(false);
+                    exportInfo->Paced = rowset.GetValueOrDefault<Schema::Exports::Paced>(false);
+                    exportInfo->PrepareStarted = TInstant::MilliSeconds(rowset.GetValueOrDefault<Schema::Exports::PrepareStartedMs>());
 
                     if (rowset.HaveValue<Schema::Exports::ExportMetadata>()) {
                         exportInfo->ExportMetadata = rowset.GetValue<Schema::Exports::ExportMetadata>();
@@ -5210,6 +5213,45 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     if (!rowset.Next()) {
                         return false;
                     }
+                }
+            }
+        }
+
+        {
+            using TPrepared = Schema::ExportPreparedTabletBatches;
+            auto rows = db.Table<TPrepared>().Range().Select();
+            if (!rows.IsReady()) {
+                return false;
+            }
+            while (!rows.EndOfSet()) {
+                auto& info = *Self->Exports.at(rows.GetValue<TPrepared::ExportId>());
+                auto& item = info.Items.at(rows.GetValue<TPrepared::ItemIdx>());
+                const auto batchIdx = rows.GetValue<TPrepared::BatchIdx>();
+                YDB_LOG_ENSURE(item.PreparedTablets.size() == batchIdx,
+                    {"schemeshard_id", Self->TabletID()},
+                    {"export_id", info.Id},
+                    {"item_idx", rows.GetValue<TPrepared::ItemIdx>()},
+                    {"batch_idx", batchIdx},
+                    {"expected_batch_idx", item.PreparedTablets.size()});
+                auto& batch = item.PreparedTablets.emplace_back(rows.GetValue<TPrepared::Batch>());
+                ui32 pending = 0;
+                for (const auto& slot : batch.GetTablets()) {
+                    if (slot.GetTabletId()) {
+                        info.PreparedTabletIds.insert(slot.GetTabletId());
+                    }
+                    pending += slot.GetState() == NExportPrepare::TBatch::Pending;
+                }
+                if (info.State == TExportInfo::EState::PrepareCopyTables) {
+                    info.PendingCreateCount += pending;
+                    Self->TabletCounters->Simple()[COUNTER_PREPARE_COPY_PENDING_METADATA].Add(pending);
+                }
+                if (batchIdx == 0) {
+                    info.PreparedItemsBySource.emplace(item.SourcePathId, rows.GetValue<TPrepared::ItemIdx>());
+                    Self->PreparedBackupPaths.emplace(TPathId(Self->TabletID(), batch.GetCreate().GetObjectId()),
+                        std::make_pair(rows.GetValue<TPrepared::ExportId>(), rows.GetValue<TPrepared::ItemIdx>()));
+                }
+                if (!rows.Next()) {
+                    return false;
                 }
             }
         }

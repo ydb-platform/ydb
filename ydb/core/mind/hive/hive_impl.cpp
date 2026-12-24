@@ -66,7 +66,9 @@ void THive::Handle(TEvHive::TEvCreateTablet::TPtr& ev) {
     const bool validIndices = batch
         ? ValidCreateBatch(rec, CurrentConfig.GetMaxCreateTabletBatchSize())
         : rec.HasOwnerIdx();
-    if (rec.HasOwner() && validIndices && rec.HasTabletType() && rec.BindedChannelsSize() != 0) {
+    const bool validBackupSeqNo = !rec.HasBackupCreateSeqNo() || (batch && rec.GetIsBackup()
+        && rec.GetBackupCreateSeqNo().GetGeneration() && rec.GetBackupCreateSeqNo().GetRound());
+    if (rec.HasOwner() && validIndices && validBackupSeqNo && rec.HasTabletType() && rec.BindedChannelsSize() != 0) {
         YDB_LOG_DEBUG("Handle TEvHive::TEvCreateTablet:",
             {"logPrefix", GetLogPrefix()},
             {"tabletType", rec.GetTabletType()},
@@ -4435,6 +4437,7 @@ void THive::PushProcessIncomingEvent() {
 void THive::ProcessEvent(std::unique_ptr<IEventHandle> event) {
     TAutoPtr ev = event.release();
     switch (ev->GetTypeRewrite()) {
+        hFunc(TEvHive::TEvAdvanceBackupCreateFence, Handle);
         hFunc(TEvHive::TEvCreateTablet, Handle);
         hFunc(TEvHive::TEvAdoptTablet, Handle);
         hFunc(TEvHive::TEvStopTablet, Handle);
@@ -4572,6 +4575,7 @@ STFUNC(THive::StateWork) {
         ResponsivenessPinger->OnAnyEvent();
 
     switch (ev->GetTypeRewrite()) {
+        fFunc(TEvHive::TEvAdvanceBackupCreateFence::EventType, EnqueueIncomingEvent);
         fFunc(TEvHive::TEvCreateTablet::EventType, EnqueueIncomingEvent);
         fFunc(TEvHive::TEvAdoptTablet::EventType, EnqueueIncomingEvent);
         fFunc(TEvHive::TEvStopTablet::EventType, EnqueueIncomingEvent);

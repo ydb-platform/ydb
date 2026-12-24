@@ -321,6 +321,8 @@ enum ESimpleCounters {
     COUNTER_CDC_AGGREGATOR_COUNT_DEPRECATED = 246 [deprecated = true];
 
     COUNTER_IN_FLIGHT_OPS_TxPrepareVectorIndex = 247 [(CounterOpts) = {Name: "InFlightOps/PrepareVectorIndex"}];
+    COUNTER_PREPARE_COPY_PENDING_METADATA = 248 [(CounterOpts) = {Name: "PrepareCopyTable/PendingMetadata"}];
+    COUNTER_BACKUP_CREATE_BATCHES_IN_FLIGHT = 249 [(CounterOpts) = {Name: "BackupCreate/RequestsInFlight"}];
 }
 
 enum ECumulativeCounters {
@@ -546,6 +548,10 @@ enum ECumulativeCounters {
     // changes seed every shard, so nonzero = seeding bug; a lost report keeps
     // its entry (zeroed values) and is not counted.
     COUNTER_DESCRIBE_TABLE_ZERO_FILLED_STATS_ELEMENTS = 156 [(CounterOpts) = {Name: "Describe/TableZeroFilledStatsElements"}];
+    COUNTER_PREPARE_COPY_CREATED = 157 [(CounterOpts) = {Name: "PrepareCopyTable/Created"}];
+    COUNTER_BACKUP_CREATE_BATCHES = 158 [(CounterOpts) = {Name: "BackupCreate/RequestsSent"}];
+    COUNTER_BACKUP_CREATE_ITEMS = 159 [(CounterOpts) = {Name: "BackupCreate/ItemsSent"}];
+    COUNTER_BACKUP_CREATE_SPARSE_BATCHES = 160 [(CounterOpts) = {Name: "BackupCreate/SparseRequests"}];
 }
 
 enum EPercentileCounters {
@@ -706,6 +712,21 @@ enum EPercentileCounters {
         Ranges: { Value: 65536    Name: "65536"  }
         Ranges: { Value: 131072   Name: "131072" }
     }];
+    COUNTER_PREPARE_COPY_DURATION_MS = 9 [(CounterOpts) = {
+        Name: "PrepareCopyTable/DurationMs"
+        Ranges: { Value: 1       Name: "1 ms" }
+        Ranges: { Value: 4       Name: "4 ms" }
+        Ranges: { Value: 16      Name: "16 ms" }
+        Ranges: { Value: 64      Name: "64 ms" }
+        Ranges: { Value: 250     Name: "250 ms" }
+        Ranges: { Value: 1000    Name: "1 s" }
+        Ranges: { Value: 4000    Name: "4 s" }
+        Ranges: { Value: 16000   Name: "16 s" }
+        Ranges: { Value: 64000   Name: "64 s" }
+        Ranges: { Value: 256000  Name: "256 s" }
+        Ranges: { Value: 1024000 Name: "1024 s" }
+    }];
+    COUNTER_BACKUP_CREATE_ATTEMPT_TIME_US = 10 [(CounterOpts) = {Name: "BackupCreate/AttemptTimeUs"}];
 }
 
 enum ETxTypes {

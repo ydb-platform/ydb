@@ -10,6 +10,82 @@
 namespace NKikimr {
 namespace NHive {
 
+namespace {
+
+using TBackupCreateOrder = std::pair<ui64, ui64>;
+
+TBackupCreateOrder BackupCreateOrder(const NKikimrTx::TMessageSeqNo& seqNo) {
+    return {seqNo.GetGeneration(), seqNo.GetRound()};
+}
+
+bool ReadBackupCreateFence(NIceDb::TNiceDb& db, ui64 owner, TBackupCreateOrder& fence) {
+    using TTable = Schema::BackupCreateFence;
+    auto row = db.Table<TTable>().Key(owner).Select<TTable::Generation, TTable::Round>();
+    if (!row.IsReady()) {
+        return false;
+    }
+    if (!row.EndOfSet()) {
+        fence = {row.GetValue<TTable::Generation>(), row.GetValue<TTable::Round>()};
+    }
+    return true;
+}
+
+} // namespace
+
+class TTxAdvanceBackupCreateFence : public TTransactionBase<THive> {
+    TEvHive::TEvAdvanceBackupCreateFence::TPtr Request;
+
+public:
+    TTxAdvanceBackupCreateFence(THive* hive, TEvHive::TEvAdvanceBackupCreateFence::TPtr request)
+        : TBase(hive)
+        , Request(std::move(request))
+    {}
+
+    TTxType GetTxType() const override {
+        return NHive::TXTYPE_ADVANCE_BACKUP_CREATE_FENCE;
+    }
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        const auto& request = Request->Get()->Record;
+        NIceDb::TNiceDb db(txc.DB);
+        TBackupCreateOrder fence;
+        if (!ReadBackupCreateFence(db, request.GetOwner(), fence)) {
+            return false;
+        }
+        const auto next = BackupCreateOrder(request.GetSeqNo());
+        if (next > fence) {
+            using TTable = Schema::BackupCreateFence;
+            db.Table<TTable>().Key(request.GetOwner()).Update(
+                NIceDb::TUpdate<TTable::Generation>(next.first),
+                NIceDb::TUpdate<TTable::Round>(next.second));
+        }
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        const auto& request = Request->Get()->Record;
+        auto reply = MakeHolder<TEvHive::TEvAdvanceBackupCreateFenceReply>();
+        reply->Record.SetStatus(NKikimrProto::OK);
+        reply->Record.SetOrigin(Self->TabletID());
+        reply->Record.SetOwner(request.GetOwner());
+        *reply->Record.MutableSeqNo() = request.GetSeqNo();
+        ctx.Send(Request->Sender, reply.Release(), 0, Request->Cookie);
+    }
+};
+
+void THive::Handle(TEvHive::TEvAdvanceBackupCreateFence::TPtr& ev) {
+    const auto& request = ev->Get()->Record;
+    if (!request.GetOwner() || !request.GetSeqNo().GetGeneration() || !request.GetSeqNo().GetRound()) {
+        auto reply = MakeHolder<TEvHive::TEvAdvanceBackupCreateFenceReply>();
+        reply->Record.SetStatus(NKikimrProto::ERROR);
+        reply->Record.SetOrigin(TabletID());
+        reply->Record.SetOwner(request.GetOwner());
+        Send(ev->Sender, reply.Release(), 0, ev->Cookie);
+        return;
+    }
+    Execute(new TTxAdvanceBackupCreateFence(this, std::move(ev)));
+}
+
 class TTxCreateTablet : public TTransactionBase<THive> {
     NKikimrHive::TEvCreateTablet RequestData;
     const ui64 OwnerId;
@@ -41,6 +117,7 @@ class TTxCreateTablet : public TTransactionBase<THive> {
 
     NKikimrHive::EBalancerPolicy BalancerPolicy;
     bool IsBackup = false;
+    bool StaleBackupAttempt = false;
 
     TSideEffects SideEffects;
 
@@ -390,6 +467,20 @@ public:
         if (!BatchIndices.empty() && !ReadReplayParameters(db)) {
             return false;
         }
+        if (IsBackup && !BatchIndices.empty()) {
+            TBackupCreateOrder fence;
+            if (!ReadBackupCreateFence(db, OwnerId, fence)) {
+                return false;
+            }
+            const auto attempt = BackupCreateOrder(RequestData.GetBackupCreateSeqNo());
+            StaleBackupAttempt = fence.first && attempt <= fence;
+            if (attempt > fence) {
+                using TTable = Schema::BackupCreateFence;
+                db.Table<TTable>().Key(OwnerId).Update(
+                    NIceDb::TUpdate<TTable::Generation>(attempt.first),
+                    NIceDb::TUpdate<TTable::Round>(attempt.second));
+            }
+        }
         for (const auto& domain : AllowedDomains) {
             if (!Self->SeenDomain(domain)) {
                 ++Self->ConfigurationGeneration;
@@ -581,6 +672,12 @@ public:
                 }
                 return;
             }
+        }
+        // Existing keys and redirects above remain idempotent. Only creating
+        // a missing tablet requires a fresh attempt from the current owner.
+        if (StaleBackupAttempt) {
+            ReplyToSender(NKikimrProto::TRYLATER);
+            return;
         }
         if (BatchReply && TabletCategory.HasTabletCategoryID()) {
             const auto category = Self->TabletCategories.find(TabletCategory.GetTabletCategoryID());

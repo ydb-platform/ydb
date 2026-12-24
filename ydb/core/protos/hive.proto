@@ -1,4 +1,5 @@
 import "ydb/library/actors/protos/actors.proto";
+import "ydb/core/protos/tx.proto";
 import "ydb/core/protos/base.proto";
 import "ydb/core/protos/tablet.proto";
 import "ydb/core/protos/subdomains.proto";
@@ -123,6 +124,9 @@ message TEvCreateTablet {
     optional bool IsBackup = 27 [default = false];
     optional uint32 BackupPileId = 28; // BSC-owned BlobDepot pinned to this bridge pile
     optional uint64 BackupPileAddedGeneration = 29;
+    // Identifies this attempt within the owner's stream of prepared backup creates.
+    optional NKikimrTx.TMessageSeqNo BackupCreateSeqNo = 32;
+
     // Exactly one addressing mode: OwnerIdx + Count, or a nonempty OwnerIdxs.
     // OwnerIdx alone retains the single-tablet update-or-create semantics.
     optional uint32 Count = 30;
@@ -137,6 +141,19 @@ message TEvCreateTablet {
     optional bool AllowFollowerPromotion = 12 [default = false]; // DEPRECATED
     optional bool CrossDataCenterFollowers = 13 [default = false]; // enable to make followers automatically in every DC (one follower per one datacenter) - DEPRECATED
     optional uint32 CrossDataCenterFollowerCount = 15; // follower count per one datacenter - DEPRECATED
+}
+
+// Retire create attempts up to and including SeqNo before releasing their keys.
+message TEvAdvanceBackupCreateFence {
+    optional fixed64 Owner = 1;
+    optional NKikimrTx.TMessageSeqNo SeqNo = 2;
+}
+
+message TEvAdvanceBackupCreateFenceReply {
+    optional NKikimrProto.EReplyStatus Status = 1;
+    optional fixed64 Origin = 2;
+    optional fixed64 Owner = 3;
+    optional NKikimrTx.TMessageSeqNo SeqNo = 4;
 }
 
 message TEvLookupTablet {

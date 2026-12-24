@@ -122,6 +122,7 @@ namespace NKikimr {
     struct TFakeHiveState : TThrRefBase {
         TMap<std::pair<ui64, ui64>, TFakeHiveTabletInfo> Tablets;
         TMap<ui64, std::pair<ui64, ui64>> TabletIdToOwner;
+        TMap<ui64, std::pair<ui64, ui64>> BackupCreateFences;
         TMap<ui64, ui64> TabletIdToHive;
         ui64 NextTabletId;
         ui64 NextHiveNextTabletId;

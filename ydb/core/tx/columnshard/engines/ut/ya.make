@@ -49,23 +49,11 @@ SRCS(
     ut_scan_cursor.cpp
     ut_script.cpp
     ut_minmax_index.cpp
-    ut_bloom_ngram_size.cpp
     ut_index_absent_column.cpp
     ut_sync_portion_index_reuse.cpp
     ut_portion_blob_validation.cpp
     ut_predicate_ranges_builder.cpp
     ut_index_info_schema_diff.cpp
-<<<<<<< HEAD
-=======
-    ut_shared_schema_cache.cpp
-    ut_loaded_key_ranges.cpp
-    ut_cleanup_tables.cpp
-    ut_index_key_order.cpp
-    ut_index_portions_by_last_key.cpp
-    ut_insert_write_id.cpp
-    ut_shard_data_stats.cpp
-    ut_blob_manager_deletion.cpp
->>>>>>> 5101246e784 (YDBBUGS-1415: Rebuild incompatible bloom index chunks (#58401))
     helper.cpp
 )
 

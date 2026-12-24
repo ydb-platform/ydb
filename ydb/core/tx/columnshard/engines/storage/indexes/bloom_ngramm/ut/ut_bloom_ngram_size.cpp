@@ -18,8 +18,6 @@ namespace NKikimr::NOlap::NTest {
 namespace {
 
 constexpr ui32 ValueColumnId = 2;
-<<<<<<< HEAD:ydb/core/tx/columnshard/engines/ut/ut_bloom_ngram_size.cpp
-=======
 constexpr ui32 NgramIndexId = 1001;
 constexpr double FalsePositiveProbability = 0.01;
 
@@ -33,7 +31,6 @@ std::shared_ptr<NIndexes::NBloomNGramm::TIndexMeta> MakeBloom(const ui32 indexId
         NIndexes::TReadDataExtractorContainer(std::make_shared<NIndexes::TDefaultDataExtractor>()),
         NIndexes::IBitsStorageConstructor::GetDefault(), request);
 }
->>>>>>> 5101246e784 (YDBBUGS-1415: Rebuild incompatible bloom index chunks (#58401)):ydb/core/tx/columnshard/engines/storage/indexes/bloom_ngramm/ut/ut_bloom_ngram_size.cpp
 
 ISnapshotSchema::TPtr MakeSchema() {
     NKikimrSchemeOp::TColumnTableSchema proto;

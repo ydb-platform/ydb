@@ -17,10 +17,7 @@ END()
 
 RECURSE_FOR_TESTS(
     bits_storage
-<<<<<<< HEAD
-=======
     bloom
     bloom_ngramm
->>>>>>> 5101246e784 (YDBBUGS-1415: Rebuild incompatible bloom index chunks (#58401))
     helper
 )

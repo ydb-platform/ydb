@@ -596,9 +596,7 @@ private:
                 items.push_back(&item);
             }
         }
-        if (Options_.Version >= 3) {
-            Sort(items, [](const auto* left, const auto* right) { return left->first < right->first; });
-        }
+        Sort(items, [](const auto* left, const auto* right) { return left->first < right->first; });
         size_t index = 1;
         for (auto* item : items) {
             item->second = ++index;

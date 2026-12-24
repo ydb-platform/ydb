@@ -92,6 +92,7 @@ NActors::IActor* CreatePartitionChooserActor(TActorId parentId,
                                              NPersQueue::TTopicConverterPtr& fullConverter,
                                              const TString& sourceId,
                                              std::optional<ui32> preferedPartition,
+                                             bool isServerless,
                                              NWilson::TTraceId traceId);
 
 } // namespace NKikimr::NPQ

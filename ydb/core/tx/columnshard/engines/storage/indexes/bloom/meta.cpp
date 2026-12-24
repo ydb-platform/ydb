@@ -147,6 +147,14 @@ TConclusionStatus TBloomIndexMeta::DoCheckModificationCompatibility(const IIndex
     return TBase::CheckSameColumnsForModification(newMeta);
 }
 
+TConclusionStatus TBloomIndexMeta::DoCheckReuseCompatibility(const IIndexMeta& newMeta) const {
+    const auto& bMeta = static_cast<const TBloomIndexMeta&>(newMeta);
+    if (Request.ResolvedHashesCount() != bMeta.Request.ResolvedHashesCount()) {
+        return TConclusionStatus::Fail("cannot reuse bloom index data with a different hashes_count");
+    }
+    return TConclusionStatus::Success();
+}
+
 bool TBloomIndexMeta::DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {
     YDB_LOG_VERIFY(TBase::DoDeserializeFromProto(proto));
     YDB_LOG_VERIFY(proto.HasBloomFilter());

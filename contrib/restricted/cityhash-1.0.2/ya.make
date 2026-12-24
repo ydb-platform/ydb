@@ -18,4 +18,11 @@ SRCS(
     city.cc
 )
 
+# The ClickHouse public API depends on CityHash 1.0.2.
+PEERDIR_FROM_POLICY(
+    ALLOW
+    library/cpp/deprecated/clickhouse
+    saas/library/hash_to_block_mode
+)
+
 END()

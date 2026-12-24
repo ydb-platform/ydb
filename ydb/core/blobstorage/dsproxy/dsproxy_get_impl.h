@@ -319,10 +319,11 @@ public:
         }
     }
 
-    // The VDisk doesn't have the parts it has confirmed before. They can't become Unknown here, as it means that the VDisk
-    // is still going to answer the read request.
-    void InvalidatePartStates(ui32 orderNumber) {
-        Blackboard.InvalidatePartStates(orderNumber, TBlobState::ESituation::Lost);
+    // The parts the VDisk has confirmed before can't be relied on anymore: they are Lost when the VDisk doesn't have them,
+    // and in Error when this is not known. They can't become Unknown here, as it means that the VDisk is still going to
+    // answer the read request.
+    void InvalidatePartStates(ui32 orderNumber, TBlobState::ESituation situation) {
+        Blackboard.InvalidatePartStates(orderNumber, situation);
     }
 
     void AccelerateGet(TLogContext &logCtx, ui32 slowDisksMask,

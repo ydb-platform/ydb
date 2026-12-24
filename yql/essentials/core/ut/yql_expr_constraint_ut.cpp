@@ -970,6 +970,175 @@ Y_UNIT_TEST(Visit) {
     CheckConstraint<TMultiConstraintNode>(exprRoot, "Map", "");
 }
 
+Y_UNIT_TEST(FlatMapEmptyVariantRemapping) {
+    for (bool keepFirst : {true, false}) {
+        const auto program = Sprintf(R"((
+            (let empty (List (ListType (DataType 'String))))
+            (let rows (AsList (String 'value)))
+            (let vt (VariantType (TupleType (DataType 'String) (DataType 'String))))
+            (let result (FlatMap (Mux '(rows empty empty)) (lambda '(item) (Visit item
+                '0 (lambda '(v) %s)
+                '1 (lambda '(v) (Just (Variant v '1 vt)))
+                '2 (lambda '(v) (Just (Variant v '1 vt)))
+            ))))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) result '()))
+            (return (Commit! world sink))
+        ))", keepFirst ? "(Just (Variant v '0 vt))" : "(Nothing (OptionalType vt))");
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(program, ctx);
+        CheckConstraint<TMultiConstraintNode>(root, "FlatMap", keepFirst ? "Multi(0:{})" : "");
+        CheckConstraint<TEmptyConstraintNode>(root, "FlatMap", keepFirst ? "" : "Empty");
+    }
+}
+
+Y_UNIT_TEST(FlatMapVisitWithIdenticalHandlers) {
+    const auto program = R"((
+        (let empty (List (ListType (DataType 'String))))
+        (let rows (AsList (String 'value)))
+        (let vt (VariantType (TupleType (DataType 'String))))
+        (let handler (lambda '(v) (Just (Variant v '0 vt))))
+        (let result (FlatMap (Mux '(empty rows)) (lambda '(item)
+            (Visit item '0 handler '1 handler)
+        )))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) result '()))
+        (return (Commit! world sink))
+    ))";
+    for (const bool optimize : {false, true}) {
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(program, ctx, {.EnableOptimization = optimize});
+        CheckConstraint<TVarIndexConstraintNode>(root, optimize ? "VariantItem" : "Visit", "VarIndex(0:1)");
+    }
+}
+
+Y_UNIT_TEST(VarIndexWithConstantFieldOrBranch) {
+    TExprContext ctx;
+    TConstraintSet mapped;
+    const auto* index = ctx.MakeConstraint<TVarIndexConstraintNode>(size_t{1});
+    mapped.AddConstraint(index);
+    const TConstraintSet constant;
+    const std::vector<const TConstraintSet*> inputs{&mapped, &constant};
+    UNIT_ASSERT_VALUES_EQUAL(TVarIndexConstraintNode::MergeFields(inputs, ctx), index);
+    UNIT_ASSERT(!TVarIndexConstraintNode::MakeCommon(inputs, ctx));
+}
+
+Y_UNIT_TEST(FlatMapVariantWithEmptyPayload) {
+    const auto program = R"((
+        (let opt (OptionalType (DataType 'String)))
+        (let vt (VariantType (TupleType opt)))
+        (let result (FlatMap (AsList (String 'value)) (lambda '(item)
+            (Just (Variant (Nothing opt) '0 vt)))))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) result '()))
+        (return (Commit! world sink))
+    ))";
+    TExprContext ctx;
+    const auto root = ParseAndAnnotate(program, ctx);
+    CheckConstraint<TEmptyConstraintNode>(root, "FlatMap", "");
+    CheckConstraint<TMultiConstraintNode>(root, "FlatMap", "Multi(0:{})");
+}
+
+Y_UNIT_TEST(FlatMapDynamicVariantWithEmptyPayload) {
+    const auto program = R"((
+        (let opt (OptionalType (DataType 'String)))
+        (let vt (VariantType (TupleType opt opt)))
+        (let input (If (Bool 'true)
+            (DynamicVariant (Nothing opt) (Uint32 '0) vt)
+            (Just (Variant (Just (String 'value)) '1 vt))))
+        (let result (FlatMap input (lambda '(item) (Visit item
+            '0 (lambda '(v) (Just (Variant v '0 vt)))
+            '1 (lambda '(v) (Nothing (OptionalType vt)))
+        ))))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) result '()))
+        (return (Commit! world sink))
+    ))";
+    TExprContext ctx;
+    const auto root = ParseAndAnnotate(program, ctx);
+    CheckConstraint<TEmptyConstraintNode>(root, "FlatMap", "");
+    CheckConstraint<TMultiConstraintNode>(root, "FlatMap", "Multi(0:{})");
+}
+
+Y_UNIT_TEST(FlatMapVariantWithConstantBranch) {
+    for (const auto* body : {
+             "(Variant (Visit item '0 (lambda '(v) (String 'constant)) '1 pass '2 pass) '0 vt)",
+             "(If (Bool 'true) (Variant (String 'constant) '0 vt) (Visit item '0 other '1 mapped '2 mapped))",
+             "(IfPresent (Just (String 'constant)) mapped (Visit item '0 other '1 mapped '2 mapped))",
+         }) {
+        const auto program = Sprintf(R"((
+            (let empty (List (ListType (DataType 'String))))
+            (let rows (AsList (String 'value)))
+            (let vt (VariantType (TupleType (DataType 'String) (DataType 'String))))
+            (let pass (lambda '(v) v))
+            (let other (lambda '(v) (Variant v '1 vt)))
+            (let mapped (lambda '(v) (Variant v '0 vt)))
+            (let result (FlatMap (Mux '(rows empty empty)) (lambda '(item) (Just %s))))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) result '()))
+            (return (Commit! world sink))
+        ))", body);
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(program, ctx);
+        CheckConstraint<TEmptyConstraintNode>(root, "FlatMap", "");
+        const auto flatMap = FindNode(root, [](const auto& node) { return node->IsCallable("FlatMap"); });
+        UNIT_ASSERT(flatMap);
+        const auto* multi = flatMap->GetConstraint<TMultiConstraintNode>();
+        UNIT_ASSERT(multi && multi->GetItem(0));
+        UNIT_ASSERT(!multi->GetItem(0)->GetConstraint<TEmptyConstraintNode>());
+    }
+}
+
+Y_UNIT_TEST(FlatMapReachableVariant) {
+    for (const auto* body : {
+             "(Just (Variant (Guess item '1) '0 vt))",
+             "(Visit item '0 (lambda '(v) (Just (Variant (Nothing opt) '0 vt))) '1 mapped '2 mapped)",
+             "(FlatMap (Just item) (lambda '(x) (Just (Variant (Just (Visit x '0 (lambda '(v) (String 'constant)) '1 pass '2 pass)) '0 vt))))",
+         }) {
+        const auto program = Sprintf(R"((
+            (let empty (List (ListType (DataType 'String))))
+            (let rows (AsList (String 'value)))
+            (let opt (OptionalType (DataType 'String)))
+            (let vt (VariantType (TupleType opt (DataType 'String))))
+            (let pass (lambda '(v) v))
+            (let mapped (lambda '(v) (Just (Variant v '1 vt))))
+            (let result (FlatMap (Mux '(rows empty empty)) (lambda '(item) %s)))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) result '()))
+            (return (Commit! world sink))
+        ))", body);
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(program, ctx);
+        CheckConstraint<TEmptyConstraintNode>(root, "FlatMap", "");
+        CheckConstraint<TMultiConstraintNode>(root, "FlatMap", "Multi(0:{})");
+    }
+}
+
+Y_UNIT_TEST(SwitchWithConstantVisitBranch) {
+    const auto program = R"((
+        (let rows (AsList (String 'value)))
+        (let vt (VariantType (TupleType (DataType 'String))))
+        (let handler (lambda '(stream) (FlatMap stream (lambda '(x)
+            (Just (Variant (Visit x
+                '0 (lambda '(v) (String 'constant))
+                '1 (lambda '(v) v)
+            ) '0 vt))
+        ))))
+        (let result (FlatMap (Mux '(rows rows rows)) (lambda '(item)
+            (Collect (Switch (Iterator (AsList item)) '0
+                '('0) (lambda '(stream) stream)
+                '('1 '2) handler
+            ))
+        )))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) result '()))
+        (return (Commit! world sink))
+    ))";
+    TExprContext ctx;
+    const auto root = ParseAndAnnotate(program, ctx);
+    CheckConstraint<TVarIndexConstraintNode>(root, "Switch", "VarIndex(1:2,1:4294967295)");
+}
+
 Y_UNIT_TEST(SwitchAsFilter) {
     const auto s = R"((
 (let res (DataSink 'result))
@@ -1853,6 +2022,30 @@ Y_UNIT_TEST(PartitionsByKeysWithCondense1WithPairItemsTupleKeyAndDuplicateOut) {
     const auto exprRoot = ParseAndAnnotate(s, exprCtx);
     CheckConstraint<TUniqueConstraintNode>(exprRoot, "Skip", "Unique(({one,two}))");
     CheckConstraint<TDistinctConstraintNode>(exprRoot, "Skip", "Distinct(({one,two}))");
+}
+
+Y_UNIT_TEST(ShuffleByKeysWithConstantVisitBranch) {
+    for (const bool variant : {true, false}) {
+        const auto program = Sprintf(R"((
+            (let rows (AsList (String 'value)))
+            (let empty (List (ListType (DataType 'String))))
+            (let vt (VariantType (TupleType (DataType 'String))))
+            (let result (FlatMap (Mux '(rows empty)) (lambda '(item) (block '(
+                (let value (Visit item '0 (lambda '(v) (String 'constant)) '1 (lambda '(v) v)))
+                (return (ShuffleByKeys (AsList item)
+                    (lambda '(key) (String 'key))
+                    (lambda '(group) (AsList %s))
+                ))
+            )))))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) result '()))
+            (return (Commit! world sink))
+        ))", variant ? "(Variant value '0 vt)" : "value");
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(program, ctx);
+        CheckConstraint<TEmptyConstraintNode>(root, "ShuffleByKeys", "");
+        CheckConstraint<TMultiConstraintNode>(root, "ShuffleByKeys", variant ? "Multi(0:{})" : "");
+    }
 }
 
 Y_UNIT_TEST(ShuffleByKeysInputUnique) {
@@ -4921,7 +5114,7 @@ Y_UNIT_TEST(MultiWithEmptyAndUnknownLambdaMulti) {
         for (const TStringBuf flag : {"", "FixMultiConstraintInference", "DisableFixMultiConstraintInference"}) {
             TExprContext exprCtx;
             const auto exprRoot = ParseAndAnnotate(s, exprCtx, {.OptimizerFlag = flag});
-            const bool fixMultiInference = flag != "DisableFixMultiConstraintInference";
+            const bool fixMultiInference = flag == "FixMultiConstraintInference";
             CheckConstraint<TEmptyConstraintNode>(exprRoot, "Take", "Empty");
             CheckConstraint<TMultiConstraintNode>(exprRoot, "Mux", "Multi(1:{})");
             // The constant field prevents MakeCommon from inferring Multi in either mode.

@@ -958,6 +958,52 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
         }
     }
 
+    Y_UNIT_TEST(UpsertEmptyAndSingleRowWideMatrix) {
+        auto [runtime, server, sender] = TestCreateServer();
+        auto opts = TShardedTableOptions().Columns({{"key", "Uint32", true, false}});
+        TString expected = "key = 0";
+        for (ui32 i = 1; i <= 17; ++i) {
+            const TString name = "value" + ToString(i);
+            opts.Columns_.emplace_back(name, "Uint32", false, false);
+            expected += ", " + name + " = " + ToString(i);
+        }
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", opts);
+
+        Upsert(runtime, sender, shards.at(0), tableId, opts.Columns_, 0, 100, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, shards, tableId), "");
+
+        Upsert(runtime, sender, shards.at(0), tableId, opts.Columns_, 1, 101, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
+        UNIT_ASSERT_VALUES_EQUAL(ReadTable(server, shards, tableId), expected + "\n");
+    }
+
+    Y_UNIT_TEST(UpsertReorderedColumnsWithNulls) {
+        auto [runtime, server, sender] = TestCreateServer();
+        auto opts = TShardedTableOptions().Columns({
+            {"key64", "Uint64", true, false},
+            {"key32", "Uint32", true, false},
+            {"value64", "Uint64", false, false},
+            {"value32", "Uint32", false, false},
+        });
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", opts);
+
+        const std::vector<ui32> columnIds = {1, 2, 4, 3};
+        const std::vector<TCell> cells = {
+            TCell::Make(ui64(1)), TCell::Make(ui32(1)), TCell(),              TCell(),
+            TCell::Make(ui64(1)), TCell::Make(ui32(2)), TCell::Make(ui32(3)), TCell::Make(ui64(4)),
+            TCell::Make(ui64(1)), TCell::Make(ui32(5)), TCell(),              TCell::Make(ui64(6)),
+            TCell::Make(ui64(1)), TCell::Make(ui32(7)), TCell::Make(ui32(8)), TCell(),
+        };
+        Upsert(runtime, sender, shards.at(0), tableId, 100,
+            NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE, columnIds, cells);
+
+        const auto tableState = ReadTable(server, shards, tableId);
+        UNIT_ASSERT_VALUES_EQUAL(tableState,
+            "key64 = 1, key32 = 1, value64 = NULL, value32 = NULL\n"
+            "key64 = 1, key32 = 2, value64 = 4, value32 = 3\n"
+            "key64 = 1, key32 = 5, value64 = 6, value32 = NULL\n"
+            "key64 = 1, key32 = 7, value64 = NULL, value32 = 8\n");
+    }
+
     Y_UNIT_TEST(WriteImmediateBadRequest) {
         auto [runtime, server, sender] = TestCreateServer();
 
@@ -7591,6 +7637,57 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
 
         UNIT_ASSERT_VALUES_UNEQUAL_C(ReadTable(server, shards, tableId), "",
             "a refused truncate must not have wiped anything");
+    }
+
+    Y_UNIT_TEST(WriteToDroppingShardReturnsWrongShardState) {
+        // Regression: an atomic secondary-index replace (RENAME INDEX ... with replace) drops the
+        // old index impl table. A write that races this drop hits a datashard whose
+        // Pipeline.HasDrop() is already true (the drop scheme tx has been planned) but
+        // which has not yet advanced to the PreOffline state. Such writes used to be
+        // rejected with a fatal, non-retryable STATUS_INTERNAL_ERROR (surfacing as
+        // INTERNAL_ERROR 400030 to the client), even though the condition is transient:
+        // the client only needs to re-resolve and retry against the swapped-in table.
+        //
+        // The drop-in-progress rejection must instead be reported as a retryable
+        // STATUS_WRONG_SHARD_STATE, exactly like the pre/offline shard state.
+        TPortManager pm;
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings
+            .SetDomainName("Root")
+            .SetUseRealThreads(false);
+
+        auto [runtime, server, sender] = TestCreateServer(serverSettings);
+
+        TShardedTableOptions opts;
+        auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", opts);
+        const ui64 shard = shards.at(0);
+        const TActorId shardActor = ResolveTablet(runtime, shard);
+
+        const auto columns = TVector<TShardedTableOptions::TColumn>{
+            {"key", "Uint32", true, false},
+            {"value", "Uint32", false, false},
+        };
+
+        // Pause the shard right after the drop scheme tx is planned (HasDrop() == true)
+        // but before it executes and moves the shard to PreOffline, by blocking the
+        // shard's TEvPrivate::TEvProgressTransaction.
+        TBlockEvents<IEventHandle> blockedProgress(runtime,
+            [&](const TAutoPtr<IEventHandle>& ev) {
+                return ev->GetRecipientRewrite() == shardActor &&
+                    ev->GetTypeRewrite() == EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 0;
+            });
+
+        const ui64 dropTxId = AsyncDropTable(server, sender, "/Root", "table-1");
+
+        runtime.WaitFor("drop reached the shard", [&]{ return blockedProgress.size() >= 1; });
+
+        // A concurrent immediate write now hits the shard in the drop-in-progress window.
+        Upsert(runtime, sender, shard, tableId, columns, 1, std::nullopt,
+            NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
+            NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE);
+
+        blockedProgress.Unblock();
+        WaitTxNotification(server, sender, dropTxId);
     }
 
 } // Y_UNIT_TEST_SUITE(DataShardWrite)

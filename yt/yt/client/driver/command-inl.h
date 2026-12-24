@@ -384,9 +384,11 @@ template <class TCommand>
 auto TTypedCommandBase<TOptions>::MakeOptionsRegistrar(NYTree::TYsonStructRegistrar<TCommand> registrar)
 {
     return [registrar] <class TBase, class TValue> (const std::string& name, TValue TBase::*member) mutable -> auto& {
-        return registrar.template ParameterWithUniversalAccessor<TValue>(name, [member] (TCommand* command) -> auto& {
-            return command->Options.*member;
-        });
+        return registrar.template ParameterWithUniversalAccessor<TValue>(
+            name,
+            [member] (TCommand* command) -> auto& {
+                return command->Options.*member;
+            });
     };
 }
 

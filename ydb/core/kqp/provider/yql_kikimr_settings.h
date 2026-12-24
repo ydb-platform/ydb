@@ -46,6 +46,8 @@ public:
     NCommon::TConfSetting<bool, Static> _KqpEnableSpilling;
     // Enable only after all KQP compute nodes support the HNSW score column layout.
     NCommon::TConfSetting<bool, Static> _KqpEnableHnswScoreTransport;
+    // Internal until the executor supports multiple map inputs per stage.
+    NCommon::TConfSetting<bool, Static> _KqpShuffleEliminationBothSides;
     NCommon::TConfSetting<bool, Static> _KqpDisableLlvmForUdfStages;
     NCommon::TConfSetting<ui64, Static> _KqpYqlCombinerMemoryLimit;
     NCommon::TConfSetting<bool, Static> _KqpYqlConstraintsTransformerEnabled;
@@ -184,6 +186,7 @@ public:
     NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinRightSidePow;
     NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinOutputMult;
     NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinOutputPow;
+    NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinMaxRightBytes;
 
     NCommon::TConfSetting<double, Static> OptCBOConstsGraceJoinLeftSideMult;
     NCommon::TConfSetting<double, Static> OptCBOConstsGraceJoinLeftSidePow;
@@ -278,6 +281,7 @@ struct TKikimrConfiguration : public NCommon::TDispatcherAndSettings<TKikimrSett
     NYql::EBackportCompatibleFeaturesMode GetYqlBackportMode() const;
     NSQLTranslation::EBindingsMode GetYqlBindingsMode() const;
     NDq::EHashShuffleFuncType GetDqDefaultHashShuffleFuncType() const;
+    bool GetEnableShuffleElimination() const;
 
     ui64 GetEnabledSpillingNodes() const;
     bool GetEnableOlapPushdownProjections() const;

@@ -23,6 +23,11 @@ std::optional<ui32> TSchemaResolverColumnsOnly::GetColumnIdOptional(const TStrin
     }
 }
 
+bool TSchemaResolverColumnsOnly::IsColumnNotNull(ui32 id) const {
+    auto* column = Schema->GetColumns().GetById(id);
+    return column && column->GetNotNull();
+}
+
 TColumnInfo TSchemaResolverColumnsOnly::GetDefaultColumn() const {
     return TColumnInfo::Original(
         (ui32)NOlap::NPortion::TSpecialColumns::SPEC_COL_PLAN_STEP_INDEX, NOlap::NPortion::TSpecialColumns::SPEC_COL_PLAN_STEP);

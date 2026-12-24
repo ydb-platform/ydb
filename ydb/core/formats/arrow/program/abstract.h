@@ -145,6 +145,7 @@ public:
     virtual ~IColumnResolver() = default;
     virtual TString GetColumnName(ui32 id, bool required = true) const = 0;
     virtual std::optional<ui32> GetColumnIdOptional(const TString& name) const = 0;
+    virtual bool IsColumnNotNull(ui32 id) const = 0;
     bool HasColumn(const ui32 id) const {
         return !!GetColumnName(id, false);
     }
@@ -199,6 +200,9 @@ public:
         } else {
             return index + 1;
         }
+    }
+    bool IsColumnNotNull(ui32 id) const override {
+        return id && id <= (ui32)Schema->num_fields() && !Schema->field(id - 1)->nullable();
     }
     virtual TColumnInfo GetDefaultColumn() const override {
         AFL_VERIFY(false);

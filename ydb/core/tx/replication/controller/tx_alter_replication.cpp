@@ -83,9 +83,15 @@ bool KeepCdcStateDuringAlter(TReplication& replication, TReplication::ITarget& t
 {
     const auto desiredState = replication.GetDesiredState();
     const auto dstState = target.GetDstState();
+    const auto streamState = target.GetStreamState();
     auto* child = TTargetCdcTopic::Cast(&target);
-    if (desiredState == TReplication::EState::Done && dstState == TReplication::EDstState::Done) {
-        return child || !replication.GetCdcChildren(target.GetId()).empty();
+    if (dstState == TReplication::EDstState::Done) {
+        if (desiredState == TReplication::EState::Done) {
+            return child || !replication.GetCdcChildren(target.GetId()).empty();
+        }
+
+        // A skipped feed still has to remove its source consumer.
+        return child && streamState == TReplication::EStreamState::Removing;
     }
 
     if (dstState == TReplication::EDstState::PreparingCdc && desiredState != TReplication::EState::Done) {
@@ -93,7 +99,6 @@ bool KeepCdcStateDuringAlter(TReplication& replication, TReplication::ITarget& t
         return true;
     }
 
-    const auto streamState = target.GetStreamState();
     if (!child || !child->KeepCreateDuringAlter(ctx)) {
         return false;
     }

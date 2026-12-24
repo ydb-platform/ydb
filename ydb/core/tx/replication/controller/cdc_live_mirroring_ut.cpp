@@ -378,12 +378,38 @@ public:
     }
 
     void SkipIncompatiblePartitions() {
-        CheckTableReplicationWithoutChangefeed();
-        CheckSourceConsumers();
+        auto& runtime = Destination.GetRuntime();
+        auto& limits = *runtime.GetAppData().ReplicationConfig.MutableSchemeOperationLimits();
+        limits.SetInflightDropStreamLimit(0);
+        CreateReplication(Destination, Source.GetEndpoint());
+
+        const auto controller = DescribeReplication(Destination).GetControllerId();
+        WaitForReplication(Destination, [&] {
+            NKikimrMiniKQL::TResult result;
+            const auto query = R"((
+                (let range '('('ReplicationId (Null) (Void)) '('TargetId (Null) (Void))))
+                (return (AsList (SetResult 'R (SelectRange 'SrcStreams range '('State) '()))))
+            ))";
+            UNIT_ASSERT_VALUES_EQUAL(LocalQuery(runtime, controller, query, result), NKikimrProto::OK);
+            const auto& rows = result.GetValue().GetStruct(0).GetOptional().GetStruct(0);
+            return AnyOf(rows.GetList(), [](const auto& row) {
+                return row.GetStruct(0).GetOptional().GetUint32() == ui32(TReplication::EStreamState::Removing);
+            });
+        }, "skipped feed cleanup");
+
+        Pause(Destination);
+        limits.SetInflightDropStreamLimit(1);
+        Destination.SendAsync(controller, new TEvPrivate::TEvCancelDropStream());
+        WaitForState(NKikimrReplication::TReplicationState::kPaused);
         WaitForReplication(Destination, [&] {
             return !DescribeReplication(Destination).GetManagesChangefeeds();
         }, "last skipped changefeed unregistered");
+        CheckSourceConsumers();
 
+        Resume(Destination);
+        WaitForRow(Destination, 1, 10);
+        UNIT_ASSERT_VALUES_EQUAL(Destination.GetDescription(DestinationFeed).GetSchemeStatus(),
+            NKikimrScheme::StatusPathDoesNotExist);
         Scheme(Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'CONSISTENT');");
         UNIT_ASSERT(DescribeReplication(Destination).GetState().HasDone());
     }

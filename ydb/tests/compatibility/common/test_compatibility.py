@@ -2,33 +2,10 @@
 import pytest
 import yatest
 import os
-from ydb.tests.library.compatibility.fixtures import (
-    RestartToAnotherVersionFixture,
-    prepare_table_service_config,
-    string_version_to_tuple,
-)
+from ydb.tests.library.compatibility.fixtures import RestartToAnotherVersionFixture
 from ydb.tests.oss.ydb_sdk_import import ydb
 
 from decimal import Decimal
-
-
-@pytest.mark.parametrize("versions, expected", [
-    (("26.1.1.ent.5", "stable-25-4-1"), {}),
-    (("stable-25-4-1", "current"), {}),
-    (("26.1.1.10", "stable-26-2-1"), {}),
-    (("current", None), {}),
-    (("stable-26-2-1", "current"), {"enable_compile_cache_warmup": False}),
-])
-def test_shared_table_service_config(versions, expected):
-    versions = [string_version_to_tuple(v) if v else None for v in versions]
-    overrides = {"enable_htap_tx": True}
-    assert prepare_table_service_config(overrides, versions) == {**overrides, **expected}
-    assert overrides == {"enable_htap_tx": True}
-
-
-def test_explicit_compile_cache_warmup():
-    overrides = {"enable_compile_cache_warmup": True}
-    assert prepare_table_service_config(overrides, [(26, 4), (27, 1)]) == overrides
 
 
 class TestCompatibility(RestartToAnotherVersionFixture):

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _paths import TEST_METRICS, add_product_paths
+from _paths import TEST_METRICS, add_product_paths  # noqa: E402
 
 add_product_paths(TEST_METRICS)
 

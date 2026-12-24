@@ -12,8 +12,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "analytics"))
 
-from collector.schema import TTL_MINUTES
-from github_actions.export_runner_capacity import (
+from collector.schema import TTL_MINUTES  # noqa: E402
+from github_actions.export_runner_capacity import (  # noqa: E402
     IncompleteGitHubJobs,
     build_create_capacity_table_sql,
     build_snapshot_rows,
@@ -290,11 +290,13 @@ class SnapshotRowsTest(unittest.TestCase):
         pairs = [
             (
                 {"id": 1, "name": "PR-check", "html_url": "https://github.com/ydb-platform/ydb/actions/runs/1"},
-                {"id": 11, "status": "queued", "name": "Build and test release-asan", "labels": ["build-preset-release-asan"], "created_at": old, "html_url": "https://github.com/ydb-platform/ydb/actions/runs/1/job/11"},
+                {"id": 11, "status": "queued", "name": "Build and test release-asan", "labels": ["build-preset-release-asan"],
+                 "created_at": old, "html_url": "https://github.com/ydb-platform/ydb/actions/runs/1/job/11"},
             ),
             (
                 {"id": 2, "name": "PR-check", "html_url": "https://github.com/ydb-platform/ydb/actions/runs/2"},
-                {"id": 22, "status": "queued", "name": "Build and test relwithdebinfo", "labels": ["build-preset-relwithdebinfo"], "created_at": old, "html_url": "https://github.com/ydb-platform/ydb/actions/runs/2/job/22"},
+                {"id": 22, "status": "queued", "name": "Build and test relwithdebinfo", "labels": ["build-preset-relwithdebinfo"],
+                 "created_at": old, "html_url": "https://github.com/ydb-platform/ydb/actions/runs/2/job/22"},
             ),
         ]
         label_specs = {

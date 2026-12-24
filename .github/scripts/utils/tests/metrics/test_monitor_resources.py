@@ -8,11 +8,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _paths import METRICS, add_product_paths
+from _paths import METRICS, add_product_paths  # noqa: E402
 
 add_product_paths(METRICS)
 
-from monitor_resources import apply_io_sample, cpu_delta_jiffies, io_delta_bytes, process_identity
+from monitor_resources import apply_io_sample, cpu_delta_jiffies, io_delta_bytes, process_identity  # noqa: E402
 
 
 class ProcessAccountingTest(unittest.TestCase):

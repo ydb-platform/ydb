@@ -20,7 +20,7 @@ CODECOV_DIR = Path(__file__).resolve().parent.parent
 GITHUB_DIR = CODECOV_DIR.parent.parent
 sys.path.insert(0, str(CODECOV_DIR))
 
-import run_coverage as coverage
+import run_coverage as coverage  # noqa: E402
 
 
 def successful_report() -> dict:
@@ -853,7 +853,7 @@ class CoverageSubprocessTest(unittest.TestCase):
             mute_args = ["--mute-file", str(mute_file)]
         completed = subprocess.run(
             [sys.executable, str(CODECOV_DIR / "run_coverage.py"), "--suite", "cli",
-             "--work-dir", str(self.root / "work"), *mute_args, "--", sys.executable, "-c", FAKE_YA],
+             "--work-dir", str(self.root / "work"), *mute_args, "--", "python3", "-c", FAKE_YA],
             capture_output=True, text=True, env=env, timeout=30,
         )
         invocations = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []

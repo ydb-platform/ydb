@@ -3,21 +3,20 @@
 
 from __future__ import annotations
 
+import io
+import json
+import os
 import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "analytics"))
 
-import io
-import json
-import os
-import tempfile
-import unittest
-from datetime import datetime, timezone
-
-from collector.spans import read_pending_spans
-from github_actions import runner_info
-from github_actions.ci_metrics import (
+from collector.spans import read_pending_spans  # noqa: E402
+from github_actions import runner_info  # noqa: E402
+from github_actions.ci_metrics import (  # noqa: E402
     apply_job_defaults,
     attach_context,
     github_env_defaults,
@@ -29,8 +28,8 @@ from github_actions.ci_metrics import (
     enrich,
     track,
 )
-from github_actions.export_github_job_metrics import guess_build_preset, metrics_from_workflow_run
-from github_actions.runner_info import INVENTORY_LABEL, USAGE_LABEL
+from github_actions.export_github_job_metrics import guess_build_preset, metrics_from_workflow_run  # noqa: E402
+from github_actions.runner_info import INVENTORY_LABEL, USAGE_LABEL  # noqa: E402
 
 
 class GuessBuildPresetTest(unittest.TestCase):
@@ -909,4 +908,3 @@ class JobDefaultsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

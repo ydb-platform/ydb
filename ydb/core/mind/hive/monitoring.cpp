@@ -7778,6 +7778,30 @@ public:
                     button.parentElement.remove();
                 }
 
+                function getManualResponseError(xhr) {
+                    let response = xhr.responseJSON;
+                    if (response === undefined && xhr.responseText) {
+                        try {
+                            response = JSON.parse(xhr.responseText);
+                        } catch (error) {
+                            const contentType = xhr.getResponseHeader('Content-Type') || '';
+                            return /\bjson\b/i.test(contentType) ? 'Invalid JSON response' : '';
+                        }
+                    }
+                    if (!response || typeof response !== 'object') {
+                        return '';
+                    }
+
+                    if (response.error) {
+                        return typeof response.error === 'string' ? response.error : 'Request failed: ' + xhr.responseText;
+                    }
+                    const status = String(response.status || '').toLowerCase();
+                    if (response.success === false || ['error', 'failed', 'failure', 'not_started'].includes(status)) {
+                        return 'Request failed: ' + xhr.responseText;
+                    }
+                    return '';
+                }
+
                 function prepareAndSubmit() {
                     const form = document.getElementById('dynamicForm');
                     const formData = new FormData(form);
@@ -7831,13 +7855,12 @@ public:
                         url: ('?TabletID=' + hiveId),
                         method: 'POST',
                         data: data,
-                        dataType: 'json',
+                        dataType: 'text',
                         success: function(d, textStatus, xhr) {
-                            alert(xhr.responseText);
+                            alert(getManualResponseError(xhr) || xhr.responseText);
                         },
                         error: function(xhr) {
-                            const response = xhr.responseJSON;
-                            alert(response && response.error ? response.error : 'Request failed (HTTP ' + xhr.status + ')');
+                            alert(getManualResponseError(xhr) || 'Request failed (HTTP ' + xhr.status + ')');
                         },
                         complete: function() {
                             setManualRequestInFlight(false);

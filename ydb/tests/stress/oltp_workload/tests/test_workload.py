@@ -73,7 +73,7 @@ class TestYdbWorkload(StressFixture):
         client = InstrumentedYdbClient(self.endpoint, self.database, True)
         client.wait_connection()
         try:
-            config = WorkloadConfig(idx_test_path=idx_test_path)
+            config = WorkloadConfig(idx_test_path=idx_test_path, enable_column_expressions=True)
             with WorkloadRunner(client, 'oltp_workload', 120, secondary_index_config=config) as runner:
                 runner.run(disabled_workloads={"tli"}, include_expression_columns=True)
         finally:
@@ -139,6 +139,32 @@ class TestYdbWorkload(StressFixture):
             with pytest.raises(FileNotFoundError):
                 with WorkloadRunner(client, "idx_failure", 30, secondary_index_config=missing) as runner:
                     runner.run(enabled_workloads={"secondary_index"})
+        finally:
+            client.close()
+
+    @pytest.mark.parametrize("disable_unique", [False, True], ids=["unique-enabled", "unique-disabled"])
+    def test_secondary_index_column_expressions(self, setup_common, idx_test_path, disable_unique):
+        client = InstrumentedYdbClient(self.endpoint, self.database, True)
+        try:
+            client.wait_connection()
+            config = WorkloadConfig(
+                idx_test_path=idx_test_path,
+                transactions_per_table=32,
+                enable_column_expressions=True,
+                disable_unique=disable_unique,
+            )
+            with WorkloadRunner(client, "idx_expressions", 0) as runner:
+                workload = WorkloadSecondaryIndex(client, runner.name, threading.Event(), config, seed=42)
+                for name, probability in (("test_online", 1.0), ("test_offline", 0.0)):
+                    config.online_probability = probability
+                    path = workload.run_for_table(name, idx_test_path, "indexed_defaults")
+                    assert client.describe(path) is None
+
+                stats = workload.stats
+                assert stats["expression_default_tables"] == stats["generated_stored_tables"] == 2
+                assert stats["omitted_expression_default_cells"] > 0
+                assert stats["committed"] + stats["key_conflicts"] == stats["attempts"] == 64
+                assert stats["built_indexes"] + stats["rejected_unique_builds"] == (1 if disable_unique else 2)
         finally:
             client.close()
 

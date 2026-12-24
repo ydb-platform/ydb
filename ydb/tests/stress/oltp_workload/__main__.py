@@ -38,6 +38,9 @@ if __name__ == "__main__":
                              "(0 to 1, default: %(default)s)")
     parser.add_argument("--idx-disable-unique", action="store_true",
                         help="Use regular indexes in place of UNIQUE indexes and skip online UNIQUE builds")
+    parser.add_argument("--idx-column-expressions", action=argparse.BooleanOptionalAction,
+                        default=WorkloadConfig.enable_column_expressions,
+                        help="Include indexed DEFAULT expressions and STORED generated columns")
     parser.add_argument("--idx-timeout", type=int, default=WorkloadConfig.timeout_seconds,
                         help="Maximum runtime of each idx_test process in seconds (default: %(default)s)")
     args = parser.parse_args()
@@ -47,6 +50,7 @@ if __name__ == "__main__":
         transactions_per_table=args.idx_transactions,
         online_probability=args.idx_online_probability,
         disable_unique=args.idx_disable_unique,
+        enable_column_expressions=args.idx_column_expressions,
         idx_test_path=args.idx_test_path,
         timeout_seconds=args.idx_timeout,
     )

@@ -6,6 +6,7 @@ import logging
 import json
 import pytest
 import ydb.public.api.protos.ydb_value_pb2 as ydb
+from ydb.tests.fq.s3.sql_client import sql_string
 from ydb.tests.fq.streaming_common.common import StreamingTestBase, get_checkpoint_coordinator_metric
 from ydb.tests.library.common.wait_for import wait_for
 
@@ -697,7 +698,10 @@ class TestS3TopicJoin(StreamingTestBase):
         words = ['January', 'February', 'March', 'Monday', 'Tuesday', 'Wednesday', 'Gold', 'Silver', 'Bronze']
         sql = f'''
             SELECT dictionary.value AS num, input_rows.word AS word
-            FROM {topic} WITH (STREAMING='TRUE', FORMAT=json_each_row, SCHEMA=(key Int64 NOT NULL, word String NOT NULL)) AS input_rows
+            FROM {topic} WITH (
+                CONSUMER={sql_string(self.consumer_name)}, STREAMING='TRUE',
+                FORMAT=json_each_row, SCHEMA=(key Int64 NOT NULL, word String NOT NULL)
+            ) AS input_rows
             INNER JOIN (
                 SELECT key, value FROM `{client.path(source)}`.`*`
                 WITH (FORMAT=json_each_row, SCHEMA=(key Int64 NOT NULL, value String NOT NULL))

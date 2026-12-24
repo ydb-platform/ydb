@@ -85,6 +85,9 @@ def get_ydb_config(request, enable_fq_connector=None):
         "enable_updating_partitions_on_streaming_query_restart",
         "enable_pq_source_rescaling",
     }
+    # Rolling upgrades still run queries on binaries that only support PRAGMA pq.Consumer.
+    if not is_compatibility_tests:
+        extra_feature_flags.add("enable_streaming_query_consumer_hint")
     disabled_feature_flags = []
 
     if param.get("enable_exactly_once_topics_writing", False):

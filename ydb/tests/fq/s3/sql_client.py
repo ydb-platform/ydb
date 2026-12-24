@@ -182,7 +182,7 @@ class S3Client:
     def start_topic_query(self, sql, topic_path, consumer, *, timeout=60):
         """Start SQL and wait for its topic reader before the caller writes data."""
         self.ydb_client.query(f'ALTER TOPIC {sql_identifier(topic_path)} ADD CONSUMER {sql_identifier(consumer)};')
-        future = self.ydb_client.query_async(f'PRAGMA pq.Consumer = {sql_string(consumer)};\n{sql}', timeout=timeout)
+        future = self.ydb_client.query_async(sql, timeout=timeout)
         deadline = time.monotonic() + timeout
         while True:
             if future.done():

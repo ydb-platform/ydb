@@ -8,7 +8,7 @@ class TestSelectLimit(StreamingTestBase):
     def test_select_limit(self, ydb_topics):
         io = ydb_topics('select_limit')
         future = io.start_select(
-            f'SELECT Data FROM {io.input} WITH (STREAMING = "TRUE") LIMIT 2;',
+            f'SELECT Data FROM {io.input} WITH (CONSUMER = "{io.select_consumer}", STREAMING = "TRUE") LIMIT 2;',
             [io.input_topic],
         )
         messages = [b'A', b'B', b'C']

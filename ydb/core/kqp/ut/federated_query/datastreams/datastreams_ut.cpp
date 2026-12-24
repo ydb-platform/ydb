@@ -1258,9 +1258,9 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
         CreateTopic(outputTopic, std::nullopt, /* local */ true);
 
         auto asyncResult = GetQueryClient()->ExecuteQuery(fmt::format(R"(
-                PRAGMA pq.Consumer = "test_consumer";
                 INSERT INTO `{output_topic}`
                 SELECT * FROM `{input_topic}` WITH (
+                    CONSUMER = "test_consumer",
                     STREAMING = "TRUE"
                 ) LIMIT 2
             )", "input_topic"_a = inputTopic, "output_topic"_a = outputTopic), TTxControl::NoTx());

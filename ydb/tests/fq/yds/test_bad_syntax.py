@@ -27,11 +27,11 @@ class TestBadSyntax(TestYdsBase):
             """)[0].rows
 
         if after_modify:
-            consumer_pragma = ''
+            consumer_hint = ''
             if with_read_rules:
                 consumer = io.consumer_name + '_input'
                 io.kikimr.external_ydb_client.query(f'ALTER TOPIC `{io.input_topic}` ADD CONSUMER `{consumer}`;')
-                consumer_pragma = f'PRAGMA pq.Consumer = "{consumer}";'
+                consumer_hint = f' WITH (CONSUMER = "{consumer}")'
 
             # Streaming queries need a topic source. RUN=FALSE covers ALTER
             # before a reader exists; LIMIT 1 covers ALTER after successful execution.
@@ -40,8 +40,7 @@ class TestBadSyntax(TestYdsBase):
                     RUN = {with_read_rules}, CHECKPOINT_INTERVAL = 'PT1S'
                 ) AS DO BEGIN
                     PRAGMA ydb.OptValidateStreamingCheckpoints = 'FALSE';
-                    {consumer_pragma}
-                    INSERT INTO {io.output} SELECT Data FROM {io.input} LIMIT 1;
+                    INSERT INTO {io.output} SELECT Data FROM {io.input}{consumer_hint} LIMIT 1;
                 END DO;
             """)
             if with_read_rules:

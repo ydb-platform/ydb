@@ -15,8 +15,7 @@ class TestConsumer(TestYdsBase):
         with pytest.raises(ydb_sdk.issues.GenericError) as error:
             io.kikimr.ydb_client.query(
                 f"""
-                PRAGMA pq.Consumer = 'InvalidConsumerName';
-                SELECT * FROM {io.input} WITH (STREAMING = 'TRUE') LIMIT 1;
+                SELECT * FROM {io.input} WITH (CONSUMER = 'InvalidConsumerName', STREAMING = 'TRUE') LIMIT 1;
             """,
                 timeout=60,
             )

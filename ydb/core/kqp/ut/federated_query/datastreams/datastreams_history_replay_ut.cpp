@@ -412,10 +412,9 @@ Y_UNIT_TEST_SUITE(StreamingHistoryReplay) {
         AlterTopic(InputTopic, NYdb::NTopic::TAlterTopicSettings().BeginAddConsumer("replacement_consumer").EndAddConsumer());
         const auto body = [this](TStringBuf prefix, TStringBuf consumer) {
             return fmt::format(R"( AS DO BEGIN
-                PRAGMA pq.Consumer = "{1}";
                 PRAGMA pq.EnableDeduplication = "FALSE";
                 INSERT INTO historySource.`{output_topic}` SELECT "{0}" || payload FROM historySource.`{input_topic}`
-                    WITH (FORMAT = json_each_row, SCHEMA (payload String NOT NULL))
+                    WITH (CONSUMER = "{1}", FORMAT = json_each_row, SCHEMA (payload String NOT NULL))
             END DO)", prefix, consumer, "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic);
         };
         const auto waitConsumer = [&](bool running, const TString& consumer = "test_consumer") {

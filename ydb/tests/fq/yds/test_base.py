@@ -12,6 +12,7 @@ class YdbTopics(StreamingTestBase):
     def __init__(self, kikimr, name, partitions=1, shared=False):
         self.kikimr = kikimr
         self.name = name
+        self.select_consumer = name + '_select_consumer'
         self.queries = []
         self.input, self.output, self.endpoint = self.get_io_names(
             kikimr, name, False, lambda value: value, partitions_count=partitions, shared=shared
@@ -153,11 +154,11 @@ class YdbTopics(StreamingTestBase):
         return node_id
 
     def start_select(self, sql, topics, timeout=120):
-        consumer = self.name + '_select_consumer'
+        consumer = self.select_consumer
         external = self.kikimr.external_ydb_client
         for topic in topics:
             external.query(f'ALTER TOPIC `{topic}` ADD CONSUMER `{consumer}`;')
-        future = self.kikimr.ydb_client.query_async(f'PRAGMA pq.Consumer = "{consumer}";\n{sql}', timeout=timeout)
+        future = self.kikimr.ydb_client.query_async(sql, timeout=timeout)
 
         def readers_started():
             if future.done():

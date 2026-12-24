@@ -21,6 +21,7 @@ PEERDIR(
     ydb/core/kqp/ut/olap/helpers
     ydb/core/statistics/ut_common
     ydb/library/plan2svg
+    ydb/library/yql/udfs/common/knn
     ydb/library/yql/udfs/statistics_internal
     ydb/public/lib/ut_helpers
     yql/essentials/parser/pg_wrapper

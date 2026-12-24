@@ -1,7 +1,8 @@
 #include "vdisk_context.h"
 
-#include <ydb/core/base/appdata.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
+
+#include <util/random/random.h>
 
 namespace NKikimr {
 
@@ -25,7 +26,7 @@ namespace NKikimr {
     static ui64 GenerateRecoveryEpoch(ui64 current) {
         ui64 epoch;
         do {
-            epoch = TAppData::RandomProvider->GenRand64();
+            epoch = RandomNumber<ui64>();
         } while (!epoch || epoch == current);
         return epoch;
     }

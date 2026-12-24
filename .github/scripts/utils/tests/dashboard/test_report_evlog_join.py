@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -411,8 +413,6 @@ def test_active_series_downsampling_preserves_short_peak():
 
 def test_dashboard_main_falls_back_to_evlog_when_report_missing():
     # Regression-run_Large can finish without report.json (disk full).
-    import subprocess
-    import tempfile
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -454,6 +454,7 @@ def test_dashboard_main_falls_back_to_evlog_when_report_missing():
                 "--repo-root",
                 str(Path(__file__).resolve().parents[5]),
             ],
+            env=dict(os.environ, Y_PYTHON_ENTRY_POINT=":main"),
             capture_output=True,
             text=True,
             check=False,

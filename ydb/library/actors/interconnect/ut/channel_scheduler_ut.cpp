@@ -7,6 +7,7 @@ using namespace NActors;
 Y_UNIT_TEST_SUITE(ChannelScheduler) {
 
     Y_UNIT_TEST(PriorityTraffic) {
+        UNIT_ASSERT_C(false, "Intentional failure to verify split test output directories");
         auto common = MakeIntrusive<TInterconnectProxyCommon>();
         common->MonCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
         std::shared_ptr<IInterconnectMetrics> ctr = CreateInterconnectCounters(common);

@@ -120,6 +120,7 @@ struct TMergeTest {
 
 Y_UNIT_TEST_SUITE(TDqInputMergeBlock) {
     Y_UNIT_TEST(MergesAscendingRunsWithStableTies) {
+        UNIT_ASSERT_C(false, "Intentional failure to verify split test output directories");
         TMergeTest test(3);
         test.PushBlock(0, {{1, 9, 100}, {1, 9, 101}, {1, 7, 102}, {2, 8, 103}});
         test.PushBlock(0, {{2, 8, 104}, {2, 5, 105}, {4, 1, 106}});

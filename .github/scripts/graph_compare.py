@@ -133,6 +133,15 @@ def main(ya_make_command: str, graph_path: str, context_path: str, base_commit: 
     with open(selected_graph) as stream:
         graph = json.load(stream)
     log(f'Using directory outputs for {use_directory_outputs(graph)} test nodes')
+    for node in graph['graph']:
+        if node.get('node-type') != 'test':
+            continue
+        args = node['cmds'][0]['cmd_args']
+        archives = {key: [path for path in node.get(key, []) if path.endswith('testing_out_stuff.tar.zstd')]
+                    for key in ('inputs', 'outputs', 'tared_outputs')}
+        log(f"Chunk verification: {args[1]} dirs={node.get('dir_outputs')} archives={archives} cache={node.get('cache')}")
+        if args[1] == 'results_accumulator':
+            log(f"Accumulator options: {[arg for arg in args if arg.startswith('--skip') or arg == '--keep-paths']}")
     with open(graph_path, 'w') as stream:
         json.dump(graph, stream, separators=(',', ':'))
     del graph

@@ -93,7 +93,7 @@ bool IsUsablePointPrefix(const TOpRead::TPointPrefix& prefix, const TVector<TStr
     return prefix.ExpectedMaxPoints.Defined() && *prefix.ExpectedMaxPoints <= pointsLimit;
 }
 
-// A shared producer is reached through a Replicate port.
+// A shared producer is reached through a Replicate output.
 bool IsSharedRelNode(const std::shared_ptr<IBaseOptimizerNode>& node) {
     if (node->Kind != EOptimizerNodeKind::RelNodeType) {
         return false;

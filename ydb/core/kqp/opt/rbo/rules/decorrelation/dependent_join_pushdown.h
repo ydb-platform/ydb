@@ -16,13 +16,13 @@ TJoinIUs MakeNullSafeJoinKeys(TIntrusivePtr<IOperator>& leftInput, TIntrusivePtr
                               const TJoinIUs& joinKeys, TPositionHandle pos, TRBOContext& ctx,
                               TPlanProps& props);
 
-// Caller IDs -> fresh domain IDs. The caller keeps the primary Replicate port.
+// Caller IDs -> fresh domain IDs. The caller keeps the primary Replicate output.
 struct TSubplanDomain {
     TIntrusivePtr<IOperator> Input;
     TPairedIUs Keys;
 
     // Capture definitions and body/result IDs stay fixed; only capture sources
-    // change to the domain port. Nested scopes have globally distinct local IDs.
+    // change to the domain output. Nested scopes have globally distinct local IDs.
     TIntrusivePtr<IOperator> Bind(TIntrusivePtr<IOperator> body, TPositionHandle pos) &&;
 };
 

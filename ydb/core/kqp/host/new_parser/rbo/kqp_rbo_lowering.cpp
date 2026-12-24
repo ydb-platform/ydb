@@ -80,10 +80,10 @@ public:
 
     TOperatorWithColumnMappings AcquireConsumer(const TQuery& query) {
         const auto& shared = Queries.at(&query);
-        auto port = shared.Hub->AddOutput();
+        auto replicateOutput = shared.Hub->AddOutput();
         auto outputs = shared.Outputs;
-        for (auto& [column, id] : outputs) { Y_UNUSED(column); id = ConsumerValue(*port, id); }
-        return {std::move(port), std::move(outputs)};
+        for (auto& [column, id] : outputs) { Y_UNUSED(column); id = ConsumerValue(*replicateOutput, id); }
+        return {std::move(replicateOutput), std::move(outputs)};
     }
 
     bool HasAlias(const TQuery& query, const TString& key) const {
@@ -104,17 +104,17 @@ public:
     {
         const auto& shared = Aliases.at(&query).at(key);
         Y_ENSURE(columns.size() == shared.Outputs.size(), "Shared alias output slots changed");
-        auto port = shared.Hub->AddOutput();
+        auto replicateOutput = shared.Hub->AddOutput();
         TColumnMappings outputs;
-        for (size_t i = 0; i < columns.size(); ++i) { outputs[columns[i]] = ConsumerValue(*port, shared.Outputs[i]); }
-        return {std::move(port), std::move(outputs)};
+        for (size_t i = 0; i < columns.size(); ++i) { outputs[columns[i]] = ConsumerValue(*replicateOutput, shared.Outputs[i]); }
+        return {std::move(replicateOutput), std::move(outputs)};
     }
 
 private:
-    static TInfoUnitId ConsumerValue(TOpReplicate& port, TInfoUnitId producer) {
-        const auto output = port.IsPrimary() ? producer : port.GetRebindings().At(producer);
-        Y_DEBUG_ABORT_UNLESS(port.GetOutputIUs().Contains(output));
-        Y_DEBUG_ABORT_UNLESS(port.IsPrimary() || output != producer);
+    static TInfoUnitId ConsumerValue(TOpReplicate& replicateOutput, TInfoUnitId producer) {
+        const auto output = replicateOutput.IsPrimary() ? producer : replicateOutput.GetRebindings().At(producer);
+        Y_DEBUG_ABORT_UNLESS(replicateOutput.GetOutputIUs().Contains(output));
+        Y_DEBUG_ABORT_UNLESS(replicateOutput.IsPrimary() || output != producer);
         return output;
     }
 
@@ -791,13 +791,13 @@ private:
         return Input(*Names.Columns[id].Input, columnMappings);
     }
 
-    // Lower or reuse a derived/named query producer and return one consumer port.
+    // Lower or reuse a derived/named query producer and return one consumer output.
     // Sharing caches the producer hub and its output mapping. When enabled,
     // equivalent deterministic queries can reuse a canonical producer, with
     // their own AST output IDs mapped to the canonical output slots.
     // Named queries retain the alias/projection boundaries expected by SQL v1.
-    // Every call obtains a replicate port and maps its query columns to that
-    // port's IUs; additional consumers must not reuse the primary port's IDs,
+    // Every call obtains a Replicate output and maps its query columns to that
+    // output's IUs; additional consumers must not reuse the primary output's IDs,
     // otherwise self joins would refer to the same values on both sides.
     TOperatorWithColumnMappings Reference(const TQuery& query) {
         if (!Sharing.HasProducer(query)) {
@@ -809,7 +809,7 @@ private:
                 // A named SQL query is a table expression: SQL v1 wraps its
                 // producer in an alias scope and a star projection before
                 // sharing it. Preserve both row boundaries until RBO removes
-                // copies; replicate ports retain their column provenance.
+                // copies; Replicate outputs retain their column provenance.
                 auto columns = Names.QueryOutputs.at(&query);
                 std::stable_sort(columns.begin(), columns.end(), [&](auto a, auto b) {
                     return Names.Columns[a].Name < Names.Columns[b].Name;
@@ -857,7 +857,7 @@ private:
 
     // Translate a FROM source into an operator subtree and its visible mappings.
     // Tables become reads of the complete stored schema, expression sources use
-    // EmptySource, and derived/named queries consume Reference's shared ports.
+    // EmptySource, and derived/named queries consume Reference's shared outputs.
     // Joins recursively lower both sides, extract direct equality keys from ON,
     // retain residual conditions, and expose only the sides returned by the join.
     // Alias resolution restricts mappings to this source's column IDs; derived
@@ -1260,7 +1260,7 @@ private:
                     if (Annotations.Groupings.contains(&query)) {
                         // Materialize only aggregate outputs actually consumed
                         // by a window. An unused copy would leave a spurious
-                        // binding on later replicate ports.
+                        // binding on later Replicate outputs.
                         const auto copy = Props.InfoUnitRegistry.AddCopy(input);
                         definitions.Add(copy, std::move(expression));
                         groupedInputs[input] = copy;
@@ -1344,7 +1344,7 @@ private:
         }
         // Every window argument is evaluated against the common input row.
         // Keep this projection below all windows, including windows that the
-        // shared optimizer later expands into aggregates and replicate ports.
+        // shared optimizer later expands into aggregates and Replicate outputs.
         if (!definitions.Keys().Empty()) {
             plan.Op = MakeIntrusive<TOpMap>(plan.Op, Pos(query.Range), std::move(definitions));
         }

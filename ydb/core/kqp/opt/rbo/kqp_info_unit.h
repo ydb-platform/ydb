@@ -104,7 +104,7 @@ public:
         return Add(TInfoUnit("", std::move(label)), prefix);
     }
 
-    // A fresh binding for the same value, e.g. at a Replicate port. A temporary
+    // A fresh binding for the same value, e.g. at a Replicate output. A temporary
     // keeps its annotation under the new ID; other labels are copied.
     TInfoUnitId AddCopy(TInfoUnitId source) {
         Y_ENSURE(source < Entries_.size(), "Unknown information-unit ID " << source);

@@ -264,7 +264,7 @@ void TestReplicateBranchPushdown(bool columnTables) {
                 UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString() << "\n" << query);
                 const auto ast = *explained.GetStats()->GetAst();
                 UNIT_ASSERT_C(peephole || ast.find("Switch") != std::string::npos, ast);
-                // Every case aggregates a Replicate port directly, so some
+                // Every case aggregates a Replicate output directly, so some
                 // partial must run inside the shared stage's Switch branch.
                 const TString plan{*explained.GetStats()->GetPlan()};
                 UNIT_ASSERT_C(CountPartialAggregatesInInputStages(GetSimplifiedPlan(plan), plan) > 0, plan);

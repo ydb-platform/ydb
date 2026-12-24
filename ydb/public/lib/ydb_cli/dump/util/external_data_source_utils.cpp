@@ -24,7 +24,7 @@ TString BuildCreateExternalDataSourceQuery(
     const Ydb::Table::DescribeExternalDataSourceResult& description,
     const TString& db)
 {
-    return std::format(
+    return MarkEscapedSettings(std::format(
         "-- database: \"{}\"\n"
         "CREATE EXTERNAL DATA SOURCE IF NOT EXISTS {}\n"
         "WITH (\n"
@@ -40,7 +40,7 @@ TString BuildCreateExternalDataSourceQuery(
             ? ""
             : std::string(",\n") +
                 JoinSeq(",\n", std::views::transform(description.properties(), PropertyToString)).c_str()
-    );
+    ));
 }
 
 bool RewriteCreateExternalDataSourceQueryNoSecrets(

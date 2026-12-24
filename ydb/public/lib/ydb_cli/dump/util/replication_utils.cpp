@@ -156,7 +156,7 @@ TString BuildCreateReplicationQuery(
         opts.push_back(BuildOption("COMMIT_INTERVAL", Interval(desc.GetGlobalConsistency().GetCommitInterval())));
     }
 
-    return std::format(
+    return MarkEscapedSettings(std::format(
         "-- database: \"{}\"\n"
         "-- backup root: \"{}\"\n"
         "CREATE ASYNC REPLICATION `{}`\n"
@@ -170,7 +170,7 @@ TString BuildCreateReplicationQuery(
         name.c_str(),
         JoinSeq(",\n", targets).c_str(),
         JoinSeq(",\n", opts).c_str()
-    );
+    ));
 }
 
 TString BuildCreateTransferQuery(
@@ -198,7 +198,7 @@ TString BuildCreateTransferQuery(
     CleanQuery(cleanedLambdaCreateQuery, "PRAGMA OrderedColumns;");
     CleanQuery(cleanedLambdaCreateQuery, TStringBuilder() << TRANSFER_LAMBDA_DEFAULT_NAME << " = " << lambdaName << ";");
 
-    return std::format(
+    return MarkEscapedSettings(std::format(
         "-- database: \"{}\"\n"
         "-- backup root: \"{}\"\n"
         "{}\n\n"
@@ -213,7 +213,7 @@ TString BuildCreateTransferQuery(
         name.c_str(),
         desc.GetSrcPath().c_str(), desc.GetDstPath().c_str(), lambdaName.c_str(),
         JoinSeq(",\n", options).c_str()
-    );
+    ));
 }
 
 bool RewriteCreateAsyncReplicationQueryNoSecrets(

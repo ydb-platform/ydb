@@ -180,6 +180,50 @@ WITH (
         UNIT_ASSERT_VALUES_EQUAL(ReadSetting(tableQuery, "DATA_SOURCE"), "/New/a\"b");
     }
 
+    Y_UNIT_TEST(RejectAmbiguousLegacyReferences) {
+        TString table = R"(-- database: "/Root"
+CREATE EXTERNAL TABLE IF NOT EXISTS `table` (key Uint64 NOT NULL)
+WITH (DATA_SOURCE = '/Root/a\x62', LOCATION = 'data/');)";
+        NYql::TIssues tableIssues;
+        UNIT_ASSERT(!RewriteCreateExternalTableQuery(table, "/New", "/New/table", tableIssues));
+        UNIT_ASSERT_STRING_CONTAINS(tableIssues.ToString(), "Ambiguous escape in DATA_SOURCE");
+
+        TString source = R"(-- database: "/Root"
+CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source`
+WITH (SOURCE_TYPE = 'PostgreSQL', LOCATION = 'localhost:5432', PASSWORD_SECRET_PATH = '/Root/a\'b');)";
+        NYql::TIssues sourceIssues;
+        UNIT_ASSERT(!RewriteCreateExternalDataSourceQuery(source, "/New", "/New/source", sourceIssues));
+        UNIT_ASSERT_STRING_CONTAINS(sourceIssues.ToString(), "Ambiguous escape in PASSWORD_SECRET_PATH");
+    }
+
+    Y_UNIT_TEST(RejectAmbiguousLegacyIamReferences) {
+        for (const TString& key : {TString("INITIAL_TOKEN_SECRET_PATH"), TString("INITIAL_TOKEN_SECRET_NAME")}) {
+            const TString value = key.EndsWith("_PATH") ? R"(/Root/a\x62)" : R"(a\x62)";
+            TString query = TString("-- database: \"/Root\"\nCREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source` ")
+                + "WITH (SOURCE_TYPE = 'Ydb', AUTH_METHOD = 'IAM', " + key + " = '" + value + "');";
+            NYql::TIssues issues;
+            UNIT_ASSERT(!RewriteCreateExternalDataSourceQuery(query, "/New", "/New/source", issues));
+            UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), TString("Ambiguous escape in ") + key);
+        }
+    }
+
+    Y_UNIT_TEST(MarkDumpsWithEscapedSettings) {
+        Ydb::Table::DescribeExternalDataSourceResult description;
+        description.mutable_self()->set_name("source");
+        description.set_source_type("Ydb");
+        description.set_location("localhost:2135");
+        auto& props = *description.mutable_properties();
+        props["AUTH_METHOD"] = "TOKEN";
+        props["TOKEN_SECRET_PATH"] = "/Root/token";
+        UNIT_ASSERT(BuildCreateExternalDataSourceQuery(description, "/Root").StartsWith("-- database:"));
+        props["TOKEN_SECRET_PATH"] = R"(/Root/a\x62)";
+        auto query = BuildCreateExternalDataSourceQuery(description, "/Root");
+        UNIT_ASSERT(query.StartsWith("-- ydb dump settings: yql-v1\n"));
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateExternalDataSourceQuery(query, "/New", "/New/source", issues), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(ReadSetting(query, "TOKEN_SECRET_PATH"), R"(/New/a\x62)");
+    }
+
     Y_UNIT_TEST(IgnoreAssignmentsOutsideWithClause) {
         const TString query = R"(SELECT PASSWORD_SECRET_NAME = 'other' FROM `t`;
 CREATE EXTERNAL DATA SOURCE `s` WITH (PASSWORD_SECRET_NAME = 'actual');)";

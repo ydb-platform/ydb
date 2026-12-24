@@ -266,6 +266,8 @@ TString GetDatabase(const TString& query) {
 
 namespace {
 
+constexpr char EscapedSettingsHeader[] = "-- ydb dump settings: yql-v1";
+
 bool IsObjectReference(TStringBuf name) {
     return name == "DATA_SOURCE" || name.EndsWith("_SECRET_NAME") || name.EndsWith("_SECRET_PATH");
 }
@@ -281,12 +283,22 @@ void ReadSetting(const NProtoBuf::Message& entry, const TString& query, const TV
         return true;
     });
 
-    if (tokens.empty() || !IsIn(names, tokens.front()->GetValue())) {
+    if (tokens.empty()) {
         return;
     }
     const auto& name = tokens.front()->GetValue();
     const auto& token = *tokens.back();
     const TStringBuf literal = token.GetValue();
+    // Check every object reference, including IAM settings that are not
+    // rewritten by this client. Only the requested settings need decoding.
+    if (IsObjectReference(name) && literal.Contains('\\') && !query.StartsWith(EscapedSettingsHeader)) {
+        issues.AddIssue(TStringBuilder() << "Ambiguous escape in " << name << ". Recreate the dump with an updated client.");
+        return;
+    }
+
+    if (!IsIn(names, name)) {
+        return;
+    }
     if (tokens.size() != 3 || (!literal.StartsWith('\'') && !literal.StartsWith('"'))) {
         issues.AddIssue(TStringBuilder() << "Expected a string literal for " << name);
         return;
@@ -484,6 +496,13 @@ TString EscapeSqlString(TStringBuf value) {
     }
     SubstGlobal(escaped, "'", "\\'");
     return escaped;
+}
+
+TString MarkEscapedSettings(TString query) {
+    if (query.Contains('\\')) {
+        query.insert(0, TStringBuilder() << EscapedSettingsHeader << '\n');
+    }
+    return query;
 }
 
 std::string KeyValueToString(std::string_view key, std::string_view value) {

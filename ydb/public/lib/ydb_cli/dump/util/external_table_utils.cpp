@@ -47,7 +47,7 @@ TString BuildCreateExternalTableQuery(
     const TString& backupRoot,
     const Ydb::Table::DescribeExternalTableResult& description)
 {
-    return std::format(
+    return MarkEscapedSettings(std::format(
         "-- database: \"{}\"\n"
         "-- backup root: \"{}\"\n"
         "CREATE EXTERNAL TABLE IF NOT EXISTS {} (\n"
@@ -67,7 +67,7 @@ TString BuildCreateExternalTableQuery(
             ? ""
             : std::string(",\n") +
                 JoinSeq(",\n", std::views::transform(description.content(), PropertyToString)).c_str()
-    );
+    ));
 }
 
 namespace {

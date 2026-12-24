@@ -16,6 +16,9 @@ namespace NSQLv1Generated {
 
 namespace NYdb::NDump {
 
+// Legacy dumps wrote WITH settings verbatim, including backslashes in object names.
+TString MarkEscapedSettings(TString query);
+
 struct TQueryStringSetting {
     TString Name;
     TString Value;

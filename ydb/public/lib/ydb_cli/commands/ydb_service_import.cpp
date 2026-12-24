@@ -197,7 +197,11 @@ bool IsSupportedObject(TStringBuf fileName) {
         || fileName == NDump::NFiles::CreateView().FileName
         || fileName == NDump::NFiles::CreateTopic().FileName
         || fileName == NDump::NFiles::CreateCoordinationNode().FileName
-        || fileName == NDump::NFiles::CreateExternalDataSource().FileName;
+        || fileName == NDump::NFiles::CreateAsyncReplication().FileName
+        || fileName == NDump::NFiles::CreateTransfer().FileName
+        || fileName == NDump::NFiles::CreateExternalDataSource().FileName
+        || fileName == NDump::NFiles::CreateExternalTable().FileName
+        || fileName == NDump::NFiles::SystemView().FileName;
 }
 
 template <typename TSettings>
@@ -327,9 +331,12 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 }
                 return match;
             };
-            const auto hasSelectedChildren = [&](const TString& key, const TString& ignore = {}) {
+            const auto hasSelectedChildren = [&](const TString& key, const TString& ignore = {}, bool skipDirect = false) {
                 const TString prefix = key + "/";
                 for (auto child = objects.lower_bound(prefix); child != objects.end() && child->first.StartsWith(prefix); ++child) {
+                    if (skipDirect && child->first.find('/', prefix.size()) == TString::npos) {
+                        continue;
+                    }
                     if (child->first != ignore && !IsExcluded(child->first.c_str(), ExclusionPatterns)) {
                         return true;
                     }
@@ -392,22 +399,24 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 grandparent.RNextTok('/');
                 const auto* ancestor = objects.FindPtr(TString(grandparent));
                 const bool underLeaf = ancestor && ancestor->Kind == EObjectKind::Leaf;
-                const auto* owner = underLeaf ? objects.FindPtr(TString(parent)) : nullptr;
-                const bool nestedDirectory = owner && owner->Kind == EObjectKind::Directory;
+                const auto* owner = objects.FindPtr(TString(parent));
+                const bool nestedDirectory = underLeaf && owner && owner->Kind == EObjectKind::Directory;
                 const auto& source = marker.MappedSource ? marker.MappedSource : key;
                 const bool excluded = IsExcluded(key.c_str(), ExclusionPatterns)
                     || (marker.MappedSource && IsExcluded(source.c_str(), ExclusionPatterns));
                 // A stale scheme.pb may survive when a directory replaces a table.
                 // Match SchemeShard's metadata-first decision before pruning children.
                 // Ordinary leaf tables require no additional S3 reads.
-                // An excluded parent's type can still determine whether its
-                // children are independent objects or private index tables.
+                // An excluded prefix only affects index classification if it
+                // can own a scheme or sits between a leaf and a possible index.
+                const bool belowLeaf = owner && owner->Kind == EObjectKind::Leaf;
                 const bool indexName = marker.Table && NKikimr::NTableIndex::IsPersistentImplTable(name);
                 const bool possibleIndex = indexName && ancestor && ancestor->Table
                     && (ancestor->Kind == EObjectKind::Directory || ancestor->Kind == EObjectKind::Export || nestedDirectory)
                     && (!excluded || hasSelectedChildren(key));
                 const bool classify = (!excluded && (!marker.Scheme || possibleIndex || underLeaf || mappedRoots.contains(key)))
-                    || (marker.Metadata && hasSelectedChildren(key));
+                    || (marker.Metadata && (marker.Scheme || belowLeaf)
+                        && hasSelectedChildren(key, {}, /* skipDirect */ excluded && !belowLeaf));
                 const bool directory = marker.Kind == EObjectKind::Directory || marker.MappedSource
                     || (marker.Metadata && classify && readMetadata(key, marker) == EMetadata::Directory);
                 if (!directory && marker.Contents && marker.Contents->Kind == EMetadata::Export) {

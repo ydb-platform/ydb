@@ -515,6 +515,31 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         );
     }
 
+    Y_UNIT_TEST_F(ImportDirectoryWithNonTableChildren, TImportFixture) {
+        const TString prefix = "/" + TEST_BUCKET + "/archive/";
+        PutS3Object(prefix + "metadata.json", R"({"object_type":"directory"})");
+        const auto endpoint = GetS3Endpoint();
+        auto& service = Service<TImportImpl>();
+        service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(endpoint)
+            .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
+            .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
+            .ExpectDisableVirtualAddressing(true)
+            .ExpectItem("archive", "/test_database/restored");
+        for (const auto& [name, file] : {
+                std::pair{"orders", "create_external_table.sql"},
+                {"replication", "create_async_replication.sql"},
+                {"transfer", "create_transfer.sql"},
+                {"view", "system_view.pb"}}) {
+            PutS3Object(prefix + name + "/metadata.json", "{}");
+            PutS3Object(prefix + name + "/" + file);
+            service.ExpectItem(TString("archive/") + name, TString("/test_database/restored/") + name);
+        }
+        RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "import", "s3",
+            "--bucket", TEST_BUCKET, "--s3-endpoint", endpoint, "--scheme", "http",
+            "--access-key", "test-key", "--secret-key", "test-access-key", "--use-virtual-addressing", "false",
+            "--item", "src=archive,dst=/test_database/restored"});
+    }
+
     Y_UNIT_TEST_F(ImportDirectoryMetadataByPhysicalPrefix, TImportFixture) {
         const TString prefix = "/" + TEST_BUCKET + "/archive/";
         const TString directory = R"({"object_type":"directory"})";
@@ -711,12 +736,18 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         PutS3Object(prefix + "legacy/SchemaMapping/root/metadata.json", R"({"version":1})");
         PutS3TableExport("backup/legacy/orders");
         PutS3Object(prefix + "broken/metadata.json", "{");
+        PutS3TableExport("backup/broken/orders");
+        PutS3Object(prefix + "also-broken/metadata.json", "{");
+        PutS3TableExport("backup/also-broken");
+        PutS3TableExport("backup/also-broken/orders");
         const auto endpoint = GetS3Endpoint();
         Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(endpoint)
             .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
             .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
             .ExpectDisableVirtualAddressing(true)
             .ExpectItem("backup/SchemaMapping/root", "/test_database/restored")
+            .ExpectItem("backup/also-broken/orders", "/test_database/restored/also-broken/orders")
+            .ExpectItem("backup/broken/orders", "/test_database/restored/broken/orders")
             .ExpectItem("backup/day1/SchemaMapping/root", "/test_database/restored/day1")
             .ExpectItem("backup/day1/orders", "/test_database/restored/day1/orders")
             .ExpectItem("backup/day2/orders", "/test_database/restored/day2/orders")

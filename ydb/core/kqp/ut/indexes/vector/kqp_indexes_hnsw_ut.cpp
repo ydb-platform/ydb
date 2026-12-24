@@ -641,17 +641,14 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             UNIT_ASSERT(request->Record.HasVectorTopK());
             UNIT_ASSERT_VALUES_EQUAL(request->Ranges.size(), 1u);
             const auto& range = request->Ranges.front();
+            UNIT_ASSERT(range.FromInclusive);
             UNIT_ASSERT(range.ToInclusive);
+            UNIT_ASSERT_VALUES_EQUAL(range.From.GetCells().size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(range.From.GetCells().front().template AsValue<ui64>(), parent);
             if (prefixed) {
-                UNIT_ASSERT(!range.FromInclusive);
-                UNIT_ASSERT_VALUES_EQUAL(range.From.GetCells().size(), 1u);
                 UNIT_ASSERT_VALUES_EQUAL(range.To.GetCells().size(), 1u);
-                UNIT_ASSERT_VALUES_EQUAL(range.From.GetCells().front().template AsValue<ui64>(), parent - 1);
                 UNIT_ASSERT_VALUES_EQUAL(range.To.GetCells().front().template AsValue<ui64>(), parent);
             } else {
-                UNIT_ASSERT(range.FromInclusive);
-                UNIT_ASSERT_VALUES_EQUAL(range.From.GetCells().size(), 1u);
-                UNIT_ASSERT_VALUES_EQUAL(range.From.GetCells().front().template AsValue<ui64>(), parent);
                 UNIT_ASSERT(range.To.GetCells().empty());
             }
         });

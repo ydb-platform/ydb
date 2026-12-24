@@ -22,6 +22,7 @@
 #include <util/folder/tempdir.h>
 #include <util/stream/file.h>
 #include <util/system/fs.h>
+#include <util/system/unaligned_mem.h>
 #include <ydb/tools/pdisktool/lib/keys.h>
 
 using namespace NKikimr;
@@ -199,6 +200,34 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
             }
         }
         UNIT_ASSERT(haveSystem);
+    }
+
+    Y_UNIT_TEST(OwnerGroupSizesMatchWriter) {
+        TYard yard;
+        auto init = [&](ui32 group, ui32 units) {
+            auto result = yard.Call<TEvYardInitResult>(NActors::NewEvent<TEvYardInit>(2, TVDiskID(group, 1, 0, 0, 0),
+                yard.Guid, yard.Edge, TActorId(), Max<ui32>(), units));
+            return result->PDiskParams->Owner;
+        };
+        const auto small = init(1, 3);
+        const auto large = init(2, 1000);
+        yard.Stop();
+
+        auto session = OpenTool(yard.Map);
+        UNIT_ASSERT(session.SysLogRaw.Ok);
+        UNIT_ASSERT_VALUES_EQUAL(session.State.Record.Version, PDISK_SYS_LOG_RECORD_VERSION_9);
+        UNIT_ASSERT_VALUES_EQUAL(session.State.Owners[small].GroupSizeInUnits, 3u);
+        UNIT_ASSERT_VALUES_EQUAL(session.State.Owners[large].GroupSizeInUnits, 1000u);
+        UNIT_ASSERT_VALUES_EQUAL(session.State.Owners[large].VDiskId.GroupGeneration, Max<ui32>());
+        UNIT_ASSERT(session.State.Record.OwnerVDisks[0] == TVDiskID::InvalidId);
+
+        // A v8 reader sees the capped size in the legacy pair.
+        auto payload = session.SysLogRaw.Payload;
+        WriteUnaligned<ui64>(payload.Detach(), PDISK_SYS_LOG_RECORD_VERSION_8);
+        TIssueLog issues;
+        const auto legacy = ParseSysLogPayload(payload, session.Format, issues);
+        UNIT_ASSERT_VALUES_EQUAL(legacy.Owners[small].GroupSizeInUnits, 3u);
+        UNIT_ASSERT_VALUES_EQUAL(legacy.Owners[large].GroupSizeInUnits, 255u);
     }
 
     Y_UNIT_TEST(OwnersChunksAndCommits) {

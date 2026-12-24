@@ -600,7 +600,9 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         const TString uid = f.Receive(false)->Uid;
 
         // An interrupted compilation keeps the graph: a request queued behind it resumes from the graph.
+        const auto resumed = counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Resumed", true);
         for (auto status : {Ydb::StatusIds::TIMEOUT, Ydb::StatusIds::CANCELLED}) {
+            const auto before = resumed->Val();
             bool interrupted = false;
             f.RboHook = [graph = f.Output, status, &interrupted](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
                 if (input.PreCboGraph == graph && !std::exchange(interrupted, true)) {
@@ -614,8 +616,10 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             f.Release();
             UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), status);
             UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+            UNIT_ASSERT_VALUES_EQUAL(resumed->Val(), before + 1);
         }
 
+        const auto beforeRejection = resumed->Val();
         UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Rejected", true)->Val(), 0);
         f.RboHook = [](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
             if (input.PreCboGraph) {
@@ -645,7 +649,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             f.Receive(false);
         }
         UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Rejected", true)->Val(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Resumed", true)->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(resumed->Val(), beforeRejection);
         f.SendByUid(uid);
         if (LegacyFallback) {
             // The uncacheable fallback result keeps the query under the UID of the rejected graph.
@@ -1198,7 +1202,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             const auto* response = held->Get<TEvKqp::TEvCompileResponse>();
             const auto& plan = response->CompileResult;
             if (ReplaceInPlace) {
-                f.SendRecompile(plan->Uid, "root@builtin", response->Reuse.PlanOrigin(), false,
+                f.SendRecompile(plan->Uid, TString(plan->Query->UserSid()), response->Reuse.PlanOrigin(), false,
                     std::make_shared<TGUCSettings>(plan->Query->DecodeGUCSettings()), plan->Query->Settings().UsePessimisticLocks);
                 TQueryCacheRevision revision;
                 UNIT_ASSERT_VALUES_EQUAL(f.Receive(false, &revision)->Uid, plan->Uid);
@@ -1219,13 +1223,14 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         auto preparation = session.PrepareDataQuery(holdText, NYdb::NTable::TPrepareDataQuerySettings().ReportCostInfo(true));
         f.Runtime.DispatchEvents(captured, TDuration::Seconds(30));
         UNIT_ASSERT(held);
-        const TString uid = held->Get<TEvKqp::TEvCompileResponse>()->CompileResult->Uid;
+        const auto preparedPlan = held->Get<TEvKqp::TEvCompileResponse>()->CompileResult;
+        const TString uid = preparedPlan->Uid;
         changePublication("SELECT 47 AS takes_the_slot_again;");
         f.Runtime.Send(held.Release());
         const auto published = f.Runtime.WaitFuture(preparation);
         UNIT_ASSERT_C(published.IsSuccess(), published.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(published.GetQuery().GetId(), NOperationId::FormatPreparedQueryIdCompat(uid));
-        f.SendByUid(uid);
+        f.SendByUid(uid, TString(preparedPlan->Query->UserSid()));
         if (ReplaceInPlace) {
             UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, uid);
         } else {
@@ -1534,7 +1539,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         const auto prepared = f.Receive(false);
         auto client = f.Kikimr.GetQueryClient();
         for (const TString& ddl : {TString("CREATE TABLE cache_ddl (id Int64, PRIMARY KEY (id));"),
-                                   TString("CREATE USER cache_test_user PASSWORD 'test-only';")}) {
+                                   TString("CREATE USER user1 PASSWORD 'password1';")}) {
             AssertSuccessResult(f.Runtime.WaitFuture(client.ExecuteQuery(ddl, NYdb::NQuery::TTxControl::NoTx())));
             const auto rows = NTest::ListQueryCache(f.Runtime, 0, "/Root");
             const auto& entries = rows->Get()->Record.GetCacheCacheQueries();

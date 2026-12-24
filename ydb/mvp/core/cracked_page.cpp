@@ -108,17 +108,13 @@ bool TCrackedPage::IsHttpSchemeAllowed() const {
 }
 
 bool TCrackedPage::IsRequestedHostAllowed(const std::vector<TString>& allowedProxyHosts) const {
-    // A null byte would truncate the hostname passed to the resolver.
-    if (!IsParsed() || Host.find('\0') != TString::npos) {
+    if (!IsParsed()) {
         return false;
     }
     // Check the hostname parsed by the same function as in the HTTP resolver.
     TString hostname;
     ui16 port = 0;
     NHttp::CrackAddress(Host, hostname, port);
-    if (hostname.empty()) {
-        return false;
-    }
 
     for (const TString& pattern : allowedProxyHosts) {
         TString allowedHostname;

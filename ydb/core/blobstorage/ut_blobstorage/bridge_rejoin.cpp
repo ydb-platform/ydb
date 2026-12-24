@@ -668,10 +668,14 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
             return true;
         };
         runtime->FilterFunction = filter;
+        auto releaseOne = [&](auto& item) {
+            auto& [nodeId, ev] = item;
+            released.insert(ev.get());
+            runtime->Send(ev.release(), nodeId);
+        };
         auto release = [&](auto& held) {
-            for (auto& [nodeId, ev] : std::exchange(held, {})) {
-                released.insert(ev.get());
-                runtime->Send(ev.release(), nodeId);
+            for (auto& item : std::exchange(held, {})) {
+                releaseOne(item);
             }
         };
 
@@ -804,10 +808,9 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
         UNIT_ASSERT_VALUES_EQUAL(checkRemaining(expected).GetBridgeSyncLastProgressTimestamp(), scanProgress);
 
         for (ui32 i = 0; i < 2; ++i) {
-            auto [node, put] = std::move(heldPuts.back());
+            auto put = std::move(heldPuts.back());
             heldPuts.pop_back();
-            released.insert(put.get());
-            runtime->Send(put.release(), node);
+            releaseOne(put);
             env.Sim(TDuration::Seconds(11));
         }
         const auto copying = databaseMetrics();

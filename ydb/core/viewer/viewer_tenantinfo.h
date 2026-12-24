@@ -815,7 +815,8 @@ public:
             GetBSControllerId(), request.release());
     }
 
-    static void FillBridgeSync(const TBridgeGroupSyncStats& groups, NKikimrViewer::TBridgeDatabaseSyncInfo& sync) {
+    static void FillBridgeSync(const TBridgeDatabaseStats& stats, NKikimrViewer::TBridgeDatabaseSyncInfo& sync) {
+        const auto& groups = stats.Groups;
         auto& counts = *sync.MutableGroupCountsBySyncStatus();
         counts[NKikimrBridge::ESynchronizationStatus_Name(NKikimrBridge::SYNCED)] = groups.Synced;
         counts[NKikimrBridge::ESynchronizationStatus_Name(NKikimrBridge::SYNCING)] = groups.Syncing;
@@ -828,8 +829,8 @@ public:
         if (groups.Required && groups.BytesPerSecond) {
             sync.SetBytesPerSecond(*groups.BytesPerSecond);
         }
-        if (const auto seconds = groups.GetSecondsLeft()) {
-            sync.SetSecondsLeft(*seconds);
+        if (stats.SecondsLeft) {
+            sync.SetSecondsLeft(*stats.SecondsLeft);
         }
     }
 
@@ -1049,7 +1050,7 @@ public:
                     storageMode = stats.Mode;
                     tenant.SetBridgeSyncStatus(stats.GetStatus());
                     if (stats.Mode != NKikimrBridge::ORDINARY) {
-                        FillBridgeSync(stats.Groups, *tenant.MutableBridgeSync());
+                        FillBridgeSync(stats, *tenant.MutableBridgeSync());
                     }
                 } else if (id == RootId && entry.DomainDescription && entry.DomainDescription->Description.GetStoragePools().empty() &&
                         BridgeStorageResponse && BridgeStorageResponse->IsOk()) {

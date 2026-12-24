@@ -33,7 +33,7 @@ struct TBridgeGroupSyncStats {
             Rate += other.Rate;
         }
     };
-    THashMap<ui32, TNodeEstimate> NodeEstimates;
+    using TNodeEstimates = THashMap<ui32, TNodeEstimate>;
 
     TBridgeGroupSyncStats() = default;
 
@@ -52,9 +52,6 @@ struct TBridgeGroupSyncStats {
         if (Required != Synced) {
             if (row.has_copy_estimate()) {
                 EstimatedBytes = row.copy_estimate().remaining_bytes();
-                for (const auto& [id, node] : row.copy_estimate().nodes()) {
-                    NodeEstimates.emplace(id, TNodeEstimate{node.remaining_bytes(), node.bytes_per_second()});
-                }
             } else if (BytesRemainingComplete) {
                 EstimatedBytes = BytesRemaining;
             } else {
@@ -83,9 +80,6 @@ struct TBridgeGroupSyncStats {
         BytesRemainingComplete &= stats.BytesRemainingComplete;
         if (EstimatedBytes && stats.EstimatedBytes) {
             *EstimatedBytes += *stats.EstimatedBytes;
-            for (const auto& [id, node] : stats.NodeEstimates) {
-                NodeEstimates[id].Add(node);
-            }
         } else {
             EstimatedBytes.reset();
         }
@@ -96,14 +90,14 @@ struct TBridgeGroupSyncStats {
         }
     }
 
-    std::optional<ui64> GetSecondsLeft() const {
+    std::optional<ui64> GetSecondsLeft(const TNodeEstimates& nodes) const {
         if (!Syncing || Unknown || !EstimatedBytes || !BytesPerSecond || !*BytesPerSecond ||
                 (!*EstimatedBytes && !BytesRemainingComplete)) {
             return std::nullopt;
         }
         ui64 longest = 0;
         ui64 activeRate = 0;
-        for (const auto& [_, node] : NodeEstimates) {
+        for (const auto& [_, node] : nodes) {
             if (node.Rate) {
                 longest = Max(longest, node.Bytes / node.Rate);
                 activeRate += node.Rate;
@@ -121,6 +115,7 @@ struct TBridgeGroupSyncStats {
 struct TBridgeDatabaseStats {
     NKikimrBridge::EStorageMode Mode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
     TBridgeGroupSyncStats Groups;
+    std::optional<ui64> SecondsLeft;
 
     NKikimrBridge::ESynchronizationStatus GetStatus() const {
         return Groups.GetStatus();
@@ -198,11 +193,13 @@ public:
 
 class TBridgeStorageSnapshot {
     using TPoolId = std::pair<ui64, ui64>;
+    using TNodeEstimates = TBridgeGroupSyncStats::TNodeEstimates;
 
     struct TPoolStats {
         TString Name;
         NKikimrBridge::EStorageMode Mode = NKikimrBridge::STORAGE_MODE_UNSPECIFIED;
         TBridgeGroupSyncStats Groups;
+        TNodeEstimates NodeEstimates;
         THashSet<TString> PileNames;
         bool HasUnplaced = false;
         bool Valid = true;
@@ -250,6 +247,13 @@ public:
                     target.HasUnplaced = true;
                 }
                 target.Groups.Add(TBridgeGroupSyncStats(row));
+                if (!target.Groups.EstimatedBytes) {
+                    target.NodeEstimates.clear();
+                } else if (row.groups().required() != row.groups().synced() && row.has_copy_estimate()) {
+                    for (const auto& [nodeId, node] : row.copy_estimate().nodes()) {
+                        target.NodeEstimates[nodeId].Add({node.remaining_bytes(), node.bytes_per_second()});
+                    }
+                }
             }
         }
     }
@@ -263,6 +267,7 @@ public:
             return std::nullopt;
         }
         TBridgeDatabaseStats result;
+        TNodeEstimates nodes;
         for (const auto& name : poolNames) {
             const auto named = PoolIdsByName.find(name);
             if (named == PoolIdsByName.end() || !named->second) {
@@ -275,7 +280,17 @@ public:
             result.Mode = result.Mode == NKikimrBridge::STORAGE_MODE_UNSPECIFIED ? pool.Mode
                 : result.Mode == pool.Mode ? pool.Mode : NKikimrBridge::MIXED;
             result.Groups.Add(pool.Groups);
+            if (poolNames.size() == 1) {
+                result.SecondsLeft = result.Groups.GetSecondsLeft(pool.NodeEstimates);
+                return result;
+            }
+            if (result.Groups.EstimatedBytes) {
+                for (const auto& [nodeId, node] : pool.NodeEstimates) {
+                    nodes[nodeId].Add(node);
+                }
+            }
         }
+        result.SecondsLeft = result.Groups.GetSecondsLeft(nodes);
         return result;
     }
 };

@@ -203,18 +203,12 @@ namespace NKikimr::NBsController {
         }
 
         struct TCopySummary {
-            struct TNodeEstimate {
-                ui64 Bytes = 0;
-                ui64 Rate = 0;
-            };
-
             NBridgeStorage::TCounts Counts;
             NBridgeStorage::TCopyObservation LastError;
             std::optional<ui64> RemainingBytes;
             bool RemainingBytesComplete = true;
             ui64 CopyBytesPerSecond = 0;
-            std::optional<ui64> EstimatedBytes = 0;
-            std::map<TNodeId, TNodeEstimate> NodeEstimates;
+            std::optional<NKikimrBridge::TDatabaseSynchronization::TCopyEstimate> Estimate{std::in_place};
 
             void Add(const NBridgeStorage::TCopyObservation& copy) {
                 Counts.Count(copy.State);
@@ -485,7 +479,7 @@ namespace NKikimr::NBsController {
             }
             if (copy.State == NKikimrBridge::UNKNOWN || !copy.Part || !copy.CurrentGeneration) {
                 summary.RemainingBytesComplete = false;
-                summary.EstimatedBytes.reset();
+                summary.Estimate.reset();
                 return;
             }
             const auto id = TGroupId::FromProto(copy.Part, &NKikimrBridge::TGroupState::TPile::GetGroupId);
@@ -498,12 +492,13 @@ namespace NKikimr::NBsController {
             if (it != TargetGroupToSyncerState.end()) {
                 summary.CopyBytesPerSecond += it->second.CopyRate;
             }
-            if (!summary.EstimatedBytes || !remaining || (!remaining->Complete && !remaining->EstimatedBytes)) {
-                summary.EstimatedBytes.reset();
+            if (!summary.Estimate || !remaining || (!remaining->Complete && !remaining->EstimatedBytes)) {
+                summary.Estimate.reset();
                 return;
             }
             const ui64 bytes = remaining->EstimatedBytes.value_or(remaining->Bytes);
-            *summary.EstimatedBytes += bytes;
+            auto& estimate = *summary.Estimate;
+            estimate.set_remaining_bytes(estimate.remaining_bytes() + bytes);
             if (it == TargetGroupToSyncerState.end() || it->second.NodeIds.size() != 1) {
                 return;
             }
@@ -514,9 +509,9 @@ namespace NKikimr::NBsController {
             const auto& baseline = worker.ProgressBaseline;
             const ui64 rate = baseline.CopyRate.GetRate(now, baseline.BytesCopied, it->second.CopyRate, BridgeSyncRateWindow);
             if (rate) {
-                auto& [nodeBytes, nodeRate] = summary.NodeEstimates[nodeId];
-                nodeBytes += bytes;
-                nodeRate += rate;
+                auto& node = (*estimate.mutable_nodes())[nodeId];
+                node.set_remaining_bytes(node.remaining_bytes() + bytes);
+                node.set_bytes_per_second(node.bytes_per_second() + rate);
             }
         };
         auto resolveOrdinaryPlacement = [&](const TGroupInfo& group, const NBridgeStorage::TGroupContext& context,
@@ -825,7 +820,7 @@ namespace NKikimr::NBsController {
                 if (owner.Mode == NKikimrBridge::ORDINARY && owner.Copies.empty() && !query.HasPileName()) {
                     owner.Copies.try_emplace(TBridgePileId());
                 }
-                for (const auto& [pileId, copy] : owner.Copies) {
+                for (auto& [pileId, copy] : owner.Copies) {
                     if (!pileId && owner.Mode == NKikimrBridge::MIXED) {
                         continue; // ordinary placement uncertainty is not a bridge synchronization row
                     }
@@ -858,14 +853,8 @@ namespace NKikimr::NBsController {
                         row.set_remaining_bytes_complete(copy.RemainingBytesComplete);
                         if (!copy.Counts.Unknown && (copy.Counts.Total == copy.Counts.Synced || syncersReported)) {
                             row.set_copy_bytes_per_second(copy.CopyBytesPerSecond);
-                            if (copy.Counts.Total != copy.Counts.Synced && copy.EstimatedBytes) {
-                                auto* estimate = row.mutable_copy_estimate();
-                                estimate->set_remaining_bytes(*copy.EstimatedBytes);
-                                for (const auto& [nodeId, values] : copy.NodeEstimates) {
-                                    auto& node = (*estimate->mutable_nodes())[nodeId];
-                                    node.set_remaining_bytes(values.Bytes);
-                                    node.set_bytes_per_second(values.Rate);
-                                }
+                            if (copy.Counts.Total != copy.Counts.Synced && copy.Estimate) {
+                                row.mutable_copy_estimate()->Swap(&*copy.Estimate);
                             }
                         }
                     }

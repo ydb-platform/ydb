@@ -903,7 +903,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         explicit TStreamSetup(bool transfer = false, TDuration retention = TDuration::Seconds(1),
                 TDuration availability = TDuration::Days(1), bool describeOnly = false, bool important = false,
                 TString streamPath = {}, bool enableOmitBackupAttribute = false,
-                const TString& consumerName = "replicationConsumer")
+                const TString& consumerName = "replicationConsumer", bool binaryCdc = false)
         {
             Runtime.Initialize(TAppPrepare().Unwrap());
             Parent = Runtime.AllocateEdgeActor();
@@ -943,6 +943,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
                 .ConsumerAvailabilityPeriod = availability,
                 .ConsumerImportant = important,
                 .EnableOmitBackupAttribute = enableOmitBackupAttribute,
+                .BinaryCdc = binaryCdc,
             }));
             Runtime.EnableScheduleForActor(Creator);
         }
@@ -1027,6 +1028,27 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(retention->Cookie);
             setup.Finish();
         }
+    }
+
+    Y_UNIT_TEST(BinaryCdcRejectsKeysOnlyIndexStream) {
+        TStreamSetup setup(false, TDuration::Seconds(1), TDuration::Days(1), false, false, {}, false,
+            "replicationConsumer", true);
+        const auto consumer = setup.CreateConsumer();
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(consumer->Cookie);
+        setup.VerifyConsumer();
+        const auto retention = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(retention->Cookie);
+        const auto request = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(setup.Proxy);
+        Ydb::Table::DescribeTableResult table;
+        auto* feed = table.add_changefeeds();
+        feed->set_name("Stream");
+        feed->set_format(Ydb::Table::ChangefeedFormat::FORMAT_BINARY);
+        feed->set_mode(Ydb::Table::ChangefeedMode::MODE_KEYS_ONLY);
+        setup.Runtime.Send(IEventHandle::Create(setup.Creator, setup.Proxy,
+            NActors::NewEvent<TEvYdbProxy::TEvDescribeTableResponse>(
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
+            0, request->Cookie));
+        setup.Finish(NYdb::EStatus::PRECONDITION_FAILED);
     }
 
     Y_UNIT_TEST(ExplicitStreamPathUsedForIndexTable) {

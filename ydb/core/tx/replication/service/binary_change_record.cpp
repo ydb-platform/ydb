@@ -9,6 +9,7 @@
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
 
+#include <util/datetime/base.h>
 #include <util/generic/hash_set.h>
 #include <util/string/builder.h>
 
@@ -17,7 +18,7 @@ namespace NKikimr::NReplication::NService {
 namespace {
 
 bool CheckCells(const Ydb::Cdc::SerializedCells& input, const TLightweightSchema& schema,
-        bool key, TVector<TCell>& cells, TString& error)
+        bool key, TVector<TCell>& cells, TString& error, bool reset = false)
 {
     const size_t count = input.tags_size();
     if ((key && (!count || count != schema.KeyTags.size())) || count > schema.PhysicalColumns.size()
@@ -40,6 +41,14 @@ bool CheckCells(const Ydb::Cdc::SerializedCells& input, const TLightweightSchema
             return false;
         }
     }
+    if (reset) {
+        for (const auto& [id, column] : schema.PhysicalColumns) {
+            if (!column.Key && column.NotNull && !seen.contains(id)) {
+                error = TStringBuilder() << "Missing required column in binary reset: " << column.Name;
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -52,6 +61,7 @@ TBinaryChangeRecord::TBinaryChangeRecord(const TString& source, ui64 offset, TSt
     Order = offset;
     Body = std::move(body);
     if (!Record.ParseFromString(Body) || !Record.has_step() || !Record.has_tx_id()
+            || Record.step() > TInstant::Max().MilliSeconds()
             || Record.kind_case() == Ydb::Cdc::ChangeRecord::KIND_NOT_SET
             || Record.ByteSizeLong() != Body.size() || offset > Max<i64>()) {
         Error = "Invalid binary CDC envelope";
@@ -69,7 +79,7 @@ TBinaryChangeRecord::TBinaryChangeRecord(const TString& source, ui64 offset, TSt
         }
         if (!row.has_erase()) {
             TVector<TCell> values;
-            CheckCells(row.has_reset() ? row.reset() : row.upsert(), schema, false, values, Error);
+            CheckCells(row.has_reset() ? row.reset() : row.upsert(), schema, false, values, Error, row.has_reset());
         }
     }
 }

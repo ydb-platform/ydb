@@ -329,7 +329,9 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     }
 
     void Reply(NYdb::TStatus&& status) {
-        if (status.IsSuccess() && Kind == TReplication::ETargetKind::Table) {
+        const bool binaryIndex = Kind == TReplication::ETargetKind::IndexTable
+            && Changefeed.GetFormat() == NYdb::NTable::EChangefeedFormat::Binary;
+        if (status.IsSuccess() && (Kind == TReplication::ETargetKind::Table || binaryIndex)) {
             return DescribeStreamTable();
         }
 

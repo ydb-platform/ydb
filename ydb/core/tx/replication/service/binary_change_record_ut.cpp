@@ -149,6 +149,25 @@ Y_UNIT_TEST_SUITE(BinaryCdc) {
         check([](auto& row) { row.MutableOldImage(); });
     }
 
+    Y_UNIT_TEST(ResetRequiresAllNotNullColumns) {
+        TFixture f;
+        f.Destination.PhysicalColumns.at(9).NotNull = true;
+        auto row = f.MakeRow();
+        row.MutableUpsert()->Clear();
+        UNIT_ASSERT(f.Accepts(f.Encode(EKind::CdcDataChange, row.SerializeAsString())));
+        row.MutableReset();
+        UNIT_ASSERT(!f.Accepts(f.Encode(EKind::CdcDataChange, row.SerializeAsString())));
+        UNIT_ASSERT(f.Accepts(f.Encode(EKind::CdcDataChange, f.MakeRow(true).SerializeAsString())));
+    }
+
+    Y_UNIT_TEST(RejectsInvalidPlanStep) {
+        TFixture f;
+        Ydb::Cdc::ChangeRecord record;
+        UNIT_ASSERT(record.ParseFromString(f.Encode(EKind::CdcDataChange, f.MakeRow().SerializeAsString())));
+        record.set_step(Max<ui64>());
+        UNIT_ASSERT(!f.Accepts(record.SerializeAsString()));
+    }
+
     Y_UNIT_TEST(RejectsReassignedColumnsBeforeAlter) {
         TFixture f;
         const auto bytes = f.Encode(EKind::CdcSchemaChange);

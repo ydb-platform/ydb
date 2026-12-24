@@ -946,7 +946,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     Y_UNIT_TEST(SchemaSyncModeAtCreate) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
         auto& flags = runtime.GetAppData().FeatureFlags;
         flags.SetEnableAsyncReplicationSchemaSync(true);
         flags.SetEnableAsyncReplicationSchemaChanges(true);
@@ -1004,7 +1004,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     Y_UNIT_TEST(SchemaSyncFollowTopicsAtCreate) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
         auto& flags = runtime.GetAppData().FeatureFlags;
         flags.SetEnableAsyncReplicationSchemaSync(true);
         flags.SetEnableAsyncReplicationSchemaChanges(true);

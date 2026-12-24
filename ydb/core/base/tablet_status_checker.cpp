@@ -16,11 +16,15 @@ private:
     TVector<ui32> LightYellowMoveGroups;
     TVector<ui32> YellowStopGroups;
     TVector<ui32> LightOrangeGroups;
+    TVector<ui32> UnknownGroups;
 
     void Handle(TEvBlobStorage::TEvStatusResult::TPtr &ev, const TActorContext &ctx) {
         const TEvBlobStorage::TEvStatusResult *msg = ev->Get();
         --RequestsLeft;
 
+        if (msg->Status != NKikimrProto::OK || !msg->StatusFlags.Check(NKikimrBlobStorage::StatusIsValid)) {
+            UnknownGroups.push_back(ev->Cookie);
+        }
         if (msg->StatusFlags.Check(NKikimrBlobStorage::StatusDiskSpaceLightYellowMove)) {
             LightYellowMoveGroups.push_back(ev->Cookie);
         }
@@ -34,7 +38,8 @@ private:
         if (RequestsLeft == 0) {
             ctx.Send(ReplyTo, new TEvTablet::TEvCheckBlobstorageStatusResult(std::move(LightYellowMoveGroups),
                         std::move(YellowStopGroups),
-                        std::move(LightOrangeGroups)));
+                        std::move(LightOrangeGroups),
+                        std::move(UnknownGroups)));
             return Die(ctx);
         }
     }

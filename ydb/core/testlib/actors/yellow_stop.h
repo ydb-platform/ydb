@@ -24,9 +24,15 @@ namespace NKikimr {
     class TYellowStopSimulator : public TNonCopyable {
     public:
         TYellowStopSimulator(TTestActorRuntime& runtime, ui64 tabletId);
+        ~TYellowStopSimulator();
 
         void TurnOn();
         void TurnOff();
+
+        /**
+         * Makes the status requests of the tablet fail.
+         */
+        void SetStatusErrors(bool enable);
 
         /**
          * How many answers to the writes of the tablet have carried the flag.
@@ -47,12 +53,20 @@ namespace NKikimr {
         bool WasSentToStorage(const TString& bytes) const;
 
     private:
+        bool IsRequestedByTablet(const TActorId& requester) const;
+
+    private:
         TTestActorRuntime& Runtime;
         const ui64 TabletId;
+        TActorId Executor;
+        THashMap<TActorId, TActorId> Parents;
         bool Enabled = false;
+        bool StatusErrors = false;
         size_t FlaggedWrites = 0;
         size_t StatusChecks = 0;
         TVector<TString> SentData;
+        TTestActorRuntimeBase::TRegistrationObserver PrevRegistrationObserver;
+        TTestActorRuntime::TEventObserverHolder CommitResultObserver;
         TTestActorRuntime::TEventObserverHolder PutObserver;
         TTestActorRuntime::TEventObserverHolder PutResultObserver;
         TTestActorRuntime::TEventObserverHolder PatchObserver;

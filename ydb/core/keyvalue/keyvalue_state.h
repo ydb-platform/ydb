@@ -337,8 +337,8 @@ protected:
     bool IsStatePresent;
     bool IsEmptyDbStart;
     bool IsDamaged;
-    bool IsTabletYellowMove;
-    bool IsTabletYellowStop;
+    bool IsInlineYellowMove;
+    bool IsInlineYellowStop;
     bool RejectUserWrites = false;
     TActorId ChannelBalancerActorId;
     ui64 InitialCollectsSent = 0;
@@ -858,28 +858,21 @@ public:
         return IsDamaged;
     }
 
-    bool GetIsTabletYellowMove() const {
-        return IsTabletYellowMove;
-    }
-
-    bool GetIsTabletYellowStop() const {
-        return IsTabletYellowStop;
-    }
-
     // User writes are rejected until the storage has free space again
     void SetRejectUserWrites(bool reject) {
         RejectUserWrites = reject;
     }
 
-    TStorageStatusFlags GetTabletStatusFlags() const;
+    // The status of the groups where inline data is stored
+    TStorageStatusFlags GetInlineStatusFlags() const;
     void UpdateInlineWriteStatusFlags(TIntermediate &intermediate);
 
-    void SetTabletYellowStop(bool isTabletYellow) {
-        IsTabletYellowStop = isTabletYellow;
+    void SetInlineYellowStop(bool isYellow) {
+        IsInlineYellowStop = isYellow;
     }
 
-    void SetTabletYellowMove(bool isTabletYellow) {
-        IsTabletYellowMove = isTabletYellow;
+    void SetInlineYellowMove(bool isYellow) {
+        IsInlineYellowMove = isYellow;
     }
 
     ui64 GetTrashTotalBytes() const {

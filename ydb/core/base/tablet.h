@@ -814,13 +814,15 @@ struct TEvTablet {
         TVector<ui32> LightYellowMoveGroups;
         TVector<ui32> YellowStopGroups;
         TVector<ui32> LightOrangeGroups;
+        // Groups which have not reported a valid status, nothing is known about their space
+        TVector<ui32> UnknownGroups;
 
         TEvCheckBlobstorageStatusResult(TVector<ui32> &&lightYellowMoveGroups, TVector<ui32> &&yellowStopGroups,
-            TVector<ui32> &&lightOrangeGroups)
+            TVector<ui32> &&lightOrangeGroups, TVector<ui32> &&unknownGroups)
             : LightYellowMoveGroups(std::move(lightYellowMoveGroups))
             , YellowStopGroups(std::move(yellowStopGroups))
             , LightOrangeGroups(std::move(lightOrangeGroups))
-
+            , UnknownGroups(std::move(unknownGroups))
         {}
     };
 

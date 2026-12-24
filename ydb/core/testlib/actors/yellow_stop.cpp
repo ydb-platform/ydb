@@ -11,10 +11,27 @@ namespace NKikimr {
 
         // No LightYellowMove here: the tablet has to stop on its own, not to
         // get other groups from Hive
-        void SetYellowStop(TStorageStatusFlags& flags) {
+        TStorageStatusFlags WithYellowStop(TStorageStatusFlags flags) {
             // Merge ignores flags without StatusIsValid
             flags.Merge(ui32(NKikimrBlobStorage::StatusIsValid) | ui32(NKikimrBlobStorage::StatusDiskSpaceYellowStop));
             UNIT_ASSERT(flags.Check(NKikimrBlobStorage::StatusDiskSpaceYellowStop));
+            return flags;
+        }
+
+        // The flags of a result are constant, so the result is replaced by a new one
+        template <typename TEvResult>
+        void ReplaceResult(typename TEvResult::TPtr& ev, std::unique_ptr<TEvResult> result) {
+            TEvResult* msg = ev->Get();
+            result->ErrorReason = msg->ErrorReason;
+            result->ExecutionRelay = std::move(msg->ExecutionRelay);
+            result->RacingGeneration = msg->RacingGeneration;
+            result->Orbit = std::move(msg->Orbit);
+            ev.Reset(static_cast<TEventHandle<TEvResult>*>(new IEventHandle(ev->Recipient, ev->Sender,
+                result.release(), ev->Flags, ev->Cookie, nullptr, std::move(ev->TraceId))));
+        }
+
+        bool IsSameMailbox(const TActorId& a, const TActorId& b) {
+            return a.NodeId() == b.NodeId() && a.PoolID() == b.PoolID() && a.Hint() == b.Hint();
         }
 
     } // namespace
@@ -23,6 +40,16 @@ namespace NKikimr {
         : Runtime(runtime)
         , TabletId(tabletId)
     {
+        PrevRegistrationObserver = Runtime.SetRegistrationObserverFunc(
+            [this](TTestActorRuntimeBase& runtime, const TActorId& parentId, const TActorId& actorId) {
+                Parents[actorId] = parentId;
+                PrevRegistrationObserver(runtime, parentId, actorId);
+            });
+        CommitResultObserver = Runtime.AddObserver<TEvTablet::TEvCommitResult>([this](TEvTablet::TEvCommitResult::TPtr& ev) {
+            if (ev->Get()->TabletID == TabletId) {
+                Executor = ev->Recipient;
+            }
+        });
         PutObserver = Runtime.AddObserver<TEvBlobStorage::TEvPut>([this](TEvBlobStorage::TEvPut::TPtr& ev) {
             const TEvBlobStorage::TEvPut* msg = ev->Get();
             if (msg->Id.TabletID() == TabletId) {
@@ -30,9 +57,13 @@ namespace NKikimr {
             }
         });
         PutResultObserver = Runtime.AddObserver<TEvBlobStorage::TEvPutResult>([this](TEvBlobStorage::TEvPutResult::TPtr& ev) {
-            TEvBlobStorage::TEvPutResult* msg = ev->Get();
+            const TEvBlobStorage::TEvPutResult* msg = ev->Get();
             if (Enabled && msg->Id.TabletID() == TabletId) {
-                SetYellowStop(const_cast<TStorageStatusFlags&>(msg->StatusFlags));
+                std::unique_ptr<TEvBlobStorage::TEvPutResult> result = std::make_unique<TEvBlobStorage::TEvPutResult>(
+                    msg->Status, msg->Id, WithYellowStop(msg->StatusFlags), msg->GroupId,
+                    msg->ApproximateFreeSpaceShare, msg->StorageId);
+                result->WrittenBeyondBarrier = msg->WrittenBeyondBarrier;
+                ReplaceResult(ev, std::move(result));
                 ++FlaggedWrites;
             }
         });
@@ -45,24 +76,42 @@ namespace NKikimr {
             }
         });
         PatchResultObserver = Runtime.AddObserver<TEvBlobStorage::TEvPatchResult>([this](TEvBlobStorage::TEvPatchResult::TPtr& ev) {
-            TEvBlobStorage::TEvPatchResult* msg = ev->Get();
+            const TEvBlobStorage::TEvPatchResult* msg = ev->Get();
             if (Enabled && msg->Id.TabletID() == TabletId) {
-                SetYellowStop(const_cast<TStorageStatusFlags&>(msg->StatusFlags));
+                ReplaceResult(ev, std::make_unique<TEvBlobStorage::TEvPatchResult>(msg->Status, msg->Id,
+                    WithYellowStop(msg->StatusFlags), msg->GroupId, msg->ApproximateFreeSpaceShare));
                 ++FlaggedWrites;
             }
         });
-        // The answer does not tell which tablet has asked. Only the tablets
-        // which have already seen the flag ask for the status, and no other
-        // tablet gets it.
         StatusResultObserver = Runtime.AddObserver<TEvBlobStorage::TEvStatusResult>([this](TEvBlobStorage::TEvStatusResult::TPtr& ev) {
-            if (Enabled) {
-                SetYellowStop(ev->Get()->StatusFlags);
+            if (!IsRequestedByTablet(ev->Recipient)) {
+                return;
+            }
+            TEvBlobStorage::TEvStatusResult* msg = ev->Get();
+            if (StatusErrors) {
+                msg->Status = NKikimrProto::ERROR;
+                msg->StatusFlags = TStorageStatusFlags();
+            } else if (Enabled) {
+                msg->StatusFlags = WithYellowStop(msg->StatusFlags);
             }
         });
         StatusCheckObserver = Runtime.AddObserver<TEvTablet::TEvCheckBlobstorageStatusResult>(
-            [this](TEvTablet::TEvCheckBlobstorageStatusResult::TPtr&) {
-                ++StatusChecks;
+            [this](TEvTablet::TEvCheckBlobstorageStatusResult::TPtr& ev) {
+                if (ev->Recipient == Executor) {
+                    ++StatusChecks;
+                }
             });
+    }
+
+    TYellowStopSimulator::~TYellowStopSimulator() {
+        Runtime.SetRegistrationObserverFunc(PrevRegistrationObserver);
+    }
+
+    bool TYellowStopSimulator::IsRequestedByTablet(const TActorId& requester) const {
+        // The status is requested by a separate actor, which is registered either
+        // by the tablet or by its executor. Both of them live in the same mailbox.
+        const TActorId* parent = Parents.FindPtr(requester);
+        return parent && Executor && IsSameMailbox(*parent, Executor);
     }
 
     void TYellowStopSimulator::TurnOn() {
@@ -71,6 +120,10 @@ namespace NKikimr {
 
     void TYellowStopSimulator::TurnOff() {
         Enabled = false;
+    }
+
+    void TYellowStopSimulator::SetStatusErrors(bool enable) {
+        StatusErrors = enable;
     }
 
     void TYellowStopSimulator::WaitStatusCheck() {
@@ -173,9 +226,18 @@ namespace NKikimr {
         }
         checkNothingWritten("while the groups keep reporting yellow stop");
 
+        // A failed check tells nothing about the space, so the tablet has to
+        // stay in the same state and to keep checking
+        simulator.TurnOff();
+        simulator.SetStatusErrors(true);
+        for (ui32 i = 0; i < 2; ++i) {
+            simulator.WaitStatusCheck();
+            checkRefused(1, "while the status of the groups is unknown");
+        }
+        simulator.SetStatusErrors(false);
+
         // Some tablets only notice the change while handling a request, so the
         // first requests may still be refused
-        simulator.TurnOff();
         simulator.WaitStatusCheck();
         bool recovered = false;
         for (ui32 i = 0; i < 5 && !recovered; ++i) {

@@ -153,8 +153,8 @@ void TKeyValueState::Clear() {
     IsStatePresent = false;
     IsEmptyDbStart = true;
     IsDamaged = false;
-    IsTabletYellowStop = false;
-    IsTabletYellowMove = false;
+    IsInlineYellowStop = false;
+    IsInlineYellowMove = false;
     RejectUserWrites = false;
 
     StoredState.Clear();
@@ -1014,49 +1014,31 @@ void TKeyValueState::RequestComplete(THolder<TIntermediate> &intermediate, const
     Reply(intermediate, ctx, info);
 }
 
-TStorageStatusFlags TKeyValueState::GetTabletStatusFlags() const {
+TStorageStatusFlags TKeyValueState::GetInlineStatusFlags() const {
     // Note: Merge ignores flags without StatusIsValid
     TStorageStatusFlags flags(static_cast<ui32>(NKikimrBlobStorage::StatusIsValid));
-    if (GetIsTabletYellowMove()) {
+    if (IsInlineYellowMove) {
         flags.Merge(ui32(NKikimrBlobStorage::StatusIsValid) | ui32(NKikimrBlobStorage::StatusDiskSpaceLightYellowMove));
     }
-    if (GetIsTabletYellowStop()) {
+    if (IsInlineYellowStop) {
         flags.Merge(ui32(NKikimrBlobStorage::StatusIsValid) | ui32(NKikimrBlobStorage::StatusDiskSpaceYellowStop));
     }
     return flags;
 }
 
 void TKeyValueState::UpdateInlineWriteStatusFlags(TIntermediate &intermediate) {
-    // Inline data is stored in the tablet log, so the storage status of such a write
-    // is known only after the transaction is committed.
-    const TStorageStatusFlags tabletFlags = GetTabletStatusFlags();
-
-    size_t writeIdx = 0;
-    auto update = [&](const TIntermediate::TWrite &cmd) {
-        if (writeIdx >= intermediate.Response.WriteResultSize()) {
-            return;
-        }
-        NKikimrClient::TKeyValueResponse::TWriteResult *result = intermediate.Response.MutableWriteResult(writeIdx++);
-        if (cmd.LogoBlobIds.empty()) {
-            TStorageStatusFlags flags(result->GetStatusFlags());
-            flags.Merge(tabletFlags.Raw);
-            result->SetStatusFlags(flags.Raw);
-        }
-    };
-
-    // The order must be the same as in ProcessCmds
-    for (const TIntermediate::TWrite &cmd : intermediate.Writes) {
-        update(cmd);
-    }
-    for (const TIntermediate::TCmd &cmd : intermediate.Commands) {
-        if (const TIntermediate::TWrite *write = std::get_if<TIntermediate::TWrite>(&cmd)) {
-            update(*write);
+    // The storage status of an inline write is known only after the transaction is
+    // committed, so ProcessCmd leaves it unset
+    const TStorageStatusFlags flags = GetInlineStatusFlags();
+    for (NKikimrClient::TKeyValueResponse::TWriteResult &result : *intermediate.Response.MutableWriteResult()) {
+        if (!result.HasStatusFlags()) {
+            result.SetStatusFlags(flags.Raw);
         }
     }
 
     auto it = intermediate.Channels.find(InlineStorageChannelInPublicApi);
     if (it != intermediate.Channels.end()) {
-        it->second->set_status_flag(GetStatusFlag(tabletFlags));
+        it->second->set_status_flag(GetStatusFlag(flags));
     }
 }
 
@@ -1272,11 +1254,12 @@ void TKeyValueState::ProcessCmd(TIntermediate::TWrite &request,
         TIntermediate* /*intermediate*/)
 {
     ui32 storage_channel = 0;
+    const bool isInline = request.Status == NKikimrProto::SCHEDULED;
     ModifyIndexRecord(request.Key, [&](TIndexRecord& record) {
         Dereference(record, db);
 
         record.Chain = {};
-        if (request.Status == NKikimrProto::SCHEDULED) {
+        if (isInline) {
             TRope inlineData = request.Data;
             const size_t size = inlineData.size();
             record.Chain.push_back(TIndexRecord::TChainItem(std::move(inlineData), 0));
@@ -1309,11 +1292,16 @@ void TKeyValueState::ProcessCmd(TIntermediate::TWrite &request,
 
     if (legacyResponse) {
         legacyResponse->SetStatus(NKikimrProto::OK);
-        legacyResponse->SetStatusFlags(request.StatusFlags.Raw);
+        // The flags of an inline write are set by UpdateInlineWriteStatusFlags
+        if (!isInline) {
+            legacyResponse->SetStatusFlags(request.StatusFlags.Raw);
+        }
     }
     if (response) {
         response->set_status(NKikimrKeyValue::Statuses::RSTATUS_OK);
-        response->set_status_flag(GetStatusFlag(request.StatusFlags));
+        if (!isInline) {
+            response->set_status_flag(GetStatusFlag(request.StatusFlags));
+        }
         response->set_storage_channel(storage_channel);
     }
 }
@@ -2885,7 +2873,6 @@ bool TKeyValueState::PrepareCmdDelete(const TActorContext &ctx, NKikimrClient::T
 void TKeyValueState::SplitIntoBlobs(TIntermediate::TWrite &cmd, bool isInline, ui32 storageChannelIdx) {
     if (isInline) {
         cmd.Status = NKikimrProto::SCHEDULED;
-        cmd.StatusFlags = GetTabletStatusFlags();
     } else {
         cmd.Status = NKikimrProto::UNKNOWN;
         ui64 sizeRemain = cmd.Data.size();
@@ -3132,7 +3119,7 @@ TKeyValueState::TPrepareResult TKeyValueState::InitGetStatusCommand(TIntermediat
         cmd.StorageChannel = storageChannel;
         cmd.GroupId = 0;
         cmd.Status = NKikimrProto::OK;
-        cmd.StatusFlags = GetTabletStatusFlags();
+        cmd.StatusFlags = GetInlineStatusFlags();
     } else {
         ui32 storageChannelOffset = (ui32)storageChannel;
         ui32 storageChannelIdx = storageChannelOffset + BLOB_CHANNEL;

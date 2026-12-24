@@ -422,6 +422,8 @@ void TExecutor::Handle(TEvTablet::TEvCheckBlobstorageStatusResult::TPtr &ev) {
     SortUnique(lightYellowMoveGroups);
     TVector<ui32> yellowStopGroups = std::move(ev->Get()->YellowStopGroups);
     SortUnique(yellowStopGroups);
+    TVector<ui32> unknownGroups = std::move(ev->Get()->UnknownGroups);
+    SortUnique(unknownGroups);
 
     // Transform groups to a list of channels
     TVector<ui32> lightYellowMoveChannels;
@@ -435,6 +437,15 @@ void TExecutor::Handle(TEvTablet::TEvCheckBlobstorageStatusResult::TPtr &ev) {
         auto itStop = std::lower_bound(yellowStopGroups.begin(), yellowStopGroups.end(), group);
         if (itStop != yellowStopGroups.end() && *itStop == group) {
             yellowStopChannels.push_back(channel);
+        }
+        if (std::binary_search(unknownGroups.begin(), unknownGroups.end(), group)) {
+            // Keep the last known state until the group reports a valid status
+            if (Stats->IsYellowMoveChannel(channel)) {
+                lightYellowMoveChannels.push_back(channel);
+            }
+            if (Stats->IsYellowStopChannel(channel)) {
+                yellowStopChannels.push_back(channel);
+            }
         }
     }
 

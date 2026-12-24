@@ -230,8 +230,7 @@ public:
         ui64 durationMs = (now - GetStatusSentAt).MilliSeconds();
         IntermediateResults->Stat.GetStatusLatencies.push_back(durationMs);
 
-        ui64 cookie = ev->Cookie; // groupId
-        CheckYellow(ev->Get()->StatusFlags, cookie);
+        ui64 cookie = ev->Cookie;
 
         NKikimrProto::EReplyStatus status = ev->Get()->Status;
         if (status != NKikimrProto::OK) {
@@ -261,7 +260,9 @@ public:
             ReplyErrorAndDie(ctx, str.Str());
             return;
         }
-        IntermediateResults->GetStatuses[idx].StatusFlags.Merge(ev->Get()->StatusFlags.Raw);
+        TIntermediate::TGetStatus &getStatus = IntermediateResults->GetStatuses[idx];
+        CheckYellow(ev->Get()->StatusFlags, getStatus.GroupId);
+        getStatus.StatusFlags.Merge(ev->Get()->StatusFlags.Raw);
         ++GetStatusRequestsReplied;
         UpdateRequest(ctx);
     }

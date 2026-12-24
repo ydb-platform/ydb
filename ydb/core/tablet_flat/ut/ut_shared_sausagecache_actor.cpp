@@ -33,6 +33,8 @@ using namespace NActors;
 using namespace NTabletFlatExecutor;
 using namespace NPageCollection;
 
+using TMetadataCollections = decltype(TEvRequest::MetadataCollections);
+
 static const ui64 NO_QUEUE_COOKIE = 1;
 static const ui64 ASYNC_QUEUE_COOKIE = 2;
 static const ui64 SCAN_QUEUE_COOKIE = 3;

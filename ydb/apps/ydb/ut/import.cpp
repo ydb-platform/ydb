@@ -608,7 +608,8 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         PutS3TableExport("backup"); // A previous export wrote a table at this prefix.
         PutS3Object(prefix + "metadata.json", R"({"kind":"SimpleExportV0"})");
         PutS3Object(prefix + "SchemaMapping/mapping.json",
-            R"({"exportedObjects":{"":{"exportPrefix":"SchemaMapping/root"},"empty":{"exportPrefix":"empty"}}})");
+            R"({"exportedObjects":{"":{"exportPrefix":"SchemaMapping/root"},"empty":{"exportPrefix":"empty"},
+                "user":{"exportPrefix":"day3/SchemaMapping/root"}}})");
         PutS3Object(prefix + "SchemaMapping/root/metadata.json", directory);
         PutS3Object(prefix + "empty/metadata.json", directory);
         PutS3Object(prefix + "day1/SchemaMapping/mapping.json",
@@ -619,6 +620,10 @@ Y_UNIT_TEST_SUITE(ImportTest) {
             R"({"exportedObjects":{"orders":{"exportPrefix":"orders"}}})");
         PutS3Object(prefix + "day2/SchemaMapping/root/metadata.json", directory); // From an older export.
         PutS3TableExport("backup/day2/orders");
+        PutS3Object(prefix + "day3/SchemaMapping/mapping.json",
+            R"({"exportedObjects":{"orders":{"exportPrefix":"orders"}}})");
+        PutS3Object(prefix + "day3/SchemaMapping/root/metadata.json", directory); // Listed by the outer backup.
+        PutS3TableExport("backup/day3/orders");
         PutS3Object(prefix + "legacy/SchemaMapping/mapping.json",
             R"({"exportedObjects":{"table":{"exportPrefix":"SchemaMapping/root"},"orders":{"exportPrefix":"orders"}}})");
         PutS3TableExport("backup/legacy/SchemaMapping/root");
@@ -634,6 +639,8 @@ Y_UNIT_TEST_SUITE(ImportTest) {
             .ExpectItem("backup/day1/SchemaMapping/root", "/test_database/restored/day1")
             .ExpectItem("backup/day1/orders", "/test_database/restored/day1/orders")
             .ExpectItem("backup/day2/orders", "/test_database/restored/day2/orders")
+            .ExpectItem("backup/day3/SchemaMapping/root", "/test_database/restored/day3/SchemaMapping/root")
+            .ExpectItem("backup/day3/orders", "/test_database/restored/day3/orders")
             .ExpectItem("backup/empty", "/test_database/restored/empty")
             .ExpectItem("backup/legacy/SchemaMapping/root", "/test_database/restored/legacy/SchemaMapping/root")
             .ExpectItem("backup/legacy/orders", "/test_database/restored/legacy/orders");

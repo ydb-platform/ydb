@@ -289,6 +289,29 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 }
                 return it->second;
             };
+            // A physical prefix can contain multiple backups. An explicit
+            // entry in any enclosing mapping takes precedence over an omission
+            // in a nested mapping, regardless of the object's name.
+            enum class EMappingMatch { Object, AncestorOnly, Unknown };
+            const auto matchMapping = [&](const TString& key, TStringBuf ancestor) {
+                EMappingMatch match = EMappingMatch::Unknown;
+                TStringBuf current(key);
+                while (current) {
+                    current.RNextTok('/');
+                    const TString root(current);
+                    if (!mappedRoots.contains(root)) {
+                        continue;
+                    }
+                    const auto& mapping = mappingFor(root);
+                    if (mapping.ExportPrefixes.contains(key)) {
+                        return EMappingMatch::Object;
+                    }
+                    if (mapping.ExportPrefixes.contains(TString(ancestor)) || (root == ancestor && mapping.HasMappedRoot)) {
+                        match = EMappingMatch::AncestorOnly;
+                    }
+                }
+                return match;
+            };
             const auto hasSelectedChildren = [&](const TString& key, const TString& ignore = {}) {
                 const TString prefix = key + "/";
                 for (auto child = objects.lower_bound(prefix); child != objects.end() && child->first.StartsWith(prefix); ++child) {
@@ -302,14 +325,13 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
             // A backup header (and possibly a stale scheme.pb) occupies the
             // logical prefix, while its directory object lives at SchemaMapping/root.
             for (const auto& [root, source] : mappedRoots) {
-                const auto* marker = objects.FindPtr(source);
+                auto* marker = objects.FindPtr(source);
                 if (!marker || !marker->Metadata) {
                     continue;
                 }
                 // Do not fetch excluded metadata unless it is needed to classify
                 // a stale scheme or independent objects under this prefix.
-                const bool excluded = IsExcluded(source.c_str(), ExclusionPatterns)
-                    || (!marker->Scheme && IsExcluded(root.c_str(), ExclusionPatterns));
+                const bool excluded = IsExcluded(source.c_str(), ExclusionPatterns);
                 const auto* header = objects.FindPtr(root);
                 if (excluded && (!header || !header->Scheme) && !hasSelectedChildren(root, source)) {
                     objects.erase(source);
@@ -319,43 +341,17 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 if (!s3Client->IsDirectoryBackup(source + "/metadata.json")) {
                     continue;
                 }
-                objects.erase(source);
                 if (mappingFor(root).HasMappedRoot) {
                     objects[root].MappedSource = source;
+                } else if (matchMapping(source, root) == EMappingMatch::Object) {
+                    // An outer backup can use day/SchemaMapping/root as a
+                    // normal object even if day/ contains its own mapping.
+                    marker->Kind = EObjectKind::Directory;
+                    continue;
                 }
+                objects.erase(source);
             }
 
-            // A directory can replace a table without removing its private index
-            // files. Only inspect mappings for ambiguous implementation table names.
-            const auto isStaleIndex = [&](const TString& key, TStringBuf parent, TStringBuf directory) {
-                bool mappedDirectory = false;
-                TStringBuf current = parent;
-                while (true) {
-                    const TString root(current);
-                    if (mappedRoots.contains(root)) {
-                        const auto& mapping = mappingFor(root);
-                        const auto& exported = mapping.ExportPrefixes;
-                        if (exported.contains(key)) {
-                            return false;
-                        }
-                        // Nested exports can overlap. A positive match in any
-                        // enclosing mapping takes precedence over an omission.
-                        mappedDirectory = mappedDirectory || exported.contains(TString(directory))
-                            || (root == directory && mapping.HasMappedRoot);
-                    }
-                    if (!current) {
-                        break;
-                    }
-                    current.RNextTok('/');
-                }
-                if (mappedDirectory) {
-                    return true;
-                }
-                // Even a new directory at the old index path can coexist
-                // with stale files. Only an explicit selection disambiguates it.
-                throw TMisuseException() << "Cannot distinguish an index from a table at " << key
-                    << ". Select the table separately or exclude this path.";
-            };
             // The sorted map puts each prefix before its descendants, so
             // parent and grandparent classifications are already available.
             for (auto& [key, marker] : objects) {
@@ -383,18 +379,22 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                     && (!excluded || hasSelectedChildren(key));
                 const bool classify = (!excluded && (!marker.Scheme || possibleIndex || underLeaf))
                     || (marker.Metadata && hasSelectedChildren(key));
-                const bool directory = marker.MappedSource
+                const bool directory = marker.Kind == EObjectKind::Directory || marker.MappedSource
                     || (marker.Metadata && classify && s3Client->IsDirectoryBackup(key + "/metadata.json"));
                 if (directory) {
                     // Independent backups can be nested below an excluded table.
                     // A directory cannot be a private implementation table.
                     marker.Kind = EObjectKind::Directory;
                 } else if (marker.Scheme) {
-                    if (underLeaf && !nestedDirectory) {
-                        continue;
-                    }
-                    if (possibleIndex && isStaleIndex(key, parent, grandparent)) {
-                        continue;
+                    if (possibleIndex || (underLeaf && !nestedDirectory)) {
+                        const auto match = matchMapping(key, grandparent);
+                        if (possibleIndex && match == EMappingMatch::Unknown) {
+                            throw TMisuseException() << "Cannot distinguish an index from a table at " << key
+                                << ". Select the table separately or exclude this path.";
+                        }
+                        if (match != EMappingMatch::Object) {
+                            continue;
+                        }
                     }
                     // A stale index cannot own descendants in a newer backup.
                     marker.Kind = EObjectKind::Leaf;

@@ -42,7 +42,9 @@ namespace NKikimr {
     {
         PrevRegistrationObserver = Runtime.SetRegistrationObserverFunc(
             [this](TTestActorRuntimeBase& runtime, const TActorId& parentId, const TActorId& actorId) {
-                Parents[actorId] = parentId;
+                if (Executor && IsSameMailbox(parentId, Executor)) {
+                    Children.insert(actorId);
+                }
                 PrevRegistrationObserver(runtime, parentId, actorId);
             });
         CommitResultObserver = Runtime.AddObserver<TEvTablet::TEvCommitResult>([this](TEvTablet::TEvCommitResult::TPtr& ev) {
@@ -88,7 +90,9 @@ namespace NKikimr {
                 return;
             }
             TEvBlobStorage::TEvStatusResult* msg = ev->Get();
-            if (StatusErrors) {
+            if (StatusReply == EStatusReply::Lost) {
+                ev.Reset();
+            } else if (StatusReply == EStatusReply::Error) {
                 msg->Status = NKikimrProto::ERROR;
                 msg->StatusFlags = TStorageStatusFlags();
             } else if (Enabled) {
@@ -110,8 +114,7 @@ namespace NKikimr {
     bool TYellowStopSimulator::IsRequestedByTablet(const TActorId& requester) const {
         // The status is requested by a separate actor, which is registered either
         // by the tablet or by its executor. Both of them live in the same mailbox.
-        const TActorId* parent = Parents.FindPtr(requester);
-        return parent && Executor && IsSameMailbox(*parent, Executor);
+        return Children.contains(requester);
     }
 
     void TYellowStopSimulator::TurnOn() {
@@ -122,19 +125,15 @@ namespace NKikimr {
         Enabled = false;
     }
 
-    void TYellowStopSimulator::SetStatusErrors(bool enable) {
-        StatusErrors = enable;
+    void TYellowStopSimulator::SetStatusReply(EStatusReply reply) {
+        StatusReply = reply;
     }
 
     void TYellowStopSimulator::WaitStatusCheck() {
         // The tablet checks the status every 15 seconds
         const size_t seen = StatusChecks;
-        for (ui32 i = 0; i < 60 && StatusChecks == seen; ++i) {
-            Runtime.SimulateSleep(TDuration::Seconds(1));
-        }
-        UNIT_ASSERT_C(StatusChecks > seen, "tablet " << TabletId << " does not check the status of its groups");
-        // Let the tablet handle the answer
-        Runtime.SimulateSleep(TDuration::Seconds(1));
+        Runtime.WaitFor(TStringBuilder() << "a status check of tablet " << TabletId,
+            [&] { return StatusChecks > seen; }, TDuration::Seconds(60));
     }
 
     bool TYellowStopSimulator::WasSentToStorage(const TString& bytes) const {
@@ -168,11 +167,6 @@ namespace NKikimr {
         const auto nextMarker = [&]() -> TString {
             return MakeMarker(++markers);
         };
-        const auto wasSent = [&](const TString& marker) -> bool {
-            const TString bytes = scenario.StoredBytes ? scenario.StoredBytes(marker) : marker;
-            return bytes && simulator.WasSentToStorage(bytes);
-        };
-        const bool canSearch = !scenario.StoredBytes || scenario.StoredBytes(nextMarker());
 
         // Everything works while there is enough space. This also proves that
         // the checks below are able to notice the data.
@@ -180,7 +174,7 @@ namespace NKikimr {
             const TString marker = nextMarker();
             UNIT_ASSERT_C(scenario.Write(marker), "a write is refused while there is enough space");
             UNIT_ASSERT_C(scenario.Read(marker), "written data is not visible");
-            UNIT_ASSERT_C(!canSearch || wasSent(marker), "written data is not found in the writes to the storage");
+            UNIT_ASSERT_C(simulator.WasSentToStorage(marker), "written data is not found in the writes to the storage");
         }
 
         // The tablet learns about the lack of space from the answer to its own
@@ -199,10 +193,8 @@ namespace NKikimr {
                 const TString marker = nextMarker();
                 if (scenario.Write(marker)) {
                     accepted << "; write " << i << " of " << count << " is accepted, its data is "
-                        << (scenario.Read(marker) ? "visible" : "not visible");
-                    if (canSearch) {
-                        accepted << (wasSent(marker) ? ", sent to the storage" : ", not sent to the storage");
-                    }
+                        << (scenario.Read(marker) ? "visible" : "not visible")
+                        << (simulator.WasSentToStorage(marker) ? ", sent to the storage" : ", not sent to the storage");
                 } else {
                     refused.push_back(marker);
                 }
@@ -211,7 +203,7 @@ namespace NKikimr {
         };
         const auto checkNothingWritten = [&](TStringBuf when) {
             for (const TString& marker : refused) {
-                UNIT_ASSERT_C(!wasSent(marker), "data of a refused write is sent to the storage " << when);
+                UNIT_ASSERT_C(!simulator.WasSentToStorage(marker), "data of a refused write is sent to the storage " << when);
                 UNIT_ASSERT_C(!scenario.Read(marker), "data of a refused write is visible " << when);
             }
         };
@@ -229,12 +221,16 @@ namespace NKikimr {
         // A failed check tells nothing about the space, so the tablet has to
         // stay in the same state and to keep checking
         simulator.TurnOff();
-        simulator.SetStatusErrors(true);
-        for (ui32 i = 0; i < 2; ++i) {
-            simulator.WaitStatusCheck();
-            checkRefused(1, "while the status of the groups is unknown");
+        using EStatusReply = TYellowStopSimulator::EStatusReply;
+        for (const EStatusReply reply : {EStatusReply::Error, EStatusReply::Lost}) {
+            simulator.SetStatusReply(reply);
+            for (ui32 i = 0; i < 2; ++i) {
+                simulator.WaitStatusCheck();
+                checkRefused(1, reply == EStatusReply::Error
+                    ? "while the groups reply with errors" : "while the groups do not reply");
+            }
         }
-        simulator.SetStatusErrors(false);
+        simulator.SetStatusReply(EStatusReply::Normal);
 
         // Some tablets only notice the change while handling a request, so the
         // first requests may still be refused

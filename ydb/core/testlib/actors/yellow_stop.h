@@ -5,6 +5,8 @@
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/core/base/tablet.h>
 
+#include <util/generic/hash_set.h>
+
 #include <functional>
 
 namespace NKikimr {
@@ -20,6 +22,10 @@ namespace NKikimr {
      *
      * The actors of the tablet must be allowed to schedule events, otherwise
      * the periodic status check never happens.
+     *
+     * The observers are called in the thread of the test, so nothing here is
+     * protected from concurrent access. Works only with simulated actor
+     * threads, not with a runtime which uses real ones.
      */
     class TYellowStopSimulator : public TNonCopyable {
     public:
@@ -29,10 +35,16 @@ namespace NKikimr {
         void TurnOn();
         void TurnOff();
 
+        enum class EStatusReply {
+            Normal,
+            Error,
+            Lost, // there is no reply at all
+        };
+
         /**
-         * Makes the status requests of the tablet fail.
+         * What happens to the status requests of the tablet.
          */
-        void SetStatusErrors(bool enable);
+        void SetStatusReply(EStatusReply reply);
 
         /**
          * How many answers to the writes of the tablet have carried the flag.
@@ -59,9 +71,9 @@ namespace NKikimr {
         TTestActorRuntime& Runtime;
         const ui64 TabletId;
         TActorId Executor;
-        THashMap<TActorId, TActorId> Parents;
+        THashSet<TActorId> Children; // actors registered by the tablet and its executor
         bool Enabled = false;
-        bool StatusErrors = false;
+        EStatusReply StatusReply = EStatusReply::Normal;
         size_t FlaggedWrites = 0;
         size_t StatusChecks = 0;
         TVector<TString> SentData;
@@ -86,13 +98,6 @@ namespace NKikimr {
          * Returns true if the data written with this marker is visible.
          */
         std::function<bool(const TString& marker)> Read;
-
-        /**
-         * The bytes to look for in the writes to the storage. The marker
-         * itself by default. An empty string turns the search off, for the
-         * data which cannot be recognized.
-         */
-        std::function<TString(const TString& marker)> StoredBytes;
     };
 
     /**

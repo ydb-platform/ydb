@@ -10,9 +10,14 @@ namespace NKikimr {
 
 class TTabletStatusCheckRequest : public TActorBootstrapped<TTabletStatusCheckRequest> {
 private:
+    // A group which does not collect the answers of its disks in time replies with an error
+    static constexpr TDuration StatusTimeout = TDuration::Seconds(10);
+    // The groups which have not replied at all are reported as unknown
+    static constexpr TDuration ReplyTimeout = TDuration::Seconds(15);
+
     const TActorId ReplyTo;
     TIntrusiveConstPtr<TTabletStorageInfo> Info;
-    ui32 RequestsLeft;
+    THashSet<ui32> PendingGroups;
     TVector<ui32> LightYellowMoveGroups;
     TVector<ui32> YellowStopGroups;
     TVector<ui32> LightOrangeGroups;
@@ -20,7 +25,7 @@ private:
 
     void Handle(TEvBlobStorage::TEvStatusResult::TPtr &ev, const TActorContext &ctx) {
         const TEvBlobStorage::TEvStatusResult *msg = ev->Get();
-        --RequestsLeft;
+        PendingGroups.erase(ev->Cookie);
 
         if (msg->Status != NKikimrProto::OK || !msg->StatusFlags.Check(NKikimrBlobStorage::StatusIsValid)) {
             UnknownGroups.push_back(ev->Cookie);
@@ -35,13 +40,22 @@ private:
             LightOrangeGroups.push_back(ev->Cookie);
         }
 
-        if (RequestsLeft == 0) {
-            ctx.Send(ReplyTo, new TEvTablet::TEvCheckBlobstorageStatusResult(std::move(LightYellowMoveGroups),
-                        std::move(YellowStopGroups),
-                        std::move(LightOrangeGroups),
-                        std::move(UnknownGroups)));
-            return Die(ctx);
+        if (PendingGroups.empty()) {
+            ReplyAndDie(ctx);
         }
+    }
+
+    void HandleTimeout(const TActorContext &ctx) {
+        UnknownGroups.insert(UnknownGroups.end(), PendingGroups.begin(), PendingGroups.end());
+        ReplyAndDie(ctx);
+    }
+
+    void ReplyAndDie(const TActorContext &ctx) {
+        ctx.Send(ReplyTo, new TEvTablet::TEvCheckBlobstorageStatusResult(std::move(LightYellowMoveGroups),
+                    std::move(YellowStopGroups),
+                    std::move(LightOrangeGroups),
+                    std::move(UnknownGroups)));
+        Die(ctx);
     }
 
 public:
@@ -52,24 +66,24 @@ public:
     TTabletStatusCheckRequest(const TActorId &replyTo, TTabletStorageInfo *info)
         : ReplyTo(replyTo)
         , Info(info)
-        , RequestsLeft(0)
     {}
 
     void Bootstrap(const TActorContext &ctx) {
-        THashSet<ui32> seen;
+        const TInstant deadline = ctx.Now() + StatusTimeout;
         for (const auto &channel : Info->Channels) {
             const ui32 groupToCheck = channel.History.back().GroupID;
-            if (seen.insert(groupToCheck).second) {
-                SendToBSProxy(ctx, groupToCheck, new TEvBlobStorage::TEvStatus(TInstant::Max()), groupToCheck);
-                ++RequestsLeft;
+            if (PendingGroups.insert(groupToCheck).second) {
+                SendToBSProxy(ctx, groupToCheck, new TEvBlobStorage::TEvStatus(deadline), groupToCheck);
             }
         }
+        ctx.Schedule(ReplyTimeout, new TEvents::TEvWakeup());
         Become(&TTabletStatusCheckRequest::StateFunc);
     }
 
     STFUNC(StateFunc) {
         switch (ev->GetTypeRewrite()) {
             HFunc(TEvBlobStorage::TEvStatusResult, Handle);
+            CFunc(TEvents::TSystem::Wakeup, HandleTimeout);
             CFunc(TEvents::TSystem::PoisonPill, Die);
         }
     }

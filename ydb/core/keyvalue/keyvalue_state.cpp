@@ -1281,7 +1281,10 @@ void TKeyValueState::ProcessCmd(TIntermediate::TWrite &request,
                     Y_ABORT_UNLESS(channel == (int)logoBlobId.Channel());
                 }
             }
-            storage_channel = channel + MainStorageChannelInPublicApi;
+            // An empty value has no blobs
+            storage_channel = channel == -1
+                ? MainStorageChannelInPublicApi
+                : channel - BLOB_CHANNEL + MainStorageChannelInPublicApi;
 
             ctx.Send(ChannelBalancerActorId, new TChannelBalancer::TEvReportWriteLatency(channel, request.Latency));
         }
@@ -1324,7 +1327,7 @@ void TKeyValueState::ProcessCmd(TIntermediate::TPatch &request,
         UpdateKeyValue(request.PatchedKey, record, db);
     });
 
-    ui32 storage_channel = request.PatchedBlobId.Channel() + MainStorageChannelInPublicApi;
+    ui32 storage_channel = request.PatchedBlobId.Channel() - BLOB_CHANNEL + MainStorageChannelInPublicApi;
     // ctx.Send(ChannelBalancerActorId, new TChannelBalancer::TEvReportWriteLatency(channel, request.Latency));
 
     if (legacyResponse) {
@@ -1559,9 +1562,9 @@ void TKeyValueState::CmdGetStatus(THolder<TIntermediate> &intermediate, ISimpleD
             }
 
             if (request.StorageChannel == NKikimrClient::TKeyValueRequest::INLINE) {
-                response->set_storage_channel(1);
+                response->set_storage_channel(InlineStorageChannelInPublicApi);
             } else {
-                response->set_storage_channel(request.StorageChannel - BLOB_CHANNEL + MainStorageChannelInPublicApi);
+                response->set_storage_channel(request.StorageChannel + MainStorageChannelInPublicApi);
             }
 
             response->set_status_flag(GetStatusFlag(request.StatusFlags));
@@ -3669,13 +3672,13 @@ TKeyValueState::TPrepareResult TKeyValueState::PrepareOneGetStatus(TIntermediate
         ui64 publicStorageChannel, const TTabletStorageInfo *info, const TActorContext& ctx)
 {
     NKikimrClient::TKeyValueRequest::EStorageChannel storageChannel = NKikimrClient::TKeyValueRequest::MAIN;
-    if (publicStorageChannel == 1) {
+    if (publicStorageChannel == InlineStorageChannelInPublicApi) {
         storageChannel = NKikimrClient::TKeyValueRequest::INLINE;
     } else if (publicStorageChannel) {
-        ui32 storageChannelIdx = BLOB_CHANNEL + publicStorageChannel - MainStorageChannelInPublicApi;
-        storageChannel = NKikimrClient::TKeyValueRequest::EStorageChannel(storageChannelIdx);
+        // InitGetStatusCommand expects the number of the channel after MAIN, not the channel of the tablet
+        storageChannel = NKikimrClient::TKeyValueRequest::EStorageChannel(publicStorageChannel - MainStorageChannelInPublicApi);
     }
-    return InitGetStatusCommand(cmd, storageChannel, info, ctx);;
+    return InitGetStatusCommand(cmd, storageChannel, info, ctx);
 }
 
 

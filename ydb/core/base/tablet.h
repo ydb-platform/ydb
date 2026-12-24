@@ -814,7 +814,7 @@ struct TEvTablet {
         TVector<ui32> LightYellowMoveGroups;
         TVector<ui32> YellowStopGroups;
         TVector<ui32> LightOrangeGroups;
-        // Groups which have not reported a valid status, nothing is known about their space
+        // Groups which have not reported a valid status in time, nothing is known about their space
         TVector<ui32> UnknownGroups;
 
         TEvCheckBlobstorageStatusResult(TVector<ui32> &&lightYellowMoveGroups, TVector<ui32> &&yellowStopGroups,

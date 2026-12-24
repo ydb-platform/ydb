@@ -863,10 +863,6 @@ public:
         RejectUserWrites = reject;
     }
 
-    // The status of the groups where inline data is stored
-    TStorageStatusFlags GetInlineStatusFlags() const;
-    void UpdateInlineWriteStatusFlags(TIntermediate &intermediate);
-
     void SetInlineYellowStop(bool isYellow) {
         IsInlineYellowStop = isYellow;
     }
@@ -900,6 +896,10 @@ public:
     }
 
 private:
+    // The status of the groups where inline data is stored
+    TStorageStatusFlags GetInlineStatusFlags() const;
+    void UpdateInlineWriteStatusFlags(TIntermediate &intermediate);
+
     static TStateBytes GetIndexRecordBytes(const TString& key, const TIndexRecord& record);
     void SubtractStateBytes(ui64& total, ui64 bytes);
     void AccountIndexRecord(const TString& key, const TIndexRecord& record);

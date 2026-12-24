@@ -350,6 +350,14 @@ void TExecutor::CheckYellow(TVector<ui32> &&yellowMoveChannels, TVector<ui32> &&
         return;
     }
 
+    if (IsYellowStatusRequested) {
+        // The requested status may be older than this report
+        YellowMoveChannelsSinceRequest.insert(YellowMoveChannelsSinceRequest.end(), yellowMoveChannels.begin(), yellowMoveChannels.end());
+        SortUnique(YellowMoveChannelsSinceRequest);
+        YellowStopChannelsSinceRequest.insert(YellowStopChannelsSinceRequest.end(), yellowStopChannels.begin(), yellowStopChannels.end());
+        SortUnique(YellowStopChannelsSinceRequest);
+    }
+
     size_t oldMoveCount = Stats->YellowMoveChannels.size();
     size_t oldStopCount = Stats->YellowStopChannels.size();
     Stats->YellowMoveChannels.insert(Stats->YellowMoveChannels.end(), yellowMoveChannels.begin(), yellowMoveChannels.end());
@@ -403,6 +411,7 @@ void TExecutor::SendReassignYellowChannels(const TVector<ui32> &yellowChannels) 
 }
 
 void TExecutor::UpdateYellow() {
+    IsYellowStatusRequested = true;
     Register(CreateTabletDSChecker(SelfId(), Owner->Info()));
 }
 
@@ -425,9 +434,12 @@ void TExecutor::Handle(TEvTablet::TEvCheckBlobstorageStatusResult::TPtr &ev) {
     TVector<ui32> unknownGroups = std::move(ev->Get()->UnknownGroups);
     SortUnique(unknownGroups);
 
+    // Channels reported during the check stay yellow until the next one
+    IsYellowStatusRequested = false;
+    TVector<ui32> lightYellowMoveChannels = std::exchange(YellowMoveChannelsSinceRequest, {});
+    TVector<ui32> yellowStopChannels = std::exchange(YellowStopChannelsSinceRequest, {});
+
     // Transform groups to a list of channels
-    TVector<ui32> lightYellowMoveChannels;
-    TVector<ui32> yellowStopChannels;
     for (ui32 channel : xrange(info->Channels.size())) {
         const ui32 group = info->ChannelInfo(channel)->LatestEntry()->GroupID;
         auto it = std::lower_bound(lightYellowMoveGroups.begin(), lightYellowMoveGroups.end(), group);

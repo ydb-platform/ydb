@@ -6065,6 +6065,11 @@ void TPersQueue::ProcessMLPQueue() {
     }
 }
 
+bool TPersQueue::RejectWritesOnYellowStop() const
+{
+    return false;
+}
+
 bool TPersQueue::HandleHook(STFUNC_SIG)
 {
     TRACE_EVENT(NKikimrServices::PERSQUEUE);

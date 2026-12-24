@@ -45,9 +45,7 @@ class TPersQueue : public NKeyValue::TKeyValueFlat, public TLogPrefix {
 
     // Partitions reject user data themselves, while the tablet still has to store
     // offsets, configs and states of transactions
-    bool RejectWritesOnYellowStop() const override {
-        return false;
-    }
+    bool RejectWritesOnYellowStop() const override;
 
     bool IsTopicMutateDisabled(const TActorContext& ctx) const;
     bool IsConsumerOffsetCommitDisabled(const TString& consumerName, const TActorContext& ctx) const;

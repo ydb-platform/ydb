@@ -40,6 +40,22 @@ void SendVDiskResponse(const TActorContext &ctx, const TActorId &recipient, IEve
                 HANDLE_EVENT(TEvBlobStorage::TEvVCollectGarbageResult)
 #undef HANDLE_EVENT
         }
+
+        // The epoch must be read here, after the effect of the request has become visible in Hull.
+        switch (ev->Type()) {
+#define HANDLE_EVENT(T) \
+            case TEvBlobStorage::T::EventType: \
+                static_cast<TEvBlobStorage::T *>(ev)->Record.SetRecoveryEpoch(vCtx->GetRecoveryEpoch()); \
+                break;
+
+            HANDLE_EVENT(TEvVPutResult)
+            HANDLE_EVENT(TEvVMultiPutResult)
+            HANDLE_EVENT(TEvVGetResult)
+            HANDLE_EVENT(TEvVBlockResult)
+            HANDLE_EVENT(TEvVCollectGarbageResult)
+            HANDLE_EVENT(TEvVStatusResult)
+#undef HANDLE_EVENT
+        }
     }
 
     switch (ev->Type()) {

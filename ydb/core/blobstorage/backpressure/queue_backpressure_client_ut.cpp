@@ -339,8 +339,11 @@ class TQueueClockTest {
     TActorId VDisk;
     TActorId Queue;
     TVDiskID VDiskId{0, 1, 0, 0, 0};
+    TIntrusivePtr<NBackpressure::TFlowRecord> FlowRecord = MakeIntrusive<NBackpressure::TFlowRecord>();
 
 public:
+    static constexpr ui64 InitialRecoveryEpoch = 1;
+
     TQueueClockTest()
         : Counters(MakeIntrusive<::NMonitoring::TDynamicCounters>())
     {
@@ -351,14 +354,14 @@ public:
         TVector<TActorId> actorIds{VDisk};
         auto info = MakeIntrusive<TBlobStorageGroupInfo>(TBlobStorageGroupType::ErasureNone, 1U, 1U, 1U, &actorIds);
         TBSProxyContextPtr bsCtx = new TBSProxyContext{Counters};
-        TIntrusivePtr<NBackpressure::TFlowRecord> flowRecord(new NBackpressure::TFlowRecord);
         Queue = Runtime.Register(CreateVDiskBackpressureClient(info, VDiskId, NKikimrBlobStorage::PutTabletLog,
             Counters, bsCtx, NBackpressure::TQueueClientId(), "PutTabletLog", 0, false, WatchdogTimeout,
-            flowRecord, NMonitoring::TCountableBase::EVisibility::Public), 0, 0, TMailboxType::Simple, 0, Edge);
+            FlowRecord, NMonitoring::TCountableBase::EVisibility::Public), 0, 0, TMailboxType::Simple, 0, Edge);
 
         auto readiness = Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVCheckReadiness>(VDisk);
-        Runtime.Send(IEventHandle::Create(Queue, VDisk,
-            new TEvBlobStorage::TEvVCheckReadinessResult(NKikimrProto::OK, false), 0, readiness->Cookie));
+        auto ready = std::make_unique<TEvBlobStorage::TEvVCheckReadinessResult>(NKikimrProto::OK, false);
+        ready->Record.SetRecoveryEpoch(InitialRecoveryEpoch);
+        Runtime.Send(IEventHandle::Create(Queue, VDisk, ready.release(), 0, readiness->Cookie));
         auto state = Runtime.GrabEdgeEventRethrow<TEvProxyQueueState>(Edge);
         UNIT_ASSERT(state->Get()->IsConnected);
         Runtime.UpdateCurrentTime(TInstant::Hours(2));
@@ -396,9 +399,16 @@ public:
         UNIT_ASSERT(Runtime.CaptureMailboxEvents(Edge.Hint(), Edge.NodeId()).empty());
     }
 
-    void CompleteGet(const TEvBlobStorage::TEvVGet::TPtr& request) {
+    ui64 GetRecoveryEpoch() const {
+        return FlowRecord->RecoveryEpoch.load();
+    }
+
+    void CompleteGet(const TEvBlobStorage::TEvVGet::TPtr& request, ui64 recoveryEpoch = 0) {
         auto response = std::make_unique<TEvBlobStorage::TEvVGetResult>();
         response->Record.SetStatus(NKikimrProto::OK);
+        if (recoveryEpoch) {
+            response->Record.SetRecoveryEpoch(recoveryEpoch);
+        }
         VDiskIDFromVDiskID(VDiskId, response->Record.MutableVDiskID());
         *response->Record.MutableMsgQoS()->MutableMsgId() =
             request->Get()->Record.GetMsgQoS().GetMsgId();
@@ -425,6 +435,21 @@ public:
         UNIT_ASSERT_STRING_CONTAINS(result->Get()->Record.GetErrorReason(), reason);
     }
 };
+
+Y_UNIT_TEST_SUITE(TBlobStorageQueueRecoveryEpochTest) {
+    Y_UNIT_TEST(FollowsRepliesUntilDisconnect) {
+        TQueueClockTest test;
+        UNIT_ASSERT_VALUES_EQUAL(test.GetRecoveryEpoch(), TQueueClockTest::InitialRecoveryEpoch);
+        test.CompleteGet(test.SendGet(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(test.GetRecoveryEpoch(), 2);
+        test.CompleteGet(test.SendGet()); // an untagged reply says nothing about the epoch
+        UNIT_ASSERT_VALUES_EQUAL(test.GetRecoveryEpoch(), 2);
+
+        test.SendGet();
+        test.ExpectTimeoutAfterWallClockStepBack<TEvBlobStorage::TEvVGetResult>("watchdog timer hit");
+        UNIT_ASSERT_VALUES_EQUAL(test.GetRecoveryEpoch(), 0);
+    }
+}
 
 Y_UNIT_TEST_SUITE(TBlobStorageQueueClockTest) {
     Y_UNIT_TEST(ForwardWallClockStepDoesNotResetHealthyQueue) {

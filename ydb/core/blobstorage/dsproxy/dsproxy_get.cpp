@@ -602,6 +602,7 @@ public:
         }
         if (GetImpl.MustRestoreFirst) {
             IncarnationRecords.resize(Info->GetTotalVDisksNum());
+            TrackRecoveryEpochs = true;
         }
         ReportBytes(sizeof(*this));
         MaxSaneRequests = params.Common.Event->QuerySize * Info->Type.TotalPartCount() *

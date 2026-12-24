@@ -155,7 +155,9 @@ public:
         , WriteSource(params.Common.Event->WriteSource)
         , IsIdempotent(params.Common.Event->IsIdempotent)
         , QuorumTracker(Info.Get())
-    {}
+    {
+        TrackRecoveryEpochs = true;
+    }
 
     void Bootstrap() override {
         DSP_LOG_DEBUG_S("DSPB05", "bootstrap"

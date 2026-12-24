@@ -227,6 +227,7 @@ namespace NKikimr {
                 result->TabletId = original.TabletId;
                 result->AcquireBlockedGeneration = original.AcquireBlockedGeneration;
                 result->PhantomCheck = original.PhantomCheck;
+                result->PhantomCheckUnfencedDisks = original.PhantomCheckUnfencedDisks;
                 result->Decommission = original.Decommission;
                 result->ReaderTabletData = original.ReaderTabletData;
             }

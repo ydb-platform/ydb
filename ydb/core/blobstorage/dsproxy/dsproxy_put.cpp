@@ -651,6 +651,7 @@ public:
         ReportBytes(sizeof(*this));
         RequestHandleClass = HandleClassToHandleClass(HandleClass);
         MaxSaneRequests = Info->Type.TotalPartCount() * (1ull + Info->Type.Handoff()) * 2;
+        TrackRecoveryEpochs = true;
     }
 
     TBlobStorageGroupPutRequest(TBlobStorageGroupMultiPutParameters& params)
@@ -688,6 +689,7 @@ public:
         ReportBytes(sizeof(*this));
         RequestHandleClass = HandleClassToHandleClass(HandleClass);
         MaxSaneRequests = Info->Type.TotalPartCount() * (1ull + Info->Type.Handoff()) * 2;
+        TrackRecoveryEpochs = true;
     }
 
     void ReportBytes(i64 bytes) {

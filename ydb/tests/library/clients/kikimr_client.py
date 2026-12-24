@@ -120,8 +120,8 @@ class KiKiMRMessageBusClient(object):
     def _get_invoke_callee(self, method):
         return getattr(self._stub, method)
 
-    def invoke(self, request, method):
-        retry = self.__retry_count
+    def invoke(self, request, method, retry_count=None):
+        retry = self.__retry_count if retry_count is None else max(1, retry_count)
         while True:
             try:
                 callee = self._get_invoke_callee(method)
@@ -199,37 +199,85 @@ class KiKiMRMessageBusClient(object):
         for name, kind in spools.items():
             domain_description.StoragePools.add(Name=name, Kind=kind)
 
-        deadline = time.time() + timeout_seconds
-        response = self.invoke(request, 'SchemeOperation')
-        while (response.Status == MessageBusStatus.MSTATUS_ERROR
-               and response.SchemeStatus == flat_tx_scheme_pb2.StatusNotAvailable
-               and time.time() < deadline):
-            time.sleep(0.5)
-            response = self.invoke(request, 'SchemeOperation')
+        started = time.time()
+        deadline = started + timeout_seconds
+        binds = polls = 0
+        tx = response = None
+        observed = {'pools': None, 'result': None}
+
+        def failure(reason):
+            result = observed['result']
+            describe_status = None if result is None else "Status=%s SchemeStatus=%s ErrorReason=%s" % (
+                result.Status, result.SchemeStatus, result.ErrorReason,
+            )
+            return RuntimeError(
+                "%s for /%s after %.2fs: expected=%s actual=%s binds=%d polls=%d tx=%s "
+                "last_response=%s last_describe=%s" % (
+                    reason, domain_name, time.time() - started, spools, observed['pools'], binds, polls, tx,
+                    response, describe_status,
+                )
+            )
+
+        def pools_ready():
+            result = self.describe('/' + domain_name, token or '')
+            observed['result'] = result
+            if result.SchemeStatus == flat_tx_scheme_pb2.StatusNotAvailable:
+                return None
+            if result.Status != MessageBusStatus.MSTATUS_OK:
+                raise failure("Cannot describe storage pools")
+            actual = {p.Name: p.Kind for p in result.PathDescription.DomainDescription.StoragePools}
+            observed['pools'] = actual
+            return all(actual.get(name) == kind for name, kind in spools.items())
+
+        while True:
+            if binds:
+                time.sleep(0.5)
+                if time.time() >= deadline:
+                    raise failure("Timed out retrying storage pool binding")
+                ready = pools_ready()
+                if ready:
+                    return observed['result']
+                if time.time() >= deadline:
+                    raise failure("Timed out checking storage pool binding")
+                if ready is None:  # Cannot determine whether the last proposal took effect yet.
+                    continue
+
+            binds += 1
+            try:
+                # A lost reply does not mean the proposal was rejected. Check before resending.
+                response = self.invoke(request, 'SchemeOperation', retry_count=1)
+            except grpc.RpcError as error:
+                if error.code() not in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
+                    raise
+                response = error.code()
+            else:
+                if response.Status != MessageBusStatus.MSTATUS_ERROR:
+                    break
+                if binds > 1 and response.SchemeStatus == flat_tx_scheme_pb2.StatusMultipleModifications:
+                    # An earlier proposal may still be running. Do not start another alter.
+                    if wait_for(pools_ready, timeout_seconds=deadline - time.time()):
+                        return observed['result']
+                    raise failure("Timed out waiting for concurrent storage pool binding")
+                if response.SchemeStatus != flat_tx_scheme_pb2.StatusNotAvailable:
+                    raise failure("Cannot bind storage pools")
 
         # Once accepted, only poll the original transaction.
         if response.Status == MessageBusStatus.MSTATUS_INPROGRESS:
             tx = FlatTxId.from_response(response)
             if not tx.tx_id or not tx.schemeshard_tablet_id:
-                raise RuntimeError("Missing storage pool transaction IDs for /%s: %s" % (domain_name, response))
+                raise failure("Missing storage pool transaction IDs")
             while time.time() < deadline:
+                polls += 1
                 response = self.flat_transaction_status(tx.tx_id, tx.schemeshard_tablet_id, timeout=5, token=token)
                 if response.Status not in (MessageBusStatus.MSTATUS_INPROGRESS, MessageBusStatus.MSTATUS_TIMEOUT):
                     break
+            else:
+                raise failure("Timed out polling storage pool binding")
         if response.Status != MessageBusStatus.MSTATUS_OK:
-            raise RuntimeError("Cannot bind storage pools to /%s: %s" % (domain_name, response))
-
-        def pools_ready():
-            result = self.describe('/' + domain_name, token or '')
-            if result.SchemeStatus == flat_tx_scheme_pb2.StatusNotAvailable:
-                return False
-            if result.Status != MessageBusStatus.MSTATUS_OK:
-                raise RuntimeError("Cannot describe /%s: %s" % (domain_name, result.ErrorReason))
-            actual = {p.Name: p.Kind for p in result.PathDescription.DomainDescription.StoragePools}
-            return all(actual.get(name) == kind for name, kind in spools.items())
+            raise failure("Cannot bind storage pools")
 
         if not wait_for(pools_ready, timeout_seconds=deadline - time.time()):
-            raise RuntimeError("Storage pools missing or mismatched for /%s: %s" % (domain_name, spools))
+            raise failure("Storage pools missing or mismatched")
         return response
 
     def flat_transaction_status(self, tx_id, tablet_id, timeout=120, token=None):

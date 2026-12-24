@@ -2774,7 +2774,10 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
             UNIT_ASSERT(process.GetSchedulerPool());
             UNIT_ASSERT(process.GetTxId() && queryIds.insert(process.GetTxId()).second);
             const auto& pool = *process.GetSchedulerPool();
-            UNIT_ASSERT(active.emplace(process.GetInternalProcessId(), pool.DatabaseId + "/" + pool.PoolId).second);
+            const TString poolKey = pool.DatabaseId + "/" + pool.PoolId;
+            UNIT_ASSERT_VALUES_EQUAL(process.GetScopeId(), "BulkUpsert/" + poolKey);
+            UNIT_ASSERT_VALUES_EQUAL(process.GetCPULimits().GetCPUGroupThreadsLimitDef(0), 1000);
+            UNIT_ASSERT(active.emplace(process.GetInternalProcessId(), poolKey).second);
         });
         auto tasks = runtime.AddObserver<TEvExecution::TEvNewTask>([&](auto& ev) {
             const auto& task = *ev->Get();

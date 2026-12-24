@@ -398,6 +398,33 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxyXml) {
             UNIT_ASSERT(!GetByPath<TString>(json, "MessageId").empty());
         }
 
+        // Some SDKs collapse "//" in the QueueUrl, in the form as well as in the request path.
+        Y_UNIT_TEST_F(TestQueueUrlWithCollapsedSlashes, TFixture) {
+            auto created = CreateQueueXml({{"QueueName", "CollapsedQueueUrlXml"}});
+            const TString queuePath = GetPathFromFullQueueUrl(GetByPath<TString>(created, "QueueUrl"));
+            const TString collapsedPath = CollapseQueueUrlPath(queuePath);
+            UNIT_ASSERT_VALUES_UNEQUAL(collapsedPath, queuePath);
+
+            auto ok = SendMessageXml({
+                {"QueueUrl", "http://example.amazonaws.com" + collapsedPath},
+                {"MessageBody", "via-database-endpoint"},
+            });
+            UNIT_ASSERT(!GetByPath<TString>(ok, "MessageId").empty());
+
+            // QueueUrl only in the request target.
+            const TString body = EncodeSqsXmlRequest("SendMessage", {
+                {"Version", "2012-11-05"},
+                {"MessageBody", "via-queue-url-path"},
+            });
+            UNIT_ASSERT(!body.Contains("QueueUrl"));
+            auto res = SendHttpRequestXmlRaw(
+                collapsedPath,
+                {body.data(), body.size()},
+                FormAuthorizationStr("ru-central1"));
+            UNIT_ASSERT_VALUES_EQUAL_C(res.HttpCode, 200, res.Body);
+            UNIT_ASSERT(!GetByPath<TString>(ParseSqsXmlResponse(res.Body), "MessageId").empty());
+        }
+
         Y_UNIT_TEST_F(TestSendMessageTooBig, TFixture) {
             auto driver = MakeDriver(*this);
             const TSqsTopicPaths path;

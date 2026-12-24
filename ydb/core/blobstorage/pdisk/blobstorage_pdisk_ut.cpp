@@ -4173,6 +4173,24 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
     }
 
 
+    Y_UNIT_TEST(EmptyPDiskKeyFailsRestartWithResponse) {
+        TActorTestContext testCtx{{}};
+        testCtx.GetPDisk();
+        testCtx.TestResponse<NPDisk::TEvYardControlResult>(
+                NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr),
+                NKikimrProto::OK);
+
+        NPDisk::TMainKey emptyKey;
+        emptyKey.ErrorReason = "Missing test key";
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStart, &emptyKey));
+        const auto result = testCtx.GetRuntime()->GrabEdgeEvent<NPDisk::TEvYardControlResult>(TDuration::Seconds(10));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::CORRUPTED);
+        UNIT_ASSERT(result->Cookie == &emptyKey);
+        UNIT_ASSERT_STRING_CONTAINS(result->ErrorReason, "MainKey is invalid");
+        UNIT_ASSERT_STRING_CONTAINS(result->ErrorReason, emptyKey.ErrorReason);
+    }
+
     Y_UNIT_TEST(WrongPDiskKey) {
         const TString data = PrepareData(4096);
 

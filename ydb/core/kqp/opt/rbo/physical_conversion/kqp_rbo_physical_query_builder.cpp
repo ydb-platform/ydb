@@ -81,6 +81,47 @@ THashSet<TStageId> GetSinglePartitionReadStages(TOpRoot& root, const TKikimrConf
     return stages;
 }
 
+// Without channels a Compute transaction goes to the literal executor. A row source
+// still needs the data executor even when it produces the result directly.
+bool HasRowReadWithoutChannels(const TVector<TExprNode::TPtr>& stages) {
+    bool hasRowRead = false;
+    for (const auto& stage : stages) {
+        for (const auto& input : TDqPhyStage(stage).Inputs()) {
+            if (input.Maybe<TDqConnection>()) {
+                return false;
+            }
+            if (const auto source = input.Maybe<TDqSource>(); source && source.Cast().Settings().Maybe<TKqpReadRangesSourceSettings>()) {
+                hasRowRead = true;
+            }
+        }
+    }
+    return hasRowRead;
+}
+
+// A computed Take(0) or Skip(UINT64_MAX) can fold after the logical empty-result rule.
+// MiniKQL's EmptyIterator only produces narrow rows. Expand an empty tuple flow to
+// preserve the column types and width expected by the rest of the physical stage.
+TExprNode::TPtr ExpandEmptyWideIterator(const TExprNode& node, TExprContext& ctx) {
+    const auto pos = node.Pos();
+    const auto& type = *node.GetTypeAnn();
+    const auto& columns = GetWideFlowOrStreamComponents(type)->GetItems();
+    const auto* flow = ctx.MakeType<TFlowExprType>(ctx.MakeType<TTupleExprType>(columns));
+    auto empty = ctx.NewCallable(pos, "EmptyIterator", {ExpandType(pos, *flow, ctx)});
+
+    auto row = ctx.NewArgument(pos, "row");
+    TExprNode::TListType items;
+    items.reserve(columns.size());
+    for (ui32 i = 0; i < columns.size(); ++i) {
+        items.push_back(ctx.NewCallable(pos, "Nth", {row, ctx.NewAtom(pos, i)}));
+    }
+    auto expand = ctx.NewLambda(pos, ctx.NewArguments(pos, {row}), std::move(items));
+    auto wide = ctx.NewCallable(pos, "ExpandMap", {std::move(empty), std::move(expand)});
+    if (type.GetKind() == ETypeAnnotationKind::Stream) {
+        return ctx.NewCallable(pos, "FromFlow", {std::move(wide)});
+    }
+    return wide;
+}
+
 std::string TraceRootId(const std::string& title) {
     std::string id = "physical-ast";
     for (const char ch : title) {
@@ -328,7 +369,7 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
             auto source = StageSources[rootIdx].at(id);
             auto rowSettingsPtr = FindNode(source, [](const TExprNode::TPtr& node) { return !!TMaybeNode<TKqpReadRangesSourceSettings>(node); });
             if (rowSettingsPtr) {
-                if (singlePartitionReads.contains(id)) {
+                if (graphStage->IsSingleKeyRead() || singlePartitionReads.contains(id)) {
                     stageSettings.SetPartitionMode(NYql::NDq::TDqStageSettings::EPartitionMode::Single);
                 }
                 auto rowSettings = TExprBase(rowSettingsPtr).Cast<TKqpReadRangesSourceSettings>();
@@ -658,8 +699,7 @@ TVector<TKqpParamBinding> TPhysicalQueryBuilder::AppendMaterializationTx(const T
     auto& ctx = RBOCtx.ExprCtx;
     const auto pos = Roots[batch.front().RootIdx]->Pos;
     const auto txIndex = ToString(transactions.size());
-    TKqpPhyTxSettings settings;
-    settings.Type = EPhysicalTxType::Compute;
+    bool materializesRows = false;
     TVector<TKqpParamBinding> bindings;
     TVector<TExprNode::TPtr> stages;
     TVector<TExprNode::TPtr> results;
@@ -676,7 +716,7 @@ TVector<TKqpParamBinding> TPhysicalQueryBuilder::AppendMaterializationTx(const T
 
         const auto resultIndex = ToString(results.size());
         if (item.Output) {
-            settings.Type = GetPhysicalTxSettings(item.RootIdx).Type;
+            materializesRows = true;
             TopologicalSort(stage, stages, visited);
             if (auto* cte = root.PlanProps.MaterializedCtes.FindPtr(*item.Output)) {
                 cte->BindingName = TStringBuilder() << "precompute_" << txIndex << "_" << resultIndex;
@@ -694,6 +734,8 @@ TVector<TKqpParamBinding> TPhysicalQueryBuilder::AppendMaterializationTx(const T
         bindings.push_back(Build<TKqpParamBinding>(ctx, pos)
             .Name(TCoParameter(item.Parameter).Name()).Binding(binding.Ptr()).Done());
     }
+    TKqpPhyTxSettings settings;
+    settings.Type = materializesRows ? GetPhysicalTxSettings(/*withEffects=*/false, stages).Type : EPhysicalTxType::Compute;
     transactions.push_back(Build<TKqpPhysicalTx>(ctx, pos)
         .Stages().Add(stages).Build()
         .Results().Add(results).Build()
@@ -745,11 +787,11 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery(TVector<TVector<TExprN
 
         TVector<TExprNode::TPtr> stages;
         TVector<TExprNode::TPtr> results;
-        const auto settings = GetPhysicalTxSettings(begin);
+        const bool withEffects = Roots[begin]->PlanProps.WithEffects;
         for (size_t i = begin; i < end; ++i) {
-            Y_ENSURE(Roots[i]->PlanProps.WithEffects == settings.WithEffects);
+            Y_ENSURE(Roots[i]->PlanProps.WithEffects == withEffects);
             stages.insert(stages.end(), physicalStages[i].begin(), physicalStages[i].end());
-            if (settings.WithEffects && !Roots[i]->PlanProps.WithReturning) {
+            if (withEffects && !Roots[i]->PlanProps.WithReturning) {
                 continue;
             }
             TVector<TCoAtom> columns;
@@ -770,6 +812,7 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery(TVector<TVector<TExprN
                     .ResultIndex().Build(ToString(results.size())).Done().Ptr());
             results.push_back(result);
         }
+        const auto settings = GetPhysicalTxSettings(withEffects, stages);
         transactions.push_back(Build<TKqpPhysicalTx>(ctx, pos)
             .Stages().Add(stages).Build()
             .Results().Add(results).Build()
@@ -811,15 +854,14 @@ TKqpPhyQuerySettings TPhysicalQueryBuilder::GetPhysicalQuerySettings() const {
     return querySettings;
 }
 
-TKqpPhyTxSettings TPhysicalQueryBuilder::GetPhysicalTxSettings(size_t rootIdx) const {
+TKqpPhyTxSettings TPhysicalQueryBuilder::GetPhysicalTxSettings(bool withEffects, const TVector<TExprNode::TPtr>& stages) const {
     auto& kqpCtx = RBOCtx.KqpCtx;
     TKqpPhyTxSettings txSettings;
-    const bool withEffects = Roots[rootIdx]->PlanProps.WithEffects;
     txSettings.WithEffects = withEffects;
 
     switch (kqpCtx.QueryCtx->Type) {
         case EKikimrQueryType::Dml: {
-            txSettings.Type = withEffects ? EPhysicalTxType::Data : EPhysicalTxType::Compute;
+            txSettings.Type = withEffects || HasRowReadWithoutChannels(stages) ? EPhysicalTxType::Data : EPhysicalTxType::Compute;
             break;
         }
         case EKikimrQueryType::Query: {
@@ -1082,6 +1124,18 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::PeepHoleOptimizePhysicalStages(T
             traceScope.SetSuccess(newProgram != nullptr);
         }
         Y_ENSURE(newProgram);
+
+        TNodeOnNodeOwnedMap replacements;
+        VisitExpr(newProgram, [&](const TExprNode::TPtr& node) {
+            if (node->IsCallable("EmptyIterator") && IsWideFlowOrStreamType(*node->GetTypeAnn())) {
+                replacements.emplace(node.Get(), ExpandEmptyWideIterator(*node, ctx));
+            }
+            return true;
+        });
+        if (!replacements.empty()) {
+            newProgram = TypeAnnotateProgram(ctx.ReplaceNodes(std::move(newProgram), replacements), argsType);
+        }
+
         // Collect program after peephole.
         programsMap[program.Raw()] = newProgram;
     }

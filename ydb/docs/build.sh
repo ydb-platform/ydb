@@ -40,11 +40,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 python3 "$SCRIPT_DIR/tools/feature_flags/generate.py"
+python3 "$SCRIPT_DIR/tools/sdk-snippets" prepare
 
 echo "Starting YFM builder"
 echo "Output directory: $DIR"
 
-if ! yfm -s -i . -o $DIR --allowHTML --apply-presets; then
+if ! yfm -s -i . -o "$DIR" --allowHTML --apply-presets; then
   echo
   echo '================================'
   echo 'YFM build completed with ERRORS!'
@@ -54,6 +55,7 @@ if ! yfm -s -i . -o $DIR --allowHTML --apply-presets; then
 fi
 
 echo
+python3 "$SCRIPT_DIR/tools/sdk_snippets/clean_output.py" "$DIR"
 echo "Build completed successfully!"
 echo "Output directory: $DIR"
 exit 0

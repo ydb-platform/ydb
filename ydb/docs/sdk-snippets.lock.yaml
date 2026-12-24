@@ -1,0 +1,98 @@
+version: 1
+sources:
+  go:
+    repository: https://github.com/ydb-platform/ydb-go-sdk
+    requested-ref:
+      kind: branch
+      name: docs/topic-snippets
+    resolved-commit: 2c00cc43088598488f1d29269fc2475c2cac2e27
+    include:
+    - examples/ydb_tech/topic/main.go
+    files:
+      examples/ydb_tech/topic/main.go:
+        git-blob: d09853b8c02044ef2e020d10f9475dd098ad6737
+        size: 30073
+        sha256: a540ccac96f57894f6c84a2deccf23f1a4cd9f65d7db51b06d8bc2ed30f8a00e
+  java:
+    repository: https://github.com/ydb-platform/ydb-java-examples
+    requested-ref:
+      kind: branch
+      name: docs/topic-snippets
+    resolved-commit: 29422695b9826fca0faa926223aac4268fca9b1c
+    include:
+    - examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java
+    files:
+      examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java:
+        git-blob: 92adb41eb6187de71e8ec056c56ef82b1056a5a5
+        size: 46113
+        sha256: b2526d29991751614de185a5adc74de9667c6b0939c55643ca37323bbeb95dd1
+  python:
+    repository: https://github.com/ydb-platform/ydb-python-sdk
+    requested-ref:
+      kind: branch
+      name: docs/topic-snippets
+    resolved-commit: 91f5919938d7e8d53673bce2941953ebfcc5e974
+    include:
+    - examples/ydb_tech/topic/sync_example.py
+    - examples/ydb_tech/topic/async_example.py
+    files:
+      examples/ydb_tech/topic/async_example.py:
+        git-blob: 30ff2ddeec2f1be283bea9620b791814590b4131
+        size: 14985
+        sha256: 7c0dddd9098ee5edea64ba58b0d6d51050d698d67cca640ca1dd6e4291249516
+      examples/ydb_tech/topic/sync_example.py:
+        git-blob: 01611e59dd3807a4f7bbbf2f98a9046274966e23
+        size: 16119
+        sha256: 445ac08b27791b3ec6e3ab2b029b1914814a1abf81975ed960103a9e9b29628e
+  dotnet:
+    repository: https://github.com/ydb-platform/ydb-dotnet-sdk
+    requested-ref:
+      kind: branch
+      name: docs/topic-snippets
+    resolved-commit: 50d78e21e90086e9cb97490d2f2eb57e688c362e
+    include:
+    - examples/ydb_tech/topic/Program.cs
+    files:
+      examples/ydb_tech/topic/Program.cs:
+        git-blob: f99b8d25ff047d13bd4d8401e826222cb9ad1fae
+        size: 8631
+        sha256: 0ab4cd1908fd906d286b6859288b360bb43227459ee74b7b820cce1c21fe7044
+  javascript:
+    repository: https://github.com/ydb-platform/ydb-js-sdk
+    requested-ref:
+      kind: branch
+      name: docs/topic-snippets
+    resolved-commit: 143debbe93af10d316782eacfa26b24d74ff7902
+    include:
+    - examples/ydb_tech/topic/main.ts
+    files:
+      examples/ydb_tech/topic/main.ts:
+        git-blob: 6305ce0dfb590a9adc383b0f772ac7e76cf02b54
+        size: 12784
+        sha256: 55f74edbd3d293976c7a456eb70e8855ea3d7233a972b7cd83ee5edf8d42a6c7
+  rust:
+    repository: https://github.com/ydb-platform/ydb-rs-sdk
+    requested-ref:
+      kind: branch
+      name: docs/topic-snippets
+    resolved-commit: 695f41a4dcc23faca0ddf8889dcbe584ca3186e9
+    include:
+    - ydb/examples/ydb_tech/topic/main.rs
+    files:
+      ydb/examples/ydb_tech/topic/main.rs:
+        git-blob: 5eabc2da4dda4f26736b8a45b0e50a5e957a8e64
+        size: 8264
+        sha256: 46503b7970ec9186e6ec01d8954d0e64c08395473cf0248e8e9c7077a50c8dee
+  cpp:
+    repository: https://github.com/ydb-platform/ydb-cpp-sdk
+    requested-ref:
+      kind: branch
+      name: docs/topic-snippets
+    resolved-commit: e9e0deb28aa7ae2be1a47ef6904ebb390a744e37
+    include:
+    - examples/ydb_tech/topic/main.cpp
+    files:
+      examples/ydb_tech/topic/main.cpp:
+        git-blob: 18d2d7aca83f4912e9fd4c991cf47c61f5beb61c
+        size: 42316
+        sha256: 60cd6ea3049742a880268b432ed37ba793d375b8e671ab40aa3af24c8b3944e1

@@ -8,6 +8,7 @@ on:
       - 'stable-**'
     paths:
       - 'ydb/docs/**'
+      - '.github/actions/prepare-sdk-snippets/**'
       - 'ydb/**/*.proto'
       - 'yql/**/*.proto'
       - 'library/**/*.proto'

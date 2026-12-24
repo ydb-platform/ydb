@@ -1,4 +1,5 @@
 **/*.tar.gz
+.generated/
 
 # Keep generated instructions separate from the tracked AGENTS.md.
 /.ruler-generated/

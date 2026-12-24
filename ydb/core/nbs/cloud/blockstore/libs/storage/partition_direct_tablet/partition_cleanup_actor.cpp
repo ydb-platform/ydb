@@ -142,7 +142,9 @@ public:
             "%s Become StateWipe",
             LogTitle.GetWithTime().c_str());
 
-        ctx.Schedule(PartitionCleanupTimeout, NActors::NewEvent<TEvents::TEvWakeup>());
+        ctx.Schedule(
+            PartitionCleanupTimeout,
+            NActors::NewEvent<TEvents::TEvWakeup>());
         StartPBufferUnregister(ctx);
     }
 
@@ -471,7 +473,8 @@ private:
         BscProxy = ctx.Register(new TBscProxy(SelfId(), LogTitle));
         ctx.Send(
             BscProxy,
-            NActors::NewEvent<TBscProxy::TEvSend>(THolder<IEventBase>(request.release())));
+            NActors::NewEvent<TBscProxy::TEvSend>(
+                THolder<IEventBase>(request.release())));
     }
 
     void HandleDeallocateResult(
@@ -507,7 +510,8 @@ private:
 
         ctx.Send(
             Params.Parent,
-            NActors::NewEvent<TEvPartitionDirectPrivate::TEvPartitionCleanupCompleted>(
+            NActors::NewEvent<
+                TEvPartitionDirectPrivate::TEvPartitionCleanupCompleted>(
                 std::move(error)));
         PassAway();
     }

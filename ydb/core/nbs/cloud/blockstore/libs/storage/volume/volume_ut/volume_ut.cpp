@@ -167,34 +167,34 @@ public:
                     ev.Reset();
                 });
 
-        ConnectObserver =
-            Runtime.AddObserver<TEvTabletPipe::TEvClientConnected>(
-                [this](TEvTabletPipe::TEvClientConnected::TPtr& ev)
+        ConnectObserver = Runtime.AddObserver<
+            TEvTabletPipe::TEvClientConnected>(
+            [this](TEvTabletPipe::TEvClientConnected::TPtr& ev)
+            {
+                const auto* msg = ev->Get();
+                if (!FailNextPartitionConnect ||
+                    msg->TabletId != PartitionTabletId ||
+                    msg->Status != NKikimrProto::OK)
                 {
-                    const auto* msg = ev->Get();
-                    if (!FailNextPartitionConnect ||
-                        msg->TabletId != PartitionTabletId ||
-                        msg->Status != NKikimrProto::OK)
-                    {
-                        return;
-                    }
+                    return;
+                }
 
-                    FailNextPartitionConnect = false;
-                    Runtime.Schedule(
-                        IEventHandle::Create(
-                            ev->Recipient,
-                            ev->Sender,
-                            NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(
-                                msg->TabletId,
-                                NKikimrProto::ERROR,
-                                msg->ClientId,
-                                msg->ServerId,
-                                msg->Leader,
-                                msg->Dead,
-                                msg->Generation)),
-                        TDuration::MilliSeconds(1));
-                    ev.Reset();
-                });
+                FailNextPartitionConnect = false;
+                Runtime.Schedule(
+                    IEventHandle::Create(
+                        ev->Recipient,
+                        ev->Sender,
+                        NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(
+                            msg->TabletId,
+                            NKikimrProto::ERROR,
+                            msg->ClientId,
+                            msg->ServerId,
+                            msg->Leader,
+                            msg->Dead,
+                            msg->Generation)),
+                    TDuration::MilliSeconds(1));
+                ev.Reset();
+            });
 
         Boot(
             VolumeTabletId,

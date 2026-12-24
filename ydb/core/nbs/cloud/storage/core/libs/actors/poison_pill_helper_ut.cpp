@@ -153,7 +153,10 @@ Y_UNIT_TEST_SUITE(TPoisonPillHelperTest)
 
         auto actorId = testEnv.Register(std::make_unique<TParentActor>(10));
 
-        testEnv.Send(actorId, NActors::MakeEventUnique<TEvents::TEvBootstrap>(), 0);
+        testEnv.Send(
+            actorId,
+            NActors::MakeEventUnique<TEvents::TEvBootstrap>(),
+            0);
 
         testEnv.Send(actorId, std::make_unique<TEvents::TEvPoisonPill>(), 1000);
 
@@ -169,7 +172,10 @@ Y_UNIT_TEST_SUITE(TPoisonPillHelperTest)
 
         auto actorId = testEnv.Register(std::make_unique<TParentActor>(0));
 
-        testEnv.Send(actorId, NActors::MakeEventUnique<TEvents::TEvBootstrap>(), 0);
+        testEnv.Send(
+            actorId,
+            NActors::MakeEventUnique<TEvents::TEvBootstrap>(),
+            0);
 
         testEnv.Send(actorId, std::make_unique<TEvents::TEvPoisonPill>(), 1000);
 

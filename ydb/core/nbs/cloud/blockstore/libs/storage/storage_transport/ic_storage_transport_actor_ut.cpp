@@ -40,16 +40,19 @@ struct TRegistrationFixture
 
     void StartConnection(TStatus::E connectStatus = TStatus::OK)
     {
-        auto request = NActors::MakeEventUnique<TEvTransportPrivate::TEvConnect>(
-            Service,
-            NDDisk::TQueryCredentials::ToPersistentBuffer(
-                42,
-                3,
-                std::nullopt,
-                7));
+        auto request =
+            NActors::MakeEventUnique<TEvTransportPrivate::TEvConnect>(
+                Service,
+                NDDisk::TQueryCredentials::ToPersistentBuffer(
+                    42,
+                    3,
+                    std::nullopt,
+                    7));
         Future = request->ConnectPromise.GetFuture();
         DisconnectFuture = request->DisconnectPromise.GetFuture();
-        Runtime.Send(IEventHandle::Create(Transport, Peer, request.release()), 1);
+        Runtime.Send(
+            IEventHandle::Create(Transport, Peer, request.release()),
+            1);
         auto connect =
             Runtime.WaitForEdgeActorEvent<NDDisk::TEvConnect>(Peer, false);
         auto reply = std::make_unique<NDDisk::TEvConnectResult>();
@@ -190,12 +193,15 @@ Y_UNIT_TEST_SUITE(TICStorageTransportRegistrationTest)
         const auto transport =
             runtime.Register(new TICStorageTransportActor({}, 7, true), 1);
 
-        auto request = NActors::MakeEventUnique<TEvTransportPrivate::TEvConnect>(
-            service,
-            NDDisk::TQueryCredentials::ToDDisk(42, 3, 1, std::nullopt, 7));
+        auto request =
+            NActors::MakeEventUnique<TEvTransportPrivate::TEvConnect>(
+                service,
+                NDDisk::TQueryCredentials::ToDDisk(42, 3, 1, std::nullopt, 7));
         auto connectFuture = request->ConnectPromise.GetFuture();
         auto disconnectFuture = request->DisconnectPromise.GetFuture();
-        runtime.Send(IEventHandle::Create(transport, peer, request.release()), 1);
+        runtime.Send(
+            IEventHandle::Create(transport, peer, request.release()),
+            1);
 
         // The DDisk gets the connect and does not answer it.
         auto connect =
@@ -267,7 +273,8 @@ Y_UNIT_TEST_SUITE(TICStorageTransportRegistrationTest)
             IEventHandle::Create(
                 fixture.Transport,
                 fixture.Peer,
-                NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(nodeId)),
+                NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(
+                    nodeId)),
             1);
         fixture.Runtime.Sim([&]
                             { return !fixture.DisconnectFuture.HasValue(); });

@@ -4189,7 +4189,8 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
                         IEventHandle::Create(
                             lastBscPipeOwner,
                             lastBscPipeClient,
-                            NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(
+                            NActors::NewEvent<
+                                TEvTabletPipe::TEvClientDestroyed>(
                                 MakeBSControllerID(),
                                 lastBscPipeClient,
                                 TActorId())),

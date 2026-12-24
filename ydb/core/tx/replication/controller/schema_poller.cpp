@@ -20,6 +20,7 @@
 #include <util/generic/deque.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/list.h>
 #include <util/string/cast.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -140,21 +141,18 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         return true;
     }
 
+    static bool Covers(const TString& src, const TString& path) {
+        return path.StartsWith(src) && (path.size() == src.size() || path[src.size()] == '/' || src == "/");
+    }
+
     // Longest matching root wins, so overlapping roots map a path deterministically.
-    const std::pair<TString, TString>* FindRoot(const TString& path) const {
+    std::optional<TString> MapToDst(const TString& path) const {
         const std::pair<TString, TString>* best = nullptr;
         for (const auto& root : Roots) {
-            const auto& src = root.first;
-            if (path.StartsWith(src) && (path.size() == src.size() || path[src.size()] == '/' || src == "/")
-                && (!best || src.size() > best->first.size())) {
+            if (Covers(root.first, path) && (!best || root.first.size() > best->first.size())) {
                 best = &root;
             }
         }
-        return best;
-    }
-
-    std::optional<TString> MapToDst(const TString& path) const {
-        const auto* best = FindRoot(path);
         if (!best) {
             return std::nullopt;
         }
@@ -252,11 +250,13 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             if (identity) {
                 Result->SourceRootIdentities[req->SrcPath] = identity;
             }
-            if (auto deferred = DeferredScans.find(req->SrcPath); deferred != DeferredScans.end()) {
-                auto scans = std::move(deferred->second);
-                DeferredScans.erase(deferred);
-                for (auto& scan : scans) {
-                    SendRequest(std::move(scan));
+            for (auto it = DeferredScans.begin(); it != DeferredScans.end();) {
+                it->second.erase(req->SrcPath);
+                if (it->second.empty()) {
+                    SendRequest(std::move(it->first));
+                    it = DeferredScans.erase(it);
+                } else {
+                    ++it;
                 }
             }
             switch (result.GetEntry().Type) {
@@ -1211,9 +1211,14 @@ public:
         for (const auto& check : checks) {
             TRequest req{.Kind = EKind::CheckScan, .SrcPath = check.SrcPath, .TargetId = check.TargetId,
                 .StreamName = check.StreamName};
-            const auto* root = gateOnRoots ? FindRoot(CanonizePath(check.SrcPath)) : nullptr;
-            if (root && Request.SourceRootIdentities.contains(root->first)) {
-                DeferredScans[root->first].push_back(std::move(req));
+            THashSet<TString> fences;
+            for (const auto& [src, dst] : Roots) {
+                if (gateOnRoots && Covers(src, CanonizePath(check.SrcPath)) && Request.SourceRootIdentities.contains(src)) {
+                    fences.insert(src);
+                }
+            }
+            if (!fences.empty()) {
+                DeferredScans.emplace_back(std::move(req), std::move(fences));
             } else {
                 SendRequest(std::move(req));
             }
@@ -1277,7 +1282,7 @@ private:
     bool Partial = false; // an object was left undescribed
     bool Rechecked = false;
     bool ScanChecksStarted = false;
-    THashMap<TString, TVector<TRequest>> DeferredScans; // scan checks by scope root, until its opening describe
+    TList<std::pair<TRequest, THashSet<TString>>> DeferredScans; // scan checks, until every stored root above them is described
     bool WalkSkipped = false; // the version answered: nothing is listed or rechecked
     bool RootNotDirectory = false;
     static constexpr ui64 DestinationsTimeoutTag = 0; // request ids start at 1

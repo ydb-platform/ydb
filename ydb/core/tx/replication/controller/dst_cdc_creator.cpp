@@ -550,7 +550,7 @@ IActor* TTargetCdcTopic::MakeDstCreator(const TActorContext& ctx, bool /*probeOn
         const auto consistency = ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings());
         return new TDstCdcCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetDatabase(),
             replication->GetPathId(), replication->GetId(), GetId(), consistency, cdc, GetStreamConsumerName(),
-            IsSwitchover(replication->GetConfig()));
+            !replication->GetConfig().GetInitialScan());
     }
 
     const auto* table = replication->FindTarget(cdc.GetParentTargetId());

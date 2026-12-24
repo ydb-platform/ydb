@@ -22,6 +22,7 @@
 #include <google/protobuf/util/time_util.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/size_literals.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::IMPORT
 
@@ -716,6 +717,17 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
         return nullptr;
     }
 
+    if (item.ReplicationConfig) {
+        if (changefeed.state() == Ydb::Table::ChangefeedDescription::STATE_DISABLED) {
+            cdcStreamDescription.SetState(NKikimrSchemeOp::ECdcStreamStateDisabled);
+        }
+
+        if (static_cast<ui64>(topic.retention_storage_mb()) > Max<ui64>() / 1_MB) {
+            error = "Invalid changefeed retention_storage_mb";
+            return nullptr;
+        }
+    }
+
     if (topic.has_retention_period()) {
         cdcStream.SetRetentionPeriodSeconds(topic.retention_period().seconds());
     }
@@ -813,7 +825,17 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateConsumersPropose(
     auto* tabletConfig = pqGroup.MutablePQTabletConfig();
     const auto& pqConfig = AppData()->PQConfig;
 
+    if (item.ReplicationConfig && topic.retention_storage_mb() > 0) {
+        tabletConfig->MutablePartitionConfig()->SetStorageLimitBytes(topic.retention_storage_mb() * 1_MB);
+    }
+
+    // The mirrorer's source consumer must not become a user consumer on the replica.
+    const auto mirror = topic.attributes().find("_ydb_replication_consumer");
     for (const auto& consumer : topic.consumers()) {
+        if (item.ReplicationConfig && mirror != topic.attributes().end() && consumer.name() == mirror->second) {
+            continue;
+        }
+
         auto& addedConsumer = *tabletConfig->AddConsumers();
         auto consumerName = NPersQueue::ConvertNewConsumerName(consumer.name(), pqConfig);
         addedConsumer.SetName(consumerName);

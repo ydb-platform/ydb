@@ -9,6 +9,7 @@
 #include "topic_mirror.h"
 #include "util.h"
 
+#include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
@@ -260,6 +261,12 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
     bool ShouldMirrorChangefeed(const TString& table, const NYdb::NTable::TChangefeedDescription& stream) const {
         Ydb::Table::ChangefeedDescription feed;
         stream.SerializeTo(feed);
+
+        if (Config.GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_IMPORT
+            && NBackup::IsChangefeedOmittedFromBackup(feed))
+        {
+            return false;
+        }
 
         const bool supported = TTargetCdcTopic::CanMirror(feed);
         if (!supported && TTargetCdcTopic::IsUserStream(feed)) {

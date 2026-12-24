@@ -51,7 +51,8 @@ public:
         auto& config = *record.MutableConfig();
         const auto& flags = AppData(ctx)->FeatureFlags;
         const bool fixedTargets = config.HasSpecific() && !IsSchemaSync(config);
-        const bool bootstrapCdc = config.GetInitialScan() || IsSwitchover(config);
+        const bool bootstrapCdc = config.GetInitialScan() || IsSwitchover(config)
+            || config.GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_IMPORT;
         const bool cdcEnabled = flags.GetEnableCdcReplication()
             && flags.GetEnableTopicReplication()
             && flags.GetEnableAsyncReplicationTableOwnership();

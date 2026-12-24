@@ -12,6 +12,7 @@ PEERDIR(
     ydb/core/scheme
     ydb/core/tablet
     ydb/core/tablet_flat
+    ydb/core/tablet_flat/test/libs/table
     ydb/core/tx/columnshard/counters
     ydb/core/tx/columnshard/engines/predicate
     yql/essentials/sql/pg_dummy
@@ -41,6 +42,7 @@ ENDIF()
 YQL_LAST_ABI_VERSION()
 
 SRCS(
+    ut_blob_manager_deletion.cpp
     ut_actualizer.cpp
     ut_program.cpp
     ut_snapshot_holders.cpp

@@ -156,6 +156,7 @@ private:
 
     // List of blobs that are marked for deletion but are still used by in-flight requests
     TTabletsByBlob BlobsToDeleteDelayed;
+    TTabletsByBlob BlobsAwaitingDeleteCompletion;
 
     // Sorted queue of GenSteps that have in-flight BlobBatches
     TDeque<TAllocatedGenStepConstPtr> AllocatedGenSteps;

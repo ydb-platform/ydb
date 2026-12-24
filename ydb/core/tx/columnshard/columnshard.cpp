@@ -57,11 +57,7 @@ void TColumnShard::CleanupActors(const TActorContext& ctx) {
     for (auto&& i : ActorsToStop) {
         ctx.Send(i, new TEvents::TEvPoisonPill);
     }
-<<<<<<< HEAD
-=======
     MoveDataCoordinator->Stop(ctx);
-    StopLocalDbBackup(ctx);
->>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
 
     StoragesManager->Stop();
     DataLocksManager->Stop();
@@ -123,16 +119,7 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
     AFL_VERIFY(!!StartInstant);
     Counters.GetCSCounters().Initialization.OnSwitchToWork(TMonotonic::Now() - *StartInstant, TMonotonic::Now() - CreateInstant);
     NYDBTest::TControllers::GetColumnShardController()->OnTabletInitCompleted(*this);
-<<<<<<< HEAD
-=======
-    if (DeferredPortionLoader.IsEnabled()) {
-        StartDeferredPortionLoading(ctx);
-    } else {
-        MoveDataCoordinator->OnAllPortionsLoaded(ctx);
-        // the request for every portion takes long to build, so it is not part of the start
-        ctx.Send(SelfId(), new TEvPrivate::TEvPrefetchPortionsMetadata());
-    }
->>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
+    MoveDataCoordinator->OnAllPortionsLoaded(ctx);
 }
 
 void TColumnShard::OnActivateExecutor(const TActorContext& ctx) {
@@ -386,7 +373,7 @@ void TColumnShard::Handle(NActors::TEvents::TEvWakeup::TPtr& ev, const TActorCon
     }
 }
 
-void TColumnShard::Handle(TEvMediatorTimecast::TEvRegisterTabletResult::TPtr& ev, const TActorContext&) {
+void TColumnShard::Handle(TEvMediatorTimecast::TEvRegisterTabletResult::TPtr& ev, const TActorContext& ctx) {
     const auto* msg = ev->Get();
     Y_ABORT_UNLESS(msg->TabletId == TabletID());
     MediatorTimeCastEntry = msg->Entry;
@@ -395,6 +382,7 @@ void TColumnShard::Handle(TEvMediatorTimecast::TEvRegisterTabletResult::TPtr& ev
         {"tabletId", TabletID()});
 
     RescheduleWaitingReads();
+    MoveDataCoordinator->OnMediatorTimeReady(ctx);
 }
 
 void TColumnShard::Handle(TEvMediatorTimecast::TEvNotifyPlanStep::TPtr& ev, const TActorContext&) {

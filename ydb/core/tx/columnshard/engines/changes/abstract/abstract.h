@@ -74,15 +74,9 @@ public:
         return *TargetTierName;
     }
 
-<<<<<<< HEAD
     void SetTargetTierName(const TString& value) {
         AFL_VERIFY(!TargetTierName);
         TargetTierName = value;
-=======
-    void SetTargetTierName(TString value) {
-        YDB_LOG_VERIFY(!TargetTierName);
-        TargetTierName = std::move(value);
->>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
     }
 
     void OnSkipPortionWithProcessMemory(const NColumnShard::TEngineLogsCounters& counters, const TDuration dWait) const {
@@ -120,14 +114,10 @@ public:
         if (CurrentScheme->GetVersion() != TargetScheme->GetVersion()) {
             return true;
         }
-<<<<<<< HEAD
-        AFL_VERIFY(false);
-=======
         if (ForcedMove) {
             return true;
         }
-        YDB_LOG_VERIFY(false);
->>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
+        AFL_VERIFY(false);
         return false;
     }
 };

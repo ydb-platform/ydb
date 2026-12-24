@@ -496,6 +496,7 @@ void TBlobManager::DoSaveBlobBatchOnExecute(const TBlobBatch& blobBatch, IBlobMa
 void TBlobManager::DeleteBlobOnExecute(const TTabletId tabletId, const TUnifiedBlobId& blobId, IBlobManagerDb& db) {
     // Persist deletion intent
     db.AddBlobToDelete(blobId, tabletId);
+    AFL_VERIFY(BlobsAwaitingDeleteCompletion.Add(tabletId, blobId));
     YDB_LOG_INFO("",
         {"toDeleteOnExecute", blobId});
 }
@@ -504,6 +505,7 @@ void TBlobManager::DeleteBlobOnComplete(const TTabletId tabletId, const TUnified
     YDB_LOG_INFO("",
         {"toDeleteOnComplete", blobId},
         {"tabletIdDelete", (ui64)tabletId});
+    AFL_VERIFY(BlobsAwaitingDeleteCompletion.Remove(tabletId, blobId));
     ++CountersUpdate.BlobsDeleted;
 
     // Check if the deletion needs to be delayed until the blob is no longer
@@ -531,7 +533,9 @@ TSmallBlobsStat TBlobManager::CalcSmallBlobsToDelete(const ui64 sizeThreshold) c
             ++result.Count;
         }
     };
-    // BlobsToDelete and BlobsToDeleteDelayed are disjoint sets
+    for (const auto& [blob, _] : BlobsAwaitingDeleteCompletion) {
+        account(blob);
+    }
     for (auto&& i : BlobsToDelete) {
         account(i.first);
     }

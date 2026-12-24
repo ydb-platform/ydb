@@ -1,6 +1,7 @@
 #include "tablet_info_helper.h"
 
 #include <ydb/core/base/blobstorage.h>
+#include <ydb/core/base/tx_processing.h>
 #include <ydb/core/blobstorage/dsproxy/mock/model.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
@@ -38,6 +39,10 @@ constexpr ui32 NewGroup = 2181038081;
 constexpr ui32 MidGroup = 2181038082;
 constexpr ui64 TabletId = TTestTxConfig::TxTablet0;
 constexpr ui64 TableId = 1;
+
+void AdvanceMediatorTime(TTestBasicRuntime& runtime, const TActorId& sender, ui64 step) {
+    runtime.Send(MakeMediatorTimecastProxyID(), sender, new TEvMediatorTimecast::TEvUpdate(0, 0, step));
+}
 
 TActorId BootTablet(TTestBasicRuntime& runtime, const TIntrusivePtr<TTabletStorageInfo>& info, const TActorId& launcher = {}) {
     auto setupInfo = MakeIntrusive<TTabletSetupInfo>(&CreateColumnShard, TMailboxType::Simple, ui32(0), TMailboxType::Simple, ui32(0));
@@ -102,6 +107,9 @@ public:
         Launcher = Runtime.AllocateEdgeActor();
         TabletActorId = BootTablet(Runtime, MakeTabletInfo(TabletId, { { 0, OldGroup } }), Launcher);
         Sender = Runtime.AllocateEdgeActor();
+        auto processingParams = Runtime.AddObserver<TEvColumnShard::TEvProposeTransaction>([this](auto& ev) {
+            *ev->Get()->Record.MutableProcessingParams() = ExtractProcessingParams(*Runtime.GetAppData().DomainsInfo->GetDomain());
+        });
         ReadStep = schemaTxBody.empty() ? SetupSchema(Runtime, Sender, TableId, Table) : SetupSchema(Runtime, Sender, schemaTxBody, SchemaTxId);
     }
 
@@ -128,7 +136,7 @@ public:
     }
 
     void PlanCommitWithRecoveredLock(const ui64 txId) {
-        const auto step = Controller->GetTheOnlyShard()->GetSnapshotOrdering().GetMaxObservedStep() + 1;
+        const auto step = Controller->GetTheOnlyShard()->GetOutdatedSnapshot().GetPlanStep() + 1;
         PlanWriteTx(Runtime, Sender, NOlap::TSnapshot(step, txId), /*waitResult=*/false);
         const auto result = Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(Sender);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetTxId(), txId);
@@ -600,7 +608,7 @@ Y_UNIT_TEST_SUITE(TColumnShardMoveDataE2E) {
 
     Y_UNIT_TEST(WaitsForMediatorTimeAfterRestart) {
         TMoveDataFixture f;
-        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> replies(f.Runtime);
+        TBlockEvents<TEvMediatorTimecast::TEvRegisterTabletResult> replies(f.Runtime);
         f.WriteAndReassignPastData();
         UNIT_ASSERT(!replies.empty());
         f.StartMove();

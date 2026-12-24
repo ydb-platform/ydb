@@ -64,11 +64,7 @@ PEERDIR(
     ydb/core/tx/columnshard/export
     ydb/core/tx/columnshard/loading
     ydb/core/tx/columnshard/maintenance/cut_history
-<<<<<<< HEAD
-=======
     ydb/core/tx/columnshard/maintenance/move_data
-    ydb/core/tx/columnshard/mediator_time
->>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
     ydb/core/tx/columnshard/normalizer
     ydb/core/tx/columnshard/operations
     ydb/core/tx/columnshard/overload_manager
@@ -117,12 +113,7 @@ RECURSE(
 RECURSE_FOR_TESTS(
     hooks/abstract
     maintenance/cut_history
-<<<<<<< HEAD
-=======
     maintenance/move_data
-    mediator_time
-    ut_local_db_backup
->>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
     ut_rw
     ut_schema
     backup

@@ -84,7 +84,14 @@ namespace NKikimr {
         STFUNC(StateFunc) {
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvMediatorTimecast::TEvRegisterTablet, Handle);
+                hFunc(TEvMediatorTimecast::TEvUpdate, Handle);
                 hFunc(TEvMediatorTimecast::TEvSubscribeReadStep, Handle);
+            }
+        }
+
+        void Handle(TEvMediatorTimecast::TEvUpdate::TPtr& ev) {
+            for (const auto& [_, entry] : Entries) {
+                entry->Set(ev->Get()->Record.GetTimeBarrier());
             }
         }
 

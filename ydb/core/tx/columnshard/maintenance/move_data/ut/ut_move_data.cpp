@@ -41,7 +41,7 @@ struct TActualizerSchema {
     NOlap::TVersionedIndex Index;
 
     explicit TActualizerSchema(NOlap::TIndexInfo&& indexInfo) {
-        Index.AddIndex(NOlap::TSnapshot(1, 1), Cache->GetOrInsertIndexInfo(std::move(indexInfo)));
+        Index.AddIndex(NOlap::TSnapshot(1, 1), Cache->UpsertIndexInfo(std::move(indexInfo)));
     }
 
     const NOlap::TIndexInfo& GetIndexInfo() const {
@@ -110,7 +110,7 @@ Y_UNIT_TEST_SUITE(TMoveDataTest) {
         queue.Add(NOlap::NTest::MakeTestUncommittedPortion(TestPathId(), 2, 11), true);
         UNIT_ASSERT(queue.NextBatch(1).empty());
 
-        portion->Commit(NOlap::TSnapshot(1, 1));
+        portion->SetCommitSnapshot(NOlap::TSnapshot(1, 1));
         queue.OnPortionAdded(portion->GetPortionId());
         UNIT_ASSERT(queue.HasRewriteCandidates());
         const auto batch = queue.NextBatch(1);

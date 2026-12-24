@@ -15,8 +15,8 @@ TTieringProcessContext::EAddPortionResult AddPortionToMove(
     TTieringProcessContext& context, const TPortionInfo::TConstPtr& portion, const TVersionedIndex& index) {
     const auto schema = portion->GetSchema(index);
     auto tier = portion->GetTierNameDef(IStoragesManager::DefaultStorageId);
-    TPortionEvictionFeatures features(portion->GetSchemaVersionVerified(), schema, schema, tier);
-    features.SetTargetTierName(std::move(tier));
+    TPortionEvictionFeatures features(schema, schema, tier);
+    features.SetTargetTierName(tier);
     features.SetForcedMove();
     return context.AddPortion(portion, std::move(features), TDuration::Zero());
 }

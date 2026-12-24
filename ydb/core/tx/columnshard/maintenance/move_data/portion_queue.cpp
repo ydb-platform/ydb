@@ -9,7 +9,7 @@ namespace NKikimr::NColumnShard {
 void TPortionQueue::Add(const NOlap::TPortionInfo::TConstPtr& portion, bool inserted) {
     const auto id = portion->GetPortionId();
     auto [it, added] = Entries.emplace(id, TEntry{ EState::WaitingForCleanup, {}, RewriteQueue.end() });
-    YDB_LOG_VERIFY(added);
+    AFL_VERIFY(added);
     if (!inserted && portion->HasRemoveSnapshot()) {
         return;
     }
@@ -69,7 +69,7 @@ void TPortionQueue::WaitForCleanup(TEntry& entry) {
 
 void TPortionQueue::OnRewriteStarted(ui64 id) {
     auto& entry = Entries.at(id);
-    YDB_LOG_VERIFY(entry.State == EState::ReadyToRewrite);
+    AFL_VERIFY(entry.State == EState::ReadyToRewrite);
     RewriteQueue.erase(entry.Position);
     entry.Position = RewriteQueue.end();
     entry.State = EState::WaitingForRewrite;

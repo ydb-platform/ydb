@@ -25,7 +25,7 @@ void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& 
         return;
     }
 
-    YDB_LOG_ENSURE(State->Phase == EPhase::ProcessingPortions);
+    AFL_VERIFY(State->Phase == EPhase::ProcessingPortions);
     if (FinishIfYellowStop(ctx)) {
         return;
     }
@@ -55,7 +55,7 @@ void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& 
 }
 
 void TMoveDataCoordinator::TryTransitFromProcessingPortions(const TActorContext& ctx) {
-    YDB_LOG_ENSURE(State->Phase == EPhase::ProcessingPortions);
+    AFL_VERIFY(State->Phase == EPhase::ProcessingPortions);
     Self->Counters.GetCSCounters().SetMoveDataPortionsWaitingForCommit(State->Portions.GetWaitingForCommitCount());
     if (State->ScanActor || !State->InFlightRewrites.empty() || !State->Portions.Empty()) {
         ReportProgress();
@@ -98,7 +98,7 @@ void TMoveDataCoordinator::CollectPendingBlobDeletes() {
 }
 
 void TMoveDataCoordinator::OnGCTaskFinished(const TActorContext& ctx) {
-    YDB_LOG_ENSURE(State && State->Phase == EPhase::WaitingForGC);
+    AFL_VERIFY(State && State->Phase == EPhase::WaitingForGC);
     auto storage = Self->GetStoragesManager()->GetDefaultOperator();
     EraseNodesIf(State->PendingBlobDeletes, [&](const auto& blob) {
         return !storage->HasPendingDelete(blob);
@@ -117,7 +117,7 @@ void TMoveDataCoordinator::AcceptRequest(const TActorId& sender, THashSet<ui32> 
 }
 
 void TMoveDataCoordinator::TryStartNextRequest(const TActorContext& ctx) {
-    YDB_LOG_ENSURE(!State);
+    AFL_VERIFY(!State);
     if (!AllPortionsLoaded || !MediatorTimeReady || Requests.empty()) {
         return;
     }
@@ -125,7 +125,7 @@ void TMoveDataCoordinator::TryStartNextRequest(const TActorContext& ctx) {
     State->Request = std::move(Requests.front());
     Requests.pop_front();
     Self->Counters.GetCSCounters().OnMoveDataStarted();
-    Self->Executor()->StartMoveDataVacuumFromOwner(State->Request.Groups);
+    Self->Executor()->StartMoveDataVacuumFromOwner();
     if (State->Request.Groups.empty() || !Self->HasIndex()) {
         TransitToWaitingForGC(ctx);
         return;
@@ -268,8 +268,8 @@ void TMoveDataCoordinator::TransitToWaitingForLocalDbVacuum(const TActorContext&
 }
 
 void TMoveDataCoordinator::OnCheckLocalDbVacuumCompletion(const TActorContext& ctx) {
-    YDB_LOG_ENSURE(State && State->LocalDbVacuumCompleted);
-    YDB_LOG_ENSURE(State->Phase == EPhase::WaitingForLocalDbVacuum);
+    AFL_VERIFY(State && State->LocalDbVacuumCompleted);
+    AFL_VERIFY(State->Phase == EPhase::WaitingForLocalDbVacuum);
     Self->Counters.GetCSCounters().OnMoveDataCompletionChecked();
     YDB_LOG_INFO("MoveData gate passed", {"tabletId", Self->TabletID()});
 
@@ -281,7 +281,7 @@ void TMoveDataCoordinator::ReportProgress() {
     counters.OnMoveDataCompletionChecked();
     switch (State->Phase) {
         case EPhase::Started:
-            YDB_LOG_ENSURE(false);
+            AFL_VERIFY(false);
             break;
         case EPhase::WaitingForGC:
             YDB_LOG_DEBUG("MoveData gate waits for GC", {"tabletId", Self->TabletID()});
@@ -327,7 +327,7 @@ void TMoveDataCoordinator::TryStartPortionRewrites() {
         return;
     }
     for (const auto& task : rewrites) {
-        YDB_LOG_ENSURE(State->InFlightRewrites.insert(task->GetTaskIdentifier()).second);
+        AFL_VERIFY(State->InFlightRewrites.insert(task->GetTaskIdentifier()).second);
         for (const auto& portion : task->GetPortionsToAccess()) {
             State->Portions.OnRewriteStarted(portion->GetPortionId());
         }

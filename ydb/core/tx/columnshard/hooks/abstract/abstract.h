@@ -73,13 +73,8 @@ public:
         TTL,
         Cleanup,
         GC,
-<<<<<<< HEAD
-        CleanupSchemas
-=======
         CleanupSchemas,
-        PortionLoading,
         MoveData
->>>>>>> 2c6bdd9dd6b ([KIKIMR-26789] (+) MoveData in CS (#54566))
     };
     YDB_ACCESSOR(bool, InterruptionOnLockedTransactions, false);
 

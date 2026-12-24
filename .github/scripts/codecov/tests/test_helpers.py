@@ -791,6 +791,8 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertNotIn("context.payload.pull_request.labels", workflow)
         self.assertIn("if (pr.head.sha !== eventPr.head.sha)", workflow)
         self.assertIn("steps.authorization.outputs.allowed == 'true'", workflow)
+        self.assertEqual(workflow.count("steps.pr.outputs.sha != ''"), 4)
+        self.assertIn("steps.decide.outputs.should_run || 'false'", workflow)
 
     def test_pr_changed_files_are_pinned_to_the_authorized_sha(self) -> None:
         workflow = (
@@ -1047,7 +1049,7 @@ new AsyncFunction('github', 'context', 'core', input.script)(
         self.assertIn("if: ${{ inputs.pr_number != '' }}", action)
         self.assertIn("pr.state !== 'open'", action)
         self.assertIn("pr.head.sha !== expectedSha", action)
-        self.assertIn("steps.pr_head.outcome == 'success'", action)
+        self.assertIn("steps.pr_head.outputs.current == 'true'", action)
         self.assertLess(
             action.index("Verify current PR head before publication"),
             action.index("Upload to Codecov"),
@@ -1074,7 +1076,7 @@ new AsyncFunction('github', 'context', 'core', input.script)(
         self.assertNotIn('-t "${CODECOV_TOKEN}"', action)
         self.assertNotIn("set -x", action)
 
-    def test_upload_receipt_is_saved_after_success_and_survives_partial_reruns(self) -> None:
+    def test_pr_lcov_is_pinned_before_publication_and_survives_upload_failure(self) -> None:
         path = GITHUB_DIR / "actions" / "run_clang_codecov" / "action.yaml"
         proc = subprocess.run(
             ["ruby", "-rjson", "-ryaml", "-e",
@@ -1083,10 +1085,19 @@ new AsyncFunction('github', 'context', 'core', input.script)(
         )
         steps = json.loads(proc.stdout)["runs"]["steps"]
         upload = next(step for step in steps if step.get("name") == "Upload to Codecov")
-        receipt = next(step for step in steps if step.get("name") == "Save Codecov upload receipt")
-        self.assertGreater(steps.index(receipt), steps.index(upload))
-        self.assertLess(upload["run"].index("upload_coverage.py"),
-                        upload["run"].index("path.write_text"))
+        pin = next(step for step in steps if step.get("name") == "Pin PR coverage report")
+        receipt = next(step for step in steps if step.get("name") == "Save PR coverage report and receipt")
+        install = next(step for step in steps if step.get("name") == "Install Codecov CLI")
+        verify = next(step for step in steps if step.get("id") == "pr_head")
+        html = next(step for step in steps if step.get("name") == "Publish HTML report to Object Storage")
+        self.assertLess(steps.index(pin), steps.index(receipt))
+        self.assertLess(steps.index(receipt), steps.index(verify))
+        self.assertLess(steps.index(verify), steps.index(html))
+        self.assertLess(steps.index(html), steps.index(install))
+        for step in (html, install, upload):
+            self.assertIn("inputs.pr_number == '' || steps.pr_head.outputs.current == 'true'", step["if"])
+        self.assertLess(steps.index(install), steps.index(upload))
+        self.assertEqual(pin["if"], "inputs.pr_number != ''")
         self.assertEqual(receipt["if"], "inputs.pr_number != ''")
         self.assertEqual(receipt["with"]["name"], "codecov-upload-${{ inputs.suite }}-${{ github.run_id }}")
         self.assertEqual(receipt["with"]["path"].splitlines(), [
@@ -1132,19 +1143,31 @@ new AsyncFunction('github', 'context', 'core', input.script)(
                         "python3 .github/scripts/codecov/upload_coverage.py",
                         f"python3 .github/scripts/codecov/upload_coverage.py --cli {fake_cli}",
                     )
+                    subprocess.run(["bash", "-c", pin["run"]], env=env, cwd=GITHUB_DIR.parent,
+                                   text=True, capture_output=True, check=True)
+                    receipt_path = Path(tmp) / f"codecov-upload-{suite}.json"
+                    report_path = Path(tmp) / f"codecov-upload-{suite}.lcov"
+                    measurement = load_upload_receipt(receipt_path, "a" * 40, suite, 456)
                     result = subprocess.run(["bash", "-c", script], env=env, cwd=GITHUB_DIR.parent,
                                             text=True, capture_output=True)
                     self.assertEqual(result.returncode, upload_result, result.stderr)
-                    receipt_path = Path(tmp) / f"codecov-upload-{suite}.json"
-                    if upload_result:
-                        self.assertFalse(receipt_path.exists())
-                    else:
-                        pin = load_upload_receipt(receipt_path, "a" * 40, suite, 456)
-                        uploaded = arguments.read_text().splitlines()
-                        self.assertEqual(uploaded[uploaded.index("--name") + 1], pin.name)
-                        report_path = Path(tmp) / f"codecov-upload-{suite}.lcov"
-                        self.assertEqual(Path(uploaded[uploaded.index("--file") + 1]).resolve(), report_path.resolve())
-                        self.assertEqual(set(load_lcov(report_path, pin, suite)), {source})
+                    uploaded = arguments.read_text().splitlines()
+                    self.assertEqual(uploaded[uploaded.index("--name") + 1], measurement.name)
+                    self.assertEqual(Path(uploaded[uploaded.index("--file") + 1]).resolve(), report_path.resolve())
+                    self.assertEqual(set(load_lcov(report_path, measurement, suite)), {source})
+
+                    # Only PR uploads have an independent report and can downgrade transient errors.
+                    inspect = upload["run"].replace(
+                        "python3 .github/scripts/codecov/upload_coverage.py", "printf '%s\\n'",
+                    )
+                    for pr in ("123", ""):
+                        invocation = subprocess.run(["bash", "-c", inspect], env={**env, "PR_NUMBER": pr},
+                                                    text=True, capture_output=True, check=True)
+                        args = invocation.stdout.splitlines()
+                        self.assertEqual("--allow-transient-failure" in args[:args.index("--")], bool(pr))
+                        self.assertEqual("--pull-request-number" in args, bool(pr))
+                        expected = report_path if pr else Path(tmp) / "coverage.lcov"
+                        self.assertEqual(args[args.index("--report") + 1], str(expected))
 
     def test_landing_revalidates_pr_head_before_s3_upload(self) -> None:
         workflow = (
@@ -1161,8 +1184,8 @@ new AsyncFunction('github', 'context', 'core', input.script)(
             "PR_NUMBER: ${{ needs.detect.outputs.pr_number }}",
             landing,
         )
-        self.assertIn("pr.state !== 'open' || pr.head.sha !== expectedSha", landing)
-        self.assertIn("steps.landing_pr_head.outcome == 'success'", landing)
+        self.assertIn("pr.state !== 'open' || pr.base.ref !== 'main' || pr.head.sha !== expectedSha", landing)
+        self.assertIn("steps.landing_pr_head.outputs.current == 'true'", landing)
         self.assertLess(
             landing.index("Verify current PR head before landing publication"),
             landing.index("- name: Upload landing page"),

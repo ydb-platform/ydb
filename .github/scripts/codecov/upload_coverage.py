@@ -20,11 +20,13 @@ import sys
 import tempfile
 import threading
 import time
+from typing import NamedTuple
 
 from codecov_suites import COVERAGE_EXCLUDE_REGEXP, SUITES
 
 
 UPLOAD_TIMEOUT_SECONDS = 15 * 60
+MAX_UPLOAD_ATTEMPTS = 3
 
 
 class UploadError(Exception):
@@ -110,9 +112,29 @@ def safe_output(text: str) -> str:
     return text.replace(token, "[REDACTED]") if token else text
 
 
-def annotation(message: str) -> None:
+def annotation(message: str, *, warning: bool = False) -> None:
     text = safe_output(message).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-    print(f"::error title=Codecov publication::{text}", flush=True)
+    level = "warning" if warning else "error"
+    print(f"::{level} title=Codecov publication::{text}", flush=True)
+
+
+class UploadResult(NamedTuple):
+    code: int
+    attempts: int
+    payload_bytes: int | None
+    reason: str
+    transient: bool = False
+
+
+def transient_failure(last_line: str, payload_bytes: int | None) -> str | None:
+    # Match the terminal error only. A CLI retry message or a filename containing
+    # "ExpiredToken" must not mask a subsequent authentication or config error.
+    if payload_bytes and "<Error><Code>ExpiredToken</Code>" in last_line:
+        return "ExpiredToken: Codecov storage rejected an expired upload URL"
+    if re.match(r"^(?:requests\.exceptions\.(?:ReadTimeout|ConnectTimeout)|"
+                r"urllib3\.exceptions\.(?:ReadTimeoutError|ConnectTimeoutError)|ConnectionResetError):", last_line):
+        return "Codecov connection timed out or was reset"
+    return None
 
 
 def upload(args: argparse.Namespace) -> int:
@@ -152,7 +174,30 @@ def upload(args: argparse.Namespace) -> int:
             "--network-root-folder", str(directory),
         ]
         started = time.monotonic()
-        expired = False
+        result = publish(command, directory, started + UPLOAD_TIMEOUT_SECONDS)
+        elapsed = time.monotonic() - started
+        warning = args.allow_transient_failure and result.transient
+        if result.code:
+            annotation(f"{args.suite}: coverage report is ready, but publication failed "
+                       f"after {result.attempts} attempt(s): {result.reason}. Tests were not rerun."
+                       + (" Patch coverage will use local LCOV." if warning else ""), warning=warning)
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as stream:
+                stream.write(f"### Codecov publication: {args.suite}\n\n"
+                             f"- Sources: {len(files)} measured files; no repository-wide scan.\n"
+                             f"- LCOV: {report.stat().st_size} bytes, unchanged; file fixes enabled.\n"
+                             f"- Upload payload: {result.payload_bytes or 'not reported'} bytes.\n"
+                             f"- Attempts: {result.attempts}. Duration: {elapsed:.1f}s.\n"
+                             f"- Result: {'failed — ' + result.reason if result.code else 'success'}.\n\n")
+        return 0 if warning else result.code
+
+
+def publish(command: list[str], directory: Path, deadline: float) -> UploadResult:
+    # Start a new CLI process to request a fresh signed URL for the same report.
+    # Share one timeout across attempts, including the backoff.
+    for attempt in range(1, MAX_UPLOAD_ATTEMPTS + 1):
+        last_line = ""
         payload_bytes = None
         timed_out = threading.Event()
         with subprocess.Popen(
@@ -173,12 +218,13 @@ def upload(args: argparse.Namespace) -> int:
                 stop_upload_processes()
 
             # A timeout on wait() alone cannot interrupt a blocked stdout read.
-            watchdog = threading.Timer(UPLOAD_TIMEOUT_SECONDS, expire)
+            watchdog = threading.Timer(max(0, deadline - time.monotonic()), expire)
             watchdog.daemon = True
             watchdog.start()
             try:
                 for line in process.stdout:
-                    expired = expired or "ExpiredToken" in line
+                    if line.strip():
+                        last_line = line.strip()
                     size = re.search(r"Sending upload \((\d+) bytes\)", line)
                     if size:
                         payload_bytes = int(size[1])
@@ -194,24 +240,20 @@ def upload(args: argparse.Namespace) -> int:
             finally:
                 watchdog.cancel()
                 watchdog.join()
-        elapsed = time.monotonic() - started
         if timed_out.is_set():
-            code = 124
             reason = f"Codecov CLI timed out after {UPLOAD_TIMEOUT_SECONDS:g}s; upload processes stopped"
-        else:
-            reason = "ExpiredToken: Codecov storage rejected an expired upload URL" if expired else f"CLI exit code {code}"
-        if code:
-            annotation(f"Coverage report is ready, but publication failed: {reason}. Tests were not rerun.")
-        summary = os.environ.get("GITHUB_STEP_SUMMARY")
-        if summary:
-            with open(summary, "a", encoding="utf-8") as stream:
-                stream.write(f"### Codecov publication: {args.suite}\n\n"
-                             f"- Sources: {len(files)} measured files; no repository-wide scan.\n"
-                             f"- LCOV: {report.stat().st_size} bytes, unchanged; file fixes enabled.\n"
-                             f"- Upload payload: {payload_bytes if payload_bytes is not None else 'not reported'} bytes.\n"
-                             f"- Duration: {elapsed:.1f}s.\n"
-                             f"- Result: {'failed — ' + reason if code else 'success'}.\n\n")
-        return code if code >= 0 else 128 - code
+            return UploadResult(124, attempt, payload_bytes, reason)
+        if not code:
+            return UploadResult(0, attempt, payload_bytes, "")
+        transient = transient_failure(last_line, payload_bytes) if code > 0 else None
+        if not transient:
+            return UploadResult(code if code > 0 else 128 - code, attempt, payload_bytes, f"CLI exit code {code}")
+        delay = 2 ** attempt
+        if attempt == MAX_UPLOAD_ATTEMPTS or time.monotonic() + delay >= deadline:
+            return UploadResult(code, attempt, payload_bytes, transient, transient=True)
+        print(f"Codecov attempt {attempt}/{MAX_UPLOAD_ATTEMPTS}: {transient}. "
+              f"Retrying publication only in {delay}s.", flush=True)
+        time.sleep(delay)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -222,6 +264,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path)
     parser.add_argument("--temp-dir", type=Path)
     parser.add_argument("--cli", default="codecovcli")
+    parser.add_argument("--allow-transient-failure", action="store_true",
+                        help="Warn on exhausted network retries when a PR has an independent LCOV verdict")
     parser.add_argument("upload_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     try:

@@ -10,6 +10,27 @@ const {
 const sha = /^[a-f0-9]{40}$/;
 const codecovRepo = 'https://api.codecov.io/api/v2/github/ydb-platform/repos/ydb';
 
+// Only report fixed workflow step names, never arbitrary text from a PR or log.
+const coverageSteps = new Set([
+  'Set up job', 'Checkout measured code', 'Checkout trusted coverage helpers from workflow source',
+  'Overlay trusted coverage helpers', 'Setup YDB access', 'Run suite', 'Remove YDB credentials',
+]);
+
+function measurementProblem(entry, attempt) {
+  const job = entry?.job;
+  // Copied jobs can have the current attempt number but an older failure.
+  if (entry?.executed === true && (job.run_attempt == null || job.run_attempt === attempt)) {
+    if (job.conclusion === 'failure') {
+      const step = Array.isArray(job.steps) && job.steps.find(s => s?.conclusion === 'failure');
+      return coverageSteps.has(step?.name)
+        ? `${job.name} failed at ${step.name}` : `${job.name} failed; see job log`;
+    }
+    if (job.conclusion === 'timed_out') return `${job.name} timed out`;
+    if (job.conclusion === 'success') return 'Missing or invalid patch result; see Publish coverage statuses';
+  }
+  return 'Patch result unavailable; see coverage job log';
+}
+
 async function readResult(resultDir, suite, run) {
   const { conclusion, description, upload_name: upload, report_totals: totals } = JSON.parse(
     await fs.readFile(path.join(resultDir, suite + '.json'), 'utf8'));
@@ -27,7 +48,7 @@ async function readResult(resultDir, suite, run) {
     Number.isSafeInteger(totals.hits) && totals.hits >= 0 && totals.hits <= totals.lines
     ? Math.round((totals.hits / totals.lines) * 10000) : null;
   // Commit statuses have no neutral state. Test-only PRs still have an
-  // uploaded report and can improve overall coverage without a patch score.
+  // local report and can improve overall coverage without a patch score.
   return {
     state: conclusion === 'neutral' ? 'success' : conclusion,
     description: conclusion === 'neutral' ? 'patch n/a (no measured lines)' : description,
@@ -122,16 +143,16 @@ module.exports = async function publishPatchChecks({
   }));
 
   let jobs = new Map();
-  if (attempt > 1 && results.some(({ result }) => result?.receiptAttempt !== attempt)) {
+  if (results.some(({ result }) => result?.receiptAttempt !== attempt)) {
     try {
       jobs = await coverageJobsForAttempt(github, { owner, repo }, version);
     } catch (error) {
-      core.warning(`Could not check which coverage jobs were rerun: ${error.message}`);
+      core.warning(`Could not get coverage job details: ${error.message}`);
     }
   }
   const pending = results.map(({ suite, result, error }) => {
     const job = jobs.get(suite);
-    const reused = job?.executed === false;
+    const reused = attempt > 1 && job?.executed === false;
     if (result?.receiptAttempt === attempt || (reused && job.job.conclusion === 'success' &&
         result?.receiptAttempt > 0 && result.receiptAttempt < attempt)) {
       return { suite, result, reused };
@@ -180,7 +201,7 @@ module.exports = async function publishPatchChecks({
       measurementErrors.push(suite);
       core.warning(`Could not read the patch coverage result for ${suite}: ${error.message}`);
       state = 'error';
-      description = `Patch coverage could not be measured (attempt ${attempt})`;
+      description = `${measurementProblem(jobs.get(suite), attempt)} (attempt ${attempt})`;
     } else {
       ({ state, description } = result);
       // The measured LCOV still provides an exact local total when Codecov has

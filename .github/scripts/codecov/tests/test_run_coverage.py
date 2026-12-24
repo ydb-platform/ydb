@@ -757,6 +757,8 @@ if scenario.startswith("assertion") or scenario in ("crash", "timeout", "not_lau
     if scenario == "container_failure":
         report["results"][0]["suite_status"] = "FAILED"
     if scenario == "build_failure":
+        print("/src/topic/reader.h:111:59: error: no member named 'CODEC_KAFKA_BATCH' " + os.environ["COVERAGE_TEST_TOKEN"])
+        print("ld.lld: error: undefined symbol: Foo")
         report["results"].append({"type": "build", "status": "FAILED"})
     report_path.write_text(json.dumps(report))
     if scenario != "assertion_missing_artifacts":
@@ -872,6 +874,7 @@ class CoverageSubprocessTest(unittest.TestCase):
     def test_retry_uses_fresh_roots_and_preserves_first_failure_diagnostics(self) -> None:
         result, calls, outputs = self.run_scenario("retry_success")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("::error", result.stdout)
         self.assertEqual(len(calls), 2)
         self.assertNotIn("--retest", calls[0]["args"])
         self.assertIn("--retest", calls[1]["args"])
@@ -896,6 +899,8 @@ class CoverageSubprocessTest(unittest.TestCase):
     def test_second_failure_stays_failed_and_never_runs_a_third_attempt(self) -> None:
         result, calls, outputs = self.run_scenario("repeated_error")
         self.assertEqual(result.returncode, 255, result.stderr)
+        self.assertEqual(result.stdout.count("::error"), 1)
+        self.assertIn("LLVM rejected a corrupt coverage profile", result.stdout)
         self.assertEqual(len(calls), 2)
         self.assertNotIn("out_dir", outputs)
         second = Path(outputs["diagnostics_dir"]) / "attempt-2/manifest.json"
@@ -940,6 +945,7 @@ class CoverageSubprocessTest(unittest.TestCase):
     def test_cancelled_attempt_never_retries_even_when_child_returns_255(self) -> None:
         result, calls, outputs = self.run_scenario("cancelled")
         self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("::error", result.stdout)
         self.assertEqual(len(calls), 1)
         self.assertNotIn("out_dir", outputs)
         manifest = Path(outputs["diagnostics_dir"]) / "attempt-1/manifest.json"
@@ -965,6 +971,7 @@ class CoverageSubprocessTest(unittest.TestCase):
     def test_persistent_assertions_keep_only_final_full_attempt_coverage(self) -> None:
         result, calls, outputs = self.run_scenario("assertion_persistent")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertNotIn("::error", result.stdout)
         self.assertEqual(len(calls), 3)
         self.assertEqual(outputs["out_dir"], calls[-1]["output"])
         self.assertEqual(outputs["test_failures"], "1")
@@ -1000,6 +1007,20 @@ class CoverageSubprocessTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 10, result.stderr + result.stdout)
                 self.assertEqual(len(calls), 3)
                 self.assertNotIn("out_dir", outputs)
+
+    def test_terminal_failure_reports_only_the_first_build_location(self) -> None:
+        result, _, _ = self.run_scenario("build_failure")
+        self.assertEqual(result.returncode, 10)
+        errors = [line for line in result.stdout.splitlines() if line.startswith("::error")]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Compiler error at reader.h:111:59", errors[0])
+        self.assertNotIn("CODEC_KAFKA_BATCH", errors[0])
+        self.assertNotIn("secret-sentinel-value", result.stdout)
+
+    def test_build_error_excludes_arbitrary_log_text(self) -> None:
+        self.assertEqual(coverage.build_error("ld.lld: error: undefined symbol: Foo"), "Linker error: undefined symbol")
+        self.assertEqual(coverage.build_error("OSError: [Errno 28] No space left on device: /tmp"), "No space left on device")
+        self.assertIsNone(coverage.build_error("error: secret-sentinel-value"))
 
     def test_test_exit_code_cannot_hide_build_or_unknown_command_failure(self) -> None:
         for scenario in ("build_failure", "assertion_unknown_command"):

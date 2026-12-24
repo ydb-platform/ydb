@@ -170,13 +170,6 @@ runs:
           --ya-output "$OUT" \
           --output "$OUT/coverage.lcov"
 
-    - name: Install Codecov CLI
-      shell: bash
-      run: |
-        set -euo pipefail
-        # Prefer PyPI: self-hosted runners often cannot download cli.codecov.io.
-        pip3 install --user 'codecov-cli==11.3.1'
-
     - name: Generate filtered HTML report
       id: html
       if: >-
@@ -219,6 +212,60 @@ runs:
           pip3 install --user 'awscli==1.46.0'
         fi
 
+    - name: Pin PR coverage report
+      if: inputs.pr_number != ''
+      shell: bash
+      env:
+        SUITE: ${{ inputs.suite }}
+        FLAG: ${{ steps.suite.outputs.flag }}
+        OUT: ${{ steps.ya.outputs.out_dir }}
+        COMMIT_SHA: ${{ inputs.commit_sha }}
+      run: |
+        # Save the exact report before contacting Codecov. The receipt binds
+        # the measurement to this run and attempt, not to an upload outcome.
+        python3 -I - <<'PY'
+        import hashlib
+        import json
+        import os
+        import shutil
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, ".github/scripts/codecov")
+        from upload_coverage import source_files
+
+        suite = os.environ["SUITE"]
+        run_id = os.environ["GITHUB_RUN_ID"]
+        run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+        report = Path(os.environ["RUNNER_TEMP"]) / f"codecov-upload-{suite}.lcov"
+        shutil.copyfile(Path(os.environ["OUT"]) / "coverage.lcov", report)
+        source_files(report, Path.cwd(), suite)
+        receipt = {
+            "version": 2,
+            "head_sha": os.environ["COMMIT_SHA"],
+            "flag": os.environ["FLAG"],
+            "run_id": run_id,
+            "run_attempt": run_attempt,
+            "upload_name": f"{suite}-{run_id}-{run_attempt}",
+            "source_root": str(Path.cwd()),
+            "report_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+        }
+        path = Path(os.environ["RUNNER_TEMP"]) / f"codecov-upload-{suite}.json"
+        path.write_text(json.dumps(receipt) + "\n", encoding="utf-8")
+        PY
+
+    - name: Save PR coverage report and receipt
+      if: inputs.pr_number != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: codecov-upload-${{ inputs.suite }}-${{ github.run_id }}
+        path: |
+          ${{ runner.temp }}/codecov-upload-${{ inputs.suite }}.json
+          ${{ runner.temp }}/codecov-upload-${{ inputs.suite }}.lcov
+        retention-days: 7
+        if-no-files-found: error
+        overwrite: true
+
     - name: Verify current PR head before publication
       id: pr_head
       if: ${{ inputs.pr_number != '' }}
@@ -244,110 +291,21 @@ runs:
             repo: context.repo.repo,
             pull_number: pullNumber,
           });
-          if (pr.state !== 'open' || pr.head.sha !== expectedSha) {
-            core.setFailed(
-              `Refusing to publish stale coverage: expected open PR head ${expectedSha}, ` +
-              `current state=${pr.state}, head=${pr.head.sha}.`
-            );
+          if (pr.state !== 'open' || pr.base.ref !== 'main' || pr.head.sha !== expectedSha) {
+            core.info('Skipping publication: the PR closed, changed target or moved to another commit.');
+            return;
           }
-
-    - name: Upload to Codecov
-      shell: bash
-      env:
-        CODECOV_TOKEN: ${{ inputs.codecov_token }}
-        OUT: ${{ steps.ya.outputs.out_dir }}
-        FLAG: ${{ steps.suite.outputs.flag }}
-        SUITE: ${{ inputs.suite }}
-        COMMIT_SHA: ${{ inputs.commit_sha }}
-        BRANCH: ${{ inputs.branch }}
-        PR_NUMBER: ${{ inputs.pr_number }}
-        REPOSITORY_SLUG: ${{ github.repository }}
-      run: |
-        set -euo pipefail
-        if [ -z "${CODECOV_TOKEN}" ]; then
-          echo "CODECOV_TOKEN is empty" >&2
-          exit 1
-        fi
-        if [[ ! "${COMMIT_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
-          echo "Codecov commit SHA must contain exactly 40 hexadecimal characters" >&2
-          exit 1
-        fi
-        if [ -z "${BRANCH}" ]; then
-          echo "Codecov branch is empty" >&2
-          exit 1
-        fi
-        export PATH="${HOME}/.local/bin:${PATH}"
-        # Upload the preserved copy itself, so the patch job cannot read a
-        # different report or merged data from earlier runs at the same SHA.
-        report_copy="${RUNNER_TEMP}/codecov-upload-${SUITE}.lcov"
-        cp "${OUT}/coverage.lcov" "$report_copy"
-        upload_args=(
-          --fail-on-error
-          --git-service github
-          --slug "${REPOSITORY_SLUG}"
-          --sha "${COMMIT_SHA}"
-          --branch "${BRANCH}"
-          --flag "${FLAG}"
-          --name "${SUITE}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-        )
-        # Needed so Codecov attaches the upload to the PR (statuses / comment), not only the commit.
-        if [ -n "${PR_NUMBER}" ]; then
-          upload_args+=(--pull-request-number "${PR_NUMBER}")
-        fi
-        python3 .github/scripts/codecov/upload_coverage.py \
-          --source-root "$PWD" \
-          --suite "${SUITE}" \
-          --report "$report_copy" \
-          --config "$PWD/.github/codecov.yml" \
-          --temp-dir "$RUNNER_TEMP" \
-          -- "${upload_args[@]}"
-        # Pin the exact successful upload for the patch job. A failed-jobs-only
-        # rerun can legitimately reuse a successful component's older receipt.
-        python3 - <<'PY'
-        import hashlib
-        import json
-        import os
-        from pathlib import Path
-
-        suite = os.environ["SUITE"]
-        run_id = os.environ["GITHUB_RUN_ID"]
-        run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
-        report = Path(os.environ["RUNNER_TEMP"]) / f"codecov-upload-{suite}.lcov"
-        receipt = {
-            "version": 2,
-            "head_sha": os.environ["COMMIT_SHA"],
-            "flag": os.environ["FLAG"],
-            "run_id": run_id,
-            "run_attempt": run_attempt,
-            "upload_name": f"{suite}-{run_id}-{run_attempt}",
-            "source_root": str(Path.cwd()),
-            "report_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
-        }
-        path = Path(os.environ["RUNNER_TEMP"]) / f"codecov-upload-{suite}.json"
-        path.write_text(json.dumps(receipt) + "\n", encoding="utf-8")
-        PY
-
-    - name: Save Codecov upload receipt
-      if: inputs.pr_number != ''
-      uses: actions/upload-artifact@v4
-      with:
-        name: codecov-upload-${{ inputs.suite }}-${{ github.run_id }}
-        path: |
-          ${{ runner.temp }}/codecov-upload-${{ inputs.suite }}.json
-          ${{ runner.temp }}/codecov-upload-${{ inputs.suite }}.lcov
-        retention-days: 7
-        if-no-files-found: error
-        overwrite: true
+          core.setOutput('current', 'true');
 
     - name: Publish HTML report to Object Storage
-      # Still publish HTML if Codecov upload fails.
+      # Publish the shared PR path before waiting for any Codecov retries.
       if: >-
         ${{
-          always() &&
+          !cancelled() &&
           steps.ya.outcome == 'success' &&
           steps.export.outcome == 'success' &&
           steps.html.outcome == 'success' &&
-          (inputs.pr_number == '' || steps.pr_head.outcome == 'success') &&
+          (inputs.pr_number == '' || steps.pr_head.outputs.current == 'true') &&
           inputs.aws_access_key_id != '' &&
           inputs.aws_secret_access_key != ''
         }}
@@ -400,3 +358,62 @@ runs:
           --delete
 
         echo "Uploaded coverage HTML for ${SUITE} to object storage (prefix ${prefix}/${SUITE}/)" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Install Codecov CLI
+      if: inputs.pr_number == '' || steps.pr_head.outputs.current == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Prefer PyPI: self-hosted runners often cannot download cli.codecov.io.
+        pip3 install --user 'codecov-cli==11.3.1'
+
+    - name: Upload to Codecov
+      if: inputs.pr_number == '' || steps.pr_head.outputs.current == 'true'
+      shell: bash
+      env:
+        CODECOV_TOKEN: ${{ inputs.codecov_token }}
+        OUT: ${{ steps.ya.outputs.out_dir }}
+        FLAG: ${{ steps.suite.outputs.flag }}
+        SUITE: ${{ inputs.suite }}
+        COMMIT_SHA: ${{ inputs.commit_sha }}
+        BRANCH: ${{ inputs.branch }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+        REPOSITORY_SLUG: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        if [ -z "${CODECOV_TOKEN}" ]; then
+          echo "CODECOV_TOKEN is empty" >&2
+          exit 1
+        fi
+        if [[ ! "${COMMIT_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+          echo "Codecov commit SHA must contain exactly 40 hexadecimal characters" >&2
+          exit 1
+        fi
+        if [ -z "${BRANCH}" ]; then
+          echo "Codecov branch is empty" >&2
+          exit 1
+        fi
+        export PATH="${HOME}/.local/bin:${PATH}"
+        report_args=(--report "${OUT}/coverage.lcov")
+        upload_args=(
+          --fail-on-error
+          --git-service github
+          --slug "${REPOSITORY_SLUG}"
+          --sha "${COMMIT_SHA}"
+          --branch "${BRANCH}"
+          --flag "${FLAG}"
+          --name "${SUITE}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        )
+        # Needed so Codecov attaches the upload to the PR (statuses / comment), not only the commit.
+        if [ -n "${PR_NUMBER}" ]; then
+          # Only PRs have an independent, verified local verdict. Keep main strict.
+          report_args=(--report "${RUNNER_TEMP}/codecov-upload-${SUITE}.lcov" --allow-transient-failure)
+          upload_args+=(--pull-request-number "${PR_NUMBER}")
+        fi
+        python3 .github/scripts/codecov/upload_coverage.py \
+          --source-root "$PWD" \
+          --suite "${SUITE}" \
+          "${report_args[@]}" \
+          --config "$PWD/.github/codecov.yml" \
+          --temp-dir "$RUNNER_TEMP" \
+          -- "${upload_args[@]}"

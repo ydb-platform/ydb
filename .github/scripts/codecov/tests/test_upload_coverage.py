@@ -19,6 +19,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import upload_coverage
 
 
+EXPIRED = "error - Codecov -- <Error><Code>ExpiredToken</Code><Details>Request signature expired</Details></Error>"
+
+
 class UploadCoverageTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="codecov-upload-tests-")
@@ -58,7 +61,11 @@ class UploadCoverageTest(unittest.TestCase):
             "data = {'cwd': str(root), 'args': sys.argv[1:], 'files': files, "
             "'git_env': {k: v for k, v in os.environ.items() if k.startswith('GIT_')}, "
             "'token_available': bool(os.environ.get('CODECOV_TOKEN'))}\n"
-            "pathlib.Path(os.environ['VALIDATION_CAPTURE_PATH']).write_text(json.dumps(data))\n"
+            "capture = pathlib.Path(os.environ['VALIDATION_CAPTURE_PATH'])\n"
+            "previous = json.loads(capture.read_text()) if capture.exists() else {}\n"
+            "attempt = previous.pop('attempt', 0) + 1\n"
+            "assert not previous or previous == data, 'retry changed CLI input'\n"
+            "capture.write_text(json.dumps(dict(data, attempt=attempt)))\n"
             "hang = os.environ.get('VALIDATION_HANG')\n"
             "if hang:\n"
             "    if hang == 'partial-line':\n"
@@ -71,9 +78,11 @@ class UploadCoverageTest(unittest.TestCase):
             "        sys.exit(0)\n"
             "    time.sleep(30)\n"
             "print('Sending upload (1234 bytes) to storage')\n"
-            "if os.environ.get('VALIDATION_FAIL'):\n"
-            "    print('ExpiredToken https://storage.example/report?signature=secret-query ' "
+            "errors = json.loads(os.environ['VALIDATION_ERRORS'])\n"
+            "if attempt <= len(errors):\n"
+            "    print('https://storage.example/report?signature=secret-query ' "
             "+ os.environ['CODECOV_TOKEN'])\n"
+            "    print(errors[attempt - 1])\n"
             "    sys.exit(7)\n",
             encoding="utf-8",
         )
@@ -109,7 +118,8 @@ class UploadCoverageTest(unittest.TestCase):
             "--name", "cli-123-2", "--pull-request-number", "456", *extra,
         ]
 
-    def invoke(self, *extra: str, fail: bool = False, hang: str = "") -> tuple[int, str]:
+    def invoke(self, *extra: str, errors=(), hang: str = "", allow_transient=False) -> tuple[int, str]:
+        self.capture.unlink(missing_ok=True)
         env = {
             "VALIDATION_CAPTURE_PATH": str(self.capture),
             "GITHUB_STEP_SUMMARY": str(self.summary),
@@ -118,12 +128,13 @@ class UploadCoverageTest(unittest.TestCase):
             "GIT_WORK_TREE": str(self.root),
             "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.worktree",
             "GIT_CONFIG_VALUE_0": str(self.root),
-            "VALIDATION_FAIL": "1" if fail else "",
+            "VALIDATION_ERRORS": json.dumps(errors),
             "VALIDATION_HANG": hang,
         }
         output = io.StringIO()
-        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(output):
-            code = upload_coverage.main(self.arguments(*extra))
+        flags = ["--allow-transient-failure"] if allow_transient else []
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(output), mock.patch("time.sleep"):
+            code = upload_coverage.main(flags + self.arguments(*extra))
         return code, output.getvalue()
 
     def test_sources_accept_absolute_relative_duplicate_and_crlf_paths(self) -> None:
@@ -220,8 +231,9 @@ class UploadCoverageTest(unittest.TestCase):
         self.assertIn("success", self.summary.read_text(encoding="utf-8"))
 
     def test_failure_cleans_up_redacts_secrets_and_explains_expired_token(self) -> None:
-        code, output = self.invoke(fail=True)
+        code, output = self.invoke(errors=[EXPIRED] * 3)
         self.assertEqual(code, 7, output)
+        self.assertEqual(json.loads(self.capture.read_text())["attempt"], 3)
         self.assertIn("::error title=Codecov publication::", output)
         self.assertIn("ExpiredToken", output)
         self.assertIn("Tests were not rerun", output)
@@ -233,6 +245,44 @@ class UploadCoverageTest(unittest.TestCase):
         self.assertIn("expired upload URL", summary)
         self.assertFalse(Path(json.loads(self.capture.read_text())["cwd"]).exists())
         self.assertEqual(list(self.temp_dir.iterdir()), [])
+
+    def test_retry_uses_the_same_report_and_stops_on_success(self) -> None:
+        before = self.report.read_bytes()
+        code, output = self.invoke(errors=[EXPIRED, "requests.exceptions.ReadTimeout: timed out"])
+        self.assertEqual(code, 0, output)
+        self.assertEqual(json.loads(self.capture.read_text())["attempt"], 3)
+        self.assertEqual(self.report.read_bytes(), before)
+        self.assertNotIn("::error", output)
+        self.assertNotIn("secret-query", output)
+        self.assertIn("Result: success", self.summary.read_text())
+
+    def test_local_verdict_allows_exhausted_transient_failures_only(self) -> None:
+        code, output = self.invoke(errors=[EXPIRED] * 3, allow_transient=True)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(json.loads(self.capture.read_text())["attempt"], 3)
+        self.assertIn("::warning title=Codecov publication::", output)
+        self.assertIn("local LCOV", output)
+        self.assertNotIn("::error", output)
+        self.assertIn("failed", self.summary.read_text())
+        self.assertNotIn("secret-query", self.summary.read_text())
+
+        for errors in (["ExpiredToken.cpp"], ["Request failed. Retrying"], [EXPIRED, "401 Unauthorized"],
+                       [EXPIRED + "\nInvalid config"]):
+            with self.subTest(errors=errors):
+                code, output = self.invoke(errors=errors, allow_transient=True)
+                self.assertEqual(code, 7, output)
+                self.assertEqual(json.loads(self.capture.read_text())["attempt"], len(errors))
+                self.assertIn("::error title=Codecov publication::", output)
+        self.write_report([])
+        code, output = self.invoke(allow_transient=True)
+        self.assertEqual(code, 1, output)
+        self.assertFalse(self.capture.exists())
+
+    def test_retry_backoff_cannot_exceed_the_upload_budget(self) -> None:
+        with mock.patch.object(upload_coverage, "UPLOAD_TIMEOUT_SECONDS", 1):
+            code, output = self.invoke(errors=[EXPIRED])
+        self.assertEqual(code, 7, output)
+        self.assertEqual(json.loads(self.capture.read_text())["attempt"], 1)
 
     def test_refuses_temporary_directory_inside_this_or_another_git_checkout(self) -> None:
         other = self.directory / "other-checkout"

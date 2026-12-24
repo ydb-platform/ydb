@@ -91,6 +91,7 @@ async function fixture(t) {
 
 test('one short non-blocking status per selected component, preserving its own verdict', async t => {
   const { args, writes, write } = await fixture(t);
+  const lookup = t.mock.method(args.github.rest.actions, 'getWorkflowRunAttempt');
   await Promise.all([
     write('cli', 'failure', 'patch 75% (target 80%)'),
     write('cpp_sdk', 'success', 'patch 100% (target 80%)'),
@@ -98,6 +99,7 @@ test('one short non-blocking status per selected component, preserving its own v
   ]);
   args.suites = ['cli', 'cpp_sdk'];
   await publish(args);
+  assert.equal(lookup.mock.callCount(), 0);
   assert.deepEqual(writes, [
     { owner, repo, sha: head, context: statusName('cli'), state: 'failure',
       description: 'patch 75% (target 80%)', target_url: runUrl + '456/attempts/1' },
@@ -305,7 +307,7 @@ test('a rerun that fails to refresh its upload cannot republish the earlier rece
   await assert.rejects(publish(args), /Missing or invalid patch coverage results: cli/);
   assert.equal(calls.length, 1);
   assert.deepEqual(writes.map(({ context, state, description, target_url }) => [context, state, description, target_url]), [
-    [statusName('cli'), 'error', 'Patch coverage could not be measured (attempt 2)', runUrl + '456/attempts/2'],
+    [statusName('cli'), 'error', 'CLI coverage failed; see job log (attempt 2)', runUrl + '456/attempts/2'],
     [statusName('sdk'), 'success', 'patch 100% (target 80%)', runUrl + '456/attempts/2'],
   ]);
 });
@@ -426,15 +428,46 @@ test('the current base branch can advance without invalidating the pinned PR mea
 });
 
 test('a measurement error shows no fabricated percentage and does not hide other results', async t => {
-  const { args, writes, write } = await fixture(t);
+  const { args, writes, jobs, write } = await fixture(t);
+  jobs.push(coverageJob('CLI coverage', 'success', cutoff), {
+    ...coverageJob('SDK coverage', 'failure', cutoff),
+    steps: [
+      { name: 'Set up job', conclusion: 'success' },
+      { name: 'Checkout measured code', conclusion: 'failure' },
+      { name: 'Remove YDB credentials', conclusion: 'failure' },
+    ],
+  });
   await write('cli', 'success', 100);
   await write('cli_workload', 'success', 'patch 100% (target 80%)');
   await assert.rejects(publish(args), /Missing or invalid patch coverage results: cli, cpp_sdk/);
   assert.deepEqual(writes.map(({ state, description }) => [state, description]), [
-    ['error', 'Patch coverage could not be measured (attempt 1)'],
-    ['error', 'Patch coverage could not be measured (attempt 1)'],
+    ['error', 'Missing or invalid patch result; see Publish coverage statuses (attempt 1)'],
+    ['error', 'SDK coverage failed at Checkout measured code (attempt 1)'],
     ['success', 'patch 100% (target 80%)'],
   ]);
+});
+
+test('only attributes failures to known steps in this attempt, never to copied or ambiguous jobs', async t => {
+  const failed = { ...coverageJob('Workload coverage', 'failure', cutoff),
+    steps: [{ name: 'Run suite', conclusion: 'failure' }] };
+  const fallback = 'Patch result unavailable; see coverage job log';
+  for (const [rows, expected] of [
+    [[failed], 'Workload coverage failed at Run suite'],
+    [[{ ...failed, conclusion: 'timed_out' }], 'Workload coverage timed out'],
+    [[{ ...failed, steps: [{ name: 'untrusted step', conclusion: 'failure' }] }], 'Workload coverage failed; see job log'],
+    [[{ ...failed, completed_at: earlier }], fallback],
+    [[{ ...failed, run_attempt: 1 }], fallback],
+    [[failed, failed], fallback],
+    [[], fallback],
+  ]) {
+    const { args, jobs, writes } = await fixture(t);
+    args.suites = ['cli_workload'];
+    args.attempt = 2;
+    jobs.push(...rows);
+    await assert.rejects(publish(args), /Missing or invalid patch coverage results: cli_workload/);
+    assert.equal(writes[0].description, `${expected} (attempt 2)`);
+    assert.equal(writes[0].target_url, runUrl + '456/attempts/2');
+  }
 });
 
 test('rejects unknown suites and surfaces GitHub API errors', async t => {

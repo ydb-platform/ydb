@@ -147,6 +147,41 @@ class WorkflowScopeTest(unittest.TestCase):
             self.assertEqual(patch["head_sha"], head)
             self.assertEqual(patch["files"], {path: [[1, 1]]})
 
+    def test_only_a_current_pr_can_start_coverage_or_publish_reports(self) -> None:
+        action = load_workflow("../actions/run_clang_codecov/action.yaml")
+        jobs = self.product["jobs"]
+        stages = [(jobs["detect"], "pr"), (action["runs"], "pr_head"), (jobs["landing"], "landing_pr_head")]
+        scripts = {key: next(s["with"]["script"] for s in stage["steps"] if s.get("id") == key)
+                   for stage, key in stages}
+        # Run the actual github-script steps. An obsolete run must neither
+        # report a failure nor grant permission to build or publish anything.
+        check = """
+const assert = require('node:assert/strict');
+const AsyncFunction = (async () => {}).constructor;
+const scripts = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const repo = {full_name: 'ydb-platform/ydb'};
+const event = {state: 'open', number: 42, base: {ref: 'main', repo, sha: 'b'.repeat(40)},
+               head: {ref: 'feature', repo, sha: process.env.EXPECTED_SHA}};
+const context = {repo: {owner: 'ydb-platform', repo: 'ydb'}, payload: {pull_request: event}};
+(async () => {
+  for (const [key, script] of Object.entries(scripts)) {
+    const run = new AsyncFunction('github', 'context', 'core', script);
+    for (const pr of [event, {...event, state: 'closed'},
+                      {...event, head: {...event.head, sha: 'c'.repeat(40)}},
+                      {...event, base: {...event.base, ref: 'other'}}]) {
+      const github = {rest: {pulls: {get: async () => ({data: pr})}}};
+      const outputs = {};
+      await run(github, context, {info() {}, setFailed: assert.fail, setOutput(k, v) { outputs[k] = v; }});
+      if (pr !== event) assert.deepEqual(outputs, {});
+      else if (key === 'pr') assert.equal(outputs.sha, event.head.sha);
+      else assert.equal(outputs.current, 'true');
+    }
+  }
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+        subprocess.run(["node", "-e", check], input=json.dumps(scripts), text=True, check=True,
+                       env={**os.environ, "EXPECTED_SHA": "a" * 40, "PR_NUMBER": "42"})
+
     def test_product_events_have_exact_main_only_path_filters(self) -> None:
         events = self.product["on"]
         self.assertEqual(set(events), {"pull_request_target", "push"})

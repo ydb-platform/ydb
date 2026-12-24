@@ -11,7 +11,7 @@ namespace NKikimr::NSQS {
             const auto request = BuildCreateTopicTx("/Root/SQS/user/queue", "v1", false, params);
             const auto& settings = request.partitioning_settings();
             UNIT_ASSERT_VALUES_EQUAL(settings.min_active_partitions(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(settings.max_active_partitions(), 10);
+            UNIT_ASSERT_VALUES_EQUAL(settings.max_active_partitions(), 100);
             UNIT_ASSERT_VALUES_EQUAL(settings.auto_partitioning_settings().strategy(), Ydb::Topic::AutoPartitioningStrategy::AUTO_PARTITIONING_STRATEGY_SCALE_UP_AND_DOWN);
         }
     } // Y_UNIT_TEST_SUITE(BuildCreateTopicTxTest)

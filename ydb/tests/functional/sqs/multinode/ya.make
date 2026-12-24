@@ -6,14 +6,10 @@ TEST_SRCS(
     test_recompiles_requests.py
 )
 
-REQUIREMENTS(cpu:3)
+SIZE(LARGE)
+INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 
-IF (SANITIZER_TYPE)
-    SIZE(LARGE)
-    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
-ELSE()
-    SIZE(MEDIUM)
-ENDIF()
+REQUIREMENTS(cpu:4)
 
 DEPENDS(
 )

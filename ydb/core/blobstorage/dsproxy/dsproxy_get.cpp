@@ -88,7 +88,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         if (record.ExpirationTimestamp == TMonotonic::Max()) { // empty record
             record.ExpirationTimestamp = TMonotonic::Zero();
         } else if (record.IncarnationGuid != incarnationGuid) {
-            GetImpl.InvalidatePartStates(orderNumber);
+            GetImpl.InvalidatePartStates(orderNumber, TBlobState::ESituation::Lost);
             ++*Mon->NodeMon->IncarnationChanges;
         }
 
@@ -142,9 +142,9 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
 
         if (record.HasIncarnationGuid()) {
             HandleIncarnation(issue, orderNumber, record.GetIncarnationGuid());
-        } else if (record.GetStatus() != NKikimrProto::OK) { // the VDisk can't confirm its parts; assume they are lost
+        } else if (record.GetStatus() != NKikimrProto::OK) { // the VDisk can't confirm its parts, but it may still have them
             IncarnationRecords[orderNumber] = {};
-            GetImpl.InvalidatePartStates(orderNumber);
+            GetImpl.InvalidatePartStates(orderNumber, TBlobState::ESituation::Error);
             ++*Mon->NodeMon->IncarnationChanges;
         }
         UpdateExpiredVDiskSet();

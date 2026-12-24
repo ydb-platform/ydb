@@ -115,12 +115,12 @@ public:
     }
 
     void Send(IEventBase* event) {
-        Runtime.Send(new IEventHandle(Provider, Sender, event), 0, true);
+        Runtime.Send(IEventHandle::Create(Provider, Sender, event), 0, true);
     }
 
     void Sync() {
-        Send(new TConfigsProvider::TEvPrivate::TEvUpdateConfigs({},
-            new IEventHandle(Sender, Provider, new TEvents::TEvWakeup())));
+        Send(NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateConfigs>(NKikimr::NConsole::TConfigModifications{},
+            TAutoPtr<IEventHandle>(IEventHandle::Create(Sender, Provider, NActors::NewEvent<TEvents::TEvWakeup>()))));
         Runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(Sender);
     }
 
@@ -129,19 +129,19 @@ public:
         for (auto& item : items) {
             map.emplace(item->Id, item);
         }
-        Send(new TConfigsProvider::TEvPrivate::TEvSetConfigs(map));
+        Send(NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvSetConfigs>(map));
         Sync();
     }
 
     void Update(const TConfigModifications& modifications) {
-        Send(new TConfigsProvider::TEvPrivate::TEvUpdateConfigs(modifications, {}));
+        Send(NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateConfigs>(modifications, nullptr));
         Sync();
     }
 
     void SetValidation(bool enabled) {
         TConfigsConfig config;
         config.EnableValidationOnNodeConfigRequest = enabled;
-        Send(new TConfigsProvider::TEvPrivate::TEvSetConfig(config));
+        Send(NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvSetConfig>(config));
         Sync();
     }
 

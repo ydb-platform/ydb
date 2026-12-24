@@ -4513,6 +4513,74 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
         CompareYson(FormatResultSetYson(result.GetResultSet(0)), "[[1];[2]]");
         UNIT_ASSERT(csController->GetIndexesSkippingOnSelect().Val() > skipBefore);
     }
+
+    Y_UNIT_TEST(IlikeAfterIndexCaseActualization) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableCsPatternIndexHints(true);
+        settings.AppConfig.MutableFeatureFlags()->SetEnableLocalBloomNgramFilterIndex(true);
+        settings.AppConfig.MutableColumnShardConfig()->SetReaderClassName("SIMPLE");
+        TKikimrRunner kikimr(settings);
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+
+        ExecQuery(kikimr, true, R"(
+            CREATE TABLE `/Root/ilikeCaseAlter` (
+                key Int32 NOT NULL,
+                value String NOT NULL,
+                PRIMARY KEY (key)
+            )
+            PARTITION BY HASH (key)
+            WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )");
+        ExecQuery(kikimr, true, R"(
+            ALTER TABLE `/Root/ilikeCaseAlter`
+            ADD INDEX idx LOCAL USING bloom_ngram_filter
+                ON (value)
+                WITH (ngram_size = 3, false_positive_probability = 0.01, case_sensitive = true);
+        )");
+        ExecQuery(kikimr, true, R"(
+            ALTER OBJECT `/Root/ilikeCaseAlter` (TYPE TABLE) SET (
+                ACTION = UPSERT_OPTIONS,
+                `INSERT_OPTIONS.BUILD_INDEXES_ENABLED` = `true`
+            );
+        )");
+        ExecQuery(kikimr, true, R"(
+            REPLACE INTO `/Root/ilikeCaseAlter` (key, value) VALUES (1, "AAABBB");
+        )");
+
+        auto tableClient = kikimr.GetTableClient();
+        auto runScan = [&](const TString& query) {
+            auto it = tableClient.StreamExecuteScanQuery(query).GetValueSync();
+            UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+            return StreamResultToYson(it);
+        };
+        const TString indexCountQuery = R"(
+            SELECT COUNT(*) AS cnt FROM `/Root/ilikeCaseAlter/.sys/primary_index_stats`
+            WHERE EntityName = "idx"
+        )";
+        csController->WaitCondition(TDuration::Minutes(2), [&]() {
+            return runScan(indexCountQuery) == "[[1u]]";
+        });
+
+        ExecQuery(kikimr, true, R"(
+            ALTER TABLE `/Root/ilikeCaseAlter` ALTER INDEX idx SET (case_sensitive = false);
+        )");
+        const TString ilikeQuery = R"(
+            SELECT key FROM `/Root/ilikeCaseAlter` WHERE value ILIKE '%aaa%bbb%'
+        )";
+        CompareYson(R"([[1]])", runScan(ilikeQuery));
+
+        ExecQuery(kikimr, true, R"(
+            ALTER OBJECT `/Root/ilikeCaseAlter` (TYPE TABLE) SET (
+                ACTION = UPSERT_OPTIONS,
+                SCHEME_NEED_ACTUALIZATION = `true`
+            );
+        )");
+        csController->WaitActualization(TDuration::Minutes(2), /*waitWrites=*/true);
+        AdvancePlanStep(kikimr);
+
+        CompareYson(R"([[1u]])", runScan(indexCountQuery));
+        CompareYson(R"([[1]])", runScan(ilikeQuery));
+    }
 }
 
 }   // namespace NKikimr::NKqp

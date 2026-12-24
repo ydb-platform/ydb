@@ -61,7 +61,7 @@ sanity check) or two different refs — **without a local build**.
 | `compare_rows` | `10000` | rows in the generated database |
 | `compare_threads` | `10` | client threads |
 | `compare_targets` | `1000` | number of query targets |
-| `compare_index_type` | `` | value passed to the selected workload as `--index-type`; empty uses its default |
+| `compare_index_type` | `` | value passed to the selected workload as `--index-type`. For vector search, use `KmeansTree` or `HNSW`. An empty value uses the workload default |
 | `compare_ref` | `main` | baseline S3 ref (download URL + report label) |
 | `compare_current_ref` | `` | current S3 ref; empty → use the locally built `ydbd` |
 | `compare_build_preset` | `release` | S3 preset for downloads + report label (e.g. `release`, `relwithdebinfo`, `profile`) |
@@ -125,10 +125,27 @@ the toolkit in `contrib/tools/flame-graph` (shipped to the sandbox via `DATA`):
 
 ## Running
 
+Use `compare_workload=vector` and `compare_index_type=HNSW` to benchmark HNSW
+search on generated or S3 data. Both `ydbd` binaries must support HNSW.
+Enable HNSW where required with `feature_flags.enable_hnsw_index=true` in
+`compare_main_config` for the baseline and `compare_current_config` for the current cluster.
+Use Float32 vectors in the S3 dataset to exercise graph search.
+The benchmark builds the index with `min_rows=1` so small partitions can build their graphs.
+The report identifies the workload as `vector select (HNSW)`.
+
 ```bash
 # Default quick run: locally built ydbd vs S3 `main` baseline, all workloads.
 ./ya make --build relwithdebinfo -tA \
   ydb/tests/stress/compare_index_performance/tests
+
+# Compare HNSW search on the baseline and current binaries.
+./ya make --build relwithdebinfo -tA \
+  ydb/tests/stress/compare_index_performance/tests \
+  -F '*test_vector*' \
+  --test-param compare_workload=vector \
+  --test-param compare_index_type=HNSW \
+  --test-param compare_main_config=feature_flags.enable_hnsw_index=true \
+  --test-param compare_current_config=feature_flags.enable_hnsw_index=true
 
 # Compare two S3 refs (no local build, no network for the current side
 # beyond the two downloads): main vs main, more iterations for a stable signal.

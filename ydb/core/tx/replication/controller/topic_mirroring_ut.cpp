@@ -293,6 +293,7 @@ public:
         UNIT_ASSERT_C(commit.IsSuccess(), commit.GetIssues().ToString());
 
         WaitForTopicOffsets(Destination, DestinationTopic, Consumer, [&](const TTopicOffsets& offsets) {
+            UNIT_ASSERT_VALUES_EQUAL(offsets.PartitionCount, 1);
             return offsets.Committed == offset;
         }, "destination consumer commit");
     }

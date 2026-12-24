@@ -234,6 +234,162 @@ Y_UNIT_TEST_SUITE(Get) {
         TestRestoreWithSlowVDisks(TBlobStorageGroupType::ErasureMirror3of4, TEvBlobStorage::EvVPut, 1);
     }
 
+    // Three VDisks lose their data one after another, each one before the previous ones have been replicated. The blob can
+    // still be restored, as a handoff VDisk keeps an extra copy of the part of the last of them.
+    Y_UNIT_TEST(ReadWithThreeVDisksNotReplicatedBlock42) {
+        const TBlobStorageGroupType type = TBlobStorageGroupType::Erasure4Plus2Block;
+        TEnvironmentSetup env({
+            .NodeCount = type.BlobSubgroupSize(),
+            .VDiskReplPausedAtStart = true,
+            .Erasure = type,
+        });
+        const TTestInfo test = InitTest(env);
+        const auto& info = test.Info;
+
+        const TString data(4096, 'x');
+        const TLogoBlobID id(1, 1, 1, 0, data.size(), 0);
+        SendPut(test, id, data, NKikimrProto::OK);
+
+        TDataPartSet parts;
+        type.SplitData((TErasureType::ECrcMode)id.CrcMode(), data, parts);
+        env.PutBlob(info->GetVDiskInSubgroup(type.TotalPartCount(), id.Hash()), TLogoBlobID(id, 3),
+            parts.Parts[2].OwnedString.ConvertToString());
+        env.WaitForSync(info, id);
+
+        const ui32 numWiped = 3;
+        for (ui32 idx = 0; idx < numWiped; ++idx) {
+            const TVDiskID vdiskId = info->GetVDiskInSubgroup(idx, id.Hash());
+            const auto [nodeId, pdiskId, vslotId] = DecomposeVDiskServiceId(info->GetActorId(vdiskId));
+            env.Wipe(nodeId, pdiskId, vslotId, vdiskId);
+            env.Sim(TDuration::Seconds(30));
+            env.WaitForSync(info, id);
+        }
+        for (ui32 idx = 0; idx < numWiped; ++idx) {
+            const TVDiskID vdiskId = info->GetVDiskInSubgroup(idx, id.Hash());
+            env.CheckBlob(info->GetActorId(vdiskId), vdiskId, TLogoBlobID(id, idx + 1),
+                parts.Parts[idx].OwnedString.ConvertToString(), NKikimrProto::NOT_YET);
+        }
+
+        SendGet(test, id, data, NKikimrProto::OK);
+        SendGet(test, id, data, NKikimrProto::OK, {}, {}, true /*mustRestoreFirst*/);
+    }
+
+    // The restoring Get reads the parts from three VDisks and has to ask them for their status later, as the other VDisks are
+    // slow. The connections to numFailed of these three VDisks break one by one before they answer, but no data is lost.
+    void TestRestoreWithFailedStatus(ui32 numFailed, NKikimrProto::EReplyStatus expectedStatus) {
+        const TBlobStorageGroupType type = TBlobStorageGroupType::Erasure4Plus2Block;
+        TEnvironmentSetup env({
+            .NodeCount = type.BlobSubgroupSize(),
+            .VDiskReplPausedAtStart = true,
+            .Erasure = type,
+        });
+        const TTestInfo test = InitTest(env);
+        const auto& info = test.Info;
+        const ui32 proxyNodeId = test.Edge.NodeId();
+
+        const ui32 numConfirmed = 3; // not enough to restore the blob
+        const TString data(4096, 'x');
+        TLogoBlobID id;
+        auto getNodeId = [&](ui32 idx) {
+            return info->GetActorId(info->GetVDiskInSubgroup(idx, id.Hash())).NodeId();
+        };
+        ui32 step = 0;
+        do { // there is no connection to break for the VDisk residing on the same node
+            id = TLogoBlobID(1, 1, ++step, 0, data.size(), 0);
+        } while (getNodeId(0) == proxyNodeId || getNodeId(1) == proxyNodeId || getNodeId(2) == proxyNodeId);
+
+        TDataPartSet parts;
+        type.SplitData((TErasureType::ECrcMode)id.CrcMode(), data, parts);
+        for (ui32 idx = 0; idx < type.TotalPartCount(); ++idx) {
+            env.PutBlob(info->GetVDiskInSubgroup(idx, id.Hash()), TLogoBlobID(id, idx + 1),
+                parts.Parts[idx].OwnedString.ConvertToString());
+        }
+
+        bool hold = true;
+        std::map<ui32, std::pair<ui32, std::unique_ptr<IEventHandle>>> held;
+        std::set<ui32> statusRequested;
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (hold && ev->GetTypeRewrite() == TEvBlobStorage::EvVGet) {
+                const IActor *sender = env.Runtime->GetActor(ev->Sender);
+                if (sender && TypeName(*sender).Contains("TBlobStorageGroupGetRequest")) {
+                    const ui32 idx = info->GetIdxInSubgroup(VDiskIDFromVDiskID(
+                        ev->Get<TEvBlobStorage::TEvVGet>()->Record.GetVDiskID()), id.Hash());
+                    if (idx >= numConfirmed) {
+                        held.emplace(idx, std::make_pair(nodeId, std::move(ev)));
+                        return false;
+                    }
+                }
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvVStatus && ev->Sender.NodeId() == proxyNodeId &&
+                    nodeId != proxyNodeId) { // the request has reached the node of the VDisk
+                const ui32 idx = info->GetIdxInSubgroup(VDiskIDFromVDiskID(
+                    ev->Get<TEvBlobStorage::TEvVStatus>()->Record.GetVDiskID()), id.Hash());
+                if (idx < numFailed) {
+                    statusRequested.insert(idx);
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        env.Runtime->WrapInActorContext(test.Edge, [&] {
+            SendToBSProxy(test.Edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
+                NKikimrBlobStorage::FastRead, true /*mustRestoreFirst*/));
+        });
+        env.Sim(TDuration::Seconds(10)); // the parts read have to be confirmed soon
+        UNIT_ASSERT_VALUES_EQUAL(held.size(), type.BlobSubgroupSize() - numConfirmed);
+        hold = false;
+
+        TAutoPtr<TEventHandle<TEvBlobStorage::TEvGetResult>> result;
+        auto waitForResult = [&] {
+            result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(test.Edge, false,
+                env.Now() + TDuration::Seconds(1));
+        };
+        auto release = [&](ui32 idx) {
+            auto& [nodeId, ev] = held.at(idx);
+            env.Runtime->Send(ev.release(), nodeId);
+            waitForResult();
+        };
+
+        // the handoff VDisk has no parts, so its reply only makes the Get check the VDisks which have answered before
+        const ui32 handoffIdx = type.BlobSubgroupSize() - 1;
+        release(handoffIdx);
+        UNIT_ASSERT_VALUES_EQUAL(statusRequested.size(), numFailed);
+
+        for (ui32 idx = 0; idx < numFailed; ++idx) {
+            UNIT_ASSERT_C(!result, "unexpected reply " << result->Get()->ToString());
+            const ui32 nodeId = getNodeId(idx);
+            env.Runtime->WrapInActorContext(test.Edge, [&] {
+                TActivationContext::Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0,
+                    TActivationContext::InterconnectProxy(nodeId), {}, nullptr, 0));
+            });
+            waitForResult();
+            env.Runtime->ReconnectNodes(proxyNodeId, nodeId);
+            env.Sim(TDuration::Seconds(1));
+        }
+        for (ui32 idx = numConfirmed; idx < handoffIdx && !result; ++idx) {
+            release(idx);
+        }
+
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, expectedStatus, result->Get()->ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->ResponseSz, 1);
+        const auto& response = result->Get()->Responses[0];
+        UNIT_ASSERT_VALUES_EQUAL_C(response.Status, expectedStatus, result->Get()->ToString());
+        if (expectedStatus == NKikimrProto::OK) {
+            UNIT_ASSERT_VALUES_EQUAL(response.Buffer.ConvertToString(), data);
+        }
+
+        SendGet(test, id, data, NKikimrProto::OK, {}, {}, true /*mustRestoreFirst*/);
+    }
+
+    Y_UNIT_TEST(RestoreWithTwoFailedStatusesBlock42) {
+        TestRestoreWithFailedStatus(2, NKikimrProto::OK);
+    }
+
+    Y_UNIT_TEST(RestoreWithThreeFailedStatusesBlock42) {
+        TestRestoreWithFailedStatus(3, NKikimrProto::ERROR);
+    }
+
     Y_UNIT_TEST(RestoreFullBlobWhileRealmIsLeavingMirror3dc) {
         TEnvironmentSetup env({
             .NodeCount = 9,

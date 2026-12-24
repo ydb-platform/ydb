@@ -43,7 +43,7 @@ BELONGS ya.make
         lib/legacy/zstd_v06.c [2621:2621]
         lib/legacy/zstd_v06.c [3841:3841]
         lib/legacy/zstd_v07.c [2523:2523]
-        lib/legacy/zstd_v07.c [4202:4202]
+        lib/legacy/zstd_v07.c [4203:4203]
 
 KEEP     COPYRIGHT_SERVICE_LABEL 62d56644cdf8ece55fd332ea0e910023
 BELONGS ya.make
@@ -96,6 +96,7 @@ BELONGS ya.make
         lib/common/allocations.h [2:3]
         lib/common/bits.h [2:3]
         lib/common/bitstream.h [4:4]
+        lib/common/bmi2.h [2:3]
         lib/common/compiler.h [2:3]
         lib/common/cpu.h [2:3]
         lib/common/debug.c [4:4]
@@ -218,7 +219,7 @@ BELONGS ya.make
         Score           : 100.00
         Match type      : COPYRIGHT
     Files with this license:
-        lib/legacy/zstd_v04.c [3235:3235]
+        lib/legacy/zstd_v04.c [3236:3236]
 
 KEEP     COPYRIGHT_SERVICE_LABEL b744334040298f68f20519b1b14ecb5d
 BELONGS ya.make
@@ -292,9 +293,9 @@ BELONGS ya.make
         Match type      : COPYRIGHT
     Files with this license:
         lib/legacy/zstd_v01.c [1153:1153]
-        lib/legacy/zstd_v02.c [762:762]
-        lib/legacy/zstd_v02.c [822:822]
-        lib/legacy/zstd_v02.c [2549:2549]
+        lib/legacy/zstd_v02.c [761:761]
+        lib/legacy/zstd_v02.c [821:821]
+        lib/legacy/zstd_v02.c [2190:2190]
         lib/legacy/zstd_v03.c [762:762]
         lib/legacy/zstd_v03.c [822:822]
         lib/legacy/zstd_v03.c [2187:2187]
@@ -313,8 +314,8 @@ BELONGS ya.make
         lib/legacy/zstd_v02.c [450:450]
         lib/legacy/zstd_v02.c [549:549]
         lib/legacy/zstd_v02.c [693:693]
-        lib/legacy/zstd_v02.c [886:886]
-        lib/legacy/zstd_v02.c [1390:1390]
+        lib/legacy/zstd_v02.c [885:885]
+        lib/legacy/zstd_v02.c [1389:1389]
         lib/legacy/zstd_v03.c [31:31]
         lib/legacy/zstd_v03.c [210:210]
         lib/legacy/zstd_v03.c [451:451]

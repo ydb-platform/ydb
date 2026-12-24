@@ -8,7 +8,8 @@ import sys
 import traceback
 import json
 import threading
-from typing import Any, Callable, Optional
+from itertools import repeat
+from typing import Any, Callable, Iterable, Optional
 
 import requests
 
@@ -123,7 +124,7 @@ class MetricsPublisher:
         """Creates a hashable key from labels dict for aggregation."""
         return tuple(sorted(labels.items()))
 
-    def _buffer_event(self, event: ErrorEvent):
+    def _buffer_event(self, event: ErrorEvent, count: int = 1):
         """Adds an event to the buffer, aggregating by labels and rounded timestamp."""
         labels = self._make_labels(event)
         key = self._labels_key(labels)
@@ -137,20 +138,23 @@ class MetricsPublisher:
                     "timeseries": {},
                 }
             ts_map = self._buffer[key]["timeseries"]
-            ts_map[ts] = ts_map.get(ts, 0) + 1
+            ts_map[ts] = ts_map.get(ts, 0) + count
 
-    def publish(self, event: ErrorEvent):
-        """Publishes a single event (buffered for server, immediate for file)."""
+    def publish(self, event: ErrorEvent, *, count: int = 1):
+        """Publish identical events as one buffer update, keeping one file line per event."""
         if self.mode in ['send', 'both']:
             try:
-                self._buffer_event(event)
+                self._buffer_event(event, count)
             except Exception:
                 print(f"Error: Could not buffer event: {traceback.format_exc()}",
                       file=sys.stderr)
 
         if self.mode in ['save', 'both']:
             try:
-                self._save_to_file(event)
+                if count == 1:
+                    self._save_to_file(event)
+                else:
+                    self._save_to_file_many(repeat(event, count))
             except Exception:
                 print(f"Error: Could not save event: {traceback.format_exc()}",
                       file=sys.stderr)
@@ -227,7 +231,7 @@ class MetricsPublisher:
         except requests.exceptions.RequestException as err:
             print(f"An error occurred: {err}", file=sys.stderr)
 
-    def _save_to_file_many(self, events: list[ErrorEvent]):
+    def _save_to_file_many(self, events: Iterable[ErrorEvent]):
         """Saves multiple events to file."""
         with self.save_lock:
             with open(self.file_path, "a") as f:
@@ -289,27 +293,31 @@ class MetricsCollector:
             )
 
     def record_query(self, operation: str, success: bool, error_type: str = None,
-                     stress_util_name: str = None):
-        """Records a query result and publishes an event."""
+                     stress_util_name: str = None, *, count: int = 1):
+        """Record one query or an external workload's aggregate for one outcome."""
+        if count < 0:
+            raise ValueError("Query count cannot be negative")
+        if not count:
+            return
         with self.lock:
-            self.metrics['total_queries'] += 1
+            self.metrics['total_queries'] += count
 
             if success:
-                self.metrics['successful_queries'] += 1
+                self.metrics['successful_queries'] += count
             else:
-                self.metrics['failed_queries'] += 1
+                self.metrics['failed_queries'] += count
 
             if operation not in self.metrics['by_operation']:
                 self.metrics['by_operation'][operation] = {'success': 0, 'fail': 0}
 
             if success:
-                self.metrics['by_operation'][operation]['success'] += 1
+                self.metrics['by_operation'][operation]['success'] += count
             else:
-                self.metrics['by_operation'][operation]['fail'] += 1
+                self.metrics['by_operation'][operation]['fail'] += count
 
             if error_type:
                 self.metrics['by_error_type'][error_type] = \
-                    self.metrics['by_error_type'].get(error_type, 0) + 1
+                    self.metrics['by_error_type'].get(error_type, 0) + count
 
         event = ErrorEvent()
         event.kind = 'query'
@@ -317,7 +325,10 @@ class MetricsCollector:
         event.stress_util_name = stress_util_name or operation
         event.operation = operation
 
-        self.publisher.publish(event)
+        if count == 1:
+            self.publisher.publish(event)
+        else:
+            self.publisher.publish(event, count=count)
 
     def get_summary(self) -> str:
         """Returns formatted metrics summary."""

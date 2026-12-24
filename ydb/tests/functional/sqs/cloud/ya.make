@@ -10,13 +10,12 @@ TEST_SRCS(
 
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
 
-REQUIREMENTS(cpu:1)
+SIZE(LARGE)
+INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
+
+REQUIREMENTS(cpu:2)
 IF (SANITIZER_TYPE == "thread")
-    SIZE(LARGE)
-    INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
     REQUIREMENTS(ram:32)
-ELSE()
-    SIZE(MEDIUM)
 ENDIF()
 
 DEPENDS(

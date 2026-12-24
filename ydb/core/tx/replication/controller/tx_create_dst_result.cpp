@@ -96,7 +96,9 @@ public:
                 }
                 Self->SaveNotReplicatedIndexes(db, rid, *target, SrcPaths(Ev->Get()->NotReplicatedIndexes), ctx);
             }
-            if (target->GetKind() == TReplication::ETargetKind::Topic) {
+            if (Self->ShouldPauseTargetsUntilDone(*Replication)) {
+                target->SetDstState(TReplication::EDstState::Paused);
+            } else if (target->GetKind() == TReplication::ETargetKind::Topic) {
                 // Topics always go through ALTER after creation.
                 target->SetDstState(TReplication::EDstState::Alter);
             } else if (Replication->GetDesiredState() == TReplication::EState::Done) {

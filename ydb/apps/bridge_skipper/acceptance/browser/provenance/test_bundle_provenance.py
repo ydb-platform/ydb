@@ -1,6 +1,7 @@
 """Offline provenance regressions; synthetic pins isolate the verification contract."""
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,32 @@ def load_source(name, relative):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class NativeLibraryExtractionTest(unittest.TestCase):
+    def test_tar_hardlinks_use_archive_root_and_symlinks_use_parent_directory(self):
+        fetcher = load_source("skipper_fetch_inputs", "fetch_inputs.py")
+        payload = b"\x7fELFtest"
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w") as packed:
+            library = tarfile.TarInfo("./usr/lib/libexample.so.1.0")
+            library.size = len(payload)
+            packed.addfile(library, io.BytesIO(payload))
+            hardlink = tarfile.TarInfo("./usr/lib/libexample.so.1")
+            hardlink.type = tarfile.LNKTYPE
+            hardlink.linkname = library.name
+            packed.addfile(hardlink)
+            symlink = tarfile.TarInfo("./usr/lib/libexample.so")
+            symlink.type = tarfile.SYMTYPE
+            symlink.linkname = "libexample.so.1"
+            packed.addfile(symlink)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with mock.patch.object(fetcher, "ar_data", return_value=data.getvalue()):
+                fetcher.extract_libraries(root / "example.deb", root, root)
+            self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()},
+                             {"libexample.so.1.0": payload, "libexample.so.1": payload, "libexample.so": payload})
 
 
 class BundleProvenanceTest(unittest.TestCase):
@@ -193,9 +220,20 @@ class BundleProvenanceTest(unittest.TestCase):
     def test_valid_pinned_archive_and_matching_staged_directory_are_accepted(self):
         args, upstream = self.preparation()
         self.prepare(args, upstream)
-        manifest = json.loads((args.output / PLATFORM / "bundle.json").read_text())
+        manifest_bytes = (args.output / PLATFORM / "bundle.json").read_bytes()
+        manifest = json.loads(manifest_bytes)
         self.assertEqual(manifest["platform"], PLATFORM)
         self.assertIn(BROWSER, manifest["files"])
+
+        archive, = args.output.glob("*.tar.gz")
+        external = json.loads((args.output / (archive.name + ".manifest.json")).read_text())
+        self.assertEqual(external, {**manifest, "archive_sha256": digest(archive)})
+        with tarfile.open(archive, "r:gz") as packed:
+            files = [member.name for member in packed if member.isfile()]
+            self.assertCountEqual(files, [*manifest["files"], "bundle.json"])
+            self.assertEqual(packed.extractfile("bundle.json").read(), manifest_bytes)
+            for name, expected in manifest["files"].items():
+                self.assertEqual(hashlib.sha256(packed.extractfile(name).read()).hexdigest(), expected, name)
 
     def test_preparation_rejects_tampered_pinned_archive(self):
         args, upstream = self.preparation()

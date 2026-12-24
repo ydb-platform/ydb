@@ -189,7 +189,7 @@ public:
         const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept override;
     bool UsesPullCompactionScheduling() const noexcept override;
     std::shared_ptr<TCleanupPortionsColumnEngineChanges> StartCleanupPortions(const ISnapshotHolders& snapshotHolders,
-        const std::map<TSnapshot, THashSet<TInternalPathId>>& pathsToDrop,
+        const TSnapshot& lastCompletedTx, const std::map<TSnapshot, THashSet<TInternalPathId>>& pathsToDrop,
         const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept override;
     std::shared_ptr<TCleanupTablesColumnEngineChanges> StartCleanupTables(
         const THashSet<TInternalPathId>& pathsToDrop, const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept override;
@@ -282,6 +282,9 @@ public:
         VersionedSchemas.MutableDefaultVersionedIndex().AddShardingInfo(shardingInfo);
     }
 
+    void DeactivatePortionOnComplete(
+        const TPortionInfo::TConstPtr& portion, const TSnapshot& snapshot, const NColumnShard::TTabletCountersHandle* counters);
+
     template <class TModifier>
     void ModifyPortionOnComplete(const TPortionInfo::TConstPtr& portion, const TModifier& modifier) {
         YDB_LOG_VERIFY(portion);
@@ -329,6 +332,8 @@ private:
     bool Loaded = false;
 
 private:
+    std::vector<std::pair<TInternalPathId, TSnapshot>> CollectTruncateMarkersForCleanup(
+        const ISnapshotHolders& snapshotHolders, const TSnapshot& lastCompletedTx) const;
     bool ErasePortion(const TPortionInfo& portionInfo);
 
     template <class TPortionPtr>

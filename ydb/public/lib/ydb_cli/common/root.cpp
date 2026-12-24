@@ -23,6 +23,14 @@ void TClientCommandRootBase::Config(TConfig& config) {
     opts.AddLongOption('t', "time", "Show request execution time").StoreTrue(&TimeRequests);
     opts.AddLongOption('o', "progress", "Show progress of long requests").StoreTrue(&ProgressRequests);
 
+    AddConnectionOptions(config);
+    opts.SetCustomUsage(config.ArgV[0]);
+    config.SetFreeArgsMin(1);
+    opts.GetOpts().ArgPermutation_ = NLastGetopt::REQUIRE_ORDER;
+}
+
+void TClientCommandRootBase::AddConnectionOptions(TConfig& config) {
+    TClientCommandOptions& opts = *config.Opts;
     auto isSslEnabled = [this] { return EnableSsl; };
 
     opts.AddLongOption("ca-file",
@@ -59,10 +67,6 @@ void TClientCommandRootBase::Config(TConfig& config) {
         .ProfileParam("client-cert-key-password-file", true)
         .DisableImplicitSourcesIf([isSslEnabled] { return !isSslEnabled(); })
         .RequiredArgument("PATH").StoreFilePath(&config.ClientCertPrivateKeyPasswordFile).StoreResult(&config.ClientCertPrivateKeyPassword);
-
-    opts.SetCustomUsage(config.ArgV[0]);
-    config.SetFreeArgsMin(1);
-    opts.GetOpts().ArgPermutation_ = NLastGetopt::REQUIRE_ORDER;
 }
 
 void TClientCommandRootBase::SetCustomUsage(TConfig& config) {

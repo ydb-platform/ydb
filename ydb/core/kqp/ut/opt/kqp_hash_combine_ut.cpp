@@ -13,11 +13,21 @@
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
+#include <yql/essentials/minikql/mkql_node_printer.h>
 #include <yql/essentials/minikql/mkql_node_serialization.h>
 #include <yql/essentials/minikql/mkql_node_visitor.h>
 
+#include <util/folder/path.h>
 #include <util/generic/algorithm.h>
+#include <util/stream/file.h>
 #include <util/string/join.h>
+#include <util/string/type.h>
+#include <util/system/env.h>
+
+// CheckCases supports YDB_KQP_AGG_PRINT_RESULTS and YDB_KQP_AGG_DUMP_DIR environment variables for test introspection
+//
+// Note: ya make captures stdout in per-test .out files.
+// For immediate console output, run the built test binary directly with the same environment variables.
 
 namespace NKikimr {
 namespace NKqp {
@@ -470,12 +480,15 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
         return op;
     }
 
-    TVector<TOperator> ReadPrograms(const THashMap<ui32, TString>& programs, bool blocks, TStringBuf name) {
+    TVector<TOperator> ReadPrograms(const THashMap<ui32, TString>& programs, bool blocks, TStringBuf name, const TString& dumpPrefix) {
         TVector<TOperator> operators;
         for (const auto& [stage, program] : programs) {
             TScopedAlloc alloc(__LOCATION__);
             TTypeEnvironment env(alloc);
             const auto root = DeserializeRuntimeNode(program, env);
+            if (!dumpPrefix.empty()) {
+                TUnbufferedFileOutput(dumpPrefix + "." + ToString(stage) + ".mkql").Write(PrintNode(root.GetNode()));
+            }
             TExploringNodeVisitor visitor;
             visitor.Walk(root.GetNode(), env);
             for (auto* node : visitor.GetNodes()) {
@@ -548,7 +561,13 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
         });
     }
 
-    void CheckCases(TKikimrRunner& kikimr, TVector<TCase> cases, TOptions options, TStringBuf pragmas = {}) {
+    void CheckCases(TKikimrRunner& kikimr, TStringBuf testName, TVector<TCase> cases, TOptions options, TStringBuf pragmas = {}) {
+        TFsPath dumpDir(GetEnv("YDB_KQP_AGG_DUMP_DIR"));
+        if (dumpDir) {
+            dumpDir /= testName;
+            dumpDir.MkDirs();
+        }
+        const bool printResults = IsTrue(GetEnv("YDB_KQP_AGG_PRINT_RESULTS"));
         auto db = kikimr.GetTableClient();
         auto* runtime = kikimr.GetTestServer().GetRuntime();
         const auto pushdown = options.Pushdown ?
@@ -559,6 +578,11 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
                 PRAGMA TablePathPrefix = "/Root";
                 PRAGMA ydb.OptUseFinalizeByKey = "true";
             )" << pushdown << pragmas << test.Query << ";";
+            TString dumpPrefix;
+            if (dumpDir) {
+                dumpPrefix = (dumpDir / test.Name).GetPath();
+                TUnbufferedFileOutput(dumpPrefix + ".sql").Write(query);
+            }
             THashMap<ui32, TString> programs;
             const auto observer = runtime->AddObserver<TEvKqpNode::TEvStartKqpTasksRequest>([&](auto& ev) {
                 for (const auto& task : ev->Get()->Record.GetTasks()) {
@@ -578,6 +602,22 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
                 return CollectStreamResult(stream);
             });
             const auto after = NYqlTests::GetNewRBOCompileCounters(kikimr);
+            if (dumpDir) {
+                TUnbufferedFileOutput(dumpPrefix + ".yson").Write(result.ResultSetYson);
+                if (result.Ast) {
+                    TUnbufferedFileOutput(dumpPrefix + ".ast").Write(*result.Ast);
+                }
+            }
+            if (printResults) {
+                Cout << testName << "/" << test.Name << " YSON: " << result.ResultSetYson << Endl;
+            }
+            const auto mkql = Describe(ReadPrograms(programs, options.Blocks, test.Name, dumpPrefix));
+            UNIT_ASSERT_C(result.Ast, test.Name);
+            const auto ast = Describe(ReadAst(*result.Ast, test.Name, options.Pushdown));
+            if (printResults) {
+                Cout << "Physical AST:\n" << ast << "\nDispatched MKQL:\n" << mkql << Endl;
+            }
+
             UNIT_ASSERT_C(after.first > before.first, test.Name << " did not compile with NewRBO");
             UNIT_ASSERT_VALUES_EQUAL_C(after.second, before.second, test.Name);
             UNIT_ASSERT_VALUES_EQUAL_C(result.ResultSetYson, test.Expected, test.Name);
@@ -585,22 +625,21 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
                 UNIT_ASSERT_C(scanRows > result.RowsCount, test.Name << " expected a merge, got " << scanRows
                     << " scan rows for " << result.RowsCount << " results");
             }
-            UNIT_ASSERT_C(result.Ast, test.Name);
             if (!options.Native) {
                 for (auto& op : test.Operators) {
                     op.Descriptors.clear();
                 }
             }
             const auto expected = Describe(test.Operators);
-            UNIT_ASSERT_VALUES_EQUAL_C(Describe(ReadAst(*result.Ast, test.Name, options.Pushdown)), expected, test.Name << " physical AST");
-            UNIT_ASSERT_VALUES_EQUAL_C(Describe(ReadPrograms(programs, options.Blocks, test.Name)), expected, test.Name << " dispatched MKQL");
+            UNIT_ASSERT_VALUES_EQUAL_C(ast, expected, test.Name << " physical AST");
+            UNIT_ASSERT_VALUES_EQUAL_C(mkql, expected, test.Name << " dispatched MKQL");
         }
     }
 
-    void RunCases(TVector<TCase> cases, TOptions options) {
+    void RunCases(TStringBuf testName, TVector<TCase> cases, TOptions options) {
         TKikimrRunner kikimr(MakeSettings(options));
         PrepareTable(kikimr);
-        CheckCases(kikimr, std::move(cases), options);
+        CheckCases(kikimr, testName, std::move(cases), options);
     }
 
     Y_UNIT_TEST(SharedInitFallback) {
@@ -685,9 +724,10 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
             UNIT_ASSERT(runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge, TDuration::Seconds(10)));
         };
         const auto test = Cases().front();
+        size_t step = 0;
         const auto check = [&](bool native, TStringBuf pragma = {}) {
             options.Native = native;
-            CheckCases(kikimr, {test}, options, pragma);
+            CheckCases(kikimr, TStringBuilder() << Name_ << "-" << ++step, {test}, options, pragma);
         };
         const TString fallback = "Unsupported DqHashAggregationDescriptorVersion 2";
         UNIT_ASSERT(!logs.Snapshot().Contains(fallback));
@@ -725,12 +765,12 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
     }
 
     Y_UNIT_TEST_OCTET(Descriptors, Native, Blocks, Peephole) {
-        RunCases(Cases(), {Native, Blocks, Peephole});
+        RunCases(Name_, Cases(), {Native, Blocks, Peephole});
     }
 
     Y_UNIT_TEST_OCTET(EarlyCombine, Native, Blocks, Peephole) {
         const TOperator sums{2, {{"sum", "identity", {1}, {1}, {0}}, {"sum", "identity", {2}, {2}, {1}}}};
-        RunCases({
+        RunCases(Name_, {
             {"widen-sums", "SELECT group_key, SUM(CAST(-required_value - 50 AS Int8)), SUM(CAST(required_value + 80 AS Uint8)) "
                 "FROM aggregatable GROUP BY group_key ORDER BY group_key",
                 "[[0;[-230];[320u]];[1;[-170];[230u]];[2;[-230];[290u]]]", {{2, sums.Descriptors, true}, sums}},
@@ -748,6 +788,22 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
                     {3, {}, true},
                     {3, {{"sum", "identity", {3}, {3}, {2}}}},
                 }},
+            {"global-count", "SELECT COUNT(*) FROM aggregatable", "[[7u]]", {
+                    {1, {{"count_rows", "identity", {}, {0}, {0}}}, true},
+                    {1, {{"sum", "identity", {0}, {0}, {0}}}},
+                }},
+            {"global-count-present", "SELECT COUNT(data) FROM aggregatable", "[[4u]]", {
+                    {1, {{"count_present", "identity", {0}, {0}, {0}}}, true},
+                    {1, {{"sum", "identity", {0}, {0}, {0}}}},
+                }},
+            {"global-sum", "SELECT SUM(data) FROM aggregatable", "[[[1400]]]", {
+                    {1, {{"sum", "identity", {0}, {0}, {0}}}, true},
+                    {1, {{"sum", "identity", {0}, {0}, {0}}}},
+                }},
+            {"global-mixed", "SELECT SUM(CAST(data AS Double)), COUNT(data) FROM aggregatable", "[[[1400.];4u]]", {
+                    {2, {{"count_present", "identity", {1}, {1}, {1}}}, true},
+                    {2, {{"sum", "identity", {1}, {1}, {1}}}},
+                }},
             {"avg-count", "SELECT group_key, AVG(data), COUNT(data) FROM aggregatable GROUP BY group_key ORDER BY group_key",
                 "[[0;[350.];2u];[1;[350.];2u];[2;#;0u]]", {
                     {2, {{"avg", "identity", {1}, {1}, {0}}, {"count_present", "identity", {1}, {2}, {1}}}, true},
@@ -757,7 +813,7 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
     }
 
     Y_UNIT_TEST_OCTET(OlapPushdown, Native, Blocks, Peephole) {
-        RunCases({
+        RunCases(Name_, {
             {"pushed-sum-count", "SELECT group_key, SUM(data), COUNT(*), COUNT(data) FROM aggregatable GROUP BY group_key ORDER BY group_key",
                 "[[0;[700];3u;2u];[1;[700];2u;2u];[2;#;2u;0u]]", {
                     {3, {{"sum", "identity", {1}, {1}, {0}},

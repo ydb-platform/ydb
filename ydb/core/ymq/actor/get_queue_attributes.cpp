@@ -151,18 +151,12 @@ private:
         }
 
         if (NeedRuntimeAttributes_) {
-            if (!FeatureFlags_.EnableSQSMigrationFinished_) {
-                Send(QueueLeader_, MakeHolder<TSqsEvents::TEvGetRuntimeQueueAttributes>(RequestId_));
-                ++WaitCount_;
-            }
-            if (FeatureFlags_.EnableSQSMigrationCompatibility_ && IsTopicCreated()) {
-                Register(NPQ::NMLP::CreateDescriber(SelfId(), {
-                    .DatabasePath = GetDatabaseName(),
-                    .TopicName = GetTopicName(),
-                    .Consumer = ConsumerName,
-                }));
-                ++WaitCount_;
-            }
+            Register(NPQ::NMLP::CreateDescriber(SelfId(), {
+                .DatabasePath = GetDatabaseName(),
+                .TopicName = GetTopicName(),
+                .Consumer = ConsumerName,
+            }));
+            ++WaitCount_;
         }
 
         if (NeedArn_) {
@@ -186,7 +180,6 @@ private:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup,      HandleWakeup);
             hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
-            hFunc(TSqsEvents::TEvGetRuntimeQueueAttributesResponse, HandleRuntimeAttributes);
             hFunc(TSqsEvents::TEvQueueFolderIdAndCustomName, HandleQueueFolderIdAndCustomName);
             hFunc(NPQ::NMLP::TEvDescribeResponse, Handle);
         }
@@ -281,30 +274,6 @@ private:
         RLOG_SQS_ERROR("Get queue attributes query failed, queue exists: " << queueExists << ", answer: " << record);
         MakeError(result, queueExists ? NErrors::INTERNAL_FAILURE : NErrors::NON_EXISTENT_QUEUE);
         SendReplyAndDie();
-    }
-
-    void HandleRuntimeAttributes(TSqsEvents::TEvGetRuntimeQueueAttributesResponse::TPtr& ev) {
-        auto* result = Response_.MutableGetQueueAttributes();
-
-        if (ev->Get()->Failed) {
-            RLOG_SQS_ERROR("Get runtime queue attributes failed");
-            MakeError(result, NErrors::INTERNAL_FAILURE);
-            SendReplyAndDie();
-            return;
-        }
-
-        if (HasAttributeName("ApproximateNumberOfMessages")) {
-            result->SetApproximateNumberOfMessages(ev->Get()->MessagesCount + result->GetApproximateNumberOfMessages());
-        }
-        if (HasAttributeName("ApproximateNumberOfMessagesNotVisible")) {
-            result->SetApproximateNumberOfMessagesNotVisible(ev->Get()->InflyMessagesCount + result->GetApproximateNumberOfMessagesNotVisible());
-        }
-        if (HasAttributeName("ApproximateNumberOfMessagesDelayed")) {
-            result->SetApproximateNumberOfMessagesDelayed(ev->Get()->MessagesDelayed + result->GetApproximateNumberOfMessagesDelayed());
-        }
-
-        --WaitCount_;
-        ReplyIfReady();
     }
 
     void HandleQueueFolderIdAndCustomName(TSqsEvents::TEvQueueFolderIdAndCustomName::TPtr& ev) {

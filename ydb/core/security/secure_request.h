@@ -11,6 +11,7 @@ class TSecureRequestActor : public TBase {
 private:
     TString Database;
     TString SecurityToken;
+    bool SecurityTokenIsClientCertificate = false;
     TString PeerName;
     THolder<TEvTicketParser::TEvAuthorizeTicketResult> AuthorizeTicketResult;
     bool RequireAdminAccess = false;
@@ -80,6 +81,13 @@ public:
 
     void SetSecurityToken(const TString& securityToken) {
         SecurityToken = securityToken;
+        SecurityTokenIsClientCertificate = false;
+    }
+
+    // Only for a certificate taken from the TLS connection, never for client-supplied data
+    void SetClientCertificate(const TString& clientCertificate) {
+        SecurityToken = clientCertificate;
+        SecurityTokenIsClientCertificate = true;
     }
 
     // Set internal token
@@ -201,7 +209,8 @@ public:
                     .Database = Database,
                     .Ticket = SecurityToken,
                     .PeerName = PeerName,
-                    .Entries = Entries
+                    .Entries = Entries,
+                    .TicketIsClientCertificate = SecurityTokenIsClientCertificate
                 }));
             }
             TBase::Become(&TSecureRequestActor::StateWaitForTicket);

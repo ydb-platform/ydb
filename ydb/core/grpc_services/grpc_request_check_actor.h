@@ -215,7 +215,7 @@ public:
             }
             const auto& clientCertificates = GrpcRequestBaseCtx_->FindClientCertPropertyValues();
             if (!clientCertificates.empty()) {
-                TBase::SetSecurityToken(TString(clientCertificates.front()));
+                TBase::SetClientCertificate(TString(clientCertificates.front()));
             }
         }
         Initialize(schemeData, rootAttributes);

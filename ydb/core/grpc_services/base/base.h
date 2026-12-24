@@ -1816,13 +1816,21 @@ class TEvRequestAuthAndCheck
     : public IRequestProxyCtx
     , public TEventLocal<TEvRequestAuthAndCheck, TRpcServices::EvRequestAuthAndCheck> {
 public:
-    TEvRequestAuthAndCheck(const TString& database, const TMaybe<TString>& ydbToken, NActors::TActorId sender, TAuditMode auditMode, TString peerName = {})
+    TEvRequestAuthAndCheck(
+        const TString& database,
+        const TMaybe<TString>& ydbToken,
+        NActors::TActorId sender,
+        TAuditMode auditMode,
+        TString peerName = {},
+        TString clientCertificate = {}
+    )
         : Database(database)
         , YdbToken(ydbToken)
         , Sender(sender)
         , AuthState(true)
         , AuditMode(auditMode)
         , PeerName(std::move(peerName))
+        , ClientCertificate(std::move(clientCertificate))
     {}
 
     // IRequestProxyCtx
@@ -1881,7 +1889,10 @@ public:
     }
 
     TVector<TStringBuf> FindClientCertPropertyValues() const override {
-        return {};
+        if (ClientCertificate.empty()) {
+            return {};
+        }
+        return {ClientCertificate};
     }
 
     void StartTracing(NWilson::TSpan&& span) override {
@@ -2025,6 +2036,7 @@ public:
     TInstant deadline = TInstant::Now() + TDuration::Seconds(10);
     TAuditMode AuditMode;
     TString PeerName;
+    TString ClientCertificate; // Client certificate of the TLS connection, never taken from the HTTP request itself
 
     inline static const TString EmptySerializedTokenMessage;
 };

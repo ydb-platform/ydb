@@ -5,13 +5,9 @@
 #include "serviceid.h"
 #include "executor.h"
 
-#include <ydb/public/lib/value/value.h>
-
 #include <util/string/ascii.h>
 #include <util/string/cast.h>
 #include <util/string/join.h>
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 

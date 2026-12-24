@@ -7,11 +7,7 @@
 #include <ydb/core/ymq/base/limits.h>
 #include <ydb/core/ymq/base/dlq_helpers.h>
 #include <ydb/core/ymq/queues/common/key_hashes.h>
-#include <ydb/public/lib/value/value.h>
-
 #include <util/string/cast.h>
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 

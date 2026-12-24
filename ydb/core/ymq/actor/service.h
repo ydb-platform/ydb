@@ -50,6 +50,7 @@ private:
     void HandleDeferredTopicCreationResult(TSqsEvents::TEvDeferredTopicCreationResult::TPtr& ev);
     void HandleDescribeSchemeResult(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev);
     void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev);
+    void HandleYqlExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev);
     void HandlePipeClientConnected(TEvTabletPipe::TEvClientConnected::TPtr& ev);
     void HandlePipeClientDisconnected(TEvTabletPipe::TEvClientDestroyed::TPtr& ev);
     void HandleGetLeaderNodeForQueueRequest(TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr& ev);
@@ -155,7 +156,6 @@ private:
     TString RootUrl_;
     TIntrusivePtr<::NMonitoring::TDynamicCounters> SqsCoreCounters_;
     TIntrusivePtr<::NMonitoring::TDynamicCounters> YmqRootCounters_;
-    std::shared_ptr<TAlignedPagePoolCounters> AllocPoolCounters_;
     TIntrusivePtr<TUserCounters> AggregatedUserCounters_;
     TIntrusivePtr<TMonitoringCounters> MonitoringCounters_;
     TUsersMap Users_;

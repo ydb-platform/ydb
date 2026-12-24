@@ -4,12 +4,10 @@
 #include "log.h"
 #include "queue_schema.h"
 
-#include <ydb/public/lib/value/value.h>
+#include "yql_result.h"
 #include <ydb/core/ymq/base/helpers.h>
 
 #include <util/generic/set.h>
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 
@@ -62,22 +60,19 @@ private:
     STATEFN(StateFunc) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup,          HandleWakeup);
-            hFunc(TSqsEvents::TEvExecuted,     HandleExecuted);
+            hFunc(TSqsEvents::TEvYqlExecuted,  HandleExecuted);
             hFunc(TSqsEvents::TEvQueueDeleted, HandleQueueDeleted);
             hFunc(TSqsEvents::TEvUserDeleted,  HandleUserDeleted);
         }
     }
 
-    void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
+    void HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
         const auto& record = ev->Get()->Record;
-        ui32 status = record.GetStatus();
         auto* result = Response_.MutableDeleteUser();
 
-        if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-            const TValue val(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
-            const TValue queues(val["queues"]);
-
-            if (queues.Size() == 0) {
+        if (ev->Get()->IsOk()) {
+            auto parser = YqlResultSet(record);
+            if (!YqlHasRows(record)) {
                 Register(
                     new TDeleteUserSchemaActor(
                         Cfg().GetRoot(), Request().GetUserName(), SelfId(), RequestId_, UserCounters_)
@@ -85,11 +80,11 @@ private:
                 return;
             }
 
-            for (size_t i = 0; i < queues.Size(); ++i) {
-                const TString name((TString(queues[i]["QueueName"])));
-                const ui64 version(queues[i]["Version"]);
-                const bool isFifo(queues[i]["FifoQueue"]);
-                const ui32 tablesFormat(queues[i]["TablesFormat"]);
+            while (parser.TryNextRow()) {
+                const TString name = parser.ColumnParser("QueueName").GetOptionalUtf8().value_or("");
+                const ui64 version = parser.ColumnParser("Version").GetOptionalUint64().value_or(0);
+                const bool isFifo = parser.ColumnParser("FifoQueue").GetOptionalBool().value_or(false);
+                const ui32 tablesFormat = parser.ColumnParser("TablesFormat").GetOptionalUint32().value_or(0);
 
                 Queues_.insert(name);
                 TString tagsJson = "";

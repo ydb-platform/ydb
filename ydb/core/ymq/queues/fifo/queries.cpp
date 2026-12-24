@@ -10,294 +10,197 @@ namespace NKikimr::NSQS {
 namespace {
 
 const char* const SetQueueAttributesQuery = R"__(
-    (
-        (let queueIdNumber             (Parameter 'QUEUE_ID_NUMBER             (DataType 'Uint64)))
-        (let queueIdNumberHash         (Parameter 'QUEUE_ID_NUMBER_HASH        (DataType 'Uint64)))
-        (let delay                     (Parameter 'DELAY                       (OptionalType (DataType 'Uint64))))
-        (let retention                 (Parameter 'RETENTION                   (OptionalType (DataType 'Uint64))))
-        (let visibility                (Parameter 'VISIBILITY                  (OptionalType (DataType 'Uint64))))
-        (let wait                      (Parameter 'WAIT                        (OptionalType (DataType 'Uint64))))
-        (let maxMessageSize            (Parameter 'MAX_MESSAGE_SIZE            (OptionalType (DataType 'Uint64))))
-        (let contentBasedDeduplication (Parameter 'CONTENT_BASED_DEDUPLICATION (OptionalType (DataType 'Bool))))
-        (let maxReceiveCount           (Parameter 'MAX_RECEIVE_COUNT           (OptionalType (DataType 'Uint64))))
-        (let dlqArn                    (Parameter 'DLQ_TARGET_ARN              (OptionalType (DataType 'Utf8String))))
-        (let dlqName                   (Parameter 'DLQ_TARGET_NAME             (OptionalType (DataType 'Utf8String))))
-        (let userName                  (Parameter 'USER_NAME                   (DataType 'Utf8String)))
+--!syntax_v1
+DECLARE $QUEUE_ID_NUMBER AS Uint64;
+DECLARE $QUEUE_ID_NUMBER_HASH AS Uint64;
+DECLARE $DELAY AS Uint64?;
+DECLARE $RETENTION AS Uint64?;
+DECLARE $VISIBILITY AS Uint64?;
+DECLARE $WAIT AS Uint64?;
+DECLARE $MAX_MESSAGE_SIZE AS Uint64?;
+DECLARE $CONTENT_BASED_DEDUPLICATION AS Bool?;
+DECLARE $MAX_RECEIVE_COUNT AS Uint64?;
+DECLARE $DLQ_TARGET_ARN AS Utf8?;
+DECLARE $DLQ_TARGET_NAME AS Utf8?;
+DECLARE $USER_NAME AS Utf8;
 
-        (let attrsTable ')__" QUEUE_TABLES_FOLDER_PARAM R"__(/Attributes)
+UPDATE `%2$s/Attributes`
+SET
+    DelaySeconds = COALESCE($DELAY, DelaySeconds),
+    MessageRetentionPeriod = COALESCE($RETENTION, MessageRetentionPeriod),
+    ReceiveMessageWaitTime = COALESCE($WAIT, ReceiveMessageWaitTime),
+    VisibilityTimeout = COALESCE($VISIBILITY, VisibilityTimeout),
+    MaximumMessageSize = COALESCE($MAX_MESSAGE_SIZE, MaximumMessageSize),
+    MaxReceiveCount = COALESCE($MAX_RECEIVE_COUNT, MaxReceiveCount),
+    DlqName = COALESCE($DLQ_TARGET_NAME, DlqName),
+    DlqArn = COALESCE($DLQ_TARGET_ARN, DlqArn),
+    ContentBasedDeduplication = COALESCE($CONTENT_BASED_DEDUPLICATION, ContentBasedDeduplication)
+WHERE )__" ATTRS_KEYS_PARAM R"__(;
 
-        (let attrsRow '(
-            )__" ATTRS_KEYS_PARAM R"__())
-        (let attrsSelect '(
-            'DelaySeconds
-            'MessageRetentionPeriod
-            'ReceiveMessageWaitTime
-            'VisibilityTimeout
-            'MaximumMessageSize
-            'DlqName
-            'DlqArn
-            'MaxReceiveCount
-            'ContentBasedDeduplication))
-        (let attrsRead (SelectRow attrsTable attrsRow attrsSelect))
-
-        (let attrsUpdate '(
-            '('DelaySeconds (Coalesce delay (Member attrsRead 'DelaySeconds)))
-            '('MessageRetentionPeriod (Coalesce retention (Member attrsRead 'MessageRetentionPeriod)))
-            '('ReceiveMessageWaitTime (Coalesce wait (Member attrsRead 'ReceiveMessageWaitTime)))
-            '('VisibilityTimeout (Coalesce visibility (Member attrsRead 'VisibilityTimeout)))
-            '('MaximumMessageSize (Coalesce maxMessageSize (Member attrsRead 'MaximumMessageSize)))
-            '('MaxReceiveCount (Coalesce maxReceiveCount (Member attrsRead 'MaxReceiveCount)))
-            '('DlqName (Coalesce dlqName (Member attrsRead 'DlqName)))
-            '('DlqArn (Coalesce dlqArn (Member attrsRead 'DlqArn)))
-            '('ContentBasedDeduplication (Coalesce contentBasedDeduplication (Member attrsRead 'ContentBasedDeduplication)))))
-
-        (let queuesTable ')__" ROOT_PARAM R"__(/.Queues)
-        (let queuesRow '(
-            '('Account userName)
-            '('QueueName (Utf8String '")__" QUEUE_NAME_PARAM R"__("))))
-
-        (let queuesRowSelect '(
-            'DlqName))
-
-        (let queuesRowRead (SelectRow queuesTable queuesRow queuesRowSelect))
-
-        (let queuesRowUpdate '(
-            '('DlqName (Coalesce dlqName (Member queuesRowRead 'DlqName)))))
-
-        (return (AsList
-            (UpdateRow attrsTable attrsRow attrsUpdate)
-            (UpdateRow queuesTable queuesRow queuesRowUpdate)))
-    )
+UPDATE `%1$s/.Queues`
+SET DlqName = COALESCE($DLQ_TARGET_NAME, DlqName)
+WHERE Account = $USER_NAME
+  AND QueueName = CAST("%3$s" AS Utf8);
 )__";
 
 const char* const InternalGetQueueAttributesQuery = R"__(
-    (
-        (let queueIdNumber      (Parameter 'QUEUE_ID_NUMBER (DataType 'Uint64)))
-        (let queueIdNumberHash  (Parameter 'QUEUE_ID_NUMBER_HASH (DataType 'Uint64)))
-        (let name     (Parameter 'NAME (DataType 'Utf8)))
-        (let userName (Parameter 'USER_NAME (DataType 'Utf8)))
+--!syntax_v1
+DECLARE $QUEUE_ID_NUMBER AS Uint64;
+DECLARE $QUEUE_ID_NUMBER_HASH AS Uint64;
+DECLARE $NAME AS Utf8;
+DECLARE $USER_NAME AS Utf8;
 
-        (let attrsTable ')__" QUEUE_TABLES_FOLDER_PARAM R"__(/Attributes)
+SELECT
+    ContentBasedDeduplication,
+    DelaySeconds,
+    FifoQueue,
+    MaximumMessageSize,
+    MessageRetentionPeriod,
+    ReceiveMessageWaitTime,
+    MaxReceiveCount,
+    DlqName,
+    DlqArn,
+    VisibilityTimeout,
+    ShowDetailedCountersDeadline
+FROM `%2$s/Attributes`
+WHERE )__" ATTRS_KEYS_PARAM R"__(;
 
-        (let attrsRow '(
-            )__" ATTRS_KEYS_PARAM R"__())
-        (let attrsSelect '(
-            'ContentBasedDeduplication
-            'DelaySeconds
-            'FifoQueue
-            'MaximumMessageSize
-            'MessageRetentionPeriod
-            'ReceiveMessageWaitTime
-            'MaxReceiveCount
-            'DlqName
-            'DlqArn
-            'VisibilityTimeout
-            'ShowDetailedCountersDeadline))
-
-        (let attrsRead (SelectRow attrsTable attrsRow attrsSelect))
-
-        (let queuesTable ')__" ROOT_PARAM R"__(/.Queues)
-        (let queuesRow '(
-            '('Account userName)
-            '('QueueName (Utf8String '")__" QUEUE_NAME_PARAM R"__("))))
-        (let queuesRowSelect '('QueueName 'Tags 'CreatedTimestamp))
-        (let queuesRowRead (SelectRow queuesTable queuesRow queuesRowSelect))
-
-        (let tags
-            (If (Not (Exists attrsRead))
-                (Utf8 '"{}")
-                (block '(
-                    (let str (Coalesce (Member queuesRowRead 'Tags) (Utf8 '"{}")))
-                    (return (If (Equal (Utf8 '"") str)
-                                (Utf8 '"{}")
-                                str))))))
-
-        (return (AsList
-            (SetResult 'queueExists (Exists attrsRead))
-            (SetResult 'attrs attrsRead)
-            (SetResult 'createdTimestamp (Member queuesRowRead 'CreatedTimestamp))
-            (SetResult 'tags tags)))
-    )
+SELECT
+    CreatedTimestamp,
+    CASE
+        WHEN Tags IS NULL OR Tags = CAST("" AS Utf8) THEN CAST("{}" AS Utf8)
+        ELSE Tags
+    END AS Tags
+FROM `%1$s/.Queues`
+WHERE Account = $USER_NAME
+  AND QueueName = $NAME;
 )__";
 
 TString GenerateTagQueueQuery() {
     bool isCloudEventsEnabled = Cfg().HasCloudEventsConfig() && Cfg().GetCloudEventsConfig().GetEnableCloudEvents();
     TString result = R"__(
-        (
-            (let name     (Parameter 'NAME (DataType 'Utf8)))
-            (let userName (Parameter 'USER_NAME (DataType 'Utf8)))
-            (let tags     (Parameter 'TAGS (DataType 'Utf8)))
-            (let oldTags  (Parameter 'OLD_TAGS (DataType 'Utf8)))
-
-            (let queuesTable ')__" ROOT_PARAM R"__(/.Queues)
-
-            (let queuesRow '(
-                '('Account userName)
-                '('QueueName (Utf8 '")__" QUEUE_NAME_PARAM R"__("))))
-
-            (let queuesSelect '(
-                'CustomQueueName
-                'Tags))
-
-            (let queuesRead (SelectRow queuesTable queuesRow queuesSelect))
-    )__";
+--!syntax_v1
+DECLARE $NAME AS Utf8;
+DECLARE $USER_NAME AS Utf8;
+DECLARE $TAGS AS Utf8;
+DECLARE $OLD_TAGS AS Utf8;
+)__";
 
     if (isCloudEventsEnabled) {
         result += R"__(
-                (let cloudEventsCreatedAt               (Parameter 'CLOUD_EVENT_NOW (DataType 'Uint64)))
-                (let cloudEventsId                      (Parameter 'CLOUD_EVENT_ID (DataType 'Uint64)))
-                (let cloudEventsQueueName               (Coalesce (Member queuesRead 'CustomQueueName) (Utf8 '"{}")))
-                (let cloudEventsType                    (Parameter 'CLOUD_EVENT_TYPE (DataType 'Utf8)))
-                (let cloudEventsCloudId                 (Parameter 'CLOUD_EVENT_CLOUD_ID (DataType 'Utf8)))
-                (let cloudEventsFolderId                (Parameter 'CLOUD_EVENT_FOLDER_ID (DataType 'Utf8)))
-                (let cloudEventsResourceId              (Parameter 'NAME (DataType 'Utf8)))
-                (let cloudEventsUserSID                 (Parameter 'CLOUD_EVENT_USER_SID (DataType 'Utf8)))
-                (let cloudEventsMaskedToken             (Parameter 'CLOUD_EVENT_USER_MASKED_TOKEN (DataType 'Utf8)))
-                (let cloudEventsAuthType                (Parameter 'CLOUD_EVENT_AUTHTYPE (DataType 'Utf8)))
-                (let cloudEventsPeerName                (Parameter 'CLOUD_EVENT_PEERNAME (DataType 'Utf8)))
-                (let cloudEventsRequestId               (Parameter 'CLOUD_EVENT_REQUEST_ID (DataType 'Utf8)))
-                (let cloudEventsQueueTags               (Parameter 'TAGS (DataType 'Utf8)))
-        )__";
-
-        result += TStringBuilder() << "(let cloudEventsTable '/" << ROOT_PARAM << "/" << NCloudEvents::TProcessor::EventTableName << ")";
-
-        result += R"__(
-                (let cloudEventsRow '(
-                    '('CreatedAt cloudEventsCreatedAt)
-                    '('Id cloudEventsId)))
-
-                (let cloudEventsUpdate '(
-                    '('QueueName cloudEventsQueueName)
-                    '('Type cloudEventsType)
-                    '('CloudId cloudEventsCloudId)
-                    '('FolderId cloudEventsFolderId)
-                    '('ResourceId cloudEventsResourceId)
-                    '('UserSID cloudEventsUserSID)
-                    '('MaskedToken cloudEventsMaskedToken)
-                    '('AuthType cloudEventsAuthType)
-                    '('PeerName cloudEventsPeerName)
-                    '('RequestId cloudEventsRequestId)
-                    '('Labels cloudEventsQueueTags)))
-        )__";
+DECLARE $CLOUD_EVENT_NOW AS Uint64;
+DECLARE $CLOUD_EVENT_ID AS Uint64;
+DECLARE $CLOUD_EVENT_TYPE AS Utf8;
+DECLARE $CLOUD_EVENT_CLOUD_ID AS Utf8;
+DECLARE $CLOUD_EVENT_FOLDER_ID AS Utf8;
+DECLARE $CLOUD_EVENT_USER_SID AS Utf8;
+DECLARE $CLOUD_EVENT_USER_MASKED_TOKEN AS Utf8;
+DECLARE $CLOUD_EVENT_AUTHTYPE AS Utf8;
+DECLARE $CLOUD_EVENT_PEERNAME AS Utf8;
+DECLARE $CLOUD_EVENT_REQUEST_ID AS Utf8;
+)__";
     }
 
     result += R"__(
-            (let curTags
-                (block '(
-                    (let str (Coalesce (Member queuesRead 'Tags) (Utf8 '"{}")))
-                    (return (If (Equal (Utf8 '"") str)
-                                (Utf8 '"{}")
-                                str)))))
+$current = (
+    SELECT
+        CASE
+            WHEN Tags IS NULL OR Tags = CAST("" AS Utf8) THEN CAST("{}" AS Utf8)
+            ELSE Tags
+        END AS Tags,
+        COALESCE(CustomQueueName, CAST("{}" AS Utf8)) AS CustomQueueName
+    FROM `%1$s/.Queues`
+    WHERE Account = $USER_NAME
+      AND QueueName = $NAME
+);
 
-            (let queuesRowUpdate '(
-                '('Tags tags)))
+$updated = COALESCE((SELECT Tags FROM $current), CAST("{}" AS Utf8)) = $OLD_TAGS;
 
-            (return
-                (If (Equal oldTags curTags)
-                    (AsList
-                        (UpdateRow queuesTable queuesRow queuesRowUpdate)
-    )__";
+UPDATE `%1$s/.Queues`
+SET Tags = $TAGS
+WHERE Account = $USER_NAME
+  AND QueueName = $NAME
+  AND $updated;
+)__";
 
     if (isCloudEventsEnabled) {
-        result += R"__(
-                            (UpdateRow cloudEventsTable cloudEventsRow cloudEventsUpdate)
-        )__";
+        result += TStringBuilder() << R"__(
+UPSERT INTO `%1$s/)__" << NCloudEvents::TProcessor::EventTableName << R"__(`
+SELECT
+    $CLOUD_EVENT_NOW AS CreatedAt,
+    $CLOUD_EVENT_ID AS Id,
+    (SELECT CustomQueueName FROM $current) AS QueueName,
+    $CLOUD_EVENT_TYPE AS Type,
+    $CLOUD_EVENT_CLOUD_ID AS CloudId,
+    $CLOUD_EVENT_FOLDER_ID AS FolderId,
+    $NAME AS ResourceId,
+    $CLOUD_EVENT_USER_SID AS UserSID,
+    $CLOUD_EVENT_USER_MASKED_TOKEN AS MaskedToken,
+    $CLOUD_EVENT_AUTHTYPE AS AuthType,
+    $CLOUD_EVENT_PEERNAME AS PeerName,
+    $CLOUD_EVENT_REQUEST_ID AS RequestId,
+    $TAGS AS Labels
+WHERE $updated;
+)__";
     }
 
     result += R"__(
-                        (SetResult 'updated (Bool 'true))
-                    )
-
-                    (AsList
-                        (SetResult 'updated (Bool 'false))
-                    )
-                )
-            )
-        )
-    )__";
+SELECT $updated AS updated;
+)__";
 
     return result;
 }
 
 const char* const ListQueuesQuery = R"__(
-    (
-        (let folderId (Parameter 'FOLDERID  (DataType 'Utf8String)))
-        (let userName (Parameter 'USER_NAME (DataType 'Utf8String)))
+--!syntax_v1
+DECLARE $FOLDERID AS Utf8;
+DECLARE $USER_NAME AS Utf8;
 
-        (let queuesTable ')__" ROOT_PARAM R"__(/.Queues)
-
-        (let skipFolderIdFilter (Equal folderId (Utf8String '"")))
-
-        (let queuesRange '(
-            '('Account userName userName)
-            '('QueueName (Utf8String '"") (Void))))
-        (let queueSelect '('QueueName 'QueueId 'QueueState 'FifoQueue 'CreatedTimestamp 'CustomQueueName 'FolderId 'MasterTabletId 'Version 'Shards 'TablesFormat))
-        (let queues (Member (SelectRange queuesTable queuesRange queueSelect '()) 'List))
-
-        (let filtered (Filter queues (lambda '(item) (block '(
-            (return (Coalesce
-                (And
-                    (Or
-                        (Equal (Member item 'QueueState) (Uint64 '1))
-                        (Equal (Member item 'QueueState) (Uint64 '3)))
-                    (Or
-                        (Equal (Member item 'FolderId) folderId)
-                        skipFolderIdFilter))
-                (Bool 'false)))
-        )))))
-
-        (return (AsList
-            (SetResult 'queues filtered)))
-    )
+SELECT
+    QueueName,
+    QueueId,
+    QueueState,
+    FifoQueue,
+    CreatedTimestamp,
+    CustomQueueName,
+    FolderId,
+    MasterTabletId,
+    Version,
+    Shards,
+    TablesFormat
+FROM `%1$s/.Queues`
+WHERE Account = $USER_NAME
+  AND (QueueState = 1 OR QueueState = 3)
+  AND ($FOLDERID = CAST("" AS Utf8) OR FolderId = $FOLDERID);
 )__";
 
 const char* const ListDeadLetterSourceQueuesQuery = R"__(
-    (
-        (let folderId (Parameter 'FOLDERID  (DataType 'Utf8String)))
-        (let userName (Parameter 'USER_NAME (DataType 'Utf8String)))
+--!syntax_v1
+DECLARE $FOLDERID AS Utf8;
+DECLARE $USER_NAME AS Utf8;
 
-        (let queuesTable ')__" ROOT_PARAM R"__(/.Queues)
+$dlq = (
+    SELECT QueueName, CustomQueueName
+    FROM `%1$s/.Queues`
+    WHERE Account = $USER_NAME
+      AND QueueName = CAST("%3$s" AS Utf8)
+);
 
-        (let queuesRow '(
-            '('Account userName)
-            '('QueueName (Utf8String '")__" QUEUE_NAME_PARAM R"__("))))
+$dlqName = IF(
+    $FOLDERID = CAST("" AS Utf8),
+    COALESCE((SELECT QueueName FROM $dlq), CAST("" AS Utf8)),
+    COALESCE((SELECT CustomQueueName FROM $dlq), CAST("" AS Utf8))
+);
 
-        (let queuesRowSelect '(
-            'QueueName
-            'CustomQueueName))
-
-        (let queuesRowRead (SelectRow queuesTable queuesRow queuesRowSelect))
-
-        (let skipFolderIdFilter (Equal folderId (Utf8String '"")))
-
-        (let dlqName
-            (If skipFolderIdFilter (Member queuesRowRead 'QueueName) (Coalesce (Member queuesRowRead 'CustomQueueName) (Utf8String '""))))
-
-        (let queuesRange '(
-            '('Account userName userName)
-            '('QueueName (Utf8String '"") (Void))))
-        (let queuesSelect '('QueueName 'QueueState 'FolderId 'DlqName 'CustomQueueName))
-        (let queues (Member (SelectRange queuesTable queuesRange queuesSelect '()) 'List))
-
-        (let filtered (Filter queues (lambda '(item) (block '(
-            (return (Coalesce
-                (And
-                    (And
-                        (Or
-                            (Equal (Member item 'QueueState) (Uint64 '1))
-                            (Equal (Member item 'QueueState) (Uint64 '3)))
-                        (Or
-                            (Equal (Member item 'FolderId) folderId)
-                            skipFolderIdFilter))
-                     (Equal (Member item 'DlqName) dlqName))
-                (Bool 'false)))
-        )))))
-
-        (return (AsList
-            (SetResult 'queues filtered)))
-    )
+SELECT
+    QueueName,
+    CustomQueueName
+FROM `%1$s/.Queues`
+WHERE Account = $USER_NAME
+  AND (QueueState = 1 OR QueueState = 3)
+  AND ($FOLDERID = CAST("" AS Utf8) OR FolderId = $FOLDERID)
+  AND DlqName = $dlqName;
 )__";
-
 
 } // namespace
 

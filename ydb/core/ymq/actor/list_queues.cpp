@@ -4,14 +4,11 @@
 #include "params.h"
 #include "serviceid.h"
 #include "executor.h"
-
-#include <ydb/public/lib/value/value.h>
+#include "yql_result.h"
 
 #include <util/string/ascii.h>
 #include <util/string/cast.h>
 #include <util/string/join.h>
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 
@@ -67,22 +64,20 @@ private:
     STATEFN(StateFunc) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup,      HandleWakeup);
-            hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
+            hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
         }
     }
 
-    void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
-        const auto& record = ev->Get()->Record;
+    void HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
         auto* result = Response_.MutableListQueues();
 
         if (ev->Get()->IsOk()) {
-            const TValue val(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
-            const TValue queues(val["queues"]);
+            auto parser = YqlResultSet(ev->Get()->Record);
             const TString prefix = Request().GetQueueNamePrefix();
 
-            for (size_t i = 0; i < queues.Size(); ++i) {
-                const TString name((TString(queues[i]["QueueName"])));
-                const TString customQueueName((TString(queues[i]["CustomQueueName"])));
+            while (parser.TryNextRow()) {
+                const TString name = parser.ColumnParser("QueueName").GetOptionalUtf8().value_or("");
+                const TString customQueueName = parser.ColumnParser("CustomQueueName").GetOptionalUtf8().value_or("");
 
                 if (prefix.empty() || AsciiHasPrefix((IsCloud() ? customQueueName : name), prefix)) {
                     auto* item = result->AddQueues();
@@ -95,7 +90,7 @@ private:
                 }
             }
         } else {
-            RLOG_SQS_WARN("Request failed: " << record);
+            RLOG_SQS_WARN("Request failed: " << ev->Get()->Record);
             MakeError(result, NErrors::INTERNAL_FAILURE);
         }
 

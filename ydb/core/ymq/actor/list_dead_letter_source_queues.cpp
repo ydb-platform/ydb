@@ -3,14 +3,12 @@
 #include "log.h"
 #include "params.h"
 #include "serviceid.h"
+#include "yql_result.h"
 
-#include <ydb/public/lib/value/value.h>
 #include <ydb/core/ymq/actor/executor.h>
 
 #include <util/string/join.h>
 #include <util/string/printf.h>
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 
@@ -35,7 +33,7 @@ private:
     STATEFN(StateFunc) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup,      HandleWakeup);
-            hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
+            hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
         }
     }
 
@@ -70,17 +68,15 @@ private:
         builder.Start();
     }
 
-    void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
-        const auto& record = ev->Get()->Record;
+    void HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
         auto* result = Response_.MutableListDeadLetterSourceQueues();
 
         if (ev->Get()->IsOk()) {
-            const TValue val(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
-            const TValue queues(val["queues"]);
+            auto parser = YqlResultSet(ev->Get()->Record);
 
-            for (size_t i = 0; i < queues.Size(); ++i) {
-                const TString name((TString(queues[i]["QueueName"])));
-                const TString customQueueName((TString(queues[i]["CustomQueueName"])));
+            while (parser.TryNextRow()) {
+                const TString name = parser.ColumnParser("QueueName").GetOptionalUtf8().value_or("");
+                const TString customQueueName = parser.ColumnParser("CustomQueueName").GetOptionalUtf8().value_or("");
 
                 auto* item = result->AddQueues();
                 item->SetQueueName(name);
@@ -91,7 +87,7 @@ private:
                 }
             }
         } else {
-            RLOG_SQS_WARN("Request failed: " << record);
+            RLOG_SQS_WARN("Request failed: " << ev->Get()->Record);
             MakeError(result, NErrors::INTERNAL_FAILURE);
         }
 

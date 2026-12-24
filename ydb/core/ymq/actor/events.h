@@ -8,15 +8,16 @@
 
 #include <ydb/library/http_proxy/error/error.h>
 
+#include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/ymq/base/action.h>
 #include <ydb/core/ymq/base/counters.h>
 #include <ydb/core/ymq/base/processed_request_attributes.h>
 #include <ydb/core/ymq/base/query_id.h>
 #include <ydb/core/ymq/base/queue_path.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/params/params.h>
 #include <ydb/core/ymq/proto/events.pb.h>
 #include <ydb/core/ymq/proto/records.pb.h>
 #include <ydb/core/protos/http_config.pb.h>
-#include <ydb/public/api/protos/ydb_issue_message.pb.h>
 
 #include <ydb/library/actors/core/event_pb.h>
 #include <ydb/library/actors/core/event_local.h>
@@ -27,6 +28,7 @@
 #include <util/generic/ptr.h>
 
 #include <map>
+#include <optional>
 #include <set>
 
 namespace NKikimr::NSQS {
@@ -145,11 +147,14 @@ struct TSqsEvents {
 
         /// Result of deferred PersQueue topic creation (see deferred_create_topic.cpp).
         EvDeferredTopicCreationResult,
+        /// Notification about completed YQL query
+        EvYqlExecuted,
 
         EvEnd,
     };
 
     using TExecutedCallback = std::function<void (const NKikimrTxUserProxy::TEvProposeTransactionStatus&)>;
+    using TYqlExecutedCallback = std::function<void (const NKqp::TEvKqp::TEvQueryResponse&)>;
 
     struct TQueueAttributes {
         bool ContentBasedDeduplication = false;
@@ -263,9 +268,9 @@ struct TSqsEvents {
         /// Query index to execute
         EQueryId QueryIdx;
         /// Query params
-        NKikimrMiniKQL::TParams Params;
+        std::optional<NYdb::TParams> Params;
         /// Callback that is called on response receiving
-        TExecutedCallback Cb;
+        TYqlExecutedCallback Cb;
         /// This option specifies if it safe to retry transaction in case of undertermined transaction status,
         /// for example timeout. If transaction is idempotent, this options makes the whole system less sensitive to
         /// tablets restarts.
@@ -297,11 +302,6 @@ struct TSqsEvents {
             : Shard(0)
         { }
 
-        explicit TEvExecuted(TExecutedCallback cb, ui64 shard)
-            : Cb(cb)
-            , Shard(shard)
-        { }
-
         TEvExecuted(const TRecord& rec, TExecutedCallback cb, ui64 shard)
             : TEventBase(rec)
             , Cb(cb)
@@ -314,36 +314,32 @@ struct TSqsEvents {
             }
         }
 
-        static bool IsOk(const NKikimrTxUserProxy::TEvProposeTransactionStatus& record) {
-            const ui32 status = record.GetStatus();
-            return status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete;
+    };
+
+    struct TEvYqlExecuted : public NActors::TEventLocal<TEvYqlExecuted, EvYqlExecuted> {
+        NKikimrKqp::TEvQueryResponse Record;
+        TYqlExecutedCallback Cb;
+        ui64 Shard = 0;
+
+        TEvYqlExecuted() = default;
+
+        TEvYqlExecuted(NKikimrKqp::TEvQueryResponse rec, TYqlExecutedCallback cb, ui64 shard = 0)
+            : Record(std::move(rec))
+            , Cb(std::move(cb))
+            , Shard(shard)
+        {
+        }
+
+        void Call() {
+            NKqp::TEvKqp::TEvQueryResponse ev;
+            ev.Record = Record;
+            if (Cb) {
+                Cb(ev);
+            }
         }
 
         bool IsOk() const {
-            return IsOk(Record);
-        }
-
-        // Error that occurs when user has deleted & created queue and then requested other node to do some prepared query.
-        // In these cases we should clear prepared query with old tables ids and recompile them.
-        static bool IsResolvingError(const NKikimrTxUserProxy::TEvProposeTransactionStatus& record) {
-            if (record.GetStatus() == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ResolveError) {
-                return true;
-            }
-            if (record.GetStatusCode() == NKikimrIssues::TStatusIds::PATH_NOT_EXIST || record.GetStatusCode() == NKikimrIssues::TStatusIds::SCHEME_ERROR) {
-                return true;
-            }
-            for (const Ydb::Issue::IssueMessage& issue : record.GetIssues()) {
-                const ui32 issueCode = issue.issue_code();
-                if (issueCode == NKikimrIssues::TIssuesIds::GENERIC_RESOLVE_ERROR
-                    || issueCode == NKikimrIssues::TIssuesIds::PATH_NOT_EXIST) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        bool IsResolvingError() const {
-            return IsResolvingError(Record);
+            return Record.GetYdbStatus() == Ydb::StatusIds::SUCCESS;
         }
     };
 

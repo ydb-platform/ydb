@@ -1,0 +1,38 @@
+#pragma once
+
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
+
+#include <util/generic/string.h>
+#include <util/string/builder.h>
+
+namespace NKikimr::NSQS {
+
+inline TString YqlIssuesToString(const NKqp::TEvKqp::TEvQueryResponse& ev) {
+    TStringBuilder out;
+    out << "status=" << Ydb::StatusIds::StatusCode_Name(ev.Record.GetYdbStatus());
+    for (const auto& issue : ev.Record.GetResponse().GetQueryIssues()) {
+        out << "; " << issue.message();
+    }
+    return out;
+}
+
+inline NYdb::TResultSetParser YqlResultSet(const NKikimrKqp::TEvQueryResponse& record, size_t index = 0) {
+    const auto& response = record.GetResponse();
+    Y_ABORT_UNLESS(index < response.YdbResultsSize());
+    return NYdb::TResultSetParser(response.GetYdbResults(index));
+}
+
+inline NYdb::TResultSetParser YqlResultSet(const NKqp::TEvKqp::TEvQueryResponse& ev, size_t index = 0) {
+    return YqlResultSet(ev.Record, index);
+}
+
+inline bool YqlHasRows(const NKikimrKqp::TEvQueryResponse& record, size_t index = 0) {
+    const auto& response = record.GetResponse();
+    if (index >= response.YdbResultsSize()) {
+        return false;
+    }
+    return NYdb::TResultSet(response.GetYdbResults(index)).RowsCount() > 0;
+}
+
+} // namespace NKikimr::NSQS

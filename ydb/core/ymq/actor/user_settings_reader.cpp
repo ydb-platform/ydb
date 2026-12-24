@@ -2,6 +2,7 @@
 #include <ydb/core/ymq/actor/cfg/cfg.h>
 #include "executor.h"
 #include "events.h"
+#include "yql_result.h"
 
 namespace NKikimr::NSQS {
 
@@ -21,7 +22,7 @@ void TUserSettingsReader::Bootstrap() {
 STATEFN(TUserSettingsReader::StateFunc) {
     switch (ev->GetTypeRewrite()) {
         hFunc(TEvWakeup, HandleWakeup);
-        hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
+        hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
     default:
         LOG_SQS_ERROR("Unknown type of event came to SQS user settings reader actor: " << ev->Type << " (" << ev->ToString() << "), sender: " << ev->Sender);
     }
@@ -32,7 +33,7 @@ void TUserSettingsReader::HandleWakeup(TEvWakeup::TPtr& ev) {
     StartReading();
 }
 
-void TUserSettingsReader::HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
+void TUserSettingsReader::HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
     ev->Get()->Call();
 }
 
@@ -41,42 +42,14 @@ void TUserSettingsReader::StartReading() {
     CurrentName = TString();
     OldSettings = std::move(CurrentSettings);
     CurrentSettings = std::make_shared<TUserSettings>();
-    if (CompiledQuery) {
-        NextRequest();
-    } else {
-        CompileRequest();
-    }
-}
-
-void TUserSettingsReader::CompileRequest() {
-    TExecutorBuilder(SelfId(), "")
-        .Mode(NKikimrTxUserProxy::TMiniKQLTransaction::COMPILE)
-        .QueryId(GET_USER_SETTINGS_ID)
-        .RetryOnTimeout()
-        .OnExecuted([this](const TSqsEvents::TEvExecuted::TRecord& ev) { OnRequestCompiled(ev); })
-        .Counters(TransactionCounters)
-        .Start();
-}
-
-void TUserSettingsReader::OnRequestCompiled(const TSqsEvents::TEvExecuted::TRecord& record) {
-    LOG_SQS_TRACE("Handle compiled user settings query: " << record);
-    if (record.GetStatus() == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-        CompiledQuery = record.GetMiniKQLCompileResults().GetCompiledProgram();
-        NextRequest();
-    } else {
-        LOG_SQS_WARN("Get user setting request compilation failed: " << record);
-        CurrentSettings = OldSettings;
-        OldSettings = nullptr;
-        ScheduleNextUpdate();
-    }
+    NextRequest();
 }
 
 void TUserSettingsReader::NextRequest() {
     TExecutorBuilder(SelfId(), "")
         .QueryId(GET_USER_SETTINGS_ID)
-        .Bin(CompiledQuery)
         .RetryOnTimeout()
-        .OnExecuted([this](const TSqsEvents::TEvExecuted::TRecord& ev) { OnUserSettingsRead(ev); })
+        .OnExecuted([this](const NKqp::TEvKqp::TEvQueryResponse& ev) { OnUserSettingsRead(ev.Record); })
         .Counters(TransactionCounters)
         .Params()
             .Utf8("FROM_USER", CurrentUser)
@@ -85,18 +58,20 @@ void TUserSettingsReader::NextRequest() {
         .ParentBuilder().Start();
 }
 
-void TUserSettingsReader::OnUserSettingsRead(const TSqsEvents::TEvExecuted::TRecord& record) {
+void TUserSettingsReader::OnUserSettingsRead(const NKikimrKqp::TEvQueryResponse& record) {
     LOG_SQS_TRACE("Handle user settings: " << record);
-    if (record.GetStatus() == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-        using NKikimr::NClient::TValue;
-        const TValue val(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
-        const TValue settingsVal(val["settings"]);
-        const bool truncated = val["truncated"];
-        for (size_t i = 0; i < settingsVal.Size(); ++i) {
-            const TValue row = settingsVal[i];
-            TString user = row["Account"];
-            TString name = row["Name"];
-            TString value = row["Value"];
+    if (record.GetYdbStatus() == Ydb::StatusIds::SUCCESS) {
+        auto parser = YqlResultSet(record);
+        TString lastUser;
+        TString lastName;
+        size_t rows = 0;
+        while (parser.TryNextRow()) {
+            ++rows;
+            TString user = parser.ColumnParser("Account").GetOptionalUtf8().value_or("");
+            TString name = parser.ColumnParser("Name").GetOptionalUtf8().value_or("");
+            TString value = parser.ColumnParser("Value").GetOptionalUtf8().value_or("");
+            lastUser = user;
+            lastName = name;
             auto& settings = (*CurrentSettings)[user];
             if (!settings) {
                 settings = std::make_shared<TSettings>();
@@ -104,13 +79,14 @@ void TUserSettingsReader::OnUserSettingsRead(const TSqsEvents::TEvExecuted::TRec
             settings->emplace(std::move(name), std::move(value));
         }
 
-        const bool scanCompleted = !truncated || settingsVal.Size() == 0;
+        const bool truncated = rows == Cfg().GetUserSettingsReadBatchSize();
+        const bool scanCompleted = !truncated || rows == 0;
         if (scanCompleted) {
             FinishScan();
             ScheduleNextUpdate();
         } else {
-            CurrentUser = TString(settingsVal[settingsVal.Size() - 1]["Account"]);
-            CurrentName = TString(settingsVal[settingsVal.Size() - 1]["Name"]);
+            CurrentUser = lastUser;
+            CurrentName = lastName;
             NextRequest();
         }
     } else {

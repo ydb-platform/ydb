@@ -1,8 +1,9 @@
 #include "queue_leader.h"
 #include "executor.h"
 #include "log.h"
-#include <ydb/public/lib/value/value.h>
+#include "yql_result.h"
 #include <ydb/core/ymq/actor/serviceid.h>
+#include <ydb/core/ymq/queues/common/db_queries_maker.h>
 #include <ydb/core/ymq/base/constants.h>
 #include <ydb/core/ymq/base/counters.h>
 #include <ydb/core/ymq/base/probes.h>
@@ -79,7 +80,7 @@ STATEFN(TQueueLeader::StateInit) {
         hFunc(TSqsEvents::TEvLocalCounterChanged, HandleLocalCounterChanged);
         hFunc(TSqsEvents::TEvExecute, HandleExecuteWhileIniting);
         hFunc(TSqsEvents::TEvClearQueueAttributesCache, HandleClearQueueAttributesCache);
-        hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
+        hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
         hFunc(TEvWakeup, HandleWakeup);
     default:
         LOG_SQS_ERROR("Unknown type of event came to SQS background queue " << TLogQueueName(UserName_, QueueName_) << " leader actor: " << ev->Type << " (" << ev->GetTypeName() << "), sender: " << ev->Sender);
@@ -94,7 +95,7 @@ STATEFN(TQueueLeader::StateWorking) {
         hFunc(TSqsEvents::TEvLocalCounterChanged, HandleLocalCounterChanged);
         hFunc(TSqsEvents::TEvExecute, HandleExecuteWhileWorking);
         hFunc(TSqsEvents::TEvClearQueueAttributesCache, HandleClearQueueAttributesCache);
-        hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
+        hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
         hFunc(TEvWakeup, HandleWakeup);
     default:
         LOG_SQS_ERROR("Unknown type of event came to SQS background queue " << TLogQueueName(UserName_, QueueName_) << " leader actor: " << ev->Type << " (" << ev->GetTypeName() << "), sender: " << ev->Sender);
@@ -216,144 +217,44 @@ void TQueueLeader::HandleExecuteWhileIniting(TSqsEvents::TEvExecute::TPtr& ev) {
 void TQueueLeader::HandleExecuteWhileWorking(TSqsEvents::TEvExecute::TPtr& ev) {
     Y_ABORT_UNLESS(ev->Get()->QueryIdx < QUERY_VECTOR_SIZE);
     Y_ABORT_UNLESS(ev->Get()->Shard < ShardsCount_);
-    auto& query = Shards_[ev->Get()->Shard].Queries[ev->Get()->QueryIdx];
-
-    switch (query.State) {
-    case EQueryState::Empty:
-        query.State = EQueryState::Preparing;
-        Prepare(ev);
-        break;
-    case EQueryState::Preparing:
-        RLOG_SQS_REQ_DEBUG(ev->Get()->RequestId, "Waiting query(idx=" << ev->Get()->QueryIdx << ") compilation");
-        query.Deferred.push_back(ev);
-        break;
-    case EQueryState::Cached:
-        ExecuteRequest(ev, query.Compiled);
-        break;
-    }
+    ExecuteRequest(ev);
 }
 
-void TQueueLeader::Prepare(TSqsEvents::TEvExecute::TPtr& ev) {
+void TQueueLeader::ExecuteRequest(TSqsEvents::TEvExecute::TPtr& ev) {
     const TSqsEvents::TEvExecute& req = *ev->Get();
-    RLOG_SQS_REQ_DEBUG(req.RequestId, "Preparing query(idx=" << req.QueryIdx << ")");
-
-    TExecutorBuilder(SelfId(), req.RequestId)
-        .User(UserName_)
-        .Queue(QueueName_)
-        .Shard(req.Shard)
-        .QueueVersion(QueueVersion_)
-        .Fifo(IsFifoQueue_)
-        .TablesFormat(TablesFormat_)
-        .Mode(NKikimrTxUserProxy::TMiniKQLTransaction::COMPILE)
-        .QueryId(req.QueryIdx)
-        .RetryOnTimeout(req.RetryOnTimeout)
-        .Counters(Counters_)
-        .OnExecuted([this, ev](const TSqsEvents::TEvExecuted::TRecord& record) mutable { OnQueryPrepared(ev, record); })
-        .StartExecutorActor();
+    RLOG_SQS_REQ_DEBUG(req.RequestId, "Executing YQL query(idx=" << req.QueryIdx << ")");
+    TDbQueriesMaker queryMaker(
+        Cfg().GetRoot(),
+        UserName_,
+        QueueName_,
+        QueueVersion_,
+        IsFifoQueue_,
+        TablesFormat_
+    );
+    NYdb::TParams params = req.Params ? *req.Params : NYdb::TParamsBuilder().Build();
+    Register(new TYqlExecutionActor(
+        SelfId(),
+        req.RequestId,
+        queryMaker(req.QueryIdx),
+        std::move(params),
+        req.RetryOnTimeout,
+        TQueuePath(Cfg().GetRoot(), UserName_, QueueName_, QueueVersion_),
+        Counters_ ? Counters_->GetTransactionCounters() : nullptr,
+        [this, ev](const NKqp::TEvKqp::TEvQueryResponse& record) mutable { OnQueryExecuted(ev, record.Record); },
+        req.QueryIdx));
 }
 
-void TQueueLeader::OnQueryPrepared(TSqsEvents::TEvExecute::TPtr& ev, const TSqsEvents::TEvExecuted::TRecord& record) {
+void TQueueLeader::OnQueryExecuted(TSqsEvents::TEvExecute::TPtr& ev, const NKikimrKqp::TEvQueryResponse& record) {
     const TSqsEvents::TEvExecute& req = *ev->Get();
-    auto status = TEvTxUserProxy::TEvProposeTransactionStatus::EStatus(record.GetStatus());
-    auto& query = Shards_[req.Shard].Queries[req.QueryIdx];
-
-    if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-        RLOG_SQS_REQ_DEBUG(req.RequestId, "Query(idx=" << req.QueryIdx << ") has been prepared");
-
-        query.Compiled = record.GetMiniKQLCompileResults().GetCompiledProgram();
-        query.State = EQueryState::Cached;
-
-        std::vector<TSqsEvents::TEvExecute::TPtr> requests;
-        requests.swap(query.Deferred);
-        HandleExecuteWhileWorking(ev);
-        for (auto& r : requests) {
-            HandleExecuteWhileWorking(r);
-        }
-
-    } else {
-        RLOG_SQS_REQ_WARN(req.RequestId, "Request preparation error: "
-                           << "status=" << status << ", "
-                           << "record=" << record);
-        Send(req.Sender, MakeHolder<TSqsEvents::TEvExecuted>(record, req.Cb, req.Shard));
-
-        for (const auto& def : query.Deferred) {
-            RLOG_SQS_REQ_WARN(def->Get()->RequestId, "Request preparation error: "
-                                                         << "status=" << status << ", "
-                                                         << "record=" << record);
-            Send(def->Get()->Sender, MakeHolder<TSqsEvents::TEvExecuted>(record, def->Get()->Cb, def->Get()->Shard));
-        }
-        query.Deferred.clear();
-
-        if (!NTxProxy::TResultStatus::IsSoftErrorWithoutSideEffects(status)) {
-            RemoveCachedRequest(req.Shard, req.QueryIdx);
-        }
-    }
-}
-
-void TQueueLeader::RemoveCachedRequest(size_t shard, size_t idx) {
-    TQuery& query = Shards_[shard].Queries[idx];
-    if (query.State == EQueryState::Cached) {
-        LOG_SQS_INFO("Remove cached compiled query(idx=" << idx << ") for queue " << TLogQueueName(UserName_, QueueName_, shard));
-
-        query.State = EQueryState::Empty;
-        query.Compiled = TString();
-    } else if (query.State == EQueryState::Preparing) {
-        LOG_SQS_INFO("Clear compiling state for query(idx=" << idx << ") for queue " << TLogQueueName(UserName_, QueueName_, shard));
-        Y_ABORT_UNLESS(query.Deferred.empty());
-
-        query.State = EQueryState::Empty;
-        query.Compiled = TString();
-    }
-}
-
-void TQueueLeader::ExecuteRequest(TSqsEvents::TEvExecute::TPtr& ev, const TString& compiled) {
-    const TSqsEvents::TEvExecute& req = *ev->Get();
-    RLOG_SQS_REQ_DEBUG(req.RequestId, "Executing compiled query(idx=" << req.QueryIdx << ")");
-    TExecutorBuilder builder(SelfId(), req.RequestId);
-    builder
-        .User(UserName_)
-        .Queue(QueueName_)
-        .Shard(req.Shard)
-        .QueueVersion(QueueVersion_)
-        .Fifo(IsFifoQueue_)
-        .TablesFormat(TablesFormat_)
-        .QueryId(req.QueryIdx)
-        .Bin(compiled)
-        .RetryOnTimeout(req.RetryOnTimeout)
-        .Counters(Counters_)
-        .OnExecuted([this, ev](const TSqsEvents::TEvExecuted::TRecord& record) mutable { OnQueryExecuted(ev, record); });
-
-    builder.Request().Record.MutableTransaction()->MutableMiniKQLTransaction()->MutableParams()->MutableProto()->CopyFrom(req.Params);
-    builder.StartExecutorActor();
-}
-
-void TQueueLeader::OnQueryExecuted(TSqsEvents::TEvExecute::TPtr& ev, const TSqsEvents::TEvExecuted::TRecord& record) {
-    const TSqsEvents::TEvExecute& req = *ev->Get();
-    bool retried = false;
-    auto status = TEvTxUserProxy::TEvProposeTransactionStatus::EStatus(record.GetStatus());
-    if (status != TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
+    if (record.GetYdbStatus() != Ydb::StatusIds::SUCCESS) {
         RLOG_SQS_REQ_WARN(req.RequestId, "Query(idx=" << req.QueryIdx << ") execution error. Queue: [" << UserName_ << "/" << QueueName_ << "]: " << record);
-
-        if (!NTxProxy::TResultStatus::IsSoftErrorWithoutSideEffects(status)) {
-            TQuery& query = Shards_[req.Shard].Queries[req.QueryIdx];
-            if (query.State != EQueryState::Preparing) {
-                RemoveCachedRequest(req.Shard, req.QueryIdx);
-            }
-            if (TSqsEvents::TEvExecuted::IsResolvingError(record)) {
-                retried = true;
-                RLOG_SQS_REQ_DEBUG(req.RequestId, "Trying to recompile and execute query second time");
-                HandleExecuteWhileWorking(ev);
-            }
-        }
     }
 
-    if (!retried) {
-        RLOG_SQS_REQ_DEBUG(req.RequestId, "Sending executed reply");
-        Send(req.Sender, MakeHolder<TSqsEvents::TEvExecuted>(record, req.Cb, req.Shard));
-    }
+    RLOG_SQS_REQ_DEBUG(req.RequestId, "Sending executed reply");
+    Send(req.Sender, MakeHolder<TSqsEvents::TEvYqlExecuted>(record, req.Cb, req.Shard));
 }
 
-void TQueueLeader::HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
+void TQueueLeader::HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
     ev->Get()->Call();
 }
 
@@ -413,7 +314,7 @@ void TQueueLeader::RequestConfiguration() {
         .TablesFormat(TablesFormat_)
         .RetryOnTimeout()
         .Text(Sprintf(GetQueueParamsQuery, Cfg().GetRoot().c_str()))
-        .OnExecuted([this](const TSqsEvents::TEvExecuted::TRecord& ev) { OnQueueConfiguration(ev); })
+        .OnExecuted([this](const NKqp::TEvKqp::TEvQueryResponse& ev) { OnQueueConfiguration(ev.Record); })
         .Counters(Counters_)
         .Params()
             .Utf8("NAME", QueueName_)
@@ -421,23 +322,20 @@ void TQueueLeader::RequestConfiguration() {
         .ParentBuilder().StartExecutorActor();
 }
 
-void TQueueLeader::OnQueueConfiguration(const TSqsEvents::TEvExecuted::TRecord& ev) {
-    if (ev.GetStatus() == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-        using NKikimr::NClient::TValue;
-        const TValue val(TValue::Create(ev.GetExecutionEngineEvaluatedResponse()));
-
-        if (bool(val["exists"])) {
-            const auto data(val["queue"]);
-            ShardsCount_ = data["Shards"];
-            if (data["Version"].HaveValue()) {
-                QueueVersion_ = ui64(data["Version"]);
+void TQueueLeader::OnQueueConfiguration(const NKikimrKqp::TEvQueryResponse& ev) {
+    if (ev.GetYdbStatus() == Ydb::StatusIds::SUCCESS) {
+        if (YqlHasRows(ev)) {
+            auto data = YqlResultSet(ev);
+            Y_ABORT_UNLESS(data.TryNextRow());
+            ShardsCount_ = data.ColumnParser("Shards").GetOptionalUint64().value_or(0);
+            if (auto version = data.ColumnParser("Version").GetOptionalUint64()) {
+                QueueVersion_ = *version;
             }
-            if (data["TablesFormat"].HaveValue()) {
-                TablesFormat_ = ui32(data["TablesFormat"]);
+            if (auto tablesFormat = data.ColumnParser("TablesFormat").GetOptionalUint32()) {
+                TablesFormat_ = *tablesFormat;
             }
-            IsFifoQueue_ = bool(data["FifoQueue"]);
-            TopicCreated_ = data["TopicCreated"].HaveValue() ? bool(data["TopicCreated"]) : false;
-            Shards_.resize(ShardsCount_);
+            IsFifoQueue_ = data.ColumnParser("FifoQueue").GetOptionalBool().value_or(false);
+            TopicCreated_ = data.ColumnParser("TopicCreated").GetOptionalBool().value_or(false);
 
             std::vector<TSqsEvents::TEvGetConfiguration::TPtr> needAttributesRequests;
             for (auto& req : GetConfigurationRequests_) {
@@ -514,7 +412,7 @@ void TQueueLeader::AskQueueAttributes() {
         .Fifo(IsFifoQueue_)
         .TablesFormat(TablesFormat_)
         .RetryOnTimeout()
-        .OnExecuted([this](const TSqsEvents::TEvExecuted::TRecord& ev) { OnQueueAttributes(ev); })
+        .OnExecuted([this](const NKqp::TEvKqp::TEvQueryResponse& ev) { OnQueueAttributes(ev.Record); })
         .Counters(Counters_)
         .Params()
             .Uint64("QUEUE_ID_NUMBER", QueueVersion_)
@@ -524,35 +422,37 @@ void TQueueLeader::AskQueueAttributes() {
         .ParentBuilder().Start();
 }
 
-void TQueueLeader::OnQueueAttributes(const TSqsEvents::TEvExecuted::TRecord& ev) {
+void TQueueLeader::OnQueueAttributes(const NKikimrKqp::TEvQueryResponse& ev) {
     AskQueueAttributesInProcess_ = false;
-    const ui32 status = ev.GetStatus();
     bool queueExists = true;
-    if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-        using NKikimr::NClient::TValue;
-        const TValue val(TValue::Create(ev.GetExecutionEngineEvaluatedResponse()));
-
-        queueExists = val["queueExists"];
+    if (ev.GetYdbStatus() == Ydb::StatusIds::SUCCESS) {
+        queueExists = YqlHasRows(ev, 0);
         if (queueExists) {
+            auto attrs = YqlResultSet(ev, 0);
+            Y_ABORT_UNLESS(attrs.TryNextRow());
+
+            TString tags = "{}";
+            if (YqlHasRows(ev, 1)) {
+                auto queues = YqlResultSet(ev, 1);
+                if (queues.TryNextRow()) {
+                    tags = queues.ColumnParser("Tags").GetOptionalUtf8().value_or("{}");
+                }
+            }
             NJson::TJsonMap tagsMap;
-            NJson::ReadJsonTree(TString(val["tags"]), &tagsMap);
+            NJson::ReadJsonTree(tags, &tagsMap);
             QueueTags_ = std::move(tagsMap);
 
-            const TValue& attrs(val["attrs"]);
-
             TSqsEvents::TQueueAttributes attributes;
-            attributes.ContentBasedDeduplication = attrs["ContentBasedDeduplication"];
-            attributes.DelaySeconds = TDuration::MilliSeconds(attrs["DelaySeconds"]);
-            attributes.FifoQueue = attrs["FifoQueue"];
-            attributes.MaximumMessageSize = attrs["MaximumMessageSize"];
-            attributes.MessageRetentionPeriod = TDuration::MilliSeconds(attrs["MessageRetentionPeriod"]);
-            attributes.ReceiveMessageWaitTime = TDuration::MilliSeconds(attrs["ReceiveMessageWaitTime"]);
-            attributes.VisibilityTimeout = TDuration::MilliSeconds(attrs["VisibilityTimeout"]);
+            attributes.ContentBasedDeduplication = attrs.ColumnParser("ContentBasedDeduplication").GetOptionalBool().value_or(false);
+            attributes.DelaySeconds = TDuration::MilliSeconds(attrs.ColumnParser("DelaySeconds").GetOptionalUint64().value_or(0));
+            attributes.FifoQueue = attrs.ColumnParser("FifoQueue").GetOptionalBool().value_or(false);
+            attributes.MaximumMessageSize = attrs.ColumnParser("MaximumMessageSize").GetOptionalUint64().value_or(0);
+            attributes.MessageRetentionPeriod = TDuration::MilliSeconds(attrs.ColumnParser("MessageRetentionPeriod").GetOptionalUint64().value_or(0));
+            attributes.ReceiveMessageWaitTime = TDuration::MilliSeconds(attrs.ColumnParser("ReceiveMessageWaitTime").GetOptionalUint64().value_or(0));
+            attributes.VisibilityTimeout = TDuration::MilliSeconds(attrs.ColumnParser("VisibilityTimeout").GetOptionalUint64().value_or(0));
 
-            const TValue showDetailedCountersDeadline = attrs["ShowDetailedCountersDeadline"];
-            if (showDetailedCountersDeadline.HaveValue()) {
-                const ui64 ms = showDetailedCountersDeadline;
-                Counters_->ShowDetailedCounters(TInstant::MilliSeconds(ms));
+            if (auto ms = attrs.ColumnParser("ShowDetailedCountersDeadline").GetOptionalUint64()) {
+                Counters_->ShowDetailedCounters(TInstant::MilliSeconds(*ms));
             }
 
             QueueAttributes_ = attributes;

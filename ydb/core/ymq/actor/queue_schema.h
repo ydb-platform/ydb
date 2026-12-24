@@ -7,7 +7,6 @@
 #include <ydb/core/kesus/tablet/events.h>
 #include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/protos/config.pb.h>
-#include <ydb/public/lib/value/value.h>
 #include <ydb/core/ymq/actor/cfg/defs.h>
 #include <ydb/core/ymq/base/queue_attributes.h>
 
@@ -53,7 +52,7 @@ public:
 
     void HandleQueueId(TSqsEvents::TEvQueueId::TPtr& ev);
 
-    void OnReadQueueParams(TSqsEvents::TEvExecuted::TPtr& ev);
+    void OnReadQueueParams(TSqsEvents::TEvYqlExecuted::TPtr& ev);
 
     void RunAtomicCounterIncrement();
     void OnAtomicCounterIncrement(TSqsEvents::TEvAtomicCounterIncrementResult::TPtr& ev);
@@ -74,6 +73,7 @@ public:
     void Step();
 
     void OnExecuted(TSqsEvents::TEvExecuted::TPtr& ev);
+    void OnYqlExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev);
     void Handle(NPQ::NSchema::TEvSchemaResponse::TPtr& ev);
 
     void OnDescribeSchemeResult(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev);
@@ -88,13 +88,13 @@ public:
 
     STATEFN(FinalizeAndCommit);
 
-    void OnCommit(TSqsEvents::TEvExecuted::TPtr& ev);
+    void OnCommit(TSqsEvents::TEvYqlExecuted::TPtr& ev);
 
     void MatchQueueAttributes(const ui64 currentVersion, const ui32 currentTablesFormat);
 
     STATEFN(MatchAttributes);
 
-    void OnAttributesMatch(TSqsEvents::TEvExecuted::TPtr& ev);
+    void OnAttributesMatch(TSqsEvents::TEvYqlExecuted::TPtr& ev);
 
     void AddRPSQuota();
 
@@ -220,12 +220,14 @@ private:
     STATEFN(StateFunc) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
+            hFunc(TSqsEvents::TEvYqlExecuted, HandleYqlExecuted);
             hFunc(NKesus::TEvKesus::TEvDeleteQuoterResourceResult, HandleDeleteQuoterResource);
             cFunc(TEvPoisonPill::EventType, PassAway);
         }
     }
 
     void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev);
+    void HandleYqlExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev);
     void HandleDeleteQuoterResource(NKesus::TEvKesus::TEvDeleteQuoterResourceResult::TPtr& ev);
     void PassAway() override;
 

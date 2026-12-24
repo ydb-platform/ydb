@@ -14,6 +14,12 @@
 
 namespace NKikimr {
 
+    // Which in-memory form a LogoBlob SST index takes; see TVDiskContext::SstIndexFormPolicy
+    enum class ESstIndexFormPolicy : ui32 {
+        Split = 0, // NLogoBlobIndex::TSplitIndex
+        Packed = 1,
+    };
+
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Every VDisk has a config, this is it
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -123,6 +129,8 @@ namespace NKikimr {
         // Latched at VDisk start: the feature flag is set and orderNumber < N. A running VDisk does not re-read either.
         bool UseHeapAllocator = false;
         bool UseFreshLogoBlobBTree = false;
+        // Latched at VDisk start from the feature flag; copied into TVDiskContext::SstIndexFormPolicy.
+        ESstIndexFormPolicy SstIndexFormPolicy = ESstIndexFormPolicy::Split;
         ui32 HugeBlobsFreeChunkReservation;
         ui32 MinHugeBlobInBytes; // cluster setting for this device type
         ui32 MilestoneHugeBlobInBytes;

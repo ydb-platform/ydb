@@ -7,8 +7,11 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_block.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_rec.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/blobstorage_hullstorageratio.h>
+#include "hullds_sst_packed.h"
 #include <ydb/core/blobstorage/vdisk/protos/events.pb.h>
 #include <util/generic/set.h>
+
+#include <variant>
 
 namespace NKikimr {
 
@@ -30,25 +33,70 @@ namespace NKikimr {
             Y_DEBUG_ABORT_UNLESS(IsLoaded());
             return LoadedIndex.size();
         }
+
+        TKey FirstKey() const {
+            return LoadedIndex.front().GetKey();
+        }
+
+        TKey LastKey() const {
+            return LoadedIndex.back().GetKey();
+        }
     };
 
+    // The LogoBlob SST index takes one of two forms, picked at load by TVDiskContext::SstIndexFormPolicy: the split
+    // index (NLogoBlobIndex::TSplitIndex), or the packed form (TPackedLogoBlobSstIndex).
     template <>
-    struct TRecIndex<TKeyLogoBlob, TMemRecLogoBlob> : public TThrRefBase, public NLogoBlobIndex::TSplitIndex {
+    struct TRecIndex<TKeyLogoBlob, TMemRecLogoBlob> : public TThrRefBase {
         using TRec = TIndexRecord<TKeyLogoBlob, TMemRecLogoBlob>;
+        using TSplitIndex = NLogoBlobIndex::TSplitIndex;
         using TLogoBlobIdHigh = NLogoBlobIndex::TLogoBlobIdHigh;
         using TLogoBlobIdLow = NLogoBlobIndex::TLogoBlobIdLow;
+        using TForm = std::variant<TSplitIndex, TPackedLogoBlobSstIndex>;
+        using TFormIterator = std::variant<TSplitIndex::TIterator, TPackedLogoBlobSstIndex::TIterator>;
 
         TRecIndex(TVDiskContextPtr vctx)
-            : TSplitIndex(TMemoryConsumer(vctx->SstIndex))
+            : Consumer(vctx->SstIndex)
+            , Policy(vctx->SstIndexFormPolicy)
+            , Form(std::in_place_type<TSplitIndex>, Consumer)
         {}
 
         bool IsLoaded() const {
-            return !IndexLow.empty();
+            return NumElements != 0;
         }
 
+        // Elements, FirstKey and LastKey are cached at load: level seeks compare keys with the first and last keys
+        // of SSTs that are mostly not in the cache, and getting them from the index takes dependent loads (and a
+        // decode for the packed form).
         ui64 Elements() const {
             Y_DEBUG_ABORT_UNLESS(IsLoaded());
-            return IndexLow.size();
+            return NumElements;
+        }
+
+        const TKeyLogoBlob& FirstKey() const {
+            return First;
+        }
+
+        const TKeyLogoBlob& LastKey() const {
+            return Last;
+        }
+
+        // the split index, or nullptr for the packed form
+        const TSplitIndex* GetSplit() const {
+            return std::get_if<TSplitIndex>(&Form);
+        }
+
+        // the packed form, or nullptr for the split index
+        const TPackedLogoBlobSstIndex* GetPacked() const {
+            return std::get_if<TPackedLogoBlobSstIndex>(&Form);
+        }
+
+        // an iterator over whichever form this index holds
+        TFormIterator MakeIterator() const {
+            static_assert(std::variant_size_v<TForm> == 2);
+            if (const auto* split = std::get_if<0>(&Form)) {
+                return TFormIterator(std::in_place_index<0>, split);
+            }
+            return TFormIterator(std::in_place_index<1>, std::get_if<1>(&Form));
         }
 
         void LoadLinearIndex(const TTrackableVector<TRec>& linearIndex) {
@@ -56,31 +104,53 @@ namespace NKikimr {
                 return;
             }
 
-            IndexHigh.clear();
-            IndexHigh.reserve(linearIndex.size());
-            IndexLow.clear();
-            IndexLow.reserve(linearIndex.size());
+            NumElements = linearIndex.size();
+            First = linearIndex.front().GetKey();
+            Last = linearIndex.back().GetKey();
 
-            for (const auto& rec : linearIndex) {
-                Append(rec.GetKey(), rec.GetMemRec());
+            if (Policy == ESstIndexFormPolicy::Packed) {
+                Form.emplace<TPackedLogoBlobSstIndex>(Consumer, linearIndex);
+                return;
             }
 
-            IndexHigh.shrink_to_fit();
+            auto& split = Form.emplace<TSplitIndex>(Consumer);
+            split.IndexHigh.reserve(linearIndex.size());
+            split.IndexLow.reserve(linearIndex.size());
+
+            for (const auto& rec : linearIndex) {
+                split.Append(rec.GetKey(), rec.GetMemRec());
+            }
+
+            split.IndexHigh.shrink_to_fit();
         }
 
         void SaveLinearIndex(TTrackableVector<TRec>* linearIndex) const {
-            if (IndexLow.empty()) {
+            if (const auto* packed = GetPacked()) {
+                packed->Save(linearIndex);
+                return;
+            }
+
+            const TSplitIndex& split = *GetSplit();
+            if (split.IndexLow.empty()) {
                 return;
             }
 
             linearIndex->clear();
-            linearIndex->reserve(IndexLow.size());
+            linearIndex->reserve(split.IndexLow.size());
 
-            TIterator it(this);
+            TSplitIndex::TIterator it(&split);
             for (it.SeekToFirst(); it.Valid(); it.Next()) {
                 linearIndex->emplace_back(it.GetKey(), it.GetMemRec());
             }
         }
+
+    private:
+        const TMemoryConsumer Consumer;
+        const ESstIndexFormPolicy Policy;
+        TForm Form;
+        ui64 NumElements = 0;
+        TKeyLogoBlob First;
+        TKeyLogoBlob Last;
     };
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -271,8 +341,8 @@ namespace NKikimr {
 
         ui64 GetFirstLsn() const { return Info.FirstLsn; }
         ui64 GetLastLsn() const { return Info.LastLsn; }
-        TKey FirstKey() const;
-        TKey LastKey() const;
+        using TRecIndex<TKey, TMemRec>::FirstKey;
+        using TRecIndex<TKey, TMemRec>::LastKey;
 
         // append cur seg chunk ids (index and data) to the vector
         void FillInChunkIds(TVector<ui32> &vec) const {

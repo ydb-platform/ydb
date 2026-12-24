@@ -191,12 +191,25 @@ namespace NKikimr {
             --Pos;
         }
 
-        TKeyLogoBlob GetCurKey() const {
+        // not inlined, so that the decoding does not make the split-index path of the LogoBlob TMemIterator too big
+        // to inline
+        Y_NO_INLINE TKeyLogoBlob GetCurKey() const {
             Y_DEBUG_ABORT_UNLESS(Valid());
             return Index->KeyAt(*High, Pos);
         }
 
-        TMemRecLogoBlob GetMemRec() const {
+        struct TRawKey {
+            ui64 Raw[3];
+        };
+
+        // GetCurKey for the LogoBlob TMemIterator, see there
+        Y_NO_INLINE TRawKey GetCurKeyRaw() const {
+            Y_DEBUG_ABORT_UNLESS(Valid());
+            const ui64* raw = Index->KeyAt(*High, Pos).LogoBlobID().GetRaw();
+            return {{raw[0], raw[1], raw[2]}};
+        }
+
+        Y_NO_INLINE TMemRecLogoBlob GetMemRec() const {
             Y_DEBUG_ABORT_UNLESS(Valid());
             return Index->MemRecAt(Pos);
         }
@@ -212,7 +225,7 @@ namespace NKikimr {
             Prev();
         }
 
-        void Seek(const TKeyLogoBlob& key) {
+        Y_NO_INLINE void Seek(const TKeyLogoBlob& key) {
             const TLogoBlobID id = key.LogoBlobID();
             const TRecHigh keyHigh(id);
 

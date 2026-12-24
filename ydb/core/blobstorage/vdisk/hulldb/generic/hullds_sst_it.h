@@ -121,39 +121,94 @@ namespace NKikimr {
         }
     };
 
+    // Iterates whichever form the SST's index holds. Visit dispatches with one test of the variant index, not with
+    // std::visit, which libc++ implements with a table of function pointers that the compiler does not always fold
+    // away; the variant is never valueless. The packed accessors are not inlined, so the split path stays small.
     template <>
-    class TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>::TMemIterator : private NLogoBlobIndex::TSplitIndex::TIterator {
-        using TBase = NLogoBlobIndex::TSplitIndex::TIterator;
+    class TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>::TMemIterator {
         using TLevelSegment = ::NKikimr::TLevelSegment<TKeyLogoBlob, TMemRecLogoBlob>;
+        using TIterators = TRecIndex<TKeyLogoBlob, TMemRecLogoBlob>::TFormIterator;
+
+        const TLevelSegment* Segment = nullptr;
+        TIterators It; // default: a split iterator over no index, i.e. invalid
+
+        template <class TFunc>
+        decltype(auto) Visit(TFunc&& f) const {
+            static_assert(std::variant_size_v<TIterators> == 2);
+            Y_ASSUME(std::get_if<0>(&It) || std::get_if<1>(&It));
+            if (const auto* it = std::get_if<0>(&It)) {
+                return f(*it);
+            }
+            return f(*std::get_if<1>(&It));
+        }
+
+        template <class TFunc>
+        decltype(auto) Visit(TFunc&& f) {
+            static_assert(std::variant_size_v<TIterators> == 2);
+            Y_ASSUME(std::get_if<0>(&It) || std::get_if<1>(&It));
+            if (auto* it = std::get_if<0>(&It)) {
+                return f(*it);
+            }
+            return f(*std::get_if<1>(&It));
+        }
 
     public:
         TMemIterator(const TLevelSegment* segment)
-            : TBase(segment)
+            : Segment(segment)
+            , It(segment->MakeIterator())
         {}
 
         TMemIterator() = default;
 
-        using TBase::GetMemRec;
-        using TBase::Next;
-        using TBase::Prev;
-        using TBase::Seek;
-        using TBase::SeekToFirst;
-        using TBase::SeekToLast;
-        using TBase::Valid;
+        bool Valid() const {
+            return Visit([](const auto& it) { return it.Valid(); });
+        }
 
+        void Next() {
+            Visit([](auto& it) { it.Next(); });
+        }
+
+        void Prev() {
+            Visit([](auto& it) { it.Prev(); });
+        }
+
+        void Seek(const TKeyLogoBlob& key) {
+            Visit([&](auto& it) { it.Seek(key); });
+        }
+
+        void SeekToFirst() {
+            Visit([](auto& it) { it.SeekToFirst(); });
+        }
+
+        void SeekToLast() {
+            Visit([](auto& it) { it.SeekToLast(); });
+        }
+
+        // The packed key comes back as three words, so that both branches join with the key in registers; a
+        // TKeyLogoBlob returned from the out-of-line call would land in a stack temporary that the split branch also
+        // writes, and the caller's wider load of it misses store forwarding.
         TKeyLogoBlob GetCurKey() const {
-            return GetKey();
+            static_assert(std::variant_size_v<TIterators> == 2);
+            if (const auto* it = std::get_if<0>(&It)) {
+                return it->GetKey();
+            }
+            const auto raw = std::get_if<1>(&It)->GetCurKeyRaw();
+            return TKeyLogoBlob(TLogoBlobID(raw.Raw[0], raw.Raw[1], raw.Raw[2]));
+        }
+
+        TMemRecLogoBlob GetMemRec() const {
+            return Visit([](const auto& it) { return it.GetMemRec(); });
         }
 
         template <bool Forward = true, class TRecordMerger>
         void PutToMergerAndAdvance(TRecordMerger* merger) {
-            const auto* segment = GetSstPtr();
-            merger->AddFromSegment(GetMemRec(), segment->GetOutbound(), GetCurKey(), segment->Info.LastLsn, segment);
+            merger->AddFromSegment(GetMemRec(), Segment->GetOutbound(), GetCurKey(), Segment->Info.LastLsn, Segment);
             AdvanceHullIterator<Forward>(*this);
         }
 
         bool operator == (const TMemIterator& it) const {
-            return TBase::operator==(it);
+            Y_ABORT_UNLESS(Segment == it.Segment);
+            return It == it.It;
         }
 
         TDiskDataExtractor* GetDiskData(TDiskDataExtractor* extr) const {
@@ -161,29 +216,12 @@ namespace NKikimr {
         }
 
         const TLevelSegment* GetSstPtr() const {
-            return static_cast<const TLevelSegment*>(GetIndex());
+            return Segment;
         }
 
         const TDiskPart* GetOutbound() const {
-            return GetSstPtr()->GetOutbound();
+            return Segment->GetOutbound();
         }
     };
-
-    ////////////////////////////////////////////////////////////////////////////
-    // TLevelSegment methods
-    ////////////////////////////////////////////////////////////////////////////
-    template <class TKey, class TMemRec>
-    TKey TLevelSegment<TKey, TMemRec>::FirstKey() const {
-        TMemIterator it(this);
-        it.SeekToFirst();
-        return it.GetCurKey();
-    }
-
-    template <class TKey, class TMemRec>
-    TKey TLevelSegment<TKey, TMemRec>::LastKey() const {
-        TMemIterator it(this);
-        it.SeekToLast();
-        return it.GetCurKey();
-    }
 
 } // NKikimr

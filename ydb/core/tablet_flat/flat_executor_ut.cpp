@@ -10975,7 +10975,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
             }
         }
 
-        void OnRedoCommit(ui32, ui64, TRowVersion) override {}
+        void OnRedoCommit(ui32, ui64, TRowVersion, bool) override {}
         void OnRedoRemove(ui32, ui64) override {}
 
         void OnTruncate(ui32 table) override {

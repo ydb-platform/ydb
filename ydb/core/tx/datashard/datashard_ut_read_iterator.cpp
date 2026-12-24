@@ -7567,11 +7567,14 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         TTestHelper Helper;
         ui64 ReadId = 0;
 
-        static TServerSettings Configure(TPortManager& ports) {
+        static TServerSettings Configure(TPortManager& ports, bool follower) {
             TServerSettings settings(ports.GetPort(2134));
             settings.SetDomainName("Root").SetEnableHnswIndex(true).SetEnableForceImmediateEffectsExecution(true).SetUseRealThreads(false).SetNeedStatsCollectors(true);
             settings.AppConfig = std::make_shared<NKikimrConfig::TAppConfig>();
             settings.FeatureFlags.SetEnableUnsafeTruncateTable(true);
+            if (follower) {
+                settings.SetEnableFollowerStats(false);
+            }
             settings.AppConfig->MutableMemoryControllerConfig()->SetSharedCacheMinBytes(64_MB);
             settings.AppConfig->MutableMemoryControllerConfig()->SetSharedCacheMaxBytes(64_MB);
             return settings;
@@ -7579,7 +7582,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
 
         explicit THnswLifecycleFixture(bool follower = false, bool annotate = true,
                 bool shadow = false, ui64 minRows = 1)
-            : Helper(Configure(Ports), 1, follower)
+            : Helper(Configure(Ports, follower), 1, follower)
         {
             TVector<TShardedTableOptions::TColumn> columns = {{"key", "Uint32", true, false}, {"label", "Uint32", false, false},
                                                              {"emb", "String", false, false}};
@@ -9363,6 +9366,16 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         warm(1);
         UNIT_ASSERT(follower);
         const auto tid = follower->GetUserTables().begin()->second->LocalTid;
+
+        // The idle follower must release its graph even without stats ticks.
+        const std::weak_ptr<THnswIndex> idle = follower->GetHnswIndex(tid, 3, fixture.Settings(), false);
+        UNIT_ASSERT(!idle.expired());
+        runtime.GetAppData().FeatureFlags.SetEnableHnswIndex(false);
+        runtime.SimulateSleep(TDuration::Seconds(6));
+        UNIT_ASSERT(idle.expired());
+        runtime.GetAppData().FeatureFlags.SetEnableHnswIndex(true);
+        warm(1);
+
         const auto first = follower->GetHnswIndex(tid, 3, fixture.Settings(), false);
         UNIT_ASSERT(first);
         UNIT_ASSERT_VALUES_EQUAL(first->Size(), 3u);

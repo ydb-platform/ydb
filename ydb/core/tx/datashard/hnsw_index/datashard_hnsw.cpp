@@ -37,7 +37,11 @@ namespace NKikimr::NDataShard {
             }
 
             TInitialState Prepare(IDriver*, TIntrusiveConstPtr<TScheme>) override {
-                return {Failed ? EScan::Final : EScan::Feed, {}};
+                return {CanScan() ? EScan::Feed : EScan::Final, {}};
+            }
+
+            bool CanScan() const {
+                return !Failed && (!Cancelled || !Cancelled->load(std::memory_order_relaxed));
             }
 
             EScan Seek(TLead& lead, ui64 seq) override {
@@ -244,8 +248,10 @@ namespace NKikimr::NDataShard {
         }
     }
 
-    void TDataShard::OnRedoCommit(ui32 localTid, ui64, TRowVersion) {
-        InvalidateFollowerHnswTable(localTid);
+    void TDataShard::OnRedoCommit(ui32 localTid, ui64, TRowVersion, bool mayHaveRowUpdates) {
+        if (mayHaveRowUpdates) {
+            InvalidateFollowerHnswTable(localTid);
+        }
     }
 
     void TDataShard::OnTruncate(ui32 localTid) {
@@ -283,7 +289,7 @@ namespace NKikimr::NDataShard {
         bool IsKeyedOperation() const override { return false; }
 
         bool Execute(TTransactionContext& txc, const TActorContext&) override {
-            if (!Self->IsFollower() || !Self->CanBuildHnswIndex()
+            if (!Scan->CanScan() || !Self->IsFollower() || !Self->CanBuildHnswIndex()
                     || !Self->IsHnswBuildCurrent(LocalTid, Token, IndexId)
                     || !txc.DB.GetScheme().GetTableInfo(LocalTid)) {
                 return true;
@@ -451,10 +457,14 @@ namespace NKikimr::NDataShard {
         bool IsKeyedOperation() const override { return false; }
 
         bool Execute(TTransactionContext& txc, const TActorContext&) override {
-            if (auto* entry = Self->FindHnswIndexEntry(LocalTid, IndexId)) {
-                entry->RebuildScheduled = false;
+            auto* cached = Self->FindHnswIndexEntry(LocalTid, IndexId);
+            if (cached) {
+                cached->RebuildScheduled = false;
             }
             if (!Self->CanBuildHnswIndex()) {
+                if (cached && Self->HnswCacheMemoryTracker) {
+                    Self->HnswCacheMemoryTracker->ResetDemand(cached->MemoryOwner);
+                }
                 return true;
             }
             TUserTable::TCPtr table;
@@ -471,7 +481,6 @@ namespace NKikimr::NDataShard {
                     || metadata->Settings.vector_type() != Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT) {
                 return true;
             }
-            auto* cached = Self->FindHnswIndexEntry(LocalTid, IndexId);
             if (!cached) {
                 return true;
             }
@@ -634,6 +643,10 @@ namespace NKikimr::NDataShard {
         auto* entry = GetOrCreateHnswIndexEntry(localTid, indexId);
         if (!entry || entry->Building || entry->RebuildScheduled || entry->Index) {
             return;
+        }
+        if (IsFollower()) {
+            // Pending builds need cleanup even before the first graph exists.
+            SchedulePeriodicWakeup();
         }
         if (HnswCacheMemoryTracker) {
             RearmHnswBuildAfterEviction(*entry);

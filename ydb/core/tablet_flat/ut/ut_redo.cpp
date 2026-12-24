@@ -93,7 +93,7 @@ Y_UNIT_TEST_SUITE(Redo) {
                 << version.TxId << " " << txId << " " << savepoint);
         }
 
-        void OnRedoCommit(ui32 table, ui64 txId, TRowVersion version) override {
+        void OnRedoCommit(ui32 table, ui64 txId, TRowVersion version, bool) override {
             UNIT_ASSERT_VALUES_EQUAL(table, 1);
             Record("commit", TStringBuilder() << "commit " << txId << " " << version.Step << " " << version.TxId);
         }
@@ -161,6 +161,42 @@ Y_UNIT_TEST_SUITE(Redo) {
         player.Replay(redo);
         UNIT_ASSERT_VALUES_EQUAL(observer.Events.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(sink.Applied.size(), 2);
+    }
+
+    Y_UNIT_TEST(CommitObserverDistinguishesLocksFromRowUpdates) {
+        struct TCommitObserver : IRedoObserver {
+            TVector<std::pair<ui64, bool>> Commits;
+
+            void OnRedoUpdate(ui32, ERowOp, TArrayRef<const TRawTypeValue>, TArrayRef<const TUpdateOp>,
+                    TArrayRef<const NPageCollection::TMemGlob>, TRowVersion, ui64, ui32) override {}
+
+            void OnRedoCommit(ui32, ui64 txId, TRowVersion, bool mayHaveRowUpdates) override {
+                Commits.emplace_back(txId, mayHaveRowUpdates);
+            }
+
+            void OnRedoRemove(ui32, ui64) override {}
+        } observer;
+
+        constexpr ui32 table = 1;
+        const auto key = NScheme::TUint64::TInstance(17);
+        TDbExec leader;
+        leader.ToLine().Begin().Apply(*TAlter()
+            .AddTable("test", table)
+            .AddColumn(table, "key", 1, ETypes::Uint64, false, false)
+            .AddColumnToKey(table, 1)).Commit();
+        leader.ToLine().Begin();
+        leader->LockRowTx(table, ELockMode::Exclusive, {key}, 41);
+        leader->LockRowTx(table, ELockMode::Exclusive, {key}, 42);
+        leader.ToLine().WriteTx(42).PutN(table, 18_u64).Commit();
+        leader.ToLine().Begin().WriteVer({2, 1}).CommitTx(table, 41).CommitTx(table, 42).Commit();
+
+        TDbExec follower;
+        ui32 step = 0;
+        for (const auto& change : leader.GetLog()) {
+            follower.To(++step).Cleanup()->RollUp(change->Stamp, change->Scheme, change->Redo, {}, {}, &observer);
+        }
+        const TVector<std::pair<ui64, bool>> expected{{41, false}, {42, true}};
+        UNIT_ASSERT_VALUES_EQUAL(observer.Commits, expected);
     }
 
     Y_UNIT_TEST(PlayerObserverLegacy) {

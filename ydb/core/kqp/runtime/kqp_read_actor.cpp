@@ -17,10 +17,12 @@
 #include <ydb/core/protos/query_stats.pb.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/range_ops.h>
+#include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/actorlib_impl/long_timer.h>
 
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_impl.h>
+#include <ydb/library/yql/dq/actors/dq.h>
 
 #include <library/cpp/threading/hot_swap/hot_swap.h>
 #include <ydb/library/actors/core/interconnect.h>
@@ -445,6 +447,8 @@ public:
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvDataShard::TEvReadResult, HandleRead);
                 hFunc(TEvTxProxySchemeCache::TEvResolveKeySetResult, HandleResolve);
+                hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleSnapshotDatabase);
+                hFunc(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult, HandleReadSnapshot);
                 hFunc(TEvPipeCache::TEvDeliveryProblem, HandleError);
                 hFunc(TEvRetryShard, HandleRetry);
                 IgnoreFunc(TEvInterconnect::TEvNodeConnected);
@@ -527,6 +531,9 @@ public:
     }
 
     bool StartShards() {
+        if (WaitingForSnapshot) {
+            return true;
+        }
         const ui32 maxAllowedInFlight = Settings->GetSorted() || Settings->GetIsBatch() ? 1 : MaxInFlight;
         YDB_LOG_DEBUG("Computed effective max in-flight shard count",
             {"logPrefix", this->LogPrefix},
@@ -846,6 +853,20 @@ public:
             return;
         }
 
+        if (UseFollowers && newShards.size() > 1 && Settings->HasVectorTopK()
+                && Settings->GetVectorTopK().HasHnswEfSearch()) {
+            // Posting rows can move between shards. Read them at one snapshot
+            // on the leaders, including when a previously read shard splits.
+            Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
+            HasEstablishedPipe.clear();
+            PipeCacheId = MainPipeCacheId;
+            UseFollowers = false;
+            Snapshot = state->FollowerSnapshot;
+            if (!Snapshot.IsValid()) {
+                ResolveSnapshotDatabase(request->ResultSet.front().DomainInfo);
+            }
+        }
+
         YQL_ENSURE(!newShards.empty());
         if (!state->IsFake) {
             Counters->IteratorsReadSplits->Add(newShards.size() - 1);
@@ -882,6 +903,56 @@ public:
                 {"event", "shardQueueAfterResolve"},
                 {"shardStates", sb});
         }
+        StartShards();
+    }
+
+    void ResolveSnapshotDatabase(const NSchemeCache::TDomainInfo::TPtr& domainInfo) {
+        WaitingForSnapshot = true;
+        if (Settings->GetDatabase()) {
+            AcquireReadSnapshot(Settings->GetDatabase());
+            return;
+        }
+        // Legacy requests can omit the database even for tables in a subdomain.
+        if (!domainInfo) {
+            RuntimeError("Cannot determine the database for the HNSW posting read",
+                NDqProto::StatusIds::SCHEME_ERROR);
+            return;
+        }
+        auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
+        request->DatabaseName = AppData()->DomainsInfo->GetDomain()->Name;
+        auto& entry = request->ResultSet.emplace_back();
+        entry.TableId = TTableId(domainInfo->DomainKey);
+        entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByTableId;
+        entry.Operation = NSchemeCache::TSchemeCacheNavigate::EOp::OpPath;
+        entry.RedirectRequired = false;
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release()));
+    }
+
+    void HandleSnapshotDatabase(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        const auto& request = *ev->Get()->Request;
+        if (request.ErrorCount || request.ResultSet.empty() || request.ResultSet.front().Path.empty()) {
+            RuntimeError("Cannot resolve the database for the HNSW posting read",
+                NDqProto::StatusIds::SCHEME_ERROR);
+            return;
+        }
+        AcquireReadSnapshot(CanonizePath(request.ResultSet.front().Path));
+    }
+
+    void AcquireReadSnapshot(const TString& database) {
+        Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()),
+            new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(database, {TableId}));
+    }
+
+    void HandleReadSnapshot(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult::TPtr& ev) {
+        auto& result = *ev->Get();
+        if (result.Status != Ydb::StatusIds::SUCCESS) {
+            RuntimeError("Cannot acquire a snapshot for the HNSW posting read",
+                NYql::NDq::YdbStatusToDqStatus(result.Status), result.Issues);
+            return;
+        }
+        Snapshot = IKqpGateway::TKqpSnapshot(result.Snapshot.Step, result.Snapshot.TxId);
+        SnapshotHandle = std::move(result.SnapshotHandle);
+        WaitingForSnapshot = false;
         StartShards();
     }
 
@@ -1928,6 +1999,8 @@ private:
     TReadLockInfo LockInfo;
 
     IKqpGateway::TKqpSnapshot Snapshot;
+    TSnapshotHandle SnapshotHandle;
+    bool WaitingForSnapshot = false;
 
     ui32 MaxInFlight = 1024;
     TString LogPrefix;

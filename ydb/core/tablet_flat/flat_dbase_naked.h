@@ -770,6 +770,11 @@ namespace NTable {
             Stats.MemTableBytes += wrap->GetMemSize();
         }
 
+        bool MayHaveTxRowUpdates(ui32 tid, ui64 txId)
+        {
+            return Get(tid, true)->MayHaveTxRowUpdates(txId);
+        }
+
         void DoRemoveTx(ui32 tid, ui64 txId)
         {
             auto &wrap = Touch(tid);

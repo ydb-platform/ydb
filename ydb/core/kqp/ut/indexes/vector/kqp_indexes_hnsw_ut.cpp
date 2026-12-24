@@ -86,6 +86,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         THashMap<TActorId, TActorId> selectedCaches;
         THashSet<ui32> followers;
         TActorId reader;
+        std::optional<TRowVersion> postingSnapshot;
         std::optional<ui64> firstReadId;
         bool firstResult = false;
         bool secondDropped = false;
@@ -104,15 +105,21 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                 const auto* read = dynamic_cast<const TEvDataShard::TEvRead*>(forward.Ev.Get());
                 if (read && read->Record.HasVectorTopK() && read->Record.GetVectorTopK().HasHnswIndexId()) {
                     const auto cache = ev->GetRecipientRewrite();
-                    UNIT_ASSERT_VALUES_EQUAL(vectorCaches.contains(cache), stale);
+                    UNIT_ASSERT_VALUES_EQUAL(vectorCaches.contains(cache), stale && !RetryAcrossShards);
                     const auto [it, inserted] = selectedCaches.emplace(ev->Sender, cache);
                     UNIT_ASSERT(inserted || it->second == cache);
                     if (stale && RetryAcrossShards && !retried) {
+                        UNIT_ASSERT(read->Record.HasSnapshot());
+                        const auto& snapshot = read->Record.GetSnapshot();
+                        const TRowVersion version(snapshot.GetStep(), snapshot.GetTxId());
+                        if (!postingSnapshot) {
+                            postingSnapshot = version;
+                        }
+                        UNIT_ASSERT_VALUES_EQUAL(version, *postingSnapshot);
                         reader = ev->Sender;
                         if (forward.TabletId == postingShards.front()) {
                             firstReadId = read->Record.GetReadId();
                         } else if (forward.TabletId == postingShards.back()) {
-                            UNIT_ASSERT_C(!read->Record.HasSnapshot(), "A different shard supplied the snapshot");
                             if (!secondDropped) {
                                 secondDropped = true;
                                 retrySecondShard();
@@ -128,7 +135,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                     && ev->GetRecipientRewrite() == reader) {
                 const auto& result = ev->Get<TEvDataShard::TEvReadResult>()->Record;
                 if (firstReadId == result.GetReadId() && result.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS) {
-                    UNIT_ASSERT(result.HasSnapshot() && result.GetFinished());
+                    UNIT_ASSERT(result.GetFinished());
                     firstResult = true;
                     retrySecondShard();
                 }
@@ -141,7 +148,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                 if (read.HasVectorTopK() && read.GetVectorTopK().HasHnswIndexId()) {
                     const auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ev->GetRecipientRewrite()));
                     if (shard && shard->IsFollower()) {
-                        UNIT_ASSERT(stale);
+                        UNIT_ASSERT(stale && !RetryAcrossShards);
                         followers.insert(shard->FollowerId());
                     }
                 }
@@ -150,20 +157,43 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         });
         Y_DEFER { runtime.SetObserverFunc(observer); };
 
+        const TString searchQuery = R"(
+            SELECT pk FROM `/Root/HnswRouting` VIEW idx
+            ORDER BY Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([1.0f, 0.0f])) LIMIT 1;
+        )";
         auto search = [&](const TTxSettings& tx) {
-            const auto result = kikimr.RunCall([&] { return session.ExecuteDataQuery(R"(
-                SELECT pk FROM `/Root/HnswRouting` VIEW idx
-                ORDER BY Knn::EuclideanDistance(emb, Knn::ToBinaryStringFloat([1.0f, 0.0f])) LIMIT 1;
-            )", TTxControl::BeginTx(tx).CommitTx()).ExtractValueSync(); });
+            const auto result = kikimr.RunCall([&] {
+                return session.ExecuteDataQuery(searchQuery, TTxControl::BeginTx(tx).CommitTx()).ExtractValueSync();
+            });
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), "[[1u]]");
         };
-        for (ui32 i = 0; i < 48 && followers.size() < 2; ++i) {
+        if (RetryAcrossShards) {
             search(TTxSettings::StaleRO());
-            runtime.SimulateSleep(TDuration::MilliSeconds(200));
+            UNIT_ASSERT(retried);
+
+            // Legacy requests have no database in their execution context.
+            auto& enableLegacySnapshots = runtime.GetAppData().EnableMvccSnapshotWithLegacyDomainRoot;
+            const bool saved = std::exchange(enableLegacySnapshots, false);
+            Y_DEFER { enableLegacySnapshots = saved; };
+            const auto sender = runtime.AllocateEdgeActor();
+            auto request = MakeSQLRequest(searchQuery);
+            request->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_stale_read_only();
+            runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
+            const auto reply = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender);
+            const auto& record = reply->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(record.GetYdbStatus(), Ydb::StatusIds::SUCCESS, record.GetResponse().DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(record.GetResponse().YdbResultsSize(), 1);
+            const auto& result = record.GetResponse().GetYdbResults(0);
+            UNIT_ASSERT_VALUES_EQUAL(result.rows_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result.rows(0).items(0).uint64_value(), 1u);
+        } else {
+            for (ui32 i = 0; i < 48 && followers.size() < 2; ++i) {
+                search(TTxSettings::StaleRO());
+                runtime.SimulateSleep(TDuration::MilliSeconds(200));
+            }
+            UNIT_ASSERT_GE(followers.size(), 2u);
         }
-        UNIT_ASSERT_GE(followers.size(), 2u);
-        UNIT_ASSERT(!RetryAcrossShards || retried);
         stale = false;
         const size_t reads = selectedCaches.size();
         search(TTxSettings::SnapshotRO());

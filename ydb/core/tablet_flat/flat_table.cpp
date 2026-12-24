@@ -1188,6 +1188,38 @@ bool TTable::HasTxData(ui64 txId) const
     return TxDataRefs.contains(txId) || TxStatusRefs.contains(txId);
 }
 
+bool TTable::MayHaveTxRowUpdates(ui64 txId) const
+{
+    const auto refs = TxDataRefs.find(txId);
+    if (refs == TxDataRefs.end()) {
+        return false;
+    }
+
+    size_t remaining = refs->second;
+    const auto hasUpdates = [&](const TMemTable& mem) {
+        const auto& stats = mem.GetTxIdStats();
+        const auto it = stats.find(txId);
+        if (it == stats.end()) {
+            return false;
+        }
+        --remaining;
+        return it->second.HasRowUpdates;
+    };
+    if (Mutable && hasUpdates(*Mutable)) {
+        return true;
+    }
+    for (const auto& mem : Frozen) {
+        if (!remaining) {
+            break;
+        }
+        if (hasUpdates(*mem)) {
+            return true;
+        }
+    }
+    // Part statistics may account for both locks and row updates.
+    return remaining != 0;
+}
+
 bool TTable::HasCommittedTx(ui64 txId) const
 {
     return CommittedTransactions.Find(txId);

@@ -131,8 +131,8 @@ public:
             return false;
         }
 
-        // A single covered, unprefixed search reads the mutable posting table
-        // only. Other reads in the same execution may require a shared snapshot.
+        // A single covered, unprefixed search can defer the snapshot decision
+        // until its read actor knows which posting shards it will read.
         bool hasSearch = false;
         for (const auto& task : TasksGraph.GetTasks()) {
             if ((task.Meta.Reads && !task.Meta.Reads->empty()) || task.Meta.Writes) {

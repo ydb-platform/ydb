@@ -2100,8 +2100,8 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             }
         });
         auto sendDeliveryProblem = [&] {
-            runtime.Send(new IEventHandle(buffer, MakePipePerNodeCacheID(false),
-                new TEvPipeCache::TEvDeliveryProblem(coordinator, delivery == EProposalDelivery::NotDelivered),
+            runtime.Send(IEventHandle::Create(buffer, MakePipePerNodeCacheID(false),
+                NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(coordinator, delivery == EProposalDelivery::NotDelivered),
                 0, subscription), 0, true);
         };
         if (delivery == EProposalDelivery::ShardConfirmed) {
@@ -2463,8 +2463,8 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         } else {
             // A disconnect before Ready loses the notification, not the rejected write.
             const bool notDelivered = delivery == EImmediateDelivery::NotDelivered || mergeAfterNotDelivered;
-            runtime.Send(new IEventHandle(buffer, MakePipePerNodeCacheID(false),
-                new TEvPipeCache::TEvDeliveryProblem(source, notDelivered), 0, subscription), 0, true);
+            runtime.Send(IEventHandle::Create(buffer, MakePipePerNodeCacheID(false),
+                NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(source, notDelivered), 0, subscription), 0, true);
         }
 
         if (readyFirst || latePrepareOverload) {
@@ -2886,8 +2886,8 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             } else {
                 // Lose both fatal replies. The original shard is gone, the other one has completed T1.
                 for (ui64 shard : shards) {
-                    runtime.Send(new IEventHandle(buffer, MakePipePerNodeCacheID(false),
-                        new TEvPipeCache::TEvDeliveryProblem(shard, /* connected */ shard != first,
+                    runtime.Send(IEventHandle::Create(buffer, MakePipePerNodeCacheID(false),
+                        NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(shard, /* connected */ shard != first,
                             /* notDelivered */ shard == first, /* isDeleted */ shard == first),
                         0, attempts.front().Subscriptions.at(shard)), 0, true);
                 }
@@ -2976,8 +2976,8 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         });
         auto commit = kikimr.RunInThreadPool([&] { return tx->Commit().ExtractValueSync(); });
         auto disconnect = [&](const TAttempt& attempt, ui64 tabletId) {
-            runtime.Send(new IEventHandle(buffer, MakePipePerNodeCacheID(false),
-                new TEvPipeCache::TEvDeliveryProblem(tabletId, false), 0, attempt.Subscriptions.at(tabletId)), 0, true);
+            runtime.Send(IEventHandle::Create(buffer, MakePipePerNodeCacheID(false),
+                NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tabletId, false), 0, attempt.Subscriptions.at(tabletId)), 0, true);
         };
         if (partialPrepare) {
             // Let A prepare in each attempt, but hold both of B's PREPARED replies.
@@ -3078,8 +3078,8 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             if (scenario == ECommitRetryCase::DelayedCoordinatorRestart) {
                 // T1's outcome is still unknown when T2 starts. Its late refusal must not cancel T2.
                 disconnects.Stop();
-                runtime.Send(new IEventHandle(buffer, MakePipePerNodeCacheID(false),
-                    new TEvPipeCache::TEvDeliveryProblem(coordinator, false), 0, subscription), 0, true);
+                runtime.Send(IEventHandle::Create(buffer, MakePipePerNodeCacheID(false),
+                    NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(coordinator, false), 0, subscription), 0, true);
                 runtime.WaitFor("second proposal", [&] { return !proposals.empty(); });
             }
             runtime.Send(buffer, edge, new TEvTxProxy::TEvProposeTransactionStatus(
@@ -3174,8 +3174,8 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 runtime.Send(new IEventHandle(buffer, ack->Sender, new TEvDataShard::TEvProposeTransactionAttachResult(
                     first, attempts.front().TxId, NKikimrProto::NODATA), 0, firstAttachCookie), 0, true);
                 disconnect(attempts.front(), first);
-                // Model a delayed NODATA from before Stored. A second attach to the
-                // same TxId is already in flight when the first reply arrives.
+                // Inject a stale NODATA for the same TxId. The newer attach cookie
+                // must prevent this reply from closing the current attempt's stream.
                 ack->Get()->Record.SetStatus(NKikimrProto::NODATA);
                 disconnect(attempts.back(), first);
                 runtime.WaitFor("second attach to T2", [&] { return attach.size() == 2; }, TDuration::Seconds(30));

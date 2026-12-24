@@ -5207,7 +5207,7 @@ public:
                 YDB_LOG_ENSURE(AppData()->FeatureFlags.GetEnableDataShardLocksTransferOnSplit());
                 CommitRetryInfo.emplace();
                 // TODO: Avoid extra TxId allocations and round trips to the TxAllocator.
-                Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
+                Send(MakeTxProxyID(), NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>());
             } else if (IsImmediateCommit) {
                 TxManager->StartExecute();
                 return ImmediateCommit();
@@ -5355,8 +5355,8 @@ public:
         // Invalidate both the failed subscription and any in-flight attach.
         *subscription = ++CommitRetryInfo->LastIssuedSubscriptionCookie;
         ++state.Cookie;
-        TlsActivationContext->Schedule(state.ReattachInfo.Delay, new IEventHandle(SelfId(), SelfId(),
-            new TEvPrivate::TEvReattachToShard(tabletId), 0, *TxId));
+        TlsActivationContext->Schedule(state.ReattachInfo.Delay, IEventHandle::Create(SelfId(), SelfId(),
+            NActors::NewEvent<TEvPrivate::TEvReattachToShard>(tabletId), 0, *TxId));
     }
 
     void FinishCommitShard(ui64 shardId, bool receivedReply) {
@@ -5453,15 +5453,15 @@ public:
         // The first PREPARE can reuse the executer's unused TxId after a split or merge.
         if (IsImmediateCommit) {
             if (backoff) {
-                Schedule(CalculateNextAttemptDelay(MessageSettings, CommitRetryInfo->Attempts), new TEvents::TEvWakeup());
+                Schedule(CalculateNextAttemptDelay(MessageSettings, CommitRetryInfo->Attempts), NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 StartResolveRound();
             }
         } else if (backoff) {
             TlsActivationContext->Schedule(CalculateNextAttemptDelay(MessageSettings, CommitRetryInfo->Attempts),
-                new IEventHandle(MakeTxProxyID(), SelfId(), new TEvTxUserProxy::TEvAllocateTxId));
+                IEventHandle::Create(MakeTxProxyID(), SelfId(), NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>()));
         } else {
-            Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
+            Send(MakeTxProxyID(), NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>());
         }
     }
 

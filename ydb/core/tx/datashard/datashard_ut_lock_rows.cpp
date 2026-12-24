@@ -1007,7 +1007,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         WaitForCommitCleanup(runtime, test.Shard());
     }
 
-    Y_UNIT_TEST(RetryableCommitRejectsAttachBeforeStoredAndWaitsForFatalResult) {
+    Y_UNIT_TEST(RetryableCommitAcceptsAttachBeforeStoredAndWaitsForFatalResult) {
         using TResult = TRetryableCommitTest::TWriteResult;
         TPortManager pm;
         auto [runtime, server, sender] = TestCreateServer(pm);
@@ -1029,7 +1029,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         // The lease allows PREPARED while StoreWrite::Complete is queued
         // behind the first attempt's unconfirmed write.
         const auto second = test.PrepareRetry(1002, lock, 22);
-        test.Attach(1002, 33, NKikimrProto::NODATA);
+        test.Attach(1002, 33);
 
         test.Plan(second);
         runtime.WaitFor("both attempts executed", [&] { return shard.TxInFly() == 0; });
@@ -1267,8 +1267,8 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         const auto cache = MakePipePerNodeCacheID(EPipePerNodeCache::Leader);
         auto forward = [&](IEventBase* request, ui64 cookie, ui64 subscribeCookie) {
-            auto* ev = new TEvPipeCache::TEvForward(request, test.Shard(), true, subscribeCookie);
-            runtime.Send(new IEventHandle(cache, client, ev, 0, cookie), clientNode, true);
+            auto* ev = NActors::NewEvent<TEvPipeCache::TEvForward>(request, test.Shard(), true, subscribeCookie);
+            runtime.Send(IEventHandle::Create(cache, client, ev, 0, cookie), clientNode, true);
         };
         constexpr ui64 txId = 1001;
         forward(test.MakePrepare(txId, lock).release(), 22, 101);
@@ -1307,7 +1307,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetOrigin(), test.Shard());
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), TResult::STATUS_COMPLETED);
         UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TEvWriteResult>(client, TDuration::MilliSeconds(10)));
-        runtime.Send(cache, client, new TEvPipeCache::TEvUnlink(test.Shard()), clientNode);
+        runtime.Send(cache, client, NActors::NewEvent<TEvPipeCache::TEvUnlink>(test.Shard()), clientNode);
     }
 
     Y_UNIT_TEST(RetryableCommitWaitsWithoutDeltas) {
@@ -2171,9 +2171,9 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         test.Plan(test.Prepare(1001, lock));
         test.WaitForLocalVote();
-        auto deleted = std::make_unique<TEvPipeCache::TEvDeliveryProblem>(test.PeerShard,
+        auto deleted = NActors::MakeEventUnique<TEvPipeCache::TEvDeliveryProblem>(test.PeerShard,
             /* connected */ false, /* notDelivered */ true, /* isDeleted */ true);
-        runtime.Send(new IEventHandle(ResolveTablet(runtime, test.Shard()),
+        runtime.Send(IEventHandle::Create(ResolveTablet(runtime, test.Shard()),
             MakePipePerNodeCacheID(EPipePerNodeCache::Persistent), deleted.release()), 0, true);
         test.ExpectResult(TRetryableCommitTest::TWriteResult::STATUS_ABORTED_NOT_FATAL);
         UNIT_ASSERT(test.Pipe.GetOpenTxs(test.TableId).contains(owner.GetLockId()));

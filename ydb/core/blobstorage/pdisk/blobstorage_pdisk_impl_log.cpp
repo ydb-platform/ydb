@@ -766,8 +766,12 @@ void TPDisk::ProcessLogReadQueue() {
         case ERequestType::RequestLogSectorRestore:
         {
             TLogSectorRestore *restore = static_cast<TLogSectorRestore*>(req);
-            BlockDevice->PwriteAsync(restore->Data, restore->Size, restore->Offset, restore->CompletionAction,
-                    restore->ReqId, {});
+            if (Cfg->ReadOnly) {
+                restore->CompletionAction->Release(PCtx->ActorSystem);
+            } else {
+                BlockDevice->PwriteAsync(restore->Data, restore->Size, restore->Offset, restore->CompletionAction,
+                        restore->ReqId, {});
+            }
             break;
         }
         case ERequestType::RequestLogReadResultProcess:

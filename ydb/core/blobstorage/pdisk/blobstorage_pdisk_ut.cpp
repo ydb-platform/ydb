@@ -6299,6 +6299,57 @@ Y_UNIT_TEST_SUITE(ReadOnlyPDisk) {
         UNIT_ASSERT_STRING_CONTAINS(res->ErrorReason, "PDisk is in read-only mode");
     }
 
+    Y_UNIT_TEST(StartWithDamagedFormatAndLogCopies) {
+        TActorTestContext testCtx({
+            .DiskSize = 1ull << 30,
+            .ChunkSize = 1 << 20,
+            .SmallDisk = true,
+        });
+        TVDiskMock vdisk(&testCtx);
+        vdisk.InitFull();
+        const auto format = testCtx.GetPDisk()->Format;
+        vdisk.SendEvLogSync(format.ChunkSize);
+        const ui64 sysLog = format.FirstSysLogSectorIdx() * format.SectorSize;
+        const ui64 nextChunk = testCtx.SafeRunOnPDisk([](NPDisk::TPDisk* pdisk) {
+            UNIT_ASSERT(pdisk->LogChunks.size() > 1);
+            return pdisk->Format.Offset(pdisk->LogChunks.front().ChunkIdx, pdisk->UsableSectorsPerLogChunk());
+        });
+
+        // Damage the first sector of one format copy, one sys log copy and two next chunk references.
+        const auto& map = testCtx.TestCtx.SectorMap;
+        const TString zeroes(format.SectorSize, '\0');
+        const ui64 damaged[] = {0, sysLog, nextChunk, nextChunk + format.SectorSize};
+        for (ui64 offset : damaged) {
+            UNIT_ASSERT(map->Write((const ui8*)zeroes.data(), zeroes.size(), offset));
+        }
+        auto read = [&](ui64 offset) {
+            TString sector(format.SectorSize, '\0');
+            UNIT_ASSERT(map->Read((ui8*)sector.Detach(), sector.size(), offset));
+            return sector;
+        };
+
+        const auto writable = testCtx.GetPDiskConfig();
+        auto readOnly = MakeIntrusive<TPDiskConfig>(*writable);
+        readOnly->ReadOnly = true;
+        for (ui32 i = 0; i < 2; ++i) {
+            testCtx.UpdateConfigRecreatePDisk(readOnly);
+            vdisk.Init();
+            UNIT_ASSERT_VALUES_EQUAL(vdisk.ReadLog(), vdisk.OwnedLogRecords());
+            for (ui64 offset : damaged) {
+                UNIT_ASSERT(read(offset) == zeroes);
+            }
+        }
+
+        testCtx.UpdateConfigRecreatePDisk(writable);
+        testCtx.GetPDisk();
+        testCtx.GetRuntime()->WaitFor("format and log copies to be repaired", [&] {
+            return read(0) == read(2 * NPDisk::FormatSectorSize)
+                && read(sysLog) == read(sysLog + format.SectorSize)
+                && read(nextChunk) == read(nextChunk + 2 * format.SectorSize)
+                && read(nextChunk + format.SectorSize) == read(nextChunk + 2 * format.SectorSize);
+        }, TDuration::Seconds(10));
+    }
+
     Y_UNIT_TEST(VDiskStartsOnReadOnlyPDisk) {
         TActorTestContext testCtx{{}};
         TVDiskMock vdisk(&testCtx);

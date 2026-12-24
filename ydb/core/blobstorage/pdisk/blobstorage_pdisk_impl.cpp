@@ -273,7 +273,7 @@ TCheckDiskFormatResult TPDisk::ReadChunk0Format(ui8* formatSectors, const NPDisk
                     return TCheckDiskFormatResult(true, true);
                 }
                 continue;
-            } else if (isBadPresent) {
+            } else if (isBadPresent && !Cfg->ReadOnly) {
                 for (ui32 i = 0; i < ReplicationFactor; ++i) {
                     if (isBad[i]) {
                         TBuffer::TPtr buffer(BufferPool->Pop());

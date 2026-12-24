@@ -80,7 +80,7 @@ public:
         for (const auto& disk : Info.VDisks) {
             auto events = Runtime.CaptureMailboxEvents(disk.ActorId.Hint(), disk.ActorId.NodeId());
             const bool excluded = Info.PolicyStep
-                ? !IsIncluded(Info.PolicyStep->Realms[disk.Id.FailRealm])
+                ? !IsTransitionVoter(Info.PolicyStep->State, Info.PolicyStep->Realms[disk.Id.FailRealm])
                 : IsExcluded(Info.States[disk.Id.FailRealm]);
             UNIT_ASSERT_VALUES_EQUAL(events.size(), excluded ? 0u : 1u);
             if (!excluded) {
@@ -204,6 +204,42 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
                     }
                 } while (std::next_permutation(after.begin(), after.end()));
             } while (std::next_permutation(before.begin(), before.end()));
+        }
+    }
+
+    Y_UNIT_TEST(TargetPollCoversReadWriteForEveryPlacement) {
+        using TInfo = TBlobStorageGroupInfo;
+        auto top = std::make_shared<TInfo::TTopology>(TBlobStorageGroupType::ErasureMirror3dc, 3, 3, 1, true);
+        for (const auto& edge : Mirror3dcAllowedGroupTransitions) {
+            auto from = *GetMirror3dcRealmStates(edge.From);
+            std::sort(from.begin(), from.end());
+            do {
+                auto to = *GetMirror3dcRealmStates(edge.To);
+                std::sort(to.begin(), to.end());
+                do {
+                    if (!IsAllowedMirror3dcGroupTransition({edge.From, from}, {edge.To, to})) {
+                        continue;
+                    }
+                    TInfo::TDynamicInfo dynamic(TGroupId::FromValue(42), 8);
+                    dynamic.Mirror3dcState = {edge.To, to};
+                    dynamic.ServiceIdForOrderNumber.resize(9);
+                    TInfo target(top, std::move(dynamic), TString(), {}, NPDisk::DEVICE_TYPE_UNKNOWN);
+                    ui32 polled = 0;
+                    for (ui32 i = 0; i < 9; ++i) {
+                        const auto realm = top->GetVDiskId(i).FailRealm;
+                        if (IsTransitionVoter(edge.To, to[realm])) {
+                            UNIT_ASSERT(!IsExcluded(from[realm]));
+                            polled |= 1u << i;
+                        }
+                    }
+                    for (ui32 replies = 0; replies < 512; ++replies) {
+                        auto quorum = [&](ui32 mask) {
+                            return target.CheckQuorumForConfiguredGroup(TInfo::TGroupVDisks::CreateFromMask(top.get(), mask));
+                        };
+                        UNIT_ASSERT_VALUES_EQUAL(quorum(replies), quorum(replies & polled));
+                    }
+                } while (std::next_permutation(to.begin(), to.end()));
+            } while (std::next_permutation(from.begin(), from.end()));
         }
     }
 
@@ -358,6 +394,36 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
         UNIT_ASSERT(fixture.GetProposal().State == S::DC_SOLO_INV1);
     }
 
+    Y_UNIT_TEST(RejoinRequiresTargetReadWriteAfterRepair) {
+        using G = NKikimrBlobStorage::TGroupState;
+        for (auto state : {G::DC_SOLO_RECOVERY_INV1, G::DC_SOLO_RECOVERY_INV2}) {
+            for (bool reverse : {false, true}) {
+                TGroupStateFixture fixture;
+                fixture.Update(11, state, *GetMirror3dcRealmStates(state));
+                fixture.ReplyRound(6);
+                fixture.ReplyRepair(fixture.GetRepair(), NKikimrProto::OK);
+                fixture.Runtime.SimulateSleep(TDuration::Seconds(6));
+                auto reply = [&](ui32 a, ui32 b) {
+                    auto round = fixture.CaptureStatusRound();
+                    UNIT_ASSERT_VALUES_EQUAL(round.size(), 6u);
+                    for (const auto& [disk, request] : round) {
+                        TVDiskReplicationStatus status;
+                        status.DurabilityReplicated = disk.FailDomain < (disk.FailRealm == 0 ? a : b);
+                        fixture.ReplyStatus(*request, status);
+                    }
+                };
+                reply(3, 1);
+                fixture.Runtime.SimulateSleep(TDuration::Seconds(5));
+                fixture.AssertNoProposal();
+                reply(2, 2);
+                fixture.Runtime.SimulateSleep(TDuration::Seconds(5));
+                fixture.AssertNoProposal();
+                reply(reverse ? 2 : 3, reverse ? 3 : 2);
+                UNIT_ASSERT(fixture.GetProposal().State == G::DC_FAILURE_INV1);
+            }
+        }
+    }
+
     Y_UNIT_TEST(SoloRecoveryPendingWaitsForRecoveringVDiskStartup) {
         using S = NKikimrBlobStorage::TGroupState;
         const TVDiskIdShort included3(0, 2, 0);
@@ -409,7 +475,11 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
             for (const auto& [disk, request] : healthy) {
                 // INV2 can finish the round with two Included replies.
                 if (pending != S::DC_SOLO_RECOVERY_INV2_PENDING || disk != included3) {
-                    fixture.ReplyStatus(*request);
+                    TVDiskReplicationStatus status;
+                    // All three returning disks are started. Two fresh D votes
+                    // in that realm suffice for the active target W=2+2.
+                    status.DurabilityReplicated = disk != recovering3;
+                    fixture.ReplyStatus(*request, status);
                 }
             }
             auto proposal = fixture.GetProposal();

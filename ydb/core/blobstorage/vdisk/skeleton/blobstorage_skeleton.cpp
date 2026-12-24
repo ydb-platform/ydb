@@ -2250,7 +2250,13 @@ namespace NKikimr {
             const auto& peer = ev->Get()->Peer;
             if (GenerationSync && SelfVDiskId.SameGroupAndGeneration(peer)
                     && (!GenerationSync->RequireMetadataSnapshot || ev->Get()->HasSnapshot)) {
-                GenerationSync->Peers |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), peer);
+                const TBlobStorageGroupInfo::TGroupVDisks disk(&GInfo->GetTopology(), peer);
+                GenerationSync->Peers |= disk;
+                // Legacy replies retain their original quorum path. They do
+                // not establish the tail boundary for an Included-only read.
+                if (ev->Get()->HasSnapshot && ev->Get()->HasGenerationStartLsn) {
+                    GenerationSync->Snapshots |= disk;
+                }
                 TryFinishGenerationSync(ctx);
             }
         }
@@ -2259,6 +2265,18 @@ namespace NKikimr {
             GenerationSync->MetadataReady = true;
             GenerationSync->CommitPending = false;
             Hull->ResumeSoftBarriers();
+        }
+
+        bool RequestMetadataSnapshots() const {
+            if (!PersistGroupConfig || !GenerationSync) {
+                return false;
+            }
+            // After a rejoin the old sources can disappear before the first
+            // sync. Start FullSync even with an adjacent checkpoint. Keep the
+            // incremental quorum restricted until snapshots actually arrive.
+            const auto included = Mirror3dcIncludedRealms(GInfo->GetMirror3dcState().FailRealmStates);
+            return GenerationSync->RequireMetadataSnapshot ||
+                (GroupConfig.HasMetadataGeneration() && GroupConfig.GetMetadataSourceRealms() != included);
         }
 
         bool CoversInheritedMetadata() const {
@@ -2285,14 +2303,20 @@ namespace NKikimr {
                 if (Db->LsnMngr->GetConfirmedLsnForSyncLog() < GenerationStartLsn) {
                     return;
                 }
-                GenerationSync->Peers |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), SelfVDiskId);
-                // Missing history (including a fresh incarnation) cannot justify
-                // a read from a single surviving realm. Use the regular quorum.
-                const bool quorum = GroupConfig.HasMetadataSourceRealms()
-                    ? GInfo->CheckMetadataQuorumForGroup(GenerationSync->Peers, GroupConfig.GetMetadataSourceRealms())
-                    : GInfo->CheckQuorumForConfiguredGroup(GenerationSync->Peers);
-                if (!quorum || (GenerationSync->RequireMetadataSnapshot && !CoversInheritedMetadata())) {
-                    return;
+                const TBlobStorageGroupInfo::TGroupVDisks self(&GInfo->GetTopology(), SelfVDiskId);
+                GenerationSync->Peers |= self;
+                const auto included = Mirror3dcIncludedRealms(GInfo->GetMirror3dcState().FailRealmStates);
+                // The checkpoint is tied to this incarnation and placement.
+                // Keep log-only replies out of the full snapshot quorum.
+                const bool full = GroupConfig.HasMetadataGeneration()
+                    && GInfo->CheckMetadataQuorumForGroup(GenerationSync->Snapshots | self, included);
+                if (!full) {
+                    const bool quorum = GroupConfig.HasMetadataSourceRealms()
+                        ? GInfo->CheckMetadataQuorumForGroup(GenerationSync->Peers, GroupConfig.GetMetadataSourceRealms())
+                        : GInfo->CheckQuorumForConfiguredGroup(GenerationSync->Peers);
+                    if (!quorum || (GenerationSync->RequireMetadataSnapshot && !CoversInheritedMetadata())) {
+                        return;
+                    }
                 }
                 if (PersistGroupConfig) {
                     // MetadataActor writes snapshots in FIFO order. Later writes must
@@ -2970,14 +2994,15 @@ namespace NKikimr {
                     StartupDataSyncBlockedUntilCutLsn);
                 if (HullCtx->WaitForMetadataOnStartup && !Config->BaseInfo.ReadOnly) {
                     auto& data = *ev->Get()->SyncerData;
-                    data.RequireMetadataSnapshot = PersistGroupConfig && NeedsMetadataSnapshot(GroupConfig);
                     if (PersistGroupConfig && CanConfirmLocalFinal(GroupConfig, SelfVDiskId.FailRealm)) {
                         data.ConfirmLocalFinalGeneration = SelfVDiskId.GroupGeneration;
                     }
                     GenerationSync = TGenerationSync{
                         .Peers = &GInfo->GetTopology(),
-                        .RequireMetadataSnapshot = data.RequireMetadataSnapshot,
+                        .Snapshots = &GInfo->GetTopology(),
+                        .RequireMetadataSnapshot = PersistGroupConfig && NeedsMetadataSnapshot(GroupConfig),
                     };
+                    data.RequireMetadataSnapshot = RequestMetadataSnapshots();
                 }
                 // syncer performs sync recovery
                 Db->SyncerID.Set(ctx.Register(CreateSyncerActor(sc, GInfo, ev->Get()->SyncerData)));
@@ -3421,6 +3446,7 @@ namespace NKikimr {
                     Hull->GetHullDs()->Barriers->SuspendSoftBarriers();
                     GenerationSync = TGenerationSync{
                         .Peers = &msg->NewInfo->GetTopology(),
+                        .Snapshots = &msg->NewInfo->GetTopology(),
                         .RepeatOsiris = previousDurability != nextDurability || RepeatOsirisId
                             || (GenerationSync && GenerationSync->RepeatOsiris),
                         .RequireMetadataSnapshot = PersistGroupConfig && NeedsMetadataSnapshot(GroupConfig),
@@ -3453,7 +3479,7 @@ namespace NKikimr {
             }
             // send command to Syncer
             auto* syncerUpdate = msg->Clone();
-            syncerUpdate->RequireMetadataSnapshot = GenerationSync && GenerationSync->RequireMetadataSnapshot;
+            syncerUpdate->RequireMetadataSnapshot = RequestMetadataSnapshots();
             syncerUpdate->ConfirmLocalFinalGeneration.reset();
             if (PersistGroupConfig && CanConfirmLocalFinal(GroupConfig, SelfVDiskId.FailRealm)) {
                 syncerUpdate->ConfirmLocalFinalGeneration = SelfVDiskId.GroupGeneration;
@@ -4344,6 +4370,7 @@ namespace NKikimr {
         std::shared_ptr<NMonGroup::TFullSyncGroup> FullSyncGroup;
         struct TGenerationSync {
             TBlobStorageGroupInfo::TGroupVDisks Peers;
+            TBlobStorageGroupInfo::TGroupVDisks Snapshots;
             bool RepeatOsiris = false;
             bool RequireMetadataSnapshot = false;
             bool CommitPending = false;

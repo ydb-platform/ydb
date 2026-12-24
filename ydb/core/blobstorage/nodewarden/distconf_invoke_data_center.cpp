@@ -132,11 +132,8 @@ namespace NKikimr::NStorage {
                 continue;
             }
             auto info = TBlobStorageGroupInfo::Parse(group, nullptr, nullptr);
-            TMirror3dcGroupConfiguration config{target.GetMirror3dcState(), {}};
-            for (ui32 realm = 0; realm < config.Realms.size(); ++realm) {
-                config.Realms[realm] = target.GetRings(realm).GetState();
-            }
-            check.Groups.emplace(group.GetGroupID(), TDataCenterCheck::TGroup{info, config, &info->GetTopology()});
+            auto destination = TBlobStorageGroupInfo::Parse(target, nullptr, nullptr);
+            check.Groups.emplace(group.GetGroupID(), TDataCenterCheck::TGroup{info, destination, &destination->GetTopology()});
         }
         check.Deadline = TActivationContext::Monotonic() + TDuration::Seconds(30);
         check.OnReady = [this, generation = Self->ConfigRecoveryGeneration, current = TStorageConfigMeta(*Self->StorageConfig),
@@ -169,10 +166,11 @@ namespace NKikimr::NStorage {
         check.Remaining = check.Groups.size();
         for (auto& [id, group] : check.Groups) {
             group.Ready = false;
-            group.Confirmed = &group.Current->GetTopology();
+            group.Confirmed = &group.Target->GetTopology();
             for (const auto& disk : group.Current->GetVDisks()) {
                 const auto vdisk = group.Current->GetVDiskId(disk.OrderNumber);
-                if (IsIncluded(group.Next.Realms[vdisk.FailRealm])) {
+                if (NGroupSyncer::IsTransitionVoter(group.Target->GetMirror3dcState().State,
+                        group.Target->GetFailRealmState(vdisk.FailRealm))) {
                     check.Queries.emplace(++check.Cookie, vdisk);
                     Send(group.Current->GetActorId(disk.OrderNumber), new TEvBlobStorage::TEvVStatus(vdisk), 0, check.Cookie);
                 }
@@ -195,8 +193,8 @@ namespace NKikimr::NStorage {
                 || !NGroupSyncer::ConfirmsTransition(ev->Get()->Record, disk)) {
             return;
         }
-        group.Confirmed |= TBlobStorageGroupInfo::TGroupVDisks(&group.Current->GetTopology(), disk);
-        group.Ready = NGroupSyncer::HasTransitionQuorum(group.Next, ~group.Confirmed);
+        group.Confirmed |= TBlobStorageGroupInfo::TGroupVDisks(&group.Target->GetTopology(), TVDiskIdShort(disk));
+        group.Ready = group.Target->CheckQuorumForConfiguredGroup(group.Confirmed);
         if (group.Ready && !--check.Remaining) {
             auto ready = std::move(check.OnReady);
             DataCenterCheck.reset();

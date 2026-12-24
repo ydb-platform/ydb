@@ -278,7 +278,7 @@ namespace NKikimr::NStorage {
         struct TDataCenterCheck {
             struct TGroup {
                 TIntrusivePtr<TBlobStorageGroupInfo> Current;
-                TMirror3dcGroupConfiguration Next;
+                TIntrusivePtr<TBlobStorageGroupInfo> Target;
                 TBlobStorageGroupInfo::TGroupVDisks Confirmed;
                 bool Ready = false;
             };

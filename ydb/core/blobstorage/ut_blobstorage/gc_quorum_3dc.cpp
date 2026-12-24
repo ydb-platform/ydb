@@ -353,7 +353,8 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                         UNIT_ASSERT(release && intact);
                         ready = true;
                     } else {
-                        UNIT_ASSERT(!cfg->HasMetadataSourceRealms() && !cfg->HasMetadataGeneration());
+                        UNIT_ASSERT(!cfg->HasMetadataSourceRealms());
+                        UNIT_ASSERT_VALUES_EQUAL(cfg->GetMetadataGeneration(), env.Initial->GroupGeneration);
                     }
                 }
             } else if (dst == node && type == TEv::EvSyncGuidRecoveryDone) {
@@ -503,10 +504,9 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                 if (reply->Peer.GroupGeneration == generation && reply->HasSnapshot) {
                     if (reply->Peer.FailRealm == a) {
                         localSnapshots.insert(reply->Peer.FailDomain);
-                    } else if (reply->Peer.FailRealm == b) {
                         delayed.push_back(std::move(event));
-                        return false;
                     }
+                    return false;
                 }
             } else if (type == TEv::EvCommitVDiskMetadata) {
                 const auto& cfg = event->Get<TEvCommitVDiskMetadata>()->GroupConfig;
@@ -522,7 +522,8 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         UNIT_ASSERT(!committed);
         UNIT_ASSERT_VALUES_EQUAL(env.CurrentGroup()->GroupGeneration, generation);
 
-        // Restore GUID quorum, withholding only the new metadata evidence from B.
+        // Restore GUID quorum, then lose B again before releasing only
+        // the two local full snapshots. No B report can count towards sync.
         env.ConnectOther(true);
         env.Sim(TDuration::Minutes(1));
         UNIT_ASSERT(intact);
@@ -530,6 +531,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         UNIT_ASSERT(!delayed.empty());
         UNIT_ASSERT(!committed);
         UNIT_ASSERT_VALUES_EQUAL(env.CurrentGroup()->GroupGeneration, generation);
+        env.ConnectOther(false);
         hold = false;
         for (auto& event : delayed) {
             env.Runtime->Schedule(env.Runtime->GetClock(), event.release(), nullptr, node);
@@ -879,7 +881,7 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
             const auto type = event->GetTypeRewrite();
             if (type == TEv::EvPeerSyncedForGeneration && env.Realms.at(dst) == survivor) {
                 const auto& peer = event->Get<TEvPeerSyncedForGeneration>()->Peer;
-                if (peer.GroupGeneration == generation && (hold || (requireOther && peer.FailRealm == other))) {
+                if (peer.GroupGeneration == generation && (hold || requireOther)) {
                     ++blocked;
                     delayed.emplace_back(dst, std::move(event));
                     return false;
@@ -925,8 +927,8 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         env.ConnectOther(false);
         restarting = true;
         if (rejoin) {
-            // The new group is already on disk, but the original included realm has
-            // not supplied the first sync. A restart cannot turn this into a replay.
+            // The new group is on disk but the first checkpoint is missing.
+            // FullSync does not replace the GUID quorum on restart.
             delayed.clear();
             RestartRealm(env, *before, survivor);
             env.SetPolicy({survivor});
@@ -978,6 +980,128 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         UNIT_ASSERT(solo->GetMirror3dcState().State == (inv2 || pending ? G::DC_SOLO_INV2 : G::DC_SOLO_INV1));
         UNIT_ASSERT_VALUES_EQUAL(solo->GroupGeneration, generation + (pending ? 2 : 1));
         UNIT_ASSERT(HasKeep(env, client, solo->GetVDiskId(order), kept));
+    }
+
+    Y_UNIT_TEST_TWIN(RejoinStartsLocalFullSync, mixedHistory) {
+        using G = NKikimrBlobStorage::TGroupState;
+        using TEv = TEvBlobStorage;
+        TSoloRecoveryEnv env;
+        const ui32 a = env.Other;
+        const ui32 b = env.Survivor;
+        const auto client = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
+        const TString payload = "rejoin";
+        const TLogoBlobID id(100504, 1, 1, 0, payload.size(), 0);
+        const auto part = env.PutParts(id, payload);
+        const auto order = env.Initial->GetOrderNumber(env.Initial->GetVDiskInSubgroup(part, id.Hash()));
+        env.SetPolicy({a});
+        env.Sim(TDuration::Minutes(2));
+        const auto solo = env.CurrentGroup();
+        UNIT_ASSERT(solo->GetMirror3dcState().State == G::DC_SOLO_INV1);
+        env.Runtime->WrapInActorContext(client, [&] {
+            SendToBSProxy(client, env.Initial->GroupID, new TEv::TEvCollectGarbage(id.TabletID(), 1, 1,
+                id.Channel(), false, 0, 0, new TVector<TLogoBlobID>{id}, nullptr, env.Now() + TDuration::Seconds(30), false));
+        });
+        auto gc = env.WaitForEdgeActorEvent<TEv::TEvCollectGarbageResult>(client, false);
+        UNIT_ASSERT_VALUES_EQUAL(gc->Get()->Status, NKikimrProto::OK);
+
+        const ui32 joined = solo->GroupGeneration + 3;
+        const ui32 finalGeneration = joined + (mixedHistory ? 1 : 0);
+        const auto lagging = env.Initial->GetActorId(order).NodeId();
+        std::set<ui32> adjacent, ready, voters;
+        bool missed = false;
+        bool sawGap = false;
+        std::set<std::pair<ui32, ui32>> snapshots;
+        std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> delayed;
+        bool release = false;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
+            const auto type = event->GetTypeRewrite();
+            if (mixedHistory && dst == lagging && type == TEvVGenerationChange::EventType
+                    && event->Get<TEvVGenerationChange>()->NewVDiskId.GroupGeneration == joined) {
+                missed = true;
+                return false;
+            }
+            if (type == TEv::EvCommitVDiskMetadata && env.Realms.at(dst) == b) {
+                const auto& cfg = event->Get<TEvCommitVDiskMetadata>()->GroupConfig;
+                if (cfg && cfg->GetCurrentGroup().GetGroupGeneration() == finalGeneration) {
+                    if (cfg->GetMetadataGeneration() == joined - 1) {
+                        if (mixedHistory && dst == lagging) {
+                            UNIT_ASSERT(!cfg->HasMetadataSourceRealms());
+                            sawGap = true;
+                        } else {
+                            UNIT_ASSERT_VALUES_EQUAL(cfg->GetMetadataSourceRealms(), 1u << a);
+                            adjacent.insert(dst);
+                        }
+                    } else if (cfg->GetMetadataGeneration() == finalGeneration) {
+                        UNIT_ASSERT(release);
+                        ready.insert(dst);
+                    }
+                }
+            } else if (type == TEv::EvPeerSyncedForGeneration && env.Realms.at(dst) == b) {
+                const auto* report = event->Get<TEvPeerSyncedForGeneration>();
+                if (mixedHistory && report->Peer.GroupGeneration == joined) {
+                    return false; // no M for the first generation after rejoin
+                }
+                if (report->Peer.GroupGeneration == finalGeneration) {
+                    if (report->Peer.FailRealm != b) {
+                        return false;
+                    }
+                    if (report->HasSnapshot && report->HasGenerationStartLsn && !release) {
+                        snapshots.emplace(dst, report->Peer.FailDomain);
+                        delayed.emplace_back(dst, std::move(event));
+                        return false;
+                    }
+                }
+            } else if (type == TEv::EvVStatusResult) {
+                auto& status = event->Get<TEv::TEvVStatusResult>()->Record;
+                const auto& disk = status.GetVDiskID();
+                if (disk.GetGroupGeneration() == joined - 1 && disk.GetRing() == b
+                        && disk.GetDomain() == env.Initial->GetVDiskId(order).FailDomain) {
+                    // Only B1 and B2 can confirm the rejoin. B3 still reports space.
+                    status.SetDurabilityReplicated(false);
+                }
+                if (disk.GetGroupGeneration() == finalGeneration && disk.GetRing() == b && status.GetDurabilityReplicated()) {
+                    UNIT_ASSERT(release);
+                    voters.insert(disk.GetDomain());
+                }
+            }
+            return true;
+        };
+        env.SetPolicy({a, b});
+        env.Sim(TDuration::Minutes(2));
+        UNIT_ASSERT_VALUES_EQUAL(env.CurrentGroup()->GroupGeneration, joined);
+        env.ConnectOther(false);
+        if (mixedHistory) {
+            UNIT_ASSERT(missed);
+            env.RenamePool();
+            env.Sim(TDuration::Minutes(2));
+            UNIT_ASSERT(sawGap);
+        }
+        UNIT_ASSERT_GE(adjacent.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(snapshots.size(), 6u);
+        // Neither a log-only reply nor a legacy snapshot without a proven
+        // tail boundary can stand in for the delayed local snapshots.
+        for (auto& [dst, event] : delayed) {
+            const auto peer = event->Get<TEvPeerSyncedForGeneration>()->Peer;
+            for (bool legacy : {false, true}) {
+                env.Runtime->Send(new IEventHandle(event->Recipient, event->Sender,
+                    new TEvPeerSyncedForGeneration(peer, legacy, !legacy)), dst);
+            }
+        }
+        env.SetPolicy({b});
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT(ready.empty() && voters.empty());
+        UNIT_ASSERT_VALUES_EQUAL(env.CurrentGroup()->GroupGeneration, finalGeneration);
+        release = true;
+        for (auto& [dst, event] : delayed) {
+            env.Runtime->Schedule(env.Runtime->GetClock(), event.release(), nullptr, dst);
+        }
+        env.Sim(TDuration::Minutes(2));
+        UNIT_ASSERT_VALUES_EQUAL(ready.size(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(voters.size(), 3u);
+        const auto after = env.CurrentGroup();
+        UNIT_ASSERT(after->GetMirror3dcState().State == G::DC_SOLO_INV1);
+        UNIT_ASSERT(HasKeep(env, client, after->GetVDiskId(order), id));
     }
 
     Y_UNIT_TEST(RestartBeforeSoloInv1) {

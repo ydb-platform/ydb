@@ -89,6 +89,15 @@ void PrepareMetadataSync(const TVDiskGroupConfig& stored, TVDiskGroupConfig& cur
     const auto to = RealmConfiguration(after);
     const ui32 generation = after.GetGroupGeneration();
     const bool restart = before.GetGroupGeneration() == generation;
+    // A gap invalidates the incremental sources, not a checkpoint of the
+    // same physical Hull. Carry its actual age across restarts until FullSync.
+    const ui32 synced = stored.GetMetadataGeneration();
+    const bool gap = generation > before.GetGroupGeneration() && generation - before.GetGroupGeneration() > 1;
+    if (synced && synced <= before.GetGroupGeneration() && (gap || !stored.HasMetadataSourceRealms())
+            && generation >= before.GetGroupGeneration() && generation - synced > 1) {
+        current.SetMetadataGeneration(synced);
+        return;
+    }
     if ((restart && from != to) || (!restart && (!generation || before.GetGroupGeneration() != generation - 1))
             || !IsAllowedMirror3dcGroupTransition(from, to)) {
         return;
@@ -96,8 +105,8 @@ void PrepareMetadataSync(const TVDiskGroupConfig& stored, TVDiskGroupConfig& cur
 
     const ui32 included = Mirror3dcIncludedRealms(to.Realms);
     if (from != to) {
-        // The controller fenced this transition. Until the first successful
-        // sync only the original Included realms can supply inherited records.
+        // An incremental sync after a transition can only rely on the
+        // surviving Included realms. A complete snapshot has its own quorum.
         current.SetMetadataSourceRealms(Mirror3dcIncludedRealms(from.Realms) & included);
     } else if (stored.GetMetadataSourceRealms() && !(stored.GetMetadataSourceRealms() & ~included)) {
         // Restarts and settings-only generation changes do not prove inheritance.

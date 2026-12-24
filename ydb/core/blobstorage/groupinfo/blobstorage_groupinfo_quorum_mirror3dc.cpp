@@ -376,8 +376,8 @@ bool TBlobStorageGroupInfo::CheckMetadataQuorumForGroup(const TGroupVDisks& disk
     if (!Topology->IsMirror3dc3x3() || disks.GetTopology() != Topology.get()) {
         return false;
     }
-    // A returning realm may receive metadata but cannot establish its own
-    // inheritance. Check the current E using only the surviving Included realms.
+    // Incremental sync restricts sources to surviving Included realms.
+    // Complete snapshots may use all current Included realms.
     sourceRealms &= Mirror3dcIncludedRealms(GetMirror3dcState().FailRealmStates);
     TGroupVDisks sources(Topology.get());
     for (const auto& disk : GetVDisks()) {

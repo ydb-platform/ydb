@@ -285,7 +285,8 @@ namespace NKikimr {
                 const TActorContext& ctx) {
             if (Task->MarkGenerationSynced(reply, applied)) {
                 const bool hasSnapshot = Task->GetCurrent().HasSnapshot(Task->VDiskId.GroupGeneration, applied.Guid);
-                ctx.Send(SyncerCtx->SkeletonId, NActors::NewEvent<TEvPeerSyncedForGeneration>(Task->VDiskId, hasSnapshot));
+                ctx.Send(SyncerCtx->SkeletonId, NActors::NewEvent<TEvPeerSyncedForGeneration>(
+                    Task->VDiskId, hasSnapshot, reply.HasGenerationStartLsn()));
             }
         }
 

@@ -186,7 +186,17 @@ Y_UNIT_TEST(UnknownHistoryForcesSnapshotAndRejectsLocalConfirmation) {
         UNIT_ASSERT(NeedsMetadataSnapshot(next));
         UNIT_ASSERT(!CanConfirmLocalFinal(next, 0));
     };
-    check(ConfigFor(G::DC_FAILURE_INV1, 12)); // missing configuration
+    auto gap = ConfigFor(G::DC_FAILURE_INV1, 12);
+    PrepareMetadataSync(before, gap);
+    for (ui32 generation : {12u, 13u}) {
+        auto restarted = ConfigFor(G::DC_FAILURE_INV1, generation);
+        PrepareMetadataSync(gap, restarted);
+        UNIT_ASSERT_VALUES_EQUAL(restarted.GetMetadataGeneration(), 10);
+        UNIT_ASSERT(!restarted.HasMetadataSourceRealms());
+        UNIT_ASSERT(NeedsMetadataSnapshot(restarted));
+        UNIT_ASSERT(!CanConfirmLocalFinal(restarted, 0));
+        gap = std::move(restarted);
+    }
     check(ConfigFor(G::DC_FAILURE_INV1, 11, 456)); // new incarnation
     auto moved = ConfigFor(G::DC_FAILURE_INV1, 11);
     moved.MutableCurrentGroup()->MutableRings(0)->MutableFailDomains(0)->MutableVDiskLocations(0)->SetVDiskSlotID(7);

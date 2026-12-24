@@ -34,10 +34,12 @@ namespace NKikimr {
     struct TEvPeerSyncedForGeneration : TEventLocal<TEvPeerSyncedForGeneration, TEvBlobStorage::EvPeerSyncedForGeneration> {
         TVDiskID Peer;
         bool HasSnapshot;
+        bool HasGenerationStartLsn;
 
-        TEvPeerSyncedForGeneration(TVDiskID peer, bool hasSnapshot)
+        TEvPeerSyncedForGeneration(TVDiskID peer, bool hasSnapshot, bool hasGenerationStartLsn)
             : Peer(peer)
             , HasSnapshot(hasSnapshot)
+            , HasGenerationStartLsn(hasGenerationStartLsn)
         {}
     };
 

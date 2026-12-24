@@ -63,10 +63,9 @@ struct TEvGroupState {
 
 bool ConfirmsTransition(const NKikimrBlobStorage::TEvVStatusResult& status, const TVDiskID& expected);
 
-// The confirmed disks must both contain an ensured layout and intersect every
-// possible ensured layout of the destination.
-bool HasTransitionQuorum(const TMirror3dcGroupConfiguration& next,
-    const TBlobStorageGroupInfo::TGroupVDisks& unconfirmed);
+// Leaving remains readable. A Recovering realm contributes to the target
+// write quorum only when active SoloRecovery requires copies in both realms.
+bool IsTransitionVoter(EMirror3dcGroupState target, EMirror3dcFailRealmState role);
 
 IActor* CreateGroupStateActor(const TActorId& ownerId);
 

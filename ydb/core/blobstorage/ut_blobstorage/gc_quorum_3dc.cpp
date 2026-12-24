@@ -1,3 +1,5 @@
+#include <ydb/core/blobstorage/dsproxy/dsproxy.h>
+#include <ydb/core/blobstorage/syncer/syncer.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/vdisk/metadata/metadata_actor.h>
 #include <ydb/core/blobstorage/vdisk/scrub/scrub_actor.h>
@@ -377,6 +379,166 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         env.Sim(TDuration::Minutes(1));
         UNIT_ASSERT(ready);
         UNIT_ASSERT(HasKeep(env, client, current->GetVDiskId(order), kept));
+    }
+
+    Y_UNIT_TEST(OfflinePrimaryBlocksExclusionUntilRepair) {
+        using G = NKikimrBlobStorage::TGroupState;
+        using TEv = TEvBlobStorage;
+        TSoloRecoveryEnv env;
+        const ui32 a = env.Other;
+        const ui32 b = env.Survivor;
+        const TString data = "repair after missing primary";
+        const TLogoBlobID id(100502, 1, 1, 0, data.size(), 0);
+        ui32 part = 0;
+        while (part < 3 && env.Initial->GetVDiskInSubgroup(part, id.Hash()).FailRealm != a) {
+            ++part;
+        }
+        UNIT_ASSERT_LT(part, 3u);
+        const auto primary = env.Initial->GetVDiskInSubgroup(part, id.Hash());
+        const auto service = env.Initial->GetActorId(primary);
+
+        // A proxy ACK in NORMAL while all of A is down requires 2+2 on B and C.
+        env.ConnectOther(false);
+        env.PutBlob(env.GroupId, id, data);
+        for (const auto& [node, realm] : env.Realms) {
+            if (realm == a && node != service.NodeId()) {
+                env.StartNode(node);
+            }
+        }
+        env.Sim(TDuration::Minutes(1));
+        bool scanned = false;
+        bool failed = false;
+        bool repaired = false;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& event) {
+            if (event->GetTypeRewrite() == TEv::EvAssimilateResult) {
+                for (const auto& blob : event->Get<TEv::TEvAssimilateResult>()->Blobs) {
+                    if (blob.Id == id && blob.PartDisks.size() == 3 && !blob.PartDisks[part]) {
+                        scanned = blob.PartDisks[(part + 1) % 3] && blob.PartDisks[(part + 2) % 3];
+                    }
+                }
+            } else if (event->GetTypeRewrite() == TEv::EvMirror3dcRepairScanResult) {
+                const auto status = event->Get<NGroupSyncer::TEvMirror3dcRepairScanResult>()->Status;
+                failed |= scanned && status != NKikimrProto::OK;
+                repaired |= status == NKikimrProto::OK;
+            }
+            return true;
+        };
+        env.SetPolicy({a, b});
+        env.Sim(TDuration::Minutes(2));
+        UNIT_ASSERT_VALUES_EQUAL(ui32(env.CurrentGroup()->GetMirror3dcState().State), ui32(G::DC_FAILURE));
+        UNIT_ASSERT(scanned);
+        UNIT_ASSERT(failed);
+        UNIT_ASSERT(!repaired);
+
+        env.StartNode(service.NodeId());
+        env.Sim(TDuration::Minutes(3));
+        UNIT_ASSERT(repaired);
+        const auto current = env.CurrentGroup();
+        UNIT_ASSERT_VALUES_EQUAL(ui32(current->GetMirror3dcState().State), ui32(G::DC_FAILURE_INV1));
+        TString encrypted = data;
+        char* buffer = encrypted.Detach();
+        Encrypt(buffer, buffer, 0, encrypted.size(), id, *env.Initial);
+        env.CheckBlob(service, current->GetVDiskId(env.Initial->GetOrderNumber(primary)), TLogoBlobID(id, part + 1), encrypted);
+    }
+
+    Y_UNIT_TEST(OfflineAcrossFailureNeedsGuidAndMetadataBeforeSolo) {
+        using G = NKikimrBlobStorage::TGroupState;
+        using TEv = TEvBlobStorage;
+        TSoloRecoveryEnv env;
+        const ui32 a = env.Survivor;
+        const ui32 b = env.Other;
+        const auto client = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
+        const TString data = "intact after gap";
+        const TLogoBlobID id(100503, 1, 1, 0, data.size(), 0);
+        ui32 order = env.Initial->GetTotalVDisksNum();
+        // Keep enough data copies for repair to finish without the missing disk.
+        for (ui32 i = 0; i < env.Initial->Type.BlobSubgroupSize(); ++i) {
+            const auto disk = env.Initial->GetVDiskInSubgroup(i, id.Hash());
+            env.PutBlob(disk, TLogoBlobID(id, i % 3 + 1), data);
+            const auto index = env.Initial->GetOrderNumber(disk);
+            if (disk.FailRealm == a && env.Initial->GetActorId(index).NodeId() != env.Settings.ControllerNodeId) {
+                order = index;
+            }
+        }
+        UNIT_ASSERT_LT(order, env.Initial->GetTotalVDisksNum());
+        const auto node = env.Initial->GetActorId(order).NodeId();
+        env.StopNode(node);
+        env.Runtime->WrapInActorContext(client, [&] {
+            SendToBSProxy(client, env.Initial->GroupID, new TEv::TEvCollectGarbage(id.TabletID(), 1, 1,
+                id.Channel(), false, 0, 0, new TVector<TLogoBlobID>{id}, nullptr, env.Now() + TDuration::Seconds(30), false));
+        });
+        auto gc = env.WaitForEdgeActorEvent<TEv::TEvCollectGarbageResult>(client, false);
+        UNIT_ASSERT_VALUES_EQUAL(gc->Get()->Status, NKikimrProto::OK);
+        env.SetPolicy({a, b});
+        env.Sim(TDuration::Minutes(2));
+        const auto before = env.CurrentGroup();
+        const auto generation = before->GroupGeneration;
+        UNIT_ASSERT_VALUES_EQUAL(generation, env.Initial->GroupGeneration + 2);
+        UNIT_ASSERT_VALUES_EQUAL(ui32(before->GetMirror3dcState().State), ui32(G::DC_FAILURE_INV1));
+        env.ConnectOther(false);
+
+        std::set<ui32> finals, localSnapshots;
+        bool intact = false;
+        bool committed = false;
+        bool hold = true;
+        std::vector<std::unique_ptr<IEventHandle>> delayed;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
+            if (dst != node) {
+                return true;
+            }
+            const auto type = event->GetTypeRewrite();
+            if (type == TEv::EvVDiskGuidObtained) {
+                const auto* reply = event->Get<TEvVDiskGuidObtained>();
+                const auto& peer = reply->VDiskId;
+                if (peer.GroupGeneration == generation && peer.FailRealm == a
+                        && reply->State == NKikimrBlobStorage::TSyncGuidInfo::Final) {
+                    finals.insert(peer.FailDomain);
+                }
+            } else if (type == TEv::EvSyncGuidRecoveryDone) {
+                intact |= event->Get<TEvSyncGuidRecoveryDone>()->IntactRestart;
+            } else if (type == TEv::EvPeerSyncedForGeneration && hold) {
+                const auto* reply = event->Get<TEvPeerSyncedForGeneration>();
+                if (reply->Peer.GroupGeneration == generation && reply->HasSnapshot) {
+                    if (reply->Peer.FailRealm == a) {
+                        localSnapshots.insert(reply->Peer.FailDomain);
+                    } else if (reply->Peer.FailRealm == b) {
+                        delayed.push_back(std::move(event));
+                        return false;
+                    }
+                }
+            } else if (type == TEv::EvCommitVDiskMetadata) {
+                const auto& cfg = event->Get<TEvCommitVDiskMetadata>()->GroupConfig;
+                committed |= cfg && cfg->GetMetadataGeneration() == generation;
+            }
+            return true;
+        };
+        env.StartNode(node);
+        env.SetPolicy({a});
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT_GE(finals.size(), 2u);
+        UNIT_ASSERT(!intact);
+        UNIT_ASSERT(!committed);
+        UNIT_ASSERT_VALUES_EQUAL(env.CurrentGroup()->GroupGeneration, generation);
+
+        // Restore GUID quorum, withholding only the new metadata evidence from B.
+        env.ConnectOther(true);
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT(intact);
+        UNIT_ASSERT_VALUES_EQUAL(localSnapshots.size(), 2u);
+        UNIT_ASSERT(!delayed.empty());
+        UNIT_ASSERT(!committed);
+        UNIT_ASSERT_VALUES_EQUAL(env.CurrentGroup()->GroupGeneration, generation);
+        hold = false;
+        for (auto& event : delayed) {
+            env.Runtime->Schedule(env.Runtime->GetClock(), event.release(), nullptr, node);
+        }
+        env.Sim(TDuration::Minutes(2));
+        UNIT_ASSERT(committed);
+        const auto solo = env.CurrentGroup();
+        UNIT_ASSERT_VALUES_EQUAL(ui32(solo->GetMirror3dcState().State), ui32(G::DC_SOLO_INV1));
+        UNIT_ASSERT(HasKeep(env, client, solo->GetVDiskId(order), id));
     }
 
     enum class ERestartWindow {

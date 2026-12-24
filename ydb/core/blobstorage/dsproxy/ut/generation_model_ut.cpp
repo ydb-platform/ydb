@@ -1,5 +1,6 @@
 #include <ydb/core/blobstorage/dsproxy/dsproxy_quorum_tracker.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/string/builder.h>
@@ -80,7 +81,7 @@ bool CanSync(const TInfo& current, TMask sources, TMask synced) {
 // Fresh promotion votes must both contain E and intersect every E.
 // In a 3x3 group the subgroup spans every domain, so we can test the
 // voters and their complement with the same layout predicate.
-bool CanPromote(const TConfig& target, const TInfo& info, TMask votes) {
+bool HasPromotionVotes(const TConfig& target, const TInfo& info, TMask votes) {
     const auto confirmed = TDisks::CreateFromMask(&info.GetTopology(), votes & Included(target));
     return TInfo::CanHideMirror3dcEnsuredLayout(target, confirmed)
         && !TInfo::CanHideMirror3dcEnsuredLayout(target, ~confirmed);
@@ -126,7 +127,7 @@ void CheckTransition(const TConfig& before, const TConfig& after) {
     bool sawAck = false;
     bool sawPromotion = false;
     for (TMask mask = 0; mask <= All; ++mask) {
-        if (CanPromote(after, current, mask)) {
+        if (HasPromotionVotes(after, current, mask)) {
             sawPromotion = true;
             UNIT_ASSERT_C(!CanSync(current, sources, All ^ mask), trace << " disjoint votes=" << mask);
             UNIT_ASSERT_C(!canRecoverWithoutHistory(All ^ mask), trace << " gap disjoint votes=" << mask);
@@ -310,7 +311,7 @@ void CheckHistory(const TScenario& scenario, const TGenerationModel& live, bool 
             for (TMask others = 0; others < 4; ++others) {
                 const TMask votes = (others << 1) | ui32(disk.Vote(g, true));
                 const bool expected = std::popcount(others) + int(enough) >= scenario.NeedA;
-                UNIT_ASSERT_VALUES_EQUAL_C(CanPromote(target, next, votes), expected,
+                UNIT_ASSERT_VALUES_EQUAL_C(HasPromotionVotes(target, next, votes), expected,
                     trace << " A=" << peers << " votes=" << votes << " restart=" << restart);
             }
         }
@@ -370,8 +371,8 @@ Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
         UNIT_ASSERT(!TInfo::CanHideMirror3dcEnsuredLayout(target, ~TDisks::CreateFromMask(&info.GetTopology(), A)));
         UNIT_ASSERT(CanSync(info, A | B, B));
         static_assert(!(A & B));
-        UNIT_ASSERT(!CanPromote(target, info, A));
-        UNIT_ASSERT(CanPromote(target, info, A | 0b001000));
+        UNIT_ASSERT(!HasPromotionVotes(target, info, A));
+        UNIT_ASSERT(HasPromotionVotes(target, info, A | 0b001000));
     }
 
     Y_UNIT_TEST(EveryPathToSoloHasAnExpectation) {
@@ -438,7 +439,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
                 }
             }
             UNIT_ASSERT_VALUES_EQUAL(votes, inherited << 3);
-            UNIT_ASSERT_VALUES_EQUAL(CanPromote(soloB, next, votes), inherited == 7);
+            UNIT_ASSERT_VALUES_EQUAL(HasPromotionVotes(soloB, next, votes), inherited == 7);
         }
     }
 
@@ -460,7 +461,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
         UNIT_ASSERT(b1Sync.SeesKeep(writers, writers));
         const TMask hull = writers | b1;
         const auto excluded = Configuration(G::DC_FAILURE_INV1);
-        UNIT_ASSERT(CanPromote(excluded, Group(excluded, 12), A | b1));
+        UNIT_ASSERT(HasPromotionVotes(excluded, Group(excluded, 12), A | b1));
         // G12: lose A. Neither an incremental sync nor a partial snapshot
         // without B1 can attest to the inherited Keep.
         UNIT_ASSERT(b3.Accept(excluded, 12));
@@ -477,6 +478,59 @@ Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
         UNIT_ASSERT(b3.Vote(12, true));
     }
 
+    Y_UNIT_TEST(PromotionVotesCannotReplaceRepairOfAnOfflinePrimary) {
+        const auto normal = Group(Configuration(G::NORMAL), 10);
+        const auto failure = Group(Configuration(G::DC_FAILURE), 11);
+        const auto target = Configuration(G::DC_FAILURE_INV1);
+        const auto next = Group(target, 12);
+        const auto solo = Configuration(G::DC_SOLO_INV1);
+        constexpr ui32 hash = 42;
+        const auto checker = failure.TryPrepareBlobQuorum(hash);
+        UNIT_ASSERT(checker);
+        TSubgroupPartLayout parts;
+        TMask primary = 0;
+        ui32 handoff = 0;
+        for (ui32 i = 0; i < 6; ++i) {
+            const auto disk = failure.GetVDiskInSubgroup(i, hash);
+            if (disk.FailRealm != 0) {
+                parts.AddItem(i, i % 3, failure.Type);
+            } else if (i < 3) {
+                primary = 1u << failure.GetOrderNumber(disk);
+            } else {
+                handoff = i;
+            }
+        }
+        UNIT_ASSERT(primary && handoff);
+        UNIT_ASSERT(normal.CheckQuorumForLayout(hash, parts));
+        const auto requiredRepairs = [&] {
+            TMask destinations = 0;
+            for (ui32 i = 0; i < 9; ++i) {
+                if (checker->GetPartsToResurrect(parts, i)) {
+                    destinations |= 1u << failure.GetOrderNumber(failure.GetVDiskInSubgroup(i, hash));
+                }
+            }
+            return destinations;
+        };
+        // B+C satisfy the old write quorum. A1,A2 and B can supply votes,
+        // but the scan cannot complete a required restore on offline A3.
+        UNIT_ASSERT(HasPromotionVotes(target, next, (A ^ primary) | B));
+        UNIT_ASSERT_VALUES_EQUAL(requiredRepairs(), primary);
+        // With an existing copy in A the same failure permits promotion.
+        parts.AddItem(handoff, handoff % 3, failure.Type);
+        UNIT_ASSERT_VALUES_EQUAL(requiredRepairs(), 0u);
+
+        // A3 restarts after missing G11. Even assuming GUID recovery has
+        // succeeded, a full snapshot of A alone cannot replace the lost history.
+        TGenerationModel disk(Seed(G::NORMAL));
+        disk.ReturnAfterGap(target, 12);
+        UNIT_ASSERT(!disk.Sync({12, A, A}));
+        UNIT_ASSERT(!disk.Vote(12, true));
+        UNIT_ASSERT(!HasPromotionVotes(solo, Group(solo, 13), A ^ primary));
+        UNIT_ASSERT(disk.Sync({12, A | B, A | B}));
+        UNIT_ASSERT(disk.Vote(12, true));
+        UNIT_ASSERT(HasPromotionVotes(solo, Group(solo, 13), A));
+    }
+
     Y_UNIT_TEST(OfflineAcrossSoloAndRejoinWithIdenticalEndpointRoles) {
         // A3 goes offline in G10. G14 has two Included realms again, but
         // B was excluded when Keep was written. Endpoints cannot prove history.
@@ -491,7 +545,7 @@ Y_UNIT_TEST_SUITE(TMirror3dcGenerationModel) {
             const auto next = Configuration(state);
             UNIT_ASSERT(IsAllowedMirror3dcGroupTransition(prev, next));
             ++g;
-            UNIT_ASSERT(CanPromote(next, Group(next, g), live));
+            UNIT_ASSERT(HasPromotionVotes(next, Group(next, g), live));
             prev = next;
         }
         UNIT_ASSERT_VALUES_EQUAL(Included(prev), initial.Sources);

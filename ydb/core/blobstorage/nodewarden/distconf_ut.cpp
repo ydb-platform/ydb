@@ -13367,6 +13367,89 @@ selector_config: []
         }
     };
 
+    Y_UNIT_TEST_TWIN(BoundNodeDiscoversPileDisconnect, indirect) {
+        TDisconnectedPileFixture f;
+        f.Start();
+        f.State.RequiredParentNodeIds[6] = indirect ? 7 : 5;
+        UNIT_ASSERT(SimUntil(f.Runtime, [&] { return FindConvergedRoot(f.Runtime, {f.Child, f.Sibling}) == 5; }));
+        std::vector<NKikimrBlobStorage::TEvNodeWardenDynamicConfigPush> pushes;
+        SubscribeDynamicNode(f.Runtime, f.Sibling, 9, NStorage::BridgeFeatureLevel, pushes);
+        pushes.clear();
+
+        // The entire tree missed the disconnect. Only node 6 can reach a peer in the other pile.
+        THashMap<TActorId, ui32> peers;
+        f.Runtime.WrapInActorContext(f.Child, [&](IActor*) {
+            for (ui32 peer : {1, 2, 3, 4}) {
+                peers.emplace(TActivationContext::InterconnectProxy(peer), peer);
+            }
+        });
+        THashSet<ui32> attempted;
+        f.InjectFault = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (indirect && ev->Sender.NodeId() == 6 && nodeId == 5 && ev->InterconnectSession &&
+                    ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRoot::EventType &&
+                    ev->Get<NStorage::TEvNodeConfigInvokeOnRoot>()->Record.HasQueryWorkingRoot()) {
+                return false; // only the path through the parent works
+            }
+            if (ev->Sender == f.Child && ev->GetTypeRewrite() == NStorage::TEvNodeConfigPush::EventType) {
+                UNIT_ASSERT(!ev->Get<NStorage::TEvNodeConfigPush>()->Record.GetInitial());
+            }
+            if (ev->Sender == f.Child && ev->GetTypeRewrite() == TEvents::TSystem::Subscribe) {
+                if (const auto it = peers.find(ev->GetRecipientRewrite()); it != peers.end()) {
+                    attempted.insert(it->second);
+                    ScheduleSubscriptionFailure(f.Runtime, nodeId, *ev, it->second, TDuration::MilliSeconds(10));
+                    return false;
+                }
+            }
+            return true;
+        };
+        UNIT_ASSERT(SimUntil(f.Runtime, [&] { return attempted.size() == peers.size(); }, TDuration::Minutes(5)));
+        UNIT_ASSERT_VALUES_EQUAL(f.State.NodeWardenConfigs.at(6)->GetFingerprint(), f.Config.GetFingerprint());
+
+        // Model the updates from rejected handshakes. An applied-only copy still needs a matching commit.
+        if (indirect) {
+            f.LearnDisconnect(f.Child, /*committed=*/ false);
+        }
+        attempted.clear();
+        UNIT_ASSERT(SimUntil(f.Runtime, [&] { return attempted.contains(1); }, TDuration::Minutes(5)));
+        UNIT_ASSERT(!f.Committed(5));
+        f.LearnDisconnect(f.Child);
+        f.CheckConverged();
+        UNIT_ASSERT(!pushes.empty());
+        UNIT_ASSERT_VALUES_EQUAL(pushes.back().GetConfig().GetFingerprint(), f.Next.GetFingerprint());
+        attempted.clear();
+        UNIT_ASSERT(!SimUntil(f.Runtime, [&] { return !attempted.empty(); }, TDuration::Seconds(90)));
+        UNIT_ASSERT(FindConvergedRoot(f.Runtime, {f.Child, f.Sibling}) == 5);
+    }
+
+    Y_UNIT_TEST_TWIN(BoundNodeSkipsPileDiscoveryWithWorkingRoot, legacyRoot) {
+        TStartupBridgeFailoverFixture f;
+        f.State.RequiredRootNodeId = 1;
+        f.State.RequiredParentNodeIds = {{1, 0}, {6, 5}};
+        for (ui32 nodeId = 1; nodeId <= 8; ++nodeId) {
+            f.StartNode(nodeId);
+        }
+        UNIT_ASSERT(SimUntil(f.Runtime, [&] { return FindConvergedRoot(f.Runtime, f.Keepers) == 1; }));
+        UNIT_ASSERT(QueryKeeper(f.Runtime, f.Keepers.front(), true).HasScepter());
+        bool checkedRoot = false;
+        f.InjectFault = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->Sender == f.Keepers.front() && nodeId == 6 && ev->InterconnectSession &&
+                    ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRootResult::EventType) {
+                auto& record = ev->Get<NStorage::TEvNodeConfigInvokeOnRootResult>()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(record.GetScepter().GetNodeId(), 1);
+                if (legacyRoot) {
+                    record.SetStatus(TInvokeResult::ERROR);
+                    record.SetErrorReason("Request field not set");
+                }
+                checkedRoot = true;
+            }
+            UNIT_ASSERT(ev->Sender != f.Keepers[5] || ev->GetTypeRewrite() != TEvents::TSystem::Subscribe);
+            return true;
+        };
+        SimUntil(f.Runtime, [] { return false; }, TDuration::Seconds(120));
+        UNIT_ASSERT(checkedRoot);
+        UNIT_ASSERT(FindConvergedRoot(f.Runtime, f.Keepers) == 1);
+    }
+
     Y_UNIT_TEST_TWIN(StaticNodesLearnPileDisconnectWithoutQuorum, updatedChild) {
         TDisconnectedPileFixture f;
         f.Start();

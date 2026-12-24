@@ -31,7 +31,8 @@ std::optional<TOrderedIUs<>> GetInputShuffling(const IOperator& op, const TPlanP
         if (const auto* shuffle = dynamic_cast<const TShuffleConnection*>(&connection)) {
             return shuffle->Keys;
         }
-        if (IsConnection<TUnionAllConnection>(connection) || IsConnection<TMergeConnection>(connection)
+        const auto* unionAll = dynamic_cast<const TUnionAllConnection*>(&connection);
+        if ((unionAll && !unionAll->IsParallel()) || IsConnection<TMergeConnection>(connection)
             || IsConnection<TBroadcastConnection>(connection)) {
             return TOrderedIUs<>{};
         }
@@ -1101,18 +1102,23 @@ void TOpDependentJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps
 }
 
 void TOpUnionAll::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
-    Y_UNUSED(ctx);
-    Y_UNUSED(planProps);
-    for (const auto& input : GetChildren()) {
-        if (!input->Props.Metadata.has_value()) {
+    // Before assignment, predict the connections chosen by AssignStages.
+    // Once assigned, every branch must gather for the result to have shuffle [].
+    bool gathered = Props.StageId.has_value() || !ctx.KqpCtx.Config->GetEnableParallelUnionAllConnectionsForExtend();
+    for (ui32 i = 0; i < GetChildCount(); ++i) {
+        if (!GetChild(i)->Props.Metadata) {
             return;
+        }
+        if (Props.StageId && GetInputShuffling(*this, planProps, i) != TOrderedIUs<>{}) {
+            gathered = false;
         }
     }
 
     Props.Metadata = TRBOMetadata();
     Props.Metadata->ColumnsCount = GetOutputIUs().Size();
-    // UnionAll gathers all branches, including parallel UnionAll connections.
-    Props.Metadata->ShuffledByColumns.emplace();
+    if (gathered) {
+        Props.Metadata->ShuffledByColumns.emplace();
+    }
 }
 
 void TOpUnionAll::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {

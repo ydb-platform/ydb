@@ -624,6 +624,41 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         check(TOrderedIUs<>{other, key});
     }
 
+    Y_UNIT_TEST(UnionAllShuffleDependsOnParallelConnections) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id(), b = f.Id(), output = f.Id();
+        auto left = f.Read({a}), right = f.Read({b});
+        left->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{a};
+        right->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{b};
+        auto op = f.Union(left, right, {{output, a, b}});
+        const auto check = [&](std::optional<TOrderedIUs<>> expected) {
+            op->ComputeMetadata(f.RboCtx, f.Props);
+            UNIT_ASSERT(op->Props.Metadata->ShuffledByColumns == expected);
+        };
+        f.Config->SetEnableParallelUnionAllConnectionsForExtend(false);
+        check(TOrderedIUs<>{});
+        f.Config->SetEnableParallelUnionAllConnectionsForExtend(true);
+        check(std::nullopt);
+
+        // Physical connections take precedence over the configuration.
+        auto& graph = f.Props.StageGraph;
+        const auto& lhs = graph.AddStage();
+        const auto& rhs = graph.AddStage();
+        const auto& consumer = graph.AddStage();
+        left->Props.StageId = lhs.Id();
+        right->Props.StageId = rhs.Id();
+        op->Props.StageId = consumer.Id();
+        auto& first = graph.Connect(lhs, consumer, MakeIntrusive<TUnionAllConnection>(0));
+        auto& second = graph.Connect(rhs, consumer, MakeIntrusive<TUnionAllConnection>(0));
+        f.Props.BindStageInput(*op, 0, first);
+        f.Props.BindStageInput(*op, 1, second);
+        check(TOrderedIUs<>{});
+        second.ReplaceConnection(MakeIntrusive<TUnionAllConnection>(0, true));
+        check(std::nullopt);
+        first.ReplaceConnection(MakeIntrusive<TUnionAllConnection>(0, true));
+        check(std::nullopt);
+    }
+
     Y_UNIT_TEST(SharedReadGatherClearsPartitioning) {
         NTests::TIdTestContext f;
         const auto id = f.Id("id");
@@ -661,6 +696,9 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         f.Props.BindStageInput(*filter, 0, filterEdge);
         check({}, {});
 
+        mapEdge.ReplaceConnection(MakeIntrusive<TUnionAllConnection>(0, true));
+        map->ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(!map->Props.Metadata->ShuffledByColumns);
         mapEdge.ReplaceConnection(MakeIntrusive<TMapConnection>(0));
         check({id}, {});
         filterEdge.ReplaceConnection(MakeIntrusive<TMapConnection>(1));

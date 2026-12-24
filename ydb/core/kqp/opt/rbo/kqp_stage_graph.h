@@ -81,6 +81,7 @@ struct TUnionAllConnection: public TConnection {
         : TConnection("UnionAll", outputIndex)
         , Parallel(parallel) {
     }
+    bool IsParallel() const { return Parallel; }
     virtual NYql::TExprNode::TPtr BuildConnection(NYql::TExprNode::TPtr inputStage, NYql::TPositionHandle pos, NYql::TExprContext& ctx, const TPhysicalNames& names) const override;
     virtual NJson::TJsonValue ToJson(const TInfoUnitRegistry& registry) const override;
 

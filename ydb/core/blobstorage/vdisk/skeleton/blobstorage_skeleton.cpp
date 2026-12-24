@@ -1783,11 +1783,13 @@ namespace NKikimr {
             using G = NKikimrBlobStorage::TGroupState;
             const auto state = GInfo->GetMirror3dcState().State;
             const bool soloRecovery = state == G::DC_SOLO_RECOVERY_INV1 || state == G::DC_SOLO_RECOVERY_INV2;
+            const ui32 durabilityGeneration = soloRecovery && !ReplDone && TrackDurability() && !HasUnreadableBlobs
+                    && !PendingGenerationChange && !DurabilityCommits && CanCancelSoloRecovery(GroupConfig, SelfVDiskId.FailRealm)
+                ? GroupConfig.GetDurabilityReplicatedGeneration() : 0;
             const TActorId aid = ctx.Register(CreateStatusRequestHandler(VCtx, Db->SkeletonID, Db->SyncerID, Db->SyncLogID,
                 IFaceMonGroup, SelfVDiskId, Db->GetVDiskIncarnationGuid(), GInfo, ev, ctx.SelfID, now,
                 ReplDone && !(soloRecovery && HasUnreadableBlobs), IsDurabilityReplicated(), Config->BaseInfo.ReadOnly,
-                soloRecovery && !ReplDone && RestartedIntact && !HasUnreadableBlobs && !PendingGenerationChange
-                    && !DurabilityCommits && CanCancelSoloRecovery(GroupConfig, SelfVDiskId.FailRealm)));
+                durabilityGeneration));
             ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
         }
 
@@ -3034,7 +3036,9 @@ namespace NKikimr {
                     {"VDiskLogPrefix", VCtx->VDiskLogPrefix},
                     {"marker", "BSVS31"});
                 DbBirthLsn = ev->Get()->DbBirthLsn;
-                RestartedIntact = ev->Get()->IntactRestart;
+                if (!ev->Get()->IntactRestart) {
+                    RevokeDurability(ctx);
+                }
                 Db->LsnMngr->AdvanceSyncLogRecoveryBase(*DbBirthLsn);
                 // An intact disk may have restarted before the previous Skeleton completed its Osiris pass.
                 const bool waitForSync = ev->Get()->IntactRestart && GenerationSync
@@ -3672,13 +3676,19 @@ namespace NKikimr {
                 && GroupConfig.GetDurabilityReplicatedGeneration() == SelfVDiskId.GroupGeneration));
         }
 
+        void RevokeDurability(const TActorContext& ctx) {
+            if (GroupConfig.HasDurabilityReplicatedGeneration()) {
+                GroupConfig.ClearDurabilityReplicatedGeneration();
+                CommitGroupConfig(DurabilityCookie, ctx);
+            }
+        }
+
         void UpdateReplState() {
             if (TrackDurability()) {
                 // A restart or a new generation starts an independent readiness check.
                 // Only an actual loss of data invalidates the historical evidence.
-                if (HasUnreadableBlobs && GroupConfig.HasDurabilityReplicatedGeneration()) {
-                    GroupConfig.ClearDurabilityReplicatedGeneration();
-                    CommitGroupConfig(DurabilityCookie, TActivationContext::AsActorContext());
+                if (HasUnreadableBlobs) {
+                    RevokeDurability(TActivationContext::AsActorContext());
                 } else if (ReplDone && DurabilityReady() && !PendingGenerationChange
                         && GroupConfig.GetMetadataGeneration() == SelfVDiskId.GroupGeneration
                         && GroupConfig.GetDurabilityReplicatedGeneration() != SelfVDiskId.GroupGeneration) {
@@ -4401,7 +4411,6 @@ namespace NKikimr {
         };
         std::optional<TGenerationSync> GenerationSync;
         TVDiskGroupConfig GroupConfig;
-        bool RestartedIntact = false;
         ui32 DurabilityCommits = 0;
         ui64 GenerationStartLsn = 0;
         TActorId RepeatOsirisId;

@@ -14,6 +14,8 @@ namespace NDataShard {
 
 namespace {
 
+constexpr size_t MaxRemovedOpenTxs = 1000;
+
 using TFamilyKey = std::pair<TString, ui32>;
 
 TFamilyKey FamilyKey(const TUserTable& table, ui32 id) {
@@ -192,6 +194,7 @@ private:
     struct TCleanupContext {
         ui64 TxId = 0;
         TReplicationSourceOffsetsDb::TCleanupCursor Cursor;
+        bool RemoveOpenTxs = false;
     };
 
     TCleanupContext Cleanup;
@@ -274,7 +277,37 @@ EExecutionStatus TAlterTableUnit::Execute(TOperation::TPtr op,
             if (alterTableTx.ActivateCdcStreamsSize()) {
                 DataShard.AddSchemaSnapshot(tableId, version, op->GetStep(), op->GetTxId(), txc, ctx);
             }
+            Cleanup = {.TxId = op->GetTxId(), .RemoveOpenTxs = true};
             return EExecutionStatus::Reschedule;
+        }
+
+        if (Cleanup.TxId == op->GetTxId() && Cleanup.RemoveOpenTxs) {
+            TVector<ui64> txIds;
+            for (ui64 txId : txc.DB.GetOpenTxs(oldInfo->LocalTid)) {
+                if (txIds.size() == MaxRemovedOpenTxs) {
+                    break;
+                }
+                if (!DataShard.SysLocksTable().GetLocks().contains(txId)
+                    && !DataShard.GetMultiTxIdManager().FindMultiTxId(txId)
+                    && !DataShard.GetVolatileTxManager().FindByCommitTxId(txId))
+                {
+                    txIds.push_back(txId);
+                }
+            }
+
+            for (ui64 txId : txIds) {
+                txc.DB.RemoveTx(oldInfo->LocalTid, txId);
+                DataShard.GetConflictsCache().GetTableCache(oldInfo->LocalTid).RemoveUncommittedWrites(txId, txc.DB);
+                DataShard.ScheduleRemoveLockChanges(txId);
+            }
+            if (!txIds.empty()) {
+                YDB_LOG_NOTICE_CTX(ctx, "TAlterTableUnit::Execute: removed uncommitted replication writes",
+                    {"tabletId", DataShard.TabletID()},
+                    {"tableId", tableId},
+                    {"removedCount", txIds.size()});
+                return EExecutionStatus::Reschedule;
+            }
+            Cleanup.RemoveOpenTxs = false;
         }
 
         // Clean offsets left by older versions before enabling replication.

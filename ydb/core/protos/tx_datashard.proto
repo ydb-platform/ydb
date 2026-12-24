@@ -1022,6 +1022,44 @@ message TEvSplitTransferSnapshot {
     optional uint64 MvccImmediateWriteEdgeTxId = 18;
     optional bool MvccPerformedUnprotectedReads = 19;
     repeated TSplitSrcLockInfo Locks = 20;
+    optional bool TransferLockChangeRecords = 22;
+}
+
+message TLockChangeRecordsCursor {
+    optional uint64 WriteTxId = 1;
+    optional uint64 RecordIndex = 2;
+}
+
+message TLockChangeRecord {
+    optional uint64 WriteTxId = 1;
+    optional uint32 Kind = 2;
+    optional NKikimrProto.TPathID PathId = 3;
+    optional NKikimrProto.TPathID TableId = 4;
+    optional uint64 SchemaVersion = 5;
+    optional bytes Body = 6;
+    optional uint64 RecordIndex = 7;
+}
+
+message TLockChangeRecordsPage {
+    repeated TLockChangeRecord Records = 1;
+    optional TLockChangeRecordsCursor Cursor = 2;
+}
+
+message TEvGetLockChangeRecords {
+    optional uint64 DstTabletId = 1;
+    optional TLockChangeRecordsCursor Cursor = 2;
+    optional uint64 MaxBytes = 3;
+}
+
+message TEvLockChangeRecords {
+    enum EStatus {
+        UNKNOWN = 0;
+        OK = 1;
+        WRONG_SHARD_STATE = 2;
+    }
+
+    optional EStatus Status = 1;
+    optional TLockChangeRecordsPage Page = 2;
 }
 
 message TEvSplitTransferSnapshotAck {

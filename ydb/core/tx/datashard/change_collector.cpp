@@ -202,7 +202,7 @@ IDataShardChangeCollector* CreateChangeCollector(
         EAsyncIndexKeySizePolicy indexKeySizePolicy)
 {
     const bool hasAsyncIndexes = table.HasAsyncIndexes();
-    const bool hasCdcStreams = table.HasCdcStreams();
+    const bool hasCdcStreams = table.HasCdcStreams() && !table.IsReplicated();
 
     if (!hasAsyncIndexes && !hasCdcStreams) {
         return nullptr;

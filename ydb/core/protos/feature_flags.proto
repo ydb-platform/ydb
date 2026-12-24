@@ -499,4 +499,5 @@ message TFeatureFlags {
     optional bool EnableColumnShardExtendedTtlTypes = 366 [default = false];
     // PersQueue cluster discovery returns only the local cluster.
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
+    optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
 }

@@ -12,6 +12,25 @@
 
 namespace NKikimr::NOlap {
 
+bool TChangesWithAppend::ShouldCancel(const TColumnEngineForLogs& engine) const {
+    for (const auto& portion : GetPortionsToAccess()) {
+        const auto truncate = engine.GetGranuleVerified(portion->GetPathId()).GetLastTruncate();
+        if (!truncate) {
+            continue;
+        }
+        const auto& appearance = portion->GetAppearanceSnapshotVerified();
+        if (appearance <= *truncate) {
+            YDB_LOG_INFO("truncate invalidated an input portion",
+                {"pathId", portion->GetPathId()},
+                {"portionId", portion->GetPortionId()},
+                {"appearance", appearance},
+                {"truncate", *truncate});
+            return true;
+        }
+    }
+    return false;
+}
+
 void TChangesWithAppend::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self, TWriteIndexContext& context) {
     THashSet<ui64> usedPortionIds = PortionsToRemove.GetPortionIds();
     if (PortionsToRemove.GetSize() || PortionsToMove.GetSize()) {

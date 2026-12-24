@@ -649,6 +649,7 @@ private:
     bool SetupTtl();
     void SetupCleanupPortions(const NOlap::ISnapshotHolders& snapshotHolders);
     void SetupCleanupTables(const NOlap::ISnapshotHolders& snapshotHolders);
+    void DispatchCleanup(const std::shared_ptr<NOlap::TColumnEngineChanges>& changes);
     void SetupCleanupSchemas();
     void SetupGC();
 

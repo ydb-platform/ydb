@@ -30,6 +30,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.TestTwoDeadSom
 ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs unittest.[*/*] chunk
 ydb/core/client/ut TFlatTest.SplitEmptyToMany
 ydb/core/client/ut unittest.[*/*] chunk
+ydb/core/fq/libs/wasm_services/ut TFqWasmModuleTest.ProfileJsonStackHandlesLongStringsWithinResponseLimit
 ydb/core/health_check/ut THealthCheckTest.Block42DisksOfSameDataCenterAreMergedByNode+block82
 ydb/core/health_check/ut THealthCheckTest.BlockParityFailureCounts-block82
 ydb/core/health_check/ut THealthCheckTest.TestStateStorageYellow

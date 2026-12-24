@@ -70,6 +70,7 @@ struct TConsumerState {
     const ui64 InFlightReadBytes;
     ui64 MinBytes = 0;
     ui64 MaxBytes = 0;
+    ui64 ResidentLimitBytes = Max<ui64>();
     bool CanZeroLimit = false;
     ui64 RequestedGrowth = 0;
     std::optional<TConsumerCollection::TReport> CollectionReport;
@@ -85,9 +86,10 @@ struct TConsumerState {
 
     ui64 GetLimit(double coefficient) const {
         Y_DEBUG_ABORT_UNLESS(MinBytes <= MaxBytes);
-        return coefficient == 1.0
+        const ui64 limitBytes = coefficient == 1.0
             ? MaxBytes
             : MinBytes + static_cast<ui64>(coefficient * (MaxBytes - MinBytes));
+        return Min(limitBytes, ResidentLimitBytes);
     }
 
     ui64 GetUsageAfterReclaim(ui64 limitBytes) const {
@@ -424,13 +426,16 @@ private:
 
         const ui64 targetGrowthHeadroom =
             SafeDiff(targetConsumersConsumption, consumersConsumption);
-        const auto& memTable = consumers.front();
-        const ui64 requestedMemTableMinimumGrowth =
-            SafeDiff(memTable.MinBytes, memTable.Consumption);
-        const ui64 memTableMinimumGrowth =
-            Min(requestedMemTableMinimumGrowth, memTableResidentGrowthHeadroom);
+        auto& memTable = consumers.front();
+        // Budget only MemTable growth that the RSS ceiling allows us to grant
+        if (memTable.MinBytes
+            && memTableResidentGrowthHeadroom < SafeDiff(memTable.MaxBytes, memTable.Consumption))
+        {
+            memTable.ResidentLimitBytes = memTable.Consumption + memTableResidentGrowthHeadroom;
+        }
+        const ui64 memTableMinimumGrowth = SafeDiff(memTable.GetLimit(0.0), memTable.Consumption);
         const bool reclaim = consumersConsumption > targetConsumersConsumption
-            || requestedMemTableMinimumGrowth > targetGrowthHeadroom;
+            || memTableMinimumGrowth > targetGrowthHeadroom;
         // The reclaim forecast accounts for retained usage. Charge the minimum growth separately.
         auto budgetCoefficient = BinarySearchCoefficient(
             consumers,

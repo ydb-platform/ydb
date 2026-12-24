@@ -1132,6 +1132,44 @@ Y_UNIT_TEST_TWIN(MemTableMinimumGrowthReclaimsCacheWhenTargetHeadroomIsInsuffici
     checkLimits(0, 512_MB);
 }
 
+Y_UNIT_TEST_TWIN(PartiallyFundedMemTableMinimumLeavesCacheHeadroom, ElasticMemTable) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetTargetUtilizationBytes(1_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(1_GB);
+    config.SetMemTableMinBytes(64_MB);
+    config.SetMemTableMaxBytes(ElasticMemTable ? 128_MB : 64_MB);
+    TControllerFixture fixture(config);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetReport({ .Used = 512_MB, .Demand = 1_GB, .Reclaimable = 512_MB });
+    const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
+    fixture.RegisterMemTable(memTableActor, 1)->SetConsumption(0);
+
+    auto& memory = fixture.Provider->ProcessMemoryInfo;
+    memory.AllocatorCachesMemory = 512_MB;
+    const auto checkReservations = [&](ui64 allocated, ui64 headroom, ui64 memTableGrowth,
+                                       ui64 cacheGrowth)
+    {
+        memory.AllocatedMemory = allocated;
+        memory.Rss = 2_GB * 95 / 100 - headroom;
+        fixture.Tick();
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Reservation"), memTableGrowth);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), cacheGrowth);
+    };
+    checkReservations(960_MB, 32_MB, 32_MB, 32_MB);
+    checkReservations(961_MB, 32_MB, 32_MB, 31_MB);
+    checkReservations(928_MB, 63_MB, 63_MB, 33_MB);
+    checkReservations(928_MB, 64_MB, 64_MB, 32_MB);
+    checkReservations(
+        928_MB, 65_MB, ElasticMemTable ? 65_MB : 64_MB, ElasticMemTable ? 31_MB : 32_MB);
+
+    cache->SetReport({ .Used = 512_MB, .Demand = 1_GB });
+    checkReservations(993_MB, 32_MB, 32_MB, 0);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), 511_MB);
+}
+
 Y_UNIT_TEST(MemTableGrowthWithinTargetHeadroomDoesNotRelaxSoftLimit) {
     NKikimrConfig::TMemoryControllerConfig config;
     config.SetHardLimitBytes(2_GB);

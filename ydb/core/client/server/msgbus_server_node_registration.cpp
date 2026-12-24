@@ -37,7 +37,7 @@ public:
     {
         const auto& clientCertificates = msg.FindClientCert();
         if (!clientCertificates.empty()) {
-            TBase::SetSecurityToken(TString(clientCertificates.front()));
+            TBase::SetClientCertificate(TString(clientCertificates.front()));
         } else {
             TBase::SetSecurityToken(request.GetSecurityToken());
         }

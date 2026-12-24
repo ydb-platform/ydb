@@ -759,7 +759,6 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
             runtime->Send(IEventHandle::Create(progressRecipient, progressSender, update.release()),
                 env.Settings.ControllerNodeId);
         };
-        // A partial DATA report must not discard the previous scan restored after BSC restart.
         const auto initial = *lastTargetProgress;
         auto partial = initial;
         partial.SetBytesToCopy(expected / 2);
@@ -804,7 +803,6 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
         sendProgress(scanReport);
         UNIT_ASSERT_VALUES_EQUAL(checkRemaining(expected).GetBridgeSyncLastProgressTimestamp(), scanProgress);
 
-        // Two separate reports of real copies establish the rate of the assigned node.
         for (ui32 i = 0; i < 2; ++i) {
             auto [node, put] = std::move(heldPuts.back());
             heldPuts.pop_back();

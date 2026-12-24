@@ -168,8 +168,6 @@ message TDatabaseSynchronization {
     // Sum of the one-minute rates of unfinished required copies. Omitted for unknown copies or while syncers re-register after restart.
     optional uint64 copy_bytes_per_second = 8;
 
-    // Internal inputs for Viewer to combine all pools and piles of one database.
-    // Keep the observed lower bound above separate from the estimate based on an earlier scan.
     message TCopyEstimate {
         message TNode {
             uint64 remaining_bytes = 1;

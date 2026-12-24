@@ -1612,7 +1612,6 @@ Y_UNIT_TEST_SUITE(Viewer) {
         const auto both = snapshot.Resolve({"a", "b"});
         UNIT_ASSERT(a && both);
         UNIT_ASSERT_VALUES_EQUAL(a->Groups.GetSecondsLeft().value(), 30);
-        // Node 1 shares 100 B/s across the two pools. Node 2 finishes in parallel in 6 s.
         UNIT_ASSERT_VALUES_EQUAL(both->Groups.GetSecondsLeft().value(), 10);
 
         auto& queued = AddBridgePoolSnapshotRow(state, 10, "a", NKikimrBridge::BRIDGED, "pile2", NKikimrBridge::PENDING);
@@ -1621,7 +1620,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         queued.set_copy_bytes_per_second(0);
         const auto withQueue = TBridgeStorageSnapshot(state).Resolve({"a", "b"});
         UNIT_ASSERT(withQueue);
-        UNIT_ASSERT_VALUES_EQUAL(withQueue->Groups.GetSecondsLeft().value(), 14); // 2800 B at 200 B/s
+        UNIT_ASSERT_VALUES_EQUAL(withQueue->Groups.GetSecondsLeft().value(), 14);
     }
 
     Y_UNIT_TEST(TenantInfoBridgeStorage) {

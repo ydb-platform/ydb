@@ -56,7 +56,7 @@ struct TBridgeGroupSyncStats {
                     NodeEstimates.emplace(id, TNodeEstimate{node.remaining_bytes(), node.bytes_per_second()});
                 }
             } else if (BytesRemainingComplete) {
-                EstimatedBytes = BytesRemaining; // older controller
+                EstimatedBytes = BytesRemaining;
             } else {
                 EstimatedBytes.reset();
             }
@@ -101,7 +101,6 @@ struct TBridgeGroupSyncStats {
                 (!*EstimatedBytes && !BytesRemainingComplete)) {
             return std::nullopt;
         }
-        // Copies on one node share its quota, even across pools. Different nodes work in parallel.
         ui64 longest = 0;
         ui64 activeRate = 0;
         for (const auto& [_, node] : NodeEstimates) {

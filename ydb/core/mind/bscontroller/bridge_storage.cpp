@@ -49,12 +49,11 @@ namespace NKikimr::NBsController::NBridgeStorage {
 
     ui64 TCopyRateEstimate::GetRate(TMonotonic now, ui64 copied, ui64 windowRate, TDuration window) const {
         if (!FirstBytes || !windowRate || copied <= FirstBytes) {
-            return 0; // need two distinct progress reports for a node estimate
+            return 0;
         }
         if (now >= First + window) {
             return windowRate;
         }
-        // Use the time between reports so polling between two updates doesn't change the rate.
         const auto elapsed = Last - First;
         return elapsed >= TDuration::Seconds(1) ? static_cast<ui64>((copied - FirstBytes) / elapsed.SecondsFloat()) : 0;
     }
@@ -506,7 +505,7 @@ namespace NKikimr::NBsController {
             const ui64 bytes = remaining->EstimatedBytes.value_or(remaining->Bytes);
             *summary.EstimatedBytes += bytes;
             if (it == TargetGroupToSyncerState.end() || it->second.NodeIds.size() != 1) {
-                return; // queued copies contribute to total work only
+                return;
             }
             const auto& [nodeId, worker] = *it->second.NodeIds.begin();
             if (worker.ProgressStage != copy.Part->GetStage() || worker.ProgressRound != copy.Part->GetBecameUnsyncedGeneration()) {

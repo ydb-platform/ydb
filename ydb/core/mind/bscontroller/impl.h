@@ -2775,7 +2775,6 @@ private:
     struct TBridgeSyncRemaining {
         ui64 Bytes = 0;
         bool Complete = false;
-        // A previous full scan can still inform ETA while target reads may discover more work.
         std::optional<ui64> EstimatedBytes = std::nullopt;
     };
     std::optional<TBridgeSyncRemaining> GetBridgeSyncRemaining(const NKikimrBridge::TGroupState::TPile& pile) const;

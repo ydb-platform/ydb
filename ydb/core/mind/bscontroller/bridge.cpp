@@ -1367,8 +1367,6 @@ std::optional<TBlobStorageController::TBridgeSyncRemaining> TBlobStorageControll
     const ui64 copied = progress ? progress->BytesCopied : 0;
     const ui64 partial = progress ? left(progress->BytesToCopy, copied) : 0;
     if (progress && progress->BlobsTotal) {
-        // DATA has started. Keep reporting only what this scan has found so far, even
-        // when an earlier scan of this round gives a better estimate for the duration.
         return TBridgeSyncRemaining{
             .Bytes = partial,
             .Complete = false,

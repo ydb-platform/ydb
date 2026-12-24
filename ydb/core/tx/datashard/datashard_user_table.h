@@ -425,6 +425,10 @@ struct TUserTable : public TThrRefBase {
 
         TCdcStream() = default;
 
+        bool SupportsChecksum() const {
+            return Format == NKikimrSchemeOp::ECdcStreamFormatJson || Format == NKikimrSchemeOp::ECdcStreamFormatBinary;
+        }
+
         TCdcStream(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc)
             : Name(streamDesc.GetName())
             , Mode(streamDesc.GetMode())

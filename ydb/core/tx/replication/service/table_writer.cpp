@@ -43,7 +43,7 @@ public:
             if (!binary.Validate(*Schema, schemaChange, error)) {
                 return ESchemaChangeResult::Error;
             }
-            return binary.GetKind() == TBinaryChangeRecord::EKind::CdcSchemaChange
+            return IsControlRecord(binary.GetKind())
                 ? ESchemaChangeResult::SchemaChange : ESchemaChangeResult::NotSchemaChange;
         }
         const auto& jsonRecord = static_cast<const TChangeRecord&>(record);

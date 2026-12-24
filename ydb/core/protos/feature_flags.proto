@@ -587,4 +587,6 @@ message TFeatureFlags {
     optional bool EnableFederationDiscoveryReturnEmptySelfLocation = 446 [default = false];
     // Selected at CREATE ASYNC REPLICATION. Requires binary CDC support on both clusters.
     optional bool EnableAsyncReplicationBinaryCdc = 447 [default = false];
+    // Request ZSTD for new replication changefeeds on the source cluster.
+    optional bool EnableAsyncReplicationCdcCompression = 448 [default = false];
 }

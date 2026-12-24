@@ -31,44 +31,38 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             && status.GetIssues().ToOneLineString().contains("ApplyIf section");
     }
 
-    static NYdb::NTable::TChangefeedDescription MakeChangefeed(
-            const TString& name,
-            const TDuration& retentionPeriod,
-            const std::optional<TDuration>& resolvedTimestamps,
-            NJson::TJsonMap attrs,
-            bool schemaChanges,
-            bool initialScan,
-            bool enableOmitBackupAttribute,
-            bool supportsKeyRangeAutopartitioning,
-            bool binaryCdc)
-    {
+    static NYdb::NTable::TChangefeedDescription MakeChangefeed(const TStreamCreatorSettings& settings, NJson::TJsonMap attrs) {
         using namespace NYdb::NTable;
 
-        if (supportsKeyRangeAutopartitioning) {
+        if (settings.SupportsKeyRangeAutopartitioning) {
             attrs["supports_key_range_autopartitioning"] = true;
         }
 
-        auto desc = TChangefeedDescription(name, EChangefeedMode::Updates,
-            binaryCdc ? EChangefeedFormat::Binary : EChangefeedFormat::Json)
-            .WithRetentionPeriod(retentionPeriod)
+        auto desc = TChangefeedDescription(*settings.StreamName, EChangefeedMode::Updates,
+            settings.BinaryCdc ? EChangefeedFormat::Binary : EChangefeedFormat::Json)
+            .WithRetentionPeriod(settings.RetentionPeriod)
             .AddAttribute("__async_replication", NJson::WriteJson(attrs, false));
 
-        if (enableOmitBackupAttribute) {
+        if (settings.CompressCdc) {
+            desc.WithCompression(TChangefeedCompressionZstd{});
+        }
+
+        if (settings.EnableOmitBackupAttribute) {
             desc.AddAttribute(std::string(NBackup::OMIT_BACKUP_ATTRIBUTE), std::string(NBackup::OMIT_BACKUP_VALUE));
         }
 
-        if (initialScan) {
+        if (settings.InitialScan) {
             desc.WithInitialScan();
         }
 
-        if (schemaChanges) {
+        if (settings.SchemaChanges) {
             desc.WithSchemaChanges();
         }
 
-        if (resolvedTimestamps) {
+        if (settings.ResolvedTimestamps) {
             desc
                 .WithVirtualTimestamps()
-                .WithResolvedTimestamps(*resolvedTimestamps);
+                .WithResolvedTimestamps(*settings.ResolvedTimestamps);
         }
 
         return desc;
@@ -462,14 +456,13 @@ public:
         , SrcPath((*settings.Config)->GetSrcPath())
         , SrcStreamPath(settings.StreamPath)
         , SrcConsumerName(settings.ConsumerName)
-        , Changefeed(MakeChangefeed(settings.StreamName, settings.RetentionPeriod, settings.ResolvedTimestamps, NJson::TJsonMap{
+        , Changefeed(MakeChangefeed(settings, NJson::TJsonMap{
             {"path", (*settings.Config)->GetDstPath()},
             {"id", ToString(ReplicationId)},
             // A schema barrier snapshots its partition membership, so topic
             // repartitioning is unsupported for schema-aware streams.
             {"supports_topic_autopartitioning", settings.SupportsTopicAutopartitioning && !settings.SchemaChanges},
-        }, settings.SchemaChanges, settings.InitialScan, settings.EnableOmitBackupAttribute,
-            settings.SupportsKeyRangeAutopartitioning, settings.BinaryCdc))
+        }))
         , StreamRetentionPeriod(settings.StreamRetentionPeriod)
         , ConsumerAvailabilityPeriod(settings.ConsumerAvailabilityPeriod)
         , ConsumerImportant(settings.ConsumerImportant)
@@ -585,6 +578,7 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         .EnableOmitBackupAttribute = AppData()->ReplicationConfig.GetEnableOmitBackupAttribute(),
         .SupportsKeyRangeAutopartitioning = supportsKeyRangeAutopartitioning,
         .BinaryCdc = config.GetBinaryCdc(),
+        .CompressCdc = AppData()->FeatureFlags.GetEnableAsyncReplicationCdcCompression(),
     });
 }
 

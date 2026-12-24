@@ -8,6 +8,7 @@
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
+#include <ydb/library/table_digest/aggregate.h>
 
 #include <util/datetime/base.h>
 #include <util/generic/hash_set.h>
@@ -16,6 +17,43 @@
 namespace NKikimr::NReplication::NService {
 
 namespace {
+
+bool ParseChecksum(const Ydb::Cdc::ChangeRecord& record, NKikimrReplication::TSchemaChange& schema) {
+    const auto& result = record.checksum_result();
+    const auto& checkpoint = record.has_checksum_checkpoint() ? record.checksum_checkpoint() : result.checkpoint();
+    const auto algorithm = NYql::NDigest::TryParseAlgorithm(checkpoint.algorithm());
+    if (!record.step() || !record.tx_id() || !algorithm || checkpoint.algorithm_version() != 1) {
+        return false;
+    }
+
+    schema.Clear();
+    schema.MutableVersion()->SetStep(record.step());
+    schema.MutableVersion()->SetTxId(record.tx_id());
+    schema.SetSourceSchemaVersion(1);
+    auto* meta = record.has_checksum_checkpoint()
+        ? schema.MutableChecksumCheckpoint()->MutableMeta() : schema.MutableChecksumResult()->MutableMeta();
+    meta->SetSnapshotStep(record.step());
+    meta->SetSnapshotTxId(record.tx_id());
+    meta->SetAlgorithm(checkpoint.algorithm());
+    meta->SetAlgorithmVersion(checkpoint.algorithm_version());
+    if (record.has_checksum_result()) {
+        if (!Ydb::StatusIds::StatusCode_IsValid(result.status()) || result.status() == Ydb::StatusIds::STATUS_CODE_UNSPECIFIED
+                || result.has_checksum() != (result.status() == Ydb::StatusIds::SUCCESS)) {
+            return false;
+        }
+        auto* out = schema.MutableChecksumResult();
+        out->SetStatus(result.status());
+        out->MutableIssues()->CopyFrom(result.issues());
+        if (result.has_checksum()) {
+            if (!NYql::NDigest::IsValidHexDigest(*algorithm, result.checksum().hash())) {
+                return false;
+            }
+            out->MutableChecksum()->SetRowCount(result.checksum().row_count());
+            out->MutableChecksum()->SetHash(result.checksum().hash());
+        }
+    }
+    return true;
+}
 
 bool CheckCells(const Ydb::Cdc::SerializedCells& input, const TLightweightSchema& schema,
         bool key, TVector<TCell>& cells, TString& error, bool reset = false)
@@ -85,6 +123,12 @@ TBinaryChangeRecord::TBinaryChangeRecord(const TString& source, ui64 offset, TSt
 }
 
 TBinaryChangeRecord::EKind TBinaryChangeRecord::GetKind() const {
+    if (Record.has_checksum_checkpoint()) {
+        return EKind::CdcChecksumCheckpoint;
+    }
+    if (Record.has_checksum_result()) {
+        return EKind::CdcChecksumResult;
+    }
     if (Record.has_schema_change()) {
         return EKind::CdcSchemaChange;
     }
@@ -96,6 +140,13 @@ bool TBinaryChangeRecord::Validate(const TLightweightSchema& destination,
     if (Error) {
         error = Error;
         return false;
+    }
+    if (Record.has_checksum_checkpoint() || Record.has_checksum_result()) {
+        if (!ParseChecksum(Record, schema)) {
+            error = "Invalid binary CDC checksum record";
+            return false;
+        }
+        return true;
     }
     if (!Record.has_schema_change()) {
         return true;

@@ -29,6 +29,7 @@ struct TStreamCreatorSettings {
     bool EnableOmitBackupAttribute = false;
     bool SupportsKeyRangeAutopartitioning = false;
     bool BinaryCdc = false;
+    bool CompressCdc = false;
 };
 
 // Topic autopartitioning is used only for streams without resolved timestamps.

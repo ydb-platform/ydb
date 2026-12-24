@@ -28,8 +28,7 @@ THashSet<TString> CollectRetainedIndexPaths(const TReplication::ITarget& table, 
 bool IsValidSchemaReport(const NKikimrReplication::TSchemaChange& schema, bool binary) {
     if (schema.HasChecksumResult() || schema.HasChecksumCheckpoint()) {
         const auto& metadata = schema.HasChecksumResult() ? schema.GetChecksumResult().GetMeta() : schema.GetChecksumCheckpoint().GetMeta();
-        return !binary
-            && schema.HasVersion()
+        return schema.HasVersion()
             && metadata.GetSnapshotStep()
             && metadata.GetSnapshotTxId()
             && TRowVersion::FromProto(schema.GetVersion()) == TRowVersion(metadata.GetSnapshotStep(), metadata.GetSnapshotTxId())

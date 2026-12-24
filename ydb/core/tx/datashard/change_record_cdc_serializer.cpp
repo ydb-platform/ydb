@@ -71,6 +71,26 @@ class TBaseSerializer: public IChangeRecordSerializer {
     }
 
 protected:
+    void SetPayload(NKikimrPQClient::TDataChunk& data, TString payload) const {
+        switch (Opts.Compression) {
+        case NKikimrSchemeOp::ECdcStreamCompressionNone:
+            data.SetData(std::move(payload));
+            break;
+        case NKikimrSchemeOp::ECdcStreamCompressionZstd: {
+            TString compressed;
+            TStringOutput output(compressed);
+            TZstdCompress compressor(&output, Opts.CompressionLevel ? Opts.CompressionLevel : DEFAULT_ZSTD_COMPRESSION_LEVEL);
+            compressor.Write(payload.data(), payload.size());
+            compressor.Finish();
+            data.SetCodec(NPersQueueCommon::ZSTD);
+            data.SetData(std::move(compressed));
+            break;
+        }
+        default:
+            Y_ENSURE(false, "Unsupported changefeed compression");
+        }
+    }
+
     virtual void FillDataChunk(NKikimrPQClient::TDataChunk& chunk, const TChangeRecord& record) = 0;
 
 public:
@@ -202,6 +222,29 @@ static void FillSchema(Ydb::Cdc::SchemaChange& out, const TChangeRecord& record)
 }
 
 class TBinarySerializer final: public TBaseSerializer {
+    static void FillChecksum(Ydb::Cdc::ChangeRecord& out, const TChangeRecord& record) {
+        NKikimrChangeExchange::TChangeRecord proto;
+        record.Serialize(proto);
+        const auto& result = proto.GetCdcChecksumResult();
+        const auto& meta = proto.HasCdcChecksumCheckpoint() ? proto.GetCdcChecksumCheckpoint().GetMeta() : result.GetMeta();
+        // The result is enqueued later, but must be matched to the original snapshot.
+        out.set_step(meta.GetSnapshotStep());
+        out.set_tx_id(meta.GetSnapshotTxId());
+        auto* checkpoint = proto.HasCdcChecksumCheckpoint()
+            ? out.mutable_checksum_checkpoint() : out.mutable_checksum_result()->mutable_checkpoint();
+        checkpoint->set_algorithm(meta.GetAlgorithm());
+        checkpoint->set_algorithm_version(meta.GetAlgorithmVersion());
+        if (proto.HasCdcChecksumResult()) {
+            auto* value = out.mutable_checksum_result();
+            value->set_status(result.GetStatus());
+            value->mutable_issues()->CopyFrom(result.GetIssues());
+            if (result.GetStatus() == Ydb::StatusIds::SUCCESS) {
+                value->mutable_checksum()->set_row_count(result.GetChecksum().GetRowCount());
+                value->mutable_checksum()->set_hash(result.GetChecksum().GetHash());
+            }
+        }
+    }
+
     static void CopyCells(Ydb::Cdc::SerializedCells* out, const NKikimrChangeExchange::TDataChange::TSerializedCells& cells) {
         out->mutable_tags()->CopyFrom(cells.GetTags());
         out->set_data(cells.GetData());
@@ -249,13 +292,18 @@ class TBinarySerializer final: public TBaseSerializer {
             case TChangeRecord::EKind::CdcSchemaChange:
                 FillSchema(*out.mutable_schema_change(), record);
                 break;
+            case TChangeRecord::EKind::CdcChecksumCheckpoint:
+            case TChangeRecord::EKind::CdcChecksumResult:
+                FillChecksum(out, record);
+                break;
             case TChangeRecord::EKind::CdcHeartbeat:
                 out.mutable_heartbeat();
-                break;
+                data.SetData(out.SerializeAsString());
+                return;
             default:
                 break;
         }
-        data.SetData(out.SerializeAsString());
+        SetPayload(data, out.SerializeAsString());
     }
 
 public:
@@ -537,26 +585,6 @@ protected:
         return str.Str();
     }
 
-    void SetJsonData(NKikimrPQClient::TDataChunk& data, TString json) const {
-        switch (Opts.Compression) {
-        case NKikimrSchemeOp::ECdcStreamCompressionNone:
-            data.SetData(std::move(json));
-            break;
-        case NKikimrSchemeOp::ECdcStreamCompressionZstd: {
-            TString compressed;
-            TStringOutput output(compressed);
-            TZstdCompress compressor(&output, Opts.CompressionLevel ? Opts.CompressionLevel : DEFAULT_ZSTD_COMPRESSION_LEVEL);
-            compressor.Write(json.data(), json.size());
-            compressor.Finish();
-            data.SetCodec(NPersQueueCommon::ZSTD);
-            data.SetData(std::move(compressed));
-            break;
-        }
-        default:
-            Y_ENSURE(false, "Unsupported changefeed compression");
-        }
-    }
-
     void FillDataChunk(NKikimrPQClient::TDataChunk& data, const TChangeRecord& record) override {
         NJson::TJsonValue json;
         TRawJsonNodes rawJson;
@@ -564,7 +592,7 @@ protected:
         if (record.GetKind() == TChangeRecord::EKind::CdcHeartbeat) {
             data.SetData(JsonToString(json, rawJson));
         } else {
-            SetJsonData(data, JsonToString(json, rawJson));
+            SetPayload(data, JsonToString(json, rawJson));
         }
     }
 
@@ -1010,7 +1038,7 @@ protected:
             messageMeta.set_key("__key");
             messageMeta.set_value(JsonToString(json["key"]));
         }
-        SetJsonData(data, JsonToString(json["value"], rawJson));
+        SetPayload(data, JsonToString(json["value"], rawJson));
     }
 
 public:

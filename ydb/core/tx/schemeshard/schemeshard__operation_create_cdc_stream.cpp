@@ -282,10 +282,9 @@ public:
             }
             break;
         case NKikimrSchemeOp::ECdcStreamCompressionZstd:
-            if (streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto
-                    || streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatBinary) {
+            if (streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto) {
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
-                    "ZSTD compression is supported only for JSON changefeed formats");
+                    "ZSTD compression is supported only for JSON and BINARY changefeed formats");
                 return result;
             }
             if (streamDesc.HasCompressionLevel()

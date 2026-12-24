@@ -1827,8 +1827,18 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, Ydb::StatusIds::SCHEME_ERROR);
     }
 
-    void CheckCdcPublicationWithData(bool global, bool autoPartition = false) {
+    struct TPublicationSettings {
+        bool Global = false;
+        bool AutoPartition = false;
+        bool Binary = false;
+        bool Compress = false;
+    };
+
+    void CheckCdcPublicationWithData(TPublicationSettings settings) {
+        const auto [global, autoPartition, binary, compress] = settings;
         auto flags = ChecksumFlags();
+        flags.FeatureFlags.SetEnableAsyncReplicationBinaryCdc(binary);
+        flags.FeatureFlags.SetEnableAsyncReplicationCdcCompression(compress);
         flags.FeatureFlags.SetEnableTopicAutopartitioningForReplication(autoPartition);
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
         TEnv env(flags);
@@ -1858,6 +1868,9 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             return true;
         }, 600), "Replication destinations and initial scans were not ready");
 
+        const auto stream = env.GetDescription("/Root/table1/" + feed).GetPathDescription().GetCdcStreamDescription();
+        UNIT_ASSERT(stream.GetFormat() == (binary ? NKikimrSchemeOp::ECdcStreamFormatBinary : NKikimrSchemeOp::ECdcStreamFormatJson));
+        UNIT_ASSERT(stream.GetCompression() == (compress ? NKikimrSchemeOp::ECdcStreamCompressionZstd : NKikimrSchemeOp::ECdcStreamCompressionNone));
         const auto topic = env.GetDescription("/Root/table1/" + feed + "/streamImpl").GetPathDescription().GetPersQueueGroup();
         UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(topic.GetPQTabletConfig().GetPartitionStrategy().GetPartitionStrategyType()),
             static_cast<int>(autoPartition || global ? NKikimrPQ::TPQTabletConfig::CAN_SPLIT : NKikimrPQ::TPQTabletConfig::DISABLED));
@@ -1948,7 +1961,15 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST(RowCdcPublicationWithData) {
-        CheckCdcPublicationWithData(false);
+        CheckCdcPublicationWithData({});
+    }
+
+    Y_UNIT_TEST_TWIN(CompressedCdcPublicationWithData, Binary) {
+        CheckCdcPublicationWithData({.Binary = Binary, .Compress = true});
+    }
+
+    Y_UNIT_TEST(BinaryCdcPublicationWithData) {
+        CheckCdcPublicationWithData({.Binary = true});
     }
 
     Y_UNIT_TEST(RowSyncIndexChecksums) {
@@ -2091,11 +2112,15 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     }
 
     Y_UNIT_TEST(RowAutoPartitionedCdcPublicationWithData) {
-        CheckCdcPublicationWithData(false, true);
+        CheckCdcPublicationWithData({.AutoPartition = true});
     }
 
     Y_UNIT_TEST(GlobalSkipsPublishedChecksumsWithData) {
-        CheckCdcPublicationWithData(true);
+        CheckCdcPublicationWithData({.Global = true});
+    }
+
+    Y_UNIT_TEST(GlobalSkipsBinaryCdcChecksums) {
+        CheckCdcPublicationWithData({.Global = true, .Binary = true, .Compress = true});
     }
 }
 

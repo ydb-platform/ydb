@@ -173,9 +173,10 @@ class TPublication: public TActorBootstrapped<TPublication> {
                 if (!RequestedFeeds.erase(stream.GetName())) {
                     continue;
                 }
-                if (stream.GetState() != NKikimrSchemeOp::ECdcStreamStateReady || stream.GetFormat() != NKikimrSchemeOp::ECdcStreamFormatJson) {
+                if (stream.GetState() != NKikimrSchemeOp::ECdcStreamStateReady ||
+                    (stream.GetFormat() != NKikimrSchemeOp::ECdcStreamFormatJson && stream.GetFormat() != NKikimrSchemeOp::ECdcStreamFormatBinary)) {
                     return Fail(Ydb::StatusIds::PRECONDITION_FAILED,
-                        TStringBuilder() << "Selected changefeed must be ready and use native JSON: " << stream.GetName());
+                        TStringBuilder() << "Selected changefeed must be ready and use JSON or BINARY: " << stream.GetName());
                 }
                 *Result.MutableMeta()->AddStreamPathIds() = stream.GetPathId();
             }

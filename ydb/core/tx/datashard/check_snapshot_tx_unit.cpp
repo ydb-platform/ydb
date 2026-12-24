@@ -114,8 +114,8 @@ public:
             if (feed->State != NKikimrSchemeOp::ECdcStreamStateReady) {
                 return reject(TStringBuilder() << "Changefeed " << feedId << " is not ready", TError::SCHEME_ERROR);
             }
-            if (feed->Format != NKikimrSchemeOp::ECdcStreamFormatJson) {
-                return reject(TStringBuilder() << "Changefeed " << feedId << " must use JSON format for checksum publication", TError::SCHEME_ERROR);
+            if (!feed->SupportsChecksum()) {
+                return reject(TStringBuilder() << "Changefeed " << feedId << " must use JSON or BINARY format for checksum publication", TError::SCHEME_ERROR);
             }
         }
         return true;

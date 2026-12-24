@@ -52,8 +52,8 @@ struct TFixture {
         NKikimrClient::TPersQueuePartitionRequest::TCmdWrite command;
         Serializer->Serialize(command, *record);
         NKikimrPQClient::TDataChunk chunk;
-        UNIT_ASSERT(chunk.ParseFromString(kind == EKind::CdcDataChange ? command.GetData()
-            : kind == EKind::CdcSchemaChange ? command.GetSchemaChange().GetData() : command.GetHeartbeat().GetData()));
+        UNIT_ASSERT(chunk.ParseFromString(command.HasSchemaChange() ? command.GetSchemaChange().GetData()
+            : command.HasHeartbeat() ? command.GetHeartbeat().GetData() : command.GetData()));
         return chunk.GetData();
     }
 
@@ -121,6 +121,46 @@ Y_UNIT_TEST_SUITE(BinaryCdc) {
         record.set_tx_id(0);
         record.clear_step();
         UNIT_ASSERT(!f.Accepts(record.SerializeAsString()));
+    }
+
+    Y_UNIT_TEST(TableChecksumUsesCheckpointVersion) {
+        TFixture f;
+        NKikimrChangeExchange::TCdcChecksumCheckpoint checkpoint;
+        auto* meta = checkpoint.MutableMeta();
+        meta->SetSnapshotStep(7);
+        meta->SetSnapshotTxId(13);
+        meta->SetAlgorithm("CityHash64");
+        meta->SetAlgorithmVersion(1);
+        const auto decode = [&](EKind kind, const auto& body) {
+            TBinaryChangeRecord record("source", 1, f.Encode(kind, body.SerializeAsString()), f.Destination);
+            NKikimrReplication::TSchemaChange schema;
+            TString error;
+            UNIT_ASSERT_C(record.Validate(f.Destination, schema, error), error);
+            UNIT_ASSERT(record.GetKind() == kind);
+            UNIT_ASSERT_VALUES_EQUAL(schema.GetVersion().GetStep(), 7);
+            UNIT_ASSERT_VALUES_EQUAL(schema.GetVersion().GetTxId(), 13);
+            return schema;
+        };
+        UNIT_ASSERT(decode(EKind::CdcChecksumCheckpoint, checkpoint).HasChecksumCheckpoint());
+
+        NKikimrChangeExchange::TCdcChecksumResult result;
+        result.MutableMeta()->CopyFrom(*meta);
+        result.SetStatus(Ydb::StatusIds::SUCCESS);
+        result.MutableChecksum()->SetRowCount(42);
+        result.MutableChecksum()->SetHash("0123456789ABCDEF");
+        auto schema = decode(EKind::CdcChecksumResult, result);
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetChecksumResult().GetChecksum().GetRowCount(), 42);
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetChecksumResult().GetChecksum().GetHash(), "0123456789ABCDEF");
+        result.MutableChecksum()->SetHash("bad");
+        UNIT_ASSERT(!f.Accepts(f.Encode(EKind::CdcChecksumResult, result.SerializeAsString())));
+        result.ClearChecksum();
+        UNIT_ASSERT(!f.Accepts(f.Encode(EKind::CdcChecksumResult, result.SerializeAsString())));
+        result.SetStatus(Ydb::StatusIds::TIMEOUT);
+        result.AddIssues()->set_message("timeout");
+        schema = decode(EKind::CdcChecksumResult, result);
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetChecksumResult().GetIssues(0).message(), "timeout");
+        meta->SetAlgorithmVersion(2);
+        UNIT_ASSERT(!f.Accepts(f.Encode(EKind::CdcChecksumCheckpoint, checkpoint.SerializeAsString())));
     }
 
     Y_UNIT_TEST_TWIN(UserContext, Enabled) {

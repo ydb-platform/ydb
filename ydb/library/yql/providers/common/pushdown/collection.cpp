@@ -234,6 +234,19 @@ private:
         return false;
     }
 
+    bool IsSupportedLookup(const TCoLookup& lookup) {
+        if (Settings.IsEnabled(EFlag::ListOperators)) {
+            auto collection = lookup.Collection().Ptr();
+            if (collection->IsCallable("ToIndexDict") && collection->ChildrenSize() == 1) {
+                if (CheckExpressionNodeForPushdown(TExprBase(collection->ChildPtr(0))) &&
+                    CheckExpressionNodeForPushdown(lookup.Lookup())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     bool IsMemberColumn(const TExprBase& node) {
         if (const auto member = node.Maybe<TCoMember>()) {
             return IsMemberColumn(member.Cast());
@@ -338,6 +351,9 @@ public:
         }
         if (auto maybeNth = node.Maybe<TCoNth>()) {
             return IsSupportedNth(maybeNth.Cast());
+        }
+        if (auto maybeLookup = node.Maybe<TCoLookup>()) {
+            return IsSupportedLookup(maybeLookup.Cast());
         }
         if (auto maybeSafeCast = node.Maybe<TCoSafeCast>()) {
             return IsSupportedSafeCast(maybeSafeCast.Cast());

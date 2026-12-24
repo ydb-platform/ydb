@@ -397,6 +397,16 @@ message TExpression {
         uint64 field = 2;
     }
 
+    message TListLookup {
+        TExpression collection = 1;
+        TExpression index = 2; // must be integer
+    }
+
+    message TDictLookup {
+        TExpression collection = 1;
+        TExpression index = 2;
+    }
+
     oneof payload {
         // A scalar value
         Ydb.TypedValue typed_value = 1;
@@ -426,6 +436,10 @@ message TExpression {
         TStructMember struct_member = 13;
 
         TTupleNth tuple_nth = 14;
+
+        TListLookup list_lookup = 15;
+
+        TDictLookup dict_lookup = 16;
     }
 }
 

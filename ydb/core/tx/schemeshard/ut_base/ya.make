@@ -31,6 +31,7 @@ SRCS(
     ut_db_ref_map.cpp
     ut_copy_table_proposals.cpp
     ut_table_description.cpp
+    ut_table_describe_parts.cpp
 )
 
 END()

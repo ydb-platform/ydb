@@ -21,6 +21,7 @@ RECURSE_FOR_TESTS(
     ut_continuous_backup
     ut_continuous_backup_reboots
     ut_copy_table_bench
+    ut_describe_table_bench
     ut_shred
     ut_shred_reboots
     ut_export

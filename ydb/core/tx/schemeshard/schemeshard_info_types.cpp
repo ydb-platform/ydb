@@ -15,7 +15,9 @@
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
+#include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
@@ -92,6 +94,53 @@ EUserFacingStorageType GetUserFacingStorageType(const TString& poolKind) {
 
 namespace NKikimr {
 namespace NSchemeShard {
+
+void FillTableStats(NKikimrTableStats::TTableStats* stats, const TPartitionStats& tableStats) {
+    stats->SetRowCount(tableStats.RowCount);
+    stats->SetDataSize(tableStats.DataSize);
+    stats->SetIndexSize(tableStats.IndexSize);
+    stats->SetByKeyFilterSize(tableStats.ByKeyFilterSize);
+    stats->SetLastAccessTime(tableStats.LastAccessTime.MilliSeconds());
+    stats->SetLastUpdateTime(tableStats.LastUpdateTime.MilliSeconds());
+    stats->SetImmediateTxCompleted(tableStats.ImmediateTxCompleted);
+    stats->SetPlannedTxCompleted(tableStats.PlannedTxCompleted);
+    stats->SetTxRejectedByOverload(tableStats.TxRejectedByOverload);
+    stats->SetTxRejectedBySpace(tableStats.TxRejectedBySpace);
+    stats->SetTxCompleteLagMsec(tableStats.TxCompleteLag.MilliSeconds());
+    stats->SetInFlightTxCount(tableStats.InFlightTxCount);
+
+    stats->SetRowUpdates(tableStats.RowUpdates);
+    stats->SetRowDeletes(tableStats.RowDeletes);
+    stats->SetRowReads(tableStats.RowReads);
+    stats->SetRangeReads(tableStats.RangeReads);
+    stats->SetRangeReadRows(tableStats.RangeReadRows);
+
+    stats->SetLocksAcquired(tableStats.LocksAcquired);
+    stats->SetLocksWholeShard(tableStats.LocksWholeShard);
+    stats->SetLocksBroken(tableStats.LocksBroken);
+
+    stats->SetPartCount(tableStats.PartCount);
+    stats->SetHasSchemaChanges(tableStats.HasSchemaChanges);
+
+    auto* storagePoolsStats = stats->MutableStoragePools()->MutablePoolsUsage();
+    for (const auto& [poolKind, stats] : tableStats.StoragePoolsStats) {
+        auto* storagePoolStats = storagePoolsStats->Add();
+        storagePoolStats->SetPoolKind(poolKind);
+        storagePoolStats->SetDataSize(stats.DataSize);
+        storagePoolStats->SetIndexSize(stats.IndexSize);
+    }
+}
+
+void FillTableMetrics(NKikimrTabletBase::TMetrics* metrics, const TPartitionStats& tableStats) {
+    metrics->SetCPU(tableStats.GetCurrentRawCpuUsage());
+    metrics->SetMemory(tableStats.Memory);
+    metrics->SetNetwork(tableStats.Network);
+    metrics->SetStorage(tableStats.Storage);
+    metrics->SetReadThroughput(tableStats.ReadThroughput);
+    metrics->SetWriteThroughput(tableStats.WriteThroughput);
+    metrics->SetReadIops(tableStats.ReadIops);
+    metrics->SetWriteIops(tableStats.WriteIops);
+}
 
 void TSubDomainInfo::ApplyAuditSettings(const TSubDomainInfo::TMaybeAuditSettings& diff) {
     if (diff.Defined()) {
@@ -2239,9 +2288,10 @@ void TTableInfo::SetPartitioning(TVector<TTableShardInfo>&& newPartitioning) {
     }
     newPartitioning.clear();
 
-    PreserializedTablePartitions.clear();
-    PreserializedTablePartitionsNoKeys.clear();
-    PreserializedTableSplitBoundaries.clear();
+    PreserializedTablePartitionsChunks.clear();
+    PreserializedTablePartitionsNoKeysChunks.clear();
+    PreserializedTableSplitBoundariesChunks.clear();
+    PreserializedTablePartitionStatsElems.clear();
 
     // Only schedule TTL sweeps when TTL is actually enabled — non-TTL tables
     // don't need entries in CondEraseSchedule at all.
@@ -2286,9 +2336,11 @@ void TTableInfo::MovePartitioning(TVector<TTableShardInfo>&& newPartitioning) {
         Partitions[i]->Position = i;
     }
 
-    PreserializedTablePartitions.clear();
-    PreserializedTablePartitionsNoKeys.clear();
-    PreserializedTableSplitBoundaries.clear();
+    PreserializedTablePartitionsChunks.clear();
+    PreserializedTablePartitionsNoKeysChunks.clear();
+    PreserializedTableSplitBoundariesChunks.clear();
+    // positions may reshuffle at an unchanged count — the size token would not catch it
+    PreserializedTablePartitionStatsElems.clear();
 
     VerifyConsistency();
 }
@@ -2335,11 +2387,93 @@ void TTableInfo::CopyPartitioning(TVector<TTableShardInfo>&& newPartitioning) {
         Partitions[i]->Position = i;
     }
 
-    PreserializedTablePartitions.clear();
-    PreserializedTablePartitionsNoKeys.clear();
-    PreserializedTableSplitBoundaries.clear();
+    PreserializedTablePartitionsChunks.clear();
+    PreserializedTablePartitionsNoKeysChunks.clear();
+    PreserializedTableSplitBoundariesChunks.clear();
+    // PartitionStats were re-keyed above; entries are stale even at an unchanged count
+    PreserializedTablePartitionStatsElems.clear();
 
     VerifyConsistency();
+}
+
+
+void SpliceChunks(
+    TVector<TDescribeChunk>& chunks,
+    ui64 sectionEntryCount,
+    ui64 splitFirstIdx,
+    ui64 kRemoved,
+    ui64 kAdded
+) {
+    // Stale shape: the entry counts no longer tile the section - drop
+    // everything and let the next describe rebuild from scratch
+    ui64 total = 0;
+    for (const auto& chunk : chunks) {
+        total += chunk.Count;
+    }
+    if (total != sectionEntryCount) {
+        chunks.clear();
+        return;
+    }
+    const ui64 windowBegin = splitFirstIdx;
+    const ui64 windowEnd = splitFirstIdx + kRemoved;
+    TVector<size_t> dirty;
+    ui64 pos = 0;
+    for (size_t c = 0; c < chunks.size(); ++c) {
+        const ui64 start = pos;
+        pos += chunks[c].Count;
+        // Overlap with the removed window; one position to the right is
+        // marked conservatively: required for boundaries, whose last window
+        // entry can survive at the position the mutation shifts it into,
+        // harmless for partitions (one extra rebuilt chunk)
+        if (start < windowEnd + 1 && pos > windowBegin) {
+            chunks[c].Bytes.clear();
+            dirty.push_back(c);
+        }
+    }
+    i64 delta = i64(kAdded) - i64(kRemoved);
+    for (size_t j = dirty.size(); j-- > 0 && delta != 0;) {
+        TDescribeChunk& chunk = chunks[dirty[j]];
+        const i64 count = i64(chunk.Count);
+        const i64 take = (delta >= 0) ? delta : Max<i64>(delta, -count);
+        chunk.Count = ui32(count + take);
+        delta -= take;
+    }
+    // delta > 0 after the loop means the window overlapped no chunk (dirty
+    // empty - the last-partition boundaries split): grow the trailing
+    // chunk to cover the added entries, marking it dirty - its rebuild
+    // produces the new boundary entries, and an over-K chunk decomposes
+    // back to balanced pieces. Growing - instead of appending a fresh
+    // chunk per split - keeps repeated tail splits from accumulating
+    // one-entry chunks
+    if (delta > 0) {
+        if (chunks.empty()) {
+            TDescribeChunk extra;
+            extra.Count = ui32(delta);
+            chunks.push_back(std::move(extra));
+        } else {
+            TDescribeChunk& last = chunks.back();
+            last.Bytes.clear();
+            last.Count += ui32(delta);
+        }
+    }
+    // A leftover negative delta means an infeasible shape (unreachable: the
+    // dirty chunks tile the removed window, so their total count is at least
+    // kRemoved) - drop the section and let the next describe rebuild from
+    // scratch
+    if (delta < 0) {
+        chunks.clear();
+        return;
+    }
+    // Drop zero-count chunks left by the clamp: they tile nothing, and
+    // keeping them would leak one vector element plus a no-op rebuild per
+    // merge
+    for (auto it = chunks.begin(); it != chunks.end();) {
+        if (it->Count == 0) {
+            it = chunks.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void TTableInfo::ApplySplitMerge(
@@ -2468,9 +2602,36 @@ void TTableInfo::ApplySplitMerge(
         }
     }
 
-    PreserializedTablePartitions.clear();
-    PreserializedTablePartitionsNoKeys.clear();
-    PreserializedTableSplitBoundaries.clear();
+    // Splice the caches with the partition vector: survivors keep their
+    // entries, touched positions rebuild lazily; a wrong size means a full
+    // lazy rebuild below.
+    const ui64 oldPartitionCount = Partitions.size() + kRemoved - kAdded;
+    auto spliceElems = [oldPartitionCount, splitFirstIdx, kRemoved, kAdded](auto& elems) {
+        using TElem = std::decay_t<decltype(elems[0])>;
+        if (elems.size() != oldPartitionCount) {
+            elems.clear(); // stale/mismatched cache: full lazy rebuild on the next describe
+            return;
+        }
+        elems.erase(elems.begin() + splitFirstIdx, elems.begin() + splitFirstIdx + kRemoved);
+        elems.insert(elems.begin() + splitFirstIdx, kAdded, TElem{});
+    };
+    spliceElems(PreserializedTablePartitionStatsElems);
+
+    // The chunked sections: survivor bytes are immutable wire entries, so
+    // chunks entirely after the mutation window keep their bytes (their
+    // positional range drifts by kAdded - kRemoved, which the prefix sums of
+    // Counts absorb). Only chunks overlapping the removed window are marked
+    // dirty (Bytes cleared) and re-serialize from the current partitioning on
+    // the next describe; the entry-count delta is absorbed into the last
+    // dirty chunk of each section.
+    SpliceChunks(PreserializedTablePartitionsChunks, oldPartitionCount, splitFirstIdx, kRemoved, kAdded);
+    SpliceChunks(PreserializedTablePartitionsNoKeysChunks, oldPartitionCount, splitFirstIdx, kRemoved, kAdded);
+    SpliceChunks(
+        PreserializedTableSplitBoundariesChunks,
+        oldPartitionCount - Min<ui64>(oldPartitionCount, 1),
+        splitFirstIdx, kRemoved, kAdded
+    );
+
 
     VerifyConsistency();
 }
@@ -2604,6 +2765,30 @@ void TTableInfo::RecomputeOldestPendingCandidateAt() {
 }
 
 void TTableInfo::VerifyConsistency() const {
+    // Describe caches are either empty or tile the partitioning exactly (the
+    // chunk entry counts are the validity token of the lazy build). Always
+    // enforced - O(chunks) with ~1000 entries per chunk, unlike the checks
+    // below, and the describe correctness depends on it.
+    auto chunkCountSum = [](const TVector<TDescribeChunk>& chunks) {
+        ui64 total = 0;
+        for (const auto& chunk : chunks) {
+            total += chunk.Count;
+        }
+        return total;
+    };
+    Y_ABORT_UNLESS(
+        PreserializedTablePartitionsChunks.empty()
+        || chunkCountSum(PreserializedTablePartitionsChunks) == Partitions.size());
+    Y_ABORT_UNLESS(
+        PreserializedTablePartitionsNoKeysChunks.empty()
+        || chunkCountSum(PreserializedTablePartitionsNoKeysChunks) == Partitions.size());
+    Y_ABORT_UNLESS(
+        PreserializedTableSplitBoundariesChunks.empty()
+        || chunkCountSum(PreserializedTableSplitBoundariesChunks) + 1 == Partitions.size());
+    Y_ABORT_UNLESS(
+        PreserializedTablePartitionStatsElems.empty()
+        || PreserializedTablePartitionStatsElems.size() == Partitions.size());
+
     // AppData is absent in lowlevel unit tests
     if (HasAppData() && !AppData()->FeatureFlags.GetEnableTablePartitionsConsistencyCheck()) {
         LastVerifyConsistencyTime = 0;
@@ -2694,21 +2879,23 @@ void TTableAggregatedStats::RemoveShardStats(const TVector<TShardIdx>& keys, TIn
 }
 
 void TTableInfo::UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsageDelta, TShardIdx datashardIdx, const TPartitionStats& newStats, TInstant now) {
-    Stats.UpdateShardStats(diskSpaceUsageDelta, datashardIdx, newStats, now);
+    if (Stats.UpdateShardStats(diskSpaceUsageDelta, datashardIdx, newStats, now)) {
+        RenewShardStatsElems(datashardIdx);
+    }
 }
 
-void TTableAggregatedStats::UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsageDelta, TShardIdx datashardIdx, const TPartitionStats& newStats, TInstant now) {
+bool TTableAggregatedStats::UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsageDelta, TShardIdx datashardIdx, const TPartitionStats& newStats, TInstant now) {
     auto found = PartitionStats.find(datashardIdx);
     // Ignore stats from unknown datashard (it could have been split)
     if (found == PartitionStats.end()) {
-        return;
+        return false;
     }
 
     TPartitionStats& oldStats = found->second;
 
     if (newStats.SeqNo <= oldStats.SeqNo) {
         // Ignore outdated message
-        return;
+        return false;
     }
 
     if (newStats.SeqNo.Generation > oldStats.SeqNo.Generation) {
@@ -2824,6 +3011,8 @@ void TTableAggregatedStats::UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsag
     }
 
     UpdatedStats.insert(datashardIdx);
+
+    return true;
 }
 
 void TTableInfo::UpdateShardStatsForFollower(
@@ -2831,6 +3020,8 @@ void TTableInfo::UpdateShardStatsForFollower(
     const TShardIdx& shardIdx,
     const TPartitionStats& newStats
 ) {
+    // No renewal: followers update only TopCpuUsage, which is not serialized
+    // into the elements. Leader reports (UpdateShardStats) renew eagerly.
     Stats.UpdateShardStatsForFollower(followerId, shardIdx, newStats);
 }
 
@@ -2870,6 +3061,35 @@ void TTableAggregatedStats::UpdateShardStatsForFollower(
     // NOTE: See the comment for the TPartitionStats.TopCpuUsage field
     //       for the reasons why this is sufficient
     oldStats.TopCpuUsage.Update(newStats.TopCpuUsage); // The left is new stats now!
+}
+
+void TTableInfo::RenewShardStatsElems(const TShardIdx& shardIdx) {
+    // Wrong size = stale cache; the next describe rebuilds lazily.
+    if (PreserializedTablePartitionStatsElems.size() != Partitions.size()) {
+        return;
+    }
+    const auto* shard = PartitionStore.FindPtr(shardIdx);
+    if (!shard) {
+        return;
+    }
+    const auto* stats = Stats.PartitionStats.FindPtr(shardIdx);
+    // lvalue fallback: a ternary with a prvalue arm would copy *stats
+    static const TPartitionStats emptyStats;
+    const TPartitionStats& s = stats ? *stats : emptyStats;
+    TShardStatsElems& elems = PreserializedTablePartitionStatsElems[shard->Position];
+    // Entries are [tag + len + payload] wire forms of one repeated-field
+    // element, built via a one-element wrapper serialization (see BuildTableDescribe).
+    // Built into locals and assigned together: a failed serialization must
+    // never leave a half-built slot (BuildTableDescribe rebuilds those).
+    NKikimrSchemeOp::TPathDescription wrap;
+    TString statsEntry, metricsEntry;
+    FillTableStats(wrap.AddTablePartitionStats(), s);
+    Y_PROTOBUF_SUPPRESS_NODISCARD wrap.SerializeToString(&statsEntry);
+    wrap.Clear();
+    FillTableMetrics(wrap.AddTablePartitionMetrics(), s);
+    Y_PROTOBUF_SUPPRESS_NODISCARD wrap.SerializeToString(&metricsEntry);
+    elems.Stats = std::move(statsEntry);
+    elems.Metrics = std::move(metricsEntry);
 }
 
 void TAggregatedStats::UpdateTableStats(TShardIdx shardIdx, const TPathId& pathId, const TPartitionStats& newStats, TInstant now) {

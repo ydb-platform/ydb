@@ -576,14 +576,16 @@ def revive_pile(cluster: Cluster, pile: str) -> None:
         pid = cluster.pid(pile)
         _signal(pid, signal.SIGCONT)
         return
+    # A failed journal read must not leave a live process that a retry would only resume.
+    macros = cluster._macros()
     proc = cluster.spawn(pile)
     cluster.wait_responsive([pile], {pile: proc})
-    _reapply_macros(cluster, pile)
+    _reapply_macros(cluster, pile, macros)
 
 
-def _reapply_macros(cluster: Cluster, pile: str) -> None:
+def _reapply_macros(cluster: Cluster, pile: str, macros: typing.List[dict]) -> None:
     """A new process starts clean: put it back on its side of a partition and under a keeper split."""
-    for macro in cluster._macros():
+    for macro in macros:
         if macro["kind"] == "partition":
             groups = _groups(macro["spec"], cluster.piles())
             for group in groups:

@@ -303,19 +303,41 @@ class SupervisorRegressionTest(unittest.TestCase):
         class FakeCluster:
             topology = Topology(["pile1", "pile2"], 3)
 
-            def _macros(self):
-                return [{"kind": "keeper_split", "pile": "pile1", "already": ["mock-pile1-2"]}]
-
             def request(self, pile, method, path, body):
                 calls.append((pile, body))
 
         calls = []
-        supervisor._reapply_macros(FakeCluster(), "pile1")
+        macros = [{"kind": "keeper_split", "pile": "pile1", "already": ["mock-pile1-2"]}]
+        supervisor._reapply_macros(FakeCluster(), "pile1", macros)
         if calls and calls[0][1].get("all"):
             self.assertEqual(calls[0][1], {"all": True, "op": "unavailable", "on": True})
         else:
             self.assertEqual([body["label"] for _, body in calls],
                              ["mock-pile1-1", "mock-pile1-2", "mock-pile1-3"])
+
+    def test_revive_validates_macros_before_spawn_and_retries_after_repair(self):
+        with tempfile.TemporaryDirectory() as run:
+            Topology(["pile1", "pile2"], 3).save(os.path.join(run, "topology.yaml"))
+            cluster = supervisor.Cluster(run)
+            cluster.spawn = mock.Mock()
+            cluster.alive = lambda pile: cluster.spawn.called
+            cluster.wait_responsive = mock.Mock()
+            cluster.request = mock.Mock()
+            split = {"kind": "keeper_split", "pile": "pile1", "already": "bad"}
+            with open(cluster.path("macros.json"), "w") as f:
+                json.dump([split], f)
+
+            with self.assertRaisesRegex(supervisor.SupervisorError, "macros.json"):
+                supervisor.revive_pile(cluster, "pile1")
+            cluster.spawn.assert_not_called()
+            cluster.request.assert_not_called()
+
+            split["already"] = []
+            cluster._save_macros([split])
+            supervisor.revive_pile(cluster, "pile1")
+            cluster.spawn.assert_called_once_with("pile1")
+            cluster.request.assert_called_once_with(
+                "pile1", "POST", "/control", {"all": True, "op": "unavailable", "on": True})
 
     def test_interrupted_macro_write_preserves_keeper_split_for_heal(self):
         with tempfile.TemporaryDirectory() as run:

@@ -49,6 +49,11 @@ namespace {
             ythrow yexception() << "handle construction failed";
         }
     };
+
+    void AssertBundledLayout(const IEventHandle* handle, const IEventBase* payload) {
+        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(handle) + sizeof(IEventHandle),
+            reinterpret_cast<uintptr_t>(payload));
+    }
 }
 
 Y_UNIT_TEST_SUITE(EventBundle) {
@@ -83,8 +88,7 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         auto first = IEventHandle::MakeUnique(TActorId{}, TActorId{}, payload, 0, 37);
         UNIT_ASSERT_VALUES_EQUAL(first->GetBase(), payload);
         UNIT_ASSERT_VALUES_EQUAL(first->Cookie, 37);
-        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(first.get()) + sizeof(IEventHandle),
-            reinterpret_cast<uintptr_t>(payload));
+        AssertBundledLayout(first.get(), payload);
         auto second = IEventHandle::MakeUnique(TActorId{}, TActorId{}, first->ReleaseBase().Release());
         UNIT_ASSERT_VALUES_EQUAL(second->GetBase(), payload);
         std::thread consumer([&] { second.reset(); });
@@ -98,8 +102,7 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         auto* payload = NewEvent<TEvTracked>(destroyed);
         std::unique_ptr<IEventHandle> first(IEventHandle::Create({}, {}, payload, 0, 37));
         UNIT_ASSERT_VALUES_EQUAL(first->Cookie, 37);
-        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(first.get()) + sizeof(IEventHandle),
-            reinterpret_cast<uintptr_t>(payload));
+        AssertBundledLayout(first.get(), payload);
         auto second = IEventHandle::CreateUnique(TActorId{}, TActorId{}, first->ReleaseBase().Release());
         first.reset();
         UNIT_ASSERT_VALUES_EQUAL(second->GetBase(), payload);
@@ -143,8 +146,7 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         std::atomic<unsigned> destroyed = 0;
         auto event = MakeEventUnique<TEvTracked>(destroyed);
         auto handle = IEventHandle::MakeUnique(TActorId{}, TActorId{}, event.release());
-        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(handle.get()) + sizeof(IEventHandle),
-            reinterpret_cast<uintptr_t>(handle->GetBase()));
+        AssertBundledLayout(handle.get(), handle->GetBase());
         handle.reset();
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
     }

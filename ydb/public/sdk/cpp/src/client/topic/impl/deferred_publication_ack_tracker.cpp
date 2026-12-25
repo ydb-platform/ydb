@@ -99,9 +99,8 @@ bool TDeferredPublicationAckState::TryOnWrite() {
     }
 }
 
-std::pair<ui64, ui64> TDeferredPublicationAckState::OnAck() {
-    std::optional<NThreading::TPromise<TStatus>> promiseToComplete;
-    TStatus statusToSet = MakeDeferredFinalizeSuccess();
+std::pair<ui64, ui64> TDeferredPublicationAckState::OnAck(NThreading::TPromise<TStatus>* completion) {
+    NThreading::TPromise<TStatus> ready;
     ui64 writeCount = 0;
     ui64 ackCount = 0;
     with_lock (Lock_) {
@@ -110,12 +109,13 @@ std::pair<ui64, ui64> TDeferredPublicationAckState::OnAck() {
         writeCount = WriteCount_;
         ackCount = AckCount_;
         if (WriteCount_ == AckCount_ && WaitCalled_) {
-            promiseToComplete = AllAcksReceived_;
-            statusToSet = MakeDeferredFinalizeSuccess();
+            ready = AllAcksReceived_;
         }
     }
-    if (promiseToComplete) {
-        promiseToComplete->TrySetValue(statusToSet);
+    if (completion) {
+        *completion = std::move(ready);
+    } else if (ready.Initialized()) {
+        ready.TrySetValue(MakeDeferredFinalizeSuccess());
     }
     return {writeCount, ackCount};
 }

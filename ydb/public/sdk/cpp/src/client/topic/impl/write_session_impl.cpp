@@ -16,6 +16,9 @@
 #include <util/generic/yexception.h>
 #include <util/stream/buffer.h>
 #include <util/generic/guid.h>
+#include <util/system/guard.h>
+
+#include <utility>
 
 template <>
 void Out<NYdb::NTopic::TTransactionId>(IOutputStream& s, const NYdb::NTopic::TTransactionId& v)
@@ -30,6 +33,13 @@ const TDuration UPDATE_TOKEN_PERIOD = TDuration::Hours(1);
 const uint64_t WRITE_ERROR_PARTITION_INACTIVE = 500029;
 
 namespace {
+
+// Cancel takes the callback mutex exclusively, including when a callback
+// destroys its own session. Hold the shared lock only to obtain a strong reference.
+std::shared_ptr<TWriteSessionImpl> GetSession(const std::shared_ptr<TCallbackContext<TWriteSessionImpl>>& context) {
+    auto borrow = context->LockShared();
+    return borrow ? context->TryGet() : nullptr;
+}
 
 using TTxId = std::pair<std::string_view, std::string_view>;
 
@@ -191,24 +201,23 @@ struct TWriteSessionImpl::TPendingWrites {
 };
 
 struct TWriteSessionImpl::TCloseNotification {
-    std::shared_ptr<TWriteSessionImpl> Session;
     TSessionClosedEvent Event;
     TWaiter Waiter;
     TPendingWrites Pending;
     bool FailInitSeqNo;
 
-    void Deliver(bool notifyFirst = false) {
+    void Deliver(TWriteSessionImpl& session, bool notifyFirst = false) {
         if (notifyFirst) {
-            Session->EventsQueue->NotifyClosed(Event);
+            session.EventsQueue->NotifyClosed(Event);
         }
         // Cancellation subscribers can wait on this very waiter or destroy the session.
         Waiter.Signal();
         Pending.Cancel();
         if (!notifyFirst) {
-            Session->EventsQueue->NotifyClosed(Event);
+            session.EventsQueue->NotifyClosed(Event);
         }
         if (FailInitSeqNo) {
-            Session->InitSeqNoPromise.SetException("session closed");
+            session.InitSeqNoPromise.SetException("session closed");
         }
     }
 };
@@ -440,7 +449,7 @@ void TWriteSessionImpl::ConnectToPreferredPartitionLocation(const TDuration& del
     NYdbGrpc::IQueueClientContextPtr describePartitionContext = Client->CreateContext();
 
     if (!describePartitionContext) {
-        AbortImpl().Cancel();
+        AbortAndCancelImpl();
         return;
     }
 
@@ -470,12 +479,10 @@ void TWriteSessionImpl::ConnectToPreferredPartitionLocation(const TDuration& del
             response->operation().result().UnpackTo(&result);
 
         TStatus st = status.Status == EStatus::SUCCESS ? MakeErrorFromProto(response->operation()) : std::move(status);
-        std::optional<TCloseNotification> notification;
-        if (auto self = cbContext->LockShared()) {
-            notification = self->OnDescribePartition(st, result, context);
-        }
-        if (notification) {
-            notification->Deliver();
+        if (auto self = GetSession(cbContext)) {
+            if (auto notification = self->OnDescribePartition(st, result, context)) {
+                notification->Deliver(*self);
+            }
         }
     };
 
@@ -783,22 +790,22 @@ void TWriteSessionImpl::TrySubscribeOnTransactionCommit(TTransactionBase* tx)
                 Y_ABORT_UNLESS(!txInfo->CommitCalled);
 
                 txInfo->CommitCalled = true;
-
-                if (txInfo->WriteCount == txInfo->AckCount) {
-                    txInfo->AllAcksReceived.SetValue(MakeCommitTransactionSuccess());
-                    if (auto self = cbContext->LockShared()) {
-                        self->DeleteTx(txId);
-                    }
+                if (txInfo->WriteCount != txInfo->AckCount) {
+                    return txInfo->AllAcksReceived.GetFuture();
                 }
-                return txInfo->AllAcksReceived.GetFuture();
             }
+            if (auto self = GetSession(cbContext)) {
+                self->DeleteTx(txId);
+            }
+            txInfo->AllAcksReceived.SetValue(MakeCommitTransactionSuccess());
+            return txInfo->AllAcksReceived.GetFuture();
         };
 
         tx->AddPrecommitCallback(std::move(callback));
     }
 }
 
-void TWriteSessionImpl::TrySignalAllAcksReceived(ui64 seqNo)
+void TWriteSessionImpl::TrySignalAllAcksReceived(ui64 seqNo, TProcessSrvMessageResult& response)
 {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
@@ -807,7 +814,11 @@ void TWriteSessionImpl::TrySignalAllAcksReceived(ui64 seqNo)
         ui64 writeCount = 0;
         ui64 ackCount = 0;
         if (deferred.AckState) {
-            std::tie(writeCount, ackCount) = deferred.AckState->OnAck();
+            NThreading::TPromise<TStatus> ready;
+            std::tie(writeCount, ackCount) = deferred.AckState->OnAck(&ready);
+            if (ready.Initialized()) {
+                response.Completions.emplace_back(std::move(ready));
+            }
         }
         LOG_LAZY(DbDriverState->Log, TLOG_DEBUG,
                  MakeOnAckDeferredLogMessage(seqNo, deferred, writeCount, ackCount));
@@ -835,8 +846,7 @@ void TWriteSessionImpl::TrySignalAllAcksReceived(ui64 seqNo)
                  MakeOnAckTxLogMessage(seqNo, txId, txInfo->WriteCount, txInfo->AckCount));
 
         if (txInfo->CommitCalled && (txInfo->WriteCount == txInfo->AckCount)) {
-            txInfo->AllAcksReceived.SetValue(MakeCommitTransactionSuccess());
-
+            response.Completions.emplace_back(txInfo->AllAcksReceived);
             Txs.erase(txId);
         }
     }
@@ -1004,7 +1014,7 @@ void TWriteSessionImpl::Connect(const TDuration& delay) {
         // is null) while this session's context is not cancelled yet.
         auto clientContext = Client->CreateContext();
         if (!clientContext) {
-            AbortImpl().Cancel();
+            AbortAndCancelImpl();
             return;
         }
         auto prevClientContext = std::exchange(ClientContext, clientContext);
@@ -1029,7 +1039,7 @@ void TWriteSessionImpl::Connect(const TDuration& delay) {
             connectContext.reset();
             connectDelayContext.reset();
             connectTimeoutContext.reset();
-            AbortImpl().Cancel();
+            AbortAndCancelImpl();
             return;
         }
 
@@ -1246,14 +1256,14 @@ void TWriteSessionImpl::ReadFromProcessor(
     }
 
     prc->Read(serverMessage.get(), [cbContext, generation, prc, serverMessage](NYdbGrpc::TGrpcStatus&& grpcStatus) {
-        std::optional<TCloseNotification> notification;
+        auto self = GetSession(cbContext);
+        if (!self) {
+            return;
+        }
         bool doRead = false;
         std::function<void()> completeInitSeqNo;
-        if (auto self = cbContext->LockShared()) {
-            notification = self->OnReadDone(std::move(grpcStatus), generation, doRead, completeInitSeqNo);
-        }
-        if (notification) {
-            notification->Deliver(/*notifyFirst=*/true);
+        if (auto notification = self->OnReadDone(std::move(grpcStatus), generation, doRead, completeInitSeqNo)) {
+            notification->Deliver(*self, /*notifyFirst=*/true);
         } else if (doRead) {
             ReadFromProcessor(cbContext, generation);
         }
@@ -1345,8 +1355,22 @@ std::optional<TWriteSessionImpl::TCloseNotification> TWriteSessionImpl::OnReadDo
         }
     }
 
+    // Both future subscribers and the driver's response executor can run inline.
+    for (auto& completion : processResult.Completions) {
+        if (auto* flush = std::get_if<NThreading::TPromise<bool>>(&completion)) {
+            Connections->PostToResponseQueue([promise = std::move(*flush)]() mutable {
+                promise.TrySetValue(true);
+            });
+        } else {
+            std::get<NThreading::TPromise<TStatus>>(completion).TrySetValue(MakeCommitTransactionSuccess());
+        }
+    }
     for (auto& event : processResult.Events) {
         EventsQueue->PushEvent(std::move(event));
+    }
+    {
+        std::lock_guard guard(Lock);
+        DeliverAcksImpl();
     }
 
     if (needSetValue) {
@@ -1549,7 +1573,7 @@ TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMess
 
                 for (size_t i = 0; i < ackCount; ++i) {
                     const uint64_t msgId = ackCount > 1 ? GetIdImpl(SentPackedMessage.front().MessageSeqNos[i]) : firstMsgId;
-                    TrySignalAllAcksReceived(msgId);
+                    TrySignalAllAcksReceived(msgId, result);
 
                     acksEvent.Acks.push_back(TWriteSessionEvent::TWriteAck{
                         msgId,
@@ -1562,18 +1586,17 @@ TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMess
                     });
                 }
 
-                if (CleanupOnAcknowledgedImpl(firstMsgId)) {
+                if (CleanupOnAcknowledgedImpl(firstMsgId, result)) {
                     result.Events.emplace_back(TWriteSessionEvent::TReadyToAcceptEvent{IssueContinuationToken()});
                 }
             }
             if (KeepRetryStateUntilAck && !acksEvent.Acks.empty()) {
                 OnErrorResolved();
             }
-            //EventsQueue->PushEvent(std::move(acksEvent));
             if (WriterMetrics) {
                 WriterMetrics->OnWritten(acksEvent.Acks.size());
             }
-            result.Events.emplace_back(std::move(acksEvent));
+            PendingAcks = std::move(acksEvent);
             break;
         }
         case TServerMessage::kUpdateTokenResponse: {
@@ -1586,7 +1609,7 @@ TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMess
     return result;
 }
 
-bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(uint64_t id) {
+bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(uint64_t id, TProcessSrvMessageResult& response) {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
     bool result = false;
@@ -1626,16 +1649,14 @@ bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(uint64_t id) {
     Y_ABORT_UNLESS(Counters->BytesInflightCompressed->Val() >= 0);
     Y_ABORT_UNLESS(Counters->BytesInflightUncompressed->Val() >= 0);
 
-    if (packedMessageCount > 1) {
-        for (size_t i = 0; i < packedMessageCount; ++i) {
-            Y_ABORT_UNLESS(!SentOriginalMessages.empty());
-            Y_ABORT_UNLESS(SentOriginalMessages.front().Id == GetIdImpl(SentPackedMessage.front().MessageSeqNos[i]));
-            WrittenInTx.erase(SentOriginalMessages.front().Id);
-            SentOriginalMessages.pop();
+    for (size_t i = 0; i < packedMessageCount; ++i) {
+        Y_ABORT_UNLESS(!SentOriginalMessages.empty());
+        auto& message = SentOriginalMessages.front();
+        Y_ABORT_UNLESS(message.Id == (packedMessageCount > 1 ? GetIdImpl(SentPackedMessage.front().MessageSeqNos[i]) : id));
+        WrittenInTx.erase(message.Id);
+        if (message.FlushPromise.Initialized()) {
+            response.Completions.emplace_back(std::exchange(message.FlushPromise, {}));
         }
-    } else {
-        Y_ABORT_UNLESS(sentFront.Id == id);
-        WrittenInTx.erase(id);
         SentOriginalMessages.pop();
     }
     if (hasPackedMessage) {
@@ -2419,6 +2440,12 @@ auto TWriteSessionImpl::AbortImpl() -> TPendingWrites {
             std::move(OriginalMessagesToSend), std::move(SentOriginalMessages)};
 }
 
+void TWriteSessionImpl::AbortAndCancelImpl() {
+    auto pending = AbortImpl();
+    auto unguard = Unguard(Lock);
+    pending.Cancel();
+}
+
 void TWriteSessionImpl::TPendingWrites::Cancel() {
     // Both counts are frozen once the session has stopped accepting writes and acks.
     for (const auto& [_, txInfo] : Transactions) {
@@ -2449,7 +2476,7 @@ TWriteSessionImpl::TCloseNotification TWriteSessionImpl::PrepareCloseImpl(TSessi
     WriterNameLease.Release();
     LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Write session will now close");
     auto waiter = EventsQueue->PrepareClose(event);
-    return {SelfContext->TryGet(), std::move(event), std::move(waiter), AbortImpl(), failInitSeqNo};
+    return {std::move(event), std::move(waiter), AbortImpl(), failInitSeqNo};
 }
 
 void TWriteSessionImpl::CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues) {
@@ -2460,8 +2487,17 @@ void TWriteSessionImpl::CloseImpl(EStatus statusCode, const std::string& message
     CloseImpl(TPlainStatus(statusCode, message));
 }
 
+void TWriteSessionImpl::DeliverAcksImpl() {
+    if (auto acks = std::exchange(PendingAcks, std::nullopt)) {
+        auto unguard = Unguard(Lock);
+        EventsQueue->PushEvent(std::move(*acks));
+    }
+}
+
 void TWriteSessionImpl::CloseImpl(TPlainStatus&& status) {
     Y_ABORT_UNLESS(Lock.IsLocked());
+    // A Flush subscriber can close the session before OnReadDone delivers its ACK.
+    DeliverAcksImpl();
     if (EventsQueue->IsClosed()) {
         return;
     }
@@ -2471,7 +2507,7 @@ void TWriteSessionImpl::CloseImpl(TPlainStatus&& status) {
     WriterNameLease.Release();
     LOG_LAZY(DbDriverState->Log, TLOG_INFO, LogPrefixImpl() << "Write session will now close");
     EventsQueue->Close(TSessionClosedEvent(std::move(status)));
-    AbortImpl().Cancel();
+    AbortAndCancelImpl();
 }
 
 TWriteSessionImpl::~TWriteSessionImpl() {

@@ -356,6 +356,7 @@ private:
         THandleResult HandleResult;
         std::optional<uint64_t> InitSeqNo;
         std::vector<TWriteSessionEvent::TEvent> Events;
+        std::vector<std::variant<NThreading::TPromise<TStatus>, NThreading::TPromise<bool>>> Completions;
         bool Ok = true;
     };
 
@@ -479,7 +480,7 @@ private:
 
     //std::string GetDebugIdentity() const;
     TClientMessage GetInitClientMessage();
-    bool CleanupOnAcknowledgedImpl(uint64_t id);
+    bool CleanupOnAcknowledgedImpl(uint64_t id, TProcessSrvMessageResult& response);
     bool IsReadyToSendNextImpl() const;
     uint64_t GetNextIdImpl(const std::optional<uint64_t>& seqNo);
     uint64_t GetSeqNoImpl(uint64_t id);
@@ -490,6 +491,8 @@ private:
     void SendBatchBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void SendStandardBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     [[nodiscard]] TPendingWrites AbortImpl();
+    void AbortAndCancelImpl();
+    void DeliverAcksImpl();
     TCloseNotification PrepareCloseImpl(TSessionClosedEvent event, bool failInitSeqNo);
     void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues);
     void CloseImpl(EStatus statusCode, const std::string& message);
@@ -516,7 +519,7 @@ private:
 
     void TrySubscribeOnTransactionCommit(TTransactionBase* tx);
     TTransactionInfoPtr GetOrCreateTxInfo(const TTransactionId& txId);
-    void TrySignalAllAcksReceived(ui64 seqNo);
+    void TrySignalAllAcksReceived(ui64 seqNo, TProcessSrvMessageResult& response);
     void DeleteTx(const TTransactionId& txId);
 
 private:
@@ -534,6 +537,7 @@ private:
     std::atomic_bool UpdateTokenInProgress = false;
     TInstant LastTokenUpdate = TInstant::Zero();
     std::shared_ptr<TWriteSessionEventsQueue> EventsQueue;
+    std::optional<TWriteSessionEvent::TAcksEvent> PendingAcks;
     NYdbGrpc::IQueueClientContextPtr ClientContext; // Common client context.
     NYdbGrpc::IQueueClientContextPtr ConnectContext;
     NYdbGrpc::IQueueClientContextPtr ConnectTimeoutContext;

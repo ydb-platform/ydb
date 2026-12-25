@@ -84,7 +84,10 @@ public:
             configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::NeedQueueTags;
         }
         if (TProxyActor::NeedCreateProxyActor(Action_)) {
-            configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::NeedQueueLeader;
+            // Every action of a queue depends on both of them: the deadline of detailed counters is stored
+            // in the attributes, and the tags are returned in the response metadata (see SendReplyAndDie).
+            configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::NeedQueueAttributes;
+            configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::NeedQueueTags;
         }
         bool enableThrottling = (Action_ != EAction::CreateQueue);
         this->Send(MakeSqsServiceID(this->SelfId().NodeId()),
@@ -382,15 +385,7 @@ protected:
 
         const TDuration duration = GetRequestDuration();
         const TDuration workingDuration = GetRequestWorkingDuration();
-        if (QueueLeader_ && (IsActionForQueue(Action_) || IsActionForQueueYMQ(Action_))
-            && !ShouldReportTopicActionMetricsToPqrb()) {
-            auto counterChangedEvent = MakeHolder<TSqsEvents::TEvActionCounterChanged>();
-            counterChangedEvent->Record.set_action(Action_);
-            counterChangedEvent->Record.set_durationms(duration.MilliSeconds());
-            counterChangedEvent->Record.set_workingdurationms(workingDuration.MilliSeconds());
-            counterChangedEvent->Record.set_errorscount(errors);
-            this->Send(QueueLeader_, counterChangedEvent.Release());
-        } else if (UserCounters_ && UserCounters_->NeedToShowDetailedCounters()) {
+        if (UserCounters_ && UserCounters_->NeedToShowDetailedCounters()) {
             TCountersCouple<TActionCounters*> userCounters{nullptr, nullptr};
             if (IsActionForUser(Action_)) {
                 userCounters.SqsCounters = &UserCounters_->SqsActionCounters[Action_];
@@ -529,12 +524,12 @@ protected:
         AuditLogEntryImpl(requestId, error);
     }
 
+    void ClearQueueAttributesCache() {
+        RLOG_SQS_DEBUG("Sending clear attributes cache event for queue [" << UserName_ << "/" << GetQueueName() << "]");
+        this->Send(MakeSqsServiceID(this->SelfId().NodeId()), NActors::NewEvent<TSqsEvents::TEvClearQueueAttributesCache>(UserName_, GetQueueName()));
+    }
+
     void PassAway() {
-        if (TProxyActor::NeedCreateProxyActor(Action_)) {
-            if (TString queueName = GetQueueName()) {
-                this->Send(MakeSqsServiceID(this->SelfId().NodeId()), new TSqsEvents::TEvQueueLeaderDecRef());
-            }
-        }
         if (StartRequestWasCalled_ != FinishRequestWasCalled_) {
             RLOG_SQS_WARN("Start/Finish calls inconsistency. Start: " << StartRequestWasCalled_ << ", Finish: " << FinishRequestWasCalled_);
         }
@@ -764,12 +759,13 @@ private:
         Shards_   = ev->Get()->Shards;
         IsFifo_ = ev->Get()->Fifo;
         QueueAttributes_ = std::move(ev->Get()->QueueAttributes);
-        QueueTags_ = std::move(ev->Get()->QueueTags);
+        if (ev->Get()->QueueTags) {
+            QueueTags_ = *ev->Get()->QueueTags;
+        }
         SchemeCache_ = ev->Get()->SchemeCache;
         SqsCoreCounters_ = std::move(ev->Get()->SqsCoreCounters);
         QueueCounters_ = std::move(ev->Get()->QueueCounters);
         UserCounters_ = std::move(ev->Get()->UserCounters);
-        QueueLeader_ = ev->Get()->QueueLeader;
         QuoterResources_ = std::move(ev->Get()->QuoterResources);
         TopicCreated_ = ev->Get()->TopicCreated;
 
@@ -1046,7 +1042,6 @@ protected:
     TMaybe<NJson::TJsonMap> QueueTags_;
     NKikimrClient::TSqsResponse Response_;
     TActorId SchemeCache_;
-    TActorId QueueLeader_;
     bool StartRequestWasCalled_ = false;
     bool FinishRequestWasCalled_ = false;
     TInstant QuotaRequestTs_;

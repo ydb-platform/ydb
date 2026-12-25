@@ -49,11 +49,15 @@ public:
     // so the database and the pool are created if needed. An empty pool means the default one.
     NHdrf::NDynamic::TPoolPtr GetOrCreateMemoryPool(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId);
 
-    NHdrf::NDynamic::TQueryPtr AddOrUpdateQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId, const NHdrf::TQueryId& queryId);
+    NHdrf::NDynamic::TQueryPtr AddOrUpdateQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId,
+        const NHdrf::TQueryId& queryId);
+    std::pair<NHdrf::NDynamic::TQueryPtr, TSchedulableMemoryPtr> AddOrUpdateQuery(
+        const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId,
+        const NHdrf::TQueryId& queryId, ui64 initialMemoryDemand);
     NHdrf::NDynamic::TQueryPtr GetReadQuery(const NHdrf::TDatabaseId& databaseId, const NHdrf::TPoolId& poolId);
     bool RemoveQuery(const NHdrf::TQueryId& queryId, bool isForceRemove = false);
 
-    void UpdateFairShare();
+    NHdrf::NSnapshot::TRootPtr UpdateFairShare();
 
     // Returns per-leaf-pool CpuFairShare / TotalCpu, normalized to [0..1].
     THashMap<NHdrf::TFullPoolId, double> GetLeafPoolFairShares() const;
@@ -138,6 +142,7 @@ struct TEvAddQuery : public TEventLocal<TEvAddQuery, TEvents::EvAddQuery> {
     TString DatabaseId;
     TString PoolId;
     NHdrf::TQueryId QueryId;
+    ui64 InitialMemoryDemand = 0;
 };
 
 struct TEvRemoveQuery : public TEventLocal<TEvRemoveQuery, TEvents::EvRemoveQuery> {
@@ -147,6 +152,8 @@ struct TEvRemoveQuery : public TEventLocal<TEvRemoveQuery, TEvents::EvRemoveQuer
 
 struct TEvQueryResponse : public TEventLocal<TEvQueryResponse, TEvents::EvQueryResponse> {
     NHdrf::NDynamic::TQueryPtr Query;
+    // Holds InitialMemoryDemand on Query->MemoryDemand until the caller hands off to task allocation or cancels.
+    TSchedulableMemoryPtr InitialMemory;
 };
 
 } // namespace NKikimr::NKqp::NScheduler

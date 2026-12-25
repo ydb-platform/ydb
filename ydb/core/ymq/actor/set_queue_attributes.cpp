@@ -63,7 +63,8 @@ private:
         builder
             .User(UserName_)
             .Queue(GetQueueName())
-            .QueueLeader(QueueLeader_)
+            .QueueVersion(QueueVersion_.GetRef())
+            .Fifo(IsFifoQueue())
             .TablesFormat(TablesFormat())
             .QueryId(SET_QUEUE_ATTRIBUTES_ID)
             .Counters(QueueCounters_)
@@ -194,15 +195,10 @@ private:
         }));
     }
 
-    void NotifyQueueLeader() {
-        RLOG_SQS_DEBUG("Sending clear attributes cache event for queue [" << UserName_ << "/" << GetQueueName() << "]");
-        Send(QueueLeader_, MakeHolder<TSqsEvents::TEvClearQueueAttributesCache>());
-    }
-
     void Handle(NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
         const auto& response = *ev->Get();
         if (response.Status == Ydb::StatusIds::SUCCESS) {
-            NotifyQueueLeader();
+            ClearQueueAttributesCache();
         } else {
             RLOG_SQS_WARN("Failed to alter topic: " << response.ErrorMessage);
             MakeError(MutableErrorDesc(), NErrors::INTERNAL_FAILURE);

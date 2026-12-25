@@ -15,6 +15,10 @@ class TListQueueTagsActor
     : public TActionActor<TListQueueTagsActor>
 {
 public:
+    static constexpr bool NeedQueueTags() {
+        return true;
+    }
+
     TListQueueTagsActor(const NKikimrClient::TSqsRequest& sourceSqsRequest, THolder<IReplyCallback> cb)
         : TActionActor(sourceSqsRequest, EAction::ListQueueTags, std::move(cb))
     {

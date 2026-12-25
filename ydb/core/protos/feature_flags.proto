@@ -344,7 +344,7 @@ message TFeatureFlags {
     optional bool EnableColumnshardInterval = 296 [default = true];
     optional bool EnableColumnshardUuid = 297 [default = true];
     optional bool EnableColumnshardDyNumber = 298 [default = true];
-    optional bool EnableDataShardDirectPartImport = 299 [default = false];
+    optional bool EnableDataShardDirectPartImport = 299 [default = true];
     // For test purposes only, may cause persistent system failure if enabled
     optional bool BsControllerRestartBeforeCompatibilityInfoUpdate = 300 [default = false];
     optional bool EnableIdmPermissionsManagement = 301 [default = false];

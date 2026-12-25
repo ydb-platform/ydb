@@ -222,5 +222,5 @@ queued) и очередь self-hosted / ghrun. `ubuntu-latest` и остальн
 ## Тесты
 
 ```bash
-python3 -m unittest discover -s .github/scripts/utils/tests/analytics/ci -p 'test_*.py'
+./ya make -t .github/scripts/utils/tests/analytics/ci
 ```

@@ -106,36 +106,76 @@ class ReplicationCase(unittest.IsolatedAsyncioTestCase):
         await h.start()
         return h
 
+    def assertPublicState(self, by_generation, generation, vector):
+        """Metadata revisions may differ, but public pile roles belong to the generation."""
+        expected = by_generation.setdefault(generation, vector)
+        self.assertEqual(vector, expected, "conflicting public states at generation %d" % generation)
+
     def assertCommitsAreConsistent(self, h):
-        """Every install at one generation, by any route (commit, push, pull), has the same content."""
+        """Every install at one version, by any route (commit, push, pull), has the same content."""
         by_generation = {}
+        by_version = {}
         for inst in h.instances:
             seen = []
             for e in inst.events.query(kind="commit"):
                 if e["kind"] != "commit":
                     continue
-                seen.append(e["generation"])
-                by_generation.setdefault(e["generation"], set()).add(
+                self.assertPublicState(by_generation, e["generation"], e["after"])
+                version = (e["generation"], e["revision"])
+                seen.append(version)
+                by_version.setdefault(version, set()).add(
                     (tuple(sorted(e["after"].items())), tuple(e["stored"])))
-            self.assertEqual(seen, sorted(seen), "generations on %s went backwards: %s" % (inst.name, seen))
+            self.assertEqual(seen, sorted(seen), "versions on %s went backwards: %s" % (inst.name, seen))
             self.assertEqual(len(seen), len(set(seen)), "duplicate commit on %s: %s" % (inst.name, seen))
-        for generation, variants in by_generation.items():
-            self.assertEqual(len(variants), 1, "two different commits at generation %d: %s" % (generation, variants))
+        for version, variants in by_version.items():
+            self.assertEqual(len(variants), 1, "two different commits at version %s: %s" % (version, variants))
         self.assertReplicasAgree(h)
 
     def assertReplicasAgree(self, h):
-        """Two live replicas at the same generation hold the same snapshot (no split brain)."""
+        """Two live replicas at the same version hold the same snapshot (no split brain)."""
         by_generation = {}
+        by_version = {}
         for inst in h.live():
-            by_generation.setdefault(inst.state.generation, []).append(inst)
-        for generation, group in by_generation.items():
+            self.assertPublicState(by_generation, inst.state.generation, inst.vector())
+            by_version.setdefault(inst.state.version, []).append(inst)
+        for version, group in by_version.items():
             first = group[0].state.to_json()
             for inst in group[1:]:
                 self.assertEqual(
                     inst.state.to_json(), first,
-                    "split brain at generation %d: %s has %s, %s has %s" % (
-                        generation, group[0].name, group[0].state.describe(group[0].names),
+                    "split brain at version %s: %s has %s, %s has %s" % (
+                        version, group[0].name, group[0].state.describe(group[0].names),
                         inst.name, inst.state.describe(inst.names)))
+
+
+class ReplicationConsistencyTest(ReplicationCase):
+    async def test_metadata_commits_at_the_same_generation(self):
+        h = await self.make(2)
+        first, second = h.instances
+        for _ in range(2):
+            snapshot = model.derive_metadata(first.state)
+            self.assertTrue(first._install(snapshot, cause="metadata", origin=first.name, via="commit"))
+            self.assertReplicasAgree(h)
+            self.assertTrue(second._install(snapshot, cause="metadata", origin=first.name, via="push"))
+        self.assertCommitsAreConsistent(h)
+
+    async def test_conflicting_primaries_at_different_revisions(self):
+        h = await self.make(2)
+        first, second = h.instances
+        metadata = model.derive_metadata(first.state)
+        self.assertTrue(first._install(metadata, cause="metadata", origin=first.name, via="commit"))
+        left = model.derive(first.state, updates={1: D})
+        right = model.derive(second.state, updates={0: D}, primary=1)
+        self.assertTrue(first._install(left, cause="admin", origin=first.name, via="commit"))
+        self.assertTrue(second._install(right, cause="admin", origin=second.name, via="commit"))
+        with self.assertRaisesRegex(AssertionError, "conflicting public states at generation 2"):
+            self.assertReplicasAgree(h)
+
+        # Convergence must not hide the conflict in the commit history.
+        self.assertTrue(second._install(left, cause="admin", origin=first.name, via="push"))
+        self.assertReplicasAgree(h)
+        with self.assertRaisesRegex(AssertionError, "conflicting public states at generation 2"):
+            self.assertCommitsAreConsistent(h)
 
 
 class AdminCommitTest(ReplicationCase):

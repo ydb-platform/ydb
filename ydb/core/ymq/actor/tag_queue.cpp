@@ -76,7 +76,8 @@ private:
                 .User(UserName_)
                 .Queue(GetQueueName())
                 .TablesFormat(TablesFormat())
-                .QueueLeader(QueueLeader_)
+                .QueueVersion(QueueVersion_.GetRef())
+                .Fifo(IsFifoQueue())
                 .QueryId(TAG_QUEUE_ID)
                 .Counters(QueueCounters_)
                 .RetryOnTimeout()
@@ -100,7 +101,8 @@ private:
                 .User(UserName_)
                 .Queue(GetQueueName())
                 .TablesFormat(TablesFormat())
-                .QueueLeader(QueueLeader_)
+                .QueueVersion(QueueVersion_.GetRef())
+                .Fifo(IsFifoQueue())
                 .QueryId(TAG_QUEUE_ID)
                 .Counters(QueueCounters_)
                 .RetryOnTimeout()
@@ -145,8 +147,7 @@ private:
                 updated = parser.TryNextRow() && YqlBool(parser.ColumnParser("updated"));
             }
             if (updated) {
-                RLOG_SQS_DEBUG("Sending clear attributes cache event for queue [" << UserName_ << "/" << GetQueueName() << "]");
-                Send(QueueLeader_, MakeHolder<TSqsEvents::TEvClearQueueAttributesCache>());
+                ClearQueueAttributesCache();
             } else {
                 auto message = "Tag queue query failed, conflicting query in parallel";
                 RLOG_SQS_ERROR(message << ": " << record);

@@ -1,15 +1,12 @@
 """Verify that CI diagnostics consume directories without an intermediate test tar."""
 
 import json
-import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import transform_build_results  # noqa: E402
+import transform_build_results
 
 
 class DirectoryArtifactsTest(unittest.TestCase):
@@ -58,7 +55,3 @@ class DirectoryArtifactsTest(unittest.TestCase):
                 self.assertEqual(updated[index]['links']['logsdir'],
                                  ['https://example.invalid/test_artifacts/ydb-example.zip'])
             self.assertEqual(list(root.rglob('*.tar*')), [])
-
-
-if __name__ == '__main__':
-    unittest.main()

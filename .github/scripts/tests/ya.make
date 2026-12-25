@@ -22,6 +22,7 @@ DATA(
 )
 
 TEST_SRCS(
+    conftest.py
     test_cherry_pick_v2.py
     test_directory_artifacts.py
     test_github_proxy_probe.py

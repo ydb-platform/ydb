@@ -20,6 +20,8 @@ Y_UNIT_TEST_SUITE(TPDiskToolVersionGuards) {
             "PDISK_FORMAT_VERSION changed; update pdisktool");
         UNIT_ASSERT_VALUES_EQUAL_C(PDISK_SYS_LOG_RECORD_VERSION_8, 8,
             "PDISK_SYS_LOG_RECORD_VERSION_8 changed; update pdisktool");
+        UNIT_ASSERT_VALUES_EQUAL_C(PDISK_SYS_LOG_RECORD_VERSION_9, 9,
+            "PDISK_SYS_LOG_RECORD_VERSION_9 changed; update pdisktool");
         UNIT_ASSERT_VALUES_EQUAL_C(ui32(TLogSignature::Max), 27u,
             "TLogSignature::Max changed; update pdisktool log/hull parsers");
         constexpr ui32 placeholderSignature = TIdxDiskPlaceHolder::Signature;

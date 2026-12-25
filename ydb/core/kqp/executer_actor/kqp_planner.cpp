@@ -647,9 +647,13 @@ NYql::NDqProto::TDqTask* TKqpPlanner::SerializeTaskForExecution(const TTask& tas
 
 // optimizeProtoForLocalExecution - if we want to execute compute actor locally and don't want to serialize & then deserialize proto message
 // instead we just give ptr to proto message and after that we swap/copy it
-std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize) {
+std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize,
+    NYql::NDqProto::TDqTask* taskDesc, NScheduler::TSchedulableMemory* initialMemory)
+{
     auto& task = TasksGraph.GetTask(taskId);
-    auto* taskDesc = SerializeTaskForExecution(task);
+    if (!taskDesc) {
+        taskDesc = SerializeTaskForExecution(task);
+    }
 
     if (!QueryQuotaManager && NScheduler::IsMemoryScheduled()) {
         // the pool limits the memory in the scheduler, not in the resource manager
@@ -658,10 +662,8 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
             CaFactory_->GetVerboseMemoryLimitException()),
             NScheduler::CreateSchedulableMemory(
                 Query,
-                UserRequestContext->DatabaseId,
-                UserRequestContext->PoolId,
-                CaFactory_->ElasticMemoryPercent),
-            CaFactory_->TaskMemory.load(), CaFactory_->EnableTaskAwareMemoryAvailability.load());
+                UserRequestContext->DatabaseId),
+            CaFactory_->EnableTaskAwareMemoryAvailability.load());
     }
 
     if (!QueryQuotaManager) {
@@ -690,7 +692,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
         CaFactory_->MkqlLightProgramMemoryLimit.load(), CaFactory_->MkqlHeavyProgramMemoryLimit.load());
 
     // the task starts with it and returns it when its compute actor terminates
-    auto rmResult = QueryQuotaManager->AllocateTasks(1, initialMemoryLimit, elasticMemory);
+    auto rmResult = QueryQuotaManager->AllocateTasks(1, initialMemoryLimit, elasticMemory, initialMemory);
 
     if (!rmResult) {
         return MakeActorStartFailureError(ExecuterId, rmResult.GetFailReason(), NYql::NDqProto::StatusIds::OVERLOADED);
@@ -781,14 +783,50 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
 
     PrepareCheckpoints();
 
+    auto executeLocalTasks = [this](const TVector<ui64>& tasks) -> std::unique_ptr<IEventHandle> {
+        if (!Query || tasks.size() <= 1 || !NScheduler::IsMemoryScheduled()) {
+            for (ui64 taskId : tasks) {
+                if (auto error = ExecuteDataComputeTask(taskId, tasks.size())) {
+                    return error;
+                }
+            }
+            return nullptr;
+        }
+
+        ui64 lightLimit = 0;
+        ui64 heavyLimit = 0;
+        if (CaFactory_) {
+            lightLimit = CaFactory_->MkqlLightProgramMemoryLimit;
+            heavyLimit = CaFactory_->MkqlHeavyProgramMemoryLimit;
+        }
+        TVector<std::pair<ui64, NYql::NDqProto::TDqTask*>> prepared;
+        prepared.reserve(tasks.size());
+        ui64 totalInitialDemand = 0;
+        for (ui64 taskId : tasks) {
+            auto* desc = SerializeTaskForExecution(TasksGraph.GetTask(taskId));
+            totalInitialDemand += lightLimit + EstimateTaskElasticMemory(*desc, lightLimit, lightLimit, heavyLimit);
+            prepared.emplace_back(taskId, desc);
+        }
+
+        NScheduler::TSchedulableMemoryPtr initialMemory;
+        if (totalInitialDemand > 0) {
+            initialMemory = std::make_shared<NScheduler::TSchedulableMemory>(Query);
+            initialMemory->IncreaseDemand(totalInitialDemand);
+        }
+        for (const auto& [taskId, desc] : prepared) {
+            if (auto error = ExecuteDataComputeTask(taskId, tasks.size(), desc, initialMemory.get())) {
+                return error;
+            }
+        }
+        return nullptr;
+    };
+
     if (UnassignedTasks.empty() && TasksPerNode.size() == 1 && (AsyncIoFactory != nullptr) && TasksGraph.GetMeta().SinglePartitionOptAllowed) {
         // query affects a single key or shard, so it might be more effective
         // to execute this task locally so we can avoid useless overhead for remote task launching.
         for (auto& [shardId, tasks]: TasksPerNode) {
-            for (ui64 taskId: tasks) {
-                if (auto error = ExecuteDataComputeTask(taskId, tasks.size())) {
-                    return error;
-                }
+            if (auto error = executeLocalTasks(tasks)) {
+                return error;
             }
         }
 
@@ -807,11 +845,8 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
             // temporary flag until common ca factory is implemented.
             auto tasksOnNodeIt = TasksPerNode.find(ExecuterId.NodeId());
             if (tasksOnNodeIt != TasksPerNode.end()) {
-                auto& tasks = tasksOnNodeIt->second;
-                for (ui64 taskId: tasks) {
-                    if (auto error = ExecuteDataComputeTask(taskId, tasks.size())) {
-                        return error;
-                    }
+                if (auto error = executeLocalTasks(tasksOnNodeIt->second)) {
+                    return error;
                 }
             }
         }

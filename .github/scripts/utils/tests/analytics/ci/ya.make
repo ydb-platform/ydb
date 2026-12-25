@@ -8,11 +8,13 @@ PEERDIR(
 
 DATA(
     arcadia/.github/actions/build_and_test_ya/action.yml
+    arcadia/.github/config/runners_footprints.yml
     arcadia/.github/scripts/utils/analytics/collector
     arcadia/.github/scripts/utils/analytics/github_actions
 )
 
 TEST_SRCS(
+    conftest.py
     test_ci_metrics.py
     test_export_github_job_metrics.py
     test_export_runner_capacity.py

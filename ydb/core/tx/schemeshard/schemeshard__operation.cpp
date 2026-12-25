@@ -331,14 +331,8 @@ NKikimrScheme::EStatus* PersistGeneratedBuildAcceptance(
         }
         break;
     case NKikimrSchemeOp::ESchemeOpApplyIndexBuild:
-    case NKikimrSchemeOp::ESchemeOpCancelIndexBuild: {
-        const bool apply = tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpApplyIndexBuild;
-        const bool matchingPhase = apply ? info.State == EState::Applying
-            : info.State == EState::Cancellation_Applying || info.State == EState::Rejection_Applying;
-        const bool matchingOutcome = apply
-            ? accepted->BuildIndexOutcome && accepted->BuildIndexOutcome->HasApply()
-            : !accepted->BuildIndexOutcome;
-        if (matchingPhase && matchingOutcome && info.ApplyTxId == txId && !info.ApplyTxDone
+        if (info.State == EState::Applying && info.ApplyTxId == txId && !info.ApplyTxDone
+            && accepted->BuildIndexOutcome && accepted->BuildIndexOutcome->HasApply()
             && accepted->TxType == TTxState::TxFinalizeBuildIndex
             && accepted->BuildIndexId == TTxId(ui64(info.Id))
             && accepted->BuildColumnId && accepted->BuildColumnId == info.BuildColumns.front().ColumnId)
@@ -348,7 +342,6 @@ NKikimrScheme::EStatus* PersistGeneratedBuildAcceptance(
             return &info.ApplyTxStatus;
         }
         break;
-    }
     default:
         break;
     }

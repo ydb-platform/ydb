@@ -204,11 +204,10 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
 
     const auto& finalize = tx.GetFinalizeBuildIndex();
     const auto& outcome = finalize.GetOutcome();
-    if (finalize.HasBuildColumnId() && finalize.HasOutcome()
-        && (!outcome.HasApply() || outcome.GetApply().HasIndexPathId()))
+    if (finalize.HasBuildColumnId() && (!outcome.HasApply() || outcome.GetApply().HasIndexPathId()))
     {
         BuildResult(op)->SetProcessError(NKikimrTxDataShard::TError::SCHEME_CHANGED,
-            "Generated column finalization expects an empty Apply or no outcome");
+            "Generated column finalization expects an empty Apply");
         op->Abort(EExecutionUnitKind::FinishPropose);
         return EExecutionStatus::Executed;
     }
@@ -877,13 +876,8 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuildIdentity(TActiveTransaction *activeT
     if (starting) {
         validColumn = column && column->IsStoredGenerated && column->IsBuildInProgress
             && (!column->BuildIndexId || column->BuildIndexId == buildId);
-    } else if (finalize.GetOutcome().HasApply()) {
-        validColumn = column && column->MatchesActiveBuild(buildId);
     } else {
-        // SchemeShard drops the hidden column before finalizing cancellation.
-        validColumn = !column && table && !AnyOf(table->Columns, [&](const auto& entry) {
-            return entry.second.MatchesActiveBuild(buildId);
-        });
+        validColumn = column && column->IsStoredGenerated && column->MatchesActiveBuild(buildId);
     }
 
     if (validShape && table && columnId && buildId && validColumn

@@ -40,6 +40,10 @@ class PileStateContractTest(unittest.TestCase):
         self.assertEqual(actual, expected)
 
     def test_pile_state_fields(self):
+        fields = PileState.DESCRIPTOR.fields_by_name
+        self.assertEqual(fields["pile_name"].number, 1)
+        self.assertEqual(fields["state"].number, 2)
+
         msg = PileState(pile_name="p", state=PileState.PRIMARY)
         self.assertEqual(msg.pile_name, "p")
         self.assertEqual(msg.state, PileState.PRIMARY)

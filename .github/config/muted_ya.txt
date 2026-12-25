@@ -102,6 +102,7 @@ ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedI
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSetAfterRestart-GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedIndexStreamDropBacksOffAfterTableDropped
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootWithoutSourceConnectionCancelsDstCreate
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.ParkedTableTargetSurvivesRestart
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.PauseCompletesWhenTheLastJoinFails
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DropAndRecreateKeepsOnlyNewMessages
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithLaterMessageReportsDataLoss
@@ -276,6 +277,7 @@ ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_state
 ydb/tests/stress/streaming/tests py3test.sole chunk
 ydb/tests/stress/streaming/tests test_exactly_once.py.TestExactlyOnce.test_exactly_once_under_load
 ydb/tests/stress/streaming/tests test_read_from.py.TestReadFrom.test_read_from_under_load
+ydb/tests/stress/streaming/tests test_text_change.py.TestTextChange.test_text_change_under_load
 ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPartitioningPreferredWorkload.test_commit_reread[old_sdk]
 ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPartitioningWorkload.test_commit_reread[scale_aware_sdk]
 ydb/tests/tools/kqprun/tests/cli test_services.py.TestServices.test_storage_restart_replaces_config_and_preserves_data

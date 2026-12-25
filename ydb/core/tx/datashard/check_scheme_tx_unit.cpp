@@ -199,9 +199,8 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
         return EExecutionStatus::Executed;
     }
 
-    if (schemaOp && !existingOp->GetStep()
-            && (schemaOp->IsInitiateBuildIndex() || schemaOp->IsFinalizeBuildIndex() || IsGeneratedBuildTx(tx))) {
-        // Check the persisted payload before advancing the sequence number or replacing the body.
+    if (schemaOp && (schemaOp->IsInitiateBuildIndex() || schemaOp->IsFinalizeBuildIndex() || IsGeneratedBuildTx(tx))) {
+        // A planned transaction can still be in flight. Validate the retry before advancing the sequence number.
         switch (CheckPreparedBuildRetry(op->GetTxId(), tx, txc)) {
             case EBuildRetry::Accept:
                 break;
@@ -866,15 +865,15 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuildIdentity(TActiveTransaction *activeT
 
     bool validColumn;
     if (starting) {
-        validColumn = column && column->IsStoredGenerated && column->IsBuildInProgress
-            && (!column->BuildIndexId || column->BuildIndexId == buildId);
+        validColumn = table && table->CanInitiateGeneratedColumnBuild(columnId, buildId);
     } else if (finalize.GetOutcome().HasApply()) {
         validColumn = column && column->IsStoredGenerated && column->MatchesActiveBuild(buildId);
     } else {
         // SchemeShard drops the hidden column before finalizing cancellation.
-        validColumn = !column && table && !AnyOf(table->Columns, [&](const auto& entry) {
-            return entry.second.MatchesActiveBuild(buildId);
-        });
+        validColumn = !column && table && table->HasDroppedGeneratedColumnBuild(columnId, buildId)
+            && !AnyOf(table->Columns, [&](const auto& entry) {
+                return entry.second.MatchesActiveBuild(buildId);
+            });
     }
 
     if (validShape && table && columnId && buildId && validColumn

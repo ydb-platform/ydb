@@ -40,8 +40,9 @@ TConclusion<std::shared_ptr<IStepFunction>> TProgramBuilder::MakeFunction(const 
     }
 
     if (func.GetFunctionType() == NKikimrSSA::TProgram::EFunctionType::TProgram_EFunctionType_YQL_KERNEL) {
+        const std::optional<ui32> rightTypeId = func.HasRightTypeId() ? std::make_optional(func.GetRightTypeId()) : std::nullopt;
         if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::Equals) {
-            kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::Equals);
+            kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::Equals, rightTypeId);
         } else if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::StringContains) {
             kernelLogic = std::make_shared<TLogicMatchString>(TIndexCheckOperation::EOperation::Contains, true, false);
         } else if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::StartsWith) {
@@ -49,13 +50,13 @@ TConclusion<std::shared_ptr<IStepFunction>> TProgramBuilder::MakeFunction(const 
         } else if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::EndsWith) {
             kernelLogic = std::make_shared<TLogicMatchString>(TIndexCheckOperation::EOperation::EndsWith, true, false);
         } else if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::Less) {
-            kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::Less);
+            kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::Less, rightTypeId);
         } else if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::LessOrEqual) {
-            kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::LessOrEqual);
+            kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::LessOrEqual, rightTypeId);
         } else if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::Greater) {
-            kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::Greater);
+            kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::Greater, rightTypeId);
         } else if (func.GetYqlOperationId() == (ui32)NYql::TKernelRequestBuilder::EBinaryOp::GreaterOrEqual) {
-            kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::GreaterOrEqual);
+            kernelLogic = std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::GreaterOrEqual, rightTypeId);
         }
         auto kernelFunction = KernelsRegistry.GetFunction(func.GetKernelIdx());
         if (!kernelFunction) {
@@ -119,21 +120,21 @@ TConclusion<std::shared_ptr<IStepFunction>> TProgramBuilder::MakeFunction(const 
 
     switch (func.GetId()) {
         case TId::FUNC_CMP_EQUAL:
-            kernelLogic = std::make_shared<TCompareKernel>(true, TIndexCheckOperation::EOperation::Equals);
+            kernelLogic = std::make_shared<TCompareKernel>(true, TIndexCheckOperation::EOperation::Equals, std::nullopt);
             return std::make_shared<TSimpleFunction>(EOperation::Equal);
         case TId::FUNC_CMP_NOT_EQUAL:
             return std::make_shared<TSimpleFunction>(EOperation::NotEqual);
         case TId::FUNC_CMP_LESS:
-            kernelLogic = std::make_shared<TCompareKernel>(true, TIndexCheckOperation::EOperation::Less);
+            kernelLogic = std::make_shared<TCompareKernel>(true, TIndexCheckOperation::EOperation::Less, std::nullopt);
             return std::make_shared<TSimpleFunction>(EOperation::Less);
         case TId::FUNC_CMP_LESS_EQUAL:
-            kernelLogic = std::make_shared<TCompareKernel>(true, TIndexCheckOperation::EOperation::LessOrEqual);
+            kernelLogic = std::make_shared<TCompareKernel>(true, TIndexCheckOperation::EOperation::LessOrEqual, std::nullopt);
             return std::make_shared<TSimpleFunction>(EOperation::LessEqual);
         case TId::FUNC_CMP_GREATER:
-            kernelLogic = std::make_shared<TCompareKernel>(true, TIndexCheckOperation::EOperation::Greater);
+            kernelLogic = std::make_shared<TCompareKernel>(true, TIndexCheckOperation::EOperation::Greater, std::nullopt);
             return std::make_shared<TSimpleFunction>(EOperation::Greater);
         case TId::FUNC_CMP_GREATER_EQUAL:
-            kernelLogic = std::make_shared<TCompareKernel>(true, TIndexCheckOperation::EOperation::GreaterOrEqual);
+            kernelLogic = std::make_shared<TCompareKernel>(true, TIndexCheckOperation::EOperation::GreaterOrEqual, std::nullopt);
             return std::make_shared<TSimpleFunction>(EOperation::GreaterEqual);
         case TId::FUNC_IS_NULL:
             return std::make_shared<TSimpleFunction>(EOperation::IsNull);

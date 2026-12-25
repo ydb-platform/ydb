@@ -145,6 +145,7 @@ message TProgram {
             optional uint32 YqlOperationId = 5; // TKernelRequestBuilder::EBinaryOp
             optional string KernelName = 6;
             optional TPatternHint PatternHint = 7;
+            optional uint32 RightTypeId = 8;
         }
 
         message TExternalFunction {

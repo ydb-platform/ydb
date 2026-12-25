@@ -106,7 +106,7 @@ ui64 ReservedMemory(NTrivial::TPortionDataSource& source, const THashMap<ui32, N
 
 NArrow::NSSA::IDataSource::TFetchIndexContext IndexFetch(const NArrow::NSSA::TIndexCheckOperation::EOperation operation) {
     NArrow::NSSA::IDataSource::TFetchIndexContext::TOperationsBySubColumn operations;
-    operations.Add({}, NArrow::NSSA::TIndexCheckOperation(operation, true));
+    operations.Add({}, NArrow::NSSA::TIndexCheckOperation(operation, true, std::nullopt));
     return NArrow::NSSA::IDataSource::TFetchIndexContext(PkColumnId, operations);
 }
 
@@ -114,7 +114,7 @@ NArrow::NSSA::IDataSource::TFetchIndexContext IndexFetchPaths(const std::vector<
     NArrow::NSSA::IDataSource::TFetchIndexContext::TOperationsBySubColumn operations;
     for (const auto& path : paths) {
         operations.Add(NArrow::NAccessor::NSubColumns::TCanonicalSubColumnName::Parse(path),
-            NArrow::NSSA::TIndexCheckOperation(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals, true));
+            NArrow::NSSA::TIndexCheckOperation(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals, true, std::nullopt));
     }
     return NArrow::NSSA::IDataSource::TFetchIndexContext(PkColumnId, operations);
 }

@@ -38,7 +38,7 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
             {"worker", Worker});
 
         Y_ABORT_UNLESS(!ReadSession);
-        Send(YdbProxy, new TEvYdbProxy::TEvCreateTopicReaderRequest(Settings));
+        Send(*YdbProxy, new TEvYdbProxy::TEvCreateTopicReaderRequest(Settings));
     }
 
     void Handle(TEvYdbProxy::TEvCreateTopicReaderResponse::TPtr& ev) {
@@ -224,7 +224,7 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
         YDB_LOG_DEBUG("Handle",
             {"ev", ev->Get()->ToString()});
 
-        if (!YdbProxy || !ReadSessionId) {
+        if (!*YdbProxy || !ReadSessionId) {
             return Leave(TEvWorker::TEvGone::UNAVAILABLE);
         }
 
@@ -248,7 +248,7 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
 
         CommittedOffset = offset;
         CommitInFlight = CommittedOffset;
-        Send(YdbProxy, CreateCommitOffsetRequest().release());
+        Send(*YdbProxy, CreateCommitOffsetRequest().release());
     }
 
     void Handle(TEvYdbProxy::TEvCommitOffsetResponse::TPtr& ev) {
@@ -361,11 +361,12 @@ public:
         return NKikimrServices::TActivity::REPLICATION_REMOTE_TOPIC_READER;
     }
 
-    explicit TRemoteTopicReader(const TActorId& ydbProxy, const TEvYdbProxy::TTopicReaderSettings& opts)
+    explicit TRemoteTopicReader(std::shared_ptr<const TActorId> ydbProxy, const TEvYdbProxy::TTopicReaderSettings& opts)
         : TActor(&TThis::StateWork)
-        , YdbProxy(ydbProxy)
+        , YdbProxy(std::move(ydbProxy))
         , Settings(opts)
     {
+        Y_ABORT_UNLESS(YdbProxy);
         const auto& base = Settings.GetBase();
         Y_ABORT_UNLESS(base.Topics_.size() == 1);
         Y_ABORT_UNLESS(base.Topics_.at(0).PartitionIds_.size() == 1);
@@ -403,7 +404,7 @@ private:
     };
 
 
-    const TActorId YdbProxy;
+    const std::shared_ptr<const TActorId> YdbProxy;
     const TEvYdbProxy::TTopicReaderSettings Settings;
     mutable TMaybe<TString> LogPrefix;
 
@@ -427,8 +428,8 @@ private:
 
 }; // TRemoteTopicReader
 
-IActor* CreateRemoteTopicReader(const TActorId& ydbProxy, const TEvYdbProxy::TTopicReaderSettings& opts) {
-    return new TRemoteTopicReader(ydbProxy, opts);
+IActor* CreateRemoteTopicReader(std::shared_ptr<const TActorId> ydbProxy, const TEvYdbProxy::TTopicReaderSettings& opts) {
+    return new TRemoteTopicReader(std::move(ydbProxy), opts);
 }
 
 } //NKikimr::NReplication::NService

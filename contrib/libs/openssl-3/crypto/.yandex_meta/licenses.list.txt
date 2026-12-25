@@ -641,10 +641,6 @@
 
 
 ====================COPYRIGHT====================
- * Copyright 2014-2025 The OpenSSL Project Authors. All Rights Reserved.
-
-
-====================COPYRIGHT====================
  * Copyright 2014-2026 The OpenSSL Project Authors. All Rights Reserved.
 
 
@@ -929,6 +925,10 @@
 
 ====================COPYRIGHT====================
 /* Copyright 2023 IBM Corp.
+
+
+====================COPYRIGHT====================
+// Copyright 2014-2025 The OpenSSL Project Authors. All Rights Reserved.
 
 
 ====================COPYRIGHT====================

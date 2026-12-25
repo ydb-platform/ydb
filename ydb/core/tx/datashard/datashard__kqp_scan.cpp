@@ -220,7 +220,7 @@ private:
         startConfig.Conf.ReadAheadHi = READAHEAD_HI;
 
         TimeoutActorId = CreateLongTimer(TlsActivationContext->AsActorContext(), Deadline - TInstant::Now(),
-            new IEventHandle(SelfId(), SelfId(), new TEvents::TEvWakeup));
+            IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvents::TEvWakeup>()));
 
         if (Y_UNLIKELY(IsProfile())) {
             StartWaitTime = TInstant::Now();
@@ -387,7 +387,7 @@ private:
                 // TODO:
                 // Result->CpuTime = CpuTime;
             } else {
-                Result = MakeHolder<TEvKqpCompute::TEvScanData>(ScanId, Generation);
+                Result = THolder(NActors::NewEvent<TEvKqpCompute::TEvScanData>(ScanId, Generation));
             }
             auto send = SendResult(Result->PageFault, true);
             Y_DEBUG_ABORT_UNLESS(send);
@@ -416,7 +416,7 @@ private:
 
     void MakeResult() {
         if (!Result) {
-            Result = MakeHolder<TEvKqpCompute::TEvScanData>(ScanId, Generation);
+            Result = THolder(NActors::NewEvent<TEvKqpCompute::TEvScanData>(ScanId, Generation));
             switch (DataFormat) {
                 case NKikimrDataEvents::FORMAT_UNSPECIFIED:
                 case NKikimrDataEvents::FORMAT_CELLVEC: {
@@ -532,7 +532,7 @@ private:
     }
 
     void ReportDatashardStats() {
-        Send(DatashardActorId, new TDataShard::TEvPrivate::TEvScanStats(Rows, CellvecBytes));
+        Send(DatashardActorId, NActors::NewEvent<TDataShard::TEvPrivate::TEvScanStats>(Rows, CellvecBytes));
         Rows = 0;
         CellvecBytes = 0;
     }

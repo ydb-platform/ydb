@@ -20,8 +20,8 @@ public:
 };
 
 // A Replicate becomes a stage with several outputs, which needs channel spilling.
-// Give each non-primary port a copy when separate evaluation is safe; the last
-// port reads the producer itself. Enable after logical rewrites and pruning,
+// Give each non-primary output a copy when separate evaluation is safe; the last
+// output reads the producer itself. Enable after logical rewrites and pruning,
 // before read pushdown. Stage assignment rejects remaining sharing without spilling.
 class TExpandReplicateRule final: public IRule {
 public:
@@ -259,7 +259,7 @@ class TRewriteRightJoinRule : public ISimplifiedRule {
 class TRewriteJoinToIndexLookupJoinRule: public ISimplifiedRule {
 public:
     TRewriteJoinToIndexLookupJoinRule()
-        : ISimplifiedRule("Rewrite join into index lookup join", ERuleProperties::RequireParents | ERuleProperties::RequireTypes) {
+        : ISimplifiedRule("Rewrite join into index lookup join", ERuleProperties::RequireParents | ERuleProperties::RequireTypes | ERuleProperties::RequireMetadata) {
     }
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
@@ -656,12 +656,12 @@ public:
     void RunStage(TOpRoot& root, TRBOContext& ctx) override;
 };
 
-class TShareRowReadsStage final : public IRBOStage {
+class TShareTableReadsStage final : public IRBOStage {
 public:
     static bool CanFuseWithInput(const IUnaryOperator& op, const TRBOContext& ctx, const TPlanProps& props);
 
-    explicit TShareRowReadsStage(bool allowChannelSpilling)
-        : IRBOStage("Share row table reads")
+    explicit TShareTableReadsStage(bool allowChannelSpilling)
+        : IRBOStage("Share table reads")
         , AllowChannelSpilling(allowChannelSpilling)
     {
         Props = ERuleProperties::RequireParents;
@@ -678,9 +678,18 @@ private:
 class TAssignStagesStage final: public IRBOStage {
   public:
     TAssignStagesStage() : IRBOStage("Assign physical stages") {
-        Props = ERuleProperties::RequireParents | ERuleProperties::RequireMetadata | ERuleProperties::RequireTypes;
+        Props = ERuleProperties::RequireParents | ERuleProperties::RequireMetadata | ERuleProperties::RequireTypes
+            | ERuleProperties::RequireLiveness;
     }
     void RunStage(TOpRoot& root, TRBOContext& ctx) override;
+};
+
+class TFuseColumnReadRule final : public IRule {
+public:
+    TFuseColumnReadRule() : IRule("Fuse a column read with its Map consumer", ERuleProperties::RequireParents) {}
+
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
 };
 
 /**

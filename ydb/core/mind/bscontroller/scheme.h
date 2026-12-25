@@ -145,6 +145,7 @@ struct Schema : NIceDb::Schema {
         struct BridgeSyncTotalRate : Column<33, NScheme::NTypeIds::Uint64> { static constexpr Type Default = 0; };
         struct BridgeSyncMaxSyncers : Column<34, NScheme::NTypeIds::Uint32> { static constexpr Type Default = 64; };
         struct AppliedPileOverrides : Column<35, NScheme::NTypeIds::String> { using Type = NKikimrBlobStorage::TStoragePoolPileOverrides; };
+        struct BridgeSyncVerticalSlots : Column<36, NScheme::NTypeIds::Uint32> { static constexpr Type Default = 0; };
 
         using TKey = TableKey<FixedKey>;
         using TColumns = TableColumns<FixedKey, NextGroupID, SchemaVersion, NextOperationLogIndex, DefaultMaxSlots,
@@ -153,7 +154,7 @@ struct Schema : NIceDb::Schema {
               GroupLayoutSanitizer, NextVirtualGroupId, AllowMultipleRealmsOccupation, CompatibilityInfo,
               UseSelfHealLocalPolicy, TryToRelocateBrokenDisksLocallyFirst, YamlConfig, ShredState, StorageYamlConfig,
               ExpectedStorageYamlConfigVersion, EnableConfigV2, DatabaseSpaceBlockColor, DatabaseSpaceUnblockColor, DataCenterStates,
-              BridgeSyncTotalRate, BridgeSyncMaxSyncers, AppliedPileOverrides>;
+              BridgeSyncTotalRate, BridgeSyncMaxSyncers, AppliedPileOverrides, BridgeSyncVerticalSlots>;
     };
 
     struct VSlot : Table<5> {

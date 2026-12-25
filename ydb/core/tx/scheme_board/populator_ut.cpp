@@ -104,7 +104,7 @@ public:
                 auto it = ReplicaPopulators.find(ev->Recipient);
                 if (DropFirstAcks && it != ReplicaPopulators.end() && !it->second) {
                     it->second = true;
-                    Context->Send(ev->Recipient, ev->Sender, new TEvInterconnect::TEvNodeDisconnected(ev->Sender.NodeId()));
+                    Context->Send(ev->Recipient, ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(ev->Sender.NodeId()));
 
                     return TTestContext::EEventAction::DROP;
                 }
@@ -282,7 +282,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
             auto updated = MakeIntrusive<TStateStorageInfo>();
             updated->RingGroups = stateStorageInfo->RingGroups;
             Reverse(updated->RingGroups.begin(), updated->RingGroups.end());
-            runtime.Send(new IEventHandle(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(updated)));
+            runtime.Send(IEventHandle::Create(populator, edge, NActors::NewEvent<TEvStateStorage::TEvListSchemeBoardResult>(updated)));
             UNIT_ASSERT_VALUES_EQUAL(CountEvents<TUpdateAck>(runtime, false, edge), 0);
         }
         ackBlocker.Stop();
@@ -490,7 +490,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         if (!offline) {
             holdHandshake = true;
             runtime.EnableScheduleForActor(child, true);
-            runtime.Send(new IEventHandle(child, replica, new TEvInterconnect::TEvNodeDisconnected(replica.NodeId())));
+            runtime.Send(IEventHandle::Create(child, replica, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(replica.NodeId())));
             runtime.WaitFor("reconnect handshake", [&] { return reconnect.size() == 1; }, TDuration::Seconds(10));
         }
         replicaAcks.clear();
@@ -609,7 +609,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
                 UNIT_ASSERT_VALUES_EQUAL(NSchemeBoard::GetPathVersion(ev->Get()->GetRecord()), 3);
             }
         });
-        runtime.Send(new IEventHandle(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(current)));
+        runtime.Send(IEventHandle::Create(populator, edge, NActors::NewEvent<TEvStateStorage::TEvListSchemeBoardResult>(current)));
         runtime.WaitFor("both pending cookies replayed to the new selection", [&] {
             return replayed == 2 * newSelection.size();
         }, TDuration::Seconds(10));
@@ -681,7 +681,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         TBlockEvents<NInternalEvents::TEvHandshakeResponse> reconnect(runtime, [&](const auto& ev) {
             return ev->Sender == replica && ev->Recipient == child;
         });
-        runtime.Send(new IEventHandle(child, replica, new TEvInterconnect::TEvNodeDisconnected(replica.NodeId())));
+        runtime.Send(IEventHandle::Create(child, replica, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(replica.NodeId())));
         runtime.WaitFor("reconnect handshake", [&] { return reconnect.size() == 1; }, TDuration::Seconds(10));
 
         bool secondQueued = false;
@@ -763,7 +763,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         TBlockEvents<NInternalEvents::TEvHandshakeResponse> newHandshakes(runtime, [&](const auto& ev) {
             return newReplicaActors.contains(ev->Sender);
         });
-        runtime.Send(new IEventHandle(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(replacement)));
+        runtime.Send(IEventHandle::Create(populator, edge, NActors::NewEvent<TEvStateStorage::TEvListSchemeBoardResult>(replacement)));
         runtime.WaitFor("replacement replica handshakes", [&] { return newHandshakes.size() == 3; }, TDuration::Seconds(10));
         oldAcks.Stop().Unblock();
         UNIT_ASSERT_VALUES_EQUAL_C(CountEvents<TUpdateAck>(runtime, false, edge), 0,
@@ -915,7 +915,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         });
         publish(newPath, 2, oldCookie + 1);
         runtime.WaitFor("new publication", [&] { return updates.size() == originalNewSelection.size(); }, TDuration::Seconds(10));
-        runtime.Send(new IEventHandle(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(current)));
+        runtime.Send(IEventHandle::Create(populator, edge, NActors::NewEvent<TEvStateStorage::TEvListSchemeBoardResult>(current)));
         const auto expectedCommits = replaceReplicas ? 2 * replicaCount : replicaCount;
         runtime.WaitFor("replay to the current replica children", [&] {
             return committed == expectedCommits && updates.size() == originalNewSelection.size() + 2 * newSelection.size();

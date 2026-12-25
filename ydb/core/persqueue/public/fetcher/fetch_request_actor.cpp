@@ -171,7 +171,7 @@ public:
         }
 
         LongTimer = CreateLongTimer(Min<TDuration>(MaxTimeout, TDuration::MilliSeconds(Settings.MaxWaitTimeMs + 250)),
-            new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup(TimeoutWakeupTag)));
+            IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvents::TEvWakeup>(TimeoutWakeupTag)));
 
         DescribeTopics(ctx);
         Become(&TPQFetchRequestActor::StateDescribe);
@@ -598,7 +598,7 @@ public:
     }
 
     THolder<TEvPQ::TEvFetchResponse> CreateErrorReply(Ydb::StatusIds::StatusCode status, const TString& message) {
-        auto response = MakeHolder<TEvPQ::TEvFetchResponse>();
+        auto response = THolder(NActors::NewEvent<TEvPQ::TEvFetchResponse>());
         response->Status = status;
         response->Message = message;
         return response;
@@ -606,7 +606,7 @@ public:
 
     void EnsureResponse() {
         if (!Response) {
-            Response = MakeHolder<TEvPQ::TEvFetchResponse>();
+            Response = THolder(NActors::NewEvent<TEvPQ::TEvFetchResponse>());
 
             for (size_t i = 0; i < PartitionStatus.size(); ++i) {
                 Response->Response.AddPartResult();

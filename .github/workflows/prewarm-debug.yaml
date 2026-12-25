@@ -28,6 +28,12 @@ jobs:
       with:
         build_preset: ${{ matrix.build_preset }}
         build_target: "ydb/"
+        additional_ya_make_args: >-
+          --replace-result
+          --add-result=.o
+          --add-result=.a
+          --add-result=.so
+          --no-src-links
         increment: false
         run_tests: false
         put_build_results_to_cache: true

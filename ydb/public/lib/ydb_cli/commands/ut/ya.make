@@ -17,6 +17,7 @@ SRCS(
     completion_ut.cpp
     embedded_client_ut.cpp
     tablet_ut.cpp
+    workload_stats_loop_ut.cpp
 )
 
 END()

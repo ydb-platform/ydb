@@ -44,14 +44,14 @@ Y_UNIT_TEST_SUITE(TIamTokenServiceTest) {
         std::unique_ptr<grpc::Server> server(builder.BuildAndStart());
 
         {
-            auto request = MakeHolder<NCloud::TEvIamTokenService::TEvCreateForServiceRequest>();
+            auto request = NActors::MakeEventUnique<NCloud::TEvIamTokenService::TEvCreateForServiceRequest>();
             request->Token = "ssa-token";
             request->Request.set_service_id("ydb");
             request->Request.set_microservice_id("data-plane");
             request->Request.set_resource_id("cloud-1");
             request->Request.set_resource_type("resource-manager.cloud");
             request->Request.set_target_service_account_id("sa-1");
-            f.Runtime->Send(new IEventHandle(iamTokenServiceId, f.Sender, request.Release()));
+            f.Runtime->Send(IEventHandle::Create(iamTokenServiceId, f.Sender, request.release()));
             // the reply must arrive as TEvCreateForServiceResponse, not as the TEvCreateResponse of
             // CreateForServiceAccount: the two requests must not share a response event type
             auto result = f.Runtime->GrabEdgeEvent<NCloud::TEvIamTokenService::TEvCreateForServiceResponse>(handle);
@@ -63,11 +63,11 @@ Y_UNIT_TEST_SUITE(TIamTokenServiceTest) {
 
         {
             // no delegation set up for this pair
-            auto request = MakeHolder<NCloud::TEvIamTokenService::TEvCreateForServiceRequest>();
+            auto request = NActors::MakeEventUnique<NCloud::TEvIamTokenService::TEvCreateForServiceRequest>();
             request->Token = "ssa-token";
             request->Request.set_resource_id("cloud-1");
             request->Request.set_target_service_account_id("sa-2");
-            f.Runtime->Send(new IEventHandle(iamTokenServiceId, f.Sender, request.Release()));
+            f.Runtime->Send(IEventHandle::Create(iamTokenServiceId, f.Sender, request.release()));
             auto result = f.Runtime->GrabEdgeEvent<NCloud::TEvIamTokenService::TEvCreateForServiceResponse>(handle);
             UNIT_ASSERT(result);
             UNIT_ASSERT(!result->Status.Ok());

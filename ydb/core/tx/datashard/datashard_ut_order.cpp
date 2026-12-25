@@ -1319,7 +1319,7 @@ Y_UNIT_TEST(TestOutOfOrderLockLost) {
     // Schedule a simple timer to simulate some time passing
     {
         auto sender4 = runtime.AllocateEdgeActor();
-        runtime.Schedule(new IEventHandle(sender4, sender4, new TEvents::TEvWakeup()), TDuration::Seconds(1));
+        runtime.Schedule(IEventHandle::Create(sender4, sender4, NActors::NewEvent<TEvents::TEvWakeup>()), TDuration::Seconds(1));
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender4);
     }
 
@@ -3654,7 +3654,7 @@ Y_UNIT_TEST(TestSnapshotReadPriority) {
         Cerr << "!!! Setting up wakeup spam" << Endl;
         auto senderWakeupSpam = runtime.AllocateEdgeActor();
         for (int i = 1; i <= 10; ++i) {
-            runtime.Schedule(new IEventHandle(senderWakeupSpam, senderWakeupSpam, new TEvents::TEvWakeup()), TDuration::MicroSeconds(i * 250));
+            runtime.Schedule(IEventHandle::Create(senderWakeupSpam, senderWakeupSpam, NActors::NewEvent<TEvents::TEvWakeup>()), TDuration::MicroSeconds(i * 250));
         }
     }
 
@@ -3732,7 +3732,7 @@ Y_UNIT_TEST(TestSnapshotReadPriority) {
         Cerr << "!!! Setting up wakeup spam" << Endl;
         auto senderWakeupSpam = runtime.AllocateEdgeActor();
         for (int i = 1; i <= 10; ++i) {
-            runtime.Schedule(new IEventHandle(senderWakeupSpam, senderWakeupSpam, new TEvents::TEvWakeup()), TDuration::MicroSeconds(i * 250));
+            runtime.Schedule(IEventHandle::Create(senderWakeupSpam, senderWakeupSpam, NActors::NewEvent<TEvents::TEvWakeup>()), TDuration::MicroSeconds(i * 250));
         }
     }
 
@@ -3811,7 +3811,7 @@ Y_UNIT_TEST(TestSnapshotReadPriority) {
         Cerr << "!!! Setting up wakeup spam" << Endl;
         auto senderWakeupSpam = runtime.AllocateEdgeActor();
         for (int i = 1; i <= 10; ++i) {
-            runtime.Schedule(new IEventHandle(senderWakeupSpam, senderWakeupSpam, new TEvents::TEvWakeup()), TDuration::MicroSeconds(i * 250));
+            runtime.Schedule(IEventHandle::Create(senderWakeupSpam, senderWakeupSpam, NActors::NewEvent<TEvents::TEvWakeup>()), TDuration::MicroSeconds(i * 250));
         }
     }
 

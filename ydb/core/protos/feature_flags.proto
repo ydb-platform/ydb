@@ -298,7 +298,7 @@ message TFeatureFlags {
     optional bool EnableNodeShutdownHints = 257 [default = true];
     optional bool EnableTopicPartitionSplitBasedOnMessages = 258 [default = false];
     reserved 259; // ForbidDiscoveryInnerDbPaths
-    optional bool EnableStreamingQueryDisposition = 260 [default = true];
+    optional bool EnableStreamingQueryDisposition = 260 [default = false];
     // Skip persisting partition rows that are not affected by a split/merge operation.
     optional bool EnableSplitMergePartialPersistence = 261 [default = true];
     optional bool EnableLocalMinMaxIndex = 262 [default = true];
@@ -344,7 +344,7 @@ message TFeatureFlags {
     optional bool EnableColumnshardInterval = 296 [default = true];
     optional bool EnableColumnshardUuid = 297 [default = true];
     optional bool EnableColumnshardDyNumber = 298 [default = true];
-    optional bool EnableDataShardDirectPartImport = 299 [default = false];
+    optional bool EnableDataShardDirectPartImport = 299 [default = true];
     // For test purposes only, may cause persistent system failure if enabled
     optional bool BsControllerRestartBeforeCompatibilityInfoUpdate = 300 [default = false];
     optional bool EnableIdmPermissionsManagement = 301 [default = false];
@@ -402,7 +402,7 @@ message TFeatureFlags {
     // still overrides the cyan permille; floors stay on while this flag is on.
     optional bool EnableTightPDiskSpaceColors = 333 [default = false, (RequireRestart) = true];
     optional bool CollectHourMetric = 334 [default = true];
-    optional bool EnableStreamingQueryReadFrom = 335 [default = false];
+    optional bool EnableStreamingQueryReadFrom = 335 [default = true];
     optional bool EnableIamDelegationSecrets = 336 [default = false]; // YDBFEATURES-144
     optional bool EnableStreamingQueryStateRecompute = 337 [default = false];
     // Enables CDC schema records for newly created asynchronous replication streams.

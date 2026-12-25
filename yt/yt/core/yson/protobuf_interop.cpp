@@ -1354,7 +1354,7 @@ public:
 
     bool TryOnProtobufMessage(TRange<TStringBuf> parts) override
     {
-        if (!State_.ForwardingConsumers.empty()) {
+        if (!CanWriteProtobufMessage()) {
             return false;
         }
         if (TypeStack_.empty()) {
@@ -1365,12 +1365,7 @@ public:
             return true;
         }
 
-        const auto* field = FieldStack_.back().Field;
-        if (!field || field->GetType() != FieldDescriptor::TYPE_MESSAGE) {
-            return false;
-        }
-
-        if (field->IsRepeated() && !FieldStack_.back().ParsingList) {
+        if (FieldStack_.back().Field->IsRepeated() && !FieldStack_.back().ParsingList) {
             for (auto part : parts) {
                 WriteTag();
                 BodyCodedStream_.WriteVarint64(part.size());
@@ -1387,6 +1382,34 @@ public:
                 BodyCodedStream_.WriteRaw(part.data(), part.size());
             }
         }
+        FieldStack_.pop_back();
+        YPathStack_.Pop();
+        return true;
+    }
+
+    bool TryOnProtobufMessage(const ::google::protobuf::Message& message) override
+    {
+        if (!CanWriteProtobufMessage()) {
+            return false;
+        }
+
+        auto size = CheckedIntegralCast<i32>(message.ByteSizeLong());
+
+        if (TypeStack_.empty()) {
+            CodedOutputStream output(OutputStream_);
+            message.SerializeWithCachedSizes(&output);
+            if (output.HadError()) {
+                THROW_ERROR_EXCEPTION("Error writing to output stream");
+            }
+            YT_VERIFY(output.ByteCount() == size);
+            return true;
+        }
+
+        WriteTag();
+        BodyCodedStream_.WriteVarint64(size);
+        auto start = BodyCodedStream_.ByteCount();
+        message.SerializeWithCachedSizes(&BodyCodedStream_);
+        YT_VERIFY(BodyCodedStream_.ByteCount() - start == size);
         FieldStack_.pop_back();
         YPathStack_.Pop();
         return true;
@@ -2049,6 +2072,18 @@ private:
                 .With("ypath", YPathStack_.GetPath())
                 .With("proto_field", field->GetFullName());
         }
+    }
+
+    bool CanWriteProtobufMessage() const
+    {
+        if (!State_.ForwardingConsumers.empty()) {
+            return false;
+        }
+        if (TypeStack_.empty()) {
+            return true;
+        }
+        const auto* field = FieldStack_.back().Field;
+        return field && field->GetType() == FieldDescriptor::TYPE_MESSAGE;
     }
 
     void WriteTag()

@@ -26,7 +26,7 @@ void RegisterDescribeSecretsActor(const NActors::TActorId& replyActorId, const T
     TVector<TString> secretNames{ secretIds.begin(), secretIds.end() };
     auto future = NSecret::DescribeSecret(secretNames, userToken, database, actorSystem);
     future.Subscribe([actorSystem, replyActorId](const NThreading::TFuture<TEvDescribeSecretsResponse::TDescription>& result) {
-        actorSystem->Send(replyActorId, new TEvDescribeSecretsResponse(result.GetValue()));
+        actorSystem->Send(replyActorId, NActors::NewEvent<TEvDescribeSecretsResponse>(result.GetValue()));
     });
 }
 
@@ -203,8 +203,8 @@ private:
                             {"iteration", state->Backoff.GetIteration()});
                         if (IsRetryableError(result) && state->Backoff.HasMore()) {
                             auto delay = state->Backoff.Next();
-                            actorSystem->Schedule(
-                                delay, new NActors::IEventHandle(selfId, TActorId(), new TEvDescribeResourceId(std::move(state))));
+                            actorSystem->Schedule(delay,
+                                NActors::IEventHandle::Create(selfId, TActorId(), NActors::NewEvent<TEvDescribeResourceId>(std::move(state))));
                         } else {
                             state->Promise.SetValue(
                                 TEvDescribeResourceIdResponse::TDescription(static_cast<Ydb::StatusIds_StatusCode>(result.GetStatus()),
@@ -227,8 +227,8 @@ private:
 
                                     if (IsRetryableError(result) && state->Backoff.HasMore()) {
                                         auto delay = state->Backoff.Next();
-                                        actorSystem->Schedule(
-                                            delay, new NActors::IEventHandle(selfId, TActorId(), new TEvDescribeResourceId(std::move(state))));
+                                        actorSystem->Schedule(delay, NActors::IEventHandle::Create(selfId, TActorId(),
+                                                                         NActors::NewEvent<TEvDescribeResourceId>(std::move(state))));
                                     } else {
                                         state->Promise.SetValue(TEvDescribeResourceIdResponse::TDescription(
                                             static_cast<Ydb::StatusIds_StatusCode>(result.GetStatus()),
@@ -286,7 +286,7 @@ NThreading::TFuture<TEvDescribeResourceIdResponse::TDescription> DescribeExterna
     const TString& database, bool ssl, const TString& caCert, const TString& token, NActors::TActorSystem* actorSystem) {
     auto promise = NThreading::NewPromise<TEvDescribeResourceIdResponse::TDescription>();
     actorSystem->Send(MakeKqpDescribeResourceIdServiceId(),
-        new TDescribeResourceIdService::TEvDescribeResourceId(endpoint, database, ssl, caCert, token, promise));
+        NActors::NewEvent<TDescribeResourceIdService::TEvDescribeResourceId>(endpoint, database, ssl, caCert, token, promise));
     return promise.GetFuture();
 }
 
@@ -329,7 +329,7 @@ public:
                 {"serviceAccountId", ServiceAccountId},
                 {"permission", Permission});
 
-        auto request = MakeHolder<NCloud::TEvAccessService::TEvAuthorizeRequest>();
+        auto request = THolder(NActors::NewEvent<NCloud::TEvAccessService::TEvAuthorizeRequest>());
         request->Request.set_permission(Permission);
         auto& resourcePath = *request->Request.add_resource_path();
         resourcePath.set_type("iam.serviceAccount");
@@ -348,7 +348,7 @@ public:
                     {"iteration", Backoff.GetIteration()});
             if (IsRetryableGrpcError(ev->Get()->Status) && Backoff.HasMore()) {
                 auto delay = Backoff.Next();
-                Schedule(delay, new NActors::TEvents::TEvWakeup());
+                Schedule(delay, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
                 return;
             }
         }

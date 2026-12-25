@@ -23,20 +23,15 @@ public:
 private:
     STATEFN(StateFunc);
     void HandleReadQueuesList(TSqsEvents::TEvReadQueuesList::TPtr& ev);
-    void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev);
-
-    void CompileRequest();
-    void OnRequestCompiled(const TSqsEvents::TEvExecuted::TRecord& record);
+    void HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev);
 
     void NextRequest();
-    void OnQueuesList(const TSqsEvents::TEvExecuted::TRecord& record);
+    void OnQueuesList(const NKikimrKqp::TEvQueryResponse& record);
 
     void Success();
     void Fail();
 
 private:
-    TString CompiledQuery;
-
     TIntrusivePtr<TTransactionCounters> TransactionCounters;
     TString CurrentUser;
     TString CurrentQueue;

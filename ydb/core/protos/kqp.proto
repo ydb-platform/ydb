@@ -1019,6 +1019,8 @@ message TKqpStreamLookupSettings {
     // is only emitted once every node in the cluster understands it.
     optional uint32 CookieFormatVersion = 23 [default = 0];
     optional bool LookupJoinUniqueKeys = 24;
+    // Input rows per fetch for this lookup; unset means the node-wide MaxRowsProcessingStreamLookup.
+    optional uint64 MaxRowsProcessing = 25;
 }
 
 message TKqpFullTextSourceSettings {

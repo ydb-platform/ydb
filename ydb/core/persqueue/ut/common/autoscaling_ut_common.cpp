@@ -70,17 +70,9 @@ ui64 DoRequest(NActors::TTestActorRuntime& runtime, ui64& txId, const TString& d
     Cerr << "ALTER_SCHEME: " << scheme << Endl << Flush;
 
     const auto sender = runtime.AllocateEdgeActor();
-    const auto request = CreateRequest(txId, CreateTransaction(dir, scheme));
-    runtime.Send(new IEventHandle(
-            MakeTabletResolverID(),
-            sender,
-            new TEvTabletResolver::TEvForward(
-                    SS,
-                    new IEventHandle(TActorId(), sender, request),
-                    { },
-                    TEvTabletResolver::TEvForward::EActor::Tablet
-            )),
-            0);
+    auto forward = NActors::MakeEventUnique<TEvTabletResolver::TEvForward>(SS, nullptr);
+    forward->Ev.Reset(new IEventHandle(TActorId(), sender, CreateRequest(txId, CreateTransaction(dir, scheme))));
+    runtime.Send(IEventHandle::Create(MakeTabletResolverID(), sender, forward.release()), 0);
 
     auto subscriber = CreateNotificationSubscriber(runtime, SS);
     runtime.Send(new IEventHandle(subscriber, sender, new TEvSchemeShard::TEvNotifyTxCompletion(txId)));

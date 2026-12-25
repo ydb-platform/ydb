@@ -8,15 +8,16 @@
 
 #include <ydb/library/http_proxy/error/error.h>
 
+#include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/ymq/base/action.h>
 #include <ydb/core/ymq/base/counters.h>
 #include <ydb/core/ymq/base/processed_request_attributes.h>
 #include <ydb/core/ymq/base/query_id.h>
 #include <ydb/core/ymq/base/queue_path.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/params/params.h>
 #include <ydb/core/ymq/proto/events.pb.h>
 #include <ydb/core/ymq/proto/records.pb.h>
 #include <ydb/core/protos/http_config.pb.h>
-#include <ydb/public/api/protos/ydb_issue_message.pb.h>
 
 #include <ydb/library/actors/core/event_pb.h>
 #include <ydb/library/actors/core/event_local.h>
@@ -27,6 +28,8 @@
 #include <util/generic/ptr.h>
 
 #include <map>
+#include <memory>
+#include <optional>
 #include <set>
 
 namespace NKikimr::NSQS {
@@ -42,8 +45,7 @@ struct TSqsEvents {
         /// Request for queue configuration
         EvGetConfiguration = EventSpaceBegin(TKikimrEvents::ES_SQS),
         EvConfiguration,
-        /// Request for transaction execution
-        EvExecute,
+        EvExecute, // not used
         /// Notification about completed transaction
         EvExecuted,
         /// Request to select the requested number of visible messages
@@ -77,7 +79,7 @@ struct TSqsEvents {
         EvGetLeaderNodeForQueueRequest,
         EvGetLeaderNodeForQueueResponse,
 
-        EvQueueLeaderDecRef,
+        EvQueueLeaderDecRef, // not used
 
         EvGetQueueId,
         EvQueueId,
@@ -135,21 +137,21 @@ struct TSqsEvents {
         EvForceReloadState,
         EvReloadStateRequest,
         EvReloadStateResponse,
-        EvLeaderStarted,
+        EvLeaderStarted, // not used
 
-        EvActionCounterChanged,
-        EvLocalCounterChanged,
+        EvActionCounterChanged, // not used
+        EvLocalCounterChanged, // not used
 
-        /// Periodic wakeup for deferred LogBroker topic creation (SQS service self-schedules).
-        EvPeriodicCreateTopic,
-
-        /// Result of deferred PersQueue topic creation (see deferred_create_topic.cpp).
-        EvDeferredTopicCreationResult,
+        EvPeriodicCreateTopic, // not used
+        EvDeferredTopicCreationResult, // not used
+        /// Notification about completed YQL query
+        EvYqlExecuted,
 
         EvEnd,
     };
 
     using TExecutedCallback = std::function<void (const NKikimrTxUserProxy::TEvProposeTransactionStatus&)>;
+    using TYqlExecutedCallback = std::function<void (const NKqp::TEvKqp::TEvQueryResponse&)>;
 
     struct TQueueAttributes {
         bool ContentBasedDeduplication = false;
@@ -172,9 +174,8 @@ struct TSqsEvents {
         ui64 Flags = 0;
 
         enum EFlags {
-            NeedQueueLeader = 1,
-            NeedQueueAttributes = NeedQueueLeader | 2, // attributes are stored in leader actor, so, when you need attributes, you need leader
-            NeedQueueTags = NeedQueueLeader | 4,       // same for tags
+            NeedQueueAttributes = 1,
+            NeedQueueTags = 2,
         };
 
         TEvGetConfiguration() = default;
@@ -199,6 +200,14 @@ struct TSqsEvents {
             , EnableThrottling(enableThrottling)
             , Flags(flags)
         { }
+
+        bool AreQueueAttributesNeeded() const {
+            return Flags & NeedQueueAttributes;
+        }
+
+        bool AreQueueTagsNeeded() const {
+            return Flags & NeedQueueTags;
+        }
     };
 
     struct TQuoterResourcesForActions : public TAtomicRefCount<TQuoterResourcesForActions> {
@@ -233,7 +242,7 @@ struct TSqsEvents {
         ui64 Shards = 1;
         bool Fifo = false;
         TMaybe<TQueueAttributes> QueueAttributes;
-        TMaybe<NJson::TJsonMap> QueueTags;
+        std::shared_ptr<const NJson::TJsonMap> QueueTags;
         TIntrusivePtr<TQuoterResourcesForActions> QuoterResources;
         bool TopicCreated = false;
 
@@ -245,45 +254,17 @@ struct TSqsEvents {
         // Common info
         TString RootUrl;
         TActorId SchemeCache;
-        TActorId QueueLeader;
     };
 
     struct TEvClearQueueAttributesCache : public NActors::TEventLocal<TEvClearQueueAttributesCache, EvClearQueueAttributesCache> {
-    };
-
-    struct TEvExecute : public NActors::TEventLocal<TEvExecute, EvExecute> {
-        /// Query sender
-        TActorId Sender;
-        // User request id this query belongs to
-        TString RequestId;
-        /// Queue path in the catalog
-        TQueuePath QueuePath;
-        /// Shard id we address by this query
-        ui64 Shard;
-        /// Query index to execute
-        EQueryId QueryIdx;
-        /// Query params
-        NKikimrMiniKQL::TParams Params;
-        /// Callback that is called on response receiving
-        TExecutedCallback Cb;
-        /// This option specifies if it safe to retry transaction in case of undertermined transaction status,
-        /// for example timeout. If transaction is idempotent, this options makes the whole system less sensitive to
-        /// tablets restarts.
-        bool RetryOnTimeout = false;
-
-        TEvExecute() = default;
-
-        TEvExecute(const TEvExecute& other) = default;
-
-        TEvExecute(const TActorId& sender, TString requestId, const TQueuePath& path, const EQueryId idx, const ui64 shard = 0)
-            : Sender(sender)
-            , RequestId(std::move(requestId))
-            , QueuePath(path)
-            , Shard(shard)
-            , QueryIdx(idx)
+        TEvClearQueueAttributesCache(TString userName, TString queueName)
+            : UserName(std::move(userName))
+            , QueueName(std::move(queueName))
         {
-            Y_ABORT_UNLESS(QueryIdx < EQueryId::QUERY_VECTOR_SIZE);
         }
+
+        TString UserName;
+        TString QueueName;
     };
 
     struct TEvExecuted : public NActors::TEventPB<TEvExecuted, NKikimrTxUserProxy::TEvProposeTransactionStatus, EvExecuted> {
@@ -295,11 +276,6 @@ struct TSqsEvents {
 
         TEvExecuted()
             : Shard(0)
-        { }
-
-        explicit TEvExecuted(TExecutedCallback cb, ui64 shard)
-            : Cb(cb)
-            , Shard(shard)
         { }
 
         TEvExecuted(const TRecord& rec, TExecutedCallback cb, ui64 shard)
@@ -314,36 +290,32 @@ struct TSqsEvents {
             }
         }
 
-        static bool IsOk(const NKikimrTxUserProxy::TEvProposeTransactionStatus& record) {
-            const ui32 status = record.GetStatus();
-            return status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete;
+    };
+
+    struct TEvYqlExecuted : public NActors::TEventLocal<TEvYqlExecuted, EvYqlExecuted> {
+        NKikimrKqp::TEvQueryResponse Record;
+        TYqlExecutedCallback Cb;
+        ui64 Shard = 0;
+
+        TEvYqlExecuted() = default;
+
+        TEvYqlExecuted(NKikimrKqp::TEvQueryResponse rec, TYqlExecutedCallback cb, ui64 shard = 0)
+            : Record(std::move(rec))
+            , Cb(std::move(cb))
+            , Shard(shard)
+        {
+        }
+
+        void Call() {
+            NKqp::TEvKqp::TEvQueryResponse ev;
+            ev.Record = Record;
+            if (Cb) {
+                Cb(ev);
+            }
         }
 
         bool IsOk() const {
-            return IsOk(Record);
-        }
-
-        // Error that occurs when user has deleted & created queue and then requested other node to do some prepared query.
-        // In these cases we should clear prepared query with old tables ids and recompile them.
-        static bool IsResolvingError(const NKikimrTxUserProxy::TEvProposeTransactionStatus& record) {
-            if (record.GetStatus() == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ResolveError) {
-                return true;
-            }
-            if (record.GetStatusCode() == NKikimrIssues::TStatusIds::PATH_NOT_EXIST || record.GetStatusCode() == NKikimrIssues::TStatusIds::SCHEME_ERROR) {
-                return true;
-            }
-            for (const Ydb::Issue::IssueMessage& issue : record.GetIssues()) {
-                const ui32 issueCode = issue.issue_code();
-                if (issueCode == NKikimrIssues::TIssuesIds::GENERIC_RESOLVE_ERROR
-                    || issueCode == NKikimrIssues::TIssuesIds::PATH_NOT_EXIST) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        bool IsResolvingError() const {
-            return IsResolvingError(Record);
+            return Record.GetYdbStatus() == Ydb::StatusIds::SUCCESS;
         }
     };
 
@@ -410,28 +382,6 @@ struct TSqsEvents {
         }
 
         TEvAtomicCounterIncrementResult(const TEvAtomicCounterIncrementResult& other) = default;
-    };
-
-    struct TEvActionCounterChanged: public NActors::TEventPB<TEvActionCounterChanged, NKikimrClient::TSqsActionCounterChanged, EvActionCounterChanged> {
-        using TEventBase = NActors::TEventPB<TEvActionCounterChanged, NKikimrClient::TSqsActionCounterChanged, EvActionCounterChanged>;
-        using TEventBase::TEventBase;
-    };
-
-    struct TEvLocalCounterChanged: public NActors::TEventLocal<TEvLocalCounterChanged, EvLocalCounterChanged> {
-        enum class ECounterType{
-            ReceiveMessageImmediateDuration,
-            ReceiveMessageEmptyCount,
-            MessagesPurged,
-            ClientMessageProcessingDuration,
-        };
-
-        ECounterType CounterType;
-        ui32 Value;
-        TEvLocalCounterChanged(ECounterType counterType, ui32 value)
-            : CounterType(counterType)
-            , Value(value)
-        {
-        }
     };
 
     // Request that is sent from proxy to sqs service actor on other (leader) node
@@ -548,18 +498,6 @@ struct TSqsEvents {
             , Status(error)
         {
         }
-    };
-
-    struct TEvQueueLeaderDecRef : public NActors::TEventLocal<TEvQueueLeaderDecRef, EvQueueLeaderDecRef> {
-    };
-
-    struct TEvPeriodicCreateTopic : public NActors::TEventLocal<TEvPeriodicCreateTopic, EvPeriodicCreateTopic> {
-    };
-
-    struct TEvDeferredTopicCreationResult : public NActors::TEventLocal<TEvDeferredTopicCreationResult, EvDeferredTopicCreationResult> {
-        TString UserName;
-        TString QueueName;
-        bool Success = false;
     };
 
     struct TEvGetQueueId : public NActors::TEventLocal<TEvGetQueueId, EvGetQueueId> {
@@ -827,9 +765,6 @@ struct TSqsEvents {
         ui64 SubscriptionId;
         ui32 NodeId;
         bool Disconnected;
-    };
-
-    struct TEvLeaderStarted : public NActors::TEventLocal<TEvLeaderStarted, EvLeaderStarted> {
     };
 };
 

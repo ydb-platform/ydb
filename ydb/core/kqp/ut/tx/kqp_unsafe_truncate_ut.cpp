@@ -1,3 +1,4 @@
+#include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
@@ -6,6 +7,7 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_processing.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -25,6 +27,7 @@ using namespace NYdb;
 namespace {
 
 constexpr const char* TablePath = "/Root/UnsafeTruncateTable";
+constexpr const char* IndexPath = "/Root/UnsafeTruncateTable/idx/indexImplTable";
 
 TKikimrRunner MakeRunner(bool enableUnsafeTruncate) {
     auto settings = TKikimrSettings().SetWithSampleTables(false);
@@ -98,6 +101,34 @@ TString UnsafeTruncateQuery(bool enablePragma = true) {
         PRAGMA kikimr.EnableUnsafeTruncateTable = "%s";
         TRUNCATE TABLE `%s` WITH (unsafe = true);
     )", enablePragma ? "true" : "false", TablePath);
+}
+
+template <typename TSession>
+void CheckTruncateCache(TSession& session,
+    const TTxControlFor<std::is_same_v<TSession, NYdb::NQuery::TSession>>& txControl,
+    bool fromCache, const TString& query = UnsafeTruncateQuery())
+{
+    constexpr bool useQueryService = std::is_same_v<TSession, NYdb::NQuery::TSession>;
+    TExecuteQuerySettingsFor<useQueryService> settings;
+    if constexpr (useQueryService) {
+        settings.StatsMode(NYdb::NQuery::EStatsMode::Basic);
+    } else {
+        settings.KeepInQueryCache(true).CollectQueryStats(NYdb::NTable::ECollectQueryStatsMode::Basic);
+    }
+
+    auto result = ExecuteQuery(session, query, txControl, settings).ExtractValueSync();
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    UNIT_ASSERT(result.GetStats());
+    auto compilation = result.GetStats()->GetCompilation();
+    UNIT_ASSERT(compilation);
+    UNIT_ASSERT_VALUES_EQUAL(compilation->IsFromCache(), fromCache);
+}
+
+void RefillOneRow(NYdb::NQuery::TSession& session) {
+    auto result = session.ExecuteQuery(R"(
+        UPSERT INTO `/Root/UnsafeTruncateTable` (Key) VALUES (1u);
+    )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 }
 
 template <typename TResult>
@@ -209,6 +240,24 @@ template <typename TSession>
 void ExecDdl(TSession& session, const TString& sql) {
     auto result = ExecuteSchemeQuery(session, sql).ExtractValueSync();
     UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+}
+
+template <typename TSession>
+void CreateIndexedTable(TSession& session) {
+    ExecDdl(session, R"(
+        CREATE TABLE `/Root/UnsafeTruncateTable` (
+            Key Uint64, Value String, PRIMARY KEY (Key), INDEX idx GLOBAL ON (Value)
+        );
+    )");
+}
+
+template <typename TSession>
+void FillIndexedTable(TSession& session) {
+    using TTxControl = TTxControlFor<std::is_same_v<TSession, NYdb::NQuery::TSession>>;
+    const TString upsert = R"(UPSERT INTO `/Root/UnsafeTruncateTable` (Key, Value) VALUES (1u, "one"), (2u, "two");)";
+    auto fill = ExecuteQuery(session, upsert, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+    UNIT_ASSERT_C(fill.IsSuccess(), fill.GetIssues().ToString());
+    UNIT_ASSERT_VALUES_EQUAL(CountOf(session, IndexPath), 2u);
 }
 
 // Uint64 keys spread over the whole domain, so UNIFORM_PARTITIONS puts one row on each shard.
@@ -359,6 +408,208 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
 
         UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 0u);
+    }
+
+    Y_UNIT_TEST_TWIN(CachedTruncateNoTx, CompileCacheV2) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.FeatureFlags.SetEnableUnsafeTruncateTable(true);
+        settings.FeatureFlags.SetEnableCompileCacheV2(CompileCacheV2);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = client.GetSession().GetValueSync().GetSession();
+
+        CreateIndexedTable(session);
+        for (bool fromCache : {false, true}) {
+            FillIndexedTable(session);
+            UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 2u);
+            CheckTruncateCache(session, NYdb::NQuery::TTxControl::NoTx(), fromCache);
+            UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(CountOf(session, IndexPath), 0u);
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(CachedTruncateSurvivesRollback, UseQueryService, CompileCacheV2) {
+        using TTxControl = TTxControlFor<UseQueryService>;
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.FeatureFlags.SetEnableUnsafeTruncateTable(true);
+        settings.FeatureFlags.SetEnableCompileCacheV2(CompileCacheV2);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        TKikimrRunner kikimr(settings);
+        auto client = GetClient<UseQueryService>(kikimr);
+        auto session = client.GetSession().GetValueSync().GetSession();
+
+        CreateIndexedTable(session);
+        for (bool fromCache : {false, true}) {
+            FillIndexedTable(session);
+
+            auto before = ExecuteQuery(session, CountQuery(), TTxControl::BeginTx()).ExtractValueSync();
+            UNIT_ASSERT_C(before.IsSuccess(), before.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(ReadCount(before), 2u);
+            auto tx = before.GetTransaction();
+            UNIT_ASSERT(tx);
+            CheckTruncateCache(session, TTxControl::Tx(*tx), fromCache);
+            auto rollback = tx->Rollback().ExtractValueSync();
+            UNIT_ASSERT_C(rollback.IsSuccess(), rollback.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(CountOf(session, IndexPath), 0u);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(CacheInvalidatedOnSchemaChange, UseQueryService) {
+        auto kikimr = MakeRunner(true);
+        auto client = GetClient<UseQueryService>(kikimr);
+        auto session = client.GetSession().GetValueSync().GetSession();
+        CreateAndFill(session);
+
+        CheckTruncateCache(session, AutoCommit<UseQueryService>(), false);
+        CheckTruncateCache(session, AutoCommit<UseQueryService>(), true);
+        ExecDdl(session, "ALTER TABLE `/Root/UnsafeTruncateTable` ADD COLUMN Extra Int32;");
+        CheckTruncateCache(session, AutoCommit<UseQueryService>(), false);
+        CheckTruncateCache(session, AutoCommit<UseQueryService>(), true);
+        ExecDdl(session, "DROP TABLE `/Root/UnsafeTruncateTable`;");
+        CreateAndFill(session);
+        CheckTruncateCache(session, AutoCommit<UseQueryService>(), false);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 0u);
+    }
+
+    Y_UNIT_TEST(PreparedTruncateCannotWipeReplacement) {
+        auto kikimr = MakeRunner(true);
+        auto client = GetClient<false>(kikimr);
+        auto session = client.GetSession().GetValueSync().GetSession();
+        CreateAndFill(session);
+        auto prepared = session.PrepareDataQuery(UnsafeTruncateQuery()).ExtractValueSync();
+        UNIT_ASSERT_C(prepared.IsSuccess(), prepared.GetIssues().ToString());
+        auto query = prepared.GetQuery();
+        auto first = query.Execute(AutoCommit<false>()).ExtractValueSync();
+        UNIT_ASSERT_C(first.IsSuccess(), first.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 0u);
+
+        ExecDdl(session, "DROP TABLE `/Root/UnsafeTruncateTable`;");
+        CreateAndFill(session);
+        auto stale = query.Execute(AutoCommit<false>()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(stale.GetStatus(), EStatus::NOT_FOUND, stale.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 3u);
+    }
+
+    Y_UNIT_TEST(CachedTruncateChecksLiveTarget) {
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
+        settings.FeatureFlags.SetEnableUnsafeTruncateTable(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto session = kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        kikimr.RunCall([&] {
+            CreateAndFill(session);
+            CheckTruncateCache(session, AutoCommit<true>(), false);
+            CheckTruncateCache(session, AutoCommit<true>(), true);
+            RefillOneRow(session);
+        });
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto truncate = [&] {
+            return kikimr.RunCall([&] {
+                return session.ExecuteQuery(UnsafeTruncateQuery(), AutoCommit<true>()).ExtractValueSync();
+            });
+        };
+        runtime.GetAppData().FeatureFlags.SetEnableUnsafeTruncateTable(false);
+        auto disabled = truncate();
+        UNIT_ASSERT_VALUES_EQUAL_C(disabled.GetStatus(), EStatus::PRECONDITION_FAILED, disabled.GetIssues().ToString());
+        runtime.GetAppData().FeatureFlags.SetEnableUnsafeTruncateTable(true);
+
+        // Simulate a replacement after validation by ID and before the executer resolves the path.
+        bool injected = false;
+        auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& ev) {
+            for (auto& entry : ev->Get()->Request->ResultSet) {
+                if (!injected && entry.RequestType == TNavigate::TEntry::ERequestType::ByPath
+                    && entry.Path == SplitPath(TablePath) && entry.Status == TNavigate::EStatus::Ok) {
+                    ++entry.TableId.PathId.LocalPathId;
+                    injected = true;
+                }
+            }
+        });
+        auto stale = truncate();
+        UNIT_ASSERT(injected);
+        UNIT_ASSERT_VALUES_EQUAL_C(stale.GetStatus(), EStatus::ABORTED, stale.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(stale.GetIssues().ToString(), "Table changed");
+        UNIT_ASSERT_VALUES_EQUAL(kikimr.RunCall([&] { return CountRows(session); }), 1u);
+    }
+
+    Y_UNIT_TEST(TemporaryTableShadowsCachedTruncate) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetEnableTempTables(true);
+        settings.FeatureFlags.SetEnableUnsafeTruncateTable(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+
+        // CREATE TEMP rejects an existing table with the same name and a different schema.
+        auto local = client.GetSession().GetValueSync().GetSession();
+        ExecDdl(local, "CREATE TEMP TABLE `/Root/UnsafeTruncateTable` (Key Uint64, PRIMARY KEY (Key));");
+
+        auto permanent = client.GetSession().GetValueSync().GetSession();
+        CreateAndFill(permanent);
+        CheckTruncateCache(permanent, AutoCommit<true>(), false);
+        RefillOneRow(permanent);
+
+        auto insert = local.ExecuteQuery(R"(
+            UPSERT INTO `/Root/UnsafeTruncateTable` (Key) VALUES (2u), (3u);
+        )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_C(insert.IsSuccess(), insert.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(local), 2u);
+        CheckTruncateCache(local, AutoCommit<true>(), false);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(local), 0u);
+        RefillOneRow(local);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(local), 1u);
+        CheckTruncateCache(local, AutoCommit<true>(), false);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(local), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(permanent), 1u);
+        CheckTruncateCache(permanent, AutoCommit<true>(), true);
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(permanent), 0u);
+    }
+
+    Y_UNIT_TEST_TWIN(CachedTruncateRechecksPermissions, RevokeDescribe) {
+        const TString user = "truncate-user@builtin";
+        auto kikimr = MakeRunner(true);
+        auto root = kikimr.GetQueryClient();
+        auto admin = root.GetSession().GetValueSync().GetSession();
+        CreateAndFill(admin);
+        auto scheme = kikimr.GetSchemeClient(NYdb::TCommonClientSettings().AuthToken("root@builtin"));
+        auto modify = [&](const TString& path, const NYdb::NScheme::TModifyPermissionsSettings& settings) {
+            auto result = scheme.ModifyPermissions(path, settings).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            Tests::TClient::RefreshPathCache(kikimr.GetTestServer().GetRuntime(), path);
+        };
+        modify("/Root", NYdb::NScheme::TModifyPermissionsSettings().AddGrantPermissions(
+            NYdb::NScheme::TPermissions(user, {"ydb.database.connect"})));
+        WaitForProxy(kikimr, user);
+        const std::string describe = "ydb.deprecated.describe_schema";
+        const std::string erase = "ydb.deprecated.erase_row";
+        modify(TablePath, NYdb::NScheme::TModifyPermissionsSettings().AddGrantPermissions(
+            NYdb::NScheme::TPermissions(user, {describe, erase})));
+
+        auto client = GetClient<true>(kikimr, user);
+        auto session = client.GetSession().GetValueSync().GetSession();
+        CheckTruncateCache(session, AutoCommit<true>(), false);
+        CheckTruncateCache(session, AutoCommit<true>(), true);
+        RefillOneRow(admin);
+
+        modify(TablePath, NYdb::NScheme::TModifyPermissionsSettings().AddRevokePermissions(
+            NYdb::NScheme::TPermissions(user, {RevokeDescribe ? describe : erase})));
+        auto denied = session.ExecuteQuery(UnsafeTruncateQuery(), AutoCommit<true>()).ExtractValueSync();
+        // A missing DescribeSchema hides the path during cache validation and forces recompilation.
+        const auto expected = RevokeDescribe ? EStatus::SCHEME_ERROR : EStatus::ABORTED;
+        UNIT_ASSERT_VALUES_EQUAL_C(denied.GetStatus(), expected, denied.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(denied.GetIssues().ToString(), RevokeDescribe ? "Cannot find table" : "AccessDenied");
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(admin), 1u);
+    }
+
+    Y_UNIT_TEST_TWIN(MixedTruncateNotCached, UseQueryService) {
+        auto kikimr = MakeRunner(true);
+        auto client = GetClient<UseQueryService>(kikimr);
+        auto session = client.GetSession().GetValueSync().GetSession();
+        CreateAndFill(session);
+        const TString mixed = UnsafeTruncateQuery() + CountQuery();
+        CheckTruncateCache(session, AutoCommit<UseQueryService>(), false, mixed);
+        CheckTruncateCache(session, AutoCommit<UseQueryService>(), false, mixed);
     }
 
     // The point of the whole feature: the statement runs inside T_user without aborting it.
@@ -1207,7 +1458,7 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
             runtime.Send(new IEventHandle(executer, {}, new TEvKqp::TEvAbortExecution(
                 NYql::NDqProto::StatusIds::CANCELLED, "Abort after immediate truncate")), 0, true);
         } else {
-            runtime.Send(new IEventHandle(executer, {}, new TEvPipeCache::TEvDeliveryProblem(shardId, false),
+            runtime.Send(IEventHandle::Create(executer, {}, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(shardId, false),
                 0, subscription), 0, true);
         }
         auto result = runtime.WaitFuture(future, TDuration::Seconds(30));
@@ -1254,8 +1505,8 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
             if (!firstTxId) {
                 firstTxId = txId;
                 // Drop the commit-capable request before the pipe cache forwards it.
-                runtime.Send(new IEventHandle(ev->Sender, {},
-                    new TEvPipeCache::TEvDeliveryProblem(ev->Get()->TabletId, true),
+                runtime.Send(IEventHandle::Create(ev->Sender, {},
+                    NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(ev->Get()->TabletId, true),
                     0, ev->Get()->Options.SubscribeCookie), 0, true);
                 ev.Reset();
             } else {
@@ -1307,8 +1558,8 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
                 if (attaches == 1) {
                     // The first reconnect also loses its pipe. The bounded reattach loop must
                     // survive this without proposing another truncate or cancelling this one.
-                    runtime.Send(new IEventHandle(executer, {},
-                        new TEvPipeCache::TEvDeliveryProblem(restartingShard, true),
+                    runtime.Send(IEventHandle::Create(executer, {},
+                        NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(restartingShard, true),
                         0, ev->Get()->Options.SubscribeCookie), 0, true);
                     ev.Reset();
                 }
@@ -1363,14 +1614,14 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
             // A confirmed plan no longer needs the coordinator, and a completed shard
             // no longer needs a live pipe. Neither disconnect should fail the statement.
             for (ui64 tablet : {coordinator, shards[1]}) {
-                runtime.Send(new IEventHandle(executer, {}, new TEvPipeCache::TEvDeliveryProblem(tablet, false),
+                runtime.Send(IEventHandle::Create(executer, {}, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tablet, false),
                     0, txId), 0, true);
             }
         }
         runtime.Send(new IEventHandle(executer, {},
             new TEvDataShard::TEvProposeTransactionRestart(restartingShard, txId)), 0, true);
-        runtime.Send(new IEventHandle(executer, {},
-            new TEvPipeCache::TEvDeliveryProblem(restartingShard, false), 0, txId), 0, true);
+        runtime.Send(IEventHandle::Create(executer, {},
+            NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(restartingShard, false), 0, txId), 0, true);
         runtime.WaitFor("reattached to the original prepared operation", [&] { return attached; }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(attaches, 2u);
         UNIT_ASSERT(!future.HasValue());
@@ -1426,8 +1677,8 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
                     for (ui64 tablet : {record.GetCoordinatorID(),
                             record.GetTransaction().GetAffectedSet(0).GetTabletId()})
                     {
-                        runtime.Send(new IEventHandle(ev->Sender, {},
-                            new TEvPipeCache::TEvDeliveryProblem(tablet, false), 0, abandonedTxId), 0, true);
+                        runtime.Send(IEventHandle::Create(ev->Sender, {},
+                            NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tablet, false), 0, abandonedTxId), 0, true);
                     }
                 }
             });

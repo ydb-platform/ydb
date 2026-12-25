@@ -6,10 +6,24 @@ import unittest
 from unittest import mock
 
 from ydb.apps.bridge_skipper.ydbd_mock.lib import model
-from ydb.apps.bridge_skipper.ydbd_mock.lib.replica import Prepared, Replica
+from ydb.apps.bridge_skipper.ydbd_mock.lib.replica import Prepared, Replica, ReplicaError
 
 
 class ReplicaAtomicityTest(unittest.TestCase):
+    def test_load_rejects_pending_operation_for_a_different_pile(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "replica.json")
+            state = model.initial_state(2)
+            state.per_pile[1] = model.Stored.DISCONNECTED
+            state.pending_pile_operation = {"kind": "REMOVE", "pile_name": "b", "pile_index": 1}
+            Replica(2, path).save(state)
+            replica = Replica(2, path)
+            with self.assertRaises(ReplicaError):
+                replica.load(["b", "a"])
+            self.assertIsNone(replica.state.pending_pile_operation)
+            self.assertTrue(replica.load(["a", "b"]))
+            self.assertEqual(replica.state, state)
+
     def test_failed_install_preserves_memory_disk_and_prepared_state(self):
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "replica.json")

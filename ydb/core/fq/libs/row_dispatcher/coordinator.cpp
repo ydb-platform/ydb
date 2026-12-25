@@ -289,11 +289,11 @@ TActorCoordinator::TActorCoordinator(NActors::TActorId localRowDispatcherId, con
 
 void TActorCoordinator::Bootstrap() {
     Become(&TActorCoordinator::StateFunc);
-    Send(LocalRowDispatcherId, new NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe());
+    Send(LocalRowDispatcherId, NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe>());
     ScheduleNodeInfoRequest();
-    Schedule(RebalancingTimeout, new TEvPrivate::TEvStartingTimeout());
+    Schedule(RebalancingTimeout, NActors::NewEvent<TEvPrivate::TEvStartingTimeout>());
     if (PrintStateEnabled) {
-        Schedule(TDuration::Seconds(PrintStatePeriodSec), new TEvPrivate::TEvPrintState());
+        Schedule(TDuration::Seconds(PrintStatePeriodSec), NActors::NewEvent<TEvPrivate::TEvPrintState>());
     }
     YDB_LOG_DEBUG("Successfully bootstrapped coordinator",
         {"logPrefix", LogPrefix},
@@ -306,7 +306,7 @@ void TActorCoordinator::Bootstrap() {
 
 void TActorCoordinator::PassAway() {
     for (const auto& sessionId : InterconnectSessions) {
-        Send(sessionId, new NActors::TEvents::TEvUnsubscribe());
+        Send(sessionId, NActors::NewEvent<NActors::TEvents::TEvUnsubscribe>());
     }
     Metrics.IsActive->Set(0);
     TActorBootstrapped::PassAway();
@@ -357,7 +357,7 @@ void TActorCoordinator::UpdateKnownRowDispatchers(NActors::TActorId actorId, boo
     if (nodeState == ENodeState::Initializing && !RebalancingScheduled) {
         YDB_LOG_TRACE("Schedule TEvRebalancing",
             {"logPrefix", LogPrefix});
-        Schedule(RebalancingTimeout, new TEvPrivate::TEvRebalancing());
+        Schedule(RebalancingTimeout, NActors::NewEvent<TEvPrivate::TEvRebalancing>());
         RebalancingScheduled = true;
     }
 
@@ -373,7 +373,7 @@ void TActorCoordinator::UpdateInterconnectSessions(const NActors::TActorId& inte
     if (sessionsIt != InterconnectSessions.end()) {
         return;
     }
-    Send(interconnectSession, new NActors::TEvents::TEvSubscribe, IEventHandle::FlagTrackDelivery);
+    Send(interconnectSession, NActors::NewEvent<NActors::TEvents::TEvSubscribe>(), IEventHandle::FlagTrackDelivery);
     InterconnectSessions.insert(interconnectSession);
 }
 
@@ -448,7 +448,7 @@ void TActorCoordinator::HandleDisconnected(TEvInterconnect::TEvNodeDisconnected:
         if (!RebalancingScheduled) {
             YDB_LOG_TRACE("Schedule TEvRebalancing",
                 {"logPrefix", LogPrefix});
-            Schedule(RebalancingTimeout, new TEvPrivate::TEvRebalancing());
+            Schedule(RebalancingTimeout, NActors::NewEvent<TEvPrivate::TEvRebalancing>());
             RebalancingScheduled = true;
         }
     }
@@ -463,8 +463,9 @@ void TActorCoordinator::Handle(NActors::TEvents::TEvUndelivered::TPtr& ev) {
         YDB_LOG_INFO("TEvUndelivered, from nodes manager",
             {"logPrefix", LogPrefix},
             {"reason", ev->Get()->Reason});
-        NActors::TActivationContext::Schedule(NodesManagerRetryPeriod,
-            new IEventHandle(NodesManagerId, SelfId(), new NFq::TEvNodesManager::TEvGetNodesRequest(), IEventHandle::FlagTrackDelivery));
+        NActors::TActivationContext::Schedule(
+            NodesManagerRetryPeriod, IEventHandle::Create(NodesManagerId, SelfId(),
+                                         NActors::NewEvent<NFq::TEvNodesManager::TEvGetNodesRequest>(), IEventHandle::FlagTrackDelivery));
         return;
     }
 
@@ -477,7 +478,7 @@ void TActorCoordinator::Handle(NActors::TEvents::TEvUndelivered::TPtr& ev) {
         if (!RebalancingScheduled) {
             YDB_LOG_TRACE("Schedule TEvRebalancing",
                 {"logPrefix", LogPrefix});
-            Schedule(RebalancingTimeout, new TEvPrivate::TEvRebalancing());
+            Schedule(RebalancingTimeout, NActors::NewEvent<TEvPrivate::TEvRebalancing>());
             RebalancingScheduled = true;
         }
         return;
@@ -638,7 +639,7 @@ void TActorCoordinator::UpdatePendingReadActors() {
 }
 
 void TActorCoordinator::Handle(TEvPrivate::TEvPrintState::TPtr&) {
-    Schedule(TDuration::Seconds(PrintStatePeriodSec), new TEvPrivate::TEvPrintState());
+    Schedule(TDuration::Seconds(PrintStatePeriodSec), NActors::NewEvent<TEvPrivate::TEvPrintState>());
     PrintInternalState();
 }
 
@@ -662,7 +663,7 @@ void TActorCoordinator::Handle(TEvPrivate::TEvListNodes::TPtr&) {
     if (NodesManagerId) {
         YDB_LOG_DEBUG("Send TEvGetNodesRequest to NodesManager",
             {"logPrefix", LogPrefix});
-        Send(NodesManagerId, new NFq::TEvNodesManager::TEvGetNodesRequest(), IEventHandle::FlagTrackDelivery);
+        Send(NodesManagerId, NActors::NewEvent<NFq::TEvNodesManager::TEvGetNodesRequest>(), IEventHandle::FlagTrackDelivery);
     } else {
         YDB_LOG_DEBUG("Send NodeEnumerationLookup request",
             {"logPrefix", LogPrefix});
@@ -764,7 +765,7 @@ void TActorCoordinator::SendError(TActorId readActorId, const TCoordinatorReques
 }
 
 void TActorCoordinator::ScheduleNodeInfoRequest() const {
-    Schedule(NodesManagerRetryPeriod, new TEvPrivate::TEvListNodes());
+    Schedule(NodesManagerRetryPeriod, NActors::NewEvent<TEvPrivate::TEvListNodes>());
 }
 
 void TActorCoordinator::Handle(NFq::TEvNodesManager::TEvGetNodesResponse::TPtr& ev) {

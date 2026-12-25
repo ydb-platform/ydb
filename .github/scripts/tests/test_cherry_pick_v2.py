@@ -1,32 +1,33 @@
-#!/usr/bin/env python3
-
 import datetime
 import logging
 import os
 import subprocess
 import sys
 import unittest
-from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from github import GithubException
+# PyGithub is not bundled with ya. These tests use mock repositories and
+# only need an exception type for the GitHub error paths.
+class GithubException(Exception):
+    pass
 
-from cherry_pick_v2 import (
-    Source,
-    build_pr_content,
-    collect_sources,
-    create_commit_source,
-    create_pr_source,
-    fetch_proxy_args,
-    fetch_ref_matching_github,
-    get_merged_commit_shas,
-    run_git_transfer,
-    pick_linked_pr,
-    sort_sources,
-    to_utc,
-)
+
+with mock.patch.dict(sys.modules, github=mock.Mock(GithubException=GithubException)):
+    from cherry_pick_v2 import (
+        Source,
+        build_pr_content,
+        collect_sources,
+        create_commit_source,
+        create_pr_source,
+        fetch_proxy_args,
+        fetch_ref_matching_github,
+        get_merged_commit_shas,
+        run_git_transfer,
+        pick_linked_pr,
+        sort_sources,
+        to_utc,
+    )
 
 UTC = datetime.timezone.utc
 LOGGER = logging.getLogger("test_cherry_pick_v2")
@@ -482,7 +483,7 @@ class FetchTransferTest(unittest.TestCase):
             return subprocess.CompletedProcess(args, code, stdout, "")
 
         with mock.patch.dict(os.environ, {"GH_FETCH_PROXY_URL": "https://gh-proxy.com"}, clear=False):
-            with mock.patch("cherry_pick_v2.subprocess.run", side_effect=run):
+            with mock.patch.object(subprocess, "run", side_effect=run):
                 commands["body"]()
         return calls
 
@@ -521,7 +522,7 @@ class FetchTransferTest(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, "", "")
 
         with mock.patch.dict(os.environ, {"GH_FETCH_PROXY_URL": "https://gh-proxy.com"}, clear=False):
-            with mock.patch("cherry_pick_v2.subprocess.run", side_effect=run):
+            with mock.patch.object(subprocess, "run", side_effect=run):
                 body()
         direct = [cmd for cmd in calls if "fetch" in cmd and "insteadOf" not in " ".join(cmd)]
         self.assertEqual(direct, [["git", "fetch", "origin", "stable"]])
@@ -543,10 +544,6 @@ class FetchTransferTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("GH_FETCH_PROXY_URL", None)
-            with mock.patch("cherry_pick_v2.subprocess.run", side_effect=run):
+            with mock.patch.object(subprocess, "run", side_effect=run):
                 with self.assertRaises(RuntimeError):
                     body()
-
-
-if __name__ == '__main__':
-    unittest.main()

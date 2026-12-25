@@ -51,7 +51,7 @@ namespace NKikimr::NSQS {
         ParentActor = MakeSqsServiceID(SelfId().NodeId());
         Become(&TNodeTrackerActor::WorkFunc);
         ScheduleDescribeTables(TDuration::Zero(), ctx);
-        Schedule(CLEANUP_UNUSED_TABLETS_PERIOD, new TEvents::TEvWakeup());
+        Schedule(CLEANUP_UNUSED_TABLETS_PERIOD, NActors::NewEvent<TEvents::TEvWakeup>());
         LOG_SQS_DEBUG(GetLogPrefix() << "bootstrap on node=" << SelfId().NodeId());
     }
 
@@ -73,7 +73,7 @@ namespace NKikimr::NSQS {
             }
         }
 
-        Schedule(CLEANUP_UNUSED_TABLETS_PERIOD, new TEvents::TEvWakeup());
+        Schedule(CLEANUP_UNUSED_TABLETS_PERIOD, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void TNodeTrackerActor::ScheduleDescribeTables(TDuration runAfter, const NActors::TActorContext& ctx) {
@@ -86,10 +86,10 @@ namespace NKikimr::NSQS {
         navigateRequest->ResultSet.back().Path = TablePathFIFO;
         ctx.Schedule(
             runAfter,
-            std::make_unique<IEventHandle>(
+            IEventHandle::CreateUnique(
                 SchemeCacheActor,
                 SelfId(),
-                new TEvTxProxySchemeCache::TEvNavigateKeySet(navigateRequest.release())
+                NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(navigateRequest.release()))
             )
         );
     }
@@ -135,7 +135,7 @@ namespace NKikimr::NSQS {
     }
 
     void TNodeTrackerActor::AnswerForSubscriber(ui64 subscriptionId, ui32 nodeId, bool disconnected) {
-        Send(ParentActor, new TSqsEvents::TEvNodeTrackerSubscriptionStatus(subscriptionId, nodeId, disconnected));
+        Send(ParentActor, NActors::NewEvent<TSqsEvents::TEvNodeTrackerSubscriptionStatus>(subscriptionId, nodeId, disconnected));
     }
 
     void TNodeTrackerActor::HandlePipeClientDisconnected(TEvTabletPipe::TEvClientDestroyed::TPtr& ev, const NActors::TActorContext&) {
@@ -370,7 +370,7 @@ namespace NKikimr::NSQS {
             LOG_SQS_INFO(GetLogPrefix() << "got table description: " << result.ToString());
             bool isFifo = (result.Path == TablePathFIFO);
             ui64 pathSubscriptonKey = isFifo ? FIFO_PATH_SUBSCRIPTION_KEY : STD_PATH_SUBSCRIPTION_KEY;
-            Send(SchemeCacheActor, new TEvTxProxySchemeCache::TEvWatchPathId(result.TableId.PathId, pathSubscriptonKey));
+            Send(SchemeCacheActor, NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchPathId>(result.TableId.PathId, pathSubscriptonKey));
         }
         DescribeTablesRetyPeriod = DESCRIBE_TABLES_PERIOD_MIN;
     }

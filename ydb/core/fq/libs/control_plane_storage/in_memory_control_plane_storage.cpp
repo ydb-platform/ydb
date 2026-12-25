@@ -822,7 +822,7 @@ private:
         if (IsTerminalStatus(ctx.Request.status())) {
             FillQueryStatistics(finalStatus, query->Query, query->QueryInternal, pendingQuery->RetryLimiter);
         }
-        Send(SelfId(), new TEvControlPlaneStorage::TEvFinalStatusReport(queryId, finalStatus->JobId, finalStatus->CloudId, scope,
+        Send(SelfId(), NActors::NewEvent<TEvControlPlaneStorage::TEvFinalStatusReport>(queryId, finalStatus->JobId, finalStatus->CloudId, scope,
                            std::move(finalStatus->FinalStatistics), finalStatus->Status, finalStatus->StatusCode, finalStatus->QueryType,
                            finalStatus->Issues, finalStatus->TransientIssues));
     }
@@ -919,7 +919,7 @@ private:
     void Handle(NActors::NMon::TEvHttpInfo::TPtr& ev) {
         YDB_LOG_CRIT("Unimplemented");
         TStringStream str;
-        Send(ev->Sender, new NActors::NMon::TEvHttpInfoRes(str.Str()));
+        Send(ev->Sender, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(str.Str()));
     }
 
     template <typename TRequest, typename TResult, typename TEvResult>

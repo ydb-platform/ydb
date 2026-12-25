@@ -42,35 +42,48 @@ NO_RUNTIME()
 SUPPRESSIONS(ubsan.supp)
 
 CFLAGS(
-    -DBSAES_ASM
-    -DCMLL_ASM
-    -DECP_NISTZ256_ASM
     -DENGINESDIR=\"/var/empty/openssl-3.5.8/lib64/engines-3\"
-    -DKECCAK1600_ASM
     -DL_ENDIAN
-    -DMD5_ASM
     -DMODULESDIR=\"/var/empty/openssl-3.5.8/lib64/ossl-modules\"
     -DOPENSSLDIR=\"/var/empty/openssl-3.5.8/etc/ssl\"
-    -DOPENSSL_BN_ASM_MONT
     -DOPENSSL_BUILDING_OPENSSL
-    -DOPENSSL_CPUID_OBJ
-    -DOPENSSL_IA32_SSE2
     -DOPENSSL_PIC
     -DOPENSSL_TLS_SECURITY_LEVEL=0
-    -DOPENSSL_USE_NODELETE
-    -DPOLY1305_ASM
-    -DRC4_ASM
-    -DSHA1_ASM
     -DSTATIC_LEGACY
-    -DVPAES_ASM
-    -DWHIRLPOOL_ASM
     -DZLIB
     -DDSO_NONE
-    -DAESNI_ASM
 )
 
+IF (OS_DARWIN AND ARCH_AARCH64)
+    CFLAGS(
+        -DOPENSSL_NO_AFALGENG
+        -DOPENSSL_NO_KTLS
+        -DOPENSSL_SYS_MACOSX=1
+    )
+ELSE()
+    CFLAGS(
+        -DAESNI_ASM
+        -DBSAES_ASM
+        -DCMLL_ASM
+        -DECP_NISTZ256_ASM
+        -DKECCAK1600_ASM
+        -DMD5_ASM
+        -DOPENSSL_BN_ASM_MONT
+        -DOPENSSL_CPUID_OBJ
+        -DOPENSSL_IA32_SSE2
+        -DOPENSSL_USE_NODELETE
+        -DPOLY1305_ASM
+        -DRC4_ASM
+        -DSHA1_ASM
+        -DVPAES_ASM
+        -DWHIRLPOOL_ASM
+    )
+    SRCS(
+        ../engines/e_afalg.c
+    )
+ENDIF()
+
 SRCS(
-    ../engines/e_afalg.c
     ../engines/e_capi.c
     ../engines/e_padlock.c
     ../providers/baseprov.c
@@ -1074,26 +1087,26 @@ SRCS(
 
 IF (OS_LINUX AND ARCH_AARCH64)
     SRCS(
-        ../asm/aarch64/crypto/aes/aesv8-armx.S
-        ../asm/aarch64/crypto/aes/bsaes-armv8.S
-        ../asm/aarch64/crypto/aes/vpaes-armv8.S
-        ../asm/aarch64/crypto/arm64cpuid.S
-        ../asm/aarch64/crypto/bn/armv8-mont.S
-        ../asm/aarch64/crypto/chacha/chacha-armv8-sve.S
-        ../asm/aarch64/crypto/chacha/chacha-armv8.S
-        ../asm/aarch64/crypto/ec/ecp_nistz256-armv8.S
-        ../asm/aarch64/crypto/ec/ecp_sm2p256-armv8.S
-        ../asm/aarch64/crypto/md5/md5-aarch64.S
-        ../asm/aarch64/crypto/modes/aes-gcm-armv8-unroll8_64.S
-        ../asm/aarch64/crypto/modes/aes-gcm-armv8_64.S
-        ../asm/aarch64/crypto/modes/ghashv8-armx.S
-        ../asm/aarch64/crypto/poly1305/poly1305-armv8.S
-        ../asm/aarch64/crypto/sha/keccak1600-armv8.S
-        ../asm/aarch64/crypto/sha/sha1-armv8.S
-        ../asm/aarch64/crypto/sm3/sm3-armv8.S
-        ../asm/aarch64/crypto/sm4/sm4-armv8.S
-        ../asm/aarch64/crypto/sm4/vpsm4-armv8.S
-        ../asm/aarch64/crypto/sm4/vpsm4_ex-armv8.S
+        ../asm-kept/aarch64/crypto/aes/aesv8-armx.S
+        ../asm-kept/aarch64/crypto/aes/bsaes-armv8.S
+        ../asm-kept/aarch64/crypto/aes/vpaes-armv8.S
+        ../asm-kept/aarch64/crypto/arm64cpuid.S
+        ../asm-kept/aarch64/crypto/bn/armv8-mont.S
+        ../asm-kept/aarch64/crypto/chacha/chacha-armv8-sve.S
+        ../asm-kept/aarch64/crypto/chacha/chacha-armv8.S
+        ../asm-kept/aarch64/crypto/ec/ecp_nistz256-armv8.S
+        ../asm-kept/aarch64/crypto/ec/ecp_sm2p256-armv8.S
+        ../asm-kept/aarch64/crypto/md5/md5-aarch64.S
+        ../asm-kept/aarch64/crypto/modes/aes-gcm-armv8-unroll8_64.S
+        ../asm-kept/aarch64/crypto/modes/aes-gcm-armv8_64.S
+        ../asm-kept/aarch64/crypto/modes/ghashv8-armx.S
+        ../asm-kept/aarch64/crypto/poly1305/poly1305-armv8.S
+        ../asm-kept/aarch64/crypto/sha/keccak1600-armv8.S
+        ../asm-kept/aarch64/crypto/sha/sha1-armv8.S
+        ../asm-kept/aarch64/crypto/sm3/sm3-armv8.S
+        ../asm-kept/aarch64/crypto/sm4/sm4-armv8.S
+        ../asm-kept/aarch64/crypto/sm4/vpsm4-armv8.S
+        ../asm-kept/aarch64/crypto/sm4/vpsm4_ex-armv8.S
         aes/aes_cbc.c
         aes/aes_core.c
         armcap.c
@@ -1156,6 +1169,59 @@ ELSEIF (OS_LINUX AND ARCH_X86_64)
         ../asm/linux/crypto/x86_64cpuid.s
         ../asm/linux/engines/e_padlock-x86_64.s
         bn/asm/x86_64-gcc.c
+    )
+ELSEIF (OS_DARWIN AND ARCH_AARCH64)
+    CFLAGS(
+        -DBSAES_ASM
+        -DECP_NISTZ256_ASM
+        -DECP_SM2P256_ASM
+        -DKECCAK1600_ASM
+        -DMD5_ASM
+        -DOPENSSL_BN_ASM_MONT
+        -DOPENSSL_CPUID_OBJ
+        -DOPENSSL_SM3_ASM
+        -DPOLY1305_ASM
+        -DSHA1_ASM
+        -DSHA256_ASM
+        -DSHA512_ASM
+        -DSM4_ASM
+        -DVPAES_ASM
+        -DVPSM4_ASM
+    )
+    SRCS(
+        ../asm-kept/darwin-arm64/crypto/aes/aesv8-armx.S
+        ../asm-kept/darwin-arm64/crypto/aes/bsaes-armv8.S
+        ../asm-kept/darwin-arm64/crypto/aes/vpaes-armv8.S
+        ../asm-kept/darwin-arm64/crypto/arm64cpuid.S
+        ../asm-kept/darwin-arm64/crypto/bn/armv8-mont.S
+        ../asm-kept/darwin-arm64/crypto/chacha/chacha-armv8-sve.S
+        ../asm-kept/darwin-arm64/crypto/chacha/chacha-armv8.S
+        ../asm-kept/darwin-arm64/crypto/ec/ecp_nistz256-armv8.S
+        ../asm-kept/darwin-arm64/crypto/ec/ecp_sm2p256-armv8.S
+        ../asm-kept/darwin-arm64/crypto/md5/md5-aarch64.S
+        ../asm-kept/darwin-arm64/crypto/modes/aes-gcm-armv8-unroll8_64.S
+        ../asm-kept/darwin-arm64/crypto/modes/aes-gcm-armv8_64.S
+        ../asm-kept/darwin-arm64/crypto/modes/ghashv8-armx.S
+        ../asm-kept/darwin-arm64/crypto/poly1305/poly1305-armv8.S
+        ../asm-kept/darwin-arm64/crypto/sha/keccak1600-armv8.S
+        ../asm-kept/darwin-arm64/crypto/sha/sha1-armv8.S
+        ../asm-kept/darwin-arm64/crypto/sha/sha256-armv8.S
+        ../asm-kept/darwin-arm64/crypto/sha/sha512-armv8.S
+        ../asm-kept/darwin-arm64/crypto/sm3/sm3-armv8.S
+        ../asm-kept/darwin-arm64/crypto/sm4/sm4-armv8.S
+        ../asm-kept/darwin-arm64/crypto/sm4/vpsm4-armv8.S
+        ../asm-kept/darwin-arm64/crypto/sm4/vpsm4_ex-armv8.S
+        aes/aes_cbc.c
+        aes/aes_core.c
+        armcap.c
+        bn/bn_asm.c
+        camellia/camellia.c
+        camellia/cmll_cbc.c
+        ec/ecp_sm2p256.c
+        ec/ecp_sm2p256_table.c
+        rc4/rc4_enc.c
+        rc4/rc4_skey.c
+        whrlpool/wp_block.c
     )
 ENDIF()
 

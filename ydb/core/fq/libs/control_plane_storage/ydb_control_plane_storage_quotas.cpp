@@ -112,7 +112,7 @@ void TYdbControlPlaneStorageActor::Handle(TEvQuotaService::TQuotaUsageRequest::T
 
     Exec(DbPool, executable, TablePathPrefix).Apply([quotas = Quotas, executable, actorSystem = NActors::TActivationContext::ActorSystem(),
                                                         selfId = SelfId()](const auto& future) {
-        actorSystem->Send(selfId, new TEvents::TEvCallback([quotas, executable, future, actorSystem, selfId]() {
+        actorSystem->Send(selfId, NActors::NewEvent<TEvents::TEvCallback>([quotas, executable, future, actorSystem, selfId]() {
             auto issues = GetIssuesFromYdbStatus(executable, future);
             if (issues) {
                 for (auto& it : quotas->Requests) {

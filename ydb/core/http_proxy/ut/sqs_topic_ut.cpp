@@ -1447,6 +1447,25 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
             UNIT_ASSERT_VALUES_EQUAL(messages[1].GetData(), "");
         }
 
+        Y_UNIT_TEST_F(TestSendMessageZeroDelayOverridesConsumerDelay, TFixture) {
+            auto driver = MakeDriver(*this);
+            const TSqsTopicPaths path;
+
+            NYdb::NTopic::TCreateTopicSettings settings;
+            settings.BeginAddSharedConsumer(path.ConsumerName)
+                .KeepMessagesOrder(false)
+                .ReceiveMessageDelay(TDuration::Minutes(10))
+                .EndAddConsumer();
+            UNIT_ASSERT(CreateTopic(driver, path.TopicName, settings));
+
+            SendMessage({{"QueueUrl", path.QueueUrl}, {"MessageBody", "consumer-delay"}});
+            SendMessage({{"QueueUrl", path.QueueUrl}, {"MessageBody", "zero-delay"}, {"DelaySeconds", 0}});
+
+            auto json = ReceiveMessage({{"QueueUrl", path.QueueUrl}, {"WaitTimeSeconds", 10}, {"MaxNumberOfMessages", 10}});
+            UNIT_ASSERT_VALUES_EQUAL(json["Messages"].GetArray().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(json["Messages"][0]["Body"].GetString(), "zero-delay");
+        }
+
         TString FormatCounterLabels(const TVector<std::pair<TString, TString>>& labels) {
             TStringBuilder out;
             for (size_t i = 0; i < labels.size(); ++i) {

@@ -49,17 +49,16 @@ void TKafkaDescribeGroupsActor::Bootstrap(const NActors::TActorContext& ctx) {
             StartKqpSession(ctx);
         }
         Become(&TKafkaDescribeGroupsActor::StateWork);
-        auto wakeup = std::make_unique<TEvents::TEvWakeup>();
         ctx.ActorSystem()->Schedule(
             TDuration::Seconds(WAIT_REQUESTS_SECONDS),
-            new IEventHandle(SelfId(), SelfId(), wakeup.release())
+            IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvents::TEvWakeup>())
         );
     } else {
         YDB_LOG_ERROR("No EnableKafkaNativeBalancing FeatureFlag set",
             {LogPrefix()});
         TDescribeGroupsResponseData groupsDescriptionResponseWithError;
         Send(Context->ConnectionId,
-            new TEvKafka::TEvResponse(CorrelationId,
+            NActors::NewEvent<TEvKafka::TEvResponse>(CorrelationId,
             std::make_shared<TDescribeGroupsResponseData>(std::move(groupsDescriptionResponseWithError)),
             EKafkaErrors::UNSUPPORTED_VERSION));
     }
@@ -110,7 +109,7 @@ void TKafkaDescribeGroupsActor::Handle(TEvents::TEvWakeup::TPtr&, const TActorCo
         {LogPrefix()},
         {"timeout", WAIT_REQUESTS_SECONDS});
     Send(Context->ConnectionId,
-        new TEvKafka::TEvResponse(CorrelationId, BuildResponse(), EKafkaErrors::REQUEST_TIMED_OUT));
+        NActors::NewEvent<TEvKafka::TEvResponse>(CorrelationId, BuildResponse(), EKafkaErrors::REQUEST_TIMED_OUT));
     Die(ctx);
 }
 
@@ -147,7 +146,7 @@ void TKafkaDescribeGroupsActor::HandleSelectResponse(const NKqp::TEvKqp::TEvQuer
     ParseGroupDescriptionMetadata(response);
     auto responseDescribeGroups = BuildResponse();
     Send(Context->ConnectionId,
-        new TEvKafka::TEvResponse(CorrelationId, responseDescribeGroups,
+        NActors::NewEvent<TEvKafka::TEvResponse>(CorrelationId, responseDescribeGroups,
                                     EKafkaErrors::NONE_ERROR));
     Die(ctx);
 }
@@ -270,7 +269,7 @@ void TKafkaDescribeGroupsActor::SendToKqpDescribeGroupsMetadataRequest(const TAc
     if (DescribeGroupsRequestData->Groups.size() == 0) {
         auto response = BuildResponse();
         Send(Context->ConnectionId,
-            new TEvKafka::TEvResponse(CorrelationId,
+            NActors::NewEvent<TEvKafka::TEvResponse>(CorrelationId,
                                 response,
                                 EKafkaErrors::NONE_ERROR));
         Die(ctx);
@@ -302,7 +301,7 @@ void TKafkaDescribeGroupsActor::SendFailResponse(EKafkaErrors errorCode, const s
     }
 
     Send(Context->ConnectionId,
-        new TEvKafka::TEvResponse(CorrelationId,
+        NActors::NewEvent<TEvKafka::TEvResponse>(CorrelationId,
             std::make_shared<TDescribeGroupsResponseData>(std::move(response)),
             errorCode));
 }

@@ -618,7 +618,7 @@ protected:
             if (const auto input = top.Input().Maybe<TDqCnUnionAll>()) {
                 const auto connection = input.Cast();
                 const auto stage = connection.Output().Stage().Cast<TDqStage>();
-                const auto isSingleHnswSearch = [&] {
+                const auto isSingleVectorSearch = [&] {
                     if (stage.Inputs().Size() != 1 || !stage.Inputs().Item(0).Maybe<TKqpCnVectorSearch>()) {
                         return false;
                     }
@@ -628,14 +628,16 @@ protected:
                     }
                     const auto& table = KqpCtx.Tables->ExistingTable(KqpCtx.Cluster, search.Table().Path());
                     const auto index = table.Metadata->GetIndex(search.Index().Value());
-                    // Unprefixed HNSW connections are constructed with a
+                    // Unprefixed vector connections are constructed with a
                     // single-row target producer. Projection and precompute
                     // normalization can rebuild its program and settings, so
                     // use that connection contract rather than a syntax shape
                     // or the earlier partition-mode marker.
-                    return index.second && index.second->Type == TIndexDescription::EType::GlobalSyncHnsw;
+                    return index.second && (index.second->Type == TIndexDescription::EType::GlobalSyncHnsw
+                        || (index.second->Type == TIndexDescription::EType::GlobalSyncVectorKMeansTree
+                            && search.ScoreColumn().IsValid()));
                 };
-                if (isSingleHnswSearch()
+                if (isSingleVectorSearch()
                         && IsSingleConsumerConnection(connection, *getParents(), IsGlobal)
                         && CanPushDqExpr(top.Count(), connection)
                         && CanPushDqExpr(top.KeySelectorLambda(), connection)) {

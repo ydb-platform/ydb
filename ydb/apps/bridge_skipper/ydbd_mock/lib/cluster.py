@@ -103,7 +103,7 @@ class PileInstance:
     # ----- lifecycle -----
 
     async def start(self) -> None:
-        loaded = self.replica.load()
+        loaded = self.replica.load(self.names)
         if not loaded:
             self.replica.save()  # persist the bootstrap snapshot, so a restart finds it
         self.tracker.reset_from(self.replica.state)
@@ -314,38 +314,37 @@ class PileInstance:
     async def admin_lifecycle(self, kind: str, name: str = "", accepted=None, committed=None) -> Outcome:
         epoch = self._reset_epoch
 
-        async def run():
-            outcome = await self._commit_loop(
-                lambda cur: lifecycle.start(cur, kind, name, self.names), kind,
-                self.timings.quorum_fail_delay, reset_epoch=epoch, accepted=accepted)
-            if not outcome.ok:
-                return outcome
-            if committed is not None:
-                await committed()
-            if kind == "convert":
-                return outcome
-            while True:
-                if epoch != self._reset_epoch:
-                    return Outcome(error=MockError(model.INTERNAL_ERROR, "mock: operation interrupted by reset"))
-                state = self.state
-                pending = state.pending_pile_operation
-                same_pile_pending = pending and pending["pile_name"] == name
-                registered = name in state.registered_names(self.names)
-                stored = state.stored(self.names.index(name))
-                finished = (registered and stored != Stored.INACTIVE if kind == "add"
-                            else not registered or stored == Stored.INACTIVE)
-                if state.bridged and not same_pile_pending and finished:
-                    return Outcome(state=state.copy())
-                if same_pile_pending and pending.get("error_reason"):
-                    what = ("Pile is added to the cluster, but its parts of storage groups can't be created"
-                            if kind == "add" else "Pile is being removed from the cluster, but its parts of storage groups can't be deleted")
-                    return Outcome(error=MockError(
-                        model.GENERIC_ERROR, "%s (this is retried until it succeeds): %s" % (
-                            what, pending["error_reason"])))
-                changed = self._state_changed
-                await changed.wait()
-
-        return await asyncio.shield(self._spawn(run()))
+        # A deadline must not interrupt the proposal, but only the caller waits for followups.
+        proposal = self._commit_loop(
+            lambda cur: lifecycle.start(cur, kind, name, self.names), kind,
+            self.timings.quorum_fail_delay, reset_epoch=epoch, accepted=accepted)
+        outcome = await asyncio.shield(self._spawn(proposal))
+        if not outcome.ok:
+            return outcome
+        if committed is not None:
+            await committed()
+        if kind == "convert":
+            return outcome
+        while True:
+            if epoch != self._reset_epoch:
+                return Outcome(error=MockError(model.INTERNAL_ERROR, "mock: operation interrupted by reset"))
+            state = self.state
+            pending = state.pending_pile_operation
+            same_pile_pending = pending and pending["pile_name"] == name
+            registered = name in state.registered_names(self.names)
+            stored = state.stored(self.names.index(name))
+            finished = (registered and stored != Stored.INACTIVE if kind == "add"
+                        else not registered or stored == Stored.INACTIVE)
+            if state.bridged and not same_pile_pending and finished:
+                return Outcome(state=state.copy())
+            if same_pile_pending and pending.get("error_reason"):
+                what = ("Pile is added to the cluster, but its parts of storage groups can't be created"
+                        if kind == "add" else "Pile is being removed from the cluster, but its parts of storage groups can't be deleted")
+                return Outcome(error=MockError(
+                    model.GENERIC_ERROR, "%s (this is retried until it succeeds): %s" % (
+                        what, pending["error_reason"])))
+            changed = self._state_changed
+            await changed.wait()
 
     async def configure_topology(self, values: dict) -> Outcome:
         # Validate before enqueueing the proposal and repeat against the eventual snapshot.
@@ -562,7 +561,7 @@ class PileInstance:
         try:
             raw = await self._call(peer, "state", {})
             snap = ClusterState.from_json(raw)
-            snap.validate(len(self.names))
+            snap.validate(len(self.names), self.names)
         except (PeerError, KeyError, ValueError):
             return False
         if reset_epoch != self._reset_epoch:
@@ -586,7 +585,7 @@ class PileInstance:
         self.tracker.on_commit(old, new)
         changed = [self.names[i] for i in model.changed_piles(old, new)]
         self.events.append(
-            "commit", cause=cause, via=via, origin=origin, generation=new.generation,
+            "commit", cause=cause, via=via, origin=origin, generation=new.generation, revision=new.revision,
             before=self.vector(old), after=self.vector(new), changed=changed,
             stored=[model.Stored(x).name for x in new.per_pile])
         self._rearm()
@@ -714,7 +713,7 @@ class PileInstance:
     def _peer_snapshot(self, payload: dict) -> ClusterState:
         """The snapshot of a peer request. A malformed one is the sender's error: nothing is changed."""
         snapshot = ClusterState.from_json(payload["snapshot"])
-        snapshot.validate(len(self.names))
+        snapshot.validate(len(self.names), self.names)
         return snapshot
 
     # ----- heartbeat, anti-entropy -----

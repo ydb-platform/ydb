@@ -431,7 +431,7 @@ void TICStorageTransportActor::HandleRegisterPersistentBufferResult(
         // lifetime or revive a registration after its removal.
         ctx.Schedule(
             TDuration::MilliSeconds(100),
-            new TEvents::TEvWakeup(ev->Cookie));
+            NActors::NewEvent<TEvents::TEvWakeup>(ev->Cookie));
         return;
     }
     if (result.GetStatus() != TStatus::OK &&
@@ -1563,7 +1563,7 @@ void TICStorageTransportActor::PassAway()
         if (nodeId != SelfId().NodeId()) {
             Send(
                 TActivationContext::InterconnectProxy(nodeId),
-                std::make_unique<TEvents::TEvUnsubscribe>().release());
+                NActors::NewEvent<TEvents::TEvUnsubscribe>());
         }
     }
     ICSubscribedNodes.clear();

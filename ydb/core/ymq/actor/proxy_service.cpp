@@ -2,7 +2,6 @@
 #include "executor.h"
 #include "log.h"
 #include "service.h"
-#include "queue_leader.h"
 #include "params.h"
 #include "proxy_service.h"
 #include "serviceid.h"
@@ -20,7 +19,6 @@
 #include <queue>
 
 using namespace NKikimrTxUserProxy;
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 
@@ -56,6 +54,10 @@ void TSqsProxyService::Bootstrap() {
 }
 
 void TSqsProxyService::HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
+    ev->Get()->Call();
+}
+
+void TSqsProxyService::HandleYqlExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
     ev->Get()->Call();
 }
 
@@ -160,6 +162,7 @@ void TSqsProxyService::RequestLeaderNode(const TString& reqId, const TString& us
 STATEFN(TSqsProxyService::StateFunc) {
     switch (ev->GetTypeRewrite()) {
         hFunc(TSqsEvents::TEvExecuted,              HandleExecuted);
+        hFunc(TSqsEvents::TEvYqlExecuted,           HandleYqlExecuted);
         hFunc(TSqsEvents::TEvSqsRequest,            HandleSqsRequest); // request to queue leader node (proxied) // creates request worker and calls it
         hFunc(TSqsEvents::TEvProxySqsRequest,       HandleProxySqsRequest); // request from proxy on our node // proxies request to queue leader node (TEvSqsRequest)
         hFunc(TSqsEvents::TEvSqsResponse,           HandleSqsResponse); // response from other node on TEvSqsRequest // sends response to source proxy on our node

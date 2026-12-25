@@ -1,5 +1,6 @@
 #include "defs.h"
 #include "dsproxy_env_mock_ut.h"
+#include "dsproxy_test_state_ut.h"
 #include "dsproxy_vdisk_mock_ut.h"
 
 #include <ydb/core/testlib/basics/runtime.h>
@@ -39,6 +40,94 @@ Y_UNIT_TEST(CloneKeepsIndexRestoreMissingBlobReportingFlag) {
 
         const TEvBlobStorage::TEvGet clone(TEvBlobStorage::CloneEventPolicy, request);
         UNIT_ASSERT_VALUES_EQUAL(clone.DoNotReportIndexRestoreGetMissingBlobs, suppressReport);
+    }
+}
+
+Y_UNIT_TEST(MalformedGetReplies) {
+    auto check = [](const std::function<void(NKikimrBlobStorage::TEvVGetResult&)>& change) {
+        for (auto erasure : {TErasureType::ErasureNone, TErasureType::Erasure4Plus2Block}) {
+            TActorSystemStub actorSystemStub;
+            TGroupMock group(0, erasure, 1, TBlobStorageGroupType(erasure).BlobSubgroupSize(), 1);
+            const TString data(128, 'x');
+            const TLogoBlobID id(123456, 1, 1, 0, data.size(), 0);
+            group.Put(id, data);
+            TEvBlobStorage::TEvGet request(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead);
+            request.ReportDetailedPartMap = true;
+            TGetImpl impl(group.GetInfo(), group.MakeGroupQueues(), &request, nullptr, TAccelerationParams{});
+            TLogContext logCtx(NKikimrServices::BS_PROXY_GET, false);
+            logCtx.LogAcc.IsLogEnabled = false;
+            TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> gets;
+            TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> puts;
+            auto result = impl.GenerateInitialRequests(logCtx, gets);
+            bool changed = false;
+            while (!result) {
+                UNIT_ASSERT(!gets.empty());
+                auto get = std::move(gets.front());
+                gets.pop_front();
+                TEvBlobStorage::TEvVGetResult reply;
+                group.OnVGet(*get, reply);
+                if (!changed && reply.Record.GetResult(0).GetStatus() == NKikimrProto::OK) {
+                    change(reply.Record);
+                    changed = true;
+                }
+                impl.OnVGetResult(logCtx, reply, gets, puts, result);
+            }
+            UNIT_ASSERT(changed);
+            if (erasure == TErasureType::ErasureNone) {
+                UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Status, NKikimrProto::ERROR);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Status, NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Buffer.ConvertToString(), data);
+            }
+        }
+    };
+    check([](auto& r) { r.ClearResult(); });
+    check([](auto& r) { r.MutableResult(0)->ClearStatus(); });
+    check([](auto& r) { r.MutableResult(0)->ClearBlobID(); });
+    check([](auto& r) { r.MutableResult(0)->SetStatus(NKikimrProto::ALREADY); });
+    check([](auto& r) { r.MutableResult(0)->SetShift(ui64(1) << 32); });
+    check([](auto& r) { r.MutableResult(0)->SetCookie(Max<ui64>()); });
+    check([](auto& r) { r.MutableResult(0)->SetBufferData(""); });
+    check([](auto& r) { r.MutableResult(0)->SetBufferData(TString(129, 'x')); });
+    for (ui32 part : {0, 7}) {
+        check([&](auto& r) {
+            auto* item = r.MutableResult(0);
+            LogoBlobIDFromLogoBlobID(TLogoBlobID(LogoBlobIDFromLogoBlobID(item->GetBlobID()), part), item->MutableBlobID());
+        });
+    }
+}
+
+Y_UNIT_TEST(InvalidPayloadIndexCountsAsDiskError) {
+    TTestBasicRuntime runtime;
+    SetupRuntime(runtime);
+    TDSProxyEnv env;
+    env.Configure(runtime, TErasureType::Erasure4Plus2Block, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+    TTestState state(runtime, env.Info);
+    const TLogoBlobID id(123456, 1, 1, 0, state.BlobSize, 0);
+    state.GetGroupMock().Put(id, state.BlobData);
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+        state.CreateGetRequest({id}, false)->Release().Release()));
+    for (bool changed = false;;) {
+        TAutoPtr<IEventHandle> handle;
+        auto [vget, result] = runtime.GrabEdgeEventsRethrow<TEvBlobStorage::TEvVGet, TEvBlobStorage::TEvGetResult>(handle);
+        if (result) {
+            UNIT_ASSERT(changed);
+            UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Buffer.ConvertToString(), state.BlobData);
+            break;
+        }
+        UNIT_ASSERT(vget);
+        TEvBlobStorage::TEvVGet::TPtr request(static_cast<TEventHandle<TEvBlobStorage::TEvVGet>*>(handle.Release()));
+        auto reply = state.CreateEventResultPtr(request, NKikimrProto::UNKNOWN);
+        state.GetGroupMock().OnVGet(*request->Get(), *reply->Get());
+        if (!std::exchange(changed, true)) {
+            auto* item = reply->Get()->Record.MutableResult(0);
+            UNIT_ASSERT_VALUES_EQUAL(item->GetStatus(), NKikimrProto::OK);
+            item->ClearBufferData();
+            item->SetPayloadId(reply->Get()->GetPayloadCount());
+        }
+        runtime.Send(reply.Release());
     }
 }
 
@@ -107,6 +196,58 @@ Y_UNIT_TEST(Mirror3dcBatchGetKeepsPerBlobErrors) {
             } else {
                 UNIT_ASSERT_VALUES_EQUAL(result->Responses[1].Buffer.ConvertToString(), data);
             }
+        }
+    }
+}
+
+TEvBlobStorage::TEvGetResult::TResponse CheckPhantom(TGroupMock& group, const TLogoBlobID& id, ui64 unfencedDisks) {
+    TArrayHolder<TEvBlobStorage::TEvGet::TQuery> queries(new TEvBlobStorage::TEvGet::TQuery[1]);
+    queries[0].Set(id);
+    TEvBlobStorage::TEvGet request(queries, 1, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
+    request.PhantomCheck = true;
+    request.PhantomCheckUnfencedDisks = unfencedDisks;
+    TGetImpl getImpl(group.GetInfo(), group.MakeGroupQueues(), &request, nullptr, TAccelerationParams{});
+    TLogContext logCtx(NKikimrServices::BS_PROXY_GET, false);
+    logCtx.LogAcc.IsLogEnabled = false;
+    TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> gets;
+    auto result = getImpl.GenerateInitialRequests(logCtx, gets);
+    while (!result) {
+        UNIT_ASSERT(!gets.empty());
+        const auto get = std::move(gets.front());
+        gets.pop_front();
+        TEvBlobStorage::TEvVGetResult reply;
+        group.OnVGet(*get, reply);
+        TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> puts;
+        getImpl.OnVGetResult(logCtx, reply, gets, puts, result);
+        UNIT_ASSERT(puts.empty());
+    }
+    UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::OK);
+    UNIT_ASSERT_VALUES_EQUAL(result->ResponseSz, 1);
+    const auto restarted = getImpl.RestartQuery(1); // takes the queries away
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<const TEvBlobStorage::TEvGet&>(*restarted).PhantomCheckUnfencedDisks, unfencedDisks);
+    return result->Responses[0];
+}
+
+Y_UNIT_TEST(PhantomCheckDoesNotTrustAbsenceOnUnfencedDisks) {
+    TActorSystemStub actorSystemStub;
+    const TString data(1024, 'X');
+    const TLogoBlobID id(1, 1, 1, 0, data.size(), 0);
+    for (const auto [erasure, realms, domains, numPresent, numToRestore] : {
+            std::tuple{TErasureType::Erasure4Plus2Block, 1u, 8u, 3u, 1u},
+            {TErasureType::Erasure4Plus2Block, 1u, 8u, 2u, 2u},
+            {TErasureType::ErasureMirror3dc, 3u, 3u, 0u, 1u}}) {
+        TGroupMock group(0, erasure, domains, realms, 1);
+        const auto info = group.GetInfo();
+        for (ui32 idx = 0; idx < numPresent; ++idx) {
+            group.PutPartAtSlot(id, idx, idx + 1, data);
+        }
+        ui64 unfencedDisks = 0;
+        for (ui32 numUnfenced = 0; numUnfenced <= numToRestore; ++numUnfenced) {
+            const auto response = CheckPhantom(group, id, unfencedDisks);
+            UNIT_ASSERT_VALUES_EQUAL(response.Status, numUnfenced < numToRestore ? NKikimrProto::NODATA : NKikimrProto::ERROR);
+            UNIT_ASSERT(response.LooksLikePhantom.value());
+            const ui32 idxInSubgroup = numPresent + numUnfenced;
+            unfencedDisks |= ui64(1) << info->GetOrderNumber(info->GetVDiskInSubgroup(idxInSubgroup, id.Hash()));
         }
     }
 }

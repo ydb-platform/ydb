@@ -72,17 +72,17 @@ Y_UNIT_TEST_SUITE(TAccessServiceTest) {
         TAutoPtr<IEventHandle> handle;
         setup.AccessServiceMock.AuthenticateData["good1"].Response.mutable_subject()->mutable_user_account()->set_id("1234");
 
-        auto request = MakeHolder<NCloud::TEvAccessService::TEvAuthenticateRequest>();
+        auto request = THolder(NActors::NewEvent<NCloud::TEvAccessService::TEvAuthenticateRequest>());
         request->Request.set_iam_token("bad1");
-        setup.GetRuntime()->Send(new IEventHandle(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
+        setup.GetRuntime()->Send(IEventHandle::Create(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
         auto result = setup.GetRuntime()->GrabEdgeEvent<NCloud::TEvAccessService::TEvAuthenticateResponse>(handle);
         UNIT_ASSERT(result);
         UNIT_ASSERT(!result->Status.Ok());
         UNIT_ASSERT_VALUES_EQUAL(result->Status.Msg, "Permission Denied");
 
-        request = MakeHolder<NCloud::TEvAccessService::TEvAuthenticateRequest>();
+        request = THolder(NActors::NewEvent<NCloud::TEvAccessService::TEvAuthenticateRequest>());
         request->Request.set_iam_token("good1");
-        setup.GetRuntime()->Send(new IEventHandle(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
+        setup.GetRuntime()->Send(IEventHandle::Create(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
         result = setup.GetRuntime()->GrabEdgeEvent<NCloud::TEvAccessService::TEvAuthenticateResponse>(handle);
         UNIT_ASSERT(result);
         UNIT_ASSERT(result->Status.Ok());
@@ -98,11 +98,11 @@ Y_UNIT_TEST_SUITE(TAccessServiceTest) {
         TAutoPtr<IEventHandle> handle;
         setup.AccessServiceMock.AuthorizeData["user1-something.read-test_folder"].Response.mutable_subject()->mutable_user_account()->set_id("user1");
 
-        auto request = MakeHolder<NCloud::TEvAccessService::TEvAuthorizeRequest>();
+        auto request = NActors::MakeEventUnique<NCloud::TEvAccessService::TEvAuthorizeRequest>();
         request->Request.set_iam_token("user1");
         request->Request.add_resource_path()->set_id("test_folder");
         request->Request.set_permission("something.read");
-        setup.GetRuntime()->Send(new IEventHandle(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
+        setup.GetRuntime()->Send(IEventHandle::Create(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.release()));
         auto result = setup.GetRuntime()->GrabEdgeEvent<NCloud::TEvAccessService::TEvAuthorizeResponse>(handle);
         UNIT_ASSERT(result);
         UNIT_ASSERT(result->Status.Ok());
@@ -118,7 +118,7 @@ Y_UNIT_TEST_SUITE(TAccessServiceTest) {
         TAutoPtr<IEventHandle> handle;
         setup.AccessServiceMock.AuthorizeData["user1-something.read-test_folder_1"].Response.mutable_subject()->mutable_user_account()->set_id("user1");
 
-        auto request = MakeHolder<NCloud::TEvAccessService::TEvBulkAuthorizeRequest>();
+        auto request = NActors::MakeEventUnique<NCloud::TEvAccessService::TEvBulkAuthorizeRequest>();
         request->Request.set_iam_token("user1");
         auto* action1 = request->Request.mutable_actions()->add_items();
         action1->add_resource_path()->set_id("test_folder_1");
@@ -127,7 +127,7 @@ Y_UNIT_TEST_SUITE(TAccessServiceTest) {
         action2->add_resource_path()->set_id("test_folder_2");
         action2->set_permission("something.write");
         request->Request.set_result_filter(yandex::cloud::priv::accessservice::v2::BulkAuthorizeRequest::ALL_FAILED);
-        setup.GetRuntime()->Send(new IEventHandle(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
+        setup.GetRuntime()->Send(IEventHandle::Create(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.release()));
         auto result = setup.GetRuntime()->GrabEdgeEvent<NCloud::TEvAccessService::TEvBulkAuthorizeResponse>(handle);
         UNIT_ASSERT(result);
         UNIT_ASSERT(result->Status.Ok());
@@ -149,10 +149,10 @@ Y_UNIT_TEST_SUITE(TAccessServiceTest) {
         req.Response.mutable_subject()->mutable_user_account()->set_id("1234");
         req.RequireRequestId = true;
 
-        auto request = MakeHolder<NCloud::TEvAccessService::TEvAuthenticateRequest>();
+        auto request = NActors::MakeEventUnique<NCloud::TEvAccessService::TEvAuthenticateRequest>();
         request->Request.set_iam_token("token");
         request->RequestId = "trololo";
-        setup.GetRuntime()->Send(new IEventHandle(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.Release()));
+        setup.GetRuntime()->Send(IEventHandle::Create(setup.AccessServiceActor->SelfId(), setup.EdgeActor, request.release()));
         auto result = setup.GetRuntime()->GrabEdgeEvent<NCloud::TEvAccessService::TEvAuthenticateResponse>(handle);
         UNIT_ASSERT(result);
         UNIT_ASSERT(result->Status.Ok());

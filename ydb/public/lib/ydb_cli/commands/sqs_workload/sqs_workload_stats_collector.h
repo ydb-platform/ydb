@@ -2,6 +2,8 @@
 
 #include "sqs_workload_stats.h"
 
+#include <util/generic/function_ref.h>
+#include <util/stream/output.h>
 #include <util/thread/lfqueue.h>
 #include <ydb/public/lib/ydb_cli/common/command.h>
 
@@ -13,9 +15,11 @@ namespace NYdb::NConsoleClient {
                                    bool quiet, bool printTimestamp,
                                    ui32 windowDurationSec, ui32 totalDurationSec,
                                    ui32 warmupSec, double percentile,
-                                   std::shared_ptr<std::atomic_bool> errorFlag);
+                                   std::shared_ptr<std::atomic_bool> errorFlag,
+                                   IOutputStream& output = Cout);
 
-        void PrintWindowStatsLoop(std::shared_ptr<std::atomic_bool> finishedFlag);
+        void PrintWindowStatsLoop(TInstant startTime, TInstant stopTime,
+                                  TFunctionRef<bool(TInstant)> waitForCompletion, TFunctionRef<TInstant()> now = &Now);
 
         void PrintHeader(bool total = false) const;
         void PrintTotalStats() const;
@@ -59,8 +63,8 @@ namespace NYdb::NConsoleClient {
         template <typename T>
         void AddEvent(THolder<TAutoLockFreeQueue<T>>& queue, const T& event);
 
-        void PrintWindowStats(ui32 windowIt);
-        void PrintStats(TMaybe<ui32> windowIt) const;
+        void PrintWindowStats(ui32 windowIt, double seconds);
+        void PrintStats(TMaybe<ui32> windowIt, double seconds) const;
 
         size_t WriterCount;
         size_t ReaderCount;
@@ -100,6 +104,7 @@ namespace NYdb::NConsoleClient {
         double Percentile;
 
         std::shared_ptr<std::atomic_bool> ErrorFlag;
+        IOutputStream& Output;
 
         THolder<TSqsWorkloadStats> WindowStats;
         TSqsWorkloadStats TotalStats;

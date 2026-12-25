@@ -134,12 +134,18 @@ ENameserviceNodesOverride ReplaceUnmanagedKinds(const NKikimrConfig::TAppConfig&
 class TLegacyValidators
     : public IConfigValidator
 {
+    const NConfig::EConfigValidationMode Mode;
+
 public:
+    explicit TLegacyValidators(NConfig::EConfigValidationMode mode)
+        : Mode(mode)
+    {}
+
     EValidationResult ValidateConfig(
         const NKikimrConfig::TAppConfig& config,
         std::vector<TString>& msg) const override
     {
-        auto res = NKikimr::NConfig::ValidateConfig(config, msg);
+        auto res = NKikimr::NConfig::ValidateConfig(config, msg, Mode);
         switch (res) {
             case NKikimr::NConfig::EValidationResult::Ok:
                 return EValidationResult::Ok;
@@ -157,8 +163,13 @@ public:
         return {{"/nbs_config", "/grpc_config", "/client_certificate_authorization", "/feature_flags"}};
     }
 
-    TDefaultConfigSwissKnife() {
-        Validators["LegacyValidators"] = MakeSimpleShared<TLegacyValidators>();
+    explicit TDefaultConfigSwissKnife(NConfig::EConfigValidationMode mode = NConfig::EConfigValidationMode::Proposed) {
+        Validators["LegacyValidators"] = MakeSimpleShared<TLegacyValidators>(mode);
+    }
+
+    EValidationResult ValidateStartupConfig(const NKikimrConfig::TAppConfig& config,
+            std::vector<TString>& msg) const override {
+        return TDefaultConfigSwissKnife(NConfig::EConfigValidationMode::Startup).ValidateConfig(config, msg);
     }
 
     bool VerifyReplaceRequest(const Ydb::Config::ReplaceConfigRequest&, Ydb::StatusIds::StatusCode&, NYql::TIssues&) const override {

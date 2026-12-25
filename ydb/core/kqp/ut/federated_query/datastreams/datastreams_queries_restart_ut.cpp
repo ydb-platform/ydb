@@ -2,6 +2,7 @@
 
 #include <ydb/core/fq/libs/ydb/ydb.h>
 #include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/kqp/script_executions/run_script_actor/kqp_run_script_actor.h>
 #include <ydb/core/kqp/ut/federated_query/common/common.h>
 
 #include <ydb/library/testlib/s3_recipe_helper/s3_recipe_helper.h>
@@ -227,6 +228,78 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreamsQueriesRestart) {
         WriteTopicMessage("pgPolicyInput", R"({"value": "after"})");
         ReadTopicMessages("pgPolicyOutput", { "after" }, restartTime);
         ExecQuery("DROP STREAMING QUERY pgPolicyQuery");
+    }
+
+    Y_UNIT_TEST_F(RejectRestartWithPgKeyBound, TStreamingTestFixture) {
+        auto* flags = SetupAppConfig().MutableFeatureFlags();
+        flags->SetDisablePgCompatibility(false);
+        flags->SetEnableTablePgTypes(true);
+        ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
+        CreateScopedTopic("pgLookupInput");
+        CreateScopedTopic("pgLookupOutput");
+        CreatePqSource("pgLookupSource");
+        ExecQuery(R"(
+            CREATE TABLE pgLookupTable (Key PgInt4 NOT NULL, Value String NOT NULL, PRIMARY KEY (Key));
+        )");
+        ExecQuery(R"(
+            UPSERT INTO pgLookupTable (Key, Value) VALUES (41p, "skip"), (42p, "suffix");
+        )");
+        ExecQuery(R"(
+            CREATE STREAMING QUERY pgLookupQuery AS
+            DO BEGIN
+                $suffix = SELECT Value FROM pgLookupTable WHERE Key > 41p;
+                INSERT INTO pgLookupSource.pgLookupOutput
+                SELECT Unwrap(Data || $suffix) FROM pgLookupSource.pgLookupInput;
+            END DO;
+        )");
+        WriteTopicMessage("pgLookupInput", "before");
+        ReadTopicMessage("pgLookupOutput", "beforesuffix");
+
+        const auto checkpointId = GetStreamingQueryCheckpointId("pgLookupQuery");
+        WaitCheckpointUpdate(checkpointId);
+        TStringBuf executionId(checkpointId);
+        UNIT_ASSERT(executionId.ChopSuffix("-/Root/pgLookupQuery"));
+        auto nativeGraph = LoadPhysicalGraph(TString(executionId));
+        UNIT_ASSERT(nativeGraph.GetZeroCheckpointSaved());
+        UNIT_ASSERT(!nativeGraph.GetCompiledWithPgCompatibilityDisabled());
+
+        bool foundPgBound = false;
+        const auto replacePgBounds = [&](NKqpProto::TKqpPhyKeyRange* range) {
+            for (auto* bound : { range->MutableFrom(), range->MutableTo() }) {
+                for (auto& value : *bound->MutableValues()) {
+                    if (value.HasLiteralValue() && value.GetLiteralValue().type().has_pg_type()) {
+                        value.MutableLiteralValue()->mutable_type()->set_type_id(Ydb::Type::INT32);
+                        foundPgBound = true;
+                    }
+                }
+            }
+        };
+        for (auto& tx : *nativeGraph.MutablePreparedQuery()->MutablePhysicalQuery()->MutableTransactions()) {
+            for (auto& stage : *tx.MutableStages()) {
+                for (auto& op : *stage.MutableTableOps()) {
+                    if (op.HasReadRange()) {
+                        replacePgBounds(op.MutableReadRange()->MutableKeyRange());
+                    }
+                }
+                for (auto& source : *stage.MutableSources()) {
+                    if (source.HasReadRangesSource() && source.GetReadRangesSource().HasKeyRange()) {
+                        replacePgBounds(source.MutableReadRangesSource()->MutableKeyRange());
+                    }
+                }
+            }
+        }
+        UNIT_ASSERT(foundPgBound);
+        UNIT_ASSERT(CanRunSavedGraphWithoutPg(nativeGraph));
+
+        ExecQuery("ALTER STREAMING QUERY pgLookupQuery SET (RUN = FALSE)");
+        auto& appData = GetRuntime().GetAppData();
+        NKikimrConfig::TFeatureFlags featureFlags = appData.FeatureFlags;
+        featureFlags.SetDisablePgCompatibility(true);
+        appData.UpdateRuntimeFlags(featureFlags);
+
+        ExecQuery("ALTER STREAMING QUERY pgLookupQuery SET (RUN = TRUE)", EStatus::UNSUPPORTED, "PostgreSQL compatibility is disabled");
+        UNIT_ASSERT_VALUES_EQUAL(GetStreamingQueryCheckpointId("pgLookupQuery"), checkpointId);
+        ExecQuery("DROP STREAMING QUERY pgLookupQuery");
     }
 
     Y_UNIT_TEST(LocalConnectionOperationTimeout) {

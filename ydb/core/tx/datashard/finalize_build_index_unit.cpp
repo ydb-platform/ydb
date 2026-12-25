@@ -68,6 +68,8 @@ public:
                 publishSchemaForCdc = tableInfo->FinishColumnBuilding();
             } else if (outcome.HasApply()) {
                 publishSchemaForCdc = tableInfo->PublishGeneratedColumn(columnId, params.GetBuildIndexId());
+            } else {
+                tableInfo->FinishGeneratedColumnCancellation(columnId, params.GetBuildIndexId());
             }
             DataShard.PersistUserTable(db, pathId.LocalPathId, *tableInfo);
         }

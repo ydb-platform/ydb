@@ -16,12 +16,14 @@ public:
     explicit TColumnBuildTest(const TShardedTableOptions& options,
         const NKikimrSchemeOp::TDefaultExpressionColumnDescription& expression = {},
         const NKikimrConfig::TFeatureFlags& featureFlags = {},
-        ui64 uploadTarget = 0)
-        : TUploadTestTable(options, [&expression, uploadTarget](auto& value) {
+        ui64 uploadTarget = 0, bool preassignGeneratedBuildId = true)
+        : TUploadTestTable(options, [&expression, uploadTarget, preassignGeneratedBuildId](auto& value) {
             value.SetIsBuildInProgress(true);
             if (expression.GetStored()) {
                 *value.MutableDefaultFromExpression() = expression;
-                value.SetBuildIndexId(BuildId);
+                if (preassignGeneratedBuildId) {
+                    value.SetBuildIndexId(BuildId);
+                }
             } else if (uploadTarget) {
                 value.SetBuildIndexId(uploadTarget);
             }

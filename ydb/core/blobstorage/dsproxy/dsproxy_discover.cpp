@@ -588,6 +588,13 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
                 }
                 const ui32 possiblePartCount = possibleLayout.CountEffectiveReplicas(Info->Type);
 
+                // When all the parts are written, the blob gets unrestorable only if some disk has lost its data, and such
+                // a disk answers only after it has synced with a quorum of the others. So, for a confirmed blob, the disks
+                // with unseen parts are fewer than the group may lose. If they aren't, the blob wasn't written in full.
+                const ui32 maxFailedDisks = Min(Info->Type.ParityParts(), Info->Type.Handoff());
+                const bool mayBeConfirmed = seenPartCount == totalPartCount ||
+                    (possiblePartCount == totalPartCount && totalPartCount - seenPartCount < maxFailedDisks);
+
                 TBlobStorageGroupInfo::EBlobState blobState = Info->BlobState(partCount, errorDomains);
 
                 //if ((partCount >= minimalRestorableParts) && (partCount + errorDomains >= totalPartCount)) {
@@ -646,7 +653,7 @@ class TBlobStorageGroupDiscoverRequest : public TBlobStorageGroupRequestActor {
                     // TIMEOUT also may mean that no definite answer can be obtained
                     return true;
                 }
-                if (possiblePartCount == totalPartCount) {
+                if (mayBeConfirmed) {
                     // A valid set of parts was seen, except for the ones the failed disks may have, so, the blob must be
                     // considered present.
                     // We must restore the blob.

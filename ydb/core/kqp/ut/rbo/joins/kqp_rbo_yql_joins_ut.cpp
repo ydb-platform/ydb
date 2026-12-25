@@ -739,7 +739,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         )", R"([[0;1];[0;2];[1;2]])", 1);
     }
 
-    Y_UNIT_TEST(InlineJoinFiltersAfterCBOChangesJoinTree) {
+    Y_UNIT_TEST(JoinOrderAcrossFilteredJoin) {
         for (const bool inlineJoinFiltersAfterCBO : {false, true}) {
             TExplainPlanTestContext testContext(inlineJoinFiltersAfterCBO);
             const auto plan = ExecuteExplain(testContext.GetSession(), R"(
@@ -756,12 +756,9 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             )");
 
             const auto joinOrder = GetJoinOrder(plan).GetStringRobust();
-            // Early inlining lets CBO apply the hinted order to all three
-            // inputs. Late inlining keeps the first join as a boundary.
-            const TString expectedJoinOrder = inlineJoinFiltersAfterCBO
-                ? R"([["t1","t2"],"t1"])"
-                : R"([["t1","t2"],"t1"])";
-            UNIT_ASSERT_VALUES_EQUAL_C(joinOrder, expectedJoinOrder, plan);
+            // CBO sees all three inputs before native vs inlined execution
+            // is decided. The original order was ((l m) r).
+            UNIT_ASSERT_VALUES_EQUAL_C(joinOrder, R"(["t1",["t2","t1"]])", plan);
         }
     }
 

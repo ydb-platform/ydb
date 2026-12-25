@@ -411,6 +411,14 @@ struct TRelOptimizerNode: public IBaseOptimizerNode {
     void Print(std::stringstream& stream, int ntabs = 0) override;
 };
 
+// The caller owns the scalar expression. The search needs only its identity,
+// the relations it reads and the fraction of candidate pairs it accepts.
+struct TJoinPredicate {
+    ui32 Id;
+    TVector<TString> Relations;
+    double Selectivity;
+};
+
 /**
  * JoinOptimizerNode records the left and right arguments of the join
  * as well as the set of join conditions.
@@ -422,8 +430,10 @@ struct TJoinOptimizerNode: public IBaseOptimizerNode {
     std::shared_ptr<IBaseOptimizerNode> RightArg;
     TVector<TJoinColumn> LeftJoinKeys;
     TVector<TJoinColumn> RightJoinKeys;
+    TVector<TJoinPredicate> JoinFilters;
     // Predicates evaluated on the join's output, after any null extension.
     TVector<std::pair<TJoinColumn, TJoinColumn>> PostJoinConditions;
+    TVector<TJoinPredicate> PostJoinFilters;
     // Stats describes the filtered result consumed by the parent.
     std::shared_ptr<TOptimizerStatistics> StatsBeforeFilter;
     EJoinKind JoinType;

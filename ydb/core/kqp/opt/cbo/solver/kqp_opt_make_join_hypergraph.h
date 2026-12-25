@@ -11,20 +11,8 @@
 
 namespace NKikimr::NKqp {
 
-inline TVector<TString> GetConditionUsedRelationNames(const TVector<TJoinColumn>& lhs, const TVector<TJoinColumn>& rhs) {
-    TVector<TString> res;
-    res.reserve(lhs.size());
-
-    for (const auto& [lhsTable, rhsTable]: Zip(lhs, rhs)) {
-        res.push_back(lhsTable.RelName);
-        res.push_back(rhsTable.RelName);
-    }
-
-    return res;
-}
-
 // Start with the relations named in the predicate (SES). Keep an entire
-// input if it has no key here, is marked ANY, or belongs to a fixed join.
+// input if it isn't referenced, is marked ANY, or belongs to a fixed join.
 // Then apply conflict rules and split the resulting TES along the original
 // join. For (A LEFT JOIN B) INNER JOIN C ON B.k = C.k this gives AB -> C.
 template <typename TNodeSet>
@@ -33,10 +21,17 @@ typename TJoinHypergraph<TNodeSet>::TEdge MakeHyperedge(
     const std::shared_ptr<TJoinOptimizerNode>& joinNode,
     std::unordered_map<std::shared_ptr<IBaseOptimizerNode>, TNodeSet>& subtreeNodes,
     const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys
+    const TVector<TJoinColumn>& rightJoinKeys,
+    TVector<TJoinPredicate> filters = {}
 ) {
-    TVector<TString> relations = GetConditionUsedRelationNames(leftJoinKeys, rightJoinKeys);
-    TNodeSet SES = graph.GetNodesByRelNames(relations);
+    TNodeSet SES{};
+    for (const auto& [lhs, rhs] : Zip(leftJoinKeys, rightJoinKeys)) {
+        SES.set(graph.GetNodeId(lhs.RelName));
+        SES.set(graph.GetNodeId(rhs.RelName));
+    }
+    for (const auto& predicate : filters) {
+        SES |= graph.GetNodesByRelNames(predicate.Relations);
+    }
 
     auto conflictRulesCollector = TConflictRulesCollector<TNodeSet>(joinNode, subtreeNodes);
     auto conflictRules = conflictRulesCollector.CollectConflicts();
@@ -67,7 +62,7 @@ typename TJoinHypergraph<TNodeSet>::TEdge MakeHyperedge(
         joinNode->JoinType,
         joinNode->LeftAny, joinNode->RightAny,
         isCommutative,
-        leftJoinKeys, rightJoinKeys
+        leftJoinKeys, rightJoinKeys, std::move(filters)
     );
 
     return edge;
@@ -81,12 +76,25 @@ void AddHyperedges(
     const TVector<TJoinColumn>& leftJoinKeys,
     const TVector<TJoinColumn>& rightJoinKeys
 ) {
-    // Group ordinary inner equalities by relation pair. A.x = C.x and
-    // B.y = C.y can then connect different cuts. Keep the keys together
-    // for other join kinds and for ANY, which selects a representative
-    // using the entire tuple of ON keys.
-    if (joinNode->JoinType != EJoinKind::InnerJoin || joinNode->LeftAny || joinNode->RightAny || leftJoinKeys.size() <= 1) {
-        graph.AddEdge(MakeHyperedge(graph, joinNode, subtreeNodes, leftJoinKeys, rightJoinKeys));
+    // Outer, semi, anti and ANY joins decide which rows match using the
+    // entire ON condition. Only ordinary inner conjuncts can move separately.
+    const auto& filters = joinNode->JoinFilters;
+    if (joinNode->JoinType != InnerJoin || joinNode->LeftAny || joinNode->RightAny || !joinNode->IsReorderable) {
+        graph.AddEdge(MakeHyperedge(graph, joinNode, subtreeNodes, leftJoinKeys, rightJoinKeys, filters));
+        return;
+    }
+
+    // In A.x = C.x AND B.y < C.y either AC or BC can go first. A predicate
+    // on all three relations, e.g. A.x + B.y < C.y, needs its own hyperedge.
+    for (const auto& predicate : filters) {
+        graph.AddEdge(MakeHyperedge(graph, joinNode, subtreeNodes, {}, {}, {predicate}));
+    }
+
+    // Group ordinary inner equalities by relation pair.
+    if (leftJoinKeys.size() <= 1) {
+        if (!leftJoinKeys.empty() || filters.empty()) {
+            graph.AddEdge(MakeHyperedge(graph, joinNode, subtreeNodes, leftJoinKeys, rightJoinKeys));
+        }
         return;
     }
 

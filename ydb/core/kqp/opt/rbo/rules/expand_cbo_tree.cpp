@@ -1,4 +1,5 @@
 #include "kqp_rules_include.h"
+#include "kqp_cbo_trees.h"
 
 namespace {
 
@@ -6,7 +7,7 @@ using namespace NKikimr;
 using namespace NKikimr::NKqp;
 
 TIntrusivePtr<TOpCBOTree> JoinCBOTrees(TIntrusivePtr<TOpCBOTree> & left, TIntrusivePtr<TOpCBOTree> & right, TIntrusivePtr<TOpJoin> &join) {
-    auto newJoin = MakeIntrusive<TOpJoin>(left->TreeRoot, right->TreeRoot, join->Pos, join->JoinKind, join->JoinKeys);
+    auto newJoin = join->WithInputs(left->TreeRoot, right->TreeRoot, join->JoinKeys);
 
     auto treeNodes = left->TreeNodes;
     treeNodes.insert(treeNodes.end(), right->TreeNodes.begin(), right->TreeNodes.end());
@@ -66,8 +67,7 @@ TIntrusivePtr<IOperator> TExpandCBOTreeRule::SimpleMatchAndApply(const TIntrusiv
 
     if (input->Kind == EOperator::Join) {
         auto join = CastOperator<TOpJoin>(input);
-        // The CBO cannot reorder a mark join.
-        if (!join->JoinFilters.empty() || join->IsMarkJoin()) {
+        if (!CanIncludeInCBOTree(*join)) {
             return input;
         }
 

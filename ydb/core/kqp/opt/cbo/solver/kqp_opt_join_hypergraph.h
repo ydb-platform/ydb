@@ -38,7 +38,8 @@ public:
             bool rightAny,
             bool isCommutative,
             const TVector<TJoinColumn>& leftJoinKeys,
-            const TVector<TJoinColumn>& rightJoinKeys
+            const TVector<TJoinColumn>& rightJoinKeys,
+            TVector<TJoinPredicate> joinFilters = {}
         )
             : Left(left)
             , Right(right)
@@ -48,6 +49,7 @@ public:
             , IsCommutative(isCommutative)
             , LeftJoinKeys(leftJoinKeys)
             , RightJoinKeys(rightJoinKeys)
+            , JoinFilters(std::move(joinFilters))
             , IsReversed(false)
         {
             Y_ENSURE(LeftJoinKeys.size() == RightJoinKeys.size());
@@ -70,6 +72,13 @@ public:
         bool IsCommutative;
         TVector<TJoinColumn> LeftJoinKeys;
         TVector<TJoinColumn> RightJoinKeys;
+        TVector<TJoinPredicate> JoinFilters;
+
+        // A theta join connects two subgraphs like an INNER join. Without
+        // an equality the executor tests the Cartesian product.
+        EJoinKind ExecutionKind() const {
+            return JoinKind == InnerJoin && LeftJoinKeys.empty() ? Cross : JoinKind;
+        }
 
         // Ordering IDs describe possible exchanges. FDs describe the
         // equalities that can make those partitions reusable after a join.
@@ -82,7 +91,7 @@ public:
         int64_t ReversedEdgeId = -1;
 
         TEdge CreateReversed(int64_t reversedEdgeId) const {
-            auto reversedEdge = TEdge(Right, Left, JoinKind, RightAny, LeftAny, IsCommutative, RightJoinKeys, LeftJoinKeys);
+            auto reversedEdge = TEdge(Right, Left, JoinKind, RightAny, LeftAny, IsCommutative, RightJoinKeys, LeftJoinKeys, JoinFilters);
             reversedEdge.IsReversed = true; reversedEdge.ReversedEdgeId = reversedEdgeId;
             std::swap(reversedEdge.LeftJoinKeysShuffleOrderingIdx, reversedEdge.RightJoinKeysShuffleOrderingIdx);
             return reversedEdge;
@@ -151,6 +160,9 @@ public:
                 );
 
                 conds.push_back(std::move(cond));
+            }
+            for (const auto& predicate : edge.JoinFilters) {
+                conds.push_back(Sprintf("filter #%u", predicate.Id));
             }
 
             res
@@ -587,7 +599,7 @@ public:
         auto& fdStorage = fsm.FDStorage;
 
         for (auto& e: edges) {
-            if (e.JoinKind == EJoinKind::Cross) {
+            if (e.LeftJoinKeys.empty()) {
                 continue;
             }
 

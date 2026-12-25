@@ -128,6 +128,12 @@ void TJoinOptimizerNode::Print(std::stringstream& stream, int ntabs) {
                << "=" << RightJoinKeys[i].RelName << "."
                << RightJoinKeys[i].AttributeName << ",";
     }
+    for (const auto& predicate : JoinFilters) {
+        stream << " ON #" << predicate.Id;
+    }
+    for (const auto& predicate : PostJoinFilters) {
+        stream << " Filter #" << predicate.Id;
+    }
     for (const auto& [left, right] : PostJoinConditions) {
         stream << " Filter: " << left.RelName << "." << left.AttributeName
                << (IsEqualNullsKey(left, right) ? " IS NOT DISTINCT FROM " : "=")

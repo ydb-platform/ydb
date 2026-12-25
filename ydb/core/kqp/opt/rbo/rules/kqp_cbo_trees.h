@@ -49,6 +49,14 @@ struct TCBOLeaf {
     TString SourceTableName;
 };
 
+// Expressions stay in the RBO plan's IU namespace throughout the search.
+// Each TJoinPredicate::Id indexes exactly one original ON conjunct.
+struct TCBOExpressions {
+    TVector<TExpression> Predicates;
+};
+
+bool CanIncludeInCBOTree(const TOpJoin& join);
+
 TVector<TCBOLeaf> BuildCBOLeaves(const TOpCBOTree& cboTree);
 
 TShuffleEliminationContext BuildShuffleEliminationContext(
@@ -61,11 +69,12 @@ std::shared_ptr<TJoinOptimizerNode> ConvertJoinTree(
     NYql::TTypeAnnotationContext& typeCtx,
     const TColumnLineage& lineage,
     TVector<std::shared_ptr<TRelOptimizerNode>>& rels,
-    const TVector<TCBOLeaf>& leaves);
+    const TVector<TCBOLeaf>& leaves,
+    TCBOExpressions& expressions);
 
 TIntrusivePtr<IOperator> ConvertOptimizedTree(
     std::shared_ptr<IBaseOptimizerNode> tree,
-    const TVector<TCBOLeaf>& leaves,
+    const TCBOExpressions& expressions,
     TPositionHandle pos,
     TExprContext& ctx,
     TPlanProps& props);

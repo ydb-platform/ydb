@@ -141,7 +141,7 @@ private:
         if (output.Plans.Empty()) {
             output.Incident = first.Incident | second.Incident;
         }
-        const TJoinContext cut{output.Plans, GetHints(set), set == Root_, TJoinKeys(inputs), inputs.FilterSelectivity()};
+        TJoinContext cut{output.Plans, GetHints(set), set == Root_, TJoinKeys(inputs), inputs.FilterSelectivity()};
         // DPHyp orders the pair by vertex ID. Prefer the original edge
         // direction when both orders are legal so cost ties stay stable.
         const bool flip = !inputs.Forward || (inputs.Reverse && inputs.Edges.front()->IsReversed);
@@ -150,23 +150,38 @@ private:
         const auto& left = flip ? second.Plans : first.Plans;
         const auto& right = flip ? first.Plans : second.Plans;
 
-        // JoinType forces a direct algorithm, bypassing applicability checks.
-        // The cut, including JoinOrder, determines the legal orientations.
+        // A hint can override the provider's cost thresholds, but a lookup
+        // still needs a key. Only an inner residual can run after the lookup.
+        const auto& op = forward.Edge();
+        auto supports = [&](EJoinAlgoType algo) {
+            if (algo == EJoinAlgoType::LookupJoin || algo == EJoinAlgoType::LookupJoinReverse) {
+                return !cut.Keys.Left.empty() && (op.JoinKind == InnerJoin || op.JoinFilters.empty());
+            }
+            return true;
+        };
         auto consider = [&](auto choice) {
             TryImplementation(cut, left, right, forward, choice);
             if (inputs.Forward && inputs.Reverse) {
                 TryImplementation(cut, right, left, reverse, choice);
             }
         };
-        if (auto* hint = cut.Hints.Algorithm) {
+        if (auto* hint = cut.Hints.Algorithm; hint && supports(hint->Algo)) {
             hint->Applied = true;
             consider(hint->Algo);
             return;
         }
+        cut.Hints.Algorithm = nullptr;
         for (auto algo : AllJoinAlgos) {
-            consider(algo);
+            if (supports(algo)) {
+                consider(algo);
+            }
         }
-        for (auto implementation : Provider_.AdditionalJoinImplementations(forward.Edge().JoinKind)) {
+        for (auto implementation : Provider_.AdditionalJoinImplementations(op.JoinKind)) {
+            // Equal keys can have different payloads and hence different
+            // matches. Grouping by key would discard that distinction.
+            if (implementation.Preparation == EJoinPreparation::DistinctRightKeys && !op.JoinFilters.empty()) {
+                continue;
+            }
             consider(implementation);
         }
     }
@@ -198,7 +213,7 @@ private:
                 // Keep the provider callback out of the direct algorithm loop.
                 if constexpr (std::same_as<TChoice, EJoinAlgoType>) {
                     if (cut.Hints.Algorithm ||
-                        Provider_.IsJoinApplicable(lhs.Plan, rhs.Plan, lhsKeys, rhsKeys, impl.Algo, edge.JoinKind)) {
+                        Provider_.IsJoinApplicable(lhs.Plan, rhs.Plan, lhsKeys, rhsKeys, impl.Algo, edge.ExecutionKind())) {
                         combine(lhs.Plan->Stats, rhs.Plan->Stats);
                     }
                 } else {
@@ -226,7 +241,7 @@ private:
         }
         const auto filter = cut.FilterSelectivity;
         auto stats = Provider_.ComputeJoinStatsV2(left.Stats, right.Stats, left.Keys, right.Keys, impl.Algo,
-            edge.JoinKind, filter ? nullptr : cut.Hints.Rows, actions.ShuffleLeft.has_value(),
+            edge.ExecutionKind(), filter ? nullptr : cut.Hints.Rows, actions.ShuffleLeft.has_value(),
             actions.ShuffleRight.has_value(), filter ? nullptr : cut.Hints.Bytes);
 
         // If a join produces 40 rows and a residual filter passes 10%, charge

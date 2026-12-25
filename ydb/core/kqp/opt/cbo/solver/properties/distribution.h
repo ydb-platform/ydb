@@ -157,13 +157,15 @@ public:
 
     template <class TEdge>
     TRule Bind(const TEdge& edge, EJoinAlgoType algo) const {
-        const auto kind = edge.JoinKind;
+        const auto kind = edge.ExecutionKind();
         // A cross join broadcasts the right side even when implemented by a hash join.
-        const bool partitioned = kind != Cross && (algo == EJoinAlgoType::GraceJoin || algo == EJoinAlgoType::ReverseBlockJoin);
+        const bool partitioned = !edge.LeftJoinKeys.empty() && kind != Cross &&
+            (algo == EJoinAlgoType::GraceJoin || algo == EJoinAlgoType::ReverseBlockJoin);
         const bool right = kind == RightJoin || kind == RightOnly || kind == RightSemi;
         const bool full = kind == OuterJoin || kind == Exclusion;
         const bool both = kind == InnerJoin || kind == Cross;
-        const bool probeLeft = kind == Cross || algo == EJoinAlgoType::MapJoin || algo == EJoinAlgoType::LookupJoin;
+        const bool probeLeft = kind == Cross || edge.LeftJoinKeys.empty() ||
+            algo == EJoinAlgoType::MapJoin || algo == EJoinAlgoType::LookupJoin;
         const bool probeRight = algo == EJoinAlgoType::LookupJoinReverse;
 
         // Partitioned requires a specific input layout. Preserve means that

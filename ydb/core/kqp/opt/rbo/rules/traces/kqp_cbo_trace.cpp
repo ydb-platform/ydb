@@ -329,6 +329,10 @@ std::string BuildHypergraphEdgeNote(const typename TJoinHypergraph<TNodeSet>::TE
     for (const auto& [left, right] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
         conditions.push_back(FormatJoinCondition(left, right));
     }
+    for (const auto& predicate : edge.JoinFilters) {
+        conditions.push_back("filter #" + std::to_string(predicate.Id) +
+            " (selectivity " + std::to_string(predicate.Selectivity) + ")");
+    }
     if (!conditions.empty()) {
         lines.push_back("Conditions: " + JoinStrings(conditions));
     }

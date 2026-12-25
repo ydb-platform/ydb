@@ -38,6 +38,7 @@ struct TJoinCut {
     const TGraph& Graph;
     TStackVec<const TEdge*, 8> Edges;
     TVector<std::pair<TJoinColumn, TJoinColumn>> Filters;
+    TVector<const TJoinPredicate*> PostJoinFilters;
     bool Forward = true;
     bool Reverse = true;
 
@@ -77,12 +78,12 @@ struct TJoinCut {
     // the remaining residual equalities are independent.
     std::optional<double> FilterSelectivity() const {
         if (Filters.empty()) {
-            return std::nullopt;
+            return InnerSelectivity;
         }
         auto stats = [&](const TJoinColumn& key) -> const TOptimizerStatistics& {
             return Graph.GetNodes()[Graph.GetNodeId(key.RelName)].RelationOptimizerNode->Stats;
         };
-        double selectivity = 1.;
+        double selectivity = InnerSelectivity.value_or(1.);
         for (const auto& [left, right] : Filters) {
             selectivity *= EstimateColumnEquality(stats(left), left.AttributeName, stats(right), right.AttributeName);
         }
@@ -128,13 +129,29 @@ struct TJoinCut {
                 join.RightJoinKeys.push_back(r);
             }
         });
+        for (const auto* edge : Edges) {
+            join.JoinFilters.insert(join.JoinFilters.end(), edge->JoinFilters.begin(), edge->JoinFilters.end());
+        }
+        for (const auto* predicate : PostJoinFilters) {
+            join.PostJoinFilters.push_back(*predicate);
+        }
         join.PostJoinConditions = std::move(Filters);
     }
 
 private:
+    std::optional<double> InnerSelectivity;
+
     void Add(const TEdge& edge) {
         if (!IsSubset(edge.Left | edge.Right, Left | Right)) {
             return;
+        }
+        // A movable inner predicate restricts the result whether it runs
+        // in ON or above another operator. Multiplying an outer join's
+        // output by its ON selectivity would lose preserved rows.
+        if (edge.JoinKind == InnerJoin) {
+            for (const auto& predicate : edge.JoinFilters) {
+                InnerSelectivity = InnerSelectivity.value_or(1.) * predicate.Selectivity;
+            }
         }
         const TEdge* e = &edge;
         if (IsSubset(edge.Left, Right) && IsSubset(edge.Right, Left)) {
@@ -152,8 +169,8 @@ private:
     }
 
     void Resolve() {
-        // Prefer a required operator, then a movable equality, then a cross
-        // product. An equality crossing a LEFT JOIN may have to reject
+        // Prefer a required operator, then a movable predicate, then a cross
+        // product. A predicate crossing a LEFT JOIN can reject
         // null-extended rows. Adding it to ON would keep them.
         const TEdge* op = nullptr;
         for (auto* e : Edges) {
@@ -174,6 +191,14 @@ private:
                 return true;
             };
             Edges.erase(std::remove_if(Edges.begin(), Edges.end(), residual), Edges.end());
+            // The primary edge supplies the physical keys. A filter may
+            // arrive before a usable equality, including on a hinted cut.
+            if (Edges.front()->LeftJoinKeys.empty()) {
+                auto key = std::find_if(Edges.begin(), Edges.end(), [](const auto* e) { return !e->LeftJoinKeys.empty(); });
+                if (key != Edges.end()) {
+                    std::rotate(Edges.begin(), key, key + 1);
+                }
+            }
         }
         // An inner join already guarantees its ON equalities. On an outer
         // join the same predicate can still reject null-extended rows.
@@ -186,19 +211,20 @@ private:
                 });
             });
         }
-        if (!Filters.empty() && !CanApplyFilters(*op)) {
+        if ((!Filters.empty() || !PostJoinFilters.empty()) && !CanApplyFilters(*op)) {
             Forward = Reverse = false;
         }
     }
 
     static bool RemovableCross(const TEdge& e) {
-        return e.JoinKind == Cross && e.LeftJoinKeys.empty() && e.IsCommutative && !e.LeftAny && !e.RightAny;
+        return e.JoinKind == Cross && e.LeftJoinKeys.empty() && e.JoinFilters.empty() && e.IsCommutative && !e.LeftAny && !e.RightAny;
     }
 
     // A displaced INNER equality can filter the row selected by ANY.
     // The ANY operator's own keys must stay in ON to select that row.
     static bool CanFilter(const TEdge& e) {
-        return e.JoinKind == InnerJoin && !e.LeftJoinKeys.empty() && e.IsCommutative && !e.LeftAny && !e.RightAny;
+        return e.JoinKind == InnerJoin && (!e.LeftJoinKeys.empty() || !e.JoinFilters.empty()) &&
+            e.IsCommutative && !e.LeftAny && !e.RightAny;
     }
 
     void AddFilter(const TEdge& e) {
@@ -208,6 +234,9 @@ private:
         if (!CanFilter(e)) {
             Forward = Reverse = false;
             return;
+        }
+        for (const auto& predicate : e.JoinFilters) {
+            PostJoinFilters.push_back(&predicate);
         }
         for (const auto& [l, r] : Zip(e.LeftJoinKeys, e.RightJoinKeys)) {
             if (!ContainsCondition(Filters, l, r) && !ContainsCondition(Filters, r, l)) {
@@ -223,6 +252,13 @@ private:
         if (left || right) {
             const auto inputs = Orient(op.IsReversed);
             const auto& output = left ? inputs.Left() : inputs.Right();
+            for (const auto* predicate : PostJoinFilters) {
+                for (const auto& name : predicate->Relations) {
+                    if (!output[Graph.GetNodeId(name)]) {
+                        return false;
+                    }
+                }
+            }
             for (const auto& [a, b] : Filters) {
                 if (!output[Graph.GetNodeId(a.RelName)] || !output[Graph.GetNodeId(b.RelName)]) {
                     return false;

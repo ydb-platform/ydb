@@ -10,7 +10,6 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/nbs_frontend/blockstore_facade.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/api/service.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/model/counters_helpers.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/storage/model/nbs1_compat/classic_volume.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/direct_block_group_impl.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/fast_path_service.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/region_geometry.h>
@@ -42,13 +41,6 @@ namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect {
 
 using namespace NKikimr;
 using namespace NActors;
-
-namespace {
-
-using TEvStatVolumeResponse =
-    NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeResponse;
-
-}   // namespace
 
 TPartitionActor::TPartitionActor(
     const TActorId& tablet,
@@ -153,6 +145,22 @@ void TPartitionActor::OnActivateExecutor(const TActorContext& ctx)
 void TPartitionActor::DefaultSignalTabletActive(const TActorContext& ctx)
 {
     Y_UNUSED(ctx);
+}
+
+bool TPartitionActor::HandleVolumeEvent(TAutoPtr<NActors::IEventHandle>& ev)
+{
+    Y_UNUSED(ev);
+    return false;
+}
+
+const NKikimrBlockStore::TVolumeConfig& TPartitionActor::GetVolumeConfig() const
+{
+    return VolumeConfig;
+}
+
+bool TPartitionActor::IsBeingDeleted() const
+{
+    return CurrentStateFunc() == &TThis::StateDelete;
 }
 
 void TPartitionActor::CleanupResources(const TActorContext& ctx)
@@ -885,36 +893,6 @@ void TPartitionActor::HandleUpdateVolumeConfig(
     ReplyUpdateVolumeConfig(ctx, ev, NKikimrBlockStore::OK);
 }
 
-void TPartitionActor::HandleStatVolume(
-    const NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeRequest::TPtr&
-        ev,
-    const NActors::TActorContext& ctx)
-{
-    if (VolumeConfig.PartitionsSize() == 0) {
-        LOG_INFO(
-            ctx,
-            NKikimrServices::NBS_PARTITION,
-            "%s Reject StatVolume: volume config is not loaded",
-            LogTitle.GetWithTime().c_str());
-
-        auto response = std::make_unique<TEvStatVolumeResponse>(
-            MakeError(E_REJECTED, "volume config is not loaded"));
-        ctx.Send(ev->Sender, response.release(), 0, ev->Cookie);
-        return;
-    }
-
-    LOG_DEBUG(
-        ctx,
-        NKikimrServices::NBS_PARTITION,
-        "%s Handle StatVolume for %s",
-        LogTitle.GetWithTime().c_str(),
-        VolumeConfig.GetDiskId().c_str());
-
-    auto response = std::make_unique<TEvStatVolumeResponse>();
-    *response->Record.MutableVolume() = MakeClassicVolume(VolumeConfig);
-    ctx.Send(ev->Sender, response.release(), 0, ev->Cookie);
-}
-
 void TPartitionActor::HandleMountSession(
     const TEvPartitionSession::TEvMount::TPtr& ev,
     const NActors::TActorContext& ctx)
@@ -1085,6 +1063,10 @@ void TPartitionActor::HandleCommonEvents(TAutoPtr<NActors::IEventHandle>& ev)
 
 STFUNC(TPartitionActor::StateWork)
 {
+    if (HandleVolumeEvent(ev)) {
+        return;
+    }
+
     LOG_DEBUG(
         TActivationContext::AsActorContext(),
         NKikimrServices::NBS_PARTITION,
@@ -1100,9 +1082,6 @@ STFUNC(TPartitionActor::StateWork)
         HFunc(
             NKikimr::TEvBlockStore::TEvUpdateVolumeConfig,
             HandleUpdateVolumeConfig);
-        HFunc(
-            NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeRequest,
-            HandleStatVolume);
         HFunc(
             TEvPartitionDirectPrivate::TEvUpdateVChunkConfig,
             HandleUpdateVChunkConfig);

@@ -31,7 +31,8 @@ ui64 GetBlocksCount(const TVolumeConfig& config)
     return res;
 }
 
-ui64 GetPartitionTabletIdFromPathDesc(
+// Returns 0 until SchemeShard has applied the volume config.
+ui64 GetVolumeTabletIdFromPathDesc(
     const NKikimrSchemeOp::TPathDescription& pathDescription)
 {
     const auto& volumeDescription =
@@ -40,7 +41,7 @@ ui64 GetPartitionTabletIdFromPathDesc(
         return 0;
     }
 
-    return volumeDescription.GetPartitions(0).GetTabletId();
+    return volumeDescription.GetVolumeTabletId();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -439,7 +440,7 @@ void TCreateVolumeActor::HandleDescribeVolumeBeforeCreateResponse(
             MakeError(S_ALREADY),
             NKikimrScheme::StatusSuccess,
             TString(),   // reason
-            GetPartitionTabletIdFromPathDesc(pathDescription)));
+            GetVolumeTabletIdFromPathDesc(pathDescription)));
 }
 
 void TCreateVolumeActor::HandleCreateVolumeResponse(
@@ -600,7 +601,7 @@ void TCreateVolumeActor::HandleDescribeVolumeAfterCreateResponse(
         std::make_unique<TEvSSProxy::TEvCreateVolumeResponse>(
             NKikimrScheme::StatusSuccess,
             TString(),   // reason
-            GetPartitionTabletIdFromPathDesc(pathDescription)));
+            GetVolumeTabletIdFromPathDesc(pathDescription)));
 }
 
 void TCreateVolumeActor::ReplyAndDie(

@@ -54,7 +54,8 @@ public:
 
     explicit TLookupFixture(TOptions::ESigWaitMode mode = TOptions::SigNone, ui32 ringGroupCount = 1,
             const TVector<ERingGroupState>& ringGroupStates = {}, bool waitForAllRingGroups = false,
-            ui64 clusterStateGeneration = 0, ui64 clusterStateGuid = 0, ERequest kind = ERequest::Lookup) {
+            ui64 clusterStateGeneration = 0, ui64 clusterStateGuid = 0, ERequest kind = ERequest::Lookup,
+            bool useServiceIds = false) {
         InitializeStateStorageRuntime(Runtime);
         Runtime.SetScheduledEventFilter([](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>&,
                                            TDuration, TInstant&) { return false; });
@@ -74,8 +75,13 @@ public:
             group.Rings.resize(5);
             for (auto& ring : group.Rings) {
                 Replicas.push_back(Runtime.AllocateEdgeActor());
-                ring.Replicas.push_back(Replicas.back());
-                signature.SetReplicaSignature(Replicas.back(), Replicas.size());
+                auto replica = Replicas.back();
+                if (useServiceIds) {
+                    replica = MakeStateStorageReplicaID(Runtime.GetNodeId(), Replicas.size());
+                    Runtime.RegisterService(replica, Replicas.back());
+                }
+                ring.Replicas.push_back(replica);
+                signature.SetReplicaSignature(replica, Replicas.size());
             }
         }
         auto proxy = Runtime.Register(CreateStateStorageProxy(info, nullptr, nullptr));
@@ -759,6 +765,54 @@ Y_UNIT_TEST_SUITE(TStateStorageProxyLookup) {
         f.ExpectReply(NKikimrProto::NODATA);
     }
 
+    Y_UNIT_TEST(InvalidLeaderOrMissingSignatureDoesNotConsumeVote) {
+        TLookupFixture f;
+        f.KnownLeader(0);
+        f.KnownLeader(1);
+        f.KnownLeader(2, TActorId(), 101);
+        auto reply = MakeHolder<TEvStateStorage::TEvReplicaInfo>(
+            f.TabletId, f.Leader, TActorId(), 100, 0, false, 0, 0, 0);
+        reply->Record.SetCookie(f.ReplicaCookies[2]);
+        f.Runtime.SendAsync(new IEventHandle(f.Requests[2], f.Replicas[2], reply.Release()));
+        f.ExpectPending();
+        f.KnownLeader(2);
+        f.ExpectReply(NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(f.Signatures.GetReplicaSignature(f.Replicas[2]), 3);
+    }
+
+    Y_UNIT_TEST(ReplicaCannotVoteUnderAnotherCookie) {
+        for (bool useServiceIds : {false, true}) {
+            TLookupFixture f(TLookupFixture::TOptions::SigNone, 1, {}, false, 0, 0,
+                TLookupFixture::ERequest::Lookup, useServiceIds);
+            auto vote = [&](ui32 index, const TActorId& tablet) {
+                f.Reply(index, MakeHolder<TEvStateStorage::TEvReplicaInfo>(
+                    f.TabletId, f.Leader, tablet, 100, 0, false, 0, 0, 0));
+            };
+            vote(0, f.Edge);
+            vote(1, f.OtherLeader);
+            vote(2, f.Edge);
+            f.ReplicaCookies[2] = f.ReplicaCookies[3];
+            vote(2, f.Edge);
+            f.ExpectPending();
+            vote(3, f.OtherLeader);
+            vote(4, f.OtherLeader);
+            f.ExpectReply(NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(f.ReplyLeaderTablet, f.OtherLeader);
+        }
+    }
+
+    Y_UNIT_TEST(LateConfigMismatchDoesNotSendAnotherLookupResult) {
+        TLookupFixture f(TEvStateStorage::TProxyOptions::SigAsync);
+        for (ui32 i = 0; i < 4; ++i) {
+            f.Reply(i, MakeHolder<TEvStateStorage::TEvReplicaInfo>(
+                f.TabletId, f.Leader, i == 1 ? f.OtherLeader : f.Edge, 100, 0, false, 0, 0, 0));
+        }
+        f.ExpectReply(NKikimrProto::OK);
+        f.Reply(4, MakeHolder<TEvStateStorage::TEvReplicaInfo>(f.TabletId, NKikimrProto::ERROR, 1, 0));
+        f.ExpectReply(NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(f.SignatureUpdateCount, 0);
+    }
+
     Y_UNIT_TEST(InvalidLateRepliesDoNotSupplySignatures) {
         TLookupFixture f(TEvStateStorage::TProxyOptions::SigAsync);
         f.Empty(0);
@@ -771,6 +825,11 @@ Y_UNIT_TEST_SUITE(TStateStorageProxyLookup) {
         f.Empty(4);
         f.ReplicaCookies[4] = cookie;
         f.Empty(4, NKikimrProto::TIMEOUT);
+        auto unsignedReply = MakeHolder<TEvStateStorage::TEvReplicaInfo>(f.TabletId, NKikimrProto::ERROR, 0, 0);
+        unsignedReply->Record.SetCookie(cookie);
+        f.Runtime.SendAsync(new IEventHandle(f.Requests[4], f.Replicas[4], unsignedReply.Release()));
+        f.ReplicaCookies[3] = cookie;
+        f.Empty(3);
         f.Elapse();
         UNIT_ASSERT_VALUES_EQUAL(f.SignatureUpdateCount, 0);
         f.Empty(4);

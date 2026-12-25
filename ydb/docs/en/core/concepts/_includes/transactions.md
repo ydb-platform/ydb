@@ -25,6 +25,14 @@ Supported **read-write modes**: *Serializable* (default) and *Snapshot Read-Writ
 * A transaction sees all changes that were committed before its first read (the time the snapshot was taken), plus its own changes made earlier in the same transaction (read-your-own-writes);
 * Linearizability **by key** is guaranteed: if transaction T1, affecting a certain key, completed before transaction T2, affecting **the same key**, began, then in the execution order T1 will be before T2. For transactions working with different keys, such an order is not guaranteed — the observed order of their commit may differ from the real order of their completion in time.
 
+#### Schema changes between queries {#tx-schema-changes}
+
+An [MVCC snapshot](../query_execution/mvcc.md) determines which versions of the data a transaction can read. Schema changes made in another session are checked separately.
+
+If a later query accesses a table the transaction has already used, {{ ydb-short-name }} checks whether it is still the same table with the same schema version. If the schema version changed, or if the table was dropped and recreated under the same name, the server aborts the transaction with [`ABORTED`](../../reference/ydb-sdk/ydb-status-codes.md#aborted) and reports `Scheme changed for ... during transaction execution.` This can happen even if the change affects only a column the query does not use. A query that refers to a dropped column can fail at compilation, before this check.
+
+Before changing a table's schema, let transactions that rely on its current schema finish.
+
 ### Snapshot Read-Write {#snapshot-read-write}
 
 **Essence.** It is [Snapshot Isolation](https://en.wikipedia.org/wiki/Snapshot_isolation) (analogous to Repeatable Read in PostgreSQL).

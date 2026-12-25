@@ -1,7 +1,6 @@
 #pragma once
 
 #include <ydb/core/scheme/scheme_pathid.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/fwd.h>
 
 namespace NKikimrPQ {
     class TPQTabletConfig;
@@ -53,7 +52,6 @@ struct TCdcCreation {
     NKikimrPQ::TPQTabletConfig& Topic;
     TString TablePath;
 
-    bool MatchesSource(const NYdb::NTable::TTableDescription& table, const Ydb::Table::ChangefeedDescription& expected) const;
     static bool SupportsPartitions(const NYdb::NTopic::TTopicDescription& topic);
     bool Prepare(const NYdb::NTopic::TTopicDescription& topic, const Ydb::Table::ChangefeedDescription& source, TString& error);
     bool SetTopicSetup(const NKikimrPQ::TPQTabletConfig& config, TString& error);

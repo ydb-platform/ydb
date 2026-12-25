@@ -131,6 +131,12 @@ public:
                 {"tid", tid},
                 {"pathId", Ev->Get()->DstPathId});
         } else if (cdc && cdc->HandleCreateFailure(Ev->Get()->CdcFailure, ctx)) {
+            if (Ev->Get()->CdcFailure == ECdcCreateFailure::SourceRemoved) {
+                // A new feed may already use the same path. Do not send DROP CONSUMER to it.
+                Self->RemoveTarget(db, *Replication, tid);
+                return true;
+            }
+
             if (target->GetStreamState() != streamState) {
                 db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(target->GetStreamState());
             }

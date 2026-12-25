@@ -30,6 +30,7 @@ enum class ECdcCreateFailure {
     Other,
     StreamAbsent,
     IncompatibleStream,
+    SourceRemoved,
     UnsupportedPartitions,
 };
 

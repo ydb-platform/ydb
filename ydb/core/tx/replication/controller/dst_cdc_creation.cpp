@@ -10,7 +10,6 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/control_plane.h>
 
 #include <google/protobuf/util/message_differencer.h>
@@ -60,20 +59,6 @@ void AddPathVersionCondition(NKikimrSchemeOp::TModifyScheme& tx, const TPathId& 
 }
 
 } // anonymous namespace
-
-bool TCdcCreation::MatchesSource(const NYdb::NTable::TTableDescription& table,
-        const Ydb::Table::ChangefeedDescription& expected) const
-{
-    const auto& feeds = table.GetChangefeedDescriptions();
-    const auto feed = FindIf(feeds, [&](const auto& item) { return item.GetName() == expected.name(); });
-    if (feed == feeds.end()) {
-        return false;
-    }
-
-    Ydb::Table::ChangefeedDescription actual;
-    feed->SerializeTo(actual);
-    return google::protobuf::util::MessageDifferencer::Equivalent(expected, actual);
-}
 
 bool TCdcCreation::SupportsPartitions(const NYdb::NTopic::TTopicDescription& topic) {
     const auto& partitions = topic.GetPartitions();

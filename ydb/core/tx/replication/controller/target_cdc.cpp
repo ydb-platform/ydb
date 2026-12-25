@@ -113,10 +113,10 @@ bool TTargetCdcTopic::PrepareDropDuringCreation(bool cascade, bool abandonSource
         return false;
     }
 
-    // SWITCHOVER only attaches an existing feed. Until CompleteCreate saves its topic id,
+    // IMPORT and SWITCHOVER only attach an existing feed. Until CompleteCreate saves its topic id,
     // no mirror can have started, so DROP must not retry the attachment.
     const bool finishDestination = Cdc->HasInitialCreateTxId() && !cascade
-        && !IsSwitchover(GetReplication()->GetConfig());
+        && GetReplication()->GetConfig().GetInitialScan();
     const bool removeSource = !abandonSource && !GetStreamName().empty();
     const bool finishSource = removeSource && !Cdc->HasInitialCreateTxId() && GetStreamState() == EStreamState::Creating;
     const bool creatingDestination = finishDestination && GetDstState() == EDstState::Creating;
@@ -163,6 +163,11 @@ bool TTargetCdcTopic::PrepareDirectDrop() {
 
 bool TTargetCdcTopic::HandleCreateFailure(ECdcCreateFailure failure, const TActorContext& ctx) {
     switch (failure) {
+    case ECdcCreateFailure::SourceRemoved:
+        if (GetDstState() != EDstState::Creating || Cdc->HasInitialCreateTxId() || GetDstPathId()) {
+            return false;
+        }
+        break;
     case ECdcCreateFailure::UnsupportedPartitions:
         // The source consumer was registered before we knew both partition layouts.
         if (GetStreamState() == EStreamState::Ready) {

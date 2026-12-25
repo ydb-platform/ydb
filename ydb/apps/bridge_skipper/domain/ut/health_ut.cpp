@@ -1226,6 +1226,9 @@ Y_UNIT_TEST_SUITE(BridgeSkipperHealth) {
         s.Now = TMonotonic::Seconds(104);
         UNIT_ASSERT(!s.Evaluate().Participating.contains("b"));
 
+        // Replaying the same evidence must not move the boundary to 104.
+        UNIT_ASSERT_VALUES_EQUAL(s.State.CleanEvidenceFrom.at("b"), TMonotonic::Seconds(103));
+
         // At stage two only the BSC reply sent at 100 is visible again.
         ++s.Cluster.Generation;
         s.Cluster.SentAt = s.Now;

@@ -334,7 +334,7 @@ THealthEvaluation EvaluatePiles(
     };
     std::vector<TObservation> bsc;
     std::vector<TObservation> fallback;
-    bool modeSwitch = false;
+    std::optional<TMonotonic> bscReturn;
     bool newTruncatedBsc = false;
     for (const auto& reply : replies.SelfChecks) {
         const auto* endpoint = FindEndpoint(replies, reply.Endpoint);
@@ -351,7 +351,9 @@ THealthEvaluation EvaluatePiles(
         const bool isNew = first || previous->second.SentAt != reply.SentAt || previous->second.Mode != mode;
         if (mode == ESelfCheckMode::Bsc) {
             // The first BSC replies after a restart can be clean by omission (Ov 3.2.5).
-            modeSwitch |= !first && previous->second.Mode == ESelfCheckMode::Fallback;
+            if (!first && previous->second.Mode == ESelfCheckMode::Fallback) {
+                bscReturn = std::max(bscReturn.value_or(reply.SentAt), reply.SentAt);
+            }
             newTruncatedBsc |= isNew && reply.Classification.Truncated;
             bsc.push_back({&reply, isNew});
         } else {
@@ -371,7 +373,7 @@ THealthEvaluation EvaluatePiles(
         newHostFallback |= fromHost && isNew;
         newFallback |= isNew;
     }
-    if (modeSwitch) {
+    if (bscReturn) {
         state.CleanSince.clear();
     }
     evaluation.BscAvailable = !bsc.empty();
@@ -385,11 +387,21 @@ THealthEvaluation EvaluatePiles(
 
     // These observations invalidate older clean replies for every pile,
     // including those that have not reached stage two yet.
-    const bool resetAll = newHostFallback || newTruncatedBsc || (bsc.empty() && newFallback);
+    const bool fallbackOnly = bsc.empty() && !fallback.empty();
+    const bool resetAll = newHostFallback || newTruncatedBsc
+        || (fallbackOnly && (!state.FallbackOnly || newFallback));
+    // With no fresh replies, retain the previous mode across the gap.
+    if (!bsc.empty() || !fallback.empty()) {
+        state.FallbackOnly = fallbackOnly;
+    }
     std::set<TString> keptPiles;
     for (const auto& [pile, pileState] : view.Piles) {
         if (resetAll) {
             state.CleanEvidenceFrom[pile] = now;
+        } else if (bscReturn) {
+            // The returning BSC reply can seed the window, but older sends cannot.
+            auto& from = state.CleanEvidenceFrom[pile];
+            from = std::max(from, *bscReturn);
         }
         auto participation = IsParticipating(pile, pileState, evaluation.Connectivity);
         TMonotonic participationAt = pileState == EPileState::NotSynchronized ? TMonotonic{} : view.SentAt;

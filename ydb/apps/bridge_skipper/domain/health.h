@@ -88,6 +88,8 @@ struct THealthState {
     };
     // Remember which fresh reply each endpoint has already contributed.
     std::map<TString, TObservedSelfCheck> EndpointSelfChecks;
+    // A cached non-host fallback can become the only evidence on generation lag.
+    bool FallbackOnly = false;
     // SelfCheck has no generation. The fallback-failure rule admits only sends
     // started after observing the current generation, including at startup.
     std::optional<ui64> Generation;

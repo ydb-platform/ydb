@@ -571,6 +571,45 @@ class ExpiredProposalTest(ReplicationCase):
         self.assertIsNone(a.replica.prepared)
         self.assertEqual(a.state.generation, 1)
 
+    async def test_expired_observer_vote_cannot_authorize_a_conflicting_primary(self):
+        h = await self.make(3, timings=tiny_timings(heartbeat_interval=60.0, prepare_ttl=1.5))
+        a, b, c = h.instances
+        b.timings.update({"prepare_ttl": 0.2})
+        clock = mock.Mock(return_value=0.0)
+        call = a._call
+
+        def lose_quorum(pile):
+            for node in pile.node_faults[:2]:
+                node.down = True
+            pile.on_nodes_changed()
+            self.assertFalse(pile.ready())
+
+        async def delay_observer_reply(peer, op, payload):
+            reply = await call(peer, op, payload)
+            if op == "prepare" and peer == b.index:
+                self.assertTrue(reply["ok"])
+                clock.return_value = 0.1
+                b.timings.update({"prepare_ttl": 1.5})
+                lose_quorum(a)
+                clock.return_value = 0.25
+                # B can now reserve its expired slot. Delay the push to A until A decides.
+                winner = await b.admin_update([(a.name, DISC), (b.name, PRIMARY), (c.name, DISC)])
+                self.assertTrue(winner.ok, winner.error)
+                clock.return_value = 0.4
+            return reply
+
+        lose_quorum(c)
+        proposal = model.derive(a.state, updates={b.index: D, c.index: D})
+        with mock.patch.object(a.replica, "_clock", clock), mock.patch.object(b.replica, "_clock", clock):
+            with mock.patch.object(a, "_call", delay_observer_reply), mock.patch.object(b, "_schedule_push"):
+                stale = await a._two_phase(proposal, "admin")
+        self.assertEqual(b.state.version, proposal.version)
+        self.assertEqual(b.state.primary, b.index)
+        self.assertFalse(stale.committed)
+        self.assertEqual(stale.refusals[b.index]["reason"], "prepare_expired")
+        self.assertIsNone(a.replica.prepared)
+        self.assertEqual(a.state.generation, 1)
+
     async def test_timing_change_does_not_shorten_an_existing_vote(self):
         h = await self.make(2, timings=tiny_timings(heartbeat_interval=60.0, prepare_ttl=1.5))
         a, b = h.instances

@@ -607,6 +607,17 @@ class ExpectedGenerationTest(GrpcCase):
         self.assertEqual(op.status, model.SUCCESS, operations.issue_texts(op))
         self.assertEqual((await self.get_state(c, label)).generation, 2)
 
+    async def test_last_live_node_can_disconnect_its_own_pile(self):
+        c = await self.make()
+        for n in (2, 3):
+            await self.control(c, "pile2", label=c.label("pile2", n), op="down", on=True)
+        self.assertFalse(c.inst("pile2").ready())
+        op = await self.update_expecting(c, c.label("pile2", 1), 1, ("pile2", DISC))
+        self.assertEqual(op.status, model.SUCCESS, operations.issue_texts(op))
+        state = await self.get_state(c, c.label("pile1"))
+        self.assertEqual(state.generation, 2)
+        self.assertEqual(state.pile_states[1].state, DISC)
+
     async def test_stale_generation_is_aborted_and_not_applied(self):
         c = await self.make()
         label = c.label("pile1")

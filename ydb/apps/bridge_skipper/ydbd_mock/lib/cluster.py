@@ -490,9 +490,9 @@ class PileInstance:
         else:
             # The local reservation predates every peer vote. Its age bounds
             # their ages without comparing clocks across processes.
-            for peer in required:
-                if peer in refusals:
-                    continue
+            # An observer that accepted also holds a slot excluding proposals
+            # with disjoint required sets. A missing observer casts no vote.
+            for peer in accepted:
                 ttl = replies[peer].get("prepare_ttl")
                 if ttl is None or age >= ttl:
                     refusals[peer] = {"ok": False, "reason": "prepare_expired"}

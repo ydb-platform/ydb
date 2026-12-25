@@ -130,7 +130,7 @@ void TUserTable::InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) 
     SetSchema(schema);
 }
 
-bool TUserTable::FinishUnownedColumnBuilding() {
+bool TUserTable::FinishColumnBuilding() {
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
     bool published = false;
@@ -140,9 +140,7 @@ bool TUserTable::FinishUnownedColumnBuilding() {
             continue;
         }
         column.IsBuildInProgress = false;
-        column.BuildIndexId = 0;
         description.SetIsBuildInProgress(false);
-        description.ClearBuildIndexId();
         published = true;
     }
     if (published) {
@@ -151,27 +149,24 @@ bool TUserTable::FinishUnownedColumnBuilding() {
     return published;
 }
 
-bool TUserTable::FinishOwnedColumnBuilding(ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome) {
+bool TUserTable::PublishGeneratedColumn(ui32 columnId, ui64 buildIndexId) {
     if (!buildIndexId) {
         return false;
     }
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
     for (auto& description : *schema.MutableColumns()) {
-        if (description.GetId() != columnId || description.GetBuildIndexId() != buildIndexId) {
+        if (description.GetId() != columnId || description.GetBuildIndexId() != buildIndexId
+            || !description.GetIsBuildInProgress()) {
             continue;
         }
         auto& column = Columns.at(columnId);
-        const bool published = outcome == EColumnBuildOutcome::Apply && description.GetIsBuildInProgress();
-        if (published) {
-            column.IsBuildInProgress = false;
-            description.SetIsBuildInProgress(false);
-        }
-        // Cancellation releases ownership without publishing the column.
+        column.IsBuildInProgress = false;
         column.BuildIndexId = 0;
+        description.SetIsBuildInProgress(false);
         description.ClearBuildIndexId();
         SetSchema(schema);
-        return published;
+        return true;
     }
     return false;
 }

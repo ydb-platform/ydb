@@ -182,7 +182,7 @@ public:
         const TTableInfo::TPtr tableInfo = context.SS->Tables.at(txState->TargetPathId);
         tableInfo->AlterVersion += 1;
 
-        const bool applyColumn = txState->BuildIndexOutcome && txState->BuildIndexOutcome->HasApplyColumn();
+        const bool applyColumn = txState->BuildIndexOutcome && txState->BuildIndexOutcome->HasApply();
         for (auto& column : tableInfo->Columns) {
             if (txState->BuildColumnId && (column.first != txState->BuildColumnId || !applyColumn)) {
                 continue;
@@ -387,7 +387,8 @@ public:
         if (finalizeMainTable.GetBuildColumnId()) {
             const auto* build = context.SS->IndexBuilds.FindPtr(TIndexBuildId(finalizeMainTable.GetBuildIndexId()));
             const auto* column = context.SS->Tables.at(tablePathId)->Columns.FindPtr(finalizeMainTable.GetBuildColumnId());
-            const bool apply = finalizeMainTable.HasOutcome() && finalizeMainTable.GetOutcome().HasApplyColumn();
+            const auto& outcome = finalizeMainTable.GetOutcome();
+            const bool apply = outcome.HasApply() && !outcome.GetApply().HasIndexPathId();
             const bool cancel = !finalizeMainTable.HasOutcome();
             if (!Transaction.GetInternal() || !build || !(*build)->IsBuildGeneratedColumn() || (*build)->IsBroken
                 || (*build)->ApplyTxId != OperationId.GetTxId() || (*build)->ApplyTxDone
@@ -399,7 +400,7 @@ public:
                     || cancel && ((*build)->State == TIndexBuildInfo::EState::Cancellation_Applying
                         || (*build)->State == TIndexBuildInfo::EState::Rejection_Applying))
                 || (apply && (!column || column->IsDropped() || !column->IsBuildInProgress))
-                || (cancel && column && !column->IsDropped() && !column->IsBuildInProgress))
+                || (cancel && column && !column->IsDropped()))
             {
                 result->SetError(NKikimrScheme::StatusInvalidParameter, "Generated-column finalization target changed or published");
                 return result;

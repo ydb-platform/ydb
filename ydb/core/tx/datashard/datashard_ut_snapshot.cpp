@@ -378,7 +378,8 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         const auto proposal = finalization.front()->Get()->Record;
         auto changed = ParseSchemeTx(proposal);
         auto& finalize = *changed.MutableFinalizeBuildIndex();
-        UNIT_ASSERT(finalize.GetOutcome().HasApplyColumn());
+        UNIT_ASSERT(finalize.GetOutcome().HasApply());
+        UNIT_ASSERT(!finalize.GetOutcome().GetApply().HasIndexPathId());
         UNIT_ASSERT_VALUES_EQUAL(finalize.GetBuildIndexId(), buildId);
         UNIT_ASSERT_VALUES_EQUAL(test.FindBuildColumn(before, finalize.GetBuildColumnId()).GetBuildIndexId(), buildId);
 
@@ -416,7 +417,8 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         const auto proposalSender = finalization.front()->Sender;
         const auto validTx = ParseSchemeTx(validProposal);
         const auto& finalize = validTx.GetFinalizeBuildIndex();
-        UNIT_ASSERT(finalize.GetOutcome().HasApplyColumn());
+        UNIT_ASSERT(finalize.GetOutcome().HasApply());
+        UNIT_ASSERT(!finalize.GetOutcome().GetApply().HasIndexPathId());
         UNIT_ASSERT(finalize.GetBuildColumnId());
         UNIT_ASSERT(finalize.GetBuildIndexId());
         const auto& column = test.FindBuildColumn(before, finalize.GetBuildColumnId());
@@ -487,82 +489,6 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(GetSnapshotCount(runtime, test.Shard), snapshotsBefore - removedSnapshots);
     }
 
-    Y_UNIT_TEST_TWIN(FinalizeGeneratedBuildRejectsChangedPreparedRetry, MismatchedColumn) {
-        TGeneratedBuildFinalizationTest test;
-        auto& runtime = test.Runtime;
-        auto finalization = test.BlockFinalizationProposals();
-        const auto buildId = test.StartBuild();
-        runtime.WaitFor("generated build finalization proposal", [&] { return !finalization.empty(); }, TDuration::Seconds(30));
-
-        const auto before = test.ReadShardSchema();
-        const auto snapshotsBefore = GetSnapshotCount(runtime, test.Shard);
-        const auto validProposal = finalization.front()->Get()->Record;
-        const auto validTx = ParseSchemeTx(validProposal);
-        const auto wrongIdentity = MismatchGeneratedBuildIdentity(validTx, MismatchedColumn, before);
-        auto changedVersion = validTx;
-        changedVersion.MutableFinalizeBuildIndex()->SetTableSchemaVersion(validTx.GetFinalizeBuildIndex().GetTableSchemaVersion() + 1);
-        auto cleanup = validTx;
-        cleanup.MutableFinalizeBuildIndex()->ClearOutcome();
-        auto cleanupWithoutIdentity = cleanup;
-        cleanupWithoutIdentity.MutableFinalizeBuildIndex()->ClearBuildColumnId();
-        cleanupWithoutIdentity.MutableFinalizeBuildIndex()->ClearBuildIndexId();
-        cleanupWithoutIdentity.MutableSeqNo()->SetRound(validTx.GetSeqNo().GetRound() + 1);
-
-        ui32 notified = 0;
-        auto notifications = runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](const auto& event) {
-            if (event->Get()->Record.GetTxId() == test.FinalizeTxId) {
-                ++notified;
-            }
-        });
-        TBlockEvents<TEvTxProcessing::TEvPlanStep> completion(runtime, test.FinalizationPlanMatcher());
-        finalization.Stop().Unblock();
-        runtime.WaitFor("valid generated finalization prepared", [&] { return !completion.empty(); }, TDuration::Seconds(30));
-
-        const auto retryFinalize = [&](const TSchemeTx& body) {
-            auto proposal = MakeHolder<TEvDataShard::TEvProposeTransaction>();
-            proposal->Record = validProposal;
-            proposal->Record.SetTxBody(body.SerializeAsString());
-            runtime.SendToPipe(test.Shard, test.Sender, proposal.Release());
-            return runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(test.Sender)->Get()->Record;
-        };
-
-        // A prepared finalization remains immutable until its plan arrives.
-        for (bool reboot : {false, true}) {
-            if (reboot) {
-                RebootTablet(runtime, test.Shard, test.Sender);
-            }
-            CheckFinalizeSchemeChanged(retryFinalize(wrongIdentity), "prepared generated column build");
-            CheckFinalizeSchemeChanged(retryFinalize(changedVersion), "prepared generated column build");
-            CheckFinalizeSchemeChanged(retryFinalize(cleanup), "prepared generated column build");
-            CheckFinalizeSchemeChanged(retryFinalize(cleanupWithoutIdentity), "prepared generated column build");
-            auto changedType = validTx;
-            changedType.ClearFinalizeBuildIndex();
-            auto& initiate = *changedType.MutableInitiateBuildIndex();
-            const auto& finalize = validTx.GetFinalizeBuildIndex();
-            initiate.MutablePathId()->CopyFrom(finalize.GetPathId());
-            initiate.SetTableSchemaVersion(finalize.GetTableSchemaVersion());
-            initiate.SetBuildColumnId(finalize.GetBuildColumnId());
-            initiate.SetBuildIndexId(finalize.GetBuildIndexId());
-            changedType.MutableSeqNo()->SetRound(validTx.GetSeqNo().GetRound() + 1);
-            const auto wrongType = retryFinalize(changedType);
-            UNIT_ASSERT_VALUES_EQUAL_C(wrongType.GetStatus(), TProposeResult::ERROR, wrongType.DebugString());
-            UNIT_ASSERT_VALUES_EQUAL_C(wrongType.GetError().size(), 1u, wrongType.DebugString());
-            UNIT_ASSERT_VALUES_EQUAL_C(wrongType.GetError(0).GetKind(), NKikimrTxDataShard::TError::BAD_ARGUMENT, wrongType.DebugString());
-            const auto identical = retryFinalize(validTx);
-            UNIT_ASSERT_VALUES_EQUAL_C(identical.GetStatus(), TProposeResult::PREPARED, identical.DebugString());
-            CheckSameSchema(test.ReadShardSchema(), before);
-            UNIT_ASSERT_VALUES_EQUAL(notified, 0u);
-        }
-
-        completion.Stop().Unblock();
-        test.WaitForBuildDone(buildId);
-        UNIT_ASSERT_GT(notified, 0u);
-        test.CheckPublishedColumn(validTx);
-        const auto& completed = validTx.GetFinalizeBuildIndex();
-        const ui64 removedSnapshots = bool(completed.GetSnapshotStep()) + bool(completed.GetExtraSnapshotStep());
-        UNIT_ASSERT_VALUES_EQUAL(GetSnapshotCount(runtime, test.Shard), snapshotsBefore - removedSnapshots);
-    }
-
     Y_UNIT_TEST(GeneratedCancellationFinalizesAfterColumnDrop) {
         TGeneratedBuildFinalizationTest test;
         auto& runtime = test.Runtime;
@@ -575,7 +501,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         runtime.WaitFor("generated cancellation finalization", [&] { return !finalization.empty(); }, TDuration::Seconds(30));
         const auto tx = ParseSchemeTx(finalization.front()->Get()->Record);
         const auto& finalize = tx.GetFinalizeBuildIndex();
-        UNIT_ASSERT(!finalize.GetOutcome().HasApplyColumn());
+        UNIT_ASSERT(!finalize.HasOutcome());
         UNIT_ASSERT_VALUES_EQUAL(finalize.GetBuildIndexId(), buildId);
         const auto before = test.ReadShardSchema();
         UNIT_ASSERT(!AnyOf(before.GetColumns(), [&](const auto& column) { return column.GetId() == finalize.GetBuildColumnId(); }));

@@ -4343,7 +4343,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         env.TestWaitNotification(runtime, txId);
     }
 
-    Y_UNIT_TEST_TWIN(GeneratedBuildPreparePreservesIdentity, Initiate) {
+    Y_UNIT_TEST_TWIN(GeneratedBuildPrepareValidatesAndRetries, Initiate) {
         using TSchemeTx = NKikimrTxDataShard::TFlatSchemeTransaction;
         using TResult = NKikimrTxDataShard::TEvProposeTransactionResult;
         TTestBasicRuntime runtime;
@@ -4412,9 +4412,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             wrongBuild.MutableInitiateBuildIndex()->SetBuildIndexId(buildId + 1);
             mixedIndex.MutableInitiateBuildIndex()->MutableIndexDescription();
             mixedSnapshot.MutableInitiateBuildIndex()->SetSnapshotName("Snapshot0");
-            legacy.MutableInitiateBuildIndex()->ClearBuildColumnId();
-            legacy.MutableInitiateBuildIndex()->ClearBuildIndexId();
-            legacy.MutableInitiateBuildIndex()->SetSnapshotName("Snapshot0");
         } else {
             const auto& finalize = valid.GetFinalizeBuildIndex();
             UNIT_ASSERT(!finalize.HasSnapshotStep() && !finalize.HasSnapshotTxId());
@@ -4422,7 +4419,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             wrongVersion.MutableFinalizeBuildIndex()->SetTableSchemaVersion(before.GetTableSchemaVersion() + 2);
             wrongColumn.MutableFinalizeBuildIndex()->SetBuildColumnId(before.GetKeyColumnIds(0));
             wrongBuild.MutableFinalizeBuildIndex()->SetBuildIndexId(buildId + 1);
-            wrongBuild.MutableFinalizeBuildIndex()->ClearOutcome();
             mixedIndex.MutableFinalizeBuildIndex()->MutableOutcome()->MutableApply()->MutableIndexPathId()->SetLocalId(1);
             mixedSnapshot.MutableFinalizeBuildIndex()->SetSnapshotStep(1);
             // Without the new fields, the legacy branch still requires a snapshot.
@@ -4431,10 +4427,15 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         }
 
         proposals.Stop();
-        for (const auto* body : {&wrongPath, &wrongVersion, &wrongColumn, &mixedIndex, &mixedSnapshot}) {
+        for (const auto* body : {&wrongPath, &wrongVersion, &wrongColumn, &mixedSnapshot}) {
             checkRejected(propose(*body, proposal.GetTxId()), "build identity");
         }
+        checkRejected(propose(mixedIndex, proposal.GetTxId()),
+            Initiate ? "build identity" : "expects an empty Apply or no outcome");
         if (!Initiate) {
+            auto earlyCancel = valid;
+            earlyCancel.MutableFinalizeBuildIndex()->ClearOutcome();
+            checkRejected(propose(earlyCancel, proposal.GetTxId()), "build identity");
             checkRejected(propose(wrongBuild, proposal.GetTxId()), "build identity");
             const auto noSnapshot = propose(legacy, proposal.GetTxId());
             UNIT_ASSERT_VALUES_EQUAL_C(noSnapshot.GetStatus(), TResult::ERROR, noSnapshot.DebugString());
@@ -4454,15 +4455,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         if (!Initiate) {
             exact.MutableSeqNo()->SetRound(valid.GetSeqNo().GetRound() + 1);
         }
-        for (auto* body : {&wrongBuild, &wrongPath, &wrongVersion, &wrongColumn, &mixedIndex, &mixedSnapshot, &legacy}) {
-            *body->MutableSeqNo() = exact.GetSeqNo();
-        }
         for (bool reboot : {false, true}) {
             if (reboot) {
                 RebootTablet(runtime, shard, sender);
-            }
-            for (const auto* body : {&wrongBuild, &wrongPath, &wrongVersion, &wrongColumn, &mixedIndex, &mixedSnapshot, &legacy}) {
-                checkRejected(propose(*body, proposal.GetTxId()), "prepared generated column build");
             }
             const auto identical = propose(exact, proposal.GetTxId());
             UNIT_ASSERT_VALUES_EQUAL_C(identical.GetStatus(), TResult::PREPARED, identical.DebugString());

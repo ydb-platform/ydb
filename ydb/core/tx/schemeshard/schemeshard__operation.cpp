@@ -336,7 +336,7 @@ NKikimrScheme::EStatus* PersistGeneratedBuildAcceptance(
         const bool matchingPhase = apply ? info.State == EState::Applying
             : info.State == EState::Cancellation_Applying || info.State == EState::Rejection_Applying;
         const bool matchingOutcome = apply
-            ? accepted->BuildIndexOutcome && accepted->BuildIndexOutcome->HasApplyColumn()
+            ? accepted->BuildIndexOutcome && accepted->BuildIndexOutcome->HasApply()
             : !accepted->BuildIndexOutcome;
         if (matchingPhase && matchingOutcome && info.ApplyTxId == txId && !info.ApplyTxDone
             && accepted->TxType == TTxState::TxFinalizeBuildIndex

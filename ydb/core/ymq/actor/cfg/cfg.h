@@ -8,7 +8,4 @@ namespace NKikimr::NSQS {
 const NKikimrConfig::TSqsConfig& Cfg();
 ui32 GetLeadersDescriberUpdateTimeMs();
 
-// Whether all the requests of a queue are proxied to one node.
-bool IsQueueLeaderEnabled(const NKikimrConfig::TSqsConfig& config);
-
 } // namespace NKikimr::NSQS

@@ -387,7 +387,6 @@ namespace NKikimr::NHttpProxy {
                     NKikimr::NSQS::TAuthActorData data {
                         .SQSRequest = std::move(requestHolder),
                         .UserSidCallback = [](const TString& userSid) { Y_UNUSED(userSid); },
-                        .EnableQueueLeader = true,
                         .Action = action,
                         .ExecutorPoolID = PoolId,
                         .CloudID = CloudId,

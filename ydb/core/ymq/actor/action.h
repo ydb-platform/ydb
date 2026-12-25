@@ -7,7 +7,6 @@
 #include "events.h"
 #include "limits.h"
 #include "log.h"
-#include "proxy_actor.h"
 #include "queue_quoter.h"
 #include "serviceid.h"
 #include "topic_pqrb_metrics.h"
@@ -63,6 +62,11 @@ public:
         return false;
     }
 
+    // Attributes and tags are cached by every node, so a change made through another node is seen with a delay.
+    static constexpr bool BypassQueueAttributesCache() { // override it in TDerived if the delay is not acceptable
+        return false;
+    }
+
     // For queue requests
     static constexpr bool NeedExistingQueue() {
         return true;
@@ -84,7 +88,10 @@ public:
         if (TDerived::NeedQueueTags()) {
             configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::NeedQueueTags;
         }
-        if (TProxyActor::NeedCreateProxyActor(Action_)) {
+        if (TDerived::BypassQueueAttributesCache()) {
+            configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::BypassCache;
+        }
+        if (IsActionWithExistingQueue(Action_)) {
             // Every action of a queue depends on both of them: the deadline of detailed counters is stored
             // in the attributes, and the tags are returned in the response metadata (see SendReplyAndDie).
             configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::NeedQueueAttributes;
@@ -159,6 +166,12 @@ public:
 
                 return;
             }
+        }
+
+        if (IsActionWithExistingQueue(Action_) && (!UserName_ || !GetQueueName())) {
+            MakeError(MutableErrorDesc(), NErrors::INVALID_PARAMETER_VALUE, "Both account and queue name should be specified.");
+            SendReplyAndDie();
+            return;
         }
 
         DoBootstrap();

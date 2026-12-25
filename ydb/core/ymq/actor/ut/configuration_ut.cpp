@@ -4,7 +4,6 @@
 #include <ydb/core/testlib/basics/helpers.h>
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/core/ymq/actor/actor.h>
-#include <ydb/core/ymq/actor/cfg/cfg.h>
 #include <ydb/core/ymq/actor/events.h>
 #include <ydb/core/ymq/actor/serviceid.h>
 #include <ydb/core/ymq/base/action.h>
@@ -28,21 +27,19 @@ namespace NKikimr::NSQS {
             }
         };
 
-        // Some of the actions read the config in the constructor, so they must be created by an actor.
-        class TActionLauncher final: public NActors::TActorBootstrapped<TActionLauncher> {
+        class TResponseCallback final: public IReplyCallback {
         public:
-            explicit TActionLauncher(const NKikimrClient::TSqsRequest& request)
-                : Request_(request)
+            explicit TResponseCallback(const TActorId& receiver)
+                : Receiver_(receiver)
             {
             }
 
-            void Bootstrap() {
-                Register(CreateActionActor(Request_, MakeHolder<TNoopReplyCallback>()));
-                PassAway();
+        private:
+            void DoSendReply(const NKikimrClient::TSqsResponse& response) override {
+                TActivationContext::Send(new IEventHandle(Receiver_, TActorId(), new TSqsEvents::TEvSqsResponse(response)));
             }
 
-        private:
-            const NKikimrClient::TSqsRequest Request_;
+            const TActorId Receiver_;
         };
 
         // A result set of one row, all the columns are optional.
@@ -177,7 +174,6 @@ namespace NKikimr::NSQS {
                 queue.QueueName = QueueName;
                 queue.CustomName = QueueName;
                 queue.TablesFormat = tablesFormat;
-                queue.LeaderTabletId = 72075186224037888;
                 queue.Version = version;
                 queue.ShardsCount = 1;
                 queue.TopicCreated = topicCreated;
@@ -221,18 +217,12 @@ namespace NKikimr::NSQS {
             TActorId Service;
         };
 
-        template <bool EnableQuoting, bool EnableQueueLeader>
         class TQuotingFixture: public TServiceFixture {
             void Configure(NKikimrConfig::TSqsConfig& config) override {
-                config.SetEnableQueueLeader(EnableQueueLeader);
-                config.MutableQuotingConfig()->SetEnableQuoting(EnableQuoting);
+                config.MutableQuotingConfig()->SetEnableQuoting(true);
                 config.MutableQuotingConfig()->MutableLocalRateLimiterConfig()->MutableRates()->SetStdSendMessageRate(10);
             }
         };
-
-        using TQuotingWithProxyingFixture = TQuotingFixture<true, true>;
-        using TQuotingWithoutProxyingFixture = TQuotingFixture<true, false>;
-        using TNoQuotingWithoutProxyingFixture = TQuotingFixture<false, false>;
 
         ui64 GetRequestedFlags(const NKikimrClient::TSqsRequest& request) {
             NActors::TTestBasicRuntime runtime;
@@ -240,7 +230,7 @@ namespace NKikimr::NSQS {
             runtime.GetAppData().SqsConfig.SetRequestTimeoutMs(0);
             const auto edge = runtime.AllocateEdgeActor();
             runtime.RegisterService(MakeSqsServiceID(runtime.GetNodeId()), edge);
-            runtime.Register(new TActionLauncher(request));
+            runtime.Register(CreateActionActor(request, MakeHolder<TNoopReplyCallback>())); // is created outside of the actor system
             auto ev = runtime.GrabEdgeEvent<TSqsEvents::TEvGetConfiguration>(edge, TDuration::Seconds(10));
             UNIT_ASSERT(ev);
             return ev->Get()->Flags;
@@ -261,7 +251,7 @@ namespace NKikimr::NSQS {
         UNIT_ASSERT_C(event.AreQueueTagsNeeded(), #action);                                          \
     }
 
-            ENUMERATE_PROXY_ACTIONS(CHECK_ACTION)
+            ENUMERATE_ACTIONS_WITH_EXISTING_QUEUE(CHECK_ACTION)
 
 #undef CHECK_ACTION
         }
@@ -393,56 +383,107 @@ namespace NKikimr::NSQS {
             UNIT_ASSERT(GetConfiguration(0)->TopicCreated);
         }
 
-        Y_UNIT_TEST_F(QueueQuoterResources, TServiceFixture) {
-            auto& quoting = *Runtime.GetAppData().SqsConfig.MutableQuotingConfig();
-            quoting.SetEnableQuoting(true);
-            auto& rates = *quoting.MutableLocalRateLimiterConfig()->MutableRates();
-            rates.SetStdSendMessageRate(10);
-            rates.SetStdReceiveMessageRate(20);
-            rates.SetStdDeleteMessageRate(30);
-            rates.SetStdChangeMessageVisibilityRate(40);
-            rates.SetCreateObjectsRate(1);
-            rates.SetDeleteObjectsRate(1);
-            rates.SetOtherRequestsRate(1);
+        Y_UNIT_TEST_F(QuotasAreShared, TQuotingFixture) {
             SendQueuesList();
-
             const auto configuration = GetConfiguration(EFlags::NeedQueueAttributes);
+            UNIT_ASSERT(configuration->QueueQuoter);
+            // the quota of the other actions is counted per account
             UNIT_ASSERT(configuration->QuoterResources);
-            const auto& resources = configuration->QuoterResources->ActionsResources;
-            for (const auto action : {EAction::SendMessage, EAction::SendMessageBatch, EAction::ReceiveMessage, EAction::DeleteMessage,
-                    EAction::DeleteMessageBatch, EAction::ChangeMessageVisibility, EAction::ChangeMessageVisibilityBatch}) {
-                UNIT_ASSERT_C(resources.contains(action), action);
-            }
-            UNIT_ASSERT_VALUES_EQUAL(resources.at(EAction::SendMessage).ResourceId, resources.at(EAction::SendMessageBatch).ResourceId);
-            UNIT_ASSERT_VALUES_UNEQUAL(resources.at(EAction::SendMessage).ResourceId, resources.at(EAction::ReceiveMessage).ResourceId);
-
-            // the limits do not change while the queue is served by the node
-            const auto next = GetConfiguration(EFlags::NeedQueueAttributes);
-            UNIT_ASSERT_VALUES_EQUAL(next->QuoterResources->ActionsResources.at(EAction::SendMessage).ResourceId, resources.at(EAction::SendMessage).ResourceId);
+            UNIT_ASSERT(!configuration->QuoterResources->ActionsResources.contains(EAction::SendMessage));
         }
 
-        Y_UNIT_TEST_F(QuotasAreLocalWithProxying, TQuotingWithProxyingFixture) {
+        Y_UNIT_TEST_F(NoSharedQuotasWithoutQuoting, TServiceFixture) {
             SendQueuesList();
             UNIT_ASSERT(!GetConfiguration(EFlags::NeedQueueAttributes)->QueueQuoter);
         }
 
-        Y_UNIT_TEST_F(QuotasAreSharedWithoutProxying, TQuotingWithoutProxyingFixture) {
+        Y_UNIT_TEST_F(ChangeThroughAnotherNode, TServiceFixture) {
+            const ui64 freshAttributes = static_cast<ui64>(EFlags::NeedQueueAttributes) | EFlags::BypassCache;
             SendQueuesList();
-            UNIT_ASSERT(GetConfiguration(EFlags::NeedQueueAttributes)->QueueQuoter);
+            UNIT_ASSERT_VALUES_EQUAL(GetConfiguration(EFlags::NeedQueueAttributes)->QueueAttributes->VisibilityTimeout, TDuration::Seconds(30));
+
+            State.VisibilityTimeoutMs = 45000;
+            UNIT_ASSERT_VALUES_EQUAL(GetConfiguration(EFlags::NeedQueueAttributes)->QueueAttributes->VisibilityTimeout, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(GetConfiguration(freshAttributes)->QueueAttributes->VisibilityTimeout, TDuration::Seconds(45));
+            // the cache is updated too
+            UNIT_ASSERT_VALUES_EQUAL(GetConfiguration(EFlags::NeedQueueAttributes)->QueueAttributes->VisibilityTimeout, TDuration::Seconds(45));
+            UNIT_ASSERT_VALUES_EQUAL(State.AttributesReads, 2);
         }
 
-        Y_UNIT_TEST_F(NoSharedQuotasWithoutQuoting, TNoQuotingWithoutProxyingFixture) {
+        Y_UNIT_TEST_F(FreshRequestDoesNotUseRunningRead, TServiceFixture) {
+            const ui64 freshAttributes = static_cast<ui64>(EFlags::NeedQueueAttributes) | EFlags::BypassCache;
             SendQueuesList();
-            UNIT_ASSERT(!GetConfiguration(EFlags::NeedQueueAttributes)->QueueQuoter);
+            State.HoldResponses = true;
+            const auto edge = RequestConfiguration(EFlags::NeedQueueAttributes);
+            WaitHeldRequests(1);
+            auto obsoleteResponse = MakeAttributesResponse(State);
+
+            State.VisibilityTimeoutMs = 45000;
+            const auto freshEdge1 = RequestConfiguration(freshAttributes);
+            const auto freshEdge2 = RequestConfiguration(freshAttributes);
+            Runtime.Send(new IEventHandle(State.HeldRequests[0], TActorId(), obsoleteResponse.Release()));
+            UNIT_ASSERT_VALUES_EQUAL(GrabConfiguration(edge)->QueueAttributes->VisibilityTimeout, TDuration::Seconds(30));
+
+            WaitHeldRequests(2);
+            Runtime.Send(new IEventHandle(State.HeldRequests[1], TActorId(), MakeAttributesResponse(State).Release()));
+            UNIT_ASSERT_VALUES_EQUAL(GrabConfiguration(freshEdge1)->QueueAttributes->VisibilityTimeout, TDuration::Seconds(45));
+            UNIT_ASSERT_VALUES_EQUAL(GrabConfiguration(freshEdge2)->QueueAttributes->VisibilityTimeout, TDuration::Seconds(45));
+            UNIT_ASSERT_VALUES_EQUAL(State.AttributesReads, 2);
         }
 
-        Y_UNIT_TEST(QueueLeaderOptions) {
-            NKikimrConfig::TSqsConfig config;
-            UNIT_ASSERT(IsQueueLeaderEnabled(config));
-            config.SetEnableQueueLeader(false);
-            UNIT_ASSERT(!IsQueueLeaderEnabled(config));
-            config.SetEnableQueueMaster(true); // the old option has a priority
-            UNIT_ASSERT(IsQueueLeaderEnabled(config));
+        Y_UNIT_TEST(TagActionsBypassCache) {
+#define CHECK_ACTION(action, expected)                                                               \
+    {                                                                                                \
+        NKikimrClient::TSqsRequest request;                                                          \
+        request.SetRequestId(#action);                                                               \
+        request.Mutable##action()->MutableAuth()->SetUserName(UserName);                             \
+        request.Mutable##action()->SetQueueName(QueueName);                                          \
+        const TSqsEvents::TEvGetConfiguration event("", "", "", GetRequestedFlags(request));         \
+        UNIT_ASSERT_VALUES_EQUAL_C(event.IsCacheBypassed(), expected, #action);                      \
+    }
+
+            CHECK_ACTION(TagQueue, true)
+            CHECK_ACTION(UntagQueue, true)
+            CHECK_ACTION(ListQueueTags, true)
+            CHECK_ACTION(DeleteQueue, true)
+            CHECK_ACTION(SendMessage, false)
+            CHECK_ACTION(ReceiveMessage, false)
+
+#undef CHECK_ACTION
+        }
+
+        Y_UNIT_TEST_F(QueueNameIsRequired, TServiceFixture) {
+            const auto edge = Runtime.AllocateEdgeActor();
+            NKikimrClient::TSqsRequest request;
+            request.SetRequestId("request");
+            request.MutableReceiveMessage()->MutableAuth()->SetUserName(UserName);
+            Runtime.Register(CreateActionActor(request, MakeHolder<TResponseCallback>(edge)));
+            const auto ev = Runtime.GrabEdgeEvent<TSqsEvents::TEvSqsResponse>(edge, TDuration::Seconds(10));
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetReceiveMessage().GetError().GetErrorCode(), "InvalidParameterValue");
+        }
+
+        // Nodes of the old versions proxy the requests of a queue to one node.
+        Y_UNIT_TEST_F(ProxiedRequestOfOldNode, TServiceFixture) {
+            const auto proxyService = Runtime.Register(CreateSqsProxyService());
+            NActors::TDispatchOptions options;
+            options.FinalEvents.emplace_back(NActors::TEvents::TSystem::Bootstrap);
+            UNIT_ASSERT(Runtime.DispatchEvents(options, TDuration::Seconds(10)));
+            SendQueuesList();
+
+            const auto edge = Runtime.AllocateEdgeActor();
+            auto request = MakeHolder<TSqsEvents::TEvSqsRequest>();
+            request->Record.SetRequestId("proxied");
+            request->Record.MutableListQueueTags()->MutableAuth()->SetUserName(UserName);
+            request->Record.MutableListQueueTags()->SetQueueName(QueueName);
+            Runtime.Send(new IEventHandle(proxyService, edge, request.Release()));
+
+            const auto response = Runtime.GrabEdgeEvent<TSqsEvents::TEvSqsResponse>(edge, TDuration::Seconds(10));
+            UNIT_ASSERT(response);
+            const auto& record = response->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetRequestId(), "proxied");
+            UNIT_ASSERT_C(!record.GetListQueueTags().HasError(), record);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetListQueueTags().TagsSize(), 1);
         }
     } // Y_UNIT_TEST_SUITE(QueueConfiguration)
 

@@ -1143,9 +1143,8 @@ message TSqsConfig {
 
     optional THttpServerConfig HttpServerConfig = 4;
 
-    // Turn on queue leaders option
-    optional bool EnableQueueMaster = 6 [default = true]; // TODO: remove
-    optional bool EnableQueueLeader = 68 [default = true];
+    optional bool EnableQueueMaster = 6 [default = true]; // not used, TODO: remove from config
+    optional bool EnableQueueLeader = 68 [default = true]; // not used, TODO: remove from config
 
     // Time to live for queue attributes cache
     optional uint64 QueueAttributesCacheTimeMs = 8 [default = 60000];
@@ -1175,12 +1174,11 @@ message TSqsConfig {
     repeated string MeteringCloudNetCidr = 53;
     repeated string MeteringYandexNetCidr = 54;
 
-    // TODO: remove both
-    optional uint32 MastersDescriberUpdateTimeMs = 17 [default = 10000];
-    optional uint32 MasterConnectTimeoutMs = 18 [default = 10000];
+    optional uint32 MastersDescriberUpdateTimeMs = 17 [default = 10000]; // TODO: remove
+    optional uint32 MasterConnectTimeoutMs = 18 [default = 10000]; // not used, TODO: remove from config
 
     optional uint32 LeadersDescriberUpdateTimeMs = 69 [default = 10000];
-    optional uint32 LeaderConnectTimeoutMs = 70 [default = 10000];
+    optional uint32 LeaderConnectTimeoutMs = 70 [default = 10000]; // not used, TODO: remove from config
 
     optional uint64 MinMessageRetentionPeriodMs = 19 [default = 60000];
 
@@ -1330,7 +1328,7 @@ message TSqsConfig {
 
     optional TYcSearchEventsConfig YcSearchEventsConfig = 66;
     optional TYdbAuthConfig AuthConfig = 67;
-    optional uint64 StartLocalLeaderInflightMax = 71 [default = 500];
+    optional uint64 StartLocalLeaderInflightMax = 71 [default = 500]; // not used, TODO: remove from config
     optional TCloudEventsConfig CloudEventsConfig = 73;
 }
 

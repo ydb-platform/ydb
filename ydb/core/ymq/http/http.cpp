@@ -309,7 +309,7 @@ void THttpRequest::ExtractQueueAndAccountNames(const TStringBuf path) {
         QueueName_ = ExtractQueueNameFromPath(pathAndQuery);
         AccountName_ = NKikimr::NSQS::ExtractAccountNameFromPath(pathAndQuery, IsPrivateRequest_);
 
-        if (IsProxyAction(Action_)) {
+        if (IsActionWithExistingQueue(Action_)) {
             if (QueryParams_.QueueUrl && *QueryParams_.QueueUrl) {
                 if (!QueueName_) {
                     throw TSQSException(NErrors::INVALID_PARAMETER_VALUE) << "Invalid queue url.";
@@ -566,9 +566,7 @@ bool THttpRequest::SetupRequest() {
             return false;
     }
 
-    RLOG_SQS_BASE_DEBUG(*Parent_->ActorSystem_, "Create proxy action actor for request " << SecureShortUtf8DebugString(*requestHolder));
-
-    const bool enableQueueLeader = IsQueueLeaderEnabled(Parent_->Config);
+    RLOG_SQS_BASE_DEBUG(*Parent_->ActorSystem_, "Create action actor for request " << SecureShortUtf8DebugString(*requestHolder));
 
     auto httpCallback = MakeHolder<THttpCallback>(this, *requestHolder);
 
@@ -576,7 +574,6 @@ bool THttpRequest::SetupRequest() {
         .SQSRequest = std::move(requestHolder),
         .HTTPCallback = std::move(httpCallback),
         .UserSidCallback = [this](const TString& userSid) { UserSid_ = userSid; },
-        .EnableQueueLeader = enableQueueLeader,
         .Action = Action_,
         .ExecutorPoolID = Parent_->PoolId_,
         .CloudID = AccountName_,

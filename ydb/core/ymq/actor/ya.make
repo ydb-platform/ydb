@@ -30,8 +30,6 @@ SRCS(
     metering.cpp
     modify_permissions.cpp
     monitoring.cpp
-    node_tracker.cpp
-    proxy_actor.cpp
     purge_queue.cpp
     queue_quoter.cpp
     receive_message.cpp
@@ -114,5 +112,6 @@ RECURSE(
 )
 
 RECURSE_FOR_TESTS(
+    ut
     yc_search_ut
 )

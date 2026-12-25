@@ -6,9 +6,8 @@ import time
 import requests
 import json
 import uuid
-import re
 import socket
-from hamcrest import assert_that, equal_to, not_none, none, greater_than, less_than_or_equal_to, any_of, not_
+from hamcrest import assert_that, equal_to, not_none, any_of
 
 import yatest
 
@@ -292,11 +291,9 @@ class KikimrSqsTestBase(object):
         )
         config_generator.yaml_config['feature_flags']['enable_topic_message_level_parallelism'] = True
         config_generator.yaml_config['sqs_config']['root'] = cls.sqs_root
-        config_generator.yaml_config['sqs_config']['enable_queue_master'] = True
         config_generator.yaml_config['sqs_config']['masters_describer_update_time_ms'] = 2000
         config_generator.yaml_config['sqs_config']['max_number_of_receive_messages'] = 100
         config_generator.yaml_config['sqs_config']['transaction_timeout_ms'] = 60000
-        config_generator.yaml_config['sqs_config']['master_connect_timeout_ms'] = 60000
         config_generator.yaml_config['sqs_config']['check_all_shards_in_receive_message'] = True
         config_generator.yaml_config['sqs_config']['create_legacy_duration_counters'] = False
         config_generator.yaml_config['sqs_config']['validate_message_body'] = True
@@ -573,12 +570,6 @@ class KikimrSqsTestBase(object):
             ReadResponseMatcher().with_some_of_message_ids(self.message_ids).with_n_messages(read_count),
             visibility_timeout, wait_timeout
         )
-
-    def _other_node(self, node_index):
-        if node_index == 0:
-            return 1
-        else:
-            return node_index - 1
 
     def _get_live_node_index(self):
         for i in range(self.cluster_nodes_count):
@@ -857,44 +848,6 @@ class KikimrSqsTestBase(object):
             return 0
         else:
             return int(version)
-
-    def _get_queue_master_tablet_id(self, user_name_param=None, queue_name_param=None):
-        user_name = user_name_param if user_name_param else self._username
-        queue_name = queue_name_param if queue_name_param else self.queue_name
-        table_path = '{}/.Queues'.format(self.sqs_root)
-        data_result_sets = self._execute_yql_query('SELECT MasterTabletId FROM `{}` WHERE Account=\'{}\' AND QueueName=\'{}\''.format(table_path, user_name, queue_name))
-        assert_that(len(data_result_sets), equal_to(1))
-        assert_that(len(data_result_sets[0].rows), equal_to(1))
-
-        tablet_id = data_result_sets[0].rows[0]['MasterTabletId']
-        assert_that(tablet_id, not_(none()))
-        return int(tablet_id)
-
-    def _get_queue_master_node_index(self, user_name=None, queue_name=None):
-        tablet_id = self._get_queue_master_tablet_id(user_name, queue_name)
-        mon_port = self._get_mon_port(self._get_live_node_index())
-
-        tablet_info_url = 'http://localhost:{}/tablets?TabletID={}'.format(mon_port, tablet_id)
-
-        retries = 5
-        retries_left = retries
-        while retries_left:
-            retries_left -= 1
-            tablet_info_reply = requests.get(tablet_info_url)
-            if tablet_info_reply.status_code != 200:
-                time.sleep(1)
-                continue
-            logging.debug('Tablet info reply: {}'.format(tablet_info_reply.text))
-
-            node_id_match = re.search('NodeID:\\s(\\d+)', tablet_info_reply.text)
-            if node_id_match is None:
-                time.sleep(1)
-                continue
-            node_index = int(node_id_match.group(1))
-            assert_that(node_index, greater_than(0))
-            assert_that(node_index, less_than_or_equal_to(self.cluster_nodes_count))
-            return node_index - 1
-        assert False, "Couldn't get tablet info from viewer in {} tries".format(retries)
 
     def _get_queue_shards_count(self, username, queuename, queue_version):
         state_table_path = self._smart_make_table_path(username, queuename, queue_version, None, 'State')

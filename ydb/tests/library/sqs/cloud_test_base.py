@@ -14,7 +14,6 @@ class YandexCloudSqsTestBase(KikimrSqsTestBase):
     def _setup_config_generator(cls):
         config_generator = super(YandexCloudSqsTestBase, cls)._setup_config_generator()
         config_generator.yaml_config['sqs_config']['yandex_cloud_mode'] = True
-        config_generator.yaml_config['sqs_config']['enable_queue_master'] = True
         config_generator.yaml_config['sqs_config']['enable_dead_letter_queues'] = True
         config_generator.yaml_config['sqs_config']['account_settings_defaults'] = {'max_queues_count': 40}
         config_generator.yaml_config['sqs_config']['background_metrics_update_time_ms'] = 1000

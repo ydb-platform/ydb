@@ -44,10 +44,11 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         using namespace NYdb::NTable;
 
         if (supportsKeyRangeAutopartitioning) {
-            const auto* capability = resolvedTimestamps
-                ? "supports_key_range_autopartitioning"
-                : "supports_row_key_range_autopartitioning";
-            attrs[capability] = true;
+            if (resolvedTimestamps) {
+                attrs["supports_key_range_autopartitioning"] = true;
+            } else {
+                attrs["supports_row_key_range_autopartitioning"] = true;
+            }
         }
 
         auto desc = TChangefeedDescription(name, EChangefeedMode::Updates, EChangefeedFormat::Json)

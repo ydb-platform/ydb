@@ -1280,9 +1280,12 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
         const auto& stream = streams.at(0);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetResolvedTimestampsIntervalMs(), 0);
         UNIT_ASSERT(stream.HasPartitioningMode());
-        UNIT_ASSERT_VALUES_EQUAL(stream.GetPartitioningMode(), KeyRangeEnabled
-            ? NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange
-            : NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
+        if (KeyRangeEnabled) {
+            UNIT_ASSERT_VALUES_EQUAL(stream.GetPartitioningMode(), NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(stream.GetPartitioningMode(), NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
+        }
+
         const TString topicPath = TStringBuilder() << "/Root/table1/" << stream.GetName() << "/streamImpl";
         const auto topic = env.GetDescription(topicPath);
         UNIT_ASSERT_VALUES_EQUAL_C(topic.GetSchemeStatus(), NKikimrScheme::StatusSuccess, topic.DebugString());

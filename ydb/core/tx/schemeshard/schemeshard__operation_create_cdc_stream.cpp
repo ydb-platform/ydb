@@ -52,10 +52,15 @@ bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDe
 }
 
 bool ShouldUseKeyRangePartitioning(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc, const TFeatureFlags& featureFlags) {
-    const auto* capability = streamDesc.GetResolvedTimestampsIntervalMs() > 0
-        ? "supports_key_range_autopartitioning"
-        : "supports_row_key_range_autopartitioning";
-    return featureFlags.GetEnableCdcKeyRangePartitioning() && IsReplicationSupport(streamDesc, capability);
+    if (!featureFlags.GetEnableCdcKeyRangePartitioning()) {
+        return false;
+    }
+
+    if (streamDesc.GetResolvedTimestampsIntervalMs() > 0) {
+        return IsReplicationSupport(streamDesc, "supports_key_range_autopartitioning");
+    }
+
+    return IsReplicationSupport(streamDesc, "supports_row_key_range_autopartitioning");
 }
 
 class TPropose: public TSubOperationState {

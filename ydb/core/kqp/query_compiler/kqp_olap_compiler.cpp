@@ -834,6 +834,11 @@ TTypedColumn CompileYqlKernelBinaryOperation(const TKqpOlapFilterBinaryOp &opera
     cmpFunc->SetYqlOperationId((ui32)op);
     cmpFunc->SetFunctionType(TProgram::YQL_KERNEL);
     cmpFunc->SetKernelIdx(kernel.first);
+    bool isScalar;
+    const auto& rightType = RemoveOptionality(*GetBlockItemType(*rightColumn.Type, isScalar));
+    if (rightType.GetKind() == ETypeAnnotationKind::Data) {
+        cmpFunc->SetRightTypeId(NUdf::GetDataTypeInfo(rightType.Cast<TDataExprType>()->GetSlot()).TypeId);
+    }
     cmpFunc->AddArguments()->SetId(leftColumn.Id);
     cmpFunc->AddArguments()->SetId(rightColumn.Id);
     return {command->GetColumn().GetId(), kernel.second};

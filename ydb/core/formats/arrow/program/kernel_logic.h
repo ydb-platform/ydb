@@ -199,7 +199,7 @@ private:
         return false;
     }
     virtual std::optional<TIndexCheckOperation> DoGetIndexCheckerOperation() const override {
-        return TIndexCheckOperation(Operation, CaseSensitive);
+        return TIndexCheckOperation(Operation, CaseSensitive, std::nullopt);
     }
     virtual ECalculationHardness GetWeight() const override {
         return ECalculationHardness::StringMatching;
@@ -306,17 +306,18 @@ private:
         return false;
     }
     virtual std::optional<TIndexCheckOperation> DoGetIndexCheckerOperation() const override {
-        return TIndexCheckOperation(Op, true);
+        return TIndexCheckOperation(Op, true, RightTypeId);
     }
     const bool IsSimpleFunction;
     const TIndexCheckOperation::EOperation Op;
+    const std::optional<ui32> RightTypeId;
 
     virtual ECalculationHardness GetWeight() const override {
         return ECalculationHardness::Compare;
     }
 
 public:
-    TCompareKernel(const bool isSimpleFunction, TIndexCheckOperation::EOperation op)
+    TCompareKernel(const bool isSimpleFunction, TIndexCheckOperation::EOperation op, const std::optional<ui32> rightTypeId)
         : IKernelLogic([&] {
             {
                 using enum TIndexCheckOperation::EOperation;
@@ -342,6 +343,7 @@ public:
         }()),
           IsSimpleFunction(isSimpleFunction)
         , Op(op)
+        , RightTypeId(rightTypeId)
     {}
 
     virtual TString GetClassName() const override {

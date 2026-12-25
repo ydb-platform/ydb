@@ -107,6 +107,67 @@ static ui32 GetColumnIdByName(const NKikimrSchemeOp::TColumnTableSchema& schema,
     ythrow yexception() << "column not found: " << name;
 }
 
+static void CreateMixedDateIndexTable(TKikimrRunner& kikimr) {
+    ExecQuery(kikimr, true, R"(
+        CREATE TABLE `/Root/mixedDateIndexes` (
+            key Int32 NOT NULL,
+            ts_mm Timestamp,
+            dt_mm Datetime,
+            ts64_mm Timestamp64,
+            ts64_bloom Timestamp64,
+            PRIMARY KEY (key),
+            INDEX idx_ts_mm LOCAL USING min_max ON (ts_mm),
+            INDEX idx_dt_mm LOCAL USING min_max ON (dt_mm),
+            INDEX idx_ts64_mm LOCAL USING min_max ON (ts64_mm),
+            INDEX idx_ts64_bloom LOCAL USING bloom_filter ON (ts64_bloom)
+        ) PARTITION BY HASH (key) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+    )");
+    ExecQuery(kikimr, true, R"(
+        ALTER OBJECT `/Root/mixedDateIndexes` (TYPE TABLE) SET (
+            ACTION = UPSERT_OPTIONS,
+            `INSERT_OPTIONS.BUILD_INDEXES_ENABLED` = `true`
+        );
+    )");
+    ExecQuery(kikimr, true, R"(
+        REPLACE INTO `/Root/mixedDateIndexes` (key, ts_mm, dt_mm, ts64_mm, ts64_bloom) VALUES
+            (1, Timestamp("2024-06-01T00:00:00Z"), Datetime("2024-06-01T00:00:00Z"),
+                Timestamp64("2024-06-01T00:00:00Z"), Timestamp64("2024-06-01T00:00:00Z"));
+    )");
+}
+
+static void AssertMixedDateIndexKeepsMatchingRow(const TString& query, const NYdb::TParams& params) {
+    auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+    settings.AppConfig.MutableFeatureFlags()->SetEnableLocalMinMaxIndex(true);
+    settings.AppConfig.MutableFeatureFlags()->SetEnableLocalBloomFilterIndex(true);
+    settings.AppConfig.MutableColumnShardConfig()->SetReaderClassName("SIMPLE");
+    TKikimrRunner kikimr(settings);
+    auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+    CreateMixedDateIndexTable(kikimr);
+
+    const intptr_t checksBefore = csController->GetIndexesApprovedOnSelect().Val() + csController->GetIndexesSkippingOnSelect().Val();
+    auto result = kikimr.GetQueryClient().ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), params).GetValueSync();
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    UNIT_ASSERT_C(csController->GetIndexesApprovedOnSelect().Val() + csController->GetIndexesSkippingOnSelect().Val() > checksBefore,
+        "date index was not checked");
+    CompareYson("[[1u]]", FormatResultSetYson(result.GetResultSet(0)));
+}
+
+static void AssertDateMinMaxIndexSkipsPortion(const TString& query, const TString& message) {
+    auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+    settings.AppConfig.MutableFeatureFlags()->SetEnableLocalMinMaxIndex(true);
+    settings.AppConfig.MutableFeatureFlags()->SetEnableLocalBloomFilterIndex(true);
+    settings.AppConfig.MutableColumnShardConfig()->SetReaderClassName("SIMPLE");
+    TKikimrRunner kikimr(settings);
+    auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+    CreateMixedDateIndexTable(kikimr);
+
+    const intptr_t skippedBefore = csController->GetIndexesSkippingOnSelect().Val();
+    auto result = kikimr.GetQueryClient().ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    CompareYson("[[0u]]", FormatResultSetYson(result.GetResultSet(0)));
+    UNIT_ASSERT_C(csController->GetIndexesSkippingOnSelect().Val() > skippedBefore, message);
+}
+
 Y_UNIT_TEST_SUITE(KqpOlapIndexes) {
     Y_UNIT_TEST(CreateMinMaxIndex, EUseQueryService, ELocalIndexAsSchemeObject) {
         const bool UseQueryService = (Arg<0>() == EUseQueryService::QueryService);
@@ -3640,6 +3701,29 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
         CompareYson("[[0u;]]", countWithInt32Predicate(6));
         UNIT_ASSERT_C(csController->GetIndexesSkippingOnSelect().Val() > skippedBefore,
             "Expected bloom index to skip the absent Int32 parameter");
+    }
+
+    Y_UNIT_TEST(MixedDateMinMaxLiteralKeepsMatchingRow) {
+        AssertMixedDateIndexKeepsMatchingRow(
+            R"(SELECT COUNT(*) FROM `/Root/mixedDateIndexes` WHERE ts_mm < Date("2025-01-01");)", NYdb::TParamsBuilder().Build());
+    }
+
+    Y_UNIT_TEST(MixedDateMinMaxParameterKeepsMatchingRow) {
+        AssertMixedDateIndexKeepsMatchingRow(R"(
+            DECLARE $from AS Timestamp;
+            SELECT COUNT(*) FROM `/Root/mixedDateIndexes` WHERE dt_mm >= $from;
+        )", NYdb::TParamsBuilder().AddParam("$from").Timestamp(TInstant::ParseIso8601("2024-01-01T00:00:00Z")).Build().Build());
+    }
+
+    Y_UNIT_TEST(MixedDateBloomKeepsMatchingRow) {
+        AssertMixedDateIndexKeepsMatchingRow(R"(SELECT COUNT(*) FROM `/Root/mixedDateIndexes` WHERE ts64_bloom = Datetime64("2024-06-01T00:00:00Z");)",
+            NYdb::TParamsBuilder().Build());
+    }
+
+    Y_UNIT_TEST(SameTimestamp64TypeUsesMinMaxIndex) {
+        AssertDateMinMaxIndexSkipsPortion(
+            R"(SELECT COUNT(*) FROM `/Root/mixedDateIndexes` WHERE ts64_mm < Timestamp64("2024-01-01T00:00:00Z");)",
+            "same-type Timestamp64 check did not skip a portion");
     }
 
     Y_UNIT_TEST(TestIndicesNotWorkingOnNotSupportedDataTypes) {

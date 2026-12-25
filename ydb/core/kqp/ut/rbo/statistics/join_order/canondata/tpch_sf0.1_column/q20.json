@@ -21,30 +21,24 @@
         "args":
           [
             {
-              "op_name":"HashShuffle",
+              "op_name":"LeftJoin (BlockHash)",
               "args":
                 [
                   {
-                    "op_name":"LeftJoin (BlockHash)",
+                    "op_name":"TableFullScan",
+                    "table":"partsupp"
+                  },
+                  {
+                    "op_name":"HashShuffle",
                     "args":
                       [
-                        {
-                          "op_name":"TableFullScan",
-                          "table":"partsupp"
-                        },
                         {
                           "op_name":"HashShuffle",
                           "args":
                             [
                               {
-                                "op_name":"HashShuffle",
-                                "args":
-                                  [
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"lineitem"
-                                    }
-                                  ]
+                                "op_name":"TableFullScan",
+                                "table":"lineitem"
                               }
                             ]
                         }
@@ -53,14 +47,8 @@
                 ]
             },
             {
-              "op_name":"HashShuffle",
-              "args":
-                [
-                  {
-                    "op_name":"TableFullScan",
-                    "table":"part"
-                  }
-                ]
+              "op_name":"TableFullScan",
+              "table":"part"
             }
           ]
       }

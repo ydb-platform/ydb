@@ -15,8 +15,28 @@
                     "args":
                       [
                         {
-                          "op_name":"TableFullScan",
-                          "table":"customer_demographics"
+                          "op_name":"CrossJoin",
+                          "args":
+                            [
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"customer_demographics"
+                              },
+                              {
+                                "op_name":"InnerJoin (BlockHash)",
+                                "args":
+                                  [
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"web_sales"
+                                    },
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"date_dim"
+                                    }
+                                  ]
+                              }
+                            ]
                         },
                         {
                           "op_name":"InnerJoin (BlockHash)",
@@ -31,32 +51,12 @@
                                 "args":
                                   [
                                     {
-                                      "op_name":"InnerJoin (BlockHash)",
-                                      "args":
-                                        [
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"web_sales"
-                                          },
-                                          {
-                                            "op_name":"InnerJoin (BlockHash)",
-                                            "args":
-                                              [
-                                                {
-                                                  "op_name":"TableFullScan",
-                                                  "table":"web_returns"
-                                                },
-                                                {
-                                                  "op_name":"TableFullScan",
-                                                  "table":"customer_address"
-                                                }
-                                              ]
-                                          }
-                                        ]
+                                      "op_name":"TableFullScan",
+                                      "table":"web_returns"
                                     },
                                     {
                                       "op_name":"TableFullScan",
-                                      "table":"web_page"
+                                      "table":"reason"
                                     }
                                   ]
                               }
@@ -66,13 +66,13 @@
                   },
                   {
                     "op_name":"TableFullScan",
-                    "table":"date_dim"
+                    "table":"web_page"
                   }
                 ]
             },
             {
               "op_name":"TableFullScan",
-              "table":"reason"
+              "table":"customer_address"
             }
           ]
       }

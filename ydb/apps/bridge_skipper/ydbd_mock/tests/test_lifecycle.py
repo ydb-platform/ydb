@@ -181,6 +181,26 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         response = await cluster.bridge(label).GetClusterState(bridge.GetClusterStateRequest())
         self.assertEqual(response.operation.result.type_url, "type.googleapis.com/unknown.Result")
 
+    async def test_pending_add_blocks_another_inactive_pile(self):
+        cluster = await self.make(piles=3, initial={"configured_piles": ["pile1"]})
+        await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2", "pile3"]})
+        await self.gates(cluster, error_reason="disk allocation unavailable")
+        stub = cluster.bridge(cluster.label("pile1"))
+        first = await stub.AddPile(bridge.AddPileRequest(pile_name="pile2"), timeout=3)
+        self.assertEqual(first.operation.status, model.GENERIC_ERROR)
+        before = await self.state(cluster)
+        self.assertEqual(before.pending_pile_operation.kind, bridge.PendingPileOperation.ADD)
+        self.assertEqual(before.pending_pile_operation.pile_name, "pile2")
+        self.assertEqual({p.pile_name: p.state for p in before.pile_states}["pile3"], model.PUB_INACTIVE)
+
+        # Retrying pile2 would also fail because it is already DISCONNECTED.
+        second = await stub.AddPile(bridge.AddPileRequest(pile_name="pile3"), timeout=3)
+        self.assertEqual(second.operation.status, model.INTERNAL_ERROR)
+        after = await self.state(cluster)
+        self.assertEqual(after.generation, before.generation)
+        self.assertEqual(after.pending_pile_operation, before.pending_pile_operation)
+        self.assertEqual({p.pile_name: p.state for p in after.pile_states}["pile3"], model.PUB_INACTIVE)
+
     async def test_add_error_retry_rejoin_remove_and_registry_reorder(self):
         cluster = await self.make(piles=3, initial={"configured_piles": ["pile1"]})
         stub = cluster.bridge(cluster.label("pile1"))

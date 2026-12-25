@@ -1,9 +1,12 @@
 #include "private_events.h"
 #include "public_events.h"
 
+#include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/tx_helpers.h>
+#include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 
@@ -293,6 +296,43 @@ public:
 
         RebootController(env);
         WaitForMirror(env, DestinationTopic);
+    }
+
+    static void SwitchoverWaitsForCdcDelivery() {
+        TEnv<> env(CdcReplicationFlags(true), true, ERuntimeMode::Simulated);
+        SetupSource(env);
+        env.RunCall([&] { SeedTable(env, "/Root/replica"); });
+
+        const auto stream = env.GetPathId(DestinationFeed);
+        auto& runtime = env.GetRuntime();
+        TBlockEvents<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords> blocked(runtime, [&](const auto& ev) {
+            return AnyOf(ev->Get()->Records, [&](const auto& record) { return record.PathId == stream; });
+        });
+        ui32 pending = 0;
+        auto observer = runtime.AddObserver<TEvDataShard::TEvGetTableStatsResult>([&](const auto& ev) {
+            const auto& result = ev->Get()->Record;
+            if (result.HasCdcStreamDrained() && !result.GetCdcStreamDrained()) {
+                ++pending;
+            }
+        });
+
+        env.RunCall([&] {
+            Execute(env, "UPSERT INTO `/Root/replica` (key, value) VALUES (2u, 20u);");
+            Execute(env, "UPSERT INTO `/Root/source` (key, value) VALUES (2u, 20u);");
+            CreateSwitchover(env, env.GetEndpoint());
+        });
+        WaitForReplication(env, [&] { return !blocked.empty() && pending >= 2; }, "pending CDC delivery");
+        const auto topic = env.GetDescription(DestinationTopic).GetPathDescription();
+        UNIT_ASSERT(!topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
+
+        blocked.Stop().Unblock();
+        WaitForMirror(env, DestinationTopic);
+        env.RunCall([&] { Execute(env, "UPSERT INTO `/Root/source` (key, value) VALUES (3u, 30u);"); });
+        const auto records = ReadTopic(env, DestinationFeed, 3);
+        UNIT_ASSERT_VALUES_EQUAL(records[1].Data, R"({"update":{"value":20},"key":[2]})");
+        UNIT_ASSERT(!records[1].Producer.empty());
+        UNIT_ASSERT_VALUES_EQUAL(records[2].Data, R"({"update":{"value":30},"key":[3]})");
+        UNIT_ASSERT(records[2].Producer.empty());
     }
 
     static void DropBeforeSwitchoverDisable() {
@@ -732,6 +772,10 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
 
     Y_UNIT_TEST_TWIN(ResumeAttachedSwitchover, DisabledSource) {
         TLiveCdcMirror::ResumeAttachedSwitchover(DisabledSource);
+    }
+
+    Y_UNIT_TEST(SwitchoverWaitsForCdcDelivery) {
+        TLiveCdcMirror::SwitchoverWaitsForCdcDelivery();
     }
 
     Y_UNIT_TEST(DropBeforeSwitchoverDisable) {

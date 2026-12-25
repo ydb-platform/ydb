@@ -35,6 +35,18 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual(expanded.registry, ["a", "d", "b"])
         self.assertEqual(expanded.generation, trimmed.generation + 1)
 
+    def test_remove_cannot_cancel_add_on_another_pile(self):
+        names = ["a", "b", "c"]
+        state = model.initial_state(3)
+        state.per_pile[1] = model.Stored.INACTIVE
+        state.per_pile[2] = model.Stored.DISCONNECTED
+        adding = lifecycle.start(state, "add", "b", names)
+        rejected = lifecycle.start(adding, "remove", "c", names)
+        self.assertIsInstance(rejected, model.MockError)
+        self.assertEqual(rejected.status, model.INTERNAL_ERROR)
+        self.assertEqual(adding.pending_pile_operation["pile_name"], "b")
+        self.assertEqual(adding.pending_pile_operation["kind"], "ADD")
+
     def test_stale_admin_proposal_cannot_overwrite_metadata(self):
         replica = Replica(2)
         stale = model.derive(replica.state, updates={1: model.Stored.DISCONNECTED})
@@ -182,6 +194,26 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.state(cluster)).pile_states[1].state, model.PUB_INACTIVE)
         await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile3"]})
         self.assertEqual(cluster.inst("pile1").state.registry, ["pile1", "pile3"])
+
+    async def test_remove_cancels_stuck_add_on_same_pile(self):
+        cluster = await self.make(initial={"configured_piles": ["pile1"]})
+        await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2"]})
+        stub = cluster.bridge(cluster.label("pile1"))
+        await self.gates(cluster, error_reason="disk allocation unavailable")
+        added = await stub.AddPile(bridge.AddPileRequest(pile_name="pile2"), timeout=3)
+        self.assertEqual(added.operation.status, model.GENERIC_ERROR)
+        pending = await self.state(cluster)
+        self.assertEqual(pending.pending_pile_operation.kind, bridge.PendingPileOperation.ADD)
+        self.assertEqual(pending.pending_pile_operation.error_reason, "disk allocation unavailable")
+        self.assertEqual(pending.pile_states[1].state, model.PUB_DISCONNECTED)
+
+        # Keep AddPile from finishing on retry while allowing RemovePile to complete.
+        await self.gates(cluster, hold=["add"], error_reason=None)
+        removed = await stub.RemovePile(bridge.RemovePileRequest(pile_name="pile2"), timeout=3)
+        self.assertEqual(removed.operation.status, model.SUCCESS, removed.operation.issues)
+        after = await self.state(cluster)
+        self.assertFalse(after.HasField("pending_pile_operation"))
+        self.assertEqual(after.pile_states[1].state, model.PUB_INACTIVE)
 
     async def test_add_rpc_timeout_does_not_cancel_bsc_work(self):
         cluster = await self.make(initial={"configured_piles": ["pile1"]})

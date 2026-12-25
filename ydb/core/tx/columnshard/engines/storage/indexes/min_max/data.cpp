@@ -60,7 +60,11 @@ void TIndexData::UniteWith(const TIndexData& other) {
 }
 
 TIndexData TIndexData::Build(const std::shared_ptr<IChunkedArray>& data) {
-    const auto values = data->GetChunkedArray();
+    arrow::ArrayVector chunks;
+    data->VisitDistinctValues([&](std::shared_ptr<arrow::Array> chunk) {
+        chunks.emplace_back(std::move(chunk));
+    });
+    const auto values = std::make_shared<arrow::ChunkedArray>(std::move(chunks), data->GetDataType());
     auto bounds = TMinMax::Compute(values);
     const bool hasNaNs = (values->type()->id() == arrow::Type::FLOAT && ContainsNaN<arrow::FloatType>(*values)) ||
                          (values->type()->id() == arrow::Type::DOUBLE && ContainsNaN<arrow::DoubleType>(*values));
@@ -68,7 +72,7 @@ TIndexData TIndexData::Build(const std::shared_ptr<IChunkedArray>& data) {
         // Arrow returns (+inf, -inf) when all non-null values are NaN.
         bounds = TMinMax::MakeNull(values->type());
     }
-    return TIndexData(std::move(bounds), values->null_count() != 0, hasNaNs);
+    return TIndexData(std::move(bounds), data->HasNulls().value_or(values->null_count() != 0), hasNaNs);
 }
 
 TString TIndexData::ToBinaryString() const {

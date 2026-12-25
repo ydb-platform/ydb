@@ -6,7 +6,9 @@
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/data.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/meta.h>
 
+#include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_binary.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
+#include <contrib/libs/apache/arrow/cpp/src/arrow/memory_pool.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/scalar.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -275,7 +277,7 @@ Y_UNIT_TEST_SUITE(TMinMaxIndexData) {
         }
     }
 
-    Y_UNIT_TEST(DictionaryOnlyCountsReferencedValues) {
+    Y_UNIT_TEST(DictionarySlicesOnlyCountReferencedValues) {
         const auto values = MakeDoubleArray({ 5, std::numeric_limits<double>::quiet_NaN(), std::nullopt, -100 });
         const auto dictionary = values->GetChunkedArray()->chunk(0);
         const auto check = [&]<class TPositionType>() {
@@ -283,11 +285,11 @@ Y_UNIT_TEST_SUITE(TMinMaxIndexData) {
             UNIT_ASSERT(builder.AppendValues({ 3, 0, 1, 2 }).ok());
             UNIT_ASSERT(builder.AppendNull().ok());
             const auto positions = builder.Finish().ValueOrDie();
-            for (const auto& [offset, count, hasNulls, hasNaNs, hasValues] :
-                { std::tuple{ 1, 1, false, false, true }, std::tuple{ 1, 2, false, true, true }, std::tuple{ 1, 3, true, true, true },
-                    std::tuple{ 2, 1, false, true, false }, std::tuple{ 3, 1, true, false, false }, std::tuple{ 4, 1, true, false, false } }) {
-                const auto data = TIndexData::Build(
-                    std::make_shared<TDictionaryArray>(dictionary, positions->Slice(offset, count)));
+            const auto accessor = std::make_shared<TDictionaryArray>(dictionary, positions);
+            for (const auto& [offset, count, hasNulls, hasNaNs, hasValues] : { std::tuple{ 1, 0, false, false, false },
+                     std::tuple{ 1, 1, false, false, true }, std::tuple{ 1, 2, false, true, true }, std::tuple{ 1, 3, true, true, true },
+                     std::tuple{ 2, 1, false, true, false }, std::tuple{ 3, 1, true, false, false }, std::tuple{ 4, 1, true, false, false } }) {
+                const auto data = TIndexData::Build(accessor->ISlice(offset, count));
                 UNIT_ASSERT(data.HasNulls() == hasNulls);
                 UNIT_ASSERT(data.HasNaNs() == hasNaNs);
                 UNIT_ASSERT_VALUES_EQUAL(data.HasComparableValues(), hasValues);
@@ -300,6 +302,62 @@ Y_UNIT_TEST_SUITE(TMinMaxIndexData) {
         check.template operator()<arrow::UInt8Type>();
         check.template operator()<arrow::UInt16Type>();
         check.template operator()<arrow::UInt32Type>();
+    }
+
+    Y_UNIT_TEST(DictionaryNullPositionsWithoutNullEntry) {
+        const auto dictionary = MakeDoubleArray({ 5 })->GetChunkedArray()->chunk(0);
+        arrow::UInt8Builder builder;
+        UNIT_ASSERT(builder.AppendNull().ok());
+        UNIT_ASSERT(builder.Append(0).ok());
+        const auto positions = builder.Finish().ValueOrDie();
+        const auto data = TIndexData::Build(std::make_shared<TDictionaryArray>(dictionary, positions));
+        UNIT_ASSERT(data.HasNulls() == true);
+        UNIT_ASSERT(data.HasNaNs() == false);
+        UNIT_ASSERT(data.HasComparableValues());
+        UNIT_ASSERT(data.MinComparableValue()->Equals(arrow::DoubleScalar(5)));
+        UNIT_ASSERT(data.MaxComparableValue()->Equals(arrow::DoubleScalar(5)));
+    }
+
+    SIMPLE_UNIT_FORKED_TEST(DictionaryRepeatedStringsUseBoundedMemory) {
+        constexpr ui32 RecordsCount = 15000;
+        constexpr i64 MaxPeak = 8 * 1024 * 1024;
+        const std::string value(16 * 1024, 'x');
+        auto* pool = arrow::default_memory_pool();
+        for (const bool composite : { false, true }) {
+            arrow::StringBuilder dictionaryBuilder;
+            UNIT_ASSERT(dictionaryBuilder.Append(value).ok());
+            arrow::UInt8Builder positionsBuilder;
+            UNIT_ASSERT(positionsBuilder.AppendValues(std::vector<ui8>(RecordsCount, 0)).ok());
+            std::shared_ptr<IChunkedArray> accessor =
+                std::make_shared<TDictionaryArray>(dictionaryBuilder.Finish().ValueOrDie(), positionsBuilder.Finish().ValueOrDie());
+            if (composite) {
+                accessor = std::make_shared<TCompositeChunkedArray>(
+                    std::vector<std::shared_ptr<IChunkedArray>>{ accessor }, RecordsCount, arrow::utf8());
+            }
+            // Run in a fresh process so earlier Arrow allocations cannot hide a temporary expansion.
+            UNIT_ASSERT_C(pool->max_memory() < MaxPeak, "Unexpected Arrow memory baseline: " << pool->max_memory());
+            const auto data = TIndexData::Build(accessor);
+            UNIT_ASSERT_C(pool->max_memory() < MaxPeak, "Dictionary min/max expanded repeated strings: " << pool->max_memory());
+            UNIT_ASSERT(data.HasNulls() == false);
+            UNIT_ASSERT(data.HasNaNs() == false);
+            UNIT_ASSERT(data.MinComparableValue()->Equals(arrow::StringScalar(value)));
+            UNIT_ASSERT(data.MaxComparableValue()->Equals(arrow::StringScalar(value)));
+        }
+    }
+
+    Y_UNIT_TEST(SparseNullDefaultMatchesDenseStatistics) {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const std::vector<std::vector<std::optional<double>>> cases = { { std::nullopt, -10, std::nullopt, 20, std::nullopt },
+            { std::nullopt, nan, std::nullopt, -10, 20 }, { std::nullopt, nan, std::nullopt }, { std::nullopt, std::nullopt }, { -10, 20 }, {} };
+        for (const auto& values : cases) {
+            const auto dense = MakeDoubleArray(values);
+            const auto expected = TIndexData::Build(dense);
+            const auto actual = TIndexData::Build(TSparsedArray::Make(*dense, nullptr));
+            UNIT_ASSERT(actual.HasNulls() == expected.HasNulls());
+            UNIT_ASSERT(actual.HasNaNs() == expected.HasNaNs());
+            UNIT_ASSERT(actual.MinComparableValue()->Equals(expected.MinComparableValue()));
+            UNIT_ASSERT(actual.MaxComparableValue()->Equals(expected.MaxComparableValue()));
+        }
     }
 
     Y_UNIT_TEST(SparseNaNDefaultOnlyCountsWhenPresent) {

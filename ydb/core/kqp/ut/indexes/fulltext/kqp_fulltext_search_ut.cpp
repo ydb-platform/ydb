@@ -5397,7 +5397,7 @@ Y_UNIT_TEST_QUAD(FullTextReadResultStatusRetry, LimitRowsPerRequest, EnableIndex
     UNIT_ASSERT_C(exhausted.GetIssues().ToString().find("Max retries") != std::string::npos, exhausted.GetIssues().ToString());
 }
 
-Y_UNIT_TEST(FullTextReadResultStatusAbort) {
+Y_UNIT_TEST_TWIN(FullTextReadResultStatusAbort, BadRequest) {
     NKikimrConfig::TFeatureFlags featureFlags;
     featureFlags.SetEnableFulltextIndex(true);
 
@@ -5420,8 +5420,11 @@ Y_UNIT_TEST(FullTextReadResultStatusAbort) {
         if (ev->GetTypeRewrite() == NKikimr::TEvDataShard::TEvReadResult::EventType) {
             auto* msg = ev->Get<NKikimr::TEvDataShard::TEvReadResult>();
             if (!errorInjected && msg->Record.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS) {
-                Cerr << "Injecting BAD_SESSION for ReadId=" << msg->Record.GetReadId() << Endl;
-                msg->Record.MutableStatus()->SetCode(Ydb::StatusIds::BAD_SESSION);
+                if (BadRequest) {
+                    NDataShard::SetStatusError(msg->Record, Ydb::StatusIds::BAD_REQUEST, "Full-text read lost snapshot");
+                } else {
+                    msg->Record.MutableStatus()->SetCode(Ydb::StatusIds::BAD_SESSION);
+                }
                 msg->Record.ClearArrowBatch();
                 msg->Record.ClearCellVec();
                 msg->Record.SetRowCount(0);
@@ -5447,9 +5450,15 @@ Y_UNIT_TEST(FullTextReadResultStatusAbort) {
     });
 
     UNIT_ASSERT(errorInjected);
-    UNIT_ASSERT_VALUES_UNEQUAL(result.GetStatus(), EStatus::SUCCESS);
-    Cerr << "Non-retryable error correctly aborted the query, status: "
-         << result.GetStatus() << Endl;
+    const auto expected = BadRequest ? EStatus::BAD_REQUEST : EStatus::ABORTED;
+    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected, result.GetIssues().ToString());
+    if (BadRequest) {
+        // Check the FullText wrapper to rule out an error injected into a different reader.
+        UNIT_ASSERT_C(HasIssue(result.GetIssues(), NYql::TIssuesIds::KIKIMR_BAD_REQUEST, [](const auto& issue) {
+            return issue.GetMessage().find("Read request failed while reading table") != std::string::npos;
+        }), result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Full-text read lost snapshot");
+    }
 }
 
 Y_UNIT_TEST_TWIN(FullTextReadResultStatusRetryL2, LimitRowsPerRequest) {

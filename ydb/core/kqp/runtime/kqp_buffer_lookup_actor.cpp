@@ -591,6 +591,9 @@ public:
                 }
                 return;
             }
+            case Ydb::StatusIds::BAD_REQUEST:
+                return RuntimeError(NYql::NDqProto::StatusIds::BAD_REQUEST,
+                    NYql::TIssuesIds::KIKIMR_BAD_REQUEST, "Read request failed", getIssues());
             default: {
                 return RuntimeError(
                         NYql::NDqProto::StatusIds::ABORTED,

@@ -1841,6 +1841,67 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
         }
     }
 
+    Y_UNIT_TEST(StreamLookupLosesFollowerSnapshotAfterFirstBatch) {
+        auto settings = TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false).SetEnableForceFollowers(true);
+        // Use StreamLookup for the non-covering index's posting table.
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(false);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return DoCreateTableAndVectorIndex(db, F_NON_PARTITIONED); });
+        const TString postingPath = "/Root/TestTable/index1/indexImplPostingTable";
+        // StaleRO also reads the level table from a follower before looking up postings.
+        for (const auto& path : {TString("/Root/TestTable/index1/indexImplLevelTable"), postingPath}) {
+            const auto alter = runtime.WaitFuture(session.ExecuteSchemeQuery(TStringBuilder()
+                << "ALTER TABLE `" << path << "` SET (READ_REPLICAS_SETTINGS = \"PER_AZ:1\");"));
+            UNIT_ASSERT_C(alter.IsSuccess(), alter.GetIssues().ToString());
+        }
+        const auto posting = Navigate(runtime, runtime.AllocateEdgeActor(), postingPath,
+            NSchemeCache::TSchemeCacheNavigate::EOp::OpTable)->ResultSet.at(0).TableId.PathId;
+        UNIT_ASSERT(posting);
+
+        THashSet<std::pair<TActorId, ui64>> reads;
+        auto requests = runtime.AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
+            auto& read = ev->Get()->Record;
+            const auto& table = read.GetTableId();
+            if (TPathId(table.GetOwnerId(), table.GetTableId()) != posting) {
+                return;
+            }
+            auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ev->GetRecipientRewrite()));
+            UNIT_ASSERT_C(shard && shard->IsFollower(), "Posting table read did not reach a follower");
+            UNIT_ASSERT_VALUES_EQUAL(runtime.FindActorName(ev->Sender), "KQP_STREAM_LOOKUP_ACTOR");
+            UNIT_ASSERT(!read.HasVectorTopK());
+            // Exhaust the quota after one row so the next batch requires an ACK.
+            read.SetMaxRows(1);
+            reads.emplace(ev->Sender, read.GetReadId());
+        });
+
+        bool injected = false;
+        auto results = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            const auto readId = record.GetReadId();
+            if (injected || record.GetSeqNo() != 2 || !reads.contains(std::pair{ev->GetRecipientRewrite(), readId})) {
+                return;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+            record.Clear();
+            record.SetReadId(readId);
+            record.SetSeqNo(2);
+            NDataShard::SetStatusError(record, Ydb::StatusIds::BAD_REQUEST, "Posting table lost snapshot");
+            injected = true;
+        });
+
+        const auto result = kikimr.RunCall([&] {
+            return session.ExecuteDataQuery(R"(
+                SELECT * FROM `/Root/TestTable` VIEW index1
+                ORDER BY Knn::CosineDistance(emb, "\x67\x71\x02") LIMIT 10;
+            )", TTxControl::BeginTx(TTxSettings::StaleRO()).CommitTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT_C(injected, "No second posting table result (reads=" << reads.size() << "): " << result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::ABORTED, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Posting table lost snapshot");
+    }
+
     Y_UNIT_TEST_TWIN(CoveredVectorIndexWithFollowers, StaleRO) {
         const TString mainTableName = "/Root/TestTable";
         const TString levelTableName = "/Root/TestTable/index/indexImplLevelTable";

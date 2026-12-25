@@ -70,6 +70,7 @@
 
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_impl.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
 #include <library/cpp/threading/hot_swap/hot_swap.h>
@@ -3516,12 +3517,13 @@ public:
     }
 
     void RuntimeError(const TString& message, NYql::NDqProto::StatusIds::StatusCode statusCode,
-        const NYql::TIssues& subIssues = {})
+        const NYql::TIssues& subIssues = {}, NYql::TIssueCode issueCode = 0)
     {
         if (ReadSpan) {
             ReadSpan.EndError(message);
         }
         NYql::TIssue issue(message);
+        issue.SetCode(issueCode, NYql::TSeverityIds::S_ERROR);
         for (const auto& subIssue : subIssues) {
             issue.AddSubIssue(MakeIntrusive<NYql::TIssue>(subIssue));
         }
@@ -4090,7 +4092,7 @@ public:
     // Handle error statuses in TEvReadResult.
     // OVERLOADED / INTERNAL_ERROR -> schedule retry with backoff.
     // NOT_FOUND (shard moved/split) -> reset pipe and retry.
-    // Other statuses -> abort with ABORTED status.
+    // Preserve BAD_REQUEST and abort other reads with ABORTED.
     void HandleReadResultError(ui64 readId, const TReadInfo& readInfo, const NKikimrTxDataShard::TEvReadResult& record) {
         ui64 shardId = readInfo.ShardId;
         auto statusCode = record.GetStatus().GetCode();
@@ -4123,6 +4125,12 @@ public:
             case Ydb::StatusIds::NOT_FOUND: {
                 ReadsState.UntrackPipe(shardId);
                 ScheduleReadRetry(readId, shardId, true, NYql::NDqProto::StatusIds::UNAVAILABLE);
+                return;
+            }
+            case Ydb::StatusIds::BAD_REQUEST: {
+                RuntimeError(TStringBuilder() << "Read request failed while reading table '" << tablePath
+                    << "' (shard " << shardId << ", " << ReadKindName(static_cast<EReadKind>(readInfo.ReadKind)) << ")",
+                    NYql::NDqProto::StatusIds::BAD_REQUEST, shardIssues, NYql::TIssuesIds::KIKIMR_BAD_REQUEST);
                 return;
             }
             default: {

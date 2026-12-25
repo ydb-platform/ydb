@@ -1189,18 +1189,19 @@ public:
             Reads[id].Shard->Issues.push_back(issue);
         }
 
-        auto replyError = [&](auto message, auto status) {
+        auto replyError = [&](auto message, auto status, NYql::TIssueCode issueCode = 0) {
             NYql::TIssues issues;
             NYql::IssuesFromMessage(record.GetStatus().GetIssues(), issues);
-            // Preserve the reason so explicit-snapshot queries can fail without retrying the same lost snapshot.
-            const auto issueCode = record.GetStatus().GetCode() == Ydb::StatusIds::PRECONDITION_FAILED
-                ? NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED : 0;
+            if (record.GetStatus().GetCode() == Ydb::StatusIds::PRECONDITION_FAILED) {
+                // Older shards report snapshot loss as a failed precondition.
+                issueCode = NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED;
+            }
             return RuntimeError(message, status, issues, issueCode);
         };
 
-        // Preserve schema errors so the session can invalidate a stale query plan.
-        if (Settings->HasSampling() && record.GetStatus().GetCode() != Ydb::StatusIds::SCHEME_ERROR) {
-            const auto status = record.GetStatus().GetCode();
+        // Preserve schema errors for plan invalidation and avoid retrying rejected reads without a checkpoint.
+        const auto status = record.GetStatus().GetCode();
+        if (Settings->HasSampling() && status != Ydb::StatusIds::SCHEME_ERROR && status != Ydb::StatusIds::BAD_REQUEST) {
             NKikimrTxDataShard::TReadContinuationToken token;
             const bool hasSamplingState = record.HasContinuationToken()
                 && token.ParseFromString(record.GetContinuationToken()) && token.HasSampling();
@@ -1238,11 +1239,19 @@ public:
             return replyError("Failed to read from follower", NYql::NDqProto::StatusIds::UNAVAILABLE);
         }
 
-        switch (record.GetStatus().GetCode()) {
+        switch (status) {
             case Ydb::StatusIds::SUCCESS: {
                 Reads[id].Shard->SuccessBatches++;
                 break;
             }
+            case Ydb::StatusIds::BAD_REQUEST:
+                // A follower can lose its own snapshot even before sending the first batch.
+                if (UseFollowers) {
+                    return replyError("Failed to read from follower", NYql::NDqProto::StatusIds::ABORTED);
+                }
+                // Scripting derives the status from the issue code.
+                return replyError("Read request failed", NYql::NDqProto::StatusIds::BAD_REQUEST,
+                    NYql::TIssuesIds::KIKIMR_BAD_REQUEST);
             case Ydb::StatusIds::OVERLOADED: {
                 const std::optional<TDuration> throttleDelay = record.HasThrottleDelayMs()
                     ? std::make_optional(TDuration::MilliSeconds(record.GetThrottleDelayMs()))

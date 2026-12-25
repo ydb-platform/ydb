@@ -8,6 +8,8 @@
 #include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/tx/long_tx_service/public/snapshot_registry.h>
 
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
+
 #include <util/string/printf.h>
 
 #include <iterator>
@@ -234,7 +236,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionCleanup) {
         UNIT_ASSERT(test.IsRemoved(test.ShardA, snapshot));
         UNIT_ASSERT(test.IsRemoved(test.ShardB, snapshot));
         const auto result = test.ReadSnapshot(test.ShardA, test.TableA, snapshot);
-        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
     }
 
     Y_UNIT_TEST(ScopedPointsAreReleasedWithoutAdvancingBoundary) {
@@ -463,13 +465,13 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionRead) {
 
         // The same version was not retained for the other table.
         const auto removed = test.ReadSnapshot(test.ShardB, test.TableB, snapshot);
-        UNIT_ASSERT_VALUES_EQUAL(removed->Record.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(removed->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
 
         test.PublishRegistry();
         test.RunCleanup();
         UNIT_ASSERT(test.IsRemoved(test.ShardA, snapshot));
         const auto released = test.ReadSnapshot(test.ShardA, test.TableA, snapshot);
-        UNIT_ASSERT_VALUES_EQUAL(released->Record.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(released->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
     }
 
     Y_UNIT_TEST(RegistrationCannotResurrectRemovedHistory) {
@@ -484,7 +486,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionRead) {
 
         test.PublishRegistry({snapshot}, {test.TableA});
         const auto result = test.ReadSnapshot(test.ShardA, test.TableA, snapshot);
-        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
     }
 
     Y_UNIT_TEST(MissingRegistryDoesNotResurrectRemovedHistory) {
@@ -500,7 +502,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionRead) {
         const auto retained = test.ReadSnapshot(test.ShardA, test.TableA, snapshot);
         UNIT_ASSERT_VALUES_EQUAL(FormatIntReadResult(retained.get()), "1, 1\n");
         const auto removed = test.ReadSnapshot(test.ShardB, test.TableB, snapshot);
-        UNIT_ASSERT_VALUES_EQUAL(removed->Record.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(removed->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
     }
 
     Y_UNIT_TEST_TWIN(DisabledRetentionRejectsOldSnapshot, DisableSnapshotsLocking) {
@@ -520,7 +522,32 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionRead) {
             test.GetRuntime().GetAppData(0).FeatureFlags.SetEnableDataShardSnapshotLocking(false);
         }
         const auto result = test.ReadSnapshot(test.ShardA, test.TableA, snapshot);
-        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
+    }
+
+    Y_UNIT_TEST(IteratorLosesSnapshotAfterFirstBatch) {
+        // Without DataShard snapshot locking, cleanup can remove the version while the iterator waits for an ACK.
+        TSnapshotRetentionTest test(false, 1, false);
+        ExecSQL(test.Server, test.Sender,
+            "UPSERT INTO `/Root/table-a` (key, value) VALUES (1, 1), (2, 2);");
+        const auto snapshot = AcquireReadSnapshot(test.GetRuntime(), "/Root");
+        const auto first = test.ReadSnapshot(test.ShardA, test.TableA, snapshot, 1, 1);
+        UNIT_ASSERT_VALUES_EQUAL(FormatIntReadResult(first.get()), "1, 1\n");
+        UNIT_ASSERT(!first->Record.GetFinished());
+
+        test.GetRuntime().SimulateSleep(TDuration::Seconds(1));
+        ExecSQL(test.Server, test.Sender,
+            "UPSERT INTO `/Root/table-a` (key, value) VALUES (2, 20);");
+        test.RunCleanup();
+        UNIT_ASSERT(test.IsRemoved(test.ShardA, snapshot));
+
+        test.AckRead(test.ShardA, first->Record);
+        const auto rest = WaitReadResult(test.Server);
+        const auto& status = rest->Record.GetStatus();
+        UNIT_ASSERT_VALUES_EQUAL(status.GetCode(), Ydb::StatusIds::BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(status.IssuesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(status.GetIssues(0).issue_code(), ui32(NYql::TIssuesIds::DEFAULT_ERROR));
+        UNIT_ASSERT_STRING_CONTAINS(status.GetIssues(0).message(), "lost snapshot at");
     }
 
     Y_UNIT_TEST_QUAD(IteratorKeepsSnapshotAfterRegistryRelease, DisableSnapshotsLocking, DisableDataShardLocking) {
@@ -760,7 +787,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionRead) {
         UNIT_ASSERT(test.IsRemoved(test.ShardA, snapshot));
 
         const auto result = test.ReadSnapshot(test.ShardA, test.TableA, snapshot);
-        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
     }
 }
 
@@ -811,7 +838,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionTransfer) {
         const auto copyShard = NKqp::GetTableShards(test.Server, test.Sender, "/Root/table-copy").at(0);
         UNIT_ASSERT(test.IsRemoved(copyShard, snapshot));
         const auto result = test.ReadSnapshot(copyShard, copyId, snapshot);
-        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
     }
 
     Y_UNIT_TEST_TWIN(SnapshotSurvivesSplitMergeAndRestart, MissingRegistry) {
@@ -844,7 +871,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionTransfer) {
                 RebootTablet(runtime, shard, test.Sender);
                 rows += FormatIntReadResult(test.ReadSnapshot(shard, test.TableA, retained).get());
                 const auto result = test.ReadSnapshot(shard, test.TableA, removed);
-                UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+                UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
             }
             UNIT_ASSERT_VALUES_EQUAL(rows, "1, 10\n3, 30\n5, 50\n");
         };
@@ -916,7 +943,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionTransfer) {
         const auto merged = NKqp::GetTableShards(test.Server, test.Sender, "/Root/table-a").at(0);
         UNIT_ASSERT(test.IsRemoved(merged, snapshot));
         const auto result = test.ReadSnapshot(merged, test.TableA, snapshot);
-        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
     }
 
     Y_UNIT_TEST_TWIN(LegacySplitDoesNotTrustNewRegistryRegistrations, MissingRegistry) {
@@ -944,7 +971,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionTransfer) {
         for (ui64 shard : NKqp::GetTableShards(test.Server, test.Sender, "/Root/table-a")) {
             UNIT_ASSERT(test.IsRemoved(shard, snapshot));
             const auto result = test.ReadSnapshot(shard, test.TableA, snapshot);
-            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
         }
     }
 
@@ -976,7 +1003,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionTransfer) {
         UNIT_ASSERT(!test.IsRemoved(copyShard, retained));
         UNIT_ASSERT_VALUES_EQUAL(FormatIntReadResult(test.ReadSnapshot(copyShard, copyId, retained).get()), "1, 1\n");
         const auto lost = test.ReadSnapshot(copyShard, copyId, removed);
-        UNIT_ASSERT_VALUES_EQUAL(lost->Record.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(lost->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
 
         // Once ready, the registry allows collection using the copy's identity.
         // The source-only registration keeps the original table's point alive.
@@ -1014,7 +1041,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionTransfer) {
         if (AllTables) {
             UNIT_ASSERT_VALUES_EQUAL(FormatIntReadResult(result.get()), "1, 1\n");
         } else {
-            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
         }
         UNIT_ASSERT_VALUES_EQUAL(FormatIntReadResult(test.ReadSnapshot(test.ShardA, test.TableA, retained).get()), "1, 1\n");
 
@@ -1022,7 +1049,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionTransfer) {
         // resurrect history in the copy.
         test.PublishRegistry({retained, removed}, {copyId});
         const auto lost = test.ReadSnapshot(copyShard, copyId, removed);
-        UNIT_ASSERT_VALUES_EQUAL(lost->Record.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(lost->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
     }
 }
 
@@ -1150,7 +1177,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionIntegration) {
         test.RunCleanup();
         UNIT_ASSERT(test.IsRemoved(test.ShardB, snapshot));
         const auto removed = test.ReadSnapshot(test.ShardB, test.TableB, snapshot);
-        UNIT_ASSERT_VALUES_EQUAL(removed->Record.GetStatus().GetCode(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(removed->Record.GetStatus().GetCode(), Ydb::StatusIds::BAD_REQUEST);
     }
 
     Y_UNIT_TEST(KqpFirstRemoteReadAfterCleanup) {

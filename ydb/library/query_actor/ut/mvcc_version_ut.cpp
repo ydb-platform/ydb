@@ -443,17 +443,47 @@ Y_UNIT_TEST_SUITE(QueryActorMvccVersion) {
             }
         });
         const auto result = env.Run({ .Sql = sql, .Version = version });
-        UNIT_ASSERT_VALUES_EQUAL_C(result.Status, Ydb::StatusIds::PRECONDITION_FAILED, result.Issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(result.Status, Ydb::StatusIds::BAD_REQUEST, result.Issues.ToString());
+        UNIT_ASSERT_C(HasIssue(result.Issues, NYql::TIssuesIds::KIKIMR_BAD_REQUEST), result.Issues.ToString());
         UNIT_ASSERT_STRING_CONTAINS(result.Issues.ToString(), "snapshot");
         UNIT_ASSERT(result.ResultSets.empty());
 
         const auto retried = env.RunWithRetry(version, 1, sql);
-        UNIT_ASSERT_VALUES_EQUAL_C(retried.Status, Ydb::StatusIds::PRECONDITION_FAILED, retried.Issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(retried.Status, Ydb::StatusIds::BAD_REQUEST, retried.Issues.ToString());
         UNIT_ASSERT_STRING_CONTAINS(retried.Issues.ToString(), "snapshot");
         UNIT_ASSERT(retried.ResultSets.empty());
         if (StreamLookup) {
             UNIT_ASSERT_GT(lookupReads, 0);
+        } else {
+            // Scripting infers the status from issues. Force its read to use the same expired version.
+            auto forceVersion = env.Runtime().AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
+                version.ToProto(ev->Get()->Record.MutableSnapshot());
+            });
+            const auto script = env.Kikimr.RunCall([&] {
+                NYdb::NScripting::TScriptingClient client(env.Kikimr.GetDriver());
+                return client.ExecuteYqlScript(ReadSql).ExtractValueSync();
+            });
+            UNIT_ASSERT_VALUES_EQUAL_C(script.GetStatus(), NYdb::EStatus::BAD_REQUEST, script.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(script.GetIssues().ToString(), "snapshot");
         }
+
+        // Older DataShards report the same expired snapshot as PRECONDITION_FAILED.
+        // The session needs issue 2029 to recognize the failure of a caller-supplied snapshot.
+        const auto reader = StreamLookup ? "KQP_STREAM_LOOKUP_ACTOR" : "KQP_SOURCE_READ_ACTOR";
+        bool injected = false;
+        auto legacyShard = env.Runtime().AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+            if (ev->Get()->Record.GetStatus().GetCode() == Ydb::StatusIds::BAD_REQUEST &&
+                env.Runtime().FindActorName(ev->GetRecipientRewrite()) == reader) {
+                ev->Get()->Record.MutableStatus()->SetCode(Ydb::StatusIds::PRECONDITION_FAILED);
+                injected = true;
+            }
+        });
+        const auto legacy = env.RunWithRetry(version, 1, sql);
+        UNIT_ASSERT(injected);
+        UNIT_ASSERT_VALUES_EQUAL_C(legacy.Status, Ydb::StatusIds::PRECONDITION_FAILED, legacy.Issues.ToString());
+        UNIT_ASSERT_C(HasIssue(legacy.Issues, NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED), legacy.Issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(legacy.Issues.ToString(), "snapshot");
+        UNIT_ASSERT(legacy.ResultSets.empty());
     }
 
     Y_UNIT_TEST_TWIN(TransientAbortsRemainRetryable, ExplicitSnapshot) {
@@ -463,7 +493,7 @@ Y_UNIT_TEST_SUITE(QueryActorMvccVersion) {
         bool injected = false;
         auto observer = env.Runtime().AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
             if (!injected && ev->Get()->Record.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS) {
-                // Ordinary snapshot loss may recover with a fresh snapshot; explicit queries may retry unrelated aborts.
+                // Older shards report snapshot loss as PRECONDITION_FAILED. Explicit queries may retry unrelated aborts.
                 ev->Get()->Record.MutableStatus()->SetCode(ExplicitSnapshot ? Ydb::StatusIds::ABORTED : Ydb::StatusIds::PRECONDITION_FAILED);
                 injected = true;
             }

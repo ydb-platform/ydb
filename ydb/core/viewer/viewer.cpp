@@ -157,11 +157,11 @@ public:
             .SetEnumMode(NProtobufJson::TProto2JsonConfig::EnumName);
     }
 
-    void Bootstrap(const TActorContext& ctx) {
-        Become(&TThis::StateWork);
-        StorageStatsScheduler = Register(CreateStorageStatsScheduler());
-        NActors::TMon* mon = AppData(ctx)->Mon;
-        if (mon) {
+    void Registered(TActorSystem* actorSystem, const TActorId& owner) override {
+        // Local services are registered before monitoring starts. Bootstrap can run after listen.
+        TActorBootstrapped::Registered(actorSystem, owner);
+        const auto* appData = AppData(actorSystem);
+        if (auto* mon = appData->Mon) {
             TVector<TString> databaseAllowedSIDs;
             TVector<TString> viewerAllowedSIDs;
             TVector<TString> monitoringAllowedSIDs;
@@ -196,90 +196,6 @@ public:
                     administrationAllowedSIDs.emplace_back(sid);
                 }
             }
-            mon->RegisterActorPage({
-                .RelPath = "viewer",
-                .ActorSystem = ctx.ActorSystem(),
-                .ActorId = ctx.SelfID,
-                .AuthMode = TMon::EAuthMode::Enforce,
-                .AllowedSIDs = databaseAllowedSIDs,
-            });
-            mon->RegisterActorPage({
-                .Title = "Viewer",
-                .RelPath = "viewer/v2",
-                .ActorSystem = ctx.ActorSystem(),
-                .ActorId = ctx.SelfID,
-            });
-            mon->RegisterActorPage({
-                .Title = "Monitoring",
-                .RelPath = "monitoring",
-                .ActorSystem = ctx.ActorSystem(),
-                .ActorId = ctx.SelfID,
-                .AuthMode = TMon::EAuthMode::Disabled,
-            });
-            const bool requireCountersAuth = KikimrRunConfig.AppConfig.GetMonitoringConfig().GetRequireCountersAuthentication();
-            mon->RegisterActorPage({
-                .RelPath = "counters/hosts",
-                .ActorSystem = ctx.ActorSystem(),
-                .ActorId = ctx.SelfID,
-                .AuthMode = requireCountersAuth ? TMon::EAuthMode::Enforce : TMon::EAuthMode::Disabled,
-                .AllowedSIDs = requireCountersAuth ? viewerAllowedSIDs : TVector<TString>(),
-            });
-            // Healthcheck: extract user token for handler-side checks.
-            // Do not enforce monitoring AllowedSIDs here.
-            mon->RegisterActorHandler({
-                .Path = "/healthcheck",
-                .Handler = ctx.SelfID,
-                .AuthMode = TMon::EAuthMode::Relaxed,
-                // No AllowedSIDs: access is enforced in the handler when required.
-            });
-            mon->RegisterActorPage({
-                .RelPath = "vdisk",
-                .ActorSystem = ctx.ActorSystem(),
-                .ActorId = ctx.SelfID,
-                .AuthMode = TMon::EAuthMode::Enforce,
-                .AllowedSIDs = viewerAllowedSIDs,
-            });
-            mon->RegisterActorPage({
-                .RelPath = "pdisk",
-                .ActorSystem = ctx.ActorSystem(),
-                .ActorId = ctx.SelfID,
-                .AuthMode = TMon::EAuthMode::Enforce,
-                .AllowedSIDs = viewerAllowedSIDs,
-            });
-            mon->RegisterActorPage({
-                .RelPath = "operation",
-                .ActorSystem = ctx.ActorSystem(),
-                .ActorId = ctx.SelfID,
-                .AuthMode = TMon::EAuthMode::Enforce,
-                .AllowedSIDs = databaseAllowedSIDs,
-            });
-            mon->RegisterActorPage({
-                .RelPath = "query",
-                .ActorSystem = ctx.ActorSystem(),
-                .ActorId = ctx.SelfID,
-                .AuthMode = TMon::EAuthMode::Enforce,
-                .AllowedSIDs = databaseAllowedSIDs,
-            });
-            mon->RegisterActorPage({
-                .RelPath = "scheme",
-                .ActorSystem = ctx.ActorSystem(),
-                .ActorId = ctx.SelfID,
-                .AuthMode = TMon::EAuthMode::Enforce,
-                .AllowedSIDs = databaseAllowedSIDs,
-            });
-            mon->RegisterActorPage({
-                .RelPath = "storage",
-                .ActorSystem = ctx.ActorSystem(),
-                .ActorId = ctx.SelfID,
-                .AuthMode = TMon::EAuthMode::Enforce,
-                .AllowedSIDs = databaseAllowedSIDs,
-            });
-            if (!KikimrRunConfig.AppConfig.GetMonitoringConfig().GetHideHttpEndpoint()) {
-                auto whiteboardServiceId = NNodeWhiteboard::MakeNodeWhiteboardServiceId(ctx.SelfID.NodeId());
-                ctx.Send(whiteboardServiceId, new NNodeWhiteboard::TEvWhiteboard::TEvSystemStateAddEndpoint(
-                    "http-mon", Sprintf(":%d", KikimrRunConfig.AppConfig.GetMonitoringConfig().GetMonitoringPort())));
-            }
-
             AllowOrigin = KikimrRunConfig.AppConfig.GetMonitoringConfig().GetAllowOrigin();
 
             InitViewerJsonHandlers(JsonHandlers);
@@ -312,7 +228,7 @@ public:
                 }
             };
 
-            const bool enableExtraSidsControl = AppData()->FeatureFlags.GetEnableExtraSidsControlForHttpViewer();
+            const bool enableExtraSidsControl = appData->FeatureFlags.GetEnableExtraSidsControlForHttpViewer();
             if (enableExtraSidsControl) {
                 // Every endpoint must be registered with an explicit access level below,
                 // see GetEndpointAccessType.
@@ -435,7 +351,7 @@ public:
                 const TVector<TString>& AllowedSIDs;
             };
             auto resolveEndpointAuth = [&](const TString& path) -> TEndpointAuthSettings {
-                switch (GetEndpointAccessType(path)) {
+                switch (GetEndpointAccessType(path, actorSystem)) {
                     case EViewerEndpointAccessType::Administration:
                         return {TMon::EAuthMode::Enforce, administrationAllowedSIDs};
                     case EViewerEndpointAccessType::Monitoring:
@@ -460,7 +376,7 @@ public:
                     const auto auth = resolveEndpointAuth(path);
                     mon->RegisterActorHandler({
                         .Path = path,
-                        .Handler = ctx.SelfID,
+                        .Handler = SelfId(),
                         .AuthMode = auth.AuthMode,
                         .AllowedSIDs = auth.AllowedSIDs,
                         .ExtractDatabaseUserToken = path == "/viewer/capabilities",
@@ -471,9 +387,101 @@ public:
                     // Every handler path must have an explicit access level, so it has to be registered
                     // in the rules above. Check it at the start: a path without an explicit access level
                     // is reported as an error by GetEndpointAccessType.
-                    GetEndpointAccessType(path);
+                    GetEndpointAccessType(path, actorSystem);
                 }
             }
+
+            // Register the actor pages after the HTTP event handlers: the proxy picks the longest
+            // registered prefix, and a page serves its whole subtree through the legacy
+            // TEvHttpInfo path, which cannot dispatch HTTP event handlers.
+            mon->RegisterActorPage({
+                .RelPath = "viewer",
+                .ActorSystem = actorSystem,
+                .ActorId = SelfId(),
+                .AuthMode = TMon::EAuthMode::Enforce,
+                .AllowedSIDs = databaseAllowedSIDs,
+            });
+            mon->RegisterActorPage({
+                .Title = "Viewer",
+                .RelPath = "viewer/v2",
+                .ActorSystem = actorSystem,
+                .ActorId = SelfId(),
+            });
+            mon->RegisterActorPage({
+                .Title = "Monitoring",
+                .RelPath = "monitoring",
+                .ActorSystem = actorSystem,
+                .ActorId = SelfId(),
+                .AuthMode = TMon::EAuthMode::Disabled,
+            });
+            const bool requireCountersAuth = KikimrRunConfig.AppConfig.GetMonitoringConfig().GetRequireCountersAuthentication();
+            mon->RegisterActorPage({
+                .RelPath = "counters/hosts",
+                .ActorSystem = actorSystem,
+                .ActorId = SelfId(),
+                .AuthMode = requireCountersAuth ? TMon::EAuthMode::Enforce : TMon::EAuthMode::Disabled,
+                .AllowedSIDs = requireCountersAuth ? viewerAllowedSIDs : TVector<TString>(),
+            });
+            // Healthcheck: extract user token for handler-side checks.
+            // Do not enforce monitoring AllowedSIDs here.
+            mon->RegisterActorHandler({
+                .Path = "/healthcheck",
+                .Handler = SelfId(),
+                .AuthMode = TMon::EAuthMode::Relaxed,
+                // No AllowedSIDs: access is enforced in the handler when required.
+            });
+            mon->RegisterActorPage({
+                .RelPath = "vdisk",
+                .ActorSystem = actorSystem,
+                .ActorId = SelfId(),
+                .AuthMode = TMon::EAuthMode::Enforce,
+                .AllowedSIDs = viewerAllowedSIDs,
+            });
+            mon->RegisterActorPage({
+                .RelPath = "pdisk",
+                .ActorSystem = actorSystem,
+                .ActorId = SelfId(),
+                .AuthMode = TMon::EAuthMode::Enforce,
+                .AllowedSIDs = viewerAllowedSIDs,
+            });
+            mon->RegisterActorPage({
+                .RelPath = "operation",
+                .ActorSystem = actorSystem,
+                .ActorId = SelfId(),
+                .AuthMode = TMon::EAuthMode::Enforce,
+                .AllowedSIDs = databaseAllowedSIDs,
+            });
+            mon->RegisterActorPage({
+                .RelPath = "query",
+                .ActorSystem = actorSystem,
+                .ActorId = SelfId(),
+                .AuthMode = TMon::EAuthMode::Enforce,
+                .AllowedSIDs = databaseAllowedSIDs,
+            });
+            mon->RegisterActorPage({
+                .RelPath = "scheme",
+                .ActorSystem = actorSystem,
+                .ActorId = SelfId(),
+                .AuthMode = TMon::EAuthMode::Enforce,
+                .AllowedSIDs = databaseAllowedSIDs,
+            });
+            mon->RegisterActorPage({
+                .RelPath = "storage",
+                .ActorSystem = actorSystem,
+                .ActorId = SelfId(),
+                .AuthMode = TMon::EAuthMode::Enforce,
+                .AllowedSIDs = databaseAllowedSIDs,
+            });
+        }
+    }
+
+    void Bootstrap(const TActorContext& ctx) {
+        Become(&TThis::StateWork);
+        StorageStatsScheduler = Register(CreateStorageStatsScheduler());
+        if (AppData(ctx)->Mon && !KikimrRunConfig.AppConfig.GetMonitoringConfig().GetHideHttpEndpoint()) {
+            auto whiteboardServiceId = NNodeWhiteboard::MakeNodeWhiteboardServiceId(ctx.SelfID.NodeId());
+            ctx.Send(whiteboardServiceId, new NNodeWhiteboard::TEvWhiteboard::TEvSystemStateAddEndpoint(
+                "http-mon", Sprintf(":%d", CurrentMonitoringPort)));
         }
         Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup());
     }
@@ -707,16 +715,16 @@ private:
 
     // An endpoint without an explicit access level requires the maximum (administration) one,
     // so a newly added endpoint is never exposed by accident.
-    EViewerEndpointAccessType GetEndpointAccessType(const TString& path) const {
+    EViewerEndpointAccessType GetEndpointAccessType(const TString& path, TActorSystem* actorSystem = TActivationContext::ActorSystem()) const {
         const auto itAccess = EndpointAccess.find(path);
         if (itAccess != EndpointAccess.end()) {
             return itAccess->second.AccessType;
         }
 
         // The access level of the endpoint is missing in the rules, it must be added there.
-        YDB_LOG_ERROR("Endpoint without an explicit access level", {"path", path});
+        YDB_LOG_ERROR_CTX(*actorSystem, "Endpoint without an explicit access level", {"path", path});
 
-        if (!AppData()->FeatureFlags.GetEnableExtraSidsControlForHttpViewer()) {
+        if (!AppData(actorSystem)->FeatureFlags.GetEnableExtraSidsControlForHttpViewer()) {
             return EViewerEndpointAccessType::Database;
         }
         return EViewerEndpointAccessType::Administration;

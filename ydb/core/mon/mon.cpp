@@ -1703,7 +1703,6 @@ THttpMonPageService(const TActorId& httpProxyActorId, TIntrusivePtr<NMonitoring:
 class THttpMonIndexService : public TActor<THttpMonIndexService> {
 public:
     THttpMonIndexService(
-        const TActorId& httpProxyActorId,
         TIntrusivePtr<NMonitoring::TIndexMonPage> indexMonPage,
         TVector<TString> allowedSIDs,
         TMon::TRequestAuthorizer authorizer,
@@ -1712,7 +1711,6 @@ public:
         const TString& redirectRoot = {},
         bool needMonLegacyAudit = true)
         : TActor(&THttpMonIndexService::StateWork)
-        , HttpProxyActorId(httpProxyActorId)
         , IndexMonPage(std::move(indexMonPage))
         , AllowedSIDs(std::move(allowedSIDs))
         , Authorizer(std::move(authorizer))
@@ -1825,7 +1823,6 @@ public:
 
     void Handle(TEvMon::TEvRegisterHandler::TPtr& ev) {
         Handlers[ev->Get()->Fields.Path] = ev->Get()->Fields;
-        Send(HttpProxyActorId, new NHttp::TEvHttpProxy::TEvRegisterHandler(ev->Get()->Fields.Path, SelfId()));
     }
 
     void Handle(TEvMon::TEvUpdatePathNormalizer::TPtr& ev) {
@@ -1841,7 +1838,6 @@ public:
         }
     }
 
-    TActorId HttpProxyActorId;
     TIntrusivePtr<NMonitoring::TIndexMonPage> IndexMonPage;
     std::unordered_map<TString, bool> IndexPages;
     std::unordered_map<TString, TMon::TRegisterHandlerFields> Handlers;
@@ -1948,11 +1944,11 @@ std::future<void> TMon::Start(TActorSystem* actorSystem) {
         TMailboxType::ReadAsFilled,
         executorPool);
     HttpMonServiceActorId = ActorSystem->Register(
-        new THttpMonIndexService(HttpProxyActorId, IndexMonPage, Config.AllowedSIDs, Config.Authorizer, GrpcProxyCounters, *PathNormalizer, Config.RedirectMainPageTo),
+        new THttpMonIndexService(IndexMonPage, Config.AllowedSIDs, Config.Authorizer, GrpcProxyCounters, *PathNormalizer, Config.RedirectMainPageTo),
         TMailboxType::ReadAsFilled,
         executorPool);
     HttpAuthMonServiceActorId = ActorSystem->Register(
-        new THttpMonIndexService(HttpMonServiceActorId, IndexMonPage, Config.AllowedSIDs, Config.Authorizer, GrpcProxyCounters, *PathNormalizer, Config.RedirectMainPageTo, false),
+        new THttpMonIndexService(IndexMonPage, Config.AllowedSIDs, Config.Authorizer, GrpcProxyCounters, *PathNormalizer, Config.RedirectMainPageTo, false),
         TMailboxType::ReadAsFilled,
         executorPool);
     RegisterLwtrace();
@@ -1996,9 +1992,6 @@ std::future<void> TMon::Start(TActorSystem* actorSystem) {
     addPort->Secure = !Config.Certificate.empty() || !Config.CertificateFile.empty();
     addPort->MaxRequestsPerSecond = Config.MaxRequestsPerSecond;
 
-    std::promise<void> promise;
-    std::future<void> future = promise.get_future();
-    ActorSystem->Register(new THttpMonInitializator(HttpProxyActorId, std::move(addPort), std::move(promise)));
     ActorSystem->Send(HttpProxyActorId, new NHttp::TEvHttpProxy::TEvRegisterHandler("/", HttpMonServiceActorId));
     ActorSystem->Send(HttpProxyActorId, new NHttp::TEvHttpProxy::TEvRegisterHandler("/node", NodeProxyServiceActorId));
     if (CountersMonPage) {
@@ -2009,10 +2002,15 @@ std::future<void> TMon::Start(TActorSystem* actorSystem) {
         if (pageInfo.Page) {
             RegisterActorMonPage(pageInfo);
         } else if (pageInfo.Handler) {
-            ActorSystem->Send(HttpMonServiceActorId, new TEvMon::TEvRegisterHandler(pageInfo.Handler.value()));
+            RegisterActorHandler(*pageInfo.Handler);
         }
     }
     ActorMonPages.clear();
+
+    // Queue all startup routes at the proxy before it can accept the first request.
+    std::promise<void> promise;
+    std::future<void> future = promise.get_future();
+    ActorSystem->Register(new THttpMonInitializator(HttpProxyActorId, std::move(addPort), std::move(promise)));
     return future;
 }
 
@@ -2118,6 +2116,9 @@ void TMon::RegisterActorHandler(const TRegisterHandlerFields& fields) {
     TGuard<TMutex> g(Mutex);
     if (ActorSystem) {
         ActorSystem->Send(HttpMonServiceActorId, new TEvMon::TEvRegisterHandler(fields));
+        // Send the route to the proxy directly, like actor pages do: the index service would
+        // forward it one mailbox hop later, and a page prefix could then overtake this handler.
+        ActorSystem->Send(HttpProxyActorId, new NHttp::TEvHttpProxy::TEvRegisterHandler(fields.Path, HttpMonServiceActorId));
     } else {
         ActorMonPages.emplace_back(TActorMonPageInfo{
             .Handler = fields,

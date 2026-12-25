@@ -102,3 +102,4 @@ feature_flags:
 | `enable_stable_node_names` | Enabling [stable names for dynamic nodes](node_broker_config.md) |
 | `enable_alter_database` | [`ALTER DATABASE`](../../yql/reference/syntax/alter_database/index.md) statement: changing the owner and settings of a database |
 | `enable_alter_database_create_hive_first` | Creating a dedicated Hive for a database's system tablets when the database is created |
+| `enable_vdisk_fresh_space_projection` | [VDisk Fresh space projection](../../contributor/distributed-storage/vdisk-fresh-space-projection.md): advance chunk reservation for Fresh compaction and write admission using projected free-space colors |

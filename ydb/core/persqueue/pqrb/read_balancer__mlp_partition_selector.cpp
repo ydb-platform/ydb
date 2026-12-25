@@ -1,9 +1,9 @@
 #include "read_balancer__mlp_partition_selector.h"
 
 #include <util/generic/utility.h>
-#include <util/generic/ymath.h>
 
 #include <bit>
+#include <cmath>
 
 namespace NKikimr::NPQ::NBalancing {
 

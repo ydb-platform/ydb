@@ -12,7 +12,7 @@
 namespace NKikimr::NPQ::NBalancing {
 
 struct TMLPReadLoad {
-    // Messages that the partition can return right now.
+    // Messages that the partition can return to readers.
     ui64 ReadyMessages = 0;
     // Read requests that found nothing and wait for new messages in the partition.
     ui64 WaitingRequests = 0;

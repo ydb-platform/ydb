@@ -24,7 +24,7 @@ TMLPReadLoad MakeReadLoad(const NKikimrPQ::TEvMLPConsumerStatus& record) {
         };
     }
 
-    // The partition is served by a previous version. Messages that are not fetched yet can not be told apart.
+    // The partition is served by a previous version.
     const ui64 unavailable = record.GetDelayedMessageCount() + record.GetLockedMessageCount();
     return {
         .ReadyMessages = record.GetMessageCount() > unavailable ? record.GetMessageCount() - unavailable : 0,

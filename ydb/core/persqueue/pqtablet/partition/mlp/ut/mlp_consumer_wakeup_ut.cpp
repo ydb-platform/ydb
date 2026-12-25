@@ -410,15 +410,17 @@ Y_UNIT_TEST(RegularPersistDoesNotStickProcessingScheduled) {
 Y_UNIT_TEST(StatusReportsReadyMessagesAndWaitingRequests) {
     TConsumerEnv env;
 
+    std::optional<NKikimrPQ::TEvMLPConsumerStatus> status;
+    auto observer = env.Runtime.AddObserver<TEvPQ::TEvMLPConsumerStatus>([&](TEvPQ::TEvMLPConsumerStatus::TPtr& ev) {
+        status = ev->Get()->Record;
+    });
+
     auto assertStatus = [&](ui64 ready, ui64 waiting) {
-        // Drop the statuses sent before.
-        while (env.Runtime.GrabEdgeEvent<TEvPQ::TEvMLPConsumerStatus>(env.Partition, TDuration::MilliSeconds(100))) {
-        }
+        status.reset();
         env.RegularWakeupsAllowed = 1;
         env.SendWakeup(kWakeupRegular);
-        auto status = env.Runtime.GrabEdgeEvent<TEvPQ::TEvMLPConsumerStatus>(env.Partition, TDuration::Seconds(5));
-        UNIT_ASSERT(status);
-        const auto& record = status->Get()->Record;
+        env.Runtime.WaitFor("consumer status", [&] { return status.has_value(); }, TDuration::Seconds(5));
+        const auto& record = *status;
         UNIT_ASSERT(record.HasReadyMessageCount());
         UNIT_ASSERT_VALUES_EQUAL_C(record.GetReadyMessageCount(), ready, record.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(record.GetWaitingReadRequestCount(), waiting, record.ShortDebugString());

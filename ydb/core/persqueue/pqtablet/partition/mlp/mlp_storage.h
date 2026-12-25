@@ -254,9 +254,11 @@ public:
 
     ui64 GetFirstOffset() const;
     size_t GetMessageCount() const;
-    // The number of inflight messages that can be returned right now. Delayed messages are not ready.
+    // The number of messages that can be returned to readers. Locked and delayed messages are not ready.
     // An ordered group counts as one message, since only its head can be returned.
-    ui64 GetReadyMessageCount() const;
+    // The number of inflight messages follows the number of reads, so messages that are not fetched yet are counted too.
+    // Their delays and groups are unknown and are estimated by the inflight messages.
+    ui64 GetReadyMessageCount(ui64 partitionEndOffset) const;
     ui64 GetLastOffset() const;
     ui64 GetFirstUncommittedOffset() const;
     ui64 GetFirstUnlockedOffset() const;

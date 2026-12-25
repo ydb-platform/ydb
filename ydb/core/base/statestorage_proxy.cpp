@@ -61,6 +61,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
     TEvStateStorage::TSignature Signature;
     THashSet<TActorId> UndeliveredReplicas;
     THashSet<TActorId> ReplySenders;
+    TVector<TActorId> ReplyTo;
 
     TStateStorageInfo::TSelection::EStatus ReplyStatus;
     // Used only to decide whether to send a signature update on timeout.
@@ -107,9 +108,18 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
         Y_ABORT_UNLESS(ReplicaSelection && ReplicaSelection->SelectedReplicas && ReplicaSelection->Sz);
 
         const ui32 sendFlags = IEventHandle::FlagTrackDelivery | (UseInterconnectSubscribes ? IEventHandle::FlagSubscribeOnSession : 0);
+        // A service replies from its concrete actor ID. On a shared node
+        // the sender alone cannot distinguish which service we contacted.
+        THashMap<ui32, ui32> replicasPerNode;
+        for (const auto& replica : *ReplicaSelection) {
+            ++replicasPerNode[replica.NodeId()];
+        }
+        ReplyTo.reserve(Replicas);
         for (ui64 cookie = 0; cookie < ReplicaSelection->Sz; ++cookie) {
-            auto replicaId = ReplicaSelection->SelectedReplicas[cookie];
-            Send(replicaId, op(cookie, replicaId), sendFlags, cookie);
+            const auto replicaId = ReplicaSelection->SelectedReplicas[cookie];
+            const bool needsAlias = replicaId.IsService() && replicasPerNode[replicaId.NodeId()] > 1;
+            ReplyTo.push_back(needsAlias ? RegisterAlias() : SelfId());
+            TActorIdentity(ReplyTo.back()).Send(replicaId, op(cookie, replicaId), sendFlags, cookie);
         }
     }
 
@@ -119,7 +129,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
             for (ui32 i = 0; i < ReplicaSelection->Sz; ++i) {
                 const ui32 node = ReplicaSelection->SelectedReplicas[i].NodeId();
                 if (node != selfNode) {
-                    Send(TActivationContext::InterconnectProxy(node), new TEvents::TEvUnsubscribe());
+                    TActorIdentity(ReplyTo[i]).Send(TActivationContext::InterconnectProxy(node), new TEvents::TEvUnsubscribe());
                 }
             }
         }
@@ -260,13 +270,15 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
         return true;
     }
 
-    bool ValidateReply(TActorId &sender, TEvStateStorage::TEvReplicaInfo *ev, EReplyPhase phase) {
+    bool ValidateReply(TEvStateStorage::TEvReplicaInfo::TPtr &reply, EReplyPhase phase) {
+        auto& sender = reply->Sender;
+        auto* ev = reply->Get();
         const auto &record = ev->Record;
         const auto status = record.GetStatus();
         // An unusable reply is neither a vote for an empty tablet nor a signature.
         // Leave this replica pending so a later valid reply can still count.
         if (!record.HasCookie() || record.GetCookie() >= Replicas || record.GetTabletID() != TabletID ||
-                !record.HasStatus() || !record.HasSignature() ||
+                !record.HasStatus() || !record.HasSignature() || record.GetSignature() == Max<ui64>() ||
                 (status == NKikimrProto::OK && !ActorIdFromProto(record.GetCurrentLeader())) ||
                 (status != NKikimrProto::OK && status != NKikimrProto::ERROR && status != NKikimrProto::NODATA) ||
                 (!record.FollowerInfoSize() && record.FollowerSize() != record.FollowerTabletSize())) {
@@ -275,9 +287,8 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
             return false;
         }
         const auto replica = ReplicaSelection->SelectedReplicas[record.GetCookie()];
-        // A service replies from its concrete actor ID. Several services may
-        // share a node, but one actor must never vote under two cookies.
-        if (!sender || (replica.IsService() ? sender.NodeId() != replica.NodeId() : sender != replica)
+        if (reply->Recipient != ReplyTo[record.GetCookie()] || !sender ||
+                (replica.IsService() ? sender.NodeId() != replica.NodeId() : sender != replica)
                 || Signature.HasReplicaSignature(replica) || !ReplySenders.insert(sender).second) {
             YDB_LOG_ERROR("StateStorageProxy ignored unexpected or duplicate replica reply",
                 {"sender", sender}, {"replica", replica}, {"cookie", record.GetCookie()});
@@ -317,11 +328,11 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
         return ReplyStatus;
     }
 
-    bool MergeReply(TActorId &sender, TEvStateStorage::TEvReplicaInfo *ev) {
-        if (!ValidateReply(sender, ev, EReplyPhase::Initial)) {
+    bool MergeReply(TEvStateStorage::TEvReplicaInfo::TPtr &reply) {
+        if (!ValidateReply(reply, EReplyPhase::Initial)) {
             return false;
         }
-        const auto &record = ev->Record;
+        const auto &record = reply->Get()->Record;
         const auto status = record.GetStatus();
         const ui64 cookie = record.GetCookie();
         auto replicaId = ReplicaSelection->SelectedReplicas[cookie];
@@ -361,7 +372,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
         }
 
         UndeliveredReplicas.erase(replicaId);
-        Signature.SetReplicaSignature(replicaId, ev->Record.GetSignature());
+        Signature.SetReplicaSignature(replicaId, record.GetSignature());
 
         // NOTE: The "FollowerInfo" field is preferred: if it is populated,
         //       it should be used. However, it may not be populated, if the message
@@ -552,8 +563,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
         YDB_LOG_DEBUG("ProxyRequest::HandleLookup",
             {"ringGroup", RingGroupIndex},
             {"ev", ev->Get()->ToString()});
-        TEvStateStorage::TEvReplicaInfo *msg = ev->Get();
-        if (MergeReply(ev->Sender, msg)) {
+        if (MergeReply(ev)) {
             CheckLookupReply();
         }
     }
@@ -634,8 +644,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
         YDB_LOG_DEBUG("ProxyRequest::HandleUpdate",
             {"ringGroup", RingGroupIndex},
             {"ev", ev->Get()->ToString()});
-        TEvStateStorage::TEvReplicaInfo *msg = ev->Get();
-        if (MergeReply(ev->Sender, msg)) {
+        if (MergeReply(ev)) {
             CheckUpdateReply();
         }
     }
@@ -701,7 +710,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
 
         TEvStateStorage::TEvReplicaInfo *msg = ev->Get();
 
-        if (!ValidateReply(ev->Sender, msg, EReplyPhase::Signatures)) {
+        if (!ValidateReply(ev, EReplyPhase::Signatures)) {
             return;
         }
 

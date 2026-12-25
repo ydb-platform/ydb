@@ -780,6 +780,55 @@ Y_UNIT_TEST_SUITE(TStateStorageProxyLookup) {
         UNIT_ASSERT_VALUES_EQUAL(f.Signatures.GetReplicaSignature(f.Replicas[2]), 3);
     }
 
+    Y_UNIT_TEST(WrongServiceCookieBeforeValidRepliesDoesNotConsumeEitherSlot) {
+        TLookupFixture f(TLookupFixture::TOptions::SigAsync, 1, {}, false, 0, 0,
+            TLookupFixture::ERequest::Lookup, true);
+        auto wrongCookie = [&](ui32 from, ui32 other) {
+            const auto cookie = f.ReplicaCookies[from];
+            f.ReplicaCookies[from] = f.ReplicaCookies[other];
+            f.KnownLeader(from);
+            f.ReplicaCookies[from] = cookie;
+        };
+        wrongCookie(0, 1);
+        f.KnownLeader(0);
+        f.KnownLeader(1);
+        f.ExpectPending();
+        f.KnownLeader(2);
+        f.ExpectReply(NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(f.Signatures.Size(), 3);
+        wrongCookie(3, 4);
+        f.KnownLeader(3);
+        f.KnownLeader(4);
+        f.Elapse();
+        UNIT_ASSERT_VALUES_EQUAL(f.SignatureUpdateCount, 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Signatures.Size(), 5);
+    }
+
+    Y_UNIT_TEST(ReservedSignatureDoesNotConsumeInitialOrLateReply) {
+        TLookupFixture f(TEvStateStorage::TProxyOptions::SigAsync);
+        auto invalid = [&](ui32 index) {
+            auto reply = MakeHolder<TEvStateStorage::TEvReplicaInfo>(f.TabletId, NKikimrProto::ERROR, 0, 0);
+            reply->Record.SetCookie(f.ReplicaCookies[index]);
+            reply->Record.SetSignature(Max<ui64>());
+            f.Runtime.SendAsync(new IEventHandle(f.Requests[index], f.Replicas[index], reply.Release()));
+        };
+        f.Empty(0);
+        f.Empty(1);
+        invalid(2);
+        f.ExpectPending();
+        f.Empty(2);
+        f.ExpectReply(NKikimrProto::NODATA);
+        invalid(3);
+        f.Empty(3);
+        f.Empty(4);
+        f.Elapse();
+        UNIT_ASSERT_VALUES_EQUAL(f.SignatureUpdateCount, 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Signatures.Size(), 5);
+        for (ui32 i = 0; i < 5; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(f.Signatures.GetReplicaSignature(f.Replicas[i]), i + 1);
+        }
+    }
+
     Y_UNIT_TEST(ReplicaCannotVoteUnderAnotherCookie) {
         for (bool useServiceIds : {false, true}) {
             TLookupFixture f(TLookupFixture::TOptions::SigNone, 1, {}, false, 0, 0,

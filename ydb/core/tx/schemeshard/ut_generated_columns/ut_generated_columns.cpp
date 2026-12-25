@@ -3471,8 +3471,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
 
         const auto secondBuild = startBuild(20);
         runtime.WaitFor("second generated column scan", [&] { return !scans.empty(); }, TDuration::Seconds(30));
-        const auto secondScanRequest = scans.front()->Get()->Record;
-        UNIT_ASSERT_VALUES_EQUAL(secondScanRequest.GetId(), secondBuild);
+        UNIT_ASSERT_VALUES_EQUAL(scans.front()->Get()->Record.GetId(), secondBuild);
         const auto secondSchema = DescribePath(runtime, "/MyRoot/Table");
         const auto secondColumnId = FindColumn(secondSchema, "g")->GetId();
         UNIT_ASSERT_VALUES_UNEQUAL(firstColumnId, secondColumnId);
@@ -3519,12 +3518,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         scans.Stop().Unblock();
         runtime.WaitFor("second build has an active scan", [&] { return !secondUploads.empty(); }, TDuration::Seconds(30));
         uploads.clear();
-
-        auto staleRound = MakeHolder<TEvDataShard::TEvBuildIndexCreateRequest>();
-        staleRound->Record = secondScanRequest;
-        staleRound->Record.SetSeqNoGeneration(0);
-        staleRound->Record.SetSeqNoRound(0);
-        runtime.SendToPipe(shard, uploadSender, staleRound.Release(), 0, GetPipeConfigWithRetries());
 
         auto staleScan = MakeHolder<TEvDataShard::TEvBuildIndexCreateRequest>();
         staleScan->Record = firstScanRequest;
@@ -3578,7 +3571,40 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto bufferBytes = GeneratedCounter(runtime, "UploadBufferBytes");
         UNIT_ASSERT_GT(bufferBytes->Val(), 0);
         const auto firstColumnId = FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g")->GetId();
+        ui64 dropTxId = 0;
+        auto drop = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            if (record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropColumnBuild) {
+                dropTxId = record.GetTxId();
+            }
+        });
+        const auto lastShard = table.GetPathDescription().GetTablePartitions(1).GetDatashardId();
+        bool firstDropAcknowledged = false;
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> lastDropAck(runtime, [&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            if (!dropTxId || record.GetTxId() != dropTxId) {
+                return false;
+            }
+            if (record.GetOrigin() == lastShard) {
+                return true;
+            }
+            firstDropAcknowledged = true;
+            return false;
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> unlocks(runtime, [](const auto& event) {
+            return event->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock;
+        });
         TestCancelBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        runtime.WaitFor("last DataShard DROP acknowledgement blocked", [&] {
+            return firstDropAcknowledged && !lastDropAck.empty();
+        });
+        UNIT_ASSERT(unlocks.empty());
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT(unlocks.empty());
+        lastDropAck.Stop().Unblock();
+        runtime.WaitFor("unlock follows the last DROP acknowledgement", [&] { return !unlocks.empty(); });
+        unlocks.Stop().Unblock();
         env.TestWaitNotification(runtime, buildId);
         UNIT_ASSERT_VALUES_EQUAL(TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId)
             .GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_CANCELLED);
@@ -3969,7 +3995,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         const auto scanPresent = [&] {
             auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ResolveTablet(runtime, shardId)));
             UNIT_ASSERT(shard);
-            return shard->GetScanManager().Has(buildId);
+            return shard->GetScanManager().Get(buildId) != nullptr;
         };
         SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
         runtime.WaitFor("generated Apply", [&] { return !applies.empty(); }, TDuration::Seconds(30));

@@ -146,36 +146,41 @@ void TUserTable::InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) 
 bool TUserTable::FinishColumnBuilding() {
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
-    bool published = false;
-    for (auto& description : *schema.MutableColumns()) {
-        auto& column = Columns.at(description.GetId());
-        if (!description.GetIsBuildInProgress() || description.GetBuildIndexId() || column.IsStoredGenerated) {
-            continue;
+
+    bool changed = false;
+    for (auto& column : *schema.MutableColumns()) {
+        if (column.GetIsBuildInProgress()) {
+            auto& userColumn = Columns.at(column.GetId());
+            if (userColumn.IsStoredGenerated) {
+                continue;
+            }
+            userColumn.IsBuildInProgress = false;
+            userColumn.BuildIndexId = 0;
+            column.SetIsBuildInProgress(false);
+            column.ClearBuildIndexId();
+            changed = true;
         }
-        column.IsBuildInProgress = false;
-        description.SetIsBuildInProgress(false);
-        published = true;
     }
-    if (published) {
+
+    if (changed) {
         SetSchema(schema);
     }
-    return published;
+    return changed;
 }
 
 bool TUserTable::PublishGeneratedColumn(ui32 columnId, ui64 buildIndexId) {
-    if (!buildIndexId) {
+    auto* column = Columns.FindPtr(columnId);
+    if (!column || !column->IsStoredGenerated || !column->MatchesActiveBuild(buildIndexId)) {
         return false;
     }
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
     for (auto& description : *schema.MutableColumns()) {
-        if (description.GetId() != columnId || description.GetBuildIndexId() != buildIndexId
-            || !description.GetIsBuildInProgress()) {
+        if (description.GetId() != columnId) {
             continue;
         }
-        auto& column = Columns.at(columnId);
-        column.IsBuildInProgress = false;
-        column.BuildIndexId = 0;
+        column->IsBuildInProgress = false;
+        column->BuildIndexId = 0;
         description.SetIsBuildInProgress(false);
         description.ClearBuildIndexId();
         SetSchema(schema);

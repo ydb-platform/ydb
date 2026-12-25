@@ -165,8 +165,6 @@ message TEvWrite {
 
     optional string DatabaseId = 15;
     optional string PoolId = 16;
-    // Shared by all shard writes of one BulkUpsert. Does not affect transaction semantics.
-    optional uint64 SchedulerQueryId = 17;
 }
 
 message TEvWriteResult {

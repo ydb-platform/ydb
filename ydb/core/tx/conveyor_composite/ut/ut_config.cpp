@@ -58,6 +58,24 @@ void AssertInvalid(const NKikimrConfig::TCompositeConveyorConfig& proto) {
 }
 
 Y_UNIT_TEST_SUITE(TCompositeConveyorConfig) {
+    Y_UNIT_TEST(BulkUpsertProcessesPerQuery) {
+        using NConfig::TConfig;
+        UNIT_ASSERT_VALUES_EQUAL(TConfig::BuildDefault().GetBulkUpsertProcessesPerQuery(), 0);
+
+        auto defaults = TConfig::BuildDefaultProto();
+        defaults.SetBulkUpsertProcessesPerQuery(100);
+        NKikimrConfig::TCompositeConveyorConfig yaml;
+        auto readLimit = [&]() {
+            auto merged = TConfig::OverlayYamlOnDefaults(defaults, yaml).DetachResult();
+            return TConfig::BuildFromProto(merged).DetachResult().GetBulkUpsertProcessesPerQuery();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(readLimit(), 100);
+        yaml.SetBulkUpsertProcessesPerQuery(1);
+        UNIT_ASSERT_VALUES_EQUAL(readLimit(), 1);
+        yaml.SetBulkUpsertProcessesPerQuery(0);
+        UNIT_ASSERT_VALUES_EQUAL(readLimit(), 0);
+    }
+
     /* Scenario:
         Building configurations only changes copies of the default pool templates.
         Category links and derived batch sizes do not leak between configurations.

@@ -29,6 +29,19 @@ private:
     std::shared_ptr<TTasksManager> Manager;
     TCounters Counters;
 
+    using TFullPoolId = NKqp::NScheduler::NHdrf::TFullPoolId;
+    struct TBulkUpsertGroup {
+        ui64 QueryId;
+        ui64 AssignedProcesses = 0;
+    };
+
+    // Only the current group accepts new processes. Older groups drain in TQueryRegistry.
+    THashMap<TFullPoolId, TBulkUpsertGroup> BulkUpsertGroups;
+    THashMap<ui64, TFullPoolId> BulkUpsertPools;
+
+    ui64 AssignBulkUpsertQuery(const TFullPoolId& pool, ui64 processId);
+    void ForgetBulkUpsertQuery(ui64 queryId);
+
     bool IsUpdateInProcess = false;
     void HandleMain(TEvExecution::TEvNewTask::TPtr& ev);
     void HandleMain(TEvExecution::TEvRegisterProcess::TPtr ev);

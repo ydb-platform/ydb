@@ -185,6 +185,29 @@ void TDistributor::HandleMain(TEvInternal::TEvTaskProcessedResult::TPtr& evExt) 
     Y_UNUSED(Manager->DrainTasks());
 }
 
+ui64 TDistributor::AssignBulkUpsertQuery(const TFullPoolId& pool, ui64 processId) {
+    auto& group = BulkUpsertGroups[pool];
+    const ui64 limit = Config.GetBulkUpsertProcessesPerQuery();
+    if (!group.AssignedProcesses || (limit && group.AssignedProcesses >= limit)) {
+        // TxAllocator sets a nonzero marker in the upper 16 bits of KQP transaction IDs.
+        Y_ENSURE(processId && processId < (ui64{1} << 48), "Invalid local BulkUpsert query ID: " << processId);
+        if (group.AssignedProcesses) {
+            BulkUpsertPools.erase(group.QueryId);
+        }
+        group = {processId};
+        Y_ENSURE(BulkUpsertPools.emplace(processId, pool).second);
+    }
+    ++group.AssignedProcesses;
+    return group.QueryId;
+}
+
+void TDistributor::ForgetBulkUpsertQuery(ui64 queryId) {
+    if (auto it = BulkUpsertPools.find(queryId); it != BulkUpsertPools.end()) {
+        BulkUpsertGroups.erase(it->second);
+        BulkUpsertPools.erase(it);
+    }
+}
+
 void TDistributor::HandleMain(TEvExecution::TEvRegisterProcess::TPtr ev) {
     const auto& event = *ev->Get();
     const auto& schedulerPool = event.GetSchedulerPool();
@@ -192,7 +215,13 @@ void TDistributor::HandleMain(TEvExecution::TEvRegisterProcess::TPtr ev) {
     const bool schedulerDisabled = !scheduler || !scheduler->IsEnabled();
     const bool useScheduler = HasAppData() && AppData()->FeatureFlags.GetEnableCompositeConveyorScheduling()
         && schedulerPool && !schedulerDisabled;
-    const auto identity = useScheduler ? TSchedulerQueryIdentity{event.GetTxId()} : kServiceQueryIdentity;
+    auto identity = kServiceQueryIdentity;
+    if (useScheduler) {
+        const ui64 queryId = event.GetCategory() == ESpecialTaskCategory::Insert
+            ? AssignBulkUpsertQuery(*schedulerPool, event.GetInternalProcessId())
+            : event.GetTxId();
+        identity = TSchedulerQueryIdentity{queryId};
+    }
     LWPROBE(RegisterProcess, ConveyorName, ToString(event.GetCategory()), event.GetScopeId(), event.GetInternalProcessId());
     const bool isNewIdentity = Manager->RegisterProcess(event.GetCategory(), event.GetScopeId(), event.GetInternalProcessId(),
         event.GetCPULimits(), identity);
@@ -210,6 +239,7 @@ void TDistributor::HandleMain(TEvExecution::TEvRegisterProcess::TPtr ev) {
             Manager->SetQuery(identity, std::move(query));
             TryReleaseQuery(identity);
         } else {
+            ForgetBulkUpsertQuery(identity.QueryId);
             Manager->MovePendingQueryToService(identity);
         }
     }
@@ -219,6 +249,7 @@ void TDistributor::HandleMain(TEvExecution::TEvRegisterProcess::TPtr ev) {
 
 void TDistributor::TryReleaseQuery(const TSchedulerQueryIdentity& identity) {
     if (Manager->TryReleaseQuery(identity) && !identity.IsServiceQuery) {
+        ForgetBulkUpsertQuery(identity.QueryId);
         auto removeQuery = MakeHolder<NKqp::NScheduler::TEvRemoveQuery>();
         removeQuery->QueryId = identity.QueryId;
         Send(NKqp::MakeKqpSchedulerServiceId(SelfId().NodeId()), removeQuery.Release());

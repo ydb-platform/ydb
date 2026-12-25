@@ -142,7 +142,8 @@ class ConfigServicer(_Servicer, ydb_config_v1_pb2_grpc.ConfigServiceServicer):
     async def FetchConfig(self, request, context):
         async def call():
             version = self.inst.state.revision + 1
-            entry = ydb_config_pb2.ConfigEntry(config=config_yaml.render(self.inst.topo, version, self.inst.state))
+            config = config_yaml.render(self.inst.topo, version, self.inst.state, policies=self.inst.policies)
+            entry = ydb_config_pb2.ConfigEntry(config=config)
             entry.identity.version = version
             entry.identity.cluster = self.inst.topo.cluster_name
             entry.identity.main.SetInParent()

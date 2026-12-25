@@ -95,13 +95,16 @@ class TestQueryReplayBasic:
         column.HyperLogLog = 42.0
         capture = tmp_path / 'query.pb'
         capture.write_bytes(replay.SerializeToString())
-        self._check_capture(capture)
+        output = self._check_capture(capture, '--log-level', 'TRACE')
+        assert ('New RBO finished, generating physical plan' in output) == new_rbo, output
+        assert 'Fallback due to row table flag' not in output, output
 
     @staticmethod
-    def _check_capture(capture):
+    def _check_capture(capture, *options):
         result = subprocess.run(
-            [yatest.common.binary_path(YT_BINARY), '--query', str(capture)],
+            [yatest.common.binary_path(YT_BINARY), '--query', str(capture), *options],
             cwd=capture.parent, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60,
         )
         assert result.returncode == 0, result.stdout
         assert 'unspecified' in result.stdout.splitlines(), result.stdout
+        return result.stdout

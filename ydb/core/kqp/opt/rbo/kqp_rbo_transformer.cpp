@@ -853,7 +853,8 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     Y_ENSURE(!Roots.empty(), "NEW RBO OpRoot is not initialized.");
     TRBOContext rboCtx(KqpCtx, ctx, TypeCtx, *RBOTypeAnnTransformer.Get(), FuncRegistry);
     TRBOTraceOutput traceOutput(rboCtx);
-    if (auto& stats = KqpCtx.Config->ReplayStatisticsOutput; stats && IsSuitableToRequestStatistics()) {
+    if (const auto& replay = KqpCtx.Config->ReplayOutput; replay && IsSuitableToRequestStatistics()) {
+        auto* stats = replay->MutableColumnStatistics();
         stats->Clear();
         SaveReplayStatistics(TypeCtx, *stats);
         auto& tables = *stats->MutableTables();

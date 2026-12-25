@@ -100,7 +100,7 @@ Y_UNIT_TEST_SUITE(KqpReplayLog) {
         service.SetEnableNewRBO(NewRbo);
         DisableRowTableDmlFallbacks(service);
 
-        const TString sql = "SELECT id FROM t WHERE a = 1 AND b = 2";
+        const TString sql = "SELECT id FROM t WHERE a = 1 AND b = 2 ORDER BY id LIMIT 2";
         {
             TKikimrRunner kikimr(settings);
             ExecuteSchemeQuery(kikimr, R"(
@@ -125,6 +125,11 @@ Y_UNIT_TEST_SUITE(KqpReplayLog) {
             UNIT_ASSERT(!replay.GetTableServiceConfig().GetEnableFallbackOnRowTables());
             UNIT_ASSERT_VALUES_EQUAL(replay.HasColumnStatistics(), NewRbo);
             if (NewRbo) {
+                UNIT_ASSERT(AnyOf(replay.GetNewRboRuleFirings(), [](const auto& firing) {
+                    return firing.GetStageName() == "Logical rewrites II"
+                        && firing.GetRuleName() == "Push limit into sort operator";
+                }));
+
                 const auto& stats = replay.GetColumnStatistics();
                 UNIT_ASSERT_VALUES_EQUAL(stats.GetFormatVersion(), 1);
                 const auto& requests = stats.GetTables().at("/Root/t");
@@ -144,6 +149,8 @@ Y_UNIT_TEST_SUITE(KqpReplayLog) {
                 }
                 UNIT_ASSERT(paths.contains("/Root/t/by_a/indexImplTable"));
                 UNIT_ASSERT(paths.contains("/Root/t/by_b/indexImplTable"));
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(replay.NewRboRuleFiringsSize(), 0);
             }
             return;
         }

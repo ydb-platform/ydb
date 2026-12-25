@@ -32,6 +32,13 @@ message TQueryReplay {
     optional NKikimrConfig.TFeatureFlags FeatureFlags = 13;
     optional NKikimrConfig.TTableServiceConfig TableServiceConfig = 14;
     optional TReplayColumnStatistics ColumnStatistics = 15;
+
+    message TRuleFiring {
+        optional string StageName = 1;
+        optional string RuleName = 2;
+    }
+    // Successful applications in execution order, including repeated firings.
+    repeated TRuleFiring NewRboRuleFirings = 16;
 }
 
 // New RBO only. Version the statistics encodings independently of the query.

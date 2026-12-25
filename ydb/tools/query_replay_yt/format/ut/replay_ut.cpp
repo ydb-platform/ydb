@@ -103,6 +103,23 @@ Y_UNIT_TEST_SUITE(QueryReplayFormat) {
         CheckRecord(DecodeMessage(NJson::WriteJson(json, false)));
     }
 
+    Y_UNIT_TEST(OrderedRuleFirings) {
+        auto record = MakeRecord();
+        for (const auto* name : {"Push ranges", "Select index", "Push ranges"}) {
+            auto* firing = record.AddNewRboRuleFirings();
+            firing->SetStageName("Index selection rules");
+            firing->SetRuleName(name);
+        }
+        NYT::TNode row;
+        row["replay_message"] = record.SerializeAsString();
+        const auto replay = DecodeRow(row);
+        UNIT_ASSERT_VALUES_EQUAL(replay.NewRboRuleFiringsSize(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(replay.GetNewRboRuleFirings(0).GetStageName(), "Index selection rules");
+        UNIT_ASSERT_VALUES_EQUAL(replay.GetNewRboRuleFirings(0).GetRuleName(), "Push ranges");
+        UNIT_ASSERT_VALUES_EQUAL(replay.GetNewRboRuleFirings(1).GetRuleName(), "Select index");
+        UNIT_ASSERT_VALUES_EQUAL(replay.GetNewRboRuleFirings(2).GetRuleName(), "Push ranges");
+    }
+
     Y_UNIT_TEST(IndependentStatisticsVersion) {
         auto record = MakeRecord();
         record.MutableFeatureFlags()->SetEnableColumnStatistics(true);

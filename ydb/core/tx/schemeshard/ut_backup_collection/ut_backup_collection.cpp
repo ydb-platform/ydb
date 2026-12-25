@@ -5186,6 +5186,77 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
         TestDescribeResult(DescribeById(runtime, indexPathId), {NLs::PathNotExist});
     }
 
+    // A held drop of one table does not delay the cleanup of another
+    Y_UNIT_TEST(RecoverIndexesWithoutMetadataUnderDroppedTablesOneHeld) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        SetupLogging(runtime);
+        ui64 txId = 100;
+
+        struct TDead {
+            TPathId Index;
+            TVector<ui64> Shards;
+        };
+        TVector<TDead> dead;
+        for (const TString name : {"Dead1", "Dead2"}) {
+            CreateTableWithIndex(runtime, env, txId, name);
+            const TPathId tablePathId = GetPathId(DescribePath(runtime, "/MyRoot/" + name));
+            const TPathId indexPathId = GetPathId(DescribePath(runtime, "/MyRoot/" + name + "/ValueIndex"));
+            const auto impl = DescribePrivatePath(runtime, "/MyRoot/" + name + "/ValueIndex/indexImplTable", true);
+            TVector<ui64> shards;
+            for (const auto& part : impl.GetPathDescription().GetTablePartitions()) {
+                shards.push_back(part.GetDatashardId());
+            }
+            EraseIndexMetadata(runtime, indexPathId, tablePathId);
+            dead.push_back({indexPathId, shards});
+        }
+
+        // Hold the plan of whichever orphan drop comes first
+        std::optional<size_t> held;
+        ui64 heldTxId = 0;
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> planBlocker(runtime, [&](const auto& ev) {
+            const auto& tx = ev->Get()->Record;
+            if (!held) {
+                for (size_t i = 0; i < dead.size() && !held; ++i) {
+                    for (const auto& affected : tx.GetTransaction().GetAffectedSet()) {
+                        if (Find(dead[i].Shards, affected.GetTabletId()) != dead[i].Shards.end()) {
+                            held = i;
+                            heldTxId = tx.GetTransaction().GetTxId();
+                            break;
+                        }
+                    }
+                }
+            }
+            return held && tx.GetTransaction().GetTxId() == heldTxId;
+        });
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("drop accepted", [&]{ return !planBlocker.empty(); });
+
+        planBlocker.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("drop re-proposed", [&]{ return !planBlocker.empty(); });
+
+        const auto& blocked = dead[*held];
+        const auto& other = dead[1 - *held];
+        for (int i = 0; i < 100 && DescribeById(runtime, other.Index).GetStatus() != NKikimrScheme::StatusPathDoesNotExist; ++i) {
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        }
+        TestDescribeResult(DescribeById(runtime, other.Index), {NLs::PathNotExist});
+        env.TestWaitTabletDeletion(runtime, other.Shards);
+        TestDescribeResult(DescribeById(runtime, blocked.Index), {NLs::PathExist});
+
+        planBlocker.Stop().Unblock();
+        env.TestWaitTabletDeletion(runtime, blocked.Shards);
+        for (int i = 0; i < 100 && DescribeById(runtime, blocked.Index).GetStatus() != NKikimrScheme::StatusPathDoesNotExist; ++i) {
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        }
+        TestDescribeResult(DescribeById(runtime, blocked.Index), {NLs::PathNotExist});
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        TestDescribeResult(DescribeById(runtime, dead[0].Index), {NLs::PathNotExist});
+        TestDescribeResult(DescribeById(runtime, dead[1].Index), {NLs::PathNotExist});
+    }
+
     // The children of the impl table are addressed by id: a new table may take the old name
     Y_UNIT_TEST(RecoverIndexWithStreamWithoutMetadataUnderReplacedTable) {
         TTestBasicRuntime runtime;

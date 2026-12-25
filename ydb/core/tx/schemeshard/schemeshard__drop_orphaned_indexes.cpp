@@ -3,7 +3,7 @@
 
 #include <ydb/core/util/backoff.h>
 
-#include <util/generic/deque.h>
+#include <util/generic/map.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -36,19 +36,27 @@ EOrphans GetOrphanedIndexes(const TSchemeShard* ss, const TPathId& tableId) {
 }
 
 // Internal DROP TABLE per dropped table, so impl datashards go through the regular drop protocol
+// Tables are independent: one that waits or backs off does not hold the others
 class TOrphanedIndexesDropper : public TActorBootstrapped<TOrphanedIndexesDropper> {
+    struct TTableState {
+        TTxId InFlight = InvalidTxId;
+        TInstant NotBefore;
+        TBackoff Backoff{TDuration::Seconds(1), TDuration::Minutes(1)};
+    };
+
     TSchemeShard* const SchemeShard;
     const TActorId SchemeShardId;
-    TDeque<TPathId> Pending;
-    TTxId InFlight = InvalidTxId;
-    TBackoff Backoff{TDuration::Seconds(1), TDuration::Minutes(1)};
+    TMap<TPathId, TTableState> Tables;
 
 public:
     TOrphanedIndexesDropper(TSchemeShard* schemeShard, TVector<TPathId>&& tables)
         : SchemeShard(schemeShard)
         , SchemeShardId(schemeShard->SelfId())
-        , Pending(tables.begin(), tables.end())
-    {}
+    {
+        for (const auto& tableId : tables) {
+            Tables[tableId];
+        }
+    }
 
     void Bootstrap() {
         Become(&TOrphanedIndexesDropper::StateWork);
@@ -74,93 +82,117 @@ private:
     }
 
     void Process(const TActorContext& ctx) {
-        while (!Pending.empty() && GetOrphanedIndexes(SchemeShard, Pending.front()) == EOrphans::None) {
-            SchemeShard->CleanDroppedTable(Pending.front(), ctx.MakeFor(SchemeShardId));
-            Pending.pop_front();
-            Backoff.Reset();
+        const TInstant now = ctx.Now();
+        for (auto it = Tables.begin(); it != Tables.end();) {
+            const TPathId tableId = it->first;
+            auto& state = it->second;
+            if (state.InFlight != InvalidTxId || state.NotBefore > now) {
+                ++it;
+                continue;
+            }
+            switch (GetOrphanedIndexes(SchemeShard, tableId)) {
+                case EOrphans::None:
+                    SchemeShard->CleanDroppedTable(tableId, ctx.MakeFor(SchemeShardId));
+                    it = Tables.erase(it);
+                    continue;
+                case EOrphans::Dropping:
+                    Retry(tableId, state, "waiting for the accepted drop", ctx);
+                    ++it;
+                    continue;
+                case EOrphans::Alive:
+                    break;
+            }
+
+            const auto txId = SchemeShard->GetCachedTxId(ctx.MakeFor(SchemeShardId));
+            if (txId == InvalidTxId) {
+                ctx.Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup());
+                return;
+            }
+
+            const TPath table = TPath::Init(tableId, SchemeShard);
+            auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
+            request->Record.SetTxId(ui64(txId));
+            auto& tx = *request->Record.AddTransaction();
+            tx.SetWorkingDir(table.Parent().PathString());
+            tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropTable);
+            tx.SetInternal(true);
+            tx.MutableDrop()->SetName(table.LeafName());
+            tableId.ToProto(tx.MutableDrop()->MutablePathId());
+
+            YDB_LOG_NOTICE_CTX(ctx, "OrphanedIndexesDropper: dropping indexes of a dropped table",
+                {"pathId", tableId}, {"txId", txId});
+            state.InFlight = txId;
+            Send(SchemeShardId, request.Release());
+            ++it;
         }
-        if (Pending.empty()) {
+        if (Tables.empty()) {
             YDB_LOG_NOTICE_CTX(ctx, "OrphanedIndexesDropper: finished",
                 {"schemeshard", SchemeShard->TabletID()});
             return PassAway();
         }
-        if (GetOrphanedIndexes(SchemeShard, Pending.front()) == EOrphans::Dropping) {
-            return Retry("waiting for the accepted drop", ctx);
-        }
-
-        const auto txId = SchemeShard->GetCachedTxId(ctx.MakeFor(SchemeShardId));
-        if (txId == InvalidTxId) {
-            ctx.Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup());
-            return;
-        }
-
-        const TPath table = TPath::Init(Pending.front(), SchemeShard);
-        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
-        request->Record.SetTxId(ui64(txId));
-        auto& tx = *request->Record.AddTransaction();
-        tx.SetWorkingDir(table.Parent().PathString());
-        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropTable);
-        tx.SetInternal(true);
-        tx.MutableDrop()->SetName(table.LeafName());
-        table.Base()->PathId.ToProto(tx.MutableDrop()->MutablePathId());
-
-        YDB_LOG_NOTICE_CTX(ctx, "OrphanedIndexesDropper: dropping indexes of a dropped table",
-            {"pathId", table.Base()->PathId}, {"txId", txId});
-        InFlight = txId;
-        Send(SchemeShardId, request.Release());
     }
 
-    void Skip(const TString& reason, const TActorContext& ctx) {
-        InFlight = InvalidTxId;
+    TMap<TPathId, TTableState>::iterator FindInFlight(TTxId txId) {
+        auto it = Tables.begin();
+        while (it != Tables.end() && it->second.InFlight != txId) {
+            ++it;
+        }
+        return it;
+    }
+
+    void Skip(TMap<TPathId, TTableState>::iterator it, const TString& reason, const TActorContext& ctx) {
         YDB_LOG_CRIT_CTX(ctx, "OrphanedIndexesDropper: giving up until restart",
-            {"pathId", Pending.front()}, {"reason", reason});
-        Pending.pop_front();
-        Backoff.Reset();
+            {"pathId", it->first}, {"reason", reason});
+        Tables.erase(it);
         Process(ctx);
     }
 
-    void Retry(const TString& reason, const TActorContext& ctx) {
-        InFlight = InvalidTxId;
-        const auto delay = Backoff.Next();
+    void Retry(const TPathId& tableId, TTableState& state, const TString& reason, const TActorContext& ctx) {
+        state.InFlight = InvalidTxId;
+        const auto delay = state.Backoff.Next();
+        state.NotBefore = ctx.Now() + delay;
         YDB_LOG_WARN_CTX(ctx, "OrphanedIndexesDropper: will retry",
-            {"pathId", Pending.front()}, {"reason", reason}, {"delay", delay});
+            {"pathId", tableId}, {"reason", reason}, {"delay", delay});
         ctx.Schedule(delay, new TEvents::TEvWakeup());
     }
 
-    void Completed(const TActorContext& ctx) {
-        InFlight = InvalidTxId;
-        if (GetOrphanedIndexes(SchemeShard, Pending.front()) != EOrphans::None) {
-            return Retry("indexes are still alive", ctx);
+    void Completed(TMap<TPathId, TTableState>::iterator it, const TActorContext& ctx) {
+        it->second.InFlight = InvalidTxId;
+        if (GetOrphanedIndexes(SchemeShard, it->first) != EOrphans::None) {
+            Retry(it->first, it->second, "indexes are still alive", ctx);
         }
         Process(ctx);
     }
 
     void Handle(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev, const TActorContext& ctx) {
         const auto& record = ev->Get()->Record;
-        if (InFlight != TTxId(record.GetTxId())) {
+        const auto it = FindInFlight(TTxId(record.GetTxId()));
+        if (it == Tables.end()) {
             return;
         }
         if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
             Send(SchemeShardId, new TEvSchemeShard::TEvNotifyTxCompletion(record.GetTxId()));
             return;
         }
-        if (GetOrphanedIndexes(SchemeShard, Pending.front()) != EOrphans::Alive) {
-            return Completed(ctx);
+        if (GetOrphanedIndexes(SchemeShard, it->first) != EOrphans::Alive) {
+            return Completed(it, ctx);
         }
         const TString reason = TStringBuilder() << NKikimrScheme::EStatus_Name(record.GetStatus()) << ": " << record.GetReason();
         switch (record.GetStatus()) {
             case NKikimrScheme::StatusMultipleModifications: // another operation on these paths
             case NKikimrScheme::StatusNotAvailable:
             case NKikimrScheme::StatusResourceExhausted:
-                return Retry(reason, ctx);
+                Retry(it->first, it->second, reason, ctx);
+                return Process(ctx);
             default:
-                return Skip(reason, ctx);
+                return Skip(it, reason, ctx);
         }
     }
 
     void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev, const TActorContext& ctx) {
-        if (InFlight == TTxId(ev->Get()->Record.GetTxId())) {
-            Completed(ctx);
+        const auto it = FindInFlight(TTxId(ev->Get()->Record.GetTxId()));
+        if (it != Tables.end()) {
+            Completed(it, ctx);
         }
     }
 };

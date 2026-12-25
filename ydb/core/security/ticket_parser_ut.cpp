@@ -321,6 +321,10 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
                     return Params;
                 }
 
+                TStringBuf GetHeader(TStringBuf) const override {
+                    return {};
+                }
+
                 TString GetRemoteAddr() const override {
                     return PEER_NAME;
                 }

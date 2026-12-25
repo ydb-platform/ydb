@@ -8,6 +8,7 @@
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/domain.h>
 #include <ydb/core/base/ticket_parser.h>
+#include <ydb/core/mon/audit/audit.h>
 #include <ydb/core/mon/mon.h>
 #include <ydb/core/security/certificate_check/cert_check.h>
 #include <ydb/core/security/external_idp/external_idp_provider.h>
@@ -1876,7 +1877,7 @@ private:
             const bool hasSubject = token.ParseFromString(ev->Get()->UserToken) && !token.GetUserSID().empty();
             const auto subjectType = hasSubject ? token.GetSubjectType() : NACLibProto::SUBJECT_TYPE_ANONYMOUS;
             const TString subject = hasSubject ? token.GetUserSID() : "{none}";
-            const TString remoteAddress = request.GetRemoteAddr();
+            const TString remoteAddress = NMonitoring::NAudit::ExtractRemoteAddress(request);
             const TString clearId = AppData()->AuditConfig.EnableLogging(TLogClassConfig::ClusterAdmin, TLogClassConfig::Completed, subjectType)
                 ? CreateGuidAsString() : TString();
             if (!canClearTicketCache) {

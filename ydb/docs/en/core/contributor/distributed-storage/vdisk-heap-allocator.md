@@ -4,7 +4,7 @@ The VDisk heap allocator is an optional storage mechanism that can increase usab
 
 ## When to enable it {#when-to-enable}
 
-Consider the heap allocator when disk capacity is constrained and the [VDisk space usage report](../vdisk-space-report.md) shows substantial `Huge.Breakdown.SlotInternalFragmentationBytes`. This value represents unused tails of fixed-size Huge slots. Workloads with many huge blobs whose sizes do not match the existing size classes are most likely to benefit.
+Consider the heap allocator when disk capacity is constrained and the [VDisk space usage report](../vdisk-space-report.md) shows substantial `Huge.Total.Breakdown.SlotInternalFragmentationBytes`. This value represents unused tails of fixed-size Huge slots. Workloads with many huge blobs whose sizes do not match the existing size classes are most likely to benefit.
 
 The benefit depends on blob sizes and workload composition. If most data is stored inline rather than in huge blobs, or slot fragmentation is already low, the allocator may provide little additional capacity.
 
@@ -57,7 +57,7 @@ Use a per-pool override to limit the initial rollout:
 
 1. Keep the global count at 0 and set the candidate pool override to 1. The override can be staged while the feature flag is false without changing allocation.
 2. Enable the feature flag and perform the required storage-node restart. With global count 0, only pools with a positive explicit override select VDisks. If the flag is already true, restart the candidate VDisks after setting the override.
-3. Run `ydb-dstool pool list` to check `VDiskHeapAllocatorNumLeadingDisks`. Generate the [final node configuration](../../reference/configuration/feature_flags.md#check-availability) to verify the effective flag, then check the VDisk allocation counters below.
+3. Run `ydb-dstool pool list --columns PoolName VDiskHeapAllocatorNumLeadingDisks` to check the override, which is hidden in the default output. Generate the [final node configuration](../../reference/configuration/feature_flags.md#check-availability) to verify the effective flag, then check the VDisk allocation counters below.
 4. Monitor capacity, defragmentation activity, device I/O, and latency. Increase the pool count or repeat the rollout for other pools only after the candidate operates acceptably.
 
 ## Verification and monitoring {#monitoring}
@@ -66,6 +66,8 @@ Each initialized VDisk publishes a mutually exclusive pair of dynamic counters:
 
 - `HeapAllocatorStripe = 1` and `HeapAllocatorSizeClass = 0` indicate heap allocation.
 - `HeapAllocatorSizeClass = 1` and `HeapAllocatorStripe = 0` indicate fixed-size allocation.
+
+Donor VDisks are an exception: both gauges can be 0 even when they receive the pool setting.
 
 In a pool with count 1, order number 0 should report heap allocation after restart, while other VDisks should report fixed-size allocation. Different modes within one group are supported.
 

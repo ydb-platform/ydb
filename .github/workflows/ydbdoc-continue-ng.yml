@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Continue translation with operator feedback
-        uses: ydb-platform/ydbdoc-review-ng/.github/actions/doc-review@v1.0.1
+        uses: ydb-platform/ydbdoc-review-ng/.github/actions/doc-review@48fff21af76569d8b2440613ee8ed1b347532ed5 # DeepSeek V4.1 Flash
         with:
           mode: continue
           pr: ${{ github.event.pull_request.number }}

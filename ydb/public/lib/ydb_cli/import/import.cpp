@@ -1,4 +1,5 @@
 #include "import.h"
+#include "csv_job.h"
 #include "parquet_progress.h"
 
 #include <util/stream/format.h>
@@ -1321,11 +1322,7 @@ TStatus TImportFileClient::TImpl::UpsertCsv(IInputStream& input,
         batchBytes = 0;
         buffer.clear();
 
-        jobInflightManager->AcquireJob();
-
-        if (!ProcessingPool->AddFunc(std::move(workerFunc))) {
-            return MakeStatus(EStatus::INTERNAL_ERROR, "Couldn't add worker func");
-        }
+        NPrivate::SubmitCsvJob(*ProcessingPool, *jobInflightManager, std::move(workerFunc), Failed, ErrorStatus);
 
         if (Failed) {
             break;

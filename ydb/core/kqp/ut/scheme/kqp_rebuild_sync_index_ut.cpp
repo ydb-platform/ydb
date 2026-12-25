@@ -1,3 +1,4 @@
+#include <ydb/core/cms/console/console.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
@@ -111,6 +112,22 @@ public:
         auto result = DescribeTable(&Kikimr.GetTestServer(), Runtime().AllocateEdgeActor(), IndexTablePath);
         UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrScheme::StatusSuccess);
         return result;
+    }
+
+    ui64 GetSourceShard() {
+        const auto shards = GetTableShards(&Kikimr.GetTestServer(), Runtime().AllocateEdgeActor(), TablePath);
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1);
+        return shards.front();
+    }
+
+    NKikimrSchemeOp::TTableDescription DescribeSourceShard(ui64 shard) {
+        auto& runtime = Runtime();
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.SendToPipe(shard, sender, new TEvDataShard::TEvGetInfoRequest());
+        const auto info = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetInfoResponse>(sender, TDuration::Seconds(30));
+        UNIT_ASSERT(info);
+        UNIT_ASSERT_VALUES_EQUAL(info->Get()->Record.UserTablesSize(), 1);
+        return info->Get()->Record.GetUserTables(0).GetDescription();
     }
 
     TString ReadIndexTableOwner() {
@@ -285,6 +302,83 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         test.CheckRows(TStringBuilder() << "SELECT COALESCE(Tag, 0ul), COALESCE(Key, 0ul), COALESCE(Value, \"\") FROM `"
             << IndexTablePath << "` ORDER BY Tag, Key;", R"([[10u;3u;"covered"];[20u;1u;"moved"];[20u;4u;"keep"];[30u;5u;"late"]])");
         test.CheckRows(R"(SELECT Key, COALESCE(Value, "") FROM TestTable VIEW idx WHERE Tag = 30u;)", R"([[5u;"late"]])");
+    }
+
+    Y_UNIT_TEST(DisablingRebuildAdmissionKeepsPersistedRebuild) {
+        TRebuildFixture test;
+        auto& runtime = test.Runtime();
+
+        test.Execute(CreateIndexedTable);
+        test.Execute("UPSERT INTO TestTable (Key, Tag) VALUES (1u, 10u);");
+        const auto originalId = test.DescribeIndexTable().GetPathId();
+
+        TBlockEvents<TEvModifySchemeTransaction> apply(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.TransactionSize() && record.GetTransaction(0).HasApplyIndexBuild();
+        });
+        TBlockEvents<TEvModifySchemeTransaction> publish(runtime, IsRebuildPublication);
+        Y_DEFER {
+            apply.Stop().Unblock();
+            publish.Stop().Unblock();
+        };
+
+        auto rebuild = test.StartIndexBuild();
+        WaitForIndexBuildEvent(runtime, "rebuild apply", apply, rebuild);
+        const auto buildId = apply.front()->Get()->Record.GetTransaction(0).GetApplyIndexBuild().GetBuildIndexId();
+
+        for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
+            runtime.GetAppData(node).FeatureFlags.SetEnableRebuildGlobalSyncIndexes(false);
+        }
+        const auto sender = runtime.AllocateEdgeActor();
+        auto config = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        *config->Record.MutableConfig()->MutableFeatureFlags() = runtime.GetAppData().FeatureFlags;
+        runtime.SendToPipe(Tests::SchemeRoot, sender, config.Release());
+        UNIT_ASSERT(runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(
+            sender, TDuration::Seconds(30)));
+
+        auto checkAdmissionDisabled = [&] {
+            const auto rejected = test.RunQuery(RebuildIndex);
+            UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetStatus(), EStatus::PRECONDITION_FAILED, rejected.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(rejected.GetIssues().ToString(), "EnableRebuildGlobalSyncIndexes");
+        };
+        checkAdmissionDisabled();
+
+        apply.clear();
+        RestartSchemeShardAndSyncCache(runtime, TablePath);
+        runtime.WaitFor("replayed rebuild apply", [&] { return !apply.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(
+            apply.front()->Get()->Record.GetTransaction(0).GetApplyIndexBuild().GetBuildIndexId(), buildId);
+
+        apply.Stop().Unblock();
+        runtime.WaitFor("rebuild publication after disabling admission", [&] { return !publish.empty(); }, TDuration::Seconds(30));
+
+        const auto sourceShard = test.GetSourceShard();
+        const auto beforeMove = test.DescribeSourceShard(sourceShard);
+        UNIT_ASSERT_VALUES_EQUAL(beforeMove.TableIndexesSize(), 2);
+        const auto& indexes = beforeMove.GetTableIndexes();
+        const auto& replacement = publish.front()->Get()->Record.GetTransaction(0).GetMoveIndex().GetSrcPath();
+        const auto* original = FindIfPtr(indexes, [](const auto& index) { return index.GetName() == "idx"; });
+        const auto* pending = FindIfPtr(indexes, [&](const auto& index) { return index.GetName() == replacement; });
+        UNIT_ASSERT(original);
+        UNIT_ASSERT(pending);
+        UNIT_ASSERT_VALUES_EQUAL(original->GetState(), NKikimrSchemeOp::EIndexStateReady);
+        UNIT_ASSERT_VALUES_EQUAL(pending->GetState(), NKikimrSchemeOp::EIndexStateWriteOnly);
+
+        publish.Stop().Unblock();
+        CheckRebuildAfterRestart(runtime, buildId, runtime.WaitFuture(rebuild));
+
+        RebootTablet(runtime, sourceShard, sender);
+        const auto afterMove = test.DescribeSourceShard(sourceShard);
+        UNIT_ASSERT_VALUES_EQUAL(afterMove.TableIndexesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(afterMove.GetTableIndexes(0).GetName(), "idx");
+        UNIT_ASSERT_VALUES_EQUAL(afterMove.GetTableIndexes(0).GetState(), NKikimrSchemeOp::EIndexStateReady);
+        UNIT_ASSERT_UNEQUAL(test.DescribeIndexTable().GetPathId(), originalId);
+        checkAdmissionDisabled();
+
+        test.CheckRows("SELECT Key FROM TestTable VIEW idx WHERE Tag = 10u;", "[[1u]]");
+        test.Execute("UPDATE TestTable SET Tag = 20u WHERE Key = 1u;");
+        test.CheckRows("SELECT Key FROM TestTable VIEW idx WHERE Tag = 10u;", "[]");
+        test.CheckRows("SELECT Key FROM TestTable VIEW idx WHERE Tag = 20u;", "[[1u]]");
     }
 
     Y_UNIT_TEST(RestoreDryRunIgnoresRebuildReplacement) {

@@ -104,6 +104,7 @@ public:
                     if (pathId == parent.Base()->PathId) {
                         txState->SourcePathId.ToProto(remap->MutableSrcPathId());
                         txState->TargetPathId.ToProto(remap->MutableDstPathId());
+                        // Recover the destination state from the persisted move, including after a restart.
                         const auto& targetIndex = *context.SS->Indexes.at(txState->TargetPathId);
                         const auto targetState = targetIndex.AlterData ? targetIndex.AlterData->State : targetIndex.State;
                         if (targetState != context.SS->Indexes.at(txState->SourcePathId)->State) {

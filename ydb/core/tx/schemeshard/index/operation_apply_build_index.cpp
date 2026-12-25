@@ -150,6 +150,8 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
         }
         if (!indexName.empty()) {
             auto* apply = op->MutableOutcome()->MutableApply();
+            // For a GLOBAL SYNC rebuild, Apply releases the snapshot and leaves the replacement WriteOnly.
+            // MoveIndex publishes the replacement as Ready together with the path remap.
             if (!publishOnMove) {
                 table.Child(indexName).Base()->PathId.ToProto(apply->MutableIndexPathId());
             }

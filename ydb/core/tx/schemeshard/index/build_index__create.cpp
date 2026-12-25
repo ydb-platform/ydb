@@ -49,6 +49,7 @@ public:
                 << "Index build with uid '" << uid << "' already exists");
         }
 
+        // Rebuild flags control admission. An admitted build resumes from its persisted state.
         if (settings.is_rebuild()) {
             const bool isGlobalSync = settings.index().has_global_index();
             if (isGlobalSync && !Self->EnableRebuildGlobalSyncIndexes) {

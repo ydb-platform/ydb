@@ -57,7 +57,9 @@ struct Schema: NIceDb::Schema {
         ColumnsV1TableId,
         ColumnsV2TableId,
         PortionsByLastKeyTableId,
-        EssentialStatsTableId
+        EssentialStatsTableId,
+        DictionaryEntriesTableId,
+        DictionaryLookupTableId
     };
 
     enum class ETierTables: ui32 {
@@ -97,6 +99,7 @@ struct Schema: NIceDb::Schema {
         LastCommittedNoTxId = 27,
         LastInternalCommitStep = 28,
         LastInternalCommitTxId = 29,
+        LastDictionaryId = 30,
     };
 
     enum class EInsertTableIds: ui8 {
@@ -803,6 +806,38 @@ struct Schema: NIceDb::Schema {
         using TColumns = TableColumns<PathId, PortionId, Metadata, BlobIds>;
     };
 
+    struct DictionaryEntries: Table<DictionaryEntriesTableId> {
+        struct InternalPathId: Column<1, NScheme::NTypeIds::Uint64> {};
+
+        struct SSColumnId: Column<2, NScheme::NTypeIds::Uint32> {};
+
+        struct DictionaryId: Column<3, NScheme::NTypeIds::Uint64> {};
+
+        struct EntityId: Column<4, NScheme::NTypeIds::Uint64> {};
+
+        struct Data: Column<5, NScheme::NTypeIds::String> {};
+
+        struct LastEntityId: Column<6, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<InternalPathId, SSColumnId, DictionaryId, EntityId>;
+        using TColumns = TableColumns<InternalPathId, SSColumnId, DictionaryId, EntityId, Data, LastEntityId>;
+    };
+
+    struct DictionaryLookup: Table<DictionaryLookupTableId> {
+        struct InternalPathId: Column<1, NScheme::NTypeIds::Uint64> {};
+
+        struct SSColumnId: Column<2, NScheme::NTypeIds::Uint32> {};
+
+        struct DictionaryId: Column<3, NScheme::NTypeIds::Uint64> {};
+
+        struct Value: Column<4, NScheme::NTypeIds::String> {};
+
+        struct EntityId: Column<5, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<InternalPathId, SSColumnId, DictionaryId, Value>;
+        using TColumns = TableColumns<InternalPathId, SSColumnId, DictionaryId, Value, EntityId>;
+    };
+
     struct EssentialStats: Table<EssentialStatsTableId> {
         struct PathId: Column<1, NScheme::NTypeIds::Uint64> {};
 
@@ -819,7 +854,7 @@ struct Schema: NIceDb::Schema {
         IndexCounters, SmallBlobs, OneToOneEvictedBlobs, Operations, TierBlobsDraft, TierBlobsToDelete, TierBlobsToDeleteWT, IndexIndexes,
         SharedBlobIds, BorrowedBlobIds, SourceSessions, DestinationSessions, OperationTxIds, IndexPortions, BackgroundSessions, ShardingInfo,
         Normalizers, NormalizerEvents, InFlightSnapshots, TxDependencies, TxStates, TxEvents, IndexColumnsV1, IndexColumnsV2, TableInfoV1,
-        CutHistoryRequests, EssentialStats, TableTruncateMarkers>;
+        CutHistoryRequests, EssentialStats, TableTruncateMarkers, DictionaryEntries, DictionaryLookup>;
 
     //
 

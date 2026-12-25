@@ -234,6 +234,26 @@ class TransitionRulesTest(Case):
             r = run(st([S, start]), failover("pile2"))
             self.assertState(r, [S, D], 0, 0, 2)
 
+    def test_suspend_requires_a_synchronized_pile(self):
+        for source in (D, N1, N2):
+            with self.subTest(source=source):
+                state = st([S, source], generation=4, sync={1: 2})
+                before = state.to_json()
+                result = run(state, takedown("pile2"))
+                self.assertEqual(state.to_json(), before)
+                self.assertError(result, model.INTERNAL_ERROR,
+                                 "Pile 'pile2' is %s, only SYNCHRONIZED pile can be suspended; "
+                                 "switch it to DISCONNECTED instead" % source.name)
+                self.assertIsNone(result.state)
+
+    def test_transition_errors_follow_registry_order(self):
+        state = st([S, D, S], registry=["pile1", "pile3", "pile2"])
+        updates = takedown("pile2") + rejoin("pile3")
+        for order in (updates, updates[::-1]):
+            with self.subTest(order=order):
+                self.assertError(run(state, order), model.INTERNAL_ERROR,
+                                 "Invalid transition from SYNCHRONIZED to NOT_SYNCHRONIZED_1")
+
     def test_explicit_suspend(self):
         r = run(st([S, S]), takedown("pile2"))
         self.assertState(r, [S, X], 0, 0, 2, sync={1: 2})

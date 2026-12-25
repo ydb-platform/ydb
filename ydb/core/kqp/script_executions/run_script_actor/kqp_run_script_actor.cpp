@@ -51,6 +51,7 @@ bool CanRunSavedGraphWithoutPg(const NKikimrKqp::TQueryPhysicalGraph& graph) {
         return AnyOf(range.GetFrom().GetValues(), hasPgLiteral) || AnyOf(range.GetTo().GetValues(), hasPgLiteral);
     };
 
+    NMiniKQL::TScopedAlloc alloc(__LOCATION__);
     THashSet<TStringBuf> checkedPrograms;
     const auto hasPg = [&](const auto& program) {
         const auto& raw = program.GetRaw();
@@ -58,7 +59,6 @@ bool CanRunSavedGraphWithoutPg(const NKikimrKqp::TQueryPhysicalGraph& graph) {
             return false;
         }
 
-        NMiniKQL::TScopedAlloc alloc(__LOCATION__);
         NMiniKQL::TTypeEnvironment env(alloc);
         const auto root = NMiniKQL::DeserializeRuntimeNode(raw, env);
         NMiniKQL::TExploringNodeVisitor visitor;
@@ -88,11 +88,6 @@ bool CanRunSavedGraphWithoutPg(const NKikimrKqp::TQueryPhysicalGraph& graph) {
             if (hasPg(stage.GetProgram())) {
                 return false;
             }
-        }
-    }
-    for (const auto& task : graph.GetTasks()) {
-        if (hasPg(task.GetDqTask().GetProgram())) {
-            return false;
         }
     }
     return true;

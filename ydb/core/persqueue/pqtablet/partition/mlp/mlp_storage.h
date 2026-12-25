@@ -255,9 +255,10 @@ public:
     ui64 GetFirstOffset() const;
     size_t GetMessageCount() const;
     // The number of messages that can be returned to readers. Locked and delayed messages are not ready.
-    // An ordered group counts as one message, since only its head can be returned.
-    // The number of inflight messages follows the number of reads, so messages that are not fetched yet are counted too.
-    // Their delays and groups are unknown and are estimated by the inflight messages.
+    // * With KeepMessageOrder, an available group counts as one message, since only its head can be returned.
+    //   Messages that are not fetched yet are not counted: they often belong to the groups that are already locked.
+    // * Otherwise the number of inflight messages follows the number of reads, so messages that are not fetched yet
+    //   are counted too. Their delays are unknown and are estimated by the inflight messages.
     ui64 GetReadyMessageCount(ui64 partitionEndOffset) const;
     ui64 GetLastOffset() const;
     ui64 GetFirstUncommittedOffset() const;

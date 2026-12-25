@@ -1857,14 +1857,14 @@ ui64 GetMessageCountInQueue(const TStorage& storage, ui64 partitionEndOffset) {
 }
 
 ui64 TStorage::GetReadyMessageCount(ui64 partitionEndOffset) const {
-    if (KeepMessageOrder && ReadWithKeepOrder() == NKikimrPQ::EReadWithKeepOrder::READ_WITH_KEEP_ORDER_BLOCK_ALL) {
-        return 0;
+    if (KeepMessageOrder) {
+        if (ReadWithKeepOrder() == NKikimrPQ::EReadWithKeepOrder::READ_WITH_KEEP_ORDER_BLOCK_ALL) {
+            return 0;
+        }
+        return MessageGroups.UnlockedMessageGroupsIdSize() + MessageGroups.UnorderedOffsets.size();
     }
 
-    const ui64 ready = KeepMessageOrder
-        ? MessageGroups.UnlockedMessageGroupsIdSize() + MessageGroups.UnorderedOffsets.size()
-        : Metrics.UnprocessedMessageCount;
-
+    const ui64 ready = Metrics.UnprocessedMessageCount;
     const ui64 notFetched = SaturatedDiff(partitionEndOffset, GetLastOffset());
     if (notFetched == 0 || Metrics.InflightMessageCount >= MaxMessages) {
         // There is nothing to fetch or no room for it.
@@ -1878,11 +1878,7 @@ ui64 TStorage::GetReadyMessageCount(ui64 partitionEndOffset) const {
 
     // Locked messages are taken into account: when readers keep up with fetching, all inflight messages are locked.
     const ui64 notDelayed = SaturatedDiff(uncommitted, Metrics.DelayedMessageCount);
-    const ui64 readable = KeepMessageOrder
-        ? Min<ui64>(uncommitted, Metrics.InflightMessageGroupCount + MessageGroups.UnorderedOffsets.size())
-        : uncommitted;
-    const double estimate = static_cast<double>(notFetched) * notDelayed * readable / (static_cast<double>(uncommitted) * uncommitted);
-    return ready + static_cast<ui64>(std::ceil(estimate));
+    return ready + static_cast<ui64>(std::ceil(static_cast<double>(notFetched) * notDelayed / uncommitted));
 }
 
 ui64 TStorage::GetFirstUncommittedOffset() const {

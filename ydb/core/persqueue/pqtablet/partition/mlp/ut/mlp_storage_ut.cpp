@@ -5170,7 +5170,7 @@ Y_UNIT_TEST(GetReadyMessageCountFifo) {
     storage.AddMessage(1, true, 1, now);
     storage.AddMessage(2, true, 1, now);
     UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(storage.GetLastOffset()), 1, "Only the head of the group is ready");
-    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(storage.GetLastOffset() + 99), 1 + 33, "There are three messages per group");
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(storage.GetLastOffset() + 100), 1, "Messages that are not fetched yet may belong to locked groups");
 
     // The delayed head blocks its group.
     storage.AddMessage(3, true, 2, now, TDuration::Seconds(5));

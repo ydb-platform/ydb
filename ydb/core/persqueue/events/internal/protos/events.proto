@@ -186,8 +186,9 @@ message TEvMLPConsumerStatus {
     optional uint64 MessageCount = 9;
     optional uint64 LockedMessageCount = 10;
     optional uint64 DelayedMessageCount = 11;
-    // Messages that can be returned to readers, including an estimate for the messages that are not fetched yet.
-    // Locked and delayed messages are not included.
+    // Messages that can be returned to readers. Locked and delayed messages are not included.
+    // With KeepMessageOrder it is the number of available groups, otherwise it includes an estimate
+    // for the messages that are not fetched yet.
     optional uint64 ReadyMessageCount = 12;
     // Read requests that found nothing and wait for new messages.
     optional uint64 WaitingReadRequestCount = 13;

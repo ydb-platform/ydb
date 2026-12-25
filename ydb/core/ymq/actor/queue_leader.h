@@ -4,7 +4,6 @@
 #include "local_rate_limiter_allocator.h"
 
 #include <ydb/library/services/services.pb.h>
-#include <ydb/public/lib/value/value.h>
 #include <ydb/core/ymq/base/counters.h>
 
 #include <ydb/library/actors/core/actorid.h>
@@ -17,8 +16,6 @@
 namespace NKikimr::NSQS {
 
 class TQueueLeader : public TActorBootstrapped<TQueueLeader> {
-    struct TShardInfo;
-
 public:
     TQueueLeader(
         TString userName,
@@ -50,22 +47,19 @@ private:
     void HandleLocalCounterChanged(TSqsEvents::TEvLocalCounterChanged::TPtr& ev);
     void HandleExecuteWhileIniting(TSqsEvents::TEvExecute::TPtr& ev);
     void HandleExecuteWhileWorking(TSqsEvents::TEvExecute::TPtr& ev);
-    void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev);
+    void HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev);
     void HandleClearQueueAttributesCache(TSqsEvents::TEvClearQueueAttributesCache::TPtr& ev);
 
     void BecomeWorking();
     void RequestConfiguration();
-    void OnQueueConfiguration(const TSqsEvents::TEvExecuted::TRecord& ev);
+    void OnQueueConfiguration(const NKikimrKqp::TEvQueryResponse& ev);
     void ScheduleGetConfigurationRetry();
-    void Prepare(TSqsEvents::TEvExecute::TPtr& ev);
-    void OnQueryPrepared(TSqsEvents::TEvExecute::TPtr& ev, const TSqsEvents::TEvExecuted::TRecord& record);
-    void ExecuteRequest(TSqsEvents::TEvExecute::TPtr& ev, const TString& compiled);
-    void OnQueryExecuted(TSqsEvents::TEvExecute::TPtr& ev, const TSqsEvents::TEvExecuted::TRecord& record);
-    void RemoveCachedRequest(size_t shard, size_t idx);
+    void ExecuteRequest(TSqsEvents::TEvExecute::TPtr& ev);
+    void OnQueryExecuted(TSqsEvents::TEvExecute::TPtr& ev, const NKikimrKqp::TEvQueryResponse& record);
     void AnswerGetConfiguration(TSqsEvents::TEvGetConfiguration::TPtr& req);
     void AnswerFailed(TSqsEvents::TEvGetConfiguration::TPtr& ev, bool queueRemoved = false);
     void AskQueueAttributes();
-    void OnQueueAttributes(const TSqsEvents::TEvExecuted::TRecord& ev);
+    void OnQueueAttributes(const NKikimrKqp::TEvQueryResponse& ev);
     void FailRequestsDuringStartProblems();
     void InitQuoterResources();
 
@@ -94,22 +88,6 @@ private:
     TIntrusivePtr<TQueueCounters> Counters_;
     TIntrusivePtr<TUserCounters> UserCounters_;
 
-    enum class EQueryState {
-        Empty,
-        Preparing,
-        Cached,
-    };
-
-    struct TQuery {
-        TString Compiled;
-        TVector<TSqsEvents::TEvExecute::TPtr> Deferred;
-        EQueryState State = EQueryState::Empty;
-    };
-
-    struct TShardInfo {
-        TQuery Queries[QUERY_VECTOR_SIZE];
-    };
-    std::vector<TShardInfo> Shards_;
     bool AskQueueAttributesInProcess_ = false;
     bool UseCPUOptimization_ = false;
 

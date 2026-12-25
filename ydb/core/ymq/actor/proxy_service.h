@@ -75,6 +75,7 @@ private:
 private:
     STATEFN(StateFunc);
     void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev);
+    void HandleYqlExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev);
     void HandleSqsRequest(TSqsEvents::TEvSqsRequest::TPtr& ev); // request from proxy
     void HandleProxySqsRequest(TSqsEvents::TEvProxySqsRequest::TPtr& ev); // request for proxying
     void HandleSqsResponse(TSqsEvents::TEvSqsResponse::TPtr& ev); // response for proxying

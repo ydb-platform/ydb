@@ -5,6 +5,7 @@
 #include "params.h"
 #include "queue_schema.h"
 #include "serviceid.h"
+#include "yql_result.h"
 
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/ymq/base/limits.h>
@@ -16,8 +17,6 @@
 #include <util/generic/utility.h>
 #include <util/generic/guid.h>
 
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 
@@ -166,154 +165,94 @@ void TCreateQueueSchemaActorV2::Bootstrap() {
 }
 
 static const char* const ReadQueueParamsQueryCloud = R"__(
-    (
-        (let customName (Parameter 'CUSTOMNAME (DataType 'Utf8String)))
-        (let folderId   (Parameter 'FOLDERID   (DataType 'Utf8String)))
-        (let defaultMaxQueuesCount (Parameter 'DEFAULT_MAX_QUEUES_COUNT (DataType 'Uint64)))
-        (let userName   (Parameter 'USER_NAME  (DataType 'Utf8String)))
+--!syntax_v1
+DECLARE $CUSTOMNAME AS Utf8;
+DECLARE $FOLDERID AS Utf8;
+DECLARE $DEFAULT_MAX_QUEUES_COUNT AS Uint64;
+DECLARE $USER_NAME AS Utf8;
 
-        (let queuesTable '%1$s/.Queues)
-        (let settingsTable '%1$s/.Settings)
+$maxQueuesCount = IF(
+    EXISTS(SELECT * FROM `%1$s/.Settings` WHERE Account = $USER_NAME AND Name = CAST("MaxQueuesCount" AS Utf8)),
+    COALESCE(CAST((SELECT Value FROM `%1$s/.Settings` WHERE Account = $USER_NAME AND Name = CAST("MaxQueuesCount" AS Utf8)) AS Uint64), 0UL),
+    $DEFAULT_MAX_QUEUES_COUNT
+);
+$queuesCount = SELECT COUNT(*) FROM `%1$s/.Queues` WHERE Account = $USER_NAME;
+$existing = (
+    SELECT QueueName, Version, TablesFormat
+    FROM `%1$s/.Queues`
+    WHERE Account = $USER_NAME
+      AND CustomQueueName = $CUSTOMNAME
+      AND FolderId = $FOLDERID
+);
 
-        (let maxQueuesCountSettingRow '(
-            '('Account userName)
-            '('Name (Utf8String '"MaxQueuesCount"))))
-        (let maxQueuesCountSettingSelect '(
-            'Value))
-        (let maxQueuesCountSettingRead (SelectRow settingsTable maxQueuesCountSettingRow maxQueuesCountSettingSelect))
-        (let maxQueuesCountSetting (Coalesce (If (Exists maxQueuesCountSettingRead) (Cast (Member maxQueuesCountSettingRead 'Value) 'Uint64) defaultMaxQueuesCount) (Uint64 '0)))
-
-        (let queuesRange '(
-            '('Account userName userName)
-            '('QueueName (Utf8String '"") (Void))))
-        (let queues
-            (Member (SelectRange queuesTable queuesRange '('QueueName 'CustomQueueName 'Version 'FolderId 'TablesFormat) '()) 'List))
-        (let overLimit
-            (LessOrEqual maxQueuesCountSetting (Length queues)))
-
-        (let existingQueuesWithSameNameAndFolderId
-            (Filter queues (lambda '(item) (block '(
-                (return (Coalesce
-                    (And
-                        (Equal (Member item 'CustomQueueName) customName)
-                        (Equal (Member item 'FolderId) folderId))
-                    (Bool 'false))))))
-            )
-        )
-
-        (let queueExists (NotEqual (Uint64 '0) (Length existingQueuesWithSameNameAndFolderId)))
-        (let currentVersion (Coalesce
-            (Member (ToOptional existingQueuesWithSameNameAndFolderId) 'Version)
-            (Uint64 '0)
-        ))
-        (let currentTablesFormat (Coalesce
-            (Member (ToOptional existingQueuesWithSameNameAndFolderId) 'TablesFormat)
-            (Uint32 '0)
-        ))
-        (let existingResourceId (Coalesce
-            (Member (ToOptional existingQueuesWithSameNameAndFolderId) 'QueueName)
-            (Utf8String '"")
-        ))
-
-        (return (AsList
-            (SetResult 'exists queueExists)
-            (SetResult 'resourceId existingResourceId)
-            (SetResult 'overLimit overLimit)
-            (SetResult 'version currentVersion)
-            (SetResult 'tablesFormat currentTablesFormat)))
-    )
+SELECT
+    EXISTS(SELECT * FROM $existing) AS exists,
+    COALESCE((SELECT QueueName FROM $existing), CAST("" AS Utf8)) AS resourceId,
+    $maxQueuesCount <= $queuesCount AS overLimit,
+    COALESCE((SELECT Version FROM $existing), 0UL) AS version,
+    COALESCE((SELECT TablesFormat FROM $existing), 0U) AS tablesFormat;
 )__";
 
 static const char* const ReadQueueParamsQueryYandex = R"__(
-    (
-        (let name       (Parameter 'NAME       (DataType 'Utf8String)))
-        (let defaultMaxQueuesCount (Parameter 'DEFAULT_MAX_QUEUES_COUNT (DataType 'Uint64)))
-        (let userName   (Parameter 'USER_NAME (DataType 'Utf8String)))
+--!syntax_v1
+DECLARE $NAME AS Utf8;
+DECLARE $DEFAULT_MAX_QUEUES_COUNT AS Uint64;
+DECLARE $USER_NAME AS Utf8;
 
-        (let queuesTable '%1$s/.Queues)
-        (let settingsTable '%1$s/.Settings)
+$maxQueuesCount = IF(
+    EXISTS(SELECT * FROM `%1$s/.Settings` WHERE Account = $USER_NAME AND Name = CAST("MaxQueuesCount" AS Utf8)),
+    COALESCE(CAST((SELECT Value FROM `%1$s/.Settings` WHERE Account = $USER_NAME AND Name = CAST("MaxQueuesCount" AS Utf8)) AS Uint64), 0UL),
+    $DEFAULT_MAX_QUEUES_COUNT
+);
+$queuesCount = SELECT COUNT(*) FROM `%1$s/.Queues` WHERE Account = $USER_NAME;
+$queue = (
+    SELECT QueueState, Version, TablesFormat
+    FROM `%1$s/.Queues`
+    WHERE Account = $USER_NAME
+      AND QueueName = $NAME
+);
 
-        (let maxQueuesCountSettingRow '(
-            '('Account userName)
-            '('Name (Utf8String '"MaxQueuesCount"))))
-        (let maxQueuesCountSettingSelect '(
-            'Value))
-        (let maxQueuesCountSettingRead (SelectRow settingsTable maxQueuesCountSettingRow maxQueuesCountSettingSelect))
-        (let maxQueuesCountSetting (Coalesce (If (Exists maxQueuesCountSettingRead) (Cast (Member maxQueuesCountSettingRead 'Value) 'Uint64) defaultMaxQueuesCount) (Uint64 '0)))
-
-        (let queuesRange '(
-            '('Account userName userName)
-            '('QueueName (Utf8String '"") (Void))))
-        (let queues
-            (Member (SelectRange queuesTable queuesRange '('QueueState) '()) 'List))
-        (let overLimit
-            (LessOrEqual maxQueuesCountSetting (Length queues)))
-
-        (let queuesRow '(
-            '('Account userName)
-            '('QueueName name)))
-        (let queuesSelect '(
-            'QueueState
-            'Version
-            'TablesFormat))
-        (let queuesRead (SelectRow queuesTable queuesRow queuesSelect))
-
-        (let queueExists
-            (Coalesce
-                (Or
-                    (Equal (Uint64 '1) (Member queuesRead 'QueueState))
-                    (Equal (Uint64 '3) (Member queuesRead 'QueueState))
-                )
-                (Bool 'false)))
-
-        (let currentVersion
-            (Coalesce
-                (Member queuesRead 'Version)
-                (Uint64 '0)
-            )
-        )
-        (let currentTablesFormat
-            (Coalesce
-                (Member queuesRead 'TablesFormat)
-                (Uint32 '0)
-            )
-        )
-
-        (return (AsList
-            (SetResult 'exists queueExists)
-            (SetResult 'overLimit overLimit)
-            (SetResult 'version currentVersion)
-            (SetResult 'tablesFormat currentTablesFormat)))
-    )
+SELECT
+    COALESCE((SELECT QueueState FROM $queue) IN (1, 3), false) AS exists,
+    $maxQueuesCount <= $queuesCount AS overLimit,
+    COALESCE((SELECT Version FROM $queue), 0UL) AS version,
+    COALESCE((SELECT TablesFormat FROM $queue), 0U) AS tablesFormat;
 )__";
 
 void TCreateQueueSchemaActorV2::RequestQueueParams() {
+    TExecutorBuilder builder(SelfId(), RequestId_);
+    builder
+        .User(QueuePath_.UserName)
+        .Queue(QueuePath_.QueueName)
+        .RetryOnTimeout()
+        .Counters(UserCounters_)
+        .CreateExecutorActor(true);
     if (IsCloudMode_) {
-        auto ev = MakeExecuteEvent(Sprintf(ReadQueueParamsQueryCloud, Cfg().GetRoot().c_str()));
-        auto* trans = ev->Record.MutableTransaction()->MutableMiniKQLTransaction();
-        TParameters(trans->MutableParams()->MutableProto())
-            .Utf8("CUSTOMNAME", CustomQueueName_)
-            .Utf8("FOLDERID", FolderId_)
-            .Uint64("DEFAULT_MAX_QUEUES_COUNT", Cfg().GetAccountSettingsDefaults().GetMaxQueuesCount())
-            .Utf8("USER_NAME", QueuePath_.UserName);
-
-        Register(new TMiniKqlExecutionActor(SelfId(), RequestId_, std::move(ev), false, QueuePath_, GetTransactionCounters(UserCounters_)));
+        builder
+            .Text(Sprintf(ReadQueueParamsQueryCloud, Cfg().GetRoot().c_str()))
+            .Params()
+                .Utf8("CUSTOMNAME", CustomQueueName_)
+                .Utf8("FOLDERID", FolderId_)
+                .Uint64("DEFAULT_MAX_QUEUES_COUNT", Cfg().GetAccountSettingsDefaults().GetMaxQueuesCount())
+                .Utf8("USER_NAME", QueuePath_.UserName)
+            .ParentBuilder()
+            .StartExecutorActor();
     } else {
-        auto ev = MakeExecuteEvent(Sprintf(ReadQueueParamsQueryYandex, Cfg().GetRoot().c_str()));
-        auto* trans = ev->Record.MutableTransaction()->MutableMiniKQLTransaction();
-        TParameters(trans->MutableParams()->MutableProto())
-            .Utf8("NAME", QueuePath_.QueueName)
-            .Uint64("DEFAULT_MAX_QUEUES_COUNT", Cfg().GetAccountSettingsDefaults().GetMaxQueuesCount())
-            .Utf8("USER_NAME", QueuePath_.UserName);
-
-        Register(new TMiniKqlExecutionActor(SelfId(), RequestId_, std::move(ev), false, QueuePath_, GetTransactionCounters(UserCounters_)));
+        builder
+            .Text(Sprintf(ReadQueueParamsQueryYandex, Cfg().GetRoot().c_str()))
+            .Params()
+                .Utf8("NAME", QueuePath_.QueueName)
+                .Uint64("DEFAULT_MAX_QUEUES_COUNT", Cfg().GetAccountSettingsDefaults().GetMaxQueuesCount())
+                .Utf8("USER_NAME", QueuePath_.UserName)
+            .ParentBuilder()
+            .StartExecutorActor();
     }
 }
 
 STATEFN(TCreateQueueSchemaActorV2::Preamble) {
     switch (ev->GetTypeRewrite()) {
         hFunc(TSqsEvents::TEvQueueId,  HandleQueueId);
-        hFunc(TSqsEvents::TEvExecuted, OnReadQueueParams);
+        hFunc(TSqsEvents::TEvYqlExecuted, OnReadQueueParams);
         hFunc(TEvQuota::TEvClearance, OnCreateQueueQuota);
         hFunc(TSqsEvents::TEvAtomicCounterIncrementResult, OnAtomicCounterIncrement);
         cFunc(TEvPoisonPill::EventType, PassAway);
@@ -338,24 +277,24 @@ void TCreateQueueSchemaActorV2::HandleQueueId(TSqsEvents::TEvQueueId::TPtr& ev) 
     PassAway();
 }
 
-void TCreateQueueSchemaActorV2::OnReadQueueParams(TSqsEvents::TEvExecuted::TPtr& ev) {
+void TCreateQueueSchemaActorV2::OnReadQueueParams(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
     const auto& record = ev->Get()->Record;
-    const auto status = record.GetStatus();
 
     THolder<TSqsEvents::TEvQueueCreated> resp;
 
-    if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-        const TValue val(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
-        if (bool(val["exists"])) {
+    if (ev->Get()->IsOk() && YqlHasRows(record)) {
+        auto parser = YqlResultSet(record);
+        Y_ABORT_UNLESS(parser.TryNextRow());
+        if (YqlBool(parser.ColumnParser("exists"))) {
             if (IsCloudMode_) {
-                ExistingQueueResourceId_ = TString(val["resourceId"]);
+                ExistingQueueResourceId_ = YqlUtf8(parser.ColumnParser("resourceId"));
             }
-            const ui64 currentVersion = ui64(val["version"]);
-            const ui32 currentTablesFormat = ui32(val["tablesFormat"]);
+            const ui64 currentVersion = YqlUint64(parser.ColumnParser("version"));
+            const ui32 currentTablesFormat = YqlUint32(parser.ColumnParser("tablesFormat"));
             MatchQueueAttributes(currentVersion, currentTablesFormat);
             return;
         } else {
-            if (bool(val["overLimit"])) {
+            if (YqlBool(parser.ColumnParser("overLimit"))) {
                 resp = MakeErrorResponse(NErrors::OVER_LIMIT);
                 resp->Error = "Too many queues.";
             } else {
@@ -438,37 +377,41 @@ void TCreateQueueSchemaActorV2::OnAtomicCounterIncrement(TSqsEvents::TEvAtomicCo
 }
 
 static const char* const GetTablesFormatQuery = R"__(
-    (
-        (let defaultTablesFormat (Parameter 'DEFAULT_TABLES_FORMAT (DataType 'Uint32)))
-        (let userName   (Parameter 'USER_NAME  (DataType 'Utf8String)))
-        (let settingsTable '%1$s/.Settings)
-        (let tablesFormatSettingRow '(
-            '('Account userName)
-            '('Name (Utf8String '"CreateQueuesWithTabletFormat"))))
-        (let tablesFormatSettingSelect '('Value))
-        (let tablesFormatSettingRead (SelectRow settingsTable tablesFormatSettingRow tablesFormatSettingSelect))
-        (let tablesFormatSetting
-            (If (Exists tablesFormatSettingRead)
-                (Cast (Member tablesFormatSettingRead 'Value) 'Uint32)
-                defaultTablesFormat
-            )
-        )
+--!syntax_v1
+DECLARE $DEFAULT_TABLES_FORMAT AS Uint32;
+DECLARE $USER_NAME AS Utf8;
 
-        (return (AsList
-            (SetResult 'tablesFormat tablesFormatSetting)
-                )
-        )
-    )
+$hasSetting = EXISTS(
+    SELECT * FROM `%1$s/.Settings`
+    WHERE Account = $USER_NAME
+      AND Name = CAST("CreateQueuesWithTabletFormat" AS Utf8)
+);
+$settingValue = (
+    SELECT Value FROM `%1$s/.Settings`
+    WHERE Account = $USER_NAME
+      AND Name = CAST("CreateQueuesWithTabletFormat" AS Utf8)
+);
+
+SELECT IF(
+    $hasSetting,
+    CAST($settingValue AS Uint32?),
+    CAST($DEFAULT_TABLES_FORMAT AS Uint32?)
+) AS tablesFormat;
 )__";
 
 void TCreateQueueSchemaActorV2::RequestTablesFormatSettings(const TString& accountName) {
-    auto ev = MakeExecuteEvent(Sprintf(GetTablesFormatQuery, Cfg().GetRoot().c_str()));
-    auto* trans = ev->Record.MutableTransaction()->MutableMiniKQLTransaction();
-    TParameters(trans->MutableParams()->MutableProto())
-        .Utf8("USER_NAME", accountName)
-        .Uint32("DEFAULT_TABLES_FORMAT", 1);
-
-    Register(new TMiniKqlExecutionActor(SelfId(), RequestId_, std::move(ev), false, QueuePath_, GetTransactionCounters(UserCounters_)));
+    TExecutorBuilder(SelfId(), RequestId_)
+        .User(QueuePath_.UserName)
+        .Queue(QueuePath_.QueueName)
+        .RetryOnTimeout()
+        .Counters(UserCounters_)
+        .CreateExecutorActor(true)
+        .Text(Sprintf(GetTablesFormatQuery, Cfg().GetRoot().c_str()))
+        .Params()
+            .Utf8("USER_NAME", accountName)
+            .Uint32("DEFAULT_TABLES_FORMAT", 1)
+        .ParentBuilder()
+        .StartExecutorActor();
 }
 
 void TCreateQueueSchemaActorV2::RegisterMakeDirActor(const TString& workingDir, const TString& dirName) {
@@ -479,7 +422,7 @@ void TCreateQueueSchemaActorV2::RegisterMakeDirActor(const TString& workingDir, 
     trans->SetOperationType(NKikimrSchemeOp::ESchemeOpMkDir);
     trans->MutableMkDir()->SetName(dirName);
 
-    Register(new TMiniKqlExecutionActor(SelfId(), RequestId_, std::move(ev), false, QueuePath_, GetTransactionCounters(UserCounters_)));
+    Register(new TSchemeExecutionActor(SelfId(), RequestId_, std::move(ev), false, QueuePath_, GetTransactionCounters(UserCounters_)));
 }
 
 void TCreateQueueSchemaActorV2::RegisterMakeTopicActor(const TString& workingDir, const TString& dirName) {
@@ -551,7 +494,7 @@ void TCreateQueueSchemaActorV2::CreateComponents() {
                 auto* cmd = ev->Record.MutableTransaction()->MutableModifyScheme()->MutableCreateTable();
                 cmd->MutablePartitionConfig()->MutablePipelineConfig()->SetEnableOutOfOrder(Request_.GetEnableOutOfOrderTransactionsExecution());
 
-                const TActorId actorId = Register(new TMiniKqlExecutionActor(
+                const TActorId actorId = Register(new TSchemeExecutionActor(
                     SelfId(), RequestId_, std::move(ev), false, QueuePath_, GetTransactionCounters(UserCounters_)));
 
                 if (table.HasLeaderTablet && !CreateTableWithLeaderTabletActorId_) {
@@ -583,6 +526,7 @@ void TCreateQueueSchemaActorV2::CreateComponents() {
 STATEFN(TCreateQueueSchemaActorV2::CreateComponentsState) {
     switch (ev->GetTypeRewrite()) {
         hFunc(TSqsEvents::TEvExecuted, OnExecuted);
+        hFunc(TSqsEvents::TEvYqlExecuted, OnYqlExecuted);
         hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, OnDescribeSchemeResult);
         hFunc(NKesus::TEvKesus::TEvAddQuoterResourceResult, HandleAddQuoterResource);
         hFunc(NPQ::NSchema::TEvSchemaResponse, Handle);
@@ -691,28 +635,6 @@ void TCreateQueueSchemaActorV2::OnExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
     // SS finishes transaction immediately if the specified path already exists
     // DO NOT add any special logic based on the result type (except for an error)
     if (IsGoodStatusCode(status)) {
-        if (CurrentCreationStep_ == ECreateComponentsStep::GetTablesFormatSetting) {
-            const TValue value(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
-            const TValue formatValue = value["tablesFormat"];
-            if (formatValue.HaveValue()) {
-                TablesFormat_ = static_cast<ui32>(formatValue);
-            }
-            if (!formatValue.HaveValue() || TablesFormat_ > 1) {
-                RLOG_SQS_WARN("Incorrect TablesFormat settings for account "
-                    << QueuePath_.UserName << ", responce:" << record);
-
-                auto resp = MakeErrorResponse(NErrors::INTERNAL_FAILURE);
-                resp->State = EQueueState::Creating;
-                resp->Error = "Incorrect TablesFormat settings for account";
-
-                Send(Sender_, std::move(resp));
-                PassAway();
-                return;
-            }
-            RLOG_SQS_DEBUG("Got table format '" << TablesFormat_ << "' for "
-                << QueuePath_.UserName << record);
-        }
-
         Step();
     } else {
         RLOG_SQS_WARN("Component creation request execution error: " << record);
@@ -723,13 +645,51 @@ void TCreateQueueSchemaActorV2::OnExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
         if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::WrongRequest) {
             resp->Error = TStringBuilder() << "Missing account: " << QueuePath_.UserName << ".";
         } else {
-            resp->Error = record.GetMiniKQLErrors();
+            resp->Error = TStringBuilder() << "status=" << status;
         }
 
         Send(Sender_, std::move(resp));
 
         PassAway();
     }
+}
+
+void TCreateQueueSchemaActorV2::OnYqlExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
+    const auto& record = ev->Get()->Record;
+    if (!ev->Get()->IsOk() || !YqlHasRows(record)) {
+        RLOG_SQS_WARN("Incorrect TablesFormat settings for account "
+            << QueuePath_.UserName << ", responce:" << record);
+
+        auto resp = MakeErrorResponse(NErrors::INTERNAL_FAILURE);
+        resp->State = EQueueState::Creating;
+        resp->Error = "Incorrect TablesFormat settings for account";
+
+        Send(Sender_, std::move(resp));
+        PassAway();
+        return;
+    }
+
+    auto parser = YqlResultSet(record);
+    Y_ABORT_UNLESS(parser.TryNextRow());
+    auto formatValue = parser.ColumnParser("tablesFormat").GetOptionalUint32();
+    if (formatValue) {
+        TablesFormat_ = *formatValue;
+    }
+    if (!formatValue || TablesFormat_ > 1) {
+        RLOG_SQS_WARN("Incorrect TablesFormat settings for account "
+            << QueuePath_.UserName << ", responce:" << record);
+
+        auto resp = MakeErrorResponse(NErrors::INTERNAL_FAILURE);
+        resp->State = EQueueState::Creating;
+        resp->Error = "Incorrect TablesFormat settings for account";
+
+        Send(Sender_, std::move(resp));
+        PassAway();
+        return;
+    }
+    RLOG_SQS_DEBUG("Got table format '" << TablesFormat_ << "' for "
+        << QueuePath_.UserName << record);
+    Step();
 }
 
 void TCreateQueueSchemaActorV2::OnDescribeSchemeResult(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
@@ -783,307 +743,6 @@ void TCreateQueueSchemaActorV2::HandleAddQuoterResource(NKesus::TEvKesus::TEvAdd
 TString TCreateQueueSchemaActorV2::GenerateCommitQueueParamsQuery() {
     bool isCloudEventsEnabled = Cfg().HasCloudEventsConfig() && Cfg().GetCloudEventsConfig().GetEnableCloudEvents();
 
-    TString result =
-    R"__(
-        (
-            (let name                   (Parameter 'NAME              (DataType 'Utf8String)))
-            (let customName             (Parameter 'CUSTOMNAME        (DataType 'Utf8String)))
-            (let folderId               (Parameter 'FOLDERID          (DataType 'Utf8String)))
-            (let id                     (Parameter 'ID                (DataType 'String)))
-            (let fifo                   (Parameter 'FIFO              (DataType 'Bool)))
-            (let contentBasedDeduplication (Parameter 'CONTENT_BASED_DEDUPLICATION (DataType 'Bool)))
-            (let now                    (Parameter 'NOW               (DataType 'Uint64)))
-            (let createdTimestamp       (Parameter 'CREATED_TIMESTAMP (DataType 'Uint64)))
-            (let shards                 (Parameter 'SHARDS            (DataType 'Uint64)))
-            (let partitions             (Parameter 'PARTITIONS        (DataType 'Uint64)))
-            (let masterTabletId         (Parameter 'MASTER_TABLET_ID  (DataType 'Uint64)))
-            (let tablesFormat           (Parameter 'TABLES_FORMAT     (DataType 'Uint32)))
-            (let queueIdNumber          (Parameter 'QUEUE_ID_NUMBER   (DataType 'Uint64)))
-            (let queueIdNumberHash      (Parameter 'QUEUE_ID_NUMBER_HASH (DataType 'Uint64)))
-            (let maxSize                (Parameter 'MAX_SIZE          (DataType 'Uint64)))
-            (let delay                  (Parameter 'DELAY             (DataType 'Uint64)))
-            (let visibility             (Parameter 'VISIBILITY        (DataType 'Uint64)))
-            (let retention              (Parameter 'RETENTION         (DataType 'Uint64)))
-            (let receiveMessageWaitTime (Parameter 'RECEIVE_MESSAGE_WAIT_TIME (DataType 'Uint64)))
-            (let dlqArn                 (Parameter 'DLQ_TARGET_ARN    (DataType 'Utf8String)))
-            (let dlqName                (Parameter 'DLQ_TARGET_NAME   (DataType 'Utf8String)))
-            (let maxReceiveCount        (Parameter 'MAX_RECEIVE_COUNT (DataType 'Uint64)))
-            (let defaultMaxQueuesCount  (Parameter 'DEFAULT_MAX_QUEUES_COUNT (DataType 'Uint64)))
-            (let userName               (Parameter 'USER_NAME         (DataType 'Utf8String)))
-            (let tags                   (Parameter 'TAGS              (DataType 'Utf8String)))
-            (let topicCreated           (Parameter 'TOPIC_CREATED     (DataType 'Bool)))
-    )__";
-
-    if (isCloudEventsEnabled) {
-        result +=
-        R"__(
-                (let cloudEventsId                      (Parameter 'CLOUD_EVENT_ID (DataType 'Uint64)))
-                (let cloudEventsQueueName               (Parameter 'CUSTOMNAME (DataType 'Utf8String)))
-                (let cloudEventsCreatedAt               (Parameter 'NOW (DataType 'Uint64)))
-                (let cloudEventsType                    (Parameter 'CLOUD_EVENT_TYPE (DataType 'Utf8String)))
-                (let cloudEventsCloudId                 (Parameter 'CLOUD_EVENT_CLOUD_ID (DataType 'Utf8String)))
-                (let cloudEventsFolderId                (Parameter 'CLOUD_EVENT_FOLDER_ID (DataType 'Utf8String)))
-                (let cloudEventsResourceId              (Parameter 'NAME (DataType 'Utf8String)))
-                (let cloudEventsUserSID                 (Parameter 'CLOUD_EVENT_USER_SID (DataType 'Utf8String)))
-                (let cloudEventsMaskedToken             (Parameter 'CLOUD_EVENT_USER_MASKED_TOKEN (DataType 'Utf8String)))
-                (let cloudEventsAuthType                (Parameter 'CLOUD_EVENT_AUTHTYPE (DataType 'Utf8String)))
-                (let cloudEventsPeerName                (Parameter 'CLOUD_EVENT_PEERNAME (DataType 'Utf8String)))
-                (let cloudEventsRequestId               (Parameter 'CLOUD_EVENT_REQUEST_ID (DataType 'Utf8String)))
-                (let cloudEventsQueueTags               (Parameter 'TAGS (DataType 'Utf8String)))
-        )__";
-
-        result += TStringBuilder() << "(let cloudEventsTable '%2$s/" << NCloudEvents::TProcessor::EventTableName << ")";
-
-        result += R"__(
-                (let cloudEventsRow '(
-                    '('CreatedAt cloudEventsCreatedAt)
-                    '('Id cloudEventsId)))
-
-                (let cloudEventsUpdate '(
-                    '('QueueName cloudEventsQueueName)
-                    '('Type cloudEventsType)
-                    '('CloudId cloudEventsCloudId)
-                    '('FolderId cloudEventsFolderId)
-                    '('ResourceId cloudEventsResourceId)
-                    '('UserSID cloudEventsUserSID)
-                    '('MaskedToken cloudEventsMaskedToken)
-                    '('AuthType cloudEventsAuthType)
-                    '('PeerName cloudEventsPeerName)
-                    '('RequestId cloudEventsRequestId)
-                    '('Labels cloudEventsQueueTags)))
-        )__";
-    }
-
-    result +=
-    R"__(
-            (let attrsTable '%1$s/Attributes)
-            (let stateTable '%1$s/State)
-            (let settingsTable '%2$s/.Settings)
-            (let queuesTable '%2$s/.Queues)
-            (let eventsTable '%2$s/.Events)
-
-            (let maxQueuesCountSettingRow '(
-                '('Account userName)
-                '('Name (Utf8String '"MaxQueuesCount"))))
-            (let maxQueuesCountSettingSelect '(
-                'Value))
-            (let maxQueuesCountSettingRead (SelectRow settingsTable maxQueuesCountSettingRow maxQueuesCountSettingSelect))
-            (let maxQueuesCountSetting (Coalesce (If (Exists maxQueuesCountSettingRead) (Cast (Member maxQueuesCountSettingRead 'Value) 'Uint64) defaultMaxQueuesCount) (Uint64 '0)))
-
-            (let queuesRange '(
-                '('Account userName userName)
-                '('QueueName (Utf8String '"") (Void))))
-            (let queues
-                (Member (SelectRange queuesTable queuesRange '('QueueName 'CustomQueueName 'Version 'FolderId 'QueueState 'TablesFormat) '()) 'List))
-            (let overLimit
-                (LessOrEqual maxQueuesCountSetting (Length queues)))
-
-            (let queuesRow '(
-                '('Account userName)
-                '('QueueName name)))
-
-            (let eventsRow '(
-                '('Account userName)
-                '('QueueName name)
-                '('EventType (Uint64 '1))))
-
-            (let queuesSelect '(
-                'QueueState
-                'QueueId
-                'FifoQueue
-                'Shards
-                'Partitions
-                'Version
-                'TablesFormat))
-            (let queuesRead (SelectRow queuesTable queuesRow queuesSelect))
-
-            (let existingQueuesWithSameNameAndFolderId
-                (If (Equal (Utf8String '"") customName)
-                    (List (TypeOf queues))
-                    (Filter queues (lambda '(item) (block '(
-                        (return (Coalesce
-                            (And
-                                (Equal (Member item 'CustomQueueName) customName)
-                                (Equal (Member item 'FolderId) folderId))
-                            (Bool 'false))))))
-                    )
-                )
-            )
-
-            (let existingResourceId (Coalesce
-                (Member (ToOptional existingQueuesWithSameNameAndFolderId) 'QueueName)
-                (Utf8String '"")
-            ))
-
-            (let queueExists
-                (Coalesce
-                    (Or
-                        (Or
-                            (Equal (Uint64 '1) (Member queuesRead 'QueueState))
-                            (Equal (Uint64 '3) (Member queuesRead 'QueueState))
-                        )
-                        (NotEqual (Utf8String '"") existingResourceId)
-                    )
-                    (Bool 'false)))
-
-            (let currentVersion
-                (Coalesce
-                    (Member (ToOptional existingQueuesWithSameNameAndFolderId) 'Version)
-                    (Member queuesRead 'Version)
-                    (Uint64 '0)
-                )
-            )
-
-            (let currentTablesFormat
-                (Coalesce
-                    (Member (ToOptional existingQueuesWithSameNameAndFolderId) 'TablesFormat)
-                    (Member queuesRead 'TablesFormat)
-                    tablesFormat
-                )
-            )
-
-            (let queuesUpdate '(
-                '('QueueId id)
-                '('CustomQueueName customName)
-                '('FolderId folderId)
-                '('QueueState (Uint64 '3))
-                '('FifoQueue fifo)
-                '('DeadLetterQueue (Bool 'false))
-                '('CreatedTimestamp createdTimestamp)
-                '('Shards shards)
-                '('Partitions partitions)
-                '('Version queueIdNumber)
-                '('DlqName dlqName)
-                '('MasterTabletId masterTabletId)
-                '('TablesFormat tablesFormat)
-                '('Tags tags)
-                '('TopicCreated topicCreated)))
-
-            (let eventsUpdate '(
-                '('CustomQueueName customName)
-                '('EventTimestamp now)
-                '('FolderId folderId)
-                '('Labels tags)))
-
-            (let attrRow '(%3$s))
-
-            (let attrUpdate '(
-                '('ContentBasedDeduplication contentBasedDeduplication)
-                '('DelaySeconds delay)
-                '('FifoQueue fifo)
-                '('MaximumMessageSize maxSize)
-                '('MessageRetentionPeriod retention)
-                '('ReceiveMessageWaitTime receiveMessageWaitTime)
-                '('MaxReceiveCount maxReceiveCount)
-                '('DlqArn dlqArn)
-                '('DlqName dlqName)
-                '('VisibilityTimeout visibility)
-                '('TopicCreated topicCreated)))
-
-            (let willCommit
-                (And
-                    (Not queueExists)
-                    (Not overLimit)))
-
-            (let stateUpdate '(
-                            '('CleanupTimestamp now)
-                            '('CreatedTimestamp createdTimestamp)
-                            '('LastModifiedTimestamp now)
-                            '('InflyCount (Int64 '0))
-                            '('MessageCount (Int64 '0))
-                            '('RetentionBoundary (Uint64 '0))
-                            '('ReadOffset (Uint64 '0))
-                            '('WriteOffset (Uint64 '0))
-                            '('CleanupVersion (Uint64 '0))))
-
-            (let queueIdNumberAndShardHashes (AsList %4$s))
-
-            (return (Extend
-                (AsList
-                    (SetResult 'exists queueExists)
-                    (SetResult 'overLimit overLimit)
-                    (SetResult 'version currentVersion)
-                    (SetResult 'tablesFormat currentTablesFormat)
-                    (SetResult 'resourceId existingResourceId)
-                    (SetResult 'commited willCommit))
-
-                (ListIf queueExists (SetResult 'meta queuesRead))
-    )__";
-
-    if (isCloudEventsEnabled) {
-        result +=
-        R"__(
-                (ListIf willCommit (UpdateRow cloudEventsTable cloudEventsRow cloudEventsUpdate))
-        )__";
-    }
-
-    result +=
-    R"__(
-                (ListIf willCommit (UpdateRow queuesTable queuesRow queuesUpdate))
-                (ListIf willCommit (UpdateRow eventsTable eventsRow eventsUpdate))
-                (ListIf willCommit (UpdateRow attrsTable attrRow attrUpdate))
-
-                (If (Not willCommit) (AsList (Void))
-                    (Map (ListFromRange (Uint64 '0) shards) (lambda '(shardOriginal) (block '(
-                        (let shard (Cast shardOriginal 'Uint32))
-                        (let row '(%5$s))
-                        (let update '(
-                            '('CleanupTimestamp now)
-                            '('CreatedTimestamp createdTimestamp)
-                            '('LastModifiedTimestamp now)
-                            '('InflyCount (Int64 '0))
-                            '('MessageCount (Int64 '0))
-                            '('RetentionBoundary (Uint64 '0))
-                            '('ReadOffset (Uint64 '0))
-                            '('WriteOffset (Uint64 '0))
-                            '('CleanupVersion (Uint64 '0))))
-                        (return (UpdateRow stateTable row update)))))))
-            ))
-        )
-    )__";
-    return result;
-}
-
-TString GetStateTableKeys(ui32 tablesFormat, bool isFifo) {
-    if (tablesFormat == 1) {
-        if (isFifo) {
-            return R"__(
-                '('QueueIdNumberHash queueIdNumberHash)
-                '('QueueIdNumber queueIdNumber)
-            )__";
-        }
-        return R"__(
-            '('QueueIdNumberHash queueIdNumberHash)
-            '('QueueIdNumber queueIdNumber)
-            '('Shard shard)
-        )__";
-
-    }
-    return "'('State shardOriginal)";
-}
-
-TString GetAttrTableKeys(ui32 tablesFormat) {
-    if (tablesFormat == 1) {
-        return R"__(
-            '('QueueIdNumberHash queueIdNumberHash)
-            '('QueueIdNumber queueIdNumber)
-        )__";
-    }
-    return "'('State (Uint64 '0))";
-}
-
-TString GetQueueIdAndShardHashesList(ui64 version, ui32 shards) {
-    TStringBuilder hashes;
-    for (ui32 i = 0; i < shards; ++i) {
-        hashes << "(Uint64 '" << GetKeysHash(version, i) << ") ";
-    }
-    return hashes;
-}
-
-void TCreateQueueSchemaActorV2::CommitNewVersion() {
-    bool isCloudEventsEnabled = Cfg().HasCloudEventsConfig() && Cfg().GetCloudEventsConfig().GetEnableCloudEvents();
-    Become(&TCreateQueueSchemaActorV2::FinalizeAndCommit);
-
     TString queuePath;
     if (TablesFormat_ == 0) {
         queuePath = Join("/", QueuePath_.GetUserPath(), QueuePath_.QueueName, VersionName_);
@@ -1091,21 +750,223 @@ void TCreateQueueSchemaActorV2::CommitNewVersion() {
         queuePath = Join("/", Cfg().GetRoot(), IsFifo_ ? FIFO_TABLES_DIR : STD_TABLES_DIR);
     }
 
-    TString query = Sprintf(
-        GenerateCommitQueueParamsQuery().c_str(),
-        queuePath.c_str(),
-        Cfg().GetRoot().c_str(),
-        GetAttrTableKeys(TablesFormat_).c_str(),
-        GetQueueIdAndShardHashesList(Version_, RequiredShardsCount_).c_str(),
-        GetStateTableKeys(TablesFormat_, IsFifo_).c_str()
-    );
+    TStringBuilder result;
+    result << R"__(
+--!syntax_v1
+DECLARE $NAME AS Utf8;
+DECLARE $CUSTOMNAME AS Utf8;
+DECLARE $FOLDERID AS Utf8;
+DECLARE $ID AS String;
+DECLARE $FIFO AS Bool;
+DECLARE $CONTENT_BASED_DEDUPLICATION AS Bool;
+DECLARE $NOW AS Uint64;
+DECLARE $CREATED_TIMESTAMP AS Uint64;
+DECLARE $SHARDS AS Uint64;
+DECLARE $PARTITIONS AS Uint64;
+DECLARE $MASTER_TABLET_ID AS Uint64;
+DECLARE $TABLES_FORMAT AS Uint32;
+DECLARE $QUEUE_ID_NUMBER AS Uint64;
+DECLARE $QUEUE_ID_NUMBER_HASH AS Uint64;
+DECLARE $MAX_SIZE AS Uint64;
+DECLARE $DELAY AS Uint64;
+DECLARE $VISIBILITY AS Uint64;
+DECLARE $RETENTION AS Uint64;
+DECLARE $RECEIVE_MESSAGE_WAIT_TIME AS Uint64;
+DECLARE $DLQ_TARGET_ARN AS Utf8;
+DECLARE $DLQ_TARGET_NAME AS Utf8;
+DECLARE $MAX_RECEIVE_COUNT AS Uint64;
+DECLARE $DEFAULT_MAX_QUEUES_COUNT AS Uint64;
+DECLARE $USER_NAME AS Utf8;
+DECLARE $TAGS AS Utf8;
+DECLARE $TOPIC_CREATED AS Bool;
+)__";
 
-    auto ev = MakeExecuteEvent(query);
-    auto* trans = ev->Record.MutableTransaction()->MutableMiniKQLTransaction();
+    if (isCloudEventsEnabled) {
+        result << R"__(
+DECLARE $CLOUD_EVENT_ID AS Uint64;
+DECLARE $CLOUD_EVENT_TYPE AS Utf8;
+DECLARE $CLOUD_EVENT_CLOUD_ID AS Utf8;
+DECLARE $CLOUD_EVENT_FOLDER_ID AS Utf8;
+DECLARE $CLOUD_EVENT_USER_SID AS Utf8;
+DECLARE $CLOUD_EVENT_USER_MASKED_TOKEN AS Utf8;
+DECLARE $CLOUD_EVENT_AUTHTYPE AS Utf8;
+DECLARE $CLOUD_EVENT_PEERNAME AS Utf8;
+DECLARE $CLOUD_EVENT_REQUEST_ID AS Utf8;
+)__";
+    }
+
+    result << TStringBuilder() << "$maxQueuesCount = IF(EXISTS(SELECT * FROM `" << Cfg().GetRoot() << "/.Settings` WHERE Account = $USER_NAME AND Name = CAST(\"MaxQueuesCount\" AS Utf8)), COALESCE(CAST((SELECT Value FROM `" << Cfg().GetRoot() << "/.Settings` WHERE Account = $USER_NAME AND Name = CAST(\"MaxQueuesCount\" AS Utf8)) AS Uint64), 0UL), $DEFAULT_MAX_QUEUES_COUNT);\n";
+    result << TStringBuilder() << "$queuesCount = SELECT COUNT(*) FROM `" << Cfg().GetRoot() << "/.Queues` WHERE Account = $USER_NAME;\n";
+    result << TStringBuilder() << "$queue = (SELECT QueueState, QueueId, FifoQueue, Shards, Partitions, Version, TablesFormat FROM `" << Cfg().GetRoot() << "/.Queues` WHERE Account = $USER_NAME AND QueueName = $NAME);\n";
+    result << TStringBuilder() << "$existingSame = (SELECT QueueName, Version, TablesFormat FROM `" << Cfg().GetRoot() << "/.Queues` WHERE Account = $USER_NAME AND $CUSTOMNAME != CAST(\"\" AS Utf8) AND CustomQueueName = $CUSTOMNAME AND FolderId = $FOLDERID);\n";
+    result << R"__(
+$existingResourceId = COALESCE((SELECT QueueName FROM $existingSame LIMIT 1), CAST("" AS Utf8));
+$queueExists = COALESCE((SELECT QueueState FROM $queue) IN (1, 3), false) OR $existingResourceId != CAST("" AS Utf8);
+$currentVersion = COALESCE((SELECT Version FROM $existingSame LIMIT 1), (SELECT Version FROM $queue), 0UL);
+$currentTablesFormat = COALESCE((SELECT TablesFormat FROM $existingSame LIMIT 1), (SELECT TablesFormat FROM $queue), $TABLES_FORMAT);
+$overLimit = $maxQueuesCount <= $queuesCount;
+$willCommit = NOT $queueExists AND NOT $overLimit;
+)__";
+
+    result << TStringBuilder() << "UPSERT INTO `" << Cfg().GetRoot() << "/.Queues`\n";
+    result << R"__(
+SELECT
+    $USER_NAME AS Account,
+    $NAME AS QueueName,
+    $ID AS QueueId,
+    $CUSTOMNAME AS CustomQueueName,
+    $FOLDERID AS FolderId,
+    3UL AS QueueState,
+    $FIFO AS FifoQueue,
+    false AS DeadLetterQueue,
+    $CREATED_TIMESTAMP AS CreatedTimestamp,
+    $SHARDS AS Shards,
+    $PARTITIONS AS Partitions,
+    $QUEUE_ID_NUMBER AS Version,
+    $DLQ_TARGET_NAME AS DlqName,
+    $MASTER_TABLET_ID AS MasterTabletId,
+    $TABLES_FORMAT AS TablesFormat,
+    $TAGS AS Tags,
+    $TOPIC_CREATED AS TopicCreated
+FROM (SELECT 1 AS seed) AS s
+WHERE $willCommit;
+)__";
+
+    result << TStringBuilder() << "UPSERT INTO `" << Cfg().GetRoot() << "/.Events`\n";
+    result << R"__(
+SELECT
+    $USER_NAME AS Account,
+    $NAME AS QueueName,
+    1UL AS EventType,
+    $CUSTOMNAME AS CustomQueueName,
+    $NOW AS EventTimestamp,
+    $FOLDERID AS FolderId,
+    $TAGS AS Labels
+FROM (SELECT 1 AS seed) AS s
+WHERE $willCommit;
+)__";
+
+    result << TStringBuilder() << "UPSERT INTO `" << queuePath << "/Attributes`\n";
+    if (TablesFormat_ == 1) {
+        result << R"__(
+SELECT
+    $QUEUE_ID_NUMBER_HASH AS QueueIdNumberHash,
+    $QUEUE_ID_NUMBER AS QueueIdNumber,
+    $CONTENT_BASED_DEDUPLICATION AS ContentBasedDeduplication,
+    $DELAY AS DelaySeconds,
+    $FIFO AS FifoQueue,
+    $MAX_SIZE AS MaximumMessageSize,
+    $RETENTION AS MessageRetentionPeriod,
+    $RECEIVE_MESSAGE_WAIT_TIME AS ReceiveMessageWaitTime,
+    $MAX_RECEIVE_COUNT AS MaxReceiveCount,
+    $DLQ_TARGET_ARN AS DlqArn,
+    $DLQ_TARGET_NAME AS DlqName,
+    $VISIBILITY AS VisibilityTimeout,
+    $TOPIC_CREATED AS TopicCreated
+FROM (SELECT 1 AS seed) AS s
+WHERE $willCommit;
+)__";
+    } else {
+        result << R"__(
+SELECT
+    0UL AS State,
+    $CONTENT_BASED_DEDUPLICATION AS ContentBasedDeduplication,
+    $DELAY AS DelaySeconds,
+    $FIFO AS FifoQueue,
+    $MAX_SIZE AS MaximumMessageSize,
+    $RETENTION AS MessageRetentionPeriod,
+    $RECEIVE_MESSAGE_WAIT_TIME AS ReceiveMessageWaitTime,
+    $MAX_RECEIVE_COUNT AS MaxReceiveCount,
+    $DLQ_TARGET_ARN AS DlqArn,
+    $DLQ_TARGET_NAME AS DlqName,
+    $VISIBILITY AS VisibilityTimeout,
+    $TOPIC_CREATED AS TopicCreated
+FROM (SELECT 1 AS seed) AS s
+WHERE $willCommit;
+)__";
+    }
+
+    for (ui32 shard = 0; shard < RequiredShardsCount_; ++shard) {
+        result << TStringBuilder() << "UPSERT INTO `" << queuePath << "/State`\n";
+        if (TablesFormat_ == 1) {
+            if (IsFifo_) {
+                result << R"__(
+SELECT
+    $QUEUE_ID_NUMBER_HASH AS QueueIdNumberHash,
+    $QUEUE_ID_NUMBER AS QueueIdNumber,
+)__";
+            } else {
+                result << TStringBuilder() << "SELECT\n    $QUEUE_ID_NUMBER_HASH AS QueueIdNumberHash,\n    $QUEUE_ID_NUMBER AS QueueIdNumber,\n    " << shard << "U AS Shard,\n";
+            }
+        } else {
+            result << TStringBuilder() << "SELECT\n    " << shard << "UL AS State,\n";
+        }
+        result << R"__(
+    $NOW AS CleanupTimestamp,
+    $CREATED_TIMESTAMP AS CreatedTimestamp,
+    $NOW AS LastModifiedTimestamp,
+    0L AS InflyCount,
+    0L AS MessageCount,
+    0UL AS RetentionBoundary,
+    0UL AS ReadOffset,
+    0UL AS WriteOffset,
+    0UL AS CleanupVersion
+FROM (SELECT 1 AS seed) AS s
+WHERE $willCommit;
+)__";
+    }
+
+    if (isCloudEventsEnabled) {
+        result << TStringBuilder() << "UPSERT INTO `" << Cfg().GetRoot() << "/" << NCloudEvents::TProcessor::EventTableName << "`\n";
+        result << R"__(
+SELECT
+    $NOW AS CreatedAt,
+    $CLOUD_EVENT_ID AS Id,
+    $CUSTOMNAME AS QueueName,
+    $CLOUD_EVENT_TYPE AS Type,
+    $CLOUD_EVENT_CLOUD_ID AS CloudId,
+    $CLOUD_EVENT_FOLDER_ID AS FolderId,
+    $NAME AS ResourceId,
+    $CLOUD_EVENT_USER_SID AS UserSID,
+    $CLOUD_EVENT_USER_MASKED_TOKEN AS MaskedToken,
+    $CLOUD_EVENT_AUTHTYPE AS AuthType,
+    $CLOUD_EVENT_PEERNAME AS PeerName,
+    $CLOUD_EVENT_REQUEST_ID AS RequestId,
+    $TAGS AS Labels
+FROM (SELECT 1 AS seed) AS s
+WHERE $willCommit;
+)__";
+    }
+
+    result << R"__(
+SELECT
+    $queueExists AS exists,
+    $overLimit AS overLimit,
+    $currentVersion AS version,
+    $currentTablesFormat AS tablesFormat,
+    $existingResourceId AS resourceId,
+    $willCommit AS commited;
+)__";
+    return result;
+}
+
+void TCreateQueueSchemaActorV2::CommitNewVersion() {
+    bool isCloudEventsEnabled = Cfg().HasCloudEventsConfig() && Cfg().GetCloudEventsConfig().GetEnableCloudEvents();
+    Become(&TCreateQueueSchemaActorV2::FinalizeAndCommit);
+
+    TString query = GenerateCommitQueueParamsQuery();
+
     Y_ABORT_UNLESS(TablesFormat_ == 1 || LeaderTabletId_ != 0);
     TInstant createdTimestamp = Request_.HasCreatedTimestamp() ? TInstant::Seconds(Request_.GetCreatedTimestamp()) : QueueCreationTimestamp_;
+    TExecutorBuilder builder(SelfId(), RequestId_);
+    builder
+        .User(QueuePath_.UserName)
+        .Queue(QueuePath_.QueueName)
+        .Counters(UserCounters_)
+        .CreateExecutorActor(true)
+        .Text(query);
     if (isCloudEventsEnabled) {
-        TParameters(trans->MutableParams()->MutableProto())
+        builder.Params()
             .Utf8("NAME", QueuePath_.QueueName)
             .Utf8("CUSTOMNAME", CustomQueueName_)
             .Utf8("FOLDERID", FolderId_)
@@ -1142,7 +1003,7 @@ void TCreateQueueSchemaActorV2::CommitNewVersion() {
             .Utf8("CLOUD_EVENT_REQUEST_ID", RequestId_)
             .Bool("TOPIC_CREATED", true);
     } else {
-        TParameters(trans->MutableParams()->MutableProto())
+        builder.Params()
             .Utf8("NAME", QueuePath_.QueueName)
             .Utf8("CUSTOMNAME", CustomQueueName_)
             .Utf8("FOLDERID", FolderId_)
@@ -1171,40 +1032,41 @@ void TCreateQueueSchemaActorV2::CommitNewVersion() {
             .Bool("TOPIC_CREATED", true);
     }
 
-    Register(new TMiniKqlExecutionActor(SelfId(), RequestId_, std::move(ev), false, QueuePath_, GetTransactionCounters(UserCounters_)));
+    builder.StartExecutorActor();
 }
 
 STATEFN(TCreateQueueSchemaActorV2::FinalizeAndCommit) {
     switch (ev->GetTypeRewrite()) {
-        hFunc(TSqsEvents::TEvExecuted, OnCommit);
+        hFunc(TSqsEvents::TEvYqlExecuted, OnCommit);
         cFunc(TEvPoisonPill::EventType, PassAway);
     }
 }
 
-void TCreateQueueSchemaActorV2::OnCommit(TSqsEvents::TEvExecuted::TPtr& ev) {
+void TCreateQueueSchemaActorV2::OnCommit(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
     const auto& record = ev->Get()->Record;
-    const auto status = record.GetStatus();
 
     auto resp = MakeErrorResponse(NErrors::INTERNAL_FAILURE);
 
-    if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-        const TValue val(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
-        if (bool(val["commited"])) {
+    const size_t resultIndex = YqlLastResultIndex(record);
+    if (ev->Get()->IsOk() && YqlHasRows(record, resultIndex)) {
+        auto parser = YqlResultSet(record, resultIndex);
+        Y_ABORT_UNLESS(parser.TryNextRow());
+        if (YqlBool(parser.ColumnParser("commited"))) {
             // a new born queue is here!
             resp->QueueId = GeneratedQueueId_;
             resp->Success = true;
             resp->ErrorClass = nullptr;
         } else {
             // something is off
-            if (bool(val["overLimit"])) {
+            if (YqlBool(parser.ColumnParser("overLimit"))) {
                 resp->ErrorClass = &NErrors::OVER_LIMIT;
                 resp->Error = "Too many queues.";
-             } else if (bool(val["exists"])) {
+             } else if (YqlBool(parser.ColumnParser("exists"))) {
                 if (IsCloudMode_) {
-                    ExistingQueueResourceId_ = TString(val["resourceId"]);
+                    ExistingQueueResourceId_ = YqlUtf8(parser.ColumnParser("resourceId"));
                 }
-                const ui64 currentVersion = ui64(val["version"]);
-                const ui32 currentTablesFormat = ui32(val["tablesFormat"]);
+                const ui64 currentVersion = YqlUint64(parser.ColumnParser("version"));
+                const ui32 currentTablesFormat = YqlUint32(parser.ColumnParser("tablesFormat"));
                 MatchQueueAttributes(currentVersion, currentTablesFormat);
                 return;
              } else {
@@ -1232,61 +1094,64 @@ void TCreateQueueSchemaActorV2::MatchQueueAttributes(
         existingQueueName,
         currentVersion,
         IsFifo_,
-        0,
-        currentTablesFormat,
-        "", // dlqName
-        0, // dlqShard
-        0, // dlqVersion
-        0 // dlqTablesFormat
+        currentTablesFormat
     );
     auto query = queryMaker.GetMatchQueueAttributesQuery();
 
-    auto ev = MakeExecuteEvent(query);
-    auto* trans = ev->Record.MutableTransaction()->MutableMiniKQLTransaction();
-    TParameters(trans->MutableParams()->MutableProto())
-        .Uint64("QUEUE_ID_NUMBER", currentVersion)
-        .Uint64("QUEUE_ID_NUMBER_HASH", GetKeysHash(currentVersion))
-        .Utf8("NAME", existingQueueName)
-        .Bool("FIFO", IsFifo_)
-        .Uint64("SHARDS", RequiredShardsCount_)
-        .Uint64("PARTITIONS", Request_.GetPartitions())
-        .Uint64("EXPECTED_VERSION", currentVersion)
-        .Uint64("MAX_SIZE", *ValidatedAttributes_.MaximumMessageSize)
-        .Uint64("DELAY", SecondsToMs(*ValidatedAttributes_.DelaySeconds))
-        .Uint64("VISIBILITY", SecondsToMs(*ValidatedAttributes_.VisibilityTimeout))
-        .Uint64("RETENTION", SecondsToMs(*ValidatedAttributes_.MessageRetentionPeriod))
-        .Utf8("DLQ_TARGET_NAME", ValidatedAttributes_.RedrivePolicy.TargetQueueName ? *ValidatedAttributes_.RedrivePolicy.TargetQueueName : "")
-        .Uint64("MAX_RECEIVE_COUNT", ValidatedAttributes_.RedrivePolicy.MaxReceiveCount ? *ValidatedAttributes_.RedrivePolicy.MaxReceiveCount : 0)
-        .Utf8("USER_NAME", QueuePath_.UserName)
-        .Utf8("TAGS", TagsJson_);
-
-    Register(new TMiniKqlExecutionActor(SelfId(), RequestId_, std::move(ev), false, QueuePath_, GetTransactionCounters(UserCounters_)));
+    TExecutorBuilder(SelfId(), RequestId_)
+        .User(QueuePath_.UserName)
+        .Queue(existingQueueName)
+        .QueueVersion(currentVersion)
+        .Fifo(IsFifo_)
+        .TablesFormat(currentTablesFormat)
+        .RetryOnTimeout()
+        .Counters(UserCounters_)
+        .CreateExecutorActor(true)
+        .Text(query)
+        .Params()
+            .Uint64("QUEUE_ID_NUMBER", currentVersion)
+            .Uint64("QUEUE_ID_NUMBER_HASH", GetKeysHash(currentVersion))
+            .Utf8("NAME", existingQueueName)
+            .Bool("FIFO", IsFifo_)
+            .Uint64("SHARDS", RequiredShardsCount_)
+            .Uint64("PARTITIONS", Request_.GetPartitions())
+            .Uint64("EXPECTED_VERSION", currentVersion)
+            .Uint64("MAX_SIZE", *ValidatedAttributes_.MaximumMessageSize)
+            .Uint64("DELAY", SecondsToMs(*ValidatedAttributes_.DelaySeconds))
+            .Uint64("VISIBILITY", SecondsToMs(*ValidatedAttributes_.VisibilityTimeout))
+            .Uint64("RETENTION", SecondsToMs(*ValidatedAttributes_.MessageRetentionPeriod))
+            .Utf8("DLQ_TARGET_NAME", ValidatedAttributes_.RedrivePolicy.TargetQueueName ? *ValidatedAttributes_.RedrivePolicy.TargetQueueName : "")
+            .Uint64("MAX_RECEIVE_COUNT", ValidatedAttributes_.RedrivePolicy.MaxReceiveCount ? *ValidatedAttributes_.RedrivePolicy.MaxReceiveCount : 0)
+            .Utf8("USER_NAME", QueuePath_.UserName)
+            .Utf8("TAGS", TagsJson_)
+        .ParentBuilder()
+        .StartExecutorActor();
 }
 
 STATEFN(TCreateQueueSchemaActorV2::MatchAttributes) {
     switch (ev->GetTypeRewrite()) {
-        hFunc(TSqsEvents::TEvExecuted, OnAttributesMatch);
+        hFunc(TSqsEvents::TEvYqlExecuted, OnAttributesMatch);
         cFunc(TEvPoisonPill::EventType, PassAway);
     }
 }
 
-void TCreateQueueSchemaActorV2::OnAttributesMatch(TSqsEvents::TEvExecuted::TPtr& ev) {
+void TCreateQueueSchemaActorV2::OnAttributesMatch(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
     const auto& record = ev->Get()->Record;
-    const auto status = record.GetStatus();
 
     auto resp = MakeErrorResponse(NErrors::INTERNAL_FAILURE);
 
-    if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-        const TValue val(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
-        if (bool(val["exists"])) {
+    if (ev->Get()->IsOk() && YqlHasRows(record)) {
+        auto parser = YqlResultSet(record);
+        Y_ABORT_UNLESS(parser.TryNextRow());
+        if (YqlBool(parser.ColumnParser("exists"))) {
             resp->AlreadyExists = true;
             resp->ErrorClass = nullptr;
             resp->ExistingQueueResourceId = IsCloudMode_ ? ExistingQueueResourceId_ : QueuePath_.QueueName;
-            const bool isSame = bool(val["isSame"]);
+            const bool isSame = YqlBool(parser.ColumnParser("isSame"));
             if (isSame || !EnableQueueAttributesValidation_) {
                 resp->Success = true;
                 resp->ErrorClass = nullptr;
-                resp->QueueId = TString(val["id"]);
+                resp->QueueId = YqlString(parser.ColumnParser("id"));
 
                 if (!isSame) {
                     RLOG_SQS_WARN("Queue attributes do not match for account " << QueuePath_.UserName << " and queue name " << QueuePath_.QueueName);
@@ -1418,204 +1283,115 @@ static TString GetVersionedQueueDir(const TString& baseQueueDir, const ui64 vers
 TString TDeleteQueueSchemaActorV2::GenerateEraseQueueRecordQuery() {
     bool isCloudEventsEnabled = Cfg().HasCloudEventsConfig() && Cfg().GetCloudEventsConfig().GetEnableCloudEvents();
 
-    TString result =
-    R"__(
-        (
-            (let name               (Parameter 'NAME (DataType 'Utf8String)))
-            (let userName           (Parameter 'USER_NAME (DataType 'Utf8String)))
-            (let now                (Parameter 'NOW (DataType 'Uint64)))
-            (let queueIdNumber      (Parameter 'QUEUE_ID_NUMBER (DataType 'Uint64)))
-            (let queueIdNumberHash  (Parameter 'QUEUE_ID_NUMBER_HASH (DataType 'Uint64)))
-
-            (let queuesTable '%2$s/.Queues)
-            (let removedQueuesTable '%2$s/.RemovedQueues)
-            (let eventsTable '%2$s/.Events)
-            (let stateTable '%3$s/State)
-
-            (let queuesRow '(
-                '('Account userName)
-                '('QueueName name)))
-            (let eventsRow '(
-                '('Account userName)
-                '('QueueName name)
-                '('EventType (Uint64 '0))))
-
-            (let queuesSelect '(
-                'QueueState
-                'Version
-                'FifoQueue
-                'Shards
-                'CustomQueueName
-                'CreatedTimestamp
-                'FolderId
-                'TablesFormat
-                'Tags))
-            (let queuesRead (SelectRow queuesTable queuesRow queuesSelect))
-
-            (let currentVersion
-                (Coalesce
-                    (Member queuesRead 'Version)
-                    (Uint64 '0)
-                )
-            )
-
-            (let queueCreateTs
-                (Coalesce
-                    (Member queuesRead 'CreatedTimestamp)
-                    (Uint64 '0)
-                )
-            )
-
-            (let fifoQueue
-                (Coalesce
-                    (Member queuesRead 'FifoQueue)
-                    (Bool 'false)
-                )
-            )
-
-            (let shards
-                (Coalesce
-                    (Member queuesRead 'Shards)
-                    (Uint64 '0)
-                )
-            )
-
-            (let folderId
-                (Coalesce
-                    (Member queuesRead 'FolderId)
-                    (Utf8String '"")
-                )
-            )
-
-            (let customName
-                (Coalesce
-                    (Member queuesRead 'CustomQueueName)
-                    (Utf8String '"")
-                )
-            )
-    )__";
-
-    if (isCloudEventsEnabled) {
-        result +=
-        R"__(
-                (let cloudEventsId                      (Parameter 'CLOUD_EVENT_ID (DataType 'Uint64)))
-                (let cloudEventsCreatedAt               (Parameter 'NOW (DataType 'Uint64)))
-                (let cloudEventsType                    (Parameter 'CLOUD_EVENT_TYPE (DataType 'Utf8String)))
-                (let cloudEventsCloudId                 (Parameter 'CLOUD_EVENT_CLOUD_ID (DataType 'Utf8String)))
-                (let cloudEventsFolderId                (Parameter 'CLOUD_EVENT_FOLDER_ID (DataType 'Utf8String)))
-                (let cloudEventsResourceId              (Parameter 'NAME (DataType 'Utf8String)))
-                (let cloudEventsUserSID                 (Parameter 'CLOUD_EVENT_USER_SID (DataType 'Utf8String)))
-                (let cloudEventsMaskedToken             (Parameter 'CLOUD_EVENT_USER_MASKED_TOKEN (DataType 'Utf8String)))
-                (let cloudEventsAuthType                (Parameter 'CLOUD_EVENT_AUTHTYPE (DataType 'Utf8String)))
-                (let cloudEventsPeerName                (Parameter 'CLOUD_EVENT_PEERNAME (DataType 'Utf8String)))
-                (let cloudEventsRequestId               (Parameter 'CLOUD_EVENT_REQUEST_ID (DataType 'Utf8String)))
-                (let cloudEventsQueueTags               (Parameter 'CLOUD_EVENT_LABELS (DataType 'Utf8String)))
-        )__";
-
-        result += TStringBuilder() << "(let cloudEventsTable '%2$s/" << NCloudEvents::TProcessor::EventTableName << ")";
-
-        result += R"__(
-                (let cloudEventsRow '(
-                    '('CreatedAt cloudEventsCreatedAt)
-                    '('Id cloudEventsId)))
-
-                (let cloudEventsUpdate '(
-                    '('QueueName customName)
-                    '('Type cloudEventsType)
-                    '('CloudId cloudEventsCloudId)
-                    '('FolderId cloudEventsFolderId)
-                    '('ResourceId cloudEventsResourceId)
-                    '('UserSID cloudEventsUserSID)
-                    '('MaskedToken cloudEventsMaskedToken)
-                    '('AuthType cloudEventsAuthType)
-                    '('PeerName cloudEventsPeerName)
-                    '('RequestId cloudEventsRequestId)
-                    '('Labels cloudEventsQueueTags)))
-        )__";
+    TString queueStateDir = QueuePath_.GetVersionedQueuePath();
+    if (TablesFormat_ == 1) {
+        queueStateDir = Join("/", Cfg().GetRoot(), IsFifo_ ? FIFO_TABLES_DIR : STD_TABLES_DIR);
     }
 
-    result +=
-    R"__(
-            (let tablesFormat
-                (Coalesce
-                    (Member queuesRead 'TablesFormat)
-                    (Uint32 '0)
-                )
-            )
-
-            (let queueTags
-                (Coalesce
-                    (Member queuesRead 'Tags)
-                    (Utf8String '"{}")
-                )
-            )
-
-            (let removedQueueRow '(
-                '('RemoveTimestamp now)
-                '('QueueIdNumber currentVersion)))
-
-            (let removedQueueUpdate '(
-                '('Account userName)
-                '('QueueName name)
-                '('FifoQueue fifoQueue)
-                '('Shards (Cast shards 'Uint32))
-                '('CustomQueueName customName)
-                '('FolderId folderId)
-                '('TablesFormat tablesFormat)))
-
-            (let eventTs (Max now (Add queueCreateTs (Uint64 '2))))
-
-            (let queueExists
-                (Coalesce
-                    (And
-                        (Equal currentVersion queueIdNumber)
-                        (Or
-                            (Equal (Uint64 '1) (Member queuesRead 'QueueState))
-                            (Equal (Uint64 '3) (Member queuesRead 'QueueState))
-                        )
-                    )
-                    (Bool 'false)))
-
-            (let eventsUpdate '(
-                '('CustomQueueName customName)
-                '('EventTimestamp eventTs)
-                '('FolderId folderId)
-                '('Labels queueTags)))
-
-            (return (Extend
-                (AsList
-                    (SetResult 'exists queueExists)
-                    (SetResult 'version currentVersion)
-                    (SetResult 'fields queuesRead)
-    )__";
-
+    TStringBuilder result;
+    result << R"__(
+--!syntax_v1
+DECLARE $NAME AS Utf8;
+DECLARE $USER_NAME AS Utf8;
+DECLARE $NOW AS Uint64;
+DECLARE $QUEUE_ID_NUMBER AS Uint64;
+DECLARE $QUEUE_ID_NUMBER_HASH AS Uint64;
+)__";
     if (isCloudEventsEnabled) {
-        result +=
-        R"__(
-                    (If queueExists (UpdateRow cloudEventsTable cloudEventsRow cloudEventsUpdate) (Void))
-        )__";
+        result << R"__(
+DECLARE $CLOUD_EVENT_ID AS Uint64;
+DECLARE $CLOUD_EVENT_TYPE AS Utf8;
+DECLARE $CLOUD_EVENT_CLOUD_ID AS Utf8;
+DECLARE $CLOUD_EVENT_FOLDER_ID AS Utf8;
+DECLARE $CLOUD_EVENT_USER_SID AS Utf8;
+DECLARE $CLOUD_EVENT_USER_MASKED_TOKEN AS Utf8;
+DECLARE $CLOUD_EVENT_AUTHTYPE AS Utf8;
+DECLARE $CLOUD_EVENT_PEERNAME AS Utf8;
+DECLARE $CLOUD_EVENT_REQUEST_ID AS Utf8;
+DECLARE $CLOUD_EVENT_LABELS AS Utf8;
+)__";
     }
 
-    result +=
-    R"__(
-                    (If queueExists (UpdateRow eventsTable eventsRow eventsUpdate) (Void))
-                    (If queueExists (UpdateRow removedQueuesTable removedQueueRow removedQueueUpdate) (Void))
-                    (If queueExists (EraseRow queuesTable queuesRow) (Void))
-                )
+    result << TStringBuilder() << "$queue = (SELECT QueueState, Version, FifoQueue, Shards, CustomQueueName, CreatedTimestamp, FolderId, TablesFormat, Tags FROM `" << Cfg().GetRoot() << "/.Queues` WHERE Account = $USER_NAME AND QueueName = $NAME);\n";
+    result << R"__(
+$currentVersion = COALESCE((SELECT Version FROM $queue), 0UL);
+$queueExists = COALESCE($currentVersion = $QUEUE_ID_NUMBER AND (SELECT QueueState FROM $queue) IN (1, 3), false);
+$fifoQueue = COALESCE((SELECT FifoQueue FROM $queue), false);
+$shards = COALESCE((SELECT Shards FROM $queue), 0UL);
+$folderId = COALESCE((SELECT FolderId FROM $queue), CAST("" AS Utf8));
+$customName = COALESCE((SELECT CustomQueueName FROM $queue), CAST("" AS Utf8));
+$tablesFormat = COALESCE((SELECT TablesFormat FROM $queue), 0U);
+$queueTags = COALESCE((SELECT Tags FROM $queue), CAST("{}" AS Utf8));
+$queueCreateTs = COALESCE((SELECT CreatedTimestamp FROM $queue), 0UL);
+$eventTs = MAX_OF($NOW, $queueCreateTs + 2UL);
+)__";
 
-                    (If queueExists
-                        (Map (ListFromRange (Uint64 '0) shards) (lambda '(shardOriginal) (block '(
-                            (let shard (Cast shardOriginal 'Uint32))
+    result << TStringBuilder() << "UPSERT INTO `" << Cfg().GetRoot() << "/.RemovedQueues`\n";
+    result << R"__(
+SELECT
+    $NOW AS RemoveTimestamp,
+    $currentVersion AS QueueIdNumber,
+    $USER_NAME AS Account,
+    $NAME AS QueueName,
+    $fifoQueue AS FifoQueue,
+    CAST($shards AS Uint32) AS Shards,
+    $customName AS CustomQueueName,
+    $folderId AS FolderId,
+    $tablesFormat AS TablesFormat
+FROM (SELECT 1 AS seed) AS s
+WHERE $queueExists;
+)__";
 
-                            (let stateRow '(%4$s))
-                            (return (EraseRow stateTable stateRow))
-                        ))))
-                        (AsList (Void))
-                    )
-            ))
-        )
-    )__";
+    result << TStringBuilder() << "UPSERT INTO `" << Cfg().GetRoot() << "/.Events`\n";
+    result << R"__(
+SELECT
+    $USER_NAME AS Account,
+    $NAME AS QueueName,
+    0UL AS EventType,
+    $customName AS CustomQueueName,
+    $eventTs AS EventTimestamp,
+    $folderId AS FolderId,
+    $queueTags AS Labels
+FROM (SELECT 1 AS seed) AS s
+WHERE $queueExists;
+)__";
 
+    if (isCloudEventsEnabled) {
+        result << TStringBuilder() << "UPSERT INTO `" << Cfg().GetRoot() << "/" << NCloudEvents::TProcessor::EventTableName << "`\n";
+        result << R"__(
+SELECT
+    $NOW AS CreatedAt,
+    $CLOUD_EVENT_ID AS Id,
+    $customName AS QueueName,
+    $CLOUD_EVENT_TYPE AS Type,
+    $CLOUD_EVENT_CLOUD_ID AS CloudId,
+    $CLOUD_EVENT_FOLDER_ID AS FolderId,
+    $NAME AS ResourceId,
+    $CLOUD_EVENT_USER_SID AS UserSID,
+    $CLOUD_EVENT_USER_MASKED_TOKEN AS MaskedToken,
+    $CLOUD_EVENT_AUTHTYPE AS AuthType,
+    $CLOUD_EVENT_PEERNAME AS PeerName,
+    $CLOUD_EVENT_REQUEST_ID AS RequestId,
+    $CLOUD_EVENT_LABELS AS Labels
+FROM (SELECT 1 AS seed) AS s
+WHERE $queueExists;
+)__";
+    }
+
+    result << TStringBuilder() << "DELETE FROM `" << Cfg().GetRoot() << "/.Queues` WHERE Account = $USER_NAME AND QueueName = $NAME AND $queueExists;\n";
+    if (TablesFormat_ == 1) {
+        result << TStringBuilder() << "DELETE FROM `" << queueStateDir << "/State` WHERE QueueIdNumberHash = $QUEUE_ID_NUMBER_HASH AND QueueIdNumber = $QUEUE_ID_NUMBER AND $queueExists;\n";
+    } else {
+        result << TStringBuilder() << "DELETE FROM `" << queueStateDir << "/State` WHERE $queueExists;\n";
+    }
+
+    result << R"__(
+SELECT
+    $queueExists AS exists,
+    $currentVersion AS version,
+    $fifoQueue AS FifoQueue,
+    $shards AS Shards;
+)__";
     return result;
 }
 
@@ -1624,22 +1400,16 @@ void TDeleteQueueSchemaActorV2::NextAction() {
 
     switch (DeletionStep_) {
         case EDeleting::EraseQueueRecord: {
-            TString queueStateDir = QueuePath_.GetVersionedQueuePath();
-            if (TablesFormat_ == 1) {
-                queueStateDir = Join("/", Cfg().GetRoot(), IsFifo_ ? FIFO_TABLES_DIR : STD_TABLES_DIR);
-            }
-
-            auto ev = MakeExecuteEvent(Sprintf(
-                GenerateEraseQueueRecordQuery().c_str(),
-                QueuePath_.GetUserPath().c_str(),
-                Cfg().GetRoot().c_str(),
-                queueStateDir.c_str(),
-                GetStateTableKeys(TablesFormat_, IsFifo_).c_str()
-            ));
-            auto* trans = ev->Record.MutableTransaction()->MutableMiniKQLTransaction();
             auto nowMs = TInstant::Now().MilliSeconds();
+            TExecutorBuilder builder(SelfId(), RequestId_);
+            builder
+                .User(QueuePath_.UserName)
+                .Queue(QueuePath_.QueueName)
+                .Counters(UserCounters_)
+                .CreateExecutorActor(true)
+                .Text(GenerateEraseQueueRecordQuery());
             if (isCloudEventsEnabled) {
-                TParameters(trans->MutableParams()->MutableProto())
+                builder.Params()
                     .Utf8("NAME", QueuePath_.QueueName)
                     .Uint64("QUEUE_ID_NUMBER", QueuePath_.Version)
                     .Uint64("QUEUE_ID_NUMBER_HASH", GetKeysHash(QueuePath_.Version))
@@ -1656,7 +1426,7 @@ void TDeleteQueueSchemaActorV2::NextAction() {
                     .Utf8("CLOUD_EVENT_PEERNAME", SourceAddress_)
                     .Utf8("CLOUD_EVENT_REQUEST_ID", RequestId_);
             } else {
-                TParameters(trans->MutableParams()->MutableProto())
+                builder.Params()
                     .Utf8("NAME", QueuePath_.QueueName)
                     .Uint64("QUEUE_ID_NUMBER", QueuePath_.Version)
                     .Uint64("QUEUE_ID_NUMBER_HASH", GetKeysHash(QueuePath_.Version))
@@ -1664,11 +1434,11 @@ void TDeleteQueueSchemaActorV2::NextAction() {
                     .Uint64("NOW", nowMs);
             }
 
-            Register(new TMiniKqlExecutionActor(SelfId(), RequestId_, std::move(ev), false, QueuePath_, GetTransactionCounters(UserCounters_)));
+            builder.StartExecutorActor();
             break;
         }
         case EDeleting::RemoveTopic: {
-            Register(new TMiniKqlExecutionActor(
+            Register(new TSchemeExecutionActor(
                 SelfId(), RequestId_, MakeRemoveTopicEvent(GetVersionedQueueDir(QueuePath_, Version_), "streamImpl"), false, QueuePath_, GetTransactionCounters(UserCounters_))
             );
             break;
@@ -1676,26 +1446,26 @@ void TDeleteQueueSchemaActorV2::NextAction() {
         case EDeleting::RemoveTables: {
             Y_ABORT_UNLESS(!Tables_.empty());
 
-            Register(new TMiniKqlExecutionActor(
+            Register(new TSchemeExecutionActor(
                 SelfId(), RequestId_, MakeDeleteTableEvent(GetVersionedQueueDir(QueuePath_, Version_), Tables_.back()), false, QueuePath_, GetTransactionCounters(UserCounters_))
             );
             break;
         }
         case EDeleting::RemoveShards: {
-            Register(new TMiniKqlExecutionActor(
+            Register(new TSchemeExecutionActor(
                 SelfId(), RequestId_, MakeRemoveDirectoryEvent(GetVersionedQueueDir(QueuePath_, Version_), ToString(Shards_.back())), false, QueuePath_, GetTransactionCounters(UserCounters_))
             );
             break;
         }
         case EDeleting::RemoveQueueVersionDirectory: {
-            Register(new TMiniKqlExecutionActor(
+            Register(new TSchemeExecutionActor(
                 SelfId(), RequestId_, MakeRemoveDirectoryEvent(QueuePath_, TString::Join("v", ToString(Version_))), false, QueuePath_, GetTransactionCounters(UserCounters_))
             );
             break;
         }
         case EDeleting::RemoveQueueDirectory: {
             // this may silently fail for versioned queues
-            Register(new TMiniKqlExecutionActor(
+            Register(new TSchemeExecutionActor(
                 SelfId(), RequestId_, MakeRemoveDirectoryEvent(QueuePath_.GetUserPath(), QueuePath_.QueueName), false, QueuePath_, GetTransactionCounters(UserCounters_))
             );
             break;
@@ -1770,33 +1540,37 @@ void TDeleteQueueSchemaActorV2::DoSuccessOperation() {
     NextAction();
 }
 
-void TDeleteQueueSchemaActorV2::HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
+void TDeleteQueueSchemaActorV2::HandleYqlExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
     const auto& record = ev->Get()->Record;
-    if (IsGoodStatusCode(record.GetStatus())) {
-        if (DeletionStep_ == EDeleting::EraseQueueRecord) {
-            const TValue val(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
-            if (!bool(val["exists"])) {
-                Send(Sender_,
-                    MakeHolder<TSqsEvents::TEvQueueDeleted>(QueuePath_, false, "Queue does not exist."));
-                PassAway();
-                return;
-            } else {
-                Version_ = ui64(val["version"]);
-
-                PrepareCleanupPlan(bool(val["fields"]["FifoQueue"]), ui64(val["fields"]["Shards"]));
-            }
-        }
-
-        DoSuccessOperation();
-    } else {
-        RLOG_SQS_WARN("request execution error: " << record);
-
-        if (DeletionStep_ == EDeleting::EraseQueueRecord) {
+    const size_t resultIndex = YqlLastResultIndex(record);
+    if (ev->Get()->IsOk() && YqlHasRows(record, resultIndex)) {
+        auto parser = YqlResultSet(record, resultIndex);
+        Y_ABORT_UNLESS(parser.TryNextRow());
+        if (!YqlBool(parser.ColumnParser("exists"))) {
             Send(Sender_,
-                     MakeHolder<TSqsEvents::TEvQueueDeleted>(QueuePath_, false, "Failed to erase queue record."));
+                MakeHolder<TSqsEvents::TEvQueueDeleted>(QueuePath_, false, "Queue does not exist."));
             PassAway();
             return;
         }
+        Version_ = YqlUint64(parser.ColumnParser("version"));
+        PrepareCleanupPlan(
+            YqlBool(parser.ColumnParser("FifoQueue")),
+            YqlUint64(parser.ColumnParser("Shards")));
+        DoSuccessOperation();
+    } else {
+        RLOG_SQS_WARN("request execution error: " << record);
+        Send(Sender_,
+                 MakeHolder<TSqsEvents::TEvQueueDeleted>(QueuePath_, false, "Failed to erase queue record."));
+        PassAway();
+    }
+}
+
+void TDeleteQueueSchemaActorV2::HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
+    const auto& record = ev->Get()->Record;
+    if (IsGoodStatusCode(record.GetStatus())) {
+        DoSuccessOperation();
+    } else {
+        RLOG_SQS_WARN("request execution error: " << record);
 
         // we don't really care if some components are already deleted
         DoSuccessOperation();

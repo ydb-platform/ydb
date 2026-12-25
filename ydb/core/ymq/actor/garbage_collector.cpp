@@ -510,7 +510,7 @@ private:
 
         const TQueuePath queuePath = MakeAndVerifyQueuePath(CurrentNode.Path);
 
-        Register(new TMiniKqlExecutionActor(SelfId(), GARBAGE_CLEANER_LABEL + "Tx", std::move(ev), false, queuePath, nullptr));
+        Register(new TSchemeExecutionActor(SelfId(), GARBAGE_CLEANER_LABEL + "Tx", std::move(ev), false, queuePath, nullptr));
     }
 
     void OnNodeRemoved(TSqsEvents::TEvExecuted::TPtr& ev) {

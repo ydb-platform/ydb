@@ -5,150 +5,96 @@
 namespace NKikimr::NSQS {
 
 extern const char* const GetQueueParamsQuery = R"__(
-    (
-        (let name     (Parameter 'NAME (DataType 'Utf8String)))
-        (let userName (Parameter 'USER_NAME (DataType 'Utf8String)))
+--!syntax_v1
+DECLARE $NAME AS Utf8;
+DECLARE $USER_NAME AS Utf8;
 
-        (let queuesTable '%1$s/.Queues)
-
-        (let queuesRow '(
-            '('Account userName)
-            '('QueueName name)))
-        (let queuesSelect '(
-            'QueueId
-            'QueueState
-            'FifoQueue
-            'TopicCreated
-            'Shards
-            'Version
-            'Partitions
-            'TablesFormat))
-        (let queuesRead
-            (SelectRow queuesTable queuesRow queuesSelect))
-        (let exists
-            (Exists queuesRead))
-
-        (return (Extend
-            (AsList (SetResult 'exists exists))
-            (ListIf exists (SetResult 'queue queuesRead))
-        ))
-    )
+SELECT
+    QueueId,
+    QueueState,
+    FifoQueue,
+    TopicCreated,
+    Shards,
+    Version,
+    Partitions,
+    TablesFormat
+FROM `%1$s/.Queues`
+WHERE Account = $USER_NAME
+  AND QueueName = $NAME;
 )__";
 
 extern const char* const MatchQueueAttributesQuery = R"__(
-    (
-        (let queueIdNumber             (Parameter 'QUEUE_ID_NUMBER             (DataType 'Uint64)))
-        (let queueIdNumberHash         (Parameter 'QUEUE_ID_NUMBER_HASH        (DataType 'Uint64)))
-        (let name            (Parameter 'NAME              (DataType 'Utf8String)))
-        (let fifo            (Parameter 'FIFO              (DataType 'Bool)))
-        (let shards          (Parameter 'SHARDS            (DataType 'Uint64)))
-        (let partitions      (Parameter 'PARTITIONS        (DataType 'Uint64)))
-        (let expectedVersion (Parameter 'EXPECTED_VERSION  (DataType 'Uint64)))
-        (let maxSize         (Parameter 'MAX_SIZE          (DataType 'Uint64)))
-        (let delay           (Parameter 'DELAY             (DataType 'Uint64)))
-        (let visibility      (Parameter 'VISIBILITY        (DataType 'Uint64)))
-        (let retention       (Parameter 'RETENTION         (DataType 'Uint64)))
-        (let dlqName         (Parameter 'DLQ_TARGET_NAME   (DataType 'Utf8String)))
-        (let maxReceiveCount (Parameter 'MAX_RECEIVE_COUNT (DataType 'Uint64)))
-        (let userName        (Parameter 'USER_NAME         (DataType 'Utf8String)))
-        (let tags            (Parameter 'TAGS              (DataType 'Utf8String)))
+--!syntax_v1
+DECLARE $QUEUE_ID_NUMBER AS Uint64;
+DECLARE $QUEUE_ID_NUMBER_HASH AS Uint64;
+DECLARE $NAME AS Utf8;
+DECLARE $FIFO AS Bool;
+DECLARE $SHARDS AS Uint64;
+DECLARE $PARTITIONS AS Uint64;
+DECLARE $EXPECTED_VERSION AS Uint64;
+DECLARE $MAX_SIZE AS Uint64;
+DECLARE $DELAY AS Uint64;
+DECLARE $VISIBILITY AS Uint64;
+DECLARE $RETENTION AS Uint64;
+DECLARE $DLQ_TARGET_NAME AS Utf8;
+DECLARE $MAX_RECEIVE_COUNT AS Uint64;
+DECLARE $USER_NAME AS Utf8;
+DECLARE $TAGS AS Utf8;
 
-        (let attrsTable ')__" QUEUE_TABLES_FOLDER_PARAM R"__(/Attributes)
-        (let queuesTable ')__" ROOT_PARAM R"__(/.Queues)
+$queue = (
+    SELECT
+        QueueState,
+        QueueId,
+        FifoQueue,
+        Shards,
+        Partitions,
+        DlqName,
+        Version,
+        Tags
+    FROM `%1$s/.Queues`
+    WHERE Account = $USER_NAME
+      AND QueueName = $NAME
+);
 
-        (let queuesRange '(
-            '('Account userName userName)
-            '('QueueName (Utf8String '"") (Void))))
-        (let queues
-            (Member (SelectRange queuesTable queuesRange '('QueueState) '()) 'List))
+$attrs = (
+    SELECT
+        DelaySeconds,
+        MaximumMessageSize,
+        MessageRetentionPeriod,
+        MaxReceiveCount,
+        VisibilityTimeout
+    FROM `%2$s/Attributes`
+    WHERE )__" ATTRS_KEYS_PARAM R"__(
+);
 
-        (let queuesRow '(
-            '('Account userName)
-            '('QueueName name)))
-        (let queuesSelect '(
-            'QueueState
-            'QueueId
-            'FifoQueue
-            'Shards
-            'Partitions
-            'DlqName
-            'Version
-            'Tags))
-        (let queuesRead (SelectRow queuesTable queuesRow queuesSelect))
+$queueExists = COALESCE(
+    (SELECT QueueState FROM $queue) IN (1, 3),
+    false
+);
+$currentVersion = COALESCE((SELECT Version FROM $queue), 0UL);
+$sameVersion = $currentVersion = $EXPECTED_VERSION;
+$sameParams = COALESCE(
+    (SELECT Shards FROM $queue) = $SHARDS
+    AND COALESCE((SELECT Tags FROM $queue), CAST("{}" AS Utf8)) = $TAGS
+    AND (SELECT Partitions FROM $queue) = $PARTITIONS
+    AND (SELECT FifoQueue FROM $queue) = $FIFO
+    AND COALESCE((SELECT DlqName FROM $queue), CAST("" AS Utf8)) = $DLQ_TARGET_NAME,
+    false
+);
+$sameAttributes = COALESCE(
+    (SELECT DelaySeconds FROM $attrs) = $DELAY
+    AND (SELECT MaximumMessageSize FROM $attrs) = $MAX_SIZE
+    AND (SELECT MessageRetentionPeriod FROM $attrs) = $RETENTION
+    AND (SELECT VisibilityTimeout FROM $attrs) = $VISIBILITY
+    AND COALESCE((SELECT MaxReceiveCount FROM $attrs), 0UL) = $MAX_RECEIVE_COUNT,
+    false
+);
 
-        (let queueExists
-            (Coalesce
-                (Or
-                    (Equal (Uint64 '1) (Member queuesRead 'QueueState))
-                    (Equal (Uint64 '3) (Member queuesRead 'QueueState))
-                )
-                (Bool 'false)))
-
-        (let currentVersion
-            (Coalesce
-                (Member queuesRead 'Version)
-                (Uint64 '0)
-            )
-        )
-
-        (let sameParams
-            (Coalesce
-                (And
-                    (And
-                        (And
-                            (And (Equal (Member queuesRead 'Shards) shards)
-                                 (Equal (Coalesce (Member queuesRead 'Tags) (Utf8String '"{}")) tags))
-                            (Equal (Member queuesRead 'Partitions) partitions))
-                        (Equal (Member queuesRead 'FifoQueue) fifo))
-                    (Equal  (Coalesce (Member queuesRead 'DlqName) (Utf8String '"")) dlqName))
-                (Bool 'false)))
-
-        (let attrRow '(
-            )__" ATTRS_KEYS_PARAM R"__(
-        ))
-        (let attrSelect '(
-            'DelaySeconds
-            'MaximumMessageSize
-            'MessageRetentionPeriod
-            'MaxReceiveCount
-            'VisibilityTimeout))
-        (let attrRead (SelectRow attrsTable attrRow attrSelect))
-
-        (let sameAttributes
-            (Coalesce
-                (And
-                    (And
-                        (And (Equal (Member attrRead 'DelaySeconds) delay)
-                            (And (Equal (Member attrRead 'MaximumMessageSize) maxSize)
-                                (Equal (Member attrRead 'MessageRetentionPeriod) retention)))
-                        (Equal (Member attrRead 'VisibilityTimeout) visibility))
-                    (Equal (Coalesce (Member attrRead 'MaxReceiveCount) (Uint64 '0)) maxReceiveCount))
-                (Bool 'false)))
-
-        (let sameVersion
-            (Equal currentVersion expectedVersion))
-
-        (let isSame
-            (And
-                queueExists
-                (And
-                    sameVersion
-                    (And
-                        sameAttributes
-                        sameParams))))
-
-        (let existingQueueId
-            (Coalesce
-                (Member queuesRead 'QueueId)
-                (String '"")))
-
-        (return (AsList
-            (SetResult 'exists queueExists)
-            (SetResult 'sameVersion sameVersion)
-            (SetResult 'id existingQueueId)
-            (SetResult 'isSame isSame)))
-    )
+SELECT
+    $queueExists AS exists,
+    $sameVersion AS sameVersion,
+    COALESCE((SELECT QueueId FROM $queue), "") AS id,
+    ($queueExists AND $sameVersion AND $sameAttributes AND $sameParams) AS isSame;
 )__";
-
 
 } // namespace NKikimr::NSQS

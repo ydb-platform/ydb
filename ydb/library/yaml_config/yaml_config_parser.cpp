@@ -49,6 +49,7 @@ namespace NKikimr::NYaml {
     > FailDomainGeometryRanges = {
         {NKikimrConfig::TEphemeralInputFields::Rack, {10, 20, 10, 40}},
         {NKikimrConfig::TEphemeralInputFields::Body, {10, 20, 10, 50}},
+        {NKikimrConfig::TEphemeralInputFields::Disk_Scope, {10, 20, 10, 60}},
         {NKikimrConfig::TEphemeralInputFields::Disk, {10, 20, 10, 256}},
     };
 

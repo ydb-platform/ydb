@@ -7,6 +7,7 @@
 #include <ydb/core/formats/arrow/special_keys.h>
 #include <ydb/core/protos/counters_columnshard.pb.h>
 #include <ydb/core/tx/columnshard/counters/scan.h>
+#include <ydb/core/tx/columnshard/data_accessor/cache_policy/policy.h>
 #include <ydb/core/tx/columnshard/engines/column_engine.h>
 #include <ydb/core/tx/columnshard/engines/writer/indexed_blob_constructor.h>
 #include <ydb/core/tx/columnshard/engines/writer/write_controller.h>
@@ -100,6 +101,7 @@ struct TEvPrivate {
         EvBackupExportReset,
 
         EvPassWriteGate,
+        EvAskTabletDictionaryEntries,
         EvEnd
     };
 
@@ -147,6 +149,21 @@ struct TEvPrivate {
         explicit TEvAskTabletDataAccessors(TPortions&& portions, const std::shared_ptr<NOlap::NDataAccessorControl::IAccessorCallback>& callback)
             : Portions(std::move(portions))
             , Callback(callback)
+        {
+        }
+    };
+
+    class TEvAskTabletDictionaryEntries
+        : public NActors::TEventLocal<TEvAskTabletDictionaryEntries, NColumnShard::TEvPrivate::EEv::EvAskTabletDictionaryEntries> {
+    private:
+        using TAddresses = THashSet<NOlap::NGeneralCache::TAccessorCacheAddress>;
+        YDB_ACCESSOR_DEF(TAddresses, Addresses);
+        YDB_READONLY_DEF(std::shared_ptr<NOlap::NGeneralCache::IDictionaryEntriesCallback>, Callback);
+
+    public:
+        TEvAskTabletDictionaryEntries(TAddresses&& addresses, std::shared_ptr<NOlap::NGeneralCache::IDictionaryEntriesCallback> callback)
+            : Addresses(std::move(addresses))
+            , Callback(std::move(callback))
         {
         }
     };

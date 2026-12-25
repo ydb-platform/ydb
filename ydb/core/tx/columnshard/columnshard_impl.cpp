@@ -30,6 +30,7 @@
 #include "engines/changes/cleanup_tables.h"
 #include "engines/changes/general_compaction.h"
 #include "engines/changes/ttl.h"
+#include "engines/global_dictionary.h"
 #include "hooks/abstract/abstract.h"
 #include "resource_subscriber/counters.h"
 #include "transactions/operators/ev_write/sync.h"
@@ -67,7 +68,9 @@
 #include <util/generic/object_counter.h>
 #include <util/generic/size_literals.h>
 
+#include <map>
 #include <mutex>
+#include <tuple>
 
 #define YDB_LOG_THIS_FILE_COMPONENT TX_COLUMNSHARD
 
@@ -1746,6 +1749,94 @@ void TColumnShard::Handle(NColumnShard::TEvPrivate::TEvAskTabletDataAccessors::T
     Execute(new TTxAskPortionChunks(this, ev->Get()->GetCallback(), std::move(ev->Get()->DetachPortions())));
 }
 
+class TTxAskDictionaryEntries: public TTransactionBase<TColumnShard> {
+private:
+    using TBase = TTransactionBase<TColumnShard>;
+    using TAddress = NOlap::NGeneralCache::TAccessorCacheAddress;
+    using TValues = THashMap<TAddress, std::shared_ptr<const TString>>;
+    using TErrors = THashMap<TAddress, TString>;
+
+    const THashSet<TAddress> Addresses;
+    std::shared_ptr<NOlap::NGeneralCache::IDictionaryEntriesCallback> Callback;
+    TValues Values;
+    TErrors Errors;
+
+public:
+    TTxAskDictionaryEntries(
+        TColumnShard* self, THashSet<TAddress>&& addresses, std::shared_ptr<NOlap::NGeneralCache::IDictionaryEntriesCallback> callback)
+        : TBase(self)
+        , Addresses(std::move(addresses))
+        , Callback(std::move(callback))
+    {
+    }
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        TValues values;
+        TErrors errors;
+        std::map<std::tuple<ui64, ui32, ui64>, std::vector<TAddress>> groups;
+        for (const auto& address : Addresses) {
+            if (!address.IsDictionaryEntry() || address.GetTabletActorId() != Self->SelfId()) {
+                errors.emplace(address, "Invalid global dictionary cache address");
+                continue;
+            }
+            const auto& dictionary = address.GetDictionaryAddress();
+            if (!dictionary.InternalPathId.IsValid() || !dictionary.ColumnId || !dictionary.DictionaryId || !address.GetEntityId()) {
+                errors.emplace(address, "Global dictionary address and entity ID must be nonzero");
+                continue;
+            }
+            groups[{ dictionary.InternalPathId.GetRawValue(), dictionary.ColumnId, dictionary.DictionaryId }].emplace_back(address);
+        }
+        NOlap::NGlobalDictionary::TDb db(txc.DB);
+        bool ready = true;
+        for (const auto& [key, addresses] : groups) {
+            Y_UNUSED(key);
+            const auto& dictionary = addresses.front().GetDictionaryAddress();
+            std::vector<ui64> ids;
+            ids.reserve(addresses.size());
+            for (const auto& address : addresses) {
+                ids.emplace_back(address.GetEntityId());
+            }
+            std::optional<NOlap::NGlobalDictionary::TDictionaryInfo> info;
+            const bool headerReady = db.LoadDictionary(dictionary, info);
+            std::vector<std::optional<TString>> loaded;
+            const bool valuesReady = db.LoadValues(dictionary, ids, loaded);
+            ready &= headerReady && valuesReady;
+            if (!headerReady || !valuesReady) {
+                continue;
+            }
+            for (size_t i = 0; i < addresses.size(); ++i) {
+                if (!info) {
+                    errors.emplace(addresses[i], TStringBuilder() << "Global dictionary " << dictionary.DictionaryId << " is missing");
+                } else if (!loaded[i]) {
+                    errors.emplace(
+                        addresses[i], TStringBuilder() << "Global dictionary " << dictionary.DictionaryId << " has no entity " << ids[i]);
+                } else {
+                    values.emplace(addresses[i], std::make_shared<const TString>(std::move(*loaded[i])));
+                }
+            }
+        }
+        if (!ready) {
+            return false;
+        }
+        Values = std::move(values);
+        Errors = std::move(errors);
+        return true;
+    }
+
+    void Complete(const TActorContext&) override {
+        auto callback = std::move(Callback);
+        callback->OnFetched(std::move(Values), std::move(Errors));
+    }
+
+    TTxType GetTxType() const override {
+        return TXTYPE_ASK_PORTION_METADATA;
+    }
+};
+
+void TColumnShard::Handle(NColumnShard::TEvPrivate::TEvAskTabletDictionaryEntries::TPtr& ev, const TActorContext&) {
+    Execute(new TTxAskDictionaryEntries(this, std::move(ev->Get()->DetachAddresses()), ev->Get()->GetCallback()));
+}
+
 void TColumnShard::Handle(NColumnShard::TEvPrivate::TEvAskColumnData::TPtr& ev, const TActorContext& /*ctx*/) {
     class TExecutor: public NOlap::NDataFetcher::IFetchCallback {
     private:
@@ -2019,6 +2110,7 @@ STFUNC(TColumnShard::StateWork) {
         HFunc(NOlap::NDataSharing::NEvents::TEvAckFinishToSource, Handle);
         HFunc(NOlap::NDataSharing::NEvents::TEvAckFinishFromInitiator, Handle);
         HFunc(NColumnShard::TEvPrivate::TEvAskTabletDataAccessors, Handle);
+        HFunc(NColumnShard::TEvPrivate::TEvAskTabletDictionaryEntries, Handle);
         HFunc(NColumnShard::TEvPrivate::TEvAskColumnData, Handle);
         HFunc(TEvTxProxySchemeCache::TEvWatchNotifyUpdated, Handle);
         HFunc(TEvTxProxySchemeCache::TEvWatchNotifyUnavailable, Handle);
@@ -2054,6 +2146,7 @@ void TColumnShard::Enqueue(STFUNC_SIG) {
         HFunc(TEvPrivate::TEvTieringModified, HandleInit);
         HFunc(TEvPrivate::TEvNormalizerResult, Handle);
         HFunc(TEvPrivate::TEvAskTabletDataAccessors, Handle);
+        HFunc(TEvPrivate::TEvAskTabletDictionaryEntries, Handle);
         HFunc(TEvTxProxySchemeCache::TEvWatchNotifyUpdated, Handle);
         HFunc(TEvTxProxySchemeCache::TEvWatchNotifyUnavailable, Handle);
         HFunc(TEvColumnShard::TEvNotifyTxCompletion, Handle);

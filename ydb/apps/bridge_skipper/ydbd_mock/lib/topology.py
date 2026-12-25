@@ -290,6 +290,15 @@ class Topology:
         with open(path) as f:
             return Topology.from_yaml(f.read())
 
+    @staticmethod
+    def load_for_cleanup(path: str) -> "Topology":
+        # Old run directories may have duplicate node labels. PID paths depend only on pile names.
+        with open(path) as f:
+            data = yaml.safe_load(f) or {}
+        if isinstance(data, dict):
+            data.pop("label_format", None)
+        return Topology.from_dict(data)
+
     def to_dict(self) -> dict:
         out = {
             "cluster_name": self.cluster_name,

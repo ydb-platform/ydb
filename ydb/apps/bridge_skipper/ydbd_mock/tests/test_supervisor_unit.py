@@ -175,6 +175,33 @@ class PidIdentityTest(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(supervisor.pid_alive(mine.pid), "down must stop the pile's own process")
 
+    def test_legacy_duplicate_labels_allow_down_and_fresh_replacement(self):
+        saved = self.cluster.path("topology.yaml")
+        with open(saved, "w") as f:
+            f.write('piles: [pile1, pile2]\nnodes_per_pile: 1\nlabel_format: "node-{n}"\n')
+        mine = self.spawn(*self.mock_argv("pile1"))
+        stranger = self.spawn()
+        self.write_pid("pile1", mine.pid)
+        self.write_pid("pile2", stranger.pid)
+        parser = supervisor.build_parser()
+        invalid = parser.parse_args(["up", "--fresh", "--topology", saved])
+        with self.assertRaisesRegex(supervisor.TopologyError, "duplicate node label"):
+            supervisor.cmd_up(self.cluster, invalid)
+        incoming = self.cluster.path("fixed.yaml")
+        Topology(["a", "b"], 1).save(incoming)
+        args = parser.parse_args(["up", "--fresh", "--topology", incoming])
+        with self.assertRaisesRegex(supervisor.SupervisorError, "already running"):
+            supervisor.cmd_up(self.cluster, args)
+        supervisor.cmd_down(self.cluster, argparse.Namespace())
+        self.assertFalse(supervisor.pid_alive(mine.pid))
+        self.assertIsNone(stranger.poll())
+        with self.assertRaisesRegex(supervisor.TopologyError, "duplicate node label"):
+            self.cluster.piles()
+        with mock.patch.object(self.cluster, "spawn"), mock.patch.object(
+                self.cluster, "wait_responsive"), mock.patch.object(supervisor, "_print"):
+            supervisor.cmd_up(self.cluster, args)
+        self.assertEqual(self.cluster.piles(), ["a", "b"])
+
     def test_kill_stop_and_cont_refuse_a_stranger(self):
         stranger = self.spawn()
         self.write_pid("pile1", stranger.pid)

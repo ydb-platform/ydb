@@ -33,9 +33,9 @@ The client sends an HTTP/2 PING frame and waits for an acknowledgment. The peer 
 
 The Go SDK enables keepalive by default. After 10 seconds without receiving data on the connection, gRPC sends a PING. If it receives nothing from the server for another 10 seconds, gRPC closes the connection.
 
-Suppose a query has a one-minute deadline and the network stops delivering packets just after the client receives the first batch of results. Reading the next batch may fail with an `Unavailable` error about 20 seconds later. If the connection fails with only 5 seconds left before the query deadline, the client may stop waiting before gRPC sends the PING. To apply the deadline when reading results, pass the same `ctx` with the deadline to `Query`, `NextResultSet`, and `NextRow`.
+Suppose you set a one-minute query deadline and stream the results of `s.Query` inside the `db.Query().Do` callback. The network stops delivering packets just after the client receives the first batch of results. Reading the next batch may fail with an `Unavailable` error about 20 seconds later. If the connection fails with only 5 seconds left before the query deadline, the client may stop waiting before gRPC sends the PING. To apply the deadline when reading results, pass the same `ctx` with the deadline to `s.Query`, `NextResultSet`, and `NextRow`.
 
-With `query.WithIdempotent()`, the SDK may retry the operation if the `db.Query().Do` callback returns `Unavailable`. If the retry succeeds, `Do` returns `nil`. To exclude time spent on retries, measure the time from the last batch to the first read error inside the callback.
+With `query.WithIdempotent()`, the SDK may retry the operation if the callback returns `Unavailable`. On each retry, the SDK runs the entire callback again. This means you may process the same rows more than once. If the retry succeeds, `Do` returns `nil`.
 
 Shorter intervals generate more traffic. If the PING timeout is too short, a temporary network delay can cause gRPC to close a healthy connection.
 

@@ -195,7 +195,7 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
             const auto& join = static_cast<const TJoinOptimizerNode&>(*node);
             return std::make_shared<TJoinOptimizerNodeInternal>(TOptimizerStatistics{},
                 self(self, join.LeftArg), self(self, join.RightArg), join.JoinType,
-                join.JoinAlgo, join.LeftAny, join.RightAny);
+                TJoinImplementation{join.JoinAlgo}, join.LeftAny, join.RightAny);
         };
         return MaterializeJoinTree(graph, std::static_pointer_cast<TJoinOptimizerNodeInternal>(order(order, root)));
     }

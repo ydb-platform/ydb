@@ -9,14 +9,14 @@ namespace NKikimr::NKqp {
 
 // A property instance holds search-wide configuration. Its TState describes
 // one plan on a frontier. Each call to Bind supplies rules for one oriented
-// cut and algorithm, before either child plan has been chosen.
+// cut and implementation, before either child plan has been chosen.
 //
 // For example, a grace join on A.x = C.x AND B.y = C.y can bind one rule
 // for hashing on x and another for y. Each rule has its own pair of input
 // requirements. Both enforce the same predicates.
 
 // A bound rule can reject a child before pairing (Accepts). Here Covers(a, b)
-// only promises that a can replace b for this input of this algorithm.
+// only promises that a can replace b for this input of this implementation.
 // For example, a map join can ignore the build side's partitioning.
 template <class TInput, class TState>
 concept CJoinInput = requires(const TInput& input, const TState& a, const TState& b) {
@@ -44,14 +44,14 @@ concept CJoinRule = requires(const TRule& rule, const TState& left, const TState
 
 // Seed initializes a leaf. At the group level Covers(a, b) must hold for
 // every future consumer of b, at no extra cost. Bind visits zero or more
-// rules synchronously for one oriented cut and one join algorithm.
+// rules synchronously for one oriented cut and one join implementation.
 template <class TProperty, class TOrientation>
 concept CJoinProperty = requires(const TProperty& property, const TOptimizerStatistics& leaf,
                                  const typename TProperty::TState& a, const typename TProperty::TState& b,
-                                 const TOrientation& inputs, EJoinAlgoType algo) {
+                                 const TOrientation& inputs, TJoinImplementation impl) {
     { property.Seed(leaf) } -> std::same_as<typename TProperty::TState>;
     { property.Covers(a, b) } -> std::same_as<bool>;
-    { property.Bind(inputs, algo, [](const CJoinRule<typename TProperty::TState> auto&) {}) } -> std::same_as<void>;
+    { property.Bind(inputs, impl, [](const CJoinRule<typename TProperty::TState> auto&) {}) } -> std::same_as<void>;
 };
 
 } // namespace NKikimr::NKqp

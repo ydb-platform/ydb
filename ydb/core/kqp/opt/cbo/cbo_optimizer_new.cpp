@@ -15,6 +15,7 @@
 
 const TString& ToString(NKikimr::NKqp::EJoinKind);
 const TString& ToString(NKikimr::NKqp::EJoinAlgoType);
+const TString& ToString(NKikimr::NKqp::EJoinPreparation);
 
 namespace NKikimr::NKqp {
 
@@ -114,6 +115,9 @@ void TJoinOptimizerNode::Print(std::stringstream& stream, int ntabs) {
     }
 
     stream << "Join: (" << ToString(JoinType) << "," << ToString(JoinAlgo);
+    if (Preparation != EJoinPreparation::None) {
+        stream << "," << ToString(Preparation);
+    }
     if (LeftAny) {
         stream << ",LeftAny";
     }

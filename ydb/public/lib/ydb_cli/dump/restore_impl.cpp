@@ -29,6 +29,7 @@
 #include <library/cpp/threading/future/core/future.h>
 
 #include <util/folder/iterator.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/deque.h>
 #include <util/generic/guid.h>
 #include <util/generic/hash.h>
@@ -1548,14 +1549,31 @@ TRestoreResult TRestoreClient::CheckSecretExistence(const TString& secretName, c
 TRestoreResult TRestoreClient::CheckSecretsAndRewriteTheirPathsIfNeeded(TString& query, const TString& dbRestoreRoot,
     const TFsPath& fsPath, const TLog* log, NQuery::TQueryClient& queryClient)
 {
-    auto secretSettings = GetSecretSettings(query);
-    RewriteSecretSettings(secretSettings, GetDatabase(query), dbRestoreRoot);
+    NYql::TIssues issues;
+    auto secretSettings = GetSecretSettings(query, issues);
+    if (!issues.Empty()) {
+        return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
+    }
+    TString restoreDatabase = NormalizePath(TString(DriverConfig.GetDatabase()));
+    if (!restoreDatabase.StartsWith('/')
+        && AnyOf(secretSettings, [](const auto& setting) { return setting.Name == "INITIAL_TOKEN_SECRET_PATH"; }))
+    {
+        if (auto result = FindClusterRootPath(); !result.IsSuccess()) {
+            return result;
+        }
+        restoreDatabase = Join('/', ClusterRootPath, restoreDatabase);
+    }
+    RewriteSecretSettings(secretSettings, GetDatabase(query), dbRestoreRoot, NormalizePath(restoreDatabase));
     for (const auto& secretSetting : secretSettings) {
+        // Restoring an IAM source only requires access to the initial token.
+        // Probing its existence with GRANT would require additional privileges.
+        if (secretSetting.Name == "INITIAL_TOKEN_SECRET_PATH") {
+            continue;
+        }
         if (auto result = CheckSecretExistence(secretSetting.Value, log, queryClient); !result.IsSuccess()) {
             return Result<TRestoreResult>(fsPath.GetPath(), std::move(result));
         }
     }
-    NYql::TIssues issues;
     if (!RewriteQuerySecrets(query, secretSettings, issues)) {
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
     }

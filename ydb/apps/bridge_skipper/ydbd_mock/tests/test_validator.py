@@ -95,6 +95,26 @@ class NameAndSuspendedChecksTest(Case):
         self.assertState(run(state, failover("pile2")), [S, D], 0, 0, 5, sync={1: 5})
         self.assertState(run(state, rejoin("pile2")), [S, N1], 0, 0, 5, sync={1: 3})
 
+    def test_disconnect_with_source_loss_restarts_unfinished_sync(self):
+        for stage in (N1, N2):
+            with self.subTest(stage=stage):
+                state = st([S, stage, X, S], generation=4, sync={1: 2, 2: 3})
+                tracker = model.SyncTracker()
+                tracker.reset_from(state)
+                tracker.stage[1] = model.Stage.SYNCED
+                tracker.bsc_cleared[1] = True
+                self.assertTrue(tracker.done(1))
+
+                result = run(state, [("pile3", DISC), ("pile4", DISC)], names=NAMES3 + ["pile4"])
+                self.assertState(result, [S, stage, D, D], 0, 0, 5, sync={1: 5, 2: 5, 3: 5})
+                tracker.on_commit(state, result.state)
+                self.assertEqual(tracker.stage[1], model.Stage.BLOCKS)
+                self.assertFalse(tracker.bsc_cleared[1])
+
+    def test_disconnect_of_suspended_pile_keeps_unfinished_sync(self):
+        state = st([S, N2, X], generation=4, sync={1: 2, 2: 3})
+        self.assertState(run(state, failover("pile3")), [S, N2, D], 0, 0, 5, sync={1: 2, 2: 5})
+
     def test_update_of_a_suspended_pile_prints_one_based_id(self):
         self.assertError(run(st([S, X]), [("pile2", SYNC)]),
                          model.BAD_REQUEST, "cannot update suspended pile: 2")

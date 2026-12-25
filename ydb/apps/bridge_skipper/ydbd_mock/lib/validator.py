@@ -201,4 +201,10 @@ def validate_update(
     for index, state in requested.items():
         if current.stored(index) == Stored.SUSPENDED and state == model.PUB_DISCONNECTED:
             new_state.sync[index] = new_state.generation
+    # BSC may still report progress from a source that no longer receives writes.
+    if any(current.stored(i) == Stored.SYNCHRONIZED and new_per_pile[i] in (Stored.DISCONNECTED, Stored.SUSPENDED)
+           for i in range(current.num_piles())):
+        for i, state in enumerate(new_per_pile):
+            if state in (Stored.NOT_SYNCHRONIZED_1, Stored.NOT_SYNCHRONIZED_2):
+                new_state.sync[i] = new_state.generation
     return Validation(state=new_state)

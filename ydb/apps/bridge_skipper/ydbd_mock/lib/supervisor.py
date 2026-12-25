@@ -13,6 +13,7 @@ Run directory (YDBD_MOCK_RUN_DIR, default ~/ydbd_mock_work/run):
 """
 import argparse
 import asyncio
+import copy
 import hashlib
 import heapq
 import ipaddress
@@ -124,6 +125,12 @@ class Cluster:
                 raise SupervisorError("no cluster in %s: run `cluster up` first" % self.run)
             self._topo = Topology.load(self.path("topology.yaml"))
         return self._topo
+
+    def for_cleanup(self) -> "Cluster":
+        # Keep the process-only view separate from the topology used to start or address nodes.
+        cluster = copy.copy(self)
+        cluster._topo = Topology.load_for_cleanup(self.path("topology.yaml"))
+        return cluster
 
     def piles(self) -> typing.List[str]:
         return list(self.topology.pile_names)
@@ -328,14 +335,14 @@ def cmd_up(cluster: Cluster, args) -> int:
     from ydb.apps.bridge_skipper.ydbd_mock.lib import instance
     instance.apply_overrides(topology, args.set or [])
     if os.path.exists(cluster.path("topology.yaml")):
-        piles_to_check = cluster.piles()
+        existing = cluster.for_cleanup()
     else:
         cluster._topo = topology
-        piles_to_check = topology.pile_names
-    for name in sorted(piles_to_check):
-        if cluster.alive(name):
+        existing = cluster
+    for name in sorted(existing.piles()):
+        if existing.alive(name):
             raise SupervisorError("pile %s is already running (pid %s); run `cluster down` first" % (
-                name, cluster.pid(name)))
+                name, existing.pid(name)))
     os.makedirs(run, exist_ok=True)
     for sub in ("pids", "logs", "state"):
         os.makedirs(cluster.path(sub), exist_ok=True)
@@ -389,10 +396,10 @@ def _remove_pid_file(cluster: Cluster, pile: str) -> None:
 
 
 def cmd_down(cluster: Cluster, args) -> int:
-    try:
-        piles = cluster.piles()
-    except SupervisorError:
+    if not os.path.exists(cluster.path("topology.yaml")):
         return 0
+    cluster = cluster.for_cleanup()
+    piles = cluster.piles()
     ours = {p: cluster.pid(p) for p in piles if cluster.alive(p)}   # never a stranger behind a stale pid file
     for pid in ours.values():
         _signal(pid, signal.SIGCONT)

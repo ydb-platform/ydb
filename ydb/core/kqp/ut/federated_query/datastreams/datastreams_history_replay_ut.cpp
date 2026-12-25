@@ -30,10 +30,8 @@ public:
         config.MutableFeatureFlags()->SetEnableStreamingQueriesPqSinkDeduplication(true);
         config.MutableFeatureFlags()->SetEnableSharedReadingInStreamingQueries(sharedReading);
         config.MutableFeatureFlags()->SetEnableSharedReadingStructuredJsonParsing(sharedReading);
-        if (readFrom) {
-            config.MutableFeatureFlags()->SetEnableStreamingQueryReadFrom(true);
-            config.MutableFeatureFlags()->SetEnableStreamingQueryDisposition(false);
-        }
+        config.MutableFeatureFlags()->SetEnableStreamingQueryReadFrom(readFrom);
+        config.MutableFeatureFlags()->SetEnableStreamingQueryDisposition(!readFrom);
         config.MutableTableServiceConfig()->SetEnableWatermarks(true);
         config.MutableTableServiceConfig()->SetEnableWatermarksAdvanced(true);
         if (sharedReading) {

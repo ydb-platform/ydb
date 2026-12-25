@@ -4708,7 +4708,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     }
 
     Y_UNIT_TEST_F(StreamingQueryDisposition, TStreamingWithSchemaSecretsTestFixture) {
-        SetupAppConfig().MutableFeatureFlags()->SetEnableStreamingQueryDisposition(true);
+        auto* featureFlags = SetupAppConfig().MutableFeatureFlags();
+        featureFlags->SetEnableStreamingQueryDisposition(true);
+        featureFlags->SetEnableStreamingQueryReadFrom(false);
 
         constexpr char inputTopicName[] = "createStreamingQueryDispositionInputTopic";
         constexpr char outputTopicName[] = "createStreamingQueryDispositionOutputTopic";

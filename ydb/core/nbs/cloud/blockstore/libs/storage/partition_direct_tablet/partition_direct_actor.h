@@ -184,6 +184,7 @@ private:
     void DefaultSignalTabletActive(const NActors::TActorContext& ctx) override;
 
     void CleanupResources(const NActors::TActorContext& ctx);
+    void RegisterFrontendVolume(const NActors::TActorContext& ctx);
     void UnregisterFrontendVolume(const NActors::TActorContext& ctx);
     void DetachEndpointAddDie(const NActors::TActorContext& ctx);
 
@@ -206,6 +207,8 @@ private:
 
     // Publish volume identity without changing the tablet health state.
     void ReportDiskId(const NActors::TActorContext& ctx);
+
+    [[nodiscard]] TString GetDDiskPoolName() const;
 
     void AllocateDDiskBlockGroup(const NActors::TActorContext& ctx);
 

@@ -136,7 +136,7 @@ void TPartitionActor::StartCleanupActor(
         .Generation = Executor()->Generation(),
         .DiskId = VolumeConfig.GetDiskId(),
         .Connections = std::move(connections),
-        .DDiskPoolName = StorageConfig->GetDDiskPoolName(),
+        .DDiskPoolName = GetDDiskPoolName(),
         .PersistentBufferDDiskPoolName =
             StorageConfig->GetPersistentBufferDDiskPoolName(),
         .DirectBlockGroupsCount = DefaultVolumeDirectBlockGroupCount,

@@ -1,0 +1,134 @@
+import json
+import unittest
+from contextlib import ExitStack
+
+import grpc
+import ydb
+
+from ydb.public.api.grpc import ydb_table_v1_pb2_grpc
+from ydb.public.api.protos import ydb_table_pb2
+from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
+    AUTH,
+    DESTINATION,
+    REPLICATION_CONSUMER,
+    RPC_TIMEOUT,
+    SOURCE,
+    TIMEOUT,
+    WRITES_DISABLED,
+    database,
+    describe_replication,
+    query,
+    set_client_modifications,
+    wait_for_replication_drain,
+)
+from ydb.tests.library.common.wait_for import wait_for
+
+REPLICATION = f"{DESTINATION}/replication"
+REPLICATOR = "replicator@builtin"
+TABLE = f"{SOURCE}/items"
+
+
+class TestDropReplication(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        source_endpoint, self.source_driver, self.source_monitors = stack.enter_context(database(SOURCE))
+        destination_endpoint, self.destination_driver, _ = stack.enter_context(database(DESTINATION))
+        self.source = stack.enter_context(ydb.QuerySessionPool(self.source_driver))
+        self.destination = stack.enter_context(ydb.QuerySessionPool(self.destination_driver))
+        self.source_channel = stack.enter_context(grpc.insecure_channel(source_endpoint))
+        self.destination_channel = stack.enter_context(grpc.insecure_channel(destination_endpoint))
+
+        query(self.source, "CREATE TABLE items (id Uint64 NOT NULL, PRIMARY KEY (id));")
+        query(self.source, "UPSERT INTO items (id) VALUES (1u);")
+        self.assertFalse(self.source_changefeeds())
+
+        query(
+            self.source,
+            f"GRANT 'ydb.database.connect', 'ydb.generic.list' ON `{SOURCE}` TO `{REPLICATOR}`;",
+        )
+        query(
+            self.source,
+            f"GRANT 'ydb.granular.alter_schema', 'ydb.granular.select_row' ON `{TABLE}` TO `{REPLICATOR}`;",
+        )
+
+        connection = json.dumps(f"grpc://{source_endpoint}/?database={SOURCE}")
+        query(
+            self.destination,
+            f"CREATE ASYNC REPLICATION `{REPLICATION}` FOR `{SOURCE}` AS `{DESTINATION}` "
+            f'WITH (CONNECTION_STRING = {connection}, TOKEN = "{REPLICATOR}", '
+            'CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE);',
+        )
+        self.assertTrue(wait_for(self.replication_ready, timeout_seconds=TIMEOUT), "Replication did not initialize")
+        (self.replication_feed,) = self.source_changefeeds()
+        self.cdc_topic = f"{TABLE}/{self.replication_feed}"
+        self.assertIn(REPLICATION_CONSUMER, self.cdc_consumers())
+
+    def source_changefeeds(self):
+        table = ydb_table_v1_pb2_grpc.TableServiceStub(self.source_channel)
+        operation = table.DescribeTable(
+            ydb_table_pb2.DescribeTableRequest(path=TABLE),
+            metadata=AUTH + (("x-ydb-database", SOURCE),),
+            timeout=RPC_TIMEOUT,
+        ).operation
+        self.assertTrue(operation.ready, operation)
+        ydb.issues._process_response(operation)
+        result = ydb_table_pb2.DescribeTableResult()
+        self.assertTrue(operation.result.Unpack(result), operation)
+        return {feed.name for feed in result.changefeeds}
+
+    def cdc_consumers(self):
+        return {consumer.name for consumer in self.source_driver.topic_client.describe_topic(self.cdc_topic).consumers}
+
+    def replication_ready(self):
+        try:
+            rows = query(self.destination, "SELECT id FROM items;")[0].rows
+        except (ydb.SchemeError, ydb.NotFound):
+            return False
+        return [row.id for row in rows] == [1]
+
+    def row_ids(self, pool, table):
+        return [row.id for row in query(pool, f"SELECT id FROM `{table}` ORDER BY id;")[0].rows]
+
+    def drop_replication(self, *, force=False):
+        suffix = " FORCE" if force else ""
+        query(self.destination, f"DROP ASYNC REPLICATION `{REPLICATION}`{suffix};", timeout=TIMEOUT)
+        listing = self.destination_driver.scheme_client.list_directory(
+            DESTINATION, settings=ydb.BaseRequestSettings().with_timeout(RPC_TIMEOUT)
+        )
+        self.assertNotIn("replication", {child.name for child in listing.children})
+
+    def describe_replication(self):
+        return describe_replication(self.destination_channel, DESTINATION, REPLICATION)
+
+    def complete_replication(self):
+        query(
+            self.destination,
+            f'ALTER ASYNC REPLICATION `{REPLICATION}` SET (STATE = "DONE", FAILOVER_MODE = "FORCE");',
+            timeout=TIMEOUT,
+        )
+        self.assertTrue(
+            wait_for(lambda: self.describe_replication().WhichOneof("state") == "done", timeout_seconds=TIMEOUT)
+        )
+
+    def test_drop_cleans_source_after_replication_completion(self):
+        self.complete_replication()
+        self.drop_replication()
+        self.assertFalse(self.source_changefeeds())
+        with self.assertRaises((ydb.SchemeError, ydb.NotFound)):
+            self.source_driver.topic_client.describe_topic(self.cdc_topic)
+        query(self.source, "UPSERT INTO items (id) VALUES (2u);")
+        self.assertEqual(self.row_ids(self.source, "items"), [1, 2])
+
+    def test_switchover_force_drop_preserves_source_artifacts(self):
+        forward = self.describe_replication()
+        set_client_modifications(self.source_channel, SOURCE, self.source_monitors, enabled=False)
+        wait_for_replication_drain(self.source_channel, self.source_monitors, self.source_driver, forward.items)
+        self.complete_replication()
+        self.drop_replication(force=True)
+
+        self.assertEqual(self.source_changefeeds(), {self.replication_feed})
+        self.assertIn(REPLICATION_CONSUMER, self.cdc_consumers())
+        with self.assertRaisesRegex(ydb.PreconditionFailed, WRITES_DISABLED):
+            query(self.source, "UPSERT INTO items (id) VALUES (2u);")
+        self.assertEqual(self.row_ids(self.source, "items"), [1])

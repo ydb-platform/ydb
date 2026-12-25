@@ -94,7 +94,7 @@ class TSecretResolver: public TActorBootstrapped<TSecretResolver> {
 
     template <typename... Args>
     void Reply(Args&&... args) {
-        Send(Parent, new TEvPrivate::TEvResolveSecretResult(ReplicationId, std::forward<Args>(args)...), 0, Cookie);
+        Send(Parent, NActors::NewEvent<TEvPrivate::TEvResolveSecretResult>(ReplicationId, std::forward<Args>(args)...), 0, Cookie);
         PassAway();
     }
 

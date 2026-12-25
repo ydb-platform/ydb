@@ -1238,7 +1238,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             {"error", error},
         );
 
-        Send(ReplyTo, new TEvPrivate::TEvImportSchemeReady(ImportInfo->Id, ItemIdx, success, error));
+        Send(ReplyTo, NActors::NewEvent<TEvPrivate::TEvImportSchemeReady>(ImportInfo->Id, ItemIdx, success, error));
         PassAway();
     }
 
@@ -1774,7 +1774,7 @@ class TSchemaMappingGetter : public TGetterFromS3<TSchemaMappingGetter> {
             {"error", error},
         );
 
-        Send(ReplyTo, new TEvPrivate::TEvImportSchemaMappingReady(ImportInfo->Id, success, error));
+        Send(ReplyTo, NActors::NewEvent<TEvPrivate::TEvImportSchemaMappingReady>(ImportInfo->Id, success, error));
         PassAway();
     }
 

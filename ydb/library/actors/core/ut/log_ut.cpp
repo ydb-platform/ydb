@@ -6,6 +6,7 @@
 #include <ydb/library/actors/struct_log/log_sink.h>
 #include <ydb/library/actors/struct_log/structured_message.h>
 
+#include <ydb/library/actors/core/event_bundle.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 
@@ -347,6 +348,33 @@ Y_UNIT_TEST_SUITE(TLoggerActorTest) {
         }
 
         return messages.size();
+    }
+
+    Y_UNIT_TEST(LogBufferChargesDetachedEnvelopeUntilPop) {
+        TLoggerCounters counters(MakeIntrusive<TDynamicCounters>());
+        const TString line = "short";
+        const size_t plain = sizeof(TEvLog) + line.size();
+        const size_t bundled = plain + NEventBundle::AlignOffset(NEventBundle::PrefixSize, alignof(TEvLog));
+        auto settings = BufferSettings(bundled - 1);
+        TLogBuffer buffer(counters, *settings);
+        auto enqueue = [&] {
+            auto event = MakeBundled<TEvLog>({.Recipient = {}}, EPriority::PRI_DEBUG, 0, line);
+            auto payload = event->Release<TEvLog>();
+            event.reset();
+            buffer.AddLog(payload.Release());
+        };
+        enqueue();
+        UNIT_ASSERT(buffer.IsEmpty());
+        UNIT_ASSERT_VALUES_EQUAL(buffer.GetIgnoredCount(), 1);
+        settings->BufferSizeLimitBytes = bundled;
+        enqueue();
+        UNIT_ASSERT(!buffer.IsEmpty());
+        delete buffer.Pop();
+        settings->BufferSizeLimitBytes = plain;
+        buffer.AddLog(new TEvLog(EPriority::PRI_DEBUG, 0, line));
+        UNIT_ASSERT(!buffer.IsEmpty());
+        delete buffer.Pop();
+        UNIT_ASSERT_VALUES_EQUAL(buffer.GetIgnoredCount(), 1);
     }
 
     Y_UNIT_TEST(ShouldUseLogBufferWhenOverloaded) {

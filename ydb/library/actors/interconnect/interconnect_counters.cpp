@@ -548,11 +548,12 @@ namespace {
             MetricsAggregationLabel = MetricPeerLabel;
             MetricsAggregationPeer = *HumanFriendlyPeerHostName;
             MetricsAggregationRegistered = true;
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>(Common, MetricsAggregationLabel, MetricsAggregationPeer);
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateConnected>(Common, MetricsAggregationLabel, MetricsAggregationPeer, ConnectedValue);
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateClockSkew>(Common, MetricsAggregationLabel, MetricsAggregationPeer, ClockSkewValue);
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending>(
-                Common, MetricsAggregationLabel, MetricsAggregationPeer, RdmaRetryWatchdogPendingValue);
+            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>(
+                Common, MetricsAggregationLabel, MetricsAggregationPeer, NInterconnectMetricsAggregator::TPeerState{
+                    .Connected = ConnectedValue,
+                    .ClockSkew = ClockSkewValue,
+                    .RdmaRetryWatchdogPending = RdmaRetryWatchdogPendingValue,
+                });
         }
 
     private:
@@ -1104,13 +1105,12 @@ namespace {
             MetricsAggregationLabel_ = MetricPeerLabel_;
             MetricsAggregationPeer_ = *HumanFriendlyPeerHostName;
             MetricsAggregationRegistered_ = true;
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>(Common, MetricsAggregationLabel_, MetricsAggregationPeer_);
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateConnected>(Common,
-                MetricsAggregationLabel_, MetricsAggregationPeer_, ConnectedValue_);
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateClockSkew>(Common,
-                MetricsAggregationLabel_, MetricsAggregationPeer_, ClockSkewValue_);
-            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending>(
-                Common, MetricsAggregationLabel_, MetricsAggregationPeer_, RdmaRetryWatchdogPendingValue_);
+            SendMetricsAggregationEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>(
+                Common, MetricsAggregationLabel_, MetricsAggregationPeer_, NInterconnectMetricsAggregator::TPeerState{
+                    .Connected = ConnectedValue_,
+                    .ClockSkew = ClockSkewValue_,
+                    .RdmaRetryWatchdogPending = RdmaRetryWatchdogPendingValue_,
+                });
         }
 
     private:

@@ -63,7 +63,7 @@ class TWorkerRegistar: public TActorBootstrapped<TWorkerRegistar> {
             Send(Parent, std::move(ev));
         }
 
-        Send(Parent, new TEvPrivate::TEvCompleteWorkerSet(ReplicationId, TargetId));
+        Send(Parent, NActors::NewEvent<TEvPrivate::TEvCompleteWorkerSet>(ReplicationId, TargetId));
 
         PassAway();
     }
@@ -344,7 +344,7 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
     if (replication->GetYdbProxy()) {
         for (const auto& actor : {StreamCreator, StreamRemover}) {
             if (actor) {
-                ctx.Send(actor, new TEvPrivate::TEvUpdateYdbProxy(replication->GetYdbProxy()));
+                ctx.Send(actor, NActors::NewEvent<TEvPrivate::TEvUpdateYdbProxy>(replication->GetYdbProxy()));
             }
         }
     }
@@ -353,7 +353,7 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
     case EStreamState::Creating:
         if (GetStreamName().empty()) {
             if (!NameAssignmentInProcess) {
-                ctx.Send(ctx.SelfID, new TEvPrivate::TEvAssignStreamName(replication->GetId(), GetId()));
+                ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvAssignStreamName>(replication->GetId(), GetId()));
                 NameAssignmentInProcess = true;
             }
             // TTxAssignStreamName progresses again once the name is set.

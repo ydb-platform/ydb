@@ -67,7 +67,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
         if (!Snapshot) {
             Snapshot = std::make_shared<const TDescribeResult::TResult>(std::move(Result));
         }
-        Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Sender, ReplicationId, Revision, cursor, std::move(Snapshot)));
+        Send(Parent, NActors::NewEvent<TEvPrivate::TEvDescribeTargetsResult>(Sender, ReplicationId, Revision, cursor, std::move(Snapshot)));
         PassAway();
     }
 
@@ -91,7 +91,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
             return Reply();
         }
         // A waiter out of time gets the stats collected so far.
-        Send(Parent, new TEvPrivate::TEvDescribeTargetsResult(Waiters.at(tag - 1), ReplicationId, Revision, std::nullopt,
+        Send(Parent, NActors::NewEvent<TEvPrivate::TEvDescribeTargetsResult>(Waiters.at(tag - 1), ReplicationId, Revision, std::nullopt,
             GetSnapshot(), true));
     }
 
@@ -740,7 +740,7 @@ public:
                 {
                     // A replayed caller may have less time than the describer: it enforces the caller's deadline.
                     if (Carry) {
-                        ctx.Send(describer, new TEvPrivate::TEvJoinTargetDescriber(Sender, carry.Deadline));
+                        ctx.Send(describer, NActors::NewEvent<TEvPrivate::TEvJoinTargetDescriber>(Sender, carry.Deadline));
                     }
                     info->Waiters.emplace_back(Sender, std::move(carry));
                     return;
@@ -750,7 +750,7 @@ public:
             for (const auto& describer : Replication->GetTargetDescribers()) {
                 if (auto* info = Self->TargetDescriberInfos.FindPtr(describer)) {
                     if (Carry) {
-                        ctx.Send(describer, new TEvPrivate::TEvJoinTargetDescriber(Sender, carry.Deadline));
+                        ctx.Send(describer, NActors::NewEvent<TEvPrivate::TEvJoinTargetDescriber>(Sender, carry.Deadline));
                     }
                     info->Queued.emplace_back(std::move(PubEv), std::move(carry));
                     return;

@@ -423,9 +423,9 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         }
 
         if (Failed) {
-            Send(Parent, new TEvPrivate::TEvDiscoveryTargetsResult(ReplicationId, std::move(Failed)));
+            Send(Parent, NActors::NewEvent<TEvPrivate::TEvDiscoveryTargetsResult>(ReplicationId, std::move(Failed)));
         } else {
-            Send(Parent, new TEvPrivate::TEvDiscoveryTargetsResult(ReplicationId, std::move(ToAdd), {}));
+            Send(Parent, NActors::NewEvent<TEvPrivate::TEvDiscoveryTargetsResult>(ReplicationId, std::move(ToAdd), TVector<ui64>{}));
         }
 
         PassAway();

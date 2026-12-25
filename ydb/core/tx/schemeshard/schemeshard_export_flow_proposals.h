@@ -48,7 +48,6 @@ THolder<TEvSchemeShard::TEvCancelTx> CancelPropose(
     TTxId backupTxId
 );
 
-NKikimrSchemeOp::TPathDescription DescribeExportPath(TSchemeShard* ss, const TPathId& pathId);
 TString ExportItemPathName(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
 TTableInfo*
 FindExportBackupPublication(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);

@@ -913,53 +913,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         UNIT_ASSERT(FileExists(MakeExportPath(basePath, "backup/Table/index/indexImplTable", "scheme.pb")));
     }
 
-    Y_UNIT_TEST(CancelExportWhileIndexIsWriteOnly) {
-        TTempDir tempDir;
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        ui64 txId = 100;
-        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
-        runtime.GetAppData().FeatureFlags.SetEnableIndexMaterialization(true);
-
-        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
-            Name: "Table"
-            Columns { Name: "key" Type: "Uint32" }
-            Columns { Name: "value" Type: "Utf8" }
-            KeyColumnNames: ["key"]
-        )");
-        env.TestWaitNotification(runtime, txId);
-        WriteRow(runtime, ++txId, "/MyRoot/Table", 0, 1, "row1");
-
-        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> backfill(runtime);
-        const auto buildId = ++txId;
-        TestBuildIndex(runtime, buildId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", "index", {"value"});
-        runtime.WaitFor("index backfill", [&] { return !backfill.empty(); });
-
-        const TString basePath = tempDir.Path();
-        const auto exportId = ++txId;
-        TestExport(runtime, exportId, "/MyRoot", Sprintf(R"(
-            ExportToFsSettings {
-              base_path: "%s"
-              include_index_data: true
-              items {
-                source_path: "/MyRoot/Table"
-                destination_path: "backup/Table"
-              }
-            }
-        )", basePath.c_str()));
-        env.TestWaitNotification(runtime, exportId);
-
-        const auto result = TestGetExport(runtime, exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
-        const auto& issues = result.GetResponse().GetEntry().GetIssues();
-        UNIT_ASSERT_VALUES_EQUAL(issues.size(), 1);
-        UNIT_ASSERT_STRING_CONTAINS(issues.Get(0).message(),
-            "Export schema expects index implementation table '/MyRoot/Table/index/indexImplTable' which is missing from export snapshot");
-        UNIT_ASSERT(!FileExists(MakeExportPath(basePath, "backup", "Table")));
-
-        backfill.Stop().Unblock();
-        env.TestWaitNotification(runtime, buildId);
-    }
-
     Y_UNIT_TEST(ShouldFailOnNonExistentBasePath) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

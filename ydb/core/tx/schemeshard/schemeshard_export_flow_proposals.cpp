@@ -74,7 +74,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CopyTablesPropose(
     return propose;
 }
 
-NKikimrSchemeOp::TPathDescription DescribeExportPath(TSchemeShard* ss, const TPathId& pathId) {
+static NKikimrSchemeOp::TPathDescription GetDescription(TSchemeShard* ss, const TPathId& pathId) {
     NKikimrSchemeOp::TDescribeOptions opts;
     opts.SetReturnPartitioningInfo(false);
     opts.SetReturnPartitionConfig(true);
@@ -82,8 +82,10 @@ NKikimrSchemeOp::TPathDescription DescribeExportPath(TSchemeShard* ss, const TPa
     opts.SetReturnIndexTableBoundaries(true);
     opts.SetShowPrivateTable(true);
 
-    const auto desc = DescribePath(ss, TlsActivationContext->AsActorContext(), pathId, opts);
-    return desc->GetRecord().GetPathDescription();
+    auto desc = DescribePath(ss, TlsActivationContext->AsActorContext(), pathId, opts);
+    auto record = desc->GetRecord();
+
+    return record.GetPathDescription();
 }
 
 static bool ValidateMaterializedIndexDescriptions(const NKikimrSchemeOp::TTableDescription& table, TString& error) {
@@ -96,7 +98,7 @@ static bool ValidateMaterializedIndexDescriptions(const NKikimrSchemeOp::TTableD
 }
 
 TConclusion<TVector<NBackup::TIndexMetadata>> PrepareIndexExportMetadata(TSchemeShard* ss, const TPathId& tablePathId, bool encrypted) {
-    const auto description = DescribeExportPath(ss, tablePathId);
+    const auto description = GetDescription(ss, tablePathId);
     const auto& table = description.GetTable();
     TString error;
     if (!ValidateMaterializedIndexDescriptions(table, error)) {
@@ -341,7 +343,7 @@ void FillPartitioning(
     NKikimrSchemeOp::TTableDescription& desc,
     const TPathId& exportItemPathId)
 {
-    auto copiedPath = DescribeExportPath(ss, exportItemPathId);
+    auto copiedPath = GetDescription(ss, exportItemPathId);
     const auto& copiedTable = copiedPath.GetTable();
 
     *desc.MutableSplitBoundary() = copiedTable.GetSplitBoundary();
@@ -358,17 +360,17 @@ void FillTableDescription(
         return;
     }
 
-    auto sourceDescription = DescribeExportPath(ss, sourcePath.Base()->PathId);
+    auto sourceDescription = GetDescription(ss, sourcePath.Base()->PathId);
     if (sourceDescription.HasTable()) {
         FillSetValForSequences(
             ss, *sourceDescription.MutableTable(), exportItemPath.Base()->PathId);
         FillPartitioning(ss, *sourceDescription.MutableTable(), exportItemPath.Base()->PathId);
         for (const auto& cdcStream : sourceDescription.GetTable().GetCdcStreams()) {
-            auto cdcPathDesc =  DescribeExportPath(ss, TPathId::FromProto(cdcStream.GetPathId()));
+            auto cdcPathDesc =  GetDescription(ss, TPathId::FromProto(cdcStream.GetPathId()));
             for (const auto& child : cdcPathDesc.GetChildren()) {
                 if (child.GetPathType() == NKikimrSchemeOp::EPathTypePersQueueGroup) {
                     *task.AddChangefeedUnderlyingTopics() =
-                        DescribeExportPath(ss, TPathId(child.GetSchemeshardId(), child.GetPathId()));
+                        GetDescription(ss, TPathId(child.GetSchemeshardId(), child.GetPathId()));
                 }
             }
         }

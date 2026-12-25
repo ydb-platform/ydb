@@ -488,15 +488,9 @@ private:
                     if (childPath.IsDeleted() || !childPath.IsTableIndex()) {
                         continue;
                     }
-                    const auto& indexInfo = Self->Indexes.at(childPathId);
-                    if (indexInfo->State != NKikimrSchemeOp::EIndexStateReady) {
+                    if (NBackup::RequiresIndexRebuild(Self->Indexes.at(childPathId)->Type)) {
                         continue;
                     }
-
-                    if (NBackup::RequiresIndexRebuild(indexInfo->Type)) {
-                        continue;
-                    }
-
                     for (const auto& [implTableName, implTablePathId] : childPath.Base()->GetChildren()) {
                         auto implTablePath = childPath.Child(implTableName);
                         if (implTablePath.IsDeleted() || NTableIndex::IsBuildImplTable(implTableName)) {
@@ -638,17 +632,6 @@ private:
         auto propose = BackupPropose(Self, txId, exportInfo, itemIdx, error);
         if (!propose) {
             return false;
-        }
-
-        if (NeedsIndexSchemaCheck(exportInfo, item)) {
-            const auto snapshot = TPath::Resolve(ExportItemPathName(Self, exportInfo, itemIdx), Self);
-            if (snapshot.IsResolved() && !snapshot.IsDeleted()) {
-                const auto& description = propose->Record.GetTransaction(0).GetBackup().GetTable();
-                if (auto issue = FindIndexSchemaMismatch(item, description, GetCopiedIndexTables(snapshot))) {
-                    error = std::move(*issue);
-                    return false;
-                }
-            }
         }
 
         item.SubState = ESubState::Proposed;
@@ -1183,109 +1166,6 @@ private:
         }
 
         return itemPath.Base()->PathId;
-    }
-
-    static bool NeedsIndexSchemaCheck(const TExportInfo& exportInfo, const TExportInfo::TItem& item) {
-        return (exportInfo.Kind == TExportInfo::EKind::S3 || exportInfo.Kind == TExportInfo::EKind::FS)
-            && exportInfo.IncludeIndexData
-            && item.SourcePathType == NKikimrSchemeOp::EPathTypeTable;
-    }
-
-    THashSet<TString> GetCopiedIndexTables(const TPath& snapshot) const {
-        THashSet<TString> paths;
-        for (const auto& [indexName, indexPathId] : snapshot.Base()->GetChildren()) {
-            const auto indexPath = snapshot.Child(indexName);
-            if (indexPath.IsDeleted() || !indexPath.IsTableIndex()) {
-                continue;
-            }
-            if (NBackup::RequiresIndexRebuild(Self->Indexes.at(indexPathId)->Type)) {
-                continue;
-            }
-
-            for (const auto& [implName, implPathId] : indexPath.Base()->GetChildren()) {
-                if (!indexPath.Child(implName).IsDeleted() && !NTableIndex::IsBuildImplTable(implName)) {
-                    paths.insert(JoinPath({indexName, implName}));
-                }
-            }
-        }
-        return paths;
-    }
-
-    static TMaybe<TString> FindIndexSchemaMismatch(const TExportInfo::TItem& item,
-        const NKikimrSchemeOp::TPathDescription& description, THashSet<TString> copiedIndexTables)
-    {
-        if (!description.HasTable()) {
-            return Nothing();
-        }
-
-        // Match the index layout advertised by the S3 uploader.
-        Ydb::Table::CreateTableRequest scheme;
-        try {
-            FillIndexDescription(scheme, description.GetTable());
-        } catch (const yexception& error) {
-            return TStringBuilder() << "Cannot describe indexes of table '" << item.SourcePathName << "': " << error.what();
-        }
-
-        for (const auto& index : NBackup::GetBackupIndexes(scheme)) {
-            for (const auto& implName : index.ImplTables) {
-                const auto relativePath = JoinPath({index.Name, TString(implName)});
-                if (!copiedIndexTables.erase(relativePath)) {
-                    return TStringBuilder() << "Export schema expects index implementation table '"
-                        << item.SourcePathName << '/' << relativePath << "' which is missing from export snapshot";
-                }
-            }
-        }
-
-        if (!copiedIndexTables.empty()) {
-            return TStringBuilder() << "Export schema is missing the index for implementation table '"
-                << item.SourcePathName << '/' << *copiedIndexTables.begin() << "' in export snapshot";
-        }
-
-        return Nothing();
-    }
-
-    TMaybe<TString> FindIndexSnapshotMismatch(const TExportInfo& exportInfo) const {
-        THashMap<ui32, THashSet<TString>> plannedIndexTables;
-        for (const auto& item : exportInfo.Items) {
-            if (item.ParentIdx != Max<ui32>()) {
-                plannedIndexTables[item.ParentIdx].insert(item.SourcePathName);
-            }
-        }
-
-        for (ui32 itemIdx : xrange(exportInfo.Items.size())) {
-            const auto& item = exportInfo.Items[itemIdx];
-            if (!IsPathTypeTable(item)) {
-                continue;
-            }
-
-            const auto snapshot = TPath::Resolve(ExportItemPathName(Self, exportInfo, itemIdx), Self);
-            if (!snapshot.IsResolved() || snapshot.IsDeleted()) {
-                return TStringBuilder() << "Export snapshot is missing table '" << item.SourcePathName << "'";
-            }
-
-            auto& planned = plannedIndexTables[itemIdx];
-            auto copiedIndexTables = GetCopiedIndexTables(snapshot);
-            for (const auto& relativePath : copiedIndexTables) {
-                if (!planned.erase(relativePath)) {
-                    return TStringBuilder() << "Unexpected index implementation table '"
-                        << item.SourcePathName << '/' << relativePath << "' in export snapshot";
-                }
-            }
-
-            if (!planned.empty()) {
-                return TStringBuilder() << "Export snapshot is missing index implementation table '"
-                    << item.SourcePathName << '/' << *planned.begin() << "'";
-            }
-
-            if (NeedsIndexSchemaCheck(exportInfo, item)) {
-                const auto description = DescribeExportPath(Self, item.SourcePathId);
-                if (auto issue = FindIndexSchemaMismatch(item, description, std::move(copiedIndexTables))) {
-                    return issue;
-                }
-            }
-        }
-
-        return Nothing();
     }
 
     TTxId GetActiveCopyingTxId(const TExportInfo& exportInfo) {
@@ -2097,19 +1977,8 @@ private:
                 return;
             }
 
-            exportInfo->WaitTxId = InvalidTxId;
-
-            if (exportInfo->IncludeIndexData) {
-                if (auto issue = FindIndexSnapshotMismatch(*exportInfo)) {
-                    exportInfo->Issue = std::move(*issue);
-                    exportInfo->State = EState::Cancelled;
-                    exportInfo->EndTime = TAppData::TimeProvider->Now();
-                    Self->EraseEncryptionKey(db, *exportInfo);
-                    break;
-                }
-            }
-
             exportInfo->State = EState::Transferring;
+            exportInfo->WaitTxId = InvalidTxId;
             TVector<ui32> schemeItems;
             TDeque<ui32> tables;
             for (ui32 itemIdx : xrange(exportInfo->Items.size())) {

@@ -263,7 +263,7 @@ struct TSqsEvents {
     struct TEvQueueQuotaRequest : public NActors::TEventLocal<TEvQueueQuotaRequest, EvQueueQuotaRequest> {
         TString Database;
         TString TopicPath;
-        NKikimrPQ::ESqsQuotaResource Resource = NKikimrPQ::SQS_QUOTA_RESOURCE_UNSPECIFIED;
+        NKikimrPQ::EYmqQuotaResource Resource = NKikimrPQ::YMQ_QUOTA_RESOURCE_UNSPECIFIED;
         ui32 Rate = 0; // requests per second
         TDuration Timeout = TDuration::Max();
     };

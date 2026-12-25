@@ -26,7 +26,7 @@ public:
     struct TRequest {
         NActors::TActorId Sender;
         ui64 Cookie = 0;
-        NKikimrPQ::ESqsQuotaResource Resource = NKikimrPQ::SQS_QUOTA_RESOURCE_UNSPECIFIED;
+        NKikimrPQ::EYmqQuotaResource Resource = NKikimrPQ::YMQ_QUOTA_RESOURCE_UNSPECIFIED;
         ui64 Rate = 0; // per second
         ui64 Amount = 0;
     };
@@ -34,7 +34,7 @@ public:
     struct TResponse {
         NActors::TActorId Recipient;
         ui64 Cookie = 0;
-        NKikimrPQ::ESqsQuotaResource Resource = NKikimrPQ::SQS_QUOTA_RESOURCE_UNSPECIFIED;
+        NKikimrPQ::EYmqQuotaResource Resource = NKikimrPQ::YMQ_QUOTA_RESOURCE_UNSPECIFIED;
         ui64 Amount = 0;
     };
 
@@ -61,9 +61,9 @@ private:
     };
 
     static void Refill(TBucket& bucket, TInstant now);
-    static void ProcessBucket(NKikimrPQ::ESqsQuotaResource resource, TBucket& bucket, TInstant now, std::vector<TResponse>& responses);
+    static void ProcessBucket(NKikimrPQ::EYmqQuotaResource resource, TBucket& bucket, TInstant now, std::vector<TResponse>& responses);
 
-    absl::flat_hash_map<NKikimrPQ::ESqsQuotaResource, TBucket> Buckets;
+    absl::flat_hash_map<NKikimrPQ::EYmqQuotaResource, TBucket> Buckets;
 };
 
 } // namespace NKikimr::NPQ

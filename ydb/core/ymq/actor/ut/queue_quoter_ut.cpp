@@ -17,7 +17,7 @@ namespace NKikimr::NSQS {
         using EResult = TEvQuota::TEvClearance::EResult;
 
         constexpr ui64 BalancerTabletId = 72075186224037900;
-        constexpr auto SendResource = NKikimrPQ::SQS_QUOTA_RESOURCE_SEND_MESSAGE;
+        constexpr auto SendResource = NKikimrPQ::YMQ_QUOTA_RESOURCE_SEND_MESSAGE;
 
         struct TBalancerState {
             enum class EMode {
@@ -71,7 +71,7 @@ namespace NKikimr::NSQS {
 
             void Handle(TEvPipeCache::TEvForward::TPtr& ev) {
                 UNIT_ASSERT_VALUES_EQUAL(ev->Get()->TabletId, BalancerTabletId);
-                const auto* request = dynamic_cast<const TEvPQ::TEvSqsQuotaRequest*>(ev->Get()->Ev.Get());
+                const auto* request = dynamic_cast<const TEvPQ::TEvYmqQuotaRequest*>(ev->Get()->Ev.Get());
                 UNIT_ASSERT(request);
                 ++State_->Requests;
                 State_->LastAmount = request->Record.GetAmount();
@@ -81,7 +81,7 @@ namespace NKikimr::NSQS {
                         State_->Quota -= amount;
                         // the balancer holds a request without quota
                         TActivationContext::Schedule(amount ? TDuration::MilliSeconds(1) : TDuration::MilliSeconds(100),
-                            new IEventHandle(ev->Sender, SelfId(), new TEvPQ::TEvSqsQuotaResponse(request->Record.GetResource(), amount), 0, ev->Cookie));
+                            new IEventHandle(ev->Sender, SelfId(), new TEvPQ::TEvYmqQuotaResponse(request->Record.GetResource(), amount), 0, ev->Cookie));
                         break;
                     }
                     case TBalancerState::EMode::Silent:
@@ -260,7 +260,7 @@ namespace NKikimr::NSQS {
             rates.SetFifoDeleteMessageRate(7);
             rates.SetFifoChangeMessageVisibilityRate(8);
 
-            const auto check = [&](EAction action, NKikimrPQ::ESqsQuotaResource resource, ui32 stdRate, ui32 fifoRate) {
+            const auto check = [&](EAction action, NKikimrPQ::EYmqQuotaResource resource, ui32 stdRate, ui32 fifoRate) {
                 for (const bool fifo : {false, true}) {
                     const auto quota = GetQueueQuota(action, fifo, config);
                     UNIT_ASSERT(quota);
@@ -268,13 +268,13 @@ namespace NKikimr::NSQS {
                     UNIT_ASSERT_VALUES_EQUAL_C(quota->Rate, fifo ? fifoRate : stdRate, action);
                 }
             };
-            check(EAction::SendMessage, NKikimrPQ::SQS_QUOTA_RESOURCE_SEND_MESSAGE, 1, 5);
-            check(EAction::SendMessageBatch, NKikimrPQ::SQS_QUOTA_RESOURCE_SEND_MESSAGE, 1, 5);
-            check(EAction::ReceiveMessage, NKikimrPQ::SQS_QUOTA_RESOURCE_RECEIVE_MESSAGE, 2, 6);
-            check(EAction::DeleteMessage, NKikimrPQ::SQS_QUOTA_RESOURCE_DELETE_MESSAGE, 3, 7);
-            check(EAction::DeleteMessageBatch, NKikimrPQ::SQS_QUOTA_RESOURCE_DELETE_MESSAGE, 3, 7);
-            check(EAction::ChangeMessageVisibility, NKikimrPQ::SQS_QUOTA_RESOURCE_CHANGE_MESSAGE_VISIBILITY, 4, 8);
-            check(EAction::ChangeMessageVisibilityBatch, NKikimrPQ::SQS_QUOTA_RESOURCE_CHANGE_MESSAGE_VISIBILITY, 4, 8);
+            check(EAction::SendMessage, NKikimrPQ::YMQ_QUOTA_RESOURCE_SEND_MESSAGE, 1, 5);
+            check(EAction::SendMessageBatch, NKikimrPQ::YMQ_QUOTA_RESOURCE_SEND_MESSAGE, 1, 5);
+            check(EAction::ReceiveMessage, NKikimrPQ::YMQ_QUOTA_RESOURCE_RECEIVE_MESSAGE, 2, 6);
+            check(EAction::DeleteMessage, NKikimrPQ::YMQ_QUOTA_RESOURCE_DELETE_MESSAGE, 3, 7);
+            check(EAction::DeleteMessageBatch, NKikimrPQ::YMQ_QUOTA_RESOURCE_DELETE_MESSAGE, 3, 7);
+            check(EAction::ChangeMessageVisibility, NKikimrPQ::YMQ_QUOTA_RESOURCE_CHANGE_MESSAGE_VISIBILITY, 4, 8);
+            check(EAction::ChangeMessageVisibilityBatch, NKikimrPQ::YMQ_QUOTA_RESOURCE_CHANGE_MESSAGE_VISIBILITY, 4, 8);
             UNIT_ASSERT(!GetQueueQuota(EAction::GetQueueAttributes, false, config));
             UNIT_ASSERT(!GetQueueQuota(EAction::CreateQueue, false, config));
         }

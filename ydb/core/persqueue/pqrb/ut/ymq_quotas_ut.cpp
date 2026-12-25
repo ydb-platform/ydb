@@ -6,8 +6,8 @@ namespace NKikimr::NPQ {
 
 namespace {
 
-constexpr auto Send = NKikimrPQ::SQS_QUOTA_RESOURCE_SEND_MESSAGE;
-constexpr auto Receive = NKikimrPQ::SQS_QUOTA_RESOURCE_RECEIVE_MESSAGE;
+constexpr auto Send = NKikimrPQ::YMQ_QUOTA_RESOURCE_SEND_MESSAGE;
+constexpr auto Receive = NKikimrPQ::YMQ_QUOTA_RESOURCE_RECEIVE_MESSAGE;
 
 TActorId Node(ui32 id) {
     return TActorId(id, "quoter");
@@ -159,9 +159,9 @@ Y_UNIT_TEST(BalancerAnswers) {
     // the balancer has no config yet, but quotas do not depend on it
     ui64 cookie = 0;
     const auto request = [&](ui64 amount) {
-        tc.Runtime->SendToPipe(tc.BalancerTabletId, tc.Edge, new TEvPQ::TEvSqsQuotaRequest(Send, 10, amount), 0, GetPipeConfigWithRetries(), TActorId(), ++cookie);
+        tc.Runtime->SendToPipe(tc.BalancerTabletId, tc.Edge, new TEvPQ::TEvYmqQuotaRequest(Send, 10, amount), 0, GetPipeConfigWithRetries(), TActorId(), ++cookie);
         TAutoPtr<IEventHandle> handle;
-        const auto* response = tc.Runtime->GrabEdgeEvent<TEvPQ::TEvSqsQuotaResponse>(handle, TDuration::Seconds(10));
+        const auto* response = tc.Runtime->GrabEdgeEvent<TEvPQ::TEvYmqQuotaResponse>(handle, TDuration::Seconds(10));
         UNIT_ASSERT(response);
         UNIT_ASSERT_VALUES_EQUAL(handle->Cookie, cookie);
         UNIT_ASSERT_EQUAL(response->Record.GetResource(), Send);

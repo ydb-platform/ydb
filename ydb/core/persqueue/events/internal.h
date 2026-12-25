@@ -256,8 +256,8 @@ struct TEvPQ {
         EvUnused,
         EvApplyReplicationConfig,
         EvReadBalancerChanged,
-        EvSqsQuotaRequest,
-        EvSqsQuotaResponse,
+        EvYmqQuotaRequest,
+        EvYmqQuotaResponse,
         EvEnd,
     };
 
@@ -2046,20 +2046,20 @@ struct TEvPQ {
         TEvTopicSqsActionMetrics() = default;
     };
 
-    struct TEvSqsQuotaRequest : TEventPB<TEvSqsQuotaRequest, NKikimrPQ::TEvSqsQuotaRequest, EvSqsQuotaRequest> {
-        TEvSqsQuotaRequest() = default;
+    struct TEvYmqQuotaRequest : TEventPB<TEvYmqQuotaRequest, NKikimrPQ::TEvYmqQuotaRequest, EvYmqQuotaRequest> {
+        TEvYmqQuotaRequest() = default;
 
-        TEvSqsQuotaRequest(NKikimrPQ::ESqsQuotaResource resource, ui64 rate, ui64 amount) {
+        TEvYmqQuotaRequest(NKikimrPQ::EYmqQuotaResource resource, ui64 rate, ui64 amount) {
             Record.SetResource(resource);
             Record.SetRate(rate);
             Record.SetAmount(amount);
         }
     };
 
-    struct TEvSqsQuotaResponse : TEventPB<TEvSqsQuotaResponse, NKikimrPQ::TEvSqsQuotaResponse, EvSqsQuotaResponse> {
-        TEvSqsQuotaResponse() = default;
+    struct TEvYmqQuotaResponse : TEventPB<TEvYmqQuotaResponse, NKikimrPQ::TEvYmqQuotaResponse, EvYmqQuotaResponse> {
+        TEvYmqQuotaResponse() = default;
 
-        TEvSqsQuotaResponse(NKikimrPQ::ESqsQuotaResource resource, ui64 amount) {
+        TEvYmqQuotaResponse(NKikimrPQ::EYmqQuotaResource resource, ui64 amount) {
             Record.SetResource(resource);
             Record.SetAmount(amount);
         }

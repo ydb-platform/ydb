@@ -1137,7 +1137,7 @@ void TPersQueueReadBalancer::Handle(TEvPQ::TEvTopicSqsActionMetrics::TPtr& ev, c
     TopicMetricsHandler->AddSqsActionMetrics(ev->Get()->Record);
 }
 
-void TPersQueueReadBalancer::Handle(TEvPQ::TEvSqsQuotaRequest::TPtr& ev, const TActorContext& ctx) {
+void TPersQueueReadBalancer::Handle(TEvPQ::TEvYmqQuotaRequest::TPtr& ev, const TActorContext& ctx) {
     const auto& record = ev->Get()->Record;
     SendYmqQuotaResponses(YmqQuotas.Request({
         .Sender = ev->Sender,
@@ -1150,7 +1150,7 @@ void TPersQueueReadBalancer::Handle(TEvPQ::TEvSqsQuotaRequest::TPtr& ev, const T
 
 void TPersQueueReadBalancer::SendYmqQuotaResponses(const std::vector<TYmqQuotas::TResponse>& responses, const TActorContext& ctx) {
     for (const auto& response : responses) {
-        Send(response.Recipient, new TEvPQ::TEvSqsQuotaResponse(response.Resource, response.Amount), 0, response.Cookie);
+        Send(response.Recipient, new TEvPQ::TEvYmqQuotaResponse(response.Resource, response.Amount), 0, response.Cookie);
     }
 
     const auto nextProcessTime = YmqQuotas.GetNextProcessTime();
@@ -1417,7 +1417,7 @@ STFUNC(TPersQueueReadBalancer::StateInit) {
         HFunc(TEvPQ::TEvMLPConsumerStatus, Handle);
         hFunc(TEvPQ::TEvMLPGetRuntimeAttributesRequest, Handle);
         HFunc(TEvPQ::TEvTopicSqsActionMetrics, Handle);
-        HFunc(TEvPQ::TEvSqsQuotaRequest, Handle);
+        HFunc(TEvPQ::TEvYmqQuotaRequest, Handle);
         // From kafka
         HFunc(TEvPersQueue::TEvBalancingSubscribe, Handle);
         HFunc(TEvPersQueue::TEvBalancingUnsubscribe, Handle);
@@ -1468,7 +1468,7 @@ STFUNC(TPersQueueReadBalancer::StateWork) {
         hFunc(TEvPQ::TEvMLPGetRuntimeAttributesRequest, Handle);
         HFunc(TEvPQ::TEvMLPConsumerStatus, Handle);
         HFunc(TEvPQ::TEvTopicSqsActionMetrics, Handle);
-        HFunc(TEvPQ::TEvSqsQuotaRequest, Handle);
+        HFunc(TEvPQ::TEvYmqQuotaRequest, Handle);
         default:
             HandleDefaultEvents(ev, SelfId());
             break;

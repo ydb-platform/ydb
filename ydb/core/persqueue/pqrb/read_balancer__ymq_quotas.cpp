@@ -8,7 +8,7 @@
 namespace NKikimr::NPQ {
 
 std::vector<TYmqQuotas::TResponse> TYmqQuotas::Request(const TRequest& request, TInstant now) {
-    if (request.Resource == NKikimrPQ::SQS_QUOTA_RESOURCE_UNSPECIFIED) {
+    if (request.Resource == NKikimrPQ::YMQ_QUOTA_RESOURCE_UNSPECIFIED) {
         return {{.Recipient = request.Sender, .Cookie = request.Cookie, .Resource = request.Resource, .Amount = 0}};
     }
 
@@ -70,7 +70,7 @@ void TYmqQuotas::Refill(TBucket& bucket, TInstant now) {
     }
 }
 
-void TYmqQuotas::ProcessBucket(NKikimrPQ::ESqsQuotaResource resource, TBucket& bucket, TInstant now, std::vector<TResponse>& responses) {
+void TYmqQuotas::ProcessBucket(NKikimrPQ::EYmqQuotaResource resource, TBucket& bucket, TInstant now, std::vector<TResponse>& responses) {
     Refill(bucket, now);
 
     size_t active = CountIf(bucket.Waiters, [](const TWaiter& w) { return !w.Answered; });

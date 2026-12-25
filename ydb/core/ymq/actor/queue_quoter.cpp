@@ -41,7 +41,7 @@ class TQueueQuoter: public TActorBootstrapped<TQueueQuoter> {
     };
 
     struct TEvCheck: public NActors::TEventLocal<TEvCheck, EvCheck> {
-        TEvCheck(TString topicPath, NKikimrPQ::ESqsQuotaResource resource, TInstant time)
+        TEvCheck(TString topicPath, NKikimrPQ::EYmqQuotaResource resource, TInstant time)
             : TopicPath(std::move(topicPath))
             , Resource(resource)
             , Time(time)
@@ -49,7 +49,7 @@ class TQueueQuoter: public TActorBootstrapped<TQueueQuoter> {
         }
 
         const TString TopicPath;
-        const NKikimrPQ::ESqsQuotaResource Resource;
+        const NKikimrPQ::EYmqQuotaResource Resource;
         const TInstant Time;
     };
 
@@ -89,12 +89,12 @@ class TQueueQuoter: public TActorBootstrapped<TQueueQuoter> {
         ui64 BalancerTabletId = 0;
         bool Resolving = false;
         TInstant LastAccess;
-        THashMap<NKikimrPQ::ESqsQuotaResource, TResource, THash<int>> Resources;
+        THashMap<NKikimrPQ::EYmqQuotaResource, TResource, THash<int>> Resources;
     };
 
     struct TRequestKey {
         TString TopicPath;
-        NKikimrPQ::ESqsQuotaResource Resource;
+        NKikimrPQ::EYmqQuotaResource Resource;
     };
 
 public:
@@ -116,7 +116,7 @@ private:
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TSqsEvents::TEvQueueQuotaRequest, Handle);
-            hFunc(TEvPQ::TEvSqsQuotaResponse, Handle);
+            hFunc(TEvPQ::TEvYmqQuotaResponse, Handle);
             hFunc(NPQ::NDescriber::TEvDescribeTopicsResponse, Handle);
             hFunc(TEvPipeCache::TEvDeliveryProblem, Handle);
             hFunc(TEvCheck, Handle);
@@ -142,7 +142,7 @@ private:
         Process(request.TopicPath, topic, request.Resource, resource, now);
     }
 
-    void Handle(TEvPQ::TEvSqsQuotaResponse::TPtr& ev) {
+    void Handle(TEvPQ::TEvYmqQuotaResponse::TPtr& ev) {
         const auto it = Requests_.find(ev->Cookie);
         if (it == Requests_.end()) {
             return; // too late, the quota will be requested again
@@ -224,7 +224,7 @@ private:
     }
 
     // Does everything that is possible at the moment and schedules the next check.
-    void Process(const TString& topicPath, TTopic& topic, NKikimrPQ::ESqsQuotaResource resourceId, TResource& resource, TInstant now) {
+    void Process(const TString& topicPath, TTopic& topic, NKikimrPQ::EYmqQuotaResource resourceId, TResource& resource, TInstant now) {
         if (resource.RequestedAt && now >= resource.RequestedAt + RESPONSE_TIMEOUT) {
             SwitchToLocalLimit(topicPath, resource, now);
         }
@@ -295,7 +295,7 @@ private:
         resource.RetryAt = now + RETRY_PERIOD;
     }
 
-    void RequestPortionIfNeeded(const TString& topicPath, TTopic& topic, NKikimrPQ::ESqsQuotaResource resourceId, TResource& resource, TInstant now) {
+    void RequestPortionIfNeeded(const TString& topicPath, TTopic& topic, NKikimrPQ::EYmqQuotaResource resourceId, TResource& resource, TInstant now) {
         if (resource.RequestedAt) {
             return;
         }
@@ -319,13 +319,13 @@ private:
         const ui64 amount = Max<ui64>(resource.Waiters.size() + prefetch, 1);
         Send(
             MakePipePerNodeCacheID(false),
-            NActors::NewEvent<TEvPipeCache::TEvForward>(NActors::NewEvent<TEvPQ::TEvSqsQuotaRequest>(resourceId, resource.Rate, amount), topic.BalancerTabletId, true),
+            NActors::NewEvent<TEvPipeCache::TEvForward>(NActors::NewEvent<TEvPQ::TEvYmqQuotaRequest>(resourceId, resource.Rate, amount), topic.BalancerTabletId, true),
             IEventHandle::FlagTrackDelivery,
             resource.Cookie
         );
     }
 
-    void ScheduleCheck(const TString& topicPath, NKikimrPQ::ESqsQuotaResource resourceId, TResource& resource, TInstant now) {
+    void ScheduleCheck(const TString& topicPath, NKikimrPQ::EYmqQuotaResource resourceId, TResource& resource, TInstant now) {
         TInstant time = TInstant::Max();
         if (resource.RequestedAt) {
             time = resource.RequestedAt + RESPONSE_TIMEOUT;
@@ -378,15 +378,15 @@ TMaybe<TQueueQuota> GetQueueQuota(EAction action, bool isFifo, const NKikimrConf
     switch (action) {
         case EAction::SendMessage:
         case EAction::SendMessageBatch:
-            return TQueueQuota{NKikimrPQ::SQS_QUOTA_RESOURCE_SEND_MESSAGE, isFifo ? rates.GetFifoSendMessageRate() : rates.GetStdSendMessageRate()};
+            return TQueueQuota{NKikimrPQ::YMQ_QUOTA_RESOURCE_SEND_MESSAGE, isFifo ? rates.GetFifoSendMessageRate() : rates.GetStdSendMessageRate()};
         case EAction::ReceiveMessage:
-            return TQueueQuota{NKikimrPQ::SQS_QUOTA_RESOURCE_RECEIVE_MESSAGE, isFifo ? rates.GetFifoReceiveMessageRate() : rates.GetStdReceiveMessageRate()};
+            return TQueueQuota{NKikimrPQ::YMQ_QUOTA_RESOURCE_RECEIVE_MESSAGE, isFifo ? rates.GetFifoReceiveMessageRate() : rates.GetStdReceiveMessageRate()};
         case EAction::DeleteMessage:
         case EAction::DeleteMessageBatch:
-            return TQueueQuota{NKikimrPQ::SQS_QUOTA_RESOURCE_DELETE_MESSAGE, isFifo ? rates.GetFifoDeleteMessageRate() : rates.GetStdDeleteMessageRate()};
+            return TQueueQuota{NKikimrPQ::YMQ_QUOTA_RESOURCE_DELETE_MESSAGE, isFifo ? rates.GetFifoDeleteMessageRate() : rates.GetStdDeleteMessageRate()};
         case EAction::ChangeMessageVisibility:
         case EAction::ChangeMessageVisibilityBatch:
-            return TQueueQuota{NKikimrPQ::SQS_QUOTA_RESOURCE_CHANGE_MESSAGE_VISIBILITY, isFifo ? rates.GetFifoChangeMessageVisibilityRate() : rates.GetStdChangeMessageVisibilityRate()};
+            return TQueueQuota{NKikimrPQ::YMQ_QUOTA_RESOURCE_CHANGE_MESSAGE_VISIBILITY, isFifo ? rates.GetFifoChangeMessageVisibilityRate() : rates.GetStdChangeMessageVisibilityRate()};
         default:
             return Nothing();
     }

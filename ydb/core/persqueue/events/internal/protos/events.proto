@@ -241,24 +241,24 @@ message TEvTopicSqsActionMetrics {
     }
 }
 
-enum ESqsQuotaResource {
-    SQS_QUOTA_RESOURCE_UNSPECIFIED = 0;
-    SQS_QUOTA_RESOURCE_SEND_MESSAGE = 1;
-    SQS_QUOTA_RESOURCE_RECEIVE_MESSAGE = 2;
-    SQS_QUOTA_RESOURCE_DELETE_MESSAGE = 3;
-    SQS_QUOTA_RESOURCE_CHANGE_MESSAGE_VISIBILITY = 4;
+enum EYmqQuotaResource {
+    YMQ_QUOTA_RESOURCE_UNSPECIFIED = 0;
+    YMQ_QUOTA_RESOURCE_SEND_MESSAGE = 1;
+    YMQ_QUOTA_RESOURCE_RECEIVE_MESSAGE = 2;
+    YMQ_QUOTA_RESOURCE_DELETE_MESSAGE = 3;
+    YMQ_QUOTA_RESOURCE_CHANGE_MESSAGE_VISIBILITY = 4;
 }
 
 // To PQRB from a YMQ node: a request for a portion of the request rate quota of the queue.
-message TEvSqsQuotaRequest {
-    optional ESqsQuotaResource Resource = 1;
+message TEvYmqQuotaRequest {
+    optional EYmqQuotaResource Resource = 1;
     optional uint64 Rate = 2; // the limit of the queue, requests per second
     optional uint64 Amount = 3; // the desired portion, requests
 }
 
 // From PQRB. Zero amount means that there is no quota now.
-message TEvSqsQuotaResponse {
-    optional ESqsQuotaResource Resource = 1;
+message TEvYmqQuotaResponse {
+    optional EYmqQuotaResource Resource = 1;
     optional uint64 Amount = 2;
 }
 

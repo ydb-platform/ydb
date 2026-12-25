@@ -11,7 +11,7 @@
 namespace NKikimr::NSQS {
 
 struct TQueueQuota {
-    NKikimrPQ::ESqsQuotaResource Resource = NKikimrPQ::SQS_QUOTA_RESOURCE_UNSPECIFIED;
+    NKikimrPQ::EYmqQuotaResource Resource = NKikimrPQ::YMQ_QUOTA_RESOURCE_UNSPECIFIED;
     ui32 Rate = 0; // requests per second
 };
 

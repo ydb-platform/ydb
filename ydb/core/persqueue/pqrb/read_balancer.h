@@ -200,7 +200,7 @@ class TPersQueueReadBalancer : public NKikimr::NTabletFlatExecutor::TTabletActor
     void Handle(TEvPQ::TEvMLPGetRuntimeAttributesRequest::TPtr&);
     void Handle(TEvPQ::TEvMLPConsumerStatus::TPtr&, const TActorContext&);
     void Handle(TEvPQ::TEvTopicSqsActionMetrics::TPtr&, const TActorContext&);
-    void Handle(TEvPQ::TEvSqsQuotaRequest::TPtr&, const TActorContext&);
+    void Handle(TEvPQ::TEvYmqQuotaRequest::TPtr&, const TActorContext&);
     void SendYmqQuotaResponses(const std::vector<TYmqQuotas::TResponse>& responses, const TActorContext& ctx);
 
     ui64 PartitionReserveSize() {

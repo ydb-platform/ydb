@@ -276,6 +276,7 @@ void TService::Handle(TEvTrackOperationFinished::TPtr& ev) {
             {"databaseId", id.DatabaseId},
             {"typeId", id.TypeId},
             {"objectId", id.ObjectId},
+            {"pathId", id.PathId},
             {"objectGeneration", id.ObjectGeneration},
             {"requestGeneration", ev->Get()->GetRequestGeneration()},
             {"error", error});

@@ -200,24 +200,28 @@ struct TFixture {
     }
 };
 
+TString SetUserTokenAndGetExpectedIdentity(TEvTx& request, bool enabled) {
+    if (!enabled) {
+        return {};
+    }
+
+    const TVector<NACLib::TSID> groups{ "readers", "all-users" };
+    request.Record.SetUserToken(NACLib::TUserToken("original-credential", "user", groups).SerializeAsString());
+    return NACLib::TUserToken("user", groups).SerializeAsString();
+}
+
 }   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TStreamingQueryOperationTrackingTest) {
     Y_UNIT_TEST_FLAGS(PendingOperationResumesAfterReboot, Alter, WithUserToken) {
         TFixture f;
+
         if (Alter) {
-            f.Propose(f.MakeRequest(false));
+            f.Propose(f.MakeRequest(/* alter */ false));
         }
 
         auto request = f.MakeRequest(Alter, f.Owner);
-        TString expectedToken;
-
-        if (WithUserToken) {
-            const TVector<NACLib::TSID> groups{ "readers" };
-            request->Record.SetUserToken(NACLib::TUserToken("original-credential", "user", groups).SerializeAsString());
-            expectedToken = NACLib::TUserToken("user", groups).SerializeAsString();
-        }
-
+        const auto expectedToken = SetUserTokenAndGetExpectedIdentity(*request, WithUserToken);
         f.Propose(std::move(request));
         f.CheckQuery(Alter ? 2 : 1);
         f.CheckRequests(0);
@@ -228,6 +232,18 @@ Y_UNIT_TEST_SUITE(TStreamingQueryOperationTrackingTest) {
             f.CheckTracking(Alter ? 2 : 1, f.Owner, expectedToken);
             f.CheckRequests(requests);
         }
+    }
+
+    Y_UNIT_TEST_FLAG(ReplacementOperationResumesWithUserToken, WithUserToken) {
+        TFixture f;
+        f.Propose(f.MakeRequest(/* alter */ false));
+        auto request = f.MakeRequest(/* alter */ true, f.Owner, /* version */ 1, /* replace */ true);
+        const auto expectedToken = SetUserTokenAndGetExpectedIdentity(*request, WithUserToken);
+        f.Propose(std::move(request));
+        f.CheckQuery(/* version */ 2);
+        f.Reboot();
+        f.CheckQuery(/* version */ 2);
+        f.CheckTracking(/* version */ 2, f.Owner, expectedToken);
     }
 
     Y_UNIT_TEST_FLAG(TrackerUsesQueryDatabase, Alter) {
@@ -328,19 +344,21 @@ Y_UNIT_TEST_SUITE(TStreamingQueryOperationTrackingTest) {
     Y_UNIT_TEST(CompletingOperationChecksVersionAndClearsPersistedOwner) {
         TFixture f;
         auto create = f.MakeRequest(/* alter */ false, f.Owner);
-        create->Record.SetUserToken(NACLib::TUserToken("user", TVector<NACLib::TSID>{ "readers" }).SerializeAsString());
+        const auto expectedToken = SetUserTokenAndGetExpectedIdentity(*create, /* enabled */ true);
         f.Propose(std::move(create));
-        f.Propose(f.MakeRequest(true, {}, 0), { NKikimrScheme::StatusPreconditionFailed, "ApplyIf" });
+        f.Propose(f.MakeRequest(/* alter */ true, {}, /* version */ 0), { NKikimrScheme::StatusPreconditionFailed, "ApplyIf" });
         f.CheckOwner(f.Owner);
-        f.Propose(f.MakeRequest(true, {}, 1));
+        f.Reboot();
+        f.CheckTracking(/* version */ 1, f.Owner, expectedToken);
+        f.Propose(f.MakeRequest(/* alter */ true, {}, /* version */ 1));
         f.Reboot();
         f.CheckOwner({});
-        f.CheckQuery(2);
-        f.CheckRequests(0);
+        f.CheckQuery(/* version */ 2);
+        f.CheckRequests(/* count */ 1);
         const auto nextOwner = f.Runtime.AllocateEdgeActor();
-        f.Propose(f.MakeRequest(true, nextOwner, 2));
+        f.Propose(f.MakeRequest(/* alter */ true, nextOwner, /* version */ 2));
         f.Reboot();
-        f.CheckTracking(3, nextOwner);
+        f.CheckTracking(/* version */ 3, nextOwner);
     }
 
     Y_UNIT_TEST(DroppedQueryDoesNotResumeOperation) {

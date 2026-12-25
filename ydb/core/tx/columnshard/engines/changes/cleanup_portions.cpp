@@ -23,19 +23,11 @@ void TCleanupPortionsColumnEngineChanges::DoDebugString(TStringOutput& out) cons
 }
 
 void TCleanupPortionsColumnEngineChanges::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self, TWriteIndexContext& context) {
-<<<<<<< HEAD
-    AFL_VERIFY(FetchedDataAccessors);
-    PortionsToRemove.ApplyOnExecute(self, context, *FetchedDataAccessors);
-
-    THashSet<TInternalPathId> pathIds;
-    if (!self) {
-=======
     if (!PortionsToAccess.empty()) {
-        YDB_LOG_ENSURE(FetchedDataAccessors);
+        AFL_ENSURE(FetchedDataAccessors);
         PortionsToRemove.ApplyOnExecute(self, context, *FetchedDataAccessors);
     }
     if (!self || (PortionsToDrop.empty() && TruncateMarkersToDrop.empty())) {
->>>>>>> 31a78fe7d3e (Implement TRUNCATE TABLE in ColumnShard (#64164))
         return;
     }
 

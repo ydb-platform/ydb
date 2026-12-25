@@ -40,29 +40,4 @@ void TSimplePortionsGroupInfo::AddPortion(const TPortionInfo& p) {
     RecordsCount.Add(p.GetRecordsCount());
 }
 
-<<<<<<< HEAD
-void TFullPortionsGroupInfo::AddPortion(const TPortionDataAccessor& p) {
-    TBase::AddPortion(p.GetPortionInfo());
-    Blobs.Add(p.GetBlobIdsCount());
-    for (const auto& blob : p.GetBlobIds()) {
-        BytesByChannel[blob.Channel()] += blob.BlobSize();
-    }
-}
-
-void TFullPortionsGroupInfo::RemovePortion(const TPortionDataAccessor& p) {
-    TBase::RemovePortion(p.GetPortionInfo());
-    Blobs.Sub(p.GetBlobIdsCount());
-    for (const auto& blob : p.GetBlobIds()) {
-        auto findChannel = BytesByChannel.find(blob.Channel());
-        AFL_VERIFY(!findChannel.IsEnd())("blob", blob.ToStringLegacy());
-        findChannel->second -= blob.BlobSize();
-        AFL_VERIFY(findChannel->second >= 0);
-        if (!findChannel->second) {
-            BytesByChannel.erase(findChannel);
-        }
-    }
-}
-
-=======
->>>>>>> 31a78fe7d3e (Implement TRUNCATE TABLE in ColumnShard (#64164))
 }   // namespace NKikimr::NOlap

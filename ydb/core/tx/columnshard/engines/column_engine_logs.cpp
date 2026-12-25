@@ -598,14 +598,9 @@ std::vector<std::pair<TInternalPathId, TSnapshot>> TColumnEngineForLogs::Collect
 }
 
 std::shared_ptr<TCleanupPortionsColumnEngineChanges> TColumnEngineForLogs::StartCleanupPortions(const ISnapshotHolders& snapshotHolders,
-<<<<<<< HEAD
-    const std::map<TSnapshot, THashSet<TInternalPathId>>& pathsToDrop, const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept {
-    AFL_VERIFY(dataLocksManager);
-=======
     const TSnapshot& lastCompletedTx, const std::map<TSnapshot, THashSet<TInternalPathId>>& pathsToDrop,
     const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept {
-    YDB_LOG_VERIFY(dataLocksManager);
->>>>>>> 31a78fe7d3e (Implement TRUNCATE TABLE in ColumnShard (#64164))
+    AFL_VERIFY(dataLocksManager);
     YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD, "",
         {"event", "StartCleanup"},
         {"portionsCount", CleanupPortions.size()});

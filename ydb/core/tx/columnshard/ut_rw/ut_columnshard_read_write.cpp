@@ -4579,24 +4579,23 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
     }
 
     Y_UNIT_TEST(CleanupRetriesAbortedBatch) {
-        TForcedCompactionTest t("tiling++");
+        TForcedCompactionTest t;
         t.Runtime.GetAppData().FeatureFlags.SetEnableSnapshotsLocking(false);
         t.Controller->SetOverrideMaxReadStaleness(TDuration::Zero());
-        t.DisableBackground(TForcedCompactionTest::EBackground::Cleanup);
-        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.Controller->DisableBackground(TForcedCompactionTest::EBackground::Cleanup);
         t.WriteBatch({ 0, 10 });
         t.WriteBatch({ 0, 10 });
-        t.EnableBackground(TForcedCompactionTest::EBackground::Compaction);
-        t.SendCompact(1, false);
+        t.Controller->EnableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.SendCompact();
         UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
-        t.DisableBackground(TForcedCompactionTest::EBackground::Compaction);
+        t.Controller->DisableBackground(TForcedCompactionTest::EBackground::Compaction);
 
         const auto* shard = t.Controller->GetTheOnlyShard();
         const auto& granule = *shard->GetIndexAs<NOlap::TColumnEngineForLogs>().GetTables().begin()->second;
         TBlockEvents<TEvPrivate::TEvWriteIndex> cleanup(t.Runtime, [](const auto& ev) {
             return dynamic_cast<const NOlap::TCleanupPortionsColumnEngineChanges*>(ev->Get()->IndexChanges.get());
         });
-        t.EnableBackground(TForcedCompactionTest::EBackground::Cleanup);
+        t.Controller->EnableBackground(TForcedCompactionTest::EBackground::Cleanup);
         AdvanceMediatorTime(t.Runtime, t.Sender, shard->GetSnapshotOrdering().GetMaxObservedStep() + 1);
         Wakeup(t.Runtime, t.Sender, TTestTxConfig::TxTablet0);
         t.Runtime.WaitFor("cleanup batch", [&] {

@@ -807,8 +807,8 @@ void TTablesManager::CopyTableProgress(NIceDb::TNiceDb& db, const NOlap::TSnapsh
 void TTablesManager::TruncateTableOnExecute(
     NTable::TDatabase& database, const NOlap::TSnapshot& version, const TSchemeShardLocalPathId schemeShardLocalPathId) {
     const auto pathId = ResolveInternalPathId(schemeShardLocalPathId, false);
-    YDB_LOG_ENSURE(pathId && HasTable(*pathId), {"pathId", schemeShardLocalPathId});
-    YDB_LOG_ENSURE(!GetTable(*pathId).IsReadOnly(schemeShardLocalPathId), {"pathId", schemeShardLocalPathId});
+    AFL_ENSURE(pathId && HasTable(*pathId))("pathId", schemeShardLocalPathId);
+    AFL_ENSURE(!GetTable(*pathId).IsReadOnly(schemeShardLocalPathId))("pathId", schemeShardLocalPathId);
 
     MutablePrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(*pathId).AddTruncate(version);
     NIceDb::TNiceDb db(database);
@@ -821,14 +821,14 @@ void TTablesManager::TruncateTableOnExecute(
 void TTablesManager::TruncateTableOnComplete(
     const TSchemeShardLocalPathId schemeShardLocalPathId, const NOlap::TSnapshot& version, const TTabletCountersHandle& counters) {
     const auto pathId = ResolveInternalPathId(schemeShardLocalPathId, false);
-    YDB_LOG_ENSURE(pathId, {"pathId", schemeShardLocalPathId});
+    AFL_ENSURE(pathId)("pathId", schemeShardLocalPathId);
     auto& engine = MutablePrimaryIndexAsVerified<NOlap::TColumnEngineForLogs>();
     const auto& index = engine.GetGranuleVerified(*pathId).GetPortionsIndex();
     index.ForEachActivePortion([&](const auto& portion) {
         const auto& appearance = portion->GetAppearanceSnapshotVerified();
         // Writes currently publish portions in Complete. FlatExecutor calls Complete in Execute order, so later writes haven't published yet.
-        YDB_LOG_ENSURE(appearance <= version,
-            {"pathId", *pathId}, {"portionId", portion->GetPortionId()}, {"appearance", appearance}, {"truncate", version});
+        AFL_ENSURE(appearance <= version)
+        ("pathId", *pathId)("portionId", portion->GetPortionId())("appearance", appearance)("truncate", version);
         engine.DeactivatePortionOnComplete(portion, version, &counters);
     });
 }

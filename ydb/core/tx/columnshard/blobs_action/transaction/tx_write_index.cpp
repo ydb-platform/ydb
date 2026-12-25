@@ -26,30 +26,10 @@ bool TTxWriteIndex::Execute(TTransactionContext& txc, const TActorContext& ctx) 
         {"event", "TTxWriteIndex::Execute"},
         {"changeType", changes->TypeString()},
         {"details", changes->DebugString()});
-<<<<<<< HEAD
-    if (Ev->Get()->GetPutStatus() == NKikimrProto::OK) {
-        TBlobGroupSelector dsGroupSelector(Self->Info());
-        NOlap::TDbWrapper dbWrap(txc.DB, &dsGroupSelector);
-        CommitSnapshot = Self->SnapshotOrdering.GetSnapshotForInternalModification(Self->GetProgressTxController());
-        AFL_VERIFY(Self->TablesManager.MutablePrimaryIndex().ApplyChangesOnExecute(
-            dbWrap, changes, CommitSnapshot, Self->SnapshotOrdering.GetLastPlannedSnapshot()));
-        YDB_LOG_DEBUG("apply",
-            {"step", "write"},
-            {"tabletTxNo", TabletTxNo},
-            {"changes", changes->TypeString()},
-            {"tabletId", Self->TabletID()});
-        NOlap::TWriteIndexContext context(&txc.DB, dbWrap, Self->MutableIndexAs<NOlap::TColumnEngineForLogs>(), CommitSnapshot);
-        changes->WriteIndexOnExecute(Self, context);
-        if (Self->SnapshotOrdering.AdvanceInternalCommitSnapshot(CommitSnapshot)) {
-            NIceDb::TNiceDb db(txc.DB);
-            Schema::SaveMaxInternalCommitSnapshot(db, CommitSnapshot);
-        }
-=======
     TryApplyChanges(txc);
     Self->EnqueueProgressTx(ctx);
     return true;
 }
->>>>>>> 31a78fe7d3e (Implement TRUNCATE TABLE in ColumnShard (#64164))
 
 void TTxWriteIndex::TryApplyChanges(TTransactionContext& txc) {
     const auto& changes = Ev->Get()->IndexChanges;
@@ -82,7 +62,7 @@ void TTxWriteIndex::TryApplyChanges(TTransactionContext& txc) {
     TBlobGroupSelector dsGroupSelector(Self->Info());
     NOlap::TDbWrapper dbWrap(txc.DB, &dsGroupSelector);
     CommitSnapshot = Self->SnapshotOrdering.GetSnapshotForInternalModification(Self->GetProgressTxController());
-    YDB_LOG_VERIFY(engine.ApplyChangesOnExecute(dbWrap, changes, CommitSnapshot, Self->SnapshotOrdering.GetLastPlannedSnapshot()));
+    AFL_VERIFY(engine.ApplyChangesOnExecute(dbWrap, changes, CommitSnapshot, Self->SnapshotOrdering.GetLastPlannedSnapshot()));
     YDB_LOG_DEBUG("apply",
         {"step", "write"},
         {"tabletTxNo", TabletTxNo},

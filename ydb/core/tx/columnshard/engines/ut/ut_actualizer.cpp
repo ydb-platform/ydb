@@ -241,8 +241,6 @@ Y_UNIT_TEST_SUITE(TTieringProcessContextTests) {
         UNIT_ASSERT_VALUES_EQUAL(context.GetTasks().begin()->first, env.MakeAddress(Tier2));
     }
 
-<<<<<<< HEAD
-=======
     Y_UNIT_TEST(EvictionCanRecordAnInputRemovedAfterSelection) {
         TTestEnv env;
         auto portion = env.MakePortion(TDuration::Zero());
@@ -256,35 +254,6 @@ Y_UNIT_TEST_SUITE(TTieringProcessContextTests) {
         UNIT_ASSERT(task->GetPortionsToRemove().GetPortions().contains(portion->GetAddress()));
     }
 
-    Y_UNIT_TEST(RWProgressCountsDataLocksOnly) {
-        TTestEnv env;
-        const auto skipped = env.GetCounters().GetDeriviative("Actualization/Skip/RWProgress/Count");
-        const auto before = skipped->Val();
-        auto portion = env.MakePortion(TDuration::Zero());
-        auto guard = env.GetDataLocksManager()->RegisterLock(std::make_shared<NDataLocks::TListPortionsLock>(
-            "test_compaction", std::vector<std::shared_ptr<TPortionInfo>>{ portion }, NDataLocks::ELockCategory::Compaction));
-
-        auto context = env.MakeProcessContext();
-        UNIT_ASSERT_EQUAL(context.AddPortion(portion, env.MakeEvictionFeatures(Tier2), TDuration::Zero()),
-            TTieringProcessContext::EAddPortionResult::PORTION_LOCKED);
-        UNIT_ASSERT_VALUES_EQUAL(skipped->Val(), before + 1);
-        UNIT_ASSERT(context.GetTasks().empty());
-
-        // Reconsidering a portion in the same pass does not encounter the lock again.
-        UNIT_ASSERT_EQUAL(context.AddPortion(portion, env.MakeEvictionFeatures(Tier2), TDuration::Zero()),
-            TTieringProcessContext::EAddPortionResult::PORTION_LOCKED);
-        UNIT_ASSERT_VALUES_EQUAL(skipped->Val(), before + 1);
-        UNIT_ASSERT(context.GetTasks().empty());
-
-        guard->Release(*env.GetDataLocksManager());
-        auto nextContext = env.MakeProcessContext();
-        UNIT_ASSERT_EQUAL(nextContext.AddPortion(portion, env.MakeEvictionFeatures(Tier2), TDuration::Zero()),
-            TTieringProcessContext::EAddPortionResult::SUCCESS);
-        UNIT_ASSERT_VALUES_EQUAL(nextContext.GetTasks().size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(skipped->Val(), before + 1);
-    }
-
->>>>>>> 31a78fe7d3e (Implement TRUNCATE TABLE in ColumnShard (#64164))
     Y_UNIT_TEST(FirstTaskIsNotBuiltForAddressAtLimit) {
         TTestEnv env;
         // tier2 already holds the single task its address is allowed to have in progress

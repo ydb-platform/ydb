@@ -123,66 +123,6 @@ public:
     }
 };
 
-<<<<<<< HEAD
-class TFullPortionsGroupInfo: public TSimplePortionsGroupInfo {
-private:
-    using TBase = TSimplePortionsGroupInfo;
-    using TCountByChannel = THashMap<ui16, i64>;
-    TPositiveControlInteger Blobs;
-    YDB_READONLY_DEF(TCountByChannel, BytesByChannel);
-
-    void Add(const TFullPortionsGroupInfo& item) {
-        TBase::Add(item);
-        Blobs.Add(item.Blobs);
-        for (const auto& [channel, bytes] : item.BytesByChannel) {
-            BytesByChannel[channel] += bytes;
-        }
-    }
-
-public:
-    NJson::TJsonValue SerializeToJson() const {
-        NJson::TJsonValue result = TBase::SerializeToJson();
-        result.InsertValue("blobs", Blobs.Val());
-        {
-            NJson::TJsonValue bytesByChannel = NJson::JSON_MAP;
-            for (const auto& [channel, bytes] : BytesByChannel) {
-                bytesByChannel.InsertValue(ToString(channel), bytes);
-            }
-            result.InsertValue("bytes_by_channel", std::move(bytesByChannel));
-        }
-        return result;
-    }
-
-    TString DebugString() const {
-        return TBase::DebugString();
-    }
-
-    TFullPortionsGroupInfo& operator+=(const TFullPortionsGroupInfo& item) {
-        Add(item);
-        return *this;
-    }
-
-    TFullPortionsGroupInfo operator+(const TFullPortionsGroupInfo& item) const {
-        TFullPortionsGroupInfo result = *this;
-        result += item;
-        return result;
-    }
-
-    void AddPortion(const TPortionDataAccessor& p);
-    void RemovePortion(const TPortionDataAccessor& p);
-
-    bool IsEmpty() const {
-        if (TBase::IsEmpty()) {
-            AFL_VERIFY(!Blobs)("this", DebugString());
-            AFL_VERIFY(BytesByChannel.empty())("this", DebugString());
-            return true;
-        }
-        return false;
-    }
-};
-
-=======
->>>>>>> 31a78fe7d3e (Implement TRUNCATE TABLE in ColumnShard (#64164))
 class TPortionGroupCounters: public NColumnShard::TCommonCountersOwner {
 private:
     using TBase = NColumnShard::TCommonCountersOwner;

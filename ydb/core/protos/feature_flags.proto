@@ -373,7 +373,7 @@ message TFeatureFlags {
     // Offloads TEvDataShard::TEvPeriodicTableStats parsing to a dedicated aux actor to reduce
     // SchemeShard's single-threaded load.
     optional bool EnablePeriodicTableStatsParseOffload = 317 [default = false];
-    optional bool EnableTruncateColumnTable = 318 [default = true];
+    optional bool EnableTruncateColumnTable = 318 [default = false];
     optional bool EnableSuperLemmer = 319 [default = true];
     optional bool EnableImportInParquet = 320 [default = false];
     optional bool EnableS3Scheduling = 321 [default = false];

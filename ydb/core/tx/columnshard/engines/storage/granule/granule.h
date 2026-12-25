@@ -270,12 +270,12 @@ public:
     }
 
     void AddTruncate(const TSnapshot& snapshot) {
-        YDB_LOG_ENSURE(snapshot.Valid());
-        YDB_LOG_ENSURE(Truncates.emplace(snapshot).second);
+        AFL_ENSURE(snapshot.Valid());
+        AFL_ENSURE(Truncates.emplace(snapshot).second);
     }
 
     void EraseTruncate(const TSnapshot& snapshot) {
-        YDB_LOG_ENSURE(Truncates.erase(snapshot));
+        AFL_ENSURE(Truncates.erase(snapshot));
     }
 
     const std::set<TSnapshot>& GetTruncates() const {

@@ -19,10 +19,10 @@
 namespace NKikimr::NKqp {
 
 // Each vertex represents a relation. An edge connects two sets of vertices.
-// MakeHyperedge splits the total eligibility set (TES) between these endpoints.
-// It starts with the relations named in the predicate and adds those required
-// by join semantics. For example, B.x = C.x can require AB on one side and
-// C on the other. See "Dynamic Programming Strikes Back", Section 5.7.
+// MakeHyperedge splits the total eligibility set (TES) between the endpoints.
+// AB -> C can bridge a cut only if A and B are on one side and C is on
+// the other. The predicate itself may mention only B and C. See Section 5.7
+// of Moerkotte and Neumann, "Dynamic Programming Strikes Back".
 //
 // DPHyp can discover the edge from either side. Each edge has a reversed
 // copy for traversal, even when only the original join order is legal.
@@ -71,12 +71,13 @@ public:
         TVector<TJoinColumn> LeftJoinKeys;
         TVector<TJoinColumn> RightJoinKeys;
 
-        // for interesting orderings framework
+        // Ordering IDs describe possible exchanges. FDs describe the
+        // equalities that can make those partitions reusable after a join.
         TOrderingsStateMachine::TFDSet FDs;
         std::int64_t LeftJoinKeysShuffleOrderingIdx = TJoinOptimizerNodeInternal::NoOrdering;
         std::int64_t RightJoinKeysShuffleOrderingIdx = TJoinOptimizerNodeInternal::NoOrdering;
 
-        // JoinKind may not be commutative, so we need to know which edge is original and which is reversed.
+        // For a noncommutative edge only the forward copy can supply the join.
         bool IsReversed;
         int64_t ReversedEdgeId = -1;
 
@@ -330,11 +331,9 @@ private:
     TVector<TEdge> Edges_;
 };
 
-/*
- * This class applies join order hints to a hypergraph.
- * It traverses a hints tree and modifies the edges to restrict the join order in the subgraph, which has all the nodes from the hints tree.
- * Then, it restricts the join order of the edges, which connect the subgraph with the all graph.
- */
+// Encode a hint by fixing the direction of each hinted join and widening
+// its endpoints. On A-B-C-D, JoinOrder((A B) C) turns B-C into AB -> C.
+// The external edge C-D then needs all of ABC on the C side.
 template <typename TNodeSet>
 class TJoinOrderHintsApplier {
 public:
@@ -376,16 +375,8 @@ private:
             TVector<TString> lhsLabels = ApplyHintsToSubgraph(join->Lhs);
             TVector<TString> rhsLabels = ApplyHintsToSubgraph(join->Rhs);
 
-            // Construct hint name for error name, e.g. ({A B C} {D E}), i.e.
-            // this particular "level" of this particular hint implies that
-            // subtree containing {A B C} and subtree containing {D E} should
-            // be joined together, which is not satisfiable.
-
-            // Possible reasons include:
-            // 1. The edge that represents this join is absent, creating
-            //    it requires inserting a cross join, which is usually not desirable
-            // 2. There exits an edge that is the reverse of what is hinted
-            //    and it's not commutative -> hint contradicts semantics
+            // Report the exact split that would need a new cross join or
+            // reverse a noncommutative operator.
             auto describeHintedPart = [&]() {
                 return Sprintf(
                     "({{%s}} {{%s}})",
@@ -404,8 +395,6 @@ private:
                     continue;
                 }
 
-                // A non-commutative reversed edge bridges (lhs, rhs) but its canonical
-                // direction is (rhs, lhs) — the hint contradicts a mandatory edge.
                 if (!edges[i].IsCommutative && edges[i].IsReversed) {
                     Y_ENSURE(false,
                         Sprintf("Hinted join %s breaks semantics by contradicting"
@@ -433,8 +422,7 @@ private:
                 edge.IsReversed = false;
                 revEdge.IsReversed = true;
 
-                // Hint selects a certain direction, therefore
-                // now edge is no longer commutative
+                // Keep both copies for traversal and permit only the hinted order.
                 edge.IsCommutative = revEdge.IsCommutative = false;
 
                 Graph_.UpdateEdgeSides(edgeIdx, lhs, rhs);
@@ -458,16 +446,10 @@ private:
     TJoinHypergraph<TNodeSet>& Graph_;
 };
 
-/*
- *  This class construct transitive closure between nodes in hypergraph.
- *  Transitive closure means that if we have an edge from (1,2) with join
- *  condition R.Z = S.A and we have an edge from (2,3) with join condition
- *  S.A = T.V, we will find out that the join conditions form an equivalence set
- *  and add an edge (1,3) with join condition R.Z = T.V.
- *  Algorithm works as follows:
- *      1) We leave only inner-join simple edges
- *      2) We build connected components (by join conditions) and in each components we add missing edges.
- */
+// Build equivalence classes of columns using ordinary equalities between
+// matching key types on simple inner edges without ANY. For A.x = B.y
+// and B.y = C.z, infer A.x = C.z so DPHyp can join A and C first.
+// TJoinKeys uses the class IDs to count equivalent keys once in the estimate.
 template <typename TNodeSet>
 class TTransitiveClosureConstructor {
 private:

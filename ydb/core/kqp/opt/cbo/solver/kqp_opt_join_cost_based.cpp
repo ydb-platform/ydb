@@ -426,7 +426,9 @@ private:
         YQL_CLOG(TRACE, CoreDq) << "Enumeration algorithm chosen: " << (trackDistribution ? "DPHypShuffleElimination" : "DPHypClassic");
 
         // The model predicts search time. CBOTimeout can skip enumeration
-        // up front. CBOHardTimeout limits the search once it starts.
+        // up front. CBOHardTimeout limits the search once it starts. In
+        // either case we fall back to the original join order since DPHyp
+        // may have no complete plan yet.
         ui64 approxNanosToOptimize = PredictCBOTime(hypergraph);
         ui64 approxMillisToOptimize = static_cast<ui64>(std::ceil(approxNanosToOptimize / 1'000'000.0));
         ui64 timeBudgetNanos = OptimizerSettings_.CBOTimeout /* Millis */ * 1'000'000ULL;

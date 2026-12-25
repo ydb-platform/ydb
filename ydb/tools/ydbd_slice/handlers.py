@@ -248,7 +248,9 @@ class Slice:
             self.__init_blobstorage_kikimr()
 
         endpoint = f"{self.nodes.nodes_list[0]}:{self.cluster_details.grpc_config['port']}"
-        blobstorage_init.wait_pdisks_ready(endpoint, self._get_all_drives())
+        storage_hosts = set(self._storage_hosts())
+        drives = [(host, path) for host, path in self._get_all_drives() if host in storage_hosts]
+        blobstorage_init.wait_pdisks_ready(endpoint, drives)
 
     def _dynamic_provision(self):
         self.__cluster_bootstrap()

@@ -551,6 +551,31 @@ class PDiskBootstrapTest(TestCase):
                         mock.call.create(),
                     ])
 
+    def test_wait_includes_storage_outside_static_group_but_skips_compute_hosts(self):
+        content = """
+hosts:
+- {name: a.search.yandex.net, host_config_id: 1, rack: r1, datacenter: dc1}
+- {name: b.search.yandex.net, host_config_id: 1, rack: r2, datacenter: dc1}
+- {name: c.search.yandex.net, host_config_id: 1, rack: r3, datacenter: dc1, storage: false}
+host_configs:
+- host_config_id: 1
+  drive:
+  - {path: /dev/disk1, type: SSD}
+static_bs_group_hosts: [a.search.yandex.net]
+static_erasure: none
+grpc_config: {port: 2135}
+"""
+        with mock.patch('builtins.open', mock.mock_open(read_data=content)):
+            details = cluster_description.ClusterDetails('cluster.yaml')
+        with mock.patch.object(handlers.config_client, 'ConfigClient'), \
+                mock.patch.object(handlers.blobstorage_init, 'wait_pdisks_ready') as wait:
+            instance = handlers.Slice({}, nodes.Nodes(details.hosts_names), details, configurator=SimpleNamespace(v2=True))
+            instance._Slice__cluster_bootstrap()
+            wait.assert_called_once_with('a.search.yandex.net:2135', [
+                ('a.search.yandex.net', '/dev/disk1'),
+                ('b.search.yandex.net', '/dev/disk1'),
+            ])
+
     def test_disk_readiness(self):
         from ydb.core.protos import blobstorage_config_pb2, blobstorage_disk_pb2, blobstorage_base3_pb2
         from ydb.tools.ydbd_slice.blobstorage_init import _pending_disks

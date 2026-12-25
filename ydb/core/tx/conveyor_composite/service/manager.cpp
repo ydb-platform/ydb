@@ -39,9 +39,10 @@ bool TTasksManager::DrainTasks() {
             retryAt = deadline;
         }
     }
-    if (retryAt) {
+    if (retryAt && (!ScheduledRetry || *retryAt < *ScheduledRetry || *ScheduledRetry <= now)) {
+        ScheduledRetry = retryAt;
         TActivationContext::Schedule(
-            *retryAt, new NActors::IEventHandle(DistributorId, {}, new NActors::TEvents::TEvWakeup()));
+            *retryAt, new NActors::IEventHandle(DistributorId, {}, new NActors::TEvents::TEvWakeup(retryAt->GetValue())));
     }
     return result;
 }

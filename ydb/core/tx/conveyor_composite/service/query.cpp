@@ -285,7 +285,7 @@ namespace NKikimr::NConveyorComposite {
     }
 
     const std::optional<TMonotonic>& TSchedulerQueryState::GetWakeUpDeadline() const {
-        return WakeUpDeadline;
+        return Deadline.Value;
     }
 
     void TSchedulerQueryState::PrepareWorkCapacity(const ui64 cpuCount) {
@@ -299,13 +299,42 @@ namespace NKikimr::NConveyorComposite {
         return Works.Cells.size() <= CpuCount;
     }
 
+    TSchedulerQueryState::TQueryDeadline::TQueryDeadline(TQueryDeadline&& other) noexcept
+        : Value(other.Value)
+    {
+        other.Set(std::nullopt);
+    }
+
+    TSchedulerQueryState::TQueryDeadline& TSchedulerQueryState::TQueryDeadline::operator=(TQueryDeadline&& other) noexcept {
+        if (this != &other) {
+            Set(other.Value);
+            other.Set(std::nullopt);
+        }
+        return *this;
+    }
+
+    void TSchedulerQueryState::TQueryDeadline::Set(std::optional<TMonotonic> deadline) {
+        const auto previous = std::exchange(Value, deadline);
+        if (!Summary) {
+            return;
+        }
+        if (previous) {
+            Summary->Sum -= previous->GetValue();
+            --Summary->Count;
+        }
+        if (deadline) {
+            Summary->Sum += deadline->GetValue();
+            ++Summary->Count;
+        }
+    }
+
     TTryStartResult TSchedulerQueryState::TryStart(const TMonotonic now) {
         Y_ENSURE(IsReady(), "query is not ready for scheduling");
         auto result = Works.TryStart(now, CpuCount);
-        if (std::holds_alternative<TSchedulerLease>(result)) {
-            WakeUpDeadline.reset();
+        if (std::holds_alternative<TSchedulerLease>(result) && Deadline.Value) {
+            Deadline.Set(std::nullopt);
         } else if (const auto* deadline = std::get_if<TMonotonic>(&result)) {
-            WakeUpDeadline = *deadline;
+            Deadline.Set(*deadline);
         }
         return result;
     }
@@ -313,7 +342,7 @@ namespace NKikimr::NConveyorComposite {
     void TSchedulerQueryState::PrepareForRemoval() {
         Works.PrepareForRemoval();
         WorkFactory.reset();
-        WakeUpDeadline.reset();
+        Deadline.Set(std::nullopt);
     }
 
     TQueryRegistry::TQueryRegistry() {
@@ -324,6 +353,9 @@ namespace NKikimr::NConveyorComposite {
 
     bool TQueryRegistry::RegisterProcess(const TSchedulerQueryIdentity& identity) {
         auto [it, inserted] = Queries.try_emplace(identity);
+        if (inserted) {
+            it->second.Deadline.Summary = &Deadlines;
+        }
         it->second.RegisterProcess();
         return inserted;
     }
@@ -391,31 +423,8 @@ namespace NKikimr::NConveyorComposite {
         }
     }
 
-    // Average algorithm without ui64 overflow
     TMonotonic TQueryRegistry::GetAverageWakeUpDeadline(const TMonotonic now) const {
-        auto states = Queries | std::views::values;
-        const ui64 count = std::ranges::count_if(states, [](const auto& state) { return state.GetWakeUpDeadline().has_value(); });
-        if (!count) {
-            return now;
-        }
-
-        ui64 average = 0;
-        ui64 remainder = 0;
-        for (const auto& state : states) {
-            if (!state.GetWakeUpDeadline()) {
-                continue;
-            }
-            const ui64 value = state.GetWakeUpDeadline()->GetValue();
-            average += value / count;
-            const ui64 valueRemainder = value % count;
-            if (remainder >= count - valueRemainder) {
-                ++average;
-                remainder -= count - valueRemainder;
-            } else {
-                remainder += valueRemainder;
-            }
-        }
-        return TMonotonic::FromValue(average);
+        return Deadlines.Count ? TMonotonic::FromValue(static_cast<ui64>(Deadlines.Sum / Deadlines.Count)) : now;
     }
 
     TSchedulerQueryState& TQueryRegistry::GetStateVerified(const TSchedulerQueryIdentity& identity) {

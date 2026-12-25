@@ -151,7 +151,8 @@ void TDistributor::HandleMain(TEvInternal::TEvRetryConfigSubscription::TPtr& /*e
     SubscribeToCompositeConveyorConfig();
 }
 
-void TDistributor::HandleMain(NActors::TEvents::TEvWakeup::TPtr& /*ev*/) {
+void TDistributor::HandleMain(NActors::TEvents::TEvWakeup::TPtr& ev) {
+    Manager->OnWakeup(ev->Get()->Tag);
     TryApplyUpdate();
     Y_UNUSED(Manager->DrainTasks());
 }

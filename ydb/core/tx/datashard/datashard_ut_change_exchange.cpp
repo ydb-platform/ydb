@@ -12,6 +12,7 @@
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/change_exchange/change_sender.h>
+#include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
@@ -551,6 +552,35 @@ Y_UNIT_TEST_SUITE(AsyncIndexChangeExchange) {
                 SimulateSleep(server, TDuration::Seconds(1));
             }
         }
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldSendRecordsOneByOneWhenLimitIsLowered, LimitPrefetch) {
+        // given
+        TPortManager pm;
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings
+            .SetDomainName("Root")
+            .SetUseRealThreads(false);
+        TServer::TPtr server = new TServer(serverSettings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        CreateShardedTable(server, sender, "/Root", "Table", TableWithIndex(SimpleAsyncIndex()));
+        auto& controls = runtime.GetAppData().Icb->DataShardControls;
+        TControlBoard::SetValue(1, LimitPrefetch ? controls.ChangeSenderPrefetchBytes : controls.ChangeRecordsReadBytes);
+        TVector<size_t> portions;
+        auto countRecords = runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvRecords>([&](auto& ev) {
+            portions.push_back(ev->Get()->Records.size());
+        });
+
+        // when
+        ExecSQL(server, sender, "UPSERT INTO `/Root/Table` (pkey, ikey) VALUES (1, 10), (2, 20), (3, 30);");
+        WaitForContent(server, "/Root/Table/by_ikey/indexImplTable",
+            "ikey = 10, pkey = 1\nikey = 20, pkey = 2\nikey = 30, pkey = 3");
+
+        // then
+        UNIT_ASSERT_GE(portions.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(portions.front(), 1);
     }
 
     Y_UNIT_TEST(ShouldDeliverChangesOnSplitMerge) {
@@ -2878,6 +2908,34 @@ Y_UNIT_TEST_SUITE(Cdc) {
         }
         UNIT_FAIL("Timed out waiting for " << count << " CDC records in " << path);
         return {};
+    }
+
+    Y_UNIT_TEST(ShouldRequestRecordsOneByOneWhenPrefetchIsLowered) {
+        // given
+        TTestPqEnv env(SimpleTable(), Updates(NKikimrSchemeOp::ECdcStreamFormatJson), false);
+        auto server = env.GetServer();
+        auto& runtime = *server->GetRuntime();
+        const auto sender = env.GetEdgeActor();
+        const auto shardActor = ResolveTablet(runtime, GetTableShards(server, sender, "/Root/Table").at(0));
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->DataShardControls.ChangeSenderPrefetchBytes);
+        TVector<size_t> requests;
+        auto countRequested = runtime.AddObserver<NChangeExchange::TEvChangeExchange::TEvRequestRecords>([&](auto& ev) {
+            if (ev->GetRecipientRewrite() == shardActor) {
+                requests.push_back(ev->Get()->Records.size());
+            }
+        });
+
+        // when
+        ExecSQL(server, sender, "UPSERT INTO `/Root/Table` (key, value) VALUES (1, 10), (2, 20), (3, 30);");
+        WaitForContent(server, sender, "/Root/Table/Stream", {
+            R"({"update":{"value":10},"key":[1]})",
+            R"({"update":{"value":20},"key":[2]})",
+            R"({"update":{"value":30},"key":[3]})",
+        });
+
+        // then
+        UNIT_ASSERT_GE(requests.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(requests.front(), 1);
     }
 
     Y_UNIT_TEST(CdcVisibilityWaitDoesNotBlockAnotherStream) {

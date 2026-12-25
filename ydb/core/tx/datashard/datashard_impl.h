@@ -3592,6 +3592,7 @@ private:
 
     TControlWrapper ChangesQueueItemsLimit;
     TControlWrapper ChangesQueueBytesLimit;
+    TControlWrapper ChangeRecordsReadBytes;
 
     // Set of InRS keys to remove from local DB.
     THashSet<TReadSetKey> InRSToRemove;

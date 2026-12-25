@@ -1673,6 +1673,16 @@ message TImmediateControlsConfig {
             MinValue: 0,
             MaxValue: 17179869184,
             DefaultValue: 0 }];
+        optional uint64 ChangeRecordsReadBytes = 28 [(ControlOptions) = {
+            Description: "Change record bodies a shard reads for its CDC and async index senders in one transaction",
+            MinValue: 1,
+            MaxValue: 16777216,
+            DefaultValue: 524288 }];
+        optional uint64 ChangeSenderPrefetchBytes = 29 [(ControlOptions) = {
+            Description: "Change record bodies one CDC or async index sender requests from the shard in advance",
+            MinValue: 1,
+            MaxValue: 16777216,
+            DefaultValue: 196608 }];
     }
 
     message TTxLimitControls {
@@ -2808,6 +2818,45 @@ message TImmediateControlsConfig {
             MinValue: 0,
             MaxValue: 86400,
             DefaultValue: 30 }];
+
+        message TWriterBackoff {
+            optional uint64 InitialDelayMs = 1 [(ControlOptions) = {
+                Description: "Delay before a replication writer repeats the first batch rejected by a shard",
+                MinValue: 1,
+                MaxValue: 60000,
+                DefaultValue: 50 }];
+            optional uint64 MaxDelayMs = 2 [(ControlOptions) = {
+                Description: "Longest delay between attempts while the shard keeps rejecting, plus up to 25% of jitter",
+                MinValue: 50,
+                MaxValue: 60000,
+                DefaultValue: 2000 }];
+        }
+        optional TWriterBackoff WriterBackoff = 2;
+
+        message TGlobalCommitBackoff {
+            optional uint64 InitialDelayMs = 1 [(ControlOptions) = {
+                Description: "Delay before a GLOBAL replication repeats the first failed commit",
+                MinValue: 1,
+                MaxValue: 10000,
+                DefaultValue: 100 }];
+            optional uint64 MaxDelayMs = 2 [(ControlOptions) = {
+                Description: "Longest delay between attempts while the commit keeps failing",
+                MinValue: 1,
+                MaxValue: 10000,
+                DefaultValue: 10000 }];
+        }
+        optional TGlobalCommitBackoff GlobalCommitBackoff = 3;
+
+        optional uint64 WriterBatchBytes = 4 [(ControlOptions) = {
+            Description: "Row changes a replication writer collects before it sends them to destination shards",
+            MinValue: 1,
+            MaxValue: 16777216,
+            DefaultValue: 196608 }];
+        optional uint64 GlobalMaxOpenWriteTxs = 5 [(ControlOptions) = {
+            Description: "Commit groups a GLOBAL replication keeps open before it extends the last one",
+            MinValue: 1,
+            MaxValue: 100,
+            DefaultValue: 5 }];
     }
     optional TReplicationControls ReplicationControls = 25;
 };

@@ -451,9 +451,9 @@ void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, 
         return;
     }
 
-    auto& backoff = WriteTxIdToCommitBackoff.try_emplace(ev->Cookie, CommitRetryInitialDelay, CommitRetryMaxDelay)
-        .first->second;
-    const auto delay = Min(backoff.Next(), CommitRetryMaxDelay);
+    auto& backoff = WriteTxIdToCommitBackoff[ev->Cookie];
+    const auto settings = CommitBackoffControls.GetSettings();
+    const auto delay = Min(backoff.Next(settings), settings.MaxDelay);
     YDB_LOG_WARN_CTX(ctx, "Delay commit retry",
         {"writeTxId", ev->Cookie},
         {"status", static_cast<ui32>(status)},

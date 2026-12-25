@@ -3,11 +3,13 @@
 #include "service.h"
 #include "worker.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/change_exchange/util.h>
 #include <ydb/core/tablet_flat/base/flat_row_eggs.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/replication/common/adjustable_backoff.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/core/tx/replication/ydb_proxy/topic_message.h>
 #include <ydb/core/tx/scheme_cache/helpers.h>
@@ -18,15 +20,47 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
+#include <util/generic/is_in.h>
 #include <util/generic/map.h>
 #include <util/generic/maybe.h>
 #include <util/generic/set.h>
 #include <util/string/builder.h>
 
+#include <memory>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_SERVICE
 
 namespace NKikimr::NReplication::NService {
+
+class TApplyBackoff {
+public:
+    void RegisterControls() {
+        Controls.Register(AppData()->Icb->ReplicationControls.WriterBackoff);
+    }
+
+    TDuration GetNextDelay(ui64 tabletId) {
+        return TabletIdToBackoff[tabletId].Next(Controls.GetSettings());
+    }
+
+    void Reset(ui64 tabletId) {
+        TabletIdToBackoff.erase(tabletId);
+    }
+
+    void RemoveMissing(const TVector<ui64>& tabletIds) {
+        EraseNodesIf(TabletIdToBackoff, [&](const auto& item) {
+            return !IsIn(tabletIds, item.first);
+        });
+    }
+
+private:
+    TBackoffControls Controls{
+        .InitialDelayMs = {50, 1, 60000},
+        .MaxDelayMs = {2000, 50, 60000},
+    };
+    THashMap<ui64, TAdjustableBackoff> TabletIdToBackoff;
+};
 
 class TTablePartitionWriter: public TActorBootstrapped<TTablePartitionWriter> {
     NActors::NStructuredLog::TStructuredMessage GetLogPrefix() const {
@@ -123,6 +157,7 @@ class TTablePartitionWriter: public TActorBootstrapped<TTablePartitionWriter> {
         const auto& record = ev->Get()->Record;
         switch (record.GetStatus()) {
         case NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_OK:
+            Backoff->Reset(TabletId);
             return Ready();
         default:
             YDB_LOG_ERROR("Apply result",
@@ -155,7 +190,9 @@ class TTablePartitionWriter: public TActorBootstrapped<TTablePartitionWriter> {
     }
 
     void DelayedLeave() {
-        static constexpr TDuration delay = TDuration::MilliSeconds(50);
+        const auto delay = Backoff->GetNextDelay(TabletId);
+        YDB_LOG_WARN("Delay apply retry",
+            {"delayMs", delay.MilliSeconds()});
         Schedule(delay, new TEvents::TEvWakeup());
     }
 
@@ -189,12 +226,14 @@ public:
             const TString& database,
             ui64 tabletId,
             const TTableId& tableId,
-            THolder<IChangeRecordSerializer>&& serializer)
+            THolder<IChangeRecordSerializer>&& serializer,
+            std::shared_ptr<TApplyBackoff> backoff)
         : Parent(parent)
         , Database(database)
         , TabletId(tabletId)
         , TableId(tableId)
         , Serializer(std::move(serializer))
+        , Backoff(std::move(backoff))
     {}
 
     void Bootstrap() {
@@ -221,6 +260,7 @@ private:
     TActorId LeaderPipeCache;
     ui64 SubscribeCookie = 0;
     THolder<IChangeRecordSerializer> Serializer;
+    const std::shared_ptr<TApplyBackoff> Backoff;
 
 }; // TTablePartitionWriter
 
@@ -308,6 +348,8 @@ class TLocalTableWriter
         YDB_LOG_DEBUG("Handshake",
             {"worker", Worker});
 
+        Backoff->RegisterControls();
+        TControlBoard::RegisterSharedControl(MemLimit, AppData()->Icb->ReplicationControls.WriterBatchBytes);
         ResolveTable();
     }
 
@@ -470,7 +512,9 @@ class TLocalTableWriter
 
         TableVersion = entry.GeneralVersion;
         KeyDesc = std::move(entry.KeyDescription);
-        CreateSenders(NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
+        const auto partitionIds = NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions());
+        Backoff->RemoveMissing(partitionIds);
+        CreateSenders(partitionIds);
 
         if (!Initialized) {
             YDB_LOG_DEBUG("Send handshake",
@@ -493,7 +537,7 @@ class TLocalTableWriter
     IActor* CreateSender(ui64 partitionId) const override {
         YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         const auto tableId = TTableId(TablePathId, Schema->Version);
-        return new TTablePartitionWriter(SelfId(), Database, partitionId, tableId, Serializer->Clone());
+        return new TTablePartitionWriter(SelfId(), Database, partitionId, tableId, Serializer->Clone(), Backoff);
     }
 
     void Handle(TEvWorker::TEvData::TPtr& ev) {
@@ -956,6 +1000,7 @@ private:
     THolder<IChangeRecordParser> Parser;
     THolder<IChangeRecordSerializer> Serializer;
     std::function<NChangeExchange::IPartitionResolverVisitor*(const NKikimr::TKeyDesc&)> CreateResolverFn;
+    const std::shared_ptr<TApplyBackoff> Backoff = std::make_shared<TApplyBackoff>();
 
     TActorId Worker;
     ui64 TableVersion = 0;

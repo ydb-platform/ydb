@@ -9,6 +9,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
@@ -9074,6 +9075,21 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
 
     Y_UNIT_TEST(SyncIndexJoinBeyondCompletedGlobalFrontierAfterRestart) {
         CheckSyncIndexJoinBoundaryAndScopedAssignmentsSurviveRestart(true);
+    }
+
+    Y_UNIT_TEST(ShouldExtendIndexWriteTxWhenOpenWriteTxLimitIsLowered) {
+        // given
+        TIndexBuildTestEnv env;
+        const auto worker = env.StartIndexBuild();
+        TControlBoard::SetValue(1, env.GetRuntime().GetAppData().Icb->ReplicationControls.GlobalMaxOpenWriteTxs);
+        const auto first = env.RequestTxId(worker, 201)->Get()->Record.GetVersionTxIds(0).GetTxId();
+
+        // when
+        const auto second = env.RequestTxId(worker, 10201)->Get()->Record.GetVersionTxIds(0).GetTxId();
+
+        // then
+        env.AssertBuildPhase(worker, NKikimrReplication::TIndexBuildState::FILLING);
+        UNIT_ASSERT_VALUES_EQUAL(second, first);
     }
 
     Y_UNIT_TEST(ShouldKeepIndexBuildStreamDirectWhenKeyRangeIsEnabled) {

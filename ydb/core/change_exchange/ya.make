@@ -13,6 +13,7 @@ GENERATE_ENUM_SERIALIZATION(change_record.h)
 
 PEERDIR(
     ydb/core/base
+    ydb/core/control/lib
     ydb/core/scheme
     ydb/library/actors/core
     library/cpp/monlib/service/pages

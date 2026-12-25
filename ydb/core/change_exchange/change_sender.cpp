@@ -134,11 +134,12 @@ void TChangeSender::RequestRecords() {
 
     auto it = Enqueued.begin();
     TVector<TIncompleteRecord> records;
+    const ui64 memLimit = MemLimit;
 
     bool exceeded = false;
     while (it != Enqueued.end()) {
         const auto memUsage = GetRecordMemUsage(it->BodySize);
-        if (MemUsage && (MemUsage + memUsage) > MemLimit) {
+        if (MemUsage && (MemUsage + memUsage) > memLimit) {
             if (!it->ReEnqueued || exceeded) {
                 break;
             }
@@ -546,7 +547,7 @@ void TChangeSender::RenderHtmlPage(ui64 tabletId, NMon::TEvRemoteHttpInfo::TPtr&
         SimplePanel(html, "Info", [this](IOutputStream& html) {
             HTML(html) {
                 DL_CLASS("dl-horizontal") {
-                    TermDesc(html, "MemLimit", MemLimit);
+                    TermDesc(html, "MemLimit", static_cast<ui64>(MemLimit));
                     TermDesc(html, "MemUsage", MemUsage);
                 }
             }

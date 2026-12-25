@@ -119,7 +119,7 @@ Y_UNIT_TEST(DropReplicationConsumerOnFrozenCdcStream) {
         UNIT_ASSERT(result);
         UNIT_ASSERT_VALUES_EQUAL(result->Topics.size(), 1);
         const auto& topic = result->Topics.begin()->second;
-        UNIT_ASSERT_VALUES_EQUAL(topic.Status, NDescriber::EStatus::Success);
+        UNIT_ASSERT_VALUES_EQUAL(topic.Status, NDescriber::EStatus::SUCCESS);
         return topic.Info->Description.GetPQTabletConfig();
     };
     const auto before = describe();

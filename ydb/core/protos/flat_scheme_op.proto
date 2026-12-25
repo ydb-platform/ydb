@@ -512,9 +512,6 @@ message TTableDescription {
     // Omit ReplicationConfig in the request so an older SchemeShard rejects the empty ALTER.
     // The accepting SchemeShard adds Mode=NONE to pending AlterData for its DataShards.
     repeated NKikimrProto.TPathID ActivateCdcStreams = 59;
-
-    // DataShard-local owners of dropped STORED columns awaiting cancellation.
-    map<uint32, uint64> DroppedGeneratedColumnBuilds = 60;
 }
 
 message TCompressionOptions {

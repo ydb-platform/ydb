@@ -121,16 +121,8 @@ bool TUserTable::CanInitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexI
         return false;
     }
 
-    if (AnyOf(Columns, [&](const auto& entry) {
+    return !AnyOf(Columns, [&](const auto& entry) {
         return entry.first != columnId && entry.second.MatchesActiveBuild(buildIndexId);
-    })) {
-        return false;
-    }
-
-    NKikimrSchemeOp::TTableDescription schema;
-    GetSchema(schema);
-    return !AnyOf(schema.GetDroppedGeneratedColumnBuilds(), [&](const auto& entry) {
-        return entry.second == buildIndexId;
     });
 }
 
@@ -148,24 +140,6 @@ void TUserTable::InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) 
             columnDescription.SetBuildIndexId(buildIndexId);
         }
     }
-    SetSchema(schema);
-}
-
-bool TUserTable::HasDroppedGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) const {
-    NKikimrSchemeOp::TTableDescription schema;
-    GetSchema(schema);
-    const auto& dropped = schema.GetDroppedGeneratedColumnBuilds();
-    const auto it = dropped.find(columnId);
-    return it != dropped.end() && it->second == buildIndexId;
-}
-
-void TUserTable::FinishGeneratedColumnCancellation(ui32 columnId, ui64 buildIndexId) {
-    NKikimrSchemeOp::TTableDescription schema;
-    GetSchema(schema);
-    auto& dropped = *schema.MutableDroppedGeneratedColumnBuilds();
-    const auto it = dropped.find(columnId);
-    Y_ENSURE(it != dropped.end() && it->second == buildIndexId);
-    dropped.erase(it);
     SetSchema(schema);
 }
 
@@ -608,13 +582,7 @@ void TUserTable::AlterSchema(const NKikimrSchemeOp::TTableDescription* delta) {
     THashMap<ui32, const NKikimrSchemeOp::TDefaultExpressionColumnDescription*> expressions;
     for (const auto& column : oldColumns) {
         if (column.HasDefaultFromExpression()) {
-            const auto& expression = column.GetDefaultFromExpression();
-            expressions.emplace(column.GetId(), &expression);
-            if (expression.GetStored() && !expression.GetWritable()
-                && column.GetIsBuildInProgress() && column.GetBuildIndexId() && !Columns.contains(column.GetId()))
-            {
-                (*schema.MutableDroppedGeneratedColumnBuilds())[column.GetId()] = column.GetBuildIndexId();
-            }
+            expressions.emplace(column.GetId(), &column.GetDefaultFromExpression());
         }
     }
     if (delta) {

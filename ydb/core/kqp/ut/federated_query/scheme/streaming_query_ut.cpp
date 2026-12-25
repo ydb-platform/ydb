@@ -360,8 +360,9 @@ Y_UNIT_TEST_SUITE(KqpSchemeStreamingQuery) {
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), status, sql << "\n" << result.GetIssues().ToString());
 
             if (status == EStatus::PRECONDITION_FAILED) {
-                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Changing WATERMARK_LATE_EVENTS_POLICY");
-                UNIT_ASSERT(!result.GetIssues().ToString().Contains("FORCE"));
+                const TString issues = result.GetIssues().ToString();
+                UNIT_ASSERT_STRING_CONTAINS(issues, "Changing WATERMARK_LATE_EVENTS_POLICY");
+                UNIT_ASSERT(!issues.Contains("FORCE"));
             }
         };
         const auto check = [&](const TString& policy, const TString& revision, bool force) {

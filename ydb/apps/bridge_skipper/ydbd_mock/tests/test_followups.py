@@ -1,6 +1,6 @@
 import unittest
 
-from ydb.apps.bridge_skipper.ydbd_mock.lib import followups, model
+from ydb.apps.bridge_skipper.ydbd_mock.lib import followups, lifecycle, model
 from ydb.apps.bridge_skipper.ydbd_mock.lib.followups import Due
 from ydb.apps.bridge_skipper.ydbd_mock.lib.model import ClusterState, Stage, Stored, SyncTracker
 from ydb.apps.bridge_skipper.ydbd_mock.lib.topology import Timings
@@ -21,6 +21,27 @@ def due(state, tracker=None, connected=lambda p: True):
 class DueTest(unittest.TestCase):
     def test_nothing_due_in_a_healthy_cluster(self):
         self.assertEqual(due(st([S, S, S])), [])
+
+    def test_pile_timer_belongs_to_one_operation(self):
+        names = ["a", "b"]
+        state = st([S, Stored.INACTIVE])
+        previous = {}
+        for kind in ("add", "remove", "add", "remove"):
+            state = lifecycle.start(state, kind, "b", names)
+            timer, = due(state)
+            if kind in previous:
+                # The replica missed the intervening completion and opposite operation.
+                stale = previous[kind]
+                self.assertNotEqual(stale.key, timer.key)
+                self.assertIsNone(followups.build_commit(state, stale))
+            previous[kind] = timer
+
+            retry = model.derive_metadata(state)
+            retry.pending_pile_operation["error_reason"] = "retrying"
+            self.assertEqual(due(retry), [timer])
+            state = followups.build_commit(retry, timer)
+            self.assertIsNone(state.pending_pile_operation)
+            self.assertEqual(state.stored(1), D if kind == "add" else Stored.INACTIVE)
 
     def test_promote(self):
         self.assertEqual(due(st([S, S], primary=0, promoted=1)), [Due("promote", 1)])

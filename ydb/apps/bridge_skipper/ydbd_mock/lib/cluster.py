@@ -84,8 +84,8 @@ class PileInstance:
         self._running = False
         self._reset_epoch = 0
         self._reset_pending = False
-        self._timers: typing.Dict[typing.Tuple[str, int], _Timer] = {}
-        self._retry_not_before: typing.Dict[typing.Tuple[str, int], float] = {}
+        self._timers: typing.Dict[followups.DueKey, _Timer] = {}
+        self._retry_not_before: typing.Dict[followups.DueKey, float] = {}
         self._refused_pull: typing.Dict[int, typing.Tuple[int, int]] = {}
         self._bg: typing.Set["asyncio.Task"] = set()
         self._aborts: typing.Set["asyncio.Task"] = set()   # aborts in flight: stop() lets them finish
@@ -789,7 +789,7 @@ class PileInstance:
             return False
         return self.ready()
 
-    def _current_due(self) -> typing.Dict[typing.Tuple[str, int], followups.Due]:
+    def _current_due(self) -> typing.Dict[followups.DueKey, followups.Due]:
         if not self._followups_enabled():
             return {}
         return {d.key: d for d in followups.due_followups(self.replica.state, self.tracker, self.connected)
@@ -800,6 +800,11 @@ class PileInstance:
         if not self._running:
             return
         wanted = self._current_due()
+        # A finished attempt can leave a retry behind after its operation was replaced.
+        pending = self.replica.state.pending_pile_operation
+        for key in list(self._retry_not_before):
+            if key[2] is not None and (not pending or key[2] != pending.get("operation_id")):
+                del self._retry_not_before[key]
         for key, timer in list(self._timers.items()):
             if key not in wanted and not timer.started:
                 del self._timers[key]

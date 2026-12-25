@@ -156,6 +156,10 @@ void TReaderBufferMetrics::DropUndecoded(const void* response, int codec, const 
             return; // out of memory: the rest leaves with the response object
         }
     }
+    DropUndecoded(response, announced);
+}
+
+void TReaderBufferMetrics::DropUndecoded(const void* response, std::uint64_t announced) noexcept {
     if (announced == 1) {
         return;
     }

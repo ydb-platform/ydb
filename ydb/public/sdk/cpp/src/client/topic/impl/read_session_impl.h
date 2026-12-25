@@ -138,7 +138,8 @@ using TCallbackContextPtr = std::shared_ptr<TCallbackContext<TSingleClusterReadS
 template <bool UseMigrationProtocol>
 class TUserRetrievedEventsInfoAccumulator {
 public:
-    void Add(TDataDecompressionInfoPtr<UseMigrationProtocol> info, i64 decompressedSize, size_t messagesCount = 1);
+    void Add(TDataDecompressionInfoPtr<UseMigrationProtocol> info, i64 decompressedSize,
+             size_t messagesCount = 1, std::optional<size_t> bufferMessagesCount = std::nullopt);
     void OnUserRetrievedEvent() const;
 
     const auto& GetCounters() const {
@@ -149,6 +150,7 @@ private:
     struct TCounter {
         i64 DecompressedSize = 0;
         size_t MessagesCount = 0;
+        size_t InFlightMessagesCount = 0;
     };
 
     std::map<TDataDecompressionInfoPtr<UseMigrationProtocol>, TCounter> Counters;
@@ -264,6 +266,7 @@ public:
         std::vector<TCompressedMessage> CompressedMessages;
         size_t DataSize = 0;
         size_t MessagesTaken = 0;
+        std::optional<size_t> BufferMessagesTaken;
     };
 
     TDataDecompressionInfo(const TDataDecompressionInfo&) = default;
@@ -391,6 +394,10 @@ private:
         }
         size_t AddedMessagesCount() const {
             return LogicalMessagesCount;
+        }
+
+        bool HasMessages() const {
+            return !Messages.empty();
         }
 
         i64 GetEstimatedDecompressedSize() const {

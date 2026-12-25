@@ -530,3 +530,40 @@ static_erasure: none
             )
 
         self.assertEqual(probes, [])
+
+
+class PDiskBootstrapTest(TestCase):
+    def test_wait_before_database_creation(self):
+        for v2 in (False, True):
+            with self.subTest(v2=v2):
+                calls = mock.Mock()
+                details = SimpleNamespace(hosts=[SimpleNamespace(hostname='h', drives=[SimpleNamespace(path='/d')])],
+                                          grpc_config={'port': 2135})
+                with mock.patch.object(handlers.config_client, 'ConfigClient', return_value=calls), \
+                        mock.patch.object(handlers.blobstorage_init, 'wait_pdisks_ready', calls.wait):
+                    instance = handlers.Slice({}, nodes.Nodes(['h']), details, configurator=SimpleNamespace(v2=v2))
+                    instance._Slice__init_blobstorage_kikimr = calls.init
+                    instance._Slice__create_databases = calls.create
+                    instance._dynamic_provision()
+                    self.assertEqual(calls.mock_calls, [
+                        mock.call.bootstrap_cluster(mock.ANY) if v2 else mock.call.init(),
+                        mock.call.wait('h:2135', [('h', '/d')]),
+                        mock.call.create(),
+                    ])
+
+    def test_disk_readiness(self):
+        from ydb.core.protos import blobstorage_config_pb2, blobstorage_disk_pb2, blobstorage_base3_pb2
+        from ydb.tools.ydbd_slice.blobstorage_init import _pending_disks
+
+        config = blobstorage_config_pb2.TBaseConfig()
+        node = config.Node.add(NodeId=1, Connected=False)
+        node.HostKey.Fqdn = 'h'
+        disk = config.PDisk.add(NodeId=1, Path='/d', DriveStatus=blobstorage_base3_pb2.ACTIVE)
+        expected = {('h', '/d'), ('h', '/e')}
+        self.assertEqual(_pending_disks(config, expected)[('h', '/d')], 'node disconnected')
+        node.Connected = True
+        self.assertEqual(_pending_disks(config, expected)[('h', '/d')], 'no state reported')
+        disk.PDiskMetrics.State = blobstorage_disk_pb2.TPDiskState.Initial
+        self.assertEqual(_pending_disks(config, expected)[('h', '/d')], 'Initial')
+        disk.PDiskMetrics.State = blobstorage_disk_pb2.TPDiskState.Normal
+        self.assertEqual(_pending_disks(config, expected), {('h', '/e'): 'not registered'})

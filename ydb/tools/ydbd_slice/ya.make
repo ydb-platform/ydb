@@ -27,6 +27,7 @@ PY_SRCS(
 )
 
 PEERDIR(
+    ydb/core/protos
     ydb/tools/cfg
     ydb/tools/cfg/config_yaml
     ydb/public/sdk/python

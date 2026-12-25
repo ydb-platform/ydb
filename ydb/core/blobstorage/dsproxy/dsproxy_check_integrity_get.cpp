@@ -67,6 +67,7 @@ class TBlobStorageGroupCheckIntegrityRequest : public TBlobStorageGroupRequestAc
                     }
                     break;
                 case NKikimrProto::NOT_YET:
+                case NKikimrProto::CORRUPTED: // the disk can neither read this part nor restore it from other disks
                     if (!id.PartId()) {
                         return false;
                     }

@@ -448,7 +448,6 @@ namespace NKikimr {
                         }
 
                         if (q.GetStatus() == NKikimrProto::OK) {
-                            Y_VERIFY_DEBUG_S(msg->HasBlob(q), ReplCtx->VCtx->VDiskLogPrefix);
                             TRope buffer = msg->GetBlobData(q);
                             if (buffer.size() != GType.PartSize(id)) {
                                 TString message = VDISKP(ReplCtx->VCtx->VDiskLogPrefix,
@@ -459,9 +458,9 @@ namespace NKikimr {
                                     {"marker", "BSVR26"},
                                     {"blobId", id},
                                     {"bufferSize", buffer.size()});
-                                Y_DEBUG_ABORT_S(ReplCtx->VCtx->VDiskLogPrefix << message);
 
-                                // count this blob as erroneous one
+                                // count this blob as erroneous one; the disk may still have the correct data
+                                HasTransientErrors = true;
                                 portion.DataPortion.AddError(id, NKikimrProto::ERROR);
                             } else {
                                 Stat.LogoBlobGotIt++;

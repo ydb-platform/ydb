@@ -622,6 +622,11 @@ Y_UNIT_TEST_SUITE(Donor) {
         });
     }
 
+    Y_UNIT_TEST(IncompleteDataDoesNotDropDonor) {
+        CheckDonorRetry([](auto& msg) { msg.Record.MutableResult(0)->ClearPayload(); });
+        CheckDonorRetry([](auto& msg) { msg.Record.MutableResult(0)->SetBufferData("short"); });
+    }
+
     Y_UNIT_TEST(InvalidCookieDoesNotStopReplication) {
         CheckDonorRetry([](auto& msg) { msg.Record.MutableResult(1)->SetCookie(0); }, 2);
         CheckDonorRetry([](auto& msg) { msg.Record.MutableResult(1)->ClearCookie(); }, 2);

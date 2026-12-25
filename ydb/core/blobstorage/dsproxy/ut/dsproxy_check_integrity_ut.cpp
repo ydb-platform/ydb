@@ -252,6 +252,45 @@ Y_UNIT_TEST(MalformedIntegrityReplyCountsAsDiskError) {
     }
 }
 
+Y_UNIT_TEST(CorruptedPartsAreNotDiskErrors) {
+    // A negative number is a part that the disk reports as CORRUPTED.
+    auto check = [](const std::vector<std::vector<int>>& disks, EPlacementStatus placementStatus) {
+        TFixture fx(TBlobStorageGroupType::Erasure4Plus2Block);
+        const auto id = fx.MakeBlobId(200008);
+        auto& group = fx.TestState->GetGroupMock();
+        UNIT_ASSERT_VALUES_EQUAL(disks.size(), fx.SubgroupSize());
+        for (ui32 slot = 0; slot < disks.size(); ++slot) {
+            for (const int part : disks[slot]) {
+                group.PutPartAtSlot(id, slot, std::abs(part), fx.TestState->BlobData);
+            }
+        }
+        fx.SendCheckIntegrity(id);
+        for (ui32 i = 0; i < fx.SubgroupSize(); ++i) {
+            auto req = fx.TestState->GrabEventPtr<TEvBlobStorage::TEvVGet>();
+            auto reply = fx.TestState->CreateEventResultPtr(req, NKikimrProto::UNKNOWN);
+            group.OnVGet(*req->Get(), *reply->Get());
+            const auto disk = VDiskIDFromVDiskID(req->Get()->Record.GetVDiskID());
+            const auto& parts = disks[fx.Env.Info->GetIdxInSubgroup(disk, id.Hash())];
+            for (auto& item : *reply->Get()->Record.MutableResult()) {
+                const int part = LogoBlobIDFromLogoBlobID(item.GetBlobID()).PartId();
+                if (part && std::find(parts.begin(), parts.end(), -part) != parts.end()) {
+                    item.SetStatus(NKikimrProto::CORRUPTED);
+                    item.ClearPayload();
+                }
+            }
+            fx.Runtime.Send(reply.Release());
+        }
+        TAutoPtr<IEventHandle> handle;
+        AssertResultOk(fx.GrabResult(handle), id, placementStatus, TEvCheckIntegrityResult::DS_OK);
+    };
+
+    // The intact part 4 next to the corrupted one makes the blob recoverable.
+    check({{1}, {2}, {3}, {}, {}, {}, {-1, 4}, {}}, TEvCheckIntegrityResult::PS_BLOB_IS_RECOVERABLE);
+    // The blob is lost, although no disk has failed.
+    check({{-1}, {2}, {3}, {4}, {}, {}, {}, {}}, TEvCheckIntegrityResult::PS_BLOB_IS_LOST);
+    check({{-1}, {-2}, {-3}, {4}, {5}, {6}, {}, {}}, TEvCheckIntegrityResult::PS_BLOB_IS_LOST);
+}
+
 Y_UNIT_TEST(PlacementOkOneErrorOnHandoff) {
     // All 6 parts present on primary slots; one handoff disk is errored.
     // Failure model tolerates 1 errored disk -> still EBS_FULL.

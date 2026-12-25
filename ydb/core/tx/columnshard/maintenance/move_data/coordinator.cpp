@@ -240,7 +240,10 @@ void TMoveDataCoordinator::OnShardWakeup() {
     if (!State || State->Phase != EPhase::ProcessingPortions) {
         return;
     }
-    if (State->ScanActor || !State->InFlightRewrites.empty()) {
+    if (!State->InFlightRewrites.empty()) {
+        return;
+    }
+    if (State->ScanActor && !State->RetryOnWakeup) {
         return;
     }
     if (State->Portions.HasRewriteCandidates()) {

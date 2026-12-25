@@ -259,6 +259,7 @@ class BridgeServicer(_Servicer, ydb_bridge_v1_pb2_grpc.BridgeServiceServicer):
             self.rt.track_update_reply(context)
             outcome = await self.inst.admin_lifecycle(
                 kind, getattr(request, "pile_name", ""),
+                skip_storage_pool_conversion=request.skip_storage_pool_conversion if kind == "convert" else False,
                 accepted=lambda: self._checkpoint(method, "after_acceptance", context),
                 committed=lambda: self._checkpoint(method, "after_commit", context))
             if outcome.error:

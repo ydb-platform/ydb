@@ -114,6 +114,26 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(issue.status, health.StatusFlag.BLUE)
             self.assertEqual(issue.message, "One ring has unavailable replicas")
 
+    async def test_storage_pool_conversion_policy(self):
+        for enabled in (False, True):
+            with self.subTest(enable_non_uniform_storage=enabled):
+                cluster = await self.make(piles=3, initial={"configured_piles": ["pile1"], "bridged": False},
+                                          policies=Policies(enable_non_uniform_storage=enabled))
+                await self.gates(cluster, hold=["convert"])
+                stub = cluster.bridge(cluster.label("pile1"))
+                inst = cluster.inst("pile1")
+                before = inst.state.copy()
+                rejected = await stub.ConvertToBridge(
+                    bridge.ConvertToBridgeRequest(skip_storage_pool_conversion=not enabled), timeout=2)
+                self.assertEqual(rejected.operation.status, model.INTERNAL_ERROR)
+                self.assertEqual(inst.state, before)
+
+                accepted = await stub.ConvertToBridge(
+                    bridge.ConvertToBridgeRequest(skip_storage_pool_conversion=enabled), timeout=2)
+                self.assertEqual(accepted.operation.status, model.SUCCESS, accepted.operation.issues)
+                state = await self.state(cluster)
+                self.assertEqual(state.conversion_in_progress, not enabled)
+
     async def test_preconversion_and_same_generation_completion(self):
         cluster = await self.make(piles=3, initial={"configured_piles": ["pile1"], "bridged": False})
         stub = cluster.bridge(cluster.label("pile1"))

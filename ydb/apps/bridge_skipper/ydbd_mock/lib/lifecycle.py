@@ -64,7 +64,7 @@ def configure(current, values, names, initial=False):
     return new
 
 
-def start(current, kind, name, names):
+def start(current, kind, name, names, *, skip_storage_pool_conversion=False, enable_non_uniform_storage=False):
     def fail(message):
         return MockError(model.INTERNAL_ERROR, message)
 
@@ -75,9 +75,13 @@ def start(current, kind, name, names):
             return fail("BridgeConfig must contain exactly one pile to convert cluster to bridged one")
         if current.bridged:
             return fail("Cluster is already bridged one")
+        if skip_storage_pool_conversion and not enable_non_uniform_storage:
+            return fail("skipping storage pool conversion requires bridge_config.enable_non_uniform_storage")
+        if not skip_storage_pool_conversion and enable_non_uniform_storage:
+            return fail("enable non-uniform storage only after BSC conversion completes")
         new = model.derive_metadata(current)
         new.bridged = True
-        new.conversion_in_progress = True
+        new.conversion_in_progress = not skip_storage_pool_conversion
         return new
     if not current.bridged:
         return fail("Bridge mode is not enabled")

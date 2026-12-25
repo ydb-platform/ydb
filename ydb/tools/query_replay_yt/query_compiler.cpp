@@ -519,6 +519,13 @@ private:
                 ev->Status = TQueryReplayEvents::CompileError;
             }
             ev->Message = issues.ToString();
+            // StatisticsInternal is part of the server. An incomplete replay build
+            // must not report its absence as a query compilation regression.
+            if (ev->Status == TQueryReplayEvents::CompileError
+                && !FunctionRegistry->IsLoadedUdfModule("StatisticsInternal")
+                && ev->Message.Contains("Module StatisticsInternal is not registered")) {
+                ev->Status = TQueryReplayEvents::QrInternalError;
+            }
             Cerr << "Failed to compile query: " << ev->Message << Endl;
             WriteRepro();
         } else {

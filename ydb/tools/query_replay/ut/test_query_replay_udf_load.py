@@ -5,7 +5,9 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from helpers import YT_BINARY, run_replay
+import pytest
+
+from helpers import YT_BINARY, assert_yt_ok, run_replay
 
 MISSING_UDF = ('--udf-file', '/nonexistent/libunicode_udf.so')
 
@@ -39,6 +41,28 @@ def _run_yt(query, *udf_args):
 
 
 class TestQueryReplayUdfLoad:
+    @pytest.mark.parametrize('name,args', [('HLL', ''), ('CMS', ', 256, 8'), ('EWH', ', 2, 0, 10')])
+    def test_statistics_internal(self, name, args):
+        # The aggregation factory emitted by the statistics service for ANALYZE.
+        sql = f'''
+            $factory = AggregationFactory(
+                "UDAF",
+                ($item, $parent) -> {{ return Udf(StatisticsInternal::{name}Create, $parent as Depends)($item{args}) }},
+                ($state, $item, $parent) -> {{ return Udf(StatisticsInternal::{name}AddValue, $parent as Depends)($state, $item) }},
+                StatisticsInternal::{name}Merge,
+                StatisticsInternal::{name}Finalize,
+                StatisticsInternal::{name}Serialize,
+                StatisticsInternal::{name}Deserialize
+            );
+            SELECT AGGREGATE_BY(key, $factory) FROM AS_TABLE([<|key: 1|>, <|key: 2|>]);
+        '''
+        assert_yt_ok({'query_id': f'collect-{name}', 'query_text': sql, 'query_type': 'QUERY_TYPE_SQL_SCAN'})
+
+    def test_statistics_internal_unknown_function(self):
+        result = _run_yt({'query_id': 'unknown-stat', 'query_text': 'SELECT StatisticsInternal::NoSuchFunction();'})
+        assert 'compile_error' in result.stdout.splitlines(), result.stdout
+        assert 'Module StatisticsInternal is not registered' not in result.stdout, result.stdout
+
     def test_missing_udf_query_stays_compile_error(self):
         result = _run_yt(MISSING_UDF_QUERY, *MISSING_UDF)
         output = result.stdout

@@ -39,8 +39,8 @@ void FinalizeJoinPhysicalProps(TOpJoin& join, const TRBOContext& rboCtx) {
     }
 }
 
-TIntrusivePtr<TConnection> MakePortConnection(const IOperator& port, ui32 outputIndex) {
-    if (IsReplicatedRead(port)) {
+TIntrusivePtr<TConnection> MakeReplicateOutputConnection(const IOperator& replicateOutput, ui32 outputIndex) {
+    if (IsReplicatedRead(replicateOutput)) {
         return MakeIntrusive<TUnionAllConnection>(outputIndex);
     }
     return MakeIntrusive<TMapConnection>(outputIndex);
@@ -72,20 +72,20 @@ const TStageEdge& ConnectMaterializedRows(TPlanProps& props, const IOperator& in
     return props.StageGraph.Connect(producer, consumer, MakeIntrusive<TMaterializeConnection>(inlineProjection, output.value_or(0)));
 }
 
-void AssignMaterializedPort(TOpReplicate& port, TPlanProps& props) {
-    const auto& producer = *port.GetInput();
-    if (port.Parents.size() == 1) {
-        const auto [parent, index] = port.Parents.front();
+void AssignMaterializedReplicateOutput(TOpReplicate& replicateOutput, TPlanProps& props) {
+    const auto& producer = *replicateOutput.GetInput();
+    if (replicateOutput.Parents.size() == 1) {
+        const auto [parent, index] = replicateOutput.Parents.front();
         if (parent->Kind == EOperator::Join && index == 0) {
             // The join binds this input directly in its own stage.
-            port.Props.StageId = producer.Props.StageId;
+            replicateOutput.Props.StageId = producer.Props.StageId;
             return;
         }
     }
 
     const auto& stage = props.StageGraph.AddStage();
-    port.Props.StageId = stage.Id();
-    props.BindStageInput(port, 0, ConnectMaterializedRows(props, producer, stage));
+    replicateOutput.Props.StageId = stage.Id();
+    props.BindStageInput(replicateOutput, 0, ConnectMaterializedRows(props, producer, stage));
 }
 
 void AssignMaterializedLookupJoin(TOpJoin& join, TRBOContext& ctx, TPlanProps& props) {
@@ -101,8 +101,75 @@ void AssignMaterializedLookupJoin(TOpJoin& join, TRBOContext& ctx, TPlanProps& p
     }
 
     FinalizeJoinPhysicalProps(join, ctx);
-    const auto& port = CastOperator<TOpReplicate>(*join.GetLeftInput());
-    props.BindStageInput(join, 0, ConnectMaterializedRows(props, *port.GetInput(), props.GetStage(join)));
+    const auto& replicateOutput = CastOperator<TOpReplicate>(*join.GetLeftInput());
+    props.BindStageInput(join, 0, ConnectMaterializedRows(props, *replicateOutput.GetInput(), props.GetStage(join)));
+}
+
+bool IsSingleKeyRange(const TOpRead::TRangeInfo& range) {
+    // A full point prefix can also describe an IN list. Require a single literal or parameterized range.
+    if (!range.LiteralRange || range.KeyColumns.empty()) {
+        return false;
+    }
+    if (range.PointPrefixLen == range.KeyColumns.size()) {
+        return true;
+    }
+
+    // BETWEEN and paired inequalities can have identical bounds without a point prefix.
+    // The extractor can build separate nodes for the same key value.
+    const NYql::NNodes::TKqlKeyRange bounds(range.LiteralRange);
+    const auto from = bounds.From();
+    const auto to = bounds.To();
+    return from.Maybe<NYql::NNodes::TKqlKeyInc>() && to.Maybe<NYql::NNodes::TKqlKeyInc>() &&
+        from.ArgCount() == range.KeyColumns.size() && to.ArgCount() == range.KeyColumns.size() &&
+        NYql::CompareExprTreeParts(from.Ref(), to.Ref(), {});
+}
+
+bool IsSingleKeyRead(const TOpRead& read, const TRBOContext& ctx) {
+    if (read.GetTableStorageType() != NYql::EStorageType::RowStorage || !read.RangeInfo || !IsSingleKeyRange(*read.RangeInfo)) {
+        return false;
+    }
+    const auto& kqpCtx = ctx.KqpCtx;
+    const auto& table = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, NYql::NNodes::TKqpTable(read.GetTable()).Path().Value());
+    return table.Metadata && table.Metadata->Kind != NYql::EKikimrTableKind::SysView;
+}
+
+bool IsScalarAggregateOverLimitedRowRead(const TOpAggregate& aggregate, const TPlanProps& props) {
+    if (!aggregate.GetKeyColumns().Items().empty() || aggregate.IsDistinctAll()) {
+        return false;
+    }
+
+    // COUNT(*) can project a constant between the subquery limit and the aggregate.
+    auto input = aggregate.GetInput();
+    while (input->Kind == EOperator::Map) {
+        input = input->GetChild(0);
+    }
+    return input->Kind == EOperator::Limit && props.GetStage(*input->GetChild(0)).StorageType() == NYql::EStorageType::RowStorage;
+}
+
+bool CanReuseStageForLimit(const IOperator& input, const TPlanProps& props, const TRBOContext& ctx) {
+    if (input.Kind == EOperator::Replicate) {
+        return false;
+    }
+    if (input.Kind == EOperator::Sort || props.GetStage(input).IsSingleKeyRead()) {
+        return true;
+    }
+
+    // A LIMIT or a scalar aggregate already gathers the row read into a single task.
+    // Keep the Data Query result cap there. A grouped aggregate can have many tasks.
+    if (!ctx.KqpCtx.IsDataQuery() || (input.Kind != EOperator::Limit && input.Kind != EOperator::Aggregate)) {
+        return false;
+    }
+    const auto& edges = props.StageGraph.IncomingEdges(props.GetStage(input));
+    if (edges.size() != 1 || !IsConnection<TUnionAllConnection>(edges.front()->Connection())) {
+        return false;
+    }
+    if (edges.front()->Producer().StorageType() == NYql::EStorageType::RowStorage) {
+        return true;
+    }
+
+    // The subquery limit has its own stage. The final scalar aggregate still gathers
+    // its output into one task, so the result cap can stay above the aggregate there.
+    return input.Kind == EOperator::Aggregate && IsScalarAggregateOverLimitedRowRead(CastOperator<TOpAggregate>(input), props);
 }
 
 void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
@@ -121,7 +188,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         TString readName;
         if (input->Kind == EOperator::Source) {
             const auto opRead = CastOperator<TOpRead>(input);
-            const auto& newStage = props.StageGraph.AddSourceStage(opRead->StorageType);
+            const auto& newStage = props.StageGraph.AddSourceStage(opRead->StorageType, IsSingleKeyRead(*opRead, ctx));
             input->Props.StageId = newStage.Id();
             readName = opRead->Alias;
         } else {
@@ -130,12 +197,12 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         }
         YQL_CLOG(TRACE, CoreDq) << "Assign stages source: " << readName;
     } else if (input->Kind == EOperator::Replicate) {
-        auto& port = CastOperator<TOpReplicate>(*input);
-        if (IsMaterializedPort(port)) {
-            return AssignMaterializedPort(port, props);
+        auto& replicateOutput = CastOperator<TOpReplicate>(*input);
+        if (IsMaterializedReplicateOutput(replicateOutput)) {
+            return AssignMaterializedReplicateOutput(replicateOutput, props);
         }
 
-        auto& hub = port.GetReplicate();
+        auto& hub = replicateOutput.GetReplicate();
         auto& producer = *hub.GetInput();
         // Draining all outputs into results in one transaction does not require
         // spilling. Ordinary multi-output channels still require AllowWithSpilling.
@@ -144,19 +211,20 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             && (kqpCtx.IsGenericQuery() || kqpCtx.IsScanQuery()) && kqpCtx.Config->SpillingEnabled()),
             "Cannot execute shared " << producer.GetExplainName() << " with channel spilling disabled");
         input->Props.StageId = producer.Props.StageId;
-        // A Replicate over a port needs a row stream, not its producer's variant.
+        // A Replicate over an output needs a row stream, not its producer's variant.
         if (producer.Kind == EOperator::Replicate) {
             const auto& stage = props.StageGraph.AddStage();
-            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(producer), stage, MakePortConnection(producer, OutputIndex(producer, props.StageGraph))));
+            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(producer), stage,
+                MakeReplicateOutputConnection(producer, OutputIndex(producer, props.StageGraph))));
             input->Props.StageId = stage.Id();
         }
-        for (auto* port : hub.GetOutputs()) {
-            port->Props.StageId = input->Props.StageId;
-            port->Props.StageInputEdges = input->Props.StageInputEdges;
+        for (auto* output : hub.GetOutputs()) {
+            output->Props.StageId = input->Props.StageId;
+            output->Props.StageInputEdges = input->Props.StageInputEdges;
         }
     } else if (input->Kind == EOperator::Join) {
         const auto join = CastOperator<TOpJoin>(input);
-        if (IsMaterializedPort(*join->GetLeftInput())) {
+        if (IsMaterializedReplicateOutput(*join->GetLeftInput())) {
             return AssignMaterializedLookupJoin(*join, ctx, props);
         }
         const auto leftOutput = OutputIndex(*join->GetLeftInput(), props.StageGraph);
@@ -232,12 +300,12 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
     } else if (input->Kind == EOperator::Filter || input->Kind == EOperator::Map) {
         auto& op = CastOperator<IUnaryOperator>(*input);
         const auto& child = *op.GetInput();
-        if (IsMaterializedPort(child) || TShareRowReadsStage::CanFuseWithInput(op, ctx, props)) {
+        if (IsMaterializedReplicateOutput(child) || TShareTableReadsStage::CanFuseWithInput(op, ctx, props)) {
             op.Props.StageId = child.Props.StageId;
         } else {
             auto& newStage = props.StageGraph.AddStage();
             op.Props.StageId = newStage.Id();
-            auto connection = MakePortConnection(child, OutputIndex(child, props.StageGraph));
+            auto connection = MakeReplicateOutputConnection(child, OutputIndex(child, props.StageGraph));
             props.BindStageInput(op, 0, props.StageGraph.Connect(props.GetStage(child), newStage, std::move(connection)));
         }
         YQL_CLOG(TRACE, CoreDq) << "Assign stages map/filter";
@@ -251,8 +319,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         const auto limit = CastOperator<TOpLimit>(input);
         const auto limitInput = limit->GetInput().Get();
         const auto prevStageId = *limitInput->Props.StageId;
-        if (limitInput->GetKind() == EOperator::Sort) {
-            // Put limit to sort stage.
+        if (CanReuseStageForLimit(*limitInput, props, ctx)) {
             limit->Props.StageId = prevStageId;
         } else {
             const auto& newStage = props.StageGraph.AddStage();

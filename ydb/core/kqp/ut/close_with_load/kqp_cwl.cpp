@@ -273,8 +273,8 @@ Y_UNIT_TEST_SUITE(KqpService) {
         UNIT_ASSERT(sessionActorId);
 
         // An unexpected event starts final cleanup while the legacy worker is alive.
-        runtime->Send(new IEventHandle(
-            sessionActorId, TActorId(), new TEvents::TEvWakeup()));
+        runtime->Send(IEventHandle::Create(
+            sessionActorId, TActorId(), NActors::NewEvent<TEvents::TEvWakeup>()));
 
         {
             TDispatchOptions opts;
@@ -488,7 +488,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         UNIT_ASSERT_C(!replied, "Write finalization must ignore CancelAfter");
 
         // Inject buffer death before delivery; the runtime must generate Undelivered.
-        runtime->Send(new IEventHandle(buffer, runtime->AllocateEdgeActor(), new TEvKqpBuffer::TEvTerminate));
+        runtime->Send(IEventHandle::Create(buffer, runtime->AllocateEdgeActor(), NActors::NewEvent<TEvKqpBuffer::TEvTerminate>()));
         runtime->Send(heldFinalize.Release());
         runtime->SimulateSleep(TDuration::Seconds(2));
         UNIT_ASSERT_C(undelivered, "Commit/flush was not reported undelivered");

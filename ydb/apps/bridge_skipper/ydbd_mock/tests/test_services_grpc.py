@@ -478,6 +478,11 @@ class HealthOverGrpcTest(GrpcCase):
 
         await wait_until(blamed, message="auto blame of the dead pile")
         data = await self.self_check(c, label)
+        blamed_piles = {
+            issue["location"]["storage"]["pool"]["group"]["pile"]["name"]
+            for issue in data.get("issue_log", []) if self.demo_filter(issue)
+        }
+        self.assertEqual(blamed_piles, {"pile2"})
         # The dead pile's state storage also reports RED PILE_* issues, as on the server.
         self.assertEqual(data["self_check_result"], "EMERGENCY")
         op = await self.update(c, label, ("pile2", DISC))

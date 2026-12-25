@@ -37,8 +37,8 @@ void TTestEnv::AllocateAndCheck(ui64 size) {
 void TTestEnv::AsyncAllocate(ui64 size) {
     Y_ABORT_UNLESS(TxAllocatorClient);
     TActorId sender = Runtime.AllocateEdgeActor();
-    TEvTxAllocatorClient::TEvAllocate *ev = new TEvTxAllocatorClient::TEvAllocate(size);
-    Runtime.Send(new IEventHandle(TxAllocatorClient, sender, ev, 0, SomeCockie(size)), 0, true);
+    TEvTxAllocatorClient::TEvAllocate *ev = NActors::NewEvent<TEvTxAllocatorClient::TEvAllocate>(size);
+    Runtime.Send(IEventHandle::Create(TxAllocatorClient, sender, ev, 0, SomeCockie(size)), 0, true);
 }
 
 void TTestEnv::Boot() {

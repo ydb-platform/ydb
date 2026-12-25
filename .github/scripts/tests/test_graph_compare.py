@@ -48,6 +48,72 @@ class DirectoryOutputsTest(unittest.TestCase):
             self.assertEqual(use_directory_outputs(graph), 0)
             self.assertEqual(graph, original)
 
+    def add_accumulator(self):
+        directory = self.node['dir_outputs'][0]
+        archive = self.node['outputs'][1]
+        accumulator = {
+            'uid': 'acc', 'node-type': 'test', 'deps': ['test-1'],
+            'cache': True, 'self_uid': 'acc-self',
+            'inputs': ['meta.json', archive], 'outputs': ['trace', archive],
+            'dir_outputs': [directory],
+            'cmds': [{'cmd_args': [
+                'test_tool', 'results_accumulator', '--keep-paths',
+                '--skip-file', 'testing_out_stuff.tar.zstd', '--skip-dir', 'testing_out_stuff',
+            ]}],
+        }
+        self.graph['graph'].append(accumulator)
+        self.graph['result'] = ['acc']
+        return accumulator
+
+    def test_split_suite(self):
+        accumulator = self.add_accumulator()
+        chunk = copy.deepcopy(self.node)
+        chunk['uid'] = 'test-2'
+        directory = '$(BUILD_ROOT)/chunk2/testing_out_stuff'
+        archive = directory + '.tar.zstd'
+        chunk['dir_outputs'] = [directory]
+        chunk['outputs'] = ['meta2.json', archive]
+        chunk['cmds'][0]['cmd_args'][5] = archive
+        self.graph['graph'].append(chunk)
+        accumulator['deps'].append('test-2')
+        accumulator['dir_outputs'].append(directory)
+        accumulator['inputs'].extend(['meta2.json', archive])
+        accumulator['outputs'].extend(['coverage.tar', archive])
+        expected = copy.deepcopy(accumulator)
+        expected.update(inputs=['meta.json', 'meta2.json'], outputs=['trace', 'coverage.tar'], cache=False)
+        del expected['self_uid']
+
+        self.assertEqual(use_directory_outputs(self.graph), 2)
+        self.assertEqual(use_directory_outputs(self.graph), 0)
+        self.assertEqual(accumulator, expected)
+        for node in (self.node, chunk):
+            self.assertFalse(node['cache'])
+            self.assertNotIn('--tar', node['cmds'][0]['cmd_args'])
+            self.assertEqual(len(node['outputs']), 1)
+
+    def test_preserve_archives_for_other_consumers(self):
+        self.add_accumulator()
+        for uid in ('test-1', 'acc'):
+            graph = copy.deepcopy(self.graph)
+            graph['graph'].append({'uid': 'other', 'deps': [uid]})
+            original = copy.deepcopy(graph)
+            self.assertEqual(use_directory_outputs(graph), 0)
+            self.assertEqual(graph, original)
+
+    def test_preserve_archives_for_other_accumulator_modes(self):
+        accumulator = self.add_accumulator()
+        args = accumulator['cmds'][0]['cmd_args']
+        for change in (
+            {'dir_outputs': []}, {'outputs': []}, {'cmds': accumulator['cmds'] * 2},
+            {'cmds': [{'cmd_args': args[:-2]}]}, {'cmds': [{'cmd_args': args[:3] + args[5:]}]},
+            {'tared_outputs': [self.node['outputs'][1]]},
+        ):
+            graph = copy.deepcopy(self.graph)
+            graph['graph'][-1].update(change)
+            original = copy.deepcopy(graph)
+            self.assertEqual(use_directory_outputs(graph), 0)
+            self.assertEqual(graph, original)
+
     def test_empty_selection(self):
         self.assertEqual(use_directory_outputs({'graph': [], 'result': []}), 0)
 

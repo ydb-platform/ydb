@@ -304,6 +304,9 @@ struct TConfig
     /// Path to document node with cluster config for |IClient::GetDynamicConfiguration|.
     TString ConfigRemotePatchPath = "//sys/client_config";
 
+    /// Cluster name read from Cypress, if the attribute exists.
+    TPatchableField<TMaybe<TString>> ClusterName{"//sys/@cluster_name", Nothing()};
+
     /// Template for generating operation web link in |GetOperationWebInterfaceUrl|.
     TPatchableField<TString> OperationLinkTemplate = TPatchableField<TString>("operation_link_template", "https://yt.yandex-team.ru/{cluster_ui_host}/operations/{operation_id}");
 

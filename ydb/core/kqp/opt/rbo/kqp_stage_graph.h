@@ -81,6 +81,7 @@ struct TUnionAllConnection: public TConnection {
         : TConnection("UnionAll", outputIndex)
         , Parallel(parallel) {
     }
+    bool IsParallel() const { return Parallel; }
     virtual NYql::TExprNode::TPtr BuildConnection(NYql::TExprNode::TPtr inputStage, NYql::TPositionHandle pos, NYql::TExprContext& ctx, const TPhysicalNames& names) const override;
     virtual NJson::TJsonValue ToJson(const TInfoUnitRegistry& registry) const override;
 
@@ -197,6 +198,10 @@ bool IsConnection(const TConnection& connection) {
     return dynamic_cast<const T*>(&connection);
 }
 
+inline bool PreservesPartitioning(const TConnection& connection) {
+    return IsConnection<TMapConnection>(connection) || IsConnection<TStreamLookupConnection>(connection);
+}
+
 // Stage IDs are unique within an allocator; graphs sharing an allocator therefore
 // have disjoint stage IDs. Edge IDs are local to one graph and are a distinct type.
 using TStageId = ui32;
@@ -232,7 +237,7 @@ public:
     // Persistent GUID assigned at creation, used when building physical stages.
     const TString& Guid() const { return Guid_; }
 
-    // True for a stage created with source storage metadata.
+    // True for a stage carrying source storage metadata.
     bool IsSource() const { return StorageType_ != NYql::EStorageType::NA; }
 
     // True for a stage carrying sink settings.
@@ -240,6 +245,12 @@ public:
 
     // Source storage kind, or NA for a stage without source metadata.
     NYql::EStorageType StorageType() const { return StorageType_; }
+
+    // A read of one complete row key needs only one task, even with a filter or a limit.
+    bool IsSingleKeyRead() const { return SingleKeyRead_; }
+
+    // A fused scan must retain the partition layout previously required by the Map edge.
+    bool IsFusedRead() const { return FusedRead_; }
 
     // Return the shared settings expression. Requires IsSink(); otherwise throws.
     NYql::TExprNode::TPtr SinkSettings() const {
@@ -252,6 +263,8 @@ private:
     TStageId Id_ = 0;
     TString Guid_;
     NYql::EStorageType StorageType_ = NYql::EStorageType::NA;
+    bool SingleKeyRead_ = false;
+    bool FusedRead_ = false;
     NYql::TExprNode::TPtr SinkSettings_;
     THashSet<ui32> Outputs_;
     ui32 NextOutput_ = 0;
@@ -330,7 +343,7 @@ public:
     TStage& AddStage();
 
     // Create an isolated source stage. Throws if storage is NA.
-    TStage& AddSourceStage(NYql::EStorageType storage);
+    TStage& AddSourceStage(NYql::EStorageType storage, bool singleKeyRead = false);
 
     // Create an isolated sink stage retaining the supplied settings expression.
     // Throws for null settings.
@@ -395,6 +408,10 @@ public:
     // Callers must ensure this creates no directed cycle, including a self-loop.
     // No cycle/connectivity scan is performed here; use debug checks at boundaries.
     TStageEdge& Connect(const TStage& producer, const TStage& consumer, TIntrusivePtr<TConnection> connection);
+
+    // Absorb a dedicated column read stage into its Map consumer. Success invalidates
+    // the edge and its producer. All other stage and edge IDs and addresses survive.
+    bool TryFuseColumnRead(const TStageEdge& edge);
 
     // Return all stages with producers before consumers, including disconnected
     // components. Deterministic for a fixed insertion order; does not reorder

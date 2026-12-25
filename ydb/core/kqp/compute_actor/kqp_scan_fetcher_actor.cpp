@@ -101,7 +101,7 @@ void TKqpScanFetcherActor::Bootstrap() {
         {"selfId", SelfId()});
     StartTableScan();
     Become(&TKqpScanFetcherActor::StateFunc);
-    Schedule(PING_PERIOD, new NActors::TEvents::TEvWakeup());
+    Schedule(PING_PERIOD, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
 }
 
 void TKqpScanFetcherActor::HandleExecute(TEvScanExchange::TEvAckData::TPtr& ev) {
@@ -496,7 +496,7 @@ bool TKqpScanFetcherActor::SendGlobalFail(
     const NYql::NDqProto::StatusIds::StatusCode statusCode, const TIssuesIds::EIssueCode issueCode, const TString& message) {
     EndQueryTraceSpan(ScanSpan, NYql::NDq::DqStatusToYdbStatus(statusCode));
     for (auto&& i : ComputeActorIds) {
-        Send(i, new TEvScanExchange::TEvTerminateFromFetcher(statusCode, issueCode, message));
+        Send(i, NActors::NewEvent<TEvScanExchange::TEvTerminateFromFetcher>(statusCode, issueCode, message));
     }
     return true;
 }
@@ -505,7 +505,7 @@ bool TKqpScanFetcherActor::SendGlobalFail(
     const NDqProto::EComputeState state, NYql::NDqProto::StatusIds::StatusCode statusCode, const TIssues& issues) {
     EndQueryTraceSpan(ScanSpan, NYql::NDq::DqStatusToYdbStatus(statusCode));
     for (auto&& i : ComputeActorIds) {
-        Send(i, new TEvScanExchange::TEvTerminateFromFetcher(state, statusCode, issues));
+        Send(i, NActors::NewEvent<TEvScanExchange::TEvTerminateFromFetcher>(state, statusCode, issues));
     }
     return true;
 }
@@ -767,7 +767,7 @@ void TKqpScanFetcherActor::RetryDeliveryProblem(TShardState::TPtr state) {
         {"retryDelay", retryDelay});
 
     state->RetryTimer = CreateLongTimer(TlsActivationContext->AsActorContext(), retryDelay,
-        new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryShard(state->TabletId, state->Generation)));
+        IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvRetryShard>(state->TabletId, state->Generation)));
 }
 
 void TKqpScanFetcherActor::ResolveShard(TShardState& state) {
@@ -802,7 +802,7 @@ void TKqpScanFetcherActor::ResolveShard(TShardState& state) {
     auto request = MakeHolder<NSchemeCache::TSchemeCacheRequest>();
     request->DatabaseName = DatabasePath;
     request->ResultSet.emplace_back(std::move(keyDesc));
-    Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request), 0, 0, ScanSpan.GetTraceId());
+    Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request), 0, 0, ScanSpan.GetTraceId());
 }
 
 void TKqpScanFetcherActor::EnqueueResolveShard(const std::shared_ptr<TShardState>& state) {
@@ -859,7 +859,7 @@ void TKqpScanFetcherActor::HandleExecute(NActors::TEvents::TEvWakeup::TPtr&) {
         PassAway();
         return;
     }
-    Schedule(PING_PERIOD, new NActors::TEvents::TEvWakeup());
+    Schedule(PING_PERIOD, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
 }
 
 void TKqpScanFetcherActor::OnMonitoringPage(NActors::NMon::TEvHttpInfo::TPtr& ev) {
@@ -955,7 +955,7 @@ void TKqpScanFetcherActor::OnMonitoringPage(NActors::NMon::TEvHttpInfo::TPtr& ev
             }
         }
     }
-    this->Send(ev->Sender, new NActors::NMon::TEvHttpInfoRes(str.Str()));
+    this->Send(ev->Sender, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(str.Str()));
 }
 
 }   // namespace NKikimr::NKqp::NScanPrivate

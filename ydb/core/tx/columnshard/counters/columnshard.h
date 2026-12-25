@@ -101,6 +101,16 @@ private:
     NMonitoring::THistogramPtr CutHistoryWaitDurationMs;
     NMonitoring::TDynamicCounters::TCounterPtr IndexMetadataLimitBytes;
 
+    // Aggregation clients, not gauges: tablets share one module_id=CS subgroup, Set() would race.
+    std::shared_ptr<TValueAggregationClient> MoveDataActive;
+    std::shared_ptr<TValueAggregationClient> MoveDataPortionsWaitingForCommit;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataFinishedCount;
+    // The phase counters below count completion checks, not requests.
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataCompletionChecks;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataWaitingForLocalDbVacuumChecks;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataProcessingPortionsChecks;
+    NMonitoring::TDynamicCounters::TCounterPtr MoveDataUnmatchedPortionsCount;
+
     NMonitoring::TDynamicCounters::TCounterPtr OverloadMetadataBytes;
     NMonitoring::TDynamicCounters::TCounterPtr OverloadMetadataCount;
     NMonitoring::TDynamicCounters::TCounterPtr OverloadCompactionBytes;
@@ -174,6 +184,36 @@ public:
     void OnSplitCompactionInfo(const ui64 bytes, const ui32 portionsCount) const {
         SplitCompactionGranuleBytes->SetValue(bytes);
         SplitCompactionGranulePortionsCount->SetValue(portionsCount);
+    }
+
+    void OnMoveDataStarted() const {
+        MoveDataActive->SetValue(1);
+    }
+
+    void OnMoveDataCompletionChecked() const {
+        MoveDataCompletionChecks->Add(1);
+    }
+
+    void OnMoveDataWaitingForLocalDbVacuum() const {
+        MoveDataWaitingForLocalDbVacuumChecks->Add(1);
+    }
+
+    void OnMoveDataUnmatchedPortions(const ui64 count) const {
+        MoveDataUnmatchedPortionsCount->Add(count);
+    }
+
+    void OnMoveDataProcessingPortions() const {
+        MoveDataProcessingPortionsChecks->Add(1);
+    }
+
+    void SetMoveDataPortionsWaitingForCommit(ui64 count) const {
+        MoveDataPortionsWaitingForCommit->SetValue(count);
+    }
+
+    void OnMoveDataFinished() const {
+        SetMoveDataPortionsWaitingForCommit(0);
+        MoveDataFinishedCount->Add(1);
+        MoveDataActive->SetValue(0);
     }
 
     void OnWriteOverloadMetadata(const ui64 size) const {

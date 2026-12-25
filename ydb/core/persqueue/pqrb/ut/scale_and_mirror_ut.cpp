@@ -220,7 +220,7 @@ Y_UNIT_TEST(ReplicationConfigSavesAfterReplicationConfig) {
             .AfterReplicationConfig = after,
         });
         ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
-            new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecComplete));
+            NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TEvTxUserProxy::TResultStatus::ExecComplete));
         DispatchFor(tc);
         UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), version);
     }
@@ -340,7 +340,7 @@ Y_UNIT_TEST(ReplicationConfigCreatesFixedRootPartitions) {
             .ReplicatedConfigVersion = 7,
         });
         ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
-            new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecComplete));
+            NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TEvTxUserProxy::TResultStatus::ExecComplete));
         DispatchFor(tc);
         UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
     }
@@ -490,7 +490,7 @@ Y_UNIT_TEST_TWIN(ReplicationConfigInitializesLimitsWhenSplittingEnabled, SourceA
         .MirrorFrom = NKikimrPQ::TMirrorPartitionConfig{},
     });
     ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
-        new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecComplete));
+        NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TEvTxUserProxy::TResultStatus::ExecComplete));
     DispatchFor(tc);
     UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
 
@@ -612,7 +612,7 @@ Y_UNIT_TEST(ReplicationConfigPreservesPartitionCountLimits) {
             .ReplicatedConfigVersion = sourceVersion,
         });
         ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
-            new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecComplete));
+            NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TEvTxUserProxy::TResultStatus::ExecComplete));
         DispatchFor(tc);
         UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), sourceVersion);
     }
@@ -655,7 +655,7 @@ Y_UNIT_TEST(ReplicationConfigSupersedesRejectedSnapshotWithNewestReadyVersion) {
         UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
 
         ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
-            new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecError));
+            NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TEvTxUserProxy::TResultStatus::ExecError));
         DispatchFor(tc);
         tc.Runtime->AdvanceCurrentTime(TDuration::Seconds(2));
         NotifyDatabasePath(tc);
@@ -674,7 +674,7 @@ Y_UNIT_TEST(ReplicationConfigSupersedesRejectedSnapshotWithNewestReadyVersion) {
             .ReplicatedConfigVersion = appliedVersion,
         });
         ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
-            new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecComplete));
+            NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TEvTxUserProxy::TResultStatus::ExecComplete));
         DispatchFor(tc);
         UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 2u);
     }
@@ -714,7 +714,7 @@ Y_UNIT_TEST(ReplicationConfigQueueIsClearedWhenMirrorIsDetached) {
         UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
         if (inBackoff) {
             ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
-                new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecError));
+                NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TEvTxUserProxy::TResultStatus::ExecError));
             DispatchFor(tc);
         }
 
@@ -724,7 +724,7 @@ Y_UNIT_TEST(ReplicationConfigQueueIsClearedWhenMirrorIsDetached) {
         DispatchFor(tc);
         if (!inBackoff) {
             ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
-                new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecComplete));
+                NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TEvTxUserProxy::TResultStatus::ExecComplete));
         }
         tc.Runtime->AdvanceCurrentTime(TDuration::Seconds(2));
         NotifyDatabasePath(tc);
@@ -769,7 +769,7 @@ Y_UNIT_TEST(ReplicationConfigQueueIsClearedWhenDisabledByFlag) {
             };
             const auto retry = [&] {
                 ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
-                    new TEvents::TEvWakeup(TPartitionScaleManager::TRY_SCALE_REQUEST_WAKE_UP_TAG));
+                    NActors::NewEvent<TEvents::TEvWakeup>(TPartitionScaleManager::TRY_SCALE_REQUEST_WAKE_UP_TAG));
                 DispatchFor(tc);
             };
             sendConfig(1);
@@ -779,7 +779,7 @@ Y_UNIT_TEST(ReplicationConfigQueueIsClearedWhenDisabledByFlag) {
             UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
             if (inBackoff) {
                 ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
-                    new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecError));
+                    NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TEvTxUserProxy::TResultStatus::ExecError));
                 DispatchFor(tc);
             }
 
@@ -791,7 +791,7 @@ Y_UNIT_TEST(ReplicationConfigQueueIsClearedWhenDisabledByFlag) {
             }
             if (!inBackoff) {
                 ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
-                    new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecComplete));
+                    NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TEvTxUserProxy::TResultStatus::ExecComplete));
                 DispatchFor(tc);
             }
             tc.Runtime->AdvanceCurrentTime(TDuration::Seconds(2));
@@ -933,7 +933,7 @@ Y_UNIT_TEST(ReplicationConfigWaitsForLocalCapacityBeforePendingSplit) {
         .PartitionStatuses = {{0, NKikimrPQ::ETopicPartitionStatus::Inactive}},
     });
     ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
-        new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecComplete));
+        NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TEvTxUserProxy::TResultStatus::ExecComplete));
     WaitProposes(tc, captured, 2);
     UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 2u);
     const auto& fullConfig = captured.Records.back().GetTransaction().GetModifyScheme()
@@ -1003,10 +1003,10 @@ Y_UNIT_TEST(PoisonPillStopsActorWithoutDone) {
     tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, new TEvents::TEvPoisonPill()));
     DispatchFor(tc);
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         actorId,
         tc.Edge,
-        new TEvTabletPipe::TEvClientDestroyed(/*tabletId=*/1, TActorId(1, 1, 1, 1), TActorId(1, 1, 2, 1))
+        NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(/*tabletId=*/1, TActorId(1, 1, 1, 1), TActorId(1, 1, 2, 1))
     ));
 
     auto done = tc.Runtime->GrabEdgeEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(
@@ -1036,10 +1036,10 @@ Y_UNIT_TEST(ForeignPipeDestroyedIsIgnored) {
     tc.Runtime->EnableScheduleForActor(actorId);
     DispatchFor(tc);
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         actorId,
         tc.Edge,
-        new TEvTabletPipe::TEvClientDestroyed(/*tabletId=*/1, TActorId(1, 1, 1, 1), TActorId(1, 1, 2, 1))
+        NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(/*tabletId=*/1, TActorId(1, 1, 1, 1), TActorId(1, 1, 2, 1))
     ));
 
     auto early = tc.Runtime->GrabEdgeEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(
@@ -1142,7 +1142,7 @@ Y_UNIT_TEST(ScaleRequestInflightIsClearedWhenSplitMergeDisabled) {
         *tc.Runtime,
         tc.BalancerTabletId,
         tc.Edge,
-        new TPartitionScaleRequest::TEvPartitionScaleRequestDone(
+        NActors::NewEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete
         )
     );
@@ -1293,10 +1293,10 @@ Y_UNIT_TEST(ExecInProgressPipeConnectErrorRepliesUnavailable) {
     DispatchFor(tc);
     UNIT_ASSERT(pipeActor);
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         actorId,
         tc.Edge,
-        new TEvTabletPipe::TEvClientConnected(
+        NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(
             999, NKikimrProto::ERROR, pipeActor, TActorId(1, 2, 3, 4), true, false, 1
         )
     ));
@@ -1341,10 +1341,10 @@ Y_UNIT_TEST(ExecInProgressNotifyCompletionSendsExecComplete) {
     DispatchFor(tc);
     UNIT_ASSERT(pipeActor);
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         actorId,
         tc.Edge,
-        new TEvTabletPipe::TEvClientConnected(
+        NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(
             999, NKikimrProto::OK, pipeActor, TActorId(1, 2, 3, 4), true, false, 1
         )
     ));
@@ -1401,10 +1401,10 @@ Y_UNIT_TEST(OurPipeDestroyedRepliesUnavailable) {
     DispatchFor(tc);
     UNIT_ASSERT(pipeActor);
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         actorId,
         tc.Edge,
-        new TEvTabletPipe::TEvClientDestroyed(999, pipeActor, TActorId(1, 2, 3, 4))
+        NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(999, pipeActor, TActorId(1, 2, 3, 4))
     ));
 
     auto done = tc.Runtime->GrabEdgeEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TDuration::Seconds(10));
@@ -1428,10 +1428,10 @@ Y_UNIT_TEST(ForeignPipeConnectedIsIgnored) {
     tc.Runtime->EnableScheduleForActor(actorId);
     DispatchFor(tc);
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         actorId,
         tc.Edge,
-        new TEvTabletPipe::TEvClientConnected(
+        NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(
             1, NKikimrProto::ERROR, TActorId(1, 1, 1, 1), TActorId(1, 1, 2, 1), true, false, 1
         )
     ));
@@ -1601,11 +1601,11 @@ struct TSecretDescriberEnv {
     void ResolveOwner() {
         UNIT_ASSERT(Navigation);
         UNIT_ASSERT_VALUES_EQUAL(Navigation->Request->DatabaseName, "/Root");
-        auto response = MakeHolder<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(Navigation->Request.Release());
+        auto response = NActors::MakeEventUnique<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(Navigation->Request));
         auto& entry = response->Request->ResultSet.at(0);
         entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
         entry.SecurityObject = MakeIntrusive<TSecurityObject>("topic-owner@builtin", TString(), false);
-        Context.Runtime->Send(new IEventHandle(NavigationSender, MakeSchemeCacheID(), response.Release()));
+        Context.Runtime->Send(IEventHandle::Create(NavigationSender, MakeSchemeCacheID(), response.release()));
         auto request = Context.Runtime->GrabEdgeEvent<TEvResolveSecret>(SecretService, TDuration::Seconds(5));
         UNIT_ASSERT(request);
         SecretRequest = request->Get()->MakeCopy();
@@ -1646,10 +1646,10 @@ Y_UNIT_TEST(ConfigChangeDuringInflightDescribeDoesNotStuck) {
 
     NKikimrPQ::TPQTabletConfig newConfig;
     newConfig.MutablePartitionConfig()->MutableMirrorFrom()->CopyFrom(MakeMirrorConfig("src-topic-2"));
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         describer,
         tc.Edge,
-        new TEvPQ::TEvChangePartitionConfig(nullptr, newConfig)
+        NActors::NewEvent<TEvPQ::TEvChangePartitionConfig>(nullptr, newConfig)
     ));
     DispatchFor(tc);
 
@@ -1681,10 +1681,10 @@ Y_UNIT_TEST(ConfigChangeDuringInflightCredentialsIgnoresStaleReply) {
     auto newMirror = MakeMirrorConfig("src-topic-2");
     newMirror.MutableCredentials()->SetOauthToken("new-token");
     newTabletConfig.MutablePartitionConfig()->MutableMirrorFrom()->CopyFrom(newMirror);
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         describer,
         tc.Edge,
-        new TEvPQ::TEvChangePartitionConfig(nullptr, newTabletConfig)
+        NActors::NewEvent<TEvPQ::TEvChangePartitionConfig>(nullptr, newTabletConfig)
     ));
     DispatchFor(tc);
 
@@ -1721,10 +1721,10 @@ Y_UNIT_TEST(EqualConfigChangeIsIgnored) {
 
     NKikimrPQ::TPQTabletConfig sameConfig;
     sameConfig.MutablePartitionConfig()->MutableMirrorFrom()->CopyFrom(MakeMirrorConfig());
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         describer,
         tc.Edge,
-        new TEvPQ::TEvChangePartitionConfig(nullptr, sameConfig)
+        NActors::NewEvent<TEvPQ::TEvChangePartitionConfig>(nullptr, sameConfig)
     ));
     DispatchFor(tc);
 
@@ -1775,7 +1775,7 @@ Y_UNIT_TEST(FailedDescribeRetriesAndSecondWakeupIsInflight) {
     FireDescribeWakeup(tc, TDuration::Seconds(3));
     UNIT_ASSERT_VALUES_EQUAL(factory.DescribeCalls, 2u);
 
-    tc.Runtime->Send(new IEventHandle(describer, tc.Edge, new TEvents::TEvWakeup()));
+    tc.Runtime->Send(IEventHandle::Create(describer, tc.Edge, NActors::NewEvent<TEvents::TEvWakeup>()));
     DispatchFor(tc);
     UNIT_ASSERT_VALUES_EQUAL_C(factory.DescribeCalls, 2u, "Second wakeup must be ignored while describe is inflight");
 
@@ -1813,10 +1813,10 @@ Y_UNIT_TEST(StaleDescribeIsIgnored) {
     TControllableMirrorFactory factory;
     auto describer = StartDescriber(tc, factory, MakeMirrorConfig());
 
-    tc.Runtime->Send(new IEventHandle(
+    tc.Runtime->Send(IEventHandle::Create(
         describer,
         describer,
-        new TEvPQ::TEvMirrorTopicDescription(TString("stale")),
+        NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(TString("stale")),
         0,
         /*cookie=*/0
     ));
@@ -1858,7 +1858,7 @@ Y_UNIT_TEST(DuplicateInitCredentialsIsIgnoredWhileInflight) {
     auto describer = StartDescriber(tc, factory, MakeMirrorConfig());
     UNIT_ASSERT_VALUES_EQUAL(factory.CredCalls, 1u);
 
-    tc.Runtime->Send(new IEventHandle(describer, tc.Edge, new TEvPQ::TEvInitCredentials()));
+    tc.Runtime->Send(IEventHandle::Create(describer, tc.Edge, NActors::NewEvent<TEvPQ::TEvInitCredentials>()));
     DispatchFor(tc);
     UNIT_ASSERT_VALUES_EQUAL(factory.CredCalls, 1u);
 
@@ -1884,7 +1884,7 @@ Y_UNIT_TEST(UnknownEventsAndPoisonPill) {
     factory.ImmediateCredentials = false;
     auto describer = StartDescriber(tc, factory, MakeMirrorConfig());
 
-    tc.Runtime->Send(new IEventHandle(describer, tc.Edge, new TEvents::TEvWakeup()));
+    tc.Runtime->Send(IEventHandle::Create(describer, tc.Edge, NActors::NewEvent<TEvents::TEvWakeup>()));
     DispatchFor(tc);
 
     tc.Runtime->Send(new IEventHandle(describer, tc.Edge, new TEvents::TEvPoisonPill()));

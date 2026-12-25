@@ -392,6 +392,10 @@ private:
                 return;
             }
 
+            if constexpr (requires { record.GetRecoveryEpoch(); }) {
+                UpdateRecoveryEpoch(record.GetRecoveryEpoch());
+            }
+
             // update cost model if received
             if (qos.HasCostSettings()) {
                 const auto& settings = qos.GetCostSettings();
@@ -618,8 +622,15 @@ private:
     // CONNECT SECTOR
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+    void UpdateRecoveryEpoch(ui64 epoch) {
+        if (epoch && epoch != FlowRecord->RecoveryEpoch.load(std::memory_order_relaxed)) {
+            FlowRecord->RecoveryEpoch.store(epoch, std::memory_order_release);
+        }
+    }
+
     void ResetConnection(const TActorContext& ctx, NKikimrProto::EReplyStatus status, const TString& errorReason,
             TDuration timeout) {
+        FlowRecord->RecoveryEpoch.store(0, std::memory_order_release);
         switch (State) {
             case EState::INITIAL:
             case EState::CHECK_READINESS_SENT:
@@ -782,6 +793,7 @@ private:
             if (record.HasCostSettings()) {
                 Queue.UpdateCostModel(ctx.Now(), TCostModel::FromReadiness(record.GetCostSettings(), GType));
             }
+            UpdateRecoveryEpoch(record.GetRecoveryEpoch());
             SendConnectedQueueState(ctx, record.HasCostSettings() ? CheckReadinessSentAt : TMonotonic::Zero(),
                 UsesPerPoolHugeBlobSize(record.GetCostSettings()));
             Queue.OnConnect();
@@ -840,37 +852,42 @@ private:
     };
 
     TDeque<TStatusRequestItem> StatusRequests;
+    size_t NumStatusRequestsInFlight = 0; // how many of the first StatusRequests are answered by the pending request
     ui64 StatusRequestCookie = 0; // 0 means there are no pending requests
     ui64 NextStatusRequestCookie = 1;
 
     void Handle(TEvBlobStorage::TEvVStatus::TPtr& ev, const TActorContext& ctx) {
         TStatusRequestItem request{GetQueueRequestVDiskId(ev->Get()->Record), ev->Sender, ev->Cookie};
         if (IsReady()) {
-            if (!StatusRequests) {
-                StatusRequestCookie = NextStatusRequestCookie++;
-                SendStatusRequest(StatusRequestCookie, ctx);
-            }
             StatusRequests.push_back(request);
+            if (!StatusRequestCookie) {
+                SendStatusRequest(ctx);
+            }
         } else {
             SendStatusErrorResponse(request, NKikimrProto::NOTREADY, ctx);
         }
     }
 
-    void SendStatusRequest(ui64 cookie, const TActorContext& ctx) {
+    // The sender expects the status to be obtained after its request. The VDisk may have already answered the pending request, so
+    // the ones received in the meantime wait for the next one.
+    void SendStatusRequest(const TActorContext& ctx) {
+        StatusRequestCookie = NextStatusRequestCookie++;
+        NumStatusRequestsInFlight = StatusRequests.size();
         YDB_LOG_DEBUG_CTX(ctx, "Dump logPrefix, func, remoteVDisk, VDiskId, cookie, marker",
             {"logPrefix", LogPrefix},
             {"func", __func__},
             {"remoteVDisk", RemoteVDisk},
             {"VDiskId", VDiskId},
-            {"cookie", cookie},
+            {"cookie", StatusRequestCookie},
             {"marker", "BSQ33"});
-        SendToVDisk(ctx, std::make_unique<TEvBlobStorage::TEvVStatus>(VDiskId), cookie);
+        SendToVDisk(ctx, std::make_unique<TEvBlobStorage::TEvVStatus>(VDiskId), StatusRequestCookie);
     }
 
     void DrainStatus(NKikimrProto::EReplyStatus status, const TActorContext& ctx) {
         for (auto& request : std::exchange(StatusRequests, {})) {
             SendStatusErrorResponse(request, status, ctx);
         }
+        NumStatusRequestsInFlight = 0;
         StatusRequestCookie = 0;
     }
 
@@ -882,12 +899,18 @@ private:
             // It's a response for an already replied request, just ignore it
             return;
         }
-        for (auto& request : std::exchange(StatusRequests, {})) {
+        UpdateRecoveryEpoch(ev->Get()->Record.GetRecoveryEpoch());
+        for (; NumStatusRequestsInFlight; --NumStatusRequestsInFlight) {
+            const TStatusRequestItem& request = StatusRequests.front();
             auto response = std::make_unique<TEvBlobStorage::TEvVStatusResult>();
             response->Record = ev->Get()->Record;
             ctx.Send(request.Sender, response.release(), 0, request.Cookie);
+            StatusRequests.pop_front();
         }
         StatusRequestCookie = 0;
+        if (StatusRequests) {
+            SendStatusRequest(ctx);
+        }
 
         ResetWatchdogTimer(ctx.Monotonic());
         Pump(ctx);
@@ -1053,6 +1076,7 @@ private:
             RegisterActorInUniversalScheduler(SelfId(), nullptr, ctx.ActorSystem());
         }
         Unsubscribe(RemoteVDisk.NodeId(), ctx);
+        FlowRecord->RecoveryEpoch.store(0, std::memory_order_release);
         Drain(ctx, NKikimrProto::ERROR, "BS_QUEUE terminated");
         return TActor::Die(ctx);
     }

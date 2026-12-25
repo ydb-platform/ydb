@@ -319,6 +319,7 @@ message TEvVPutResult {
     optional TTimestamps Timestamps = 23;
 
     optional float ApproximateFreeSpaceShare = 25 [default = 0]; // 0 is a special value for 'unknown'
+    optional fixed64 RecoveryEpoch = 12; // see TVDiskContext::GetRecoveryEpoch
     optional fixed64 IncarnationGuid = 30;
 
     optional NKikimrBlobStorage.TGroupInfo RecentGroup = 100; // filled in by VDisk on RACE when VDisk has newer generation
@@ -380,6 +381,7 @@ message TEvVMultiPutResult {
     optional TTimestamps Timestamps = 23;
 
     optional float ApproximateFreeSpaceShare = 25 [default = 0]; // 0 is a special value for 'unknown'
+    optional fixed64 RecoveryEpoch = 12; // see TVDiskContext::GetRecoveryEpoch
     optional fixed64 IncarnationGuid = 30;
 
     optional NKikimrBlobStorage.TGroupInfo RecentGroup = 100; // filled in by VDisk on RACE when VDisk has newer generation
@@ -472,6 +474,7 @@ message TEvVGetResult {
     optional TTimestamps Timestamps = 23;
 
     optional bool IsRangeOverflow = 24 [default = false]; // true if RangeQuery response is too large and is cut
+    optional fixed64 RecoveryEpoch = 12; // see TVDiskContext::GetRecoveryEpoch
     optional fixed64 IncarnationGuid = 30;
 
     optional NKikimrBlobStorage.TGroupInfo RecentGroup = 100; // filled in by VDisk on RACE when VDisk has newer generation
@@ -498,6 +501,7 @@ message TEvVBlockResult {
     optional bool IsTabletStorageInfoVersionObsolete = 5 [default = false];
     optional TMsgQoS MsgQoS = 10;
 
+    optional fixed64 RecoveryEpoch = 12; // see TVDiskContext::GetRecoveryEpoch
     optional fixed64 IncarnationGuid = 30;
 
     optional NKikimrBlobStorage.TGroupInfo RecentGroup = 100; // filled in by VDisk on RACE when VDisk has newer generation
@@ -635,6 +639,7 @@ message TEvVCollectGarbageResult {
     optional NKikimrBlobStorage.TVDiskID VDiskID = 5;
     optional TMsgQoS MsgQoS = 10;
 
+    optional fixed64 RecoveryEpoch = 12; // see TVDiskContext::GetRecoveryEpoch
     optional fixed64 IncarnationGuid = 30;
 
     optional NKikimrBlobStorage.TGroupInfo RecentGroup = 100; // filled in by VDisk on RACE when VDisk has newer generation
@@ -695,6 +700,7 @@ message TEvVCheckReadinessResult {
     optional bool ExtraBlockChecksSupport = 5;
     optional bool Checksumming = 6;
     optional uint32 LeaderElectionProtocolVersion = 7 [default = 0];
+    optional fixed64 RecoveryEpoch = 8; // see TVDiskContext::GetRecoveryEpoch
     optional NKikimrBlobStorage.TGroupInfo RecentGroup = 100; // filled in by VDisk on RACE when VDisk has newer generation
 }
 
@@ -959,6 +965,10 @@ message TEvVSyncFull {
     optional uint64 SessionAttempt = 21;
     optional EFullSyncSessionAction SessionAction = 22;
     optional bool SupportsReadAfter = 23;
+
+    // The requester may be rebuilding a lost database and has no committed baseline of the target yet. The target changes
+    // its RecoveryEpoch before taking such a baseline.
+    optional bool LostDataRecovery = 24 [default = true];
 }
 
 message TEvVSyncFullResult {
@@ -1059,6 +1069,7 @@ message TEvVStatusResult {
     optional bool IsReadOnly = 13 [default = false];
     // Includes repeated Osiris and replication for the current durability target D.
     optional bool DurabilityReplicated = 14 [default = false];
+    optional fixed64 RecoveryEpoch = 15; // see TVDiskContext::GetRecoveryEpoch
     optional fixed64 IncarnationGuid = 30;
     optional NKikimrBlobStorage.TGroupInfo RecentGroup = 100; // filled in by VDisk on RACE when VDisk has newer generation
 }

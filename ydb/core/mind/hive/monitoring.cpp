@@ -86,7 +86,6 @@ static bool ParseMonWait(const TCgiParameters& params, bool& wait) {
 }
 
 // These handlers answer through NMon::TEvRemoteJsonInfoRes instead of this helper:
-//   * TTxMonEvent_TabletAvailability
 //   * TTxMonEvent_ResetTablet
 //   * TTxMonEvent_SetDomain
 //   * TTxMonEvent_ManualOps, on parameter validation
@@ -95,10 +94,10 @@ static bool ParseMonWait(const TCgiParameters& params, bool& wait) {
 // They answer with an unconditional 200, which is wrong: the payload may carry an error.
 //
 // TODO: migrate all handlers to this helper to make sure the status is always properly reported.
-NMon::TEvRemoteBinaryInfoRes* MakeRawHttpEvent(const TString& status, const TString& content) {
+NMon::TEvRemoteBinaryInfoRes* MakeRawHttpEvent(const TString& status, const TString& content, TStringBuf contentType) {
     return new NMon::TEvRemoteBinaryInfoRes(
         TStringBuilder() << "HTTP/1.1 " << status << "\r\n"
-        << "Content-Type: application/json\r\n\r\n"
+        << "Content-Type: " << contentType << "\r\n\r\n"
         << content
     );
 }
@@ -713,7 +712,7 @@ public:
         out << "<tr>";
         out << "<th>TenantId</th>";
         out << "<th>Name</th>";
-        out << "<th>Hive</th>";
+        out << "<th class='sorter-hive-tablet-id'>Hive</th>";
         out << "<th>Status</th>";
         out << "<th>TabletsAliveInTenantDomain</th>";
         out << "<th>TabletsAliveInOtherDomains</th>";
@@ -2126,8 +2125,10 @@ public:
     const TActorId Source;
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     bool ChangeRequest = false;
-    TNodeId NodeId;
+    TNodeId NodeId = 0;
     TNodeInfo* Node = nullptr;
+    TString Status = THttpStatus::BAD_REQUEST;
+    TString Error;
 
     TTxMonEvent_TabletAvailability(const TActorId &source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf *hive)
         : TBase(hive)
@@ -2135,7 +2136,6 @@ public:
         , Source(source)
         , Event(ev->Release())
     {
-        NodeId = FromStringWithDefault<TNodeId>(GetParams(Event.Get()).Get("node"), 0);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_TABLET_AVAILABILITY; }
@@ -2151,18 +2151,25 @@ public:
 
     bool Execute(TTransactionContext &txc, const TActorContext&) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
+            Error = "Must use POST request";
+            return true;
+        }
+        const auto cgi = GetParams(Event.Get());
+        if (!cgi.Has("node") || !ParseMonUnsigned(cgi, "node", NodeId)) {
+            Error = "node is required and must be an unsigned integer";
             return true;
         }
         NIceDb::TNiceDb db(txc.DB);
         Node = Self->FindNode(NodeId);
         if (Node == nullptr) {
+            Status = THttpStatus::NOT_FOUND;
+            Error = TStringBuilder() << "Node " << NodeId << " not found";
             return true;
         }
 
         NJson::TJsonValue jsonOperation;
         jsonOperation["NodeId"] = NodeId;
 
-        const auto cgi = GetParams(Event.Get());
         auto changeType = ParseTabletType(cgi.Get("changetype"));
         auto maxCount = TryFromString<ui64>(cgi.Get("maxcount"));
         auto resetType = ParseTabletType(cgi.Get("resettype"));
@@ -2170,29 +2177,40 @@ public:
             || (cgi.Has("maxcount") && (!maxCount || changeType == TTabletTypes::TypeInvalid))
             || (cgi.Has("resettype") && resetType == TTabletTypes::TypeInvalid))
         {
+            Error = "Invalid tablet type or maxcount";
             return true;
         }
+
+        auto logAvailability = [&](TTabletTypes::EType type, TStringBuf action) {
+            NJson::TJsonValue jsonUpdate;
+            jsonUpdate["Type"] = GetTabletTypeShortName(type);
+            jsonUpdate["RequestedAction"] = action;
+            const auto restriction = Node->TabletAvailabilityRestrictions.find(type);
+            const bool inherited = restriction == Node->TabletAvailabilityRestrictions.end();
+            if (inherited) {
+                jsonUpdate["MaxCount"] = "[default]";
+            } else {
+                jsonUpdate["MaxCount"] = restriction->second;
+            }
+            jsonUpdate["Inherited"] = inherited;
+            jsonUpdate["EffectiveMaxCount"] = Node->GetMaxCountForTabletType(type);
+            jsonOperation["TabletAvailability"].AppendValue(std::move(jsonUpdate));
+        };
 
         TStringBuilder eventDetails;
         if (changeType != TTabletTypes::TypeInvalid && maxCount) {
             ChangeRequest = true;
             eventDetails << "type=" << GetTabletTypeShortName(changeType) << " maxCount=" << *maxCount << " ";
-            NJson::TJsonValue jsonUpdate;
-            jsonUpdate["Type"] = GetTabletTypeShortName(changeType);
-            jsonUpdate["MaxCount"] = *maxCount;
-            jsonOperation["TabletAvailability"].AppendValue(std::move(jsonUpdate));
             db.Table<Schema::TabletAvailabilityRestrictions>().Key(NodeId, changeType).Update<Schema::TabletAvailabilityRestrictions::MaxCount>(*maxCount);
             Node->SetTabletAvailabilityRestriction(changeType, *maxCount);
+            logAvailability(changeType, "set");
         }
         // For types the node does not report, reset can only remove an existing restriction
         if (resetType != TTabletTypes::TypeInvalid
-            && (Node->TabletAvailability.contains(resetType) || Node->TabletAvailabilityRestrictions.contains(resetType))) {
+            && (Node->TabletAvailability.contains(resetType) || Node->TabletAvailabilityRestrictions.contains(resetType)))
+        {
             ChangeRequest = true;
             eventDetails << "type=" << GetTabletTypeShortName(resetType) << " maxCount=default ";
-            NJson::TJsonValue jsonUpdate;
-            jsonUpdate["Type"] = GetTabletTypeShortName(resetType);
-            jsonUpdate["MaxCount"] = "[default]";
-            jsonOperation["TabletAvailability"].AppendValue(std::move(jsonUpdate));
             if (Node->ResetTabletAvailabilityRestriction(resetType)) {
                 db.Table<Schema::TabletAvailabilityRestrictions>()
                   .Key(NodeId, resetType)
@@ -2202,6 +2220,7 @@ public:
                   .Key(NodeId, resetType)
                   .Delete();
             }
+            logAvailability(resetType, "reset");
         }
         if (ChangeRequest) {
             Self->ObjectDistributions.RemoveNode(*Node);
@@ -2217,7 +2236,10 @@ public:
         if (ChangeRequest) {
             ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(R"({"status":"ok"})"));
         } else {
-            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(R"({"status":"error"})"));
+            NJson::TJsonValue result;
+            result["status"] = "error";
+            result["error"] = Error.empty() ? TString("No tablet availability restriction to change") : Error;
+            ctx.Send(Source, MakeRawHttpEvent(Status, NJson::WriteJson(result, false)));
         }
     }
 
@@ -3383,6 +3405,8 @@ function changeNodeState(element, url, oldClass, newClass) {
         if (ok && (action === 'SetDown' || action === 'SetFreeze')) {
             // Polls already in flight cannot overwrite this confirmed control state.
             element.nodeStateVersion = ++nodeStateVersion;
+            var field = action === 'SetDown' ? 'down' : 'freeze';
+            $(element).attr('aria-pressed', params.get(field) === '1' ? 'true' : 'false');
         }
         $(element).addClass(ok ? newClass : oldClass);
         if (!ok) {
@@ -3444,12 +3468,21 @@ function nodeMonitoringLink(node) {
     return $('<a>', {href, text: node.Name})[0].outerHTML;
 }
 
+function updateDrainDescription(element) {
+    var description = element.inProgress ? 'Drain request in progress' : element.drainError || 'Drain this node';
+    if ($(element).hasClass('blinking')) {
+        description += '; node is draining';
+    }
+    $(element).attr('title', description);
+}
+
 function drainNode(element, nodeId) {
     if (element.inProgress) {
         return;
     }
     element.inProgress = true;
-    $(element).attr('title', 'Drain request in progress').attr('aria-disabled', 'true').css({cursor: 'progress', opacity: 0.5});
+    updateDrainDescription(element);
+    $(element).attr('aria-disabled', 'true').css({cursor: 'progress', opacity: 0.5});
     $.ajax({
         type: 'POST',
         url: '?TabletID=' + hiveId + '&node=' + nodeId + '&page=DrainNode',
@@ -3457,16 +3490,17 @@ function drainNode(element, nodeId) {
         success: function(result) {
             var status = result && result.status;
             if (status === 'OK' || status === 'SCHEDULED') {
-                $(element).attr('title', 'Drain this node');
+                delete element.drainError;
             } else {
-                $(element).attr('title', 'Drain failed (' + (status || 'unknown status') + '); click to retry');
+                element.drainError = 'Drain failed (' + (status || 'unknown status') + '); activate to retry';
             }
         },
         error: function() {
-            $(element).attr('title', 'Drain request failed; click to retry');
+            element.drainError = 'Drain request failed; activate to retry';
         },
         complete: function() {
             element.inProgress = false;
+            updateDrainDescription(element);
             $(element).removeAttr('aria-disabled').css({cursor: 'pointer', opacity: ''});
         }
     });
@@ -4032,10 +4066,10 @@ function onFreshDataLong(result, pollStateVersion, generation) {
                         + '<td></td>'
                         + '<td></td>'
                         + '<td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>'
-                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Toggle node availability" onclick="toggleDown(this,' + node.Id + ')" style="cursor:pointer" class="active-mark glyphicon glyphicon-ok"></span></td>'
-                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Toggle node freeze" onclick="toggleFreeze(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-play"></span></td>'
-                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Kick tablets on this node" onclick="kickNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-transfer"></span></td>'
-                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Drain this node" onclick="drainNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-log-out"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" aria-label="Mark node ' + node.Id + ' down" aria-pressed="false" title="Toggle node availability" onclick="toggleDown(this,' + node.Id + ')" style="cursor:pointer" class="active-mark glyphicon glyphicon-ok"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" aria-label="Freeze node ' + node.Id + '" aria-pressed="false" title="Toggle node freeze" onclick="toggleFreeze(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-play"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" aria-label="Kick tablets on node ' + node.Id + '" title="Kick tablets on this node" onclick="kickNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-transfer"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" aria-label="Drain node ' + node.Id + '" title="Drain this node" onclick="drainNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-log-out"></span></td>'
                         + '</tr>').appendTo('#node_table > tbody').get(0);
                     nodeElement.cells[1].innerHTML = nodeMonitoringLink(node);
                     nodeElement.cells[2].textContent = node.DataCenter || '';
@@ -4052,14 +4086,17 @@ function onFreshDataLong(result, pollStateVersion, generation) {
                 if (!element[0].inProgress && pollStateVersion >= (element[0].nodeStateVersion || 0)) {
                     element.toggleClass('glyphicon-ok', !node.Down);
                     element.toggleClass('glyphicon-remove', !!node.Down);
+                    element.attr('aria-pressed', node.Down ? 'true' : 'false');
                 }
                 element = $(nodeElement.cells[15].children[0]);
                 if (!element[0].inProgress && pollStateVersion >= (element[0].nodeStateVersion || 0)) {
                     element.toggleClass('glyphicon-play', !node.Freeze);
                     element.toggleClass('glyphicon-pause', !!node.Freeze);
+                    element.attr('aria-pressed', node.Freeze ? 'true' : 'false');
                 }
                 element = $(nodeElement.cells[17].children[0]);
                 element.toggleClass('blinking', !!node.Drain);
+                updateDrainDescription(element[0]);
                 if (!old_node || old_node.Name != node.Name) {
                     nodeElement.cells[1].innerHTML = nodeMonitoringLink(node);
                 }
@@ -6316,7 +6353,13 @@ public:
         if (Html) {
             TStringStream out;
             RenderHtml(out);
-            ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+            if (Result.Has("error")) {
+                ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, out.Str(), "text/html"));
+            } else {
+                ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+            }
+        } else if (Result.Has("error")) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, NJson::WriteJson(Result, false)));
         } else {
             ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(Result, false)));
         }
@@ -7517,7 +7560,11 @@ public:
             }
             TStringStream out;
             NJson::WriteJson(&out, &json);
-            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(out.Str()));
+            if (node == nullptr) {
+                ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, out.Str()));
+            } else {
+                ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(out.Str()));
+            }
             return true;
         }
         TStringStream out;
@@ -7596,7 +7643,11 @@ document.querySelectorAll('#node-pages a').forEach(function(link) {
             out << "</table>";
         }
         out << "</body>";
-        ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+        if (node == nullptr) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, out.Str(), "text/html"));
+        } else {
+            ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+        }
         return true;
     }
 
@@ -7727,6 +7778,30 @@ public:
                     button.parentElement.remove();
                 }
 
+                function getManualResponseError(xhr) {
+                    let response = xhr.responseJSON;
+                    if (response === undefined && xhr.responseText) {
+                        try {
+                            response = JSON.parse(xhr.responseText);
+                        } catch (error) {
+                            const contentType = xhr.getResponseHeader('Content-Type') || '';
+                            return /\bjson\b/i.test(contentType) ? 'Invalid JSON response' : '';
+                        }
+                    }
+                    if (!response || typeof response !== 'object') {
+                        return '';
+                    }
+
+                    if (response.error) {
+                        return typeof response.error === 'string' ? response.error : 'Request failed: ' + xhr.responseText;
+                    }
+                    const status = String(response.status || '').toLowerCase();
+                    if (response.success === false || ['error', 'failed', 'failure', 'not_started'].includes(status)) {
+                        return 'Request failed: ' + xhr.responseText;
+                    }
+                    return '';
+                }
+
                 function prepareAndSubmit() {
                     const form = document.getElementById('dynamicForm');
                     const formData = new FormData(form);
@@ -7780,13 +7855,12 @@ public:
                         url: ('?TabletID=' + hiveId),
                         method: 'POST',
                         data: data,
-                        dataType: 'json',
+                        dataType: 'text',
                         success: function(d, textStatus, xhr) {
-                            alert(xhr.responseText);
+                            alert(getManualResponseError(xhr) || xhr.responseText);
                         },
                         error: function(xhr) {
-                            const response = xhr.responseJSON;
-                            alert(response && response.error ? response.error : 'Request failed (HTTP ' + xhr.status + ')');
+                            alert(getManualResponseError(xhr) || 'Request failed (HTTP ' + xhr.status + ')');
                         },
                         complete: function() {
                             setManualRequestInFlight(false);

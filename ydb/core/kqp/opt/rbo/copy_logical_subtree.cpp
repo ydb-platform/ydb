@@ -200,7 +200,7 @@ private:
             }
         }
         auto copy = original.Kind == EOperator::Replicate
-            ? CopyPort(CastOperator<TOpReplicate>(original)) : original.CopyImpl(Registry, Renames);
+            ? CopyReplicateOutput(CastOperator<TOpReplicate>(original)) : original.CopyImpl(Registry, Renames);
         if (copy) {
             Copies.emplace(&original, copy);
             Order.push_back(&original);
@@ -208,14 +208,14 @@ private:
         return copy;
     }
 
-    TIntrusivePtr<IOperator> CopyPort(const TOpReplicate& original) {
+    TIntrusivePtr<IOperator> CopyReplicateOutput(const TOpReplicate& original) {
         const auto& originalHub = original.GetReplicate();
         auto [it, inserted] = Hubs.try_emplace(&originalHub);
         if (inserted) {
             it->second = TReplicate::Create(Copies.at(original.GetInput().Get()), originalHub.Pos, Registry);
         }
         auto& hub = it->second;
-        // Preserve primary/secondary identity even when a secondary port is
+        // Preserve primary/secondary identity even when a secondary output is
         // visited first, or the primary is not part of the copied graph.
         auto copy = TIntrusivePtr<TOpReplicate>(new TOpReplicate(hub, original.GetIndex()));
         hub->NextOutputIndex_ = std::max(hub->NextOutputIndex_, original.GetIndex() + 1);

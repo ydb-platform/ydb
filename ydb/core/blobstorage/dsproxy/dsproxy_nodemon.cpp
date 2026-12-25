@@ -95,6 +95,8 @@ TDsProxyNodeMon::TDsProxyNodeMon(TIntrusivePtr<::NMonitoring::TDynamicCounters> 
         auto group = Group->GetSubgroup("subsystem", "wipemon");
         PutStatusQueries = group->GetCounter("StatusQueries", true);
         IncarnationChanges = group->GetCounter("IncarnationChanges", true);
+        RecoveryEpochMismatches = group->GetCounter("RecoveryEpochMismatches", true);
+        RecoveryEpochUnknown = group->GetCounter("RecoveryEpochUnknown", true);
     }
 }
 

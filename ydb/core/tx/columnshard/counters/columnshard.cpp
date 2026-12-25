@@ -31,6 +31,14 @@ TCSCounters::TCSCounters()
     CutHistoryWaitDurationMs = TBase::GetHistogram("CutHistory/ScanToSend/DurationMs", NMonitoring::ExponentialHistogram(18, 2, 1));
     IndexMetadataLimitBytes = TBase::GetValue("IndexMetadata/Limit/Bytes");
 
+    MoveDataActive = TBase::GetValueAutoAggregationsClient("MoveData/Active");
+    MoveDataPortionsWaitingForCommit = TBase::GetValueAutoAggregationsClient("MoveData/Portions/WaitingForCommit");
+    MoveDataFinishedCount = TBase::GetDeriviative("MoveData/Finished/Count");
+    MoveDataCompletionChecks = TBase::GetDeriviative("MoveData/Gate/Checked/Count");
+    MoveDataWaitingForLocalDbVacuumChecks = TBase::GetDeriviative("MoveData/GateBlocked/Vacuum/Count");
+    MoveDataProcessingPortionsChecks = TBase::GetDeriviative("MoveData/GateBlocked/Portions/Count");
+    MoveDataUnmatchedPortionsCount = TBase::GetDeriviative("MoveData/Portions/Rejected/Count");
+
     OverloadMetadataBytes = TBase::GetDeriviative("Overload/Metadata/Bytes");
     OverloadMetadataCount = TBase::GetDeriviative("Overload/Metadata/Count");
     OverloadCompactionBytes = TBase::GetDeriviative("Overload/Compaction/Bytes");

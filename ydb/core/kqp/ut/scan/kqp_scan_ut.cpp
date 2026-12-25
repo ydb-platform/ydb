@@ -2673,14 +2673,17 @@ Y_UNIT_TEST_SUITE(KqpScan) {
             UNIT_ASSERT_VALUES_EQUAL(result.QueryStats->query_phases(0).affected_shards(), 1);
             AssertTableStats(*result.QueryStats, "/Root/TestTable", {.ExpectedReads = 1});
             if (NewRbo) {
-                // A point read uses a row source with both key columns bound.
-                UNIT_ASSERT_STRING_CONTAINS(result.QueryStats->query_ast(), "KqpRowsSourceSettings");
+                // New RBO binds the full key directly for both the scan fetcher and the read source.
+                UNIT_ASSERT_STRING_CONTAINS(result.QueryStats->query_ast(), "KqlKeyInc");
                 const auto& table = plan["tables"][0];
                 UNIT_ASSERT_VALUES_EQUAL(table["name"].GetStringSafe(), "/Root/TestTable");
                 const auto& reads = table["reads"].GetArraySafe();
                 UNIT_ASSERT_VALUES_EQUAL(reads.size(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(reads.front()["type"].GetStringSafe(), "Lookup");
-                UNIT_ASSERT_VALUES_EQUAL(reads.front()["lookup_by"].GetArraySafe().size(), 2);
+                const auto& keys = reads.front()["lookup_by"].GetArraySafe();
+                UNIT_ASSERT_VALUES_EQUAL(keys.size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(keys[0].GetStringSafe(), "Key1 (1)");
+                UNIT_ASSERT_VALUES_EQUAL(keys[1].GetStringSafe(), "Key2 (10)");
             } else {
                 UNIT_ASSERT(FindPlanNodeByKv(plan, "Node Type", "TableLookup").IsDefined());
             }

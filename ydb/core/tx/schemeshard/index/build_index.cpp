@@ -116,11 +116,11 @@ void TSchemeShard::Handle(TEvPrivate::TEvProgressHnswIndexBuild::TPtr& ev, const
 void TSchemeShard::Handle(TEvPrivate::TEvRetryIndexBuildCleanup::TPtr& ev, const TActorContext& ctx) {
     const auto buildId = ev->Get()->BuildId;
     const auto* build = IndexBuilds.FindPtr(buildId);
-    if (!build || !(*build)->CleanupRetryAt || ctx.Monotonic() < (*build)->CleanupRetryAt) {
+    if (!build || !(*build)->CleanupRetryScheduled) {
         return;
     }
 
-    (*build)->CleanupRetryAt = {};
+    (*build)->CleanupRetryScheduled = false;
     Execute(CreateTxProgress(buildId), ctx);
 }
 
@@ -614,9 +614,18 @@ void TSchemeShard::Resume(const TDeque<TIndexBuildId>& indexIds, const TActorCon
     }
 }
 
-void TSchemeShard::SetupRouting(const TDeque<TIndexBuildId>& indexIds, const TActorContext &) {
-    using EState = TIndexBuildInfo::EState;
+bool TSchemeShard::IsActiveIndexRebuildReplacement(const TPathElement& indexPath) const {
+    const auto* buildId = TxIdToIndexBuilds.FindPtr(indexPath.CreateTxId);
+    if (!buildId) {
+        return false;
+    }
 
+    const auto* build = IndexBuilds.FindPtr(*buildId);
+    return build && (*build)->IsGlobalSyncRebuild() && (*build)->InitiateTxId == indexPath.CreateTxId
+        && (*build)->TablePathId == indexPath.ParentPathId && (*build)->RebuildIndexName == indexPath.Name;
+}
+
+void TSchemeShard::SetupRouting(const TDeque<TIndexBuildId>& indexIds, const TActorContext &) {
     for (const auto& id : indexIds) {
         const auto* buildInfoPtr = IndexBuilds.FindPtr(id);
         if (!buildInfoPtr) {
@@ -636,11 +645,7 @@ void TSchemeShard::SetupRouting(const TDeque<TIndexBuildId>& indexIds, const TAc
         handle(buildInfo.CreateBuildSequenceTxId);
         handle(buildInfo.AlterMainTableTxId);
         handle(buildInfo.InitiateTxId);
-        // Older global sync rebuilds can retain an apply transaction id after unlocking starts.
-        if (!buildInfo.IsGlobalSyncRebuild() || buildInfo.State == EState::Applying ||
-            buildInfo.State == EState::Cancellation_Applying || buildInfo.State == EState::Rejection_Applying) {
-            handle(buildInfo.ApplyTxId);
-        }
+        handle(buildInfo.ApplyTxId);
         handle(buildInfo.UnlockTxId);
         handle(buildInfo.DropColumnsTxId);
     }

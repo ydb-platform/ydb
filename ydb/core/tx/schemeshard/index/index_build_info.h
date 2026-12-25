@@ -436,7 +436,7 @@ public:
 
     // Cleanup resumes from its persisted state after a reboot, without its previous backoff.
     TDuration CleanupRetryDelay;
-    TMonotonic CleanupRetryAt;
+    bool CleanupRetryScheduled = false;
 
     bool BillingEventIsScheduled = false;
 

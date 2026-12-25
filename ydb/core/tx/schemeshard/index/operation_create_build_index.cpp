@@ -297,7 +297,6 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
         return {CreateReject(opId, status, errStr)};
     }
 
-
     TVector<ISubOperation::TPtr> result;
 
     if (isInPlaceRebuild) {

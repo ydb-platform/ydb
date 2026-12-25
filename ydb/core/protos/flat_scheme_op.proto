@@ -1588,7 +1588,6 @@ message TBuildIndexOutcome {
     message TApply {
         // Index to make ready. Absent when a rebuild is finalized before publication.
         optional NKikimrProto.TPathID IndexPathId = 1;
-        reserved 2;
     }
 
     reserved 1; // Apply type was changed from Empty to TApply
@@ -2354,7 +2353,6 @@ message TDescribeOptions {
     optional bool ReturnIndexTableBoundaries = 11 [default = false];
     optional bool ReturnSecretValue = 12 [default = false];
     optional bool ReturnSoleTopicReplication = 13 [default = false];
-    reserved 14;
 }
 
 // Request to read scheme for a specific path

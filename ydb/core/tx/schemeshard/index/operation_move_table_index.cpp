@@ -351,6 +351,7 @@ public:
             }
         }
 
+        const bool rebuildReplacement = Transaction.GetInternal() && context.SS->IsActiveIndexRebuildReplacement(*srcPath.Base());
         TPath dstPath = TPath::Resolve(dstPathStr, context.SS);
         TPath dstParentPath = dstPath.Parent();
 
@@ -413,7 +414,7 @@ public:
 
             if (checks) {
                 // An internal rebuild replaces an existing private index path.
-                if (!Transaction.GetInternal()) {
+                if (!rebuildReplacement) {
                     checks.DepthLimit();
                 }
                 checks.IsValidLeafName(context.UserToken.Get());
@@ -473,7 +474,7 @@ public:
         auto newIndexData = TTableIndexInfo::NotExistedYet(srcIndexInfo->Type);
         context.SS->Indexes.Set(dstPath.Base()->PathId, newIndexData);
         newIndexData->AlterData = srcIndexInfo->GetNextVersion();
-        if (Transaction.GetInternal() && context.SS->IsActiveIndexRebuildReplacement(*srcPath.Base())) {
+        if (rebuildReplacement) {
             newIndexData->AlterData->State = NKikimrSchemeOp::EIndexStateReady;
         }
 

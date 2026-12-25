@@ -110,8 +110,8 @@ public:
         return Params;
     }
 
-    THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> Describe(const TActorContext& ctx);
-    THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> Describe(const TActorContext& ctx, EPathDescribeMode mode);
+    THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> Describe(const TActorContext& ctx,
+        EPathDescribeMode mode = EPathDescribeMode::Default);
 
 private:
     TSchemeShard* Self;

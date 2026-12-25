@@ -622,7 +622,6 @@ message TDropIndexNotice {
 
     // Path id of the index being dropped
     optional NKikimrProto.TPathID IndexPathId = 3;
-    reserved 4;
 }
 
 message TCreateCdcStreamNotice {

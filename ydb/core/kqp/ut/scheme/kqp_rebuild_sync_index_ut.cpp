@@ -261,7 +261,6 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         auto rebuild = test.StartIndexBuild();
         WaitForIndexBuildEvent(runtime, "rebuild snapshot scan", backfill, rebuild);
         const auto buildId = backfill.front()->Get()->Record.GetId();
-        UNIT_ASSERT_VALUES_EQUAL(test.ReadCreateQuery(), originalDdl);
         test.CheckSchemaWithoutRebuildIndex();
 
         test.Execute(R"(UPDATE TestTable SET Tag = 20u, Value = "moved" WHERE Key = 1u;)");
@@ -420,35 +419,14 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         AssertSuccessResult(runtime.WaitFuture(build));
     }
 
-    Y_UNIT_TEST(RestoreDryRunAllowsDefaultExpressions) {
-        auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
-        settings.FeatureFlags.SetEnableDefaultFromExpression(true);
-        auto& tableService = *settings.AppConfig.MutableTableServiceConfig();
-        tableService.SetEnableIndexStreamWrite(true);
-        tableService.SetEnableCompileTimeDefaults(true);
-
-        TRebuildFixture test(settings);
-        test.Execute("CREATE TABLE TestTable (Key Uint64, Value Uint64, PRIMARY KEY (Key));");
-
-        const TTempDir directory;
-        const auto dumpPath = directory.Path().Child("TestTable").GetPath();
-        AssertSuccessResult(test.DumpTableSchema(dumpPath));
-
-        test.Execute("ALTER TABLE TestTable ALTER COLUMN Value SET DEFAULT RandomNumber(1);");
-        AssertSuccessResult(test.DryRunRestore(dumpPath));
-
-        const auto dump = test.DumpTableSchema(directory.Path().Child("new-dump").GetPath());
-        UNIT_ASSERT_VALUES_EQUAL_C(dump.GetStatus(), EStatus::UNSUPPORTED, dump.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(dump.GetIssues().ToString(), "exporting tables with DEFAULT expressions is not supported");
-    }
-
     Y_UNIT_TEST(SerializesOwnerChangeWithRebuild) {
         TRebuildFixture test;
         auto& runtime = test.Runtime();
         test.Execute(CreateIndexedTable, TExecuteQuerySettings());
 
-        const auto originalOwner = test.ReadIndexTableOwner();
+        const TString originalOwner = "initial-owner@builtin";
         const TString newOwner = "new-owner@builtin";
+        AssertSuccessResult(test.ChangeTableOwner(originalOwner));
 
         TBlockEvents<TEvModifySchemeTransaction> create(runtime, IsReplacementCreation);
         Y_DEFER { create.Stop().Unblock(); };

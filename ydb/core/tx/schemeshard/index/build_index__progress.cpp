@@ -1130,6 +1130,22 @@ static bool HasRebuildCleanupResources(TSchemeShard* ss, const TIndexBuildInfo& 
     return ss->HasTableSnapshot(buildInfo.TablePathId, buildInfo.InitiateTxId) || HasOwnedRebuildReplacement(ss, buildInfo);
 }
 
+static bool HasCompletedRebuildApply(TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
+    if (buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildReplacing) {
+        const auto published = TPath::Init(buildInfo.TablePathId, ss).Child(buildInfo.IndexName);
+        return published.IsResolved() && !published.IsDeleted() && published.Base()->CreateTxId == buildInfo.ApplyTxId;
+    }
+
+    return !ss->HasTableSnapshot(buildInfo.TablePathId, buildInfo.InitiateTxId) && HasOwnedRebuildReplacement(ss, buildInfo);
+}
+
+static bool IsCompletedRebuildTransaction(const TIndexBuildInfo& buildInfo, TTxId txId) {
+    return buildInfo.IsGlobalSyncRebuild() && ((txId == buildInfo.LockTxId && buildInfo.LockTxDone)
+        || (txId == buildInfo.InitiateTxId && buildInfo.InitiateTxDone)
+        || (txId == buildInfo.ApplyTxId && buildInfo.ApplyTxDone)
+        || (txId == buildInfo.UnlockTxId && buildInfo.UnlockTxDone));
+}
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> ApplyPropose(
     TSchemeShard* ss, const TIndexBuildInfo& buildInfo)
 {
@@ -5254,6 +5270,9 @@ public:
 
         BuildId = *buildIdPtr;
         auto& buildInfo = *Self->IndexBuilds.at(BuildId);
+        if (IsCompletedRebuildTransaction(buildInfo, txId)) {
+            return true;
+        }
         YDB_LOG_INFO(LogPrefix << "TTxReply : TEvNotifyTxCompletionResult",
             {"buildId", BuildId},
             {"txId", txId},
@@ -5405,6 +5424,9 @@ public:
         // We need this because we use buildInfo after EraseBuildInfo
         auto buildInfoPin = Self->IndexBuilds.at(BuildId);
         auto& buildInfo = *buildInfoPin;
+        if (IsCompletedRebuildTransaction(buildInfo, txId)) {
+            return true;
+        }
         YDB_LOG_INFO(LogPrefix << "TTxReply : TEvModifySchemeTransactionResult",
             {"buildId", BuildId},
             {"cookie", ModifyResult->Cookie},
@@ -5524,8 +5546,18 @@ public:
         {
             Y_ENSURE(txId == buildInfo.InitiateTxId);
 
-            buildInfo.InitiateTxStatus = record.GetStatus();
+            // A resumed proposal may find the replacement and its snapshot already committed.
+            const bool recovered = buildInfo.IsGlobalSyncRebuild() && record.GetStatus() != NKikimrScheme::StatusAccepted
+                && !Self->Operations.contains(txId) && Self->HasTableSnapshot(buildInfo.TablePathId, buildInfo.InitiateTxId)
+                && HasOwnedRebuildReplacement(Self, buildInfo);
+            buildInfo.InitiateTxStatus = recovered ? NKikimrScheme::StatusAccepted : record.GetStatus();
+            if (recovered) {
+                buildInfo.InitiateTxDone = true;
+            }
             Self->PersistBuildIndexInitiateTx(db, buildInfo);
+            if (recovered) {
+                break;
+            }
 
             if (buildInfo.IsBuildColumns()) {
                 ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_DroppingColumns);
@@ -5585,7 +5617,17 @@ public:
         {
             Y_ENSURE(txId == buildInfo.ApplyTxId);
 
-            if (shouldRetry()) {
+            if (buildInfo.IsGlobalSyncRebuild() && buildInfo.ApplyTxStatus == NKikimrScheme::StatusAccepted) {
+                return true;
+            }
+
+            // Resubmitting a completed Apply or Move can fail after its effects are durable.
+            if (buildInfo.IsGlobalSyncRebuild() && record.GetStatus() != NKikimrScheme::StatusAccepted
+                && !Self->Operations.contains(txId) && HasCompletedRebuildApply(Self, buildInfo)) {
+                buildInfo.ApplyTxStatus = NKikimrScheme::StatusAccepted;
+                buildInfo.ApplyTxDone = true;
+                Self->PersistBuildIndexApplyTx(db, buildInfo);
+            } else if (shouldRetry()) {
                 ResetApplyTx(Self, db, buildInfo);
             } else if (!buildInfo.IsBuildColumns() && !buildInfo.RebuildIndexName.empty() &&
                        record.GetStatus() != NKikimrScheme::StatusAccepted) {

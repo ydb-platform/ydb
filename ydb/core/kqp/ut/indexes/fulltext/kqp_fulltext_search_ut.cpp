@@ -3611,6 +3611,56 @@ Y_UNIT_TEST(CompactExactRegexPosting) {
     check("Text REGEXP 'foo'", "[[5u]]", 5);
 }
 
+Y_UNIT_TEST(CompactExactRegexConjunctionProbe) {
+    const auto oldMaxSegment = NDataShard::gFulltextMaxSegment;
+    Y_DEFER { NDataShard::gFulltextMaxSegment = oldMaxSegment; };
+    NDataShard::gFulltextMaxSegment = 128;
+
+    auto kikimr = Kikimr(CompactRegexFlags());
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db, true);
+    ExecOk(db, R"sql(
+        $tail = ListMap(ListFromRange(3ul, 8195ul), ($k) -> (AsStruct($k AS Key, "foo"u AS Text, "no"u AS Data)));
+        UPSERT INTO `/Root/Texts` SELECT * FROM AS_TABLE($tail);
+        UPSERT INTO `/Root/Texts` (Key, Text, Data) VALUES
+            (1, "bar"u, "no"u), (2, "foo bar"u, "no"u);
+    )sql");
+    AddIndexNGram(db, 3, 3, false, false, false, "whitespace", {.Lowercase = false});
+
+    const auto execute = [&](const TString& sql) {
+        auto result = db.ExecuteQuery(sql, NQuery::TTxControl::NoTx(),
+            NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        return result;
+    };
+    const TString postingTable = TStringBuilder() << "/Root/Texts/fulltext_idx/" << NTableIndex::ImplTable;
+    const auto postingRows = [&](const auto& result) {
+        ui64 rows = 0;
+        for (const auto& phase : TProtoAccessor::GetProto(*result.GetStats()).query_phases()) {
+            for (const auto& access : phase.table_access()) {
+                if (access.name() == postingTable) {
+                    rows += access.reads().rows();
+                }
+            }
+        }
+        return rows;
+    };
+
+    const auto fullFoo = execute(R"sql(
+        SELECT COUNT(*) FROM `/Root/Texts` VIEW fulltext_idx WHERE Text REGEXP 'foo';
+    )sql");
+    const auto both = execute(R"sql(
+        SELECT Key FROM `/Root/Texts` VIEW fulltext_idx
+        WHERE Text REGEXP 'foo' AND Text REGEXP 'bar' ORDER BY Key;
+    )sql");
+
+    CompareYson("[[[2u]]]", FormatResultSetYson(both.GetResultSet(0)));
+    // Probe emits the two "bar" candidates; the foo regex postfilter rejects key 1.
+    AssertTableStats(both, "/Root/Texts", {.ExpectedReads = 2});
+    UNIT_ASSERT_GT(postingRows(both), 0);
+    UNIT_ASSERT_LT(postingRows(both), postingRows(fullFoo));
+}
+
 Y_UNIT_TEST(CompactRegexPostingWindowWithOnlineUpdates) {
     const auto oldSegment = NDataShard::gFulltextMaxSegment;
     const auto oldRead = GetDefaultReadSettings();

@@ -430,9 +430,16 @@ struct TFulltextPredicates {
     std::vector<TFulltextQuery> Queries;
     TPrefixBindings PrefixBindings;
     bool HasErrors = false;
+    // All skipped posting terms are guaranteed to be rechecked by residual filters.
+    bool AllowProbe = false;
 
     TVector<TCoNameValueTuple> BuildSettings(TExprContext& ctx, TPositionHandle pos) const {
         auto settings = BuildFulltextNamedSettings(Queries.front().NamedOptions, ctx, pos);
+
+        if (AllowProbe) {
+            settings.push_back(Build<TCoNameValueTuple>(ctx, pos)
+                .Name().Build(TKqpReadTableFullTextIndexSettings::AllowProbeSettingName).Done());
+        }
 
         for (const auto& [column, value] : PrefixBindings) {
             settings.push_back(Build<TCoNameValueTuple>(ctx, pos)
@@ -1174,12 +1181,18 @@ TExprBase BuildFulltextReadPlan(const TCoFlatMap& flatMap, const TReadMatch& rea
         postings = FindExactRegexPostings(read, predicates.Queries, tableDesc, matchContext);
     }
 
+    // Probe is unsafe if at least 1 query is not a LIKE/ILIKE/REGEXP.
+    const bool allPatternQueries = AllOf(predicates.Queries, [](const auto& query) {
+        return !query.PatternMode.empty();
+    });
+    // Probe is unsafe if there is only 1 query and it's an exact regexp - we remove the postfilter in that case.
+    const bool keepExactPostfilters = allPatternQueries && predicates.Queries.size() > 1;
+    predicates.AllowProbe = allPatternQueries && (predicates.Queries.size() > 1 || postings.ExactMatchers.empty());
+
     auto indexRead = BuildFulltextIndexRead(read, predicates, pos, ctx);
 
     // A fallback scan must recheck every query on the row.
-    const bool canUseScanFallback = matchContext.HasNgrams() && AllOf(predicates.Queries, [](const auto& query) {
-        return !query.PatternMode.empty();
-    });
+    const bool canUseScanFallback = matchContext.HasNgrams() && allPatternQueries;
     const auto& lastKey = tableDesc.Metadata->KeyColumnNames.back();
     const auto& options = predicates.Queries.front().NamedOptions;
     const auto defaultOperator = options ? GetSetting(*options, TKqpReadTableFullTextIndexSettings::DefaultOperatorSettingName) : nullptr;
@@ -1227,8 +1240,10 @@ TExprBase BuildFulltextReadPlan(const TCoFlatMap& flatMap, const TReadMatch& rea
     }
 
     // The primary read still checks the regex on the row.
-    for (const auto* matcher : postings.ExactMatchers) {
-        predicates.Replaces[matcher] = MakeBool<true>(pos, ctx);
+    if (!keepExactPostfilters) {
+        for (const auto* matcher : postings.ExactMatchers) {
+            predicates.Replaces[matcher] = MakeBool<true>(pos, ctx);
+        }
     }
 
     return FilterFulltextRows(flatMap, indexRead, predicates.Replaces, ctx);

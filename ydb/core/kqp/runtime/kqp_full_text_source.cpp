@@ -3386,7 +3386,6 @@ private:
 
         const bool strictAnd = requiredCount == Words.size() || (defaultOperator == EDefaultOperator::And && RegexPatterns.empty());
         const bool compactUnscored = IndexTableReader->GetIsCompact() && !MainTableReader->GetWithRelevance();
-        const bool hasPostfilter = !Settings->GetQuerySettings().GetPatternQueries().empty();
         TVector<TVector<size_t>> branches;
         if (compactUnscored && !requiredCount) {
             branches = DisjointRegexBranches(RegexPatterns, streams.size());
@@ -3395,7 +3394,7 @@ private:
             MergeAlgo = std::make_unique<TDisjointAndOptimizedMergeAlgorithm<TDocId>>(
                 std::move(streams), std::move(branches), MainTableReader->GetKeyColumnTypes());
         } else if (strictAnd) {
-            const bool allowProbe = !MainTableReader->GetWithRelevance() && hasPostfilter && Words.size() > 1;
+            const bool allowProbe = !MainTableReader->GetWithRelevance() && Settings->GetAllowProbe() && Words.size() > 1;
             if (allowProbe) {
                 InitialPostingReadBytes = InitialProbePostingReadBytes;
             }

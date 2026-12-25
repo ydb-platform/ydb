@@ -2968,6 +2968,9 @@ void TKqpTasksGraph::BuildFullTextScanTasksFromSource(TStageInfo& stageInfo, TQu
     }
 
     settings->SetSorted(fullTextSource.GetSorted());
+    if (fullTextSource.GetAllowProbe()) {
+        settings->SetAllowProbe(true);
+    }
 
     if (fullTextSource.HasBFactor()) {
         if (const auto value = extractFloatingPointSetting(fullTextSource.GetBFactor())) {

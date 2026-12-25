@@ -188,7 +188,6 @@ private:
             record->MutableOptions()->SetShowPrivateTable(true);
             record->MutableOptions()->SetReturnIndexTableBoundaries(true);
             record->MutableOptions()->SetReturnPartitionConfig(true);
-            record->MutableOptions()->SetOmitIndexRebuildReplacements(true);
         }
 
         Send(MakeTxProxyID(), navigateRequest.release());

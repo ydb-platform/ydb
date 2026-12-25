@@ -93,19 +93,18 @@ public:
         return TString(*ddl);
     }
 
-    void CheckSchemaWithoutRebuildIndex(const char* requestType) {
+    void CheckSchemaWithoutRebuildIndex() {
         const auto result = Kikimr.RunCall([&] {
             auto client = Kikimr.GetTableClient();
             auto session = client.CreateSession().ExtractValueSync();
             AssertSuccessResult(session);
-            return session.GetSession().DescribeTable(TablePath, NYdb::NTable::TDescribeTableSettings().RequestType(requestType)).ExtractValueSync();
+            return session.GetSession().DescribeTable(TablePath).ExtractValueSync();
         });
         AssertSuccessResult(result);
 
-        Ydb::Table::CreateTableRequest schema;
-        result.GetTableDescription().SerializeTo(schema);
-        UNIT_ASSERT_VALUES_EQUAL_C(schema.indexes_size(), 1, requestType);
-        UNIT_ASSERT_VALUES_EQUAL_C(schema.indexes(0).name(), "idx", requestType);
+        const auto indexes = result.GetTableDescription().GetIndexDescriptions();
+        UNIT_ASSERT_VALUES_EQUAL(indexes.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(indexes.front().GetIndexName(), "idx");
     }
 
     NKikimrScheme::TEvDescribeSchemeResult DescribeIndexTable() {
@@ -246,9 +245,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         WaitForIndexBuildEvent(runtime, "rebuild snapshot scan", backfill, rebuild);
         const auto buildId = backfill.front()->Get()->Record.GetId();
         UNIT_ASSERT_VALUES_EQUAL(test.ReadCreateQuery(), originalDdl);
-        test.CheckSchemaWithoutRebuildIndex("dump");
-        test.CheckSchemaWithoutRebuildIndex("replication");
-        test.CheckSchemaWithoutRebuildIndex("replication-discovery");
+        test.CheckSchemaWithoutRebuildIndex();
 
         test.Execute(R"(UPDATE TestTable SET Tag = 20u, Value = "moved" WHERE Key = 1u;)");
         test.Execute("DELETE FROM TestTable WHERE Key = 2u;");
@@ -265,9 +262,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
 
         UNIT_ASSERT_VALUES_EQUAL(test.DescribeIndexTable().GetPathId(), originalId);
         UNIT_ASSERT_VALUES_EQUAL(test.ReadCreateQuery(), originalDdl);
-        test.CheckSchemaWithoutRebuildIndex("dump");
-        test.CheckSchemaWithoutRebuildIndex("replication");
-        test.CheckSchemaWithoutRebuildIndex("replication-discovery");
+        test.CheckSchemaWithoutRebuildIndex();
         test.CheckRows(R"(SELECT Key, COALESCE(Value, "") FROM TestTable VIEW idx WHERE Tag = 10u ORDER BY Key;)",
             R"([[3u;"covered"];[5u;"inserted"]])");
 

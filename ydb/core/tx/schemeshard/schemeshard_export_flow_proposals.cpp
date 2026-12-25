@@ -81,7 +81,6 @@ NKikimrSchemeOp::TPathDescription DescribeExportPath(TSchemeShard* ss, const TPa
     opts.SetReturnBoundaries(true);
     opts.SetReturnIndexTableBoundaries(true);
     opts.SetShowPrivateTable(true);
-    opts.SetOmitIndexRebuildReplacements(true);
 
     const auto desc = DescribePath(ss, TlsActivationContext->AsActorContext(), pathId, opts);
     return desc->GetRecord().GetPathDescription();

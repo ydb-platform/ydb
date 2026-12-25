@@ -77,8 +77,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             break;
         case EKind::DescribeTable:
             Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(req.SrcPath,
-                NYdb::NTable::TDescribeTableSettings().ClientTimeout(Request.RequestTimeout)
-                    .RequestType("replication-discovery")), 0, id);
+                NYdb::NTable::TDescribeTableSettings().ClientTimeout(Request.RequestTimeout)), 0, id);
             break;
         case EKind::DescribeTopic:
             Send(YdbProxy, new TEvYdbProxy::TEvDescribeTopicRequest(req.SrcPath,

@@ -234,8 +234,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
 
     void DescribeTable(ui32 idx) {
         Y_ABORT_UNLESS(idx < Paths.size());
-        Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(Paths.at(idx).first,
-            NYdb::NTable::TDescribeTableSettings().RequestType("replication-discovery")), 0, idx);
+        Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(Paths.at(idx).first, {}), 0, idx);
         Pending.insert(idx);
     }
 

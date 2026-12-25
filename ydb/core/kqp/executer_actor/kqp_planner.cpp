@@ -421,6 +421,10 @@ ui32 TKqpPlanner::GetCurrentRetryDelay(ui32 requestId) {
 }
 
 std::unique_ptr<IEventHandle> TKqpPlanner::AssignTasksToNodes() {
+    if (LocalComputeAdmissionFailed && TryPlaceOnRemoteNodes()) {
+        return nullptr;
+    }
+
     for (const auto& task : TasksGraph.GetTasks()) {
         if (task.Meta.ExpectedNodeId) {
             TasksPerNode[*task.Meta.ExpectedNodeId].emplace_back(task.Id);
@@ -626,6 +630,45 @@ std::unique_ptr<IEventHandle> TKqpPlanner::AssignTasksToNodes() {
     return nullptr;
 }
 
+bool TKqpPlanner::TryPlaceOnRemoteNodes() {
+    if (ResourcesSnapshot.empty()) {
+        ResourcesSnapshot = ResourceManager_->GetClusterResources();
+    }
+
+    TVector<const NKikimrKqp::TKqpNodeResources*> otherNodes;
+    for (const auto& node : ResourcesSnapshot) {
+        if (node.GetNodeId() != ExecuterId.NodeId()) {
+            otherNodes.push_back(&node);
+        }
+    }
+    if (otherNodes.empty()) {
+        return false;
+    }
+
+    // These are pure compute tasks for a covered HNSW search. On admission
+    // failure, let other nodes run them without optional local preferences.
+    TVector<TTaskResourceEstimation> estimates;
+    const auto& tasks = TasksGraph.GetTasks();
+    estimates.reserve(tasks.size());
+    for (const auto& task : tasks) {
+        BuildInitialTaskResources(TasksGraph, task.Id, estimates.emplace_back());
+        ResourceManager_->EstimateTaskResources(estimates.back(), tasks.size());
+    }
+    Sort(estimates, [](const auto& l, const auto& r) { return l.TotalMemoryLimit > r.TotalMemoryLimit; });
+
+    auto plan = CreateKqpGreedyPlanner()->Plan(otherNodes, estimates, {});
+    if (!plan) {
+        return false;
+    }
+    for (auto& group : *plan) {
+        for (const auto taskId : group.TaskIds) {
+            TasksGraph.GetTask(taskId).Meta.ExpectedNodeId = group.NodeId;
+        }
+        TasksPerNode.emplace(group.NodeId, std::move(group.TaskIds));
+    }
+    return true;
+}
+
 const IKqpGateway::TKqpSnapshot& TKqpPlanner::GetSnapshot() const {
     return TasksGraph.GetMeta().Snapshot;
 }
@@ -655,16 +698,7 @@ NYql::NDqProto::TDqTask* TKqpPlanner::PrepareTaskForExecution(const TTask& task,
     return result;
 }
 
-// optimizeProtoForLocalExecution - if we want to execute compute actor locally and don't want to serialize & then deserialize proto message
-// instead we just give ptr to proto message and after that we swap/copy it
-std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize,
-    NYql::NDqProto::TDqTask* taskDesc, NScheduler::TSchedulableMemory* initialMemory)
-{
-    auto& task = TasksGraph.GetTask(taskId);
-    if (!taskDesc) {
-        taskDesc = PrepareTaskForExecution(task);
-    }
-
+void TKqpPlanner::EnsureQueryQuotaManager() {
     if (!QueryQuotaManager && NScheduler::IsMemoryScheduled()) {
         // the pool limits the memory in the scheduler, not in the resource manager
         QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(
@@ -686,16 +720,56 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
             ResourceManager_, TxId, TInstant::Now(), UserRequestContext->PoolId, memoryPoolPercent, Database,
             CaFactory_->GetVerboseMemoryLimitException()), CaFactory_->EnableTaskAwareMemoryAvailability.load());
     }
+}
 
-    auto initialMemoryLimit = CaFactory_->MkqlLightProgramMemoryLimit.load();
-    const auto elasticMemory = EstimateTaskElasticMemory(*taskDesc, initialMemoryLimit,
-        CaFactory_->MkqlLightProgramMemoryLimit.load(), CaFactory_->MkqlHeavyProgramMemoryLimit.load());
+bool TKqpPlanner::TryReserveLocalCompute() {
+    const auto light = CaFactory_->MkqlLightProgramMemoryLimit.load();
+    const auto heavy = CaFactory_->MkqlHeavyProgramMemoryLimit.load();
+    const auto& tasks = TasksGraph.GetTasks();
+    ui64 elasticMemory = 0;
+    for (const auto& task : tasks) {
+        const auto& stage = TasksGraph.GetStageInfo(task.StageId).Meta.GetStage(task.StageId);
+        elasticMemory += EstimateTaskElasticMemory(stage.GetProgram(), light, light, heavy);
+    }
+    EnsureQueryQuotaManager();
+    if (!QueryQuotaManager->AllocateTasks(tasks.size(), tasks.size() * light, elasticMemory)) {
+        LocalComputeAdmissionFailed = true;
+        return false;
+    }
+
+    // Reserve all local tasks together so admission is settled before any
+    // snapshotless task starts, including the tasks that feed its target.
+    ReservedLocalCompute = TLocalComputeLimits{light, heavy};
+    for (auto& task : TasksGraph.GetTasks()) {
+        task.Meta.ExpectedNodeId = ExecuterId.NodeId();
+    }
+    return true;
+}
+
+// optimizeProtoForLocalExecution - if we want to execute compute actor locally and don't want to serialize & then deserialize proto message
+// instead we just give ptr to proto message and after that we swap/copy it
+std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize,
+    NYql::NDqProto::TDqTask* taskDesc, NScheduler::TSchedulableMemory* initialMemory)
+{
+    auto& task = TasksGraph.GetTask(taskId);
+    if (!taskDesc) {
+        taskDesc = PrepareTaskForExecution(task);
+    }
+
+    EnsureQueryQuotaManager();
+
+    const ui64 initialMemoryLimit = ReservedLocalCompute
+        ? ReservedLocalCompute->Light : CaFactory_->MkqlLightProgramMemoryLimit.load();
+    const ui64 heavyMemoryLimit = ReservedLocalCompute
+        ? ReservedLocalCompute->Heavy : CaFactory_->MkqlHeavyProgramMemoryLimit.load();
+    const auto elasticMemory = EstimateTaskElasticMemory(*taskDesc, initialMemoryLimit, initialMemoryLimit, heavyMemoryLimit);
 
     // the task starts with it and returns it when its compute actor terminates
-    auto rmResult = QueryQuotaManager->AllocateTasks(1, initialMemoryLimit, elasticMemory, initialMemory);
-
-    if (!rmResult) {
-        return MakeActorStartFailureError(ExecuterId, rmResult.GetFailReason(), NYql::NDqProto::StatusIds::OVERLOADED);
+    if (!ReservedLocalCompute) {
+        auto rmResult = QueryQuotaManager->AllocateTasks(1, initialMemoryLimit, elasticMemory, initialMemory);
+        if (!rmResult) {
+            return MakeActorStartFailureError(ExecuterId, rmResult.GetFailReason(), NYql::NDqProto::StatusIds::OVERLOADED);
+        }
     }
 
     TActorId actorId;
@@ -788,7 +862,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
     PrepareCheckpoints();
 
     auto executeLocalTasks = [this](const TVector<ui64>& tasks) -> std::unique_ptr<IEventHandle> {
-        if (!Query || tasks.size() <= 1 || !NScheduler::IsMemoryScheduled()) {
+        if (ReservedLocalCompute || !Query || tasks.size() <= 1 || !NScheduler::IsMemoryScheduled()) {
             for (ui64 taskId : tasks) {
                 if (auto error = ExecuteDataComputeTask(taskId, tasks.size())) {
                     return error;
@@ -825,7 +899,8 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
         return nullptr;
     };
 
-    if (UnassignedTasks.empty() && TasksPerNode.size() == 1 && (AsyncIoFactory != nullptr) && TasksGraph.GetMeta().SinglePartitionOptAllowed) {
+    if (!LocalComputeAdmissionFailed && UnassignedTasks.empty() && TasksPerNode.size() == 1
+            && (AsyncIoFactory != nullptr) && TasksGraph.GetMeta().SinglePartitionOptAllowed) {
         // query affects a single key or shard, so it might be more effective
         // to execute this task locally so we can avoid useless overhead for remote task launching.
         for (auto& [shardId, tasks]: TasksPerNode) {

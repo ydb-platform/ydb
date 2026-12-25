@@ -5,6 +5,7 @@
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
+#include <ydb/core/kqp/node_service/kqp_node_service.h>
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
 #include <ydb/core/kqp/rm_service/kqp_rm_service.h>
 #include <ydb/core/testlib/tablet_helpers.h>
@@ -107,6 +108,9 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         bool retried = false;
         bool stale = true;
         bool checkedLocalPlacement = false;
+        bool expectRemote = false;
+        std::optional<TRowVersion> remoteSnapshot;
+        THashSet<ui64> remotePostingShards;
         auto retrySecondShard = [&] {
             if (firstResult && secondDropped) {
                 // Deliver the failure after the reader has processed the observed result.
@@ -123,7 +127,14 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                     UNIT_ASSERT_VALUES_EQUAL(vectorCaches.contains(cache), stale && !RetryAcrossShards);
                     const auto [it, inserted] = selectedCaches.emplace(ev->Sender, cache);
                     UNIT_ASSERT(inserted || it->second == cache);
-                    if (stale && RetryAcrossShards && !retried) {
+                    if (expectRemote) {
+                        UNIT_ASSERT_UNEQUAL(ev->Sender.NodeId(), runtime.GetNodeId());
+                        UNIT_ASSERT(read->Record.HasSnapshot());
+                        UNIT_ASSERT(remoteSnapshot);
+                        const auto& snapshot = read->Record.GetSnapshot();
+                        UNIT_ASSERT_VALUES_EQUAL(TRowVersion(snapshot.GetStep(), snapshot.GetTxId()), *remoteSnapshot);
+                        remotePostingShards.insert(forward.TabletId);
+                    } else if (stale && RetryAcrossShards && !retried) {
                         UNIT_ASSERT(read->Record.HasSnapshot());
                         const auto& snapshot = read->Record.GetSnapshot();
                         const TRowVersion version(snapshot.GetStep(), snapshot.GetTxId());
@@ -142,6 +153,18 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                             }
                             UNIT_ASSERT(firstResult);
                             retried = true;
+                        }
+                    }
+                }
+            } else if (expectRemote && ev->GetTypeRewrite() == TEvKqpNode::TEvStartKqpTasksRequest::EventType) {
+                for (const auto& task : ev->Get<TEvKqpNode::TEvStartKqpTasksRequest>()->Record.GetTasks()) {
+                    for (const auto& input : task.GetInputs()) {
+                        NKikimrTxDataShard::TKqpVectorSearchSettings search;
+                        if (input.HasTransform() && input.GetTransform().GetSettings().UnpackTo(&search)) {
+                            UNIT_ASSERT_UNEQUAL(ev->GetRecipientRewrite().NodeId(), runtime.GetNodeId());
+                            UNIT_ASSERT(search.HasSnapshot());
+                            const auto& snapshot = search.GetSnapshot();
+                            remoteSnapshot.emplace(snapshot.GetStep(), snapshot.GetTxId());
                         }
                     }
                 }
@@ -196,7 +219,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             const auto node = runtime.GetNodeId();
             const auto sender = runtime.AllocateEdgeActor();
             runtime.Send(MakeKqpRmServiceID(node), sender, new NRm::TEvQueryMemoryState(1, 1));
-            const auto rm = GetKqpResourceManager(node);
+            auto rm = GetKqpResourceManager(node);
             runtime.WaitFor("local and remote planner resources", [&] {
                 const auto snapshot = rm->GetClusterResources();
                 return AnyOf(snapshot, [node](const auto& entry) {
@@ -228,6 +251,30 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             const bool saved = std::exchange(enableLegacySnapshots, false);
             Y_DEFER { enableLegacySnapshots = saved; };
             searchStale("");
+
+            // Exhaust actual execution slots. The remote task must receive its
+            // snapshot in the start request, before it creates any read actor.
+            const auto slots = rm->GetLocalResources().ExecutionUnits;
+            UNIT_ASSERT_GT(slots, 0u);
+            const auto tx = MakeIntrusive<NRm::TTxState>(rm, Max<ui64>(), runtime.GetCurrentTime(), "", 100., "/Root", false);
+            const NRm::TKqpResourcesRequest reservation{.ExecutionUnits = slots};
+            UNIT_ASSERT(runtime.RunCall([&] { return bool(rm->AllocateResources(*tx, 0, reservation)); }));
+            Y_DEFER {
+                runtime.RunCall([&] {
+                    rm->FreeResources(*tx, 0, reservation);
+                    return true;
+                });
+            };
+            UNIT_ASSERT_VALUES_EQUAL(rm->GetLocalResources().ExecutionUnits, 0u);
+            expectRemote = true;
+            for (const TString& database : {TString("/Root"), TString()}) {
+                remoteSnapshot.reset();
+                remotePostingShards.clear();
+                searchStale(database);
+                UNIT_ASSERT(remoteSnapshot);
+                UNIT_ASSERT_VALUES_EQUAL(remotePostingShards.size(), postingShards.size());
+            }
+            expectRemote = false;
         } else {
             for (ui32 i = 0; i < 48 && followers.size() < 2; ++i) {
                 search(TTxSettings::StaleRO());

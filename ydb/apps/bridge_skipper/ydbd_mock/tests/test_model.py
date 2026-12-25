@@ -98,6 +98,13 @@ class JsonTest(unittest.TestCase):
         self.assertEqual(back, s)
         self.assertIsInstance(back.per_pile[0], Stored)
 
+    def test_round_trip_during_switchover(self):
+        s = st([S, S], primary=0, promoted=1)
+        data = s.to_json()
+        self.assertEqual(data["primary"], 0)
+        self.assertEqual(data["promoted"], 1)
+        self.assertEqual(ClusterState.from_json(data), s)
+
     def test_missing_optional_fields(self):
         back = ClusterState.from_json({"per_pile": [3, 3], "primary": 0, "promoted": 0, "generation": 1})
         self.assertEqual(back.sync, {})
@@ -334,11 +341,31 @@ class ValidateSnapshotTest(unittest.TestCase):
     def test_a_good_snapshot_passes(self):
         st([S, D]).validate(2)
 
+    def test_pending_operation_requires_an_inventory_index(self):
+        for kind in ("ADD", "REMOVE"):
+            op = {"kind": kind, "pile_name": "b"}
+            bad_indices = [{"pile_index": i} for i in (None, "1", 1.0, True, False, -1, 2)]
+            for fields in [{}] + bad_indices:
+                with self.subTest(kind=kind, fields=fields):
+                    state = st([S, D], pending_pile_operation={**op, **fields})
+                    with self.assertRaises(ValueError):
+                        state.validate(2)
+
+    def test_pending_operation_uses_inventory_order_not_registry_slots(self):
+        for kind in ("ADD", "REMOVE"):
+            with self.subTest(kind=kind):
+                op = {"kind": kind, "pile_name": "b", "pile_index": 1}
+                state = st([S, D], configured_piles=["b", "a"], registry=["b", "a"], pending_pile_operation=op)
+                state.validate(2, ["a", "b"])
+                op["pile_index"] = 0
+                with self.assertRaises(ValueError):
+                    state.validate(2, ["a", "b"])
+
     def test_bad_snapshots_raise_value_error(self):
         bad = {
             "wrong number of piles": st([S, S, S]),
-            "primary out of range": st([S, S], primary=2),
-            "negative primary": st([S, S], primary=-1),
+            "primary out of range": st([S, S], primary=2, promoted=0),
+            "negative primary": st([S, S], primary=-1, promoted=0),
             "promoted out of range": st([S, S], promoted=5),
             "generation below one": st([S, S], generation=0),
             "sync of a pile that does not exist": st([S, S], sync={4: 2}),

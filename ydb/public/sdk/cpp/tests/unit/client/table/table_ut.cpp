@@ -10,6 +10,8 @@
 #include <ydb/public/api/grpc/ydb_table_v1.grpc.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 
+#include <google/protobuf/arena.h>
+
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
 #include <grpcpp/server_context.h>
@@ -18,8 +20,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <future>
 #include <limits>
+#include <new>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -415,6 +419,125 @@ TEST(TableTest, FulltextSuperLemmerAnalyzerRoundTrip) {
     ASSERT_TRUE(analyzers.UseFilterStopwords.value_or(false));
     ASSERT_TRUE(analyzers.UseFilterSuperLemmer.value_or(false));
     ASSERT_NE(ToString(restored).find("use_filter_superlemmer: true"), TString::npos);
+}
+
+namespace {
+    class TBulkUpsertService final : public TMockTableService {
+    public:
+        grpc::Status BulkUpsert(
+            grpc::ServerContext*,
+            const Ydb::Table::BulkUpsertRequest* request,
+            Ydb::Table::BulkUpsertResponse* response
+        ) override {
+            const auto attempt = ++Attempts;
+            auto* operation = response->mutable_operation();
+            operation->set_ready(true);
+            if (request->rows().SerializeAsString() != Expected.SerializeAsString()) {
+                operation->set_status(Ydb::StatusIds::BAD_REQUEST);
+            } else {
+                operation->set_status(attempt <= Failures.load() ? FailureStatus.load() : Ydb::StatusIds::SUCCESS);
+            }
+            return grpc::Status::OK;
+        }
+
+        Ydb::TypedValue Expected;
+        std::atomic_uint Attempts = 0;
+        std::atomic_uint Failures = 0;
+        std::atomic<Ydb::StatusIds::StatusCode> FailureStatus{Ydb::StatusIds::ABORTED};
+    };
+} // namespace
+
+TEST(TableTest, BulkUpsertWithArenaAndRetries) {
+    TBulkUpsertService service;
+
+    const auto type = TTypeBuilder().BeginList().BeginStruct()
+        .AddMember("Key").Primitive(EPrimitiveType::Uint64)
+        .EndStruct().EndList().Build();
+    *service.Expected.mutable_type() = type.GetProto();
+    for (unsigned i = 0; i < 64; ++i) {
+        service.Expected.mutable_value()->add_items()->add_items()->set_uint64_value(i);
+    }
+
+    NTesting::InitPortManagerFromEnv();
+    const auto port = NTesting::GetFreePort();
+    const auto endpoint = TStringBuilder() << "127.0.0.1:" << port;
+    auto server = StartGrpcServer(endpoint, service);
+    ASSERT_TRUE(server);
+    TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDiscoveryMode(EDiscoveryMode::Off).SetDatabase("/Root/My/DB"));
+    NTable::TTableClient client(driver);
+
+    // Small blocks make request allocations visible. Compare identical inputs
+    // against the single-attempt path without assuming a protobuf object size.
+    static std::atomic_size_t allocated = 0;
+    google::protobuf::ArenaOptions options;
+    options.start_block_size = options.max_block_size = 128;
+    options.block_alloc = [](std::size_t size) {
+        allocated += size;
+        return ::operator new(size);
+    };
+    options.block_dealloc = [](void* block, std::size_t) { ::operator delete(block); };
+
+    const auto send = [&](unsigned maxRetries, unsigned failures) {
+        service.Attempts = 0;
+        service.Failures = failures;
+        google::protobuf::Arena arena(options);
+        auto* rows = google::protobuf::Arena::CreateMessage<Ydb::Value>(&arena);
+        rows->CopyFrom(service.Expected.value());
+        const auto settings = NTable::TBulkUpsertSettings()
+            .Arena(&arena)
+            .ClientTimeout(TDuration::Seconds(10))
+            .OperationTimeout(TDuration::Seconds(5))
+            .RetrySettings(NTable::TRetryOperationSettings().MaxRetries(maxRetries));
+        const auto before = allocated.load();
+        const auto result = client.BulkUpsert("/Root/My/DB/items", TValue(type, rows), settings).ExtractValueSync();
+        EXPECT_EQ(result.GetStatus(), EStatus::SUCCESS);
+        EXPECT_EQ(service.Attempts.load(), failures + 1);
+        return allocated.load() - before;
+    };
+    const auto direct = send(0, 0);
+    EXPECT_GT(direct, 0u);
+    EXPECT_EQ(send(2, 0), direct);
+    EXPECT_EQ(send(2, 2), direct);
+}
+
+TEST(TableTest, BulkUpsertRetriesWithoutArena) {
+    TBulkUpsertService service;
+    const auto rows = TValueBuilder().BeginList()
+        .AddListItem().BeginStruct()
+            .AddMember("Key").Uint64(42)
+            .AddMember("Payload").Utf8("The same payload must reach the server on every attempt")
+        .EndStruct()
+        .EndList().Build();
+    *service.Expected.mutable_type() = rows.GetType().GetProto();
+    *service.Expected.mutable_value() = rows.GetProto();
+
+    NTesting::InitPortManagerFromEnv();
+    const auto port = NTesting::GetFreePort();
+    const auto endpoint = TStringBuilder() << "127.0.0.1:" << port;
+    auto server = StartGrpcServer(endpoint, service);
+    ASSERT_TRUE(server);
+    TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDiscoveryMode(EDiscoveryMode::Off).SetDatabase("/Root/My/DB"));
+    NTable::TTableClient client(driver);
+
+    const auto settings = NTable::TBulkUpsertSettings()
+        .ClientTimeout(TDuration::Seconds(10))
+        .RetrySettings(NTable::TRetryOperationSettings().MaxRetries(2));
+    const auto send = [&](Ydb::StatusIds::StatusCode status, unsigned failures) {
+        service.Attempts = 0;
+        service.Failures = failures;
+        service.FailureStatus = status;
+        // Transfer unique ownership of the rows and their type to the SDK.
+        TValue input(TType(service.Expected.type()), service.Expected.value());
+        auto result = client.BulkUpsert("/Root/My/DB/items", std::move(input), settings);
+        return result.ExtractValueSync().GetStatus();
+    };
+
+    EXPECT_EQ(send(Ydb::StatusIds::ABORTED, 2), EStatus::SUCCESS);
+    EXPECT_EQ(service.Attempts.load(), 3u);
+    EXPECT_EQ(send(Ydb::StatusIds::ABORTED, 3), EStatus::ABORTED);
+    EXPECT_EQ(service.Attempts.load(), 3u);
+    EXPECT_EQ(send(Ydb::StatusIds::SCHEME_ERROR, 1), EStatus::SCHEME_ERROR);
+    EXPECT_EQ(service.Attempts.load(), 1u);
 }
 
 TEST(TableTest, TransactionSessionStatus) {

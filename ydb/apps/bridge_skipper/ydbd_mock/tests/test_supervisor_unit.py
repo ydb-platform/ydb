@@ -506,8 +506,8 @@ class SupervisorRegressionTest(unittest.TestCase):
                 supervisor, "_print"):
             with self.assertRaisesRegex(supervisor.SupervisorError, "could not resume piles"):
                 supervisor.cmd_reset(cluster, argparse.Namespace())
-        reset_bodies = [body for _, path, body in calls if path == "/reset-local"]
-        self.assertEqual(reset_bodies, [{"generation": 10}, {"generation": 10}])
+        resets = [(pile, body) for pile, path, body in calls if path == "/reset-local"]
+        self.assertCountEqual(resets, [("pile1", {"generation": 10}), ("pile2", {"generation": 10})])
         self.assertEqual([pile for pile, path, _ in calls if path == "/reset-cancel"], ["pile1", "pile2"])
 
 

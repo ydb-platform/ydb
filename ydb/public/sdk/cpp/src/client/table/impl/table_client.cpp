@@ -1195,12 +1195,12 @@ TAsyncBulkUpsertResult TTableClient::TImpl::BulkUpsert(const std::string& table,
     std::unique_ptr<Ydb::Table::BulkUpsertRequest> holder;
     std::shared_ptr<Ydb::Table::BulkUpsertRequest> retryHolder;
 
-    if (settings.RetryRowsState_) {
+    if (settings.Arena_) {
+        request = MakeOperationRequestOnArena<Ydb::Table::BulkUpsertRequest>(settings, settings.Arena_);
+    } else if (settings.RetryRowsState_) {
         retryHolder = std::make_shared<Ydb::Table::BulkUpsertRequest>(
             MakeOperationRequest<Ydb::Table::BulkUpsertRequest>(settings));
         request = retryHolder.get();
-    } else if (settings.Arena_) {
-        request = MakeOperationRequestOnArena<Ydb::Table::BulkUpsertRequest>(settings, settings.Arena_);
     } else {
         holder = std::make_unique<Ydb::Table::BulkUpsertRequest>(MakeOperationRequest<Ydb::Table::BulkUpsertRequest>(settings));
         request = holder.get();
@@ -1226,14 +1226,15 @@ TAsyncBulkUpsertResult TTableClient::TImpl::BulkUpsert(const std::string& table,
     auto promise = NewPromise<TBulkUpsertResult>();
     auto retryState = settings.RetryRowsState_;
 
-    auto extractor = [promise, obs, retryState, retryHolder](
+    // The caller keeps the arena alive until the future completes. Only heap
+    // requests need a separate owner while we decide whether to save the rows.
+    auto extractor = [promise, obs, retryState, retryHolder, arenaRequest = settings.Arena_ ? request : nullptr](
         google::protobuf::Any* any, TPlainStatus status) mutable
     {
         Y_UNUSED(any);
-        if (retryState && retryHolder && !retryState->HasBackup()
-            && !status.Ok() && NRetry::ShouldRetryStatus(status.Status, retryState->Settings()))
-        {
-            retryState->CreateBackup(*retryHolder);
+        // Only the first attempt receives retryState. Later attempts read the saved rows.
+        if (retryState && !status.Ok() && NRetry::ShouldRetryStatus(status.Status, retryState->Settings())) {
+            retryState->CreateBackup(retryHolder ? *retryHolder : *arenaRequest);
         }
         obs->End(status.Status, status.Endpoint);
         TBulkUpsertResult val(TStatus(std::move(status)));

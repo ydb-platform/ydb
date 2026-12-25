@@ -392,7 +392,7 @@ public:
 
 private:
     TTypeParser& Parser;
-    const std::optional<TString> NullValue = "";
+    const std::optional<TString>& NullValue;
     TValueBuilder Builder;
 };
 
@@ -540,10 +540,11 @@ TValue TCsvParser::BuildList(const std::vector<TString>& lines, const TString& f
     auto* listItems = listProtoValue.mutable_items();
     listItems->Reserve(lines.size());
 
+    TParseMetadata meta{row, filename};
     for (const auto& line : lines) {
-        ProcessCsvLine(line, listItems, columnTypeParsers, row, filename);
-        if (row.has_value()) {
-            ++row.value();
+        ProcessCsvLine(line, listItems, columnTypeParsers, meta);
+        if (meta.Line) {
+            ++*meta.Line;
         }
     }
 
@@ -570,10 +571,11 @@ TValue TCsvParser::BuildListOnArena(
     auto* listItems = listProtoValue->mutable_items();
     listItems->Reserve(lines.size());
 
+    TParseMetadata meta{row, filename};
     for (const auto& line : lines) {
-        ProcessCsvLine(line, listItems, columnTypeParsers, row, filename);
-        if (row.has_value()) {
-            ++row.value();
+        ProcessCsvLine(line, listItems, columnTypeParsers, meta);
+        if (meta.Line) {
+            ++*meta.Line;
         }
     }
 
@@ -586,14 +588,11 @@ void TCsvParser::ProcessCsvLine(
     const TString& line,
     google::protobuf::RepeatedPtrField<Ydb::Value>* listItems,
     const std::vector<std::unique_ptr<TTypeParser>>& columnTypeParsers,
-    std::optional<ui64> currentRow,
-    const TString& filename
+    const TParseMetadata& meta
 ) const {
     NCsvFormat::CsvSplitter splitter(line, Delimeter);
     auto* structItems = listItems->Add()->mutable_items();
     structItems->Reserve(ResultColumnCount);
-
-    const TParseMetadata meta {currentRow, filename};
 
     auto headerIt = Header.cbegin();
     auto skipIt = SkipBitMap.begin();

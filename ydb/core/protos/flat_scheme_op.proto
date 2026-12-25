@@ -1617,7 +1617,6 @@ message TBuildIndexOutcome {
 
     message TApply {
         // Set for an index apply. For a generated-column apply, TApply is present and empty.
-        // The finalize request carries BuildColumnId.
         optional NKikimrProto.TPathID IndexPathId = 1;
     }
 

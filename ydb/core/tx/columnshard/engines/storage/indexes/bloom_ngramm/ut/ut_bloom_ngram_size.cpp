@@ -84,7 +84,7 @@ Y_UNIT_TEST_SUITE(BloomNgramSize) {
         const ui32 bitsCount = (*restored)->GetBitsCount();
         const auto index = MakeBloom(NgramIndexId, "ngram_cs", 3, true);
         const auto value = std::make_shared<arrow::StringScalar>("dedzgrpopej");
-        const NArrow::NSSA::TIndexCheckOperation operation(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals, true);
+        const NArrow::NSSA::TIndexCheckOperation operation(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals, true, std::nullopt);
         UNIT_ASSERT(index->CheckValue(result->front()->GetData(), std::nullopt, value, operation, schema->GetIndexInfo()));
         ui32 setBitsCount = 0;
         for (ui32 i = 0; i < bitsCount; ++i) {
@@ -110,11 +110,11 @@ Y_UNIT_TEST_SUITE(BloomNgramSize) {
         UNIT_ASSERT_VALUES_EQUAL(result->size(), 1);
 
         const auto prefix = std::make_shared<arrow::StringScalar>("aaa");
-        const NArrow::NSSA::TIndexCheckOperation startsWith(NArrow::NSSA::TIndexCheckOperation::EOperation::StartsWith, true);
+        const NArrow::NSSA::TIndexCheckOperation startsWith(NArrow::NSSA::TIndexCheckOperation::EOperation::StartsWith, true, std::nullopt);
         UNIT_ASSERT(index->CheckValue(result->front()->GetData(), std::nullopt, prefix, startsWith, schema->GetIndexInfo()));
 
         const auto suffix = std::make_shared<arrow::StringScalar>("abb");
-        const NArrow::NSSA::TIndexCheckOperation endsWith(NArrow::NSSA::TIndexCheckOperation::EOperation::EndsWith, true);
+        const NArrow::NSSA::TIndexCheckOperation endsWith(NArrow::NSSA::TIndexCheckOperation::EOperation::EndsWith, true, std::nullopt);
         UNIT_ASSERT(index->CheckValue(result->front()->GetData(), std::nullopt, suffix, endsWith, schema->GetIndexInfo()));
     }
 }

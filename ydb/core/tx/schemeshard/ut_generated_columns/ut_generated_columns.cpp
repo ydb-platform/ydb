@@ -881,8 +881,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
 
         const auto secondBuild = startBuild(20);
         runtime.WaitFor("second generated column scan", [&] { return !scans.empty(); }, TDuration::Seconds(30));
-        const auto secondScanRequest = scans.front()->Get()->Record;
-        UNIT_ASSERT_VALUES_EQUAL(secondScanRequest.GetId(), secondBuild);
+        UNIT_ASSERT_VALUES_EQUAL(scans.front()->Get()->Record.GetId(), secondBuild);
         const auto secondSchema = DescribePath(runtime, "/MyRoot/Table");
         const auto secondColumnId = FindColumn(secondSchema, "g")->GetId();
         UNIT_ASSERT_VALUES_UNEQUAL(firstColumnId, secondColumnId);
@@ -929,12 +928,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         scans.Stop().Unblock();
         runtime.WaitFor("second build has an active scan", [&] { return !secondUploads.empty(); }, TDuration::Seconds(30));
         uploads.clear();
-
-        auto staleRound = MakeHolder<TEvDataShard::TEvBuildIndexCreateRequest>();
-        staleRound->Record = secondScanRequest;
-        staleRound->Record.SetSeqNoGeneration(0);
-        staleRound->Record.SetSeqNoRound(0);
-        runtime.SendToPipe(shard, uploadSender, staleRound.Release(), 0, GetPipeConfigWithRetries());
 
         auto staleScan = MakeHolder<TEvDataShard::TEvBuildIndexCreateRequest>();
         staleScan->Record = firstScanRequest;

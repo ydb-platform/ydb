@@ -14,6 +14,7 @@
 #include <yql/essentials/core/services/yql_out_transformers.h>
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
+#include <yql/essentials/providers/common/provider/yql_provider_names.h>
 
 namespace NKikimr::NKqp::NOpt {
 
@@ -335,6 +336,9 @@ private:
                         }
                     } else if (auto maybeTransform = output.Maybe<TDqTransform>()) {
                         const auto transform = maybeTransform.Cast();
+                        if (transform.DataSink().Cast<TCoDataSink>().Category().Value() == FunctionProviderName) {
+                            continue;
+                        }
                         const auto sinkSettings = transform.Settings().Maybe<TKqpTableSinkSettings>();
                         YDB_LOG_ENSURE(sinkSettings);
                         sinkOrTransformOutputsCount++;

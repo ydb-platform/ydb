@@ -3,6 +3,7 @@
 
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/fq/libs/wasm_services/query/execution.h>
 #include <ydb/core/kqp/common/kqp_expr_helpers.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
@@ -16,6 +17,7 @@
 #include <ydb/core/kqp/predictor/kqp_predictor.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
 #include <ydb/core/kqp/query_data/kqp_request_predictor.h>
+#include <ydb/core/kqp/wasm_services/connection.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/ydb_convert/ydb_convert.h>
 #include <ydb/library/mkql_proto/mkql_proto.h>
@@ -24,6 +26,7 @@
 #include <ydb/library/yql/dq/tasks/dq_task_program.h>
 #include <ydb/library/yql/providers/dq/common/yql_dq_common.h>
 #include <ydb/library/yql/providers/dq/common/yql_dq_settings.h>
+#include <ydb/library/yql/providers/function/proto/dq_function.pb.h>
 #include <ydb/library/yql/providers/pq/proto/dq_io.pb.h>
 #include <ydb/library/yql/providers/s3/statistics/yql_s3_statistics.h>
 
@@ -1182,22 +1185,47 @@ private:
                     YQL_ENSURE(maybeTransformNode);
                     auto transformNode = maybeTransformNode.Cast();
 
-                    YDB_LOG_ENSURE(IsTableSink(transformNode.DataSink().Cast<TCoDataSink>().Category()));
-
                     auto* transformProto = stageProto.AddOutputTransforms();
-                    auto& settingsProto = *transformProto->MutableInternalSink()->MutableTableSinkSettings();
-                    auto settings = transformNode.Settings().Maybe<TKqpTableSinkSettings>();
-                    YQL_ENSURE(settings, "Unsupported sink type");
+                    if (IsTableSink(transformNode.DataSink().Cast<TCoDataSink>().Category())) {
+                        auto& settingsProto = *transformProto->MutableInternalSink()->MutableTableSinkSettings();
+                        auto settings = transformNode.Settings().Maybe<TKqpTableSinkSettings>();
+                        YQL_ENSURE(settings, "Unsupported sink type");
 
-                    FillKqpSinkSettings(
-                        settings.Cast(),
-                        settingsProto,
-                        tablesMap,
-                        stage);
-                    // A returning sink cannot run without this metadata. Fail
-                    // compilation so New RBO can fall back before any effects.
-                    YQL_ENSURE(!settingsProto.GetReturningColumns().empty(),
-                        "Returning table sink requires returning-column metadata");
+                        FillKqpSinkSettings(
+                            settings.Cast(),
+                            settingsProto,
+                            tablesMap,
+                            stage);
+                        // A returning sink cannot run without this metadata. Fail
+                        // compilation so New RBO can fall back before any effects.
+                        YQL_ENSURE(!settingsProto.GetReturningColumns().empty(),
+                            "Returning table sink requires returning-column metadata");
+                        hasTxTableSink = true;
+                    } else {
+                        YQL_ENSURE(transformNode.DataSink().Cast<TCoDataSink>().Category().Value() == NYql::FunctionProviderName &&
+                                       transformNode.Type().Value() == NFq::NWasmServices::ServiceTransformType, "Unsupported output transform");
+                        auto provider = TypesCtx.DataSinkMap.at(TString(NYql::FunctionProviderName));
+                        auto* external = transformProto->MutableExternalTransform();
+                        external->SetType(TString(transformNode.Type().Value()));
+                        provider->GetDqIntegration()->FillTransformSettings(transformNode.Ref(), *external->MutableSettings());
+                        NYql::NProto::TFunctionTransform settings;
+                        YQL_ENSURE(external->GetSettings().UnpackTo(&settings));
+                        const auto resolved = NFq::NWasmServices::ParseServiceInvocationConnection(settings.GetInvokeUrl());
+                        const auto& id = resolved.Id;
+                        const auto connection = DeserializeWasmServiceConnection(resolved.Settings);
+                        const auto metadata = TablesData->ExistingTable(Cluster, id).Metadata;
+                        YQL_ENSURE(metadata && metadata->IsExternalDataSource());
+                        ValidateWasmServiceConnection(resolved.Settings, *metadata);
+                        external->MutableConnection()->SetOwnerId(metadata->PathId.OwnerId());
+                        external->MutableConnection()->SetTableId(metadata->PathId.TableId());
+                        external->MutableConnection()->SetVersion(metadata->SchemaVersion);
+                        external->MutableConnection()->SetPath(id);
+                        if (connection.SecretReference) {
+                            SecretNames.insert(connection.SecretReference);
+                            (*stageProto.MutableSecureParams())[NFq::NWasmServices::ServiceConnectionKey(id)] =
+                                TStructuredTokenBuilder().SetTokenAuthWithSecret(connection.SecretReference, "").ToJson();
+                        }
+                    }
                     transformProto->SetOutputIndex(FromString(TStringBuf(transformNode.Index())));
 
                     const auto inputRowType = transformNode.InputType().Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
@@ -1209,8 +1237,6 @@ private:
                     TProgramBuilder pgmBuilder(TypeEnv, FuncRegistry);
                     transformProto->SetInputType(NMiniKQL::SerializeNode(CompileType(pgmBuilder, *inputRowType), TypeEnv));
                     transformProto->SetOutputType(NMiniKQL::SerializeNode(CompileType(pgmBuilder, *outputRowType), TypeEnv));
-
-                    hasTxTableSink = true;
                 }
             }
         }

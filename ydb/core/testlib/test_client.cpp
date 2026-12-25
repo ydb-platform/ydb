@@ -1,5 +1,6 @@
 #include "test_client.h"
 
+#include <ydb/core/fq/libs/config/protos/fq_config.pb.h>
 #include <ydb/core/audit/audit_config/audit_config.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/feature_flags_service.h>
@@ -1546,7 +1547,7 @@ namespace Tests {
                     NYql::TPqGatewayConfig{},
                     Settings->PqGateway ? NYql::CreatePqFileGatewayFactory(Settings->PqGateway) : pqGatewayFactory,
                     actorSystemPtr,
-                    FederatedQuerySetupDriver_);
+                    FederatedQuerySetupDriver_, Settings->AppConfig->GetFederatedQueryConfig().GetWasmServices());
 
                 federatedQuerySetupFactory->SetScriptExecutionSettings({
                         .EnableBackgroundLeaseChecks = Settings->EnableScriptExecutionBackgroundChecks,

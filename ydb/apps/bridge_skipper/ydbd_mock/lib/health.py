@@ -148,7 +148,7 @@ def _pile_issues(instance, node, result) -> int:
     return worst
 
 
-def build(instance, node) -> ydb_monitoring_pb2.SelfCheckResult:
+def build(instance, node, request=None) -> ydb_monitoring_pb2.SelfCheckResult:
     faults = instance.node_faults[node.index_in_pile]
     blamed = blame(instance, node.index_in_pile)
     style = instance.policies.issue_style
@@ -208,6 +208,16 @@ def build(instance, node) -> ydb_monitoring_pb2.SelfCheckResult:
     database.storage.overall = overall
     pool = database.storage.pools.add(id=POOL_NAME, overall=overall)
     pool.groups.add(id=PROXY_GROUP_ID, overall=overall)
+    # The server filters ordinary issues before adding the response size warning.
+    if request is not None:
+        if not request.return_verbose_status:
+            result.ClearField("database_status")
+        if request.minimum_status or request.maximum_level:
+            issues = [issue for issue in result.issue_log
+                      if issue.status >= request.minimum_status
+                      and (not request.maximum_level or issue.level <= request.maximum_level)]
+            result.ClearField("issue_log")
+            result.issue_log.extend(issues)
     if faults.healthcheck_status is not None:
         if faults.healthcheck_status == "RED":
             for i in reversed(range(len(result.issue_log))):

@@ -1,6 +1,6 @@
 # Database storage exhaustion
 
-Database storage exhaustion is a protection mechanism in {{ ydb-short-name }} that temporarily rejects new data when a database [storage pool](../../concepts/glossary.md#storage-pool) runs low on physical disk space. It helps prevent completely full disks and a wider database outage while keeping reads and data deletion available for recovery.
+Database storage exhaustion is a protection mechanism in {{ ydb-short-name }} that temporarily rejects new data when a database [storage pool](../../concepts/glossary.md#storage-pool) runs low on physical disk space. It helps prevent completely full disks and a wider database outage. The database-level safeguard itself permits reads and data deletion for recovery.
 
 This article explains which operations are affected, how to configure the safeguard, what clients see, and how to restore writes.
 
@@ -52,23 +52,27 @@ Use the same `<bs_endpoint>` as above. Check `DatabaseSpaceBlockColor` and `Data
 While the safeguard is active for a database:
 
 - **Blocked:** YQL statements and upload operations that add or update data in row-oriented and column-oriented tables, including `BulkUpsert`. Topic writes subject to database disk quota enforcement can also be rejected when they would consume additional storage.
-- **Available:** Reads and erase operations, including `SELECT` and `DELETE`. Operations that remove data, such as dropping a table, also remain available so you can free space.
+- **Permitted by this safeguard:** Reads and erase operations, including `SELECT` and `DELETE`. Operations that remove data, such as dropping a table, are also permitted so you can free space.
 
-Rejected YQL and `BulkUpsert` requests return `UNAVAILABLE`. Error details depend on the operation and server reporting mode:
+These permissions apply only to the database-level safeguard. DataShards and ColumnShards independently enforce `YELLOW` channel limits, so `DELETE` can still fail even though this safeguard permits it.
 
-- In combined reporting mode, expect generic messages such as `Disk space exhausted` or `Cannot perform writes: database is out of disk space`. The response can use disk quota issue code `2033` (`KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED`). Storage exhaustion uses this combined representation during a mixed-version rollout.
-- When the server explicitly distinguishes storage exhaustion, the response uses issue code `2037` (`KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED`) with the message `Database storage space exhausted`.
+Rejected YQL and `BulkUpsert` requests return `UNAVAILABLE`. The controller currently always uses combined reporting, including after an upgrade:
 
-Topic writes can return `OVERLOAD` with `database size exceeded` in combined reporting mode or `database storage space exhausted` in separate reporting mode. Since combined errors can also indicate a quota violation, use pool diagnostics to confirm the cause.
+- Expect generic messages such as `Disk space exhausted` or `Cannot perform writes: database is out of disk space`. The response can use disk quota issue code `2033` (`KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED`).
+- Separate reporting with issue code `2037` (`KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED`) and the message `Database storage space exhausted` is implemented for prospective use, but the controller does not currently enable it.
+
+Rejected Topic writes return public Topic API status `OVERLOADED`. The underlying issue code is `OVERLOAD`, with the reason `database size exceeded` in current combined reporting. Separate reporting can provide `database storage space exhausted` instead, but this is also prospective. Since combined errors can also indicate a quota violation, use pool diagnostics to confirm the cause.
 
 ## Diagnostics {#observability}
 
 Start with the **Storage** tab in [{{ ydb-ui-name }}](../../reference/ydb-ui/index.md) to inspect storage groups, VDisk usage, and capacity alerts. For general disk space diagnostics, see [Disk space](../../troubleshooting/performance/hardware/disk-space.md).
 
-To find pools that are blocking writes, query the `ds_storage_pools` system view:
+Connect to the root domain to find pools that can block writes. The `ds_storage_pools` system view is available only there, so the following query fails on a tenant database connection:
 
 ```yql
 SELECT
+    SchemeshardId,
+    PathId,
     Name,
     BestSpaceColor,
     WorstSpaceColor,
@@ -76,7 +80,9 @@ SELECT
 FROM `.sys/ds_storage_pools`;
 ```
 
-`SpaceExhausted` shows whether a pool currently contributes to the database write block. `BestSpaceColor` and `WorstSpaceColor` show the range of reported group colors. Use these fields to assess the pool, then inspect its individual groups in {{ ydb-ui-name }}.
+`SchemeshardId` and `PathId` identify the database storage scope to which a pool is bound. Match them to the database's domain key, which is used as the pool `ScopeId`. For a serverless database, use its shared database's domain key because the serverless database uses that shared storage scope.
+
+`SpaceExhausted` shows whether a pool itself is exhausted. Only pools bound to the database's storage scope can block that database. An exhausted pool with `NULL` values in both `SchemeshardId` and `PathId` is unbound and does not block any database. `BestSpaceColor` and `WorstSpaceColor` show the range of reported group colors. Use these fields to assess the pool, then inspect its individual groups in {{ ydb-ui-name }}.
 
 The `SchemeShard/StorageSpaceExhausted` metric reports the number of databases with an active condition on a [SchemeShard](../../concepts/glossary.md#scheme-shard).
 
@@ -84,10 +90,10 @@ The `SchemeShard/StorageSpaceExhausted` metric reports the number of databases w
 
 Free physical space or add capacity so that at least one group in every exhausted pool becomes strictly better than the unblock color:
 
-- Delete unused data or drop unused tables. Reads and erase operations remain available for this purpose.
+- Delete unused data or drop unused tables. If `DELETE` is rejected by an independent tablet channel check, use `DROP TABLE` for an unused table or add capacity.
 - [Add storage groups](adding_storage_groups.md) to increase pool capacity.
 - If necessary, [free space on physical devices](disk_end_space.md) or expand the cluster with additional block devices.
 
 Writes resume automatically after fresh VDisk metrics confirm recovery. If writes remain blocked after you free space, check that the affected VDisks have reported updated metrics. The condition and thresholds survive restarts, and incomplete VDisk reports cannot clear the condition. This prevents writes from being reenabled based on incomplete information after a restart or group reconfiguration.
 
-Setting the block color to `GREEN` also removes the write block, but it does not free disk space and disables the safeguard. Use this option for a version rollback or an emergency, then reenable protection after resolving the underlying issue.
+Setting the block color to `GREEN` also removes the database-level write block, but it does not free disk space and disables the safeguard. Independent DataShard and ColumnShard channel checks remain active, so this setting cannot guarantee that writes or `DELETE` will succeed. Use this option for a version rollback or an emergency, then reenable protection after resolving the underlying issue.

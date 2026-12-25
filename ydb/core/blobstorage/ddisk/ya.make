@@ -22,6 +22,9 @@ LIBRARY()
         tablet_stats.h
         tablet_stats_actor.h
         tablet_stats_actor.cpp
+        ddisk_mon.cpp
+        ddisk_mon.h
+        space_metrics.h
         direct_io_op.cpp
         integrity_manager.cpp
         integrity_manager.h
@@ -34,6 +37,8 @@ LIBRARY()
 
     PEERDIR(
         library/cpp/json
+        library/cpp/resource
+        ydb/core/blobstorage/ddisk/resources
         ydb/core/protos
         ydb/core/blobstorage/vdisk/common
         ydb/library/pdisk_io

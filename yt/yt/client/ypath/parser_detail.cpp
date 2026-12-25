@@ -459,7 +459,7 @@ std::pair<TYPath, IAttributeDictionaryPtr> ParseRichYPathImpl(TStringBuf str)
 {
     auto [strWithoutAttributes, attributes] = ParseAttributes(str);
     strWithoutAttributes = ParseCluster(strWithoutAttributes, attributes);
-    TTokenizer ypathTokenizer(strWithoutAttributes);
+    TTokenizerWithoutLiteralValues ypathTokenizer(strWithoutAttributes);
 
     while (ypathTokenizer.GetType() != ETokenType::EndOfStream && ypathTokenizer.GetType() != ETokenType::Range) {
         ypathTokenizer.Advance();

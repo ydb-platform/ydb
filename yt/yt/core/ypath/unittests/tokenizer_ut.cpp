@@ -5,6 +5,8 @@
 
 #include <util/string/vector.h>
 
+#include <array>
+
 namespace NYT::NYPath {
 namespace {
 
@@ -189,12 +191,30 @@ TEST_F(TYPathTokenizerTest, EscapedAsInRealWorld)
 
 TEST_F(TYPathTokenizerTest, InvalidEscapeSequences)
 {
-    EXPECT_THROW({ PrepareAndTokenize("This is \\"); }, std::exception);
-    EXPECT_THROW({ PrepareAndTokenize("This is \\w"); }, std::exception);
-    EXPECT_THROW({ PrepareAndTokenize("This is \\x"); }, std::exception);
-    EXPECT_THROW({ PrepareAndTokenize("This is \\x0"); }, std::exception);
-    EXPECT_THROW({ PrepareAndTokenize("This is \\xx0"); }, std::exception);
-    EXPECT_THROW({ PrepareAndTokenize("This is \\x0x"); }, std::exception);
+    auto inputs = std::to_array<TYPathBuf>({
+        R"(This is \)",
+        R"(This is \w)",
+        R"(This is \x)",
+        R"(This is \x0)",
+        R"(This is \xx0)",
+        R"(This is \x0x)",
+        R"(t\x4g{a})",
+    });
+
+    for (const auto& input : inputs) {
+        SCOPED_TRACE(input);
+        EXPECT_THROW(TTokenizer(input).Advance(), std::exception);
+        EXPECT_THROW(TTokenizerWithoutLiteralValues(input).Advance(), std::exception);
+    }
+}
+
+TEST_F(TYPathTokenizerTest, EscapedDelimitersWithoutLiteralValues)
+{
+    TTokenizerWithoutLiteralValues tokenizer(R"(a\{b\\{c})");
+    EXPECT_EQ(ETokenType::Literal, tokenizer.Advance());
+    EXPECT_EQ(R"(a\{b\\)", tokenizer.GetToken());
+    EXPECT_EQ(ETokenType::Range, tokenizer.Advance());
+    EXPECT_EQ("{c}", tokenizer.GetToken());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

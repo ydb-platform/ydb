@@ -61,7 +61,7 @@ public:
     void RemoveCluster(const std::string& name);
 
     //! Drops all directory entries.
-    void Clear();
+    virtual void Clear();
 
     //! Tries to update configuration of all clusters given in #protoDirectory independently, i.e. failure to update one cluster does not affect the update of other clusters.
     //! Removes all clusters that are currently known but are missing in #protoDirectory.
@@ -109,13 +109,19 @@ protected:
 
     const TConnection::TConnectionOptions ConnectionOptions_;
 
+    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
+
+    void GuardedClear();
+
     std::optional<TCluster> FindCluster(const std::string& name) const;
+    std::optional<TCluster> GuardedFindCluster(const std::string& name) const;
+    std::vector<TCluster> GuardedGetClusters() const;
 
     virtual TConnectionPtr CreateConnection(const std::string& name, const NYTree::INodePtr& connectionConfig) = 0;
     virtual NObjectClient::TCellTagList GetCellTags(const TCluster& cluster);
+    virtual void GuardedClearClusterState(const std::string& name);
 
 private:
-    YT_DECLARE_SPIN_LOCK(TSpinLock, Lock_);
     THashMap<NApi::TClusterTag, TCluster> CellTagToCluster_;
     THashMap<std::string, TCluster> NameToCluster_;
     THashMultiSet<NAuth::TTvmId> ClusterTvmIds_;

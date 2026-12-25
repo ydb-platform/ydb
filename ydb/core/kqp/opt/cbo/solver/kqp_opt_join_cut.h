@@ -38,7 +38,8 @@ struct TJoinCut {
     const TGraph& Graph;
     TStackVec<const TEdge*, 8> Edges;
     TVector<std::pair<TJoinColumn, TJoinColumn>> Filters;
-    TVector<const TJoinPredicate*> PostJoinFilters;
+    TStackVec<const TJoinPredicate*, 2> JoinFilters;
+    TStackVec<const TJoinPredicate*, 1> PostJoinFilters;
     bool Forward = true;
     bool Reverse = true;
 
@@ -74,16 +75,26 @@ struct TJoinCut {
         Resolve();
     }
 
-    // Use the source columns' statistics. Multiplying selectivities assumes
-    // the remaining residual equalities are independent.
+    // Multiplying selectivities assumes independent predicates. A scalar
+    // ON condition filters inner pairs, but applying that fraction to an
+    // outer join's result would also remove preserved rows.
     std::optional<double> FilterSelectivity() const {
-        if (Filters.empty()) {
-            return InnerSelectivity;
+        const bool inner = Edges.front()->JoinKind == InnerJoin;
+        if (Filters.empty() && PostJoinFilters.empty() && (!inner || JoinFilters.empty())) {
+            return std::nullopt;
         }
         auto stats = [&](const TJoinColumn& key) -> const TOptimizerStatistics& {
             return Graph.GetNodes()[Graph.GetNodeId(key.RelName)].RelationOptimizerNode->Stats;
         };
-        double selectivity = InnerSelectivity.value_or(1.);
+        double selectivity = 1.;
+        if (inner) {
+            for (const auto* predicate : JoinFilters) {
+                selectivity *= predicate->Selectivity;
+            }
+        }
+        for (const auto* predicate : PostJoinFilters) {
+            selectivity *= predicate->Selectivity;
+        }
         for (const auto& [left, right] : Filters) {
             selectivity *= EstimateColumnEquality(stats(left), left.AttributeName, stats(right), right.AttributeName);
         }
@@ -105,6 +116,20 @@ struct TJoinCut {
     };
 
     TOrientation Orient(bool flip) const { return {*this, flip}; }
+
+    // These are semantic requirements even when an algorithm hint bypasses
+    // the provider's cost thresholds.
+    bool Supports(TJoinImplementation impl) const {
+        const auto& op = *Edges.front();
+        if (impl.Algo == EJoinAlgoType::LookupJoin || impl.Algo == EJoinAlgoType::LookupJoinReverse) {
+            // Only inner residuals can be tested after fetching matches.
+            if (op.LeftJoinKeys.empty() || (op.JoinKind != InnerJoin && !JoinFilters.empty())) {
+                return false;
+            }
+        }
+        // Equal keys can have different payloads and hence different matches.
+        return impl.Preparation != EJoinPreparation::DistinctRightKeys || (!op.LeftJoinKeys.empty() && JoinFilters.empty());
+    }
 
     template <class F>
     void ForEachKey(F visit) const {
@@ -129,8 +154,8 @@ struct TJoinCut {
                 join.RightJoinKeys.push_back(r);
             }
         });
-        for (const auto* edge : Edges) {
-            join.JoinFilters.insert(join.JoinFilters.end(), edge->JoinFilters.begin(), edge->JoinFilters.end());
+        for (const auto* predicate : JoinFilters) {
+            join.JoinFilters.push_back(*predicate);
         }
         for (const auto* predicate : PostJoinFilters) {
             join.PostJoinFilters.push_back(*predicate);
@@ -139,19 +164,11 @@ struct TJoinCut {
     }
 
 private:
-    std::optional<double> InnerSelectivity;
+    bool HasPredicates = false;
 
     void Add(const TEdge& edge) {
         if (!IsSubset(edge.Left | edge.Right, Left | Right)) {
             return;
-        }
-        // A movable inner predicate restricts the result whether it runs
-        // in ON or above another operator. Multiplying an outer join's
-        // output by its ON selectivity would lose preserved rows.
-        if (edge.JoinKind == InnerJoin) {
-            for (const auto& predicate : edge.JoinFilters) {
-                InnerSelectivity = InnerSelectivity.value_or(1.) * predicate.Selectivity;
-            }
         }
         const TEdge* e = &edge;
         if (IsSubset(edge.Left, Right) && IsSubset(edge.Right, Left)) {
@@ -162,6 +179,7 @@ private:
         }
 
         Edges.push_back(e);
+        HasPredicates |= !e->Predicates.empty();
         if (!e->IsCommutative) {
             Forward &= !e->IsReversed;
             Reverse &= e->IsReversed;
@@ -191,14 +209,9 @@ private:
                 return true;
             };
             Edges.erase(std::remove_if(Edges.begin(), Edges.end(), residual), Edges.end());
-            // The primary edge supplies the physical keys. A filter may
-            // arrive before a usable equality, including on a hinted cut.
-            if (Edges.front()->LeftJoinKeys.empty()) {
-                auto key = std::find_if(Edges.begin(), Edges.end(), [](const auto* e) { return !e->LeftJoinKeys.empty(); });
-                if (key != Edges.end()) {
-                    std::rotate(Edges.begin(), key, key + 1);
-                }
-            }
+        }
+        if (HasPredicates) {
+            SelectKeys();
         }
         // An inner join already guarantees its ON equalities. On an outer
         // join the same predicate can still reject null-extended rows.
@@ -216,14 +229,36 @@ private:
         }
     }
 
+    // Prefer existing columns. For A.id = B.id AND f(A.x) = B.y we can
+    // route on id and evaluate f only on matching pairs. With no column
+    // equality, the computed key can avoid a Cartesian product instead.
+    // Only the active keys reach the provider and distribution property.
+    void SelectKeys() {
+        const bool haveColumns = AnyOf(Edges, [](auto* e) { return !e->LeftJoinKeys.empty() && !e->IsExpressionKey; });
+        const bool keyed = haveColumns || AnyOf(Edges, [](auto* e) { return e->IsExpressionKey; });
+        const auto* primary = Edges.front();
+        auto scalar = [&](const TEdge* e) {
+            if (e->IsExpressionKey && !haveColumns) {
+                return false;
+            }
+            for (const auto& predicate : e->Predicates) {
+                JoinFilters.push_back(&predicate);
+            }
+            // Only keys offer partitioning choices. A purely scalar cut
+            // still needs one edge to describe the join operator.
+            return e->IsExpressionKey || (e->LeftJoinKeys.empty() && (keyed || e != primary));
+        };
+        Edges.erase(std::remove_if(Edges.begin(), Edges.end(), scalar), Edges.end());
+    }
+
     static bool RemovableCross(const TEdge& e) {
-        return e.JoinKind == Cross && e.LeftJoinKeys.empty() && e.JoinFilters.empty() && e.IsCommutative && !e.LeftAny && !e.RightAny;
+        return e.JoinKind == Cross && e.LeftJoinKeys.empty() && e.Predicates.empty() && e.IsCommutative && !e.LeftAny && !e.RightAny;
     }
 
     // A displaced INNER equality can filter the row selected by ANY.
     // The ANY operator's own keys must stay in ON to select that row.
     static bool CanFilter(const TEdge& e) {
-        return e.JoinKind == InnerJoin && (!e.LeftJoinKeys.empty() || !e.JoinFilters.empty()) &&
+        return e.JoinKind == InnerJoin && (!e.LeftJoinKeys.empty() || !e.Predicates.empty()) &&
             e.IsCommutative && !e.LeftAny && !e.RightAny;
     }
 
@@ -235,8 +270,13 @@ private:
             Forward = Reverse = false;
             return;
         }
-        for (const auto& predicate : e.JoinFilters) {
+        for (const auto& predicate : e.Predicates) {
             PostJoinFilters.push_back(&predicate);
+        }
+        // The scalar expression replaces its virtual columns when the
+        // operands cannot be computed on opposite sides of this cut.
+        if (e.IsExpressionKey) {
+            return;
         }
         for (const auto& [l, r] : Zip(e.LeftJoinKeys, e.RightJoinKeys)) {
             if (!ContainsCondition(Filters, l, r) && !ContainsCondition(Filters, r, l)) {

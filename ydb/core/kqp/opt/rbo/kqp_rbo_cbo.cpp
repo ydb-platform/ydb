@@ -349,8 +349,8 @@ bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
 }
 
 TConstArrayRef<TJoinImplementation> TRBOProviderContext::AdditionalJoinImplementations(EJoinKind kind) const {
-    // Semi and anti joins observe only the existence of a match. CBO trees
-    // contain equi-joins, so the complete right key determines that match.
+    // Semi and anti joins observe only the existence of a match. The solver
+    // rejects this preparation if an ON filter also needs the right payload.
     static constexpr TJoinImplementation distinct[] = {{EJoinAlgoType::MapJoin, EJoinPreparation::DistinctRightKeys}};
     if (kind == LeftSemi || kind == LeftOnly) {
         return distinct;

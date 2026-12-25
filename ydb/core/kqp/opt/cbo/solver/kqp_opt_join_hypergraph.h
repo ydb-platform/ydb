@@ -39,7 +39,7 @@ public:
             bool isCommutative,
             const TVector<TJoinColumn>& leftJoinKeys,
             const TVector<TJoinColumn>& rightJoinKeys,
-            TVector<TJoinPredicate> joinFilters = {}
+            TVector<TJoinPredicate> predicates = {}
         )
             : Left(left)
             , Right(right)
@@ -49,7 +49,7 @@ public:
             , IsCommutative(isCommutative)
             , LeftJoinKeys(leftJoinKeys)
             , RightJoinKeys(rightJoinKeys)
-            , JoinFilters(std::move(joinFilters))
+            , Predicates(std::move(predicates))
             , IsReversed(false)
         {
             Y_ENSURE(LeftJoinKeys.size() == RightJoinKeys.size());
@@ -72,7 +72,10 @@ public:
         bool IsCommutative;
         TVector<TJoinColumn> LeftJoinKeys;
         TVector<TJoinColumn> RightJoinKeys;
-        TVector<TJoinPredicate> JoinFilters;
+        TVector<TJoinPredicate> Predicates;
+        // On a dedicated expression edge the key and predicate are two
+        // ways to test the same equality. On other edges both are required.
+        bool IsExpressionKey = false;
 
         // A theta join connects two subgraphs like an INNER join. Without
         // an equality the executor tests the Cartesian product.
@@ -91,9 +94,13 @@ public:
         int64_t ReversedEdgeId = -1;
 
         TEdge CreateReversed(int64_t reversedEdgeId) const {
-            auto reversedEdge = TEdge(Right, Left, JoinKind, RightAny, LeftAny, IsCommutative, RightJoinKeys, LeftJoinKeys, JoinFilters);
-            reversedEdge.IsReversed = true; reversedEdge.ReversedEdgeId = reversedEdgeId;
+            auto reversedEdge = *this;
+            std::swap(reversedEdge.Left, reversedEdge.Right);
+            std::swap(reversedEdge.LeftAny, reversedEdge.RightAny);
+            std::swap(reversedEdge.LeftJoinKeys, reversedEdge.RightJoinKeys);
             std::swap(reversedEdge.LeftJoinKeysShuffleOrderingIdx, reversedEdge.RightJoinKeysShuffleOrderingIdx);
+            reversedEdge.IsReversed = true;
+            reversedEdge.ReversedEdgeId = reversedEdgeId;
             return reversedEdge;
         }
     };
@@ -161,7 +168,7 @@ public:
 
                 conds.push_back(std::move(cond));
             }
-            for (const auto& predicate : edge.JoinFilters) {
+            for (const auto& predicate : edge.Predicates) {
                 conds.push_back(Sprintf("filter #%u", predicate.Id));
             }
 
@@ -478,7 +485,8 @@ public:
         EraseIf(
             edges,
             [](const THyperedge& edge) {
-                return edge.IsReversed || !edge.IsSimple() || edge.JoinKind != InnerJoin || edge.LeftAny || edge.RightAny;
+                return edge.IsReversed || !edge.IsSimple() || edge.JoinKind != InnerJoin || edge.LeftAny || edge.RightAny ||
+                    !edge.Predicates.empty();
             }
         );
 
@@ -541,13 +549,20 @@ private:
                     auto iNode = Graph_.GetNodesByRelNames({joinCondById[i].RelName});
                     auto jNode = Graph_.GetNodesByRelNames({joinCondById[j].RelName});
 
-                    if (auto* maybeEdge = Graph_.FindEdgeBetween(iNode, jNode)) {
+                    // A scalar predicate may connect the same pair first.
+                    // Extend only the ordinary equality edge, wherever it is.
+                    auto& all = Graph_.GetEdges();
+                    auto existing = std::find_if(all.begin(), all.end(), [&](const auto& edge) {
+                        return edge.Bridges(iNode, jNode) && edge.Predicates.empty() &&
+                            edge.JoinKind == InnerJoin && !edge.LeftAny && !edge.RightAny;
+                    });
+                    if (existing != all.end()) {
                         auto contains = [](auto& conditions, TJoinColumn& condition) {
                             return std::find(conditions.begin(), conditions.end(), condition) != conditions.end();
                         };
 
-                        THyperedge& revEdge = Graph_.GetEdge(maybeEdge->ReversedEdgeId);
-                        THyperedge& edge = Graph_.GetEdge(revEdge.ReversedEdgeId);
+                        THyperedge& edge = *existing;
+                        THyperedge& revEdge = Graph_.GetEdge(edge.ReversedEdgeId);
 
                         if (!contains(edge.LeftJoinKeys, joinCondById[i]) ||
                             !contains(edge.RightJoinKeys, joinCondById[j])) {

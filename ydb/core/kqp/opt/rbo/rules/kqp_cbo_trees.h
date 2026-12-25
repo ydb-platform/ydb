@@ -53,6 +53,7 @@ struct TCBOLeaf {
 // Each TJoinPredicate::Id indexes exactly one original ON conjunct.
 struct TCBOExpressions {
     TVector<TExpression> Predicates;
+    TMapIUs KeyDefinitions;
 };
 
 bool CanIncludeInCBOTree(const TOpJoin& join);
@@ -67,7 +68,7 @@ TShuffleEliminationContext BuildShuffleEliminationContext(
 std::shared_ptr<TJoinOptimizerNode> ConvertJoinTree(
     TIntrusivePtr<TOpCBOTree>& cboTree,
     NYql::TTypeAnnotationContext& typeCtx,
-    const TColumnLineage& lineage,
+    TPlanProps& props,
     TVector<std::shared_ptr<TRelOptimizerNode>>& rels,
     const TVector<TCBOLeaf>& leaves,
     TCBOExpressions& expressions);

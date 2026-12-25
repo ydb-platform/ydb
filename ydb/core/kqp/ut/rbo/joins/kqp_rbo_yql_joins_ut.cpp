@@ -762,6 +762,70 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(JoinPredicatePlacement, InlineFilters) {
+        TExplainPlanTestContext test(InlineFilters);
+        auto db = test.GetKikimr().GetTableClient();
+        auto fill = [&](const TString& table, i64 count) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 i = 1; i <= count; ++i) {
+                rows.AddListItem().BeginStruct()
+                    .AddMember("a").Int64(i)
+                    .AddMember("b").OptionalInt64(2 * i)
+                    .AddMember("c").OptionalInt64(i == 3 ? std::nullopt : std::optional(i))
+                    .EndStruct();
+            }
+            auto result = db.BulkUpsert(table, rows.EndList().Build()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        fill("/Root/t1", 4);
+        fill("/Root/t2", 3);
+
+        for (bool shuffle : {false, true}) {
+            auto run = [&](TStringBuf from, ui64 expected, TStringBuf hints = {}) {
+                const TString sql = TStringBuilder()
+                    << "PRAGMA YqlSelect = 'force';\n"
+                    << "PRAGMA ydb.CostBasedOptimizationLevel = '4';\n"
+                    << "PRAGMA ydb.UseBlockHashJoin = 'true';\n"
+                    << "PRAGMA ydb.OptShuffleElimination = '" << (shuffle ? "true" : "false") << "';\n"
+                    << "PRAGMA ydb.OptimizerHints = '" << hints << "';\n"
+                    << "SELECT COUNT(*) FROM `/Root/t1` AS l " << from << ";";
+                const auto result = test.GetSession().ExecuteQuery(sql, NQuery::TTxControl::NoTx(),
+                    NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), sql << "\n" << result.GetIssues().ToString());
+                UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)),
+                    TStringBuilder() << "[[" << expected << "u]]", sql);
+                return TString(*result.GetStats()->GetPlan());
+            };
+            const auto keyed = [&](TStringBuf from, ui64 count) {
+                const auto plan = run(from, count);
+                const auto simplified = GetSimplifiedPlan(plan);
+                UNIT_ASSERT_C(FindOperatorByStringField(simplified, "JoinKind", "Inner"), plan);
+                UNIT_ASSERT_C(!FindOperatorByStringField(simplified, "JoinKind", "Cross"), plan);
+            };
+            keyed("JOIN `/Root/t2` AS r ON r.a = l.a + 1", 2);
+            keyed("JOIN `/Root/t2` AS r ON l.a + 1 = r.a + 2", 3);
+            keyed("JOIN `/Root/t2` AS r ON l.c + 1 = r.c", 1);
+            keyed("JOIN `/Root/t2` AS m ON l.a = m.a JOIN `/Root/t1` AS r ON l.a + m.a = r.a", 2);
+
+            // The first join has no equality. The sum spans both sides of
+            // the final join and must be evaluated as an ordinary predicate.
+            const auto split = run(R"(
+                JOIN `/Root/t2` AS m ON l.a = m.a
+                JOIN `/Root/t1` AS r ON l.a + m.a = r.a AND l.a < r.a
+            )", 2, "JoinOrder((l r) m)");
+            UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(split).GetStringRobust(), R"([["t1","t1"],"t2"])", split);
+
+            // l.a = 4 is unmatched. Moving m.b > r.a into LEFT JOIN's
+            // ON clause would incorrectly retain that row.
+            const auto outer = run(R"(
+                LEFT JOIN `/Root/t2` AS m ON l.a = m.a
+                JOIN `/Root/t1` AS r ON l.a = r.a AND m.b > r.a
+            )", 3, "JoinOrder((l r) m)");
+            UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(outer).GetStringRobust(), R"([["t1","t1"],"t2"])", outer);
+        }
+    }
+
     Y_UNIT_TEST(JoinFiltersBasic) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

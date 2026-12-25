@@ -417,6 +417,15 @@ struct TJoinPredicate {
     ui32 Id;
     TVector<TString> Relations;
     double Selectivity;
+
+    // An optional equality implementation, oriented like the original join.
+    // For A.x + B.y = C.z the left column names the computed sum. Relations
+    // still names A, B and C, so the sum cannot be requested from A alone.
+    struct TKey {
+        TJoinColumn Left;
+        TJoinColumn Right;
+    };
+    std::optional<TKey> Key = std::nullopt;
 };
 
 /**

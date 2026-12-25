@@ -150,39 +150,27 @@ private:
         const auto& left = flip ? second.Plans : first.Plans;
         const auto& right = flip ? first.Plans : second.Plans;
 
-        // A hint can override the provider's cost thresholds, but a lookup
-        // still needs a key. Only an inner residual can run after the lookup.
-        const auto& op = forward.Edge();
-        auto supports = [&](EJoinAlgoType algo) {
-            if (algo == EJoinAlgoType::LookupJoin || algo == EJoinAlgoType::LookupJoinReverse) {
-                return !cut.Keys.Left.empty() && (op.JoinKind == InnerJoin || op.JoinFilters.empty());
-            }
-            return true;
-        };
         auto consider = [&](auto choice) {
             TryImplementation(cut, left, right, forward, choice);
             if (inputs.Forward && inputs.Reverse) {
                 TryImplementation(cut, right, left, reverse, choice);
             }
         };
-        if (auto* hint = cut.Hints.Algorithm; hint && supports(hint->Algo)) {
+        if (auto* hint = cut.Hints.Algorithm; hint && inputs.Supports({hint->Algo})) {
             hint->Applied = true;
             consider(hint->Algo);
             return;
         }
         cut.Hints.Algorithm = nullptr;
         for (auto algo : AllJoinAlgos) {
-            if (supports(algo)) {
+            if (inputs.Supports({algo})) {
                 consider(algo);
             }
         }
-        for (auto implementation : Provider_.AdditionalJoinImplementations(op.JoinKind)) {
-            // Equal keys can have different payloads and hence different
-            // matches. Grouping by key would discard that distinction.
-            if (implementation.Preparation == EJoinPreparation::DistinctRightKeys && !op.JoinFilters.empty()) {
-                continue;
+        for (auto implementation : Provider_.AdditionalJoinImplementations(forward.Edge().JoinKind)) {
+            if (inputs.Supports(implementation)) {
+                consider(implementation);
             }
-            consider(implementation);
         }
     }
 

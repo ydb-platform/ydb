@@ -610,6 +610,36 @@ class ExpiredProposalTest(ReplicationCase):
         self.assertIsNone(a.replica.prepared)
         self.assertEqual(a.state.generation, 1)
 
+    async def test_not_ready_observer_already_committed_before_delivery(self):
+        h = await self.make(2, timings=tiny_timings(heartbeat_interval=60.0, prepare_ttl=0.2))
+        a, b = h.instances
+        clock = mock.Mock(return_value=0.0)
+        send = a._send_commit
+
+        async def delay_commit(peer, proposal_id, snapshot, cause):
+            self.assertEqual(peer, b.index)
+            self.assertEqual(a.state.version, (2, 1))
+            self.assertEqual(b.replica.prepared.proposal_id, proposal_id)
+            clock.return_value = 0.1
+            b.timings.update({"prepare_ttl": 1.5})
+            for node in a.node_faults[:2]:
+                node.down = True
+            a.on_nodes_changed()
+            self.assertFalse(a.ready())
+            # B can reuse its slot, but A has already decided this version.
+            clock.return_value = 0.25
+            other = await b.admin_update([(a.name, DISC), (b.name, PRIMARY)], expected_generation=1)
+            self.assertFalse(other.ok)
+            self.assertIsNone(b.replica.prepared)
+            clock.return_value = 0.35
+            await send(peer, proposal_id, snapshot, cause)
+
+        with mock.patch.object(b.replica, "_clock", clock), mock.patch.object(a, "_send_commit", delay_commit):
+            winner = await a.admin_update([(b.name, DISC)], expected_generation=1)
+        self.assertTrue(winner.ok, winner.error)
+        self.assertEqual(a.state.primary, a.index)
+        self.assertEqual(a.state.to_json(), b.state.to_json())
+
     async def test_timing_change_does_not_shorten_an_existing_vote(self):
         h = await self.make(2, timings=tiny_timings(heartbeat_interval=60.0, prepare_ttl=1.5))
         a, b = h.instances

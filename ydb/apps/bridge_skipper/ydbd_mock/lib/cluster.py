@@ -411,7 +411,10 @@ class PileInstance:
         if self.replica.detached:
             return {"ok": False, "reason": "detached", "generation": generation}
         if require_ready and not self.ready():
-            return {"ok": False, "reason": "not_ready", "generation": generation}
+            # An observer can lose quorum after deciding a proposal but
+            # before delivering it. Report that decision even without a vote.
+            reason = "generation" if self.replica.state.version >= new.version else "not_ready"
+            return {"ok": False, "reason": reason, "generation": generation, "revision": revision}
         ttl = self.timings.prepare_ttl
         ok, reason = self.replica.try_prepare(proposal_id, new, sender, ttl)
         if ok:

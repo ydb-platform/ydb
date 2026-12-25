@@ -839,7 +839,7 @@ public:
     void OnSchemeShardPipeDestroyed(const TActorContext &ctx);
     void OpenTenantSlotBrokerPipe(const TActorContext &ctx);
     void OnTenantSlotBrokerPipeDestroyed(const TActorContext &ctx);
-    void WatchPoolShrink(TTenant::TPtr tenant, TStoragePool::TPtr pool, const TActorContext &ctx);
+    void OnPoolShrinkCommitted(const TTenant::TPtr& tenant, const TStoragePool::TPtr& pool, const TActorContext &ctx);
     void RetryPoolShrinks(const TActorContext &ctx);
     void AllocateTenantPools(TTenant::TPtr tenant, const TActorContext &ctx);
     void DeleteTenantPools(TTenant::TPtr tenant, const TActorContext &ctx);
@@ -997,6 +997,7 @@ public:
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvTenantSlotBroker::TEvSlotStats::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvTenantSlotBroker::TEvTenantState::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvHive::TEvShrinkStoragePoolReply::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvHive::TEvShrinkStoragePoolDone::TPtr &ev, const TActorContext &ctx);
 
     STFUNC(StateWork)
@@ -1027,6 +1028,7 @@ public:
             HFuncTraced(TEvTabletPipe::TEvClientDestroyed, Handle);
             HFuncTraced(TEvTenantSlotBroker::TEvSlotStats, Handle);
             HFuncTraced(TEvTenantSlotBroker::TEvTenantState, Handle);
+            HFuncTraced(TEvHive::TEvShrinkStoragePoolReply, Handle);
             HFuncTraced(TEvHive::TEvShrinkStoragePoolDone, Handle);
             HFuncTraced(TEvPrivate::TEvGroupsDecommitted, Handle);
 
@@ -1073,7 +1075,25 @@ private:
     TDomainsInfo::TDomain::TPtr Domain;
     TActorId TenantSlotBrokerPipe;
     TActorId ShrinkHivePipe;
-    THashMap<TStoragePool::TPtr, TTenant::TPtr> PoolsWaitingForShrinkDone;
+    struct TPendingPoolShrink {
+        enum class EPhase {
+            WaitingForReply,
+            Committing,
+            WaitingForDone,
+        };
+
+        TTenant::TPtr Tenant;
+        TStoragePool::TPtr Pool;
+        TActorId Pipe;
+        ui64 Cookie = 0;
+        EPhase Phase = EPhase::WaitingForReply;
+    };
+
+    void SendPoolShrink(TPendingPoolShrink& shrink, const TActorContext &ctx);
+    bool ForgetPoolShrink(const TStoragePool::TPtr& pool);
+
+    ui64 NextShrinkCookie = 0;
+    THashMap<TString, TPendingPoolShrink> PendingPoolShrinks;
     THashMap<TString, TTenant::TPtr> Tenants;
     THashMap<TDomainId, TString> TenantIdToName;
     THashMap<TString, TRemovedTenant> RemovedTenants;

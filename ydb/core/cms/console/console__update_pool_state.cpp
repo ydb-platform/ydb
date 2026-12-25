@@ -85,8 +85,8 @@ public:
             Pool->AllocatedNumGroups = AllocatedNumGroups;
             Tenant->SubdomainVersion = SubdomainVersion;
 
-            if (State == TStoragePool::SHRINKING && !Tenant->IsRemoving() && !Pool->GroupsToDecommit) {
-                Self->WatchPoolShrink(Tenant, Pool, ctx);
+            if (State == TStoragePool::SHRINKING) {
+                Self->OnPoolShrinkCommitted(Tenant, Pool, ctx);
             }
 
             if (Tenant->State == TTenant::CREATING_POOLS && !Tenant->HasPoolsToCreate())

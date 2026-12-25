@@ -33,15 +33,17 @@ The client sends an HTTP/2 PING frame and waits for an acknowledgment. The peer 
 
 The Go SDK enables keepalive by default. After 10 seconds without receiving data on the connection, gRPC sends a PING. If it receives nothing from the server for another 10 seconds, gRPC closes the connection.
 
-{% cut "Why a Go SDK callback may process the same rows more than once after a connection failure" %}
+Suppose the network stops delivering packets just after the Go SDK receives the first batch of query results.
 
-Suppose you set a one-minute query deadline and stream the results of `s.Query` inside the `db.Query().Do` callback. The network stops delivering packets just after the client receives the first batch of results. Reading the next batch may fail with an `Unavailable` error about 20 seconds later. If the connection fails with only 5 seconds left before the query deadline, the client may stop waiting before gRPC sends the PING. To apply the deadline when reading results, pass the same `ctx` with the deadline to `s.Query`, `NextResultSet`, and `NextRow`.
+| Time left before the deadline | PING interval | PING timeout | What happens first |
+|---|---|---|---|
+| 5 s | 10 s | 10 s | The deadline expires after 5 s |
+| 60 s | 10 s | 10 s | Keepalive detects the failure after about 20 s |
+| 60 s | 60 s | 10 s | The deadline expires after 60 s |
 
-With `query.WithIdempotent()`, the SDK may retry the operation if the callback returns `Unavailable`. On each retry, the SDK runs the entire callback again. This means you may process the same rows more than once. If the retry succeeds, `Do` returns `nil`.
+To apply the deadline when reading results, pass the same `ctx` with the deadline to `s.Query`, `NextResultSet`, and `NextRow`.
 
-If you collect rows in a list, create a new list for each attempt. If you send them to an external system, make the writes idempotent.
-
-{% endcut %}
+If keepalive detects the failure before the deadline, reading the next batch may fail with `Unavailable`. On retry, the `db.Query().Do` callback may [process the same rows more than once](../recipes/ydb-sdk/retry.md#go-streaming-retries).
 
 Shorter intervals generate more traffic. If the PING timeout is too short, a temporary network delay can cause gRPC to close a healthy connection.
 
@@ -71,7 +73,7 @@ ydb.With(config.WithGrpcOptions(grpc.WithKeepaliveParams(keepalive.ClientParamet
 
 With `PermitWithoutStream: false`, gRPC sends keepalive PINGs only during active calls. An open `AttachSession` stream for a pooled session counts as an active call even between SQL queries.
 
-If a call remains active and the network stops delivering packets, gRPC detects the failure about 70 seconds after the client last received data. If the client received the last data on the connection during a query with a one-minute deadline, the deadline expires first. After an idle period, keepalive may detect the failure first.
+If a call remains active and the network stops delivering packets, gRPC detects the failure about 70 seconds after the client last received data. If the connection was idle before the query started, keepalive may detect the failure before the one-minute deadline expires.
 
 {% endcut %}
 

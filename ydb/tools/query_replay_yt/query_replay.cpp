@@ -20,7 +20,7 @@ void TQueryReplayConfig::ParseConfig(int argc, const char** argv) {
     opts.AddLongOption("core-table-path", "Core table path").StoreResult(&CoreTablePath);
     opts.AddLongOption("threads", "Number of ActorSystem threads").StoreResult(&ActorSystemThreadsCount);
     opts.AddLongOption("udf-file", "UDFS to load").AppendTo(&UdfFiles);
-    opts.AddLongOption("query", "Single query to replay").StoreResult(&QueryFile);
+    opts.AddLongOption("query", "Single binary protobuf or legacy JSON replay file").StoreResult(&QueryFile);
     opts.AddLongOption("log-level", "Yql log level").StoreResult(&YqlLogLevel);
     opts.AddLongOption("antlr4-parser-ambiguity-error", "Check queries ambiguity").NoArgument().SetFlag(&Antlr4ParserIsAmbiguityError);
 

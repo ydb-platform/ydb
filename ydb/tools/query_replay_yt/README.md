@@ -1,0 +1,17 @@
+# Query replay log
+
+`query_replay_yt --query FILE` reads one binary protobuf capture or one legacy JSON object. The filename extension does not matter. The tool writes a binary `<query_id>-repro.pb` on compilation errors and plan mismatches. Pass that file back to `--query` to reproduce the result.
+
+## Transport
+
+KQP passes one serialized [TQueryReplay](../../core/protos/kqp_replay.proto) to each `IQueryReplayBackend::Collect` call. Preserve record boundaries and bytes, including NULs and newlines. In YT, store each payload unchanged in a `String` column named `replay_message`. Deploy the reader and binary-safe ingestion before switching the producer. The backend that uploads production logs is external to this repository.
+
+The mapper checks each row independently. An absent or null `replay_message` selects the original flattened columns. Existing JSON files and tables need no conversion. The old format uses C-escaped SQL and may store parameter types, GUC settings and metadata as JSON strings. The reader also accepts inline objects and arrays. It supports both base64-encoded metadata protobufs (encoding 1, the default) and readable metadata (encoding 2).
+
+The failure table keeps its existing columns and size limits. Use source captures or repro files for replay. Failure rows can contain truncated text. Malformed or unsupported messages produce `qr_internal_error` in YT and a nonzero exit code in local mode.
+
+## Versioning
+
+Version 1 was JSON. Version 2 stores raw SQL, parameter types and table metadata directly in protobuf. The query plan and PostgreSQL settings retain their existing serialized representations. The separate JSON returned by full query diagnostics is unchanged.
+
+Keep field 1 (`FormatVersion`) and all existing wire tags stable. Add optional fields with compatible defaults for additive changes. Reserve deleted field numbers. For an incompatible change, assign a new version, retain the old decoding path in [DecodeMessage](format/replay.cpp), and convert old records to the current in-memory representation before compiling. Test both versions before changing the producer. Unknown versions fail explicitly.

@@ -3,6 +3,7 @@
 #include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
+#include <ydb/core/protos/kqp_replay.pb.h>
 
 #include <ydb/library/aclib/aclib.h>
 
@@ -11,15 +12,6 @@
 namespace NKikimr::NKqp {
 
 namespace {
-
-bool ReplayLogContainsSubstring(const TVector<TString>& collected, const TString& substring) {
-    for (const auto& message : collected) {
-        if (message.Contains(substring)) {
-            return true;
-        }
-    }
-    return false;
-}
 
 void CompileQuery(TTestActorRuntime& runtime, const TString& sql) {
     const ui32 nodeIdx = 0;
@@ -142,15 +134,23 @@ Y_UNIT_TEST_SUITE(KqpReplayLog) {
                 NYdb::TParamsBuilder().AddParam("$value").Utf8(secretValue).Build().Build());
         }
 
-        UNIT_ASSERT_C(
-            ReplayLogContainsSubstring(*collected, createTableQuery),
-            "Expected replay log message for scheme query: " + createTableQuery);
-        UNIT_ASSERT_C(
-            ReplayLogContainsSubstring(*collected, selectQuery),
-            "Expected replay log message for data query: " + selectQuery);
-        UNIT_ASSERT_C(
-            !ReplayLogContainsSubstring(*collected, secretValue),
-            "Sensitive queries must not be written to replay log");
+        bool sawCreate = false;
+        bool sawSelect = false;
+        for (const auto& message : *collected) {
+            NKikimrKqp::TQueryReplay replay;
+            UNIT_ASSERT(replay.ParseFromString(message));
+            UNIT_ASSERT(replay.GetFormatVersion() == NKikimrKqp::TQueryReplay::V2);
+            UNIT_ASSERT(!message.Contains(secretValue));
+            UNIT_ASSERT(!replay.GetQueryText().Contains("SECRET"));
+            sawCreate |= replay.GetQueryText().Contains(createTableQuery);
+            if (replay.GetQueryText().Contains(selectQuery)) {
+                sawSelect = true;
+                UNIT_ASSERT(replay.TableMetadataSize() > 0);
+                UNIT_ASSERT(replay.HasQueryPlan());
+            }
+        }
+        UNIT_ASSERT(sawCreate);
+        UNIT_ASSERT(sawSelect);
     }
 }
 

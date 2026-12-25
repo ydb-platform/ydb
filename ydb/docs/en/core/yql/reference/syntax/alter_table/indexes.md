@@ -243,7 +243,7 @@ ALTER TABLE `/Root/Table` ALTER INDEX idx_ngram SET (
 
 `REBUILD INDEX` builds a replacement for an existing [vector index](../../../../dev/vector-indexes.md) from the table data and atomically replaces the old index under the same name. Use it to recalculate clusters after the data distribution changes or to change clustering parameters.
 
-Vector index rebuilds support `vector_kmeans_tree` indexes, including filtered and covering indexes. The index must already exist and be in the `Ready` state, which means its previous build has completed. You can check that the index exists and verify its type with [scheme describe](../../../../reference/ydb-cli/commands/scheme-describe.md).
+The operation supports only `vector_kmeans_tree` indexes, including filtered and covering indexes. The index must already exist and be in the `Ready` state, which means its previous build has completed. You can check that the index exists and verify its type with [scheme describe](../../../../reference/ydb-cli/commands/scheme-describe.md).
 
 To rebuild an index with its current settings:
 
@@ -283,22 +283,6 @@ Replacing the index can invalidate cached query plans. A query using the index m
 The replacement is built from a snapshot and inherits the [consistency limitation of vector index builds](../../../../dev/vector-indexes.md#build-consistency). Concurrent table updates may not be reflected in the rebuilt index. If full consistency is required, [pause application writes and wait for the rebuild to succeed](../../../../dev/vector-indexes.md#rebuild). This temporary limitation is planned to be removed in a future {{ ydb-short-name }} release.
 
 {% endnote %}
-
-## Rebuilding a GLOBAL SYNC index {#rebuild-global-sync-index}
-
-`REBUILD INDEX` rebuilds an existing `GLOBAL SYNC` index from table data using the index's current definition. The existing index must be in the `Ready` state. It remains available for reads and receives table updates until {{ ydb-short-name }} atomically replaces it under the same name.
-
-```yql
-ALTER TABLE `my_table` REBUILD INDEX `my_sync_index`;
-```
-
-### Upgrade and rollback {#rebuild-global-sync-rollout}
-
-The [feature flag](../../../../reference/configuration/feature_flags.md#configuration) `enable_rebuild_global_sync_indexes` defaults to `false`. It controls whether the cluster accepts new `GLOBAL SYNC` rebuilds. An admitted rebuild can finish after the flag is disabled, including after a restart.
-
-1. Keep the flag set to `false` throughout the [rolling upgrade](../../../../devops/deployment-options/manual/update-executable.md#upgrade-order). Upgrade every node that can host a SchemeShard or DataShard tablet to a version that supports `GLOBAL SYNC` rebuild publication. Older DataShard binaries can apply the index path remap while leaving the replacement index in the `WriteOnly` state.
-2. Wait for any S3 and filesystem exports with index data that started before the cluster supported export schema snapshots to finish. Set the flag to `true` after the upgrade and these exports are complete.
-3. Before rolling back to a version without this support, set the flag to `false` in the cluster configuration and its overrides, and verify that the effective configuration disables it across the cluster. Keep the upgraded binaries running until every admitted `GLOBAL SYNC` rebuild reaches a terminal state. Use [`operation list buildindex`](../../../../reference/ydb-cli/operation-list.md) in each database and check all pages. The list includes other index builds. If you cannot identify the rebuilds by operation ID, wait until every listed operation has `ready: true`. Keep the flag disabled throughout the rollback.
 
 ## Deleting an index {#drop-index}
 

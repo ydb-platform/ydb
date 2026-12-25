@@ -15,9 +15,12 @@ jobs:
       matrix:
         include:
           - build_preset: relwithdebinfo
+            runs_on_label: build-preset-relwithdebinfo
           - build_preset: release-asan
+            # Pin to static-relwithdebinfo-large-disk-keep-d-1 (regular asan VMs fill disk).
+            runs_on_label: build-preset-release-asan-large-disk-keep
     name: Build and test ${{ matrix.build_preset }}
-    runs-on: [self-hosted, auto-provisioned, "${{ format('build-preset-{0}', matrix.build_preset) }}"]
+    runs-on: [self-hosted, auto-provisioned, "${{ matrix.runs_on_label }}"]
 
     steps:
       - name: Checkout

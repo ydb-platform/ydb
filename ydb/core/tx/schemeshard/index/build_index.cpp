@@ -617,6 +617,8 @@ void TSchemeShard::Resume(const TDeque<TIndexBuildId>& indexIds, const TActorCon
 }
 
 void TSchemeShard::SetupRouting(const TDeque<TIndexBuildId>& indexIds, const TActorContext &) {
+    using EState = TIndexBuildInfo::EState;
+
     for (const auto& id : indexIds) {
         const auto* buildInfoPtr = IndexBuilds.FindPtr(id);
         if (!buildInfoPtr) {
@@ -636,7 +638,11 @@ void TSchemeShard::SetupRouting(const TDeque<TIndexBuildId>& indexIds, const TAc
         handle(buildInfo.CreateBuildSequenceTxId);
         handle(buildInfo.AlterMainTableTxId);
         handle(buildInfo.InitiateTxId);
-        handle(buildInfo.ApplyTxId);
+        // Older global sync rebuilds can retain an apply transaction id after unlocking starts.
+        if (!buildInfo.IsGlobalSyncRebuild() || buildInfo.State == EState::Applying ||
+            buildInfo.State == EState::Cancellation_Applying || buildInfo.State == EState::Rejection_Applying) {
+            handle(buildInfo.ApplyTxId);
+        }
         handle(buildInfo.UnlockTxId);
         handle(buildInfo.DropColumnsTxId);
     }

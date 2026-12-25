@@ -4148,6 +4148,10 @@ public:
                     if (WaitForHnswBuilds(buildInfo, txc, ctx)) {
                         break;
                     }
+                    if (buildInfo.IsGlobalSyncRebuild()) {
+                        NIceDb::TNiceDb db(txc.DB);
+                        ResetApplyTx(Self, db, buildInfo);
+                    }
                     ChangeState(BuildId, TIndexBuildInfo::EState::Unlocking);
                 }
                 Progress(BuildId);
@@ -4196,6 +4200,10 @@ public:
             } else if (!buildInfo.ApplyTxDone) {
                 Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.ApplyTxId)));
             } else {
+                if (buildInfo.IsGlobalSyncRebuild()) {
+                    NIceDb::TNiceDb db(txc.DB);
+                    ResetApplyTx(Self, db, buildInfo);
+                }
                 ChangeState(BuildId, TIndexBuildInfo::EState::Cancellation_Unlocking);
                 Progress(BuildId);
             }
@@ -4245,6 +4253,10 @@ public:
             } else if (!buildInfo.ApplyTxDone) {
                 Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.ApplyTxId)));
             } else {
+                if (buildInfo.IsGlobalSyncRebuild()) {
+                    NIceDb::TNiceDb db(txc.DB);
+                    ResetApplyTx(Self, db, buildInfo);
+                }
                 ChangeState(BuildId, TIndexBuildInfo::EState::Rejection_Unlocking);
                 Progress(BuildId);
             }
@@ -5561,24 +5573,17 @@ public:
             Y_ENSURE(txId == buildInfo.ApplyTxId);
 
             if (shouldRetry()) {
-                buildInfo.ApplyTxId = InvalidTxId;
-                buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
-                buildInfo.ApplyTxDone = false;
-                Self->PersistBuildIndexApplyTx(db, buildInfo);
+                ResetApplyTx(Self, db, buildInfo);
+            } else if (!buildInfo.IsBuildColumns() && !buildInfo.RebuildIndexName.empty() &&
+                       record.GetStatus() != NKikimrScheme::StatusAccepted) {
+                ResetApplyTx(Self, db, buildInfo);
+                ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_Applying);
             } else {
                 buildInfo.ApplyTxStatus = record.GetStatus();
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
-                if (buildInfo.IsBuildColumns()) {
-                    ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_DroppingColumns);
-                } else if (!buildInfo.RebuildIndexName.empty() && record.GetStatus() != NKikimrScheme::StatusAccepted) {
-                    buildInfo.ApplyTxId = {};
-                    buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
-                    buildInfo.ApplyTxDone = false;
-                    Self->PersistBuildIndexApplyTx(db, buildInfo);
-                    ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_Applying);
-                } else {
-                    ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_Unlocking);
-                }
+                ifErrorMoveTo(buildInfo.IsBuildColumns()
+                    ? TIndexBuildInfo::EState::Rejection_DroppingColumns
+                    : TIndexBuildInfo::EState::Rejection_Unlocking);
             }
             break;
         }

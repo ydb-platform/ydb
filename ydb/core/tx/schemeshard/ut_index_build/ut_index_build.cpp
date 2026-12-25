@@ -1438,6 +1438,35 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         cleanup.Stop().Unblock();
     }
 
+    void ReplayIndexBuildApplyTxReplies(TTestBasicRuntime& runtime, const TActorId& schemeShardActor,
+        ui64 buildId, TTxId applyTxId, NKikimrScheme::EStatus status)
+    {
+        auto* result = new TEvSchemeShard::TEvModifySchemeTransactionResult(
+            status, ui64(applyTxId), TTestTxConfig::SchemeShard);
+        runtime.Send(new IEventHandle(schemeShardActor, schemeShardActor, result, 0, buildId));
+        runtime.Send(schemeShardActor, schemeShardActor, new TEvSchemeShard::TEvNotifyTxCompletionResult(ui64(applyTxId)));
+    }
+
+    auto BlockIndexBuildUnlock(TTestBasicRuntime& runtime, ui64 buildId) {
+        return TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction>(runtime, [buildId](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return ev->Cookie == buildId && record.TransactionSize() == 1 &&
+                record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock;
+        });
+    }
+
+    TTxId UnblockIndexBuildUnlockWithDelayedApplyTxReplies(TTestBasicRuntime& runtime, const TSchemeShard& ss,
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction>& unlock, ui64 buildId, TTxId applyTxId)
+    {
+        runtime.WaitFor("rebuild unlock", [&] { return !unlock.empty(); });
+        const auto unlockTxId = TTxId(unlock.front()->Get()->Record.GetTxId());
+        UNIT_ASSERT(ss.TxIdToIndexBuilds.contains(unlockTxId));
+        UNIT_ASSERT(!ss.TxIdToIndexBuilds.contains(applyTxId));
+        ReplayIndexBuildApplyTxReplies(runtime, unlock.front()->Sender, buildId, applyTxId, NKikimrScheme::StatusAccepted);
+        unlock.Stop().Unblock();
+        return unlockTxId;
+    }
+
     Y_UNIT_TEST(RebuildGlobalSyncRemovesApplyTxRoute) {
         TSchemeShard* ss = nullptr;
         TTestBasicRuntime runtime;
@@ -1461,6 +1490,7 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
             const auto& record = ev->Get()->Record;
             return ev->Cookie == buildId && record.TransactionSize() == 1 && record.GetTransaction(0).HasMoveIndex();
         });
+        auto unlock = BlockIndexBuildUnlock(runtime, buildId);
 
         StartGlobalSyncRebuild(runtime, buildId);
         runtime.WaitFor("replacement move", [&] { return !move.empty(); });
@@ -1471,12 +1501,137 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         UNIT_ASSERT(ss->TxIdToIndexBuilds.contains(moveTxId));
 
         move.Stop().Unblock();
+        const auto unlockTxId = UnblockIndexBuildUnlockWithDelayedApplyTxReplies(runtime, *ss, unlock, buildId, moveTxId);
         env.TestWaitNotification(runtime, buildId);
         const auto rebuilt = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(rebuilt.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, rebuilt.DebugString());
 
         TestForgetBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT(!ss->TxIdToIndexBuilds.contains(moveTxId));
+        UNIT_ASSERT(!ss->TxIdToIndexBuilds.contains(unlockTxId));
+    }
+
+    Y_UNIT_TEST(RebuildGlobalSyncRemovesRejectedMoveTxRoute) {
+        TSchemeShard* ss = nullptr;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions(), [&ss](const TActorId& tablet, TTabletStorageInfo* info) {
+            ss = new TSchemeShard(tablet, info);
+            return ss;
+        });
+        const auto schemeShard = TTestTxConfig::SchemeShard;
+        ui64 txId = 100;
+        CreateGlobalSyncRebuildTestTable(runtime, env, txId);
+        const auto sourceId = DescribeGlobalSyncImplTable(runtime).GetPathId();
+
+        const auto buildId = ++txId;
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> move(runtime, [buildId](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return ev->Cookie == buildId && record.TransactionSize() == 1 && record.GetTransaction(0).HasMoveIndex();
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drop(runtime, [buildId](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return ev->Cookie == buildId && record.TransactionSize() == 1 && record.GetTransaction(0).HasDropIndex();
+        });
+        auto unlock = BlockIndexBuildUnlock(runtime, buildId);
+
+        StartGlobalSyncRebuild(runtime, buildId);
+        runtime.WaitFor("replacement move", [&] { return !move.empty(); });
+        auto& moveRecord = move.front()->Get()->Record;
+        const auto moveTxId = TTxId(moveRecord.GetTxId());
+        const auto schemeShardActor = move.front()->Sender;
+        const TString replacement = moveRecord.GetTransaction(0).GetMoveIndex().GetSrcPath();
+        UNIT_ASSERT(ss->TxIdToIndexBuilds.contains(moveTxId));
+        moveRecord.MutableTransaction(0)->MutableMoveIndex()->SetAllowOverwrite(false);
+        move.Stop().Unblock();
+
+        runtime.WaitFor("rejected replacement cleanup", [&] { return !drop.empty(); });
+        const auto dropTxId = TTxId(drop.front()->Get()->Record.GetTxId());
+        UNIT_ASSERT_UNEQUAL(moveTxId, dropTxId);
+        UNIT_ASSERT(!ss->TxIdToIndexBuilds.contains(moveTxId));
+        UNIT_ASSERT(ss->TxIdToIndexBuilds.contains(dropTxId));
+        ReplayIndexBuildApplyTxReplies(runtime, schemeShardActor, buildId, moveTxId, NKikimrScheme::StatusSchemeError);
+
+        drop.Stop().Unblock();
+        const auto unlockTxId = UnblockIndexBuildUnlockWithDelayedApplyTxReplies(runtime, *ss, unlock, buildId, dropTxId);
+        env.TestWaitNotification(runtime, buildId);
+        const auto rejected = TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED, rejected.DebugString());
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/" + replacement), {NLs::PathNotExist});
+        UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
+
+        TestForgetBuildIndex(runtime, ++txId, schemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT(!ss->TxIdToIndexBuilds.contains(moveTxId));
+        UNIT_ASSERT(!ss->TxIdToIndexBuilds.contains(dropTxId));
+        UNIT_ASSERT(!ss->TxIdToIndexBuilds.contains(unlockTxId));
+    }
+
+    Y_UNIT_TEST(RebuildGlobalSyncRemovesMoveTxRouteWhileWaitingForCopy) {
+        TSchemeShard* ss = nullptr;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions(), [&ss](const TActorId& tablet, TTabletStorageInfo* info) {
+            ss = new TSchemeShard(tablet, info);
+            return ss;
+        });
+        ui64 txId = 100;
+        CreateGlobalSyncRebuildTestTable(runtime, env, txId);
+        const auto sourceId = DescribeGlobalSyncImplTable(runtime).GetPathId();
+
+        const auto buildId = ++txId;
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> move(runtime, [buildId](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return ev->Cookie == buildId && record.TransactionSize() == 1 && record.GetTransaction(0).HasMoveIndex();
+        });
+        StartGlobalSyncRebuild(runtime, buildId);
+        runtime.WaitFor("first replacement move", [&] { return !move.empty(); });
+        const auto moveTxId = TTxId(move.front()->Get()->Record.GetTxId());
+        const auto schemeShardActor = move.front()->Sender;
+        UNIT_ASSERT(ss->TxIdToIndexBuilds.contains(moveTxId));
+
+        const auto copyTxId = ++txId;
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> copyPlan(runtime, [copyTxId](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransactions()) {
+                if (tx.GetTxId() == copyTxId) {
+                    return true;
+                }
+            }
+            return false;
+        });
+        TestConsistentCopyTables(runtime, copyTxId, "/MyRoot", R"(
+            CopyTableDescriptions {
+                SrcPath: "/MyRoot/Table"
+                DstPath: "/MyRoot/TableBackup"
+                IsBackup: true
+                OmitIndexes: true
+            }
+        )");
+        runtime.WaitFor("table copy ready to plan", [&] { return !copyPlan.empty(); });
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> copyCompletion(runtime, [copyTxId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == copyTxId;
+        });
+        move.Unblock(1);
+        runtime.WaitFor("rebuild waiting for copy completion", [&] { return !copyCompletion.empty(); });
+        UNIT_ASSERT(!ss->TxIdToIndexBuilds.contains(moveTxId));
+        UNIT_ASSERT(move.empty());
+
+        copyCompletion.Stop().Unblock();
+        copyPlan.Stop().Unblock();
+        env.TestWaitNotification(runtime, copyTxId);
+        runtime.WaitFor("retried replacement move", [&] { return !move.empty(); });
+        const auto retryTxId = TTxId(move.front()->Get()->Record.GetTxId());
+        UNIT_ASSERT_UNEQUAL(moveTxId, retryTxId);
+        UNIT_ASSERT(ss->TxIdToIndexBuilds.contains(retryTxId));
+        ReplayIndexBuildApplyTxReplies(runtime, schemeShardActor, buildId, moveTxId, NKikimrScheme::StatusMultipleModifications);
+
+        move.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        const auto schemeShard = TTestTxConfig::SchemeShard;
+        const auto rebuilt = TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL_C(rebuilt.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, rebuilt.DebugString());
+        UNIT_ASSERT_UNEQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
+
+        TestForgetBuildIndex(runtime, ++txId, schemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT(!ss->TxIdToIndexBuilds.contains(moveTxId));
+        UNIT_ASSERT(!ss->TxIdToIndexBuilds.contains(retryTxId));
     }
 
     Y_UNIT_TEST(RebuildGlobalSyncPromotesReplacementOnMove) {

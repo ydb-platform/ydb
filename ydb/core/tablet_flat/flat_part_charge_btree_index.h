@@ -75,6 +75,7 @@ public:
             const TKeyCellDefaults &keyDefaults, ui64 itemsLimit, ui64 bytesLimit) const override {
         endRowId++; // current interface accepts inclusive row2 bound
 
+        bytesLimit = GroupBytesLimit(bytesLimit);
         bool ready = true, overshot = true, hasValidRowsRange = Groups || IncludeHistory;
         const TRowId sliceBeginRowId = beginRowId, sliceEndRowId = endRowId;
         const TGroupId groupId{};
@@ -133,6 +134,9 @@ public:
             }
             if (child.Ref == key1Ref) {
                 beginRowId = Max(beginRowId, child.EndRowId);
+                if (FirstSliceOnly) {
+                    hasValidRowsRange = false; // Wait for the seek page before charging other groups.
+                }
             }
             if (child.Ref == key2Ref) {
                 endRowId = Min(endRowId, child.BeginRowId);
@@ -251,6 +255,7 @@ public:
             const TKeyCellDefaults &keyDefaults, ui64 itemsLimit, ui64 bytesLimit) const override {
         endRowId++; // current interface accepts inclusive row1 bound
 
+        bytesLimit = GroupBytesLimit(bytesLimit);
         bool ready = true, overshot = true, hasValidRowsRange = Groups || IncludeHistory;
         const TRowId sliceBeginRowId = beginRowId, sliceEndRowId = endRowId;
         const TGroupId groupId{};
@@ -308,6 +313,9 @@ public:
             }
             if (child.Ref == key1Ref) {
                 endRowId = Min(endRowId, child.BeginRowId);
+                if (FirstSliceOnly) {
+                    hasValidRowsRange = false; // Wait for the seek page before charging other groups.
+                }
             }
             if (child.Ref == key2Ref) {
                 beginRowId = Max(beginRowId, child.EndRowId);
@@ -444,10 +452,10 @@ private:
         }
 
         bool firstChildLoaded = firstChild.IsValid();
+        const TRowId limitFromRowId = !firstChildLoaded ? firstChild.BeginRowId : beginRowId;
 
         if (itemsLimit) {
             // TODO: items limit should be applied on items not rows, but it requires iteration via first and last data pages
-            TRowId limitFromRowId = !firstChildLoaded ? firstChild.BeginRowId : beginRowId;
             if (endRowId - limitFromRowId - 1 > itemsLimit) {
                 endRowId = limitFromRowId + itemsLimit + 1;
             }
@@ -461,7 +469,7 @@ private:
         }
 
         for (auto groupIndex : Groups) {
-            ready &= DoGroup(TGroupId(groupIndex), beginRowId, endRowId, firstChild.BeginRowId, bytesLimit);
+            ready &= DoGroup(TGroupId(groupIndex), beginRowId, endRowId, FirstSliceOnly ? limitFromRowId : firstChild.BeginRowId, bytesLimit);
         }
 
         return ready;
@@ -478,10 +486,10 @@ private:
         }
 
         bool lastChildLoaded = lastChild.IsValid();
+        const TRowId limitToRowId = !lastChildLoaded ? lastChild.EndRowId : endRowId;
 
         if (itemsLimit) {
             // TODO: items limit should be applied on items not rows, but it requires iteration via first and last data pages
-            TRowId limitToRowId = !lastChildLoaded ? lastChild.EndRowId : endRowId;
             if (limitToRowId - beginRowId - 1 >= itemsLimit) {
                 beginRowId = limitToRowId - itemsLimit - 1;
             }
@@ -495,7 +503,7 @@ private:
         }
 
         for (auto groupIndex : Groups) {
-            ready &= DoGroupReverse(TGroupId(groupIndex), beginRowId, endRowId, lastChild.EndRowId, bytesLimit);
+            ready &= DoGroupReverse(TGroupId(groupIndex), beginRowId, endRowId, FirstSliceOnly ? limitToRowId : lastChild.EndRowId, bytesLimit);
         }
 
         return ready;
@@ -534,6 +542,9 @@ private:
         };
 
         const auto tryHandleDataPage = [&](const TChildState& child, bool /*isDataBelow*/ = false) -> bool {
+            if (FirstSliceOnly && LimitExceeded(firstChildPrevBytes, child.Bytes, bytesLimit)) {
+                return true; // Leave oversized secondary pages to the iterator.
+            }
             auto location = NTable::ResolvePageLocation(Part, child.Ref, groupId);
             return HasDataPage(location, groupId);
         };
@@ -590,6 +601,9 @@ private:
         };
 
         const auto tryHandleDataPage = [&](const TChildState& child, bool /*isDataBelow*/ = false) -> bool {
+            if (FirstSliceOnly && LimitExceeded(child.PrevBytes, lastChildBytes, bytesLimit)) {
+                return true; // Leave oversized secondary pages to the iterator.
+            }
             auto location = NTable::ResolvePageLocation(Part, child.Ref, groupId);
             return HasDataPage(location, groupId);
         };
@@ -864,6 +878,11 @@ private:
         ui64 prevBytes = hasPrev ? parent.GetChildDataSize(prevPos) : parent.PrevBytes;
         ui64 bytes = parent.GetChildDataSize(curPos);
         return TChildState(parent.GetChild(curPos, isDataPage), beginRowId, endRowId, prevItems, items, prevBytes, bytes);
+    }
+
+    ui64 GroupBytesLimit(ui64 bytes) const {
+        // The stored groups may differ from the current table layout. Zero means unlimited.
+        return FirstSliceOnly && bytes ? Max<ui64>(1, bytes / (1 + Groups.size())) : bytes;
     }
 
     bool LimitExceeded(ui64 prev, ui64 current, ui64 limit) const {

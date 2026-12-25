@@ -968,7 +968,7 @@ private:
                             output.OutputListItems[i] = rightRowItems;
                         }
                     }
-                    break;
+                    continue; // Size accounted separetaly (header size is always added, boxed/string accounted in FillOutputRow)
                 case EOutputRowItemSource::None:
                     Y_ABORT();
                     break;
@@ -995,6 +995,7 @@ private:
                     continue;
                 case EOutputRowItemSource::LookupKey:
                     outputListItems[i][subRowIdx] = lookupSubKey.GetElement(index);
+                    // (Complex|String) right-side keys share space with left-side keys
                     break;
                 case EOutputRowItemSource::LookupOther: {
                     auto& item = outputListItems[i][subRowIdx] = lookupPayload.GetElement(index);

@@ -1,5 +1,6 @@
 #pragma once
 // unique tag to fix pragma once gcc glueing: ./ydb/core/base/defs.h
+// TEMP: PR-check fanout probe, do not merge.
 #include <ydb/library/actors/core/defs.h>
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/event.h>

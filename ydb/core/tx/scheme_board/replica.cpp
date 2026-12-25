@@ -906,11 +906,19 @@ private:
                 return;
             }
 
-            if (populatorIt->second.AwaitingUpdateReplay) {
-                return;
-            }
             const bool hasDelta = record.HasPathDescriptionDelta();
             if (hasDelta && ev->Sender != populatorIt->second.PopulatorActor) {
+                // A delayed handshake can replace the live sender within the
+                // same generation. Ask it to renegotiate without blocking the
+                // sender currently registered on the replica.
+                auto rejected = MakeHolder<NSchemeshardEvents::TEvUpdateAck>();
+                rejected->Record.SetOwner(owner);
+                rejected->Record.SetGeneration(generation);
+                rejected->Record.SetRejectedPathDescriptionDelta(true);
+                Send(ev->Sender, std::move(rejected), 0, ev->Cookie);
+                return;
+            }
+            if (populatorIt->second.AwaitingUpdateReplay) {
                 return;
             }
             bool decoded = false;

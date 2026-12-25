@@ -92,7 +92,14 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
         UNIT_ASSERT_VALUES_EQUAL(output, "unchanged");
     }
 
-    void CheckRemoteReplicaDelta(bool rejectDelta) {
+    enum class EReplicaDeltaScenario {
+        Reconnect,
+        WrongBase,
+        LateHandshake,
+    };
+
+    void CheckRemoteReplicaDelta(EReplicaDeltaScenario scenario) {
+        const bool rejectDelta = scenario != EReplicaDeltaScenario::Reconnect;
         TTestBasicRuntime runtime(2);
         const THashMap<ui32, TVector<ui32>> replicaNodes{{0, {1}}};
         SetupMinimalRuntime(runtime, CreateCustomStateStorageSetupper({{}}, replicaNodes));
@@ -105,10 +112,11 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
         const auto replica = runtime.GetLocalServiceId(replicaService, 1);
         UNIT_ASSERT(replica);
 
+        const auto previousSender = runtime.AllocateEdgeActor();
         TActorId child;
         size_t handshakes = 0;
         auto handshakeObserver = runtime.AddObserver<NInternalEvents::TEvHandshakeResponse>([&](auto& ev) {
-            if (ev->Sender == replica) {
+            if (ev->Sender == replica && ev->Recipient != previousSender) {
                 child = ev->Recipient;
                 if (++handshakes > 1 && !rejectDelta) {
                     // A replica with LZ4 support but no delta support.
@@ -144,7 +152,7 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
                 auto& delta = *record.MutablePathDescriptionDelta();
                 UNIT_ASSERT_VALUES_EQUAL(delta.GetBaseVersion(), 1);
                 ++deltas;
-                if (rejectDelta) {
+                if (scenario == EReplicaDeltaScenario::WrongBase) {
                     delta.SetBaseVersion(0);
                 }
             } else {
@@ -184,6 +192,14 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
             UNIT_ASSERT_VALUES_EQUAL(record.GetDescribeSchemeResultSerialized(), serialized);
         };
 
+        if (scenario == EReplicaDeltaScenario::LateHandshake) {
+            // The previous actor's handshake arrives after its replacement's.
+            runtime.Send(new IEventHandle(replica, previousSender,
+                new NInternalEvents::TEvHandshakeRequest(owner, 1)), 0, true);
+            const auto response = runtime.GrabEdgeEvent<NInternalEvents::TEvHandshakeResponse>(
+                previousSender, TDuration::Seconds(10));
+            UNIT_ASSERT(response);
+        }
         publishAndRead(1, false);
         publishAndRead(2, true);
         UNIT_ASSERT_VALUES_EQUAL(deltas, 1);
@@ -200,11 +216,15 @@ Y_UNIT_TEST_SUITE(TSchemeBoardPartitionDeltaTest) {
     }
 
     Y_UNIT_TEST(RemoteReplicaAppliesDeltaAndRenegotiatesOnReconnect) {
-        CheckRemoteReplicaDelta(false);
+        CheckRemoteReplicaDelta(EReplicaDeltaScenario::Reconnect);
     }
 
     Y_UNIT_TEST(RemoteReplicaRequestsFullReplayForWrongDeltaBase) {
-        CheckRemoteReplicaDelta(true);
+        CheckRemoteReplicaDelta(EReplicaDeltaScenario::WrongBase);
+    }
+
+    Y_UNIT_TEST(RemoteReplicaRequestsFullReplayAfterLateHandshake) {
+        CheckRemoteReplicaDelta(EReplicaDeltaScenario::LateHandshake);
     }
 
     void CheckRemoteSubscriberDelta(bool rejectDelta) {

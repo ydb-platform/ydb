@@ -7,7 +7,6 @@
 #include <ydb/library/security/util.h>
 
 #include <atomic>
-#include <map>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
@@ -19,22 +18,17 @@
 
 namespace NKikimr::NKqp {
 
+TQueryParameterSignature::TQueryParameterSignature(const TKqpCompileResult& result) {
+    // Parameter order is immaterial. Compare the serialized MiniKQL types by name.
+    for (const auto& param : result.PreparedQuery->GetParameters()) {
+        Parameters.emplace(param.GetName(), param.GetType().SerializeAsString());
+    }
+}
+
 namespace {
 
 // TODO(anely-d): make the per-node graph budget configurable.
 constexpr ui64 PreCboGraphBudget = 64_MB;
-
-// A UID keeps the signature of its first publication, including while it stores only text.
-// Parameter order is immaterial. Compare serialized MiniKQL types without retaining the plan.
-using TParameterSignature = std::map<TString, TString>;
-
-TParameterSignature GetSignature(const TKqpCompileResult& result) {
-    TParameterSignature signature;
-    for (const auto& param : result.PreparedQuery->GetParameters()) {
-        signature.emplace(param.GetName(), param.GetType().SerializeAsString());
-    }
-    return signature;
-}
 
 // Mutable only under the cache lock.
 struct TQueryCacheEntryV2 {
@@ -46,7 +40,6 @@ struct TQueryCacheEntryV2 {
     ui64 BodyBytes = 0;
     // The index borrows this UID. Its storage survives moves and in-place Record replacement.
     TBlob Uid = {};
-    TParameterSignature Signature = {};
 
     ui64 Size() const { return BodyBytes + ReplayMessage.size(); }
     ui64 PreCboGraphBytes() const { return Record.GetSource() && Record.GetSource()->PreCboGraph ? BodyBytes : 0; }
@@ -94,7 +87,7 @@ public:
     TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) override {
         Y_ENSURE(result->Query);
         YQL_ENSURE(result->PreparedQuery);
-        auto signature = GetSignature(*result);
+        TQueryParameterSignature signature(*result);
         if (const auto* keep = std::get_if<TCacheKeep>(&write)) {
             return CountDeliveries(result->Uid, signature, keep->Deliveries, [&](const TQueryCacheEntryV2& entry) {
                 return entry.Record.Matches(keep->Revision);
@@ -112,7 +105,7 @@ public:
             if (replace) {
                 EraseIfCurrent(result->Uid, replace->Revision);
             }
-            return {};
+            return {.Outcome = ECachePublication::SensitiveText};
         }
         const auto* graph = std::get_if<TCacheGraph>(&content);
         Y_ENSURE(!graph || graph->Graph);
@@ -125,6 +118,8 @@ public:
             });
             if (kept.Outcome == ECachePublication::Kept) {
                 kept.Outcome = ECachePublication::Unchanged;
+            }
+            if (kept.Outcome != ECachePublication::Conflict) {
                 return kept;
             }
         }
@@ -135,7 +130,7 @@ public:
             return {.Outcome = missed};
         }
         auto fresh = MakeEntry(result, content, value.Deliveries.Count);
-        fresh.Signature = std::move(signature);
+        fresh.Record.Signature = std::make_shared<const TQueryParameterSignature>(std::move(signature));
         const TInstant now = Now();
 
         TQueryCacheRecord rejected;
@@ -148,28 +143,9 @@ public:
         if (!entry && !canInsert) {
             return {.Outcome = missed};
         }
-        if (entry && entry->Signature != fresh.Signature) {
-            if (IsQueryWithSensitiveInfo(entry->Record.GetQuery().Text())) {
-                EraseLocked(result->Uid, dropped);
-                return {.Outcome = ECachePublication::Incompatible};
-            }
-            // Discard the incompatible plan, keeping the original UID, query and signature.
-            // A subsequent compilation from text must pass the same check.
-            // The new result may also have different metadata. Keep the original query's metadata.
-            const auto* source = entry->Record.GetSource();
-            auto text = source ? TQueryCacheRecord(TQuerySource{source->Info, nullptr})
-                               : MakeEntry(entry->Record.GetPlan(), TCacheQuery{}, 0).Record;
-            RemoveTypedKeyLocked(*entry, result->Uid);
-            SubtractEntry(*entry);
-            rejected = std::move(entry->Record);
-            entry->Record = std::move(text);
-            entry->Record.Revision = {++LastRevision};
-            entry->BodyBytes = 0;
-            entry->ReplayMessage.clear();
-            entry->LastReplayTime = TInstant::Zero();
-            CacheBytes += entry->Size();
-            UpdateCounters();
-            return {.Record = entry->Record, .Outcome = ECachePublication::Incompatible};
+        if (entry && *entry->Record.Signature != *fresh.Record.Signature) {
+            EraseLocked(result->Uid, dropped);
+            return {.Outcome = ECachePublication::Incompatible};
         }
         const bool inserted = !entry;
         size_t evicted = 0;
@@ -471,6 +447,7 @@ private:
             }
             rejected = std::move(entry.Record);
             entry.Record = result;
+            entry.Record.Signature = std::move(rejected.Signature);
             entry.BodyBytes = result->PreparedQuery->ByteSize();
         }
         // An older prepared UID can still be reached by UID after its text key moved.
@@ -499,13 +476,13 @@ private:
     // Adds the deliveries to the record of the UID if it matches (Kept); a TTL refresh also promotes it.
     // Otherwise reports Missing, or Conflict with the record the UID holds.
     template <typename TMatches>
-    TQueryCachePublication CountDeliveries(const TString& uid, const TParameterSignature& signature,
+    TQueryCachePublication CountDeliveries(const TString& uid, const TQueryParameterSignature& signature,
         TPlanDeliveries deliveries, TMatches matches) {
         const TInstant now = Now();
         TDropped dropped;
         TGuard<TAdaptiveLock> guard(Lock);
         auto* entry = FindQueryLocked(uid, [&](const TQueryCacheEntryV2& entry) {
-            return deliveries.RefreshTtl && matches(entry) && entry.Signature == signature;
+            return deliveries.RefreshTtl && matches(entry) && *entry.Record.Signature == signature;
         }, now, dropped);
         if (!entry) {
             return {};
@@ -513,8 +490,9 @@ private:
         if (!matches(*entry)) {
             return {.Record = entry->Record, .Outcome = ECachePublication::Conflict};
         }
-        if (entry->Signature != signature) {
-            return {.Record = entry->Record, .Outcome = ECachePublication::Incompatible};
+        if (*entry->Record.Signature != signature) {
+            EraseLocked(uid, dropped);
+            return {.Outcome = ECachePublication::Incompatible};
         }
         entry->AccessCount += deliveries.Count;
         return {.Record = entry->Record, .Outcome = ECachePublication::Kept};

@@ -131,6 +131,7 @@ struct TKqpCompileRequest {
         struct TFresh { bool operator==(const TFresh&) const = default; };
         struct TBound {
             TQueryCacheRevision Revision;
+            std::shared_ptr<const TQueryParameterSignature> Signature;
             bool operator==(const TBound&) const = default;
         };
         struct TOrphan { bool operator==(const TOrphan&) const = default; };
@@ -153,6 +154,10 @@ struct TKqpCompileRequest {
             const auto* bound = std::get_if<TBound>(&Binding);
             return bound ? bound->Revision : TQueryCacheRevision{};
         }
+        bool MatchesSignature(const TKqpCompileResult& result) const {
+            const auto* bound = std::get_if<TBound>(&Binding);
+            return !bound || *bound->Signature == TQueryParameterSignature(result);
+        }
     };
     TCompileAttempt Attempt;
     ui64 ConfigGeneration = 0;
@@ -169,7 +174,7 @@ struct TKqpCompileRequest {
             return;
         }
         // A late recompile stays bound to the revision the session actually saw.
-        Attempt.Binding = TCompileAttempt::TBound{observed ? observed : record.Revision};
+        Attempt.Binding = TCompileAttempt::TBound{observed ? observed : record.Revision, record.Signature};
         Attempt.HasInferredKey = bool(record.TypedKey);
         if (const auto* source = record.GetSource()) {
             Attempt.Source = *source;
@@ -546,7 +551,9 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
         TPlanDeliveries deliveries;
         bool explicitPrepare = false;
         bool returnExecutionId = false;
-        bool wantsInsert = false;
+        // A late cacheable plan still helps the next attempt. Only live clients
+        // count as deliveries or need a prepared UID.
+        bool wantsInsert = active.CompileSettings.KeepInCache;
         const auto collect = [&](const TKqpCompileRequest& request) {
             if (!request.IsRecompile && !request.CompileSettings.IsWarmupCompilation) {
                 ++deliveries.Count;
@@ -559,7 +566,6 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
             explicitPrepare |= request.IsClientPrepare();
             wantsInsert |= request.IsClientPrepare() || request.CompileSettings.KeepInCache;
         };
-        // Only requests still waiting for the result decide how its UID is inserted.
         const bool activeWaiting = active.IsIntrestedInResult() && !active.IsPastDeadline(TAppData::TimeProvider->Now());
         if (activeWaiting) {
             collect(active);
@@ -607,11 +613,13 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
             if (attempt.EnablePreCboCache && !attempt.SkipExactCache && output.PreCboGraph) {
                 value.Content = TCacheGraph{output.PreCboGraph};
             }
-            if (explicitPrepare || attempt.HasInferredKey) {
-                value.TypedKey = MakeTypedKey(*rule.Result);
-            }
         } else {
             return rule;
+        }
+        // Keep the inferred key across text-only and graph publications. Only a
+        // physical plan makes it discoverable by a typed text lookup.
+        if (explicitPrepare || attempt.HasInferredKey) {
+            value.TypedKey = MakeTypedKey(*rule.Result);
         }
         if (bound) {
             rule.Write = TCacheReplace{bound, std::move(value)};
@@ -1384,8 +1392,10 @@ private:
                         {"requestGeneration", compileRequest.ConfigGeneration},
                         {"currentGeneration", ConfigGeneration});
                 }
-                if (compileRequest.GenericPlanBuild && ev->Get()->CapturedGenericPlan && rule.Write
-                    && std::holds_alternative<TCacheInsert>(*rule.Write)) {
+                // A text-only insert provides a UID but cannot share a plan, even with in-flight waiters.
+                const auto* insert = rule.Write ? std::get_if<TCacheInsert>(&*rule.Write) : nullptr;
+                if (compileRequest.GenericPlanBuild && ev->Get()->CapturedGenericPlan && insert
+                    && !std::holds_alternative<TCacheQuery>(insert->Value.Content)) {
                     const auto& plan = ev->Get()->CapturedGenericPlan;
                     YQL_ENSURE(plan->Execution.Llvm);
                     if (QueryCache->PublishGenericPlan(plan)) {
@@ -1403,8 +1413,10 @@ private:
                 }
                 const bool stored = Stored(published.Outcome);
                 reuse = PlanReuse(published, compileRequest, ev->Get()->CacheOutput);
-                if (published.Outcome == ECachePublication::Incompatible) {
-                    // A client executing by UID supplied parameters for the original signature.
+                // A successful publication already checked the bound signature. If the
+                // entry disappeared, changed revision or could not be written, check it here.
+                if (published.Outcome == ECachePublication::Incompatible
+                    || (!reuse.Revision && !compileRequest.Attempt.MatchesSignature(*compileResult))) {
                     NYql::TIssue issue(NYql::TPosition(), "Prepared query parameter types have changed");
                     incompatible = TKqpCompileResult::Make(compileResult->Uid, Ydb::StatusIds::NOT_FOUND,
                         {issue}, ETableReadType::Other);
@@ -1419,6 +1431,12 @@ private:
 
                 // On conflict Record belongs to a different compilation.
                 const bool hasPreparedUid = CompileCacheV2 ? bool(reuse.Revision) : bool(published.Record);
+                TStringBuf unsupportedPrepare;
+                if (hasTempTablesNameClashes) {
+                    unsupportedPrepare = "Cannot prepare a query that references a temporary table";
+                } else if (published.Outcome == ECachePublication::SensitiveText) {
+                    unsupportedPrepare = "Cannot prepare a query that requires caching sensitive SQL text";
+                }
                 if (!hasPreparedUid && !CompileCacheV2) {
                     // V1 leaves PREPARE waiters queued for their own compilation.
                     EraseIf(waiting, [&](auto it) { return rule.NeedsPublishedUid(*it); });
@@ -1430,7 +1448,7 @@ private:
                 for (auto& request : requests) {
                     if (!hasPreparedUid && rule.NeedsPublishedUid(request)) {
                         request.WaitSpan.EndOk();
-                        RetryPrepareFromText(std::move(request), compileStats, ctx);
+                        HandleUnpublishedPrepare(std::move(request), compileStats, unsupportedPrepare, ctx);
                         continue;
                     }
                     LWTRACK(KqpCompileServiceGetCompilation, request.Orbit, TString(request.Query.UserSid()), compileActorId.ToString());
@@ -1441,7 +1459,7 @@ private:
                         compileStats, joined, ctx, graphStatus);
                 }
                 if (!hasPreparedUid && rule.RetryUnpublishedPrepare) {
-                    RetryPrepareFromText(std::move(compileRequest), compileStats, ctx);
+                    HandleUnpublishedPrepare(std::move(compileRequest), compileStats, unsupportedPrepare, ctx);
                     return;
                 }
             } else if (compileRequest.Attempt.Source) {
@@ -1612,17 +1630,24 @@ private:
         };
     }
 
-    void RetryPrepareFromText(TKqpCompileRequest&& request, const TKqpStatsCompile& stats, const TActorContext& ctx) {
+    void HandleUnpublishedPrepare(TKqpCompileRequest&& request, const TKqpStatsCompile& stats,
+        TStringBuf unsupported, const TActorContext& ctx)
+    {
         const auto deadline = request.CompileSettings.Deadline;
         const bool expired = deadline && deadline < TAppData::TimeProvider->Now();
-        if (expired || request.RetriedPrepare) {
+        if (expired || !unsupported.empty() || request.RetriedPrepare) {
+            auto status = Ydb::StatusIds::UNAVAILABLE;
+            TString message = "Could not publish a prepared query ID after retry";
             if (expired) {
                 Counters->ReportCompileRequestTimeout(request.DbCounters);
+                status = Ydb::StatusIds::TIMEOUT;
+                message = "Compilation timed out.";
+            } else if (!unsupported.empty()) {
+                status = Ydb::StatusIds::UNSUPPORTED;
+                message = unsupported;
             }
-            NYql::TIssue issue(NYql::TPosition(), expired ? "Compilation timed out."
-                : "Could not publish a prepared query ID after retry");
-            auto failure = TKqpCompileResult::Make("", expired ? Ydb::StatusIds::TIMEOUT : Ydb::StatusIds::UNAVAILABLE,
-                {issue}, ETableReadType::Other);
+            NYql::TIssue issue(NYql::TPosition(), message);
+            auto failure = TKqpCompileResult::Make("", status, {issue}, ETableReadType::Other);
             ReplyCompiled(request, failure, stats, {}, ctx);
             ProcessQueue(ctx);
             return;

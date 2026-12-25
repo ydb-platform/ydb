@@ -104,7 +104,14 @@ def test_text_query_graph_lifecycle(pool, ydb_root):
         assert cached_query(pool, ydb_root, query).AccessCount == replaced.AccessCount + 1
 
 
-def test_prepared_uid_reuses_single_graph(pool, ydb_root, ydb_client_session):
+def test_prepared_uid_reuses_single_graph(pool, ydb_root, ydb_client_session, ydb_cluster):
+    monitor = ydb_cluster.nodes[1].monitor
+
+    def resumed():
+        # Force a fresh sample even if both executions finish within the monitor's refresh interval.
+        assert monitor.has_actual_data()
+        return monitor.sensor(counters="kqp", sensor="Compilation/PreCboGraph/Resumed", _default=0)
+
     pool.execute_with_retries("CREATE TABLE prepared_items (id Int64 NOT NULL, PRIMARY KEY (id))")
     pool.execute_with_retries("UPSERT INTO prepared_items (id) VALUES (1), (2)")
     query = "DECLARE $id AS Int64; SELECT id FROM prepared_items WHERE id = $id"
@@ -114,9 +121,12 @@ def test_prepared_uid_reuses_single_graph(pool, ydb_root, ydb_client_session):
         prepared = session.prepare(query)
         entries = cached_queries(pool, ydb_root, query)
         assert len(entries) == 1, "expected a single prepared graph without a typed plan alias"
+        before = resumed()
         for key in (1, 2):
             result, = session.transaction().execute(prepared, {"$id": key}, commit_tx=True)
             assert [row.id for row in result.rows] == [key]
+        # Reading the cache view below can resume its own graph.
+        assert resumed() - before == 2
 
     warm, = cached_queries(pool, ydb_root, query)
     assert publication(warm) == publication(entries[0])

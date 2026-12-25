@@ -432,7 +432,7 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
         UNIT_ASSERT(cache->EraseIfCurrent("a", third));
     }
 
-    Y_UNIT_TEST(ReplacementPreservesParameterTypesAcrossGraphAndText) {
+    Y_UNIT_TEST(SignatureMismatchInvalidatesGraphAndText) {
         TClockFixture clock;
         auto cache = CreateKqpQueryCache(true, 1, TDuration::Zero());
         const auto make = [](const TString& first, const TString& second) {
@@ -459,12 +459,13 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
         const auto rejected = cache->Publish(changed,
             TCacheReplace{reordered.Record.Revision, {.Content = TCacheGraph{graph}}});
         UNIT_ASSERT(rejected.Outcome == ECachePublication::Incompatible);
-        UNIT_ASSERT(rejected.Record.GetSource() && !rejected.Record.GetSource()->PreCboGraph);
+        UNIT_ASSERT(!rejected.Record);
+        UNIT_ASSERT(!cache->LookupByUid("u", false));
         UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), 0);
-        const auto again = cache->Publish(changed, TCacheReplace{rejected.Record.Revision});
-        UNIT_ASSERT(again.Outcome == ECachePublication::Incompatible);
-        UNIT_ASSERT(cache->Publish(plan, TCacheReplace{again.Record.Revision}).Outcome == ECachePublication::Replaced);
-        UNIT_ASSERT_EQUAL(cache->LookupByUid("u", false).GetPlan(), plan);
+
+        const auto text = cache->Publish(plan, TCacheInsert{.Value = {.Content = TCacheQuery{}}});
+        UNIT_ASSERT(cache->Publish(changed, TCacheKeep{text.Record.Revision}).Outcome == ECachePublication::Incompatible);
+        UNIT_ASSERT(!cache->LookupByUid("u", false));
     }
 
     Y_UNIT_TEST(TypedKeySharesRevisionAccountingAndLifetime) {
@@ -603,6 +604,7 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
         auto cache = CreateKqpQueryCache(true, 1, TDuration::Zero());
         const auto plan = MakeResult("u", "CREATE USER test_user PASSWORD 'test-only';");
         const auto published = cache->Publish(plan, TCacheInsert{.Value = {.Content = TCacheQuery{}}, .Prepared = true});
+        UNIT_ASSERT(published.Outcome == ECachePublication::SensitiveText);
         UNIT_ASSERT(!published.Record);
         UNIT_ASSERT(cache->ListEntries().empty());
     }
@@ -1055,7 +1057,7 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         one->Publish(MakeResult("a", "SELECT 1"), TCacheInsert{.Value = {.Content = TCacheGraph{MakePreCboGraph(60_MB)}}});
         const auto published = one->Publish(MakeResult("b", "SELECT 2"),
             TCacheInsert{.Value = {.Content = TCacheGraph{MakePreCboGraph(8_MB)}}});
-        UNIT_ASSERT(published.Evicted);
+        UNIT_ASSERT_VALUES_EQUAL(published.Evicted, 1);
         UNIT_ASSERT(!published.BudgetRejected);
         UNIT_ASSERT(one->LookupByUid("b", false).GetSource());
         UNIT_ASSERT_VALUES_EQUAL(one->Bytes(), 8_MB);

@@ -1062,7 +1062,7 @@ public:
             QueryState->CompileResult->IncUsage();
         }
         LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << QueryState->CompileResult->Status);
-        if (auto ev = QueryState->BuildNavigateKeySet()) {
+        if (auto ev = QueryState->BuildNavigateKeySet(CompileCacheV2)) {
             Send(MakeSchemeCacheID(), ev.release(), 0, 0, QueryState->KqpSessionSpan.GetTraceId());
             return;
         }

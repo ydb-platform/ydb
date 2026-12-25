@@ -81,6 +81,7 @@ struct TPreCboFixture {
             if (ev->Recipient != ServiceActor) {
                 return;
             }
+            ++Compilations;
             if (Replay) {
                 ev->Get()->ReplayMessage = Replay;
             }
@@ -101,10 +102,10 @@ struct TPreCboFixture {
 
     std::shared_ptr<std::atomic<bool>> Send(const TString& user = "root@builtin", TKqpTempTablesState::TConstPtr tempTables = nullptr,
         const TString& text = Query, bool prepare = false, bool keepInCache = true, TInstant deadline = TInstant::Max(),
-        NKikimrKqp::EQueryType type = NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY) {
+        const TKqpQuerySettings& settings = TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY)) {
         auto interest = std::make_shared<std::atomic<bool>>(true);
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", user, text,
-            TKqpQuerySettings(type), nullptr, TGUCSettings{});
+            settings, nullptr, TGUCSettings{});
         Runtime.Send(IEventHandle::Create(ServiceActor, Edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(Token(user), "", Nothing(),
             std::move(query), keepInCache, prepare, deadline, nullptr, std::make_shared<TGUCSettings>(), Nothing(),
             interest, Context(), NLWTrace::TOrbit{}, std::move(tempTables))));
@@ -227,6 +228,7 @@ struct TPreCboFixture {
     bool RejectInput = false;
     std::optional<TString> Replay;
     bool HoldNext = false;
+    size_t Compilations = 0;
     TAutoPtr<IEventHandle> Held;
     TTestActorRuntimeBase::TEventObserverHolder Observer;
 };
@@ -1521,7 +1523,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
 
         // Table API returns a reusable ID for keep_in_cache.
         f.Send("root@builtin", nullptr, "SELECT 43;", /*prepare=*/false, /*keepInCache=*/true,
-            TInstant::Max(), NKikimrKqp::QUERY_TYPE_SQL_DML);
+            TInstant::Max(), TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_DML));
         f.Hold();
         f.ReleaseUncacheable();
         const TString executed = f.Receive(false)->Uid;
@@ -1531,6 +1533,65 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         } else {
             UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
         }
+    }
+
+    Y_UNIT_TEST(TextOnlyPrepareDoesNotPublishGenericPlan) {
+        auto settings = MakeSettings(true, true, 2, {});
+        settings.AppConfig.MutableFeatureFlags()->SetEnableFdwTempTableCache(true);
+        TPreCboFixture f(settings, /*mockOptimizer=*/false);
+        TKqpCounters counters(f.Runtime.GetAppData().Counters);
+        TKqpQuerySettings querySettings(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY);
+        querySettings.Syntax = Ydb::Query::Syntax::SYNTAX_YQL_V1;
+        const TString sql = BindTables({"/Root/foo"}) + "SELECT id FROM " + BoundTable(0);
+        f.Send("root@builtin", nullptr, sql, false, true, TInstant::Max(), querySettings);
+        f.Hold();
+        UNIT_ASSERT(f.Held->Get<TEvKqp::TEvCompileResponse>()->CapturedGenericPlan);
+        // A joined PREPARE needs the UID, but the captured template must stay private.
+        f.Send("root@builtin", nullptr, sql, true, true, TInstant::Max(), querySettings);
+        f.ReleaseUncacheable();
+        const auto uid = f.Receive(false)->Uid;
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetQueryId(), uid);
+        UNIT_ASSERT_VALUES_EQUAL(counters.CompileQueryCacheSize->Val(), 1);
+    }
+
+    Y_UNIT_TEST(PrepareTempTableDoesNotRetry) {
+        auto settings = MakeSettings(true, true, 100, {});
+        settings.SetEnableTempTables(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
+        TPreCboFixture f(settings);
+        auto client = f.Kikimr.GetQueryClient();
+        auto session = f.Runtime.WaitFuture(client.GetSession()).GetSession();
+        AssertSuccessResult(f.Runtime.WaitFuture(session.ExecuteQuery(
+            "CREATE TEMP TABLE Temp (id Int64 NOT NULL, PRIMARY KEY (id));", NYdb::NQuery::TTxControl::NoTx())));
+
+        // Only Query Service can create the temporary table. Exercise PREPARE in
+        // the compile service with this session's actual table mapping.
+        TKqpTempTablesState::TConstPtr tables;
+        auto capture = f.Runtime.AddObserver<TEvKqp::TEvCompileRequest>([&](const auto& ev) {
+            if (const auto& state = ev->Get()->TempTablesState; state && !state->TempTables.empty()) {
+                tables = state;
+            }
+        });
+        const TString sql = "SELECT id FROM Temp;";
+        AssertSuccessResult(f.Runtime.WaitFuture(session.ExecuteQuery(sql, NYdb::NQuery::TTxControl::BeginTx().CommitTx())));
+        UNIT_ASSERT(tables);
+        const auto before = f.Compilations;
+        f.Send("root@builtin", tables, sql, /*prepare=*/true);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::UNSUPPORTED);
+        UNIT_ASSERT_VALUES_EQUAL(f.Compilations, before + 1);
+    }
+
+    Y_UNIT_TEST(SensitivePrepareDoesNotRetry) {
+        TPreCboFixture f(true);
+        const TString sql = "CREATE USER user1 PASSWORD 'password1';";
+        f.Send("root@builtin", nullptr, sql, /*prepare=*/true);
+        f.Hold();
+        f.Send("root@builtin", nullptr, sql, /*prepare=*/true);
+        f.Release();
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::UNSUPPORTED);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::UNSUPPORTED);
+        UNIT_ASSERT_VALUES_EQUAL(f.Compilations, 1);
     }
 
     Y_UNIT_TEST(QueryServiceDdlDoesNotDisplacePreparedQuery) {
@@ -1854,7 +1915,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(uids.size(), 2);
     }
 
-    Y_UNIT_TEST_TWIN(ParameterizedPrepareSharesOneUidAcrossKeys, ChangePgMode) {
+    Y_UNIT_TEST_QUAD(ParameterizedPrepareSharesOneUidAcrossKeys, ChangePgMode, ViaTextOnly) {
         TPreCboFixture f(true, true, /*cacheSize=*/1);
         const TString sql = "DECLARE $id AS Int64; SELECT name FROM `/Root/foo` WHERE id = $id;";
         auto countEntries = [&] {
@@ -1876,8 +1937,18 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
 
         f.Output.reset();
         f.Send("root@builtin", nullptr, sql, /*prepare=*/true);
+        TString preparedUid;
+        if (ViaTextOnly) {
+            f.Hold();
+            f.ReleaseUncacheable();
+            preparedUid = f.Receive(false)->Uid;
+            f.SendByUid(preparedUid);
+        }
         TQueryCacheRevision original;
         const auto plan = f.Receive(false, &original);
+        if (ViaTextOnly) {
+            UNIT_ASSERT_VALUES_EQUAL(plan->Uid, preparedUid);
+        }
         UNIT_ASSERT_VALUES_EQUAL(countEntries(), 1);
 
         auto typed = *plan->Query;
@@ -1945,8 +2016,10 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(countEntries(), 0);
     }
 
-    Y_UNIT_TEST_TWIN(RecompileWithChangedSignatureKeepsOnlyQuery, ViaTypedKey) {
-        TPreCboFixture f(true);
+    enum class EUidChange { None, Evict, Replace };
+
+    void CheckChangedSignature(bool viaTypedKey, EUidChange change) {
+        TPreCboFixture f(true, true, /*cacheSize=*/1);
         f.Send("root@builtin", nullptr, "DECLARE $id AS Int64; SELECT name FROM `/Root/foo` WHERE id = $id;", /*prepare=*/true);
         TQueryCacheRevision original;
         const auto plan = f.Receive(false, &original);
@@ -1959,34 +2032,57 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Send("root@builtin", nullptr, "DECLARE $id AS String; SELECT id FROM `/Root/foo` WHERE name = $id;",
             /*prepare=*/false, /*keepInCache=*/false);
         const auto other = f.Receive(false);
-        auto changeSignature = [&] {
-            f.Hold();
-            auto& compiled = f.Held->Get<TEvKqp::TEvCompileResponse>()->CompileResult;
-            auto changed = TKqpCompileResult::Make(plan->Uid, other->Status, other->Issues, other->MaxReadType,
-                other->CompilationDuration, *compiled->Query);
-            changed->PreparedQuery = other->PreparedQuery;
-            compiled = std::move(changed);
-            f.Release();
-        };
-        const auto& key = ViaTypedKey ? typed : *plan->Query;
-        f.SendRecompile(plan->Uid, "root@builtin", original, false, std::make_shared<TGUCSettings>(), false, nullptr, key);
-        changeSignature();
+        f.SendRecompile(plan->Uid, "root@builtin", original, false, std::make_shared<TGUCSettings>(), false, nullptr,
+            viaTypedKey ? TMaybe<TKqpQueryId>(typed) : Nothing());
+        f.Hold();
+        auto& compiled = f.Held->Get<TEvKqp::TEvCompileResponse>()->CompileResult;
+        auto changed = TKqpCompileResult::Make(plan->Uid, other->Status, other->Issues, other->MaxReadType,
+            other->CompilationDuration, *compiled->Query);
+        changed->PreparedQuery = other->PreparedQuery;
+        compiled = std::move(changed);
+        TKqpCompileResult::TConstPtr replacement;
+        if (change == EUidChange::Evict) {
+            f.Send("root@builtin", nullptr, "SELECT 43 AS evict_uid;");
+            f.Receive(false);
+        } else if (change == EUidChange::Replace) {
+            // A different queue key can publish a compatible plan for the same UID first.
+            f.SendRecompile(plan->Uid, "root@builtin", original, false, std::make_shared<TGUCSettings>(), false, nullptr, typed);
+            TQueryCacheRevision newer;
+            replacement = f.Receive(false, &newer);
+            UNIT_ASSERT(newer && newer != original);
+        }
+        f.Release();
         auto reply = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
-        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->CompileResult->Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->CompileResult->Status,
+            viaTypedKey ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::NOT_FOUND);
         UNIT_ASSERT(!reply->Get()->Reuse.Revision);
 
-        // A text-only entry must still reject the changed signature on a subsequent UID execution.
+        // A late incompatible result must never invalidate a newer revision.
+        const auto before = f.Compilations;
         f.SendByUid(plan->Uid);
-        changeSignature();
+        if (replacement) {
+            UNIT_ASSERT_EQUAL(f.Receive(true)->PreparedQuery, replacement->PreparedQuery);
+            UNIT_ASSERT_VALUES_EQUAL(f.Compilations, before);
+            return;
+        }
         UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+        UNIT_ASSERT_VALUES_EQUAL(f.Compilations, before);
 
-        // The UID recompiles the original text without the caller's types, then hits the new plan.
-        f.SendByUid(plan->Uid);
-        const auto rebuilt = f.Receive(false);
-        UNIT_ASSERT_VALUES_EQUAL(rebuilt->Uid, plan->Uid);
-        UNIT_ASSERT(*rebuilt->Query == *plan->Query);
-        f.SendByUid(plan->Uid);
-        UNIT_ASSERT_EQUAL(f.Receive(true), rebuilt);
+        // The text key can now cache a new plan under a fresh UID.
+        const TString sql(plan->Query->Text());
+        f.Send("root@builtin", nullptr, sql);
+        const auto fresh = f.Receive(false);
+        UNIT_ASSERT_UNEQUAL(fresh->Uid, plan->Uid);
+        f.Send("root@builtin", nullptr, sql);
+        UNIT_ASSERT_EQUAL(f.Receive(true), fresh);
+    }
+
+    Y_UNIT_TEST_TWIN(RecompileWithChangedSignatureInvalidatesUid, ViaTypedKey) {
+        CheckChangedSignature(ViaTypedKey, EUidChange::None);
+    }
+
+    Y_UNIT_TEST_TWIN(RecompileWithChangedSignatureAfterUidRace, Replace) {
+        CheckChangedSignature(false, Replace ? EUidChange::Replace : EUidChange::Evict);
     }
 
     Y_UNIT_TEST_TWIN(ParameterizedPrepareCountsEvictions, CompileCacheV2) {
@@ -2050,6 +2146,24 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Receive(false); // Only the joined EXECUTE is still waiting.
         f.SendByUid(query);
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, query);
+    }
+
+    Y_UNIT_TEST_TWIN(KeepInCacheAfterClientStopsWaiting, Expired) {
+        TPreCboFixture f(true);
+        const auto deadline = f.Runtime.GetCurrentTime() + TDuration::Seconds(10);
+        auto interest = f.Send("root@builtin", nullptr, Query, /*prepare=*/false, /*keepInCache=*/true, deadline);
+        f.Hold();
+        if (Expired) {
+            f.Runtime.AdvanceCurrentTime(TDuration::Seconds(11));
+        } else {
+            interest->store(false);
+        }
+        f.Release();
+        const auto plan = f.Receive(false);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(plan->Uid).GetAccessCount(), 0);
+        f.Send();
+        UNIT_ASSERT_EQUAL(f.Receive(true), plan);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(plan->Uid).GetAccessCount(), 1);
     }
 
     Y_UNIT_TEST(ExpiredActivePreparePreservesCachedUid) {

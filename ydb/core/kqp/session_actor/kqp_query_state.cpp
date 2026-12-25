@@ -102,7 +102,12 @@ void TKqpQueryState::FiilTablesAndViews(const google::protobuf::RepeatedPtrField
     }
 }
 
-std::unique_ptr<TEvTxProxySchemeCache::TEvNavigateKeySet> TKqpQueryState::BuildNavigateKeySet() {
+std::unique_ptr<TEvTxProxySchemeCache::TEvNavigateKeySet> TKqpQueryState::BuildNavigateKeySet(bool compileCacheV2) {
+    // V1 keeps the tables used for the last schema check when a recompile skips navigation.
+    // A V2 snapshot must not inherit dependencies from the previous plan.
+    if (Reuse.CheckDependencies || compileCacheV2) {
+        TableVersions.clear();
+    }
     if (!Reuse.CheckDependencies) {
         return {};
     }
@@ -153,9 +158,6 @@ bool TKqpQueryState::SaveAndCheckCompileResult(TEvKqp::TEvCompileResponse* ev) {
 
 bool TKqpQueryState::SaveAndCheckCompileResult(TKqpCompileResult::TConstPtr compileResult) {
     CompilationRunning = false;
-    // A fresh recompile can skip navigation. Its snapshot must not inherit table IDs
-    // collected for the previous plan's dependency check.
-    TableVersions.clear();
     Reuse = {};
     CompileResult = compileResult;
     YQL_ENSURE(CompileResult);

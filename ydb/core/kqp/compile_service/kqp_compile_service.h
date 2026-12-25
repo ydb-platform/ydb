@@ -13,6 +13,7 @@
 #include <util/generic/variant.h>
 #include <util/system/spinlock.h>
 
+#include <map>
 #include <optional>
 #include <utility>
 
@@ -60,6 +61,17 @@ struct TQuerySource {
     TPreCboGraphPtr PreCboGraph;  // null: compile from text
 };
 
+// A V2 UID keeps its parameter types even when the cache only holds the query text.
+// In-flight compiles can retain this signature without pinning a plan or graph.
+class TQueryParameterSignature {
+public:
+    explicit TQueryParameterSignature(const TKqpCompileResult& result);
+    bool operator==(const TQueryParameterSignature&) const = default;
+
+private:
+    std::map<TString, TString> Parameters;
+};
+
 class TQueryCacheRecord {
 public:
     TQueryCacheRecord() = default;
@@ -76,6 +88,7 @@ public:
     }
 
     TQueryCacheRevision Revision;
+    std::shared_ptr<const TQueryParameterSignature> Signature;
     // The inferred signature is indexed only while this UID stores a physical plan.
     std::shared_ptr<const TKqpQueryId> TypedKey;
 
@@ -178,7 +191,8 @@ using TQueryCacheWrite = std::variant<TCacheInsert, TCacheReplace, TCacheKeep>;
 enum class ECachePublication {
     Missing,      // nothing under the UID, or the expected record is gone; nothing stored
     Conflict,     // the UID holds another record than the write expected; Record is that record
-    Incompatible, // the result has a different parameter signature and cannot use this UID
+    Incompatible, // the parameter signature changed and the matching UID was removed
+    SensitiveText, // the cache cannot retain the query text for this result
     Disabled,     // automatic insertion is off at zero capacity; nothing stored
     Inserted,     // a new record under the UID
     Replaced,     // the record under the UID changed in place

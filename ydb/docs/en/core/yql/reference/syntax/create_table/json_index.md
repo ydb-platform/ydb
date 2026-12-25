@@ -40,7 +40,7 @@ CREATE TABLE documents (
 ```
 
 
-In this example, a table `documents` is created with a JSON index `json_idx` on column `payload`. The index will be used by queries whose `WHERE` predicate contains calls to `JSON_EXISTS` or `JSON_VALUE` on column `payload`.
+This example creates the `documents` table with the `json_idx` JSON index on `payload`. Queries can use the index for [supported predicates](../../../../dev/json-indexes.md#predicates) with `JSON_EXISTS` or `JSON_VALUE` on `payload`.
 
 ## Example with a filter column {#filtered}
 

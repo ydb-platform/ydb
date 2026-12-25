@@ -48,7 +48,7 @@ The full list of values returned by the method `.type()` is given in the [JsonPa
 
 ## Find documents where a field is a non-empty array
 
-The method `.size()` returns the number of array elements (or 1 for a scalar, 0 for a missing path). In combination with a type filter:
+The `.size()` method returns the number of array elements. An empty array has size 0, and a scalar in `lax` mode has size 1. If the path is missing in this mode, `JSON_VALUE` returns SQL `NULL` by default. The following example combines the size check with a type filter:
 
 
 ```yql

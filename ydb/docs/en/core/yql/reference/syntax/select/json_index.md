@@ -28,7 +28,8 @@ If the `WHERE` predicate contains `JSON_EXISTS` / `JSON_VALUE` calls on an index
 * The JSON index is considered by the optimizer with the lowest priority — it is a fallback option that is selected only after other access methods have been ruled out.
 * The JSON index is not selected if the query can already be served by a [primary key](../../../../concepts/glossary.md#primary-key) or another, more specific [secondary index](../../../../concepts/glossary.md#secondary-index).
 * Explicit specification of `VIEW` overrides the optimizer's decision and forces index usage.
-* All indexed subexpressions in a single query must refer to the same indexed JSON column. If predicates on different indexed columns are combined via `AND` / `OR`, automatic selection is not applied.
+* For conditions on different JSON columns joined by `AND`, the optimizer can select one JSON index. The query checks the remaining conditions after the lookup.
+* For conditions joined by `OR`, a single index must support lookup for every branch. For example, `JSON_EXISTS(a, '$.x') OR JSON_EXISTS(b, '$.y')` on two different columns does not qualify for automatic JSON index selection.
 
 {% note info %}
 
@@ -78,7 +79,7 @@ FROM documents VIEW json_idx
 WHERE JSON_VALUE(payload, '$.user.name' RETURNING Utf8) = "Charlie"u;
 ```
 
-When checking equality conditions or whether a value is in a given list (`IN`), the index search is performed by the 'path + value' token, which provides the highest selectivity. For other comparisons (`!=`, `<`, `>=`, `BETWEEN`, etc.), only the path token is used, and the final comparison accuracy is ensured by a post-filter.
+For `=` and `IN`, the index can use path-value tokens when it can extract both the path and the search values from the predicate. For example, `JSON_VALUE(payload, '$.items.size()' RETURNING Int32) = 2` uses only the `$.items` path token. Range comparisons typically use a path token. The query checks the full condition after the lookup.
 
 The indexed predicates do not support `ERROR ON ERROR` in `JSON_EXISTS`, or `ERROR ON EMPTY` and `ERROR ON ERROR` in `JSON_VALUE`; for more details, see [supported predicates](../../../../dev/json-indexes.md#predicates).
 
@@ -137,7 +138,7 @@ WHERE JSON_VALUE(payload, '$.user.name' RETURNING Utf8) = "Charlie"u
 
 {% note info %}
 
-Query execution via a JSON index can only use a subset of expressions based on `JSON_EXISTS` and `JSON_VALUE` (see [{#T}](../../../../dev/json-indexes.md#predicates)). Conditions that do not fall under these rules (for example, negations, comparisons with another column, comparison of two `JSON_VALUE` from different columns) are not indexed; in `AND` they go into a post-filter, in `OR` they lead to rejection of index usage for the entire group of conditions combined via `OR`.
+For a comparison with another column or with `JSON_VALUE` on another column, a path token on the indexed side can be used for lookup. The query checks the comparison after the lookup. If a condition produces no tokens, it can still be checked after an index lookup based on another condition joined by `AND`. For `OR`, the index must support lookup for every branch. See [supported predicates](../../../../dev/json-indexes.md#predicates).
 
 {% endnote %}
 

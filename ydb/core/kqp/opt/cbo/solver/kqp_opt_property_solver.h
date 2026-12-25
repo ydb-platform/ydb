@@ -115,7 +115,7 @@ private:
         return hints ? *hints : THints{};
     }
 
-    // A group can exist with no plans if every implementation was rejected.
+    // A group can exist with no plans if every algorithm was rejected.
     bool Contains(const TNodeSet& set) const {
         const auto* group = Memo_.FindPtr(set);
         return group && !group->Plans.Empty();
@@ -149,8 +149,8 @@ private:
         const auto& left = flip ? second.Plans : first.Plans;
         const auto& right = flip ? first.Plans : second.Plans;
 
-        // JoinType forces one algorithm and bypasses the provider's applicability
-        // check. The cut, including JoinOrder, determines the legal orientations.
+        // JoinType forces an algorithm, bypassing applicability checks.
+        // The cut, including JoinOrder, determines the legal orientations.
         auto consider = [&](EJoinAlgoType algo) {
             TryAlgorithm(cut, left, right, forward, algo);
             if (inputs.Forward && inputs.Reverse) {
@@ -180,9 +180,8 @@ private:
             });
         } else {
             const auto& edge = inputs.Edge();
-            const auto& keys = cut.Keys;
-            const auto& lhsKeys = inputs.Flipped ? keys.Right : keys.Left;
-            const auto& rhsKeys = inputs.Flipped ? keys.Left : keys.Right;
+            const auto& lhsKeys = inputs.Flipped ? cut.Keys.Right : cut.Keys.Left;
+            const auto& rhsKeys = inputs.Flipped ? cut.Keys.Left : cut.Keys.Right;
             auto visit = [&](const TEntry& lhs, const TEntry& rhs) {
                 if (!cut.Hints.Algorithm && !Provider_.IsJoinApplicable(lhs.Plan, rhs.Plan, lhsKeys, rhsKeys, algo, edge.JoinKind)) {
                     return;
@@ -228,8 +227,8 @@ private:
         auto make = [&] {
             // Allocate a node only when the plan enters the frontier.
             // AddMissingConditions fills in the other predicates on the winner.
-            auto node = MakeJoinInternal(std::move(stats), lhs.Plan, rhs.Plan, edge.LeftJoinKeys, edge.RightJoinKeys,
-                edge.JoinKind, algo, edge.LeftAny, edge.RightAny, std::nullopt);
+            auto node = std::make_shared<TJoinOptimizerNodeInternal>(std::move(stats), lhs.Plan, rhs.Plan,
+                edge.LeftJoinKeys, edge.RightJoinKeys, edge.JoinKind, algo, edge.LeftAny, edge.RightAny);
             if (filter) {
                 node->StatsBeforeFilter = std::make_shared<TOptimizerStatistics>(node->Stats);
                 node->StatsBeforeFilter->Nrows = rows;

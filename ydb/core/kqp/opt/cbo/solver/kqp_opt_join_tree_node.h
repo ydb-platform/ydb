@@ -12,19 +12,20 @@ bool HaveSameKeyType(const TRelOptimizerNode& left, const TJoinColumn& lhs,
 
 // Candidate joins borrow key vectors from the hypergraph to avoid copying
 // column names for every plan. The graph must outlive the internal nodes.
-// ConvertFromInternal copies the winner's keys before predicate completion.
+// Materialize copies the winner's keys before predicate completion.
 struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
     TJoinOptimizerNodeInternal(
+        TOptimizerStatistics&& stats,
         const std::shared_ptr<IBaseOptimizerNode>& left,
         const std::shared_ptr<IBaseOptimizerNode>& right,
         const TVector<TJoinColumn>& leftJoinKeys,
         const TVector<TJoinColumn>& rightJoinKeys,
         const EJoinKind joinType,
-        const EJoinAlgoType joinAlgo,
+        EJoinAlgoType joinAlgo,
         const bool leftAny,
         const bool rightAny
     )
-        : IBaseOptimizerNode(JoinNodeType)
+        : IBaseOptimizerNode(JoinNodeType, std::move(stats))
         , LeftArg(left)
         , RightArg(right)
         , LeftJoinKeys(leftJoinKeys)
@@ -104,28 +105,12 @@ struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
 
     std::int64_t ShuffleLeftSideByOrderingIdx  = NoOrdering;
     std::int64_t ShuffleRightSideByOrderingIdx = NoOrdering;
+
+    std::shared_ptr<TJoinOptimizerNode> Materialize(
+        const std::shared_ptr<IBaseOptimizerNode>& left,
+        const std::shared_ptr<IBaseOptimizerNode>& right,
+        const TFDStorage* orderings
+    );
 };
-
-// The provider has already computed the statistics and cost for this plan.
-std::shared_ptr<TJoinOptimizerNodeInternal> MakeJoinInternal(
-    TOptimizerStatistics&& stats,
-    std::shared_ptr<IBaseOptimizerNode> left,
-    std::shared_ptr<IBaseOptimizerNode> right,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
-    EJoinKind joinKind,
-    EJoinAlgoType joinAlgo,
-    bool leftAny,
-    bool rightAny,
-    const std::optional<TOrderingsStateMachine::TLogicalOrderings>& logicalOrderings
-);
-
-// Convert internal nodes to owning nodes. A subtree optimized separately
-// may already have owning nodes, in which case we keep it unchanged.
-std::shared_ptr<TJoinOptimizerNode> ConvertFromInternal(
-    const std::shared_ptr<IBaseOptimizerNode>& internal,
-    bool enableShuffleElimination,
-    const TFDStorage* fdStorage
-);
 
 } // namespace NKikimr::NKqp

@@ -2503,7 +2503,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         Y_ABORT_UNLESS(!partitions.empty());
                         Y_ABORT_UNLESS(Self->Tables.contains(prevTableId));
                         TTableInfo::TPtr tableInfo = Self->Tables.at(prevTableId);
-                        Self->SetPartitioning(prevTableId, tableInfo, std::move(partitions));
+                        Self->SetPartitioning(prevTableId, tableInfo, std::move(partitions), OnComplete);
                         partitions.clear();
                         Self->TabletCounters->Simple()[COUNTER_FORMAT_POSITION_TABLE_COUNT].Add(1);
                     }
@@ -2537,7 +2537,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 Y_ABORT_UNLESS(!partitions.empty());
                 Y_ABORT_UNLESS(Self->Tables.contains(prevTableId));
                 TTableInfo::TPtr tableInfo = Self->Tables.at(prevTableId);
-                Self->SetPartitioning(prevTableId, tableInfo, std::move(partitions));
+                Self->SetPartitioning(prevTableId, tableInfo, std::move(partitions), OnComplete);
                 partitions.clear();
                 Self->TabletCounters->Simple()[COUNTER_FORMAT_POSITION_TABLE_COUNT].Add(1);
             }
@@ -2593,7 +2593,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     }
                 );
 
-                Self->SetPartitioning(tablePathId, tableInfo, std::move(partitions));
+                Self->SetPartitioning(tablePathId, tableInfo, std::move(partitions), OnComplete);
                 tableInfo->PartitionsInShardIdxFormat = true;
                 Self->TabletCounters->Simple()[COUNTER_FORMAT_SHARDIDX_TABLE_COUNT].Add(1);
             };
@@ -4211,7 +4211,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 TOlapStoreInfo::TPtr storeInfo = std::make_shared<TOlapStoreInfo>(alterVersion, std::move(sharding));
                 storeInfo->ParseFromLocalDB(description);
                 Self->OlapStores.Set(pathId, storeInfo);
-                Self->SetPartitioning(pathId, Self->OlapStores.at(pathId));
+                Self->SetPartitioning(pathId, Self->OlapStores.at(pathId), OnComplete);
 
                 if (!rowset.Next()) {
                     return false;

@@ -287,7 +287,7 @@ public:
             auto tableInfo = context.SS->ColumnTables.BuildNew(dstPath.Base()->PathId, srcTable.GetPtr());
             tableInfo->AlterVersion += 1;
             context.SS->PersistColumnTable(db, dstPath.Base()->PathId, *tableInfo, false);
-            context.SS->SetPartitioning(dstPath.Base()->PathId, tableInfo.GetPtr());
+            context.SS->SetPartitioning(dstPath.Base()->PathId, tableInfo.GetPtr(), context.OnComplete);
             context.SS->AcquireOwnDbRef(dstPath.Base()->PathId, "move table info");
         } else {
             Y_ABORT();

@@ -561,7 +561,7 @@ public:
             tableInfo->AlterVersion += 1;
             tableInfo->IsReadOnly = true;
             tableInfo->Stats = {};
-            context.SS->SetPartitioning(dstPath.Base()->PathId, tableInfo.GetPtr());
+            context.SS->SetPartitioning(dstPath.Base()->PathId, tableInfo.GetPtr(), context.OnComplete);
         }
         context.SS->AcquireOwnDbRef(dstPath.Base()->PathId, "copy table info");
 

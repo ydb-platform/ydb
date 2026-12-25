@@ -343,6 +343,9 @@ public:
 
     STFUNC(StateInit);
     STFUNC(StateWork);
+
+private:
+    void ProcessWorkEvent(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx);
 };
 
 TString EncodeAnchor(const TString& value);

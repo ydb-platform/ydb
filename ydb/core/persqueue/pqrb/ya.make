@@ -7,6 +7,7 @@ SRCS(
     partition_scale_manager_graph_cmp.cpp
     read_balancer__balancing_app.cpp
     read_balancer__balancing.cpp
+    read_balancer__session_cleanup.cpp
     read_balancer__metrics.cpp
     read_balancer__sqs_metrics.cpp
     read_balancer__mlp_balancing.cpp
@@ -22,6 +23,7 @@ PEERDIR(
     library/cpp/cgiparam
     library/cpp/containers/absl
     library/cpp/html/pcdata
+    library/cpp/time_provider
     ydb/core/base
     ydb/core/engine/minikql
     ydb/core/persqueue/events

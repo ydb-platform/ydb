@@ -173,9 +173,11 @@ callbacks never access an actor object.
    at or after that boundary can start or advance the replacement window;
    cached pre-change replies cannot reseed it. An unavailable or conflicting
    view clears clean spans and confirmations but retains the last roles and
-   their boundary, so recovery cannot be mistaken for initial startup. Fallback
-   and GREY never prove health. The warm-up can complete on cached clean
-   evidence that is still fresh; this is an acknowledged policy limitation.
+   their boundary. It also retains each endpoint's last SelfCheck mode and
+   send time so recovery detects fallback-to-BSC transitions without counting
+   a cached fallback twice. Fallback and GREY never prove health. The warm-up
+   can complete on cached clean evidence that is still fresh. This is an
+   acknowledged policy limitation.
 8. **Confirmation.** Down is Failed or Lost. It is confirmed at one
    generation when the supporting evidence was sent over at least
    `confirm_seconds`, so cached replies kept by failed attempts cannot complete

@@ -373,9 +373,6 @@ THealthEvaluation EvaluatePiles(
         newHostFallback |= fromHost && isNew;
         newFallback |= isNew;
     }
-    if (bscReturn) {
-        state.CleanSince.clear();
-    }
     evaluation.BscAvailable = !bsc.empty();
     for (const auto& reply : replies.Connectivity) {
         const auto* endpoint = FindEndpoint(replies, reply.Endpoint);
@@ -493,6 +490,11 @@ THealthEvaluation EvaluatePiles(
         // first interruption of an existing window sets a new boundary.
         if (newConflict || (!clean && hasEvidence && state.CleanSince.contains(pile))) {
             state.CleanEvidenceFrom[pile] = now;
+        }
+        // Check for an interruption before discarding the old window:
+        // a cached host fallback can reappear in the same evaluation as a BSC return.
+        if (bscReturn) {
+            state.CleanSince.erase(pile);
         }
         const auto cleanFrom = state.CleanEvidenceFrom.find(pile);
         const bool eligibleClean = clean

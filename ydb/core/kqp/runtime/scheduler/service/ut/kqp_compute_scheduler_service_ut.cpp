@@ -555,31 +555,38 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         UNIT_ASSERT(!query->GetParent()->GetQuery(42));
     }
 
-    /* Scenario:
-        - Create resource pool with zero CPU.
-        - Enable or disable Scheduler on start.
-        - Run query inside this pool.
-        - Query shouldn't timeout or shouldn't be cancelled by timeout.
-     */
     Y_UNIT_TEST_TWIN(FeatureFlagOnStart, Enabled) {
         auto ydb = TYdbSetupSettings()
             .EnableResourcePools(true)
             .EnableResourcePoolsScheduler(Enabled)
             .Create();
 
-        const TString& poolId = "zero_pool";
+        const TString poolId = "limited_pool";
         NResourcePool::TPoolSettings poolSettings;
-        poolSettings.TotalCpuLimitPercentPerNode = 0;
-        poolSettings.QueryCancelAfter = TDuration::Seconds(10);
+        poolSettings.TotalCpuLimitPercentPerNode = 10;
         ydb->CreateResourcePool(poolId, poolSettings);
 
-        auto request = ydb->ExecuteQueryAsync(TSampleQueries::TSelect42::Query, TQueryRunnerSettings().PoolId(poolId));
-        const auto& result = request.GetResult();
+        const auto result = ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, TQueryRunnerSettings().PoolId(poolId));
+        TSampleQueries::TSelect42::CheckResult(result);
         UNIT_ASSERT_EQUAL(result.Response.GetResponse().GetEffectivePoolId(), poolId);
-        if (!Enabled) {
-            TSampleQueries::TSelect42::CheckResult(result);
-        } else {
-            TSampleQueries::CheckCancelled(result);
+
+        // This fixture uses real threads, so observe registration via a dedicated reply actor.
+        auto& runtime = *ydb->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto service = MakeKqpSchedulerServiceId(runtime.GetNodeId());
+        auto add = MakeHolder<NScheduler::TEvAddQuery>();
+        add->DatabaseId = "/Root";
+        add->PoolId = poolId;
+        add->QueryId = 42;
+        runtime.Send(service, sender, add.Release());
+        auto response = runtime.GrabEdgeEvent<NScheduler::TEvQueryResponse>(sender, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(response);
+        UNIT_ASSERT_VALUES_EQUAL(bool(response->Get()->Query), Enabled);
+        if (Enabled) {
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Query->GetFullPoolId().PoolId, poolId);
+            auto remove = MakeHolder<NScheduler::TEvRemoveQuery>();
+            remove->QueryId = response->Cookie;
+            runtime.Send(service, sender, remove.Release());
         }
     }
 

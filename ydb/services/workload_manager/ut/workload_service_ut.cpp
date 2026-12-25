@@ -7,6 +7,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/operation/operation.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/operation/operation.h>
+#include <ydb/services/workload_manager/common/service_id.h>
 #include <ydb/services/workload_manager/ut/common/workload_service_ut_common.h>
 
 namespace NKikimr::NWorkloadManager {
@@ -257,6 +258,18 @@ Y_UNIT_TEST_SUITE(KqpWorkloadService) {
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
             TStringBuilder() << "Resource pool " << ydb->GetSettings().PoolId_ << " was disabled due to zero concurrent query limit");
+    }
+
+    Y_UNIT_TEST_TWIN(TestZeroCpuLimit, SchedulerEnabled) {
+        auto ydb = TYdbSetupSettings().EnableResourcePoolsScheduler(SchedulerEnabled).Create();
+        NResourcePool::TPoolSettings settings;
+        settings.TotalCpuLimitPercentPerNode = 0;
+        ydb->CreateResourcePool("zero_cpu", settings);
+
+        const auto result =
+            ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, TQueryRunnerSettings().PoolId("zero_cpu").ExecutionExpected(false));
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Resource pool zero_cpu was disabled due to zero total CPU limit");
     }
 
     Y_UNIT_TEST(TestCpuLoadThreshold) {
@@ -549,11 +562,12 @@ Y_UNIT_TEST_SUITE(ResourcePoolsDdl) {
         // Create default pool
         TSampleQueries::TSelect42::CheckResult(ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, TQueryRunnerSettings().PoolId(poolId)));
 
-        ydb->ExecuteSchemeQuery(TStringBuilder() << R"(
-            ALTER RESOURCE POOL )" << poolId << R"( SET (
-                CONCURRENT_QUERY_LIMIT=0
-            );
-        )", EStatus::PRECONDITION_FAILED, "Cannot change property concurrent_query_limit for default pool");
+        const TString alter = TStringBuilder() << "ALTER RESOURCE POOL " << poolId;
+        for (const auto* clause : { "SET (CONCURRENT_QUERY_LIMIT=0)", "SET (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=0)", "SET (QUEUE_SIZE=10)",
+                 "RESET (TOTAL_CPU_LIMIT_PERCENT_PER_NODE)" }) {
+            ydb->ExecuteSchemeQuery(
+                TStringBuilder() << alter << " " << clause << ";", EStatus::PRECONDITION_FAILED, "Cannot alter default resource pool");
+        }
     }
 
     Y_UNIT_TEST(TestAlterResourcePool) {
@@ -580,6 +594,44 @@ Y_UNIT_TEST_SUITE(ResourcePoolsDdl) {
 
         ydb->ContinueQueryExecution(hangingRequest);
         TSampleQueries::TSelect42::CheckResult(hangingRequest.GetResult());
+    }
+
+    Y_UNIT_TEST_TWIN(TestCpuLimitAtAdmission, RestoreBeforeAdmission) {
+        auto ydb = TYdbSetupSettings().ConcurrentQueryLimit(1).EnableResourcePoolsScheduler(false).Create();
+        const auto& poolId = ydb->GetSettings().PoolId_;
+        auto running = ydb->ExecuteQueryAsync(TSampleQueries::TSelect42::Query, TQueryRunnerSettings().HangUpDuringExecution(true));
+        ydb->WaitQueryExecution(running);
+        auto queued = ydb->ExecuteQueryAsync(TSampleQueries::TSelect42::Query, TQueryRunnerSettings().ExecutionExpected(RestoreBeforeAdmission));
+        ydb->WaitPoolState({ .DelayedRequests = 1, .RunningRequests = 1 });
+
+        auto& runtime = *ydb->GetRuntime();
+        const auto subscriber = runtime.AllocateEdgeActor();
+        runtime.Send(MakeServiceId(runtime.GetNodeId()), subscriber, new TEvSubscribeOnPoolChanges("/Root", poolId));
+        auto waitForLimit = [&](int limit) {
+            auto update = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(subscriber, FUTURE_WAIT_TIMEOUT);
+            UNIT_ASSERT(update && update->Get()->Config);
+            UNIT_ASSERT_VALUES_EQUAL(update->Get()->Config->TotalCpuLimitPercentPerNode, limit);
+        };
+        waitForLimit(-1);
+        const TString alter = TStringBuilder() << "ALTER RESOURCE POOL " << poolId << " SET (TOTAL_CPU_LIMIT_PERCENT_PER_NODE = ";
+        ydb->ExecuteSchemeQuery(alter + "0);");
+        waitForLimit(0);
+        UNIT_ASSERT(!queued.HasValue());
+        if (RestoreBeforeAdmission) {
+            ydb->ExecuteSchemeQuery(alter + "50);");
+            waitForLimit(50);
+        }
+
+        ydb->ContinueQueryExecution(running);
+        TSampleQueries::TSelect42::CheckResult(running.GetResult());
+        const auto result = queued.GetResult();
+        if (RestoreBeforeAdmission) {
+            TSampleQueries::TSelect42::CheckResult(result);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "zero total CPU limit");
+        }
+        ydb->WaitPoolState({ .DelayedRequests = 0, .RunningRequests = 0 });
     }
 
     Y_UNIT_TEST(TestPoolSwitchToLimitedState) {

@@ -65,7 +65,13 @@ public:
             return;
         }
 
-        Reply(ev->Get()->PoolConfig, ev->Get()->PathId);
+        const auto& config = ev->Get()->PoolConfig;
+        if (config.IsDisabled()) {
+            Reply(Ydb::StatusIds::PRECONDITION_FAILED, { NYql::TIssue(ResourcePoolDisabledMessage(Event->Get()->PoolId, config)) });
+            return;
+        }
+
+        Reply(config, ev->Get()->PathId);
     }
 
     void StartCreateDefaultPoolRequest() const {

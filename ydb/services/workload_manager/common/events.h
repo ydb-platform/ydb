@@ -5,6 +5,8 @@
 
 #include <ydb/services/workload_manager/events.h>
 
+#include <util/string/builder.h>
+
 namespace NKikimr::NWorkloadManager {
 
 struct TPoolStateDescription {
@@ -12,6 +14,17 @@ struct TPoolStateDescription {
     ui64 RunningRequests = 0;
 
     ui64 AmountRequests() const;
+};
+
+struct TRequestKey {
+    TString SessionId;
+    ui64 PlacementId = 0;
+
+    bool operator==(const TRequestKey&) const = default;
+
+    TString ToString() const {
+        return TStringBuilder() << SessionId << "/" << PlacementId;
+    }
 };
 
 struct TEvPrivate {
@@ -130,16 +143,18 @@ struct TEvPrivate {
     };
 
     struct TEvPlaceRequestIntoPoolResponse: public NActors::TEventLocal<TEvPlaceRequestIntoPoolResponse, EvPlaceRequestIntoPoolResponse> {
-        TEvPlaceRequestIntoPoolResponse(const TString& databaseId, const TString& poolId, const TString& sessionId)
+        TEvPlaceRequestIntoPoolResponse(const TString& databaseId, const TString& poolId, const TString& sessionId, bool registered)
             : DatabaseId(databaseId)
             , PoolId(poolId)
             , SessionId(sessionId)
+            , Registered(registered)
         {
         }
 
         const TString DatabaseId;
         const TString PoolId;
         const TString SessionId;
+        const bool Registered;
     };
 
     struct TEvFinishRequestInPool: public NActors::TEventLocal<TEvFinishRequestInPool, EvFinishRequestInPool> {
@@ -287,15 +302,15 @@ struct TEvPrivate {
     };
 
     struct TEvCleanupTablesFinished: public NActors::TEventLocal<TEvCleanupTablesFinished, EvCleanupTablesFinished> {
-        TEvCleanupTablesFinished(bool success, bool tablesExists, NYql::TIssues issues)
+        TEvCleanupTablesFinished(bool success, bool tablesReady, NYql::TIssues issues)
             : Success(success)
-            , TablesExists(tablesExists)
+            , TablesReady(tablesReady)
             , Issues(std::move(issues))
         {
         }
 
         const bool Success;
-        const bool TablesExists;
+        const bool TablesReady;
         const NYql::TIssues Issues;
     };
 
@@ -313,43 +328,43 @@ struct TEvPrivate {
     };
 
     struct TEvDelayRequestResponse: public NActors::TEventLocal<TEvDelayRequestResponse, EvDelayRequestResponse> {
-        TEvDelayRequestResponse(Ydb::StatusIds::StatusCode status, const TString& sessionId, NYql::TIssues issues)
+        TEvDelayRequestResponse(Ydb::StatusIds::StatusCode status, const TRequestKey& requestKey, NYql::TIssues issues)
             : Status(status)
-            , SessionId(sessionId)
+            , RequestKey(requestKey)
             , Issues(std::move(issues))
         {
         }
 
         const Ydb::StatusIds::StatusCode Status;
-        const TString SessionId;
+        const TRequestKey RequestKey;
         const NYql::TIssues Issues;
     };
 
     struct TEvStartRequestResponse: public NActors::TEventLocal<TEvStartRequestResponse, EvStartRequestResponse> {
-        TEvStartRequestResponse(Ydb::StatusIds::StatusCode status, ui32 nodeId, const TString& sessionId, NYql::TIssues issues)
+        TEvStartRequestResponse(Ydb::StatusIds::StatusCode status, ui32 nodeId, const TRequestKey& requestKey, NYql::TIssues issues)
             : Status(status)
             , NodeId(nodeId)
-            , SessionId(sessionId)
+            , RequestKey(requestKey)
             , Issues(std::move(issues))
         {
         }
 
         const Ydb::StatusIds::StatusCode Status;
         const ui32 NodeId;
-        const TString SessionId;
+        const TRequestKey RequestKey;
         const NYql::TIssues Issues;
     };
 
     struct TEvCleanupRequestsResponse: public NActors::TEventLocal<TEvCleanupRequestsResponse, EvCleanupRequestsResponse> {
-        TEvCleanupRequestsResponse(Ydb::StatusIds::StatusCode status, const std::vector<TString>& sesssionIds, NYql::TIssues issues)
+        TEvCleanupRequestsResponse(Ydb::StatusIds::StatusCode status, const std::vector<TRequestKey>& requestKeys, NYql::TIssues issues)
             : Status(status)
-            , SesssionIds(sesssionIds)
+            , RequestKeys(requestKeys)
             , Issues(std::move(issues))
         {
         }
 
         const Ydb::StatusIds::StatusCode Status;
-        const std::vector<TString> SesssionIds;
+        const std::vector<TRequestKey> RequestKeys;
         const NYql::TIssues Issues;
     };
 };

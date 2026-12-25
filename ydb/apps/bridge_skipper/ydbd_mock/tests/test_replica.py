@@ -47,6 +47,26 @@ class ReplicaAtomicityTest(unittest.TestCase):
             self.assertFalse(replica.detached)
             self.assertEqual(replica.prepared.proposal_id, "pending")
 
+    def test_force_rejects_zero_generation_before_replacing_snapshot(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "replica.json")
+            replica = Replica(2, path)
+            valid = replica.state.copy()
+            valid.generation = 1
+            replica.force(valid, detached=True)
+
+            invalid = valid.copy()
+            invalid.generation = 0
+            with self.assertRaisesRegex(ValueError, "generation"):
+                replica.force(invalid, detached=False)
+            self.assertEqual(replica.state, valid)
+            self.assertTrue(replica.detached)
+
+            reloaded = Replica(2, path)
+            self.assertTrue(reloaded.load())
+            self.assertEqual(reloaded.state, valid)
+            self.assertTrue(reloaded.detached)
+
     def test_failed_reset_preserves_current_snapshot(self):
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "replica.json")

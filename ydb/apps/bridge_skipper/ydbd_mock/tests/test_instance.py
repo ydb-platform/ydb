@@ -18,14 +18,20 @@ from ydb.public.api.protos.draft import ydb_bridge_pb2
 class PersistentPilePathsTest(unittest.IsolatedAsyncioTestCase):
     async def test_existing_literal_replica_paths_still_load(self):
         with tempfile.TemporaryDirectory() as root:
-            names = ["pile%1", "pile one", "пайл"]
-            for name in names:
-                Replica(len(names), os.path.join(root, name, "replica.json")).set_detached(True)
+            generations = {"pile%1": 2, "pile one": 3, "пайл": 4}
+            names = list(generations)
+            for name, generation in generations.items():
+                state = model.initial_state(len(names))
+                state.generation = generation
+                replica = Replica(len(names), os.path.join(root, name, "replica.json"))
+                replica.force(state, detached=True)
             cluster = LiveCluster(topology=Topology.with_free_ports(names, 1), state_root=root)
             try:
                 await cluster.start()
-                for name in names:
-                    self.assertTrue((await cluster.state(name))["detached"])
+                for name, generation in generations.items():
+                    state = await cluster.state(name)
+                    self.assertTrue(state["detached"], name)
+                    self.assertEqual(state["generation"], generation, name)
             finally:
                 await cluster.stop()
 

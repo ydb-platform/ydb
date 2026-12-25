@@ -1066,8 +1066,12 @@ class Validator(_Validator):
         super(Validator, self).__init__(schema, format_checker=format_checker)
 
 
-def default_validator():
-    return Validator(copy.deepcopy(TEMPLATE_SCHEMA))
+def default_validator(extra_sections=None):
+    """Validate the template and any extra sections supplied as {section_name: JSON schema}."""
+    schema = copy.deepcopy(TEMPLATE_SCHEMA)
+    if extra_sections:
+        schema.setdefault("allOf", []).append({"properties": copy.deepcopy(extra_sections)})
+    return Validator(schema)
 
 
 def validate(template):

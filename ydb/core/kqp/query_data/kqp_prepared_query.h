@@ -201,6 +201,7 @@ private:
         EBatchMode BatchMode = EBatchMode::None;
         bool UnexpectedReadOp = false;
         bool UnexpectedWriteOp = false;
+        bool HasUnsafeTruncate = false;
     };
     std::optional<TProperties> Properties;
 
@@ -224,6 +225,10 @@ public:
 
     const TQueryTableAccess& GetTableAccess() const;
     bool IsBatchQuery() const;
+
+    bool HasUnsafeTruncate() const {
+        return Properties && Properties->HasUnsafeTruncate;
+    }
 
     const TKqpPhyTxHolder::TConstPtr& GetPhyTx(ui32 idx) const;
     TKqpPhyTxHolder::TConstPtr GetPhyTxOrEmpty(ui32 idx) const;

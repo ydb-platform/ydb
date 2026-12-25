@@ -2728,7 +2728,14 @@ private:
         const TStringBuf dataSinkCategory = sink.DataSink().Cast<TCoDataSink>().Category();
         if (dataSinkCategory == KqpTableTruncateSinkName) {
             const auto settings = sink.Settings().Cast<TKqpTableTruncateSettings>();
-            protoSink->MutableInternalSink()->MutableTableTruncateSettings()->SetTablePath(settings.TablePath().StringValue());
+            const auto& meta = TablesData->ExistingTable(Cluster, settings.TablePath().Value()).Metadata;
+            YQL_ENSURE(meta);
+            auto* truncate = protoSink->MutableInternalSink()->MutableTableTruncateSettings();
+            // The resolved path includes the session directory for a temporary table.
+            truncate->SetTablePath(meta->Name);
+            if (meta->Kind == EKikimrTableKind::Datashard && !meta->IsIndexImplTable) {
+                FillTableId(*meta, *truncate->MutableTable());
+            }
         } else if (IsTableSink(dataSinkCategory)) {
             auto settings = sink.Settings().Maybe<TKqpTableSinkSettings>();
             YQL_ENSURE(settings, "Unsupported sink type");

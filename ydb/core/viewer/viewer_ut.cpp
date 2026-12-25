@@ -3148,7 +3148,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
     }
 
     // Returns the only tenant of /viewer/tenantinfo?storage=true, with the domain description patched by `fill`
-    NJson::TJsonValue GetTenantInfoWithDomainDescription(std::function<void(NKikimrSubDomains::TDomainDescription&)> fill) {
+    NJson::TJsonValue GetTenantInfoWithDomainDescription(std::function<void(NKikimrSubDomains::TDomainDescription&)> fill,
+            std::optional<ui64> keyValueStorage = {}) {
         TPortManager tp;
         auto settings = TServerSettings(tp.GetPort(2134))
                 .SetNodeCount(1)
@@ -3170,6 +3171,18 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 domain->ClearDomainState();
                 domain->ClearDatabaseQuotas();
                 fill(*domain);
+            } else if (keyValueStorage && ev->GetTypeRewrite() == TEvHive::EvResponseHiveDomainStats) {
+                auto& record = ev->Get<TEvHive::TEvResponseHiveDomainStats>()->Record;
+                record.ClearDomainStats();
+                auto* root = record.AddDomainStats();
+                root->SetShardId(NKikimr::Tests::SchemeRoot);
+                root->SetPathId(1);
+                root->SetKeyValueStorage(*keyValueStorage);
+                root->MutableMetrics()->SetStorage(*keyValueStorage + 1000);
+                auto* other = record.AddDomainStats();
+                other->SetShardId(NKikimr::Tests::SchemeRoot);
+                other->SetPathId(2);
+                other->SetKeyValueStorage(999);
             }
             return TTestActorRuntime::EEventAction::PROCESS;
         });
@@ -3226,6 +3239,35 @@ Y_UNIT_TEST_SUITE(Viewer) {
         } else {
             UNIT_ASSERT_C(!tablesStorage.Has("HardQuota"), tablesStorage.GetStringRobust());
         }
+    }
+
+    Y_UNIT_TEST(TenantInfoKeyValueStorage)
+    {
+        constexpr ui64 recordBytes = 1ULL << 40;
+        const NJson::TJsonValue tenant = GetTenantInfoWithDomainDescription([](NKikimrSubDomains::TDomainDescription& domain) {
+            AddStoragePools(domain, {"hdd"});
+            domain.MutableDiskSpaceUsage()->MutableTables()->SetTotalSize(0);
+        }, recordBytes);
+
+        UNIT_ASSERT_VALUES_EQUAL(tenant["TablesStorage"].GetArray().size(), 1);
+        CheckTablesStorage(tenant, "HDD", recordBytes, 0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(tenant["KeyValueStorage"].GetString(), ToString(recordBytes));
+    }
+
+    Y_UNIT_TEST(TenantInfoKeyValueStorageWithTablesAndTopics)
+    {
+        const NJson::TJsonValue tenant = GetTenantInfoWithDomainDescription([](NKikimrSubDomains::TDomainDescription& domain) {
+            AddStoragePools(domain, {"ssd", "hdd"});
+            AddPoolUsage(domain, "ssd", 100);
+            AddPoolUsage(domain, "hdd", 50);
+            domain.MutableDiskSpaceUsage()->MutableTopics()->SetDataSize(30);
+            domain.MutableDiskSpaceQuotaUsage()->AddEntries()->SetUsage(180);
+        }, 42);
+
+        UNIT_ASSERT_VALUES_EQUAL(tenant["TablesStorage"].GetArray().size(), 2);
+        CheckTablesStorage(tenant, "SSD", 172, 0, 0);
+        CheckTablesStorage(tenant, "HDD", 50, 0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(tenant["DiskSpaceQuotaUsage"]["Entries"][0]["Usage"].GetString(), "180");
     }
 
     Y_UNIT_TEST(TenantInfoDomainStateAndDiskSpaceQuotaUsage)

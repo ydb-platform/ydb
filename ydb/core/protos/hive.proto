@@ -318,6 +318,8 @@ message THiveDomainStats {
     optional NKikimrTabletBase.TMetrics Metrics = 4;
     repeated uint32 NodeIds = 5;
     optional uint32 AliveNodes = 6;
+    // Live record bytes of standalone KeyValue leaders in this domain.
+    optional uint64 KeyValueStorage = 7;
 }
 
 message TEvResponseHiveDomainStats {

@@ -119,6 +119,7 @@ protected:
     std::optional<ui32> LevelMemory;
     std::optional<ui32> LevelNetwork;
     std::optional<ui32> LevelStorage;
+    ui64 LastStorageUser = 0;
     std::optional<ui32> LevelIops;
     THashMap<std::pair<TChannel, TGroupId>, ui32> LevelReadThroughput;
     THashMap<std::pair<TChannel, TGroupId>, ui32> LevelWriteThroughput;

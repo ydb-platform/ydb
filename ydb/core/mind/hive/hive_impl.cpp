@@ -2818,6 +2818,7 @@ void THive::Handle(TEvHive::TEvRequestHiveDomainStats::TPtr& ev) {
         THashSet<TNodeId> NodeIds;
         ui32 AliveNodes = 0;
         TMetrics Metrics;
+        ui64 KeyValueStorage = 0;
     };
 
     THashMap<TSubDomainKey, TSubDomainStats> subDomainStats;
@@ -2829,6 +2830,10 @@ void THive::Handle(TEvHive::TEvRequestHiveDomainStats::TPtr& ev) {
         stats.StateCounter[tablet.GetVolatileState()]++;
         if (ev->Get()->Record.GetReturnMetrics()) {
             stats.Metrics += tablet.GetResourceValues();
+            // PersQueue also uses the KV engine, but its data is already counted in topic stats.
+            if (tablet.Type == TTabletTypes::KeyValue && !tablet.IsDeleting() && !tablet.SeizedByChild) {
+                stats.KeyValueStorage += tablet.GetResourceValues().StorageUser;
+            }
         }
     }
 
@@ -2852,6 +2857,7 @@ void THive::Handle(TEvHive::TEvRequestHiveDomainStats::TPtr& ev) {
         domainStats.SetPathId(pr1.first.second);
         if (ev->Get()->Record.GetReturnMetrics()) {
             pr1.second.Metrics.ToProto(domainStats.MutableMetrics());
+            domainStats.SetKeyValueStorage(pr1.second.KeyValueStorage);
         }
         for (const auto& pr2 : pr1.second.StateCounter) {
             auto& stateStats = *domainStats.AddStateStats();
@@ -3883,6 +3889,7 @@ void THive::AggregateMetricsDiff(TMetrics& aggregate, const TMetrics& before, co
     AggregateDiff<&TMetrics::Memory>(aggregate, before, after, tablet->GetLeader().Id, "memory");
     AggregateDiff<&TMetrics::Network>(aggregate, before, after, tablet->GetLeader().Id, "network");
     AggregateDiff<&TMetrics::Counter>(aggregate, before, after, tablet->GetLeader().Id, "counter");
+    // StorageUser is measured usage only. New tablets must not inherit it from type or object averages.
     AggregateDiff<&TMetrics::Storage>(aggregate, before, after, tablet->GetLeader().Id, "storage");
     AggregateDiff<&TMetrics::ReadThroughput>(aggregate, before, after, tablet->GetLeader().Id, "read");
     AggregateDiff<&TMetrics::WriteThroughput>(aggregate, before, after, tablet->GetLeader().Id, "write");

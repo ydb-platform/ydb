@@ -182,6 +182,7 @@ TMetrics& TMetrics::operator+=(const TMetrics& other) {
     Network += other.Network;
     Counter += other.Counter;
     Storage += other.Storage;
+    StorageUser += other.StorageUser;
     ReadThroughput += other.ReadThroughput;
     WriteThroughput += other.WriteThroughput;
     ReadIops += other.ReadIops;
@@ -205,6 +206,9 @@ void TMetrics::ToProto(NKikimrTabletBase::TMetrics* proto) const {
     }
     if (Storage) {
         proto->SetStorage(Storage);
+    }
+    if (StorageUser) {
+        proto->SetStorageUser(StorageUser);
     }
     if (ReadThroughput) {
         proto->SetReadThroughput(ReadThroughput);

@@ -6,6 +6,7 @@
 #include <ydb/core/protos/counters_datashard.pb.h>
 #include <ydb/core/protos/counters_hive.pb.h>
 #include <ydb/core/protos/counters_kesus.pb.h>
+#include <ydb/core/protos/counters_keyvalue.pb.h>
 #include <ydb/core/graph/shard/protos/counters_shard.pb.h>
 
 namespace NKikimr {
@@ -35,6 +36,12 @@ THolder<TTabletCountersBase> CreateAppCountersByTabletType(TTabletTypes::EType t
             NKesus::ESimpleCounters_descriptor,
             NKesus::ECumulativeCounters_descriptor,
             NKesus::EPercentileCounters_descriptor
+        >>();
+    case TTabletTypes::KeyValue:
+        return MakeHolder<TAppProtobufTabletCounters<
+            NKeyValue::ESimpleCounters_descriptor,
+            NKeyValue::ECumulativeCounters_descriptor,
+            NKeyValue::EPercentileCounters_descriptor
         >>();
     case TTabletTypes::GraphShard:
         return MakeHolder<TAppProtobufTabletCounters<

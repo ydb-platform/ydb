@@ -13,6 +13,8 @@ Run directory (YDBD_MOCK_RUN_DIR, default ~/ydbd_mock_work/run):
 """
 import argparse
 import asyncio
+import fcntl
+import functools
 import hashlib
 import heapq
 import ipaddress
@@ -349,6 +351,29 @@ def _print(obj) -> None:
     sys.stdout.flush()
 
 
+def _serialize_macros(command):
+    """Keep journal changes and their effects together across CLI and HTTP invocations."""
+    @functools.wraps(command)
+    def locked(cluster, *args, **kwargs):
+        # Lock the stable run directory, since each save replaces the journal inode.
+        try:
+            fd = os.open(cluster.run, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as e:
+            raise SupervisorError("cannot open run directory: %s" % e) from e
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as e:
+                raise SupervisorError("another fault journal operation is in progress; retry later") from e
+            except OSError as e:
+                raise SupervisorError("cannot lock run directory: %s" % e) from e
+            return command(cluster, *args, **kwargs)
+        finally:
+            os.close(fd)
+
+    return locked
+
+
 def cmd_up(cluster: Cluster, args) -> int:
     """Start a cluster, rolling back only this invocation's children on any startup failure."""
     run = cluster.run
@@ -365,6 +390,14 @@ def cmd_up(cluster: Cluster, args) -> int:
             control_base_port=args.control_base_port, grpc_base_port=args.grpc_base_port)
     from ydb.apps.bridge_skipper.ydbd_mock.lib import instance
     instance.apply_overrides(topology, args.set or [])
+    if not os.path.exists(run):
+        _check_stopped(cluster, topology)
+        os.makedirs(run, exist_ok=True)
+    return _start_cluster(cluster, args, topology)
+
+
+def _check_stopped(cluster: Cluster, topology: Topology) -> None:
+    cluster._topo = None
     if os.path.exists(cluster.path("topology.yaml")):
         piles_to_check = cluster.piles()
     else:
@@ -374,7 +407,11 @@ def cmd_up(cluster: Cluster, args) -> int:
         if cluster.alive(name):
             raise SupervisorError("pile %s is already running (pid %s); run `cluster down` first" % (
                 name, cluster.pid(name)))
-    os.makedirs(run, exist_ok=True)
+
+
+@_serialize_macros
+def _start_cluster(cluster: Cluster, args, topology: Topology) -> int:
+    _check_stopped(cluster, topology)
     for sub in ("pids", "logs", "state"):
         os.makedirs(cluster.path(sub), exist_ok=True)
     if args.fresh:
@@ -571,7 +608,12 @@ def _scenario(cluster: Cluster, name: str, pile: str, **detail) -> None:
             continue
 
 
+@_serialize_macros
 def revive_pile(cluster: Cluster, pile: str) -> None:
+    _revive_locked(cluster, pile)
+
+
+def _revive_locked(cluster: Cluster, pile: str) -> None:
     if cluster.alive(pile):
         pid = cluster.pid(pile)
         _signal(pid, signal.SIGCONT)
@@ -695,6 +737,7 @@ def _groups(spec: str, piles: typing.Sequence[str]) -> typing.List[typing.List[s
     return groups
 
 
+@_serialize_macros
 def cmd_partition(cluster: Cluster, args) -> int:
     groups = _groups(args.spec, cluster.piles())
     progress = _MutationReport("partition", cluster.piles())
@@ -717,6 +760,7 @@ def cmd_partition(cluster: Cluster, args) -> int:
     return 0
 
 
+@_serialize_macros
 def cmd_heal(cluster: Cluster, args) -> int:
     macros = cluster._macros()
     progress = _MutationReport("heal", cluster.piles())
@@ -744,6 +788,7 @@ def cmd_heal(cluster: Cluster, args) -> int:
     return 0
 
 
+@_serialize_macros
 def cmd_keeper_split(cluster: Cluster, args) -> int:
     pile = cluster.pile(args.pile)
     # what was already unavailable before the macro is not the macro's to undo
@@ -804,6 +849,7 @@ def cmd_settings(cluster: Cluster, args, path: str) -> int:
     return 0
 
 
+@_serialize_macros
 def reset_cluster(cluster: Cluster) -> dict:
     piles = cluster.piles()
     progress = _MutationReport("reset", piles)
@@ -812,7 +858,7 @@ def reset_cluster(cluster: Cluster) -> dict:
     try:
         for pile in piles:
             if not cluster.alive(pile):
-                progress.step("revive", pile, lambda: revive_pile(cluster, pile))
+                progress.step("revive", pile, lambda: _revive_locked(cluster, pile))
             else:
                 progress.step("revive", pile, lambda: _signal(cluster.pid(pile), signal.SIGCONT))
         # Freeze every source of new decisions before sampling. Previously committed traffic can still

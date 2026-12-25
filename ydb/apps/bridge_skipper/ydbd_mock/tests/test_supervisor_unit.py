@@ -315,6 +315,39 @@ class SupervisorRegressionTest(unittest.TestCase):
             self.assertEqual([body["label"] for _, body in calls],
                              ["mock-pile1-1", "mock-pile1-2", "mock-pile1-3"])
 
+    def test_heal_during_revive_retries_after_replay(self):
+        with tempfile.TemporaryDirectory() as run, mock.patch.object(supervisor, "_scenario"):
+            Topology(["pile1", "pile2"], 3).save(os.path.join(run, "topology.yaml"))
+            reviver = supervisor.Cluster(run)
+            healer = supervisor.Cluster(run)
+            split = [{"kind": "keeper_split", "pile": "pile1", "already": []}]
+            reviver._save_macros(split)
+            reviver.alive = lambda pile: False
+            reviver.spawn = mock.Mock()
+            healer.alive = lambda pile: pile == "pile1"
+            unavailable = set()
+
+            def request(pile, method, path, body):
+                if path == "/control":
+                    if body.get("all"):
+                        unavailable.update(node.label for node in healer.topology.pile(pile).nodes)
+                    elif not body["on"]:
+                        unavailable.remove(body["label"])
+                return {}
+
+            def wait(piles, procs):
+                with self.assertRaisesRegex(supervisor.SupervisorError, "retry later"):
+                    supervisor.cmd_heal(healer, argparse.Namespace())
+                self.assertEqual(healer._macros(), split)
+
+            reviver.request = healer.request = request
+            reviver.wait_responsive = wait
+            supervisor.revive_pile(reviver, "pile1")
+            self.assertEqual(len(unavailable), 3)
+            self.assertEqual(supervisor.cmd_heal(healer, argparse.Namespace()), 0)
+            self.assertFalse(unavailable)
+            self.assertEqual(healer._macros(), [])
+
     def test_revive_validates_macros_before_spawn_and_retries_after_repair(self):
         with tempfile.TemporaryDirectory() as run:
             Topology(["pile1", "pile2"], 3).save(os.path.join(run, "topology.yaml"))
@@ -563,6 +596,9 @@ class SupervisorRegressionTest(unittest.TestCase):
 
         calls = []
         cluster = FakeCluster()
+        run = tempfile.TemporaryDirectory()
+        self.addCleanup(run.cleanup)
+        cluster.run = run.name
         with mock.patch.object(supervisor, "_signal"), mock.patch.object(supervisor, "_scenario"):
             with self.assertRaisesRegex(supervisor.SupervisorError, "lost prepare reply"):
                 supervisor.cmd_reset(cluster, argparse.Namespace())
@@ -592,6 +628,9 @@ class SupervisorRegressionTest(unittest.TestCase):
 
         calls = []
         cluster = FakeCluster()
+        run = tempfile.TemporaryDirectory()
+        self.addCleanup(run.cleanup)
+        cluster.run = run.name
         with mock.patch.object(supervisor, "_signal"), mock.patch.object(supervisor, "_scenario"), mock.patch.object(
                 supervisor, "_print"):
             with self.assertRaisesRegex(supervisor.SupervisorError, "could not resume piles"):

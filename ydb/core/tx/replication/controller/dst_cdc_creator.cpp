@@ -250,11 +250,12 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         }
 
         TString error;
-        if (!Cdc.CheckStream(record, SchemeShardId, Owner, error)) {
+        auto failure = ECdcCreateFailure::Other;
+        if (!Cdc.CheckStream(record, SchemeShardId, Owner, error, failure)) {
             const auto createTxId = record.GetPathDescription().GetSelf().GetCreateTxId();
             const bool otherCreator = !Cdc.AttachExisting && createTxId && createTxId != Cdc.InitialCreateTxId;
             return Error(NKikimrScheme::StatusPreconditionFailed, error,
-                otherCreator ? ECdcCreateFailure::StreamAbsent : ECdcCreateFailure::Other);
+                otherCreator ? ECdcCreateFailure::StreamAbsent : failure);
         }
 
         DescribeCdc(EPath::Topic);

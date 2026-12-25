@@ -169,6 +169,7 @@ bool TTargetCdcTopic::HandleCreateFailure(ECdcCreateFailure failure, const TActo
             SetStreamState(EStreamState::Removing);
         }
         break;
+    case ECdcCreateFailure::IncompatibleStream:
     case ECdcCreateFailure::StreamAbsent: {
         const auto* replication = GetReplication();
         const bool stoppingForDone = replication->GetDesiredState() == TReplication::EState::Done

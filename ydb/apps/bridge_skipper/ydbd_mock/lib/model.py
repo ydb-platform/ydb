@@ -188,6 +188,9 @@ class ClusterState:
             op = self.pending_pile_operation
             if op.get("kind") not in ("ADD", "REMOVE") or not isinstance(op.get("pile_name"), str):
                 raise ValueError("invalid pending pile operation")
+            operation_id = op.get("operation_id")
+            if type(operation_id) is not int or not 0 < operation_id <= self.revision:
+                raise ValueError("invalid pending pile operation ID")
         for index in self.sync:
             if not 0 <= index < n:
                 raise ValueError("sync record for pile %d is out of range" % index)

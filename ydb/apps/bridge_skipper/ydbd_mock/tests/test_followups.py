@@ -22,6 +22,24 @@ class DueTest(unittest.TestCase):
     def test_nothing_due_in_a_healthy_cluster(self):
         self.assertEqual(due(st([S, S, S])), [])
 
+    def test_restored_pile_operation_requires_a_valid_id(self):
+        for kind, stored in (("add", Stored.INACTIVE), ("remove", D)):
+            state = lifecycle.start(st([S, stored]), kind, "b", ["a", "b"])
+            snapshot = model.derive_metadata(state).to_json()
+            restored = ClusterState.from_json(snapshot)
+            restored.validate(2)
+            self.assertEqual(due(restored), due(state))
+
+            op = snapshot["pending_pile_operation"]
+            del op["operation_id"]
+            with self.assertRaisesRegex(ValueError, "operation ID"):
+                ClusterState.from_json(snapshot).validate(2)
+            for invalid in (None, True, "1", 0, restored.revision + 1):
+                with self.subTest(kind=kind, invalid=invalid):
+                    op["operation_id"] = invalid
+                    with self.assertRaisesRegex(ValueError, "operation ID"):
+                        ClusterState.from_json(snapshot).validate(2)
+
     def test_pile_timer_belongs_to_one_operation(self):
         names = ["a", "b"]
         state = st([S, Stored.INACTIVE])

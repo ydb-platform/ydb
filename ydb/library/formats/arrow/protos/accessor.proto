@@ -104,6 +104,7 @@ message TDictionaryAccessor {
 message TAdditionalAccessorData {
     oneof Accessor {
         TDictionaryAccessor DictionaryAccessorData = 1;
+        TSubColumnsAccessorData SubColumnsAccessorData = 2;
     }
 }
 
@@ -119,4 +120,100 @@ message TSubColumnsAccessor {
     repeated TColumn KeyColumns = 3;
     repeated TColumn OtherColumns = 4;
     optional uint32 OtherRecordsCount = 5;
+}
+
+// New-format diagrams below: hex tags, V(x) = varint, PB(x) = protobuf bytes.
+// Optional fields may be absent; the illustrated protobuf field order is not required.
+// Payload: [header_size:u32le][header: header_size bytes][encoded body].
+// Header PB: [08 V(version)][10 V(type)][18 V(dense)][20 V(count)][28 V(raw)][encoding].
+// The prefix and header are uncompressed. Logical row count and codec come from the chunk context.
+// ValueType: 0=BinaryJson, 1=Double, 2=Bool, 3=String.
+// DenseEncodingVersion: 0=Arrow IPC; 1=dense binary/string Plain or Dictionary.
+// RecordsCount counts present path values (including JSON null); RawBytes counts value bytes before encoding.
+//
+// TPlain: empty message, parent selector [52][00].
+// Body: v0 [IPC(values)]; v1 [dense binary/string values].
+// TSparsed: empty message, parent selector [5A][00].
+// Body: [one IPC batch: index:uint32, value:ValueType]; omitted rows are null. Dense version is 0.
+// TDictionary PB: [08 V(DictionaryBlobSize)][10 V(PositionsBlobSize)]; parent wraps it as [62 V(len) PB].
+// Body v0: [dictionary IPC][positions IPC].
+// Body v1: [dictionary_count:u32le][dense dictionary][dense positions].
+//          <------------ DictionaryBlobSize ------><PositionsBlobSize>
+// Both sizes exclude the outer header/prefix; v1 dictionary size includes its count prefix.
+message TSubColumnPayloadHeader {
+    optional uint32 FormatVersion = 1 [default = 1];
+    optional uint32 ValueType = 2;
+    optional uint32 DenseEncodingVersion = 3 [default = 0];
+    optional uint32 RecordsCount = 4;
+    optional uint32 RawBytes = 5;
+
+    message TPlain {
+    }
+
+    message TSparsed {
+    }
+
+    message TDictionary {
+        optional uint32 DictionaryBlobSize = 1;
+        optional uint32 PositionsBlobSize = 2;
+    }
+
+    oneof Encoding {
+        TPlain Plain = 10;
+        TSparsed Sparsed = 11;
+        TDictionary Dictionary = 12;
+    }
+}
+
+// Payload: [header_size:u32le][header: header_size bytes][record_idx IPC][key IPC][value IPC].
+//                                                      RecordIndicesSize KeysSize ValuesSize
+// Header PB: [08 V(version)][10 V(count)][18 V(indices_size)][20 V(keys_size)][28 V(values_size)]
+//            [32 V(len) PB(PathStats)]*.
+// Arrays: record_idx:uint32, key:uint32, value:binary(BinaryJson), each of length RecordsCount.
+// RecordsCount counts triples, not JSON documents. Sizes include IPC framing/padding and compression,
+// excluding the common header/prefix. Header and prefix are uncompressed.
+//
+// TPathStats PB: [08 V(RecordsCount)][10 V(RawBytes)].
+// PathStats[i] <-> OtherSubColumns[i] <-> local key i.
+// Count = present path values; raw = sum of value byte sizes before array serialization.
+message TOthersPayloadHeader {
+    optional uint32 FormatVersion = 1 [default = 1];
+    optional uint32 RecordsCount = 2;
+    optional uint32 RecordIndicesSize = 3;
+    optional uint32 KeysSize = 4;
+    optional uint32 ValuesSize = 5;
+
+    message TPathStats {
+        optional uint32 RecordsCount = 1;
+        optional uint32 RawBytes = 2;
+    }
+
+    repeated TPathStats PathStats = 6;
+}
+
+// External chunk metadata, stored in TAdditionalAccessorData.SubColumnsAccessorData:
+// [08 V(version)][12 V(len) PB(TKeySubColumn)]*[1A V(len) PB(TOtherSubColumn)]*.
+// Chunk payload: [key payload 0] ... [key payload K-1][optional others payload].
+// Path names come from GlobalDictionary; others starts after sum(KeySubColumns.Size).
+//
+// TKeySubColumn PB: [08 V(GlobalPathId)][10 V(Size)].
+// Size covers [header_size:u32le][PB TSubColumnPayloadHeader][encoded body].
+// Offset = chunk start + sum(Size of preceding KeySubColumns).
+// TOtherSubColumn PB: [08 V(GlobalPathId)].
+// OtherSubColumns[i].GlobalPathId -> path name; i -> local key in the shared others arrays.
+// The path has no separate value payload; its statistics are in PathStats[i].
+message TSubColumnsAccessorData {
+    optional uint32 FormatVersion = 1 [default = 1];
+
+    message TKeySubColumn {
+        optional uint64 GlobalPathId = 1;
+        optional uint32 Size = 2;
+    }
+
+    message TOtherSubColumn {
+        optional uint64 GlobalPathId = 1;
+    }
+
+    repeated TKeySubColumn KeySubColumns = 2;
+    repeated TOtherSubColumn OtherSubColumns = 3;
 }

@@ -21,6 +21,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import typing
 import urllib.error
@@ -281,13 +282,50 @@ class Cluster:
     def _macros(self) -> typing.List[dict]:
         try:
             with open(self.path("macros.json")) as f:
-                return json.load(f)
-        except (OSError, ValueError):
+                macros = json.load(f)
+        except FileNotFoundError:
             return []
+        except (OSError, ValueError) as e:
+            raise SupervisorError("cannot read macros.json: %s" % e) from e
+
+        # Validate the entire undo log before heal changes any links or faults.
+        if not isinstance(macros, list):
+            raise SupervisorError("invalid macros.json: expected a list")
+        for index, macro in enumerate(macros):
+            try:
+                self._validate_macro(macro)
+            except SupervisorError as e:
+                raise SupervisorError("invalid macros.json entry %d: %s" % (index, e)) from e
+        return macros
+
+    def _validate_macro(self, macro: dict) -> None:
+        if not isinstance(macro, dict):
+            raise SupervisorError("expected an object")
+        if macro.get("kind") == "partition" and isinstance(macro.get("spec"), str):
+            _groups(macro["spec"], self.piles())
+        elif macro.get("kind") == "keeper_split":
+            pile = self.pile(macro.get("pile"))
+            labels = {node.label for node in self.topology.pile(pile).nodes}
+            already = macro.get("already")
+            if not isinstance(already, list) or not all(isinstance(label, str) and label in labels for label in already):
+                raise SupervisorError("invalid keeper_split snapshot")
+        else:
+            raise SupervisorError("invalid macro kind or partition spec")
 
     def _save_macros(self, macros: typing.List[dict]) -> None:
-        with open(self.path("macros.json"), "w") as f:
-            json.dump(macros, f)
+        fd, tmp = tempfile.mkstemp(prefix=".macros.", dir=self.run)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(macros, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path("macros.json"))
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def record_macro(self, entry: dict) -> None:
         macros = self._macros()

@@ -317,6 +317,74 @@ class SupervisorRegressionTest(unittest.TestCase):
             self.assertEqual([body["label"] for _, body in calls],
                              ["mock-pile1-1", "mock-pile1-2", "mock-pile1-3"])
 
+    def test_interrupted_macro_write_preserves_keeper_split_for_heal(self):
+        with tempfile.TemporaryDirectory() as run:
+            topology = Topology(["pile1", "pile2"], 3)
+            topology.save(os.path.join(run, "topology.yaml"))
+            labels = [node.label for node in topology.pile("pile1").nodes]
+            cluster = supervisor.Cluster(run)
+            saved = [{"kind": "keeper_split", "pile": "pile1", "already": labels[:1]}]
+            cluster._save_macros(saved)
+            files = set(os.listdir(run))
+
+            def interrupt(data, stream):
+                stream.write("[")
+                raise OSError("interrupted write")
+
+            with mock.patch.object(supervisor.json, "dump", side_effect=interrupt):
+                with self.assertRaisesRegex(OSError, "interrupted write"):
+                    cluster.record_macro({"kind": "partition", "spec": "pile1|pile2"})
+
+            self.assertEqual(set(os.listdir(run)), files)
+            recovered = supervisor.Cluster(run)
+            self.assertEqual(recovered._macros(), saved)
+            recovered.live_piles = lambda: ["pile1"]
+            recovered.alive = lambda pile: True
+            unavailable = dict.fromkeys(labels, True)
+
+            def request(pile, method, path, body):
+                if path == "/control":
+                    unavailable[body["label"]] = body["on"]
+                return {}
+
+            recovered.request = request
+            with mock.patch.object(supervisor, "_scenario"):
+                with mock.patch.object(supervisor.os, "replace", side_effect=OSError("replace failed")):
+                    with self.assertRaisesRegex(supervisor.PartialMutationError, "replace failed"):
+                        supervisor.cmd_heal(recovered, argparse.Namespace())
+                self.assertEqual(recovered._macros(), saved)
+                self.assertEqual(set(os.listdir(run)), files)
+                self.assertEqual(supervisor.cmd_heal(recovered, argparse.Namespace()), 0)
+            self.assertEqual(unavailable, {label: label == labels[0] for label in labels})
+            self.assertEqual(recovered._macros(), [])
+
+    def test_heal_rejects_corrupt_macro_log_before_changing_faults(self):
+        with tempfile.TemporaryDirectory() as run:
+            Topology(["pile1", "pile2"], 3).save(os.path.join(run, "topology.yaml"))
+            cluster = supervisor.Cluster(run)
+            self.assertEqual(cluster._macros(), [])
+            cluster.live_piles = lambda: ["pile1"]
+            cluster.request = mock.Mock(return_value={})
+            path = cluster.path("macros.json")
+            with mock.patch("builtins.open", side_effect=PermissionError("read denied")):
+                with self.assertRaisesRegex(supervisor.SupervisorError, "read denied"):
+                    cluster._macros()
+            for damaged in (
+                "[", "{}", "[null]", '[{"kind":"keeper_split"}]',
+                '[{"kind":"keeper_split","pile":"pile1","already":"bad"}]',
+                '[{"kind":"partition","spec":"pile1|pile2"},{"kind":"unknown"}]',
+                '[{"kind":"partition","spec":"pile1"}]',
+            ):
+                with self.subTest(damaged=damaged):
+                    with open(path, "w") as f:
+                        f.write(damaged)
+                    with mock.patch.object(supervisor, "_scenario"):
+                        with self.assertRaisesRegex(supervisor.SupervisorError, "macros.json"):
+                            supervisor.cmd_heal(cluster, argparse.Namespace())
+                    cluster.request.assert_not_called()
+                    with open(path) as f:
+                        self.assertEqual(f.read(), damaged)
+
     def test_failed_heal_preserves_macro_record_for_retry(self):
         with tempfile.TemporaryDirectory() as root:
             run = os.path.join(root, "run")

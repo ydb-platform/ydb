@@ -161,12 +161,24 @@ class SuccessEnvelopeTest(GrpcCase):
             response = await stub.FetchConfig(ydb_config_pb2.FetchConfigRequest(), timeout=2)
             self.assertEqual(response.operation.status, model.SUCCESS)
             result = operations.unpack(response.operation, ydb_config_pb2.FetchConfigResult)
-            return yaml.safe_load(result.config[0].config)["config"]["bridge_config"]
+            entry = result.config[0]
+            doc = yaml.safe_load(entry.config)
+            self.assertEqual(entry.identity.version, doc["metadata"]["version"])
+            return entry.identity.version, doc["config"]["bridge_config"]
 
-        self.assertEqual(await bridge_config(), {"piles": [{"name": "pile1"}], "enable_non_uniform_storage": True})
+        revision = c.inst("pile1").state.revision
+        enabled_version, enabled = await bridge_config()
+        self.assertEqual(enabled, {"piles": [{"name": "pile1"}], "enable_non_uniform_storage": True})
         status, body = await c.http("pile1", "POST", "/policies", {"enable_non_uniform_storage": False})
         self.assertEqual(status, 200, body)
-        self.assertEqual(await bridge_config(), {"piles": [{"name": "pile1"}]})
+        disabled_version, disabled = await bridge_config()
+        self.assertEqual(disabled, {"piles": [{"name": "pile1"}]})
+        self.assertNotEqual(disabled_version, enabled_version)
+
+        status, body = await c.http("pile1", "POST", "/policies", {"enable_non_uniform_storage": False})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(await bridge_config(), (disabled_version, disabled))
+        self.assertEqual(c.inst("pile1").state.revision, revision)
 
     async def test_fetch_config_returns_exactly_one_entry_with_valid_yaml(self):
         c = await self.make(piles=2, nodes=3)

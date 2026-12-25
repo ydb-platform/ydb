@@ -141,7 +141,9 @@ class ConfigServicer(_Servicer, ydb_config_v1_pb2_grpc.ConfigServiceServicer):
 
     async def FetchConfig(self, request, context):
         async def call():
-            version = self.inst.state.revision + 1
+            # The local storage policy changes the YAML independently of replicated state.
+            # Reserve two MainConfig identities per revision, shared by all responders.
+            version = 2 * self.inst.state.revision + 1 + int(self.inst.policies.enable_non_uniform_storage)
             config = config_yaml.render(self.inst.topo, version, self.inst.state, policies=self.inst.policies)
             entry = ydb_config_pb2.ConfigEntry(config=config)
             entry.identity.version = version

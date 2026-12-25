@@ -46,6 +46,8 @@ items:
       href: distributed-storage/ddisk.md
     - name: PersistentBuffer
       href: distributed-storage/persistent-buffer.md
+    - name: VDisk planned compaction
+      href: distributed-storage/vdisk-planned-compaction.md
     - name: VDisk space usage report
       href: vdisk-space-report.md
   - name: Metadata Distribution Subsystems

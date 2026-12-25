@@ -574,6 +574,53 @@ class PrepareSlotTest(ReplicationCase):
         self.assertFalse(outcome.ok)
 
 
+class HeartbeatOrderTest(unittest.IsolatedAsyncioTestCase):
+    async def test_pre_reset_ping_cannot_repopulate_peer_state(self):
+        inst = PileInstance(Topology(["a", "b"], 3), 0, InMemoryNetwork())
+
+        async def ping(peer, op, payload):
+            inst.reset_local(2)
+            return {"generation": 1, "ready": False}
+
+        with mock.patch.object(inst, "_call", ping):
+            await inst.heartbeat_once()
+        self.assertNotIn(1, inst.reach.last_ok)
+        self.assertNotIn(1, inst._peer_versions)
+
+    async def test_older_heartbeat_reply_cannot_overwrite_a_newer_observation(self):
+        inst = PileInstance(Topology(["a", "b"], 3), 0, InMemoryNetwork())
+
+        async def delayed_ping(peer, op, payload):
+            # Finish another round while the first reply is still in flight.
+            with mock.patch.object(inst, "_call", return_value={"generation": 2, "ready": True}):
+                await inst.heartbeat_once()
+            return {"generation": 1, "ready": False}
+
+        with mock.patch.object(inst, "_call", delayed_ping):
+            await inst.heartbeat_once()
+        self.assertTrue(inst.connected(1))
+        self.assertEqual(inst._peer_versions[1], (2, 0))
+
+    async def test_newer_round_supersedes_only_peers_that_replied(self):
+        inst = PileInstance(Topology(["a", "b", "c"], 3), 0, InMemoryNetwork())
+
+        async def newer_ping(peer, op, payload):
+            if peer == 2:
+                raise PeerError("unreachable")
+            return {"generation": 2, "ready": True}
+
+        async def older_ping(peer, op, payload):
+            if peer == 2:
+                with mock.patch.object(inst, "_call", newer_ping):
+                    await inst.heartbeat_once()
+            return {"generation": 1, "ready": True}
+
+        with mock.patch.object(inst, "_call", older_ping):
+            await inst.heartbeat_once()
+        self.assertEqual(inst._peer_versions, {1: (2, 0), 2: (1, 0)})
+        self.assertTrue(inst.connected(2))
+
+
 class LinkTest(ReplicationCase):
     def during_delay(self, callback):
         # Interleave the fault with delivery without changing the heartbeat timers.

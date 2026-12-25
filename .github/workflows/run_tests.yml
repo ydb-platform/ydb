@@ -286,7 +286,8 @@ jobs:
             echo "threads_count=$TEST_THREADS" >> $GITHUB_ENV
             echo "timeout=1200" >> $GITHUB_ENV
           elif [[ "${{ inputs.build_preset }}" == "release-asan" ]]; then
-            echo "threads_count=$(awk "BEGIN {x=$TEST_THREADS * 0.38; printf \"%.0f\", (x < 1 ? 1 : x)}")" >> $GITHUB_ENV
+            # PR-check asan used 64 threads; 32 is 50% of that count.
+            echo "threads_count=32" >> $GITHUB_ENV
             echo "timeout=1200" >> $GITHUB_ENV
           elif [[ "${{ inputs.build_preset }}" == "release-msan" ]]; then
             echo "threads_count=$(awk "BEGIN {x=$TEST_THREADS * 0.35; printf \"%.0f\", (x < 1 ? 1 : x)}")" >> $GITHUB_ENV
@@ -459,6 +460,7 @@ jobs:
           GIT_HTTP_LOW_SPEED_TIME: "60"
         with: &checkout_inputs
           ref: ${{ matrix.sha }}
+          fetch-depth: 2
       - name: Switch checkout route
         id: switch_checkout_route
         if: ${{ !cancelled() && steps.checkout.outcome == 'failure' && vars.GH_PROXY_URL != '' }}
@@ -549,7 +551,7 @@ jobs:
         uses: ./.github/actions/build_and_test_ya
         with:
           build_preset: ${{ inputs.build_preset }}
-          increment: false
+          increment: true
           build_target: ${{ inputs.test_targets }}
           run_tests: true
           test_retry_count: 3

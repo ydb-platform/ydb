@@ -79,7 +79,7 @@ namespace NActors {
         }
     }
 
-    IEventHandle* IEventHandle::Create(const TActorId& recipient, const TActorId& sender, IEventBase* ev,
+    IEventHandle* IEventHandle::New(const TActorId& recipient, const TActorId& sender, IEventBase* ev,
                                        TEventFlags flags, ui64 cookie, const TActorId* forwardOnNondelivery,
                                        NWilson::TTraceId traceId) {
         std::unique_ptr<IEventBase> owner(ev);

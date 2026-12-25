@@ -82,7 +82,7 @@ Y_UNIT_TEST_SUITE(BridgeStaticSyncerLifetime) {
         auto response = std::make_unique<NStorage::TEvNodeConfigInvokeOnRootResult>();
         response->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR);
         response->Record.SetErrorReason("group generation changed during retry");
-        env.Runtime->Send(IEventHandle::Create(commit->Sender, {}, response.release(), 0, commit->Cookie),
+        env.Runtime->Send(IEventHandle::New(commit->Sender, {}, response.release(), 0, commit->Cookie),
             commit->Sender.NodeId());
         env.Sim(TDuration::Seconds(1));
         UNIT_ASSERT_VALUES_EQUAL(getProgressTimestamp(), beforeStaleReply);

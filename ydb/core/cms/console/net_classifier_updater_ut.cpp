@@ -148,12 +148,12 @@ Y_UNIT_TEST_SUITE(TNetClassifierUpdaterTest) {
         NActors::TActorId proxyId = actorSystem.Register(proxy);
 
         actorSystem.Send(
-            NActors::IEventHandle::Create(proxyId, TActorId(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(netDataSourcePort)), 0, true
+            NActors::IEventHandle::New(proxyId, TActorId(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(netDataSourcePort)), 0, true
         );
 
         NActors::TActorId serverId = actorSystem.AllocateEdgeActor();
 
-        actorSystem.Send(NActors::IEventHandle::Create(proxyId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>(NETWORKS_URI, serverId)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::New(proxyId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>(NETWORKS_URI, serverId)), 0, true);
 
         TAutoPtr<NActors::IEventHandle> handle;
         NHttp::TEvHttpProxy::TEvHttpIncomingRequest* request = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(handle);
@@ -168,7 +168,7 @@ Y_UNIT_TEST_SUITE(TNetClassifierUpdaterTest) {
 
             const auto kind = static_cast<ui32>(NKikimrConsole::TConfigItem::NetClassifierDistributableConfigItem);
             actorSystem.Send(
-                IEventHandle::Create(MakeConfigsDispatcherID(sender.NodeId()), sender,
+                IEventHandle::New(MakeConfigsDispatcherID(sender.NodeId()), sender,
                     NActors::NewEvent<TEvConfigsDispatcher::TEvGetConfigRequest>(kind)
                 ));
 

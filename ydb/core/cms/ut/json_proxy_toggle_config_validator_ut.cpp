@@ -167,7 +167,7 @@ Y_UNIT_TEST_SUITE(TJsonProxyToggleConfigValidatorTest) {
             std::move(headers),
             "");
 
-        runtime.Send(NActors::IEventHandle::Create(probe, edge, NActors::NewEvent<NActors::NMon::TEvHttpInfo>(request)));
+        runtime.Send(NActors::IEventHandle::New(probe, edge, NActors::NewEvent<NActors::NMon::TEvHttpInfo>(request)));
 
         TAutoPtr<NActors::IEventHandle> handle;
         const auto response = runtime.GrabEdgeEventRethrow<TEvPrivate::TEvToggleRequestPrepared>(handle);
@@ -188,7 +188,7 @@ Y_UNIT_TEST_SUITE(TJsonProxyToggleConfigValidatorTest) {
             std::move(headers),
             "");
 
-        runtime.Send(NActors::IEventHandle::Create(probe, edge, NActors::NewEvent<NActors::NMon::TEvHttpInfo>(request)));
+        runtime.Send(NActors::IEventHandle::New(probe, edge, NActors::NewEvent<NActors::NMon::TEvHttpInfo>(request)));
 
         TAutoPtr<NActors::IEventHandle> handle;
         const auto response = runtime.GrabEdgeEventRethrow<TEvPrivate::TEvToggleRequestPrepared>(handle);

@@ -115,7 +115,7 @@ namespace NKikimr::NStorage {
                         {"marker", "NWDCC00"},
                         {"peerNodeId", nodeId},
                         {"bridgePileId", pile.BridgePileId});
-                    as->Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0, as->InterconnectProxy(nodeId),
+                    as->Send(IEventHandle::New(TEvInterconnect::EvDisconnect, 0, as->InterconnectProxy(nodeId),
                         {}, nullptr, 0));
                 }
                 // request nameservice for node list to disconnect from dynamic nodes too
@@ -142,7 +142,7 @@ namespace NKikimr::NStorage {
                     {"marker", "NWDCC03"},
                     {"peerNodeId", node.NodeId},
                     {"bridgePileId", pile->BridgePileId});
-                as->Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0, as->InterconnectProxy(node.NodeId),
+                as->Send(IEventHandle::New(TEvInterconnect::EvDisconnect, 0, as->InterconnectProxy(node.NodeId),
                     {}, nullptr, 0));
             }
         }
@@ -215,7 +215,7 @@ namespace NKikimr::NStorage {
                 {"marker", "NWDCC08"},
                 {"peerNodeId", peerNodeId},
                 {"bridgeFeatureLevel", level});
-            TActivationContext::Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0,
+            TActivationContext::Send(IEventHandle::New(TEvInterconnect::EvDisconnect, 0,
                 TActivationContext::InterconnectProxy(peerNodeId), {}, nullptr, 0));
         }
 

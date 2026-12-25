@@ -200,7 +200,7 @@ namespace NKikimr {
                     try {
                         ev = WaitForSpecificEvent<TEvDefragRewritten>(&TDefragQuantum::ProcessUnexpectedEvent);
                     } catch (const TExPoison&) {
-                        Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, rewriterActorId, {}, nullptr, 0));
+                        Send(IEventHandle::New(TEvents::TSystem::Poison, 0, rewriterActorId, {}, nullptr, 0));
                         throw;
                     }
                     stat.RewrittenRecs = ev->Get()->RewrittenRecs;
@@ -251,7 +251,7 @@ namespace NKikimr {
         }
 
         void Yield() {
-            Send(IEventHandle::Create(EvResume, 0, SelfActorId, {}, nullptr, 0));
+            Send(IEventHandle::New(EvResume, 0, SelfActorId, {}, nullptr, 0));
             WaitForSpecificEvent([](IEventHandle& ev) { return ev.Type == EvResume; }, &TDefragQuantum::ProcessUnexpectedEvent);
         }
 
@@ -262,14 +262,14 @@ namespace NKikimr {
         }
 
         THashSet<TChunkIdx> GetForbiddenChunks() {
-            TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvHugeQueryForbiddenChunks, 0, DCtx->HugeKeeperId,
+            TActivationContext::Send(IEventHandle::New(TEvBlobStorage::EvHugeQueryForbiddenChunks, 0, DCtx->HugeKeeperId,
                 SelfActorId, nullptr, 0));
             auto res = WaitForSpecificEvent<TEvHugeForbiddenChunks>(&TDefragQuantum::ProcessUnexpectedEvent);
             return res->Get()->ForbiddenChunks;
         }
 
         THashSet<TChunkIdx> GetStripeChunks() {
-            TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvHugeQueryStripeChunks, 0, DCtx->HugeKeeperId,
+            TActivationContext::Send(IEventHandle::New(TEvBlobStorage::EvHugeQueryStripeChunks, 0, DCtx->HugeKeeperId,
                 SelfActorId, nullptr, 0));
             auto res = WaitForSpecificEvent<TEvHugeStripeChunks>(&TDefragQuantum::ProcessUnexpectedEvent);
             return res->Get()->StripeChunks;

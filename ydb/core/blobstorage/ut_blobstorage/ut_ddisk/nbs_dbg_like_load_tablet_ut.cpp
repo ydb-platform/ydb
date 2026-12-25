@@ -341,8 +341,8 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
             auto& runtime = *Env.Runtime;
             const TActorId sender = runtime.AllocateEdgeActor(1);
             auto* poison = new NActors::TEvents::TEvPoison();
-            auto* nested = IEventHandle::Create(TActorId(), sender, poison);
-            runtime.Send(IEventHandle::Create(MakeTabletResolverID(), sender,
+            auto* nested = IEventHandle::New(TActorId(), sender, poison);
+            runtime.Send(IEventHandle::New(MakeTabletResolverID(), sender,
                 NActors::NewEvent<TEvTabletResolver::TEvForward>(tabletId, nested)),
                 sender.NodeId());
             {
@@ -353,7 +353,7 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
                     fwd->Get()->ToString());
             }
             Env.Sim(TDuration::Seconds(5));
-            runtime.Send(IEventHandle::Create(MakeTabletResolverID(), sender,
+            runtime.Send(IEventHandle::New(MakeTabletResolverID(), sender,
                 NActors::NewEvent<TEvTabletResolver::TEvTabletProblem>(tabletId, TActorId())),
                 sender.NodeId());
             Env.Sim(TDuration::Seconds(5));
@@ -409,7 +409,7 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
 
                 auto original = std::make_unique<NDDisk::TEvWritePersistentBuffersResult>();
                 original->Record = record;
-                lateReply.reset(IEventHandle::Create(event->GetRecipientRewrite(), event->Sender,
+                lateReply.reset(IEventHandle::New(event->GetRecipientRewrite(), event->Sender,
                     original.release(), 0, event->Cookie));
 
                 // Mutate the aggregate in place to preserve its LSN cookie and
@@ -704,7 +704,7 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
         UNIT_ASSERT_VALUES_EQUAL(syncs, 6);
         UNIT_ASSERT_VALUES_EQUAL(erases, 0);
         // A wrong sender with the right cookie must not unpin the old version.
-        f.Env.Runtime->Send(IEventHandle::Create(pbRead->Sender, f.Edge,
+        f.Env.Runtime->Send(IEventHandle::New(pbRead->Sender, f.Edge,
             new NDDisk::TEvReadPersistentBufferResult(NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR),
             0, pbRead->Cookie), f.Edge.NodeId());
         f.Env.Sim(TDuration::MilliSeconds(50));
@@ -737,7 +737,7 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
         f.WaitRead('b', 2);
         UNIT_ASSERT_VALUES_EQUAL(syncs, 0);
         const auto& held = f.Held.front();
-        f.Env.Runtime->Send(IEventHandle::Create(held->GetRecipientRewrite(), held->Sender,
+        f.Env.Runtime->Send(IEventHandle::New(held->GetRecipientRewrite(), held->Sender,
             new NDDisk::TEvReadPersistentBufferResult(NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR),
             0, held->Cookie), held->Sender.NodeId());
         f.Env.Sim(TDuration::MilliSeconds(50));
@@ -827,11 +827,11 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
         const auto& held = f.Held.front();
         auto malformed = std::make_unique<NDDisk::TEvSyncResult>();
         malformed->Record.SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
-        f.Env.Runtime->Send(IEventHandle::Create(held->GetRecipientRewrite(), held->Sender,
+        f.Env.Runtime->Send(IEventHandle::New(held->GetRecipientRewrite(), held->Sender,
             malformed.release(), 0, held->Cookie), held->Sender.NodeId());
         auto stray = std::make_unique<NDDisk::TEvSyncResult>();
         stray->Record = held->Get<NDDisk::TEvSyncResult>()->Record;
-        f.Env.Runtime->Send(IEventHandle::Create(held->GetRecipientRewrite(), f.Edge,
+        f.Env.Runtime->Send(IEventHandle::New(held->GetRecipientRewrite(), f.Edge,
             stray.release(), 0, held->Cookie), f.Edge.NodeId());
         // Hold only the genuine saved replies, allowing the injected replies
         // to reach the handler and exercise its validation.
@@ -964,7 +964,7 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
         part->MutableResult()->SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR);
         part->MutableResult()->SetErrorReason("write was not delivered");
         part->MutableResult()->SetFreeSpace(-1);
-        f.Env.Runtime->Send(IEventHandle::Create(held->GetRecipientRewrite(), held->Sender,
+        f.Env.Runtime->Send(IEventHandle::New(held->GetRecipientRewrite(), held->Sender,
             partial.release(), 0, held->Cookie), held->Sender.NodeId());
         auto reply = f.Env.WaitForEdgeActorEvent<TEvLoad::TEvNbsWriteResult>(
             f.Edge, false, f.Deadline(TDuration::Seconds(30)));
@@ -1008,7 +1008,7 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
             auto reply = std::make_unique<NDDisk::TEvWritePersistentBuffersResult>();
             *reply->Record.AddResult() = original.GetResult(index);
             reply->Record.MutableResult(0)->MutableResult()->SetStatus(status);
-            f.Env.Runtime->Send(IEventHandle::Create(held->GetRecipientRewrite(), held->Sender,
+            f.Env.Runtime->Send(IEventHandle::New(held->GetRecipientRewrite(), held->Sender,
                 reply.release(), 0, held->Cookie), held->Sender.NodeId());
         };
         replyPart(0, NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
@@ -1113,7 +1113,7 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
         const auto& latest = f.Held.front();
         auto stray = std::make_unique<TEvLoad::TEvConfigureTabletResult>();
         stray->Record = latest->Get<TEvLoad::TEvConfigureTabletResult>()->Record;
-        f.Env.Runtime->Send(IEventHandle::Create(latest->GetRecipientRewrite(), f.Edge,
+        f.Env.Runtime->Send(IEventHandle::New(latest->GetRecipientRewrite(), f.Edge,
             stray.release(), 0, latest->Cookie), f.Edge.NodeId());
         f.Hold = {};
         f.Env.Sim(TDuration::MilliSeconds(50));
@@ -1154,7 +1154,7 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
         UNIT_ASSERT(tabletActor);
         auto stale = std::make_unique<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult>();
         stale->Record.SetStatus(NKikimrProto::OK);
-        f.Env.Runtime->Send(IEventHandle::Create(tabletActor, f.Edge, stale.release(), 0, 0), f.Edge.NodeId());
+        f.Env.Runtime->Send(IEventHandle::New(tabletActor, f.Edge, stale.release(), 0, 0), f.Edge.NodeId());
         f.Env.Sim(TDuration::MilliSeconds(50));
         UNIT_ASSERT_VALUES_EQUAL(deallocs, 0);
         f.SendConfiguration(3);
@@ -1173,7 +1173,7 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
         const auto& held = f.Held.front();
         auto stray = std::make_unique<NDDisk::TEvDisconnectResult>();
         stray->Record.SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::OK);
-        f.Env.Runtime->Send(IEventHandle::Create(held->GetRecipientRewrite(), f.Edge,
+        f.Env.Runtime->Send(IEventHandle::New(held->GetRecipientRewrite(), f.Edge,
             stray.release(), 0, held->Cookie), f.Edge.NodeId());
         f.Hold = {};
         f.Env.Sim(TDuration::MilliSeconds(50));
@@ -1192,8 +1192,8 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
         f.Env.Sim(TDuration::MilliSeconds(50));
         UNIT_ASSERT_VALUES_EQUAL(f.Workers.size(), 1);
         const auto worker = *f.Workers.begin();
-        f.Env.Runtime->Send(IEventHandle::Create(worker, f.Edge, new TEvents::TEvPoison()), f.Edge.NodeId());
-        f.Env.Runtime->Send(IEventHandle::Create(worker, f.Edge, new TEvents::TEvPoison()), f.Edge.NodeId());
+        f.Env.Runtime->Send(IEventHandle::New(worker, f.Edge, new TEvents::TEvPoison()), f.Edge.NodeId());
+        f.Env.Runtime->Send(IEventHandle::New(worker, f.Edge, new TEvents::TEvPoison()), f.Edge.NodeId());
         f.Env.Sim(TDuration::MilliSeconds(100));
         UNIT_ASSERT(f.Env.Runtime->GetActor(worker));
         f.Hold = [](IEventHandle& event) {
@@ -1229,7 +1229,7 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
         ambiguous->Record.MutableResult(0)->MutableResult()->SetStatus(
             NKikimrBlobStorage::NDDisk::TReplyStatus::SESSION_MISMATCH);
         f.Hold = {};
-        f.Env.Runtime->Send(IEventHandle::Create(held->GetRecipientRewrite(), held->Sender,
+        f.Env.Runtime->Send(IEventHandle::New(held->GetRecipientRewrite(), held->Sender,
             ambiguous.release(), 0, held->Cookie), held->Sender.NodeId());
         f.WaitWrite(1, NBSIO_QUORUM_LOST);
         f.SendDelete();
@@ -1516,7 +1516,7 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
         auto inject = [&](const auto& record) {
             auto result = std::make_unique<NDDisk::TEvSyncResult>();
             result->Record = record;
-            f.Env.Runtime->Send(IEventHandle::Create(recipient, sender, result.release(), 0, cookie), sender.NodeId());
+            f.Env.Runtime->Send(IEventHandle::New(recipient, sender, result.release(), 0, cookie), sender.NodeId());
         };
         auto invalid = original;
         invalid.SetStatus(NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN);
@@ -2083,7 +2083,7 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
         auto call = [&](const TControl& request) {
             auto event = std::make_unique<TEvLoad::TEvNbsDbgLikeLoadControl>();
             event->Record = request;
-            f.Env.Runtime->Send(IEventHandle::Create(MakeLoadServiceID(2), f.Edge, event.release()), f.Edge.NodeId());
+            f.Env.Runtime->Send(IEventHandle::New(MakeLoadServiceID(2), f.Edge, event.release()), f.Edge.NodeId());
             auto response = f.Env.WaitForEdgeActorEvent<TEvLoad::TEvNbsDbgLikeLoadControlResponse>(
                 f.Edge, false, f.Deadline(TDuration::Seconds(90)));
             UNIT_ASSERT(response);
@@ -2228,7 +2228,7 @@ Y_UNIT_TEST_SUITE(NbsDbgLikeLoadTablet) {
         httpRequest.Params.emplace("uuid", "cancel-running");
         NMonitoring::TMonService2HttpRequest monRequest(nullptr, &httpRequest, nullptr, nullptr, "", nullptr);
         const TActorId htmlEdge = f.Env.Runtime->AllocateEdgeActor(2);
-        f.Env.Runtime->Send(IEventHandle::Create(MakeLoadServiceID(2), htmlEdge,
+        f.Env.Runtime->Send(IEventHandle::New(MakeLoadServiceID(2), htmlEdge,
             NActors::NewEvent<NMon::TEvHttpInfo>(monRequest)), 2);
         auto htmlResult = f.Env.WaitForEdgeActorEvent<NMon::TEvHttpInfoRes>(
             htmlEdge, false, f.Deadline(TDuration::Seconds(30)));

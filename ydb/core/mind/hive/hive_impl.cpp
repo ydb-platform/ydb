@@ -4370,7 +4370,7 @@ void THive::Handle(TEvPrivate::TEvProcessIncomingEvent::TPtr&) {
 
 void THive::EnqueueForcedReassign(TForcedReassign reassign) {
     // Apply earlier pool replies before submitting the checked transaction.
-    TAutoPtr<IEventHandle> ev = IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvApplyForcedReassign>(std::move(reassign)));
+    TAutoPtr<IEventHandle> ev = IEventHandle::New(SelfId(), SelfId(), NActors::NewEvent<TEvApplyForcedReassign>(std::move(reassign)));
     EnqueueIncomingEvent(ev);
 }
 

@@ -123,7 +123,7 @@ struct THugeAdmissionEnv {
         auto result = NActors::MakeEventUnique<NPDisk::TEvChunkReserveResult>(NKikimrProto::OUT_OF_SPACE,
             ui32(NKikimrBlobStorage::StatusNotEnoughDiskSpaceForOperation));
         result->ErrorReason = "injected projected color refusal";
-        Env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
+        Env.Runtime->Send(IEventHandle::New(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie), nodeId);
     }
 
     TActorId SendPut(TDataKind::E kind = TDataKind::USER, bool unavoidable = false, ui32 size = 1_MB, char fill = 'x') {
@@ -131,7 +131,7 @@ struct THugeAdmissionEnv {
         const TString data(size, fill);
         const TLogoBlobID id(1000, 1, NextStep++, 0, data.size(), 0, 1);
         SentPuts.emplace(edge, id);
-        Env.Runtime->Send(IEventHandle::Create(Queue, edge, new TEvBlobStorage::TEvVPut(id, TRope(data),
+        Env.Runtime->Send(IEventHandle::New(Queue, edge, new TEvBlobStorage::TEvVPut(id, TRope(data),
             Info->GetVDiskId(0), unavoidable, nullptr, TInstant::Max(), NKikimrBlobStorage::TabletLog,
             false, TWriteSource::Unknown, kind)), 1);
         return edge;
@@ -152,7 +152,7 @@ struct THugeAdmissionEnv {
 
     void Compact() {
         const TActorId edge = Env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
-        Env.Runtime->Send(IEventHandle::Create(Info->GetActorId(0), edge,
+        Env.Runtime->Send(IEventHandle::New(Info->GetActorId(0), edge,
             TEvCompactVDisk::Create(EHullDbType::LogoBlobs, TEvCompactVDisk::EMode::FRESH_ONLY)), 1);
         auto result = Env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(edge, true,
             Env.Runtime->GetClock() + TDuration::Minutes(1));
@@ -178,7 +178,7 @@ Y_UNIT_TEST_SUITE(VDiskHugeSpaceAdmission) {
 
         const TInstant deadline = env.Env.Runtime->GetClock() + TDuration::Minutes(1);
         const TActorId edge = env.Env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
-        env.Env.Runtime->Send(IEventHandle::Create(env.Skeleton, edge, NActors::NewEvent<TEvGetSkeletonState>()), 1);
+        env.Env.Runtime->Send(IEventHandle::New(env.Skeleton, edge, NActors::NewEvent<TEvGetSkeletonState>()), 1);
         const TAutoPtr<TEventHandle<TEvGetSkeletonStateResult>> state =
             env.Env.WaitForEdgeActorEvent<TEvGetSkeletonStateResult>(edge, false, deadline);
         UNIT_ASSERT(state);
@@ -229,7 +229,7 @@ Y_UNIT_TEST_SUITE(VDiskHugeSpaceAdmission) {
         };
 
         constexpr TEvChunkKeeperAllocate::TSubsystem subsystem = NKikimrVDiskData::TChunkKeeperEntryPoint::Test1;
-        env.Env.Runtime->Send(IEventHandle::Create(keeper, edge, NActors::NewEvent<TEvChunkKeeperAllocate>(subsystem)), 1);
+        env.Env.Runtime->Send(IEventHandle::New(keeper, edge, NActors::NewEvent<TEvChunkKeeperAllocate>(subsystem)), 1);
         const TAutoPtr<TEventHandle<TEvChunkKeeperAllocateResult>> allocation =
             env.Env.WaitForEdgeActorEvent<TEvChunkKeeperAllocateResult>(edge, false, deadline);
         UNIT_ASSERT(allocation);
@@ -239,7 +239,7 @@ Y_UNIT_TEST_SUITE(VDiskHugeSpaceAdmission) {
         UNIT_ASSERT(oldNonce);
 
         env.Env.SetIcbControl(1, control, 0);
-        env.Env.Runtime->Send(IEventHandle::Create(keeper, edge, NActors::NewEvent<TEvChunkKeeperFree>(chunk, subsystem)), 1);
+        env.Env.Runtime->Send(IEventHandle::New(keeper, edge, NActors::NewEvent<TEvChunkKeeperFree>(chunk, subsystem)), 1);
         const TAutoPtr<TEventHandle<TEvChunkKeeperFreeResult>> freed =
             env.Env.WaitForEdgeActorEvent<TEvChunkKeeperFreeResult>(edge, false, deadline);
         UNIT_ASSERT(freed);
@@ -262,7 +262,7 @@ Y_UNIT_TEST_SUITE(VDiskHugeSpaceAdmission) {
             for (ui32 step : {1u, 2u}) {
                 const TLogoBlobID id(1000, 1, step, 0, 1_MB, 0, 1);
                 sawRawRead = false;
-                env.Env.Runtime->Send(IEventHandle::Create(queue, edge, TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(
+                env.Env.Runtime->Send(IEventHandle::New(queue, edge, TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(
                     vdisk, TInstant::Max(), NKikimrBlobStorage::FastRead, TEvBlobStorage::TEvVGet::EFlags::None,
                     Nothing(), {{id, 0u, 1_MB}}).release()), 1);
                 const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVGetResult>> read =
@@ -289,7 +289,7 @@ Y_UNIT_TEST_SUITE(VDiskHugeSpaceAdmission) {
             if (lockChunk) {
                 // Defrag locks the source chunk so its free slots cannot serve the rewrite.
                 const TActorId edge = env.Env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
-                env.Env.Runtime->Send(IEventHandle::Create(env.HugeKeeper, edge,
+                env.Env.Runtime->Send(IEventHandle::New(env.HugeKeeper, edge,
                     NActors::NewEvent<TEvHugeLockChunks>(TDefragChunks{{original.ChunkIdx, 0}})), 1);
                 auto result = env.Env.WaitForEdgeActorEvent<TEvHugeLockChunksResult>(edge, true,
                     env.Env.Runtime->GetClock() + TDuration::Minutes(1));
@@ -315,7 +315,7 @@ Y_UNIT_TEST_SUITE(VDiskHugeSpaceAdmission) {
                 false, TWriteSource::DefragRewrite);
             rewrite->RewriteBlob = true;
             env.SentPuts.emplace(edge, id);
-            env.Env.Runtime->Send(IEventHandle::Create(env.Skeleton, edge, rewrite.release()), 1);
+            env.Env.Runtime->Send(IEventHandle::New(env.Skeleton, edge, rewrite.release()), 1);
             const TDiskPart rewritten = env.ExpectPut(edge, NKikimrProto::OK);
             UNIT_ASSERT(rewritten.ChunkIdx);
             UNIT_ASSERT(rewritten != original);
@@ -420,7 +420,7 @@ Y_UNIT_TEST_SUITE(VDiskHugeSpaceAdmission) {
 
         // What a compaction asks for: it queues behind the USER put's allocator, the heap having no room yet.
         const TActorId compaction = env.Env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
-        env.Env.Runtime->Send(IEventHandle::Create(env.HugeKeeper, compaction,
+        env.Env.Runtime->Send(IEventHandle::New(env.HugeKeeper, compaction,
             NActors::NewEvent<TEvHugeAllocateSlots>(std::vector<ui32>{ui32(1_MB)})), 1);
         env.Env.Sim(TDuration::Seconds(1));
 
@@ -435,7 +435,7 @@ Y_UNIT_TEST_SUITE(VDiskHugeSpaceAdmission) {
         UNIT_ASSERT_VALUES_EQUAL(slots->Get()->Locations.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(env.HugeReserveBounds.size(), 1); // no second USER allocator
 
-        env.Env.Runtime->Send(IEventHandle::Create(env.HugeKeeper, compaction,
+        env.Env.Runtime->Send(IEventHandle::New(env.HugeKeeper, compaction,
             NActors::NewEvent<TEvHugeDropAllocatedSlots>(std::move(slots->Get()->Locations))), 1);
         env.Compact();
     }

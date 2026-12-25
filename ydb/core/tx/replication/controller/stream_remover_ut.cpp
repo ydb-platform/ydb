@@ -40,7 +40,7 @@ Y_UNIT_TEST_SUITE(StreamRemover) {
 
         void Reply(const TActorId& proxy, NYdb::EStatus status) {
             const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(proxy);
-            Runtime.Send(IEventHandle::Create(Remover, proxy,
+            Runtime.Send(IEventHandle::New(Remover, proxy,
                 NActors::NewEvent<TEvYdbProxy::TEvAlterTableResponse>(NYdb::TStatus(status, {})), 0, request->Cookie));
         }
 

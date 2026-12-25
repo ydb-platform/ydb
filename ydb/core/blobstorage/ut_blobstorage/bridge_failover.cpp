@@ -28,7 +28,7 @@ void TestTwoFailedPiles(bool primarySurvives, bool atomic) {
     const auto initialSender = runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
     auto initialRequest = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
     initialRequest->Record.MutableQueryConfig();
-    runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), initialSender, initialRequest.release()), 1);
+    runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), initialSender, initialRequest.release()), 1);
     auto initial = env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(initialSender, false,
         runtime->GetClock() + TDuration::Seconds(30));
     UNIT_ASSERT(initial);
@@ -60,7 +60,7 @@ void TestTwoFailedPiles(bool primarySurvives, bool atomic) {
     const auto propagationDeadline = runtime->GetClock() + TDuration::Seconds(30);
     for (ui32 id = survivor * 8 + 1; id <= (survivor + 1) * 8; ++id) {
         const auto edge = runtime->AllocateEdgeActor(id, __FILE__, __LINE__);
-        runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(id), edge,
+        runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(id), edge,
             NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true)), id);
         for (;;) {
             auto local = env.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(edge, false, propagationDeadline);
@@ -69,7 +69,7 @@ void TestTwoFailedPiles(bool primarySurvives, bool atomic) {
                 break;
             }
         }
-        runtime->Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
+        runtime->Send(IEventHandle::New(TEvents::TSystem::Unsubscribe, 0,
             MakeBlobStorageNodeWardenID(id), edge, nullptr, 0), id);
     }
 
@@ -110,7 +110,7 @@ void TestTwoFailedPiles(bool primarySurvives, bool atomic) {
     for (;;) {
         auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         request->Record.MutableSwitchBridgeClusterState()->MutableNewClusterState()->CopyFrom(next);
-        runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), sender, request.release()), nodeId);
+        runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), sender, request.release()), nodeId);
         auto response = env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(sender, false,
             runtime->GetClock() + TDuration::Seconds(30));
         UNIT_ASSERT_C(response, "Timed out waiting for emergency failover");
@@ -132,7 +132,7 @@ void TestTwoFailedPiles(bool primarySurvives, bool atomic) {
     UNIT_ASSERT_C(result.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK,
         result.DebugString());
 
-    runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), sender,
+    runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), sender,
         NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true)), nodeId);
     const auto deadline = runtime->GetClock() + TDuration::Seconds(30);
     for (;;) {
@@ -148,7 +148,7 @@ void TestTwoFailedPiles(bool primarySurvives, bool atomic) {
             break;
         }
     }
-    runtime->Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
+    runtime->Send(IEventHandle::New(TEvents::TSystem::Unsubscribe, 0,
         MakeBlobStorageNodeWardenID(nodeId), sender, nullptr, 0), nodeId);
     runtime->FilterFunction = {};
     for (auto& [destination, event] : pendingDeaths) {
@@ -294,7 +294,7 @@ Y_UNIT_TEST_SUITE(BridgeFailover) {
             const auto local = runtime.AllocateEdgeActor(node, __FILE__, __LINE__);
             runtime.WrapInActorContext(local, [&] {
                 for (ui32 peer = 1; peer <= 8; ++peer) {
-                    TActivationContext::Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0,
+                    TActivationContext::Send(IEventHandle::New(TEvInterconnect::EvDisconnect, 0,
                         TActivationContext::InterconnectProxy(peer), {}, nullptr, 0));
                 }
             });
@@ -354,7 +354,7 @@ Y_UNIT_TEST_SUITE(BridgeFailover) {
         auto& runtime = env.Runtime;
         const auto sender = runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         auto invoke = [&](std::unique_ptr<NStorage::TEvNodeConfigInvokeOnRoot> request) {
-            runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), sender, request.release()), 1);
+            runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), sender, request.release()), 1);
             auto response = env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(sender, false,
                 runtime->GetClock() + TDuration::Seconds(30));
             UNIT_ASSERT_C(response, "Timed out waiting for configuration command");

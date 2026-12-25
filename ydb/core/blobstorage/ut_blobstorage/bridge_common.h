@@ -114,9 +114,9 @@ namespace NBridgeTest {
         const TActorId forwardOnNondelivery = ev->GetForwardOnNondeliveryRecipient();
         const TActorId *forward = forwardOnNondelivery ? &forwardOnNondelivery : nullptr;
         env.Runtime->Send(ev->HasEvent()
-            ? IEventHandle::Create(ev->Recipient, ev->Sender, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie, forward)
+            ? IEventHandle::New(ev->Recipient, ev->Sender, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie, forward)
             // events coming from other nodes are kept serialized, and some local ones have no event object
-            : IEventHandle::Create(ev->Type, ev->Flags, ev->Recipient, ev->Sender, ev->ReleaseChainBuffer(), ev->Cookie,
+            : IEventHandle::New(ev->Type, ev->Flags, ev->Recipient, ev->Sender, ev->ReleaseChainBuffer(), ev->Cookie,
                 forward), nodeId);
     }
 
@@ -349,7 +349,7 @@ namespace NBridgeTest {
         const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
         auto ev = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         fill(ev->Record);
-        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge, ev.release()), nodeId);
+        env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), edge, ev.release()), nodeId);
         return edge;
     }
 
@@ -766,7 +766,7 @@ namespace NBridgeTest {
     // current generation of the group as the node knows it
     inline ui32 GetNodeGroupGeneration(TEnvironmentSetup& env, ui32 groupId, ui32 nodeId) {
         const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
-        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge,
+        env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), edge,
             new TEvNodeWardenQueryGroupInfo(groupId)), nodeId);
         auto info = env.WaitForEdgeActorEvent<TEvNodeWardenGroupInfo>(edge, false);
         UNIT_ASSERT_C(info->Get()->Record.HasGroup(), info->Get()->Record.DebugString());

@@ -90,6 +90,19 @@ struct TApplyCommonConstraint<TConstraint, Other...> {
     }
 };
 
+template <class TPart>
+const TPart* GetFieldPart(const TExprNode& field, TExprContext& ctx) {
+    const auto part = field.GetConstraint<TPart>();
+    if constexpr (std::is_same_v<TPart, TPartOfSortedConstraintNode>) {
+        // A list can be a sort key itself. Paths into its elements cannot
+        // establish ordering for the enclosing row because the list may be empty.
+        if (part && RemoveAllOptionals(field.GetTypeAnn())->GetKind() == ETypeAnnotationKind::List) {
+            return part->FilterFields(ctx, [](const auto& path) { return path.empty(); });
+        }
+    }
+    return part;
+}
+
 class TCallableConstraintTransformer: public TCallableTransformerBase<TCallableConstraintTransformer> {
     using THandler = TStatus (TCallableConstraintTransformer::*)(const TExprNode::TPtr&, TExprNode::TPtr&, TExprContext&) const;
 
@@ -1569,7 +1582,7 @@ private:
             const auto child = input->Child(i);
             const auto& name = ctx.GetIndexAsString(i);
 
-            if (const auto part = child->GetConstraint<TPartOfSortedConstraintNode>()) {
+            if (const auto part = GetFieldPart<TPartOfSortedConstraintNode>(*child, ctx)) {
                 TPartOfSortedConstraintNode::UniqueMerge(sorted, part->GetColumnMapping(name));
             }
 
@@ -1623,7 +1636,7 @@ private:
         for (const auto& child : input->Children()) {
             const auto& name = child->Head().Content();
 
-            if (const auto part = child->Tail().GetConstraint<TPartOfSortedConstraintNode>()) {
+            if (const auto part = GetFieldPart<TPartOfSortedConstraintNode>(child->Tail(), ctx)) {
                 TPartOfSortedConstraintNode::UniqueMerge(sorted, part->GetColumnMapping(name));
             }
             if (const auto part = child->Tail().GetConstraint<TPartOfChoppedConstraintNode>()) {
@@ -1717,7 +1730,7 @@ private:
         if (const auto part = input->Head().GetConstraint<TPartOfConstraint>()) {
             map = part->GetColumnMapping();
         }
-        if (const auto part = input->Tail().GetConstraint<TPartOfConstraint>()) {
+        if (const auto part = GetFieldPart<TPartOfConstraint>(input->Tail(), ctx)) {
             TPartOfConstraint::UniqueMerge(map, part->GetColumnMapping(input->Child(1)->Content()));
         }
         if (!map.empty()) {
@@ -1734,7 +1747,7 @@ private:
                 sorted = filtered->GetColumnMapping();
             }
         }
-        if (const auto part = input->Tail().GetConstraint<TPartOfConstraint>()) {
+        if (const auto part = GetFieldPart<TPartOfConstraint>(input->Tail(), ctx)) {
             TPartOfConstraint::UniqueMerge(sorted, part->GetColumnMapping(name));
         }
         if (!sorted.empty()) {
@@ -3846,7 +3859,7 @@ TCallableConstraintTransformer::GetConstraintFromWideResultLambda<TPartOfSortedC
     TPartOfSortedConstraintNode::TMapType sorted;
 
     for (auto i = 1U; i < lambda.ChildrenSize(); ++i) {
-        if (const auto part = lambda.Child(i)->GetConstraint<TPartOfSortedConstraintNode>()) {
+        if (const auto part = GetFieldPart<TPartOfSortedConstraintNode>(*lambda.Child(i), ctx)) {
             TPartOfSortedConstraintNode::UniqueMerge(sorted, part->GetColumnMapping(ctx.GetIndexAsString(i - 1U)));
         }
     }

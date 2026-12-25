@@ -1,12 +1,12 @@
 # Tight PDisk space colors
 
-Tight PDisk space colors increase usable storage capacity by lowering the free-space thresholds used by [PDisk](../../concepts/glossary.md#pdisk). On large disks, the `enable_tight_pdisk_space_colors` feature flag lowers the first threshold, `CYAN`, from 13% to 3% free space. This makes roughly 10 additional percentage points of disk capacity available before PDisk leaves `GREEN`.
+Tight PDisk space colors increase usable storage capacity by lowering the free-space thresholds used by [PDisk](../../concepts/glossary.md#pdisk). On large disks, the `enable_tight_pdisk_space_colors` feature flag lowers the first chunk-space threshold, `CYAN`, from 13% to 3% free space. This makes roughly 10 additional percentage points of disk capacity available before chunk-space pressure moves PDisk from `GREEN` to `CYAN`. Common-log pressure has separate thresholds and can independently change the PDisk color.
 
-The tradeoff is a smaller free-space reserve for [compaction](../../concepts/glossary.md#compaction) and less time to react before {{ ydb-short-name }} moves tablets or restricts writes. Safe operation therefore requires two additional feature flags. This guide explains the capacity thresholds, dependency checks, activation, and rollback.
+The tradeoff is a smaller free-space reserve for [compaction](../../concepts/glossary.md#compaction) and less time to react before {{ ydb-short-name }} reassigns tablet channels or restricts writes. Safe operation therefore requires two additional feature flags. This guide explains the capacity thresholds, dependency checks, activation, and rollback.
 
 ## Capacity thresholds {#thresholds}
 
-PDisk colors show how much free capacity remains. `CYAN` is the first state after `GREEN`. At `LIGHT_YELLOW`, {{ ydb-short-name }} asks tablets to move to another storage group. At `YELLOW`, it stops serving user writes.
+PDisk colors show how much free capacity remains. `CYAN` is the first state after `GREEN`. At `LIGHT_YELLOW`, {{ ydb-short-name }} requests reassignment of the affected tablet channels to another storage group. At `YELLOW`, PDisk signals `USER` writers to stop. VDisk write admission is a separate layer: ordinary `USER` writes are still accepted through `LIGHT_ORANGE` and refused at `PRE_ORANGE`.
 
 Use the following table to plan capacity and keep enough headroom for rollback. The tight threshold uses the percentage or the minimum chunk reserve, whichever keeps more free space.
 
@@ -42,13 +42,21 @@ Both dependency flags default to `true`. `enable_tight_pdisk_space_colors` defau
 
 ### Verifying the effective configuration {#verify-configuration}
 
-For nodes managed by dynamic configuration, generate the final configuration as described in [Generating final configurations](../configuration-management/configuration-v1/dynamic-config-selectors.md#selectors-resolve). For example, for node `1001`:
+For nodes managed by dynamic configuration, generate the final configuration as described in [Generating final configurations](../configuration-management/configuration-v1/dynamic-config-selectors.md#selectors-resolve). To audit every selector combination without fetching node labels, run:
 
 ```bash
-ydb admin config resolve --from-cluster --node_id 1001
+ydb admin config resolve --from-cluster --all
 ```
 
-Add the global CLI options required to connect to your cluster. In the command output, inspect `config.feature_flags` and confirm that both dependency flags are `true`. Repeat this check for every storage node.
+Use `--all` for a cluster-wide check. For a targeted check when you know the node's labels, replace `--all` with explicit labels. Repeat `--label` for every label used by selectors, for example:
+
+```bash
+ydb admin config resolve --from-cluster --label node_id=1001
+```
+
+Alternatively, `--node-id 1001` fetches labels from the node, but this requires `enable_get_node_labels: true`. This flag defaults to `false`.
+
+Add the global CLI options required to connect to your cluster. In the command output, inspect `config.feature_flags` and confirm that both dependency flags are `true`. With `--all`, use `label_sets` to match each output document to its nodes. Check every configuration that applies to a storage node.
 
 For statically configured nodes, inspect the effective YAML configuration passed in `--yaml-config` on every storage node. When enabling the feature, set all three flags explicitly as shown below so that defaults and selector inheritance do not produce different configurations.
 
@@ -81,12 +89,14 @@ To safely enable the mode:
 
 ## Disabling and rollback {#disabling}
 
-Treat rollback as a reduction in usable capacity. Before disabling tight space colors, check free space against the default reserves in the [threshold table](#thresholds). If a PDisk has used capacity that the default mode reserves, restoring those reserves can immediately trigger tablet moves or stop user writes until enough space is freed.
+Treat rollback as a reduction in usable capacity. Before disabling tight space colors, check free space against the default reserves in the [threshold table](#thresholds). If a PDisk has used capacity that the default mode reserves, restoring those reserves can immediately trigger tablet-channel reassignment or write restrictions until enough space is freed.
 
 To roll back the feature:
 
 1. Set `enable_tight_pdisk_space_colors: false` and apply the configuration. Keep both dependency flags enabled.
 
 1. Verify that the effective value is `false` on every storage node, then perform another storage-node rolling restart. The default thresholds take effect as the nodes restart, subject to any capacity override.
+
+If you also need to disable either dependency flag, do so only after this restart has restored the default thresholds on every PDisk. Disabling Fresh space projection or planned compaction does not restore normal PDisk space thresholds automatically.
 
 Free sufficient capacity before the restart. No data migration is required to disable the feature.

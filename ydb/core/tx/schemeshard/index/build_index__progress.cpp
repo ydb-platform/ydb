@@ -3822,21 +3822,18 @@ public:
                     Self->PersistBuildIndexUnlockTx(db, buildInfo);
                 }
             }
-            if (id && *id == InvalidTxId && *status == NKikimrScheme::StatusSuccess) {
-                const auto* path = Self->PathsById.FindPtr(buildInfo.TablePathId);
-                if (path && (*path)->PathState == NKikimrSchemeOp::EPathStateCopying) {
-                    const auto copyTxId = (*path)->LastTxId;
-                    buildInfo.DependencyTxIds.insert(copyTxId);
-                    Self->TxIdToDependentIndexBuild[copyTxId].insert(BuildId);
-                    Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(copyTxId)));
-                    return true;
+            if (id && *status == NKikimrScheme::StatusSuccess) {
+                if (*id == InvalidTxId) {
+                    const auto* path = Self->PathsById.FindPtr(buildInfo.TablePathId);
+                    if (path && (*path)->PathState == NKikimrSchemeOp::EPathStateCopying) {
+                        const auto copyTxId = (*path)->LastTxId;
+                        buildInfo.DependencyTxIds.insert(copyTxId);
+                        Self->TxIdToDependentIndexBuild[copyTxId].insert(BuildId);
+                        Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(copyTxId)));
+                        return true;
+                    }
                 }
-                if (buildInfo.CleanupAllocationPending) {
-                    return true;
-                }
-                buildInfo.CleanupAllocationPending = true;
-            } else if (id && *status == NKikimrScheme::StatusSuccess) {
-                // The same flag covers allocation and proposal: each reply consumes one outstanding request.
+                // Each allocation or proposal reply consumes one outstanding request.
                 if (buildInfo.CleanupAllocationPending) {
                     return true;
                 }
@@ -5749,13 +5746,9 @@ public:
             if (!buildInfo.IsBuildGeneratedColumn() || record.GetStatus() == NKikimrScheme::StatusAccepted) {
                 return false;
             }
-            if (Self->Operations.contains(txId) || buildInfo.DropColumnsTxStatus == NKikimrScheme::StatusAccepted) {
-                buildInfo.DropColumnsTxStatus = NKikimrScheme::StatusAccepted;
-                Self->PersistBuildIndexDropColumnsTx(db, buildInfo);
-                Progress(BuildId);
-                return true;
-            }
-            if (!rejectedProposal()) {
+            if (Self->Operations.contains(txId) || buildInfo.DropColumnsTxStatus == NKikimrScheme::StatusAccepted
+                || !rejectedProposal())
+            {
                 buildInfo.DropColumnsTxStatus = NKikimrScheme::StatusAccepted;
                 Self->PersistBuildIndexDropColumnsTx(db, buildInfo);
                 Progress(BuildId);

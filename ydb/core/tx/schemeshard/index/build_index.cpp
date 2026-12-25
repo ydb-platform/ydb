@@ -127,9 +127,7 @@ void TSchemeShard::Handle(TEvPrivate::TEvProgressGeneratedCleanup::TPtr& ev, con
     }
     const bool unlocking = build.State == TIndexBuildInfo::EState::Unlocking ||
         build.State == TIndexBuildInfo::EState::Cancellation_Unlocking || build.State == TIndexBuildInfo::EState::Rejection_Unlocking;
-    const auto txId = unlocking ? build.UnlockTxId :
-        (build.State == TIndexBuildInfo::EState::Cancellation_DroppingColumns ||
-         build.State == TIndexBuildInfo::EState::Rejection_DroppingColumns ? build.DropColumnsTxId : build.ApplyTxId);
+    const auto txId = unlocking ? build.UnlockTxId : build.DropColumnsTxId;
     if (txId != wakeup.TxId) {
         return;
     }

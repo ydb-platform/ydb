@@ -42,14 +42,18 @@ public:
         bool schemaChanged = false;
         if (params.HasOutcome() && params.GetOutcome().HasApply()) {
             const auto& apply = params.GetOutcome().GetApply();
-            const auto indexPathId = TPathId::FromProto(apply.GetIndexPathId());
+            if (apply.HasIndexPathId()) {
+                const auto indexPathId = TPathId::FromProto(apply.GetIndexPathId());
 
-            const auto oldTable = DataShard.FindUserTable(pathId);
-            if (const auto it = oldTable->Indexes.find(indexPathId); it != oldTable->Indexes.end()) {
-                schemaChanged = !apply.GetSuppressCdcSchemaChange() && it->second.State != NKikimrSchemeOp::EIndexStateReady;
+                const auto oldTable = DataShard.FindUserTable(pathId);
+                if (const auto it = oldTable->Indexes.find(indexPathId); it != oldTable->Indexes.end()) {
+                    schemaChanged = it->second.State != NKikimrSchemeOp::EIndexStateReady;
+                }
+
+                tableInfo = DataShard.AlterTableSwitchIndexState(ctx, txc, pathId, version, indexPathId, NKikimrSchemeOp::EIndexStateReady);
+            } else {
+                tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version);
             }
-
-            tableInfo = DataShard.AlterTableSwitchIndexState(ctx, txc, pathId, version, indexPathId, NKikimrSchemeOp::EIndexStateReady);
         } else if (params.HasOutcome() && params.GetOutcome().HasCancel()) {
             const auto indexPathId = TPathId::FromProto(params.GetOutcome().GetCancel().GetIndexPathId());
 

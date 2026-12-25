@@ -473,7 +473,9 @@ public:
         auto newIndexData = TTableIndexInfo::NotExistedYet(srcIndexInfo->Type);
         context.SS->Indexes.Set(dstPath.Base()->PathId, newIndexData);
         newIndexData->AlterData = srcIndexInfo->GetNextVersion();
-
+        if (Transaction.GetInternal() && context.SS->IsActiveIndexRebuildReplacement(*srcPath.Base())) {
+            newIndexData->AlterData->State = NKikimrSchemeOp::EIndexStateReady;
+        }
 
         IncParentDirAlterVersionWithRepublishSafeWithUndo(OperationId, dstPath, context.SS, context.OnComplete);
         IncParentDirAlterVersionWithRepublishSafeWithUndo(OperationId, srcPath, context.SS, context.OnComplete);

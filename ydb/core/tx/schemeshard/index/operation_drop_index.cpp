@@ -92,9 +92,6 @@ public:
                 found = true;
 
                 childPathId.ToProto(notice->MutableIndexPathId());
-                if (context.SS->IsActiveIndexRebuildReplacement(*childPath)) {
-                    notice->SetSuppressCdcSchemaChange(true);
-                }
             }
 
             Y_PROTOBUF_SUPPRESS_NODISCARD tx.SerializeToString(&txBody);

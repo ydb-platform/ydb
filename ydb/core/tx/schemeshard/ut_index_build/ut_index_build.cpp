@@ -17,6 +17,8 @@
 #include <ydb/core/tx/tx_processing.h>
 #include <ydb/library/aclib/aclib.h>
 
+#include <util/generic/algorithm.h>
+
 using namespace NKikimr;
 using namespace NSchemeShard;
 using namespace NSchemeShardUT_Private;
@@ -1475,6 +1477,67 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
 
         TestForgetBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
         UNIT_ASSERT(!ss->TxIdToIndexBuilds.contains(moveTxId));
+    }
+
+    Y_UNIT_TEST(RebuildGlobalSyncPromotesReplacementOnMove) {
+        TSchemeShard* ss = nullptr;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions(), [&ss](const TActorId& tablet, TTabletStorageInfo* info) {
+            ss = new TSchemeShard(tablet, info);
+            return ss;
+        });
+        ui64 txId = 100;
+        CreateGlobalSyncRebuildTestTable(runtime, env, txId);
+
+        const TString tablePath = "/MyRoot/Table";
+        const auto readSchemeShardIndex = [&](const TString& name) {
+            const auto path = TPath::Resolve(tablePath, ss).Child(name);
+            UNIT_ASSERT(path.IsResolved());
+            UNIT_ASSERT(!path.IsDeleted());
+            return ss->Indexes.at(path.Base()->PathId);
+        };
+        const auto table = DescribePrivatePath(runtime, tablePath, true);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetPathDescription().TablePartitionsSize(), 1);
+        const auto dataShard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        const auto readDataShardIndexes = [&] {
+            runtime.SendToPipe(dataShard, runtime.AllocateEdgeActor(),
+                new TEvDataShard::TEvGetInfoRequest(), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            const auto* response = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetInfoResponse>(handle);
+            UNIT_ASSERT_VALUES_EQUAL(response->Record.UserTablesSize(), 1);
+            return response->Record.GetUserTables(0).GetDescription().GetTableIndexes();
+        };
+
+        const auto buildId = ++txId;
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> move(runtime, [buildId](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return ev->Cookie == buildId && record.TransactionSize() == 1 && record.GetTransaction(0).HasMoveIndex();
+        });
+        StartGlobalSyncRebuild(runtime, buildId);
+        runtime.WaitFor("replacement move", [&] { return !move.empty(); });
+        const TString replacement = move.front()->Get()->Record.GetTransaction(0).GetMoveIndex().GetSrcPath();
+
+        UNIT_ASSERT_VALUES_EQUAL(readSchemeShardIndex("Index")->State, NKikimrSchemeOp::EIndexStateReady);
+        UNIT_ASSERT_VALUES_EQUAL(readSchemeShardIndex(replacement)->State, NKikimrSchemeOp::EIndexStateWriteOnly);
+        const auto beforeMove = readDataShardIndexes();
+        UNIT_ASSERT_VALUES_EQUAL(beforeMove.size(), 2);
+        const auto* original = FindIfPtr(beforeMove, [](const auto& index) { return index.GetName() == "Index"; });
+        const auto* pending = FindIfPtr(beforeMove, [&](const auto& index) { return index.GetName() == replacement; });
+        UNIT_ASSERT(original);
+        UNIT_ASSERT(pending);
+        UNIT_ASSERT_VALUES_EQUAL(original->GetState(), NKikimrSchemeOp::EIndexStateReady);
+        UNIT_ASSERT_VALUES_EQUAL(pending->GetState(), NKikimrSchemeOp::EIndexStateWriteOnly);
+
+        move.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+        const auto rebuilt = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL_C(rebuilt.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, rebuilt.DebugString());
+
+        UNIT_ASSERT_VALUES_EQUAL(readSchemeShardIndex("Index")->State, NKikimrSchemeOp::EIndexStateReady);
+        const auto afterMove = readDataShardIndexes();
+        UNIT_ASSERT_VALUES_EQUAL(afterMove.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(afterMove.Get(0).GetName(), "Index");
+        UNIT_ASSERT_VALUES_EQUAL(afterMove.Get(0).GetState(), NKikimrSchemeOp::EIndexStateReady);
     }
 
     Y_UNIT_TEST(RetryGlobalSyncRebuildCleanup) {

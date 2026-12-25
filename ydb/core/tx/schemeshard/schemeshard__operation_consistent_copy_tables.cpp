@@ -345,11 +345,6 @@ bool CreateConsistentCopyTables(
                 continue;
             }
 
-            // ApplyIndexBuild marks the replacement ready before MoveIndex publishes it.
-            if (descr.GetIsBackup() && context.SS->IsActiveIndexRebuildReplacement(*srcIndexPath.Base())) {
-                continue;
-            }
-
             YDB_LOG_TRACE_CTX(context.Ctx, "CreateConsistentCopyTables: Creating index copy operation",
                 {"name", name},
             );

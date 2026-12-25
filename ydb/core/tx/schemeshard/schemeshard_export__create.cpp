@@ -489,7 +489,7 @@ private:
                         continue;
                     }
                     const auto& indexInfo = Self->Indexes.at(childPathId);
-                    if (indexInfo->State != NKikimrSchemeOp::EIndexStateReady || Self->IsActiveIndexRebuildReplacement(*childPath.Base())) {
+                    if (indexInfo->State != NKikimrSchemeOp::EIndexStateReady) {
                         continue;
                     }
 

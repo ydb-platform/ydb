@@ -622,8 +622,7 @@ message TDropIndexNotice {
 
     // Path id of the index being dropped
     optional NKikimrProto.TPathID IndexPathId = 3;
-    // Dropping an unpublished rebuild replacement does not change the public schema.
-    optional bool SuppressCdcSchemaChange = 4;
+    reserved 4;
 }
 
 message TCreateCdcStreamNotice {
@@ -684,6 +683,8 @@ message TMoveIndex {
     optional uint64 TableSchemaVersion = 2;
 
     optional TRemapIndexPathId ReMapIndex = 3;
+    // State to publish with the destination path. Absent when the state is unchanged.
+    optional NKikimrSchemeOp.EIndexState DstState = 4;
 }
 
 

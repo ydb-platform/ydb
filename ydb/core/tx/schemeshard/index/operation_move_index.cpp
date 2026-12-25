@@ -104,6 +104,12 @@ public:
                     if (pathId == parent.Base()->PathId) {
                         txState->SourcePathId.ToProto(remap->MutableSrcPathId());
                         txState->TargetPathId.ToProto(remap->MutableDstPathId());
+                        const auto& targetIndex = *context.SS->Indexes.at(txState->TargetPathId);
+                        const auto targetState = targetIndex.AlterData ? targetIndex.AlterData->State : targetIndex.State;
+                        if (targetState != context.SS->Indexes.at(txState->SourcePathId)->State) {
+                            notice->SetDstState(targetState);
+                        }
+
                         auto targetIndexName = context.SS->PathsById.at(txState->TargetPathId);
 
                         for (const auto& [_, childPathId] : path->GetChildren()) {

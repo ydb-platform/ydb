@@ -120,6 +120,11 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
             "Replication index finalization requires an internal operation on a replica")};
     }
 
+    const auto* build = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
+    const bool publishOnMove = tx.GetInternal() && build && (*build)->IsGlobalSyncRebuild()
+        && (*build)->TablePathId == table.Base()->PathId && (*build)->RebuildIndexName == indexName
+        && (*build)->ApplyTxId == nextId.GetTxId();
+
     TVector<ISubOperation::TPtr> result;
     {
         auto finalize = TransactionTemplate(table.Parent().PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpFinalizeBuildIndexMainTable);
@@ -144,22 +149,15 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
             }
         }
         if (!indexName.empty()) {
-            TPath index = table.Child(indexName);
             auto* apply = op->MutableOutcome()->MutableApply();
-            index.Base()->PathId.ToProto(apply->MutableIndexPathId());
-            const auto* build = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
-            if (tx.GetInternal() && build && (*build)->IsGlobalSyncRebuild() &&
-                (*build)->TablePathId == table.Base()->PathId && (*build)->RebuildIndexName == indexName &&
-                (*build)->ApplyTxId == nextId.GetTxId())
-            {
-                apply->SetSuppressCdcSchemaChange(true);
+            if (!publishOnMove) {
+                table.Child(indexName).Base()->PathId.ToProto(apply->MutableIndexPathId());
             }
         }
 
         result.push_back(CreateFinalizeBuildIndexMainTable(NextPartId(nextId, result), finalize));
     }
 
-    // IsBuildIndex()
     if (!indexName.empty()) {
         TPath index = table.Child(indexName);
         auto tableIndexAltering = TransactionTemplate(table.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterTableIndex);
@@ -167,7 +165,8 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
         tableIndexAltering.SetInternal(tx.GetInternal());
         auto alterIndex = tableIndexAltering.MutableAlterTableIndex();
         alterIndex->SetName(index.LeafName());
-        alterIndex->SetState(NKikimrSchemeOp::EIndexStateReady);
+        // Keep the index schema version in step with its implementation table during finalization.
+        alterIndex->SetState(publishOnMove ? NKikimrSchemeOp::EIndexStateWriteOnly : NKikimrSchemeOp::EIndexStateReady);
 
         if (config.HasVectorIndexKmeansTreeDescription()) {
             if (context.SS->Indexes.at(index.Base()->PathId)->Type == NKikimrSchemeOp::EIndexTypeGlobalHnsw) {

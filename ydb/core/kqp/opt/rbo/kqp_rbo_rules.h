@@ -591,25 +591,10 @@ public:
     bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
 };
 
-/**
- * Create inital CBO Tree
- */
-class TBuildInitialCBOTreeRule : public ISimplifiedRule {
+class TBuildCBOTreeRule : public ISimplifiedRule {
   public:
-    TBuildInitialCBOTreeRule()
-        : ISimplifiedRule("Building initial CBO tree", ERuleProperties::RequireParents | ERuleProperties::RequireOutputIUs) {}
-
-    virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
-    virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
-};
-
-/**
- * Expand CBO Tree
- */
-class TExpandCBOTreeRule : public ISimplifiedRule {
-  public:
-    TExpandCBOTreeRule()
-        : ISimplifiedRule("Expand CBO tree", ERuleProperties::RequireParents | ERuleProperties::RequireOutputIUs) {}
+    TBuildCBOTreeRule()
+        : ISimplifiedRule("Build CBO tree", ERuleProperties::RequireParents | ERuleProperties::RequireOutputIUs) {}
 
     virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
     virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;

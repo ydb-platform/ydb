@@ -649,7 +649,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
                 UNIT_ASSERT(cut.Forward && !cut.Reverse);
                 UNIT_ASSERT_VALUES_EQUAL(cut.Edges.size(), 1);
                 UNIT_ASSERT(cut.Edges.front()->LeftAny);
-                UNIT_ASSERT_VALUES_EQUAL(cut.Filters.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(cut.PostJoinConditions.size(), 1);
             } else {
                 UNIT_ASSERT(!cut.Forward && !cut.Reverse);
             }

@@ -30,7 +30,9 @@ typename TJoinHypergraph<TNodeSet>::TEdge MakeHyperedge(
         SES.set(graph.GetNodeId(rhs.RelName));
     }
     for (const auto& predicate : filters) {
-        SES |= graph.GetNodesByRelNames(predicate.Relations);
+        for (const auto& name : predicate.Relations) {
+            SES.set(graph.GetNodeId(name));
+        }
     }
 
     auto conflictRulesCollector = TConflictRulesCollector<TNodeSet>(joinNode, subtreeNodes);

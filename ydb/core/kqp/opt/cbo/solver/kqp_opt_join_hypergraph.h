@@ -169,7 +169,7 @@ public:
                 conds.push_back(std::move(cond));
             }
             for (const auto& predicate : edge.Predicates) {
-                conds.push_back(Sprintf("filter #%u", predicate.Id));
+                conds.push_back(Sprintf(edge.IsExpressionKey ? "fallback #%u" : "filter #%u", predicate.Id));
             }
 
             res

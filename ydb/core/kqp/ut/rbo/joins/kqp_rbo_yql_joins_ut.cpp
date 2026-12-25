@@ -782,10 +782,10 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         fill("/Root/t2", 3);
 
         for (bool shuffle : {false, true}) {
-            auto run = [&](TStringBuf from, ui64 expected, TStringBuf hints = {}) {
+            auto run = [&](TStringBuf from, ui64 expected, TStringBuf hints = {}, ui32 level = 4) {
                 const TString sql = TStringBuilder()
                     << "PRAGMA YqlSelect = 'force';\n"
-                    << "PRAGMA ydb.CostBasedOptimizationLevel = '4';\n"
+                    << "PRAGMA ydb.CostBasedOptimizationLevel = '" << level << "';\n"
                     << "PRAGMA ydb.UseBlockHashJoin = 'true';\n"
                     << "PRAGMA ydb.OptShuffleElimination = '" << (shuffle ? "true" : "false") << "';\n"
                     << "PRAGMA ydb.OptimizerHints = '" << hints << "';\n"
@@ -808,6 +808,9 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             keyed("JOIN `/Root/t2` AS r ON l.c + 1 = r.c", 1);
             keyed("JOIN `/Root/t2` AS m ON l.a = m.a JOIN `/Root/t1` AS r ON l.a + m.a = r.a", 2);
 
+            // No equality or pre-existing partitioning on either side.
+            run("JOIN `/Root/t2` AS r ON l.a < r.c", 1);
+
             // The first join has no equality. The sum spans both sides of
             // the final join and must be evaluated as an ordinary predicate.
             const auto split = run(R"(
@@ -823,6 +826,40 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 JOIN `/Root/t1` AS r ON l.a = r.a AND m.b > r.a
             )", 3, "JoinOrder((l r) m)");
             UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(outer).GetStringRobust(), R"([["t1","t1"],"t2"])", outer);
+
+            // Only the WHERE clause connects m and r. The second conjunct
+            // needs all three inputs. Without CBO the original tree survives.
+            constexpr TStringBuf where = R"(
+                JOIN `/Root/t2` AS m ON l.a = m.a
+                JOIN `/Root/t1` AS r ON l.b = r.b
+                WHERE m.c < r.b AND l.a + m.a > r.a
+            )";
+            const auto reordered = run(where, 2, "JoinOrder(l (m r))");
+            UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(reordered).GetStringRobust(), R"(["t1",["t2","t1"]])", reordered);
+            const auto original = run(where, 2, {}, 1);
+            UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(original).GetStringRobust(), R"([["t1","t2"],"t1"])", original);
+
+            run(R"(
+                LEFT JOIN `/Root/t2` AS m ON l.a = m.a
+                WHERE m.c IS NULL OR l.a < m.c
+            )", 2);
+
+            const auto lifted = run(R"(
+                LEFT JOIN `/Root/t2` AS m ON l.a = m.a
+                JOIN `/Root/t1` AS r ON l.a = r.a
+                WHERE m.c IS NULL
+            )", 2, "JoinOrder((l r) m)");
+            UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(lifted).GetStringRobust(), R"([["t1","t1"],"t2"])", lifted);
+
+            // A predicate at the root of two packed trees must survive
+            // concatenating their postorders.
+            run(R"(
+                JOIN `/Root/t2` AS m ON l.a = m.a
+                JOIN (
+                    SELECT r.a AS k, s.b AS v
+                    FROM `/Root/t1` AS r JOIN `/Root/t2` AS s ON r.a = s.a
+                ) AS p ON l.a = p.k AND m.a + 1 < p.v
+            )", 2);
         }
     }
 

@@ -50,13 +50,11 @@ struct TCBOLeaf {
 };
 
 // Expressions stay in the RBO plan's IU namespace throughout the search.
-// Each TJoinPredicate::Id indexes exactly one original ON conjunct.
+// Each TJoinPredicate::Id indexes one ON or WHERE conjunct.
 struct TCBOExpressions {
     TVector<TExpression> Predicates;
     TMapIUs KeyDefinitions;
 };
-
-bool CanIncludeInCBOTree(const TOpJoin& join);
 
 TVector<TCBOLeaf> BuildCBOLeaves(const TOpCBOTree& cboTree);
 

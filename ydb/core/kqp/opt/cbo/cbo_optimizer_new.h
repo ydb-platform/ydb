@@ -411,16 +411,17 @@ struct TRelOptimizerNode: public IBaseOptimizerNode {
     void Print(std::stringstream& stream, int ntabs = 0) override;
 };
 
-// The caller owns the scalar expression. The search needs only its identity,
-// the relations it reads and the fraction of candidate pairs it accepts.
+// The caller owns the expression. Its ID is stable across orientations
+// and implementations. Selectivity estimates the fraction of pairs accepted
+// when the expression runs as a scalar filter.
 struct TJoinPredicate {
     ui32 Id;
     TVector<TString> Relations;
     double Selectivity;
 
     // An optional equality implementation, oriented like the original join.
-    // For A.x + B.y = C.z the left column names the computed sum. Relations
-    // still names A, B and C, so the sum cannot be requested from A alone.
+    // For A.x + B.y = C.z the left column names the computed sum. The
+    // dependencies still include A, B and C, so A alone cannot supply it.
     struct TKey {
         TJoinColumn Left;
         TJoinColumn Right;
@@ -439,6 +440,8 @@ struct TJoinOptimizerNode: public IBaseOptimizerNode {
     std::shared_ptr<IBaseOptimizerNode> RightArg;
     TVector<TJoinColumn> LeftJoinKeys;
     TVector<TJoinColumn> RightJoinKeys;
+    // A keyless inner join with filters connects its inputs. Cross is
+    // reserved for a Cartesian product that can be removed from a cycle.
     TVector<TJoinPredicate> JoinFilters;
     // Predicates evaluated on the join's output, after any null extension.
     TVector<std::pair<TJoinColumn, TJoinColumn>> PostJoinConditions;

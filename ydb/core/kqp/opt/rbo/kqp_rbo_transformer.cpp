@@ -1182,8 +1182,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     TVector<std::unique_ptr<IRule>> initialCBOStageRules;
     initialCBOStageRules.emplace_back(std::make_unique<TPushMapElementsIntoMapRule>());
     initialCBOStageRules.emplace_back(std::make_unique<TPullUpMapOverCBORule>());
-    initialCBOStageRules.emplace_back(std::make_unique<TBuildInitialCBOTreeRule>());
-    initialCBOStageRules.emplace_back(std::make_unique<TExpandCBOTreeRule>());
+    initialCBOStageRules.emplace_back(std::make_unique<TBuildCBOTreeRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Prepare for CBO", std::move(initialCBOStageRules)));
 
     TVector<std::unique_ptr<IRule>> cboStageRules;

@@ -18,7 +18,6 @@ SRCS(
 
 JOIN_SRCS(
     all_expand.cpp
-    expand_cbo_tree.cpp
     expand_distinct_aggregation.cpp
     expand_grouping_sets.cpp
     expand_whole_partition_window.cpp
@@ -84,7 +83,7 @@ JOIN_SRCS(
     all_misc_1.cpp
     apply_cbo.cpp
     assign_stages.cpp
-    build_initial_cbo_tree.cpp
+    build_cbo_tree.cpp
     constant_folding_stage.cpp
     decorrelation/dependent_join_pushdown.cpp
     decorrelation/pull_up_correlated_predicate.cpp

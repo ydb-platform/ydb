@@ -37,7 +37,7 @@ struct TJoinCut {
     const TNodeSet Right;
     const TGraph& Graph;
     TStackVec<const TEdge*, 8> Edges;
-    TVector<std::pair<TJoinColumn, TJoinColumn>> Filters;
+    TVector<std::pair<TJoinColumn, TJoinColumn>> PostJoinConditions;
     TStackVec<const TJoinPredicate*, 2> JoinFilters;
     TStackVec<const TJoinPredicate*, 1> PostJoinFilters;
     bool Forward = true;
@@ -80,7 +80,7 @@ struct TJoinCut {
     // outer join's result would also remove preserved rows.
     std::optional<double> FilterSelectivity() const {
         const bool inner = Edges.front()->JoinKind == InnerJoin;
-        if (Filters.empty() && PostJoinFilters.empty() && (!inner || JoinFilters.empty())) {
+        if (PostJoinConditions.empty() && PostJoinFilters.empty() && (!inner || JoinFilters.empty())) {
             return std::nullopt;
         }
         auto stats = [&](const TJoinColumn& key) -> const TOptimizerStatistics& {
@@ -95,7 +95,7 @@ struct TJoinCut {
         for (const auto* predicate : PostJoinFilters) {
             selectivity *= predicate->Selectivity;
         }
-        for (const auto& [left, right] : Filters) {
+        for (const auto& [left, right] : PostJoinConditions) {
             selectivity *= EstimateColumnEquality(stats(left), left.AttributeName, stats(right), right.AttributeName);
         }
         return selectivity;
@@ -160,7 +160,7 @@ struct TJoinCut {
         for (const auto* predicate : PostJoinFilters) {
             join.PostJoinFilters.push_back(*predicate);
         }
-        join.PostJoinConditions = std::move(Filters);
+        join.PostJoinConditions = std::move(PostJoinConditions);
     }
 
 private:
@@ -215,8 +215,8 @@ private:
         }
         // An inner join already guarantees its ON equalities. On an outer
         // join the same predicate can still reject null-extended rows.
-        if (!Filters.empty() && op->JoinKind == InnerJoin && !op->LeftAny && !op->RightAny) {
-            EraseIf(Filters, [&](const auto& filter) {
+        if (!PostJoinConditions.empty() && op->JoinKind == InnerJoin && !op->LeftAny && !op->RightAny) {
+            EraseIf(PostJoinConditions, [&](const auto& filter) {
                 const auto& [a, b] = filter;
                 return AnyOf(Edges, [&](const TEdge* edge) {
                     const auto keys = Zip(edge->LeftJoinKeys, edge->RightJoinKeys);
@@ -224,7 +224,7 @@ private:
                 });
             });
         }
-        if ((!Filters.empty() || !PostJoinFilters.empty()) && !CanApplyFilters(*op)) {
+        if ((!PostJoinConditions.empty() || !PostJoinFilters.empty()) && !CanApplyFilters(*op)) {
             Forward = Reverse = false;
         }
     }
@@ -235,7 +235,6 @@ private:
     // Only the active keys reach the provider and distribution property.
     void SelectKeys() {
         const bool haveColumns = AnyOf(Edges, [](auto* e) { return !e->LeftJoinKeys.empty() && !e->IsExpressionKey; });
-        const bool keyed = haveColumns || AnyOf(Edges, [](auto* e) { return e->IsExpressionKey; });
         const auto* primary = Edges.front();
         auto scalar = [&](const TEdge* e) {
             if (e->IsExpressionKey && !haveColumns) {
@@ -244,11 +243,14 @@ private:
             for (const auto& predicate : e->Predicates) {
                 JoinFilters.push_back(&predicate);
             }
-            // Only keys offer partitioning choices. A purely scalar cut
-            // still needs one edge to describe the join operator.
-            return e->IsExpressionKey || (e->LeftJoinKeys.empty() && (keyed || e != primary));
+            return e->IsExpressionKey || e->LeftJoinKeys.empty();
         };
         Edges.erase(std::remove_if(Edges.begin(), Edges.end(), scalar), Edges.end());
+        // Only keys offer partitioning choices. A purely scalar cut still
+        // needs one edge to describe the join operator.
+        if (Edges.empty()) {
+            Edges.push_back(primary);
+        }
     }
 
     static bool RemovableCross(const TEdge& e) {
@@ -279,8 +281,8 @@ private:
             return;
         }
         for (const auto& [l, r] : Zip(e.LeftJoinKeys, e.RightJoinKeys)) {
-            if (!ContainsCondition(Filters, l, r) && !ContainsCondition(Filters, r, l)) {
-                Filters.emplace_back(l, r);
+            if (!ContainsCondition(PostJoinConditions, l, r) && !ContainsCondition(PostJoinConditions, r, l)) {
+                PostJoinConditions.emplace_back(l, r);
             }
         }
     }
@@ -299,7 +301,7 @@ private:
                     }
                 }
             }
-            for (const auto& [a, b] : Filters) {
+            for (const auto& [a, b] : PostJoinConditions) {
                 if (!output[Graph.GetNodeId(a.RelName)] || !output[Graph.GetNodeId(b.RelName)]) {
                     return false;
                 }

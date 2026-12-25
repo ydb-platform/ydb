@@ -47,13 +47,8 @@ bool TOptimizeCBOTreeRule::QuickMatch(const TIntrusivePtr<IOperator>& input) con
     return input->Kind == EOperator::CBOTree;
 }
 
-/**
- * Run dynamic programming CBO and convert the resulting tree into operator tree
- *
- * In order to support good CBO with pg syntax, where all the variables in the joins
- * are transformed into Pg types, we remap the synthenic variables back into original ones
- * to run the CBO, and then map them back
- */
+// Search one packed subtree. Expressions stay in the RBO plan's IU
+// namespace while DPHyp works with relation names and predicate IDs.
 TIntrusivePtr<IOperator> TOptimizeCBOTreeRule::SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
     if (input->Kind != EOperator::CBOTree) {
         return input;
@@ -88,18 +83,17 @@ TIntrusivePtr<IOperator> TOptimizeCBOTreeRule::SimpleMatchAndApply(const TIntrus
         }
     }
 
+    // Skip before reserving any IUs for computed join keys.
+    const bool hasRowStorageInput = std::any_of(leaves.begin(), leaves.end(), [](const TCBOLeaf& leaf) {
+        return leaf.Op->Props.Metadata->StorageType == EStorageType::RowStorage;
+    });
+    if (optLevel == 2 && hasRowStorageInput) {
+        return input;
+    }
+
     TVector<std::shared_ptr<TRelOptimizerNode>> rels;
     TCBOExpressions expressions;
     auto joinTree = ConvertJoinTree(cboTree, ctx.TypeCtx, props, rels, leaves, expressions);
-
-    bool allRowStorage = std::any_of(
-        rels.begin(),
-        rels.end(),
-        [](std::shared_ptr<TRelOptimizerNode>& r) { return r->Stats.StorageType == EStorageType::RowStorage; });
-
-    if (optLevel == 2 && allRowStorage) {
-        return input;
-    }
 
     TCBOSettings settings{
         .CBOTimeout = Config->CBOTimeout.Get().GetOrElse(NKikimr::NKqp::TCBOSettings{}.CBOTimeout),
@@ -131,7 +125,7 @@ TIntrusivePtr<IOperator> TOptimizeCBOTreeRule::SimpleMatchAndApply(const TIntrus
         optLevel,
         enableShuffleElimination,
         useBlockHashJoin,
-        allRowStorage,
+        hasRowStorageInput,
         hints,
         shuffleCtx ? shuffleCtx->FSM : nullptr);
 

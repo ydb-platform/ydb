@@ -1042,10 +1042,10 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Props.Metadata->ShuffledByColumns = std::move(rightSided ? right : left);
 }
 
-double EstimateJoinFilterSelectivity(const TExpression& predicate) {
+double EstimateJoinFilterSelectivity(const TExprNode::TPtr& predicate) {
     // Columns on opposite sides have no single base-table distribution.
     // Use the predicate estimator's defaults for comparisons across inputs.
-    return TPredicateSelectivityComputer(nullptr).Compute(TCoLambda(predicate.GetLambda()).Body());
+    return TPredicateSelectivityComputer(nullptr).Compute(TExprBase(predicate));
 }
 
 void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
@@ -1107,7 +1107,7 @@ void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     // rows to the parent. A cardinality hint describes the final result.
     if (filtered) {
         for (const auto& predicate : JoinFilters) {
-            const auto selectivity = EstimateJoinFilterSelectivity(predicate);
+            const auto selectivity = EstimateJoinFilterSelectivity(predicate.GetExpressionBody());
             CBOStats.Nrows *= selectivity;
             CBOStats.ByteSize *= selectivity;
             CBOStats.Selectivity *= selectivity;

@@ -1126,6 +1126,11 @@ static bool HasOwnedRebuildReplacement(TSchemeShard* ss, const TIndexBuildInfo& 
         && buildInfo.InitiateTxId && replacement.Base()->CreateTxId == buildInfo.InitiateTxId;
 }
 
+static bool OwnsRebuildLock(const TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
+    const auto* lockOwner = ss->LockedPaths.FindPtr(buildInfo.TablePathId);
+    return lockOwner && *lockOwner == buildInfo.LockTxId;
+}
+
 static bool HasRebuildCleanupResources(TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
     return ss->HasTableSnapshot(buildInfo.TablePathId, buildInfo.InitiateTxId) || HasOwnedRebuildReplacement(ss, buildInfo);
 }
@@ -5440,8 +5445,8 @@ public:
         const auto state = buildInfo.State;
         NIceDb::TNiceDb db(txc.DB);
 
-        auto replyOnCreation = [&] {
-            auto statusCode = TranslateStatusCode(record.GetStatus());
+        auto replyOnCreation = [&](NKikimrScheme::EStatus status) {
+            auto statusCode = TranslateStatusCode(status);
 
             if (statusCode != Ydb::StatusIds::SUCCESS) {
                 Self->PersistBuildIndexAddIssue(db, buildInfo, TStringBuilder()
@@ -5519,8 +5524,7 @@ public:
                 return true;
             }
 
-            const auto* lockOwner = Self->LockedPaths.FindPtr(buildInfo.TablePathId);
-            if (!lockOwner || *lockOwner != buildInfo.LockTxId) {
+            if (!OwnsRebuildLock(Self, buildInfo)) {
                 // A resumed unlock can find its lock already gone.
                 buildInfo.UnlockTxStatus = NKikimrScheme::StatusAccepted;
                 buildInfo.UnlockTxDone = true;
@@ -5545,10 +5549,16 @@ public:
         {
             Y_ENSURE(txId == buildInfo.LockTxId);
 
-            buildInfo.LockTxStatus = record.GetStatus();
+            // A replay can be rejected by capacity checks even though the original lock committed.
+            const bool recovered = buildInfo.IsGlobalSyncRebuild() && record.GetStatus() != NKikimrScheme::StatusAccepted
+                && !Self->Operations.contains(txId) && OwnsRebuildLock(Self, buildInfo);
+            buildInfo.LockTxStatus = recovered ? NKikimrScheme::StatusAccepted : record.GetStatus();
+            if (recovered) {
+                buildInfo.LockTxDone = true;
+            }
             Self->PersistBuildIndexLockTx(db, buildInfo);
 
-            if (!replyOnCreation()) {
+            if (!replyOnCreation(buildInfo.LockTxStatus)) {
                 return false;
             }
             break;

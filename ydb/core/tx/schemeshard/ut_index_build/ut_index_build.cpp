@@ -1331,7 +1331,7 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         WriteRow(runtime, ++txId, "/MyRoot/Table", 0, 1, "value1");
     }
 
-    void StartGlobalSyncRebuild(TTestBasicRuntime& runtime, ui64 buildId) {
+    void AsyncStartGlobalSyncRebuild(TTestBasicRuntime& runtime, ui64 buildId) {
         NKikimrIndexBuilder::TIndexBuildSettings settings;
         settings.set_source_path("/MyRoot/Table");
         settings.set_is_rebuild(true);
@@ -1339,7 +1339,10 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         settings.mutable_index()->mutable_global_index();
         ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(),
             new TEvIndexBuilder::TEvCreateRequest(buildId, "/MyRoot", std::move(settings)));
+    }
 
+    void StartGlobalSyncRebuild(TTestBasicRuntime& runtime, ui64 buildId) {
+        AsyncStartGlobalSyncRebuild(runtime, buildId);
         TAutoPtr<IEventHandle> handle;
         const auto* response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL_C(response->Record.GetStatus(), Ydb::StatusIds::SUCCESS, response->Record.DebugString());
@@ -2151,8 +2154,23 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         const auto schemeShard = TTestTxConfig::SchemeShard;
+        const bool lockPhase = phase == NKikimrSchemeOp::ESchemeOpCreateLock;
+        if (lockPhase) {
+            auto* limit = runtime.GetAppData().SchemeShardConfig.AddInFlightCounterConfig();
+            limit->SetType(COUNTER_IN_FLIGHT_OPS_TxCreateLock);
+            limit->SetInFlightLimit(1);
+            RebootTablet(runtime, schemeShard, runtime.AllocateEdgeActor());
+        }
         ui64 txId = 100;
         CreateGlobalSyncRebuildTestTable(runtime, env, txId);
+        if (lockPhase) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+                Name: "OtherTable"
+                Columns { Name: "key" Type: "Uint64" }
+                KeyColumnNames: ["key"]
+            )");
+            env.TestWaitNotification(runtime, txId);
+        }
         const auto originalId = DescribeGlobalSyncImplTable(runtime).GetPathId();
         const auto buildId = ++txId;
 
@@ -2168,17 +2186,36 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
             return completedTxId && record.GetTxId() == completedTxId && record.GetStatus() == NKikimrScheme::StatusAccepted;
         });
 
-        StartGlobalSyncRebuild(runtime, buildId);
+        AsyncStartGlobalSyncRebuild(runtime, buildId);
         runtime.WaitFor("accepted rebuild proposal", [&] { return !accepted.empty(); });
         env.TestWaitNotification(runtime, completedTxId);
         accepted.Stop();
         accepted.clear();
+
+        const auto competingLock = ++txId;
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> competingPlan(runtime, [competingLock](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransactions(), [competingLock](const auto& tx) {
+                return tx.GetTxId() == competingLock;
+            });
+        });
+        if (lockPhase) {
+            TestLock(runtime, competingLock, "/MyRoot", "OtherTable");
+            runtime.WaitFor("other table lock at planning", [&] { return !competingPlan.empty(); });
+        }
 
         RebootTablet(runtime, schemeShard, runtime.AllocateEdgeActor());
         env.TestWaitNotification(runtime, buildId);
         const auto build = TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, build.DebugString());
         UNIT_ASSERT_UNEQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), originalId);
+        if (lockPhase) {
+            competingPlan.Stop().Unblock();
+            env.TestWaitNotification(runtime, competingLock);
+        }
+    }
+
+    Y_UNIT_TEST(RebuildGlobalSyncRecoversCompletedLockAtInFlightLimit) {
+        CheckGlobalSyncRebuildWithLostProposalReply(NKikimrSchemeOp::ESchemeOpCreateLock);
     }
 
     Y_UNIT_TEST(RebuildGlobalSyncRecoversCompletedInitiate) {

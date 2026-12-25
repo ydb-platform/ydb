@@ -103,8 +103,8 @@ class TLiveCdcMirror {
         }, "CDC activation");
     }
 
-    static void WaitForRow(TEnv<>& env, ui32 key, ui32 value) {
-        const auto query = Sprintf("SELECT key FROM `/Root/replica` WHERE key = %uu AND value = %uu;", key, value);
+    static void WaitForRow(TEnv<>& env, ui32 key, ui32 value, const char* table = "/Root/replica") {
+        const auto query = Sprintf("SELECT key FROM `%s` WHERE key = %uu AND value = %uu;", table, key, value);
         WaitForReplication(env, [&] {
             return env.RunCall([&] { return Execute(env, query).GetResultSet(0).RowsCount() == 1; });
         }, query);
@@ -269,6 +269,34 @@ public:
 
         RebootController(env);
         WaitForMirror(env, DestinationTopic);
+    }
+
+    static void DropBeforeSwitchoverDisable() {
+        namespace TEvSS = NSchemeShard::TEvSchemeShard;
+        TEnv<> env(CdcReplicationFlags(true), true, ERuntimeMode::Simulated);
+        SetupSource(env);
+        THolder<TEvSS::TEvModifySchemeTransaction> disable;
+        auto observer = env.GetRuntime().AddObserver([&](IEventHandle::TPtr& ev) {
+            if (ev->GetTypeRewrite() != TEvSS::TEvModifySchemeTransaction::EventType) {
+                return;
+            }
+            const auto& record = ev->Get<TEvSS::TEvModifySchemeTransaction>()->Record;
+            if (record.TransactionSize() == 1 && record.GetTransaction(0).GetAlterCdcStream().HasDisable()) {
+                disable.Reset(ev->Release<TEvSS::TEvModifySchemeTransaction>());
+                ev.Reset();
+            }
+        });
+        env.RunCall([&] {
+            SeedTable(env, "/Root/replica");
+            CreateSwitchover(env, env.GetEndpoint());
+        });
+        WaitForReplication(env, [&] { return bool(disable); }, "pending CDC disable");
+        env.RunCall([&] { AdminExec(env, "DROP ASYNC REPLICATION `/Root/replication`;"); });
+        observer.Remove();
+
+        const auto ss = disable->Record.GetTabletId();
+        auto response = env.Send<TEvSS::TEvModifySchemeTransactionResult>(ss, std::move(disable));
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), NKikimrScheme::StatusPreconditionFailed);
     }
 
     static void DeferredDoneDuringMirrorStart() {
@@ -630,6 +658,7 @@ public:
         WaitForTopicOffsets(Source, SourceFeed, Consumer, [](const TTopicOffsets& offsets) {
             return offsets.End == 3 && offsets.Committed == 2;
         }, "reverse CDC data and offset");
+        WaitForRow(Source, 3, 30, "/Root/source");
 
         UNIT_ASSERT_VALUES_EQUAL(Source.GetPathId(SourceFeed), feedId);
         UNIT_ASSERT_VALUES_EQUAL(Source.GetPathId(TString(SourceFeed) + "/streamImpl"), topicId);
@@ -679,6 +708,10 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
 
     Y_UNIT_TEST(ResumeAttachedSwitchover) {
         TLiveCdcMirror::ResumeAttachedSwitchover();
+    }
+
+    Y_UNIT_TEST(DropBeforeSwitchoverDisable) {
+        TLiveCdcMirror::DropBeforeSwitchoverDisable();
     }
 
     Y_UNIT_TEST(DeferredDoneDuringMirrorStart) {

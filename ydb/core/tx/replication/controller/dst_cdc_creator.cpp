@@ -271,7 +271,7 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         }
 
         if (Cdc.NeedsDisable) {
-            Cdc.FillDisable(TxBody);
+            Cdc.FillDisable(TxBody, record.GetPathDescription().GetSelf().GetPathVersion());
             return ExecuteCdcTx();
         }
 
@@ -286,6 +286,14 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
     void ExecuteCdcTx() {
         TxBody.SetInternal(true);
         PathId.ToProto(TxBody.MutableExpectedReplicationOwnerPathId());
+
+        if (Cdc.AttachExisting) {
+            // DROP keeps the read-only table and its owner id, but removes the replication.
+            auto& owner = *TxBody.AddApplyIf();
+            owner.SetPathOwnerId(PathId.OwnerId);
+            owner.SetPathId(PathId.LocalPathId);
+        }
+
         if (Refusal
             && google::protobuf::util::MessageDifferencer::Equivalent(TxBody, Refusal->Proposal))
         {

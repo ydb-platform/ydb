@@ -87,13 +87,38 @@ class NameAndSuspendedChecksTest(Case):
         self.assertError(run(st([S, S]), [("nope", DISC)]), model.BAD_REQUEST, "Invalid pile name# nope")
 
     def test_unknown_pile_is_checked_before_suspended(self):
-        self.assertError(run(st([S, X]), [("pile2", DISC), ("nope", DISC)]),
+        self.assertError(run(st([S, X]), [("pile2", SYNC), ("nope", DISC)]),
                          model.BAD_REQUEST, "Invalid pile name# nope")
 
+    def test_suspended_pile_can_fail_over_or_rejoin(self):
+        state = st([S, X], generation=4, sync={1: 3})
+        self.assertState(run(state, failover("pile2")), [S, D], 0, 0, 5, sync={1: 5})
+        self.assertState(run(state, rejoin("pile2")), [S, N1], 0, 0, 5, sync={1: 3})
+
+    def test_disconnect_with_source_loss_restarts_unfinished_sync(self):
+        for stage in (N1, N2):
+            with self.subTest(stage=stage):
+                state = st([S, stage, X, S], generation=4, sync={1: 2, 2: 3})
+                tracker = model.SyncTracker()
+                tracker.reset_from(state)
+                tracker.stage[1] = model.Stage.SYNCED
+                tracker.bsc_cleared[1] = True
+                self.assertTrue(tracker.done(1))
+
+                result = run(state, [("pile3", DISC), ("pile4", DISC)], names=NAMES3 + ["pile4"])
+                self.assertState(result, [S, stage, D, D], 0, 0, 5, sync={1: 5, 2: 5, 3: 5})
+                tracker.on_commit(state, result.state)
+                self.assertEqual(tracker.stage[1], model.Stage.BLOCKS)
+                self.assertFalse(tracker.bsc_cleared[1])
+
+    def test_disconnect_of_suspended_pile_keeps_unfinished_sync(self):
+        state = st([S, N2, X], generation=4, sync={1: 2, 2: 3})
+        self.assertState(run(state, failover("pile3")), [S, N2, D], 0, 0, 5, sync={1: 2, 2: 5})
+
     def test_update_of_a_suspended_pile_prints_one_based_id(self):
-        self.assertError(run(st([S, X]), [("pile2", DISC)]),
+        self.assertError(run(st([S, X]), [("pile2", SYNC)]),
                          model.BAD_REQUEST, "cannot update suspended pile: 2")
-        self.assertError(run(st([X, S], primary=1), [("pile1", NOTSYNC)]),
+        self.assertError(run(st([X, S], primary=1), [("pile1", PROMOTED)]),
                          model.BAD_REQUEST, "cannot update suspended pile: 1")
 
     def test_suspended_pile_rejects_even_its_current_public_state(self):
@@ -101,7 +126,7 @@ class NameAndSuspendedChecksTest(Case):
                          model.BAD_REQUEST, "cannot update suspended pile: 2")
 
     def test_suspended_check_comes_before_multiple_primary(self):
-        self.assertError(run(st([S, X, S]), [("pile2", DISC), ("pile3", PRIMARY)]),
+        self.assertError(run(st([S, X, S]), [("pile2", SYNC), ("pile3", PRIMARY)]),
                          model.BAD_REQUEST, "cannot update suspended pile: 2")
 
     def test_unnamed_suspended_pile_stays_suspended(self):
@@ -206,8 +231,6 @@ class TransitionRulesTest(Case):
 
     def test_everything_can_be_disconnected(self):
         for start in (S, N1, N2, X):
-            if start == X:
-                continue  # a suspended pile can't be updated
             r = run(st([S, start]), failover("pile2"))
             self.assertState(r, [S, D], 0, 0, 2)
 
@@ -381,7 +404,7 @@ class ExhaustiveInvariantsTest(Case):
                     if new.per_pile[i] == S:
                         self.assertNotIn(i, new.sync)
                     if start.per_pile[i] == X and new.per_pile[i] != X:
-                        self.fail("a suspended pile was updated")
+                        self.assertIn(new.per_pile[i], (D, N1))
         self.assertGreater(count_ok, 0)
         self.assertGreater(count_err, 0)
 

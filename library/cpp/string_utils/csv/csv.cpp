@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <utility>
 
 #include "csv.h"
 
@@ -79,7 +78,7 @@ TString NCsvFormat::TLinesSplitter::ConsumeLine() {
             Escape = !Escape;
         }
         if (!result) {
-            result = std::move(line);
+            result = line;
         } else {
             result += line;
         }

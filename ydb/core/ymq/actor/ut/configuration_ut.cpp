@@ -4,6 +4,7 @@
 #include <ydb/core/testlib/basics/helpers.h>
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/core/ymq/actor/actor.h>
+#include <ydb/core/ymq/actor/cfg/cfg.h>
 #include <ydb/core/ymq/actor/events.h>
 #include <ydb/core/ymq/actor/serviceid.h>
 #include <ydb/core/ymq/base/action.h>
@@ -156,6 +157,7 @@ namespace NKikimr::NSQS {
                 SetupBasicServices(Runtime, app, true);
                 Runtime.SetLogPriority(NKikimrServices::SQS, NLog::PRI_DEBUG);
                 Runtime.RegisterService(NKqp::MakeKqpProxyID(Runtime.GetNodeId()), Runtime.Register(new TKqpMock(&State)));
+                Configure(Runtime.GetAppData().SqsConfig);
                 Service = Runtime.Register(CreateSqsService());
                 Runtime.RegisterService(MakeSqsServiceID(Runtime.GetNodeId()), Service);
 
@@ -163,6 +165,9 @@ namespace NKikimr::NSQS {
                 NActors::TDispatchOptions options;
                 options.FinalEvents.emplace_back(TSqsEvents::EvReadQueuesList);
                 UNIT_ASSERT(Runtime.DispatchEvents(options, TDuration::Seconds(10)));
+            }
+
+            virtual void Configure(NKikimrConfig::TSqsConfig&) {
             }
 
             void SendQueuesList(bool topicCreated = true, ui64 version = QueueVersion, ui32 tablesFormat = 1) {
@@ -215,6 +220,19 @@ namespace NKikimr::NSQS {
             TQueueState State;
             TActorId Service;
         };
+
+        template <bool EnableQuoting, bool EnableQueueLeader>
+        class TQuotingFixture: public TServiceFixture {
+            void Configure(NKikimrConfig::TSqsConfig& config) override {
+                config.SetEnableQueueLeader(EnableQueueLeader);
+                config.MutableQuotingConfig()->SetEnableQuoting(EnableQuoting);
+                config.MutableQuotingConfig()->MutableLocalRateLimiterConfig()->MutableRates()->SetStdSendMessageRate(10);
+            }
+        };
+
+        using TQuotingWithProxyingFixture = TQuotingFixture<true, true>;
+        using TQuotingWithoutProxyingFixture = TQuotingFixture<true, false>;
+        using TNoQuotingWithoutProxyingFixture = TQuotingFixture<false, false>;
 
         ui64 GetRequestedFlags(const NKikimrClient::TSqsRequest& request) {
             NActors::TTestBasicRuntime runtime;
@@ -401,6 +419,30 @@ namespace NKikimr::NSQS {
             // the limits do not change while the queue is served by the node
             const auto next = GetConfiguration(EFlags::NeedQueueAttributes);
             UNIT_ASSERT_VALUES_EQUAL(next->QuoterResources->ActionsResources.at(EAction::SendMessage).ResourceId, resources.at(EAction::SendMessage).ResourceId);
+        }
+
+        Y_UNIT_TEST_F(QuotasAreLocalWithProxying, TQuotingWithProxyingFixture) {
+            SendQueuesList();
+            UNIT_ASSERT(!GetConfiguration(EFlags::NeedQueueAttributes)->QueueQuoter);
+        }
+
+        Y_UNIT_TEST_F(QuotasAreSharedWithoutProxying, TQuotingWithoutProxyingFixture) {
+            SendQueuesList();
+            UNIT_ASSERT(GetConfiguration(EFlags::NeedQueueAttributes)->QueueQuoter);
+        }
+
+        Y_UNIT_TEST_F(NoSharedQuotasWithoutQuoting, TNoQuotingWithoutProxyingFixture) {
+            SendQueuesList();
+            UNIT_ASSERT(!GetConfiguration(EFlags::NeedQueueAttributes)->QueueQuoter);
+        }
+
+        Y_UNIT_TEST(QueueLeaderOptions) {
+            NKikimrConfig::TSqsConfig config;
+            UNIT_ASSERT(IsQueueLeaderEnabled(config));
+            config.SetEnableQueueLeader(false);
+            UNIT_ASSERT(!IsQueueLeaderEnabled(config));
+            config.SetEnableQueueMaster(true); // the old option has a priority
+            UNIT_ASSERT(IsQueueLeaderEnabled(config));
         }
     } // Y_UNIT_TEST_SUITE(QueueConfiguration)
 

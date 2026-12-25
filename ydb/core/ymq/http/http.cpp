@@ -7,6 +7,7 @@
 #include <ydb/core/http_proxy/sqs_xml/params.h>
 #include <ydb/core/ymq/actor/actor.h>
 #include <ydb/core/ymq/actor/auth_factory.h>
+#include <ydb/core/ymq/actor/cfg/cfg.h>
 #include <ydb/core/ymq/actor/events.h>
 #include <ydb/core/ymq/actor/log.h>
 #include <ydb/core/ymq/actor/serviceid.h>
@@ -567,9 +568,7 @@ bool THttpRequest::SetupRequest() {
 
     RLOG_SQS_BASE_DEBUG(*Parent_->ActorSystem_, "Create proxy action actor for request " << SecureShortUtf8DebugString(*requestHolder));
 
-    const bool enableQueueLeader = Parent_->Config.HasEnableQueueMaster()
-        ? Parent_->Config.GetEnableQueueMaster()
-        : Parent_->Config.GetEnableQueueLeader();
+    const bool enableQueueLeader = IsQueueLeaderEnabled(Parent_->Config);
 
     auto httpCallback = MakeHolder<THttpCallback>(this, *requestHolder);
 

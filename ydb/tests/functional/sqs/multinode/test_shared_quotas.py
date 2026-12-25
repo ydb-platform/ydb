@@ -21,11 +21,10 @@ class TestSqsSharedQueueQuotas(KikimrSqsTestBase):
     @classmethod
     def _setup_config_generator(cls):
         config_generator = super(TestSqsSharedQueueQuotas, cls)._setup_config_generator()
-        # every node processes its requests by itself
+        # every node processes its requests by itself, so the quotas of queues are shared between the nodes
         config_generator.yaml_config['sqs_config']['enable_queue_master'] = False
         config_generator.yaml_config['sqs_config']['quoting_config'] = {
             'enable_quoting': True,
-            'enable_shared_queue_quotas': True,
             'quota_deadline_ms': 150,
             'local_rate_limiter_config': {
                 'rates': {

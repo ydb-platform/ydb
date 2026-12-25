@@ -296,7 +296,8 @@ void TSqsService::Bootstrap() {
 
     InitSchemeCache();
     NodeTrackerActor_ = Register(new TNodeTrackerActor(SchemeCache_));
-    if (const auto& quoting = Cfg().GetQuotingConfig(); quoting.GetEnableQuoting() && quoting.HasLocalRateLimiterConfig() && quoting.GetEnableSharedQueueQuotas()) {
+    // The local limits of a queue are enough while all its requests are processed by one node.
+    if (const auto& quoting = Cfg().GetQuotingConfig(); quoting.GetEnableQuoting() && quoting.HasLocalRateLimiterConfig() && !IsQueueLeaderEnabled(Cfg())) {
         QueueQuoter_ = Register(CreateQueueQuoter(MonitoringCounters_));
     }
 

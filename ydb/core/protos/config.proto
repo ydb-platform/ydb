@@ -1264,10 +1264,6 @@ message TSqsConfig {
         // Only one of quoter configs could be set
         optional TLocalRateLimiterConfig LocalRateLimiterConfig = 3;
         optional TKesusQuoterConfig KesusQuoterConfig = 4;
-
-        // Share the per queue rates of LocalRateLimiterConfig between the nodes through the topic of the queue.
-        // Must be turned on only after the update of all the nodes.
-        optional bool EnableSharedQueueQuotas = 5 [default = false];
     }
 
     optional TQuotingConfig QuotingConfig = 47;

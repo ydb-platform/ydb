@@ -173,7 +173,13 @@ def validate_update(
             return _fail(model.INTERNAL_ERROR,
                          "Pile '%s' is being %s the cluster, its state can't be changed until BSC finishes" % (
                              pile_names[i], "added to" if pending["kind"] == "ADD" else "removed from"))
-        if new == Stored.DISCONNECTED or new == Stored.SUSPENDED:
+        if new == Stored.DISCONNECTED:
+            continue
+        if new == Stored.SUSPENDED:
+            if cur != Stored.SYNCHRONIZED:
+                return _fail(model.INTERNAL_ERROR,
+                             "Pile '%s' is %s, only SYNCHRONIZED pile can be suspended; "
+                             "switch it to DISCONNECTED instead" % (pile_names[i], cur.name))
             continue
         if new == Stored.SYNCHRONIZED:
             return _fail(model.INTERNAL_ERROR, "Can't switch to SYNCHRONIZED directly")

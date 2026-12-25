@@ -1455,3 +1455,29 @@ class TestPqRowDispatcher(TestYdsBase):
         assert io.read(len(expected), topic_path=io.output_topic) == expected
         io.wait_actor_count("FQ_ROW_DISPATCHER_SESSION", 1)
         io.stop(query_id)
+
+    def test_change_partition_count(self, ydb_topics):
+        io = ydb_topics("test_change_partition_count", partitions=1, shared=True)
+        create_input_consumer(io)
+
+        sql = CONSUMER_PRAGMA + rf'''
+            INSERT INTO {io.output}
+            SELECT CAST(time AS String) FROM {io.input}
+                WITH (format=json_each_row, SCHEMA (time UInt64 NOT NULL));'''
+
+        query_id = io.start(sql)
+        io.wait_actor_count("FQ_ROW_DISPATCHER_SESSION", 1)
+
+        io.write(['{"time": 101}'])
+        assert io.read(1) == ['101']
+        io.update_stream(io.input_topic, partitions_count=2, endpoint=io.endpoint)
+        io.checkpoint(query_id, count=2)
+
+        io.stop(query_id)
+        io.wait_actor_count("FQ_ROW_DISPATCHER_SESSION", 0)
+        io.resume(query_id, disposition='FROM_CHECKPOINT')
+
+        io.write(['{"time": 203}'])
+        assert io.read(1) == ['203']
+
+        io.stop(query_id)

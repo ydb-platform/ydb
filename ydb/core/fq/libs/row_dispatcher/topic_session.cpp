@@ -1230,8 +1230,6 @@ void TTopicSession::Handle(TEvPrivate::TEvSendStatistic::TPtr&) {
 }
 
 void TTopicSession::Handle(TEvPrivate::TEvGetEventByTimerEvent::TPtr&) {
-    YDB_LOG_TRACE("TEvGetEventByTimerEvent",
-        {"logPrefix", LogPrefix});
     // Workaround for a partition reading bug:
     // In some cases, the partition may stop delivering new events due to missed notifications or lost subscriptions,
     // causing the session to stall and not receive further data. To address this, we periodically schedule a timer event

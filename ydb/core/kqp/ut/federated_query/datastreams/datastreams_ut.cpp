@@ -1469,6 +1469,47 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
         });
     }
 
+    Y_UNIT_TEST_F(ReadSystemMetadataFieldsInStreamingQuery, TStreamingTestFixture) {
+        constexpr char inputTopicName[] = "inReadSystemMetadataFields";
+        constexpr char outputTopicName[] = "outReadSystemMetadataFields";
+        CreateTopic(inputTopicName);
+        CreateTopic(outputTopicName);
+
+        constexpr char pqSourceName[] = "sourceName";
+        CreatePqSource(pqSourceName);
+
+        const auto completed = GetCounters()->GetSubgroup("subsystem", "checkpoint_coordinator")->GetCounter("CompletedCheckpoints", true);
+        const auto initial = completed->Val();
+
+        constexpr char queryName[] = "streamingQuery";
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY `{query_name}` AS
+            DO BEGIN
+                $input = SELECT
+                    CAST(__ydb_partition_id as String) as part_id,
+                    CAST(__ydb_offset as String) as offset,
+                    value as value
+                    FROM `{pq_source}`.`{input_topic}` WITH (
+                    FORMAT = "json_each_row",
+                    SCHEMA (
+                        key Uint64 NOT NULL,
+                        value String NOT NULL
+                    )
+                );
+                INSERT INTO `{pq_source}`.`{output_topic}`
+                    SELECT part_id || "-" || offset || "-" || value FROM $input;
+            END DO;)", "query_name"_a = queryName, "pq_source"_a = pqSourceName, "input_topic"_a = inputTopicName,
+            "output_topic"_a = outputTopicName));
+
+        CheckScriptExecutionsCount(1, 1);
+        WaitFor(TEST_OPERATION_TIMEOUT, "first streaming checkpoint", [&] {
+            return completed->Val() > initial;
+        });
+
+        WriteTopicMessage(inputTopicName, R"({"key": 1, "value": "value1"})");
+        ReadTopicMessages(outputTopicName, { "0-0-value1" });
+    }
+
     Y_UNIT_TEST_F(ReadSystemColumnsWithoutRename, TStreamingTestFixture) {
         InternalInitFederatedQuerySetupFactory = true;
         auto& config = SetupAppConfig();

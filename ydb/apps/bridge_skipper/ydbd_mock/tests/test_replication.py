@@ -107,35 +107,48 @@ class ReplicationCase(unittest.IsolatedAsyncioTestCase):
         return h
 
     def assertCommitsAreConsistent(self, h):
-        """Every install at one generation, by any route (commit, push, pull), has the same content."""
-        by_generation = {}
+        """Every install at one version, by any route (commit, push, pull), has the same content."""
+        by_version = {}
         for inst in h.instances:
             seen = []
             for e in inst.events.query(kind="commit"):
                 if e["kind"] != "commit":
                     continue
-                seen.append(e["generation"])
-                by_generation.setdefault(e["generation"], set()).add(
+                version = (e["generation"], e["revision"])
+                seen.append(version)
+                by_version.setdefault(version, set()).add(
                     (tuple(sorted(e["after"].items())), tuple(e["stored"])))
-            self.assertEqual(seen, sorted(seen), "generations on %s went backwards: %s" % (inst.name, seen))
+            self.assertEqual(seen, sorted(seen), "versions on %s went backwards: %s" % (inst.name, seen))
             self.assertEqual(len(seen), len(set(seen)), "duplicate commit on %s: %s" % (inst.name, seen))
-        for generation, variants in by_generation.items():
-            self.assertEqual(len(variants), 1, "two different commits at generation %d: %s" % (generation, variants))
+        for version, variants in by_version.items():
+            self.assertEqual(len(variants), 1, "two different commits at version %s: %s" % (version, variants))
         self.assertReplicasAgree(h)
 
     def assertReplicasAgree(self, h):
-        """Two live replicas at the same generation hold the same snapshot (no split brain)."""
-        by_generation = {}
+        """Two live replicas at the same version hold the same snapshot (no split brain)."""
+        by_version = {}
         for inst in h.live():
-            by_generation.setdefault(inst.state.generation, []).append(inst)
-        for generation, group in by_generation.items():
+            by_version.setdefault(inst.state.version, []).append(inst)
+        for version, group in by_version.items():
             first = group[0].state.to_json()
             for inst in group[1:]:
                 self.assertEqual(
                     inst.state.to_json(), first,
-                    "split brain at generation %d: %s has %s, %s has %s" % (
-                        generation, group[0].name, group[0].state.describe(group[0].names),
+                    "split brain at version %s: %s has %s, %s has %s" % (
+                        version, group[0].name, group[0].state.describe(group[0].names),
                         inst.name, inst.state.describe(inst.names)))
+
+
+class ReplicationConsistencyTest(ReplicationCase):
+    async def test_metadata_commits_at_the_same_generation(self):
+        h = await self.make(2)
+        first, second = h.instances
+        for _ in range(2):
+            snapshot = model.derive_metadata(first.state)
+            self.assertTrue(first._install(snapshot, cause="metadata", origin=first.name, via="commit"))
+            self.assertReplicasAgree(h)
+            self.assertTrue(second._install(snapshot, cause="metadata", origin=first.name, via="push"))
+        self.assertCommitsAreConsistent(h)
 
 
 class AdminCommitTest(ReplicationCase):

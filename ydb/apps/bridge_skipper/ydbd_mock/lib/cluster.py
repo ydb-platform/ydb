@@ -585,7 +585,7 @@ class PileInstance:
         self.tracker.on_commit(old, new)
         changed = [self.names[i] for i in model.changed_piles(old, new)]
         self.events.append(
-            "commit", cause=cause, via=via, origin=origin, generation=new.generation,
+            "commit", cause=cause, via=via, origin=origin, generation=new.generation, revision=new.revision,
             before=self.vector(old), after=self.vector(new), changed=changed,
             stored=[model.Stored(x).name for x in new.per_pile])
         self._rearm()

@@ -38,8 +38,10 @@ def process_vslot(vslot, node_mon_map, blob_id):
         'to': blob_id,
         'internals': 'yes'
     }
-    data = common.fetch(page, params, fmt='raw').decode('utf-8')
-    data = json.loads(data)
+    try:
+        data = json.loads(common.fetch(page, params, fmt='raw'))
+    except common.ConnectionError as e:
+        data = {'error_msg': str(e) or 'Connection failed'}
     if data.get('error_msg'):
         slot = vslot.VSlotId
         print(f"VSlot {slot.NodeId}:{slot.PDiskId}:{slot.VSlotId}: {data['error_msg']}", file=sys.stderr)
@@ -93,5 +95,5 @@ def do(args):
         if rows:
             table_output.dump(rows, args)
     except Exception as e:
-        common.print_status(args, success=False, error_reason=e)
+        common.print_status(args, success=False, error_reason=str(e))
         sys.exit(1)

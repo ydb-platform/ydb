@@ -45,12 +45,25 @@ Y_UNIT_TEST_SUITE(VDiskBlobStatTests) {
         TTestEnv env(nullptr, false, 0, TTestEnv::EStartMode::BeforeRecovery);
         auto* runtime = env.GetRuntime();
         const TActorId edge = runtime->AllocateEdgeActor(1);
-        auto request = MakeGetBlobRequest(TLogoBlobID(1, 1, 1, 0, 1, 0, 0), false);
+        auto request = MakeGetBlobRequest(TLogoBlobID(1, 1, 1, 0, 1, 0), false);
         runtime->Send(new IEventHandle(
             env.GetVDiskServiceId(), edge, request.release(), 0, RequestCookie), 1);
         auto response = runtime->WaitForEdgeActorEvent<TEvGetLogoBlobResponse>(edge);
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, RequestCookie);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.error_msg(), "VDisk is not ready");
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.logoblobs_size(), 0);
+    }
+
+    Y_UNIT_TEST(GetLogoBlobRejectsPartOutsideGroup) {
+        TTestEnv env(nullptr, false, 1);
+        auto* runtime = env.GetRuntime();
+        const TActorId edge = runtime->AllocateEdgeActor(1);
+        // The test group uses ErasureNone and has only part 1.
+        auto request = MakeGetBlobRequest(TLogoBlobID(1, 1, 1, 0, 1, 0, 2), false);
+        runtime->Send(new IEventHandle(
+            env.GetVDiskServiceId(), edge, request.release()), 1);
+        auto response = runtime->WaitForEdgeActorEvent<TEvGetLogoBlobResponse>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.error_msg(), "Blob part ID exceeds group part count");
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.logoblobs_size(), 0);
     }
 

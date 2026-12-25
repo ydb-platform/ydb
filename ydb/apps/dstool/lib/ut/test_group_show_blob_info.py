@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -21,18 +22,18 @@ def test_getblob_uses_each_vslot_node(monkeypatch):
 
 
 @pytest.mark.parametrize('invalid_id', ('', ' ', 'garbage', '[1:2:3:4:5:6:]', '[1:2:3:4:5:6:16]'))
-def test_invalid_blob_id_fails_before_fetch(monkeypatch, invalid_id):
+def test_invalid_blob_id_fails_before_fetch(monkeypatch, capsys, invalid_id):
     fetch_base_config = Mock()
-    print_status = Mock()
     monkeypatch.setattr(blob_info.common, 'fetch_base_config', fetch_base_config)
-    monkeypatch.setattr(blob_info.common, 'print_status', print_status)
 
     with pytest.raises(SystemExit) as exc:
-        blob_info.do(SimpleNamespace(group_id=1, blob_id=invalid_id))
+        blob_info.do(SimpleNamespace(group_id=1, blob_id=invalid_id, format='json'))
 
     assert exc.value.code == 1
     fetch_base_config.assert_not_called()
-    assert isinstance(print_status.call_args.kwargs['error_reason'], ValueError)
+    result = json.loads(capsys.readouterr().out)
+    assert result['status'] == 'error'
+    assert 'Invalid blob id' in result['description']
 
 
 @pytest.mark.parametrize('blob_id', ('[1:2:3:4:5:6:0]', '[1:2:3:4:5:6:3]'))
@@ -41,9 +42,10 @@ def test_accepts_whole_blob_and_part_ids(blob_id):
 
 
 @pytest.mark.parametrize('all_failed', (False, True))
-def test_vslot_errors_do_not_discard_other_replies(monkeypatch, capsys, all_failed):
+@pytest.mark.parametrize('unreachable', (False, True))
+def test_vslot_errors_do_not_discard_other_replies(monkeypatch, capsys, all_failed, unreachable):
     slots = [SimpleNamespace(VSlotId=SimpleNamespace(NodeId=node, PDiskId=2, VSlotId=3)) for node in (4, 5, 6)]
-    error = b'{"error_msg":"VDisk is not ready"}'
+    error = blob_info.common.ConnectionError('Node unavailable') if unreachable else b'{"error_msg":"VDisk is not ready"}'
     replies = [error] * 3 if all_failed else [
         b'{"logoblobs":[{"id":"first","status":"OK","ingress":"a"}]}',
         error,
@@ -57,10 +59,9 @@ def test_vslot_errors_do_not_discard_other_replies(monkeypatch, capsys, all_fail
     monkeypatch.setattr(blob_info.common, 'build_vslot_map', Mock())
     monkeypatch.setattr(blob_info.common, 'fetch_node_mon_map', Mock())
     monkeypatch.setattr(blob_info.common, 'vslots_of_group', Mock(return_value=slots))
-    monkeypatch.setattr(blob_info.common, 'print_status', Mock())
     monkeypatch.setattr(blob_info.table, 'TableOutput', Mock(return_value=output))
 
-    args = SimpleNamespace(group_id=1, blob_id='[1:2:3:4:5:6:0]')
+    args = SimpleNamespace(group_id=1, blob_id='[1:2:3:4:5:6:0]', format='json')
     if all_failed:
         with pytest.raises(SystemExit) as exc:
             blob_info.do(args)
@@ -74,5 +75,12 @@ def test_vslot_errors_do_not_discard_other_replies(monkeypatch, capsys, all_fail
         ], args)
     assert fetch.call_count == 3
     captured = capsys.readouterr()
-    assert 'VSlot 5:2:3: VDisk is not ready' in captured.err
-    assert not captured.out
+    reason = 'Node unavailable' if unreachable else 'VDisk is not ready'
+    assert f'VSlot 5:2:3: {reason}' in captured.err
+    if all_failed:
+        assert json.loads(captured.out) == {
+            'status': 'error',
+            'description': 'All VSlots failed to return blob information',
+        }
+    else:
+        assert not captured.out

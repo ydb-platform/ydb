@@ -485,6 +485,10 @@ namespace NKikimr {
 
                 if (params.To.Empty()) {
                     // exact query
+                    if (params.From->PartId() > Top->GType.TotalPartCount()) {
+                        HandleErrorAndDie(ctx, "Blob part ID exceeds group part count");
+                        return;
+                    }
                     IsRangeQuery = false;
                     if constexpr (!IsHttpInfo) {
                         // The index identifies whole blobs; a part ID needs a data query.

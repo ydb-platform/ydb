@@ -1002,7 +1002,8 @@ public:
             if (QueryState->PreparedQuery->HasUnsafeTruncate()) {
                 // Recompiling under the old UID could let a prepared truncate wipe a replacement
                 // table. Retire that UID and perform a fresh lookup by text or prepared ID.
-                QueryCache->EraseIfCurrent(QueryState->CompileResult->Uid, QueryState->PublishedEntry);
+                QueryCache->EraseIfCurrent(QueryState->CompileResult->Uid,
+                    QueryState->Reuse.InvalidationToken(QueryState->CompileResult));
                 QueryState->TableVersions.clear();
                 CompileQuery();
                 return;

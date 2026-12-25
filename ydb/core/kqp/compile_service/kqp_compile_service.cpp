@@ -603,14 +603,20 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
         }
 
         TCacheValue value{.Deliveries = deliveries};
+        // A prepared TRUNCATE must stay bound to the original table. Neither
+        // recompiling the text nor resuming a graph preserves that binding.
+        const bool truncate = result->PreparedQuery->HasUnsafeTruncate();
         if (uncacheable) {
+            if (truncate) {
+                return rule;
+            }
             // Preserve a rejected UID or one the client can actually execute.
             if (bound ? !rejected : !(explicitPrepare || returnExecutionId)) {
                 return rule;
             }
             value.Content = TCacheQuery{};
         } else if (allowCache && !tableClash) {
-            if (attempt.EnablePreCboCache && !attempt.SkipExactCache && output.PreCboGraph) {
+            if (!truncate && attempt.EnablePreCboCache && !attempt.SkipExactCache && output.PreCboGraph) {
                 value.Content = TCacheGraph{output.PreCboGraph};
             }
         } else {
@@ -1384,6 +1390,13 @@ private:
         try {
             if (compileResult->Status == Ydb::StatusIds::SUCCESS) {
                 auto waiting = RequestsQueue.GetJoinable(compileRequest, /*isolateContexts=*/CompileCacheV2);
+                const bool hasUnsafeTruncate = compileResult->PreparedQuery->HasUnsafeTruncate();
+                if (hasUnsafeTruncate && !CompileCacheV2) {
+                    // V1 joins by query text even if a temporary table shadows the target in one session.
+                    EraseIf(waiting, [&](auto it) {
+                        return hasTempTablesNameClashes || HasTempTablesNameClashes(compileResult, it->TempTablesState);
+                    });
+                }
                 const auto rule = DecideCachePublication(compileRequest, waiting, compileResult, ev->Get()->CacheOutput,
                     isStale, hasTempTablesNameClashes);
                 if (isStale) {
@@ -1434,6 +1447,8 @@ private:
                 TStringBuf unsupportedPrepare;
                 if (hasTempTablesNameClashes) {
                     unsupportedPrepare = "Cannot prepare a query that references a temporary table";
+                } else if (hasUnsafeTruncate && !compileResult->AllowCache) {
+                    unsupportedPrepare = "Cannot prepare TRUNCATE without a cacheable plan bound to the original table";
                 } else if (published.Outcome == ECachePublication::SensitiveText) {
                     unsupportedPrepare = "Cannot prepare a query that requires caching sensitive SQL text";
                 }

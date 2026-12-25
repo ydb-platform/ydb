@@ -15288,10 +15288,14 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             ctx, disk.PBServiceId, new NDDisk::TEvWritePersistentBuffers(
                 creds, {0, 0, BlockSize}, 30, {}, destinations, 1000));
         const auto& results = writeResult->Get()->Record.GetResult();
-        UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(results[0].GetPersistentBufferId().GetPDiskId(), disk.PDiskId);
         UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(results[0].GetResult().GetStatus()),
             static_cast<int>(TReplyStatus::BROKEN));
+        UNIT_ASSERT_VALUES_EQUAL(results[1].GetPersistentBufferId().GetPDiskId(), disk.PDiskId + 1);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(results[1].GetResult().GetStatus()),
+            static_cast<int>(TReplyStatus::ERROR));
+        UNIT_ASSERT_VALUES_EQUAL(results[1].GetResult().GetErrorReason(), "Indirect write coordinator failed");
 
         const auto readThenWriteResult = SendToDDiskAndWait<NDDisk::TEvWritePersistentBuffersResult>(
             ctx, disk.PBServiceId, new NDDisk::TEvReadThenWritePersistentBuffers(

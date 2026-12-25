@@ -717,14 +717,16 @@ namespace {
                         && id.GetPDiskId() == BaseInfo.PDiskId
                         && id.GetDDiskSlotId() == BaseInfo.VDiskSlotId;
                     const bool unattempted = status == TStatus::BROKEN && !isLocal;
-                    // Leave unattempted peers available for the client's direct-write fallback.
-                    if (write && unattempted) {
-                        continue;
-                    }
                     auto* item = result->Record.AddResult();
                     item->MutablePersistentBufferId()->CopyFrom(id);
                     item->MutableResult()->SetStatus(unattempted ? TStatus::ERROR : status);
-                    item->MutableResult()->SetErrorReason(reason);
+                    // Complete each outstanding indirect write. NBS recognizes this
+                    // ERROR reason as a coordinator failure and can retry the peer directly.
+                    if (write && unattempted) {
+                        item->MutableResult()->SetErrorReason("Indirect write coordinator failed");
+                    } else {
+                        item->MutableResult()->SetErrorReason(reason);
+                    }
                 }
                 reply = std::move(result);
                 break;

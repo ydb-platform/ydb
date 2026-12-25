@@ -7,11 +7,30 @@
 #include <util/string/hex.h>
 #include <util/generic/guid.h>
 
+#define INCLUDE_YDB_INTERNAL_H
+#include <ydb/public/sdk/cpp/src/client/impl/executor/executor_impl.h>
+#undef INCLUDE_YDB_INTERNAL_H
+
 #include <format>
 
 namespace NYdb::inline Dev::NTopic {
 
 namespace {
+
+struct TProducerPool final: IExecutor {
+    TProducerPool(std::shared_ptr<TThreadPoolExecutor> target, TThreadPoolExecutor::ETask kind)
+        : Target(std::move(target))
+        , Kind(kind)
+    {}
+
+    void DoStart() override { Target->Start(); }
+    void Post(TFunction&& task) override { Target->Post(std::move(task), Kind); }
+    bool IsAsync() const override { return true; }
+    void Stop() override {}
+
+    const std::shared_ptr<TThreadPoolExecutor> Target;
+    const TThreadPoolExecutor::ETask Kind;
+};
 
 static constexpr auto PARTITION_KEY_META_KEY = "__partition_key";
 static constexpr size_t DESCRIBE_TOPIC_ATTEMPTS = 3;
@@ -1636,8 +1655,10 @@ TProducer::TProducer(
     Client(client),
     DbDriverState(dbDriverState),
     Metrics(this),
-    Settings(settings)
+    Settings(settings),
+    Handlers(std::make_shared<TWriteSessionSettings::TEventHandlers>(settings.EventHandlers_))
 {
+    Handlers->HandlersExecutor_.reset();
     if (settings.ProducerIdPrefix_.empty()) {
         ythrow TContractViolation("ProducerIdPrefix is required for Producer");
     }
@@ -1749,6 +1770,15 @@ TProducer::TProducer(
     ShutdownPromise = NThreading::NewPromise();
     ShutdownFuture = ShutdownPromise.GetFuture();
 
+    if (auto pool = std::dynamic_pointer_cast<TThreadPoolExecutor>(Settings.EventHandlers_.HandlersExecutor_)) {
+        if (pool->HasBoundedQueue()) {
+            Settings.EventHandlers_.HandlersExecutor(std::make_shared<TProducerPool>(pool, TThreadPoolExecutor::ETask::Handler));
+        }
+        if (pool == Settings.CompressionExecutor_) {
+            Settings.CompressionExecutor(std::make_shared<TProducerPool>(pool, TThreadPoolExecutor::ETask::Compression));
+        }
+    }
+
     SessionsWorker = std::make_shared<TSessionsWorker>(this);
     MessagesWorker = std::make_shared<TMessagesWorker>(this);
     EventsWorker = std::make_shared<TEventsWorker>(this);
@@ -1815,7 +1845,10 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
         };
     }
 
-    SetCloseDeadline(closeTimeout);
+    // RAW blocks can still be sent by the wakeup timer.
+    const auto* pool = dynamic_cast<const TProducerPool*>(Settings.CompressionExecutor_.get());
+    const bool cannotWait = Settings.Codec_ != ECodec::RAW && pool && !pool->Target->CanWaitForCompression();
+    SetCloseDeadline(cannotWait ? TDuration::Zero() : closeTimeout);
     ClosePromise.TrySetValue();
 
     Flush().Wait(CloseDeadline);
@@ -1879,9 +1912,6 @@ TProducer::~TProducer() {
         if (MainWorkerThread) {
             MainWorkerThread->Join();
             MainWorkerThread.Reset();
-        }
-        if (auto handlersExecutor = Settings.EventHandlers_.HandlersExecutor_) {
-            handlersExecutor->Stop();
         }
     } catch (...) {
         // Destructors must not throw.
@@ -1976,13 +2006,13 @@ void TProducer::RunUserEventLoop() {
         if (auto* readyToAcceptEvent = std::get_if<TWriteSessionEvent::TReadyToAcceptEvent>(&*event)) {
             if (Settings.EventHandlers_.ReadyToAcceptHandler_) {
                 handlersExecutor->Post(
-                    [this, ev = std::move(*readyToAcceptEvent)]() mutable {
-                        Settings.EventHandlers_.ReadyToAcceptHandler_(ev);
+                    [handlers = Handlers, ev = std::move(*readyToAcceptEvent)]() mutable {
+                        handlers->ReadyToAcceptHandler_(ev);
                     });
             } else if (Settings.EventHandlers_.CommonHandler_) {
                 handlersExecutor->Post(
-                    [this, ev = std::move(*event)]() mutable {
-                        Settings.EventHandlers_.CommonHandler_(ev);
+                    [handlers = Handlers, ev = std::move(*event)]() mutable {
+                        handlers->CommonHandler_(ev);
                     });
             }
             continue;
@@ -1991,28 +2021,31 @@ void TProducer::RunUserEventLoop() {
         if (auto* acksEvent = std::get_if<TWriteSessionEvent::TAcksEvent>(&*event)) {
             if (Settings.EventHandlers_.AcksHandler_) {
                 handlersExecutor->Post(
-                    [this, ev = std::move(*acksEvent)]() mutable {
-                        Settings.EventHandlers_.AcksHandler_(ev);
+                    [handlers = Handlers, ev = std::move(*acksEvent)]() mutable {
+                        handlers->AcksHandler_(ev);
                     });
             } else if (Settings.EventHandlers_.CommonHandler_) {
                 handlersExecutor->Post(
-                    [this, ev = std::move(*event)]() mutable {
-                        Settings.EventHandlers_.CommonHandler_(ev);
+                    [handlers = Handlers, ev = std::move(*event)]() mutable {
+                        handlers->CommonHandler_(ev);
                     });
             }
             continue;
         }
 
         if (auto* sessionClosedEvent = std::get_if<TSessionClosedEvent>(&*event)) {
+            if (CloseNotified.exchange(true)) {
+                break;
+            }
             if (Settings.EventHandlers_.SessionClosedHandler_) {
                 handlersExecutor->Post(
-                    [this, ev = std::move(*sessionClosedEvent)]() mutable {
-                        Settings.EventHandlers_.SessionClosedHandler_(ev);
+                    [handlers = Handlers, ev = std::move(*sessionClosedEvent)]() mutable {
+                        handlers->SessionClosedHandler_(ev);
                     });
             } else if (Settings.EventHandlers_.CommonHandler_) {
                 handlersExecutor->Post(
-                    [this, ev = std::move(*event)]() mutable {
-                        Settings.EventHandlers_.CommonHandler_(ev);
+                    [handlers = Handlers, ev = std::move(*event)]() mutable {
+                        handlers->CommonHandler_(ev);
                     });
             }
             break;

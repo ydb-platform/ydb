@@ -35,7 +35,7 @@ public:
 
 private:
     enum class EBuildRetry { Accept, Reject, Restart };
-    EBuildRetry CheckPreparedBuildRetry(ui64 txId, const NKikimrTxDataShard::TFlatSchemeTransaction& retry,
+    EBuildRetry CheckBuildRetry(ui64 txId, const NKikimrTxDataShard::TFlatSchemeTransaction& retry,
         TTransactionContext& txc);
 
     bool CheckSchemeTx(TActiveTransaction *activeTx);
@@ -89,7 +89,7 @@ bool TCheckSchemeTxUnit::IsReadyToExecute(TOperation::TPtr) const
     return true;
 }
 
-TCheckSchemeTxUnit::EBuildRetry TCheckSchemeTxUnit::CheckPreparedBuildRetry(
+TCheckSchemeTxUnit::EBuildRetry TCheckSchemeTxUnit::CheckBuildRetry(
     ui64 txId, const NKikimrTxDataShard::TFlatSchemeTransaction& retry, TTransactionContext& txc)
 {
     using TTxDetails = TDataShard::Schema::TxDetails;
@@ -177,17 +177,6 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
         {"generation", seqNo.Generation},
         {"round", seqNo.Round});
 
-    const auto& finalize = tx.GetFinalizeBuildIndex();
-    const auto& outcome = finalize.GetOutcome();
-    if (finalize.HasBuildColumnId() && finalize.HasOutcome()
-        && (!outcome.HasApply() || outcome.GetApply().HasIndexPathId()))
-    {
-        BuildResult(op)->SetProcessError(NKikimrTxDataShard::TError::SCHEME_CHANGED,
-            "Generated column finalization expects an empty Apply or no outcome");
-        op->Abort(EExecutionUnitKind::FinishPropose);
-        return EExecutionStatus::Executed;
-    }
-
     const auto existingOp = Pipeline.FindOp(op->GetTxId());
     const bool retry = existingOp && existingOp->IsSchemeTx();
     // The prepared operation may have been restored without its body.
@@ -201,7 +190,7 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
 
     if (schemaOp && (schemaOp->IsInitiateBuildIndex() || schemaOp->IsFinalizeBuildIndex() || IsGeneratedBuildTx(tx))) {
         // A planned transaction can still be in flight. Validate the retry before advancing the sequence number.
-        switch (CheckPreparedBuildRetry(op->GetTxId(), tx, txc)) {
+        switch (CheckBuildRetry(op->GetTxId(), tx, txc)) {
             case EBuildRetry::Accept:
                 break;
             case EBuildRetry::Restart:
@@ -851,6 +840,13 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuildIdentity(TActiveTransaction *activeT
     const auto& initiate = tx.GetInitiateBuildIndex();
     const auto& finalize = tx.GetFinalizeBuildIndex();
     const bool starting = tx.HasInitiateBuildIndex();
+    const auto& outcome = finalize.GetOutcome();
+    if (!starting && finalize.HasOutcome() && (!outcome.HasApply() || outcome.GetApply().HasIndexPathId())) {
+        BuildResult(activeTx)->SetProcessError(NKikimrTxDataShard::TError::SCHEME_CHANGED,
+            "Generated column finalization expects an empty Apply or no outcome");
+        return false;
+    }
+
     const auto pathId = TPathId::FromProto(starting ? initiate.GetPathId() : finalize.GetPathId());
     const auto table = pathId.OwnerId == DataShard.GetPathOwnerId() ? DataShard.FindUserTable(pathId) : nullptr;
     const auto columnId = starting ? initiate.GetBuildColumnId() : finalize.GetBuildColumnId();
@@ -866,7 +862,7 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuildIdentity(TActiveTransaction *activeT
     bool validColumn;
     if (starting) {
         validColumn = table && table->CanInitiateGeneratedColumnBuild(columnId, buildId);
-    } else if (finalize.GetOutcome().HasApply()) {
+    } else if (outcome.HasApply()) {
         validColumn = column && column->IsStoredGenerated && column->MatchesActiveBuild(buildId);
     } else {
         // SchemeShard drops the hidden column before finalizing cancellation.
@@ -901,8 +897,7 @@ bool TCheckSchemeTxUnit::CheckFinalizeBuildIndex(TActiveTransaction *activeTx) {
     const auto snapshotKey = TSnapshotKey(pathId, finalize.GetSnapshotStep(), finalize.GetSnapshotTxId());
 
     if (!finalize.GetBuildColumnId() && DataShard.GetSnapshotManager().FindAvailable(snapshotKey) == nullptr) {
-        YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(),
-            "TCheckSchemeTxUnit::CheckFinalizeBuildIndex: description has nonexistent snapshot key",
+        YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "TCheckSchemeTxUnit::CheckFinalizeBuildIndex: description has nonexistent snapshot key",
             {"tabletId", DataShard.TabletID()},
             {"activeTxId", activeTx->GetTxId()},
             {"pathId", pathId},

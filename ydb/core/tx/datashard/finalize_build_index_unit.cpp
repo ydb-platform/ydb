@@ -91,7 +91,7 @@ public:
         Y_ENSURE(step != 0 || columnId);
 
         const ui64 buildIndexId = params.GetBuildIndexId();
-        // A cancelled constraint validation may still own the shared scan slot.
+        // The shared scan slot may belong to another operation.
         auto& scanManager = DataShard.GetScanManager();
         if (const auto* record = scanManager.Find(buildIndexId)) {
             for (auto scanId : record->ScanIds) {
@@ -104,7 +104,10 @@ public:
         if (const auto* info = scans.FindPtr(buildIndexId)) {
             DataShard.GetBuildIndexScanManager().PersistRemove(db, buildIndexId, info->SeqNoGeneration, info->SeqNoRound);
         }
-        DataShard.ClearPendingBuildIndexFinalResponse(buildIndexId);
+        // A progress transaction can publish its reply after our Execute.
+        txc.DB.OnPersistent([&dataShard = DataShard, buildIndexId] {
+            dataShard.ClearPendingBuildIndexFinalResponse(buildIndexId);
+        });
 
         if (step) {
             const TSnapshotKey key(pathId, step, txId);

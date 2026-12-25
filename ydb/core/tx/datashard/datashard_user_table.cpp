@@ -172,20 +172,26 @@ void TUserTable::FinishGeneratedColumnCancellation(ui32 columnId, ui64 buildInde
 bool TUserTable::FinishColumnBuilding() {
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
-    bool published = false;
-    for (auto& description : *schema.MutableColumns()) {
-        auto& column = Columns.at(description.GetId());
-        if (!description.GetIsBuildInProgress() || description.GetBuildIndexId() || column.IsStoredGenerated) {
-            continue;
+
+    bool changed = false;
+    for (auto& column : *schema.MutableColumns()) {
+        if (column.GetIsBuildInProgress()) {
+            auto& userColumn = Columns.at(column.GetId());
+            if (userColumn.IsStoredGenerated) {
+                continue;
+            }
+            userColumn.IsBuildInProgress = false;
+            userColumn.BuildIndexId = 0;
+            column.SetIsBuildInProgress(false);
+            column.ClearBuildIndexId();
+            changed = true;
         }
-        column.IsBuildInProgress = false;
-        description.SetIsBuildInProgress(false);
-        published = true;
     }
-    if (published) {
+
+    if (changed) {
         SetSchema(schema);
     }
-    return published;
+    return changed;
 }
 
 bool TUserTable::PublishGeneratedColumn(ui32 columnId, ui64 buildIndexId) {

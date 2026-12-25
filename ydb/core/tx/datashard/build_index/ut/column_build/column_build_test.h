@@ -10,22 +10,19 @@ public:
     static constexpr ui64 BuildId = 42;
 
     explicit TColumnBuildTest(ui32 shardCount = 1)
-        : TColumnBuildTest(TShardedTableOptions().Shards(shardCount), {}, {}, BuildId)
+        : TColumnBuildTest(TShardedTableOptions().Shards(shardCount))
     {}
 
     explicit TColumnBuildTest(const TShardedTableOptions& options,
         const NKikimrSchemeOp::TDefaultExpressionColumnDescription& expression = {},
-        const NKikimrConfig::TFeatureFlags& featureFlags = {},
-        ui64 uploadTarget = 0, bool preassignGeneratedBuildId = true)
-        : TUploadTestTable(options, [&expression, uploadTarget, preassignGeneratedBuildId](auto& value) {
+        const NKikimrConfig::TFeatureFlags& featureFlags = {}, ui64 buildId = BuildId)
+        : TUploadTestTable(options, [&expression, buildId](auto& value) {
             value.SetIsBuildInProgress(true);
+            if (buildId) {
+                value.SetBuildIndexId(buildId);
+            }
             if (expression.GetStored()) {
                 *value.MutableDefaultFromExpression() = expression;
-                if (preassignGeneratedBuildId) {
-                    value.SetBuildIndexId(BuildId);
-                }
-            } else if (uploadTarget) {
-                value.SetBuildIndexId(uploadTarget);
             }
         }, featureFlags)
     {}
@@ -39,7 +36,7 @@ public:
         NKikimrSchemeOp::TTableDescription schema;
         active.GetSchema(schema);
         auto ready = MakeIntrusive<NDataShard::TUserTable>(active, schema);
-        if (columnInfo.BuildIndexId) {
+        if (columnInfo.IsStoredGenerated) {
             UNIT_ASSERT(ready->PublishGeneratedColumn(ValueColumn, BuildId));
         } else {
             UNIT_ASSERT(ready->FinishColumnBuilding());

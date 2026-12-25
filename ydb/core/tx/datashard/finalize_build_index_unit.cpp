@@ -38,11 +38,13 @@ public:
         const auto version = params.GetTableSchemaVersion();
         Y_ENSURE(version);
 
+        const auto columnId = params.GetBuildColumnId();
+        const auto& outcome = params.GetOutcome();
         NIceDb::TNiceDb db(txc.DB);
         TUserTable::TPtr tableInfo;
         bool publishSchemaForCdc = false;
-        if (params.HasOutcome() && params.GetOutcome().HasApply()) {
-            const auto indexPathId = TPathId::FromProto(params.GetOutcome().GetApply().GetIndexPathId());
+        if (!columnId && outcome.HasApply()) {
+            const auto indexPathId = TPathId::FromProto(outcome.GetApply().GetIndexPathId());
 
             const auto oldTable = DataShard.FindUserTable(pathId);
             if (const auto it = oldTable->Indexes.find(indexPathId); it != oldTable->Indexes.end()) {
@@ -50,8 +52,8 @@ public:
             }
 
             tableInfo = DataShard.AlterTableSwitchIndexState(ctx, txc, pathId, version, indexPathId, NKikimrSchemeOp::EIndexStateReady);
-        } else if (params.HasOutcome() && params.GetOutcome().HasCancel()) {
-            const auto indexPathId = TPathId::FromProto(params.GetOutcome().GetCancel().GetIndexPathId());
+        } else if (!columnId && outcome.HasCancel()) {
+            const auto indexPathId = TPathId::FromProto(outcome.GetCancel().GetIndexPathId());
 
             const auto& userTables = DataShard.GetUserTables();
             Y_ENSURE(userTables.contains(pathId.LocalPathId));
@@ -62,11 +64,11 @@ public:
             tableInfo = DataShard.AlterTableDropIndex(ctx, txc, pathId, version, indexPathId);
         } else {
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
-            if (const auto columnId = params.GetBuildColumnId()) {
-                const auto outcome = params.GetOutcome().HasApplyColumn()
+            if (columnId) {
+                const auto columnOutcome = outcome.HasApply()
                     ? TUserTable::EColumnBuildOutcome::Apply
                     : TUserTable::EColumnBuildOutcome::Cancel;
-                publishSchemaForCdc = tableInfo->FinishOwnedColumnBuilding(columnId, params.GetBuildIndexId(), outcome);
+                publishSchemaForCdc = tableInfo->FinishOwnedColumnBuilding(columnId, params.GetBuildIndexId(), columnOutcome);
             } else {
                 publishSchemaForCdc = tableInfo->FinishUnownedColumnBuilding();
             }
@@ -87,7 +89,7 @@ public:
 
         ui64 step = params.GetSnapshotStep();
         ui64 txId = params.GetSnapshotTxId();
-        Y_ENSURE(step != 0 || params.GetBuildColumnId());
+        Y_ENSURE(step != 0 || columnId);
 
         const ui64 buildIndexId = params.GetBuildIndexId();
         // A cancelled constraint validation may still own the shared scan slot.

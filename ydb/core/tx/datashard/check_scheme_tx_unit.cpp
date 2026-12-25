@@ -115,7 +115,7 @@ TCheckSchemeTxUnit::EBuildRetry TCheckSchemeTxUnit::CheckPreparedBuildRetry(
         Y_ENSURE(prepared.HasFinalizeBuildIndex() && retry.HasFinalizeBuildIndex());
         const auto& original = prepared.GetFinalizeBuildIndex();
         const auto& updated = retry.GetFinalizeBuildIndex();
-        if (original.HasBuildColumnId() || updated.HasBuildColumnId() || updated.GetOutcome().HasApplyColumn()) {
+        if (original.HasBuildColumnId() || updated.HasBuildColumnId()) {
             return MessageDifferencer::Equals(original, updated) ? EBuildRetry::Proceed : EBuildRetry::Reject;
         }
     }
@@ -188,6 +188,17 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
         {"schemeShardId", activeTx->GetSchemeShardId()},
         {"generation", seqNo.Generation},
         {"round", seqNo.Round});
+
+    const auto& finalize = tx.GetFinalizeBuildIndex();
+    const auto& outcome = finalize.GetOutcome();
+    if (finalize.HasBuildColumnId() && finalize.HasOutcome()
+        && (!outcome.HasApply() || outcome.GetApply().HasIndexPathId()))
+    {
+        BuildResult(op)->SetProcessError(NKikimrTxDataShard::TError::SCHEME_CHANGED,
+            "Generated column finalization expects an empty Apply or no outcome");
+        op->Abort(EExecutionUnitKind::FinishPropose);
+        return EExecutionStatus::Executed;
+    }
 
     const auto existingOp = Pipeline.FindOp(op->GetTxId());
     const TSchemaOperation* schemaOp = nullptr;
@@ -850,8 +861,7 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuildIdentity(TActiveTransaction *activeT
     const auto& initiate = tx.GetInitiateBuildIndex();
     const auto& finalize = tx.GetFinalizeBuildIndex();
     const bool starting = tx.HasInitiateBuildIndex() && (initiate.HasBuildColumnId() || initiate.HasBuildIndexId());
-    const bool finishing = tx.HasFinalizeBuildIndex()
-        && (finalize.HasBuildColumnId() || finalize.GetOutcome().HasApplyColumn());
+    const bool finishing = tx.HasFinalizeBuildIndex() && finalize.HasBuildColumnId();
     if (!starting && !finishing) {
         return true;
     }
@@ -866,8 +876,7 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuildIdentity(TActiveTransaction *activeT
     const bool validShape = starting
         ? !initiate.HasIndexDescription() && !initiate.HasSnapshotName()
         : !finalize.HasSnapshotStep() && !finalize.HasSnapshotTxId()
-            && !finalize.HasExtraSnapshotStep() && !finalize.HasExtraSnapshotTxId()
-            && !finalize.GetOutcome().HasApply() && !finalize.GetOutcome().HasCancel();
+            && !finalize.HasExtraSnapshotStep() && !finalize.HasExtraSnapshotTxId();
 
     bool validColumn;
     if (starting) {
@@ -877,7 +886,7 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuildIdentity(TActiveTransaction *activeT
         validColumn = column->MatchesActiveBuild(buildId);
     } else {
         // Cancellation can finalize after the hidden column is dropped.
-        validColumn = !finalize.GetOutcome().HasApplyColumn() && table
+        validColumn = !finalize.GetOutcome().HasApply() && table
             && !AnyOf(table->Columns, [&](const auto& entry) {
                 return entry.second.MatchesActiveBuild(buildId);
             });

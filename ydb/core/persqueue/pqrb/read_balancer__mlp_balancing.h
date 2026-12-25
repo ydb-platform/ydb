@@ -1,6 +1,7 @@
 #pragma once
 
 #include "read_balancer.h"
+#include "read_balancer__mlp_partition_selector.h"
 
 namespace NKikimr::NPQ::NBalancing {
 
@@ -32,7 +33,7 @@ public:
 
     // When receiveAttemptId is set, repeated calls with the same id return the same
     // partition (kept in a persisted map) so that SQS FIFO replay reads hit one partition.
-    TPrepareGetPartitionResponse PrepareGetPartitionResponse(const TString& receiveAttemptId, TInstant now);
+    TPrepareGetPartitionResponse PrepareGetPartitionResponse(const TString& receiveAttemptId, ui32 maxNumberOfMessages, TInstant now);
 
     void RestoreReceiveAttemptPartition(const TString& receiveAttemptId, ui32 partitionId, TInstant expiry);
     std::vector<TReceiveAttemptPartitionDelete> CollectExpiredReceiveAttemptPartitions(TInstant now);
@@ -45,6 +46,7 @@ public:
         std::optional<bool> readingIsFinished,
         std::optional<bool> useForReading,
         const std::optional<TMetrics>& metrics,
+        const std::optional<TMLPReadLoad>& load,
         ui32 generation,
         ui64 cookie
     );
@@ -57,13 +59,14 @@ public:
 private:
     TDuration GetReceiveAttemptIdPeriod() const;
     TReceiveAttemptPartitionDelete MakeDeleteKey(const TString& receiveAttemptId) const;
-    const TPartitionGraph::Node* PickNextPartition();
+    const TPartitionGraph::Node* PickNextPartition(ui32 maxNumberOfMessages);
 
     const TMLPBalancer& Balancer;
     const TString ConsumerName;
 
     ui32 PartitionIterator = 0;
     std::vector<ui32> PartitionsForBalancing;
+    TMLPPartitionSelector PartitionSelector;
 
     // Mapping of SQS FIFO receive-request-attempt-id to the partition it was routed to.
     struct TReceiveAttemptPartition {
@@ -92,6 +95,7 @@ public:
     TPrepareGetPartitionResponse PrepareGetPartitionResponse(
         const TString& consumerName,
         const TString& receiveAttemptId,
+        ui32 maxNumberOfMessages,
         TInstant now
     );
     void RestoreReceiveAttemptPartition(
@@ -115,6 +119,7 @@ public:
                           std::optional<bool> readingIsFinished,
                           std::optional<bool> useForReading,
                           const std::optional<TMLPConsumer::TMetrics>& metrics,
+                          const std::optional<TMLPReadLoad>& load,
                           ui32 generation,
                           ui64 cookie);
 

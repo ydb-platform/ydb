@@ -1855,6 +1855,16 @@ ui64 GetMessageCountInQueue(const TStorage& storage, ui64 partitionEndOffset) {
     return uncommited + unreaded;
 }
 
+ui64 TStorage::GetReadyMessageCount() const {
+    if (!KeepMessageOrder) {
+        return Metrics.UnprocessedMessageCount;
+    }
+    if (ReadWithKeepOrder() == NKikimrPQ::EReadWithKeepOrder::READ_WITH_KEEP_ORDER_BLOCK_ALL) {
+        return 0;
+    }
+    return MessageGroups.UnlockedMessageGroupsIdSize() + MessageGroups.UnorderedOffsets.size();
+}
+
 ui64 TStorage::GetFirstUncommittedOffset() const {
     if (SlowMessages.empty()) {
         return FirstUncommittedOffset;

@@ -5139,6 +5139,56 @@ Y_UNIT_TEST(GetMessageCountInQueueWithLockedHeadAndUnreadTail) {
     UNIT_ASSERT_VALUES_EQUAL(GetMessageCountInQueue(storage, partitionEndOffset), uncommitted + unreadTail);
 }
 
+Y_UNIT_TEST(GetReadyMessageCountStd) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    TStorage storage(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 64, .KeepMessageOrder = false});
+    const TInstant now = timeProvider->Now();
+
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetReadyMessageCount(), 0);
+    storage.AddMessage(0, false, 0, now);
+    storage.AddMessage(1, true, 1, now);
+    storage.AddMessage(2, true, 1, now);
+    storage.AddMessage(3, false, 0, now, TDuration::Seconds(5));
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(), 3, "The delayed message is not ready");
+
+    TStorage::TPosition position;
+    UNIT_ASSERT(storage.Next(now + TDuration::Hours(1), position));
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(), 2, "The locked message is not ready");
+
+    timeProvider->Tick(TDuration::Seconds(7));
+    storage.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(), 3, "The delay has expired");
+}
+
+Y_UNIT_TEST(GetReadyMessageCountFifo) {
+    auto timeProvider = TIntrusivePtr<MockTimeProvider>(new MockTimeProvider());
+    TStorage storage(timeProvider, TStorage::TStorageSettings{.MinMessages = 1, .MaxMessages = 64, .KeepMessageOrder = true});
+    const TInstant now = timeProvider->Now();
+
+    storage.AddMessage(0, true, 1, now);
+    storage.AddMessage(1, true, 1, now);
+    storage.AddMessage(2, true, 1, now);
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(), 1, "Only the head of the group is ready");
+
+    // The delayed head blocks its group.
+    storage.AddMessage(3, true, 2, now, TDuration::Seconds(5));
+    storage.AddMessage(4, true, 2, now);
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetReadyMessageCount(), 1);
+
+    TStorage::TPosition position;
+    auto message = storage.Next(now + TDuration::Hours(1), position);
+    UNIT_ASSERT(message);
+    UNIT_ASSERT_VALUES_EQUAL(message->Offset, 0);
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(), 0, "The locked head blocks its group");
+
+    UNIT_ASSERT(storage.Commit(0) == EOperationResult::Success);
+    UNIT_ASSERT_VALUES_EQUAL(storage.GetReadyMessageCount(), 1);
+
+    timeProvider->Tick(TDuration::Seconds(7));
+    storage.ProccessDeadlines();
+    UNIT_ASSERT_VALUES_EQUAL_C(storage.GetReadyMessageCount(), 2, "The delay has expired");
+}
+
 Y_UNIT_TEST(RejectsTruncatedSerializedData) {
     auto makeStorage = [] {
         return TStorage(TIntrusivePtr<MockTimeProvider>(new MockTimeProvider()), {});

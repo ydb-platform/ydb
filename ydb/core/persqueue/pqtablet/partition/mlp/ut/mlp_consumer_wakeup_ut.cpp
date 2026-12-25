@@ -407,6 +407,46 @@ Y_UNIT_TEST(RegularPersistDoesNotStickProcessingScheduled) {
         "queue must still lock a later message after the stuck ProcessingScheduled race");
 }
 
+Y_UNIT_TEST(StatusReportsReadyMessagesAndWaitingRequests) {
+    TConsumerEnv env;
+
+    auto assertStatus = [&](ui64 ready, ui64 waiting) {
+        // Drop the statuses sent before.
+        while (env.Runtime.GrabEdgeEvent<TEvPQ::TEvMLPConsumerStatus>(env.Partition, TDuration::MilliSeconds(100))) {
+        }
+        env.RegularWakeupsAllowed = 1;
+        env.SendWakeup(kWakeupRegular);
+        auto status = env.Runtime.GrabEdgeEvent<TEvPQ::TEvMLPConsumerStatus>(env.Partition, TDuration::Seconds(5));
+        UNIT_ASSERT(status);
+        const auto& record = status->Get()->Record;
+        UNIT_ASSERT(record.HasReadyMessageCount());
+        UNIT_ASSERT_VALUES_EQUAL_C(record.GetReadyMessageCount(), ready, record.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(record.GetWaitingReadRequestCount(), waiting, record.ShortDebugString());
+    };
+
+    env.Pump();
+    assertStatus(0, 0);
+
+    env.SendRead(TDuration::Hours(1), TDuration::Hours(1));
+    env.SendRead(TDuration::Hours(1), TDuration::Hours(1));
+    env.Pump();
+    assertStatus(0, 2);
+
+    // The third request is queued, but the consumer has not tried to serve it yet.
+    env.DropProcessingWakeups = true;
+    env.SendRead(TDuration::Hours(1), TDuration::Hours(1));
+    env.Pump();
+    assertStatus(0, 2);
+    env.DropProcessingWakeups = false;
+    env.DeliverProcessing();
+    assertStatus(0, 3);
+
+    // The waiting requests take three messages, the other two stay ready.
+    env.FetchMessages(5);
+    env.Pump();
+    assertStatus(2, 0);
+}
+
 Y_UNIT_TEST(RegularServesQueuedReadAfterVisibilityTimeout) {
     TConsumerEnv env;
     env.FetchOneMessage();

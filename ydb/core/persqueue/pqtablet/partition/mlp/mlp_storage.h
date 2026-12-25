@@ -254,6 +254,9 @@ public:
 
     ui64 GetFirstOffset() const;
     size_t GetMessageCount() const;
+    // The number of inflight messages that can be returned right now. Delayed messages are not ready.
+    // An ordered group counts as one message, since only its head can be returned.
+    ui64 GetReadyMessageCount() const;
     ui64 GetLastOffset() const;
     ui64 GetFirstUncommittedOffset() const;
     ui64 GetFirstUnlockedOffset() const;

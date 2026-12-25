@@ -253,7 +253,9 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
     }
 
     const auto* buildInfo = FindBuildInfo(*context.SS, config.GetBuildIndexId());
-    const ui32 buildColumnId = buildInfo && buildInfo->IsBuildGeneratedColumn() ? buildInfo->BuildColumns.front().ColumnId : 0;
+    if (buildInfo && buildInfo->IsBuildGeneratedColumn()) {
+        return {CreateReject(nextId, NKikimrScheme::StatusInvalidParameter, "Generated-column rollback uses DROP COLUMN")};
+    }
 
     TVector<ISubOperation::TPtr> result;
 
@@ -266,9 +268,6 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
         op->SetTableName(table.LeafName());
         op->SetSnapshotTxId(config.GetSnapshotTxId());
         op->SetBuildIndexId(config.GetBuildIndexId());
-        if (buildColumnId) {
-            op->SetBuildColumnId(buildColumnId);
-        }
 
         if (buildInfo && buildInfo->IsBuildVectorIndex()) {
             // Drop the delta scan snapshot if the build already took it.

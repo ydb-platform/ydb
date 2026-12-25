@@ -392,6 +392,10 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
             // For point prefix lookup we allow null keys with it size.
             const size_t prefixSize = lookup->Prefix ? lookup->Prefix->Columns.size() : 0;
             settings.AllowNullKeysPrefixSize = prefixSize + (lookup->AllowNullKeys ? lookup->LookupKeys.Items().size() : 0);
+            settings.KeepRowsOrder = lookup->KeepRowsOrder;
+            if (lookup->MaxRowsProcessing) {
+                settings.MaxRowsProcessing = *lookup->MaxRowsProcessing;
+            }
         } else {
             settings.Strategy = EStreamLookupStrategyType::LookupRows;
         }

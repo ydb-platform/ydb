@@ -164,7 +164,6 @@ namespace {
         return fileData;
     }
 
-<<<<<<< HEAD
     THolder<NExportScan::IBuffer> CreateParquetBuffer(TS3ExportBufferSettings bufferSettings, ui64 rowGroupSize, ui64 rowGroupBytes) {
         TParquetExportSettings parquetSettings;
         parquetSettings
@@ -281,7 +280,15 @@ namespace {
             // After an error the buffer prepares no part.
             THolder<NActors::IEventBase> event(buffer->PrepareEvent(true, stats));
             result.LastPartPrepared = bool(event);
-=======
+        };
+
+        const auto edge = runtime.AllocateEdgeActor();
+        runtime.Register(new TCbActor(produce, edge));
+        runtime.GrabEdgeEventRethrow<NActors::TEvents::TEvWakeup>(edge);
+
+        return result;
+    }
+
     TString ExportIntervalUuidDyNumberToParquet(EParquetExportSettings settings) {
         TTestActorRuntime runtime;
         runtime.Initialize(TAppPrepare().Unwrap());
@@ -326,18 +333,13 @@ namespace {
             auto* evBuffer = dynamic_cast<TEvExportScan::TEvBuffer<TBuffer>*>(event.Get());
             Y_ENSURE(evBuffer, "Unexpected event type");
             fileData.assign(evBuffer->Buffer.Data(), evBuffer->Buffer.Size());
->>>>>>> 8c2dc2d9db1 (Added support for import/export/parquet Interval, Uuid, DyNumber (#47472))
         };
 
         const auto edge = runtime.AllocateEdgeActor();
         runtime.Register(new TCbActor(produce, edge));
         runtime.GrabEdgeEventRethrow<NActors::TEvents::TEvWakeup>(edge);
 
-<<<<<<< HEAD
-        return result;
-=======
         return fileData;
->>>>>>> 8c2dc2d9db1 (Added support for import/export/parquet Interval, Uuid, DyNumber (#47472))
     }
 
 } // namespace

@@ -6,7 +6,6 @@
 #include <ydb/library/actors/core/log.h>
 #include <yql/essentials/minikql/jsonpath/jsonpath.h>
 #include <yql/essentials/types/binary_json/read.h>
-#include <util/charset/utf8.h>
 
 #include <algorithm>
 
@@ -46,15 +45,11 @@ TConclusion<TSplittedJsonPath> SplitJsonPath(TJsonPathBuf jsonPath, const TJsonP
         return TConclusionStatus::Fail(issues.ToOneLineString());
     }
 
-    TVector<size_t> codepointByteOffsets;
-    codepointByteOffsets.reserve(jsonPath.size());
-    TVector<size_t> lineStarts{0};
+    // The parser reports byte columns within each line.
+    TVector<size_t> lineStartByteOffsets{0};
     for (size_t bytePos = 0; bytePos < jsonPath.size(); ++bytePos) {
-        if (!IsUTF8ContinuationByte(static_cast<unsigned char>(jsonPath[bytePos]))) {
-            codepointByteOffsets.push_back(bytePos);
-            if (jsonPath[bytePos] == '\n') {
-                lineStarts.push_back(codepointByteOffsets.size());
-            }
+        if (jsonPath[bytePos] == '\n') {
+            lineStartByteOffsets.push_back(bytePos + 1);
         }
     }
 
@@ -64,7 +59,7 @@ TConclusion<TSplittedJsonPath> SplitJsonPath(TJsonPathBuf jsonPath, const TJsonP
     TSplittedJsonPath result;
 
     while (it->Type == NYql::NJsonPath::EJsonPathItemType::MemberAccess || it->Type == NYql::NJsonPath::EJsonPathItemType::ArrayAccess) {
-        auto currentPos = codepointByteOffsets[lineStarts[it->Pos.Row - 1] + it->Pos.Column];
+        auto currentPos = lineStartByteOffsets[it->Pos.Row - 1] + it->Pos.Column;
         if (settings.FillTypes) {
             result.PathTypes.push_back(it->Type);
         }

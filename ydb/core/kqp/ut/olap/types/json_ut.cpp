@@ -1853,7 +1853,8 @@ Y_UNIT_TEST_SUITE(KqpOlapJson) {
         UPSERT INTO `/Root/JsonTable` (Col1, Col2) VALUES
             (3u, JsonDocument('{"ключ":{"a":["w"]}}'));
         ------
-        ONE_COMPACTION
+        ONE_COMPACTION:
+        ALTER TABLE `/Root/JsonTable` COMPACT
         ------
         READ: SELECT Col1, JSON_VALUE(Col2, "%s") FROM `/Root/JsonTable` ORDER BY Col1;
         EXPECTED: [[1u;["v"]];[2u;#];[3u;["w"]]]

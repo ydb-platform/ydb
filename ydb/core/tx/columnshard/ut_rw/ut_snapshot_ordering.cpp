@@ -544,13 +544,12 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         shard.RestartAndWaitForMediator();
 
         shard.Controller->EnableBackground(EBackground::Compaction);
-        ForwardToTablet(shard.Runtime, shard.Tablet().TabletID(), shard.Sender, new TEvDataShard::TEvCompactTable(1, TableId));
+        UNIT_ASSERT_VALUES_EQUAL(
+            CompactTable(shard.Runtime, shard.Sender, TableId, /*forcedCompactionTxId=*/1), NKikimrTxDataShard::TEvCompactTableResult::OK);
         const auto& tablet = shard.Tablet();
         const auto pathId = *tablet.GetTablesManager().ResolveInternalPathId(TSchemeShardLocalPathId::FromRawValue(TableId), false);
         const auto& portions = tablet.GetIndexAs<NOlap::TColumnEngineForLogs>().GetGranuleVerified(pathId).GetPortions();
-        shard.Runtime.WaitFor("compaction installed the replacement portion", [&] {
-            return portions.size() == 3;
-        }, Timeout);
+        UNIT_ASSERT_VALUES_EQUAL(portions.size(), 3);
 
         for (const auto& [_, portion] : portions) {
             if (const auto* compacted = dynamic_cast<const NOlap::TCompactedPortionInfo*>(portion.get())) {

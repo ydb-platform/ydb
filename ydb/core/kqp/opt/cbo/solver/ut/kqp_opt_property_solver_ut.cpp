@@ -169,7 +169,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         UNIT_ASSERT_VALUES_EQUAL(root->ShuffleRightSideByOrderingIdx, graph.GetEdge(2).RightJoinKeysShuffleOrderingIdx);
     }
 
-    Y_UNIT_TEST(CompatibleInputsStillNeedOneExchange) {
+    Y_UNIT_TEST(ShuffleChoicesRespectExecutionModeAndHashArity) {
         TRNG rng(42);
         auto graph = MakeGraph(GeneratePath(rng, 2, {.Theta = 2.0}));
         auto fsm = ShuffleOrderings(graph);
@@ -179,18 +179,32 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         auto& rhs = graph.GetNodes()[1].RelationOptimizerNode->Stats;
         lhs.LogicalOrderings = fsm.CreateState(edge.LeftJoinKeysShuffleOrderingIdx);
         rhs.LogicalOrderings = fsm.CreateState(edge.RightJoinKeysShuffleOrderingIdx);
-        const TDistributionProperty distribution(fsm);
-        const auto rule = distribution.Bind(edge, EJoinAlgoType::GraceJoin);
-        auto choices = rule.Choices(distribution.Seed(lhs), distribution.Seed(rhs), {});
+        const auto choicesFor = [&](bool allowBothSides) {
+            const TDistributionProperty distribution(fsm, allowBothSides);
+            const auto rule = distribution.Bind(edge, EJoinAlgoType::GraceJoin);
+            return rule.Choices(distribution.Seed(lhs), distribution.Seed(rhs), {});
+        };
+        auto choices = choicesFor(false);
         UNIT_ASSERT_VALUES_EQUAL(choices.size(), 2);
         UNIT_ASSERT(choices[0].ShuffleLeft && !choices[0].ShuffleRight);
         UNIT_ASSERT(choices[1].ShuffleRight && !choices[1].ShuffleLeft);
 
-        lhs.LogicalOrderings.SetShuffleHashFuncArgsCount(2);
-        rhs.LogicalOrderings.SetShuffleHashFuncArgsCount(2);
-        choices = rule.Choices(distribution.Seed(lhs), distribution.Seed(rhs), {});
+        choices = choicesFor(true);
         UNIT_ASSERT_VALUES_EQUAL(choices.size(), 1);
-        UNIT_ASSERT(choices[0].ShuffleLeft && choices[0].ShuffleRight);
+        UNIT_ASSERT(!choices[0].ShuffleLeft && !choices[0].ShuffleRight);
+
+        // A two-argument hash cannot satisfy this single-key join.
+        lhs.LogicalOrderings.SetShuffleHashFuncArgsCount(2);
+        choices = choicesFor(true);
+        UNIT_ASSERT_VALUES_EQUAL(choices.size(), 1);
+        UNIT_ASSERT(choices[0].ShuffleLeft && !choices[0].ShuffleRight);
+
+        rhs.LogicalOrderings.SetShuffleHashFuncArgsCount(2);
+        for (bool allowBothSides : {false, true}) {
+            choices = choicesFor(allowBothSides);
+            UNIT_ASSERT_VALUES_EQUAL(choices.size(), 1);
+            UNIT_ASSERT(choices[0].ShuffleLeft && choices[0].ShuffleRight);
+        }
     }
 
     Y_UNIT_TEST(ReuseOnlyRegisteredSideOfInnerJoin) {

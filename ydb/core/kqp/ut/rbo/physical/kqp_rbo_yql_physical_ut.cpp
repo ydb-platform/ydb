@@ -3302,17 +3302,24 @@ PRAGMA ydb.OptimizerHints = '
             JOIN `/Root/c` AS c ON a.k = c.k JOIN `/Root/p` AS p ON c.k = p.k;
         )", {.HashV2 = Enabled ? 4u : 5u, .MapPairs = Enabled ? 1u : 0u});
 
-        // With one map, CBO can keep either side. With two maps, the column
-        // scan constrains the earlier join regardless of CBO's preference.
+        // With one map, CBO prices both exchanges using rows and bytes.
+        // Make AB larger than C, then smaller, to exercise both placements.
+        // With two maps, the scan constrains the earlier join in both cases.
         check(R"(
             PRAGMA ydb.OptShuffleElimination = "true";
-            PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinOrder((a b) c) Bytes(a b # 100000000)';
+            PRAGMA ydb.OptimizerHints = '
+                JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinOrder((a b) c)
+                Rows(a b # 5000000) Bytes(a b # 100000000)
+            ';
             SELECT a.k FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.k = b.k
             JOIN `/Root/c` AS c ON a.k = c.id;
         )", Enabled ? TPlanCounts{.ColumnShard = 2, .MapPairs = 1} : TPlanCounts{.HashV2 = 3});
         check(R"(
             PRAGMA ydb.OptShuffleElimination = "true";
-            PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinOrder((a b) c) Bytes(a b # 100)';
+            PRAGMA ydb.OptimizerHints = '
+                JoinType(a b Shuffle) JoinType(a b c Shuffle) JoinOrder((a b) c)
+                Rows(a b # 5) Bytes(a b # 100)
+            ';
             SELECT a.k FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.k = b.k
             JOIN `/Root/c` AS c ON a.k = c.id;
         )", Enabled ? TPlanCounts{.ColumnShard = 2, .MapPairs = 1} : TPlanCounts{.HashV2 = 2, .ColumnShard = 1});

@@ -445,8 +445,6 @@ class PileInstance:
         snapshot = new.to_json()
 
         async def prepare(peer: int):
-            if peer == self.index:
-                return peer, self._local_prepare(proposal_id, new, self.index)
             try:
                 reply = await self._call(peer, "prepare", {"proposal_id": proposal_id, "snapshot": snapshot})
             except PeerError as e:
@@ -454,8 +452,12 @@ class PileInstance:
                 return peer, {"ok": False, "reason": reason, "detail": e.reason}
             return peer, reply
 
+        # Reserve locally first so the proposer's TTL starts before any peer vote.
+        local = self._local_prepare(proposal_id, new, self.index)
+        if not local["ok"]:
+            return _PhaseResult(False, {self.index: local})
         try:
-            results = await asyncio.gather(*(prepare(p) for p in asked))
+            results = await asyncio.gather(*(prepare(p) for p in asked if p != self.index))
         except asyncio.CancelledError:
             self._abort_everywhere(proposal_id, asked)
             raise
@@ -464,6 +466,7 @@ class PileInstance:
             return _PhaseResult(False, {self.index: {
                 "ok": False, "reason": "reset", "generation": self.replica.state.generation}})
         replies = dict(results)
+        replies[self.index] = local
         accepted = [p for p in asked if replies[p].get("ok")]
         # a required pile must accept; any other pile only counts when it is busy with, or already past, this generation
         refusals = {
@@ -473,6 +476,13 @@ class PileInstance:
         lost = [p for p, r in replies.items() if not r.get("ok") and r.get("detail") == "timeout"]
         for p in lost:
             self._abort_in_background(p, proposal_id)
+        # A delayed reply can outlive the reservation, even without a heartbeat.
+        # Do not yield between checking ownership and installing the decision.
+        if self.replica.expire_prepared(self.timings.prepare_ttl):
+            self.events.append("prepare.expired")
+        slot = self.replica.prepared
+        if slot is None or slot.proposal_id != proposal_id:
+            refusals[self.index] = {"ok": False, "reason": "prepare_lost"}
         if refusals:
             await asyncio.gather(*(self._abort_one(p, proposal_id) for p in accepted))
             return _PhaseResult(False, refusals)

@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest import mock
 
-from ydb.apps.bridge_skipper.ydbd_mock.lib import model, peers
+from ydb.apps.bridge_skipper.ydbd_mock.lib import lifecycle, model, peers
 from ydb.apps.bridge_skipper.ydbd_mock.lib.cluster import PileInstance
 from ydb.apps.bridge_skipper.ydbd_mock.lib.model import Stored
 from ydb.apps.bridge_skipper.ydbd_mock.lib.peers import InMemoryNetwork, PeerError
@@ -536,6 +536,84 @@ class ConcurrencyTest(ReplicationCase):
         await wait_until(lambda: h.gens()[:2] == [7, 7], message="six no-op commits after the first")
         self.assertEqual(h.gens()[2], 2, "a DISCONNECTED pile is not pushed to again")
         self.assertCommitsAreConsistent(h)
+
+
+class ExpiredProposalTest(ReplicationCase):
+    async def test_expired_vote_releases_peers_and_retries_without_a_heartbeat(self):
+        h = await self.make(2, timings=tiny_timings(heartbeat_interval=60.0))
+        a, b = h.instances
+        clock = mock.Mock(return_value=0.0)
+        call = a._call
+        attempts = []
+
+        async def delay_first_vote(peer, op, payload):
+            if op == "prepare" and attempts:
+                self.assertIsNone(b.replica.prepared)
+            reply = await call(peer, op, payload)
+            if op == "prepare":
+                attempts.append(payload["proposal_id"])
+                if len(attempts) == 1:
+                    clock.return_value += 2 * h.topo.timings.prepare_ttl
+            return reply
+
+        with mock.patch.object(a.replica, "_clock", clock), mock.patch.object(a, "_call", delay_first_vote):
+            result = await a.configure_topology({"self_management": False})
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(len(attempts), 2)
+        self.assertNotEqual(*attempts)
+        self.assertFalse(a.state.self_management)
+        self.assertEqual(a.state.to_json(), b.state.to_json())
+
+    async def test_aborting_a_lost_vote_preserves_the_replacement_slot(self):
+        h = await self.make(2)
+        a, b = h.instances
+        call = a._call
+        proposal = lifecycle.configure(a.state, {"self_management": False}, a.names)
+
+        async def replace_slot(peer, op, payload):
+            reply = await call(peer, op, payload)
+            if op == "prepare":
+                a.replica.abort(payload["proposal_id"])
+                self.assertTrue(a._local_prepare("replacement", proposal, b.index)["ok"])
+            return reply
+
+        with mock.patch.object(a, "_call", replace_slot):
+            result = await a._two_phase(proposal, "configure")
+        self.assertFalse(result.committed)
+        self.assertEqual(a.replica.prepared.proposal_id, "replacement")
+        self.assertIsNone(b.replica.prepared)
+
+    async def test_delayed_vote_cannot_commit_after_slot_reuse(self):
+        h = await self.make(2, timings=tiny_timings(heartbeat_interval=60.0))
+        a, b = h.instances
+        clock = mock.Mock(return_value=0.0)
+        call = a._call
+        order = [b.name, a.name]
+
+        async def delayed_reply(peer, op, payload):
+            reply = await call(peer, op, payload)
+            if op == "prepare":
+                self.assertTrue(reply["ok"])
+                self.assertIsNotNone(a.replica.prepared)
+                # Both votes expire before A sees B's reply. B reuses both slots
+                # and decides the same revision, but its commit is lost.
+                clock.return_value += 2 * h.topo.timings.prepare_ttl
+                with mock.patch.object(b, "_send_commit", return_value=None):
+                    winner = await b.configure_topology({"configured_piles": order})
+                self.assertTrue(winner.ok, winner.error)
+            return reply
+
+        proposal = lifecycle.configure(a.state, {"self_management": False}, a.names)
+        with mock.patch.object(a.replica, "_clock", clock), mock.patch.object(b.replica, "_clock", clock):
+            with mock.patch.object(a, "_call", delayed_reply):
+                stale = await a._two_phase(proposal, "configure")
+
+        self.assertEqual(b.state.version, proposal.version)
+        self.assertFalse(stale.committed)
+        await a.heartbeat_once()
+        self.assertEqual(a.state.to_json(), b.state.to_json())
+        self.assertEqual(a.state.configured_piles, order)
+        self.assertTrue(a.state.self_management)
 
 
 class PrepareSlotTest(ReplicationCase):

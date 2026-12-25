@@ -456,8 +456,22 @@ Y_UNIT_TEST_SUITE(SharedThreads) {
                 }
             }
         }
+        NHPTimer::STime spinningTicks = 0;
+        for (ui32 poolId = 0; poolId < poolCount; ++poolId) {
+            TVector<TExecutorThreadStats> stats;
+            TVector<TExecutorThreadStats> sharedStats;
+            TExecutorPoolStats poolStats;
+            GetActorSystemStats(actorSystem).GetPoolStats(poolId, poolStats, stats, sharedStats);
+            for (const auto& threadStats : sharedStats) {
+                spinningTicks += threadStats.SpinningTicks();
+            }
+        }
         actorSystem.Stop();
         UNIT_ASSERT_C(drained, failure);
+        if (scenario == EWakerScenario::SharedOnly) {
+            // Only shared workers serve the pools here, and they search for work in active wait between the bursts
+            UNIT_ASSERT_GT(spinningTicks, 0);
+        }
         if (sharedOnly || foreignOnly) {
             const ui32 poolId = foreignOnly ? 2 : 0;
             UNIT_ASSERT_VALUES_EQUAL(shared[poolId].load(), completed[poolId].load());

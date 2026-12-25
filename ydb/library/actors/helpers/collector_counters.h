@@ -86,14 +86,18 @@ struct TExecutorPoolCounters {
     NMonitoring::TDynamicCounters::TCounterPtr MaxUtilizationTime;
 
     double Usage = 0;
+    // Threads spin for some time waiting for events (see SpinThreshold) before they go to sleep. That time is burnt
+    // on CPU, but it is available for useful work as soon as the load grows, so it may be excluded from Usage.
+    bool ExcludeSpinFromUsage = true;
     double LastElapsedSeconds = 0;
+    double LastSpinSeconds = 0;
     THPTimer UsageTimer;
     TString Name;
     double Threads;
     double LimitThreads;
     double DefaultThreads;
 
-    void Init(NMonitoring::TDynamicCounters* group, const TString& poolName, ui32 threads);
+    void Init(NMonitoring::TDynamicCounters* group, const TString& poolName, ui32 threads, bool excludeSpinFromUsage = true);
     void Set(const TExecutorPoolStats& poolStats, const TExecutorThreadStats& stats);
 };
 

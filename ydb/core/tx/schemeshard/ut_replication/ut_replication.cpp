@@ -936,7 +936,13 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         test.Credentials(R"(Endpoint: "localhost:2135")");
         const auto before = test.Read().GetConfig().GetSrcConnectionParams();
         UNIT_ASSERT_VALUES_EQUAL(before.GetIamCredentials().GetResourceId(), "original-cloud");
-        for (const auto* change : {R"(Endpoint: "other:2135")", R"(Database: "/Other")", "EnableSsl: true"}) {
+        test.Credentials(R"(IamCredentials { ServiceAccountId: "account" InitialToken {} })");
+        UNIT_ASSERT(test.Read().GetConfig().GetSrcConnectionParams().SerializeAsString() == before.SerializeAsString());
+        for (const auto* change : {
+            R"(Endpoint: "other:2135")", R"(Database: "/Other")", "EnableSsl: true",
+            R"(IamCredentials { ServiceAccountId: "other" })",
+            R"(IamCredentials { InitialToken { Token: "" } })"
+        }) {
             test.Credentials(change, {{NKikimrScheme::StatusInvalidParameter, "INITIAL_TOKEN"}});
             UNIT_ASSERT(test.Read().GetConfig().GetSrcConnectionParams().SerializeAsString() == before.SerializeAsString());
         }

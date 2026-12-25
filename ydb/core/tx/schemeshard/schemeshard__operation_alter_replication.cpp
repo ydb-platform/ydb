@@ -383,8 +383,9 @@ private:
             result.SetError(NKikimrScheme::StatusInvalidParameter, "RESOURCE_ID cannot be set by ALTER");
             return false;
         }
-        if (patch.HasServiceAccountId()) {
+        if (patch.HasServiceAccountId() && patch.GetServiceAccountId() != iam.GetServiceAccountId()) {
             iam.SetServiceAccountId(patch.GetServiceAccountId());
+            iam.ClearResourceId();
         }
         if (iam.GetServiceAccountId().empty()) {
             result.SetError(NKikimrScheme::StatusInvalidParameter, "SERVICE_ACCOUNT_ID is required for IAM authentication");
@@ -396,6 +397,10 @@ private:
         const auto& token = patch.GetInitialToken();
         if (token.HasToken() || token.HasTokenSecretName()) {
             iam.MutableInitialToken()->CopyFrom(token);
+            iam.ClearResourceId();
+        } else if (!iam.GetResourceId().empty()) {
+            // The source and account are unchanged, so discovery is unnecessary.
+            return true;
         }
         const auto& initial = iam.GetInitialToken();
         if (initial.HasToken() == initial.HasTokenSecretName()
@@ -462,10 +467,10 @@ private:
             || params.GetCaCert() != current.GetCaCert();
         if (patch.HasIamCredentials() || (params.HasIamCredentials() && sourceChanged)) {
             auto& iam = *params.MutableIamCredentials();
-            if (!MergeIamCredentials(result, patch.GetIamCredentials(), iam)) {
-                return false;
+            if (sourceChanged) {
+                iam.ClearResourceId();
             }
-            iam.ClearResourceId();
+            return MergeIamCredentials(result, patch.GetIamCredentials(), iam);
         }
         return true;
     }

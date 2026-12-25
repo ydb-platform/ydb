@@ -15,7 +15,7 @@ struct IRedoObserver {
     virtual void OnRedoUpdate(ui32 table, ERowOp op, TArrayRef<const TRawTypeValue> key,
         TArrayRef<const TUpdateOp> updates, TArrayRef<const NPageCollection::TMemGlob> annex,
         TRowVersion version, ui64 txId, ui32 savepoint) = 0;
-    virtual void OnRedoCommit(ui32 table, ui64 txId, TRowVersion version) = 0;
+    virtual void OnRedoCommit(ui32 table, ui64 txId, TRowVersion version, bool mayHaveRowUpdates) = 0;
     virtual void OnRedoRemove(ui32 table, ui64 txId) = 0;
     virtual void OnTruncate(ui32 /*table*/) {}
 };

@@ -8,6 +8,7 @@
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/base/tablet_vector_read_pipecache.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
@@ -16,10 +17,12 @@
 #include <ydb/core/protos/query_stats.pb.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/range_ops.h>
+#include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/actorlib_impl/long_timer.h>
 
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_impl.h>
+#include <ydb/library/yql/dq/actors/dq.h>
 
 #include <library/cpp/threading/hot_swap/hot_swap.h>
 #include <ydb/library/actors/core/interconnect.h>
@@ -83,6 +86,7 @@ public:
         TMaybe<ui32> FirstUnprocessedRequest;
         TMaybe<ui32> ReadId;
         ui64 TabletId;
+        IKqpGateway::TKqpSnapshot FollowerSnapshot;
 
         TVector<Ydb::Issue::IssueMessage> Issues;
 
@@ -443,6 +447,8 @@ public:
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvDataShard::TEvReadResult, HandleRead);
                 hFunc(TEvTxProxySchemeCache::TEvResolveKeySetResult, HandleResolve);
+                hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleSnapshotDatabase);
+                hFunc(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult, HandleReadSnapshot);
                 hFunc(TEvPipeCache::TEvDeliveryProblem, HandleError);
                 hFunc(TEvRetryShard, HandleRetry);
                 IgnoreFunc(TEvInterconnect::TEvNodeConnected);
@@ -460,6 +466,13 @@ public:
 
     void StartTableScan() {
         ScanStarted = true;
+        if (UseFollowers && Settings->HasVectorTopK() && Settings->GetVectorTopK().HasHnswIndexId()
+                && Settings->GetVectorTopK().HasHnswEfSearch()
+                && AppData()->FeatureFlags.GetEnableHnswIndex()) {
+            // Each cache keeps its own pipe to the tablet. Keep this selection
+            // for retries, ACKs and cleanup of the same read.
+            PipeCacheId = MakeVectorReadFollowerPipeCacheID(SelfId().Hash() % VectorReadFollowerPipeCacheCount);
+        }
         THolder<TShardState> stateHolder = MakeHolder<TShardState>(Settings->GetShardIdHint());
         PendingShards.PushBack(stateHolder.Get());
         auto& state = *stateHolder.Release();
@@ -518,6 +531,9 @@ public:
     }
 
     bool StartShards() {
+        if (WaitingForSnapshot) {
+            return true;
+        }
         const ui32 maxAllowedInFlight = Settings->GetSorted() || Settings->GetIsBatch() ? 1 : MaxInFlight;
         YDB_LOG_DEBUG("Computed effective max in-flight shard count",
             {"logPrefix", this->LogPrefix},
@@ -681,7 +697,8 @@ public:
                 PendingShards.PushBack(state.Release());
                 return;
             }
-        } else if (!Snapshot.IsValid() && !Settings->HasLockTxId() && !Settings->GetAllowInconsistentReads()) {
+        } else if (!Snapshot.IsValid() && !state->FollowerSnapshot.IsValid()
+                && !Settings->HasLockTxId() && !Settings->GetAllowInconsistentReads()) {
             return RuntimeError("Inconsistent reads without locks", NDqProto::StatusIds::UNAVAILABLE);
         }
         if (Settings->GetIsolationLevel() == NKqpProto::EIsolationLevel::ISOLATION_LEVEL_SNAPSHOT_RO) {
@@ -745,6 +762,8 @@ public:
                 {"pointsCount", points.size()});
 
             auto newShard = MakeHolder<TShardState>(partition.ShardId);
+            // A split continues the original range at its own snapshot.
+            newShard->FollowerSnapshot = state->FollowerSnapshot;
 
             if (routeHnswShards) {
                 // Both partitions and centroid ranges are sorted by key.
@@ -834,6 +853,20 @@ public:
             return;
         }
 
+        if (UseFollowers && newShards.size() > 1 && Settings->HasVectorTopK()
+                && Settings->GetVectorTopK().HasHnswEfSearch()) {
+            // Posting rows can move between shards. Read them at one snapshot
+            // on the leaders, including when a previously read shard splits.
+            Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
+            HasEstablishedPipe.clear();
+            PipeCacheId = MainPipeCacheId;
+            UseFollowers = false;
+            Snapshot = state->FollowerSnapshot;
+            if (!Snapshot.IsValid()) {
+                ResolveSnapshotDatabase(request->ResultSet.front().DomainInfo);
+            }
+        }
+
         YQL_ENSURE(!newShards.empty());
         if (!state->IsFake) {
             Counters->IteratorsReadSplits->Add(newShards.size() - 1);
@@ -870,6 +903,56 @@ public:
                 {"event", "shardQueueAfterResolve"},
                 {"shardStates", sb});
         }
+        StartShards();
+    }
+
+    void ResolveSnapshotDatabase(const NSchemeCache::TDomainInfo::TPtr& domainInfo) {
+        WaitingForSnapshot = true;
+        if (Settings->GetDatabase()) {
+            AcquireReadSnapshot(Settings->GetDatabase());
+            return;
+        }
+        // Legacy requests can omit the database even for tables in a subdomain.
+        if (!domainInfo) {
+            RuntimeError("Cannot determine the database for the HNSW posting read",
+                NDqProto::StatusIds::SCHEME_ERROR);
+            return;
+        }
+        auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
+        request->DatabaseName = AppData()->DomainsInfo->GetDomain()->Name;
+        auto& entry = request->ResultSet.emplace_back();
+        entry.TableId = TTableId(domainInfo->DomainKey);
+        entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByTableId;
+        entry.Operation = NSchemeCache::TSchemeCacheNavigate::EOp::OpPath;
+        entry.RedirectRequired = false;
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release()));
+    }
+
+    void HandleSnapshotDatabase(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        const auto& request = *ev->Get()->Request;
+        if (request.ErrorCount || request.ResultSet.empty() || request.ResultSet.front().Path.empty()) {
+            RuntimeError("Cannot resolve the database for the HNSW posting read",
+                NDqProto::StatusIds::SCHEME_ERROR);
+            return;
+        }
+        AcquireReadSnapshot(CanonizePath(request.ResultSet.front().Path));
+    }
+
+    void AcquireReadSnapshot(const TString& database) {
+        Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()),
+            new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(database, {TableId}));
+    }
+
+    void HandleReadSnapshot(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult::TPtr& ev) {
+        auto& result = *ev->Get();
+        if (result.Status != Ydb::StatusIds::SUCCESS) {
+            RuntimeError("Cannot acquire a snapshot for the HNSW posting read",
+                NYql::NDq::YdbStatusToDqStatus(result.Status), result.Issues);
+            return;
+        }
+        Snapshot = IKqpGateway::TKqpSnapshot(result.Snapshot.Step, result.Snapshot.TxId);
+        SnapshotHandle = std::move(result.SnapshotHandle);
+        WaitingForSnapshot = false;
         StartShards();
     }
 
@@ -1005,9 +1088,10 @@ public:
 
         YQL_ENSURE(!Settings->GetIsBatch() || BatchOperationReadColumns.size() == KeyColumnTypes.size());
 
-        if (Snapshot.IsValid()) {
-            record.MutableSnapshot()->SetTxId(Snapshot.TxId);
-            record.MutableSnapshot()->SetStep(Snapshot.Step);
+        const auto& snapshot = UseFollowers ? state->FollowerSnapshot : Snapshot;
+        if (snapshot.IsValid()) {
+            record.MutableSnapshot()->SetTxId(snapshot.TxId);
+            record.MutableSnapshot()->SetStep(snapshot.Step);
         }
 
         //if (RuntimeSettings.Timeout) {
@@ -1075,8 +1159,8 @@ public:
             {"limit", limit},
             {"readId", id},
             {"reverse", record.GetReverse()},
-            {"snapshotTxId", Settings->GetSnapshot().GetTxId()},
-            {"snapshotStep", Settings->GetSnapshot().GetStep()},
+            {"snapshotTxId", snapshot.TxId},
+            {"snapshotStep", snapshot.Step},
             {"lockTxId", Settings->GetLockTxId()},
             {"lockNodeId", Settings->GetLockNodeId()},
             {"lockMode", Settings->GetLockMode()});
@@ -1287,8 +1371,9 @@ public:
             }
         }
 
-        if (!Snapshot.IsValid()) {
-            Snapshot = IKqpGateway::TKqpSnapshot(record.GetSnapshot().GetStep(), record.GetSnapshot().GetTxId());
+        auto& snapshot = UseFollowers ? Reads[id].Shard->FollowerSnapshot : Snapshot;
+        if (!snapshot.IsValid() && record.HasSnapshot()) {
+            snapshot = IKqpGateway::TKqpSnapshot(record.GetSnapshot().GetStep(), record.GetSnapshot().GetTxId());
         }
 
         LockInfo.Add(record);
@@ -1803,10 +1888,7 @@ public:
             for (size_t i = 0; i < Reads.size(); ++i) {
                 ResetRead(i);
             }
-            Send(::MainPipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
-            if (UseFollowers) {
-                Send(::FollowersPipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
-            }
+            Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
         }
         if (ReadActorSpan) {
             AddReadTraceAttributes(ReadActorSpan, Settings->GetTable().GetTablePath(), ReceivedRowCount, TotalRetries);
@@ -1917,6 +1999,8 @@ private:
     TReadLockInfo LockInfo;
 
     IKqpGateway::TKqpSnapshot Snapshot;
+    TSnapshotHandle SnapshotHandle;
+    bool WaitingForSnapshot = false;
 
     ui32 MaxInFlight = 1024;
     TString LogPrefix;

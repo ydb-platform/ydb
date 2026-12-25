@@ -254,9 +254,11 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
                     UNIT_ASSERT_VALUES_EQUAL_C(started->Val(), before + 1, "Eligible query did not use specialized execution");
                     waitForResources(memoryBefore, false);
                     if (key == 1 && limit == 3) {
+                        // Generic execution can reserve several local tasks in one admission call.
+                        const auto nativeAllocations = allocations->Val() - nativeBefore;
                         Cerr << "Task admissions: generic=" << genericAllocations
-                            << " specialized=" << allocations->Val() - nativeBefore << Endl;
-                        UNIT_ASSERT(allocations->Val() - nativeBefore < genericAllocations);
+                            << " specialized=" << nativeAllocations << Endl;
+                        UNIT_ASSERT_LE(nativeAllocations, genericAllocations);
                         UNIT_ASSERT(group->GetCounter("RM/ExtraMemAllocs", true)->Val() > growthBefore);
                     }
                 } else {

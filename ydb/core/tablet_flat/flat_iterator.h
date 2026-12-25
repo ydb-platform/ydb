@@ -285,7 +285,12 @@ public:
     // identifies the last examined key, so a caller can resume exclusively.
     std::optional<EReady> NextDataWithSkipLimit(ui64 skipLimit)
     {
-        return NextImpl<true>(ENext::Data, skipLimit);
+        return NextWithSkipLimit(ENext::Data, skipLimit);
+    }
+
+    std::optional<EReady> NextWithSkipLimit(ENext mode, ui64 skipLimit)
+    {
+        return NextImpl<true>(mode, skipLimit);
     }
 
 private:

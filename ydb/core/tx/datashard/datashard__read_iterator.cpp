@@ -52,7 +52,8 @@ bool CanUseHnsw(const TDataShard& shard, const TReadIteratorState& state, TPathI
             || index->VectorColumnTag != record.GetColumns(record.GetVectorTopK().GetColumn())) {
         return false;
     }
-    return !shard.IsFollower() && !state.ReadVersion.IsMax();
+    return !state.ReadVersion.IsMax() && (!shard.IsFollower()
+        || (!state.IsHeadRead && state.ReadVersion <= shard.GetHnswBuildVersion()));
 }
 
 } // namespace
@@ -3715,8 +3716,10 @@ public:
                         // We assume we can use it when it's not before low watermark
                         auto maxRepeatable = !followerEdge || followerRepeatable ? followerEdge : followerEdge.Prev();
                         if (maxRepeatable >= Self->GetSnapshotManager().GetLowWatermark()) {
-                            state.ReadVersion = followerEdge;
-                            state.IsHeadRead = !followerRepeatable;
+                            const bool useRepeatable = AppData()->FeatureFlags.GetEnableHnswIndex()
+                                && record.HasVectorTopK() && !userTableInfo->HnswIndexes.empty();
+                            state.ReadVersion = useRepeatable ? maxRepeatable : followerEdge;
+                            state.IsHeadRead = !useRepeatable && !followerRepeatable;
                         }
                     } else {
                         state.ReadVersion = Self->GetMvccTxVersion(EMvccTxMode::ReadOnly);

@@ -53,6 +53,7 @@
 #include <ydb/core/tablet/tablet_pipe_client_cache.h>
 #include <ydb/core/tablet/tablet_counters.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
+#include <ydb/core/tablet_flat/flat_redo_observer.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tablet_flat/tablet_flat_executor.h>
 #include <ydb/core/tablet_flat/flat_page_iface.h>
@@ -173,6 +174,7 @@ struct TIndexBuildUploadTarget {
 class TDataShard
     : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TDataShard>>
     , public NTabletFlatExecutor::TTabletExecutedFlat
+    , private NTable::IRedoObserver
 {
     class TTxStopGuard;
     class TTxGetShardState;
@@ -1709,6 +1711,7 @@ class TDataShard
 
     void DoPeriodicTasks(const TActorContext &ctx);
     void DoPeriodicTasks(TEvPrivate::TEvPeriodicWakeup::TPtr&, const TActorContext &ctx);
+    void SchedulePeriodicWakeup();
 
     // Reports the identity of this shard's primary user table to the node's tablet counters
     // aggregator, so detailed metrics can attribute the executor's counter deltas to a table.
@@ -2095,6 +2098,7 @@ public:
     void CheckHnswBuildGates(const TActorContext& ctx);
     TInstant NextHnswBuildGateCheck;
     void TrackHnswOpenTransactions(ui32 localTid, const NTable::TDatabase& db, TPathId indexId = {});
+    bool CanBuildHnswIndex() const;
     TRowVersion GetHnswBuildVersion() const;
     void StartHnswSnapshotScan(ui32 localTid, TUserTable::TCPtr table, TRowVersion base,
         TTransactionContext& txc, THnswSnapshotScanCallback finish = {}, TPathId indexId = {},
@@ -2102,6 +2106,7 @@ public:
     void Handle(TEvPrivate::TEvRebuildHnswIndex::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvStartHnswSnapshotScan::TPtr& ev, const TActorContext& ctx);
     class TTxRebuildHnswIndex;
+    class TTxScanFollowerHnswIndex;
 
     void DeferHnswIndexBuild(ui32 localTid, TDuration delay, TPathId indexId = {}, bool keepDemand = false) {
         if (auto* entry = FindHnswIndexEntry(localTid, indexId)) {
@@ -2345,6 +2350,15 @@ public:
     void OnRejectProbabilityRelaxed() override;
     void OnFollowersCountChanged() override;
     void OnFollowerDataUpdated() override;
+    NTable::IRedoObserver* GetFollowerRedoObserver() override;
+    void OnFollowerPartsReplaced(ui32 localTid) override;
+    void InvalidateFollowerHnswTable(ui32 localTid);
+    void OnRedoUpdate(ui32 localTid, NTable::ERowOp, TArrayRef<const TRawTypeValue>,
+        TArrayRef<const NTable::TUpdateOp>, TArrayRef<const NPageCollection::TMemGlob>,
+        TRowVersion, ui64 txId, ui32) override;
+    void OnRedoCommit(ui32 localTid, ui64, TRowVersion, bool mayHaveRowUpdates) override;
+    void OnRedoRemove(ui32, ui64) override {}
+    void OnTruncate(ui32 localTid) override;
     ui64 GetMemoryUsage() const override;
 
     bool HasPipeServer(const TActorId& pipeServerId);
@@ -3342,7 +3356,7 @@ private:
     // logical index path id. Multiple indexes may use the same embedding column.
     //
     // Committed leader writes maintain versioned per-key deltas. Followers
-    // retain the scan path until graph replication and readiness are implemented.
+    // build from their local rows and invalidate on changes to those rows.
     struct THnswIndexCacheEntry {
         TString GraphKey;
         static constexpr ui64 PendingTransactionBytes = 256;
@@ -3945,6 +3959,10 @@ protected:
     void StateInactive(TAutoPtr<NActors::IEventHandle> &ev) {
         TRACE_EVENT(NKikimrServices::TX_DATASHARD);
         switch (ev->GetTypeRewrite()) {
+            case TEvPrivate::TEvPeriodicWakeup::EventType:
+                // SwitchToWork will schedule the next tick after initialization.
+                PeriodicWakeupPending = false;
+                break;
             HFuncTraced(TEvMediatorTimecast::TEvRegisterTabletResult, Handle);
             HFuncTraced(TEvMediatorTimecast::TEvSubscribeReadStepResult, Handle);
             HFuncTraced(TEvMediatorTimecast::TEvNotifyPlanStep, Handle);

@@ -193,6 +193,7 @@ public:
      */
     bool HasOpenTx(ui64 txId) const;
     bool HasTxData(ui64 txId) const;
+    bool MayHaveTxRowUpdates(ui64 txId) const;
     bool HasCommittedTx(ui64 txId) const;
     bool HasRemovedTx(ui64 txId) const;
 

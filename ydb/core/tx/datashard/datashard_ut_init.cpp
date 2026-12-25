@@ -1133,16 +1133,14 @@ Y_UNIT_TEST_SUITE(TTxDataShardTestInit) {
         UNIT_ASSERT_VALUES_EQUAL(GetFollowerSchemeSyncCount(runtime, shard), 0u);
     }
 
-    // Followers run periodic tasks only with EnableFollowerStats on, so they
-    // neither sync their scheme periodically nor report their tables
-    Y_UNIT_TEST(TestSetTableInfoNotSentByFollowerWithoutFollowerStats) {
+    Y_UNIT_TEST_TWIN(TestSetTableInfoNotSentByFollowerWithoutFollowerStats, PauseAfterStart) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
             .SetEnableDataShardDetailedMetrics(true)
             .SetEnableForceFollowers(true)
-            .SetEnableFollowerStats(false);
+            .SetEnableFollowerStats(PauseAfterStart);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -1162,15 +1160,27 @@ Y_UNIT_TEST_SUITE(TTxDataShardTestInit) {
                 reported.push_back(TReportedTableInfo(*ev->Get()));
             });
 
-        // The request syncs the scheme of the follower, which still has
-        // no periodic tasks to report it
         KqpSimpleStaleRoExec(runtime, "SELECT * FROM `/Root/table-1`", "/Root");
 
+        if (PauseAfterStart) {
+            runtime.WaitFor("the initial follower table report", [&] {
+                return bool(FindLastReport(reported, "/Root/table-1", true));
+            });
+            runtime.GetAppData().FeatureFlags.SetEnableFollowerStats(false);
+            reported.clear();
+        }
+        const auto syncs = GetFollowerSchemeSyncCount(runtime, shard);
         SimulateSleep(server, TDuration::Seconds(11));
 
         UNIT_ASSERT_C(FindLastReport(reported, "/Root/table-1", false), "expected a report from the leader");
         UNIT_ASSERT_C(!FindLastReport(reported, "/Root/table-1", true), "expected no report from the follower");
-        UNIT_ASSERT_VALUES_EQUAL(GetFollowerSchemeSyncCount(runtime, shard), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(GetFollowerSchemeSyncCount(runtime, shard), syncs);
+        if (PauseAfterStart) {
+            runtime.GetAppData().FeatureFlags.SetEnableFollowerStats(true);
+            runtime.WaitFor("follower table reports to resume", [&] {
+                return bool(FindLastReport(reported, "/Root/table-1", true));
+            });
+        }
     }
 
     // A restarted follower starts over with a fresh state, which comes without

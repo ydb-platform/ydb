@@ -499,7 +499,9 @@ message TFeatureFlags {
     optional bool DisablePgCompatibility = 400 [default = true];
     optional bool EnableBridgeProxyLocalPileFirstGet = 401 [default = true];
     optional bool EnableChecksumTable = 402 [default = false];
-    // Enable after all nodes support packed S3 mappings and the rollback window has closed.
+    // Enabling confirms that all static and dynamic nodes support packed S3 mappings and
+    // rollback to incompatible binaries is ruled out. Disabling cooling leaves existing
+    // ranges and deferred S3 reference checks in place, so it cannot make rollback safe.
     optional bool EnableBlobDepotDataCooling = 403 [default = false];
     optional bool EnableAsyncReplicationSnapshotProvenance = 404 [default = false];
     optional bool EnableConsistentVectorIndexBuild = 405 [default = true];

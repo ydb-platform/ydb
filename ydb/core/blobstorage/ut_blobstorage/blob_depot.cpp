@@ -1411,9 +1411,11 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         }
     }
 
-    TEnvironmentSetup::TSettings MakeCoolingTestSettings(bool enabled = true) {
+    TEnvironmentSetup::TSettings MakeCoolingTestSettings(std::optional<bool> enabled = true) {
         TFeatureFlags flags;
-        flags.SetEnableBlobDepotDataCooling(enabled);
+        if (enabled.has_value()) {
+            flags.SetEnableBlobDepotDataCooling(*enabled);
+        }
         return {
             .NodeCount = 8,
             .Erasure = TBlobStorageGroupType::ErasureMirror3of4,
@@ -2014,14 +2016,17 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
     }
 
     Y_UNIT_TEST(AsyncS3CoolsExistingGroupAfterFlagEnabled) {
-        TEnvironmentSetup env(MakeCoolingTestSettings(false));
+        // An async group can be configured before the operator enables cooling.
+        TEnvironmentSetup env(MakeCoolingTestSettings(std::nullopt));
         const TString bucketName = "cooling-flag-toggle";
         NKikimrBlobDepot::TS3BackendSettings::TAsyncMode async;
-        async.SetTargetObjectBytes(8);
+        async.SetTargetObjectBytes(16);
         async.SetMaxPendingBytes(MaxWriteCreditBytes);
         const ui32 group = CreateS3VirtualGroup(env, bucketName, &async);
+        const auto tabletId = WaitForS3VirtualGroup(env, group);
         const auto edge = env.Runtime->AllocateEdgeActor(1);
         const TLogoBlobID id(100500, 1, 1, 0, 8, 0);
+        const TLogoBlobID sibling(100500, 1, 2, 0, 8, 0);
         bool requestedCredit = false;
         auto observeCredit = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvBlobDepot::EvHotWriteCredit &&
@@ -2032,20 +2037,24 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         };
         env.Runtime->FilterFunction = observeCredit;
         PutToS3VirtualGroup(env, edge, group, id, "hot-data");
+        PutToS3VirtualGroup(env, edge, group, sibling, "hot-peer");
         env.Runtime->FilterFunction = {};
         UNIT_ASSERT(!requestedCredit);
+        RebootBlobDepotTablet(env, tabletId);
         const auto& bucket = Singleton<NWrappers::NExternalStorage::TFakeExternalStorage>()->GetBucket(bucketName);
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, edge, group, id), "hot-data");
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, edge, group, sibling), "hot-peer");
         UNIT_ASSERT_VALUES_EQUAL(bucket.GetSize(), 0);
 
         SetDataCoolingEnabled(*env.Runtime, true);
-        RebootBlobDepotTablet(env, WaitForS3VirtualGroup(env, group));
+        RebootBlobDepotTablet(env, tabletId);
         const auto reader = env.Runtime->AllocateEdgeActor(2);
-        WaitForPublishedS3Range(env, reader, group, id, id);
+        WaitForPublishedS3Range(env, reader, group, id, sibling);
         UNIT_ASSERT_VALUES_EQUAL(bucket.GetSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, group, id), "hot-data");
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, group, sibling), "hot-peer");
         env.Runtime->FilterFunction = observeCredit;
-        PutToS3VirtualGroup(env, reader, group, TLogoBlobID(100500, 1, 2, 0, 8, 0), "new-data");
+        PutToS3VirtualGroup(env, reader, group, TLogoBlobID(100500, 1, 3, 0, 8, 0), "new-data");
         env.Runtime->FilterFunction = {};
         UNIT_ASSERT(requestedCredit);
     }
@@ -3096,8 +3105,14 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         WaitForS3Condition(env, [&] { return !bucket.GetObject(singleObject); });
         const auto newReader = runtime.AllocateEdgeActor(4);
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, newReader, groupId, second), "ijklmnop");
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, newReader, groupId, second, 1, 3), "jkl");
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, newReader, groupId, single), singleBody);
         UNIT_ASSERT(bucket.GetObject(packed));
+        // With cooling disabled, the replayed writes stay local and the last owner still releases the pack.
+        UNIT_ASSERT_VALUES_EQUAL(bucket.GetSize(), 1);
+        CollectS3GroupThrough(env, newReader, groupId, second);
+        WaitForS3Condition(env, [&] { return bucket.GetSize() == 0; });
+        UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, newReader, groupId, single), singleBody);
         runtime.FilterFunction = {};
     }
 

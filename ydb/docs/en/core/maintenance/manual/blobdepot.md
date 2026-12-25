@@ -62,6 +62,18 @@ $ dstool --cluster=$CLUSTER --direct group list --virtual-groups-only
 └────────────┴──────────────┴───────────────┴────────────┴────────────────┴─────────────────┴──────────────┴───────────────────┴──────────────────┴───────────────────┴─────────────┴────────────────┘
 ```
 
+### Asynchronous data transfer to S3 {#s3-cooling}
+
+For a virtual group configured for asynchronous S3 storage, Blob Depot checks the [`enable_blob_depot_data_cooling` flag](../../reference/configuration/feature_flags.md#configuration) at tablet startup. The flag defaults to `false`. When you enable it, Blob Depot can move previously written blobs to S3 in the background and store several blobs in separate byte ranges of one object.
+
+{% note warning %}
+
+Before enabling the flag, [check the versions of all static and dynamic nodes](../../reference/ydb-ui/ydb-monitoring.md#node_list_page). By setting the flag to `true`, you confirm that all nodes support shared S3 objects and that you have ruled out rollback to an incompatible version. An older version may return another blob's bytes or delete a shared object during recovery while other blobs still reference it.
+
+Setting the flag back to `false` and restarting the tablet stops new background transfers. Existing objects remain packed, so you still cannot roll back to an incompatible version.
+
+{% endnote %}
+
 ## Architecture
 
 Blob depot is a tablet that, in addition to two system channels (0 and 1), also contains a set of additional channels where the actual data written to the blob depot is stored. Client data is written to these additional channels.

@@ -1132,6 +1132,228 @@ Y_UNIT_TEST_SUITE(BridgeSkipperHealth) {
         UNIT_ASSERT(s.State.CleanSince.empty());
     }
 
+    Y_UNIT_TEST(CachedBscReplyDoesNotSeedWarmupAfterHostFallback) {
+        TScenario s;
+        s.Params.BscWarmup = TDuration::Seconds(30);
+        s.Params.EvidenceTtl = TDuration::Seconds(8);
+        s.Evaluate();
+        for (ui64 time : {106, 112, 118, 124, 130}) {
+            s.Refresh(time);
+            s.Evaluate();
+        }
+        AssertVerdict(s.Evaluate(), "a", EPileVerdict::Healthy);
+
+        s.Now = TMonotonic::Seconds(131);
+        s.AddSelfCheck("a", Classify("fallback_grey"));
+        s.Replies.Endpoints.back().Endpoint = "a2:2135";
+        s.Replies.SelfChecks.back().Endpoint = "a2:2135";
+        AssertVerdict(s.Evaluate(), "a", EPileVerdict::Unknown);
+
+        s.Replies.Endpoints.back().Current = false;
+        s.Now = TMonotonic::Seconds(132);
+        AssertVerdict(s.Evaluate(), "a", EPileVerdict::Unknown);
+        for (ui64 time : {137, 144, 151, 158, 160}) {
+            s.Refresh(time);
+            AssertVerdict(s.Evaluate(), "a", EPileVerdict::Unknown);
+        }
+        s.Refresh(167);
+        AssertVerdict(s.Evaluate(), "a", EPileVerdict::Healthy);
+    }
+
+    void CheckStageTwoWarmup(const TString& responder, TSelfCheckClassification conflict, bool fallbackOnly = false) {
+        TScenario s;
+        s.Params.BscWarmup = TDuration::Seconds(30);
+        s.Params.EvidenceTtl = TDuration::Seconds(8);
+        s.Cluster.Piles["b"] = EPileState::NotSynchronized;
+        s.Cluster.Piles["c"] = EPileState::Synchronized;
+        s.AddConnectivity("a", true, false, false);
+        UNIT_ASSERT(!s.Evaluate().Participating.contains("b"));
+
+        s.Now = TMonotonic::Seconds(101);
+        const auto cached = s.Replies.SelfChecks.front();
+        if (fallbackOnly) {
+            s.Replies.SelfChecks.clear();
+        }
+        s.AddSelfCheck(responder, std::move(conflict));
+        s.Replies.Endpoints.back().Endpoint = responder + "2:2135";
+        s.Replies.SelfChecks.back().Endpoint = s.Replies.Endpoints.back().Endpoint;
+        UNIT_ASSERT(!s.Evaluate().Participating.contains("b"));
+
+        // Stage two starts without a role change. Only the pre-conflict BSC reply remains.
+        s.Now = TMonotonic::Seconds(102);
+        ++s.Cluster.Generation;
+        s.Cluster.SentAt = s.Now;
+        s.Replies.SelfChecks = {cached};
+        s.Replies.Endpoints.back().Current = false;
+        s.Replies.Connectivity.clear();
+        s.AddConnectivity("a", true, true);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+
+        for (ui64 time : {106, 112, 118, 124, 130}) {
+            s.Refresh(time);
+            AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        }
+        s.Refresh(136);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Healthy);
+    }
+
+    Y_UNIT_TEST(HostFallbackBeforeStageTwoInvalidatesCachedCleanReply) {
+        CheckStageTwoWarmup("a", Classify("fallback_grey"));
+    }
+
+    Y_UNIT_TEST(TruncatedBscBeforeStageTwoInvalidatesCachedCleanReply) {
+        TSelfCheckClassification truncated;
+        truncated.Truncated = true;
+        CheckStageTwoWarmup("a", std::move(truncated));
+    }
+
+    Y_UNIT_TEST(FallbackOnlyBeforeStageTwoInvalidatesCachedCleanReply) {
+        CheckStageTwoWarmup("c", Classify("fallback_grey"), true);
+    }
+
+    void CheckStageOneModeChange(bool returnToBsc) {
+        TScenario s;
+        s.Params.BscWarmup = TDuration::Seconds(30);
+        s.Params.EvidenceTtl = TDuration::Seconds(8);
+        s.Cluster.Piles["b"] = EPileState::NotSynchronized;
+        s.Cluster.Piles["c"] = EPileState::Synchronized;
+        s.AddConnectivity("a", true, false, false);
+        s.Now = TMonotonic::Seconds(101);
+        s.AddSelfCheck("c", Classify("fallback_grey"));
+        UNIT_ASSERT(!s.Evaluate().Participating.contains("b"));
+
+        s.Now = TMonotonic::Seconds(103);
+        if (returnToBsc) {
+            s.Replies.SelfChecks.back().Classification = {};
+            s.Replies.SelfChecks.back().SentAt = s.Now;
+        } else {
+            // Only the already observed non-host fallback remains current.
+            s.Replies.Endpoints.front().Current = false;
+            s.AddConnectivity("c", true, false, false);
+        }
+        UNIT_ASSERT(!s.Evaluate().Participating.contains("b"));
+        s.Now = TMonotonic::Seconds(104);
+        UNIT_ASSERT(!s.Evaluate().Participating.contains("b"));
+
+        // Replaying the same evidence must not move the boundary to 104.
+        UNIT_ASSERT_VALUES_EQUAL(s.State.CleanEvidenceFrom.at("b"), TMonotonic::Seconds(103));
+
+        // At stage two only the BSC reply sent at 100 is visible again.
+        ++s.Cluster.Generation;
+        s.Cluster.SentAt = s.Now;
+        s.Replies.Endpoints.front().Current = true;
+        s.Replies.Endpoints.back().Current = false;
+        s.Replies.Connectivity.clear();
+        s.AddConnectivity("a", true, true);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        for (ui64 time : {106, 112, 118, 124, 130}) {
+            s.Refresh(time);
+            AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        }
+        s.Refresh(136);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Healthy);
+    }
+
+    Y_UNIT_TEST(CachedFallbackBecomingSoleEvidenceBeforeStageTwoResetsWarmup) {
+        CheckStageOneModeChange(false);
+    }
+
+    Y_UNIT_TEST(ReturnToBscBeforeStageTwoResetsWarmup) {
+        CheckStageOneModeChange(true);
+    }
+
+    Y_UNIT_TEST(HostFallbackInterruptsWarmupEvenWhenAnotherEndpointReturnsToBsc) {
+        TScenario s;
+        s.Params.BscWarmup = TDuration::Seconds(30);
+        s.Params.EvidenceTtl = TDuration::Seconds(8);
+        s.Now = TMonotonic::Seconds(98);
+        s.Replies.SelfChecks.front().SentAt = s.Now;
+        s.AddSelfCheck("b", Classify("fallback_grey"));
+        s.AddSelfCheck("a", Classify("fallback_grey"));
+        s.Replies.Endpoints.back().Endpoint = "a2:2135";
+        s.Replies.SelfChecks.back().Endpoint = "a2:2135";
+        s.Replies.SelfChecks.back().SentAt = TMonotonic::Seconds(96);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+
+        s.Now = TMonotonic::Seconds(100);
+        s.Replies.Endpoints.back().Current = false;
+        s.Replies.SelfChecks.front().SentAt = TMonotonic::Seconds(99);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        UNIT_ASSERT(s.State.CleanSince.contains("b"));
+
+        // The cached host fallback interrupts that window at 103, after
+        // the returning endpoint sent its clean reply at 102.
+        s.Now = TMonotonic::Seconds(103);
+        s.Replies.Endpoints.back().Current = true;
+        s.Replies.SelfChecks[1].Classification = {};
+        s.Replies.SelfChecks[1].SentAt = TMonotonic::Seconds(102);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        s.Now = TMonotonic::Seconds(104);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        for (const auto t : {108, 114, 120, 126, 132, 138}) {
+            s.Now = TMonotonic::Seconds(t);
+            s.Replies.SelfChecks.front().SentAt = s.Now;
+            AssertVerdict(s.Evaluate(), "b", t == 138 ? EPileVerdict::Healthy : EPileVerdict::Unknown);
+        }
+    }
+
+    Y_UNIT_TEST(ReplayedHostFallbackDoesNotMoveWarmupCutoff) {
+        TScenario s;
+        s.Params.BscWarmup = TDuration::Seconds(30);
+        s.Params.EvidenceTtl = TDuration::Seconds(40);
+
+        s.Now = TMonotonic::Seconds(102);
+        s.AddSelfCheck("a", Classify("fallback_grey"));
+        s.Replies.Endpoints.back().Endpoint = "a2:2135";
+        s.Replies.SelfChecks.back().Endpoint = "a2:2135";
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+
+        const auto cleanSentAt = TMonotonic::Seconds(130);
+        s.Replies.SelfChecks.front().SentAt = cleanSentAt;
+        s.Now = TMonotonic::Seconds(131);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        UNIT_ASSERT(!s.State.CleanSince.contains("b"));
+
+        s.Replies.Endpoints.back().Current = false;
+        s.Now = TMonotonic::Seconds(132);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        UNIT_ASSERT(s.State.CleanSince.contains("b"));
+        UNIT_ASSERT_VALUES_EQUAL(s.State.CleanSince.at("b").Since, cleanSentAt);
+
+        s.Now = TMonotonic::Seconds(161);
+        s.Replies.SelfChecks.front().SentAt = TMonotonic::Seconds(160);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Healthy);
+    }
+
+    Y_UNIT_TEST(GenerationLagPreservesWarmupWhileOldCleanEvidenceCannotProveHealth) {
+        TScenario s;
+        s.Params.BscWarmup = TDuration::Seconds(30);
+        s.Params.EvidenceTtl = TDuration::Seconds(60);
+
+        s.Now = TMonotonic::Seconds(101);
+        TSelfCheckClassification red;
+        red.Parts["b"] = EPart::RedPart;
+        s.AddSelfCheck("b", std::move(red));
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+
+        s.Now = TMonotonic::Seconds(102);
+        s.Replies.SelfChecks.back().SentAt = s.Now;
+        s.Replies.SelfChecks.back().Classification = {};
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        s.Now = TMonotonic::Seconds(132);
+        s.Replies.SelfChecks.back().SentAt = s.Now;
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Healthy);
+
+        s.Now = TMonotonic::Seconds(133);
+        ++s.Cluster.Generation;
+        s.Replies.Endpoints.back().Current = false;
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+
+        s.Now = TMonotonic::Seconds(134);
+        s.Replies.Endpoints.back().Current = true;
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Healthy);
+    }
+
     // S10 (B7): a BSC RED part for a NOT_SYNCHRONIZED pile implies stage-2 participation.
     Y_UNIT_TEST(BscRedPartForStageTwoPileImpliesParticipation) {
         TScenario s;

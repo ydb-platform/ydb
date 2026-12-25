@@ -3,7 +3,7 @@
 
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/blobstorage.h>
-#include <ydb/core/blobstorage/base/vdisk_priorities.h>
+#include <ydb/core/blobstorage/base/pdisk_scheduler_config.h>
 #include <ydb/core/control/lib/immediate_control_board_wrapper.h>
 #include <ydb/core/protos/blobstorage_base.pb.h>
 #include <ydb/core/protos/blobstorage_config.pb.h>
@@ -21,79 +21,6 @@
 #include <optional>
 
 namespace NKikimr {
-
-struct TPDiskSchedulerConfig {
-    ui64 BytesSchedulerWeight = BytesSchedulerWeightDefault;
-    ui64 LogWeight = LogWeightDefault;
-    ui64 FreshWeight = FreshWeightDefault;
-    ui64 CompWeight = CompWeightDefault;
-    ui64 SyncLogWeight = SyncLogWeightDefault;
-    ui64 HugeWeight = HugeWeightDefault;
-    ui64 FastReadWeight = FastReadWeightDefault;
-    ui64 OtherReadWeight = OtherReadWeightDefault;
-    ui64 LoadWeight = LoadWeightDefault;
-    ui64 LowReadWeight = LowWeightDefault;
-
-    size_t MaxChunkReadsPerCycle = 16;
-    double MaxChunkReadsDurationPerCycleMs = 0.25;
-    size_t MaxChunkWritesPerCycle = 8;
-    double MaxChunkWritesDurationPerCycleMs = 1;
-
-    TString ToString(bool isMultiline) const {
-        const char *x = isMultiline ? "\n " : "";
-        TStringStream str;
-        str << "{TPDiskSchedulerConfig" << x;
-        str << " BytesSchedulerWeight# " << BytesSchedulerWeight << x;
-        str << " LogWeight# " << LogWeight << x;
-        str << " FreshWeight# " << FreshWeight << x;
-        str << " CompWeight# " << CompWeight << x;
-        str << " SyncLogWeight# " << SyncLogWeight << x;
-        str << " HugeWeight# " << HugeWeight << x;
-        str << " FastReadWeight# " << FastReadWeight << x;
-        str << " OtherReadWeight# " << OtherReadWeight << x;
-        str << " LoadWeight# " << LoadWeight << x;
-        str << " LowReadWeight# " << LowReadWeight << x;
-        str << " MaxChunkReadsPerCycle# " << MaxChunkReadsPerCycle << x;
-        str << " MaxChunkReadsDurationPerCycleMs# " << MaxChunkReadsDurationPerCycleMs << x;
-        str << " MaxChunkWritesPerCycle# " << MaxChunkWritesPerCycle << x;
-        str << " MaxChunkWritesDurationPerCycleMs# " << MaxChunkWritesDurationPerCycleMs << x;
-        str << "}";
-        return str.Str();
-    }
-
-    void Apply(const NKikimrBlobStorage::TPDiskConfig *cfg) {
-        if (cfg->HasBytesSchedulerWeight()) {
-            BytesSchedulerWeight = cfg->GetBytesSchedulerWeight();
-        }
-        if (cfg->HasLogWeight()) {
-            LogWeight = cfg->GetLogWeight();
-        }
-        if (cfg->HasFreshWeight()) {
-            FreshWeight = cfg->GetFreshWeight();
-        }
-        if (cfg->HasCompWeight()) {
-            CompWeight = cfg->GetCompWeight();
-        }
-        if (cfg->HasSyncLogWeight()) {
-            SyncLogWeight = cfg->GetSyncLogWeight();
-        }
-        if (cfg->HasHugeWeight()) {
-            HugeWeight = cfg->GetHugeWeight();
-        }
-        if (cfg->HasFastReadWeight()) {
-            FastReadWeight = cfg->GetFastReadWeight();
-        }
-        if (cfg->HasOtherReadWeight()) {
-            OtherReadWeight = cfg->GetOtherReadWeight();
-        }
-        if (cfg->HasLoadWeight()) {
-            LoadWeight = cfg->GetLoadWeight();
-        }
-        if (cfg->HasLowReadWeight()) {
-            LowReadWeight = cfg->GetLowReadWeight();
-        }
-    }
-};
 
 struct TPDiskConfig : public TThrRefBase {
     TString Path;     // set only by constructor
@@ -379,9 +306,10 @@ struct TPDiskConfig : public TThrRefBase {
         return str.Str();
     }
 
-    void Apply(const NKikimrBlobStorage::TPDiskConfig *cfg) {
+    // Invalid scheduler weights leave the previous weights in effect. Other fields still apply.
+    std::optional<TString> Apply(const NKikimrBlobStorage::TPDiskConfig *cfg) {
         if (!cfg) {
-            return;
+            return {};
         }
 
         if (cfg->HasChunkSize()) {
@@ -396,8 +324,6 @@ struct TPDiskConfig : public TThrRefBase {
         if (cfg->HasStatisticsUpdateIntervalMs()) {
             StatisticsUpdateIntervalMs = cfg->GetStatisticsUpdateIntervalMs();
         }
-
-        SchedulerCfg.Apply(cfg);
 
         if (cfg->HasMinLogChunksTotal()) {
             MinLogChunksTotal = cfg->GetMinLogChunksTotal();
@@ -499,6 +425,8 @@ struct TPDiskConfig : public TThrRefBase {
         if (cfg->HasSortFreeChunksHDD()) {
             SortFreeChunksHDD = cfg->GetSortFreeChunksHDD();
         }
+
+        return SchedulerCfg.Apply(cfg);
     }
 
     ui32 GetOwnerWeight(ui32 groupSizeInUnits) {

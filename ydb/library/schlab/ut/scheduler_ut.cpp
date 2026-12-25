@@ -195,6 +195,28 @@ Y_UNIT_TEST_SUITE(TForsetiOwnership) {
         UNIT_ASSERT_VALUES_EQUAL(source.JobsCost, 27);
     }
 
+    Y_UNIT_TEST(LargeWeightsPreserveDeadlines) {
+        auto deadline = [](ui64 total, ui64 weight, ui64 initial) {
+            TScheduler scheduler;
+            scheduler.SetIsBinLogEnabled(false);
+            TCbs first, second;
+            first.Weight = weight;
+            first.CbsDeadline = initial;
+            second.Weight = total - weight;
+            scheduler.AddCbs(0, 0, std::move(first), 0);
+            scheduler.AddCbs(0, 1, std::move(second), 0);
+            auto job = scheduler.CreateJob();
+            job->Cost = 4096;
+            UNIT_ASSERT(scheduler.AddJob(job, 0, 0, 100'000'000));
+            return job->Deadline;
+        };
+        // A wide product can still yield a representable period after division.
+        UNIT_ASSERT_VALUES_EQUAL(deadline(1ull << 53, 1ull << 38, 100), (1ull << 27) + 100);
+        UNIT_ASSERT_VALUES_EQUAL(deadline(1ull << 53, 1, 0), Max<ui64>());
+        UNIT_ASSERT_VALUES_EQUAL(deadline((1ull << 52) - 1, 1, 0), Max<ui64>() - 4095);
+        UNIT_ASSERT_VALUES_EQUAL(deadline((1ull << 52) - 1, 1, 8192), Max<ui64>());
+    }
+
     Y_UNIT_TEST(EqualDeadlinesUseRegistrationOrder) {
         TScheduler scheduler;
         scheduler.SetIsBinLogEnabled(false);

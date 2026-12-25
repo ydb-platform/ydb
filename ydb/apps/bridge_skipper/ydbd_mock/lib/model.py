@@ -273,9 +273,9 @@ def derive(
     - a pile that changed to DISCONNECTED, SUSPENDED or HOT_STANDBY is marked unsynced at the new generation, except
       SUSPENDED -> DISCONNECTED, which keeps the record of the suspension (NotifyBridgeSuspended);
     - a pile that changed to SYNCHRONIZED drops its record;
-    - fast rejoin from HOT_STANDBY to NOT_SYNCHRONIZED_2 starts a new sync record;
-    - losing a synchronized source restarts every unfinished sync;
-    - other transitions to NOT_SYNCHRONIZED_1 and _2 leave the record untouched.
+    - entering stage 2 (including fast rejoin from HOT_STANDBY) starts a new sync record;
+    - restarting rejoin from stage 2 resets progress because writers skip stage 1;
+    - losing a synchronized source restarts every unfinished sync.
     """
     new = old.copy()
     if per_pile is not None:
@@ -297,8 +297,8 @@ def derive(
             new.hot_standby_enabled = True
         if now == Stored.DISCONNECTED and old.stored(i) == Stored.SUSPENDED and i in new.sync:
             continue
-        if now in (Stored.DISCONNECTED, Stored.SUSPENDED, Stored.HOT_STANDBY) or (
-                old.stored(i) == Stored.HOT_STANDBY and now == Stored.NOT_SYNCHRONIZED_2):
+        if now in (Stored.DISCONNECTED, Stored.SUSPENDED, Stored.HOT_STANDBY, Stored.NOT_SYNCHRONIZED_2) or (
+                old.stored(i) == Stored.NOT_SYNCHRONIZED_2 and now == Stored.NOT_SYNCHRONIZED_1):
             new.sync[i] = new.generation
             if old.stored(i) == Stored.SYNCHRONIZED:
                 source_lost = True

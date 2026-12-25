@@ -100,7 +100,7 @@ class BuildCommitTest(unittest.TestCase):
         new = followups.build_commit(s, Due("connect", 1))
         self.assertEqual(new.per_pile, [S, N2])
         self.assertEqual(new.generation, 7)
-        self.assertEqual(new.sync, {1: 3})
+        self.assertEqual(new.sync, {1: 7})
 
     def test_synchronized_drops_the_sync_record(self):
         s = st([S, N2], generation=8, sync={1: 3})
@@ -143,7 +143,7 @@ class DelayTest(unittest.TestCase):
 
 
 class SyncProgressTest(unittest.TestCase):
-    """The tracker and the due rules together: stage progression, pause, and the _1 no-reset hazard."""
+    """The tracker and the due rules together: stage progression, pause, and repeated rejoin."""
 
     def run_steps(self, state, tracker, connected=lambda p: True, limit=20):
         steps = 0
@@ -173,8 +173,8 @@ class SyncProgressTest(unittest.TestCase):
         self.assertEqual(self.run_steps(s, t), 3)
         self.assertEqual(due(s, t), [Due("synchronized", 1)])
 
-    def test_back_to_n1_keeps_the_stage_hazard(self):
-        s = st([S, N2], sync={1: 2})
+    def test_repeated_rejoin_requires_all_sync_steps(self):
+        s = st([S, N2], generation=4, sync={1: 2})
         t = SyncTracker()
         t.reset_from(s)
         t.step(1)
@@ -182,11 +182,10 @@ class SyncProgressTest(unittest.TestCase):
         t.step(1)
         n1 = model.derive(s, updates={1: N1})
         t.on_commit(s, n1)
-        self.assertEqual(t.stage[1], Stage.WRITE_KEEP_BARRIER_DONOTKEEP_DATA)
+        self.assertEqual(t.stage[1], Stage.BLOCKS)
         n2 = followups.build_commit(n1, Due("connect", 1))
         t.on_commit(n1, n2)
-        # only the last stage and the BSC flag remain: the data hazard the review flagged
-        self.assertEqual(self.run_steps(n2, t), 2)
+        self.assertEqual(self.run_steps(n2, t), 5)
 
     def test_disconnect_resets_progress(self):
         s = st([S, N2], sync={1: 2}, generation=2)

@@ -214,6 +214,33 @@ class BridgeFlowTest(GrpcCase):
         await wait_until(lambda: c.inst("pile1").connected_static_nodes(1) == 0, message="pile2 offline")
         self.assertEqual((await self.update(c, label, ("pile2", model.PUB_HOT_STANDBY))).status, model.SUCCESS)
 
+    async def test_repeated_rejoin_from_hot_standby_discards_pending_bsc_progress(self):
+        c = await self.make()
+        label = c.label("pile1")
+        primary = c.inst("pile1")
+        for name in primary.names:
+            c.inst(name).control_followups({"hold": ["bsc_done"]})
+        for state in (model.PUB_HOT_STANDBY, NOTSYNC):
+            self.assertEqual((await self.update(c, label, ("pile2", state))).status, model.SUCCESS)
+        await wait_until(lambda: primary.tracker.synced(1), message="standby waiting for BSC")
+        self.assertEqual(primary.state.generation, 3)  # Fast rejoin skipped stage 1.
+        for name in primary.names:
+            c.inst(name).control_followups({"hold": ["connect", "sync_step"]})
+        self.assertEqual((await self.update(c, label, ("pile2", NOTSYNC))).status, model.SUCCESS)
+        self.assertEqual(primary.state.stored(1), model.Stored.NOT_SYNCHRONIZED_1)
+        self.assertEqual(primary.state.sync[1], primary.state.generation)
+        self.assertEqual(primary.tracker.stage[1], model.Stage.BLOCKS)
+        for name in primary.names:
+            c.inst(name).control_followups({"release": ["connect", "bsc_done"]})
+        await wait_until(lambda: primary.state.stored(1) == model.Stored.NOT_SYNCHRONIZED_2,
+                         message="reconnected pile")
+        self.assertEqual(primary.state.sync[1], primary.state.generation)
+        self.assertEqual(primary.tracker.stage[1], model.Stage.BLOCKS)
+        self.assertFalse(primary.tracker.bsc_cleared[1])
+        for name in primary.names:
+            c.inst(name).control_followups({"release": ["sync_step"]})
+        await wait_until(lambda: primary.state.stored(1) == model.Stored.SYNCHRONIZED, message="resynced pile")
+
     async def test_hot_standby_restarts_sync_after_source_loss(self):
         c = await self.make(piles=3)
         label = c.label("pile1")

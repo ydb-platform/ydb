@@ -167,15 +167,14 @@ class DeriveTest(unittest.TestCase):
         new = model.derive(old, updates={1: S})
         self.assertEqual(new.sync, {})
 
-    def test_not_synchronized_keeps_the_record(self):
+    def test_rejoin_refreshes_the_record_on_entry_to_and_restart_from_stage_two(self):
         old = st([S, D], generation=4, sync={1: 2})
-        for target in (N1,):
-            new = model.derive(old, updates={1: target})
-            self.assertEqual(new.sync, {1: 2})
-        again = model.derive(st([S, N2], generation=4, sync={1: 2}), updates={1: N1})
-        self.assertEqual(again.sync, {1: 2})
-        up = model.derive(st([S, N1], generation=4, sync={1: 2}), updates={1: N2})
-        self.assertEqual(up.sync, {1: 2})
+        first = model.derive(old, updates={1: N1})
+        self.assertEqual(first.sync, {1: 2})
+        up = model.derive(first, updates={1: N2})
+        self.assertEqual(up.sync, {1: 6})
+        again = model.derive(up, updates={1: N1})
+        self.assertEqual(again.sync, {1: 7})
 
     def test_no_op_does_not_touch_the_record(self):
         old = st([S, D], generation=4, sync={1: 2})
@@ -267,16 +266,15 @@ class SyncTrackerTest(unittest.TestCase):
         self.assertTrue(self.t.synced(0))
         self.assertFalse(self.t.done(0))
 
-    def test_not_synchronized_1_does_not_reset_the_stage(self):
-        # Hazard copied from real distconf: going back to _1 keeps the stage.
-        old = st([S, N2], sync={1: 2})
+    def test_restart_from_stage_two_resets_progress(self):
+        old = st([S, N2], generation=4, sync={1: 2})
         self.t.reset_from(old)
         self.t.step(1)
         self.t.step(1)
         self.assertEqual(self.t.stage[1], Stage.WRITE_KEEP_BARRIER_DONOTKEEP)
         back = model.derive(old, updates={1: N1})
         self.commit(old, back)
-        self.assertEqual(self.t.stage[1], Stage.WRITE_KEEP_BARRIER_DONOTKEEP)
+        self.assertEqual(self.t.stage[1], Stage.BLOCKS)
 
     def test_second_disconnect_resets_the_stage(self):
         old = st([S, N2], sync={1: 2}, generation=2)

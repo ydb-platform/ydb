@@ -1429,27 +1429,30 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         )", TTxControl::BeginTx().CommitTx()).GetValueSync());
 
         auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
-        const auto check = [&](TStringBuf join, const TString& expected, ui64 reads) {
-            const TString query = TStringBuilder() << "SELECT l.id FROM probes AS l " << join << " ORDER BY l.id";
+        const auto check = [&](TStringBuf clause, const TString& expected, ui64 reads) {
+            const TString query = TStringBuilder() << "SELECT l.id FROM probes AS l " << clause << " ORDER BY l.id";
             const auto result = querySession.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
                 NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).ExtractValueSync();
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
             CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), query);
             AssertTableStats(result, "/Root/tenants", {.ExpectedReads = reads});
         };
         // Every possible probe for a disagreeing row exists. Only tenant 1 should be read.
         const TString leftRows = "[[1u];[1u];[2u];[3u];[4u]]";
         check("LEFT JOIN tenants AS r ON l.x = r.tenant AND l.y = r.tenant AND l.z = r.tenant", leftRows, 2);
-        check("LEFT ONLY JOIN tenants AS r ON l.x = r.tenant AND l.y = r.tenant AND l.z = r.tenant", "[[2u];[3u];[4u]]", 2);
+        check("WHERE NOT EXISTS (SELECT 1 FROM tenants AS r WHERE l.x = r.tenant AND l.y = r.tenant AND l.z = r.tenant)",
+              "[[2u];[3u];[4u]]", 2);
         check("LEFT JOIN tenants AS r ON l.a = r.tenant AND l.b = r.tenant", leftRows, 2);
         // The second component can suppress a probe even when the first one agrees.
-        check("LEFT ONLY JOIN tenants AS r ON l.x = r.tenant AND l.a = r.tenant AND l.y = r.bucket AND l.z = r.bucket",
+        check("WHERE NOT EXISTS (SELECT 1 FROM tenants AS r "
+              "WHERE l.x = r.tenant AND l.a = r.tenant AND l.y = r.bucket AND l.z = r.bucket)",
               "[[2u];[4u]]", 3);
         // Neither row with bucket 2 satisfies both equalities on the fixed prefix.
         check("LEFT JOIN (SELECT * FROM tenants WHERE tenant = 2) AS r "
               "ON l.x = r.tenant AND l.y = r.tenant AND l.z = r.bucket", "[[1u];[2u];[3u];[4u]]", 0);
         // Only probes 1 and 3 agree on the non-key column. The fetched tag still has to match.
-        check("LEFT ONLY JOIN tenants AS r ON l.x = r.tenant AND l.y = r.tag AND l.z = r.tag", "[[2u];[3u];[4u]]", 3);
+        check("WHERE NOT EXISTS (SELECT 1 FROM tenants AS r WHERE l.x = r.tenant AND l.y = r.tag AND l.z = r.tag)",
+              "[[2u];[3u];[4u]]", 3);
     }
 
     // A lookup key of another type than its key column is cast to the column type when the cast keeps equality: an

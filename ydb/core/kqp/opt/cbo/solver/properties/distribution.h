@@ -2,6 +2,8 @@
 
 #include "../kqp_opt_join_properties.h"
 
+#include <limits>
+
 namespace NKikimr::NKqp {
 
 // Track hash partitions that a later join can reuse. For an inner join on
@@ -222,6 +224,31 @@ public:
                 alternate.Alternative = true;
                 visit(alternate);
             }
+        }
+    }
+
+    // Above the distribution search cutoff, choose the fewest bytes to
+    // shuffle at each fixed join. Keep the classical order, algorithms and
+    // estimated costs. Parents see the layout delivered by this choice.
+    template <class TCut>
+    void ChooseForFixedJoin(const TCut& cut, TJoinOptimizerNodeInternal& join,
+                            const TStats& left, const TStats& right) const {
+        const auto lhs = Seed(left);
+        const auto rhs = Seed(right);
+        double best = std::numeric_limits<double>::infinity();
+        Bind(cut, join.Implementation, [&](const auto& rule) {
+            for (const auto& actions : rule.Choices(lhs, rhs, {})) {
+                const double bytes = (actions.ShuffleLeft ? left.ByteSize : 0.) +
+                                     (actions.ShuffleRight ? right.ByteSize : 0.);
+                if (bytes < best) {
+                    best = bytes;
+                    rule.Deliver(join.Stats, lhs, rhs, actions);
+                    actions.Apply(join);
+                }
+            }
+        });
+        if (join.StatsBeforeFilter) {
+            join.StatsBeforeFilter->LogicalOrderings = join.Stats.LogicalOrderings;
         }
     }
 

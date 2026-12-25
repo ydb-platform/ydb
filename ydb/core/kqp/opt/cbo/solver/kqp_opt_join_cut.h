@@ -41,8 +41,8 @@ struct TJoinCut {
     bool Forward = true;
     bool Reverse = true;
 
-    // Each pass over the winning tree needs just one cut per join, so it
-    // can scan the edges without keeping the search memo alive.
+    // The winning tree needs just one cut per join. Scan the edges without
+    // keeping the search memo alive.
     TJoinCut(const TGraph& graph, const TNodeSet& left, const TNodeSet& right)
         : Left(left), Right(right), Graph(graph)
     {
@@ -104,6 +104,32 @@ struct TJoinCut {
     };
 
     TOrientation Orient(bool flip) const { return {*this, flip}; }
+
+    template <class F>
+    void ForEachKey(F visit) const {
+        for (const auto* edge : Edges) {
+            for (const auto& [l, r] : Zip(edge->LeftJoinKeys, edge->RightJoinKeys)) {
+                visit(l, r);
+            }
+        }
+    }
+
+    // Execution must enforce every distinct ON pair, including equalities
+    // counted only once for estimation. Keep the primary key order and
+    // the chosen shuffle keys. A join can test x and y but shuffle on x.
+    void AddMissingConditions(TJoinOptimizerNode& join) {
+        Y_ENSURE(Forward && Edges.front()->JoinKind == join.JoinType &&
+            Edges.front()->LeftAny == join.LeftAny && Edges.front()->RightAny == join.RightAny,
+            "Cannot place join conditions in the selected tree");
+
+        ForEachKey([&](const auto& l, const auto& r) {
+            if (!ContainsCondition(Zip(join.LeftJoinKeys, join.RightJoinKeys), l, r)) {
+                join.LeftJoinKeys.push_back(l);
+                join.RightJoinKeys.push_back(r);
+            }
+        });
+        join.PostJoinConditions = std::move(Filters);
+    }
 
 private:
     void Add(const TEdge& edge) {
@@ -216,14 +242,12 @@ struct TJoinKeys {
 
     template <class TNodeSet>
     explicit TJoinKeys(const TJoinCut<TNodeSet>& cut) {
-        for (const auto* edge : cut.Edges) {
-            for (const auto& [l, r] : Zip(edge->LeftJoinKeys, edge->RightJoinKeys)) {
-                if (Left.empty() || !Contains(l, r)) {
-                    Left.Add(l);
-                    Right.Add(r);
-                }
+        cut.ForEachKey([&](const auto& l, const auto& r) {
+            if (Left.empty() || !Contains(l, r)) {
+                Left.Add(l);
+                Right.Add(r);
             }
-        }
+        });
     }
 
 private:

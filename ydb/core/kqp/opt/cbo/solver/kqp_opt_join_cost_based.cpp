@@ -1,5 +1,5 @@
 #include "kqp_opt_join_cost_based.h"
-#include "kqp_opt_join_condition_completion.h"
+#include "kqp_opt_join_tree_builder.h"
 #include "kqp_opt_property_solver.h"
 #include "properties/distribution.h"
 #include "kqp_opt_make_join_hypergraph.h"
@@ -13,6 +13,7 @@
 #include <yql/essentials/utils/log/log.h>
 
 #include <chrono>
+#include <optional>
 
 namespace NKikimr::NKqp {
 
@@ -420,8 +421,10 @@ private:
         TCBOOptimizerStats* stats
     ) {
         auto hypergraph = MakeJoinHypergraph<TNodeSet>(joinTree, hints);
+        std::optional<TDistributionProperty> distribution;
         if (EnableShuffleElimination) {
             TOrderingStatesAssigner<TNodeSet>(hypergraph, TableAliases).Assign(*OrderingsFSM);
+            distribution.emplace(*OrderingsFSM, OptimizerSettings_.ShuffleEliminationBothSides);
         }
         YQL_CLOG(TRACE, CoreDq) << "Enumeration algorithm chosen: " << (trackDistribution ? "DPHypShuffleElimination" : "DPHypClassic");
 
@@ -469,9 +472,7 @@ private:
             auto search = [&](auto... properties) {
                 return TPropertyJoinSolver(hypergraph, Pctx, timeout, properties...).Solve(hints);
             };
-            bestJoinOrder = trackDistribution
-                ? search(TDistributionProperty(*OrderingsFSM, OptimizerSettings_.ShuffleEliminationBothSides))
-                : search();
+            bestJoinOrder = trackDistribution ? search(*distribution) : search();
         } catch (const std::exception& e) {
             YQL_CLOG(WARN, CoreDq) << "CBO hard timeout exceeded, falling back to default join order: " << e.what();
             ExprCtx.AddWarning(YqlIssue(
@@ -483,61 +484,13 @@ private:
             ComputeStatistics(joinTree, this->Pctx);
             return joinTree;
         }
-        if (EnableShuffleElimination && !trackDistribution) {
-            EliminateShuffles(hypergraph, bestJoinOrder, *OrderingsFSM);
-        }
-
-        auto resTree = ConvertFromInternal(bestJoinOrder, EnableShuffleElimination, OrderingsFSM? &OrderingsFSM->FDStorage: nullptr);
-
-        AddMissingConditions(hypergraph, resTree);
+        const auto* orderings = distribution ? &OrderingsFSM->FDStorage : nullptr;
+        const auto* deferred = distribution && !trackDistribution ? &*distribution : nullptr;
+        auto result = MaterializeJoinTree(hypergraph, bestJoinOrder, orderings, deferred);
         if (stats) {
             ++stats->TreesOptimized;
         }
-        return resTree;
-    }
-
-    // Apply the same rules bottom-up on the fixed tree. Choose the fewest
-    // bytes shuffled at each join, keeping the join order, algorithms and
-    // estimated costs from the classical search.
-    template <typename TNodeSet>
-    void EliminateShuffles(
-        TJoinHypergraph<TNodeSet>& graph,
-        const std::shared_ptr<IBaseOptimizerNode>& node,
-        TOrderingsStateMachine& fsm
-    ) {
-        if (node->Kind != EOptimizerNodeKind::JoinNodeType) {
-            return;
-        }
-
-        auto joinNode = std::static_pointer_cast<TJoinOptimizerNodeInternal>(node);
-
-        auto& left = joinNode->LeftArg;
-        EliminateShuffles(graph, left, fsm);
-        auto& right = joinNode->RightArg;
-        EliminateShuffles(graph, right, fsm);
-
-        TNodeSet lhsNodes = graph.GetNodesByRelNames(joinNode->LeftArg->Labels());
-        TNodeSet rhsNodes = graph.GetNodesByRelNames(joinNode->RightArg->Labels());
-        const TJoinCut cut(graph, lhsNodes, rhsNodes);
-        Y_ASSERT(cut.Forward);
-        double best = std::numeric_limits<double>::infinity();
-        const TDistributionProperty distribution(fsm, OptimizerSettings_.ShuffleEliminationBothSides);
-        const auto lhs = distribution.Seed(left->Stats);
-        const auto rhs = distribution.Seed(right->Stats);
-        distribution.Bind(cut.Orient(false), joinNode->Implementation, [&](const auto& rule) {
-            for (const auto& actions : rule.Choices(lhs, rhs, {})) {
-                const auto bytes = (actions.ShuffleLeft ? left->Stats.ByteSize : 0.) +
-                                   (actions.ShuffleRight ? right->Stats.ByteSize : 0.);
-                if (bytes < best) {
-                    best = bytes;
-                    rule.Deliver(joinNode->Stats, lhs, rhs, actions);
-                    actions.Apply(*joinNode);
-                }
-            }
-        });
-        if (joinNode->StatsBeforeFilter) {
-            joinNode->StatsBeforeFilter->LogicalOrderings = joinNode->Stats.LogicalOrderings;
-        }
+        return result;
     }
 
 private:

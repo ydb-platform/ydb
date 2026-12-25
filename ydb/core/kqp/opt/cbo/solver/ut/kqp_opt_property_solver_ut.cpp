@@ -1,5 +1,5 @@
 #include "../kqp_opt_property_solver.h"
-#include "../kqp_opt_join_condition_completion.h"
+#include "../kqp_opt_join_tree_builder.h"
 #include "../properties/distribution.h"
 
 #include <ydb/core/kqp/opt/cbo/bench/kqp_join_hypergraph_generator.h>
@@ -194,8 +194,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             const auto best = solve(10.);
             UNIT_ASSERT(best->Implementation.Algo == EJoinAlgoType::MapJoin);
             UNIT_ASSERT_VALUES_EQUAL(best->Stats.Cost, 54.);
-            const auto tree = ConvertFromInternal(best, distribution, &fsm.FDStorage);
-            AddMissingConditions(graph, tree);
+            const auto tree = MaterializeJoinTree(graph, best, distribution ? &fsm.FDStorage : nullptr);
             UNIT_ASSERT(tree->Preparation == EJoinPreparation::DistinctRightKeys);
             UNIT_ASSERT(tree->JoinType == LeftSemi && tree->RightArg == b);
             UNIT_ASSERT_VALUES_EQUAL(b->Stats.Nrows, 100.);
@@ -510,7 +509,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         for (bool reverse : {false, true}) {
             TGraph graph;
             for (const auto& [name, rows] : {std::pair{"a", 5}, {"b", 5}, {"c", 5000}}) {
-                graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, rows)));
+                graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, rows, 2, rows * 8)));
             }
             graph.AddEdge({TSet(1), TSet(2), InnerJoin, false, false, true, {{"a", "ab"}}, {{"b", "ba"}}});
             TGraph::TEdge ac(TSet(1), TSet(4), InnerJoin, false, false, true, {{"a", "x"}}, {{"c", "x"}});
@@ -521,14 +520,25 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             const auto& key = graph.GetEdge(reverse ? 4 : 2);
             graph.GetNodes()[2].RelationOptimizerNode->Stats.LogicalOrderings = fsm.CreateState(key.RightJoinKeysShuffleOrderingIdx);
 
-            TPropertyJoinSolver(graph, provider, Timeout).Solve();
-            const auto root = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
+            // Above the cutoff the same cut can still reuse c.x, even
+            // when c.y is the primary key. Keep the classical cost.
+            const TDistributionProperty distribution(fsm);
+            const auto classical = TPropertyJoinSolver(graph, provider, Timeout).Solve();
+            const auto cost = classical->Stats.Cost;
+            auto fixed = MaterializeJoinTree(graph, classical, &fsm.FDStorage, &distribution);
+            UNIT_ASSERT_VALUES_EQUAL(fixed->Stats.Cost, cost);
+            UNIT_ASSERT_VALUES_EQUAL(fixed->LeftArg->Labels().front(), "c");
+            UNIT_ASSERT_VALUES_EQUAL(fixed->LeftJoinKeys.size(), 2);
+            UNIT_ASSERT(fixed->ShuffleLeftSideBy.empty());
+            UNIT_ASSERT_VALUES_EQUAL(fixed->ShuffleRightSideBy.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(fixed->ShuffleRightSideBy.front().AttributeName, "x");
+
+            const auto root = TPropertyJoinSolver(graph, provider, Timeout, distribution).Solve();
             UNIT_ASSERT_VALUES_EQUAL(root->Stats.Cost, 10045);
             UNIT_ASSERT_VALUES_EQUAL(Order(root->LeftArg), "c");
             UNIT_ASSERT(root->ShuffleLeftSideByOrderingIdx == TJoinOptimizerNodeInternal::DontShuffle);
             UNIT_ASSERT_VALUES_EQUAL(root->ShuffleRightSideByOrderingIdx, key.LeftJoinKeysShuffleOrderingIdx);
-            auto tree = ConvertFromInternal(root, true, &fsm.FDStorage);
-            AddMissingConditions(graph, tree);
+            auto tree = MaterializeJoinTree(graph, root, &fsm.FDStorage);
             UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 2);
             UNIT_ASSERT_VALUES_EQUAL(tree->ShuffleRightSideBy.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(tree->ShuffleRightSideBy.front().AttributeName, "x");
@@ -572,8 +582,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         UNIT_ASSERT_VALUES_EQUAL(Order(plan), "(b,a)");
         UNIT_ASSERT(plan->JoinType == LeftJoin);
         UNIT_ASSERT_DOUBLES_EQUAL(plan->Stats.Nrows, 6., 1e-10); // 20 rows, then the default column equality.
-        auto tree = ConvertFromInternal(plan, true, &fsm.FDStorage);
-        AddMissingConditions(graph, tree);
+        auto tree = MaterializeJoinTree(graph, plan, &fsm.FDStorage);
         UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.front().AttributeName, "y");
         UNIT_ASSERT_VALUES_EQUAL(tree->PostJoinConditions.size(), 1);
@@ -595,8 +604,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             auto plan = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
             UNIT_ASSERT_VALUES_EQUAL(Order(plan), "(a,(b,c))");
             UNIT_ASSERT_DOUBLES_EQUAL(plan->Stats.Nrows, kind == InnerJoin ? 40. : 12., 1e-10);
-            auto tree = ConvertFromInternal(plan, true, &fsm.FDStorage);
-            AddMissingConditions(graph, tree);
+            auto tree = MaterializeJoinTree(graph, plan, &fsm.FDStorage);
             UNIT_ASSERT_VALUES_EQUAL(tree->PostJoinConditions.empty(), kind == InnerJoin);
         }
     }
@@ -634,8 +642,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             UNIT_ASSERT_VALUES_EQUAL(plan->Stats.Nrows, 8);
             UNIT_ASSERT_VALUES_EQUAL(plan->Stats.Cost, 162);
 
-            auto tree = ConvertFromInternal(plan, distribution, &fsm.FDStorage);
-            AddMissingConditions(graph, tree);
+            auto tree = MaterializeJoinTree(graph, plan, distribution ? &fsm.FDStorage : nullptr);
             const auto& join = static_cast<const TJoinOptimizerNode&>(*tree->LeftArg);
             UNIT_ASSERT_VALUES_EQUAL(join.LeftJoinKeys.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(join.PostJoinConditions.size(), 1);
@@ -651,6 +658,55 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             UNIT_ASSERT_VALUES_EQUAL(hinted->LeftArg->Stats.Nrows, 6);
             UNIT_ASSERT_VALUES_EQUAL(hinted->LeftArg->Stats.ByteSize, 240);
         }
+    }
+
+    Y_UNIT_TEST(PreoptimizedLeafIsOneVertex) {
+        auto leaf = [](const char* name) {
+            return std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, 10));
+        };
+        auto ab = std::make_shared<TJoinOptimizerNode>(leaf("a"), leaf("b"),
+            TVector<TJoinColumn>{{"a", "x"}}, TVector<TJoinColumn>{{"b", "x"}},
+            InnerJoin, EJoinAlgoType::MapJoin, false, false);
+        ab->Stats = TOptimizerStatistics(BaseTable, 10);
+        TGraph graph;
+        graph.AddNode(ab);
+        graph.AddNode(leaf("c"));
+        graph.AddEdge({TSet(1), TSet(2), LeftJoin, false, false, false, {{"a", "y"}}, {{"c", "y"}}});
+
+        TProvider provider;
+        const auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve();
+        const auto tree = MaterializeJoinTree(graph, plan);
+        UNIT_ASSERT(tree->LeftArg == ab);
+        UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.front().AttributeName, "y");
+    }
+
+    Y_UNIT_TEST(DeferredDistributionReachesParentThroughFilter) {
+        TGraph graph;
+        const TSet a(1), b(2), c(4), d(8);
+        for (auto name : {"a", "b", "c", "d"}) {
+            graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, 10, 2, 80)));
+        }
+        // The fixed tree joins AC, then B, then D. B.y = C.y filters the
+        // LEFT JOIN output. The partition on A.id survives both operators.
+        graph.AddEdge({a | b, c, InnerJoin, false, false, true, {{"b", "y"}}, {{"c", "y"}}});
+        graph.AddEdge({a, c, InnerJoin, false, false, false, {{"a", "id"}}, {{"c", "id"}}});
+        graph.AddEdge({a | c, b, LeftJoin, false, false, false, {{"a", "id"}}, {{"b", "id"}}});
+        graph.AddEdge({a | b | c, d, InnerJoin, false, false, false, {{"a", "id"}}, {{"d", "id"}}});
+        auto fsm = AssignShuffleOrderings(graph);
+        const TDistributionProperty distribution(fsm);
+        TProvider provider;
+        const auto hints = TOptimizerHints::Parse("JoinType(a c Shuffle) JoinType(a b c Shuffle) JoinType(a b c d Shuffle)");
+        auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve(hints);
+        auto tree = MaterializeJoinTree(graph, plan, &fsm.FDStorage, &distribution);
+        auto& child = static_cast<TJoinOptimizerNode&>(*tree->LeftArg);
+        const auto id = graph.GetEdge(2).LeftJoinKeysShuffleOrderingIdx;
+        UNIT_ASSERT_VALUES_EQUAL(child.PostJoinConditions.size(), 1);
+        UNIT_ASSERT(child.StatsBeforeFilter->LogicalOrderings.ContainsShuffle(id));
+        UNIT_ASSERT(child.Stats.LogicalOrderings.ContainsShuffle(id));
+        UNIT_ASSERT(child.ShuffleLeftSideBy.empty());
+        UNIT_ASSERT_VALUES_EQUAL(child.ShuffleRightSideBy.size(), 1);
+        UNIT_ASSERT(tree->ShuffleLeftSideBy.empty());
+        UNIT_ASSERT_VALUES_EQUAL(tree->ShuffleRightSideBy.size(), 1);
     }
 
     Y_UNIT_TEST(ParallelPredicatesAcrossBitmapWords) {
@@ -680,8 +736,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         auto fsm = AssignShuffleOrderings(graph);
         const auto plan = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
         UNIT_ASSERT_VALUES_EQUAL(Order(plan), "(c,(a,b))");
-        auto tree = ConvertFromInternal(plan, true, &fsm.FDStorage);
-        AddMissingConditions(graph, tree);
+        auto tree = MaterializeJoinTree(graph, plan, &fsm.FDStorage);
         UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 80);
     }
 

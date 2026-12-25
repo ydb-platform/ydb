@@ -13,7 +13,7 @@ bool HaveSameKeyType(const TRelOptimizerNode& left, const TJoinColumn& lhs,
 
 // Candidate joins borrow key vectors from the hypergraph to avoid copying
 // column names for every plan. The graph must outlive the internal nodes.
-// ConvertFromInternal copies the winner's keys before predicate completion.
+// Materialize copies the winner's keys before predicate completion.
 struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
     TJoinOptimizerNodeInternal(
         TOptimizerStatistics&& stats,
@@ -110,14 +110,12 @@ struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
 
     std::int64_t ShuffleLeftSideByOrderingIdx  = NoOrdering;
     std::int64_t ShuffleRightSideByOrderingIdx = NoOrdering;
-};
 
-// Convert internal nodes to owning nodes. A subtree optimized separately
-// may already have owning nodes, in which case we keep it unchanged.
-std::shared_ptr<TJoinOptimizerNode> ConvertFromInternal(
-    const std::shared_ptr<IBaseOptimizerNode>& internal,
-    bool enableShuffleElimination,
-    const TFDStorage* fdStorage
-);
+    std::shared_ptr<TJoinOptimizerNode> Materialize(
+        const std::shared_ptr<IBaseOptimizerNode>& left,
+        const std::shared_ptr<IBaseOptimizerNode>& right,
+        const TFDStorage* orderings
+    );
+};
 
 } // namespace NKikimr::NKqp

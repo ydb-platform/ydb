@@ -206,6 +206,29 @@ class BridgeFlowTest(GrpcCase):
         self.assertEqual((await self.update(c, label, ("pile2", hot))).status, model.SUCCESS)
         self.assertEqual((await self.get_state(c, label)).generation, 4)
 
+    async def test_hot_standby_requires_fresh_remote_static_node_reports(self):
+        c = await self.make(nodes=3, timings=tiny_timings(heartbeat_interval=60, heartbeat_timeout=60))
+        source = c.inst("pile1")
+        remote = c.inst("pile2")
+        label = c.label("pile1")
+        hot = ("pile2", model.PUB_HOT_STANDBY)
+        await source.heartbeat_once()
+        await self.control(c, "pile2", label=c.label("pile2", 3), op="down", on=True)
+        self.assertTrue(remote.ready())
+        self.assertEqual(remote.connected_static_nodes(1), 2)
+        self.assertEqual(source.connected_static_nodes(1), 3)
+        self.assertEqual((await self.update(c, label, hot)).status, model.INTERNAL_ERROR)
+        for inst in (source, remote):
+            self.assertEqual(inst.state.generation, 1)
+            self.assertFalse(inst.state.hot_standby_enabled)
+
+        # Recovery must also be visible before the next heartbeat.
+        await source.heartbeat_once()
+        await self.control(c, "pile2", label=c.label("pile2", 3), op="down", on=False)
+        self.assertEqual(source.connected_static_nodes(1), 2)
+        self.assertEqual((await self.update(c, label, hot)).status, model.SUCCESS)
+        self.assertEqual((await self.get_state(c, label)).generation, 2)
+
     async def test_hot_standby_ignores_previously_disconnected_nodes(self):
         c = await self.make()
         label = c.label("pile1")

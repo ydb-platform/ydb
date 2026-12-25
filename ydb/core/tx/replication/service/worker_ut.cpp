@@ -1,5 +1,5 @@
 #include "table_writer.h"
-#include "topic_reader.h"
+#include "topic_reader_ut.h"
 #include "worker.h"
 #include "service.h"
 
@@ -208,6 +208,15 @@ Y_UNIT_TEST_SUITE(ServiceCredentials) {
 
     Y_UNIT_TEST(IdleProxiesRetireAfterTheLastReaderStops) {
         TCredentialCacheEnv env;
+        size_t wakeups = 0;
+        auto observer = env.Runtime.AddObserver<TEvents::TEvWakeup>([&](TEvents::TEvWakeup::TPtr& ev) {
+            if (ev->GetRecipientRewrite() == env.Service) {
+                ++wakeups;
+            }
+        });
+        env.Runtime.SimulateSleep(TDuration::Seconds(35));
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, 0);
+
         NKikimrReplication::TConnectionParams credentials;
         credentials.MutableStaticCredentials()->SetUser("user");
         credentials.MutableStaticCredentials()->SetPassword("first");
@@ -225,6 +234,7 @@ Y_UNIT_TEST_SUITE(ServiceCredentials) {
 
         env.CompleteStoppedReader(env.Stop(1));
         env.Runtime.SimulateSleep(TDuration::Seconds(35));
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, 1);
         UNIT_ASSERT(env.Runtime.FindActor(original)); // Another session still uses it.
         UNIT_ASSERT_VALUES_EQUAL(env.Start(6, originalCredentials), original);
         env.CompleteStoppedReader(env.Stop(3));
@@ -244,6 +254,14 @@ Y_UNIT_TEST_SUITE(ServiceCredentials) {
         UNIT_ASSERT(env.Runtime.FindActor(third));
         env.CompleteStoppedReader(reader);
         env.RequireReclaimed(third);
+        const auto lastWakeup = wakeups;
+        env.Runtime.SimulateSleep(TDuration::Seconds(35));
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, lastWakeup);
+
+        const auto restarted = env.Start(7, credentials);
+        env.CompleteStoppedReader(env.Stop(7));
+        env.RequireReclaimed(restarted);
+        observer.Remove();
         env.Finish();
     }
 

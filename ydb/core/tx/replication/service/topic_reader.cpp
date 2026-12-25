@@ -428,13 +428,7 @@ private:
 
 }; // TRemoteTopicReader
 
-IActor* CreateRemoteTopicReader(const TActorId& ydbProxy, const TEvYdbProxy::TTopicReaderSettings& opts)
-{
-    return CreateRemoteTopicReader(std::make_shared<const TActorId>(ydbProxy), opts);
-}
-
-IActor* CreateRemoteTopicReader(std::shared_ptr<const TActorId> ydbProxy, const TEvYdbProxy::TTopicReaderSettings& opts)
-{
+IActor* CreateRemoteTopicReader(std::shared_ptr<const TActorId> ydbProxy, const TEvYdbProxy::TTopicReaderSettings& opts) {
     return new TRemoteTopicReader(std::move(ydbProxy), opts);
 }
 

@@ -12,8 +12,6 @@
 #include <ydb/core/protos/counters_replication.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tx/replication/common/transfer_writer_stats.h>
-#include <ydb/library/actors/async/async.h>
-#include <ydb/library/actors/async/sleep.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
@@ -752,24 +750,24 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         session.Handle(this, ev);
     }
 
-    void CleanupYdbProxies() {
-        for (;;) {
-            co_await NActors::AsyncSleepFor(TDuration::Seconds(30));
-            if (CurrentStateFunc() != &TThis::StateWork) {
-                co_return;
-            }
+    void ScheduleProxyCleanup() {
+        Schedule(TDuration::Seconds(30), new TEvents::TEvWakeup());
+    }
 
-            for (auto it = YdbProxies.begin(); it != YdbProxies.end();) {
-                // A reader can outlive its worker and release the last external
-                // reference between service events. Only the cache can hand a
-                // remote proxy to a new factory once it owns the sole reference.
-                if (std::holds_alternative<TConnectionParams>(it->first) && it->second.use_count() == 1) {
-                    Send(*it->second, new TEvents::TEvPoison());
-                    YdbProxies.erase(it++);
-                } else {
-                    ++it;
-                }
+    void CleanupYdbProxies() {
+        for (auto it = YdbProxies.begin(); it != YdbProxies.end();) {
+            // A pending reader can outlive its worker. Retire a remote proxy
+            // only once the cache holds the last reference.
+            if (std::holds_alternative<TConnectionParams>(it->first) && it->second.use_count() == 1) {
+                Send(*it->second, new TEvents::TEvPoison());
+                YdbProxies.erase(it++);
+                --RemoteProxyCount;
+            } else {
+                ++it;
             }
+        }
+        if (RemoteProxyCount) {
+            ScheduleProxyCleanup();
         }
     }
 
@@ -785,6 +783,9 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
             auto res = YdbProxies.emplace(std::move(key), std::move(ydbProxy));
             Y_ABORT_UNLESS(res.second);
             it = res.first;
+            if (!params.Endpoint().empty() && ++RemoteProxyCount == 1) {
+                ScheduleProxyCleanup();
+            }
         }
 
         return it->second;
@@ -1227,7 +1228,6 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
 
     void PassAway() override {
         YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
-        Become(&TThis::StateDying);
         if (auto actorId = std::exchange(BoardPublisher, {})) {
             Send(actorId, new TEvents::TEvPoison());
         }
@@ -1255,7 +1255,6 @@ public:
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         Become(&TThis::StateWork);
-        CleanupYdbProxies();
         RunBoardPublisher();
     }
 
@@ -1278,12 +1277,9 @@ public:
             hFunc(TEvWorker::TEvStatsWakeup, Handle)
             hFunc(TEvWorker::TEvGone, Handle);
             hFunc(TEvWorker::TEvStatus, Handle);
+            sFunc(TEvents::TEvWakeup, CleanupYdbProxies);
             sFunc(TEvents::TEvPoison, PassAway);
         }
-    }
-
-    STATEFN(StateDying) {
-        Y_UNUSED(ev);
     }
 
 private:
@@ -1306,6 +1302,7 @@ private:
     };
 
     THashMap<TYdbProxyKey, std::shared_ptr<const TActorId>, TYdbProxyKeyHash> YdbProxies;
+    size_t RemoteProxyCount = 0;
     THashMap<TActorId, ui64> WorkerActorIdToSession;
 
     mutable TMaybe<TActorId> CompilationService;

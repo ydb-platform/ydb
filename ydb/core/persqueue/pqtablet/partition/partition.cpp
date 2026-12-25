@@ -2974,13 +2974,15 @@ void TPartition::HandleDiskStatusResponse(const NKikimrClient::TResponse& respon
     bool isValid = response.GetStatus() == NMsgBusProxy::MSTATUS_OK && response.GetStatusResultSize() > 0;
     bool diskIsOk = true;
     for (const NKikimrClient::TKeyValueResponse::TGetStatusResult& res : response.GetGetStatusResult()) {
-        isValid = isValid && res.GetStatus() == NKikimrProto::OK;
-        diskIsOk = diskIsOk && CheckDiskStatus(res.GetStatusFlags());
+        const TStorageStatusFlags flags = res.GetStatusFlags();
+        // A group may reply OK without the status of its disks
+        isValid = isValid && res.GetStatus() == NKikimrProto::OK && flags.Check(NKikimrBlobStorage::StatusIsValid);
+        diskIsOk = diskIsOk && CheckDiskStatus(flags);
     }
 
     if (!isValid) {
         // Nothing is known about the space, so user writes are still rejected
-        LOG_W("Got KV error in CmdGetStatus",
+        LOG_W("Disk status is unknown",
             {"topicName", TopicName()},
             {"reason", response.DebugString()});
     }

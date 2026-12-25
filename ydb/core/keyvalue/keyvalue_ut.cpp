@@ -4562,6 +4562,59 @@ Y_UNIT_TEST(YellowStopIsLearnedFromStatusRequest) {
     tc.Write<NKikimrKeyValue::Statuses::RSTATUS_BLOCKED>("refused", NKeyValue::MainStorageChannelInPublicApi);
 }
 
+Y_UNIT_TEST(YellowStopIsLearnedFromFailedStatusRequest) {
+    TSeparateGroupsContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    tc.SetFull(NKeyValue::MainStorageChannelInPublicApi, true);
+
+    // The group has lost its quorum, but some of the disks have reported yellow stop
+    size_t errors = 0;
+    const TTestActorRuntime::TEventObserverHolder observer = tc.Runtime->AddObserver<TEvBlobStorage::TEvStatusResult>(
+        [&](TEvBlobStorage::TEvStatusResult::TPtr &ev) {
+            if (ev->Get()->StatusFlags.Check(NKikimrBlobStorage::StatusDiskSpaceYellowStop)) {
+                ev->Get()->Status = NKikimrProto::ERROR;
+                ++errors;
+            }
+        });
+    const NKikimrKeyValue::GetStorageChannelStatusResult status = tc.GetStatus({NKeyValue::MainStorageChannelInPublicApi});
+    UNIT_ASSERT_VALUES_EQUAL(NKikimrKeyValue::Statuses::ReplyStatus_Name(status.status()), "RSTATUS_INTERNAL_ERROR");
+    UNIT_ASSERT_VALUES_EQUAL(errors, 1);
+
+    tc.Write<NKikimrKeyValue::Statuses::RSTATUS_BLOCKED>("refused", NKeyValue::MainStorageChannelInPublicApi);
+}
+
+// Both writes are reported in the same entry of the response, and only one of them gets to the storage
+void CheckEmptyWriteKeepsYellowStop(const TVector<TString> &values) {
+    TSeparateGroupsContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    tc.SetFull(NKeyValue::MainStorageChannelInPublicApi, true);
+
+    TDesiredPair<TEvKeyValue::TEvExecuteTransaction> transaction;
+    transaction.Request.set_tablet_id(tc.TabletId);
+    for (size_t i = 0; i < values.size(); ++i) {
+        NKikimrKeyValue::ExecuteTransactionRequest::Command::Write *write = transaction.Request.add_commands()->mutable_write();
+        write->set_key(TStringBuilder() << "key" << i);
+        write->set_value(values[i]);
+        write->set_storage_channel(NKeyValue::MainStorageChannelInPublicApi);
+        write->set_priority(NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
+    }
+    ExecuteEvent(transaction, tc);
+    UNIT_ASSERT_VALUES_EQUAL_C(NKikimrKeyValue::Statuses::ReplyStatus_Name(transaction.Response.status()), "RSTATUS_OK",
+        transaction.Response.msg());
+    UNIT_ASSERT_VALUES_EQUAL(transaction.Response.storage_channel_size(), 1);
+    CheckChannelStatus(transaction.Response, 0, NKeyValue::MainStorageChannelInPublicApi, true);
+}
+
+Y_UNIT_TEST(YellowStopIsReportedWhenEmptyWriteIsLast) {
+    CheckEmptyWriteKeepsYellowStop({"value", ""});
+}
+
+Y_UNIT_TEST(YellowStopIsReportedWhenEmptyWriteIsFirst) {
+    CheckEmptyWriteKeepsYellowStop({"", "value"});
+}
+
 Y_UNIT_TEST(YellowStopEndsWhenOnlyAnotherGroupIsSilent) {
     TSeparateGroupsContext tc;
     TFinalizer finalizer(tc);

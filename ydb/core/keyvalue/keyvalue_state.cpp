@@ -1251,7 +1251,7 @@ void TKeyValueState::ProcessCmd(TIntermediate::TWrite &request,
         NKikimrClient::TKeyValueResponse::TWriteResult *legacyResponse,
         NKikimrKeyValue::StorageChannel *response,
         ISimpleDb &db, const TActorContext &ctx, TRequestStat &/*stat*/, ui64 /*unixTime*/,
-        TIntermediate* /*intermediate*/)
+        TIntermediate *intermediate)
 {
     ui32 storage_channel = 0;
     const bool isInline = request.Status == NKikimrProto::SCHEDULED;
@@ -1303,7 +1303,10 @@ void TKeyValueState::ProcessCmd(TIntermediate::TWrite &request,
     if (response) {
         response->set_status(NKikimrKeyValue::Statuses::RSTATUS_OK);
         if (!isInline) {
-            response->set_status_flag(GetStatusFlag(request.StatusFlags));
+            // The response has one entry for all the writes to the channel
+            TStorageStatusFlags &channelFlags = intermediate->ChannelStatusFlags[storage_channel];
+            channelFlags.Merge(request.StatusFlags.Raw);
+            response->set_status_flag(GetStatusFlag(channelFlags));
         }
         response->set_storage_channel(storage_channel);
     }

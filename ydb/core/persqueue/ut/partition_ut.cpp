@@ -2056,6 +2056,7 @@ public:
     void ExpectNoKvRequest();
     void SendKvResponse();
     THolder<TEvKeyValue::TEvRequest> WaitCommitRequestWhenDiskIsFull();
+    void AnswerDiskStatusCheck(const THashMap<ui32, ui32>& channelFlags);
     void WaitCommitDone(ui64 userActId);
     void WaitRollbackDone(ui64 userActId);
     void WaitImmediateTxComplete(ui64 userActId, bool status);
@@ -9712,6 +9713,29 @@ Y_UNIT_TEST_F(CommitWriteOperationsWhenDiskIsFullSinceStart, TPartitionTxTestHel
     UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(Partition()), 1 + messageCount);
 }
 
+// Answers the next check of the disk status, the channels which are not listed have free space
+void TPartitionTxTestHelper::AnswerDiskStatusCheck(const THashMap<ui32, ui32>& channelFlags) {
+    const THolder<TEvKeyValue::TEvRequest> request =
+        Ctx->Runtime->GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(5));
+    UNIT_ASSERT(request);
+    UNIT_ASSERT(request->Record.HasDeadlineInstantMs());
+
+    THolder<TEvKeyValue::TEvResponse> response = MakeHolder<TEvKeyValue::TEvResponse>();
+    response->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
+    response->Record.SetCookie(request->Record.GetCookie());
+    size_t found = 0;
+    for (const NKikimrClient::TKeyValueRequest::TCmdGetStatus& cmd : request->Record.GetCmdGetStatus()) {
+        const ui32* flags = channelFlags.FindPtr(static_cast<ui32>(cmd.GetStorageChannel()));
+        found += flags ? 1 : 0;
+        NKikimrClient::TKeyValueResponse::TGetStatusResult* result = response->Record.AddGetStatusResult();
+        result->SetStatus(NKikimrProto::OK);
+        result->SetStatusFlags(flags ? *flags : static_cast<ui32>(NKikimrBlobStorage::StatusIsValid));
+    }
+    UNIT_ASSERT_VALUES_EQUAL(found, channelFlags.size());
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, response.Release()));
+    Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+}
+
 // Only the tablet log is full, where offsets and small blobs are stored. The data channels have
 // free space, but the partition must reject writes until the log has it too.
 Y_UNIT_TEST_F(DiskIsFullWhileOnlyInlineChannelIsFull, TPartitionTxTestHelper) {
@@ -9719,33 +9743,28 @@ Y_UNIT_TEST_F(DiskIsFullWhileOnlyInlineChannelIsFull, TPartitionTxTestHelper) {
     const ui32 yellowStop = freeSpace | ui32(NKikimrBlobStorage::StatusDiskSpaceYellowStop);
     Init({.EndOffset = 1, .DiskStatusFlags = yellowStop});
 
-    const auto answerCheck = [&](ui32 inlineFlags) {
-        const THolder<TEvKeyValue::TEvRequest> request =
-            Ctx->Runtime->GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(5));
-        UNIT_ASSERT(request);
-        UNIT_ASSERT(request->Record.HasDeadlineInstantMs());
-
-        THolder<TEvKeyValue::TEvResponse> response = MakeHolder<TEvKeyValue::TEvResponse>();
-        response->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
-        response->Record.SetCookie(request->Record.GetCookie());
-        bool isInlineChecked = false;
-        for (const NKikimrClient::TKeyValueRequest::TCmdGetStatus& cmd : request->Record.GetCmdGetStatus()) {
-            const bool isInline = cmd.GetStorageChannel() == NKikimrClient::TKeyValueRequest::INLINE;
-            isInlineChecked = isInlineChecked || isInline;
-            NKikimrClient::TKeyValueResponse::TGetStatusResult* result = response->Record.AddGetStatusResult();
-            result->SetStatus(NKikimrProto::OK);
-            result->SetStatusFlags(isInline ? inlineFlags : freeSpace);
-        }
-        UNIT_ASSERT(isInlineChecked);
-        Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, response.Release()));
-        Ctx->Runtime->SimulateSleep(TDuration::MilliSeconds(100));
-    };
-
     for (ui32 i = 0; i < 3; ++i) {
-        answerCheck(yellowStop);
+        AnswerDiskStatusCheck({{NKikimrClient::TKeyValueRequest::INLINE, yellowStop}});
         UNIT_ASSERT(TPartitionTestWrapper::GetDiskIsFull(Partition()));
     }
-    answerCheck(freeSpace);
+    AnswerDiskStatusCheck({{NKikimrClient::TKeyValueRequest::INLINE, freeSpace}});
+    UNIT_ASSERT(!TPartitionTestWrapper::GetDiskIsFull(Partition()));
+}
+
+// The group of the main channel replies OK, but tells nothing about the space
+Y_UNIT_TEST_F(DiskIsFullWhileStatusOfMainChannelIsUnknown, TPartitionTxTestHelper) {
+    const ui32 freeSpace = NKikimrBlobStorage::StatusIsValid;
+    const ui32 yellowStop = freeSpace | ui32(NKikimrBlobStorage::StatusDiskSpaceYellowStop);
+    Init({.WriterSessions = {"src1"}, .EndOffset = 1, .DiskStatusFlags = yellowStop});
+
+    AnswerDiskStatusCheck({{NKikimrClient::TKeyValueRequest::MAIN, 0}});
+    UNIT_ASSERT(TPartitionTestWrapper::GetDiskIsFull(Partition()));
+    AddAndSendNormalWrite("src1", 1, 1);
+    const THolder<TEvPQ::TEvError> error = Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvError>(TDuration::Seconds(5));
+    UNIT_ASSERT(error);
+    UNIT_ASSERT_VALUES_EQUAL(NPersQueue::NErrorCode::EErrorCode_Name(error->ErrorCode), "WRITE_ERROR_DISK_IS_FULL");
+
+    AnswerDiskStatusCheck({{NKikimrClient::TKeyValueRequest::MAIN, freeSpace}});
     UNIT_ASSERT(!TPartitionTestWrapper::GetDiskIsFull(Partition()));
 }
 

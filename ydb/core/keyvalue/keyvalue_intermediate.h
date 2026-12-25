@@ -184,6 +184,7 @@ struct TIntermediate {
     NKikimrKeyValue::GetStorageChannelStatusResult GetStorageChannelStatusResponse;
 
     THashMap<ui32, NKikimrKeyValue::StorageChannel*> Channels;
+    THashMap<ui32, TStorageStatusFlags> ChannelStatusFlags; // of all the writes to the channel
 
     ui32 EvType = 0;
 

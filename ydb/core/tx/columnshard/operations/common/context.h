@@ -56,7 +56,7 @@ private:
     YDB_READONLY_DEF(std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>, SchedulerPool);
     std::shared_ptr<NConveyorComposite::TProcessGuard> ProcessGuard;
 
-    void StartInsertProcess(ui64 schedulerQueryId);
+    void StartInsertProcess();
 
 public:
     void SendTaskToExecute(const std::shared_ptr<NConveyor::ITask>& task) const;
@@ -88,7 +88,7 @@ public:
         const std::shared_ptr<NColumnShard::TWriteCounters>& writingCounters, const TSnapshot& applyToSnapshot, const ui64 lockId,
         const std::optional<NKikimrDataEvents::ELockMode>& lockMode, const std::shared_ptr<TActivityChecker>& activityChecker,
         const bool noTxWrite, const NActors::TActorId& bufferizationPortionsActorId, const bool isBulk, const bool passWriteGate,
-        const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>& schedulerPool = std::nullopt, ui64 schedulerQueryId = 0)
+        const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>& schedulerPool = std::nullopt)
         : TabletId(tabletId)
         , BufferizationPortionsActorId(bufferizationPortionsActorId)
         , TabletActorId(tabletActorId)
@@ -107,7 +107,7 @@ public:
     {
         YDB_LOG_VERIFY(ActivityChecker);
         if (SchedulerPool) {
-            StartInsertProcess(schedulerQueryId);
+            StartInsertProcess();
         }
     }
 };

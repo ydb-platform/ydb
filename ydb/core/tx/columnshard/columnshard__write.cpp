@@ -632,14 +632,11 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
     LWTRACK(WriteEnqueued, *orbit, rawPathId, TabletID(), record.GetTxId(), cookie, TMonotonic::Now() - receivedAt);
 
     std::optional<NKqp::NScheduler::NHdrf::TFullPoolId> schedulerPool;
-    // Without a shared SchedulerQueryId, shard writes use the default insert process without pool CPU limits.
-    if (isBulk && behaviour == EOperationBehaviour::NoTxWrite && record.GetSchedulerQueryId() && !record.GetDatabaseId().empty() &&
-        !record.GetPoolId().empty()) {
+    if (isBulk && behaviour == EOperationBehaviour::NoTxWrite && !record.GetDatabaseId().empty() && !record.GetPoolId().empty()) {
         schedulerPool.emplace(record.GetDatabaseId(), record.GetPoolId());
     }
     GetWriteGate().AddToWriteQueue(TWriteTask(arrowData, schema, source, granuleShardingVersionId, pathId, cookie, mvccSnapshot, lockId,
-        lockNodeId, lockMode, *mType, behaviour, writeTimeout, record.GetTxId(), isBulk, std::move(orbit), receivedAt, std::move(schedulerPool),
-        record.GetSchedulerQueryId()));
+        lockNodeId, lockMode, *mType, behaviour, writeTimeout, record.GetTxId(), isBulk, std::move(orbit), receivedAt, std::move(schedulerPool)));
     DrainWriteQueue(ctx);
 }
 

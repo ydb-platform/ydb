@@ -4,10 +4,10 @@
 
 namespace NKikimr::NOlap {
 
-void TWritingContext::StartInsertProcess(ui64 schedulerQueryId) {
-    YDB_LOG_VERIFY(IsBulk && NoTxWrite && LockId && schedulerQueryId);
+void TWritingContext::StartInsertProcess() {
+    YDB_LOG_VERIFY(IsBulk && NoTxWrite && LockId);
     ProcessGuard = std::make_shared<NConveyorComposite::TProcessGuard>(
-        NConveyorComposite::TInsertServiceOperator::StartProcess(LockId, schedulerQueryId, *SchedulerPool));
+        NConveyorComposite::TInsertServiceOperator::StartProcess(LockId, *SchedulerPool));
 }
 
 void TWritingContext::SendTaskToExecute(const std::shared_ptr<NConveyor::ITask>& task) const {

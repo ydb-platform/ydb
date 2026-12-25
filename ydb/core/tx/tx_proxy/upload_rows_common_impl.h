@@ -1,7 +1,6 @@
 #pragma once
 
 #include "upload_rows.h"
-#include "proxy.h"
 
 #include <ydb/core/actorlib_impl/long_timer.h>
 
@@ -995,33 +994,6 @@ private:
                 ctx);
         }
 
-        if (WorkloadManager.GetContext().HasShardPool()) {
-            // BulkUpsert and KQP share the scheduler's query ID space. Allocate one TxId per RPC
-            // to avoid collisions and reuse it across all shard writes and retries.
-            // This ID is used only for scheduling. LongTx gets its own ID below.
-            TBase::Become(&TThis::StateWaitSchedulerQueryId);
-            ctx.Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId, IEventHandle::FlagTrackDelivery);
-            return;
-        }
-        BeginLongTx(ctx);
-    }
-
-    STFUNC(StateWaitSchedulerQueryId) {
-        switch (ev->GetTypeRewrite()) {
-            HFunc(TEvTxUserProxy::TEvAllocateTxIdResult, Handle);
-            CFunc(TEvents::TSystem::Wakeup, HandleTimeout);
-            HFunc(TEvents::TEvPoison, Handle);
-            case TEvents::TEvUndelivered::EventType:
-                return ReplyWithError(Ydb::StatusIds::UNAVAILABLE, "Cannot allocate BulkUpsert scheduler query ID", this->ActorContext());
-        }
-    }
-
-    void Handle(TEvTxUserProxy::TEvAllocateTxIdResult::TPtr& ev, const TActorContext& ctx) {
-        WorkloadManager.SetSchedulerQueryId(ev->Get()->TxId);
-        BeginLongTx(ctx);
-    }
-
-    void BeginLongTx(const TActorContext& ctx) {
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Starting LongTx");
 
         // Begin Long Tx for writing a batch into OLAP table

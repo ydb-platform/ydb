@@ -95,9 +95,6 @@ EWriteOutcome ClassifyWriteOutcome(bool wasEverOverloaded, ui32 lastResultNodeId
         }
 
         WorkloadManagerContext.ApplyToShardRequest(ev->Record);
-        if (WorkloadManagerContext.SchedulerQueryId) {
-            ev->Record.SetSchedulerQueryId(WorkloadManagerContext.SchedulerQueryId);
-        }
         DataForShard->Serialize(*ev, TableId, SchemaVersion);
         if (Timeout) {
             ev->Record.SetTimeoutSeconds(Timeout->Seconds());

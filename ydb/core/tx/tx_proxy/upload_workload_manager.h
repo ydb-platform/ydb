@@ -59,10 +59,6 @@ public:
         Context.ApplyToShardRequest(record);
     }
 
-    void SetSchedulerQueryId(ui64 queryId) {
-        Context.SchedulerQueryId = queryId;
-    }
-
     const TWorkloadManagerContext& GetContext() const {
         return Context;
     }

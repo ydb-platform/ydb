@@ -169,6 +169,7 @@ private:
     YDB_READONLY_DEF(std::vector<TCategory>, Categories);
     YDB_READONLY_DEF(std::vector<TWorkersPool>, WorkerPools);
     YDB_READONLY_FLAG(Enabled, true);
+    YDB_READONLY(ui64, BulkUpsertProcessesPerQuery, 0);
 
     TConfig() = default;
     [[nodiscard]] TConclusionStatus DeserializeFromProto(const NKikimrConfig::TCompositeConveyorConfig& config);

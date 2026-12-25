@@ -9,7 +9,6 @@ namespace NKikimr {
 struct TWorkloadManagerContext {
     TString DatabaseId;
     TString PoolId;
-    ui64 SchedulerQueryId = 0;
 
     bool HasShardPool() const {
         return !PoolId.empty() && PoolId != NResourcePool::DEFAULT_POOL_ID;

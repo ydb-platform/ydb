@@ -2679,7 +2679,7 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
 
     // Only writes without a lock reach the writing buffer.
     void SendNoTxWrite(TTestBasicRuntime & runtime, const TActorId& sender, const std::pair<ui64, ui64> keys, const bool isBulk,
-        const TString& database = {}, const TString& pool = {}, ui64 schedulerQueryId = 0) {
+        const TString& database = {}, const TString& pool = {}) {
         auto write = std::make_unique<NEvents::TDataEvents::TEvWrite>(NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
         auto& operation = write->AddOperation(
             NKikimrDataEvents::TEvWrite::TOperation::OPERATION_REPLACE, TTableId(0, TableId, 1), {}, 0, NKikimrDataEvents::FORMAT_ARROW);
@@ -2690,9 +2690,6 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
         }
         if (pool) {
             write->Record.SetPoolId(pool);
-        }
-        if (schedulerQueryId) {
-            write->Record.SetSchedulerQueryId(schedulerQueryId);
         }
         NEvWrite::TPayloadWriter<NEvents::TDataEvents::TEvWrite> writer(*write);
         writer.AddDataToPayload(MakeTestBlob(keys, Schema));
@@ -2766,13 +2763,14 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
         runtime.EnableScheduleForActor(distributor, true);
 
         THashMap<ui64, TString> active;
-        THashSet<ui64> queryIds;
+        THashSet<ui64> processIds;
         THashMap<TString, ui32> packs;
         auto registrations = runtime.AddObserver<TEvExecution::TEvRegisterProcess>([&](auto& ev) {
             const auto& process = *ev->Get();
             UNIT_ASSERT(process.GetCategory() == ESpecialTaskCategory::Insert);
             UNIT_ASSERT(process.GetSchedulerPool());
-            UNIT_ASSERT(process.GetTxId() && queryIds.insert(process.GetTxId()).second);
+            UNIT_ASSERT_VALUES_EQUAL(process.GetTxId(), 0);
+            UNIT_ASSERT(process.GetInternalProcessId() && processIds.insert(process.GetInternalProcessId()).second);
             const auto& pool = *process.GetSchedulerPool();
             const TString poolKey = pool.DatabaseId + "/" + pool.PoolId;
             UNIT_ASSERT_VALUES_EQUAL(process.GetScopeId(), "BulkUpsert/" + poolKey);
@@ -2793,21 +2791,19 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
         auto removals = runtime.AddObserver<TEvExecution::TEvUnregisterProcess>([&](auto& ev) {
             UNIT_ASSERT_VALUES_EQUAL(active.erase(ev->Get()->GetInternalProcessId()), 1);
         });
-        SendNoTxWrite(runtime, test.Sender, { 0, 100 }, true, "db", "A", 101);
-        SendNoTxWrite(runtime, test.Sender, { 100, 200 }, true, "db", "B", 102);
-        SendNoTxWrite(runtime, test.Sender, { 200, 300 }, true, "db", "A", 103);
-        SendNoTxWrite(runtime, test.Sender, { 300, 400 }, true, "other", "A", 104);
+        SendNoTxWrite(runtime, test.Sender, { 0, 100 }, true, "db", "A");
+        SendNoTxWrite(runtime, test.Sender, { 100, 200 }, true, "db", "B");
+        SendNoTxWrite(runtime, test.Sender, { 200, 300 }, true, "db", "A");
+        SendNoTxWrite(runtime, test.Sender, { 300, 400 }, true, "other", "A");
         SendNoTxWrite(runtime, test.Sender, { 400, 500 }, true);
-        SendNoTxWrite(runtime, test.Sender, { 500, 600 }, true, "", "A", 105);
-        // A legacy proxy sends pool metadata without a query ID. It must join the unpooled pack.
-        SendNoTxWrite(runtime, test.Sender, { 600, 700 }, true, "db", "legacy");
+        SendNoTxWrite(runtime, test.Sender, { 500, 600 }, true, "", "A");
+        SendNoTxWrite(runtime, test.Sender, { 600, 700 }, true, "db", "");
         for (ui32 i = 0; i < 7; ++i) {
             UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(runtime, TTestTxConfig::TxTablet0), Completed);
         }
         runtime.SimulateSleep(TDuration::MilliSeconds(10));
         UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);
-        UNIT_ASSERT_VALUES_EQUAL(queryIds.size(), 4);
-        UNIT_ASSERT(queryIds.contains(101) && queryIds.contains(102) && queryIds.contains(103) && queryIds.contains(104));
+        UNIT_ASSERT_VALUES_EQUAL(processIds.size(), 4);
         UNIT_ASSERT(active.empty());
         UNIT_ASSERT_VALUES_EQUAL(packs.size(), 4);
         for (const auto* pool : { "db/A", "db/B", "other/A", "" }) {

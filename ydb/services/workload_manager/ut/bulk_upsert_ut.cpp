@@ -73,11 +73,6 @@ public:
             const auto& record = ev->Get()->Record;
             if (record.OperationsSize() && record.GetOperations(0).GetIsBulk()) {
                 UNIT_ASSERT(!record.HasTxId());
-                UNIT_ASSERT_VALUES_EQUAL(record.HasSchedulerQueryId(), record.HasPoolId());
-                if (record.HasSchedulerQueryId()) {
-                    UNIT_ASSERT(record.GetSchedulerQueryId());
-                    SchedulerQueryIds.push_back(record.GetSchedulerQueryId());
-                }
                 ColumnWriters.insert(ev->Sender);
                 ObserveWrite(record);
             }
@@ -217,7 +212,6 @@ public:
     THashSet<TActorId> Workers;
     THashSet<TActorId> ColumnWriters;
     TVector<TShardPool> Writes;
-    TVector<ui64> SchedulerQueryIds;
 
 private:
     template <class TRecord>
@@ -531,7 +525,7 @@ Y_UNIT_TEST_SUITE(BulkUpsertWorkloadManager) {
         f.ExpectShardPool("uploads");
     }
 
-    Y_UNIT_TEST_TWIN(ShouldShareSchedulerQueryIdAcrossColumnShards, FlowControl) {
+    Y_UNIT_TEST_TWIN(ShouldPassPoolToAllColumnShards, FlowControl) {
         TUploadFixture f(true, { .FlowControl = FlowControl, .ColumnShards = 2 });
         f.CreatePool("TOTAL_CPU_LIMIT_PERCENT_PER_NODE=50");
         f.WaitCapsSnapshot();
@@ -544,14 +538,12 @@ Y_UNIT_TEST_SUITE(BulkUpsertWorkloadManager) {
             }
             request.set_data(TString(data));
             f.Expect(f.Upload(std::move(request)));
-            UNIT_ASSERT_VALUES_EQUAL(f.SchedulerQueryIds.size(), (batch + 1) * 2);
-            UNIT_ASSERT_VALUES_EQUAL(f.SchedulerQueryIds[batch * 2], f.SchedulerQueryIds[batch * 2 + 1]);
+            UNIT_ASSERT_VALUES_EQUAL(f.Writes.size(), (batch + 1) * 2);
         }
-        UNIT_ASSERT(f.SchedulerQueryIds.front() != f.SchedulerQueryIds.back());
         f.ExpectShardPool("uploads");
     }
 
-    Y_UNIT_TEST_TWIN(ShouldPreserveSchedulerQueryIdOnColumnShardRetry, FlowControl) {
+    Y_UNIT_TEST_TWIN(ShouldPreservePoolOnColumnShardRetry, FlowControl) {
         TUploadFixture f(true, { .FlowControl = FlowControl, .SubscriptionRetries = false });
         f.CreatePool();
         bool retry = false;
@@ -565,8 +557,8 @@ Y_UNIT_TEST_SUITE(BulkUpsertWorkloadManager) {
         });
         f.Expect(f.Upload(f.Request()));
         UNIT_ASSERT(retry);
-        UNIT_ASSERT_VALUES_EQUAL(f.SchedulerQueryIds.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(f.SchedulerQueryIds.front(), f.SchedulerQueryIds.back());
+        UNIT_ASSERT_VALUES_EQUAL(f.Writes.size(), 2);
+        f.ExpectShardPool("uploads");
     }
 
     Y_UNIT_TEST_TWIN(ShouldPassAdmittedPoolToColumnShard, FlowControl) {

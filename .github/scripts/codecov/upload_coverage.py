@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -29,10 +30,15 @@ from codecov_suites import COVERAGE_EXCLUDE_REGEXP, SUITES
 
 UPLOAD_TIMEOUT_SECONDS = 15 * 60
 MAX_UPLOAD_ATTEMPTS = 3
+MAX_PR_CHECK_ATTEMPTS = 3
 
 
 class UploadError(Exception):
     """An upload cannot be prepared without changing or broadening its scope."""
+
+
+class TransientPRCheckError(UploadError):
+    """A temporary GitHub failure; never permission to upload without checking."""
 
 
 def clean_environment(environ: dict[str, str]) -> dict[str, str]:
@@ -160,13 +166,37 @@ def pr_is_current(number: str, head: str, timeout: float) -> bool:
         })
         response = connection.getresponse()
         if response.status != 200:
-            raise UploadError(f"Could not verify the current PR head: GitHub returned HTTP {response.status}")
+            error = TransientPRCheckError if 500 <= response.status < 600 else UploadError
+            raise error(f"Could not verify the current PR head: GitHub returned HTTP {response.status}")
         pr = json.load(response)
         return pr["state"] == "open" and pr["base"]["ref"] == "main" and pr["head"]["sha"] == head
-    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as exc:
+    except (ssl.SSLCertVerificationError, ValueError, KeyError, TypeError) as exc:
         raise UploadError("Could not verify the current PR head with GitHub") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise TransientPRCheckError(f"GitHub PR head check failed: {type(exc).__name__}") from exc
     finally:
         connection.close()
+
+
+def check_pr_before_upload(number: str, head: str, deadline: float, uploads: int) -> UploadResult | None:
+    """Retry the GitHub read separately; only a verified current head can proceed."""
+    for check in range(1, MAX_PR_CHECK_ATTEMPTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            if not pr_is_current(number, head, timeout=min(remaining, 15)):
+                return UploadResult(0, uploads, None, "Skipped: PR closed, changed target or moved to another commit")
+            if time.monotonic() >= deadline:
+                break
+            return None
+        except TransientPRCheckError as exc:
+            delay = 2 ** check
+            if check == MAX_PR_CHECK_ATTEMPTS or time.monotonic() + delay >= deadline:
+                return UploadResult(1, uploads, None, str(exc), transient=True)
+            print(f"PR check {check}/{MAX_PR_CHECK_ATTEMPTS}: {exc}. Retrying in {delay}s.", flush=True)
+            time.sleep(delay)
+    return UploadResult(124, uploads, None, "Codecov upload budget exhausted")
 
 
 def upload(args: argparse.Namespace) -> int:
@@ -232,13 +262,9 @@ def publish(command: list[str], directory: Path, deadline: float, verify_pr: lis
     # Share one timeout across attempts, including the backoff.
     for attempt in range(1, MAX_UPLOAD_ATTEMPTS + 1):
         if verify_pr:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return UploadResult(124, attempt - 1, None, "Codecov upload budget exhausted")
-            if not pr_is_current(*verify_pr, timeout=min(remaining, 15)):
-                return UploadResult(0, attempt - 1, None, "Skipped: PR closed, changed target or moved to another commit")
-            if time.monotonic() >= deadline:
-                return UploadResult(124, attempt - 1, None, "Codecov upload budget exhausted")
+            stopped = check_pr_before_upload(*verify_pr, deadline, attempt - 1)
+            if stopped is not None:
+                return stopped
         last_line = ""
         payload_bytes = None
         timed_out = threading.Event()

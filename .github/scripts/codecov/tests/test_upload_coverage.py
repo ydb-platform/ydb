@@ -282,9 +282,58 @@ class UploadCoverageTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertFalse(self.capture.exists())
         response.status = 403
+        connect.reset_mock()
         code, output = self.invoke(verify=True, allow_transient=True)
         self.assertEqual(code, 1)
+        self.assertEqual(connect.call_count, 1)
         self.assertIn("HTTP 403", output)
+        self.assertFalse(self.capture.exists())
+
+    @mock.patch("upload_coverage.http.client.HTTPSConnection")
+    def test_pr_check_retries_without_spending_an_upload_attempt(self, connect) -> None:
+        current = {"state": "open", "base": {"ref": "main"}, "head": {"sha": "a" * 40}}
+        ok = mock.Mock(status=200)
+        ok.read.return_value = json.dumps(current)
+        responses = connect.return_value.getresponse
+        responses.side_effect = [ok, mock.Mock(status=502), TimeoutError(), ok, ok]
+        code, output = self.invoke(errors=[EXPIRED, EXPIRED], verify=True, allow_transient=True)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(connect.call_count, 5)
+        self.assertEqual(json.loads(self.capture.read_text())["attempt"], 3)
+        self.assertIn("Result: success", self.summary.read_text())
+
+        moved = mock.Mock(status=200)
+        moved.read.return_value = json.dumps(dict(current, head={"sha": "b" * 40}))
+        responses.side_effect = [ok, mock.Mock(status=502), moved]
+        code, output = self.invoke(errors=[EXPIRED], verify=True, allow_transient=True)
+        self.assertEqual(code, 0, output)
+        self.assertIn("Skipped", output)
+        self.assertEqual(json.loads(self.capture.read_text())["attempt"], 1)
+
+    @mock.patch("upload_coverage.http.client.HTTPSConnection")
+    def test_exhausted_pr_checks_never_start_the_cli(self, connect) -> None:
+        for allow in (True, False):
+            with self.subTest(allow=allow):
+                connect.reset_mock()
+                connect.return_value.getresponse.side_effect = [
+                    ConnectionResetError(), TimeoutError(), mock.Mock(status=503),
+                ]
+                code, output = self.invoke(verify=True, allow_transient=allow)
+                self.assertEqual(code, 0 if allow else 1)
+                self.assertEqual(connect.call_count, 3)
+                self.assertFalse(self.capture.exists())
+                self.assertIn("::warning" if allow else "::error", output)
+                self.assertIn("HTTP 503", output)
+                self.assertIn("Attempts: 0", self.summary.read_text())
+
+    @mock.patch("upload_coverage.http.client.HTTPSConnection")
+    def test_pr_check_backoff_respects_the_shared_upload_deadline(self, connect) -> None:
+        connect.return_value.getresponse.return_value.status = 502
+        with mock.patch.object(upload_coverage, "UPLOAD_TIMEOUT_SECONDS", 1):
+            code, output = self.invoke(verify=True, allow_transient=True)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(connect.call_count, 1)
+        self.assertLessEqual(connect.call_args.kwargs["timeout"], 1)
         self.assertFalse(self.capture.exists())
 
     def test_cli_exhausts_its_own_post_or_put_retries(self) -> None:

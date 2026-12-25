@@ -14,13 +14,13 @@ import requests
 import re
 
 from collections import defaultdict
-from typing import List, Dict, Optional, Self
+from typing import List, Dict, Iterable, Optional, Self
 
 from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 from ydb.tests.library.common.wait_for import wait_for
 from ydb.tests.library.common.types import Erasure
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
-from ydb.tests.library.harness.kikimr_runner import KiKiMR
+from ydb.tests.library.harness.kikimr_runner import KiKiMR, KiKiMRNode
 from ydb.tests.tools.datastreams_helpers.control_plane import Endpoint
 from ydb.tests.tools.datastreams_helpers.control_plane import create_stream
 from ydb.tests.tools.datastreams_helpers.control_plane import create_read_rule
@@ -419,6 +419,10 @@ _SECTIONS_FOR_CMS = [
     "log_config",
 ]
 
+_FEATURE_FLAGS_FOR_CMS = {
+    "enable_streaming_queries_pq_sink_deduplication": "EnableStreamingQueriesPqSinkDeduplication",
+}
+
 
 def _replace_config_via_cms(cluster, full_yaml_config):
     """Wrap *full_yaml_config* in the MainConfig envelope and upload via CMS."""
@@ -489,6 +493,52 @@ def _wait_cms_config_applied(cluster: KiKiMR, full_yaml_config, timeout: int = 3
 
     logger.error("CMS configuration was not applied to all dynamic nodes within %d seconds", timeout)
     raise AssertionError("CMS configuration was not applied to all dynamic nodes")
+
+
+def wait_for_feature_flags(
+    nodes: Iterable[KiKiMRNode], database: str, expected: dict[str, bool], token: str | None, timeout: int = 30
+) -> None:
+    """Wait for the requested runtime flag values on each node."""
+    if not expected:
+        return
+
+    nodes = tuple(nodes)
+    assert nodes, "No nodes to check for feature flags"
+    params = {"database": database, "direct": "1", "features": ",".join(expected)}
+    headers = {"Authorization": token} if token else {}
+    mismatches = {}
+
+    def flags_applied() -> bool:
+        mismatches.clear()
+        for node in nodes:
+            address = f"{node.host}:{node.mon_port}"
+            try:
+                response = requests.get(
+                    f"http://{address}/viewer/feature_flags",
+                    params=params,
+                    headers=headers,
+                    timeout=5,
+                    allow_redirects=False,
+                )
+                response.raise_for_status()
+                flags = {
+                    flag["Name"]: flag.get("Current", flag.get("Default"))
+                    for entry in response.json()["Databases"]
+                    if entry["Name"] == database
+                    for flag in entry.get("FeatureFlags", [])
+                }
+            except (KeyError, TypeError, ValueError, requests.RequestException) as error:
+                mismatches[address] = str(error)
+                continue
+
+            differences = {name: flags.get(name) for name, value in expected.items() if flags.get(name) is not value}
+            if differences:
+                mismatches[address] = differences
+        return not mismatches
+
+    assert wait_for(flags_applied, timeout_seconds=timeout, step_seconds=0.5, multiply=1), (
+        f"Expected feature flags {expected} for {database} on all nodes. Last mismatches: {mismatches}"
+    )
 
 
 def get_streaming_query_diagnostics(context, path: str) -> str:
@@ -664,6 +714,14 @@ class Kikimr:
         for section in _SECTIONS_FOR_CMS:
             config.yaml_config.pop(section, None)
 
+        # Keep the flags needed during tenant startup in the bootstrap config.
+        bootstrap_flags = config.yaml_config.get("feature_flags", {})
+        expected_flags = {
+            proto_name: bootstrap_flags.pop(yaml_name)
+            for yaml_name, proto_name in _FEATURE_FLAGS_FOR_CMS.items()
+            if yaml_name in bootstrap_flags
+        }
+
         # Stable binaries may not recognize current feature flags at startup.
         # Compatibility tests receive all feature flags through CMS instead.
         if is_compatibility_tests:
@@ -727,6 +785,7 @@ class Kikimr:
 
         _replace_config_via_cms(self.cluster, full_yaml_config)
         _wait_cms_config_applied(self.cluster, full_yaml_config)
+        wait_for_feature_flags(self.cluster.slots.values(), tenant_database, expected_flags, token)
 
         self.first_node = random.choice(list(self.cluster.slots.values()))
         self.endpoint = Endpoint(f"{self.first_node.host}:{self.first_node.port}", tenant_database)

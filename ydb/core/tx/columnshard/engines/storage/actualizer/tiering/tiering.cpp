@@ -62,20 +62,16 @@ std::optional<TTieringActualizer::TFullActualizationInfo> TTieringActualizer::Bu
                     {"event", "skip_add_portion"},
                     {"reason", "no data for ttl usage (need to create index or use first pk column)"});
                 return {};
-            } else if (!it->second->is_valid) {
-                // A NULL in the tiering column prevents the whole portion from expiring.
-                // Keep the cached result, but do not queue the portion at an infinite deadline.
-                YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_ACTUALIZATION, "",
-                    {"event", "skip_add_portion"},
-                    {"reason", "tiering column contains NULL"});
-                return {};
             } else {
                 max = it->second;
             }
         }
         const bool skipEviction = !NYDBTest::TControllers::GetColumnShardController()->CheckPortionForEvict(portion);
-        auto tieringInfo = Tiering->GetTierToMove(
-            max, now, skipEviction, portionSchema->GetIndexInfo().GetColumnFeaturesVerified(*TieringColumnId).GetTypeInfo().GetTypeId());
+        // A non-expiring portion belongs to the default tier, without a future transition.
+        const auto tieringInfo = max->is_valid
+                                     ? Tiering->GetTierToMove(max, now, skipEviction,
+                                           portionSchema->GetIndexInfo().GetColumnFeaturesVerified(*TieringColumnId).GetTypeInfo().GetTypeId())
+                                     : TTiering::TTieringContext(IStoragesManager::DefaultStorageId, TDuration::Zero());
         YDB_LOG_TRACE_COMP(NKikimrServices::TX_COLUMNSHARD, "",
             {"tieringInfo", tieringInfo.DebugString()});
         std::optional<i64> d;

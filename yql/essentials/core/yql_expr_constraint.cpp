@@ -3010,7 +3010,7 @@ private:
                 } else {
                     YQL_ENSURE(path->second == 0U, "Unexpected arg index: " << path->second);
                 }
-                keys.insert_unique(std::move(path->first));
+                keys.insert_unique(path->first);
                 return true;
             };
             if (left.IsList() && right.IsList() && left.ChildrenSize() == right.ChildrenSize()) {

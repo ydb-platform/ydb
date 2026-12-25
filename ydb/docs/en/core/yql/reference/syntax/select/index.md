@@ -87,7 +87,9 @@ Here each `SELECT ...` is a part of the [single query schema](#single-select-ove
 | `EXCEPT` | Rows of the left select that are absent from the right one. |
 | `INTERSECT` | Rows that appear in both selects. |
 
-By default, these operations remove duplicates, which corresponds to `DISTINCT`. The `ALL` qualifier takes the number of occurrences into account: `UNION ALL` keeps all rows of both selects, `EXCEPT ALL` subtracts the number of occurrences on the right from the number of occurrences on the left, but not below zero, and `INTERSECT ALL` keeps the smaller of the two occurrence counts. `UNION DISTINCT`, `EXCEPT`, and `INTERSECT` are available starting from YQL language version `2025.03`.
+By default, these operations remove duplicates, which corresponds to `DISTINCT`. The `ALL` qualifier takes the number of occurrences into account: `UNION ALL` keeps all rows of both selects, `EXCEPT ALL` subtracts the number of occurrences on the right from the number of occurrences on the left, but not below zero, and `INTERSECT ALL` keeps the smaller of the two occurrence counts.
+
+By default, `UNION DISTINCT`, `EXCEPT`, and `INTERSECT` also work with YQL language versions earlier than `2025.03`. `PRAGMA DisableExceptIntersectBefore202503` enables the language version check for these operations, which are part of YQL `2025.03`.
 
 `INTERSECT` has higher precedence than `UNION` and `EXCEPT`; operations of the same precedence are grouped left to right. The rules for matching columns in `UNION` are described in the [Combining subquery results](union.md) section.
 

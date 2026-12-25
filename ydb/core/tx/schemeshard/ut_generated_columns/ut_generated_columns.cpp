@@ -4455,10 +4455,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         if (!Initiate) {
             exact.MutableSeqNo()->SetRound(valid.GetSeqNo().GetRound() + 1);
         }
+        auto changed = wrongBuild;
+        changed.MutableSeqNo()->SetRound(exact.GetSeqNo().GetRound() + 1);
         for (bool reboot : {false, true}) {
             if (reboot) {
                 RebootTablet(runtime, shard, sender);
             }
+            checkRejected(propose(changed, proposal.GetTxId()), "Retry changed the prepared generated column build");
             const auto identical = propose(exact, proposal.GetTxId());
             UNIT_ASSERT_VALUES_EQUAL_C(identical.GetStatus(), TResult::PREPARED, identical.DebugString());
             UNIT_ASSERT(google::protobuf::util::MessageDifferencer::Equals(

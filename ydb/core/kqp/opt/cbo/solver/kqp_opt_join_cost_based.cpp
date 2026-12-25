@@ -354,13 +354,20 @@ void ComputeStatistics(const std::shared_ptr<TJoinOptimizerNode>& join, IProvide
             join->LeftJoinKeys,
             join->RightJoinKeys,
             EJoinAlgoType::GraceJoin,
-            join->JoinType,
+            JoinExecutionKind(join->LogicalJoinKind(), join->LeftJoinKeys.size()),
             nullptr,
             false,
             false,
             nullptr
         )
     );
+    // The original tree still has every computed equality in scalar form.
+    if (join->LogicalJoinKind() == InnerJoin && !join->JoinFilters.empty()) {
+        join->StatsBeforeFilter = std::make_shared<TOptimizerStatistics>(join->Stats);
+        for (const auto& predicate : join->JoinFilters) {
+            ApplyJoinFilterSelectivity(join->Stats, predicate.Selectivity);
+        }
+    }
 }
 
 class TOptimizerNativeNew: public IOptimizerNew {

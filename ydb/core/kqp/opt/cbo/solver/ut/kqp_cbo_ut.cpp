@@ -50,6 +50,30 @@ Y_UNIT_TEST(Empty) {
     auto optimizer = MakeTestOptimizer(pctx, dummyCtx);
 }
 
+Y_UNIT_TEST(ScalarJoinWithAndWithoutSearch) {
+    TBaseProviderContext provider;
+    NYql::TExprContext ctx;
+    for (const auto kind : {InnerJoin, Cross}) {
+        for (ui32 budget : {0u, 1000u}) {
+            std::unique_ptr<IOptimizerNew> optimizer(MakeNativeOptimizerNew(provider, {.CBOTimeout = budget}, ctx, false));
+            auto join = std::make_shared<TJoinOptimizerNode>(
+                std::make_shared<TRelOptimizerNode>("a", TKqpOptimizerStatistics(KqpBaseTable, 10, 1, 80)),
+                std::make_shared<TRelOptimizerNode>("b", TKqpOptimizerStatistics(KqpBaseTable, 20, 1, 160)),
+                TVector<TJoinColumn>{}, TVector<TJoinColumn>{}, kind, TKqpJoinAlgoType::Undefined, false, false);
+            join->JoinFilters = {{0, {"a", "b"}, 0.25}};
+
+            const auto plan = optimizer->JoinSearch(join);
+            UNIT_ASSERT_VALUES_EQUAL(plan == join, budget == 0);
+            UNIT_ASSERT_VALUES_EQUAL(plan->JoinFilters.size(), 1);
+            UNIT_ASSERT(plan->StatsBeforeFilter);
+            UNIT_ASSERT_VALUES_EQUAL(plan->StatsBeforeFilter->Nrows, 200.);
+            UNIT_ASSERT_VALUES_EQUAL(plan->Stats.Nrows, 50.);
+            UNIT_ASSERT_VALUES_EQUAL(plan->Stats.ByteSize, 800.);
+            UNIT_ASSERT_VALUES_EQUAL(plan->Stats.Cost, plan->StatsBeforeFilter->Cost);
+        }
+    }
+}
+
 Y_UNIT_TEST(JoinSearch2Rels) {
     TBaseProviderContext pctx;
     NYql::TExprContext dummyCtx;

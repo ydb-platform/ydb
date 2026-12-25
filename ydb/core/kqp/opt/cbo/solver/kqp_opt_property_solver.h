@@ -269,9 +269,7 @@ private:
         const auto bytes = stats.ByteSize;
         const auto selectivity = stats.Selectivity;
         if (filter) {
-            stats.Nrows *= *filter;
-            stats.ByteSize *= *filter;
-            stats.Selectivity *= *filter;
+            ApplyJoinFilterSelectivity(stats, *filter);
             context.Hints.Apply(stats);
         }
         // Each property sees all actions, including work requested by other

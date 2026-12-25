@@ -57,11 +57,12 @@ typename TJoinHypergraph<TNodeSet>::TEdge MakeHyperedge(
     TNodeSet left = TES & subtreeNodes[joinNode->LeftArg];
     TNodeSet right = TES & subtreeNodes[joinNode->RightArg];
 
-    bool isCommutative = OperatorIsCommutative(joinNode->JoinType) && (joinNode->IsReorderable);
+    const auto kind = joinNode->LogicalJoinKind();
+    const bool isCommutative = OperatorIsCommutative(kind) && joinNode->IsReorderable;
 
     typename TJoinHypergraph<TNodeSet>::TEdge edge(
         left, right,
-        joinNode->JoinType,
+        kind,
         joinNode->LeftAny, joinNode->RightAny,
         isCommutative,
         leftJoinKeys, rightJoinKeys, std::move(filters)
@@ -81,7 +82,7 @@ void AddHyperedges(
     // Outer, semi, anti and ANY joins decide which rows match using the
     // entire ON condition. Only ordinary inner conjuncts can move separately.
     const auto& filters = joinNode->JoinFilters;
-    if (joinNode->JoinType != InnerJoin || joinNode->LeftAny || joinNode->RightAny || !joinNode->IsReorderable) {
+    if (joinNode->LogicalJoinKind() != InnerJoin || joinNode->LeftAny || joinNode->RightAny || !joinNode->IsReorderable) {
         graph.AddEdge(MakeHyperedge(graph, joinNode, subtreeNodes, leftJoinKeys, rightJoinKeys, filters));
         return;
     }
@@ -160,7 +161,7 @@ void MakeJoinHypergraphRec(
 
     subtreeNodes[joinTree] = subtreeNodes[joinNode->LeftArg] | subtreeNodes[joinNode->RightArg];
 
-    if (joinNode->JoinType == EJoinKind::Cross) {
+    if (joinNode->LogicalJoinKind() == Cross) {
         auto edge = MakeHyperedge(
             graph, joinNode, subtreeNodes,
             joinNode->LeftJoinKeys, joinNode->RightJoinKeys

@@ -458,7 +458,7 @@ struct TTransport::TImpl: std::enable_shared_from_this<TImpl>, TTransportExecuto
                     }
                     resolved.Bytes += name.size() + value.size() + 4;
                 }
-                Y_ENSURE(resolved.Bytes <= Limits.MaxPayloadBytes, "Binding exceeds transport quota");
+                Y_ENSURE(resolved.Bytes <= Limits.MaxBindingBytes, "Binding exceeds transport quota");
                 if (binding.Protocol == EProtocol::Grpc) {
                     Y_ENSURE(binding.GrpcCredentials && !binding.Endpoint.empty(), "Invalid gRPC binding");
                     for (const auto& [name, _] : binding.Headers) {

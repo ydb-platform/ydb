@@ -10,7 +10,7 @@
 #include <ydb/core/ymq/base/queue_path.h>
 #include <ydb/core/ymq/queues/common/key_hashes.h>
 
-#include <ydb/public/lib/value/value.h>
+#include "yql_result.h"
 
 #include <util/generic/guid.h>
 #include <util/generic/utility.h>
@@ -18,8 +18,6 @@
 namespace NKikimr::NSQS {
 
 namespace {
-
-using NKikimr::NClient::TValue;
 
 enum class EPhase {
     ReadingAttrs,
@@ -41,27 +39,21 @@ struct TLoadedAttrs {
 static TString MakeMarkTopicCreatedProgram(const TString& root, bool isFifo) {
     const TString sub = isFifo ? ".FIFO" : ".STD";
     return TStringBuilder() << R"__(
-(
-    (let queueIdNumber      (Parameter 'QUEUE_ID_NUMBER (DataType 'Uint64)))
-    (let queueIdNumberHash  (Parameter 'QUEUE_ID_NUMBER_HASH (DataType 'Uint64)))
-    (let userName (Parameter 'USER_NAME (DataType 'Utf8)))
-    (let name (Parameter 'NAME (DataType 'Utf8)))
-    (let queuesTable ')__" << root << R"__(/.Queues)
-    (let queuesRow '(
-        '('Account userName)
-        '('QueueName name)))
-    (let queuesUpdate '(
-        '('TopicCreated (Bool 'true))))
-    (let attrsTable ')__" << root << "/" << sub << R"__(/Attributes)
-    (let attrsRow '(
-        '('QueueIdNumberHash queueIdNumberHash)
-        '('QueueIdNumber queueIdNumber)))
-    (let attrsUpdate '(
-        '('TopicCreated (Bool 'true))))
-    (return (AsList
-        (UpdateRow queuesTable queuesRow queuesUpdate)
-        (UpdateRow attrsTable attrsRow attrsUpdate)))
-)
+--!syntax_v1
+DECLARE $QUEUE_ID_NUMBER AS Uint64;
+DECLARE $QUEUE_ID_NUMBER_HASH AS Uint64;
+DECLARE $USER_NAME AS Utf8;
+DECLARE $NAME AS Utf8;
+
+UPDATE `)__" << root << R"__(/.Queues`
+SET TopicCreated = true
+WHERE Account = $USER_NAME
+  AND QueueName = $NAME;
+
+UPDATE `)__" << root << "/" << sub << R"__(/Attributes`
+SET TopicCreated = true
+WHERE QueueIdNumberHash = $QUEUE_ID_NUMBER_HASH
+  AND QueueIdNumber = $QUEUE_ID_NUMBER;
 )__";
 }
 
@@ -100,7 +92,7 @@ public:
 private:
     STATEFN(StateFunc) {
         switch (ev->GetTypeRewrite()) {
-            hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
+            hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
             hFunc(NPQ::NSchema::TEvSchemaResponse, Handle);
             cFunc(TEvPoisonPill::EventType, PassAway);
         default:
@@ -130,7 +122,7 @@ private:
             .Start();
     }
 
-    void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
+    void HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
         const auto& record = ev->Get()->Record;
         switch (Phase_) {
         case EPhase::ReadingAttrs:
@@ -145,34 +137,32 @@ private:
         }
     }
 
-    void OnReadAttributes(const NKikimrTxUserProxy::TEvProposeTransactionStatus& record) {
-        if (record.GetStatus() != TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
+    void OnReadAttributes(const NKikimrKqp::TEvQueryResponse& record) {
+        if (record.GetYdbStatus() != Ydb::StatusIds::SUCCESS) {
             LOG_SQS_WARN("Deferred topic: read attributes failed for [" << UserName_ << "/" << QueueName_ << "]: " << record);
             Finish(false);
             return;
         }
-        const TValue val(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
-        if (!bool(val["queueExists"])) {
+        if (!YqlHasRows(record, 0)) {
             LOG_SQS_WARN("Deferred topic: queue [" << UserName_ << "/" << QueueName_ << "] has no attributes row");
             Finish(false);
             return;
         }
-        const TValue attrs(val["attrs"]);
-        LoadedAttrs_.MessageRetentionMs = attrs["MessageRetentionPeriod"].HaveValue() ? ui64(attrs["MessageRetentionPeriod"]) : 0;
-        LoadedAttrs_.DelayMs = attrs["DelaySeconds"].HaveValue() ? ui64(attrs["DelaySeconds"]) : 0;
-        LoadedAttrs_.VisibilityMs = attrs["VisibilityTimeout"].HaveValue() ? ui64(attrs["VisibilityTimeout"]) : 0;
-        LoadedAttrs_.ReceiveWaitMs = attrs["ReceiveMessageWaitTime"].HaveValue() ? ui64(attrs["ReceiveMessageWaitTime"]) : 0;
-        if (attrs["ContentBasedDeduplication"].HaveValue()) {
+        auto attrs = YqlResultSet(record, 0);
+        Y_ABORT_UNLESS(attrs.TryNextRow());
+        LoadedAttrs_.MessageRetentionMs = attrs.ColumnParser("MessageRetentionPeriod").GetOptionalUint64().value_or(0);
+        LoadedAttrs_.DelayMs = attrs.ColumnParser("DelaySeconds").GetOptionalUint64().value_or(0);
+        LoadedAttrs_.VisibilityMs = attrs.ColumnParser("VisibilityTimeout").GetOptionalUint64().value_or(0);
+        LoadedAttrs_.ReceiveWaitMs = attrs.ColumnParser("ReceiveMessageWaitTime").GetOptionalUint64().value_or(0);
+        if (auto contentBased = attrs.ColumnParser("ContentBasedDeduplication").GetOptionalBool()) {
             LoadedAttrs_.HasContentBasedDeduplication = true;
-            LoadedAttrs_.ContentBasedDeduplication = bool(attrs["ContentBasedDeduplication"]);
+            LoadedAttrs_.ContentBasedDeduplication = *contentBased;
         }
-        const TValue dlqName = attrs["DlqName"];
-        const TValue maxReceive = attrs["MaxReceiveCount"];
-        if (dlqName.HaveValue()) {
-            LoadedAttrs_.DlqName = TString(dlqName);
+        if (auto dlqName = attrs.ColumnParser("DlqName").GetOptionalUtf8()) {
+            LoadedAttrs_.DlqName = *dlqName;
         }
-        if (maxReceive.HaveValue()) {
-            LoadedAttrs_.MaxReceiveCount = ui64(maxReceive);
+        if (auto maxReceive = attrs.ColumnParser("MaxReceiveCount").GetOptionalUint64()) {
+            LoadedAttrs_.MaxReceiveCount = *maxReceive;
         }
 
         RequestCreateTopicScheme();
@@ -250,8 +240,8 @@ private:
             .Start();
     }
 
-    void OnMarkDb(const NKikimrTxUserProxy::TEvProposeTransactionStatus& record) {
-        if (record.GetStatus() != TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
+    void OnMarkDb(const NKikimrKqp::TEvQueryResponse& record) {
+        if (record.GetYdbStatus() != Ydb::StatusIds::SUCCESS) {
             LOG_SQS_WARN("Deferred topic: mark TopicCreated failed for [" << UserName_ << "/" << QueueName_ << "]: " << record);
             Finish(false);
             return;

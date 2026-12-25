@@ -560,10 +560,6 @@ NThreading::TFuture<void> TKqpNewRBOTransformer::DoGetAsyncFuture(const TExprNod
     return ColumnStatisticsReadiness;
 }
 
-bool TKqpNewRBOTransformer::IsSuitableToCollectStatistics(IOperator* op) const {
-    return op->Props.Metadata.has_value();
-}
-
 void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(IOperator* op, const TColumnLineage& lineage) {
     if (MatchOperator<TOpFilter>(op)) {
         const auto& filter = CastOperator<TOpFilter>(*op);
@@ -754,9 +750,7 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(TExprContext& ctx) {
     for (auto & root : Roots) {
         root->ComputePlanMetadata(rboCtx);
         for (const auto& it : *root) {
-            if (IsSuitableToCollectStatistics(it.Current)) {
-                CollectTablesAndColumnsNames(it.Current, root->PlanProps.ColumnLineage);
-            }
+            CollectTablesAndColumnsNames(it.Current, root->PlanProps.ColumnLineage);
         }
     }
 }
@@ -1017,6 +1011,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     // When a full join needs filter inlining, expand it before pruning and
     // read pushdown while both input keys are still available.
     TVector<std::unique_ptr<IRule>> fullJoinFilterRules;
+    fullJoinFilterRules.emplace_back(std::make_unique<TSimplifyJoinFiltersRule>());
     fullJoinFilterRules.emplace_back(std::make_unique<TInlineJoinFiltersRule>(/*fullJoinsOnly=*/true));
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Inline full join filters", std::move(fullJoinFilterRules)));
 
@@ -1098,6 +1093,8 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     logicalStage_I_Rules.emplace_back(std::make_unique<TExtractJoinExpressionsRule>());
     logicalStage_I_Rules.emplace_back(std::make_unique<TExtractCommonConjunctsRule>());
     logicalStage_I_Rules.emplace_back(std::make_unique<TPushFilterIntoJoinRule>());
+    // Constant folding can expose more literal predicates before pushdown and synthetic key generation.
+    logicalStage_I_Rules.emplace_back(std::make_unique<TSimplifyJoinFiltersRule>());
     logicalStage_I_Rules.emplace_back(std::make_unique<TPushSimpleJoinFilterRule>());
     logicalStage_I_Rules.emplace_back(std::make_unique<TPushFilterUnderMapRule>());
     logicalStage_I_Rules.emplace_back(std::make_unique<TPushFilterThroughAggregateRule>());
@@ -1114,6 +1111,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     logicalStage_II_Rules.emplace_back(std::make_unique<TPushFilterThroughAggregateRule>());
     logicalStage_II_Rules.emplace_back(std::make_unique<TPushFilterThroughUnionAllRule>());
     logicalStage_II_Rules.emplace_back(std::make_unique<TEliminateLeftJoinRule>());
+    logicalStage_II_Rules.emplace_back(std::make_unique<TEliminateDuplicateSortKeysRule>());
     logicalStage_II_Rules.emplace_back(std::make_unique<TPushLimitIntoSortRule>());
     logicalStage_II_Rules.emplace_back(std::make_unique<TPushTopSortThroughUnionAllRule>());
     logicalStage_II_Rules.emplace_back(std::make_unique<TAddKeylessJoinKeysRule>());
@@ -1149,6 +1147,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
 
     // CBO stages.
     TVector<std::unique_ptr<IRule>> initialCBOStageRules;
+    initialCBOStageRules.emplace_back(std::make_unique<TPushMapElementsIntoMapRule>());
     initialCBOStageRules.emplace_back(std::make_unique<TPullUpMapOverCBORule>());
     initialCBOStageRules.emplace_back(std::make_unique<TBuildInitialCBOTreeRule>());
     initialCBOStageRules.emplace_back(std::make_unique<TExpandCBOTreeRule>());
@@ -1184,6 +1183,9 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
 
     // Index lookup join has a different representation from regular join, so we need a special rewrite rule.
     TVector<std::unique_ptr<IRule>> physicalJoinRules;
+    // Late inlining can merge sort keys, for example two aliases of the same aggregate.
+    physicalJoinRules.emplace_back(std::make_unique<TEliminateDuplicateSortKeysRule>());
+    physicalJoinRules.emplace_back(std::make_unique<TFuseFilteredRowReadLimitsRule>());
     physicalJoinRules.emplace_back(std::make_unique<TRewriteJoinToIndexLookupJoinRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Physical rewrites II", std::move(physicalJoinRules)));
 
@@ -1197,11 +1199,20 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     // Cast the final join keys on their producers before deriving input distributions.
     RBO.AddStage(std::make_unique<TMaterializeJoinKeyCastsStage>());
 
+    // Share the remaining scans only after index and lookup selection.
+    // Materialized lookup joins can share a transaction result even without multi-output channels.
+    const bool materializeLookups = (KqpCtx.IsDataQuery() || KqpCtx.IsGenericQuery())
+        && !KqpCtx.Config->GetEnableKqpDataQueryStreamIdxLookupJoin();
+    if (allowChannelSpilling || materializeLookups) {
+        RBO.AddStage(std::make_unique<TShareTableReadsStage>(allowChannelSpilling));
+    }
+
     // Assign physical stages.
     RBO.AddStage(std::make_unique<TAssignStagesStage>());
 
     // Optimize physical stages.
     TVector<std::unique_ptr<IRule>> optimizePhysicalStagesRules;
+    optimizePhysicalStagesRules.emplace_back(std::make_unique<TFuseColumnReadRule>());
     optimizePhysicalStagesRules.emplace_back(std::make_unique<TPropagateAggregateThroughStageRule>());
     // Matches an intermediate aggregate once it shares the stage of a column table read.
     optimizePhysicalStagesRules.emplace_back(std::make_unique<TPushOlapAggregateRule>());

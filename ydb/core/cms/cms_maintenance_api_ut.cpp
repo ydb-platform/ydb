@@ -429,6 +429,30 @@ Y_UNIT_TEST_SUITE(TMaintenanceApiTest) {
         }
     }
 
+    Y_UNIT_TEST(MissingUserSidRejectsTaskBeforeHiveActions) {
+        TCmsTestEnv env(8);
+        auto observer = env.AddObserver([](auto&& ev) {
+            UNIT_ASSERT_C(ev->Type != TEvHive::EvDrainNode, "Unexpected drain without a user SID");
+            UNIT_ASSERT_C(ev->Type != TEvHive::EvSetDown, "Unexpected cordon without a user SID");
+        });
+
+        const auto nodeId = env.GetNodeId(1);
+        for (const auto& action : {MakeDrainAction(nodeId), MakeCordonAction(nodeId)}) {
+            auto ev = std::make_unique<NCms::TEvCms::TEvCreateMaintenanceTaskRequest>();
+            auto* req = ev->Record.MutableRequest();
+            req->mutable_task_options()->set_task_uid("no-user");
+            req->mutable_task_options()->set_availability_mode(AVAILABILITY_MODE_STRONG);
+            *req->add_action_groups() = MakeActionGroup(action);
+
+            env.SendToCms(ev.release());
+            auto reply = env.GrabEdgeEvent<NCms::TEvCms::TEvMaintenanceTaskResponse>();
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), Ydb::StatusIds::BAD_REQUEST);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.IssuesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetIssues(0).message(), "Missing user in request");
+            env.CheckMaintenanceTaskGet("no-user", Ydb::StatusIds::BAD_REQUEST);
+        }
+    }
+
     Y_UNIT_TEST(TestDrainAction) {
         TCmsTestEnv env(8);
 
@@ -474,7 +498,7 @@ Y_UNIT_TEST_SUITE(TMaintenanceApiTest) {
                     if (Alive) {
                         Runtime.Send(new IEventHandle(ev->Sender, Runtime.GetSender(), new TEvHive::TEvSetDownReply(), 0, ev->Cookie), 0);
                     } else {
-                        Runtime.Send(new IEventHandle(ev->Sender, Runtime.GetSender(), new TEvTabletPipe::TEvClientDestroyed(0, {}, {}), 0, ev->Cookie), 0);
+                        Runtime.Send(IEventHandle::Create(ev->Sender, Runtime.GetSender(), NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(0, NActors::TActorId{}, NActors::TActorId{}), 0, ev->Cookie), 0);
                     }
                 }
             }

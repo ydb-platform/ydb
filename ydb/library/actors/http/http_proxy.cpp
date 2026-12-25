@@ -72,7 +72,7 @@ protected:
         if (handler) {
             Send(event->Forward(handler));
         } else {
-            Send(event->Sender, new TEvHttpProxy::TEvHttpOutgoingResponse(event->Get()->Request->CreateResponseNotFound()));
+            Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvHttpOutgoingResponse>(event->Get()->Request->CreateResponseNotFound()));
         }
     }
 
@@ -187,7 +187,7 @@ protected:
                         ++pAddr;
                     }
                     if (pAddr == addr.End()) {
-                        Send(event->Sender, new TEvHttpProxy::TEvResolveHostResponse("Invalid address family resolved"));
+                        Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvResolveHostResponse>("Invalid address family resolved"));
                         return;
                     }
                     THttpConfig::SocketAddressType address;
@@ -213,11 +213,11 @@ protected:
                 }
                 catch (const TNetworkResolutionError& e) {
                     if (it != Hosts.end()) {
-                        Send(event->Sender, new TEvHttpProxy::TEvResolveHostResponse(it->first, it->second.Address));
+                        Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvResolveHostResponse>(it->first, it->second.Address));
                         return;
                     } else {
                         Send(event->Sender,
-                            new TEvHttpProxy::TEvResolveHostResponse(
+                            NActors::NewEvent<TEvHttpProxy::TEvResolveHostResponse>(
                                 TStringBuilder()
                                     << "Resolution failed and no stale cached value has been found to fallback.\n"
                                     << "Resolution error: "
@@ -228,12 +228,12 @@ protected:
                     }
                 }
                 catch (const yexception& e) {
-                    Send(event->Sender, new TEvHttpProxy::TEvResolveHostResponse(e.what()));
+                    Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvResolveHostResponse>(e.what()));
                     return;
                 }
             }
         }
-        Send(event->Sender, new TEvHttpProxy::TEvResolveHostResponse(it->first, it->second.Address));
+        Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvResolveHostResponse>(it->first, it->second.Address));
     }
 
     void Handle(TEvHttpProxy::TEvReportSensors::TPtr event) {
@@ -283,7 +283,7 @@ protected:
 };
 
 TEvHttpProxy::TEvReportSensors* BuildOutgoingRequestSensors(const THttpOutgoingRequestPtr& request, const THttpIncomingResponsePtr& response) {
-    return new TEvHttpProxy::TEvReportSensors(
+    return NActors::NewEvent<TEvHttpProxy::TEvReportSensors>(
             "out",
             request->Host,
             request->URL.Before('?'),
@@ -295,9 +295,9 @@ TEvHttpProxy::TEvReportSensors* BuildOutgoingRequestSensors(const THttpOutgoingR
 TEvHttpProxy::TEvReportSensors* BuildIncomingRequestSensors(const THttpIncomingRequestPtr& request, const THttpOutgoingResponsePtr& response) {
     const auto& sensors = response->Sensors;
     if (sensors) {
-        return new TEvHttpProxy::TEvReportSensors(*sensors);
+        return NActors::NewEvent<TEvHttpProxy::TEvReportSensors>(*sensors);
     }
-    return new TEvHttpProxy::TEvReportSensors(
+    return NActors::NewEvent<TEvHttpProxy::TEvReportSensors>(
             "in",
             request->Host,
             request->URL.Before('?'),

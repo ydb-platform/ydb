@@ -604,12 +604,12 @@ void TestCompactionSurvivesFailedBlobRead(ECompactionBlobReadInjection injection
 
                 const TActorId recipient = ev->Recipient;
                 const TActorId sender = ev->Sender;
-                auto* poisoned = new TEvPQ::TEvBlobResponse(
+                auto* poisoned = NActors::NewEvent<TEvPQ::TEvBlobResponse>(
                     /*cookie=*/0,
                     std::move(blobs),
                     error);
                 poisoned->Check();
-                ev.Reset(new IEventHandle(recipient, sender, poisoned));
+                ev.Reset(IEventHandle::Create(recipient, sender, poisoned));
             }
         }
         return TTestActorRuntimeBase::EEventAction::PROCESS;
@@ -1337,9 +1337,9 @@ void TestMirroredOffsetSurvivesRestart(bool kafkaBatch) {
         // Only an empty partition advances its boundaries to the replicated position.
         const ui64 expectedStartOffset = prefill ? 0 : mirroredOffset;
         const ui64 expectedEndOffset = prefill ? 1 : mirroredOffset;
-        auto replicationData = MakeHolder<TEvPQ::TEvReplicationData>();
+        auto replicationData = NActors::MakeEventUnique<TEvPQ::TEvReplicationData>();
         replicationData->MirroredOffset = mirroredOffset;
-        tc.Runtime->Send(new IEventHandle(partitionActor, mirrorer, replicationData.Release(), 0, 17));
+        tc.Runtime->Send(IEventHandle::Create(partitionActor, mirrorer, replicationData.release(), 0, 17));
         tc.Runtime->SimulateSleep(TDuration::Seconds(1));
         PQGetPartInfo(expectedStartOffset, expectedEndOffset, tc);
 
@@ -2342,7 +2342,7 @@ TKey FindOrdinaryHeadKey(TTestContext& tc, ui64 offset, ui32 count) {
     return *found;
 }
 
-TString ReadOrdinaryStoredBlob(TTestContext& tc, const TKey& key) {
+TString ReadTabletValue(TTestContext& tc, const TKeyPrefix& key) {
     auto request = MakeHolder<TEvKeyValue::TEvRequest>();
     request->Record.AddCmdRead()->SetKey(key.ToString());
     tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, request.Release(), 0, GetPipeConfigWithRetries());
@@ -2383,7 +2383,7 @@ void CheckPersistedMixedHeadCompaction(bool enableAfterFirstWrite, bool multipar
     const auto firstKey = FindOrdinaryHeadKey(tc, 100, 1);
     UNIT_ASSERT_VALUES_EQUAL(firstKey.HasOffsetDelta(), !enableAfterFirstWrite);
     UNIT_ASSERT_VALUES_EQUAL(firstKey.GetPartNo() > 0, multipart);
-    const TString firstBlob = ReadOrdinaryStoredBlob(tc, firstKey);
+    const TString firstBlob = ReadTabletValue(tc, firstKey);
     if (multipart) {
         bool hasBeginning = false;
         for (const auto& key : GetOrdinaryDataKeys(tc)) {
@@ -2415,7 +2415,7 @@ void CheckPersistedMixedHeadCompaction(bool enableAfterFirstWrite, bool multipar
         UNIT_ASSERT_VALUES_EQUAL(*mergedKey.GetOffsetDelta(), 2);
     }
     UNIT_ASSERT_VALUES_EQUAL(mergedKey.GetPartNo(), firstKey.GetPartNo());
-    const TString mergedBlob = ReadOrdinaryStoredBlob(tc, mergedKey);
+    const TString mergedBlob = ReadTabletValue(tc, mergedKey);
     // This is the path that copies packed head batches without rewriting them.
     UNIT_ASSERT(mergedBlob.StartsWith(firstBlob));
     bool hasOldHeader = false;
@@ -2741,9 +2741,9 @@ Y_UNIT_TEST(TestAccountReadQuota) {
                 Cerr << "Captured kesus quota request event from " << ev->Sender.ToString() << Endl;
                 if (!AtomicGet(stop)) {
                     quoterRequests.Inc();
-                    tc.Runtime->Send(new IEventHandle(
+                    tc.Runtime->Send(IEventHandle::Create(
                         ev->Sender, TActorId{},
-                        new TEvQuota::TEvClearance(TEvQuota::TEvClearance::EResult::Success), 0, ev->Cookie)
+                        NActors::NewEvent<TEvQuota::TEvClearance>(TEvQuota::TEvClearance::EResult::Success), 0, ev->Cookie)
                     );
                 }
                 return TTestActorRuntimeBase::EEventAction::DROP;
@@ -2835,9 +2835,9 @@ Y_UNIT_TEST(TestPartitionWriteQuota) {
             [&](TAutoPtr<IEventHandle>& ev) {
                 if (ev->CastAsLocal<TEvQuota::TEvRequest>()) {
                     Cerr << "Captured kesus quota request event from " << ev->Sender.ToString() << Endl;
-                    tc.Runtime->Send(new IEventHandle(
+                    tc.Runtime->Send(IEventHandle::Create(
                         ev->Sender, TActorId{},
-                        new TEvQuota::TEvClearance(TEvQuota::TEvClearance::EResult::Success), 0, ev->Cookie)
+                        NActors::NewEvent<TEvQuota::TEvClearance>(TEvQuota::TEvClearance::EResult::Success), 0, ev->Cookie)
                     );
                     return TTestActorRuntimeBase::EEventAction::DROP;
                 }
@@ -5777,6 +5777,87 @@ Y_UNIT_TEST(TestLegacyRetentionIdlePartition) {
 
 Y_UNIT_TEST(TestLegacyRetentionIdlePartitionSubDomainOutOfSpace) {
     TestLegacyRetentionIdlePartition(true);
+}
+
+Y_UNIT_TEST_TWIN(TestLegacyFalseDoesNotPersistTopicQuotaClear, storageOnly) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    auto& runtime = *tc.Runtime;
+    runtime.SetScheduledLimit(5000);
+    auto& appData = runtime.GetAppData(0);
+    appData.FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
+    appData.PQConfig.MutableQuotingConfig()->SetQuotaWaitDurationMs(50);
+
+    PQTabletPrepare({.deleteTime = 1000, .partitions = 1,
+        .meteringMode = NKikimrPQ::TPQTabletConfig::METERING_MODE_REQUEST_UNITS}, {}, tc);
+    CmdWrite(0, "producer", {{1, "first"}}, tc);
+
+    const auto sendStatus = [&](THolder<TEvPQ::TEvSubDomainStatus> status) {
+        runtime.SendToPipe(tc.TabletId, tc.Edge, status.Release(), 0, GetPipeConfigWithRetries());
+        TDispatchOptions options;
+        options.FinalEvents.emplace_back(TEvPQ::EvSubDomainStatus, 2);
+        runtime.DispatchEvents(options);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+    };
+    const auto sendLegacyStatus = [&](bool outOfSpace) {
+        auto status = MakeHolder<TEvPQ::TEvSubDomainStatus>();
+        status->Record.SetSubDomainDiskQuotaExceeded(outOfSpace);
+        sendStatus(std::move(status));
+    };
+    const auto readLegacyBlock = [&] {
+        static_assert(NKikimrPQ::TPartitionMeta::kSubDomainOutOfSpaceFieldNumber == 3);
+        NKikimrPQ::TPartitionMeta meta;
+        UNIT_ASSERT(meta.ParseFromString(ReadTabletValue(tc, TKeyPrefix(TKeyPrefix::TypeMeta, TPartitionId(0)))));
+        return meta.GetSubDomainOutOfSpace();
+    };
+    const auto checkBlockedWrite = [&](TStringBuf reason) {
+        auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+        auto* partition = request->Record.MutablePartitionRequest();
+        partition->SetPartition(0);
+        partition->SetIsDirectWrite(true);
+        auto* write = partition->AddCmdWrite();
+        write->SetData("second");
+        write->SetDisableDeduplication(true);
+        runtime.SendToPipe(tc.TabletId, tc.Edge, request.Release(), 0, GetPipeConfigWithRetries());
+        const auto response = runtime.GrabEdgeEvent<TEvPersQueue::TEvResponse>(TDuration::Seconds(5));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT_EQUAL(response->Record.GetErrorCode(), NPersQueue::NErrorCode::OVERLOAD);
+        UNIT_ASSERT_VALUES_EQUAL(response->Record.GetErrorReason(), reason);
+    };
+
+    const TStringBuf expectedReason = storageOnly ? "database storage space exhausted" : "database disk space quota exceeded";
+    sendStatus(MakeHolder<TEvPQ::TEvSubDomainStatus>(!storageOnly, storageOnly));
+    UNIT_ASSERT(readLegacyBlock());
+
+    // A reconnect must reach the partition even before the first domain watch update.
+    runtime.SendToPipe(tc.TabletId, runtime.AllocateEdgeActor(),
+        new TEvPQ::TEvSubDomainStatus(false, false, /*spaceStatusKnown=*/false), 0, GetPipeConfigWithRetries());
+    TDispatchOptions options;
+    options.FinalEvents.emplace_back(TEvPQ::EvReadBalancerChanged);
+    UNIT_ASSERT(runtime.DispatchEvents(options, TDuration::Seconds(5)));
+    UNIT_ASSERT(readLegacyBlock());
+    checkBlockedWrite(expectedReason);
+
+    // An old balancer sends false on connection before its domain watch responds.
+    sendLegacyStatus(false);
+    CmdSetOffset(0, "user", 1, false, tc);
+    UNIT_ASSERT(readLegacyBlock());
+    PQTabletRestart(tc);
+    PQGetPartInfo(0, 1, tc);
+    CmdGetOffset(0, "user", 1, tc);
+    checkBlockedWrite(expectedReason);
+
+    sendLegacyStatus(true);
+    PQTabletRestart(tc);
+    PQGetPartInfo(0, 1, tc);
+    checkBlockedWrite("database size exceeded");
+
+    sendLegacyStatus(false);
+    CmdWrite(0, "producer", {{2, "second"}}, tc);
+    UNIT_ASSERT(readLegacyBlock());
+    sendStatus(MakeHolder<TEvPQ::TEvSubDomainStatus>(false, false));
+    UNIT_ASSERT(!readLegacyBlock());
 }
 
 Y_UNIT_TEST(TestRetentionDeletesLastBlobInFwz) {

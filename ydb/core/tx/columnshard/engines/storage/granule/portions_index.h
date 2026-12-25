@@ -35,6 +35,19 @@ public:
         YDB_LOG_VERIFY(Portions.erase(p->GetPortionId()));
     }
 
+    // To preserve iterator validity, the callback may only remove the portion passed to it.
+    template <class TCallback>
+    void ForEachActivePortion(const TCallback& callback) const {
+        if (Portions.empty()) {
+            return;
+        }
+        for (auto it = Portions.begin(); it != Portions.end();) {
+            const TPortionInfo::TConstPtr portion = it->second;
+            ++it;
+            callback(portion);
+        }
+    }
+
     TPortionsSnapshot GetPortionsSnapshot() const {
         auto result = std::make_shared<TPortions>();
         result->reserve(Portions.size());

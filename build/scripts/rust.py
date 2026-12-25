@@ -232,6 +232,10 @@ def compile_crate(args):
                     "--check-cfg", "cfg(docsrs, test)"]
         if args.mode == "host":
             linker = env["CARGO_TARGET_" + config["host"].upper().replace("-", "_") + "_LINKER"]
+            if config["host"] == "x86_64-unknown-linux-gnu" and args.kind in ("bin", "proc-macro"):
+                # The launcher and host_tool supply the resource's loader and library search path.
+                env["RUST_HOST_LINKER_ROOT"] = str(args.rust_root.resolve())
+                linker = str(args.source_root / "build/platform/rust/host-cc.sh")
             command += ["-C", "linker=" + linker]
             if args.kind in ("bin", "proc-macro") and target.endswith("-windows-msvc"):
                 # Build scripts and compiler plugins must not require an installed VC runtime.
@@ -242,9 +246,8 @@ def compile_crate(args):
             archives = dict.fromkeys(p for p in [*args.dependencies, *args.native] if p.endswith((".a", ".lib")))
             for path in archives:
                 command += ["-C", "link-arg=" + str(Path(path).resolve())]
-        build_output = work / "build.tar" if args.build_script_program else None
+        build_output = args.build_script_archive
         if build_output:
-            run_build_script(args, build_output, args.build_script_program)
             instructions, out = read_build_output(build_output, work / "build-script", args)
             env["OUT_DIR"] = out
             for key, value in instructions:
@@ -317,6 +320,10 @@ def archive_build_output(output, out, instructions, links):
             info = archive.gettarinfo(str(path), "out/" + path.relative_to(out).as_posix())
             info.uid = info.gid = info.mtime = 0
             info.uname = info.gname = ""
+            if info.isdir():
+                info.mode = 0o755
+            elif info.isfile() or info.islnk():
+                info.mode = 0o755 if info.mode & 0o111 else 0o644
             if info.isfile():
                 with path.open("rb") as stream:
                     archive.addfile(info, stream)
@@ -385,7 +392,7 @@ def main():
     parser.add_argument("--direct", nargs="*", default=[])
     parser.add_argument("--dependencies", nargs="*", default=[])
     parser.add_argument("--native", nargs="*", default=[])
-    parser.add_argument("--build-script-program", type=Path)
+    parser.add_argument("--build-script-archive", type=Path)
     parser.add_argument("--program", type=Path)
     args = parser.parse_args()
     if args.command == "compile":

@@ -1207,7 +1207,7 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
             runtime.Send(new IEventHandle(executer, {}, new TEvKqp::TEvAbortExecution(
                 NYql::NDqProto::StatusIds::CANCELLED, "Abort after immediate truncate")), 0, true);
         } else {
-            runtime.Send(new IEventHandle(executer, {}, new TEvPipeCache::TEvDeliveryProblem(shardId, false),
+            runtime.Send(IEventHandle::Create(executer, {}, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(shardId, false),
                 0, subscription), 0, true);
         }
         auto result = runtime.WaitFuture(future, TDuration::Seconds(30));
@@ -1254,8 +1254,8 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
             if (!firstTxId) {
                 firstTxId = txId;
                 // Drop the commit-capable request before the pipe cache forwards it.
-                runtime.Send(new IEventHandle(ev->Sender, {},
-                    new TEvPipeCache::TEvDeliveryProblem(ev->Get()->TabletId, true),
+                runtime.Send(IEventHandle::Create(ev->Sender, {},
+                    NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(ev->Get()->TabletId, true),
                     0, ev->Get()->Options.SubscribeCookie), 0, true);
                 ev.Reset();
             } else {
@@ -1307,8 +1307,8 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
                 if (attaches == 1) {
                     // The first reconnect also loses its pipe. The bounded reattach loop must
                     // survive this without proposing another truncate or cancelling this one.
-                    runtime.Send(new IEventHandle(executer, {},
-                        new TEvPipeCache::TEvDeliveryProblem(restartingShard, true),
+                    runtime.Send(IEventHandle::Create(executer, {},
+                        NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(restartingShard, true),
                         0, ev->Get()->Options.SubscribeCookie), 0, true);
                     ev.Reset();
                 }
@@ -1363,14 +1363,14 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
             // A confirmed plan no longer needs the coordinator, and a completed shard
             // no longer needs a live pipe. Neither disconnect should fail the statement.
             for (ui64 tablet : {coordinator, shards[1]}) {
-                runtime.Send(new IEventHandle(executer, {}, new TEvPipeCache::TEvDeliveryProblem(tablet, false),
+                runtime.Send(IEventHandle::Create(executer, {}, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tablet, false),
                     0, txId), 0, true);
             }
         }
         runtime.Send(new IEventHandle(executer, {},
             new TEvDataShard::TEvProposeTransactionRestart(restartingShard, txId)), 0, true);
-        runtime.Send(new IEventHandle(executer, {},
-            new TEvPipeCache::TEvDeliveryProblem(restartingShard, false), 0, txId), 0, true);
+        runtime.Send(IEventHandle::Create(executer, {},
+            NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(restartingShard, false), 0, txId), 0, true);
         runtime.WaitFor("reattached to the original prepared operation", [&] { return attached; }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(attaches, 2u);
         UNIT_ASSERT(!future.HasValue());
@@ -1426,8 +1426,8 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
                     for (ui64 tablet : {record.GetCoordinatorID(),
                             record.GetTransaction().GetAffectedSet(0).GetTabletId()})
                     {
-                        runtime.Send(new IEventHandle(ev->Sender, {},
-                            new TEvPipeCache::TEvDeliveryProblem(tablet, false), 0, abandonedTxId), 0, true);
+                        runtime.Send(IEventHandle::Create(ev->Sender, {},
+                            NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tablet, false), 0, abandonedTxId), 0, true);
                     }
                 }
             });

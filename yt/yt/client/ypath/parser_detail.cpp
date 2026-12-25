@@ -159,35 +159,34 @@ void ParseColumns(NYson::TTokenizer& tokenizer, IAttributeDictionary* attributes
         return;
     }
 
-    std::vector<std::string> columns;
+    auto parseColumnList = [&] (TFluentList columns) {
+        while (tokenizer.GetCurrentType() != EndColumnSelectorToken) {
+            switch (tokenizer.GetCurrentType()) {
+                case NYson::ETokenType::String:
+                    columns.Item().Value(tokenizer.CurrentToken().GetStringValue());
+                    tokenizer.ParseNext();
+                    break;
+                default:
+                    tokenizer.CurrentToken().ThrowUnexpected();
+            }
+
+            switch (tokenizer.GetCurrentType()) {
+                case ColumnSeparatorToken:
+                    tokenizer.ParseNext();
+                    break;
+                case EndColumnSelectorToken:
+                    break;
+                default:
+                    tokenizer.CurrentToken().ThrowUnexpected();
+            }
+        }
+    };
 
     tokenizer.ParseNext();
-    while (tokenizer.GetCurrentType() != EndColumnSelectorToken) {
-        std::string begin;
-        switch (tokenizer.GetCurrentType()) {
-            case NYson::ETokenType::String:
-                begin.assign(tokenizer.CurrentToken().GetStringValue());
-                tokenizer.ParseNext();
-                break;
-            default:
-                tokenizer.CurrentToken().ThrowUnexpected();
-        }
-
-        columns.push_back(begin);
-
-        switch (tokenizer.GetCurrentType()) {
-            case ColumnSeparatorToken:
-                tokenizer.ParseNext();
-                break;
-            case EndColumnSelectorToken:
-                break;
-            default:
-                tokenizer.CurrentToken().ThrowUnexpected();
-        }
-    }
+    auto columnsYson = BuildYsonStringFluently().DoList(parseColumnList);
     tokenizer.ParseNext();
 
-    attributes->Set("columns", ConvertToYsonString(columns));
+    attributes->SetYson("columns", columnsYson);
 }
 
 void ParseKeyPart(
@@ -337,15 +336,13 @@ void ParseRowLimit(
 
 void ParseRowRanges(NYson::TTokenizer& tokenizer, IAttributeDictionary* attributes)
 {
-    if (tokenizer.GetCurrentType() == BeginRowSelectorToken) {
-        tokenizer.ParseNext();
+    if (tokenizer.GetCurrentType() != BeginRowSelectorToken) {
+        return;
+    }
 
-        std::vector<INodePtr> ranges;
-
+    auto parseRangeList = [&] (TFluentList ranges) {
         bool finished = false;
         while (!finished) {
-            auto rangeNode = GetEphemeralNodeFactory()->CreateMap();
-
             TYPathLimit lowerLimit;
             TYPathLimit upperLimit;
             bool isTwoSideRange = false;
@@ -363,31 +360,26 @@ void ParseRowRanges(NYson::TTokenizer& tokenizer, IAttributeDictionary* attribut
                     &upperLimit);
             }
 
-            if (isTwoSideRange) {
-                if (lowerLimit.Kind != EYPathLimitKind::None) {
-                    rangeNode->AddChild("lower_limit", ConvertToNode(lowerLimit));
-                }
-                if (upperLimit.Kind != EYPathLimitKind::None) {
-                    rangeNode->AddChild("upper_limit", ConvertToNode(upperLimit));
-                }
-            } else {
-                if (lowerLimit.Kind != EYPathLimitKind::None) {
-                    rangeNode->AddChild("exact", ConvertToNode(lowerLimit));
-                } else {
-                    // Universal limit is represented by an empty map, so do nothing.
-                }
+            // An empty map represents one unrestricted range.
+            auto range = ranges.Item().BeginMap();
+            if (lowerLimit.Kind != EYPathLimitKind::None) {
+                range.Item(isTwoSideRange ? "lower_limit" : "exact").Value(lowerLimit);
             }
+            if (upperLimit.Kind != EYPathLimitKind::None) {
+                range.Item("upper_limit").Value(upperLimit);
+            }
+            range.EndMap();
 
             if (tokenizer.CurrentToken().GetType() == EndRowSelectorToken) {
                 finished = true;
             }
             tokenizer.ParseNext();
-
-            ranges.emplace_back(std::move(rangeNode));
         }
+    };
 
-        attributes->Set("ranges", ConvertToYsonString(ranges));
-    }
+    tokenizer.ParseNext();
+    auto rangesYson = BuildYsonStringFluently().DoList(parseRangeList);
+    attributes->SetYson("ranges", rangesYson);
 }
 
 void AppendAttributes(TStringBuilderBase* builder, const IAttributeDictionary& attributes, EYsonFormat ysonFormat, bool sortAttributes)
@@ -467,7 +459,7 @@ std::pair<TYPath, IAttributeDictionaryPtr> ParseRichYPathImpl(TStringBuf str)
 {
     auto [strWithoutAttributes, attributes] = ParseAttributes(str);
     strWithoutAttributes = ParseCluster(strWithoutAttributes, attributes);
-    TTokenizer ypathTokenizer(strWithoutAttributes);
+    TTokenizerWithoutLiteralValues ypathTokenizer(strWithoutAttributes);
 
     while (ypathTokenizer.GetType() != ETokenType::EndOfStream && ypathTokenizer.GetType() != ETokenType::Range) {
         ypathTokenizer.Advance();

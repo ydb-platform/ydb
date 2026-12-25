@@ -10,6 +10,7 @@ SRCS(
     kqp_transform.cpp
     kqp_translate.cpp
     kqp_statement_rewrite.cpp
+    kqp_table_parameters.cpp
 )
 
 PEERDIR(

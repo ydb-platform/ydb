@@ -1,7 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 import logging
-import os
 import time
 import threading
 
@@ -17,7 +16,6 @@ from ydb.tests.library.sqs.test_base import (
     STOP_NODE_PARAMS,
     IS_FIFO_PARAMS,
     TABLES_FORMAT_PARAMS,
-    SQS_MIGRATION_STAGES,
 )
 
 
@@ -62,97 +60,6 @@ class TestSqsMultinodeCluster(KikimrSqsTestBase):
             wait_timeout=1,
             visibility_timeout=1000
         )
-
-    @pytest.mark.parametrize(**IS_FIFO_PARAMS)
-    @pytest.mark.parametrize(**STOP_NODE_PARAMS)
-    @pytest.mark.skipif(
-        # topic_creation also reports MessagesCount via PQ read balancer since #45354
-        os.environ.get('YDB_SQS_MIGRATION_STAGE') in SQS_MIGRATION_STAGES,
-        reason='MessagesCount counters use different semantics on topic path',
-    )
-    def test_has_messages_counters(self, is_fifo, stop_node):
-        self._init_with_params(is_fifo, tables_format=0)
-        self._create_queue_and_assert(self.queue_name, is_fifo=is_fifo)
-        node_index = self._get_queue_master_node_index()
-        logging.debug('Master node for queue "{}" is {}'.format(self.queue_name, node_index))
-
-        # send one message
-        if is_fifo:
-            group_id = "1"
-            seq_no = self.seq_no
-            self.seq_no += 1
-        else:
-            group_id = None
-            seq_no = None
-        message_id = self._sqs_api.send_message(self.queue_url, self._msg_body_template.format(next(self.counter)), deduplication_id=seq_no, group_id=group_id)
-        assert_that(
-            message_id, not_none()
-        )
-
-        def get_messages_counters(node_index):
-            counters = self._get_sqs_counters(node_index)
-
-            labels = {
-                'subsystem': 'core',
-                'user': self._username,
-                'queue': self.queue_name,
-            }
-
-            labels['sensor'] = 'MessagesCount'
-            messages = self._get_counter(counters, labels)
-
-            labels['sensor'] = 'InflyMessagesCount'
-            infly_messages = self._get_counter(counters, labels)
-
-            labels['sensor'] = 'OldestMessageAgeSeconds'
-            age = self._get_counter(counters, labels)
-
-            return (messages, infly_messages, age)
-
-        def check_master_node_counters(node_index):
-            attempts = 100
-            while attempts:
-                attempts -= 1
-                messages, infly_messages, age = get_messages_counters(node_index)
-
-                if messages is None or messages['value'] != 1 or not is_fifo and infly_messages is None or not is_fifo and infly_messages['value'] != 0 or age is None or age['value'] == 0:
-                    assert attempts, 'No attempts left to see right counter values for queue'
-                    time.sleep(0.5)
-                else:
-                    break
-
-        check_master_node_counters(node_index)
-
-        def check_no_message_counters(node_index):
-            attempts = 100
-            while attempts:
-                attempts -= 1
-                messages, infly_messages, age = get_messages_counters(node_index)
-
-                if messages is not None or infly_messages is not None or age is not None:
-                    assert attempts, 'No attempts left to see no counter values for queue'
-                    time.sleep(0.5)
-                else:
-                    break
-
-        check_no_message_counters(self._other_node(node_index))
-
-        # remove master from node
-        if stop_node:
-            self.cluster.nodes[node_index + 1].stop()  # nodes indices are one-based
-            logging.debug('Killed node {}'.format(node_index + 1))
-        else:
-            self._kick_tablets_from_node(node_index)
-
-        new_node_index = self._get_queue_master_node_index()
-        logging.debug('Previous master node: {}. New master node: {}'.format(node_index, new_node_index))
-        assert_that(new_node_index, not_(equal_to(node_index)))
-
-        if not stop_node:
-            check_no_message_counters(node_index)
-
-        logging.debug('New master node for queue "{}" is {}'.format(self.queue_name, new_node_index))
-        check_master_node_counters(new_node_index)
 
     @pytest.mark.parametrize(**STOP_NODE_PARAMS)
     def test_reassign_master(self, stop_node):

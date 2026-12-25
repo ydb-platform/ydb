@@ -194,7 +194,7 @@ public:
         specials.Tiers.push_back(warm);
         Controller->OverrideTierConfigs(Runtime, Sender, TTestSchema::BuildSnapshot(specials));
         Controller->EnableBackground(EBackground::TTL);
-        ForwardToTablet(Runtime, TabletId, Sender, new TEvPrivate::TEvPeriodicWakeup());
+        ForwardToTablet(Runtime, TabletId, Sender, NActors::NewEvent<TEvPrivate::TEvPeriodicWakeup>());
         const TInstant deadline = TInstant::Now() + TDuration::Seconds(30);
         while ((!Controller->GetTTLStartedCounter().Val() ||
                    Controller->GetTTLFinishedCounter().Val() < Controller->GetTTLStartedCounter().Val()) &&
@@ -289,8 +289,8 @@ public:
             if (id.GetLogoBlobId().Channel() != channel) {
                 continue;
             }
-            Runtime.Send(new IEventHandle(MakeBlobStorageProxyID(id.GetDsGroup()), Sender,
-                new TEvBlobStorage::TEvPut(id.GetLogoBlobId(), data, TInstant::Max(), NKikimrBlobStorage::UserData)));
+            Runtime.Send(IEventHandle::Create(MakeBlobStorageProxyID(id.GetDsGroup()), Sender,
+                NActors::NewEvent<TEvBlobStorage::TEvPut>(id.GetLogoBlobId(), data, TInstant::Max(), NKikimrBlobStorage::UserData)));
             const auto result = Runtime.GrabEdgeEvent<TEvBlobStorage::TEvPutResult>(Sender);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
             batch.OnBlobWriteResult(id.GetLogoBlobId(), result->Get()->Status);
@@ -317,8 +317,8 @@ public:
     }
 
     NKikimrProto::EReplyStatus ReadBlobStatus(const TLogoBlobID& blob, ui32 group = OldGroup) {
-        Runtime.Send(new IEventHandle(
-            MakeBlobStorageProxyID(group), Sender, new TEvBlobStorage::TEvGet(blob, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead)));
+        Runtime.Send(IEventHandle::Create(MakeBlobStorageProxyID(group), Sender,
+            NActors::NewEvent<TEvBlobStorage::TEvGet>(blob, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead)));
         const auto result = Runtime.GrabEdgeEvent<TEvBlobStorage::TEvGetResult>(Sender);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
         return result->Get()->Responses[0].Status;
@@ -482,8 +482,8 @@ public:
                 callback = std::make_shared<TFailMetadataCallback>(std::move(callback));
                 failMetadata = false;
             }
-            auto* replacement = new TCacheEvents::TEvAskData(ask->GetConsumer(), std::move(addresses), std::move(callback));
-            auto handle = MakeHolder<IEventHandle>(ev->Recipient, ev->Sender, replacement, ev->Flags, ev->Cookie);
+            auto* replacement = NActors::NewEvent<TCacheEvents::TEvAskData>(ask->GetConsumer(), std::move(addresses), std::move(callback));
+            THolder<IEventHandle> handle(IEventHandle::Create(ev->Recipient, ev->Sender, replacement, ev->Flags, ev->Cookie));
             handle->Rewrite(ev->GetTypeRewrite(), ev->GetRecipientRewrite());
             ev.Reset(handle.Release());
         });

@@ -380,7 +380,7 @@ std::shared_ptr<NYdb::NTopic::TDeferredPublishClient> TStreamingTestFixture::Get
         LocalDeferredPublishClient = std::make_shared<NYdb::NTopic::TDeferredPublishClient>(*GetInternalDriver(), settings);
     }
 
-    if (!DeferredPublishClient) {
+    if (!local && !DeferredPublishClient) {
         DeferredPublishClient = std::make_shared<NYdb::NTopic::TDeferredPublishClient>(
             *GetExternalDriver(), settings.DiscoveryEndpoint(YDB_ENDPOINT).Database(YDB_DATABASE));
     }

@@ -375,8 +375,8 @@ private:
     void Die(const TActorContext &ctx) override {
         --*TxProxyMon->DataReqInFly;
 
-        Send(Services.FollowerPipeCache, new TEvPipeCache::TEvUnlink(0));
-        Send(Services.LeaderPipeCache, new TEvPipeCache::TEvUnlink(0));
+        Send(Services.FollowerPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
+        Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
 
         ProcessStreamClearance(false, ctx);
         if (ReadTableRequest) {
@@ -1008,7 +1008,7 @@ void TDataReq::ProcessFlatMKQLResolve(NSchemeCache::TSchemeCacheRequest *cacheRe
 
     if (forceSnapshot) {
         Send(NLongTxService::MakeLongTxServiceID(ctx.SelfID.NodeId()),
-            new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(DatabaseName));
+            NActors::NewEvent<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(DatabaseName));
         Become(&TThis::StateWaitSnapshot);
         return;
     }
@@ -1138,7 +1138,7 @@ void TDataReq::ContinueFlatMKQLResolve(const TActorContext &ctx) {
             UserCtx->SerializeToEvent(ev->Record);
         }
 
-        Send(pipeCache, new TEvPipeCache::TEvForward(ev, shardData.ShardId, true));
+        Send(pipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(ev, shardData.ShardId, true));
 
         FlatMKQLRequest->BalanceCoverageBuilders[shardData.ShardId] = new TBalanceCoverageBuilder();
     }
@@ -1226,7 +1226,7 @@ void TDataReq::ProcessReadTableResolve(NSchemeCache::TSchemeCacheRequest *cacheR
         if (UserCtx != nullptr) {
             UserCtx->SerializeToEvent(ev->Record);
         }
-        Send(pipeCache, new TEvPipeCache::TEvForward(ev, partition.ShardId, true));
+        Send(pipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(ev, partition.ShardId, true));
     }
 
     Become(&TThis::StateWaitPrepare);
@@ -1265,13 +1265,13 @@ TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> TDataReq::PrepareFlatMKQLReque
         request->ResultSet.emplace_back(std::move(keyd));
     }
 
-    return new TEvTxProxySchemeCache::TEvResolveKeySet(request);
+    return NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request);
 }
 
 void TDataReq::TryToInvalidateTable(TTableId tableId, const TActorContext &ctx) {
     const bool notYetInvalidated = InvalidatedTables.insert(tableId).second;
     if (notYetInvalidated)
-        ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(tableId, TActorId()));
+        ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvInvalidateTable>(tableId, TActorId()));
 }
 
 void TDataReq::MarkShardError(ui64 shardId, TDataReq::TPerTablet &perTablet, bool invalidateDistCache, const TActorContext &ctx) {
@@ -1325,11 +1325,11 @@ void TDataReq::Handle(TEvTxProxyReq::TEvMakeRequest::TPtr &ev, const TActorConte
     }
 
     WallClockAccepted = Now();
-    ctx.Schedule(TDuration::MilliSeconds(KIKIMR_DATAREQ_WATCHDOG_PERIOD), new TEvPrivate::TEvProxyDataReqOngoingTransactionsWatchdog());
+    ctx.Schedule(TDuration::MilliSeconds(KIKIMR_DATAREQ_WATCHDOG_PERIOD), NActors::NewEvent<TEvPrivate::TEvProxyDataReqOngoingTransactionsWatchdog>());
 
     // Schedule execution timeout
     {
-        TAutoPtr<IEventHandle> wakeupEv(new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup()));
+        TAutoPtr<IEventHandle> wakeupEv(IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvents::TEvWakeup>()));
         ExecTimeoutCookieHolder.Reset(ISchedulerCookie::Make2Way());
 
         CreateLongTimer(ctx, ExecTimeoutPeriod, wakeupEv, AppData(ctx)->SystemPoolId, ExecTimeoutCookieHolder.Get());
@@ -1342,7 +1342,7 @@ void TDataReq::Handle(TEvTxProxyReq::TEvMakeRequest::TPtr &ev, const TActorConte
 
     // Subscribe for TEvStreamIsDead event.
     if (StreamResponse)
-        ctx.Send(RequestSource, new TEvents::TEvSubscribe, IEventHandle::FlagTrackDelivery);
+        ctx.Send(RequestSource, NActors::NewEvent<TEvents::TEvSubscribe>(), IEventHandle::FlagTrackDelivery);
 
     YDB_LOG_DEBUG_CTX_COMP_SAMPLED_BY(ctx, NKikimrServices::TX_PROXY, TxId, "HANDLE TDataReq",
         {"selfId", ctx.SelfID},
@@ -1366,7 +1366,7 @@ void TDataReq::Handle(TEvTxProxyReq::TEvMakeRequest::TPtr &ev, const TActorConte
         entry.ShowPrivatePath = true;
         request->ResultSet.push_back(entry);
 
-        ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySet(request));
+        ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request));
         Become(&TThis::StateWaitResolve);
         return;
     }
@@ -1635,7 +1635,7 @@ void TDataReq::Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr &ev, 
     TAutoPtr<NSchemeCache::TSchemeCacheRequest> request(new NSchemeCache::TSchemeCacheRequest);
     request->DomainOwnerId = res.DomainInfo->ExtractSchemeShard();
     request->ResultSet.emplace_back(std::move(ReadTableRequest->KeyDesc));
-    ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvResolveKeySet(request));
+    ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request));
 }
 
 void TDataReq::Handle(TEvTxProxySchemeCache::TEvResolveKeySetResult::TPtr &ev, const TActorContext &ctx) {
@@ -1830,7 +1830,7 @@ void TDataReq::HandlePrepare(TEvPipeCache::TEvDeliveryProblem::TPtr &ev, const T
             ReportStatus(status, NKikimrIssues::TStatusIds::TIMEOUT, true, ctx);
         }
 
-        Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), new TEvents::TEvWakeup);
+        Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), NActors::NewEvent<TEvents::TEvWakeup>());
         TxProxyMon->ClientConnectedError->Inc();
         return HandlePrepareErrors(ev, ctx);
     }
@@ -1846,7 +1846,7 @@ void TDataReq::HandlePrepare(TEvPipeCache::TEvDeliveryProblem::TPtr &ev, const T
                 {"txId", TxId},
                 {"tabletId", msg->TabletId},
                 {"reattachStateDelay", perTablet->ReattachState.Delay});
-            ctx.Schedule(perTablet->ReattachState.Delay, new TEvPrivate::TEvReattachToShard(msg->TabletId));
+            ctx.Schedule(perTablet->ReattachState.Delay, NActors::NewEvent<TEvPrivate::TEvReattachToShard>(msg->TabletId));
             ++perTablet->RestartCount;
             return;
         }
@@ -1868,7 +1868,7 @@ void TDataReq::HandlePrepare(TEvPipeCache::TEvDeliveryProblem::TPtr &ev, const T
             : TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardUnknown;
         ReportStatus(status, NKikimrIssues::TStatusIds::TIMEOUT, true, ctx);
 
-        Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), new TEvents::TEvWakeup);
+        Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), NActors::NewEvent<TEvents::TEvWakeup>());
         TxProxyMon->ClientConnectedError->Inc();
         return HandlePrepareErrors(ev, ctx);
     }
@@ -2014,7 +2014,7 @@ void TDataReq::HandlePrepare(TEvDataShard::TEvProposeTransactionResult::TPtr &ev
         } else {
             ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardNotAvailable, NKikimrIssues::TStatusIds::REJECTED, true, ctx);
         }
-        Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), new TEvents::TEvWakeup);
+        Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), NActors::NewEvent<TEvents::TEvWakeup>());
         TxProxyMon->TxResultError->Inc();
         return HandlePrepareErrors(ev, ctx);
     }
@@ -2259,7 +2259,7 @@ void TDataReq::HandlePrepare(TEvDataShard::TEvProposeTransactionAttachResult::TP
         : TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardUnknown;
     ReportStatus(status, NKikimrIssues::TStatusIds::TIMEOUT, true, ctx);
 
-    Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), new TEvents::TEvWakeup);
+    Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), NActors::NewEvent<TEvents::TEvWakeup>());
     TxProxyMon->ClientConnectedError->Inc();
     return MarkShardError(tabletId, *perTablet, true, ctx);
 }
@@ -2435,7 +2435,7 @@ void TDataReq::HandlePlan(TEvPipeCache::TEvDeliveryProblem::TPtr &ev, const TAct
                 {"txId", TxId},
                 {"tabletId", msg->TabletId},
                 {"delay", perTablet->ReattachState.Delay});
-            ctx.Schedule(perTablet->ReattachState.Delay, new TEvPrivate::TEvReattachToShard(msg->TabletId));
+            ctx.Schedule(perTablet->ReattachState.Delay, NActors::NewEvent<TEvPrivate::TEvReattachToShard>(msg->TabletId));
             ++perTablet->RestartCount;
             return;
         }
@@ -2890,7 +2890,7 @@ void TDataReq::FailProposedRequest(TEvTxUserProxy::TEvProposeTransactionStatus::
     // Cancel the Tx on all shards (so we pass invalid tablet id)
     CancelProposal(0);
     ReportStatus(status, NKikimrIssues::TStatusIds::ERROR, true, ctx);
-    Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), new TEvents::TEvWakeup);
+    Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), NActors::NewEvent<TEvents::TEvWakeup>());
     TxProxyMon->TxResultError->Inc();
 }
 
@@ -3003,7 +3003,7 @@ void TDataReq::HandleWatchdog(const TActorContext &ctx) {
         {"selfId", ctx.SelfID},
         {"txId", TxId},
         {"fromStart", fromStart});
-    ctx.Schedule(TDuration::MilliSeconds(KIKIMR_DATAREQ_WATCHDOG_PERIOD), new TEvPrivate::TEvProxyDataReqOngoingTransactionsWatchdog());
+    ctx.Schedule(TDuration::MilliSeconds(KIKIMR_DATAREQ_WATCHDOG_PERIOD), NActors::NewEvent<TEvPrivate::TEvProxyDataReqOngoingTransactionsWatchdog>());
 }
 
 void TDataReq::SendStreamClearanceResponse(ui64 shard, bool cleared, const TActorContext &ctx)

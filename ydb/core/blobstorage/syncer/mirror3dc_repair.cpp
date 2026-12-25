@@ -13,16 +13,20 @@ namespace NKikimr::NGroupSyncer {
 namespace {
 
 class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer> {
+    using TBlock = TEvBlobStorage::TEvAssimilateResult::TBlock;
     using TBlob = TEvBlobStorage::TEvAssimilateResult::TBlob;
     using TBarrier = TEvBlobStorage::TEvAssimilateResult::TBarrier;
 
     const TIntrusivePtr<TBlobStorageGroupInfo> Info;
     const TActorId NotifyId;
     static constexpr TDuration RestorePartTimeout = TDuration::Seconds(30);
+    static constexpr ui32 MaxBlocksInFlight = 16;
     std::optional<ui64> SkipBlocks;
     std::optional<std::tuple<ui64, ui8>> SkipBarriers;
     std::optional<TLogoBlobID> SkipBlobs;
     std::map<std::tuple<ui64, ui8>, TBarrier> Barriers;
+    std::deque<TBlock> Blocks;
+    ui32 BlocksInFlight = 0;
     std::deque<TBlob> Blobs;
     ui32 PendingDisk = 0;
     ui32 PendingPart = 0;
@@ -75,8 +79,34 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
         if (!result.Blobs.empty()) {
             SkipBlobs = result.Blobs.back().Id;
         }
+        Blocks.swap(result.Blocks);
         Blobs.swap(result.Blobs);
-        RepairNext();
+        RepairBlocks();
+    }
+
+    // A realm may have missed a confirmed block, and VDisks of the other Included realm are enough to confirm the
+    // promotion while this one is still behind in SyncLog. Once the other realms are excluded, there is nowhere to get
+    // the block from, so write it here with the quorum of the current state, which covers every realm that may remain
+    // alone afterwards.
+    void RepairBlocks() {
+        for (; !Blocks.empty() && BlocksInFlight < MaxBlocksInFlight; Blocks.pop_front(), ++BlocksInFlight) {
+            const TBlock& block = Blocks.front();
+            auto request = NActors::MakeEventUnique<TEvBlobStorage::TEvBlock>(block.TabletId, block.BlockedGeneration,
+                TInstant::Max(), TWriteSource::SyncerMergeBlock);
+            request->IsIdempotent = true;
+            SendToBSProxy(SelfId(), Info->GroupID, request.release());
+        }
+        if (!BlocksInFlight) {
+            RepairNext();
+        }
+    }
+
+    void Handle(TEvBlobStorage::TEvBlockResult::TPtr& ev) {
+        if (ev->Get()->Status != NKikimrProto::OK) {
+            return Finish(ev->Get()->Status);
+        }
+        --BlocksInFlight;
+        RepairBlocks();
     }
 
     void RepairNext() {
@@ -167,6 +197,7 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
 
     STRICT_STFUNC(StateWork,
         hFunc(TEvBlobStorage::TEvAssimilateResult, Handle)
+        hFunc(TEvBlobStorage::TEvBlockResult, Handle)
         hFunc(TEvVRestorePartResult, Handle)
         hFunc(TEvents::TEvUndelivered, Handle)
         hFunc(TEvInterconnect::TEvNodeDisconnected, Handle)

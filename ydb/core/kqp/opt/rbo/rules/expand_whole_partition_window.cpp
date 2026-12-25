@@ -42,8 +42,8 @@ TIntrusivePtr<IOperator> TExpandWholePartitionWindowRule::SimpleMatchAndApply(co
 
     const auto hub = TReplicate::Create(windowInput, pos, registry);
     TIntrusivePtr<IOperator> rows = hub->AddOutput();
-    const auto groupsPort = hub->AddOutput();
-    const auto& rebindings = groupsPort->GetRebindings();
+    const auto groupsReplicateOutput = hub->AddOutput();
+    const auto& rebindings = groupsReplicateOutput->GetRebindings();
 
     const bool grouped = !window->GetPartitionKeys().Items().empty();
     TOrderedIUs<> groupKeys;
@@ -83,7 +83,7 @@ TIntrusivePtr<IOperator> TExpandWholePartitionWindowRule::SimpleMatchAndApply(co
     }
 
     TIntrusivePtr<IOperator> groups =
-        MakeIntrusive<TOpAggregate>(groupsPort, std::move(aggregations), std::move(groupKeys), EOpPhase::Undefined, /*distinctAll=*/false, pos);
+        MakeIntrusive<TOpAggregate>(groupsReplicateOutput, std::move(aggregations), std::move(groupKeys), EOpPhase::Undefined, /*distinctAll=*/false, pos);
 
     // A window puts NULL keys into one partition. Both join inputs are new and
     // untyped here, so every key passed below gets the null-safe semantics.

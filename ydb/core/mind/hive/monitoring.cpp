@@ -18,6 +18,7 @@
 
 #include <util/string/vector.h>
 
+#include <algorithm>
 #include <cmath>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
@@ -80,20 +81,23 @@ static bool ParseMonBool(const TCgiParameters& params, const TString& name, bool
     return false;
 }
 
+static bool ParseMonWait(const TCgiParameters& params, bool& wait) {
+    return !params.Has("wait") || TryFromString(params.Get("wait"), wait);
+}
+
 // These handlers answer through NMon::TEvRemoteJsonInfoRes instead of this helper:
-//   * TTxMonEvent_TabletAvailability
 //   * TTxMonEvent_ResetTablet
 //   * TTxMonEvent_SetDomain
 //   * TTxMonEvent_ManualOps, on parameter validation
-//   * TUpdateResourcesActor and TDeleteTabletActor, on timeout
+//   * TDeleteTabletActor, on timeout
 //
 // They answer with an unconditional 200, which is wrong: the payload may carry an error.
 //
 // TODO: migrate all handlers to this helper to make sure the status is always properly reported.
-NMon::TEvRemoteBinaryInfoRes* MakeRawHttpEvent(const TString& status, const TString& content) {
+NMon::TEvRemoteBinaryInfoRes* MakeRawHttpEvent(const TString& status, const TString& content, TStringBuf contentType) {
     return new NMon::TEvRemoteBinaryInfoRes(
         TStringBuilder() << "HTTP/1.1 " << status << "\r\n"
-        << "Content-Type: application/json\r\n\r\n"
+        << "Content-Type: " << contentType << "\r\n\r\n"
         << content
     );
 }
@@ -452,9 +456,20 @@ public:
     }
 
     void RenderHTMLPage(IOutputStream &out) {
+        const bool sortByWeight = Sort == "weight";
         TVector<TTabletInfo*> tablets;
         auto addTablet = [&](TTabletInfo& tablet) {
-            tablet.UpdateWeight();
+            if (BadOnly) {
+                if (tablet.IsAlive() && !tablet.RestartsOften()) {
+                    return;
+                }
+                if (tablet.IsLeader() && (tablet.AsLeader().IsLockedToActor() || tablet.AsLeader().IsExternalBoot())) {
+                    return;
+                }
+            }
+            if (sortByWeight) {
+                tablet.UpdateWeight();
+            }
             tablets.push_back(&tablet);
         };
         if (WaitingOnly) {
@@ -473,12 +488,18 @@ public:
                 }
             }
         }
-        std::sort(tablets.begin(), tablets.end(), [&](const TTabletInfo* a, const TTabletInfo* b) {
-            if (Sort == "weight" && a->Weight != b->Weight) {
+        const auto compare = [&](const TTabletInfo* a, const TTabletInfo* b) {
+            if (sortByWeight && a->Weight != b->Weight) {
                 return a->Weight > b->Weight;
             }
             return a->GetFullTabletId() < b->GetFullTabletId();
-        });
+        };
+        if (MaxCount != 0 && MaxCount < tablets.size()) {
+            std::partial_sort(tablets.begin(), tablets.begin() + MaxCount, tablets.end(), compare);
+            tablets.resize(MaxCount);
+        } else {
+            std::sort(tablets.begin(), tablets.end(), compare);
+        }
 
         out << "<script>$('.container').css('width', 'auto');</script>";
         out << GetHivePagesLine(Self->TabletID(), Event.Get());
@@ -488,20 +509,10 @@ public:
             << "<th>AllowedMetrics</th><th class='sorter-false'></th></tr>";
         out << "</thead>";
         out << "<tbody>";
-        ui64 count = 0;
         for (TTabletInfo* tablet : tablets) {
             TTabletInfo& x = *tablet;
-            if (BadOnly) {
-                if (x.IsAlive() && !x.RestartsOften()) {
-                    continue;
-                }
-                if (x.IsLeader() && (x.AsLeader().IsLockedToActor() || x.AsLeader().IsExternalBoot())) {
-                    continue;
-                }
-            }
-            ++count;
-            if (MaxCount != 0 && count > MaxCount) {
-                break;
+            if (!sortByWeight) {
+                x.UpdateWeight();
             }
             TFullTabletId tabletId = x.GetFullTabletId();
             out << "<tr>";
@@ -701,7 +712,7 @@ public:
         out << "<tr>";
         out << "<th>TenantId</th>";
         out << "<th>Name</th>";
-        out << "<th>Hive</th>";
+        out << "<th class='sorter-hive-tablet-id'>Hive</th>";
         out << "<th>Status</th>";
         out << "<th>TabletsAliveInTenantDomain</th>";
         out << "<th>TabletsAliveInOtherDomains</th>";
@@ -1282,6 +1293,11 @@ public:
         if (!ValidateConfig(params)) {
             return true;
         }
+        bool resetAllowedMetrics = params.contains("resetAllowedMetrics");
+        if (!params.Get("resetAllowedMetrics").empty() && !ParseMonBool(params, "resetAllowedMetrics", resetAllowedMetrics)) {
+            InvalidConfig("resetAllowedMetrics", "expected an empty flag, 0, 1, false or true");
+            return true;
+        }
         for (const auto& [param, value] : params) {
             if (Self->DatabaseConfig.GetDescriptor()->FindFieldByName(param)
                 || param == "allowedMetrics" || param == "resetAllowedMetrics")
@@ -1394,7 +1410,7 @@ public:
                 }
             }
         }
-        if (params.contains("resetAllowedMetrics")) {
+        if (resetAllowedMetrics) {
             ChangeRequest = true;
             if (Event->GetMethod() != HTTP_METHOD_POST) {
                 Status = "error";
@@ -1885,7 +1901,7 @@ public:
         }
         out << "</table></div>";
         out << "<div class='col-sm-1' style='padding-top:22px'><button type='button' class='btn' style='margin-top:5px' onclick='applyTab(this);' disabled='true'>Apply</button></div>";
-        out << "<div class='col-sm-1' style='padding-top:22px'><button type='button' class='btn' style='margin-top:5px' onclick='resetTab(this);' " << (allowedMetricsLocalOverridden ? "" : "disabled='true'") << ">Reset</button></div>";
+        out << "<div class='col-sm-1' style='padding-top:22px'><button type='button' class='btn' style='margin-top:5px' onclick='resetTab(this);' " << (allowedMetricsLocalOverridden ? "" : "disabled='true'") << ">Reset all types</button></div>";
         out << "</div>";
 
         out << "</div>";
@@ -2109,8 +2125,10 @@ public:
     const TActorId Source;
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
     bool ChangeRequest = false;
-    TNodeId NodeId;
+    TNodeId NodeId = 0;
     TNodeInfo* Node = nullptr;
+    TString Status = THttpStatus::BAD_REQUEST;
+    TString Error;
 
     TTxMonEvent_TabletAvailability(const TActorId &source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf *hive)
         : TBase(hive)
@@ -2118,7 +2136,6 @@ public:
         , Source(source)
         , Event(ev->Release())
     {
-        NodeId = FromStringWithDefault<TNodeId>(GetParams(Event.Get()).Get("node"), 0);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_TABLET_AVAILABILITY; }
@@ -2134,18 +2151,25 @@ public:
 
     bool Execute(TTransactionContext &txc, const TActorContext&) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
+            Error = "Must use POST request";
+            return true;
+        }
+        const auto cgi = GetParams(Event.Get());
+        if (!cgi.Has("node") || !ParseMonUnsigned(cgi, "node", NodeId)) {
+            Error = "node is required and must be an unsigned integer";
             return true;
         }
         NIceDb::TNiceDb db(txc.DB);
         Node = Self->FindNode(NodeId);
         if (Node == nullptr) {
+            Status = THttpStatus::NOT_FOUND;
+            Error = TStringBuilder() << "Node " << NodeId << " not found";
             return true;
         }
 
         NJson::TJsonValue jsonOperation;
         jsonOperation["NodeId"] = NodeId;
 
-        const auto cgi = GetParams(Event.Get());
         auto changeType = ParseTabletType(cgi.Get("changetype"));
         auto maxCount = TryFromString<ui64>(cgi.Get("maxcount"));
         auto resetType = ParseTabletType(cgi.Get("resettype"));
@@ -2153,29 +2177,40 @@ public:
             || (cgi.Has("maxcount") && (!maxCount || changeType == TTabletTypes::TypeInvalid))
             || (cgi.Has("resettype") && resetType == TTabletTypes::TypeInvalid))
         {
+            Error = "Invalid tablet type or maxcount";
             return true;
         }
+
+        auto logAvailability = [&](TTabletTypes::EType type, TStringBuf action) {
+            NJson::TJsonValue jsonUpdate;
+            jsonUpdate["Type"] = GetTabletTypeShortName(type);
+            jsonUpdate["RequestedAction"] = action;
+            const auto restriction = Node->TabletAvailabilityRestrictions.find(type);
+            const bool inherited = restriction == Node->TabletAvailabilityRestrictions.end();
+            if (inherited) {
+                jsonUpdate["MaxCount"] = "[default]";
+            } else {
+                jsonUpdate["MaxCount"] = restriction->second;
+            }
+            jsonUpdate["Inherited"] = inherited;
+            jsonUpdate["EffectiveMaxCount"] = Node->GetMaxCountForTabletType(type);
+            jsonOperation["TabletAvailability"].AppendValue(std::move(jsonUpdate));
+        };
 
         TStringBuilder eventDetails;
         if (changeType != TTabletTypes::TypeInvalid && maxCount) {
             ChangeRequest = true;
             eventDetails << "type=" << GetTabletTypeShortName(changeType) << " maxCount=" << *maxCount << " ";
-            NJson::TJsonValue jsonUpdate;
-            jsonUpdate["Type"] = GetTabletTypeShortName(changeType);
-            jsonUpdate["MaxCount"] = *maxCount;
-            jsonOperation["TabletAvailability"].AppendValue(std::move(jsonUpdate));
             db.Table<Schema::TabletAvailabilityRestrictions>().Key(NodeId, changeType).Update<Schema::TabletAvailabilityRestrictions::MaxCount>(*maxCount);
             Node->SetTabletAvailabilityRestriction(changeType, *maxCount);
+            logAvailability(changeType, "set");
         }
         // For types the node does not report, reset can only remove an existing restriction
         if (resetType != TTabletTypes::TypeInvalid
-            && (Node->TabletAvailability.contains(resetType) || Node->TabletAvailabilityRestrictions.contains(resetType))) {
+            && (Node->TabletAvailability.contains(resetType) || Node->TabletAvailabilityRestrictions.contains(resetType)))
+        {
             ChangeRequest = true;
             eventDetails << "type=" << GetTabletTypeShortName(resetType) << " maxCount=default ";
-            NJson::TJsonValue jsonUpdate;
-            jsonUpdate["Type"] = GetTabletTypeShortName(resetType);
-            jsonUpdate["MaxCount"] = "[default]";
-            jsonOperation["TabletAvailability"].AppendValue(std::move(jsonUpdate));
             if (Node->ResetTabletAvailabilityRestriction(resetType)) {
                 db.Table<Schema::TabletAvailabilityRestrictions>()
                   .Key(NodeId, resetType)
@@ -2185,6 +2220,7 @@ public:
                   .Key(NodeId, resetType)
                   .Delete();
             }
+            logAvailability(resetType, "reset");
         }
         if (ChangeRequest) {
             Self->ObjectDistributions.RemoveNode(*Node);
@@ -2200,7 +2236,10 @@ public:
         if (ChangeRequest) {
             ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(R"({"status":"ok"})"));
         } else {
-            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(R"({"status":"error"})"));
+            NJson::TJsonValue result;
+            result["status"] = "error";
+            result["error"] = Error.empty() ? TString("No tablet availability restriction to change") : Error;
+            ctx.Send(Source, MakeRawHttpEvent(Status, NJson::WriteJson(result, false)));
         }
     }
 
@@ -2515,6 +2554,10 @@ public:
                                  <div class='col-md-9'>
                                    <input id='reassign_async' type='checkbox' name='Async'>
                                    <label for='reassign_async'>Async</label>
+                                   <p>Async marks channels for reassignment on the tablet's next restart; it does not restart tablets.
+                                      With Async disabled, tablet operations complete after reassignment and restart.
+                                      In both Browser and Actor modes, progress includes skipped tablets.
+                                      Async progress tracks marking requests, not completed reassignments.</p>
                                  </div>
                                  <div class='col-md-3'>
                                  <div id='store_state_group' class='input-group'>
@@ -2539,7 +2582,7 @@ public:
                                        </div>
                                    </div>
                                    <div class='col-md-2' style='visibility:hidden'>
-                                       <label for='tablets_processed_group'>Processed</label>
+                                       <label for='tablets_processed_group'>Requests completed</label>
                                        <div id='tablets_processed_group'>
                                            <span id='tablets_processed'></span>
                                        </div>
@@ -2962,7 +3005,15 @@ function finishReassign(operation) {
 function reassignStatus(operation) {
     var unknown = operation.unknown_tablets.length;
     var status = unknown ? 'Stopped. ' : (operation.cancelled ? 'Cancelled. ' : 'Completed. ');
-    status += 'Reassigned: ' + tablets_reassigned + ', skipped: ' + tablets_skipped + '.';
+    status += (operation.async ? 'Marked for reassignment: ' : 'Reassigned: ')
+        + tablets_reassigned + ', skipped: ' + tablets_skipped + '.';
+    if (operation.async) {
+        status += ' Marked tablets will be reassigned on their next restart.';
+    }
+    if (operation.cancelled && !unknown) {
+        status += ' No more tablets will be started. Not started: '
+            + (operation.tablets.length - tablets_processed) + '.';
+    }
     if (unknown) {
         status += ' Unknown outcome for tablets: ' + operation.unknown_tablets.join(', ')
             + '. These operations may still be running. No more tablets will be started.'
@@ -3095,7 +3146,9 @@ function reassignGroups() {
         //$('#time_left_group').parent().css({visibility: 'visible'});
         $('#progress_bar_group').parent().css({visibility: 'visible'});
         updateReassignControls();
-        $('#status_text').text('');
+        $('#status_text').text(reassign_operation.async
+            ? 'Marking tablets for reassignment on their next restart...'
+            : 'Reassigning tablets and waiting for restart...');
         tablets_processed = 0;
         tablets_reassigned = 0;
         tablets_skipped = 0;
@@ -3136,7 +3189,7 @@ function reassignGroups() {
         }
         url = url + '&inflight=' + max_inflight;
         url = url + '&async=' + (async ? '1' : '0');
-        var operation = {mode: 'actor'};
+        var operation = {mode: 'actor', async: async};
         reassign_operation = operation;
         updateReassignControls();
         $('#status_text').text('Starting reassign actor...');
@@ -3152,6 +3205,7 @@ function reassignGroups() {
                     }
                     $('#status_text').text(result.tablets > 0
                         ? 'Started reassign actor for ' + result.tablets + ' tablets.'
+                            + (operation.async ? ' Tablets will be marked for reassignment on their next restart.' : '')
                         : 'No tablets matched. Query again.');
                 }
             },
@@ -3229,6 +3283,7 @@ $('#move-data').on('shown.bs.modal', function() {
 });
 $('#rebalance').on('shown.bs.modal', function() {
     $('#balancer_max_movements').focus();
+    refreshMoveHistory();
 });
 $('#move_data_subactors').attr('href', '?TabletID=' + hiveId + '&page=Subactors');
 $('#move_data_groups, #move_data_storage_pool').on('input', resetMoveDataPreview);
@@ -3350,6 +3405,8 @@ function changeNodeState(element, url, oldClass, newClass) {
         if (ok && (action === 'SetDown' || action === 'SetFreeze')) {
             // Polls already in flight cannot overwrite this confirmed control state.
             element.nodeStateVersion = ++nodeStateVersion;
+            var field = action === 'SetDown' ? 'down' : 'freeze';
+            $(element).attr('aria-pressed', params.get(field) === '1' ? 'true' : 'false');
         }
         $(element).addClass(ok ? newClass : oldClass);
         if (!ok) {
@@ -3411,12 +3468,21 @@ function nodeMonitoringLink(node) {
     return $('<a>', {href, text: node.Name})[0].outerHTML;
 }
 
+function updateDrainDescription(element) {
+    var description = element.inProgress ? 'Drain request in progress' : element.drainError || 'Drain this node';
+    if ($(element).hasClass('blinking')) {
+        description += '; node is draining';
+    }
+    $(element).attr('title', description);
+}
+
 function drainNode(element, nodeId) {
     if (element.inProgress) {
         return;
     }
     element.inProgress = true;
-    $(element).attr('title', 'Drain request in progress').attr('aria-disabled', 'true').css({cursor: 'progress', opacity: 0.5});
+    updateDrainDescription(element);
+    $(element).attr('aria-disabled', 'true').css({cursor: 'progress', opacity: 0.5});
     $.ajax({
         type: 'POST',
         url: '?TabletID=' + hiveId + '&node=' + nodeId + '&page=DrainNode',
@@ -3424,16 +3490,17 @@ function drainNode(element, nodeId) {
         success: function(result) {
             var status = result && result.status;
             if (status === 'OK' || status === 'SCHEDULED') {
-                $(element).attr('title', 'Drain this node');
+                delete element.drainError;
             } else {
-                $(element).attr('title', 'Drain failed (' + (status || 'unknown status') + '); click to retry');
+                element.drainError = 'Drain failed (' + (status || 'unknown status') + '); activate to retry';
             }
         },
         error: function() {
-            $(element).attr('title', 'Drain request failed; click to retry');
+            element.drainError = 'Drain request failed; activate to retry';
         },
         complete: function() {
             element.inProgress = false;
+            updateDrainDescription(element);
             $(element).removeAttr('aria-disabled').css({cursor: 'pointer', opacity: ''});
         }
     });
@@ -3487,9 +3554,11 @@ function rebalanceTablets() {
 }
 
 var rebalanceDialogGeneration = 0;
+var rebalanceDialogVisible = false;
 
-$('#rebalance').on('show.bs.modal hide.bs.modal', function() {
+$('#rebalance').on('show.bs.modal hide.bs.modal', function(event) {
     ++rebalanceDialogGeneration;
+    rebalanceDialogVisible = event.type === 'show';
     $('#tenant_name').val('');
     $('#rebalance_error').text('');
 });
@@ -3752,13 +3821,26 @@ function getBalancerString(balancer) {
     return 'runs=' + balancer.TotalRuns + ' moves=' + balancer.TotalMovements;
 }
 
-function updateMoveHistory(result) {
-    if ('Moves' in result) {
+function updateMoveHistory(result, generation) {
+    if (!rebalanceDialogVisible || generation !== rebalanceDialogGeneration) {
+        return;
+    }
+    if (result && typeof result === 'object' && 'Moves' in result) {
         $('#move_history > tbody').empty();
         (result.Moves || []).forEach(function(move) {
             $(move).appendTo('#move_history > tbody');
         });
     }
+}
+
+function refreshMoveHistory() {
+    if (!rebalanceDialogVisible) {
+        return;
+    }
+    var generation = rebalanceDialogGeneration;
+    $.ajax({url: '?TabletID=' + hiveId + '&page=LandingData&moves=1&named_resources=0',
+        success: function(result){ updateMoveHistory(result, generation); }
+    });
 }
 
 // Capture immediately before a refresh, so a delayed response cannot reclaim focus.
@@ -3808,13 +3890,63 @@ function restoreNodeTableFocus(focus) {
     target.focus({preventScroll: true});
 }
 
-function fillDataShort(result) {
+function updateNamedResources(html) {
+    var body = document.getElementById('named_resource_rows');
+    var incoming = document.createElement('tbody');
+    incoming.innerHTML = html || '';
+    var rowsByName = new Map(Array.from(body.rows, function(row) {
+        return [row.cells[0].textContent, row];
+    }));
+    var selection = window.getSelection();
+    var savedSelection = selection && (body.contains(selection.anchorNode) || body.contains(selection.focusNode)) ? {
+        anchorNode: selection.anchorNode,
+        anchorOffset: selection.anchorOffset,
+        focusNode: selection.focusNode,
+        focusOffset: selection.focusOffset
+    } : null;
+
+    Array.from(incoming.rows).forEach(function(row, index) {
+        var name = row.cells[0].textContent;
+        var existing = rowsByName.get(name);
+        if (existing) {
+            // Keep unchanged cells, including their selected text nodes, attached.
+            Array.from(row.cells).forEach(function(cell, cellIndex) {
+                var existingCell = existing.cells[cellIndex];
+                if (existingCell.innerHTML !== cell.innerHTML) {
+                    existingCell.innerHTML = cell.innerHTML;
+                }
+            });
+            row = existing;
+            rowsByName.delete(name);
+        }
+        if (body.rows[index] !== row) {
+            body.insertBefore(row, body.rows[index] || null);
+        }
+    });
+    rowsByName.forEach(function(row) { row.remove(); });
+
+    // Moving a retained row can reset the browser's selection even when its text survives.
+    if (savedSelection && savedSelection.anchorNode.isConnected && savedSelection.focusNode.isConnected) {
+        var anchorNode = savedSelection.anchorNode;
+        var focusNode = savedSelection.focusNode;
+        var anchorLength = anchorNode.nodeType === Node.TEXT_NODE ? anchorNode.length : anchorNode.childNodes.length;
+        var focusLength = focusNode.nodeType === Node.TEXT_NODE ? focusNode.length : focusNode.childNodes.length;
+        if (savedSelection.anchorOffset <= anchorLength && savedSelection.focusOffset <= focusLength
+            && (selection.anchorNode !== anchorNode || selection.anchorOffset !== savedSelection.anchorOffset
+                || selection.focusNode !== focusNode || selection.focusOffset !== savedSelection.focusOffset))
+        {
+            selection.setBaseAndExtent(anchorNode, savedSelection.anchorOffset, focusNode, savedSelection.focusOffset);
+        }
+    }
+}
+
+function fillDataShort(result, generation) {
     if (!result || typeof result !== 'object' || !("TotalTablets" in result)) {
         toggleAlert();
         return false;
     }
     try {
-        updateMoveHistory(result);
+        updateMoveHistory(result, generation);
         if ("TotalTablets" in result) {
             var values = result.RunningTablets + ' of ' + result.TotalTablets;
             if (result.TotalTablets > 0) {
@@ -3853,8 +3985,12 @@ function fillDataShort(result) {
             $('#resourceScatterMemory').html(result.ScatterHtml.Memory);
             $('#resourceScatterNetwork').html(result.ScatterHtml.Network);
 
-            $('#named_resource_rows').html(result.NamedResourceRows);
-            $('#named_resources').prop('hidden', !result.NamedResourceRows);
+            if ("HasNamedResources" in result) {
+                $('#named_resources').prop('hidden', !result.HasNamedResources);
+            }
+            if ("NamedResourceRows" in result && document.getElementById('named_resources').open) {
+                updateNamedResources(result.NamedResourceRows);
+            }
             $('#types .box').attr({role: 'button', tabindex: '0'});
 
             $('#current_balancers > tbody > tr').remove();
@@ -3890,17 +4026,17 @@ function fillDataShort(result) {
     return true;
 }
 
-function onFreshDataShort(result) {
-    fillDataShort(result);
+function onFreshDataShort(result, generation) {
+    fillDataShort(result, generation);
     setTimeout(function(){updateDataShort();}, 500);
 }
 
-function onFreshDataLong(result, pollStateVersion) {
+function onFreshDataLong(result, pollStateVersion, generation) {
     var focus = captureNodeTableFocus();
     var i, nlen;
     try {
         updatingNodes = true;
-        if (!fillDataShort(result)) {
+        if (!fillDataShort(result, generation)) {
             throw new Error('Invalid LandingData response');
         }
         if ("Nodes" in result) {
@@ -3930,10 +4066,10 @@ function onFreshDataLong(result, pollStateVersion) {
                         + '<td></td>'
                         + '<td></td>'
                         + '<td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>'
-                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Toggle node availability" onclick="toggleDown(this,' + node.Id + ')" style="cursor:pointer" class="active-mark glyphicon glyphicon-ok"></span></td>'
-                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Toggle node freeze" onclick="toggleFreeze(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-play"></span></td>'
-                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Kick tablets on this node" onclick="kickNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-transfer"></span></td>'
-                        + '<td style="text-align:center"><span role="button" tabindex="0" title="Drain this node" onclick="drainNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-log-out"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" aria-label="Mark node ' + node.Id + ' down" aria-pressed="false" title="Toggle node availability" onclick="toggleDown(this,' + node.Id + ')" style="cursor:pointer" class="active-mark glyphicon glyphicon-ok"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" aria-label="Freeze node ' + node.Id + '" aria-pressed="false" title="Toggle node freeze" onclick="toggleFreeze(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-play"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" aria-label="Kick tablets on node ' + node.Id + '" title="Kick tablets on this node" onclick="kickNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-transfer"></span></td>'
+                        + '<td style="text-align:center"><span role="button" tabindex="0" aria-label="Drain node ' + node.Id + '" title="Drain this node" onclick="drainNode(this,' + node.Id + ')" style="cursor:pointer" class="glyphicon glyphicon-log-out"></span></td>'
                         + '</tr>').appendTo('#node_table > tbody').get(0);
                     nodeElement.cells[1].innerHTML = nodeMonitoringLink(node);
                     nodeElement.cells[2].textContent = node.DataCenter || '';
@@ -3950,14 +4086,17 @@ function onFreshDataLong(result, pollStateVersion) {
                 if (!element[0].inProgress && pollStateVersion >= (element[0].nodeStateVersion || 0)) {
                     element.toggleClass('glyphicon-ok', !node.Down);
                     element.toggleClass('glyphicon-remove', !!node.Down);
+                    element.attr('aria-pressed', node.Down ? 'true' : 'false');
                 }
                 element = $(nodeElement.cells[15].children[0]);
                 if (!element[0].inProgress && pollStateVersion >= (element[0].nodeStateVersion || 0)) {
                     element.toggleClass('glyphicon-play', !node.Freeze);
                     element.toggleClass('glyphicon-pause', !!node.Freeze);
+                    element.attr('aria-pressed', node.Freeze ? 'true' : 'false');
                 }
                 element = $(nodeElement.cells[17].children[0]);
                 element.toggleClass('blinking', !!node.Drain);
+                updateDrainDescription(element[0]);
                 if (!old_node || old_node.Name != node.Name) {
                     nodeElement.cells[1].innerHTML = nodeMonitoringLink(node);
                 }
@@ -4029,21 +4168,36 @@ function onFreshDataLong(result, pollStateVersion) {
 
 var switchToLong = false;
 
+function namedResourcesQuery() {
+    return '&named_resources=' + (document.getElementById('named_resources').open ? '1' : '0');
+}
+
+document.getElementById('named_resources').addEventListener('toggle', function() {
+    if (this.open) {
+        $.ajax({url: '?TabletID=' + hiveId + '&page=LandingData&named_resources=1',
+            success: function(result){ fillDataShort(result); },
+            error: toggleAlert
+        });
+    }
+});
+
 function updateDataShort() {
     if (switchToLong) {
         updateDataLong();
         return;
     }
-    $.ajax({url: ('?TabletID=' + hiveId + '&page=LandingData' + ($('#rebalance').hasClass('in') ? '&moves=1' : '')),
-        success: function(result){ onFreshDataShort(result); },
+    var generation = rebalanceDialogGeneration;
+    $.ajax({url: ('?TabletID=' + hiveId + '&page=LandingData' + namedResourcesQuery() + (rebalanceDialogVisible ? '&moves=1' : '')),
+        success: function(result){ onFreshDataShort(result, generation); },
         error: function(){ toggleAlert(); setTimeout(updateDataShort, 1000); }
     });
 }
 
 function updateDataLong() {
     var pollStateVersion = nodeStateVersion;
-    $.ajax({url: ('?TabletID=' + hiveId + '&page=LandingData&nodes=1&moves=1'),
-        success: function(result){ onFreshDataLong(result, pollStateVersion); },
+    var generation = rebalanceDialogGeneration;
+    $.ajax({url: ('?TabletID=' + hiveId + '&page=LandingData&nodes=1' + namedResourcesQuery() + (rebalanceDialogVisible ? '&moves=1' : '')),
+        success: function(result){ onFreshDataLong(result, pollStateVersion, generation); },
         error: function(){ toggleAlert(); setTimeout(updateDataLong, 1000); }
     });
 }
@@ -4209,7 +4363,11 @@ public:
         jsonData["AliveNodes"] = aliveNodes;
         jsonData["ResourceTotal"] = GetResourceValuesJson(Self->TotalRawResourceValues);
         jsonData["ResourceVariance"] = GetResourceValuesJson(Self->GetStDevResourceValues());
-        jsonData["NamedResourceRows"] = GetNamedResourceRowsHtml();
+        jsonData["HasNamedResources"] = !Self->NamedResourceRegistry.GetKnownNames().empty();
+        // Missing parameter preserves the legacy LandingData response for existing clients.
+        if (Cgi.Get("named_resources") != "0") {
+            jsonData["NamedResourceRows"] = GetNamedResourceRowsHtml();
+        }
         jsonData["BootQueueSize"] = Self->BootQueue.BootQueue.size();
         jsonData["WaitQueueSize"] = Self->BootQueue.WaitQueue.size();
         jsonData["HiveUptime"] = GetDurationString(TActivationContext::Now() - Self->StartTime());
@@ -4581,6 +4739,7 @@ public:
     TActorId Source;
     TNodeId NodeId = 0;
     bool Wait = true;
+    bool ValidWait = false;
     TActorId WaitActorId;
     bool Ok = true;
 
@@ -4592,13 +4751,13 @@ public:
     {
         auto cgi = GetParams(Event.Get());
         NodeId = FromStringWithDefault<TNodeId>(cgi.Get("node"), NodeId);
-        Wait = FromStringWithDefault(cgi.Get("wait"), Wait);
+        ValidWait = ParseMonWait(cgi, Wait);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_DRAIN_NODE; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
-        if (Event->GetMethod() != HTTP_METHOD_POST || !Self->FindNode(NodeId)) {
+        if (Event->GetMethod() != HTTP_METHOD_POST || !ValidWait || !Self->FindNode(NodeId)) {
             Ok = false;
             return true;
         }
@@ -4885,6 +5044,15 @@ class TTxMonEvent_ReassignTablet : public TTxMonReassignBase {
             response["total"] = tabletsDone;
             return new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false));
         }
+
+        IEventBase* MakeCancelledEvent(ui64 tabletsDone) override {
+            NJson::TJsonValue response;
+            response["success"] = false;
+            response["cancelled"] = true;
+            response["error"] = "Operation interrupted";
+            response["total"] = tabletsDone;
+            return new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false));
+        }
     };
 
     TAutoPtr<NMon::TEvRemoteHttpInfo> Event;
@@ -4970,6 +5138,15 @@ public:
         virtual IEventBase* MakeEvent(bool success, ui64 tabletsDone) override {
             NJson::TJsonValue response;
             response["success"] = success;
+            response["total"] = tabletsDone;
+            return new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false));
+        }
+
+        IEventBase* MakeCancelledEvent(ui64 tabletsDone) override {
+            NJson::TJsonValue response;
+            response["success"] = false;
+            response["cancelled"] = true;
+            response["error"] = "Operation interrupted";
             response["total"] = tabletsDone;
             return new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false));
         }
@@ -5170,7 +5347,9 @@ public:
         , Event(ev->Release())
         , Source(source)
     {
-        Wait = FromStringWithDefault(GetParams(Event.Get()).Get("wait"), Wait);
+        if (!ParseMonWait(GetParams(Event.Get()), Wait)) {
+            Error = "wait must be a boolean when supplied";
+        }
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_INIT_MIGRATION; }
@@ -5180,8 +5359,7 @@ public:
             Error = "Must use POST request";
             return true;
         }
-        if (Self->AreWeRootHive()) {
-            Error = "Cannot migrate to root hive";
+        if (Error) {
             return true;
         }
         auto ev = std::make_unique<TEvHive::TEvInitMigration>();
@@ -5192,11 +5370,33 @@ public:
                 return true;
             }
             try {
-                NProtobufJson::Json2Proto(params, ev->Record);
+                // Null fields are ignored by Json2Proto and could remove the intended filter.
+                const auto validateFields = [](const auto& self, const NJson::TJsonValue& value) -> void {
+                    Y_ENSURE(!value.IsNull(), "InitMigration fields must not be null");
+                    if (value.IsMap()) {
+                        for (const auto& [key, field] : value.GetMap()) {
+                            Y_UNUSED(key);
+                            self(self, field);
+                        }
+                    }
+                };
+                validateFields(validateFields, params);
+                const auto& maxTablets = params["MigrationFilter"]["MaxTabletsToSeize"];
+                if (maxTablets.IsDefined()) {
+                    Y_ENSURE(maxTablets.IsUInteger() && maxTablets.GetUInteger() <= Max<ui32>(),
+                        "MaxTabletsToSeize must be a uint32");
+                }
+                NProtobufJson::TJson2ProtoConfig config;
+                config.SetAllowUnknownFields(false).SetAllowDuplicateJsonKeys(false);
+                NProtobufJson::Json2Proto(Event->ExtendedQuery->GetPostContent(), ev->Record, config);
             } catch (const yexception&) {
-                Error = "Bad request";
+                Error = "Invalid InitMigration body: use MigrationFilter with supported, non-null fields";
                 return true;
             }
+        }
+        if (Self->AreWeRootHive()) {
+            Error = "Cannot migrate to root hive";
+            return true;
         }
         const bool canStart = Self->MigrationState == NKikimrHive::MIGRATION_READY
             || Self->MigrationState == NKikimrHive::MIGRATION_COMPLETE;
@@ -5376,6 +5576,7 @@ public:
     TTabletId TabletId = 0;
     TNodeId NodeId = 0;
     bool Wait = true;
+    bool ValidWait = false;
     bool Accepted = false;
 
     TTxMonEvent_MoveTablet(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
@@ -5387,7 +5588,7 @@ public:
         auto cgi = GetParams(Event.Get());
         TabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), TabletId);
         NodeId = FromStringWithDefault<TNodeId>(cgi.Get("node"), NodeId);
-        Wait = FromStringWithDefault(cgi.Get("wait"), Wait);
+        ValidWait = ParseMonWait(cgi, Wait);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_MOVE_TABLET; }
@@ -5395,6 +5596,10 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Must use POST request"})"));
+            return true;
+        }
+        if (!ValidWait) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"wait must be a boolean when supplied"})"));
             return true;
         }
         TLeaderTabletInfo* tablet = Self->FindTablet(TabletId);
@@ -5456,6 +5661,14 @@ public:
     }
 };
 
+template <class TRecord>
+static NMon::TEvRemoteJsonInfoRes* MakeTabletCommandResult(const TRecord& record) {
+    NJson::TJsonValue response;
+    NJson::ReadJsonTree(TStringBuilder() << record.AsJSON(), &response, true);
+    response["TabletIdString"] = ToString(record.GetTabletID());
+    return new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(response, false));
+}
+
 class TStopTabletWaitActor : public TActor<TStopTabletWaitActor>, public ISubActor {
 public:
     TActorId Source;
@@ -5486,7 +5699,7 @@ public:
     }
 
     void Handle(TEvHive::TEvStopTabletResult::TPtr& result) {
-        Send(Source, new NMon::TEvRemoteJsonInfoRes(TStringBuilder() << result->Get()->Record.AsJSON()));
+        Send(Source, MakeTabletCommandResult(result->Get()->Record));
         PassAway();
     }
 
@@ -5504,6 +5717,7 @@ public:
     const TActorId Source;
     TTabletId TabletId = 0;
     bool Wait = true;
+    bool ValidWait = false;
 
     TTxMonEvent_StopTablet(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
@@ -5513,7 +5727,7 @@ public:
     {
         auto cgi = GetParams(Event.Get());
         TabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), TabletId);
-        Wait = FromStringWithDefault(cgi.Get("wait"), Wait);
+        ValidWait = ParseMonWait(cgi, Wait);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_STOP_TABLET; }
@@ -5521,6 +5735,10 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Must use POST request"})"));
+            return true;
+        }
+        if (!ValidWait) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"wait must be a boolean when supplied"})"));
             return true;
         }
         TLeaderTabletInfo* tablet = Self->FindTablet(TabletId);
@@ -5651,7 +5869,7 @@ public:
     }
 
     void Handle(TEvHive::TEvResumeTabletResult::TPtr& result) {
-        Send(Source, new NMon::TEvRemoteJsonInfoRes(TStringBuilder() << result->Get()->Record.AsJSON()));
+        Send(Source, MakeTabletCommandResult(result->Get()->Record));
         PassAway();
     }
 
@@ -5670,6 +5888,7 @@ public:
     const TActorId Source;
     TTabletId TabletId = 0;
     bool Wait = true;
+    bool ValidWait = false;
 
     TTxMonEvent_ResumeTablet(const TActorId& source, NMon::TEvRemoteHttpInfo::TPtr& ev, TSelf* hive)
         : TBase(hive)
@@ -5679,7 +5898,7 @@ public:
     {
         auto cgi = GetParams(Event.Get());
         TabletId = FromStringWithDefault<TTabletId>(cgi.Get("tablet"), TabletId);
-        Wait = FromStringWithDefault(cgi.Get("wait"), Wait);
+        ValidWait = ParseMonWait(cgi, Wait);
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_MON_RESUME_TABLET; }
@@ -5687,6 +5906,10 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Event->GetMethod() != HTTP_METHOD_POST) {
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"Must use POST request"})"));
+            return true;
+        }
+        if (!ValidWait) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, R"({"error":"wait must be a boolean when supplied"})"));
             return true;
         }
         TLeaderTabletInfo* tablet = Self->FindTablet(TabletId);
@@ -6130,7 +6353,13 @@ public:
         if (Html) {
             TStringStream out;
             RenderHtml(out);
-            ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+            if (Result.Has("error")) {
+                ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, out.Str(), "text/html"));
+            } else {
+                ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+            }
+        } else if (Result.Has("error")) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, NJson::WriteJson(Result, false)));
         } else {
             ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(NJson::WriteJson(Result, false)));
         }
@@ -6354,46 +6583,83 @@ public:
     }
 };
 
-class TUpdateResourcesActor : public TActorBootstrapped<TUpdateResourcesActor> {
+class TTxMonEvent_UpdateResources
+    : public TTransactionBase<THive>
+    , public TLoggedMonTransaction
+{
+    const TActorId Source;
+    const NKikimrHive::TTabletMetrics Metrics;
+    TString Error;
+    TString Status = THttpStatus::BAD_REQUEST;
+
 public:
-    TActorId Source;
-    TActorId Hive;
-    NKikimrHive::TTabletMetrics Metrics;
-
-    static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
-        return NKikimrServices::TActivity::HIVE_MON_REQUEST;
-    }
-
-    TUpdateResourcesActor(const TActorId& source, const TActorId& hive, const NKikimrHive::TTabletMetrics& metrics)
-        : Source(source)
-        , Hive(hive)
+    TTxMonEvent_UpdateResources(NMon::TEvRemoteHttpInfo::TPtr& ev, THive* hive,
+            const NKikimrHive::TTabletMetrics& metrics)
+        : TBase(hive)
+        , TLoggedMonTransaction(ev, hive)
+        , Source(ev->Sender)
         , Metrics(metrics)
     {}
 
-    void HandleTimeout(const TActorContext& ctx) {
-        ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(R"({"error":"Timeout"})"));
-        Die(ctx);
-    }
-
-    void Handle(TEvLocal::TEvTabletMetricsAck::TPtr, const TActorContext& ctx) {
-        ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes("{}"));
-        Die(ctx);
-    }
-
-    STFUNC(StateWork) {
-        switch (ev->GetTypeRewrite()) {
-            HFunc(TEvLocal::TEvTabletMetricsAck, Handle);
-            CFunc(TEvents::TSystem::Wakeup, HandleTimeout);
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        auto* tablet = Self->FindTablet(Metrics.GetTabletID());
+        if (!tablet) {
+            Status = THttpStatus::NOT_FOUND;
+            Error = "Tablet not found";
+            return true;
         }
+        const auto& usage = Metrics.GetResourceUsage();
+        if (!usage.HasCPU() && !usage.HasMemory() && !usage.HasNetwork()) {
+            Error = "Supply at least one of cpu, kv, memory or network";
+            return true;
+        }
+        const auto maximum = tablet->GetResourceMaximumValues();
+        auto validate = [&](bool supplied, ui64 value, EResourceToBalance resource, ui64 limit, TStringBuf name) {
+            if (!supplied) {
+                return true;
+            }
+            if (!tablet->HasAllowedMetric(resource)) {
+                Error = TStringBuilder() << name << " metric is disabled for this tablet type";
+                return false;
+            }
+            if (value > limit) {
+                Error = TStringBuilder() << name << " metric exceeds maximum " << limit;
+                return false;
+            }
+            return true;
+        };
+        if (!validate(usage.HasCPU(), usage.GetCPU(), EResourceToBalance::CPU,
+                std::get<NMetrics::EResource::CPU>(maximum), "cpu")
+            || !validate(usage.HasMemory(), usage.GetMemory(), EResourceToBalance::Memory,
+                std::get<NMetrics::EResource::Memory>(maximum), "memory")
+            || !validate(usage.HasNetwork(), usage.GetNetwork(), EResourceToBalance::Network,
+                std::get<NMetrics::EResource::Network>(maximum), "network"))
+        {
+            return true;
+        }
+
+        // Manual updates use the tablet's node limits without impersonating a Local report.
+        tablet->UpdateResourceUsage(usage);
+        Self->EnqueueUpdateMetrics(tablet);
+
+        NIceDb::TNiceDb db(txc.DB);
+        NJson::TJsonValue operation;
+        operation["Command"] = "UpdateResources";
+        operation["Phase"] = "Completed";
+        operation["Tablet"] = Metrics.GetTabletID();
+        operation["Metrics"] = Metrics.ShortDebugString();
+        WriteOperation(db, operation, "Hive UI: tablet resource usage updated");
+        return true;
     }
 
-    void Bootstrap(const TActorContext& ctx) {
-        TAutoPtr<TEvHive::TEvTabletMetrics> event(new TEvHive::TEvTabletMetrics());
-        auto& record = event->Record;
-        auto& metrics = *record.AddTabletMetrics();
-        metrics = Metrics;
-        ctx.Send(Hive, event.Release());
-        Become(&TUpdateResourcesActor::StateWork, ctx, TDuration::MilliSeconds(30), new TEvents::TEvWakeup());
+    void Complete(const TActorContext& ctx) override {
+        if (Error) {
+            NJson::TJsonValue response;
+            response["error"] = Error;
+            ctx.Send(Source, MakeRawHttpEvent(Status, NJson::WriteJson(response, false)));
+        } else {
+            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes("{}"));
+        }
     }
 };
 
@@ -6464,7 +6730,7 @@ private:
 public:
     void Bootstrap(const TActorContext& ctx) {
         ctx.Send(Hive->SelfId(), Event.Release());
-        Become(&TThis::StateWork, ctx, TDuration::Seconds(30), new TEvents::TEvWakeup());
+        Become(&TThis::StateWork, ctx, TDuration::Seconds(30), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 };
 
@@ -7077,11 +7343,12 @@ public:
         out << "</head>";
         out << "<body>";
         out << GetHivePagesLine(Self->TabletID(), Event.Get());
+        const TString maxParam = GetParams(Event.Get()).Has("max") ? "&max=" + ToString(MaxCount) : TString();
         out << "<p>Recent events kept in memory since Hive start: last " << THive::RECENT_NODE_EVENTS_SIZE << " node events and last "
             << THive::RECENT_TABLET_EVENTS_SIZE << " tablet events, merged by time. "
-            << "Filter: <a href='?TabletID=" << Self->TabletID() << "&page=Events'>all</a> | "
-            << "<a href='?TabletID=" << Self->TabletID() << "&page=Events&kind=node'>nodes</a> | "
-            << "<a href='?TabletID=" << Self->TabletID() << "&page=Events&kind=tablet'>tablets</a>. "
+            << "Filter: <a href='?TabletID=" << Self->TabletID() << "&page=Events" << maxParam << "'>all</a> | "
+            << "<a href='?TabletID=" << Self->TabletID() << "&page=Events&kind=node" << maxParam << "'>nodes</a> | "
+            << "<a href='?TabletID=" << Self->TabletID() << "&page=Events&kind=tablet" << maxParam << "'>tablets</a>. "
             << "Click a node or tablet for its info and full history. Add &format=json for machine-readable output.</p>";
         out << "<table class='table simple-table2'>";
         out << "<thead>";
@@ -7293,7 +7560,11 @@ public:
             }
             TStringStream out;
             NJson::WriteJson(&out, &json);
-            ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(out.Str()));
+            if (node == nullptr) {
+                ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, out.Str()));
+            } else {
+                ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes(out.Str()));
+            }
             return true;
         }
         TStringStream out;
@@ -7321,9 +7592,11 @@ document.querySelectorAll('#node-pages a').forEach(function(link) {
     link.setAttribute('href', nodeMonitoringUrl(link.getAttribute('href')));
 });
 </script>)___";
+            const TString tabletsParam = GetParams(Event.Get()).Has("tablets") ? "&tablets=" + ToString(MaxTablets) : TString();
             out << GetHivePagesLine(Self->TabletID(), Event.Get(), TStringBuilder()
                 << "<a href='?TabletID=" << Self->TabletID() << "&page=Events&kind=node'>All recent node events</a>"
-                << " | <a href='?TabletID=" << Self->TabletID() << "&page=NodeInfo&node=" << NodeId << "&format=json'>JSON</a>");
+                << " | <a href='?TabletID=" << Self->TabletID() << "&page=NodeInfo&node=" << NodeId
+                << "&format=json" << tabletsParam << "'>JSON</a>");
             out << "<table class='table simple-table2'>";
             out << "<tbody>";
             for (const auto& [name, value] : CollectInfo(*node)) {
@@ -7370,7 +7643,11 @@ document.querySelectorAll('#node-pages a').forEach(function(link) {
             out << "</table>";
         }
         out << "</body>";
-        ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+        if (node == nullptr) {
+            ctx.Send(Source, MakeRawHttpEvent(THttpStatus::NOT_FOUND, out.Str(), "text/html"));
+        } else {
+            ctx.Send(Source, new NMon::TEvRemoteHttpInfoRes(out.Str()));
+        }
         return true;
     }
 
@@ -7426,7 +7703,9 @@ public:
                     SetFreeze requires freeze. MoveData defaults to dryRun=0 and wait=0 when omitted.
                     StopDomain defaults to stop=1 when omitted.</p>
                 <p id="migrationHelp" style="display:none">InitMigration sends JSON. To filter the migration,
-                    add a custom parameter named MigrationFilter with a JSON object as its value.</p>
+                    add a custom parameter named MigrationFilter with a JSON object as its value.
+                    Supported fields: FilterDomain (SchemeShard and PathId), NewOwnerID,
+                    MaxTabletsToSeize and WaitForTabletsToRise. Leave it empty for an unfiltered request.</p>
             </div>
         )";
 
@@ -7440,6 +7719,9 @@ public:
         out << R"(
             <div class="form-group">
                 <label>Custom params</label>
+                <p>Use Operation type (or Other...) to choose the command. Custom parameter names must be unique
+                    and cannot replace page, TabletID or a filled field above. Leave an optional field blank
+                    to supply it as a custom parameter.</p>
                 <div id="keyValuePairs">
                     <div class="key-value-pair">
                         <input type="text" name="key[]" placeholder="key">
@@ -7496,14 +7778,38 @@ public:
                     button.parentElement.remove();
                 }
 
+                function getManualResponseError(xhr) {
+                    let response = xhr.responseJSON;
+                    if (response === undefined && xhr.responseText) {
+                        try {
+                            response = JSON.parse(xhr.responseText);
+                        } catch (error) {
+                            const contentType = xhr.getResponseHeader('Content-Type') || '';
+                            return /\bjson\b/i.test(contentType) ? 'Invalid JSON response' : '';
+                        }
+                    }
+                    if (!response || typeof response !== 'object') {
+                        return '';
+                    }
+
+                    if (response.error) {
+                        return typeof response.error === 'string' ? response.error : 'Request failed: ' + xhr.responseText;
+                    }
+                    const status = String(response.status || '').toLowerCase();
+                    if (response.success === false || ['error', 'failed', 'failure', 'not_started'].includes(status)) {
+                        return 'Request failed: ' + xhr.responseText;
+                    }
+                    return '';
+                }
+
                 function prepareAndSubmit() {
                     const form = document.getElementById('dynamicForm');
                     const formData = new FormData(form);
-                    const data = {};
+                    const data = Object.create(null);
                     data['TabletID'] = hiveId;
 
                     for (let [key, value] of formData.entries()) {
-                        if (key === 'key[]' || key === 'value[]') {
+                        if (key === 'key[]' || key === 'value[]' || key === 'custom_page') {
                             continue;
                         }
 
@@ -7514,16 +7820,27 @@ public:
                             } else {
                                 data[key] = value;
                             }
-                        } else if (key !== 'wait' || value !== '') {
+                        } else if (value !== '') {
                             data[key] = value;
                         }
                     }
                     const keys = formData.getAll('key[]');
                     const values = formData.getAll('value[]');
+                    const usedKeys = new Set([...Object.keys(data), 'page', 'TabletID', 'custom_page']);
 
                     for (let i = 0; i < keys.length; i++) {
-                        if (keys[i].trim()) {
-                            data[keys[i]] = values[i];
+                        const key = keys[i];
+                        if (usedKeys.has(key)) {
+                            alert('Duplicate or reserved parameter: ' + key + '. Use the operation or field above, or remove the duplicate custom parameter.');
+                            return;
+                        }
+                        if (data.page === 'InitMigration' && values[i] !== '' && !['MigrationFilter', 'wait'].includes(key)) {
+                            alert('Unsupported InitMigration parameter: ' + (key || '(empty key)') + '. Use MigrationFilter for the filter.');
+                            return;
+                        }
+                        if (key.trim()) {
+                            usedKeys.add(key);
+                            data[key] = values[i];
                         }
                     }
                     sendPostRequest(data);
@@ -7538,20 +7855,29 @@ public:
                         url: ('?TabletID=' + hiveId),
                         method: 'POST',
                         data: data,
-                        dataType: 'json',
+                        dataType: 'text',
                         success: function(d, textStatus, xhr) {
-                            alert(xhr.responseText);
+                            alert(getManualResponseError(xhr) || xhr.responseText);
                         },
                         error: function(xhr) {
-                            const response = xhr.responseJSON;
-                            alert(response && response.error ? response.error : 'Request failed (HTTP ' + xhr.status + ')');
+                            alert(getManualResponseError(xhr) || 'Request failed (HTTP ' + xhr.status + ')');
                         },
                         complete: function() {
                             setManualRequestInFlight(false);
                         }
                     };
                     if (data.page === 'InitMigration') {
-                        options.url = '?' + $.param({TabletID: hiveId, page: data.page, wait: data.wait});
+                        for (const [key, value] of Object.entries(data)) {
+                            if (!['TabletID', 'page', 'wait', 'MigrationFilter'].includes(key) && value !== '') {
+                                alert('Unsupported InitMigration parameter: ' + key + '. Use MigrationFilter for the filter.');
+                                return;
+                            }
+                        }
+                        const query = {TabletID: hiveId, page: data.page};
+                        if (Object.hasOwn(data, 'wait')) {
+                            query.wait = data.wait;
+                        }
+                        options.url = '?' + $.param(query);
                         options.contentType = 'application/json';
                         options.data = '{}';
                         if (data.MigrationFilter) {
@@ -7810,13 +8136,7 @@ void THive::CreateEvMonitoring(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorCo
                 {"logPrefix", GetLogPrefix()},
                 {"user", GetMonUserForLog(httpInfo)},
                 {"metrics", metrics.ShortDebugString()});
-            NJson::TJsonValue operation;
-            operation["Command"] = "UpdateResources";
-            operation["Phase"] = "Requested";
-            operation["Tablet"] = tabletId;
-            operation["Metrics"] = metrics.ShortDebugString();
-            Execute(new TTxMonEvent_ActorRequest(ev, this,
-                new TUpdateResourcesActor(ev->Sender, SelfId(), metrics), std::move(operation)), ctx);
+            Execute(new TTxMonEvent_UpdateResources(ev, this, metrics), ctx);
             return;
         }
         ctx.Send(ev->Sender, MakeRawHttpEvent(THttpStatus::NOT_FOUND, R"({"error":"Tablet not found"})"));

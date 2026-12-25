@@ -1254,6 +1254,43 @@ namespace NKikimr {
         Mon->CountEvent(GetRequestType(), ev, type);
     }
 
+    void TBlobStorageGroupRequestActor::SampleRecoveryEpochs(NKikimrBlobStorage::EVDiskQueueId queueId) {
+        for (auto *vdisk : GroupQueues->DisksByOrderNumber) {
+            const auto& flowRecord = vdisk->Queues.FlowRecordForQueueId(queueId);
+            RecoveryEpochs.push_back(flowRecord ? flowRecord->RecoveryEpoch.load(std::memory_order_acquire) : 0);
+        }
+    }
+
+    // Counts the successful replies that can't be relied on together with the others: the VDisk could have supplied a baseline
+    // to a peer recovering lost data before applying the request. This doesn't affect the outcome of the request.
+    void TBlobStorageGroupRequestActor::CompareRecoveryEpoch(const IEventBase& ev) {
+        auto compare = [&](const auto& record) {
+            if (record.GetStatus() != NKikimrProto::OK && record.GetStatus() != NKikimrProto::ALREADY) {
+                return;
+            }
+            const TVDiskIdShort vdiskId(VDiskIDFromVDiskID(record.GetVDiskID()));
+            const ui64 sampled = RecoveryEpochs[Info->GetOrderNumber(vdiskId)];
+            const ui64 received = record.GetRecoveryEpoch();
+            if (!sampled || !received) {
+                ++*Mon->NodeMon->RecoveryEpochUnknown;
+            } else if (sampled != received) {
+                ++*Mon->NodeMon->RecoveryEpochMismatches;
+                DSP_LOG_INFO_S("DSR20", "RecoveryEpoch mismatch VDiskId# " << vdiskId << " sampled# " << sampled
+                    << " received# " << received);
+            }
+        };
+
+        switch (ev.Type()) {
+#define XX(T) case TEvBlobStorage::T::EventType: return compare(static_cast<const TEvBlobStorage::T&>(ev).Record);
+            XX(TEvVPutResult)
+            XX(TEvVMultiPutResult)
+            XX(TEvVGetResult)
+            XX(TEvVBlockResult)
+            XX(TEvVCollectGarbageResult)
+#undef XX
+        }
+    }
+
     void TBlobStorageGroupRequestActor::SendToQueue(std::unique_ptr<IEventBase> event, ui64 cookie, bool timeStatsEnabled,
             const TReplicationQueues* replicationQueues) {
         const ui32 type = event->Type();
@@ -1336,6 +1373,10 @@ namespace NKikimr {
             default: Y_ABORT_S("unexpected VDisk request Type# " << Sprintf("0x%08" PRIx32, type));
         }
 
+        if (TrackRecoveryEpochs && RecoveryEpochs.empty()) {
+            SampleRecoveryEpochs(queueId);
+        }
+
         if (replicationQueues) {
             Y_DEBUG_ABORT_UNLESS(type == TEvBlobStorage::EvVGet && queueId == NKikimrBlobStorage::GetAsyncRead);
             // The VDisk scheduler can stop its queues independently of the group proxy.
@@ -1352,6 +1393,9 @@ namespace NKikimr {
         Y_ABORT_UNLESS(RequestsInFlight);
         --RequestsInFlight;
         CountEvent(ev, ev->Type());
+        if (TrackRecoveryEpochs) {
+            CompareRecoveryEpoch(*ev);
+        }
         CheckPostponedQueue();
     }
 

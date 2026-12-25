@@ -26,6 +26,10 @@ def error(status: int, text: str) -> ydb_operation_pb2.Operation:
 
 def unpack(operation: ydb_operation_pb2.Operation, result_cls) -> typing.Any:
     """Test helper: the typed result of a successful operation."""
+    if not operation.ready:
+        raise ValueError("operation is not ready")
+    if operation.status != SUCCESS:
+        raise ValueError("operation failed with status %s" % operation.status)
     result = result_cls()
     if not operation.result.Unpack(result):
         raise ValueError("operation result is not a %s" % result_cls.DESCRIPTOR.full_name)

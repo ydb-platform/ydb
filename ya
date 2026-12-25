@@ -31,6 +31,8 @@ def add_stage_start_to_environ(stage_name):
 
 RETRIES = 5
 HASH_PREFIX = 10
+DEFAULT_LAUNCH_SOURCE = 'classic'
+LAUNCH_SOURCES = (DEFAULT_LAUNCH_SOURCE, 'launcher', 'unknown')
 
 # Matches devtools/ya/core/error/__init__.py ExitCodes.INFRASTRUCTURE_ERROR
 YA_BIN_DOWNLOAD_ERROR_EXIT_CODE = 12
@@ -46,33 +48,33 @@ REGISTRY_ENDPOINT = os.environ.get("YA_REGISTRY_ENDPOINT", "https://devtools-reg
 PLATFORM_MAP = {
     "data": {
         "win32": {
-            "md5": "bc91ac553effb9f63792145ab30684c4",
+            "md5": "3ca7577fcd1b70b5f66f46420a40c41d",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/14584100173"
+                f"{REGISTRY_ENDPOINT}/14624685937"
             ]
         },
         "darwin": {
-            "md5": "4f5e8fde3ebffa759419fc3faffddf44",
+            "md5": "3c0d60e4e56ba8e70b012fa17bf7a557",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/14584098798"
+                f"{REGISTRY_ENDPOINT}/14624682118"
             ]
         },
         "darwin-arm64": {
-            "md5": "7d1a106319c199df1b2f0b028429b675",
+            "md5": "eae0cce22f20f63925a1ffbc78aa7ed8",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/14584097104"
+                f"{REGISTRY_ENDPOINT}/14624678667"
             ]
         },
         "linux-aarch64": {
-            "md5": "30483daed80a3118a6c6f9a4a9235396",
+            "md5": "ef66f3c809228117cb05d5ac832a3310",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/14584095213"
+                f"{REGISTRY_ENDPOINT}/14624674748"
             ]
         },
         "linux": {
-            "md5": "abd275e19cd7538cf2931e72a2b1f1ab",
+            "md5": "b8dbb688a6c6c1dbb303a835a676f5e8",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/14584101484"
+                f"{REGISTRY_ENDPOINT}/14624689768"
             ]
         }
     }
@@ -326,6 +328,13 @@ def _mine_repo_root():
     return os.path.dirname(os.path.realpath(__file__))
 
 
+def _launch_source(ya_path):
+    source = getattr(sys, '_xoptions', {}).get('ya_launch_source')
+    if source not in LAUNCH_SOURCES:
+        source = DEFAULT_LAUNCH_SOURCE
+    return source + ':' + os.path.abspath(ya_path)
+
+
 def main():
     if not os.path.exists(TOOLS_DIR):
         os.makedirs(TOOLS_DIR)
@@ -369,6 +378,7 @@ def main():
     ya_path = str(os.path.join(ya_dir, ya_name))
 
     env = os.environ.copy()
+    env['YA_LAUNCH_SOURCE'] = _launch_source(ya_path)
     if 'YA_SOURCE_ROOT' not in env:
         src_root = _mine_repo_root()
         if src_root is not None:

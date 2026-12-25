@@ -79,12 +79,12 @@ struct TCpuLimitFixture {
         settings.TotalCpuLimitPercentPerNode = limitPercent;
         settings.TotalCpuGuaranteePercentPerNode = guaranteePercent;
         settings.TotalMemoryLimitPercentPerNode = 30;
-        Runtime.Send(new IEventHandle(Service, Sender, new NScheduler::TEvAddPool("db", poolId, settings)));
+        Runtime.Send(IEventHandle::Create(Service, Sender, NActors::NewEvent<NScheduler::TEvAddPool>("db", poolId, settings)));
     }
 
     void Tick(float cpu) {
         Stats->Potential = cpu;
-        Runtime.Send(new IEventHandle(Service, Sender, new NActors::TEvents::TEvWakeup()));
+        Runtime.Send(IEventHandle::Create(Service, Sender, NActors::NewEvent<NActors::TEvents::TEvWakeup>()));
     }
 
     NScheduler::NHdrf::NDynamic::TQueryPtr AddDemand(const TString& poolId, ui64 queryId, ui64 demand) {
@@ -105,7 +105,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         TCpuLimitFixture f;
         f.AddPool("a", 50, 50);
         f.AddPool("b", 50, 50);
-        f.Runtime.Send(new IEventHandle(f.Service, f.Sender, new NMemory::TEvConsumerLimit(1000_MB)));
+        f.Runtime.Send(IEventHandle::Create(f.Service, f.Sender, NActors::NewEvent<NMemory::TEvConsumerLimit>(1000_MB)));
         auto a = f.AddDemand("a", 1, 8);
         auto b = f.AddDemand("b", 2, 8);
         for (ui64 cpu : {8, 4, 2, 8}) {
@@ -183,8 +183,8 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
 
         NResourcePool::TPoolSettings settings;
         settings.TotalCpuLimitPercentPerNode = 12.5;
-        f.Runtime.Send(new IEventHandle(f.Service, f.Sender,
-            new NWorkloadManager::TEvUpdatePoolInfo("db", "pool", settings, std::nullopt)));
+        f.Runtime.Send(IEventHandle::Create(f.Service, f.Sender,
+            NActors::NewEvent<NWorkloadManager::TEvUpdatePoolInfo>("db", "pool", settings, std::nullopt)));
         f.Tick(8);
         const auto wakeupA = grabWakeup(workerA);
         const auto wakeupB = grabWakeup(workerB);
@@ -234,18 +234,18 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         f.Tick(8);
         UNIT_ASSERT(!a->GetConfiguredAttributes().CpuGuarantee);
         UNIT_ASSERT_VALUES_EQUAL(a->GetConfiguredAttributes().GetCpuLimit(), 8);
-        f.Runtime.Send(new IEventHandle(f.Service, f.Sender, new NMemory::TEvConsumerLimit(500_MB)));
+        f.Runtime.Send(IEventHandle::Create(f.Service, f.Sender, NActors::NewEvent<NMemory::TEvConsumerLimit>(500_MB)));
         UNIT_ASSERT_VALUES_EQUAL(a->GetConfiguredAttributes().GetMemoryLimit(), 150_MB);
         for (int i = 0; i < 2; ++i) {
-            f.Runtime.Send(new IEventHandle(f.Service, f.Sender,
-                new NWorkloadManager::TEvUpdatePoolInfo("db", "b", std::nullopt, std::nullopt)));
+            f.Runtime.Send(IEventHandle::Create(f.Service, f.Sender,
+                NActors::NewEvent<NWorkloadManager::TEvUpdatePoolInfo>("db", "b", std::nullopt, std::nullopt)));
         }
         UNIT_ASSERT_VALUES_EQUAL(a->GetConfiguredAttributes().GetCpuGuarantee(), 4);
         f.Tick(4);
         UNIT_ASSERT(!f.Scheduler->GetStaticTree()->GetDatabase("db")->GetPool("b"));
         UNIT_ASSERT_VALUES_EQUAL(a->GetConfiguredAttributes().GetCpuGuarantee(), 2);
-        f.Runtime.Send(new IEventHandle(f.Service, f.Sender,
-            new NWorkloadManager::TEvUpdatePoolInfo("db", "a", NResourcePool::TPoolSettings(), std::nullopt)));
+        f.Runtime.Send(IEventHandle::Create(f.Service, f.Sender,
+            NActors::NewEvent<NWorkloadManager::TEvUpdatePoolInfo>("db", "a", NResourcePool::TPoolSettings(), std::nullopt)));
         f.Tick(8);
         UNIT_ASSERT(!a->GetConfiguredAttributes().CpuLimit);
         UNIT_ASSERT(!a->GetConfiguredAttributes().CpuGuarantee);
@@ -266,18 +266,18 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         const auto sender = runtime.AllocateEdgeActor();
 
         const auto initial = scheduler->GetStaticTree();
-        auto* badDb = new NScheduler::TEvAddDatabase("invalid");
+        auto* badDb = NActors::NewEvent<NScheduler::TEvAddDatabase>("invalid");
         badDb->Weight = -1;
-        runtime.Send(new IEventHandle(service, sender, badDb));
-        auto* badPool = new NScheduler::TEvAddPool("db", "pool");
+        runtime.Send(IEventHandle::Create(service, sender, badDb));
+        auto* badPool = NActors::NewEvent<NScheduler::TEvAddPool>("db", "pool");
         badPool->Weight = 0;
-        runtime.Send(new IEventHandle(service, sender, badPool));
+        runtime.Send(IEventHandle::Create(service, sender, badPool));
         UNIT_ASSERT(scheduler->GetStaticTree() == initial);
 
         NResourcePool::TPoolSettings settings;
         settings.TotalCpuLimitPercentPerNode = 50;
         settings.TotalMemoryLimitPercentPerNode = 30;
-        runtime.Send(new IEventHandle(service, sender, new NScheduler::TEvAddPool("db", "pool", settings)));
+        runtime.Send(IEventHandle::Create(service, sender, NActors::NewEvent<NScheduler::TEvAddPool>("db", "pool", settings)));
         const auto accepted = scheduler->GetStaticTree();
         UNIT_ASSERT(!accepted->GetDatabase("invalid"));
         const auto pool = scheduler->GetOrCreateMemoryPool("db", "pool");
@@ -285,10 +285,10 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
 
         settings.TotalCpuLimitPercentPerNode = 101;
         settings.TotalMemoryLimitPercentPerNode = 75;
-        runtime.Send(new IEventHandle(service, sender,
-            new NWorkloadManager::TEvUpdatePoolInfo("db", "pool", settings, std::nullopt)));
+        runtime.Send(IEventHandle::Create(service, sender,
+            NActors::NewEvent<NWorkloadManager::TEvUpdatePoolInfo>("db", "pool", settings, std::nullopt)));
         UNIT_ASSERT(scheduler->GetStaticTree() == accepted);
-        runtime.Send(new IEventHandle(service, memory, new NMemory::TEvConsumerLimit(1000_MB)));
+        runtime.Send(IEventHandle::Create(service, memory, NActors::NewEvent<NMemory::TEvConsumerLimit>(1000_MB)));
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetMemoryLimit(), 300_MB);
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetReadLimit(), TDuration::MilliSeconds(500));
     }
@@ -305,9 +305,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         runtime.GrabEdgeEvent<NMemory::TEvConsumerRegister>(memory);
         const auto sender = runtime.AllocateEdgeActor();
         auto add = [&](double weight) {
-            auto ev = MakeHolder<NScheduler::TEvAddDatabase>("db");
+            auto ev = NActors::MakeEventUnique<NScheduler::TEvAddDatabase>("db");
             ev->Weight = weight;
-            runtime.Send(new IEventHandle(service, sender, ev.Release()));
+            runtime.Send(IEventHandle::Create(service, sender, ev.release()));
             return scheduler->GetStaticTree();
         };
         const auto first = add(1);
@@ -336,24 +336,24 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->DatabaseId, "db");
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->PoolId, poolId);
         };
-        runtime.Send(new IEventHandle(service, sender, new NScheduler::TEvAddPool("db", poolId)), 0, true);
+        runtime.Send(IEventHandle::Create(service, sender, NActors::NewEvent<NScheduler::TEvAddPool>("db", poolId)), 0, true);
         expectSubscription();
         auto remove = [&] {
-            runtime.Send(new IEventHandle(service, wm,
-                new NWorkloadManager::TEvUpdatePoolInfo("db", poolId, std::nullopt, std::nullopt)));
+            runtime.Send(IEventHandle::Create(service, wm,
+                NActors::NewEvent<NWorkloadManager::TEvUpdatePoolInfo>("db", poolId, std::nullopt, std::nullopt)));
         };
         remove();
         expectSubscription();
         remove();
         UNIT_ASSERT(!scheduler->GetStaticTree()->GetDatabase("db")->GetPool(poolId));
 
-        auto add = MakeHolder<NScheduler::TEvAddQuery>();
+        auto add = THolder(NActors::NewEvent<NScheduler::TEvAddQuery>());
         add->DatabaseId = "db";
         if (!DefaultPool) {
             add->PoolId = poolId;
         }
         add->QueryId = 42;
-        runtime.Send(new IEventHandle(service, sender, add.Release()), 0, true);
+        runtime.Send(IEventHandle::Create(service, sender, add.Release()), 0, true);
         auto response = runtime.GrabEdgeEvent<NScheduler::TEvQueryResponse>(sender);
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 42);
         UNIT_ASSERT(response->Get()->Query);
@@ -393,14 +393,14 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
             const auto sender = runtime.AllocateEdgeActor();
             NResourcePool::TPoolSettings settings;
             settings.TotalMemoryLimitPercentPerNode = 30;
-            runtime.Send(new IEventHandle(service, sender, new NScheduler::TEvAddPool("db", "pool", settings)), 0, true);
+            runtime.Send(IEventHandle::Create(service, sender, NActors::NewEvent<NScheduler::TEvAddPool>("db", "pool", settings)), 0, true);
 
             auto registerQuery = [&](ui64 id) {
-                auto event = MakeHolder<NScheduler::TEvAddQuery>();
+                auto event = NActors::MakeEventUnique<NScheduler::TEvAddQuery>();
                 event->DatabaseId = "db";
                 event->PoolId = "pool";
                 event->QueryId = id;
-                runtime.Send(new IEventHandle(service, sender, event.Release(), 0, id), 0, true);
+                runtime.Send(IEventHandle::Create(service, sender, event.release(), 0, id), 0, true);
                 return runtime.GrabEdgeEvent<NScheduler::TEvQueryResponse>(sender)->Get()->Query;
             };
 
@@ -487,7 +487,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
             runtime.Send(manager, executer, start.Release(), 1, true);
             auto request = runtime.GrabEdgeEvent<NScheduler::TEvAddQuery>(schedulerActor);
             state->MarkRequestAsCancelled(executer);
-            auto response = MakeHolder<NScheduler::TEvQueryResponse>();
+            auto response = THolder(NActors::NewEvent<NScheduler::TEvQueryResponse>());
             if (Enabled) {
                 response->Query = scheduler.AddOrUpdateQuery("database", "pool", 42);
                 if (canonical) {
@@ -496,8 +496,8 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
                     canonical = response->Query;
                 }
             }
-            runtime.Send(new IEventHandle(manager, schedulerActor, response.Release(), 0, request->Cookie));
-            runtime.Schedule(new IEventHandle(executer, {}, new TEvents::TEvWakeup()), TDuration::Seconds(2), 1);
+            runtime.Send(IEventHandle::Create(manager, schedulerActor, response.Release(), 0, request->Cookie));
+            runtime.Schedule(IEventHandle::Create(executer, {}, NActors::NewEvent<TEvents::TEvWakeup>()), TDuration::Seconds(2), 1);
             auto reply = runtime.GrabEdgeEvent<TEvKqpNode::TEvStartKqpTasksResponse>(executer, TDuration::Seconds(1));
             UNIT_ASSERT_C(reply, "Cancelled Start did not reply to the remote executor");
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.NotStartedTasksSize(), 1);
@@ -515,7 +515,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
                 UNIT_ASSERT(!canonical->GetParent()->GetQuery(42));
                 UNIT_ASSERT(!scheduler.RemoveQuery(42));
             }
-            runtime.Schedule(new IEventHandle(schedulerActor, {}, new TEvents::TEvWakeup()), TDuration::MilliSeconds(2));
+            runtime.Schedule(IEventHandle::Create(schedulerActor, {}, NActors::NewEvent<TEvents::TEvWakeup>()), TDuration::MilliSeconds(2));
             UNIT_ASSERT(!runtime.GrabEdgeEvent<NScheduler::TEvRemoveQuery>(schedulerActor, TDuration::MilliSeconds(1)));
         }
     }
@@ -545,7 +545,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         ui64 count = 0;
         UNIT_ASSERT(state.UpdateRequest(executer, 42, query, TInstant::Now(), {}, tasks, count));
         runtime.RunCall([&] { state.OnTaskFinished(42, executer, 1, true); return true; });
-        runtime.Schedule(new IEventHandle(schedulerActor, {}, new TEvents::TEvWakeup()), TDuration::MilliSeconds(2));
+        runtime.Schedule(IEventHandle::Create(schedulerActor, {}, NActors::NewEvent<TEvents::TEvWakeup>()), TDuration::MilliSeconds(2));
         UNIT_ASSERT(!runtime.GrabEdgeEvent<NScheduler::TEvRemoveQuery>(schedulerActor, TDuration::MilliSeconds(1)));
         runtime.RunCall([&] { state.OnTaskFinished(42, executer, 2, true); return true; });
         auto remove = runtime.GrabEdgeEvent<NScheduler::TEvRemoveQuery>(schedulerActor);
@@ -647,7 +647,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         };
 
         auto recorder = MakeIntrusive<TRecorder>();
-        runtime.Send(new IEventHandle(service, memoryController, new NMemory::TEvConsumerRegistered(recorder)));
+        runtime.Send(IEventHandle::Create(service, memoryController, NActors::NewEvent<NMemory::TEvConsumerRegistered>(recorder)));
 
         NScheduler::TSchedulableMemory memory(scheduler->GetOrCreateMemoryPool("db", "pool"));
 
@@ -693,7 +693,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         poolSettings.TotalMemoryLimitPercentPerNode = 30;
         poolSettings.TotalCpuLimitPercentPerNode = 50;
         const TActorId sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(service, sender, new NScheduler::TEvAddPool("db", "pool", poolSettings)));
+        runtime.Send(IEventHandle::Create(service, sender, NActors::NewEvent<NScheduler::TEvAddPool>("db", "pool", poolSettings)));
         runtime.SimulateSleep(TDuration::MilliSeconds(10));
 
         auto pool = scheduler->GetOrCreateMemoryPool("db", "pool");
@@ -701,28 +701,28 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         UNIT_ASSERT_LT(pool->GetConfiguredAttributes().GetCpuLimit(), NScheduler::NHdrf::Infinity());
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetReadLimit(), TDuration::MilliSeconds(500));
 
-        runtime.Send(new IEventHandle(service, memoryController, new NMemory::TEvConsumerLimit(500_MB)));
+        runtime.Send(IEventHandle::Create(service, memoryController, NActors::NewEvent<NMemory::TEvConsumerLimit>(500_MB)));
         runtime.SimulateSleep(TDuration::MilliSeconds(10));
 
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryLimit(), 500_MB);
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetMemoryLimit(), 150_MB);
 
         // Adding an already registered pool without settings must retain its limits.
-        runtime.Send(new IEventHandle(service, sender, new NScheduler::TEvAddPool("db", "pool")));
+        runtime.Send(IEventHandle::Create(service, sender, NActors::NewEvent<NScheduler::TEvAddPool>("db", "pool")));
         runtime.SimulateSleep(TDuration::MilliSeconds(10));
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetMemoryLimit(), 150_MB);
         UNIT_ASSERT_LT(pool->GetConfiguredAttributes().GetCpuLimit(), NScheduler::NHdrf::Infinity());
 
         // the settings are reset in the config of the pool: the limits are removed, the memory one doesn't follow the
         // total limit anymore
-        runtime.Send(new IEventHandle(service, sender,
-            new NWorkloadManager::TEvUpdatePoolInfo("db", "pool", NResourcePool::TPoolSettings(), std::nullopt)));
+        runtime.Send(IEventHandle::Create(service, sender,
+            NActors::NewEvent<NWorkloadManager::TEvUpdatePoolInfo>("db", "pool", NResourcePool::TPoolSettings(), std::nullopt)));
         runtime.SimulateSleep(TDuration::MilliSeconds(10));
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetMemoryLimit(), NScheduler::NHdrf::Infinity());
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetCpuLimit(), NScheduler::NHdrf::Infinity());
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetReadLimit(), TDuration::Seconds(1));
 
-        runtime.Send(new IEventHandle(service, memoryController, new NMemory::TEvConsumerLimit(400_MB)));
+        runtime.Send(IEventHandle::Create(service, memoryController, NActors::NewEvent<NMemory::TEvConsumerLimit>(400_MB)));
         runtime.SimulateSleep(TDuration::MilliSeconds(10));
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryLimit(), 400_MB);
         UNIT_ASSERT_VALUES_EQUAL(pool->GetConfiguredAttributes().GetMemoryLimit(), NScheduler::NHdrf::Infinity());
@@ -816,13 +816,13 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         NResourcePool::TPoolSettings poolSettings;
         poolSettings.TotalMemoryLimitPercentPerNode = 30;
         const TActorId sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(service, sender, new NScheduler::TEvAddPool("db", "pool", poolSettings)), 0, true);
+        runtime.Send(IEventHandle::Create(service, sender, NActors::NewEvent<NScheduler::TEvAddPool>("db", "pool", poolSettings)), 0, true);
 
-        auto addQuery = MakeHolder<NScheduler::TEvAddQuery>();
+        auto addQuery = NActors::MakeEventUnique<NScheduler::TEvAddQuery>();
         addQuery->DatabaseId = "db";
         addQuery->PoolId = "pool";
         addQuery->QueryId = 1;
-        runtime.Send(new IEventHandle(service, sender, addQuery.Release(), 0, 1), 0, true);
+        runtime.Send(IEventHandle::Create(service, sender, addQuery.release(), 0, 1), 0, true);
         UNIT_ASSERT_VALUES_EQUAL(!!runtime.GrabEdgeEvent<NScheduler::TEvQueryResponse>(sender)->Get()->Query, CpuEnabled);
 
         runtime.SimulateSleep(TDuration::Seconds(1));

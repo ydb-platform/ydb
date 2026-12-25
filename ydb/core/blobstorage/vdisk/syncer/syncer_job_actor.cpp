@@ -45,6 +45,7 @@ namespace NKikimr {
 
         const TActorId CommitterId;
         const EFullSyncPurpose Purpose;
+        const bool LostDataRecovery; // the peer has to change its RecoveryEpoch before supplying a baseline
         bool QuorumCancelled = false;
         bool ReadAfterNegotiated = false;
         enum class ETailPhase { Copy, WaitQuorum, Replay, Commit, WaitScheduler, Handoff };
@@ -159,6 +160,7 @@ namespace NKikimr {
                 if (request->IsInitial()) {
                     request->Record.SetSessionAttempt(++FullSyncAttempt);
                     request->Record.SetSessionAction(NKikimrBlobStorage::FullSyncOpen);
+                    request->Record.SetLostDataRecovery(LostDataRecovery);
                     if (CommitterId) {
                         request->Record.SetSupportsReadAfter(true);
                     }
@@ -281,6 +283,13 @@ namespace NKikimr {
             Handle(std::move(outcome), ctx);
         }
 
+        void ReportGenerationSync(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied,
+                const TActorContext& ctx) {
+            if (Task->MarkGenerationSynced(reply, applied)) {
+                ctx.Send(SyncerCtx->SkeletonId, NActors::NewEvent<TEvPeerSyncedForGeneration>(Task->VDiskId));
+            }
+        }
+
         void Handle(TEvBlobStorage::TEvVSyncResult::TPtr &ev, const TActorContext &ctx) {
             if (Stopping) {
                 return;
@@ -290,6 +299,10 @@ namespace NKikimr {
                     HandleTailResult(ev, ctx);
                 }
                 return;
+            }
+            // Only the request cursor has landed locally. This reply may still have data to apply.
+            if (!Task->IsFullRecoveryTask()) {
+                ReportGenerationSync(ev->Get()->Record, Task->GetCurrent().SyncState, ctx);
             }
             TSjOutcome outcome = Task->Handle(ev, SelfId());
             Handle(std::move(outcome), ctx);
@@ -345,22 +358,26 @@ namespace NKikimr {
                 return Stop(TSyncStatusVal::Error, ctx);
             }
             const auto end = SyncStateFromSyncState(record.GetNewSyncState());
+            const bool atEnd = record.GetFinished() || record.GetStatus() == NKikimrProto::ALREADY;
             const bool validData = record.GetData().empty() ||
                     (end != Tail->Staged && Task->CheckFragmentFormat(record.GetData()));
             if (Tail->Reader != ETailReader::Reading || !record.HasReadAfter() ||
                     VDiskIDFromVDiskID(record.GetVDiskID()) != Task->VDiskId ||
                     SyncStateFromSyncState(record.GetReadAfter()) != Tail->Staged ||
-                    end.Guid != Tail->Baseline.Guid || end.SyncedLsn < Tail->Staged.SyncedLsn || !validData) {
+                    end.Guid != Tail->Baseline.Guid || end.SyncedLsn < Tail->Staged.SyncedLsn || !validData ||
+                    (end == Tail->Staged && !atEnd)) {
                 return Stop(TSyncStatusVal::ProtocolError, ctx);
             }
-            Tail->AtEnd = record.GetFinished() || record.GetStatus() == NKikimrProto::ALREADY;
+            Task->HandleStatusFlags(record);
+            if (Task->HasCommittedBaseline()) {
+                ReportGenerationSync(record, Task->GetCheckpoint(), ctx);
+            }
+            Tail->AtEnd = atEnd;
             if (end != Tail->Staged) {
                 Tail->Reader = ETailReader::Appending;
                 Send(Tail->Spool, NActors::NewEvent<TEvTailAppend>(end, std::move(*record.MutableData())));
-            } else if (Tail->AtEnd) {
-                ContinueTailRead(ctx);
             } else {
-                Stop(TSyncStatusVal::ProtocolError, ctx);
+                ContinueTailRead(ctx);
             }
         }
 
@@ -631,6 +648,8 @@ namespace NKikimr {
             , JobId(TAppData::RandomProvider->GenRand64())
             , CommitterId(committerId)
             , Purpose(purpose)
+            , LostDataRecovery(Purpose == EFullSyncPurpose::LostDataRecovery ||
+                    !SyncerCtx->VCtx->IsPeerFenced(SyncerCtx->VCtx->Top->GetOrderNumber(Task->VDiskId)))
         {}
     };
 

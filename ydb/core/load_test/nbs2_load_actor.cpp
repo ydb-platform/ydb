@@ -462,7 +462,7 @@ private:
         report.Reset(new TEvLoad::TLoadReport());
         report->Duration = TDuration::Seconds(DurationSeconds);
 
-        auto* finishEv = new TEvLoad::TEvLoadTestFinished(Tag, report, ReasonOfFinishing);
+        auto* finishEv = NActors::NewEvent<TEvLoad::TEvLoadTestFinished>(Tag, report, ReasonOfFinishing);
         finishEv->LastHtmlPage = RenderHTML();
         //finishEv->JsonResult = GetJsonResult();
         ctx.Send(Parent, finishEv);
@@ -521,7 +521,7 @@ private:
     }
 
     void HandleHTML(NMon::TEvHttpInfo::TPtr& ev, const TActorContext& ctx) {
-        ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(RenderHTML(), ev->Get()->SubRequestId));
+        ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(RenderHTML(), ev->Get()->SubRequestId));
     }
 
     // common

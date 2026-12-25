@@ -535,21 +535,33 @@ namespace NKikimr::NStorage {
                 }
             }
 
-            ExchangeConfigs(incoming, outgoing);
+            ExchangeConfigs(incoming, outgoing, IsSelfStatic && peerNodeId <= MaxStaticNodeId ? peerPile : nullptr);
 
             return error;
         }
 
         void ExchangeConfigs(const NKikimrBlobStorage::TConnectivityPayload& incoming,
-                NKikimrBlobStorage::TConnectivityPayload *outgoing) {
+                NKikimrBlobStorage::TConnectivityPayload *outgoing, const TBridgeInfo::TPile *staticPeerPile = nullptr) {
             const NKikimrBlobStorage::TStorageConfig& config = incoming.GetStorageConfig();
             if (StorageConfig) {
-                if (config.GetGeneration() < StorageConfig->GetGeneration()) {
+                // A disconnected static node may have learned the config from a dynamic node without a committed
+                // copy. At equal generations the applied fingerprints have already been checked above.
+                const auto& peerCommit = incoming.GetCommittedStorageConfig();
+                const auto& localCommit = CommittedStorageConfig ? *CommittedStorageConfig
+                    : NKikimrBlobStorage::TStorageConfig::default_instance();
+                const auto needsCommit = [&](const TBridgeInfo::TPile *pile, const auto& have, const auto& offer) {
+                    return staticPeerPile && config.GetGeneration() == StorageConfig->GetGeneration()
+                        && pile->State == TClusterState::DISCONNECTED && have.GetGeneration() < config.GetGeneration()
+                        && TStorageConfigMeta(offer) == TStorageConfigMeta(config);
+                };
+                if (config.GetGeneration() < StorageConfig->GetGeneration() ||
+                        needsCommit(staticPeerPile, peerCommit, localCommit)) {
                     outgoing->MutableStorageConfig()->CopyFrom(*StorageConfig);
                     if (CommittedStorageConfig) {
                         outgoing->MutableCommittedStorageConfig()->CopyFrom(*CommittedStorageConfig);
                     }
-                } else if (StorageConfig->GetGeneration() < config.GetGeneration()) {
+                } else if (StorageConfig->GetGeneration() < config.GetGeneration() ||
+                        needsCommit(BridgeInfo->SelfNodePile, localCommit, peerCommit)) {
                     UpdateLocalConfig(incoming);
                 }
             }

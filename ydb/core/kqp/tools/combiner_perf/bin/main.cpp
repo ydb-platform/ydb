@@ -146,6 +146,8 @@ NJson::TJsonValue MakeJsonMetrics(const TRunParams& runParams, const TRunResult&
         }
         out["dqBlockColumns"] = JoinSeq(",", runParams.DqBlockColumns);
         out["dqBlockKeys"] = JoinSeq(",", runParams.DqBlockKeyColumns);
+        out["dqNativeVersion"] = runParams.DqNativeVersion;
+        out["dqBlocksStream"] = runParams.DqBlocksStream;
         out["dqBlockAggregations"] = JoinSeq(",", runParams.DqBlockAggregations);
         out["dqBlockAstFile"] = runParams.DqBlockAstFile;
         out["dqBlockGeneratorAstFile"] = runParams.DqBlockGeneratorAstFile;
@@ -179,22 +181,24 @@ class TJsonResultCollector : public TTestResultCollector {
     }
 
   public:
-    TJsonResultCollector()
-        : Path(MakePath()), OutFile(Path)
-    {}
-
     virtual void SubmitMetrics(const TRunParams& runParams, const TRunResult& result, const char* testName,
                                const std::optional<bool> llvm, const std::optional<bool> spilling) override {
+        if (!OutFile) {
+            Path = MakePath();
+            OutFile.emplace(Path);
+        }
         NJson::TJsonValue out = MakeJsonMetrics(runParams, result, testName, llvm, spilling);
-        NKikimr::NMiniKQL::SaveJsonAt(out, &OutFile);
+        NKikimr::NMiniKQL::SaveJsonAt(out, &*OutFile);
     }
 
     ~TJsonResultCollector() {
-        Cerr << "Saved results at " << Path.string() << Endl;
+        if (OutFile) {
+            Cerr << "Saved results at " << Path.string() << Endl;
+        }
     }
 
     std::filesystem::path Path;
-    TFixedBufferFileOutput OutFile;
+    std::optional<TFixedBufferFileOutput> OutFile;
 };
 
 void DoFullPass(TRunParams runParams, bool withSpilling)
@@ -490,7 +494,8 @@ int main(int argc, const char* argv[])
     options.AddLongOption("dq-block-aggregations")
         .RequiredArgument("AGG,...")
         .SplitHandler(&runParams.DqBlockAggregations, ',')
-        .Help("Aggregations: sum:column_name or count, using post-transform names when applicable");
+        .Help("Aggregations: sum:column, count, sum-newrbo:column, count-newrbo[:column], "
+            "avg-newrbo:column; NewRBO forms accept -just, sums/averages also -unwrap");
     options.AddLongOption("dq-block-impl")
         .Choices({"DqHashAggregate", "BlockCombineHashed"})
         .RequiredArgument("IMPLEMENTATION")
@@ -505,11 +510,19 @@ int main(int argc, const char* argv[])
         .StoreResult(&runParams.DqBlockGeneratorAstFile)
         .Help("Textual input transform to use with synthesized keys and aggregations");
 
+    options.AddLongOption("dq-native-version").RequiredArgument("VERSION")
+        .StoreResult(&runParams.DqNativeVersion).Help("Native aggregation descriptors: 0 or 1");
+    options.AddLongOption("dq-blocks-stream").NoArgument()
+        .SetFlag(&runParams.DqBlocksStream).Help("Build predefined DQ block aggregation as a Stream");
+    options.AddLongOption("dq-verify-only").NoArgument()
+        .SetFlag(&runParams.DqVerifyOnly).Help("Only compare dq-block results with WideCombiner; do not measure or emit metrics");
+
     NLastGetopt::TOptsParseResult parsedOptions(&options, argc, argv);
 
-    const std::array<TString, 8> dqBlockOptions = {
+    const std::array<TString, 11> dqBlockOptions = {
         "dq-block-file", "dq-block-generator", "dq-block-columns", "dq-block-keys",
-        "dq-block-aggregations", "dq-block-impl", "dq-block-ast", "dq-block-generator-ast"};
+        "dq-block-aggregations", "dq-block-impl", "dq-block-ast", "dq-block-generator-ast", "dq-native-version", "dq-blocks-stream",
+        "dq-verify-only"};
     if (testType != ETestType::DqBlock) {
         for (const auto& option : dqBlockOptions) {
             if (parsedOptions.Has(option)) {
@@ -517,6 +530,8 @@ int main(int argc, const char* argv[])
             }
         }
     } else {
+        Y_ENSURE(!runParams.DqVerifyOnly || runParams.EnableVerification,
+            "--dq-verify-only cannot be combined with --no-verify");
         const bool hasFile = parsedOptions.Has("dq-block-file");
         const bool hasGenerator = parsedOptions.Has("dq-block-generator");
         Y_ENSURE(hasFile != hasGenerator,
@@ -541,6 +556,10 @@ int main(int argc, const char* argv[])
             }
         }
         const bool hasAst = parsedOptions.Has("dq-block-ast");
+        Y_ENSURE(runParams.DqNativeVersion <= 1, "Unsupported native descriptor version");
+        Y_ENSURE(!(hasAst || runParams.DqBlockImpl != "DqHashAggregate") ||
+            (!parsedOptions.Has("dq-native-version") && !runParams.DqBlocksStream),
+            "Native descriptor and Stream controls require predefined DqHashAggregate");
         const bool hasGeneratorAst = parsedOptions.Has("dq-block-generator-ast");
         const bool hasKeys = parsedOptions.Has("dq-block-keys");
         const bool hasAggregations = parsedOptions.Has("dq-block-aggregations");

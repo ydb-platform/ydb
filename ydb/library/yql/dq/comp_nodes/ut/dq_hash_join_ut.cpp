@@ -1655,6 +1655,59 @@ TJoinTestData InnerJoinEqualNullsAfterTupleKeyLeftIsBuildTestData() {
 }
 
 // Without EqualNullsKeys, NULL keys are allowed in the input but never match.
+TJoinTestData NarrowNullBuildKeysTestData(EJoinKind kind, NMiniKQL::EBuildSide buildSide, bool allNullBuild) {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+
+    TVector<std::optional<ui32>> leftKeys = {1, std::nullopt, 2, std::nullopt};
+    TVector<std::optional<ui32>> rightKeys = allNullBuild
+        ? TVector<std::optional<ui32>>{std::nullopt, std::nullopt}
+        : TVector<std::optional<ui32>>{std::nullopt, 1, std::nullopt, 3};
+
+    if (buildSide == NMiniKQL::EBuildSide::Left && allNullBuild) {
+        std::swap(leftKeys, rightKeys);
+    }
+
+    td.Left = ConvertVectorsToTuples(setup, leftKeys);
+    td.Right = ConvertVectorsToTuples(setup, rightKeys);
+    td.LeftKeyColmns = {0};
+    td.RightKeyColmns = {0};
+    td.Kind = kind;
+    td.JoinSettings.BuildSide = buildSide;
+
+    if (kind == EJoinKind::LeftSemi || kind == EJoinKind::LeftOnly) {
+        TVector<std::optional<ui32>> exp;
+        for (const auto& lk : leftKeys) {
+            bool matched = lk.has_value() && std::find(rightKeys.begin(), rightKeys.end(), lk) != rightKeys.end();
+            if ((kind == EJoinKind::LeftSemi) == matched) {
+                exp.push_back(lk);
+            }
+        }
+        td.Result = ConvertVectorsToTuples(setup, exp);
+        td.Renames = {{0, EJoinSide::kLeft}};
+    } else {
+        TVector<std::optional<ui32>> expL;
+        TVector<std::optional<ui32>> expR;
+        for (const auto& lk : leftKeys) {
+            bool matched = false;
+            for (const auto& rk : rightKeys) {
+                if (lk.has_value() && rk.has_value() && *lk == *rk) {
+                    expL.push_back(lk);
+                    expR.push_back(rk);
+                    matched = true;
+                }
+            }
+            if (!matched && kind == EJoinKind::Left) {
+                expL.push_back(lk);
+                expR.push_back(std::nullopt);
+            }
+        }
+        td.Result = ConvertVectorsToTuples(setup, expL, expR);
+        td.Renames = {{0, EJoinSide::kLeft}, {0, EJoinSide::kRight}};
+    }
+    return td;
+}
+
 TJoinTestData InnerJoinNullKeysDoNotMatchByDefaultTestData() {
     TJoinTestData td;
     auto& setup = *td.Setup;
@@ -1677,6 +1730,81 @@ TJoinTestData InnerJoinNullKeysDoNotMatchByDefaultTestData() {
     td.RightKeyColmns = {1};
     td.Renames = {{0, EJoinSide::kLeft}, {1, EJoinSide::kLeft}, {0, EJoinSide::kRight}, {1, EJoinSide::kRight}};
     td.Kind = EJoinKind::Inner;
+    return td;
+}
+
+TJoinTestData CompositeNullTupleKeyTestData(EJoinKind kind, bool optionalOuter, bool leftIsBuild, bool equalNulls = false) {
+    TJoinTestData td;
+    auto& setup = *td.Setup;
+    TProgramBuilder& pb = *setup.PgmBuilder;
+    TType* idType = pb.NewDataType(NUdf::TDataType<i32>::Id);
+    TType* optInt = pb.NewOptionalType(idType);
+    TType* tupleType = pb.NewTupleType({optInt, optInt});
+    TType* keyType = optionalOuter ? pb.NewOptionalType(tupleType) : tupleType;
+    const auto optI32 = [&](std::optional<i32> v) {
+        return v ? pb.NewOptional(pb.NewDataLiteral<i32>(*v)) : pb.NewEmptyOptional(optInt);
+    };
+    const auto key = [&](std::optional<i32> x, std::optional<i32> y) {
+        auto tuple = pb.NewTuple({optI32(x), optI32(y)});
+        return optionalOuter ? pb.NewOptional(tuple) : tuple;
+    };
+    const auto makeList = [&](TType* rowType, TRuntimeNode::TList items) {
+        const auto list = pb.NewList(rowType, items);
+        return TypeAndValue{list.GetStaticType(), setup.BuildGraph(list)->GetValue()};
+    };
+
+    TRuntimeNode::TList leftRows = {
+        pb.NewTuple({optI32(std::nullopt), key(10, 0)}),
+        pb.NewTuple({optI32(2), key(std::nullopt, 2)}),
+        pb.NewTuple({optI32(3), key(30, 3)}),
+    };
+    TRuntimeNode::TList rightRows = {
+        pb.NewTuple({pb.NewDataLiteral<i32>(-1), key(10, 0)}),
+        pb.NewTuple({pb.NewDataLiteral<i32>(-2), key(std::nullopt, 2)}),
+        pb.NewTuple({pb.NewDataLiteral<i32>(-3), key(10, std::nullopt)}),
+        pb.NewTuple({pb.NewDataLiteral<i32>(-5), key(std::nullopt, 3)}),
+    };
+    if (optionalOuter) {
+        leftRows.push_back(pb.NewTuple({optI32(4), pb.NewEmptyOptional(keyType)}));
+        rightRows.push_back(pb.NewTuple({pb.NewDataLiteral<i32>(-4), pb.NewEmptyOptional(keyType)}));
+    }
+
+    td.Left = makeList(pb.NewTupleType({optInt, keyType}), std::move(leftRows));
+    td.Right = makeList(pb.NewTupleType({idType, keyType}), std::move(rightRows));
+
+    if (kind == EJoinKind::Inner) {
+        TRuntimeNode::TList rows = {
+            pb.NewTuple({optI32(std::nullopt), key(10, 0), pb.NewDataLiteral<i32>(-1), key(10, 0)}),
+        };
+        if (equalNulls) {
+            td.JoinSettings.EqualNullsKeys = {0};
+            rows.push_back(pb.NewTuple({optI32(2), key(std::nullopt, 2), pb.NewDataLiteral<i32>(-2), key(std::nullopt, 2)}));
+            if (optionalOuter) {
+                const auto nullKey = pb.NewEmptyOptional(keyType);
+                rows.push_back(pb.NewTuple({optI32(4), nullKey, pb.NewDataLiteral<i32>(-4), nullKey}));
+            }
+        }
+        td.Result = makeList(pb.NewTupleType({optInt, keyType, idType, keyType}), std::move(rows));
+    } else {
+        auto* rightKeyType = pb.NewOptionalType(tupleType);
+        const auto rightKey = optionalOuter ? key(10, 0) : pb.NewOptional(key(10, 0));
+        const auto nullKey = pb.NewEmptyOptional(rightKeyType);
+        TRuntimeNode::TList rows = {
+            pb.NewTuple({optI32(std::nullopt), key(10, 0), optI32(-1), rightKey}),
+            pb.NewTuple({optI32(2), key(std::nullopt, 2), optI32(std::nullopt), nullKey}),
+            pb.NewTuple({optI32(3), key(30, 3), optI32(std::nullopt), nullKey}),
+        };
+        if (optionalOuter) {
+            rows.push_back(pb.NewTuple({optI32(4), nullKey, optI32(std::nullopt), nullKey}));
+        }
+        td.Result = makeList(pb.NewTupleType({optInt, keyType, optInt, rightKeyType}), std::move(rows));
+    }
+
+    td.LeftKeyColmns = {1};
+    td.RightKeyColmns = {1};
+    td.Renames = {{0, EJoinSide::kLeft}, {1, EJoinSide::kLeft}, {0, EJoinSide::kRight}, {1, EJoinSide::kRight}};
+    td.Kind = kind;
+    td.JoinSettings.BuildSide = leftIsBuild ? NMiniKQL::EBuildSide::Left : NMiniKQL::EBuildSide::Right;
     return td;
 }
 
@@ -3382,6 +3510,23 @@ Y_UNIT_TEST_SUITE(TDqHashJoinResourceKeyTest) {
 }
 
 Y_UNIT_TEST_SUITE(TDqHashJoinDispatchTest) {
+    Y_UNIT_TEST(NullBuildKeyDetection) {
+        TDqSetup<false> setup;
+        auto& pb = setup.GetDqProgramBuilder();
+        auto* key = pb.NewDataType(NUdf::EDataSlot::Uint64);
+        auto* optional = pb.NewOptionalType(key);
+        auto* tuple = pb.NewTupleType({key, optional});
+        const TVector<TType*> types{optional, key, tuple, pb.NewTaggedType(key, "id")};
+
+        UNIT_ASSERT(!NeedsBuildKeyNullCheck(types, {}, {}));
+        UNIT_ASSERT(!NeedsBuildKeyNullCheck(types, {1}, {}));
+        UNIT_ASSERT(NeedsBuildKeyNullCheck(types, {1, 0}, {0}));
+        UNIT_ASSERT(!NeedsBuildKeyNullCheck(types, {1, 0}, {1}));
+        UNIT_ASSERT(NeedsBuildKeyNullCheck(types, {2}, {}));
+        UNIT_ASSERT(!NeedsBuildKeyNullCheck(types, {2}, {0}));
+        UNIT_ASSERT(!NeedsBuildKeyNullCheck(types, {3}, {}));
+    }
+
     Y_UNIT_TEST(InnerAndCrossKeepPreservedSide) {
         const auto inner = DispatchPhysicalJoin(EJoinKind::Inner, ESide::Build, false);
         UNIT_ASSERT(inner.Kind == EJoinKind::Inner);
@@ -3552,14 +3697,16 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
     }
 
     struct TAnyJoinTestSource {
-        THolder<NPackedTuple::TTupleLayout> Layout = NPackedTuple::TTupleLayout::Create({
-            {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)}});
-        TMKQLDeque<TPackResult> Pages;
+        const NPackedTuple::TTupleLayout* Layout;
+        TMKQLDeque<TPackResult> Pages{};
+        size_t* PagesRead = nullptr;
 
         void AddKeys(ui32 count, bool collide = false) {
             const TVector<ui64> keys = FirstKeys(count);
-            const ui8* columns[] = {reinterpret_cast<const ui8*>(keys.data())};
-            const ui8* valid[] = {nullptr};
+            const TVector<ui64> payload(Layout->PayloadColumns.empty() ? 0 : count, Pages.size());
+            const ui8* columns[] = {
+                reinterpret_cast<const ui8*>(keys.data()), reinterpret_cast<const ui8*>(payload.data())};
+            const ui8* valid[] = {nullptr, nullptr};
             auto& page = Pages.emplace_back();
             page.NTuples = count;
             page.PackedTuples.resize(count * Layout->TotalRowSize);
@@ -3573,61 +3720,243 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
 
         FetchResult<TPackResult> FetchRow() {
             if (auto page = GetFrontOrNull(Pages)) {
+                if (PagesRead) {
+                    ++*PagesRead;
+                }
                 return One<TPackResult>{std::move(*page)};
             }
             return Finish{};
         }
 
-        TVector<ui64> FetchDistinctKeys(const std::shared_ptr<TControlledWriteSpiller>& spiller, bool lowMemory) {
-            constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 128, .SpillingPagesAtTime = 2};
-            NJoinPackedTuples::TAnyRows<settings> distinct(spiller, Layout.Get());
-            TVector<ui64> keys;
-            for (;;) {
-                auto page = distinct.FetchRow(*this, [&] { return lowMemory; });
-                if (std::holds_alternative<Finish>(page)) {
-                    break;
-                }
-                if (std::holds_alternative<Yield>(page)) {
-                    spiller->CompletePendingPuts();
-                    continue;
-                }
-                for (auto row : GetPayload(page)) {
-                    keys.push_back(ReadUnaligned<ui64>(row.PackedData + Layout->KeyColumnsOffset));
-                }
-            }
-            Sort(keys);
-            return keys;
+        bool Finished() const {
+            return Pages.empty();
         }
     };
 
+    template <TSpillerSettings Settings, TPhysicalJoin Join>
+    size_t RunAnyJoin(TDqSetup<false, true>& setup, TSides<TAnyJoinTestSource> sources, TSides<bool> any,
+                      auto consume, bool canSpill = true) {
+        auto graph = setup.BuildGraph(setup.PgmBuilder->NewDataLiteral<ui64>(0));
+        auto& ctx = graph->GetContext();
+        auto spiller = std::make_shared<TControlledWriteSpillerFactory>(std::make_shared<TMockSpillerFactory>());
+        ctx.SpillerFactory = canSpill ? spiller : nullptr;
+        const TSides<const NPackedTuple::TTupleLayout*> layouts{sources.Build.Layout, sources.Probe.Layout};
+        NJoinPackedTuples::THybridHashJoin<TAnyJoinTestSource, Settings, Join> join(
+            std::move(sources), ctx, "AnyJoin", layouts, any, true);
+        for (;;) {
+            auto status = join.MatchRows(ctx, consume, [] { return false; });
+            if (status == EFetchResult::Finish) {
+                break;
+            }
+            if (status == EFetchResult::Yield) {
+                UNIT_ASSERT_GT(spiller->PendingPuts(), 0u);
+                spiller->CompletePendingPuts();
+            }
+        }
+        UNIT_ASSERT_LE(spiller->MaxPendingPuts(), static_cast<size_t>(Settings.SpillingPagesAtTime));
+        return spiller->TotalPuts();
+    }
+
+    void CheckAnyJoinKeys(bool spill, bool canSpill = true) {
+        TDqSetup<false, true> setup;
+        setup.Alloc.Ref().ForcefullySetMemoryYellowZone(spill);
+        constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 200, .SpillingPagesAtTime = 2};
+        constexpr TPhysicalJoin join{.Kind = EJoinKind::Inner, .Preserved = ESide::Probe, .IsGrid = false};
+        auto layout = NPackedTuple::TTupleLayout::Create({
+            {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)},
+            {.Role = NPackedTuple::EColumnRole::Payload, .DataSize = sizeof(ui64)}});
+        TSides<TAnyJoinTestSource> sources{{layout.Get()}, {layout.Get()}};
+        const ui32 count = spill ? 64 : 5000;
+        const ui32 firstPageRows = count / 2;
+        size_t probePagesRead = 0;
+        sources.Probe.PagesRead = &probePagesRead;
+        for (ESide side : EachSide) {
+            auto& source = sources.SelectSide(side);
+            source.AddKeys(firstPageRows, spill);
+            source.AddKeys(count, spill);
+        }
+        TVector<ui64> keys;
+        auto consume = [&](TSides<TSingleTuple> pair) {
+            if (!spill && keys.empty()) {
+                UNIT_ASSERT_VALUES_EQUAL(probePagesRead, 1u);
+            }
+            const ui64 build = ReadUnaligned<ui64>(pair.Build.PackedData + layout->KeyColumnsOffset);
+            const ui64 probe = ReadUnaligned<ui64>(pair.Probe.PackedData + layout->KeyColumnsOffset);
+            UNIT_ASSERT_VALUES_EQUAL(build, probe);
+            for (ESide side : EachSide) {
+                const auto* payload = pair.SelectSide(side).PackedData + layout->PayloadOffset;
+                UNIT_ASSERT_VALUES_EQUAL(ReadUnaligned<ui64>(payload), probe < firstPageRows ? 0u : 1u);
+            }
+            keys.push_back(probe);
+        };
+        const auto writes = RunAnyJoin<settings, join>(
+            setup, std::move(sources), {.Build = true, .Probe = true}, consume, canSpill);
+        Sort(keys);
+        UNIT_ASSERT_VALUES_EQUAL(keys, FirstKeys(count));
+        UNIT_ASSERT_VALUES_EQUAL(writes, spill ? 20u : 0u);
+    }
+
+    Y_UNIT_TEST_TWIN(TestNullBuildRowsDoNotSpill, AnyBuild) {
+        TDqSetup<false, true> setup;
+        setup.Alloc.Ref().ForcefullySetMemoryYellowZone(true);
+        constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 200, .SpillingPagesAtTime = 2};
+        constexpr TPhysicalJoin join{.Kind = EJoinKind::Inner, .Preserved = ESide::Probe, .IsGrid = false};
+        auto layout = NPackedTuple::TTupleLayout::Create({
+            {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)}});
+        TSides<TAnyJoinTestSource> sources{{layout.Get()}, {layout.Get()}};
+        sources.Build.AddKeys(128, true);
+        auto& page = sources.Build.Pages.front();
+        for (i64 i = 0; i < page.NTuples; ++i) {
+            page.PackedTuples[i * layout->TotalRowSize + layout->BitmaskOffset] = 0;
+        }
+        const auto writes = RunAnyJoin<settings, join>(
+            setup, std::move(sources), {.Build = AnyBuild, .Probe = false},
+            [](TSides<TSingleTuple>) { UNIT_FAIL("Unexpected match for a NULL key"); });
+        UNIT_ASSERT_VALUES_EQUAL(writes, 0u);
+    }
+
     Y_UNIT_TEST(TestAnyRowsSpillCollidingKeys) {
-        TScopedAlloc alloc(__LOCATION__);
-        TAnyJoinTestSource source;
-        // All rows land in one bucket, which spills, and their hashes collide.
-        source.AddKeys(32, /*collide=*/true);
-        source.AddKeys(64, /*collide=*/true);
-        auto spiller = std::make_shared<TControlledWriteSpiller>(CreateMockSpiller());
-        UNIT_ASSERT_VALUES_EQUAL(source.FetchDistinctKeys(spiller, /*lowMemory=*/true), FirstKeys(64));
-        UNIT_ASSERT_GT(spiller->TotalPuts(), 0u);
-        UNIT_ASSERT_LE(spiller->MaxPendingPuts(), 2u);
+        CheckAnyJoinKeys(true);
     }
 
-    Y_UNIT_TEST(TestAnyRowsDedupInMemory) {
-        TScopedAlloc alloc(__LOCATION__);
-        TAnyJoinTestSource source;
-        source.AddKeys(5000);
-        source.AddKeys(5000);
-        auto spiller = std::make_shared<TControlledWriteSpiller>(CreateMockSpiller());
-        UNIT_ASSERT_VALUES_EQUAL(source.FetchDistinctKeys(spiller, /*lowMemory=*/false), FirstKeys(5000));
-        UNIT_ASSERT_VALUES_EQUAL(spiller->TotalPuts(), 0u);
+    Y_UNIT_TEST_TWIN(TestAnyRowsDedupInMemory, CanSpill) {
+        CheckAnyJoinKeys(false, CanSpill);
     }
 
-    Y_UNIT_TEST_TWIN(TestAnyJoinResumeProbe, BlockJoin) {
+    Y_UNIT_TEST(TestAnyProbeKeepsSmallFilterForWideDuplicates) {
+        TDqSetup<false, true> setup;
+        setup.Alloc.Ref().ForcefullySetMemoryYellowZone(true);
+        constexpr ui32 payloadSize = 4_KB;
+        auto layout = NPackedTuple::TTupleLayout::Create({
+            {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)},
+            {.Role = NPackedTuple::EColumnRole::Payload,
+             .SizeType = NPackedTuple::EColumnSizeType::Variable,
+             .DataSize = 16}});
+        TSides<TAnyJoinTestSource> sources{{layout.Get()}, {layout.Get()}};
+        for (ui32 count : {1u, 1024u}) {
+            const TVector<ui64> keys(count, 7);
+            TVector<ui32> offsets(count + 1);
+            for (ui32 i = 0; i <= count; ++i) {
+                offsets[i] = i * payloadSize;
+            }
+            const TVector<ui8> payload(offsets.back(), static_cast<ui8>(sources.Probe.Pages.size()));
+            const ui8* columns[] = {
+                reinterpret_cast<const ui8*>(keys.data()), reinterpret_cast<const ui8*>(offsets.data()), payload.data()};
+            const ui8* valid[] = {nullptr, nullptr, nullptr};
+            auto& page = sources.Probe.Pages.emplace_back();
+            page.NTuples = count;
+            page.PackedTuples.resize(count * layout->TotalRowSize);
+            layout->Pack(columns, valid, page.PackedTuples.data(), page.Overflow, 0, count);
+        }
+
+        // The input is already allocated. There is no room for a second copy of the 4 MiB duplicate page.
+        setup.Alloc.SetLimit(setup.Alloc.GetAllocated() + 3_MB);
+        constexpr TPhysicalJoin join{.Kind = EJoinKind::LeftOnly, .Preserved = ESide::Probe, .IsGrid = false};
+        ui32 rows = 0;
+        const auto writes = RunAnyJoin<TestStorageSettings, join>(
+            setup, std::move(sources), {.Build = false, .Probe = true}, [&](TSingleTuple row, ESide) {
+                UNIT_ASSERT_VALUES_EQUAL(ReadUnaligned<ui64>(row.PackedData + layout->KeyColumnsOffset), 7u);
+                UNIT_ASSERT_VALUES_EQUAL(row.OverflowBegin[0], 0u);
+                ++rows;
+            });
+        UNIT_ASSERT_VALUES_EQUAL(rows, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(writes, 0u);
+    }
+
+    Y_UNIT_TEST(TestAnyProbeSpillsKeysBeforeDeferredRows) {
+        TDqSetup<false, true> setup;
+        setup.Alloc.Ref().ForcefullySetMemoryYellowZone(true);
+        constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 200, .SpillingPagesAtTime = 2};
+        constexpr TPhysicalJoin join{.Kind = EJoinKind::LeftOnly, .Preserved = ESide::Probe, .IsGrid = false};
+        auto layout = NPackedTuple::TTupleLayout::Create({
+            {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)},
+            {.Role = NPackedTuple::EColumnRole::Payload, .DataSize = sizeof(ui64)}});
+        TSides<TAnyJoinTestSource> sources{{layout.Get()}, {layout.Get()}};
+        size_t pagesRead = 0;
+        sources.Probe.PagesRead = &pagesRead;
+        sources.Probe.AddKeys(15, true);
+        sources.Probe.AddKeys(64, true);
+        TVector<ui64> keys;
+        const auto writes = RunAnyJoin<settings, join>(setup, std::move(sources), {.Build = false, .Probe = true},
+            [&](TSingleTuple row, ESide) {
+                const ui64 key = ReadUnaligned<ui64>(row.PackedData + layout->KeyColumnsOffset);
+                UNIT_ASSERT_VALUES_EQUAL(pagesRead, key < 15 ? 1u : 2u);
+                UNIT_ASSERT_VALUES_EQUAL(ReadUnaligned<ui64>(row.PackedData + layout->PayloadOffset), pagesRead - 1);
+                keys.push_back(key);
+            });
+        UNIT_ASSERT_VALUES_EQUAL(writes, 8u);
+        UNIT_ASSERT_VALUES_EQUAL(keys, FirstKeys(64));
+    }
+
+    Y_UNIT_TEST(TestAnyProbeReplayReleasesOtherPartitions) {
+        TDqSetup<false, true> setup;
+        setup.Alloc.Ref().ForcefullySetMemoryYellowZone(false);
+        setup.Alloc.SetLimit(setup.Alloc.GetAllocated() + 30_MB);
+        auto layout = NPackedTuple::TTupleLayout::Create({
+            {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)}});
+        TSides<TAnyJoinTestSource> sources{{layout.Get()}, {layout.Get()}};
+        constexpr ui32 keyCount = 1u << 17;
+        for (ui32 bucket = 0; bucket < 3; ++bucket) {
+            const ui32 count = bucket == 2 ? keyCount : keyCount - 1;
+            sources.Probe.AddKeys(count);
+            auto& page = sources.Probe.Pages.back();
+            for (ui32 i = 0; i < count; ++i) {
+                auto* row = page.PackedTuples.data() + i * layout->TotalRowSize;
+                WriteUnaligned<ui64>(row + layout->KeyColumnsOffset, bucket * keyCount + i);
+                WriteUnaligned<ui32>(row, (ReadUnaligned<ui32>(row) & ~(TestStorageSettings.Buckets - 1u)) | bucket);
+            }
+        }
+
+        constexpr TPhysicalJoin join{.Kind = EJoinKind::LeftOnly, .Preserved = ESide::Probe, .IsGrid = false};
+        ui32 rows = 0;
+        const auto writes = RunAnyJoin<TestStorageSettings, join>(
+            setup, std::move(sources), {.Build = false, .Probe = true}, [&](TSingleTuple, ESide) { ++rows; });
+        UNIT_ASSERT_VALUES_EQUAL(rows, 3 * keyCount - 2);
+        UNIT_ASSERT_GT(writes, 0u);
+    }
+
+    Y_UNIT_TEST_QUAD(TestAnyJoinResumeProbe, BlockJoin, WithSpilling) {
         auto td = HighFanoutInnerJoinTestData();
+        if (WithSpilling) {
+            td.JoinMemoryConstraint = 1_MB;
+            td.ExpectsSpilling = true;
+        }
         td.JoinSettings.Any = EAnyJoinSettings::Left;
         td.Left = ConvertVectorsToTuples(*td.Setup, TVector<ui64>{1, 1},
                                          TVector<TString>{TString(HighFanoutValueSize, 'P'), "duplicate"});
         Test(std::move(td), BlockJoin);
+    }
+
+    Y_UNIT_TEST_QUAD(TestAnyJoinEqualNulls, BlockJoin, WithSpilling) {
+        using TKeys = TVector<std::optional<ui64>>;
+        for (auto build : {EBuildSide::Left, EBuildSide::Right}) {
+            TJoinTestData td;
+            td.Kind = EJoinKind::Left;
+            td.JoinSettings.BuildSide = build;
+            td.JoinSettings.Any = EAnyJoinSettings::Both;
+            td.JoinSettings.EqualNullsKeys = {0};
+            const auto null = std::nullopt;
+            const TKeys left = {null, 1, 2, 8192, 9000};
+            const TVector<ui64> values = {10, 15, 20, 30, 5};
+            td.Left = ConvertVectorsToTuples(*td.Setup, left, values);
+
+            TKeys right = {null};
+            TVector<ui64> payload = {30};
+            for (ui64 i = 1; i <= 8192; ++i) {
+                right.push_back(i);
+                payload.push_back(40);
+            }
+            right.insert(right.end(), {null, 1, 2, 8192});
+            payload.insert(payload.end(), {60, 60, 60, 60});
+            td.Right = ConvertVectorsToTuples(*td.Setup, right, payload);
+            td.Result = ConvertVectorsToTuples(*td.Setup, left, values,
+                TKeys{null, 1, 2, 8192, null}, TKeys{30, 40, 40, 40, null});
+            if (WithSpilling) {
+                td.JoinMemoryConstraint = 1_MB;
+                td.ExpectsSpilling = true;
+            }
+            Test(std::move(td), BlockJoin);
+        }
     }
 
     Y_UNIT_TEST_TWIN(TestAnyJoinRejectsFilters, BlockJoin) {
@@ -3760,6 +4089,41 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
 
     Y_UNIT_TEST_TWIN(TestInnerJoinNullKeysDoNotMatchByDefault, BlockJoin) {
         Test(InnerJoinNullKeysDoNotMatchByDefaultTestData(), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestNarrowNullBuildKeysAllJoinKinds, BlockJoin) {
+        for (EJoinKind kind : {EJoinKind::Inner, EJoinKind::Left, EJoinKind::LeftSemi, EJoinKind::LeftOnly}) {
+            for (NMiniKQL::EBuildSide buildSide : {NMiniKQL::EBuildSide::Right, NMiniKQL::EBuildSide::Left}) {
+                for (bool allNullBuild : {false, true}) {
+                    Test(NarrowNullBuildKeysTestData(kind, buildSide, allNullBuild), BlockJoin);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(TestLeftJoinOptionalTupleWithInnerNull, BlockJoin) {
+        Test(CompositeNullTupleKeyTestData(EJoinKind::Left, true, false), BlockJoin);
+        Test(CompositeNullTupleKeyTestData(EJoinKind::Left, true, true), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestInnerJoinOptionalTupleWithInnerNull, BlockJoin) {
+        Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, true, false), BlockJoin);
+        Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, true, true), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestLeftJoinTupleWithInnerNull, BlockJoin) {
+        Test(CompositeNullTupleKeyTestData(EJoinKind::Left, false, false), BlockJoin);
+        Test(CompositeNullTupleKeyTestData(EJoinKind::Left, false, true), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestInnerJoinTupleWithInnerNull, BlockJoin) {
+        Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, false, false), BlockJoin);
+        Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, false, true), BlockJoin);
+    }
+
+    Y_UNIT_TEST_QUAD(TestInnerJoinTupleEqualNulls, BlockJoin, LeftIsBuild) {
+        Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, false, LeftIsBuild, true), BlockJoin);
+        Test(CompositeNullTupleKeyTestData(EJoinKind::Inner, true, LeftIsBuild, true), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestInnerJoinDoubleKeys, BlockJoin) {
@@ -3945,6 +4309,62 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
             td.Left = MakeZeroWidthRows(*td.Setup, 2);
             td.Right = MakeZeroWidthRows(*td.Setup, rightSize);
             td.Result = MakeZeroWidthRows(*td.Setup, rightSize ? 6 : 2);
+            Test(std::move(td), BlockJoin);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(TestHashZeroArgFilters, BlockJoin) {
+        enum class EFilterSlot { Left, Right, Common };
+        const TVector<std::optional<bool>> verdicts = {true, false, std::nullopt};
+        for (const auto slot : {EFilterSlot::Left, EFilterSlot::Right, EFilterSlot::Common}) {
+            for (const auto buildSide : {EBuildSide::Right, EBuildSide::Left}) {
+                for (const auto verdict : verdicts) {
+                    TJoinTestData td;
+                    auto* setup = td.Setup.get();
+                    AsKeylessJoin(td, EJoinKind::Full);
+                    td.JoinSettings.BuildSide = buildSide;
+                    td.Renames = {};
+                    td.Left = MakeZeroWidthRows(*setup, 2);
+                    td.Right = MakeZeroWidthRows(*setup, 3);
+                    td.Result = MakeZeroWidthRows(*setup, verdict.value_or(false) ? 6 : 5);
+                    auto makeConst = [setup, verdict]() -> TRuntimeNode {
+                        auto& pb = setup->GetDqProgramBuilder();
+                        if (!verdict) {
+                            return pb.NewEmptyOptional(pb.NewOptionalType(pb.NewDataType(NUdf::EDataSlot::Bool)));
+                        }
+                        return pb.NewDataLiteral<bool>(*verdict);
+                    };
+                    if (slot == EFilterSlot::Left) {
+                        td.LeftFilter = [makeConst](TRuntimeNode::TList) { return makeConst(); };
+                    } else if (slot == EFilterSlot::Right) {
+                        td.RightFilter = [makeConst](TRuntimeNode::TList) { return makeConst(); };
+                    } else {
+                        td.CommonFilter = [makeConst](TRuntimeNode::TList, TRuntimeNode::TList) { return makeConst(); };
+                    }
+                    Test(std::move(td), BlockJoin);
+                }
+            }
+        }
+        for (const auto verdict : verdicts) {
+            TJoinTestData td;
+            auto* setup = td.Setup.get();
+            AsKeylessJoin(td, EJoinKind::Full);
+            td.JoinSettings.BuildSide = EBuildSide::Right;
+            td.Renames = {{0, EJoinSide::kRight}};
+            td.Left = MakeZeroWidthRows(*setup, 2);
+            td.Right = ConvertVectorsToTuples(*setup, TVector<ui64>{1, 2, 3});
+            if (verdict.value_or(false)) {
+                td.Result = ConvertVectorsToTuples(*setup, TVector<std::optional<ui64>>{1, 1, 2, 2, 3, 3});
+            } else {
+                td.Result = ConvertVectorsToTuples(*setup, TVector<std::optional<ui64>>{std::nullopt, std::nullopt, 1, 2, 3});
+            }
+            td.LeftFilter = [setup, verdict](TRuntimeNode::TList) -> TRuntimeNode {
+                auto& pb = setup->GetDqProgramBuilder();
+                if (!verdict) {
+                    return pb.NewEmptyOptional(pb.NewOptionalType(pb.NewDataType(NUdf::EDataSlot::Bool)));
+                }
+                return pb.NewDataLiteral<bool>(*verdict);
+            };
             Test(std::move(td), BlockJoin);
         }
     }

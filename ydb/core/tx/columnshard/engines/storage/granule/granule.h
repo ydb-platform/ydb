@@ -18,6 +18,8 @@
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/abstract/optimizer.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 
+#include <set>
+
 namespace NKikimr::NOlap {
 
 namespace NLoading {
@@ -32,6 +34,7 @@ class TColumnEngineForLogs;
 class TGranuleMeta: TNonCopyable {
 private:
     THashMap<ui64, std::shared_ptr<TPortionInfo>> Portions;
+    std::set<TSnapshot> Truncates;
     // LocalDB metadata is erased, but the portion stays in memory until Complete.
     THashSet<ui64> ErasingPortions;
     THashMap<TInsertWriteId, std::shared_ptr<TWrittenPortionInfo>> InsertedPortions;
@@ -82,6 +85,14 @@ public:
         return *OptimizerPlanner;
     }
 
+    void StartForcedCompaction(const ui64 operationId, const TSnapshot& requestSnapshot) {
+        OptimizerPlanner->StartForcedCompaction(operationId, requestSnapshot);
+    }
+
+    void FinishForcedCompaction() {
+        OptimizerPlanner->FinishForcedCompaction();
+    }
+
     std::shared_ptr<ITxReader> BuildLoader(const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector, TColumnEngineForLogs& engine);
 
     const std::shared_ptr<NDataAccessorControl::IDataAccessorsManager>& GetDataAccessorsManager() const {
@@ -130,14 +141,7 @@ public:
         auto it = InsertedPortions.find(insertWriteId);
         YDB_LOG_VERIFY(it != InsertedPortions.end());
         YDB_LOG_VERIFY(InsertedPortionsById.contains(it->second->GetPortionId()));
-        // it is better to set remove snapshot before the commit snapshot
-        // because otherwise concurrent readers may see the portion as just committed while
-        // the commit snapshot is already set, but the remove snapshot is not set yet.
-        // this problem should be addressed properly by a synchronized (or atomic) access
-        // to this part of the portion info state https://github.com/ydb-platform/ydb/issues/27205.
-        // until then, this workaround is better than nothing.
-        it->second->SetRemoveSnapshot(ssRemove);
-        it->second->SetCommitSnapshot(ssRemove);
+        it->second->Abort(ssRemove);
         TDbWrapper wrapper(txc.DB, nullptr);
         it->second->CommitToDatabase(wrapper);
         DataStats->CommitInsertedPortionOnExecute(*it->second);
@@ -254,7 +258,7 @@ public:
     }
 
     bool IsErasable() const {
-        return Portions.empty() && InsertedPortions.empty() && LoadedKeyRanges.CoversAll();
+        return Portions.empty() && InsertedPortions.empty() && Truncates.empty() && LoadedKeyRanges.CoversAll();
     }
 
     void OnCompactionStarted();
@@ -275,6 +279,26 @@ public:
 
     bool LoadsChunksAtStart() const {
         return MetadataMemoryManager->LoadsChunksAtStart();
+    }
+
+    void AddTruncate(const TSnapshot& snapshot) {
+        YDB_LOG_ENSURE(snapshot.Valid());
+        YDB_LOG_ENSURE(Truncates.emplace(snapshot).second);
+    }
+
+    void EraseTruncate(const TSnapshot& snapshot) {
+        YDB_LOG_ENSURE(Truncates.erase(snapshot));
+    }
+
+    const std::set<TSnapshot>& GetTruncates() const {
+        return Truncates;
+    }
+
+    std::optional<TSnapshot> GetLastTruncate() const {
+        if (Truncates.empty()) {
+            return std::nullopt;
+        }
+        return *Truncates.rbegin();
     }
 
     void UpsertPortionOnLoad(const std::shared_ptr<TPortionInfo>& portion);

@@ -53,7 +53,7 @@ EExecutionStatus TBlockFailPointUnit::Execute(TOperation::TPtr op,
             op->SetFlag(TTxFlags::BlockFailPointWaiting);
             TActorId selfId = DataShard.SelfId();
             future.Subscribe([actorSystem = TActivationContext::ActorSystem(), selfId = selfId, txId = op->GetTxId()](auto&) {
-                actorSystem->Send(new IEventHandle(selfId, selfId, new TDataShard::TEvPrivate::TEvBlockFailPointUnblock(txId)));
+                actorSystem->Send(IEventHandle::Create(selfId, selfId, NActors::NewEvent<TDataShard::TEvPrivate::TEvBlockFailPointUnblock>(txId)));
             });
             return EExecutionStatus::Continue;
         }

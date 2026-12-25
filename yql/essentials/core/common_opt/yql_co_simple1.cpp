@@ -4323,7 +4323,7 @@ bool IsRewriteSwitchOverExtractMembersAllowed(const TOptimizeContext& optCtx) {
 bool AllowPropagateSomeTraitsUnusedColumns(const TOptimizeContext& optCtx) {
     YQL_ENSURE(optCtx.Types);
     static const char OptName[] = "PropagateSomeTraitsUnusedColumns";
-    return IsOptimizerEnabled<OptName>(*optCtx.Types) && !IsOptimizerDisabled<OptName>(*optCtx.Types);
+    return !IsOptimizerDisabled<OptName>(*optCtx.Types);
 }
 
 bool IsSomeMergeLambda(const TExprNode& lambda) {
@@ -5597,23 +5597,15 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
     };
 
     map["If"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
-        for (auto i = 0U; i < node->ChildrenSize() - 1U; ++++i) {
-            if (node->Child(i)->IsCallable("Bool")) {
-                YQL_CLOG(DEBUG, Core) << node->Content() << " over " << node->Child(i)->Content() << " '" << node->Child(i)->Head().Content();
-                auto children = node->ChildrenList();
-                if (FromString<bool>(children[i]->Head().Content())) {
-                    const auto last = i;
-                    children[last] = std::move(children[++i]);
-                    children.resize(i);
-                } else {
-                    auto it = children.cbegin();
-                    std::advance(it, i);
-                    children.erase(it, it + 2U);
-                 }
-                 auto res = children.size() > 1U ? ctx.ChangeChildren(*node, std::move(children)) : children.front();
-                 res = KeepWorld(res, *node, ctx, *optCtx.Types);
-                 return res;
+        if (node->Head().IsCallable("Bool")) {
+            const auto value = FromString<bool>(node->Head().Head().Content());
+            YQL_CLOG(DEBUG, Core) << node->Content() << " over Bool '" << node->Head().Head().Content();
+            auto res = node->ChildPtr(value ? 1U : 2U);
+            // The Assume* callables require the container itself, not an optional wrapping it.
+            if (node->GetTypeAnn()->GetKind() != ETypeAnnotationKind::Optional) {
+                res = KeepConstraints(std::move(res), *node, ctx);
             }
+            return KeepWorld(res, *node, ctx, *optCtx.Types);
         }
 
         if (const auto lastPredicateIndex = node->ChildrenSize() - 3U; node->Child(lastPredicateIndex)->IsCallable("Not")) {

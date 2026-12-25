@@ -172,6 +172,45 @@ TWorkerId WaitReplicatingIndexWorker(TSchemaSyncEnv& env) {
     return TWorkerId(0, 0, 0);
 }
 
+// Forwards everything to the source tx proxy; holds topic alters while closed, released in order.
+class TTopicAlterGate: public TActor<TTopicAlterGate> {
+public:
+    static constexpr ui64 ReleaseOneTag = 0x7a12;
+
+    TTopicAlterGate(const TActorId& proxy, std::shared_ptr<std::atomic<bool>> closed, std::shared_ptr<std::atomic<ui32>> held)
+        : TActor(&TThis::StateWork)
+        , Proxy(proxy)
+        , Closed(std::move(closed))
+        , HeldCount(std::move(held))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup && ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseOneTag) {
+            if (!Held.empty()) {
+                TActivationContext::Forward(Held.front(), Proxy);
+                Held.pop_front();
+            }
+            return;
+        }
+        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvProposeTransaction && Closed->load()
+            && ev->Get<TEvTxUserProxy::TEvProposeTransaction>()->Record.GetTransaction().GetModifyScheme().GetOperationType()
+                == NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup)
+        {
+            Held.push_back(ev);
+            ++*HeldCount;
+            return;
+        }
+        TActivationContext::Forward(ev, Proxy);
+    }
+
+private:
+    const TActorId Proxy;
+    std::shared_ptr<std::atomic<bool>> Closed;
+    std::shared_ptr<std::atomic<ui32>> HeldCount;
+    TDeque<TAutoPtr<IEventHandle>> Held;
+};
+
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncStates) {
@@ -262,6 +301,43 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         const auto desc = env.Describe();
         UNIT_ASSERT_C(desc.GetState().HasStandBy(), desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(desc.TargetsSize(), 0);
+    }
+
+    // PAUSE stops a stream creator with a topic alter in flight. It commits after the replacement
+    // creator's alter was described: that ApplyIf fails on a stale path version and must be retried.
+    Y_UNIT_TEST(PauseDuringTopicAlterReachesPaused) {
+        TSchemaSyncEnv env;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+
+        auto& runtime = env.Source.GetRuntime();
+        auto closed = std::make_shared<std::atomic<bool>>(true);
+        auto held = std::make_shared<std::atomic<ui32>>(0);
+        const auto gate = runtime.Register(new TTopicAlterGate(runtime.GetLocalServiceId(MakeTxProxyID()), closed, held));
+        runtime.RegisterService(MakeTxProxyID(), gate);
+        auto releaseOne = [&] {
+            runtime.Send(new IEventHandle(gate, env.Source.GetSender(), new TEvents::TEvWakeup(TTopicAlterGate::ReleaseOneTag)));
+        };
+
+        env.Exec(env.Source, CreateT);
+        env.WaitFor([&] { return held->load() == 1; }, "first creator's consumer add held");
+        SetState(env, "STATE = 'PAUSED'");
+        env.WaitFor([&] { return held->load() == 2; }, "replacement creator's consumer add held");
+
+        releaseOne();
+        const auto feed = env.Source.GetDescription("/Root/src/t").GetPathDescription().GetTable().GetCdcStreams(0).GetName();
+        env.WaitFor([&] {
+            return env.Source.GetDescription("/Root/src/t/" + feed + "/streamImpl")
+                .GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().ConsumersSize() == 1;
+        }, "first creator's consumer committed");
+        closed->store(false);
+        releaseOne();
+
+        const auto tid = env.Describe().GetTargets(0).GetId();
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+            return desc.GetState().HasPaused() && env.StreamState(tid) == ui32(TReplication::EStreamState::Ready);
+        }, "paused with the stream ready");
     }
 
     Y_UNIT_TEST(DoneWaitsForRemoval) {

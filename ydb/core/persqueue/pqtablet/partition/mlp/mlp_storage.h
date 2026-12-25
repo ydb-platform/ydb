@@ -530,4 +530,6 @@ inline void TStorage::IterateAllMessagesInOrder(Fn&& fn) {
     }
 }
 
+ui64 GetMessageCountInQueue(const TStorage& storage, ui64 partitionEndOffset);
+
 }

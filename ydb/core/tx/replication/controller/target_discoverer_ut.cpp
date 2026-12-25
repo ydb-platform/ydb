@@ -4,11 +4,15 @@
 #include "target_transfer.h"
 
 #include <ydb/core/protos/metrics_config.pb.h>
+#include <ydb/core/testlib/actors/test_runtime.h>
+#include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/library/testlib/helpers.h>
+
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -91,6 +95,62 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT_VALUES_EQUAL(toAdd.at(0).Kind, TReplication::ETargetKind::Table);
     }
 
+    TEvPrivate::TEvDiscoveryTargetsResult::TPtr DiscoverTable(Ydb::Table::DescribeTableResult table) {
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto parent = runtime.AllocateEdgeActor();
+        const auto proxy = runtime.AllocateEdgeActor();
+
+        auto observer = runtime.AddObserver<TEvYdbProxy::TEvAlterTopicRequest>([](auto&) {
+            UNIT_FAIL("Discovery must not create source consumers");
+        });
+        const auto actor = runtime.Register(CreateTargetDiscoverer(parent, 1, proxy,
+            CreateConfig({{"/Root/Table", "/Root/Replica"}})));
+        const auto path = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(proxy);
+        NYdb::NScheme::TSchemeEntry entry;
+        entry.Type = NYdb::NScheme::ESchemeEntryType::Table;
+        runtime.Send(new IEventHandle(actor, proxy, new TEvYdbProxy::TEvDescribePathResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(entry)), 0, path->Cookie));
+
+        const auto describe = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(proxy);
+        runtime.Send(new IEventHandle(actor, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
+            0, describe->Cookie));
+        return runtime.GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(parent);
+    }
+
+    Y_UNIT_TEST(UserCdcDescriptionsStayWithParentTable) {
+        Ydb::Table::DescribeTableResult table;
+        const auto addFeed = [&](const TString& name, Ydb::Table::ChangefeedDescription::State state) {
+            auto* stream = table.add_changefeeds();
+            stream->set_name(name);
+            stream->set_state(state);
+            stream->set_mode(Ydb::Table::ChangefeedMode::MODE_UPDATES);
+            stream->set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+            return stream;
+        };
+        auto* ready = addFeed("Ready", Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+        (*ready->mutable_attributes())["user"] = "value";
+        addFeed("Disabled", Ydb::Table::ChangefeedDescription::STATE_DISABLED);
+        auto* service = addFeed("Service", Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+        (*service->mutable_attributes())["__async_replication"] = "";
+        addFeed("Internal", Ydb::Table::ChangefeedDescription::STATE_ENABLED)
+            ->set_format(Ydb::Table::ChangefeedFormat::FORMAT_UNSPECIFIED);
+
+        const auto result = DiscoverTable(std::move(table));
+        UNIT_ASSERT(result->Get()->IsSuccess());
+        const auto& targets = result->Get()->ToAdd;
+        UNIT_ASSERT_VALUES_EQUAL(targets.size(), 1);
+        UNIT_ASSERT(targets.front().Kind == TReplication::ETargetKind::Table);
+        const auto& streams = targets.front().CdcStreams;
+        UNIT_ASSERT_VALUES_EQUAL(streams.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(streams[0].GetName(), "Ready");
+        UNIT_ASSERT(streams[0].GetState() == NYdb::NTable::EChangefeedState::Enabled);
+        UNIT_ASSERT_VALUES_EQUAL(streams[0].GetAttributes().at("user"), "value");
+        UNIT_ASSERT_VALUES_EQUAL(streams[1].GetName(), "Disabled");
+        UNIT_ASSERT(streams[1].GetState() == NYdb::NTable::EChangefeedState::Disabled);
+    }
+
     Y_UNIT_TEST(IndexedTable) {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
@@ -165,8 +225,8 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
 
                 NYdb::NIssue::TIssues issues;
                 issues.AddIssue("GRpc error: (14): DNS resolution failed: Domain name not found");
-                runtime.Send(new IEventHandle(ev->Sender, env.GetYdbProxy(),
-                    new TEvYdbProxy::TEvDescribePathResponse(
+                runtime.Send(IEventHandle::Create(ev->Sender, env.GetYdbProxy(),
+                    NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(
                         NYdb::TStatus(NYdb::EStatus::TRANSPORT_UNAVAILABLE, std::move(issues)),
                         NYdb::NScheme::TSchemeEntry()),
                     0, ev->Cookie));
@@ -349,8 +409,8 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
 
                 NYdb::NIssue::TIssues issues;
                 issues.AddIssue("GRpc error: (14): DNS resolution failed: C-ares status is not ARES_SUCCESS qtype=AAAA: Domain name not found");
-                runtime.Send(new IEventHandle(ev->Sender, env.GetYdbProxy(),
-                    new TEvYdbProxy::TEvDescribePathResponse(
+                runtime.Send(IEventHandle::Create(ev->Sender, env.GetYdbProxy(),
+                    NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(
                         NYdb::TStatus(NYdb::EStatus::TRANSPORT_UNAVAILABLE, std::move(issues)),
                         NYdb::NScheme::TSchemeEntry()),
                     0, ev->Cookie));
@@ -406,8 +466,8 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
                 runtime.EnableScheduleForActor(ev->Sender);
                 NYdb::NIssue::TIssues issues;
                 issues.AddIssue("Domain name not found");
-                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                    new TEvYdbProxy::TEvDescribePathResponse(
+                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                    NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(
                         NYdb::TStatus(NYdb::EStatus::TRANSPORT_UNAVAILABLE, std::move(issues)),
                         NYdb::NScheme::TSchemeEntry()), 0, ev->Cookie));
                 ev.Reset();
@@ -428,12 +488,12 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
         const auto requestsAfterDrop = requests;
         const auto edge = runtime.AllocateEdgeActor();
-        runtime.Schedule(new IEventHandle(edge, env.GetSender(), new TEvents::TEvWakeup()), TDuration::Minutes(3));
+        runtime.Schedule(IEventHandle::Create(edge, env.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>()), TDuration::Minutes(3));
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Minutes(4)));
         UNIT_ASSERT_VALUES_EQUAL(requests, requestsAfterDrop);
 
         const auto description = env.Send<TEvYdbProxy::TEvDescribePathResponse>(env.GetYdbProxy(),
-            new TEvYdbProxy::TEvDescribePathRequest("/Root/replication", {}));
+            NActors::NewEvent<TEvYdbProxy::TEvDescribePathRequest>("/Root/replication", NYdb::NScheme::TDescribePathSettings{}));
         UNIT_ASSERT_VALUES_EQUAL(description->Get()->Result.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
     }
 
@@ -451,8 +511,8 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
                 ++attempts;
                 NYdb::NIssue::TIssues issues;
                 issues.AddIssue(message);
-                runtime.Send(new IEventHandle(ev->Sender, env.GetYdbProxy(),
-                    new TEvYdbProxy::TEvDescribePathResponse(
+                runtime.Send(IEventHandle::Create(ev->Sender, env.GetYdbProxy(),
+                    NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(
                         NYdb::TStatus(statusCode, std::move(issues)), NYdb::NScheme::TSchemeEntry()),
                     0, ev->Cookie));
                 ev.Reset();
@@ -512,7 +572,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
                 .EndAlterAutoPartitioningSettings()
             .EndAlterTopicPartitioningSettings();
             const auto altered = env.Send<TEvYdbProxy::TEvAlterTopicResponse>(env.GetYdbProxy(),
-                new TEvYdbProxy::TEvAlterTopicRequest("/Root/Nested/Topic", settings));
+                NActors::NewEvent<TEvYdbProxy::TEvAlterTopicRequest>("/Root/Nested/Topic", settings));
             UNIT_ASSERT_C(altered->Get()->Result.IsSuccess(), altered->Get()->Result.GetIssues().ToString());
 
             auto config = CreateConfig({{"/Root", "/Root/Replicated"}});
@@ -675,7 +735,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         const auto actor = runtime.Register(CreateTargetDiscoverer(env.GetSender(), 1, proxy, config));
         const auto success = [] { return NYdb::TStatus(NYdb::EStatus::SUCCESS, NYdb::NIssue::TIssues()); };
         const auto reply = [&](const auto& request, auto* response) {
-            runtime.Send(new IEventHandle(actor, proxy, response, 0, request->Cookie));
+            runtime.Send(IEventHandle::Create(actor, proxy, response, 0, request->Cookie));
         };
 
         TSchemeEntry root;
@@ -684,21 +744,21 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         topic.Name = "Topic";
         topic.Type = ESchemeEntryType::PqGroup;
         reply(runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(proxy),
-            new TEvYdbProxy::TEvDescribePathResponse(success(), root));
+            NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(success(), root));
         reply(runtime.GrabEdgeEvent<TEvYdbProxy::TEvListDirectoryRequest>(proxy),
-            new TEvYdbProxy::TEvListDirectoryResponse(success(), root, std::vector<TSchemeEntry>{topic}));
+            NActors::NewEvent<TEvYdbProxy::TEvListDirectoryResponse>(success(), root, std::vector<TSchemeEntry>{topic}));
         reply(runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy),
-            new TEvYdbProxy::TEvDescribeTopicResponse(NYdb::TStatus(NYdb::EStatus::UNAVAILABLE, NYdb::NIssue::TIssues()),
+            NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicResponse>(NYdb::TStatus(NYdb::EStatus::UNAVAILABLE, NYdb::NIssue::TIssues()),
                 Ydb::Topic::DescribeTopicResult()));
-        env.SendAsync(actor, new TEvents::TEvWakeup());
+        env.SendAsync(actor, NActors::NewEvent<TEvents::TEvWakeup>());
         reply(runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(proxy),
-            new TEvYdbProxy::TEvDescribePathResponse(success(), topic));
+            NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(success(), topic));
         reply(runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(proxy),
-            new TEvYdbProxy::TEvDescribePathResponse(success(), root));
+            NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(success(), root));
         Ydb::Topic::DescribeTopicResult description;
         description.add_partitions()->set_active(true);
         reply(runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy),
-            new TEvYdbProxy::TEvDescribeTopicResponse(success(), std::move(description)));
+            NActors::NewEvent<TEvYdbProxy::TEvDescribeTopicResponse>(success(), std::move(description)));
 
         const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
         UNIT_ASSERT(result->Get()->IsSuccess());
@@ -749,7 +809,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
 
         enabled.CreateTable("/Root", *MakeTableDescription(DummyTable()));
         const auto created = enabled.Send<TEvYdbProxy::TEvAlterTableResponse>(enabled.GetYdbProxy(),
-            new TEvYdbProxy::TEvAlterTableRequest("/Root/Table",
+            NActors::NewEvent<TEvYdbProxy::TEvAlterTableRequest>("/Root/Table",
                 NYdb::NTable::TAlterTableSettings().AppendAddChangefeeds(
                     NYdb::NTable::TChangefeedDescription("Feed", NYdb::NTable::EChangefeedMode::Updates,
                         NYdb::NTable::EChangefeedFormat::Json))));
@@ -779,9 +839,9 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
             NYdb::NIssue::TIssues issues;
             issues.AddIssue(TStringBuilder() << "iteration-" << i);
             NYdb::TStatus status(NYdb::EStatus::UNAVAILABLE, std::move(issues));
-            env.SendAsync(discoveryActorId, new TEvYdbProxy::TEvDescribePathResponse(std::move(status), NYdb::NScheme::TSchemeEntry()));
+            env.SendAsync(discoveryActorId, NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(std::move(status), NYdb::NScheme::TSchemeEntry()));
 
-            env.SendAsync(discoveryActorId, new TEvents::TEvWakeup());
+            env.SendAsync(discoveryActorId, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());

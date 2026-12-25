@@ -300,6 +300,81 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST_QUAD(SearchFunctionFallback, NativeParser, Retry) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewYqlParser(NativeParser);
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
+        config->SetEnableFallbackToYqlOptimizer(Retry);
+        config->SetEnableHybridSearch(true);
+        NKikimrConfig::TFeatureFlags flags;
+        flags.SetEnableJsonIndex(true);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetFeatureFlags(flags).SetWithSampleTables(false));
+        auto db = kikimr.GetQueryClient();
+        auto setup = db.ExecuteQuery(R"(
+            CREATE TABLE row_docs (id Int64 NOT NULL, doc JsonDocument, text Utf8, emb String, PRIMARY KEY(id));
+            CREATE TABLE column_docs (id Int64 NOT NULL, doc JsonDocument, PRIMARY KEY(id))
+                PARTITION BY HASH(id) WITH (STORE = COLUMN);
+        )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(setup.IsSuccess(), setup.GetIssues().ToString());
+
+        const auto check = [&](const TString& query, TStringBuf reason = {}) {
+            const bool rejected = !reason.empty();
+            const auto before = GetNewRBOCompileCounters(kikimr);
+            auto result = db.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            const auto issues = result.GetIssues().ToString();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), !rejected || Retry, query << ": " << issues);
+            UNIT_ASSERT_VALUES_EQUAL_C(HasFallbackIssue(result.GetIssues()), rejected && Retry, query << ": " << issues);
+            if (rejected) {
+                UNIT_ASSERT_STRING_CONTAINS(issues, reason);
+            }
+            const auto after = GetNewRBOCompileCounters(kikimr);
+            UNIT_ASSERT_VALUES_EQUAL_C(after.first, before.first + !rejected, query);
+            UNIT_ASSERT_VALUES_EQUAL_C(after.second, before.second + rejected, query);
+        };
+
+        constexpr TStringBuf json = "JSON functions on row tables";
+        check("SELECT id FROM row_docs WHERE JSON_EXISTS(doc, '$.x');", json);
+        check("SELECT JSON_VALUE(doc, '$.x') FROM row_docs;", json);
+        check("SELECT JSON_QUERY(doc, '$.x') FROM row_docs;", json);
+        check("SELECT JSON_VALUE(doc, '$.x') FROM (SELECT doc FROM row_docs);", json);
+        check("SELECT doc FROM row_docs;");
+        check(R"(SELECT JSON_VALUE(Json('{"x":1}'), '$.x');)");
+        check("SELECT JSON_VALUE(doc, '$.x'), JSON_QUERY(doc, '$.x') FROM column_docs WHERE JSON_EXISTS(doc, '$.x');");
+        check("SELECT id FROM row_docs UNION ALL SELECT id FROM column_docs WHERE JSON_EXISTS(doc, '$.x');");
+        check("SELECT JSON_VALUE(c.doc, '$.x') FROM row_docs AS r JOIN column_docs AS c ON r.id = c.id;");
+        check("SELECT JSON_VALUE(r.doc, '$.x') FROM row_docs AS r JOIN column_docs AS c ON r.id = c.id;", json);
+
+        const TString target = "$q = Knn::ToBinaryStringFloat([1.0f, 0.0f]); ";
+        check(target + "SELECT Knn::CosineDistance(emb, $q) FROM row_docs;");
+        check(target + "SELECT id, Knn::CosineDistance(emb, $q) AS distance FROM row_docs ORDER BY id LIMIT 3;");
+        check(target + "SELECT id FROM row_docs ORDER BY Knn::CosineDistance(emb, $q) LIMIT 3;", "Vector search");
+        check(target + "SELECT id, Knn::CosineDistance(emb, $q) AS distance FROM row_docs ORDER BY distance LIMIT 3;", "Vector search");
+
+        if (!Retry) {
+            // Check the new RBO rejection independently of the YQL optimizer's index requirements.
+            check(target + R"(
+                SELECT id FROM row_docs ORDER BY HybridRank(FullTextScore(text, 'cats'), Knn::CosineDistance(emb, $q)) LIMIT 3;
+            )", "HybridRank requires the YQL optimizer");
+
+            auto indexed = db.ExecuteQuery(R"(
+                CREATE TABLE indexed_docs (
+                    id Uint64 NOT NULL, doc JsonDocument, emb String, PRIMARY KEY(id),
+                    INDEX by_doc GLOBAL USING json ON (doc),
+                    INDEX by_emb GLOBAL USING vector_kmeans_tree ON (emb)
+                        WITH (distance=euclidean, vector_type=float, vector_dimension=2, levels=1, clusters=2)
+                );
+            )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(indexed.IsSuccess(), indexed.GetIssues().ToString());
+            // No JSON predicate or distance expression can trigger the function checks here.
+            check("SELECT id FROM indexed_docs VIEW by_doc;", "JSON index reads");
+            check("SELECT id FROM indexed_docs VIEW by_emb;", "Vector index reads");
+        }
+    }
+
     Y_UNIT_TEST_TWIN(RowTableFallback, FallbackOnRowTables) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
@@ -616,10 +691,10 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
     }
 
-    Y_UNIT_TEST(QualifiedStarSubqueryFallsBackToYqlOptimizer) {
+    Y_UNIT_TEST_TWIN(QualifiedStarSubqueryWithStats, FallbackOnRowTables) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
-        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(FallbackOnRowTables);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
 
@@ -662,6 +737,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         ).ExtractValueSync();
 
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(HasFallbackIssue(result.GetIssues()), FallbackOnRowTables, result.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), R"([[["enabled"]]])");
         UNIT_ASSERT_C(result.GetStats().has_value(), "Missing full query statistics");
         UNIT_ASSERT_C(result.GetStats()->GetPlan().has_value(), "Missing query plan in full statistics");
@@ -675,14 +751,16 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_C(planRoot.contains("Stats"), plan);
 
         const auto compileCountersAfter = GetNewRBOCompileCounters(kikimr);
-        UNIT_ASSERT_VALUES_EQUAL(compileCountersAfter.first, compileCountersBefore.first);
-        UNIT_ASSERT_VALUES_EQUAL(compileCountersAfter.second, compileCountersBefore.second + 1);
+        UNIT_ASSERT_VALUES_EQUAL(compileCountersAfter.first, compileCountersBefore.first + (FallbackOnRowTables ? 0 : 1));
+        UNIT_ASSERT_VALUES_EQUAL(compileCountersAfter.second, compileCountersBefore.second + (FallbackOnRowTables ? 1 : 0));
     }
 
     Y_UNIT_TEST(ReqJsonLogsActualOptimizer) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
 
@@ -726,18 +804,19 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         auto newRboResult = querySession.ExecuteQuery(R"(
             /* req-json-new-rbo */
-            SELECT `id` FROM `doc` WHERE `flag`;
+            SELECT `d`.`id` FROM (SELECT `d_src`.* FROM `doc` AS `d_src` WHERE `d_src`.`flag`) AS `d`;
         )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(newRboResult.IsSuccess(), newRboResult.GetIssues().ToString());
         const auto newRboRequest = getCompletedRequest("req-json-new-rbo");
         UNIT_ASSERT_C(newRboRequest["used_new_rbo"].GetBooleanSafe(), newRboRequest.GetStringRobust());
 
-        // New RBO does not support this query, so it is compiled again with the old one.
+        // Force a retry for writes independently of which SELECT forms the new RBO supports.
         auto fallbackResult = querySession.ExecuteQuery(R"(
             /* req-json-fallback */
-            SELECT `d`.`id` FROM (SELECT `d_src`.* FROM `doc` AS `d_src` WHERE `d_src`.`flag`) AS `d`;
+            UPSERT INTO `doc` (`id`, `flag`) VALUES ('logged', true);
         )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(fallbackResult.IsSuccess(), fallbackResult.GetIssues().ToString());
+        UNIT_ASSERT_C(HasFallbackIssue(fallbackResult.GetIssues()), fallbackResult.GetIssues().ToString());
         const auto fallbackRequest = getCompletedRequest("req-json-fallback");
         UNIT_ASSERT_C(!fallbackRequest["used_new_rbo"].GetBooleanSafe(), fallbackRequest.GetStringRobust());
 
@@ -750,13 +829,14 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         const auto allNewRboRequest = getCompletedRequest("req-json-all-new-rbo");
         UNIT_ASSERT_C(allNewRboRequest["used_new_rbo"].GetBooleanSafe(), allNewRboRequest.GetStringRobust());
 
-        // Statements are compiled together, so one unsupported statement sends the whole query to the old RBO.
+        // Both statements are compiled together, so the write triggers a retry for the entire query.
         auto mixedResult = querySession.ExecuteQuery(R"(
             /* req-json-mixed */
             SELECT `id` FROM `doc` WHERE `flag`;
-            SELECT `d`.`id` FROM (SELECT `d_src`.* FROM `doc` AS `d_src` WHERE `d_src`.`flag`) AS `d`;
+            UPSERT INTO `doc` (`id`, `flag`) VALUES ('logged', true);
         )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(mixedResult.IsSuccess(), mixedResult.GetIssues().ToString());
+        UNIT_ASSERT_C(HasFallbackIssue(mixedResult.GetIssues()), mixedResult.GetIssues().ToString());
         const auto mixedRequest = getCompletedRequest("req-json-mixed");
         UNIT_ASSERT_C(!mixedRequest["used_new_rbo"].GetBooleanSafe(), mixedRequest.GetStringRobust());
     }

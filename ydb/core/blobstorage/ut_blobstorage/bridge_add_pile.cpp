@@ -493,10 +493,15 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
             }
             return true;
         };
+        // Request rejoin while the regular pile is offline, before it can form a quorum and advance.
+        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1, backupNode);
+        WaitUntil(env, [&] {
+            return QueryStorageConfig(env, backupNode).GetClusterState().GetPerPileState(1)
+                == NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1;
+        }, "regular pile awaits quorum before restart");
         for (ui32 nodeId = regularNode; nodeId < backupNode; ++nodeId) {
             env.StartNode(nodeId);
         }
-        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1, backupNode);
         WaitUntil(env, [&] {
             return QueryStorageConfig(env, backupNode).GetClusterState().GetPerPileState(1)
                 == NKikimrBridge::TClusterState::SYNCHRONIZED;

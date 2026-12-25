@@ -116,21 +116,21 @@ struct TTestSetup {
     }
 
     void SendRetriableError() {
-        auto ev = std::make_unique<NBlobCache::TEvBlobCache::TEvReadBlobRangeResult>(BlobRange, NKikimrProto::EReplyStatus::ERROR,
-            "503 Please reduce your request rate.", "SlowDown, Please reduce your request rate.", false, StorageId, true);
-        Runtime->Send(new IEventHandle(ActorId, Sender, ev.release()));
+        Runtime->Send(IEventHandle::Create(
+            ActorId, Sender, NActors::NewEvent<NBlobCache::TEvBlobCache::TEvReadBlobRangeResult>(BlobRange, NKikimrProto::EReplyStatus::ERROR,
+                                 "503 Please reduce your request rate.", "SlowDown, Please reduce your request rate.", false, StorageId, true)));
     }
 
     void SendNonRetriableError() {
-        auto ev = std::make_unique<NBlobCache::TEvBlobCache::TEvReadBlobRangeResult>(
-            BlobRange, NKikimrProto::EReplyStatus::ERROR, "access denied", "AccessDenied, Access Denied", false, StorageId, false);
-        Runtime->Send(new IEventHandle(ActorId, Sender, ev.release()));
+        Runtime->Send(IEventHandle::Create(
+            ActorId, Sender, NActors::NewEvent<NBlobCache::TEvBlobCache::TEvReadBlobRangeResult>(BlobRange, NKikimrProto::EReplyStatus::ERROR,
+                                 "access denied", "AccessDenied, Access Denied", false, StorageId, false)));
     }
 
     void SendSuccess() {
-        auto ev = std::make_unique<NBlobCache::TEvBlobCache::TEvReadBlobRangeResult>(
-            BlobRange, NKikimrProto::EReplyStatus::OK, TString(100, 'x'), TString{}, false, StorageId, false);
-        Runtime->Send(new IEventHandle(ActorId, Sender, ev.release()));
+        Runtime->Send(
+            IEventHandle::Create(ActorId, Sender, NActors::NewEvent<NBlobCache::TEvBlobCache::TEvReadBlobRangeResult>(BlobRange,
+                                                      NKikimrProto::EReplyStatus::OK, TString(100, 'x'), TString{}, false, StorageId, false)));
     }
 
     void WaitFor(TDuration d) {

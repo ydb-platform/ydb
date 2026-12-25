@@ -1048,7 +1048,7 @@ void TAsyncHttpServer::Initialize(
     }
     AggregatedUserCounters_ = MakeIntrusive<TUserCounters>(
             Config, sqsCounters->GetSubgroup("subsystem", "core"), ymqCounters,
-            nullptr, TOTAL_COUNTER_LABEL, nullptr, true
+            TOTAL_COUNTER_LABEL, nullptr, true
     );
     AggregatedUserCounters_->ShowDetailedCounters(TInstant::Max());
     PoolId_ = poolId;

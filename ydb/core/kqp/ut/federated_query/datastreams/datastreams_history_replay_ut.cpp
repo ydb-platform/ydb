@@ -475,10 +475,6 @@ Y_UNIT_TEST_SUITE(StreamingHistoryReplay) {
             PRAGMA pq.EnableDeduplication = "FALSE";
             INSERT INTO historySource.`{output_topic}` SELECT "new:" || Data FROM historySource.`{input_topic}`
         END DO)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic);
-<<<<<<< HEAD
-        ExecQuery("ALTER STREAMING QUERY historyQuery SET (FORCE = FALSE)" + body,
-            NYdb::EStatus::BAD_REQUEST, "PQ sinks with deduplication");
-=======
 
         if constexpr (Stopped) {
             ExecQuery("ALTER STREAMING QUERY historyQuery SET (RUN = FALSE, FORCE = TRUE)" + body);
@@ -491,7 +487,6 @@ Y_UNIT_TEST_SUITE(StreamingHistoryReplay) {
                 "ALTER STREAMING QUERY historyQuery SET (FORCE = FALSE)" + body, NYdb::EStatus::BAD_REQUEST, "PQ sinks with deduplication");
         }
 
->>>>>>> 0981ab264cb (YQ-5980 fixed stopped streaming queries settings change (#64814))
         ExecQuery("ALTER STREAMING QUERY historyQuery SET (FORCE = TRUE)" + body);
         WriteTopicMessage(InputTopic, "live");
         ReadTopicMessages(OutputTopic, {"old", "new:live"});
@@ -574,18 +569,12 @@ Y_UNIT_TEST_SUITE(StreamingHistoryReplay) {
         const std::string body = fmt::format(R"( AS DO BEGIN
             INSERT INTO historySource.`{output_topic}` SELECT "new:" || Data FROM historySource.`{input_topic}`
         END DO)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic);
-<<<<<<< HEAD
-        ExecQuery("ALTER STREAMING QUERY historyQuery SET (FORCE = FALSE)" + body,
-            NYdb::EStatus::PRECONDITION_FAILED, "Changing the query text will result in the loss of the checkpoint.");
-        ExecQuery("ALTER STREAMING QUERY historyQuery SET (FORCE = TRUE)" + body);
-=======
         ExecQuery("ALTER STREAMING QUERY historyQuery SET (FORCE = FALSE)" + body, NYdb::EStatus::PRECONDITION_FAILED,
             "Changing the query text will result in the loss of the checkpoint.");
         ExecQuery("ALTER STREAMING QUERY historyQuery SET (RUN = FALSE, FORCE = TRUE)" + body);
         ExecQuery("ALTER STREAMING QUERY historyQuery SET (RUN = TRUE, FORCE = FALSE)", NYdb::EStatus::PRECONDITION_FAILED,
             "state recomputation is disabled");
         ExecQuery("ALTER STREAMING QUERY historyQuery SET (RUN = TRUE)");
->>>>>>> 0981ab264cb (YQ-5980 fixed stopped streaming queries settings change (#64814))
         WriteTopicMessage(InputTopic, "live");
         ReadTopicMessages(OutputTopic, {"old", "new:live"});
     }

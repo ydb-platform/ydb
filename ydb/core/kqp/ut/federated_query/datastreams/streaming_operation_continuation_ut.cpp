@@ -116,30 +116,12 @@ struct TContinuationTest {
             }
         });
 
-<<<<<<< HEAD
-        const auto endpoint = GetEnv("YDB_ENDPOINT");
-        const auto database = "/" + GetEnv("YDB_DATABASE");
-        TDriver externalDriver(TDriverConfig().SetEndpoint(endpoint).SetDatabase(database));
-        NTopic::TTopicClient topics(externalDriver);
-        for (const auto& name : {InputTopic, OutputTopic}) {
-            auto status = topics.CreateTopic(name, NTopic::TCreateTopicSettings().PartitioningSettings(1, 1)).GetValueSync();
-            UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
-        }
-        Exec(TStringBuilder() << "CREATE EXTERNAL DATA SOURCE Source WITH (SOURCE_TYPE = 'Ydb', LOCATION = '"
-            << endpoint << "', DATABASE_NAME = '" << database << "', AUTH_METHOD = 'NONE');");
-        if (initializeMetadata) {
-            // Initialize metadata independently of the operation being interrupted.
-            Exec(TStringBuilder() << "CREATE STREAMING QUERY Warmup WITH (RUN = FALSE) AS DO BEGIN "
-                "INSERT INTO Source.`" << OutputTopic << "` SELECT value FROM Source.`" << InputTopic
-                << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;");
-=======
         // Local topics keep schema lookup in simulated time. External YDB sources use an asynchronous SDK DescribePath.
         Exec("CREATE TOPIC InputTopic; CREATE TOPIC OutputTopic;");
 
         if (initializeMetadata) {
             // Initialize metadata independently of the operation being interrupted.
             Exec(TStringBuilder() << "CREATE STREAMING QUERY Warmup WITH (RUN = FALSE)" << QueryBody);
->>>>>>> 0981ab264cb (YQ-5980 fixed stopped streaming queries settings change (#64814))
             Exec("DROP STREAMING QUERY Warmup;");
         }
     }
@@ -191,13 +173,7 @@ struct TContinuationTest {
     }
 
     TString CreateQuery() const {
-<<<<<<< HEAD
-        return TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery WITH (RUN = FALSE) AS DO BEGIN "
-            "INSERT INTO Source.`" << OutputTopic << "` SELECT value FROM Source.`" << InputTopic
-            << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;";
-=======
         return TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery WITH (RUN = FALSE)" << QueryBody;
->>>>>>> 0981ab264cb (YQ-5980 fixed stopped streaming queries settings change (#64814))
     }
 
     void Replay(const TEvTrackOperationCompletion& request, ui32 node = 0) {
@@ -362,13 +338,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         f.CheckSettled();
         f.Exec("ALTER STREAMING QUERY ContinuedQuery SET (RUN = FALSE);");
         f.CheckSettled();
-<<<<<<< HEAD
-        f.Exec(TStringBuilder() << "CREATE OR REPLACE STREAMING QUERY ContinuedQuery WITH (RUN = FALSE) AS DO BEGIN "
-            "INSERT INTO Source.`" << f.OutputTopic << "` SELECT value FROM Source.`" << f.InputTopic
-            << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;");
-=======
         f.Exec(TStringBuilder() << "CREATE OR REPLACE STREAMING QUERY ContinuedQuery WITH (RUN = FALSE)" << TContinuationTest::QueryBody);
->>>>>>> 0981ab264cb (YQ-5980 fixed stopped streaming queries settings change (#64814))
         f.CheckSettled();
         f.Exec("DROP STREAMING QUERY ContinuedQuery;");
         f.CheckDropped();
@@ -1913,17 +1883,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         TBlockEvents<TEvTrackOperationCompletion> tracking(f.Runtime);
         TBlockEvents<TEvKqp::TEvQueryRequest> locking(f.Runtime, IsLockRequest);
         TBlockEvents<TEvKqp::TEvScriptRequest> starting(f.Runtime);
-<<<<<<< HEAD
-        f.Start(TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery AS DO BEGIN "
-            "INSERT INTO Source.`" << f.OutputTopic << "` SELECT value FROM Source.`" << f.InputTopic
-            << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;");
-        f.WaitFor("operation awaiting row lock", [&] { return !tracking.empty() && !locking.empty(); });
-=======
         f.Start(TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery" << TContinuationTest::QueryBody);
-        f.WaitFor("operation awaiting row lock", [&] {
-            return !tracking.empty() && !locking.empty();
-        });
->>>>>>> 0981ab264cb (YQ-5980 fixed stopped streaming queries settings change (#64814))
+        f.WaitFor("operation awaiting row lock", [&] { return !tracking.empty() && !locking.empty(); });
         f.CrashOwner(tracking.front()->Get()->GetOperationOwner());
         locking.Stop().clear();
         tracking.Unblock().Stop();
@@ -2127,13 +2088,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         TContinuationTest f(true, RemoteOwner ? 2 : 1);
         TBlockEvents<TEvTrackOperationCompletion> tracking(f.Runtime);
         TBlockEvents<TEvKqp::TEvScriptRequest> starting(f.Runtime);
-<<<<<<< HEAD
-        const TString query = TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery AS DO BEGIN "
-            "INSERT INTO Source.`" << f.OutputTopic << "` SELECT value FROM Source.`" << f.InputTopic
-            << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;";
-=======
         const TString query = TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery" << TContinuationTest::QueryBody;
->>>>>>> 0981ab264cb (YQ-5980 fixed stopped streaming queries settings change (#64814))
         if constexpr (RemoteOwner) {
             f.StartOnNode(query, f.RemoteOwnerNode());
         } else {

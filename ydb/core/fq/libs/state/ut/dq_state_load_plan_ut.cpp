@@ -1091,15 +1091,9 @@ Y_UNIT_TEST_SUITE(TStreamingOffsetRecoveryPlan) {
             NYql::TIssues issues;
             UNIT_ASSERT_VALUES_EQUAL(OffsetPlan(old.Params(), next.Params(), force, plan, issues), force);
             UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), TStringBuilder()
-<<<<<<< HEAD
                 << "Streaming aggregation output table is missing in the new query: /Root/output"
                 << ", available output tables: /Root/alpha, /Root/middle, /Root/zeta"
-                << (force ? ", FORCE=true discards this state" : ""));
-=======
-                                                               << "Streaming aggregation output table is missing in the new query: /Root/output"
-                                                               << ", available output tables: /Root/alpha, /Root/middle, /Root/zeta"
-                                                               << (force ? ". The query will continue without this state" : ""));
->>>>>>> 0981ab264cb (YQ-5980 fixed stopped streaming queries settings change (#64814))
+                << (force ? ". The query will continue without this state" : ""));
         }
     }
 
@@ -3439,15 +3433,10 @@ Y_UNIT_TEST_SUITE(TStreamingOffsetRecoveryResolver) {
         }
     }
     Y_UNIT_TEST(CheckpointReadErrorsRemainFatalWithForce) {
-<<<<<<< HEAD
-        for (bool force : {false, true}) {
-            for (ui32 failure : {1, 8, 9, 10, 11}) {
-=======
         CheckOffsetResolver("old", "new", /* force */ true, /* failure */ 0, /* fallback */ true, /* cancel */ false, /* corrupt */ 1);
 
-        for (bool force : { false, true }) {
-            for (ui32 failure : { 1, 8, 9, 10, 11 }) {
->>>>>>> 0981ab264cb (YQ-5980 fixed stopped streaming queries settings change (#64814))
+        for (bool force : {false, true}) {
+            for (ui32 failure : {1, 8, 9, 10, 11}) {
                 CheckOffsetResolver("old", "new", force, 0, false, false, failure);
             }
         }

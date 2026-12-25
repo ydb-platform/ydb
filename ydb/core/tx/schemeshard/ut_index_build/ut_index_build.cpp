@@ -10,6 +10,7 @@
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/scheme_board/events.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
+#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/tx_allocator_client/actor_client.h>
@@ -2230,14 +2231,14 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         CheckGlobalSyncRebuildWithLostProposalReply(NKikimrSchemeOp::ESchemeOpMoveIndex);
     }
 
-    Y_UNIT_TEST_TWIN(GlobalSyncRebuildRetriesUnlock, Cancelled) {
+    void CheckGlobalSyncRebuildRetriesUnlock(bool cancelled) {
         TGlobalSyncRebuildCleanupTest test;
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> unlock(test.Runtime, [&](const auto& ev) {
             const auto& record = ev->Get()->Record;
             return ev->Cookie == test.BuildId && record.TransactionSize() == 1
                 && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock;
         });
-        if (Cancelled) {
+        if (cancelled) {
             test.StartCancellation();
             test.Proposals.Stop().Unblock();
         } else {
@@ -2262,9 +2263,17 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
 
         unlock.Stop().Unblock();
         test.Env.TestWaitNotification(test.Runtime, test.BuildId);
-        UNIT_ASSERT_VALUES_EQUAL(test.Build().State, Cancelled ? TIndexBuildInfo::EState::Cancelled : TIndexBuildInfo::EState::Done);
+        UNIT_ASSERT_VALUES_EQUAL(test.Build().State, cancelled ? TIndexBuildInfo::EState::Cancelled : TIndexBuildInfo::EState::Done);
         UNIT_ASSERT(!test.SchemeShard->LockedPaths.contains(test.Build().TablePathId));
-        UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(test.Runtime).GetPathId() == test.OriginalImplId, Cancelled);
+        UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(test.Runtime).GetPathId() == test.OriginalImplId, cancelled);
+    }
+
+    Y_UNIT_TEST(GlobalSyncRebuildRetriesUnlockAfterPublication) {
+        CheckGlobalSyncRebuildRetriesUnlock(false);
+    }
+
+    Y_UNIT_TEST(GlobalSyncRebuildRetriesUnlockAfterCancellation) {
+        CheckGlobalSyncRebuildRetriesUnlock(true);
     }
 
     void DropIndex(NKikimrSchemeOp::EIndexType indexType) {

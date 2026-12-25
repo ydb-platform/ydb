@@ -39,7 +39,14 @@ public:
                 result.TableId.Reset(new NKikimr::TTableId(*data->TableId));
                 result.KeyColumnCount = data->KeyColumnCount;
 
-                for (auto& column : table.ColumnNames) {
+                TSet<TString> columnNames = table.ColumnNames;
+                for (const auto& [name, column] : data->Columns) {
+                    if (column.KeyPosition >= 0) {
+                        columnNames.insert(name);
+                    }
+                }
+
+                for (auto& column : columnNames) {
                     auto columnInfo = data->Columns.FindPtr(column);
                     Y_ABORT_UNLESS(column);
 

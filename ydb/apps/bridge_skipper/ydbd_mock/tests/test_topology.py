@@ -22,7 +22,7 @@ class DefaultsTest(unittest.TestCase):
                         Topology.from_yaml(yaml.safe_dump({"piles": ["east"], **data}))
 
     def test_empty_per_pile_keeps_default_node_count(self):
-        t = Topology.from_yaml("piles: [east]\\nnodes_per_pile: 5\\nper_pile: {}")
+        t = Topology.from_yaml("piles: [east]\nnodes_per_pile: 5\nper_pile: {}")
         self.assertEqual(t.nodes_per_pile, {"east": 5})
         self.assertEqual(t.static_quorum, {"east": 3})
 

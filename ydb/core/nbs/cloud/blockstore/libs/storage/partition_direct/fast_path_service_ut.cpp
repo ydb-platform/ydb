@@ -126,6 +126,7 @@ struct TFixture: public NUnitTest::TBaseFixture
     {
         NProto::TStorageServiceConfig storageServiceConfig;
         storageServiceConfig.SetCopyRangeBandwidthMbs(copyRangeBandwidthMbs);
+        storageServiceConfig.SetDDiskPoolName("default-pool");
 
         TVector<IDirectBlockGroupPtr> directBlockGroups;
         directBlockGroups.reserve(VChunkPerRegionCount);
@@ -151,6 +152,7 @@ struct TFixture: public NUnitTest::TBaseFixture
                 .DiskId = "disk-id",
                 .TabletId = 100,
                 .Generation = 1},
+            "volume-pool",
             0,
             DefaultBlockSize,
             std::move(directBlockGroups),
@@ -194,6 +196,16 @@ struct TFixture: public NUnitTest::TBaseFixture
 
 Y_UNIT_TEST_SUITE(TFastPathServiceTest)
 {
+    Y_UNIT_TEST_F(ShouldGroupCountersByVolumePool, TFixture)
+    {
+        auto service = MakeService(0);
+
+        const auto partitions =
+            NKikimr::GetServiceCounters(Counters, "nbs_partitions");
+        UNIT_ASSERT(partitions->FindSubgroup("ddiskPool", "volume-pool"));
+        UNIT_ASSERT(!partitions->FindSubgroup("ddiskPool", "default-pool"));
+    }
+
     Y_UNIT_TEST_F(ShouldNotThrottleCopyRangeWhenDisabled, TFixture)
     {
         auto service = MakeService(0);

@@ -148,7 +148,8 @@ Y_UNIT_TEST_SUITE(TFrontendRegistryTest)
         UNIT_ASSERT_VALUES_EQUAL(volume.GetPartitionsCount(), 1);
         UNIT_ASSERT_VALUES_EQUAL(
             static_cast<ui32>(volume.GetStorageMediaKind()),
-            static_cast<ui32>(NNbs1CompatApi::NProto::STORAGE_MEDIA_SSD));
+            static_cast<ui32>(NNbs1CompatApi::NProto::
+                                  STORAGE_MEDIA_SSD_DIRECT_MIRROR3OF5_GROUP));
         UNIT_ASSERT_VALUES_EQUAL(
             volume.GetConfigVersion(),
             expected.GetVersion());

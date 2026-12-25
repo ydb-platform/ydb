@@ -11,6 +11,7 @@ PEERDIR(
     util
     ydb/public/api/grpc
     ydb/public/sdk/cpp/src/client/coordination
+    ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections
 )
 
 SRCS(

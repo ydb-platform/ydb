@@ -2,10 +2,16 @@
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/type_switcher.h>
 
+#define INCLUDE_YDB_INTERNAL_H
+#include <ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections/grpc_connections.h>
+#undef INCLUDE_YDB_INTERNAL_H
+
 #include "coordination_grpc_mock.h"
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
+
+#include <memory>
 
 using namespace NYdb;
 using namespace NYdb::NCoordination;
@@ -200,6 +206,7 @@ Y_UNIT_TEST_SUITE(Coordination) {
         std::optional<TDriver> driver(std::in_place, config);
         std::optional<TClient> client(std::in_place, *driver);
 
+        const std::weak_ptr<TGRpcConnectionsImpl> weakConnections = CreateInternalInterface(*driver);
         auto droppedPromise = NThreading::NewPromise();
         auto droppedFuture = droppedPromise.GetFuture();
         auto settings = TSessionSettings()
@@ -215,6 +222,12 @@ Y_UNIT_TEST_SUITE(Coordination) {
         auto res = client->StartSession("/Some/Path", settings).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(res.GetStatus(), EStatus::SUCCESS, res.GetIssues().ToString());
         UNIT_ASSERT(droppedFuture.Wait(TDuration::Seconds(10)));
+
+        // The session keeps the connections alive. Only take a strong reference after the callback drops the driver.
+        auto connections = weakConnections.lock();
+        UNIT_ASSERT(connections);
+        connections->Stop(true);
+        UNIT_ASSERT_VALUES_EQUAL(res.ExtractResult().GetConnectionState(), EConnectionState::STOPPED);
     }
 
 }

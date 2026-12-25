@@ -345,6 +345,25 @@ Y_UNIT_TEST_SUITE(TArrowPushDown) {
         UNIT_ASSERT_VALUES_EQUAL(kept[0], 0);
     }
 
+    Y_UNIT_TEST(NestedUuidCannotPruneUnannotatedColumnWithSameName) {
+        using namespace parquet;
+        auto id = schema::PrimitiveNode::Make("id", Repetition::REQUIRED, Type::FIXED_LEN_BYTE_ARRAY, ConvertedType::NONE, 16);
+        auto nestedId = schema::PrimitiveNode::Make("id", Repetition::REQUIRED, LogicalType::UUID(), Type::FIXED_LEN_BYTE_ARRAY, 16);
+        auto nested = schema::GroupNode::Make("nested", Repetition::REQUIRED, { nestedId });
+        auto descriptor = std::make_shared<SchemaDescriptor>();
+        descriptor->Init(schema::GroupNode::Make("schema", Repetition::REQUIRED, { id, nested }));
+
+        const TString target(16, '\x11');
+        const TString other(16, '\x22');
+        TFileMetaDataBuilder builder{ descriptor };
+        builder.AddRowGroup().AddColumnFlbaStatistics(0, target, target).AddColumnFlbaStatistics(1, other, other).Build();
+        auto metadata = builder.Build();
+        auto predicate = BuildPredicate(TStringBuilder() << "comparison { operation: EQ left_value { column: \"id\" }"
+                                                         << " right_value { typed_value { type { type_id: UUID } value { "
+                                                         << UuidValueField(target) << " } } } }");
+        UNIT_ASSERT_VALUES_EQUAL(NDq::MatchedRowGroups(metadata, predicate), (TVector<ui64>{ 0 }));
+    }
+
     Y_UNIT_TEST(Flba32WithoutUuidLogicalTypeNotTreatedAsUuid) {
         // FLBA(32) with NONE logical type should NOT be treated as UUID.
         const TString lo(32, '\x10');

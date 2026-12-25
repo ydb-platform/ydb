@@ -6,7 +6,7 @@ Integration tests for Parquet min/max predicate pushdown in S3 Federated Query.
 Tests cover timestamp and UUID predicates.
 """
 
-import struct
+from uuid import UUID
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -16,18 +16,30 @@ import yatest
 
 import ydb.tests.fq.s3.s3_helpers as s3_helpers
 
+UUID_TARGET = "00112233-4455-4677-8899-aabbccddeeff"
+
 
 class TestS3ParquetPushdown:
     """Integration tests for Parquet min/max predicate pushdown."""
 
-    def _yql_uuid_bytes(self, uuid_str):
-        """Convert UUID string to YQL internal byte representation (little-endian)."""
-        hex_str = uuid_str.replace('-', '')
-        dw = [int(hex_str[i : i + 4], 16) for i in range(0, 32, 4)]
-        dw[0], dw[1] = dw[1], dw[0]
-        for i in range(4, 8):
-            dw[i] = ((dw[i] >> 8) & 0xFF) | ((dw[i] & 0xFF) << 8)
-        return struct.pack('<8H', *dw)
+    def _upload_uuid_fixture(self, s3, client, unique_prefix, filename, uuid_columns):
+        # PyArrow 5 reads UUID annotations but cannot write them. See test_format_data/generate_uuid_parquet.py.
+        base_path = "ydb/tests/fq/s3/test_format_data"
+        metadata = pq.read_metadata(yatest.common.source_path(f"{base_path}/{filename}"))
+        for name in uuid_columns:
+            index = metadata.schema.names.index(name)
+            column = metadata.schema.column(index)
+            assert (column.physical_type, column.length, column.logical_type.type) == (
+                "FIXED_LEN_BYTE_ARRAY",
+                16,
+                "UUID",
+            )
+            for i in range(metadata.num_row_groups):
+                group = metadata.row_group(i)
+                stats = group.column(index).statistics
+                assert stats is not None and (stats.has_min_max or stats.null_count == group.num_rows), (name, i)
+        s3_helpers.create_bucket_and_upload_file(filename, s3.s3_url, "fbucket", base_path)
+        return client.create_external_data_source(unique_prefix + "conn", "fbucket").name
 
     def setup_s3_and_connection(self, s3, client, unique_prefix, filename, table):
         """Create S3 bucket, upload parquet file, and create storage connection."""
@@ -79,20 +91,8 @@ class TestS3ParquetPushdown:
         ],
     )
     def test_s3_push_down_parquet_mixed_row_group(self, s3, client, unique_prefix, predicate, pushed_columns):
-        def ids(first, second):
-            values = [self._yql_uuid_bytes(f"00000000-0000-4000-8000-{i:012d}") for i in (first, second)]
-            return pa.array(values, type=pa.binary(length=16))
-
-        table = pa.table(
-            {
-                "n": pa.array([1, 2], type=pa.int32()),
-                "ts": pa.array([1_718_323_200_000, 1_718_409_600_000], type=pa.timestamp(unit="ms")),
-                "id1": ids(first=1, second=3),
-                "id2": ids(first=2, second=4),
-            }
-        )
-        filename = "mixed_row_group.parquet"
-        conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
+        filename = "uuid_mixed.parquet"
+        conn = self._upload_uuid_fixture(s3, client, unique_prefix, filename, ("id1", "id2"))
         for enabled in (False, True):
             uuid_enabled = enabled and "id1" in pushed_columns
             sql = f'''
@@ -116,17 +116,15 @@ class TestS3ParquetPushdown:
 
     @pytest.mark.parametrize("enabled", [False, True], ids=["disabled", "enabled"])
     def test_s3_push_down_parquet_uuid_pragma(self, s3, client, unique_prefix, enabled):
-        uuid = "11111111-1111-4111-8111-111111111111"
-        table = pa.table({'event_id': pa.array([self._yql_uuid_bytes(uuid)], type=pa.binary(16))})
-        filename = 'uuid_pragma.parquet'
-        conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
+        filename = "uuid.parquet"
+        conn = self._upload_uuid_fixture(s3, client, unique_prefix, filename, ("event_id",))
         sql = f'''
             PRAGMA s3.UsePredicatePushdown = "false";
             PRAGMA s3.UseUuidPredicatePushdown = "{str(enabled).lower()}";
-            SELECT event_id
+            SELECT CAST(event_id AS Utf8)
             FROM `{conn}`.`/{filename}`
-            WITH (FORMAT="parquet", SCHEMA=(event_id Uuid NOT NULL))
-            WHERE event_id = Uuid("{uuid}");
+            WITH (FORMAT="parquet", SCHEMA=(event_id Uuid))
+            WHERE event_id = Uuid("{UUID_TARGET}");
             '''
 
         source = self._explain_s3_source(client, sql)
@@ -134,22 +132,17 @@ class TestS3ParquetPushdown:
             assert "event_id" in source["Filter"], source
         else:
             assert "Filter" not in source, source
+        rows = client.execute(sql).result_set().rows
+        assert [row[0] for row in rows] == [UUID_TARGET, UUID_TARGET]
 
     def test_s3_push_down_parquet_uuid_pragma_with_timestamp(self, s3, client, unique_prefix):
-        uuid = "11111111-1111-4111-8111-111111111111"
-        table = pa.table(
-            {
-                'event_id': pa.array([self._yql_uuid_bytes(uuid)], type=pa.binary(16)),
-                'event_time': pa.array([86_400_000], type=pa.timestamp('ms')),
-            }
-        )
-        filename = 'uuid_pragma_with_timestamp.parquet'
-        conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
+        filename = "uuid_mixed.parquet"
+        conn = self._upload_uuid_fixture(s3, client, unique_prefix, filename, ("id1", "id2"))
         sql = f'''
             SELECT *
             FROM `{conn}`.`/{filename}`
-            WITH (FORMAT="parquet", SCHEMA=(event_id Uuid NOT NULL, event_time Timestamp NOT NULL))
-            WHERE event_id = Uuid("{uuid}") AND event_time >= Timestamp("1970-01-02T00:00:00Z");
+            WITH (FORMAT="parquet", SCHEMA=(id1 Uuid NOT NULL, ts Timestamp NOT NULL))
+            WHERE id1 = Uuid("00000000-0000-4000-8000-000000000001") AND ts >= Timestamp("1970-01-02T00:00:00Z");
             '''
 
         for global_setting, uuid_setting in (
@@ -164,8 +157,8 @@ class TestS3ParquetPushdown:
                 pragmas += f'PRAGMA s3.UseUuidPredicatePushdown = "{uuid_setting}";\n'
             source = self._explain_s3_source(client, pragmas + sql)
             pushed_filter = source.get("Filter", "")
-            assert ("event_time" in pushed_filter) == (global_setting == 'true'), source
-            assert ("event_id" in pushed_filter) == (uuid_setting == 'true'), source
+            assert ("ts" in pushed_filter) == (global_setting == 'true'), source
+            assert ("id1" in pushed_filter) == (uuid_setting == 'true'), source
 
         uuid_only_pragmas = (
             'PRAGMA s3.UsePredicatePushdown = "false";\n' 'PRAGMA s3.UseUuidPredicatePushdown = "true";\n'
@@ -174,26 +167,20 @@ class TestS3ParquetPushdown:
         assert "Filter" not in source, source
 
         timestamp_only_sql = f'''
-            SELECT event_time
+            SELECT ts
             FROM `{conn}`.`/{filename}`
-            WITH (FORMAT="parquet", SCHEMA=(event_time Timestamp NOT NULL))
-            WHERE event_time >= Timestamp("1970-01-02T00:00:00Z");
+            WITH (FORMAT="parquet", SCHEMA=(ts Timestamp NOT NULL))
+            WHERE ts >= Timestamp("1970-01-02T00:00:00Z");
             '''
         source = self._explain_s3_source(client, uuid_only_pragmas + timestamp_only_sql)
         assert "Filter" not in source, source
 
     def test_s3_push_down_parquet_uuid_nullable(self, s3, client, unique_prefix):
-        table = pa.table(
-            {
-                'event_id': pa.array([None, bytes(16)], type=pa.binary(16)),
-                'attempt': pa.array([1, 2], type=pa.int32()),
-            }
-        )
-        filename = 'uuid_nullable.parquet'
-        conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
+        filename = "uuid.parquet"
+        conn = self._upload_uuid_fixture(s3, client, unique_prefix, filename, ("event_id",))
         # Neither IS NULL nor an integer comparison requires a UUID literal.
         sql = f'''
-            SELECT *
+            SELECT attempt
             FROM `{conn}`.`/{filename}`
             WITH (FORMAT="parquet", SCHEMA=(event_id Uuid, attempt Int32 NOT NULL))
             WHERE event_id IS NULL AND attempt = 1;
@@ -207,138 +194,73 @@ class TestS3ParquetPushdown:
             assert ("event_id" in source["Filter"]) == (uuid == 'true'), source
             assert ("attempt" in source["Filter"]) == (general == 'true'), source
 
-    def test_s3_push_down_parquet_uuid(self, kikimr, s3, client, unique_prefix):
-        """Test UUID column pushdown with EQ operator."""
-        uuid_a = "11111111-1111-4111-8111-111111111111"
-        uuid_b = "22222222-2222-4222-8222-222222222222"
-        uuid_c = "33333333-3333-4333-8333-333333333333"
-        big = "x" * 100000
-        # Row groups: [uuid_a, uuid_a], [uuid_b, uuid_b], [uuid_c, uuid_c]
-        data = [
-            [
-                self._yql_uuid_bytes(uuid_a),
-                self._yql_uuid_bytes(uuid_a),
-                self._yql_uuid_bytes(uuid_b),
-                self._yql_uuid_bytes(uuid_b),
-                self._yql_uuid_bytes(uuid_c),
-                self._yql_uuid_bytes(uuid_c),
-            ],
-            ["a1", "a2", big, big, "c1", "c2"],
-        ]
-        schema = pa.schema([('id', pa.binary(16)), ('fruit', pa.string())])
-        table = pa.Table.from_arrays(data, schema=schema)
-        filename = 'test_s3_push_down_parquet_uuid.parquet'
-        conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
+            rows = client.execute(pragmas + sql).result_set().rows
+            assert [row[0] for row in rows] == [1]
 
+    @pytest.mark.parametrize(
+        "predicate, expected, ingress_rows",
+        [
+            pytest.param(f'event_id = Uuid("{UUID_TARGET}")', [7, 8], 4, id="eq"),
+            pytest.param('event_id = Uuid("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")', [], 2, id="miss"),
+            pytest.param(
+                f'event_id != Uuid("{UUID_TARGET}")',
+                [3, 4, 5, 6, 9, 10, 11, 12, 13, 14],
+                12,
+                id="ne",
+            ),
+            pytest.param(
+                f'event_id BETWEEN Uuid("{UUID_TARGET}") AND Uuid("00112233-4455-4677-8899-aabbccddef00")',
+                [7, 8],
+                14,
+                id="between",
+            ),
+        ],
+    )
+    def test_s3_push_down_parquet_uuid(self, s3, client, unique_prefix, predicate, expected, ingress_rows):
+        # Seven two-row groups. The all-NULL group has no bounds and is always read.
+        # Only group 3 matches UUID_TARGET. Group 2 contains its byte-swapped counterpart.
+        filename = "uuid.parquet"
+        conn = self._upload_uuid_fixture(s3, client, unique_prefix, filename, ("event_id",))
+        for enabled in (False, True):
+            sql = f'''
+                PRAGMA s3.UsePredicatePushdown = "false";
+                PRAGMA s3.UseUuidPredicatePushdown = "{str(enabled).lower()}";
+                PRAGMA s3.ArrowParallelRowGroupCount = "5";
+                PRAGMA s3.ArrowRowGroupReordering = "true";
+                SELECT attempt
+                FROM `{conn}`.`/{filename}`
+                WITH (FORMAT="parquet", SCHEMA=(event_id Uuid, attempt Int32 NOT NULL))
+                WHERE {predicate};
+                '''
+            query = client.execute(sql).check()
+            rows = query.result_set().rows
+            assert sorted(row[0] for row in rows) == expected, sql
+            assert query.metric("IngressRows") == (ingress_rows if enabled else 14), sql
+
+    def test_s3_push_down_parquet_uuid_unannotated_reads_all_groups(self, s3, client, unique_prefix):
+        # Legacy files store YQL bytes without a logical type. Both groups must be read.
+        values = [UUID(UUID_TARGET).bytes_le] * 2 + [bytes(16)] * 2
+        table = pa.table({"event_id": pa.array(values, type=pa.binary(16))})
+        filename = "uuid_unannotated.parquet"
+        conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
+        metadata = pq.read_metadata(yatest.common.work_path(filename))
+        assert metadata.schema.column(0).logical_type.type == "NONE"
+        assert metadata.num_row_groups == 2
+        assert all(metadata.row_group(i).column(0).statistics.has_min_max for i in range(2))
         sql = f'''
+            PRAGMA s3.UsePredicatePushdown = "true";
             PRAGMA s3.UseUuidPredicatePushdown = "true";
-            SELECT
-                `fruit`, CAST(`id` as Utf8)
-            FROM
-                `{conn}`.`/{filename}`
-            WITH (FORMAT="parquet",
-                SCHEMA=(
-                  `id` Uuid NOT NULL,
-                  `fruit` Utf8 NOT NULL
-                ))
-            WHERE id = Uuid("{uuid_c}")
-            '''
-        self._assert_pushdown_correctness(
-            client,
-            sql,
-            [
-                ("c1", uuid_c),
-                ("c2", uuid_c),
-            ],
-        )
-
-    def test_s3_push_down_parquet_uuid_miss(self, kikimr, s3, client, unique_prefix):
-        """Test UUID pushdown where predicate matches no rows."""
-        uuid_a = "11111111-1111-4111-8111-111111111111"
-        uuid_b = "22222222-2222-4222-8222-222222222222"
-        uuid_miss = "44444444-4444-4444-8444-444444444444"
-        data = [
-            [
-                self._yql_uuid_bytes(uuid_a),
-                self._yql_uuid_bytes(uuid_a),
-                self._yql_uuid_bytes(uuid_b),
-                self._yql_uuid_bytes(uuid_b),
-            ],
-            ["a1", "a2", "b1", "b2"],
-        ]
-        schema = pa.schema([('id', pa.binary(16)), ('fruit', pa.string())])
-        table = pa.Table.from_arrays(data, schema=schema)
-        filename = 'test_s3_push_down_parquet_uuid_miss.parquet'
-        conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
-
-        sql = f'''
-            SELECT `fruit`
+            SELECT CAST(event_id AS Utf8)
             FROM `{conn}`.`/{filename}`
-            WITH (FORMAT="parquet",
-                SCHEMA=(
-                  `id` Uuid NOT NULL,
-                  `fruit` Utf8 NOT NULL
-                ))
-            WHERE id = Uuid("{uuid_miss}")
-            '''
-        # Without pushdown - should return 0 rows
-        query = client.execute(sql)
-        query.check()
-        data = query.result_set(index=0, limit=1000)
-        assert len(data.rows) == 0
-
-        # With pushdown - should also return 0 rows
-        query = client.execute(
-            'PRAGMA s3.UsePredicatePushdown = "true";\n' 'PRAGMA s3.UseUuidPredicatePushdown = "true";\n' + sql
-        )
-        query.check()
-        data = query.result_set(index=0, limit=1000)
-        assert len(data.rows) == 0
-
-    def test_s3_push_down_parquet_uuid_between(self, kikimr, s3, client, unique_prefix):
-        """Test UUID column pushdown with BETWEEN operator."""
-        uuid_a = "11111111-1111-4111-8111-111111111111"
-        uuid_b = "22222222-2222-4222-8222-222222222222"
-        uuid_c = "33333333-3333-4333-8333-333333333333"
-        big = "x" * 100000
-        # Row groups: [uuid_a, uuid_a], [uuid_b, uuid_b], [uuid_c, uuid_c]
-        data = [
-            [
-                self._yql_uuid_bytes(uuid_a),
-                self._yql_uuid_bytes(uuid_a),
-                self._yql_uuid_bytes(uuid_b),
-                self._yql_uuid_bytes(uuid_b),
-                self._yql_uuid_bytes(uuid_c),
-                self._yql_uuid_bytes(uuid_c),
-            ],
-            [big, big, "keep-a", "keep-b", big, big],
-        ]
-        schema = pa.schema([('id', pa.binary(16)), ('fruit', pa.string())])
-        table = pa.Table.from_arrays(data, schema=schema)
-        filename = 'test_s3_push_down_parquet_uuid_between.parquet'
-        conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
-
-        sql = f'''
-            PRAGMA s3.UseUuidPredicatePushdown = "true";
-            SELECT
-                `fruit`, CAST(`id` as Utf8)
-            FROM
-                `{conn}`.`/{filename}`
-            WITH (FORMAT="parquet",
-                SCHEMA=(
-                  `id` Uuid NOT NULL,
-                  `fruit` Utf8 NOT NULL
-                ))
-            WHERE id BETWEEN Uuid("{uuid_b}") AND Uuid("22222222-2222-4222-8222-222222222223")
-            '''
-        self._assert_pushdown_correctness(
-            client,
-            sql,
-            [
-                ("keep-a", uuid_b),
-                ("keep-b", uuid_b),
-            ],
-        )
+            WITH (FORMAT="parquet", SCHEMA=(event_id Uuid NOT NULL))
+            WHERE event_id = Uuid("{UUID_TARGET}");
+        '''
+        # The optimizer sees Uuid in the SQL schema. The reader must ignore the unannotated file's bounds.
+        source = self._explain_s3_source(client, sql)
+        assert "event_id" in source["Filter"], source
+        query = client.execute(sql).check()
+        assert [row[0] for row in query.result_set().rows] == [UUID_TARGET, UUID_TARGET]
+        assert query.metric("IngressRows") == metadata.num_rows
 
     def test_s3_push_down_parquet_skipped_row_group(self, kikimr, s3, client, unique_prefix):
         # Six timestamp groups, one skipped by min/max, plus an all-NULL group.

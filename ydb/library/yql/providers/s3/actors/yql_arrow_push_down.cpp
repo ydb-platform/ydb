@@ -107,6 +107,10 @@ bool MatchRowGroup(std::unique_ptr<parquet::RowGroupMetaData> rowGroupMetadata, 
         parquet::Type::type physicalType = column->physical_type();
         switch (logicalType->type()) {
             case parquet::LogicalType::Type::type::UUID: {
+                // Predicates refer to top-level columns. A nested UUID may share a name with an unannotated column.
+                if (!rowGroupMetadata->schema()->GetColumnRoot(i)->is_primitive()) {
+                    break;
+                }
                 if (physicalType != parquet::Type::type::FIXED_LEN_BYTE_ARRAY || column->type_length() != 16) {
                     break;
                 }

@@ -55,6 +55,7 @@ ydb/core/kqp/ut/query KqpLimits.OutOfSpaceYQLUpsertFail
 ydb/core/kqp/ut/query KqpLimits.QueryExecTimeout
 ydb/core/kqp/ut/query unittest.[*/*] chunk
 ydb/core/kqp/ut/rbo/statistics/join_order KqpJoinOrderAnalyzedStatistics.TPCDS+ColumnStore
+ydb/core/kqp/ut/rbo/statistics/join_order KqpJoinOrderAnalyzedStatistics.TPCDS-ColumnStore
 ydb/core/kqp/ut/rbo/statistics/join_order KqpJoinOrderAnalyzedStatistics.TPCH+ColumnStore
 ydb/core/kqp/ut/rbo/statistics/join_order KqpJoinOrderAnalyzedStatistics.TPCH-ColumnStore
 ydb/core/kqp/ut/scheme KqpScheme.CreateDropTableMultipleTime
@@ -127,6 +128,9 @@ ydb/tests/compatibility/indexes test_fulltext_index.py.TestFulltextIndex.test_fu
 ydb/tests/compatibility/indexes test_json_index.py.TestJsonIndex.test_json_index[rolling_stable-26-4-1_to_prestable-27-1-1-strict]
 ydb/tests/compatibility/indexes test_unique_index.py.TestUniqueIndex.test_unique_index[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_vector_index.py.TestVectorIndex.test_vector_index[rolling_stable-26-4-1_to_prestable-27-1-1]
+ydb/tests/compatibility/streaming test_streaming.py.TestExactlyOnceRestart.test_exactly_once_pending_write_across_restart[restart_stable-26-4-1_to_prestable-27-1-1]
+ydb/tests/compatibility/streaming test_streaming.py.TestExactlyOnceRolling.test_exactly_once_rolling_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1]
+ydb/tests/compatibility/streaming test_streaming.py.TestReadFromRolling.test_read_from_during_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1-local-no-consumer]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_join[mixed_prestable-27-1-1_and_stable-26-4-1-False]

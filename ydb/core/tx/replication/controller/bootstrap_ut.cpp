@@ -2,6 +2,7 @@
 #include "public_events.h"
 #include "replication.h"
 
+#include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/tx_helpers.h>
@@ -17,6 +18,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/export/export.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/import/import.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/operation/operation.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
@@ -79,15 +81,42 @@ void CreateDisabledFeed(NTestHelpers::TEnv<>& env) {
     env.Send<TEvSS::TEvNotifyTxCompletionResult>(ssId, new TEvSS::TEvNotifyTxCompletion(txId));
 }
 
+void ConfigureSourceFeed(NTestHelpers::TEnv<>& env) {
+    Ydb::Topic::AlterTopicRequest request;
+    request.set_path("/Root/source/updates");
+    request.set_set_retention_storage_mb(100);
+    request.set_set_partition_write_speed_bytes_per_second(9000);
+    request.set_set_partition_write_burst_bytes(100500);
+    request.set_set_partition_total_read_speed_bytes_per_second(200000);
+    request.set_set_partition_total_read_speed_messages_per_second(100);
+    request.set_set_partition_read_without_consumer_speed_bytes_per_second(2048);
+    auto& consumer = *request.add_add_consumers();
+    consumer.set_name("consumer");
+    consumer.set_replicate_offsets(false);
+    consumer.mutable_read_from()->set_seconds(123);
+    consumer.set_read_speed_bytes_per_second(100000);
+
+    auto& runtime = env.GetRuntime();
+    runtime.Register(NPQ::NSchema::CreateAlterTopicActor(env.GetSender(), {
+        .Database = "/Root",
+        .Request = std::move(request),
+    }));
+    const auto result = runtime.GrabEdgeEvent<NPQ::NSchema::TEvSchemaResponse>(env.GetSender());
+    UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->ErrorMessage);
+}
+
 enum class ECdcScenario {
     Restore,
     DropCascade,
     Mirror,
+    ImportDisabled,
 };
 
 void TestBootstrap(bool withIndex, bool materialized, bool directImport,
         bool globalConsistency = true, ECdcScenario cdc = ECdcScenario::Restore) {
     const bool mirrorCdc = cdc == ECdcScenario::Mirror;
+    const bool importCdc = cdc != ECdcScenario::ImportDisabled;
+    const bool bootstrapImport = mirrorCdc || cdc == ECdcScenario::ImportDisabled;
 
     InitAwsAPI();
     Y_DEFER { ShutdownAwsAPI(); };
@@ -101,15 +130,18 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     flags.FeatureFlags.SetEnableChangefeedsOnIndexTables(true);
     flags.FeatureFlags.SetEnableIndexMaterialization(true);
     flags.FeatureFlags.SetEnableChangefeedsExport(true);
-    flags.FeatureFlags.SetEnableChangefeedsImport(true);
+    flags.FeatureFlags.SetEnableChangefeedsImport(importCdc);
     flags.FeatureFlags.SetEnableDataShardDirectPartImport(directImport);
-    if (mirrorCdc) {
+    if (bootstrapImport) {
         flags.FeatureFlags.SetEnableCdcReplication(true);
         flags.FeatureFlags.SetEnableTopicReplication(true);
     }
     NTestHelpers::TEnv env(flags);
     auto& runtime = env.GetRuntime();
     runtime.GetAppData().DataShardExportFactory = &exportFactory;
+    if (mirrorCdc) {
+        runtime.GetAppData().PQConfig.MutableQuotingConfig()->SetPartitionReadQuotaIsTwiceWriteQuota(false);
+    }
     const auto service = runtime.Register(CreateReplicationService());
     runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
 
@@ -141,16 +173,15 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     NYdb::NTopic::TTopicClient topicClient(env.GetDriver());
     if (!withIndex) {
         scheme(R"(ALTER TABLE `/Root/source` ADD CHANGEFEED updates WITH (MODE='UPDATES', FORMAT='JSON');)");
-        NYdb::NTopic::TAlterTopicSettings settings;
-        settings.BeginAddConsumer().ConsumerName("consumer").EndAddConsumer();
         if (mirrorCdc) {
-            settings.SetRetentionStorageMb(100);
+            ConfigureSourceFeed(env);
+            CreateDisabledFeed(env);
+        } else {
+            NYdb::NTopic::TAlterTopicSettings settings;
+            settings.BeginAddConsumer().ConsumerName("consumer").EndAddConsumer();
+            const auto result = topicClient.AlterTopic("/Root/source/updates", settings).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
-        const auto result = topicClient.AlterTopic("/Root/source/updates", settings).ExtractValueSync();
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-    }
-    if (mirrorCdc) {
-        CreateDisabledFeed(env);
     }
     execute(R"(UPSERT INTO `/Root/source` (key, value, payload) VALUES
         (1u, "old"u, "keep"u), (2u, "deleted"u, "remove"u);)");
@@ -162,7 +193,7 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
               CONSISTENCY_LEVEL="%s"%s, %s);
     )", env.GetEndpoint().c_str(), globalConsistency ? "GLOBAL" : "ROW",
         globalConsistency ? ", COMMIT_INTERVAL=Interval(\"PT1S\")" : "",
-        mirrorCdc ? "BOOTSTRAP=\"IMPORT\"" : "INITIAL_SCAN=FALSE"));
+        bootstrapImport ? "BOOTSTRAP=\"IMPORT\"" : "INITIAL_SCAN=FALSE"));
 
     const auto checkConfig = [&](const TString& path, auto state) {
         const auto description = env.GetDescription(path);
@@ -184,6 +215,10 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
         }, "source CDC consumer before backup");
     }
 
+    if (!importCdc) {
+        const auto desc = env.GetDescription("/Root/replication").GetPathDescription();
+        UNIT_ASSERT(!desc.GetReplicationDescription().GetManagesChangefeeds());
+    }
     const auto placeholderId = env.GetPathId("/Root/replica");
     UNIT_ASSERT_VALUES_EQUAL(read("`/Root/replica`"), "[]");
 
@@ -228,6 +263,10 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
         } else {
             const auto table = session.DescribeTable("/Root/replica").ExtractValueSync();
             UNIT_ASSERT_C(table.IsSuccess(), table.GetIssues().ToString());
+            if (!importCdc) {
+                UNIT_ASSERT(table.GetTableDescription().GetChangefeedDescriptions().empty());
+                return;
+            }
             bool found = false;
             for (const auto& feed : table.GetTableDescription().GetChangefeedDescriptions()) {
                 if (feed.GetName() == "updates") {
@@ -239,12 +278,22 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
             UNIT_ASSERT_C(found, "Imported table has no updates changefeed");
             const auto topic = topicClient.DescribeTopic("/Root/replica/updates").ExtractValueSync();
             UNIT_ASSERT_C(topic.IsSuccess(), topic.GetIssues().ToString());
-            if (mirrorCdc) {
-                UNIT_ASSERT(topic.GetTopicDescription().GetRetentionStorageMb() == 100);
-            }
             const auto& consumers = topic.GetTopicDescription().GetConsumers();
             UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(consumers.front().GetConsumerName(), "consumer");
+            if (mirrorCdc) {
+                const auto& config = NYdb::TProtoAccessor::GetProto(topic.GetTopicDescription());
+                UNIT_ASSERT_VALUES_EQUAL(config.retention_storage_mb(), 100);
+                UNIT_ASSERT_VALUES_EQUAL(config.partition_write_speed_bytes_per_second(), 9000);
+                UNIT_ASSERT_VALUES_EQUAL(config.partition_write_burst_bytes(), 100500);
+                UNIT_ASSERT_VALUES_EQUAL(config.partition_total_read_speed_bytes_per_second(), 200000);
+                UNIT_ASSERT_VALUES_EQUAL(config.partition_total_read_speed_messages_per_second(), 100);
+                UNIT_ASSERT_VALUES_EQUAL(config.partition_read_without_consumer_speed_bytes_per_second(), 2048);
+                const auto& consumer = config.consumers(0);
+                UNIT_ASSERT(consumer.has_replicate_offsets() && !consumer.replicate_offsets());
+                UNIT_ASSERT_VALUES_EQUAL(consumer.read_from().seconds(), 123);
+                UNIT_ASSERT_VALUES_EQUAL(consumer.read_speed_bytes_per_second(), 100000);
+            }
         }
     };
     checkRestoredObjects("after import");
@@ -339,6 +388,10 @@ Y_UNIT_TEST_SUITE(BootstrapImport) {
 
     Y_UNIT_TEST(MirrorRestoredCdc) {
         TestBootstrap(false, false, false, false, ECdcScenario::Mirror);
+    }
+
+    Y_UNIT_TEST(SkipCdcWhenImportDisabled) {
+        TestBootstrap(false, false, false, false, ECdcScenario::ImportDisabled);
     }
 
     Y_UNIT_TEST_TWIN(DropCascadeWithDestinationCdc, GlobalConsistency) {

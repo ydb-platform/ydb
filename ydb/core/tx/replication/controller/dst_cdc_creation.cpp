@@ -323,7 +323,7 @@ void TCdcCreation::FillTopicSetup(NKikimrSchemeOp::TModifyScheme& tx,
     AddPathVersionCondition(tx, Settings.TablePathId, TableVersion);
 }
 
-void TCdcCreation::FillDisable(NKikimrSchemeOp::TModifyScheme& tx) const {
+void TCdcCreation::FillDisable(NKikimrSchemeOp::TModifyScheme& tx, ui64 topicVersion) const {
     tx.Clear();
     tx.SetWorkingDir(TString(ExtractParent(TablePath)));
     tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterCdcStream);
@@ -332,6 +332,7 @@ void TCdcCreation::FillDisable(NKikimrSchemeOp::TModifyScheme& tx) const {
     alter.SetStreamName(Definition.GetStreamDescription().GetName());
     alter.MutableDisable();
 
+    AddPathVersionCondition(tx, Settings.TopicPathId, topicVersion);
     AddPathVersionCondition(tx, Settings.TablePathId, TableVersion);
 }
 

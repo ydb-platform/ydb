@@ -62,7 +62,7 @@ struct TCdcCreation {
         const TString& owner, TString& error);
     bool CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& record, ui64 schemeShardId,
         const TString& owner, TString& error);
-    void FillDisable(NKikimrSchemeOp::TModifyScheme& tx) const;
+    void FillDisable(NKikimrSchemeOp::TModifyScheme& tx, ui64 topicVersion) const;
     void FillCreate(NKikimrSchemeOp::TModifyScheme& tx) const;
     void FillTopicSetup(NKikimrSchemeOp::TModifyScheme& tx,
         const NKikimrScheme::TEvDescribeSchemeResult& record) const;

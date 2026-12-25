@@ -1,6 +1,5 @@
 #pragma once
 
-#include <util/datetime/base.h>
 #include <util/generic/vector.h>
 
 #include <initializer_list>
@@ -15,7 +14,7 @@ public:
     public:
         virtual ~IQueue() = default;
         virtual size_t ActiveCount() const = 0;
-        virtual std::optional<TTask> Dequeue(TInstant now) = 0;
+        virtual std::optional<TTask> Dequeue() = 0;
     };
 
     struct TEntry {
@@ -42,7 +41,7 @@ public:
         return false;
     }
 
-    std::optional<TTask> Dequeue(TInstant now) {
+    std::optional<TTask> Dequeue() {
         if (!HasGlobalSlot()) {
             return {};
         }
@@ -50,7 +49,7 @@ public:
             if (!entry.HasSlot()) {
                 continue;
             }
-            if (auto task = entry.Queue->Dequeue(now)) {
+            if (auto task = entry.Queue->Dequeue()) {
                 return task;
             }
         }

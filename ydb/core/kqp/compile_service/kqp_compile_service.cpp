@@ -176,7 +176,7 @@ struct TKqpCompileRequest {
     void RestartPrepareFromText() {
         Uid = CreateGuidAsString();
         Attempt = {};
-        CompileQueueEnqueuedAt = TAppData::TimeProvider->Now();
+        CompileQueueEnqueuedAt = TInstant::Now();
     }
 
     bool CanShareCompilation() const { return !Attempt.HasExecutionSettingsOverride && !HasTempTables(); }
@@ -215,7 +215,7 @@ struct TKqpCompileRequest {
             && cache.LookupByUid(Uid, false).MatchesSource(Attempt.SourceEntry->Info);
     }
 
-    TInstant CompileQueueEnqueuedAt = TAppData::TimeProvider->Now();
+    TInstant CompileQueueEnqueuedAt = TInstant::Now();
 
     bool IsPastDeadline(TInstant now) const {
         return CompileSettings.Deadline && CompileSettings.Deadline < now;
@@ -247,8 +247,8 @@ class TKqpRequestsQueue {
             return Active;
         }
 
-        std::optional<TCompileTask> Dequeue(TInstant now) override {
-            return Owner.Dequeue(Waiting, now);
+        std::optional<TCompileTask> Dequeue() override {
+            return Owner.Dequeue(Waiting);
         }
 
         TKqpRequestsQueue& Owner;
@@ -373,7 +373,7 @@ public:
     }
 
 private:
-    std::optional<TCompileTask> Dequeue(TRequestsList& waiting, TInstant now) {
+    std::optional<TCompileTask> Dequeue(TRequestsList& waiting) {
         for (auto it = waiting.begin(); it != waiting.end();) {
             const bool cancelled = !it->IsIntrestedInResult();
             if (!cancelled && ActiveRequests.contains(it->Query)) {
@@ -391,7 +391,7 @@ private:
                 continue;
             }
 
-            Counters->ReportCompileQueueWaitTime(now - request.CompileQueueEnqueuedAt);
+            Counters->ReportCompileQueueWaitTime(TInstant::Now() - request.CompileQueueEnqueuedAt);
             return request;
         }
 
@@ -488,13 +488,13 @@ public:
         QueuedBySender.emplace(it->Event->Sender, it);
     }
 
-    std::optional<TCompileTask> Dequeue(TInstant now) override {
+    std::optional<TCompileTask> Dequeue() override {
         if (Queue.empty()) {
             return {};
         }
 
         auto request = std::move(Queue.front());
-        Counters->ReportColumnExpressionValidationQueueWaitTime(now - request.EnqueuedAt);
+        Counters->ReportColumnExpressionValidationQueueWaitTime(TAppData::TimeProvider->Now() - request.EnqueuedAt);
         QueuedBytes -= request.FootprintBytes;
         QueuedBySender.erase(request.Event->Sender);
         Queue.pop_front();
@@ -1720,8 +1720,7 @@ private:
                 ReplyValidationError(request, Ydb::StatusIds::TIMEOUT, "KQP column expression validation timed out");
             });
         }
-        const auto now = TAppData::TimeProvider->Now();
-        while (auto task = Scheduler.Dequeue(now)) {
+        while (auto task = Scheduler.Dequeue()) {
             std::visit([&](auto& request) { StartTask(std::move(request), ctx); }, *task);
         }
         *Counters->CompileQueueSize = RequestsQueue.Size();

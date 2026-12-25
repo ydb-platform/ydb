@@ -150,19 +150,18 @@ bool TUserTable::FinishColumnBuilding() {
 }
 
 bool TUserTable::PublishGeneratedColumn(ui32 columnId, ui64 buildIndexId) {
-    if (!buildIndexId) {
+    auto* column = Columns.FindPtr(columnId);
+    if (!column || !column->IsStoredGenerated || !column->MatchesActiveBuild(buildIndexId)) {
         return false;
     }
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
     for (auto& description : *schema.MutableColumns()) {
-        if (description.GetId() != columnId || description.GetBuildIndexId() != buildIndexId
-            || !description.GetIsBuildInProgress()) {
+        if (description.GetId() != columnId) {
             continue;
         }
-        auto& column = Columns.at(columnId);
-        column.IsBuildInProgress = false;
-        column.BuildIndexId = 0;
+        column->IsBuildInProgress = false;
+        column->BuildIndexId = 0;
         description.SetIsBuildInProgress(false);
         description.ClearBuildIndexId();
         SetSchema(schema);

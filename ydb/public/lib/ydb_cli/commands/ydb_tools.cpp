@@ -138,8 +138,10 @@ void TCommandRestore::Config(TConfig& config) {
 
     config.SetFreeArgsNum(0);
 
-    config.Opts->AddLongOption('p', "path",
-            "[Required] Database path to a destination directory where restored directory or table will be placed.")
+    config.Opts
+        ->AddLongOption('p', "path",
+            "[Required] Destination directory in the database. With --replace, if --input points directly to a single"
+            " object's backup directory, include the object name in --path.")
         .StoreResult(&Path)
         .SchemePathCompletionForAll();
     config.Opts->AddLongOption('i', "input",

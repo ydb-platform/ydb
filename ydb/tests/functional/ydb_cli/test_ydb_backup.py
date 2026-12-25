@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import ydb_bin as backup_bin, BaseCliTestWithDatabase
+from ydb.tests.library.common.wait_for import retry_assertions
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.oss.ydb_sdk_import import ydb
@@ -2509,12 +2510,633 @@ class TestRestoreReplaceOption(BaseTestBackupInFiles):
             assert read_alice_orders(destination) == expected_orders
 
 
+class TestStreamingQueryPathRestore(BaseCliTestWithDatabase):
+    @classmethod
+    def get_cluster_configurator(cls):
+        return KikimrConfigGenerator(
+            extra_grpc_services=["replication"],
+            table_service_config={"bindings_mode": "BM_DROP"},
+            extra_feature_flags=[
+                "enable_external_data_sources",
+                "enable_streaming_queries",
+                "enable_streaming_query_read_from",
+                "enable_streaming_query_state_recompute",
+                "enable_topics_sql_io_operations",
+            ],
+            query_service_config={"available_external_data_sources": ["Ydb"]},
+            pq_client_service_types=["yandex-query"],
+        )
+
+    def dump(self, database_path, directory):
+        return self.execute_ydb_cli_command(
+            args=["tools", "dump", "--scheme-only", "-p", database_path, "-o", str(directory)]
+        )
+
+    def restore(self, directory, database_path, *, options=(), check_exit_code=True):
+        return self.execute_ydb_cli_command(
+            args=["tools", "restore", "-i", str(directory), "-p", database_path, *options],
+            check_exit_code=check_exit_code,
+        )
+
+    @staticmethod
+    def create_query(pool, path, body):
+        pool.execute_with_retries(
+            query=f"CREATE STREAMING QUERY `{path}` WITH (RUN = FALSE) AS DO BEGIN\n{body}\nEND DO;"
+        )
+
+    @staticmethod
+    def archived_body(query_dir):
+        sql = (query_dir / "create_streaming_query.sql").read_text()
+        header, separator, body = sql.partition(" AS DO BEGIN\n")
+        assert separator and body.endswith("\nEND DO;\n"), sql
+        assert "RUN" not in header
+        return body.removesuffix("\nEND DO;\n")
+
+    def test_replace_preserves_query_when_replication_depends_on_table(self, tmp_path):
+        source = "/Root/replace_guard"
+        self.driver.scheme_client.make_directory(source)
+        for topic in ("input", "output"):
+            self.driver.topic_client.create_topic(path=f"{source}/{topic}")
+
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            pool.execute_with_retries(f"CREATE TABLE `{source}/t` (k Uint64, PRIMARY KEY (k));")
+            self.create_query(
+                pool, path=f"{source}/q", body=f"INSERT INTO `{source}/output` SELECT * FROM `{source}/input`;"
+            )
+            archive = tmp_path / "archive"
+            self.dump(source, archive)
+            assert (archive / "q" / "create_streaming_query.sql").is_file()
+            pool.execute_with_retries(f"""
+                CREATE ASYNC REPLICATION `{source}/replication`
+                FOR `{source}/t` AS `/Root/replica`
+                WITH (CONNECTION_STRING = '{self.grpc_endpoint()}/?database=/Root');
+            """)
+
+            def check_replication_source():
+                result = self.execute_ydb_cli_command(
+                    args=["scheme", "describe", f"{source}/replication", "--stats", "--format", "proto-json-base64"]
+                )
+                topology = json.loads(result.stdout)
+                assert f"{source}/t" in [item["source_path"] for item in topology.get("items", [])], topology
+
+            retry_assertions(check_replication_source, timeout_seconds=60)
+            rejected = self.restore(archive, source, options=("--replace",), check_exit_code=False)
+            assert rejected.exit_code != 0
+            expected = f"Cannot replace the table: {source}/t, because the replication: {source}/replication depends on it."
+            assert expected in rejected.stderr, rejected.stderr
+            assert {entry.name for entry in self.driver.scheme_client.list_directory(source).children} == {
+                "input", "output", "q", "replication", "t",
+            }
+
+    def test_relocated_view_preserves_implicit_table_alias(self, tmp_path):
+        destination = "/Root/alias_dst"
+        self.driver.scheme_client.make_directory(destination)
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            for directory, key in (("/Root", 1), (destination, 2)):
+                for table in ("t", "r"):
+                    pool.execute_with_retries(query=f"CREATE TABLE `{directory}/{table}` (k Uint32, PRIMARY KEY (k));")
+                    pool.execute_with_retries(query=f"UPSERT INTO `{directory}/{table}` (k) VALUES ({key}u);")
+
+            for scope in ("", "db", "kikimr"):
+                name = f"v_alias_{scope}" if scope else "v_alias"
+                pragma = f"PRAGMA TablePathPrefix('{scope}', '');" if scope else ""
+                pool.execute_with_retries(
+                    query=f"{pragma} CREATE VIEW {name} WITH security_invoker = TRUE AS "
+                    "SELECT t.k AS k FROM t JOIN `./r` AS b ON t.k = b.k;"
+                )
+                archive = tmp_path / name
+                self.dump(database_path=f"/Root/{name}", directory=archive)
+                self.restore(archive, destination)
+                rows = pool.execute_with_retries(query=f"SELECT k FROM `{destination}/{name}`;")[0].rows
+                assert [row.k for row in rows] == [2]
+
+    def test_relocated_wildcard_join_preserves_dependent_view(self, tmp_path):
+        destination = "/Root/join_dst"
+        self.driver.scheme_client.make_directory(path=destination)
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            for directory, key in (("/Root", 1), (destination, 2)):
+                for table in ("a", "b"):
+                    pool.execute_with_retries(query=f"CREATE TABLE `{directory}/{table}` (k Uint32, PRIMARY KEY (k));")
+                    pool.execute_with_retries(query=f"UPSERT INTO `{directory}/{table}` (k) VALUES ({key}u);")
+
+            for scope in ("db", "kikimr"):
+                joined = f"joined_{scope}"
+                dependent = f"dependent_{scope}"
+                pool.execute_with_retries(query=f"""
+                    PRAGMA DisableSimpleColumns;
+                    PRAGMA TablePathPrefix('{scope}', '');
+                    CREATE VIEW {joined} WITH security_invoker = TRUE AS SELECT * FROM a CROSS JOIN b;
+                """)
+                pool.execute_with_retries(query=f"""
+                    CREATE VIEW {dependent} WITH security_invoker = TRUE AS
+                    SELECT `a.k` AS x, `b.k` AS y FROM {joined};
+                """)
+                for name in (joined, dependent):
+                    archive = tmp_path / name
+                    self.dump(database_path=f"/Root/{name}", directory=archive)
+                    self.restore(directory=archive, database_path=destination)
+                rows = pool.execute_with_retries(query=f"SELECT * FROM `{destination}/{dependent}`;")[0].rows
+                assert [(row.x, row.y) for row in rows] == [(2, 2)]
+
+    def test_relocated_bindings_read_destination_topic(self, tmp_path):
+        source = "/Root/bindings_source"
+        destination = "/Root/bindings_destination"
+        self.driver.scheme_client.make_directory(source)
+        self.driver.topic_client.create_topic(path=f"{source}/input")
+        self.driver.topic_client.create_topic(path=f"{source}/output", consumers=["verify"])
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            self.create_query(
+                pool, path=f"{source}/q", body=f"INSERT INTO `{source}/output` SELECT * FROM bindings.`{source}/input`;"
+            )
+            archive = tmp_path / "topics"
+            self.dump(source, archive)
+            self.restore(archive, destination)
+            for directory, message in ((source, "source"), (destination, "destination")):
+                with self.driver.topic_client.writer(topic=f"{directory}/input") as writer:
+                    writer.write_with_ack(messages=message, timeout=30)
+            pool.execute_with_retries(f"ALTER STREAMING QUERY `{destination}/q` SET (RUN = TRUE, READ_FROM = EARLIEST);")
+            with self.driver.topic_client.reader(topic=f"{destination}/output", consumer="verify") as reader:
+                assert reader.receive_message(timeout=60).data == b"destination"
+
+    def test_nested_directories(self, tmp_path):
+        src = "/Root/source/nested"
+        dst = "/Root/restored/archive/v2"
+        sibling = "/Root/source/shared/topics"
+        moved_sibling = "/Root/restored/archive/shared/topics"
+        local = f"{src}/topics"
+        moved = f"{dst}/topics"
+        # Some server versions resolve the slashless TablePathPrefix for topics relative to the database.
+        slashless_topic_lookup = f"/Root{local}"
+        topic_dirs = (local, sibling, moved_sibling, "/Root/dynamic", f"{dst}/dynamic", slashless_topic_lookup)
+        self.driver.scheme_client.make_directory(path=f"{src}/queries")
+        for directory in topic_dirs:
+            self.driver.scheme_client.make_directory(directory)
+            for topic in ("input", "output"):
+                self.driver.topic_client.create_topic(path=f"{directory}/{topic}")
+
+        note = f"-- preserve this source path in a comment: {src}"
+        predicate = f'WHERE Data != "{src}/topics/input";'
+        computed = '$input = "input";\n$output = "output";\nINSERT INTO $output SELECT * FROM $input;'
+        dynamic = '$input = "dynamic/input";\n$output = "dynamic/output";\nINSERT INTO $output SELECT * FROM $input;'
+        warning_pragma = 'PRAGMA Warning("disable","4510");'
+        copy_action = (
+            "DEFINE ACTION $copy() AS\n    INSERT INTO `output` SELECT * FROM `input`;\nEND DEFINE;\nDO $copy();"
+        )
+        cases = {
+            "implicit": (
+                "USE db;\nINSERT INTO `source/nested/topics/output` SELECT * FROM db.`source/nested/topics/input`;",
+                "USE db;\nINSERT INTO `restored/archive/v2/topics/output` SELECT * FROM db.`restored/archive/v2/topics/input`;",
+            ),
+            "explicit_alias": (
+                f"INSERT INTO `{local}/output` SELECT i.Data AS Data FROM `{local}/input` AS i;",
+                f"INSERT INTO `{moved}/output` SELECT i.Data AS Data FROM `{moved}/input` AS i;",
+            ),
+            "sibling_sink": (
+                f'{note}\npragma tablepathprefix("{local}");\nINSERT INTO `{sibling}/output` SELECT * FROM `input` {predicate}',
+                f'{note}\npragma tablepathprefix("{moved}");\nINSERT INTO `{moved_sibling}/output` SELECT * FROM `input` {predicate}',
+            ),
+            "sibling_source": (
+                f'PRAGMA TablePathPrefix = "{local}";\nINSERT INTO `output` SELECT * FROM `{sibling}/input`;',
+                f'PRAGMA TablePathPrefix = "{moved}";\nINSERT INTO `output` SELECT * FROM `{moved_sibling}/input`;',
+            ),
+            "parent_directory": (
+                f'PRAGMA TablePathPrefix = "{local}";\n'
+                "INSERT INTO `../../shared/topics/output` SELECT * FROM `input`;",
+                f'PRAGMA TablePathPrefix = "{moved}";\n'
+                "INSERT INTO `../../shared/topics/output` SELECT * FROM `input`;",
+            ),
+            "relative_prefix": (
+                'PRAGMA TablePathPrefix = "Root/source/nested/topics";\nINSERT INTO `output` SELECT * FROM `input`;',
+                f'PRAGMA TablePathPrefix = "{moved}";\nINSERT INTO `output` SELECT * FROM `input`;',
+            ),
+            "clear_cluster_prefix_before_action": (
+                f'PRAGMA TablePathPrefix = "{local}";\nPRAGMA TablePathPrefix("db", "{src}/unused");\n'
+                f'PRAGMA TablePathPrefix("db", "");\n{copy_action}',
+                f'PRAGMA TablePathPrefix = "{moved}";\nPRAGMA TablePathPrefix("db", "{dst}/unused");\n'
+                f'PRAGMA TablePathPrefix("db", "");\n{copy_action}',
+            ),
+            "provider_prefix": (
+                f"{warning_pragma}\nPRAGMA TablePathPrefix('kikimr', '{local}');\n"
+                "INSERT INTO kikimr:db.`output` SELECT * FROM `input`;",
+                f"""{warning_pragma}\nPRAGMA TablePathPrefix('kikimr', "{moved}");\n"""
+                "INSERT INTO kikimr:db.`output` SELECT * FROM `input`;",
+            ),
+            "cluster_prefix": (
+                f'PRAGMA TablePathPrefix("db", "{local}");\nPRAGMA TablePathPrefix = "{sibling}";\n'
+                f'PRAGMA TablePathPrefix("yt", "/remote/keep");\nINSERT INTO `output` SELECT * FROM `{local}/input`;',
+                f'PRAGMA TablePathPrefix("db", "{moved}");\nPRAGMA TablePathPrefix = "{moved_sibling}";\n'
+                f'PRAGMA TablePathPrefix("yt", "/remote/keep");\nINSERT INTO `output` SELECT * FROM `{moved}/input`;',
+            ),
+            "computed": (
+                f'PRAGMA TablePathPrefix = "{local}";\n{computed}',
+                f'PRAGMA TablePathPrefix = "{moved}";\n{computed}',
+            ),
+            "computed_implicit": (dynamic, f'PRAGMA TablePathPrefix = "{dst}";\n{dynamic}'),
+        }
+
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            for name, (body, _) in cases.items():
+                self.create_query(pool, path=f"{src}/queries/{name}", body=body)
+
+        archive = tmp_path / "archive"
+        warnings = self.dump(src, archive).stderr
+        for name in ("computed", "computed_implicit"):
+            assert warnings.count(f'Restorability of the streaming query "{src}/queries/{name}"') == 1
+            for reference in ("$input", "$output"):
+                assert f'Check computed reference "{reference}" in streaming query "{name}"' in warnings
+        for name, (body, _) in cases.items():
+            assert self.archived_body(archive / "queries" / name) == body
+
+        (archive / "queries" / "implicit").rename(archive / "queries" / "renamed")
+        self.restore(archive, dst)
+        restored = tmp_path / "restored"
+        self.dump(dst, restored)
+        for name, (_, expected) in cases.items():
+            directory = "renamed" if name == "implicit" else name
+            assert self.archived_body(restored / "queries" / directory) == expected
+
+    def test_clear_table_path_prefix(self, tmp_path):
+        src = "/Root/reset/source"
+        dst = "/Root/reset/restored/v2"
+        self.driver.scheme_client.make_directory(dst)
+        self.driver.scheme_client.make_directory(path=f"{src}/topics")
+        self.driver.topic_client.create_topic(path=f"{src}/topics/input")
+        self.driver.topic_client.create_topic(path=f"{src}/topics/output", consumers=["verify"])
+
+        body = (
+            'PRAGMA TablePathPrefix = "{root}/unused";\n'
+            'PRAGMA TablePathPrefix = "";\n'
+            "INSERT INTO `{root}/topics/output` SELECT * FROM `{root}/topics/input`;"
+        )
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            self.create_query(pool, path=f"{src}/q", body=body.format(root=src))
+            archive = tmp_path / "archive"
+            self.dump(src, archive)
+            assert self.archived_body(archive / "q") == body.format(root=src)
+            self.restore(archive, dst)
+            (row,) = pool.execute_with_retries(query=f"SHOW CREATE STREAMING QUERY `{dst}/q`;")[0].rows
+            assert row.CreateQuery.endswith(f" AS DO BEGIN\n{body.format(root=dst)}\nEND DO;")
+            with self.driver.topic_client.writer(topic=f"{dst}/topics/input") as writer:
+                writer.write_with_ack(messages="after-reset", timeout=30)
+            pool.execute_with_retries(query=f"ALTER STREAMING QUERY `{dst}/q` SET (RUN = TRUE, READ_FROM = EARLIEST);")
+            with self.driver.topic_client.reader(topic=f"{dst}/topics/output", consumer="verify") as reader:
+                assert reader.receive_message(timeout=60).data == b"after-reset"
+
+    def test_encoded_pool_and_runtime_settings(self, tmp_path):
+        src = "/Root/settings/source"
+        dst = "/Root/settings/restored/v2"
+        self.driver.scheme_client.make_directory(src)
+        self.driver.scheme_client.make_directory(dst)
+        for topic in ("input", "output"):
+            self.driver.topic_client.create_topic(path=f"{src}/{topic}")
+
+        pool_name = "ops'archive"
+        pool_setting = f"RESOURCE_POOL = String::HexDecode('{pool_name.encode().hex().upper()}')"
+        body = (
+            "-- RUN = TRUE, READ_FROM = EARLIEST, OUTPUT_FROM = LATEST\n"
+            "INSERT INTO `{root}/output` SELECT * FROM `{root}/input` WHERE Data != 'RUN READ_FROM OUTPUT_FROM';"
+        )
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            pool.execute_with_retries(
+                query=f'CREATE STREAMING QUERY `{src}/q` WITH (RESOURCE_POOL = "{pool_name}", RUN = FALSE, '
+                "READ_FROM = EARLIEST, OUTPUT_FROM = Timestamp('2025-01-02T00:00:00Z')) AS DO BEGIN\n"
+                f"{body.format(root=src)}\nEND DO;"
+            )
+            archive = tmp_path / "archive"
+            self.dump(src, archive)
+            sql = (archive / "q" / "create_streaming_query.sql").read_text()
+            assert f"CREATE STREAMING QUERY IF NOT EXISTS `q` WITH (\n    {pool_setting}\n) AS DO BEGIN\n" in sql
+            assert self.archived_body(archive / "q") == body.format(root=src)
+
+            self.restore(archive, dst)
+            (row,) = pool.execute_with_retries(query=f"SHOW CREATE STREAMING QUERY `{dst}/q`;")[0].rows
+            header, restored_body = row.CreateQuery.split(sep=" AS DO BEGIN\n")
+            assert pool_setting in header
+            assert "RUN = FALSE" in header
+            assert "READ_FROM" not in header and "OUTPUT_FROM" not in header
+            assert restored_body == body.format(root=dst) + "\nEND DO;"
+
+    def test_inner_ansi_directive_survives_restore(self, tmp_path):
+        src = "/Root/ansi/source"
+        dst = "/Root/ansi/restored"
+        for directory in (src, dst):
+            self.driver.scheme_client.make_directory(path=directory)
+        self.driver.topic_client.create_topic(path=f"{src}/input")
+        self.driver.topic_client.create_topic(path=f"{src}/output", consumers=["verify"])
+
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            pool.execute_with_retries(
+                query=f"CREATE STREAMING QUERY `{src}/q` WITH (RUN = TRUE) AS DO BEGIN\n"
+                f"--!ansi_lexer\nINSERT INTO `{src}/output` SELECT * FROM `{src}/input` WHERE \"Data\" != 'skip';\nEND DO;"
+            )
+            (row,) = pool.execute_with_retries(query=f"SHOW CREATE STREAMING QUERY `{src}/q`;")[0].rows
+            assert row.CreateQuery.startswith("CREATE STREAMING QUERY")
+            assert " AS DO BEGIN\n--!ansi_lexer\n" in row.CreateQuery
+            archive = tmp_path / "archive"
+            self.dump(database_path=src, directory=archive)
+            self.restore(directory=archive, database_path=dst)
+            with self.driver.topic_client.writer(topic=f"{dst}/input") as writer:
+                writer.write_with_ack(messages="skip", timeout=30)
+                writer.write_with_ack(messages="after-restore", timeout=30)
+            pool.execute_with_retries(query=f"ALTER STREAMING QUERY `{dst}/q` SET (RUN = TRUE, READ_FROM = EARLIEST);")
+            with self.driver.topic_client.reader(topic=f"{dst}/output", consumer="verify") as reader:
+                assert reader.receive_message(timeout=60).data == b"after-restore"
+
+    def test_database_root(self, tmp_path):
+        src = "/Root/single/nested"
+        for directory in (f"{src}/topics", "/Root/topics"):
+            self.driver.scheme_client.make_directory(directory)
+            for name in ("input", "output"):
+                self.driver.topic_client.create_topic(path=f"{directory}/{name}")
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            self.create_query(
+                pool,
+                path=f"{src}/root_query",
+                body=f"INSERT INTO `single/nested/topics/output` SELECT * FROM `{src}/topics/input`;",
+            )
+
+        archive = tmp_path / "archive"
+        self.dump(database_path=f"{src}/root_query", directory=archive)
+        self.restore(archive, database_path="/Root", options=("--replace",))
+        restored = tmp_path / "restored"
+        self.dump(database_path="/Root/root_query", directory=restored)
+        assert (
+            self.archived_body(restored / "root_query")
+            == "INSERT INTO `topics/output` SELECT * FROM `/Root/topics/input`;"
+        )
+
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            pool.execute_with_retries(query=f"DROP STREAMING QUERY `{src}/root_query`;")
+        self.restore(archive, src)
+        same = tmp_path / "same"
+        self.dump(database_path=f"{src}/root_query", directory=same)
+        assert self.archived_body(same / "root_query") == (
+            f"INSERT INTO `single/nested/topics/output` SELECT * FROM `{src}/topics/input`;"
+        )
+
+    def test_replace_standalone_query(self, tmp_path):
+        source = "/Root/standalone/source"
+        target = "/Root/standalone/target"
+        query_path = f"{target}/q"
+        for directory in (source, target):
+            self.driver.scheme_client.make_directory(path=directory)
+            for name in ("input", "output"):
+                self.driver.topic_client.create_topic(path=f"{directory}/{name}")
+
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            self.create_query(
+                pool, path=f"{source}/q", body=f"INSERT INTO `{source}/output` SELECT * FROM `{source}/input`;"
+            )
+            archive = tmp_path / "archive"
+            self.dump(database_path=f"{source}/q", directory=archive)
+            standalone = archive / "q"
+            self.restore(directory=standalone, database_path=target)
+            show = f"SHOW CREATE STREAMING QUERY `{query_path}`;"
+            original = pool.execute_with_retries(query=show)[0].rows[0].CreateQuery
+            expected_body = f"INSERT INTO `{target}/output` SELECT * FROM `{target}/input`;"
+            assert expected_body in original
+            pool.execute_with_retries(query=f'ALTER STREAMING QUERY `{query_path}` SET (RESOURCE_POOL = "local_pool");')
+            modified = pool.execute_with_retries(query=show)[0].rows[0].CreateQuery
+            assert modified != original
+
+            mismatch = self.restore(
+                directory=standalone, database_path=target, options=("--replace",), check_exit_code=False
+            )
+            assert mismatch.exit_code != 0 and f'Type mismatch: "{target}"' in mismatch.stderr, mismatch.stderr
+            self.restore(
+                directory=standalone, database_path=query_path, options=("--replace", "--verify-existence", "--dry-run")
+            )
+            assert pool.execute_with_retries(query=show)[0].rows[0].CreateQuery == modified
+            self.restore(directory=standalone, database_path=query_path, options=("--replace", "--verify-existence"))
+            assert pool.execute_with_retries(query=show)[0].rows[0].CreateQuery == original
+
+            renamed = f"{target}/renamed"
+            missing = self.restore(
+                directory=standalone,
+                database_path=renamed,
+                options=("--replace", "--verify-existence"),
+                check_exit_code=False,
+            )
+            assert missing.exit_code != 0 and "missing from the database" in missing.stderr, missing.stderr
+            self.restore(directory=standalone, database_path=renamed, options=("--replace",))
+            (row,) = pool.execute_with_retries(query=f"SHOW CREATE STREAMING QUERY `{renamed}`;")[0].rows
+            assert expected_body in row.CreateQuery
+
+    def test_external_topics_and_use(self, tmp_path):
+        src = "/Root/external/nested"
+        dst = "/Root/recovered/external/v2"
+        ds = f"{src}/connections/streams"
+        moved_ds = f"{dst}/connections/streams"
+        sink = f"{src}/connections/publish"
+        moved_sink = f"{dst}/connections/publish"
+        for directory in (f"{src}/connections", dst, "/Root/remote/deep"):
+            self.driver.scheme_client.make_directory(directory)
+        self.driver.topic_client.create_topic(path="/Root/remote/deep/input")
+        self.driver.topic_client.create_topic(path="/Root/remote/deep/output", consumers=["verify"])
+        self.driver.topic_client.create_topic(path=f"{src}/local_input")
+        self.driver.topic_client.create_topic(path=f"{src}/local_output", consumers=["verify"])
+        qualified = "INSERT INTO `{sink}`.`remote/deep/output` SELECT * FROM `{source}`.`remote/deep/input`;"
+        action = (
+            "DEFINE ACTION $copy() AS\n"
+            "    USE `{source}`;\n"
+            "    INSERT INTO `remote/deep/output` SELECT * FROM `remote/deep/input`;\n"
+            "END DEFINE;\nDO $copy();\n"
+            "INSERT INTO `{local_out}` SELECT * FROM db.`{local_in}`;"
+        )
+        aliased = (
+            "USE `{source}`;\n"
+            "$events = (SELECT * FROM `remote/deep/input`);\n"
+            "USE db;\n"
+            'PRAGMA TablePathPrefix = "{prefix}";\n'
+            "INSERT INTO `local_output` SELECT * FROM $events;"
+        )
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            endpoint = self.grpc_endpoint().removeprefix("grpc://")
+            for data_source in (ds, sink):
+                pool.execute_with_retries(query=f"""
+                    CREATE EXTERNAL DATA SOURCE `{data_source}` WITH (
+                        SOURCE_TYPE = "Ydb", LOCATION = "{endpoint}", DATABASE_NAME = "/Root", AUTH_METHOD = "NONE"
+                    );
+                """)
+            self.create_query(
+                pool,
+                path=f"{src}/qualified",
+                body=qualified.format(sink=sink, source="external/nested/connections/streams"),
+            )
+            self.create_query(
+                pool,
+                path=f"{src}/scoped",
+                body=action.format(
+                    source="external/nested/connections/streams",
+                    local_out="external/nested/local_output",
+                    local_in="external/nested/local_input",
+                ),
+            )
+
+            mixed = 'PRAGMA TablePathPrefix = "{prefix}";\nINSERT INTO `local_output` SELECT * FROM `{source}`.`remote/deep/input`;'
+            self.create_query(
+                pool, path=f"{src}/mixed", body=mixed.format(prefix=src, source="external/nested/connections/streams")
+            )
+            self.create_query(pool, path=f"{src}/aliased", body=aliased.format(source=ds, prefix=src))
+
+            archive = tmp_path / "archive"
+            self.dump(src, archive)
+            self.restore(archive, dst)
+            restored = tmp_path / "restored"
+            self.dump(dst, restored)
+            assert self.archived_body(restored / "mixed") == mixed.format(prefix=dst, source=moved_ds)
+            assert self.archived_body(restored / "qualified") == qualified.format(sink=moved_sink, source=moved_ds)
+            assert self.archived_body(restored / "scoped") == action.format(
+                source=moved_ds, local_out="recovered/external/v2/local_output", local_in="recovered/external/v2/local_input"
+            )
+            assert self.archived_body(restored / "aliased") == aliased.format(source=moved_ds, prefix=dst)
+
+            for query in ("qualified", "scoped", "mixed", "aliased"):
+                pool.execute_with_retries(query=f"DROP STREAMING QUERY `{src}/{query}`;")
+            for data_source in (ds, sink):
+                pool.execute_with_retries(query=f"DROP EXTERNAL DATA SOURCE `{data_source}`;")
+            with self.driver.topic_client.writer(topic="/Root/remote/deep/input") as writer:
+                writer.write_with_ack(messages="after-restore", timeout=30)
+            for query, output in (("qualified", "/Root/remote/deep/output"), ("aliased", f"{dst}/local_output")):
+                pool.execute_with_retries(
+                    query=f"ALTER STREAMING QUERY `{dst}/{query}` SET (RUN = TRUE, READ_FROM = EARLIEST);"
+                )
+                with self.driver.topic_client.reader(output, consumer="verify") as reader:
+                    assert reader.receive_message(timeout=60).data == b"after-restore"
+
+        # An absolute remote topic must reach the external database with its original spelling.
+        sql_file = archive / "qualified" / "create_streaming_query.sql"
+        missing = f"{src}/remote/missing"
+        sql_file.write_text(sql_file.read_text().replace("`remote/deep/input`", f"`{missing}`"))
+        other = "/Root/other/external"
+        self.driver.scheme_client.make_directory(other)
+        rejected = self.restore(archive, other, check_exit_code=False)
+        assert rejected.exit_code != 0
+        assert f"{other}/connections/streams" in rejected.stderr, rejected.stderr
+        assert missing in rejected.stderr, rejected.stderr
+
+    @pytest.mark.parametrize(
+        "filename,definition,retries",
+        [
+            (
+                "create_streaming_query.sql",
+                "CREATE STREAMING QUERY q AS DO BEGIN $p = '/Root/missing_retry_input'; "
+                "INSERT INTO output SELECT * FROM $p; END DO;",
+                False,
+            ),
+            (
+                "create_view.sql",
+                "$p = '/Root/missing_retry_input'; CREATE VIEW q WITH security_invoker = TRUE AS SELECT * FROM $p;",
+                True,
+            ),
+        ],
+    )
+    def test_schema_error_retry_log(self, tmp_path, filename, definition, retries):
+        archive = tmp_path / "archive"
+        query_dir = archive / "q"
+        query_dir.mkdir(parents=True)
+        (query_dir / filename).write_text(f'-- database: "/Root"\n-- backup root: "/Root"\n{definition}\n')
+        dst = "/Root/retry_diagnostics"
+        self.driver.scheme_client.make_directory(path=dst)
+        result = self.execute_ydb_cli_command(
+            args=["--verbose", "--verbose", "tools", "restore", "--input", str(archive), "--path", dst],
+            check_exit_code=False,
+        )
+        assert result.exit_code != 0
+        assert "SCHEME_ERROR" in result.stderr, result.stderr
+        retry_count = result.stderr.count("Retrying restore of ")
+        assert (retry_count > 0) == retries, result.stderr
+        failure = f'Failed to create "{dst}/q"'
+        assert result.stderr.count(failure) == 1 + retry_count, result.stderr
+        before_failure, _, after_failure = result.stderr.partition(failure)
+        assert 'Check computed reference "$p"' in before_failure, result.stderr
+        assert "/Root/missing_retry_input" in after_failure, result.stderr
+        assert "Will retry" not in result.stderr, result.stderr
+
+    def test_reject_invalid_archive(self, tmp_path):
+        src = "/Root/invalid/source"
+        dst = "/Root/invalid/target"
+        for directory in (src, dst):
+            self.driver.scheme_client.make_directory(directory)
+            for topic in ("input", "output"):
+                self.driver.topic_client.create_topic(path=f"{directory}/{topic}")
+
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            self.create_query(pool, path=f"{src}/q", body=f"INSERT INTO `{src}/output` SELECT * FROM `{src}/input`;")
+        archive = tmp_path / "archive"
+        self.dump(database_path=f"{src}/q", directory=archive)
+        sql_file = archive / "q" / "create_streaming_query.sql"
+        sql = sql_file.read_text()
+        create, start, body = sql.partition(" AS DO BEGIN")
+        assert start
+
+        def assert_rejected(invalid, error):
+            sql_file.write_text(invalid)
+            rejected = self.restore(archive, dst, check_exit_code=False)
+            assert rejected.exit_code != 0
+            assert error in rejected.stderr, rejected.stderr
+            assert "q" not in {entry.name for entry in self.driver.scheme_client.list_directory(dst).children}
+
+        for key, value in (
+            ("RUN", "TRUE"),
+            ("READ_FROM", "EARLIEST"),
+            ("OUTPUT_FROM", "Timestamp('2025-01-02T00:00:00Z')"),
+        ):
+            assert_rejected(
+                invalid=f"{create} WITH ({key} = {value}){start}{body}",
+                error=f'Unexpected archived streaming query setting "{key}"',
+            )
+        assert_rejected(sql + "\nSELECT 1;", error="Expected a single CREATE STREAMING QUERY")
+        assert_rejected(
+            invalid=f'{create}{start}\nDEFINE ACTION $copy() AS\nPRAGMA TablePathPrefix = "{src}";\n'
+            "INSERT INTO `output` SELECT * FROM `input`;\nEND DEFINE;\nDO $copy();\nEND DO;",
+            error="not allowed to be used in actions or subqueries",
+        )
+
+    def test_view_retry_precedes_streaming_query_creation(self, tmp_path):
+        source = "/Root/archive_order"
+        target = "/Root/restored_order"
+        self.driver.scheme_client.make_directory(path=source)
+        self.driver.scheme_client.make_directory(path=target)
+        for topic in ("input", "output"):
+            self.driver.topic_client.create_topic(path=f"{source}/{topic}")
+
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            pool.execute_with_retries(query=f"CREATE TABLE `{source}/data` (k Uint64, PRIMARY KEY (k));")
+            pool.execute_with_retries(query=f"""
+                CREATE VIEW `{source}/v` WITH security_invoker = TRUE AS SELECT k FROM `{source}/data`;
+            """)
+            self.create_query(
+                pool, path=f"{source}/q", body=f"INSERT INTO `{source}/output` SELECT * FROM `{source}/input`;"
+            )
+            archive = tmp_path / "archive"
+            self.execute_ydb_cli_command(
+                args=["tools", "dump", "--scheme-only", "--exclude", f"{source}/data$", "-p", source, "-o", str(archive)]
+            )
+            rejected = self.restore(archive, target, options=("--save-partial-result",), check_exit_code=False)
+            assert rejected.exit_code != 0
+            assert f"{target}/data" in rejected.stderr, rejected.stderr
+            assert {entry.name for entry in self.driver.scheme_client.list_directory(path=target).children} == {
+                "input", "output",
+            }
+
+            pool.execute_with_retries(query=f"CREATE TABLE `{target}/data` (k Uint64, PRIMARY KEY (k));")
+            self.restore(archive, target, options=("--replace",))
+            names = {entry.name for entry in self.driver.scheme_client.list_directory(path=target).children}
+            assert {"v", "q"} <= names
+
+
 class TestRestoreExternalDataSource(BaseTestBackupInFiles):
     @classmethod
     def get_cluster_configurator(cls):
         return KikimrConfigGenerator(
-            extra_feature_flags=["enable_external_data_sources"],
+            extra_feature_flags=[
+                "enable_external_data_sources",
+                "enable_streaming_queries",
+                "enable_topics_sql_io_operations",
+            ],
             query_service_config={"available_external_data_sources": ["ObjectStorage"]},
+            pq_client_service_types=["yandex-query"],
         )
 
     def test_restore_rebinds_external_source_to_destination_secret(self, tmp_path):
@@ -2572,10 +3194,23 @@ class TestRestoreExternalDataSource(BaseTestBackupInFiles):
             create_external_table(archive, "exports/2025/")
             original_archive = describe(archive)
 
+            self.driver.topic_client.create_topic(path="/Root/events_in")
+            self.driver.topic_client.create_topic(path="/Root/events_out")
+            pool.execute_with_retries(
+                query="""
+                CREATE STREAMING QUERY events_copy WITH (RUN = FALSE) AS DO BEGIN
+                    INSERT INTO events_out SELECT * FROM events_in;
+                END DO;
+                """
+            )
+            show_query = "SHOW CREATE STREAMING QUERY events_copy;"
+            original_query = pool.execute_with_retries(show_query)[0].rows[0].CreateQuery
+
             backup_dir = output_path(self.test_name, "backup_files_dir")
             self.execute_ydb_cli_command([
                 "tools", "dump", "--path", "/Root", "--output", backup_dir, "--exclude", ".sys", "--scheme-only",
             ])
+            assert os.path.isfile(os.path.join(backup_dir, "events_copy", "create_streaming_query.sql"))
 
             # The archive has moved since the backup, and a new preview uses the same source.
             pool.execute_with_retries(f"DROP EXTERNAL TABLE `{archive}`;")
@@ -2588,6 +3223,7 @@ class TestRestoreExternalDataSource(BaseTestBackupInFiles):
             assert rejected.exit_code != 0
             assert "referenced by an external table that is not in the backup" in rejected.stderr, rejected.stderr
             assert {path: describe(path) for path in current_objects} == current_objects
+            assert pool.execute_with_retries(show_query)[0].rows[0].CreateQuery == original_query
 
             pool.execute_with_retries(f"DROP EXTERNAL TABLE `{preview}`;")
             self.execute_ydb_cli_command(restore + ["--dry-run"])

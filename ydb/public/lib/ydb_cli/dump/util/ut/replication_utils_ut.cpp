@@ -1,12 +1,11 @@
+#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 #include <ydb/public/lib/ydb_cli/dump/util/replication_utils.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
-#include <ydb/public/api/protos/draft/ydb_replication.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
-
-#include <yql/essentials/public/udf/udf_data_type.h>
-
 #include <util/string/builder.h>
+#include <yql/essentials/public/issue/yql_issue.h>
+#include <yql/essentials/public/udf/udf_data_type.h>
 
 namespace NYdb::NDump {
 
@@ -63,6 +62,85 @@ Y_UNIT_TEST_SUITE(ReplicationDump) {
         UNIT_ASSERT(!Query(proto).Contains("AVAILABILITY_PERIOD"));
         duration->set_seconds(0);
         UNIT_ASSERT(!Query(proto).Contains("AVAILABILITY_PERIOD"));
+    }
+
+    Y_UNIT_TEST(RestoreTransferWithCreateInLambda) {
+        const TString preamble = R"(-- user comment
+$mapper = ($msg) -> {
+    /* CREATE TRANSFER `copy` */
+    RETURN [<| k: $msg._offset, label: 'CREATE TRANSFER `copy`' |>];
+};
+)";
+        TString query = "-- database: \"/Root\"\n-- backup root: \"/Root/src\"\n" + preamble +
+                        "CREATE TRANSFER `copy` FROM `/Root/src/input` TO `/Root/src/output` USING $mapper;";
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateTransferQueryNoSecrets(query, "/Root", "/Root/dst", "/Root/dst/new`copy", issues), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(
+            query, preamble + "CREATE TRANSFER `/Root/dst/new``copy` FROM `/Root/dst/input` TO `/Root/dst/output` USING $mapper;");
+    }
+
+    Y_UNIT_TEST(RestoreTransferKeepsArchivedDirectivesAsComments) {
+        const TString headers = "-- database: \"/Root\"\n-- backup root: \"/Root/src\"\n";
+        const TString preamble = "\n$mapper = ($msg) -> { RETURN [<| k: $msg._offset, label: '--!literal' |>]; };\n";
+        for (const auto* comment : { "!ansi_lexer", "!syntax_v1", "! an ordinary comment" }) {
+            TString query = headers + "\n  --" + comment + preamble +
+                            "CREATE TRANSFER copy FROM `/Root/src/input` TO `/Root/src/output` USING $mapper;";
+            NYql::TIssues issues;
+            UNIT_ASSERT_C(RewriteCreateTransferQueryNoSecrets(query, "/Root", "/Root/dst", "/Root/dst/copy", issues), issues.ToString());
+            UNIT_ASSERT_VALUES_EQUAL(query, TString("\n  -- ") + comment + preamble +
+                "CREATE TRANSFER `/Root/dst/copy` FROM `/Root/dst/input` TO `/Root/dst/output` USING $mapper;");
+        }
+    }
+
+    Y_UNIT_TEST(RestoreTransferPreservesDirectiveWithoutArchiveHeaders) {
+        TString query = "--!ansi_lexer\nCREATE TRANSFER copy FROM src TO dst USING $mapper;";
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateTransferQueryNoSecrets(query, "/Root", "/Root/dst", "/Root/dst/copy", issues), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(query, "--!ansi_lexer\nCREATE TRANSFER `/Root/dst/copy` FROM src TO dst USING $mapper;");
+    }
+
+    Y_UNIT_TEST(RestoreAsyncReplicationWithCreateInComment) {
+        const TString preamble = "-- CREATE ASYNC REPLICATION `copy`\n";
+        TString query = "-- database: \"/Root\"\n-- backup root: \"/Root/src\"\n" + preamble +
+                        "create async replication copy FOR `/Root/src/source` AS `/Root/src/target` WITH (CONSISTENCY_LEVEL = 'row');";
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateAsyncReplicationQueryNoSecrets(query, "/Root", "/Root/dst", "/Root/dst/new_copy", issues), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(query,
+            preamble +
+                "create async replication `/Root/dst/new_copy` FOR `/Root/dst/source` AS `/Root/dst/target` WITH (CONSISTENCY_LEVEL = 'row');");
+    }
+
+    Y_UNIT_TEST(RestoreTransferRequiresTransferDeclaration) {
+        const TString original = "-- CREATE TRANSFER `copy`\nCREATE ASYNC REPLICATION `copy` FOR src AS dst WITH (CONSISTENCY_LEVEL = 'row');";
+        TString query = original;
+        NYql::TIssues issues;
+        UNIT_ASSERT(!RewriteCreateTransferQueryNoSecrets(query, "/Root", "/Root/dst", "/Root/dst/copy", issues));
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Expected a CREATE statement");
+        UNIT_ASSERT_VALUES_EQUAL(query, original);
+    }
+
+    Y_UNIT_TEST(DatabaseRestoreRelocatesReplicationAndTransferSecrets) {
+        const TString headers = "-- database: \"/old\"\n-- backup root: \"/old/archive\"\n";
+        const TString options = " WITH (\n  TOKEN_SECRET_PATH = '/old/credential'\n);";
+        TString replication = headers + "CREATE ASYNC REPLICATION copy FOR `/old/archive/src` AS `/old/archive/dst`" + options;
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateAsyncReplicationQuery(replication, "/new", "/new/replica", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(replication, "CREATE ASYNC REPLICATION `/new/replica` FOR `/new/src` AS `/new/dst`");
+        UNIT_ASSERT_STRING_CONTAINS(replication, "TOKEN_SECRET_PATH = '/new/credential'");
+
+        TString transfer = headers + "CREATE TRANSFER copy FROM `/old/archive/input` TO `/old/archive/out` USING $map" + options;
+        UNIT_ASSERT_C(RewriteCreateTransferQuery(transfer, "/new", "/new/transfer", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(transfer, "CREATE TRANSFER `/new/transfer` FROM `/new/input` TO `/new/out` USING $map");
+        UNIT_ASSERT_STRING_CONTAINS(transfer, "TOKEN_SECRET_PATH = '/new/credential'");
+    }
+
+    Y_UNIT_TEST(InvalidReplicationSourcePreservesOriginalDdl) {
+        const TString original = R"(CREATE ASYNC REPLICATION copy FOR `src/\xzz` AS dst WITH (CONSISTENCY_LEVEL = 'row');)";
+        auto sql = original;
+        NYql::TIssues issues;
+        UNIT_ASSERT(!RewriteCreateAsyncReplicationQueryNoSecrets(sql, "/db", "/db/dst", "/db/dst/copy", issues));
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Invalid quoted identifier");
+        UNIT_ASSERT_VALUES_EQUAL(sql, original);
     }
 }
 

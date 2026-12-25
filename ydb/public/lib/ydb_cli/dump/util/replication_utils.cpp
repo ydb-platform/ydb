@@ -1,14 +1,14 @@
-#include "replication_utils.h"
 #include "query_utils.h"
+#include "replication_utils.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
-
-#include <yql/essentials/public/issue/yql_issue.h>
-#include <yql/essentials/public/udf/udf_data_type.h>
 
 #include <util/generic/vector.h>
 #include <util/string/builder.h>
 #include <util/string/join.h>
+#include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
+#include <yql/essentials/public/issue/yql_issue.h>
+#include <yql/essentials/public/udf/udf_data_type.h>
 
 #include <format>
 #include <optional>
@@ -218,50 +218,50 @@ TString BuildCreateTransferQuery(
 
 bool RewriteCreateAsyncReplicationQueryNoSecrets(
     TString& query,
+    const TString& restoreDatabase,
     const TString& dbRestoreRoot,
     const TString& dbPath,
     NYql::TIssues& issues)
 {
-    if (!RewriteObjectRefs(query, dbRestoreRoot, issues)) {
-        return false;
-    }
-    return RewriteCreateQuery(query, "CREATE ASYNC REPLICATION `{}`", dbPath, issues);
+    return RewriteObjectRefs(query, restoreDatabase, dbRestoreRoot, dbPath, [](const NSQLv1Generated::TRule_sql_stmt_core& stmt) {
+        return stmt.HasAlt_sql_stmt_core33() ? &stmt.GetAlt_sql_stmt_core33().GetRule_create_replication_stmt1().GetRule_object_ref4() : nullptr;
+    }, issues);
 }
 
 bool RewriteCreateTransferQueryNoSecrets(
     TString& query,
+    const TString& restoreDatabase,
     const TString& dbRestoreRoot,
     const TString& dbPath,
     NYql::TIssues& issues)
 {
-    if (!RewriteObjectRefs(query, dbRestoreRoot, issues)) {
-        return false;
-    }
-    return RewriteCreateQuery(query, "CREATE TRANSFER `{}`", dbPath, issues);
+    return RewriteObjectRefs(query, restoreDatabase, dbRestoreRoot, dbPath, [](const NSQLv1Generated::TRule_sql_stmt_core& stmt) {
+        return stmt.HasAlt_sql_stmt_core58() ? &stmt.GetAlt_sql_stmt_core58().GetRule_create_transfer_stmt1().GetRule_object_ref3() : nullptr;
+    }, issues);
 }
 
 bool RewriteCreateAsyncReplicationQuery(
     TString& query,
-    const TString& dbRestoreRoot,
+    const TString& restoreDatabase,
     const TString& dbPath,
     NYql::TIssues& issues)
 {
-    if (!RewriteQuerySecretsNoCheck(query, dbRestoreRoot, issues)) {
+    if (!RewriteQuerySecretsNoCheck(query, restoreDatabase, issues)) {
         return false;
     }
-    return RewriteCreateAsyncReplicationQueryNoSecrets(query, dbRestoreRoot, dbPath, issues);
+    return RewriteCreateAsyncReplicationQueryNoSecrets(query, restoreDatabase, restoreDatabase, dbPath, issues);
 }
 
 bool RewriteCreateTransferQuery(
     TString& query,
-    const TString& dbRestoreRoot,
+    const TString& restoreDatabase,
     const TString& dbPath,
     NYql::TIssues& issues)
 {
-    if (!RewriteQuerySecretsNoCheck(query, dbRestoreRoot, issues)) {
+    if (!RewriteQuerySecretsNoCheck(query, restoreDatabase, issues)) {
         return false;
     }
-    return RewriteCreateTransferQueryNoSecrets(query, dbRestoreRoot, dbPath, issues);
+    return RewriteCreateTransferQueryNoSecrets(query, restoreDatabase, restoreDatabase, dbPath, issues);
 }
 
 } // namespace NYdb::NDump

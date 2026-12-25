@@ -247,9 +247,15 @@ class Ipv6LoopbackTest(unittest.IsolatedAsyncioTestCase):
             status, state = await cluster.http(own, "GET", "/state")
             self.assertEqual(status, 200, state)
             self.assertEqual(state["pile"], own)
-            response = await cluster.bridge(cluster.label(own)).GetClusterState(
+            label = cluster.label(own)
+            events = cluster.inst(own).events
+            since = events.last_seq
+            response = await cluster.bridge(label).GetClusterState(
                 ydb_bridge_pb2.GetClusterStateRequest(), timeout=2)
             self.assertEqual(response.operation.status, model.SUCCESS, response)
+            starts = events.query(since=since, kind="rpc.start")
+            self.assertIn((label, "/Ydb.Bridge.V1.BridgeService/GetClusterState"),
+                          [(event["node"], event["method"]) for event in starts])
 
 
 if __name__ == "__main__":

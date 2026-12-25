@@ -600,7 +600,10 @@ void TPartitionActor::HandleFastPathServiceReady(
             .BlocksCount = blockCount,
             .VChunkSize = StorageConfig->GetVChunkSize(),
             .VhostQueuesCount = StorageConfig->GetVhostQueuesCount(),
-            .Generation = Executor()->Generation()};
+            .Generation = Executor()->Generation(),
+            .ChecksumMode = StorageConfig->GetEnableChecksums()
+                                ? EChecksumMode::Enabled
+                                : EChecksumMode::Disabled};
         service->VhostServer->StartEndpoint(
             GetSocketPath(),
             FastPathService,

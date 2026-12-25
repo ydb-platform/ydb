@@ -2,6 +2,7 @@
 
 #include "public.h"
 
+#include <ydb/core/nbs/cloud/blockstore/libs/common/block_checksums.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/diagnostics/public.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/service/public.h>
 
@@ -36,6 +37,7 @@ struct TStorageOptions
     ui32 MaxZeroBlocksSubRequestSize = 0;
     ui32 OptimalIoSize = 0;
     ui32 Generation = 0;
+    EChecksumMode ChecksumMode = EChecksumMode::Disabled;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

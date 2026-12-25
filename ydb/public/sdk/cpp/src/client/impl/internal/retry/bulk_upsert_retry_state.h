@@ -18,7 +18,6 @@ public:
 
     const TRetryOperationSettings& Settings() const;
 
-    bool HasBackup() const;
     void CreateBackup(const Ydb::Table::BulkUpsertRequest& request);
     NYdb::TValue GetBackupCopy() const;
 

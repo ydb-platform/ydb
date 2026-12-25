@@ -1232,9 +1232,8 @@ TAsyncBulkUpsertResult TTableClient::TImpl::BulkUpsert(const std::string& table,
         google::protobuf::Any* any, TPlainStatus status) mutable
     {
         Y_UNUSED(any);
-        if (retryState && !retryState->HasBackup()
-            && !status.Ok() && NRetry::ShouldRetryStatus(status.Status, retryState->Settings()))
-        {
+        // Only the first attempt receives retryState. Later attempts read the saved rows.
+        if (retryState && !status.Ok() && NRetry::ShouldRetryStatus(status.Status, retryState->Settings())) {
             retryState->CreateBackup(retryHolder ? *retryHolder : *arenaRequest);
         }
         obs->End(status.Status, status.Endpoint);

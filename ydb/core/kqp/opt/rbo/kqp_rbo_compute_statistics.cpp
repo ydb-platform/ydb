@@ -1097,7 +1097,7 @@ void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
         leftJoinKeys,
         rightJoinKeys,
         Props.JoinAlgo.has_value() ? *Props.JoinAlgo : NKqp::EJoinAlgoType::Undefined,
-        filtered && leftJoinKeys.empty() ? Cross : ConvertToJoinKind(JoinKind),
+        JoinExecutionKind(ConvertToJoinKind(JoinKind), leftJoinKeys.size()),
         filtered ? nullptr : rowsHint,
         false,
         false,
@@ -1107,10 +1107,7 @@ void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     // rows to the parent. A cardinality hint describes the final result.
     if (filtered) {
         for (const auto& predicate : JoinFilters) {
-            const auto selectivity = EstimateJoinFilterSelectivity(predicate.GetExpressionBody());
-            CBOStats.Nrows *= selectivity;
-            CBOStats.ByteSize *= selectivity;
-            CBOStats.Selectivity *= selectivity;
+            ApplyJoinFilterSelectivity(CBOStats, EstimateJoinFilterSelectivity(predicate.GetExpressionBody()));
         }
         if (rowsHint) {
             CBOStats.Nrows = rowsHint->ApplyHint(CBOStats.Nrows);

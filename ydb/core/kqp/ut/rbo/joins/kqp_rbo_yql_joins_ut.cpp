@@ -807,6 +807,8 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             keyed("JOIN `/Root/t2` AS r ON l.a + 1 = r.a + 2", 3);
             keyed("JOIN `/Root/t2` AS r ON l.c + 1 = r.c", 1);
             keyed("JOIN `/Root/t2` AS m ON l.a = m.a JOIN `/Root/t1` AS r ON l.a + m.a = r.a", 2);
+            // The column key finds three pairs. Only one passes the second equality.
+            keyed("JOIN `/Root/t2` AS r ON l.a = r.a AND l.a + 1 = r.b", 1);
 
             // No equality or pre-existing partitioning on either side.
             run("JOIN `/Root/t2` AS r ON l.a < r.c", 1);
@@ -838,6 +840,15 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(reordered).GetStringRobust(), R"(["t1",["t2","t1"]])", reordered);
             const auto original = run(where, 2, {}, 1);
             UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(original).GetStringRobust(), R"([["t1","t2"],"t1"])", original);
+
+            // The OR connects m and r as a single predicate. One row
+            // satisfies each branch, including a NULL in the second.
+            const auto disjunction = run(R"(
+                JOIN `/Root/t2` AS m ON l.a = m.a
+                JOIN `/Root/t1` AS r ON l.b = r.b
+                WHERE (m.a = 1 AND r.a = 1) OR (m.c IS NULL AND r.a = 3)
+            )", 2, "JoinOrder(l (m r))");
+            UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(disjunction).GetStringRobust(), R"(["t1",["t2","t1"]])", disjunction);
 
             run(R"(
                 LEFT JOIN `/Root/t2` AS m ON l.a = m.a

@@ -241,11 +241,6 @@ public:
     }
 
     void Add(TJoinOptimizerNode& result, const TOpJoin& join, const TExpression& condition) {
-        // A filtered cross product connects the two inputs even if another
-        // edge already connects them. A bare cross product can be omitted.
-        if (result.JoinType == Cross) {
-            result.JoinType = InnerJoin;
-        }
         // Read typed operands before rebinding terms to fresh row lambdas.
         TExprNode::TListType terms;
         NYql::GetAndTerms(condition.GetExpressionBody(), terms);

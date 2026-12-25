@@ -77,10 +77,8 @@ public:
         // ways to test the same equality. On other edges both are required.
         bool IsExpressionKey = false;
 
-        // A theta join connects two subgraphs like an INNER join. Without
-        // an equality the executor tests the Cartesian product.
         EJoinKind ExecutionKind() const {
-            return JoinKind == InnerJoin && LeftJoinKeys.empty() ? Cross : JoinKind;
+            return JoinExecutionKind(JoinKind, LeftJoinKeys.size());
         }
 
         // Ordering IDs describe possible exchanges. FDs describe the

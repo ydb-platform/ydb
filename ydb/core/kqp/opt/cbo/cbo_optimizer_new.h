@@ -111,6 +111,19 @@ enum EJoinKind: ui32 {
 EJoinKind ConvertToJoinKind(const TString& joinString);
 TString ConvertToJoinString(const EJoinKind kind);
 
+// A theta join connects the inputs like an inner join, but without an
+// equality key it tests the Cartesian product. Price those pairs before
+// applying residual predicates, including when search falls back.
+inline EJoinKind JoinExecutionKind(EJoinKind kind, size_t keyCount) {
+    return kind == InnerJoin && keyCount == 0 ? Cross : kind;
+}
+
+inline void ApplyJoinFilterSelectivity(TOptimizerStatistics& stats, double selectivity) {
+    stats.Nrows *= selectivity;
+    stats.ByteSize *= selectivity;
+    stats.Selectivity *= selectivity;
+}
+
 struct TCardinalityHints {
     enum ECardOperation: ui32 {
         Add,
@@ -440,8 +453,6 @@ struct TJoinOptimizerNode: public IBaseOptimizerNode {
     std::shared_ptr<IBaseOptimizerNode> RightArg;
     TVector<TJoinColumn> LeftJoinKeys;
     TVector<TJoinColumn> RightJoinKeys;
-    // A keyless inner join with filters connects its inputs. Cross is
-    // reserved for a Cartesian product that can be removed from a cycle.
     TVector<TJoinPredicate> JoinFilters;
     // Predicates evaluated on the join's output, after any null extension.
     TVector<std::pair<TJoinColumn, TJoinColumn>> PostJoinConditions;
@@ -472,6 +483,13 @@ struct TJoinOptimizerNode: public IBaseOptimizerNode {
                        bool rightAny,
                        bool nonReorderable = false);
     virtual ~TJoinOptimizerNode() {}
+
+    // Both INNER ... ON p and a filtered CROSS JOIN must enforce p.
+    // Only a bare Cartesian product can be omitted from a cycle.
+    EJoinKind LogicalJoinKind() const {
+        return JoinType == Cross && !JoinFilters.empty() ? InnerJoin : JoinType;
+    }
+
     TVector<TString> Labels() override;
     void Print(std::stringstream& stream, int ntabs = 0) override;
 };

@@ -20,9 +20,14 @@ inline bool ContainsCondition(const auto& conditions, const TJoinColumn& left, c
     return false;
 }
 
-// An edge becomes due at the lowest join containing its entire eligibility
-// set. Only edges that actually bridge the two inputs can supply join keys.
-// For example, AB -> C is due at AC | B, but can only be a filter there.
+// Resolve all predicates at a cut, including those on cycles. An edge is
+// due at the lowest join containing its whole eligibility set. It bridges
+// the cut only if its two endpoints fit on opposite sides.
+//
+// Suppose AB -> C carries the movable INNER equality B.x = C.x.
+// At AB | C it can supply a join key. At AC | B it is due, but AB is split.
+// Another edge must supply the join, and B.x = C.x filters its output.
+// Reject the cut if the predicate cannot be placed without changing semantics.
 template <class TNodeSet>
 struct TJoinCut {
     using TGraph = TJoinHypergraph<TNodeSet>;
@@ -36,6 +41,8 @@ struct TJoinCut {
     bool Forward = true;
     bool Reverse = true;
 
+    // Each pass over the winning tree needs just one cut per join, so it
+    // can scan the edges without keeping the search memo alive.
     TJoinCut(const TGraph& graph, const TNodeSet& left, const TNodeSet& right)
         : Left(left), Right(right), Graph(graph)
     {
@@ -52,7 +59,8 @@ struct TJoinCut {
              const TDynBitMap& lhs, const TDynBitMap& rhs)
         : Left(left), Right(right), Graph(graph)
     {
-        // Iterate the intersection without allocating a temporary bitmap.
+        // During search, intersect the incident edge sets without allocating
+        // a bitmap. Add still checks for relations outside the union.
         constexpr size_t ChunkBits = std::numeric_limits<TDynBitMap::TChunk>::digits;
         const size_t count = std::min(lhs.GetChunkCount(), rhs.GetChunkCount());
         for (size_t i = 0; i < count; ++i) {
@@ -65,6 +73,8 @@ struct TJoinCut {
         Resolve();
     }
 
+    // Use the source columns' statistics. Multiplying selectivities assumes
+    // the remaining residual equalities are independent.
     std::optional<double> FilterSelectivity() const {
         if (Filters.empty()) {
             return std::nullopt;
@@ -79,6 +89,7 @@ struct TJoinCut {
         return selectivity;
     }
 
+    // Reverse the view for costing without rebuilding the cut or copying keys.
     struct TOrientation {
         const TJoinCut& Cut;
         bool Flipped;
@@ -115,7 +126,9 @@ private:
     }
 
     void Resolve() {
-        // Prefer a required operator over movable equalities and crosses.
+        // Prefer a required operator, then a movable equality, then a cross
+        // product. An equality crossing a LEFT JOIN may have to reject
+        // null-extended rows. Adding it to ON would keep them.
         const TEdge* op = nullptr;
         for (auto* e : Edges) {
             if (!op || RemovableCross(*op) || (CanFilter(*op) && !CanFilter(*e) && !RemovableCross(*e))) {
@@ -194,9 +207,9 @@ private:
     }
 };
 
-// A transitive closure can add many copies of one equality across a cut.
-// Avoid charging for it again when adding keys to the primary edge. Keep
-// every edge for physical choices and every predicate for completion.
+// Transitive closure can add redundant keys. If AB enforces A.x = B.x,
+// then A.x = C.x and B.x = C.x constrain the same value at AB | C. Count
+// it once for estimation. Keep both edges for shuffles and completion.
 struct TJoinKeys {
     TJoinKeyList Left;
     TJoinKeyList Right;

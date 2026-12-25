@@ -11,10 +11,15 @@ namespace NKikimr::NKqp {
 
 class TDistributionProperty;
 
-// DPHyp decides which sets can join. An enabled property seeds the leaves,
-// compares states (Covers) and binds zero or more rules to each algorithm.
-// Left and Right reject or subsume inputs before pairing them. Each rule
-// offers physical choices for each pair and derives its output state.
+// Plan selection in DPHyp (EmitCsgCmp in "Dynamic Programming Strikes Back", Section 3.5).
+// Memo_[S] holds the alternatives for one relation set S. For each cut of S,
+// Join tries the legal orientations and algorithms against the two child groups.
+// With no properties the same search keeps just the cheapest plan for S.
+//
+// Each property seeds the leaves (Seed) and compares plans for all future
+// consumers (Covers). Bind supplies rules for one oriented cut and algorithm.
+// A rule filters each input before pairing, offers actions for a pair (Choices)
+// and derives the output state (Deliver). See TDistributionProperty.
 template <class TNodeSet, class... TProperties>
 class TPropertyJoinSolver {
     using TGraph = TJoinHypergraph<TNodeSet>;
@@ -83,8 +88,9 @@ public:
             GetHints(set).Apply(leaf->Stats);
             Memo_[set].Plans.Seed(leaf, std::get<TProperties>(Properties_)...);
         }
-        // One bit per predicate. A cut only needs edges touching both
-        // inputs. The full eligibility check still belongs to TJoinCut.
+        // Index original edge IDs, since one edge can carry several equalities.
+        // Union gives the edges incident to a group. Intersection gives the
+        // candidates touching both children of a cut.
         const auto& edges = Graph_.GetEdges();
         for (size_t i = 0; i < edges.size(); ++i) {
             const auto& e = edges[i];
@@ -111,6 +117,7 @@ private:
         return hints ? *hints : THints{};
     }
 
+    // A group can exist with no plans if every implementation was rejected.
     bool Contains(const TNodeSet& set) const {
         const auto* group = Memo_.FindPtr(set);
         return group && !group->Plans.Empty();
@@ -136,6 +143,8 @@ private:
             output.Incident = first.Incident | second.Incident;
         }
         const TJoinContext cut{output.Plans, GetHints(set), set == Root_, TJoinKeys(inputs), inputs.FilterSelectivity()};
+        // DPHyp orders the pair by vertex ID. Prefer the original edge
+        // direction when both orders are legal so cost ties stay stable.
         const bool flip = !inputs.Forward || (inputs.Reverse && inputs.Edges.front()->IsReversed);
         const auto forward = inputs.Orient(flip);
         const auto reverse = inputs.Orient(!flip);
@@ -151,7 +160,10 @@ private:
         ForEachAlgorithm(forward.Edge().JoinKind, cut.Hints.Algorithm, consider);
     }
 
-    // Preserve the existing algorithm sets, hint orientation and cross-join convention.
+    // A forced algorithm bypasses the provider's applicability check. For
+    // an algorithm hint, classical search tries the preferred direction only.
+    // Distribution search also tries the reverse when legal and uses
+    // Undefined for a cross product.
     template <class F>
     static void ForEachAlgorithm(EJoinKind kind, TJoinAlgoHints::TJoinAlgoHint* hint, F visit) {
         constexpr bool distribution = (std::is_same_v<TProperties, TDistributionProperty> || ...);
@@ -173,8 +185,10 @@ private:
         }
     }
 
-    // A property can bind several rules, each with its own view of which
-    // inputs are useful. Project the frontiers only after all rules are bound.
+    // Bind one rule per property before projecting either frontier. If two
+    // crossing edges offer partitioning on x or y, a plan worth keeping
+    // for x may be redundant for y. If Bind supplies no rule, this branch
+    // stops before we form any pairs.
     template <class... TRules>
     Y_FORCE_INLINE void TryAlgorithm(const TJoinContext& cut, const TFrontier& left, const TFrontier& right,
                                      const TOrientation& inputs, EJoinAlgoType algo, bool forced, const TRules&... rules) {
@@ -213,8 +227,9 @@ private:
             algo, edge.JoinKind, filter ? nullptr : cut.Hints.Rows, actions.ShuffleLeft.has_value(),
             actions.ShuffleRight.has_value(), filter ? nullptr : cut.Hints.Bytes);
 
-        // Charge the join for its full output. Only its parent sees the
-        // filtered cardinality, with hints applied to the group result.
+        // If a join produces 40 rows and a residual filter passes 10%, charge
+        // the join for 40 rows and let its parent see 4. Apply hints to the
+        // filtered result. StatsBeforeFilter belongs to the join itself.
         const auto rows = stats.Nrows;
         const auto bytes = stats.ByteSize;
         const auto selectivity = stats.Selectivity;
@@ -224,10 +239,13 @@ private:
             stats.Selectivity *= *filter;
             cut.Hints.Apply(stats);
         }
+        // Each property sees all actions, including work requested by other
+        // properties that may affect what this join preserves.
         TStates states{rules.Deliver(stats, lhs.States.template Get<TProperties>(),
                                      rhs.States.template Get<TProperties>(), actions)...};
         auto make = [&] {
-            // The winning tree gets the full predicates during completion.
+            // Allocate a node only when the plan enters the frontier.
+            // AddMissingConditions fills in the other predicates on the winner.
             auto node = MakeJoinInternal(std::move(stats), lhs.Plan, rhs.Plan, edge.LeftJoinKeys, edge.RightJoinKeys,
                 edge.JoinKind, algo, edge.LeftAny, edge.RightAny, std::nullopt);
             if (filter) {

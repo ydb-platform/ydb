@@ -18,11 +18,14 @@
 
 namespace NKikimr::NKqp {
 
-/*
- * JoinHypergraph - a graph, whose edge connects two sets of nodes.
- * It represents relation between tables and ordering constraints.
- * Graph is directed, so it stores each edge twice (original and reversed) for DPHyp algorithm.
- */
+// Each vertex represents a relation. An edge connects two sets of vertices.
+// MakeHyperedge splits the total eligibility set (TES) between these endpoints.
+// It starts with the relations named in the predicate and adds those required
+// by join semantics. For example, B.x = C.x can require AB on one side and
+// C on the other. See "Dynamic Programming Strikes Back", Section 5.7.
+//
+// DPHyp can discover the edge from either side. Each edge has a reversed
+// copy for traversal, even when only the original join order is legal.
 template <typename TNodeSet>
 class TJoinHypergraph {
 public:
@@ -584,9 +587,8 @@ private:
 };
 
 
-/*
- * Assigns inner representation of the orderings (orderingIdx) and FD sets to edges of the hypergraph and to their nodes.
- */
+// Resolve each edge's shuffle keys and equivalences once. During search
+// the distribution rules can use ordering IDs and FD sets directly.
 template <typename TNodeSet>
 class TOrderingStatesAssigner {
 public:

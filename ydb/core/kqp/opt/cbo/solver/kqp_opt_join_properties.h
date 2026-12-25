@@ -11,13 +11,14 @@ namespace NKikimr::NKqp {
 
 using TJoinPlan = std::shared_ptr<IBaseOptimizerNode>;
 
-// Physical work requested by properties. Costing and plan construction must
-// agree even when a shuffle key has no entry in the orderings state machine.
+// The provider prices these actions and Apply records them on the plan.
+// A present key requests an exchange, even when its value is NoOrdering
+// (use the join keys). An absent key costs no exchange on that side.
 struct TJoinActions {
     std::optional<i64> ShuffleLeft;
     std::optional<i64> ShuffleRight;
-    // With distribution tracking, two empty keys mean reuse both inputs.
-    // Without it, leave the node's default exchange keys in place.
+    // Distinguish an explicit decision to reuse both inputs from classical
+    // search, which leaves the node's default shuffle keys in place.
     bool HasShuffleDecision = false;
     bool Alternative = false;
 
@@ -56,8 +57,8 @@ public:
         return (inputs.Accepts(Get<TProperties>()) && ...);
     }
 
-    // A rule can reject this partial implementation, extend it once, or
-    // offer alternatives. Only complete implementations reach the provider.
+    // Each rule extends the actions chosen so far. Returning no choices
+    // rejects the pair for this branch. Only complete choices reach costing.
     template <size_t I = 0, class F, class... TRules>
     static void ForEachChoice(const TJoinStates& left, const TJoinStates& right, const TJoinActions& actions,
                               F& visit, const TRules&... rules) {
@@ -75,8 +76,14 @@ private:
     std::tuple<TSlot<TProperties>...> Slots_;
 };
 
-// A covers B when every consumer of B can use A. Break cost ties in
-// favor of the default implementation, then by discovery order.
+// A frontier generalizes System R's "interesting orders" (Selinger et al.,
+// SIGMOD 1979). A plan can be more expensive locally and still save work
+// at the parent. For example, if AB costs 170 as a map join or 180 when
+// partitioned on B.y, keep both. Reusing B.y can save an 80-row exchange.
+//
+// A dominates B if A ranks at least as well and every tracked property
+// lets a future consumer of B use A at no extra cost (Covers). Rank by
+// cost, then prefer default keys, then the first plan seen.
 template <class... TProperties>
 class TJoinFrontier {
     using TRank = std::pair<double, bool>;
@@ -110,7 +117,8 @@ public:
     template <class TMake>
     Y_FORCE_INLINE void Insert(double cost, bool alternative, TStates states, bool root, TMake make, const TProperties&... properties) {
         const TRank rank{cost, alternative};
-        // There is no parent to consume another property at the root.
+        // The root has no parent requirements. Any constraint on the final
+        // join must already have been checked before insertion.
         if (root || sizeof...(TProperties) == 0) {
             if (Plans_.empty()) {
                 Plans_.push_back({make(), std::move(states), alternative});
@@ -126,8 +134,10 @@ public:
         }
     }
 
-    // Before pairing inputs, discard differences this operator cannot see.
-    // For example, a map join ignores the build side's partitioning.
+    // Reject unsuitable inputs with Accepts before pairing. Project uses the
+    // bound input's Covers to ignore differences invisible to this operator.
+    // A map join can ignore build-side partitioning even if a different parent
+    // could reuse it. These views borrow entries and leave both groups intact.
     template <class F, class... TRules>
     static Y_FORCE_INLINE void ForEachPair(const TJoinFrontier& left, const TJoinFrontier& right, F visit, const TRules&... rules) {
         if (sizeof...(rules) == 0 || (left.Plans_.size() == 1 && right.Plans_.size() == 1)) {
@@ -154,7 +164,8 @@ public:
 private:
     using TView = TStackVec<std::reference_wrapper<const TEntry>, 8>;
 
-    // Use the same dominance test on owned plans and borrowed projections.
+    // Equal ranks favor the earlier plan. An existing entry can reject a
+    // tie, but a new entry needs a strictly better rank to evict it.
     static bool Admit(auto& plans, TRank rank, auto coveredBy, auto covers) {
         for (const TEntry& entry : plans) {
             if (entry.Rank() <= rank && coveredBy(entry)) {
@@ -170,7 +181,8 @@ private:
 
     void Project(TView& result, const auto&... inputs) const {
         auto covers = [&](const TEntry& lhs, const TEntry& rhs) {
-            // Different estimates can change both applicability and join cost.
+            // Even when the input properties agree, a different size estimate
+            // can change the join cost or cross the provider's map join limit.
             const auto& a = lhs.Plan->Stats;
             const auto& b = rhs.Plan->Stats;
             return a.Nrows == b.Nrows && a.ByteSize == b.ByteSize && a.Ncols == b.Ncols &&

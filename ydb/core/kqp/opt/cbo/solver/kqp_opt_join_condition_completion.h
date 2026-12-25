@@ -4,9 +4,11 @@
 
 namespace NKikimr::NKqp {
 
-// Candidates borrow the primary edge's keys. Replay the same cuts on the
-// winning tree to materialize the full predicates, including transitive
-// equalities suppressed for estimation. Keep the physical shuffle keys.
+// Search costs the full cut, but each candidate borrows only the primary
+// edge's keys. Reconstruct the same cuts bottom-up on the winning tree to
+// attach all ON keys and residual filters, including equalities counted
+// only once for estimation. The chosen shuffle keys stay independent.
+// For example, a join can test both x and y while partitioning on x alone.
 template <class TNodeSet>
 TNodeSet AddMissingConditions(TJoinHypergraph<TNodeSet>& graph, const std::shared_ptr<IBaseOptimizerNode>& node) {
     if (node->Kind != EOptimizerNodeKind::JoinNodeType) {

@@ -386,6 +386,9 @@ public:
         TCBOOptimizerStats* stats = nullptr
     ) override {
         const auto relsCount = joinTree->Labels().size();
+        // With shuffle elimination disabled, keep one plan per set. When
+        // enabled, compare partitions during search up to the cutoff. Above
+        // it, keep one plan per set and optimize shuffles on the winner.
         const bool trackDistribution = EnableShuffleElimination && relsCount <= OptimizerSettings_.ShuffleEliminationJoinNumCutoff;
 
         if (relsCount <= 64) {
@@ -422,8 +425,8 @@ private:
         }
         YQL_CLOG(TRACE, CoreDq) << "Enumeration algorithm chosen: " << (trackDistribution ? "DPHypShuffleElimination" : "DPHypClassic");
 
-        // Use fast ML model to predict approximately how long it would take to run full CBO
-        // on this query and find the optimal plan
+        // The model predicts search time. CBOTimeout can skip enumeration
+        // up front. CBOHardTimeout limits the search once it starts.
         ui64 approxNanosToOptimize = PredictCBOTime(hypergraph);
         ui64 approxMillisToOptimize = static_cast<ui64>(std::ceil(approxNanosToOptimize / 1'000'000.0));
         ui64 timeBudgetNanos = OptimizerSettings_.CBOTimeout /* Millis */ * 1'000'000ULL;
@@ -459,6 +462,8 @@ private:
         std::shared_ptr<TJoinOptimizerNodeInternal> bestJoinOrder;
         try {
             const auto timeout = std::chrono::milliseconds(OptimizerSettings_.CBOHardTimeout);
+            // Select the property pack once per query. With an empty pack
+            // the compiler can discard the rule and state loops.
             auto search = [&](auto... properties) {
                 return TPropertyJoinSolver(hypergraph, Pctx, timeout, properties...).Solve(hints);
             };
@@ -489,7 +494,9 @@ private:
         return resTree;
     }
 
-    // Above the cutoff, apply the same distribution rules to the chosen tree.
+    // Apply the same rules bottom-up on the fixed tree. Choose the fewest
+    // bytes shuffled at each join, keeping the join order, algorithms and
+    // estimated costs from the classical search.
     template <typename TNodeSet>
     void EliminateShuffles(
         TJoinHypergraph<TNodeSet>& graph,

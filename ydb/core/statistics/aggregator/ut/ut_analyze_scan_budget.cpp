@@ -28,12 +28,12 @@ public:
 
     void Bootstrap(const TActorId& owner) {
         Budget = owner;
-        Send(Edge, new TEvents::TEvWakeup(Label));
+        Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>(Label));
         Become(&TThis::StateWork);
     }
 
     void OnPoison() {
-        Send(Edge, new TEvents::TEvGone());
+        Send(Edge, NActors::NewEvent<TEvents::TEvGone>());
     }
 
     void Finish() {
@@ -77,7 +77,7 @@ struct TFixture {
 
     void ExpectWaiting() {
         // The test runtime advances simulated time after draining runnable mailboxes.
-        Runtime.Schedule(new IEventHandle(Edge, {}, new TEvents::TEvWakeup(0)), TDuration::MilliSeconds(1));
+        Runtime.Schedule(IEventHandle::Create(Edge, {}, NActors::NewEvent<TEvents::TEvWakeup>(0)), TDuration::MilliSeconds(1));
         ExpectStart(0);
     }
 

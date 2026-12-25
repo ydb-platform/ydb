@@ -9,6 +9,10 @@ ELSE()
     SIZE(MEDIUM)
 ENDIF()
 
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:2)
+ENDIF()
+
 FORK_SUBTESTS()
 
 PEERDIR(

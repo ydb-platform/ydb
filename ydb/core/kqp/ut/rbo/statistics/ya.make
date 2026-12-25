@@ -4,6 +4,9 @@ FORK_SUBTESTS()
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:1)
 REQUIREMENTS(ram:8)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(ram:8 cpu:2)
+ENDIF()
 
 DEPENDS(
     ydb/apps/ydb

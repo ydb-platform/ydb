@@ -646,8 +646,6 @@ struct TUserTable : public TThrRefBase {
     bool ResetTableSchemaVersion();
     bool CanInitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) const;
     void InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId);
-    bool HasDroppedGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) const;
-    void FinishGeneratedColumnCancellation(ui32 columnId, ui64 buildIndexId);
 
     // Returns whether a column became visible.
     bool FinishColumnBuilding();

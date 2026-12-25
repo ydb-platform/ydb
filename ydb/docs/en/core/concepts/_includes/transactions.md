@@ -25,13 +25,7 @@ Supported **read-write modes**: *Serializable* (default) and *Snapshot Read-Writ
 * A transaction sees all changes that were committed before its first read (the time the snapshot was taken), plus its own changes made earlier in the same transaction (read-your-own-writes);
 * Linearizability **by key** is guaranteed: if transaction T1, affecting a certain key, completed before transaction T2, affecting **the same key**, began, then in the execution order T1 will be before T2. For transactions working with different keys, such an order is not guaranteed — the observed order of their commit may differ from the real order of their completion in time.
 
-#### Schema changes between queries {#tx-schema-changes}
-
-An [MVCC snapshot](../query_execution/mvcc.md) determines which versions of the data a transaction can read. Schema changes made in another session are checked separately.
-
-If a later query accesses a table the transaction has already used, {{ ydb-short-name }} checks whether it is still the same table with the same schema version. If the schema version changed, or if the table was dropped and recreated under the same name, the server aborts the transaction with [`ABORTED`](../../reference/ydb-sdk/ydb-status-codes.md#aborted) and reports `Scheme changed for ... during transaction execution.` This can happen even if the change affects only a column the query does not use. A query that refers to a dropped column can fail at compilation, before this check.
-
-Before changing a table's schema, let transactions that rely on its current schema finish.
+For changes to the schema during a transaction, see [Schema changes between queries](#tx-schema-changes).
 
 ### Snapshot Read-Write {#snapshot-read-write}
 
@@ -46,6 +40,8 @@ Reads are performed from a consistent data snapshot committed before the first r
 * If there is a write-write conflict, the transaction will not be able to commit;
 * The [write skew](https://en.wikipedia.org/wiki/Snapshot_isolation) anomaly may be observed.
 
+For changes to the schema during a transaction, see [Schema changes between queries](#tx-schema-changes).
+
 ### Snapshot Read-Only {#snapshot-read-only}
 
 **Essence.** The transaction works with a consistent database snapshot committed before the first read. The guarantees for data reads are the same as Snapshot Read-Write. Writes are prohibited in this mode, which makes it more efficient than Snapshot Read-Write when only data reading is needed.
@@ -53,6 +49,8 @@ Reads are performed from a consistent data snapshot committed before the first r
 **Features.** Provides maximum data freshness at the start of the transaction, but may have higher response latency due to the need to form a snapshot.
 
 **Guarantees.** All reads in a transaction see the same data state on the snapshot; commits after the snapshot is taken are not visible.
+
+For changes to the schema during a transaction, see [Schema changes between queries](#tx-schema-changes).
 
 ### Stale Read-Only {#stale-read-only}
 
@@ -85,6 +83,16 @@ For transactions that read from column-oriented tables, use:
 * Snapshot Read-Only — a mode for reading from a consistent snapshot.
 
 {% endnote %}
+
+### Schema changes between queries {#tx-schema-changes}
+
+This rule applies to *Serializable*, *Strict Serializable* (when enabled), *Snapshot Read-Only*, and *Snapshot Read-Write*.
+
+An [MVCC snapshot](../query_execution/mvcc.md) determines which versions of the data a transaction can read. Schema changes made in another session are checked separately.
+
+If a table's schema version changes between two accesses in the same transaction, {{ ydb-short-name }} aborts the transaction on the second access with [`ABORTED`](../../reference/ydb-sdk/ydb-status-codes.md#aborted) and reports `Scheme changed for ... during transaction execution.` This can happen even if the query does not use the affected column. The same applies if the table is dropped and recreated under the same name. If the second query refers to a dropped column, it may fail to compile before the schema check.
+
+Before changing a table's schema, let transactions that rely on its current schema finish.
 
 ### Implicit transactions {#implicit}
 

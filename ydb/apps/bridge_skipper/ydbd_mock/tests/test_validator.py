@@ -223,6 +223,14 @@ class TransitionRulesTest(Case):
                                  "switch it to DISCONNECTED instead" % source.name)
                 self.assertIsNone(result.state)
 
+    def test_transition_errors_follow_registry_order(self):
+        state = st([S, D, S], registry=["pile1", "pile3", "pile2"])
+        updates = takedown("pile2") + rejoin("pile3")
+        for order in (updates, updates[::-1]):
+            with self.subTest(order=order):
+                self.assertError(run(state, order), model.INTERNAL_ERROR,
+                                 "Invalid transition from SYNCHRONIZED to NOT_SYNCHRONIZED_1")
+
     def test_explicit_suspend(self):
         r = run(st([S, S]), takedown("pile2"))
         self.assertState(r, [S, X], 0, 0, 2, sync={1: 2})

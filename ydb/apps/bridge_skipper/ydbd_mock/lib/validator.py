@@ -160,9 +160,10 @@ def validate_update(
     if new_per_pile[final_promoted] != Stored.SYNCHRONIZED:
         return _fail(model.INTERNAL_ERROR, "Incorrect promoted pile state")
 
-    # 14. Distconf: each changed transition, in pile order. The first bad one wins.
+    # 14. Distconf reports the first invalid transition in registry order.
     num_different = 0
-    for i in range(current.num_piles()):
+    for name in configured:
+        i = name_to_index[name]
         cur = current.stored(i)
         new = new_per_pile[i]
         if cur == new:

@@ -88,6 +88,24 @@ ISubOperation::TPtr DropIndexImplTable(const TPath& index, const TOperationId& n
     return CreateDropTable(partId, transaction);
 }
 
+// Finalization writes directly during Propose, so check the whole operation before any part starts.
+bool CheckFinalizationLimits(const TSchemeShard& ss, const TVector<ISubOperation::TPtr>& parts, TString& error) {
+    THashMap<TTxState::ETxType, ui64> partsByTxType;
+    for (const auto& part : parts) {
+        const auto txType = ConvertToTxType(part->GetModifyScheme().GetOperationType());
+        if (txType != TTxState::TxInvalid) {
+            ++partsByTxType[txType];
+        }
+    }
+
+    for (const auto& [txType, count] : partsByTxType) {
+        if (!ss.CheckInFlightLimit(txType, error, count)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }
 
 TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTransaction& tx, TOperationContext& context) {
@@ -216,6 +234,10 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
         }
     }
 
+    TString errStr;
+    if (publishOnMove && !CheckFinalizationLimits(*context.SS, result, errStr)) {
+        return {CreateReject(nextId, NKikimrScheme::StatusResourceExhausted, errStr)};
+    }
     return result;
 }
 
@@ -306,22 +328,10 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
         }
     }
 
-    // Finalization writes directly during Propose, so check the whole operation before any part starts.
-    THashMap<TTxState::ETxType, ui64> partsByTxType;
-    for (const auto& part : result) {
-        const auto txType = ConvertToTxType(part->GetModifyScheme().GetOperationType());
-        if (txType != TTxState::TxInvalid) {
-            ++partsByTxType[txType];
-        }
+    TString errStr;
+    if (!CheckFinalizationLimits(*context.SS, result, errStr)) {
+        return {CreateReject(nextId, NKikimrScheme::StatusResourceExhausted, errStr)};
     }
-
-    for (const auto& [txType, count] : partsByTxType) {
-        TString errStr;
-        if (!context.SS->CheckInFlightLimit(txType, errStr, count)) {
-            return {CreateReject(nextId, NKikimrScheme::StatusResourceExhausted, errStr)};
-        }
-    }
-
     return result;
 }
 

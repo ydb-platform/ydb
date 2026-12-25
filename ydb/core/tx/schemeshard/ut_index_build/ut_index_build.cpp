@@ -1804,6 +1804,61 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         TestRetryGlobalSyncRebuildFillingCleanup(/* rejectBackfill */ true);
     }
 
+    Y_UNIT_TEST(RebuildGlobalSyncRejectsApplyAtAlterTableLimit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto schemeShard = TTestTxConfig::SchemeShard;
+
+        auto* limit = runtime.GetAppData().SchemeShardConfig.AddInFlightCounterConfig();
+        limit->SetType(COUNTER_IN_FLIGHT_OPS_TxAlterTable);
+        limit->SetInFlightLimit(1);
+        RebootTablet(runtime, schemeShard, runtime.AllocateEdgeActor());
+
+        ui64 txId = 100;
+        CreateGlobalSyncRebuildTestTable(runtime, env, txId);
+        const auto sourceId = DescribeGlobalSyncImplTable(runtime).GetPathId();
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "OtherTable"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto buildId = ++txId;
+        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scan(runtime);
+        StartGlobalSyncRebuild(runtime, buildId);
+        runtime.WaitFor("rebuild scan request", [&] { return !scan.empty(); });
+
+        const auto alterTxId = ++txId;
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> alterPlan(runtime, [alterTxId](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransactions(), [alterTxId](const auto& tx) {
+                return tx.GetTxId() == alterTxId;
+            });
+        });
+        TestAlterTable(runtime, alterTxId, "/MyRoot", R"(
+            Name: "OtherTable"
+            Columns { Name: "value" Type: "Uint64" }
+        )");
+        runtime.WaitFor("other table alteration at planning", [&] { return !alterPlan.empty(); });
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> applyResult(runtime, [buildId](const auto& ev) {
+            return ev->Cookie == buildId;
+        });
+        scan.Stop().Unblock();
+        runtime.WaitFor("apply proposal result", [&] { return !applyResult.empty(); });
+        const auto& result = applyResult.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NKikimrScheme::StatusResourceExhausted, result.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetReason(), "TxAlterTable");
+        applyResult.Stop().Unblock();
+
+        env.TestWaitNotification(runtime, buildId);
+        const auto rejected = TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED, rejected.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
+        alterPlan.Stop().Unblock();
+        env.TestWaitNotification(runtime, alterTxId);
+    }
+
     Y_UNIT_TEST(RetryGlobalSyncRebuildCleanupAtDropTableLimit) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

@@ -262,6 +262,9 @@ Y_UNIT_TEST_SUITE(CdcBuildingColumns) {
         for (auto& column : *description.MutableColumns()) {
             if (column.GetId() == 10) {
                 column.SetBuildIndexId(100);
+                auto& expression = *column.MutableDefaultFromExpression();
+                expression.SetStored(true);
+                expression.SetExprText("42.0");
             }
         }
         auto* unrelated = description.AddColumns();

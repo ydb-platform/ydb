@@ -49,6 +49,13 @@ public:
         Runtime.SendToPipe(GetShardId(), sender, request.Release(), 0, GetPipeConfigWithRetries());
     }
 
+    auto ProposeSchemeTx(ui64 txId, const NKikimrTxDataShard::TFlatSchemeTransaction& tx, const TActorId& sender) {
+        Runtime.SendToPipe(GetShardId(), sender, new TEvDataShard::TEvProposeTransaction(
+            NKikimrTxDataShard::TX_KIND_SCHEME, TableId.PathId.OwnerId, sender, txId, tx.SerializeAsString(),
+            NKikimrSubDomains::TProcessingParams()), 0, GetPipeConfigWithRetries());
+        return Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(sender);
+    }
+
     NKikimrTxDataShard::TEvBuildIndexProgressResponse SendAndWait(THolder<TScanRequest> request) {
         const auto buildId = request->Record.GetId();
         const auto round = request->Record.GetSeqNoRound();
@@ -646,6 +653,105 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         UNIT_ASSERT_VALUES_EQUAL(test.WaitTerminalResponse().SerializeAsString(), aborted.SerializeAsString());
     }
 
+    Y_UNIT_TEST_TWIN(PreparedGeneratedBuildRetryKeepsPayload, Finalize) {
+        TGeneratedColumnScanTest test(/*seedRow=*/false);
+        auto& runtime = test.Runtime;
+        const auto pathId = test.GetTableId().PathId;
+        const auto& table = *test.FirstShard().GetUserTables().at(pathId.LocalPathId);
+        const auto columnId = NDataShard::GetAllTags(table).at("value");
+        const auto version = table.GetTableSchemaVersion() + 1;
+        const auto seqNo = test.FirstShard().GetLastSchemeOpSeqNo();
+        constexpr ui64 buildId = TGeneratedColumnScanTest::BuildId;
+        constexpr ui64 txId = buildId + 1;
+        const auto sender = runtime.AllocateEdgeActor();
+
+        NKikimrTxDataShard::TFlatSchemeTransaction tx;
+        tx.MutableSeqNo()->SetGeneration(seqNo.Generation);
+        tx.MutableSeqNo()->SetRound(seqNo.Round + 1);
+        auto fillBuild = [&](auto& build) {
+            pathId.ToProto(build.MutablePathId());
+            build.SetTableSchemaVersion(version);
+            build.SetBuildColumnId(columnId);
+            build.SetBuildIndexId(buildId);
+        };
+        if (Finalize) {
+            auto& finalize = *tx.MutableFinalizeBuildIndex();
+            fillBuild(finalize);
+            finalize.MutableOutcome()->MutableApply();
+        } else {
+            fillBuild(*tx.MutableInitiateBuildIndex());
+        }
+
+        const auto prepared = test.ProposeSchemeTx(txId, tx, sender);
+        UNIT_ASSERT_C(prepared->Get()->IsPrepared(), prepared->Get()->Record.DebugString());
+        test.RestartShard();
+
+        tx.MutableSeqNo()->SetRound(seqNo.Round + 2);
+        const auto acceptedSeqNo = NDataShard::TSchemeOpSeqNo(tx.GetSeqNo());
+        const auto retry = test.ProposeSchemeTx(txId, tx, sender);
+        const auto& result = retry->Get()->Record;
+        UNIT_ASSERT_C(retry->Get()->IsPrepared(), result.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetMinStep(), prepared->Get()->Record.GetMinStep());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetMaxStep(), prepared->Get()->Record.GetMaxStep());
+        UNIT_ASSERT(test.FirstShard().GetLastSchemeOpSeqNo() == acceptedSeqNo);
+
+        auto changed = tx;
+        changed.MutableSeqNo()->SetRound(seqNo.Round + 3);
+        if (Finalize) {
+            changed.MutableFinalizeBuildIndex()->SetBuildIndexId(buildId + 1);
+        } else {
+            changed.MutableInitiateBuildIndex()->SetBuildIndexId(buildId + 1);
+        }
+        const auto rejected = test.ProposeSchemeTx(txId, changed, sender);
+        UNIT_ASSERT_C(rejected->Get()->IsError(), rejected->Get()->Record.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Record.ErrorSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Record.GetError(0).GetKind(), NKikimrTxDataShard::TError::SCHEME_CHANGED);
+        UNIT_ASSERT(test.FirstShard().GetLastSchemeOpSeqNo() == acceptedSeqNo);
+
+        UNIT_ASSERT(result.DomainCoordinatorsSize());
+        SendProposeToCoordinator(runtime, sender, {test.GetShardId()}, {
+            .TxId = txId,
+            .Coordinator = result.GetDomainCoordinators(0),
+            .MinStep = result.GetMinStep(),
+            .MaxStep = result.GetMaxStep(),
+        });
+        const auto completed = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(sender);
+        UNIT_ASSERT_C(completed->Get()->IsComplete(), completed->Get()->Record.DebugString());
+
+        const auto& updated = *test.FirstShard().GetUserTables().at(pathId.LocalPathId);
+        UNIT_ASSERT_VALUES_EQUAL(updated.GetTableSchemaVersion(), version);
+        UNIT_ASSERT_VALUES_EQUAL(updated.Columns.at(columnId).IsBuildInProgress, !Finalize);
+        UNIT_ASSERT_VALUES_EQUAL(updated.Columns.at(columnId).BuildIndexId, Finalize ? 0u : buildId);
+        UNIT_ASSERT(test.FirstShard().GetLastSchemeOpSeqNo() == NDataShard::TSchemeOpSeqNo(changed.GetSeqNo()));
+    }
+
+    Y_UNIT_TEST(GeneratedApplyRejectsOwnedOrdinaryColumn) {
+        TColumnBuildScanTest test(1);
+        const auto pathId = test.GetTableId().PathId;
+        const auto& table = *test.FirstShard().GetUserTables().at(pathId.LocalPathId);
+        const auto columnId = NDataShard::GetAllTags(table).at("value");
+        constexpr ui64 buildId = TColumnBuildScanTest::BuildId;
+        UNIT_ASSERT(table.Columns.at(columnId).MatchesActiveBuild(buildId));
+        UNIT_ASSERT(!table.Columns.at(columnId).IsStoredGenerated);
+        const auto seqNo = test.FirstShard().GetLastSchemeOpSeqNo();
+
+        NKikimrTxDataShard::TFlatSchemeTransaction tx;
+        tx.MutableSeqNo()->SetGeneration(seqNo.Generation);
+        tx.MutableSeqNo()->SetRound(seqNo.Round + 1);
+        auto& finalize = *tx.MutableFinalizeBuildIndex();
+        pathId.ToProto(finalize.MutablePathId());
+        finalize.SetTableSchemaVersion(table.GetTableSchemaVersion() + 1);
+        finalize.SetBuildIndexId(buildId);
+        finalize.SetBuildColumnId(columnId);
+        finalize.MutableOutcome()->MutableApply();
+
+        const auto rejected = test.ProposeSchemeTx(buildId + 1, tx, test.Runtime.AllocateEdgeActor());
+        UNIT_ASSERT_C(rejected->Get()->IsError(), rejected->Get()->Record.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Record.ErrorSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Record.GetError(0).GetKind(), NKikimrTxDataShard::TError::SCHEME_CHANGED);
+        UNIT_ASSERT(test.FirstShard().GetLastSchemeOpSeqNo() == seqNo);
+    }
+
     Y_UNIT_TEST(GeneratedFinalizeRejectsInvalidRequests) {
         TGeneratedColumnScanTest test;
         const auto scan = test.SendAndWait(test.MakeScan());
@@ -668,14 +774,8 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         finalize.SetBuildIndexId(buildId);
         finalize.SetBuildColumnId(columnId);
         const auto sender = runtime.AllocateEdgeActor();
-        auto propose = [&](ui64 txId) {
-            runtime.SendToPipe(test.GetShardId(), sender, new TEvDataShard::TEvProposeTransaction(
-                NKikimrTxDataShard::TX_KIND_SCHEME, pathId.OwnerId, sender, txId, tx.SerializeAsString(),
-                NKikimrSubDomains::TProcessingParams()), 0, GetPipeConfigWithRetries());
-            return runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(sender);
-        };
         auto expectRejected = [&](ui64 txId) {
-            const auto response = propose(txId);
+            const auto response = test.ProposeSchemeTx(txId, tx, sender);
             UNIT_ASSERT_C(response->Get()->IsError(), response->Get()->Record.DebugString());
             UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.ErrorSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetError(0).GetKind(), NKikimrTxDataShard::TError::SCHEME_CHANGED);
@@ -692,7 +792,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
 
         apply.ClearIndexPathId();
         constexpr ui64 applyTxId = buildId + 3;
-        const auto prepared = propose(applyTxId);
+        const auto prepared = test.ProposeSchemeTx(applyTxId, tx, sender);
         UNIT_ASSERT_C(prepared->Get()->IsPrepared(), prepared->Get()->Record.DebugString());
         UNIT_ASSERT(prepared->Get()->Record.DomainCoordinatorsSize());
         SendProposeToCoordinator(runtime, sender, {test.GetShardId()}, {

@@ -52,6 +52,7 @@ bool CanRunSavedGraphWithoutPg(const NKikimrKqp::TQueryPhysicalGraph& graph) {
     };
 
     NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+    NMiniKQL::TTypeEnvironment env(alloc);
     THashSet<TStringBuf> checkedPrograms;
     const auto hasPg = [&](const auto& program) {
         const auto& raw = program.GetRaw();
@@ -59,7 +60,6 @@ bool CanRunSavedGraphWithoutPg(const NKikimrKqp::TQueryPhysicalGraph& graph) {
             return false;
         }
 
-        NMiniKQL::TTypeEnvironment env(alloc);
         const auto root = NMiniKQL::DeserializeRuntimeNode(raw, env);
         NMiniKQL::TExploringNodeVisitor visitor;
         visitor.Walk(root.GetNode(), env);

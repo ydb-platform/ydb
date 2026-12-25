@@ -1847,10 +1847,12 @@ void TQueryCacheView::TEntry::SerializeTo(NKikimrKqp::TCompileCacheQueryInfo* to
         if (AccessCount) {
             to->SetAccessCount(*AccessCount);
         }
+        to->SetKind(NKikimrKqp::TCompileCacheQueryInfo::PLAN);
     } else {
         const auto& info = *std::get<std::shared_ptr<const TPreCboCacheEntryInfo>>(Info);
         SerializeCompileCacheQuery(to, info.Uid, &info.Query, info.CompiledAt, info.Duration,
             info.Issues, info.CompileMeta, AccessCount.value(), LastTouched.MicroSeconds());
+        to->SetKind(NKikimrKqp::TCompileCacheQueryInfo::PRE_CBO_GRAPH);
     }
 }
 

@@ -175,6 +175,10 @@
       {
         "name": "Syntax",
         "type": "Utf8?"
+      },
+      {
+        "name": "Kind",
+        "type": "Utf8?"
       }
     ],
     "primary_key": [

@@ -474,6 +474,14 @@ message TCompileCacheQueryInfo {
     // Part of QueryId hash — must match the original query to get a cache hit on warmup.
     // {SYNTAX_UNSPECIFIED, SYNTAX_YQL_V1, SYNTAX_PG}
     optional string Syntax = 14;
+
+    enum EKind {
+        KIND_UNSPECIFIED = 0;
+        PLAN = 1;          // compiled physical plan
+        PRE_CBO_GRAPH = 2; // optimizer graph saved before cost-based optimization
+    }
+    // Unset in rows from nodes that predate the field.
+    optional EKind Kind = 15;
 }
 
 // Proxy-side session snapshot exported by .sys/query_sessions.

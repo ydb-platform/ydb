@@ -664,8 +664,7 @@ private:
 
 } // namespace
 
-// N = 0: GetUsableThreads() reads the real actor-system user-pool size
-//        (falls back to NSystemInfo::NumberOfCpus() if pool is unset).
+// N = 0: use the simulated runtime for tests that do not need a specific pool size.
 // N > 0: actor-system user pool is pinned to N threads so that
 //        TStagePredictor::GetUsableThreads() returns exactly N.
 //        Path: GetUsableThreads()
@@ -674,9 +673,7 @@ private:
 //          → TBasicExecutorPool::DefaultFullThreadCount
 //          → ActorSystemConfig.Executor[UserExecutor].Threads
 //
-// Always uses UseRealThreads=true: with UseRealThreads=false the simulated
-// single-threaded dispatcher conflicts with the real pool threads created by
-// a custom ActorSystemConfig, causing SysViews roster init to time out.
+// A custom ActorSystemConfig needs real threads to initialize the SysViews roster.
 //
 // Usage:
 //   Y_UNIT_TEST_F(MyTest, TKqpTasksGraphBuildFixture<8>) { ... }
@@ -687,7 +684,7 @@ public:
     void SetUp(NUnitTest::TTestContext& /* unused */) override {
         TKikimrSettings settings = TKikimrSettings()
             .SetWithSampleTables(false)
-            .SetUseRealThreads(true);
+            .SetUseRealThreads(N > 0);
         settings.AppConfig.MutableFeatureFlags()->SetEnableColumnStatistics(true);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
         if constexpr (BroadPrograms) {
@@ -1179,6 +1176,20 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         UNIT_ASSERT_C(inputTasks > 0 && inputTasks < config.NodeCount + config.ExtraNodeCount,
             "input tasks " << inputTasks << " must be fewer than nodes, otherwise the case is not checked");
         UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.at(stageId), inputTasks);
+    }
+
+    Y_UNIT_TEST_F(SysViewScansStayOnExecuter, TKqpTasksGraphBuildFixture<>) {
+        // The fixture uses node 0 for the executer. Only node 1 has free compute slots.
+        TBuildConfig config;
+        config.IsScan = true;
+        config.NodeTotalMemoryBytes = 8_GB;
+        config.NodeComputeActors = 8;
+        config.ExtraNodeCount = 1;
+
+        const auto all = BuildTasks("SELECT * FROM `/Root/.sys/compile_cache_queries`;", config);
+        UNIT_ASSERT_VALUES_EQUAL(all.OnNode(0), 1);
+        const auto sessions = BuildTasks("SELECT SessionId FROM `/Root/.sys/query_sessions`;", config);
+        UNIT_ASSERT_VALUES_EQUAL(sessions.OnNode(0), 1);
     }
 
     Y_UNIT_TEST_F(TpchQuery01, TKqpTasksGraphTpchFixture) {

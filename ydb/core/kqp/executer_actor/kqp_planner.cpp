@@ -258,14 +258,22 @@ std::pair<bool, std::unique_ptr<TEvKqp::TEvAbortExecution>> TKqpPlanner::SendSta
             {"ctx", *UserRequestContext},
             {"requestId", requestId});
         TMaybe<ui32> targetNode;
-        for (size_t i = 0; i < ResourcesSnapshot.size(); ++i) {
-            if (!TrackingNodes.contains(ResourcesSnapshot[i].GetNodeId())) {
-                targetNode = ResourcesSnapshot[i].GetNodeId();
-                break;
+        const bool keepLocal = AnyOf(requestData.TaskIds, [&](ui64 taskId) {
+            const auto& task = TasksGraph.GetTask(taskId);
+            return TasksGraph.GetStageInfo(task.StageId).Meta.IsSysView();
+        });
+        if (keepLocal) {
+            targetNode = ExecuterId.NodeId();
+        } else {
+            for (const auto& node : ResourcesSnapshot) {
+                if (!TrackingNodes.contains(node.GetNodeId())) {
+                    targetNode = node.GetNodeId();
+                    break;
+                }
             }
         }
         if (targetNode) {
-            YDB_LOG_DEBUG("Try to retry to another node",
+            YDB_LOG_DEBUG("Retry task start",
                 {"txId", TxId},
                 {"ctx", *UserRequestContext},
                 {"nodeId", *targetNode},

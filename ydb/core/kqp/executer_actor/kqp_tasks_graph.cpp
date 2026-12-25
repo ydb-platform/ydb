@@ -4354,8 +4354,9 @@ void TKqpTasksGraph::CountSysViewScanTasks(TStageInfo& stageInfo) {
     }
     MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::FIXED, inputs);
 
+    // A worker on an older version may not know all the columns in the local system view schema.
     for (int i = 0; i < stage.GetTableOps().size(); ++i) {
-        MaxTasksGraph->AddTask(AddTask(stageInfo, TTask::UNKNOWN), std::nullopt);
+        MaxTasksGraph->AddTask(AddTask(stageInfo, TTask::SYSVIEW_COMPUTE), GetMeta().ExecuterId.NodeId());
     }
 }
 

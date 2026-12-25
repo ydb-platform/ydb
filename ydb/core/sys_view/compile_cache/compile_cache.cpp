@@ -122,6 +122,15 @@ public:
             insert({TSchema::Syntax::ColumnId, [] (const TCompileCacheQuery& info, ui32) {  // 13
                 return TCell(info.GetSyntax());
             }});
+
+            // NULL in rows from nodes that predate the field.
+            insert({TSchema::Kind::ColumnId, [] (const TCompileCacheQuery& info, ui32) {  // 14
+                if (!info.HasKind()) {
+                    return TCell();
+                }
+                const auto& name = TCompileCacheQuery::EKind_Name(info.GetKind());
+                return TCell(name.data(), name.size());
+            }});
         }
     };
 
@@ -174,13 +183,14 @@ public:
         static TExtractorsMap extractors;
         ColumnsExtractors.reserve(Columns.size());
         ColumnsToRead.reserve(Columns.size());
-        for(const auto& column: Columns) {
+        for (const auto& column : Columns) {
             auto it = extractors.find(column.Tag);
             ColumnsToRead.push_back(column.Tag);
             if (it != extractors.end()) {
                 ColumnsExtractors.push_back(it->second);
             } else {
-                MissingSchemaColumns.push_back(column.Tag);
+                // A newer planner may request columns this node does not know yet.
+                ColumnsExtractors.emplace_back([] (const TCompileCacheQuery&, ui32) { return TCell(); });
             }
         }
     }
@@ -241,22 +251,6 @@ private:
                 && IsDatabaseAdministrator(UserToken.Get(), DatabaseOwner);
             IsAdmin = isClusterAdmin || isDatabaseAdmin;
             IsMetadataUser = UserToken->GetUserSID() == NACLib::TSystemUsers::Metadata().GetUserSID();
-        }
-
-        if (!MissingSchemaColumns.empty()) {
-            TStringBuilder message;
-            message << "Missing schema column tags: ";
-            bool first = true;
-            for(ui32 tag: MissingSchemaColumns) {
-                if (!first) {
-                    message << ", ";
-                }
-                if (first) first = false;
-                message << tag;
-            }
-
-            ReplyErrorAndDie(Ydb::StatusIds::INTERNAL_ERROR, message);
-            return;
         }
 
         // An empty scan only needs the local service's database eligibility check.
@@ -596,7 +590,7 @@ private:
             }
 
             TVector<TCell> cells;
-            for (auto extractor : ColumnsExtractors) {
+            for (const auto& extractor : ColumnsExtractors) {
                 cells.push_back(extractor(entry, nodeId));
             }
 
@@ -641,7 +635,6 @@ private:
     TString ContinuationToken;
 
     bool PendingRequest = false;
-    std::vector<ui32> MissingSchemaColumns;
     std::deque<ui32> PendingNodes;
     bool PendingNodesInitialized = false;
     std::vector<TExtractor> ColumnsExtractors;

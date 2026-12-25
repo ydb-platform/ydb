@@ -13,6 +13,7 @@
 #include <util/generic/scope.h>
 #include <util/generic/size_literals.h>
 #include <util/system/getpid.h>
+#include <ydb/core/sys_view/common/registry.h>
 #include <ydb/core/sys_view/service/query_history.h>
 #include <ydb/core/sys_view/scan_factory/scan_factory.h>
 #include <ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections/grpc_connections.h>
@@ -1067,6 +1068,73 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
             }
         }
         UNIT_ASSERT_VALUES_EQUAL(accessCounts, TVector<ui64>{3});
+    }
+
+    Y_UNIT_TEST(CompileCacheUnknownColumnReturnsNull) {
+        TKikimrRunner kikimr(TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto& appData = runtime.GetAppData();
+        appData.FeatureFlags.SetEnableCompileCacheView(false);
+        const auto rows = runtime.AddObserver<TEvKqp::TEvListQueryCacheQueriesResponse>([](auto& ev) {
+            ev->Get()->Record.ClearCacheCacheQueries();
+            auto* entry = ev->Get()->Record.AddCacheCacheQueries();
+            entry->SetDatabase("/Root");
+            entry->SetQuery("probe");
+        });
+
+        // A newer planner sends an unknown tag before a column this scan already understands.
+        const NScheme::TTypeInfo utf8(NScheme::NTypeIds::Utf8);
+        TVector<NMiniKQL::TKqpComputeColumn> columns = {
+            {1000, utf8, {}},
+            {NSysView::Schema::CompileCacheQueries::Query::ColumnId, utf8, {}},
+        };
+        const auto owner = runtime.AllocateEdgeActor();
+        const TTableId table(appData.DomainsInfo->GetDomain()->SchemeRoot, 1, "compile_cache_queries");
+        auto scan = appData.SystemViewScanFactory->Create(owner, 0, "/Root", {}, table,
+            "/Root/.sys/compile_cache_queries", TTableRange({}, true, {}, false), columns, nullptr, false);
+        UNIT_ASSERT(scan);
+        const auto scanner = runtime.Register(scan.Release());
+        runtime.SendAsync(new IEventHandle(scanner, owner, new TEvKqpCompute::TEvScanDataAck(1024)));
+        auto data = runtime.GrabEdgeEvent<TEvKqpCompute::TEvScanData>(owner, TDuration::Seconds(10));
+        UNIT_ASSERT(data);
+        UNIT_ASSERT_VALUES_EQUAL(data->Get()->Rows.size(), 1);
+        const auto& row = data->Get()->Rows.front();
+        UNIT_ASSERT_VALUES_EQUAL(row.size(), 2);
+        UNIT_ASSERT(row[0].IsNull());
+        UNIT_ASSERT_VALUES_EQUAL(row[1].AsBuf(), "probe");
+    }
+
+    // Kind reaches the scan for both cache versions. Without the new RBO every entry is a plan.
+    Y_UNIT_TEST_TWIN(CompileCacheKind, CompileCacheV2) {
+        auto serverSettings = TKikimrSettings().SetKqpSettings({ NKikimrKqp::TKqpSetting() });
+        serverSettings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
+        TKikimrRunner kikimr(serverSettings);
+        kikimr.GetTestServer().GetRuntime()->GetAppData().FeatureFlags.SetEnableCompileCacheView(true);
+        auto client = kikimr.GetQueryClient();
+        auto session = client.GetSession().GetValueSync().GetSession();
+
+        const std::string query = R"(--!syntax_v1
+            SELECT COUNT(*) FROM `/Root/EightShard` WHERE Key = 101;
+        )";
+        {
+            auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+
+        auto result = session.ExecuteQuery(R"(--!syntax_v1
+            SELECT Query, Kind FROM `/Root/.sys/compile_cache_queries`
+        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+
+        ui32 rows = 0;
+        NYdb::TResultSetParser parser(result.GetResultSet(0));
+        while (parser.TryNextRow()) {
+            if (parser.ColumnParser("Query").GetOptionalUtf8().value_or("") == query) {
+                ++rows;
+                UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Kind").GetOptionalUtf8().value_or(""), "PLAN");
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(rows, 1);
     }
 
     Y_UNIT_TEST(TopQueriesOrderByDesc) {
@@ -2191,12 +2259,11 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         auto compileResult = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), TExecDataQuerySettings().KeepInQueryCache(true)).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL(compileResult.GetStatus(), EStatus::SUCCESS);
 
-        TString sysViewQuery = R"(SELECT * FROM `/Root/.sys/compile_cache_queries`;)";
-        auto result = session.ExecuteDataQuery(sysViewQuery,TTxControl::BeginTx().CommitTx()).GetValueSync();
+        TString sysViewQuery = R"(SELECT Warnings FROM `/Root/.sys/compile_cache_queries`;)";
+        auto result = session.ExecuteDataQuery(sysViewQuery, TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::SUCCESS);
 
         auto resultSet = result.GetResultSet(0);
-        UNIT_ASSERT_VALUES_EQUAL(resultSet.ColumnsCount(), 13);
         UNIT_ASSERT_VALUES_EQUAL(resultSet.RowsCount(), 1);
 
         NYdb::TResultSetParser parser(resultSet);

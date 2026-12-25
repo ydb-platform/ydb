@@ -7,6 +7,7 @@
 #include <ydb/core/kqp/executer_actor/kqp_planner.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer_stats.h>
 #include <ydb/core/kqp/node_service/kqp_node_service.h>
+#include <ydb/core/kqp/rm_service/kqp_rm_service.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard_failpoints.h>
@@ -330,6 +331,35 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
         auto result = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(client, TDuration::MilliSeconds(100));
         UNIT_ASSERT_C(result, "The executer waited for tasks that never started");
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetYdbStatus(), Ydb::StatusIds::INTERNAL_ERROR);
+    }
+
+    Y_UNIT_TEST_TWIN(SysViewRetryStaysOnExecuter, UseSource) {
+        auto settings = TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false).SetNodeCount(2);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(false);
+        config->SetEnableKqpSysViewSourceRead(UseSource);
+        config->MutableExecuterRetriesConfig()->SetMaxRetryNumber(1);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto rm = GetKqpResourceManager(runtime.GetNodeId());
+        runtime.WaitFor("two nodes available for retry", [&] { return rm->GetClusterResources().size() == 2; }, TDuration::Seconds(10));
+
+        TBlockEvents<TEvKqpNode::TEvStartKqpTasksRequest> starts(runtime);
+        const auto client = runtime.AllocateEdgeActor();
+        auto query = NDataShard::NKqpHelpers::MakeStreamRequest(client, "SELECT NodeId FROM `/Root/.sys/nodes`;");
+        query->Record.MutableRequest()->SetDatabase("/Root");
+        NDataShard::NKqpHelpers::SendRequest(runtime, client, std::move(query));
+        runtime.WaitFor("initial scan", [&] { return !starts.empty(); }, TDuration::Seconds(10));
+
+        // The last retry would normally move the request to the idle peer.
+        const auto& first = starts.front();
+        const auto executer = first->Sender;
+        UNIT_ASSERT_VALUES_EQUAL(first->GetRecipientRewrite().NodeId(), executer.NodeId());
+        auto undelivered = MakeHolder<TEvents::TEvUndelivered>(TEvKqpNode::TEvStartKqpTasksRequest::EventType,
+            TEvents::TEvUndelivered::ReasonActorUnknown);
+        runtime.Send(new IEventHandle(executer, first->Recipient, undelivered.Release(), 0, first->Cookie), 0, true);
+        runtime.WaitFor("retried scan", [&] { return starts.size() == 2; }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(starts.back()->GetRecipientRewrite().NodeId(), executer.NodeId());
     }
 
     /* Scenario:

@@ -204,6 +204,7 @@ message TReplicationConfig {
     }
     // 15 is claimed by the link plan.
     optional TSchemaSync SchemaSync = 16;
+    optional bool BinaryCdc = 17;
 
     // Replication creates and owns this source consumer (in the source topic
     // or a table's CDC stream). If omitted, use the target's default name.
@@ -436,6 +437,7 @@ message TEvStatus {
     optional bool SupportsSourceOffsets = 2 [default = false];
     // Older writers take a ROW index-build heartbeat for a row and abort.
     optional bool SupportsRowIndexHeartbeats = 3 [default = false];
+    optional bool SupportsBinaryCdc = 4 [default = false];
 }
 
 message TEvSourceOffsetReport {
@@ -491,6 +493,7 @@ message TLocalTableWriterSettings {
     optional NKikimrProto.TPathID PathId = 1;
     optional bool IndexBuild = 2 [default = false];
     optional TIndexBuildProgress IndexBuildProgress = 3;
+    optional bool BinaryCdc = 4;
 }
 
 message TTransferWriterSettings {
@@ -629,6 +632,8 @@ message TSchemaChange {
         optional string Name = 1;
         optional string Type = 2;
         optional string Family = 3;
+        optional uint32 Id = 4;
+        optional bool NotNull = 5;
     }
 
     message TFamily {

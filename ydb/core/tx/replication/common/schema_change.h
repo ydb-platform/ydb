@@ -2,6 +2,7 @@
 
 #include <util/generic/hash_set.h>
 #include <util/generic/string.h>
+#include <util/system/types.h>
 
 namespace NKikimrReplication {
     class TSchemaChange;
@@ -10,6 +11,7 @@ namespace NKikimrReplication {
 
 namespace NKikimr::NReplication {
 
+bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema, bool binary);
 bool IsSameSchemaChange(const NKikimrReplication::TSchemaChange& lhs,
     const NKikimrReplication::TSchemaChange& rhs);
 

@@ -4,6 +4,7 @@
 #include "worker.h"
 
 #include <ydb/core/change_exchange/change_exchange.h>
+#include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
@@ -18,6 +19,25 @@ namespace NKikimr::NReplication::NService {
 
 Y_UNIT_TEST_SUITE(LocalTableWriter) {
     using namespace NTestHelpers;
+
+    Y_UNIT_TEST(BinaryCdcRejectsUnexpectedPayload) {
+        TEnv env;
+        env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
+            .Name = "Table",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}, {.Name = "value", .Type = "Utf8"}},
+        }));
+        NKikimrReplication::TLocalTableWriterSettings settings;
+        settings.SetBinaryCdc(true);
+        auto writer = env.GetRuntime().Register(CreateLocalTableWriter("/Root", env.GetPathId("/Root/Table"),
+            EWriteMode::Simple, &settings));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+        const auto gone = env.Send<TEvWorker::TEvGone>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1],"update":{"value":"wrong format"}})"),
+        }));
+        UNIT_ASSERT_VALUES_EQUAL(gone->Get()->Status, TEvWorker::TEvGone::SCHEME_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(gone->Get()->ErrorDescription, "Invalid binary CDC envelope");
+    }
 
     Y_UNIT_TEST(WriteTable) {
         TEnv env;

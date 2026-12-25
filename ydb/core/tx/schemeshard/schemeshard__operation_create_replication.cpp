@@ -596,6 +596,11 @@ public:
         } else if (!desc.GetConfig().HasInitialScan()) {
             desc.MutableConfig()->SetInitialScan(AppData()->ReplicationConfig.GetInitialScan());
         }
+        if (!desc.GetConfig().HasTransferSpecific() && AppData()->FeatureFlags.GetEnableAsyncReplicationBinaryCdc()) {
+            desc.MutableConfig()->SetBinaryCdc(true);
+        } else {
+            desc.MutableConfig()->ClearBinaryCdc();
+        }
         if (QualifiesForSchemaSync(desc.GetConfig())) {
             auto& schemaSync = *desc.MutableConfig()->MutableSchemaSync();
             schemaSync.SetEnabled(true);

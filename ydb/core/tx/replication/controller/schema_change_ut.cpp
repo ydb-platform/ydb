@@ -3039,6 +3039,54 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
         AssertDestinationWritable(env);
     }
 
+    Y_UNIT_TEST(BinaryCdcWorkerWaitsForCompatibleService) {
+        auto flags = MakeIndexReplicationFlags();
+        flags.FeatureFlags.SetEnableChangefeedBinaryFormat(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationBinaryCdc(true);
+        TTestEnv env(flags);
+        // The mock service's first status has no capabilities, like an older service.
+        const auto info = StartReplication(env);
+        UNIT_ASSERT(WaitFor([&] {
+            NActorsProto::TRemoteHttpInfo request;
+            request.SetMethod(HTTP_METHOD_GET);
+            request.SetPath("/app");
+            return env.Send<NMon::TEvRemoteHttpInfoRes>(info.ControllerId, new NMon::TEvRemoteHttpInfo(std::move(request)))
+                ->Get()->Html.Contains("skipped: waiting for binary CDC support");
+        }, 600));
+
+        AttachWorkers(env, info.ControllerId, {});
+        const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        UNIT_ASSERT(run->Get()->Record.GetCommand().GetLocalTableWriter().GetBinaryCdc());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+
+        auto legacy = MakeHolder<TEvService::TEvStatus>();
+        worker.Serialize(*legacy->Record.AddWorkers());
+        env.SendAsync(info.ControllerId, legacy.Release());
+        const auto stop = env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender());
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), worker);
+    }
+
+    Y_UNIT_TEST(BinaryCdcRejectsIncompleteSchemaReportAfterRestart) {
+        auto flags = MakeIndexReplicationFlags();
+        flags.FeatureFlags.SetEnableChangefeedBinaryFormat(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationBinaryCdc(true);
+        TTestEnv env(flags);
+        const auto info = StartReplication(env);
+        AttachWorkers(env, info.ControllerId, {});
+        const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        UNIT_ASSERT(run->Get()->Record.GetCommand().GetLocalTableWriter().GetBinaryCdc());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        // Simulate a dependency dropping physical column ids.
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, MakeSchemaChange()));
+        UNIT_ASSERT(WaitFor([&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasError();
+        }));
+        RestartController(env, info.ControllerId);
+        UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasError());
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().ColumnsSize(), 2);
+    }
+
     Y_UNIT_TEST(OrdinaryActiveDropCleansSourceAndRetainsReadonlyDestination) {
         TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
         const auto info = StartReplication(env);

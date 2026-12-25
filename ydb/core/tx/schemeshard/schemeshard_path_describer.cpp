@@ -1909,6 +1909,7 @@ void TSchemeShard::DescribeTable(
     Y_UNUSED(typeRegistry);
 
     entry->SetTableSchemaVersion(tableInfo.AlterVersion);
+    entry->SetNextColumnId(tableInfo.NextColumnId);
     FillColumns(tableInfo, *entry->MutableColumns());
     FillKeyColumns(tableInfo, *entry->MutableKeyColumnNames(), *entry->MutableKeyColumnIds());
 

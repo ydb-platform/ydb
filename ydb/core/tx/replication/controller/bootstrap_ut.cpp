@@ -20,6 +20,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/map.h>
 #include <util/generic/scope.h>
 #include <util/string/builder.h>
 #include <util/string/printf.h>
@@ -54,7 +55,7 @@ void WaitForOperation(NYdb::NOperation::TOperationClient& client, const TOperati
 }
 
 void TestBootstrap(bool withIndex, bool materialized, bool directImport,
-        bool globalConsistency = true, bool dropCascade = false) {
+        bool globalConsistency = true, bool dropCascade = false, bool binaryCdc = false) {
     InitAwsAPI();
     Y_DEFER { ShutdownAwsAPI(); };
     TPortManager ports;
@@ -65,6 +66,9 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
 
     NTestHelpers::TFeatureFlags flags;
     flags.FeatureFlags.SetEnableChangefeedsOnIndexTables(true);
+    flags.FeatureFlags.SetEnableChangefeedBinaryFormat(binaryCdc);
+    flags.FeatureFlags.SetEnableAsyncReplicationBinaryCdc(binaryCdc);
+    flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(binaryCdc);
     flags.FeatureFlags.SetEnableIndexMaterialization(true);
     flags.FeatureFlags.SetEnableChangefeedsExport(true);
     flags.FeatureFlags.SetEnableChangefeedsImport(true);
@@ -100,6 +104,25 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
         );
     )", withIndex ? ", INDEX by_value GLOBAL SYNC ON (value)" : ""));
 
+    if (binaryCdc) {
+        scheme("ALTER TABLE `/Root/source` DROP COLUMN payload;");
+        scheme("ALTER TABLE `/Root/source` ADD COLUMN payload Utf8;");
+        // Retire the last id as well. The next id cannot be inferred from live columns.
+        scheme("ALTER TABLE `/Root/source` ADD COLUMN retired Utf8;");
+        scheme("ALTER TABLE `/Root/source` DROP COLUMN retired;");
+    }
+    const auto nextColumnId = [&](const TString& path) {
+        return env.GetDescription(path).GetPathDescription().GetTable().GetNextColumnId();
+    };
+    const auto physicalIds = [&](const TString& path) {
+        TMap<TString, ui32> ids;
+        const auto description = env.GetDescription(path);
+        for (const auto& column : description.GetPathDescription().GetTable().GetColumns()) {
+            ids.emplace(column.GetName(), column.GetId());
+        }
+        return ids;
+    };
+
     NYdb::NTopic::TTopicClient topicClient(env.GetDriver());
     if (!withIndex) {
         scheme(R"(ALTER TABLE `/Root/source` ADD CHANGEFEED updates WITH (MODE='UPDATES', FORMAT='JSON');)");
@@ -131,6 +154,20 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
             && (!withIndex || checkConfig("/Root/replica/by_value/indexImplTable", TReplicationConfig::WAITING_IMPORT));
     }, "WAITING_IMPORT placeholders");
     const auto placeholderId = env.GetPathId("/Root/replica");
+    if (binaryCdc) {
+        UNIT_ASSERT(physicalIds("/Root/source").at("payload") > 3);
+        UNIT_ASSERT(physicalIds("/Root/source") == physicalIds("/Root/replica"));
+        UNIT_ASSERT_VALUES_EQUAL(nextColumnId("/Root/source"), physicalIds("/Root/source").at("payload") + 2);
+        UNIT_ASSERT_VALUES_EQUAL(nextColumnId("/Root/replica"), nextColumnId("/Root/source"));
+        const auto source = session.DescribeTable("/Root/source").ExtractValueSync();
+        UNIT_ASSERT_C(source.IsSuccess(), source.GetIssues().ToString());
+        bool binary = false;
+        for (const auto& feed : source.GetTableDescription().GetChangefeedDescriptions()) {
+            binary |= feed.GetFormat() == NYdb::NTable::EChangefeedFormat::Binary && feed.GetSchemaChanges();
+        }
+        UNIT_ASSERT(binary);
+        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationBinaryCdc(false);
+    }
     UNIT_ASSERT_VALUES_EQUAL(read("`/Root/replica`"), "[]");
 
     NYdb::NOperation::TOperationClient operationClient(env.GetDriver());
@@ -158,6 +195,10 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     WaitForOperation(operationClient, importClient.ImportFromS3(importSettings).ExtractValueSync());
 
     UNIT_ASSERT(env.GetPathId("/Root/replica") != placeholderId);
+    if (binaryCdc) {
+        UNIT_ASSERT(physicalIds("/Root/source") == physicalIds("/Root/replica"));
+        UNIT_ASSERT_VALUES_EQUAL(nextColumnId("/Root/replica"), nextColumnId("/Root/source"));
+    }
     UNIT_ASSERT(checkConfig("/Root/replica", TReplicationConfig::IMPORTED));
     UNIT_ASSERT_VALUES_EQUAL(read("`/Root/replica`"), snapshot);
     const auto checkRestoredObjects = [&](TStringBuf phase) {
@@ -227,6 +268,23 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     waitForData();
     UNIT_ASSERT(checkConfig("/Root/replica", TReplicationConfig::IMPORTED));
 
+    if (binaryCdc) {
+        const auto next = nextColumnId("/Root/replica");
+        scheme("ALTER TABLE `/Root/source` ADD COLUMN extra Utf8;");
+        UNIT_ASSERT_VALUES_EQUAL(physicalIds("/Root/source").at("extra"), next);
+        execute(R"(UPDATE `/Root/source` SET extra="only-extra"u WHERE key=1u;)");
+        WaitFor([&] {
+            return physicalIds("/Root/source") == physicalIds("/Root/replica")
+                && read("`/Root/source`", "key, value, payload, extra") == read("`/Root/replica`", "key, value, payload, extra");
+        }, "binary schema barrier and first post-DDL update");
+        UNIT_ASSERT_VALUES_EQUAL(nextColumnId("/Root/replica"), next + 1);
+        scheme("ALTER TABLE `/Root/source` DROP COLUMN extra;");
+        WaitFor([&] {
+            return physicalIds("/Root/source") == physicalIds("/Root/replica");
+        }, "binary DROP COLUMN");
+        UNIT_ASSERT_VALUES_EQUAL(nextColumnId("/Root/replica"), next + 1);
+    }
+
     if (dropCascade) {
         // A restored CDC stream is removed with its replica, but cannot be
         // removed independently while the table is attached.
@@ -253,6 +311,14 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(BootstrapImport) {
+    Y_UNIT_TEST_TWIN(BinaryCdcSparseColumnIds, GlobalConsistency) {
+        TestBootstrap(false, false, false, GlobalConsistency, false, true);
+    }
+
+    Y_UNIT_TEST(BinaryCdcWithIndex) {
+        TestBootstrap(true, true, false, true, false, true);
+    }
+
     Y_UNIT_TEST_QUAD(SourceWithIndex, Materialized, DirectImport) {
         TestBootstrap(true, Materialized, DirectImport);
     }

@@ -247,6 +247,12 @@ public:
         case NKikimrSchemeOp::ECdcStreamFormatProto:
         case NKikimrSchemeOp::ECdcStreamFormatJson:
             break;
+        case NKikimrSchemeOp::ECdcStreamFormatBinary:
+            if (!AppData()->FeatureFlags.GetEnableChangefeedBinaryFormat()) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, "BINARY changefeed format is disabled");
+                return result;
+            }
+            break;
         case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:
             if (!AppData()->FeatureFlags.GetEnableChangefeedDynamoDBStreamsFormat()) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,
@@ -283,7 +289,7 @@ public:
         case NKikimrSchemeOp::ECdcStreamCompressionZstd:
             if (streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto) {
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
-                    "ZSTD compression is supported only for JSON changefeed formats");
+                    "ZSTD compression is supported only for JSON and BINARY changefeed formats");
                 return result;
             }
             if (streamDesc.HasCompressionLevel()
@@ -319,6 +325,7 @@ public:
         if (streamDesc.GetVirtualTimestamps()) {
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatProto:
+            case NKikimrSchemeOp::ECdcStreamFormatBinary:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
                 break;
             default:
@@ -331,6 +338,7 @@ public:
         if (streamDesc.GetResolvedTimestampsIntervalMs()) {
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatProto:
+            case NKikimrSchemeOp::ECdcStreamFormatBinary:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
                 break;
             default:
@@ -342,6 +350,7 @@ public:
 
         if (streamDesc.GetSchemaChanges()) {
             switch (streamDesc.GetFormat()) {
+            case NKikimrSchemeOp::ECdcStreamFormatBinary:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
                 break;
             default:

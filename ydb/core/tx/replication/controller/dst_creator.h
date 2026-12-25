@@ -56,6 +56,7 @@ struct TDstCreatorSettings {
     EReplicationMode Mode = EReplicationMode::ReadOnly;
     EConsistencyLevel Consistency = EConsistencyLevel::Row;
     bool InitialScan = true;
+    bool BinaryCdc = false;
     TReplication::EState DesiredState = TReplication::EState::Ready;
     bool Switchover = false;
     TString StreamName;

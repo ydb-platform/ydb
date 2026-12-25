@@ -1,0 +1,79 @@
+syntax = "proto3";
+
+import "google/protobuf/empty.proto";
+import "ydb/public/api/protos/draft/ydb_replication.proto";
+import "ydb/public/api/protos/ydb_issue_message.proto";
+import "ydb/public/api/protos/ydb_status_codes.proto";
+import "ydb/public/api/protos/ydb_table.proto";
+
+package Ydb.Cdc;
+option java_package = "com.yandex.ydb.cdc";
+
+// The i-th id identifies the i-th cell. An empty vector is an empty string.
+// Otherwise data contains a little-endian uint16 count followed by that many
+// (uint32 size, bytes value) pairs. Bit 31 of size denotes NULL (no payload).
+// Values use the native YDB row-table representation for the column type.
+message SerializedCells {
+    repeated uint32 tags = 1;
+    bytes data = 2;
+}
+
+message DataChange {
+    // Primary key in table key order. All other vectors omit key columns.
+    SerializedCells key = 1;
+    SerializedCells old_image = 2;
+    SerializedCells new_image = 3;
+    oneof row_operation {
+        SerializedCells upsert = 4;
+        google.protobuf.Empty erase = 5;
+        // Reset unspecified columns to defaults before applying these cells.
+        SerializedCells reset = 6;
+    }
+    string user_sid = 7;
+    string trace_id = 8;
+}
+
+message SchemaChange {
+    message Index {
+        string name = 1;
+        string type = 2;
+        repeated string index_columns = 3;
+        repeated string data_columns = 4;
+    }
+
+    uint64 version = 1;
+    repeated Table.ColumnMeta columns = 2;
+    repeated string primary_key = 3;
+    repeated Table.ColumnFamily families = 4;
+    repeated Index indexes = 5;
+}
+
+// The resolved timestamp is carried by ChangeRecord.
+message Heartbeat {}
+
+message ChecksumCheckpoint {
+    string algorithm = 1;
+    uint32 algorithm_version = 2;
+}
+
+message ChecksumResult {
+    ChecksumCheckpoint checkpoint = 1;
+    StatusIds.StatusCode status = 2;
+    repeated Issue.IssueMessage issues = 3;
+    Replication.TableChecksum checksum = 4;
+}
+
+message ChangeRecord {
+    // Data changes include both fields only when virtual timestamps are enabled.
+    // Control records always include both fields, even when tx_id is zero.
+    // Both CHECKSUM TABLE records refer to the same snapshot timestamp.
+    optional uint64 step = 3;
+    optional uint64 tx_id = 4;
+    oneof kind {
+        DataChange data_change = 8;
+        Heartbeat heartbeat = 9;
+        SchemaChange schema_change = 11;
+        ChecksumCheckpoint checksum_checkpoint = 12;
+        ChecksumResult checksum_result = 13;
+    }
+}

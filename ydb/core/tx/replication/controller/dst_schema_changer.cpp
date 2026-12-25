@@ -5,6 +5,7 @@
 #include "replication.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -270,6 +271,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             return false;
         }
 
+        if (BinaryCdc && !IsValidSchemaChange(DesiredSchema, true)) {
+            error = "invalid binary CDC schema change";
+            return false;
+        }
+
         THashSet<TString> desiredKeys;
         for (ui32 i = 0; i < current.KeyColumnNamesSize(); ++i) {
             const auto& key = DesiredSchema.GetPrimaryKeyColumnNames(i);
@@ -325,6 +331,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 }
                 continue;
             }
+            if (desired->second->HasId() && (desired->second->GetId() != column.GetId()
+                    || desired->second->GetNotNull() != column.GetNotNull())) {
+                error = TStringBuilder() << "physical identity or nullability changed for column " << column.GetName();
+                return false;
+            }
             if (desired->second->GetType() != column.GetType()) {
                 error = TStringBuilder() << "column type differs from source schema: " << column.GetName()
                     << ", source: " << desired->second->GetType()
@@ -344,6 +355,10 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             auto* added = Alter.MutableAlterTable()->AddColumns();
             added->SetName(desired.GetName());
             added->SetType(desired.GetType());
+            if (desired.HasId()) {
+                added->SetId(desired.GetId());
+                added->SetNotNull(desired.GetNotNull());
+            }
             if (hasFamilies) {
                 added->SetFamilyName(desired.GetFamily());
             }
@@ -785,6 +800,7 @@ public:
         , StopBeforeTableChange(settings.StopBeforeTableChange)
         , GlobalConsistency(settings.GlobalConsistency)
         , SchemaSync(settings.SchemaSync)
+        , BinaryCdc(settings.BinaryCdc)
         , ReadyIndex(settings.IndexName)
         , SnapshotTxId(settings.SnapshotTxId)
         , CancelIndex(settings.CancelIndex)
@@ -825,6 +841,7 @@ private:
     const bool StopBeforeTableChange;
     const bool GlobalConsistency;
     const bool SchemaSync;
+    const bool BinaryCdc;
     const TString ReadyIndex;
     const ui64 SnapshotTxId;
     const bool CancelIndex;

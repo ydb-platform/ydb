@@ -161,7 +161,7 @@ public:
             {"tid", WorkerId.TargetId()},
             {"error", Error});
 
-        StopReplicationWorkers = replication->GetConfig().HasTransferSpecific();
+        StopReplicationWorkers = replication->GetConfig().HasTransferSpecific() || replication->GetConfig().GetBinaryCdc();
         TargetFailed = true;
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(Error);

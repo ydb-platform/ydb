@@ -585,4 +585,10 @@ message TFeatureFlags {
     // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
     optional bool EnableCdcReplication = 445 [default = false];
     optional bool EnableFederationDiscoveryReturnEmptySelfLocation = 446 [default = false];
+    // Selected at CREATE ASYNC REPLICATION. Requires EnableChangefeedBinaryFormat on the source.
+    optional bool EnableAsyncReplicationBinaryCdc = 447 [default = false];
+    // Request ZSTD for new replication changefeeds on the source cluster.
+    optional bool EnableAsyncReplicationCdcCompression = 448 [default = false];
+    // Enable only after all source DataShards support the BINARY changefeed format.
+    optional bool EnableChangefeedBinaryFormat = 449 [default = false];
 }

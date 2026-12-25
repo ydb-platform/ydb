@@ -425,6 +425,10 @@ struct TUserTable : public TThrRefBase {
 
         TCdcStream() = default;
 
+        bool SupportsChecksum() const {
+            return Format == NKikimrSchemeOp::ECdcStreamFormatJson || Format == NKikimrSchemeOp::ECdcStreamFormatBinary;
+        }
+
         TCdcStream(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc)
             : Name(streamDesc.GetName())
             , Mode(streamDesc.GetMode())
@@ -597,7 +601,7 @@ struct TUserTable : public TThrRefBase {
 
     TMap<TPathId, TCdcStream> CdcStreams;
     ui32 AsyncIndexCount = 0;
-    ui32 JsonCdcStreamCount = 0;
+    ui32 SchemaSnapshotStreamCount = 0;
     TSet<TPathId> SchemaChangesCdcStreams;
 
     // Tablet thread access only, updated in-place

@@ -305,6 +305,11 @@ public:
 
         const auto& oldConfig = Replication->GetConfig();
         auto newConfig = std::move(*record.MutableConfig());
+        if (oldConfig.GetBinaryCdc()) {
+            newConfig.SetBinaryCdc(true);
+        } else {
+            newConfig.ClearBinaryCdc();
+        }
         bool alter = HasRelevantTransferConfigChanges(oldConfig, newConfig);
 
         auto desiredState = Replication->GetDesiredState();

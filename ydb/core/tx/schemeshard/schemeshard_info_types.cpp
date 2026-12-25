@@ -19,6 +19,7 @@
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
+#include <ydb/core/scheme/scheme_tabledefs.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
@@ -983,6 +984,10 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             }
 
             ui32 colId = col.HasId() ? col.GetId() : alterData->NextColumnId;
+            if (colId >= TKeyDesc::EColumnIdSystemStart) {
+                errStr = "Column id is in the reserved system range";
+                return nullptr;
+            }
             if (alterData->Columns.contains(colId)) {
                 errStr = Sprintf("Duplicate column id: %" PRIu32, colId);
                 return nullptr;
@@ -1027,6 +1032,16 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 return nullptr;
             }
         }
+    }
+
+    // A snapshot may have dropped the highest allocated column id.
+    if (!source && op.HasNextColumnId()) {
+        if (op.GetNextColumnId() < alterData->NextColumnId || op.GetNextColumnId() > TKeyDesc::EColumnIdSystemStart) {
+            errStr = TStringBuilder() << "Invalid next column id " << op.GetNextColumnId()
+                << ", expected at least " << alterData->NextColumnId << " and at most " << ui32(TKeyDesc::EColumnIdSystemStart);
+            return nullptr;
+        }
+        alterData->NextColumnId = op.GetNextColumnId();
     }
 
     for (const auto& c : alterData->Columns) {

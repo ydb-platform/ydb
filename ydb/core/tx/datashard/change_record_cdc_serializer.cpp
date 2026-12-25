@@ -2,6 +2,8 @@
 #include "change_record.h"
 #include "type_serialization.h"
 
+#include <ydb/core/scheme/scheme_types_proto.h>
+#include <ydb/public/api/protos/ydb_cdc.pb.h>
 #include <ydb/core/change_exchange/visitor.h>
 #include <ydb/core/io_formats/json/json.h>
 #include <ydb/core/io_formats/json/json_number_tokens.h>
@@ -69,6 +71,26 @@ class TBaseSerializer: public IChangeRecordSerializer {
     }
 
 protected:
+    void SetPayload(NKikimrPQClient::TDataChunk& data, TString payload) const {
+        switch (Opts.Compression) {
+        case NKikimrSchemeOp::ECdcStreamCompressionNone:
+            data.SetData(std::move(payload));
+            break;
+        case NKikimrSchemeOp::ECdcStreamCompressionZstd: {
+            TString compressed;
+            TStringOutput output(compressed);
+            TZstdCompress compressor(&output, Opts.CompressionLevel ? Opts.CompressionLevel : DEFAULT_ZSTD_COMPRESSION_LEVEL);
+            compressor.Write(payload.data(), payload.size());
+            compressor.Finish();
+            data.SetCodec(NPersQueueCommon::ZSTD);
+            data.SetData(std::move(compressed));
+            break;
+        }
+        default:
+            Y_ENSURE(false, "Unsupported changefeed compression");
+        }
+    }
+
     virtual void FillDataChunk(NKikimrPQClient::TDataChunk& chunk, const TChangeRecord& record) = 0;
 
 public:
@@ -119,6 +141,187 @@ public:
     }
 
 }; // TProtoSerializer
+
+static void FillSchema(Ydb::Cdc::SchemaChange& out, const TChangeRecord& record) {
+    const auto schema = record.GetSchema();
+    out.set_version(record.GetSchemaVersion());
+    for (const auto tag : schema->KeyColumnIds) {
+        out.add_primary_key(schema->Columns.at(tag).Name);
+    }
+    for (const auto& [tag, column] : schema->Columns) {
+        if (column.IsBuildInProgress) {
+            continue;
+        }
+        auto* value = out.add_columns();
+        value->set_column_id(tag);
+        value->set_name(column.Name);
+        NScheme::ProtoFromTypeInfo(column.Type, *value->mutable_type(), column.NotNull);
+        if (value->type().has_pg_type()) {
+            value->mutable_type()->mutable_pg_type()->set_type_modifier(column.TypeMod);
+        }
+        value->set_not_null(column.NotNull);
+        if (const auto family = schema->Families.find(column.Family); family != schema->Families.end()) {
+            value->set_family(family->second.GetName());
+        } else {
+            Y_ENSURE(column.Family == 0, "Unknown column family: " << column.Family);
+            value->set_family("default");
+        }
+    }
+
+    using TFamily = Ydb::Table::ColumnFamily;
+    if (!schema->Families.contains(0)) {
+        auto* family = out.add_families();
+        family->set_name("default");
+        family->set_compression(TFamily::COMPRESSION_NONE);
+        family->set_cache_mode(TFamily::CACHE_MODE_REGULAR);
+    }
+    for (const auto& [id, family] : schema->Families) {
+        auto* definition = out.add_families();
+        definition->set_name(family.GetName());
+        Y_ENSURE(id == 0 || definition->name() != "default",
+            "Cannot serialize unnamed non-default column family: " << id);
+        const auto& data = family.StorageConfig.GetData();
+        if (!data.GetAllowOtherKinds() && data.GetPreferredPoolKind()) {
+            definition->mutable_data()->set_media(data.GetPreferredPoolKind());
+        }
+        switch (family.Codec) {
+            case NTable::NPage::ECodec::Plain:
+                definition->set_compression(TFamily::COMPRESSION_NONE);
+                break;
+            case NTable::NPage::ECodec::LZ4:
+                definition->set_compression(TFamily::COMPRESSION_LZ4);
+                break;
+            case NTable::NPage::ECodec::ZSTD:
+                definition->set_compression(TFamily::COMPRESSION_ZSTD);
+                definition->set_compression_level(family.GetCodecLevel());
+                break;
+        }
+        definition->set_cache_mode(family.CacheMode == NTable::NPage::ECacheMode::Regular
+            ? TFamily::CACHE_MODE_REGULAR : TFamily::CACHE_MODE_IN_MEMORY);
+    }
+
+    NKikimrSchemeOp::TTableDescription fullSchema;
+    schema->GetSchema(fullSchema);
+    for (const auto& index : fullSchema.GetTableIndexes()) {
+        if (index.GetState() != NKikimrSchemeOp::EIndexStateReady) {
+            continue;
+        }
+        auto* value = out.add_indexes();
+        value->set_name(index.GetName());
+        const auto type = index.GetType();
+        const TString typeName = NKikimrSchemeOp::EIndexType_Name(type);
+        TStringBuf typeSuffix(typeName);
+        Y_ENSURE(type != NKikimrSchemeOp::EIndexTypeInvalid && typeSuffix.SkipPrefix("EIndexType"),
+            "Unknown index type: " << type);
+        value->set_type(type == NKikimrSchemeOp::EIndexTypeGlobal ? "GlobalSync" : TString(typeSuffix));
+        value->mutable_index_columns()->CopyFrom(index.GetKeyColumnNames());
+        value->mutable_data_columns()->CopyFrom(index.GetDataColumnNames());
+    }
+    // Different shards may store the same index definitions in different orders.
+    SortBy(*out.mutable_indexes(), [](const auto& index) { return index.name(); });
+}
+
+class TBinarySerializer final: public TBaseSerializer {
+    static void FillChecksum(Ydb::Cdc::ChangeRecord& out, const TChangeRecord& record) {
+        NKikimrChangeExchange::TChangeRecord proto;
+        record.Serialize(proto);
+        const auto& result = proto.GetCdcChecksumResult();
+        const auto& meta = proto.HasCdcChecksumCheckpoint() ? proto.GetCdcChecksumCheckpoint().GetMeta() : result.GetMeta();
+        // The result is enqueued later, but must be matched to the original snapshot.
+        out.set_step(meta.GetSnapshotStep());
+        out.set_tx_id(meta.GetSnapshotTxId());
+        auto* checkpoint = proto.HasCdcChecksumCheckpoint()
+            ? out.mutable_checksum_checkpoint() : out.mutable_checksum_result()->mutable_checkpoint();
+        checkpoint->set_algorithm(meta.GetAlgorithm());
+        checkpoint->set_algorithm_version(meta.GetAlgorithmVersion());
+        if (proto.HasCdcChecksumResult()) {
+            auto* value = out.mutable_checksum_result();
+            value->set_status(result.GetStatus());
+            value->mutable_issues()->CopyFrom(result.GetIssues());
+            if (result.GetStatus() == Ydb::StatusIds::SUCCESS) {
+                value->mutable_checksum()->set_row_count(result.GetChecksum().GetRowCount());
+                value->mutable_checksum()->set_hash(result.GetChecksum().GetHash());
+            }
+        }
+    }
+
+    static void CopyCells(Ydb::Cdc::SerializedCells* out, const NKikimrChangeExchange::TDataChange::TSerializedCells& cells) {
+        out->mutable_tags()->CopyFrom(cells.GetTags());
+        out->set_data(cells.GetData());
+    }
+
+    static void FillRow(Ydb::Cdc::DataChange& out, const NKikimrChangeExchange::TDataChange& row) {
+        CopyCells(out.mutable_key(), row.GetKey());
+        if (row.HasOldImage()) {
+            CopyCells(out.mutable_old_image(), row.GetOldImage());
+        }
+        if (row.HasNewImage()) {
+            CopyCells(out.mutable_new_image(), row.GetNewImage());
+        }
+        switch (row.GetRowOperationCase()) {
+            case NKikimrChangeExchange::TDataChange::kUpsert:
+                return CopyCells(out.mutable_upsert(), row.GetUpsert());
+            case NKikimrChangeExchange::TDataChange::kReset:
+                return CopyCells(out.mutable_reset(), row.GetReset());
+            case NKikimrChangeExchange::TDataChange::kErase:
+                out.mutable_erase();
+                break;
+            default:
+                break; // Missing operations are rejected by the receiver.
+        }
+    }
+
+    void FillDataChunk(NKikimrPQClient::TDataChunk& data, const TChangeRecord& record) override {
+        Ydb::Cdc::ChangeRecord out;
+        if (Opts.VirtualTimestamps || record.GetKind() != TChangeRecord::EKind::CdcDataChange) {
+            out.set_step(record.GetStep());
+            out.set_tx_id(record.GetTxId());
+        }
+        switch (record.GetKind()) {
+            case TChangeRecord::EKind::CdcDataChange: {
+                auto& row = *out.mutable_data_change();
+                FillRow(row, record.GetDataChange());
+                if (auto ctx = record.GetUserCtx()) {
+                    if (Opts.UserSIDs) {
+                        row.set_user_sid(ctx->GetUserSID());
+                    }
+                    if (Opts.TraceIds && ctx->GetUserTraceId()) {
+                        row.set_trace_id(ctx->GetUserTraceId().GetHexTraceId());
+                    }
+                }
+                break;
+            }
+            case TChangeRecord::EKind::CdcSchemaChange:
+                FillSchema(*out.mutable_schema_change(), record);
+                break;
+            case TChangeRecord::EKind::CdcChecksumCheckpoint:
+            case TChangeRecord::EKind::CdcChecksumResult:
+                FillChecksum(out, record);
+                break;
+            case TChangeRecord::EKind::CdcHeartbeat:
+                out.mutable_heartbeat();
+                data.SetData(out.SerializeAsString());
+                return;
+            default:
+                break;
+        }
+        SetPayload(data, out.SerializeAsString());
+    }
+
+public:
+    using TBaseSerializer::TBaseSerializer;
+
+    void Serialize(TCmdWrite& cmd, const TChangeRecord& record) override {
+        TBaseSerializer::Serialize(cmd, record);
+        if (record.GetKind() == TChangeRecord::EKind::CdcDataChange) {
+            cmd.SetPartitionKey(record.GetPartitionKey(true));
+        }
+    }
+
+    TString DebugString(const TChangeRecord& record) override {
+        return record.ToString();
+    }
+};
 
 class TJsonSerializer: public TBaseSerializer {
     friend class TChangeRecord; // used in GetPartitionKey()
@@ -384,26 +587,6 @@ protected:
         return str.Str();
     }
 
-    void SetJsonData(NKikimrPQClient::TDataChunk& data, TString json) const {
-        switch (Opts.Compression) {
-        case NKikimrSchemeOp::ECdcStreamCompressionNone:
-            data.SetData(std::move(json));
-            break;
-        case NKikimrSchemeOp::ECdcStreamCompressionZstd: {
-            TString compressed;
-            TStringOutput output(compressed);
-            TZstdCompress compressor(&output, Opts.CompressionLevel ? Opts.CompressionLevel : DEFAULT_ZSTD_COMPRESSION_LEVEL);
-            compressor.Write(json.data(), json.size());
-            compressor.Finish();
-            data.SetCodec(NPersQueueCommon::ZSTD);
-            data.SetData(std::move(compressed));
-            break;
-        }
-        default:
-            Y_ENSURE(false, "Unsupported changefeed compression");
-        }
-    }
-
     void FillDataChunk(NKikimrPQClient::TDataChunk& data, const TChangeRecord& record) override {
         NJson::TJsonValue json;
         TRawJsonNodes rawJson;
@@ -411,7 +594,7 @@ protected:
         if (record.GetKind() == TChangeRecord::EKind::CdcHeartbeat) {
             data.SetData(JsonToString(json, rawJson));
         } else {
-            SetJsonData(data, JsonToString(json, rawJson));
+            SetPayload(data, JsonToString(json, rawJson));
         }
     }
 
@@ -526,87 +709,48 @@ protected:
     void SerializeSchemaChange(NJson::TJsonValue& json, const TChangeRecord& record) {
         auto& tableChange = json["tableChanges"].AppendValue({});
         auto& table = tableChange["table"];
-        table["schemaVersion"] = record.GetSchemaVersion();
-
         Y_ENSURE(record.GetSchema());
-        auto schema = record.GetSchema();
-
-        NKikimrSchemeOp::TTableDescription fullSchema;
-        schema->GetSchema(fullSchema);
-
-        for (const auto tag : schema->KeyColumnIds) {
-            auto it = schema->Columns.find(tag);
-            Y_ENSURE(it != schema->Columns.end());
-            table["primaryKeyColumnNames"].AppendValue(it->second.Name);
+        Ydb::Cdc::SchemaChange snapshot;
+        FillSchema(snapshot, record);
+        table["schemaVersion"] = snapshot.version();
+        for (const auto& key : snapshot.primary_key()) {
+            table["primaryKeyColumnNames"].AppendValue(key);
         }
-
-        for (const auto& [tag, column] : schema->Columns) {
-            if (column.IsBuildInProgress) {
-                continue;
-            }
-            table["columns"][column.Name]["type"] = NScheme::TypeName(column.Type, column.TypeMod);
-            if (const auto family = schema->Families.find(column.Family); family != schema->Families.end()) {
-                table["columns"][column.Name]["family"] = family->second.GetName();
-            } else {
-                Y_ENSURE(column.Family == 0, "Unknown column family: " << column.Family);
-                table["columns"][column.Name]["family"] = "default";
-            }
+        for (const auto& column : snapshot.columns()) {
+            const auto& source = record.GetSchema()->Columns.at(column.column_id());
+            table["columns"][column.name()]["type"] = NScheme::TypeName(source.Type, source.TypeMod);
+            table["columns"][column.name()]["family"] = column.family();
         }
 
         auto& families = table["columnFamilies"];
         families.SetType(NJson::JSON_MAP);
-        if (!schema->Families.contains(0)) {
-            families["default"]["compression"] = "off";
-            families["default"]["cacheMode"] = "regular";
-        }
-        for (const auto& [id, family] : schema->Families) {
-            const auto name = family.GetName();
-            Y_ENSURE(id == 0 || name != "default",
-                "Cannot serialize unnamed non-default column family: " << id);
-            auto& definition = families[name];
-            const auto& data = family.StorageConfig.GetData();
-            if (!data.GetAllowOtherKinds() && data.GetPreferredPoolKind()) {
-                definition["data"]["media"] = data.GetPreferredPoolKind();
+        for (const auto& family : snapshot.families()) {
+            auto& definition = families[family.name()];
+            if (family.has_data()) {
+                definition["data"]["media"] = family.data().media();
             }
-            switch (family.Codec) {
-                case NTable::NPage::ECodec::Plain:
-                    definition["compression"] = "off";
-                    break;
-                case NTable::NPage::ECodec::LZ4:
-                    definition["compression"] = "lz4";
-                    break;
-                case NTable::NPage::ECodec::ZSTD:
-                    definition["compression"] = "zstd";
-                    definition["compressionLevel"] = family.GetCodecLevel();
-                    break;
+            using TFamily = Ydb::Table::ColumnFamily;
+            definition["compression"] = family.compression() == TFamily::COMPRESSION_ZSTD ? "zstd"
+                : family.compression() == TFamily::COMPRESSION_LZ4 ? "lz4" : "off";
+            if (family.has_compression_level()) {
+                definition["compressionLevel"] = family.compression_level();
             }
-            definition["cacheMode"] = family.CacheMode == NTable::NPage::ECacheMode::Regular
-                ? "regular" : "in_memory";
+            definition["cacheMode"] = family.cache_mode() == TFamily::CACHE_MODE_REGULAR ? "regular" : "in_memory";
         }
 
         auto& indexes = table["indexes"];
         indexes.SetType(NJson::JSON_MAP);
-        for (const auto& index : fullSchema.GetTableIndexes()) {
-            if (index.GetState() != NKikimrSchemeOp::EIndexStateReady) {
-                continue;
-            }
-
-            auto& value = indexes[index.GetName()];
-            const auto type = index.GetType();
-            const TString typeName = NKikimrSchemeOp::EIndexType_Name(type);
-            TStringBuf typeSuffix(typeName);
-            Y_ENSURE(type != NKikimrSchemeOp::EIndexTypeInvalid && typeSuffix.SkipPrefix("EIndexType"),
-                "Unknown index type: " << type);
-            value["type"] = type == NKikimrSchemeOp::EIndexTypeGlobal
-                ? "GlobalSync" : TString(typeSuffix);
+        for (const auto& index : snapshot.indexes()) {
+            auto& value = indexes[index.name()];
+            value["type"] = index.type();
             auto& indexColumns = value["indexColumns"];
             indexColumns.SetType(NJson::JSON_ARRAY);
-            for (const auto& column : index.GetKeyColumnNames()) {
+            for (const auto& column : index.index_columns()) {
                 indexColumns.AppendValue(column);
             }
             auto& dataColumns = value["dataColumns"];
             dataColumns.SetType(NJson::JSON_ARRAY);
-            for (const auto& column : index.GetDataColumnNames()) {
+            for (const auto& column : index.data_columns()) {
                 dataColumns.AppendValue(column);
             }
         }
@@ -896,7 +1040,7 @@ protected:
             messageMeta.set_key("__key");
             messageMeta.set_value(JsonToString(json["key"]));
         }
-        SetJsonData(data, JsonToString(json["value"], rawJson));
+        SetPayload(data, JsonToString(json["value"], rawJson));
     }
 
 public:
@@ -912,6 +1056,8 @@ TChangeRecordSerializerOpts TChangeRecordSerializerOpts::DebugOpts() {
 
 IChangeRecordSerializer* CreateChangeRecordSerializer(const TChangeRecordSerializerOpts& opts) {
     switch (opts.StreamFormat) {
+    case TUserTable::TCdcStream::EFormat::ECdcStreamFormatBinary:
+        return new TBinarySerializer(opts);
     case TUserTable::TCdcStream::EFormat::ECdcStreamFormatProto:
         return new TProtoSerializer(opts);
     case TUserTable::TCdcStream::EFormat::ECdcStreamFormatJson:
@@ -954,15 +1100,19 @@ void IChangeRecordSerializer::Serialize(TCmdWrite& cmd, const NChangeExchange::I
     record.Accept(visitor);
 }
 
-TString TChangeRecord::GetPartitionKey() const {
+TString TChangeRecord::GetPartitionKey(bool binary) const {
     if (PartitionKey) {
         return *PartitionKey;
     }
 
     Y_ENSURE(Kind == EKind::CdcDataChange);
-    Y_ENSURE(Schema);
-
     const auto& body = GetDataChange();
+    if (binary) {
+        PartitionKey.ConstructInPlace(MD5::Calc(body.GetKey().GetData()));
+        return *PartitionKey;
+    }
+
+    Y_ENSURE(Schema);
 
     NJson::TJsonValue key;
     TJsonSerializer::SerializeJsonKey(Schema, key, body.GetKey());

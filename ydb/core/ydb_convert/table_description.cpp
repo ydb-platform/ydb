@@ -1289,6 +1289,11 @@ template <typename TYdbProto>
 void FillColumnDescriptionImpl(TYdbProto& out,
         NKikimrMiniKQL::TType& splitKeyType, const NKikimrSchemeOp::TTableDescription& in) {
 
+    if constexpr (!std::is_same_v<TYdbProto, Ydb::Table::DescribeSystemViewResult>) {
+        if (in.HasNextColumnId()) {
+            out.set_next_column_id(in.GetNextColumnId());
+        }
+    }
     splitKeyType.SetKind(NKikimrMiniKQL::ETypeKind::Tuple);
     splitKeyType.MutableTuple()->MutableElement()->Reserve(in.KeyColumnIdsSize());
     THashMap<ui32, size_t> columnIdToKeyPos;
@@ -1307,6 +1312,9 @@ void FillColumnDescriptionImpl(TYdbProto& out,
             }
         }
         auto newColumn = out.add_columns();
+        if (column.HasId()) {
+            newColumn->set_column_id(column.GetId());
+        }
         Ydb::Type* columnType = AddColumn(newColumn, column);
 
         if (columnIdToKeyPos.count(column.GetId())) {
@@ -3160,6 +3168,9 @@ void FillChangefeedDescription(Ydb::Table::ChangefeedDescription& out,
     }
 
     switch (in.GetFormat()) {
+    case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatBinary:
+        out.set_format(Ydb::Table::ChangefeedFormat::FORMAT_BINARY);
+        break;
     case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatJson:
         out.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
         break;
@@ -3263,6 +3274,9 @@ bool FillChangefeedDescriptionCommon(NKikimrSchemeOp::TCdcStreamDescription& out
     }
 
     switch (in.format()) {
+    case Ydb::Table::ChangefeedFormat::FORMAT_BINARY:
+        out.SetFormat(NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatBinary);
+        break;
     case Ydb::Table::ChangefeedFormat::FORMAT_JSON:
         out.SetFormat(NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatJson);
         break;
@@ -3834,6 +3848,13 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         }
     } else if (!FillColumnDescription(*tableDesc, in.columns(), status, error)) {
         return false;
+    }
+
+    if (in.next_column_id()) {
+        tableDesc->SetNextColumnId(in.next_column_id());
+        for (int i = 0; i < in.columns_size(); ++i) {
+            tableDesc->MutableColumns(i)->SetId(in.columns(i).column_id());
+        }
     }
 
     tableDesc->MutableKeyColumnNames()->CopyFrom(in.primary_key());

@@ -22,6 +22,17 @@ struct TLightweightSchema: public TThrRefBase {
     TVector<NScheme::TTypeInfo> KeyColumns;
     THashMap<TString, TColumn> ValueColumns;
     ui64 Version = 0;
+
+    struct TPhysicalColumn {
+        NScheme::TTypeInfo Type;
+        bool Key;
+        bool NotNull;
+        TString Name;
+        TString TypeName;
+    };
+
+    TVector<ui32> KeyTags;
+    THashMap<ui32, TPhysicalColumn> PhysicalColumns;
 };
 
 }

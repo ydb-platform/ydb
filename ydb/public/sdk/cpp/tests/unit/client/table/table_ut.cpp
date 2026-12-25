@@ -278,6 +278,40 @@ TEST(TableTest, ColumnFamilyCompressionLevelRoundTrip) {
     }
 }
 
+TEST(TableTest, BinaryCdcRoundTrip) {
+    using namespace NTable;
+
+    const auto check = [](auto proto) {
+        TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Binary)
+            .WithSchemaChanges().SerializeTo(proto);
+        EXPECT_EQ(proto.format(), Ydb::Table::ChangefeedFormat::FORMAT_BINARY);
+        const auto feed = TProtoAccessor::FromProto(proto);
+        EXPECT_EQ(feed.GetFormat(), EChangefeedFormat::Binary);
+        EXPECT_TRUE(feed.GetSchemaChanges());
+    };
+    check(Ydb::Table::Changefeed{});
+    check(Ydb::Table::ChangefeedDescription{});
+}
+
+TEST(TableTest, CreateTableDoesNotCopyPhysicalIds) {
+    using namespace NTable;
+
+    Ydb::Table::DescribeTableResult desc;
+    desc.set_next_column_id(11);
+    for (const auto id : {7u, 2u}) {
+        auto* col = desc.add_columns();
+        col->set_name(std::to_string(id));
+        col->set_column_id(id);
+        col->mutable_type()->set_type_id(Ydb::Type::UINT64);
+    }
+    Ydb::Table::CreateTableRequest create;
+    TTableDescription(std::move(desc), TDescribeTableSettings()).SerializeTo(create);
+    ASSERT_EQ(create.columns_size(), 2);
+    EXPECT_EQ(create.columns(0).column_id(), 0u);
+    EXPECT_EQ(create.columns(1).column_id(), 0u);
+    EXPECT_EQ(create.next_column_id(), 0u);
+}
+
 TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {
     using namespace NTable;
 

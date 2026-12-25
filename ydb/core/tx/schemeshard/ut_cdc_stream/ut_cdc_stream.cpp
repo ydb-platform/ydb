@@ -1833,6 +1833,38 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         env.TestWaitNotification(runtime, txId);
     }
 
+    Y_UNIT_TEST(BinaryChangefeedFormatRequiresSourceFlag) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
+
+        NKikimrSchemeOp::TCreateCdcStream stream;
+        stream.SetTableName("Table");
+        auto& desc = *stream.MutableStreamDescription();
+        desc.SetName("Stream");
+        desc.SetMode(NKikimrSchemeOp::ECdcStreamModeUpdate);
+        desc.SetFormat(NKikimrSchemeOp::ECdcStreamFormatJson);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", stream.DebugString());
+        env.TestWaitNotification(runtime, txId);
+
+        desc.SetName("Binary");
+        desc.SetFormat(NKikimrSchemeOp::ECdcStreamFormatBinary);
+        const TVector<TExpectedResult> disabled = {{NKikimrScheme::StatusPreconditionFailed, "BINARY changefeed format is disabled"}};
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", stream.DebugString(), disabled);
+        RotateCdcStream(runtime, env, txId, stream, false, disabled);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Binary"), {NLs::PathNotExist});
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
+            NLs::StreamState(NKikimrSchemeOp::ECdcStreamStateReady),
+        });
+
+        runtime.GetAppData().FeatureFlags.SetEnableChangefeedBinaryFormat(true);
+        RotateCdcStream(runtime, env, txId, stream);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Binary"), {
+            NLs::StreamFormat(NKikimrSchemeOp::ECdcStreamFormatBinary),
+        });
+    }
+
     Y_UNIT_TEST_FLAG(ShouldRejectDropTableWhenGlobalReplicationStreamExists, KeyRange) {
         // given
         TTestBasicRuntime runtime;

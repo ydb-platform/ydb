@@ -210,6 +210,7 @@ TReplicationTestInfo StartReplication(
 void AttachWorkers(TTestEnv& env, ui64 controllerId, std::initializer_list<TWorkerId> workers, bool rowIndexHeartbeats) {
     auto status = MakeHolder<TEvService::TEvStatus>();
     status->Record.SetSupportsRowIndexHeartbeats(rowIndexHeartbeats);
+    status->Record.SetSupportsBinaryCdc(true);
     for (const auto& id : workers) {
         id.Serialize(*status->Record.AddWorkers());
     }

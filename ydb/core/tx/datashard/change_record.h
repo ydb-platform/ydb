@@ -42,7 +42,7 @@ public:
 
     const NKikimrChangeExchange::TDataChange& GetDataChange() const;
     TConstArrayRef<TCell> GetKey() const;
-    TString GetPartitionKey() const;
+    TString GetPartitionKey(bool binary = false) const;
     i64 GetSeqNo() const;
     TInstant GetApproximateCreationDateTime() const;
     bool IsBroadcast() const override;

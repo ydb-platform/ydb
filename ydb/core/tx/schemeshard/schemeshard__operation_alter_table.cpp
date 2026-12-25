@@ -308,7 +308,6 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
         }
     }
 
-    // Ignore column ids if they were passed by user!
     for (auto& col : *copyAlter.MutableColumns()) {
         const bool hasLiteralDefault = col.HasDefaultFromLiteral();
         const bool hasSequenceDefault = col.HasDefaultFromSequence();
@@ -331,7 +330,16 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
             return nullptr;
         }
 
-        col.ClearId();
+        if (isInternal && table->IsAsyncReplica() && !altersExistingColumn && col.HasId()) {
+            // Dropped ids are permanently retired, even when the name is reused.
+            if (col.GetId() < table->NextColumnId || col.GetId() >= TKeyDesc::EColumnIdSystemStart) {
+                errStr = TStringBuilder() << "Invalid or reused replica column id " << col.GetId();
+                status = NKikimrScheme::StatusInvalidParameter;
+                return nullptr;
+            }
+        } else {
+            col.ClearId();
+        }
     }
 
     for (auto& col : *copyAlter.MutableDropColumns()) {

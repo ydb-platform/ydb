@@ -348,33 +348,38 @@ private:
 
 class TMd5PartitionResolver final: public NChangeExchange::TBasePartitionResolver {
 public:
-    TMd5PartitionResolver(size_t partitionCount)
+    TMd5PartitionResolver(size_t partitionCount, bool binary)
         : PartitionCount(partitionCount)
+        , Binary(binary)
     {
     }
 
     void Visit(const TChangeRecord& record) override {
         using namespace NKikimr::NDataStreams::V1;
-        const auto hashKey = HexBytesToDecimal(record.GetPartitionKey() /* MD5 */);
+        const auto hashKey = HexBytesToDecimal(record.GetPartitionKey(Binary) /* MD5 */);
         SetPartitionId(ShardFromDecimal(hashKey, PartitionCount));
     }
 
 private:
     size_t PartitionCount;
+    const bool Binary;
 };
 
 class TBoundaryPartitionResolver final: public NChangeExchange::TBasePartitionResolver {
 public:
-    TBoundaryPartitionResolver(const std::shared_ptr<NPQ::IPartitionChooser>& chooser) {
+    TBoundaryPartitionResolver(const std::shared_ptr<NPQ::IPartitionChooser>& chooser, bool binary)
+        : Binary(binary)
+    {
         Chooser = chooser;
     }
 
     void Visit(const TChangeRecord& record) override {
-        auto* p = Chooser->GetPartition(record.GetPartitionKey());
+        auto* p = Chooser->GetPartition(record.GetPartitionKey(Binary));
         SetPartitionId(p->PartitionId);
     }
 
 private:
+    const bool Binary;
     std::shared_ptr<NPQ::IPartitionChooser> Chooser;
 };
 
@@ -642,11 +647,13 @@ class TCdcChangeSenderMain
             SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc.Get()));
         } else if (topicAutoPartitioning) {
             Y_ENSURE(entry.PQGroupInfo->PartitionChooser);
-            SetPartitionResolver(new TBoundaryPartitionResolver(entry.PQGroupInfo->PartitionChooser));
+            SetPartitionResolver(new TBoundaryPartitionResolver(entry.PQGroupInfo->PartitionChooser,
+                Stream.Format == NKikimrSchemeOp::ECdcStreamFormatBinary));
         } else if (NKikimrSchemeOp::ECdcStreamFormatProto == Stream.Format) {
             SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc.Get()));
         } else {
-            SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
+            SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size(),
+                Stream.Format == NKikimrSchemeOp::ECdcStreamFormatBinary));
         }
 
         EarliestLayoutRefresh = TMonotonic::Zero();

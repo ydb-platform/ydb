@@ -512,6 +512,9 @@ message TTableDescription {
     // Omit ReplicationConfig in the request so an older SchemeShard rejects the empty ALTER.
     // The accepting SchemeShard adds Mode=NONE to pending AlterData for its DataShards.
     repeated NKikimrProto.TPathID ActivateCdcStreams = 59;
+
+    // The first unallocated id, including ids retired by DROP COLUMN.
+    optional uint32 NextColumnId = 61;
 }
 
 message TCompressionOptions {
@@ -1289,6 +1292,7 @@ enum ECdcStreamFormat {
     ECdcStreamFormatJson = 2;
     ECdcStreamFormatDynamoDBStreamsJson = 3;
     ECdcStreamFormatDebeziumJson = 4;
+    ECdcStreamFormatBinary = 5;
 }
 
 enum ECdcStreamCompression {

@@ -88,7 +88,7 @@ public:
             if (!feed || (keyRangeFeedsOnly && feed->PartitioningMode != NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange)) {
                 continue;
             }
-            if (feed->State == NKikimrSchemeOp::ECdcStreamStateReady && feed->Format == NKikimrSchemeOp::ECdcStreamFormatJson) {
+            if (feed->State == NKikimrSchemeOp::ECdcStreamStateReady && feed->SupportsChecksum()) {
                 feeds.push_back(pathId);
             } else if (success) {
                 Status = Ydb::StatusIds::PRECONDITION_FAILED;

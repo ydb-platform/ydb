@@ -104,8 +104,8 @@ private:
             if (feed->State != NKikimrSchemeOp::ECdcStreamStateReady) {
                 return TStringBuilder() << "Changefeed " << feedId << " is no longer ready";
             }
-            if (feed->Format != NKikimrSchemeOp::ECdcStreamFormatJson) {
-                return TStringBuilder() << "Changefeed " << feedId << " no longer uses JSON format";
+            if (!feed->SupportsChecksum()) {
+                return TStringBuilder() << "Changefeed " << feedId << " no longer supports checksum publication";
             }
         }
         return {};

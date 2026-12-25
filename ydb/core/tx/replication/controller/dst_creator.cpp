@@ -326,17 +326,27 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
         description.SerializeTo(scheme);
 
-        // SDK table descriptions do not retain literal defaults when serialized.
         const auto& source = NYdb::TProtoAccessor::GetProto(description);
-        THashMap<TStringBuf, const Ydb::TypedValue*> literalDefaults;
-        for (const auto& column : source.columns()) {
-            if (column.has_from_literal()) {
-                literalDefaults.emplace(column.name(), &column.from_literal());
+        if (BinaryCdc) {
+            if (!source.next_column_id()) {
+                return Error(NKikimrScheme::StatusSchemeError, "Source did not provide the next column id for binary CDC");
             }
+            scheme.set_next_column_id(source.next_column_id());
+        }
+        THashMap<TStringBuf, const Ydb::Table::ColumnMeta*> sourceColumns;
+        for (const auto& column : source.columns()) {
+            sourceColumns.emplace(column.name(), &column);
         }
         for (auto& column : *scheme.mutable_columns()) {
-            if (const auto it = literalDefaults.find(column.name()); it != literalDefaults.end()) {
-                column.mutable_from_literal()->CopyFrom(*it->second);
+            const auto it = sourceColumns.find(column.name());
+            if (BinaryCdc) {
+                if (it == sourceColumns.end() || !it->second->column_id()) {
+                    return Error(NKikimrScheme::StatusSchemeError, "Source did not provide physical column ids for binary CDC");
+                }
+                column.set_column_id(it->second->column_id());
+            }
+            if (it != sourceColumns.end() && it->second->has_from_literal()) {
+                column.mutable_from_literal()->CopyFrom(it->second->from_literal());
             }
         }
 
@@ -395,6 +405,10 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             desc = TxBody.MutableCreateTable();
         }
 
+        if (BinaryCdc) {
+            TxBody.SetInternal(true);
+            NeedToCheck = true;
+        }
         // Import replaces the placeholder. SWITCHOVER keeps the destination's filters.
         if (RestoreBloomPrefixes && InitialScan) {
             RestoreRowTableBloomFilterSettings(*desc, scheme);
@@ -540,7 +554,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     void OnTxIdAllocated() {
         if (AttachTx.HasOperationType()) {
             ExecuteSchemeTx(AttachTx, Owner);
-        } else if (InitialScan || CreatePlaceholder) {
+        } else if (Kind != TReplication::ETargetKind::IndexTable && (InitialScan || CreatePlaceholder)) {
             CreateDst();
         } else {
             DescribeDstPath();
@@ -696,7 +710,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return Success();
         }
         case NKikimrScheme::StatusPathDoesNotExist:
-            if (!InitialScan || (AttachImportedTopic && DstPathId)) {
+            if (!InitialScan || Kind == TReplication::ETargetKind::IndexTable || (AttachImportedTopic && DstPathId)) {
                 return Error(record.GetStatus(), TStringBuilder() << "`" << DstPath << "` does not exist");
             }
             return AllocateTxId();
@@ -946,6 +960,12 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
         Y_ABORT_UNLESS(tableDesc);
 
+        if (BinaryCdc && (!got.HasNextColumnId() || got.GetNextColumnId() != tableDesc->GetNextColumnId())) {
+            error = TStringBuilder() << "Next column id mismatch: source " << tableDesc->GetNextColumnId()
+                << ", destination " << got.GetNextColumnId();
+            return false;
+        }
+
         // check key
         if (tableDesc->KeyColumnNamesSize() != got.KeyColumnNamesSize()) {
             error = TStringBuilder() << "Key columns size mismatch"
@@ -997,6 +1017,13 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             if (it == columns.end()) {
                 error = TStringBuilder() << "Cannot find column"
                     << ": name: " << column.GetName();
+                return false;
+            }
+
+            if (BinaryCdc && (!column.HasId() || column.GetId() != it->second->GetId()
+                    || column.GetNotNull() != it->second->GetNotNull())) {
+                error = TStringBuilder() << "Physical column mismatch: " << column.GetName()
+                    << ", source id: " << column.GetId() << ", destination id: " << it->second->GetId();
                 return false;
             }
 
@@ -1185,6 +1212,11 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return Error(NKikimrScheme::StatusPreconditionFailed, "Index table is not owned by this replication");
         }
         DstPathId = ev->Get()->PathId;
+        if (BinaryCdc && Kind == TReplication::ETargetKind::IndexTable) {
+            // The index owns its implementation table. Check its physical ids before starting the writer.
+            Send(std::exchange(Subscriber, {}), new TEvents::TEvPoison());
+            return Resolve(PathId);
+        }
         if (Kind == TReplication::ETargetKind::IndexTable && NeedsIndexParentCheck(desc.GetPathDescription().GetTable())) {
             return DescribeIndexParent();
         }
@@ -1441,6 +1473,7 @@ public:
         , Mode(settings.Mode)
         , Consistency(settings.Consistency)
         , InitialScan(settings.InitialScan)
+        , BinaryCdc(settings.BinaryCdc)
         , Switchover(settings.Switchover)
         // A switchover destination already exists and holds its data: there is no placeholder to
         // create for it, paused or not.
@@ -1566,6 +1599,7 @@ private:
     const EReplicationMode Mode;
     const EConsistencyLevel Consistency;
     const bool InitialScan;
+    const bool BinaryCdc;
     const bool Switchover;
     const bool CreatePlaceholder;
     bool PrepareCdcTable = false;
@@ -1737,6 +1771,7 @@ IActor* TTargetBase::MakeDstCreator(const TActorContext& ctx, bool probeOnly) co
         .Mode = EReplicationMode::ReadOnly,
         .Consistency = ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings()),
         .InitialScan = replication->GetConfig().GetInitialScan(),
+        .BinaryCdc = replication->GetConfig().GetBinaryCdc(),
         .DesiredState = replication->GetDesiredState(),
         .Switchover = IsSwitchover(replication->GetConfig()),
         .StreamName = GetStreamName(),

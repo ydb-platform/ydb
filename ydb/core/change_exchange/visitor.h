@@ -13,6 +13,7 @@ public:
 
     virtual void Visit(const NDataShard::TChangeRecord& record) = 0;
     virtual void Visit(const NReplication::NService::TChangeRecord& record) = 0;
+    virtual void Visit(const NReplication::NService::TBinaryChangeRecord& record) = 0;
     virtual void Visit(const NBackup::NImpl::TChangeRecord& record) = 0;
 };
 
@@ -20,6 +21,7 @@ class TBaseVisitor: public IVisitor {
 public:
     void Visit(const NDataShard::TChangeRecord&) override { Y_ABORT("not implemented"); }
     void Visit(const NReplication::NService::TChangeRecord&) override { Y_ABORT("not implemented"); }
+    void Visit(const NReplication::NService::TBinaryChangeRecord&) override { Y_ABORT("not implemented"); }
     void Visit(const NBackup::NImpl::TChangeRecord&) override { Y_ABORT("not implemented"); }
 };
 
@@ -43,6 +45,7 @@ public:
 
     void Visit(const NDataShard::TChangeRecord&) override { Y_ABORT("not implemented"); }
     void Visit(const NReplication::NService::TChangeRecord&) override { Y_ABORT("not implemented"); }
+    void Visit(const NReplication::NService::TBinaryChangeRecord&) override { Y_ABORT("not implemented"); }
     void Visit(const NBackup::NImpl::TChangeRecord&) override { Y_ABORT("not implemented"); }
 };
 

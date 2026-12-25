@@ -8,8 +8,6 @@
 #include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
 
-#include <contrib/libs/zstd/include/zstd.h>
-
 #include <util/generic/algorithm.h>
 #include <util/string/join.h>
 
@@ -19,8 +17,6 @@ namespace NKikimr::NReplication::NController {
 
 namespace {
 
-using TFamily = NKikimrReplication::TSchemaChange::TFamily;
-
 THashSet<TString> CollectRetainedIndexPaths(const TReplication::ITarget& table, const NKikimrReplication::TSchemaChange& schema) {
     THashSet<TString> retained;
     for (const auto& index : schema.GetIndexes().GetItems()) {
@@ -29,7 +25,7 @@ THashSet<TString> CollectRetainedIndexPaths(const TReplication::ITarget& table, 
     return retained;
 }
 
-bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
+bool IsValidSchemaReport(const NKikimrReplication::TSchemaChange& schema, bool binary) {
     if (schema.HasChecksumResult() || schema.HasChecksumCheckpoint()) {
         const auto& metadata = schema.HasChecksumResult() ? schema.GetChecksumResult().GetMeta() : schema.GetChecksumCheckpoint().GetMeta();
         return schema.HasVersion()
@@ -39,79 +35,7 @@ bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
             && (!schema.HasChecksumResult()
                 || schema.GetChecksumResult().GetStatus() != Ydb::StatusIds::STATUS_CODE_UNSPECIFIED);
     }
-    if (!schema.HasVersion() || !schema.GetSourceSchemaVersion()) {
-        return false;
-    }
-
-    if (!schema.ColumnsSize() || !schema.PrimaryKeyColumnNamesSize()) {
-        return false;
-    }
-
-    THashSet<TString> families;
-    if (schema.FamiliesSize()) {
-        for (const auto& family : schema.GetFamilies()) {
-            if (!family.GetName() || !families.insert(family.GetName()).second) {
-                return false;
-            }
-
-            if (!IsValidCompression(family.GetCompression()) || !IsValidCacheMode(family.GetCacheMode())) {
-                return false;
-            }
-
-            if (family.HasCompressionLevel()) {
-                if (family.GetCompression() != TFamily::COMPRESSION_ZSTD) {
-                    return false;
-                }
-                if (family.GetCompressionLevel() > static_cast<ui32>(ZSTD_maxCLevel())) {
-                    return false;
-                }
-            }
-
-            if (family.HasMedia() && family.GetMedia().empty()) {
-                return false;
-            }
-        }
-
-        if (!families.contains(DefaultFamilyName)) {
-            return false;
-        }
-    }
-
-    THashSet<TString> columns;
-    for (const auto& column : schema.GetColumns()) {
-        if (!column.GetName() || !column.GetType() || !columns.insert(column.GetName()).second) {
-            return false;
-        }
-
-        if (schema.FamiliesSize() && !families.contains(column.GetFamily())) {
-            return false;
-        }
-
-        if (!schema.FamiliesSize() && column.HasFamily()) {
-            return false;
-        }
-    }
-
-    THashSet<TString> tablePrimaryKeyColumns;
-    for (const auto& key : schema.GetPrimaryKeyColumnNames()) {
-        if (!columns.contains(key)) {
-            return false;
-        }
-        tablePrimaryKeyColumns.insert(key);
-    }
-
-    THashSet<TString> indexes;
-    for (const auto& index : schema.GetIndexes().GetItems()) {
-        if (!index.GetName() || !index.GetType() || !index.IndexColumnsSize() || !indexes.insert(index.GetName()).second) {
-            return false;
-        }
-
-        if (!IsValidIndexColumns(index, columns, tablePrimaryKeyColumns)) {
-            return false;
-        }
-    }
-
-    return true;
+    return IsValidSchemaChange(schema, binary);
 }
 
 bool IsNewerSchemaChange(const NKikimrReplication::TSchemaChange& lhs, const NKikimrReplication::TSchemaChange& rhs) {
@@ -470,6 +394,10 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         db.Table<Schema::Targets>().Key(key.first, key.second).Update(
             NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)));
 
+        FailTarget(key, db, error);
+    }
+
+    void FailTarget(const std::pair<ui64, ui64>& key, NIceDb::TNiceDb& db, TStringBuf error) {
         auto replication = Self->Find(key.first);
         auto* target = replication ? replication->FindTarget(key.second) : nullptr;
         if (!replication || replication->GetState() == TReplication::EState::Removing || !target) {
@@ -908,12 +836,6 @@ public:
         const auto& record = Event->Get()->Record;
         const auto id = TWorkerId::Parse(record.GetWorker());
         const auto& schema = record.GetSchema();
-        if (!IsValidSchemaChange(schema)) {
-            YDB_LOG_ERROR_CTX(ctx, "Malformed schema change report",
-                {"worker", id});
-            return true;
-        }
-
         const auto key = std::make_pair(id.ReplicationId(), id.TargetId());
         auto replication = Self->Find(key.first);
         if (!replication || !replication->FindTarget(key.second)) {
@@ -923,6 +845,15 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        const bool binary = replication->GetConfig().GetBinaryCdc();
+        if (!IsValidSchemaReport(schema, binary)) {
+            if (binary) {
+                FailTarget(key, db, "Malformed or incompatible binary schema change report");
+            } else {
+                YDB_LOG_ERROR_CTX(ctx, "Malformed schema change report", {"worker", id});
+            }
+            return true;
+        }
         if (schema.HasChecksumResult()) {
             HandleChecksumResultReport(key, record, db, ctx.Now());
             return true;
@@ -943,6 +874,9 @@ public:
             const auto id = TWorkerId::Parse(Event->Get()->Record.GetWorker());
             Self->StopIndexedTableWorkers({id.ReplicationId(), id.TargetId()});
             if (auto replication = Self->Find(id.ReplicationId())) {
+                if (replication->GetConfig().GetBinaryCdc()) {
+                    Self->StopWorkersForMismatch(id.ReplicationId(), ctx);
+                }
                 replication->Progress(ctx);
             }
             return;
@@ -994,7 +928,8 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         return;
     }
 
-    if (replication->GetState() == TReplication::EState::Removing) {
+    if (replication->GetState() == TReplication::EState::Removing
+            || (replication->GetConfig().GetBinaryCdc() && replication->GetState() == TReplication::EState::Error)) {
         return;
     }
 
@@ -1026,6 +961,7 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
             && it->second.WriteTxIdsBeforeSchemaChange.empty(),
         .GlobalConsistency = global,
         .SchemaSync = IsSchemaSync(replication->GetConfig()),
+        .BinaryCdc = replication->GetConfig().GetBinaryCdc(),
         .CancelledIndexes = std::move(cancelledIndexes),
         .NotReplicatedIndexes = {target->GetNotReplicatedIndexes().begin(), target->GetNotReplicatedIndexes().end()},
         .RecoveredBuildIndex = it->second.DstAlterBuildIndex,
@@ -1378,6 +1314,10 @@ public:
         if (Failed) {
             Self->StopIndexedTableWorkers(key);
             if (auto replication = Self->Find(Event->Get()->ReplicationId)) {
+                if (replication->GetConfig().GetBinaryCdc()) {
+                    Self->StopWorkersForMismatch(key.first, ctx);
+                    return;
+                }
                 replication->Progress(ctx);
             }
         }

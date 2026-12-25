@@ -572,6 +572,12 @@ Y_UNIT_TEST(SelectJoinSameCorrLabels) {
     UNIT_ASSERT_NO_DIFF(Err2Str(res), "<main>:1:68: Error: JOIN: different correlation names are required for joined tables\n");
 }
 
+Y_UNIT_TEST(SelectCrossJoinDuplicateAlias) {
+    ExpectFailWithError(
+        "SELECT * FROM plato.Input1 AS a CROSS JOIN plato.Input2 AS b CROSS JOIN plato.Input3 AS a;",
+        "<main>:1:15: Error: JOIN: different correlation names are required for joined tables\n");
+}
+
 Y_UNIT_TEST(SelectJoinSameCorrNames) {
     NYql::TAstParseResult res = SqlToYql("SELECT Input.key FROM plato.Input JOIN plato.Input1 ON Input.key == Input.subkey\n");
     UNIT_ASSERT(!res.IsOk());

@@ -4334,7 +4334,7 @@ private:
 
             TString xn = e.Get("xn");
 
-            TString outFormat = e.Get("out");
+            const TString& outFormat = e.Get("out");
             TVariants variants2;
             variants2.emplace_back("html", "table");
             variants2.emplace_back("flot", "chart");
@@ -4427,7 +4427,7 @@ private:
                         }
                     }
                 }
-            } else if (outFormat = "text") {
+            } else if (outFormat == "text") {
                 out << " <input type='text' id='logsLimit' size='2' placeholder='Limit'>" << Endl;
                 out <<
                     R"END(<script>
@@ -4511,6 +4511,8 @@ private:
                         }
                     }
                 }
+            } else {
+                ythrow yexception() << "Unknown output format";
             }
         }
     }

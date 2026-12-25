@@ -894,9 +894,13 @@ class PileInstance:
 
     def reset_local(self, generation: int) -> None:
         # Do not clear faults or invalidate work unless the new baseline was persisted successfully.
-        self.replica.reset(generation)
         if self.topo.initial:
-            self.replica.force(lifecycle.configure(self.state, self.topo.initial, self.names, initial=True), False)
+            state = model.initial_state(len(self.names))
+            state.generation = generation
+            configured = lifecycle.configure(state, self.topo.initial, self.names, initial=True)
+            self.replica.force(configured, detached=False)
+        else:
+            self.replica.reset(generation)
         self._reset_epoch += 1
         for timer in self._timers.values():
             timer.task.cancel()

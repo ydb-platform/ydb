@@ -631,6 +631,32 @@ class ResetTest(ReplicationCase):
         await asyncio.sleep(0.1)
         self.assertEqual(h.gens(), [9, 9])
 
+    async def test_reset_local_persists_the_configured_snapshot_once(self):
+        topo = Topology(["pile1", "pile2"], 3, initial={"bridged": False})
+        inst = PileInstance(topo, 0, InMemoryNetwork(), state_dir=self._tmp.name)
+        inst.replica.force(model.initial_state(2), detached=True)
+        before = inst.state.copy()
+
+        def reload_replica():
+            other = PileInstance(topo, 0, InMemoryNetwork(), state_dir=self._tmp.name)
+            self.assertTrue(other.replica.load(inst.names))
+            return other.replica
+
+        with mock.patch("ydb.apps.bridge_skipper.ydbd_mock.lib.replica.os.replace", side_effect=OSError):
+            with self.assertRaises(OSError):
+                inst.reset_local(9)
+        for replica in (inst.replica, reload_replica()):
+            self.assertEqual(replica.state, before)
+            self.assertTrue(replica.detached)
+
+        with mock.patch.object(inst.replica, "save", wraps=inst.replica.save) as save:
+            inst.reset_local(9)
+        save.assert_called_once()
+        for replica in (inst.replica, reload_replica()):
+            self.assertEqual(replica.state.generation, 9)
+            self.assertFalse(replica.state.bridged)
+            self.assertFalse(replica.detached)
+
     async def test_reset_fences_a_proposal_waiting_for_config_quorum(self):
         h = await self.make(3, timings=tiny_timings(quorum_fail_delay=2.0))
         h.net.cut_both(0, 1)

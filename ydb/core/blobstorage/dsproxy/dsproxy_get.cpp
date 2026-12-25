@@ -493,8 +493,9 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
     }
 
     void TryScheduleGetAcceleration() {
-        // Sticky acceleration needs no attempt limit: every part is requested from a disk only once, and the next attempt is
-        // made only after the disks have been given the predicted time to answer the previous one.
+        // Sticky acceleration needs no attempt limit: every part is requested from a disk only once. The first attempts are
+        // made at the same time as without it, and each of the further ones is made only after the disks have been given the
+        // predicted time to answer the previous one.
         if (!GetAccelerationCookie.Get()
                 && (StickyGetAcceleration || GetsAccelerated < AccelerationParams.MaxNumOfSlowDisks)) {
             // Count VDisks with requests in flight, if there are <= the maximum number of slow VDisks, Accelerate
@@ -502,8 +503,8 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
                 ui64 timeToAccelerateUs = GetImpl.GetTimeToAccelerateGetNs(LogCtx) / 1000;
                 TDuration timeToAccelerate = TDuration::MicroSeconds(timeToAccelerateUs);
                 TMonotonic now = TActivationContext::Monotonic();
-                TMonotonic nextAcceleration = (StickyGetAcceleration && GetsAccelerated ? LastGetAcceleration : RequestStartTime)
-                    + timeToAccelerate;
+                const bool extraAttempt = GetsAccelerated >= AccelerationParams.MaxNumOfSlowDisks;
+                TMonotonic nextAcceleration = (extraAttempt ? LastGetAcceleration : RequestStartTime) + timeToAccelerate;
                 LWTRACK(DSProxyScheduleAccelerate, Orbit, nextAcceleration > now ? (nextAcceleration - now).MicroSeconds() / 1000.0 : 0.0, "Get");
                 if (nextAcceleration > now) {
                     ui64 causeIdx = RootCauseTrack.RegisterAccelerate("Get");

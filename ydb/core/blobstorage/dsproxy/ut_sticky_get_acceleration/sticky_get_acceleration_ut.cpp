@@ -140,7 +140,7 @@ Y_UNIT_TEST_SUITE(TStickyGetAcceleration) {
     Y_UNIT_TEST(KeepsResultOnRandomGroups) {
         TStickyEnv env;
         TReallyFastRng32 rng(1);
-        ui32 faster = 0, slower = 0, okay = 0;
+        ui32 faster = 0, okay = 0;
         for (ui32 step = 1; step <= 5000; ++step) {
             TGroup group;
             for (ui32 disk = 0; disk < 8; ++disk) {
@@ -166,18 +166,16 @@ Y_UNIT_TEST_SUITE(TStickyGetAcceleration) {
             if (after.Status == NKikimrProto::OK) {
                 UNIT_ASSERT(after.DataIsCorrect);
                 ++okay;
-                // The attempts are not made back to back anymore, so the Get may lose the interval between them, but not more.
-                UNIT_ASSERT_C(after.Duration < before.Duration + Prediction, "step# " << step << " before# " << before.Duration
+                UNIT_ASSERT_C(after.Duration <= before.Duration, "step# " << step << " before# " << before.Duration
                     << " after# " << after.Duration);
                 faster += after.Duration < before.Duration;
-                slower += after.Duration > before.Duration;
             } else {
                 // an unreadable blob is reported in the same way
                 UNIT_ASSERT_VALUES_EQUAL_C(before.Status, after.Status, "step# " << step);
             }
         }
-        Cerr << "okay# " << okay << " faster# " << faster << " slower# " << slower << Endl;
-        UNIT_ASSERT(faster > slower);
+        Cerr << "okay# " << okay << " faster# " << faster << Endl;
+        UNIT_ASSERT(faster);
     }
 }
 

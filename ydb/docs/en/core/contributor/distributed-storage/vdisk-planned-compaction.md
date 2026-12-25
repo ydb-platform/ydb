@@ -1,79 +1,61 @@
 # VDisk planned compaction
 
-VDisk planned compaction is a mechanism that schedules background [compaction](../../concepts/glossary.md#compaction) according to the amount of space it can reclaim. A [PDisk](../../concepts/glossary.md#pdisk) coordinates the [VDisks](../../concepts/glossary.md#vdisk) that share its physical device and lets them run level compactions one at a time when space is scarce.
+VDisk planned compaction helps YDB reclaim storage space effectively when a [PDisk](../../concepts/glossary.md#pdisk) is running low on free chunks. It prevents concurrent [compactions](../../concepts/glossary.md#compaction) on the [VDisks](../../concepts/glossary.md#vdisk) sharing that PDisk from consuming the remaining space with their output and leaving too little room to finish.
 
-Independent compactions can each reserve part of the remaining space and leave too little for any of them to finish. Planned compaction instead compares the available jobs, grants one job permission to run, called a lease, per PDisk, and reserves the selected job's output chunks before writing them. This page describes its scheduling, configuration, failure handling, and interaction with other compaction mechanisms.
+The mechanism is enabled by default and operates automatically under space pressure. It selects space-reclaiming level compactions, runs them one at a time per PDisk, and reserves space for the selected compaction before writing. This page describes activation, thresholds, observable effects, and rollback.
 
-## Activation and scope {#activation}
+## Activation and verification {#activation}
 
-The `enable_vdisk_planned_compaction` feature flag controls the mechanism. It is enabled by default in the current implementation and requires a process restart when changed:
+The `enable_vdisk_planned_compaction` feature flag is enabled by default. An explicitly configured value overrides the default, so check the effective value in the [generated cluster configuration](../../reference/configuration/feature_flags.md#check-availability). To enable the mechanism explicitly, use:
 
 ```yaml
 feature_flags:
   enable_vdisk_planned_compaction: true
 ```
 
-Check the effective value in the [generated cluster configuration](../../reference/configuration/feature_flags.md#check-availability). Keep the value consistent for a PDisk and all VDisks it serves. PDisk creates its arbiter at startup, and each VDisk level-index actor registers with that arbiter at startup only when the flag is enabled.
+Keep the flag value consistent for a PDisk and all VDisks it serves. Changing the flag requires restarting the affected storage nodes; existing processes keep their previous behavior until restart.
 
-The mechanism covers level compaction of the three persistent LSM indexes that Hull maintains in a VDisk: `LogoBlobs`, `Blocks`, and `Barriers`. Each index registers as a separate bidder, so one VDisk can have up to three bidders. Level compaction must be enabled, which is the default. Read-only VDisks and VDisks in donor mode do not register bidders because they do not run this kind of compaction.
+## When arbitration operates {#space-pressure}
 
-## Space-pressure threshold {#space-pressure}
+PDisk space colors represent increasing space exhaustion, from `GREEN` to `BLACK`. Arbitration uses the worst effective color of the shared chunk pool and its dynamic VDisk owners. Owner quotas and allocation reserves can therefore start arbitration even when the shared pool has a better color.
 
-PDisk space colors represent increasing space exhaustion, from `GREEN` to `BLACK`. The `PDiskControls.CompactionAdmissionColor` immediate control sets the space color at which arbitration starts. Its default is `YELLOW` with numeric value `20`. Valid values are `GREEN` (0), `CYAN` (10), `LIGHT_YELLOW` (15), `YELLOW` (20), `LIGHT_ORANGE` (30), `PRE_ORANGE` (35), `ORANGE` (40), `RED` (50), and `BLACK` (60). Changes to this control take effect without a restart.
+The `PDiskControls.CompactionAdmissionColor` immediate control sets the starting threshold. Its default is `YELLOW` (20). Valid values are `GREEN` (0), `CYAN` (10), `LIGHT_YELLOW` (15), `YELLOW` (20), `LIGHT_ORANGE` (30), `PRE_ORANGE` (35), `ORANGE` (40), `RED` (50), and `BLACK` (60). Changes take effect without a restart. Setting `GREEN` keeps arbitration active at all space levels.
 
-PDisk uses the worst effective color of the shared chunk pool and its dynamic VDisk owners. Owner quotas and allocation reserves can therefore engage arbitration while the shared pool still has a better color. Setting the control to `GREEN` keeps arbitration active regardless of the current color.
+Hysteresis prevents frequent mode switches near the threshold. With the default setting, arbitration starts at `YELLOW` or worse, remains active at `LIGHT_YELLOW`, and stops when the effective color improves to `CYAN` or `GREEN`.
 
-The threshold has hysteresis to avoid switching modes when space fluctuates around one boundary. With the default `YELLOW` setting, arbitration starts at `YELLOW` or worse, remains active at `LIGHT_YELLOW`, and stops when the effective color improves to `CYAN` or `GREEN`.
+Outside arbitration, VDisks schedule level compactions independently. When pressure starts, compactions already in progress finish, and subsequent level compactions require PDisk permission. When pressure ends, VDisks return to independent scheduling, while a compaction already selected by PDisk finishes.
 
-## Arbitration and scheduling {#arbitration}
+## How space is reclaimed {#arbitration}
 
-PDisk runs an event-driven arbiter. Space changes, new compaction work, bidder registration, and lease release trigger scheduling actions; the arbiter has no polling timer.
+Each eligible VDisk estimates how many chunks its candidate compaction would require and how many it would free. PDisk selects a currently feasible candidate with the largest net space gain and grants one job permission to run. It repeats the choice after each job as the available work and space change.
 
-1. When space pressure starts, PDisk opens a bidding round and asks every registered level-index actor for a candidate. A round waits for all current bidders. A bidder that is already running a level compaction answers after that job finishes.
-2. Each VDisk runs its normal compaction selector and forecasts the candidate's `NeedChunks`, the number of output chunks, and `FreeChunks`, the chunks occupied by its inputs plus reclaimed garbage from [Huge](../vdisk-space-report.md#components), the large-blob allocator. It returns the forecast without starting the job.
-3. PDisk considers candidates whose output reservation currently fits. It chooses the largest net gain, calculated as `FreeChunks - NeedChunks`. If net gains are equal, it chooses the candidate with the smaller `NeedChunks`.
-4. PDisk grants the winner a lease. No other lease is granted on that PDisk until the winner releases it. The VDisk then selects the job again to account for changes since its bid.
-5. A completed, empty, or aborted leased job releases the lease. While pressure remains active, the release starts another round. New data or metadata that creates compaction work also triggers a new round through a dirty notification.
-6. If no candidate fits, PDisk retains the bids while space is unchanged. When space changes, it retries the cached candidates and opens another round if none fits. The new round also refreshes empty bids that may have resulted from a stale local space-budget observation.
+Before writing, the selected VDisk calculates the required output space and reserves the chunks. If the reservation cannot be made, the job stops before writing, and PDisk retries as space or compaction work changes. Reserving output up front and serializing new jobs protect the remaining free space from concurrent temporary output.
 
-This is a greedy choice made again after every lease, not a precomputed global schedule. The lease covers the entire PDisk, including all eligible indexes on all its VDisks. Different PDisks arbitrate independently and can each run one leased compaction.
+## Observable effects and limitations {#effects}
 
-When pressure starts, a compaction that is already running continues to completion. New level compactions then start only through a lease. When pressure ends, open bidding rounds are cancelled and VDisks return to independent scheduling, while an already leased job keeps its lease until it finishes.
+- Under sustained pressure, an individual VDisk can wait longer for level compaction because jobs on its PDisk run sequentially. This favors completing space-reclaiming work over starting multiple jobs that may exhaust the remaining space. Different PDisks still run their selected compactions concurrently.
+- As compactions complete, they release chunks and allow the effective space color to recover. Arbitration then disengages according to the hysteresis described above.
+- Only level compaction of the `LogoBlobs`, `Blocks`, and `Barriers` indexes participates. Fresh compaction of recent write buffers continues independently, so this mechanism does not serialize the Fresh path. Level compaction is enabled by default; read-only VDisks and VDisks in donor mode do not participate because they do not run this work.
+- Planned output uses reserved exclusive chunks and does not allocate new Huge slots or [shared stripe chunks](../vdisk-space-report.md#stripe-heap). Data that an unplanned compaction might move to a new Huge slot can remain inline, which keeps output within the reservation.
+- The limit is one selected level compaction per PDisk, reflecting competition for that physical device's free chunks. It is not a cluster-wide or storage-group-wide limit.
+- Outside planned mode, `MaxActiveCompactionsPerPDisk` continues to limit level compactions through the existing token broker when configured. Under space pressure, PDisk permission replaces token acquisition for new planned jobs.
 
-## Planning and writing {#planning}
+## Restart and rollback {#restart-rollback}
 
-A leased job performs a planning pass without writing data. The planner replays the compaction decisions and calculates the exact number of output chunks. If the plan needs chunks, VDisk requests all of them from PDisk in one housekeeping reservation before starting the write pass.
+PDisk and VDisk decide whether to participate at startup. To disable planned compaction, set `enable_vdisk_planned_compaction: false` and restart the affected storage nodes with a consistent configuration. This restores independent level-compaction scheduling.
 
-The write pass uses only the reserved chunks. Planned output goes into exclusive chunks and does not allocate new Huge slots or [shared stripe chunks](../vdisk-space-report.md#stripe-heap). Data that an unplanned job might move into a new Huge slot can therefore remain inline. These placement rules keep the actual output within the reservation.
-
-If PDisk cannot satisfy the reservation, the job aborts before writing and releases its lease. A job that exceeds its plan also aborts, and unused reservations are returned. Successful jobs publish their results through the usual VDisk compaction commit path.
-
-## Lifecycle and rollback {#lifecycle}
-
-Bids, rounds, and leases exist only in memory. PDisk removes a bidder when its owner is reinitialized, its actor disappears, or a message to it is undeliverable. Removing a lease holder starts a new round. Stale messages from older bidding rounds or owner incarnations are ignored. An actor restart discards its in-memory arbitration state, and normal VDisk recovery handles an unfinished compaction.
-
-Changing `enable_vdisk_planned_compaction` requires restarting the affected storage nodes because both PDisk and VDisk decide whether to participate at startup. Disabling the flag and restarting restores independent level-compaction scheduling. Plans and leases have no persistent on-disk format, so disabling the mechanism does not require converting existing VDisk data.
-
-## Interaction with other compaction paths {#interactions}
-
-Fresh compaction of recent write buffers continues to run independently; planned arbitration serializes level compaction only. This scope addresses competition for output chunks in the persistent Hull indexes without delaying the Fresh path that admits recent writes.
-
-Outside planned mode, the existing `MaxActiveCompactionsPerPDisk` compaction-token broker continues to limit level compactions when configured. Under space pressure, the PDisk lease replaces token acquisition for new planned jobs, and a job that already holds a token releases it when the job finishes.
-
-The one-lease limit applies to arbitration on one PDisk. It does not impose a cluster-wide or storage-group-wide compaction limit.
-
-## Source and test map {#sources}
-
-- [blobstorage_pdisk_compaction_arbiter.cpp](https://github.com/ydb-platform/ydb/blob/main/ydb/core/blobstorage/pdisk/blobstorage_pdisk_compaction_arbiter.cpp): bidding rounds, candidate ranking, hysteresis, and lease lifecycle.
-- [blobstorage_pdisk_impl.cpp](https://github.com/ydb-platform/ydb/blob/main/ydb/core/blobstorage/pdisk/blobstorage_pdisk_impl.cpp): PDisk integration, effective-space checks, and runtime controls.
-- [blobstorage_hullactor.cpp](https://github.com/ydb-platform/ydb/blob/main/ydb/core/blobstorage/vdisk/hullop/blobstorage_hullactor.cpp): VDisk registration, bids, lease use, and interaction with compaction tokens.
-- [blobstorage_hullcompact.h](https://github.com/ydb-platform/ydb/blob/main/ydb/core/blobstorage/vdisk/hullop/blobstorage_hullcompact.h) and [blobstorage_hullcompactworker.h](https://github.com/ydb-platform/ydb/blob/main/ydb/core/blobstorage/vdisk/hullop/blobstorage_hullcompactworker.h): exact planning, reservation, and planned writes.
-- [feature_flags.proto](https://github.com/ydb-platform/ydb/blob/main/ydb/core/protos/feature_flags.proto) and [config.proto](https://github.com/ydb-platform/ydb/blob/main/ydb/core/protos/config.proto): flag defaults and `CompactionAdmissionColor`.
-
-Unit tests in `ydb/core/blobstorage/pdisk/blobstorage_pdisk_compaction_arbiter_ut.cpp` cover ranking, fitting, hysteresis, retries, and bidder loss. `ydb/core/blobstorage/ut_blobstorage/comp_defrag.cpp` contains `PlannedCompactionOneAtATimePerPDisk`. The VDisk space-model and compaction-strategy unit tests cover output planning and forecasts.
+Arbitration state is held in memory and is discarded on restart. Normal VDisk recovery handles an unfinished compaction. Plans and permissions have no persistent on-disk format, so disabling the mechanism does not require converting existing VDisk data.
 
 ## See also {#see-also}
 
 - [{#T}](../distributed-storage.md)
 - [{#T}](../vdisk-space-report.md)
 - [Feature flag configuration](../../reference/configuration/feature_flags.md#configuration)
+
+## Source and test map {#sources}
+
+- Scheduling and space control: [blobstorage_pdisk_compaction_arbiter.cpp](https://github.com/ydb-platform/ydb/blob/main/ydb/core/blobstorage/pdisk/blobstorage_pdisk_compaction_arbiter.cpp) and [blobstorage_pdisk_impl.cpp](https://github.com/ydb-platform/ydb/blob/main/ydb/core/blobstorage/pdisk/blobstorage_pdisk_impl.cpp).
+- VDisk integration and output planning: [blobstorage_hullactor.cpp](https://github.com/ydb-platform/ydb/blob/main/ydb/core/blobstorage/vdisk/hullop/blobstorage_hullactor.cpp), [blobstorage_hullcompact.h](https://github.com/ydb-platform/ydb/blob/main/ydb/core/blobstorage/vdisk/hullop/blobstorage_hullcompact.h), and [blobstorage_hullcompactworker.h](https://github.com/ydb-platform/ydb/blob/main/ydb/core/blobstorage/vdisk/hullop/blobstorage_hullcompactworker.h).
+- Flag and control schemas: [feature_flags.proto](https://github.com/ydb-platform/ydb/blob/main/ydb/core/protos/feature_flags.proto) and [config.proto](https://github.com/ydb-platform/ydb/blob/main/ydb/core/protos/config.proto).
+
+Unit tests in `ydb/core/blobstorage/pdisk/blobstorage_pdisk_compaction_arbiter_ut.cpp` cover scheduling, thresholds, retries, and bidder loss. `ydb/core/blobstorage/ut_blobstorage/comp_defrag.cpp` contains `PlannedCompactionOneAtATimePerPDisk`; VDisk space-model and compaction-strategy tests cover output planning and forecasts.

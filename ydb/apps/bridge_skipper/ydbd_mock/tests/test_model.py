@@ -94,6 +94,7 @@ class JsonTest(unittest.TestCase):
     def test_hot_standby_snapshot(self):
         data = st([S, S], generation=7, sync={1: 5}).to_json()
         data["per_pile"][1] = 6
+        data["hot_standby_enabled"] = True
         state = ClusterState.from_json(data)
         state.validate(2)
         self.assertEqual(state.stored(1), Stored.HOT_STANDBY)
@@ -139,6 +140,19 @@ class DeriveTest(unittest.TestCase):
         self.assertEqual(old.generation, 5)
         self.assertEqual(old.per_pile, [S, S])
         self.assertEqual(new.per_pile, [S, D])
+
+    def test_hot_standby_requirement_survives_disconnect_and_restart(self):
+        hot = model.derive(st([S, S]), updates={1: Stored.HOT_STANDBY})
+        disconnected = model.derive(hot, updates={1: D})
+        self.assertTrue(ClusterState.from_json(disconnected.to_json()).hot_standby_enabled)
+
+    def test_source_loss_restarts_unfinished_sync_only(self):
+        for target in (Stored.HOT_STANDBY, D, X):
+            old = st([S, S, N1, N2, D], generation=5, sync={2: 2, 3: 3, 4: 4})
+            new = model.derive(old, updates={1: target})
+            self.assertEqual(new.sync, {1: 6, 2: 6, 3: 6, 4: 4})
+        old = st([S, D, N2], generation=5, sync={1: 2, 2: 3})
+        self.assertEqual(model.derive(old, updates={1: Stored.HOT_STANDBY}).sync, {1: 6, 2: 3})
 
     def test_disconnect_marks_unsynced_at_the_new_generation(self):
         new = model.derive(st([S, S], generation=5), updates={1: D})

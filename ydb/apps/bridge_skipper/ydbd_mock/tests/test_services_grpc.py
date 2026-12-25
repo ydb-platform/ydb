@@ -190,6 +190,46 @@ class SuccessEnvelopeTest(GrpcCase):
 
 
 class BridgeFlowTest(GrpcCase):
+    async def test_hot_standby_checks_all_static_nodes_only_on_first_use(self):
+        c = await self.make(nodes=3)
+        label = c.label("pile1")
+        node = c.label("pile1", 3)
+        hot = model.PUB_HOT_STANDBY
+        await self.control(c, "pile1", label=node, op="down", on=True)
+        self.assertTrue(c.inst("pile1").ready())
+        self.assertEqual((await self.update(c, label, ("pile2", hot))).status, model.INTERNAL_ERROR)
+        self.assertEqual((await self.get_state(c, label)).generation, 1)
+        await self.control(c, "pile1", label=node, op="down", on=False)
+        self.assertEqual((await self.update(c, label, ("pile2", hot))).status, model.SUCCESS)
+        self.assertEqual((await self.update(c, label, ("pile2", DISC))).status, model.SUCCESS)
+        await self.control(c, "pile1", label=node, op="down", on=True)
+        self.assertEqual((await self.update(c, label, ("pile2", hot))).status, model.SUCCESS)
+        self.assertEqual((await self.get_state(c, label)).generation, 4)
+
+    async def test_hot_standby_ignores_previously_disconnected_nodes(self):
+        c = await self.make()
+        label = c.label("pile1")
+        self.assertEqual((await self.update(c, label, ("pile2", DISC))).status, model.SUCCESS)
+        await c.kill("pile2")
+        await wait_until(lambda: c.inst("pile1").connected_static_nodes(1) == 0, message="pile2 offline")
+        self.assertEqual((await self.update(c, label, ("pile2", model.PUB_HOT_STANDBY))).status, model.SUCCESS)
+
+    async def test_hot_standby_restarts_sync_after_source_loss(self):
+        c = await self.make(piles=3)
+        label = c.label("pile1")
+        primary = c.inst("pile1")
+        for name in primary.names:
+            c.inst(name).control_followups({"hold": ["bsc_done"]})
+        for state in (DISC, NOTSYNC):
+            self.assertEqual((await self.update(c, label, ("pile3", state))).status, model.SUCCESS)
+        await wait_until(lambda: primary.tracker.synced(2), message="pile3 waiting for BSC")
+        for name in primary.names:
+            c.inst(name).control_followups({"hold": ["sync_step"]})
+        self.assertEqual((await self.update(c, label, ("pile2", model.PUB_HOT_STANDBY))).status, model.SUCCESS)
+        self.assertEqual(primary.state.sync[2], primary.state.generation)
+        self.assertEqual(primary.tracker.stage[2], model.Stage.BLOCKS)
+        self.assertFalse(primary.tracker.bsc_cleared[2])
+
     async def test_hot_standby_is_visible_from_the_primary(self):
         c = await self.make()
         label = c.label("pile1")

@@ -113,6 +113,9 @@ class ClusterState:
     conversion_in_progress: bool = False
     pending_pile_operation: typing.Optional[dict] = None
 
+    # The feature requirement survives leaving HOT_STANDBY and replica restarts.
+    hot_standby_enabled: bool = False
+
     def copy(self) -> "ClusterState":
         return ClusterState(
             per_pile=[Stored(x) for x in self.per_pile],
@@ -121,6 +124,7 @@ class ClusterState:
             generation=self.generation,
             quorum_piles_last=list(self.quorum_piles_last),
             sync=dict(self.sync),
+            hot_standby_enabled=self.hot_standby_enabled,
             revision=self.revision,
             bridged=self.bridged,
             self_management=self.self_management,
@@ -139,6 +143,7 @@ class ClusterState:
             "quorum_piles_last": list(self.quorum_piles_last),
             "sync": {str(k): v for k, v in sorted(self.sync.items())},
             "revision": self.revision,
+            "hot_standby_enabled": self.hot_standby_enabled,
             "bridged": self.bridged,
             "self_management": self.self_management,
             "configured_piles": self.configured_piles,
@@ -157,6 +162,7 @@ class ClusterState:
             quorum_piles_last=list(data.get("quorum_piles_last", [])),
             sync={int(k): int(v) for k, v in data.get("sync", {}).items()},
             revision=int(data.get("revision", data["generation"])),
+            hot_standby_enabled=bool(data.get("hot_standby_enabled")) or Stored.HOT_STANDBY in data["per_pile"],
             bridged=bool(data.get("bridged", True)),
             self_management=bool(data.get("self_management", True)),
             configured_piles=copy.deepcopy(data.get("configured_piles")),
@@ -268,6 +274,7 @@ def derive(
       SUSPENDED -> DISCONNECTED, which keeps the record of the suspension (NotifyBridgeSuspended);
     - a pile that changed to SYNCHRONIZED drops its record;
     - fast rejoin from HOT_STANDBY to NOT_SYNCHRONIZED_2 starts a new sync record;
+    - losing a synchronized source restarts every unfinished sync;
     - other transitions to NOT_SYNCHRONIZED_1 and _2 leave the record untouched.
     """
     new = old.copy()
@@ -283,15 +290,25 @@ def derive(
         new.quorum_piles_last = list(quorum_piles)
     new.generation = old.generation + 1
     new.revision = old.revision + 1
+    source_lost = False
     for i in changed_piles(old, new):
         now = new.stored(i)
+        if now == Stored.HOT_STANDBY:
+            new.hot_standby_enabled = True
         if now == Stored.DISCONNECTED and old.stored(i) == Stored.SUSPENDED and i in new.sync:
             continue
         if now in (Stored.DISCONNECTED, Stored.SUSPENDED, Stored.HOT_STANDBY) or (
                 old.stored(i) == Stored.HOT_STANDBY and now == Stored.NOT_SYNCHRONIZED_2):
             new.sync[i] = new.generation
+            if old.stored(i) == Stored.SYNCHRONIZED:
+                source_lost = True
         elif now == Stored.SYNCHRONIZED:
             new.sync.pop(i, None)
+    if source_lost:
+        # Groups already reported as synced may have copied from the lost source.
+        for i, state in enumerate(new.per_pile):
+            if state in (Stored.NOT_SYNCHRONIZED_1, Stored.NOT_SYNCHRONIZED_2):
+                new.sync[i] = new.generation
     return new
 
 

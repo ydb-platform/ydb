@@ -299,7 +299,16 @@ class PileInstance:
                                          cur.generation, expected_generation))
             result = validator.validate_update(
                 cur, updates, quorum_piles, self.names, has_static_quorum=self.has_static_quorum)
-            return result.state if result.ok else result.error
+            if not result.ok:
+                return result.error
+            if result.state.hot_standby_enabled and not cur.hot_standby_enabled:
+                # RequireConnectedNodesCapability checks the old configuration before the first activation.
+                for i, name in enumerate(self.names):
+                    if (model.allows_connection(cur.stored(i)) and
+                            self.connected_static_nodes(i) < self.topo.nodes_per_pile[name]):
+                        return MockError(model.INTERNAL_ERROR, "Some static nodes did not report their BridgeConfig, "
+                                         "they must be running and connected")
+            return result.state
 
         async def run() -> Outcome:
             outcome = await self._commit_loop(
@@ -956,6 +965,7 @@ class PileInstance:
             raise ValueError("one primary pile is required")
         new = cur.copy()
         new.per_pile = per_pile
+        new.hot_standby_enabled = cur.hot_standby_enabled or Stored.HOT_STANDBY in per_pile
         new.primary = primary
         new.promoted = primary if promoted is None else promoted
         new.generation = cur.generation if generation is None else generation

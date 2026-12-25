@@ -87,7 +87,13 @@ void AddHyperedges(
     // In A.x = C.x AND B.y < C.y either AC or BC can go first. A predicate
     // on all three relations, e.g. A.x + B.y < C.y, needs its own hyperedge.
     for (const auto& predicate : filters) {
-        graph.AddEdge(MakeHyperedge(graph, joinNode, subtreeNodes, {}, {}, {predicate}));
+        auto edge = MakeHyperedge(graph, joinNode, subtreeNodes, {}, {}, {predicate});
+        if (const auto& key = predicate.Key) {
+            edge.LeftJoinKeys.push_back(key->Left);
+            edge.RightJoinKeys.push_back(key->Right);
+            edge.IsExpressionKey = true;
+        }
+        graph.AddEdge(std::move(edge));
     }
 
     // Group ordinary inner equalities by relation pair.

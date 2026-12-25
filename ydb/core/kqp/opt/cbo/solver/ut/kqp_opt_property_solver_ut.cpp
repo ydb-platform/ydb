@@ -204,6 +204,111 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         }
     }
 
+    Y_UNIT_TEST(ParallelPredicatesShareOneKeyEdge) {
+        auto ab = std::make_shared<TJoinOptimizerNode>(
+            std::make_shared<TRelOptimizerNode>("a", TOptimizerStatistics(BaseTable, 10)),
+            std::make_shared<TRelOptimizerNode>("b", TOptimizerStatistics(BaseTable, 20)),
+            TVector<TJoinColumn>{{"a", "x"}}, TVector<TJoinColumn>{{"b", "x"}}, InnerJoin,
+            EJoinAlgoType::Undefined, false, false);
+        ab->JoinFilters = {{0, {"a", "b"}, 0.125},
+                           {1, {"a", "b"}, 0.5, TJoinPredicate::TKey{{"a", "f"}, {"b", "y"}}}};
+        // Closure must find the column equality even when a scalar edge
+        // connects the same pair first. Each edge has a reverse copy.
+        auto graph = MakeJoinHypergraph<TSet>(ab, {}, false);
+        UNIT_ASSERT_VALUES_EQUAL(graph.GetEdges().size(), 6);
+        const TJoinCut cut(graph, TSet(2), TSet(1));
+        UNIT_ASSERT_VALUES_EQUAL(cut.AsGiven().EdgeCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(cut.AsGiven().PrimaryEdge().LeftJoinKeys.front().AttributeName, "x");
+        UNIT_ASSERT_VALUES_EQUAL(cut.JoinFilters().size(), 2);
+        TProvider provider;
+        const auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve();
+        UNIT_ASSERT(plan->StatsBeforeFilter);
+        UNIT_ASSERT_VALUES_EQUAL(plan->Stats.Nrows, plan->StatsBeforeFilter->Nrows * 0.0625);
+        UNIT_ASSERT(cut.Supports(EJoinAlgoType::LookupJoin));
+
+        // A fixed join keeps all its predicates together, including the
+        // one which could otherwise supply a computed key.
+        ab->IsReorderable = false;
+        std::swap(ab->JoinFilters[0], ab->JoinFilters[1]);
+        auto fixed = MakeJoinHypergraph<TSet>(ab, {}, false);
+        const TJoinCut pinned(fixed, TSet(1), TSet(2));
+        UNIT_ASSERT(pinned.IsValid() && !pinned.CanSwap() && !pinned.Preferred().Flipped);
+        UNIT_ASSERT_VALUES_EQUAL(pinned.JoinFilters().size(), 2);
+        const auto pinnedPlan = TPropertyJoinSolver(fixed, provider, Timeout).Solve();
+        UNIT_ASSERT(pinnedPlan->StatsBeforeFilter);
+        UNIT_ASSERT_VALUES_EQUAL(pinnedPlan->Stats.Nrows, pinnedPlan->StatsBeforeFilter->Nrows * 0.0625);
+    }
+
+    Y_UNIT_TEST(InferredKeyBesideScalarPredicate) {
+        for (bool outer : {false, true}) {
+            TGraph graph;
+            for (auto name : {"a", "b", "c"}) {
+                graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, 5)));
+            }
+            const TSet a(1), b(2), c(4);
+            graph.AddEdge({a, b, InnerJoin, false, false, true, {}, {}, {{42, {"a", "b"}, 0.5}}});
+            if (outer) {
+                graph.AddEdge({a, b, LeftJoin, false, false, false, {{"a", "k"}}, {{"b", "k"}}});
+            }
+            graph.AddEdge({a, c, InnerJoin, false, false, true, {{"a", "x"}}, {{"c", "x"}}});
+            graph.AddEdge({b, c, InnerJoin, false, false, true, {{"b", "x"}}, {{"c", "x"}}});
+            TTransitiveClosureConstructor(graph).Construct();
+
+            // An inner join can use the inferred key x. The LEFT JOIN
+            // must keep its original key k and only the explicit filter.
+            const TJoinCut cut(graph, a, b);
+            const auto inputs = cut.AsGiven();
+            UNIT_ASSERT_VALUES_EQUAL(inputs.EdgeCount(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(inputs.PrimaryEdge().LeftJoinKeys.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(inputs.PrimaryEdge().LeftJoinKeys.front().AttributeName, outer ? "k" : "x");
+            UNIT_ASSERT(inputs.FilterEdges().empty());
+            UNIT_ASSERT_VALUES_EQUAL(cut.JoinFilters().size(), outer ? 0 : 1);
+            UNIT_ASSERT_VALUES_EQUAL(cut.PostJoinFilters().size(), outer ? 1 : 0);
+        }
+    }
+
+    Y_UNIT_TEST(ComputedKeyOrScalarAtTheSameCut) {
+        auto leaf = [](const TString& label) {
+            return std::make_shared<TRelOptimizerNode>(label, TOptimizerStatistics(BaseTable, 10, 2, 160));
+        };
+        auto ab = std::make_shared<TJoinOptimizerNode>(leaf("a"), leaf("b"),
+            TVector<TJoinColumn>{{"a", "x"}}, TVector<TJoinColumn>{{"b", "x"}}, InnerJoin,
+            EJoinAlgoType::Undefined, false, false);
+        auto abc = std::make_shared<TJoinOptimizerNode>(ab, leaf("c"),
+            TVector<TJoinColumn>{}, TVector<TJoinColumn>{}, InnerJoin, EJoinAlgoType::Undefined, false, false);
+        // A.y + B.y = C.z. The computed IU is available only on AB.
+        abc->JoinFilters = {{7, {"a", "b", "c"}, 0.125, TJoinPredicate::TKey{{"a", "sum"}, {"c", "z"}}}};
+        TProvider provider;
+        auto solve = [&](const TString& order) {
+            const auto hints = TOptimizerHints::Parse(order + " JoinType(a b c Shuffle)");
+            auto graph = MakeJoinHypergraph<TSet>(abc, hints, false);
+            auto fsm = AssignShuffleOrderings(graph);
+            auto plan = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve(hints);
+            return MaterializeJoinTree(graph, plan);
+        };
+        auto keyed = solve("JoinOrder(c (a b))");
+        UNIT_ASSERT_VALUES_EQUAL(keyed->LeftJoinKeys.front().AttributeName, "z");
+        UNIT_ASSERT_VALUES_EQUAL(keyed->RightJoinKeys.front().AttributeName, "sum");
+        UNIT_ASSERT_VALUES_EQUAL(keyed->ShuffleRightSideBy.front().AttributeName, "sum");
+        UNIT_ASSERT(keyed->JoinFilters.empty() && keyed->PostJoinFilters.empty());
+        UNIT_ASSERT(!keyed->StatsBeforeFilter);
+
+        abc->LeftJoinKeys.emplace_back("a", "k");
+        abc->RightJoinKeys.emplace_back("c", "k");
+        auto residual = solve("JoinOrder((a b) c)");
+        UNIT_ASSERT_VALUES_EQUAL(residual->LeftJoinKeys.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(residual->LeftJoinKeys.front().AttributeName, "k");
+        UNIT_ASSERT_VALUES_EQUAL(residual->JoinFilters.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(residual->JoinFilters.front().Id, 7);
+        UNIT_ASSERT_VALUES_EQUAL(residual->Stats.Nrows, residual->StatsBeforeFilter->Nrows * 0.125);
+
+        auto split = solve("JoinOrder((a c) b)");
+        UNIT_ASSERT_VALUES_EQUAL(split->PostJoinFilters.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(split->PostJoinFilters.front().Id, 7);
+        UNIT_ASSERT(split->PostJoinConditions.empty() && split->JoinFilters.empty());
+        UNIT_ASSERT_VALUES_EQUAL(split->Stats.Nrows, split->StatsBeforeFilter->Nrows * 0.125);
+    }
+
     Y_UNIT_TEST(ScalarPredicateAfterNullExtension) {
         TGraph graph;
         for (auto label : {"a", "b", "c"}) {

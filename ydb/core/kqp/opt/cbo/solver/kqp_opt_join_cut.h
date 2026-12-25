@@ -124,7 +124,7 @@ private:
         }
 
         Edges_.push_back(e);
-        HasPredicates_ |= !e->JoinFilters.empty();
+        HasPredicates_ |= !e->Predicates.empty();
         if (!e->IsCommutative) {
             Forward_ &= !e->IsReversed;
             Reverse_ &= e->IsReversed;
@@ -137,10 +137,10 @@ private:
 
     static ERole Role(const TEdge& edge) {
         if (edge.IsCommutative && !edge.LeftAny && !edge.RightAny) {
-            if (edge.JoinKind == Cross && edge.LeftJoinKeys.empty() && edge.JoinFilters.empty()) {
+            if (edge.JoinKind == Cross && edge.LeftJoinKeys.empty() && edge.Predicates.empty()) {
                 return ERole::RemovableCross;
             }
-            if (edge.JoinKind == InnerJoin && (!edge.LeftJoinKeys.empty() || !edge.JoinFilters.empty())) {
+            if (edge.JoinKind == InnerJoin && (!edge.LeftJoinKeys.empty() || !edge.Predicates.empty())) {
                 return ERole::MovablePredicate;
             }
         }
@@ -178,13 +178,22 @@ private:
         }
     }
 
+    // For A.id = B.id AND f(A.x) = B.y, route on id and evaluate f only
+    // on matching pairs. With no column equality, the computed key can
+    // avoid a Cartesian product instead. Never apply the equality twice.
     void SelectKeys() {
+        const bool haveColumns = AnyOf(Edges_, [](const TEdge* e) {
+            return !e->LeftJoinKeys.empty() && !e->IsExpressionKey;
+        });
         const auto* primary = Edges_.front();
         EraseIf(Edges_, [&](const TEdge* e) {
-            for (const auto& predicate : e->JoinFilters) {
+            if (e->IsExpressionKey && !haveColumns) {
+                return false;
+            }
+            for (const auto& predicate : e->Predicates) {
                 JoinFilters_.push_back(&predicate);
             }
-            return e->LeftJoinKeys.empty();
+            return e->IsExpressionKey || e->LeftJoinKeys.empty();
         });
         // Only keys offer partitioning choices. A purely scalar cut still
         // needs one edge to describe the join operator.
@@ -201,10 +210,12 @@ private:
                 Forward_ = Reverse_ = false;
                 return;
             case ERole::MovablePredicate:
-                for (const auto& predicate : e.JoinFilters) {
+                for (const auto& predicate : e.Predicates) {
                     PostJoinFilters_.push_back(&predicate);
                 }
-                if (!e.LeftJoinKeys.empty()) {
+                // A split expression is evaluated as a scalar above the
+                // join. Its virtual columns are unavailable here.
+                if (!e.IsExpressionKey && !e.LeftJoinKeys.empty()) {
                     FilterEdges_.push_back(&e);
                 }
                 return;

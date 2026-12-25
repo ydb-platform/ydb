@@ -2,6 +2,7 @@
 #include "tables_manager.h"
 
 #include "engines/column_engine_logs.h"
+#include "engines/index_portions_by_last_key.h"
 #include "engines/metadata_accessor.h"
 #include "engines/reader/simple_reader/iterator/sys_view/abstract/schema.h"
 #include "transactions/transactions/tx_add_sharding_info.h"
@@ -13,6 +14,8 @@
 
 #include <ydb/library/actors/struct_log/log_stack.h>
 
+#include <google/protobuf/io/coded_stream.h>
+#include <google/protobuf/wire_format_lite.h>
 #include <library/cpp/protobuf/json/proto2json.h>
 #include <util/string/join.h>
 
@@ -38,6 +41,34 @@ TInternalPathId GetInitialMaxInternalPathId(const ui64 tabletId) {
     //So, we intentionally make them different in order to detect possible errors earlier
     static constexpr ui64 InternalPathIdTabletMod = 1'000;   //not huge, to be able to write tests on equal values
     return TInternalPathId::FromRawValue(InternalPathIdBase + tabletId % InternalPathIdTabletMod);
+}
+
+// a bigger diff loads slower than the full schema it replaces
+constexpr ui32 MaxSchemaDiffChanges = 100;
+
+ui32 CountChanges(const NKikimrSchemeOp::TColumnTableSchemaDiff& diff) {
+    return diff.UpsertColumnsSize() + diff.DropColumnsSize() + diff.UpsertIndexesSize() + diff.DropIndexesSize();
+}
+
+bool ParseSmallDiffOnly(const TString& versionInfoProto, NKikimrSchemeOp::TColumnTableSchemaDiff& diff) {
+    using google::protobuf::internal::WireFormatLite;
+    google::protobuf::io::CodedInputStream input(reinterpret_cast<const ui8*>(versionInfoProto.data()), versionInfoProto.size());
+    diff.Clear();
+    bool hasDiff = false;
+    while (const ui32 tag = input.ReadTag()) {
+        if (WireFormatLite::GetTagFieldNumber(tag) != TSchemaPreset::TSchemaPresetVersionInfo::kDiffFieldNumber) {
+            AFL_VERIFY(WireFormatLite::SkipField(&input, tag));
+            continue;
+        }
+        ui32 size = 0;
+        AFL_VERIFY(input.ReadVarint32(&size));
+        const auto limit = input.PushLimit(size);
+        AFL_VERIFY(diff.MergeFromCodedStream(&input));
+        input.PopLimit(limit);
+        hasDiff = true;
+    }
+    AFL_VERIFY(input.ConsumedEntireMessage());
+    return hasDiff && CountChanges(diff) <= MaxSchemaDiffChanges;
 }
 
 }   //namespace
@@ -87,14 +118,6 @@ std::optional<NOlap::TSnapshot> TTablesManager::GetCopyVersionOptional(const TSc
 
 std::vector<NOlap::TSnapshot> TTablesManager::GetReadOnlyTablesSnapshots() const {
     return std::vector<NOlap::TSnapshot>(ReadOnlyTablesSnapshots.begin(), ReadOnlyTablesSnapshots.end());
-}
-
-NOlap::TSnapshot TTablesManager::ResolveReadSnapshot(
-    const TSchemeShardLocalPathId schemeShardLocalPathId, const NOlap::TSnapshot& requestSnapshot) const {
-    if (const auto copyVersion = GetCopyVersionOptional(schemeShardLocalPathId)) {
-        return *copyVersion;
-    }
-    return requestSnapshot;
 }
 
 void TTablesManager::RegisterReadOnlyTableSnapshot(const NOlap::TSnapshot& version) {
@@ -162,7 +185,9 @@ void TTablesManager::AddTableInfo(const TUnifiedPathId unifiedPathId, TTableInfo
     SchemeShardLocalToInternal.emplace(unifiedPathId.SchemeShardLocalPathId, unifiedPathId.InternalPathId);
 }
 
-bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* info) {
+bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* info, TTablesLoadDurations* durations) {
+    TTablesLoadDurations ignoredDurations;
+    TTablesLoadDurations& loadDurations = durations ? *durations : ignoredDurations;
     {
         std::optional<ui64> tabletSchemeShardLocalPathIdValue;
         if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::OwnerPathId, tabletSchemeShardLocalPathIdValue)) {
@@ -197,7 +222,7 @@ bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* i
     }
     TMap<TSchemeShardLocalPathId, TInternalPathId> mutableTables;
     {
-        TLoadTimeSignals::TLoadTimer timer = LoadTimeCounters->TableLoadTimeCounters.StartGuard();
+        TLoadTimeSignals::TLoadTimer timer = LoadTimeCounters->TableLoadTimeCounters.StartGuard(&loadDurations.Tables);
         TMemoryProfileGuard g("TTablesManager/InitFromDB::TablesV1");
         auto rowset = db.Table<Schema::TableInfoV1>().Select();
         if (!rowset.IsReady()) {
@@ -225,7 +250,7 @@ bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* i
         }
     }
     {
-        TLoadTimeSignals::TLoadTimer timer = LoadTimeCounters->TableLoadTimeCounters.StartGuard();
+        TLoadTimeSignals::TLoadTimer timer = LoadTimeCounters->TableLoadTimeCounters.StartGuard(&loadDurations.Tables);
         TMemoryProfileGuard g("TTablesManager/InitFromDB::Tables");
         auto rowset = db.Table<Schema::TableInfo>().Select();
         if (!rowset.IsReady()) {
@@ -271,7 +296,7 @@ bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* i
 
     std::optional<TSchemaPreset> preset;
     {
-        TLoadTimeSignals::TLoadTimer timer = LoadTimeCounters->SchemaPresetLoadTimeCounters.StartGuard();
+        TLoadTimeSignals::TLoadTimer timer = LoadTimeCounters->SchemaPresetLoadTimeCounters.StartGuard(&loadDurations.SchemaPresets);
         TMemoryProfileGuard g("TTablesManager/InitFromDB::SchemaPresets");
         auto rowset = db.Table<Schema::SchemaPresetInfo>().Select();
         if (!rowset.IsReady()) {
@@ -301,7 +326,7 @@ bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* i
     }
 
     {
-        TLoadTimeSignals::TLoadTimer timer = LoadTimeCounters->TableVersionsLoadTimeCounters.StartGuard();
+        TLoadTimeSignals::TLoadTimer timer = LoadTimeCounters->TableVersionsLoadTimeCounters.StartGuard(&loadDurations.TableVersions);
         TMemoryProfileGuard g("TTablesManager/InitFromDB::Versions");
         auto rowset = db.Table<Schema::TableVersionInfo>().Select();
         if (!rowset.IsReady()) {
@@ -337,7 +362,8 @@ bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* i
     }
 
     {
-        TLoadTimeSignals::TLoadTimer timer = LoadTimeCounters->SchemaPresetVersionsLoadTimeCounters.StartGuard();
+        TLoadTimeSignals::TLoadTimer timer =
+            LoadTimeCounters->SchemaPresetVersionsLoadTimeCounters.StartGuard(&loadDurations.SchemaPresetVersions);
         TMemoryProfileGuard g("TTablesManager/InitFromDB::PresetVersions");
 
         auto rowset = db.Table<Schema::SchemaPresetVersionInfo>().Select();
@@ -346,6 +372,10 @@ bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* i
             return false;
         }
 
+        // one message for all versions: parsing into it reuses its strings and columns instead of allocating them anew
+        TSchemaPreset::TSchemaPresetVersionInfo info;
+        NKikimrSchemeOp::TColumnTableSchemaDiff diff;
+        TString lastVersionInfoProto;
         while (!rowset.EndOfSet()) {
             const ui32 id = rowset.GetValue<Schema::SchemaPresetVersionInfo::Id>();
             AFL_VERIFY(preset);
@@ -353,41 +383,45 @@ bool TTablesManager::InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* i
             NOlap::TSnapshot version(
                 rowset.GetValue<Schema::SchemaPresetVersionInfo::SinceStep>(), rowset.GetValue<Schema::SchemaPresetVersionInfo::SinceTxId>());
 
-            TSchemaPreset::TSchemaPresetVersionInfo info;
-            Y_ABORT_UNLESS(info.ParseFromString(rowset.GetValue<Schema::SchemaPresetVersionInfo::InfoProto>()));
-            YDB_LOG_DEBUG("",
-                {"event", "load_preset"},
-                {"presetId", id},
-                {"snapshot", version},
-                {"version", info.HasSchema() ? info.GetSchema().GetVersion() : -1});
-
-            AFL_VERIFY(info.HasSchema());
+            const TString versionInfoProto = rowset.GetValue<Schema::SchemaPresetVersionInfo::InfoProto>();
+            // a version after the first one is built from the previous one and its small diff, so its full schema is not needed
+            const bool diffOnly = PrimaryIndex && ParseSmallDiffOnly(versionInfoProto, diff);
+            if (!diffOnly) {
+                AFL_VERIFY(info.ParseFromString(versionInfoProto));
+                AFL_VERIFY(info.HasSchema());
+                info.ClearDiff();
+            }
+            const NOlap::IColumnEngine::TSchemaVersionView versionView =
+                diffOnly ? NOlap::IColumnEngine::TSchemaVersionView(diff) : NOlap::IColumnEngine::TSchemaVersionView(info);
             YDB_LOG_INFO("",
                 {"event", "index_schema"},
                 {"presetId", id},
                 {"snapshot", version},
-                {"version", info.GetSchema().GetVersion()});
-            NOlap::IColumnEngine::TSchemaInitializationData schemaInitializationData(info);
+                {"version", versionView.GetVersion()});
             if (!PrimaryIndex) {
                 PrimaryIndex = std::make_unique<NOlap::TColumnEngineForLogs>(TabletId, SchemaObjectsCache.GetObjectPtrVerified(),
-                    DataAccessorsManager.GetObjectPtrVerified(), StoragesManager, version, preset->Id, schemaInitializationData, PortionsStats);
-            } else if (PrimaryIndex->GetVersionedIndex().IsEmpty() ||
-                       info.GetSchema().GetVersion() > PrimaryIndex->GetVersionedIndex().GetLastSchema()->GetVersion()) {
-                PrimaryIndex->RegisterSchemaVersion(version, preset->Id, schemaInitializationData);
+                    DataAccessorsManager.GetObjectPtrVerified(), StoragesManager, version, preset->Id, versionView, DataStats);
             } else {
-                PrimaryIndex->RegisterOldSchemaVersion(version, preset->Id, schemaInitializationData);
+                PrimaryIndex->RegisterSchemaVersion(version, preset->Id, versionView);
             }
+            lastVersionInfoProto = versionInfoProto;
 
             if (!rowset.Next()) {
                 timer.AddLoadingFail();
                 return false;
             }
         }
+
+        if (lastVersionInfoProto) {
+            // the next alter's diff is made against this schema
+            AFL_VERIFY(info.ParseFromString(lastVersionInfoProto));
+            ActualSchemaForPreset[preset->Id] = std::move(*info.MutableSchema());
+        }
     }
 
     TMemoryProfileGuard g("TTablesManager/InitFromDB::Other");
     for (auto&& i : Tables) {
-        PrimaryIndex->RegisterTable(i.first);
+        PrimaryIndex->RegisterTableToLoad(i.first);
     }
     return true;
 }
@@ -432,8 +466,8 @@ bool TTablesManager::IsReadyForStartWrite(const TInternalPathId pathId, const bo
     return HasPrimaryIndex() && HasTable(pathId, withDeleted);
 }
 
-bool TTablesManager::IsReadyForFinishWrite(const TInternalPathId pathId, const NOlap::TSnapshot& minReadSnapshot) const {
-    return HasPrimaryIndex() && HasTable(pathId, false, minReadSnapshot);
+bool TTablesManager::IsTableAvailableAt(const TInternalPathId pathId, const NOlap::TSnapshot& snapshot) const {
+    return HasPrimaryIndex() && HasTable(pathId, false, snapshot);
 }
 
 bool TTablesManager::HasPreset(const ui32 presetId) const {
@@ -534,7 +568,10 @@ void TTablesManager::AddSchemaVersion(
     if (it == ActualSchemaForPreset.end()) {
         ActualSchemaForPreset.emplace(presetId, schema);
     } else {
-        *versionInfo.MutableDiff() = NOlap::TSchemaDiffView::MakeSchemasDiff(it->second, schema);
+        NKikimrSchemeOp::TColumnTableSchemaDiff diff = NOlap::TSchemaDiffView::MakeSchemasDiff(it->second, schema);
+        if (CountChanges(diff) <= MaxSchemaDiffChanges) {
+            *versionInfo.MutableDiff() = std::move(diff);
+        }
         it->second = schema;
     }
 
@@ -543,13 +580,15 @@ void TTablesManager::AddSchemaVersion(
     if (!PrimaryIndex) {
         PrimaryIndex = std::make_unique<NOlap::TColumnEngineForLogs>(TabletId, SchemaObjectsCache.GetObjectPtrVerified(),
             DataAccessorsManager.GetObjectPtrVerified(), StoragesManager, version, presetId,
-            NOlap::IColumnEngine::TSchemaInitializationData(versionInfo), PortionsStats);
+            NOlap::IColumnEngine::TSchemaVersionView(versionInfo), DataStats);
+        NOlap::TIndexPortionsByLastKey::Create(
+            db.GetDatabase(), PrimaryIndex->GetVersionedIndex().GetLastSchema()->GetIndexInfo().GetPrimaryKeyColumns());
         for (auto&& i : Tables) {
             PrimaryIndex->RegisterTable(i.first);
         }
         PrimaryIndex->OnTieringModified(GetTtl());
     } else {
-        PrimaryIndex->RegisterSchemaVersion(version, presetId, NOlap::IColumnEngine::TSchemaInitializationData(versionInfo));
+        PrimaryIndex->RegisterSchemaVersion(version, presetId, NOlap::IColumnEngine::TSchemaVersionView(versionInfo));
     }
 }
 
@@ -598,11 +637,11 @@ void TTablesManager::AddTableVersion(const TInternalPathId pathId, const NOlap::
 
 TTablesManager::TTablesManager(const std::shared_ptr<NOlap::IStoragesManager>& storagesManager,
     const std::shared_ptr<NOlap::NDataAccessorControl::IDataAccessorsManager>& dataAccessorsManager,
-    const std::shared_ptr<TPortionIndexStats>& portionsStats, const ui64 tabletId)
+    const std::shared_ptr<TShardDataStats>& dataStats, const ui64 tabletId)
     : StoragesManager(storagesManager)
     , DataAccessorsManager(dataAccessorsManager)
     , LoadTimeCounters(std::make_unique<TTableLoadTimeCounters>())
-    , PortionsStats(portionsStats)
+    , DataStats(dataStats)
     , TabletId(tabletId)
     , GenerateInternalPathId(AppData()->ColumnShardConfig.GetGenerateInternalPathId() ||
                              NYDBTest::TControllers::GetColumnShardController()->IsForcedGenerateInternalPathId())
@@ -812,7 +851,7 @@ std::vector<TTablesManager::TSchemasChain> TTablesManager::ExtractSchemasToClean
     return chains;
 }
 
-TConclusion<std::shared_ptr<NOlap::ITableMetadataAccessor>> TTablesManager::BuildTableMetadataAccessor(const TString& tablePath,
+std::shared_ptr<NOlap::ITableMetadataAccessor> TTablesManager::BuildTableMetadataAccessor(const TString& tablePath,
     const TInternalPathId internalPathId, const TSchemeShardLocalPathId externalPathId, const std::optional<NOlap::TSnapshot>& readSnapshot) {
     if (!HasTable(internalPathId, /*withDeleted=*/false, readSnapshot)) {
         return std::make_shared<NOlap::TAbsentTableAccessor>(
@@ -822,7 +861,7 @@ TConclusion<std::shared_ptr<NOlap::ITableMetadataAccessor>> TTablesManager::Buil
 }
 
 TConclusion<std::shared_ptr<NOlap::ITableMetadataAccessor>> TTablesManager::BuildTableMetadataAccessor(
-    const TString& tablePath, const TSchemeShardLocalPathId externalPathId, const std::optional<NOlap::TSnapshot>& readSnapshot) {
+    const TString& tablePath, const TSchemeShardLocalPathId externalPathId, const std::optional<NOlap::TSnapshot>& readSnapshot) const {
     const std::optional<TInternalPathId> internalPathId = ResolveInternalPathIdOptional(externalPathId, false);
     auto path = TFsPath(tablePath).Fix();
     auto schemaAdapter = NOlap::NReader::NSimple::NSysView::NAbstract::ISchemaAdapter::TFactory::MakeHolder(

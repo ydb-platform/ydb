@@ -22,7 +22,10 @@ protected:
 
     TPortionMetaConstructor MetaConstructor;
 
+protected:
     std::optional<TSnapshot> RemoveSnapshot;
+
+private:
     std::optional<ui64> SchemaVersion;
     std::optional<ui64> ShardingVersion;
 
@@ -54,7 +57,6 @@ public:
     TPortionInfoConstructor(const TPortionInfo& portion, const bool withMetadata)
         : PathId(portion.GetPathId())
         , PortionId(portion.GetPortionId())
-        , RemoveSnapshot(portion.GetRemoveSnapshotOptional())
         , SchemaVersion(portion.GetSchemaVersionVerified())
         , ShardingVersion(portion.GetShardingVersionOptional())
     {
@@ -149,20 +151,20 @@ public:
 class TCompactedPortionInfoConstructor: public TPortionInfoConstructor {
 private:
     using TBase = TPortionInfoConstructor;
-    YDB_READONLY_DEF(std::optional<TSnapshot>, AppearanceSnapshot);
+    std::optional<TSnapshot> AppearanceSnapshot;
 
 public:
     using TBase::TBase;
 
     void SetAppearanceSnapshot(const TSnapshot snapshot) {
-        AFL_VERIFY(!AppearanceSnapshot);
         AppearanceSnapshot = snapshot;
     }
 
     TCompactedPortionInfoConstructor(const TCompactedPortionInfo& portion, const bool withMetadata)
         : TBase(portion, withMetadata)
-        , AppearanceSnapshot(portion.AppearanceSnapshot)
+        , AppearanceSnapshot(portion.GetAppeared())
     {
+        RemoveSnapshot = portion.GetRemoveSnapshotOptional();
     }
 
     virtual EPortionType GetType() const override {
@@ -189,9 +191,21 @@ public:
 
     TWrittenPortionInfoConstructor(const TWrittenPortionInfo& portion, const bool withMetadata)
         : TBase(portion, withMetadata)
-        , CommitSnapshot(portion.GetCommitSnapshotOptional())
         , InsertWriteId(portion.GetInsertWriteId())
     {
+        using EState = TWrittenPortionInfo::EState;
+        switch (portion.GetState()) {
+            case EState::Uncommitted:
+                break;
+            case EState::Committed:
+                CommitSnapshot = portion.CommitSnapshot;
+                break;
+            case EState::Removed:
+            case EState::Aborted:
+                CommitSnapshot = portion.CommitSnapshot;
+                RemoveSnapshot = portion.RemoveSnapshot;
+                break;
+        }
     }
 
     TInsertWriteId GetInsertWriteIdVerified() const {
@@ -199,11 +213,13 @@ public:
         return *InsertWriteId;
     }
 
-    void SetCommitSnapshot(const TSnapshot& snap) {
-        AFL_VERIFY(!!InsertWriteId);
-        AFL_VERIFY(!CommitSnapshot);
-        AFL_VERIFY(snap.Valid());
-        CommitSnapshot = snap;
+    bool HasCommitSnapshot() const {
+        return CommitSnapshot.has_value();
+    }
+
+    void SetCommitSnapshot(const TSnapshot& snapshot) {
+        AFL_ENSURE(InsertWriteId && !CommitSnapshot && snapshot.Valid())("snapshot", snapshot);
+        CommitSnapshot = snapshot;
     }
 
     void SetInsertWriteId(const TInsertWriteId value) {

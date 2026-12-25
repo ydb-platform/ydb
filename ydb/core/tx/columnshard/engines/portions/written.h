@@ -1,7 +1,10 @@
 #pragma once
 #include "portion_info.h"
 
+#include <ydb/core/tx/columnshard/common/copyable_atomic.h>
 #include <ydb/core/tx/columnshard/engines/scheme/index_info.h>
+
+#include <atomic>
 
 namespace NKikimr::NOlap {
 
@@ -11,9 +14,29 @@ class IDbWrapper;
 class TWrittenPortionInfo: public TPortionInfo {
 private:
     using TBase = TPortionInfo;
-    TThreadSafeOptional<TSnapshot> CommitSnapshot;
-    std::optional<TInsertWriteId> InsertWriteId;
+
     friend class TWrittenPortionInfoConstructor;
+
+    enum class EState: ui8 {
+        Uncommitted,
+        Committed,
+        Removed,
+        Aborted,
+    };
+
+    TInsertWriteId InsertWriteId;
+    // The shard sets each snapshot once, before publishing the new state to scan threads.
+    TSnapshot CommitSnapshot = TSnapshot::Zero();
+    TSnapshot RemoveSnapshot = TSnapshot::Zero();
+    TCopyableAtomic<EState> State{ EState::Uncommitted };
+
+    EState GetState() const {
+        return State.load(std::memory_order_acquire);
+    }
+
+    static bool HasRemoval(EState state) {
+        return state == EState::Removed || state == EState::Aborted;
+    }
 
     virtual void DoSaveMetaToDatabase(const std::vector<TUnifiedBlobId>& blobIds, NIceDb::TNiceDb& db) const override;
 
@@ -21,7 +44,21 @@ private:
         return EPortionType::Written;
     }
 
-    virtual bool DoIsVisible(const TSnapshot& snapshot, const bool checkCommitSnapshot) const override;
+    size_t GetFixedSize() const override {
+        return sizeof(*this);
+    }
+
+    const TSnapshot* GetRemoveSnapshot() const override {
+        return HasRemoval(GetState()) ? &RemoveSnapshot : nullptr;
+    }
+
+    bool DoIsVisible(const TSnapshot& snapshot) const override {
+        const auto state = GetState();
+        if (state == EState::Uncommitted || state == EState::Aborted) {
+            return false;
+        }
+        return CommitSnapshot <= snapshot && (state != EState::Removed || snapshot < RemoveSnapshot);
+    }
 
     virtual std::shared_ptr<TPortionInfo> MakeCopy() const override {
         return std::make_shared<TWrittenPortionInfo>(*this);
@@ -29,12 +66,10 @@ private:
 
     virtual TString DoDebugString(const bool /*withDetails*/) const override {
         TStringBuilder sb;
-        if (CommitSnapshot.Has()) {
-            sb << "cs:" << CommitSnapshot.Get().DebugString() << ";";
+        if (HasCommitSnapshot()) {
+            sb << "cs:" << CommitSnapshot.DebugString() << ";aborted:" << IsAborted() << ";";
         }
-        if (InsertWriteId) {
-            sb << "wi:" << (ui64)*InsertWriteId << ";";
-        }
+        sb << "wi:" << (ui64)InsertWriteId << ";";
         return sb;
     }
 
@@ -79,62 +114,73 @@ public:
 
     virtual std::unique_ptr<TPortionInfoConstructor> BuildConstructor(const bool withMetadata) const override;
 
-    TWrittenPortionInfo(TPortionMeta&& meta)
+    TWrittenPortionInfo(TPortionMeta&& meta, TInsertWriteId insertWriteId)
         : TBase(std::move(meta))
+        , InsertWriteId(insertWriteId)
     {
-        //        AFL_VERIFY(!GetMeta().GetTierName());
     }
 
     bool HasCommitSnapshot() const {
-        return CommitSnapshot.Has();
+        return GetState() != EState::Uncommitted;
     }
 
     virtual bool IsCommitted() const override {
-        return CommitSnapshot.Has();
+        return HasCommitSnapshot();
     }
 
-    virtual bool IsAborted() const override;
+    virtual bool IsAborted() const override {
+        return GetState() == EState::Aborted;
+    }
 
     const TSnapshot& GetCommitSnapshotVerified() const {
-        AFL_VERIFY(HasCommitSnapshot());
-        return CommitSnapshot.Get();
-    }
-
-    std::optional<TSnapshot> GetCommitSnapshotOptional() const {
-        return CommitSnapshot.GetOptional();
+        AFL_ENSURE(HasCommitSnapshot())("portionId", GetPortionId());
+        return CommitSnapshot;
     }
 
     TInsertWriteId GetInsertWriteId() const {
-        AFL_VERIFY(!!InsertWriteId);
-        return *InsertWriteId;
+        return InsertWriteId;
     }
 
-    void SetCommitSnapshot(const TSnapshot& value) {
-        AFL_VERIFY(!!InsertWriteId);
-        AFL_VERIFY(!HasCommitSnapshot());
-        AFL_VERIFY(value.Valid());
-        CommitSnapshot.Set(value);
+    void Commit(const TSnapshot& snapshot) {
+        AFL_ENSURE(GetState() == EState::Uncommitted && snapshot.Valid())("snapshot", snapshot);
+        CommitSnapshot = snapshot;
+        State.store(EState::Committed, std::memory_order_release);
     }
 
-    virtual const TSnapshot& RecordSnapshotMin(const std::optional<TSnapshot>& snapshotDefault = std::nullopt) const override {
-        if (CommitSnapshot.Has()) {
-            return CommitSnapshot.Get();
-        } else {
-            AFL_VERIFY(snapshotDefault);
-            return *snapshotDefault;
+    void Abort(const TSnapshot& snapshot) {
+        AFL_ENSURE(GetState() == EState::Uncommitted && snapshot.Valid())("snapshot", snapshot);
+        CommitSnapshot = snapshot;
+        RemoveSnapshot = snapshot;
+        State.store(EState::Aborted, std::memory_order_release);
+    }
+
+    void SetRemoveSnapshot(const TSnapshot& snapshot) override {
+        AFL_ENSURE(GetState() == EState::Committed && snapshot.Valid() && snapshot != CommitSnapshot)
+        ("snapshot", snapshot)("commit", CommitSnapshot);
+        RemoveSnapshot = snapshot;
+        State.store(EState::Removed, std::memory_order_release);
+    }
+
+    const TSnapshot& RecordSnapshotMin(const std::optional<TSnapshot>& snapshotDefault = std::nullopt) const override {
+        if (HasCommitSnapshot()) {
+            return CommitSnapshot;
         }
+        AFL_ENSURE(snapshotDefault)("portionId", GetPortionId());
+        return *snapshotDefault;
     }
 
-    virtual const TSnapshot& RecordSnapshotMax(const std::optional<TSnapshot>& snapshotDefault = std::nullopt) const override {
-        if (CommitSnapshot.Has()) {
-            return CommitSnapshot.Get();
-        } else {
-            AFL_VERIFY(snapshotDefault);
-            return *snapshotDefault;
+    const TSnapshot& RecordSnapshotMax(const std::optional<TSnapshot>& snapshotDefault = std::nullopt) const override {
+        return RecordSnapshotMin(snapshotDefault);
+    }
+
+    bool MayGetForScanAt(const TSnapshot& snapshot) const override {
+        // A scan may need a portion invisible at its snapshot to detect conflicts or read its own writes.
+        const auto state = GetState();
+        if (state == EState::Aborted) {
+            return false;
         }
+        return state != EState::Removed || snapshot < RemoveSnapshot;
     }
-
-    bool MayGetForScanAt(const TSnapshot& snapshot) const override;
 };
 
 /// Ensure that TWrittenPortionInfo can be effectively assigned by moving the value.

@@ -11,8 +11,8 @@
 #include <ydb/core/protos/tx_columnshard.pb.h>
 #include <ydb/core/tx/columnshard/blobs_action/abstract/storage.h>
 #include <ydb/core/tx/columnshard/common/path_id.h>
-#include <ydb/core/tx/columnshard/counters/portion_index.h>
 #include <ydb/core/tx/columnshard/engines/scheme/tiering/tier_info.h>
+#include <ydb/core/tx/columnshard/engines/storage/data_stats/shard_data_stats.h>
 
 #include <ydb/library/accessor/accessor.h>
 
@@ -388,7 +388,7 @@ private:
     NOlap::NDataAccessorControl::TDataAccessorsManagerContainer DataAccessorsManager;
     std::unique_ptr<TTableLoadTimeCounters> LoadTimeCounters;
     YDB_READONLY_DEF(NBackgroundTasks::TControlInterfaceContainer<NOlap::TSchemaObjectsCache>, SchemaObjectsCache);
-    std::shared_ptr<TPortionIndexStats> PortionsStats;
+    std::shared_ptr<TShardDataStats> DataStats;
     ui64 TabletId = 0;
     bool GenerateInternalPathId;
     std::optional<TUnifiedPathId> TabletPathId;
@@ -411,13 +411,12 @@ public:   //IPathIdTranslator
 public:
     TTablesManager(const std::shared_ptr<NOlap::IStoragesManager>& storagesManager,
         const std::shared_ptr<NOlap::NDataAccessorControl::IDataAccessorsManager>& dataAccessorsManager,
-        const std::shared_ptr<TPortionIndexStats>& portionsStats, const ui64 tabletId);
+        const std::shared_ptr<TShardDataStats>& dataStats, const ui64 tabletId);
 
     TConclusion<std::shared_ptr<NOlap::ITableMetadataAccessor>> BuildTableMetadataAccessor(const TString& tablePath,
+        const TSchemeShardLocalPathId externalPathId, const std::optional<NOlap::TSnapshot>& readSnapshot = std::nullopt) const;
+    std::shared_ptr<NOlap::ITableMetadataAccessor> BuildTableMetadataAccessor(const TString& tablePath, const TInternalPathId internalPathId,
         const TSchemeShardLocalPathId externalPathId, const std::optional<NOlap::TSnapshot>& readSnapshot = std::nullopt);
-    TConclusion<std::shared_ptr<NOlap::ITableMetadataAccessor>> BuildTableMetadataAccessor(const TString& tablePath,
-        const TInternalPathId internalPathId, const TSchemeShardLocalPathId externalPathId,
-        const std::optional<NOlap::TSnapshot>& readSnapshot = std::nullopt);
 
     class TSchemaAddress {
     private:
@@ -551,8 +550,6 @@ public:
     void TruncateTablePropose(const TSchemeShardLocalPathId schemeShardLocalPathId);
     void TruncateTableProgress(NIceDb::TNiceDb& db, const NOlap::TSnapshot& version, const TSchemeShardLocalPathId schemeShardLocalPathId);
 
-    NOlap::TSnapshot ResolveReadSnapshot(const TSchemeShardLocalPathId schemeShardLocalPathId, const NOlap::TSnapshot& requestSnapshot) const;
-
     void AddTableInfo(const NKikimr::NColumnShard::TUnifiedPathId unifiedPathId, TTableInfo&& tableInfo);
 
     NOlap::IColumnEngine& MutablePrimaryIndex() const {
@@ -612,7 +609,8 @@ public:
 
     bool InitFromDB(NIceDb::TNiceDb& db);
     void Init(NIceDb::TNiceDb& db, const TSchemeShardLocalPathId tabletSchemeShardLocalPathId, const TTabletStorageInfo* info);
-    bool InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* info);
+    // adds the time of each step to durations, so that a caller can sum them over attempts
+    bool InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* info, TTablesLoadDurations* durations = nullptr);
 
     const TTableInfo& GetTable(const TInternalPathId pathId, const bool withDeleted = false) const;
 
@@ -630,7 +628,7 @@ public:
     bool HasTable(const TInternalPathId pathId, const bool withDeleted = false,
         const std::optional<NOlap::TSnapshot> minReadSnapshot = std::nullopt) const;
     bool IsReadyForStartWrite(const TInternalPathId pathId, const bool withDeleted) const;
-    bool IsReadyForFinishWrite(const TInternalPathId pathId, const NOlap::TSnapshot& minReadSnapshot) const;
+    bool IsTableAvailableAt(const TInternalPathId pathId, const NOlap::TSnapshot& snapshot) const;
     bool HasPreset(const ui32 presetId) const;
 
     void DropTable(const TSchemeShardLocalPathId schemeShardLocalPathId, const TInternalPathId pathId, const NOlap::TSnapshot& version,

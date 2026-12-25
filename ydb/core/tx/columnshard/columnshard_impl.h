@@ -6,6 +6,7 @@
 #include "counters.h"
 #include "defs.h"
 #include "inflight_request_tracker.h"
+#include "snapshot_ordering.h"
 #include "tables_manager.h"
 
 #include "bg_tasks/events/local.h"
@@ -13,6 +14,7 @@
 #include "common/path_id.h"
 #include "counters/columnshard.h"
 #include "counters/counters_manager.h"
+#include "counters/startup_timeline.h"
 #include "data_sharing/destination/events/control.h"
 #include "data_sharing/destination/events/transfer.h"
 #include "data_sharing/manager/sessions.h"
@@ -20,10 +22,14 @@
 #include "data_sharing/modification/events/change_owning.h"
 #include "data_sharing/source/events/control.h"
 #include "data_sharing/source/events/transfer.h"
+#include "engines/reader/transaction/scan_gate.h"
+#include "loading/deferred_portion_loader.h"
 #include "maintenance/cut_history/find_empty_history_intervals.h"
+#include "mediator_time/mediator_time.h"
 #include "normalizer/abstract/abstract.h"
 #include "operations/events.h"
 #include "operations/manager.h"
+#include "operations/write_gate.h"
 #include "resource_subscriber/counters.h"
 #include "resource_subscriber/task.h"
 #include "subscriber/abstract/manager/manager.h"
@@ -138,7 +144,6 @@ class TOperationsManager;
 class TWaitEraseTablesTxSubscriber;
 class TTxBlobsWritingFinished;
 class TTxBlobsWritingFailed;
-class TWriteTasksQueue;
 class TWriteTask;
 class TCommitOperation;
 class IScanSnapshotGuard;
@@ -153,6 +158,7 @@ class TSharingSessionsInitializer;
 class TInFlightReadsInitializer;
 class TSpecialValuesInitializer;
 class TTablesManagerInitializer;
+class TEssentialStatsInitializer;
 class TTiersManagerInitializer;
 }   // namespace NLoading
 
@@ -196,6 +202,8 @@ class TColumnShard: public TActor<TColumnShard>, public NTabletFlatExecutor::TTa
     friend class TEvWriteCommitSecondaryTransactionOperator;
     friend class TEvWriteCommitPrimaryTransactionOperator;
     friend class TTxInit;
+    friend class TTxLoadPortionsBatch;
+    friend class TTxRecalculateEssentialStats;
     friend class TTxCleanupSchemasWithnoData;
     friend class TTxInitSchema;
     friend class TTxUpdateSchema;
@@ -205,6 +213,10 @@ class TColumnShard: public TActor<TColumnShard>, public NTabletFlatExecutor::TTa
     friend class TTxPlanStep;
     friend class TTxWrite;
     friend class TTxBlobsWritingFinished;
+    friend class TWriteBase;
+    friend class TWriteWithLock;
+    friend class TNoTxWrite;
+    friend class TQueuedNoTxWrite;
     friend class TTxBlobsWritingFailed;
     friend class TTxReadBase;
     friend class TTxRead;
@@ -274,8 +286,8 @@ class TColumnShard: public TActor<TColumnShard>, public NTabletFlatExecutor::TTa
     friend class NLoading::TInFlightReadsInitializer;
     friend class NLoading::TSpecialValuesInitializer;
     friend class NLoading::TTablesManagerInitializer;
+    friend class NLoading::TEssentialStatsInitializer;
     friend class NLoading::TTiersManagerInitializer;
-    friend class TWriteTasksQueue;
     friend class TWriteTask;
 
     class TTxProgressTx;
@@ -296,12 +308,14 @@ class TColumnShard: public TActor<TColumnShard>, public NTabletFlatExecutor::TTa
     void Handle(TEvColumnShard::TEvInternalScan::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvMediatorTimecast::TEvRegisterTabletResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvMediatorTimecast::TEvNotifyPlanStep::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvMediatorTimecast::TEvSubscribeReadStepResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvWriteBlobsResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvUpdateChannelApproximateFreeSpace::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvStartCompaction::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvMetadataAccessorsInfo::TPtr& ev, const TActorContext& ctx);
 
     void Handle(NPrivateEvents::NWrite::TEvWritePortionResult::TPtr& ev, const TActorContext& ctx);
+    void Handle(NOlap::TEvPassWriteGate::TPtr& ev, const TActorContext& ctx);
 
     void Handle(TEvPrivate::TEvScanStats::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvReadFinished::TPtr& ev, const TActorContext& ctx);
@@ -310,6 +324,7 @@ class TColumnShard: public TActor<TColumnShard>, public NTabletFlatExecutor::TTa
     void Handle(TEvPrivate::TEvPeriodicWakeup::TPtr& ev, const TActorContext& ctx);
     void Handle(NActors::TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvPingSnapshotsUsage::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvPrefetchPortionsMetadata::TPtr& ev);
 
     void Handle(TEvPrivate::TEvWriteIndex::TPtr& ev, const TActorContext& ctx);
     void Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActorContext& ctx);
@@ -350,7 +365,7 @@ class TColumnShard: public TActor<TColumnShard>, public NTabletFlatExecutor::TTa
 
     void Handle(TEvColumnShard::TEvOverloadUnsubscribe::TPtr& ev, const TActorContext& ctx);
     void Handle(NLongTxService::TEvLongTxService::TEvLockStatus::TPtr& ev, const TActorContext& ctx);
-    void SubscribeLockIfNotAlready(const ui64 lockId, const ui32 lockNodeId) const;
+    const TLockFeatures& RegisterLock(ui64 lockId, std::optional<ui32> lockNodeId);
     [[nodiscard]] bool ProposeTransaction(std::shared_ptr<TCommitOperation> op, const TActorId source, const ui64 cookie);
     void TransactionToAbort(const ui64 lockId);
     void AbortNotProposedTransactions();
@@ -379,6 +394,11 @@ class TColumnShard: public TActor<TColumnShard>, public NTabletFlatExecutor::TTa
     void BecomeBroken(const TActorContext& ctx);
     void TrySwitchToWork(const TActorContext& ctx);
 
+    void StartDeferredPortionLoading(const TActorContext& ctx);
+    void ContinueDeferredPortionLoading(const TActorContext& ctx);
+    void OnPortionsBatchLoaded(TDeferredPortionLoader::TBatch&& batch, const TActorContext& ctx);
+    void OnAllPortionsLoaded(const TActorContext& ctx);
+
     bool IsAnyChannelYellowStop() const {
         return Executor()->GetStats().IsAnyChannelYellowStop;
     }
@@ -403,12 +423,6 @@ public:
         return *Counters.GetTabletCounters();
     }
 
-    ui64 BuildEphemeralTxId() {
-        static TAtomicCounter Counter = 0;
-        static constexpr ui64 shift = (ui64)1 << 47;
-        return shift | Counter.Inc();
-    }
-
     using EOverloadStatus = EOverloadStatus;
     using TOverloadStatus = TOverloadStatus;
 
@@ -426,7 +440,8 @@ public:
     }
 
     inline TRowVersion LastCompleteTxVersion() const {
-        return TRowVersion(LastCompletedTx.GetPlanStep(), LastCompletedTx.GetTxId());
+        const auto snapshot = SnapshotOrdering.GetLastCompletedTx();
+        return TRowVersion(snapshot.GetPlanStep(), snapshot.GetTxId());
     }
 
     ui32 Generation() const {
@@ -438,16 +453,23 @@ public:
     }
 
 private:
+    void DrainWriteQueue(const TActorContext& ctx, const bool isRetryWakeup = false);
+    void FailStartedWrite(const NOlap::TEvPassWriteGate& batch, const NKikimrDataEvents::TEvWriteResult::EStatus status, const TString& reason,
+        const TActorContext& ctx);
+    void FinishFailedWrite(const TWriteOperation& operation);
     void OverloadWriteFail(const EOverloadStatus overloadReason, const NEvWrite::TWriteMeta& writeMeta, const ui64 writeSize, const ui64 cookie,
         std::unique_ptr<NActors::IEventBase>&& event, const TActorContext& ctx);
-    TOverloadStatus ResourcesStatusToOverloadStatus(const NOverload::EResourcesStatus status) const;
-    TOverloadStatus CheckOverloadedImmediate(const TInternalPathId tableId) const;
-    EOverloadStatus CheckOverloadedWait(const TInternalPathId tableId) const;
 
 protected:
     STFUNC(StateInit) {
         TRACE_EVENT(NKikimrServices::TX_COLUMNSHARD);
-        StateInitImpl(ev, SelfId());
+        switch (ev->GetTypeRewrite()) {
+            HFunc(TEvMediatorTimecast::TEvRegisterTabletResult, Handle);
+            HFunc(TEvMediatorTimecast::TEvSubscribeReadStepResult, Handle);
+            HFunc(TEvMediatorTimecast::TEvNotifyPlanStep, Handle);
+            default:
+                StateInitImpl(ev, SelfId());
+        }
     }
 
     STFUNC(StateBroken) {
@@ -469,22 +491,23 @@ protected:
 private:
     std::unique_ptr<TTabletCountersBase> TabletCountersHolder;
     TCountersManager Counters;
-    std::unique_ptr<TWriteTasksQueue> WriteTasksQueue;
+    TStartupTimeline StartupTimeline;
 
+    TMediatorTime MediatorTime;
+    TSnapshotOrdering SnapshotOrdering{ MediatorTime };
     std::unique_ptr<TTxController> ProgressTxController;
     std::unique_ptr<TOperationsManager> OperationsManager;
     std::shared_ptr<NOlap::NDataSharing::TSessionsManager> SharingSessionsManager;
     std::shared_ptr<NOlap::IStoragesManager> StoragesManager;
     std::shared_ptr<NOlap::NBackground::TSessionsManager> BackgroundSessionsManager;
     std::shared_ptr<NOlap::NDataLocks::TManager> DataLocksManager;
+    std::shared_ptr<TShardDataStats> DataStats;
 
     ui64 PrioritizationClientId = 0;
 
     using TSchemaPreset = TSchemaPreset;
     using TTableInfo = TTableInfo;
 
-    const TMonotonic CreateInstant = TMonotonic::Now();
-    std::optional<TMonotonic> StartInstant;
     bool IsTxInitFinished = false;
 
     ui64 CurrentSchemeShardId = 0;
@@ -492,19 +515,13 @@ private:
     // Per-path SeqNo tracking for path-specific schema operations (DropTable, CopyTable, MoveTable). In-memory only (not persisted)
     THashMap<TSchemeShardLocalPathId, TMessageSeqNo> LastSchemaSeqNoByPath;
     std::optional<NKikimrSubDomains::TProcessingParams> ProcessingParams;
-    ui64 LastPlannedStep = 0;
-    ui64 LastPlannedTxId = 0;
     NOlap::TSnapshot LastCleanupSnapshot = NOlap::TSnapshot::Zero();
-    NOlap::TSnapshot LastCompletedTx = NOlap::TSnapshot::Zero();
     ui64 LastExportNo = 0;
     THashMap<TSchemeShardLocalPathId, NKikimrTxColumnShard::TCompletedBackupTransaction> LastCompletedBackupTransactions;
     THashMap<ui64, NKikimrTxColumnShard::TCompletedBackupTransaction> LastCompletedBackupTransactionsByTxId;   // TxId -> BackupTransaction
     ui64 StatsReportRound = 0;
     TString OwnerPath;
 
-    TMediatorTimecastEntry::TCPtr MediatorTimeCastEntry;
-    bool MediatorTimeCastRegistered = false;
-    TSet<ui64> MediatorTimeCastWaitingSteps;
     const TDuration PeriodicWakeupActivationPeriod;
     TDuration FailActivationDelay = TDuration::Seconds(1);
     const TDuration StatsReportInterval;
@@ -531,9 +548,12 @@ private:
     ui64 InProgressTxId = 0;
     bool ProgressTxScheduled = false;
     THashMap<ui64, TInstant> ScanTxInFlight;
-    TMultiMap<NOlap::TSnapshot, TEvDataShard::TEvKqpScan::TPtr> WaitingScans;
+    NOlap::NReader::TScanGate ScanGate;
+    std::optional<TWriteGate> WriteGate;
+    TDeferredPortionLoader DeferredPortionLoader;
     TBackgroundController BackgroundController;
     std::unique_ptr<TFindEmptyHistoryIntervals> FindEmptyHistoryIntervals;
+    std::optional<ui32> FirstGCBarrierGeneration;
     TSettings Settings;
     TLimits Limits;
     NOlap::TNormalizationController NormalizerController;
@@ -559,26 +579,22 @@ private:
     ui32 JitterIntervalMS = 200;
     ui32 BaseStatsEvInflight = 0;
     ui32 ExecutorStatsEvInflight = 0;
-    void TryRegisterMediatorTimeCast();
-    void UnregisterMediatorTimeCast();
+    void TryMakeMediatorTimeReady(const TActorContext& ctx);
+    void OnMediatorTimeReady();
+    void OnPlanStepAdvanced(const TActorContext& ctx);
 
-    bool WaitPlanStep(ui64 step);
-    void SendWaitPlanStep(ui64 step);
+    void WaitForScanPlanStep(ui64 step);
+    [[nodiscard]] bool WaitForPlanStep(ui64 step, const TActorContext& ctx);
+
     void RescheduleWaitingReads();
-    NOlap::TSnapshot GetMaxReadVersion() const;
-    NOlap::TSnapshot GetMaxReadVersionForSchema(const ui64 schemaVersion) const;
     void PublishMinSnapshotForNewScans(const IScanSnapshotGuard& guard) const;
     NOlap::TSnapshot GetMinSnapshotForNewReads() const;
     bool MayStartScanAt(const NOlap::TSnapshot& snapshot, const NColumnShard::TSchemeShardLocalPathId& schemeShardLocalPathId) const;
     std::unique_ptr<NOlap::ISnapshotHolders> GetSnapshotHolders() const;
-    ui64 GetOutdatedStep() const;
 
-    TDuration GetTxCompleteLag() const {
-        ui64 mediatorTime = MediatorTimeCastEntry ? MediatorTimeCastEntry->Get(TabletID()) : 0;
-        return ProgressTxController->GetTxCompleteLag(mediatorTime);
-    }
+    TDuration GetTxCompleteLag() const;
 
-    void EnqueueBackgroundActivities(const bool periodic = false);
+    void EnqueueBackgroundActivities();
     virtual void Enqueue(STFUNC_SIG) override;
 
     void UpdateSchemaSeqNo(const TMessageSeqNo& seqNo, NTabletFlatExecutor::TTransactionContext& txc);
@@ -617,9 +633,9 @@ private:
     void SetupCleanupSchemas();
     void SetupGC();
 
-    void UpdateIndexCounters();
-    void UpdateResourceMetrics(const TActorContext& ctx, const TUsage& usage);
-    ui64 MemoryUsage() const;
+    void PublishShardCounters();
+    void PublishTabletResourceUsage(const TActorContext& ctx);
+    ui64 GetMemoryUsage() const override;
 
     void SendPeriodicStats(bool);
     void ScheduleBaseStatistics();
@@ -627,12 +643,6 @@ private:
 
     void FillOlapStats(const TActorContext& ctx, std::unique_ptr<TEvDataShard::TEvPeriodicTableStats>& ev, IExecutor* executor);
     void FillColumnTableStats(const TActorContext& ctx, std::unique_ptr<TEvDataShard::TEvPeriodicTableStats>& ev, IExecutor* executor);
-
-    // We assume that all the blob storage groups for a database have the same layout (erasure, etc.)
-    std::optional<NKikimr::TBlobStorageGroupType> BlobStorageLayout;
-    const std::optional<NKikimr::TBlobStorageGroupType>& GetBlobStorageLayout();
-
-    ui64 NormalizeSmallBlobsCount(const ui64 rawCount);
 
 public:
     ui64 TabletTxCounter = 0;
@@ -646,28 +656,9 @@ public:
     }
 
     void OnFirstGC(ui32 completedBarrierGeneration, const TActorContext& ctx);
+    void TryStartFindEmptyHistoryIntervals(const TActorContext& ctx);
 
     void EnqueueProgressTx(const TActorContext& ctx, const ui64 continueTxId = 0);
-
-    NOlap::TSnapshot GetLastTxSnapshot() const {
-        return NOlap::TSnapshot(LastPlannedStep, LastPlannedTxId);
-    }
-
-    NOlap::TSnapshot GetOutdatedSnapshot() const {
-        return NOlap::TSnapshot::MaxForPlanStep(GetOutdatedStep());
-    }
-
-    // NoTxWrites may be visible sometimes to current reads. It is a bug, and we are going to fix it
-    // someday https://github.com/ydb-platform/ydb/issues/32061
-    NOlap::TSnapshot GetSnapshotForNoTxWrites() const {
-        return GetOutdatedSnapshot();
-    }
-
-    // Internal write MUST NOT be visible to current reads, so we must commit them strictly after
-    // the youngest possible read snapshot.
-    NOlap::TSnapshot GetCurrentSnapshotForInternalModification() const {
-        return NOlap::TSnapshot::MaxForPlanStep(GetOutdatedStep() + 1);
-    }
 
     const std::shared_ptr<NOlap::NDataSharing::TSessionsManager>& GetSharingSessionsManager() const {
         return SharingSessionsManager;
@@ -696,6 +687,10 @@ public:
         return TablesManager.MutablePrimaryIndexAsVerified<T>();
     }
 
+    const TSnapshotOrdering& GetSnapshotOrdering() const {
+        return SnapshotOrdering;
+    }
+
     TTxController& GetProgressTxController() const {
         AFL_VERIFY(ProgressTxController);
         return *ProgressTxController;
@@ -706,16 +701,13 @@ public:
         return *OperationsManager;
     }
 
+    TWriteGate& GetWriteGate() {
+        AFL_VERIFY(WriteGate);
+        return *WriteGate;
+    }
+
     bool HasIndex() const {
         return !!TablesManager.GetPrimaryIndex();
-    }
-
-    NOlap::TSnapshot GetLastPlannedSnapshot() const {
-        return NOlap::TSnapshot(LastPlannedStep, LastPlannedTxId);
-    }
-
-    NOlap::TSnapshot GetLastCompletedTx() const {
-        return LastCompletedTx;
     }
 
     const std::shared_ptr<NOlap::NBackground::TSessionsManager>& GetBackgroundSessionsManager() const {

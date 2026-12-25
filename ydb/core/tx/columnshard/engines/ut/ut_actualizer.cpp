@@ -1,9 +1,14 @@
+#include <ydb/core/testlib/basics/appdata.h>
+#include <ydb/core/testlib/basics/runtime.h>
+#include <ydb/core/tx/columnshard/data_locks/locks/list.h>
 #include <ydb/core/tx/columnshard/data_locks/manager/manager.h>
 #include <ydb/core/tx/columnshard/engines/changes/actualization/construction/context.h>
+#include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
 #include <ydb/core/tx/columnshard/engines/scheme/versions/versioned_index.h>
 #include <ydb/core/tx/columnshard/engines/storage/actualizer/scheme/scheme.h>
 #include <ydb/core/tx/columnshard/engines/storage/actualizer/tiering/tiering.h>
+#include <ydb/core/tx/columnshard/engines/storage/data_stats/shard_data_stats.h>
 #include <ydb/core/tx/columnshard/test_helper/portion_test_helper.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -22,16 +27,20 @@ const TString Tier2 = NColumnShard::NTiers::TExternalStorageId("/Root/tier2").Ge
 const TDuration Tier1EvictAfter = TDuration::Hours(1);
 const TDuration Tier2EvictAfter = TDuration::Hours(2);
 
-TIndexInfo MakeTestIndexInfo(const std::shared_ptr<TSchemaObjectsCache>& cache, const ui64 version, const bool schemeNeedActualization,
-    const bool tieringNeedActualization = false) {
+NKikimrSchemeOp::TColumnTableSchema MakeTestSchema(const ui64 version, const bool schemeNeedActualization, const bool tieringNeedActualization) {
     NKikimrSchemeOp::TColumnTableSchema proto;
     *proto.MutableColumns()->Add() = NArrow::NTest::TTestColumn("pk", NScheme::TTypeInfo(NScheme::NTypeIds::Uint64)).CreateColumn(PkColumnId);
     proto.AddKeyColumnNames("pk");
     proto.SetVersion(version);
     proto.MutableOptions()->SetSchemeNeedActualization(schemeNeedActualization);
     proto.MutableOptions()->SetTieringNeedActualization(tieringNeedActualization);
+    return proto;
+}
 
-    auto result = TIndexInfo::BuildFromProto(version, proto, TTestStoragesManager::GetInstance(), cache);
+TIndexInfo MakeTestIndexInfo(const std::shared_ptr<TSchemaObjectsCache>& cache, const ui64 version, const bool schemeNeedActualization,
+    const bool tieringNeedActualization = false) {
+    auto result = TIndexInfo::BuildFromProto(
+        version, MakeTestSchema(version, schemeNeedActualization, tieringNeedActualization), TTestStoragesManager::GetInstance(), cache);
     UNIT_ASSERT(result);
     return std::move(*result);
 }
@@ -60,7 +69,7 @@ public:
     TTestEnv()
         : Controller(std::make_shared<TController>())
     {
-        VersionedIndex.AddIndex(TSnapshot(1, 1), Cache->UpsertIndexInfo(MakeTestIndexInfo(Cache, 1, false)));
+        VersionedIndex.AddIndex(TSnapshot(1, 1), Cache->GetOrInsertIndexInfo(MakeTestIndexInfo(Cache, 1, false)));
         Actualizer.emplace(TestPathId, VersionedIndex, Storages);
     }
 
@@ -114,7 +123,7 @@ public:
 
     void SetTieringNeedActualization(const bool enabled) {
         const ui64 version = VersionedIndex.GetLastSchema()->GetVersion() + 1;
-        VersionedIndex.AddIndex(TSnapshot(version, 1), Cache->UpsertIndexInfo(MakeTestIndexInfo(Cache, version, false, enabled)));
+        VersionedIndex.AddIndex(TSnapshot(version, 1), Cache->GetOrInsertIndexInfo(MakeTestIndexInfo(Cache, version, false, enabled)));
         Actualizer->RefreshScheme(TAddExternalContext(TestStart, Portions));
     }
 
@@ -141,8 +150,8 @@ private:
 
 public:
     TSchemeTestEnv() {
-        VersionedIndex.AddIndex(TSnapshot(1, 1), Cache->UpsertIndexInfo(MakeTestIndexInfo(Cache, 1, false)));
-        VersionedIndex.AddIndex(TSnapshot(2, 1), Cache->UpsertIndexInfo(MakeTestIndexInfo(Cache, 2, true)));
+        VersionedIndex.AddIndex(TSnapshot(1, 1), Cache->GetOrInsertIndexInfo(MakeTestIndexInfo(Cache, 1, false)));
+        VersionedIndex.AddIndex(TSnapshot(2, 1), Cache->GetOrInsertIndexInfo(MakeTestIndexInfo(Cache, 2, true)));
         Actualizer.emplace(TestPathId, VersionedIndex);
     }
 
@@ -209,6 +218,32 @@ Y_UNIT_TEST_SUITE(TTieringProcessContextTests) {
 // ends up under are computed at different instants and need not match. That is why the caller's per-queue check
 // cannot stand in for the check above.
 Y_UNIT_TEST_SUITE(TTieringActualizerTests) {
+    Y_UNIT_TEST(DeferredBatchQueuesCompactedPortionForEviction) {
+        TTestBasicRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        runtime.AdvanceCurrentTime(TDuration::Hours(3));
+        const auto tabletActor = runtime.AllocateEdgeActor();
+        const auto tasks = runtime.RunCall([&] {
+            NKikimrTxColumnShard::TSchemaPresetVersionInfo version;
+            version.SetId(1);
+            *version.MutableSchema() = MakeTestSchema(1, false, false);
+            auto* planner = version.MutableSchema()->MutableOptions()->MutableCompactionPlannerConstructor();
+            planner->SetClassName("lc-buckets");
+            planner->MutableLCBuckets()->AddLevels()->SetClassName("Zero");
+
+            const auto storages = TTestStoragesManager::GetInstance();
+            TColumnEngineForLogs engine(1, std::make_shared<TSchemaObjectsCache>(),
+                std::make_shared<NDataAccessorControl::TActorAccessorsManager>(tabletActor), storages, TSnapshot(1, 1), 1,
+                IColumnEngine::TSchemaVersionView(version), std::make_shared<NColumnShard::TShardDataStats>(storages, 1));
+            engine.RegisterTableToLoad(TestPathId);
+            engine.OnTieringModified(MakeTestTiering(), TestPathId);
+            auto portion = NTest::MakeTestCompactedPortion(TestPathId, TestPortionId, 1, 10, 10, TSnapshot(1, 1), std::nullopt);
+            engine.AddPortionsLoadedInBatch(TestPathId, { portion }, TLoadedKeyRanges::BuildEverything());
+            return engine.StartTtl({}, std::make_shared<NDataLocks::TManager>(), MemoryLimit).size();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(tasks, 1);
+    }
+
     Y_UNIT_TEST(PrefixChangesMoveExistingPortionsWhenActualizationEnabled) {
         using NColumnShard::NTiers::TExternalStorageId;
         const std::vector<std::optional<TString>> prefixes = { std::nullopt, TString(), TString("old/data"), TString("new/data") };

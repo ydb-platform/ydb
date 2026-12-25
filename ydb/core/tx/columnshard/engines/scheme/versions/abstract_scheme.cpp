@@ -37,14 +37,6 @@ std::shared_ptr<arrow::Field> ISnapshotSchema::GetFieldByColumnIdOptional(const 
     return GetFieldByIndex(GetFieldIndex(columnId));
 }
 
-std::set<ui32> ISnapshotSchema::GetPkColumnsIds() const {
-    std::set<ui32> result;
-    for (auto&& field : GetIndexInfo().GetReplaceKey()->fields()) {
-        result.emplace(GetColumnId(field->name()));
-    }
-    return result;
-}
-
 TConclusion<std::shared_ptr<NArrow::TGeneralContainer>> ISnapshotSchema::NormalizeBatch(
     const ISnapshotSchema& dataSchema, const std::shared_ptr<NArrow::TGeneralContainer>& batch, const std::set<ui32>& restoreColumnIds) const {
     AFL_VERIFY(dataSchema.GetSnapshot() <= GetSnapshot());

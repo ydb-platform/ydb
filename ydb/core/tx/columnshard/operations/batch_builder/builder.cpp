@@ -17,6 +17,38 @@
 
 namespace NKikimr::NOlap {
 
+namespace {
+
+using EReadMode = TEvColumnShard::TEvInternalScan::EReadMode;
+
+EReadMode GetInternalScanMode(const NEvWrite::EModificationType modificationType, const NArrow::TContainerWithIndexes<arrow::RecordBatch>& batch,
+    const TWritingContext& context) {
+    const auto rowsMode = context.GetNoTxWrite() ? EReadMode::RowsOnly : EReadMode::RowsAndConflicts;
+    switch (modificationType) {
+        case NEvWrite::EModificationType::Upsert:
+            if (!context.GetActualSchema()->GetAbsentFields(batch.GetContainer()->schema()).empty()) {
+                return rowsMode;
+            }
+            break;
+        case NEvWrite::EModificationType::Insert:
+        case NEvWrite::EModificationType::UpsertIncrement:
+        case NEvWrite::EModificationType::Increment:
+        case NEvWrite::EModificationType::Update:
+            return rowsMode;
+        case NEvWrite::EModificationType::Replace:
+        case NEvWrite::EModificationType::Delete:
+            break;
+    }
+
+    // A snapshot-isolated blind write must detect writes committed after its snapshot.
+    if (context.IsSnapshotIsolated()) {
+        return EReadMode::ConflictsOnly;
+    }
+    return EReadMode::NoScan;
+}
+
+}   // namespace
+
 ui64 GetMaxRowSizeBytes() {
     if (!HasAppData()) {
         return NKikimrConfig::TColumnShardConfig::default_instance().GetMaxRowSizeBytes();
@@ -110,71 +142,67 @@ void TBuildBatchesTask::DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) {
             NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass::Request);
         return;
     }
+    if (Context.GetPassWriteGate()) {
+        NArrow::TSimpleRow minKey(
+            NArrow::TColumnOperator().VerifyIfAbsent().Extract(batch.GetContainer(), Context.GetActualSchema()->GetPKColumnNames()), 0);
+        const bool needsInternalScan = GetInternalScanMode(WriteData.GetWriteMeta().GetModificationType(), batch, Context) != EReadMode::NoScan;
+        TActorContext::AsActorContext().Send(Context.GetTabletActorId(),
+            new TEvPassWriteGate(std::move(WriteData), std::move(batch), Context, std::move(minKey), needsInternalScan));
+        return;
+    }
+    StartWritingPreparedBatch(std::move(WriteData), batch, Context);
+}
 
-    std::shared_ptr<IMerger> merger;
-    bool readOnlyConflicts = false;
-    auto handleReplace = [&]() -> bool {
-        if (Context.GetNoTxWrite()) {
-            NActors::TActivationContext::ActorSystem()->Send(Context.GetBufferizationPortionsActorId(),
+void StartWritingPreparedBatch(
+    NEvWrite::TWriteData&& writeData, const NArrow::TContainerWithIndexes<arrow::RecordBatch>& batch, const TWritingContext& context) {
+    const NEvWrite::EModificationType modificationType = writeData.GetWriteMeta().GetModificationType();
+    const auto readMode = GetInternalScanMode(modificationType, batch, context);
+    if (readMode == EReadMode::NoScan) {
+        if (context.GetNoTxWrite()) {
+            NActors::TActivationContext::ActorSystem()->Send(context.GetBufferizationPortionsActorId(),
                 new NWritingPortions::TEvAddInsertedDataToBuffer(
-                    std::make_shared<NEvWrite::TWriteData>(WriteData), batch, std::make_shared<TWritingContext>(Context)));
-            return false;
-        } else if (Context.IsSnapshotIsolated()) {
-            merger = std::make_shared<TInsertMerger>(batch, Context.GetActualSchema());
-            readOnlyConflicts = true;
-            return true;
+                    std::make_shared<NEvWrite::TWriteData>(writeData), batch, std::make_shared<TWritingContext>(context)));
         } else {
             std::shared_ptr<NConveyor::ITask> task =
-                std::make_shared<NOlap::TBuildSlicesTask>(std::move(WriteData), batch.GetContainer(), Context);
+                std::make_shared<NOlap::TBuildSlicesTask>(std::move(writeData), batch.GetContainer(), context);
             NConveyorComposite::TInsertServiceOperator::SendTaskToExecute(task);
-            return false;
         }
-    };
-    switch (WriteData.GetWriteMeta().GetModificationType()) {
+        return;
+    }
+    std::shared_ptr<IMerger> merger;
+    switch (modificationType) {
         case NEvWrite::EModificationType::Upsert: {
             const std::vector<std::shared_ptr<arrow::Field>> defaultFields =
-                Context.GetActualSchema()->GetAbsentFields(batch.GetContainer()->schema());
+                context.GetActualSchema()->GetAbsentFields(batch.GetContainer()->schema());
             if (defaultFields.empty()) {
-                auto proceed = handleReplace();
-                if (proceed) {
-                    break;
-                } else {
-                    return;
-                }
+                merger = std::make_shared<TInsertMerger>(batch, context.GetActualSchema());
             } else {
-                auto insertionConclusion = Context.GetActualSchema()->CheckColumnsDefault(defaultFields);
-                auto conclusion = Context.GetActualSchema()->BuildDefaultBatch(Context.GetActualSchema()->GetIndexInfo().ArrowSchema(), 1, true);
+                auto insertionConclusion = context.GetActualSchema()->CheckColumnsDefault(defaultFields);
+                auto conclusion = context.GetActualSchema()->BuildDefaultBatch(context.GetActualSchema()->GetIndexInfo().ArrowSchema(), 1, true);
                 AFL_VERIFY(!conclusion.IsFail())("error", conclusion.GetErrorMessage());
                 auto batchDefault = conclusion.DetachResult();
                 NArrow::NMerger::TSortableBatchPosition pos(
                     batchDefault, 0, batchDefault->schema()->field_names(), batchDefault->schema()->field_names(), false);
                 merger = std::make_shared<TUpdateMerger>(
-                    batch, Context.GetActualSchema(), insertionConclusion.IsSuccess() ? "" : insertionConclusion.GetErrorMessage(), pos);
-                break;
+                    batch, context.GetActualSchema(), insertionConclusion.IsSuccess() ? "" : insertionConclusion.GetErrorMessage(), pos);
             }
+            break;
         }
-        case NEvWrite::EModificationType::Insert: {
-            merger = std::make_shared<TInsertMerger>(batch, Context.GetActualSchema());
+        case NEvWrite::EModificationType::Insert:
+        case NEvWrite::EModificationType::Replace:
+        case NEvWrite::EModificationType::Delete: {
+            merger = std::make_shared<TInsertMerger>(batch, context.GetActualSchema());
             break;
         }
         case NEvWrite::EModificationType::UpsertIncrement:
         case NEvWrite::EModificationType::Increment:
         case NEvWrite::EModificationType::Update: {
-            merger = std::make_shared<TUpdateMerger>(batch, Context.GetActualSchema(), "");
+            merger = std::make_shared<TUpdateMerger>(batch, context.GetActualSchema(), "");
             break;
-        }
-        case NEvWrite::EModificationType::Replace:
-        case NEvWrite::EModificationType::Delete: {
-            auto proceed = handleReplace();
-            if (proceed) {
-                break;
-            } else {
-                return;
-            }
         }
     }
     std::shared_ptr<NDataReader::IRestoreTask> task =
-        std::make_shared<NOlap::TModificationRestoreTask>(std::move(WriteData), merger, batch, Context, readOnlyConflicts);
+        std::make_shared<NOlap::TModificationRestoreTask>(std::move(writeData), merger, batch, context, readMode);
     NActors::TActivationContext::AsActorContext().Register(new NDataReader::TActor(task));
 }
 

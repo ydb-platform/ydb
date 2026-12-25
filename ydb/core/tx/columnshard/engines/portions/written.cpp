@@ -10,20 +10,17 @@ namespace NKikimr::NOlap {
 void TWrittenPortionInfo::DoSaveMetaToDatabase(const std::vector<TUnifiedBlobId>& blobIds, NIceDb::TNiceDb& db) const {
     auto metaProto = GetMeta().SerializeToProto(blobIds, NPortion::EProduced::INSERTED);
     using IndexPortions = NColumnShard::Schema::IndexPortions;
-    const auto removeSnapshot = GetRemoveSnapshotOptional();
-    const auto commitSnapshot = GetCommitSnapshotOptional();
-    AFL_VERIFY(InsertWriteId);
+    const auto state = GetState();
+    const auto commit = state == EState::Uncommitted ? TSnapshot::Zero() : CommitSnapshot;
+    const auto removed = HasRemoval(state) ? RemoveSnapshot : TSnapshot::Zero();
     db.Table<IndexPortions>()
         .Key(GetPathId().GetRawValue(), GetPortionId())
         .Update(NIceDb::TUpdate<IndexPortions::SchemaVersion>(GetSchemaVersionVerified()),
             NIceDb::TUpdate<IndexPortions::ShardingVersion>(GetShardingVersionDef(0)),
-            NIceDb::TUpdate<IndexPortions::CommitPlanStep>(commitSnapshot ? commitSnapshot->GetPlanStep() : 0),
-            NIceDb::TUpdate<IndexPortions::CommitTxId>(commitSnapshot ? commitSnapshot->GetTxId() : 0),
-            NIceDb::TUpdate<IndexPortions::InsertWriteId>((ui64)*InsertWriteId),
-            NIceDb::TUpdate<IndexPortions::XPlanStep>(removeSnapshot ? removeSnapshot->GetPlanStep() : 0),
-            NIceDb::TUpdate<IndexPortions::XTxId>(removeSnapshot ? removeSnapshot->GetTxId() : 0),
-            NIceDb::TUpdate<IndexPortions::MinSnapshotPlanStep>(1), NIceDb::TUpdate<IndexPortions::MinSnapshotTxId>(1),
-            NIceDb::TUpdate<IndexPortions::Metadata>(metaProto.SerializeAsString()));
+            NIceDb::TUpdate<IndexPortions::CommitPlanStep>(commit.GetPlanStep()), NIceDb::TUpdate<IndexPortions::CommitTxId>(commit.GetTxId()),
+            NIceDb::TUpdate<IndexPortions::InsertWriteId>((ui64)InsertWriteId), NIceDb::TUpdate<IndexPortions::XPlanStep>(removed.GetPlanStep()),
+            NIceDb::TUpdate<IndexPortions::XTxId>(removed.GetTxId()), NIceDb::TUpdate<IndexPortions::MinSnapshotPlanStep>(1),
+            NIceDb::TUpdate<IndexPortions::MinSnapshotTxId>(1), NIceDb::TUpdate<IndexPortions::Metadata>(metaProto.SerializeAsString()));
 }
 
 std::unique_ptr<TPortionInfoConstructor> TWrittenPortionInfo::BuildConstructor(const bool withMetadata) const {
@@ -32,8 +29,8 @@ std::unique_ptr<TPortionInfoConstructor> TWrittenPortionInfo::BuildConstructor(c
 
 void TWrittenPortionInfo::FillDefaultColumn(NAssembling::TColumnAssemblingInfo& column, const std::optional<TSnapshot>& defaultSnapshot) const {
     TSnapshot defaultSnapshotLocal = TSnapshot::Max();
-    if (CommitSnapshot.Has()) {
-        defaultSnapshotLocal = CommitSnapshot.Get();
+    if (HasCommitSnapshot()) {
+        defaultSnapshotLocal = CommitSnapshot;
     } else if (defaultSnapshot) {
         defaultSnapshotLocal = *defaultSnapshot;
     }
@@ -58,29 +55,8 @@ void TWrittenPortionInfo::FillDefaultColumn(NAssembling::TColumnAssemblingInfo& 
     }
 }
 
-bool TWrittenPortionInfo::DoIsVisible(const TSnapshot& snapshot, const bool checkCommitSnapshot) const {
-    if (!checkCommitSnapshot) {
-        return true;
-    }
-    if (CommitSnapshot.Has()) {
-        return CommitSnapshot.Get() <= snapshot;
-    } else {
-        return false;
-    }
-}
-
-bool TWrittenPortionInfo::IsAborted() const {
-    return HasRemoveSnapshot() && HasCommitSnapshot() && GetRemoveSnapshotVerified() <= GetCommitSnapshotVerified();
-}
-
-bool TWrittenPortionInfo::MayGetForScanAt(const TSnapshot& snapshot) const {
-    // aborted portion, in fact, never existed, so there is no point to take it for scan
-    return !IsAborted() && !IsRemovedFor(snapshot);
-}
-
 void TWrittenPortionInfo::CommitToDatabase(IDbWrapper& wrapper) {
-    AFL_VERIFY(HasCommitSnapshot());
-    wrapper.CommitPortion(*this, CommitSnapshot.Get());
+    wrapper.CommitPortion(*this, GetCommitSnapshotVerified());
 }
 
 }   // namespace NKikimr::NOlap

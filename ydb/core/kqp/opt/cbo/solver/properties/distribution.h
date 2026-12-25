@@ -183,7 +183,8 @@ public:
     // exchange. All choices enforce the same ON predicates, so every inner
     // join choice inherits the FDs from all those edges, even on a cycle.
     template <class TCut, class F>
-    void Bind(const TCut& cut, EJoinAlgoType algo, F visit) const {
+    void Bind(const TCut& cut, TJoinImplementation implementation, F visit) const {
+        const auto algo = implementation.Algo;
         auto rule = Bind(cut.Edge(), algo);
         if (cut.Size() == 1) {
             visit(rule);

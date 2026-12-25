@@ -150,6 +150,85 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         UNIT_ASSERT_VALUES_EQUAL(sink.Cuts, 35);
     }
 
+    Y_UNIT_TEST(BroadcastAfterGroupingBuildKeys) {
+        struct TDistinctProvider : TProvider {
+            double GroupCost = 0.;
+            TConstArrayRef<TJoinImplementation> AdditionalJoinImplementations(EJoinKind kind) const override {
+                if (kind != LeftSemi) {
+                    return {};
+                }
+                static constexpr TJoinImplementation choices[] = {{EJoinAlgoType::MapJoin, EJoinPreparation::DistinctRightKeys}};
+                return choices;
+            }
+
+            bool IsJoinApplicable(const TJoinPlan&, const TJoinPlan& right, const TJoinKeyList&,
+                                  const TJoinKeyList&, EJoinAlgoType algo, EJoinKind) override {
+                return algo == EJoinAlgoType::GraceJoin || (algo == EJoinAlgoType::MapJoin && right->Stats.Nrows < 10);
+            }
+
+            void WithPreparedInputs(TJoinImplementation impl, EJoinKind, TJoinInput left, TJoinInput right,
+                                    TVisitInputs visit) const override {
+                UNIT_ASSERT(impl.Preparation == EJoinPreparation::DistinctRightKeys);
+                UNIT_ASSERT_VALUES_EQUAL(right.Keys[0].RelName, "b");
+                auto grouped = right.Plan.Stats;
+                grouped.Nrows = 2;
+                grouped.Cost += GroupCost;
+                visit(left.Plan.Stats, grouped);
+            }
+        } provider;
+
+        TGraph graph;
+        // Reverse vertex order to exercise the oriented cut passed to the implementation.
+        auto b = std::make_shared<TRelOptimizerNode>("b", TOptimizerStatistics(BaseTable, 100));
+        graph.AddNode(b);
+        graph.AddNode(std::make_shared<TRelOptimizerNode>("a", TOptimizerStatistics(BaseTable, 20)));
+        graph.AddEdge({TSet(2), TSet(1), LeftSemi, false, false, false, {{"a", "x"}}, {{"b", "y"}}});
+        auto fsm = AssignShuffleOrderings(graph);
+        for (bool distribution : {false, true}) {
+            auto solve = [&](double groupCost, const TOptimizerHints& hints = {}) {
+                provider.GroupCost = groupCost;
+                return distribution
+                    ? TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve(hints)
+                    : TPropertyJoinSolver(graph, provider, Timeout).Solve(hints);
+            };
+            const auto best = solve(10.);
+            UNIT_ASSERT(best->Implementation.Algo == EJoinAlgoType::MapJoin);
+            UNIT_ASSERT_VALUES_EQUAL(best->Stats.Cost, 54.);
+            const auto tree = ConvertFromInternal(best, distribution, &fsm.FDStorage);
+            AddMissingConditions(graph, tree);
+            UNIT_ASSERT(tree->Preparation == EJoinPreparation::DistinctRightKeys);
+            UNIT_ASSERT(tree->JoinType == LeftSemi && tree->RightArg == b);
+            UNIT_ASSERT_VALUES_EQUAL(b->Stats.Nrows, 100.);
+            UNIT_ASSERT_VALUES_EQUAL(b->Stats.Cost, 0.);
+
+            const auto direct = solve(1000.);
+            UNIT_ASSERT(direct->Implementation.Algo == EJoinAlgoType::GraceJoin);
+            UNIT_ASSERT(direct->Implementation.Preparation == EJoinPreparation::None);
+            const auto hinted = solve(10., TOptimizerHints::Parse("JoinType(a b Shuffle)"));
+            UNIT_ASSERT(hinted->Implementation.Algo == EJoinAlgoType::GraceJoin);
+            const auto estimated = solve(10., TOptimizerHints::Parse("Rows(a b # 15) Bytes(a b # 120)"));
+            UNIT_ASSERT(estimated->Implementation.Preparation == EJoinPreparation::DistinctRightKeys);
+            UNIT_ASSERT_VALUES_EQUAL(estimated->Stats.Nrows, 15.);
+            UNIT_ASSERT_VALUES_EQUAL(estimated->Stats.ByteSize, 120.);
+        }
+
+        // A is partitioned on z. Grace on x costs 360, while grouping B
+        // and broadcasting it costs 370. Keeping A.z saves a 20-row exchange
+        // when joining with C, so the more expensive child wins overall.
+        graph.AddNode(std::make_shared<TRelOptimizerNode>("c", TOptimizerStatistics(BaseTable, 200)));
+        graph.AddEdge({TSet(3), TSet(4), InnerJoin, false, false, false, {{"a", "z"}}, {{"c", "z"}}});
+        auto parentFsm = AssignShuffleOrderings(graph);
+        graph.GetNodes()[1].RelationOptimizerNode->Stats.LogicalOrderings =
+            parentFsm.CreateState(graph.GetEdge(2).LeftJoinKeysShuffleOrderingIdx);
+        provider.GroupCost = 326.;
+        const auto best = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(parentFsm)).Solve();
+        const auto child = std::static_pointer_cast<TJoinOptimizerNodeInternal>(best->LeftArg);
+        UNIT_ASSERT(child->Implementation.Preparation == EJoinPreparation::DistinctRightKeys);
+        UNIT_ASSERT_VALUES_EQUAL(child->Stats.Cost, 370.);
+        UNIT_ASSERT_VALUES_EQUAL(best->Stats.Cost, 1790.);
+        UNIT_ASSERT(best->ShuffleLeftSideByOrderingIdx == TJoinOptimizerNodeInternal::DontShuffle);
+    }
+
     Y_UNIT_TEST(PartitioningCanPayForItselfAtTheParent) {
         TGraph graph;
         graph.AddNode(std::make_shared<TRelOptimizerNode>("a", TOptimizerStatistics(BaseTable, 20)));
@@ -260,7 +339,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
                 bool Covers(TState, TState) const { return true; }
             } Left, Right;
 
-            void Bind(const TJoinCut<TSet>::TOrientation& cut, EJoinAlgoType, std::function<void(const TFilter&)> visit) const {
+            void Bind(const TJoinCut<TSet>::TOrientation& cut, TJoinImplementation, std::function<void(const TFilter&)> visit) const {
                 if ((cut.Left() | cut.Right()) != TSet(3)) {
                     visit(*this);
                 }
@@ -296,7 +375,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             bool Seed(const TOptimizerStatistics&) const { return false; }
             bool Covers(bool a, bool b) const { return a == b; }
 
-            void Bind(const TJoinCut<TSet>::TOrientation& cut, EJoinAlgoType, std::function<void(const TExclude&)> visit) const {
+            void Bind(const TJoinCut<TSet>::TOrientation& cut, TJoinImplementation, std::function<void(const TExclude&)> visit) const {
                 visit({.Left = {.RejectMatch = cut.Left() == TSet(7) && cut.Right() == TSet(8)},
                        .Match = cut.Left() == TSet(3) && cut.Right() == TSet(4)});
             }
@@ -383,7 +462,8 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             auto classic = TPropertyJoinSolver(graph, provider, Timeout).Solve();
             auto dist = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
             UNIT_ASSERT(classic->JoinType == kind && dist->JoinType == kind);
-            UNIT_ASSERT(classic->JoinAlgo == EJoinAlgoType::GraceJoin && dist->JoinAlgo == classic->JoinAlgo);
+            UNIT_ASSERT(classic->Implementation.Algo == EJoinAlgoType::GraceJoin);
+            UNIT_ASSERT(dist->Implementation.Algo == classic->Implementation.Algo);
             if (kind == Cross) {
                 UNIT_ASSERT_VALUES_EQUAL(dist->Stats.Cost, classic->Stats.Cost);
             }

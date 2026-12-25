@@ -524,7 +524,7 @@ private:
         const TDistributionProperty distribution(fsm, OptimizerSettings_.ShuffleEliminationBothSides);
         const auto lhs = distribution.Seed(left->Stats);
         const auto rhs = distribution.Seed(right->Stats);
-        distribution.Bind(cut.Orient(false), joinNode->JoinAlgo, [&](const auto& rule) {
+        distribution.Bind(cut.Orient(false), joinNode->Implementation, [&](const auto& rule) {
             for (const auto& actions : rule.Choices(lhs, rhs, {})) {
                 const auto bytes = (actions.ShuffleLeft ? left->Stats.ByteSize : 0.) +
                                    (actions.ShuffleRight ? right->Stats.ByteSize : 0.);

@@ -1,7 +1,9 @@
 #pragma once
 
-#include <util/generic/vector.h>
+#include <util/generic/array_ref.h>
+#include <util/generic/function_ref.h>
 #include <util/generic/string.h>
+#include <util/generic/vector.h>
 #include "kqp_statistics.h"
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
@@ -43,6 +45,18 @@ static constexpr auto AllJoinAlgos = {
     EJoinAlgoType::GraceJoin,
     EJoinAlgoType::ReverseBlockJoin,
     EJoinAlgoType::MergeJoin
+};
+
+// Extra work scoped to a single join. For A LEFT SEMI JOIN B, a provider
+// can broadcast the distinct keys of B. Other uses of B still see all rows.
+enum class EJoinPreparation : ui8 {
+    None,
+    DistinctRightKeys
+};
+
+struct TJoinImplementation {
+    EJoinAlgoType Algo;
+    EJoinPreparation Preparation = EJoinPreparation::None;
 };
 
 /**
@@ -252,13 +266,25 @@ private:
     TStackVec<const TJoinColumn*, 8> Keys_;
 };
 
-/**
- * This is a temporary structure for KQP provider
- * We will soon be supporting multiple providers and we will need to design
- * some interfaces to pass provider-specific context to the optimizer
- */
+struct TJoinInput {
+    const IBaseOptimizerNode& Plan;
+    const TJoinKeyList& Keys;
+};
+
 struct IProviderContext {
     virtual ~IProviderContext() = default;
+
+    // Offer extra implementations after the direct algorithms. Each must
+    // preserve the logical join and have a corresponding plan reconstruction.
+    virtual TConstArrayRef<TJoinImplementation> AdditionalJoinImplementations(EJoinKind) const {
+        return {};
+    }
+
+    // For a feasible implementation, visit the effective inputs including
+    // preparation costs. Check feasibility here: B may be too large for a
+    // map join even when DISTINCT(B.keys) fits. Never modify a memo entry.
+    using TVisitInputs = TFunctionRef<void(const TOptimizerStatistics&, const TOptimizerStatistics&)>;
+    virtual void WithPreparedInputs(TJoinImplementation, EJoinKind, TJoinInput, TJoinInput, TVisitInputs) const {}
 
     virtual double ComputeJoinCost(
         const TOptimizerStatistics& leftStats,
@@ -402,6 +428,7 @@ struct TJoinOptimizerNode: public IBaseOptimizerNode {
     std::shared_ptr<TOptimizerStatistics> StatsBeforeFilter;
     EJoinKind JoinType;
     EJoinAlgoType JoinAlgo;
+    EJoinPreparation Preparation = EJoinPreparation::None;
     /////////////////// 'ANY' flag means leaving only one row from the join side.
     bool LeftAny;
     bool RightAny;

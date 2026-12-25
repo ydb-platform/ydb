@@ -28,26 +28,6 @@ bool HaveSameKeyType(const TRelOptimizerNode& left, const TJoinColumn& lhs,
     return leftType && rightType && IsSameAnnotation(RemoveOptionality(*leftType), RemoveOptionality(*rightType));
 }
 
-std::shared_ptr<TJoinOptimizerNodeInternal> MakeJoinInternal(
-    TOptimizerStatistics&& stats,
-    std::shared_ptr<IBaseOptimizerNode> left,
-    std::shared_ptr<IBaseOptimizerNode> right,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
-    EJoinKind joinKind,
-    EJoinAlgoType joinAlgo,
-    bool leftAny,
-    bool rightAny,
-    const std::optional<TOrderingsStateMachine::TLogicalOrderings>& logicalOrderings
-) {
-    auto res = std::make_shared<TJoinOptimizerNodeInternal>(left, right, leftJoinKeys, rightJoinKeys, joinKind, joinAlgo, leftAny, rightAny);
-    res->Stats = std::move(stats);
-    if (logicalOrderings.has_value()) {
-        res->Stats.LogicalOrderings = logicalOrderings.value();
-    }
-    return res;
-}
-
 std::shared_ptr<TJoinOptimizerNode> ConvertFromInternal(
     const std::shared_ptr<IBaseOptimizerNode>& internal,
     bool enableShuffleElimination,
@@ -73,9 +53,10 @@ std::shared_ptr<TJoinOptimizerNode> ConvertFromInternal(
 
     auto newJoin = std::make_shared<TJoinOptimizerNode>(
         left, right, join->LeftJoinKeys, join->RightJoinKeys,
-        join->JoinType, join->JoinAlgo, join->LeftAny, join->RightAny
+        join->JoinType, join->Implementation.Algo, join->LeftAny, join->RightAny
     );
     newJoin->Stats = std::move(join->Stats);
+    newJoin->Preparation = join->Implementation.Preparation;
     newJoin->StatsBeforeFilter = std::move(join->StatsBeforeFilter);
 
     auto pickShuffleBy = [&](std::int64_t orderingIdx, const TVector<TJoinColumn>& joinKeys) -> TVector<TJoinColumn> {
@@ -83,7 +64,7 @@ std::shared_ptr<TJoinOptimizerNode> ConvertFromInternal(
             return {}; // SE — do not shuffle.
         }
 
-        if (join->JoinAlgo != EJoinAlgoType::GraceJoin && join->JoinAlgo != EJoinAlgoType::ReverseBlockJoin) {
+        if (newJoin->JoinAlgo != EJoinAlgoType::GraceJoin && newJoin->JoinAlgo != EJoinAlgoType::ReverseBlockJoin) {
             return {};
         }
 

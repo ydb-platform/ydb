@@ -4,6 +4,7 @@
 
 const TString& ToString(NKikimr::NKqp::EJoinKind);
 const TString& ToString(NKikimr::NKqp::EJoinAlgoType);
+const TString& ToString(NKikimr::NKqp::EJoinPreparation);
 
 namespace NKikimr::NKqp {
 
@@ -15,22 +16,23 @@ bool HaveSameKeyType(const TRelOptimizerNode& left, const TJoinColumn& lhs,
 // ConvertFromInternal copies the winner's keys before predicate completion.
 struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
     TJoinOptimizerNodeInternal(
+        TOptimizerStatistics&& stats,
         const std::shared_ptr<IBaseOptimizerNode>& left,
         const std::shared_ptr<IBaseOptimizerNode>& right,
         const TVector<TJoinColumn>& leftJoinKeys,
         const TVector<TJoinColumn>& rightJoinKeys,
         const EJoinKind joinType,
-        const EJoinAlgoType joinAlgo,
+        TJoinImplementation implementation,
         const bool leftAny,
         const bool rightAny
     )
-        : IBaseOptimizerNode(JoinNodeType)
+        : IBaseOptimizerNode(JoinNodeType, std::move(stats))
         , LeftArg(left)
         , RightArg(right)
         , LeftJoinKeys(leftJoinKeys)
         , RightJoinKeys(rightJoinKeys)
         , JoinType(joinType)
-        , JoinAlgo(joinAlgo)
+        , Implementation(implementation)
         , LeftAny(leftAny)
         , RightAny(rightAny)
     {
@@ -50,7 +52,11 @@ struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
             stream << "   ";
         }
 
-        stream << ToString(JoinType) << "," << ToString(JoinAlgo) << " ";
+        stream << ToString(JoinType) << "," << ToString(Implementation.Algo);
+        if (Implementation.Preparation != EJoinPreparation::None) {
+            stream << "," << ToString(Implementation.Preparation);
+        }
+        stream << " ";
 
         for (size_t i = 0; i < LeftJoinKeys.size(); ++i){
             stream
@@ -91,7 +97,7 @@ struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
     const TVector<TJoinColumn>& LeftJoinKeys;
     const TVector<TJoinColumn>& RightJoinKeys;
     EJoinKind JoinType;
-    EJoinAlgoType JoinAlgo;
+    TJoinImplementation Implementation;
     const bool LeftAny;
     const bool RightAny;
 
@@ -105,20 +111,6 @@ struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
     std::int64_t ShuffleLeftSideByOrderingIdx  = NoOrdering;
     std::int64_t ShuffleRightSideByOrderingIdx = NoOrdering;
 };
-
-// The provider has already computed the statistics and cost for this plan.
-std::shared_ptr<TJoinOptimizerNodeInternal> MakeJoinInternal(
-    TOptimizerStatistics&& stats,
-    std::shared_ptr<IBaseOptimizerNode> left,
-    std::shared_ptr<IBaseOptimizerNode> right,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
-    EJoinKind joinKind,
-    EJoinAlgoType joinAlgo,
-    bool leftAny,
-    bool rightAny,
-    const std::optional<TOrderingsStateMachine::TLogicalOrderings>& logicalOrderings
-);
 
 // Convert internal nodes to owning nodes. A subtree optimized separately
 // may already have owning nodes, in which case we keep it unchanged.

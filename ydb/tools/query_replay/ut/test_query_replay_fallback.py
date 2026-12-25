@@ -17,9 +17,8 @@ from helpers import (
 
 
 FORCED_FALLBACK = 'Forced fallback to legacy optimizer'
-ROW_TABLE_FALLBACK = 'Fallback due to row table flag'
+MULTIPLE_STATEMENTS_FALLBACK = 'Fallback due to multiple statements flag'
 
-# One pragma-forced retry + one policy-driven row-table path (not SQL variants of the same).
 REPLAY_CASES = (
     (
         FORCED_FALLBACK,
@@ -29,10 +28,12 @@ REPLAY_CASES = (
         },
     ),
     (
-        ROW_TABLE_FALLBACK,
+        MULTIPLE_STATEMENTS_FALLBACK,
         {
-            'query_id': 'row-table-fallback',
-            'query_text': 'SELECT id FROM `/Root/t1`;',
+            'query_id': 'multiple-statements-fallback',
+            # A single row-table SELECT uses new RBO. The second statement triggers
+            # the default fallback policy without adding another table read.
+            'query_text': 'SELECT id FROM `/Root/t1`; SELECT 1;',
             'query_plan': json.dumps({
                 'tables': [{'name': '/Root/t1', 'reads': [{'type': 'FullScan', 'columns': ['id']}]}],
             }),

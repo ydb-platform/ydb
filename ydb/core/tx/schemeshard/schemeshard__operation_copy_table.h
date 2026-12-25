@@ -30,16 +30,12 @@ namespace NKikimrSubDomains {
 // SchemeShard-independent building blocks for the CopyTable ConfigureParts phase:
 // they take every input explicitly, so they run without a live tablet/actor
 // (see the benchmark and the equivalence ut).
+//
+// `TShardProposal` is shared with the split/merge staging — see
+// schemeshard__pipe_messages.h.
 namespace NKikimr::NSchemeShard::NCopyTable {
 
-// A staged datashard proposal plus its pipe routing (destination tablet and
-// shard): wire fragments composing one TEvProposeTransaction, with the
-// pass-invariant parts shared by refcount.
-struct TShardProposal {
-    TTabletId TabletId;
-    TShardIdx ShardIdx;
-    TPipeMessageFragments Fragments;
-};
+using NSchemeShard::TShardProposal;
 
 // Plain-data inputs for the ConfigureParts proposal builders, extracted from the
 // SchemeShard so building needs no live tablet/actor/txc. Reference members must

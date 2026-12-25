@@ -1933,28 +1933,28 @@ struct TLoadAndSplitSimulator {
                 // save key ranges of the new datashards
                 {
                     const auto msg = ev->Get<TEvDataShard::TEvSplit>();
+                    const auto& splitDescr = msg->Record.GetSplitDescription();
 
                     Cerr << "TEST TLoadAndSplitSimulator for table id " << TableLocalPathId
-                        << ", intercept EvSplit, to datashard " << msg->Record.GetSplitDescription().GetSourceRanges(0).GetTabletID()
+                        << ", intercept EvSplit, to datashard " << splitDescr.GetSourceRanges(0).GetTabletID()
                         << ", event:"
                         << Endl
                         << msg->Record.DebugString()
                         << Endl;
 
-                    // remove info for the source shard(s) that will be splitted
-                    // (split will have a single source range, merge - multiple)
+                    // A per-src EvSplit carries only the recipient's own source
+                    // range, so the source count no longer tells a split from
+                    // a merge; the destination count does (split: many,
+                    // merge/move: one).
                     const TString splitMergeVerb =
-                        (msg->Record.GetSplitDescription().GetSourceRanges().size() > 1)
-                            ? "\n... were merged"
-                            : " was splitted";
+                        (splitDescr.GetDestinationRanges().size() > 1)
+                            ? " was splitted"
+                            : " was merged or moved";
+                    const TString datashardName = ", datashard ";
 
                     auto sourceShardsBuilder = TStringBuilder();
-                    TString datashardName =
-                        (msg->Record.GetSplitDescription().GetSourceRanges().size() > 1)
-                            ? "\n... datashard "
-                            : ", datashard ";
 
-                    for (const auto& i : msg->Record.GetSplitDescription().GetSourceRanges()) {
+                    for (const auto& i : splitDescr.GetSourceRanges()) {
                         DatashardsKeyRanges.erase(i.GetTabletID());
 
                         const ui64 start = FromSerialized(i.GetKeyRangeBegin());

@@ -77,6 +77,7 @@ private:
     virtual void SendIssuedToken(const NKikimrScheme::TEvLoginResult& loginResult) const override final {
         auto response = std::make_unique<TEvSasl::TEvSaslPlainLdapLoginResponse>();
         response->Issue = MakeIssue(NKikimrIssues::TIssuesIds::SUCCESS);
+        response->UserSID = TString(AuthcId) + "@" + AppData()->AuthConfig.GetLdapAuthenticationDomain();
         response->Token = loginResult.GetToken();
         response->SanitizedToken = loginResult.GetSanitizedToken();
         response->IsAdmin = loginResult.GetIsAdmin();

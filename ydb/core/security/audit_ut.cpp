@@ -4,6 +4,7 @@
 
 #include <ydb/library/actors/core/event.h>
 #include <ydb/library/actors/http/http_proxy.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/client.h>
 
@@ -204,6 +205,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
         UNIT_ASSERT_STRING_CONTAINS(last, "operation=LOGIN");
         UNIT_ASSERT_STRING_CONTAINS(last, "status=SUCCESS");
         UNIT_ASSERT(!last.contains("reason"));
+        UNIT_ASSERT_STRING_CONTAINS(last, "subject=user1,");
         UNIT_ASSERT_STRING_CONTAINS(last, "login_user=user1");
         UNIT_ASSERT_STRING_CONTAINS(last, "sanitized_token=");
         UNIT_ASSERT(last.find("sanitized_token={none}") == std::string::npos);
@@ -271,11 +273,12 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
         UNIT_ASSERT_STRING_CONTAINS(last, "operation=LOGIN");
         UNIT_ASSERT_STRING_CONTAINS(last, "status=ERROR");
         UNIT_ASSERT_STRING_CONTAINS(last, "reason=Invalid password");
+        UNIT_ASSERT_STRING_CONTAINS(last, "subject={none},");
         UNIT_ASSERT_STRING_CONTAINS(last, "login_user=user1");
         UNIT_ASSERT_STRING_CONTAINS(last, "sanitized_token={none}");
     }
 
-    Y_UNIT_TEST(AuditLogLdapLoginSuccess) {
+    Y_UNIT_TEST_TWIN(AuditLogLdapLoginSuccess, NormalizeUsername) {
         // mock ldap server predefined responses
         auto ldapResponses = [](const TString& login, const TString& password) -> LdapMock::TLdapMockResponses {
             return LdapMock::TLdapMockResponses{
@@ -311,6 +314,8 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
         settings.EnableLDAP = true;
         settings.LDAPResponses = ldapResponses("user1", "password1");
         TTestEnv env(settings);
+        // SASLprep maps the fullwidth digit to the ASCII digit used by LDAP.
+        const TString username = NormalizeUsername ? "user\uFF11@ldap" : "user1@ldap";
 
         const auto& lines = env.GetAuditLogLines();
         size_t expectedLines = lines.size();
@@ -321,7 +326,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
 
         {
             env.GetServer().GetRuntime()->Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(
-                MakeLoginRequest("user1@ldap", "password1")
+                MakeLoginRequest(username, "password1")
             )));
 
             TAutoPtr<IEventHandle> handle;
@@ -344,7 +349,8 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
         UNIT_ASSERT_STRING_CONTAINS(last, "status=SUCCESS");
         UNIT_ASSERT(!last.contains("detailed_status"));
         UNIT_ASSERT(!last.contains("reason"));
-        UNIT_ASSERT_STRING_CONTAINS(last, "login_user=user1@ldap");
+        UNIT_ASSERT_STRING_CONTAINS(last, "subject=user1@ldap,");
+        UNIT_ASSERT_STRING_CONTAINS(last, "login_user=" + username);
         UNIT_ASSERT_STRING_CONTAINS(last, "sanitized_token=");
         UNIT_ASSERT(last.find("sanitized_token={none}") == std::string::npos);
     }
@@ -418,6 +424,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
         UNIT_ASSERT_STRING_CONTAINS(last, "status=ERROR");
         UNIT_ASSERT_STRING_CONTAINS(last, "detailed_status=UNAUTHORIZED");
         UNIT_ASSERT_STRING_CONTAINS(last, "reason=Could not login via LDAP: LDAP login failed for user uid=user1,dc=search,dc=yandex,dc=net on server ldap://localhost:");
+        UNIT_ASSERT_STRING_CONTAINS(last, "subject={none},");
         UNIT_ASSERT_STRING_CONTAINS(last, "login_user=user1@ldap");
         UNIT_ASSERT_STRING_CONTAINS(last, "sanitized_token={none}");
     }
@@ -491,6 +498,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
         UNIT_ASSERT_STRING_CONTAINS(last, "status=ERROR");
         UNIT_ASSERT_STRING_CONTAINS(last, "detailed_status=UNAUTHORIZED");
         UNIT_ASSERT_STRING_CONTAINS(last, "reason=Could not login via LDAP: LDAP user bad_user does not exist. LDAP search for filter uid=bad_user on server ldap://localhost:");
+        UNIT_ASSERT_STRING_CONTAINS(last, "subject={none},");
         UNIT_ASSERT_STRING_CONTAINS(last, "login_user=bad_user@ldap");
         UNIT_ASSERT_STRING_CONTAINS(last, "sanitized_token={none}");
     }
@@ -565,6 +573,7 @@ Y_UNIT_TEST_SUITE(WebLoginServiceAudit) {
         UNIT_ASSERT_STRING_CONTAINS(last, "status=ERROR");
         UNIT_ASSERT_STRING_CONTAINS(last, "detailed_status=UNAUTHORIZED");
         UNIT_ASSERT_STRING_CONTAINS(last, "reason=Could not login via LDAP: Could not perform initial LDAP bind for dn cn=robouser,dc=search,dc=yandex,dc=net on server ldap://localhost:");
+        UNIT_ASSERT_STRING_CONTAINS(last, "subject={none},");
         UNIT_ASSERT_STRING_CONTAINS(last, "login_user=user1@ldap");
         UNIT_ASSERT_STRING_CONTAINS(last, "sanitized_token={none}");
     }

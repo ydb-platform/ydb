@@ -51,41 +51,23 @@ struct TMetadataInfoHolder {
     explicit TMetadataInfoHolder(THashMap<TString,  NYql::TKikimrTableMetadataPtr>&& tableMetadata)
         : TableMetadata(std::move(tableMetadata))
     {
-        for (auto& [name, ptr] : TableMetadata) {
-            for (auto implTable : ptr->ImplTables) {
-                // Local indexes (e.g. column-store bloom / bloom-ngram / min-max) have no impl
-                // tables, so their ImplTables slot is null (see TKikimrTableMetadata ctor).
-                if (!implTable) {
-                    continue;
+        for (const auto& [name, ptr] : TableMetadata) {
+            for (auto impl : ptr->ImplTables) {
+                // Local indexes have no implementation. Global indexes can have several.
+                for (; impl; impl = impl->Next) {
+                    // New RBO uses this marker to find the base table for lookup costing.
+                    impl->IsIndexImplTable = true;
+                    Indexes.emplace(impl->Name, impl);
                 }
-                do {
-                    auto nextImplTable = implTable->Next;
-                    Indexes.emplace(implTable->Name, std::move(implTable));
-                    implTable = std::move(nextImplTable);
-                } while (implTable);
             }
         }
     }
 
-    THashMap<TString, NYql::TKikimrTableMetadataPtr>::const_iterator find(const TString& key) {
-        return TableMetadata.find(key);
-    }
-
     const NYql::TKikimrTableMetadataPtr* FindPtr(const TString& key) const {
-        const auto* result = TableMetadata.FindPtr(key);
-        if (result != nullptr) {
-            return result;
+        if (const auto* index = Indexes.FindPtr(key)) {
+            return index;
         }
-
-        return Indexes.FindPtr(key);
-    }
-
-    THashMap<TString, NYql::TKikimrTableMetadataPtr>::const_iterator begin() const {
-        return TableMetadata.begin();
-    }
-
-    THashMap<TString, NYql::TKikimrTableMetadataPtr>::const_iterator end() const {
-        return TableMetadata.end();
+        return TableMetadata.FindPtr(key);
     }
 };
 
@@ -116,16 +98,15 @@ public:
         Y_UNUSED(settings);
         Y_UNUSED(database);
         Y_UNUSED(userToken);
-        auto ptr = TableMetadata->find(table);
-        if (ptr == TableMetadata->end()) {
+        const auto* ptr = TableMetadata->FindPtr(table);
+        if (!ptr) {
             IsMissingTableMetadata = true;
         }
-
-        Y_ENSURE(ptr != TableMetadata->end());
+        Y_ENSURE(ptr, "Missing replay metadata for " << table);
 
         NYql::IKikimrGateway::TTableMetadataResult result;
         result.SetSuccess();
-        result.Metadata = ptr->second;
+        result.Metadata = *ptr;
         return MakeFuture<NYql::IKikimrGateway::TTableMetadataResult>(result);
     }
 
@@ -238,10 +219,19 @@ private:
 
     void StartCompilation(bool useLegacyOptimizer = false) {
         Config = MakeIntrusive<TKikimrConfiguration>();
-        Config->SetAntlr4ParserIsAmbiguityError(Antlr4ParserIsAmbiguityError);
         Config->Init(KqpSettings.DefaultSettings.GetDefaultSettings(), ReplayDetails->GetQueryCluster(), KqpSettings.Settings, false);
         if (!Query->Database().empty()) {
             Config->_KqpTablePathPrefix = ReplayDetails->GetQueryDatabase();
+        }
+        Config->ReplayInput = ReplayDetails;
+        if (ReplayDetails->HasFeatureFlags()) {
+            Config->FeatureFlags = ReplayDetails->GetFeatureFlags();
+        }
+        if (ReplayDetails->HasTableServiceConfig()) {
+            Config->ApplyServiceConfig(ReplayDetails->GetTableServiceConfig());
+        }
+        if (Antlr4ParserIsAmbiguityError) {
+            Config->SetAntlr4ParserIsAmbiguityError(true);
         }
         if (useLegacyOptimizer) {
             Config->SetEnableNewRBO(false);
@@ -267,6 +257,9 @@ private:
 
         IKqpHost::TPrepareSettings prepareSettings;
         prepareSettings.DocumentApiRestricted = false;
+        if (ReplayDetails->HasTableServiceConfig() && Config->GetEnableNewRBO()) {
+            prepareSettings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
+        }
 
         switch (Query->Settings().QueryType) {
             case NKikimrKqp::QUERY_TYPE_SQL_DML:

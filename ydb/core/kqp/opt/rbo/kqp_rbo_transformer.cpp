@@ -3,6 +3,7 @@
 #include "kqp_plan_observer.h"
 #include "kqp_operator.h"
 #include "kqp_plan_conversion_utils.h"
+#include "kqp_replay_statistics.h"
 #include "kqp_rbo_rules.h"
 #include "kqp_rbo_snapshot.h"
 #include "traces/kqp_rbo_trace_output.h"
@@ -400,7 +401,11 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::DoTransform(TExprNode::TPtr in
 
 IGraphTransformer::TStatus TKqpNewRBOTransformer::RequestStatisticsAndContinue(TExprNode::TPtr input, TExprNode::TPtr& output,
                                                                                TExprContext& ctx) {
-    if (IsSuitableToRequestStatistics()) {
+    if (const auto& replay = KqpCtx.Config->ReplayInput) {
+        if (replay->HasColumnStatistics() && IsSuitableToRequestStatistics()) {
+            RestoreReplayStatistics(replay->GetColumnStatistics(), TypeCtx);
+        }
+    } else if (IsSuitableToRequestStatistics()) {
         // Async request for statistics.
         auto status = RequestColumnStatistics(ctx);
         if (status == TStatus::Async || status == TStatus::Error) {
@@ -408,7 +413,6 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::RequestStatisticsAndContinue(T
         }
     }
 
-    // Continue optimizations without statistics.
     return ContinueOptimizations(input, output, ctx);
 }
 
@@ -849,6 +853,34 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     Y_ENSURE(!Roots.empty(), "NEW RBO OpRoot is not initialized.");
     TRBOContext rboCtx(KqpCtx, ctx, TypeCtx, *RBOTypeAnnTransformer.Get(), FuncRegistry);
     TRBOTraceOutput traceOutput(rboCtx);
+    if (auto& stats = KqpCtx.Config->ReplayStatisticsOutput; stats && IsSuitableToRequestStatistics()) {
+        stats->Clear();
+        SaveReplayStatistics(TypeCtx, *stats);
+        auto& tables = *stats->MutableTables();
+        for (const auto& [path, columns] : RequestedCMColumns) {
+            for (const auto& column : columns) {
+                tables[path].AddRequestedCountMinSketch(column);
+            }
+        }
+        for (const auto& [path, columns] : RequestedHistColumns) {
+            for (const auto& column : columns) {
+                tables[path].AddRequestedEqWidthHistogram(column);
+            }
+        }
+        for (const auto& [path, columns] : RequestedSimpleColumns) {
+            for (const auto& column : columns) {
+                tables[path].AddRequestedSimpleColumn(column);
+            }
+        }
+        for (const auto& [path, tuples] : EqHeightHistTuplesByTableName) {
+            for (const auto& [key, columns] : tuples) {
+                auto* tuple = tables[path].AddRequestedEqHeightHistogram();
+                for (const auto& column : columns) {
+                    tuple->AddColumns(column);
+                }
+            }
+        }
+    }
     // A compiled plan captures a pre-CBO snapshot; a restored plan replays what it captured.
     std::optional<NKikimrKqpRbo::TPreCboSnapshot> snapshot;
     const bool captureSnapshot = !RestoredFromSnapshot && KqpCtx.Config->GetEnableNewRboPreCboSnapshot();

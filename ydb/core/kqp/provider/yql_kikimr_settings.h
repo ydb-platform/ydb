@@ -14,6 +14,11 @@
 #include <functional>
 #include <memory>
 
+namespace NKikimrKqp {
+class TQueryReplay;
+class TReplayColumnStatistics;
+}
+
 namespace NYql {
 
 enum EOptionalFlag {
@@ -275,6 +280,10 @@ struct TKikimrConfiguration : public NCommon::TDispatcherAndSettings<TKikimrSett
     TKikimrSettings::TConstPtr Snapshot() const;
 
     NKikimrConfig::TFeatureFlags FeatureFlags;
+
+    // Per compilation attempt. Offline replay never contacts the statistics service.
+    std::shared_ptr<const NKikimrKqp::TQueryReplay> ReplayInput;
+    std::shared_ptr<NKikimrKqp::TReplayColumnStatistics> ReplayStatisticsOutput;
 
     TStringBuf GetColumnExpressionConfigError(bool writable) const;
     TStringBuf GetGeneratedColumnModeError(bool stored) const;

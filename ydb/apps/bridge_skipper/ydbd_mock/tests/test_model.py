@@ -98,6 +98,13 @@ class JsonTest(unittest.TestCase):
         self.assertEqual(back, s)
         self.assertIsInstance(back.per_pile[0], Stored)
 
+    def test_round_trip_during_switchover(self):
+        s = st([S, S], primary=0, promoted=1)
+        data = s.to_json()
+        self.assertEqual(data["primary"], 0)
+        self.assertEqual(data["promoted"], 1)
+        self.assertEqual(ClusterState.from_json(data), s)
+
     def test_missing_optional_fields(self):
         back = ClusterState.from_json({"per_pile": [3, 3], "primary": 0, "promoted": 0, "generation": 1})
         self.assertEqual(back.sync, {})

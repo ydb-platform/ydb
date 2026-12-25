@@ -10,6 +10,32 @@ from ydb.apps.bridge_skipper.ydbd_mock.lib.replica import Prepared, Replica, Rep
 
 
 class ReplicaAtomicityTest(unittest.TestCase):
+    def test_load_rejects_non_boolean_detached_before_publishing(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "replica.json")
+            replica = Replica(2, path)
+            before = replica.state.copy()
+            newer = model.derive(before, updates={1: model.Stored.DISCONNECTED})
+            for value in ("false", 0, 1, None):
+                with self.subTest(detached=value):
+                    with open(path, "w") as f:
+                        json.dump({"state": newer.to_json(), "detached": value}, f)
+                    with self.assertRaisesRegex(ReplicaError, "detached"):
+                        replica.load()
+                    self.assertEqual(replica.state, before)
+                    self.assertEqual(replica.max_generation, before.generation)
+                    self.assertFalse(replica.detached)
+
+    def test_load_defaults_to_attached_for_legacy_replica(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "replica.json")
+            replica = Replica(2, path)
+            replica.detached = True
+            with open(path, "w") as f:
+                json.dump({"state": replica.state.to_json()}, f)
+            self.assertTrue(replica.load())
+            self.assertTrue(replica.install(model.derive(replica.state, updates={1: model.Stored.DISCONNECTED})))
+
     def test_load_rejects_pending_operation_for_a_different_pile(self):
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "replica.json")

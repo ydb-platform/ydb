@@ -55,12 +55,15 @@ class Replica:
             max_generation = int(data.get("max_generation", state.generation))
             if max_generation < state.generation:
                 raise ValueError("maximum generation is below the replica generation")
+            detached = data.get("detached", False)
+            if not isinstance(detached, bool):
+                raise ValueError("detached must be a boolean")
         except (OSError, ValueError, KeyError, TypeError) as e:
             raise ReplicaError("cannot use the replica file %s (%s: %s); fix or remove it" % (
                 self.path, type(e).__name__, e))
         self.state = state
         self.max_generation = max_generation
-        self.detached = bool(data.get("detached", False))
+        self.detached = detached
         return True
 
     def save(

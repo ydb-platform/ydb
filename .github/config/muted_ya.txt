@@ -42,6 +42,7 @@ ydb/services/persqueue_cluster_discovery/ut TPQCDTest.TestDroppedVersionsTableIs
 ydb/services/persqueue_cluster_discovery/ut TPQCDTest.TestTrackerDoesNotAlterClusterSchema
 ydb/services/persqueue_cluster_discovery/ut TPQCDTest.TestTrackerRecreatesDroppedBalancerTable
 ydb/services/ydb/backup_ut EncryptedExportTest.EncryptedExportAndImportWithLargeDataBatch-WithCompression-DirectPartImport
+ydb/tests/datashard/set_column_constraint/concurrency py3test.[test_set_not_null_concurrency.py */*] chunk
 ydb/tests/datashard/truncate/concurrency py3test.[test_truncate_table_concurrency.py */*] chunk
 ydb/tests/fq/restarts test_insert_restarts.py.TestS3.test_atomic_upload_commit[v1-client0]
 ydb/tests/fq/yds test_disposition.py.TestDisposition.test_disposition_time_ago[v1-mvp_external_ydb_endpoint0]

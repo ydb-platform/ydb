@@ -306,7 +306,6 @@ class TDataShard
     friend class TDataShardEngineHost;
     friend class TExecuteKqpScanTxUnit;
     friend class TAlterTableUnit;
-    friend class TCheckSchemeTxUnit;
     friend class TFinalizeBuildIndexUnit;
     friend class TTableScan;
     friend class TKqpScan;

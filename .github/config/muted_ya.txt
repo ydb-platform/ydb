@@ -42,6 +42,7 @@ ydb/core/kqp/ut/indexes/fulltext KqpFulltextSearch.SubstringSuggestRefs
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.NativeCatalogAndResultContract+CompilerOptimizations
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.NativeCatalogAndResultContract-CompilerOptimizations
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
+ydb/core/kqp/ut/olap KqpOlapScanCleanup.OrphanedScanKeepsItsPortions
 ydb/core/kqp/ut/olap KqpOlapSysView.StatsSysViewTierNameAfterIndexChanges
 ydb/core/kqp/ut/olap KqpOlapTiering.DeletedTierLookup
 ydb/core/kqp/ut/olap unittest.[*/*] chunk

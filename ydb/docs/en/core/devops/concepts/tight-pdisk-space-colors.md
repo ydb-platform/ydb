@@ -1,44 +1,44 @@
 # Tight PDisk space colors
 
-Tight PDisk space colors are a mode with lower free-space thresholds for reporting storage pressure on a [PDisk](../../concepts/glossary.md#pdisk). The `enable_tight_pdisk_space_colors` feature flag lowers the default `CYAN` threshold from 13% to 3% of free chunks on large disks. This lets storage groups use more capacity before {{ ydb-short-name }} starts moving tablets or restricting writes.
+Tight PDisk space colors increase usable storage capacity by lowering the free-space thresholds used by [PDisk](../../concepts/glossary.md#pdisk). On large disks, the `enable_tight_pdisk_space_colors` feature flag lowers the first threshold, `CYAN`, from 13% to 3% free space. This makes roughly 10 additional percentage points of disk capacity available before PDisk leaves `GREEN`.
 
-This article describes the thresholds, required feature flags, activation, restart, and rollback procedures.
+The tradeoff is a smaller free-space reserve for [compaction](../../concepts/glossary.md#compaction) and less time to react before {{ ydb-short-name }} moves tablets or restricts writes. Safe operation therefore requires two additional feature flags. This guide explains the capacity thresholds, dependency checks, activation, and rollback.
 
-## Threshold behavior {#thresholds}
+## Capacity thresholds {#thresholds}
 
-PDisk allocates data space in chunks and uses colors from `GREEN` through `BLACK` to report decreasing free space. `CYAN` is the first non-green state. At `LIGHT_YELLOW`, {{ ydb-short-name }} asks tablets to move to another storage group. At `YELLOW`, it stops serving user writes.
+PDisk colors show how much free capacity remains. `CYAN` is the first state after `GREEN`. At `LIGHT_YELLOW`, {{ ydb-short-name }} asks tablets to move to another storage group. At `YELLOW`, it stops serving user writes.
 
-With the built-in default configuration, chunk-color reserves have the following values. A color becomes active when the number of free chunks reaches its reserve.
+Use the following table to plan capacity and keep enough headroom for rollback. The tight threshold uses the percentage or the minimum chunk reserve, whichever keeps more free space.
 
-| Color | Default reserve | Reserve with tight space colors |
-| --- | --- | --- |
-| `CYAN` | 13% + 8 chunks | `max(3%, 24 chunks)` |
-| `LIGHT_YELLOW` | 10% + 7 chunks | `max(2.3%, 20 chunks)` |
-| `YELLOW` | 8% + 6 chunks | `max(1.8%, 16 chunks)` |
-| `LIGHT_ORANGE` | 6.5% + 5 chunks | `max(1.5%, 14 chunks)` |
-| `PRE_ORANGE` | 5% + 4 chunks | `max(1.1%, 12 chunks)` |
-| `ORANGE` | 3% + 4 chunks | `max(0.6%, 8 chunks)` |
-| `RED` | 1% + 3 chunks | `max(0.2%, 4 chunks)` |
-| `BLACK` | 0.1% + 2 chunks | `max(0.1%, 2 chunks)` |
+| Color | Default reserve | Tight percentage | Minimum free chunks |
+| --- | --- | --- | --- |
+| `CYAN` | 13% + 8 chunks | 3% | 24 |
+| `LIGHT_YELLOW` | 10% + 7 chunks | 2.3% | 20 |
+| `YELLOW` | 8% + 6 chunks | 1.8% | 16 |
+| `LIGHT_ORANGE` | 6.5% + 5 chunks | 1.5% | 14 |
+| `PRE_ORANGE` | 5% + 4 chunks | 1.1% | 12 |
+| `ORANGE` | 3% + 4 chunks | 0.6% | 8 |
+| `RED` | 1% + 3 chunks | 0.2% | 4 |
+| `BLACK` | 0.1% + 2 chunks | 0.1% | 2 |
 
-The percentage is calculated from the total chunk count and rounded down to a whole chunk. With tight space colors enabled, PDisk uses the larger of this percentage and the minimum chunk reserve. Percentages dominate on large disks. On small disks, the minimum reserves preserve enough space for [compaction](../../concepts/glossary.md#compaction).
+On large disks, use the percentage for capacity planning. On small disks, the minimum chunk reserves take precedence to preserve space for compaction.
 
-The flag changes chunk-space colors only. PDisk log-space color thresholds remain unchanged.
+An existing nonzero `PDisk_<id>_ChunkBaseLimitPerMille` override takes precedence over the percentages in this table. Check that it is `0` before activation if your capacity plan assumes a 3% `CYAN` threshold. Changes to this override require a restart.
 
 ## Required feature flags {#prerequisites}
 
 {% note warning %}
 
-Enable `enable_tight_pdisk_space_colors` only together with `enable_vdisk_fresh_space_projection` and `enable_vdisk_planned_compaction`. Lower thresholds leave less free space for compaction, and these two mechanisms reserve and manage that space.
+Enable `enable_tight_pdisk_space_colors` only together with `enable_vdisk_fresh_space_projection` and `enable_vdisk_planned_compaction`. Without these safeguards, the smaller free-space reserve can prevent compaction from completing.
 
 {% endnote %}
 
-The dependencies provide the following behavior:
+The dependencies keep compaction possible when free space is low:
 
-- `enable_vdisk_fresh_space_projection`: estimates the chunks needed to compact recently written [VDisk](../../concepts/glossary.md#vdisk) data and reserves them when admitting writes.
-- `enable_vdisk_planned_compaction`: under space pressure, selects one compaction per PDisk at a time and reserves its output chunks before it starts writing.
+- `enable_vdisk_fresh_space_projection`: reserves capacity needed to process recently written [VDisk](../../concepts/glossary.md#vdisk) data.
+- `enable_vdisk_planned_compaction`: coordinates compaction under space pressure and reserves the capacity it needs to finish.
 
-Both dependency flags default to `true`. `enable_tight_pdisk_space_colors` defaults to `false`. All three flags require a restart. Explicit configuration or dynamic configuration selectors can override the defaults, so verify the effective values on every storage node.
+Both dependency flags default to `true`. `enable_tight_pdisk_space_colors` defaults to `false`. All three flags require a restart. Configuration overrides can produce different values on different storage nodes, so verify every node instead of relying on the defaults.
 
 ### Verifying the effective configuration {#verify-configuration}
 
@@ -75,24 +75,18 @@ To safely enable the mode:
    ydbops restart --storage
    ```
 
-   Add the connection options required for your cluster. Updating the configuration alone does not change a running PDisk. Each PDisk reads the flags and calculates its thresholds during startup.
+   Add the connection options required for your cluster. Configuration changes do not take effect until the storage nodes restart.
 
-1. Wait for the rolling restart to complete. During the restart, PDisks that have already restarted use the new thresholds while the remaining PDisks use their previous thresholds. The mode is active throughout the cluster only after every storage node has restarted.
+1. Wait for the rolling restart to complete. During the rollout, restarted nodes use the new thresholds while the remaining nodes use the previous thresholds. Complete the rollout before relying on the additional capacity throughout the cluster.
 
 ## Disabling and rollback {#disabling}
 
-Before disabling tight space colors, check free space against the default reserves in the [threshold table](#thresholds). If a PDisk has used part of the capacity that the default mode reserves, it can immediately enter `CYAN` or a more severe state after restart. This can trigger tablet moves or stop user writes until enough space is freed.
+Treat rollback as a reduction in usable capacity. Before disabling tight space colors, check free space against the default reserves in the [threshold table](#thresholds). If a PDisk has used capacity that the default mode reserves, restoring those reserves can immediately trigger tablet moves or stop user writes until enough space is freed.
 
 To roll back the feature:
 
 1. Set `enable_tight_pdisk_space_colors: false` and apply the configuration. Keep both dependency flags enabled.
 
-1. Verify that the effective value is `false` on every storage node, then perform another storage-node rolling restart. Each PDisk restores the default thresholds during startup, subject to any immediate-control override.
+1. Verify that the effective value is `false` on every storage node, then perform another storage-node rolling restart. The default thresholds take effect as the nodes restart, subject to any capacity override.
 
-This rollback changes runtime thresholds only. It does not convert the persisted data format or rewrite stored data.
-
-## Immediate-control override {#immediate-control-override}
-
-The PDisk immediate control `PDisk_<id>_ChunkBaseLimitPerMille` can override the `CYAN` percentage. Its default value `0` means no override. A nonzero value is interpreted in permille and clamped to the range from `13` through `130`, or from 1.3% through 13%. Other color percentages are derived from the overridden `CYAN` value, while the minimum chunk reserves remain active.
-
-PDisk reads this control during startup. Check it on every PDisk if you expect the default 3% threshold, and restart the PDisk after changing the control.
+Free sufficient capacity before the restart. No data migration is required to disable the feature.

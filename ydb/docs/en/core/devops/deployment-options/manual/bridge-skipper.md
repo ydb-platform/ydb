@@ -6,7 +6,7 @@ YDB Bridge Skipper manages one {{ ydb-short-name }} cluster in [bridge mode](../
 
 ## Cluster health {#observe}
 
-Open the URL your administrator provided. On the Skipper host, the default is `http://127.0.0.1:8080/`. If **State stale** appears, run [bridge list](bridge-management.md#list) to get the current roles and generation.
+On the Skipper host, open `http://127.0.0.1:8080/`. If you configured a different address, use the value of `http.listen`. If **State stale** appears, run [bridge list](bridge-management.md#list) to get the current roles and generation.
 
 For a planned switchover, choose a pile whose card shows both the `SYNCHRONIZED` [state](../../../concepts/bridge.md#pile-states) and a **Healthy** assessment. This pile will take over the primary role (`PRIMARY`).
 
@@ -24,10 +24,10 @@ The **Databases** table shows each database's [storage mode](../../../concepts/b
 
 ## Operating modes {#modes}
 
-The mode applies to all operators and persists across restarts.
+Changing the mode affects all sessions. Skipper retains the selected mode across restarts.
 
 - **Observe**. Skipper prepares plans without submitting changes. This is the initial mode when Skipper starts with an empty state directory. To return to **Observe**, turn off the active switch.
-- **Manual**. Each submission requires [operator approval](#review).
+- **Manual**. [Approve each submission](#review) in the web interface.
 - **Auto**. Skipper performs failover automatically and may retry requests. Clicking **Enable Auto** can immediately submit the **Current Ready plan**, even if database information is unavailable. Use **Auto** only on configurations tested under load and during failures.
 
 {% note warning %}
@@ -47,7 +47,14 @@ Enable **Manual**. To open a plan, select an action under **More** on a pile car
 
 After submission, track changes in **Transition history**. The pile cards show the final states.
 
-After a timeout or an `AMBIGUOUS` outcome, do not repeat the command. Open **Exact request and attempt status** and compare the requested changes with the roles and generation from [bridge list](bridge-management.md#list). If the outcome remains unclear, send the request details and command output to your administrator.
+### If the outcome is unknown {#pending}
+
+After a timeout or an `AMBIGUOUS` outcome, switch to **Observe**. Do not repeat the command. The original request may still take effect.
+
+1. In **Exact request and attempt status**, locate `expected_generation` and `update` for this operation. If the attempt details are unavailable, use the original plan.
+1. Run [bridge list](bridge-management.md#list) for each reachable pile. Specify a node address from that pile before `admin`, for example, `-e grpcs://ydb-a1.example:2135`.
+1. If `Generation` does not exceed `expected_generation` or the responses disagree, keep Skipper in **Observe** and do not change the configuration.
+1. If the nodes agree on a newer generation, compare the roles with the expected outcome. For example, during a planned switchover, the new primary moves from `PROMOTED` to `PRIMARY`. **Transition history** shows these changes. If you cannot confirm the outcome, stay in **Observe**. A higher generation alone does not confirm that the request took effect.
 
 ## Planned maintenance on the primary pile {#maintenance}
 
@@ -68,4 +75,7 @@ While **Confirming failure** is displayed, Skipper collects evidence and blocks 
 
 After failover, run [bridge list](bridge-management.md#list). The output should show one `PRIMARY` and `DISCONNECTED` for each failed pile. After repairs, use [Rejoin](#maintenance) to bring each pile back online.
 
-`NO_CANDIDATE` means no pile qualifies as primary. `VIEW_CONFLICT` means nodes report different states at the same generation. In either case, click **Copy snapshot** and send the snapshot to your administrator.
+| Blocker | Action |
+| --- | --- |
+| `NO_CANDIDATE` | Skipper could not select a new primary. Click **Details** on the standby pile card. **Current assessment** explains the verdict. **Endpoint observations** lists `SelfCheck` errors. Restore connectivity to unreachable nodes. Do not disconnect the primary without a ready plan. |
+| `VIEW_CONFLICT` | Nodes report different states at the same generation. Switch to **Observe** and run [bridge list](bridge-management.md#list) against nodes in different piles, specifying each address in turn with `-e`. Do not change the configuration until the generations and roles agree. |

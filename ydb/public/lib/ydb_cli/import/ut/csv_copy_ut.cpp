@@ -30,17 +30,18 @@ Y_UNIT_TEST_SUITE(CsvImport) {
         THolder<TStatus> error;
         std::vector<TString> lines = {"1,first", "2,second"};
         const auto* original = lines.data();
-        bool handled = false;
+        int activeDuringJob = 0;
+        bool ownsOriginalBatch = false;
         auto worker = [&, batch = std::move(lines)] {
-            UNIT_ASSERT_VALUES_EQUAL(jobs.Active, 1);
-            UNIT_ASSERT(batch.data() == original);
-            handled = true;
+            activeDuringJob = jobs.Active;
+            ownsOriginalBatch = batch.data() == original;
             jobs.ReleaseJob();
         };
 
         NPrivate::SubmitCsvJob(pool, jobs, std::move(worker), failed, error);
 
-        UNIT_ASSERT(handled);
+        UNIT_ASSERT_VALUES_EQUAL(activeDuringJob, 1);
+        UNIT_ASSERT(ownsOriginalBatch);
         UNIT_ASSERT_VALUES_EQUAL(jobs.Active, 0);
         UNIT_ASSERT(!failed && !error);
     }

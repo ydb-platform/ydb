@@ -96,6 +96,8 @@ class PileInstance:
         self._pid = itertools.count(1)
         self._last_ready = True
         self._peer_versions = {}
+        self._heartbeat_round = 0
+        self._last_heartbeat_round = {}
         self._held_followups = set()
         self._lifecycle_error = None
         self._state_changed = asyncio.Event()
@@ -719,6 +721,9 @@ class PileInstance:
     # ----- heartbeat, anti-entropy -----
 
     async def heartbeat_once(self) -> None:
+        epoch = self._reset_epoch
+        self._heartbeat_round += 1
+        round_id = self._heartbeat_round
         peers = [p for p in range(len(self.names)) if p != self.index]
 
         async def ping(peer: int) -> None:
@@ -728,11 +733,16 @@ class PileInstance:
                 reply = await self._call(peer, "ping", {})
             except PeerError:
                 return
+            # A reset invalidates in-flight replies. A newer round supersedes this
+            # one only for peers that actually replied to it.
+            if epoch != self._reset_epoch or round_id <= self._last_heartbeat_round.get(peer, 0):
+                return
             static_up = reply.get("static_up")
             self.reach.record_ok(peer, reply.get("ready", True), int(reply.get("generation", 0)),
                                  int(static_up) if static_up is not None else None, reply.get("node_health"),
                                  reply.get("connected_piles"))
             self._peer_versions[peer] = (int(reply.get("generation", 0)), int(reply.get("revision", 0)))
+            self._last_heartbeat_round[peer] = round_id
 
         await asyncio.gather(*(ping(p) for p in peers))
         self._connectivity_changed()
@@ -908,6 +918,7 @@ class PileInstance:
         self._retry_not_before.clear()
         self._refused_pull.clear()
         self._peer_versions.clear()
+        self._last_heartbeat_round.clear()
         self._held_followups.clear()
         self._lifecycle_error = None
         for faults in self.node_faults:

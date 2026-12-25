@@ -112,6 +112,8 @@ def resource_paths():
         raise AssertionError("Missing pinned Node 24.22.1 resource from build/platform/nodejs/24.22.1; globals=%r" % sorted(resources))
     node = Path(node_root) / "node"
     require_bundle(node.is_file() and browser.is_file(), "Node/browser executable missing")
+    require_bundle(os.access(node, os.X_OK), f"Node is not executable: {node}")
+    require_bundle(os.access(browser, os.X_OK), f"Chromium is not executable: {browser}")
     return node, bundle, browser
 
 

@@ -29,7 +29,7 @@ If the network stops delivering packets during a long-running query, the client 
 
 The Go SDK enables keepalive by default. After 10 seconds without receiving data on the connection, gRPC sends a PING. If it receives nothing from the server for another 10 seconds, gRPC closes the connection.
 
-Suppose a query has a one-minute deadline and the network stops delivering packets just after the client receives the first batch of results. Reading the next batch may fail with an `Unavailable` error about 20 seconds later. If the connection fails with only 5 seconds left before the query deadline, the client may stop waiting before gRPC sends the PING.
+Suppose a query has a one-minute deadline and the network stops delivering packets just after the client receives the first batch of results. Reading the next batch may fail with an `Unavailable` error about 20 seconds later. If the connection fails with only 5 seconds left before the query deadline, the client may stop waiting before gRPC sends the PING. To apply the deadline when reading results, pass the same `ctx` with the deadline to `Query`, `NextResultSet`, and `NextRow`.
 
 To exclude time spent on retries, measure the time from the last batch to the first read error inside the `db.Query().Do` callback.
 
@@ -40,7 +40,7 @@ Keep the defaults if the detection time meets your needs. Shorter intervals gene
 | Go | `Time` and `Timeout` in `keepalive.ClientParameters`. The minimum interval in grpc-go is 10 seconds | Yes |
 | Python | `DriverConfig.grpc_keep_alive_timeout` sets both values in milliseconds | No |
 {% if oss == true %}
-| C++ | `TDriverConfig::SetGRpcKeepAliveTimeout` sets both values | Yes |
+| C++ | `TDriverConfig::SetGRpcKeepAliveTimeout` sets both values for connections to nodes found through discovery. For discovery itself, both values are fixed at 10 seconds | Yes |
 {% endif %}
 
 If the first query after an idle period fails, check whether a proxy closes idle connections and whether it counts PING frames as activity. If the logs show a `GOAWAY` frame with `too_many_pings`, identify the peer that sent it. Check how often it allows clients to send PINGs and whether it allows them without active calls.

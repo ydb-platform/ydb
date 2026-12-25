@@ -68,7 +68,7 @@ namespace NKikimr::NConveyorComposite {
         ui64 GetCount(ESchedulableWorkStatus status) const;
         void IncreaseCapacity(ui64 workersCount, NYql::NDq::IDqSchedulableWorkFactory& factory);
         void DecreaseCapacity(ui64 workersCount);
-        void ForcedUpdateWorkCapacity(ui64 workersCount, NYql::NDq::IDqSchedulableWorkFactory& factory);
+        void UpdateWorkCapacity(ui64 workersCount, NYql::NDq::IDqSchedulableWorkFactory& factory);
 
     public:
         TSchedulableWorkState();
@@ -128,6 +128,7 @@ namespace NKikimr::NConveyorComposite {
             return Queries | std::views::keys;
         }
 
+        void ApplyPendingCapacity();
         TMonotonic GetAverageWakeUpDeadline(TMonotonic now) const;
         TSchedulerQueryState& GetStateVerified(const TSchedulerQueryIdentity& identity);
         const TSchedulerQueryState& GetStateVerified(const TSchedulerQueryIdentity& identity) const;

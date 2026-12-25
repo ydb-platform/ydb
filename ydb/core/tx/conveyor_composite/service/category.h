@@ -8,8 +8,53 @@
 #include <ydb/library/accessor/positive_integer.h>
 
 #include <util/generic/hash_set.h>
+#include <util/generic/yexception.h>
+
+#include <map>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
 
 namespace NKikimr::NConveyorComposite {
+
+class TWeightedProcess: public TNonCopyable {
+private:
+    // Equal weights follow the global bucket order, including swaps across queries.
+    using TQueueKey = std::pair<TDuration, size_t>;
+    struct TProcessGroup {
+        THashMap<ui64, std::optional<size_t>> Positions;
+        std::map<TQueueKey, std::weak_ptr<TProcess>> Queued;
+    };
+
+    THashMap<TSchedulerQueryIdentity, TProcessGroup> ProcessesByIdentity;
+    std::map<TDuration, std::vector<std::weak_ptr<TProcess>>> ByUsage;
+
+    TProcessGroup& GetRegisteredGroup(const TProcess& process);
+
+public:
+    void Register(ui64 processId, const TSchedulerQueryIdentity& identity);
+    void Unregister(const TProcess& process);
+    ui64 MoveProcessesToService(const TSchedulerQueryIdentity& identity,
+        THashMap<ui64, std::shared_ptr<TProcess>>& processes);
+    bool HasProcesses(const TSchedulerQueryIdentity& identity) const {
+        return ProcessesByIdentity.contains(identity);
+    }
+
+    bool Empty() const {
+        return ByUsage.empty();
+    }
+
+    TDuration GetMinUsage() const {
+        Y_ENSURE(!Empty(), "empty process queue has no minimum usage");
+        return ByUsage.begin()->first;
+    }
+
+    void Add(const std::shared_ptr<TProcess>& process);
+    void Remove(const TProcess& process);
+    std::shared_ptr<TProcess> FindRunnable(const TSchedulerQueryIdentity& identity, ui64 workerIdx,
+        const std::vector<NConfig::THeavyLimit>& heavyLimits) const;
+};
 
 class TProcessCategory: public TNonCopyable {
 private:
@@ -19,10 +64,7 @@ private:
     YDB_READONLY_DEF(std::shared_ptr<TCategorySignals>, Counters);
     THashMap<TString, std::shared_ptr<TProcessScope>> Scopes;
     THashMap<ui64, std::shared_ptr<TProcess>> Processes;
-    THashMap<TSchedulerQueryIdentity, THashSet<ui64>> ProcessesByIdentity;
-    std::map<TDuration, std::deque<std::shared_ptr<TProcess>>> WeightedProcesses;
-
-    [[nodiscard]] bool RemoveWeightedProcess(const std::shared_ptr<TProcess>& process);
+    TWeightedProcess Queue;
 
 public:
     ui64 GetWaitingQueueSize() const {
@@ -36,13 +78,14 @@ public:
         auto it = Processes.find(internalProcessId);
         YDB_LOG_VERIFY(it != Processes.end(),
             {"processId", internalProcessId});
-        if (!it->second->GetTasks().size()) {
-            if (!WeightedProcesses.empty() && !it->second->GetInProgressTasksCount()) {
-                it->second->SetBaseWeight(WeightedProcesses.begin()->first);
+        const auto& process = it->second;
+        if (!process->GetTasksCount()) {
+            if (!process->GetInProgressTasksCount() && !Queue.Empty()) {
+                process->SetBaseWeight(Queue.GetMinUsage());
             }
-            WeightedProcesses[it->second->GetWeightedUsage()].emplace_back(it->second);
+            Queue.Add(process);
         }
-        it->second->RegisterTask(std::move(task), Category);
+        process->RegisterTask(std::move(task), Category);
     }
 
     void PutTaskResult(TWorkerTaskResult&& result, THashSet<TString>& scopeIds);
@@ -57,7 +100,8 @@ public:
     }
 
     bool HasTasks() const;
-    bool HasTasks(const TSchedulerQueryIdentity& identity) const;
+    bool HasTasks(const TSchedulerQueryIdentity& identity, ui64 workerIdx = 0,
+        const std::vector<NConfig::THeavyLimit>& heavyLimits = {}) const;
     bool HasProcesses(const TSchedulerQueryIdentity& identity) const;
     std::optional<TDuration> GetMinProcessUsage(const TSchedulerQueryIdentity& identity, ui64 workerIdx = 0,
         const std::vector<NConfig::THeavyLimit>& heavyLimits = {}) const;

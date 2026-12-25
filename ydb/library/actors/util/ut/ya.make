@@ -1,6 +1,9 @@
 UNITTEST_FOR(ydb/library/actors/util)
 
-IF (SANITIZER_TYPE)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:1)
+    SIZE(MEDIUM)
+ELSEIF (SANITIZER_TYPE)
     REQUIREMENTS(cpu:2)
     SIZE(MEDIUM)
 ENDIF()

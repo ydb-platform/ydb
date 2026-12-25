@@ -4,9 +4,6 @@ INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
 FORK_SUBTESTS()
 
 SIZE(MEDIUM)
-IF (SANITIZER_TYPE == "address")
-    REQUIREMENTS(cpu:2)
-ENDIF()
 
 TEST_SRCS(
     test_column_family_negative.py

@@ -14,7 +14,4 @@ PEERDIR(
 )
 
 REQUIREMENTS(cpu:1)
-IF (SANITIZER_TYPE == "address")
-    REQUIREMENTS(cpu:2)
-ENDIF()
 END()

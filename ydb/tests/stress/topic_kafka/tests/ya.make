@@ -9,9 +9,6 @@ TEST_SRCS(
 
 SIZE(MEDIUM)
 REQUIREMENTS(ram:32 cpu:2)
-IF (SANITIZER_TYPE == "address")
-    REQUIREMENTS(ram:32 cpu:4)
-ENDIF()
 
 DEPENDS(
     ydb/apps/ydb

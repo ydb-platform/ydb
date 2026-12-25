@@ -26,8 +26,5 @@ PEERDIR(
 )
 
 REQUIREMENTS(network:full)
-IF (SANITIZER_TYPE == "address")
-    REQUIREMENTS(ram:32 cpu:2)
-ENDIF()
 
 END()

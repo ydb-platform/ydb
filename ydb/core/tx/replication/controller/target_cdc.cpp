@@ -113,7 +113,10 @@ bool TTargetCdcTopic::PrepareDropDuringCreation(bool cascade, bool abandonSource
         return false;
     }
 
-    const bool finishDestination = Cdc->HasInitialCreateTxId() && !cascade;
+    // SWITCHOVER only attaches an existing feed. Until CompleteCreate saves its topic id,
+    // no mirror can have started, so DROP must not retry the attachment.
+    const bool finishDestination = Cdc->HasInitialCreateTxId() && !cascade
+        && !IsSwitchover(GetReplication()->GetConfig());
     const bool removeSource = !abandonSource && !GetStreamName().empty();
     const bool finishSource = removeSource && !Cdc->HasInitialCreateTxId() && GetStreamState() == EStreamState::Creating;
     const bool creatingDestination = finishDestination && GetDstState() == EDstState::Creating;
@@ -166,6 +169,7 @@ bool TTargetCdcTopic::HandleCreateFailure(ECdcCreateFailure failure, const TActo
             SetStreamState(EStreamState::Removing);
         }
         break;
+    case ECdcCreateFailure::IncompatibleStream:
     case ECdcCreateFailure::StreamAbsent: {
         const auto* replication = GetReplication();
         const bool stoppingForDone = replication->GetDesiredState() == TReplication::EState::Done

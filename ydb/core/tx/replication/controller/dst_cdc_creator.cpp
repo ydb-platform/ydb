@@ -228,6 +228,10 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
 
     void HandleCdcStream(const NKikimrScheme::TEvDescribeSchemeResult& record) {
         if (record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist) {
+            if (Cdc.AttachExisting) {
+                return Error(record.GetStatus(), "CDC attachment requires an existing destination stream",
+                    ECdcCreateFailure::StreamAbsent);
+            }
             if (Cdc.Settings.StreamPathId || Cdc.Settings.TopicPathId) {
                 return Error(record.GetStatus(), record.GetReason());
             }
@@ -246,11 +250,12 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         }
 
         TString error;
-        if (!Cdc.CheckStream(record, SchemeShardId, Owner, error)) {
+        auto failure = ECdcCreateFailure::Other;
+        if (!Cdc.CheckStream(record, SchemeShardId, Owner, error, failure)) {
             const auto createTxId = record.GetPathDescription().GetSelf().GetCreateTxId();
-            const bool otherCreator = createTxId && createTxId != Cdc.InitialCreateTxId;
+            const bool otherCreator = !Cdc.AttachExisting && createTxId && createTxId != Cdc.InitialCreateTxId;
             return Error(NKikimrScheme::StatusPreconditionFailed, error,
-                otherCreator ? ECdcCreateFailure::StreamAbsent : ECdcCreateFailure::Other);
+                otherCreator ? ECdcCreateFailure::StreamAbsent : failure);
         }
 
         DescribeCdc(EPath::Topic);
@@ -266,6 +271,11 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
             return Error(NKikimrScheme::StatusPreconditionFailed, error);
         }
 
+        if (Cdc.NeedsDisable) {
+            Cdc.FillDisable(TxBody, record.GetPathDescription().GetSelf().GetPathVersion());
+            return ExecuteCdcTx();
+        }
+
         if (Cdc.NeedsTopicSetup) {
             Cdc.FillTopicSetup(TxBody, record);
             return ExecuteCdcTx();
@@ -277,6 +287,14 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
     void ExecuteCdcTx() {
         TxBody.SetInternal(true);
         PathId.ToProto(TxBody.MutableExpectedReplicationOwnerPathId());
+
+        if (Cdc.AttachExisting) {
+            // DROP keeps the read-only table and its owner id, but removes the replication.
+            auto& owner = *TxBody.AddApplyIf();
+            owner.SetPathOwnerId(PathId.OwnerId);
+            owner.SetPathId(PathId.LocalPathId);
+        }
+
         if (Refusal
             && google::protobuf::util::MessageDifferencer::Equivalent(TxBody, Refusal->Proposal))
         {
@@ -462,7 +480,7 @@ public:
     TDstCdcCreator(const TActorId& parent, ui64 schemeShardId, const TString& database,
             const TPathId& replicationPathId, ui64 rid, ui64 tid,
             EConsistencyLevel consistency, const NKikimrReplicationController::TCdcTarget& birth,
-            const TString& consumer)
+            const TString& consumer, bool attachExisting)
         : TDstCdcCreator(EMode::Attach, parent, schemeShardId, database, replicationPathId, rid, tid)
     {
         Consistency = consistency;
@@ -471,6 +489,7 @@ public:
         if (birth.HasStreamPathId()) {
             Cdc.Settings.StreamPathId = TPathId::FromProto(birth.GetStreamPathId());
         }
+        Cdc.AttachExisting = attachExisting;
         Cdc.ActivateOnDetach = birth.GetActivateOnDetach();
         Cdc.InitialCreateTxId = birth.GetInitialCreateTxId();
         Definition = birth.GetDefinition();
@@ -539,7 +558,8 @@ IActor* TTargetCdcTopic::MakeDstCreator(const TActorContext& ctx, bool /*probeOn
     if (cdc.HasInitialCreateTxId()) {
         const auto consistency = ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings());
         return new TDstCdcCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetDatabase(),
-            replication->GetPathId(), replication->GetId(), GetId(), consistency, cdc, GetStreamConsumerName());
+            replication->GetPathId(), replication->GetId(), GetId(), consistency, cdc, GetStreamConsumerName(),
+            IsSwitchover(replication->GetConfig()));
     }
 
     const auto* table = replication->FindTarget(cdc.GetParentTargetId());

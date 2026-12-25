@@ -1965,6 +1965,11 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             ->SetReplicationSourceConsumer("another-replication");
         UNIT_ASSERT(!creation.CheckTopic(foreignConsumer, self.GetSchemeshardId(), self.GetOwner(), error));
         UNIT_ASSERT_STRING_CONTAINS(error, "registration changed");
+
+        creation.AttachExisting = true;
+        UNIT_ASSERT_C(creation.CheckTopic(foreignConsumer, self.GetSchemeshardId(), self.GetOwner(), error), error);
+        UNIT_ASSERT(!creation.CheckTopic(missingStorageLimit, self.GetSchemeshardId(), self.GetOwner(), error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "storage limit");
     }
 
     Y_UNIT_TEST(RecoverAttachment) {

@@ -29,6 +29,7 @@ namespace NKikimr::NReplication::NController {
 enum class ECdcCreateFailure {
     Other,
     StreamAbsent,
+    IncompatibleStream,
     UnsupportedPartitions,
 };
 

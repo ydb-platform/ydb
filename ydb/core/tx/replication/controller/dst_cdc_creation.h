@@ -26,6 +26,7 @@ namespace Ydb::Table {
 
 namespace NKikimr::NReplication::NController {
 
+enum class ECdcCreateFailure;
 enum class EConsistencyLevel;
 
 struct TCdcCreation {
@@ -45,6 +46,8 @@ struct TCdcCreation {
     ui64 TableVersion = 0;
     ui64 TablePartitionCount = 0;
     bool ActivateOnDetach = false;
+    bool AttachExisting = false;
+    bool NeedsDisable = false;
     bool NeedsTopicSetup = false;
     NKikimrSchemeOp::TCreateCdcStream& Definition;
     NKikimrPQ::TPQTabletConfig& Topic;
@@ -57,9 +60,10 @@ struct TCdcCreation {
     bool CheckTable(const NKikimrScheme::TEvDescribeSchemeResult& record,
         const TPathId& replicationPathId, ui64 schemeShardId, EConsistencyLevel consistency, TString& owner, TString& error);
     bool CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& record, ui64 schemeShardId,
-        const TString& owner, TString& error);
+        const TString& owner, TString& error, ECdcCreateFailure& failure);
     bool CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& record, ui64 schemeShardId,
         const TString& owner, TString& error);
+    void FillDisable(NKikimrSchemeOp::TModifyScheme& tx, ui64 topicVersion) const;
     void FillCreate(NKikimrSchemeOp::TModifyScheme& tx) const;
     void FillTopicSetup(NKikimrSchemeOp::TModifyScheme& tx,
         const NKikimrScheme::TEvDescribeSchemeResult& record) const;

@@ -895,8 +895,8 @@ Y_UNIT_TEST(DataQueryWithEffects) {
 }
 
 Y_UNIT_TEST_TWIN(DataQueryMulti, NewRbo) {
-    NKikimrConfig::TAppConfig app;
-    app.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+    // Keep all four statements on the selected optimizer even when multi-statement fallback is enabled by default.
+    auto app = RowTablePlanConfig(NewRbo);
     app.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     TKikimrRunner kikimr(TKikimrSettings(app).SetWithSampleTables(false));
     auto db = kikimr.GetTableClient();

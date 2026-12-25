@@ -89,7 +89,8 @@ TIntrusivePtr<IOperator> TOptimizeCBOTreeRule::SimpleMatchAndApply(const TIntrus
     }
 
     TVector<std::shared_ptr<TRelOptimizerNode>> rels;
-    auto joinTree = ConvertJoinTree(cboTree, ctx.TypeCtx, props.ColumnLineage, rels, leaves);
+    TCBOExpressions expressions;
+    auto joinTree = ConvertJoinTree(cboTree, ctx.TypeCtx, props.ColumnLineage, rels, leaves, expressions);
 
     bool allRowStorage = std::any_of(
         rels.begin(),
@@ -163,7 +164,7 @@ TIntrusivePtr<IOperator> TOptimizeCBOTreeRule::SimpleMatchAndApply(const TIntrus
     LogAndTraceJoinTree(ctx, "Optimized join tree", joinTree);
 
     TCompileTraceScope rebuildScope(trace, TCompileTraceLevels::Detail, "Rebuild joins in join order");
-    return ConvertOptimizedTree(joinTree, leaves, cboTree->Pos, ctx.ExprCtx, props);
+    return ConvertOptimizedTree(joinTree, expressions, cboTree->Pos, ctx.ExprCtx, props);
 }
 
 } // namespace NKikimr::NKqp

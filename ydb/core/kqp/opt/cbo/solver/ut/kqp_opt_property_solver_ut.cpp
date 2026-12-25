@@ -59,6 +59,9 @@ TGraph MakeGraph(const TRelationGraph& topology) {
 TOrderingsStateMachine AssignShuffleOrderings(TGraph& graph) {
     TFDStorage storage;
     for (const auto& edge : graph.GetEdges()) {
+        if (edge.LeftJoinKeys.empty()) {
+            continue;
+        }
         storage.AddShuffling(TShuffling(edge.LeftJoinKeys));
         storage.AddEquivalence(edge.LeftJoinKeys[0], edge.RightJoinKeys[0], false);
     }
@@ -149,6 +152,81 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         }
         TDPHypEnumerator(graph, sink).Enumerate();
         UNIT_ASSERT_VALUES_EQUAL(sink.Cuts, 35);
+    }
+
+    Y_UNIT_TEST(ScalarPredicatesConnectAndPriceCuts) {
+        // (A JOIN B ON a.x=b.x) JOIN C ON a.y=c.y AND b.z<c.z
+        // B and C form a legal first join even though they have no key.
+        auto leaf = [](const TString& label) {
+            return std::make_shared<TRelOptimizerNode>(label, TOptimizerStatistics(BaseTable, 10, 1, 80));
+        };
+        auto ab = std::make_shared<TJoinOptimizerNode>(leaf("a"), leaf("b"),
+            TVector<TJoinColumn>{{"a", "x"}}, TVector<TJoinColumn>{{"b", "x"}}, InnerJoin,
+            EJoinAlgoType::Undefined, false, false);
+        auto abc = std::make_shared<TJoinOptimizerNode>(ab, leaf("c"),
+            TVector<TJoinColumn>{{"a", "y"}}, TVector<TJoinColumn>{{"c", "y"}}, InnerJoin,
+            EJoinAlgoType::Undefined, false, false);
+        abc->JoinFilters = {{0, {"b", "c"}, 0.125}, {1, {"a", "b", "c"}, 0.5}};
+        TProvider provider;
+        for (const bool distribution : {false, true}) {
+            for (const bool first : {false, true}) {
+                auto hints = TOptimizerHints::Parse(first ? "JoinOrder(a (c b))" : "JoinOrder((a b) c)");
+                auto graph = MakeJoinHypergraph<TSet>(abc, hints, false);
+                auto fsm = AssignShuffleOrderings(graph);
+                auto best = distribution
+                    ? TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve(hints)
+                    : TPropertyJoinSolver(graph, provider, Timeout).Solve(hints);
+                auto tree = MaterializeJoinTree(graph, best);
+                if (first) {
+                    UNIT_ASSERT_VALUES_EQUAL(Order(best), "(a,(c,b))");
+                    const auto& cb = static_cast<const TJoinOptimizerNode&>(*tree->RightArg);
+                    UNIT_ASSERT(cb.LeftJoinKeys.empty() && cb.ShuffleLeftSideBy.empty() && cb.ShuffleRightSideBy.empty());
+                    UNIT_ASSERT_VALUES_EQUAL(cb.JoinFilters.size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(cb.JoinFilters.front().Id, 0);
+                    UNIT_ASSERT_VALUES_EQUAL(cb.StatsBeforeFilter->Nrows, 100.);
+                    UNIT_ASSERT_VALUES_EQUAL(cb.Stats.Nrows, 12.5);
+                    UNIT_ASSERT_VALUES_EQUAL(cb.Stats.ByteSize, 200.);
+                    UNIT_ASSERT_VALUES_EQUAL(cb.Stats.Cost, 140.);
+                    UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 2);
+                    UNIT_ASSERT(tree->JoinFilters.empty());
+                    UNIT_ASSERT_VALUES_EQUAL(tree->PostJoinFilters.size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(tree->PostJoinFilters.front().Id, 1);
+                    UNIT_ASSERT_VALUES_EQUAL(tree->Stats.Nrows, 12.5);
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL(Order(best), "((a,b),c)");
+                    UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(tree->JoinFilters.size(), 2);
+                    UNIT_ASSERT(tree->PostJoinFilters.empty());
+                    UNIT_ASSERT_VALUES_EQUAL(tree->StatsBeforeFilter->Nrows, 40.);
+                    UNIT_ASSERT_VALUES_EQUAL(tree->Stats.Nrows, 2.5);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(ScalarPredicateAfterNullExtension) {
+        TGraph graph;
+        for (auto label : {"a", "b", "c"}) {
+            graph.AddNode(std::make_shared<TRelOptimizerNode>(label, TOptimizerStatistics(BaseTable, 10)));
+        }
+        const TSet a(1), b(2), c(4);
+        graph.AddEdge({a | b, c, InnerJoin, false, false, true, {}, {}, {{42, {"b", "c"}, 0.5}}});
+        graph.AddEdge({a, c, InnerJoin, false, false, false, {{"a", "x"}}, {{"c", "x"}}});
+        graph.AddEdge({a | c, b, LeftJoin, false, false, false, {{"a", "x"}}, {{"b", "x"}},
+                       {{7, {"a", "b"}, 0.01}}});
+        TProvider provider;
+        auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve();
+        auto tree = MaterializeJoinTree(graph, plan);
+        UNIT_ASSERT_VALUES_EQUAL(tree->JoinFilters.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tree->JoinFilters.front().Id, 7);
+        UNIT_ASSERT_VALUES_EQUAL(tree->PostJoinFilters.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tree->PostJoinFilters.front().Id, 42);
+        UNIT_ASSERT_VALUES_EQUAL(tree->Stats.Nrows, tree->StatsBeforeFilter->Nrows * 0.5);
+
+        // A semi join hides b, so its output cannot evaluate b.z < c.z.
+        graph.GetEdge(4).JoinKind = graph.GetEdge(5).JoinKind = LeftSemi;
+        const TJoinCut cut(graph, a | c, b);
+        UNIT_ASSERT(!cut.IsValid());
     }
 
     Y_UNIT_TEST(PartitioningCanPayForItselfAtTheParent) {

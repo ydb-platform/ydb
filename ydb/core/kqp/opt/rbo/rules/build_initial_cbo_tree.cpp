@@ -1,4 +1,5 @@
 #include "kqp_rules_include.h"
+#include "kqp_cbo_trees.h"
 
 namespace NKikimr {
 namespace NKqp {
@@ -12,25 +13,22 @@ bool TBuildInitialCBOTreeRule::QuickMatch(const TIntrusivePtr<IOperator>& input)
  * There could be an intermediate filter in between, we also check that
  */
 TIntrusivePtr<IOperator> TBuildInitialCBOTreeRule::SimpleMatchAndApply(const TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
-    Y_UNUSED(ctx);
     Y_UNUSED(props);
 
-    // The CBO has no mark join: it stays out of the trees, as a leaf of those above it.
-    auto isMarkJoin = [](const TIntrusivePtr<IOperator>& op) {
-        return op->Kind == EOperator::Join && CastOperator<TOpJoin>(op)->IsMarkJoin();
-    };
-
-    auto containsJoins = [&](const TIntrusivePtr<IOperator>& op) {
+    // Unsupported joins form a boundary. A parent can still use the whole
+    // subtree as a leaf and reorder the joins above it.
+    auto containsJoins = [&ctx](const TIntrusivePtr<IOperator>& op) {
         TIntrusivePtr<IOperator> maybeJoin = op;
         if (op->Kind == EOperator::Filter) {
             maybeJoin = CastOperator<TOpFilter>(op)->GetInput();
         }
-        return (maybeJoin->Kind == EOperator::Join && !isMarkJoin(maybeJoin)) || maybeJoin->Kind == EOperator::CBOTree;
+        return (maybeJoin->Kind == EOperator::Join && CanIncludeInCBOTree(CastOperator<TOpJoin>(*maybeJoin), ctx.UdfDeterminism)) ||
+            maybeJoin->Kind == EOperator::CBOTree;
     };
 
-    if (input->Kind == EOperator::Join && !isMarkJoin(input)) {
+    if (input->Kind == EOperator::Join) {
         auto join = CastOperator<TOpJoin>(input);
-        if (join->JoinFilters.empty() && !containsJoins(join->GetLeftInput()) && !containsJoins(join->GetRightInput())) {
+        if (CanIncludeInCBOTree(*join, ctx.UdfDeterminism) && !containsJoins(join->GetLeftInput()) && !containsJoins(join->GetRightInput())) {
             return MakeIntrusive<TOpCBOTree>(input, input->Pos);
         }
     }

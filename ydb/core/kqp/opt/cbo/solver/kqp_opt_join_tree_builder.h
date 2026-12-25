@@ -42,7 +42,7 @@ std::shared_ptr<TJoinOptimizerNode> MaterializeJoinTree(
         if (deferredDistribution) {
             deferredDistribution->ChooseForFixedJoin(inputs, *join, left.Plan->Stats, right.Plan->Stats);
         }
-        const bool partitioned = TJoinExchange::IsPartitioned(join->JoinType, join->JoinAlgo);
+        const bool partitioned = TJoinExchange::IsPartitioned(op, join->JoinAlgo);
         const auto exchange = join->Exchange.value_or(TJoinExchange{0, partitioned, partitioned});
         const auto required = partitioned ? std::optional{exchange.Edge} : std::nullopt;
         const TJoinKeys keys(inputs, left.Equalities, right.Equalities, required);
@@ -61,6 +61,12 @@ std::shared_ptr<TJoinOptimizerNode> MaterializeJoinTree(
             result->ShuffleRightSideBy = edge.RightJoinKeys;
         }
         result->PostJoinConditions.assign(keys.Filters.begin(), keys.Filters.end());
+        for (const auto* predicate : cut.JoinFilters()) {
+            result->JoinFilters.push_back(*predicate);
+        }
+        for (const auto* predicate : cut.PostJoinFilters()) {
+            result->PostJoinFilters.push_back(*predicate);
+        }
         return {std::move(result), left.Relations | right.Relations, keys.SaveEqualities()};
     };
     return std::static_pointer_cast<TJoinOptimizerNode>(build(build, root).Plan);

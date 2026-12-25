@@ -19,9 +19,10 @@ struct TJoinExchange {
     bool Left = false;
     bool Right = false;
 
-    // Cross joins always broadcast, even when using a hash join operator.
-    static bool IsPartitioned(EJoinKind kind, EJoinAlgoType algo) {
-        return kind != Cross && (algo == EJoinAlgoType::GraceJoin || algo == EJoinAlgoType::ReverseBlockJoin);
+    // Keyless joins broadcast, even when using a hash join operator.
+    static bool IsPartitioned(const auto& edge, EJoinAlgoType algo) {
+        return !edge.LeftJoinKeys.empty() && edge.JoinKind != Cross &&
+            (algo == EJoinAlgoType::GraceJoin || algo == EJoinAlgoType::ReverseBlockJoin);
     }
 };
 

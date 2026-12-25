@@ -24,6 +24,7 @@ class TExpression;
 void FinalizeRoot(TOpRoot& root, TPlanProps&& props);
 
 bool ReferencesUnresolvedSubplan(const TExpression& expr, const TPlanProps& props);
+double EstimateJoinFilterSelectivity(const TExpression& predicate);
 // Ordered keys for a new aggregation shuffle, expressed in input/output column IDs.
 // Positions correspond; preserved input partitioning may use a different order or subset.
 TOrderedIUs<> GetAggregateInputShuffle(const TOpAggregate& aggregate);

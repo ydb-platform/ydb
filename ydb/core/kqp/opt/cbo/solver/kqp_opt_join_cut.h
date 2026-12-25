@@ -65,7 +65,20 @@ public:
     bool IsValid() const { return Forward_ || Reverse_; }
     bool CanSwap() const { return Forward_ && Reverse_; }
 
-    // One resolution per unordered pair. Keep every edge available for
+    const auto& JoinFilters() const { return JoinFilters_; }
+    const auto& PostJoinFilters() const { return PostJoinFilters_; }
+
+    // Even a forced lookup needs a key. Only an inner residual can run
+    // after the lookup without changing which rows the join preserves.
+    bool Supports(EJoinAlgoType algo) const {
+        if (algo == EJoinAlgoType::LookupJoin || algo == EJoinAlgoType::LookupJoinReverse) {
+            const auto& op = *Edges_.front();
+            return !op.LeftJoinKeys.empty() && (op.JoinKind == InnerJoin || JoinFilters_.empty());
+        }
+        return true;
+    }
+
+    // One resolution per unordered pair. Keep every key edge available for
     // physical choices, even when some ON comparisons are redundant.
     struct TOrientation {
         const TJoinCut& Cut;
@@ -111,23 +124,24 @@ private:
         }
 
         Edges_.push_back(e);
+        HasPredicates_ |= !e->JoinFilters.empty();
         if (!e->IsCommutative) {
             Forward_ &= !e->IsReversed;
             Reverse_ &= e->IsReversed;
         }
     }
 
-    // In increasing order of precedence. Only ordinary INNER equalities
+    // In increasing order of precedence. Only ordinary INNER predicates
     // can move to a filter. ANY needs its whole match key to select a row.
-    enum class ERole { RemovableCross, MovableEquality, RequiredOperator };
+    enum class ERole { RemovableCross, MovablePredicate, RequiredOperator };
 
     static ERole Role(const TEdge& edge) {
         if (edge.IsCommutative && !edge.LeftAny && !edge.RightAny) {
-            if (edge.JoinKind == Cross && edge.LeftJoinKeys.empty()) {
+            if (edge.JoinKind == Cross && edge.LeftJoinKeys.empty() && edge.JoinFilters.empty()) {
                 return ERole::RemovableCross;
             }
-            if (edge.JoinKind == InnerJoin && !edge.LeftJoinKeys.empty()) {
-                return ERole::MovableEquality;
+            if (edge.JoinKind == InnerJoin && (!edge.LeftJoinKeys.empty() || !edge.JoinFilters.empty())) {
+                return ERole::MovablePredicate;
             }
         }
         return ERole::RequiredOperator;
@@ -156,8 +170,26 @@ private:
                 return true;
             });
         }
-        if (!FilterEdges_.empty() && !CanApplyFilters(*Edges_.front())) {
+        if (HasPredicates_) {
+            SelectKeys();
+        }
+        if ((!FilterEdges_.empty() || !PostJoinFilters_.empty()) && !CanApplyFilters(*Edges_.front())) {
             Forward_ = Reverse_ = false;
+        }
+    }
+
+    void SelectKeys() {
+        const auto* primary = Edges_.front();
+        EraseIf(Edges_, [&](const TEdge* e) {
+            for (const auto& predicate : e->JoinFilters) {
+                JoinFilters_.push_back(&predicate);
+            }
+            return e->LeftJoinKeys.empty();
+        });
+        // Only keys offer partitioning choices. A purely scalar cut still
+        // needs one edge to describe the join operator.
+        if (Edges_.empty()) {
+            Edges_.push_back(primary);
         }
     }
 
@@ -168,8 +200,13 @@ private:
             case ERole::RequiredOperator:
                 Forward_ = Reverse_ = false;
                 return;
-            case ERole::MovableEquality:
-                FilterEdges_.push_back(&e);
+            case ERole::MovablePredicate:
+                for (const auto& predicate : e.JoinFilters) {
+                    PostJoinFilters_.push_back(&predicate);
+                }
+                if (!e.LeftJoinKeys.empty()) {
+                    FilterEdges_.push_back(&e);
+                }
                 return;
         }
     }
@@ -181,6 +218,13 @@ private:
         if (left || right) {
             const TOrientation inputs{*this, op.IsReversed};
             const auto& output = left ? inputs.Left() : inputs.Right();
+            for (const auto* predicate : PostJoinFilters_) {
+                for (const auto& name : predicate->Relations) {
+                    if (!output[Graph_.GetNodeId(name)]) {
+                        return false;
+                    }
+                }
+            }
             const auto visible = [&](const TJoinColumn& column) { return output[Graph_.GetNodeId(column.RelName)]; };
             for (const auto* edge : FilterEdges_) {
                 if (!AllOf(edge->LeftJoinKeys, visible) || !AllOf(edge->RightJoinKeys, visible)) {
@@ -196,6 +240,9 @@ private:
     const TGraph& Graph_;
     TStackVec<const TEdge*, 8> Edges_;
     TStackVec<const TEdge*, 2> FilterEdges_;
+    TStackVec<const TJoinPredicate*, 2> JoinFilters_;
+    TStackVec<const TJoinPredicate*, 1> PostJoinFilters_;
+    bool HasPredicates_ = false;
     bool Forward_ = true;
     bool Reverse_ = true;
 };

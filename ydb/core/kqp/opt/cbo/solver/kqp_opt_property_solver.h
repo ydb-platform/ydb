@@ -144,14 +144,25 @@ private:
 
     // TJoinKeys already removed implied comparisons. Assume independence
     // only among the remaining filters and price them once per cut.
-    std::optional<double> EstimateFilters(const TJoinKeys& keys) const {
-        if (keys.Filters.empty()) {
+    std::optional<double> EstimateFilters(const TJoinCut<TNodeSet>& cut, const TJoinKeys& keys) const {
+        // An inner ON predicate restricts the result. Applying an outer
+        // join's ON selectivity to its output would lose preserved rows.
+        const bool inner = cut.Preferred().PrimaryEdge().JoinKind == InnerJoin;
+        if (keys.Filters.empty() && cut.PostJoinFilters().empty() && (!inner || cut.JoinFilters().empty())) {
             return std::nullopt;
         }
         auto stats = [&](const TJoinColumn& key) -> const TOptimizerStatistics& {
             return Graph_.GetNodes()[Graph_.GetNodeId(key.RelName)].RelationOptimizerNode->Stats;
         };
         double selectivity = 1.;
+        if (inner) {
+            for (const auto* predicate : cut.JoinFilters()) {
+                selectivity *= predicate->Selectivity;
+            }
+        }
+        for (const auto* predicate : cut.PostJoinFilters()) {
+            selectivity *= predicate->Selectivity;
+        }
         for (const auto& [left, right] : keys.Filters) {
             selectivity *= EstimateColumnEquality(stats(left), left.AttributeName, stats(right), right.AttributeName);
         }
@@ -176,7 +187,11 @@ private:
             it->second.Incident = first.Incident | second.Incident;
             it->second.Equalities = keys.SaveEqualities();
         }
-        const TJoinContext context{it->second.Plans, GetHints(set), set == Root_, EstimateFilters(keys)};
+        auto hints = GetHints(set);
+        if (hints.Algorithm && !cut.Supports(hints.Algorithm->Algo)) {
+            hints.Algorithm = nullptr;
+        }
+        const TJoinContext context{it->second.Plans, hints, set == Root_, EstimateFilters(cut, keys)};
         const TSide left{lhs.Plans, keys.Left};
         const TSide right{rhs.Plans, keys.Right};
 
@@ -194,7 +209,9 @@ private:
             return;
         }
         for (auto algo : AllJoinAlgos) {
-            consider(algo);
+            if (cut.Supports(algo)) {
+                consider(algo);
+            }
         }
     }
 
@@ -223,7 +240,7 @@ private:
     template <class... TRules>
     Y_FORCE_INLINE void TryPair(const TBoundJoin& join, const TEntry& lhs, const TEntry& rhs, const TRules&... rules) {
         const auto& [context, edge, lhsKeys, rhsKeys, algo] = join;
-        if (!context.Hints.Algorithm && !Provider_.IsJoinApplicable(lhs.Plan, rhs.Plan, lhsKeys, rhsKeys, algo, edge.JoinKind)) {
+        if (!context.Hints.Algorithm && !Provider_.IsJoinApplicable(lhs.Plan, rhs.Plan, lhsKeys, rhsKeys, algo, edge.ExecutionKind())) {
             return;
         }
         auto cost = [&](const TJoinActions& actions) {
@@ -242,7 +259,7 @@ private:
         const auto& [context, edge, lhsKeys, rhsKeys, algo] = join;
         const auto filter = context.FilterSelectivity;
         auto stats = Provider_.ComputeJoinStatsV2(lhs.Plan->Stats, rhs.Plan->Stats, lhsKeys, rhsKeys,
-            algo, edge.JoinKind, filter ? nullptr : context.Hints.Rows, actions.ShuffleLeft(),
+            algo, edge.ExecutionKind(), filter ? nullptr : context.Hints.Rows, actions.ShuffleLeft(),
             actions.ShuffleRight(), filter ? nullptr : context.Hints.Bytes);
 
         // If a join produces 40 rows and a residual filter passes 10%, charge

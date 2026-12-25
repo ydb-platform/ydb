@@ -26,10 +26,8 @@ namespace {
 constexpr TDuration RESPONSE_TIMEOUT = TDuration::MilliSeconds(300);
 // How often to check whether an unavailable balancer has come back.
 constexpr TDuration RETRY_PERIOD = TDuration::Seconds(1);
-// Unused quota must not be accumulated on the nodes.
-constexpr TDuration PORTION_TTL = TDuration::Seconds(1);
-// A portion includes the quota that the node is going to spend during this time.
-constexpr TDuration PREFETCH_WINDOW = TDuration::MilliSeconds(100);
+// Quota is requested only for the waiting requests, so it is left only if they did not wait for it.
+constexpr TDuration PORTION_TTL = TDuration::MilliSeconds(200);
 
 constexpr TDuration CLEANUP_PERIOD = TDuration::Minutes(1);
 constexpr TDuration IDLE_TOPIC_TTL = TDuration::Minutes(10);
@@ -75,11 +73,6 @@ class TQueueQuoter: public TActorBootstrapped<TQueueQuoter> {
         double LocalTokens = 0;
         TInstant LocalTokensUpdatedAt;
         TInstant RetryAt;
-
-        // Consumption for the last full window and for the current one
-        ui64 LastConsumed = 0;
-        ui64 Consumed = 0;
-        TInstant WindowStart;
 
         TInstant NextCheck;
     };
@@ -269,18 +262,7 @@ private:
         } else {
             return false;
         }
-
-        RollConsumptionWindow(resource, now);
-        ++resource.Consumed;
         return true;
-    }
-
-    static void RollConsumptionWindow(TResource& resource, TInstant now) {
-        if (now >= resource.WindowStart + PREFETCH_WINDOW) {
-            resource.LastConsumed = now < resource.WindowStart + 2 * PREFETCH_WINDOW ? resource.Consumed : 0;
-            resource.Consumed = 0;
-            resource.WindowStart = now;
-        }
     }
 
     void SwitchToLocalLimit(const TString& topicPath, TResource& resource, TInstant now) {
@@ -299,9 +281,7 @@ private:
         if (resource.RequestedAt) {
             return;
         }
-        RollConsumptionWindow(resource, now);
-        const ui64 prefetch = resource.LastConsumed;
-        if (resource.Local ? now < resource.RetryAt : resource.Waiters.empty() && resource.Tokens >= (prefetch + 1) / 2) {
+        if (resource.Local ? now < resource.RetryAt : resource.Waiters.empty()) {
             return;
         }
 
@@ -316,7 +296,7 @@ private:
 
         resource.Cookie = ++LastCookie_;
         Requests_.emplace(resource.Cookie, TRequestKey{.TopicPath = topicPath, .Resource = resourceId});
-        const ui64 amount = Max<ui64>(resource.Waiters.size() + prefetch, 1);
+        const ui64 amount = Max<ui64>(resource.Waiters.size(), 1); // nobody waits if it is a check of an unavailable balancer
         Send(
             MakePipePerNodeCacheID(false),
             NActors::NewEvent<TEvPipeCache::TEvForward>(NActors::NewEvent<TEvPQ::TEvYmqQuotaRequest>(resourceId, resource.Rate, amount), topic.BalancerTabletId, true),

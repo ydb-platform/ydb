@@ -12,11 +12,10 @@ from ydb.tests.library.common.types import Erasure
 from ydb.tests.library.sqs.test_base import KikimrSqsTestBase, IS_FIFO_PARAMS
 
 
-SEND_MESSAGE_RATE = 20
-
-
 class TestSqsSharedQueueQuotas(KikimrSqsTestBase):
     erasure = Erasure.BLOCK_4_2
+    send_message_rate = 20
+    min_sent_by_node = 3
 
     @classmethod
     def _setup_config_generator(cls):
@@ -28,11 +27,11 @@ class TestSqsSharedQueueQuotas(KikimrSqsTestBase):
             'quota_deadline_ms': 150,
             'local_rate_limiter_config': {
                 'rates': {
-                    'std_send_message_rate': SEND_MESSAGE_RATE,
+                    'std_send_message_rate': cls.send_message_rate,
                     'std_receive_message_rate': 1000,
                     'std_delete_message_rate': 1000,
                     'std_change_message_visibility_rate': 1000,
-                    'fifo_send_message_rate': SEND_MESSAGE_RATE,
+                    'fifo_send_message_rate': cls.send_message_rate,
                     'fifo_receive_message_rate': 1000,
                     'fifo_delete_message_rate': 1000,
                     'fifo_change_message_visibility_rate': 1000,
@@ -88,12 +87,18 @@ class TestSqsSharedQueueQuotas(KikimrSqsTestBase):
         duration = 10
         sent = self._send_from_nodes(is_fifo, nodes, duration)
         # the burst of one second and the last requests
-        assert_that(sum(sent), less_than_or_equal_to(SEND_MESSAGE_RATE * (duration + 2)))
-        assert_that(sum(sent), greater_than_or_equal_to(SEND_MESSAGE_RATE * duration * 0.7))
+        assert_that(sum(sent), less_than_or_equal_to(self.send_message_rate * (duration + 2)))
+        assert_that(sum(sent), greater_than_or_equal_to(self.send_message_rate * duration * 0.7))
         # nobody is left without quota
-        assert_that(min(sent), greater_than_or_equal_to(3), sent)
+        assert_that(min(sent), greater_than_or_equal_to(self.min_sent_by_node), sent)
 
         # one node can use the whole quota
         sent = self._send_from_nodes(is_fifo, [0], duration)
-        assert_that(sum(sent), less_than_or_equal_to(SEND_MESSAGE_RATE * (duration + 2)))
-        assert_that(sum(sent), greater_than_or_equal_to(SEND_MESSAGE_RATE * duration * 0.7))
+        assert_that(sum(sent), less_than_or_equal_to(self.send_message_rate * (duration + 2)))
+        assert_that(sum(sent), greater_than_or_equal_to(self.send_message_rate * duration * 0.7))
+
+
+class TestSqsSharedQueueQuotasLowRate(TestSqsSharedQueueQuotas):
+    # The rate is less than the number of nodes, so quota must not stay on a node that does not need it.
+    send_message_rate = 2
+    min_sent_by_node = 0  # about 3 messages per node, it is too few to check the shares

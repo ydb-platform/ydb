@@ -32,6 +32,8 @@ namespace NKikimr::NSQS {
             size_t Describes = 0;
             size_t Requests = 0;
             ui64 LastAmount = 0;
+            ui64 Granted = 0;
+            TDuration GrantDelay = TDuration::MilliSeconds(1);
         };
 
         // Scheme cache, pipe cache and the balancer of the topic
@@ -79,8 +81,9 @@ namespace NKikimr::NSQS {
                     case TBalancerState::EMode::Grant: {
                         const ui64 amount = Min(State_->Quota, request->Record.GetAmount());
                         State_->Quota -= amount;
+                        State_->Granted += amount;
                         // the balancer holds a request without quota
-                        TActivationContext::Schedule(amount ? TDuration::MilliSeconds(1) : TDuration::MilliSeconds(100),
+                        TActivationContext::Schedule(amount ? State_->GrantDelay : TDuration::MilliSeconds(100),
                             new IEventHandle(ev->Sender, SelfId(), new TEvPQ::TEvYmqQuotaResponse(request->Record.GetResource(), amount), 0, ev->Cookie));
                         break;
                     }
@@ -163,9 +166,25 @@ namespace NKikimr::NSQS {
             UNIT_ASSERT_VALUES_EQUAL(State.LastAmount, 10);
         }
 
-        Y_UNIT_TEST_F(PrefetchReducesRequests, TQuoterFixture) {
-            Consume(*this, 1000, 100000);
-            UNIT_ASSERT_LE_C(State.Requests, 500, State.Requests);
+        Y_UNIT_TEST_F(RequestsQuotaOnlyForWaiters, TQuoterFixture) {
+            Consume(*this, 100, 1000);
+            UNIT_ASSERT_VALUES_EQUAL(State.Requests, 100);
+            UNIT_ASSERT_VALUES_EQUAL(State.Granted, 100); // nothing is left on the node
+        }
+
+        Y_UNIT_TEST_F(RequestsAreBatched, TQuoterFixture) {
+            Consume(*this, 1, 1000); // the balancer is resolved
+            TVector<TActorId> edges;
+            for (size_t i = 0; i < 100; ++i) {
+                edges.push_back(Request(1000));
+            }
+            for (const auto& edge : edges) {
+                UNIT_ASSERT_EQUAL(Wait(edge), EResult::Success);
+            }
+            // the first request goes at once, the others wait for the answer to it
+            UNIT_ASSERT_VALUES_EQUAL(State.Requests, 3);
+            UNIT_ASSERT_VALUES_EQUAL(State.LastAmount, 99);
+            UNIT_ASSERT_VALUES_EQUAL(State.Granted, 101);
         }
 
         Y_UNIT_TEST_F(IdleQueueDoesNotAskForQuota, TQuoterFixture) {
@@ -194,10 +213,21 @@ namespace NKikimr::NSQS {
         }
 
         Y_UNIT_TEST_F(UnusedPortionExpires, TQuoterFixture) {
-            Consume(*this, 100, 100000);
-            Runtime.DispatchEvents({}, TDuration::Seconds(2));
-            State.Quota = 0;
-            UNIT_ASSERT_EQUAL(Wait(Request(100000, TDuration::MilliSeconds(150))), EResult::Deadline);
+            Consume(*this, 1, 1000);
+            const auto leaveQuotaOnNode = [&] {
+                State.Quota = 1;
+                State.GrantDelay = TDuration::MilliSeconds(100);
+                UNIT_ASSERT_EQUAL(Wait(Request(1000, TDuration::MilliSeconds(50))), EResult::Deadline);
+                Runtime.DispatchEvents({}, TDuration::MilliSeconds(60));
+                UNIT_ASSERT_VALUES_EQUAL(State.Quota, 0);
+            };
+
+            leaveQuotaOnNode();
+            UNIT_ASSERT_EQUAL(Wait(Request(1000, TDuration::MilliSeconds(50))), EResult::Success);
+
+            leaveQuotaOnNode();
+            Runtime.DispatchEvents({}, TDuration::MilliSeconds(300));
+            UNIT_ASSERT_EQUAL(Wait(Request(1000, TDuration::MilliSeconds(50))), EResult::Deadline);
         }
 
         void LocalLimitTest(TQuoterFixture& f) {

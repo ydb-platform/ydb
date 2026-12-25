@@ -646,14 +646,9 @@ struct TUserTable : public TThrRefBase {
     bool ResetTableSchemaVersion();
     void InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId);
 
-    enum class EColumnBuildOutcome {
-        Apply,
-        Cancel,
-    };
-
     // Returns whether a column became visible and requires a CDC schema change.
-    bool FinishUnownedColumnBuilding();
-    bool FinishOwnedColumnBuilding(ui32 columnId, ui64 buildIndexId, EColumnBuildOutcome outcome);
+    bool FinishColumnBuilding();
+    bool PublishGeneratedColumn(ui32 columnId, ui64 buildIndexId);
 
     NKikimrSchemeOp::TTableDetailedMetricsSettings::EMetricsLevel GetDetailedMetricsLevel() const {
         return DetailedMetricsLevel;

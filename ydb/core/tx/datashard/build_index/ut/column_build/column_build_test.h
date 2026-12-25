@@ -10,17 +10,20 @@ public:
     static constexpr ui64 BuildId = 42;
 
     explicit TColumnBuildTest(ui32 shardCount = 1)
-        : TColumnBuildTest(TShardedTableOptions().Shards(shardCount))
+        : TColumnBuildTest(TShardedTableOptions().Shards(shardCount), {}, {}, BuildId)
     {}
 
     explicit TColumnBuildTest(const TShardedTableOptions& options,
         const NKikimrSchemeOp::TDefaultExpressionColumnDescription& expression = {},
-        const NKikimrConfig::TFeatureFlags& featureFlags = {})
-        : TUploadTestTable(options, [&expression](auto& value) {
+        const NKikimrConfig::TFeatureFlags& featureFlags = {},
+        ui64 uploadTarget = 0)
+        : TUploadTestTable(options, [&expression, uploadTarget](auto& value) {
             value.SetIsBuildInProgress(true);
-            value.SetBuildIndexId(BuildId);
             if (expression.GetStored()) {
                 *value.MutableDefaultFromExpression() = expression;
+                value.SetBuildIndexId(BuildId);
+            } else if (uploadTarget) {
+                value.SetBuildIndexId(uploadTarget);
             }
         }, featureFlags)
     {}
@@ -28,12 +31,17 @@ public:
     void PublishColumnForReads() {
         auto& shard = FirstShard();
         const auto& active = *shard.GetUserTables().at(TableId.PathId.LocalPathId);
-        UNIT_ASSERT(active.Columns.at(ValueColumn).MatchesActiveBuild(BuildId));
+        const auto& columnInfo = active.Columns.at(ValueColumn);
+        UNIT_ASSERT(columnInfo.IsBuildInProgress);
 
         NKikimrSchemeOp::TTableDescription schema;
         active.GetSchema(schema);
         auto ready = MakeIntrusive<NDataShard::TUserTable>(active, schema);
-        UNIT_ASSERT(ready->FinishOwnedColumnBuilding(ValueColumn, BuildId, TUserTable::EColumnBuildOutcome::Apply));
+        if (columnInfo.BuildIndexId) {
+            UNIT_ASSERT(ready->PublishGeneratedColumn(ValueColumn, BuildId));
+        } else {
+            UNIT_ASSERT(ready->FinishColumnBuilding());
+        }
         UNIT_ASSERT(!ready->Columns.at(ValueColumn).IsBuildInProgress);
         UNIT_ASSERT_VALUES_EQUAL(ready->Columns.at(ValueColumn).BuildIndexId, 0u);
 

@@ -64,13 +64,10 @@ public:
             tableInfo = DataShard.AlterTableDropIndex(ctx, txc, pathId, version, indexPathId);
         } else {
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
-            if (columnId) {
-                const auto columnOutcome = outcome.HasApply()
-                    ? TUserTable::EColumnBuildOutcome::Apply
-                    : TUserTable::EColumnBuildOutcome::Cancel;
-                publishSchemaForCdc = tableInfo->FinishOwnedColumnBuilding(columnId, params.GetBuildIndexId(), columnOutcome);
-            } else {
-                publishSchemaForCdc = tableInfo->FinishUnownedColumnBuilding();
+            if (!columnId) {
+                publishSchemaForCdc = tableInfo->FinishColumnBuilding();
+            } else if (outcome.HasApply()) {
+                publishSchemaForCdc = tableInfo->PublishGeneratedColumn(columnId, params.GetBuildIndexId());
             }
             DataShard.PersistUserTable(db, pathId.LocalPathId, *tableInfo);
         }

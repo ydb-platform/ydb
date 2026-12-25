@@ -108,6 +108,7 @@ namespace NKikimr::NConveyorComposite {
             NActors::TActorId Sink;
             TCounters Counters{"MANAGER_TEST", MakeIntrusive<NMonitoring::TDynamicCounters>()};
             std::vector<TInstant> Deadlines;
+            std::vector<ui64> WakeupTags;
 
             TManagerFixture() {
                 Runtime.Initialize(NKikimr::TAppPrepare().Unwrap());
@@ -118,6 +119,7 @@ namespace NKikimr::NConveyorComposite {
                         return false;
                     }
                     Deadlines.push_back(deadline);
+                    WakeupTags.push_back(ev->template Get<NActors::TEvents::TEvWakeup>()->Tag);
                     return true;
                 });
             }
@@ -920,6 +922,7 @@ namespace NKikimr::NConveyorComposite {
             UNIT_ASSERT(!moved.HasWorksCapacity());
             UNIT_ASSERT_VALUES_EQUAL(query.Query->CpuMaxDemand.load(), 4);
             destination = std::move(moved);
+            UNIT_ASSERT_VALUES_EQUAL(registry.GetAverageWakeUpDeadline(now), now);
             UNIT_ASSERT_VALUES_EQUAL(other.Query->CpuThrottle.load(), 0);
             UNIT_ASSERT_VALUES_EQUAL(other.Query->CpuMaxDemand.load(), 0);
             UNIT_ASSERT_VALUES_EQUAL(query.Query->GetParent()->CpuUsage.load(), 2);
@@ -1512,13 +1515,85 @@ namespace NKikimr::NConveyorComposite {
                     UNIT_ASSERT(std::holds_alternative<TMonotonic>(state.TryStart(attempt)));
                     UNIT_ASSERT_VALUES_EQUAL(registry.GetAverageWakeUpDeadline(now), attempt + TDuration::MicroSeconds(100));
                 }
+                const auto deadline = state.GetWakeUpDeadline().value();
+                TSchedulerQueryState moved(std::move(state));
+                UNIT_ASSERT_VALUES_EQUAL(registry.GetAverageWakeUpDeadline(now), now);
+                UNIT_ASSERT_VALUES_EQUAL(moved.GetWakeUpDeadline().value(), deadline);
+                const auto nextDeadline = std::get<TMonotonic>(moved.TryStart(now));
+                UNIT_ASSERT_VALUES_EQUAL(registry.GetAverageWakeUpDeadline(now), now);
+                state = std::move(moved);
+                UNIT_ASSERT_VALUES_EQUAL(registry.GetAverageWakeUpDeadline(now), nextDeadline);
                 for (ui64 id : {1, 2}) {
                     registry.SetQuery(MakeIdentity(id), id == 1 ? first.Query : second.Query);
                     SetCapacity(registry, MakeIdentity(id), 1);
                     Y_UNUSED(registry.GetStateVerified(MakeIdentity(id)).TryStart(now));
                     UNIT_ASSERT_VALUES_EQUAL(registry.GetAverageWakeUpDeadline(now).GetValue(), now.GetValue() + (id == 1 ? 100 : 150));
                 }
+                registry.UnregisterProcess(MakeIdentity(1));
+                UNIT_ASSERT(registry.TryReleaseQuery(MakeIdentity(1)));
+                UNIT_ASSERT_VALUES_EQUAL(registry.GetAverageWakeUpDeadline(now), now + TDuration::MicroSeconds(201));
+                registry.UnregisterProcess(MakeIdentity(2));
+                UNIT_ASSERT(registry.TryReleaseQuery(MakeIdentity(2)));
+                UNIT_ASSERT_VALUES_EQUAL(registry.GetAverageWakeUpDeadline(now), now);
             }
+        }
+
+        Y_UNIT_TEST(RetryConsultsSchedulerWhileWakeupIsPending) {
+            TManagerFixture fixture;
+            const auto scan = ESpecialTaskCategory::Scan;
+            const auto identity = MakeIdentity(1);
+            auto query = MakeSchedulerQuery(identity, TDuration::Seconds(30), 1, TDuration::Seconds(1));
+            TQueryRegistry external;
+            external.RegisterProcess(identity);
+            external.SetQuery(identity, query.Query);
+            SetCapacity(external, identity, 1);
+            std::optional<TSchedulerLease> occupied(std::get<TSchedulerLease>(external.GetStateVerified(identity).TryStart(TMonotonic::Now())));
+            TAtomicCounter executed;
+            TWorkerEventBlocker<TEvInternal::TEvNewTask> held(fixture.Runtime);
+            fixture.Run(BuildConfig({1}, {{{scan, 1}}}), [&](TTasksManager& manager) {
+                manager.RegisterProcess(scan, "query", 1, TCPULimitsConfig(1), identity);
+                manager.SetQuery(identity, query.Query);
+                manager.MutableCategoryVerified(scan).RegisterTask(1, std::make_shared<TCounterTask>(executed));
+                const auto& tags = fixture.WakeupTags;
+                query.SetFairShare(0);
+                UNIT_ASSERT(!manager.DrainTasks());
+                UNIT_ASSERT_VALUES_EQUAL(tags.size(), 1);
+
+                // HDRF can shorten the delay even while the only CPU is still occupied.
+                query.SetFairShare(1);
+                UNIT_ASSERT(!manager.DrainTasks());
+                UNIT_ASSERT_VALUES_EQUAL(tags.size(), 2);
+                UNIT_ASSERT(tags[1] < tags[0]);
+
+                occupied.reset();
+                UNIT_ASSERT(manager.DrainTasks());
+                UNIT_ASSERT_VALUES_EQUAL(tags.size(), 2);
+            });
+        }
+
+        Y_UNIT_TEST(OnlyMatchingWakeupClearsScheduledRetry) {
+            TManagerFixture fixture;
+            const auto scan = ESpecialTaskCategory::Scan;
+            auto slow = MakeSchedulerQuery(MakeIdentity(1), TDuration::Seconds(30), 0);
+            auto fast = MakeSchedulerQuery(MakeIdentity(2), TDuration::Seconds(10), 0);
+            TAtomicCounter executed;
+            fixture.Run(BuildConfig({1}, {{{scan, 1}}}), [&](TTasksManager& manager) {
+                for (ui64 id : {1, 2}) {
+                    manager.RegisterProcess(scan, ::ToString(id), id, TCPULimitsConfig(1), MakeIdentity(id));
+                    manager.SetQuery(MakeIdentity(id), id == 1 ? slow.Query : fast.Query);
+                    manager.MutableCategoryVerified(scan).RegisterTask(id, std::make_shared<TCounterTask>(executed));
+                    UNIT_ASSERT(!manager.DrainTasks());
+                }
+                const auto& tags = fixture.WakeupTags;
+                UNIT_ASSERT_VALUES_EQUAL(tags.size(), 2);
+                UNIT_ASSERT(tags[1] < tags[0]);
+                manager.OnWakeup(tags[0]);
+                UNIT_ASSERT(!manager.DrainTasks());
+                UNIT_ASSERT_VALUES_EQUAL(tags.size(), 2);
+                manager.OnWakeup(tags[1]);
+                UNIT_ASSERT(!manager.DrainTasks());
+                UNIT_ASSERT_VALUES_EQUAL(tags.size(), 3);
+            });
         }
 
         /* Scenario:

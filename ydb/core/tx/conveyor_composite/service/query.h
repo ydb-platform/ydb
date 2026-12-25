@@ -10,6 +10,7 @@
 
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/noncopyable.h>
 
 #include <memory>
 #include <optional>
@@ -87,13 +88,28 @@ namespace NKikimr::NConveyorComposite {
         void PrepareForRemoval();
     };
 
+    struct TDeadlineSummary {
+        unsigned __int128 Sum = 0;
+        ui64 Count = 0;
+    };
+
     class TSchedulerQueryState {
     private:
         friend class TQueryRegistry;
 
+        struct TQueryDeadline {
+            TDeadlineSummary* Summary = nullptr;
+            std::optional<TMonotonic> Value;
+
+            TQueryDeadline() = default;
+            TQueryDeadline(TQueryDeadline&& other) noexcept;
+            TQueryDeadline& operator=(TQueryDeadline&& other) noexcept;
+            void Set(std::optional<TMonotonic> deadline);
+        };
+
         ui64 ProcessesCount = 0;
         ui64 CpuCount = 0;
-        std::optional<TMonotonic> WakeUpDeadline;
+        TQueryDeadline Deadline;
         std::unique_ptr<NYql::NDq::IDqSchedulableWorkFactory> WorkFactory;
         TSchedulableWorkState Works;
 
@@ -115,8 +131,9 @@ namespace NKikimr::NConveyorComposite {
         const std::optional<TMonotonic>& GetWakeUpDeadline() const;
     };
 
-    class TQueryRegistry {
+    class TQueryRegistry: private TNonCopyable {
     private:
+        TDeadlineSummary Deadlines;
         THashMap<TSchedulerQueryIdentity, TSchedulerQueryState> Queries;
         THashSet<TSchedulerQueryIdentity> PendingShrink;
 

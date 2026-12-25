@@ -815,6 +815,7 @@ message TMonitoringConfig {
     optional string MonitoringCaFile = 23;
     repeated string CompressContentTypes = 24; // by default most text types are compressed
     optional bool ClientCertificateRequired = 25 [default = false];
+    optional bool AllowHttp2 = 26 [default = false];
 }
 
 message TRestartsCountConfig {

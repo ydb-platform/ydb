@@ -78,6 +78,7 @@ public:
         };
         bool RequireCountersAuthentication = false;
         bool RequireHealthcheckAuthentication = false;
+        bool AllowHttp2 = false;
     };
 
     TMon(TConfig config);

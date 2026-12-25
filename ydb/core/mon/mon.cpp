@@ -1993,6 +1993,7 @@ std::future<void> TMon::Start(TActorSystem* actorSystem) {
     addPort->PrivateKeyFile = Config.PrivateKeyFile;
     addPort->CaFile = Config.CaFile;
     addPort->ClientCertificateRequired = Config.ClientCertificateRequired;
+    addPort->AllowHttp2 = Config.AllowHttp2;
     addPort->Secure = !Config.Certificate.empty() || !Config.CertificateFile.empty();
     addPort->MaxRequestsPerSecond = Config.MaxRequestsPerSecond;
 

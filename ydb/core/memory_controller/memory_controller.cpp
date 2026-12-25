@@ -1023,8 +1023,10 @@ TResidentBudget GetResidentBudget(
         const ui64 residentBytes = observedRss
             ? SafeDiff(observedRss, Min(pageCacheTargetBytes, retainedBytes))
             : allocatorFootprint;
-        budget.GrowthHeadroom = getGrowthHeadroom(
+        // Retained pages can fund growth only up to the combined RSS ceiling
+        const ui64 creditedHeadroom = getGrowthHeadroom(
             GetPercent(ResidentGrowthLimitPercent, hardLimitBytes), residentBytes);
+        budget.GrowthHeadroom = Min(budget.MemTableGrowthHeadroom, creditedHeadroom);
     }
 
     return budget;

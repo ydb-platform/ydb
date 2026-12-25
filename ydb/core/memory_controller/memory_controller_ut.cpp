@@ -1165,9 +1165,12 @@ Y_UNIT_TEST(ZeroMemTableMinimumRespectsRssDuringBudgetSearch) {
     memory.Rss = 2_GB * 95 / 100 - 32_MB;
     fixture.Tick();
 
-    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), 544_MB);
+    const bool usesTcMalloc = TStringBuf(NMalloc::MallocInfo().Name).StartsWith("tc");
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Counter("Consumer/SharedCache/Limit"), usesTcMalloc ? 512_MB : 544_MB);
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Reservation"), 32_MB);
-    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 32_MB);
+    UNIT_ASSERT_VALUES_EQUAL(
+        fixture.Counter("Consumer/SharedCache/Reservation"), usesTcMalloc ? 0 : 32_MB);
 }
 
 Y_UNIT_TEST_TWIN(PartiallyFundedMemTableMinimumLeavesCacheHeadroom, ElasticMemTable) {
@@ -1187,6 +1190,7 @@ Y_UNIT_TEST_TWIN(PartiallyFundedMemTableMinimumLeavesCacheHeadroom, ElasticMemTa
 
     auto& memory = fixture.Provider->ProcessMemoryInfo;
     memory.AllocatorCachesMemory = 512_MB;
+    const bool usesTcMalloc = TStringBuf(NMalloc::MallocInfo().Name).StartsWith("tc");
     const auto checkReservations = [&](ui64 allocated, ui64 headroom, ui64 memTableGrowth,
                                        ui64 cacheGrowth)
     {
@@ -1194,7 +1198,10 @@ Y_UNIT_TEST_TWIN(PartiallyFundedMemTableMinimumLeavesCacheHeadroom, ElasticMemTa
         memory.Rss = 2_GB * 95 / 100 - headroom;
         fixture.Tick();
         UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Reservation"), memTableGrowth);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), cacheGrowth);
+        const ui64 expectedCacheGrowth =
+            usesTcMalloc ? Min(cacheGrowth, headroom - memTableGrowth) : cacheGrowth;
+        UNIT_ASSERT_VALUES_EQUAL(
+            fixture.Counter("Consumer/SharedCache/Reservation"), expectedCacheGrowth);
     };
     checkReservations(960_MB, 32_MB, 32_MB, 32_MB);
     checkReservations(961_MB, 32_MB, 32_MB, 31_MB);
@@ -1339,6 +1346,39 @@ Y_UNIT_TEST(AllocatorPressureHostBudgetUsesAllocatorFootprintWhenRssIsMissing) {
     UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, 0);
 }
 
+Y_UNIT_TEST(LargePageCacheTargetCapsSharedCacheGrowthAtRssCeiling) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(4_GB);
+    config.SetTargetUtilizationBytes(2_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(2_GB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(0);
+    TControllerFixture fixture(config);
+    auto& icb = fixture.Runtime.GetAppData().Icb;
+    UNIT_ASSERT(icb);
+    icb->CreateConfigControls(true);
+    const auto target = icb->TCMallocControls.PageCacheTargetSize.AtomicLoad();
+    UNIT_ASSERT(target);
+    target->SetFromHtmlRequest(1536_MB);
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetReport({ .Used = 1_GB, .Demand = 2_GB, .Reclaimable = 1_GB });
+    auto& memory = fixture.Provider->ProcessMemoryInfo;
+    memory.AllocatedMemory = 1536_MB;
+    memory.AllocatorCachesMemory = 1536_MB;
+    const bool usesTcMalloc = TStringBuf(NMalloc::MallocInfo().Name).StartsWith("tc");
+    const auto checkGrant = [&](ui64 rss, ui64 headroom) {
+        memory.Rss = rss;
+        fixture.Tick();
+        UNIT_ASSERT_VALUES_EQUAL(
+            fixture.Counter("Consumer/SharedCache/Reservation"), usesTcMalloc ? headroom : 512_MB);
+    };
+    checkGrant(4_GB - 64_MB, 0);
+    checkGrant(4_GB * 95 / 100 - 128_MB, 128_MB);
+    target->RestoreDefault();
+}
+
 Y_UNIT_TEST(AllocatorGrowthAccountsForOutstandingConsumerUsage) {
     TProcessMemoryInfo memory{};
     memory.AllocatedMemory = 250_MB;
@@ -1352,13 +1392,13 @@ Y_UNIT_TEST(AllocatorGrowthAccountsForOutstandingConsumerUsage) {
                    /* hasAllocatorRetentionStats */ true, 512_MB)
             .GrowthHeadroom;
     };
-    // The retained-memory credit leaves 500 MiB before pending usage
-    UNIT_ASSERT_VALUES_EQUAL(headroom(350_MB), 400_MB);
-    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB), 425_MB);
-    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB, 50_MB), 425_MB);
+    // The 95% RSS ceiling leaves 300 MiB before pending usage
+    UNIT_ASSERT_VALUES_EQUAL(headroom(350_MB), 200_MB);
+    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB), 225_MB);
+    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB, 50_MB), 225_MB);
 
     memory.Rss = 700_MB;
-    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB), 375_MB);
+    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB), 175_MB);
 
     // Process allocations include unrelated memory and exceed the SharedCache report
     memory.AllocatedMemory = 700_MB;

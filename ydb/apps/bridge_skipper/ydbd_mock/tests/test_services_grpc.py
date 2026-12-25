@@ -154,9 +154,10 @@ class SuccessEnvelopeTest(GrpcCase):
 
     async def test_fetch_config_returns_exactly_one_entry_with_valid_yaml(self):
         c = await self.make(piles=2, nodes=3)
-        for mode_req in (ydb_config_pb2.FetchConfigRequest(),
-                         ydb_config_pb2.FetchConfigRequest(mode=ydb_config_pb2.FetchConfigRequest.ALL)
-                         if hasattr(ydb_config_pb2.FetchConfigRequest, "ALL") else ydb_config_pb2.FetchConfigRequest()):
+        all_req = ydb_config_pb2.FetchConfigRequest()
+        all_req.all.SetInParent()
+        for mode_req, expected_mode in ((ydb_config_pb2.FetchConfigRequest(), None), (all_req, "all")):
+            self.assertEqual(mode_req.WhichOneof("mode"), expected_mode)
             resp = await c.config(c.label("pile2")).FetchConfig(mode_req)
             self.assertEqual(resp.operation.status, model.SUCCESS)
             result = operations.unpack(resp.operation, ydb_config_pb2.FetchConfigResult)

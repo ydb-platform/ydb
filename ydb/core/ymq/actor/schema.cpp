@@ -463,7 +463,7 @@ void TAtomicCounterActor::Bootstrap() {
     TExecutorBuilder(SelfId(), RequestId_)
         .RetryOnTimeout()
         .Text(Sprintf(GetNextAtomicValueQuery, RootPath_.c_str()))
-        .StartExecutorActor();
+        .Start();
 }
 
 void TAtomicCounterActor::HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {

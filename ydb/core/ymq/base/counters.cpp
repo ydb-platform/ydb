@@ -490,49 +490,6 @@ void TAPIStatusesCounters::SetAggregatedParent(TAPIStatusesCounters* parent) {
     UnknownCounter.SetAggregatedParent(parent ? &parent->UnknownCounter : nullptr);
 }
 
-TFolderCounters::TFolderCounters(const TUserCounters* userCounters, const TString& folderId, bool insertCounters)
-    : UserCounters(userCounters->UserCounters)
-    , FolderId(folderId)
-{
-    if (insertCounters) {
-        FolderCounters = GetFolderCounters(UserCounters, folderId);
-    } else {
-        FolderCounters = {new ::NMonitoring::TDynamicCounters(), new ::NMonitoring::TDynamicCounters()};
-    }
-    //InitCounters();
-}
-
-void TFolderCounters::InitCounters() {
-    if (Inited) {
-        return;
-    }
-    Inited = true;
-
-    InsertCounters();
-    if (UserCounters.YmqCounters) {
-        total_count.Init(
-            FolderCounters.YmqCounters, ELifetime::Expiring, EValueType::Absolute, DEFAULT_YMQ_COUNTER_NAME,
-            "queue.total_count",
-            ELaziness::OnStart
-        );
-    }
-}
-
-
-void TFolderCounters::InsertCounters() {
-
-    if (UserCounters.Defined()) {
-        if (!UserCounters.SqsCounters->FindSubgroup(FOLDER_LABEL, FolderId)) {
-            FolderCounters.SqsCounters->ResetCounters(ResetDerivativeOnly);
-            UserCounters.SqsCounters->RegisterSubgroup(FOLDER_LABEL, FolderId, FolderCounters.SqsCounters);
-        }
-        if (UserCounters.YmqCounters && !UserCounters.YmqCounters->FindSubgroup(FOLDER_LABEL, FolderId)) {
-            FolderCounters.YmqCounters->ResetCounters(ResetDerivativeOnly);
-            UserCounters.YmqCounters->RegisterSubgroup(FOLDER_LABEL, FolderId, FolderCounters.YmqCounters);
-        }
-    }
-}
-
 TQueueCounters::TQueueCounters(const NKikimrConfig::TSqsConfig& cfg,
                                const TIntrusivePtrCntrCouple& rootCounters,
                                const TUserCounters* userCounters,
@@ -575,8 +532,6 @@ void TQueueCounters::InitCounters(bool forLeaderNode) {
     if (forLeaderNode) {
         INIT_COUNTER(QueueCounters.SqsCounters, RequestsThrottled, ELifetime::Expiring, EValueType::Derivative, ELaziness::OnStart);
 
-        INIT_COUNTER(QueueCounters.SqsCounters, QueueMasterStartProblems, ELifetime::Persistent, EValueType::Derivative, ELaziness::OnStart);
-        INIT_COUNTER(QueueCounters.SqsCounters, QueueLeaderStartProblems, ELifetime::Persistent, EValueType::Derivative, ELaziness::OnStart);
 
         INIT_COUNTERS_COUPLE(
                 QueueCounters,
@@ -816,10 +771,6 @@ void TUserCounters::TDetailedCounters::SetAggregatedParent(TUserCounters::TDetai
     UserDetailedCountersDescriptor.SetAggregatedParent(this, parent);
 }
 
-TIntrusivePtr<TFolderCounters> TUserCounters::CreateFolderCounters(const TString& folderId, bool insertCounters) {
-    return new TFolderCounters(this, folderId, insertCounters);
-}
-
 TIntrusivePtr<TQueueCounters> TUserCounters::CreateQueueCounters(const TString& queueName, const TString& folderId, bool insertCounters) {
     auto counters = CreateQueueCountersImpl(queueName, folderId, insertCounters, IsAggregatedCounters);
     counters->SetAggregatedParent(AggregatedQueueCounters);
@@ -997,12 +948,6 @@ void TMonitoringCounters::InitCounters() {
     INIT_COUNTER(MonitoringCounters, CleanupRemovedQueuesDone, ELifetime::Persistent, EValueType::Derivative, Lazy(Config));
     INIT_COUNTER(MonitoringCounters, CleanupRemovedQueuesRows, ELifetime::Persistent, EValueType::Derivative, Lazy(Config));
     INIT_COUNTER(MonitoringCounters, CleanupRemovedQueuesErrors, ELifetime::Persistent, EValueType::Derivative, Lazy(Config));
-
-
-    INIT_COUNTER(MonitoringCounters, LocalLeaderStartInflight, ELifetime::Persistent, EValueType::Derivative, Lazy(Config));
-    INIT_COUNTER(MonitoringCounters, LocalLeaderStartQueue, ELifetime::Persistent, EValueType::Derivative, Lazy(Config));
-
-    INIT_HISTOGRAM_COUNTER(MonitoringCounters, LocalLeaderStartAwaitMs, ELifetime::Expiring, DurationBucketsMs, ELaziness::OnDemand);
 }
 
 } // namespace NKikimr::NSQS

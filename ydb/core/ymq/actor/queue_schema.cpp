@@ -962,7 +962,6 @@ void TCreateQueueSchemaActorV2::CommitNewVersion() {
     builder
         .User(QueuePath_.UserName)
         .Queue(QueuePath_.QueueName)
-        .RetryOnTimeout()
         .Counters(UserCounters_)
         .CreateExecutorActor(true)
         .Text(query);
@@ -1314,14 +1313,11 @@ DECLARE $CLOUD_EVENT_LABELS AS Utf8;
     }
 
     result << TStringBuilder() << "$queue = (SELECT QueueState, Version, FifoQueue, Shards, CustomQueueName, CreatedTimestamp, FolderId, TablesFormat, Tags FROM `" << Cfg().GetRoot() << "/.Queues` WHERE Account = $USER_NAME AND QueueName = $NAME);\n";
-    result << TStringBuilder() << "$removed = (SELECT FifoQueue, Shards FROM `" << Cfg().GetRoot() << "/.RemovedQueues` WHERE QueueIdNumber = $QUEUE_ID_NUMBER AND Account = $USER_NAME AND QueueName = $NAME);\n";
     result << R"__(
 $currentVersion = COALESCE((SELECT Version FROM $queue), 0UL);
 $queueExists = COALESCE($currentVersion = $QUEUE_ID_NUMBER AND (SELECT QueueState FROM $queue) IN (1, 3), false);
-$alreadyRemoved = EXISTS(SELECT * FROM $removed);
-$eraseDone = $queueExists OR $alreadyRemoved;
-$fifoQueue = COALESCE((SELECT FifoQueue FROM $queue), (SELECT FifoQueue FROM $removed), false);
-$shards = COALESCE((SELECT Shards FROM $queue), CAST((SELECT Shards FROM $removed) AS Uint64), 0UL);
+$fifoQueue = COALESCE((SELECT FifoQueue FROM $queue), false);
+$shards = COALESCE((SELECT Shards FROM $queue), 0UL);
 $folderId = COALESCE((SELECT FolderId FROM $queue), CAST("" AS Utf8));
 $customName = COALESCE((SELECT CustomQueueName FROM $queue), CAST("" AS Utf8));
 $tablesFormat = COALESCE((SELECT TablesFormat FROM $queue), 0U);
@@ -1391,8 +1387,8 @@ WHERE $queueExists;
 
     result << R"__(
 SELECT
-    $eraseDone AS exists,
-    IF($queueExists, $currentVersion, $QUEUE_ID_NUMBER) AS version,
+    $queueExists AS exists,
+    $currentVersion AS version,
     $fifoQueue AS FifoQueue,
     $shards AS Shards;
 )__";
@@ -1409,7 +1405,6 @@ void TDeleteQueueSchemaActorV2::NextAction() {
             builder
                 .User(QueuePath_.UserName)
                 .Queue(QueuePath_.QueueName)
-                .RetryOnTimeout()
                 .Counters(UserCounters_)
                 .CreateExecutorActor(true)
                 .Text(GenerateEraseQueueRecordQuery());

@@ -9,8 +9,6 @@
 
 namespace NKikimr::NKqp {
 
-class TDistributionProperty;
-
 // Plan selection in DPHyp (EmitCsgCmp in "Dynamic Programming Strikes Back", Section 3.5).
 // Memo_[S] holds the alternatives for one relation set S. For each cut of S,
 // Join tries the legal orientations and algorithms against the two child groups.
@@ -151,37 +149,21 @@ private:
         const auto& left = flip ? second.Plans : first.Plans;
         const auto& right = flip ? first.Plans : second.Plans;
 
-        auto consider = [&](EJoinAlgoType algo, bool forced = false, bool commute = true) {
-            TryAlgorithm(cut, left, right, forward, algo, forced);
-            if (commute && inputs.Forward && inputs.Reverse) {
-                TryAlgorithm(cut, right, left, reverse, algo, forced);
+        // JoinType forces one algorithm and bypasses the provider's applicability
+        // check. The cut, including JoinOrder, determines the legal orientations.
+        auto consider = [&](EJoinAlgoType algo) {
+            TryAlgorithm(cut, left, right, forward, algo);
+            if (inputs.Forward && inputs.Reverse) {
+                TryAlgorithm(cut, right, left, reverse, algo);
             }
         };
-        ForEachAlgorithm(forward.Edge().JoinKind, cut.Hints.Algorithm, consider);
-    }
-
-    // A forced algorithm bypasses the provider's applicability check. For
-    // an algorithm hint, classical search tries the preferred direction only.
-    // Distribution search also tries the reverse when legal and uses
-    // Undefined for a cross product.
-    template <class F>
-    static void ForEachAlgorithm(EJoinKind kind, TJoinAlgoHints::TJoinAlgoHint* hint, F visit) {
-        constexpr bool distribution = (std::is_same_v<TProperties, TDistributionProperty> || ...);
-        if (distribution && kind == Cross) {
-            visit(EJoinAlgoType::Undefined, true);
-        } else if (hint) {
-            if (!distribution) {
-                hint->Applied = true;
-            }
-            visit(hint->Algo, true, distribution);
-        } else if constexpr (distribution) {
-            for (auto algo : {EJoinAlgoType::MapJoin, EJoinAlgoType::GraceJoin, EJoinAlgoType::ReverseBlockJoin}) {
-                visit(algo);
-            }
-        } else {
-            for (auto algo : AllJoinAlgos) {
-                visit(algo);
-            }
+        if (auto* hint = cut.Hints.Algorithm) {
+            hint->Applied = true;
+            consider(hint->Algo);
+            return;
+        }
+        for (auto algo : AllJoinAlgos) {
+            consider(algo);
         }
     }
 
@@ -191,10 +173,10 @@ private:
     // stops before we form any pairs.
     template <class... TRules>
     Y_FORCE_INLINE void TryAlgorithm(const TJoinContext& cut, const TFrontier& left, const TFrontier& right,
-                                     const TOrientation& inputs, EJoinAlgoType algo, bool forced, const TRules&... rules) {
+                                     const TOrientation& inputs, EJoinAlgoType algo, const TRules&... rules) {
         if constexpr (sizeof...(rules) < sizeof...(TProperties)) {
             std::get<sizeof...(rules)>(Properties_).Bind(inputs, algo, [&](const auto& rule) {
-                TryAlgorithm(cut, left, right, inputs, algo, forced, rules..., rule);
+                TryAlgorithm(cut, left, right, inputs, algo, rules..., rule);
             });
         } else {
             const auto& edge = inputs.Edge();
@@ -202,7 +184,7 @@ private:
             const auto& lhsKeys = inputs.Flipped ? keys.Right : keys.Left;
             const auto& rhsKeys = inputs.Flipped ? keys.Left : keys.Right;
             auto visit = [&](const TEntry& lhs, const TEntry& rhs) {
-                if (!forced && !Provider_.IsJoinApplicable(lhs.Plan, rhs.Plan, lhsKeys, rhsKeys, algo, edge.JoinKind)) {
+                if (!cut.Hints.Algorithm && !Provider_.IsJoinApplicable(lhs.Plan, rhs.Plan, lhsKeys, rhsKeys, algo, edge.JoinKind)) {
                     return;
                 }
                 auto cost = [&](const TJoinActions& actions) {

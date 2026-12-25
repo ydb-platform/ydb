@@ -2903,8 +2903,10 @@ PRAGMA ydb.OptimizerHints = '
             UNIT_ASSERT_C(CollectHashShuffleDescriptions(plan) == expected, plan);
         };
 
+        // With only 256 rows in a, CBO should choose a lookup into l
+        // and retain a.id's partitioning for the forced shuffle join.
         constexpr TStringBuf query = R"(
-            PRAGMA ydb.OptimizerHints = 'JoinType(a l Lookup) JoinType(a l b Shuffle) JoinOrder((a l) b)';
+            PRAGMA ydb.OptimizerHints = 'Rows(a # 256) JoinType(a l b Shuffle) JoinOrder((a l) b)';
             SELECT a.id, l.id, b.k
             FROM `/Root/a` AS a
             JOIN `/Root/l` AS l ON a.id = l.id

@@ -52,7 +52,7 @@ struct TTestContext : public TBaseProviderContext {
 };
 
 template <typename TProviderContext = TTestContext>
-std::shared_ptr<IBaseOptimizerNode> Enumerate(const std::shared_ptr<IBaseOptimizerNode>& root, const TOptimizerHints& hints = {}, bool shuffleElimination = false) {
+std::shared_ptr<IBaseOptimizerNode> Enumerate(const std::shared_ptr<IBaseOptimizerNode>& root, const TOptimizerHints& hints = {}, bool shuffleElimination = true) {
     auto ctx = TProviderContext();
     NYql::TExprContext dummyCtx;
 
@@ -544,7 +544,7 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
     Y_UNIT_TEST(PostJoinFilterCanBeDelayedAcrossInnerJoins) {
         auto original = Join(Join(LeftJoin("A", "B", "A.id=B.a"), "C", "A.c=C.a,B.x=C.x"),
             "D", "A.d=D.a");
-        auto optimized = Enumerate(original, TOptimizerHints::Parse("JoinOrder(((A C) D) B)"), false);
+        auto optimized = Enumerate(original, TOptimizerHints::Parse("JoinOrder(((A C) D) B)"));
         UNIT_ASSERT(optimized != original);
         UNIT_ASSERT(HasAllConditions(optimized, original));
         UNIT_ASSERT_VALUES_EQUAL(std::static_pointer_cast<TJoinOptimizerNode>(optimized)->PostJoinConditions.size(), 1);
@@ -555,7 +555,7 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         auto source = std::static_pointer_cast<TJoinOptimizerNode>(abc);
         source->LeftJoinKeys.back().EqualNulls = source->RightJoinKeys.back().EqualNulls = true;
         auto original = LeftJoin(abc, "D", "A.d=D.a");
-        auto optimized = Enumerate(original, TOptimizerHints::Parse("JoinOrder(((A C) D) B)"), false);
+        auto optimized = Enumerate(original, TOptimizerHints::Parse("JoinOrder(((A C) D) B)"));
         UNIT_ASSERT(optimized != original);
         UNIT_ASSERT(HasAllConditions(optimized, original));
         auto root = std::static_pointer_cast<TJoinOptimizerNode>(optimized);
@@ -577,7 +577,7 @@ Y_UNIT_TEST_SUITE(KqpHypergraphBuild) {
         auto source = std::static_pointer_cast<TJoinOptimizerNode>(abc);
         source->LeftJoinKeys.front().EqualNulls = source->RightJoinKeys.front().EqualNulls = true;
         auto original = Join(abc, "D", "A.d=D.a,C.d=D.c");
-        auto optimized = Enumerate(original, TOptimizerHints::Parse("JoinOrder(((A D) C) B)"), false);
+        auto optimized = Enumerate(original, TOptimizerHints::Parse("JoinOrder(((A D) C) B)"));
         UNIT_ASSERT(optimized != original);
         UNIT_ASSERT(HasAllConditions(optimized, original));
         auto root = std::static_pointer_cast<TJoinOptimizerNode>(optimized);

@@ -166,7 +166,7 @@ private:
 
     // Equal ranks favor the earlier plan. An existing entry can reject a
     // tie, but a new entry needs a strictly better rank to evict it.
-    static bool Admit(auto& plans, TRank rank, auto coveredBy, auto covers) {
+    static Y_FORCE_INLINE bool Admit(auto& plans, TRank rank, auto coveredBy, auto covers) {
         for (const TEntry& entry : plans) {
             if (entry.Rank() <= rank && coveredBy(entry)) {
                 return false;

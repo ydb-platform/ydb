@@ -156,7 +156,8 @@ public:
     template <class TEdge>
     TRule Bind(const TEdge& edge, EJoinAlgoType algo) const {
         const auto kind = edge.JoinKind;
-        const bool partitioned = algo == EJoinAlgoType::GraceJoin || algo == EJoinAlgoType::ReverseBlockJoin;
+        // A cross join broadcasts the right side even when implemented by a hash join.
+        const bool partitioned = kind != Cross && (algo == EJoinAlgoType::GraceJoin || algo == EJoinAlgoType::ReverseBlockJoin);
         const bool right = kind == RightJoin || kind == RightOnly || kind == RightSemi;
         const bool full = kind == OuterJoin || kind == Exclusion;
         const bool both = kind == InnerJoin || kind == Cross;

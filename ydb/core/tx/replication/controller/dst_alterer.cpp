@@ -176,7 +176,6 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
         condition.SetPathId(DstPathId.LocalPathId);
         condition.SetPathVersion(desc.GetSelf().GetPathVersion());
 
-        IncreasingPartitionCount = alter.HasTotalGroupCount();
         ExecuteSchemeTx(tx);
     }
 
@@ -373,7 +372,6 @@ private:
     const TReplication::EState DesiredState;
     const TTopicMirrorSettings TopicMirror;
     const bool Switchover;
-    NKikimrSchemeOp::TModifyScheme TopicTx;
     NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     ui64 DescribeCookie = 0;

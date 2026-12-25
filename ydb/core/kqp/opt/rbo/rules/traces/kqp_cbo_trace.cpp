@@ -330,7 +330,8 @@ std::string BuildHypergraphEdgeNote(const typename TJoinHypergraph<TNodeSet>::TE
         conditions.push_back(FormatJoinCondition(left, right));
     }
     for (const auto& predicate : edge.Predicates) {
-        conditions.push_back("predicate #" + std::to_string(predicate.Id) +
+        const auto* role = edge.IsExpressionKey ? "scalar fallback #" : "predicate #";
+        conditions.push_back(role + std::to_string(predicate.Id) +
             " (selectivity " + std::to_string(predicate.Selectivity) + ")");
     }
     if (!conditions.empty()) {

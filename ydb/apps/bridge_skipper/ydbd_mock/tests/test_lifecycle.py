@@ -215,6 +215,22 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(after.HasField("pending_pile_operation"))
         self.assertEqual(after.pile_states[1].state, model.PUB_INACTIVE)
 
+    async def test_remove_after_add_timeout_drains_background_work(self):
+        cluster = await self.make(initial={"configured_piles": ["pile1"]})
+        await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2"]})
+        await self.gates(cluster, hold=["add"])
+        stub = cluster.bridge(cluster.label("pile1"))
+        request = bridge.AddPileRequest(pile_name="pile2")
+        request.operation_params.operation_timeout.FromMilliseconds(100)
+        added = await stub.AddPile(request, timeout=3)
+        self.assertEqual(added.operation.status, model.TIMEOUT)
+        self.assertEqual((await self.state(cluster)).pending_pile_operation.kind, bridge.PendingPileOperation.ADD)
+
+        removed = await stub.RemovePile(bridge.RemovePileRequest(pile_name="pile2"), timeout=3)
+        self.assertEqual(removed.operation.status, model.SUCCESS, removed.operation.issues)
+        self.assertEqual((await self.state(cluster)).pile_states[1].state, model.PUB_INACTIVE)
+        await wait_until(lambda: not cluster.inst("pile1")._bg, message="background work drained after RemovePile")
+
     async def test_add_rpc_timeout_does_not_cancel_bsc_work(self):
         cluster = await self.make(initial={"configured_piles": ["pile1"]})
         await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2"]})

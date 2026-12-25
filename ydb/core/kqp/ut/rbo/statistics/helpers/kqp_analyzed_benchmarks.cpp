@@ -47,6 +47,11 @@ NJson::TJsonValue ReadBaseStatistics(const TString& workload, double scale, bool
 
 void ConfigureBenchmark(Tests::TServerSettings& settings, const NJson::TJsonValue& baseStatistics) {
     auto* config = settings.AppConfig->MutableTableServiceConfig();
+    config->SetUseBlockHashJoin(true);
+    config->SetUseBlockHashJoinForCross(true);
+    config->SetEnableBlockHashJoinEqualNulls(true);
+    config->SetEnableBlockHashJoinMark(true);
+    config->SetEnableLookupJoinPointPrefixes(true);
     config->SetEnableNewRBO(true);
     config->SetEnableFallbackOnRowTables(false);
     config->SetEnableFallbackOnDML(false);

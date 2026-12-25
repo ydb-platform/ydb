@@ -658,6 +658,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         for (const bool inlineJoinFiltersAfterCBO : {false, true}) {
             TExplainPlanTestContext testContext(inlineJoinFiltersAfterCBO);
             const auto plan = ExecuteExplain(testContext.GetSession(), R"(
+                PRAGMA ydb.UseBlockHashJoin = "true";
                 PRAGMA YqlSelect = 'force';
                 PRAGMA ydb.CostBasedOptimizationLevel = '4';
                 PRAGMA ydb.OptimizerHints = 'JoinOrder(l (m r))';

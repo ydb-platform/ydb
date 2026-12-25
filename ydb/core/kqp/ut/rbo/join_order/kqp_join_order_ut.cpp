@@ -81,6 +81,11 @@ void RunJoinOrderBenchmark(const TBenchmark& benchmark, const std::set<ui32>& di
 
     NKikimrConfig::TAppConfig appConfig;
     auto* config = appConfig.MutableTableServiceConfig();
+    config->SetUseBlockHashJoin(true);
+    config->SetUseBlockHashJoinForCross(true);
+    config->SetEnableBlockHashJoinEqualNulls(true);
+    config->SetEnableBlockHashJoinMark(true);
+    config->SetEnableLookupJoinPointPrefixes(true);
     config->SetEnableNewRBO(true);
     config->SetEnableFallbackToYqlOptimizer(false);
     config->SetEnableFallbackOnMultipleStatements(false);

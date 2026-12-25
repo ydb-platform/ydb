@@ -1262,6 +1262,34 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(RowStreamPartitioning, KeyRangeEnabled) {
+        // given
+        NTestHelpers::TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableCdcKeyRangePartitioning(KeyRangeEnabled);
+        TTestEnv env(flags, true, NTestHelpers::ERuntimeMode::Simulated);
+
+        // when
+        const auto info = StartReplication(env);
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+
+        // then
+        UNIT_ASSERT(info.Config.GetConsistencySettings().HasRow());
+        const auto table = env.GetDescription("/Root/table1");
+        const auto& streams = table.GetPathDescription().GetTable().GetCdcStreams();
+        UNIT_ASSERT_VALUES_EQUAL_C(streams.size(), 1, table.DebugString());
+        const auto& stream = streams.at(0);
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetResolvedTimestampsIntervalMs(), 0);
+        UNIT_ASSERT(stream.HasPartitioningMode());
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetPartitioningMode(), KeyRangeEnabled
+            ? NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange
+            : NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
+        const TString topicPath = TStringBuilder() << "/Root/table1/" << stream.GetName() << "/streamImpl";
+        const auto topic = env.GetDescription(topicPath);
+        UNIT_ASSERT_VALUES_EQUAL_C(topic.GetSchemeStatus(), NKikimrScheme::StatusSuccess, topic.DebugString());
+        const auto& config = topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.GetSplitByPartitionKey(), KeyRangeEnabled);
+    }
+
     Y_UNIT_TEST(ShouldWarnAboutSourceAsyncIndexWhenAsyncIndexReplicationDisabled) {
         // given
         NTestHelpers::TFeatureFlags flags;

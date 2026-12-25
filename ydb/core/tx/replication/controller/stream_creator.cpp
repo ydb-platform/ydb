@@ -44,7 +44,10 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         using namespace NYdb::NTable;
 
         if (supportsKeyRangeAutopartitioning) {
-            attrs["supports_key_range_autopartitioning"] = true;
+            const auto* capability = resolvedTimestamps
+                ? "supports_key_range_autopartitioning"
+                : "supports_row_key_range_autopartitioning";
+            attrs[capability] = true;
         }
 
         auto desc = TChangefeedDescription(name, EChangefeedMode::Updates, EChangefeedFormat::Json)
@@ -544,7 +547,8 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
     const auto resolvedTimestamps = GetStreamResolvedTimestamps(*replication, *target);
     const bool needCreate = !config.HasTransferSpecific() || !config.GetTransferSpecific().GetTarget().HasConsumerName();
     const bool supportsTopicAutopartitioning = !resolvedTimestamps && AppData()->FeatureFlags.GetEnableTopicAutopartitioningForReplication();
-    const bool supportsKeyRangeAutopartitioning = consistency.HasGlobal() && !target->IsIndexBuild()
+    const bool supportsKeyRangeAutopartitioning = (consistency.HasGlobal() || consistency.HasRow())
+        && !target->IsIndexBuild()
         && AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning();
     const bool schemaChanges = AppData()->FeatureFlags.GetEnableAsyncReplicationSchemaChanges();
     const bool initialScan = config.GetInitialScan() || target->IsIndexBuild();

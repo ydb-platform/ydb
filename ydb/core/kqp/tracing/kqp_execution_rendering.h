@@ -64,6 +64,8 @@ private:
         ui64 InputRows = 0;
         ui64 OutputRows = 0;
         ui64 WaitUs = 0;
+        ui64 WaitInputUs = 0;
+        ui64 WaitOutputUs = 0;
         ui64 SpilledBytes = 0;
         ui64 Retries = 0;
         bool Failed = false;

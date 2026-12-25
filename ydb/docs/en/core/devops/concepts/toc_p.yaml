@@ -5,6 +5,8 @@ items:
   href: cpu-production-settings.md
 - name: Storage capacity planning
   href: capacity-planning.md
+- name: Tight PDisk space colors
+  href: tight-pdisk-space-colors.md
 - name: Versioning
   href: versioning.md
 - name: Maintenance

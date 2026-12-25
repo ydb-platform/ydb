@@ -102,3 +102,4 @@ feature_flags:
 | `enable_stable_node_names` | Enabling [stable names for dynamic nodes](node_broker_config.md) |
 | `enable_alter_database` | [`ALTER DATABASE`](../../yql/reference/syntax/alter_database/index.md) statement: changing the owner and settings of a database |
 | `enable_alter_database_create_hive_first` | Creating a dedicated Hive for a database's system tablets when the database is created |
+| `enable_tight_pdisk_space_colors` | [Tight PDisk space colors](../../devops/concepts/tight-pdisk-space-colors.md) for increasing usable storage capacity |

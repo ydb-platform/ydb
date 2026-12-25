@@ -5,6 +5,8 @@ items:
   href: cpu-production-settings.md
 - name: Планирование ёмкости хранилища
   href: capacity-planning.md
+- name: Сниженные пороги цветовых состояний PDisk
+  href: tight-pdisk-space-colors.md
 - name: Версионирование
   href: versioning.md
 - name: Обслуживание

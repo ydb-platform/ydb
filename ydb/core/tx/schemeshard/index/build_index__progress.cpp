@@ -5488,6 +5488,16 @@ public:
             return false;
         };
 
+        auto resetUnlockTx = [&] {
+            if (buildInfo.IsGlobalSyncRebuild()) {
+                Self->TxIdToIndexBuilds.erase(buildInfo.UnlockTxId);
+            }
+            buildInfo.UnlockTxId = InvalidTxId;
+            buildInfo.UnlockTxStatus = NKikimrScheme::StatusSuccess;
+            buildInfo.UnlockTxDone = false;
+            Self->PersistBuildIndexUnlockTx(db, buildInfo);
+        };
+
         auto ifErrorMoveTo = [&] (TIndexBuildInfo::EState to) {
             if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
                 // no op
@@ -5701,11 +5711,15 @@ public:
         {
             Y_ENSURE(txId == buildInfo.UnlockTxId);
 
-            if (shouldRetry()) {
-                buildInfo.UnlockTxId = InvalidTxId;
-                buildInfo.UnlockTxStatus = NKikimrScheme::StatusSuccess;
-                buildInfo.UnlockTxDone = false;
+            // The unlock can commit before its proposal result is recorded.
+            const bool recovered = buildInfo.IsGlobalSyncRebuild() && record.GetStatus() != NKikimrScheme::StatusAccepted
+                && !Self->Operations.contains(txId) && !OwnsRebuildLock(Self, buildInfo);
+            if (recovered) {
+                buildInfo.UnlockTxStatus = NKikimrScheme::StatusAccepted;
+                buildInfo.UnlockTxDone = true;
                 Self->PersistBuildIndexUnlockTx(db, buildInfo);
+            } else if (shouldRetry()) {
+                resetUnlockTx();
             } else {
                 buildInfo.UnlockTxStatus = record.GetStatus();
                 Self->PersistBuildIndexUnlockTx(db, buildInfo);
@@ -5759,10 +5773,7 @@ public:
             Y_ENSURE(txId == buildInfo.UnlockTxId);
 
             if (shouldRetry()) {
-                buildInfo.UnlockTxId = InvalidTxId;
-                buildInfo.UnlockTxStatus = NKikimrScheme::StatusSuccess;
-                buildInfo.UnlockTxDone = false;
-                Self->PersistBuildIndexUnlockTx(db, buildInfo);
+                resetUnlockTx();
             } else {
                 buildInfo.UnlockTxStatus = record.GetStatus();
                 Self->PersistBuildIndexUnlockTx(db, buildInfo);
@@ -5775,10 +5786,7 @@ public:
             Y_ENSURE(txId == buildInfo.UnlockTxId);
 
             if (shouldRetry()) {
-                buildInfo.UnlockTxId = InvalidTxId;
-                buildInfo.UnlockTxStatus = NKikimrScheme::StatusSuccess;
-                buildInfo.UnlockTxDone = false;
-                Self->PersistBuildIndexUnlockTx(db, buildInfo);
+                resetUnlockTx();
             } else {
                 buildInfo.UnlockTxStatus = record.GetStatus();
                 Self->PersistBuildIndexUnlockTx(db, buildInfo);

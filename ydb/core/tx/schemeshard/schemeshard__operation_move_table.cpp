@@ -756,8 +756,7 @@ public:
 
             if (checks) {
                 // Index implementation tables are also exempt from the depth limit at creation.
-                if (!Transaction.GetInternal() || !dstParent->IsTableIndex()
-                    || !context.SS->IsActiveIndexRebuildReplacement(*srcPath.Parent().Base())) {
+                if (!Transaction.GetInternal() || !dstParent->IsTableIndex()) {
                     checks.DepthLimit();
                 }
                 checks.IsValidLeafName(context.UserToken.Get());

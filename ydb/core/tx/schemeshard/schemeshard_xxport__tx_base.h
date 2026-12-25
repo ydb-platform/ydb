@@ -35,6 +35,8 @@ protected:
         return Send(recipient, static_cast<IEventBase*>(ev.Release()), flags, cookie);
     }
 
+    TTxId GetActiveBackupTxId(const TExportInfo& exportInfo, ui32 itemIdx);
+    bool WaitForActiveBackup(TExportInfo& exportInfo, ui32 itemIdx);
     void CancelExportItemPublication(NIceDb::TNiceDb& db, TExportInfo& exportInfo, ui32 itemIdx);
 
     TPathId DomainPathId(const TString& dbName) const {

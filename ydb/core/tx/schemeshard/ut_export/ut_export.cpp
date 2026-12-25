@@ -3110,6 +3110,53 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         CheckNoS3Prefix({ "/backup/" });
     }
 
+    Y_UNIT_TEST_TWIN(ResumePlainBackupBeforeProposalReply, Legacy) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(false);
+        ui64 backupTxId = 0;
+        auto observer = Runtime().template AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpBackup) {
+                if (!backupTxId) {
+                    backupTxId = record.GetTxId();
+                } else {
+                    UNIT_ASSERT(Legacy);
+                }
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(Runtime(), [&](auto& ev) {
+            return backupTxId && ev->Get()->Record.GetTxId() == backupTxId;
+        });
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> shards(Runtime(), [&](auto& ev) {
+            return backupTxId && ev->Get()->Record.GetTxId() == backupTxId;
+        });
+        const ui64 exportId = StartCompletionMarkerExport();
+        Runtime().WaitFor("backup accepted before the reply", [&] { return !replies.empty() && shards.size() >= 2; });
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        replies.Stop().clear();
+        shards.clear();
+        if (Legacy) {
+            // Previous versions only saved the id after receiving the proposal reply.
+            LocalMiniKQL(Runtime(), TTestTxConfig::SchemeShard, R"(
+                (
+                    (let key '('('ExportId (Uint64 '101)) '('Index (Uint32 '0))))
+                    (let update '('('BackupTxId)))
+                    (return (AsList (UpdateRow 'ExportItems key update)))
+                )
+            )");
+        }
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> pending(Runtime(), [&](auto& ev) {
+            return ev->Get()->Record.GetTxId() == backupTxId;
+        });
+        RebootTablet(Runtime(), TTestTxConfig::SchemeShard, Runtime().AllocateEdgeActor());
+        Runtime().WaitFor("same backup resumed", [&] { return !pending.empty() && !shards.empty(); });
+        pending.Stop().Unblock();
+        shards.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), exportId);
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        CheckCompletionMarkerContents(exportId);
+    }
+
     Y_UNIT_TEST(ChecksumExportRejectsUnrelatedBackup) {
         Env();
         Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);

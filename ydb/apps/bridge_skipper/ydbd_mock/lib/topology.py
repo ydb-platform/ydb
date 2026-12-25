@@ -383,6 +383,7 @@ class Topology:
 
     def _build(self) -> typing.List[PileInfo]:
         piles = []
+        labels = set()
         node_id = 0
         for p, name in enumerate(self.pile_names):
             control_port = self.control_ports[p] if self.control_ports else self.control_base_port + p
@@ -393,12 +394,16 @@ class Topology:
                     port = self.grpc_ports[p][n]
                 else:
                     port = self.grpc_base_port + self.port_stride * p + n
+                label = self.label_format.format(pile=name, n=n + 1)
+                if label in labels:
+                    raise TopologyError("duplicate node label %r" % label)
+                labels.add(label)
                 nodes.append(Node(
                     node_id=node_id,
                     index_in_pile=n,
                     pile_index=p,
                     pile_name=name,
-                    label=self.label_format.format(pile=name, n=n + 1),
+                    label=label,
                     host=self.host,
                     grpc_port=port,
                     data_center=self.data_centers.get(name, name),

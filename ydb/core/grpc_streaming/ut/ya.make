@@ -1,6 +1,9 @@
 UNITTEST_FOR(ydb/core/grpc_streaming)
 
 SIZE(MEDIUM)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:2)
+ENDIF()
 
 SRCS(
     grpc_streaming_ut.cpp

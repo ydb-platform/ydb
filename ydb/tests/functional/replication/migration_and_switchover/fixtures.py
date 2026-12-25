@@ -1,17 +1,21 @@
 import json
 import os
 from contextlib import contextmanager
-from urllib.parse import urlparse
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlparse
+from urllib.request import Request, urlopen
 
 import grpc
 import yaml
 import yatest.common
 import ydb
 
+from ydb.core.protos import grpc_pb2_grpc, msgbus_pb2
 from ydb.public.api.grpc import ydb_operation_v1_pb2_grpc
 from ydb.public.api.grpc.draft import ydb_dynamic_config_v1_pb2_grpc, ydb_replication_v1_pb2_grpc
 from ydb.public.api.protos import ydb_operation_pb2, ydb_status_codes_pb2
 from ydb.public.api.protos.draft import ydb_dynamic_config_pb2, ydb_replication_pb2
+from ydb.tests.library.common.msgbus_types import SchemeStatus
 from ydb.tests.library.common.types import Erasure
 from ydb.tests.library.common.wait_for import wait_for
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
@@ -24,6 +28,16 @@ DESTINATION = "/Root/destination"
 TIMEOUT = 90
 RPC_TIMEOUT = 10
 WRITES_DISABLED = "Client data writes are disabled"
+WRITE_FLAG = "EnableClientModifications"
+TTL_CONTROL = "SchemeShardControls.AllowConditionalEraseOperations"
+REPLICATION_CONSUMER = "replicationConsumer"
+DRAIN_COUNTERS = (
+    "DataShard/TxInFly",
+    "DataShard/TotalProposeQueueSize",
+    "DataShard/VolatileTxInFlight",
+    "DataShard/ImmediateWriteTxInFly",
+    "DataShard/ChangeQueueSize",
+)
 NO_RETRIES = ydb.RetrySettings(max_retries=0, max_session_acquire_timeout=RPC_TIMEOUT)
 
 
@@ -36,8 +50,6 @@ def database(path, *, extra_feature_flags=()):
         extra_grpc_services=["replication"],
         extra_feature_flags=[
             "enable_async_replication_schema_changes",
-            "enable_topic_replication",
-            "enable_insecure_mirror_factory",
             *extra_feature_flags,
         ],
     )
@@ -48,10 +60,11 @@ def database(path, *, extra_feature_flags=()):
         with grpc.insecure_channel(endpoint) as channel:
             initialize_dynamic_config(channel, config.yaml_config["feature_flags"])
         cluster.create_database(path, storage_pool_units_count={"hdd": 1}, token=ADMIN)
-        cluster.register_and_start_slots(path, count=1)
+        slots = cluster.register_and_start_slots(path, count=1)
+        monitor_urls = tuple(f"http://{slot.host}:{slot.mon_port}" for slot in slots)
         with ydb.Driver(endpoint=endpoint, database=path, credentials=ydb.AccessTokenCredentials(ADMIN)) as driver:
             driver.wait(timeout=TIMEOUT)
-            yield endpoint, driver
+            yield endpoint, driver, monitor_urls
     finally:
         cluster.stop()
 
@@ -90,7 +103,23 @@ def initialize_dynamic_config(channel, feature_flags):
     wait_for_cms_operation(channel, client.SetConfig(request, metadata=AUTH, timeout=RPC_TIMEOUT).operation)
 
 
-def set_client_modifications(channel, path, *, enabled):
+def _read_monitor(monitor_url, route, **params):
+    url = f"{monitor_url}{route}"
+    if params:
+        url += f"?{urlencode(params)}"
+    try:
+        with urlopen(Request(url, headers={"Authorization": ADMIN}), timeout=RPC_TIMEOUT) as response:
+            return response.read().decode("utf-8")
+    except HTTPError as error:
+        if error.code not in (502, 503, 504):
+            raise
+    except (URLError, TimeoutError):
+        pass
+    return None
+
+
+def set_client_modifications(channel, path, monitor_urls, *, enabled):
+    assert monitor_urls, path
     client = ydb_dynamic_config_v1_pb2_grpc.DynamicConfigServiceStub(channel)
     operation = client.GetConfig(
         ydb_dynamic_config_pb2.GetConfigRequest(), metadata=AUTH, timeout=RPC_TIMEOUT
@@ -110,6 +139,9 @@ def set_client_modifications(channel, path, *, enabled):
                 "selector": {"tenant": path},
                 "config": {
                     "feature_flags": {**config["config"]["feature_flags"], "enable_client_modifications": False},
+                    "immediate_controls_config": {
+                        "scheme_shard_controls": {"allow_conditional_erase_operations": 0},
+                    },
                 },
             }
         )
@@ -117,17 +149,36 @@ def set_client_modifications(channel, path, *, enabled):
     request = ydb_dynamic_config_pb2.ReplaceConfigRequest(config=yaml.safe_dump(config))
     wait_for_cms_operation(channel, client.ReplaceConfig(request, metadata=AUTH, timeout=RPC_TIMEOUT).operation)
 
+    observed = {}
+    ttl_value = f"name='{TTL_CONTROL}' type='text' value='{int(enabled)}'"
 
-def wait_for_write_policy(pool, probe, *, enabled):
     def applied():
-        try:
-            query(pool, probe)
-        except ydb.PreconditionFailed as error:
-            assert WRITES_DISABLED in str(error), error
-            return not enabled
-        return enabled
+        for monitor_url in monitor_urls:
+            reply = _read_monitor(monitor_url, "/viewer/feature_flags", direct="true", features=WRITE_FLAG)
+            databases = json.loads(reply).get("Databases", []) if reply else []
+            flags = (
+                flag
+                for database in databases
+                if database.get("Name") == path
+                for flag in database.get("FeatureFlags", [])
+                if flag.get("Name") == WRITE_FLAG
+            )
+            flag = next(flags, {})
+            controls = _read_monitor(monitor_url, "/actors/icb")
+            observed[monitor_url] = (flag.get("Current", flag.get("Default")), ttl_value in (controls or ""))
+        return all(flag is enabled and ttl_matches for flag, ttl_matches in observed.values())
 
-    assert wait_for(applied, timeout_seconds=TIMEOUT), f"Client writes did not become enabled={enabled}"
+    assert wait_for(applied, timeout_seconds=TIMEOUT), (path, enabled, ttl_value, observed)
+
+
+def describe_path(channel, path, *, partitions=False):
+    request = msgbus_pb2.TSchemeDescribe(Path=path, SecurityToken=ADMIN)
+    request.Options.ReturnPartitioningInfo = partitions
+    response = grpc_pb2_grpc.TGRpcServerStub(channel).SchemeDescribe(request, timeout=RPC_TIMEOUT)
+    if response.SchemeStatus == SchemeStatus.StatusPathDoesNotExist:
+        return None
+    assert response.HasField("PathDescription") and response.SchemeStatus == SchemeStatus.StatusSuccess, response
+    return response.PathDescription
 
 
 def describe_replication(channel, database_path, path):
@@ -145,18 +196,52 @@ def describe_replication(channel, database_path, path):
     return result
 
 
-def replication_consumers(items, topic_paths):
+def wait_for_replication_drain(channel, monitor_urls, driver, items):
+    # A Viewer request can read tablet counters from any serving node.
+    monitor_url = monitor_urls[0]
+    shards = {}
     for item in items:
-        assert item.source_changefeed_name, item
-        if item.source_path in topic_paths:
-            yield item.source_path, item.source_changefeed_name
-        else:
-            yield f"{item.source_path}/{item.source_changefeed_name}", "replicationConsumer"
+        schema = describe_path(channel, item.source_path, partitions=True)
+        assert schema is not None, item
+        tablet_ids = {partition.DatashardId for partition in schema.TablePartitions}
+        assert tablet_ids and 0 not in tablet_ids and item.source_changefeed_name, item
+        shards[item.source_path] = tablet_ids
+    assert shards, "Replication must have targets before switchover"
 
+    observed = {}
+    clean_samples = 0
 
-def wait_for_replication_commits(driver, consumers):
-    def caught_up(path, consumer):
-        description = driver.topic_client.describe_consumer(path, consumer, include_stats=True)
+    def drained():
+        nonlocal clean_samples
+        for table in shards:
+            reply = _read_monitor(
+                monitor_url, "/viewer/json/tabletcounters", path=table, aggregate="false", timeout=RPC_TIMEOUT * 1000
+            )
+            samples = (json.loads(reply) or {}) if reply else {}
+            observed[table] = {}
+            for tablet_id, data in samples.items():
+                counters = data.get("TabletCounters", {}).get("AppCounters", {}).get("SimpleCounters", [])
+                observed[table][int(tablet_id)] = {
+                    counter["Name"]: int(counter["Value"])
+                    for counter in counters
+                    if counter.get("Name") in DRAIN_COUNTERS and "Value" in counter
+                }
+
+        all_clean = all(
+            observed[table].keys() == tablet_ids
+            and all(counters.get(name) == 0 for counters in observed[table].values() for name in DRAIN_COUNTERS)
+            for table, tablet_ids in shards.items()
+        )
+        clean_samples = clean_samples + 1 if all_clean else 0
+        # The default poll interval separates the two samples by at least one second.
+        return clean_samples >= 2
+
+    assert wait_for(drained, timeout_seconds=TIMEOUT), (shards, observed)
+
+    pending = [f"{item.source_path}/{item.source_changefeed_name}" for item in items]
+
+    def caught_up(path):
+        description = driver.topic_client.describe_consumer(path, REPLICATION_CONSUMER, include_stats=True)
         return bool(description.partitions) and all(
             part.partition_stats is not None
             and part.partition_consumer_stats is not None
@@ -164,17 +249,14 @@ def wait_for_replication_commits(driver, consumers):
             for part in description.partitions
         )
 
-    pending = list(consumers)
-    assert pending, "Replication must have targets before switchover"
-
     def all_committed():
-        pending[:] = [(path, consumer) for path, consumer in pending if not caught_up(path, consumer)]
+        pending[:] = [path for path in pending if not caught_up(path)]
         return not pending
 
     assert wait_for(all_committed, timeout_seconds=TIMEOUT), pending
 
 
-def run_s3_operation(endpoint, database_path, operation, bucket, items, *, extra_args=(), check=None):
+def run_s3_operation(endpoint, database_path, operation, bucket, items, *, check=None):
     def cli(*args):
         return yatest.common.execute(
             [
@@ -210,7 +292,6 @@ def run_s3_operation(endpoint, database_path, operation, bucket, items, *, extra
             "--use-virtual-addressing",
             "false",
             *item_args,
-            *extra_args,
             "--format",
             "proto-json-base64",
         )

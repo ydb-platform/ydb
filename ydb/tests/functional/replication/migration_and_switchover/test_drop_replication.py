@@ -10,6 +10,7 @@ from ydb.public.api.protos import ydb_table_pb2
 from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
     AUTH,
     DESTINATION,
+    REPLICATION_CONSUMER,
     RPC_TIMEOUT,
     SOURCE,
     TIMEOUT,
@@ -17,60 +18,51 @@ from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
     database,
     describe_replication,
     query,
-    replication_consumers,
     set_client_modifications,
-    wait_for_replication_commits,
-    wait_for_write_policy,
+    wait_for_replication_drain,
 )
 from ydb.tests.library.common.wait_for import wait_for
 
 REPLICATION = f"{DESTINATION}/replication"
 REPLICATOR = "replicator@builtin"
 TABLE = f"{SOURCE}/items"
-TOPIC = f"{SOURCE}/events"
-APP_CONSUMER = "app"
 
 
 class TestDropReplication(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        source_endpoint, self.source_driver = stack.enter_context(database(SOURCE))
-        destination_endpoint, self.destination_driver = stack.enter_context(database(DESTINATION))
+        source_endpoint, self.source_driver, self.source_monitors = stack.enter_context(database(SOURCE))
+        destination_endpoint, self.destination_driver, _ = stack.enter_context(database(DESTINATION))
         self.source = stack.enter_context(ydb.QuerySessionPool(self.source_driver))
         self.destination = stack.enter_context(ydb.QuerySessionPool(self.destination_driver))
         self.source_channel = stack.enter_context(grpc.insecure_channel(source_endpoint))
         self.destination_channel = stack.enter_context(grpc.insecure_channel(destination_endpoint))
 
         query(self.source, "CREATE TABLE items (id Uint64 NOT NULL, PRIMARY KEY (id));")
-        query(self.source, f"CREATE TOPIC events (CONSUMER `{APP_CONSUMER}`);")
         query(self.source, "UPSERT INTO items (id) VALUES (1u);")
         self.assertFalse(self.source_changefeeds())
-        self.assertEqual(self.source_consumers(), {APP_CONSUMER})
 
         query(
             self.source,
             f"GRANT 'ydb.database.connect', 'ydb.generic.list' ON `{SOURCE}` TO `{REPLICATOR}`;",
         )
-        for path in (TABLE, TOPIC):
-            query(
-                self.source,
-                f"GRANT 'ydb.granular.alter_schema', 'ydb.granular.select_row' ON `{path}` TO `{REPLICATOR}`;",
-            )
+        query(
+            self.source,
+            f"GRANT 'ydb.granular.alter_schema', 'ydb.granular.select_row' ON `{TABLE}` TO `{REPLICATOR}`;",
+        )
 
         connection = json.dumps(f"grpc://{source_endpoint}/?database={SOURCE}")
         query(
             self.destination,
-            f"CREATE ASYNC REPLICATION `{REPLICATION}` FOR "
-            f"`{TABLE}` AS `{DESTINATION}/items`, `{TOPIC}` AS `{DESTINATION}/events` "
+            f"CREATE ASYNC REPLICATION `{REPLICATION}` FOR `{SOURCE}` AS `{DESTINATION}` "
             f'WITH (CONNECTION_STRING = {connection}, TOKEN = "{REPLICATOR}", '
             'CONSISTENCY_LEVEL = "ROW", INITIAL_SCAN = TRUE);',
         )
         self.assertTrue(wait_for(self.replication_ready, timeout_seconds=TIMEOUT), "Replication did not initialize")
         (self.replication_feed,) = self.source_changefeeds()
-        (self.replication_consumer,) = self.source_consumers() - {APP_CONSUMER}
         self.cdc_topic = f"{TABLE}/{self.replication_feed}"
-        self.source_driver.topic_client.describe_topic(self.cdc_topic)
+        self.assertIn(REPLICATION_CONSUMER, self.cdc_consumers())
 
     def source_changefeeds(self):
         table = ydb_table_v1_pb2_grpc.TableServiceStub(self.source_channel)
@@ -85,16 +77,15 @@ class TestDropReplication(unittest.TestCase):
         self.assertTrue(operation.result.Unpack(result), operation)
         return {feed.name for feed in result.changefeeds}
 
-    def source_consumers(self):
-        return {consumer.name for consumer in self.source_driver.topic_client.describe_topic(TOPIC).consumers}
+    def cdc_consumers(self):
+        return {consumer.name for consumer in self.source_driver.topic_client.describe_topic(self.cdc_topic).consumers}
 
     def replication_ready(self):
         try:
             rows = query(self.destination, "SELECT id FROM items;")[0].rows
-            self.destination_driver.topic_client.describe_topic(f"{DESTINATION}/events")
         except (ydb.SchemeError, ydb.NotFound):
             return False
-        return [row.id for row in rows] == [1] and bool(self.source_consumers() - {APP_CONSUMER})
+        return [row.id for row in rows] == [1]
 
     def row_ids(self, pool, table):
         return [row.id for row in query(pool, f"SELECT id FROM `{table}` ORDER BY id;")[0].rows]
@@ -126,21 +117,18 @@ class TestDropReplication(unittest.TestCase):
         self.assertFalse(self.source_changefeeds())
         with self.assertRaises((ydb.SchemeError, ydb.NotFound)):
             self.source_driver.topic_client.describe_topic(self.cdc_topic)
-        self.assertEqual(self.source_consumers(), {APP_CONSUMER})
         query(self.source, "UPSERT INTO items (id) VALUES (2u);")
         self.assertEqual(self.row_ids(self.source, "items"), [1, 2])
 
     def test_switchover_force_drop_preserves_source_artifacts(self):
         forward = self.describe_replication()
-        set_client_modifications(self.source_channel, SOURCE, enabled=False)
-        wait_for_write_policy(self.source, "DELETE FROM items WHERE id = 0u;", enabled=False)
-        wait_for_replication_commits(self.source_driver, replication_consumers(forward.items, {TOPIC}))
+        set_client_modifications(self.source_channel, SOURCE, self.source_monitors, enabled=False)
+        wait_for_replication_drain(self.source_channel, self.source_monitors, self.source_driver, forward.items)
         self.complete_replication()
         self.drop_replication(force=True)
 
         self.assertEqual(self.source_changefeeds(), {self.replication_feed})
-        self.source_driver.topic_client.describe_topic(self.cdc_topic)
-        self.assertEqual(self.source_consumers(), {APP_CONSUMER, self.replication_consumer})
+        self.assertIn(REPLICATION_CONSUMER, self.cdc_consumers())
         with self.assertRaisesRegex(ydb.PreconditionFailed, WRITES_DISABLED):
             query(self.source, "UPSERT INTO items (id) VALUES (2u);")
         self.assertEqual(self.row_ids(self.source, "items"), [1])

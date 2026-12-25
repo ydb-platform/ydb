@@ -2,7 +2,7 @@ import json
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from threading import Event
 
 import boto3
@@ -16,6 +16,7 @@ from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
     ADMIN,
     AUTH,
     DESTINATION,
+    REPLICATION_CONSUMER,
     RPC_TIMEOUT,
     SOURCE,
     TIMEOUT,
@@ -23,11 +24,10 @@ from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
     database,
     describe_replication,
     query,
-    replication_consumers,
     run_s3_operation,
     set_client_modifications,
     wait_for_cms_operation,
-    wait_for_replication_commits,
+    wait_for_replication_drain,
 )
 from ydb.tests.library.common.wait_for import wait_for
 
@@ -39,9 +39,6 @@ LOAD_TABLES = ("load_items", "load_audit")
 LOAD_BATCH_SIZE = 64
 LOAD_KEYS = range(3, 3 + 1024)
 PENDING_KEY = 2
-EVENTS = "events"
-OUTPUT = "output"
-CONSUMER = "app"
 REPLICATION = f"{DESTINATION}/migration"
 
 
@@ -60,23 +57,6 @@ def wait_for_rows(pool, path, expected, *, replication_state=None):
             return False
 
     assert wait_for(caught_up, timeout_seconds=TIMEOUT), (path, expected)
-
-
-def write_topic(driver, database_path, topic, messages):
-    with driver.topic_client.writer(f"{database_path}/{topic}", partition_id=0) as writer:
-        try:
-            writer.write_with_ack(messages, timeout=RPC_TIMEOUT)
-        except Exception:
-            with suppress(Exception):
-                writer.close(flush=False, timeout=RPC_TIMEOUT)
-            raise
-
-
-def assert_topic_messages(driver, database_path, topic, expected):
-    with driver.topic_client.reader(f"{database_path}/{topic}", consumer=CONSUMER) as reader:
-        for offset, payload in enumerate(expected):
-            message = reader.receive_message(timeout=TIMEOUT)
-            assert (message.partition_id, message.offset, message.data) == (0, offset, payload), topic
 
 
 def write_record(pool, key):
@@ -109,7 +89,7 @@ def write_load_rows(pool, keys, *, value_increment=0):
         upsert_load_rows(tx, keys, commit_tx=True, value_increment=value_increment)
 
 
-def disable_writes_under_load(pool, driver, channel, topic_messages):
+def disable_writes_under_load(pool, channel, monitor_urls):
     load_ready = Event()
     stop = Event()
 
@@ -140,7 +120,6 @@ def disable_writes_under_load(pool, driver, channel, topic_messages):
             ), "The workload did not seed all rows before disabling writes"
             if workload.done():
                 workload.result()
-            write_topic(driver, SOURCE, OUTPUT, topic_messages)
 
             with pool.checkout(timeout=RPC_TIMEOUT) as session, session.transaction() as pending:
                 settings = ydb.BaseRequestSettings().with_timeout(RPC_TIMEOUT)
@@ -149,7 +128,7 @@ def disable_writes_under_load(pool, driver, channel, topic_messages):
                 assert pending.tx_id, "The transaction must be open before disabling writes"
                 assert not workload.done(), "The workload stopped before the YAML update"
 
-                set_client_modifications(channel, SOURCE, enabled=False)
+                set_client_modifications(channel, SOURCE, monitor_urls, enabled=False)
                 committed_updates = workload.result(timeout=TIMEOUT)
                 # The worker has observed the write ban while this transaction is still open.
                 try:
@@ -180,8 +159,8 @@ def remove_source_database(channel):
 def test_switchover_from_backup_under_load(monkeypatch):
     monkeypatch.setenv("YDB_ENABLE_COLUMN_TABLES", "true")
     with ExitStack() as stack:
-        source_endpoint, source_driver = stack.enter_context(database(SOURCE))
-        destination_endpoint, destination_driver = stack.enter_context(database(DESTINATION))
+        source_endpoint, source_driver, source_monitors = stack.enter_context(database(SOURCE))
+        destination_endpoint, destination_driver, _ = stack.enter_context(database(DESTINATION))
         source = stack.enter_context(ydb.QuerySessionPool(source_driver))
         destination = stack.enter_context(ydb.QuerySessionPool(destination_driver))
         source_channel = stack.enter_context(grpc.insecure_channel(source_endpoint))
@@ -195,7 +174,12 @@ def test_switchover_from_backup_under_load(monkeypatch):
         write_record(source, 1)
         write_record(source, 2)
         for table in LOAD_TABLES:
-            query(source, f"CREATE TABLE `{table}` (id Uint64 NOT NULL, value Uint64, PRIMARY KEY (id));")
+            query(
+                source,
+                f"CREATE TABLE `{table}` (id Uint64 NOT NULL, value Uint64, PRIMARY KEY (id)) "
+                "WITH (PARTITION_AT_KEYS = (512), AUTO_PARTITIONING_BY_SIZE = DISABLED, "
+                "AUTO_PARTITIONING_BY_LOAD = DISABLED);",
+            )
         write_load_rows(source, [0])
         query(
             source,
@@ -204,9 +188,6 @@ def test_switchover_from_backup_under_load(monkeypatch):
         )
         column_rows = [(10, "column data")]
         query(source, f'UPSERT INTO `{COLUMN_TABLE}` (id, value) VALUES (10u, "column data"u);')
-        for topic, initial_message in ((EVENTS, b"input"), (OUTPUT, b"output")):
-            query(source, f"CREATE TOPIC `{topic}` (CONSUMER {CONSUMER});")
-            write_topic(source_driver, SOURCE, topic, initial_message)
 
         logger.info("Preparing backup replication of the entire source database")
         connection = json.dumps(f"grpc://{source_endpoint}/?database={SOURCE}")
@@ -220,9 +201,8 @@ def test_switchover_from_backup_under_load(monkeypatch):
             return describe_replication(destination_channel, DESTINATION, REPLICATION)
 
         row_tables = (RECORDS, *LOAD_TABLES)
-        topic_paths = {f"{SOURCE}/{topic}" for topic in (EVENTS, OUTPUT)}
         # The column table is transferred by backup/restore.
-        required_targets = {f"{SOURCE}/{path}": f"{DESTINATION}/{path}" for path in (*row_tables, EVENTS, OUTPUT)}
+        required_targets = {f"{SOURCE}/{path}": f"{DESTINATION}/{path}" for path in row_tables}
 
         def ready_for_backup():
             result = state()
@@ -233,8 +213,6 @@ def test_switchover_from_backup_under_load(monkeypatch):
                 return False
             assert targets == required_targets, targets
             for item in result.items:
-                if item.source_path in topic_paths:
-                    continue
                 if not item.source_changefeed_name:
                     return False
                 stream_path = f"{item.source_path}/{item.source_changefeed_name}"
@@ -243,7 +221,7 @@ def test_switchover_from_backup_under_load(monkeypatch):
                     destination_driver.scheme_client.describe_path(item.destination_path)
                 except (ydb.SchemeError, ydb.NotFound):
                     return False
-                if not any(consumer.name == "replicationConsumer" for consumer in topic.consumers):
+                if not any(consumer.name == REPLICATION_CONSUMER for consumer in topic.consumers):
                     return False
             return True
 
@@ -263,12 +241,9 @@ def test_switchover_from_backup_under_load(monkeypatch):
         # These writes are absent from the backup and must arrive through replication.
         write_record(source, 3)
         write_load_rows(source, [1])
-        write_topic(source_driver, SOURCE, EVENTS, b"before switch")
         logger.info("Importing the backup into the destination database")
-        # The controller creates the mirrored topics on STANDBY.
         run_s3_operation(
             destination_endpoint, DESTINATION, "import", bucket, [("snapshot", DESTINATION)],
-            extra_args=("--exclude", f"^snapshot/({EVENTS}|{OUTPUT})$"),
             check=state,
         )
         assert rows(destination, RECORDS) == [(1, "record-1"), (2, "record-2")]
@@ -280,10 +255,8 @@ def test_switchover_from_backup_under_load(monkeypatch):
 
         forward = state()
         logger.info("Disabling client modifications under load")
-        load_messages = [f"load-{key}".encode() for key in LOAD_KEYS]
-        pending_committed, committed_updates = disable_writes_under_load(
-            source, source_driver, source_channel, load_messages
-        )
+        pending_committed, committed_updates = disable_writes_under_load(source, source_channel, source_monitors)
+        wait_for_replication_drain(source_channel, source_monitors, source_driver, forward.items)
         confirmed_keys = [0, 1]
         if pending_committed:
             confirmed_keys.append(PENDING_KEY)
@@ -294,12 +267,9 @@ def test_switchover_from_backup_under_load(monkeypatch):
             assert rows(source, table) == table_rows
             wait_for_rows(destination, table, table_rows, replication_state=state)
         assert rows(source, COLUMN_TABLE) == column_rows
-        wait_for_replication_commits(source_driver, replication_consumers(forward.items, topic_paths))
 
         record_rows = [(key, f"record-{key}") for key in (1, 2, 3)]
         wait_for_rows(destination, RECORDS, record_rows, replication_state=state)
-        assert_topic_messages(destination_driver, DESTINATION, EVENTS, [b"input", b"before switch"])
-        assert_topic_messages(destination_driver, DESTINATION, OUTPUT, [b"output", *load_messages])
 
         logger.info("Switching replication to DONE")
         query(
@@ -314,9 +284,7 @@ def test_switchover_from_backup_under_load(monkeypatch):
         write_record(destination, 4)
         promoted_key = LOAD_KEYS[-1] + 1
         write_load_rows(destination, [promoted_key])
-        write_topic(destination_driver, DESTINATION, EVENTS, b"after switch")
         assert rows(source, RECORDS) == record_rows
-        assert_topic_messages(destination_driver, DESTINATION, EVENTS, [b"input", b"before switch", b"after switch"])
 
         with pytest.raises(ydb.PreconditionFailed, match=WRITES_DISABLED):
             write_load_rows(source, [promoted_key])

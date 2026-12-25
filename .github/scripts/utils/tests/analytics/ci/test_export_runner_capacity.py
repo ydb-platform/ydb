@@ -1,19 +1,14 @@
-#!/usr/bin/env python3
 """Unit tests for the runner-capacity snapshot. No Cloud or YDB calls."""
 
 from __future__ import annotations
 
 import os
-import sys
 import unittest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "analytics"))
-
-from collector.schema import TTL_MINUTES  # noqa: E402
-from github_actions.export_runner_capacity import (  # noqa: E402
+from collector.schema import TTL_MINUTES
+from github_actions.export_runner_capacity import (
     IncompleteGitHubJobs,
     build_create_capacity_table_sql,
     build_snapshot_rows,
@@ -576,7 +571,3 @@ class CloudApiTest(unittest.TestCase):
         }, True)
         runner = next(row for row in rows if row["kind"] == "runner")
         self.assertEqual(runner["created_at"], datetime(2026, 10, 2, 14, 23, 23, tzinfo=timezone.utc))
-
-
-if __name__ == "__main__":
-    unittest.main()

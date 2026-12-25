@@ -1,18 +1,10 @@
-#!/usr/bin/env python3
 """Unit tests for ya-tree CPU/I/O interval accounting."""
 
 from __future__ import annotations
 
-import sys
 import unittest
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _paths import METRICS, add_product_paths  # noqa: E402
-
-add_product_paths(METRICS)
-
-from monitor_resources import apply_io_sample, cpu_delta_jiffies, io_delta_bytes, process_identity  # noqa: E402
+from monitor_resources import apply_io_sample, cpu_delta_jiffies, io_delta_bytes, process_identity
 
 
 class ProcessAccountingTest(unittest.TestCase):
@@ -53,7 +45,3 @@ class ProcessAccountingTest(unittest.TestCase):
         nxt: dict = {}
         self.assertEqual(apply_io_sample((2, 1), (8, 2), {}, nxt), (8, 2))
         self.assertEqual(nxt[(2, 1)], (8, 2))
-
-
-if __name__ == "__main__":
-    unittest.main()

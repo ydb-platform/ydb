@@ -3,16 +3,9 @@
 from __future__ import annotations
 
 import sys
-import unittest
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _paths import TEST_METRICS, add_product_paths  # noqa: E402
-
-add_product_paths(TEST_METRICS)
-
-from fetch_and_build_dashboard import build_preset_from_config_segment  # noqa: E402
-import fetch_and_build_dashboard as fetch_mod  # noqa: E402
+from fetch_and_build_dashboard import build_preset_from_config_segment
+import fetch_and_build_dashboard as fetch_mod
 
 
 def test_build_preset_from_config_segment():
@@ -40,16 +33,3 @@ def test_dry_run_skips_fetch():
     finally:
         fetch_mod.fetch_text = old_fetch
         sys.argv = old_argv
-
-
-def load_tests(loader, tests, pattern):
-    suite = unittest.TestSuite()
-    for fn in (test_build_preset_from_config_segment, test_dry_run_skips_fetch):
-        suite.addTest(unittest.FunctionTestCase(fn))
-    return suite
-
-
-if __name__ == "__main__":
-    test_build_preset_from_config_segment()
-    test_dry_run_skips_fetch()
-    print("OK")

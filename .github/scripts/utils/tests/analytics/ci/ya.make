@@ -14,6 +14,7 @@ DATA(
 )
 
 TEST_SRCS(
+    conftest.py
     test_ci_metrics.py
     test_export_github_job_metrics.py
     test_export_runner_capacity.py

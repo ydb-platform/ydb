@@ -123,8 +123,6 @@ WHERE JSON_VALUE(
 
 The filter selects `content` objects with `y = $v`, and `.x` extracts the scalar value to compare. With `$v = 1`, the query returns row `1`.
 
-Place `PASSING` before `RETURNING`. Pass strings to `PASSING` as `Utf8`, for example `"sale"u`.
-
 Indexed predicates do not support `ERROR ON ERROR` in `JSON_EXISTS`, or `ERROR ON EMPTY` and `ERROR ON ERROR` in `JSON_VALUE`. See [error handling](../../yql/reference/syntax/select/json_index.md#error-handling).
 
 ## Intersecting JSON arrays

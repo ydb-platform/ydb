@@ -58,8 +58,6 @@ JSON index allows:
 
 The [optimizer](../glossary.md#optimizer) can select a JSON index automatically when the `WHERE` clause contains a supported `JSON_EXISTS` or `JSON_VALUE` predicate. You can also specify the index explicitly using `VIEW IndexName`. See the [rules for automatic index selection](../../yql/reference/syntax/select/json_index.md#auto).
 
-A check of the document root alone through `JSON_EXISTS(doc, '$')` produces no index lookup token.
-
 If the predicate cannot be converted into an index access, the behavior of {{ ydb-short-name }} depends on whether the required JSON index was explicitly specified in the query:
 
 * When the optimizer automatically selects an index, the query is simply executed without index acceleration (the result remains correct).

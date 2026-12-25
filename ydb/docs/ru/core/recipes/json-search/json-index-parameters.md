@@ -123,8 +123,6 @@ WHERE JSON_VALUE(
 
 Фильтр выбирает объекты `content` с `y = $v`, а `.x` извлекает скаляр для сравнения. При `$v = 1` запрос возвращает строку `1`.
 
-Секция `PASSING` записывается перед `RETURNING`. Строковые значения для `PASSING` передавайте как `Utf8`, например `"sale"u`.
-
 В индексируемых предикатах не поддерживаются `ERROR ON ERROR` в `JSON_EXISTS`, `ERROR ON EMPTY` и `ERROR ON ERROR` в `JSON_VALUE`. См. [обработку ошибок](../../yql/reference/syntax/select/json_index.md#error-handling).
 
 ## Пересечение JSON-массивов

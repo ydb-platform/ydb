@@ -1937,6 +1937,15 @@ void TBlobStorageController::EnqueueSyncer(TSyncerState& syncerState, bool stage
     ScheduleSyncers();
 }
 
+void TBlobStorageController::TrimVerticalSyncTargets() {
+    while (VerticalSyncTargets.size() > GetMaxVerticalSyncTargets()) {
+        const auto it = VerticalSyncTargets.begin();
+        TSyncerState& syncerState = TargetGroupToSyncerState.at(*it);
+        VerticalSyncTargets.erase(it);
+        EnqueueSyncer(syncerState);
+    }
+}
+
 void TBlobStorageController::ScheduleSyncers() {
     // A rejoining pile can have thousands of blocked targets. Coalesce changes that can make them runnable.
     if (!Loaded || SyncersScheduled || (SyncersRequiringAction.Empty() && !BridgeSyncNodeRatesDirty)) {
@@ -1988,12 +1997,6 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate, TSy
         SyncersScheduled = false;
     }
 
-    while (VerticalSyncTargets.size() > GetMaxVerticalSyncTargets()) { // the settings have changed
-        const auto it = VerticalSyncTargets.begin();
-        TSyncerState& syncerState = TargetGroupToSyncerState.at(*it);
-        VerticalSyncTargets.erase(it);
-        EnqueueSyncer(syncerState);
-    }
     size_t numKeptSlots = std::ranges::count_if(VerticalSyncTargets, [&](TGroupId targetGroupId) {
         return TargetGroupToSyncerState.at(targetGroupId).NodeIds.empty();
     });

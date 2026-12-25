@@ -1653,6 +1653,31 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
         test.FinishSync(TLimitedSyncersEnv::NumGroups);
     }
 
+    // The group has been vertical before the limit was turned off, which doesn't matter when the limit is back.
+    Y_UNIT_TEST(LimitTurnedOffAndBackPicksVerticalGroupAnew) {
+        TLimitedSyncersEnv test(TLimitedSyncersEnv::NumGroups, 1); // no group waits, so BSC has no syncers to start
+        auto& env = test.Env;
+        const auto running = test.GetRunning();
+        const ui32 before = *running.begin();
+        const ui32 after = *running.rbegin();
+        UNIT_ASSERT(test.Finish(before) == std::vector<ui32>{before});
+
+        for (ui32 maxSyncers : {0, 1}) {
+            NBridgeTest::SetBridgeSyncMaxSyncers(env, maxSyncers);
+            env.Sim(TDuration::Seconds(5));
+        }
+        UNIT_ASSERT(test.GetRunning() == running);
+        UNIT_ASSERT(test.Finish(after).empty());
+        for (ui32 target : running) {
+            if (target != after) {
+                const auto started = test.Finish(target);
+                UNIT_ASSERT(started.empty() || started == std::vector<ui32>{after});
+            }
+        }
+        UNIT_ASSERT(test.GetRunning() == std::set<ui32>{after});
+        test.FinishSync(1);
+    }
+
     // The nodes of the pile restart while the stage of its vertical group is being committed, and BSC has nowhere to start
     // the syncer until they register. The other pile must get the only slot, or it would wait for these nodes too.
     Y_UNIT_TEST(VerticalGroupWithoutNodesGivesSlotUp) {

@@ -223,6 +223,7 @@ namespace NKikimr::NBsController {
                             db.Table<T>().Key(true).Update<T::BridgeSyncVerticalSlots>(Self->BridgeSyncVerticalSlots);
                             Self->ScheduleSyncers();
                         }
+                        Self->TrimVerticalSyncTargets();
                         return;
                     }
 

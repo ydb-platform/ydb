@@ -61,7 +61,7 @@ Y_UNIT_TEST_SUITE(DatabasesTracker) {
         databases.TrackPool(db, "tracked");
         databases.Subscribe(db, "ordinary", subscriber);
         databases.OnDatabaseUpdate(db, { 1, 10 }, 2);
-        databases.SetEnabled(false, true);
+        databases.UpdateSettings({ false, true });
         UNIT_ASSERT_VALUES_EQUAL(ctx.Stopped.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(ctx.Notifications.size(), 1);
         UNIT_ASSERT(!ctx.Notifications.front().Config);
@@ -71,7 +71,7 @@ Y_UNIT_TEST_SUITE(DatabasesTracker) {
         databases.OnDatabaseUpdate(db, { 1, 11 }, 3);
         databases.TrackPool(db, "tracked");
         UNIT_ASSERT_VALUES_EQUAL(ctx.Watches.size(), 3);
-        databases.SetEnabled(true, true);
+        databases.UpdateSettings({ true, true });
         UNIT_ASSERT_VALUES_EQUAL(ctx.Watches.size(), 4);
         UNIT_ASSERT_VALUES_EQUAL(ctx.Watches.back().PoolId, "tracked");
         UNIT_ASSERT_VALUES_EQUAL(ctx.Watches.back().SchemeShardId, 3);
@@ -81,7 +81,7 @@ Y_UNIT_TEST_SUITE(DatabasesTracker) {
         TTestTrackerContext ctx;
         TDatabasesTracker databases(ctx);
         const TString db = "1:10:/Root/db";
-        databases.SetEnabled(true, false);
+        databases.UpdateSettings({ true, false });
         databases.TrackPool("/Root", "dedicated");
         databases.OnDatabaseUpdate("/Root", { 1, 1 }, 1);
         databases.TrackPool(db, "tracked");
@@ -91,13 +91,13 @@ Y_UNIT_TEST_SUITE(DatabasesTracker) {
         UNIT_ASSERT(!ctx.Notifications.back().Config);
         UNIT_ASSERT_VALUES_EQUAL(ctx.Watches.size(), 3);
 
-        databases.SetEnabled(true, true);
+        databases.UpdateSettings({ true, true });
         UNIT_ASSERT_VALUES_EQUAL(ctx.Watches.size(), 4);
         UNIT_ASSERT_VALUES_EQUAL(ctx.Watches.back().PoolId, "tracked");
-        databases.SetEnabled(true, false);
+        databases.UpdateSettings({ true, false });
         UNIT_ASSERT_VALUES_EQUAL(ctx.Stopped.size(), 1);
         UNIT_ASSERT(ctx.Stopped.back() == ctx.Watches.back().Id);
-        databases.SetEnabled(true, true);
+        databases.UpdateSettings({ true, true });
         UNIT_ASSERT_VALUES_EQUAL(ctx.Watches.size(), 5);
         UNIT_ASSERT_VALUES_EQUAL(ctx.Watches.back().PoolId, "tracked");
     }
@@ -106,14 +106,14 @@ Y_UNIT_TEST_SUITE(DatabasesTracker) {
         TTestTrackerContext ctx;
         TDatabasesTracker databases(ctx);
         const TString db = "1:10:/Root/db";
-        databases.SetEnabled(true, true);
+        databases.UpdateSettings({ true, true });
         databases.TrackPool(db, "p");
         databases.OnDatabaseUpdate(db, { 1, 10 }, 2);
         if (DisableBeforeDelete) {
-            databases.SetEnabled(false, true);
+            databases.UpdateSettings({ false, true });
         }
         databases.OnDatabaseDelete(db, { 1, 10 });
-        databases.SetEnabled(true, true);
+        databases.UpdateSettings({ true, true });
         UNIT_ASSERT_VALUES_EQUAL(ctx.Stopped.size(), 2);
         UNIT_ASSERT(ctx.Stopped.back() == ctx.Watches.front().Id);
         databases.TrackPool("1:11:/Root/db", "other");

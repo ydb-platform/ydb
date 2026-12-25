@@ -32,7 +32,7 @@ void TPoolsTracker::Subscribe(const TString& poolId, TActorId subscriber) {
         pool.Subscribers.insert(subscriber);
     }
     if (pool.Config || pool.Deleted) {
-        Ctx.Notify(DatabaseId, poolId, subscriber, pool.Config);
+        Ctx.NotifyPoolSettingsChanged(DatabaseId, poolId, subscriber, pool.Config);
     }
 }
 
@@ -52,7 +52,7 @@ void TPoolsTracker::ClearPools() {
     // The database watch stays active while WLM is disabled.
     for (auto& [poolId, pool] : Pools) {
         StopWatcher(pool);
-        Notify(poolId, pool);
+        NotifyPoolSettingsChanged(poolId, pool);
     }
     Pools.clear();
 }
@@ -70,7 +70,7 @@ void TPoolsTracker::OnPoolUpdate(const TString& poolId, TPathId domainKey, TPath
             Ctx.RegisterPool(pool.Watcher, pathId);
         }
     }
-    Notify(poolId, pool);
+    NotifyPoolSettingsChanged(poolId, pool);
 }
 
 void TPoolsTracker::OnPoolDelete(const TString& poolId, TPathId pathId) {
@@ -88,7 +88,7 @@ void TPoolsTracker::OnPoolDelete(const TString& poolId, TPathId pathId) {
         }
     }
     pool.Config.reset();
-    Notify(poolId, pool);
+    NotifyPoolSettingsChanged(poolId, pool);
     if (pool.Tracked) {
         // The scheduler subscribes again after the next TEvAddPool.
         pool.Subscribers.clear();
@@ -112,9 +112,9 @@ void TPoolsTracker::StopWatcher(TPool& pool) {
     pool.Clear();
 }
 
-void TPoolsTracker::Notify(const TString& poolId, const TPool& pool) {
+void TPoolsTracker::NotifyPoolSettingsChanged(const TString& poolId, const TPool& pool) {
     for (const auto& subscriber : pool.Subscribers) {
-        Ctx.Notify(DatabaseId, poolId, subscriber, pool.Config);
+        Ctx.NotifyPoolSettingsChanged(DatabaseId, poolId, subscriber, pool.Config);
     }
 }
 

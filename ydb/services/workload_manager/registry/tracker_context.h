@@ -20,7 +20,7 @@ public:
     virtual TActorId WatchDatabase(const TString& databaseId) = 0;
     virtual TActorId WatchPool(const TString& databaseId, const TString& poolId, ui64 schemeShardId) = 0;
     virtual void StopWatcher(TActorId watcher) = 0;
-    virtual void Notify(
+    virtual void NotifyPoolSettingsChanged(
         const TString& databaseId, const TString& poolId, TActorId subscriber, const std::optional<NResourcePool::TPoolSettings>& config) = 0;
     virtual void RegisterPool(TActorId watcher, TPathId pathId) = 0;
 };

@@ -45,7 +45,7 @@ struct TTestTrackerContext final: ITrackerContext {
         Stopped.push_back(watcher);
     }
 
-    void Notify(const TString& databaseId, const TString& poolId, TActorId subscriber,
+    void NotifyPoolSettingsChanged(const TString& databaseId, const TString& poolId, TActorId subscriber,
         const std::optional<NResourcePool::TPoolSettings>& config) override {
         Notifications.push_back({ databaseId, poolId, subscriber, config });
     }

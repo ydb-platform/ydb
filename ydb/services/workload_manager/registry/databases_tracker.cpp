@@ -13,19 +13,19 @@ TDatabasesTracker::TDatabase& TDatabasesTracker::GetOrCreate(const TString& data
     return Databases.try_emplace(databaseId, Ctx, databaseId).first->second;
 }
 
-bool TDatabasesTracker::IsEnabled(const TString& databaseId) const {
-    return IsServerlessDatabaseId(databaseId) ? EnabledOnServerless : Enabled;
+bool TDatabasesTracker::TPoolEnableSettings::IsEnabled(const TString& databaseId) const {
+    return Enabled && (EnabledOnServerless || !IsServerlessDatabaseId(databaseId));
 }
 
-void TDatabasesTracker::SetEnabled(bool enabled, bool enabledOnServerless) {
-    enabledOnServerless = enabled && enabledOnServerless;
-    if (Enabled == enabled && EnabledOnServerless == enabledOnServerless) {
+void TDatabasesTracker::UpdateSettings(TPoolEnableSettings settings) {
+    if (Settings == settings) {
         return;
     }
+    // RemoveIfEmpty may erase the current database, so advance before processing it.
     for (auto it = Databases.begin(); it != Databases.end();) {
         auto& [databaseId, db] = *it++;
-        const bool active = IsServerlessDatabaseId(databaseId) ? enabledOnServerless : enabled;
-        if (active == IsEnabled(databaseId)) {
+        const bool active = settings.IsEnabled(databaseId);
+        if (active == Settings.IsEnabled(databaseId)) {
             continue;
         }
         if (!active) {
@@ -35,26 +35,25 @@ void TDatabasesTracker::SetEnabled(bool enabled, bool enabledOnServerless) {
             db.RestoreTrackedPools();
         }
     }
-    Enabled = enabled;
-    EnabledOnServerless = enabledOnServerless;
+    Settings = settings;
 }
 
 void TDatabasesTracker::TrackPool(const TString& databaseId, const TString& poolId) {
     auto& db = GetOrCreate(databaseId);
-    if (db.TrackedPools.insert(poolId).second && IsEnabled(databaseId) && !db.Deleted) {
+    if (db.TrackedPools.insert(poolId).second && Settings.IsEnabled(databaseId) && !db.Deleted) {
         db.Pools.Track(poolId);
     }
 }
 
 void TDatabasesTracker::Subscribe(const TString& databaseId, const TString& poolId, TActorId subscriber) {
-    if (!IsEnabled(databaseId)) {
-        Ctx.Notify(databaseId, poolId, subscriber, std::nullopt);
+    if (!Settings.IsEnabled(databaseId)) {
+        Ctx.NotifyPoolSettingsChanged(databaseId, poolId, subscriber, std::nullopt);
         return;
     }
     auto& db = GetOrCreate(databaseId);
     if (db.Deleted) {
         // The scheduler confirms removal by subscribing a second time.
-        Ctx.Notify(databaseId, poolId, subscriber, std::nullopt);
+        Ctx.NotifyPoolSettingsChanged(databaseId, poolId, subscriber, std::nullopt);
         return;
     }
     db.Pools.Subscribe(poolId, subscriber);
@@ -71,7 +70,7 @@ void TDatabasesTracker::OnDatabaseUpdate(const TString& databaseId, TPathId doma
         }
     }
     db.Pools.StartWatching(domainKey, schemeShardId);
-    if (db.Deleted && IsEnabled(databaseId)) {
+    if (db.Deleted && Settings.IsEnabled(databaseId)) {
         db.RestoreTrackedPools();
     }
     db.Deleted = false;

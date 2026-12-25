@@ -12,7 +12,15 @@ class TDatabasesTracker {
 public:
     explicit TDatabasesTracker(ITrackerContext& ctx);
 
-    void SetEnabled(bool enabled, bool enabledOnServerless);
+    struct TPoolEnableSettings {
+        bool Enabled = true;
+        bool EnabledOnServerless = false;
+
+        bool IsEnabled(const TString& databaseId) const;
+        bool operator==(const TPoolEnableSettings&) const = default;
+    };
+
+    void UpdateSettings(TPoolEnableSettings settings);
     void TrackPool(const TString& databaseId, const TString& poolId);
     void Subscribe(const TString& databaseId, const TString& poolId, TActorId subscriber);
     void OnDatabaseUpdate(const TString& databaseId, TPathId domainKey, ui64 schemeShardId);
@@ -42,12 +50,10 @@ private:
         bool Deleted = false;
     };
 
-    bool IsEnabled(const TString& databaseId) const;
     TDatabase& GetOrCreate(const TString& databaseId);
 
     ITrackerContext& Ctx;
-    bool Enabled = true;
-    bool EnabledOnServerless = false;
+    TPoolEnableSettings Settings;
     THashMap<TString, TDatabase> Databases;
 };
 

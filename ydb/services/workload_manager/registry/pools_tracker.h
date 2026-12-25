@@ -23,11 +23,11 @@ public:
 
     const NResourcePool::TPoolSettings* GetRegistrationConfig(const TString& poolId, TPathId pathId) const;
 
-    TPathId GetDomainKey() const {
+    TPathId GetDomainKey() const noexcept {
         return DomainKey;
     }
 
-    bool Empty() const {
+    bool Empty() const noexcept {
         return Pools.empty();
     }
 
@@ -50,7 +50,7 @@ private:
 
     TPool& GetOrCreate(const TString& poolId);
     void StopWatcher(TPool& pool);
-    void Notify(const TString& poolId, const TPool& pool);
+    void NotifyPoolSettingsChanged(const TString& poolId, const TPool& pool);
 
     ITrackerContext& Ctx;
     const TString DatabaseId;

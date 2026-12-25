@@ -54,13 +54,16 @@ public:
     void Bootstrap() {
         const auto& flags = AppData()->FeatureFlags;
         const bool wlmEnabled = AppData()->WorkloadManagerConfig.GetEnabled();
-        Databases.SetEnabled(flags.GetEnableResourcePools() || wlmEnabled, flags.GetEnableResourcePoolsOnServerless() || wlmEnabled);
+        Databases.UpdateSettings({
+            .Enabled = flags.GetEnableResourcePools() || wlmEnabled,
+            .EnabledOnServerless = flags.GetEnableResourcePoolsOnServerless() || wlmEnabled,
+        });
         Become(&TThis::StateWork);
     }
 
 private:
     void Handle(TEvPrivate::TEvResourcePoolsEnabled::TPtr& ev) {
-        Databases.SetEnabled(ev->Get()->Enabled, ev->Get()->EnabledOnServerless);
+        Databases.UpdateSettings({ ev->Get()->Enabled, ev->Get()->EnabledOnServerless });
     }
 
     void Handle(TEvTrackPool::TPtr& ev) {
@@ -116,7 +119,7 @@ private:
         Send(watcher, new TEvents::TEvPoison);
     }
 
-    void Notify(const TString& databaseId, const TString& poolId, TActorId subscriber,
+    void NotifyPoolSettingsChanged(const TString& databaseId, const TString& poolId, TActorId subscriber,
         const std::optional<NResourcePool::TPoolSettings>& config) override {
         Send(subscriber, new TEvUpdatePoolInfo(databaseId, poolId, config, std::nullopt));
     }
@@ -132,11 +135,11 @@ private:
     void RegisterPoolsInScheduler() {
         const auto scheduler = NKqp::MakeKqpSchedulerServiceId(SelfId().NodeId());
         EraseIf(PendingPools, [&](const TPendingPool& pending) {
-            const auto it = Watchers.find(pending.Watcher);
-            if (it == Watchers.end()) {
+            const auto* key = MapFindPtr(Watchers, pending.Watcher);
+            if (!key) {
                 return true;
             }
-            const auto& [databaseId, poolId] = it->second;
+            const auto& [databaseId, poolId] = *key;
             const auto* config = Databases.GetPools(databaseId).GetRegistrationConfig(*poolId, pending.PathId);
             if (!config) {
                 return true;
@@ -159,11 +162,11 @@ private:
         if (!result.HasStatus() || result.GetStatus() != NKikimrScheme::StatusSuccess) {
             return;
         }
-        const auto it = Watchers.find(ev->Sender);
-        if (it == Watchers.end()) {
+        const auto* key = MapFindPtr(Watchers, ev->Sender);
+        if (!key) {
             return;
         }
-        const auto& [databaseId, poolId] = it->second;
+        const auto& [databaseId, poolId] = *key;
         if (!poolId) {
             UpdateDatabase(databaseId, result);
             return;
@@ -180,12 +183,12 @@ private:
     }
 
     void Handle(TSchemeBoardEvents::TEvNotifyDelete::TPtr& ev) {
-        const auto it = Watchers.find(ev->Sender);
-        if (it == Watchers.end() || !ev->Get()->Strong) {
+        const auto* key = MapFindPtr(Watchers, ev->Sender);
+        if (!key || !ev->Get()->Strong) {
             return;
         }
         // StopWatcher erases the entry that owns these keys.
-        const auto [databaseId, poolId] = it->second;
+        const auto [databaseId, poolId] = *key;
         if (!poolId) {
             Databases.OnDatabaseDelete(databaseId, ev->Get()->PathId);
             return;

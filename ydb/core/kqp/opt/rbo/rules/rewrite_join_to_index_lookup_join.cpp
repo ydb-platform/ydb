@@ -73,7 +73,6 @@ struct TKeyMatch {
     TVector<TLookupKey> PrefixKeys;
     TVector<TLookupKey> LookupKeys;
     TVector<TLookupKey> ResidualKeys;
-    bool HasRepeatedColumns = false;
 };
 
 std::optional<TKeyMatch> MatchKeyPrefix(const TJoinIUs& joinKeys, const TOpRead& read, const TVector<TString>& keyColumnNames,
@@ -91,7 +90,6 @@ std::optional<TKeyMatch> MatchKeyPrefix(const TJoinIUs& joinKeys, const TOpRead&
                 return std::nullopt;
             }
             it->second.EqualLeftKeys.push_back(leftIU);
-            match.HasRepeatedColumns = true;
         }
     }
 
@@ -168,8 +166,10 @@ bool SelectLookupKeys(const IOperator& leftInput, const IOperator& rightInput, T
     const auto prepare = [&](TVector<TLookupKey>& group, bool needsProbe) {
         for (auto& key : group) {
             const auto* target = StripOptional(rightInput.GetIUType(key.RightIU, ctx));
+            // For level 3 CBO lookups only the repeated column can use a checked cast.
+            const bool canCast = allowCast || !key.EqualLeftKeys.empty();
             const auto match = [&](TInfoUnitId id) {
-                return MatchKeyType(StripOptional(leftInput.GetIUType(id, ctx)), target, allowCast);
+                return MatchKeyType(StripOptional(leftInput.GetIUType(id, ctx)), target, canCast);
             };
             auto best = match(key.LeftIU);
             if (best == EKeyUse::Unsupported) {
@@ -614,7 +614,7 @@ TIntrusivePtr<IOperator> TryForwardLookupJoin(const TIntrusivePtr<TOpJoin>& join
 
     // Shuffle can send equal values of different types to different partitions.
     // Use a map join when the lookup cannot cast the keys safely.
-    const bool allowCast = keys->HasRepeatedColumns || !join->Props.JoinAlgo || IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx);
+    const bool allowCast = !join->Props.JoinAlgo || IsCostBasedLookupJoinSelectionEnabled(ctx.KqpCtx);
     if (!SelectLookupKeys(*join->GetLeftInput(), *read, *keys, allowCast, ctx.ExprCtx)) {
         useMapJoin = true;
         return nullptr;

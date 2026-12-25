@@ -1455,7 +1455,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
     // A lookup key of another type than its key column is cast to the column type when the cast keeps equality: an
     // integer to another integer, Utf8 to String. A value out of the range of the column must find no row, as a hash join
     // finds none. Other types fall back to a map join since a shuffle by different key types could lose matches.
-    // Below level 4 only joins with repeated key columns can use checked casts.
+    // Below level 4 only the repeated columns can use checked casts.
     Y_UNIT_TEST_TWIN(LookupJoinKeyTypes, CostBased) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
@@ -1551,6 +1551,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             TString Expected;
         };
         const auto castPlan = CostBased ? EPlan::CastLookup : EPlan::Broadcast;
+        const auto mixedResidualPlan = CostBased ? EPlan::Lookup : EPlan::Broadcast;
         const TString matched = R"([[0;[100]];[1;[102]];[2;[104]];[3;[106]];[4;[108]]])";
         const TVector<TCase> cases = {
             {"same type", "l.k64 = r.id", "r64", "JOIN", EPlan::Lookup, matched},
@@ -1574,8 +1575,9 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
              R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
             {"Int64 not exactly representable in Double", "l.kd = r.id AND l.k64 = r.id", "r64", "JOIN", EPlan::Broadcast,
              R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
-            {"unrelated residual", "l.k64 = r.id AND l.k32 = r.v", "r64", "JOIN", CostBased ? EPlan::Lookup : EPlan::Broadcast, "[]"},
-            {"repeated probe and mixed residual", "l.k64 = r.id AND l.other64 = r.id AND l.k32 = r.v", "r64", "JOIN", EPlan::Lookup, "[]"},
+            {"unrelated residual", "l.k64 = r.id AND l.k32 = r.v", "r64", "JOIN", mixedResidualPlan, "[]"},
+            {"repeated probe and mixed residual", "l.k64 = r.id AND l.other64 = r.id AND l.k32 = r.v", "r64", "JOIN", mixedResidualPlan, "[]"},
+            {"mixed probe and repeated residual", "l.k32 = r.id AND l.k64 = r.v AND l.other64 = r.v", "r64", "JOIN", castPlan, "[]"},
         };
 
         auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();

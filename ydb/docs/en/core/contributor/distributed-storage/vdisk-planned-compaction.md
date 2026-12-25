@@ -46,7 +46,7 @@ Before writing, the selected VDisk calculates the required output space and rese
 
 ## Restart and rollback {#restart-rollback}
 
-If tight PDisk space colors are enabled, restore normal thresholds before disabling planned compaction or Fresh space projection (`enable_vdisk_fresh_space_projection`). Set `enable_tight_pdisk_space_colors: false` and restart the affected storage nodes first. Keep both safeguards enabled while tight thresholds remain active: disabling either one does not automatically restore conservative thresholds.
+If tight PDisk space colors are enabled, set `enable_tight_pdisk_space_colors: false` and restart the affected storage nodes before disabling planned compaction or Fresh space projection (`enable_vdisk_fresh_space_projection`). Disabling tight colors applies the configured chunk-space thresholds, so check the effective thresholds, including any `ChunkBaseLimitPerMille` capacity override, and ensure sufficient free-space headroom before disabling either safeguard. A nonzero override can provide a smaller free-space reserve than tight mode. Keep both safeguards enabled while tight thresholds remain active: disabling either one does not change the PDisk thresholds.
 
 PDisk and VDisk decide whether to participate at startup. To disable planned compaction, set `enable_vdisk_planned_compaction: false` and restart the affected storage nodes with a consistent configuration. This restores independent level-compaction scheduling.
 

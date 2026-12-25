@@ -6,6 +6,8 @@
 
 #include <ydb/library/actors/core/actorid.h>
 
+#include <tuple>
+
 namespace NKikimr::NConveyorComposite {
 
 class TWeightedCategory {
@@ -87,17 +89,21 @@ private:
     void RunTask(std::vector<TWorkerTask>&& tasksBatch, TSchedulerLease&& schedulerLease,
         const TSchedulerQueryIdentity& identity, ui64 workerIdx);
     TWeightedCategory& FindCategoryLink(const ESpecialTaskCategory category);
-    std::optional<TDuration> GetMinProcessUsage(const TSchedulerQueryIdentity& identity, ui64 workerIdx = 0) const;
     bool AcceptsIdentity(const TSchedulerQueryIdentity& identity) const;
 
     struct TQueryCandidate {
         TSchedulerQueryIdentity Identity;
         TMonotonic EffectiveDeadline;
         TDuration MinProcessUsage;
+
+        bool operator<(const TQueryCandidate& rhs) const {
+            return std::tie(EffectiveDeadline, MinProcessUsage, Identity.QueryId, Identity.IsServiceQuery)
+                < std::tie(rhs.EffectiveDeadline, rhs.MinProcessUsage, rhs.Identity.QueryId, rhs.Identity.IsServiceQuery);
+        }
     };
     std::vector<TQueryCandidate> BuildQueryCandidates(const TDrainContext& context) const;
     std::vector<TWorkerTask> BuildTasksBatch(const TSchedulerQueryIdentity& identity, ui64 workerIdx);
-    bool DrainOnWorkers(const std::vector<ui64>& workerIdxs, const std::vector<TQueryCandidate>& candidates,
+    bool DrainOnWorkers(const std::vector<ui64>& workerIdxs, std::vector<TQueryCandidate>& candidates,
         TDrainContext& context, THashSet<TSchedulerQueryIdentity>& throttledQueries);
 
 public:

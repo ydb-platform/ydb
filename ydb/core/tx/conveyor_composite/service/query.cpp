@@ -198,12 +198,12 @@ namespace NKikimr::NConveyorComposite {
         Y_ENSURE(toRemove == 0, "not enough non-started schedulable works to shrink capacity");
     }
 
-    void TSchedulableWorkState::ForcedUpdateWorkCapacity(
+    void TSchedulableWorkState::UpdateWorkCapacity(
         const ui64 workersCount, NYql::NDq::IDqSchedulableWorkFactory& factory) {
         Y_ENSURE(Control, "schedulable work state was moved");
         std::lock_guard guard(Control->Mutex);
         Y_ENSURE(!Control->Closed, "schedulable work state is closed");
-        if (Cells.size() > workersCount) {
+        if (Cells.size() > workersCount && Control->StatusCounts[static_cast<size_t>(ESchedulableWorkStatus::STARTED)] <= workersCount) {
             DecreaseCapacity(workersCount);
             return;
         }
@@ -287,8 +287,8 @@ namespace NKikimr::NConveyorComposite {
     }
 
     void TSchedulerQueryState::ApplyWorkCapacity() {
-        if (WorkFactory && Works.GetCount(ESchedulableWorkStatus::STARTED) <= CpuCount) {
-            Works.ForcedUpdateWorkCapacity(CpuCount, *WorkFactory);
+        if (WorkFactory && Works.Cells.size() != CpuCount) {
+            Works.UpdateWorkCapacity(CpuCount, *WorkFactory);
         }
     }
 
@@ -368,6 +368,12 @@ namespace NKikimr::NConveyorComposite {
 
     void TQueryRegistry::ApplyWorkCapacity(const TSchedulerQueryIdentity& identity) {
         GetStateVerified(identity).ApplyWorkCapacity();
+    }
+
+    void TQueryRegistry::ApplyPendingCapacity() {
+        for (auto& state : Queries | std::views::values) {
+            state.ApplyWorkCapacity();
+        }
     }
 
     // Average algorithm without ui64 overflow

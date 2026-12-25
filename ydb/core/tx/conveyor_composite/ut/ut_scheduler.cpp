@@ -322,6 +322,115 @@ namespace NKikimr::NConveyorComposite {
     } // namespace
 
     Y_UNIT_TEST_SUITE(CompositeConveyorScheduler) {
+        Y_UNIT_TEST(WeightedProcessChecksThrowAndDoNotOwnProcesses) {
+            TWeightedProcess queue;
+            const auto query = MakeIdentity(1);
+            auto scope = std::make_shared<TProcessScope>("test", std::make_shared<TCPUGroup>(1), nullptr);
+            auto process = std::make_shared<TProcess>(1, scope, std::make_shared<TPositiveControlInteger>(), query);
+            UNIT_ASSERT_EXCEPTION(queue.GetMinUsage(), yexception);
+            UNIT_ASSERT_EXCEPTION(queue.Add(process), yexception);
+            UNIT_ASSERT(!queue.HasProcesses(query));
+
+            queue.Register(1, query);
+            UNIT_ASSERT_EXCEPTION(queue.Register(1, query), yexception);
+            queue.Add(process);
+            UNIT_ASSERT_EXCEPTION(queue.Add(process), yexception);
+            process.reset();
+            UNIT_ASSERT_EXCEPTION(queue.FindRunnable(query, 0, {}), yexception);
+        }
+
+        Y_UNIT_TEST_TWIN(EqualWeightsPreserveGlobalOrderAcrossQueries, Migrate) {
+            TManagerFixture fixture;
+            TAtomicCounter executed;
+            const auto scan = ESpecialTaskCategory::Scan;
+            const auto query = MakeIdentity(2);
+            fixture.Run(BuildConfig({1}, {{{scan, 1}}}), [&](TTasksManager& manager) {
+                auto& category = manager.MutableCategoryVerified(scan);
+                const auto signals = fixture.Counters.GetWorkersPoolSignals("test")->GetCategorySignals(scan);
+                for (ui64 id : {1, 2, 3}) {
+                    manager.RegisterProcess(scan, ::ToString(id), id, TCPULimitsConfig(1), id == 1 ? MakeIdentity(1) : query);
+                    category.RegisterTask(id, std::make_shared<TCounterTask>(executed));
+                }
+
+                // Removing 1 moves 3 ahead of 2 in the shared weight bucket.
+                manager.UnregisterProcess(scan, 1);
+                if (Migrate) {
+                    manager.MovePendingQueryToService(query);
+                }
+                const auto identity = Migrate ? kServiceQueryIdentity : query;
+                for (ui64 id : {3, 2}) {
+                    THashSet<TString> scopes;
+                    auto task = category.ExtractTaskWithPrediction(signals, scopes, identity, 0, {});
+                    UNIT_ASSERT(task && task->GetProcessId() == id);
+                    scopes.clear();
+                    category.PutTaskResult(task->GetResult(TMonotonic::MicroSeconds(1), TMonotonic::MicroSeconds(2)), scopes);
+                    manager.UnregisterProcess(scan, id);
+                }
+                UNIT_ASSERT(!category.HasTasks());
+            });
+        }
+
+        Y_UNIT_TEST(IdleProcessInheritsGlobalMinimumAfterRemoval) {
+            TManagerFixture fixture;
+            TAtomicCounter executed;
+            const auto scan = ESpecialTaskCategory::Scan;
+            fixture.Run(BuildConfig({1}, {{{scan, 1}}}), [&](TTasksManager& manager) {
+                auto& category = manager.MutableCategoryVerified(scan);
+                const auto signals = fixture.Counters.GetWorkersPoolSignals("test")->GetCategorySignals(scan);
+                for (ui64 id : {1, 2, 3}) {
+                    manager.RegisterProcess(scan, ::ToString(id), id, TCPULimitsConfig(1), MakeIdentity(id));
+                }
+                for (ui64 id : {1, 2}) {
+                    category.RegisterTask(id, std::make_shared<TCounterTask>(executed));
+                    category.RegisterTask(id, std::make_shared<TCounterTask>(executed));
+                    THashSet<TString> scopes;
+                    auto task = category.ExtractTaskWithPrediction(signals, scopes, MakeIdentity(id), 0, {});
+                    UNIT_ASSERT(task);
+                    scopes.clear();
+                    category.PutTaskResult(task->GetResult(TMonotonic::MicroSeconds(1), TMonotonic::MicroSeconds(11)), scopes);
+                }
+                UNIT_ASSERT_VALUES_EQUAL(*category.GetMinProcessUsage(MakeIdentity(2)), TDuration::MicroSeconds(20));
+                manager.UnregisterProcess(scan, 1);
+                category.RegisterTask(3, std::make_shared<TCounterTask>(executed));
+                UNIT_ASSERT_VALUES_EQUAL(*category.GetMinProcessUsage(MakeIdentity(3)), TDuration::MicroSeconds(20));
+                manager.UnregisterProcess(scan, 2);
+                manager.UnregisterProcess(scan, 3);
+                UNIT_ASSERT(!category.HasTasks());
+            });
+        }
+
+        Y_UNIT_TEST(QueuedProcessesRespectWeightScopeAndTies) {
+            TManagerFixture fixture;
+            TAtomicCounter executed;
+            const auto scan = ESpecialTaskCategory::Scan;
+            const auto query = MakeIdentity(1);
+            fixture.Run(BuildConfig({1}, {{{scan, 1}}}), [&](TTasksManager& manager) {
+                auto& category = manager.MutableCategoryVerified(scan);
+                const auto signals = fixture.Counters.GetWorkersPoolSignals("test")->GetCategorySignals(scan);
+                for (ui64 id : {1, 2, 3}) {
+                    manager.RegisterProcess(scan, ::ToString(id), id, TCPULimitsConfig(1), id == 2 ? MakeIdentity(2) : query);
+                    category.RegisterTask(id, std::make_shared<TCounterTask>(executed));
+                }
+                category.RegisterTask(1, std::make_shared<TCounterTask>(executed));
+                THashSet<TString> scopes;
+                auto task = category.ExtractTaskWithPrediction(signals, scopes, query, 0, {});
+                UNIT_ASSERT(task && task->GetProcessId() == 1);
+                scopes.clear();
+                category.PutTaskResult(task->GetResult(TMonotonic::MicroSeconds(1), TMonotonic::MicroSeconds(11)), scopes);
+                UNIT_ASSERT_VALUES_EQUAL(*category.GetMinProcessUsage(query), TDuration::Zero());
+                auto scope = category.GetProcessScopePtrVerified("3");
+                scope->IncInFlight();
+                UNIT_ASSERT_VALUES_EQUAL(*category.GetMinProcessUsage(query), TDuration::MicroSeconds(10));
+                scope->DecInFlight();
+                scopes.clear();
+                auto next = category.ExtractTaskWithPrediction(signals, scopes, query, 0, {});
+                UNIT_ASSERT(next && next->GetProcessId() == 3);
+                manager.UnregisterProcess(scan, 1);
+                UNIT_ASSERT(!category.HasTasks(query));
+                UNIT_ASSERT(category.HasTasks(MakeIdentity(2)));
+            });
+        }
+
         /* Scenario:
             Register and migrate through TasksManager; index all processes, including idle ones, by full identity.
             Preserve usage, queues and scopes through rehash, migration and late accounting.

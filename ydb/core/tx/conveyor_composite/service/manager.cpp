@@ -23,10 +23,7 @@ TTasksManager::TTasksManager(
 }
 
 bool TTasksManager::DrainTasks() {
-    for (const auto& identity : QueryRegistry.GetIdentitiesView()) {
-        // Lease release can make a previously prepared shrink possible.
-        ApplyPreparedQueryCapacity(identity);
-    }
+    QueryRegistry.ApplyPendingCapacity();
     const TMonotonic now = TMonotonic::Now();
     TDrainContext context{
         .Now = now,

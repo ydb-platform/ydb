@@ -1,11 +1,111 @@
 #include "category.h"
 
-#include <algorithm>
-#include <ranges>
-
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_CONVEYOR
 
 namespace NKikimr::NConveyorComposite {
+
+TWeightedProcess::TProcessGroup& TWeightedProcess::GetRegisteredGroup(const TProcess& process) {
+    const auto& identity = process.GetSchedulerQueryIdentity();
+    Y_ENSURE(ProcessesByIdentity.contains(identity), "unknown process group for " << process.GetProcessId());
+    auto& group = ProcessesByIdentity[identity];
+    Y_ENSURE(group.Positions.contains(process.GetProcessId()), "unregistered process " << process.GetProcessId());
+    return group;
+}
+
+void TWeightedProcess::Register(const ui64 processId, const TSchedulerQueryIdentity& identity) {
+    Y_ENSURE(ProcessesByIdentity[identity].Positions.emplace(processId, std::nullopt).second,
+        "process already registered: " << processId);
+}
+
+void TWeightedProcess::Unregister(const TProcess& process) {
+    auto it = ProcessesByIdentity.find(process.GetSchedulerQueryIdentity());
+    Y_ENSURE(it != ProcessesByIdentity.end(), "unknown process group for " << process.GetProcessId());
+    Remove(process);
+    Y_ENSURE(it->second.Positions.erase(process.GetProcessId()) == 1, "unregistered process " << process.GetProcessId());
+    if (it->second.Positions.empty()) {
+        Y_ENSURE(it->second.Queued.empty(), "empty process group still has queued processes");
+        ProcessesByIdentity.erase(it);
+    }
+}
+
+ui64 TWeightedProcess::MoveProcessesToService(const TSchedulerQueryIdentity& identity,
+    THashMap<ui64, std::shared_ptr<TProcess>>& processes) {
+    Y_ENSURE(!identity.IsServiceQuery, "cannot migrate the service query to itself");
+    auto it = ProcessesByIdentity.find(identity);
+    if (it == ProcessesByIdentity.end()) {
+        return 0;
+    }
+    auto group = std::move(it->second);
+    ProcessesByIdentity.erase(it);
+    auto& service = ProcessesByIdentity[kServiceQueryIdentity];
+    for (const auto& [id, position] : group.Positions) {
+        Y_ENSURE(processes.contains(id), "missing process during migration: " << id);
+        processes[id]->MoveToServiceQuery();
+        Y_ENSURE(service.Positions.emplace(id, position).second, "duplicate service process " << id);
+    }
+    service.Queued.merge(group.Queued);
+    Y_ENSURE(group.Queued.empty(), "duplicate queue key during migration to service");
+    return group.Positions.size();
+}
+
+void TWeightedProcess::Add(const std::shared_ptr<TProcess>& process) {
+    auto& group = GetRegisteredGroup(*process);
+    auto& position = group.Positions[process->GetProcessId()];
+    Y_ENSURE(!position, "process already queued: " << process->GetProcessId());
+    const auto usage = process->GetWeightedUsage();
+    auto& bucket = ByUsage[usage];
+    position = bucket.size();
+    bucket.emplace_back(process);
+    Y_ENSURE(group.Queued.emplace(TQueueKey{usage, *position}, process).second,
+        "duplicate queue key for process " << process->GetProcessId());
+}
+
+void TWeightedProcess::Remove(const TProcess& process) {
+    if (!process.GetTasksCount()) {
+        return;
+    }
+    auto& group = GetRegisteredGroup(process);
+    auto& position = group.Positions[process.GetProcessId()];
+    const auto usage = process.GetWeightedUsage();
+    auto it = ByUsage.find(usage);
+    Y_ENSURE(it != ByUsage.end(), "missing usage bucket for process " << process.GetProcessId());
+    auto& bucket = it->second;
+    Y_ENSURE(position && *position < bucket.size(), "invalid queue position for process " << process.GetProcessId());
+    Y_ENSURE(group.Queued.erase(TQueueKey{usage, *position}) == 1, "process not queued: " << process.GetProcessId());
+
+    if (*position != bucket.size() - 1) {
+        auto last = bucket.back().lock();
+        Y_ENSURE(last, "expired process in usage bucket");
+        auto& other = GetRegisteredGroup(*last);
+        auto node = other.Queued.extract(TQueueKey{usage, bucket.size() - 1});
+        Y_ENSURE(!node.empty(), "missing queue entry for process " << last->GetProcessId());
+        node.key().second = *position;
+        Y_ENSURE(other.Queued.insert(std::move(node)).inserted, "duplicate queue key for process " << last->GetProcessId());
+        other.Positions[last->GetProcessId()] = *position;
+        bucket[*position] = std::move(bucket.back());
+    }
+    position.reset();
+    bucket.pop_back();
+    if (bucket.empty()) {
+        ByUsage.erase(it);
+    }
+}
+
+std::shared_ptr<TProcess> TWeightedProcess::FindRunnable(const TSchedulerQueryIdentity& identity, const ui64 workerIdx,
+    const std::vector<NConfig::THeavyLimit>& heavyLimits) const {
+    const auto it = ProcessesByIdentity.find(identity);
+    if (it == ProcessesByIdentity.end()) {
+        return nullptr;
+    }
+    for (const auto& [_, weak] : it->second.Queued) {
+        auto process = weak.lock();
+        Y_ENSURE(process, "expired process in query queue");
+        if (process->CanRunOnWorker(workerIdx, heavyLimits) && process->GetScope()->CheckToRun()) {
+            return process;
+        }
+    }
+    return nullptr;
+}
 
 TProcessCategory::TProcessCategory(const NConfig::TCategory& config, TCounters& counters)
     : Category(config.GetCategory()) {
@@ -23,7 +123,7 @@ void TProcessCategory::RegisterProcess(const ui64 internalProcessId, std::shared
     scope->IncProcesses();
     YDB_LOG_VERIFY(Processes.emplace(internalProcessId,
         std::make_shared<TProcess>(internalProcessId, std::move(scope), WaitingTasksCount, schedulerQueryIdentity)).second);
-    YDB_LOG_VERIFY(ProcessesByIdentity[schedulerQueryIdentity].insert(internalProcessId).second);
+    Queue.Register(internalProcessId, schedulerQueryIdentity);
 }
 
 TSchedulerQueryIdentity TProcessCategory::UnregisterProcess(const ui64 processId) {
@@ -37,13 +137,7 @@ TSchedulerQueryIdentity TProcessCategory::UnregisterProcess(const ui64 processId
             {"tasksCount", tasksCount});
     }
     const auto identity = it->second->GetSchedulerQueryIdentity();
-    auto identityIt = ProcessesByIdentity.find(identity);
-    YDB_LOG_VERIFY(identityIt != ProcessesByIdentity.end());
-    YDB_LOG_VERIFY(identityIt->second.erase(processId) == 1);
-    if (identityIt->second.empty()) {
-        ProcessesByIdentity.erase(identityIt);
-    }
-    Y_UNUSED(RemoveWeightedProcess(it->second));
+    Queue.Unregister(*it->second);
     if (it->second->GetScope()->DecProcesses()) {
         YDB_LOG_VERIFY(Scopes.erase(it->second->GetScope()->GetScopeId()));
     }
@@ -52,93 +146,28 @@ TSchedulerQueryIdentity TProcessCategory::UnregisterProcess(const ui64 processId
 }
 
 bool TProcessCategory::HasTasks() const {
-    return WeightedProcesses.size();
+    return !Queue.Empty();
 }
 
 ui64 TProcessCategory::MoveProcessesToService(const TSchedulerQueryIdentity& identity) {
-    YDB_LOG_VERIFY(!identity.IsServiceQuery);
-    auto it = ProcessesByIdentity.find(identity);
-    if (it == ProcessesByIdentity.end()) {
-        return 0;
-    }
-    auto processIds = std::move(it->second);
-    ProcessesByIdentity.erase(it);
-    auto& serviceIds = ProcessesByIdentity[kServiceQueryIdentity];
-    for (const auto processId : processIds) {
-        Processes.at(processId)->MoveToServiceQuery();
-        YDB_LOG_VERIFY(serviceIds.insert(processId).second);
-    }
-    return processIds.size();
+    return Queue.MoveProcessesToService(identity, Processes);
 }
 
-bool TProcessCategory::HasTasks(const TSchedulerQueryIdentity& identity) const {
-    if (WeightedProcesses.empty()) {
-        return false;
-    }
-    const auto& first = WeightedProcesses.begin()->second.front();
-    if (first->GetSchedulerQueryIdentity() == identity && first->GetScope()->CheckToRun()) {
-        return true;
-    }
-    if (ProcessesByIdentity.size() == 1) {
-        return first->GetSchedulerQueryIdentity() == identity &&
-            std::ranges::any_of(WeightedProcesses | std::views::values | std::views::join,
-                [](const auto& process) { return process->GetScope()->CheckToRun(); });
-    }
-    const auto it = ProcessesByIdentity.find(identity);
-    return it != ProcessesByIdentity.end() && std::ranges::any_of(it->second, [&](ui64 id) {
-        const auto& process = Processes.at(id);
-        return process->GetTasksCount() && process->GetScope()->CheckToRun();
-    });
+bool TProcessCategory::HasTasks(const TSchedulerQueryIdentity& identity, const ui64 workerIdx,
+    const std::vector<NConfig::THeavyLimit>& heavyLimits) const {
+    return GetMinProcessUsage(identity, workerIdx, heavyLimits).has_value();
 }
 
 bool TProcessCategory::HasProcesses(const TSchedulerQueryIdentity& identity) const {
-    return ProcessesByIdentity.contains(identity);
+    return Queue.HasProcesses(identity);
 }
 
 std::optional<TDuration> TProcessCategory::GetMinProcessUsage(const TSchedulerQueryIdentity& identity, const ui64 workerIdx,
     const std::vector<NConfig::THeavyLimit>& heavyLimits) const {
-    auto ordered = WeightedProcesses | std::views::values | std::views::join;
-    auto current = ordered.begin();
-    const auto end = ordered.end();
-    if (current == end) {
-        return std::nullopt;
+    if (const auto process = Queue.FindRunnable(identity, workerIdx, heavyLimits)) {
+        return process->GetWeightedUsage();
     }
-    const auto canRun = [&](const auto& process) {
-        return process->CanRunOnWorker(workerIdx, heavyLimits) && process->GetScope()->CheckToRun();
-    };
-    const auto& first = *current++;
-    if (first->GetSchedulerQueryIdentity() == identity && canRun(first)) {
-        return first->GetWeightedUsage();
-    }
-    if (ProcessesByIdentity.size() == 1) {
-        if (first->GetSchedulerQueryIdentity() != identity) {
-            return std::nullopt;
-        }
-        const auto match = std::ranges::find_if(current, end, canRun);
-        return match == end ? std::nullopt : std::make_optional((*match)->GetWeightedUsage());
-    }
-    const auto it = ProcessesByIdentity.find(identity);
-    if (it == ProcessesByIdentity.end()) {
-        return std::nullopt;
-    }
-    std::optional<TDuration> minimum;
-    for (const auto id : it->second) {
-        if (current == end) {
-            return std::nullopt;
-        }
-        const auto& candidate = *current++;
-        if (candidate->GetSchedulerQueryIdentity() == identity && canRun(candidate)) {
-            return candidate->GetWeightedUsage();
-        }
-        const auto& process = Processes.at(id);
-        if (process->GetTasksCount() && canRun(process)) {
-            const auto usage = process->GetWeightedUsage();
-            if (!minimum || usage < *minimum) {
-                minimum = usage;
-            }
-        }
-    }
-    return minimum;
+    return std::nullopt;
 }
 
 void TProcessCategory::ApplyConfig(const NConfig::TCategory& config) {
@@ -149,31 +178,14 @@ void TProcessCategory::ApplyConfig(const NConfig::TCategory& config) {
 std::optional<TWorkerTask> TProcessCategory::ExtractTaskWithPrediction(const std::shared_ptr<TWPCategorySignals>& counters,
     THashSet<TString>& scopeIds, const TSchedulerQueryIdentity& identity,
     const ui64 workerIdx, const std::vector<NConfig::THeavyLimit>& heavyLimits) {
-    std::shared_ptr<TProcess> pMin;
-    for (auto it = WeightedProcesses.begin(); it != WeightedProcesses.end(); ++it) {
-        for (ui32 i = 0; i < it->second.size(); ++i) {
-            if (it->second[i]->GetSchedulerQueryIdentity() != identity ||
-                !it->second[i]->CanRunOnWorker(workerIdx, heavyLimits) || !it->second[i]->GetScope()->CheckToRun()) {
-                continue;
-            }
-            pMin = it->second[i];
-            std::swap(it->second[i], it->second.back());
-            it->second.pop_back();
-            if (it->second.empty()) {
-                WeightedProcesses.erase(it);
-            }
-            break;
-        }
-        if (pMin) {
-            break;
-        }
-    }
+    auto pMin = Queue.FindRunnable(identity, workerIdx, heavyLimits);
     if (!pMin) {
         return std::nullopt;
     }
+    Queue.Remove(*pMin);
     auto result = pMin->ExtractTaskWithPrediction(counters);
     if (pMin->GetTasksCount()) {
-        WeightedProcesses[pMin->GetWeightedUsage()].emplace_back(pMin);
+        Queue.Add(pMin);
     }
     if (scopeIds.emplace(pMin->GetScope()->GetScopeId()).second) {
         pMin->GetScope()->IncInFlight();
@@ -241,37 +253,11 @@ void TProcessCategory::PutTaskResult(TWorkerTaskResult&& result, THashSet<TStrin
     if (it == Processes.end()) {
         return;
     }
-    Y_UNUSED(RemoveWeightedProcess(it->second));
+    Queue.Remove(*it->second);
     it->second->PutTaskResult(std::move(result));
     if (it->second->GetTasksCount()) {
-        WeightedProcesses[it->second->GetWeightedUsage()].emplace_back(it->second);
+        Queue.Add(it->second);
     }
-}
-
-bool TProcessCategory::RemoveWeightedProcess(const std::shared_ptr<TProcess>& process) {
-    if (!process->GetTasksCount()) {
-        return false;
-    }
-    YDB_LOG_VERIFY(WeightedProcesses.size());
-    auto itW = WeightedProcesses.find(process->GetWeightedUsage());
-    YDB_LOG_VERIFY(itW != WeightedProcesses.end(),
-        {"weight", process->GetWeightedUsage().GetValue()},
-        {"size", WeightedProcesses.size()},
-        {"first", WeightedProcesses.begin()->first.GetValue()});
-    for (ui32 i = 0; i < itW->second.size(); ++i) {
-        if (itW->second[i]->GetProcessId() != process->GetProcessId()) {
-            continue;
-        }
-        itW->second[i] = itW->second.back();
-        if (itW->second.size() == 1) {
-            WeightedProcesses.erase(itW);
-        } else {
-            itW->second.pop_back();
-        }
-        return true;
-    }
-    YDB_LOG_VERIFY(false);
-    return false;
 }
 
 }   // namespace NKikimr::NConveyorComposite

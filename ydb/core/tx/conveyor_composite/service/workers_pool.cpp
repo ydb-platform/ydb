@@ -204,42 +204,42 @@ void TWorkersPool::ReleaseWorker(const ui64 workerIdx) {
     Counters->AvailableWorkersCount->Set(ActiveWorkersIdx.size());
 }
 
-std::optional<TDuration> TWorkersPool::GetMinProcessUsage(const TSchedulerQueryIdentity& identity, const ui64 workerIdx) const {
-    std::optional<TDuration> result;
-    auto activeLinks = CategoryLinks | std::views::filter([](const auto& link) { return !link.GetStopPrepare(); });
-    for (const auto& link : activeLinks) {
-        const auto usage = link.GetCategory()->GetMinProcessUsage(identity, workerIdx, HeavyLimits);
-        if (usage && (!result || *usage < *result)) {
-            result = usage;
-        }
-    }
-    return result;
-}
-
 std::vector<TWorkersPool::TQueryCandidate> TWorkersPool::BuildQueryCandidates(const TDrainContext& context) const {
+    std::vector<TQueryCandidate> candidates;
     const auto& queries = *QueryRegistry;
-    std::vector<TQueryCandidate> result;
-    for (const auto& identity : queries.GetIdentitiesView()) {
-        if (!AcceptsIdentity(identity)) {
-            continue;
-        }
+    const auto add = [&](const TSchedulerQueryIdentity& identity) {
         const auto& state = queries.GetStateVerified(identity);
         if (!state.IsReady()) {
-            continue;
+            return;
         }
-        if (const auto usage = GetMinProcessUsage(identity)) {
-            result.push_back(TQueryCandidate{
-                .Identity = identity,
-                .EffectiveDeadline = state.GetWakeUpDeadline().value_or(context.AverageWakeUpDeadline),
-                .MinProcessUsage = *usage,
-            });
+        std::optional<TDuration> minimum;
+        for (const auto& link : CategoryLinks) {
+            if (!link.GetStopPrepare() && link.GetCategory()->HasTasks()) {
+                const auto usage = link.GetCategory()->GetMinProcessUsage(identity, 0, HeavyLimits);
+                if (usage && (!minimum || *usage < *minimum)) {
+                    minimum = usage;
+                }
+            }
+        }
+        if (minimum) {
+            candidates.push_back({identity, state.GetWakeUpDeadline().value_or(context.AverageWakeUpDeadline), *minimum});
+        }
+    };
+    if (SchedulingMode == NConfig::TProtoWorkerPool::NonSchedulable) {
+        add(kServiceQueryIdentity);
+        return candidates;
+    }
+    for (const auto& identity : queries.GetIdentitiesView()) {
+        if (AcceptsIdentity(identity)) {
+            add(identity);
         }
     }
-    std::ranges::sort(result, [](const auto& lhs, const auto& rhs) {
-        return std::tie(lhs.EffectiveDeadline, lhs.MinProcessUsage, lhs.Identity.QueryId, lhs.Identity.IsServiceQuery)
-            < std::tie(rhs.EffectiveDeadline, rhs.MinProcessUsage, rhs.Identity.QueryId, rhs.Identity.IsServiceQuery);
-    });
-    return result;
+    if (HeavyLimits.empty() && ActiveWorkersIdx.size() == 1 && !candidates.empty()) {
+        std::iter_swap(candidates.begin(), std::min_element(candidates.begin(), candidates.end()));
+    } else {
+        std::sort(candidates.begin(), candidates.end());
+    }
+    return candidates;
 }
 
 std::vector<TWorkerTask> TWorkersPool::BuildTasksBatch(const TSchedulerQueryIdentity& identity, const ui64 workerIdx) {
@@ -284,20 +284,26 @@ std::vector<TWorkerTask> TWorkersPool::BuildTasksBatch(const TSchedulerQueryIden
     return tasks;
 }
 
-bool TWorkersPool::DrainOnWorkers(const std::vector<ui64>& workerIdxs, const std::vector<TQueryCandidate>& candidates,
+bool TWorkersPool::DrainOnWorkers(const std::vector<ui64>& workerIdxs, std::vector<TQueryCandidate>& candidates,
     TDrainContext& context, THashSet<TSchedulerQueryIdentity>& throttledQueries) {
     bool newTask = false;
     size_t nextWorker = 0;
-    for (const auto& identity : candidates | std::views::transform(&TQueryCandidate::Identity)) {
+    for (size_t i = 0; i < candidates.size(); ++i) {
         if (nextWorker == workerIdxs.size()) {
             break;
         }
+        if (i == 1 && HeavyLimits.empty() && workerIdxs.size() == 1) {
+            std::sort(candidates.begin() + 1, candidates.end());
+        }
+        const auto& identity = candidates[i].Identity;
         if (throttledQueries.contains(identity)) {
             continue;
         }
         while (nextWorker < workerIdxs.size()) {
             const ui64 workerIdx = workerIdxs[nextWorker];
-            if (!GetMinProcessUsage(identity, workerIdx)) {
+            if (!std::ranges::any_of(CategoryLinks, [&](const auto& link) {
+                return !link.GetStopPrepare() && link.GetCategory()->HasTasks(identity, workerIdx, HeavyLimits);
+            })) {
                 break;
             }
             auto& query = QueryRegistry->GetStateVerified(identity);
@@ -336,7 +342,7 @@ bool TWorkersPool::DrainTasks(TDrainContext& context) {
         }
     };
 
-    const auto candidates = BuildQueryCandidates(context);
+    auto candidates = BuildQueryCandidates(context);
     if (candidates.empty()) {
         return false;
     }

@@ -16,7 +16,6 @@
 #include "cloud_events/cloud_events.h"
 #include "node_tracker.h"
 #include "cleanup_queue_data.h"
-#include "deferred_create_topic.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/credentials/credentials.h>
 #include <ydb/core/quoter/public/quoter.h>
@@ -63,8 +62,6 @@ constexpr ui64 LIST_USERS_WAKEUP_TAG = 1;
 constexpr ui64 LIST_QUEUES_WAKEUP_TAG = 2;
 constexpr ui64 CONNECT_TIMEOUT_TO_LEADER_WAKEUP_TAG = 3;
 
-constexpr TDuration PERIODIC_CREATE_TOPIC_INTERVAL = TDuration::Seconds(20);
-
 constexpr size_t EARLY_REQUEST_USERS_LIST_MAX_BUDGET = 10;
 constexpr i64 EARLY_REQUEST_QUEUES_LIST_MAX_BUDGET = 5; // per user
 
@@ -76,7 +73,6 @@ struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
     TQueueInfo(
             TString userName, TString queueName, TString rootUrl, ui64 leaderTabletId, bool isFifo, bool topicCreated, TString customName,
             TString folderId, ui32 tablesFormat, ui64 version, ui64 shardsCount, const TIntrusivePtr<TUserCounters>& userCounters,
-            const TIntrusivePtr<TFolderCounters>& folderCounters,
             const TActorId& schemeCache, TIntrusivePtr<TSqsEvents::TQuoterResourcesForActions> quoterResourcesForUser,
             bool insertCounters, bool useLeaderCPUOptimization
     )
@@ -93,7 +89,6 @@ struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
         , TopicCreated_(topicCreated)
         , Counters_(userCounters->CreateQueueCounters(QueueName_, FolderId_, insertCounters))
         , UserCounters_(userCounters)
-        , FolderCounters_(folderCounters)
         , SchemeCache_(schemeCache)
         , QuoterResourcesForUser_(std::move(quoterResourcesForUser))
         , UseLeaderCPUOptimization(useLeaderCPUOptimization)
@@ -131,12 +126,6 @@ struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
         ));
         LOG_SQS_INFO("Start local leader [" << UserName_ << "/" << QueueName_ << "] actor " << LocalLeader_);
 
-        if (FolderId_) {
-            Y_ABORT_UNLESS(FolderCounters_);
-            FolderCounters_->InitCounters();
-            INC_COUNTER(FolderCounters_, total_count);
-        }
-
         for (auto ev : GetConfigurationRequests_) {
             TActivationContext::Send(ev->Forward(LocalLeader_));
         }
@@ -150,10 +139,6 @@ struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
         LOG_SQS_INFO("Stop local leader [" << UserName_ << "/" << QueueName_ << "] actor " << LocalLeader_);
         TActivationContext::Send(new IEventHandle(LocalLeader_, SelfId(), new TEvPoisonPill()));
         LocalLeader_ = TActorId();
-        if (FolderId_) {
-            Y_ABORT_UNLESS(FolderCounters_);
-            DEC_COUNTER(FolderCounters_, total_count);
-        }
     }
 
     void IncLocalLeaderRef() {
@@ -183,7 +168,6 @@ struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
     bool TopicCreated_ = false;
     TIntrusivePtr<TQueueCounters> Counters_;
     TIntrusivePtr<TUserCounters> UserCounters_;
-    TIntrusivePtr<TFolderCounters> FolderCounters_;
     std::optional<ui32> LeaderNodeId_;
     ui64 NodeTrackingSubscriptionId = 0;
 
@@ -351,7 +335,6 @@ struct TSqsService::TUserInfo : public TAtomicRefCount<TUserInfo> {
     TString UserName_;
     TIntrusivePtr<TUserCounters> Counters_;
     std::map<TString, TSqsService::TQueueInfoPtr> Queues_;
-    std::map<TString, TIntrusivePtr<TFolderCounters>> FolderCounters_;
     THashMap<std::pair<TString, TString>, TSqsService::TQueueInfoPtr> QueueByNameAndFolder_; // <custom name, folder id> -> queue info
     TIntrusivePtr<TSqsEvents::TQuoterResourcesForActions> QuoterResources_;
     TLocalRateLimiterResource CreateObjectsQuoterResource_;
@@ -450,8 +433,6 @@ void TSqsService::Bootstrap() {
 
         MakeAndRegisterCloudEventsProcessor();
     }
-
-    SchedulePeriodicCreateTopic();
 }
 
 STATEFN(TSqsService::StateFunc) {
@@ -465,8 +446,6 @@ STATEFN(TSqsService::StateFunc) {
 
         // Details
         hFunc(TEvWakeup, HandleWakeup);
-        hFunc(TSqsEvents::TEvPeriodicCreateTopic, HandlePeriodicCreateTopic);
-        hFunc(TSqsEvents::TEvDeferredTopicCreationResult, HandleDeferredTopicCreationResult);
         hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, HandleDescribeSchemeResult);
         hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
         hFunc(TSqsEvents::TEvYqlExecuted, HandleYqlExecuted);
@@ -526,10 +505,6 @@ void TSqsService::RequestSqsQueuesList() {
         LOG_SQS_DEBUG("Request SQS queues list");
         Send(QueuesListReader_, NActors::NewEvent<TSqsEvents::TEvReadQueuesList>());
     }
-}
-
-void TSqsService::SchedulePeriodicCreateTopic() {
-    Schedule(PERIODIC_CREATE_TOPIC_INTERVAL, NActors::NewEvent<TSqsEvents::TEvPeriodicCreateTopic>());
 }
 
 Y_WARN_UNUSED_RESULT bool TSqsService::RequestQueueListForUser(const TUserInfoPtr& user, const TString& reqId, bool throttlingEnabled) {
@@ -1195,10 +1170,6 @@ void TSqsService::RemoveQueue(const TString& userName, const TString& queue) {
     }
     queuePtr->GetLeaderNodeRequests_.clear();
     userIt->second->QueueByNameAndFolder_.erase(std::make_pair(queuePtr->CustomName_, queuePtr->FolderId_));
-    auto queuesCount = userIt->second->CountQueuesInFolder(queuePtr->FolderId_);
-    if (!queuesCount) {
-        userIt->second->FolderCounters_.erase(queuePtr->FolderId_);
-    }
     userIt->second->Queues_.erase(queueIt);
     queuePtr->Counters_->RemoveCounters();
 }
@@ -1218,17 +1189,13 @@ std::map<TString, TSqsService::TQueueInfoPtr>::iterator TSqsService::AddQueue(co
     const TInstant now = TActivationContext::Now();
     const TInstant timeToInsertCounters = createdTimestamp + TDuration::MilliSeconds(Cfg().GetQueueCountersExportDelayMs());
     const bool insertCounters = now >= timeToInsertCounters;
-    auto folderCntrIter = user->FolderCounters_.find(folderId);
-    if (folderCntrIter == user->FolderCounters_.end()) {
-        folderCntrIter = user->FolderCounters_.insert(std::make_pair(folderId, user->Counters_->CreateFolderCounters(folderId, true))).first;
-    }
     if (!insertCounters) {
         Schedule(timeToInsertCounters - now, NActors::NewEvent<TSqsEvents::TEvInsertQueueCounters>(userName, queue, version));
     }
 
     auto ret = user->Queues_.insert(std::make_pair(queue, TQueueInfoPtr(new TQueueInfo(
             userName, queue, RootUrl_, leaderTabletId, isFifo, topicCreated, customName, folderId, tablesFormat, version, shardsCount,
-            user->Counters_, folderCntrIter->second, SchemeCache_, user->QuoterResources_, insertCounters, user->UseLeaderCPUOptimization)))
+            user->Counters_, SchemeCache_, user->QuoterResources_, insertCounters, user->UseLeaderCPUOptimization)))
     ).first;
 
     auto queueInfo = ret->second;
@@ -1387,72 +1354,6 @@ void TSqsService::ProcessConnectTimeoutToLeader() {
     if (nextRunAfter != TDuration::Max()) {
         Schedule(nextRunAfter, NActors::NewEvent<TEvWakeup>(CONNECT_TIMEOUT_TO_LEADER_WAKEUP_TAG));
     }
-}
-
-TString TSqsService::MakeDeferredTopicCreationKey(const TString& userName, const TString& queueName) const {
-    TString key;
-    key.reserve(userName.size() + 1 + queueName.size());
-    key = userName;
-    key.push_back('\0');
-    key.append(queueName);
-    return key;
-}
-
-void TSqsService::HandlePeriodicCreateTopic(TSqsEvents::TEvPeriodicCreateTopic::TPtr&) {
-    LOG_SQS_DEBUG("HandlePeriodicCreateTopic");
-    for (const auto& user : Users_) {
-        for (const auto& queue : user.second->Queues_) {
-            const TQueueInfoPtr& q = queue.second;
-            if (q->TopicCreated_) {
-                continue;
-            }
-            TString key = MakeDeferredTopicCreationKey(user.first, q->QueueName_);
-            if (PendingDeferredTopicCreations_.contains(key)) {
-                continue;
-            }
-            if (!q->LeaderMustBeOnCurrentNode()) {
-                LOG_SQS_DEBUG("HandlePeriodicCreateTopic: skip queue [" << q->UserName_ << "/" << q->QueueName_
-                    << "]: leader is not on current node");
-                continue;
-            }
-
-            LOG_SQS_DEBUG("HandlePeriodicCreateTopic: Inserting deferred topic creation key: " << key);
-            PendingDeferredTopicCreations_.insert(key);
-            Register(CreateDeferredCreateTopicActor(
-                SelfId(),
-                q->UserName_,
-                q->QueueName_,
-                q->FolderId_,
-                q->IsFifo_,
-                q->Version_,
-                q->TablesFormat_,
-                user.second->Counters_->GetTransactionCounters()
-            ));
-            SchedulePeriodicCreateTopic();
-            return;
-        }
-    }
-
-    SchedulePeriodicCreateTopic();
-}
-
-void TSqsService::HandleDeferredTopicCreationResult(TSqsEvents::TEvDeferredTopicCreationResult::TPtr& ev) {
-    TString key = MakeDeferredTopicCreationKey(ev->Get()->UserName, ev->Get()->QueueName);
-    PendingDeferredTopicCreations_.erase(key);
-
-    if (!ev->Get()->Success) {
-        return;
-    }
-    const auto userIt = Users_.find(ev->Get()->UserName);
-    if (userIt == Users_.end()) {
-        return;
-    }
-    const auto queueIt = userIt->second->Queues_.find(ev->Get()->QueueName);
-    if (queueIt == userIt->second->Queues_.end()) {
-        return;
-    }
-    queueIt->second->TopicCreated_ = true;
-    queueIt->second->LocalLeaderWayMoved();
 }
 
 void TSqsService::HandleWakeup(TEvWakeup::TPtr& ev) {

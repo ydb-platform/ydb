@@ -490,49 +490,6 @@ void TAPIStatusesCounters::SetAggregatedParent(TAPIStatusesCounters* parent) {
     UnknownCounter.SetAggregatedParent(parent ? &parent->UnknownCounter : nullptr);
 }
 
-TFolderCounters::TFolderCounters(const TUserCounters* userCounters, const TString& folderId, bool insertCounters)
-    : UserCounters(userCounters->UserCounters)
-    , FolderId(folderId)
-{
-    if (insertCounters) {
-        FolderCounters = GetFolderCounters(UserCounters, folderId);
-    } else {
-        FolderCounters = {new ::NMonitoring::TDynamicCounters(), new ::NMonitoring::TDynamicCounters()};
-    }
-    //InitCounters();
-}
-
-void TFolderCounters::InitCounters() {
-    if (Inited) {
-        return;
-    }
-    Inited = true;
-
-    InsertCounters();
-    if (UserCounters.YmqCounters) {
-        total_count.Init(
-            FolderCounters.YmqCounters, ELifetime::Expiring, EValueType::Absolute, DEFAULT_YMQ_COUNTER_NAME,
-            "queue.total_count",
-            ELaziness::OnStart
-        );
-    }
-}
-
-
-void TFolderCounters::InsertCounters() {
-
-    if (UserCounters.Defined()) {
-        if (!UserCounters.SqsCounters->FindSubgroup(FOLDER_LABEL, FolderId)) {
-            FolderCounters.SqsCounters->ResetCounters(ResetDerivativeOnly);
-            UserCounters.SqsCounters->RegisterSubgroup(FOLDER_LABEL, FolderId, FolderCounters.SqsCounters);
-        }
-        if (UserCounters.YmqCounters && !UserCounters.YmqCounters->FindSubgroup(FOLDER_LABEL, FolderId)) {
-            FolderCounters.YmqCounters->ResetCounters(ResetDerivativeOnly);
-            UserCounters.YmqCounters->RegisterSubgroup(FOLDER_LABEL, FolderId, FolderCounters.YmqCounters);
-        }
-    }
-}
-
 TQueueCounters::TQueueCounters(const NKikimrConfig::TSqsConfig& cfg,
                                const TIntrusivePtrCntrCouple& rootCounters,
                                const TUserCounters* userCounters,
@@ -814,10 +771,6 @@ void TUserCounters::TDetailedCounters::Init(const TIntrusivePtrCntrCouple& userC
 void TUserCounters::TDetailedCounters::SetAggregatedParent(TUserCounters::TDetailedCounters* parent) {
     TransactionCounters->SetAggregatedParent(parent ? parent->TransactionCounters : nullptr);
     UserDetailedCountersDescriptor.SetAggregatedParent(this, parent);
-}
-
-TIntrusivePtr<TFolderCounters> TUserCounters::CreateFolderCounters(const TString& folderId, bool insertCounters) {
-    return new TFolderCounters(this, folderId, insertCounters);
 }
 
 TIntrusivePtr<TQueueCounters> TUserCounters::CreateQueueCounters(const TString& queueName, const TString& folderId, bool insertCounters) {

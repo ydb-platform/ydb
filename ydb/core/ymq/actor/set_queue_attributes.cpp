@@ -63,7 +63,8 @@ private:
         builder
             .User(UserName_)
             .Queue(GetQueueName())
-            .QueueLeader(QueueLeader_)
+            .QueueVersion(QueueVersion_.GetRef())
+            .Fifo(IsFifoQueue())
             .TablesFormat(TablesFormat())
             .QueryId(SET_QUEUE_ATTRIBUTES_ID)
             .Counters(QueueCounters_)

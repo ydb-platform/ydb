@@ -68,12 +68,6 @@ void TQueueLeader::Bootstrap() {
 void TQueueLeader::BecomeWorking() {
     Become(&TQueueLeader::StateWorking);
 
-    std::vector<TSqsEvents::TEvExecute::TPtr> requests;
-    requests.swap(ExecuteRequests_);
-    for (auto& req : requests) {
-        HandleExecuteWhileWorking(req);
-    }
-
     Send(MakeSqsServiceID(SelfId().NodeId()), NActors::NewEvent<TSqsEvents::TEvLeaderStarted>());
 }
 
@@ -81,9 +75,6 @@ STATEFN(TQueueLeader::StateInit) {
     switch (ev->GetTypeRewrite()) {
         cFunc(TEvPoisonPill::EventType, PassAway);
         hFunc(TSqsEvents::TEvGetConfiguration, HandleGetConfigurationWhileIniting);
-        hFunc(TSqsEvents::TEvActionCounterChanged, HandleActionCounterChanged);
-        hFunc(TSqsEvents::TEvLocalCounterChanged, HandleLocalCounterChanged);
-        hFunc(TSqsEvents::TEvExecute, HandleExecuteWhileIniting);
         IgnoreFunc(TSqsEvents::TEvClearQueueAttributesCache); // nothing is cached yet, and the attributes can't be read without the queue version
         hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
         hFunc(TEvWakeup, HandleWakeup);
@@ -96,9 +87,6 @@ STATEFN(TQueueLeader::StateWorking) {
     switch (ev->GetTypeRewrite()) {
         cFunc(TEvPoisonPill::EventType, PassAway);
         hFunc(TSqsEvents::TEvGetConfiguration, HandleGetConfigurationWhileWorking);
-        hFunc(TSqsEvents::TEvActionCounterChanged, HandleActionCounterChanged);
-        hFunc(TSqsEvents::TEvLocalCounterChanged, HandleLocalCounterChanged);
-        hFunc(TSqsEvents::TEvExecute, HandleExecuteWhileWorking);
         hFunc(TSqsEvents::TEvClearQueueAttributesCache, HandleClearQueueAttributesCache);
         hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
         hFunc(TEvWakeup, HandleWakeup);
@@ -118,8 +106,6 @@ void TQueueLeader::PassAway() {
         AnswerFailed(req);
     }
     GetConfigurationRequests_.clear();
-
-    Y_ABORT_UNLESS(ExecuteRequests_.empty() || CurrentStateFunc() == &TThis::StateInit);
 
     SET_COUNTER_COUPLE(Counters_, MessagesCount, stored_count, 0);
     SET_COUNTER_COUPLE(Counters_, InflyMessagesCount, inflight_count, 0);
@@ -154,110 +140,10 @@ void TQueueLeader::HandleGetConfigurationWhileWorking(TSqsEvents::TEvGetConfigur
     }
 }
 
-void TQueueLeader::HandleActionCounterChanged(TSqsEvents::TEvActionCounterChanged::TPtr& ev) {
-    auto actionNumber = ev->Get()->Record.GetAction();
-    if (actionNumber > EAction::ActionsArraySize) {
-        LOG_SQS_DEBUG("Action with number " << actionNumber << " doesn't exist.");
-        return;
-    }
-    EAction action = static_cast<EAction>(actionNumber);
-    if (!IsActionForMessage(action) && !Counters_->NeedToShowDetailedCounters()) {
-        return;
-    }
-    ui32 errorsCount = ev->Get()->Record.GetErrorsCount();
-    TCountersCouple<TActionCounters*> actionCountersCouple{nullptr, nullptr};
-    if (IsActionForQueue(action)) {
-        actionCountersCouple.SqsCounters = &Counters_->SqsActionCounters[action];
-        if (errorsCount > 0) {
-            ADD_COUNTER(actionCountersCouple.SqsCounters, Errors, errorsCount);
-        } else {
-            INC_COUNTER(actionCountersCouple.SqsCounters, Success);
-        }
-    }
-    if (IsActionForQueueYMQ(action)) {
-        actionCountersCouple.YmqCounters = &Counters_->YmqActionCounters[action];
-        if (errorsCount > 0) {
-            ADD_COUNTER(actionCountersCouple.YmqCounters, Errors, errorsCount);
-        } else {
-            INC_COUNTER(actionCountersCouple.YmqCounters, Success);
-        }
-    }
-    if (actionCountersCouple.Defined()) {
-        COLLECT_HISTOGRAM_COUNTER_COUPLE(actionCountersCouple, Duration, ev->Get()->Record.GetDurationMs());
-        auto workingDuration = ev->Get()->Record.GetWorkingDurationMs();
-        LOG_SQS_DEBUG("Request " << action << " working duration: " << workingDuration << "ms");
-        COLLECT_HISTOGRAM_COUNTER_COUPLE(actionCountersCouple, WorkingDuration, workingDuration);
-    }
-}
-
-void TQueueLeader::HandleLocalCounterChanged(TSqsEvents::TEvLocalCounterChanged::TPtr& ev) {
-    switch (ev->Get()->CounterType) {
-        case TSqsEvents::TEvLocalCounterChanged::ECounterType::ReceiveMessageImmediateDuration:
-            if (auto* detailedCounters = Counters_ ? Counters_->GetDetailedCounters() : nullptr) {
-                COLLECT_HISTOGRAM_COUNTER(detailedCounters, ReceiveMessageImmediate_Duration, ev->Get()->Value);
-            }
-            break;
-        case TSqsEvents::TEvLocalCounterChanged::ECounterType::ReceiveMessageEmptyCount:
-            INC_COUNTER_COUPLE(Counters_, ReceiveMessage_EmptyCount, empty_receive_attempts_count_per_second);
-            break;
-        case TSqsEvents::TEvLocalCounterChanged::ECounterType::MessagesPurged:
-            ADD_COUNTER_COUPLE(Counters_, MessagesPurged, purged_count_per_second, ev->Get()->Value);
-            break;
-        case TSqsEvents::TEvLocalCounterChanged::ECounterType::ClientMessageProcessingDuration:
-            COLLECT_HISTOGRAM_COUNTER(Counters_, ClientMessageProcessing_Duration, ev->Get()->Value);
-            COLLECT_HISTOGRAM_COUNTER(Counters_, client_processing_duration_milliseconds, ev->Get()->Value);
-            break;
-    }
-}
-
 void TQueueLeader::HandleClearQueueAttributesCache([[maybe_unused]] TSqsEvents::TEvClearQueueAttributesCache::TPtr& ev) {
     AttributesUpdateTime_ = TInstant::Zero();
     QueueAttributes_ = Nothing();
     AskQueueAttributes();
-}
-
-void TQueueLeader::HandleExecuteWhileIniting(TSqsEvents::TEvExecute::TPtr& ev) {
-    ExecuteRequests_.emplace_back(ev);
-}
-
-void TQueueLeader::HandleExecuteWhileWorking(TSqsEvents::TEvExecute::TPtr& ev) {
-    Y_ABORT_UNLESS(ev->Get()->QueryIdx < QUERY_VECTOR_SIZE);
-    Y_ABORT_UNLESS(ev->Get()->Shard < ShardsCount_);
-    ExecuteRequest(ev);
-}
-
-void TQueueLeader::ExecuteRequest(TSqsEvents::TEvExecute::TPtr& ev) {
-    const TSqsEvents::TEvExecute& req = *ev->Get();
-    RLOG_SQS_REQ_DEBUG(req.RequestId, "Executing YQL query(idx=" << req.QueryIdx << ")");
-    TDbQueriesMaker queryMaker(
-        Cfg().GetRoot(),
-        UserName_,
-        QueueName_,
-        QueueVersion_,
-        IsFifoQueue_,
-        TablesFormat_
-    );
-    NYdb::TParams params = req.Params ? *req.Params : NYdb::TParamsBuilder().Build();
-    Register(new TYqlExecutionActor(
-        SelfId(),
-        req.RequestId,
-        queryMaker(req.QueryIdx),
-        std::move(params),
-        req.RetryOnTimeout,
-        TQueuePath(Cfg().GetRoot(), UserName_, QueueName_, QueueVersion_),
-        Counters_ ? Counters_->GetTransactionCounters() : nullptr,
-        [this, ev](const NKqp::TEvKqp::TEvQueryResponse& record) mutable { OnQueryExecuted(ev, record.Record); },
-        req.QueryIdx));
-}
-
-void TQueueLeader::OnQueryExecuted(TSqsEvents::TEvExecute::TPtr& ev, const NKikimrKqp::TEvQueryResponse& record) {
-    const TSqsEvents::TEvExecute& req = *ev->Get();
-    if (record.GetYdbStatus() != Ydb::StatusIds::SUCCESS) {
-        RLOG_SQS_REQ_WARN(req.RequestId, "Query(idx=" << req.QueryIdx << ") execution error. Queue: [" << UserName_ << "/" << QueueName_ << "]: " << record);
-    }
-
-    RLOG_SQS_REQ_DEBUG(req.RequestId, "Sending executed reply");
-    Send(req.Sender, MakeHolder<TSqsEvents::TEvYqlExecuted>(record, req.Cb, req.Shard));
 }
 
 void TQueueLeader::HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
@@ -325,7 +211,7 @@ void TQueueLeader::RequestConfiguration() {
         .Params()
             .Utf8("NAME", QueueName_)
             .Utf8("USER_NAME", UserName_)
-        .ParentBuilder().StartExecutorActor();
+        .ParentBuilder().Start();
 }
 
 void TQueueLeader::OnQueueConfiguration(const NKikimrKqp::TEvQueryResponse& ev) {
@@ -412,7 +298,6 @@ void TQueueLeader::AskQueueAttributes() {
     TExecutorBuilder(SelfId(), reqId)
         .User(UserName_)
         .Queue(QueueName_)
-        .QueueLeader(SelfId())
         .QueryId(INTERNAL_GET_QUEUE_ATTRIBUTES_ID)
         .QueueVersion(QueueVersion_)
         .Fifo(IsFifoQueue_)

@@ -46,8 +46,6 @@ private:
     void InitSchemeCache();
 
     void HandleWakeup(TEvWakeup::TPtr& ev);
-    void HandlePeriodicCreateTopic(TSqsEvents::TEvPeriodicCreateTopic::TPtr& ev);
-    void HandleDeferredTopicCreationResult(TSqsEvents::TEvDeferredTopicCreationResult::TPtr& ev);
     void HandleDescribeSchemeResult(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev);
     void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev);
     void HandleYqlExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev);
@@ -72,12 +70,9 @@ private:
     void ScheduleRequestSqsUsersList();
     void RequestSqsUsersList();
 
-    TString MakeDeferredTopicCreationKey(const TString& userName, const TString& queueName) const;
-
     void ScheduleRequestSqsQueuesList();
     void RequestSqsQueuesList();
 
-    void SchedulePeriodicCreateTopic();
     bool RequestQueueListForUser(const TUserInfoPtr& user, const TString& reqId, bool throttlingEnabled = true) Y_WARN_UNUSED_RESULT;
 
     void RemoveQueue(const TString& userName, const TString& queue);
@@ -203,9 +198,6 @@ private:
     TCloudEventsConfig CloudEventsConfig;
 
     THolder<TLocalLeaderManager> LocalLeaderManager;
-
-    /// Queues for which a deferred topic creation actor is already running (user\\0queue).
-    THashSet<TString> PendingDeferredTopicCreations_;
 };
 
 } // namespace NKikimr::NSQS

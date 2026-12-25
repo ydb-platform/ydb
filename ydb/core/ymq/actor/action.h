@@ -385,15 +385,7 @@ protected:
 
         const TDuration duration = GetRequestDuration();
         const TDuration workingDuration = GetRequestWorkingDuration();
-        if (QueueLeader_ && (IsActionForQueue(Action_) || IsActionForQueueYMQ(Action_))
-            && !ShouldReportTopicActionMetricsToPqrb()) {
-            auto counterChangedEvent = MakeHolder<TSqsEvents::TEvActionCounterChanged>();
-            counterChangedEvent->Record.set_action(Action_);
-            counterChangedEvent->Record.set_durationms(duration.MilliSeconds());
-            counterChangedEvent->Record.set_workingdurationms(workingDuration.MilliSeconds());
-            counterChangedEvent->Record.set_errorscount(errors);
-            this->Send(QueueLeader_, counterChangedEvent.Release());
-        } else if (UserCounters_ && UserCounters_->NeedToShowDetailedCounters()) {
+        if (UserCounters_ && UserCounters_->NeedToShowDetailedCounters()) {
             TCountersCouple<TActionCounters*> userCounters{nullptr, nullptr};
             if (IsActionForUser(Action_)) {
                 userCounters.SqsCounters = &UserCounters_->SqsActionCounters[Action_];

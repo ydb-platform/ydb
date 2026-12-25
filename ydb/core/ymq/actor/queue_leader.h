@@ -43,10 +43,6 @@ private:
     void HandleWakeup(TEvWakeup::TPtr& ev);
     void HandleGetConfigurationWhileIniting(TSqsEvents::TEvGetConfiguration::TPtr& ev);
     void HandleGetConfigurationWhileWorking(TSqsEvents::TEvGetConfiguration::TPtr& ev);
-    void HandleActionCounterChanged(TSqsEvents::TEvActionCounterChanged::TPtr& ev);
-    void HandleLocalCounterChanged(TSqsEvents::TEvLocalCounterChanged::TPtr& ev);
-    void HandleExecuteWhileIniting(TSqsEvents::TEvExecute::TPtr& ev);
-    void HandleExecuteWhileWorking(TSqsEvents::TEvExecute::TPtr& ev);
     void HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev);
     void HandleClearQueueAttributesCache(TSqsEvents::TEvClearQueueAttributesCache::TPtr& ev);
 
@@ -54,8 +50,6 @@ private:
     void RequestConfiguration();
     void OnQueueConfiguration(const NKikimrKqp::TEvQueryResponse& ev);
     void ScheduleGetConfigurationRetry();
-    void ExecuteRequest(TSqsEvents::TEvExecute::TPtr& ev);
-    void OnQueryExecuted(TSqsEvents::TEvExecute::TPtr& ev, const NKikimrKqp::TEvQueryResponse& record);
     void AnswerGetConfiguration(TSqsEvents::TEvGetConfiguration::TPtr& req);
     void AnswerFailed(TSqsEvents::TEvGetConfiguration::TPtr& ev, bool queueRemoved = false);
     void AskQueueAttributes();
@@ -92,7 +86,6 @@ private:
     bool UseCPUOptimization_ = false;
 
     std::vector<TSqsEvents::TEvGetConfiguration::TPtr> GetConfigurationRequests_;
-    std::vector<TSqsEvents::TEvExecute::TPtr> ExecuteRequests_;
 };
 
 } // namespace NKikimr::NSQS

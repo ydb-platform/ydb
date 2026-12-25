@@ -17,6 +17,7 @@ DATA(
 )
 
 TEST_SRCS(
+    conftest.py
     test_flaky_tests_history_resume.py
     test_stable_branch_grace.py
 )

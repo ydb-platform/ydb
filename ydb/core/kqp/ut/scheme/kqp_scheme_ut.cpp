@@ -5776,6 +5776,57 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         CheckOnlineUniqueIndexUpsertBeforeValidation(true);
     }
 
+    Y_UNIT_TEST_TWIN(UpsertAbortsWhenIndexMetadataDisappears, MissingImplTable) {
+        using NYdb::NQuery::TTxControl;
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+
+        TKikimrRunner kikimr(TKikimrRunnerWithPauseIndexBuild::MakeSettings(
+            true /* onlineUnique */, true /* enableIndexStreamWrite */));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetQueryClient();
+
+        auto sessionResult = kikimr.RunCall([&] { return client.GetSession().ExtractValueSync(); });
+        AssertSuccessResult(sessionResult);
+        auto session = sessionResult.GetSession();
+        auto execute = [&](const TString& query, const TTxControl& tx) {
+            return kikimr.RunCall([&] { return session.ExecuteQuery(query, tx).ExtractValueSync(); });
+        };
+
+        AssertSuccessResult(execute(R"sql(
+            CREATE TABLE `/Root/TestTable` (
+                id Int64 NOT NULL,
+                value Int64,
+                PRIMARY KEY (id),
+                INDEX idx GLOBAL UNIQUE SYNC ON (value)
+            );
+        )sql", TTxControl::NoTx()));
+
+        const auto missingPath = SplitPath(MissingImplTable
+            ? "/Root/TestTable/idx/indexImplTable" : "/Root/TestTable/idx");
+        bool injected = false;
+        auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& ev) {
+            auto& result = *ev->Get()->Request;
+            for (auto& entry : result.ResultSet) {
+                if (entry.Status == TNavigate::EStatus::Ok && entry.Path == missingPath) {
+                    entry.Status = TNavigate::EStatus::PathErrorUnknown;
+                    entry.Kind = TNavigate::KindUnknown;
+                    ++result.ErrorCount;
+                    injected = true;
+                }
+            }
+        });
+
+        const TString upsert = "UPSERT INTO `/Root/TestTable` (id, value) VALUES (1, 10);";
+        const auto result = execute(upsert, TTxControl::BeginTx().CommitTx());
+        observer.Remove();
+        UNIT_ASSERT(injected);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::ABORTED, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Index implementation table disappeared");
+
+        AssertSuccessResult(execute("ALTER TABLE `/Root/TestTable` DROP INDEX idx;", TTxControl::NoTx()));
+        AssertSuccessResult(execute(upsert, TTxControl::BeginTx().CommitTx()));
+    }
+
     Y_UNIT_TEST(OnlineUniqueValidationFailureCleansUpAndAllowsRetry) {
         TKikimrRunnerWithPauseIndexBuild kikimr(
             false /* yqlDetailedLogging */, true /* onlineUnique */, true /* enableIndexStreamWrite */);

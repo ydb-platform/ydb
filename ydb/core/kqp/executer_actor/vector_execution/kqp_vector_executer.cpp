@@ -191,9 +191,8 @@ TMaybe<TString> TKqpVectorExecution::Start(const TActorId& parent, NYql::NDq::ID
     const bool taskAwareMemory = Request.CaFactory_->EnableTaskAwareMemoryAvailability.load();
     if (schedulerMemory) {
         Quota = CreateQueryQuotaManager(std::move(tx),
-            NScheduler::CreateSchedulableMemory(query, Context->DatabaseId, Context->PoolId,
-                Request.CaFactory_->ElasticMemoryPercent),
-            Request.CaFactory_->TaskMemory.load(), taskAwareMemory);
+            NScheduler::CreateSchedulableMemory(query, Context->DatabaseId),
+            taskAwareMemory);
     } else {
         Quota = CreateQueryQuotaManager(std::move(tx), taskAwareMemory);
     }

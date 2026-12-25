@@ -18,8 +18,7 @@
 
 namespace NKikimr::NSQS {
 
-// Builds a YQL query request and executes it.
-// Can either send TEvExecute to queue leader or create an execution actor.
+// Builds a YQL query request and creates an actor that executes it.
 class TExecutorBuilder {
 public:
     explicit TExecutorBuilder(TActorId parent, const TString& requestId);
@@ -34,10 +33,6 @@ public:
     }
     TExecutorBuilder& QueueVersion(ui64 version) {
         QueueVersion_ = version;
-        return *this;
-    }
-    TExecutorBuilder& QueueLeader(const TActorId& queueLeaderActor) {
-        QueueLeaderActor_ = queueLeaderActor;
         return *this;
     }
     TExecutorBuilder& TablesFormat(ui32 tablesFormat) {
@@ -82,10 +77,6 @@ public:
         }
         return *this;
     }
-    TExecutorBuilder& CreateExecutorActor(bool create) {
-        CreateExecutorActor_ = create;
-        return *this;
-    }
 
     TParameters& Params() {
         if (!Parameters_) {
@@ -96,11 +87,9 @@ public:
 
     // Start transaction
     // Invalidates all internal data
-    void Start(); // choose execution way automatically
-    void StartExecutorActor(); // explicitly choose a way to start actor
+    void Start();
 
 private:
-    void SendToQueueLeader();
     TString ResolveQueryText() const;
     NYdb::TParams BuildParams();
 
@@ -118,12 +107,10 @@ private:
     TString UserName_;
     TString QueueName_;
     ui64 QueueVersion_ = 0;
-    TActorId QueueLeaderActor_;
     ui32 TablesFormat_ = 0;
     TSqsEvents::TYqlExecutedCallback Callback_;
     EQueryId QueryId_ = EQueryId::QUERY_VECTOR_SIZE;
     TIntrusivePtr<TTransactionCounters> TransactionCounters_;
-    bool CreateExecutorActor_ = false;
 };
 
 class TYqlExecutionActor

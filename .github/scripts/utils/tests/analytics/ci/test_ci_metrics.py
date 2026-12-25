@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Unit tests for the generic CI metrics client. No YDB required."""
 
 from __future__ import annotations
@@ -6,17 +5,14 @@ from __future__ import annotations
 import io
 import json
 import os
-import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "analytics"))
-
-from collector.spans import read_pending_spans  # noqa: E402
-from github_actions import runner_info  # noqa: E402
-from github_actions.ci_metrics import (  # noqa: E402
+from collector.spans import read_pending_spans
+from github_actions import runner_info
+from github_actions.ci_metrics import (
     apply_job_defaults,
     attach_context,
     github_env_defaults,
@@ -28,8 +24,8 @@ from github_actions.ci_metrics import (  # noqa: E402
     enrich,
     track,
 )
-from github_actions.export_github_job_metrics import guess_build_preset, metrics_from_workflow_run  # noqa: E402
-from github_actions.runner_info import INVENTORY_LABEL, USAGE_LABEL  # noqa: E402
+from github_actions.export_github_job_metrics import guess_build_preset, metrics_from_workflow_run
+from github_actions.runner_info import INVENTORY_LABEL, USAGE_LABEL
 
 
 class GuessBuildPresetTest(unittest.TestCase):
@@ -904,7 +900,3 @@ class JobDefaultsTest(unittest.TestCase):
                 row = json.loads(handle.readline())
             self.assertEqual(row["conclusion"], "failure")
             self.assertEqual(row["labels"]["error"], "graph_compare rc=4")
-
-
-if __name__ == "__main__":
-    unittest.main()

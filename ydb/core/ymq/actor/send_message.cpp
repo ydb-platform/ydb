@@ -42,12 +42,14 @@ private:
         return ret;
     }
 
-    TDuration GetDelay(const TSendMessageRequest& request) const {
+    std::optional<TDuration> GetDelay(const TSendMessageRequest& request) const {
         if (request.HasDelaySeconds()) {
-            return TDuration::Seconds(request.GetDelaySeconds());
-        } else {
+            return TDuration::Seconds(request.GetDelaySeconds()); // an explicit zero overrides the delay of the queue
+        }
+        if (QueueAttributes_->DelaySeconds) {
             return QueueAttributes_->DelaySeconds;
         }
+        return std::nullopt;
     }
 
     bool ValidateSingleRequest(const TSendMessageRequest& req, TSendMessageResponse* resp) {

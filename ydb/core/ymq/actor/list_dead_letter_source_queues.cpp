@@ -57,7 +57,9 @@ private:
         builder
             .User(UserName_)
             .Queue(GetQueueName())
-            .QueueLeader(QueueLeader_)
+            .QueueVersion(QueueVersion_.GetRef())
+            .Fifo(IsFifoQueue())
+            .TablesFormat(TablesFormat())
             .QueryId(LIST_DEAD_LETTER_SOURCE_QUEUES_ID)
             .Counters(QueueCounters_)
             .RetryOnTimeout()

@@ -7,23 +7,17 @@ import os
 import subprocess
 import sys
 import tempfile
-import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _paths import TEST_METRICS, add_product_paths  # noqa: E402
-
-add_product_paths(TEST_METRICS)
-
-from tests_resource_dashboard import (  # noqa: E402
+from tests_resource_dashboard import (
     _build_resources_overlay,
     parse_evlog_activity,
     parse_evlog_activity_deltas,
     parse_evlog_runs,
     parse_report_chunks,
 )
-from dashboard_html_payload import build_dashboard_payload  # noqa: E402
-from dashboard_html_series import downsample_active_series  # noqa: E402
+from dashboard_html_payload import build_dashboard_payload
+from dashboard_html_series import downsample_active_series
 
 
 def test_report_chunk_key_and_evlog_run_match():
@@ -435,7 +429,7 @@ def test_dashboard_main_falls_back_to_evlog_when_report_missing():
             + "\n",
             encoding="utf-8",
         )
-        script = Path(TEST_METRICS) / "tests_resource_dashboard.py"
+        script = Path(__file__).resolve().parents[2] / "dashboard" / "test_metrics" / "tests_resource_dashboard.py"
         proc = subprocess.run(
             [
                 sys.executable,
@@ -503,41 +497,3 @@ def test_payload_keeps_exact_active_series_past_former_8k_cap():
     # Chart series for test_report is downsampled, but reuse source matches exact.
     report = payload["ya_activity"]["test_report"]
     assert max(report["ys"] or [0]) == max(exact_ys)
-
-
-def load_tests(loader, tests, pattern):
-    suite = unittest.TestSuite()
-    for fn in (
-        test_report_chunk_key_and_evlog_run_match,
-        test_suite_rows_are_not_tests_and_later_chunk_finish_wins,
-        test_evlog_activity_covers_compile_link_and_test_jobs,
-        test_evlog_activity_chrome_trace_uses_event_name_as_tag,
-        test_evlog_activity_closes_tm_on_result_without_e,
-        test_evlog_activity_zero_length_close_stays_balanced,
-        test_evlog_activity_drains_truncated_open_at_last_ts,
-        test_resources_overlay_keeps_samples_before_and_after_test_chunks,
-        test_resources_overlay_skips_test_cgroup_rows_for_host_series,
-        test_resources_overlay_identity_when_wall_clock_evlog_has_no_report_ts,
-        test_active_series_downsampling_preserves_short_peak,
-        test_dashboard_main_falls_back_to_evlog_when_report_missing,
-        test_payload_keeps_exact_active_series_past_former_8k_cap,
-    ):
-        suite.addTest(unittest.FunctionTestCase(fn))
-    return suite
-
-
-if __name__ == "__main__":
-    test_report_chunk_key_and_evlog_run_match()
-    test_suite_rows_are_not_tests_and_later_chunk_finish_wins()
-    test_evlog_activity_covers_compile_link_and_test_jobs()
-    test_evlog_activity_chrome_trace_uses_event_name_as_tag()
-    test_evlog_activity_closes_tm_on_result_without_e()
-    test_evlog_activity_zero_length_close_stays_balanced()
-    test_evlog_activity_drains_truncated_open_at_last_ts()
-    test_resources_overlay_keeps_samples_before_and_after_test_chunks()
-    test_resources_overlay_skips_test_cgroup_rows_for_host_series()
-    test_resources_overlay_identity_when_wall_clock_evlog_has_no_report_ts()
-    test_active_series_downsampling_preserves_short_peak()
-    test_dashboard_main_falls_back_to_evlog_when_report_missing()
-    test_payload_keeps_exact_active_series_past_former_8k_cap()
-    print("OK")

@@ -79,7 +79,7 @@ public:
                         // create entry for syncer, 'cause we want one now
                         const auto [it, inserted] = Self->TargetGroupToSyncerState.try_emplace(targetGroupId, groupId,
                             targetGroupId);
-                        if (inserted) {
+                        if (inserted || Self->VerticalSyncTargets.erase(targetGroupId)) {
                             Self->EnqueueSyncer(it->second);
                         }
                         auto& syncerState = it->second;
@@ -156,6 +156,7 @@ class TBlobStorageController::TTxUpdateBridgeGroupInfo : public TTransactionBase
     NKikimrBlobStorage::TGroupInfo BridgeGroupInfo;
     const TGroupId TargetGroupId;
     std::optional<TConfigState> State;
+    bool StageChanged = false;
 
 public:
     TTxUpdateBridgeGroupInfo(TBlobStorageController *controller, TGroupId groupId, ui32 groupGeneration,
@@ -176,6 +177,7 @@ public:
             Y_ABORT_UNLESS(group->BridgeGroupInfo);
             group->BridgeGroupInfo->Swap(&BridgeGroupInfo);
             State->GroupContentChanged.insert(GroupId);
+            StageChanged = true;
         }
 
         Self->ValidateAndCommitConfigUpdate(State, TConfigTxFlags::SuppressAll(), txc);
@@ -195,7 +197,7 @@ public:
             TSyncerState& syncerState = it->second;
             Y_ABORT_UNLESS(syncerState.InCommit);
             syncerState.InCommit = false;
-            Self->EnqueueSyncer(syncerState);
+            Self->EnqueueSyncer(syncerState, StageChanged && State);
             if (TGroupInfo *group = Self->FindGroup(syncerState.BridgeProxyGroupId); group && group->BridgeGroupInfo) {
                 if (const auto *pile = NBridge::FindGroupPileByGroupId(group->BridgeGroupInfo->GetBridgeGroupState(),
                         TargetGroupId); pile && pile->GetStage() == NKikimrBridge::TGroupState::SYNCED) {
@@ -204,6 +206,7 @@ public:
                         Self->BridgeSyncNodeRatesDirty = true;
                         Y_ABORT_UNLESS(numErased == 1);
                     }
+                    Self->VerticalSyncTargets.erase(TargetGroupId);
                     Self->TargetGroupToSyncerState.erase(it);
                     // a target finishing any other stage can't make its pile synced
                     Self->CheckUnsyncedBridgePiles();
@@ -1796,6 +1799,17 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
                             changeStage.EstimatedBytesToCopy = syncerState.KnownRemaining;
                             changeStage.EstimateRound = syncerState.CopyRound;
                         }
+                        if (changeStage.NewStage != NKikimrBridge::TGroupState::SYNCED &&
+                                VerticalSyncTargets.size() < GetMaxVerticalSyncTargets()) {
+                            // a target in a backup pile waits for its depot to apply every new generation, so it would keep
+                            // the slot idle
+                            const TGroupInfo *target = FindGroup(targetGroupId);
+                            const auto *bridgePile = BridgeInfo ? BridgeInfo->FindPile(targetPileId) : nullptr;
+                            if (target && !target->IsBackupPileMember() && bridgePile &&
+                                    bridgePile->State == NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2) {
+                                VerticalSyncTargets.insert(targetGroupId);
+                            }
+                        }
                         break;
 
                     case NKikimrBridge::TGroupState::SYNCED:
@@ -1902,14 +1916,22 @@ void TBlobStorageController::CheckSyncerDisconnectedNodes() {
         SelfId(), {}, nullptr, 0));
 }
 
-void TBlobStorageController::EnqueueSyncer(TSyncerState& syncerState) {
+void TBlobStorageController::EnqueueSyncer(TSyncerState& syncerState, bool stageCommitted) {
     if (syncerState.NodeIds || syncerState.InCommit) {
         return; // it is running or being committed, and gets here again when that's over
     }
-    // ProcessSyncers stops at the first syncer that has to wait, and syncers of static groups don't wait
+    // ProcessSyncers stops at the first syncer that has to wait: syncers of static groups don't wait, and the slots of
+    // vertical targets are kept for them
     if (StaticGroups.contains(syncerState.BridgeProxyGroupId)) {
         SyncersRequiringAction.PushFront(&syncerState);
+    } else if (stageCommitted && VerticalSyncTargets.contains(syncerState.TargetGroupId)) {
+        auto it = SyncersRequiringAction.begin();
+        while (it != SyncersRequiringAction.end() && StaticGroups.contains(it->BridgeProxyGroupId)) {
+            ++it;
+        }
+        syncerState.LinkBefore(it.Item());
     } else {
+        VerticalSyncTargets.erase(syncerState.TargetGroupId);
         SyncersRequiringAction.PushBack(&syncerState);
     }
     ScheduleSyncers();
@@ -1966,8 +1988,19 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate, TSy
         SyncersScheduled = false;
     }
 
-    auto limitReached = [&] {
-        return BridgeSyncMaxSyncers && BridgeSyncMaxSyncers <= NodeToSyncerState.size();
+    while (VerticalSyncTargets.size() > GetMaxVerticalSyncTargets()) { // the settings have changed
+        const auto it = VerticalSyncTargets.begin();
+        TSyncerState& syncerState = TargetGroupToSyncerState.at(*it);
+        VerticalSyncTargets.erase(it);
+        EnqueueSyncer(syncerState);
+    }
+    size_t numKeptSlots = std::ranges::count_if(VerticalSyncTargets, [&](TGroupId targetGroupId) {
+        return TargetGroupToSyncerState.at(targetGroupId).NodeIds.empty();
+    });
+    std::vector<TSyncerState*> verticalSyncers; // tried by this pass
+
+    auto limitReached = [&](bool vertical) {
+        return BridgeSyncMaxSyncers && BridgeSyncMaxSyncers <= NodeToSyncerState.size() + (vertical ? 0 : numKeptSlots);
     };
 
     std::optional<size_t> numReconcilersCounted;
@@ -1990,8 +2023,12 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate, TSy
         for (; it != end; ) {
             TSyncerState& syncerState = *it++;
 
-            if (limitReached() && !StaticGroups.contains(syncerState.BridgeProxyGroupId)) {
+            const bool vertical = VerticalSyncTargets.contains(syncerState.TargetGroupId);
+            if (limitReached(vertical) && !StaticGroups.contains(syncerState.BridgeProxyGroupId)) {
                 break; // only syncers of static groups don't wait, and they are all ahead
+            }
+            if (vertical && !upgradePass) {
+                verticalSyncers.push_back(&syncerState);
             }
             if (syncerState.InCommit || syncerState.NodeIds) { // can't happen
                 Y_FAIL_S("InCommit# " << syncerState.InCommit
@@ -2237,7 +2274,14 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate, TSy
                 BridgeSyncNodeRatesDirty = true;
                 nodesToUpdate.insert(nodeId);
                 syncerState.Unlink();
+                numKeptSlots -= vertical;
             }
+        }
+    }
+
+    for (TSyncerState *syncerState : verticalSyncers) {
+        if (!syncerState->Empty()) {
+            EnqueueSyncer(*syncerState); // it can't be started now, so its slot goes to the others
         }
     }
 
@@ -2878,6 +2922,7 @@ void TBlobStorageController::CommitSyncerUpdates(TConfigState& state, TTransacti
                 BridgeSyncNodeRatesDirty = true;
                 Y_ABORT_UNLESS(n == 1);
             }
+            VerticalSyncTargets.erase(groupId);
             TargetGroupToSyncerState.erase(it);
         }
         if (BridgeSyncState.erase(groupId)) {

@@ -1,15 +1,10 @@
-#!/usr/bin/env python3
-
 import datetime
 import logging
 import os
 import subprocess
 import sys
 import unittest
-from pathlib import Path
 from unittest import mock
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
 # PyGithub is not bundled with ya. These tests use mock repositories and
@@ -552,7 +547,3 @@ class FetchTransferTest(unittest.TestCase):
             with mock.patch.object(subprocess, "run", side_effect=run):
                 with self.assertRaises(RuntimeError):
                     body()
-
-
-if __name__ == '__main__':
-    unittest.main()

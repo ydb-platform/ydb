@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 from __future__ import annotations
 
 import argparse
@@ -559,7 +557,3 @@ class CliTest(unittest.TestCase):
         args[args.index("--head-sha") + 1] = "c" * 40
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(self.invoke(args), 2)
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 from __future__ import annotations
 
 import copy
@@ -1063,7 +1061,3 @@ class CoverageWorkflowContractTest(unittest.TestCase):
         name = re.search(r"^\s+name: (.+)$", artifact, re.M).group(1)
         for value in ("inputs.suite", "github.run_id", "github.run_attempt"):
             self.assertIn("${{ " + value + " }}", name)
-
-
-if __name__ == "__main__":
-    unittest.main()

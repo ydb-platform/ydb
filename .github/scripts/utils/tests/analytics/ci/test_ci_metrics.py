@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Unit tests for the generic CI metrics client. No YDB required."""
 
 from __future__ import annotations
@@ -901,7 +900,3 @@ class JobDefaultsTest(unittest.TestCase):
                 row = json.loads(handle.readline())
             self.assertEqual(row["conclusion"], "failure")
             self.assertEqual(row["labels"]["error"], "graph_compare rc=4")
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 from __future__ import annotations
 
 import contextlib
@@ -437,7 +435,3 @@ class UploadCoverageTest(unittest.TestCase):
             )
         self.assertEqual(text, "ExpiredToken https://storage.example/report?[REDACTED] "
                          "[REDACTED]; https://codecov.io/path without query")
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -7,7 +7,6 @@ Run: ./ya make -t .github/scripts/utils/tests/dashboard
 from __future__ import annotations
 
 import tempfile
-import unittest
 from pathlib import Path
 
 from ya_make_requirements import _parse_active_attrs, get_requirements_for_suite
@@ -202,30 +201,3 @@ END()
     attrs = _parse_active_attrs(content, sanitizer=None)
     assert attrs["test_srcs_count"] == 2
     assert attrs["effective_split_factor"] == 10
-
-
-_ALL_TESTS = (
-    test_sanitizer_conditional_requirements,
-    test_fork_test_files_effective_split_counts_active_test_srcs_only,
-    test_multiline_requirements_block,
-    test_elseif_sanitizer_branch,
-    test_get_requirements_normalizes_partitioned_suite_path,
-    test_cpu_all_sentinel_is_preserved,
-    test_opensource_condition_is_active,
-    test_inline_comment_does_not_stick_the_if_stack,
-    test_unknown_condition_name_is_not_treated_as_sanitizer_match,
-    test_commented_out_test_srcs_are_not_counted,
-)
-
-
-def load_tests(loader, tests, pattern):
-    suite = unittest.TestSuite()
-    for fn in _ALL_TESTS:
-        suite.addTest(unittest.FunctionTestCase(fn))
-    return suite
-
-
-if __name__ == "__main__":
-    for fn in _ALL_TESTS:
-        fn()
-    print("OK")

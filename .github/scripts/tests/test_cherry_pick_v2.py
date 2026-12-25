@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 import datetime
 import logging
 import os
@@ -549,7 +547,3 @@ class FetchTransferTest(unittest.TestCase):
             with mock.patch.object(subprocess, "run", side_effect=run):
                 with self.assertRaises(RuntimeError):
                     body()
-
-
-if __name__ == '__main__':
-    unittest.main()

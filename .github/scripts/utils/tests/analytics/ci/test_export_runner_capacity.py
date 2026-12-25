@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Unit tests for the runner-capacity snapshot. No Cloud or YDB calls."""
 
 from __future__ import annotations
@@ -572,7 +571,3 @@ class CloudApiTest(unittest.TestCase):
         }, True)
         runner = next(row for row in rows if row["kind"] == "runner")
         self.assertEqual(runner["created_at"], datetime(2026, 10, 2, 14, 23, 23, tzinfo=timezone.utc))
-
-
-if __name__ == "__main__":
-    unittest.main()

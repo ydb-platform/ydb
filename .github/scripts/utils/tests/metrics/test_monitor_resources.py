@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Unit tests for ya-tree CPU/I/O interval accounting."""
 
 from __future__ import annotations
@@ -46,7 +45,3 @@ class ProcessAccountingTest(unittest.TestCase):
         nxt: dict = {}
         self.assertEqual(apply_io_sample((2, 1), (8, 2), {}, nxt), (8, 2))
         self.assertEqual(nxt[(2, 1)], (8, 2))
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import unittest
 
 from runner_footprint import (
     enrich_resources_overlay,
@@ -53,25 +52,3 @@ def test_enrich_resources_overlay_adds_limits():
     assert out["runner_limits"]["ram_gb_max"] == 256.0
     assert out["measured"]["ram_gb"] == 280.5
     assert out["runner_footprint"]["build_preset"] == "release-asan"
-
-
-def load_tests(loader, tests, pattern):
-    suite = unittest.TestSuite()
-    for fn in (
-        test_footprint_key_for_preset,
-        test_resolve_release_asan_footprint,
-        test_resolve_relwithdebinfo_footprint,
-        test_mem_cpu_tiers_for,
-        test_enrich_resources_overlay_adds_limits,
-    ):
-        suite.addTest(unittest.FunctionTestCase(fn))
-    return suite
-
-
-if __name__ == "__main__":
-    test_footprint_key_for_preset()
-    test_resolve_release_asan_footprint()
-    test_resolve_relwithdebinfo_footprint()
-    test_mem_cpu_tiers_for()
-    test_enrich_resources_overlay_adds_limits()
-    print("OK")

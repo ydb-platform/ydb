@@ -112,7 +112,3 @@ class DirectoryOutputsTest(unittest.TestCase):
 
     def test_empty_selection(self):
         self.assertEqual(use_directory_outputs({'graph': [], 'result': []}), 0)
-
-
-if __name__ == '__main__':
-    unittest.main()

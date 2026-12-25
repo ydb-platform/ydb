@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 from __future__ import annotations
 
 import json
@@ -74,7 +72,3 @@ class CountReportTests(unittest.TestCase):
             self.assertEqual(tests["skipped"], 1)
             self.assertEqual(tests["failed"], 0)
             self.assertEqual(tests["total"], 3)
-
-
-if __name__ == "__main__":
-    unittest.main()

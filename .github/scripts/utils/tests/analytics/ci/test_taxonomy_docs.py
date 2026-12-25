@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """taxonomy.py, emitters, and the README tables must list the same names."""
 
 from __future__ import annotations
@@ -140,7 +139,3 @@ class TaxonomyMatchesDocsTest(unittest.TestCase):
             set(),
             f"phases missing from the README table: {sorted(known - documented)}",
         )
-
-
-if __name__ == "__main__":
-    unittest.main()

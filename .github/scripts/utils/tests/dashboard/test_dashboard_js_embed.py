@@ -238,7 +238,3 @@ class JsScriptJsonTest(unittest.TestCase):
         self.assertIn("function showYaActivityTip(ev, plotEl)", source)
         self.assertIn("if (t <= target) idx = i;", source)
         self.assertIn("el.on('plotly_hover', (ev) => showYaActivityTip(ev, el));", source)
-
-
-if __name__ == "__main__":
-    unittest.main()

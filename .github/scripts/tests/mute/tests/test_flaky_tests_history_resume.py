@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Tests for the cold-start / incremental-resume logic in ``flaky_tests_history.py``.
 
 Run from the repository root: ./ya make -t .github/scripts/tests/mute/tests
@@ -72,7 +71,3 @@ class DetermineStartDateTest(unittest.TestCase):
              mock.patch.object(fth, 'get_min_date_from_test_runs', return_value=None):
             start, end = self._call(end_date_override=self.end_date)
         self.assertEqual(start, self.end_date - datetime.timedelta(days=fth.DEFAULT_DAYS_BACK))
-
-
-if __name__ == '__main__':
-    unittest.main()

@@ -174,7 +174,3 @@ class HeadlineHostStatsTest(unittest.TestCase):
         self.assertAlmostEqual(phases["build_duration_sec"], 10.0)
         self.assertAlmostEqual(phases["test_duration_sec"], 5.0)
         self.assertAlmostEqual(phases["total_duration_sec"], 25.0)
-
-
-if __name__ == "__main__":
-    unittest.main()

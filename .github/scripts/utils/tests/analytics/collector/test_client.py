@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Collector: no GitHub / CI context required."""
 
 from __future__ import annotations
@@ -525,7 +524,3 @@ class BufferIntegrityTest(unittest.TestCase):
                 names.add(json.loads(line)["name"])
             expected = {f"w{i}-{s}" for i in range(3) for s in range(10)}
             self.assertTrue(expected <= names, f"lost appends: {sorted(expected - names)}")
-
-
-if __name__ == "__main__":
-    unittest.main()

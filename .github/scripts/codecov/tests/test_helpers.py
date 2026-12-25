@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 from __future__ import annotations
 
 import contextlib
@@ -1156,7 +1154,3 @@ new AsyncFunction('github', 'context', 'core', input.script)(
         self.assertEqual(workflow.count("\nconcurrency:\n"), 1)
         self.assertIn("github_token: ${{ github.token }}", workflow)
         self.assertNotIn("suites=(cpp_sdk cli cli_workload)", workflow)
-
-
-if __name__ == "__main__":
-    unittest.main()

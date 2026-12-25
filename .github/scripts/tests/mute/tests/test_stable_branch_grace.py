@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Tests for the stable-branch-grace feature in ``create_new_muted_ya.py``: git-history
 date lookup, ``*_debug`` list parity with their raw counterparts, and the on-disk files.
 
@@ -256,7 +255,3 @@ class ApplyAndAddMutesEndToEndTest(_GitConfigRepoMixin, unittest.TestCase):
         # must stay 1:1 with their .txt counterparts.
         self.assertEqual(len(to_delete), len(to_delete_debug))
         self.assertEqual(len(muted_ya), len(muted_ya_debug))
-
-
-if __name__ == '__main__':
-    unittest.main()

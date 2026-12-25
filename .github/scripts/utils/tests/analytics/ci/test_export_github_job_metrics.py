@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Unit tests for GitHub job-metrics collector helpers."""
 
 from __future__ import annotations
@@ -1092,7 +1091,3 @@ class MergedStateWriteTest(unittest.TestCase):
         ) as save:
             self.assertTrue(state.save_open_runs_merged(pending, baseline))
         self.assertEqual(save.call_args[0][0], [(2, 1), (3, 1)])
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -55,7 +55,3 @@ class DirectoryArtifactsTest(unittest.TestCase):
                 self.assertEqual(updated[index]['links']['logsdir'],
                                  ['https://example.invalid/test_artifacts/ydb-example.zip'])
             self.assertEqual(list(root.rglob('*.tar*')), [])
-
-
-if __name__ == '__main__':
-    unittest.main()

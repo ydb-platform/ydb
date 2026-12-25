@@ -43,7 +43,7 @@ using NMetadata::NProvider::TEvTrackOperationCompletion;
 using NMetadata::NProvider::TEvTrackOperationFinished;
 
 THolder<TEvTrackOperationCompletion> CopyTracking(const TEvTrackOperationCompletion& request) {
-    auto result = MakeHolder<TEvTrackOperationCompletion>();
+    auto result = THolder(NActors::NewEvent<TEvTrackOperationCompletion>());
     result->SetDatabase(request.GetDatabase());
     result->SetDatabaseId(request.GetDatabaseId());
     result->SetTypeId(request.GetTypeId());
@@ -162,7 +162,7 @@ struct TContinuationTest {
 
     TActorId StartOnNode(const TString& query, ui32 node) {
         const auto edge = Runtime.AllocateEdgeActor(node);
-        auto request = MakeHolder<TEvKqp::TEvQueryRequest>();
+        auto request = NActors::MakeEventUnique<TEvKqp::TEvQueryRequest>();
         ActorIdToProto(edge, request->Record.MutableRequestActorId());
         request->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         request->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY);
@@ -171,7 +171,7 @@ struct TContinuationTest {
         NACLib::TUserToken token(BUILTIN_ACL_ROOT, TVector<NACLib::TSID>{});
         token.SaveSerializationInfo();
         request->Record.SetUserToken(token.GetSerializedToken());
-        Runtime.Send(new IEventHandle(MakeKqpProxyID(Runtime.GetNodeId(node)), edge, request.Release()), node);
+        Runtime.Send(IEventHandle::Create(MakeKqpProxyID(Runtime.GetNodeId(node)), edge, request.release()), node);
         return edge;
     }
 
@@ -2064,9 +2064,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         });
         auto request = std::move(starting.front());
         starting.pop_front();
-        f.Runtime.Send(new IEventHandle(request->Sender, request->Recipient,
-            new TEvKqp::TEvScriptResponse(Ydb::StatusIds::UNAVAILABLE, { NYql::TIssue("Injected transient script creation failure") }), 0,
-            request->Cookie));
+        f.Runtime.Send(IEventHandle::Create(request->Sender, request->Recipient,
+            NActors::NewEvent<TEvKqp::TEvScriptResponse>(
+                Ydb::StatusIds::UNAVAILABLE, NYql::TIssues{ NYql::TIssue("Injected transient script creation failure") }), 0, request->Cookie));
         f.WaitFinished(1);
         UNIT_ASSERT(starting.empty());
         starting.Stop();
@@ -2086,9 +2086,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         f.Runtime.SetFastSimulatedTime(false);
         f.Exec(f.CreateQuery());
         auto denied = f.Runtime.AddObserver<TEvGetScriptExecutionOperation>([&](auto& ev) {
-            f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                new TEvGetScriptExecutionOperationResponse(Ydb::StatusIds::UNAUTHORIZED, { NYql::TIssue("Script lookup denied") }),
-                /* flags */ 0, ev->Cookie));
+            f.Runtime.Send(IEventHandle::Create(
+                ev->Sender, ev->Recipient, NActors::NewEvent<TEvGetScriptExecutionOperationResponse>(Ydb::StatusIds::UNAUTHORIZED,
+                                               NYql::TIssues{ NYql::TIssue("Script lookup denied") }), /* flags */ 0, ev->Cookie));
             ev.Reset();
         });
         const auto result = f.Runtime.WaitFuture(f.Start("ALTER STREAMING QUERY ContinuedQuery SET (RUN = TRUE)"), TDuration::Seconds(60));
@@ -2114,8 +2114,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         f.Exec(f.CreateQuery());
         auto acknowledgeWithoutCreating = f.Runtime.AddObserver<TEvKqp::TEvScriptRequest>([&](auto& ev) {
             const auto& id = ev->Get()->ExecutionId.value();
-            f.Runtime.Send(new IEventHandle(
-                ev->Sender, ev->Recipient, new TEvKqp::TEvScriptResponse(ScriptExecutionOperationFromExecutionId(id), id,
+            f.Runtime.Send(IEventHandle::Create(
+                ev->Sender, ev->Recipient, NActors::NewEvent<TEvKqp::TEvScriptResponse>(ScriptExecutionOperationFromExecutionId(id), id,
                                                Ydb::Query::EXEC_STATUS_STARTING, Ydb::Query::EXEC_MODE_EXECUTE), /* flags */ 0, ev->Cookie));
             ev.Reset();
         });
@@ -2271,9 +2271,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         TTestActorRuntime::TEventObserverHolder failure;
         if constexpr (ScriptError) {
             failure = f.Runtime.AddObserver<TEvKqp::TEvScriptRequest>([&](auto& ev) {
-                f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                    new TEvKqp::TEvScriptResponse(Ydb::StatusIds::BAD_REQUEST, { NYql::TIssue("Injected script creation failure") }), 0,
-                    ev->Cookie));
+                f.Runtime.Send(IEventHandle::Create(
+                    ev->Sender, ev->Recipient, NActors::NewEvent<TEvKqp::TEvScriptResponse>(Ydb::StatusIds::BAD_REQUEST,
+                                                   NYql::TIssues{ NYql::TIssue("Injected script creation failure") }), 0, ev->Cookie));
                 ev.Reset();
             });
         }

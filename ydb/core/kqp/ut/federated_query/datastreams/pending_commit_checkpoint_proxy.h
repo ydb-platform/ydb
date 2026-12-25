@@ -87,7 +87,7 @@ private:
                 const auto cookie = ++NextCookie;
                 Replies.emplace(cookie, std::pair(ev->Sender, ev->Cookie));
                 // Store PendingCommit durably, but hold the reply which enables commit notifications.
-                Send(Storage, new TEvents::TEvSetCheckpointPendingCommitStatusRequest(request.CoordinatorId, request.CheckpointId,
+                Send(Storage, NActors::NewEvent<TEvents::TEvSetCheckpointPendingCommitStatusRequest>(request.CoordinatorId, request.CheckpointId,
                                   request.StateSizeBytes), /* flags */ 0, cookie);
                 return;
             }
@@ -157,11 +157,11 @@ public:
     }
 
     void ResumeCreation() {
-        ActorSystem.Send(Proxy, new TEvents::TEvWakeup(/* tag */ 0));
+        ActorSystem.Send(Proxy, NActors::NewEvent<TEvents::TEvWakeup>(/* tag */ 0));
     }
 
     void ResumeCommit() {
-        ActorSystem.Send(Proxy, new TEvents::TEvWakeup(/* tag */ 1));
+        ActorSystem.Send(Proxy, NActors::NewEvent<TEvents::TEvWakeup>(/* tag */ 1));
     }
 
     const std::shared_ptr<TPendingCommitCheckpointProxy::TState> State = std::make_shared<TPendingCommitCheckpointProxy::TState>();

@@ -99,7 +99,7 @@ public:
     }
 
     void Resume() {
-        ActorSystem.Send(Proxy, new TEvents::TEvWakeup());
+        ActorSystem.Send(Proxy, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
 private:

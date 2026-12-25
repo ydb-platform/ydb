@@ -255,7 +255,7 @@ private:
         }
 
         if (LastFileWasProcessed()) {
-            Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
+            Send(ComputeActorId, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex));
         }
     }
 
@@ -284,11 +284,11 @@ private:
     static void OnDownloadFinished(NActors::TActorSystem* actorSystem, NActors::TActorId selfId, const TString& requestId,
         IHTTPGateway::TResult&& result, size_t pathInd, const TString path) {
         if (!result.Issues) {
-            actorSystem->Send(new NActors::IEventHandle(
-                selfId, NActors::TActorId(), new TEvS3Provider::TEvReadResult(std::move(result.Content), requestId, pathInd, path)));
+            actorSystem->Send(NActors::IEventHandle::Create(selfId, NActors::TActorId(),
+                NActors::NewEvent<TEvS3Provider::TEvReadResult>(std::move(result.Content), requestId, pathInd, path)));
         } else {
-            actorSystem->Send(new NActors::IEventHandle(
-                selfId, NActors::TActorId(), new TEvS3Provider::TEvReadError(std::move(result.Issues), requestId, pathInd, path)));
+            actorSystem->Send(NActors::IEventHandle::Create(selfId, NActors::TActorId(),
+                NActors::NewEvent<TEvS3Provider::TEvReadError>(std::move(result.Issues), requestId, pathInd, path)));
         }
     }
 
@@ -375,7 +375,7 @@ private:
                 *FilesRemained = SubtractSaturating(*FilesRemained, 1);
             }
             TryStartDownload();
-            Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
+            Send(ComputeActorId, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex));
         } else {
             TString errorText = result->Get()->Result.Extract();
             TString errorCode;

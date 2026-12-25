@@ -121,11 +121,11 @@ public:
 
 private:
     static void SendError(TActorId self, NActors::TActorSystem* as, const TString& errorMessage, const TString& requestId) {
-        as->Send(new IEventHandle(self, self, new TEvPrivate::TEvDiscoveryResponse(errorMessage, requestId), 0));
+        as->Send(IEventHandle::Create(self, self, NActors::NewEvent<TEvPrivate::TEvDiscoveryResponse>(errorMessage, requestId), 0));
     }
 
     static void SendOk(TActorId self, NActors::TActorSystem* as, const TString& requestId) {
-        as->Send(new IEventHandle(self, self, new TEvPrivate::TEvDiscoveryResponse(requestId), 0));
+        as->Send(IEventHandle::Create(self, self, NActors::NewEvent<TEvPrivate::TEvDiscoveryResponse>(requestId), 0));
     }
 
     static void DiscoveryCallback(NYql::IHTTPGateway::TResult&& result, TActorId self, const TString& requestId, NActors::TActorSystem* as) {
@@ -187,8 +187,9 @@ private:
             {"ticket", NKikimr::MaskTicket(Token)},
             {"error", message});
         Counters->Error->Inc();
-        Send(Sender, new NFq::TEvTestConnection::TEvTestConnectionResponse(NYql::TIssues{ MakeErrorIssue(NFq::TIssuesIds::BAD_REQUEST,
-                         "Object Storage: " + message) }), 0, Cookie);
+        Send(Sender,
+            NActors::NewEvent<NFq::TEvTestConnection::TEvTestConnectionResponse>(
+                NYql::TIssues{ MakeErrorIssue(NFq::TIssuesIds::BAD_REQUEST, "Object Storage: " + message) }), 0, Cookie);
         DestroyActor(false /* success */);
     }
 
@@ -199,7 +200,7 @@ private:
             {"ticket", NKikimr::MaskTicket(Token)},
             {"requestId", requestId});
         Counters->Ok->Inc();
-        Send(Sender, new NFq::TEvTestConnection::TEvTestConnectionResponse(FederatedQuery::TestConnectionResult{}), 0, Cookie);
+        Send(Sender, NActors::NewEvent<NFq::TEvTestConnection::TEvTestConnectionResponse>(FederatedQuery::TestConnectionResult{}), 0, Cookie);
         DestroyActor();
     }
 };

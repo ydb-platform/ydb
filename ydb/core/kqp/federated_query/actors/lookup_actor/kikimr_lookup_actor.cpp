@@ -401,7 +401,7 @@ private:   // events
                     COMMON_LOG,
                     {"issues", issues.ToOneLineString()},
                     {"delay", delay});
-            Schedule(delay, new TEvLookupRetry(std::move(state)));
+            Schedule(delay, NActors::NewEvent<TEvLookupRetry>(std::move(state)));
             return;
         }
         auto removed = InflightRequests.erase(state);
@@ -435,7 +435,7 @@ private:   // events
         YDB_LOG_ERROR("Fatal error",
                 COMMON_LOG,
                 {"issues", issues.ToOneLineString()});
-        Send(ParentId, new IDqComputeActorAsyncInput::TEvAsyncInputError(
+        Send(ParentId, NActors::NewEvent<IDqComputeActorAsyncInput::TEvAsyncInputError>(
                            -1, std::move(issues), YdbStatusToDqStatus(status, EStatusCompatibilityLevel::WithUnauthorized)));
     }
 
@@ -513,7 +513,7 @@ private:
                             {"actorId", selfId});
                 return;
             }
-            actorSystem->Send(selfId, new TEvQueryExecuteQueryResponsePart(std::move(response), std::move(state)));
+            actorSystem->Send(selfId, NActors::NewEvent<TEvQueryExecuteQueryResponsePart>(std::move(response), std::move(state)));
         });
     }
 
@@ -579,7 +579,7 @@ private:
                             {"actorId", selfId});
                 return;
             }
-            actorSystem->Send(selfId, new TEvQuerySessionState(std::move(response), std::move(session)));
+            actorSystem->Send(selfId, NActors::NewEvent<TEvQuerySessionState>(std::move(response), std::move(session)));
         });
     }
 
@@ -678,7 +678,7 @@ private:
         auto selfId = SelfId();
         auto result = NRpcService::DoLocalRpc<TRpcRequest>(std::move(request), LookupSource.GetDatabase(), Token, actorSystem);
         result.Subscribe([actorSystem, selfId, state = std::move(state)](const NThreading::TFuture<TResponse>& future) mutable {
-            actorSystem->Send(selfId, new TEvQueryCreateSessionResponse(future, std::move(state)));
+            actorSystem->Send(selfId, NActors::NewEvent<TEvQueryCreateSessionResponse>(future, std::move(state)));
         });
     }
 
@@ -846,7 +846,7 @@ private:
         }
         YDB_LOG_TRACE("AnswerTime",
                     {"duration", (TInstant::Now() - state->SentTime)});
-        auto* ev = new IDqAsyncLookupSource::TEvLookupResult(std::move(state->Request), state->ResultRows, state->FullscanLimit);
+        auto* ev = NActors::NewEvent<IDqAsyncLookupSource::TEvLookupResult>(std::move(state->Request), state->ResultRows, state->FullscanLimit);
         if (auto& session = state->SessionState) {
             if (session->SessionId) {
                 YDB_LOG_TRACE("Return session to pool",
@@ -859,7 +859,7 @@ private:
             session.reset();
         }
         state.reset();
-        TActivationContext::ActorSystem()->Send(new NActors::IEventHandle(ParentId, SelfId(), ev));
+        TActivationContext::ActorSystem()->Send(NActors::IEventHandle::Create(ParentId, SelfId(), ev));
     }
 
 private:

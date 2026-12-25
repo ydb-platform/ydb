@@ -305,6 +305,48 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile3"]})
         self.assertEqual(cluster.inst("pile1").state.registry, ["pile1", "pile3"])
 
+    async def test_delayed_add_reply_keeps_its_own_result(self):
+        for add_error in (None, "allocation failed"):
+            with self.subTest(add_error=add_error):
+                cluster = await self.make(initial={"configured_piles": ["pile1"]})
+                await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2"]})
+                await self.gates(cluster, error_reason=add_error)
+                label = cluster.label("pile1")
+                stub = cluster.bridge(label)
+                gate = {"label": label, "method": "/Ydb.Bridge.V1.BridgeService/AddPile", "stage": "after_commit"}
+                await self.control(cluster, "/failpoints", gate)
+                added = stub.AddPile(bridge.AddPileRequest(pile_name="pile2"), timeout=10)
+                try:
+                    await wait_until(lambda: cluster.procs["pile1"].runtimes[0].failpoints_json()[0]["hits"] == 1)
+                    inst = cluster.inst("pile1")
+                    await wait_until(lambda: (inst.state.pending_pile_operation or {}).get("error_reason") == add_error)
+                    self.assertEqual(inst.state.stored(1), model.Stored.DISCONNECTED)
+                    await self.gates(cluster, error_reason="deletion failed")
+                    removed = await stub.RemovePile(bridge.RemovePileRequest(pile_name="pile2"), timeout=3)
+                    self.assertEqual(removed.operation.status, model.GENERIC_ERROR)
+                    self.assertIn("deletion failed", removed.operation.issues[0].message)
+                finally:
+                    await self.control(cluster, "/failpoints", dict(gate, action="release"))
+                result = (await added).operation
+                if add_error:
+                    self.assertEqual(result.status, model.GENERIC_ERROR)
+                    self.assertIn(add_error, result.issues[0].message)
+                else:
+                    self.assertEqual(result.status, model.SUCCESS, result.issues)
+
+    async def test_remove_supersedes_unfinished_add(self):
+        cluster = await self.make(initial={"configured_piles": ["pile1"]})
+        await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2"]})
+        await self.gates(cluster, hold=["add"])
+        stub = cluster.bridge(cluster.label("pile1"))
+        added = stub.AddPile(bridge.AddPileRequest(pile_name="pile2"), timeout=5)
+        inst = cluster.inst("pile1")
+        await wait_until(lambda: inst.state.pending_pile_operation is not None)
+        removed = await stub.RemovePile(bridge.RemovePileRequest(pile_name="pile2"), timeout=3)
+        self.assertEqual(removed.operation.status, model.SUCCESS, removed.operation.issues)
+        self.assertEqual((await added).operation.status, model.INTERNAL_ERROR)
+        self.assertFalse(inst._lifecycle_waiters)
+
     async def test_remove_cancels_stuck_add_on_same_pile(self):
         cluster = await self.make(initial={"configured_piles": ["pile1"]})
         await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2"]})

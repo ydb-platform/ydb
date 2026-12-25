@@ -98,7 +98,7 @@ class PileInstance:
         self._peer_versions = {}
         self._held_followups = set()
         self._lifecycle_error = None
-        self._state_changed = asyncio.Event()
+        self._lifecycle_waiters: typing.Set[typing.Callable[[], None]] = set()
 
     # ----- lifecycle -----
 
@@ -314,37 +314,62 @@ class PileInstance:
     async def admin_lifecycle(self, kind: str, name: str = "", accepted=None, committed=None) -> Outcome:
         epoch = self._reset_epoch
 
+        result = asyncio.get_running_loop().create_future()
+
+        def installed(snapshot: ClusterState) -> None:
+            # Delivery to peers can outlast the follow-up. Start observing at the local decision,
+            # before delivery or the after_commit checkpoint can suspend the RPC.
+            if kind == "convert" or result.cancelled():
+                return
+            operation_id = snapshot.pending_pile_operation["operation_id"]
+
+            def observe() -> None:
+                if result.done():
+                    return
+                if epoch != self._reset_epoch:
+                    result.set_result(Outcome(error=MockError(model.INTERNAL_ERROR, "mock: operation interrupted by reset")))
+                    return
+                outcome = self._lifecycle_result(kind, name, operation_id)
+                if outcome is not None:
+                    result.set_result(outcome)
+
+            self._lifecycle_waiters.add(observe)
+            result.add_done_callback(lambda _: self._lifecycle_waiters.discard(observe))
+
         # A deadline must not interrupt the proposal, but only the caller waits for followups.
         proposal = self._commit_loop(
             lambda cur: lifecycle.start(cur, kind, name, self.names), kind,
-            self.timings.quorum_fail_delay, reset_epoch=epoch, accepted=accepted)
-        outcome = await asyncio.shield(self._spawn(proposal))
-        if not outcome.ok:
-            return outcome
-        if committed is not None:
-            await committed()
-        if kind == "convert":
-            return outcome
-        while True:
-            if epoch != self._reset_epoch:
-                return Outcome(error=MockError(model.INTERNAL_ERROR, "mock: operation interrupted by reset"))
-            state = self.state
-            pending = state.pending_pile_operation
-            same_pile_pending = pending and pending["pile_name"] == name
-            registered = name in state.registered_names(self.names)
-            stored = state.stored(self.names.index(name))
-            finished = (registered and stored != Stored.INACTIVE if kind == "add"
-                        else not registered or stored == Stored.INACTIVE)
-            if state.bridged and not same_pile_pending and finished:
-                return Outcome(state=state.copy())
-            if same_pile_pending and pending.get("error_reason"):
-                what = ("Pile is added to the cluster, but its parts of storage groups can't be created"
-                        if kind == "add" else "Pile is being removed from the cluster, but its parts of storage groups can't be deleted")
-                return Outcome(error=MockError(
-                    model.GENERIC_ERROR, "%s (this is retried until it succeeds): %s" % (
-                        what, pending["error_reason"])))
-            changed = self._state_changed
-            await changed.wait()
+            self.timings.quorum_fail_delay, reset_epoch=epoch, accepted=accepted, on_install=installed)
+        try:
+            outcome = await asyncio.shield(self._spawn(proposal))
+            if not outcome.ok:
+                return outcome
+            if committed is not None:
+                await committed()
+            return outcome if kind == "convert" else await result
+        finally:
+            result.cancel()
+
+    def _lifecycle_result(self, kind: str, name: str, operation_id: int) -> typing.Optional[Outcome]:
+        state = self.state
+        pending = state.pending_pile_operation
+        if pending and pending["pile_name"] == name:
+            if pending.get("operation_id") != operation_id or pending["kind"] != kind.upper():
+                return Outcome(error=MockError(model.INTERNAL_ERROR, "mock: pile operation superseded"))
+            if not pending.get("error_reason"):
+                return None
+            what = ("Pile is added to the cluster, but its parts of storage groups can't be created"
+                    if kind == "add" else "Pile is being removed from the cluster, but its parts of storage groups can't be deleted")
+            return Outcome(error=MockError(
+                model.GENERIC_ERROR, "%s (this is retried until it succeeds): %s" % (
+                    what, pending["error_reason"])))
+        registered = name in state.registered_names(self.names)
+        stored = state.stored(self.names.index(name))
+        finished = (registered and stored != Stored.INACTIVE if kind == "add"
+                    else not registered or stored == Stored.INACTIVE)
+        if state.bridged and finished:
+            return Outcome(state=state.copy())
+        return None
 
     async def configure_topology(self, values: dict) -> Outcome:
         # Validate before enqueueing the proposal and repeat against the eventual snapshot.
@@ -374,8 +399,8 @@ class PileInstance:
         self._rearm()
 
     def _signal_state(self) -> None:
-        self._state_changed.set()
-        self._state_changed = asyncio.Event()
+        for observe in self._lifecycle_waiters:
+            observe()
 
     def _spawn(self, coro: typing.Awaitable) -> "asyncio.Task":
         task = asyncio.get_running_loop().create_task(coro)
@@ -426,7 +451,8 @@ class PileInstance:
                 i == self.index or model.allows_connection(old.per_pile[i]) or model.allows_connection(new.per_pile[i]))]
         return required, observers
 
-    async def _two_phase(self, new: ClusterState, cause: str) -> _PhaseResult:
+    async def _two_phase(self, new: ClusterState, cause: str,
+                         on_install: typing.Optional[typing.Callable[[ClusterState], None]] = None) -> _PhaseResult:
         if self._reset_pending:
             return _PhaseResult(False, {self.index: {
                 "ok": False, "reason": "reset", "generation": self.replica.state.generation}})
@@ -486,6 +512,8 @@ class PileInstance:
             reason = "detached" if self.replica.detached else "generation"
             return _PhaseResult(False, {self.index: {
                 "ok": False, "reason": reason, "generation": self.replica.state.generation}})
+        if on_install is not None:
+            on_install(new)
         # the decision is taken: it is delivered even if the proposer is cancelled meanwhile
         recipients = [p for p in accepted if p != self.index]
         await asyncio.shield(self._spawn(self._deliver(old, new, proposal_id, snapshot, cause, recipients)))
@@ -600,6 +628,7 @@ class PileInstance:
         deadline_seconds: float,
         reset_epoch: typing.Optional[int] = None,
         accepted: typing.Optional[typing.Callable] = None,
+        on_install: typing.Optional[typing.Callable[[ClusterState], None]] = None,
     ) -> Outcome:
         if reset_epoch is None:
             reset_epoch = self._reset_epoch
@@ -621,7 +650,7 @@ class PileInstance:
                 await hook()
                 # A held acceptance can outlive its original snapshot.
                 continue
-            result = await self._two_phase(new, cause)
+            result = await self._two_phase(new, cause, on_install)
             if result.committed:
                 return Outcome(state=new)
             if reset_epoch != self._reset_epoch:

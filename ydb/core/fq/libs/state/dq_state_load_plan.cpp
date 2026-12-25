@@ -14,6 +14,7 @@
 #include <util/generic/hash.h>
 #include <util/generic/hash_multi_map.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/ptr.h>
 #include <util/string/builder.h>
 #include <util/string/join.h>
 #include <yql/essentials/minikql/comp_nodes/mkql_saveload.h>
@@ -119,7 +120,88 @@ void ForEachTopicPartition(
     }
 }
 
+// Tasks with missing or cyclic dependencies and their descendants stay out of the order.
+template <typename TTask>
+TVector<ui64> BuildTaskOrder(const THashMap<ui64, TTask>& tasks) {
+    struct TDependencies {
+        size_t PendingParents = 0;
+        TVector<ui64> Children;
+    };
+
+    THashMap<ui64, TDependencies> dependencies;
+    dependencies.reserve(tasks.size());
+    TVector<ui64> order;
+    order.reserve(tasks.size());
+    for (const auto& [taskId, task] : tasks) {
+        dependencies[taskId].PendingParents = task.Parents.size();
+
+        if (task.Parents.empty()) {
+            order.push_back(taskId);
+        }
+
+        for (ui64 parentId : task.Parents) {
+            dependencies[parentId].Children.push_back(taskId);
+        }
+    }
+
+    for (size_t i = 0; i < order.size(); ++i) {
+        for (ui64 childId : dependencies.at(order[i]).Children) {
+            if (--dependencies.at(childId).PendingParents == 0) {
+                order.push_back(childId);
+            }
+        }
+    }
+
+    return order;
+}
+
 class TContinuationPlanBuilder {
+    // Graph dependencies info
+
+    struct TOutputChannel {
+        size_t OutputIndex = 0;
+        size_t Slot = 0;
+    };
+
+    struct TAggregation {
+        const TStageStateInfo* Stage = nullptr;
+        const NKikimr::NMiniKQL::TType* KeyType = nullptr;
+        const NKikimr::NMiniKQL::TType* SavedStateType = nullptr;
+        THashMap<TTopic, THashSet<ui64>, TTopic::THash> Sources;
+        bool SourcesValid = true;
+    };
+
+    using TOperatorsMap = THashMap<TString, TAggregation>;
+    using TAggregationSet = THashSet<TAggregation*>;
+    using TSharedAggregations = TCowPtr<TSimpleSharedPtr<TAggregationSet>>;
+
+    struct TProducer {
+        const NYql::NDqProto::TDqTask* Task = nullptr;
+        const TStageStateInfo* Stage = nullptr;
+        TMaybe<THashMap<ui64, TOutputChannel>> OutputChannels;
+        TVector<ui64> Parents;
+        TSharedAggregations Aggregations;
+
+        // Share the downstream set along a chain and copy only where different branches meet.
+        void AddAggregations(const TSharedAggregations& other) {
+            if (!Aggregations) {
+                Aggregations = other;
+            } else if (Aggregations.Get() != other.Get()) {
+                Aggregations.Mutable()->insert(other->begin(), other->end());
+            }
+        }
+
+        void InvalidateSources() const {
+            if (Aggregations) {
+                for (auto* aggregation : *Aggregations) {
+                    aggregation->SourcesValid = false;
+                }
+            }
+        }
+    };
+
+    using TProducers = THashMap<ui64, TProducer>;
+
     // Stateful operators info
 
     struct THashRouting {
@@ -141,14 +223,6 @@ class TContinuationPlanBuilder {
             return true;
         }
     };
-
-    struct TAggregation {
-        const TStageStateInfo* Stage = nullptr;
-        const NKikimr::NMiniKQL::TType* KeyType = nullptr;
-        const NKikimr::NMiniKQL::TType* SavedStateType = nullptr;
-    };
-
-    using TOperatorsMap = THashMap<TString, TAggregation>;
 
     // Topics partitions info
 
@@ -185,8 +259,13 @@ public:
         const auto guard = src.BindAllocator();
         YQL_ENSURE(src.GetContext() == dst.GetContext(), "Recovery graphs must share a type environment");
 
-        BuildSourcesContinuation(src, dst);
-        BuildStatefulOperatorsContinuation(src, dst);
+        auto previous = CollectStatefulOperators(src, /* previous */ true);
+        auto next = CollectStatefulOperators(dst, /* previous */ false);
+        auto srcProducers = IndexProducers(src, previous, next);
+        auto dstProducers = IndexProducers(dst, next, previous);
+
+        BuildSourcesContinuation(src, dst, srcProducers, dstProducers);
+        BuildStatefulOperatorsContinuation(previous, next, srcProducers, dstProducers);
     }
 
     bool IsValid() const {
@@ -201,28 +280,69 @@ public:
 private:
     //// Stateful operators recovery
 
-    static THashRouting GetAggregationRouting(const TGraphStateInfo& graph, const TStageStateInfo& aggregation) {
-        struct TOutputChannel {
-            size_t OutputIndex = 0;
-            size_t Slot = 0;
-        };
-
-        struct TProducer {
-            const NYql::NDqProto::TDqTask* Task = nullptr;
-            const TStageStateInfo* Stage = nullptr;
-            TMaybe<THashMap<ui64, TOutputChannel>> OutputChannels;
-        };
-
-        if (aggregation.Tasks.size() == 1) {
-            return {};
+    static TProducers IndexProducers(const TGraphStateInfo& graph, TOperatorsMap& operators, const TOperatorsMap& other) {
+        TProducers producers;
+        if (operators.empty() || other.empty()) {
+            return producers;
         }
 
-        THashMap<ui64, TProducer> producers;
-        producers.reserve(std::max(aggregation.Tasks.size(), graph.GetStages().size()));
+        producers.reserve(graph.GetGraph()->TasksSize());
         for (const auto& stage : graph.GetStages()) {
             for (const auto* task : stage.Tasks) {
-                producers.emplace(task->GetId(), TProducer{ task, &stage, {} });
+                auto& producer = producers[task->GetId()];
+                producer.Task = task;
+                producer.Stage = &stage;
+
+                for (const auto& input : task->GetInputs()) {
+                    for (const auto& channel : input.GetChannels()) {
+                        if (channel.GetCheckpointingMode() != NYql::NDqProto::CHECKPOINTING_MODE_DISABLED) {
+                            producer.Parents.push_back(channel.GetSrcTaskId());
+                        }
+                    }
+                }
             }
+        }
+
+        for (auto& [table, aggregation] : operators) {
+            if (!other.contains(table)) {
+                continue;
+            }
+
+            auto targets = MakeSimpleShared<TAggregationSet>();
+            targets->insert(&aggregation);
+
+            for (const auto* task : aggregation.Stage->Tasks) {
+                producers.at(task->GetId()).AddAggregations(targets);
+            }
+        }
+
+        const auto order = BuildTaskOrder(producers);
+        if (order.size() != producers.size()) {
+            const THashSet<ui64> resolved(order.begin(), order.end(), order.size());
+            for (const auto& [id, producer] : producers) {
+                if (!resolved.contains(id)) {
+                    producer.InvalidateSources();
+                }
+            }
+        }
+
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {
+            const auto& producer = producers.at(*it);
+            if (!producer.Aggregations) {
+                continue;
+            }
+
+            for (ui64 parent : producer.Parents) {
+                producers.at(parent).AddAggregations(producer.Aggregations);
+            }
+        }
+
+        return producers;
+    }
+
+    static THashRouting GetAggregationRouting(TProducers& producers, const TStageStateInfo& aggregation) {
+        if (aggregation.Tasks.size() == 1) {
+            return {};
         }
 
         TMaybe<THashRouting> result;
@@ -296,8 +416,8 @@ private:
         return std::move(*result);
     }
 
-    THashMap<TString, TAggregation> CollectStatefulOperators(const TGraphStateInfo& graph, const bool previous) {
-        THashMap<TString, TAggregation> result;
+    TOperatorsMap CollectStatefulOperators(const TGraphStateInfo& graph, const bool previous) {
+        TOperatorsMap result;
         for (const auto& stage : graph.GetStages()) {
             // Collect supported stateful operators.
 
@@ -370,10 +490,8 @@ private:
         return result;
     }
 
-    void BuildStatefulOperatorsContinuation(const TGraphStateInfo& src, const TGraphStateInfo& dst) {
-        const auto previous = CollectStatefulOperators(src, /* previous */ true);
-        const auto next = CollectStatefulOperators(dst, /* previous */ false);
-
+    void BuildStatefulOperatorsContinuation(
+        const TOperatorsMap& previous, const TOperatorsMap& next, TProducers& srcProducers, TProducers& dstProducers) {
         for (const auto& [table, old] : previous) {
             const auto it = next.find(table);
             if (it == next.end()) {
@@ -413,7 +531,7 @@ private:
             }
 
             try {
-                if (!GetAggregationRouting(src, *old.Stage).IsSame(GetAggregationRouting(dst, *target.Stage))) {
+                if (!GetAggregationRouting(srcProducers, *old.Stage).IsSame(GetAggregationRouting(dstProducers, *target.Stage))) {
                     StateLossError(TStringBuilder() << "Streaming aggregation shuffle routing changed for output table " << table);
                     continue;
                 }
@@ -425,6 +543,16 @@ private:
 
             if (old.Stage->StatefulOperators.size() != 1 || target.Stage->StatefulOperators.size() != 1) {
                 StateLossError(TStringBuilder() << "Cannot transfer a mixed program checkpoint for output table " << table);
+                continue;
+            }
+
+            if (!old.SourcesValid || !target.SourcesValid) {
+                StateLossError(TStringBuilder() << "Cannot validate streaming aggregation sources for output table " << table);
+                continue;
+            }
+
+            if (old.Sources != target.Sources) {
+                StateLossError(TStringBuilder() << "Streaming aggregation sources changed for output table " << table);
                 continue;
             }
 
@@ -455,27 +583,41 @@ private:
         Y_ABORT("Source plan for input index %lu was not found", inputIndex);
     }
 
-    TTopicsMapping BuildScrInputMapping(const TGraphStateInfo& src) {
+    template <typename TCallback>
+    void ForEachInputPartition(
+        const NYql::NDqProto::TDqTask& task, size_t inputIndex, const TProducers& producers, bool previous, TCallback callback) {
+        const auto* producer = producers.FindPtr(task.GetId());
+        NYql::NPq::NProto::TDqPqTopicSource source;
+        std::vector<NYql::NPq::TTopicPartitionsSet> sets;
+        if (!ParseTopicInput(task, task.GetInputs(inputIndex), inputIndex, Force, previous, source, sets, Issues)) {
+            if (producer) {
+                producer->InvalidateSources();
+            }
+
+            Valid &= Force;
+            return;
+        }
+
+        ForEachTopicPartition(source, sets, [&](const TTopic& topic, ui64 partition) {
+            if (producer && producer->Aggregations) {
+                for (auto* aggregation : *producer->Aggregations) {
+                    aggregation->Sources[topic].insert(partition);
+                }
+            }
+
+            callback(topic, partition, source.GetConsumerName());
+        });
+    }
+
+    TTopicsMapping BuildSrcInputMapping(const TGraphStateInfo& src, const TProducers& srcProducers) {
         TTopicsMapping srcMapping;
         for (const auto& task : src.GetGraph()->GetTasks()) {
             for (size_t inputIndex = 0; inputIndex < task.InputsSize(); ++inputIndex) {
-                const auto& taskInput = task.GetInputs(inputIndex);
-                if (IsTopicInput(taskInput)) {
-                    NYql::NPq::NProto::TDqPqTopicSource srcDesc;
-                    std::vector<NYql::NPq::TTopicPartitionsSet> partitionsSets;
-                    if (!ParseTopicInput(task, taskInput, inputIndex, Force, /* isSourceGraph */ true, srcDesc, partitionsSets, Issues)) {
-                        if (!Force) {
-                            Valid = false;
-                        }
-                        continue;
-                    }
-
-                    const auto& consumer = srcDesc.GetConsumerName();
-
-                    ForEachTopicPartition(srcDesc, partitionsSets, [&, taskId = task.GetId()](const TTopic& topic, const ui64 partition) {
-                        auto& topicInfo = srcMapping[topic];
-                        topicInfo.PartitionsMapping.emplace(partition, TTaskSource{ taskId, inputIndex, consumer });
-                    });
+                if (IsTopicInput(task.GetInputs(inputIndex))) {
+                    ForEachInputPartition(
+                        task, inputIndex, srcProducers, /* previous */ true, [&](const TTopic& topic, ui64 partition, const TString& consumer) {
+                            srcMapping[topic].PartitionsMapping.emplace(partition, TTaskSource{ task.GetId(), inputIndex, consumer });
+                        });
                 }
             }
         }
@@ -483,8 +625,9 @@ private:
         return srcMapping;
     }
 
-    void BuildSourcesContinuation(const TGraphStateInfo& src, const TGraphStateInfo& dst) {
-        auto srcMapping = BuildScrInputMapping(src);
+    void BuildSourcesContinuation(
+        const TGraphStateInfo& src, const TGraphStateInfo& dst, const TProducers& srcProducers, const TProducers& dstProducers) {
+        auto srcMapping = BuildSrcInputMapping(src, srcProducers);
 
         for (const auto& task : dst.GetGraph()->GetTasks()) {
             auto& taskPlan = Plan[task.GetId()];
@@ -492,48 +635,38 @@ private:
 
             bool foreignStatePlanInitted = false;
             for (size_t inputIndex = 0; inputIndex < task.InputsSize(); ++inputIndex) {
-                if (const auto& taskInput = task.GetInputs(inputIndex); IsTopicInput(taskInput)) {
-                    NYql::NPq::NProto::TDqPqTopicSource srcDesc;
-                    std::vector<NYql::NPq::TTopicPartitionsSet> partitionsSets;
-                    if (!ParseTopicInput(task, taskInput, inputIndex, Force, /* isSourceGraph */ false, srcDesc, partitionsSets, Issues)) {
-                        if (!Force) {
-                            Valid = false;
-                        }
-                        continue;
-                    }
-
-                    const auto& consumer = srcDesc.GetConsumerName();
-
+                if (IsTopicInput(task.GetInputs(inputIndex))) {
                     THashSet<TTaskSource, TTaskSource::THash> tasksSet;
-                    ForEachTopicPartition(srcDesc, partitionsSets, [&](const TTopic& topic, ui64 partition) {
-                        const auto mappingInfoIt = srcMapping.find(topic);
-                        if (mappingInfoIt == srcMapping.end()) {
-                            SourceError(TStringBuilder() << "Topic `" << srcDesc.GetTopicPath() << "` is not found in previous query",
-                                "Query will use fresh offsets for its partitions");
-                            return;
-                        }
-
-                        auto& mappingInfo = mappingInfoIt->second;
-                        mappingInfo.Used = true;
-
-                        auto [taskBegin, taskEnd] = mappingInfo.PartitionsMapping.equal_range(partition);
-                        if (taskBegin == taskEnd) {
-                            SourceError(TStringBuilder() << "Topic `" << srcDesc.GetTopicPath() << "` partition " << partition
-                                                         << " is not found in previous query", "Query will use fresh offsets for it");
-                        } else {
-                            if (std::distance(taskBegin, taskEnd) > 1) {
-                                SourceError(TStringBuilder() << "Topic `" << srcDesc.GetTopicPath() << "` partition " << partition
-                                                             << " has ambiguous offsets source in previous query checkpoint",
-                                    "Query will use minimum offset to avoid skipping data");
+                    ForEachInputPartition(
+                        task, inputIndex, dstProducers, /* previous */ false, [&](const TTopic& topic, ui64 partition, const TString& consumer) {
+                            const auto mappingInfoIt = srcMapping.find(topic);
+                            if (mappingInfoIt == srcMapping.end()) {
+                                SourceError(TStringBuilder() << "Topic `" << topic.TopicPath << "` is not found in previous query",
+                                    "Query will use fresh offsets for its partitions");
+                                return;
                             }
-                            for (; taskBegin != taskEnd; ++taskBegin) {
-                                if (consumer != taskBegin->second.Consumer) {
-                                    ChangedConsumers.emplace(task.GetId(), inputIndex);
+
+                            auto& mappingInfo = mappingInfoIt->second;
+                            mappingInfo.Used = true;
+
+                            auto [taskBegin, taskEnd] = mappingInfo.PartitionsMapping.equal_range(partition);
+                            if (taskBegin == taskEnd) {
+                                SourceError(TStringBuilder() << "Topic `" << topic.TopicPath << "` partition " << partition
+                                                             << " is not found in previous query", "Query will use fresh offsets for it");
+                            } else {
+                                if (std::distance(taskBegin, taskEnd) > 1) {
+                                    SourceError(TStringBuilder() << "Topic `" << topic.TopicPath << "` partition " << partition
+                                                                 << " has ambiguous offsets source in previous query checkpoint",
+                                        "Query will use minimum offset to avoid skipping data");
                                 }
-                                tasksSet.insert(taskBegin->second);
+                                for (; taskBegin != taskEnd; ++taskBegin) {
+                                    if (consumer != taskBegin->second.Consumer) {
+                                        ChangedConsumers.emplace(task.GetId(), inputIndex);
+                                    }
+                                    tasksSet.insert(taskBegin->second);
+                                }
                             }
-                        }
-                    });
+                        });
 
                     if (!tasksSet.empty()) {
                         if (!std::exchange(foreignStatePlanInitted, true)) {
@@ -1008,30 +1141,11 @@ private:
         return it->second;
     }
 
-    // Build topological tasks order, validate and propagate watermark availability
     void ValidateGraph() {
-        struct TDependencies {
-            size_t PendingParents = 0;
-            TVector<ui64> Children;
-        };
+        TaskOrder = BuildTaskOrder(Tasks);
+        YQL_ENSURE(TaskOrder.size() == Tasks.size(), "Missing task or cycle in history replay graph");
 
-        THashMap<ui64, TDependencies> dependencies;
-        dependencies.reserve(Tasks.size());
-        TaskOrder.reserve(Tasks.size());
-        for (const auto& [taskId, task] : Tasks) {
-            dependencies[taskId].PendingParents = task.Parents.size();
-
-            if (task.Parents.empty()) {
-                TaskOrder.push_back(taskId);
-            }
-
-            for (ui64 parentId : task.Parents) {
-                dependencies[parentId].Children.push_back(taskId);
-            }
-        }
-
-        for (size_t index = 0; index < TaskOrder.size(); ++index) {
-            const auto taskId = TaskOrder[index];
+        for (ui64 taskId : TaskOrder) {
             auto& task = Get(taskId);
 
             YQL_ENSURE(!task.Parents.empty() || std::any_of(task.Sources.begin(), task.Sources.end(), [](const auto& source) {
@@ -1047,15 +1161,7 @@ private:
 
             YQL_ENSURE(
                 !task.Info.Hopping || task.WatermarkAvailable, "History replay requires a watermark generator before each hopping operator");
-
-            for (ui64 childId : dependencies.at(taskId).Children) {
-                if (--dependencies.at(childId).PendingParents == 0) {
-                    TaskOrder.push_back(childId);
-                }
-            }
         }
-
-        Y_VALIDATE(TaskOrder.size() == Tasks.size(), "Cycle in history replay graph");
     }
 
     THashMap<ui64, TTask> Tasks;

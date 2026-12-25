@@ -1455,7 +1455,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
     // A lookup key of another type than its key column is cast to the column type when the cast keeps equality: an
     // integer to another integer, Utf8 to String. A value out of the range of the column must find no row, as a hash join
     // finds none. Other types fall back to a map join since a shuffle by different key types could lose matches.
-    // Below level 4 only the repeated columns can use checked casts.
+    // At level 3 a lookup chosen by the CBO can use checked casts only on repeated columns.
     Y_UNIT_TEST_TWIN(LookupJoinKeyTypes, CostBased) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
@@ -1569,11 +1569,9 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             {"no exact key", "l.id = r.id AND l.k64 = r.id", "r32", "JOIN", EPlan::CastLookup, R"([[0;[100]]])"},
             {"repeated keys agree out of Int32 range", "l.other64 = r.id AND l.k64 = r.id", "r32", "LEFT JOIN", EPlan::CastLookup,
              R"([[0;[100]];[1;#];[2;#];[3;#];[4;#];[5;#];[6;#];[7;#];[8;#];[9;#]])"},
-            {"compare Double with checked probe", "l.kd = r.id AND l.k64 = r.id", "r32", "JOIN", EPlan::CastLookup,
+            {"Double alongside a castable key", "l.kd = r.id AND l.k64 = r.id", "r32", "JOIN", EPlan::Broadcast,
              R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
-            {"compare Double with exact probe", "l.kd = r.id AND l.k32 = r.id", "r32", "JOIN", EPlan::Lookup,
-             R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
-            {"Int64 not exactly representable in Double", "l.kd = r.id AND l.k64 = r.id", "r64", "JOIN", EPlan::Broadcast,
+            {"Double alongside an exact key", "l.k32 = r.id AND l.kd = r.id", "r32", "JOIN", EPlan::Broadcast,
              R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
             {"unrelated residual", "l.k64 = r.id AND l.k32 = r.v", "r64", "JOIN", mixedResidualPlan, "[]"},
             {"repeated probe and mixed residual", "l.k64 = r.id AND l.other64 = r.id AND l.k32 = r.v", "r64", "JOIN", mixedResidualPlan, "[]"},

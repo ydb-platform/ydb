@@ -137,66 +137,37 @@ bool PrepareProbeTypes(const IOperator& leftInput, const IOperator& rightInput, 
     return true;
 }
 
-// Ordered by preference for the value that supplies the storage key.
-enum class EKeyUse { Unsupported, CompareOnly, Cast, Exact };
-
-EKeyUse MatchKeyType(const TTypeAnnotationNode* type, const TTypeAnnotationNode* target, bool allowCast) {
-    if (!type || !target) {
-        return EKeyUse::Unsupported;
-    }
-    if (type == target) {
-        return EKeyUse::Exact;
-    }
-    if (!allowCast) {
-        return EKeyUse::Unsupported;
-    }
-    if (IsLookupKeyTypeCastable(type, target)) {
-        return EKeyUse::Cast;
-    }
-    // Double can compare every Int32 exactly, but converting 2.5 to an Int32 probe could introduce a match.
-    if (type->GetKind() == ETypeAnnotationKind::Data && target->GetKind() == ETypeAnnotationKind::Data
-        && IsDataTypeFloat(type->Cast<TDataExprType>()->GetSlot()) && IsDataTypeIntegral(target->Cast<TDataExprType>()->GetSlot())
-        && CastResult<true>(target, type) == NYql::NUdf::ECastOptions::Complete) {
-        return EKeyUse::CompareOnly;
-    }
-    return EKeyUse::Unsupported;
-}
-
 bool SelectLookupKeys(const IOperator& leftInput, const IOperator& rightInput, TKeyMatch& keys, bool allowCast, TExprContext& ctx) {
-    const auto prepare = [&](TVector<TLookupKey>& group, bool needsProbe) {
-        for (auto& key : group) {
+    const auto leftType = [&](TInfoUnitId id) {
+        return StripOptional(leftInput.GetIUType(id, ctx));
+    };
+    for (auto* group : {&keys.LookupKeys, &keys.PrefixKeys, &keys.ResidualKeys}) {
+        for (auto& key : *group) {
             const auto* target = StripOptional(rightInput.GetIUType(key.RightIU, ctx));
+            const auto* probeType = leftType(key.LeftIU);
             // For level 3 CBO lookups only the repeated column can use a checked cast.
             const bool canCast = allowCast || !key.EqualLeftKeys.empty();
-            const auto match = [&](TInfoUnitId id) {
-                return MatchKeyType(StripOptional(leftInput.GetIUType(id, ctx)), target, canCast);
-            };
-            auto best = match(key.LeftIU);
-            if (best == EKeyUse::Unsupported) {
+            if (!IsLookupKeyTypeCastable(probeType, target) || (!canCast && probeType != target)) {
                 return false;
             }
+
+            // Prefer a value of the storage type, whichever equality came first.
             for (auto& other : key.EqualLeftKeys) {
-                const auto candidate = match(other);
-                if (candidate == EKeyUse::Unsupported) {
+                const auto* otherType = leftType(other);
+                if (!IsLookupKeyTypeCastable(otherType, target)) {
                     return false;
                 }
-                if (candidate > best) {
+                if (probeType != target && otherType == target) {
                     std::swap(key.LeftIU, other);
-                    best = candidate;
+                    probeType = otherType;
                 }
             }
-            // Only a repeated equality on a point or fetched column can rely entirely on comparisons.
-            if (best == EKeyUse::CompareOnly && (needsProbe || key.EqualLeftKeys.empty())) {
-                return false;
-            }
-            if (best == EKeyUse::Cast) {
+            if (probeType != target) {
                 key.CastTo = target;
             }
         }
-        return true;
-    };
-    return prepare(keys.LookupKeys, /*needsProbe=*/true) && prepare(keys.PrefixKeys, /*needsProbe=*/false)
-        && prepare(keys.ResidualKeys, /*needsProbe=*/false);
+    }
+    return true;
 }
 
 // A null lookup component skips the probe but preserves the left row for Left and LeftOnly.

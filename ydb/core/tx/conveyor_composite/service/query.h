@@ -19,10 +19,12 @@
 
 namespace NKikimr::NConveyorComposite {
 
+    class TSchedulerQueryState;
+
     struct TDrainContext {
         TMonotonic Now;
-        TMonotonic AverageWakeUpDeadline;
-        THashSet<TSchedulerQueryIdentity> RetryQueries;
+        std::optional<TMonotonic> AverageWakeUpDeadline;
+        std::vector<const TSchedulerQueryState*> RetryQueries;
     };
 
     struct TSchedulableWorkControl;
@@ -55,7 +57,10 @@ namespace NKikimr::NConveyorComposite {
         explicit operator bool() const;
     };
 
-    using TTryStartResult = std::variant<TSchedulerLease, TMonotonic>;
+    // TSchedulerLease — execution started.
+    // TMonotonic — HDRF throttled the query. Retry at this time.
+    // std::monostate — no free local slot. No new retry timer.
+    using TTryStartResult = std::variant<TSchedulerLease, TMonotonic, std::monostate>;
 
     class TSchedulableWorkState {
     private:
@@ -68,7 +73,7 @@ namespace NKikimr::NConveyorComposite {
         ui64 GetCount(ESchedulableWorkStatus status) const;
         void IncreaseCapacity(ui64 workersCount, NYql::NDq::IDqSchedulableWorkFactory& factory);
         void DecreaseCapacity(ui64 workersCount);
-        void ForcedUpdateWorkCapacity(ui64 workersCount, NYql::NDq::IDqSchedulableWorkFactory& factory);
+        void UpdateWorkCapacity(ui64 workersCount, NYql::NDq::IDqSchedulableWorkFactory& factory);
 
     public:
         TSchedulableWorkState();
@@ -78,7 +83,7 @@ namespace NKikimr::NConveyorComposite {
         TSchedulableWorkState& operator=(TSchedulableWorkState&&) noexcept;
         ~TSchedulableWorkState();
 
-        TTryStartResult TryStart(TMonotonic now);
+        TTryStartResult TryStart(TMonotonic now, ui64 cpuCount);
         void PrepareForRemoval();
     };
 
@@ -98,7 +103,8 @@ namespace NKikimr::NConveyorComposite {
         void RegisterProcess();
         void UnregisterProcess();
         void PrepareWorkCapacity(ui64 cpuCount);
-        void ApplyWorkCapacity();
+        // False while live leases prevent shrinking to CpuCount.
+        bool ApplyWorkCapacity();
         TTryStartResult TryStart(TMonotonic now);
         void PrepareForRemoval();
 
@@ -112,6 +118,7 @@ namespace NKikimr::NConveyorComposite {
     class TQueryRegistry {
     private:
         THashMap<TSchedulerQueryIdentity, TSchedulerQueryState> Queries;
+        THashSet<TSchedulerQueryIdentity> PendingShrink;
 
     public:
         TQueryRegistry();
@@ -128,6 +135,7 @@ namespace NKikimr::NConveyorComposite {
             return Queries | std::views::keys;
         }
 
+        void ApplyPendingCapacity();
         TMonotonic GetAverageWakeUpDeadline(TMonotonic now) const;
         TSchedulerQueryState& GetStateVerified(const TSchedulerQueryIdentity& identity);
         const TSchedulerQueryState& GetStateVerified(const TSchedulerQueryIdentity& identity) const;

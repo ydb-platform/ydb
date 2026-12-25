@@ -67,7 +67,6 @@ WHERE )__" ATTRS_KEYS_PARAM R"__(;
 
 SELECT
     CreatedTimestamp,
-    TopicCreated,
     CASE
         WHEN Tags IS NULL OR Tags = CAST("" AS Utf8) THEN CAST("{}" AS Utf8)
         ELSE Tags

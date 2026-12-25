@@ -33,7 +33,6 @@ SRCS(
     node_tracker.cpp
     proxy_actor.cpp
     purge_queue.cpp
-    queue_leader.cpp
     receive_message.cpp
     schema.cpp
     sha256.cpp

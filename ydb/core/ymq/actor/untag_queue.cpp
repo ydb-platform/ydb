@@ -149,8 +149,7 @@ private:
                 updated = parser.TryNextRow() && YqlBool(parser.ColumnParser("updated"));
             }
             if (updated) {
-                RLOG_SQS_DEBUG("Sending clear attributes cache event for queue [" << UserName_ << "/" << GetQueueName() << "]");
-                Send(QueueLeader_, MakeHolder<TSqsEvents::TEvClearQueueAttributesCache>());
+                ClearQueueAttributesCache();
             } else {
                 auto message = "Untag queue query failed, conflicting query in parallel";
                 RLOG_SQS_ERROR(message << ": " << record);

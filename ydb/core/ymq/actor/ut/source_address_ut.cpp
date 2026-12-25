@@ -169,7 +169,6 @@ private:
                 configuration->QueueExists = true;
                 configuration->RootUrl = "http://localhost:8771";
                 configuration->SchemeCache = EdgeActor_;
-                configuration->QueueLeader = EdgeActor_;
                 configuration->TablesFormat = 1;
                 configuration->QueueVersion = 1;
                 configuration->Shards = 1;

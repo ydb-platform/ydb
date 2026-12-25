@@ -28,6 +28,7 @@
 #include <util/generic/ptr.h>
 
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 
@@ -78,7 +79,7 @@ struct TSqsEvents {
         EvGetLeaderNodeForQueueRequest,
         EvGetLeaderNodeForQueueResponse,
 
-        EvQueueLeaderDecRef,
+        EvQueueLeaderDecRef, // not used
 
         EvGetQueueId,
         EvQueueId,
@@ -136,7 +137,7 @@ struct TSqsEvents {
         EvForceReloadState,
         EvReloadStateRequest,
         EvReloadStateResponse,
-        EvLeaderStarted,
+        EvLeaderStarted, // not used
 
         EvActionCounterChanged, // not used
         EvLocalCounterChanged, // not used
@@ -173,9 +174,8 @@ struct TSqsEvents {
         ui64 Flags = 0;
 
         enum EFlags {
-            NeedQueueLeader = 1,
-            NeedQueueAttributes = NeedQueueLeader | 2, // attributes are stored in leader actor, so, when you need attributes, you need leader
-            NeedQueueTags = NeedQueueLeader | 4,       // same for tags
+            NeedQueueAttributes = 1,
+            NeedQueueTags = 2,
         };
 
         TEvGetConfiguration() = default;
@@ -201,13 +201,12 @@ struct TSqsEvents {
             , Flags(flags)
         { }
 
-        // The flags are composite, so all the bits must be compared.
         bool AreQueueAttributesNeeded() const {
-            return (Flags & NeedQueueAttributes) == NeedQueueAttributes;
+            return Flags & NeedQueueAttributes;
         }
 
         bool AreQueueTagsNeeded() const {
-            return (Flags & NeedQueueTags) == NeedQueueTags;
+            return Flags & NeedQueueTags;
         }
     };
 
@@ -243,7 +242,7 @@ struct TSqsEvents {
         ui64 Shards = 1;
         bool Fifo = false;
         TMaybe<TQueueAttributes> QueueAttributes;
-        TMaybe<NJson::TJsonMap> QueueTags;
+        std::shared_ptr<const NJson::TJsonMap> QueueTags;
         TIntrusivePtr<TQuoterResourcesForActions> QuoterResources;
         bool TopicCreated = false;
 
@@ -255,10 +254,17 @@ struct TSqsEvents {
         // Common info
         TString RootUrl;
         TActorId SchemeCache;
-        TActorId QueueLeader;
     };
 
     struct TEvClearQueueAttributesCache : public NActors::TEventLocal<TEvClearQueueAttributesCache, EvClearQueueAttributesCache> {
+        TEvClearQueueAttributesCache(TString userName, TString queueName)
+            : UserName(std::move(userName))
+            , QueueName(std::move(queueName))
+        {
+        }
+
+        TString UserName;
+        TString QueueName;
     };
 
     struct TEvExecuted : public NActors::TEventPB<TEvExecuted, NKikimrTxUserProxy::TEvProposeTransactionStatus, EvExecuted> {
@@ -492,9 +498,6 @@ struct TSqsEvents {
             , Status(error)
         {
         }
-    };
-
-    struct TEvQueueLeaderDecRef : public NActors::TEventLocal<TEvQueueLeaderDecRef, EvQueueLeaderDecRef> {
     };
 
     struct TEvGetQueueId : public NActors::TEventLocal<TEvGetQueueId, EvGetQueueId> {
@@ -762,9 +765,6 @@ struct TSqsEvents {
         ui64 SubscriptionId;
         ui32 NodeId;
         bool Disconnected;
-    };
-
-    struct TEvLeaderStarted : public NActors::TEventLocal<TEvLeaderStarted, EvLeaderStarted> {
     };
 };
 

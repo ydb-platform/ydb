@@ -585,8 +585,6 @@ struct TQueueCounters : public TAtomicRefCount<TQueueCounters> {
     TLazyCachedCounter RequestTimeouts; // Requests that weren't processed in 10 minutes. They are almost sure hanged.
     TLazyCachedCounter request_timeouts_count_per_second; // Requests that weren't processed in 10 minutes. They are almost sure hanged.
     TLazyCachedCounter RequestsThrottled; // Request that ended with ThrottlingException
-    TLazyCachedCounter QueueMasterStartProblems; // TODO: remove after migration
-    TLazyCachedCounter QueueLeaderStartProblems; // Critical problems during leader start.
 
     TLazyCachedCounter MessagesPurged;
     TLazyCachedCounter purged_count_per_second;
@@ -840,9 +838,6 @@ struct TMonitoringCounters : public TAtomicRefCount<TMonitoringCounters> {
     TLazyCachedCounter CleanupRemovedQueuesRows;
     TLazyCachedCounter CleanupRemovedQueuesErrors;
 
-    TLazyCachedCounter LocalLeaderStartInflight;
-    TLazyCachedCounter LocalLeaderStartQueue;
-    TLazyCachedHistogram LocalLeaderStartAwaitMs;
 
     TMonitoringCounters(const NKikimrConfig::TSqsConfig& config, const TIntrusivePtr<::NMonitoring::TDynamicCounters>& monitoringCounters)
         : MonitoringCounters(monitoringCounters)

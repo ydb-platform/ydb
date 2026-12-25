@@ -524,12 +524,12 @@ protected:
         AuditLogEntryImpl(requestId, error);
     }
 
+    void ClearQueueAttributesCache() {
+        RLOG_SQS_DEBUG("Sending clear attributes cache event for queue [" << UserName_ << "/" << GetQueueName() << "]");
+        this->Send(MakeSqsServiceID(this->SelfId().NodeId()), NActors::NewEvent<TSqsEvents::TEvClearQueueAttributesCache>(UserName_, GetQueueName()));
+    }
+
     void PassAway() {
-        if (TProxyActor::NeedCreateProxyActor(Action_)) {
-            if (TString queueName = GetQueueName()) {
-                this->Send(MakeSqsServiceID(this->SelfId().NodeId()), new TSqsEvents::TEvQueueLeaderDecRef());
-            }
-        }
         if (StartRequestWasCalled_ != FinishRequestWasCalled_) {
             RLOG_SQS_WARN("Start/Finish calls inconsistency. Start: " << StartRequestWasCalled_ << ", Finish: " << FinishRequestWasCalled_);
         }
@@ -759,12 +759,13 @@ private:
         Shards_   = ev->Get()->Shards;
         IsFifo_ = ev->Get()->Fifo;
         QueueAttributes_ = std::move(ev->Get()->QueueAttributes);
-        QueueTags_ = std::move(ev->Get()->QueueTags);
+        if (ev->Get()->QueueTags) {
+            QueueTags_ = *ev->Get()->QueueTags;
+        }
         SchemeCache_ = ev->Get()->SchemeCache;
         SqsCoreCounters_ = std::move(ev->Get()->SqsCoreCounters);
         QueueCounters_ = std::move(ev->Get()->QueueCounters);
         UserCounters_ = std::move(ev->Get()->UserCounters);
-        QueueLeader_ = ev->Get()->QueueLeader;
         QuoterResources_ = std::move(ev->Get()->QuoterResources);
         TopicCreated_ = ev->Get()->TopicCreated;
 
@@ -1041,7 +1042,6 @@ protected:
     TMaybe<NJson::TJsonMap> QueueTags_;
     NKikimrClient::TSqsResponse Response_;
     TActorId SchemeCache_;
-    TActorId QueueLeader_;
     bool StartRequestWasCalled_ = false;
     bool FinishRequestWasCalled_ = false;
     TInstant QuotaRequestTs_;

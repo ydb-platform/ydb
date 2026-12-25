@@ -58,11 +58,6 @@ namespace NKikimr::NSQS {
                 return *this;
             }
 
-            TRowBuilder& Uint32(const TString& name, ui32 value) {
-                AddValue(name, Ydb::Type::UINT32)->set_uint32_value(value);
-                return *this;
-            }
-
             TRowBuilder& Uint64(const TString& name, ui64 value) {
                 AddValue(name, Ydb::Type::UINT64)->set_uint64_value(value);
                 return *this;
@@ -86,11 +81,40 @@ namespace NKikimr::NSQS {
         };
 
         struct TQueueState {
-            bool TopicCreated = false;
+            Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::SUCCESS;
+            bool HasAttributes = true;
+            ui64 VisibilityTimeoutMs = 30000;
             size_t AttributesReads = 0;
+            bool HoldResponses = false;
+            TVector<TActorId> HeldRequests;
         };
 
-        // Answers the queries of the queue leader, fails all the others.
+        THolder<NKqp::TEvKqp::TEvQueryResponse> MakeAttributesResponse(const TQueueState& state) {
+            auto response = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
+            auto& record = response->Record;
+            record.SetYdbStatus(state.Status);
+            if (state.Status != Ydb::StatusIds::SUCCESS) {
+                return response;
+            }
+            auto* attributes = record.MutableResponse()->AddYdbResults();
+            if (state.HasAttributes) {
+                TRowBuilder(attributes)
+                    .Bool("ContentBasedDeduplication", false)
+                    .Uint64("DelaySeconds", 0)
+                    .Bool("FifoQueue", false)
+                    .Uint64("MaximumMessageSize", 1024)
+                    .Uint64("MessageRetentionPeriod", 60000)
+                    .Uint64("ReceiveMessageWaitTime", 0)
+                    .Uint64("VisibilityTimeout", state.VisibilityTimeoutMs)
+                    .Uint64("ShowDetailedCountersDeadline", 0);
+            }
+            TRowBuilder(record.MutableResponse()->AddYdbResults())
+                .Uint64("CreatedTimestamp", 0)
+                .Utf8("Tags", R"({"key":"value"})");
+            return response;
+        }
+
+        // Answers the queries of queue attributes, fails all the others.
         class TKqpMock final: public NActors::TActor<TKqpMock> {
         public:
             explicit TKqpMock(TQueueState* state)
@@ -108,35 +132,18 @@ namespace NKikimr::NSQS {
 
             void Handle(NKqp::TEvKqp::TEvQueryRequest::TPtr& ev) {
                 const TString query = ev->Get()->Record.GetRequest().GetQuery();
-                auto response = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
-                auto& record = response->Record;
-                record.SetYdbStatus(Ydb::StatusIds::SUCCESS);
-                if (query.Contains("ShowDetailedCountersDeadline")) {
-                    ++State_->AttributesReads;
-                    TRowBuilder(record.MutableResponse()->AddYdbResults())
-                        .Bool("ContentBasedDeduplication", false)
-                        .Uint64("DelaySeconds", 0)
-                        .Bool("FifoQueue", false)
-                        .Uint64("MaximumMessageSize", 1024)
-                        .Uint64("MessageRetentionPeriod", 60000)
-                        .Uint64("ReceiveMessageWaitTime", 0)
-                        .Uint64("VisibilityTimeout", 30000)
-                        .Uint64("ShowDetailedCountersDeadline", 0);
-                    TRowBuilder(record.MutableResponse()->AddYdbResults())
-                        .Uint64("CreatedTimestamp", 0)
-                        .Bool("TopicCreated", State_->TopicCreated)
-                        .Utf8("Tags", R"({"key":"value"})");
-                } else if (query.Contains("Partitions,") && !query.Contains("BATCH_SIZE")) {
-                    TRowBuilder(record.MutableResponse()->AddYdbResults())
-                        .Bool("FifoQueue", false)
-                        .Bool("TopicCreated", State_->TopicCreated)
-                        .Uint64("Shards", 1)
-                        .Uint64("Version", QueueVersion)
-                        .Uint32("TablesFormat", 1);
-                } else {
-                    record.SetYdbStatus(Ydb::StatusIds::GENERIC_ERROR);
+                if (!query.Contains("ShowDetailedCountersDeadline")) {
+                    auto response = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
+                    response->Record.SetYdbStatus(Ydb::StatusIds::GENERIC_ERROR);
+                    Send(ev->Sender, response.Release());
+                    return;
                 }
-                Send(ev->Sender, response.Release());
+                ++State_->AttributesReads;
+                if (State_->HoldResponses) {
+                    State_->HeldRequests.push_back(ev->Sender);
+                } else {
+                    Send(ev->Sender, MakeAttributesResponse(*State_).Release());
+                }
             }
 
             TQueueState* State_;
@@ -158,28 +165,50 @@ namespace NKikimr::NSQS {
                 UNIT_ASSERT(Runtime.DispatchEvents(options, TDuration::Seconds(10)));
             }
 
-            void SendQueuesList(bool topicCreated) {
+            void SendQueuesList(bool topicCreated = true, ui64 version = QueueVersion, ui32 tablesFormat = 1) {
                 auto list = MakeHolder<TSqsEvents::TEvQueuesList>();
                 auto& queue = list->SortedQueues.emplace_back();
                 queue.UserName = UserName;
                 queue.QueueName = QueueName;
                 queue.CustomName = QueueName;
-                queue.TablesFormat = 1;
-                queue.Version = QueueVersion;
+                queue.TablesFormat = tablesFormat;
+                queue.LeaderTabletId = 72075186224037888;
+                queue.Version = version;
                 queue.ShardsCount = 1;
                 queue.TopicCreated = topicCreated;
                 Runtime.Send(new IEventHandle(Service, Runtime.AllocateEdgeActor(), list.Release()));
             }
 
-            THolder<TSqsEvents::TEvConfiguration> GetConfiguration(ui64 flags) {
+            TActorId RequestConfiguration(ui64 flags) {
                 const auto edge = Runtime.AllocateEdgeActor();
                 Runtime.Send(new IEventHandle(Service, edge, new TSqsEvents::TEvGetConfiguration("request", UserName, QueueName, flags)));
+                return edge;
+            }
+
+            THolder<TSqsEvents::TEvConfiguration> GrabConfiguration(const TActorId& edge) {
                 auto ev = Runtime.GrabEdgeEvent<TSqsEvents::TEvConfiguration>(edge, TDuration::Seconds(10));
                 UNIT_ASSERT(ev);
-                auto configuration = ev->Release();
+                return ev->Release();
+            }
+
+            THolder<TSqsEvents::TEvConfiguration> GetConfiguration(ui64 flags) {
+                auto configuration = GrabConfiguration(RequestConfiguration(flags));
                 UNIT_ASSERT(!configuration->Fail);
                 UNIT_ASSERT(configuration->QueueExists);
                 return configuration;
+            }
+
+            void WaitHeldRequests(size_t count) {
+                NActors::TDispatchOptions options;
+                options.CustomFinalCondition = [&] {
+                    return State.HeldRequests.size() >= count;
+                };
+                UNIT_ASSERT(Runtime.DispatchEvents(options, TDuration::Seconds(10)));
+                UNIT_ASSERT_VALUES_EQUAL(State.HeldRequests.size(), count);
+            }
+
+            void ClearCache() {
+                Runtime.Send(new IEventHandle(Service, Runtime.AllocateEdgeActor(), new TSqsEvents::TEvClearQueueAttributesCache(UserName, QueueName)));
             }
 
             NActors::TTestBasicRuntime Runtime;
@@ -202,19 +231,6 @@ namespace NKikimr::NSQS {
     } // namespace
 
     Y_UNIT_TEST_SUITE(QueueConfiguration) {
-        Y_UNIT_TEST(FlagsAreComposite) {
-            const auto check = [](ui64 flags, bool attributes, bool tags) {
-                const TSqsEvents::TEvGetConfiguration request("request", UserName, QueueName, flags);
-                UNIT_ASSERT_VALUES_EQUAL_C(request.AreQueueAttributesNeeded(), attributes, flags);
-                UNIT_ASSERT_VALUES_EQUAL_C(request.AreQueueTagsNeeded(), tags, flags);
-            };
-            check(0, false, false);
-            check(EFlags::NeedQueueLeader, false, false);
-            check(EFlags::NeedQueueAttributes, true, false);
-            check(EFlags::NeedQueueTags, false, true);
-            check(static_cast<ui64>(EFlags::NeedQueueAttributes) | EFlags::NeedQueueTags, true, true);
-        }
-
         Y_UNIT_TEST(QueueActionsRequestAttributesAndTags) {
 #define CHECK_ACTION(action)                                                                         \
     {                                                                                                \
@@ -232,10 +248,10 @@ namespace NKikimr::NSQS {
 #undef CHECK_ACTION
         }
 
-        Y_UNIT_TEST_F(LeaderReturnsOnlyRequestedData, TServiceFixture) {
-            SendQueuesList(true);
+        Y_UNIT_TEST_F(ReturnsOnlyRequestedData, TServiceFixture) {
+            SendQueuesList();
 
-            auto configuration = GetConfiguration(EFlags::NeedQueueLeader);
+            auto configuration = GetConfiguration(0);
             UNIT_ASSERT(!configuration->QueueAttributes);
             UNIT_ASSERT(!configuration->QueueTags);
             UNIT_ASSERT_VALUES_EQUAL(State.AttributesReads, 0);
@@ -254,6 +270,95 @@ namespace NKikimr::NSQS {
             UNIT_ASSERT_VALUES_EQUAL(State.AttributesReads, 1);
         }
 
+        Y_UNIT_TEST_F(ConcurrentRequestsShareOneRead, TServiceFixture) {
+            SendQueuesList();
+            State.HoldResponses = true;
+            const auto edge1 = RequestConfiguration(EFlags::NeedQueueAttributes);
+            const auto edge2 = RequestConfiguration(EFlags::NeedQueueTags);
+            WaitHeldRequests(1);
+            Runtime.Send(new IEventHandle(State.HeldRequests[0], TActorId(), MakeAttributesResponse(State).Release()));
+            UNIT_ASSERT(GrabConfiguration(edge1)->QueueAttributes);
+            UNIT_ASSERT(GrabConfiguration(edge2)->QueueTags);
+            UNIT_ASSERT_VALUES_EQUAL(State.AttributesReads, 1);
+        }
+
+        Y_UNIT_TEST_F(CacheIsClearedAfterChange, TServiceFixture) {
+            SendQueuesList();
+            UNIT_ASSERT_VALUES_EQUAL(GetConfiguration(EFlags::NeedQueueAttributes)->QueueAttributes->VisibilityTimeout, TDuration::Seconds(30));
+
+            State.VisibilityTimeoutMs = 45000;
+            ClearCache();
+            UNIT_ASSERT_VALUES_EQUAL(GetConfiguration(EFlags::NeedQueueAttributes)->QueueAttributes->VisibilityTimeout, TDuration::Seconds(45));
+            UNIT_ASSERT_VALUES_EQUAL(State.AttributesReads, 2);
+        }
+
+        Y_UNIT_TEST_F(ChangeDuringReadIsNotLost, TServiceFixture) {
+            SendQueuesList();
+            State.HoldResponses = true;
+            const auto edge = RequestConfiguration(EFlags::NeedQueueAttributes);
+            WaitHeldRequests(1);
+            auto obsoleteResponse = MakeAttributesResponse(State);
+
+            State.VisibilityTimeoutMs = 45000;
+            ClearCache();
+            Runtime.Send(new IEventHandle(State.HeldRequests[0], TActorId(), obsoleteResponse.Release()));
+            WaitHeldRequests(2);
+            Runtime.Send(new IEventHandle(State.HeldRequests[1], TActorId(), MakeAttributesResponse(State).Release()));
+            UNIT_ASSERT_VALUES_EQUAL(GrabConfiguration(edge)->QueueAttributes->VisibilityTimeout, TDuration::Seconds(45));
+        }
+
+        Y_UNIT_TEST_F(RecreatedQueue, TServiceFixture) {
+            SendQueuesList();
+            State.HoldResponses = true;
+            const auto edge = RequestConfiguration(EFlags::NeedQueueAttributes);
+            WaitHeldRequests(1);
+
+            // the waiting request moves to the new queue
+            SendQueuesList(true, QueueVersion + 1);
+            WaitHeldRequests(2);
+            Runtime.Send(new IEventHandle(State.HeldRequests[1], TActorId(), MakeAttributesResponse(State).Release()));
+            const auto configuration = GrabConfiguration(edge);
+            UNIT_ASSERT(configuration->QueueAttributes);
+            UNIT_ASSERT_VALUES_EQUAL(configuration->QueueVersion, QueueVersion + 1);
+
+            // the answer for the old queue does not affect the new one
+            State.VisibilityTimeoutMs = 45000;
+            Runtime.Send(new IEventHandle(State.HeldRequests[0], TActorId(), MakeAttributesResponse(State).Release()));
+            UNIT_ASSERT_VALUES_EQUAL(GetConfiguration(EFlags::NeedQueueAttributes)->QueueAttributes->VisibilityTimeout, TDuration::Seconds(30));
+        }
+
+        Y_UNIT_TEST_F(RemovedQueue, TServiceFixture) {
+            SendQueuesList();
+            State.HoldResponses = true;
+            const auto edge = RequestConfiguration(EFlags::NeedQueueAttributes);
+            WaitHeldRequests(1);
+            Runtime.Send(new IEventHandle(Service, Runtime.AllocateEdgeActor(), new TSqsEvents::TEvQueuesList()));
+            const auto configuration = GrabConfiguration(edge);
+            UNIT_ASSERT(!configuration->Fail);
+            UNIT_ASSERT(!configuration->QueueExists);
+        }
+
+        Y_UNIT_TEST_F(FailedReadOfAttributes, TServiceFixture) {
+            const auto check = [&](ui32 tablesFormat, Ydb::StatusIds::StatusCode status, bool hasAttributes, bool queueExists) {
+                static ui64 version = QueueVersion;
+                SendQueuesList(true, ++version, tablesFormat);
+                State.Status = status;
+                State.HasAttributes = hasAttributes;
+                const auto configuration = GrabConfiguration(RequestConfiguration(EFlags::NeedQueueAttributes));
+                UNIT_ASSERT_VALUES_EQUAL(configuration->Fail, queueExists);
+                UNIT_ASSERT_VALUES_EQUAL(configuration->QueueExists, queueExists);
+            };
+            check(1, Ydb::StatusIds::GENERIC_ERROR, true, true);
+            check(1, Ydb::StatusIds::SCHEME_ERROR, true, true); // common tables are always expected to exist
+            check(1, Ydb::StatusIds::SUCCESS, false, false);
+            check(0, Ydb::StatusIds::GENERIC_ERROR, true, true);
+            check(0, Ydb::StatusIds::SCHEME_ERROR, true, false); // the tables of the queue are deleted together with it
+
+            // errors are not cached
+            State.Status = Ydb::StatusIds::SUCCESS;
+            UNIT_ASSERT(GetConfiguration(EFlags::NeedQueueAttributes)->QueueAttributes);
+        }
+
         Y_UNIT_TEST_F(TopicCreatedByAnotherNode, TServiceFixture) {
             const ui64 allFlags = static_cast<ui64>(EFlags::NeedQueueAttributes) | EFlags::NeedQueueTags;
 
@@ -261,7 +366,6 @@ namespace NKikimr::NSQS {
             UNIT_ASSERT(!GetConfiguration(0)->TopicCreated);
             UNIT_ASSERT(!GetConfiguration(allFlags)->TopicCreated);
 
-            State.TopicCreated = true;
             SendQueuesList(true);
             UNIT_ASSERT(GetConfiguration(0)->TopicCreated);
             UNIT_ASSERT(GetConfiguration(allFlags)->TopicCreated);
@@ -269,6 +373,34 @@ namespace NKikimr::NSQS {
             // a list that was read before the topic creation
             SendQueuesList(false);
             UNIT_ASSERT(GetConfiguration(0)->TopicCreated);
+        }
+
+        Y_UNIT_TEST_F(QueueQuoterResources, TServiceFixture) {
+            auto& quoting = *Runtime.GetAppData().SqsConfig.MutableQuotingConfig();
+            quoting.SetEnableQuoting(true);
+            auto& rates = *quoting.MutableLocalRateLimiterConfig()->MutableRates();
+            rates.SetStdSendMessageRate(10);
+            rates.SetStdReceiveMessageRate(20);
+            rates.SetStdDeleteMessageRate(30);
+            rates.SetStdChangeMessageVisibilityRate(40);
+            rates.SetCreateObjectsRate(1);
+            rates.SetDeleteObjectsRate(1);
+            rates.SetOtherRequestsRate(1);
+            SendQueuesList();
+
+            const auto configuration = GetConfiguration(EFlags::NeedQueueAttributes);
+            UNIT_ASSERT(configuration->QuoterResources);
+            const auto& resources = configuration->QuoterResources->ActionsResources;
+            for (const auto action : {EAction::SendMessage, EAction::SendMessageBatch, EAction::ReceiveMessage, EAction::DeleteMessage,
+                    EAction::DeleteMessageBatch, EAction::ChangeMessageVisibility, EAction::ChangeMessageVisibilityBatch}) {
+                UNIT_ASSERT_C(resources.contains(action), action);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(resources.at(EAction::SendMessage).ResourceId, resources.at(EAction::SendMessageBatch).ResourceId);
+            UNIT_ASSERT_VALUES_UNEQUAL(resources.at(EAction::SendMessage).ResourceId, resources.at(EAction::ReceiveMessage).ResourceId);
+
+            // the limits do not change while the queue is served by the node
+            const auto next = GetConfiguration(EFlags::NeedQueueAttributes);
+            UNIT_ASSERT_VALUES_EQUAL(next->QuoterResources->ActionsResources.at(EAction::SendMessage).ResourceId, resources.at(EAction::SendMessage).ResourceId);
         }
     } // Y_UNIT_TEST_SUITE(QueueConfiguration)
 

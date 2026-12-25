@@ -2,7 +2,6 @@
 #include "executor.h"
 #include "log.h"
 #include "service.h"
-#include "queue_leader.h"
 #include "params.h"
 #include "proxy_service.h"
 #include "serviceid.h"

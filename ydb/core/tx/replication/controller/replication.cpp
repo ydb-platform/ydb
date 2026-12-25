@@ -274,12 +274,13 @@ class TReplication::TImpl: public TLagProvider {
         }
 
         const bool paused = SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused);
-        if (paused) {
+        const bool suspended = paused || State == EState::Error;
+        if (suspended) {
             SchemaSync.CdcJoinPending = false;
         }
         const bool needsCdc = !CdcChildren.empty() || SchemaSync.CdcJoinPending;
         const bool registerCdc = request.CdcOwner && SchemaSync.RegisteredCdc != needsCdc;
-        if (!registerCdc && (paused || !YdbProxy)) {
+        if (!registerCdc && (suspended || !YdbProxy)) {
             return;
         }
 
@@ -484,6 +485,10 @@ public:
                 }
             }
             return ProgressTargets(ctx);
+        }
+
+        if (State == EState::Error && IsSchemaSync(Config)) {
+            return ProgressSchemaSync(ctx);
         }
 
         // An outstanding registration must be cleared even if source credentials cannot be resolved.

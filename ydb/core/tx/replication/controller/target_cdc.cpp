@@ -231,6 +231,16 @@ bool TTargetCdcTopic::IsExpectedDstCreator(const TActorId& actor) const {
 
 void TTargetCdcTopic::Progress(const TActorContext& ctx) {
     auto* replication = GetReplication();
+
+    // A failed catalog DROP can leave the table in place. Keep its mirror for a direct DROP.
+    const bool removingStream = GetDstState() == EDstState::Done && GetStreamState() == EStreamState::Removing;
+    if (removingStream && GetDstPathId() && replication->GetState() != TReplication::EState::Removing) {
+        const auto* table = replication->FindTarget(Cdc->GetParentTargetId());
+        if (table && table->GetDstPathId()) {
+            return;
+        }
+    }
+
     if (GetDstState() == EDstState::Creating && Cdc->HasInitialCreateTxId()) {
         if (!HandoffActor) {
             HandoffActor = ctx.Register(MakeDstCreator(ctx, false));

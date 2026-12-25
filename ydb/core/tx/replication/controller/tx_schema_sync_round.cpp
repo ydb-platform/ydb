@@ -57,6 +57,12 @@ public:
         Now = now;
         Replication->FinishSchemaRound(ctx.Monotonic(), result.Success);
 
+        if (result.Success && result.RegisteredCdc) {
+            Replication->GetSchemaSync().RegisteredCdc = result.RegisteredCdc;
+            Replication->RequestSchemaRound();
+            return true;
+        }
+
         if (Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Paused)
         {
@@ -84,12 +90,6 @@ public:
             state.CdcJoinPending = false;
             state.RoundIssue = result.Error;
             PersistSchemaSyncState(db, rid, state);
-            return true;
-        }
-
-        if (result.RegisteredCdc) {
-            state.RegisteredCdc = result.RegisteredCdc;
-            Replication->RequestSchemaRound();
             return true;
         }
 

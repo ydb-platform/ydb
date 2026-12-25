@@ -379,7 +379,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         }, "changefeed mirror");
     }
 
-    Y_UNIT_TEST(RecoverRegistrationBeforeFirstJoin) {
+    Y_UNIT_TEST_TWIN(RecoverRegistrationBeforeFirstJoin, Failed) {
         namespace TEvSS = NSchemeShard::TEvSchemeShard;
         TSchemaSyncEnv env(true, TSchemaSyncEnv::CdcFlags(), {}, "/Root/src", TSchemaSyncEnv::UnreachableEndpoint);
 
@@ -393,9 +393,17 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         env.Destination.Send<TEvSS::TEvNotifyTxCompletionResult>(ss, new TEvSS::TEvNotifyTxCompletion(txId));
         UNIT_ASSERT(env.ManagesChangefeeds());
 
+        if (Failed) {
+            env.LocalQuery(Sprintf(R"((
+                (let key '('('Id (Uint64 '%lu))))
+                (return (AsList (UpdateRow 'Replications key '('('State (Uint8 '%u))))))
+            ))", env.GetReplicationId(), static_cast<ui32>(TReplication::EState::Error)));
+        }
         env.RebootController();
         env.WaitFor([&] { return !env.ManagesChangefeeds(); }, "registration released without the source");
-        UNIT_ASSERT(!env.Describe().GetSchemaSync().GetInitialRoundDone());
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetState().HasError(), Failed);
+        UNIT_ASSERT(!desc.GetSchemaSync().GetInitialRoundDone());
     }
 
     Y_UNIT_TEST_TWIN(DiscoverTableWithChangefeed, Directory) {

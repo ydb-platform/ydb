@@ -27,6 +27,9 @@ SIZE(MEDIUM)
 REQUIREMENTS(cpu:1)
 
 REQUIREMENTS(ram:16)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(ram:16 cpu:2)
+ENDIF()
 
 TAG(ya:not_autocheck)
 

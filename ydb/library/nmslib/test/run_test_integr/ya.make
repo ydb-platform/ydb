@@ -19,6 +19,10 @@ ELSE()
     TIMEOUT(600)
 ENDIF()
 
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:2)
+ENDIF()
+
 RUN(test_integr)
 
 DEPENDS(

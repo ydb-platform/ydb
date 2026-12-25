@@ -13,6 +13,9 @@ PY_SRCS(
 )
 
 REQUIREMENTS(ram:32 cpu:1)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(ram:32 cpu:2)
+ENDIF()
 
 INCLUDE(${ARCADIA_ROOT}/ydb/tests/tools/s3_recipe/recipe.inc)
 

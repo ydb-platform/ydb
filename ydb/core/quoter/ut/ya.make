@@ -16,6 +16,9 @@ IF (NOT OS_WINDOWS)
     )
 
     SIZE(MEDIUM)
+    IF (SANITIZER_TYPE == "address")
+        REQUIREMENTS(cpu:2)
+    ENDIF()
 
     END()
 ENDIF()

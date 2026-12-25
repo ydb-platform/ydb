@@ -136,13 +136,13 @@ public:
     void Fail(ui32 node, const TRequest& request, bool disconnect = false) {
         THolder<IEventBase> failure;
         if (disconnect) {
-            failure = MakeHolder<TEvInterconnect::TEvNodeDisconnected>(Runtime.GetNodeId(node));
+            failure = THolder(NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Runtime.GetNodeId(node)));
         } else {
             failure = MakeHolder<TEvents::TEvUndelivered>(
                 TEvSysView::TEvGetIntervalMetricsRequest::EventType,
                 TEvents::TEvUndelivered::Disconnected);
         }
-        Runtime.Send(new IEventHandle(request->Sender, NodeEdges.at(node),
+        Runtime.Send(IEventHandle::Create(request->Sender, NodeEdges.at(node),
             failure.Release(), 0, request->Cookie));
     }
 
@@ -424,8 +424,8 @@ Y_UNIT_TEST_SUITE(TDbCountersProcessorTest) {
         auto navigate = env.Runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(env.Edge, TDuration::Seconds(1));
         UNIT_ASSERT(navigate);
         navigate->Get()->Request->ResultSet.back().Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
-        env.Runtime.Send(new IEventHandle(env.Processor, env.Edge,
-            new TEvTxProxySchemeCache::TEvNavigateKeySetResult(navigate->Get()->Request)));
+        env.Runtime.Send(IEventHandle::Create(env.Processor, env.Edge,
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(navigate->Get()->Request)));
 
         // Followers come first, so a plain walk of the services map would apply TABLETS first
         SendDataShardCounters(env, 1, NKikimrSysView::TABLETS_FOLLOWERS, 3, 7);

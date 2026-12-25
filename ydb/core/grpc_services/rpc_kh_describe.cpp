@@ -117,10 +117,10 @@ private:
             }
             entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
             request->ResultSet.emplace_back(entry);
-            ctx.Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request));
+            ctx.Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request));
 
             TimeoutTimerActorId = CreateLongTimer(ctx, Timeout,
-                new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup()));
+                IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvents::TEvWakeup>()));
 
             TBase::Become(&TThis::StateWaitResolveTable);
             WaitingResolveReply = true;
@@ -267,7 +267,7 @@ private:
         request->DatabaseName = Request->GetDatabaseName().GetOrElse("");
         request->ResultSet.emplace_back(std::move(KeyRange));
 
-        TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> resolveReq(new TEvTxProxySchemeCache::TEvResolveKeySet(request));
+        TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> resolveReq(NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request));
         ctx.Send(MakeSchemeCacheID(), resolveReq.Release());
 
         TBase::Become(&TThis::StateWaitResolveShards);

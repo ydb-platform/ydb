@@ -80,14 +80,14 @@ protected:
 
     template <typename TEvResponse>
     auto Send(IEventBase* ev) {
-        Runtime->Send(new IEventHandle(Wrapper, Edge, ev));
+        Runtime->Send(IEventHandle::Create(Wrapper, Edge, ev));
         return Runtime->GrabEdgeEvent<TEvResponse>(Edge);
     }
 
     auto PutObject(const TString& key, TString body) {
         auto request = PutObjectRequest().WithKey(key);
         auto response = Send<TEvPutObjectResponse>(
-            new TEvPutObjectRequest(request, std::move(body)));
+            NActors::NewEvent<TEvPutObjectRequest>(request, std::move(body)));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -98,7 +98,7 @@ protected:
             request.SetRange(range.c_str());
         }
         auto response = Send<TEvGetObjectResponse>(
-            new TEvGetObjectRequest(request));
+            NActors::NewEvent<TEvGetObjectRequest>(request));
         UNIT_ASSERT(response->Get());
         return std::make_pair(response->Get()->Result, response->Get()->Body);
     }
@@ -106,7 +106,7 @@ protected:
     auto HeadObject(const TString& key) {
         auto request = HeadObjectRequest().WithKey(key);
         auto response = Send<TEvHeadObjectResponse>(
-            new TEvHeadObjectRequest(request));
+            NActors::NewEvent<TEvHeadObjectRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -153,7 +153,7 @@ protected:
     auto DeleteObject(const TString& key) {
         auto request = DeleteObjectRequest().WithKey(key);
         auto response = Send<TEvDeleteObjectResponse>(
-            new TEvDeleteObjectRequest(request));
+            NActors::NewEvent<TEvDeleteObjectRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -170,7 +170,7 @@ protected:
             request.SetMarker(marker.c_str());
         }
         auto response = Send<TEvListObjectsResponse>(
-            new TEvListObjectsRequest(request));
+            NActors::NewEvent<TEvListObjectsRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -178,7 +178,7 @@ protected:
     auto CheckObjectExists(const TString& key) {
         auto request = HeadObjectRequest().WithKey(key);
         auto response = Send<TEvCheckObjectExistsResponse>(
-            new TEvCheckObjectExistsRequest(request));
+            NActors::NewEvent<TEvCheckObjectExistsRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }

@@ -70,7 +70,7 @@ void AddRequestToQueue(
     const TString& resourceId = "",
     bool isFifo = false
 ) {
-    auto request = MakeHolder<TSqsEvents::TEvReportProcessedRequestAttributes>();
+    auto request = THolder(NActors::NewEvent<TSqsEvents::TEvReportProcessedRequestAttributes>());
     TProcessedRequestAttributes& requestAttributes = request->Data;
     requestAttributes.HttpStatusCode = statusCode;
     requestAttributes.IsFifo = isFifo;
@@ -240,11 +240,11 @@ Y_UNIT_TEST_SUITE(Metering) {
             auto classifier = NAddressClassifier::TLabeledAddressClassifier::MakeLabeledAddressClassifier(std::move(rawClassifier), std::move(labels));
 
 
-            auto classifierUpdateRequest = MakeHolder<NNetClassifier::TEvNetClassifier::TEvClassifierUpdate>();
+            auto classifierUpdateRequest = NActors::MakeEventUnique<NNetClassifier::TEvNetClassifier::TEvClassifierUpdate>();
             classifierUpdateRequest->Classifier = classifier;
             classifierUpdateRequest->NetDataUpdateTimestamp = TInstant::Now();
-            runtime->Send(new IEventHandle(
-                MakeSqsMeteringServiceID(), runtime->AllocateEdgeActor(), classifierUpdateRequest.Release()
+            runtime->Send(IEventHandle::Create(
+                MakeSqsMeteringServiceID(), runtime->AllocateEdgeActor(), classifierUpdateRequest.release()
             ));
         }
         Sleep(TDuration::MilliSeconds(100));
@@ -320,11 +320,11 @@ Y_UNIT_TEST_SUITE(Metering) {
             }
             auto classifier = NAddressClassifier::TLabeledAddressClassifier::MakeLabeledAddressClassifier(std::move(rawClassifier), std::move(labels));
 
-            auto classifierUpdateRequest = MakeHolder<NNetClassifier::TEvNetClassifier::TEvClassifierUpdate>();
+            auto classifierUpdateRequest = NActors::MakeEventUnique<NNetClassifier::TEvNetClassifier::TEvClassifierUpdate>();
             classifierUpdateRequest->Classifier = classifier;
             classifierUpdateRequest->NetDataUpdateTimestamp = TInstant::Now();
-            runtime->Send(new IEventHandle(
-                MakeSqsMeteringServiceID(), runtime->AllocateEdgeActor(), classifierUpdateRequest.Release()
+            runtime->Send(IEventHandle::Create(
+                MakeSqsMeteringServiceID(), runtime->AllocateEdgeActor(), classifierUpdateRequest.release()
             ));
         }
         Sleep(TDuration::MilliSeconds(100));

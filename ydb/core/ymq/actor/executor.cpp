@@ -88,14 +88,15 @@ void TExecutorBuilder::StartExecutorActor() {
 void TExecutorBuilder::SendToQueueLeader() {
     Y_ABORT_UNLESS(QueueLeaderActor_);
 
-    auto ev = MakeHolder<TSqsEvents::TEvExecute>(Parent_, RequestId_, TQueuePath(Cfg().GetRoot(), UserName_, QueueName_, QueueVersion_), QueryId_, 0);
+    auto ev = NActors::MakeEventUnique<TSqsEvents::TEvExecute>(
+        Parent_, RequestId_, TQueuePath(Cfg().GetRoot(), UserName_, QueueName_, QueueVersion_), QueryId_, 0);
     ev->RetryOnTimeout = RetryOnTimeout_;
     ev->Cb = std::move(Callback_);
     ev->Params = BuildParams();
 
     RLOG_SQS_DEBUG("Sending execute request for query(idx=" << QueryId_ << ") to queue leader");
 
-    TActivationContext::Send(new IEventHandle(QueueLeaderActor_, Parent_, ev.Release()));
+    TActivationContext::Send(IEventHandle::Create(QueueLeaderActor_, Parent_, ev.release()));
 }
 
 TYqlExecutionActor::TYqlExecutionActor(
@@ -245,7 +246,7 @@ void TYqlExecutionActor::ScheduleRetry() {
     PrevAttemptWaitTime_ = attemptWaitTime;
     const TDuration waitTime = attemptWaitTime + randomComponent;
     RLOG_SQS_WARN(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Retry YQL transaction in " << waitTime.MilliSeconds() << "ms");
-    this->Schedule(waitTime, new TEvWakeup(EXECUTE_RETRY_WAKEUP_TAG));
+    this->Schedule(waitTime, NActors::NewEvent<TEvWakeup>(EXECUTE_RETRY_WAKEUP_TAG));
 }
 
 void TYqlExecutionActor::LogRequestDuration() {
@@ -396,7 +397,7 @@ void TSchemeExecutionActor::ScheduleRetry() {
     PrevAttemptWaitTime_ = attemptWaitTime;
     const TDuration waitTime = attemptWaitTime + randomComponent;
     RLOG_SQS_WARN(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Retry scheme transaction in " << waitTime.MilliSeconds() << "ms");
-    this->Schedule(waitTime, new TEvWakeup(EXECUTE_RETRY_WAKEUP_TAG));
+    this->Schedule(waitTime, NActors::NewEvent<TEvWakeup>(EXECUTE_RETRY_WAKEUP_TAG));
 }
 
 void TSchemeExecutionActor::LogRequestDuration() {

@@ -41,7 +41,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                                     "Connection: close\r\n"
                                                     "Content-Type: application/json; charset=utf-8\r\n"
                                                     "Content-Length: " + ToString(authorizationServerResponse.length()) + "\r\n\r\n" + authorizationServerResponse);
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         TString token = tokenator->GetToken(tokenName);
         UNIT_ASSERT(!token.empty());
@@ -76,7 +76,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                                     "Connection: close\r\n"
                                                     "Content-Type: application/json; charset=utf-8\r\n"
                                                     "Content-Length: " + ToString(authorizationServerResponse.length()) + "\r\n\r\n" + authorizationServerResponse);
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         TString token = tokenator->GetToken(tokenName);
         UNIT_ASSERT(!token.empty());
@@ -84,7 +84,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
 
         Sleep(TDuration::Seconds(5));
 
-        runtime.Send(new IEventHandle(target, edge, new NActors::TEvents::TEvWakeup()));
+        runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NActors::TEvents::TEvWakeup>()));
 
         outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);
         UNIT_ASSERT_STRINGS_EQUAL(outgoingRequestEv->Request->Host, "169.254.169.254");
@@ -98,7 +98,7 @@ Y_UNIT_TEST_SUITE(Mvp) {
                                                     "Connection: close\r\n"
                                                     "Content-Type: application/json; charset=utf-8\r\n"
                                                     "Content-Length: " + ToString(refreshedAuthorizationServerResponse.length()) + "\r\n\r\n" + refreshedAuthorizationServerResponse);
-        runtime.Send(new IEventHandle(handle->Sender, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoingRequestEv->Request, incomingResponse)));
+        runtime.Send(IEventHandle::Create(handle->Sender, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoingRequestEv->Request, incomingResponse)));
 
         token = tokenator->GetToken(tokenName);
         UNIT_ASSERT(!token.empty());

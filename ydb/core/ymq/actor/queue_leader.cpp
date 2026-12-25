@@ -69,7 +69,7 @@ void TQueueLeader::BecomeWorking() {
         HandleExecuteWhileWorking(req);
     }
 
-    Send(MakeSqsServiceID(SelfId().NodeId()), new TSqsEvents::TEvLeaderStarted());
+    Send(MakeSqsServiceID(SelfId().NodeId()), NActors::NewEvent<TSqsEvents::TEvLeaderStarted>());
 }
 
 STATEFN(TQueueLeader::StateInit) {
@@ -106,7 +106,7 @@ void TQueueLeader::PassAway() {
     LOG_SQS_INFO("Queue " << TLogQueueName(UserName_, QueueName_) << " leader is dying");
 
     if (CurrentStateFunc() != &TThis::StateWorking) {
-        Send(MakeSqsServiceID(SelfId().NodeId()), new TSqsEvents::TEvLeaderStarted());
+        Send(MakeSqsServiceID(SelfId().NodeId()), NActors::NewEvent<TSqsEvents::TEvLeaderStarted>());
     }
 
     for (auto& req : GetConfigurationRequests_) {
@@ -259,7 +259,7 @@ void TQueueLeader::HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
 }
 
 void TQueueLeader::AnswerGetConfiguration(TSqsEvents::TEvGetConfiguration::TPtr& req) {
-    auto resp = MakeHolder<TSqsEvents::TEvConfiguration>();
+    auto resp = THolder(NActors::NewEvent<TSqsEvents::TEvConfiguration>());
 
     resp->RootUrl = RootUrl_;
     resp->SqsCoreCounters = Counters_->RootCounters.SqsCounters;
@@ -290,7 +290,7 @@ void TQueueLeader::AnswerGetConfiguration(TSqsEvents::TEvGetConfiguration::TPtr&
 }
 
 void TQueueLeader::AnswerFailed(TSqsEvents::TEvGetConfiguration::TPtr& ev, bool queueRemoved) {
-    auto answer = MakeHolder<TSqsEvents::TEvConfiguration>();
+    auto answer = NActors::MakeEventUnique<TSqsEvents::TEvConfiguration>();
     answer->RootUrl = RootUrl_;
     answer->SqsCoreCounters = Counters_->RootCounters.SqsCounters;
     answer->QueueCounters = Counters_;
@@ -304,7 +304,7 @@ void TQueueLeader::AnswerFailed(TSqsEvents::TEvGetConfiguration::TPtr& ev, bool 
     } else {
         answer->Fail = true;
     }
-    Send(ev->Sender, answer.Release());
+    Send(ev->Sender, answer.release());
 }
 
 void TQueueLeader::RequestConfiguration() {
@@ -361,7 +361,7 @@ void TQueueLeader::OnQueueConfiguration(const NKikimrKqp::TEvQueryResponse& ev) 
 
             for (auto& req : GetConfigurationRequests_) {
                 RLOG_SQS_REQ_DEBUG(req->Get()->RequestId, "Queue [" << req->Get()->QueueName << "] was not found in Queues table for user [" << req->Get()->UserName << "]");
-                auto answer = MakeHolder<TSqsEvents::TEvConfiguration>();
+                auto answer = NActors::MakeEventUnique<TSqsEvents::TEvConfiguration>();
                 answer->UserExists = true;
                 answer->QueueExists = false;
                 answer->RootUrl = RootUrl_;
@@ -371,7 +371,7 @@ void TQueueLeader::OnQueueConfiguration(const NKikimrKqp::TEvQueryResponse& ev) 
                 answer->Fail = false;
                 answer->SchemeCache = SchemeCache_;
                 answer->QuoterResources = QuoterResources_;
-                Send(req->Sender, answer.Release());
+                Send(req->Sender, answer.release());
             }
             GetConfigurationRequests_.clear();
 
@@ -393,7 +393,7 @@ void TQueueLeader::FailRequestsDuringStartProblems() {
 }
 
 void TQueueLeader::ScheduleGetConfigurationRetry() {
-    Schedule(TDuration::MilliSeconds(100 + RandomNumber<ui32>(300)), new TEvWakeup(REQUEST_CONFIGURATION_TAG));
+    Schedule(TDuration::MilliSeconds(100 + RandomNumber<ui32>(300)), NActors::NewEvent<TEvWakeup>(REQUEST_CONFIGURATION_TAG));
 }
 
 void TQueueLeader::AskQueueAttributes() {

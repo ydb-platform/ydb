@@ -2,9 +2,10 @@
 
 In most applications, query input data is not substituted into SQL text but is passed via [parameters](../../yql/reference/syntax/declare.md). Typical use cases for parameters when working with [JSON indexes](../../dev/json-indexes.md):
 
-1. direct comparison of the result of `JSON_VALUE` with a parameter.
-2. checking whether the result is in a list of values using the `IN` expression.
-3. passing a parameter to a JsonPath expression via the `PASSING` clause.
+1. direct comparison of the result of `JSON_VALUE` with a parameter;
+2. checking whether the result is in a list of values using the `IN` expression;
+3. passing a parameter to a JsonPath expression via the `PASSING` clause;
+4. finding the intersection of JSON arrays using a parameter of type `Json`.
 
 ## Prerequisites
 
@@ -23,24 +24,28 @@ UPSERT INTO documents (id, payload) VALUES
     (1, JsonDocument(@@{
         "owner_id": 100,
         "tag": "active",
+        "tags": ["red", "large"],
         "archived": false,
         "content": {"x": 1, "y": 1}
     }@@)),
     (2, JsonDocument(@@{
         "owner_id": 100,
         "tag": "draft",
+        "tags": ["blue"],
         "archived": false,
         "content": {"x": 1, "y": 2}
     }@@)),
     (3, JsonDocument(@@{
         "owner_id": 101,
         "tag": "active",
+        "tags": ["green", "large"],
         "archived": true,
         "content": {"x": 2, "y": 1}
     }@@)),
     (4, JsonDocument(@@{
         "owner_id": 102,
         "tag": "pending",
+        "tags": [],
         "archived": false,
         "content": {"x": 2, "y": 2}
     }@@));
@@ -126,9 +131,30 @@ WHERE JSON_VALUE(
 ```
 
 
+Indexed predicates do not support `ERROR ON ERROR` in `JSON_EXISTS`, or `ERROR ON EMPTY` and `ERROR ON ERROR` in `JSON_VALUE`. See [Error handling](../../yql/reference/syntax/select/json_index.md#error-handling).
+
+## Intersecting JSON arrays
+
+For documents `1: ["red", "large"]`, `2: ["blue"]`, `3: ["green", "large"]`, and `4: []`, one query accepts arrays of different lengths:
+
+```yql
+DECLARE $values AS Json;
+
+SELECT id
+FROM documents VIEW json_idx
+WHERE JSON_EXISTS(
+    payload,
+    '$.tags[*] ? (@ == $values)'
+    PASSING $values AS values
+)
+ORDER BY id;
+```
+
+With `$values = ["red", "large"]`, the equality comparison `@ == $values` in the default `lax` mode checks for at least one matching tag. The index combines matches for `"red"` and `"large"` using `OR`, and a post-filter checks the complete JsonPath condition. The query returns rows `1` and `3`. With `$values = []`, the query returns no rows.
+
 ## Supported parameter types
 
-For all three methods, parameters with the following types are supported: `Int8` … `Int64`, `Uint8` … `Uint64`, `Float`, `Double`, `Bytes` (`String`), `Text` (`Utf8`), `Bool`. Optional types (`Optional<T>`) are not supported in parameters.
+Supported scalar parameter types are `Int8` … `Int64`, `Uint8` … `Uint64`, `Float`, `Double`, `Bytes` (`String`), `Text` (`Utf8`), and `Bool`. `IN` accepts collections of these values. `PASSING` also accepts `Json` parameters for equality comparisons, including arrays of values. Optional types (`Optional<T>`) are not supported in parameters.
 
 For more details about types, see [{#T}](../../dev/json-indexes.md#json-value).
 

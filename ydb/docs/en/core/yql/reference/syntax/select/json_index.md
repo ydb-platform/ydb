@@ -38,6 +38,20 @@ Automatic JSON index selection is rule-based: it uses the query structure and sc
 
 {% endnote %}
 
+## Searching with filter columns {#filtered}
+
+For an index [created](../create_table/json_index.md#filtered) with `ON (user_id, payload)`, specify an equality condition on `user_id` together with the JSON condition:
+
+```yql
+DECLARE $user_id AS Uint64;
+
+SELECT id, payload
+FROM documents VIEW json_idx
+WHERE user_id = $user_id AND JSON_EXISTS(payload, '$.kind');
+```
+
+If the index has several filter columns, an equality condition is required for each of them. Without these conditions, a query with an explicit `VIEW` fails, and automatic selection does not use this index.
+
 ## JSON_EXISTS
 
 [JSON_EXISTS(doc, jsonpath)](../../builtins/json.md#json_exists) checks for the existence of a path or value inside a JSON document:
@@ -74,7 +88,9 @@ WHERE JSON_VALUE(payload, '$.user.name' RETURNING Utf8) = "Charlie"u;
 
 When checking equality conditions or whether a value is in a given list (`IN`), the index search is performed by the 'path + value' token, which provides the highest selectivity. For other comparisons (`!=`, `<`, `>=`, `BETWEEN`, etc.), only the path token is used, and the final comparison accuracy is ensured by a post-filter.
 
-### Parameters
+The indexed predicates do not support `ERROR ON ERROR` in `JSON_EXISTS`, or `ERROR ON EMPTY` and `ERROR ON ERROR` in `JSON_VALUE`; for more details, see [supported predicates](../../../../dev/json-indexes.md#predicates).
+
+## Parameters
 
 Three ways to pass query parameters are supported:
 
@@ -105,6 +121,20 @@ Three ways to pass query parameters are supported:
    WHERE JSON_EXISTS(payload, '$.k ? (@ == $v)' PASSING $v AS v);
    ```
 
+### JSON parameters {#json-parameters}
+
+`PASSING` also accepts parameters of type `Json`. For example, find documents whose `tags` array contains at least one of the supplied values:
+
+```yql
+DECLARE $values AS Json;
+
+SELECT id
+FROM documents VIEW json_idx
+WHERE JSON_EXISTS(payload, '$.tags[*] ? (@ == $values)' PASSING $values AS values);
+```
+
+With `$values` containing the JSON array `["red", "large"]`, the query finds documents tagged `red` or `large`. In `lax` mode (the default), equality checks for a match with any array element. Repeated values do not produce duplicate rows, and an empty array returns no rows. The full JsonPath condition is checked after the index lookup.
+
 ## AND and OR combinations
 
 `JSON_EXISTS` and `JSON_VALUE` on the same JSON column can be combined in a single `WHERE` using the `AND` and `OR` operators:
@@ -123,3 +153,7 @@ WHERE JSON_VALUE(payload, '$.user.name' RETURNING Utf8) = "Charlie"u
 Query execution via a JSON index can only use a subset of expressions based on `JSON_EXISTS` and `JSON_VALUE` (see [{#T}](../../../../dev/json-indexes.md#predicates)). Conditions that do not fall under these rules (for example, negations, comparisons with another column, comparison of two `JSON_VALUE` from different columns) are not indexed; in `AND` they go into a post-filter, in `OR` they lead to rejection of index usage for the entire group of conditions combined via `OR`.
 
 {% endnote %}
+
+## Error handling {#error-handling}
+
+Conditions with `ERROR ON EMPTY` or `ERROR ON ERROR` cannot be used for index lookup: it could skip rows that should raise an error. Such a condition can still be checked after lookup if another condition joined by `AND` uses the index. Otherwise, a query with an explicit `VIEW` fails, and automatic selection does not use this index.

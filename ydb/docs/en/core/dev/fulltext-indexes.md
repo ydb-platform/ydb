@@ -124,7 +124,11 @@ WHERE body LIKE "%learn%ing%"
 LIMIT 20;
 ```
 
-`LIKE` / `ILIKE` use the n-gram index to select candidates, then check the original text. `LIKE` is case-sensitive; `ILIKE` is case-insensitive. See [wildcard restrictions](../yql/reference/builtins/fulltext.md#wildcard).
+`LIKE` is case-sensitive; `ILIKE` is not. To use `ILIKE` with a fulltext index, set `use_filter_lowercase=true` in the `WITH` clause when creating the index.
+
+A pattern can be a parameter or an expression; `ESCAPE` is supported. The index also supports equality and the `StartsWith` / `EndsWith` functions. See the [query examples](../yql/reference/syntax/select/fulltext_index.md#like-ilike).
+
+Short patterns work too, but may require reading the main table. See [Searching with short patterns](../yql/reference/syntax/select/fulltext_index.md#scan-fallback).
 
 ### Filtered fulltext index {#filtered}
 
@@ -211,7 +215,7 @@ This limitation may be removed in future versions of {{ ydb-short-name }}.
 
 ## Updating Fulltext Indexes {#update}
 
-Fulltext indexes are maintained automatically on data modifications. Tables with fulltext indexes support:
+Fulltext indexes are maintained automatically on data modifications. A query through a fulltext index sees rows inserted earlier in the same transaction, before commit. Tables with fulltext indexes support:
 
 * `INSERT`
 * `UPSERT`

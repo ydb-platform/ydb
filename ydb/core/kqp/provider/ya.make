@@ -60,7 +60,6 @@ PEERDIR(
     ydb/public/lib/scheme_types
     ydb/public/sdk/cpp/src/client/topic
     ydb/services/metadata/optimization
-    ydb/services/udf_store/wasm
     yql/essentials/core
     yql/essentials/core/expr_nodes
     yql/essentials/core/langver

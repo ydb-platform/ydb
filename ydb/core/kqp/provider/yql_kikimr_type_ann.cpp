@@ -951,9 +951,8 @@ namespace {
         return true;
     }
 
-    IGraphTransformer::TStatus ValidateColumnExpressions(const TExprList& columns, TPositionHandle pos,
-        TKikimrTableMetadata& meta, TExprContext& ctx, TTypeAnnotationContext& typeCtx, const TString& cluster,
-        TKikimrSessionContext& sessionCtx)
+    IGraphTransformer::TStatus ValidateColumnExpressions(const TKiCreateTable& create, TKikimrTableMetadata& meta,
+        TExprContext& ctx, TTypeAnnotationContext& typeCtx, const TString& cluster, TKikimrSessionContext& sessionCtx)
     {
         THashSet<TString> generatedColumns;
         THashSet<TString> expressionColumns;
@@ -979,7 +978,7 @@ namespace {
         // cannot reference columns, so it is typed against an empty struct instead
         TVector<const TItemExprType*> rowTypeItems;
         rowTypeItems.reserve(meta.Columns.size());
-        for (auto item : columns) {
+        for (auto item : create.Columns()) {
             auto columnTuple = item.Cast<TExprList>();
             auto name = columnTuple.Item(0).Cast<TCoAtom>().Value();
 
@@ -998,7 +997,7 @@ namespace {
             generatedColumns.empty() ? nullptr : sessionCtx.Query().QueryData->HolderFactory().GetFunctionRegistry(),
             sessionCtx.Config().FeatureFlags.GetDisablePgCompatibility()};
         TStringBuf checkedDefaultPrefix;
-        for (auto item : columns) {
+        for (auto item : create.Columns()) {
             auto columnTuple = item.Cast<TExprList>();
             const auto nameNode = columnTuple.Item(0).Cast<TCoAtom>();
             auto columnName = TString(nameNode.Value());
@@ -1008,7 +1007,7 @@ namespace {
 
             auto& columnMeta = meta.Columns[columnName];
             if (!columnMeta.DefaultExpression->IsGenerated()) {
-                if (!CheckDefaultExpressionEnabled(sessionCtx.Config(), pos, columnName, ctx)) {
+                if (!CheckDefaultExpressionEnabled(sessionCtx.Config(), create.Pos(), columnName, ctx)) {
                     return IGraphTransformer::TStatus::Error;
                 }
                 if (const auto* source = FindDefaultSourceConstraint(columnTuple);
@@ -1032,7 +1031,7 @@ namespace {
                 }
 
                 if (keyColumns.contains(columnName)) {
-                    ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
+                    ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
                         << "Generated columns cannot be part of the primary key"));
                     return IGraphTransformer::TStatus::Error;
                 }
@@ -1040,22 +1039,15 @@ namespace {
 
             const auto* declaredType = columnTuple.Item(1).Ref().GetTypeAnn()->Cast<TTypeExprType>()->GetType();
             const auto& columnType = columnMeta.NotNull ? RemoveOptionality(*declaredType) : *declaredType;
-            if (auto status = ValidateColumnExpression(columnMeta, columnType, columnTuple.Pos(), cluster, sessionCtx, typeCtx,
-                ctx, &schema);
+            if (auto status = ValidateColumnExpression(columnMeta, columnType, columnTuple.Pos(), cluster, sessionCtx, typeCtx, ctx, &schema);
                 status != IGraphTransformer::TStatus::Ok)
             {
                 return status;
             }
             if (columnMeta.DefaultExpression->IsGenerated() && columnMeta.DefaultExpression->Stored) {
                 for (const auto& ref : columnMeta.DefaultExpression->Dependencies) {
-                    const auto* dependency = meta.Columns.FindPtr(ref);
-                    if (!dependency) {
-                        ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
-                            << "Generated column " << columnName << " references an unknown column: " << ref));
-                        return IGraphTransformer::TStatus::Error;
-                    }
-                    if (dependency->IsDefaultFromSequence()) {
-                        ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
+                    if (meta.Columns.at(ref).IsDefaultFromSequence()) {
+                        ctx.AddError(TIssue(ctx.GetPosition(create.Pos()), TStringBuilder()
                             << "STORED generated column '" << columnName << "' cannot depend on Serial column '" << ref << "'"));
                         return IGraphTransformer::TStatus::Error;
                     }
@@ -1552,7 +1544,9 @@ private:
             }
             for (const auto& requested : write.ReturningColumns()) {
                 const auto* column = table->Metadata->Columns.FindPtr(requested.Value());
-                if (column && column->IsBuildInProgress) {
+                if (column && column->IsBuildInProgress && column->IsDefaultFromExpression()
+                    && column->DefaultExpression->IsGenerated() && column->DefaultExpression->Stored)
+                {
                     ctx.AddError(TIssue(ctx.GetPosition(requested.Pos()), TStringBuilder()
                         << "Column '" << requested.Value() << "' is not yet available"));
                     return TStatus::Error;
@@ -1922,8 +1916,7 @@ private:
 
         MaybeAutoBindRowIdSequence(*meta);
 
-        const auto status = ValidateColumnExpressions(create.Columns().Cast<TExprList>(), create.Pos(), *meta, ctx, Types, cluster, *SessionCtx);
-        if (status != TStatus::Ok) {
+        if (auto status = ValidateColumnExpressions(create, *meta, ctx, Types, cluster, *SessionCtx); status != TStatus::Ok) {
             return status;
         }
 

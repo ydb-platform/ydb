@@ -1802,6 +1802,32 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
             FormatResultSetYson(exec("SELECT k,a,g FROM Target ORDER BY k;").GetResultSet(0)));
     }
 
+    Y_UNIT_TEST(ReturningKeepsOrdinaryDefaultColumnReadErrorDuringBackfill) {
+        auto config = GeneratedColumnsAppConfig();
+        config.MutableFeatureFlags()->SetEnableAddColumsWithDefaults(true);
+        TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false).SetUseRealThreads(false));
+        auto client = kikimr.GetQueryClient();
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        ExecuteOnRuntime(kikimr, client, "CREATE TABLE Target (k Int32 NOT NULL, a Int32, PRIMARY KEY(k));");
+        ExecuteOnRuntime(kikimr, client, "UPSERT INTO Target(k,a) VALUES(1,10);");
+        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> backfill(runtime);
+        auto altered = kikimr.RunInThreadPool([&] {
+            return client.ExecuteQuery("ALTER TABLE Target ADD COLUMN d Int32 DEFAULT 42;",
+                TTxControl::NoTx()).GetValueSync();
+        });
+        runtime.WaitFor("DEFAULT scan request held", [&] { return !backfill.empty(); }, TDuration::Seconds(30));
+
+        const TString update = "UPDATE Target SET a=20 WHERE k=1 RETURNING d;";
+        const auto result = ExecuteOnRuntime(kikimr, client, update, false);
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Cannot read column 'd'");
+
+        backfill.Stop().Unblock();
+        const auto built = kikimr.RunCall([&] { return altered.GetValueSync(); });
+        UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
+        const auto ready = ExecuteOnRuntime(kikimr, client, update);
+        CompareYson("[[[42]]]", FormatResultSetYson(ready.GetResultSet(0)));
+    }
+
     Y_UNIT_TEST_TWIN(ImportDataRequiresStoredGeneratedColumns, AddGeneratedByAlter) {
         TKikimrRunner kikimr(TKikimrSettings(GeneratedColumnsAppConfig()).SetWithSampleTables(false));
         auto client = kikimr.GetQueryClient();

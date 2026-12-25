@@ -1253,6 +1253,41 @@ Y_UNIT_TEST_SUITE(BridgeSkipperHealth) {
         CheckStageOneModeChange(true);
     }
 
+    Y_UNIT_TEST(HostFallbackInterruptsWarmupEvenWhenAnotherEndpointReturnsToBsc) {
+        TScenario s;
+        s.Params.BscWarmup = TDuration::Seconds(30);
+        s.Params.EvidenceTtl = TDuration::Seconds(8);
+        s.Now = TMonotonic::Seconds(98);
+        s.Replies.SelfChecks.front().SentAt = s.Now;
+        s.AddSelfCheck("b", Classify("fallback_grey"));
+        s.AddSelfCheck("a", Classify("fallback_grey"));
+        s.Replies.Endpoints.back().Endpoint = "a2:2135";
+        s.Replies.SelfChecks.back().Endpoint = "a2:2135";
+        s.Replies.SelfChecks.back().SentAt = TMonotonic::Seconds(96);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+
+        s.Now = TMonotonic::Seconds(100);
+        s.Replies.Endpoints.back().Current = false;
+        s.Replies.SelfChecks.front().SentAt = TMonotonic::Seconds(99);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        UNIT_ASSERT(s.State.CleanSince.contains("b"));
+
+        // The cached host fallback interrupts that window at 103, after
+        // the returning endpoint sent its clean reply at 102.
+        s.Now = TMonotonic::Seconds(103);
+        s.Replies.Endpoints.back().Current = true;
+        s.Replies.SelfChecks[1].Classification = {};
+        s.Replies.SelfChecks[1].SentAt = TMonotonic::Seconds(102);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        s.Now = TMonotonic::Seconds(104);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        for (const auto t : {108, 114, 120, 126, 132, 138}) {
+            s.Now = TMonotonic::Seconds(t);
+            s.Replies.SelfChecks.front().SentAt = s.Now;
+            AssertVerdict(s.Evaluate(), "b", t == 138 ? EPileVerdict::Healthy : EPileVerdict::Unknown);
+        }
+    }
+
     Y_UNIT_TEST(ReplayedHostFallbackDoesNotMoveWarmupCutoff) {
         TScenario s;
         s.Params.BscWarmup = TDuration::Seconds(30);

@@ -561,7 +561,9 @@ TString& TPDiskMockState::GetStateErrorReason() {
 ui32 TPDiskMockState::GetNumActiveSlots() const {
     size_t sum = 0;
     for (auto& [ownerId, owner] : Impl->Owners) {
-        sum += owner.Weight;
+        if (!owner.Slain) {
+            sum += owner.Weight;
+        }
     }
     return sum;
 }

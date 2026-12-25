@@ -10,6 +10,7 @@
 namespace NYdb::NConsoleClient {
 
     int TSqsWorkloadReadScenario::Run(const TClientCommand::TConfig& config) {
+        InitStatsCollector(0, WorkersCount);
         InitAwsSdk();
         auto result = RunScenario(config);
         DestroyAwsSdk();
@@ -17,11 +18,9 @@ namespace NYdb::NConsoleClient {
     }
 
     int TSqsWorkloadReadScenario::RunScenario(const TClientCommand::TConfig& config) {
-        InitStatsCollector(0, WorkersCount);
         InitMeasuringHttpClient(StatsCollector);
         InitSqsClient(config);
 
-        auto finishedFlag = std::make_shared<std::atomic_bool>(false);
         auto queueUrl = GetQueueUrl(Topic, Consumer, QueueName);
         if (queueUrl.empty()) {
             DestroySqsClient();
@@ -52,20 +51,7 @@ namespace NYdb::NConsoleClient {
             .StatsCollector = StatsCollector,
         };
 
-        auto f = std::async([&params, finishedFlag]() {
-            params.StatsCollector->PrintWindowStatsLoop(finishedFlag);
-        });
-
-        TSqsWorkloadReader::RunLoop(params, Now() + params.TotalSec);
-        {
-            std::unique_lock locker(*Mutex);
-            while (*StartedCount > 0) {
-                FinishedCond->wait(locker);
-            }
-        }
-
-        finishedFlag->store(true);
-        f.wait();
+        RunSqsWorkload(params, TSqsWorkloadReader::RunLoop);
 
         DestroySqsClient();
 

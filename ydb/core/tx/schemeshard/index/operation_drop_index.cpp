@@ -512,33 +512,32 @@ TVector<ISubOperation::TPtr> CreateDropIndex(TOperationId nextId, const TTxTrans
 
     // The generic drop path only targets row tables. The only local index on a row table
     // is the prefix bloom filter, backed by ByKeyFilterPrefix in the partition config.
-    TVector<ui32> droppedPrefixLens;
+    bool isPrefixBloomIndex = false;
+    ui32 droppedPrefixLen = 0;
     if (auto it = context.SS->Indexes.find(indexPath.Base()->PathId); it != context.SS->Indexes.end()) {
         if (it->second->Type == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
-            droppedPrefixLens.push_back(it->second->IndexKeys.size());
-        } else if (context.SS->IsUnresolvedLocalIndex(indexPath.Base()->PathId)) {
-            // Prefix unknown: only the last unresolved index takes the unclaimed ones, never another's filter
-            const auto unresolved = CountIf(mainTablePath.Base()->GetChildren(), [&](const auto& child) {
-                return context.SS->IsUnresolvedLocalIndex(child.second) && !context.SS->PathsById.at(child.second)->PlannedToDrop();
-            });
-            if (unresolved == 1) {
-                droppedPrefixLens = UnclaimedPrefixLengths(mainTablePath, context);
-            }
+            isPrefixBloomIndex = true;
+            droppedPrefixLen = it->second->IndexKeys.size();
+        } else if (context.SS->IsUnresolvedLocalIndex(indexPath.Base()->PathId)
+            && !UnclaimedPrefixLengths(mainTablePath, context).empty())
+        {
+            // A generic drop could leave its filter behind
+            return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                << "Index " << indexPath.LeafName() << " lost its metadata; its Bloom filter cannot be identified,"
+                << " the index cannot be dropped yet")};
         }
     }
 
     TVector<ISubOperation::TPtr> result;
 
-    if (!droppedPrefixLens.empty()) {
+    if (isPrefixBloomIndex) {
         // Row-table prefix bloom filter has no impl table. Removing the matching ByKeyFilterPrefix
         // from the main table's partition config is modeled as a normal table alter.
         auto mainTableAltering = TransactionTemplate(workingDirPath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterTable);
         mainTableAltering.SetInternal(tx.GetInternal());
         auto* alter = mainTableAltering.MutableAlterTable();
         alter->SetName(mainTablePath.LeafName());
-        for (const ui32 len : droppedPrefixLens) {
-            alter->MutablePartitionConfig()->AddDropByKeyFilterPrefixLengths(len);
-        }
+        alter->MutablePartitionConfig()->AddDropByKeyFilterPrefixLengths(droppedPrefixLen);
         result.push_back(CreateAlterTable(NextPartId(nextId, result), mainTableAltering));
     } else {
         auto mainTableIndexDropping = TransactionTemplate(workingDirPath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpDropTableIndexAtMainTable);

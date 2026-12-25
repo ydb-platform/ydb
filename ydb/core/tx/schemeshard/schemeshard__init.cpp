@@ -13,7 +13,6 @@
 #include <ydb/core/protos/table_stats.pb.h>  // for TStoragePoolsStats
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tablet/tablet_exception.h>
-#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/util/pb.h>
@@ -120,51 +119,6 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         }
     }
 
-    // A row-table index without impl tables is a prefix Bloom filter, its prefix is still in the partition config
-    TTableIndexInfo::TPtr RecoverPrefixBloomIndex(const TPathElement::TPtr& index, const TPathElement::TPtr& parent, ui64 version) const {
-        const auto* table = Self->Tables.FindPtr(parent->PathId);
-        if (!table) {
-            return nullptr;
-        }
-
-        TVector<const NKikimrSchemeOp::TByKeyFilterPrefix*> unclaimed;
-        for (const auto& prefix : (*table)->PartitionConfig().GetByKeyFilterPrefixes()) {
-            const ui32 len = prefix.GetPrefixLength();
-            if (!len || len > (*table)->KeyColumnIds.size()) {
-                continue;
-            }
-            const bool claimed = AnyOf(parent->GetChildren(), [&](const auto& child) {
-                const auto* info = Self->Indexes.FindPtr(child.second);
-                return child.second != index->PathId && info && !Self->PathsById.at(child.second)->Dropped()
-                    && (*info)->Type == NKikimrSchemeOp::EIndexTypeLocalBloomFilter && (*info)->IndexKeys.size() == len;
-            });
-            if (!claimed) {
-                unclaimed.push_back(&prefix);
-            }
-        }
-
-        // The name is no evidence: a custom index may be called idx_bloom_<N>
-        if (unclaimed.size() != 1) {
-            return nullptr;
-        }
-        const auto* match = unclaimed.front();
-
-        NKikimrSchemeOp::TIndexCreationConfig config;
-        for (ui32 i = 0; i < match->GetPrefixLength(); ++i) {
-            config.AddKeyColumnNames((*table)->Columns.at((*table)->KeyColumnIds[i]).Name);
-        }
-        config.SetType(NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
-        config.SetState(NKikimrSchemeOp::EIndexStateReady);
-        config.MutableBloomFilterDescription()->SetFalsePositiveProbability(NTable::GetBloomFilterFpp(*match));
-
-        TString error;
-        auto result = TTableIndexInfo::Create(config, error);
-        if (result) {
-            result->AlterData->AlterVersion = version;
-        }
-        return result;
-    }
-
     // Table-index paths alive in Paths without index metadata, e.g. left by an old DROP BACKUP COLLECTION
     void RecoverIndexesWithoutMetadata(NIceDb::TNiceDb& db, const TActorContext& ctx) {
         // Above any index version published before the metadata was lost
@@ -183,8 +137,6 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             TPathElement::TPtr Parent;
             bool Quarantined = false;
             bool Busy = false;
-            bool HasChildren = false;
-            TTableIndexInfo::TPtr Bloom;
         };
 
         TVector<TBroken> broken;
@@ -208,24 +160,6 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     }
                 }
             }
-            item.HasChildren = subtree.size() > 1;
-        }
-
-        // Only the single unresolved index of a table with a single unclaimed prefix owns it for sure
-        THashMap<TPathId, ui32> unresolvedPerTable;
-        for (const auto& item : broken) {
-            if (!item.HasChildren) {
-                ++unresolvedPerTable[item.Parent->PathId];
-            }
-        }
-        // Migrated indexes predate prefix Bloom
-        for (auto& item : broken) {
-            if (item.Quarantined || item.Busy || item.HasChildren || item.Parent->Dropped()
-                || !Self->IsLocalId(item.Index->PathId) || unresolvedPerTable.at(item.Parent->PathId) != 1)
-            {
-                continue;
-            }
-            item.Bloom = RecoverPrefixBloomIndex(item.Index, item.Parent, recoveredVersion);
         }
 
         THashSet<TPathId> tablesToClean;
@@ -235,15 +169,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             const auto& parent = item.Parent;
             ParentsOfIndexesWithoutMetadata.insert(parent->PathId);
 
-            if (item.Bloom) {
-                Self->Indexes.Set(index->PathId, item.Bloom);
-                Self->PersistTableIndex(db, index->PathId);
-                Self->Indexes.Set(index->PathId, item.Bloom->AlterData);
-            } else {
-                // Type, keys and state cannot be restored reliably: keep the index visible but Invalid
-                Self->Indexes.Set(index->PathId, new TTableIndexInfo(recoveredVersion,
-                    NKikimrSchemeOp::EIndexTypeInvalid, NKikimrSchemeOp::EIndexStateInvalid, {}));
-            }
+            // Type, keys and state cannot be restored reliably: keep the index visible but Invalid
+            Self->Indexes.Set(index->PathId, new TTableIndexInfo(recoveredVersion,
+                NKikimrSchemeOp::EIndexTypeInvalid, NKikimrSchemeOp::EIndexStateInvalid, {}));
 
             if (!item.Quarantined && !parent->Dropped()) {
                 // Supersede the cached table description that lists the index as it was
@@ -263,7 +191,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 {"parentDropped", parent->Dropped()},
                 {"underOperation", item.Busy},
                 {"quarantined", item.Quarantined},
-                {"recovered", item.Bloom ? "prefix bloom" : (cleanup ? "drop" : "invalid")},
+                {"recovered", cleanup ? "drop" : "invalid"},
                 {"schemeshard", Self->TabletID()},
             );
         }

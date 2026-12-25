@@ -5345,7 +5345,7 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
         check();
     }
 
-    // Recovery must not persist a migrated index as a local one
+    // A migrated index without metadata stays Invalid in memory
     Y_UNIT_TEST(RecoverMigratedPrefixBloomIndexWithoutMetadata) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -5396,13 +5396,8 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
         TestDropTableIndex(runtime, tenant, ++txId, "/MyRoot/Tenant", R"(
             TableName: "Bloom"
             IndexName: "BloomIndex"
-        )");
-        env.TestWaitNotification(runtime, txId, tenant);
-        UNIT_ASSERT_VALUES_EQUAL(prefixes(), 0);
-
-        RebootTablet(runtime, tenant, runtime.AllocateEdgeActor());
-        TestDescribeResult(DescribePath(runtime, tenant, table), {NLs::PathExist, NLs::IndexesCount(0)});
-        UNIT_ASSERT_VALUES_EQUAL(prefixes(), 0);
+        )", {{NKikimrScheme::StatusPreconditionFailed, "lost its metadata"}});
+        UNIT_ASSERT_VALUES_EQUAL(prefixes(), 1);
     }
 
     // Under a TolerateOrphanedPaths placeholder nothing is dropped
@@ -5515,7 +5510,8 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
             {NLs::PathExist, NLs::PathVersionEqual(healthyVersion.Version)});
     }
 
-    Y_UNIT_TEST(RecoverPrefixBloomIndexWithoutMetadata) {
+    // The filter of an index without metadata cannot be identified: its drop is rejected
+    Y_UNIT_TEST(RecoverPrefixBloomIndexWithoutMetadataDropRejected) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         SetupLogging(runtime);
@@ -5552,164 +5548,29 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
 
         EraseIndexMetadata(runtime, indexPathId);
 
-        for (int i = 0; i < 2; ++i) {
-            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        auto check = [&]() {
+            // No idx_bloom_1 is synthesized for the prefix either
             TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom"), {NLs::PathExist, NLs::IndexesCount(1)});
             TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom/BloomIndex"),
-                {NLs::PathExist, NLs::IndexType(NKikimrSchemeOp::EIndexTypeLocalBloomFilter),
-                 NLs::IndexState(NKikimrSchemeOp::EIndexStateReady), NLs::IndexKeys({"Key1"})});
+                {NLs::PathExist, NLs::IndexType(NKikimrSchemeOp::EIndexTypeInvalid),
+                 NLs::IndexState(NKikimrSchemeOp::EIndexStateInvalid)});
             UNIT_ASSERT_VALUES_EQUAL(prefixes(), 1);
+        };
+        for (int i = 0; i < 2; ++i) {
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+            env.SimulateSleep(runtime, TDuration::Seconds(1));
+            check();
         }
 
         TestDropTableIndex(runtime, ++txId, "/MyRoot", R"(
             TableName: "Bloom"
             IndexName: "BloomIndex"
-        )");
+        )", {{NKikimrScheme::StatusPreconditionFailed, "lost its metadata"}});
+        check();
+
+        TestDropTable(runtime, ++txId, "/MyRoot", "Bloom");
         env.TestWaitNotification(runtime, txId);
-        UNIT_ASSERT_VALUES_EQUAL(prefixes(), 0);
-
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-        env.SimulateSleep(runtime, TDuration::Seconds(1));
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom"), {NLs::PathExist, NLs::IndexesCount(0)});
-        UNIT_ASSERT_VALUES_EQUAL(prefixes(), 0);
-    }
-
-    void CreateTwoBloomIndexes(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId, const TString& first, const TString& second) {
-        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
-            TableDescription {
-                Name: "Bloom"
-                Columns { Name: "Key1" Type: "Uint64" }
-                Columns { Name: "Key2" Type: "Uint64" }
-                Columns { Name: "Value" Type: "Utf8" }
-                KeyColumnNames: ["Key1", "Key2"]
-                PartitionConfig {
-                    ByKeyFilterPrefixes { PrefixLength: 1 FalsePositiveProbability: 0.01 }
-                    ByKeyFilterPrefixes { PrefixLength: 2 FalsePositiveProbability: 0.01 }
-                }
-            }
-            IndexDescription {
-                Name: "%s"
-                Type: EIndexTypeLocalBloomFilter
-                State: EIndexStateReady
-                KeyColumnNames: ["Key1"]
-                BloomFilterDescription { FalsePositiveProbability: 0.01 }
-            }
-            IndexDescription {
-                Name: "%s"
-                Type: EIndexTypeLocalBloomFilter
-                State: EIndexStateReady
-                KeyColumnNames: ["Key1", "Key2"]
-                BloomFilterDescription { FalsePositiveProbability: 0.01 }
-            }
-        )", first.c_str(), second.c_str()));
-        env.TestWaitNotification(runtime, txId);
-    }
-
-    // Two custom names, two prefixes: which prefix is whose is unknown
-    Y_UNIT_TEST(RecoverAmbiguousPrefixBloomIndexesWithoutMetadata) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        SetupLogging(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
-        ui64 txId = 100;
-
-        CreateTwoBloomIndexes(runtime, env, txId, "First", "Second");
-        auto prefixes = [&]() {
-            return DescribePath(runtime, "/MyRoot/Bloom", true).GetPathDescription()
-                .GetTable().GetPartitionConfig().ByKeyFilterPrefixesSize();
-        };
-        UNIT_ASSERT_VALUES_EQUAL(prefixes(), 2);
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom"), {NLs::IndexesCount(2)});
-
-        EraseIndexMetadata(runtime, GetPathId(DescribePath(runtime, "/MyRoot/Bloom/First")));
-        EraseIndexMetadata(runtime, GetPathId(DescribePath(runtime, "/MyRoot/Bloom/Second")));
-
-        for (int i = 0; i < 2; ++i) {
-            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-            env.SimulateSleep(runtime, TDuration::Seconds(1));
-            // No idx_bloom_<N> is synthesized for the prefixes either
-            TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom"), {NLs::PathExist, NLs::IndexesCount(2)});
-            for (const auto* name : {"First", "Second"}) {
-                TestDescribeResult(DescribePath(runtime, TStringBuilder() << "/MyRoot/Bloom/" << name),
-                    {NLs::PathExist, NLs::IndexType(NKikimrSchemeOp::EIndexTypeInvalid)});
-            }
-            UNIT_ASSERT_VALUES_EQUAL(prefixes(), 2);
-        }
-
-        // Either prefix may be Second's: First takes none
-        TestDropTableIndex(runtime, ++txId, "/MyRoot", R"(
-            TableName: "Bloom"
-            IndexName: "First"
-        )");
-        env.TestWaitNotification(runtime, txId);
-        for (int i = 0; i < 2; ++i) {
-            UNIT_ASSERT_VALUES_EQUAL(prefixes(), 2);
-            TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom"), {NLs::PathExist, NLs::IndexesCount(1)});
-            TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom/Second"),
-                {NLs::PathExist, NLs::IndexType(NKikimrSchemeOp::EIndexTypeInvalid)});
-            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-            env.SimulateSleep(runtime, TDuration::Seconds(1));
-        }
-
-        // The last one owns whatever is left
-        TestDropTableIndex(runtime, ++txId, "/MyRoot", R"(
-            TableName: "Bloom"
-            IndexName: "Second"
-        )");
-        env.TestWaitNotification(runtime, txId);
-        UNIT_ASSERT_VALUES_EQUAL(prefixes(), 0);
-
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-        env.SimulateSleep(runtime, TDuration::Seconds(1));
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom"), {NLs::PathExist, NLs::IndexesCount(0)});
-        UNIT_ASSERT_VALUES_EQUAL(prefixes(), 0);
-    }
-
-    // A length-one index may be named idx_bloom_2: names do not resolve prefixes
-    Y_UNIT_TEST(RecoverPrefixBloomIndexesIgnoringNames) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        SetupLogging(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
-        ui64 txId = 100;
-
-        CreateTwoBloomIndexes(runtime, env, txId, "idx_bloom_2", "Custom");
-        auto prefixLens = [&]() {
-            TStringBuilder result;
-            const auto config = DescribePath(runtime, "/MyRoot/Bloom", true).GetPathDescription().GetTable().GetPartitionConfig();
-            for (const auto& prefix : config.GetByKeyFilterPrefixes()) {
-                result << prefix.GetPrefixLength() << ";";
-            }
-            return TString(result);
-        };
-        EraseIndexMetadata(runtime, GetPathId(DescribePath(runtime, "/MyRoot/Bloom/idx_bloom_2")));
-        EraseIndexMetadata(runtime, GetPathId(DescribePath(runtime, "/MyRoot/Bloom/Custom")));
-
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-        for (const auto* name : {"idx_bloom_2", "Custom"}) {
-            TestDescribeResult(DescribePath(runtime, TStringBuilder() << "/MyRoot/Bloom/" << name),
-                {NLs::PathExist, NLs::IndexType(NKikimrSchemeOp::EIndexTypeInvalid)});
-        }
-
-        TestDropTableIndex(runtime, ++txId, "/MyRoot", R"(
-            TableName: "Bloom"
-            IndexName: "idx_bloom_2"
-        )");
-        env.TestWaitNotification(runtime, txId);
-        UNIT_ASSERT_VALUES_EQUAL(prefixLens(), "1;2;");
-
-        // A single unresolved index with several unclaimed prefixes is still not restored
-        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom/Custom"),
-            {NLs::PathExist, NLs::IndexType(NKikimrSchemeOp::EIndexTypeInvalid)});
-
-        TestDropTableIndex(runtime, ++txId, "/MyRoot", R"(
-            TableName: "Bloom"
-            IndexName: "Custom"
-        )");
-        env.TestWaitNotification(runtime, txId);
-        UNIT_ASSERT_VALUES_EQUAL(prefixLens(), "");
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Bloom"), {NLs::PathExist, NLs::IndexesCount(0)});
+        TestDescribeResult(DescribeById(runtime, indexPathId), {NLs::PathNotExist});
     }
 
 } // TBackupCollectionTests

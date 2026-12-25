@@ -8,49 +8,6 @@
 
 namespace NKikimr::NStorage {
 
-    class TStagedReplaceActor : public TActorBootstrapped<TStagedReplaceActor> {
-        TActorId Keeper;
-        NKikimrBlobStorage::TConfigReplacement Request;
-
-        void Submit() {
-            auto ev = std::make_unique<TEvNodeConfigInvokeOnRoot>();
-            auto* replace = ev->Record.MutableReplaceStorageConfig();
-            replace->SetForce(true);
-            *replace->MutableFromDisk() = Request;
-            Send(Keeper, ev.release(), IEventHandle::FlagTrackDelivery);
-        }
-
-        void Handle(TEvNodeConfigInvokeOnRootResult::TPtr ev) {
-            using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
-            const auto& result = ev->Get()->Record;
-            if (result.GetStatus() == TResult::RACE || result.GetStatus() == TResult::NO_QUORUM) {
-                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
-                return;
-            }
-            if (result.GetStatus() != TResult::OK) {
-                YDB_LOG_ERROR("Staged Replace failed", {"base", Request.GetExpectedBase()}, {"reason", result.GetErrorReason()});
-            }
-            PassAway();
-        }
-
-        STRICT_STFUNC(StateFunc,
-            hFunc(TEvNodeConfigInvokeOnRootResult, Handle);
-            cFunc(TEvents::TSystem::Wakeup, Submit);
-            cFunc(TEvents::TSystem::Undelivered, PassAway);
-        )
-
-    public:
-        explicit TStagedReplaceActor(NKikimrBlobStorage::TConfigReplacement&& request)
-            : Request(std::move(request))
-        {}
-
-        void Bootstrap(TActorId keeper) {
-            Keeper = keeper;
-            Become(&TThis::StateFunc);
-            Submit();
-        }
-    };
-
     TActorId TDistributedConfigKeeper::ReadConfig(std::vector<TString> paths, ui64 cookie) {
         class TReaderActor : public TActorBootstrapped<TReaderActor> {
             const std::vector<TString> Paths;
@@ -354,7 +311,6 @@ namespace NKikimr::NStorage {
             }
             record.MutablePromisedBallot()->CopyFrom(ballot);
             record.SetCommitPendingFingerprint(config->GetFingerprint());
-            record.ClearPendingReplacement();
             return true;
         }
         if (!sameAccepted) {
@@ -374,7 +330,6 @@ namespace NKikimr::NStorage {
         // The Accept quorum may include a voter that missed Prepare.
         record.MutablePromisedBallot()->CopyFrom(ballot);
         record.MutableAcceptedBallot()->CopyFrom(ballot);
-        record.ClearPendingReplacement();
         return true;
     }
 
@@ -396,7 +351,6 @@ namespace NKikimr::NStorage {
             return false;
         }
         record.MutableCommittedStorageConfig()->CopyFrom(config);
-        record.ClearPendingReplacement();
         record.ClearAcceptedBallot();
         record.ClearProposedStorageConfig();
         record.ClearCommitPendingFingerprint();
@@ -433,7 +387,6 @@ namespace NKikimr::NStorage {
             return false;
         }
         record.MutableCommittedStorageConfig()->CopyFrom(config);
-        record.ClearPendingReplacement();
         record.ClearPromisedBallot();
         record.ClearAcceptedBallot();
         record.ClearProposedStorageConfig();
@@ -465,7 +418,6 @@ namespace NKikimr::NStorage {
             return false;
         }
         record.MutableCommittedStorageConfig()->CopyFrom(config);
-        record.ClearPendingReplacement();
         record.ClearAcceptedBallot();
         record.ClearProposedStorageConfig();
         record.ClearCommitPendingFingerprint();
@@ -856,15 +808,8 @@ namespace NKikimr::NStorage {
                 if (!ApplyStorageConfig(*(LocalCommittedStorageConfig ?: BaseConfig))) {
                     return PassAway();
                 }
-                for (auto& [path, record] : MetadataByPath) {
+                for (const auto& [path, record] : MetadataByPath) {
                     ObservePendingCommit(record);
-                    if (record.HasPendingReplacement()) {
-                        if (CanForceReplace() && UsesConfigBallot(*StorageConfig)
-                                && TStorageConfigMeta(*StorageConfig) == record.GetPendingReplacement().GetExpectedBase()) {
-                            Register(new TStagedReplaceActor(std::move(*record.MutablePendingReplacement())));
-                        }
-                        record.ClearPendingReplacement();
-                    }
                 }
 
                 if (LocalCommittedStorageConfig) { // write back committed configuration to all drives that do not have it

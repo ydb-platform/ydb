@@ -405,10 +405,6 @@ namespace NKikimr::NStorage {
             return BridgeInfo && !BridgeInfo->IsImplicit;
         }
 
-        bool CanForceReplace() const {
-            return SelfManagementEnabled && StorageConfig && !IsBridged() && !StorageConfig->HasClusterState();
-        }
-
         // currently active storage config
         TStorageConfigPtr StorageConfig;
         TStorageConfigPtr RecoveredLegacyBase; // published after voting ended, pending full proposal recovery
@@ -996,16 +992,12 @@ namespace NKikimr::NStorage {
         >;
 
         struct TInvokeOperation {
-            enum class EKind { Regular, ConfigUpdate, ForcedReplace, BridgeFailover, DataCenterFailover };
-            enum class EPriority { Regular, ForcedReplace, Failover };
+            enum class EKind { Regular, ConfigUpdate, BridgeFailover, DataCenterFailover };
             TActorId ActorId; // originating actor id or empty if this was triggered by system
             EKind Kind = EKind::Regular;
 
-            EPriority Priority() const {
-                if (Kind == EKind::BridgeFailover || Kind == EKind::DataCenterFailover) {
-                    return EPriority::Failover;
-                }
-                return Kind == EKind::ForcedReplace ? EPriority::ForcedReplace : EPriority::Regular;
+            bool IsFailover() const {
+                return Kind == EKind::BridgeFailover || Kind == EKind::DataCenterFailover;
             }
         };
         std::deque<TInvokeOperation> InvokeQ; // operations queue; first is always the being executed one
@@ -1013,8 +1005,8 @@ namespace NKikimr::NStorage {
         std::deque<TEvNodeConfigInvokeOnRoot::TPtr> InvokeOnRootPending;
         bool DeadActorWaitingForProposition = false;
 
-        std::optional<TInvokeOperation::EKind> QueuedHigherPriorityOperation(TActorId actor) const {
-            if (InvokeQ.size() > 1 && InvokeQ.front().ActorId == actor && InvokeQ.front().Priority() < InvokeQ[1].Priority()) {
+        std::optional<TInvokeOperation::EKind> QueuedFailover(TActorId actor) const {
+            if (InvokeQ.size() > 1 && InvokeQ.front().ActorId == actor && !InvokeQ.front().IsFailover() && InvokeQ[1].IsFailover()) {
                 return InvokeQ[1].Kind;
             }
             return std::nullopt;
@@ -1022,7 +1014,7 @@ namespace NKikimr::NStorage {
 
         bool ShouldYieldToBridgeFailover(TActorId actor) const {
             using EKind = TInvokeOperation::EKind;
-            return QueuedHigherPriorityOperation(actor) == EKind::BridgeFailover && InvokeQ.front().Kind == EKind::ConfigUpdate;
+            return QueuedFailover(actor) == EKind::BridgeFailover && InvokeQ.front().Kind == EKind::ConfigUpdate;
         }
 
         class TInvokeRequestHandlerActor;
@@ -1288,9 +1280,6 @@ namespace NKikimr::NStorage {
             const NKikimrBlobStorage::TStorageConfig& proposed);
 
     std::optional<TString> ValidateConfig(const NKikimrBlobStorage::TStorageConfig& config);
-
-    void CheckDistconfRecoveryYaml(const TString& yaml, const NKikimrConfig::TAppConfig& appConfig,
-        const NKikimrBlobStorage::TStorageConfig& base, bool allowUnknownFields);
 
     std::optional<TString> ValidateBridgeClusterState(const NKikimrBridge::TClusterState& state);
 

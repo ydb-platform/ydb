@@ -7,7 +7,6 @@
 #include <ydb/core/blobstorage/base/pdisk_config_validation.h>
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/mind/bscontroller/group_geometry_info.h>
-#include <ydb/library/yaml_config/yaml_config.h>
 
 #include <google/protobuf/util/message_differencer.h>
 
@@ -580,38 +579,6 @@ namespace NKikimr::NStorage {
             }
         }
         return {};
-    }
-
-    void CheckDistconfRecoveryYaml(const TString& yaml, const NKikimrConfig::TAppConfig& appConfig,
-            const NKikimrBlobStorage::TStorageConfig& base, bool allowUnknownFields) {
-        const auto check = [&](const NKikimrConfig::TAppConfig& app) {
-            if (app.HasBridgeConfig()) {
-                ythrow yexception() << "Cannot configure a bridge during configuration recovery";
-            }
-            if (app.GetNameserviceConfig().GetClusterUUID() != base.GetClusterUUID()) {
-                ythrow yexception() << "Cannot change the cluster UUID during configuration recovery";
-            }
-            if (app.GetFeatureFlags().GetForceDistconfDisable()) {
-                ythrow yexception() << "Cannot set force_distconf_disable during configuration recovery";
-            }
-            const auto& policy = app.GetSelfManagementConfig();
-            if (!policy.GetEnabled() || policy.GetEnableDistconfCommitBarrier() != IsVotingConfig(base)) {
-                ythrow yexception() << "Change the Distconf mode with a regular Replace";
-            }
-        };
-        check(appConfig);
-        auto doc = NFyaml::TDocument::Parse(yaml);
-        doc.Resolve();
-        NYamlConfig::EnumerateDistinctProjections(doc, {"/feature_flags", "/self_management_config", "/nameservice_config", "/bridge_config"},
-            [&](NFyaml::TNodeRef config) { check(NYamlConfig::YamlToProto(config, true, false)); });
-        if (doc.Root().Map().Has("selector_config")) {
-            TSimpleSharedPtr<NYamlConfig::TBasicUnknownFieldsCollector> unknown =
-                allowUnknownFields ? nullptr : new NYamlConfig::TBasicUnknownFieldsCollector;
-            NYamlConfig::ValidateConfig(doc, nullptr, unknown);
-            if (unknown && !unknown->GetUnknownKeys().empty()) {
-                ythrow yexception() << "Unknown field " << unknown->GetUnknownKeys().begin()->first;
-            }
-        }
     }
 
     std::optional<TString> ValidateConfig(const NKikimrBlobStorage::TStorageConfig& config) {

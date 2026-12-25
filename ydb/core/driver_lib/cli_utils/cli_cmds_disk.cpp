@@ -462,9 +462,7 @@ public:
         config.Opts->AddLongOption("committed-yaml",
             "Write committed YAML. With voting enabled, keep all voters stopped. Acknowledged changes may be lost.")
             .Optional().RequiredArgument("PATH").StoreResult(&CommittedYamlPath);
-        config.Opts->AddLongOption("proposed-yaml",
-            "YAML file for ProposedStorageConfig.ConfigComposite. With voting enabled, stage a forced Replace on one "
-            "stopped voter using its own dump. On restart the root must still have the same base and obtain quorum")
+        config.Opts->AddLongOption("proposed-yaml", "YAML file for ProposedStorageConfig.ConfigComposite")
             .Optional().RequiredArgument("PATH").StoreResult(&ProposedYamlPath);
         config.Opts->AddLongOption("clear-proposed", "Clear ProposedStorageConfig before writing")
             .Optional().StoreTrue(&ClearProposed);
@@ -516,16 +514,14 @@ public:
             return EXIT_FAILURE;
         }
 
-        if (NStorage::IsVotingConfig(rec.GetCommittedStorageConfig()) && (!CommittedYamlPath.empty() || !ProposedYamlPath.empty())) {
-            if ((!CommittedYamlPath.empty() && !ProposedYamlPath.empty()) || ClearProposed || AutoPrev) {
-                Cerr << "Choose --proposed-yaml or --committed-yaml without other metadata edits" << Endl;
+        if (NStorage::IsVotingConfig(rec.GetCommittedStorageConfig()) && !CommittedYamlPath.empty()) {
+            if (!ProposedYamlPath.empty() || ClearProposed || AutoPrev) {
+                Cerr << "Voting recovery requires --committed-yaml without other metadata edits" << Endl;
                 return EXIT_FAILURE;
             }
             try {
-                const bool propose = !ProposedYamlPath.empty();
-                const auto mode = propose ? NPDisk::ERecoveryMode::Propose : NPDisk::ERecoveryMode::Commit;
-                const auto yaml = TUnbufferedFileInput(propose ? ProposedYamlPath : CommittedYamlPath).ReadAll();
-                Cout << NPDisk::RecoverPDiskMetadata(Path, rec, MainKey, yaml, mode, DryRun) << Endl;
+                const auto yaml = TUnbufferedFileInput(CommittedYamlPath).ReadAll();
+                Cout << NPDisk::RecoverPDiskMetadata(Path, rec, MainKey, yaml, DryRun) << Endl;
                 return EXIT_SUCCESS;
             } catch (const std::exception& ex) {
                 Cerr << ex.what() << Endl;
@@ -533,7 +529,7 @@ public:
             }
         }
         if (DryRun) {
-            Cerr << "--dry-run requires a voting metadata dump and --proposed-yaml or --committed-yaml" << Endl;
+            Cerr << "--dry-run requires a voting metadata dump and --committed-yaml" << Endl;
             return EXIT_FAILURE;
         }
 

@@ -94,9 +94,6 @@ namespace NKikimr::NStorage {
         if (op && op->Command.GetQueryConfig().GetRequireFresh()) {
             return true;
         }
-        if (op && op->Command.GetReplaceStorageConfig().GetForce() && op->Command.GetReplaceStorageConfig().GetDryRun()) {
-            return false;
-        }
         if (Self->HasPreparedBallot()) {
             return false;
         }
@@ -915,7 +912,7 @@ namespace NKikimr::NStorage {
                     AUDIT_PART("reason", TString(), false)
                     AUDIT_PART("operation", "REPLACE CONFIG")
                     AUDIT_PART("old_config", Self->MainConfigYaml)
-                    AUDIT_PART("new_config", NewYaml)
+                    AUDIT_PART("new_config", replaceConfig.GetYAML())
                 );
             }
         }
@@ -965,11 +962,11 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::WaitOutPileLeases(TMonotonic until, std::function<void()> callback) {
         // nothing has been proposed yet, so the failover queued meanwhile interrupts the wait (see HandleFailoverQueued)
-        if (Self->QueuedHigherPriorityOperation(SelfId()) == TInvokeOperation::EKind::BridgeFailover) {
+        if (Self->QueuedFailover(SelfId()) == TInvokeOperation::EKind::BridgeFailover) {
             throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
         }
         OnLeasesRetired = [this, callback = std::move(callback)] {
-            if (Self->QueuedHigherPriorityOperation(SelfId()) == TInvokeOperation::EKind::BridgeFailover) {
+            if (Self->QueuedFailover(SelfId()) == TInvokeOperation::EKind::BridgeFailover) {
                 // the end of the wait may come before the notification of the failover queued meanwhile
                 throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
             }
@@ -1303,21 +1300,16 @@ namespace NKikimr::NStorage {
             return;
         }
         if (const auto& record = ev->Get()->Record; !IsSelfStatic && (record.HasQueryBridgeRollbackStatus() ||
-                record.HasRollbackBridge() || record.HasChangeDataCenterState() ||
-                (record.GetReplaceStorageConfig().GetForce() && CanForceReplace()))) {
+                record.HasRollbackBridge() || record.HasChangeDataCenterState())) {
             if (ConnectedToStaticNode && StaticNodeSessionId) {
                 // dynamic nodes have no binding of their own, the static node they are subscribed to forwards it
                 ForwardInvokeOnRoot(std::move(ev), ConnectedToStaticNode);
             } else {
                 auto response = std::make_unique<TEvNodeConfigInvokeOnRootResult>();
                 response->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::NO_QUORUM);
-                if (record.HasReplaceStorageConfig()) {
-                    response->Record.SetErrorReason("No static node connection for forced Replace");
-                } else {
-                    response->Record.SetErrorReason(record.HasChangeDataCenterState()
-                        ? "No static node connection for the data center operation"
-                        : "No static node connection for the rollback of the bridged cluster");
-                }
+                response->Record.SetErrorReason(record.HasChangeDataCenterState()
+                    ? "No static node connection for the data center operation"
+                    : "No static node connection for the rollback of the bridged cluster");
                 SendInvokeResult(ev->Sender, SelfId(), ev->Cookie, ev->InterconnectSession, std::move(response));
             }
             return;
@@ -1473,10 +1465,7 @@ namespace NKikimr::NStorage {
         using EKind = TInvokeOperation::EKind;
         if (const auto* op = std::get_if<TInvokeExternalOperation>(&Query)) {
             if (op->Command.HasReplaceStorageConfig()) {
-                const auto& request = op->Command.GetReplaceStorageConfig();
-                const bool force = request.GetForce() && !request.GetDryRun() && Self->CanForceReplace()
-                    && (!request.HasFromDisk() || TStorageConfigMeta(*Self->StorageConfig) == request.GetFromDisk().GetExpectedBase());
-                return force ? EKind::ForcedReplace : EKind::ConfigUpdate;
+                return EKind::ConfigUpdate;
             }
             if (op->Command.HasChangeDataCenterState() && CanPrioritizeDataCenterChange(op->Command.GetChangeDataCenterState())) {
                 return EKind::DataCenterFailover;
@@ -1541,14 +1530,14 @@ namespace NKikimr::NStorage {
         TInvokeOperation operation{actorId, handler->ClassifyForQueue()};
         const bool start = !deferExecution && queue.empty();
         auto pos = queue.end();
-        if (operation.Priority() != TInvokeOperation::EPriority::Regular && !queue.empty()) {
+        if (operation.IsFailover() && !queue.empty()) {
             pos = std::find_if(deferExecution ? queue.begin() : std::next(queue.begin()), queue.end(),
-                [&](const TInvokeOperation& item) { return item.Priority() < operation.Priority(); });
+                [](const TInvokeOperation& item) { return !item.IsFailover(); });
         }
         queue.insert(pos, operation);
         if (start) {
             TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvExecuteQuery, 0, actorId, {}, nullptr, 0));
-        } else if (!deferExecution && QueuedHigherPriorityOperation(queue.front().ActorId) && queue[1].ActorId == actorId) {
+        } else if (!deferExecution && QueuedFailover(queue.front().ActorId) && queue[1].ActorId == actorId) {
             if (CurrentProposition && ShouldYieldToBridgeFailover(queue.front().ActorId)) {
                 const auto& command = std::get<TInvokeExternalOperation>(handler->Query).Command.GetSwitchBridgeClusterState();
                 ExpireScatterTask(CurrentProposition->ScatterCookie, false, &command.GetNewClusterState());

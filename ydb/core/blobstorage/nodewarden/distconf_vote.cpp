@@ -106,7 +106,6 @@ namespace NKikimr::NStorage {
             response->SetHigherRound(Max(response->GetHigherRound(), result.HigherRound));
             if (ok) {
                 TEvGather::TPrepareStorageConfig::TGroup group;
-                result.Record->ClearPendingReplacement();
                 group.MutableRecord()->Swap(&*result.Record);
                 auto *disk = group.AddDisks();
                 SelfNode.Serialize(disk->MutableNodeId());

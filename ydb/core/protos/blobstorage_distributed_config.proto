@@ -48,18 +48,12 @@ message TConfigBallot {
     NActorsProto.TActorId RootId = 2;
 }
 
-message TConfigReplacement {
-    TStorageConfigMeta ExpectedBase = 1;
-    bytes CompressedYaml = 2 [(Ydb.sensitive) = true];
-}
-
 message TPDiskMetadataRecord {
     TStorageConfig CommittedStorageConfig = 1; // currently active storage config
     TStorageConfig ProposedStorageConfig = 2; // proposed storage config
     bytes CommitPendingFingerprint = 3; // durable commit of the matching proposal, awaiting publication
     TConfigBallot PromisedBallot = 4;
     TConfigBallot AcceptedBallot = 5; // ballot that accepted ProposedStorageConfig
-    TConfigReplacement PendingReplacement = 6;
 }
 
 message TConfigVoters {
@@ -376,8 +370,6 @@ message TEvNodeConfigInvokeOnRoot {
         optional string PeerName = 7;
         bool DryRun = 8;
         bool AllowUnknownFields = 9;
-        bool Force = 10;
-        TConfigReplacement FromDisk = 11;
     }
 
     message TBootstrapCluster {

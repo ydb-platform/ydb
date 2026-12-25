@@ -25,7 +25,6 @@
 #include <ydb/library/pdisk_io/sector_map.h>
 #include <ydb/library/testlib/helpers.h>
 
-#include <ydb/library/yaml_config/yaml_config_compress.h>
 #include <ydb/library/yaml_config/yaml_config_parser.h>
 #include <google/protobuf/text_format.h>
 #include <library/cpp/streams/zstd/zstd.h>
@@ -7725,42 +7724,6 @@ selector_config: []
         CheckDurableConfigConverges(fixture, child);
     }
 
-    Y_UNIT_TEST_TWIN(ForcedReplaceFromDiskRejectsStaleBase, recoverAccepted) {
-        TCommitConfirmationFixture fixture;
-        fixture.UseMirror3dcGroup(3, true);
-        auto expected = fixture.Config;
-        if (recoverAccepted) {
-            expected = MakeNextConfig(fixture.Config);
-            NKikimrBlobStorage::TConfigBallot ballot;
-            ballot.SetRound(1);
-            ActorIdToProto(TActorId(2, 0, 256, 1), ballot.MutableRootId());
-            for (ui32 node : {2, 3}) {
-                UNIT_ASSERT(NStorage::ApplyConfigBallot(fixture.Metadata(node), ballot, nullptr));
-                UNIT_ASSERT(NStorage::ApplyConfigBallot(fixture.Metadata(node), ballot, &expected));
-            }
-        }
-        fixture.Start();
-        auto request = fixture.MakeReplaceRequest(0, "mirror-3-dc");
-        auto* replace = request->Record.MutableReplaceStorageConfig();
-        replace->SetForce(true);
-        auto* staged = replace->MutableFromDisk();
-        staged->SetCompressedYaml(NYamlConfig::CompressYamlString(replace->GetYAML()));
-        replace->ClearYAML();
-        *staged->MutableExpectedBase() = NStorage::TStorageConfigMeta(fixture.Config);
-        if (!recoverAccepted) {
-            staged->MutableExpectedBase()->SetFingerprint("other");
-        }
-        auto& runtime = fixture.Runtime;
-        const auto root = fixture.Root();
-        const auto edge = runtime.AllocateEdgeActor(root.NodeId());
-        runtime.Send(IEventHandle::Create(root, edge, request.release()), root.NodeId());
-        const auto response = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(edge);
-        const auto& result = response->Get()->Record;
-        UNIT_ASSERT_C(result.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR, result.DebugString());
-        UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "no longer current");
-        CheckDurableConfigConverges(fixture, expected);
-    }
-
     Y_UNIT_TEST(ReplaceAloneDoesNotReadmitAnErasedVotingDisk) {
         using TWrite = NStorage::TEvNodeWardenWriteMetadata;
         using TWriteResult = NStorage::TEvNodeWardenWriteMetadataResult;
@@ -14069,6 +14032,8 @@ selector_config: []
                 auto result = std::make_unique<TEvBlobStorage::TEvControllerProposeConfigResponse>();
                 if (ev->Get<TEvBlobStorage::TEvControllerProposeConfigRequest>()->Record.HasConfigHash()) {
                     ++proposes;
+                    UNIT_ASSERT(proposes <= 3);
+                    result->Record.SetConsoleConfigVersion(behind && proposes == 2 ? 0 : Min(commits, 1u));
                     result->Record.SetStatus(NKikimrBlobStorage::TEvControllerProposeConfigResponse::CommitIsNeeded);
                     if (delayPropose && proposes == 1) {
                         firstProposeResponse = IEventHandle::CreateUnique(ev->Sender, tabletServer,
@@ -14076,16 +14041,9 @@ selector_config: []
                         return false;
                     }
                     if (proposes == 2) {
-                        if (behind) {
-                            result->Record.SetConsoleConfigVersion(0);
-                        }
                         secondProposeResponse = IEventHandle::CreateUnique(ev->Sender, tabletServer,
                             result.release(), 0, ev->Cookie);
                         return false;
-                    }
-                    if (proposes > 2) {
-                        UNIT_ASSERT(behind && proposes == 3);
-                        result->Record.SetConsoleConfigVersion(1);
                     }
                 } else {
                     result->Record.SetStatus(NKikimrBlobStorage::TEvControllerProposeConfigResponse::ReverseCommit);
@@ -14134,7 +14092,7 @@ selector_config: []
         runtime.Send(duplicateCommitResponse.release(), 1);
         SimUntil(runtime, [] { return false; }, TDuration::MilliSeconds(1));
         runtime.Send(secondProposeResponse.release(), 1);
-        const ui32 expected = behind ? 3 : 2;
+        const ui32 expected = behind && voting ? 3 : 2;
         UNIT_ASSERT(SimUntil(runtime, [&] { return commits == expected; }));
         UNIT_ASSERT_VALUES_EQUAL(publishedYaml, fixture.MakeReplacementYaml(1, "mirror-3-dc"));
         const auto winner = QueryKeeper(runtime, fixture.Keepers.front()).GetQueryConfig().GetConfig();
@@ -15472,11 +15430,7 @@ selector_config: []
         ConsoleConfig,
     };
 
-    enum class EValidationScenario { Timeout, SlowResponses, ForcedReplace };
-
-    void CheckChangedReplaceValidation(EConfigValidationWait wait, bool voting,
-                                       EValidationScenario scenario = EValidationScenario::Timeout) {
-        const bool slowResponses = scenario == EValidationScenario::SlowResponses;
+    void CheckChangedReplaceValidation(EConfigValidationWait wait, bool voting, bool slowResponses = false) {
         const ui32 nodeCount = slowResponses ? 20 : 3;
         TCommitConfirmationFixture fixture(true, nodeCount);
         fixture.UseMirror3dcGroup(nodeCount, voting);
@@ -15502,7 +15456,6 @@ selector_config: []
         TActorId replaceEdge;
         TActorId queryEdge;
         TActorId nextEdge;
-        TActorId dryRunEdge;
         bool holdValidation = true;
         bool controllerConnected = false;
         bool consoleConnected = false;
@@ -15514,8 +15467,9 @@ selector_config: []
         THashMap<TActorId, ui32> refillOrigins;
         THashMap<ui32, ui32> fullRefillReplies;
         std::vector<std::unique_ptr<IEventHandle>> delayedResponses;
-        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
-        std::optional<TResult> replaceResponse, queryResponse, nextResponse, dryRunResponse;
+        std::optional<NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult> replaceResponse;
+        std::optional<NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult> queryResponse;
+        std::optional<NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult> nextResponse;
         runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
             SetMetadataDiskGuid(nodeId, *ev);
             if (!tabletServer) {
@@ -15527,7 +15481,6 @@ selector_config: []
                 return false;
             }
             if ((queryEdge && CaptureInvokeResult(*ev, queryEdge, queryResponse))
-                || (dryRunEdge && CaptureInvokeResult(*ev, dryRunEdge, dryRunResponse))
                 || (nextEdge && CaptureInvokeResult(*ev, nextEdge, nextResponse))) {
                 return false;
             }
@@ -15624,7 +15577,6 @@ selector_config: []
         const TInstant started = runtime.GetClock();
         auto replace = fixture.MakeReplaceRequest(0, "mirror-3-dc");
         replace->Record.MutableReplaceStorageConfig()->SetSkipConsoleValidation(wait != EConfigValidationWait::ConsoleConfig);
-        replace->Record.MutableReplaceStorageConfig()->SetAllowUnknownFields(scenario == EValidationScenario::ForcedReplace);
         runtime.Send(IEventHandle::Create(fixture.Keepers.front(), replaceEdge, replace.release()), 1);
         if (slowResponses) {
             UNIT_ASSERT(SimUntil(runtime, [&] { return slowReplies == 1; }));
@@ -15654,6 +15606,7 @@ selector_config: []
             }
             UNIT_ASSERT(QueryKeeper(runtime, fixture.Keepers.front(), true).HasScepter());
             UNIT_ASSERT(SimUntil(runtime, [&] { return replaceResponse && queryResponse; }, TDuration::Seconds(35)));
+            using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
             UNIT_ASSERT_C(replaceResponse->GetStatus() == TResult::OK, replaceResponse->DebugString());
             UNIT_ASSERT_C(queryResponse->GetStatus() == TResult::OK, queryResponse->DebugString());
             UNIT_ASSERT_VALUES_EQUAL(queryResponse->GetQueryConfig().GetConfig().GetGeneration(), 2);
@@ -15683,39 +15636,9 @@ selector_config: []
         }
         UNIT_ASSERT(SimUntil(runtime, [&] { return !delayedResponses.empty(); }, TDuration::Seconds(25)));
         UNIT_ASSERT(!replaceResponse && !queryResponse);
-        if (scenario == EValidationScenario::ForcedReplace) {
-            const auto sendForce = [&](TActorId& edge, ui64 version, bool dryRun) {
-                edge = runtime.AllocateEdgeActor(1);
-                auto request = fixture.MakeReplaceRequest(version, "mirror-3-dc", "  log_config: {default_level: 5}\n");
-                auto* cmd = request->Record.MutableReplaceStorageConfig();
-                cmd->SetForce(true);
-                cmd->SetSkipConsoleValidation(false);
-                cmd->SetDryRun(dryRun);
-                runtime.Send(IEventHandle::Create(fixture.Keepers.front(), edge, request.release()), 1);
-            };
-            sendForce(dryRunEdge, 1, true);
-            UNIT_ASSERT(!SimUntil(runtime, [&] { return replaceResponse || dryRunResponse; }, TDuration::Seconds(1)));
-            UNIT_ASSERT_VALUES_EQUAL(proposedWrites, 0);
-            sendForce(nextEdge, 0, false);
-            UNIT_ASSERT(SimUntil(runtime, [&] {
-                return replaceResponse && nextResponse && queryResponse && dryRunResponse;
-            }, TDuration::Seconds(5)));
-            UNIT_ASSERT_C(replaceResponse->GetStatus() == TResult::RACE, replaceResponse->DebugString());
-            UNIT_ASSERT_STRING_CONTAINS(replaceResponse->GetErrorReason(), "forced Replace");
-            UNIT_ASSERT_C(nextResponse->GetStatus() == TResult::OK, nextResponse->DebugString());
-            UNIT_ASSERT_C(dryRunResponse->GetStatus() == TResult::OK, dryRunResponse->DebugString());
-            UNIT_ASSERT_C(queryResponse->GetStatus() == TResult::OK, queryResponse->DebugString());
-            const auto& winner = queryResponse->GetQueryConfig().GetConfig();
-            UNIT_ASSERT_VALUES_EQUAL(winner.GetGeneration(), 2);
-            UNIT_ASSERT_VALUES_EQUAL(NStorage::IsVotingConfig(winner), voting);
-            UNIT_ASSERT(proposedWrites > 0);
-            ReplayDelayedEvents(runtime, delayedResponses);
-            CheckDurableConfigConverges(fixture, winner);
-            UNIT_ASSERT_VALUES_EQUAL(firstResponseCount, 1);
-            return;
-        }
         UNIT_ASSERT_C(SimUntil(runtime, [&] { return replaceResponse && queryResponse; },
             started + TDuration::Minutes(10) + TDuration::Seconds(5) - runtime.GetClock()), "validation blocked the configuration queue");
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
         UNIT_ASSERT_C(replaceResponse->GetStatus() == TResult::ERROR, replaceResponse->DebugString());
         UNIT_ASSERT_C(TString(replaceResponse->GetErrorReason()).Contains("Timed out waiting for BSC or Console"),
             replaceResponse->DebugString());
@@ -15754,57 +15677,7 @@ selector_config: []
     }
 
     Y_UNIT_TEST(RefillBoundedDuringSlowValidation) {
-        CheckChangedReplaceValidation(EConfigValidationWait::ConsoleConfig, false, EValidationScenario::SlowResponses);
-    }
-
-    Y_UNIT_TEST_TWIN(ForcedReplacePreemptsBscValidation, voting) {
-        CheckChangedReplaceValidation(EConfigValidationWait::ControllerConfig, voting, EValidationScenario::ForcedReplace);
-    }
-
-    Y_UNIT_TEST_TWIN(ForcedReplacePreemptsConsoleValidation, voting) {
-        CheckChangedReplaceValidation(EConfigValidationWait::ConsoleConfig, voting, EValidationScenario::ForcedReplace);
-    }
-
-    Y_UNIT_TEST_TWIN(ForcedReplaceDoesNotInterruptProposal, voting) {
-        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
-        TCommitConfirmationFixture fixture(true);
-        fixture.UseMirror3dcGroup(3, voting);
-        fixture.State.RequiredRootNodeId = 1;
-        fixture.Start();
-        auto& runtime = fixture.Runtime;
-        const auto root = fixture.Root();
-        const auto first = runtime.AllocateEdgeActor(1);
-        const auto second = runtime.AllocateEdgeActor(1);
-        std::optional<TResult> firstResponse, secondResponse;
-        std::vector<std::unique_ptr<IEventHandle>> delayed;
-        bool hold = true;
-        runtime.FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
-            if (hold && nodeId != 1 && IsProposalWrite(*ev, 2)) {
-                delayed.push_back(std::move(ev));
-                return false;
-            }
-            return !HandleReplaceEvent(runtime, nodeId, *ev, first, firstResponse)
-                && !CaptureInvokeResult(*ev, second, secondResponse);
-        };
-        Y_DEFER { runtime.FilterFunction = {}; };
-        runtime.Send(IEventHandle::Create(root, first, fixture.MakeReplaceRequest(0, "mirror-3-dc").release()), 1);
-        UNIT_ASSERT(SimUntil(runtime, [&] {
-            return fixture.Metadata(1).GetProposedStorageConfig().GetGeneration() == 2 && !delayed.empty();
-        }));
-        auto request = fixture.MakeReplaceRequest(0, "mirror-3-dc", "  log_config: {default_level: 5}\n");
-        request->Record.MutableReplaceStorageConfig()->SetForce(true);
-        request->Record.MutableReplaceStorageConfig()->SetSkipConsoleValidation(false);
-        runtime.Send(IEventHandle::Create(root, second, request.release()), 1);
-        UNIT_ASSERT(!SimUntil(runtime, [&] { return firstResponse || secondResponse; }, TDuration::Seconds(1)));
-        hold = false;
-        ReplayDelayedEvents(runtime, delayed);
-        UNIT_ASSERT(SimUntil(runtime, [&] { return firstResponse && secondResponse; }));
-        UNIT_ASSERT_C(firstResponse->GetStatus() == TResult::OK, firstResponse->DebugString());
-        UNIT_ASSERT_C(secondResponse->GetStatus() == TResult::ERROR, secondResponse->DebugString());
-        UNIT_ASSERT_STRING_CONTAINS(secondResponse->GetErrorReason(), "version must be increasing by one");
-        const auto winner = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
-        UNIT_ASSERT_VALUES_EQUAL(winner.GetGeneration(), 2);
-        CheckDurableConfigConverges(fixture, winner);
+        CheckChangedReplaceValidation(EConfigValidationWait::ConsoleConfig, false, true);
     }
 
     Y_UNIT_TEST(ReplaceConfirmsCommitAfterPipeClose) {

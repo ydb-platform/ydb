@@ -232,6 +232,9 @@ struct TTestState {
         TVDiskID vDiskId = VDiskIDFromVDiskID(ev->Record.GetVDiskID());
         std::unique_ptr<TEvBlobStorage::TEvVGetBlockResult> result(new TEvBlobStorage::TEvVGetBlockResult(
                 status, tabletId, vDiskId, TAppData::TimeProvider->Now(), 0, nullptr, nullptr, nullptr, nullptr));
+        if (status == NKikimrProto::OK) { // VDisk always reports the blocked generation along with OK
+            result->Record.SetGeneration(1);
+        }
         return result;
     }
 

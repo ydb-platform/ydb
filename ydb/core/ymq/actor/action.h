@@ -84,7 +84,10 @@ public:
             configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::NeedQueueTags;
         }
         if (TProxyActor::NeedCreateProxyActor(Action_)) {
-            configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::NeedQueueLeader;
+            // Every action of a queue depends on both of them: the deadline of detailed counters is stored
+            // in the attributes, and the tags are returned in the response metadata (see SendReplyAndDie).
+            configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::NeedQueueAttributes;
+            configurationFlags |= TSqsEvents::TEvGetConfiguration::EFlags::NeedQueueTags;
         }
         bool enableThrottling = (Action_ != EAction::CreateQueue);
         this->Send(MakeSqsServiceID(this->SelfId().NodeId()),

@@ -995,6 +995,10 @@ void TSqsService::HandleQueuesList(TSqsEvents::TEvQueuesList::TPtr& ev) {
                         if (!oldListIt->second->GetLeaderNodeRequests_.empty()) {
                             QueuesWithGetNodeWaitingRequests.insert(oldListIt->second);
                         }
+                    } else if (newListIt->TopicCreated && !oldListIt->second->TopicCreated_) {
+                        // The topic has been created by another node.
+                        oldListIt->second->TopicCreated_ = true;
+                        oldListIt->second->LocalLeaderWayMoved();
                     }
                     ++oldListIt;
                     ++newListIt;

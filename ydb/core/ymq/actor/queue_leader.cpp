@@ -25,6 +25,11 @@ namespace NKikimr::NSQS {
 
 constexpr ui64 REQUEST_CONFIGURATION_TAG = 2;
 
+// Attributes and tags are read by the same query and live in the same cache.
+static bool NeedAttributesCache(const TSqsEvents::TEvGetConfiguration& request) {
+    return request.AreQueueAttributesNeeded() || request.AreQueueTagsNeeded();
+}
+
 TQueueLeader::TQueueLeader(
     TString userName,
     TString queueName,
@@ -79,7 +84,7 @@ STATEFN(TQueueLeader::StateInit) {
         hFunc(TSqsEvents::TEvActionCounterChanged, HandleActionCounterChanged);
         hFunc(TSqsEvents::TEvLocalCounterChanged, HandleLocalCounterChanged);
         hFunc(TSqsEvents::TEvExecute, HandleExecuteWhileIniting);
-        hFunc(TSqsEvents::TEvClearQueueAttributesCache, HandleClearQueueAttributesCache);
+        IgnoreFunc(TSqsEvents::TEvClearQueueAttributesCache); // nothing is cached yet, and the attributes can't be read without the queue version
         hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
         hFunc(TEvWakeup, HandleWakeup);
     default:
@@ -139,7 +144,8 @@ void TQueueLeader::HandleGetConfigurationWhileIniting(TSqsEvents::TEvGetConfigur
 }
 
 void TQueueLeader::HandleGetConfigurationWhileWorking(TSqsEvents::TEvGetConfiguration::TPtr& ev) {
-    if (ev->Get()->NeedQueueAttributes && TActivationContext::Now() <= AttributesUpdateTime_ + QueueAttributesCacheTime_ && QueueAttributes_) {
+    const bool cacheIsFresh = QueueAttributes_ && TActivationContext::Now() <= AttributesUpdateTime_ + QueueAttributesCacheTime_;
+    if (cacheIsFresh || !NeedAttributesCache(*ev->Get())) {
         AnswerGetConfiguration(ev);
     } else {
         LWPROBE(QueueAttributesCacheMiss, ev->Get()->UserName, ev->Get()->QueueName, ev->Get()->RequestId);
@@ -276,12 +282,12 @@ void TQueueLeader::AnswerGetConfiguration(TSqsEvents::TEvGetConfiguration::TPtr&
     resp->QueueLeader = SelfId();
     resp->QuoterResources = QuoterResources_;
 
-    if (req->Get()->NeedQueueAttributes) {
+    if (req->Get()->AreQueueAttributesNeeded()) {
         Y_ABORT_UNLESS(QueueAttributes_);
         resp->QueueAttributes = QueueAttributes_;
     }
 
-    if (req->Get()->NeedQueueTags) {
+    if (req->Get()->AreQueueTagsNeeded()) {
         Y_ABORT_UNLESS(QueueTags_);
         resp->QueueTags = QueueTags_;
     }
@@ -339,7 +345,7 @@ void TQueueLeader::OnQueueConfiguration(const NKikimrKqp::TEvQueryResponse& ev) 
 
             std::vector<TSqsEvents::TEvGetConfiguration::TPtr> needAttributesRequests;
             for (auto& req : GetConfigurationRequests_) {
-                if (req->Get()->NeedQueueAttributes) {
+                if (NeedAttributesCache(*req->Get())) {
                     needAttributesRequests.emplace_back(std::move(req));
                     continue;
                 }
@@ -436,6 +442,9 @@ void TQueueLeader::OnQueueAttributes(const NKikimrKqp::TEvQueryResponse& ev) {
                 auto queues = YqlResultSet(ev, 1);
                 if (queues.TryNextRow()) {
                     tags = queues.ColumnParser("Tags").GetOptionalUtf8().value_or("{}");
+                    if (queues.ColumnParser("TopicCreated").GetOptionalBool().value_or(false)) {
+                        TopicCreated_ = true; // the topic could be created after the leader start
+                    }
                 }
             }
             NJson::TJsonMap tagsMap;

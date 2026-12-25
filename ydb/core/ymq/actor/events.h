@@ -204,6 +204,15 @@ struct TSqsEvents {
             , EnableThrottling(enableThrottling)
             , Flags(flags)
         { }
+
+        // The flags are composite, so all the bits must be compared.
+        bool AreQueueAttributesNeeded() const {
+            return (Flags & NeedQueueAttributes) == NeedQueueAttributes;
+        }
+
+        bool AreQueueTagsNeeded() const {
+            return (Flags & NeedQueueTags) == NeedQueueTags;
+        }
     };
 
     struct TQuoterResourcesForActions : public TAtomicRefCount<TQuoterResourcesForActions> {

@@ -13,7 +13,9 @@
 #include "yql_result.h"
 
 #include <util/generic/guid.h>
+#include <util/generic/maybe.h>
 #include <util/generic/utility.h>
+#include <util/generic/ymath.h>
 
 namespace NKikimr::NSQS {
 
@@ -28,7 +30,7 @@ enum class EPhase {
 struct TLoadedAttrs {
     ui64 MessageRetentionMs = 0;
     ui64 DelayMs = 0;
-    ui64 VisibilityMs = 0;
+    TMaybe<ui64> VisibilityMs;
     ui64 ReceiveWaitMs = 0;
     bool HasContentBasedDeduplication = false;
     bool ContentBasedDeduplication = false;
@@ -152,7 +154,9 @@ private:
         Y_ABORT_UNLESS(attrs.TryNextRow());
         LoadedAttrs_.MessageRetentionMs = attrs.ColumnParser("MessageRetentionPeriod").GetOptionalUint64().value_or(0);
         LoadedAttrs_.DelayMs = attrs.ColumnParser("DelaySeconds").GetOptionalUint64().value_or(0);
-        LoadedAttrs_.VisibilityMs = attrs.ColumnParser("VisibilityTimeout").GetOptionalUint64().value_or(0);
+        if (auto visibility = attrs.ColumnParser("VisibilityTimeout").GetOptionalUint64()) {
+            LoadedAttrs_.VisibilityMs = *visibility;
+        }
         LoadedAttrs_.ReceiveWaitMs = attrs.ColumnParser("ReceiveMessageWaitTime").GetOptionalUint64().value_or(0);
         if (auto contentBased = attrs.ColumnParser("ContentBasedDeduplication").GetOptionalBool()) {
             LoadedAttrs_.HasContentBasedDeduplication = true;
@@ -187,7 +191,7 @@ private:
         params.ContentBasedDeduplication = LoadedAttrs_.ContentBasedDeduplication;
         params.DefaultDelayMessageTimeMs = LoadedAttrs_.DelayMs;
         if (LoadedAttrs_.VisibilityMs) {
-            params.DefaultProcessingTimeoutSeconds = Max<ui64>(1, LoadedAttrs_.VisibilityMs / 1000);
+            params.DefaultProcessingTimeoutSeconds = CeilDiv<ui64>(*LoadedAttrs_.VisibilityMs, 1000);
         }
         params.DefaultReceiveMessageWaitTimeMs = LoadedAttrs_.ReceiveWaitMs;
         params.ReadRequestAttemptIdPeriodMs = Cfg().GetGroupsReadAttemptIdsPeriodMs();

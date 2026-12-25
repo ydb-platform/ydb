@@ -399,6 +399,33 @@ namespace NKikimr::NConveyorComposite {
             });
         }
 
+        Y_UNIT_TEST(ManagedScopeDoesNotBlockServiceOrOtherScopes) {
+            TManagerFixture fixture;
+            TAtomicCounter executed;
+            const auto scan = ESpecialTaskCategory::Scan;
+            fixture.Run(BuildConfig({1}, {{{scan, 1}}}), [&](TTasksManager& manager) {
+                auto& category = manager.MutableCategoryVerified(scan);
+                category.RegisterTask(0, std::make_shared<TCounterTask>(executed));
+                manager.RegisterProcess(scan, "first", 1, TCPULimitsConfig(1), MakeIdentity(1));
+                category.RegisterTask(1, std::make_shared<TCounterTask>(executed));
+                auto first = category.GetProcessScopePtrVerified("first");
+                first->IncInFlight();
+                UNIT_ASSERT(!category.HasManagedTasks());
+                UNIT_ASSERT(category.HasTasks(kServiceQueryIdentity));
+
+                manager.RegisterProcess(scan, "second", 2, TCPULimitsConfig(1), MakeIdentity(2));
+                category.RegisterTask(2, std::make_shared<TCounterTask>(executed));
+                UNIT_ASSERT(category.HasManagedTasks());
+                UNIT_ASSERT(!category.HasTasks(MakeIdentity(1)));
+                UNIT_ASSERT(category.HasTasks(MakeIdentity(2)));
+                first->DecInFlight();
+                manager.MovePendingQueryToService(MakeIdentity(1));
+                manager.MovePendingQueryToService(MakeIdentity(2));
+                UNIT_ASSERT(!category.HasManagedTasks());
+                UNIT_ASSERT(category.HasTasks(kServiceQueryIdentity));
+            });
+        }
+
         Y_UNIT_TEST(QueuedProcessesRespectWeightScopeAndTies) {
             TManagerFixture fixture;
             TAtomicCounter executed;
@@ -468,6 +495,7 @@ namespace NKikimr::NConveyorComposite {
                     UNIT_ASSERT(!category.HasTasks(MakeIdentity(id)));
                 }
                 UNIT_ASSERT_VALUES_EQUAL(*category.GetMinProcessUsage(kServiceQueryIdentity), TDuration::MicroSeconds(1));
+                UNIT_ASSERT(!category.HasManagedTasks());
                 auto firstScope = category.GetProcessScopePtrVerified("1");
                 firstScope->IncInFlight();
                 UNIT_ASSERT_VALUES_EQUAL(*category.GetMinProcessUsage(kServiceQueryIdentity), TDuration::MicroSeconds(2));
@@ -510,12 +538,14 @@ namespace NKikimr::NConveyorComposite {
                 }
                 auto scope = category.GetProcessScopePtrVerified("shared");
                 scope->IncInFlight();
+                UNIT_ASSERT(!category.HasManagedTasks());
                 for (ui64 id : {202, 203}) {
                     UNIT_ASSERT(category.HasProcesses(MakeIdentity(id)));
                     UNIT_ASSERT(!category.HasTasks(MakeIdentity(id)));
                     UNIT_ASSERT(!category.GetMinProcessUsage(MakeIdentity(id)));
                 }
                 scope->DecInFlight();
+                UNIT_ASSERT(category.HasManagedTasks());
                 for (ui64 id : {202, 203}) {
                     UNIT_ASSERT(category.HasTasks(MakeIdentity(id)));
                     manager.UnregisterProcess(ESpecialTaskCategory::Scan, id);
@@ -868,11 +898,14 @@ namespace NKikimr::NConveyorComposite {
             UNIT_ASSERT_VALUES_EQUAL(query.Query->CpuMaxDemand.load(), 3);
             registry.ApplyWorkCapacity(MakeIdentity(0));
             UNIT_ASSERT(!source.HasWorksCapacity());
+            UNIT_ASSERT(std::holds_alternative<std::monostate>(source.TryStart(now)));
+            UNIT_ASSERT(!source.GetWakeUpDeadline());
             UNIT_ASSERT_VALUES_EQUAL(query.Query->CpuMaxDemand.load(), 3);
             third.reset();
             *first = std::move(second);
             UNIT_ASSERT(!second);
-            registry.ApplyWorkCapacity(MakeIdentity(0));
+            registry.ApplyPendingCapacity();
+            UNIT_ASSERT_VALUES_EQUAL(query.Query->CpuMaxDemand.load(), 1);
             registry.ApplyWorkCapacity(MakeIdentity(0));
             UNIT_ASSERT_VALUES_EQUAL(query.Query->CpuMaxDemand.load(), 1);
             UNIT_ASSERT_VALUES_EQUAL(other.Query->CpuMaxDemand.load(), 3);

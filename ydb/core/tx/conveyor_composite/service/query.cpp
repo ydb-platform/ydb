@@ -140,13 +140,19 @@ namespace NKikimr::NConveyorComposite {
         Control->SetStatus(cell, ESchedulableWorkStatus::IDLE);
     }
 
-    TTryStartResult TSchedulableWorkState::TryStart(const TMonotonic now) {
+    TTryStartResult TSchedulableWorkState::TryStart(const TMonotonic now, const ui64 cpuCount) {
         Y_ENSURE(Control, "schedulable work state was moved");
         std::lock_guard guard(Control->Mutex);
         Y_ENSURE(!Control->Closed, "schedulable work state is closed");
+        if (Control->StatusCounts[static_cast<size_t>(ESchedulableWorkStatus::STARTED)] >= cpuCount) {
+            return std::monostate{};
+        }
         Y_ENSURE(!Cells.empty(), "query has no schedulable works");
 
         for (const auto status : {ESchedulableWorkStatus::THROTTLED, ESchedulableWorkStatus::IDLE}) {
+            if (!Control->StatusCounts[static_cast<size_t>(status)]) {
+                continue;
+            }
             for (auto& cell : Cells) {
                 if (cell->Status != status) {
                     continue;
@@ -286,19 +292,20 @@ namespace NKikimr::NConveyorComposite {
         CpuCount = cpuCount;
     }
 
-    void TSchedulerQueryState::ApplyWorkCapacity() {
+    bool TSchedulerQueryState::ApplyWorkCapacity() {
         if (WorkFactory && Works.Cells.size() != CpuCount) {
             Works.UpdateWorkCapacity(CpuCount, *WorkFactory);
         }
+        return Works.Cells.size() <= CpuCount;
     }
 
     TTryStartResult TSchedulerQueryState::TryStart(const TMonotonic now) {
         Y_ENSURE(IsReady(), "query is not ready for scheduling");
-        auto result = Works.TryStart(now);
+        auto result = Works.TryStart(now, CpuCount);
         if (std::holds_alternative<TSchedulerLease>(result)) {
             WakeUpDeadline.reset();
-        } else {
-            WakeUpDeadline = std::get<TMonotonic>(result);
+        } else if (const auto* deadline = std::get_if<TMonotonic>(&result)) {
+            WakeUpDeadline = *deadline;
         }
         return result;
     }
@@ -335,6 +342,7 @@ namespace NKikimr::NConveyorComposite {
             return false;
         }
         state.PrepareForRemoval();
+        PendingShrink.erase(identity);
         Y_ENSURE(Queries.erase(identity) == 1, "cannot erase an unregistered query");
         return true;
     }
@@ -367,12 +375,19 @@ namespace NKikimr::NConveyorComposite {
     }
 
     void TQueryRegistry::ApplyWorkCapacity(const TSchedulerQueryIdentity& identity) {
-        GetStateVerified(identity).ApplyWorkCapacity();
+        if (GetStateVerified(identity).ApplyWorkCapacity()) {
+            PendingShrink.erase(identity);
+        } else {
+            PendingShrink.insert(identity);
+        }
     }
 
     void TQueryRegistry::ApplyPendingCapacity() {
-        for (auto& state : Queries | std::views::values) {
-            state.ApplyWorkCapacity();
+        for (auto it = PendingShrink.begin(); it != PendingShrink.end();) {
+            auto current = it++;
+            if (GetStateVerified(*current).ApplyWorkCapacity()) {
+                PendingShrink.erase(current);
+            }
         }
     }
 

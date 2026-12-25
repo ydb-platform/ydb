@@ -19,10 +19,12 @@
 
 namespace NKikimr::NConveyorComposite {
 
+    class TSchedulerQueryState;
+
     struct TDrainContext {
         TMonotonic Now;
-        TMonotonic AverageWakeUpDeadline;
-        THashSet<TSchedulerQueryIdentity> RetryQueries;
+        std::optional<TMonotonic> AverageWakeUpDeadline;
+        std::vector<const TSchedulerQueryState*> RetryQueries;
     };
 
     struct TSchedulableWorkControl;
@@ -55,7 +57,10 @@ namespace NKikimr::NConveyorComposite {
         explicit operator bool() const;
     };
 
-    using TTryStartResult = std::variant<TSchedulerLease, TMonotonic>;
+    // TSchedulerLease — execution started.
+    // TMonotonic — HDRF throttled the query. Retry at this time.
+    // std::monostate — no free local slot. No new retry timer.
+    using TTryStartResult = std::variant<TSchedulerLease, TMonotonic, std::monostate>;
 
     class TSchedulableWorkState {
     private:
@@ -78,7 +83,7 @@ namespace NKikimr::NConveyorComposite {
         TSchedulableWorkState& operator=(TSchedulableWorkState&&) noexcept;
         ~TSchedulableWorkState();
 
-        TTryStartResult TryStart(TMonotonic now);
+        TTryStartResult TryStart(TMonotonic now, ui64 cpuCount);
         void PrepareForRemoval();
     };
 
@@ -98,7 +103,8 @@ namespace NKikimr::NConveyorComposite {
         void RegisterProcess();
         void UnregisterProcess();
         void PrepareWorkCapacity(ui64 cpuCount);
-        void ApplyWorkCapacity();
+        // False while live leases prevent shrinking to CpuCount.
+        bool ApplyWorkCapacity();
         TTryStartResult TryStart(TMonotonic now);
         void PrepareForRemoval();
 
@@ -112,6 +118,7 @@ namespace NKikimr::NConveyorComposite {
     class TQueryRegistry {
     private:
         THashMap<TSchedulerQueryIdentity, TSchedulerQueryState> Queries;
+        THashSet<TSchedulerQueryIdentity> PendingShrink;
 
     public:
         TQueryRegistry();

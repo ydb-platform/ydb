@@ -29,8 +29,11 @@ private:
 
     THashMap<TSchedulerQueryIdentity, TProcessGroup> ProcessesByIdentity;
     std::map<TDuration, std::vector<std::weak_ptr<TProcess>>> ByUsage;
+    size_t QueuedManagedProcesses = 0;
+    std::shared_ptr<const TProcessScope> CommonManagedScope;
 
     TProcessGroup& GetRegisteredGroup(const TProcess& process);
+    void RemoveManagedProcesses(size_t count);
 
 public:
     void Register(ui64 processId, const TSchedulerQueryIdentity& identity);
@@ -45,6 +48,10 @@ public:
         return ByUsage.empty();
     }
 
+    bool HasManagedTasks() const {
+        return QueuedManagedProcesses && (!CommonManagedScope || CommonManagedScope->CheckToRun());
+    }
+
     TDuration GetMinUsage() const {
         Y_ENSURE(!Empty(), "empty process queue has no minimum usage");
         return ByUsage.begin()->first;
@@ -52,6 +59,8 @@ public:
 
     void Add(const std::shared_ptr<TProcess>& process);
     void Remove(const TProcess& process);
+    std::optional<TDuration> GetMinUsage(const TSchedulerQueryIdentity& identity, ui64 workerIdx,
+        const std::vector<NConfig::THeavyLimit>& heavyLimits) const;
     std::shared_ptr<TProcess> FindRunnable(const TSchedulerQueryIdentity& identity, ui64 workerIdx,
         const std::vector<NConfig::THeavyLimit>& heavyLimits) const;
 };
@@ -100,6 +109,10 @@ public:
     }
 
     bool HasTasks() const;
+    bool HasManagedTasks() const {
+        return Queue.HasManagedTasks();
+    }
+
     bool HasTasks(const TSchedulerQueryIdentity& identity, ui64 workerIdx = 0,
         const std::vector<NConfig::THeavyLimit>& heavyLimits = {}) const;
     bool HasProcesses(const TSchedulerQueryIdentity& identity) const;

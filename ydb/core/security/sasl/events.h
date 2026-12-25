@@ -25,6 +25,7 @@ namespace NKikimr::NSasl {
 
         struct TEvSaslPlainLoginResponse : public TEventLocal<TEvSaslPlainLoginResponse, EvSaslPlainLoginResponse> {
             NYql::TIssue Issue;
+            std::string Reason;
             std::string Token;
             std::string SanitizedToken;
             bool IsAdmin;
@@ -49,6 +50,7 @@ namespace NKikimr::NSasl {
          struct TEvSaslScramFinalServerResponse : public TEventLocal<TEvSaslScramFinalServerResponse, EvSaslScramFinalServerResponse> {
             std::string Msg;
             NYql::TIssue Issue;
+            std::string Reason;
             std::string AuthcId;
             std::string Token;
             std::string SanitizedToken;

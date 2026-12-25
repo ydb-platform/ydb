@@ -103,7 +103,7 @@ class PileInstance:
     # ----- lifecycle -----
 
     async def start(self) -> None:
-        loaded = self.replica.load()
+        loaded = self.replica.load(self.names)
         if not loaded:
             self.replica.save()  # persist the bootstrap snapshot, so a restart finds it
         self.tracker.reset_from(self.replica.state)
@@ -561,7 +561,7 @@ class PileInstance:
         try:
             raw = await self._call(peer, "state", {})
             snap = ClusterState.from_json(raw)
-            snap.validate(len(self.names))
+            snap.validate(len(self.names), self.names)
         except (PeerError, KeyError, ValueError):
             return False
         if reset_epoch != self._reset_epoch:
@@ -713,7 +713,7 @@ class PileInstance:
     def _peer_snapshot(self, payload: dict) -> ClusterState:
         """The snapshot of a peer request. A malformed one is the sender's error: nothing is changed."""
         snapshot = ClusterState.from_json(payload["snapshot"])
-        snapshot.validate(len(self.names))
+        snapshot.validate(len(self.names), self.names)
         return snapshot
 
     # ----- heartbeat, anti-entropy -----

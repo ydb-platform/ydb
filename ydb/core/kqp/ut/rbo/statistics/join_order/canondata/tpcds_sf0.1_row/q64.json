@@ -121,26 +121,12 @@
                                                     ]
                                                 },
                                                 {
-                                                  "op_name":"TableFullScan",
-                                                  "table":"promotion"
-                                                }
-                                              ]
-                                          },
-                                          {
-                                            "op_name":"InnerJoin (BlockHash)",
-                                            "args":
-                                              [
-                                                {
-                                                  "op_name":"TableFullScan",
-                                                  "table":"customer_demographics"
-                                                },
-                                                {
                                                   "op_name":"InnerJoin (BlockHash)",
                                                   "args":
                                                     [
                                                       {
                                                         "op_name":"TableFullScan",
-                                                        "table":"customer_address"
+                                                        "table":"customer_demographics"
                                                       },
                                                       {
                                                         "op_name":"InnerJoin (BlockHash)",
@@ -148,7 +134,7 @@
                                                           [
                                                             {
                                                               "op_name":"TableFullScan",
-                                                              "table":"customer"
+                                                              "table":"customer_address"
                                                             },
                                                             {
                                                               "op_name":"InnerJoin (BlockHash)",
@@ -156,11 +142,21 @@
                                                                 [
                                                                   {
                                                                     "op_name":"TableFullScan",
-                                                                    "table":"household_demographics"
+                                                                    "table":"customer"
                                                                   },
                                                                   {
-                                                                    "op_name":"TableFullScan",
-                                                                    "table":"income_band"
+                                                                    "op_name":"InnerJoin (BlockHash)",
+                                                                    "args":
+                                                                      [
+                                                                        {
+                                                                          "op_name":"TableFullScan",
+                                                                          "table":"household_demographics"
+                                                                        },
+                                                                        {
+                                                                          "op_name":"TableFullScan",
+                                                                          "table":"income_band"
+                                                                        }
+                                                                      ]
                                                                   }
                                                                 ]
                                                             }
@@ -169,6 +165,10 @@
                                                     ]
                                                 }
                                               ]
+                                          },
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"promotion"
                                           }
                                         ]
                                     },
@@ -317,26 +317,12 @@
                                                     ]
                                                 },
                                                 {
-                                                  "op_name":"TableFullScan",
-                                                  "table":"promotion"
-                                                }
-                                              ]
-                                          },
-                                          {
-                                            "op_name":"InnerJoin (BlockHash)",
-                                            "args":
-                                              [
-                                                {
-                                                  "op_name":"TableFullScan",
-                                                  "table":"customer_demographics"
-                                                },
-                                                {
                                                   "op_name":"InnerJoin (BlockHash)",
                                                   "args":
                                                     [
                                                       {
                                                         "op_name":"TableFullScan",
-                                                        "table":"customer_address"
+                                                        "table":"customer_demographics"
                                                       },
                                                       {
                                                         "op_name":"InnerJoin (BlockHash)",
@@ -344,7 +330,7 @@
                                                           [
                                                             {
                                                               "op_name":"TableFullScan",
-                                                              "table":"customer"
+                                                              "table":"customer_address"
                                                             },
                                                             {
                                                               "op_name":"InnerJoin (BlockHash)",
@@ -352,11 +338,21 @@
                                                                 [
                                                                   {
                                                                     "op_name":"TableFullScan",
-                                                                    "table":"household_demographics"
+                                                                    "table":"customer"
                                                                   },
                                                                   {
-                                                                    "op_name":"TableFullScan",
-                                                                    "table":"income_band"
+                                                                    "op_name":"InnerJoin (BlockHash)",
+                                                                    "args":
+                                                                      [
+                                                                        {
+                                                                          "op_name":"TableFullScan",
+                                                                          "table":"household_demographics"
+                                                                        },
+                                                                        {
+                                                                          "op_name":"TableFullScan",
+                                                                          "table":"income_band"
+                                                                        }
+                                                                      ]
                                                                   }
                                                                 ]
                                                             }
@@ -365,6 +361,10 @@
                                                     ]
                                                 }
                                               ]
+                                          },
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"promotion"
                                           }
                                         ]
                                     },

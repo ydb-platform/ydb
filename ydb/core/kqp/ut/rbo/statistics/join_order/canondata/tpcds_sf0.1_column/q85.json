@@ -11,42 +11,12 @@
               "args":
                 [
                   {
-                    "op_name":"InnerJoin (BlockHash)",
+                    "op_name":"CrossJoin",
                     "args":
                       [
                         {
-                          "op_name":"InnerJoin (BlockHash)",
-                          "args":
-                            [
-                              {
-                                "op_name":"TableFullScan",
-                                "table":"customer_demographics"
-                              },
-                              {
-                                "op_name":"InnerJoin (BlockHash)",
-                                "args":
-                                  [
-                                    {
-                                      "op_name":"TableFullScan",
-                                      "table":"customer_demographics"
-                                    },
-                                    {
-                                      "op_name":"InnerJoin (BlockHash)",
-                                      "args":
-                                        [
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"web_returns"
-                                          },
-                                          {
-                                            "op_name":"TableFullScan",
-                                            "table":"customer_address"
-                                          }
-                                        ]
-                                    }
-                                  ]
-                              }
-                            ]
+                          "op_name":"TableFullScan",
+                          "table":"customer_demographics"
                         },
                         {
                           "op_name":"InnerJoin (BlockHash)",
@@ -58,7 +28,7 @@
                               },
                               {
                                 "op_name":"TableFullScan",
-                                "table":"web_page"
+                                "table":"date_dim"
                               }
                             ]
                         }
@@ -66,13 +36,43 @@
                   },
                   {
                     "op_name":"TableFullScan",
-                    "table":"date_dim"
+                    "table":"web_page"
                   }
                 ]
             },
             {
-              "op_name":"TableFullScan",
-              "table":"reason"
+              "op_name":"InnerJoin (BlockHash)",
+              "args":
+                [
+                  {
+                    "op_name":"TableFullScan",
+                    "table":"customer_demographics"
+                  },
+                  {
+                    "op_name":"InnerJoin (BlockHash)",
+                    "args":
+                      [
+                        {
+                          "op_name":"InnerJoin (BlockHash)",
+                          "args":
+                            [
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"web_returns"
+                              },
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"customer_address"
+                              }
+                            ]
+                        },
+                        {
+                          "op_name":"TableFullScan",
+                          "table":"reason"
+                        }
+                      ]
+                  }
+                ]
             }
           ]
       }

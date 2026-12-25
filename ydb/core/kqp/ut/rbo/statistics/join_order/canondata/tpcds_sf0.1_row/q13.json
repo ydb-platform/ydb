@@ -7,10 +7,6 @@
         "args":
           [
             {
-              "op_name":"TableFullScan",
-              "table":"customer_demographics"
-            },
-            {
               "op_name":"InnerJoin (BlockHash)",
               "args":
                 [
@@ -18,6 +14,10 @@
                     "op_name":"InnerJoin (BlockHash)",
                     "args":
                       [
+                        {
+                          "op_name":"TableFullScan",
+                          "table":"customer_demographics"
+                        },
                         {
                           "op_name":"InnerJoin (BlockHash)",
                           "args":
@@ -28,27 +28,27 @@
                               },
                               {
                                 "op_name":"TableFullScan",
-                                "table":"store"
+                                "table":"date_dim"
                               }
                             ]
-                        },
-                        {
-                          "op_name":"TableFullScan",
-                          "table":"household_demographics"
                         }
                       ]
                   },
                   {
                     "op_name":"TableFullScan",
-                    "table":"customer_address"
+                    "table":"store"
                   }
                 ]
+            },
+            {
+              "op_name":"TableFullScan",
+              "table":"household_demographics"
             }
           ]
       },
       {
         "op_name":"TableFullScan",
-        "table":"date_dim"
+        "table":"customer_address"
       }
     ]
 }

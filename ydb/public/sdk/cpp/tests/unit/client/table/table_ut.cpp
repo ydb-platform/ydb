@@ -527,8 +527,8 @@ TEST(TableTest, BulkUpsertRetriesWithoutArena) {
         service.Failures = failures;
         service.FailureStatus = status;
         // Transfer unique ownership of the rows and their type to the SDK.
-        auto result = client.BulkUpsert("/Root/My/DB/items",
-            TValue(TType(service.Expected.type()), service.Expected.value()), settings);
+        TValue input(TType(service.Expected.type()), service.Expected.value());
+        auto result = client.BulkUpsert("/Root/My/DB/items", std::move(input), settings);
         return result.ExtractValueSync().GetStatus();
     };
 

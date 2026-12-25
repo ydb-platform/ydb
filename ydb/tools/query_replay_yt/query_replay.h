@@ -57,6 +57,8 @@ enum EWriteType : ui32 {
 struct TTableWriteInfo {
     std::string WriteType;
     std::vector<std::string> WriteColumns;
+    // Keep the original list (including keys) for diagnostics and RETURNING.
+    std::vector<std::string> PlanColumns;
 
     constexpr bool operator==(const TTableWriteInfo& other) const {
         return std::tie(WriteType, WriteColumns) == std::tie(other.WriteType, other.WriteColumns);

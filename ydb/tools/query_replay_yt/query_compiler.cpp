@@ -16,6 +16,7 @@
 #include <library/cpp/json/json_reader.h>
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
 #include <util/string/builder.h>
+#include <util/string/join.h>
 #include <util/stream/file.h>
 #include <util/string/strip.h>
 #include <util/system/env.h>
@@ -369,12 +370,14 @@ private:
                 if (table.Has("writes")) {
                     for (const auto& write : table["writes"].GetArraySafe()) {
                         std::vector<std::string> columns;
+                        std::vector<std::string> planColumns;
                         if (write.Has("columns")) {
                             const auto tableMetadata = TableMetadata->FindPtr(name);
                             Y_ENSURE(tableMetadata);
                             const auto& keyColumnNames = tableMetadata->Get()->KeyColumnNames;
                             std::unordered_set<std::string_view> keyColumns(keyColumnNames.begin(), keyColumnNames.end());
                             for (const auto& column : write["columns"].GetArraySafe()) {
+                                planColumns.push_back(column.GetStringSafe());
                                 if (!keyColumns.contains(column.GetStringSafe())) {
                                     columns.push_back(column.GetStringSafe());
                                 }
@@ -383,7 +386,7 @@ private:
                         }
 
                         const auto& type = write["type"].GetStringSafe();
-                        writes.push_back(TTableWriteInfo{type, columns});
+                        writes.push_back(TTableWriteInfo{type, std::move(columns), std::move(planColumns)});
                     }
 
                     std::sort(writes.begin(), writes.end());
@@ -411,6 +414,59 @@ private:
         WriteRepro();
         WriteJsonData("-plan-lhs.txt", lhs);
         WriteJsonData("-plan-rhs.txt", rhs);
+    }
+
+    static TString DescribeWriteColumns(const TTableStats& recorded, const TTableStats& replayed, size_t i) {
+        return TStringBuilder() << "table " << recorded.Name
+            << ", recorded [" << JoinSeq(", ", recorded.Writes[i].PlanColumns)
+            << "], replay [" << JoinSeq(", ", replayed.Writes[i].PlanColumns) << "]";
+    }
+
+    // Some serializers describe the output of ReturningSink in tables[].writes.
+    // Accept that projection only if the physical insert still writes the recorded columns.
+    static bool IsInsertReturningProjection(const TTableStats& recorded, const TTableStats& replayed,
+                                            const NKikimrKqp::TPreparedQuery* query) {
+        if (!query || recorded.Reads != replayed.Reads || recorded.Writes.size() != 1 || replayed.Writes.size() != 1
+            || recorded.Writes.front().WriteType != "MultiInsert" || replayed.Writes.front().WriteType != "MultiInsert") {
+            return false;
+        }
+        const NKikimrKqp::TKqpTableSinkSettings* insert = nullptr;
+        for (const auto& tx : query->GetPhysicalQuery().GetTransactions()) {
+            for (const auto& stage : tx.GetStages()) {
+                for (const auto& transform : stage.GetOutputTransforms()) {
+                    const auto& sink = transform.GetInternalSink().GetTableSinkSettings();
+                    if (sink.GetType() == NKikimrKqp::TKqpTableSinkSettings::MODE_INSERT
+                        && sink.GetTable().GetPath() == recorded.Name && sink.ReturningColumnsSize()) {
+                        if (insert) {
+                            return false;
+                        }
+                        insert = &sink;
+                    }
+                }
+            }
+        }
+        if (!insert) {
+            return false;
+        }
+
+        THashSet<TString> keys;
+        for (const auto& key : insert->GetKeyColumns()) {
+            keys.insert(key.GetName());
+        }
+        std::vector<std::string> written;
+        for (const auto& column : insert->GetColumns()) {
+            if (!keys.contains(column.GetName())) {
+                written.push_back(column.GetName());
+            }
+        }
+        std::sort(written.begin(), written.end());
+        std::vector<std::string> returned;
+        for (const auto& column : insert->GetReturningColumns()) {
+            returned.push_back(column.GetName());
+        }
+        const auto& projection = replayed.Writes.front().PlanColumns;
+        return recorded.Writes.front().WriteColumns == written
+            && std::is_permutation(returned.begin(), returned.end(), projection.begin(), projection.end());
     }
 
     std::pair<TQueryReplayEvents::TCheckQueryPlanStatus, TString> OnTableOperationsMismatch(const TTableStats& oldEngineStats, const TTableStats& newEngineStats) {
@@ -453,7 +509,8 @@ private:
 
         for (size_t i = 0; i < oldEngineStats.Writes.size(); ++i) {
             if (oldEngineStats.Writes[i].WriteColumns != newEngineStats.Writes[i].WriteColumns) {
-                return {TQueryReplayEvents::WriteColumnsMismatch, TStringBuilder() << "Write columns mismatch"};
+                return {TQueryReplayEvents::WriteColumnsMismatch, TStringBuilder() << "Write columns mismatch for "
+                    << DescribeWriteColumns(oldEngineStats, newEngineStats, i)};
             }
         }
 
@@ -461,7 +518,7 @@ private:
     }
 
     std::pair<TQueryReplayEvents::TCheckQueryPlanStatus, TString> CheckQueryPlan(std::unique_ptr<TQueryReplayEvents::TEvCompileResponse>& ev,
-        const NJson::TJsonValue& newEnginePlan)
+        const NJson::TJsonValue& newEnginePlan, const NKikimrKqp::TPreparedQuery* query)
     {
         NJson::TJsonValue oldEnginePlan = ExtractQueryPlan(ReplayDetails->GetQueryPlan());
         const auto oldEngineStats = ExtractTableStats(oldEnginePlan);
@@ -476,6 +533,10 @@ private:
             }
 
             if (stats != it->second) {
+                if (IsInsertReturningProjection(stats, it->second, query)) {
+                    Cerr << "INSERT RETURNING projection for " << DescribeWriteColumns(stats, it->second, 0) << Endl;
+                    continue;
+                }
                 WriteQueryMismatchInfo(oldEnginePlan, newEnginePlan);
                 return OnTableOperationsMismatch(stats, it->second);
             }
@@ -502,7 +563,8 @@ private:
         PassAway();
     }
 
-    void Reply(const Ydb::StatusIds::StatusCode& status, const TIssues& issues, const std::optional<TString>& queryPlan = std::nullopt) {
+    void Reply(const Ydb::StatusIds::StatusCode& status, const TIssues& issues, const std::optional<TString>& queryPlan = std::nullopt,
+               const NKikimrKqp::TPreparedQuery* query = nullptr) {
         std::unique_ptr<TQueryReplayEvents::TEvCompileResponse> ev = std::make_unique<TQueryReplayEvents::TEvCompileResponse>(true);
         Y_UNUSED(queryPlan);
         if (status != Ydb::StatusIds::SUCCESS) {
@@ -531,7 +593,7 @@ private:
         } else {
             Y_ENSURE(queryPlan);
             ev->Plan = *queryPlan;
-            std::tie(ev->Status, ev->Message) = CheckQueryPlan(ev, ExtractQueryPlan(*queryPlan));
+            std::tie(ev->Status, ev->Message) = CheckQueryPlan(ev, ExtractQueryPlan(*queryPlan), query);
         }
 
         Send(Owner, ev.release());
@@ -592,7 +654,7 @@ private:
             queryPlan = std::move(kqpResult.QueryPlan);
         }
 
-        Reply(status, kqpResult.Issues(), queryPlan);
+        Reply(status, kqpResult.Issues(), queryPlan, kqpResult.PreparingQuery.get());
     }
 
     void HandleTimeout() {

@@ -649,7 +649,7 @@ struct TUserTable : public TThrRefBase {
     bool HasDroppedGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) const;
     void FinishGeneratedColumnCancellation(ui32 columnId, ui64 buildIndexId);
 
-    // Returns whether a column became visible and requires a CDC schema change.
+    // Returns whether a column became visible.
     bool FinishColumnBuilding();
     bool PublishGeneratedColumn(ui32 columnId, ui64 buildIndexId);
 

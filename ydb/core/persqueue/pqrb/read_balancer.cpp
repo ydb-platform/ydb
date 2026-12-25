@@ -204,12 +204,12 @@ void TPersQueueReadBalancer::HandleWakeup(TEvents::TEvWakeup::TPtr& ev, const TA
             ProcessPartitionsLocationQueue(ctx);
             break;
         }
-        case SQS_QUOTAS_WAKEUP_TAG: {
-            --SqsQuotasWakeupsScheduled;
-            if (!SqsQuotasWakeupsScheduled || (SqsQuotasWakeupAt && ctx.Now() >= *SqsQuotasWakeupAt)) {
-                SqsQuotasWakeupAt.reset();
+        case YMQ_QUOTAS_WAKEUP_TAG: {
+            --YmqQuotasWakeupsScheduled;
+            if (!YmqQuotasWakeupsScheduled || (YmqQuotasWakeupAt && ctx.Now() >= *YmqQuotasWakeupAt)) {
+                YmqQuotasWakeupAt.reset();
             }
-            SendSqsQuotaResponses(SqsQuotas.Process(ctx.Now()), ctx);
+            SendYmqQuotaResponses(YmqQuotas.Process(ctx.Now()), ctx);
             break;
         }
         default: {
@@ -1139,7 +1139,7 @@ void TPersQueueReadBalancer::Handle(TEvPQ::TEvTopicSqsActionMetrics::TPtr& ev, c
 
 void TPersQueueReadBalancer::Handle(TEvPQ::TEvSqsQuotaRequest::TPtr& ev, const TActorContext& ctx) {
     const auto& record = ev->Get()->Record;
-    SendSqsQuotaResponses(SqsQuotas.Request({
+    SendYmqQuotaResponses(YmqQuotas.Request({
         .Sender = ev->Sender,
         .Cookie = ev->Cookie,
         .Resource = record.GetResource(),
@@ -1148,16 +1148,16 @@ void TPersQueueReadBalancer::Handle(TEvPQ::TEvSqsQuotaRequest::TPtr& ev, const T
     }, ctx.Now()), ctx);
 }
 
-void TPersQueueReadBalancer::SendSqsQuotaResponses(const std::vector<TSqsQuotas::TResponse>& responses, const TActorContext& ctx) {
+void TPersQueueReadBalancer::SendYmqQuotaResponses(const std::vector<TYmqQuotas::TResponse>& responses, const TActorContext& ctx) {
     for (const auto& response : responses) {
         Send(response.Recipient, new TEvPQ::TEvSqsQuotaResponse(response.Resource, response.Amount), 0, response.Cookie);
     }
 
-    const auto nextProcessTime = SqsQuotas.GetNextProcessTime();
-    if (nextProcessTime && (!SqsQuotasWakeupAt || *nextProcessTime < *SqsQuotasWakeupAt)) {
-        SqsQuotasWakeupAt = nextProcessTime;
-        ++SqsQuotasWakeupsScheduled;
-        ctx.Schedule(Max(*nextProcessTime - ctx.Now(), TDuration::MilliSeconds(1)), new TEvents::TEvWakeup(SQS_QUOTAS_WAKEUP_TAG));
+    const auto nextProcessTime = YmqQuotas.GetNextProcessTime();
+    if (nextProcessTime && (!YmqQuotasWakeupAt || *nextProcessTime < *YmqQuotasWakeupAt)) {
+        YmqQuotasWakeupAt = nextProcessTime;
+        ++YmqQuotasWakeupsScheduled;
+        ctx.Schedule(Max(*nextProcessTime - ctx.Now(), TDuration::MilliSeconds(1)), new TEvents::TEvWakeup(YMQ_QUOTAS_WAKEUP_TAG));
     }
 }
 

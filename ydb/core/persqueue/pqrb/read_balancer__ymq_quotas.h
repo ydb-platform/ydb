@@ -18,7 +18,7 @@ namespace NKikimr::NPQ {
 // A node asks for a portion of quota and spends it locally. If there is no quota, the request is held for
 // a short time in the order of arrival and then answered with zero, so that the node knows that the balancer is alive.
 // The node keeps its place in the queue if it repeats the request.
-class TSqsQuotas {
+class TYmqQuotas {
 public:
     static constexpr TDuration HoldPeriod = TDuration::MilliSeconds(100);
     static constexpr TDuration KeepPlacePeriod = TDuration::Seconds(1);

@@ -1,4 +1,4 @@
-#include "read_balancer__sqs_quotas.h"
+#include "read_balancer__ymq_quotas.h"
 
 #include <util/generic/algorithm.h>
 #include <util/generic/utility.h>
@@ -7,7 +7,7 @@
 
 namespace NKikimr::NPQ {
 
-std::vector<TSqsQuotas::TResponse> TSqsQuotas::Request(const TRequest& request, TInstant now) {
+std::vector<TYmqQuotas::TResponse> TYmqQuotas::Request(const TRequest& request, TInstant now) {
     if (request.Resource == NKikimrPQ::SQS_QUOTA_RESOURCE_UNSPECIFIED) {
         return {{.Recipient = request.Sender, .Cookie = request.Cookie, .Resource = request.Resource, .Amount = 0}};
     }
@@ -37,7 +37,7 @@ std::vector<TSqsQuotas::TResponse> TSqsQuotas::Request(const TRequest& request, 
     return responses;
 }
 
-std::vector<TSqsQuotas::TResponse> TSqsQuotas::Process(TInstant now) {
+std::vector<TYmqQuotas::TResponse> TYmqQuotas::Process(TInstant now) {
     std::vector<TResponse> responses;
     for (auto& [resource, bucket] : Buckets) {
         ProcessBucket(resource, bucket, now, responses);
@@ -45,7 +45,7 @@ std::vector<TSqsQuotas::TResponse> TSqsQuotas::Process(TInstant now) {
     return responses;
 }
 
-std::optional<TInstant> TSqsQuotas::GetNextProcessTime() const {
+std::optional<TInstant> TYmqQuotas::GetNextProcessTime() const {
     std::optional<TInstant> result;
     for (const auto& [_, bucket] : Buckets) {
         for (const auto& waiter : bucket.Waiters) {
@@ -63,14 +63,14 @@ std::optional<TInstant> TSqsQuotas::GetNextProcessTime() const {
     return result;
 }
 
-void TSqsQuotas::Refill(TBucket& bucket, TInstant now) {
+void TYmqQuotas::Refill(TBucket& bucket, TInstant now) {
     if (now > bucket.UpdatedAt) {
         bucket.Tokens = Min(bucket.Rate, bucket.Tokens + (now - bucket.UpdatedAt).SecondsFloat() * bucket.Rate);
         bucket.UpdatedAt = now;
     }
 }
 
-void TSqsQuotas::ProcessBucket(NKikimrPQ::ESqsQuotaResource resource, TBucket& bucket, TInstant now, std::vector<TResponse>& responses) {
+void TYmqQuotas::ProcessBucket(NKikimrPQ::ESqsQuotaResource resource, TBucket& bucket, TInstant now, std::vector<TResponse>& responses) {
     Refill(bucket, now);
 
     size_t active = CountIf(bucket.Waiters, [](const TWaiter& w) { return !w.Answered; });

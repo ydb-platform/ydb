@@ -1,6 +1,6 @@
 #include "pqrb_ut_common.h"
 
-#include <ydb/core/persqueue/pqrb/read_balancer__sqs_quotas.h>
+#include <ydb/core/persqueue/pqrb/read_balancer__ymq_quotas.h>
 
 namespace NKikimr::NPQ {
 
@@ -13,7 +13,7 @@ TActorId Node(ui32 id) {
     return TActorId(id, "quoter");
 }
 
-ui64 GetAmount(const std::vector<TSqsQuotas::TResponse>& responses, const TActorId& recipient) {
+ui64 GetAmount(const std::vector<TYmqQuotas::TResponse>& responses, const TActorId& recipient) {
     ui64 result = 0;
     for (const auto& response : responses) {
         if (response.Recipient == recipient) {
@@ -25,10 +25,10 @@ ui64 GetAmount(const std::vector<TSqsQuotas::TResponse>& responses, const TActor
 
 } // namespace
 
-Y_UNIT_TEST_SUITE(TSqsQuotasTest) {
+Y_UNIT_TEST_SUITE(TYmqQuotasTest) {
 
 Y_UNIT_TEST(LimitsRate) {
-    TSqsQuotas quotas;
+    TYmqQuotas quotas;
     TInstant now = TInstant::Seconds(1000);
     const TInstant start = now;
 
@@ -54,7 +54,7 @@ Y_UNIT_TEST(LimitsRate) {
 }
 
 Y_UNIT_TEST(ResourcesAreIndependent) {
-    TSqsQuotas quotas;
+    TYmqQuotas quotas;
     const TInstant now = TInstant::Seconds(1000);
     UNIT_ASSERT_VALUES_EQUAL(GetAmount(quotas.Request({.Sender = Node(1), .Resource = Send, .Rate = 10, .Amount = 100}, now), Node(1)), 10);
     UNIT_ASSERT(quotas.Request({.Sender = Node(1), .Resource = Send, .Rate = 10, .Amount = 1}, now).empty());
@@ -62,7 +62,7 @@ Y_UNIT_TEST(ResourcesAreIndependent) {
 }
 
 Y_UNIT_TEST(SharesQuotaBetweenNodes) {
-    TSqsQuotas quotas;
+    TYmqQuotas quotas;
     TInstant now = TInstant::Seconds(1000);
     UNIT_ASSERT_VALUES_EQUAL(GetAmount(quotas.Request({.Sender = Node(1), .Resource = Send, .Rate = 100, .Amount = 100}, now), Node(1)), 100);
     for (ui32 node : {1, 2, 3, 4}) {
@@ -80,7 +80,7 @@ Y_UNIT_TEST(SharesQuotaBetweenNodes) {
 }
 
 Y_UNIT_TEST(NodeKeepsItsPlace) {
-    TSqsQuotas quotas;
+    TYmqQuotas quotas;
     TInstant now = TInstant::Seconds(1000);
     UNIT_ASSERT_VALUES_EQUAL(GetAmount(quotas.Request({.Sender = Node(1), .Resource = Send, .Rate = 1, .Amount = 1}, now), Node(1)), 1);
 
@@ -109,12 +109,12 @@ Y_UNIT_TEST(NodeKeepsItsPlace) {
 }
 
 Y_UNIT_TEST(GoneNodeDoesNotTakeQuota) {
-    TSqsQuotas quotas;
+    TYmqQuotas quotas;
     TInstant now = TInstant::Seconds(1000);
     UNIT_ASSERT_VALUES_EQUAL(GetAmount(quotas.Request({.Sender = Node(1), .Resource = Send, .Rate = 1, .Amount = 1}, now), Node(1)), 1);
     UNIT_ASSERT(quotas.Request({.Sender = Node(2), .Resource = Send, .Rate = 1, .Amount = 1}, now).empty());
 
-    now += TSqsQuotas::HoldPeriod;
+    now += TYmqQuotas::HoldPeriod;
     const auto responses = quotas.Process(now);
     UNIT_ASSERT_VALUES_EQUAL(responses.size(), 1);
     UNIT_ASSERT_VALUES_EQUAL(responses[0].Amount, 0);
@@ -126,7 +126,7 @@ Y_UNIT_TEST(GoneNodeDoesNotTakeQuota) {
 }
 
 Y_UNIT_TEST(RateChange) {
-    TSqsQuotas quotas;
+    TYmqQuotas quotas;
     TInstant now = TInstant::Seconds(1000);
     UNIT_ASSERT_VALUES_EQUAL(GetAmount(quotas.Request({.Sender = Node(1), .Resource = Send, .Rate = 100, .Amount = 1}, now), Node(1)), 1);
     UNIT_ASSERT_VALUES_EQUAL(GetAmount(quotas.Request({.Sender = Node(1), .Resource = Send, .Rate = 10, .Amount = 100}, now), Node(1)), 10);
@@ -137,11 +137,11 @@ Y_UNIT_TEST(RateChange) {
 }
 
 Y_UNIT_TEST(ZeroRateAndUnknownResource) {
-    TSqsQuotas quotas;
+    TYmqQuotas quotas;
     TInstant now = TInstant::Seconds(1000);
     UNIT_ASSERT(quotas.Request({.Sender = Node(1), .Resource = Send, .Rate = 0, .Amount = 1}, now).empty());
-    UNIT_ASSERT_VALUES_EQUAL(*quotas.GetNextProcessTime(), now + TSqsQuotas::HoldPeriod);
-    now += TSqsQuotas::HoldPeriod;
+    UNIT_ASSERT_VALUES_EQUAL(*quotas.GetNextProcessTime(), now + TYmqQuotas::HoldPeriod);
+    now += TYmqQuotas::HoldPeriod;
     const auto responses = quotas.Process(now);
     UNIT_ASSERT_VALUES_EQUAL(responses.size(), 1);
     UNIT_ASSERT_VALUES_EQUAL(responses[0].Amount, 0);
@@ -180,6 +180,6 @@ Y_UNIT_TEST(BalancerAnswers) {
     UNIT_ASSERT_GE_C(duration, TDuration::MilliSeconds(900), duration);
 }
 
-} // Y_UNIT_TEST_SUITE(TSqsQuotasTest)
+} // Y_UNIT_TEST_SUITE(TYmqQuotasTest)
 
 } // namespace NKikimr::NPQ

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "read_balancer__sqs_quotas.h"
+#include "read_balancer__ymq_quotas.h"
 #include "partition_scale_manager.h"
 
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
@@ -201,7 +201,7 @@ class TPersQueueReadBalancer : public NKikimr::NTabletFlatExecutor::TTabletActor
     void Handle(TEvPQ::TEvMLPConsumerStatus::TPtr&, const TActorContext&);
     void Handle(TEvPQ::TEvTopicSqsActionMetrics::TPtr&, const TActorContext&);
     void Handle(TEvPQ::TEvSqsQuotaRequest::TPtr&, const TActorContext&);
-    void SendSqsQuotaResponses(const std::vector<TSqsQuotas::TResponse>& responses, const TActorContext& ctx);
+    void SendYmqQuotaResponses(const std::vector<TYmqQuotas::TResponse>& responses, const TActorContext& ctx);
 
     ui64 PartitionReserveSize() {
         return TopicPartitionReserveSize(TabletConfig);
@@ -316,10 +316,10 @@ private:
     std::deque<TPartitionsLocationRequest> PartitionsLocationQueue;
     bool PartitionsLocationWakeupScheduled = false;
 
-    static constexpr ui64 SQS_QUOTAS_WAKEUP_TAG = 12;
-    TSqsQuotas SqsQuotas;
-    std::optional<TInstant> SqsQuotasWakeupAt; // the earliest of the scheduled wakeups
-    size_t SqsQuotasWakeupsScheduled = 0;
+    static constexpr ui64 YMQ_QUOTAS_WAKEUP_TAG = 12;
+    TYmqQuotas YmqQuotas;
+    std::optional<TInstant> YmqQuotasWakeupAt; // the earliest of the scheduled wakeups
+    size_t YmqQuotasWakeupsScheduled = 0;
 
     using TMLPRequests = std::variant<
         TEvPQ::TEvMLPGetRuntimeAttributesRequest::TPtr

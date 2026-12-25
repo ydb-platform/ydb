@@ -6050,7 +6050,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         });
     }
 
-    Y_UNIT_TEST_F(StreamingQueryRestartsWhenUpsertTableDeletedWhileRunning, TStreamingTestFixture) {
+    Y_UNIT_TEST_TWIN_F(StreamingQueryRestartsWhenUpsertTableDeletedWhileRunning, RecreateTable, TStreamingTestFixture) {
         ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
 
         constexpr char inputTopicName[] = "sqRestartsUpsertMissingTableRuntimeInputTopic";
@@ -6061,12 +6061,18 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         CreateScopedTopic(inputTopicName);
         CreatePqSource(pqSourceName);
 
-        ExecQuery(fmt::format(R"(
+        const auto createTable = fmt::format(R"(
             CREATE TABLE `{output_table}` (
                 Key String NOT NULL,
                 Value String NOT NULL,
                 PRIMARY KEY (Key)
-            );)", "output_table"_a = outputTableName));
+            );)", "output_table"_a = outputTableName);
+        ExecQuery(createTable);
+
+        const TString outputTablePath = TStringBuilder() << "/Root/" << outputTableName;
+        const auto tableDesc = GetLocalFlatMsgBusPQClient()->Ls(outputTablePath);
+        const auto& tableSelf = tableDesc->Record.GetPathDescription().GetSelf();
+        const TTableId savedTableId(tableSelf.GetSchemeshardId(), tableSelf.GetPathId(), tableSelf.GetVersion().GetTableSchemaVersion());
 
         ExecQuery(fmt::format(R"(
             CREATE STREAMING QUERY `{query_name}` AS
@@ -6090,6 +6096,11 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
         CheckTable(*this, outputTableName, { { "key1", "value1" } });
 
         ExecQuery(fmt::format(R"(DROP TABLE `{output_table}`;)", "output_table"_a = outputTableName));
+        if (RecreateTable) {
+            ExecQuery(createTable);
+            const auto recreatedTableDesc = GetLocalFlatMsgBusPQClient()->Ls(outputTablePath);
+            UNIT_ASSERT_UNEQUAL(recreatedTableDesc->Record.GetPathDescription().GetSelf().GetPathId(), savedTableId.PathId.LocalPathId);
+        }
 
         // Trigger another batch so the write actor tries to write to the now-deleted table.
         WriteTopicMessage(inputTopicName, R"({"Key": "key2", "Value": "value2"})");
@@ -6105,6 +6116,14 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             });
             error = TStringBuilder() << "Lease generation: " << generation;
             return generation > 1;
+        });
+
+        const TString expectedIssue = TStringBuilder()
+                                      << "Failed to resolve table `" << outputTablePath << "` by saved tableId " << savedTableId << ", status: ";
+        constexpr char hint[] = "The table may have been dropped or recreated, or its schema may have changed.";
+        WaitFor(TDuration::Minutes(2), "Wait for saved table resolution error", [&](TString& error) {
+            error = GetStreamingQueryIssues(queryName);
+            return error.Contains(expectedIssue + "PathErrorNotExist. " + hint) || error.Contains(expectedIssue + "PathErrorUnknown. " + hint);
         });
     }
 

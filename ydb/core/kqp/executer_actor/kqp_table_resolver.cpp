@@ -230,6 +230,18 @@ private:
         ResolveKeys();
     }
 
+    template <typename TStatus>
+    TString FormatMissingTableError(const TTableId& tableId, TStatus status) const {
+        TStringBuilder message;
+        message << "Failed to resolve table";
+        if (const auto* path = TablePathsById.FindPtr(tableId); path && !path->empty()) {
+            message << " `" << *path << '`';
+        }
+        message << " by saved tableId " << tableId << ", status: " << status
+                << ". The table may have been dropped or recreated, or its schema may have changed.";
+        return message;
+    }
+
     void HandleResolveKeys(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
         YDB_LOG_ENSURE(ResolvingNamesFinished);
         if (ShouldTerminate) {
@@ -246,9 +258,14 @@ private:
             {"sets", results.size()});
         for (auto& entry : results) {
             if (entry.Status != NSchemeCache::TSchemeCacheNavigate::EStatus::Ok) {
+                TStringBuilder message;
+                if (entry.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown) {
+                    message << FormatMissingTableError(entry.TableId, entry.Status);
+                } else {
+                    message << "Failed to resolve table with tableId: " << entry.TableId << " status: " << entry.Status << '.';
+                }
                 ReplyErrorAndDie(Ydb::StatusIds::SCHEME_ERROR,
-                    YqlIssue({}, NYql::TIssuesIds::KIKIMR_SCHEME_MISMATCH, TStringBuilder()
-                        << "Failed to resolve table with tableId: " << entry.TableId << " status: " << entry.Status << '.'));
+                    YqlIssue({}, NYql::TIssuesIds::KIKIMR_SCHEME_MISMATCH, message));
                 return;
             }
 
@@ -299,17 +316,24 @@ private:
                     {"txId", TxId},
                     {"entry", entry.ToString(*AppData()->TypeRegistry)});
 
-                TStringBuilder path;
-                if (auto it = TablePathsById.find(entry.KeyDescription->TableId); it != TablePathsById.end()) {
-                    path << '`' << it->second << '`';
+                const auto& tableId = entry.KeyDescription->TableId;
+                using EStatus = NSchemeCache::TSchemeCacheRequest::EStatus;
+                TStringBuilder message;
+                if (entry.Status == EStatus::PathErrorNotExist || entry.Status == EStatus::PathErrorUnknown) {
+                    message << FormatMissingTableError(tableId, entry.Status);
                 } else {
-                    path << "with unknown path, tableId: `" << entry.KeyDescription->TableId << '`';
+                    message << "Failed to resolve table ";
+                    if (const auto* path = TablePathsById.FindPtr(tableId)) {
+                        message << '`' << *path << '`';
+                    } else {
+                        message << "with unknown path, tableId: `" << tableId << '`';
+                    }
+                    message << " status: " << entry.Status << '.';
                 }
 
                 timer.reset();
                 ReplyErrorAndDie(Ydb::StatusIds::SCHEME_ERROR,
-                    YqlIssue({}, NYql::TIssuesIds::KIKIMR_SCHEME_MISMATCH, TStringBuilder()
-                        << "Failed to resolve table " << path << " status: " << entry.Status << '.'));
+                    YqlIssue({}, NYql::TIssuesIds::KIKIMR_SCHEME_MISMATCH, message));
                 return;
             }
 

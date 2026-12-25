@@ -138,6 +138,7 @@ class KiKiMRNode(daemon.Daemon, kikimr_node_interface.NodeInterface):
             )
         )
 
+        self.__rotate_log_on_start = False
         if configurator.use_log_files:
             self.__make_log_file_name("logfile_")
             kwargs = {
@@ -158,6 +159,7 @@ class KiKiMRNode(daemon.Daemon, kikimr_node_interface.NodeInterface):
         log_file = tempfile.NamedTemporaryFile(dir=self.__working_dir, prefix=prefix, suffix=".log", delete=False)
         self.__log_file_name = log_file.name
         log_file.close()
+        self.__rotate_log_on_start = False
 
     def is_port_listening(self, port):
         """Check if the port is listening after node startup"""
@@ -368,6 +370,8 @@ class KiKiMRNode(daemon.Daemon, kikimr_node_interface.NodeInterface):
 
         try:
             super(KiKiMRNode, self).stop()
+            if self.__configurator.use_log_files:
+                self.__rotate_log_on_start = True
         finally:
             logger.info("Stopped node %s", self)
 
@@ -405,6 +409,12 @@ class KiKiMRNode(daemon.Daemon, kikimr_node_interface.NodeInterface):
 
     def start(self):
         try:
+            if self.__configurator.use_log_files and self.__rotate_log_on_start:
+                self.__make_log_file_name("logfile_")
+                self.update_aux_file(self.__log_file_name)
+
+                logger.info("restart node_id %s log_file %s", self.node_id, self.__log_file_name)
+
             self.update_command(self.__make_run_command())
             super(KiKiMRNode, self).start()
         finally:

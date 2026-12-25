@@ -283,9 +283,27 @@ class BundleProvenanceTest(unittest.TestCase):
                 self.assertEqual(existing.read_bytes(), b"keep")
                 existing.unlink()
 
+    def test_preparation_preserves_directory_created_during_publication(self):
+        args, upstream = self.preparation()
+        prepared = args.output / PLATFORM
+        link = os.link
+
+        def create_directory_after_link(source, target):
+            link(source, target)
+            if target.name.endswith(".manifest.json"):
+                prepared.mkdir(mode=0o700)
+                self.created_inode = prepared.stat().st_ino
+
+        with mock.patch.object(os, "link", side_effect=create_directory_after_link):
+            with self.assertRaises(FileExistsError):
+                self.prepare(args, upstream)
+        self.assertEqual(set(args.output.iterdir()), {prepared})
+        self.assertEqual(prepared.stat().st_ino, self.created_inode)
+        self.assertEqual(list(prepared.iterdir()), [])
+
     def test_preparation_rolls_back_files_when_directory_publication_fails(self):
         args, upstream = self.preparation()
-        with mock.patch.object(Path, "rename", side_effect=OSError("rename failed")):
+        with mock.patch.object(self.preparer, "publish_directory", side_effect=OSError("rename failed")):
             with self.assertRaisesRegex(OSError, "rename failed"):
                 self.prepare(args, upstream)
         self.assertEqual(list(args.output.iterdir()), [])
@@ -402,6 +420,21 @@ class BundleProvenanceTest(unittest.TestCase):
         native = self.root / "native"
         native.mkdir()
         return browser, native
+
+    def test_linux_closure_checks_entire_ldd_path_with_spaces(self):
+        browser, native = self.linux_closure_fixture()
+        native = native.rename(self.root / "browser builds")
+        library = native / "libfixture.so"
+        library.touch()
+        result = SimpleNamespace(returncode=0, stdout=f"libfixture.so => {library} (0x1234)\n")
+        with mock.patch.object(self.preparer.subprocess, "run", return_value=result):
+            self.preparer.linux_closure(browser, native)
+            result.stdout = f"libfixture.so => {native} outside/libfixture.so (0x1234)\n"
+            with self.assertRaisesRegex(ValueError, "unbundled native dependency"):
+                self.preparer.linux_closure(browser, native)
+            result.stdout = "libfixture.so => not found\n"
+            with self.assertRaisesRegex(ValueError, "missing native dependency"):
+                self.preparer.linux_closure(browser, native)
 
     def test_linux_closure_accepts_recognized_glibc_requirements(self):
         browser, native = self.linux_closure_fixture()

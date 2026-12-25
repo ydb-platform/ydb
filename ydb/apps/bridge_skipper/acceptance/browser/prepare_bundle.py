@@ -6,6 +6,7 @@ and SHA256 beside the archive for repository-owner approval before registration.
 """
 import argparse
 from contextlib import ExitStack
+import ctypes
 import hashlib
 import gzip
 import json
@@ -15,6 +16,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -228,14 +230,35 @@ def linux_closure(browser, native, readelf=None):
         if result.returncode:
             raise ValueError("ldd failed for %s: %s" % (binary, result.stderr))
         for line in result.stdout.splitlines():
-            if "not found" in line:
+            # Strip the load address, preserving spaces in the resolved path.
+            entry = re.sub(r"\s+\(0x[0-9a-fA-F]+\)$", "", line.strip())
+            parts = re.split(r"\s+=>\s+", entry, maxsplit=1)
+            name, resolved = parts[0], parts[-1]
+            if resolved == "not found":
                 raise ValueError("missing native dependency of %s: %s" % (binary, line.strip()))
-            name = line.strip().split(" ", 1)[0]
             if not name or name.startswith("linux-vdso") or HOST_GLIBC.fullmatch(Path(name).name):
                 continue
-            match = re.search(r"(?:=>\s*)?(/[^ ]+)", line)
-            if match and not Path(match[1]).resolve().is_relative_to(native.resolve()):
+            path = Path(resolved)
+            if path.is_absolute() and not path.resolve().is_relative_to(native.resolve()):
                 raise ValueError("unbundled native dependency of %s: %s" % (binary, line.strip()))
+
+
+def publish_directory(source, target):
+    # Path.rename() can silently replace an empty directory created after
+    # the initial existence check. Request exclusive rename on the build host.
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(source), os.fsencode(target)
+    if sys.platform == "linux" and hasattr(libc, "renameat2"):
+        at_fdcwd, rename_noreplace = -100, 1
+        result = libc.renameat2(at_fdcwd, src, at_fdcwd, dst, rename_noreplace)
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        rename_excl = 0x00000004
+        result = libc.renamex_np(src, dst, rename_excl)
+    else:
+        raise OSError("exclusive directory rename unavailable on this host")
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(target))
 
 
 def prepare(args):
@@ -320,7 +343,7 @@ def prepare(args):
                 target = output / staged.name
                 os.link(staged, target)
                 rollback.callback(target.unlink)
-            root.rename(prepared)
+            publish_directory(root, prepared)
             rollback.pop_all()
         print(json.dumps({"archive": str(output / archive.name), "sha256": manifest["archive_sha256"],
                           "upload": "not performed; repository-owner approval required"}))

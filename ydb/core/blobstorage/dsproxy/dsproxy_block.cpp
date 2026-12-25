@@ -70,10 +70,8 @@ class TBlobStorageGroupBlockRequest : public TBlobStorageGroupRequestActor {
             ErrorReason = TStringBuilder() << "Unexpected VDisk status " << status << " from " << vdisk;
             return ReplyAndDie(NKikimrProto::ERROR);
         }
-        switch (NKikimrProto::EReplyStatus newStatus = incarnationGuid
-                ? QuorumTracker.ProcessReplyWithCooldown(vdisk, status, TActivationContext::Monotonic(), *incarnationGuid, queryStatus,
-                    resend, NumRecoveryEpochMismatches)
-                : QuorumTracker.ProcessReply(vdisk, status)) {
+        switch (NKikimrProto::EReplyStatus newStatus = QuorumTracker.ProcessReplyWithCooldown(vdisk, status,
+                TActivationContext::Monotonic(), incarnationGuid, queryStatus, resend, NumRecoveryEpochMismatches)) {
             case NKikimrProto::OK:
                 return ReplyAndDie(newStatus);
 

@@ -12,11 +12,12 @@ struct TRecoveryEpochTest {
     TIntrusivePtr<TBlobStorageGroupInfo> Info;
     std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> HeldEvents;
 
-    explicit TRecoveryEpochTest(bool replPausedAtStart = false)
+    explicit TRecoveryEpochTest(bool replPausedAtStart = false,
+            TBlobStorageGroupType erasure = TBlobStorageGroupType::Erasure4Plus2Block)
         : Env({
             .NodeCount = 8,
             .VDiskReplPausedAtStart = replPausedAtStart,
-            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            .Erasure = erasure,
             .EnablePhantomFlagStorage = true,
         })
     {}
@@ -404,6 +405,51 @@ struct TWipeDuringRequestTest : TRecoveryEpochTest {
     }
 };
 
+// The queues for the status requests are reconnecting, while the ones for the writes are working. The parts have to be written
+// again after a mismatch, and these writes don't need one more confirmation.
+void TestPutWithoutStatusReplies(TBlobStorageGroupType erasure, TEvBlobStorage::TEvPut::ETactic tactic) {
+    TRecoveryEpochTest t(false, erasure);
+    t.CreateGroup();
+    const ui32 groupId = t.Info->GroupID.GetRawId();
+    auto isRelevant = [&](const TActorId& requestActorId, const auto& record) {
+        const IActor *actor = t.Env.Runtime->GetActor(requestActorId);
+        return actor && TypeName(*actor).Contains("TBlobStorageGroupPutRequest") && record.GetVDiskID().GetGroupID() == groupId;
+    };
+    t.Env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+        return ev->GetTypeRewrite() != TEvBlobStorage::EvVPut ||
+            !isRelevant(ev->Sender, ev->Get<TEvBlobStorage::TEvVPut>()->Record) || t.Hold(nodeId, ev);
+    };
+    const TActorId edge = t.Env.Runtime->AllocateEdgeActor(t.Env.Settings.ControllerNodeId, __FILE__, __LINE__);
+    const TString data(1024, 'X');
+    t.Env.Runtime->WrapInActorContext(edge, [&] {
+        SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(TLogoBlobID(1, 1, 1, 0, data.size(), 1), data,
+            TInstant::Max(), NKikimrBlobStorage::TabletLog, tactic));
+    });
+    t.Env.Sim(TDuration::MilliSeconds(10));
+    UNIT_ASSERT(!t.HeldEvents.empty());
+    const ui32 changed = t.GetOrder(t.HeldEvents.front().second->Get<TEvBlobStorage::TEvVPut>()->Record.GetVDiskID());
+    t.RequestBaseline(changed ? 0 : 1, changed, true);
+
+    ui32 numStatusReplies = 0;
+    t.Env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+        if (ev->GetTypeRewrite() == TEvBlobStorage::EvVStatusResult) {
+            auto& record = ev->Get<TEvBlobStorage::TEvVStatusResult>()->Record;
+            // the request actor sends the reply to itself with another status when there is nothing else to wait for
+            if (isRelevant(ev->GetRecipientRewrite(), record) && record.GetStatus() == NKikimrProto::OK) {
+                record.SetStatus(NKikimrProto::NOTREADY);
+                record.ClearIncarnationGuid();
+                ++numStatusReplies;
+            }
+        }
+        return true;
+    };
+    t.ReleaseHeldEvents();
+    const auto res = t.Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge);
+    t.Env.Runtime->FilterFunction = {};
+    UNIT_ASSERT(numStatusReplies);
+    UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::OK, res->Get()->ToString());
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(RecoveryEpoch) {
@@ -574,6 +620,14 @@ Y_UNIT_TEST_SUITE(RecoveryEpoch) {
         waitPut(sendPut());
         UNIT_ASSERT_VALUES_EQUAL(mismatches->Val() - initialMismatches, 1);
         UNIT_ASSERT_VALUES_EQUAL(unknown->Val(), initialUnknown);
+    }
+
+    Y_UNIT_TEST(PutWithoutStatusReplies_block42) {
+        TestPutWithoutStatusReplies(TBlobStorageGroupType::Erasure4Plus2Block, TEvBlobStorage::TEvPut::TacticDefault);
+    }
+
+    Y_UNIT_TEST(PutWithoutStatusReplies_mirror3of4) {
+        TestPutWithoutStatusReplies(TBlobStorageGroupType::ErasureMirror3of4, TEvBlobStorage::TEvPut::TacticMaxThroughput);
     }
 
     Y_UNIT_TEST(PutDoesNotCountLostPart) {

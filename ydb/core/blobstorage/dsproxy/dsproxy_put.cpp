@@ -91,7 +91,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         TMonotonic ExpirationTimestamp = TMonotonic::Max();
         TMonotonic StatusIssueTimestamp = TMonotonic::Zero(); // zero means no message in flight
         ui32 StatusIssueMismatches = 0; // the number of recovery epoch mismatches received before sending the message
-        ui32 ConfirmedMismatches = 0; // the same for the latest message that has confirmed this incarnation
+        ui32 ConfirmedMismatches = 0; // the same for the latest request whose reply has confirmed this incarnation
 
         bool IsConfirmed(ui32 numMismatches) const { // there is nothing to confirm in an empty record
             return ExpirationTimestamp == TMonotonic::Max() || ConfirmedMismatches == numMismatches;
@@ -154,7 +154,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         }
 
         // Send to VDisks.
-        auto cookie = PutImpl.History.AddAllWaiting(TActivationContext::Monotonic());
+        auto cookie = PutImpl.History.AddAllWaiting(TActivationContext::Monotonic(), NumRecoveryEpochMismatches);
         for (auto& ev : events) {
             if (LWPROBE_ENABLED(DSProxyVPutSent) || Orbit.HasShuttles()) {
                 auto vDiskId = std::visit([](const auto& item) { return VDiskIDFromVDiskID(item->Record.GetVDiskID()); }, ev);
@@ -193,7 +193,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
     }
 
     // The timestamp is the moment when the request was sent, as its reply may be delayed for longer than VDiskCooldownTimeout.
-    void HandleIncarnation(TMonotonic timestamp, ui32 orderNumber, ui64 incarnationGuid, ui32 confirmedMismatches = 0) {
+    void HandleIncarnation(TMonotonic timestamp, ui32 orderNumber, ui64 incarnationGuid, ui32 confirmedMismatches) {
         timestamp += VDiskCooldownTimeoutOnProxy;
 
         Y_ABORT_UNLESS(orderNumber < IncarnationRecords.size());
@@ -317,7 +317,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         }
 
         if (record.HasIncarnationGuid()) {
-            HandleIncarnation(request->SendTimestamp, vdisk, record.GetIncarnationGuid());
+            HandleIncarnation(request->SendTimestamp, vdisk, record.GetIncarnationGuid(), request->NumRecoveryEpochMismatches);
         }
 
         LWTRACK(DSProxyVDiskRequestDuration, Orbit, TEvBlobStorage::EvVPut, blobId.BlobSize(), blobId.TabletID(),
@@ -380,7 +380,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
         }
 
         if (record.HasIncarnationGuid()) {
-            HandleIncarnation(request->SendTimestamp, vdisk, record.GetIncarnationGuid());
+            HandleIncarnation(request->SendTimestamp, vdisk, record.GetIncarnationGuid(), request->NumRecoveryEpochMismatches);
         }
 
         auto prio = NLog::PRI_DEBUG;

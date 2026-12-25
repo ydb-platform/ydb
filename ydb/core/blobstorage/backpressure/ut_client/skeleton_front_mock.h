@@ -123,7 +123,7 @@ public:
             if (Operations.empty()) {
                 Schedule(TDuration::MicroSeconds((999 + cost) / 1000), NActors::NewEvent<TEvProcessQueue>());
             }
-            Operations.push_back(TOperation{clientId, messageId, cost, IEventHandle::CreateUnique(ev->Sender,
+            Operations.push_back(TOperation{clientId, messageId, cost, IEventHandle::MakeUnique(ev->Sender,
                 SelfId(), reply.release(), IEventHandle::MakeFlags(ev->GetChannel(), 0), ev->Cookie), ev->Sender});
         } else {
             reply->Record.SetStatus(feedback.first.Status == NKikimrBlobStorage::TWindowFeedback::IncorrectMsgId

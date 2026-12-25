@@ -28,7 +28,7 @@ void TestQuorumResponse(TBlobStorageGroupType::EErasureSpecies erasure) {
 
     const ui64 tabletId = 123456;
 
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, testState.EdgeActor,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, testState.EdgeActor,
         NActors::NewEvent<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max())), 0);
 
     TVector<TEvBlobStorage::TEvVGetBlock::TPtr> requests;
@@ -78,7 +78,7 @@ void TestFailModelViolation(TBlobStorageGroupType::EErasureSpecies erasure) {
 
     const ui64 tabletId = 123456;
 
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, testState.EdgeActor,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, testState.EdgeActor,
         NActors::NewEvent<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max())), 0);
 
     TVector<TEvBlobStorage::TEvVGetBlock::TPtr> requests;
@@ -133,7 +133,7 @@ void TestMaxAllowedFailures(TBlobStorageGroupType::EErasureSpecies erasure) {
 
     const ui64 tabletId = 123456;
 
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, testState.EdgeActor,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, testState.EdgeActor,
         NActors::NewEvent<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max())), 0);
 
     TVector<TEvBlobStorage::TEvVGetBlock::TPtr> requests;
@@ -191,7 +191,7 @@ void CheckMirror3dcRealms(const TMirror3dcGroupState& realms,
         TBlobStorageGroupInfo::EEM_NONE, DormantTimeoutDefaultControl, false, TVector<EMirror3dcFailRealmState>(realms.FailRealmStates.begin(), realms.FailRealmStates.end()), realms.State);
     TTestState state(runtime, env.Info);
     const ui64 tabletId = 123456;
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
         NActors::NewEvent<TEvBlobStorage::TEvGetBlock>(tabletId, TInstant::Max())), 0);
     ui32 requests = 0;
     for (;;) {

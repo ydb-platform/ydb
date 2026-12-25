@@ -181,7 +181,7 @@ struct TActorBenchmark {
             }
             for (TActorId receiver : Receivers) {
                 for (ui32 eventIdx = 0; eventIdx < InFlight; ++eventIdx) {
-                    TAutoPtr<IEventHandle> ev = IEventHandle::Create(receiver, this->SelfId(), NActors::NewEvent<TEvOwnedPing>(this->SelfId()));
+                    TAutoPtr<IEventHandle> ev = IEventHandle::New(receiver, this->SelfId(), NActors::NewEvent<TEvOwnedPing>(this->SelfId()));
                     SpecialSend(ev, ctx, true);
                 }
             }
@@ -268,7 +268,7 @@ struct TActorBenchmark {
 
             auto ctx(this->ActorContext());
             if (AllocatesMemory) {
-                SpecialSend(IEventHandle::Create(ev->Sender, this->SelfId(), NActors::NewEvent<TEvOwnedPing>(ev->Get<TEvOwnedPing>()->Owner)), ctx, own);
+                SpecialSend(IEventHandle::New(ev->Sender, this->SelfId(), NActors::NewEvent<TEvOwnedPing>(ev->Get<TEvOwnedPing>()->Owner)), ctx, own);
             } else {
                 std::swap(*const_cast<TActorId*>(&ev->Sender), *const_cast<TActorId*>(&ev->Recipient));
                 ev->DropRewrite();

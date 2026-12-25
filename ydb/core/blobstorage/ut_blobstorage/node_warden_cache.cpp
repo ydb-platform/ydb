@@ -201,11 +201,11 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
             auto update = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(NKikimrProto::OK, nodeId);
             update->Record.SetComprehensive(true);
             UNIT_ASSERT(!update->Record.HasServiceSet());
-            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge, update.release(),
+            env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), edge, update.release(),
                 0, cookies.at(nodeId)), nodeId);
             env.Sim(TDuration::Seconds(30));
 
-            env.Runtime->Send(IEventHandle::Create(vdisk, edge,
+            env.Runtime->Send(IEventHandle::New(vdisk, edge,
                 new TEvBlobStorage::TEvVStatus(info->GetVDiskId(0)), IEventHandle::FlagTrackDelivery), nodeId);
             const auto gone = env.WaitForEdgeActorEvent<TEvents::TEvUndelivered>(edge, true,
                 env.Runtime->GetClock() + TDuration::Seconds(10));
@@ -305,7 +305,7 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
                 vdisk->SetReadOnly(true);
             }
             const ui64 cookie = update->Record.GetComprehensive() ? cookies.at(nodeId) : 0;
-            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), {}, update.release(), 0, cookie), nodeId);
+            env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), {}, update.release(), 0, cookie), nodeId);
             env.Sim(TDuration::Seconds(1));
             UNIT_ASSERT(delayedCacheResult);
         }
@@ -342,7 +342,7 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
             if (recipientNodeId == nodeId && ev->GetTypeRewrite() == NPDisk::TEvYardInit::EventType
                     && ev->Get<NPDisk::TEvYardInit>()->PDiskGuid != old.GetPDiskGuid()) {
                 ++rejectedInitializations;
-                env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                env.Runtime->Send(IEventHandle::New(ev->Sender, ev->Recipient,
                     NActors::NewEvent<NPDisk::TEvYardInitResult>(NKikimrProto::CORRUPTED, "PDisk GUID mismatch on reused media"),
                     0, ev->Cookie), nodeId);
                 return false;
@@ -353,7 +353,7 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
         const auto edge = env.Runtime->AllocateEdgeActor(nodeId);
         auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
         config->MutableBlobStorageConfig()->MutableServiceSet()->CopyFrom(replacement);
-        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge,
+        env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), edge,
             NActors::NewEvent<TEvNodeWardenStorageConfig>(config, true, nullptr)), nodeId);
         const auto confirm = env.Runtime->WaitForEdgeActorEvent({edge});
         UNIT_ASSERT_VALUES_EQUAL(confirm->GetTypeRewrite(), ui32(TEvBlobStorage::EvNodeWardenStorageConfigConfirm));
@@ -368,7 +368,7 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
         UNIT_ASSERT(rejectedInitializations);
         const auto& vdisk = replacement.GetVDisks(0);
         const auto& loc = vdisk.GetVDiskLocation();
-        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageVDiskID(nodeId, loc.GetPDiskID(), loc.GetVDiskSlotID()),
+        env.Runtime->Send(IEventHandle::New(MakeBlobStorageVDiskID(nodeId, loc.GetPDiskID(), loc.GetVDiskSlotID()),
             edge, new TEvBlobStorage::TEvVStatus(VDiskIDFromVDiskID(vdisk.GetVDiskID()))), nodeId);
         const auto status = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge, false,
             env.Runtime->GetClock() + TDuration::Seconds(10));
@@ -449,7 +449,7 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
             return true;
         };
         Y_DEFER { env.Runtime->FilterFunction = {}; };
-        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), {}, update.release()), nodeId);
+        env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), {}, update.release()), nodeId);
         env.Sim(TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(restarts, 1);
         UNIT_ASSERT(TryReadBlob(env, groupId, blobId, nodeId == 1 ? 2 : 1));
@@ -490,7 +490,7 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
             const auto edge = env.Runtime->AllocateEdgeActor(nodeId);
             auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
             config->MutableBlobStorageConfig()->MutableServiceSet()->CopyFrom(services);
-            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge,
+            env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), edge,
                 NActors::NewEvent<TEvNodeWardenStorageConfig>(config, true, nullptr)), nodeId);
             const auto confirm = env.Runtime->WaitForEdgeActorEvent({edge});
             UNIT_ASSERT_VALUES_EQUAL(confirm->GetTypeRewrite(), ui32(TEvBlobStorage::EvNodeWardenStorageConfigConfirm));
@@ -502,7 +502,7 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
             pdisk.GetPDiskGuid() ^ 1, TGroupID(EGroupConfigurationType::Static, 1, 100).GetRaw()));
         auto update = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(NKikimrProto::OK, nodeId);
         update->Record.MutableServiceSet()->CopyFrom(cache.GetServiceSet());
-        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), {}, update.release()), nodeId);
+        env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), {}, update.release()), nodeId);
         env.Sim(TDuration::Seconds(30));
         UNIT_ASSERT(!TryReadBlob(env, groupId, blobId, readerNodeId));
 
@@ -539,7 +539,7 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
 
         // A successful metadata read keeps its temporary PDisk idle. Cache replay five seconds after
         // boot tries to replace it, but the acknowledgement of temporary-PDisk shutdown is delayed.
-        env.Runtime->Send(IEventHandle::Create(warden, edge, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), nodeId);
+        env.Runtime->Send(IEventHandle::New(warden, edge, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), nodeId);
         const auto metadata = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(edge, false);
         UNIT_ASSERT(metadata->Get()->Outcome != NPDisk::EPDiskMetadataOutcome::ERROR);
         std::unique_ptr<IEventHandle> poisonTaken;
@@ -559,7 +559,7 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
             const auto& vdisk = ss.GetVDisks(0);
             const auto& loc = vdisk.GetVDiskLocation();
             env.Sim(TDuration::Seconds(5));
-            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageVDiskID(nodeId, loc.GetPDiskID(), loc.GetVDiskSlotID()),
+            env.Runtime->Send(IEventHandle::New(MakeBlobStorageVDiskID(nodeId, loc.GetPDiskID(), loc.GetVDiskSlotID()),
                 edge, new TEvBlobStorage::TEvVStatus(VDiskIDFromVDiskID(vdisk.GetVDiskID()))), nodeId);
             UNIT_ASSERT(env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge, false,
                 env.Runtime->GetClock() + TDuration::Seconds(10)));
@@ -569,7 +569,7 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
             TGroupID(EGroupConfigurationType::Static, 1, 100).GetRaw());
         auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
         config->MutableBlobStorageConfig()->MutableServiceSet()->CopyFrom(replacement);
-        env.Runtime->Send(IEventHandle::Create(warden, edge,
+        env.Runtime->Send(IEventHandle::New(warden, edge,
             NActors::NewEvent<TEvNodeWardenStorageConfig>(config, true, nullptr)), nodeId);
         const auto confirm = env.Runtime->WaitForEdgeActorEvent({edge});
         UNIT_ASSERT_VALUES_EQUAL(confirm->GetTypeRewrite(), ui32(TEvBlobStorage::EvNodeWardenStorageConfigConfirm));
@@ -583,7 +583,7 @@ Y_UNIT_TEST_SUITE(NodeWardenCache) {
         auto update = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(NKikimrProto::OK, nodeId);
         update->Record.SetComprehensive(true);
         update->Record.MutableServiceSet()->CopyFrom(reused);
-        env.Runtime->Send(IEventHandle::Create(warden, edge, update.release(), 0, cookies.at(nodeId)), nodeId);
+        env.Runtime->Send(IEventHandle::New(warden, edge, update.release(), 0, cookies.at(nodeId)), nodeId);
         checkVDiskResponds(reused);
     }
 }

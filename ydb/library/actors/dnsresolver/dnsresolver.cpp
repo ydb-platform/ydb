@@ -342,7 +342,7 @@ namespace NDnsResolver {
                     }
                     result->Status = status;
 
-                    reqCtx->ActorSystem->Send(IEventHandle::Create(reqCtx->Sender, reqCtx->SelfId, result.Release(), 0, reqCtx->Cookie));
+                    reqCtx->ActorSystem->Send(IEventHandle::New(reqCtx->Sender, reqCtx->SelfId, result.Release(), 0, reqCtx->Cookie));
                     break;
                 }
 
@@ -370,7 +370,7 @@ namespace NDnsResolver {
                     }
                     result->Status = status;
 
-                    reqCtx->ActorSystem->Send(IEventHandle::Create(reqCtx->Sender, reqCtx->SelfId, result.Release(), 0, reqCtx->Cookie));
+                    reqCtx->ActorSystem->Send(IEventHandle::New(reqCtx->Sender, reqCtx->SelfId, result.Release(), 0, reqCtx->Cookie));
                     break;
                 }
             }
@@ -600,7 +600,7 @@ namespace NDnsResolver {
             auto* msg = ev->Get();
             PushCallback([this, as = TActivationContext::ActorSystem(), name = std::move(msg->Name), family = msg->Family, sender = ev->Sender, cookie = ev->Cookie] () mutable {
                 auto result = GetHostByName(name, family);
-                as->Send(IEventHandle::Create(sender, SelfId(), result.release(), 0, cookie));
+                as->Send(IEventHandle::New(sender, SelfId(), result.release(), 0, cookie));
             });
         }
 
@@ -608,7 +608,7 @@ namespace NDnsResolver {
             auto* msg = ev->Get();
             PushCallback([this, as = TActivationContext::ActorSystem(), name = std::move(msg->Name), family = msg->Family, sender = ev->Sender, cookie = ev->Cookie] () mutable {
                 auto result = GetAddr(name, family);
-                as->Send(IEventHandle::Create(sender, SelfId(), result.release(), 0, cookie));
+                as->Send(IEventHandle::New(sender, SelfId(), result.release(), 0, cookie));
             });
         }
 

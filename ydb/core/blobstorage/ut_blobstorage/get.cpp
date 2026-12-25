@@ -78,7 +78,7 @@ Y_UNIT_TEST_SUITE(Get) {
                         auto result = std::make_unique<TEvBlobStorage::TEvVGetResult>();
                         result->MakeError(NKikimrProto::ERROR, "part is unavailable",
                             ev->Get<TEvBlobStorage::TEvVGet>()->Record);
-                        env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie),
+                        env.Runtime->Send(IEventHandle::New(ev->Sender, ev->Recipient, result.release(), 0, ev->Cookie),
                             ev->Sender.NodeId());
                         return false;
                     }
@@ -372,7 +372,7 @@ Y_UNIT_TEST_SUITE(Get) {
             UNIT_ASSERT_C(!result, "unexpected reply " << result->Get()->ToString());
             const ui32 nodeId = getNodeId(idx);
             env.Runtime->WrapInActorContext(test.Edge, [&] {
-                TActivationContext::Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0,
+                TActivationContext::Send(IEventHandle::New(TEvInterconnect::EvDisconnect, 0,
                     TActivationContext::InterconnectProxy(nodeId), {}, nullptr, 0));
             });
             waitForResult();

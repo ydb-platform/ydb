@@ -32,7 +32,7 @@ public:
 };
 
 TProxyState QueryProxyState(TTestActorRuntime& runtime, const TDSProxyEnv& env) {
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, env.FakeProxyActorId,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, env.FakeProxyActorId,
         NActors::NewEvent<TEvRequestProxySessionsState>()));
     TAutoPtr<IEventHandle> handle;
     auto response = runtime.GrabEdgeEventRethrow<TEvProxySessionsState>(handle);
@@ -89,12 +89,12 @@ void DisableQueueSchedules(TTestActorRuntime& runtime, const TIntrusivePtr<TGrou
 }
 
 void SendGetBlock(TTestActorRuntime& runtime, const TDSProxyEnv& env, TInstant deadline = TInstant::Max()) {
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, env.FakeProxyActorId,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, env.FakeProxyActorId,
         NActors::NewEvent<TEvBlobStorage::TEvGetBlock>(12345, deadline)));
 }
 
 void SendInvalidPut(TTestActorRuntime& runtime, const TDSProxyEnv& env) {
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, env.FakeProxyActorId,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, env.FakeProxyActorId,
         NActors::NewEvent<TEvBlobStorage::TEvPut>(TLogoBlobID(1, 1, 1, 0, 0, 0), TString(), TInstant::Max())));
 }
 
@@ -223,7 +223,7 @@ Y_UNIT_TEST_SUITE(TDSProxyDormantTest) {
             }
         });
         const TLogoBlobID id(1, 1, 1, 0, state.BlobSize, 0);
-        runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+        runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
             NActors::NewEvent<TEvBlobStorage::TEvPut>(id, state.BlobData, TInstant::Max(), NKikimrBlobStorage::TabletLog)));
         state.HandleVPutsWithMock(1);
         state.ReceivePutResults(1, {{id, NKikimrProto::OK}});

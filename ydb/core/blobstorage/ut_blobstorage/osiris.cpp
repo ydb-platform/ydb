@@ -51,7 +51,7 @@ bool DoTestCase(TBlobStorageGroupType::EErasureSpecies erasure, const std::set<s
         const TActorId& sender = env.Runtime->AllocateEdgeActor(queueId.NodeId());
         const TLogoBlobID blobId(id, partIdx + 1);
         TRope buffer = type.PartSize(blobId) ? parts.Parts[partIdx].OwnedString : TRope(TString());
-        env.Runtime->Send(IEventHandle::Create(queueId, sender, new TEvBlobStorage::TEvVPut(blobId, buffer,
+        env.Runtime->Send(IEventHandle::New(queueId, sender, new TEvBlobStorage::TEvVPut(blobId, buffer,
             info->GetVDiskId(orderNum), false, nullptr, TInstant::Max(), NKikimrBlobStorage::TabletLog, false)),
             sender.NodeId());
         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVPutResult>(sender);
@@ -83,7 +83,7 @@ bool DoTestCase(TBlobStorageGroupType::EErasureSpecies erasure, const std::set<s
         auto query = TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(info->GetVDiskId(i), TInstant::Max(),
             NKikimrBlobStorage::FastRead);
         query->AddExtremeQuery(id, 0, 0);
-        env.Runtime->Send(IEventHandle::Create(queueId, sender, query.release()), sender.NodeId());
+        env.Runtime->Send(IEventHandle::New(queueId, sender, query.release()), sender.NodeId());
         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(sender);
         const auto& record = res->Get()->Record;
         Y_ABORT_UNLESS(record.GetStatus() == NKikimrProto::OK);
@@ -423,7 +423,7 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
         for (ui32 node = 1; node <= 9; ++node) {
             std::unique_ptr<TEvBlobStorage::TEvControllerNodeServiceSetUpdate> update = std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(NKikimrProto::OK, node);
             *update->Record.MutableServiceSet()->AddGroups() = originalGroup;
-            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(node), {}, update.release()), node);
+            env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(node), {}, update.release()), node);
         }
         env.Sim(TDuration::Seconds(5));
         Cerr << "Realm states applied; revision# " << revision << Endl;
@@ -461,7 +461,7 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
                 vdiskId.GroupGeneration = originalGroup.GetGroupGeneration() + revision;
                 const TActorId service = originalInfo->GetActorId(disk);
                 const TActorId edge = env.Runtime->AllocateEdgeActor(service.NodeId());
-                env.Runtime->Send(IEventHandle::Create(service, edge,
+                env.Runtime->Send(IEventHandle::New(service, edge,
                     new TEvBlobStorage::TEvVStatus(vdiskId)), service.NodeId());
                 const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVStatusResult>> response = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge);
                 const NKikimrBlobStorage::TEvVStatusResult& record = response->Get()->Record;
@@ -579,7 +579,7 @@ void DoMirror3dcRealmDisconnectionTest(EMirror3dcDisconnectionScenario scenario)
             disk.GroupGeneration = originalGroup.GetGroupGeneration() + revision;
             const TActorId queue = env.CreateQueueActor(disk, NKikimrBlobStorage::PutTabletLog, 0);
             const TActorId edge = env.Runtime->AllocateEdgeActor(queue.NodeId());
-            env.Runtime->Send(IEventHandle::Create(queue, edge, new TEvBlobStorage::TEvVPut(
+            env.Runtime->Send(IEventHandle::New(queue, edge, new TEvBlobStorage::TEvVPut(
                 TLogoBlobID(blobId, idx % 3 + 1), TRope(encryptedData), disk, false, nullptr,
                 TInstant::Max(), NKikimrBlobStorage::TabletLog, false)), edge.NodeId());
             const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVPutResult>> result =
@@ -695,7 +695,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
             const TActorId queue = env.CreateQueueActor(disk, NKikimrBlobStorage::PutTabletLog, order);
             const TActorId edge = env.Runtime->AllocateEdgeActor(queue.NodeId());
             for (const TVDiskID& target : {previous->GetVDiskId(order), disk}) {
-                env.Runtime->Send(IEventHandle::Create(current->GetActorId(order), edge, new TEvBlobStorage::TEvVPut(
+                env.Runtime->Send(IEventHandle::New(current->GetActorId(order), edge, new TEvBlobStorage::TEvVPut(
                     TLogoBlobID(1, 1, 1, 0, 16, 0, 1), TRope(TString(16, 'x')), target, false, nullptr,
                     TInstant::Max(), NKikimrBlobStorage::TabletLog, false)), edge.NodeId());
                 const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVPutResult>> result =
@@ -710,7 +710,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
                 std::unique_ptr<TEvBlobStorage::TEvVGet> get = TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(
                     target, TInstant::Max(), NKikimrBlobStorage::FastRead);
                 get->AddExtremeQuery(TLogoBlobID(1, 1, 1, 0, 16, 0), 0, 0);
-                env.Runtime->Send(IEventHandle::Create(current->GetActorId(order), edge, get.release()), edge.NodeId());
+                env.Runtime->Send(IEventHandle::New(current->GetActorId(order), edge, get.release()), edge.NodeId());
                 const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVGetResult>> getResult =
                     env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge, false);
                 UNIT_ASSERT_VALUES_EQUAL(getResult->Get()->Record.GetStatus(), expected);
@@ -718,12 +718,12 @@ Y_UNIT_TEST_SUITE(Osiris) {
                 std::unique_ptr<TEvBlobStorage::TEvVSync> sync = std::make_unique<TEvBlobStorage::TEvVSync>();
                 VDiskIDFromVDiskID(current->GetVDiskId(0), sync->Record.MutableSourceVDiskID());
                 VDiskIDFromVDiskID(target, sync->Record.MutableTargetVDiskID());
-                env.Runtime->Send(IEventHandle::Create(current->GetActorId(order), edge, sync.release()), edge.NodeId());
+                env.Runtime->Send(IEventHandle::New(current->GetActorId(order), edge, sync.release()), edge.NodeId());
                 const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVSyncResult>> syncResult =
                     env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVSyncResult>(edge, false);
                 UNIT_ASSERT_VALUES_EQUAL(syncResult->Get()->Record.GetStatus(), expected);
             }
-            env.Runtime->Send(IEventHandle::Create(queue, edge, new TEvBlobStorage::TEvVPut(
+            env.Runtime->Send(IEventHandle::New(queue, edge, new TEvBlobStorage::TEvVPut(
                 TLogoBlobID(1, 1, 1, 0, 16, 0, 1), TRope(TString(16, 'x')), disk, false, nullptr,
                 TInstant::Max(), NKikimrBlobStorage::TabletLog, false)), edge.NodeId());
             const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVPutResult>> result =
@@ -765,7 +765,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
             }
             const TActorId queue = env.CreateQueueActor(disk, NKikimrBlobStorage::PutTabletLog, 0);
             const TActorId edge = env.Runtime->AllocateEdgeActor(queue.NodeId());
-            env.Runtime->Send(IEventHandle::Create(queue, edge, new TEvBlobStorage::TEvVPut(
+            env.Runtime->Send(IEventHandle::New(queue, edge, new TEvBlobStorage::TEvVPut(
                 TLogoBlobID(blobId, part + 1), TRope(data), disk, false, nullptr, TInstant::Max(),
                 NKikimrBlobStorage::TabletLog, false)), edge.NodeId());
             const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVPutResult>> result =
@@ -814,7 +814,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
             std::unique_ptr<TEvBlobStorage::TEvVGet> query = TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(
                 disk, TInstant::Max(), NKikimrBlobStorage::FastRead);
             query->AddExtremeQuery(TLogoBlobID(blobId, index % 3 + 1), 0, 0);
-            env.Runtime->Send(IEventHandle::Create(queue, edge, query.release()), edge.NodeId());
+            env.Runtime->Send(IEventHandle::New(queue, edge, query.release()), edge.NodeId());
             const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVGetResult>> result =
                 env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);
@@ -959,7 +959,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
                 std::unique_ptr<TEvBlobStorage::TEvControllerNodeServiceSetUpdate> update =
                     std::make_unique<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(NKikimrProto::OK, node);
                 *update->Record.MutableServiceSet()->AddGroups() = originalGroup;
-                env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(node), {}, update.release()), node);
+                env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(node), {}, update.release()), node);
             }
             env.Sim(TDuration::Seconds(30));
         };
@@ -972,7 +972,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
                 disk.GroupGeneration = originalGroup.GetGroupGeneration() + revision;
                 const TActorId service = info->GetActorId(order);
                 const TActorId edge = env.Runtime->AllocateEdgeActor(service.NodeId());
-                env.Runtime->Send(IEventHandle::Create(service, edge, new TEvBlobStorage::TEvVStatus(disk)), service.NodeId());
+                env.Runtime->Send(IEventHandle::New(service, edge, new TEvBlobStorage::TEvVStatus(disk)), service.NodeId());
                 const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVStatusResult>> result =
                     env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge);
                 const NKikimrBlobStorage::TEvVStatusResult& record = result->Get()->Record;
@@ -1018,7 +1018,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
             disk.GroupGeneration = originalGroup.GetGroupGeneration() + revision;
             const TActorId queue = env.CreateQueueActor(disk, NKikimrBlobStorage::PutTabletLog, 0);
             const TActorId edge = env.Runtime->AllocateEdgeActor(queue.NodeId());
-            env.Runtime->Send(IEventHandle::Create(queue, edge, new TEvBlobStorage::TEvVPut(
+            env.Runtime->Send(IEventHandle::New(queue, edge, new TEvBlobStorage::TEvVPut(
                 TLogoBlobID(blobId, part + 1), TRope(data), disk, false, nullptr, TInstant::Max(),
                 NKikimrBlobStorage::TabletLog, false)), edge.NodeId());
             const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVPutResult>> result =
@@ -1066,7 +1066,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
             std::unique_ptr<TEvBlobStorage::TEvVGet> query = TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(
                 disk, TInstant::Max(), NKikimrBlobStorage::FastRead);
             query->AddExtremeQuery(TLogoBlobID(blobId, idx % 3 + 1), 0, 0);
-            env.Runtime->Send(IEventHandle::Create(queue, edge, query.release()), edge.NodeId());
+            env.Runtime->Send(IEventHandle::New(queue, edge, query.release()), edge.NodeId());
             const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVGetResult>> result =
                 env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);
@@ -1222,7 +1222,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
 
         // Trim the record missed by the failed sync, forcing the next attempt into full sync.
         const TActorId edge = env.Runtime->AllocateEdgeActor(peerNode);
-        env.Runtime->Send(IEventHandle::Create(info->GetActorId(0), edge,
+        env.Runtime->Send(IEventHandle::New(info->GetActorId(0), edge,
             new TEvBlobStorage::TEvVBaldSyncLog(info->GetVDiskId(0), false)), peerNode);
         env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVBaldSyncLogResult>(edge);
         env.Sim(TDuration::Seconds(30));
@@ -1346,7 +1346,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
             const TVDiskID vdiskId = info->GetVDiskId(subgroup[disk]);
             const TActorId queue = env.CreateQueueActor(vdiskId, NKikimrBlobStorage::PutTabletLog, 0);
             const TActorId sender = env.Runtime->AllocateEdgeActor(queue.NodeId());
-            env.Runtime->Send(IEventHandle::Create(queue, sender, new TEvBlobStorage::TEvVPut(
+            env.Runtime->Send(IEventHandle::New(queue, sender, new TEvBlobStorage::TEvVPut(
                 TLogoBlobID(blobId, disk % 3 + 1), TRope(data), vdiskId, false, nullptr,
                 TInstant::Max(), NKikimrBlobStorage::TabletLog, false)), sender.NodeId());
             const TAutoPtr<TEventHandle<TEvBlobStorage::TEvVPutResult>> result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVPutResult>(sender);

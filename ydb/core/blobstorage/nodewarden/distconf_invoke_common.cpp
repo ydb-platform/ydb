@@ -24,7 +24,7 @@ namespace NKikimr::NStorage {
 
         void SendInvokeResult(TActorId recipient, TActorId sender, ui64 cookie, TActorId sessionId,
                               std::unique_ptr<TEvNodeConfigInvokeOnRootResult> response) {
-            SendInvokeResult(IEventHandle::CreateUnique(recipient, sender, response.release(), 0, cookie), sessionId);
+            SendInvokeResult(IEventHandle::MakeUnique(recipient, sender, response.release(), 0, cookie), sessionId);
         }
     }
 
@@ -327,10 +327,10 @@ namespace NKikimr::NStorage {
         auto *op = std::get_if<TInvokeExternalOperation>(&Query);
         Y_ABORT_UNLESS(op);
         if (ev->HasEvent()) {
-            TActivationContext::Send(IEventHandle::Create(op->Sender, SelfId(), ev->ReleaseBase().Release(), ev->Flags,
+            TActivationContext::Send(IEventHandle::New(op->Sender, SelfId(), ev->ReleaseBase().Release(), ev->Flags,
                 op->Cookie));
         } else {
-            TActivationContext::Send(IEventHandle::Create(ev->Type, ev->Flags, op->Sender, SelfId(), ev->ReleaseChainBuffer(),
+            TActivationContext::Send(IEventHandle::New(ev->Type, ev->Flags, op->Sender, SelfId(), ev->ReleaseChainBuffer(),
                 op->Cookie));
         }
         PassAway();
@@ -363,7 +363,7 @@ namespace NKikimr::NStorage {
     void TInvokeRequestHandlerActor::UnsubscribeInterconnect() {
         for (const auto& [nodeId, proxyId] : Subscriptions) {
             const TActorId actorId = proxyId ? proxyId : TActivationContext::InterconnectProxy(nodeId);
-            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, actorId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Unsubscribe, 0, actorId, SelfId(), nullptr, 0));
         }
     }
 
@@ -648,7 +648,7 @@ namespace NKikimr::NStorage {
 
         if (!std::exchange(Self->RetroTraceBatchFlushScheduled, true)) {
             TActivationContext::Schedule(TDuration::Seconds(Self->RootRetroTraceBatchIntervalSec),
-                    IEventHandle::Create(TEvPrivate::EvFlushRetroTraceBatch, 0, Self->SelfId(), {}, nullptr, 0));
+                    IEventHandle::New(TEvPrivate::EvFlushRetroTraceBatch, 0, Self->SelfId(), {}, nullptr, 0));
         }
 
         Finish(TResult::OK, std::nullopt, {}, false);
@@ -1068,7 +1068,7 @@ namespace NKikimr::NStorage {
             }
             callback();
         };
-        TActivationContext::Schedule(until, IEventHandle::Create(TEvPrivate::EvLeasesRetired, 0, SelfId(), {}, nullptr, 0));
+        TActivationContext::Schedule(until, IEventHandle::New(TEvPrivate::EvLeasesRetired, 0, SelfId(), {}, nullptr, 0));
     }
 
     void TInvokeRequestHandlerActor::HandleLeasesRetired() {
@@ -1168,22 +1168,22 @@ namespace NKikimr::NStorage {
                 if (sendResult) {
                     auto ev = std::make_unique<TEvNodeConfigInvokeOnRootResult>();
                     record.Swap(&ev->Record);
-                    auto response = IEventHandle::CreateUnique(op.Sender, SelfId(), ev.release(), 0, op.Cookie);
+                    auto response = IEventHandle::MakeUnique(op.Sender, SelfId(), ev.release(), 0, op.Cookie);
                     if (FreshConfigQueryGroup && (!FreshConfigQueryGroup->AdditionalRequests.empty()
                         || !FreshConfigQueryGroup->RefillRequests.empty())) {
                         auto buffer = response->ReleaseChainBuffer();
                         for (const auto& request : FreshConfigQueryGroup->AdditionalRequests) {
-                            SendInvokeResult(IEventHandle::CreateUnique(TEvNodeConfigInvokeOnRootResult::EventType, 0,
+                            SendInvokeResult(IEventHandle::MakeUnique(TEvNodeConfigInvokeOnRootResult::EventType, 0,
                                 request.Sender, SelfId(), buffer, request.Cookie), request.SessionId);
                         }
                         for (const auto& [nodeId, request] : FreshConfigQueryGroup->RefillRequests) {
-                            SendInvokeResult(IEventHandle::CreateUnique(TEvNodeConfigInvokeOnRootResult::EventType, 0,
+                            SendInvokeResult(IEventHandle::MakeUnique(TEvNodeConfigInvokeOnRootResult::EventType, 0,
                                 request.Sender, SelfId(), buffer, request.Cookie), request.SessionId);
                         }
                         if (op.Command.GetQueryConfig().GetRefillNodeId()) {
                             return;
                         }
-                        response = IEventHandle::CreateUnique(TEvNodeConfigInvokeOnRootResult::EventType, 0,
+                        response = IEventHandle::MakeUnique(TEvNodeConfigInvokeOnRootResult::EventType, 0,
                             op.Sender, SelfId(), std::move(buffer), op.Cookie);
                     }
                     SendInvokeResult(std::move(response), op.SessionId);
@@ -1204,7 +1204,7 @@ namespace NKikimr::NStorage {
                 } else if (InvokePipelineGeneration == Self->InvokePipelineGeneration) {
                     // reschedule operation
                     TActivationContext::Schedule(Self->CollectConfigsBackoffTimer.Next(),
-                        IEventHandle::Create(TEvPrivate::EvRetryCollectConfigsAndPropose, 0, Self->SelfId(), {}, nullptr,
+                        IEventHandle::New(TEvPrivate::EvRetryCollectConfigsAndPropose, 0, Self->SelfId(), {}, nullptr,
                             InvokePipelineGeneration));
                 }
             },
@@ -1219,7 +1219,7 @@ namespace NKikimr::NStorage {
             [&](const TPromoteStaticGroup& op) {
                 if (op.Sender == Self->StaticGroupStateActor) {
                     // The coordinator fences proposal acknowledgements by owner and cookie.
-                    TActivationContext::Send(IEventHandle::Create(op.Sender, Self->SelfId(),
+                    TActivationContext::Send(IEventHandle::New(op.Sender, Self->SelfId(),
                         NActors::NewEvent<NGroupSyncer::TEvGroupState::TEvProposalResult>(), 0, op.Cookie));
                 }
             }
@@ -1265,7 +1265,7 @@ namespace NKikimr::NStorage {
         }
 
         // notify parent actor so it could continue processing queries
-        TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvQueryFinished, 0, Self->SelfId(), SelfId(), nullptr,
+        TActivationContext::Send(IEventHandle::New(TEvPrivate::EvQueryFinished, 0, Self->SelfId(), SelfId(), nullptr,
             InvokePipelineGeneration));
     }
 
@@ -1285,10 +1285,10 @@ namespace NKikimr::NStorage {
             if (Detached) {
                 const size_t n = Self->DetachedQueries.erase(SelfId());
                 Y_ABORT_UNLESS(n == 1);
-                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, MakeBlobStorageNodeWardenID(
+                TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Unsubscribe, 0, MakeBlobStorageNodeWardenID(
                     SelfId().NodeId()), SelfId(), nullptr, 0)); // unsubscribe from receiving config updates
             } else if (!WaitingReplyFromNode) {
-                TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvQueryFinished, 0, Self->SelfId(), SelfId(),
+                TActivationContext::Send(IEventHandle::New(TEvPrivate::EvQueryFinished, 0, Self->SelfId(), SelfId(),
                     nullptr, InvokePipelineGeneration));
             }
         }
@@ -1559,7 +1559,7 @@ namespace NKikimr::NStorage {
             .SessionId = ev->InterconnectSession,
             .Cookie = ev->Cookie,
         }, hopNodeId));
-        TActivationContext::Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(hopNodeId), actorId,
+        TActivationContext::Send(IEventHandle::New(MakeBlobStorageNodeWardenID(hopNodeId), actorId,
             ev->Release().Release(), IEventHandle::FlagSubscribeOnSession));
     }
 
@@ -1638,13 +1638,13 @@ namespace NKikimr::NStorage {
         }
         queue.insert(pos, operation);
         if (start) {
-            TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvExecuteQuery, 0, actorId, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::New(TEvPrivate::EvExecuteQuery, 0, actorId, {}, nullptr, 0));
         } else if (!deferExecution && QueuedFailover(queue.front().ActorId) && queue[1].ActorId == actorId) {
             if (CurrentProposition && ShouldYieldToBridgeFailover(queue.front().ActorId)) {
                 const auto& command = std::get<TInvokeExternalOperation>(handler->Query).Command.GetSwitchBridgeClusterState();
                 ExpireScatterTask(CurrentProposition->ScatterCookie, false, &command.GetNewClusterState());
             } else {
-                TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvFailoverQueued, 0, queue.front().ActorId, SelfId(), nullptr, 0));
+                TActivationContext::Send(IEventHandle::New(TEvPrivate::EvFailoverQueued, 0, queue.front().ActorId, SelfId(), nullptr, 0));
             }
         }
     }
@@ -1667,7 +1667,7 @@ namespace NKikimr::NStorage {
             if (InvokeQ.empty()) {
                 CheckForConfigUpdate();
             } else {
-                TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvExecuteQuery, 0, InvokeQ.front().ActorId, {},
+                TActivationContext::Send(IEventHandle::New(TEvPrivate::EvExecuteQuery, 0, InvokeQ.front().ActorId, {},
                     nullptr, 0));
             }
         }

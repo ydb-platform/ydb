@@ -156,15 +156,15 @@ namespace NActors {
                     Backend.SetCommonLabels(request->Labels);
                     break;
                 case TRequest::EType::LineSnapshotById:
-                    system->Send(IEventHandle::Create(request->Recipient, sender,
+                    system->Send(IEventHandle::New(request->Recipient, sender,
                         NActors::NewEvent<TEvInMemoryMetricsSnapshot>(Backend.CaptureSnapshot(request->LineId), Backend.GetStats()), 0, request->Cookie));
                     break;
                 case TRequest::EType::LineSnapshotByKey:
-                    system->Send(IEventHandle::Create(request->Recipient, sender,
+                    system->Send(IEventHandle::New(request->Recipient, sender,
                         NActors::NewEvent<TEvInMemoryMetricsSnapshot>(Backend.CaptureSnapshot(request->Key.Name, request->Key.Labels), Backend.GetStats()), 0, request->Cookie));
                     break;
                 case TRequest::EType::Snapshot:
-                    system->Send(IEventHandle::Create(request->Recipient, sender,
+                    system->Send(IEventHandle::New(request->Recipient, sender,
                         NActors::NewEvent<TEvInMemoryMetricsSnapshot>(Backend.CaptureSnapshot(), Backend.GetStats()), 0, request->Cookie));
                     break;
             }
@@ -178,7 +178,7 @@ namespace NActors {
 
     void TInMemoryMetricsRegistry::NotifyMaintenance() {
         if (TActorSystem* system = Impl->System.load(std::memory_order_acquire)) {
-            system->Send(IEventHandle::Create(Impl->ManagerId, TActorId(), NActors::NewEvent<TEvProcessMetrics>()));
+            system->Send(IEventHandle::New(Impl->ManagerId, TActorId(), NActors::NewEvent<TEvProcessMetrics>()));
         }
     }
 
@@ -187,7 +187,7 @@ namespace NActors {
         Impl->System.store(&system, std::memory_order_release);
         // Bootstrap may already have run. Kick unconditionally after publishing
         // the endpoint to pick up commands queued before registration completed.
-        system.Send(IEventHandle::Create(Impl->ManagerId, TActorId(), NActors::NewEvent<TEvProcessMetrics>()));
+        system.Send(IEventHandle::New(Impl->ManagerId, TActorId(), NActors::NewEvent<TEvProcessMetrics>()));
     }
 
     void TInMemoryMetricsRegistry::OnBeforeStop(TActorSystem&) {

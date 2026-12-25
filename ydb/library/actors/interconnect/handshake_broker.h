@@ -12,14 +12,14 @@ namespace NActors {
         TBrokerLeaseHolder(TActorId waiterId, TActorId brokerId)
             : WaiterId(waiterId)
             , BrokerId(brokerId) {
-            if (TActivationContext::Send(IEventHandle::Create(BrokerId, WaiterId, NActors::NewEvent<TEvHandshakeBrokerTake>()))) {
+            if (TActivationContext::Send(IEventHandle::New(BrokerId, WaiterId, NActors::NewEvent<TEvHandshakeBrokerTake>()))) {
                 LeaseRequested = true;
             }
         }
 
         ~TBrokerLeaseHolder() {
             if (LeaseRequested) {
-                TActivationContext::Send(IEventHandle::Create(BrokerId, WaiterId, NActors::NewEvent<TEvHandshakeBrokerFree>()));
+                TActivationContext::Send(IEventHandle::New(BrokerId, WaiterId, NActors::NewEvent<TEvHandshakeBrokerFree>()));
             }
         }
 

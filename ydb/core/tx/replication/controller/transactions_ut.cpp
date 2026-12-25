@@ -292,7 +292,7 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         // Supply just one of the real allocated IDs. The next allocation stays
         // held, exposing assigned and pending entries in the same snapshot.
         const auto firstTxId = allocations[0]->Get()->TxIds.front();
-        runtime.Send(IEventHandle::Create(env.Controller, env.GetSender(),
+        runtime.Send(IEventHandle::New(env.Controller, env.GetSender(),
             NActors::NewEvent<TEvTxAllocatorClient::TEvAllocateResult>(firstTxId)));
         runtime.WaitFor("refill held", [&] { return allocations.size() == 2; });
         auto first = runtime.GrabEdgeEvent<TEvService::TEvTxIdResult>(env.GetSender());

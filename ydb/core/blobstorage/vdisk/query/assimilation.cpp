@@ -252,7 +252,7 @@ namespace NKikimr {
 
                 Process(iter);
                 if (iter.NeedConstraintCheck() && TDuration::Seconds(timer.Passed()) >= MaxQuantumTime) {
-                    TActivationContext::Send(IEventHandle::Create(EvResume, 0, SelfId(), {}, nullptr, 0));
+                    TActivationContext::Send(IEventHandle::New(EvResume, 0, SelfId(), {}, nullptr, 0));
                     return false; // has to restart
                 }
             }
@@ -279,7 +279,7 @@ namespace NKikimr {
         }
 
         void PassAway() override {
-            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::ActorDied, 0, ParentId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::New(TEvents::TSystem::ActorDied, 0, ParentId, SelfId(), nullptr, 0));
             TActorBootstrapped::PassAway();
         }
 

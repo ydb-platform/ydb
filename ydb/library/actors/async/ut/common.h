@@ -224,11 +224,11 @@ namespace NAsyncTest {
             }
 
             void Receive(IEventBase* event, ui64 cookie = 0) const {
-                Runtime.Send(IEventHandle::Create(ActorId, TActorId(), event, 0, cookie));
+                Runtime.Send(IEventHandle::New(ActorId, TActorId(), event, 0, cookie));
             }
 
             void Send(IEventBase* event, ui64 cookie = 0) const {
-                Runtime.Send(IEventHandle::Create(ActorId, TActorId(), event, 0, cookie), 0, true);
+                Runtime.Send(IEventHandle::New(ActorId, TActorId(), event, 0, cookie), 0, true);
             }
 
             void Poison() const {

@@ -100,7 +100,7 @@ struct TFixture {
     }
 
     void Send(std::unique_ptr<TEvControllerUpdateSystemViews> update) {
-        Runtime.Send(IEventHandle::Create(Collector, Edge, update.release()), 0, true);
+        Runtime.Send(IEventHandle::New(Collector, Edge, update.release()), 0, true);
     }
 
     auto ReadStats() {

@@ -24,14 +24,14 @@ public:
     }
 
     void Resolve(TDuration timeout) {
-        Runtime.Send(IEventHandle::Create(Nameserver, Sender,
+        Runtime.Send(IEventHandle::New(Nameserver, Sender,
             NActors::NewEvent<TEvInterconnect::TEvResolveNode>(NodeId, Runtime.GetCurrentMonotonicTime() + timeout)));
     }
 
     void AnnounceNode(const TString& address = "127.0.0.42", const TString& resolveHost = "") {
         auto nodes = MakeIntrusive<TIntrusiveVector<TEvInterconnect::TNodeInfo>>();
         nodes->emplace_back(NodeId, address, resolveHost, resolveHost, 19001, TNodeLocation());
-        Runtime.Send(IEventHandle::Create(Nameserver, Sender, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes)));
+        Runtime.Send(IEventHandle::New(Nameserver, Sender, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes)));
     }
 
     void CheckTimeout(TDuration requestTimeout, TDuration expectedTimeout) {

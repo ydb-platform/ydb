@@ -223,7 +223,7 @@ Y_UNIT_TEST_SUITE(SchedulerActorLinux) {
         void Schedule(TActorId recipient, TMonotonic deadline, ui64 id,
                       TAtomic& destroyed, ISchedulerCookie* cookie = nullptr) {
             System->Schedule(deadline,
-                IEventHandle::Create(recipient, TActorId(), NActors::NewEvent<TEvTimer>(id, destroyed)), cookie);
+                IEventHandle::New(recipient, TActorId(), NActors::NewEvent<TEvTimer>(id, destroyed)), cookie);
         }
 
         void WaitAndStop(TObservation& observation) {

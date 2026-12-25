@@ -116,7 +116,7 @@ namespace NKikimr {
                 SyncerCtx->MonGroup.SyncerVSyncFullBytesSent() += request->CalculateSerializedSizeCached();
                 ++SyncerCtx->MonGroup.SyncerVSyncFullMessagesSent();
             }
-            auto handle = IEventHandle::CreateUnique(to, SelfId(), request.release(),
+            auto handle = IEventHandle::MakeUnique(to, SelfId(), request.release(),
                     IEventHandle::MakeFlags(TInterconnectChannels::IC_BLOBSTORAGE_SYNCER, flags), cookie);
             if (transport) {
                 handle->Rewrite(TEvInterconnect::EvForward, transport);

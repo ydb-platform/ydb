@@ -96,7 +96,7 @@ void TGroupSessions::Poison() {
     for (const auto& domain : GroupQueues->FailDomains) {
         for (const auto& vdisk : domain.VDisks) {
             vdisk.Queues.ForEachQueue([](const auto& queue) {
-                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, queue.ActorId, {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Poison, 0, queue.ActorId, {}, nullptr, 0));
             });
         }
     }

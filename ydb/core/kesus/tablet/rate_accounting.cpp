@@ -418,7 +418,7 @@ void TRateAccounting::Configure(const NKikimrKesus::TStreamingQuoterResource& pr
     // NOTE: Configure is called with effective props
     Props = props;
     ConfigureImpl();
-    TActivationContext::Send(NActors::IEventHandle::Create(AccountingActor, Kesus,
+    TActivationContext::Send(NActors::IEventHandle::New(AccountingActor, Kesus,
         NActors::NewEvent<TEvPrivate::TEvConfigure>(TActivationContext::Now(), props)));
 }
 
@@ -496,7 +496,7 @@ bool TRateAccounting::RunAccounting(double& accountedConsumed) {
 
 void TRateAccounting::SetResourceCounters(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& resourceCounters) {
     Counters.SetResourceCounters(resourceCounters);
-    TActivationContext::Send(NActors::IEventHandle::Create(AccountingActor, Kesus,
+    TActivationContext::Send(NActors::IEventHandle::New(AccountingActor, Kesus,
         NActors::NewEvent<TEvPrivate::TEvCounters>(Counters)));
 }
 
@@ -520,7 +520,7 @@ bool TRateAccounting::RunAccountingNoClean(double& accountedConsumed) {
     }
 
     // Offload hard work into accounting actor
-    TActivationContext::Send(NActors::IEventHandle::Create(AccountingActor, Kesus,
+    TActivationContext::Send(NActors::IEventHandle::New(AccountingActor, Kesus,
         NActors::NewEvent<TEvPrivate::TEvRunAccounting>(
             accountTill - History.Interval(),
             std::move(accountedHistory))));

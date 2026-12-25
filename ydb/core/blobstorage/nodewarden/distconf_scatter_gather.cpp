@@ -90,7 +90,7 @@ namespace NKikimr::NStorage {
         PrepareScatterTaskRequest(cookie, task, 0, ev->Record);
         ev->Record.SetTargeted(true);
         auto interconnectSessionId = SubscribeToPeerNode(nodeId, TActorId());
-        auto handle = IEventHandle::CreateUnique(MakeBlobStorageNodeWardenID(nodeId), SelfId(), ev.release(), 0, 0);
+        auto handle = IEventHandle::MakeUnique(MakeBlobStorageNodeWardenID(nodeId), SelfId(), ev.release(), 0, 0);
         if (interconnectSessionId) {
             handle->Rewrite(TEvInterconnect::EvForward, interconnectSessionId);
         }
@@ -221,7 +221,7 @@ namespace NKikimr::NStorage {
             [&](const TScatterTaskOriginTargeted& origin) {
                 auto reply = std::make_unique<TEvNodeConfigGather>();
                 task.Response.Swap(&reply->Record);
-                auto handle = IEventHandle::CreateUnique(origin.Sender, SelfId(), reply.release(), 0, origin.Cookie);
+                auto handle = IEventHandle::MakeUnique(origin.Sender, SelfId(), reply.release(), 0, origin.Cookie);
                 Y_ABORT_UNLESS(origin.InterconnectSessionId);
                 handle->Rewrite(TEvInterconnect::EvForward, origin.InterconnectSessionId);
                 TActivationContext::Send(std::move(handle));
@@ -268,7 +268,7 @@ namespace NKikimr::NStorage {
                 [&](const TScatterTaskOriginFsm&) {
                 },
                 [&](const TScatterTaskOriginTargeted& origin) { // notify operation aborted
-                    auto handle = IEventHandle::CreateUnique(origin.Sender, SelfId(), getAborted(), 0, origin.Cookie);
+                    auto handle = IEventHandle::MakeUnique(origin.Sender, SelfId(), getAborted(), 0, origin.Cookie);
                     Y_ABORT_UNLESS(origin.InterconnectSessionId);
                     handle->Rewrite(TEvInterconnect::EvForward, origin.InterconnectSessionId);
                     TActivationContext::Send(std::move(handle));

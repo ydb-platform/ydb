@@ -64,7 +64,7 @@ Y_UNIT_TEST_SUITE(IndexRestoreGet) {
         deletion.DeleteHandoff(&info->GetTopology(), handoff, partId);
         const auto vdiskActor = info->GetActorId(handoff);
         const auto edge = env.Runtime->AllocateEdgeActor(vdiskActor.NodeId());
-        auto ev = IEventHandle::CreateUnique(vdiskActor, edge, NActors::NewEvent<TEvDelLogoBlobDataSyncLog>(id, deletion, 0));
+        auto ev = IEventHandle::MakeUnique(vdiskActor, edge, NActors::NewEvent<TEvDelLogoBlobDataSyncLog>(id, deletion, 0));
         ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, vdiskActor);
         env.Runtime->Send(std::move(ev), edge.NodeId());
         env.WaitForEdgeActorEvent<TEvDelLogoBlobDataSyncLogResult>(edge);

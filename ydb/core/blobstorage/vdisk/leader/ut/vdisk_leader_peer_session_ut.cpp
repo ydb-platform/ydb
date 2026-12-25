@@ -121,7 +121,7 @@ struct TPeerSessionFixture {
 
     void StartSession() {
         ActiveSession = Runtime.Register(new TSessionForwarder(Target));
-        Runtime.SendAsync(IEventHandle::Create(Peer, ActiveSession, NActors::NewEvent<TEvInterconnect::TEvNodeConnected>(Target.NodeId())));
+        Runtime.SendAsync(IEventHandle::New(Peer, ActiveSession, NActors::NewEvent<TEvInterconnect::TEvNodeConnected>(Target.NodeId())));
         TDispatchOptions options;
         options.OnlyMailboxes.emplace_back(Peer.NodeId(), Peer.Hint());
         options.FinalEvents.emplace_back(TEvInterconnect::EvNodeConnected);
@@ -132,12 +132,12 @@ struct TPeerSessionFixture {
             const TActorId& sender = {}) {
         const TActorId replySession = session ? session : ActiveSession;
         const TActorId replySender = sender ? sender : Target;
-        auto handle = IEventHandle::CreateUnique(Peer, replySender, event, 0, cookie);
+        auto handle = IEventHandle::MakeUnique(Peer, replySender, event, 0, cookie);
         if (replySession) {
             const ui32 type = handle->Type;
             const ui32 flags = handle->Flags;
             auto buffer = handle->ReleaseChainBuffer();
-            handle = IEventHandle::CreateUnique(replySession, type, flags, Peer, replySender, std::move(buffer),
+            handle = IEventHandle::MakeUnique(replySession, type, flags, Peer, replySender, std::move(buffer),
                 cookie, TScopeId::LocallyGenerated, NWilson::TTraceId());
         }
         Runtime.Send(handle.release());
@@ -203,7 +203,7 @@ struct TPeerSessionFixture {
     }
 
     void Disconnect() {
-        Runtime.Send(IEventHandle::Create(Peer, ActiveSession,
+        Runtime.Send(IEventHandle::New(Peer, ActiveSession,
             NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Target.NodeId())));
     }
 };
@@ -379,14 +379,14 @@ Y_UNIT_TEST(NotReadyNonOkAndUndeliveredRequestsRetry) {
     UNIT_ASSERT_VALUES_EQUAL(readiness->Get()->Record.GetRecentGroup().GetGroupGeneration(), 1u);
     fixture.AssertNoEvents(fixture.Parent);
 
-    fixture.Runtime.Send(IEventHandle::Create(fixture.Peer, fixture.Target,
+    fixture.Runtime.Send(IEventHandle::New(fixture.Peer, fixture.Target,
         new TEvents::TEvUndelivered(TEvBlobStorage::EvVCheckReadiness, TEvents::TEvUndelivered::Disconnected),
         0, readiness->Cookie));
     fixture.AdvanceTime();
     readiness = fixture.GrabReadiness();
     fixture.ReplyReadiness(readiness);
     auto hello = fixture.GrabHello();
-    fixture.Runtime.Send(IEventHandle::Create(fixture.Peer, fixture.Target,
+    fixture.Runtime.Send(IEventHandle::New(fixture.Peer, fixture.Target,
         new TEvents::TEvUndelivered(TEvBlobStorage::EvVDiskLeaderElectionHello,
             TEvents::TEvUndelivered::ReasonActorUnknown), 0, hello->Cookie));
     fixture.AdvanceTime();
@@ -430,7 +430,7 @@ Y_UNIT_TEST(SameTargetGenerationChangeResetsAndUsesUpdatedState) {
     const TVDiskID newSelf = newInfo->GetVDiskId(0);
     fixture.Runtime.Send(fixture.Peer, fixture.Parent,
         NActors::NewEvent<TEvVDiskLeaderUpdateState>(9, MakeState(NKikimrBlobStorage::EVDiskStatus::INIT_PENDING)));
-    fixture.Runtime.SendAsync(IEventHandle::Create(fixture.Peer, fixture.Parent,
+    fixture.Runtime.SendAsync(IEventHandle::New(fixture.Peer, fixture.Parent,
         NActors::NewEvent<TEvVGenerationChange>(newSelf, newInfo)));
     auto disconnected = fixture.Runtime.GrabEdgeEventRethrow<TEvVDiskLeaderVDiskDisconnected>(
         fixture.Parent, WaitTimeout);
@@ -462,7 +462,7 @@ Y_UNIT_TEST(SameTargetGenerationChangeResetsAndUsesUpdatedState) {
 Y_UNIT_TEST(TeardownDiesWithoutDisconnectNotification) {
     TPeerSessionFixture fixture;
     fixture.Connect();
-    fixture.Runtime.SendAsync(IEventHandle::Create(fixture.Peer, fixture.Parent, new TEvents::TEvPoisonPill));
+    fixture.Runtime.SendAsync(IEventHandle::New(fixture.Peer, fixture.Parent, new TEvents::TEvPoisonPill));
     TDispatchOptions options;
     options.OnlyMailboxes.emplace_back(fixture.Peer.NodeId(), fixture.Peer.Hint());
     options.CustomFinalCondition = [&] { return !fixture.Runtime.FindActor(fixture.Peer); };

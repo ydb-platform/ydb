@@ -256,7 +256,7 @@ namespace {
             if (HugeKeeperId) {
                 AwaitedSources += 2;
                 TThis::Send(HugeKeeperId, NActors::NewEvent<TEvHugeSpaceStat>());
-                TActivationContext::Send(IEventHandle::Create(
+                TActivationContext::Send(IEventHandle::New(
                     TEvBlobStorage::EvHugeQueryStripeChunks,
                     0,
                     HugeKeeperId,

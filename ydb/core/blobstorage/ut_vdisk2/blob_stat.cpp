@@ -11,7 +11,7 @@ namespace {
     void SendRequest(TTestEnv& env, const TActorId& edge) {
         auto request = std::make_unique<TEvGetLogoBlobIndexStatRequest>();
         request->Record.set_stream(true);
-        env.GetRuntime()->Send(IEventHandle::Create(
+        env.GetRuntime()->Send(IEventHandle::New(
             env.GetVDiskServiceId(), edge, request.release(), 0, RequestCookie), 1);
     }
 
@@ -53,7 +53,7 @@ Y_UNIT_TEST_SUITE(VDiskBlobStatTests) {
             NKikimrProto::EReplyStatus_Name(NKikimrProto::TRYLATER));
         UNIT_ASSERT(!second->Get()->Record.has_more());
 
-        env.GetRuntime()->Send(IEventHandle::Create(
+        env.GetRuntime()->Send(IEventHandle::New(
             first->Sender,
             firstEdge,
             new TEvGetLogoBlobIndexStatResponseAck(1, true),
@@ -71,7 +71,7 @@ Y_UNIT_TEST_SUITE(VDiskBlobStatTests) {
             if (status == NKikimrProto::EReplyStatus_Name(NKikimrProto::OK)) {
                 admitted = true;
                 UNIT_ASSERT(retry->Get()->Record.has_more());
-                env.GetRuntime()->Send(IEventHandle::Create(
+                env.GetRuntime()->Send(IEventHandle::New(
                     retry->Sender,
                     retryEdge,
                     new TEvGetLogoBlobIndexStatResponseAck(1, true),

@@ -105,7 +105,7 @@ Y_UNIT_TEST_SUITE(CompatibilityInfo) {
             const TActorId getGenEdge = env->Runtime->AllocateEdgeActor(env->Settings.ControllerNodeId, __FILE__, __LINE__);
             const TActorId stateStorageProxyId = MakeStateStorageProxyID();
             env->Runtime->WrapInActorContext(getGenEdge, [&] {
-                TActivationContext::Send(IEventHandle::Create(stateStorageProxyId, getGenEdge,
+                TActivationContext::Send(IEventHandle::New(stateStorageProxyId, getGenEdge,
                     NActors::NewEvent<TEvStateStorage::TEvLookup>(env->TabletId, 0), 0, 0)
                 );
             });

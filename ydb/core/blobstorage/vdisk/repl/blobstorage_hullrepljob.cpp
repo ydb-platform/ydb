@@ -591,7 +591,7 @@ namespace NKikimr {
             }
             // Peer queues charge the incoming VGet bytes, including late replies to accelerated requests.
             // Wait for that traffic here, outside the GET deadline.
-            TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplNodeRequestQuoter, IEventHandle::CreateUnique(
+            TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplNodeRequestQuoter, IEventHandle::MakeUnique(
                 SelfId(), SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(ev->Cookie)), 0, 0,
                 ReplCtx->MonGroup.ReplNodeRequestThrottledMicrosecondsPtr());
         }
@@ -681,7 +681,7 @@ namespace NKikimr {
                             const ui64 bytes = write->PartsPtr ? write->PartsPtr->ByteSize() : 0;
                             ReplInfo->SstBytesWritten += bytes;
                             // and check if we have to postpone it
-                            TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, IEventHandle::CreateUnique(
+                            TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, IEventHandle::MakeUnique(
                                 ReplCtx->PDiskCtx->PDiskId, SelfId(), msg.release()), bytes, 0, ReplCtx->MonGroup.ReplPDiskWriteThrottledMicrosecondsPtr()
                             );
                         } else {
@@ -895,7 +895,7 @@ namespace NKikimr {
             if (!looksLikePhantom && !std::exchange(ReplInfo->UnrecoveredNonphantomBlobs, true)) {
                 // Revoke the previous pass's phantom-only verdict as soon as contrary evidence is known,
                 // even if other work prevents this quantum from finishing.
-                TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvReplDone, 0, ParentId,
+                TActivationContext::Send(IEventHandle::New(TEvBlobStorage::EvReplDone, 0, ParentId,
                     SelfId(), nullptr, static_cast<ui64>(EReplDone::NonPhantomsRemain)));
             }
         }
@@ -935,7 +935,7 @@ namespace NKikimr {
                     ReplCtx->MonGroup.ReplHugeBlobBytesRecovered() += front.Data.GetSize();
 
                     const ui64 bytes = front.Data.GetSize();
-                    TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, IEventHandle::CreateUnique(
+                    TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, IEventHandle::MakeUnique(
                         ReplCtx->SkeletonId, SelfId(), NActors::NewEvent<TEvRecoveredHugeBlob>(front.Id, std::move(front.Data))),
                         bytes, 0, ReplCtx->MonGroup.ReplPDiskWriteThrottledMicrosecondsPtr());
 
@@ -1035,7 +1035,7 @@ namespace NKikimr {
         void ScheduleSpaceCheck() {
             ui8 owner = ReplCtx->PDiskCtx->Dsk->Owner;
             ui64 ownerRound = ReplCtx->PDiskCtx->Dsk->OwnerRound;
-            TActivationContext::Schedule(OOSRecoveryRetryDelay, IEventHandle::Create(
+            TActivationContext::Schedule(OOSRecoveryRetryDelay, IEventHandle::New(
                     ReplCtx->PDiskCtx->PDiskId, SelfId(), NActors::NewEvent<NPDisk::TEvCheckSpace>(owner, ownerRound)));
         }
 

@@ -981,7 +981,7 @@ void TSideEffects::DoUpdateTempDirsToRemoveState(TSchemeShard* ss, const TActorC
                 }
                 if (itStates->second.Owners.empty()) {
                     nodeStates.erase(itStates);
-                    ctx.Send(IEventHandle::Create(TActivationContext::InterconnectProxy(nodeId), ss->SelfId(),
+                    ctx.Send(IEventHandle::New(TActivationContext::InterconnectProxy(nodeId), ss->SelfId(),
                         NActors::NewEvent<TEvents::TEvUnsubscribe>(), 0));
                 }
             }
@@ -1280,7 +1280,7 @@ void TSideEffects::DoCheckBarriers(TSchemeShard *ss, NTabletFlatExecutor::TTrans
         TStorageChanges dbChanges;
         TOperationContext context{ss, txc, ctx, *this, dbChanges};
 
-        auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvCompleteBarrier>(IEventHandle::Create(
+        auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvCompleteBarrier>(IEventHandle::New(
             context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvCompleteBarrier>(txId, name)));
 
         for (auto& partId: blockedParts) {

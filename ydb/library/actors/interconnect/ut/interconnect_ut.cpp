@@ -1586,7 +1586,7 @@ Y_UNIT_TEST_SUITE(Interconnect) {
         };
 
         auto send = [&](IEventBase* event) {
-            runtime.Send(IEventHandle::Create(aggregator, sender, event), 0, true);
+            runtime.Send(IEventHandle::New(aggregator, sender, event), 0, true);
         };
 
         auto waitForPendingSessions = [&](ui64 expected) {

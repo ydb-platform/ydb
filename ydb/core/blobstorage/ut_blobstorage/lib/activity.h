@@ -207,7 +207,7 @@ public:
     }
 
     void Handle(TEvents::TEvPoison::TPtr ev) {
-        TActivationContext::Send(IEventHandle::Create(EvFinished, 0, ev->Sender, SelfId(), {}, 0));
+        TActivationContext::Send(IEventHandle::New(EvFinished, 0, ev->Sender, SelfId(), {}, 0));
         PassAway();
     }
 

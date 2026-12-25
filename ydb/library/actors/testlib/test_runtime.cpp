@@ -1554,7 +1554,7 @@ namespace NActors {
     }
 
     void TTestActorRuntimeBase::Send(const TActorId& recipient, const TActorId& sender, TAutoPtr<IEventBase> ev, ui32 senderNodeIndex, bool viaActorSystem) {
-        Send(IEventHandle::Create(recipient, sender, ev.Release()), senderNodeIndex, viaActorSystem);
+        Send(IEventHandle::New(recipient, sender, ev.Release()), senderNodeIndex, viaActorSystem);
     }
 
     void TTestActorRuntimeBase::Send(TAutoPtr<IEventHandle> ev, ui32 senderNodeIndex, bool viaActorSystem) {
@@ -2022,7 +2022,7 @@ namespace NActors {
         if (!SleepEdgeActor) {
             SleepEdgeActor = AllocateEdgeActor();
         }
-        Schedule(IEventHandle::Create(SleepEdgeActor, SleepEdgeActor, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
+        Schedule(IEventHandle::New(SleepEdgeActor, SleepEdgeActor, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
         GrabEdgeEventRethrow<TEvents::TEvWakeup>(SleepEdgeActor);
     }
 

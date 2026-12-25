@@ -264,7 +264,7 @@ private:
         const auto recipient = SelfId();
         if (method == EYdbMethod::SelfCheck) {
             Options.Clients->SelfCheck(std::move(request), [system, recipient](TSelfCheckResult result) {
-                system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvSkipper::TEvSelfCheckReply>(std::move(result))));
+                system->Send(NActors::IEventHandle::New(recipient, {}, NActors::NewEvent<TEvSkipper::TEvSelfCheckReply>(std::move(result))));
             });
             return true;
         }
@@ -272,7 +272,7 @@ private:
             endpoint.RepollConnectivity = false;
         }
         Options.Clients->GetState(std::move(request), method, [system, recipient](TStateResult result) {
-            system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvSkipper::TEvStateReply>(std::move(result))));
+            system->Send(NActors::IEventHandle::New(recipient, {}, NActors::NewEvent<TEvSkipper::TEvStateReply>(std::move(result))));
         });
         return true;
     }
@@ -386,7 +386,7 @@ private:
         auto* system = NActors::TActivationContext::ActorSystem();
         const auto recipient = SelfId();
         Options.Clients->Discover(std::move(request), [system, recipient](TInventoryResult result) {
-            system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvSkipper::TEvInventoryReply>(std::move(result))));
+            system->Send(NActors::IEventHandle::New(recipient, {}, NActors::NewEvent<TEvSkipper::TEvInventoryReply>(std::move(result))));
         });
     }
 
@@ -556,7 +556,7 @@ private:
         auto* system = NActors::TActivationContext::ActorSystem();
         const auto recipient = SelfId();
         Options.Clients->ReadDatabases(std::move(request), method, std::move(path), [system, recipient](TDatabaseResult result) {
-            system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvSkipper::TEvDatabaseReply>(std::move(result))));
+            system->Send(NActors::IEventHandle::New(recipient, {}, NActors::NewEvent<TEvSkipper::TEvDatabaseReply>(std::move(result))));
         });
     }
 
@@ -1233,7 +1233,7 @@ private:
         auto* system = NActors::TActivationContext::ActorSystem();
         const auto recipient = SelfId();
         if (!Options.Clients->Update(std::move(request), plan, authorization, [system, recipient](TUpdateResult result) {
-            system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvSkipper::TEvUpdateReply>(std::move(result))));
+            system->Send(NActors::IEventHandle::New(recipient, {}, NActors::NewEvent<TEvSkipper::TEvUpdateReply>(std::move(result))));
         })) {
             // Local preparation used up the authorization: no callback will
             // arrive and no invocation may be counted or own this slot.

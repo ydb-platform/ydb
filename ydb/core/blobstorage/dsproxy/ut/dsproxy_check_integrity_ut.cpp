@@ -55,7 +55,7 @@ struct TFixture {
     }
 
     void SendCheckIntegrity(TLogoBlobID id, TInstant deadline = TInstant::Max()) {
-        Runtime.Send(IEventHandle::Create(Env.RealProxyActorId, TestState->EdgeActor,
+        Runtime.Send(IEventHandle::New(Env.RealProxyActorId, TestState->EdgeActor,
             NActors::NewEvent<TEvBlobStorage::TEvCheckIntegrity>(
                 id, deadline, NKikimrBlobStorage::FastRead, false)), 0, true);
     }

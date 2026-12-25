@@ -792,7 +792,7 @@ TBlobStorageController::TScrubState::~TScrubState()
 
 void TBlobStorageController::TScrubState::HandleTimer() {
     Impl->OnTimer(TActivationContext::Now());
-    TActivationContext::Schedule(TDuration::Minutes(1), IEventHandle::Create(Impl->SelfId(), {}, NActors::NewEvent<TEvPrivate::TEvScrub>()));
+    TActivationContext::Schedule(TDuration::Minutes(1), IEventHandle::New(Impl->SelfId(), {}, NActors::NewEvent<TEvPrivate::TEvScrub>()));
 }
 
 void TBlobStorageController::TScrubState::Clear() {

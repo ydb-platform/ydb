@@ -82,7 +82,7 @@ struct TEnvironmentSetup {
 
     std::map<ui32, std::tuple<TString, i32>> GetNodeMap() {
         const TActorId edge = Runtime->AllocateEdgeActor(NodeId);
-        Runtime->Send(IEventHandle::Create(GetNameserviceActorId(), edge, NActors::NewEvent<TEvInterconnect::TEvListNodes>()), NodeId);
+        Runtime->Send(IEventHandle::New(GetNameserviceActorId(), edge, NActors::NewEvent<TEvInterconnect::TEvListNodes>()), NodeId);
         auto response = WaitForEdgeActorEvent<TEvInterconnect::TEvNodesInfo>(edge);
         std::map<ui32, std::tuple<TString, i32>> res;
         for (const auto& nodeInfo : response->Get()->Nodes) {
@@ -210,7 +210,7 @@ struct TEnvironmentSetup {
         for (ui32 nodeId : Runtime->GetNodes()) {
             const TActorId wardenId = MakeBlobStorageNodeWardenID(nodeId);
             const TActorId edge = Runtime->AllocateEdgeActor(nodeId);
-            Runtime->Send(IEventHandle::Create(wardenId, edge, NActors::NewEvent<TEvCheckState>(EState::CONNECTED)), nodeId);
+            Runtime->Send(IEventHandle::New(wardenId, edge, NActors::NewEvent<TEvCheckState>(EState::CONNECTED)), nodeId);
             edges.push_back(edge);
         }
         for (TActorId edge : edges) {
@@ -221,7 +221,7 @@ struct TEnvironmentSetup {
 
     void Wait(TDuration timeout) {
         const TActorId edge = Runtime->AllocateEdgeActor(NodeId);
-        Runtime->Send(IEventHandle::Create(TimerActor, edge, NActors::NewEvent<TEvArmTimer>(timeout)), NodeId);
+        Runtime->Send(IEventHandle::New(TimerActor, edge, NActors::NewEvent<TEvArmTimer>(timeout)), NodeId);
         WaitForEdgeActorEvent<TEvents::TEvWakeup>(edge);
     }
 

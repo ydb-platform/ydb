@@ -70,7 +70,7 @@ namespace {
             const TActorId queueActorId = PutQueueIds[subgroupNodeId];
             auto edge = Runtime.AllocateEdgeActor(queueActorId.NodeId(), __FILE__, __LINE__);
             const TLogoBlobID putId(blobId, partIdx + 1);
-            Runtime.Send(IEventHandle::Create(queueActorId, edge, new TEvBlobStorage::TEvVPut(putId, Parts[partIdx],
+            Runtime.Send(IEventHandle::New(queueActorId, edge, new TEvBlobStorage::TEvVPut(putId, Parts[partIdx],
                 VDiskIds[subgroupNodeId], false, nullptr, TInstant::Max(),
                 NKikimrBlobStorage::EPutHandleClass::TabletLog, false)), queueActorId.NodeId());
             auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVPutResult>(edge);
@@ -114,8 +114,8 @@ namespace {
                 NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticDefault);
 
             auto edge = Runtime.AllocateEdgeActor(DSProxyId.NodeId(), __FILE__, __LINE__);
-            Runtime.Send(IEventHandle::Create(DSProxyId, edge, put1), DSProxyId.NodeId());
-            Runtime.Send(IEventHandle::Create(DSProxyId, edge, put2), DSProxyId.NodeId());
+            Runtime.Send(IEventHandle::New(DSProxyId, edge, put1), DSProxyId.NodeId());
+            Runtime.Send(IEventHandle::New(DSProxyId, edge, put2), DSProxyId.NodeId());
 
             for (size_t i = 0; i < 2; ++i) {
                 auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
@@ -143,7 +143,7 @@ namespace {
 
             const ui32 serviceNodeId = ServiceIds[TestSubgroupNodeId].NodeId();
             TActorId edge = Runtime.AllocateEdgeActor(serviceNodeId, __FILE__, __LINE__);
-            Runtime.Send(IEventHandle::Create(NConsole::MakeConfigsDispatcherID(serviceNodeId), edge, ev.release()),
+            Runtime.Send(IEventHandle::New(NConsole::MakeConfigsDispatcherID(serviceNodeId), edge, ev.release()),
                 serviceNodeId);
             Env.WaitForEdgeActorEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge);
         }
@@ -162,7 +162,7 @@ namespace {
                 type.SetMinHugeBlobSizeInBytes(hugeBlobSize);
                 const ui32 serviceNodeId = serviceId.NodeId();
                 TActorId edge = Runtime.AllocateEdgeActor(serviceNodeId, __FILE__, __LINE__);
-                Runtime.Send(IEventHandle::Create(NConsole::MakeConfigsDispatcherID(serviceNodeId), edge, ev.release()),
+                Runtime.Send(IEventHandle::New(NConsole::MakeConfigsDispatcherID(serviceNodeId), edge, ev.release()),
                     serviceNodeId);
                 Env.WaitForEdgeActorEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge);
             }
@@ -174,7 +174,7 @@ namespace {
             const TActorId serviceId = ServiceIds[TestSubgroupNodeId];
             const ui32 serviceNodeId = serviceId.NodeId();
             TActorId edge = Runtime.AllocateEdgeActor(serviceNodeId, __FILE__, __LINE__);
-            Runtime.Send(IEventHandle::Create(serviceId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs,
+            Runtime.Send(IEventHandle::New(serviceId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs,
                 TEvCompactVDisk::EMode::FRESH_ONLY)), serviceNodeId);
             Env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(edge);
         }
@@ -185,7 +185,7 @@ namespace {
             const TActorId serviceId = ServiceIds[TestSubgroupNodeId];
             const ui32 serviceNodeId = serviceId.NodeId();
             TActorId edge = Runtime.AllocateEdgeActor(serviceNodeId, __FILE__, __LINE__);
-            Runtime.Send(IEventHandle::Create(serviceId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs,
+            Runtime.Send(IEventHandle::New(serviceId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs,
                 TEvCompactVDisk::EMode::FULL)), serviceNodeId);
             Env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(edge);
        }
@@ -228,7 +228,7 @@ namespace {
             const TActorId queueId = GetQueueIds[TestSubgroupNodeId];
             const ui32 queueNodeId = queueId.NodeId();
             auto edge = Runtime.AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-            Runtime.Send(IEventHandle::Create(queueId, edge, getQuery.release()), queueNodeId);
+            Runtime.Send(IEventHandle::New(queueId, edge, getQuery.release()), queueNodeId);
             auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge);
             auto& record = res->Get()->Record;
 
@@ -305,7 +305,7 @@ namespace {
             Cerr << "hard barrier for tablet " << tabletId << Endl;
             const TActorId queueActorId = PutQueueIds[TestSubgroupNodeId];
             auto edge = Runtime.AllocateEdgeActor(queueActorId.NodeId(), __FILE__, __LINE__);
-            Runtime.Send(IEventHandle::Create(queueActorId, edge, new TEvBlobStorage::TEvVCollectGarbage(tabletId, 1, 1, 0,
+            Runtime.Send(IEventHandle::New(queueActorId, edge, new TEvBlobStorage::TEvVCollectGarbage(tabletId, 1, 1, 0,
                 true, 1, collectStep, true, nullptr, nullptr, VDiskIds[TestSubgroupNodeId], TInstant::Max())),
                 queueActorId.NodeId());
             auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVCollectGarbageResult>(edge);
@@ -332,7 +332,7 @@ namespace {
             const TActorId edge = Runtime.AllocateEdgeActor(serviceId.NodeId(), __FILE__, __LINE__);
             auto request = std::make_unique<TEvGetVDiskSpaceReportRequest>();
             request->Record.SetForceRecalculation(true);
-            Runtime.Send(IEventHandle::Create(serviceId, edge, request.release()), serviceId.NodeId());
+            Runtime.Send(IEventHandle::New(serviceId, edge, request.release()), serviceId.NodeId());
             const auto res = Env.WaitForEdgeActorEvent<TEvGetVDiskSpaceReportResponse>(edge);
             const auto& record = res->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::EReplyStatus_Name(NKikimrProto::OK));

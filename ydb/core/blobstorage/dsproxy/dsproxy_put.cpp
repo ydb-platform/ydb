@@ -588,7 +588,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
             // set the flag
             Y_DEBUG_ABORT_UNLESS(item.AlreadyEncrypted || Info->GetEncryptionMode() == TBlobStorageGroupInfo::EEM_NONE);
 
-            ev->Bunch.emplace_back(IEventHandle::Create(
+            ev->Bunch.emplace_back(IEventHandle::New(
                 TActorId() /*recipient*/,
                 item.Recipient,
                 put = NActors::NewEvent<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
@@ -941,7 +941,7 @@ public:
     void ResumeBootstrap() {
         const bool done = ReduceInterpileTraffic ? EncryptQuantum() : EncodeQuantum();
         if (!done) {
-            TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvResume, 0, SelfId(), {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::New(TEvBlobStorage::EvResume, 0, SelfId(), {}, nullptr, 0));
         } else if (ReduceInterpileTraffic) {
             InterpileBootstrap();
         } else {

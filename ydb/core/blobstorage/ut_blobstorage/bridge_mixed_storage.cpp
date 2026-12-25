@@ -315,7 +315,7 @@ Y_UNIT_TEST_SUITE(BridgeMixedStorage) {
         for (ui32 nodeId : env.Runtime->GetNodes()) {
             const auto local = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
             const auto warden = MakeBlobStorageNodeWardenID(nodeId);
-            env.Runtime->Send(IEventHandle::Create(warden, local,
+            env.Runtime->Send(IEventHandle::New(warden, local,
                 NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true)), nodeId);
             for (;;) {
                 const auto reply = env.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(local, false, bootstrapDeadline);
@@ -324,7 +324,7 @@ Y_UNIT_TEST_SUITE(BridgeMixedStorage) {
                     break;
                 }
             }
-            env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, warden, local, nullptr, 0), nodeId);
+            env.Runtime->Send(IEventHandle::New(TEvents::TSystem::Unsubscribe, 0, warden, local, nullptr, 0), nodeId);
             env.Runtime->DestroyActor(local);
         }
 

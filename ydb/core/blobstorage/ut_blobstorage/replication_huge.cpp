@@ -86,7 +86,7 @@ void DoTestCase(const TReplTestSettings& settings) {
         auto* vdiskTypes = request->Record.MutableConfig()->MutableBlobStorageConfig()->MutableVDiskPerformanceSettings()->MutableVDiskTypes();
         vdiskTypes->Add(std::move(perfConfig));
 
-        env.Runtime->Send(IEventHandle::Create(NConsole::MakeConfigsDispatcherID(nodeId), edge, request.release()), nodeId);
+        env.Runtime->Send(IEventHandle::New(NConsole::MakeConfigsDispatcherID(nodeId), edge, request.release()), nodeId);
         Y_ABORT_UNLESS(env.Runtime->WaitForEdgeActorEvent({edge})->CastAsLocal<NConsole::TEvConsole::TEvConfigNotificationResponse>());
 
         env.Runtime->Send(detainedEv.release(), nodeId);

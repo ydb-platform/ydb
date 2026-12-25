@@ -81,7 +81,7 @@ namespace NKikimr {
         static void Reply(TActorId sender, ui64 cookie, int subRequestId, TActorIdentity selfId, const TString& answer,
                 NMon::TEvHttpInfoRes::EContentType contentType = NMon::TEvHttpInfoRes::Html) {
             selfId.Send(sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(answer, subRequestId, contentType), 0, cookie);
-            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, selfId, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Poison, 0, selfId, {}, nullptr, 0));
         }
 
         void PassAway() override {

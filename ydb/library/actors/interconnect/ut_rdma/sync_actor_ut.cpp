@@ -492,7 +492,7 @@ TEST_P(TRdmaSyncActorTest, HandshakeStopsSyncActorWhenProxyDisconnects) {
     });
 
     const TActorId edge = runtime.AllocateEdgeActor(0);
-    runtime.Send(IEventHandle::Create(proxyId, edge, NActors::NewEvent<TEvInterconnect::TEvConnectNode>()), 0, true);
+    runtime.Send(IEventHandle::New(proxyId, edge, NActors::NewEvent<TEvInterconnect::TEvConnectNode>()), 0, true);
 
     TDispatchOptions waitForSessionCreation;
     waitForSessionCreation.CustomFinalCondition = [&] {
@@ -512,8 +512,8 @@ TEST_P(TRdmaSyncActorTest, HandshakeStopsSyncActorWhenProxyDisconnects) {
     ASSERT_NE(runtime.FindActor(preinitializedSessionId), nullptr);
 
     // Exercise the production ownership chain: proxy -> handshake -> RDMA sync actor.
-    runtime.Send(IEventHandle::Create(proxyId, edge, NActors::NewEvent<TEvInterconnect::TEvDisconnect>()), 0, true);
-    runtime.Send(IEventHandle::Create(peerProxyId, edge, NActors::NewEvent<TEvInterconnect::TEvDisconnect>()), 1, true);
+    runtime.Send(IEventHandle::New(proxyId, edge, NActors::NewEvent<TEvInterconnect::TEvDisconnect>()), 0, true);
+    runtime.Send(IEventHandle::New(peerProxyId, edge, NActors::NewEvent<TEvInterconnect::TEvDisconnect>()), 1, true);
 
     TDispatchOptions waitForActorsTermination;
     waitForActorsTermination.CustomFinalCondition = [&] {

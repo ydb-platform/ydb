@@ -19,7 +19,7 @@ ICq::TPtr GetCqHandle(NActors::TTestActorRuntimeBase* actorSystem, TRdmaCtx* ctx
     const TActorId edge = actorSystem->AllocateEdgeActor(0);
     auto ev = NActors::MakeEventUnique<TEvGetCqHandle>(ctx);
 
-    actorSystem->Send(IEventHandle::Create(cqActorId, edge, ev.release()), 0);
+    actorSystem->Send(IEventHandle::New(cqActorId, edge, ev.release()), 0);
 
     TAutoPtr<IEventHandle> handle;
     actorSystem->GrabEdgeEvent<TEvGetCqHandle>(handle);

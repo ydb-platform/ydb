@@ -1328,7 +1328,7 @@ void TConfigsManager::ScheduleSubscriptionsCleanup(const TActorContext &ctx)
     auto *event = NActors::NewEvent<TConfigsManager::TEvPrivate::TEvCleanupSubscriptions>();
     SubscriptionsCleanupTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
     CreateLongTimer(ctx, TDuration::Minutes(5),
-                    IEventHandle::Create(SelfId(), SelfId(), event),
+                    IEventHandle::New(SelfId(), SelfId(), event),
                     AppData(ctx)->SystemPoolId,
                     SubscriptionsCleanupTimerCookieHolder.Get());
 }
@@ -1342,7 +1342,7 @@ void TConfigsManager::ScheduleLogCleanup(const TActorContext &ctx)
 {
     LogCleanupTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
     CreateLongTimer(ctx, TDuration::Minutes(15),
-                    IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvCleanupLog>()),
+                    IEventHandle::New(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvCleanupLog>()),
                     AppData(ctx)->SystemPoolId,
                     LogCleanupTimerCookieHolder.Get());
 }

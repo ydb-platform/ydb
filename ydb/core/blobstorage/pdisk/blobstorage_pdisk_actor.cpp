@@ -710,7 +710,7 @@ public:
         const NPDisk::TEvYardControl &evControl = *ev->Get();
         switch (evControl.Action) {
         case TEvYardControl::PDiskStart:
-            ControledStartResult = IEventHandle::CreateUnique(ev->Sender, SelfId(),
+            ControledStartResult = IEventHandle::MakeUnique(ev->Sender, SelfId(),
                     NActors::NewEvent<TEvYardControlResult>(NKikimrProto::OK, evControl.Cookie, TString{}));
         break;
         case TEvYardControl::PDiskStop:
@@ -941,7 +941,7 @@ public:
             Y_VERIFY_S(mainKey, PCtx->PDiskLogPrefix);
             MainKey = *mainKey;
             StartPDiskThread();
-            ControledStartResult = IEventHandle::CreateUnique(ev->Sender, SelfId(),
+            ControledStartResult = IEventHandle::MakeUnique(ev->Sender, SelfId(),
                     NActors::NewEvent<TEvYardControlResult>(NKikimrProto::OK, evControl.Cookie, TString{}));
             break;
         }

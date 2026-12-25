@@ -44,7 +44,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
                 }
             }
         });
-        runtime.Send(IEventHandle::Create(env.GetYdbProxy(), env.GetSender(), request, 0, 0x1234));
+        runtime.Send(IEventHandle::New(env.GetYdbProxy(), env.GetSender(), request, 0, 0x1234));
         TAutoPtr<IEventHandle> response;
         // The SDK completes on real gRPC threads, independently of simulated time.
         // Let the test runner's wall-clock timeout bound both RPC-backed waits.

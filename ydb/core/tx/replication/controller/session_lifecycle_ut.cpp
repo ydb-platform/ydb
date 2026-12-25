@@ -48,14 +48,14 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                     auto request = ev->Get<TEvTxProxySchemeCache::TEvNavigateKeySet>()->Request;
                     request->ResultSet.front().Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
                     request->ResultSet.front().SecurityObject = nullptr;
-                    Runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(),
+                    Runtime.Send(IEventHandle::New(ev->Sender, ev->GetRecipientRewrite(),
                         NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(request)));
                     ev.Reset();
                 } else if (const auto* original = dynamic_cast<TEvPrivate::TEvResolveSecretResult*>(ev->GetBase())) {
                     // Private event IDs are shared with unrelated actors, including Hive.
                     auto result = NActors::MakeEventUnique<TEvPrivate::TEvResolveSecretResult>(
                         original->ReplicationId, "root@builtin");
-                    ev.Reset(IEventHandle::Create(ev->GetRecipientRewrite(), ev->Sender,
+                    ev.Reset(IEventHandle::New(ev->GetRecipientRewrite(), ev->Sender,
                         result.release(), 0, ev->Cookie));
                     if (Hold) {
                         UNIT_ASSERT(!Pending);
@@ -1436,7 +1436,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                 return;
             }
             ++dropped;
-            runtime.Send(IEventHandle::Create(ev->Sender, ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(nodeId)));
+            runtime.Send(IEventHandle::New(ev->Sender, ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(nodeId)));
             ev.Reset();
         });
 

@@ -1207,7 +1207,7 @@ public:
             TOperation::TPtr operation = context.SS->Operations.at(OperationId.GetTxId());
             Y_ABORT_UNLESS(operation->Parts.size());
 
-            auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvUndoTenantUpdate>(IEventHandle::Create(
+            auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvUndoTenantUpdate>(IEventHandle::New(
                 context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvUndoTenantUpdate>()));
             operation->Parts.front()->HandleReply(personalEv, context);
         }
@@ -1344,13 +1344,13 @@ public:
 
         switch (decision) {
         case NKikimrSchemeOp::TUpgradeSubDomain::Commit: {
-            auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvCommitTenantUpdate>(IEventHandle::Create(
+            auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvCommitTenantUpdate>(IEventHandle::New(
                 context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvCommitTenantUpdate>()));
             operation->Parts.front()->HandleReply(personalEv, context);
             break;
         }
         case NKikimrSchemeOp::TUpgradeSubDomain::Undo: {
-            auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvUndoTenantUpdate>(IEventHandle::Create(
+            auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvUndoTenantUpdate>(IEventHandle::New(
                 context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvUndoTenantUpdate>()));
             operation->Parts.front()->HandleReply(personalEv, context);
             break;

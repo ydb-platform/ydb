@@ -23,7 +23,7 @@ Y_UNIT_TEST_SUITE(TDSProxyStatus) {
             });
             constexpr bool hasMsgQoS = !std::is_same_v<TQuery, BS::TEvVStatus>;
             auto send = [&](auto change, bool bypassQueue = false) {
-                runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, makeRequest()), 0);
+                runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor, makeRequest()), 0);
                 auto request = state.GrabEventPtr<TQuery>();
                 auto reply = NActors::MakeEventUnique<TReply>();
                 auto& record = reply->Record;
@@ -36,7 +36,7 @@ Y_UNIT_TEST_SUITE(TDSProxyStatus) {
                 const auto [recipient, cookie] = bypassQueue
                     ? requesters.at(request->Sender)
                     : std::make_pair(request->Sender, request->Cookie);
-                runtime.Send(IEventHandle::Create(recipient, request->Recipient, reply.release(), 0, cookie));
+                runtime.Send(IEventHandle::New(recipient, request->Recipient, reply.release(), 0, cookie));
                 auto result = state.GrabEventPtr<TResult>();
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
                 UNIT_ASSERT(!result->Get()->ErrorReason.empty());
@@ -71,7 +71,7 @@ Y_UNIT_TEST_SUITE(TDSProxyStatus) {
                 TBlobStorageGroupInfo::EEM_NONE, DormantTimeoutDefaultControl, false,
                 {config.FailRealmStates.begin(), config.FailRealmStates.end()}, config.State);
             TTestState state(runtime, env.Info);
-            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max())), 0);
+            runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor, NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max())), 0);
             const auto requested = 3 * std::count_if(config.FailRealmStates.begin(), config.FailRealmStates.end(),
                 [](auto role) { return !IsExcluded(role); });
             for (auto i = 0; i < requested; ++i) {
@@ -85,7 +85,7 @@ Y_UNIT_TEST_SUITE(TDSProxyStatus) {
                 reply->Record.SetStatusFlags(NKikimrBlobStorage::StatusIsValid |
                     (IsIncluded(role) ? 0u : NKikimrBlobStorage::StatusDiskSpaceRed));
                 reply->Record.SetApproximateFreeSpaceShare(IsIncluded(role) ? 0.5f : 0.125f);
-                runtime.Send(IEventHandle::Create(request->Sender, request->Recipient, reply.release(), 0, request->Cookie), 0);
+                runtime.Send(IEventHandle::New(request->Sender, request->Recipient, reply.release(), 0, request->Cookie), 0);
             }
             auto result = state.GrabEventPtr<TEvBlobStorage::TEvStatusResult>();
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, expected);

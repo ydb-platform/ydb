@@ -233,7 +233,7 @@ void DecorateController(TSchemaSyncEnv& env) {
     }, installed));
     auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TDecoratorInstaller(std::move(installer));
-    runtime.Send(IEventHandle::Create(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::New(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)));
 }
 
@@ -302,7 +302,7 @@ struct TGate {
 
     void Open(TSchemaSyncEnv& env) {
         Closed->store(false);
-        env.Destination.GetRuntime().Send(IEventHandle::Create(Id, env.Destination.GetSender(),
+        env.Destination.GetRuntime().Send(IEventHandle::New(Id, env.Destination.GetSender(),
             NActors::NewEvent<TEvents::TEvWakeup>(TSchemeCacheGate::ReleaseTag)));
     }
 };
@@ -1255,10 +1255,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         // A task holding the whole build queue keeps the source index build from filling.
         auto& source = env.Source.GetRuntime();
         const auto edge = source.AllocateEdgeActor();
-        source.Send(IEventHandle::Create(MakeResourceBrokerID(), edge, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>("queue_build_index")));
+        source.Send(IEventHandle::New(MakeResourceBrokerID(), edge, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>("queue_build_index")));
         const auto queue = source.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(edge)->Get()->QueueConfig;
         UNIT_ASSERT(queue && queue->GetLimit().HasCpu());
-        source.Send(IEventHandle::Create(MakeResourceBrokerID(), edge, NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
+        source.Send(IEventHandle::New(MakeResourceBrokerID(), edge, NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
             "hold", NKikimr::NResourceBroker::TResourceValues{{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
         const auto hold = source.GrabEdgeEvent<TEvResourceBroker::TEvResourceAllocated>(edge)->Get()->TaskId;
         NYdb::NTable::TTableClient client(env.Source.GetDriver());
@@ -1292,7 +1292,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
             }
         }
 
-        source.Send(IEventHandle::Create(MakeResourceBrokerID(), edge, NActors::NewEvent<TEvResourceBroker::TEvFinishTask>(hold)));
+        source.Send(IEventHandle::New(MakeResourceBrokerID(), edge, NActors::NewEvent<TEvResourceBroker::TEvFinishTask>(hold)));
         const auto built = build.GetValueSync();
         UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
     }

@@ -169,7 +169,7 @@ struct TTetsEnv {
         auto constStream = TStringInput(conf);
         ev->Record = ParseFromTextFormat<NKikimr::TEvLoadTestRequest>(constStream);
         Env.Runtime->WrapInActorContext(sender, [&] {
-            Env.Runtime->Send(IEventHandle::Create(StorageLoadActorId, sender, ev.release()));
+            Env.Runtime->Send(IEventHandle::New(StorageLoadActorId, sender, ev.release()));
         });
         {
             auto res = Env.WaitForEdgeActorEvent<TEvLoad::TEvLoadTestResponse>(sender, false);

@@ -101,7 +101,7 @@ struct TYard {
 
     template <typename TRes>
     THolder<TRes> Call(IEventBase* ev) {
-        Runtime->Send(IEventHandle::Create(PDiskActor, Edge, ev));
+        Runtime->Send(IEventHandle::New(PDiskActor, Edge, ev));
         auto res = Runtime->GrabEdgeEvent<TRes>();
         UNIT_ASSERT(res);
         UNIT_ASSERT_VALUES_EQUAL_C(res->Status, NKikimrProto::OK, res->ToString());

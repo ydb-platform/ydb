@@ -54,7 +54,7 @@ struct TMetadataActorFixture {
     }
 
     void Send(const TActorId& sender, TEvCommitVDiskMetadata* event, ui64 cookie = 0) {
-        Runtime.Send(IEventHandle::Create(MetadataActorId, sender, event, 0, cookie));
+        Runtime.Send(IEventHandle::New(MetadataActorId, sender, event, 0, cookie));
     }
 
     NPDisk::TEvLog::TPtr GrabLog() {
@@ -163,7 +163,7 @@ Y_UNIT_TEST(CutOnlyWriteDoesNotAcknowledgeQueuedElection) {
     TMetadataActorFixture fixture(true);
     const auto sender = fixture.Runtime.AllocateEdgeActor();
 
-    fixture.Runtime.Send(IEventHandle::Create(fixture.MetadataActorId, fixture.LogCutterId,
+    fixture.Runtime.Send(IEventHandle::New(fixture.MetadataActorId, fixture.LogCutterId,
         NActors::NewEvent<NPDisk::TEvCutLog>(1, 0, 1, 0, 0, 0, 0)));
     auto cutLog = fixture.GrabLog();
     UNIT_ASSERT(!fixture.Decode(cutLog).HasElection());

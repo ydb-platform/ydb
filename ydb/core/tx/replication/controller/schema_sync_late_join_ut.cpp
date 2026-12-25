@@ -158,7 +158,7 @@ TActorId InstallStreamLimiterGate(TSchemaSyncEnv& env, std::shared_ptr<TStreamLi
     }, installed));
     auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TRegisterGateInstaller(std::move(installer));
-    runtime.Send(IEventHandle::Create(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::New(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "gate not installed");
     return controller;
 }
@@ -175,7 +175,7 @@ void InstallGrantRecipientGate(TSchemaSyncEnv& env, TActorId creator, std::share
     }, installed));
     auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TRegisterGateInstaller(std::move(installer));
-    runtime.Send(IEventHandle::Create(creator, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::New(creator, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "grant gate not installed");
 }
 
@@ -1338,10 +1338,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             // A task holding the whole build queue keeps the source index build from filling.
             auto& source = Env.Source.GetRuntime();
             Edge = source.AllocateEdgeActor();
-            source.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>("queue_build_index")));
+            source.Send(IEventHandle::New(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>("queue_build_index")));
             const auto queue = source.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(Edge)->Get()->QueueConfig;
             UNIT_ASSERT(queue && queue->GetLimit().HasCpu());
-            source.Send(IEventHandle::Create(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
+            source.Send(IEventHandle::New(MakeResourceBrokerID(), Edge, NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
                 "hold", NKikimr::NResourceBroker::TResourceValues{{queue->GetLimit().GetCpu(), 0}}, "build_index", 0, nullptr)));
             Hold = source.GrabEdgeEvent<TEvResourceBroker::TEvResourceAllocated>(Edge)->Get()->TaskId;
 
@@ -1376,7 +1376,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         }
 
         void Release() {
-            Env.Source.GetRuntime().Send(IEventHandle::Create(NResourceBroker::MakeResourceBrokerID(), Edge,
+            Env.Source.GetRuntime().Send(IEventHandle::New(NResourceBroker::MakeResourceBrokerID(), Edge,
                 NActors::NewEvent<NResourceBroker::TEvResourceBroker::TEvFinishTask>(Hold)));
             const auto built = Build.GetValueSync();
             UNIT_ASSERT_C(built.IsSuccess(), built.GetIssues().ToString());
@@ -1492,7 +1492,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         const auto log = std::make_shared<TStreamLimiterLog>();
         TActorId controller;
         const auto release = [&] {
-            env.Destination.GetRuntime().Send(IEventHandle::Create(controller, env.Destination.GetSender(),
+            env.Destination.GetRuntime().Send(IEventHandle::New(controller, env.Destination.GetSender(),
                 NActors::NewEvent<TEvents::TEvWakeup>(TStreamLimiterGate::ReleaseTag)));
         };
         // Both creates reach the limiter in this order, back to back; the first takes the only slot.

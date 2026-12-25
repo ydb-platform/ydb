@@ -247,7 +247,7 @@ public:
 private:
     void RegisterSocket(TTestSocketPtr socket, TActorId readActorId, TActorId writeActorId) {
         auto ev = NActors::NewEvent<TEvPollerRegister>(socket, readActorId, writeActorId);
-        ActorSystem_->Send(IEventHandle::Create(PollerId_, TActorId{}, ev));
+        ActorSystem_->Send(IEventHandle::New(PollerId_, TActorId{}, ev));
     }
 
 private:

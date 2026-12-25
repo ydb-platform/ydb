@@ -234,7 +234,7 @@ Y_UNIT_TEST_SUITE(TKesusTest) {
         // drop link between 2 nodes
         {
             ctx.Runtime->Send(
-                IEventHandle::Create(
+                IEventHandle::New(
                     ctx.Runtime->GetInterconnectProxy(0, 1),
                     TActorId(),
                     NActors::NewEvent<TEvInterconnect::TEvDisconnect>()),
@@ -262,7 +262,7 @@ Y_UNIT_TEST_SUITE(TKesusTest) {
         // drop link between 2 nodes and unblock the request
         {
             ctx.Runtime->Send(
-                IEventHandle::Create(
+                IEventHandle::New(
                     ctx.Runtime->GetInterconnectProxy(0, 1),
                     TActorId(),
                     NActors::NewEvent<TEvInterconnect::TEvDisconnect>()),

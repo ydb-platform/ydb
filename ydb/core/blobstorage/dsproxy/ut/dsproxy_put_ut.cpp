@@ -376,7 +376,7 @@ struct TTestPutAllOk {
                 auto vPut = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(blobId, Data, TInstant::Max(),
                         NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticDefault);
                 events.emplace_back(static_cast<TEventHandle<TEvBlobStorage::TEvPut> *>(
-                        IEventHandle::Create(TActorId(), TActorId(), vPut.release())));
+                        IEventHandle::New(TActorId(), TActorId(), vPut.release())));
             }
 
             TMaybe<TPutImpl> putImpl;

@@ -34,7 +34,7 @@ public:
     template<typename T>
     static void FinalizeAndSend(std::unique_ptr<T> ptr, const TActorContext& ctx, const TActorId& recipient) {
         T* const p = ptr.get();
-        p->FinalizeAndSend(ctx, IEventHandle::CreateUnique(recipient, ctx.SelfID, ptr.release()));
+        p->FinalizeAndSend(ctx, IEventHandle::MakeUnique(recipient, ctx.SelfID, ptr.release()));
     }
 
     void Bootstrap(const TActorContext& ctx) {

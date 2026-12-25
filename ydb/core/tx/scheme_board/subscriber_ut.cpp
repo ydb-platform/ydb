@@ -746,7 +746,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
 
         ui64 cookie = 12345;
         {
-            runtime.Send(IEventHandle::Create(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
+            runtime.Send(IEventHandle::New(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
             const auto syncResponse = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge);
 
             UNIT_ASSERT_VALUES_EQUAL_C(syncResponse->Get()->Path, Path, syncResponse->ToString());
@@ -760,7 +760,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
             runtime.Send(replicaToKill, edge, new TEvents::TEvPoisonPill());
 
             ++cookie;
-            runtime.Send(IEventHandle::Create(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
+            runtime.Send(IEventHandle::New(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
             const auto syncResponse = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge);
 
             UNIT_ASSERT_VALUES_EQUAL_C(syncResponse->Get()->Path, Path, syncResponse->ToString());
@@ -821,7 +821,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
 
         ui64 cookie = 12345;
         {
-            runtime.Send(IEventHandle::Create(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
+            runtime.Send(IEventHandle::New(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
             const auto syncResponse = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge);
 
             UNIT_ASSERT_VALUES_EQUAL_C(syncResponse->Get()->Path, Path, syncResponse->ToString());
@@ -837,7 +837,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
             runtime.Send(replica, edge, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, newConfig));
 
             ++cookie;
-            runtime.Send(IEventHandle::Create(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
+            runtime.Send(IEventHandle::New(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
             const auto syncResponse = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge);
 
             UNIT_ASSERT_VALUES_EQUAL_C(syncResponse->Get()->Path, Path, syncResponse->ToString());
@@ -882,7 +882,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
         TBlockEvents<NInternalEvents::TEvSyncVersionRequest> syncRequestBlocker(runtime, [&](const NInternalEvents::TEvSyncVersionRequest::TPtr& ev) {
             return ev->GetRecipientRewrite() == replicaActor && ev->Cookie == cookie;
         });
-        runtime.Send(IEventHandle::Create(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
+        runtime.Send(IEventHandle::New(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
         runtime.WaitFor("sync request at replica", [&]() {
             return syncRequestBlocker.size() == 1;
         }, TDuration::Seconds(10));
@@ -934,7 +934,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
 
         // Send sync request: subscriber will queue it in DelayedSyncRequest since it cannot process syncs before finishing its initialization.
         constexpr ui64 cookie = 12345;
-        runtime.Send(IEventHandle::Create(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
+        runtime.Send(IEventHandle::New(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
 
         auto replicas = ResolveReplicas(runtime, Path);
         runtime.Send(subscriber, edge, replicas->Release().Release());
@@ -977,7 +977,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
         TBlockEvents<NInternalEvents::TEvSyncVersionResponse> syncResponseBlocker(runtime, [&](const NInternalEvents::TEvSyncVersionResponse::TPtr& ev) {
             return ev->Recipient == subscriber && ev->Cookie == cookie;
         });
-        runtime.Send(IEventHandle::Create(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
+        runtime.Send(IEventHandle::New(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
         runtime.WaitFor("some sync responses", [&]() {
             return !syncResponseBlocker.empty();
         }, TDuration::Seconds(10));

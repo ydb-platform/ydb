@@ -47,7 +47,7 @@ public:
 
     template<typename TEvent>
     void Send(TActorId recipient, TActorId sender, TEvent* event) {
-        Env->Runtime->Send(IEventHandle::Create(recipient, sender, event), 1);
+        Env->Runtime->Send(IEventHandle::New(recipient, sender, event), 1);
     }
 
     template<typename TEvent>
@@ -141,7 +141,7 @@ Y_UNIT_TEST_SUITE(BlobCheckerActors) {
         auto result = NActors::NewEvent<TEvBlobStorage::TEvCheckIntegrityResult>(NKikimrProto::OK);
         result->Id = firstBlob;
         env.Env->Runtime->Schedule(TDuration::Minutes(31),
-                IEventHandle::Create(workerId, env.ProxyId, result), nullptr, 1);
+                IEventHandle::New(workerId, env.ProxyId, result), nullptr, 1);
 
         auto checkpoint = env.Wait<TEvBlobCheckerFinishQuantum>(orchestratorId);
         UNIT_ASSERT(checkpoint->Get<TEvBlobCheckerFinishQuantum>()->QuantumStatus ==

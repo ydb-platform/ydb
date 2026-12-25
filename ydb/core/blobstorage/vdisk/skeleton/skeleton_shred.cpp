@@ -240,7 +240,7 @@ namespace NKikimr {
                 Send(ShredCtx->SkeletonId, TEvCompactVDisk::Create(EHullDbType::Barriers,
                     std::exchange(TablesToCompactBarriers, {})));
             } else {
-                TActivationContext::Schedule(TDuration::Minutes(1), IEventHandle::Create(TEvents::TSystem::Wakeup, 0,
+                TActivationContext::Schedule(TDuration::Minutes(1), IEventHandle::New(TEvents::TSystem::Wakeup, 0,
                     SelfId(), TActorId(), nullptr, 0));
             }
         }

@@ -11,7 +11,7 @@ namespace {
             const NKikimrBlobStorage::TEvControllerDatabaseSpaceState& state) {
         auto ev = std::make_unique<TEvBlobStorage::TEvControllerDatabaseSpaceState>();
         ev->Record.CopyFrom(state);
-        TActivationContext::Send(IEventHandle::Create(subscriber, sender, ev.release(), IEventHandle::FlagTrackDelivery));
+        TActivationContext::Send(IEventHandle::New(subscriber, sender, ev.release(), IEventHandle::FlagTrackDelivery));
     }
 
 } // anonymous

@@ -29,7 +29,7 @@ namespace NWilson {
             const auto edge = runtime.AllocateEdgeActor();
             NMonitoring::TMonService2HttpRequest request(nullptr, nullptr, nullptr, nullptr, "/wilson", nullptr);
             // Deliver the request after the bootstrap event already queued by registration.
-            runtime.SendAsync(NActors::IEventHandle::Create(uploader, edge, NActors::NewEvent<NActors::NMon::TEvHttpInfo>(request)));
+            runtime.SendAsync(NActors::IEventHandle::New(uploader, edge, NActors::NewEvent<NActors::NMon::TEvHttpInfo>(request)));
 
             const auto response = runtime.GrabEdgeEvent<NActors::NMon::TEvHttpInfoRes>(edge, TDuration::Seconds(5));
             UNIT_ASSERT(response);

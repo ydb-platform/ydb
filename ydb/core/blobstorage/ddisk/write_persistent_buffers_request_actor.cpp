@@ -185,7 +185,7 @@ namespace NKikimr::NDDisk {
         // Keep the request represented in actor-owned state across the read-to-write
         // transition, so poison cannot overtake a queued fan-out self-message.
         Handle(IEventHandle::Downcast<TEvWritePersistentBuffers>(
-            IEventHandle::Create(SelfId(), inflight.Sender, msg.release(), 0, inflight.Cookie)));
+            IEventHandle::New(SelfId(), inflight.Sender, msg.release(), 0, inflight.Cookie)));
 
         ReadInflights.erase(it);
     }
@@ -224,7 +224,7 @@ namespace NKikimr::NDDisk {
         msg->Record.SetGeneration(requestGeneration);
         NDDisk::TReadInstruction(true).Serialize(msg->Record.MutableInstruction());
 
-        TActivationContext::Send(IEventHandle::Create(ParentId, SelfId(), msg.release(), 0, cookie));
+        TActivationContext::Send(IEventHandle::New(ParentId, SelfId(), msg.release(), 0, cookie));
     }
 
     void TWritePersistentBuffersRequestActor::Handle(TEvWritePersistentBuffers::TPtr ev) {
@@ -285,7 +285,7 @@ namespace NKikimr::NDDisk {
             // Session subscription doesn't cover a local destination or a missing actor on a
             // connected node, so delivery is tracked too. FlagGenerateUnsureUndelivered stays
             // unset: TEvUndelivered then always means that the destination didn't get the write.
-            const bool sent = TActivationContext::Send(IEventHandle::Create(pbServiceId, SelfId(), msg.release(),
+            const bool sent = TActivationContext::Send(IEventHandle::New(pbServiceId, SelfId(), msg.release(),
                 IEventHandle::FlagSubscribeOnSession | IEventHandle::FlagTrackDelivery, partCookie));
             const ui32 node = pbServiceId.NodeId();
             if (sent && node && node != SelfId().NodeId()) {

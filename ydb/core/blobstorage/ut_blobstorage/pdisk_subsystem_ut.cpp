@@ -150,10 +150,10 @@ namespace {
             return true;
         };
         if constexpr (Write) {
-            runtime->Send(IEventHandle::Create(warden, edge,
+            runtime->Send(IEventHandle::New(warden, edge,
                 NActors::NewEvent<NStorage::TEvNodeWardenWriteMetadata>(path, NKikimrBlobStorage::TPDiskMetadataRecord{}), 0, cookie), nodeId);
         } else {
-            runtime->Send(IEventHandle::Create(warden, edge,
+            runtime->Send(IEventHandle::New(warden, edge,
                 NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path), 0, cookie), nodeId);
         }
         env.Sim(TDuration::Seconds(65));
@@ -243,7 +243,7 @@ namespace {
         while (!bootstrapped && runtime->GetClock() < deadline) {
             auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
             request->Record.MutableBootstrapCluster()->SetSelfAssemblyUUID("slow-pdisk-bootstrap");
-            runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), edge, request.release()), 1);
+            runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), edge, request.release()), 1);
             auto response = env.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(edge, false, deadline);
             UNIT_ASSERT_C(response, "Bootstrap did not finish after the PDisk startup completed");
             bootstrapped = response->Get()->Record.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK;
@@ -257,7 +257,7 @@ namespace {
         UNIT_ASSERT_VALUES_EQUAL(state.Starts, 2 * nodeCount);
         UNIT_ASSERT_VALUES_EQUAL(state.CompletedStarts, 2 * nodeCount);
         UNIT_ASSERT_C(state.Reads > initialReads + nodeCount, "Bootstrap did not perform a fresh read after its reader expired");
-        runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), edge,
+        runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), edge,
             NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(false)), 1);
         const auto config = env.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(edge, false, deadline);
         UNIT_ASSERT(config);
@@ -266,7 +266,7 @@ namespace {
         for (const auto delay : {TDuration::Seconds(1), TDuration::Seconds(60)}) {
             env.Sim(delay);
             UNIT_ASSERT_VALUES_EQUAL(state.Stops, 2 * nodeCount);
-            runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), edge,
+            runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), edge,
                 NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>("/mock/slow-bootstrap-pdisk")), 1);
             const auto read = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(edge, false,
                 runtime->GetClock() + TDuration::Seconds(1));
@@ -351,7 +351,7 @@ namespace {
 
         void Barrier() {
             const auto edge = Runtime.AllocateEdgeActor(NodeId);
-            Runtime.Send(IEventHandle::Create(Warden, edge, NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(false)), NodeId);
+            Runtime.Send(IEventHandle::New(Warden, edge, NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(false)), NodeId);
             Runtime.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(edge);
         }
 
@@ -364,7 +364,7 @@ namespace {
             pdisk->SetPDiskGuid(Guid);
             pdisk->SetPDiskCategory(TPDiskCategory(NPDisk::DEVICE_TYPE_ROT, 0).GetRaw());
             pdisk->SetEntityStatus(NKikimrBlobStorage::CREATE);
-            Runtime.Send(IEventHandle::Create(Warden, {}, update.release()), NodeId);
+            Runtime.Send(IEventHandle::New(Warden, {}, update.release()), NodeId);
             Barrier();
         }
 
@@ -373,13 +373,13 @@ namespace {
             UNIT_ASSERT_VALUES_EQUAL(PermanentStarts, 1);
             NKikimrBlobStorage::TPDiskMetadataRecord record;
             record.MutableCommittedStorageConfig()->SetGeneration(42);
-            Runtime.Send(IEventHandle::Create(Warden, Requester,
+            Runtime.Send(IEventHandle::New(Warden, Requester,
                 NActors::NewEvent<NStorage::TEvNodeWardenWriteMetadata>(Path, record), 0, 73), NodeId);
             auto written = Runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(Requester, false);
             UNIT_ASSERT(written->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
             UNIT_ASSERT(written->Get()->Guid == Guid);
             UNIT_ASSERT_VALUES_EQUAL(written->Cookie, 73);
-            Runtime.Send(IEventHandle::Create(Warden, Requester,
+            Runtime.Send(IEventHandle::New(Warden, Requester,
                 NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(Path), 0, 74), NodeId);
             auto read = Runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(Requester, false);
             UNIT_ASSERT(read->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
@@ -432,7 +432,7 @@ namespace {
         if (failStartup) {
             UNIT_ASSERT(fixture.SectorMap->Lock());
         }
-        runtime.Send(IEventHandle::Create(fixture.Warden, fixture.Requester,
+        runtime.Send(IEventHandle::New(fixture.Warden, fixture.Requester,
             NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(fixture.Path), 0, 71), fixture.NodeId);
         if (promoteBeforeCompletion) {
             runtime.Sim([&] { return !heldRead; });
@@ -465,7 +465,7 @@ namespace {
         }
 
         const auto closingRequester = runtime.AllocateEdgeActor(fixture.NodeId);
-        runtime.Send(IEventHandle::Create(fixture.Warden, closingRequester,
+        runtime.Send(IEventHandle::New(fixture.Warden, closingRequester,
             NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(fixture.Path), 0, 72), fixture.NodeId);
         const auto closingRead = runtime.WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(closingRequester);
         UNIT_ASSERT(closingRead->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::ERROR);
@@ -499,13 +499,13 @@ Y_UNIT_TEST_SUITE(PDiskSubsystem) {
         const auto first = runtime->Register(CreatePDiskMockActor(original), 1);
         const auto second = runtime->Register(CreatePDiskMockActor(promoted), 1);
         auto write = [&](TActorId actor, TString data) {
-            runtime->Send(IEventHandle::Create(actor, edge,
+            runtime->Send(IEventHandle::New(actor, edge,
                 NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(std::move(data)))), 1);
             const auto result = env.WaitForEdgeActorEvent<NPDisk::TEvWriteMetadataResult>(edge, false);
             UNIT_ASSERT(result->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
         };
         auto check = [&](TActorId actor, ui64 guid, const TString& expected) {
-            runtime->Send(IEventHandle::Create(actor, edge, NActors::NewEvent<NPDisk::TEvReadMetadata>()), 1);
+            runtime->Send(IEventHandle::New(actor, edge, NActors::NewEvent<NPDisk::TEvReadMetadata>()), 1);
             auto result = env.WaitForEdgeActorEvent<NPDisk::TEvReadMetadataResult>(edge, false);
             UNIT_ASSERT(result->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
             UNIT_ASSERT(result->Get()->PDiskGuid == guid);
@@ -579,10 +579,10 @@ Y_UNIT_TEST_SUITE(PDiskSubsystem) {
         NKikimrBlobStorage::TPDiskMetadataRecord record;
         record.MutableCommittedStorageConfig()->SetGeneration(42);
         if constexpr (Write) {
-            runtime->Send(IEventHandle::Create(warden, edge,
+            runtime->Send(IEventHandle::New(warden, edge,
                 NActors::NewEvent<NStorage::TEvNodeWardenWriteMetadata>(path, record), 0, cookie), nodeId);
         } else {
-            runtime->Send(IEventHandle::Create(warden, edge,
+            runtime->Send(IEventHandle::New(warden, edge,
                 NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path), 0, cookie), nodeId);
         }
         using TResult = std::conditional_t<Write, NStorage::TEvNodeWardenWriteMetadataResult,
@@ -610,14 +610,14 @@ Y_UNIT_TEST_SUITE(PDiskSubsystem) {
 
         const size_t disksCreated = env.PDiskActors.size();
         record.MutableCommittedStorageConfig()->SetGeneration(43);
-        runtime->Send(IEventHandle::Create(warden, edge,
+        runtime->Send(IEventHandle::New(warden, edge,
             NActors::NewEvent<NStorage::TEvNodeWardenWriteMetadata>(path, record)), nodeId);
         auto written = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(edge, false,
             runtime->GetClock() + TDuration::Seconds(5));
         UNIT_ASSERT(written);
         UNIT_ASSERT(written->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
         UNIT_ASSERT_VALUES_EQUAL(env.PDiskActors.size(), disksCreated);
-        runtime->Send(IEventHandle::Create(warden, edge, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), nodeId);
+        runtime->Send(IEventHandle::New(warden, edge, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), nodeId);
         auto read = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(edge, false,
             runtime->GetClock() + TDuration::Seconds(5));
         UNIT_ASSERT(read);
@@ -640,7 +640,7 @@ Y_UNIT_TEST_SUITE(PDiskSubsystem) {
         const auto warden = MakeBlobStorageNodeWardenID(1);
         const TString path = "/mock/empty-voter";
         const auto readEmpty = [&] {
-            runtime->Send(IEventHandle::Create(warden, edge, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), 1);
+            runtime->Send(IEventHandle::New(warden, edge, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), 1);
             const auto read = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(edge, false,
                 runtime->GetClock() + TDuration::Seconds(1));
             UNIT_ASSERT(read);
@@ -660,7 +660,7 @@ Y_UNIT_TEST_SUITE(PDiskSubsystem) {
         NKikimrBlobStorage::TConfigBallot ballot;
         ballot.SetRound(1);
         ActorIdToProto(edge, ballot.MutableRootId());
-        runtime->Send(IEventHandle::Create(warden, edge, NActors::NewEvent<NStorage::TEvNodeWardenWriteMetadata>(path, ballot, std::nullopt)), 1);
+        runtime->Send(IEventHandle::New(warden, edge, NActors::NewEvent<NStorage::TEvNodeWardenWriteMetadata>(path, ballot, std::nullopt)), 1);
         const auto vote = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(edge, false,
             runtime->GetClock() + TDuration::Seconds(1));
         UNIT_ASSERT(vote);
@@ -687,7 +687,7 @@ Y_UNIT_TEST_SUITE(PDiskSubsystem) {
                     if (fail && ev->GetTypeRewrite() == type) {
                         fail = false;
                         if (undelivered) {
-                            ev = IEventHandle::CreateUnique(ev->Recipient, ev->Sender,
+                            ev = IEventHandle::MakeUnique(ev->Recipient, ev->Sender,
                                 new TEvents::TEvUndelivered(write ? NPDisk::TEvWriteMetadata::EventType
                                     : NPDisk::TEvReadMetadata::EventType, TEvents::TEvUndelivered::ReasonActorUnknown));
                         } else if (write) {
@@ -699,19 +699,19 @@ Y_UNIT_TEST_SUITE(PDiskSubsystem) {
                     return true;
                 };
                 if (write) {
-                    runtime->Send(IEventHandle::Create(warden, edge,
+                    runtime->Send(IEventHandle::New(warden, edge,
                         NActors::NewEvent<NStorage::TEvNodeWardenWriteMetadata>(path, NKikimrBlobStorage::TPDiskMetadataRecord{})), 1);
                     auto response = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(edge, false);
                     UNIT_ASSERT(response->Get()->Outcome == (undelivered ? NPDisk::EPDiskMetadataOutcome::OK
                         : NPDisk::EPDiskMetadataOutcome::ERROR));
                 } else {
-                    runtime->Send(IEventHandle::Create(warden, edge, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), 1);
+                    runtime->Send(IEventHandle::New(warden, edge, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), 1);
                     auto response = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(edge, false);
                     UNIT_ASSERT(response->Get()->Outcome == (undelivered ? NPDisk::EPDiskMetadataOutcome::NO_METADATA
                         : NPDisk::EPDiskMetadataOutcome::ERROR));
                 }
                 runtime->FilterFunction = nullptr;
-                runtime->Send(IEventHandle::Create(warden, edge, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), 1);
+                runtime->Send(IEventHandle::New(warden, edge, NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), 1);
                 const auto read = env.WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(edge, false,
                     runtime->GetClock() + TDuration::Seconds(1));
                 UNIT_ASSERT(read);
@@ -742,7 +742,7 @@ Y_UNIT_TEST_SUITE(PDiskSubsystem) {
         record.MutableCommittedStorageConfig()->SetGeneration(42);
 
         auto edge = env.Runtime->AllocateEdgeActor(nodeId);
-        env.Runtime->Send(IEventHandle::Create(wardenId, edge,
+        env.Runtime->Send(IEventHandle::New(wardenId, edge,
             NActors::NewEvent<NStorage::TEvNodeWardenWriteMetadata>(path, record)), nodeId);
         auto written = env.Runtime->WaitForEdgeActorEvent<NStorage::TEvNodeWardenWriteMetadataResult>(edge);
         UNIT_ASSERT(written->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
@@ -753,7 +753,7 @@ Y_UNIT_TEST_SUITE(PDiskSubsystem) {
         UNIT_ASSERT_VALUES_EQUAL(registrations, 2);
 
         edge = env.Runtime->AllocateEdgeActor(nodeId);
-        env.Runtime->Send(IEventHandle::Create(wardenId, edge,
+        env.Runtime->Send(IEventHandle::New(wardenId, edge,
             NActors::NewEvent<NStorage::TEvNodeWardenReadMetadata>(path)), nodeId);
         auto read = env.Runtime->WaitForEdgeActorEvent<NStorage::TEvNodeWardenReadMetadataResult>(edge);
         UNIT_ASSERT(read->Get()->Outcome == NPDisk::EPDiskMetadataOutcome::OK);
@@ -796,7 +796,7 @@ Y_UNIT_TEST_SUITE(PDiskMockInterfaces) {
         }
 
         void Send(IEventBase *ev) {
-            Env.Runtime->Send(IEventHandle::Create(PDisk, Edge, ev), 1);
+            Env.Runtime->Send(IEventHandle::New(PDisk, Edge, ev), 1);
         }
 
         template<typename TEvent>

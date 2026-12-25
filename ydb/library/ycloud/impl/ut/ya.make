@@ -2,7 +2,9 @@ UNITTEST_FOR(ydb/library/ycloud/impl)
 
 SIZE(MEDIUM)
 
-IF (SANITIZER_TYPE)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:1)
+ELSEIF (SANITIZER_TYPE)
     REQUIREMENTS(cpu:2)
 ELSE()
     REQUIREMENTS(cpu:1)

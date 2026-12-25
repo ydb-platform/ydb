@@ -3,7 +3,9 @@ UNITTEST_FOR(ydb/core/tx/replication/service)
 FORK_SUBTESTS()
 
 SIZE(MEDIUM)
-IF (SANITIZER_TYPE)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:1)
+ELSEIF (SANITIZER_TYPE)
     REQUIREMENTS(cpu:2)
 ENDIF()
 

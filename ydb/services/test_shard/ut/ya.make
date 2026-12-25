@@ -1,6 +1,9 @@
 UNITTEST_FOR(ydb/services/test_shard)
 
 SIZE(MEDIUM)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:2)
+ENDIF()
 
 SRCS(
     grpc_service_ut.cpp

@@ -6,6 +6,9 @@ SRCS(
 
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:2)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:1)
+ENDIF()
 
 PEERDIR(
     ydb/apps/version

@@ -333,6 +333,8 @@ message TKqpPhyCnStreamLookup {
     // RowSeqNo cookie wire format version (0 = legacy, 1 = fixed bit budget).
     uint32 CookieFormatVersion = 13;
     bool LookupJoinUniqueKeys = 14;
+    // Input rows per fetch for this lookup; 0 means the node-wide MaxRowsProcessingStreamLookup.
+    uint64 MaxRowsProcessing = 15;
 }
 
 message TKqpPhyCnVectorResolve {

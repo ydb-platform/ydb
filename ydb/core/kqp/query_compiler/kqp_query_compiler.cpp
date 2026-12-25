@@ -3029,7 +3029,11 @@ private:
 
             auto settings = TKqpStreamLookupSettings::Parse(streamLookup);
             streamLookupProto.SetLookupStrategy(GetStreamLookupStrategy(settings.Strategy));
-            streamLookupProto.SetKeepRowsOrder(!settings.LookupJoinUniqueKeys && Config->OrderPreservingLookupJoinEnabled());
+            streamLookupProto.SetKeepRowsOrder(!settings.LookupJoinUniqueKeys
+                && (Config->OrderPreservingLookupJoinEnabled() || settings.KeepRowsOrder));
+            if (settings.MaxRowsProcessing) {
+                streamLookupProto.SetMaxRowsProcessing(*settings.MaxRowsProcessing);
+            }
             if (Config->GetEnableStreamLookupJoinCookieV2()) {
                 // 1 == StreamLookupJoinCookieVersionV1 (see kqp_stream_lookup_join_helpers.h);
                 // kept as a literal to avoid a runtime PEERDIR from the compiler.

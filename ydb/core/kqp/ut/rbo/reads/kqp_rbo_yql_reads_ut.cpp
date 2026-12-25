@@ -3212,9 +3212,12 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
         for (const auto& testCase : cases) {
-            for (const bool ordered : {false, true}) {
+            for (const auto& [pragmaOn, level] : std::vector<std::pair<bool, int>>{{false, 4}, {true, 4}, {true, 0}}) {
+                // The ordered stream does not depend on the CBO level.
+                const bool ordered = pragmaOn;
                 const TString query = TStringBuilder() << "PRAGMA YqlSelect = \x27" << "force\x27; "
-                    << "PRAGMA ydb.EnableOrderPreservingLookupJoin = \"" << (ordered ? "true" : "false") << "\"; "
+                    << "PRAGMA ydb.CostBasedOptimizationLevel = \"" << level << "\"; "
+                    << "PRAGMA ydb.OptOrderedIndexLookupStream = \"" << (pragmaOn ? "true" : "false") << "\"; "
                     << testCase.Query << ";";
                 const auto plan = ExecuteExplain(querySession, query);
                 NJson::TJsonValue planJson;
@@ -3233,6 +3236,13 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                     NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).ExtractValueSync();
                 UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
                 CompareYson(testCase.Expected, FormatResultSetYson(result.GetResultSet(0)));
+                const auto explained = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                    NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).ExtractValueSync();
+                UNIT_ASSERT_C(explained.IsSuccess() && explained.GetStats() && explained.GetStats()->GetAst(), explained.GetIssues().ToString());
+                const TString ast{*explained.GetStats()->GetAst()};
+                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("KeepRowsOrder"), ordered, query << ": " << ast);
+                // LIMIT 5: twice the limit, raised to the minimum fetch of 100 input rows.
+                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("'('\"MaxRowsProcessing\" '\"100\")"), ordered, query << ": " << ast);
                 if (ordered) {
                     // One lookup task per index shard, so the merge connection really orders several streams.
                     const TString statsPlan{*result.GetStats()->GetPlan()};
@@ -3240,6 +3250,33 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 }
             }
         }
+
+        // The ordered stream keeps the order only of the lookup it needs: a lookup join that no sort
+        // relies on stays unordered.
+        auto docsResult = querySession.ExecuteQuery(R"sql(
+            CREATE TABLE `/Root/docs` (doc Int64 NOT NULL, PRIMARY KEY (doc));
+        )sql", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(docsResult.IsSuccess(), docsResult.GetIssues().ToString());
+        docsResult = querySession.ExecuteQuery("UPSERT INTO `/Root/docs` (doc) VALUES (1), (2);",
+            NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(docsResult.IsSuccess(), docsResult.GetIssues().ToString());
+
+        const TString joinQuery = TStringBuilder() << "PRAGMA YqlSelect = \x27" << "force\x27; "
+            << "PRAGMA ydb.CostBasedOptimizationLevel = \"4\"; "
+            << "PRAGMA ydb.OptOrderedIndexLookupStream = \"true\"; "
+            << "PRAGMA ydb.OptimizerHints = \x27JoinType(d m Lookup)\x27; "
+            << "select count(*) from `/Root/docs` as d join `/Root/moves` view idx_doc_line as m on d.doc = m.doc "
+            << "where m.flag = 1;";
+        const auto joinExplained = querySession.ExecuteQuery(joinQuery, NYdb::NQuery::TTxControl::NoTx(),
+            NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).ExtractValueSync();
+        UNIT_ASSERT_C(joinExplained.IsSuccess() && joinExplained.GetStats() && joinExplained.GetStats()->GetAst(),
+            joinExplained.GetIssues().ToString());
+        const TString joinAst{*joinExplained.GetStats()->GetAst()};
+        UNIT_ASSERT_C(joinAst.Contains("LookupJoinRows"), "expected a lookup join: " << joinAst);
+        UNIT_ASSERT_C(!joinAst.Contains("KeepRowsOrder"), "lookup join without a sort must stay unordered: " << joinAst);
+        const auto joinResult = querySession.ExecuteQuery(joinQuery, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(joinResult.IsSuccess(), joinResult.GetIssues().ToString());
+        CompareYson("[[20u]]", FormatResultSetYson(joinResult.GetResultSet(0)));
     }
 
 }

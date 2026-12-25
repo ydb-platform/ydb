@@ -1068,6 +1068,9 @@ void TKqpTasksGraph::BuildStreamLookupChannels(const TStageInfo& stageInfo, ui32
 
     settings->SetLookupStrategy(streamLookup.GetLookupStrategy());
     settings->SetKeepRowsOrder(streamLookup.GetKeepRowsOrder());
+    if (streamLookup.GetMaxRowsProcessing()) {
+        settings->SetMaxRowsProcessing(streamLookup.GetMaxRowsProcessing());
+    }
     settings->SetCookieFormatVersion(streamLookup.GetCookieFormatVersion());
     settings->SetAllowNullKeysPrefixSize(streamLookup.GetAllowNullKeysPrefixSize());
     if (streamLookup.GetLookupJoinUniqueKeys()) {

@@ -90,6 +90,7 @@ public:
         , NodeLockId(settings.HasLockNodeId() ? settings.GetLockNodeId() : TMaybe<ui32>())
         , LockMode(settings.HasLockMode() ? settings.GetLockMode() : TMaybe<NKikimrDataEvents::ELockMode>())
         , QuerySpanId(settings.HasQuerySpanId() ? settings.GetQuerySpanId() : 0)
+        , MaxRowsProcessingOverride(settings.GetMaxRowsProcessing())
         , WatermarksTracker(args.WatermarksTracker)
         , SchemeCacheRequestTimeout(SCHEME_CACHE_REQUEST_TIMEOUT)
         , LookupStrategy(settings.GetLookupStrategy())
@@ -125,6 +126,9 @@ public:
         , LookupActorSpan(TWilsonKqp::LookupActor, std::move(args.TraceId), "Lookup rows")
     {
         IngressStats.Level = args.StatsLevel;
+        if (MaxRowsProcessingOverride) {
+            MaxRowsProcessing = MaxRowsProcessingOverride;
+        }
     }
 
     virtual ~TKqpStreamLookupActor() {
@@ -1462,6 +1466,8 @@ private:
     const TMaybe<ui32> NodeLockId;
     const TMaybe<NKikimrDataEvents::ELockMode> LockMode;
     const ui64 QuerySpanId;
+    // Read before `settings` moves into the worker, so it is declared before StreamLookupWorker.
+    const ui64 MaxRowsProcessingOverride;
     TReads Reads;
     bool SentResultsAvailable = false;
     THashMap<ui64, TString> CacheKeys;

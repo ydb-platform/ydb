@@ -1616,11 +1616,8 @@ message TBuildIndexOutcome {
     }
 
     message TApply {
-        // Path id of the index whose creation was done
+        // Set for an index. A column apply uses BuildColumnId on the finalize request.
         optional NKikimrProto.TPathID IndexPathId = 1;
-    }
-
-    message TApplyColumn {
     }
 
     reserved 1; // Apply type was changed from Empty to TApply
@@ -1628,7 +1625,6 @@ message TBuildIndexOutcome {
     oneof Result {
         TCancel Cancel = 2;
         TApply Apply = 3;
-        TApplyColumn ApplyColumn = 4;
     }
 }
 

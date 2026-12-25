@@ -162,7 +162,6 @@ void TMoveDataCoordinator::TryStartNextRequest(const TActorContext& ctx) {
     }
     State->Phase = EPhase::ProcessingPortions;
     StartScan(ctx);
-    TraceProgress("ProcessingPortions");
     TryTransitFromProcessingPortions(ctx);
 }
 

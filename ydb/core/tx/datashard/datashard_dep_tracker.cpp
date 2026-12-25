@@ -386,6 +386,18 @@ void TDependencyTracker::TMvccDependencyTrackingLogic::AddOperation(const TOpera
         return true;
     };
 
+    // A copy borrows physical parts. Unlike an MVCC read, it cannot filter
+    // out later writes if its snapshot has to be rebuilt after a restart.
+    if (isGlobalWriter || haveWrites) {
+        for (auto& copy : Parent.GlobalPlannedReaders) {
+            if (op->IsImmediate()) {
+                copy.AddImmediateConflict(op);
+            } else {
+                op->AddDependency(&copy);
+            }
+        }
+    }
+
     // Second pass, add dependencies
     if (isGlobalWriter) {
         Y_ASSERT(snapshot.IsMax());
@@ -535,8 +547,15 @@ void TDependencyTracker::TMvccDependencyTrackingLogic::AddOperation(const TOpera
                 }
             }
         }
-        // In mvcc case we don't track planned reads, immediate reads
-        // are tracked in a special case, this is already done above
+        // Track the copy source until its outgoing snapshot is stored.
+        // Immediate writers can still run before the physical snapshot is
+        // taken. MakeSnapshot promotes outstanding conflicts at that point.
+        if (op->IsSchemeTx() && static_cast<const TActiveTransaction&>(*op).GetSchemeTxType() == TSchemaOperation::ETypeCopy) {
+            for (auto& writer : Parent.AllImmediateWriters) {
+                op->AddImmediateConflict(&writer);
+            }
+            Parent.GlobalPlannedReaders.PushBack(op.Get());
+        }
     }
 
     if (isGlobalWriter || haveWrites) {
@@ -546,8 +565,6 @@ void TDependencyTracker::TMvccDependencyTrackingLogic::AddOperation(const TOpera
             Parent.AllPlannedWriters.PushBack(op.Get());
         }
     }
-    // In mvcc case we don't track planned reads, immediate reads
-    // are tracked in a special case, this is already done above
 
     if (const ui64 lockTxId = op->LockTxId()) {
         // Add hard dependency on all operations that worked with the same lock

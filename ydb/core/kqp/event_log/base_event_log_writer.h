@@ -21,11 +21,13 @@ class TBaseEventLogWriter : public NActors::NStructuredLog::ILogSink,
     public std::enable_shared_from_this<TBaseEventLogWriter>   {
 public:
     using TFilterFunction = std::function<bool(const NActors::NStructuredLog::TLogMessage&)>;
+    using TMessageTextFunction = std::function<TString(const NActors::NStructuredLog::TLogMessage&)>;
 
     TBaseEventLogWriter(TVector<std::shared_ptr<TEventLogColumn>>&& columns,
         ui32 maxBatchSize,
         const TDuration& flushInterval,
-        TFilterFunction filter);
+        TFilterFunction filter,
+        TMessageTextFunction messageTextWriter = {});
 
     const TVector<std::shared_ptr<TEventLogColumn>>& GetColumns() const {
         return Columns;
@@ -87,6 +89,7 @@ protected:
     const ui32 MaxBatchSize;
     const TDuration FlushInterval;
     TFilterFunction Filter;
+    TMessageTextFunction MessageTextWriter;
     std::shared_ptr<TDBLogMessageErrorColumn> ErrorColumn;
     std::optional<std::size_t> ErrorColumnIndex;
 

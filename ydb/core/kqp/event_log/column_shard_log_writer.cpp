@@ -89,11 +89,13 @@ TBaseColumnShardLogWriter::TDatabaseSettings TBaseColumnShardLogWriter::Validate
 TBaseColumnShardLogWriter::TBaseColumnShardLogWriter(
     TDatabaseSettings settings,
     TVector<std::shared_ptr<TEventLogColumn>>&& columns,
-    TFilterFunction filter)
+    TFilterFunction filter,
+    TMessageTextFunction messageTextWriter)
     : TBaseColumnShardLogWriter(
         ValidateSettings(std::move(settings)),
         std::move(columns),
         std::move(filter),
+        std::move(messageTextWriter),
         TValidatedSettingsTag{})
 {
 }
@@ -102,8 +104,14 @@ TBaseColumnShardLogWriter::TBaseColumnShardLogWriter(
     TDatabaseSettings settings,
     TVector<std::shared_ptr<TEventLogColumn>>&& columns,
     TFilterFunction filter,
+    TMessageTextFunction messageTextWriter,
     TValidatedSettingsTag)
-    : TBaseEventLogWriter(std::move(columns), settings.MaxBatchSize, settings.FlushTimeout, std::move(filter))
+    : TBaseEventLogWriter(
+          std::move(columns),
+          settings.MaxBatchSize,
+          settings.FlushTimeout,
+          std::move(filter),
+          std::move(messageTextWriter))
     , Settings(ValidateSettings(settings))
 {
 }

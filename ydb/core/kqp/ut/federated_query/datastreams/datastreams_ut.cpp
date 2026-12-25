@@ -4,6 +4,7 @@
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/kqp/common/events/script_executions.h>
 #include <ydb/core/kqp/runtime/kqp_read_actor.h>
+#include <ydb/core/kqp/script_executions/run_script_actor/kqp_run_script_actor.h>
 #include <ydb/core/kqp/script_executions/table_queries/kqp_script_executions.h>
 #include <ydb/core/kqp/ut/federated_query/common/common.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -621,6 +622,31 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
 
         UNIT_ASSERT_VALUES_EQUAL(GetAllObjects(writeBucket), "{\"key\":\"key1\",\"value\":\"value1\"}\n");
         UNIT_ASSERT_VALUES_EQUAL(GetUncommittedUploadsCount(writeBucket), 0);
+    }
+
+    Y_UNIT_TEST(SavedGraphWithPgKeyBound) {
+        NKikimrKqp::TQueryPhysicalGraph graph;
+        auto* stage = graph.MutablePreparedQuery()->MutablePhysicalQuery()->AddTransactions()->AddStages();
+        auto* tableRange = stage->AddTableOps()->MutableReadRange()->MutableKeyRange();
+        auto* sourceRange = stage->AddSources()->MutableReadRangesSource()->MutableKeyRange();
+        auto* sysViewRange = stage->AddSources()->MutableSysViewSource()->MutableKeyRange();
+
+        for (auto* range : {tableRange, sourceRange, sysViewRange}) {
+            auto* lower = range->MutableFrom()->AddValues()->MutableLiteralValue();
+            auto* upper = range->MutableTo()->AddValues()->MutableLiteralValue();
+            lower->mutable_type()->set_type_id(Ydb::Type::INT32);
+            upper->mutable_type()->set_type_id(Ydb::Type::INT32);
+            UNIT_ASSERT(CanRunSavedGraphWithoutPg(graph));
+
+            lower->mutable_type()->mutable_pg_type()->set_oid(23);
+            UNIT_ASSERT(!CanRunSavedGraphWithoutPg(graph));
+
+            lower->mutable_type()->set_type_id(Ydb::Type::INT32);
+            upper->mutable_type()->mutable_pg_type()->set_oid(23);
+            UNIT_ASSERT(!CanRunSavedGraphWithoutPg(graph));
+
+            upper->mutable_type()->set_type_id(Ydb::Type::INT32);
+        }
     }
 
     Y_UNIT_TEST_TWIN_F(RestoreScriptPhysicalGraphOnRetryWithCheckpoints, UsesPg, TStreamingTestFixture) {

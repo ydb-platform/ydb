@@ -44,6 +44,13 @@ bool CanRunSavedGraphWithoutPg(const NKikimrKqp::TQueryPhysicalGraph& graph) {
         return true;
     }
 
+    const auto hasPgKeyRange = [](const NKqpProto::TKqpPhyKeyRange& range) {
+        const auto hasPgLiteral = [](const NKqpProto::TKqpPhyValue& value) {
+            return value.HasLiteralValue() && value.GetLiteralValue().type().has_pg_type();
+        };
+        return AnyOf(range.GetFrom().GetValues(), hasPgLiteral) || AnyOf(range.GetTo().GetValues(), hasPgLiteral);
+    };
+
     THashSet<TStringBuf> checkedPrograms;
     const auto hasPg = [&](const auto& program) {
         const auto& raw = program.GetRaw();
@@ -67,6 +74,17 @@ bool CanRunSavedGraphWithoutPg(const NKikimrKqp::TQueryPhysicalGraph& graph) {
 
     for (const auto& tx : graph.GetPreparedQuery().GetPhysicalQuery().GetTransactions()) {
         for (const auto& stage : tx.GetStages()) {
+            for (const auto& source : stage.GetSources()) {
+                if ((source.HasReadRangesSource() && hasPgKeyRange(source.GetReadRangesSource().GetKeyRange())) ||
+                    (source.HasSysViewSource() && hasPgKeyRange(source.GetSysViewSource().GetKeyRange()))) {
+                    return false;
+                }
+            }
+            for (const auto& op : stage.GetTableOps()) {
+                if (op.HasReadRange() && hasPgKeyRange(op.GetReadRange().GetKeyRange())) {
+                    return false;
+                }
+            }
             if (hasPg(stage.GetProgram())) {
                 return false;
             }

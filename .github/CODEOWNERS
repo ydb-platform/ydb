@@ -141,7 +141,6 @@
 /ydb/core/protos/counters_wasm_compile_controller.proto @ydb-platform/fq
 /ydb/core/protos/external_sources.proto @ydb-platform/fq
 /ydb/core/protos/workload_manager_config.proto @ydb-platform/fq
-/ydb/core/public_http/ @ydb-platform/fq
 /ydb/core/resource_pools/ @ydb-platform/fq
 /ydb/core/sys_view/resource_pool_classifiers/ @ydb-platform/fq
 /ydb/core/sys_view/resource_pools/ @ydb-platform/fq

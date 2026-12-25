@@ -12,7 +12,6 @@ PEERDIR(
     ydb/core/fq/libs/init
     ydb/core/fq/libs/shared_resources/interface
     ydb/core/protos
-    ydb/core/public_http
     ydb/library/actors/core
     ydb/library/folder_service/proto
     ydb/library/security

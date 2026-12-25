@@ -1202,6 +1202,54 @@ Y_UNIT_TEST_SUITE(BridgeSkipperHealth) {
         CheckStageTwoWarmup("c", Classify("fallback_grey"), true);
     }
 
+    void CheckStageOneModeChange(bool returnToBsc) {
+        TScenario s;
+        s.Params.BscWarmup = TDuration::Seconds(30);
+        s.Params.EvidenceTtl = TDuration::Seconds(8);
+        s.Cluster.Piles["b"] = EPileState::NotSynchronized;
+        s.Cluster.Piles["c"] = EPileState::Synchronized;
+        s.AddConnectivity("a", true, false, false);
+        s.Now = TMonotonic::Seconds(101);
+        s.AddSelfCheck("c", Classify("fallback_grey"));
+        UNIT_ASSERT(!s.Evaluate().Participating.contains("b"));
+
+        s.Now = TMonotonic::Seconds(103);
+        if (returnToBsc) {
+            s.Replies.SelfChecks.back().Classification = {};
+            s.Replies.SelfChecks.back().SentAt = s.Now;
+        } else {
+            // Only the already observed non-host fallback remains current.
+            s.Replies.Endpoints.front().Current = false;
+            s.AddConnectivity("c", true, false, false);
+        }
+        UNIT_ASSERT(!s.Evaluate().Participating.contains("b"));
+        s.Now = TMonotonic::Seconds(104);
+        UNIT_ASSERT(!s.Evaluate().Participating.contains("b"));
+
+        // At stage two only the BSC reply sent at 100 is visible again.
+        ++s.Cluster.Generation;
+        s.Cluster.SentAt = s.Now;
+        s.Replies.Endpoints.front().Current = true;
+        s.Replies.Endpoints.back().Current = false;
+        s.Replies.Connectivity.clear();
+        s.AddConnectivity("a", true, true);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        for (ui64 time : {106, 112, 118, 124, 130}) {
+            s.Refresh(time);
+            AssertVerdict(s.Evaluate(), "b", EPileVerdict::Unknown);
+        }
+        s.Refresh(136);
+        AssertVerdict(s.Evaluate(), "b", EPileVerdict::Healthy);
+    }
+
+    Y_UNIT_TEST(CachedFallbackBecomingSoleEvidenceBeforeStageTwoResetsWarmup) {
+        CheckStageOneModeChange(false);
+    }
+
+    Y_UNIT_TEST(ReturnToBscBeforeStageTwoResetsWarmup) {
+        CheckStageOneModeChange(true);
+    }
+
     Y_UNIT_TEST(ReplayedHostFallbackDoesNotMoveWarmupCutoff) {
         TScenario s;
         s.Params.BscWarmup = TDuration::Seconds(30);

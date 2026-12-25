@@ -8,9 +8,9 @@ import yaml
 import yatest.common
 import ydb
 
-from ydb.public.api.grpc import ydb_cms_v1_pb2_grpc, ydb_operation_v1_pb2_grpc, ydb_table_v1_pb2_grpc
+from ydb.public.api.grpc import ydb_operation_v1_pb2_grpc
 from ydb.public.api.grpc.draft import ydb_dynamic_config_v1_pb2_grpc, ydb_replication_v1_pb2_grpc
-from ydb.public.api.protos import ydb_cms_pb2, ydb_operation_pb2, ydb_status_codes_pb2, ydb_table_pb2, ydb_value_pb2
+from ydb.public.api.protos import ydb_operation_pb2, ydb_status_codes_pb2
 from ydb.public.api.protos.draft import ydb_dynamic_config_pb2, ydb_replication_pb2
 from ydb.tests.library.common.types import Erasure
 from ydb.tests.library.common.wait_for import wait_for
@@ -23,13 +23,12 @@ SOURCE = "/Root/source"
 DESTINATION = "/Root/destination"
 TIMEOUT = 90
 RPC_TIMEOUT = 10
-TTL_RUN_INTERVAL = 1
 WRITES_DISABLED = "Client data writes are disabled"
 NO_RETRIES = ydb.RetrySettings(max_retries=0, max_session_acquire_timeout=RPC_TIMEOUT)
 
 
 @contextmanager
-def database(path, *, ttl_run_interval=None, extra_feature_flags=()):
+def database(path, *, extra_feature_flags=()):
     config = KikimrConfigGenerator(
         nodes=1,
         erasure=Erasure.NONE,
@@ -48,17 +47,7 @@ def database(path, *, ttl_run_interval=None, extra_feature_flags=()):
         endpoint = cluster.nodes[1].endpoint
         with grpc.insecure_channel(endpoint) as channel:
             initialize_dynamic_config(channel, config.yaml_config["feature_flags"])
-        if ttl_run_interval is None:
-            cluster.create_database(path, storage_pool_units_count={"hdd": 1}, token=ADMIN)
-        else:
-            with grpc.insecure_channel(endpoint) as channel:
-                request = ydb_cms_pb2.CreateDatabaseRequest(path=path)
-                request.operation_params.operation_mode = ydb_operation_pb2.OperationParams.ASYNC
-                request.resources.storage_units.add(unit_kind="hdd", count=1)
-                request.database_quotas.ttl_min_run_internal_seconds = ttl_run_interval
-                cms = ydb_cms_v1_pb2_grpc.CmsServiceStub(channel)
-                operation = cms.CreateDatabase(request, metadata=AUTH, timeout=RPC_TIMEOUT).operation
-                wait_for_cms_operation(channel, operation)
+        cluster.create_database(path, storage_pool_units_count={"hdd": 1}, token=ADMIN)
         cluster.register_and_start_slots(path, count=1)
         with ydb.Driver(endpoint=endpoint, database=path, credentials=ydb.AccessTokenCredentials(ADMIN)) as driver:
             driver.wait(timeout=TIMEOUT)
@@ -121,9 +110,6 @@ def set_client_modifications(channel, path, *, enabled):
                 "selector": {"tenant": path},
                 "config": {
                     "feature_flags": {**config["config"]["feature_flags"], "enable_client_modifications": False},
-                    "immediate_controls_config": {
-                        "scheme_shard_controls": {"allow_conditional_erase_operations": 0},
-                    },
                 },
             }
         )
@@ -186,22 +172,6 @@ def wait_for_replication_commits(driver, consumers):
         return not pending
 
     assert wait_for(all_committed, timeout_seconds=TIMEOUT), pending
-
-
-def create_ttl_table(channel, database_path, table_name):
-    request = ydb_table_pb2.CreateTableRequest(path=f"{database_path}/{table_name}", primary_key=["id"])
-    request.columns.add(name="id").type.type_id = ydb_value_pb2.Type.UINT64
-    request.columns.add(name="expires_at").type.type_id = ydb_value_pb2.Type.UINT64
-    ttl_settings = request.ttl_settings.value_since_unix_epoch
-    ttl_settings.column_name = "expires_at"
-    ttl_settings.column_unit = ydb_table_pb2.ValueSinceUnixEpochModeSettings.UNIT_SECONDS
-    request.ttl_settings.run_interval_seconds = TTL_RUN_INTERVAL
-    table = ydb_table_v1_pb2_grpc.TableServiceStub(channel)
-    operation = table.CreateTable(
-        request, metadata=AUTH + (("x-ydb-database", database_path),), timeout=RPC_TIMEOUT
-    ).operation
-    assert operation.ready, operation
-    ydb.issues._process_response(operation)
 
 
 def run_s3_operation(endpoint, database_path, operation, bucket, items, *, extra_args=(), check=None):

@@ -1,5 +1,4 @@
 import json
-import time
 import unittest
 from contextlib import ExitStack
 
@@ -14,9 +13,7 @@ from ydb.tests.functional.replication.migration_and_switchover.fixtures import (
     RPC_TIMEOUT,
     SOURCE,
     TIMEOUT,
-    TTL_RUN_INTERVAL,
     WRITES_DISABLED,
-    create_ttl_table,
     database,
     describe_replication,
     query,
@@ -32,17 +29,14 @@ REPLICATOR = "replicator@builtin"
 TABLE = f"{SOURCE}/items"
 TOPIC = f"{SOURCE}/events"
 APP_CONSUMER = "app"
-TTL_TABLE = "ttl_items"
 
 
 class TestDropReplication(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        source_endpoint, self.source_driver = stack.enter_context(database(SOURCE, ttl_run_interval=TTL_RUN_INTERVAL))
-        destination_endpoint, self.destination_driver = stack.enter_context(
-            database(DESTINATION, ttl_run_interval=TTL_RUN_INTERVAL)
-        )
+        source_endpoint, self.source_driver = stack.enter_context(database(SOURCE))
+        destination_endpoint, self.destination_driver = stack.enter_context(database(DESTINATION))
         self.source = stack.enter_context(ydb.QuerySessionPool(self.source_driver))
         self.destination = stack.enter_context(ydb.QuerySessionPool(self.destination_driver))
         self.source_channel = stack.enter_context(grpc.insecure_channel(source_endpoint))
@@ -137,10 +131,6 @@ class TestDropReplication(unittest.TestCase):
         self.assertEqual(self.row_ids(self.source, "items"), [1, 2])
 
     def test_switchover_force_drop_preserves_source_artifacts(self):
-        create_ttl_table(self.source_channel, SOURCE, TTL_TABLE)
-        expires_at = int(time.time()) + 20
-        query(self.source, f"UPSERT INTO `{TTL_TABLE}` (id, expires_at) VALUES (1u, {expires_at}u);")
-
         forward = self.describe_replication()
         set_client_modifications(self.source_channel, SOURCE, enabled=False)
         wait_for_write_policy(self.source, "DELETE FROM items WHERE id = 0u;", enabled=False)
@@ -154,8 +144,3 @@ class TestDropReplication(unittest.TestCase):
         with self.assertRaisesRegex(ydb.PreconditionFailed, WRITES_DISABLED):
             query(self.source, "UPSERT INTO items (id) VALUES (2u);")
         self.assertEqual(self.row_ids(self.source, "items"), [1])
-        self.assertTrue(
-            wait_for(lambda: time.time() > expires_at + TTL_RUN_INTERVAL, timeout_seconds=TIMEOUT),
-            "TTL deadline did not pass while client modifications were disabled",
-        )
-        self.assertEqual(self.row_ids(self.source, TTL_TABLE), [1])

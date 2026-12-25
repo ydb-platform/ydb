@@ -606,19 +606,8 @@ Y_UNIT_TEST_SUITE(KqpMergeCn) {
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
         auto res = CollectStreamResult(result);
-        if (NewRbo) {
-            // The row source can read the primary key backwards and merge the ordered streams.
-            UNIT_ASSERT(res.PlanJson);
-            NJson::TJsonValue plan;
-            NJson::ReadJsonTree(*res.PlanJson, &plan, true);
-            auto merge = FindPlanNodeByKv(plan, "Node Type", "Merge");
-            UNIT_ASSERT_C(merge.IsDefined(), *res.PlanJson);
-            auto read = FindPlanNodeByKv(merge, "Name", "TableFullScan");
-            UNIT_ASSERT_VALUES_EQUAL(read["SortDirection"].GetStringSafe(), "desc");
-            UNIT_ASSERT(!FindPlanNodeByKv(merge, "Name", "Sort").IsDefined());
-        } else {
-            CheckPlanForMergeCn(res.PlanJson, false, "Sort");
-        }
+        // The scan fetcher reads keys in ascending order, so both optimizers must sort before the merge.
+        CheckPlanForMergeCn(res.PlanJson, false, "Sort");
 
         result = db.StreamExecuteScanQuery(query).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());

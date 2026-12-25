@@ -1,5 +1,4 @@
 """N-pile presets, minority primary, a pile that dies during resync, TLS."""
-import asyncio
 import os
 import shutil
 import subprocess
@@ -89,19 +88,19 @@ class MinorityTest(ExtraCase):
 
 class DeadDuringResyncTest(ExtraCase):
     async def test_pile_that_dies_while_not_synchronized_can_be_failed_over_again(self):
-        from ydb.apps.bridge_skipper.ydbd_mock.lib.testkit import tiny_timings
-        c = await self.make(piles=3, timings=tiny_timings(sync_step_delay=0.4))
+        c = await self.make(piles=3)
+        # Keep pile3 in stage 2 until it fails, regardless of scheduling.
+        for pile in c.topo.pile_names:
+            status, result = await c.http(pile, "POST", "/followups", {"hold": ["sync_step"]})
+            self.assertEqual(status, 200, result)
         self.assertEqual((await self.update(c, c.label("pile1"), ("pile3", DISC))).status, model.SUCCESS)
         self.assertEqual((await self.update(c, c.label("pile1"), ("pile3", NOTSYNC))).status, model.SUCCESS)
         await wait_until(lambda: self.stored(c, "pile1", "pile3") == "NOT_SYNCHRONIZED_2", message="pile3 at _2")
         await c.kill("pile3")
-        # the resync can neither finish nor wedge the cluster
-        await asyncio.sleep(1.0)
-        self.assertEqual(self.stored(c, "pile1", "pile3") in ("NOT_SYNCHRONIZED_2", "SYNCHRONIZED"), True)
-        if self.stored(c, "pile1", "pile3") != "SYNCHRONIZED":
-            op = await self.update(c, c.label("pile1"), ("pile3", DISC))
-            self.assertEqual(op.status, model.SUCCESS, operations.issue_texts(op))
-            self.assertEqual(self.stored(c, "pile1", "pile3"), "DISCONNECTED")
+        self.assertEqual(self.stored(c, "pile1", "pile3"), "NOT_SYNCHRONIZED_2")
+        op = await self.update(c, c.label("pile1"), ("pile3", DISC))
+        self.assertEqual(op.status, model.SUCCESS, operations.issue_texts(op))
+        self.assertEqual(self.stored(c, "pile1", "pile3"), "DISCONNECTED")
 
 
 @unittest.skipUnless(shutil.which("openssl"), "needs the openssl command to make a certificate")

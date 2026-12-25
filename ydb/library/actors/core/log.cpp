@@ -254,7 +254,7 @@ namespace NActors {
         if (Settings->AllowDrop) {
             if (PassedCount > 10 && delayMillisec > (i64)Settings->TimeThresholdMs || !LogBuffer.IsEmpty() || LogBuffer.CheckLogIgnoring()) {
                 if (LogBuffer.IsEmpty() && !LogBuffer.CheckLogIgnoring()) {
-                    ctx.Send(ctx.SelfID, new TFlushLogBuffer());
+                    ctx.Send(ctx.SelfID, NActors::NewEvent<TFlushLogBuffer>());
                 }
                 LogBuffer.AddLog(ev->Release().Release());
                 PassedCount = 0;
@@ -275,14 +275,14 @@ namespace NActors {
 
     void TLoggerActor::BecomeDefunct() {
         Become(&TThis::StateDefunct);
-        Schedule(WakeupInterval, new TEvents::TEvWakeup);
+        Schedule(WakeupInterval, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void TLoggerActor::HandleLogComponentLevelRequest(TLogComponentLevelRequest::TPtr& ev, const NActors::TActorContext& ctx) {
         Metrics->IncLevelRequests();
         TString explanation;
         int code = Settings->SetLevel(ev->Get()->Priority, ev->Get()->Component, explanation);
-        ctx.Send(ev->Sender, new TLogComponentLevelResponse(code, explanation));
+        ctx.Send(ev->Sender, NActors::NewEvent<TLogComponentLevelResponse>(code, explanation));
     }
 
     void TLoggerActor::RenderComponentPriorities(IOutputStream& str) {
@@ -545,7 +545,7 @@ namespace NActors {
             }
         }
 
-        ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+        ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
     }
 
     constexpr size_t TimeBufSize = 512;

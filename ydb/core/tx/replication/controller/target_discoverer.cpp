@@ -509,7 +509,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
 
     void ScheduleRetry() {
         if (DescribeRetries.empty() && ListingRetries.empty()) {
-            Schedule(Backoff.Next(), new TEvents::TEvWakeup);
+            Schedule(Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 

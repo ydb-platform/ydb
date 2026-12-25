@@ -188,7 +188,7 @@ protected:
     void Retry(TFileUpload& upload) {
         Delay = Min(Delay * ++upload.Attempt, MaxDelay);
         const TDuration random = TDuration::FromValue(TAppData::RandomProvider->GenRand64() % Delay.MicroSeconds());
-        this->Schedule(Delay + random, new TEvents::TEvWakeup());
+        this->Schedule(Delay + random, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     STATEFN(UploadStateFunc) {
@@ -481,7 +481,7 @@ private:
             {"delay", delay},
         );
         Become(&TKesusResourcesDescriber::StateWaitRetry);
-        Schedule(delay, new TEvents::TEvWakeup());
+        Schedule(delay, NActors::NewEvent<TEvents::TEvWakeup>());
         RetryDelay = Min(RetryDelay * 2, TDuration::Seconds(5));
     }
 

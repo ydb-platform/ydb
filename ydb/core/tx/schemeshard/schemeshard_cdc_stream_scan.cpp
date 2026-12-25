@@ -65,7 +65,7 @@ private:
         case NKikimrScheme::StatusPathDoesNotExist:
             return PassAway();
         default:
-            return Schedule(RetryInterval, new TEvents::TEvWakeup);
+            return Schedule(RetryInterval, NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 

@@ -288,7 +288,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         // Give the slot to other removers while the source is unavailable.
         Send(Parent, new TEvPrivate::TEvCancelDropStream());
         Become(&TThis::StateRetry);
-        Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
+        Schedule(RetryInterval, NActors::NewEvent<TEvents::TEvWakeup>(ProxyGeneration));
     }
 
     STATEFN(StateRetry) {

@@ -101,11 +101,11 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
 
         void Handle(TEvRequest::TPtr& ev, const TActorContext& ctx) {
             RespondTo.push_back(ev->Sender);
-            ctx.Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+            ctx.Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(TEvents::TEvWakeup::TPtr& /*ev*/, const TActorContext& ctx) {
-            ctx.Send(RespondTo.front(), new TEvResponse());
+            ctx.Send(RespondTo.front(), NActors::NewEvent<TEvResponse>());
             RespondTo.pop_front();
         }
 
@@ -174,7 +174,7 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
                 THolder<IEventHandle> ev = WaitForEvent();
                 UNIT_ASSERT_VALUES_EQUAL(ev->GetTypeRewrite(), TEvChainMessage::EventType);
                 UNIT_ASSERT_VALUES_EQUAL(ev->Get<TEvChainMessage>()->Step, Step);
-                Send(ev->Sender, new TEvChainMessageReceived(Step));
+                Send(ev->Sender, NActors::NewEvent<TEvChainMessageReceived>(Step));
             }
 
             if (Step == ChainLength) {
@@ -183,7 +183,7 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
 
             const ui32 nextStep = Step + 1;
             const TActorId nextActor = Register(CreateChainCoroActor<StackKind>(Completion, nextStep, ChainLength));
-            Send(nextActor, new TEvChainMessage(nextStep));
+            Send(nextActor, NActors::NewEvent<TEvChainMessage>(nextStep));
 
             THolder<IEventHandle> ev = WaitForEvent();
             UNIT_ASSERT_VALUES_EQUAL(ev->GetTypeRewrite(), TEvChainMessageReceived::EventType);
@@ -222,7 +222,7 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
             ui32 itemsProcessed = 0;
             try {
                 while (!Finish) {
-                    GetActorContext().Send(child, new TEvRequest());
+                    GetActorContext().Send(child, NActors::NewEvent<TEvRequest>());
                     THolder<IEventHandle> resp = WaitForSpecificEvent<TEvResponse>(&TCoroActor::ProcessUnexpectedEvent);
                     UNIT_ASSERT_EQUAL(resp->GetTypeRewrite(), TEvResponse::EventType);
                     ++itemsProcessed;
@@ -244,7 +244,7 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
         }
     };
 
-    void Check(THolder<IEventBase> && message) {
+    void Check(std::unique_ptr<IEventBase> message) {
         THolder<TActorSystemSetup> setup = MakeHolder<TActorSystemSetup>();
         setup->NodeId = 0;
         setup->ExecutorsCount = 1;
@@ -262,7 +262,7 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
         TAtomic itemsProcessed = 0;
         TActorId actor = actorSystem.Register(new TActorCoro(MakeHolder<TCoroActor>(doneEvent, itemsProcessed)));
         NanoSleep(3UL * 1000 * 1000 * 1000);
-        actorSystem.Send(actor, message.Release());
+        actorSystem.Send(actor, message.release());
         doneEvent.WaitI();
 
         UNIT_ASSERT(AtomicGet(itemsProcessed) >= 2);
@@ -275,11 +275,11 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
             // TODO https://st.yandex-team.ru/DEVTOOLS-3154
             return;
         }
-        Check(MakeHolder<TEvEnough>());
+        Check(NActors::MakeEventUnique<TEvEnough>());
     }
 
     Y_UNIT_TEST(PoisonPill) {
-        Check(MakeHolder<TEvents::TEvPoisonPill>());
+        Check(std::make_unique<TEvents::TEvPoisonPill>());
     }
 
     class TNotBootstrappedCoroActor: public TActorCoroImpl {

@@ -81,7 +81,7 @@ class TTargetDescriber: public TActorBootstrapped<TTargetDescriber> {
     void Handle(TEvPrivate::TEvJoinTargetDescriber::TPtr& ev) {
         if (ev->Get()->Deadline < DeadlineAt) {
             Waiters.push_back(ev->Get()->Waiter);
-            Schedule(ev->Get()->Deadline - TActivationContext::Now(), new TEvents::TEvWakeup(Waiters.size()));
+            Schedule(ev->Get()->Deadline - TActivationContext::Now(), NActors::NewEvent<TEvents::TEvWakeup>(Waiters.size()));
         }
     }
 
@@ -223,7 +223,7 @@ public:
         // Even a live proxy may never receive a response from the source: return the available results on timeout.
         const auto timeout = DeadlineAt - now;
         Deadline = NYdb::TDeadline::AfterDuration(timeout);
-        Schedule(timeout, new TEvents::TEvWakeup());
+        Schedule(timeout, NActors::NewEvent<TEvents::TEvWakeup>());
         // Start where the previous round stopped, so a timeout cannot starve the same targets.
         Next = Targets.lower_bound(Cursor);
         SendRequests();

@@ -384,7 +384,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             Send(Parent, new TEvPrivate::TEvCancelCreateStream());
             Released = true;
         }
-        Schedule(RetryDelay, new TEvents::TEvWakeup(RequestCookie));
+        Schedule(RetryDelay, NActors::NewEvent<TEvents::TEvWakeup>(RequestCookie));
     }
 
     void Resume() {

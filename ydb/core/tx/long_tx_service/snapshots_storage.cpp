@@ -141,8 +141,9 @@ void TRemoteSnapshotsStorage::Init(const TVector<TRemoteSnapshotInfo>& snapshots
 }
 
 
-void TRemoteSnapshotsStorage::UpdateAndCleanExpired(const TVector<TRemoteSnapshotInfo>& snapshots, const THashMap<ui32, TInstant>& updatedNodeIdToCollectionTime) {
+bool TRemoteSnapshotsStorage::UpdateAndCleanExpired(const TVector<TRemoteSnapshotInfo>& snapshots, const THashMap<ui32, TInstant>& updatedNodeIdToCollectionTime) {
     const auto now = AppData()->TimeProvider->Now();
+    bool collectionAdvanced = updatedNodeIdToCollectionTime.empty();
 
     THashSet<ui32> nodeIdsToUpdateSnapshots;
     THashSet<ui32> nodeIdsToDeleteSnapshots;
@@ -156,6 +157,7 @@ void TRemoteSnapshotsStorage::UpdateAndCleanExpired(const TVector<TRemoteSnapsho
 
     for (const auto& [nodeId, collectionTime] : updatedNodeIdToCollectionTime) {
         if (NodeIdToState[nodeId].CollectionTime < collectionTime) {
+            collectionAdvanced = true;
             nodeIdsToUpdateSnapshots.insert(nodeId);
             NodeIdToState.at(nodeId).CollectionTime = collectionTime;
         }
@@ -176,7 +178,10 @@ void TRemoteSnapshotsStorage::UpdateAndCleanExpired(const TVector<TRemoteSnapsho
         }
     }
 
-    Ready = true;
+    if (collectionAdvanced) {
+        Ready = true;
+    }
+    return collectionAdvanced;
 }
 
 TRemoteSnapshotsStorage::TView::TView(
@@ -215,6 +220,10 @@ TRemoteSnapshotsStorage::TView TRemoteSnapshotsStorage::View() const {
 
 void TRemoteSnapshotsStorage::UpdateBorder(const TRowVersion& border) {
     SnapshotBorder = border;
+}
+
+void TRemoteSnapshotsStorage::MarkNotReady() {
+    Ready = false;
 }
 
 void TRemoteSnapshotsStorage::Clear() {

@@ -8,6 +8,7 @@ PEERDIR(
 
 DATA(
     arcadia/.github/actions/build_and_test_ya/action.yml
+    arcadia/.github/config/runners_footprints.yml
     arcadia/.github/scripts/utils/analytics/collector
     arcadia/.github/scripts/utils/analytics/github_actions
 )

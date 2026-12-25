@@ -82,7 +82,7 @@ std::vector<std::shared_ptr<NKikimr::NOlap::IPortionDataChunk>> TSimpleColumnInf
         if (!DataAccessorConstructor.IsEqualTo(sourceColumnFeatures.DataAccessorConstructor)) {
             auto chunkedArray =
                 sourceColumnFeatures.Loader->ApplyVerified(s->GetData(), s->GetRecordsCountVerified(), std::nullopt, additionalData);
-            auto newArray = DataAccessorConstructor->Construct(chunkedArray, loadContext).DetachResult();
+            auto newArray = DataAccessorConstructor->Reconstruct(chunkedArray, loadContext).DetachResult();
             rawBytes = newArray->GetRawSizeVerified();
             if (targetIsDictionary) {
                 auto blobAndMeta = NArrow::NAccessor::NDictionary::TConstructor::SerializeToBlobAndMeta(newArray, loadContext);

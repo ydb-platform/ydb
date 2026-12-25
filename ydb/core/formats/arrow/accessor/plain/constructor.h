@@ -16,10 +16,6 @@ public:
 private:
     static inline auto Registrator = TFactory::TRegistrator<TConstructor>(GetClassNameStatic());
 
-    virtual bool DoIsEqualWithSameTypeTo(const IConstructor& /*item*/) const override {
-        return true;
-    }
-
     virtual TConclusion<std::shared_ptr<IChunkedArray>> DoConstruct(
         const std::shared_ptr<IChunkedArray>& originalArray, const TChunkConstructionData& externalInfo) const override;
 

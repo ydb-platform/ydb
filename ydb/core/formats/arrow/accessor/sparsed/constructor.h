@@ -19,10 +19,14 @@ private:
 
     virtual TConclusion<std::shared_ptr<IChunkedArray>> DoConstruct(
         const std::shared_ptr<NArrow::NAccessor::IChunkedArray>& originalArray, const TChunkConstructionData& externalInfo) const override;
+<<<<<<< HEAD
     virtual bool DoIsEqualWithSameTypeTo(const IConstructor& /*item*/) const override {
         return true;
     }
     virtual TString DoSerializeToString(
+=======
+    virtual TBlobWithAdditionalAccessorData DoSerializeToBlobAndMeta(
+>>>>>>> cb7afe16329 ([YDBBUGS-1580] Reconstruct actualized portion if settings changed. (#64759))
         const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const override;
 
     virtual TConclusion<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> DoDeserializeFromString(

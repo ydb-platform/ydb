@@ -2318,6 +2318,12 @@ message TImmediateControlsConfig {
             MinValue: 0,
             MaxValue: 68719476736,
             DefaultValue: 268435456 }];
+
+        optional uint64 EnableStickyGetAcceleration = 21 [(ControlOptions) = {
+            Description: "After TEvGet acceleration keep planning reads around the VDisks that caused it until they answer, instead of excluding them only once",
+            MinValue: 0,
+            MaxValue: 1,
+            DefaultValue: 0 }];
     }
 
     message TBlobDepotControls {

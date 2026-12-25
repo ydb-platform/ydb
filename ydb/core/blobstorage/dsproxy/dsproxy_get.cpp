@@ -58,6 +58,9 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
     TStackVec<TDiskCounters, TypicalDisksInGroup> DiskCounters;
 
     ui32 GetsAccelerated = 0;
+    const bool StickyGetAcceleration;
+    ui32 StickySlowDisksMask = 0; // disks that caused the acceleration and have not answered since then
+    TMonotonic LastGetAcceleration;
     TSchedulerCookieHolder GetAccelerationCookie;
     ui32 PutsAccelerated = 0;
     bool IsPutAccelerateScheduled = false;
@@ -189,7 +192,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
     }
 
     void AccelerateGet() {
-        if (GetsAccelerated == 2) {
+        if (!StickyGetAcceleration && GetsAccelerated == 2) {
             return;
         }
         GetsAccelerated++;
@@ -197,10 +200,19 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         GetImpl.History.AddAcceleration(false);
         TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> vGets;
         TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> vPuts;
-        GetImpl.AccelerateGet(LogCtx, GetUnresponsiveDisksMask(), vGets, vPuts);
+        const ui32 slowDisksMask = GetUnresponsiveDisksMask();
+        GetImpl.AccelerateGet(LogCtx, slowDisksMask, vGets, vPuts);
         *Mon->NodeMon->AccelerateEvVPutCount += vPuts.size();
         *Mon->NodeMon->AccelerateEvVGetCount += vGets.size();
+        const bool progress = !vGets.empty() || !vPuts.empty();
         SendVGetsAndVPuts(vGets, vPuts);
+        if (StickyGetAcceleration) {
+            StickySlowDisksMask = slowDisksMask;
+            LastGetAcceleration = TActivationContext::Monotonic();
+            if (!progress) {
+                return; // nothing else to read around these disks until some reply changes the picture
+            }
+        }
         TryScheduleGetAcceleration();
     }
 
@@ -369,6 +381,10 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
             HandleIncarnation(request->SendTimestamp, orderNumber, record.GetIncarnationGuid());
         }
         UpdateExpiredVDiskSet();
+        if (StickySlowDisksMask) {
+            StickySlowDisksMask &= GetUnresponsiveDisksMask();
+            GetImpl.SetStickySlowDisks(StickySlowDisksMask);
+        }
         GetImpl.OnVGetResult(LogCtx, *ev->Get(), vGets, vPuts, getResult, request);
         SendVGetsAndVPuts(vGets, vPuts);
 
@@ -477,13 +493,17 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
     }
 
     void TryScheduleGetAcceleration() {
-        if (!GetAccelerationCookie.Get() && GetsAccelerated < AccelerationParams.MaxNumOfSlowDisks) {
+        // Sticky acceleration needs no attempt limit: every part is requested from a disk only once, and the next attempt is
+        // made only after the disks have been given the predicted time to answer the previous one.
+        if (!GetAccelerationCookie.Get()
+                && (StickyGetAcceleration || GetsAccelerated < AccelerationParams.MaxNumOfSlowDisks)) {
             // Count VDisks with requests in flight, if there are <= the maximum number of slow VDisks, Accelerate
             if (CountDisksWithActiveRequests() <= AccelerationParams.MaxNumOfSlowDisks) {
                 ui64 timeToAccelerateUs = GetImpl.GetTimeToAccelerateGetNs(LogCtx) / 1000;
                 TDuration timeToAccelerate = TDuration::MicroSeconds(timeToAccelerateUs);
                 TMonotonic now = TActivationContext::Monotonic();
-                TMonotonic nextAcceleration = RequestStartTime + timeToAccelerate;
+                TMonotonic nextAcceleration = (StickyGetAcceleration && GetsAccelerated ? LastGetAcceleration : RequestStartTime)
+                    + timeToAccelerate;
                 LWTRACK(DSProxyScheduleAccelerate, Orbit, nextAcceleration > now ? (nextAcceleration - now).MicroSeconds() / 1000.0 : 0.0, "Get");
                 if (nextAcceleration > now) {
                     ui64 causeIdx = RootCauseTrack.RegisterAccelerate("Get");
@@ -602,6 +622,7 @@ public:
         , StartTimePut(RequestStartTime)
         , GroupSize(Info->Type.BlobSubgroupSize())
         , ReportedBytes(0)
+        , StickyGetAcceleration(GetImpl.IsStickyAccelerationEnabled())
         , AccelerationParams(params.AccelerationParams)
         , LongRequestThreshold(params.LongRequestThreshold)
     {

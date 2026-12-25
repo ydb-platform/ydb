@@ -66,6 +66,7 @@ class TGetImpl {
     std::unordered_map<TLogoBlobID, std::tuple<bool, bool>> BlobFlags; // keep, doNotKeep per blob
 
     TAccelerationParams AccelerationParams;
+    ui32 StickySlowDisksMask = 0;
 
     THistory History;
 
@@ -303,7 +304,11 @@ public:
         } else if (status == NKikimrProto::OK && FailedReadDisks) {
             FailedReadDisks -= TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), vdisk);
         }
-        Step(logCtx, outVGets, outVPuts, outGetResult);
+        if (StickySlowDisksMask) {
+            StepAroundSlowDisks(logCtx, StickySlowDisksMask, outVGets, outVPuts, outGetResult);
+        } else {
+            Step(logCtx, outVGets, outVPuts, outGetResult);
+        }
         History.AddVGetResult(std::move(vgetResult));
     }
 
@@ -331,22 +336,23 @@ public:
         Blackboard.InvalidatePartStates(orderNumber, situation);
     }
 
+    // Sticky acceleration changes only the choice of reads, so it is limited to the Gets that never write anything and
+    // do not need an answer from every disk.
+    bool IsStickyAccelerationEnabled() const {
+        return AccelerationParams.EnableStickyGetAcceleration && !MustRestoreFirst && !PhantomCheck && !ReplicationTarget;
+    }
+
+    // VDisks (by order number) to plan the reads around while handling VDisk replies. Empty mask means the usual planning.
+    void SetStickySlowDisks(ui32 slowDisksMask) {
+        StickySlowDisksMask = slowDisksMask;
+    }
+
     void AccelerateGet(TLogContext &logCtx, ui32 slowDisksMask,
             TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets,
             TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> &outVPuts) {
         TAutoPtr<TEvBlobStorage::TEvGetResult> outGetResult;
-        TBlackboard::EAccelerationMode prevMode = Blackboard.AccelerationMode;
-        Blackboard.AccelerationMode = TBlackboard::AccelerationModeSkipMarked;
-        for (auto it = Blackboard.BlobStates.begin(); it != Blackboard.BlobStates.end(); ++it) {
-            TStackVec<TBlobState::TDisk, TypicalDisksInSubring> &disks = it->second.Disks;
-            for (ui32 i = 0; i < disks.size(); ++i) {
-                TBlobState::TDisk &disk = disks[i];
-                disk.IsSlow = slowDisksMask & (1 << disk.OrderNumber);
-            }
-        }
         Blackboard.ChangeAll();
-        Step(logCtx, outVGets, outVPuts, outGetResult);
-        Blackboard.AccelerationMode = prevMode;
+        StepAroundSlowDisks(logCtx, slowDisksMask, outVGets, outVPuts, outGetResult);
         Y_ABORT_UNLESS(!outGetResult, "%s Unexpected get result in AccelerateGet, outGetResult# %s, DumpFullState# %s",
             RequestPrefix.data(), outGetResult->Print(false).c_str(), DumpFullState().c_str());
     }
@@ -397,6 +403,23 @@ protected:
                 PrepareReply(NKikimrProto::OK, "", logCtx, outGetResult);
                 return false;
         }
+    }
+
+    // The same as Step, but the plan excludes exactly the given disks instead of the ones predicted to be slow
+    bool StepAroundSlowDisks(TLogContext &logCtx, ui32 slowDisksMask,
+            TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> &outVGets,
+            TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> &outVPuts,
+            TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult) {
+        const TBlackboard::EAccelerationMode prevMode = Blackboard.AccelerationMode;
+        Blackboard.AccelerationMode = TBlackboard::AccelerationModeSkipMarked;
+        for (auto& [id, state] : Blackboard.BlobStates) {
+            for (TBlobState::TDisk& disk : state.Disks) {
+                disk.IsSlow = slowDisksMask & (1 << disk.OrderNumber);
+            }
+        }
+        const bool res = Step(logCtx, outVGets, outVPuts, outGetResult);
+        Blackboard.AccelerationMode = prevMode;
+        return res;
     }
 
     void PrepareRequests(TLogContext &logCtx,

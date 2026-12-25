@@ -393,6 +393,7 @@ namespace NKikimr::NStorage {
         TControlWrapper MaxNumOfSlowDisks;
         TControlWrapper MaxNumOfSlowDisksHDD;
         TControlWrapper MaxNumOfSlowDisksSSD;
+        TControlWrapper EnableStickyGetAcceleration;
 
         TControlWrapper LongRequestThresholdMs;
         TControlWrapper ReportingControllerBucketSize;

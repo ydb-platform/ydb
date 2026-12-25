@@ -145,10 +145,18 @@ bool PrepareExportBackup(
     }
     const auto& [info, itemIdx] = *exportItem;
     auto& item = info->Items.at(itemIdx);
-    if (item.WaitTxId != backupTxId || !MatchesExportBackupKind(*info, backup)) {
+    if (!MatchesExportBackupKind(*info, backup)) {
         return true;
     }
-    if (!info->IsWorking() || item.Issue) {
+    // Forget may already have reused WaitTxId for a drop. The route still
+    // identifies the backup, which must not start uploading after cancellation.
+    if (!info->IsWorking()) {
+        return false;
+    }
+    if (item.WaitTxId != backupTxId) {
+        return true;
+    }
+    if (item.Issue) {
         return false;
     }
 

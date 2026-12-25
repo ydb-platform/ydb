@@ -4018,6 +4018,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
             AllocateTxId = 0,
             Proposed,
             Subscribed,
+            DropFailed, // Recovery retries a rejected drop while its siblings are still pending.
         };
 
         TString SourcePathName;
@@ -4027,6 +4028,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
         EState State = EState::Waiting;
         ESubState SubState = ESubState::AllocateTxId;
+        ui32 DropRetries = 0;
         TTxId WaitTxId = InvalidTxId;
         TActorId SchemeUploader;
         TString Issue;
@@ -4070,6 +4072,8 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     TDeque<ui32> PendingItems;
     TDeque<ui32> PendingDropItems;
+    ui32 DropDirRetries = 0;
+    TString DropIssue; // Cleared when a new cleanup attempt starts.
 
     TSet<TActorId> Subscribers;
 
@@ -4078,6 +4082,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     TInstant StartTime = TInstant::Zero();
     TInstant EndTime = TInstant::Zero();
+    EState StateBeforeForget = EState::Invalid;
 
     TMaybe<TString> CancelRequestedBy;
 

@@ -697,27 +697,35 @@ public:
         context.OnComplete.ActivateTx(OperationId);
     }
 
-    bool CheckChecksumBackupProposal(
+    bool CheckBackupProposal(
         const TPath& path,
         bool internal,
         TProposeResponse& result,
         TProposeContext& context)
     {
         const auto& backup = Transaction.GetBackup();
-        if (!backup.GetComputeTableChecksum()) {
-            return true;
-        }
-        if (!internal || !path->IsTable() || (!backup.HasS3Settings() && !backup.HasFSSettings())) {
+        const bool checksum = backup.GetComputeTableChecksum();
+        if (checksum && (!internal || !path->IsTable() || (!backup.HasS3Settings() && !backup.HasFSSettings()))) {
             result.SetError(
                 NKikimrScheme::StatusInvalidParameter,
                 "Table checksum requires an internal row-table export to S3 or filesystem");
             return false;
         }
         const auto route = context.SS->TxIdToExport.find(OperationId.GetTxId());
+        // Direct backups have no export route. Reject late export requests
+        // before taking the path lock or creating any shard transactions.
+        if (!checksum && (!internal || route == context.SS->TxIdToExport.end())) {
+            return true;
+        }
         const auto exportInfo = route != context.SS->TxIdToExport.end()
             ? context.SS->Exports.Value(route->second.first, nullptr)
             : nullptr;
-        if (exportInfo && exportInfo->IsWorking() && exportInfo->ShouldComputeTableChecksum(route->second.second)) {
+        // While cancellation is still in progress the export waits for
+        // proposal replies and cancels accepted tasks through TTxCancelAck.
+        if (!checksum && exportInfo && exportInfo->IsCancelling()) {
+            return true;
+        }
+        if (exportInfo && exportInfo->IsWorking() && (!checksum || exportInfo->ShouldComputeTableChecksum(route->second.second))) {
             return true;
         }
         if (route != context.SS->TxIdToExport.end() && (!exportInfo || !exportInfo->IsCancelling())) {
@@ -789,7 +797,7 @@ public:
             }
         }
 
-        if (TxType == TTxState::TxBackup && !CheckChecksumBackupProposal(path, internal, *result, context)) {
+        if (TxType == TTxState::TxBackup && !CheckBackupProposal(path, internal, *result, context)) {
             return result;
         }
 

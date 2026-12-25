@@ -471,6 +471,16 @@ public:
         FillScheme(*itemType, *shardDesc.MutableScheme());
 
         const auto config = State_->Configuration->Snapshot();
+        const auto metricNameLabel = config->WriteMetricNameLabel.Get().GetOrElse(TString("name"));
+        YQL_ENSURE(shardDesc.GetClusterType() != NSo::NProto::CT_MONITORING || metricNameLabel == "name",
+            "solomon.WriteMetricNameLabel cannot change the metric name key for Cloud Monitoring");
+        if (shardDesc.GetClusterType() != NSo::NProto::CT_MONITORING) {
+            for (const auto& label : shardDesc.GetScheme().GetLabels()) {
+                YQL_ENSURE(label.GetKey() != metricNameLabel,
+                    "solomon.WriteMetricNameLabel conflicts with input label '" << metricNameLabel << "'");
+            }
+        }
+        shardDesc.SetMetricNameLabel(metricNameLabel);
         shardDesc.SetMaxRequestsInflight(config->WriteMaxRequestsInflight.Get().GetOrElse(NSo::NConstants::DefaultWriteMaxRequestsInflight));
         shardDesc.SetMaxPointsPerRequest(config->WriteMaxPointsPerRequest.Get().GetOrElse(NSo::NConstants::DefaultWriteMaxPointsPerRequest));
         YQL_ENSURE(shardDesc.GetMaxPointsPerRequest() >= static_cast<ui64>(shardDesc.GetScheme().SensorsSize()),

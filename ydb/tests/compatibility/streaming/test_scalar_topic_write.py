@@ -4,6 +4,7 @@ import logging
 import pytest
 import time
 
+from ydb.tests.compatibility.streaming.common import disabled_feature_flags
 from ydb.tests.library.compatibility.fixtures import (
     MixedClusterFixture,
     RestartToAnotherVersionFixture,
@@ -26,7 +27,7 @@ class ScalarTopicWriteTestBase:
             pytest.skip("Only available since 26-1")
 
         yield from super().setup_cluster(
-            disabled_feature_flags=["enable_drain_on_shutdown"],
+            disabled_feature_flags=disabled_feature_flags(self.versions),
             extra_feature_flags=[
                 "enable_external_data_sources",
                 "enable_topics_sql_io_operations",

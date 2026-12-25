@@ -7,6 +7,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
+from ydb.tests.compatibility.streaming.common import disabled_feature_flags
 from ydb.tests.fq.streaming_common.common import (
     MessageAcceptor,
     read_and_check_data,
@@ -28,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 
 class StreamingTestBase:
-    def setup_cluster(self, extra_feature_flags=(), **kwargs):
+    def setup_cluster(self, extra_feature_flags=(), extra_disabled_feature_flags=(), **kwargs):
         logger.debug(f"setup_cluster, versions {self.versions}")
 
         extra_feature_flags = [
@@ -45,11 +46,7 @@ class StreamingTestBase:
         os.environ["YDB_TEST_DEFAULT_CHECKPOINTING_PERIOD_MS"] = "200"
         os.environ["YDB_TEST_LEASE_DURATION_SEC"] = "15"
         yield from super().setup_cluster(
-            # 26.4 DataShards omit CreatedOn, which 27.1 KQP requires with WriteSeqNums.
-            # Keep this protocol disabled while checking streaming compatibility.
-            disabled_feature_flags=[
-                "enable_drain_on_shutdown",
-            ],
+            disabled_feature_flags=disabled_feature_flags(self.versions, extra=extra_disabled_feature_flags),
             extra_feature_flags=extra_feature_flags,
             additional_log_configs={
                 'KQP_COMPUTE': LogLevels.TRACE,
@@ -890,3 +887,179 @@ class TestExactlyOnceRolling(ExactlyOnceTestBase, RollingUpgradeAndDowngradeFixt
                 message = f"rolling-step-{step}"
                 self.write(message)
                 self.expect(message)
+
+
+class TextChangeTestBase(StreamingTestBase):
+    query_name = "my_queries/text_change"
+
+    @pytest.fixture(autouse=True)
+    def setup(self, request):
+        if min(self.versions) < (26, 4):
+            pytest.skip("Streaming query state recomputation is available since 26.4")
+        enabled = ["enable_streaming_query_state_recompute"]
+        disabled = []
+        # The hopping window start check defaults to off in 26.4 and on in 27.1.
+        if getattr(request, "param", None) == "legacy_hopping":
+            disabled.append("enable_hopping_window_start_check")
+        else:
+            enabled.append("enable_hopping_window_start_check")
+        yield from self.setup_cluster(
+            extra_feature_flags=enabled,
+            extra_disabled_feature_flags=disabled,
+            table_service_config={"enable_watermarks": True, "enable_watermarks_advanced": True},
+        )
+
+    @contextmanager
+    def running_query(self, *, windowed=False):
+        # Without an input consumer, only the query checkpoint records the read position.
+        self.create_objects(external=windowed, with_precompute=False)
+        self.query_path = f"{self.database_path}/{self.query_name}"
+        self.allowed = set()
+        if windowed:
+            self.base = int(time.time()) + 60
+            body = self.window_body(revision="old", width=3, aggregate="COUNT(*)")
+        else:
+            body = self.stateless_body(revision="old")
+        self.execute(f"CREATE STREAMING QUERY IF NOT EXISTS `{self.query_name}` AS DO BEGIN {body} END DO;")
+        try:
+            wait_zero_checkpoint(self.cluster, self.query_path)
+            yield
+        finally:
+            if self.driver is not None:
+                self.execute(f"DROP STREAMING QUERY IF EXISTS `{self.query_name}`;")
+
+    def write(self, messages):
+        with self.driver.topic_client.writer(self.input_topic, partition_id=0) as writer:
+            writer.write_with_ack(messages, timeout=60)
+
+    def expect(self, messages):
+        # Allow duplicate deliveries, but reject any unexpected combination of revision and payload.
+        self.allowed.update(messages)
+        missing = set(messages)
+        deadline = time.monotonic() + 120
+        with self.driver.topic_client.reader(self.output_topic, consumer=self.consumer_name) as reader:
+            while missing:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, f"Missing output: {sorted(missing)}"
+                try:
+                    batch = reader.receive_batch(timeout=remaining)
+                except TimeoutError:
+                    pytest.fail(f"Missing output: {sorted(missing)}")
+                if batch is None:
+                    continue
+                for message in batch.messages:
+                    data = message.data.decode()
+                    assert data in self.allowed, (data, self.allowed)
+                    missing.discard(data)
+                reader.commit_with_ack(batch, timeout=60)
+        wait_completed_checkpoints(self.cluster, self.query_path)
+
+    def stateless_body(self, revision):
+        return f'INSERT INTO {self.output_object} SELECT "{revision}:" || Data FROM {self.input_object};'
+
+    def window_body(self, revision, width, aggregate):
+        return f"""
+            $input = SELECT CAST(ts AS Timestamp) AS event_time, value FROM {self.input_object} WITH (
+                FORMAT = json_each_row, SCHEMA (ts Uint64 NOT NULL, value Uint64 NOT NULL),
+                WATERMARK = CAST(ts AS Timestamp) - Interval('PT5S'), WATERMARK_IDLE_TIMEOUT = "PT1H"
+            );
+            $windows = SELECT HOP_END() AS ts, {aggregate} AS result FROM $input WHERE value > 0
+                GROUP BY HoppingWindow(event_time, 'PT1S', 'PT{width}S');
+            INSERT INTO `{self.output_topic}`
+            SELECT Unwrap("{revision}:" || CAST(DateTime::ToSeconds(ts) - {self.base}u AS String)
+                || ":" || CAST(result AS String)) FROM $windows;
+        """
+
+    def event(self, second, value):
+        return json.dumps({"ts": (self.base + second) * 1_000_000, "value": value})
+
+    def timestamp(self, second):
+        return datetime.fromtimestamp(self.base + second, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    def checkpoint_windows(self):
+        # A zero advances the watermark to second 5 without contributing to the aggregates.
+        events = [self.event(second, value=second + 1) for second in range(10)]
+        self.write(events + [self.event(second=10, value=0)])
+        self.expect(messages=["old:1:1", "old:2:2", "old:3:3", "old:4:3", "old:5:3"])
+
+    def check_open_windows(self):
+        # The last sum combines a checkpointed event (10) with the first live one (11).
+        self.write(messages=[self.event(second=10, value=11), self.event(second=16, value=0)])
+        self.expect(messages=[f"new:{end}:{2 * end - 1}" for end in range(6, 12)])
+
+
+class TestTextChangeMixedCluster(TextChangeTestBase, MixedClusterFixture):
+    def test_replace_with_output_from(self):
+        with self.running_query(windowed=True):
+            self.checkpoint_windows()
+            cutoff = self.timestamp(second=3.5)
+            body = self.window_body(revision="new", width=2, aggregate="SUM(value)")
+            self.execute(f"""
+                CREATE OR REPLACE STREAMING QUERY `{self.query_name}` WITH (OUTPUT_FROM = Timestamp("{cutoff}"))
+                AS DO BEGIN {body} END DO;
+            """)
+            self.expect(messages=["new:4:7", "new:5:9"])
+            self.check_open_windows()
+
+
+class TestTextChangeRestart(TextChangeTestBase, RestartToAnotherVersionFixture):
+    def test_recompute_windows_from_previous_version(self):
+        with self.running_query(windowed=True):
+            self.checkpoint_windows()
+            # Keep the new version from superseding the old checkpoint before ALTER.
+            self.execute(f"ALTER STREAMING QUERY `{self.query_name}` SET (RUN = FALSE);")
+            self.change_cluster_version()
+            body = self.window_body(revision="new", width=2, aggregate="SUM(value)")
+            self.execute(f"ALTER STREAMING QUERY `{self.query_name}` SET (RUN = TRUE) AS DO BEGIN {body} END DO;")
+            # All three sums must be recovered before any new input arrives.
+            self.expect(messages=["new:3:5", "new:4:7", "new:5:9"])
+            self.check_open_windows()
+
+    @pytest.mark.parametrize("setup", ["legacy_hopping"], indirect=True)
+    def test_reject_unsafe_replay_then_recover_with_output_from(self):
+        with self.running_query(windowed=True):
+            self.checkpoint_windows()
+            self.execute(f"ALTER STREAMING QUERY `{self.query_name}` SET (RUN = FALSE);")
+            self.config.yaml_config["feature_flags"]["enable_hopping_window_start_check"] = True
+            self.change_cluster_version()
+            body = self.window_body(revision="new", width=2, aggregate="SUM(value)")
+            with pytest.raises(ydb.BadRequest, match="Hopping minimum window start checking is not enabled"):
+                self.execute(f"ALTER STREAMING QUERY `{self.query_name}` SET (RUN = TRUE) AS DO BEGIN {body} END DO;")
+
+            # Retry the new text from the first unpublished window, without relying on the failed start's settings.
+            cutoff = self.timestamp(second=6)
+            self.execute(f"""
+                ALTER STREAMING QUERY `{self.query_name}` SET (RUN = TRUE, OUTPUT_FROM = Timestamp("{cutoff}"))
+                AS DO BEGIN {body} END DO;
+            """)
+            self.check_open_windows()
+
+    def test_resume_pending_text_change_from_previous_version(self):
+        with self.running_query():
+            self.write(messages=["checkpointed"])
+            self.expect(messages=["old:checkpointed"])
+            body = self.stateless_body(revision="new")
+            self.execute(f"ALTER STREAMING QUERY `{self.query_name}` SET (RUN = FALSE) AS DO BEGIN {body} END DO;")
+            # A settings-only ALTER while stopped must preserve the pending text and its read position.
+            self.execute(f'ALTER STREAMING QUERY `{self.query_name}` SET (CHECKPOINT_INTERVAL = "PT1S");')
+            self.write(messages=["pending"])
+            self.change_cluster_version()
+            self.execute(f"ALTER STREAMING QUERY `{self.query_name}` SET (RUN = TRUE);")
+            self.write(messages=["live"])
+            self.expect(messages=["new:pending", "new:live"])
+
+
+class TestTextChangeRolling(TextChangeTestBase, RollingUpgradeAndDowngradeFixture):
+    def test_change_during_upgrade_and_downgrade(self):
+        with self.running_query():
+            nodes = len(self.cluster.nodes) + len(self.cluster.slots)
+            revision = "old"
+            for step, _ in enumerate(self.roll()):
+                # The first mixed cluster in each direction must accept a live text change without FORCE.
+                if step == 1 or step == nodes + 1:
+                    revision, operation = ("up", "ALTER") if step == 1 else ("down", "CREATE OR REPLACE")
+                    body = self.stateless_body(revision)
+                    self.execute(f"{operation} STREAMING QUERY `{self.query_name}` AS DO BEGIN {body} END DO;")
+                message = f"step-{step}"
+                self.write(messages=[message])
+                self.expect(messages=[f"{revision}:{message}"])

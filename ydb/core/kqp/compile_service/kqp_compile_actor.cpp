@@ -153,7 +153,7 @@ public:
         // ANALYZE scans use UDAF factories unsupported by new RBO. Select the
         // YQL optimizer on their first attempt, as well as on fallback retries.
         config->SetEnableNewRBO(EnableNewRBO);
-        if (EnableNewRBO) {
+        if (EnableNewRBO && tableServiceConfig.GetQueryReplayVersion() == TTableServiceConfig::V2) {
             config->ReplayOutput = std::make_shared<NKikimrKqp::TQueryReplay>();
         }
 
@@ -529,13 +529,77 @@ private:
             return;
         }
 
+        const bool writeV2 = TableServiceConfig.GetQueryReplayVersion() == TTableServiceConfig::V2;
+        const auto createdAt = TlsActivationContext->ActorSystem()->Timestamp().Seconds();
+        auto collectedSchemeData = Gateway->GetCollectedSchemeData();
+        if (!writeV2 || CollectFullDiagnostics) {
+            BuildReplayJson(queryPlan, collectedSchemeData, createdAt, /*writeV1=*/!writeV2);
+        }
+        if (writeV2) {
+            BuildReplayProto(queryPlan, std::move(collectedSchemeData), createdAt);
+        }
+        YDB_LOG_DEBUG("Built the replay message", {"selfId", SelfId()}, {"bytes", ReplayMessage->size()});
+    }
+
+    void BuildReplayJson(const TString& queryPlan, const TVector<NKikimrKqp::TKqpTableMetadataProto>& collectedSchemeData,
+                         ui64 createdAt, bool writeV1) {
+        NJson::TJsonValue replayMessage(NJson::JSON_MAP);
+
+        replayMessage.InsertValue("query_id", Uid);
+        replayMessage.InsertValue("version", "1.0");
+        NJson::TJsonValue queryParameterTypes(NJson::JSON_MAP);
+        if (QueryId.QueryParameterTypes()) {
+            for (const auto& [paramName, paramType] : *QueryId.QueryParameterTypes()) {
+                queryParameterTypes[paramName] = Base64Encode(paramType.SerializeAsString());
+            }
+        }
+        replayMessage.InsertValue("query_parameter_types", std::move(queryParameterTypes));
+        replayMessage.InsertValue("created_at", ToString(createdAt));
+        // Keep the field for compatibility with existing query replay datasets.
+        replayMessage.InsertValue("query_syntax", "1");
+        replayMessage.InsertValue("query_database", QueryId.Database());
+        replayMessage.InsertValue("query_cluster", QueryId.Cluster());
+        replayMessage.InsertValue("query_type", ToString(QueryId.Settings().QueryType));
+
+        if (CollectFullDiagnostics) {
+            NJson::TJsonValue tablesMetaUserView(NJson::JSON_ARRAY);
+            for (const auto& proto : collectedSchemeData) {
+                tablesMetaUserView.AppendValue(NProtobufJson::Proto2Json(proto));
+            }
+
+            replayMessage.InsertValue("table_metadata", tablesMetaUserView);
+            replayMessage.InsertValue("table_meta_serialization_type", EMetaSerializationType::Json);
+
+            ReplayMessageUserView = NJson::WriteJson(replayMessage, /*formatOutput*/ false);
+        }
+
+        if (!writeV1) {
+            return;
+        }
+
+        NJson::TJsonValue tablesMeta(NJson::JSON_ARRAY);
+        for (const auto& proto : collectedSchemeData) {
+            tablesMeta.AppendValue(Base64Encode(proto.SerializeAsString()));
+        }
+        replayMessage.InsertValue("query_plan", queryPlan);
+        replayMessage.InsertValue("query_text", EscapeC(QueryId.Text()));
+        replayMessage.InsertValue("table_metadata", TString(NJson::WriteJson(tablesMeta, false)));
+        replayMessage.InsertValue("table_meta_serialization_type", EMetaSerializationType::EncodedProto);
+
+        GUCSettings->ExportToJson(replayMessage);
+
+        ReplayMessage = NJson::WriteJson(replayMessage, /*formatOutput*/ false);
+    }
+
+    void BuildReplayProto(const TString& queryPlan, TVector<NKikimrKqp::TKqpTableMetadataProto>&& collectedSchemeData,
+                          ui64 createdAt) {
         NKikimrKqp::TQueryReplay replay;
         if (Config->GetEnableNewRBO() && Config->ReplayOutput) {
             replay.Swap(Config->ReplayOutput.get());
         }
         replay.SetFormatVersion(NKikimrKqp::TQueryReplay::V2);
         replay.SetQueryId(Uid);
-        replay.SetCreatedAtSeconds(TlsActivationContext->ActorSystem()->Timestamp().Seconds());
+        replay.SetCreatedAtSeconds(createdAt);
         replay.SetQuerySyntax(1); // Retain the syntax marker used in existing replay datasets.
         replay.SetQueryDatabase(TString(QueryId.Database()));
         replay.SetQueryCluster(TString(QueryId.Cluster()));
@@ -551,36 +615,11 @@ private:
                 (*replay.MutableQueryParameterTypes())[name] = type;
             }
         }
-        for (auto& table : Gateway->GetCollectedSchemeData()) {
+        for (auto& table : collectedSchemeData) {
             *replay.AddTableMetadata() = std::move(table);
         }
 
-        if (CollectFullDiagnostics) {
-            // The public diagnostics view has its own JSON contract and excludes SQL, plan and GUCs.
-            NJson::TJsonValue view(NJson::JSON_MAP);
-            view["query_id"] = replay.GetQueryId();
-            view["version"] = "1.0";
-            view["created_at"] = ToString(replay.GetCreatedAtSeconds());
-            view["query_syntax"] = ToString(replay.GetQuerySyntax());
-            view["query_database"] = replay.GetQueryDatabase();
-            view["query_cluster"] = replay.GetQueryCluster();
-            view["query_type"] = ToString(replay.GetQueryType());
-            auto& types = view["query_parameter_types"];
-            types.SetType(NJson::JSON_MAP);
-            for (const auto& [name, type] : replay.GetQueryParameterTypes()) {
-                types[name] = Base64Encode(type.SerializeAsString());
-            }
-            auto& tables = view["table_metadata"];
-            tables.SetType(NJson::JSON_ARRAY);
-            for (const auto& table : replay.GetTableMetadata()) {
-                tables.AppendValue(NProtobufJson::Proto2Json(table));
-            }
-            view.InsertValue("table_meta_serialization_type", EMetaSerializationType::Json);
-            ReplayMessageUserView = NJson::WriteJson(view, /*formatOutput*/ false);
-        }
-
         ReplayMessage = replay.SerializeAsString();
-        YDB_LOG_DEBUG("Built the replay message", {"selfId", SelfId()}, {"bytes", ReplayMessage->size()});
     }
 
     void Reply(TOptimizerCacheOutput cacheOutput = {}, std::optional<TString> preCboSnapshot = std::nullopt) {
@@ -932,7 +971,7 @@ private:
     TIntrusivePtr<IKqpHost::IAsyncQueryResult> AsyncCompileResult;
     TIntrusivePtr<IKqpHost::IAsyncSplitResult> AsyncSplitResult;
     std::shared_ptr<TKqpCompileResult> KqpCompileResult;
-    std::optional<TString> ReplayMessage;  // Serialized TQueryReplay for the log backend.
+    std::optional<TString> ReplayMessage;  // V1 JSON or V2 protobuf for the log backend.
     std::optional<TString> ReplayMessageUserView;  // here metadata is part of json - full readable json for diagnostics
 
     TIntrusivePtr<TUserRequestContext> UserRequestContext;

@@ -692,11 +692,6 @@ message TTableServiceConfig {
     // Let the legacy optimizer execute ANY inside block and scalar hash joins.
     optional bool EnableHashJoinAny = 165 [default = true, (InvalidateCompileCache) = true];
 
-    // Client query compilation, column expression validation and cache warmup have separate
-    // concurrency limits. All three can run at once and share the user pool, so the KQP
-    // compile service also limits the total number of active workers per node.
-    // Zero uses max(CompileMaxActiveRequests + ColumnExpressionValidationConfig.MaxActiveRequests,
-    // CompileCacheWarmupConfig.MaxConcurrentCompilations) after resolving the warmup limit.
-    // Lowering the limit lets running workers finish.
+    // Shared per-node limit. Zero uses max(client slots + validation slots, warmup slots).
     optional uint32 CompileMaxActiveTasks = 166 [default = 0, (InvalidateCompileCache) = false];
 };

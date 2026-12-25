@@ -960,6 +960,13 @@ private:
                 break;
             }
         }
+
+        // A small per-lookup batch lets a limit stop the input early. When few fetched rows pass the filter,
+        // doubling it after each full batch bounds the extra fetch rounds by log2 of the input size.
+        if (MaxRowsProcessingOverride && fetchCount >= MaxRowsProcessing) {
+            const size_t cap = std::max<size_t>(MaxRowsProcessingStreamLookup(), MaxRowsProcessingOverride);
+            MaxRowsProcessing = std::min(MaxRowsProcessing * 2, cap);
+        }
     }
 
     void ProcessInputRows() {

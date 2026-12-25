@@ -4,6 +4,7 @@
 #include <ydb/core/kqp/ut/olap/helpers/writer.h>
 #include <ydb/core/kqp/ut/olap/helpers/test_case.h>
 #include <ydb/core/kqp/common/events/events.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/core/kqp/common/simple/query_id.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/common/simple/settings.h>
@@ -3182,6 +3183,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             .AddNullableColumn("payload", EPrimitiveType::String)
             .SetPrimaryKeyColumn("id")
             .AddSecondaryIndex(NYdb::NTable::TIndexDescription("idx_doc_line", EIndexType::GlobalSync, {"doc", "line"}, {}, {indexSettings}))
+            .AddSecondaryIndex(NYdb::NTable::TIndexDescription("idx_doc_line_async", EIndexType::GlobalAsync, {"doc", "line"}, {}))
             .Build();
         auto createResult = session.CreateTable("/Root/moves", std::move(table)).GetValueSync();
         UNIT_ASSERT_C(createResult.IsSuccess(), createResult.GetIssues().ToString());
@@ -3274,9 +3276,66 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         const TString joinAst{*joinExplained.GetStats()->GetAst()};
         UNIT_ASSERT_C(joinAst.Contains("LookupJoinRows"), "expected a lookup join: " << joinAst);
         UNIT_ASSERT_C(!joinAst.Contains("KeepRowsOrder"), "lookup join without a sort must stay unordered: " << joinAst);
+        UNIT_ASSERT_C(!joinAst.Contains("MaxRowsProcessing"), "lookup join without a limit keeps the node batch: " << joinAst);
         const auto joinResult = querySession.ExecuteQuery(joinQuery, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_C(joinResult.IsSuccess(), joinResult.GetIssues().ToString());
         CompareYson("[[20u]]", FormatResultSetYson(joinResult.GetResultSet(0)));
+
+        const auto explainAst = [&](const TString& query) {
+            const auto explained = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_C(explained.IsSuccess() && explained.GetStats() && explained.GetStats()->GetAst(),
+                query << ": " << explained.GetIssues().ToString());
+            return TString{*explained.GetStats()->GetAst()};
+        };
+        const TString pragmas = TStringBuilder() << "PRAGMA YqlSelect = \x27" << "force\x27; "
+            << "PRAGMA ydb.CostBasedOptimizationLevel = \"4\"; "
+            << "PRAGMA ydb.OptOrderedIndexLookupStream = \"true\"; ";
+
+        // An asynchronous index may lag behind the main table that supplies the sort column, so the top sort stays.
+        const TString asyncQuery = pragmas + "select line, payload from `/Root/moves` view idx_doc_line_async "
+            "where doc = 1 and line > 10 and flag = 1 order by line limit 5;";
+        const TString asyncAst = explainAst(asyncQuery);
+        UNIT_ASSERT_C(!asyncAst.Contains("KeepRowsOrder"), asyncQuery << ": " << asyncAst);
+        UNIT_ASSERT_C(!asyncAst.Contains("MaxRowsProcessing"), asyncQuery << ": " << asyncAst);
+
+        // The batch is twice the limit, clamped before doubling, so a huge limit cannot wrap it to zero.
+        const TString hugeLimitQuery = pragmas + "select line, payload from `/Root/moves` view idx_doc_line "
+            "where doc = 1 and line > 10 and flag = 1 order by line limit 9223372036854775808ul;";
+        const TString hugeLimitAst = explainAst(hugeLimitQuery);
+        UNIT_ASSERT_C(hugeLimitAst.Contains("KeepRowsOrder"), hugeLimitQuery << ": " << hugeLimitAst);
+        UNIT_ASSERT_C(hugeLimitAst.Contains("'('\"MaxRowsProcessing\" '\"65536\")"), hugeLimitQuery << ": " << hugeLimitAst);
+
+        // Document 2 has 5000 lines in one index shard and one main-table shard; every 500th line has flag 1.
+        // LIMIT 2 needs lines up to 1000: batches of 100, 200, 400, 800 input rows cover them, so the lookup
+        // stops well before the 5000 keys and the matches beyond the first batch still come in order.
+        TStringBuilder upsertDoc2;
+        upsertDoc2 << "UPSERT INTO `/Root/moves` (id, doc, line, flag, payload) VALUES ";
+        for (i64 line = 1; line <= 5000; ++line) {
+            upsertDoc2 << (line > 1 ? ", " : "") << "(" << 1000 + line << ", 2, " << line << ", " << (line % 500 == 0 ? 1 : 0)
+                << ", \"q" << line << "\")";
+        }
+        const auto doc2Result = upsertSession.ExecuteQuery(upsertDoc2, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(doc2Result.IsSuccess(), doc2Result.GetIssues().ToString());
+
+        const TString sparseQuery = pragmas + "select line, payload from `/Root/moves` view idx_doc_line "
+            "where doc = 2 and line > 0 and flag = 1 order by line limit 2;";
+        const TString sparseAst = explainAst(sparseQuery);
+        UNIT_ASSERT_C(sparseAst.Contains("'('\"MaxRowsProcessing\" '\"100\")"), sparseQuery << ": " << sparseAst);
+        const auto sparseResult = querySession.ExecuteQuery(sparseQuery, NYdb::NQuery::TTxControl::NoTx(),
+            NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).ExtractValueSync();
+        UNIT_ASSERT_C(sparseResult.IsSuccess(), sparseResult.GetIssues().ToString());
+        CompareYson("[[[500];[\"q500\"]];[[1000];[\"q1000\"]]]", FormatResultSetYson(sparseResult.GetResultSet(0)));
+        ui64 mainReads = 0;
+        const auto& sparseStats = NYdb::TProtoAccessor::GetProto(*sparseResult.GetStats());
+        for (const auto& phase : sparseStats.query_phases()) {
+            for (const auto& access : phase.table_access()) {
+                if (access.name() == "/Root/moves") {
+                    mainReads += access.reads().rows();
+                }
+            }
+        }
+        UNIT_ASSERT_C(mainReads >= 1000 && mainReads < 5000, sparseQuery << ": main table rows read " << mainReads);
     }
 
 }

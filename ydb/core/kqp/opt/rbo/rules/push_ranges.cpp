@@ -1117,7 +1117,9 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         ESortDir orderedStreamDir = ESortDir::None;
         const bool orderedStreamEnabled = kqpCtx.Config->OptOrderedIndexLookupStream.Get().GetOrElse(false)
             || kqpCtx.Config->OrderPreservingLookupJoinEnabled();
-        if (!lookupConjuncts.empty() && top && orderedStreamEnabled
+        // The sort column comes from the main table, so a lagging asynchronous index could emit it out of order.
+        const auto* lookupIndex = FindIndexByImplTable(mainMeta, lookupIndexMeta->Name);
+        if (!lookupConjuncts.empty() && top && orderedStreamEnabled && lookupIndex && IsSyncSecondaryIndex(*lookupIndex)
             && CanEvaluateRowReadLimit(*top->Sort.LimitCond) && rangeInfo && rangeInfo->ExpectedMaxRanges
             && *rangeInfo->ExpectedMaxRanges == 1) {
 
@@ -1187,7 +1189,8 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
             joinLookup->KeepRowsOrder = true;
             if (const auto count = TExprBase(top->Sort.LimitCond->GetExpressionBody()).Maybe<TCoUint64>()) {
                 const ui64 limit = FromString<ui64>(count.Cast().Literal().Value());
-                joinLookup->MaxRowsProcessing = std::clamp<ui64>(2 * limit, 100, 65536);
+                // Clamp before doubling: 2 * limit wraps for limits from 2^63.
+                joinLookup->MaxRowsProcessing = 2 * std::clamp<ui64>(limit, 50, 32768);
             }
             auto lookupJoin = MakeIntrusive<TOpIndexLookupJoin>(std::move(joinLookup), read->Pos, "Inner", TJoinIUs{});
             lookupJoin->SatisfiesTopSort = &top->Sort;

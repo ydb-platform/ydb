@@ -348,7 +348,7 @@ private:
                 AddResponse(
                     currentRequest,
                     currentResponse,
-                    ToMessageId(message.MessageId.value()),
+                    ToMessageId(message.MessageId.value(), response->TopicIdentity),
                     message.MessageId->Offset // TODO: как быть с несколькими партициями?
                 );
             } else {

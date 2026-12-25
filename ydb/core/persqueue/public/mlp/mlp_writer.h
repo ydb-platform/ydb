@@ -51,6 +51,7 @@ private:
     TActorId ChildActorId;
 
     TIntrusiveConstPtr<NSchemeCache::TSchemeCacheNavigate::TPQGroupInfo> TopicInfo;
+    TTopicIdentity TopicIdentity;
 
     size_t PendingRequests = 0;
 

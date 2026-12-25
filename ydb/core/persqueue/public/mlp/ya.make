@@ -7,6 +7,7 @@ SRCS(
     mlp_reader.cpp
     mlp_writer.cpp
     mlp.cpp
+    topic_identity.cpp
 )
 
 PEERDIR(

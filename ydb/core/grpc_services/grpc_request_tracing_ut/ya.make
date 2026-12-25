@@ -5,6 +5,7 @@ SIZE(MEDIUM)
 PEERDIR(
     ydb/core/path_aliasing
     ydb/core/testlib/default
+    ydb/core/testlib/grpc_request
 )
 
 YQL_LAST_ABI_VERSION()

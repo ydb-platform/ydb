@@ -25,11 +25,15 @@ DEPENDS(
 )
 
 PEERDIR(
+    contrib/python/grpcio
     contrib/python/psutil
+    ydb/public/api/grpc
+    ydb/public/api/protos
     ydb/tests/library
     ydb/tests/library/fixtures
     ydb/tests/oss/ydb_sdk_import
     ydb/public/sdk/python
+    yql/essentials/public/issue/protos
 )
 
 IF (SANITIZER_TYPE)

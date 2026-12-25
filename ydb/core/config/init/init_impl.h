@@ -6,6 +6,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/config/config.h>
 
+#include <ydb/core/base/iam_config.h>
 #include <ydb/core/base/location.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/driver_lib/run/config.h>
@@ -14,6 +15,7 @@
 #include <ydb/core/protos/feature_flags.pb.h>
 #include <ydb/core/protos/node_broker.pb.h>
 #include <ydb/core/protos/alloc.pb.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/resource_broker.pb.h>
 #include <ydb/core/protos/http_config.pb.h>
 #include <ydb/core/protos/local.pb.h>
@@ -1321,6 +1323,12 @@ public:
         Option("incrhuge-file", TCfg::TIncrHugeConfigFieldTag{});
         Option("alloc-file", TCfg::TAllocatorConfigFieldTag{});
         Option("fq-file", TCfg::TFederatedQueryConfigFieldTag{});
+        if (AppConfig.GetAuthConfig().GetTokenManager().HasIamDelegation() &&
+            !AppConfig.GetReplicationConfig().HasIamServiceControl() && BaseConfig.GetReplicationConfig().HasIamServiceControl())
+        {
+            NIamDelegation::FillMissingIamDelegationSettingsFromReplication(BaseConfig.GetReplicationConfig(),
+                *AppConfig.MutableAuthConfig()->MutableTokenManager()->MutableIamDelegation());
+        }
         Option(nullptr, TCfg::TTracingConfigFieldTag{});
         Option(nullptr, TCfg::TFailureInjectionConfigFieldTag{});
 

@@ -209,6 +209,7 @@ struct TKikimrEvents : TEvents {
         ES_DEPRECATED_4286 = 4286,
         ES_REASSIGN_TABLETS = 4287,
         ES_HNSW_CACHE = 4288,
+        ES_IAM_DELEGATION = 4289,
     };
 };
 

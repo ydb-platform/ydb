@@ -9,7 +9,9 @@ namespace NKikimr::NPQ {
 
 std::vector<TYmqQuotas::TResponse> TYmqQuotas::Request(const TRequest& request, TInstant now) {
     if (request.Resource == NKikimrPQ::YMQ_QUOTA_RESOURCE_UNSPECIFIED) {
-        return {{.Recipient = request.Sender, .Cookie = request.Cookie, .Resource = request.Resource, .Amount = 0}};
+        // A resource of a newer version. The node uses its local limit if there is no answer,
+        // and an answer with zero would mean that the quota is exhausted.
+        return {};
     }
 
     auto [it, inserted] = Buckets.try_emplace(request.Resource);

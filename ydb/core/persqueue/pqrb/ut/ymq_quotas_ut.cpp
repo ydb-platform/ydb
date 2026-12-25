@@ -146,9 +146,28 @@ Y_UNIT_TEST(ZeroRateAndUnknownResource) {
     UNIT_ASSERT_VALUES_EQUAL(responses.size(), 1);
     UNIT_ASSERT_VALUES_EQUAL(responses[0].Amount, 0);
 
-    const auto unknown = quotas.Request({.Sender = Node(1), .Rate = 10, .Amount = 1}, now);
-    UNIT_ASSERT_VALUES_EQUAL(unknown.size(), 1);
-    UNIT_ASSERT_VALUES_EQUAL(unknown[0].Amount, 0);
+    UNIT_ASSERT(quotas.Request({.Sender = Node(1), .Rate = 10, .Amount = 1}, now).empty());
+    UNIT_ASSERT(!quotas.GetNextProcessTime());
+}
+
+Y_UNIT_TEST(BalancerDoesNotAnswerForResourceOfNewerVersion) {
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(10000);
+
+    auto request = MakeHolder<TEvPQ::TEvYmqQuotaRequest>();
+    // Resource = 99, Rate = 10, Amount = 1
+    UNIT_ASSERT(request->Record.ParseFromString(TString("\x08\x63\x10\x0a\x18\x01", 6)));
+    UNIT_ASSERT_EQUAL(request->Record.GetResource(), NKikimrPQ::YMQ_QUOTA_RESOURCE_UNSPECIFIED);
+    UNIT_ASSERT_VALUES_EQUAL(request->Record.GetRate(), 10);
+    tc.Runtime->SendToPipe(tc.BalancerTabletId, tc.Edge, request.Release(), 0, GetPipeConfigWithRetries());
+    UNIT_ASSERT(!tc.Runtime->GrabEdgeEvent<TEvPQ::TEvYmqQuotaResponse>(TDuration::Seconds(1)));
+
+    // the known resources still work
+    tc.Runtime->SendToPipe(tc.BalancerTabletId, tc.Edge, new TEvPQ::TEvYmqQuotaRequest(Send, 10, 1), 0, GetPipeConfigWithRetries());
+    const auto response = tc.Runtime->GrabEdgeEvent<TEvPQ::TEvYmqQuotaResponse>(TDuration::Seconds(10));
+    UNIT_ASSERT(response);
+    UNIT_ASSERT_VALUES_EQUAL(response->Record.GetAmount(), 1);
 }
 
 Y_UNIT_TEST(BalancerAnswers) {

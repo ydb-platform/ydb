@@ -27,15 +27,11 @@ The client must set a transport timeout for each query. This value lets you dete
 
 If the network stops delivering packets during a long-running query, the client may wait until the [transport timeout](#transport) expires. To detect the failure sooner, gRPC checks the connection using HTTP/2 PING frames. The peer can acknowledge a PING even if the query has stalled. Always set a query deadline, even with keepalive enabled.
 
-With the default Go SDK settings, gRPC sends a PING after 10 seconds without receiving data on the connection. If it receives nothing from the server for another 10 seconds, gRPC closes the connection. If the connection fails with only 5 seconds left before the query deadline, the client may stop waiting before gRPC sends the PING.
+The Go SDK enables keepalive by default. After 10 seconds without receiving data on the connection, gRPC sends a PING. If it receives nothing from the server for another 10 seconds, gRPC closes the connection.
 
-{% cut "How to measure the time it takes to detect a broken connection" %}
+Suppose a query has a one-minute deadline and the network stops delivering packets just after the client receives the first batch of results. Reading the next batch may fail with an `Unavailable` error about 20 seconds later. If the connection fails with only 5 seconds left before the query deadline, the client may stop waiting before gRPC sends the PING.
 
-1. In a test environment, use `session.Query` in the Go SDK to run a query that returns results in batches. Set a one-minute deadline.
-2. As soon as you receive the first batch, start dropping incoming data on that connection without closing it. Continue reading the results.
-3. Inside the `db.Query().Do` callback, measure the time from the last batch to the first read error. With the default settings, expect an `Unavailable` error after about 20 seconds. The `Do` call itself may take longer if the SDK retries the query.
-
-{% endcut %}
+To exclude time spent on retries, measure the time from the last batch to the first read error inside the `db.Query().Do` callback.
 
 Keep the defaults if the detection time meets your needs. Shorter intervals generate more traffic. If the PING timeout is too short, a temporary network delay can cause gRPC to close a healthy connection.
 
@@ -61,7 +57,9 @@ ydb.With(config.WithGrpcOptions(grpc.WithKeepaliveParams(keepalive.ClientParamet
 })))
 ```
 
-If the network stops delivering packets, gRPC detects the failure about 70 seconds after the client last received data. With a one-minute deadline, the client stops waiting sooner.
+With `PermitWithoutStream: false`, gRPC sends keepalive PINGs only during active calls. An open `AttachSession` stream for a pooled session counts as an active call even between SQL queries.
+
+If a call remains active and the network stops delivering packets, gRPC detects the failure about 70 seconds after the client last received data. With a one-minute deadline, the client stops waiting sooner.
 
 {% endcut %}
 

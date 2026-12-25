@@ -1,10 +1,12 @@
 #include "kqp_run_script_actor.h"
 #include "kqp_run_script_actor_impl.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/fq/libs/common/util.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/events/script_executions.h>
 #include <ydb/core/kqp/common/kqp_timeouts.h>
+#include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
@@ -21,8 +23,12 @@
 #include <ydb/library/yql/providers/pq/proto/dq_io.pb.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
+#include <util/generic/algorithm.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/string.h>
 #include <util/string/builder.h>
+#include <yql/essentials/minikql/mkql_node_serialization.h>
+#include <yql/essentials/minikql/mkql_node_visitor.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 
@@ -32,6 +38,47 @@
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_EXECUTER
 
 namespace NKikimr::NKqp {
+
+bool CanRunSavedGraphWithoutPg(const NKikimrKqp::TQueryPhysicalGraph& graph) {
+    if (graph.GetCompiledWithPgCompatibilityDisabled()) {
+        return true;
+    }
+
+    THashSet<TStringBuf> checkedPrograms;
+    const auto hasPg = [&](const auto& program) {
+        const auto& raw = program.GetRaw();
+        if (raw.empty() || !checkedPrograms.insert(raw).second) {
+            return false;
+        }
+
+        NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+        NMiniKQL::TTypeEnvironment env(alloc);
+        const auto root = NMiniKQL::DeserializeRuntimeNode(raw, env);
+        NMiniKQL::TExploringNodeVisitor visitor;
+        visitor.Walk(root.GetNode(), env);
+        return AnyOf(visitor.GetNodes(), [](const NMiniKQL::TNode* node) {
+            const auto* type = node->GetType();
+            if (type->IsType()) {
+                return static_cast<const NMiniKQL::TType*>(node)->IsPg();
+            }
+            return type->IsCallable() && IsPgCallable(static_cast<const NMiniKQL::TCallableType*>(type)->GetName());
+        });
+    };
+
+    for (const auto& tx : graph.GetPreparedQuery().GetPhysicalQuery().GetTransactions()) {
+        for (const auto& stage : tx.GetStages()) {
+            if (hasPg(stage.GetProgram())) {
+                return false;
+            }
+        }
+    }
+    for (const auto& task : graph.GetTasks()) {
+        if (hasPg(task.GetDqTask().GetProgram())) {
+            return false;
+        }
+    }
+    return true;
+}
 
 namespace {
 
@@ -157,6 +204,18 @@ private:
                 {"logPrefix", LogPrefix()});
             Finish();   // Continue finishing
             return;
+        }
+
+        // Explicit starts choose the policy before creating the execution. A retry
+        // chooses it after acquiring its lease, before creating a session.
+        const auto& physicalGraph = QueryRequest->GetQueryPhysicalGraph();
+        if (physicalGraph && !QueryRequest->DisablePgCompatibility.has_value()) {
+            const bool disablePgCompatibility = AppData()->FeatureFlags.GetDisablePgCompatibility();
+            QueryRequest->DisablePgCompatibility = disablePgCompatibility;
+            if (disablePgCompatibility && !CanRunSavedGraphWithoutPg(*physicalGraph)) {
+                Finish(Ydb::StatusIds::UNSUPPORTED, "PostgreSQL compatibility is disabled for the saved plan");
+                return;
+            }
         }
 
         YDB_LOG_INFO_CTX(TActivationContext::AsActorContext(), "Script execution metadata saved, creating new session",

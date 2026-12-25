@@ -623,7 +623,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
         UNIT_ASSERT_VALUES_EQUAL(GetUncommittedUploadsCount(writeBucket), 0);
     }
 
-    Y_UNIT_TEST_F(RestoreScriptPhysicalGraphOnRetryWithCheckpoints, TStreamingTestFixture) {
+    Y_UNIT_TEST_TWIN_F(RestoreScriptPhysicalGraphOnRetryWithCheckpoints, UsesPg, TStreamingTestFixture) {
         SetupAppConfig().MutableFeatureFlags()->SetDisablePgCompatibility(false);
         const auto pqGateway = SetupMockPqGateway();
 
@@ -637,7 +637,8 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
 
         auto& runtime = GetRuntime();
         const TString checkpointId = CreateGuidAsString();
-        const auto& [executionId, operationId] = ExecScriptNative(fmt::format(R"(
+        const auto& [executionId, operationId] = ExecScriptNative(
+            fmt::format(R"(
                 $input = SELECT key, value FROM `{source}`.`{input_topic}` WITH (
                     STREAMING = "TRUE",
                     FORMAT = "json_each_row",
@@ -647,8 +648,9 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
                     )
                 );
                 INSERT INTO `{source}`.`{output_topic}`
-                    SELECT key || value FROM $input;)", "source"_a = sourceName, "input_topic"_a = inputTopicName,
-                                                                      "output_topic"_a = outputTopicName),
+                    SELECT key || value FROM $input WHERE {predicate};)", "source"_a = sourceName, "input_topic"_a = inputTopicName,
+                "output_topic"_a = outputTopicName,
+                "predicate"_a = UsesPg ? "(FromPg(Pg::abs(ToPg(CAST(Length(value) AS Int32)))) ?? 0) > 0" : "Length(value) > 0"),
             { .SaveState = true, .RetryMapping = CreateRetryMapping({ Ydb::StatusIds::BAD_REQUEST }), .CheckpointId = checkpointId });
 
         ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
@@ -678,6 +680,14 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
         flags.SetDisablePgCompatibility(true);
         runtime.GetAppData().UpdateRuntimeFlags(flags);
         readSession->AddCloseSessionEvent(EStatus::UNAVAILABLE, { NIssue::TIssue("Test pq session failure") });
+
+        if constexpr (UsesPg) {
+            const auto operation = WaitScriptExecution(operationId, EExecStatus::Failed);
+            UNIT_ASSERT_VALUES_EQUAL(operation.Status().GetStatus(), EStatus::UNSUPPORTED);
+            UNIT_ASSERT_STRING_CONTAINS(operation.Status().GetIssues().ToString(), "PostgreSQL compatibility is disabled");
+            UNIT_ASSERT(LoadPhysicalGraph(executionId).GetZeroCheckpointSaved());
+            return;
+        }
 
         WaitScriptExecution(operationId, EExecStatus::Failed, true);
         WaitCheckpointUpdate(checkpointId);

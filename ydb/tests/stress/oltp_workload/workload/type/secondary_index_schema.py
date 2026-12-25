@@ -3,7 +3,7 @@
 import random
 from collections import Counter
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 DEFAULT_ONLINE_PROBABILITY = 0.20
 
@@ -54,6 +54,8 @@ class TableInfo:
     partitioned: bool
     online: bool
     column_names: tuple[str, ...] = ()
+    expression_defaults: dict[int, str] = field(default_factory=dict)
+    generated_stored: dict[int, str] = field(default_factory=dict)
 
     def create_sql(self, path):
         names = self.column_names or tuple(f"c{i}" for i in range(len(self.column_types)))
@@ -64,6 +66,10 @@ class TableInfo:
                 column += " NOT NULL"
             if i in self.defaults:
                 column += f" DEFAULT {self.defaults[i]}"
+            elif i in self.expression_defaults:
+                column += f" DEFAULT ({self.expression_defaults[i]})"
+            elif i in self.generated_stored:
+                column += f" GENERATED ALWAYS AS ({self.generated_stored[i]}) STORED"
             definitions.append(column)
         definitions.append(f"PRIMARY KEY ({', '.join(names[:self.primary_key_size])})")
         definitions.extend(index.sql(i, names) for i, index in enumerate(self.indexes))
@@ -84,11 +90,15 @@ class TableInfo:
             "cover_indexes": sum(bool(index.cover) for index in self.indexes),
             "shared_key_tables": int(any(count > 1 for count in keys.values())),
             "key_and_cover_tables": int(bool(keys.keys() & covers)),
-            "default_tables": int(bool(self.defaults)),
+            "default_tables": int(bool(self.defaults or self.expression_defaults)),
             "not_null_tables": int(bool(self.not_null) or "Serial" in self.column_types),
             "partitioned_tables": int(self.partitioned),
             "online_tables": int(self.online),
         })
+        if self.expression_defaults:
+            stats["expression_default_tables"] += 1
+        if self.generated_stored:
+            stats["generated_stored_tables"] += 1
         if "Serial" in self.column_types:
             serial = self.column_types.index("Serial")
             stats["serial_tables"] += 1
@@ -195,10 +205,30 @@ def _index(rng, pk_size, available, unique, *, key=None, cover=None, reuse=False
     return IndexInfo(columns, data, unique)
 
 
-def generate_table(seed, fixed_schema=None, *, online_probability=DEFAULT_ONLINE_PROBABILITY, disable_unique=False):
+def _add_column_expressions(table):
+    default = len(table.column_types)
+    generated = default + 1
+    names = table.column_names or tuple(f"c{i}" for i in range(default))
+    table.column_names = (*names, "expression_default", "stored_value")
+    table.column_types.extend(("Uint64", "Uint64"))
+    table.not_null.update((default, generated))
+    table.expression_defaults[default] = "COALESCE(RandomNumber(1) % 100ul, 0ul) + 100ul"
+    table.generated_stored[generated] = "expression_default * 2ul + 1ul"
+    table.indexes.extend((IndexInfo([default], [generated]), IndexInfo([generated], [default])))
+
+
+def generate_table(
+    seed, fixed_schema=None, *, online_probability=DEFAULT_ONLINE_PROBABILITY, disable_unique=False,
+    enable_column_expressions=False,
+):
     rng = random.Random(seed)
     table = deepcopy(FIXED_SCHEMAS[fixed_schema]) if fixed_schema is not None else _random_table(rng)
     table.online = rng.random() < online_probability
+    if enable_column_expressions and (
+        fixed_schema == "indexed_defaults"
+        or (fixed_schema is None and len(table.indexes) + 2 <= max(_INDEX_COUNTS) and rng.random() < 0.5)
+    ):
+        _add_column_expressions(table)
     if disable_unique:
         # Preserve the same keys, COVER columns and online draw for a given seed.
         for index in table.indexes:

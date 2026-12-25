@@ -5,6 +5,7 @@
 #include <ydb/public/lib/idx_test/idx_test_stress_generator.h>
 
 #include <util/generic/hash_set.h>
+#include <util/generic/is_in.h>
 #include <util/generic/yexception.h>
 
 namespace NIdxTest::NStress {
@@ -158,6 +159,58 @@ Y_UNIT_TEST_SUITE(IdxTestStress) {
     Y_UNIT_TEST(RejectUnsupportedPayloadBeforeGeneration) {
         const auto schema = SmallSchema(false, Ydb::Type::TIMESTAMP);
         UNIT_ASSERT_EXCEPTION_CONTAINS(TGenerator("/Root/T", schema, TStressSettings{}), yexception, "column v");
+    }
+
+    Y_UNIT_TEST(ExpressionColumnsAreIncludedInIndexesAndOmittedFromWrites) {
+        auto table = SchemaProto(false, true);
+        table.mutable_columns(3)->mutable_default_from_expression()->set_expression("RandomNumber(1) % 100ul");
+        auto* column = table.add_columns();
+        column->set_name("generated");
+        column->mutable_type()->set_type_id(Ydb::Type::INT32);
+        auto* expression = column->mutable_generated_from_expression();
+        expression->set_expression("COALESCE(c, 0) + 1");
+        expression->set_mode(Ydb::Table::GeneratedExpression::MODE_STORED);
+        table.mutable_indexes(0)->add_index_columns("generated");
+
+        NYdb::NTable::TDescribeTableSettings describeSettings;
+        const NYdb::NTable::TTableDescription schema(Ydb::Table::DescribeTableResult(table), describeSettings);
+        TStressSettings settings;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TGenerator("/Root/T", schema, settings), yexception, "require opt-in");
+        settings.AllowColumnExpressions = true;
+        settings.UniqueReuse = 100;
+        settings.SerialDuplicates = 0;
+        settings.AllColumns = settings.OmitAllDefaults = 50;
+        const TGenerator generator("/Root/T", schema, settings);
+        bool seenFullWrite = false;
+        bool seenOmittedDefault = false;
+        bool seenGeneratedKey = false;
+        bool seenGeneratedCover = false;
+        for (ui64 seed = 0; seed < 100; ++seed) {
+            const auto index = generator.MakeIndex(seed, false);
+            seenGeneratedKey |= IsIn(index.GetIndexColumns(), "generated");
+            seenGeneratedCover |= IsIn(index.GetDataColumns(), "generated");
+            for (const auto& stmt : generator.Generate(seed)) {
+                UNIT_ASSERT(!stmt.Sql.Contains("generated"));
+                UNIT_ASSERT(!stmt.Scenario);
+                seenFullWrite |= stmt.Coverage.FullWrite;
+                seenOmittedDefault |= stmt.Coverage.OmittedExpressionDefault > 0;
+            }
+        }
+        UNIT_ASSERT(seenFullWrite && seenOmittedDefault && seenGeneratedKey && seenGeneratedCover);
+
+        auto* index = table.mutable_indexes(0);
+        index->mutable_index_columns()->RemoveLast();
+        index->add_data_columns("generated");
+        const NYdb::NTable::TTableDescription coverSchema(Ydb::Table::DescribeTableResult(table), describeSettings);
+        const auto reuse = TGenerator("/Root/T", coverSchema, settings).Generate(42);
+        UNIT_ASSERT_VALUES_EQUAL(reuse.front().Scenario, "unique_reuse");
+        for (const auto& stmt : reuse) {
+            UNIT_ASSERT(!stmt.Sql.Contains("generated"));
+        }
+
+        expression->set_mode(Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+        const NYdb::NTable::TTableDescription virtualSchema(std::move(table), describeSettings);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TGenerator("/Root/T", virtualSchema, settings), yexception, "Only STORED");
     }
 
     Y_UNIT_TEST(ReuseCompositeUniqueKeyInFourRequests) {

@@ -47,6 +47,7 @@ class WorkloadConfig:
     timeout_seconds: int = 600
     online_probability: float = DEFAULT_ONLINE_PROBABILITY
     disable_unique: bool = False
+    enable_column_expressions: bool = False
 
     def __post_init__(self):
         if min(self.tables_inflight, self.workers_per_table, self.transactions_per_table) < 1:
@@ -250,14 +251,16 @@ class WorkloadSecondaryIndex(WorkloadBase):
             # Metrics must not mask the original process failure.
             logger.exception("Cannot collect idx_test failure metrics for %s", path)
 
-    def run_for_table(self, table_name, binary, fixed_schema=None):
+    def run_for_table(self, table_name, binary, fixed_schema=None, *, keep_table=False):
         if self.is_stop_requested():
             return
         schema_seed, dml_seed = self.table_seeds(table_name)
         # Randomize the physical name only after deriving the reproducible seeds.
         table_name = f"{table_name}_{uuid.uuid4().hex}"
-        table = generate_table(schema_seed, fixed_schema, online_probability=self.config.online_probability,
-                               disable_unique=self.config.disable_unique)
+        table = generate_table(
+            schema_seed, fixed_schema, online_probability=self.config.online_probability,
+            disable_unique=self.config.disable_unique, enable_column_expressions=self.config.enable_column_expressions,
+        )
         schema = fixed_schema or "random"
         path = self.get_table_path(table_name)
         ddl = table.create_sql(path)
@@ -273,6 +276,8 @@ class WorkloadSecondaryIndex(WorkloadBase):
                 "--rows", str(self.config.transactions_per_table),
                 "--seed", str(dml_seed),
             ]
+            if self.config.enable_column_expressions:
+                command.append("--column-expressions")
             if table.online:
                 command.extend(["--online-indexes", "1"])
                 if not self.config.disable_unique:
@@ -302,7 +307,7 @@ class WorkloadSecondaryIndex(WorkloadBase):
                 self._record_report(path, table, dml_seed, json.loads(report.read_text()))
                 # On failure or shutdown the owner cleans up after all workers join.
                 # A slow or failing DROP must not delay propagation of a checker error.
-                if not self.is_stop_requested():
+                if not keep_table and not self.is_stop_requested():
                     self.client.drop_table(path)
                     with self._stats_lock:
                         self._pending_drops.remove(path)

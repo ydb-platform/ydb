@@ -76,10 +76,13 @@ EIndexState GetIndexState(const TString& table, const NTable::TTableDescription&
 
 std::shared_ptr<const NStress::TGenerator> MakeGenerator(const TString& table, NTable::TTableClient& tables,
         const TStressSettings& settings, const NTable::TIndexDescription* builtIndex = nullptr) {
-    // Ordinary DescribeTable hides DEFAULT and GENERATED expressions. The
-    // replication request type makes this read fail on either kind of expression
-    // without imposing the dump request's restrictions on data tiering.
-    auto description = DescribeTable(table, tables, NTable::TDescribeTableSettings().RequestType("replication"));
+    // Keep rejecting expression columns on older servers when the workload has
+    // not opted in. The ordinary describe exposes their metadata on newer servers.
+    NTable::TDescribeTableSettings describeSettings;
+    if (!settings.AllowColumnExpressions) {
+        describeSettings.RequestType("replication");
+    }
+    auto description = DescribeTable(table, tables, describeSettings);
     Y_ENSURE(description, "No description for " << table);
     if (builtIndex) {
         Y_ENSURE(GetIndexState(table, *description, *builtIndex) == EIndexState::Ready,
@@ -267,6 +270,7 @@ private:
             stats["null_index_key_cells"] += input.NullIndexKey;
             stats["null_cover_cells"] += input.NullCover;
             stats["omitted_default_cells"] += input.OmittedDefault;
+            stats["omitted_expression_default_cells"] += input.OmittedExpressionDefault;
             stats["omitted_serial_cells"] += input.OmittedSerial;
             stats["omitted_serial_pk_cells"] += input.OmittedSerialPk;
         }

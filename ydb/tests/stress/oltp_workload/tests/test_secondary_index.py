@@ -87,6 +87,29 @@ def test_fixed_schemas():
     assert set(range(4, 32)) - indexed == {29, 30, 31}
 
 
+def test_column_expressions_are_opt_in():
+    plain = generate_table(42, "indexed_defaults")
+    enabled = generate_table(42, "indexed_defaults", enable_column_expressions=True)
+    assert not plain.expression_defaults and not plain.generated_stored
+    assert plain.online == enabled.online
+    assert enabled.indexes[:len(plain.indexes)] == plain.indexes
+
+    default, = enabled.expression_defaults
+    generated, = enabled.generated_stored
+    sql = enabled.create_sql("/Root/t")
+    assert "expression_default Uint64 NOT NULL DEFAULT (COALESCE(RandomNumber" in sql
+    assert "GENERATED ALWAYS AS (expression_default * 2ul + 1ul) STORED" in sql
+    assert any(index.columns == [default] and index.cover == [generated] for index in enabled.indexes)
+    assert any(index.columns == [generated] and index.cover == [default] for index in enabled.indexes)
+
+    samples = [generate_table(seed, enable_column_expressions=True) for seed in range(50)]
+    assert any(table.generated_stored for table in samples)
+    assert any(not table.generated_stored for table in samples)
+    for seed, table in enumerate(samples):
+        assert table.online == generate_table(seed).online
+        assert len(table.indexes) <= 16
+
+
 def test_generated_schemas():
     # idx_test can transfer a UNIQUE key when both independent parts
     # can distinguish at least three owners or values.

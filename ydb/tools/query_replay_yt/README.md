@@ -24,6 +24,8 @@ Index descriptors and their implementation tables are stored under each table in
 
 New RBO records its statistics requests and the available results in `ColumnStatistics`, keyed by full table or index implementation path. Statistics v1 stores distinct counts, count-min sketches, equi-width histograms and multi-column equi-height histograms. Keep its `FormatVersion` independent of the enclosing record. Increment it when changing the native sketch or histogram encoding and keep a reader for prior versions. Offline compilation uses only captured data. The legacy optimizer ignores this section.
 
+`NewRboRuleFirings` lists each successful rule application in execution order with its stage and rule name. Repeated applications appear separately. Capture works without tracing or column statistics. Only the successful compilation attempt contributes entries. A cache hit can skip stages. Replay treats the list as diagnostic data and runs the optimizer with the captured settings. Older records and legacy optimizer captures have an empty list.
+
 ## Known replay limitations during rollout
 
 Older QR binaries can report `Module StatisticsInternal is not registered` for ANALYZE queries using HLLCreate, CMSCreate or EWHCreate. Group these exact missing-module diagnostics as one replay environment limitation when reviewing historical runs. The current tool links the server module and classifies a missing registration as `qr_internal_error`. Errors in individual functions of a registered module remain compilation errors.

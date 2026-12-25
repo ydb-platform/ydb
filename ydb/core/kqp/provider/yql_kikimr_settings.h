@@ -16,7 +16,6 @@
 
 namespace NKikimrKqp {
 class TQueryReplay;
-class TReplayColumnStatistics;
 }
 
 namespace NYql {
@@ -283,7 +282,7 @@ struct TKikimrConfiguration : public NCommon::TDispatcherAndSettings<TKikimrSett
 
     // Per compilation attempt. Offline replay never contacts the statistics service.
     std::shared_ptr<const NKikimrKqp::TQueryReplay> ReplayInput;
-    std::shared_ptr<NKikimrKqp::TReplayColumnStatistics> ReplayStatisticsOutput;
+    std::shared_ptr<NKikimrKqp::TQueryReplay> ReplayOutput;
 
     TStringBuf GetColumnExpressionConfigError(bool writable) const;
     TStringBuf GetGeneratedColumnModeError(bool stored) const;

@@ -29,18 +29,11 @@ message DataChange {
 }
 
 message SchemaChange {
-    message Index {
-        string name = 1;
-        string type = 2;
-        repeated string index_columns = 3;
-        repeated string data_columns = 4;
-    }
-
     uint64 version = 1;
     repeated Table.ColumnMeta columns = 2;
     repeated string primary_key = 3;
     repeated Table.ColumnFamily families = 4;
-    repeated Index indexes = 5;
+    repeated Table.TableIndex indexes = 5;
 }
 
 message Heartbeat {}

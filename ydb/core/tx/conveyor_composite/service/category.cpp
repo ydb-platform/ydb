@@ -43,6 +43,7 @@ ui64 TWeightedProcess::MoveProcessesToService(const TSchedulerQueryIdentity& ide
         processes[id]->MoveToServiceQuery();
         Y_ENSURE(service.Positions.emplace(id, position).second, "duplicate service process " << id);
     }
+    RemoveManagedProcesses(group.Queued.size());
     service.Queued.merge(group.Queued);
     Y_ENSURE(group.Queued.empty(), "duplicate queue key during migration to service");
     return group.Positions.size();
@@ -58,6 +59,22 @@ void TWeightedProcess::Add(const std::shared_ptr<TProcess>& process) {
     bucket.emplace_back(process);
     Y_ENSURE(group.Queued.emplace(TQueueKey{usage, *position}, process).second,
         "duplicate queue key for process " << process->GetProcessId());
+    if (!process->GetSchedulerQueryIdentity().IsServiceQuery) {
+        if (!QueuedManagedProcesses) {
+            CommonManagedScope = process->GetScope();
+        } else if (CommonManagedScope != process->GetScope()) {
+            CommonManagedScope.reset();
+        }
+        ++QueuedManagedProcesses;
+    }
+}
+
+void TWeightedProcess::RemoveManagedProcesses(const size_t count) {
+    Y_ENSURE(count <= QueuedManagedProcesses, "invalid managed process count");
+    QueuedManagedProcesses -= count;
+    if (!QueuedManagedProcesses) {
+        CommonManagedScope.reset();
+    }
 }
 
 void TWeightedProcess::Remove(const TProcess& process) {
@@ -72,6 +89,9 @@ void TWeightedProcess::Remove(const TProcess& process) {
     auto& bucket = it->second;
     Y_ENSURE(position && *position < bucket.size(), "invalid queue position for process " << process.GetProcessId());
     Y_ENSURE(group.Queued.erase(TQueueKey{usage, *position}) == 1, "process not queued: " << process.GetProcessId());
+    if (!process.GetSchedulerQueryIdentity().IsServiceQuery) {
+        RemoveManagedProcesses(1);
+    }
 
     if (*position != bucket.size() - 1) {
         auto last = bucket.back().lock();
@@ -89,6 +109,27 @@ void TWeightedProcess::Remove(const TProcess& process) {
     if (bucket.empty()) {
         ByUsage.erase(it);
     }
+}
+
+std::optional<TDuration> TWeightedProcess::GetMinUsage(const TSchedulerQueryIdentity& identity, const ui64 workerIdx,
+    const std::vector<NConfig::THeavyLimit>& heavyLimits) const {
+    if (!identity.IsServiceQuery) {
+        if (!HasManagedTasks()) {
+            return std::nullopt;
+        }
+        if (CommonManagedScope && heavyLimits.empty()) {
+            const auto it = ProcessesByIdentity.find(identity);
+            if (it == ProcessesByIdentity.end() || it->second.Queued.empty()) {
+                return std::nullopt;
+            }
+            const auto& [usage, position] = it->second.Queued.begin()->first;
+            return usage;
+        }
+    }
+    if (const auto process = FindRunnable(identity, workerIdx, heavyLimits)) {
+        return process->GetWeightedUsage();
+    }
+    return std::nullopt;
 }
 
 std::shared_ptr<TProcess> TWeightedProcess::FindRunnable(const TSchedulerQueryIdentity& identity, const ui64 workerIdx,
@@ -164,10 +205,7 @@ bool TProcessCategory::HasProcesses(const TSchedulerQueryIdentity& identity) con
 
 std::optional<TDuration> TProcessCategory::GetMinProcessUsage(const TSchedulerQueryIdentity& identity, const ui64 workerIdx,
     const std::vector<NConfig::THeavyLimit>& heavyLimits) const {
-    if (const auto process = Queue.FindRunnable(identity, workerIdx, heavyLimits)) {
-        return process->GetWeightedUsage();
-    }
-    return std::nullopt;
+    return Queue.GetMinUsage(identity, workerIdx, heavyLimits);
 }
 
 void TProcessCategory::ApplyConfig(const NConfig::TCategory& config) {

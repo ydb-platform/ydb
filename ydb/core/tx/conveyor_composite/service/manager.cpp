@@ -25,10 +25,7 @@ TTasksManager::TTasksManager(
 bool TTasksManager::DrainTasks() {
     QueryRegistry.ApplyPendingCapacity();
     const TMonotonic now = TMonotonic::Now();
-    TDrainContext context{
-        .Now = now,
-        .AverageWakeUpDeadline = QueryRegistry.GetAverageWakeUpDeadline(now),
-    };
+    TDrainContext context{.Now = now};
     bool result = false;
     for (const auto& pool : BuildWorkerPools()) {
         if (pool->DrainTasks(context)) {
@@ -36,8 +33,8 @@ bool TTasksManager::DrainTasks() {
         }
     }
     std::optional<TMonotonic> retryAt;
-    for (const auto& identity : context.RetryQueries) {
-        const auto& deadline = QueryRegistry.GetStateVerified(identity).GetWakeUpDeadline();
+    for (const auto* query : context.RetryQueries) {
+        const auto& deadline = query->GetWakeUpDeadline();
         if (deadline && (!retryAt || *deadline < *retryAt)) {
             retryAt = deadline;
         }

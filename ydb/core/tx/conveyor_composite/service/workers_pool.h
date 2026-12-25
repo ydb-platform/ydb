@@ -95,16 +95,16 @@ private:
         TSchedulerQueryIdentity Identity;
         TMonotonic EffectiveDeadline;
         TDuration MinProcessUsage;
+        bool Throttled = false;
 
         bool operator<(const TQueryCandidate& rhs) const {
             return std::tie(EffectiveDeadline, MinProcessUsage, Identity.QueryId, Identity.IsServiceQuery)
                 < std::tie(rhs.EffectiveDeadline, rhs.MinProcessUsage, rhs.Identity.QueryId, rhs.Identity.IsServiceQuery);
         }
     };
-    std::vector<TQueryCandidate> BuildQueryCandidates(const TDrainContext& context) const;
+    std::vector<TQueryCandidate> BuildQueryCandidates(TDrainContext& context) const;
     std::vector<TWorkerTask> BuildTasksBatch(const TSchedulerQueryIdentity& identity, ui64 workerIdx);
-    bool DrainOnWorkers(const std::vector<ui64>& workerIdxs, std::vector<TQueryCandidate>& candidates,
-        TDrainContext& context, THashSet<TSchedulerQueryIdentity>& throttledQueries);
+    bool DrainOnWorkers(const std::vector<ui64>& workerIdxs, std::vector<TQueryCandidate>& candidates, TDrainContext& context);
 
 public:
     static constexpr double Eps = 1e-6;

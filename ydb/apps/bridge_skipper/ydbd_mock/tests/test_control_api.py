@@ -241,8 +241,11 @@ class ReplicaOverrideTest(ApiCase):
         self.assertIn("replica.reattach", kinds)
 
     async def test_override_without_generation_keeps_it(self):
+        initial = await self.post("pile2", "/replica", {"generation": 7})
+        self.assertEqual(initial["generation"], 7)
+
         s = await self.post("pile2", "/replica", {"states": {"pile1": "PRIMARY", "pile2": "PROMOTED"}})
-        self.assertEqual(s["generation"], 1)
+        self.assertEqual(s["generation"], initial["generation"])
         self.assertEqual((s["primary"], s["promoted"]), ("pile1", "pile2"))
 
     async def test_detached_replica_refuses_to_prepare(self):

@@ -689,6 +689,10 @@ public:
         const TGetMasterConsistentStateOptions& options),
         (options))
 
+    DELEGATE_METHOD(TFuture<TSequoiaSnapshotCutoff>, CaptureSequoiaSnapshotCutoff, (
+        const TCaptureSequoiaSnapshotCutoffOptions& options),
+        (options))
+
     DELEGATE_METHOD(TFuture<void>, ExitReadOnly, (
         NHydra::TCellId cellId,
         const TExitReadOnlyOptions& options),

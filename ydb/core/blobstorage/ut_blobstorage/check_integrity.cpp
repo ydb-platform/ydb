@@ -87,9 +87,11 @@ struct TCheckIntegrityEnvBlock42 : public TCheckIntegrityEnvBase {
     std::vector<TString> Parts;
     std::vector<TString> ErrorParts;
 
-    TCheckIntegrityEnvBlock42(TBlobStorageGroupType erasure = TBlobStorageGroupType::Erasure4Plus2Block)
+    TCheckIntegrityEnvBlock42(TBlobStorageGroupType erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            bool replPausedAtStart = false)
         : TCheckIntegrityEnvBase(TEnvironmentSetup::TSettings{
             .NodeCount = erasure.BlobSubgroupSize(),
+            .VDiskReplPausedAtStart = replPausedAtStart,
             .Erasure = erasure,
         })
     {
@@ -106,6 +108,34 @@ struct TCheckIntegrityEnvBlock42 : public TCheckIntegrityEnvBase {
         for (ui32 i = 0; i < errorPartSet.Parts.size(); ++i) {
             ErrorParts.push_back(errorPartSet.Parts[i].OwnedString.ConvertToString());
         }
+    }
+
+    // store the part on the disk and make its sectors unreadable
+    void PutCorruptedPart(const TVDiskID& vdiskId, ui32 partId) {
+        Env.PutBlob(vdiskId, TLogoBlobID(Id, partId), Parts[partId - 1]);
+        const TActorId actorId = Info->GetActorId(TVDiskIdShort(vdiskId));
+        Env.CompactVDisk(actorId); // move the part from memory to the disk
+
+        TIntrusivePtr<TPDiskMockState> state;
+        for (const auto& [pdiskId, ptr] : Env.PDiskMockStates) {
+            if (std::get<0>(pdiskId) == actorId.NodeId()) {
+                UNIT_ASSERT(!state);
+                state = ptr;
+            }
+        }
+        UNIT_ASSERT(state);
+
+        ui32 corruptedParts = 0;
+        const auto layout = Env.SyncQuery<TEvBlobStorage::TEvCaptureVDiskLayoutResult,
+            TEvBlobStorage::TEvCaptureVDiskLayout>(actorId);
+        for (const auto& item : layout->Layout) {
+            if (item.Database == TEvBlobStorage::TEvCaptureVDiskLayoutResult::EDatabase::LogoBlobs && item.BlobId == Id) {
+                const auto& location = item.Location;
+                state->SetCorruptedArea(location.ChunkIdx, location.Offset, location.Offset + location.Size, true);
+                ++corruptedParts;
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(corruptedParts, 1);
     }
 };
 
@@ -459,6 +489,57 @@ Y_UNIT_TEST_SUITE(CheckIntegrityBlock42) {
         UNIT_ASSERT(result->DataStatus == TEvBlobStorage::TEvCheckIntegrityResult::DS_UNKNOWN);
 
         Cerr << result->DataInfo << Endl;
+    }
+
+    // The checks below are the only traffic of their queues, so the disks have to report the corrupted parts before the
+    // queue watchdog drops the connection.
+
+    PARITY_BLOCK_TEST(PlacementBlobIsLostOneCorruptedPart) {
+        TCheckIntegrityEnvBlock42 check(erasure, true);
+
+        check.PutCorruptedPart(check.VDisks[0], 1);
+        for (ui32 i = 1; i < erasure.DataParts(); ++i) {
+            check.Env.PutBlob(check.VDisks[i], TLogoBlobID(check.Id, i + 1), check.Parts[i]);
+        }
+
+        auto result = check.Request();
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Status, NKikimrProto::OK, result->ErrorReason);
+        UNIT_ASSERT_C(result->PlacementStatus == TEvBlobStorage::TEvCheckIntegrityResult::PS_BLOB_IS_LOST, result->ToString());
+    }
+
+    PARITY_BLOCK_TEST(PlacementBlobIsLostManyCorruptedParts) {
+        TCheckIntegrityEnvBlock42 check(erasure, true);
+
+        for (ui32 i = 0; i < erasure.TotalPartCount(); ++i) {
+            if (i <= erasure.ParityParts()) {
+                check.PutCorruptedPart(check.VDisks[i], i + 1);
+            } else {
+                check.Env.PutBlob(check.VDisks[i], TLogoBlobID(check.Id, i + 1), check.Parts[i]);
+            }
+        }
+
+        auto result = check.Request();
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Status, NKikimrProto::OK, result->ErrorReason);
+        UNIT_ASSERT_C(result->PlacementStatus == TEvBlobStorage::TEvCheckIntegrityResult::PS_BLOB_IS_LOST, result->ToString());
+    }
+
+    PARITY_BLOCK_TEST(PlacementBlobIsRecoverableCorruptedPartOnHandoff) {
+        TCheckIntegrityEnvBlock42 check(erasure, true);
+
+        // the other disks don't have enough parts to restore the corrupted one
+        const ui32 handoffPartId = erasure.DataParts();
+        for (ui32 partId = 2; partId <= erasure.DataParts() + 1; ++partId) {
+            if (partId != handoffPartId) {
+                check.Env.PutBlob(check.VDisks[partId - 1], TLogoBlobID(check.Id, partId), check.Parts[partId - 1]);
+            }
+        }
+        const TVDiskID& handoff = check.VDisks[erasure.TotalPartCount()];
+        check.PutCorruptedPart(handoff, 1);
+        check.Env.PutBlob(handoff, TLogoBlobID(check.Id, handoffPartId), check.Parts[handoffPartId - 1]);
+
+        auto result = check.Request();
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Status, NKikimrProto::OK, result->ErrorReason);
+        UNIT_ASSERT_C(result->PlacementStatus == TEvBlobStorage::TEvCheckIntegrityResult::PS_BLOB_IS_RECOVERABLE, result->ToString());
     }
 }
 

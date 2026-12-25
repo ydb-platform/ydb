@@ -67,9 +67,9 @@ protected:
         return "";
     }
 
-    virtual void DoStartGCAction(const std::shared_ptr<IBlobsGCAction>& counters) const = 0;
+    virtual void DoStartGCAction(const std::shared_ptr<IBlobsGCAction>& counters) = 0;
 
-    void StartGCAction(const std::shared_ptr<IBlobsGCAction>& action) const {
+    void StartGCAction(const std::shared_ptr<IBlobsGCAction>& action) {
         YDB_LOG_VERIFY(IsReady());
         return DoStartGCAction(action);
     }

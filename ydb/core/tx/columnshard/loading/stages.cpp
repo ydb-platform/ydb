@@ -2,7 +2,6 @@
 
 #include <ydb/core/protos/tx_columnshard.pb.h>
 #include <ydb/core/tx/columnshard/bg_tasks/manager/manager.h>
-#include <ydb/core/tx/columnshard/blobs_action/blob_manager_db.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/tracing/startup_probes.h>
@@ -286,15 +285,10 @@ bool TTiersManagerInitializer::DoExecute(NTabletFlatExecutor::TTransactionContex
     }
     Self->Tiers->ActivateTiers(usedTiers, false);
 
-    // Tier operators discovered here were unavailable during the storage initialization stage.
-#ifndef KIKIMR_DISABLE_S3_OPS
-    NOlap::TBlobManagerDb blobsDb(txc.DB);
+    // Construct all tier operators before the storage initialization stage loads their queues.
     for (const auto& tierId : usedTiers) {
-        if (!Self->StoragesManager->GetOperator(tierId.ToString())->Load(blobsDb)) {
-            return false;
-        }
+        Self->StoragesManager->GetOperator(tierId.ToString());
     }
-#endif
     return true;
 }
 

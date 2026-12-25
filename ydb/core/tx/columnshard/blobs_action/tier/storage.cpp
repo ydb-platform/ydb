@@ -16,6 +16,8 @@
 
 namespace NKikimr::NOlap::NBlobOperations::NTier {
 
+static constexpr ui32 BlobsGCCountLimit = 1000;
+
 NWrappers::NExternalStorage::IExternalStorageOperator::TPtr TOperator::GetCurrentOperator() const {
     TGuard<TSpinLock> changeLock(ChangeOperatorLock);
     return ExternalStorageOperator->Get();
@@ -40,7 +42,7 @@ std::shared_ptr<IBlobsGCAction> TOperator::DoCreateGCAction(const std::shared_pt
     TBlobsCategories categories(TTabletId(0));
     {
         TTabletsByBlob deleteBlobIds;
-        if (!GCInfo->ExtractForGC(draftBlobIds, deleteBlobIds, 100000)) {
+        if (!GCInfo->ExtractForGC(draftBlobIds, deleteBlobIds, BlobsGCCountLimit)) {
             YDB_LOG_INFO("",
                 {"event", "start_gc_skipped"},
                 {"reason", "cannot_extract"});
@@ -58,7 +60,7 @@ std::shared_ptr<IBlobsGCAction> TOperator::DoCreateGCAction(const std::shared_pt
     return gcTask;
 }
 
-void TOperator::DoStartGCAction(const std::shared_ptr<IBlobsGCAction>& action) const {
+void TOperator::DoStartGCAction(const std::shared_ptr<IBlobsGCAction>& action) {
     auto gcTask = dynamic_pointer_cast<TGCTask>(action);
     YDB_LOG_VERIFY(!!gcTask);
     LastGCActor = TActorContext::AsActorContext().Register(new TGarbageCollectionActor(gcTask, TabletActorId, GetSelfTabletId()));

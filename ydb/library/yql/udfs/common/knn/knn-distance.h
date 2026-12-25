@@ -10,6 +10,7 @@
 #include <library/cpp/l2_distance/l2_distance.h>
 #include <ydb/library/vector_distance/half_distance.h>
 #include <ydb/library/vector_distance/float8_distance.h>
+#include <ydb/library/vector_distance/l2_distance.h>
 #include <util/generic/array_ref.h>
 #include <util/generic/buffer.h>
 #include <util/generic/strbuf.h>
@@ -215,9 +216,13 @@ private:
             }
         };
         const auto linear = [&]<typename T>(const T* v1, const T* v2, size_t len) {
-            using ::L2SqrDistance;
-            using NVectorDistance::L2SqrDistance;
-            return finish(L2SqrDistance(v1, v2, len));
+            if constexpr (std::is_same_v<T, float> || std::is_same_v<T, ui8>) {
+                return finish(NVectorDistance::L2SqrDistance(v1, v2, len));
+            } else {
+                using ::L2SqrDistance;
+                using NVectorDistance::L2SqrDistance;
+                return finish(L2SqrDistance(v1, v2, len));
+            }
         };
         const auto packed = [&](auto sign) {
             return [&, sign](const ui8* v1, const ui8* v2, size_t len) {

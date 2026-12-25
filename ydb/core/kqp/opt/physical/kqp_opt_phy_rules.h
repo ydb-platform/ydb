@@ -11,6 +11,7 @@ namespace NYql {
 struct TTypeAnnotationContext;
 class IOptimizationContext;
 class TKikimrTableDescription;
+struct TIndexDescription;
 
 } // namespace NYql
 
@@ -39,6 +40,8 @@ NYql::NNodes::TExprBase KqpBuildReadTableStage(NYql::NNodes::TExprBase node, NYq
 
 NYql::NNodes::TExprBase KqpBuildReadTableFullTextIndexStage(NYql::NNodes::TExprBase node, NYql::TExprContext& ctx,
     const TKqpOptimizeContext& kqpCtx);
+
+bool KqpShouldFuseVectorSearchTopSort(const NYql::TIndexDescription& index, const TKqpOptimizeContext& kqpCtx);
 
 NYql::NNodes::TExprBase KqpBuildReadTableVectorIndexStage(NYql::NNodes::TExprBase node, NYql::TExprContext& ctx,
     const TKqpOptimizeContext& kqpCtx);

@@ -68,6 +68,7 @@ SRCS(
 PEERDIR(
     library/cpp/dot_product
     ydb/library/nmslib/snapshot_io
+    ydb/library/vector_distance
 )
 
 END()

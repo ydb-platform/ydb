@@ -626,14 +626,6 @@ namespace NKikimr {
             // datashard quota unacked while we are behind, which throttles the shard.
             static constexpr i64 InnerReadFreeSpace = 32 * 1024 * 1024;
 
-            static TSerializedTableRange SingleColumnPointRange(ui64 value) {
-                // Range matching rows whose first key column equals `value`:
-                // (value-1, value] open on the left (null is -inf), missing suffix is +inf.
-                auto from = value > 0 ? TCell::Make(value - 1) : TCell();
-                auto to = TCell::Make(value);
-                return TSerializedTableRange({&from, 1}, false, {&to, 1}, true);
-            }
-
             static TString SerializeParentKey(TClusterId parent) {
                 return TSerializedCellVec::Serialize({TCell::Make(parent)});
             }
@@ -645,8 +637,12 @@ namespace NKikimr {
             void AddParentRanges(NKikimrTxDataShard::TKqpReadRangesSourceSettings* src, TVector<TClusterId>& parents) {
                 std::sort(parents.begin(), parents.end());
                 auto* ranges = src->MutableRanges();
+                // NULL suffix cells start at the parent's first possible key, so
+                // a partition ending before that key does not need a read.
+                TVector<TCell> from(src->KeyColumnTypesSize());
                 for (TClusterId parent : parents) {
-                    SingleColumnPointRange(parent).Serialize(*ranges->AddKeyRanges());
+                    from.front() = TCell::Make(parent);
+                    TSerializedTableRange(from, true, {from.data(), 1}, true).Serialize(*ranges->AddKeyRanges());
                 }
             }
 
@@ -781,11 +777,11 @@ namespace NKikimr {
             void StartLevelRead(TVector<TClusterId>& parents) {
                 TIntrusivePtr<NActors::TProtoArenaHolder> arena;
                 auto* src = MakeSourceSettings(arena, Settings.GetLevelTable(), Settings.GetUseFollowers());
-                AddParentRanges(src, parents);
 
                 // Level table key is (parent, id), both Uint64.
                 AddUint64KeyColumnType(src);
                 AddUint64KeyColumnType(src);
+                AddParentRanges(src, parents);
 
                 // Columns are read in this order, so the centroid (the embedding to rank on)
                 // sits at index 2 -- the position the datashard's VectorTopK interprets.
@@ -817,19 +813,19 @@ namespace NKikimr {
                 const bool routeShards = UsesHnswShardRouting() && !parents.empty();
                 // Unprefixed indexes can have postings before there are centroids to route on.
                 const bool fullRange = !routeShards && IsUnprefixedHnsw();
+                // Posting key is (__ydb_parent, <main PK columns>).
+                AddUint64KeyColumnType(src);
+                AddMainKeyColumnTypes(src);
                 if (fullRange) {
                     // Let the read actor resolve the whole posting table and fan out
                     // across its current partitions, including after automatic splits.
                     // A complete NULL lower key denotes -infinity. An empty
                     // key is +infinity in the legacy partition-border comparator.
-                    const TVector<TCell> from(Settings.MainTableKeyColumnsSize() + 1);
+                    const TVector<TCell> from(src->KeyColumnTypesSize());
                     TSerializedTableRange(from, true, {}, false).Serialize(*src->MutableFullRange());
                 } else {
                     AddParentRanges(src, parents);
                 }
-                // Posting key is (__ydb_parent, <main PK columns>).
-                AddUint64KeyColumnType(src);
-                AddMainKeyColumnTypes(src);
 
                 YQL_ENSURE(Settings.PostingTableKeyColumnIdsSize() == Settings.MainTableKeyColumnsSize() + 1);
                 if (PostingCovers) {
@@ -861,7 +857,7 @@ namespace NKikimr {
                         topK->SetOmitVectorPayload(CoveredNeedsEmbedding
                             && !IsIn(CoveredPkPositions, CoveredEmbeddingPosition));
                     }
-                    if ((!fullRange && !routeShards) || OverlapClusters > 1) {
+                    if (OverlapClusters > 1 || (IsHnsw() && !fullRange && !routeShards)) {
                         for (ui32 pos : CoveredPkPositions) {
                             topK->AddDistinctColumns(pos);
                         }

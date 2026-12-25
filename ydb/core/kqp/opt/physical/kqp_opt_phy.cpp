@@ -355,19 +355,17 @@ protected:
         return output;
     }
 
-    // KqpStreamEnumerate over a connection cannot live in the outer program; push it into the branch's
-    // (single-partition) producing stage so it becomes part of that stage and yields a connection. The
-    // downstream Map/Extend/Aggregate then stage normally. Used by hybrid search to rank each branch's
-    // ordered stream without first materializing it via TDqPrecompute.
+    // Lower KqpStreamEnumerate into a stage so hybrid search can rank each
+    // branch's ordered stream without materializing it via TDqPrecompute.
     TMaybeNode<TExprBase> PushStreamEnumerateToStage(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
     {
-        Y_UNUSED(getParents);
         auto streamEnumerate = node.Cast<TKqpStreamEnumerate>();
         auto maybeConn = streamEnumerate.Input().Maybe<TDqConnection>();
         if (!maybeConn) {
             return node;  // input not yet lowered to a connection; retry on a later pass
         }
+        const auto connection = maybeConn.Cast();
 
         auto arg = Build<TCoArgument>(ctx, node.Pos()).Name("stream").Done();
         auto lambda = Build<TCoLambda>(ctx, node.Pos())
@@ -377,7 +375,26 @@ protected:
                 .Build()
             .Done();
 
-        auto pushed = DqPushLambdaToStageUnionAll(maybeConn.Cast(), lambda, {}, ctx, optCtx);
+        if (!IsSingleConsumerConnection(connection, *getParents(), /* allowStageMultiUsage */ false)) {
+            // Other consumers need the producer's original rows. Enumerate
+            // this branch in one task to give it a single rank sequence.
+            TDqStageSettings settings;
+            settings.SetPartitionMode(TDqStageSettings::EPartitionMode::Single);
+            TExprBase output = Build<TDqCnUnionAll>(ctx, node.Pos())
+                .Output()
+                    .Stage<TDqStage>()
+                        .Inputs().Add(connection).Build()
+                        .Program(lambda)
+                        .Settings(settings.BuildNode(ctx, node.Pos()))
+                        .Build()
+                    .Index().Build("0")
+                    .Build()
+                .Done();
+            DumpAppliedRule("BuildStreamEnumerateStage", node.Ptr(), output.Ptr(), ctx);
+            return output;
+        }
+
+        auto pushed = DqPushLambdaToStageUnionAll(connection, lambda, {}, ctx, optCtx);
         if (!pushed) {
             return node;
         }
@@ -613,54 +630,48 @@ protected:
     TMaybeNode<TExprBase> BuildTopSortStage(TExprBase node, TExprContext& ctx,
         IOptimizationContext& optCtx, const TGetParents& getParents)
     {
-        if (KqpCtx.Config->HNSWFuseTopSort.Get().GetOrElse(false)) {
-            const auto top = node.Cast<TCoTopSort>();
-            if (const auto input = top.Input().Maybe<TDqCnUnionAll>()) {
-                const auto connection = input.Cast();
-                const auto stage = connection.Output().Stage().Cast<TDqStage>();
-                const auto isSingleHnswSearch = [&] {
-                    if (stage.Inputs().Size() != 1 || !stage.Inputs().Item(0).Maybe<TKqpCnVectorSearch>()) {
-                        return false;
-                    }
-                    const auto search = stage.Inputs().Item(0).Cast<TKqpCnVectorSearch>();
-                    if (!search.HasPrefix().IsValid() || search.HasPrefix().Cast().Value() != "false") {
-                        return false;
-                    }
-                    const auto& table = KqpCtx.Tables->ExistingTable(KqpCtx.Cluster, search.Table().Path());
-                    const auto index = table.Metadata->GetIndex(search.Index().Value());
-                    // Unprefixed HNSW connections are constructed with a
-                    // single-row target producer. Projection and precompute
-                    // normalization can rebuild its program and settings, so
-                    // use that connection contract rather than a syntax shape
-                    // or the earlier partition-mode marker.
-                    return index.second && index.second->Type == TIndexDescription::EType::GlobalSyncHnsw;
-                };
-                if (isSingleHnswSearch()
-                        && IsSingleConsumerConnection(connection, *getParents(), IsGlobal)
-                        && CanPushDqExpr(top.Count(), connection)
-                        && CanPushDqExpr(top.KeySelectorLambda(), connection)) {
-                    // This stage consumes the globally merged vector-search
-                    // stream in one task. Sort that stream here instead of
-                    // producing local Top rows and sorting again in a new task.
-                    const auto lambda = Build<TCoLambda>(ctx, node.Pos())
-                        .Args({"stream"})
-                        .Body<TCoTopSort>()
-                            .Input("stream")
-                            .KeySelectorLambda(ctx.DeepCopyLambda(top.KeySelectorLambda().Ref()))
-                            .SortDirections(top.SortDirections())
-                            .Count(top.Count())
+        const auto top = node.Cast<TCoTopSort>();
+        if (const auto input = top.Input().Maybe<TDqCnUnionAll>()) {
+            const auto connection = input.Cast();
+            const auto stage = connection.Output().Stage().Cast<TDqStage>();
+            const auto canFuseVectorSearch = [&] {
+                if (stage.Inputs().Size() != 1 || !stage.Inputs().Item(0).Maybe<TKqpCnVectorSearch>()) {
+                    return false;
+                }
+                const auto search = stage.Inputs().Item(0).Cast<TKqpCnVectorSearch>();
+                // Unprefixed searches have a single-row target producer even
+                // if projection or precompute normalization rebuilds the stage.
+                if (!search.HasPrefix().IsValid() || search.HasPrefix().Cast().Value() != "false") {
+                    return false;
+                }
+                const auto& table = KqpCtx.Tables->ExistingTable(KqpCtx.Cluster, search.Table().Path());
+                const auto [_, index] = table.Metadata->GetIndex(search.Index().Value());
+                return index && KqpShouldFuseVectorSearchTopSort(*index, KqpCtx);
+            };
+            if (canFuseVectorSearch()
+                    && IsSingleConsumerConnection(connection, *getParents(), IsGlobal)
+                    && CanPushDqExpr(top.Count(), connection)
+                    && CanPushDqExpr(top.KeySelectorLambda(), connection)) {
+                // One task consumes the globally merged vector-search stream
+                // and can sort it directly.
+                const auto lambda = Build<TCoLambda>(ctx, node.Pos())
+                    .Args({"stream"})
+                    .Body<TCoTopSort>()
+                        .Input("stream")
+                        .KeySelectorLambda(ctx.DeepCopyLambda(top.KeySelectorLambda().Ref()))
+                        .SortDirections(top.SortDirections())
+                        .Count(top.Count())
+                        .Build()
+                    .Done();
+                if (const auto fused = DqPushLambdaToStage(stage, connection.Output().Index(), lambda, {}, ctx, optCtx)) {
+                    TExprBase output = Build<TDqCnUnionAll>(ctx, node.Pos())
+                        .Output()
+                            .Stage(fused.Cast())
+                            .Index(connection.Output().Index())
                             .Build()
                         .Done();
-                    if (const auto fused = DqPushLambdaToStage(stage, connection.Output().Index(), lambda, {}, ctx, optCtx)) {
-                        TExprBase output = Build<TDqCnUnionAll>(ctx, node.Pos())
-                            .Output()
-                                .Stage(fused.Cast())
-                                .Index(connection.Output().Index())
-                                .Build()
-                            .Done();
-                        DumpAppliedRule("FuseVectorTopSortStage", node.Ptr(), output.Ptr(), ctx);
-                        return output;
-                    }
+                    DumpAppliedRule("FuseVectorTopSortStage", node.Ptr(), output.Ptr(), ctx);
+                    return output;
                 }
             }
         }

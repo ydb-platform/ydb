@@ -310,6 +310,11 @@ TExprBase KqpBuildReadTableFullTextIndexStage(TExprBase node, TExprContext& ctx,
         .Done();
 }
 
+bool KqpShouldFuseVectorSearchTopSort(const TIndexDescription& index, const TKqpOptimizeContext& kqpCtx) {
+    return index.Type == TIndexDescription::EType::GlobalSyncVectorKMeansTree
+        || (index.Type == TIndexDescription::EType::GlobalSyncHnsw && kqpCtx.Config->HNSWFuseTopSort.Get().GetOrElse(false));
+}
+
 TExprBase KqpBuildReadTableVectorIndexStage(TExprBase node, TExprContext& ctx, const TKqpOptimizeContext& kqpCtx) {
     if (!node.Maybe<TKqlReadTableVectorIndex>()) {
         return node;
@@ -414,10 +419,8 @@ TExprBase KqpBuildReadTableVectorIndexStage(TExprBase node, TExprContext& ctx, c
     }
 
     TDqStageSettings searchStageSettings;
-    if (!hasPrefix && indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
-            && kqpCtx.Config->HNSWFuseTopSort.Get().GetOrElse(false)) {
-        // The vector transform merges all selected posting shards into one
-        // stream, including full-range search. Make its single task explicit.
+    if (!hasPrefix && KqpShouldFuseVectorSearchTopSort(*indexDesc, kqpCtx)) {
+        // The vector transform merges the selected posting shards into one stream.
         searchStageSettings.SetPartitionMode(TDqStageSettings::EPartitionMode::Single);
     }
 

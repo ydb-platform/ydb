@@ -715,10 +715,18 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
 
     @staticmethod
     def _invalid_distconf_variants(current):
-        foreign = {"nameservice_config": {"cluster_uuid": "different"}}
-        yield yaml.safe_dump({**current, "config": {**current["config"], **foreign}}), b"cluster UUID"
+        metadata = yaml.safe_dump({"metadata": current["metadata"]}).replace("cluster: ", "cluster: &cluster ", 1)
+        config = {**current["config"], "log_config": {"cluster_name": "CLUSTER_REF"}}
+        yield metadata + yaml.safe_dump({"config": config}).replace("CLUSTER_REF", "*cluster"), b"invalid alias"
+
+        invalid_base = [
+            ({"nameservice_config": {"cluster_uuid": "different"}}, b"cluster UUID"),
+            ({"nbs_config": {"console_log_level": 9}}, b"NbsConfig.ConsoleLogLevel"),
+        ]
+        for override, reason in invalid_base:
+            yield yaml.safe_dump({**current, "config": {**current["config"], **override}}), reason
         for override, reason in [
-            (foreign, b"cluster UUID"),
+            *invalid_base,
             ({"bridge_config": {"piles": [{"name": "a"}, {"name": "b"}]}}, b"bridge"),
             ({"feature_flags": {"force_distconf_disable": True}}, b"force_distconf_disable"),
             ({"self_management_config": {"enabled": False}}, b"regular Replace"),
@@ -758,11 +766,10 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         def preview(path):
             return yatest.common.execute([*cli, "write", path, *write, "--dry-run"]).std_out.decode().strip()
 
-        def reject(*args, reason=None):
+        def reject(reason, *args):
             result = yatest.common.execute([*cli, "write", paths[0], *write, *args], check_exit_code=False)
             assert result.exit_code != 0
-            if reason:
-                assert reason in result.std_err, result.std_err
+            assert reason in result.std_err, result.std_err
             assert read(paths[0]) == original
 
         # Reconstruct a snapshot between Accept and publication using two consecutive real checkpoints.
@@ -793,24 +800,23 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
 
         current["metadata"]["cluster"] = "foreign"
         edited.write_text(yaml.safe_dump(current))
-        reject()
+        reject(b"same cluster")
         current["metadata"]["cluster"] = self.metadata_section["cluster"]
         policy["enable_distconf_commit_barrier"] = False
         edited.write_text(yaml.safe_dump(current))
-        reject()
+        reject(b"regular Replace")
         policy["enable_distconf_commit_barrier"] = True
         for invalid, reason in self._invalid_distconf_variants(current):
             edited.write_text(invalid)
-            reject("--dry-run", reason=reason)
-            reject(reason=reason)
+            reject(reason, "--dry-run")
+            reject(reason)
         edited.write_text(yaml.safe_dump(current))
-        reject("--proposed-yaml", str(edited))
-        reject("--clear-proposed")
-        reject("--auto-prev")
+        for args in (["--proposed-yaml", str(edited)], ["--clear-proposed"], ["--auto-prev"]):
+            reject(b"without other metadata edits", *args)
         changed = json.loads(source.read_text())
         changed["CommittedStorageConfig"]["Generation"] = str(new_gen)
         source.write_text(json.dumps(changed))
-        reject()
+        reject(b"unedited voting checkpoint")
         source.write_text(json.dumps(original))
 
         for path in [*paths, paths[0]]:

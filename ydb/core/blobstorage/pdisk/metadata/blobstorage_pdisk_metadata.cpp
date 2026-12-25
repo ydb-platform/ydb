@@ -292,8 +292,8 @@ static void CheckRecoveryYaml(const TString& yaml, const NKikimrConfig::TAppConf
         NYamlConfig::EnumerateDistinctProjections(doc,
             {"/feature_flags", "/self_management_config", "/nameservice_config", "/bridge_config"},
             [&](NFyaml::TNodeRef config) { check(NYamlConfig::YamlToProto(config, true, false)); });
-        NYamlConfig::ValidateConfig(doc, nullptr);
     }
+    NYamlConfig::ValidateConfig(doc, NYamlConfig::CreateDefaultConfigSwissKnife().get());
 }
 
 TString RecoverPDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& source,
@@ -362,7 +362,9 @@ TString RecoverPDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDi
     }
     config.SetGeneration(generation);
     SetStorageConfigParent(config, base);
-    if (auto error = TKeeper::UpdateConfigComposite(config, yaml, std::nullopt)) {
+    const auto fetched = NYamlConfig::UpgradeMainConfigVersion(yaml);
+    NFyaml::TDocument::Parse(fetched).Resolve();
+    if (auto error = TKeeper::UpdateConfigComposite(config, yaml, fetched)) {
         ythrow yexception() << *error;
     }
     TKeeper::UpdateFingerprint(&config);
@@ -406,7 +408,7 @@ TString RecoverPDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDi
         check(accepted, !superseded);
     }
     if (source.HasAcceptedBallot()) {
-        check(source.GetProposedStorageConfig());
+        check(source.GetProposedStorageConfig(), false);
     }
     if (!dryRun) {
         StoreMetadata(path, recovered, mainKey, std::move(disk.Payload));

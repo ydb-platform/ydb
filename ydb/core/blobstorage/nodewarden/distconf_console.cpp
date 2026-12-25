@@ -263,12 +263,7 @@ namespace NKikimr::NStorage {
         if (!fetched) { // fill in 'to-be-fetched' version of config with version incremented by one
             try {
                 auto metadata = NYamlConfig::GetMainMetadata(yaml);
-                if (!metadata.Cluster) {
-                    if (!HasAppData()) {
-                        return "Missing cluster in config YAML";
-                    }
-                    metadata.Cluster = AppData()->ClusterName;
-                }
+                metadata.Cluster = metadata.Cluster.value_or(AppData()->ClusterName);
                 metadata.Version = metadata.Version.value_or(0) + 1;
                 temp = NYamlConfig::ReplaceMetadata(yaml, metadata);
             } catch (const std::exception& ex) {

@@ -226,6 +226,7 @@ public:
             auto statusCode = TranslateStatusCode(record.GetStatus());
 
             if (statusCode != Ydb::StatusIds::SUCCESS) {
+                operationInfo.AddIssue(record.GetReason());
                 shouldForget = true;
             }
 

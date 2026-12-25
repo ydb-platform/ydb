@@ -125,7 +125,7 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
                 before = inst.state.copy()
                 rejected = await stub.ConvertToBridge(
                     bridge.ConvertToBridgeRequest(skip_storage_pool_conversion=not enabled), timeout=2)
-                self.assertEqual(rejected.operation.status, model.INTERNAL_ERROR)
+                self.assertEqual(rejected.operation.status, model.GENERIC_ERROR)
                 self.assertEqual(inst.state, before)
 
                 accepted = await stub.ConvertToBridge(

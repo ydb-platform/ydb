@@ -401,18 +401,21 @@ class PileInstance:
             raise PeerError("blocked")
         return await self.transport.call(self.index, peer, op, payload, self.timings.peer_timeout)
 
-    def _local_prepare(self, proposal_id: str, new: ClusterState, sender: int) -> dict:
+    def _local_prepare(
+        self, proposal_id: str, new: ClusterState, sender: int, *, require_ready: bool = True,
+    ) -> dict:
         generation = self.replica.state.generation
         revision = self.replica.state.revision
         if self._reset_pending:
             return {"ok": False, "reason": "reset", "generation": generation}
         if self.replica.detached:
             return {"ok": False, "reason": "detached", "generation": generation}
-        if not self.ready():
+        if require_ready and not self.ready():
             return {"ok": False, "reason": "not_ready", "generation": generation}
-        ok, reason = self.replica.try_prepare(proposal_id, new, sender, self.timings.prepare_ttl)
+        ttl = self.timings.prepare_ttl
+        ok, reason = self.replica.try_prepare(proposal_id, new, sender, ttl)
         if ok:
-            return {"ok": True, "generation": generation, "revision": revision}
+            return {"ok": True, "generation": generation, "revision": revision, "prepare_ttl": ttl}
         return {"ok": False, "reason": reason, "generation": generation, "revision": revision}
 
     def _participants(self, old: ClusterState, new: ClusterState) -> typing.Tuple[typing.List[int], typing.List[int]]:
@@ -452,8 +455,9 @@ class PileInstance:
                 return peer, {"ok": False, "reason": reason, "detail": e.reason}
             return peer, reply
 
-        # Reserve locally first so the proposer's TTL starts before any peer vote.
-        local = self._local_prepare(proposal_id, new, self.index)
+        # Even an observer needs a local slot to serialize proposals, but it
+        # need not have a node majority to propose its own disconnection.
+        local = self._local_prepare(proposal_id, new, self.index, require_ready=self.index in required)
         if not local["ok"]:
             return _PhaseResult(False, {self.index: local})
         try:
@@ -478,11 +482,20 @@ class PileInstance:
             self._abort_in_background(p, proposal_id)
         # A delayed reply can outlive the reservation, even without a heartbeat.
         # Do not yield between checking ownership and installing the decision.
-        if self.replica.expire_prepared(self.timings.prepare_ttl):
+        if self.replica.expire_prepared():
             self.events.append("prepare.expired")
-        slot = self.replica.prepared
-        if slot is None or slot.proposal_id != proposal_id:
+        age = self.replica.prepared_age(proposal_id)
+        if age is None:
             refusals[self.index] = {"ok": False, "reason": "prepare_lost"}
+        else:
+            # The local reservation predates every peer vote. Its age bounds
+            # their ages without comparing clocks across processes.
+            for peer in required:
+                if peer in refusals:
+                    continue
+                ttl = replies[peer].get("prepare_ttl")
+                if ttl is None or age >= ttl:
+                    refusals[peer] = {"ok": False, "reason": "prepare_expired"}
         if refusals:
             await asyncio.gather(*(self._abort_one(p, proposal_id) for p in accepted))
             return _PhaseResult(False, refusals)
@@ -756,7 +769,7 @@ class PileInstance:
 
         await asyncio.gather(*(ping(p) for p in peers))
         self._connectivity_changed()
-        if self.replica.expire_prepared(self.timings.prepare_ttl):
+        if self.replica.expire_prepared():
             self.events.append("prepare.expired")
         await self._anti_entropy()
         self._rearm()

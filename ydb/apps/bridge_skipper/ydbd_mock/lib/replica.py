@@ -20,6 +20,7 @@ class Prepared:
     state: ClusterState
     sender: int
     since: float
+    ttl: float  # A timing update applies only to future reservations.
 
 
 class Replica:
@@ -128,8 +129,13 @@ class Replica:
 
     # ----- two-phase commit, receiver side -----
 
-    def expire_prepared(self, ttl: float) -> bool:
-        if self.prepared is not None and self._clock() - self.prepared.since > ttl:
+    def prepared_age(self, proposal_id: str) -> typing.Optional[float]:
+        if self.prepared is None or self.prepared.proposal_id != proposal_id:
+            return None
+        return self._clock() - self.prepared.since
+
+    def expire_prepared(self) -> bool:
+        if self.prepared is not None and self._clock() - self.prepared.since > self.prepared.ttl:
             self.prepared = None
             return True
         return False
@@ -147,10 +153,10 @@ class Replica:
         if new.revision != self.state.revision + 1 or new.generation not in (
                 self.state.generation, self.state.generation + 1):
             return False, "generation"
-        self.expire_prepared(ttl)
+        self.expire_prepared()
         if self.prepared is not None and self.prepared.proposal_id != proposal_id:
             return False, "busy"
-        self.prepared = Prepared(proposal_id, new.copy(), sender, self._clock())
+        self.prepared = Prepared(proposal_id, new.copy(), sender, self._clock(), ttl)
         return True, None
 
     def abort(self, proposal_id: str) -> None:

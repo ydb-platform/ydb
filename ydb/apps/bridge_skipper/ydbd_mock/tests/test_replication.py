@@ -501,10 +501,14 @@ class ConcurrencyTest(ReplicationCase):
         )
         self.assertTrue(a.ok, a.error)
         self.assertTrue(b.ok, b.error)
-        await wait_until(lambda: h.gens() == [4, 4, 4], message="two admin commits plus promote")
-        for inst in h.instances:
+        # Pile3 receives its disconnect, but no later commits. The promotion
+        # can finish on either side of that update.
+        await wait_until(lambda: h.gens() == [4, 4, b.state.generation], message="two admin commits plus promote")
+        for inst in h.instances[:2]:
             self.assertEqual(inst.state.per_pile, [S, S, D])
             self.assertEqual(inst.state.primary, 1)
+        self.assertEqual(b.state.per_pile[2], D)
+        self.assertEqual(h.instances[2].state.to_json(), b.state.to_json())
         self.assertCommitsAreConsistent(h)
 
     async def test_conflicting_commits_end_committed_once_or_with_a_distconf_style_error(self):
@@ -539,6 +543,60 @@ class ConcurrencyTest(ReplicationCase):
 
 
 class ExpiredProposalTest(ReplicationCase):
+    async def test_required_vote_expires_before_the_proposer_slot(self):
+        h = await self.make(3, timings=tiny_timings(heartbeat_interval=60.0, prepare_ttl=1.5))
+        a, b, c = h.instances
+        b.timings.update({"prepare_ttl": 0.2})
+        clock = mock.Mock(return_value=0.0)
+        call = a._call
+
+        async def delay_vote(peer, op, payload):
+            reply = await call(peer, op, payload)
+            if op == "prepare" and peer == b.index:
+                self.assertTrue(reply["ok"])
+                clock.return_value = 0.35
+                b.set_blocked([a.index, c.index])
+                winner = await b.admin_update([(a.name, DISC), (b.name, PRIMARY), (c.name, DISC)])
+                self.assertTrue(winner.ok, winner.error)
+            return reply
+
+        a.set_blocked([c.index])
+        proposal = model.derive(a.state, updates={c.index: D})
+        with mock.patch.object(a.replica, "_clock", clock), mock.patch.object(b.replica, "_clock", clock):
+            with mock.patch.object(a, "_call", delay_vote):
+                stale = await a._two_phase(proposal, "admin")
+        self.assertEqual(b.state.version, proposal.version)
+        self.assertEqual(b.state.primary, b.index)
+        self.assertFalse(stale.committed)
+        self.assertIsNone(a.replica.prepared)
+        self.assertEqual(a.state.generation, 1)
+
+    async def test_timing_change_does_not_shorten_an_existing_vote(self):
+        h = await self.make(2, timings=tiny_timings(heartbeat_interval=60.0, prepare_ttl=1.5))
+        a, b = h.instances
+        clock = mock.Mock(return_value=0.0)
+        proposal = model.derive(a.state, updates={b.index: D})
+        with mock.patch.object(b.replica, "_clock", clock):
+            self.assertTrue(b._local_prepare("first", proposal, a.index)["ok"])
+            b.timings.update({"prepare_ttl": 0.2})
+            clock.return_value = 0.35
+            await b.heartbeat_once()
+            self.assertEqual(b._local_prepare("second", proposal, a.index).get("reason"), "busy")
+            clock.return_value = 1.6
+            self.assertTrue(b._local_prepare("second", proposal, a.index)["ok"])
+
+    async def test_observer_can_disconnect_itself_without_local_quorum(self):
+        h = await self.make(2, timings=tiny_timings(quorum_fail_delay=0.1))
+        a, b = h.instances
+        for node in b.node_faults[:2]:
+            node.down = True
+        b.on_nodes_changed()
+        self.assertFalse(b.ready())
+        result = await b.admin_update([(b.name, DISC)])
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(a.state.per_pile, [S, D])
+        self.assertEqual(a.state.to_json(), b.state.to_json())
+
     async def test_expired_vote_releases_peers_and_retries_without_a_heartbeat(self):
         h = await self.make(2, timings=tiny_timings(heartbeat_interval=60.0))
         a, b = h.instances
@@ -886,7 +944,7 @@ class FailedPeerCommitTest(ReplicationCase):
         inst = h.instances[1]
         before = inst.state.copy()
         candidate = model.derive(before, updates={1: D})
-        inst.replica.prepared = Prepared("proposal", candidate.copy(), 0, 1.0)
+        inst.replica.prepared = Prepared("proposal", candidate.copy(), 0, 1.0, ttl=5.0)
         before_tracker = inst.tracker.to_json()
         before_commits = len(inst.events.query(kind="commit"))
         notifications = []

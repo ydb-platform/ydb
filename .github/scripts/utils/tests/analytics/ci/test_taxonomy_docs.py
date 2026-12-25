@@ -1,17 +1,14 @@
-#!/usr/bin/env python3
 """taxonomy.py, emitters, and the README tables must list the same names."""
 
 from __future__ import annotations
 
 import re
-import sys
 import unittest
 from pathlib import Path
 
-_SCRIPTS = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(_SCRIPTS / "analytics"))
+from github_actions import taxonomy
 
-from github_actions import taxonomy  # noqa: E402
+_SCRIPTS = Path(__file__).resolve().parents[3]
 
 _ANALYTICS = _SCRIPTS / "analytics"
 _GITHUB = _SCRIPTS.parent.parent
@@ -142,7 +139,3 @@ class TaxonomyMatchesDocsTest(unittest.TestCase):
             set(),
             f"phases missing from the README table: {sorted(known - documented)}",
         )
-
-
-if __name__ == "__main__":
-    unittest.main()

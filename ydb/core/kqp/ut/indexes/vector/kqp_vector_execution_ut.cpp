@@ -339,7 +339,7 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
                 const auto available = memory.GetAvailability();
                 UNIT_ASSERT_GT(available, 0);
                 {
-                    UNIT_ASSERT(memory.TryIncreaseUsage(available));
+                    UNIT_ASSERT(memory.TryIncreaseUsage(available, /*optional=*/false));
                     Y_DEFER { memory.DecreaseUsage(available); };
                     runtime->WaitFor("scheduler memory pressure published", [&] {
                         return resourceManager->GetLocalResources().Memory == 0;

@@ -3356,6 +3356,65 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates[0].Plan.Endpoint, A);
     }
 
+    Y_UNIT_TEST(NoViewPreservesFallbackToBscTransition) {
+        THarness fixture(EMode::Manual, {}, 1, FastRoundsWith30SecondWarmup);
+        fixture.Failed.clear();
+        fixture.FallbackEndpoints.insert(B);
+        fixture.ReplyReads();
+        fixture.Tick();
+        for (const auto& endpoint : {A, B}) {
+            fixture.FailedMethods.insert({endpoint, EYdbMethod::PlainState});
+            fixture.FailedMethods.insert({endpoint, EYdbMethod::ConnectivityState});
+        }
+        fixture.Run(31);
+        UNIT_ASSERT(fixture.Store->Read()->Decision.Blocker == EBlockerReason::NoView);
+
+        // A recovers first. B switches to BSC while its view is still stale.
+        fixture.FallbackEndpoints.clear();
+        fixture.FailedMethods.erase({A, EYdbMethod::PlainState});
+        fixture.Run(2);
+        UNIT_ASSERT(fixture.Store->Read()->Selection.View);
+        fixture.FailedMethods.clear();
+        fixture.Step();
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Endpoint(B).SelfCheck->SentAt, TMonotonic::Seconds(134));
+        fixture.Run(28);
+        UNIT_ASSERT(fixture.Store->Read()->Piles.at("b").Verdict.Verdict == EPileVerdict::Unknown);
+        fixture.Run(2);
+        UNIT_ASSERT(fixture.Store->Read()->Piles.at("b").Verdict.Verdict == EPileVerdict::Healthy);
+    }
+
+    Y_UNIT_TEST(NoViewDoesNotCountCachedHostFallbackTwice) {
+        THarness fixture(EMode::Manual, {}, 1, FastRoundsWith30SecondWarmup);
+        fixture.Failed.clear();
+        fixture.FallbackEndpoints.insert(A);
+        fixture.ReplyReads();
+        fixture.Tick();
+        for (const auto& endpoint : {A, B}) {
+            fixture.FailedMethods.insert({endpoint, EYdbMethod::PlainState});
+            fixture.FailedMethods.insert({endpoint, EYdbMethod::ConnectivityState});
+        }
+        fixture.Run(28);
+        fixture.FailedMethods.insert({A, EYdbMethod::SelfCheck});
+        fixture.Run(3);
+        UNIT_ASSERT(fixture.Store->Read()->Decision.Blocker == EBlockerReason::NoView);
+
+        // Both views recover with cached replies. The fallback from 128
+        // must not invalidate the clean send at 131 again at 132.
+        fixture.FailedMethods = {{A, EYdbMethod::SelfCheck}, {B, EYdbMethod::SelfCheck}};
+        fixture.Step();
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Endpoint(A).SelfCheck->SentAt, TMonotonic::Seconds(128));
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Endpoint(B).SelfCheck->SentAt, TMonotonic::Seconds(131));
+        ++fixture.Generation;
+        fixture.FailedMethods.insert({A, EYdbMethod::PlainState});
+        fixture.FailedMethods.insert({A, EYdbMethod::ConnectivityState});
+        fixture.Step();
+        fixture.FailedMethods.erase({B, EYdbMethod::SelfCheck});
+        fixture.Run(27);
+        UNIT_ASSERT(fixture.Store->Read()->Piles.at("b").Verdict.Verdict == EPileVerdict::Unknown);
+        fixture.Step();
+        UNIT_ASSERT(fixture.Store->Read()->Piles.at("b").Verdict.Verdict == EPileVerdict::Healthy);
+    }
+
     Y_UNIT_TEST(NoViewBreaksWarmupAndDownContinuity) {
         THarness fixture(EMode::Manual);
         fixture.Run(22);

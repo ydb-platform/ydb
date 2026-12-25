@@ -1,17 +1,12 @@
-#!/usr/bin/env python3
 """Tests for runner cpu/ram/disk cache and usage."""
 
 from __future__ import annotations
 
 import os
-import sys
 import tempfile
 import unittest
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "analytics"))
-
-from github_actions.runner_info import (  # noqa: E402
+from github_actions.runner_info import (
     INVENTORY_LABEL,
     USAGE_LABEL,
     apply_runner_labels,
@@ -121,7 +116,3 @@ class LiveProcTest(unittest.TestCase):
         self.assertGreaterEqual(snap["cpu_pct"], 0.0)
         self.assertGreaterEqual(snap["mem_used_bytes"], 0)
         self.assertGreaterEqual(snap["disk_used_bytes"], 0)
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 from __future__ import annotations
 
 import contextlib
@@ -17,13 +15,8 @@ from unittest import mock
 
 import yaml
 
-TEST_DIR = Path(__file__).resolve().parent
-CODECOV_DIR = TEST_DIR.parent
-GITHUB_DIR = CODECOV_DIR.parent.parent
-sys.path.insert(0, str(CODECOV_DIR))
-
-from codecov_suites import SUITES, suites_from_paths  # noqa: E402
-from export_coverage_lcov import (  # noqa: E402
+from codecov_suites import SUITES, suites_from_paths
+from export_coverage_lcov import (
     filter_lcov,
     filter_suite_lcov,
     generate_html_report,
@@ -32,6 +25,10 @@ from export_coverage_lcov import (  # noqa: E402
     parse_ya_llvm_cov_cmd,
     path_matches_prefixes,
 )
+
+TEST_DIR = Path(__file__).resolve().parent
+CODECOV_DIR = TEST_DIR.parent
+GITHUB_DIR = CODECOV_DIR.parent.parent
 
 
 class CodecovSuitesTest(unittest.TestCase):
@@ -1157,7 +1154,3 @@ new AsyncFunction('github', 'context', 'core', input.script)(
         self.assertEqual(workflow.count("\nconcurrency:\n"), 1)
         self.assertIn("github_token: ${{ github.token }}", workflow)
         self.assertNotIn("suites=(cpp_sdk cli cli_workload)", workflow)
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 from __future__ import annotations
 
 import contextlib
@@ -14,9 +12,7 @@ import time
 import unittest
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-import upload_coverage  # noqa: E402
+import upload_coverage
 
 
 EXPIRED = "error - Codecov -- <Error><Code>ExpiredToken</Code><Details>Request signature expired</Details></Error>"
@@ -439,7 +435,3 @@ class UploadCoverageTest(unittest.TestCase):
             )
         self.assertEqual(text, "ExpiredToken https://storage.example/report?[REDACTED] "
                          "[REDACTED]; https://codecov.io/path without query")
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -10,10 +10,10 @@ DATA(
     arcadia/.github/config/runners_footprints.yml
     arcadia/.github/scripts/utils/dashboard/runner_footprint.py
     arcadia/.github/scripts/utils/dashboard/test_metrics
-    arcadia/.github/scripts/utils/tests/_paths.py
 )
 
 TEST_SRCS(
+    conftest.py
     test_cpu_recommendations.py
     test_dashboard_js_embed.py
     test_fetch_build_dashboard.py

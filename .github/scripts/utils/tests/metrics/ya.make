@@ -4,10 +4,10 @@ TEST_CWD(.)
 
 DATA(
     arcadia/.github/scripts/utils/metrics/monitor_resources.py
-    arcadia/.github/scripts/utils/tests/_paths.py
 )
 
 TEST_SRCS(
+    conftest.py
     test_monitor_resources.py
 )
 

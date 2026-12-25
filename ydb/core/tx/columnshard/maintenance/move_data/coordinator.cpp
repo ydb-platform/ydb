@@ -41,16 +41,16 @@ void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& 
     }
 
     YDB_LOG_ENSURE(State->Phase == EPhase::ProcessingPortions);
+    const bool ownRewrite = ttl && State->InFlightRewrites.erase(ttl->GetTaskIdentifier());
+    if (ownRewrite) {
+        LWTRACK(MoveDataRewrite, State->Request.Orbit, Self->TabletID(), Self->Generation(), State->Request.Id,
+            TString(ttl->IsAborted() ? "Aborted" : "Published"), ttl->GetAbortedReason(), ttl->GetTaskIdentifier(),
+            ttl->GetPortionsToAccess().size());
+    }
     if (FinishIfYellowStop(ctx)) {
         return;
     }
     if (ttl) {
-        const bool ownRewrite = State->InFlightRewrites.erase(ttl->GetTaskIdentifier());
-        if (ownRewrite) {
-            LWTRACK(MoveDataRewrite, State->Request.Orbit, Self->TabletID(), Self->Generation(), State->Request.Id,
-                TString(ttl->IsAborted() ? "Aborted" : "Published"), ttl->GetAbortedReason(), ttl->GetTaskIdentifier(),
-                ttl->GetPortionsToAccess().size());
-        }
         if (ttl->IsAborted()) {
             if (ownRewrite) {
                 for (const auto& portion : ttl->GetPortionsToAccess()) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <util/generic/string.h>
+#include <util/generic/vector.h>
 
 #include <string>
 #include <string_view>
@@ -15,9 +16,11 @@ namespace NSQLv1Generated {
 
 namespace NYdb::NDump {
 
-struct TSecretSetting {
+struct TQueryStringSetting {
     TString Name;
     TString Value;
+    size_t Offset = 0;
+    size_t Length = 0;
 };
 
 bool SqlToProtoAst(const TString& queryStr, NSQLv1Generated::TRule_sql_query& queryProto, NYql::TIssues& issues);
@@ -32,21 +35,31 @@ bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::str
 
 TString GetBackupRoot(const TString& query);
 TString GetDatabase(const TString& query);
-TVector<TSecretSetting> GetSecretSettings(const TString& query);
+// On malformed literals, return no settings and report errors when issues is supplied.
+TVector<TQueryStringSetting> GetSecretSettings(const TString& query, NYql::TIssues* issues = nullptr);
+
+// Locate string literals in WITH clauses, retaining their byte ranges in the original SQL.
+TVector<TQueryStringSetting> GetQueryStringSettings(
+    const TString& query,
+    const TVector<TString>& names,
+    NYql::TIssues& issues);
+
+// Escape the contents of a single-quoted SQL literal, without the surrounding quotes.
+TString EscapeSqlString(TStringBuf value);
 
 std::string KeyValueToString(std::string_view key, std::string_view value);
 
 bool IsSchemaSecret(TStringBuf secretName);
 
 void RewriteSecretSettings(
-    TVector<TSecretSetting>& secretSettings,
+    TVector<TQueryStringSetting>& secretSettings,
     const TString& database,
     const TString& dbRestoreRoot);
 
-bool RewriteQuerySecrets(
+bool RewriteQuerySettings(
     TString& query,
-    TVector<TSecretSetting>& secretSettings,
-    NYql::TIssues issues);
+    const TVector<TQueryStringSetting>& settings,
+    NYql::TIssues& issues);
 
 bool RewriteQuerySecretsNoCheck(
     TString& query,

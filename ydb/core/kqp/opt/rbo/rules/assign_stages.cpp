@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/opt/physical/kqp_opt_phy_rules.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_rules.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
@@ -130,7 +131,7 @@ bool IsSingleKeyRead(const TOpRead& read, const TRBOContext& ctx) {
     }
     const auto& kqpCtx = ctx.KqpCtx;
     const auto& table = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, NYql::NNodes::TKqpTable(read.GetTable()).Path().Value());
-    return table.Metadata && table.Metadata->Kind != NYql::EKikimrTableKind::SysView;
+    return table.Metadata && NOpt::UseSource(kqpCtx, table);
 }
 
 bool IsScalarAggregateOverLimitedRowRead(const TOpAggregate& aggregate, const TPlanProps& props) {

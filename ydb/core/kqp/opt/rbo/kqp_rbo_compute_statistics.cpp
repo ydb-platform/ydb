@@ -912,7 +912,6 @@ void TOpGroupingSets::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
  * TODO: Estimate grouped cardinality and aggregation cost.
  */
 void TOpAggregate::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
-    Y_UNUSED(ctx);
     Y_UNUSED(planProps);
     if (!GetInput()->Props.Statistics.has_value()) {
         return;
@@ -936,6 +935,14 @@ void TOpAggregate::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     }
 
     const auto& inputStats = *GetInput()->Props.Statistics;
+    if (DistinctJoinKeyStats) {
+        const auto& keys = *DistinctJoinKeyStats;
+        Props.Statistics->ERows = Min(Props.Statistics->ERows, keys.ERows);
+        Props.Statistics->EBytes = keys.EBytes * (Props.Statistics->ERows / keys.ERows);
+        Props.Cost = Props.Cost.value_or(0.) + ctx.CBOCtx.ComputeDistinctRightKeysCost(inputStats.ERows, inputStats.EBytes);
+        return;
+    }
+
     const auto inputColumnsCount = GetInput()->Props.Metadata->ColumnsCount;
     // Estimate output width from the input, as before. Empty or zero-column
     // inputs have no usable average width, but a global aggregate still emits

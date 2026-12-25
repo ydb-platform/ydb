@@ -22,6 +22,8 @@ inline TInfoUnitId GetCBOColumnId(const TJoinColumn& column) {
 
 namespace NKikimr::NKqp::NOpt {
 
+std::optional<TRBOStatistics> EstimateDistinctJoinKeys(const TOptimizerStatistics& input, const TString& key);
+
 struct TRBORelOptimizerNode : public TRelOptimizerNode {
 
     TRBORelOptimizerNode(TVector<TString> labels, TOptimizerStatistics stats, TIntrusivePtr<IOperator> op) :
@@ -72,6 +74,10 @@ struct TRBOProviderContext : public TKqpProviderContext {
         NKqp::EJoinAlgoType joinAlgo,
         EJoinKind joinKind
     ) override;
+
+    TConstArrayRef<TJoinImplementation> AdditionalJoinImplementations(EJoinKind kind) const override;
+    void WithPreparedInputs(TJoinImplementation impl, EJoinKind kind, TJoinInput left, TJoinInput right,
+                            TVisitInputs visit) const override;
 
     // With cost-based lookup join, a lookup join costs the lookups of its left rows in the 
     //  target IsJoinApplicable chose, instead of the right side

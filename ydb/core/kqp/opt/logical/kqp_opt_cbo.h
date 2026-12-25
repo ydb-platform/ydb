@@ -54,6 +54,13 @@ struct TKqpProviderContext : public TBaseProviderContext {
         EJoinAlgoType joinAlgo
     ) const;
 
+    bool CanBroadcast(EJoinKind kind, double rightBytes) const {
+        return kind != EJoinKind::OuterJoin && kind != EJoinKind::Exclusion && rightBytes < CONSTS_MAPJOIN_MAX_RIGHT_BYTES;
+    }
+
+    double ComputeRightShuffleCost(double rows, double bytes) const;
+    double ComputeDistinctRightKeysCost(double rows, double bytes) const;
+
     virtual TOptimizerStatistics ComputeJoinStats(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,

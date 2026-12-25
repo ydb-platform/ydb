@@ -625,9 +625,21 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr
         if (lhsMember.Struct().Raw() != lambda.Args().Arg(0).Raw() || rhsMember.Struct().Raw() != lambda.Args().Arg(0).Raw()) {
             continue; // Nested struct fields are not IU IDs, even if numeric.
         }
-        const auto* lhsEntry = FindSourceStatistics(input, GetMemberId(lhsMember.Ref()), lineage);
-        const auto* rhsEntry = FindSourceStatistics(input, GetMemberId(rhsMember.Ref()), lineage);
+        const auto lhs = GetMemberId(lhsMember.Ref());
+        const auto rhs = GetMemberId(rhsMember.Ref());
+        const auto* lhsEntry = FindSourceStatistics(input, lhs, lineage);
+        const auto* rhsEntry = FindSourceStatistics(input, rhs, lineage);
         if (!lhsEntry || !rhsEntry) {
+            // Before decorrelation, EXISTS (SELECT ... FROM b WHERE b.k = a.k)
+            // compares b.k with a captured value. Only b.k has a local source.
+            if (input.Kind == EOperator::AddDependencies) {
+                const auto& captured = CastOperator<TOpAddDependencies>(input).GetDependencies().Keys();
+                if (captured.Contains(lhs)) {
+                    CollectDistinctKey(input, rhs, lineage);
+                } else if (captured.Contains(rhs)) {
+                    CollectDistinctKey(input, lhs, lineage);
+                }
+            }
             continue;
         }
         const auto& lhsTable = lhsEntry->TableName;
@@ -657,9 +669,30 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr
     }
 }
 
+void TKqpNewRBOTransformer::CollectDistinctKey(const IOperator& input, TInfoUnitId key, const TColumnLineage& lineage) {
+    const auto& config = *KqpCtx.Config;
+    if (config.CostBasedOptimizationLevel.Get().GetOrElse(config.GetDefaultCostBasedOptimizationLevel()) <= 1) {
+        return;
+    }
+    const auto& uniqueKey = input.Props.Metadata->KeyColumns.Items();
+    if (uniqueKey.size() == 1 && uniqueKey.front() == key) {
+        return;
+    }
+    const auto* source = FindSourceStatistics(input, key, lineage);
+    if (source && !source->TableName.empty()) {
+        SimpleColumnsByTableName[source->TableName].insert(source->ColumnName);
+    }
+}
+
 void TKqpNewRBOTransformer::CollectJoinKeysColumns(TOpJoin* join, const TColumnLineage& lineage) {
-    // For join cardinality correction, only the equi-width histogram of both join-key columns are needed.
-    // Keys of a side the join does not output are skipped.
+    // Semi and anti joins hide the right key. Its distinct count can still
+    // determine whether the CBO can broadcast a grouped right input.
+    if ((join->JoinKind == "LeftSemi" || join->JoinKind == "LeftOnly") &&
+        join->JoinKeys.Items().size() == 1 && join->JoinFilters.empty()) {
+        CollectDistinctKey(*join->GetRightInput(), join->JoinKeys.Items().front().second, lineage);
+    }
+
+    // Cardinality correction uses keys that reach the output.
     const auto& outputIUs = join->GetOutputIUs();
     auto findSource = [&](TInfoUnitId key) {
         return outputIUs.Contains(key) ? FindSourceStatistics(*join, key, lineage) : nullptr;

@@ -245,8 +245,7 @@ bool TKqpProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
             return IsLookupJoinApplicable(right, left, rightJoinKeys, leftJoinKeys, *this);
         }
         case EJoinAlgoType::MapJoin:
-            return joinKind != EJoinKind::OuterJoin && joinKind != EJoinKind::Exclusion
-                && right->Stats.ByteSize < CONSTS_MAPJOIN_MAX_RIGHT_BYTES;
+            return CanBroadcast(joinKind, right->Stats.ByteSize);
         case EJoinAlgoType::GraceJoin:
             return true;
         case EJoinAlgoType::ReverseBlockJoin:
@@ -318,6 +317,17 @@ double TKqpProviderContext::ComputeTotalJoinCost(
         + leftStats.Cost + CONSTS_RIGHT_SIDE_COST_MULT * rightStats.Cost;
 }
 
+double TKqpProviderContext::ComputeRightShuffleCost(double rows, double bytes) const {
+    const double size = rows * WeightedRowSize(rows, bytes, CONSTS_RIGHT_SIDE_BYTESIZE_FACTOR);
+    return CONSTS_SHUFFLE_RIGHT_SIDE_MULT * std::pow(size, CONSTS_SHUFFLE_RIGHT_SIDE_POW);
+}
+
+double TKqpProviderContext::ComputeDistinctRightKeysCost(double rows, double bytes) const {
+    // Charge a hash pass and conservatively exchange the whole input, even
+    // though local grouping can reduce it. MapJoin prices the broadcast.
+    return rows + ComputeRightShuffleCost(rows, bytes);
+}
+
 TOptimizerStatistics TKqpProviderContext::ComputeJoinStatsV1(
     const TOptimizerStatistics& leftStats,
     const TOptimizerStatistics& rightStats,
@@ -334,8 +344,7 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStatsV1(
         stats.Cost += CONSTS_SHUFFLE_LEFT_SIDE_MULT * std::pow(leftSideByteSize, CONSTS_SHUFFLE_LEFT_SIDE_POW);
     }
     if (shuffleRightSide) {
-        double rightSideByteSize = rightStats.Nrows * WeightedRowSize(rightStats.Nrows, rightStats.ByteSize, CONSTS_RIGHT_SIDE_BYTESIZE_FACTOR);
-        stats.Cost += CONSTS_SHUFFLE_RIGHT_SIDE_MULT * std::pow(rightSideByteSize, CONSTS_SHUFFLE_RIGHT_SIDE_POW);
+        stats.Cost += ComputeRightShuffleCost(rightStats.Nrows, rightStats.ByteSize);
     }
 
     return stats;

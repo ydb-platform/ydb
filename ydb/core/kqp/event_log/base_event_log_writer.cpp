@@ -41,11 +41,13 @@ TBaseEventLogWriter::TBaseEventLogWriter(
     TVector<std::shared_ptr<TEventLogColumn>>&& columns,
     ui32 maxBatchSize,
     const TDuration& flushInterval,
-    TFilterFunction filter)
+    TFilterFunction filter,
+    TMessageTextFunction messageTextWriter)
     : Columns(std::move(columns)),
     MaxBatchSize(maxBatchSize),
     FlushInterval(flushInterval),
-    Filter(std::move(filter))
+    Filter(std::move(filter)),
+    MessageTextWriter(std::move(messageTextWriter))
 {
     for (std::size_t i = 0; i < Columns.size(); ++i) {
         ErrorColumn = std::dynamic_pointer_cast<TDBLogMessageErrorColumn>(Columns[i]);
@@ -66,6 +68,11 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
 
     if (!Filter(message)) {
         return;
+    }
+
+    NActors::NStructuredLog::TLogMessage messageToWrite = message;
+    if (MessageTextWriter) {
+        messageToWrite.TextMessage = MessageTextWriter(message);
     }
 
     if (CheckFlushActorCreate) {
@@ -91,7 +98,7 @@ void TBaseEventLogWriter::Write(const NActors::NStructuredLog::TLogMessage& mess
 
         const auto& column = Columns[i];
         auto beforeCount = column->GetBuilderValueCount();
-        auto result = column->Write(message);
+        auto result = column->Write(messageToWrite);
         TStringBuilder errorText;
 
         switch (result.Kind) {

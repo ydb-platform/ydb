@@ -83,6 +83,7 @@ PEERDIR(
     ydb/core/kqp/common/shutdown
     ydb/core/kqp/common/simple
     ydb/core/kqp/common/warmup
+    ydb/core/kqp/event_log
     ydb/core/kqp/runtime
     ydb/core/kqp/script_executions/finalization
     ydb/core/load_test
@@ -159,6 +160,7 @@ PEERDIR(
     ydb/library/actors/prof
     ydb/library/actors/protos
     ydb/library/actors/retro_tracing
+    ydb/library/actors/struct_log/otel
     ydb/library/actors/util
     ydb/library/aws_init
     ydb/library/folder_service

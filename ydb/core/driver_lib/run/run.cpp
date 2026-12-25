@@ -4,6 +4,7 @@
 #include "service_initializer.h"
 #include "kikimr_services_initializers.h"
 
+#include <ydb/core/cms/console/log_settings_configurator.h>
 #include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
 #include <ydb/core/driver_lib/federated_query/init/initializers.h>
 #include <ydb/core/driver_lib/http_proxy/init/initializers.h>
@@ -12,6 +13,9 @@
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/event_log/audit_event_log_writer.h>
+#include <ydb/core/kqp/event_log/kqp_event_log_writer.h>
+#include <ydb/core/kqp/event_log/tli_event_log_writer.h>
 #include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
 #include <ydb/core/memory_controller/memory_controller.h>
 #include <ydb/core/path_aliasing/path_normalizer.h>
@@ -31,6 +35,9 @@
 #include <ydb/library/actors/core/executor_pool_basic.h>
 #include <ydb/library/actors/core/executor_pool_io.h>
 #include <ydb/library/actors/core/scheduler_basic.h>
+
+#include <ydb/library/actors/struct_log/otel/base_otel_log_sink.h>
+#include <ydb/library/actors/struct_log/otel/full_otel_log_sink.h>
 
 #include <ydb/library/actors/interconnect/interconnect.h>
 #include <ydb/library/actors/interconnect/poller/poller_tcp.h>
@@ -207,6 +214,12 @@
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NActorsServices::GLOBAL
+
+namespace {
+
+const TString DefaultSinkName("Default");
+
+}
 
 namespace NKikimr {
 
@@ -1965,6 +1978,167 @@ void TKikimrRunner::InitializeLogSettings(const TKikimrRunConfig& runConfig)
     LogSettings->ShortHostName = fullHostName.substr(0, firstDot);
 }
 
+std::optional<NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings>
+GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
+
+    NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings settings;
+    settings.CollectorUri = effective.GetCollectorUri();
+    settings.ScopeName = effective.GetScopeName();
+    settings.RpcTimeout = TDuration::MilliSeconds(effective.GetRpcTimeout());
+    settings.MaxFlushBatchSize = effective.GetMaxBatchSize();
+    settings.AutoFlushBatchSize = effective.GetFlushBatchSize();
+    settings.AutoFlushInterval = TDuration::MilliSeconds(effective.GetFlushBatchTimeout());
+    settings.MaxActiveRequests = effective.GetMaxActiveWrites();
+    settings.MaxQueuedMessages = effective.GetMaxQueueSize();
+    settings.FirstRetryBackoff = TDuration::MilliSeconds(effective.GetFirstRetryTimeout());
+    settings.LastRetryBackoff = TDuration::MilliSeconds(effective.GetMaxRetryTimeout());
+    settings.MaxRetryCount = effective.GetMaxWriteAttempts();
+
+    return settings;
+}
+
+std::optional<NKikimr::NKqp::NEventLog::TBaseColumnShardLogWriter::TDatabaseSettings>
+GetColumnShardDatabaseSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
+
+    NKikimr::NKqp::NEventLog::TBaseColumnShardLogWriter::TDatabaseSettings settings;
+
+    settings.DatabasePath = effective.GetDatabasePath();
+    settings.TableName = effective.GetTableName();
+    if (settings.TableName.empty()) {
+        static std::map<std::string,std::string> defaultTableNames {
+            {"kqp-requests", "kqp_requests"},
+            {"audit-schemeshard", "audit_schemeshard"},
+            {"audit-grpc-proxy", "audit_grpc_proxy"},
+            {"audit-grpc-conn", "audit_grpc_conn"},
+            {"audit-grpc-login", "audit_grpc_login"},
+            {"audit-monitoring", "audit_monitoring"},
+            {"audit-heartbeat", "audit_heartbeat"},
+            {"audit-bsc", "audit_bsc"},
+            {"audit-distconf", "audit_distconf"},
+            {"audit-web-login", "audit_web_login"},
+            {"audit-console", "audit_console"},
+            {"tli-datashard", "tli_datashard"},
+            {"tli-session", "tli_session"}
+        };
+        auto it = defaultTableNames.find(effective.GetSource());
+        if (it != end(defaultTableNames)) {
+            settings.TableName = it->second;
+        } else {
+            Cerr << "LogSinksConfig: Table name is not specified and unknown default table for source=" << effective.GetSource() << Endl;
+            return {};
+        }
+    }
+    settings.MaxBatchSize = effective.GetMaxBatchSize();
+    settings.FlushBatchSize = effective.GetFlushBatchSize();
+
+    settings.FlushTimeout = TDuration::MilliSeconds(effective.GetFlushBatchTimeout());
+
+    settings.TableShardsCount = effective.GetTableShardsCount();
+    settings.MaxWriteAttempts = effective.GetMaxWriteAttempts();
+    settings.MaxActiveWrites = effective.GetMaxActiveWrites();
+    settings.TryCreateTimeout = TDuration::MilliSeconds(effective.GetTryCreateTimeout());
+    return settings;
+}
+
+std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink) {
+
+    auto eventSource = sink.GetSource();
+    auto destination = sink.GetDestination();
+
+#define TRY_CREATE_SINK(Class, GetSettings) if (eventSource == Class :: GetSinkSourceName()    \
+             && destination == Class :: GetSinkDestinationName()) {                            \
+        auto settings = GetSettings(sink);                                                     \
+        if (!settings.has_value()) {                                                           \
+            return nullptr;                                                                    \
+        }                                                                                      \
+        return std::make_shared<Class>(settings.value());                                      \
+    }
+
+// Create event sinks
+#define TRY_CREATE_EVENT_SINK(TemplateClass, LogClass, GetSettings) \
+    TRY_CREATE_SINK(TemplateClass <LogClass>, GetSettings);
+
+#define TRY_CREATE_EVENT_SINKS(TemplateClass, GetSettings)                                                \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TKqpEventLog, GetSettings);                     \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TDataShardTliEventLog, GetSettings);            \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::TSessionTliEventLog, GetSettings);              \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TSchemeShardEventLog, GetSettings);     \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TGrpcProxyEventLog, GetSettings);       \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TGrpcConnEventLog, GetSettings);        \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TGrpcLoginEventLog, GetSettings);       \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TMonitoringEventLog, GetSettings);      \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TAuditServiceEventLog, GetSettings);    \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TBscEventLog, GetSettings);             \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TDistconfEventLog, GetSettings);        \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TWebLoginEventLog, GetSettings);        \
+    TRY_CREATE_EVENT_SINK(TemplateClass, NKqp::NEventLog::NAudit::TConsoleEventLog, GetSettings);
+
+    // Common logs to otel
+    TRY_CREATE_SINK(NActors::NStructuredLog::TFullOtelLogSink, GetBaseOtelSettings);
+
+    // Write event logs to otel
+    TRY_CREATE_EVENT_SINKS(NKqp::NEventLog::TSimpleOtelLogWriter, GetBaseOtelSettings);
+    TRY_CREATE_EVENT_SINKS(NKqp::NEventLog::TFullOtelLogWriter, GetBaseOtelSettings);
+
+    // Write event logs to columnshard
+    TRY_CREATE_EVENT_SINKS(NKqp::NEventLog::TColumnShardLogWriter, GetColumnShardDatabaseSettings);
+
+#undef TRY_CREATE_SINK
+#undef TRY_CREATE_EVENT_SINK
+#undef TRY_CREATE_EVENT_SINKS
+
+    return nullptr;
+}
+
+void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, NLog::TSettings& logSettings) {
+    NActors::NLog::TSettings::TLogSinkMap sinks;
+
+    const NKikimrConfig::TLogConfig_TSink* defaultSinkPtr{nullptr};
+    TString defaultSinkConfig;
+    for(const auto& sink: config.GetSink()) {
+        if (sink.GetSource() == DefaultSinkName) {
+            defaultSinkConfig = sink.ShortDebugString();
+            defaultSinkPtr = & sink;
+            break;
+        }
+    }
+
+    std::set<TString> keys;
+    for(const auto& sink: config.GetSink()) {
+        if (&sink == defaultSinkPtr) {
+            continue;
+        }
+
+        NKikimrConfig::TLogConfig_TSink effectiveSettings;
+        if (defaultSinkPtr != nullptr) {
+            effectiveSettings.CopyFrom(*defaultSinkPtr);
+        }
+        effectiveSettings.MergeFrom(sink);
+
+        auto sinkConfig = effectiveSettings.ShortDebugString();
+
+        if (!sink.HasSource()) {
+            Cerr << "LogSinksConfig: Source is not specified for config=" << sinkConfig << Endl;
+            continue;
+        }
+
+        if (keys.contains(sinkConfig)) {
+            Cerr << "LogSinksConfig: Configuration has duplicate sinks config=" << sinkConfig << Endl;
+            continue;
+        }
+        keys.insert(sinkConfig);
+
+        auto sinkPtr = CreateLogSink(effectiveSettings);
+        if (sinkPtr != nullptr) {
+            sinks[sinkConfig] = sinkPtr;
+        } else {
+            Cerr << "LogSinksConfig: Can't create sink config=" << sinkConfig << Endl;
+        }
+    }
+
+    logSettings.Sinks.atomic_store(MakeTrueAtomicShared<NLog::TSettings::TLogSinkMap>(std::move(sinks)));
+}
+
 void TKikimrRunner::ApplyLogSettings(const TKikimrRunConfig& runConfig)
 {
     if (!runConfig.AppConfig.HasLogConfig())
@@ -2006,6 +2180,8 @@ void TKikimrRunner::ApplyLogSettings(const TKikimrRunConfig& runConfig)
             Y_ABORT_UNLESS(LogSettings->SetSamplingRate(entry.GetSamplingRate(), component, explanation) == 0);
         }
     }
+
+    ApplyLogSinkSettings(logConfig, *LogSettings);
 }
 
 void TKikimrRunner::InitializeActorSystem(

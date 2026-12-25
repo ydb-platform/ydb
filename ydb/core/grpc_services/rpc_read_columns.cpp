@@ -415,11 +415,10 @@ private:
             TDbTupleRef rowKey(KeyColumnTypes.data(), row.data(), keyColumnCount);
 
             if (!skippedBeforeMinKey) {
-                int cmp = CompareTypedCellVectors(MinKey.GetCells().data(), rowKey.Cells().data(),
-                                                  KeyColumnTypes.data(),
-                                                  MinKey.GetCells().size(), rowKey.Cells().size());
-
-                // Skip rows before MinKey just in case (because currently sys view scan ignores key range)
+                // Some system views ignore the range. A partial from_key applies to the whole prefix.
+                const auto from = MinKey.GetCells();
+                const int cmp = CompareTypedCellVectors(from.data(), rowKey.Cells().data(),
+                                                        KeyColumnTypes.data(), from.size());
                 if (cmp > 0 || (cmp == 0 && !MinKeyInclusive)) {
                     YDB_LOG_DEBUG_CTX(ctx, "Skipped rows by sys view scan");
                     continue;
@@ -438,8 +437,6 @@ private:
             }
         }
 
-        ctx.Send(ev->Sender, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(0));
-
         bool done =
                 ev->Get()->Finished ||
                 SysViewRowsReceived >= SysViewMaxRows ||
@@ -455,6 +452,8 @@ private:
             Result.set_eos(ev->Get()->Finished && rowsExtracted == ev->Get()->Rows.size());
             return ReplySuccess(ctx);
         }
+
+        ctx.Send(ev->Sender, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(0));
     }
 
     void Handle(NKqp::TEvKqpCompute::TEvScanError::TPtr& ev, const TActorContext& ctx) {

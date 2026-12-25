@@ -1066,6 +1066,74 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         }
     }
 
+    Y_UNIT_TEST(ValidatePDiskSchedulerConfigUpdate) {
+        auto current = MakeStorageConfig(3, 2, {1});
+        auto* original = current.MutableBlobStorageConfig()->MutableServiceSet()->MutablePDisks(0);
+        original->MutablePDiskConfig()->SetLowReadWeight(0);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&current);
+        UNIT_ASSERT(!NStorage::ValidateConfig(current));
+
+        auto next = current;
+        next.SetGeneration(current.GetGeneration() + 1);
+        auto* pdisk = next.MutableBlobStorageConfig()->MutableServiceSet()->MutablePDisks(0);
+        pdisk->SetReadOnly(true);
+        UNIT_ASSERT(!NStorage::ValidateConfigUpdate(current, next));
+
+        auto checkRejected = [&](const auto& base) {
+            const auto error = NStorage::ValidateConfigUpdate(base, next);
+            UNIT_ASSERT(error);
+            UNIT_ASSERT_STRING_CONTAINS(*error, "LowReadWeight");
+        };
+        checkRejected(MakeInitialStorageConfig(3));
+        const auto path = pdisk->GetPath();
+        pdisk->SetPath("/dev/replacement");
+        checkRejected(current);
+        pdisk->SetPath(path);
+        pdisk->MutablePDiskConfig()->SetLowReadWeight(1);
+        UNIT_ASSERT(!NStorage::ValidateConfigUpdate(current, next));
+        const auto corrected = next;
+        next.SetGeneration(corrected.GetGeneration() + 1);
+        pdisk->MutablePDiskConfig()->SetLowReadWeight(0);
+        checkRejected(corrected);
+    }
+
+    Y_UNIT_TEST_TWIN(ValidateInheritedPDiskSchedulerWeightsOnReassignment, useHostDefault) {
+        auto current = MakeStorageConfig(3, 2, {1});
+        const auto clean = current;
+        auto* host = current.MutableBlobStorageConfig()->MutableDefineHostConfig(1);
+        auto* legacy = useHostDefault ? host->MutableDefaultHostPDiskConfig()
+                                     : host->MutableDrive(0)->MutablePDiskConfig();
+        legacy->SetLowReadWeight(0);
+        NStorage::TDistributedConfigKeeper::UpdateFingerprint(&current);
+
+        auto next = current;
+        next.SetGeneration(current.GetGeneration() + 1);
+        // A direct host-only update must not introduce invalid weights for a future target.
+        const auto introduced = NStorage::ValidateConfigUpdate(clean, next);
+        UNIT_ASSERT(introduced);
+        UNIT_ASSERT_STRING_CONTAINS(*introduced, "LowReadWeight");
+        UNIT_ASSERT(!NStorage::ValidateConfigUpdate(current, next));
+
+        auto* ss = next.MutableBlobStorageConfig()->MutableServiceSet();
+        ss->Clear();
+        AddMultiVDiskGroup(next, {2}, TBlobStorageGroupType::ErasureNone);
+        auto* target = ss->MutablePDisks(0);
+        target->MutablePDiskConfig()->CopyFrom(*legacy);
+        const auto error = NStorage::ValidateConfigUpdate(current, next);
+        UNIT_ASSERT_C(!error, error.value_or(""));
+
+        auto checkRejected = [&] {
+            auto error = NStorage::ValidateConfigUpdate(current, next);
+            UNIT_ASSERT(error);
+            UNIT_ASSERT_STRING_CONTAINS(*error, "LowReadWeight");
+        };
+        target->SetPath("/dev/other");
+        checkRejected();
+        target->SetPath(host->GetDrive(0).GetPath());
+        target->MutablePDiskConfig()->SetLogWeight(42);
+        checkRejected();
+    }
+
     Y_UNIT_TEST(ValidateConfigUpdateKeepsInheritedPileOverride) {
         const auto current = MakeTwoPileConfigWithInheritedOverride();
         UNIT_ASSERT(!NStorage::ValidateConfig(current)); // The committed config stays valid after a rollback.

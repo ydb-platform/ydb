@@ -125,10 +125,24 @@ namespace NKikimr::NStorage {
         } else {
             pdiskConfig->SpaceColorBorder = NKikimrBlobStorage::TPDiskSpaceColor::CYAN;
         }
+        auto apply = [&](const NKikimrBlobStorage::TPDiskConfig& cfg, TStringBuf source) {
+            if (auto error = pdiskConfig->Apply(&cfg)) {
+                YDB_LOG_WARN("Ignoring invalid PDisk scheduler weights",
+                    {"marker", "NW129"},
+                    {"PDiskId", pdiskID},
+                    {"path", path},
+                    {"source", source},
+                    {"error", *error});
+                if (configWarning && configWarning->empty()) {
+                    *configWarning = TStringBuilder() << "Ignoring scheduler weights from " << source
+                        << " because " << *error;
+                }
+            }
+        };
         if (pdisk.HasPDiskConfig()) {
-            pdiskConfig->Apply(&pdisk.GetPDiskConfig());
+            apply(pdisk.GetPDiskConfig(), "PDiskConfig");
         }
-        pdiskConfig->Apply(&Cfg->PDiskConfigOverlay);
+        apply(Cfg->PDiskConfigOverlay, "PDiskConfigOverlay");
         if (pdisk.HasExpectedSerial()) {
             pdiskConfig->ExpectedSerial = pdisk.GetExpectedSerial();
         }

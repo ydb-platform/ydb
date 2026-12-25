@@ -6,8 +6,8 @@ look up **local YDB tables**. Deprecated generic lookup sources are excluded.
 
 ## Topic workloads
 
-Run the streaming binary with either `--exactly-once` or `--read-from`.
-Both accept `--endpoint`, `--database`, `--path`, `--duration` and
+Run the streaming binary with `--exactly-once`, `--read-from` or `--text-change`.
+All three accept `--endpoint`, `--database`, `--path`, `--duration` and
 `--partitions-count`. Pass `--mon-endpoint` for each execution node to
 verify checkpoint progress. Each workload creates its own objects under a
 fresh path and removes them on exit. Long runs repeat in five-minute
@@ -45,6 +45,30 @@ without a consumer. The producer keeps writing across all four phases.
 Each phase checks every input partition and checkpoint progress for all three
 queries. The test counts duplicates separately to allow at-least-once delivery.
 `stress_default_duration` sets the total sampling time across the four phases.
+
+## Query text changes under load
+
+`tests/test_text_change.py` runs `--text-change` with checkpoints, advanced
+watermarks, `EnableStreamingQueryStateRecompute` and `EnableHoppingWindowStartCheck`.
+The producer writes numbered batches to a local topic with four partitions
+and sends the same IDs with event timestamps to a single ordered partition
+read through an external YDB source. This isolates window completeness from
+cross-partition event ordering.
+
+The stateless query tags messages with its revision. Every revision must
+read all partitions, and every acknowledged ID must arrive at least once.
+The window query starts with three-second windows and a one-second hop.
+After two checkpoints, `ALTER` shrinks the windows to two seconds. The new
+query must reproduce a closed window using only previously consumed data.
+`CREATE OR REPLACE` then adds an outer aggregation and sets `OUTPUT_FROM`
+halfway between two window ends. Neither change uses `FORCE`.
+
+The producer continues writing during both changes. It holds event time
+fixed until the replay checks pass, then advances it again. The test checks
+every output count against the acknowledged batches, allows complete
+duplicates and rejects early output. Watermark-only messages close the
+remaining windows before the final drain. The duration is split across
+the three revisions, with extra time for checkpoints and replay.
 
 ## SLJ coverage
 

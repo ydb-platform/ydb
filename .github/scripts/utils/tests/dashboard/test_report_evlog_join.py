@@ -3,25 +3,27 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _paths import TEST_METRICS, add_product_paths
+from _paths import TEST_METRICS, add_product_paths  # noqa: E402
 
 add_product_paths(TEST_METRICS)
 
-from tests_resource_dashboard import (
+from tests_resource_dashboard import (  # noqa: E402
     _build_resources_overlay,
     parse_evlog_activity,
     parse_evlog_activity_deltas,
     parse_evlog_runs,
     parse_report_chunks,
 )
-from dashboard_html_payload import build_dashboard_payload
-from dashboard_html_series import downsample_active_series
+from dashboard_html_payload import build_dashboard_payload  # noqa: E402
+from dashboard_html_series import downsample_active_series  # noqa: E402
 
 
 def test_report_chunk_key_and_evlog_run_match():
@@ -411,8 +413,6 @@ def test_active_series_downsampling_preserves_short_peak():
 
 def test_dashboard_main_falls_back_to_evlog_when_report_missing():
     # Regression-run_Large can finish without report.json (disk full).
-    import subprocess
-    import tempfile
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -454,6 +454,7 @@ def test_dashboard_main_falls_back_to_evlog_when_report_missing():
                 "--repo-root",
                 str(Path(__file__).resolve().parents[5]),
             ],
+            env=dict(os.environ, Y_PYTHON_ENTRY_POINT=":main"),
             capture_output=True,
             text=True,
             check=False,

@@ -1005,6 +1005,37 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         });
     }
 
+    CUSTOM_UNIT_TEST(PDiskSchedulerFallbackWarning) {
+        TTestActorSystem runtime(1);
+        runtime.SetupNodeSubSystems = [](ui32, TActorSystemSetup* setup) {
+            setup->RegisterSubSystem<IPDiskSubsystem>(CreatePDiskSubsystem());
+        };
+        runtime.Start();
+        auto config = MakeIntrusive<TNodeWardenConfig>();
+        const auto wardenId = runtime.Register(CreateBSNodeWarden(config), 1);
+        UNIT_ASSERT(runtime.WrapInActorContext(wardenId, [&](IActor* actor) {
+            auto& warden = *dynamic_cast<NStorage::TNodeWarden*>(actor);
+            NKikimrBlobStorage::TNodeWardenServiceSet::TPDisk pdisk;
+            pdisk.SetNodeID(1);
+            pdisk.SetPDiskID(1);
+            pdisk.SetPDiskGuid(12345);
+            pdisk.SetPath("/unused-scheduler-config-test");
+            pdisk.MutablePDiskConfig()->SetLowReadWeight(0);
+            pdisk.MutablePDiskConfig()->SetDeviceInFlight(32);
+            TString warning;
+            auto result = warden.CreatePDiskConfig(pdisk, &warning);
+            UNIT_ASSERT_STRING_CONTAINS(warning, "LowReadWeight");
+            UNIT_ASSERT_VALUES_EQUAL(result->SchedulerCfg.LowReadWeight, LowWeightDefault);
+            UNIT_ASSERT_VALUES_EQUAL(result->DeviceInFlight, 32);
+
+            pdisk.MutablePDiskConfig()->SetLowReadWeight(42);
+            config->PDiskConfigOverlay.SetLowReadWeight(0);
+            result = warden.CreatePDiskConfig(pdisk, &warning);
+            UNIT_ASSERT_STRING_CONTAINS(warning, "PDiskConfigOverlay");
+            UNIT_ASSERT_VALUES_EQUAL(result->SchedulerCfg.LowReadWeight, 42);
+        }));
+    }
+
     CUSTOM_UNIT_TEST(PhysicalChunkSizeConfigPrecedence) {
         TTestActorSystem runtime(1);
         runtime.SetupNodeSubSystems = [](ui32, TActorSystemSetup* setup) {

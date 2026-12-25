@@ -119,15 +119,23 @@ NMonitoring::TDynamicCounterPtr GetSqsQueueCountersRoot(
         ->GetSubgroup(TString("queue"), queueName);
 }
 
+NMonitoring::TDynamicCounterPtr GetYmqFolderCountersRoot(
+    const NMonitoring::TDynamicCounterPtr& countersRoot,
+    const TString& account,
+    const TString& folderId
+) {
+    return NKikimr::GetServiceCounters(countersRoot, "ymq_public")
+        ->GetSubgroup(TString("cloud"), account)
+        ->GetSubgroup(TString("folder"), folderId);
+}
+
 NMonitoring::TDynamicCounterPtr GetYmqQueueCountersRoot(
     const NMonitoring::TDynamicCounterPtr& countersRoot,
     const TString& account,
     const TString& folderId,
     const TString& queueName
 ) {
-    return NKikimr::GetServiceCounters(countersRoot, "ymq_public")
-        ->GetSubgroup(TString("cloud"), account)
-        ->GetSubgroup(TString("folder"), folderId)
+    return GetYmqFolderCountersRoot(countersRoot, account, folderId)
         ->GetSubgroup(TString("queue"), queueName);
 }
 
@@ -343,6 +351,10 @@ TTopicSqsMetricsHandler::TTopicSqsMetricsHandler(const NKikimrPQ::TPQTabletConfi
     } else {
         const auto root = GetYmqQueueCountersRoot(AppData(ctx)->Counters, Account_, FolderId_, QueueName_);
         InitYmqLeaderCounters(Counters_, root);
+
+        const auto folderRoot = GetYmqFolderCountersRoot(AppData(ctx)->Counters, Account_, FolderId_);
+        Counters_.QueuesInFolder = TShadowCounter(MakeYmqCounter(folderRoot, "queue.total_count", false));
+        Counters_.QueuesInFolder.Set(1);
     }
 }
 
@@ -369,7 +381,7 @@ void TTopicSqsMetricsHandler::AddUnreportedPartition(ui32 partitionId) {
 }
 
 TTopicSqsMetricsHandler::~TTopicSqsMetricsHandler() {
-    for (auto* gauge : {&Counters_.MessagesCount, &Counters_.InflyMessagesCount, &Counters_.OldestMessageAgeSeconds}) {
+    for (auto* gauge : {&Counters_.MessagesCount, &Counters_.InflyMessagesCount, &Counters_.OldestMessageAgeSeconds, &Counters_.QueuesInFolder}) {
         if (*gauge) {
             gauge->Set(0);
         }

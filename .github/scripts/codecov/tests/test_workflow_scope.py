@@ -11,6 +11,8 @@ import tempfile
 import unittest
 
 
+import yaml
+
 REPO_ROOT = Path(__file__).resolve().parents[4]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 PRODUCT_PATHS = [
@@ -30,19 +32,11 @@ PRODUCT_PATHS = [
 
 
 def load_workflow(name: str) -> dict:
-    # Normalize Ruby/Psych's YAML 1.1 boolean `on` key
-    # before JSON serialization; YAML 1.2 parsers can instead preserve "on".
-    result = subprocess.run(
-        [
-            "ruby", "-rjson", "-ryaml", "-e",
-            "config = YAML.safe_load(File.read(ARGV.fetch(0)), aliases: false); "
-            "config['on'] = config.delete(true) if config.key?(true); "
-            "puts JSON.generate(config)",
-            str(WORKFLOWS / name),
-        ],
-        check=True, text=True, capture_output=True,
-    )
-    return json.loads(result.stdout)
+    config = yaml.safe_load((WORKFLOWS / name).read_text())
+    # PyYAML treats an unquoted "on" as a YAML 1.1 boolean.
+    if True in config:
+        config["on"] = config.pop(True)
+    return config
 
 
 def path_is_selected(path: str, patterns: list[str]) -> bool:

@@ -8,11 +8,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _paths import TEST_METRICS, add_product_paths
+from _paths import TEST_METRICS, add_product_paths  # noqa: E402
 
 add_product_paths(TEST_METRICS)
 
-from html_embed import (
+from html_embed import (  # noqa: E402
     js_script_json,
     sanitize_for_json,
     strip_suggestion_hover_text,

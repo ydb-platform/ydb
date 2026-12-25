@@ -11,7 +11,7 @@ from pathlib import Path
 _SCRIPTS = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_SCRIPTS / "analytics"))
 
-from github_actions import taxonomy
+from github_actions import taxonomy  # noqa: E402
 
 _ANALYTICS = _SCRIPTS / "analytics"
 _GITHUB = _SCRIPTS.parent.parent

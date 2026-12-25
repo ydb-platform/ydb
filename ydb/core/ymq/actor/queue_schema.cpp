@@ -225,8 +225,7 @@ void TCreateQueueSchemaActorV2::RequestQueueParams() {
         .User(QueuePath_.UserName)
         .Queue(QueuePath_.QueueName)
         .RetryOnTimeout()
-        .Counters(UserCounters_)
-        .CreateExecutorActor(true);
+        .Counters(UserCounters_);
     if (IsCloudMode_) {
         builder
             .Text(Sprintf(ReadQueueParamsQueryCloud, Cfg().GetRoot().c_str()))
@@ -236,7 +235,7 @@ void TCreateQueueSchemaActorV2::RequestQueueParams() {
                 .Uint64("DEFAULT_MAX_QUEUES_COUNT", Cfg().GetAccountSettingsDefaults().GetMaxQueuesCount())
                 .Utf8("USER_NAME", QueuePath_.UserName)
             .ParentBuilder()
-            .StartExecutorActor();
+            .Start();
     } else {
         builder
             .Text(Sprintf(ReadQueueParamsQueryYandex, Cfg().GetRoot().c_str()))
@@ -245,7 +244,7 @@ void TCreateQueueSchemaActorV2::RequestQueueParams() {
                 .Uint64("DEFAULT_MAX_QUEUES_COUNT", Cfg().GetAccountSettingsDefaults().GetMaxQueuesCount())
                 .Utf8("USER_NAME", QueuePath_.UserName)
             .ParentBuilder()
-            .StartExecutorActor();
+            .Start();
     }
 }
 
@@ -405,13 +404,12 @@ void TCreateQueueSchemaActorV2::RequestTablesFormatSettings(const TString& accou
         .Queue(QueuePath_.QueueName)
         .RetryOnTimeout()
         .Counters(UserCounters_)
-        .CreateExecutorActor(true)
         .Text(Sprintf(GetTablesFormatQuery, Cfg().GetRoot().c_str()))
         .Params()
             .Utf8("USER_NAME", accountName)
             .Uint32("DEFAULT_TABLES_FORMAT", 1)
         .ParentBuilder()
-        .StartExecutorActor();
+        .Start();
 }
 
 void TCreateQueueSchemaActorV2::RegisterMakeDirActor(const TString& workingDir, const TString& dirName) {
@@ -963,7 +961,6 @@ void TCreateQueueSchemaActorV2::CommitNewVersion() {
         .User(QueuePath_.UserName)
         .Queue(QueuePath_.QueueName)
         .Counters(UserCounters_)
-        .CreateExecutorActor(true)
         .Text(query);
     if (isCloudEventsEnabled) {
         builder.Params()
@@ -1032,7 +1029,7 @@ void TCreateQueueSchemaActorV2::CommitNewVersion() {
             .Bool("TOPIC_CREATED", true);
     }
 
-    builder.StartExecutorActor();
+    builder.Start();
 }
 
 STATEFN(TCreateQueueSchemaActorV2::FinalizeAndCommit) {
@@ -1106,7 +1103,6 @@ void TCreateQueueSchemaActorV2::MatchQueueAttributes(
         .TablesFormat(currentTablesFormat)
         .RetryOnTimeout()
         .Counters(UserCounters_)
-        .CreateExecutorActor(true)
         .Text(query)
         .Params()
             .Uint64("QUEUE_ID_NUMBER", currentVersion)
@@ -1125,7 +1121,7 @@ void TCreateQueueSchemaActorV2::MatchQueueAttributes(
             .Utf8("USER_NAME", QueuePath_.UserName)
             .Utf8("TAGS", TagsJson_)
         .ParentBuilder()
-        .StartExecutorActor();
+        .Start();
 }
 
 STATEFN(TCreateQueueSchemaActorV2::MatchAttributes) {
@@ -1406,7 +1402,6 @@ void TDeleteQueueSchemaActorV2::NextAction() {
                 .User(QueuePath_.UserName)
                 .Queue(QueuePath_.QueueName)
                 .Counters(UserCounters_)
-                .CreateExecutorActor(true)
                 .Text(GenerateEraseQueueRecordQuery());
             if (isCloudEventsEnabled) {
                 builder.Params()
@@ -1434,7 +1429,7 @@ void TDeleteQueueSchemaActorV2::NextAction() {
                     .Uint64("NOW", nowMs);
             }
 
-            builder.StartExecutorActor();
+            builder.Start();
             break;
         }
         case EDeleting::RemoveTopic: {

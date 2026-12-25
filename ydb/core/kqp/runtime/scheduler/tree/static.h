@@ -2,6 +2,44 @@
 
 #include "common.h"
 
+#include <cmath>
+
+namespace NKikimr::NKqp::NScheduler::NHdrf {
+
+inline ui64 CalculateElasticMemoryShare(ui64 allMemoryBudget, double reservePercent) {
+    if (allMemoryBudget == Infinity() || allMemoryBudget == 0 || reservePercent <= 0.0) {
+        return allMemoryBudget;
+    }
+    if (reservePercent >= 100.0) {
+        return 0;
+    }
+    const long double elasticPart = static_cast<long double>(allMemoryBudget) * (100.0L - reservePercent) / 100.0L;
+    return elasticPart >= static_cast<long double>(allMemoryBudget)
+        ? allMemoryBudget
+        : static_cast<ui64>(elasticPart);
+}
+
+inline ui64 InflateDemandForMandatoryReserve(ui64 demand, double reservePercent) {
+    if (demand == 0 || demand == Infinity() || reservePercent <= 0.0) {
+        return demand;
+    }
+    if (reservePercent >= 100.0) {
+        return Infinity();
+    }
+    const long double keepRatio = (100.0L - reservePercent) / 100.0L;
+    const long double raw = std::ceil(static_cast<long double>(demand) / keepRatio);
+    if (raw >= static_cast<long double>(Infinity())) {
+        return Infinity();
+    }
+    ui64 inflated = Max<ui64>(demand, static_cast<ui64>(raw));
+    while (inflated < Infinity() && CalculateElasticMemoryShare(inflated, reservePercent) < demand) {
+        ++inflated;
+    }
+    return inflated;
+}
+
+} // namespace NKikimr::NKqp::NScheduler::NHdrf
+
 namespace NKikimr::NKqp::NScheduler::NHdrf::NStatic {
 
 // Build under exclusive ownership, then publish as const. References to published
@@ -99,6 +137,7 @@ public:
     TRoot(const TRoot& other)
         : TRoot(other.TotalCpuLimit, other.TotalMemoryLimit)
     {
+        MandatoryMemoryReservePercent = other.MandatoryMemoryReservePercent;
         SetAttributes(other);
         other.ForEachChild<TDatabase>([&](const TDatabase* database, size_t) {
             AddPool(std::make_shared<TDatabase>(*database));
@@ -127,6 +166,7 @@ public:
 
     ui64 TotalCpuLimit;
     ui64 TotalMemoryLimit;
+    double MandatoryMemoryReservePercent = 0;
 
 private:
     using TPool::GetOrCreatePool;

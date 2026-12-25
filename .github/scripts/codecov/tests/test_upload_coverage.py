@@ -16,7 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import upload_coverage
+import upload_coverage  # noqa: E402
 
 
 EXPIRED = "error - Codecov -- <Error><Code>ExpiredToken</Code><Details>Request signature expired</Details></Error>"
@@ -219,7 +219,7 @@ class UploadCoverageTest(unittest.TestCase):
         self.assertTrue(captured["token_available"])
         args = captured["args"]
         self.assertEqual(args[:4], ["--disable-telem", "--codecov-yml-path",
-                                   str(self.root / ".github/codecov.yml"), "upload-coverage"])
+                                    str(self.root / ".github/codecov.yml"), "upload-coverage"])
         for option, value in {
             "--sha": "a" * 40, "--branch": "feature", "--flag": "cli",
             "--slug": "owner/repository", "--name": "cli-123-2",

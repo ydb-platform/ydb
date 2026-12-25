@@ -3,16 +3,15 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
+import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "analytics"))
 
-import os
-import tempfile
-import unittest
-
-from github_actions.runner_info import (
+from github_actions.runner_info import (  # noqa: E402
     INVENTORY_LABEL,
     USAGE_LABEL,
     apply_runner_labels,

@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _paths import TEST_METRICS
+from _paths import TEST_METRICS  # noqa: E402
 
 _MODULE_PATH = TEST_METRICS / "ya_make_requirements.py"
 _SPEC = importlib.util.spec_from_file_location("ya_make_requirements", _MODULE_PATH)

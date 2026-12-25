@@ -24,14 +24,12 @@
 #include <ydb/library/table_creator/table_creator.h>
 #include <ydb/library/testlib/pq_helpers/mock_pq_gateway.h>
 #include <ydb/library/yql/providers/s3/actors/yql_s3_actors_factory_impl.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 #include <ydb/services/metadata/abstract/events.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/protobuf/json/json2proto.h>
 #include <library/cpp/protobuf/json/proto2json.h>
 #include <util/string/cast.h>
-#include <util/system/env.h>
 
 namespace NKikimr::NKqp {
 
@@ -70,6 +68,8 @@ struct TOwnerCrash final: TActorRunnableItem::TImpl<TOwnerCrash> {
 struct TContinuationTest {
     static constexpr TStringBuf QueryName = "ContinuedQuery";
     static constexpr TStringBuf QueryPath = "/Root/ContinuedQuery";
+    static constexpr TStringBuf QueryBody =
+        " AS DO BEGIN INSERT INTO OutputTopic SELECT value FROM InputTopic WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;";
 
     static std::shared_ptr<TKikimrRunner> CreateRunner(const TIntrusivePtr<NTestUtils::IMockPqGateway>& gateway, ui32 nodeCount) {
         NKikimrConfig::TAppConfig config;
@@ -84,9 +84,6 @@ struct TContinuationTest {
                 .UseRealThreads = false,
             });
     }
-
-    const TString InputTopic = MakeExternalName("input");
-    const TString OutputTopic = MakeExternalName("output");
 
     TIntrusivePtr<NTestUtils::IMockPqGateway> Gateway = NTestUtils::CreateMockPqGateway();
     std::shared_ptr<TKikimrRunner> Runner;
@@ -121,22 +118,12 @@ struct TContinuationTest {
             }
         });
 
-        const auto endpoint = GetEnv("YDB_ENDPOINT");
-        const auto database = "/" + GetEnv("YDB_DATABASE");
-        TDriver externalDriver(TDriverConfig().SetEndpoint(endpoint).SetDatabase(database));
-        NTopic::TTopicClient topics(externalDriver);
-        for (const auto& name : { InputTopic, OutputTopic }) {
-            auto status = topics.CreateTopic(name, NTopic::TCreateTopicSettings().PartitioningSettings(1, 1)).GetValueSync();
-            UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
-        }
-        Exec(TStringBuilder() << "CREATE EXTERNAL DATA SOURCE Source WITH (SOURCE_TYPE = 'Ydb', LOCATION = '" << endpoint
-                              << "', DATABASE_NAME = '" << database << "', AUTH_METHOD = 'NONE');");
+        // Local topics keep schema lookup in simulated time. External YDB sources use an asynchronous SDK DescribePath.
+        Exec("CREATE TOPIC InputTopic; CREATE TOPIC OutputTopic;");
+
         if (initializeMetadata) {
             // Initialize metadata independently of the operation being interrupted.
-            Exec(TStringBuilder() << "CREATE STREAMING QUERY Warmup WITH (RUN = FALSE) AS DO BEGIN "
-                                     "INSERT INTO Source.`"
-                                  << OutputTopic << "` SELECT value FROM Source.`" << InputTopic
-                                  << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;");
+            Exec(TStringBuilder() << "CREATE STREAMING QUERY Warmup WITH (RUN = FALSE)" << QueryBody);
             Exec("DROP STREAMING QUERY Warmup;");
         }
     }
@@ -188,10 +175,7 @@ struct TContinuationTest {
     }
 
     TString CreateQuery() const {
-        return TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery WITH (RUN = FALSE) AS DO BEGIN "
-                                   "INSERT INTO Source.`"
-                                << OutputTopic << "` SELECT value FROM Source.`" << InputTopic
-                                << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;";
+        return TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery WITH (RUN = FALSE)" << QueryBody;
     }
 
     void Replay(const TEvTrackOperationCompletion& request, ui32 node = 0) {
@@ -361,10 +345,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         f.CheckSettled();
         f.Exec("ALTER STREAMING QUERY ContinuedQuery SET (RUN = FALSE);");
         f.CheckSettled();
-        f.Exec(TStringBuilder() << "CREATE OR REPLACE STREAMING QUERY ContinuedQuery WITH (RUN = FALSE) AS DO BEGIN "
-                                   "INSERT INTO Source.`"
-                                << f.OutputTopic << "` SELECT value FROM Source.`" << f.InputTopic
-                                << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;");
+        f.Exec(TStringBuilder() << "CREATE OR REPLACE STREAMING QUERY ContinuedQuery WITH (RUN = FALSE)" << TContinuationTest::QueryBody);
         f.CheckSettled();
         f.Exec("DROP STREAMING QUERY ContinuedQuery;");
         f.CheckDropped();
@@ -2032,10 +2013,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         TBlockEvents<TEvTrackOperationCompletion> tracking(f.Runtime);
         TBlockEvents<TEvKqp::TEvQueryRequest> locking(f.Runtime, IsLockRequest);
         TBlockEvents<TEvKqp::TEvScriptRequest> starting(f.Runtime);
-        f.Start(TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery AS DO BEGIN "
-                                    "INSERT INTO Source.`"
-                                 << f.OutputTopic << "` SELECT value FROM Source.`" << f.InputTopic
-                                 << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;");
+        f.Start(TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery" << TContinuationTest::QueryBody);
         f.WaitFor("operation awaiting row lock", [&] {
             return !tracking.empty() && !locking.empty();
         });
@@ -2168,10 +2146,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         TBlockEvents<TEvKqp::TEvCancelScriptExecutionRequest> cancellation(f.Runtime, [&](const auto& ev) {
             return ev->GetRecipientRewrite() == runScriptActor;
         });
-        auto alter = f.Start(TStringBuilder() << "ALTER STREAMING QUERY ContinuedQuery SET (FORCE = TRUE) AS DO BEGIN "
-                                                 "INSERT INTO Source.`"
-                                              << f.OutputTopic << "` SELECT value || '!' FROM Source.`" << f.InputTopic
-                                              << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;");
+        auto alter = f.Start(
+            "ALTER STREAMING QUERY ContinuedQuery SET (FORCE = TRUE) AS DO BEGIN "
+            "INSERT INTO OutputTopic SELECT value || '!' FROM InputTopic WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;");
         f.WaitFor("ALTER submitted cancellation to the finalizing script", [&] {
             return !cancellation.empty();
         });
@@ -2249,10 +2226,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         TContinuationTest f(true, RemoteOwner ? 2 : 1);
         TBlockEvents<TEvTrackOperationCompletion> tracking(f.Runtime);
         TBlockEvents<TEvKqp::TEvScriptRequest> starting(f.Runtime);
-        const TString query = TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery AS DO BEGIN "
-                                                  "INSERT INTO Source.`"
-                                               << f.OutputTopic << "` SELECT value FROM Source.`" << f.InputTopic
-                                               << "` WITH (FORMAT = 'raw', SCHEMA (value String NOT NULL)); END DO;";
+        const TString query = TStringBuilder() << "CREATE STREAMING QUERY ContinuedQuery" << TContinuationTest::QueryBody;
         if constexpr (RemoteOwner) {
             f.StartOnNode(query, f.RemoteOwnerNode());
         } else {

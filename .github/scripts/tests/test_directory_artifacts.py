@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import transform_build_results
+import transform_build_results  # noqa: E402
 
 
 class DirectoryArtifactsTest(unittest.TestCase):

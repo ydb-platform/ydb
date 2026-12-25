@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from graph_compare import use_directory_outputs
+from graph_compare import use_directory_outputs  # noqa: E402
 
 
 class DirectoryOutputsTest(unittest.TestCase):

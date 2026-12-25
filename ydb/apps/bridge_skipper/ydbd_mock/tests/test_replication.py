@@ -553,10 +553,20 @@ class PrepareSlotTest(ReplicationCase):
 
     async def test_wrong_generation_is_refused_with_the_local_generation(self):
         h = await self.make(2)
-        snap = model.derive(model.derive(h.instances[1].state, updates={0: S}), updates={0: S}).to_json()
-        reply = await h.instances[1].handle_peer("prepare", 0, {"proposal_id": "x", "snapshot": snap})
-        self.assertEqual(reply["reason"], "generation")
-        self.assertEqual(reply["generation"], 1)
+        inst = h.instances[1]
+        valid = model.derive(inst.state, updates={0: S}).to_json()
+        for field in ("generation", "revision"):
+            with self.subTest(field=field):
+                snap = valid.copy()
+                snap[field] += 1
+                reply = await inst.handle_peer("prepare", 0, {"proposal_id": field, "snapshot": snap})
+                self.assertFalse(reply["ok"])
+                self.assertEqual(reply["reason"], "generation")
+                self.assertEqual(reply["generation"], 1)
+                self.assertIsNone(inst.replica.prepared)
+
+        reply = await inst.handle_peer("prepare", 0, {"proposal_id": "valid", "snapshot": valid})
+        self.assertTrue(reply["ok"])
 
     async def test_unreachable_commit_leaves_the_slot_until_the_ttl(self):
         h = await self.make(2, timings=tiny_timings(prepare_ttl=0.2))

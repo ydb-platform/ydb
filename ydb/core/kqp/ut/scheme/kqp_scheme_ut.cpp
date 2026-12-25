@@ -9011,6 +9011,16 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         }
 
         {
+            const auto result = session.ExecuteSchemeQuery(R"(
+                ALTER TABLE `/Root/table` ADD CHANGEFEED `feed` WITH (
+                    MODE = 'UPDATES', FORMAT = 'BINARY'
+                );
+            )").GetValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::UNSUPPORTED, result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "BINARY changefeed format");
+        }
+
+        {
             auto query = R"(
                 --!syntax_v1
                 ALTER TABLE `/Root/table` ADD CHANGEFEED `feed` WITH (

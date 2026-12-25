@@ -3224,6 +3224,8 @@ public:
 
                                     if (to_lower(format) == "json") {
                                         add_changefeed->set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+                                    } else if (to_lower(format) == "binary") {
+                                        add_changefeed->set_format(Ydb::Table::ChangefeedFormat::FORMAT_BINARY);
                                     } else if (to_lower(format) == "dynamodb_streams_json") {
                                         add_changefeed->set_format(Ydb::Table::ChangefeedFormat::FORMAT_DYNAMODB_STREAMS_JSON);
                                     } else if (to_lower(format) == "debezium_json") {

@@ -55,13 +55,15 @@ TGraph MakeGraph(const TRelationGraph& topology) {
     return graph;
 }
 
-TOrderingsStateMachine ShuffleOrderings(TGraph& graph) {
+TOrderingsStateMachine AssignShuffleOrderings(TGraph& graph) {
     TFDStorage storage;
     for (const auto& edge : graph.GetEdges()) {
         storage.AddShuffling(TShuffling(edge.LeftJoinKeys));
         storage.AddEquivalence(edge.LeftJoinKeys[0], edge.RightJoinKeys[0], false);
     }
-    return TOrderingsStateMachine(std::move(storage));
+    TOrderingsStateMachine fsm(std::move(storage));
+    TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+    return fsm;
 }
 
 Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
@@ -155,8 +157,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         graph.AddNode(std::make_shared<TRelOptimizerNode>("c", TOptimizerStatistics(BaseTable, 200)));
         graph.AddEdge({TSet(1), TSet(2), InnerJoin, false, false, false, {{"a", "x"}}, {{"b", "y"}}});
         graph.AddEdge({TSet(3), TSet(4), InnerJoin, false, false, false, {{"b", "y"}}, {{"c", "z"}}});
-        auto fsm = ShuffleOrderings(graph);
-        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        auto fsm = AssignShuffleOrderings(graph);
         TProvider provider;
         provider.MapSurcharge = 1.5;
 
@@ -172,8 +173,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
     Y_UNIT_TEST(ShuffleChoicesRespectExecutionModeAndHashArity) {
         TRNG rng(42);
         auto graph = MakeGraph(GeneratePath(rng, 2, {.Theta = 2.0}));
-        auto fsm = ShuffleOrderings(graph);
-        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        auto fsm = AssignShuffleOrderings(graph);
         const auto& edge = graph.GetEdge(0);
         auto& lhs = graph.GetNodes()[0].RelationOptimizerNode->Stats;
         auto& rhs = graph.GetNodes()[1].RelationOptimizerNode->Stats;
@@ -235,8 +235,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         graph.AddNode(std::make_shared<TRelOptimizerNode>("a", TOptimizerStatistics(BaseTable, 10, 1, 1000)));
         graph.AddNode(std::make_shared<TRelOptimizerNode>("b", TOptimizerStatistics(BaseTable, 50, 1, 100)));
         graph.AddEdge({TSet(1), TSet(2), InnerJoin, false, false, false, {{"a", "x"}}, {{"b", "y"}}});
-        auto fsm = ShuffleOrderings(graph);
-        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        auto fsm = AssignShuffleOrderings(graph);
         const auto& edge = graph.GetEdge(0);
         graph.GetNodes()[0].RelationOptimizerNode->Stats.LogicalOrderings = fsm.CreateState(edge.LeftJoinKeysShuffleOrderingIdx);
         graph.GetNodes()[1].RelationOptimizerNode->Stats.LogicalOrderings = fsm.CreateState(edge.RightJoinKeysShuffleOrderingIdx);
@@ -274,8 +273,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
 
         TRNG rng(42);
         auto graph = MakeGraph(GeneratePath(rng, 3, {.Theta = 2.0}));
-        auto fsm = ShuffleOrderings(graph);
-        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        auto fsm = AssignShuffleOrderings(graph);
         TProvider provider;
         const auto best = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm), TFilter{}).Solve();
         const auto& leaf = best->LeftArg->Kind == RelNodeType ? best->LeftArg : best->RightArg;
@@ -314,8 +312,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         graph.AddEdge({TSet(1), TSet(2), InnerJoin, false, false, false, {{"a", "x"}}, {{"b", "x"}}});
         graph.AddEdge({TSet(2), TSet(4), InnerJoin, false, false, false, {{"b", "y"}}, {{"c", "y"}}});
         graph.AddEdge({TSet(7), TSet(8), InnerJoin, false, false, false, {{"c", "z"}}, {{"d", "z"}}});
-        auto fsm = ShuffleOrderings(graph);
-        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        auto fsm = AssignShuffleOrderings(graph);
         TProvider provider;
         const TDistributionProperty distribution(fsm);
         const auto best = TPropertyJoinSolver(graph, provider, Timeout, distribution).Solve();
@@ -339,8 +336,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         graph.AddNode(std::make_shared<TRelOptimizerNode>("a", TOptimizerStatistics(BaseTable, 100)));
         graph.AddNode(std::make_shared<TRelOptimizerNode>("b", TOptimizerStatistics(BaseTable, 10)));
         graph.AddEdge({TSet(1), TSet(2), LeftJoin, false, false, false, {{"a", "x"}}, {{"b", "y"}}});
-        auto fsm = ShuffleOrderings(graph);
-        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        auto fsm = AssignShuffleOrderings(graph);
         TProvider provider;
         provider.MapSurcharge = 50;
         const auto best = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
@@ -383,10 +379,14 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             graph.AddEdge({TSet(1), TSet(2), kind, false, false, false, x, y});
             TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
             TProvider provider;
-            provider.MapSurcharge = kind == Cross ? 0. : 50.;
+            provider.MapSurcharge = 50.;
             auto classic = TPropertyJoinSolver(graph, provider, Timeout).Solve();
             auto dist = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
             UNIT_ASSERT(classic->JoinType == kind && dist->JoinType == kind);
+            UNIT_ASSERT(classic->JoinAlgo == EJoinAlgoType::GraceJoin && dist->JoinAlgo == classic->JoinAlgo);
+            if (kind == Cross) {
+                UNIT_ASSERT_VALUES_EQUAL(dist->Stats.Cost, classic->Stats.Cost);
+            }
             UNIT_ASSERT_VALUES_EQUAL(Order(classic), "(a,b)");
             UNIT_ASSERT_VALUES_EQUAL(Order(dist), "(a,b)");
             UNIT_ASSERT_VALUES_EQUAL(dist->Stats.LogicalOrderings.ContainsShuffle(xId), left);
@@ -437,8 +437,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             TGraph::TEdge bc(TSet(4), TSet(2), InnerJoin, false, false, true, {{"c", "y"}}, {{"b", "y"}});
             graph.AddEdge(reverse ? bc : ac);
             graph.AddEdge(reverse ? ac : bc);
-            auto fsm = ShuffleOrderings(graph);
-            TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+            auto fsm = AssignShuffleOrderings(graph);
             const auto& key = graph.GetEdge(reverse ? 4 : 2);
             graph.GetNodes()[2].RelationOptimizerNode->Stats.LogicalOrderings = fsm.CreateState(key.RightJoinKeysShuffleOrderingIdx);
 
@@ -488,11 +487,12 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         graph.AddEdge({TSet(1), TSet(2), InnerJoin, false, false, true, {{"a", "x"}}, {{"b", "x"}}});
         graph.AddEdge({TSet(2), TSet(1), LeftJoin, false, false, false, {{"b", "y"}}, {{"a", "y"}}});
         TProvider provider;
-        auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve();
+        auto fsm = AssignShuffleOrderings(graph);
+        auto plan = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
         UNIT_ASSERT_VALUES_EQUAL(Order(plan), "(b,a)");
         UNIT_ASSERT(plan->JoinType == LeftJoin);
         UNIT_ASSERT_DOUBLES_EQUAL(plan->Stats.Nrows, 6., 1e-10); // 20 rows, then the default column equality.
-        auto tree = ConvertFromInternal(plan, false, nullptr);
+        auto tree = ConvertFromInternal(plan, true, &fsm.FDStorage);
         AddMissingConditions(graph, tree);
         UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.front().AttributeName, "y");
@@ -511,10 +511,11 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             graph.AddEdge({TSet(1), TSet(6), kind, false, false, false, {{"a", "x"}}, {{"c", "x"}}});
             graph.AddEdge({TSet(4), TSet(3), InnerJoin, false, false, true, {{"c", "x"}}, {{"a", "x"}}});
             TProvider provider;
-            auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve();
+            auto fsm = AssignShuffleOrderings(graph);
+            auto plan = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
             UNIT_ASSERT_VALUES_EQUAL(Order(plan), "(a,(b,c))");
             UNIT_ASSERT_DOUBLES_EQUAL(plan->Stats.Nrows, kind == InnerJoin ? 40. : 12., 1e-10);
-            auto tree = ConvertFromInternal(plan, false, nullptr);
+            auto tree = ConvertFromInternal(plan, true, &fsm.FDStorage);
             AddMissingConditions(graph, tree);
             UNIT_ASSERT_VALUES_EQUAL(tree->PostJoinConditions.empty(), kind == InnerJoin);
         }
@@ -535,8 +536,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         graph.AddEdge({TSet(5), TSet(2), LeftJoin, false, false, false, {{"a", "b"}}, {{"b", "a"}}});
         graph.AddEdge(graph.GetEdge(0));
         graph.AddEdge({TSet(7), TSet(8), InnerJoin, false, false, false, {{"c", "d"}}, {{"d", "c"}}});
-        auto fsm = ShuffleOrderings(graph);
-        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        auto fsm = AssignShuffleOrderings(graph);
         TProvider provider;
         for (bool distribution : {false, true}) {
             auto solve = [&](const TOptimizerHints& hints) {
@@ -597,9 +597,10 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
                 return algo == EJoinAlgoType::MapJoin;
             }
         } provider;
-        const auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve();
+        auto fsm = AssignShuffleOrderings(graph);
+        const auto plan = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
         UNIT_ASSERT_VALUES_EQUAL(Order(plan), "(c,(a,b))");
-        auto tree = ConvertFromInternal(plan, false, nullptr);
+        auto tree = ConvertFromInternal(plan, true, &fsm.FDStorage);
         AddMissingConditions(graph, tree);
         UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 80);
     }
@@ -615,15 +616,15 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         // A fixed direction prevents AB -> C from becoming a filter at AC | B.
         graph.AddEdge({TSet(3), TSet(4), InnerJoin, false, false, false, {{"b", "x"}}, {{"c", "x"}}});
         TProvider provider;
-        auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve();
+        auto fsm = AssignShuffleOrderings(graph);
+        auto plan = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
         UNIT_ASSERT_VALUES_EQUAL(Order(plan), "((a,b),c)");
     }
 
     Y_UNIT_TEST(CyclicJoinsDeliverAllCrossingEqualities) {
         TRNG rng(42);
         auto graph = MakeGraph(GenerateClique(rng, 4, {.Theta = 2.0}));
-        auto fsm = ShuffleOrderings(graph);
-        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        auto fsm = AssignShuffleOrderings(graph);
         TOrderingsStateMachine::TFDSet expected;
         for (const auto& edge : graph.GetEdges()) {
             expected |= edge.FDs;
@@ -658,8 +659,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
                 graph.GetNodes()[i].RelationOptimizerNode->Stats = TOptimizerStatistics(BaseTable, rows, 2, 8 * rows);
             }
             TProvider provider;
-            auto fsm = ShuffleOrderings(graph);
-            TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+            auto fsm = AssignShuffleOrderings(graph);
             for (bool distribution : {false, true}) {
                 auto plan = distribution
                     ? TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve()
@@ -702,8 +702,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         for (const auto& item : cases) {
             TRNG rng(42);
             auto graph = MakeGraph(item.Generate(rng, item.Size, {.Alpha = 0.2, .Theta = 2.0}));
-            auto fsm = ShuffleOrderings(graph);
-            TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+            auto fsm = AssignShuffleOrderings(graph);
             TProvider provider;
             for (const bool partitioned : {false, true}) {
                 provider.MapSurcharge = partitioned ? 3.5 : 0.;

@@ -15,11 +15,10 @@ class TSpaceWatcher: public TActorBootstrapped<TSpaceWatcher> {
     NActors::TActorId FindSubDomainPathIdActor;
     std::optional<NKikimr::TLocalPathId> SubDomainPathId;
     std::optional<NKikimr::TLocalPathId> WatchingSubDomainPathId;
-    // SubDomainOutOfSpace is stored as a ui64. Older readers block on any nonzero value.
-    static constexpr ui64 LegacyOutOfSpace = 1;
-    static constexpr ui64 DiskQuotaExceeded = 2;
-    static constexpr ui64 StorageSpaceExhausted = 4;
-    ui64 SubDomainSpaceStatus = 0;
+    // A combined report blocks writes without confirming either cause.
+    bool SubDomainOutOfSpace = false;
+    bool SubDomainDiskQuotaExceeded = false;
+    bool SubDomainStorageSpaceExhausted = false;
     bool SubDomainSmallBlobsQuotaExceeded = false;
 
 public:
@@ -37,15 +36,15 @@ public:
     }
 
     bool IsSubDomainOutOfSpace() const {
-        return SubDomainSpaceStatus != 0;
+        return SubDomainOutOfSpace;
     }
 
     bool IsSubDomainDiskQuotaExceeded() const {
-        return SubDomainSpaceStatus & DiskQuotaExceeded;
+        return SubDomainDiskQuotaExceeded;
     }
 
     bool IsSubDomainStorageSpaceExhausted() const {
-        return SubDomainSpaceStatus & StorageSpaceExhausted;
+        return SubDomainStorageSpaceExhausted;
     }
 
     bool IsSubDomainSmallBlobsQuotaExceeded() const {

@@ -796,7 +796,8 @@ TString TTxMonitoring::RenderMainPage() {
     html << "<b>LastNormalizerSequentialId :</b> " << Self->NormalizerController.GetLastSavedNormalizerId() << "<br />";
     html << "<b>SubDomainLocalPathId :</b> " << Self->SpaceWatcher->SubDomainPathId.value_or(0) << "<br />";
     html << "<b>SubDomainOutOfSpace :</b> " << Self->SpaceWatcher->IsSubDomainOutOfSpace() << "<br />";
-    if (Self->SpaceWatcher->SubDomainSpaceStatus != TSpaceWatcher::LegacyOutOfSpace) {
+    if (!Self->SpaceWatcher->IsSubDomainOutOfSpace() || Self->SpaceWatcher->IsSubDomainDiskQuotaExceeded() ||
+        Self->SpaceWatcher->IsSubDomainStorageSpaceExhausted()) {
         html << "<b>SubDomainDiskQuotaExceeded :</b> " << Self->SpaceWatcher->IsSubDomainDiskQuotaExceeded() << "<br />";
         html << "<b>SubDomainStorageSpaceExhausted :</b> " << Self->SpaceWatcher->IsSubDomainStorageSpaceExhausted() << "<br />";
     }

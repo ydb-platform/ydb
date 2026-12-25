@@ -195,7 +195,7 @@ struct TConsumerEnv {
     }
 
     void FetchMessages(ui64 count, ui64 firstOffset = 0) {
-        Runtime.Send(new IEventHandle(Consumer, Tablet, new TEvPQ::TEvEndOffsetChanged(firstOffset + count)));
+        Runtime.Send(IEventHandle::Create(Consumer, Tablet, NActors::NewEvent<TEvPQ::TEvEndOffsetChanged>(firstOffset + count)));
         auto fetch = Runtime.GrabEdgeEvent<TEvPersQueue::TEvRequest>(TDuration::Seconds(5));
         UNIT_ASSERT(fetch);
         Runtime.Send(new IEventHandle(Consumer, Tablet, MakeFetchResponse(firstOffset, count, Now()).Release()));
@@ -235,7 +235,7 @@ struct TConsumerEnv {
     }
 
     void SendWakeup(ui64 tag) {
-        Runtime.Send(new IEventHandle(Consumer, Consumer, new TEvents::TEvWakeup(tag)), 0, true);
+        Runtime.Send(IEventHandle::Create(Consumer, Consumer, NActors::NewEvent<TEvents::TEvWakeup>(tag)), 0, true);
     }
 
     void DeliverProcessing() {
@@ -244,7 +244,7 @@ struct TConsumerEnv {
     }
 
     THolder<TEvPQ::TEvGetMLPConsumerStateResponse> GetState() {
-        Runtime.Send(new IEventHandle(Consumer, Reader, new TEvPQ::TEvGetMLPConsumerStateRequest(kTopic, kConsumer, 0)));
+        Runtime.Send(IEventHandle::Create(Consumer, Reader, NActors::NewEvent<TEvPQ::TEvGetMLPConsumerStateRequest>(kTopic, kConsumer, 0)));
         auto state = Runtime.GrabEdgeEvent<TEvPQ::TEvGetMLPConsumerStateResponse>(TDuration::Seconds(5));
         UNIT_ASSERT(state);
         return state;
@@ -396,7 +396,7 @@ Y_UNIT_TEST(RegularPersistDoesNotStickProcessingScheduled) {
     // Fetch does not persist by itself; the next Processing wakeup writes the new
     // message together with the lock. Do not consume that KV before the assert.
     env.SendRead(TDuration::Seconds(60), TDuration::Seconds(30));
-    env.Runtime.Send(new IEventHandle(env.Consumer, env.Tablet, new TEvPQ::TEvEndOffsetChanged(2)));
+    env.Runtime.Send(IEventHandle::Create(env.Consumer, env.Tablet, NActors::NewEvent<TEvPQ::TEvEndOffsetChanged>(2)));
     auto fetch = env.Runtime.GrabEdgeEvent<TEvPersQueue::TEvRequest>(TDuration::Seconds(5));
     UNIT_ASSERT(fetch);
     env.Runtime.Send(new IEventHandle(

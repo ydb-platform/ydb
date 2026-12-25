@@ -18,6 +18,7 @@
 #include <util/string/cast.h>
 #include <util/stream/str.h>
 
+#include <array>
 #include <functional>
 #include <utility>
 
@@ -128,11 +129,11 @@ struct TOperationFunctionTestCase {
     TOperationOption Option;
 };
 
-constexpr TOperationFunctionTestCase OperationFunctions[] = {
-    {"CurrentAuthenticatedUser", &TYqlOperationOptions::AuthenticatedUser},
-    {"CurrentOperationId", &TYqlOperationOptions::Id},
-    {"CurrentOperationSharedId", &TYqlOperationOptions::SharedId},
-};
+constexpr std::array<TOperationFunctionTestCase, 3> OperationFunctions = {{
+    {.Callable = "CurrentAuthenticatedUser", .Option = &TYqlOperationOptions::AuthenticatedUser},
+    {.Callable = "CurrentOperationId", .Option = &TYqlOperationOptions::Id},
+    {.Callable = "CurrentOperationSharedId", .Option = &TYqlOperationOptions::SharedId},
+}};
 
 TString AnnotateOperationFunction(TStringBuf callable, TTypeAnnotationContext& types) {
     TExprContext ctx;
@@ -179,7 +180,7 @@ TString RunOperationFunctionsLineage(const TQContext& context, const TString& va
     UNIT_ASSERT_C(program->ParseSql(), program->Issues().ToString());
     UNIT_ASSERT_C(program->Compile("ut"), program->Issues().ToString());
     TStringStream expression;
-    const auto status = program->Lineage("ut", nullptr, &expression);
+    const auto status = program->Lineage("ut", /*traceOut=*/nullptr, &expression);
     UNIT_ASSERT_C(status == TProgram::TStatus::Ok, program->Issues().ToString());
     return expression.Str();
 }
@@ -208,7 +209,7 @@ Y_UNIT_TEST(ValuesRoundTrip) {
 }
 
 Y_UNIT_TEST(WithoutCapture) {
-    const TMaybe<TString> localValues[] = {Nothing(), TString(), TString("local-value")};
+    const std::array<TMaybe<TString>, 3> localValues = {Nothing(), TString(), TString("local-value")};
     for (const auto& testCase : OperationFunctions) {
         for (const auto& value : localValues) {
             TTypeAnnotationContext types;
@@ -221,7 +222,7 @@ Y_UNIT_TEST(WithoutCapture) {
 Y_UNIT_TEST(MissingReplayData) {
     const auto storage = MakeMemoryQStorage();
     storage->MakeWriter("missing-operation-context", {})->Commit().GetValueSync();
-    const TMaybe<TString> localValues[] = {Nothing(), TString(), TString("local-value")};
+    const std::array<TMaybe<TString>, 3> localValues = {Nothing(), TString(), TString("local-value")};
     for (const auto mode : {EQPlayerCaptureMode::MetaOnly, EQPlayerCaptureMode::Full}) {
         for (const auto& testCase : OperationFunctions) {
             for (const auto& value : localValues) {

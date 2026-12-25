@@ -4323,7 +4323,7 @@ bool IsRewriteSwitchOverExtractMembersAllowed(const TOptimizeContext& optCtx) {
 bool AllowPropagateSomeTraitsUnusedColumns(const TOptimizeContext& optCtx) {
     YQL_ENSURE(optCtx.Types);
     static const char OptName[] = "PropagateSomeTraitsUnusedColumns";
-    return IsOptimizerEnabled<OptName>(*optCtx.Types) && !IsOptimizerDisabled<OptName>(*optCtx.Types);
+    return !IsOptimizerDisabled<OptName>(*optCtx.Types);
 }
 
 bool IsSomeMergeLambda(const TExprNode& lambda) {

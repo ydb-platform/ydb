@@ -62,6 +62,45 @@ Y_UNIT_TEST_SUITE(KqpStageGraph) {
         UNIT_ASSERT(graph.FindUniqueEdge(right, result) == &second);
     }
 
+    Y_UNIT_TEST(FuseMapReadPreservesOtherEdges) {
+        TStageGraph graph;
+        const auto& scan = graph.AddSourceStage(NYql::EStorageType::ColumnStorage);
+        const auto& other = graph.AddStage();
+        const auto& join = graph.AddStage();
+        const auto& result = graph.AddStage();
+        const auto& shuffle = graph.Connect(other, join, MakeIntrusive<TShuffleConnection>(TOrderedIUs<>{}, 0));
+        const auto& map = graph.Connect(scan, join, MakeIntrusive<TMapConnection>(0));
+        const auto& output = graph.Connect(join, result, MakeIntrusive<TUnionAllConnection>(0));
+        UNIT_ASSERT(!graph.TryFuseColumnRead(shuffle));
+        UNIT_ASSERT(graph.TryFuseColumnRead(map));
+        UNIT_ASSERT(graph.IsConnected());
+        UNIT_ASSERT(!graph.ContainsCycles());
+        UNIT_ASSERT_VALUES_EQUAL(graph.TopologicalOrder().size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(graph.Edges().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(graph.IncomingEdges(join).size(), 1);
+        UNIT_ASSERT(graph.FindUniqueEdge(other, join) == &shuffle);
+        UNIT_ASSERT(graph.FindUniqueEdge(join, result) == &output);
+        UNIT_ASSERT(&graph.GetEdge(output.Id()) == &output);
+        UNIT_ASSERT(join.IsFusedRead());
+        UNIT_ASSERT_VALUES_EQUAL(graph.GetOutput(join, 0), 0);
+    }
+
+    Y_UNIT_TEST(KeepSharedAndCompetingMapInputs) {
+        TStageGraph graph;
+        const auto& first = graph.AddSourceStage(NYql::EStorageType::ColumnStorage);
+        const auto& second = graph.AddSourceStage(NYql::EStorageType::ColumnStorage);
+        const auto& join = graph.AddStage();
+        const auto& sibling = graph.AddStage();
+        const auto& left = graph.Connect(first, join, MakeIntrusive<TMapConnection>(0));
+        const auto& right = graph.Connect(second, join, MakeIntrusive<TMapConnection>(0));
+        const auto& shared = graph.Connect(first, sibling, MakeIntrusive<TMapConnection>(1));
+        UNIT_ASSERT(!graph.TryFuseColumnRead(shared));
+        UNIT_ASSERT(!graph.TryFuseColumnRead(left));
+        UNIT_ASSERT(!graph.TryFuseColumnRead(right));
+        UNIT_ASSERT_VALUES_EQUAL(graph.Edges().size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(graph.Stages().size(), 4);
+    }
+
     Y_UNIT_TEST(ReplacementPreservesOutputAndOwnsSettings) {
         TStageGraph graph;
         const auto& source = graph.AddStage();

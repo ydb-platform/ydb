@@ -254,7 +254,7 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
         }
     }
 
-    Y_UNIT_TEST(ExpandReplicateReplacesAllPorts) {
+    Y_UNIT_TEST(ExpandReplicateReplacesAllOutputs) {
         TIdTestContext f;
         f.Config->_KqpEnableSpilling = false;
         const auto source = f.Id(), call = f.Id(), result = f.Id();
@@ -309,7 +309,7 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
                 // Consumers keep their IDs; a copy Map may also forward the producer's.
                 UNIT_ASSERT(outputs.IsSubsetOf(root->GetInput()->GetOutputIUs()));
                 NTests::AssertIdInvariants(*root, root->PlanProps);
-                // A consumer keeps the original read, even without the primary port.
+                // A consumer keeps the original read, even without the primary output.
                 bool keepsRead = false;
                 for (const auto& item : *root) {
                     keepsRead |= item.Current == read.Get();
@@ -573,7 +573,7 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
         }
     }
 
-    Y_UNIT_TEST(SingletonReplicateCollapsesEitherPortAndIgnoresHubReferences) {
+    Y_UNIT_TEST(SingletonReplicateCollapsesEitherOutputAndIgnoresHubReferences) {
         for (const bool secondary : {false, true}) {
             TIdTestContext f;
             const auto source = f.Id();
@@ -593,7 +593,7 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
             NTests::AssertIdInvariants(*root, root->PlanProps);
         }
 
-        // Collapsing the input of another replication must preserve its port
+        // Collapsing the input of another replication must preserve its output
         // list while the sibling consumer is still waiting to be visited.
         for (const bool secondary : {false, true}) {
             TIdTestContext f;
@@ -607,7 +607,7 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
             const auto rightId = *right->GetOutputIUs().begin();
             auto root = f.Root(MakeIntrusive<TOpJoin>(left, right, f.Pos, "Cross", TJoinIUs{}),
                 {{leftId, "left"}, {rightId, "right"}});
-            // The outer input now owns the inner port alone; collapse destroys
+            // The outer input now owns the inner output alone; collapse destroys
             // that operator while the shared binding itself remains alive.
             retained.Reset();
             unused.Reset();
@@ -1113,9 +1113,9 @@ Y_UNIT_TEST_SUITE(KqpRboRebindConsumers) {
         auto hub = TReplicate::Create(plan.Source({first, second}), plan.Pos, plan.Root.PlanProps.InfoUnitRegistry);
         auto left = hub->AddOutput();
         auto right = hub->AddOutput();
-        auto* port = right.get();
-        const auto localFirst = *port->GetRebindings().Find(first);
-        const auto localSecond = *port->GetRebindings().Find(second);
+        auto* replicateOutput = right.get();
+        const auto localFirst = *replicateOutput->GetRebindings().Find(first);
+        const auto localSecond = *replicateOutput->GetRebindings().Find(second);
         auto join = MakeIntrusive<TOpJoin>(std::move(left), std::move(right), plan.Pos, "Inner",
             TPairedIUs{{first, localFirst}, {second, localSecond}});
         auto* consumer = join.get();
@@ -1125,8 +1125,8 @@ Y_UNIT_TEST_SUITE(KqpRboRebindConsumers) {
         RebindConsumers(*hub->GetInput(), {{first, second}, {second, first}}, plan.Root.PlanProps.Subplans);
         hub->SetInput(plan.Source({first, second}));
 
-        UNIT_ASSERT_VALUES_EQUAL(*port->GetRebindings().Find(second), localFirst);
-        UNIT_ASSERT_VALUES_EQUAL(*port->GetRebindings().Find(first), localSecond);
+        UNIT_ASSERT_VALUES_EQUAL(*replicateOutput->GetRebindings().Find(second), localFirst);
+        UNIT_ASSERT_VALUES_EQUAL(*replicateOutput->GetRebindings().Find(first), localSecond);
         UNIT_ASSERT(consumer->JoinKeys.Contains(second, localFirst));
         UNIT_ASSERT(consumer->JoinKeys.Contains(first, localSecond));
         UNIT_ASSERT(consumer->GetOutputIUs() == (TUnorderedIUs{first, second, localFirst, localSecond}));

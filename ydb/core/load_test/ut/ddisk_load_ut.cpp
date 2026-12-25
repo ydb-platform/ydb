@@ -116,7 +116,7 @@ struct TControlledLoad {
 
     void Pump() {
         Runtime.Schedule(TDuration::MicroSeconds(1),
-            new IEventHandle(Barrier, Fake, new TEvents::TEvWakeup()), nullptr, 1);
+            IEventHandle::Create(Barrier, Fake, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, 1);
         Runtime.WaitForEdgeActorEvent<TEvents::TEvWakeup>(Barrier, false);
     }
 
@@ -168,7 +168,7 @@ struct TControlledLoad {
     }
 
     void Wakeup() {
-        Runtime.Send(new IEventHandle(Load, Parent, new TEvents::TEvWakeup()), 1);
+        Runtime.Send(IEventHandle::Create(Load, Parent, NActors::NewEvent<TEvents::TEvWakeup>()), 1);
         Pump();
     }
 

@@ -34,7 +34,8 @@ void TGarbageCollectionActor::Handle(NWrappers::NExternalStorage::TEvDeleteObjec
                 {"exception", error.GetExceptionName()},
                 {"message", error.GetMessage()},
                 {"key", key});
-            Schedule(delay, new NWrappers::NExternalStorage::TEvDeleteObjectRequest(Aws::S3::Model::DeleteObjectRequest().WithKey(key)));
+            Schedule(delay,
+                NActors::NewEvent<NWrappers::NExternalStorage::TEvDeleteObjectRequest>(Aws::S3::Model::DeleteObjectRequest().WithKey(key)));
             return;
         }
     }
@@ -81,16 +82,14 @@ void TGarbageCollectionActor::CheckFinished() {
         YDB_LOG_INFO("",
             {"actor", "TGarbageCollectionActor"},
             {"event", "finished"});
-        TActorContext::AsActorContext().Send(TabletActorId, std::make_unique<NColumnShard::TEvPrivate::TEvGarbageCollectionFinished>(GCTask));
+        TActorContext::AsActorContext().Send(TabletActorId, NActors::NewEvent<NColumnShard::TEvPrivate::TEvGarbageCollectionFinished>(GCTask));
     }
 }
 
 void TGarbageCollectionActor::StartDeletingObject(const TString& key) const {
     auto awsRequest = Aws::S3::Model::DeleteObjectRequest().WithKey(key);
-    auto request = std::make_unique<NWrappers::NExternalStorage::TEvDeleteObjectRequest>(awsRequest);
-    auto hRequest = std::make_unique<IEventHandle>(NActors::TActorId(), TActorContext::AsActorContext().SelfID, request.release());
-    TAutoPtr<TEventHandle<NWrappers::NExternalStorage::TEvDeleteObjectRequest>> evPtr(
-        (TEventHandle<NWrappers::NExternalStorage::TEvDeleteObjectRequest>*)hRequest.release());
+    auto evPtr = IEventHandle::Downcast<NWrappers::NExternalStorage::TEvDeleteObjectRequest>(IEventHandle::Create(NActors::TActorId(),
+        TActorContext::AsActorContext().SelfID, NActors::NewEvent<NWrappers::NExternalStorage::TEvDeleteObjectRequest>(awsRequest)));
     GCTask->GetExternalStorageOperator()->Execute(evPtr);
 }
 

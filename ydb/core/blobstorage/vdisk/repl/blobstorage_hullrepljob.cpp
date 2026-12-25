@@ -819,6 +819,7 @@ namespace NKikimr {
                 auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(queries, numItems, TInstant::Max(),
                     NKikimrBlobStorage::EGetHandleClass::AsyncRead);
                 ev->PhantomCheck = true;
+                ev->PhantomCheckUnfencedDisks = ReplCtx->VCtx->GetUnfencedPeers();
                 ev->ForceGroupGeneration = GInfo->GroupGeneration;
                 SendToBSProxy(SelfId(), GInfo->GroupID, ev.release(), cookie);
             }

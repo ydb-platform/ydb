@@ -914,9 +914,9 @@ struct TPersistentBufferFormat {
                 Record.SetOffsetInBytes(offsetInBytes);
                 Record.SetSizeInBytes(sizeInBytes);
                 TReadResult(AddPayload(std::move(data))).Serialize(Record.MutableReadResult());
-                // Raw XXH3_64(data) per MinSectorSize block, copied from the persisted record.
-                // Successful writes always store checksums, so a successful read of a live record
-                // returns exactly one value per aligned block.
+                // When DDisk checksums are enabled and the record stores payload checksums,
+                // return the stored raw XXH3_64(data) per MinSectorSize block of the returned payload.
+                // Otherwise the checksum list is empty, even on a successful read.
                 for (ui64 checksum : checksums) {
                     Record.AddChecksums(checksum);
                 }

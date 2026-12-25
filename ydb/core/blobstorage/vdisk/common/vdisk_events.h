@@ -2597,7 +2597,7 @@ namespace NKikimr {
             Record.SetRecordGeneration(recordGeneration);
             Record.SetChannel(channel);
             VDiskIDFromVDiskID(vdisk, Record.MutableVDiskID());
-            if (status == NKikimrProto::OK) {
+            if (status == NKikimrProto::OK || status == NKikimrProto::ALREADY) {
                 Record.SetIncarnationGuid(incarnationGuid);
             }
         }

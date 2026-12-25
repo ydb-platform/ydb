@@ -2,20 +2,26 @@
 
 #include "token.h"
 
+#include <type_traits>
+#include <variant>
+
 namespace NYT::NYPath {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-class TTokenizer
+namespace NDetail {
+
+template <bool StoreLiteralValues>
+class TBasicTokenizer
 {
 public:
-    explicit TTokenizer(TYPathBuf path = {});
+    explicit TBasicTokenizer(TYPathBuf path = {});
 
-    TTokenizer(const TTokenizer&) = delete;
-    TTokenizer& operator=(const TTokenizer&) = delete;
+    TBasicTokenizer(const TBasicTokenizer&) = delete;
+    TBasicTokenizer& operator=(const TBasicTokenizer&) = delete;
 
-    TTokenizer(TTokenizer&&) noexcept = default;
-    TTokenizer& operator=(TTokenizer&&) noexcept = default;
+    TBasicTokenizer(TBasicTokenizer&&) noexcept = default;
+    TBasicTokenizer& operator=(TBasicTokenizer&&) noexcept = default;
 
     void Reset(TYPathBuf path);
 
@@ -29,10 +35,12 @@ public:
     TStringBuf GetSuffix() const;
     TStringBuf GetInput() const;
     TYPathBuf GetPath() const;
-    const std::string& GetLiteralValue() const;
+    const std::string& GetLiteralValue() const
+        requires StoreLiteralValues;
 
     void Expect(ETokenType expectedType, TSourceLocation location = YT_CURRENT_SOURCE_LOCATION) const;
-    void ExpectListIndex(TSourceLocation location = YT_CURRENT_SOURCE_LOCATION) const;
+    void ExpectListIndex(TSourceLocation location = YT_CURRENT_SOURCE_LOCATION) const
+        requires StoreLiteralValues;
     bool Skip(ETokenType expectedType);
     [[noreturn]] void ThrowUnexpected(TSourceLocation location = YT_CURRENT_SOURCE_LOCATION) const;
 
@@ -41,11 +49,11 @@ public:
     class TCheckpoint
     {
     public:
-        explicit TCheckpoint(TTokenizer& tokenizer);
+        explicit TCheckpoint(TBasicTokenizer& tokenizer);
         ~TCheckpoint();
 
     private:
-        TTokenizer& Tokenizer_;
+        TBasicTokenizer& Tokenizer_;
         TYPathBuf Path_;
         ETokenType Type_;
         ETokenType PreviousType_;
@@ -54,20 +62,18 @@ public:
     };
 
 private:
-    friend class TTokenizer::TCheckpoint;
-
     TYPathBuf Path_;
     ETokenType Type_;
     ETokenType PreviousType_;
     TStringBuf Token_;
     TStringBuf Input_;
-    std::string LiteralValue_;
+    Y_NO_UNIQUE_ADDRESS std::conditional_t<StoreLiteralValues, std::string, std::monostate> LiteralValue_;
 
     void SetType(ETokenType type);
     const char* AdvanceEscaped(const char* current);
-    static int ParseHexDigit(char ch, TStringBuf context);
-    static void ThrowMalformedEscapeSequence(TStringBuf context);
 };
+
+} // namespace NDetail
 
 ////////////////////////////////////////////////////////////////////////////////
 

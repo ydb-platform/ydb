@@ -1178,6 +1178,112 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         }
     }
 
+    Y_UNIT_TEST(ScalarSubqueryLookup) {
+        TKikimrRunner kikimr(StreamLookupSettings(/*streamLookup=*/true));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        CreateStreamLookupTables(session);
+
+        auto result = ExecQueryAndTestResult(session, R"(
+            $key = (SELECT Value2 FROM TwoShard WHERE Key = 3u);
+            SELECT Value FROM KeyValue WHERE Key = $key;
+        )", R"([[["One"]]])");
+        AssertTableReads(result, "/Root/TwoShard", 1);
+        AssertTableReads(result, "/Root/KeyValue", 1);
+
+        auto empty = ExecQueryAndTestResult(session, R"(
+            $key = (SELECT Value2 FROM TwoShard WHERE Key = 9999u);
+            SELECT Value FROM KeyValue WHERE Key = $key;
+        )", "[]");
+        AssertTableReads(empty, "/Root/KeyValue", 0);
+
+        auto multiple = session.ExecuteDataQuery(R"(
+            $key = (SELECT Value2 FROM TwoShard WHERE Key IN (2u, 3u));
+            SELECT Value FROM KeyValue WHERE Key = $key;
+        )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL(multiple.GetStatus(), EStatus::PRECONDITION_FAILED);
+        UNIT_ASSERT_STRING_CONTAINS(multiple.GetIssues().ToString(), "Scalar subquery returned more than one row");
+    }
+
+    Y_UNIT_TEST(InLookupWithFixedPrefix) {
+        TKikimrRunner kikimr(StreamLookupSettings(/*streamLookup=*/true));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE src (k Int32, PRIMARY KEY (k));
+            CREATE TABLE pairs (a Uint64, b Int64, v Uint32, PRIMARY KEY (a, b));
+        )").GetValueSync());
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO src (k) VALUES (101), (102), (103);
+            REPLACE INTO pairs (a, b, v) VALUES
+                (2ul, 101, 30u), (2ul, 102, 10u), (2ul, 103, 20u), (3ul, 103, 40u), (NULL, 101, 50u);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
+
+        // A restricted left input should probe src even when the lookup key needs a cast.
+        auto check = [&](i32 prefix, const TString& expected, ui64 reads) {
+            auto result = ExecQueryAndTestResult(session, R"(
+                DECLARE $p AS Int32;
+                SELECT v FROM pairs WHERE a = $p AND b IN (SELECT k FROM src);
+            )", TParamsBuilder().AddParam("$p").Int32(prefix).Build().Build(), expected);
+            AssertTableReads(result, "/Root/pairs", reads);
+            AssertTableReads(result, "/Root/src", reads);
+        };
+        check(3, "[[[40u]]]", 1);
+        check(-2, "[]", 0);
+
+        AssertSuccessResult(session.ExecuteSchemeQuery("ALTER TABLE pairs ADD INDEX by_v GLOBAL ON (a, v);").GetValueSync());
+        auto indexed = ExecQueryAndTestResult(session, R"(
+            DECLARE $p AS Int32;
+            SELECT v FROM pairs VIEW by_v WHERE a = $p AND b IN (SELECT k FROM src);
+        )", TParamsBuilder().AddParam("$p").Int32(3).Build().Build(), "[[[40u]]]");
+        AssertTableReads(indexed, "/Root/pairs/by_v/indexImplTable", 1);
+        AssertTableReads(indexed, "/Root/src", 1);
+
+        // In the other direction, limit the index rows before fetching the base rows.
+        auto limited = ExecQueryAndTestResult(session, R"(
+            SELECT b FROM pairs WHERE a = 2ul AND b IN (
+                SELECT b FROM pairs VIEW by_v WHERE a = 2ul ORDER BY a DESC, v DESC LIMIT 2
+            ) ORDER BY b;
+        )", "[[[101]];[[103]]]");
+        AssertTableReads(limited, "/Root/pairs/by_v/indexImplTable", 2);
+        AssertTableReads(limited, "/Root/pairs", 2);
+    }
+
+    Y_UNIT_TEST_TWIN(LeftLookupByNonCoveringIndex, CookieV2) {
+        auto settings = StreamLookupSettings(/*streamLookup=*/true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableStreamLookupJoinCookieV2(CookieV2);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE src (id Uint32, k Uint32, b Uint32, PRIMARY KEY (id));
+            CREATE TABLE dst (id Uint32, k Uint32, b Uint32, v String, PRIMARY KEY (id));
+        )").GetValueSync());
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO src (id, k, b) VALUES (1u, 6u, 1u), (2u, 8u, 1u), (3u, 6u, 2u), (4u, 6u, 3u);
+            REPLACE INTO dst (id, k, b, v) VALUES (1u, 6u, 1u, "x"), (NULL, 6u, 2u, "y"), (2u, 7u, 1u, "z");
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
+        AssertSuccessResult(session.ExecuteSchemeQuery("ALTER TABLE dst ADD INDEX by_k GLOBAL ON (k);").GetValueSync());
+
+        // An index miss must not probe the real row with a NULL primary key.
+        auto result = ExecQueryAndTestResult(session, R"(
+            SELECT s.id, d.v FROM src AS s LEFT JOIN dst VIEW by_k AS d ON s.k = d.k
+            WHERE s.id <= 2u ORDER BY s.id, d.v;
+        )", R"([[[1u];["x"]];[[1u];["y"]];[[2u];#]])");
+        AssertTableReads(result, "/Root/dst/by_k/indexImplTable", 2);
+        AssertTableReads(result, "/Root/dst", 2);
+
+        // Rows 1, 3 and 4 probe the same key. Only row 4 rejects both candidates.
+        const TString query = R"(
+            SELECT s.id, d.v FROM src AS s LEFT JOIN dst VIEW by_k AS d ON s.k = d.k AND s.b = d.b
+            ORDER BY s.id;
+        )";
+        ExecQueryAndTestResult(session, query, R"([[[1u];["x"]];[[2u];#];[[3u];["y"]];[[4u];#]])");
+        const auto explained = session.ExplainDataQuery(query).ExtractValueSync();
+        UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+        const TString ast{explained.GetAst()};
+        UNIT_ASSERT_VALUES_EQUAL_C(StreamLookupsInto(ast, "/Root/dst/by_k/indexImplTable").size(), 1, ast);
+        UNIT_ASSERT_VALUES_EQUAL_C(StreamLookupsInto(ast, "/Root/dst").size(), 1, ast);
+        UNIT_ASSERT_C(ast.Contains("KqpIndexLookupJoin"), ast);
+    }
+
     Y_UNIT_TEST_TWIN(ReverseSemiJoinTableSource, StreamLookup) {
         TKikimrRunner kikimr(StreamLookupSettings(StreamLookup));
         auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
@@ -1292,6 +1398,15 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
               "WHERE p.a = s.a AND p.b = s.b AND p.v = s.b) ORDER BY p.v", "[[[3u]]]");
         check("SELECT p.v FROM pairs AS p WHERE NOT EXISTS (SELECT 1 FROM src AS s WHERE p.a = s.a AND p.b = s.b) ORDER BY p.v",
               "[[[4u]];[[5u]];[[6u]]]");
+        // The fixed prefix supplies pairs.a. Duplicate, null and overflowing src.a values
+        // must not produce duplicate matches or probe the rows with b = NULL or b = 3.
+        if (StreamLookup) {
+            check("SELECT v FROM pairs WHERE a = 2ul AND b IN (SELECT a FROM src)",
+                  "[[[4u]]]", "/Root/pairs", 1);
+            check("SELECT v FROM pairs WHERE a = 2ul AND b IN (SELECT a FROM empty_keys)",
+                  "[]", "/Root/pairs", 0);
+        }
+
         // Streaming probes src by id. With streaming disabled, materialize the ids and probe dst.
         check("SELECT v FROM dst WHERE k IN (SELECT id FROM src) ORDER BY v",
               "[[[10u]];[[20u]];[[30u]]]", StreamLookup ? "/Root/src" : "/Root/dst", 3);

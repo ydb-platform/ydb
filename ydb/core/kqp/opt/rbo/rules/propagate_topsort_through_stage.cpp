@@ -407,7 +407,7 @@ TIntrusivePtr<IOperator> TPropagateTopSortThroughStageRule::SimpleMatchAndApply(
     const auto sortInput = sort->GetInput();
     ui32 sortDirecion = ESortDir::None;
 
-    if (TShareRowReadsStage::CanFuseWithInput(*sort, ctx, props)) {
+    if (TShareTableReadsStage::CanFuseWithInput(*sort, ctx, props)) {
         return MaybePushToStageAndUpdateConnection(sort, sortInput, ctx.ExprCtx, props);
     } else if (IsOverOrderedLookupStream(sort, props)) {
         YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Top sort over an ordered index lookup stream becomes a limit per task";

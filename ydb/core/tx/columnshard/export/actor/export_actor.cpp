@@ -46,7 +46,7 @@ void TActor::SaveCursor(EStage stage) {
 }
 
 void TActor::ScheduleTimeoutCheck() {
-    Schedule(TimeoutCheckInterval, new NActors::TEvents::TEvWakeup());
+    Schedule(TimeoutCheckInterval, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
 }
 
 void TActor::HandleWakeup() {
@@ -158,7 +158,7 @@ void TActor::HandleExecute(NKqp::TEvKqpCompute::TEvScanInitActor::TPtr& ev) {
     Counters.OnReadStarted();
     Counters.OnAckSent();
     ReadStartTime = TInstant::Now();
-    TBase::Send(*ScanActorId, new NKqp::TEvKqpCompute::TEvScanDataAck(FreeSpace, ScanGeneration, 1));
+    TBase::Send(*ScanActorId, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(FreeSpace, ScanGeneration, 1));
 }
 
 void TActor::HandleExecute(NKqp::TEvKqpCompute::TEvScanError::TPtr& ev) {
@@ -226,7 +226,7 @@ void TActor::OnSessionProgressSaved() {
             Counters.OnReadStarted();
             Counters.OnAckSent();
             ReadStartTime = TInstant::Now();
-            TBase::Send(*ScanActorId, new NKqp::TEvKqpCompute::TEvScanDataAck(FreeSpace, ScanGeneration, 1));
+            TBase::Send(*ScanActorId, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(FreeSpace, ScanGeneration, 1));
             return;
         default:
             YDB_LOG_VERIFY(false,
@@ -368,10 +368,12 @@ void TActor::HandleExecute(NKqp::TEvKqpCompute::TEvScanData::TPtr& ev) {
     Counters.OnWriteStarted();
     WriteStartTime = TInstant::Now();
     if (data) {
-        Send(new IEventHandle(Exporter, SelfId(),
-            new NColumnShard::TEvPrivate::TEvBackupExportRecordBatch(NArrow::ToBatch(data), ev->Get()->Finished, ScanGeneration)));
+        Send(IEventHandle::Create(
+            Exporter, SelfId(), NActors::NewEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatch>(NArrow::ToBatch(data),
+                                    ev->Get()->Finished, ScanGeneration)));
     } else {
-        Send(new IEventHandle(Exporter, SelfId(), new NColumnShard::TEvPrivate::TEvBackupExportRecordBatch(nullptr, true, ScanGeneration)));
+        Send(IEventHandle::Create(
+            Exporter, SelfId(), NActors::NewEvent<NColumnShard::TEvPrivate::TEvBackupExportRecordBatch>(nullptr, true, ScanGeneration)));
     }
     TOwnedCellVec lastKey = ev->Get()->LastKey;
     YDB_LOG_VERIFY(!ExportSession->GetCursor().IsFinished());
@@ -421,7 +423,7 @@ protected:
     }
 
     virtual void Complete(const TActorContext& ctx) override {
-        ctx.Send(ProgressActorId, new NBackground::TEvLocalTransactionCompleted(TxInternalId));
+        ctx.Send(ProgressActorId, NActors::NewEvent<NBackground::TEvLocalTransactionCompleted>(TxInternalId));
         Self->GetProgressTxController().FinishProposeOnComplete(TxId, ctx);
     }
 

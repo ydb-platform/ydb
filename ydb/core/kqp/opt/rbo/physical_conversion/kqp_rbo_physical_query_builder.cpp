@@ -395,32 +395,31 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
             stage = BuildDqPhyStage({source}, StageArgs[rootIdx].at(id), Stages[rootIdx].at(id),
                 stageSettings.BuildNode(ctx, StagePos[rootIdx].at(id)), ctx, StagePos[rootIdx].at(id));
         } else {
-            TVector<TExprNode::TPtr> stageInputConnections;
-            TVector<TExprNode::TPtr> stageInputArgs;
-            if ((graphStage->StorageType() != NYql::EStorageType::ColumnStorage)) {
-                stageInputConnections = inputConnections;
-                stageInputArgs = StageArgs[rootIdx].at(id);
-            }
-
+            // A column scan fused with a join still needs the other input.
+            const auto& stageInputArgs = StageArgs[rootIdx].at(id);
             auto stageGUID = graphStage->Guid();
             if (graphStage->IsSink()) {
-                stage = BuildDqPhySinkStage(stageInputConnections, stageInputArgs, Stages[rootIdx].at(id), NYql::NDq::TDqStageSettings().New(stageGUID).BuildNode(ctx, StagePos[rootIdx].at(id)),
+                stage = BuildDqPhySinkStage(inputConnections, stageInputArgs, Stages[rootIdx].at(id), NYql::NDq::TDqStageSettings().New(stageGUID).BuildNode(ctx, StagePos[rootIdx].at(id)),
                                     graphStage->SinkSettings(), CastOperator<TOpTableEffect>(*Roots[rootIdx]->GetInput()), ctx, StagePos[rootIdx].at(id));
             }
             else {
                 auto settings = NDq::TDqStageSettings::New(stageGUID);
+                if (graphStage->IsFusedRead()) {
+                    settings.SetShuffleEliminated();
+                }
                 if (readsMaterializedRows) {
                     settings.SetPartitionMode(NDq::TDqStageSettings::EPartitionMode::Single);
                 }
-                stage = BuildDqPhyStage(stageInputConnections, stageInputArgs, Stages[rootIdx].at(id),
+                stage = BuildDqPhyStage(inputConnections, stageInputArgs, Stages[rootIdx].at(id),
                     settings.BuildNode(ctx, StagePos[rootIdx].at(id)), ctx, StagePos[rootIdx].at(id));
             }
             phyStages.emplace_back(stage);
             YQL_CLOG(TRACE, CoreDq) << "Added stage " << stage->UniqueId();
         }
 
-        if ((graphStage->StorageType() == NYql::EStorageType::ColumnStorage)) {
-            auto readPtr = FindNode(stage, [](const TExprNode::TPtr& node) { return !!TMaybeNode<TKqpBlockReadOlapTableRanges>(node); });
+        if (graphStage->StorageType() == NYql::EStorageType::ColumnStorage) {
+            // Search only this program. Its input connections may contain other scans.
+            auto readPtr = FindNode(Stages[rootIdx].at(id), [](const TExprNode::TPtr& node) { return !!TMaybeNode<TKqpBlockReadOlapTableRanges>(node); });
             if (readPtr) {
                 auto read = TExprBase(readPtr).Cast<TKqpBlockReadOlapTableRanges>();
                 auto ranges = read.Ranges().Ptr();
@@ -1166,6 +1165,20 @@ bool TPhysicalQueryBuilder::IsSuitableToPropagateWideBlocksThroughHashShuffleCon
 }
 
 bool TPhysicalQueryBuilder::IsCompatibleWithBlocks(const TStructExprType& type, TPositionHandle pos) const {
+    // KQP channels use the V0 value packer. Variant blocks need explicit offsets,
+    // including variants nested inside an optional, struct or tuple.
+    struct TVariantVisitor final : TDefaultTypeAnnotationVisitor {
+        void Visit(const TVariantExprType&) override {
+            Found = true;
+        }
+
+        bool Found = false;
+    } visitor;
+    type.Accept(visitor);
+    if (visitor.Found) {
+        return false;
+    }
+
     TVector<const TTypeAnnotationNode*> types;
     for (const auto& item : type.GetItems()) {
         types.emplace_back(item->GetItemType());

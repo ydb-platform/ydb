@@ -1372,7 +1372,8 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         TTestEnv env(runtime);
 
         runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>&) {
-            runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+            // DS proxy trusts a VDisk reply for 12 s since the request was sent, so this has to cover many events
+            runtime.AdvanceCurrentTime(TDuration::MilliSeconds(100));
             return TTestActorRuntime::EEventAction::PROCESS;
         });
 

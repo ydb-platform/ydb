@@ -77,6 +77,10 @@ namespace NKikimr {
 
             const TString Database;
             const TString Ticket;
+            // Ticket is the client certificate of a TLS connection, already verified by the TLS handshake.
+            // A certificate is accepted as a ticket only with this flag: the ticket parser does not
+            // verify the certificate chain itself, so it must never come from client-controlled data.
+            const bool TicketIsClientCertificate = false;
             const TTraceContext TraceContext;
 
             // if two identical permissions with different attributies are specified,
@@ -100,6 +104,7 @@ namespace NKikimr {
                 TString Database;
                 TTraceContext TraceContext;
                 std::vector<TEntry> Entries;
+                bool TicketIsClientCertificate = false;
             };
             struct TInitializationFieldsWithSignature {
                 TAccessKeySignature Signature;
@@ -111,6 +116,7 @@ namespace NKikimr {
             TEvAuthorizeTicket(TInitializationFieldsWithTicket&& init)
                 : Database(std::move(init.Database))
                 , Ticket(std::move(init.Ticket))
+                , TicketIsClientCertificate(init.TicketIsClientCertificate)
                 , TraceContext(std::move(init.TraceContext))
                 , Entries(std::move(init.Entries))
             {

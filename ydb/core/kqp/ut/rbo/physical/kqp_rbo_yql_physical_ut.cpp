@@ -264,7 +264,7 @@ void TestReplicateBranchPushdown(bool columnTables) {
                 UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString() << "\n" << query);
                 const auto ast = *explained.GetStats()->GetAst();
                 UNIT_ASSERT_C(peephole || ast.find("Switch") != std::string::npos, ast);
-                // Every case aggregates a Replicate port directly, so some
+                // Every case aggregates a Replicate output directly, so some
                 // partial must run inside the shared stage's Switch branch.
                 const TString plan{*explained.GetStats()->GetPlan()};
                 UNIT_ASSERT_C(CountPartialAggregatesInInputStages(GetSimplifiedPlan(plan), plan) > 0, plan);
@@ -614,10 +614,10 @@ TPreparedQueryHolder::TConstPtr CompilePreparedQuery(TKikimrRunner& kikimr, cons
         TGUCSettings{});
 
     TIntrusiveConstPtr<NACLib::TUserToken> userToken = new NACLib::TUserToken("root@builtin", {});
-    runtime.Send(new IEventHandle(
+    runtime.Send(IEventHandle::Create(
         MakeKqpCompileServiceID(runtime.GetNodeId(nodeIdx)),
         edgeActor,
-        new TEvKqp::TEvCompileRequest(
+        NActors::NewEvent<TEvKqp::TEvCompileRequest>(
             userToken,
             /*clientAddress*/ "",
             /*uid*/ Nothing(),
@@ -891,13 +891,13 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         const auto leftKey = f.Id("leftKey"), rightKey = f.Id("rightKey");
         struct TCase {
             TString Kind;
-            TOrderedIUs<> Expected;
+            std::optional<TOrderedIUs<>> Expected;
         };
         for (const auto& testCase : TVector<TCase>{
-                {"Left", {leftKey}},
-                {"Right", {rightKey}},
-                {"Full", {}},
-                {"Exclusion", {}}}) {
+                {"Left", TOrderedIUs<>{leftKey}},
+                {"Right", TOrderedIUs<>{rightKey}},
+                {"Full", std::nullopt},
+                {"Exclusion", std::nullopt}}) {
             auto left = f.Read({leftKey});
             auto right = f.Read({rightKey});
             left->Props.Metadata.emplace().ColumnsCount = 1;
@@ -915,16 +915,17 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         const auto id = f.Id(), k = f.Id(), intermediateId = f.Id(), intermediateK = f.Id();
         struct TCase {
             bool Enabled;
-            TOrderedIUs<> ShuffledBy, Keys, Expected;
+            TOrderedIUs<> ShuffledBy, Keys;
+            std::optional<TOrderedIUs<>> Expected;
         };
         for (const auto& testCase : TVector<TCase>{
-                {true, {id}, {id}, {intermediateId}},
-                {true, {id}, {id, k}, {intermediateId}},
-                {true, {k, id}, {id, k}, {intermediateK, intermediateId}},
-                {true, {id, k}, {id}, {}},
-                {true, {}, {id}, {}},
-                {false, {id}, {id}, {}},
-                {false, {k, id}, {id, k}, {}}}) {
+                {true, {id}, {id}, TOrderedIUs<>{intermediateId}},
+                {true, {id}, {id, k}, TOrderedIUs<>{intermediateId}},
+                {true, {k, id}, {id, k}, TOrderedIUs<>{intermediateK, intermediateId}},
+                {true, {id, k}, {id}, std::nullopt},
+                {true, {}, {id}, std::nullopt},
+                {false, {id}, {id}, std::nullopt},
+                {false, {k, id}, {id, k}, std::nullopt}}) {
             f.Props.ColumnLineage.Clear();
             f.Config->OptShuffleElimination = testCase.Enabled;
             auto read = f.Read({id, k});
@@ -945,7 +946,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             auto finalAggregate = MakeIntrusive<TOpAggregate>(std::move(aggregate), std::move(finalTraits),
                 std::move(finalKeys), EOpPhase::Final, true, f.Pos);
             finalAggregate->ComputeMetadata(f.RboCtx, f.Props);
-            const auto expectedFinal = testCase.Expected.Items().empty() ? testCase.Keys : testCase.ShuffledBy;
+            const auto expectedFinal = testCase.Expected ? testCase.ShuffledBy : testCase.Keys;
             UNIT_ASSERT(finalAggregate->Props.Metadata->ShuffledByColumns == expectedFinal);
         }
     }
@@ -956,19 +957,20 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         struct TCase {
             bool Enabled;
             EOpPhase Phase;
-            TOrderedIUs<> ShuffledBy, Keys, Expected;
+            TOrderedIUs<> ShuffledBy, Keys;
+            std::optional<TOrderedIUs<>> Expected;
             bool EliminateShuffle;
         };
         for (const auto& testCase : TVector<TCase>{
-                {true, EOpPhase::Undefined, {payload}, {k, id}, {k, id}, false},
-                {true, EOpPhase::Final, {}, {k, id}, {k, id}, false},
-                {true, EOpPhase::Intermediate, {payload}, {k, id}, {}, false},
-                {true, EOpPhase::Undefined, {k}, {id, k}, {k}, true},
-                {true, EOpPhase::Final, {k}, {id, k}, {k}, true},
-                {true, EOpPhase::Intermediate, {k}, {id, k}, {k}, true},
-                {true, EOpPhase::Final, {k}, {}, {}, false},
-                {false, EOpPhase::Undefined, {}, {id}, {id}, false},
-                {false, EOpPhase::Final, {k, id}, {id, k}, {id, k}, false}}) {
+                {true, EOpPhase::Undefined, {payload}, {k, id}, TOrderedIUs<>{k, id}, false},
+                {true, EOpPhase::Final, {}, {k, id}, TOrderedIUs<>{k, id}, false},
+                {true, EOpPhase::Intermediate, {payload}, {k, id}, std::nullopt, false},
+                {true, EOpPhase::Undefined, {k}, {id, k}, TOrderedIUs<>{k}, true},
+                {true, EOpPhase::Final, {k}, {id, k}, TOrderedIUs<>{k}, true},
+                {true, EOpPhase::Intermediate, {k}, {id, k}, TOrderedIUs<>{k}, true},
+                {true, EOpPhase::Final, {k}, {}, TOrderedIUs<>{}, false},
+                {false, EOpPhase::Undefined, {}, {id}, TOrderedIUs<>{id}, false},
+                {false, EOpPhase::Final, {k, id}, {id, k}, TOrderedIUs<>{id, k}, false}}) {
             f.Props.ColumnLineage.Clear();
             f.Config->OptShuffleElimination = testCase.Enabled;
             auto read = f.Read({id, k, payload});
@@ -1088,10 +1090,42 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 UNIT_ASSERT_VALUES_EQUAL(after.size(), 1);
                 UNIT_ASSERT(IsConnection<TMapConnection>(after.front()->Connection()));
             } else {
-                UNIT_ASSERT(agg->Props.Metadata->ShuffledByColumns.Items().empty());
+                UNIT_ASSERT(!agg->Props.Metadata->ShuffledByColumns);
                 UNIT_ASSERT(IsConnection<TShuffleConnection>(connections.front()->Connection()));
             }
         }
+    }
+
+    Y_UNIT_TEST(FuseMapReadIntoAggregate) {
+        NTests::TIdTestContext f;
+        f.Config->OptShuffleElimination = true;
+        const auto key = f.Id("key"), value = f.Id("value"), sum = f.Id("sum");
+        auto read = f.Read({key, value});
+        read->StorageType = NYql::EStorageType::ColumnStorage;
+        read->Props.Metadata.emplace();
+        read->Props.Metadata->ShuffledByColumns = TOrderedIUs<>{key};
+        TAggregationIUs traits;
+        traits.Add(sum, TOpAggregationTraits{value, "sum"});
+        auto aggregate = MakeIntrusive<TOpAggregate>(read, std::move(traits), TOrderedIUs<>{key}, EOpPhase::Undefined, false, f.Pos);
+        auto root = f.Root(aggregate, {{sum, "sum"}});
+        TAssignStagesStage().RunStage(*root, f.RboCtx);
+        auto& props = root->PlanProps;
+        const auto* edge = props.GetStageInputEdge(*aggregate, 0);
+        UNIT_ASSERT(edge && IsConnection<TMapConnection>(edge->Connection()));
+        const auto edgeId = edge->Id();
+        const auto readStage = *read->Props.StageId;
+
+        TFuseColumnReadRule rule;
+        UNIT_ASSERT(rule.MatchAndApply(aggregate->GetInput(), f.RboCtx, props));
+        UNIT_ASSERT(!rule.MatchAndApply(aggregate->GetInput(), f.RboCtx, props));
+        UNIT_ASSERT(read->Props.StageId == aggregate->Props.StageId);
+        UNIT_ASSERT(!props.GetStageInputEdge(*aggregate, 0));
+        UNIT_ASSERT(!aggregate->Props.StageInputEdges.at(0));
+        UNIT_ASSERT_VALUES_EQUAL(props.StageGraph.Stages().size(), 1);
+        UNIT_ASSERT(props.StageGraph.Edges().empty());
+        UNIT_ASSERT(props.GetStage(*aggregate).StorageType() == NYql::EStorageType::ColumnStorage);
+        UNIT_ASSERT_EXCEPTION(props.StageGraph.GetStage(readStage), yexception);
+        UNIT_ASSERT_EXCEPTION(props.StageGraph.GetEdge(edgeId), yexception);
     }
 
     Y_UNIT_TEST(PhysicalSemiJoinUsesPerEdgeLiveIn) {
@@ -2892,6 +2926,37 @@ PRAGMA ydb.OptimizerHints = '
         )");
     }
 
+    Y_UNIT_TEST(KeepMapReadForRowBroadcastJoin) {
+        TKikimrSettings settings;
+        auto& config = *settings.AppConfig.MutableTableServiceConfig();
+        config.SetEnableNewRBO(true);
+        config.SetEnableFallbackOnRowTables(false);
+        config.SetEnableFallbackToYqlOptimizer(false);
+        config.SetDefaultCostBasedOptimizationLevel(0);
+        TKikimrRunner kikimr(settings);
+        const TString sql = "SELECT COUNT(*) FROM TwoShard AS a CROSS JOIN KeyValue AS b";
+        const auto prepared = CompilePreparedQuery(kikimr, sql);
+        size_t broadcasts = 0;
+        for (const auto& tx : prepared->GetPhysicalQuery().GetTransactions()) {
+            for (const auto& stage : tx.GetStages()) {
+                for (const auto& input : stage.GetInputs()) {
+                    if (input.HasBroadcast()) {
+                        ++broadcasts;
+                        UNIT_ASSERT_VALUES_EQUAL(stage.SourcesSize(), 0);
+                        UNIT_ASSERT_VALUES_EQUAL(stage.InputsSize(), 2);
+                        const auto& probe = stage.GetInputs(0);
+                        UNIT_ASSERT(probe.HasMap());
+                        UNIT_ASSERT_VALUES_EQUAL(tx.GetStages(probe.GetStageIndex()).SourcesSize(), 1);
+                    }
+                }
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(broadcasts, 1);
+        auto result = kikimr.GetQueryClient().ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson("[[12u]]", FormatResultSetYson(result.GetResultSet(0)));
+    }
+
     Y_UNIT_TEST(BroadcastProbePlacementWithAndWithoutLookup) {
         TKikimrRunner kikimr(MakeHashCompatibilitySettings({"a", "b", "c", "l"}));
         auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
@@ -2922,6 +2987,10 @@ PRAGMA ydb.OptimizerHints = '
                             UNIT_ASSERT_VALUES_EQUAL_C(scan.GetIsShuffleEliminated(), expectedShuffles != 0, sql);
                         } else if (input.HasBroadcast()) {
                             ++broadcasts;
+                            if (!expectedLookups) {
+                                UNIT_ASSERT_VALUES_EQUAL_C(stage.TableOpsSize(), 1, sql);
+                                UNIT_ASSERT_C(stage.GetIsShuffleEliminated(), sql);
+                            }
                         } else if (input.HasHashShuffle()) {
                             ++shuffles;
                             UNIT_ASSERT_C(input.GetHashShuffle().HasColumnShardHashV1(), sql);
@@ -2930,12 +2999,12 @@ PRAGMA ydb.OptimizerHints = '
                 }
             }
             UNIT_ASSERT_VALUES_EQUAL_C(lookups, expectedLookups, sql);
-            UNIT_ASSERT_VALUES_EQUAL_C(maps, 1u + expectedShuffles, sql);
+            UNIT_ASSERT_VALUES_EQUAL_C(maps, expectedLookups + expectedShuffles, sql);
             UNIT_ASSERT_VALUES_EQUAL_C(broadcasts, 1u, sql);
             UNIT_ASSERT_VALUES_EQUAL_C(shuffles, expectedShuffles, sql);
         };
 
-        // A direct scan keeps the placement it had before lookup propagation.
+        // A direct scan runs in the broadcast join stage and keeps its placement.
         check(R"(
             PRAGMA ydb.OptimizerHints = 'JoinType(a c Broadcast) JoinOrder(a c)';
             SELECT a.id, c.payload

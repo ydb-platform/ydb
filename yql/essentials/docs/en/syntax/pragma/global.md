@@ -203,6 +203,25 @@ Controls how `SELECT DISTINCT *` handles rows without columns. The pragma applie
 PRAGMA EmptyStructDistinctFix = 'fail';
 ```
 
+## StructMergeFix {#structmergefix}
+
+| Arguments | Default | Allowed in project settings |
+| --- | --- | --- |
+| `'legacy'`, `'fail'`, or `'new'` | `'legacy'` before 2026.03, `'new'` starting with 2026.03 | No |
+
+Controls how [StructUnion and StructIntersection](../../builtins/struct.md#struct-combining) handle a field present in both structures when you omit the merge lambda. The pragma applies to the whole query.
+
+- `'legacy'` uses both field types to infer the result type. The right field can determine the type even when the value comes from the left. For example, merging `1` with `2l` returns `1` of type `Int64`. Merging an `Int32?` on the left with an `Int32` on the right produces an `Int32`. If the left optional is empty, the query fails at runtime with `Failed to unwrap empty optional`.
+- `'fail'` raises a type-checking error if the legacy result type differs from the left field type. This check also catches a populated `Int32?` paired with an `Int32`. If the types match, the query runs in legacy mode.
+- `'new'` keeps the left field's type and value, including `NULL` and empty optionals. Only `StructUnion` includes fields found exclusively on the right.
+
+The pragma does not affect custom merge lambdas, `StructDifference`, or `StructSymmetricDifference`.
+
+```yql
+PRAGMA StructMergeFix = 'new';
+SELECT StructUnion(<|x: Nothing(Int32?)|>, <|x: 12345|>); -- <|x: NULL|> (x: Int32?)
+```
+
 ## StrictSqlPragmaArgsValidation {#strictsqlpragmaargsvalidation}
 
 | Arguments | Default | Allowed in project settings |

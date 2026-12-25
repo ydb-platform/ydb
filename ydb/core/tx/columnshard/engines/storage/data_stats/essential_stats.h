@@ -30,6 +30,10 @@ public:
         Rows += rows;
     }
 
+    void ClearRows() {
+        Rows = 0;
+    }
+
     void AddSmallBlob(const ui64 bytes);
     void RemoveSmallBlob(const ui64 bytes);
 

@@ -18,7 +18,6 @@
 #include "cleanup_queue_data.h"
 #include "deferred_create_topic.h"
 
-#include <ydb/public/lib/value/value.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/credentials/credentials.h>
 #include <ydb/core/quoter/public/quoter.h>
 #include <ydb/core/base/tablet_pipe.h>
@@ -53,8 +52,6 @@ struct THash<NKikimr::NSQS::TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr> :
 };
 
 namespace NKikimr::NSQS {
-
-using NKikimr::NClient::TValue;
 
 const TString LEADER_CREATE_REASON_USER_REQUEST = "UserRequestOnNode";
 const TString LEADER_CREATE_REASON_LOCAL_TABLET = "LocalTablet";
@@ -394,9 +391,8 @@ void TSqsService::Bootstrap() {
     // Counters.
     SqsCoreCounters_ = GetSqsServiceCounters(AppData()->Counters, "core");
     YmqRootCounters_ = GetYmqPublicCounters(AppData()->Counters);
-    AllocPoolCounters_ = std::make_shared<TAlignedPagePoolCounters>(AppData()->Counters, "sqs");
     AggregatedUserCounters_ = MakeIntrusive<TUserCounters>(
-        Cfg(), SqsCoreCounters_, nullptr, AllocPoolCounters_, TOTAL_COUNTER_LABEL, nullptr, true
+        Cfg(), SqsCoreCounters_, nullptr, TOTAL_COUNTER_LABEL, nullptr, true
     );
     AggregatedUserCounters_->ShowDetailedCounters(TInstant::Max());
     MonitoringCounters_ = MakeIntrusive<TMonitoringCounters>(
@@ -473,6 +469,7 @@ STATEFN(TSqsService::StateFunc) {
         hFunc(TSqsEvents::TEvDeferredTopicCreationResult, HandleDeferredTopicCreationResult);
         hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, HandleDescribeSchemeResult);
         hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
+        hFunc(TSqsEvents::TEvYqlExecuted, HandleYqlExecuted);
         hFunc(TSqsEvents::TEvNodeTrackerSubscriptionStatus, HandleNodeTrackingSubscriptionStatus);
         hFunc(TSqsEvents::TEvGetConfiguration, HandleGetConfiguration);
         hFunc(TSqsEvents::TEvSqsRequest, HandleSqsRequest);
@@ -1127,7 +1124,7 @@ TSqsService::TUsersMap::iterator TSqsService::MutableUserIter(const TString& use
                 new TUserCounters(
                         Cfg(), SqsCoreCounters_,
                         isInternal ? nullptr : YmqRootCounters_,
-                        AllocPoolCounters_, userName, AggregatedUserCounters_, false
+                        userName, AggregatedUserCounters_, false
                 )
         );
         user->InitQuoterResources();
@@ -1482,6 +1479,10 @@ void TSqsService::HandleWakeup(TEvWakeup::TPtr& ev) {
 }
 
 void TSqsService::HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
+    ev->Get()->Call();
+}
+
+void TSqsService::HandleYqlExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
     ev->Get()->Call();
 }
 

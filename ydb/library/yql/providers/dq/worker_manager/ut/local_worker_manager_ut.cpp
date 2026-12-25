@@ -84,7 +84,7 @@ public:
     void Expire()
     {
         Sleep(TDuration::MilliSeconds(2));
-        Runtime.Send(new IEventHandle(Manager, Allocator, new TEvents::TEvWakeup()));
+        Runtime.Send(IEventHandle::Create(Manager, Allocator, NActors::NewEvent<TEvents::TEvWakeup>()));
         Synchronize();
     }
 

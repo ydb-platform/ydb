@@ -19,7 +19,9 @@
 #include <yql/essentials/utils/log/log.h>
 
 #include <library/cpp/yson/node/node_io.h>
+#include <library/cpp/yson_pull/read_ops.h>
 #include <util/generic/algorithm.h>
+#include <util/generic/cast.h>
 #include <util/system/env.h>
 
 namespace NYql {
@@ -31,6 +33,7 @@ const TString StandaloneLineageLabel = "StandaloneLineage";
 namespace {
 
 const TString LineageFlagsLabel = "LineageFlags";
+const TString LineageSettingsLabel = "LineageSettings";
 
 bool CanCompareLineageReplay(const TTypeAnnotationContext& typeCtx) {
     if (typeCtx.IsDqFallback) {
@@ -51,15 +54,33 @@ void RestoreLineageReplayFlags(TTypeAnnotationContext& typeCtx) {
     typeCtx.LineageSettings.Flags = std::move(replayFlags);
 }
 
-void SaveLineageReplayFlags(const TTypeAnnotationContext& typeCtx) {
+void SaveLineageReplaySettings(const TTypeAnnotationContext& typeCtx, const TLineageRunOptions& options) {
     TVector<TString> flags(typeCtx.LineageSettings.Flags.begin(), typeCtx.LineageSettings.Flags.end());
     Sort(flags);
     const auto captured = NYT::TNode::CreateList(NYT::TNode::TListType(flags.begin(), flags.end()));
     typeCtx.QContext.GetWriter()->Put({.Component = LineageComponent, .Label = LineageFlagsLabel}, NYT::NodeToYsonString(captured)).GetValueSync();
+    auto settings = NYT::TNode::CreateMap();
+    settings["Version"] = static_cast<i64>(options.Version);
+    settings["YsonTypeFormat"] = options.YsonTypeFormat;
+    typeCtx.QContext.GetWriter()->Put({.Component = LineageComponent, .Label = LineageSettingsLabel}, NYT::NodeToYsonString(settings)).GetValueSync();
 }
 
-bool GetLineageReplayYsonTypeFormat(const TString& loadedLineage) {
+ui32 ReadLineageReplayVersion(TStringBuf loadedLineage) {
+    NYsonPull::TReader reader(NYsonPull::NInput::FromMemory(loadedLineage), NYsonPull::EStreamType::Node);
+    NYsonPull::NReadOps::SkipBeginStream(reader);
+    NYsonPull::NReadOps::SkipBeginMap(reader);
+    while (const auto key = NYsonPull::NReadOps::ReadKey(reader)) {
+        if (*key == "Version") {
+            return SafeIntegerCast<ui32>(NYsonPull::NReadOps::ReadScalar<i64>(reader));
+        }
+        NYsonPull::NReadOps::SkipValue(reader);
+    }
+    return 1;
+}
+
+void RestoreLegacyLineageReplayOptions(TLineageRunOptions& options, const TString& loadedLineage) {
     const auto lineage = NYT::NodeFromYsonString(loadedLineage);
+    options.Version = lineage.HasKey("Version") ? SafeIntegerCast<ui32>(lineage["Version"].AsInt64()) : 1;
     for (const TStringBuf section : {"SchemaSets", "Reads", "Writes"}) {
         if (!lineage.HasKey(section)) {
             continue;
@@ -68,12 +89,28 @@ bool GetLineageReplayYsonTypeFormat(const TString& loadedLineage) {
             if (entry.HasKey("Schema") && !entry["Schema"].AsMap().empty()) {
                 const auto& type = entry["Schema"].AsMap().begin()->second;
                 YQL_ENSURE(type.IsString() || type.IsList(), "Unexpected lineage schema type format");
-                return type.IsList();
+                options.YsonTypeFormat = type.IsList();
+                return;
             }
         }
     }
     // The type format has no effect when all schemas are empty.
-    return false;
+    options.YsonTypeFormat = false;
+}
+
+void RestoreLineageReplayOptions(const TTypeAnnotationContext& typeCtx, TLineageRunOptions& options, const TString& loadedLineage) {
+    const auto loaded = typeCtx.QContext.GetReader()->Get({.Component = LineageComponent, .Label = LineageSettingsLabel}).GetValueSync();
+    if (loaded) {
+        const auto settings = NYT::NodeFromYsonString(loaded->Value);
+        options.Version = SafeIntegerCast<ui32>(settings["Version"].AsInt64());
+        options.YsonTypeFormat = settings["YsonTypeFormat"].AsBool();
+    } else if (options.Standalone) {
+        // Older captures encode settings in the lineage payload.
+        RestoreLegacyLineageReplayOptions(options, loadedLineage);
+    } else {
+        options.Version = ReadLineageReplayVersion(loadedLineage);
+    }
+    YQL_LOG(INFO) << "Lineage replay version restored from capture: " << options.Version;
 }
 
 bool IsLineageResourceLimitError(const std::exception& error) {
@@ -274,13 +311,16 @@ TTransformationPipeline& TTransformationPipeline::AddOptimizationWithLineage(boo
                             std::exception_ptr lineageError;
                             bool lineageResourceLimitExceeded = false;
                             typeCtx->LineageStats.Correct = true;
+                            TLineageRunOptions lineageOptions;
                             try {
-                                TLineageRunOptions lineageOptions;
                                 lineageOptions.Version = typeCtx->LineageSettings.LineageVersion;
                                 lineageOptions.AmbiguousReadSchemas = &ambiguousReadSchemas;
+                                if (typeCtx->QContext.CanRead()) {
+                                    RestoreLineageReplayOptions(*typeCtx, lineageOptions, loadedLineage);
+                                }
                                 calculatedLineage = CalculateLineage(*input, *typeCtx, ctx, lineageOptions);
                                 typeCtx->LineageStats.Size = calculatedLineage.size();
-                                typeCtx->LineageStats.Version = typeCtx->LineageSettings.LineageVersion;
+                                typeCtx->LineageStats.Version = lineageOptions.Version;
                             } catch (const std::exception& e) {
                                 YQL_LOG(ERROR) << "Lineage calculation error: " << e.what();
                                 typeCtx->LineageStats.Correct = false;
@@ -303,7 +343,7 @@ TTransformationPipeline& TTransformationPipeline::AddOptimizationWithLineage(boo
                             EnsureLineageCalculated(lineageError, lineageResourceLimitExceeded);
                             if (typeCtx->QContext && typeCtx->QContext.CanWrite() && *typeCtx->LineageStats.Correct) {
                                 typeCtx->QContext.GetWriter()->Put({.Component = LineageComponent, .Label = LineageResultLabel}, calculatedLineage).GetValueSync();
-                                SaveLineageReplayFlags(*typeCtx);
+                                SaveLineageReplaySettings(*typeCtx, lineageOptions);
                                 YQL_LOG(INFO) << "Lineage is saved to QStorage";
                             }
                             return IGraphTransformer::TStatus::Ok;
@@ -395,12 +435,14 @@ TTransformationPipeline& TTransformationPipeline::AddLineageOptimization(TMaybe<
                         RestoreLineageReplayFlags(*typeCtx);
                     }
                 }
+                TLineageRunOptions lineageOptions;
                 try {
-                    TLineageRunOptions lineageOptions;
                     lineageOptions.Standalone = true;
                     lineageOptions.AmbiguousReadSchemas = &ambiguousReadSchemas;
                     lineageOptions.Version = typeCtx->LineageSettings.LineageStandaloneVersion;
-                    if (const auto attrs = typeCtx->OperationOptions.AttrsYson) {
+                    if (loaded) {
+                        RestoreLineageReplayOptions(*typeCtx, lineageOptions, loaded->Value);
+                    } else if (const auto attrs = typeCtx->OperationOptions.AttrsYson) {
                         const auto paramData = NYT::NodeFromYsonString(*attrs);
                         if (const auto param = paramData.AsMap().FindPtr("lineage_version")) {
                             if (TryFromString(param->AsString(), lineageOptions.Version)) {
@@ -409,16 +451,13 @@ TTransformationPipeline& TTransformationPipeline::AddLineageOptimization(TMaybe<
                                 YQL_LOG(ERROR) << "LineageVersion from attributes is incorrect: " << param->AsString();
                             }
                         }
-                        if (const auto param = paramData.AsMap().FindPtr("lineage_yson_type"); !loaded && param) {
+                        if (const auto param = paramData.AsMap().FindPtr("lineage_yson_type")) {
                             if (TryFromString(param->AsString(), lineageOptions.YsonTypeFormat)) {
                                 YQL_LOG(INFO) << "LineageYsonType is provided in attributes: " << lineageOptions.YsonTypeFormat;
                             } else {
                                 YQL_LOG(ERROR) << "LineageYsonType from attributes is incorrect: " << param->AsString();
                             }
                         }
-                    }
-                    if (loaded) {
-                        lineageOptions.YsonTypeFormat = GetLineageReplayYsonTypeFormat(loaded->Value);
                     }
                     lineageOut = CalculateLineage(*input, *typeCtx, ctx, lineageOptions);
                     typeCtx->LineageStats.Size = lineageOut->size();
@@ -449,7 +488,7 @@ TTransformationPipeline& TTransformationPipeline::AddLineageOptimization(TMaybe<
                             // need to check correctness of lineage output before saving, e.g. if column-wise lineage section is empty
                             ValidateLineage(*lineageOut);
                             typeCtx->QContext.GetWriter()->Put({.Component = LineageComponent, .Label = StandaloneLineageLabel}, *lineageOut).GetValueSync();
-                            SaveLineageReplayFlags(*typeCtx);
+                            SaveLineageReplaySettings(*typeCtx, lineageOptions);
                             YQL_LOG(INFO) << "Standalone Lineage is saved to QStorage";
                         } catch (const std::exception& e) {
                             typeCtx->LineageStats.CorrectStandalone = false;

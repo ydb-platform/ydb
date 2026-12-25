@@ -227,7 +227,11 @@ class ReviewDrivenConsequencesTest(Case):
     """Cases that surprised the review. They pin behavior copied from the real server."""
 
     def test_failover_preserves_an_omitted_resyncing_pile(self):
-        s = st([S, N2, S], sync={1: 2}, generation=3)
+        s = st([S, N2, S], sync={1: 2})
+        self.assertState(run(s, failover("pile3")), [S, N2, D], 0, 0, 2)
+
+    def test_failover_without_source_loss_preserves_neighbor_sync(self):
+        s = st([S, N2, N1], sync={1: 2, 2: 3}, generation=3)
         self.assertState(run(s, failover("pile3")), [S, N2, D], 0, 0, 4, sync={1: 2, 2: 4})
 
     def test_switchover_preserves_an_omitted_resyncing_pile(self):

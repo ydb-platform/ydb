@@ -12,6 +12,16 @@ namespace NKikimr {
 namespace NKqp {
 
 Y_UNIT_TEST_SUITE(KqpCompileServiceHelpers) {
+    Y_UNIT_TEST(QueryReplayVersionInvalidatesCachedMessages) {
+        using TConfig = NKikimrConfig::TTableServiceConfig;
+        TConfig defaults;
+        UNIT_ASSERT(defaults.GetQueryReplayVersion() == TConfig::V1);
+        TConfig binary;
+        binary.SetQueryReplayVersion(TConfig::V2);
+        UNIT_ASSERT(ShouldInvalidateCompileCache(defaults, binary));
+        UNIT_ASSERT(ShouldInvalidateCompileCache(binary, defaults));
+    }
+
     Y_UNIT_TEST(CompilerOptimizationsInvalidateCache) {
         NKikimrConfig::TTableServiceConfig disabled;
         UNIT_ASSERT(!disabled.GetEnableCompilerOptimizations());

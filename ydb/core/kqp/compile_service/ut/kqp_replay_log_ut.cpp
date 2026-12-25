@@ -8,16 +8,22 @@
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/protos/kqp_replay.pb.h>
+#include <ydb/core/protos/kqp_tablemetadata.pb.h>
 
 #include <ydb/library/aclib/aclib.h>
 
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/string/escape.h>
 
 namespace NKikimr::NKqp {
 
 namespace {
 
-void CompileQuery(TTestActorRuntime& runtime, const TString& sql) {
+void CompileQuery(TTestActorRuntime& runtime, const TString& sql,
+                  std::shared_ptr<const TKqpQueryId::TParameterTypes> types = nullptr,
+                  TGUCSettings::TPtr guc = std::make_shared<TGUCSettings>()) {
     const ui32 nodeIdx = 0;
     auto edgeActor = runtime.AllocateEdgeActor(nodeIdx);
     auto compileService = MakeKqpCompileServiceID(runtime.GetNodeId(nodeIdx));
@@ -30,8 +36,8 @@ void CompileQuery(TTestActorRuntime& runtime, const TString& sql) {
         /*userSid*/ "root@builtin",
         sql,
         querySettings,
-        /*paramTypes*/ nullptr,
-        TGUCSettings{});
+        std::move(types),
+        *guc);
 
     TIntrusiveConstPtr<NACLib::TUserToken> userToken = new NACLib::TUserToken("root@builtin", {});
 
@@ -47,7 +53,7 @@ void CompileQuery(TTestActorRuntime& runtime, const TString& sql) {
             /*isQueryActionPrepare*/ false,
             /*deadline*/ TInstant::Max(),
             /*dbCounters*/ nullptr,
-            /*gUCSettings*/ std::make_shared<TGUCSettings>(),
+            std::move(guc),
             /*applicationName*/ Nothing(),
             /*intrestedInResult*/ std::make_shared<std::atomic<bool>>(true),
             MakeIntrusive<TUserRequestContext>("replay-log-ut", "/Root", "replay-log-ut-session"))));
@@ -89,6 +95,68 @@ void ExecuteQueryWithParams(TKikimrRunner& kikimr, const TString& query, const N
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpReplayLog) {
+    Y_UNIT_TEST_TWIN(LegacyJsonReplayMessage, ExplicitV1) {
+        auto collected = std::make_shared<TVector<TString>>();
+        TKikimrSettings settings;
+        settings.SetUseRealThreads(false);
+        settings.SetWithSampleTables(false);
+        settings.SetQueryReplayBackendFactory(std::make_shared<NTest::TTestQueryReplayBackendFactory>(collected));
+        if (ExplicitV1) {
+            settings.AppConfig.MutableTableServiceConfig()->SetQueryReplayVersion(NKikimrConfig::TTableServiceConfig::V1);
+        }
+
+        const TString sql = "DECLARE $id AS Int32;\nSELECT id FROM t WHERE id = $id;";
+        auto types = std::make_shared<TKqpQueryId::TParameterTypes>();
+        (*types)["$id"].set_type_id(Ydb::Type::INT32);
+        auto guc = std::make_shared<TGUCSettings>();
+        guc->Setup({{"ydb_user", "replay_test"}});
+        {
+            TKikimrRunner kikimr(settings);
+            ExecuteSchemeQuery(kikimr, "CREATE TABLE t (id Int32, PRIMARY KEY(id))");
+            CompileQuery(*kikimr.GetTestServer().GetRuntime(), sql, types, guc);
+        }
+
+        for (const auto& message : *collected) {
+            NJson::TJsonValue json;
+            UNIT_ASSERT(NJson::ReadJsonTree(message, &json));
+            if (json["query_text"].GetStringSafe() != EscapeC(sql)) {
+                continue;
+            }
+
+            // Check the original wire types as well as values. In particular, table_metadata
+            // is a string containing a JSON array, while parameter types and GUCs are objects.
+            UNIT_ASSERT_VALUES_EQUAL(json.GetMapSafe().size(), 13);
+            UNIT_ASSERT_VALUES_EQUAL(json["version"].GetStringSafe(), "1.0");
+            UNIT_ASSERT(!json["query_id"].GetStringSafe().empty());
+            UNIT_ASSERT(FromString<ui64>(json["created_at"].GetStringSafe()) > 0);
+            UNIT_ASSERT_VALUES_EQUAL(json["query_syntax"].GetStringSafe(), "1");
+            UNIT_ASSERT_VALUES_EQUAL(json["query_database"].GetStringSafe(), "/Root");
+            UNIT_ASSERT_VALUES_EQUAL(json["query_cluster"].GetStringSafe(), DefaultKikimrPublicClusterName);
+            UNIT_ASSERT_VALUES_EQUAL(json["query_type"].GetStringSafe(), "QUERY_TYPE_SQL_GENERIC_QUERY");
+            UNIT_ASSERT(!json["query_plan"].GetStringSafe().empty());
+            UNIT_ASSERT_VALUES_EQUAL(json["query_parameter_types"].GetMapSafe().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(json["query_parameter_types"]["$id"].GetStringSafe(),
+                Base64Encode(types->at("$id").SerializeAsString()));
+            const auto& gucJson = json["guc_settings"];
+            UNIT_ASSERT_VALUES_EQUAL(gucJson.GetMapSafe().size(), 3);
+            for (const auto* key : {"settings", "session_settings", "rollback_settings"}) {
+                UNIT_ASSERT_VALUES_EQUAL(gucJson[key]["ydb_user"].GetStringSafe(), "replay_test");
+            }
+
+            UNIT_ASSERT_VALUES_EQUAL(json["table_meta_serialization_type"].GetUIntegerSafe(), 1);
+            NJson::TJsonValue tables;
+            UNIT_ASSERT(NJson::ReadJsonTree(json["table_metadata"].GetStringSafe(), &tables));
+            UNIT_ASSERT_VALUES_EQUAL(tables.GetArraySafe().size(), 1);
+            NKikimrKqp::TKqpTableMetadataProto table;
+            UNIT_ASSERT(table.ParseFromString(Base64StrictDecode(tables.GetArraySafe().front().GetStringSafe())));
+            UNIT_ASSERT_VALUES_EQUAL(table.GetName(), "/Root/t");
+            UNIT_ASSERT_VALUES_EQUAL(table.ColumnsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(table.GetColumns(0).GetName(), "id");
+            return;
+        }
+        UNIT_FAIL("Missing legacy capture for " << sql);
+    }
+
     Y_UNIT_TEST_TWIN(OptimizerInputs, NewRbo) {
         auto collected = std::make_shared<TVector<TString>>();
         TKikimrSettings settings;
@@ -97,6 +165,7 @@ Y_UNIT_TEST_SUITE(KqpReplayLog) {
         settings.SetQueryReplayBackendFactory(std::make_shared<NTest::TTestQueryReplayBackendFactory>(collected));
         settings.AppConfig.MutableFeatureFlags()->SetEnableColumnStatistics(true);
         auto& service = *settings.AppConfig.MutableTableServiceConfig();
+        service.SetQueryReplayVersion(NKikimrConfig::TTableServiceConfig::V2);
         service.SetEnableNewRBO(NewRbo);
         DisableRowTableDmlFallbacks(service);
 
@@ -234,6 +303,7 @@ Y_UNIT_TEST_SUITE(KqpReplayLog) {
             TKikimrSettings settings;
             settings.SetUseRealThreads(false);
             settings.SetQueryReplayBackendFactory(replayFactory);
+            settings.AppConfig.MutableTableServiceConfig()->SetQueryReplayVersion(NKikimrConfig::TTableServiceConfig::V2);
             settings.AppConfig.MutableFeatureFlags()->SetEnableCompileCacheV2(CompileCacheV2);
 
             TKikimrRunner kikimr(settings);

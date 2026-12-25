@@ -63,7 +63,7 @@ private:
 class IQueryReplayBackend : public TNonCopyable {
 public:
 
-    /// One binary NKikimrKqp::TQueryReplay per call, including embedded NULs.
+    /// One V1 JSON or V2 binary NKikimrKqp::TQueryReplay per call. Preserve embedded NULs.
     virtual void Collect(const TString& queryData) = 0;
 
     virtual bool IsNull() { return false; }

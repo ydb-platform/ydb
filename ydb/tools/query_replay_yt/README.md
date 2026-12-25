@@ -4,7 +4,9 @@
 
 ## Transport
 
-KQP passes one serialized [TQueryReplay](../../core/protos/kqp_replay.proto) to each `IQueryReplayBackend::Collect` call. Preserve record boundaries and bytes, including NULs and newlines. In YT, store each payload unchanged in a `String` column named `replay_message`. Deploy the reader and binary-safe ingestion before switching the producer. The backend that uploads production logs is external to this repository.
+The table service flag `QueryReplayVersion` defaults to `V1`. KQP continues to send the original JSON message with `"version":"1.0"` when the flag is absent or set to `V1`. Changing the version invalidates the compile cache because it stores serialized messages for later uploads.
+
+Set `TableServiceConfig.QueryReplayVersion` to `V2` to enable protobuf capture. KQP then passes one serialized [TQueryReplay](../../core/protos/kqp_replay.proto) to each `IQueryReplayBackend::Collect` call. Preserve record boundaries and bytes, including NULs and newlines. In YT, store each payload unchanged in a `String` column named `replay_message`. Deploy the reader and binary-safe ingestion before switching the producer. The backend that uploads production logs is external to this repository.
 
 The mapper checks each row independently. An absent or null `replay_message` selects the original flattened columns. Existing JSON files and tables need no conversion. The old format uses C-escaped SQL and may store parameter types, GUC settings and metadata as JSON strings. The reader also accepts inline objects and arrays. It supports both base64-encoded metadata protobufs (encoding 1, the default) and readable metadata (encoding 2).
 
@@ -12,7 +14,7 @@ The failure table keeps its existing columns and size limits. Use source capture
 
 ## Versioning
 
-Version 1 was JSON. Version 2 stores raw SQL, parameter types and table metadata directly in protobuf. The query plan and PostgreSQL settings retain their existing serialized representations. The separate JSON returned by full query diagnostics is unchanged.
+Version 1 uses JSON. Version 2 stores raw SQL, parameter types and table metadata directly in protobuf. The query plan and PostgreSQL settings retain their existing serialized representations. The separate JSON returned by full query diagnostics is unchanged.
 
 Keep field 1 (`FormatVersion`) and all existing wire tags stable. Add optional fields with compatible defaults for additive changes. Reserve deleted field numbers. For an incompatible change, assign a new version, retain the old decoding path in [DecodeMessage](format/replay.cpp), and convert old records to the current in-memory representation before compiling. Test both versions before changing the producer. Unknown versions fail explicitly.
 

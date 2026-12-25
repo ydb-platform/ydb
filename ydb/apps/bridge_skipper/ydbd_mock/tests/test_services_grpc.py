@@ -446,7 +446,10 @@ class HealthOverGrpcTest(GrpcCase):
     async def test_self_check_filters_details_without_changing_the_verdict(self):
         c = await self.make()
         label = c.label("pile1")
-        await self.control(c, "pile1", label=label, op="storage", piles=["pile2"])
+        inst = c.inst("pile1")
+        state = inst.state.copy()
+        state.per_pile[1] = model.Stored.NOT_SYNCHRONIZED_2
+        inst.replica.force(state, True)
         await self.control(c, "pile1", label=label, op="healthcheck_status", value="ORANGE")
 
         async def check(**options):
@@ -457,16 +460,18 @@ class HealthOverGrpcTest(GrpcCase):
         flag = ydb_monitoring_pb2.StatusFlag
         full = await check(return_verbose_status=True)
         self.assertTrue(full.database_status)
-        self.assertEqual([(i.status, i.level) for i in full.issue_log], [(flag.RED, 5), (flag.ORANGE, 1)])
+        self.assertEqual([(i.status, i.level) for i in full.issue_log], [
+            (flag.RED, 5), (flag.BLUE, 6), (flag.ORANGE, 1)])
+        self.assertEqual(full.issue_log[-1].type, "HEALTHCHECK_STATUS")
         default = await check()
         self.assertFalse(default.database_status)
         self.assertEqual(list(default.issue_log), list(full.issue_log))
         severe = await check(minimum_status=flag.RED)
-        self.assertEqual(list(severe.issue_log), [full.issue_log[0]])
-        shallow = await check(maximum_level=1)
-        self.assertEqual(list(shallow.issue_log), [full.issue_log[1]])
+        self.assertEqual(list(severe.issue_log), [full.issue_log[0], full.issue_log[-1]])
+        shallow = await check(maximum_level=5)
+        self.assertEqual(list(shallow.issue_log), [full.issue_log[0], full.issue_log[-1]])
         filtered = await check(minimum_status=flag.RED, maximum_level=1)
-        self.assertFalse(filtered.issue_log)
+        self.assertEqual(list(filtered.issue_log), [full.issue_log[-1]])
         self.assertEqual(filtered.self_check_result, full.self_check_result)
         self.assertEqual(filtered.location, full.location)
 

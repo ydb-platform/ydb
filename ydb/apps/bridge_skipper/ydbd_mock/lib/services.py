@@ -157,16 +157,7 @@ class MonitoringServicer(_Servicer, ydb_monitoring_v1_pb2_grpc.MonitoringService
 
     async def SelfCheck(self, request, context):
         async def call():
-            result = health.build(self.inst, self.node)
-            # Match RemoveUnrequestedEntries after computing the overall health verdict.
-            if not request.return_verbose_status:
-                result.ClearField("database_status")
-            if request.minimum_status or request.maximum_level:
-                issues = [issue for issue in result.issue_log
-                          if issue.status >= request.minimum_status
-                          and (not request.maximum_level or issue.level <= request.maximum_level)]
-                result.ClearField("issue_log")
-                result.issue_log.extend(issues)
+            result = health.build(self.inst, self.node, request)
             return await self._read("SelfCheck", context, result, ydb_monitoring_pb2.SelfCheckResponse)
 
         summary = "verbose=%s merge=%s cache=%s" % (

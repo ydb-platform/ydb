@@ -967,11 +967,22 @@ class CommitWithoutPrepareTest(ReplicationCase):
         self.assertEqual(inst.state.per_pile[0], D)
 
     async def test_a_commit_after_the_slot_expired_is_still_installed_when_nothing_conflicts(self):
-        h = await self.make(2)
+        h = await self.make(2, timings=tiny_timings(prepare_ttl=0.2))
         inst = h.instances[1]
-        snap = model.derive(inst.state, updates={0: Stored.SUSPENDED}).to_json()
-        reply = await inst.handle_peer("commit", 0, {"proposal_id": "p", "snapshot": snap, "cause": "admin"})
+        before = inst.state.to_json()
+        snap = model.derive(inst.state, updates={1: Stored.SUSPENDED}).to_json()
+        proposal = {"proposal_id": "p", "snapshot": snap}
+        prepared = await inst.handle_peer("prepare", 0, proposal)
+        self.assertTrue(prepared["ok"])
+        self.assertIsNotNone(inst.replica.prepared)
+        self.assertEqual(inst.replica.prepared.proposal_id, "p")
+        await wait_until(lambda: inst.replica.prepared is None, message="prepare ttl")
+        self.assertIn("prepare.expired", inst.events.kinds())
+        self.assertEqual(inst.state.to_json(), before)
+
+        reply = await inst.handle_peer("commit", 0, {**proposal, "cause": "admin"})
         self.assertTrue(reply["installed"])
+        self.assertEqual(inst.state.to_json(), snap)
 
 
 class ReplicaFileTest(ReplicationCase):

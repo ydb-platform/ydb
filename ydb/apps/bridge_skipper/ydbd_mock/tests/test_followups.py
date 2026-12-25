@@ -87,6 +87,7 @@ class BuildCommitTest(unittest.TestCase):
         new = followups.build_commit(s, Due("promote", 1))
         self.assertEqual((new.primary, new.promoted, new.generation), (1, 1, 5))
         self.assertEqual(new.per_pile, [S, S])
+        self.assertIsNone(followups.build_commit(new, Due("promote", 1)))
 
     def test_suspend_to_disconnected_keeps_the_sync_record_of_the_suspension(self):
         s = st([S, X], generation=4, sync={1: 3})

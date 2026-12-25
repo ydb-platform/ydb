@@ -61,7 +61,7 @@
 
 {% cut "Как учесть ограничения прокси в Go SDK" %}
 
-Допустим, прокси разрешает отправлять PING не чаще раза в минуту и только при активных вызовах. Передайте в `ydb.Open` следующую опцию, сохранив таймаут ответа в 10 секунд.
+Допустим, прокси разрешает проверки keepalive не чаще раза в минуту и только при активных вызовах gRPC. Передайте в `ydb.Open` следующую опцию, сохранив таймаут ответа в 10 секунд.
 
 ```go
 ydb.With(config.WithGrpcOptions(grpc.WithKeepaliveParams(keepalive.ClientParameters{
@@ -70,6 +70,8 @@ ydb.With(config.WithGrpcOptions(grpc.WithKeepaliveParams(keepalive.ClientParamet
     PermitWithoutStream: false,
 })))
 ```
+
+Если сеть перестанет пропускать пакеты, gRPC обнаружит обрыв примерно через 70 секунд после получения последних данных. При минутном дедлайне клиент перестанет ждать раньше.
 
 {% endcut %}
 

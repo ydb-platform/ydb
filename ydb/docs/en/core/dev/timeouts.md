@@ -49,9 +49,9 @@ Keep the defaults if the detection time meets your needs. Shorter intervals gene
 
 If the first query after an idle period fails, check whether a proxy closes idle connections and whether it counts PING frames as activity. If the logs show a `GOAWAY` frame with `too_many_pings`, identify the peer that sent it. Check how often it allows clients to send PINGs and whether it allows them without active calls.
 
-{% cut "How to comply with a proxy's PING policy in the Go SDK" %}
+{% cut "How to comply with a proxy's keepalive policy in the Go SDK" %}
 
-Suppose your proxy allows PINGs at most once a minute and only during active calls. Pass the following option to `ydb.Open` to meet these requirements and keep the 10-second timeout.
+Suppose your proxy allows keepalive PINGs at most once a minute and only during active gRPC calls. Pass the following option to `ydb.Open` to meet these requirements and keep the 10-second timeout.
 
 ```go
 ydb.With(config.WithGrpcOptions(grpc.WithKeepaliveParams(keepalive.ClientParameters{
@@ -60,6 +60,8 @@ ydb.With(config.WithGrpcOptions(grpc.WithKeepaliveParams(keepalive.ClientParamet
     PermitWithoutStream: false,
 })))
 ```
+
+If the network stops delivering packets, gRPC detects the failure about 70 seconds after the client last received data. With a one-minute deadline, the client stops waiting sooner.
 
 {% endcut %}
 

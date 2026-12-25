@@ -2193,6 +2193,43 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         CheckGlobalSyncRebuildWithLostProposalReply(NKikimrSchemeOp::ESchemeOpMoveIndex);
     }
 
+    Y_UNIT_TEST_TWIN(GlobalSyncRebuildRetriesUnlock, Cancelled) {
+        TGlobalSyncRebuildCleanupTest test;
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> unlock(test.Runtime, [&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return ev->Cookie == test.BuildId && record.TransactionSize() == 1
+                && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock;
+        });
+        if (Cancelled) {
+            test.StartCancellation();
+            test.Proposals.Stop().Unblock();
+        } else {
+            test.Proposals.Stop();
+            StartGlobalSyncRebuild(test.Runtime, test.BuildId);
+        }
+        test.Runtime.WaitFor("rebuild unlock proposal", [&] { return !unlock.empty(); });
+        const auto unlocking = test.Build().State;
+        const auto failedTxId = test.Build().UnlockTxId;
+        const auto& proposal = unlock.front();
+        auto* rejected = new TEvSchemeShard::TEvModifySchemeTransactionResult(
+            NKikimrScheme::StatusResourceExhausted, ui64(failedTxId), TTestTxConfig::SchemeShard, "Injected unlock failure");
+        test.Runtime.Send(new IEventHandle(proposal->Sender, proposal->GetRecipientRewrite(), rejected, 0, proposal->Cookie));
+        unlock.pop_front();
+
+        test.Runtime.WaitFor("rebuild unlock retry", [&] { return !unlock.empty() || test.Build().State != unlocking; });
+        UNIT_ASSERT(!unlock.empty());
+        UNIT_ASSERT_VALUES_EQUAL(test.Build().State, unlocking);
+        UNIT_ASSERT_UNEQUAL(test.Build().UnlockTxId, failedTxId);
+        UNIT_ASSERT(!test.SchemeShard->TxIdToIndexBuilds.contains(failedTxId));
+        UNIT_ASSERT_VALUES_EQUAL(test.SchemeShard->LockedPaths.at(test.Build().TablePathId), test.Build().LockTxId);
+
+        unlock.Stop().Unblock();
+        test.Env.TestWaitNotification(test.Runtime, test.BuildId);
+        UNIT_ASSERT_VALUES_EQUAL(test.Build().State, Cancelled ? TIndexBuildInfo::EState::Cancelled : TIndexBuildInfo::EState::Done);
+        UNIT_ASSERT(!test.SchemeShard->LockedPaths.contains(test.Build().TablePathId));
+        UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(test.Runtime).GetPathId() == test.OriginalImplId, Cancelled);
+    }
+
     void DropIndex(NKikimrSchemeOp::EIndexType indexType) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

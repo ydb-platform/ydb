@@ -651,7 +651,8 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
                     SELECT key || value FROM $input WHERE {predicate};)", "source"_a = sourceName, "input_topic"_a = inputTopicName,
                 "output_topic"_a = outputTopicName,
                 "predicate"_a = UsesPg ? "(FromPg(Pg::abs(ToPg(CAST(Length(value) AS Int32)))) ?? 0) > 0" : "Length(value) > 0"),
-            { .SaveState = true, .RetryMapping = CreateRetryMapping({ Ydb::StatusIds::BAD_REQUEST }), .CheckpointId = checkpointId });
+            { .SaveState = true, .RetryMapping = CreateRetryMapping({ Ydb::StatusIds::BAD_REQUEST, Ydb::StatusIds::UNSUPPORTED }),
+                .CheckpointId = checkpointId });
 
         ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
         ExecQuery("GRANT ALL ON `/Root/.metadata` TO `" BUILTIN_ACL_ROOT "`");
@@ -671,30 +672,39 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
         const auto edge = runtime.AllocateEdgeActor();
         runtime.Register(CreateSaveScriptExecutionPhysicalGraphActor(
             edge, TEST_DATABASE, TString{ executionId }, std::move(graph), 1, runtime.GetAppData().QueryServiceConfig));
-        const auto saved = runtime.GrabEdgeEvent<TEvSaveScriptPhysicalGraphResponse>(edge, TEST_OPERATION_TIMEOUT);
+        const auto saved = runtime.template GrabEdgeEvent<TEvSaveScriptPhysicalGraphResponse>(edge, TEST_OPERATION_TIMEOUT);
         UNIT_ASSERT(saved);
         UNIT_ASSERT_VALUES_EQUAL_C(saved->Get()->Status, Ydb::StatusIds::SUCCESS, saved->Get()->Issues.ToString());
         UNIT_ASSERT(!LoadPhysicalGraph(executionId).HasCompiledWithPgCompatibilityDisabled());
 
+        const auto restored = GetCounters()->GetSubgroup("subsystem", "checkpoint_coordinator")->GetCounter("RestoredFromSavedCheckpoint", true);
+        const auto initialRestores = restored->Val();
         NKikimrConfig::TFeatureFlags flags = runtime.GetAppData().FeatureFlags;
         flags.SetDisablePgCompatibility(true);
         runtime.GetAppData().UpdateRuntimeFlags(flags);
         readSession->AddCloseSessionEvent(EStatus::UNAVAILABLE, { NIssue::TIssue("Test pq session failure") });
 
         if constexpr (UsesPg) {
-            const auto operation = WaitScriptExecution(operationId, EExecStatus::Failed);
-            UNIT_ASSERT_VALUES_EQUAL(operation.Status().GetStatus(), EStatus::UNSUPPORTED);
-            UNIT_ASSERT_STRING_CONTAINS(operation.Status().GetIssues().ToString(), "PostgreSQL compatibility is disabled");
-            UNIT_ASSERT(LoadPhysicalGraph(executionId).GetZeroCheckpointSaved());
-            return;
+            WaitFor(TEST_OPERATION_TIMEOUT, "PG graph rejected during retry", [&](TString& error) {
+                const auto operation = GetScriptExecutionOperation(operationId);
+                UNIT_ASSERT(!operation.Ready());
+                error = operation.Status().GetIssues().ToOneLineString();
+                return error.Contains("failed with code UNSUPPORTED") &&
+                    error.Contains("PostgreSQL compatibility is disabled for the saved plan");
+            });
+            UNIT_ASSERT_VALUES_EQUAL(restored->Val(), initialRestores);
+            flags.SetDisablePgCompatibility(false);
+            runtime.GetAppData().UpdateRuntimeFlags(flags);
+        } else {
+            WaitScriptExecution(operationId, EExecStatus::Failed, true);
         }
 
-        WaitScriptExecution(operationId, EExecStatus::Failed, true);
         WaitCheckpointUpdate(checkpointId);
 
         pqGateway->WaitReadSession(inputTopicName)->AddDataReceivedEvent(4, R"({"key": "key4", "value": "value4"})");
         writeSession = pqGateway->WaitWriteSession(outputTopicName);
         writeSession->ExpectMessage("key4value4");
+        UNIT_ASSERT_GT(restored->Val(), initialRestores);
 
         CancelScriptExecution(operationId);
     }

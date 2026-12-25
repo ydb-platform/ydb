@@ -4,11 +4,8 @@
 #include <bit>
 #include <bitset>
 
-/*
- * This header contains helper functions for working with bitsets.
- * They are templated by TNodeSet, which is a std::bitset<>.
- * We use the the template for efficiency: for 64 bit nodesets we implement a faster next subset functionality
- */
+// A set bit identifies one relation in the join hypergraph. The 64-bit
+// specializations use word operations and visit only the set bits.
 
 namespace NKikimr::NKqp {
 
@@ -17,7 +14,6 @@ inline bool Overlaps(const TNodeSet& lhs, const TNodeSet& rhs) {
     return (lhs & rhs) != 0;
 }
 
-/* checks if lhs subset of rhs */
 template <typename TNodeSet>
 inline bool IsSubset(const TNodeSet& lhs, const TNodeSet& rhs) {
     return (lhs & rhs) == lhs;
@@ -46,7 +42,7 @@ inline size_t GetLowestSetBit<std::bitset<64>>(std::bitset<64> nodeSet) {
     return std::countr_zero(nodeSet.to_ullong());
 }
 
-/* Iterates the indecies of the set bits in the TNodeSet. */
+// Visit vertex IDs in increasing order, including across word boundaries.
 template <typename TNodeSet>
 class TSetBitsIt {
 public:

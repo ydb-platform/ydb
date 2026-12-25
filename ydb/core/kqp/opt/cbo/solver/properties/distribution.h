@@ -4,13 +4,19 @@
 
 namespace NKikimr::NKqp {
 
+// Track hash partitions that a later join can reuse. For an inner join on
+// A.x = B.y, a partition on A.x can also satisfy a request for B.y once
+// the ordering state machine learns the equality.
+//
+// The state machine adapts the inference of orderings from functional
+// dependencies (FDs) in Neumann and Moerkotte, "A Combined Framework for
+// Grouping and Order Optimization" (VLDB 2004), Section 2.5.
 class TDistributionProperty {
     using TStats = TOptimizerStatistics;
     using TFDSet = TOrderingsStateMachine::TFDSet;
 
 public:
-    // These queries recur for each consumer of a plan. Read the ordering
-    // machine once when producing the state, outside the dominance loops.
+    // Cache the facts used in repeated dominance tests when the plan is built.
     struct TState {
         TOrderingsStateMachine::TLogicalOrderings Orderings;
         TFDSet FDs;
@@ -59,11 +65,16 @@ public:
         // A missing partition can always be supplied by an exchange.
         bool Accepts(const TState&) const { return true; }
 
+        // Reuse requires a matching key order and one hash argument per
+        // join key. Even if x = y, hash(x, y) need not equal hash(x).
         bool Compatible(const TState& state) const {
             auto orderings = state.Orderings;
             return state.Arity == Arity && orderings.ContainsShuffle(Key);
         }
 
+        // A map join can pass the probe partition through. A grace join can
+        // replace it with an exchange. Keep any FDs that reach the output
+        // even when the partition itself is discarded.
         bool Covers(const TState& a, const TState& b) const {
             if (Preserve && !Partitioned) {
                 return a.Covers(b);
@@ -93,9 +104,10 @@ public:
                 if (!Right.Compatible(right)) {
                     actions.ShuffleRight = Right.Key;
                 }
-                // Some execution paths require an exchange even when both inputs match.
-                // Keep the byte heuristic first for ties and the post-pass.
-                // Either side may be cheaper according to the provider.
+                // If A and B are both partitioned on id, A.id = B.id needs
+                // no exchange when AllowBothSides is set. Otherwise price
+                // both placements since the provider may charge by row.
+                // Offer the smaller input by bytes first to break ties.
                 if (!AllowBothSides && !actions.ShuffleLeft && !actions.ShuffleRight) {
                     auto other = actions;
                     actions.ShuffleLeft = Left.Key;
@@ -112,9 +124,10 @@ public:
 
         TState Deliver(TStats& out, const TState& left, const TState& right, const TJoinActions& actions) const {
             auto state = FSM.CreateState();
-            // On inner joins either side describes the same partition. Retain
-            // the actual input state when reusing one. For two exchanges
-            // prefer the original key when both orderings are registered.
+            // Retain a preserved input's state even when the machine lacks
+            // the join equality. For an inner join, prefer the physical left
+            // input if both are reused. After two exchanges prefer a registered
+            // key, breaking ties in favor of the original edge's left key.
             if (Left.Preserve && !actions.ShuffleLeft) {
                 state = left.Orderings;
             } else if (Right.Preserve && !actions.ShuffleRight) {
@@ -150,7 +163,10 @@ public:
         const bool probeLeft = kind == Cross || algo == EJoinAlgoType::MapJoin || algo == EJoinAlgoType::LookupJoin;
         const bool probeRight = algo == EJoinAlgoType::LookupJoinReverse;
 
-        // A null-extended side cannot guarantee a partition of the output.
+        // Partitioned requires a specific input layout. Preserve means that
+        // this side can describe the output layout. For A LEFT JOIN B on id,
+        // unmatched rows can have a null B.id in different partitions.
+        // Only A can supply a partition guarantee or FDs.
         TInput lhs{.Key = edge.LeftJoinKeysShuffleOrderingIdx, .Arity = static_cast<i64>(edge.LeftJoinKeys.size()),
             .Partitioned = partitioned,
             .Preserve = !full && !right && (partitioned || probeLeft),
@@ -162,9 +178,9 @@ public:
         return {lhs, rhs, FSM_, kind == InnerJoin ? edge.FDs : TFDSet{}, edge.IsReversed, AllowBothSides_};
     }
 
-    // Bind before input projection. A plan that matches one exchange key
-    // can be discarded for a different key, without pairing every child
-    // with every other child for every partitioning.
+    // Each distinct registered key pair on a crossing edge gives a possible
+    // exchange. All choices enforce the same ON predicates, so every inner
+    // join choice inherits the FDs from all those edges, even on a cycle.
     template <class TCut, class F>
     void Bind(const TCut& cut, EJoinAlgoType algo, F visit) const {
         auto rule = Bind(cut.Edge(), algo);

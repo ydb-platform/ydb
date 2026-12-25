@@ -10,16 +10,9 @@ namespace NKikimr::NKqp {
 bool HaveSameKeyType(const TRelOptimizerNode& left, const TJoinColumn& lhs,
                      const TRelOptimizerNode& right, const TJoinColumn& rhs);
 
-/**
- * Internal Join nodes are used inside the CBO. They don't own join condition data structures
- * and therefore avoid copying them during generation of candidate plans.
- *
- * These datastructures are owned by the query graph, so it is important to keep the graph around
- * while internal nodes are being used.
- *
- * After join enumeration, internal nodes need to be converted to regular nodes, that own the data
- * structures
-*/
+// Candidate joins borrow key vectors from the hypergraph to avoid copying
+// column names for every plan. The graph must outlive the internal nodes.
+// ConvertFromInternal copies the winner's keys before predicate completion.
 struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
     TJoinOptimizerNodeInternal(
         const std::shared_ptr<IBaseOptimizerNode>& left,
@@ -102,19 +95,18 @@ struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
     const bool LeftAny;
     const bool RightAny;
 
+    // For partitioned joins, NoOrdering requests the join's own keys.
+    // DontShuffle reuses the input as is. Nonnegative IDs name registered keys.
     enum {
         NoOrdering = -1,
         DontShuffle = -2
     };
 
-    // for interesting orderings framework
     std::int64_t ShuffleLeftSideByOrderingIdx  = NoOrdering;
     std::int64_t ShuffleRightSideByOrderingIdx = NoOrdering;
 };
 
-/**
- * Create a new internal join node and compute its statistics and cost
-*/
+// The provider has already computed the statistics and cost for this plan.
 std::shared_ptr<TJoinOptimizerNodeInternal> MakeJoinInternal(
     TOptimizerStatistics&& stats,
     std::shared_ptr<IBaseOptimizerNode> left,
@@ -128,13 +120,8 @@ std::shared_ptr<TJoinOptimizerNodeInternal> MakeJoinInternal(
     const std::optional<TOrderingsStateMachine::TLogicalOrderings>& logicalOrderings
 );
 
-/**
- * Convert a tree of internal optimizer nodes to external nodes that own the data structures.
- *
- * The internal node tree can have references to external nodes (since some subtrees are optimized
- * separately if the plan contains non-orderable joins). So we check the instances and if we encounter
- * an external node, we return the whole subtree unchanged.
-*/
+// Convert internal nodes to owning nodes. A subtree optimized separately
+// may already have owning nodes, in which case we keep it unchanged.
 std::shared_ptr<TJoinOptimizerNode> ConvertFromInternal(
     const std::shared_ptr<IBaseOptimizerNode>& internal,
     bool enableShuffleElimination,

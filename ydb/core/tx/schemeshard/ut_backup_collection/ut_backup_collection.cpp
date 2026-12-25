@@ -5252,6 +5252,78 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
         check();
     }
 
+    // The prefix impl table of a prefixed vector index holds a sequence
+    Y_UNIT_TEST(RecoverPrefixedVectorIndexWithoutMetadataUnderReplacedTable) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        SetupLogging(runtime);
+        ui64 txId = 100;
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Dead"
+                Columns { Name: "id" Type: "Uint64" }
+                Columns { Name: "embedding" Type: "String" }
+                Columns { Name: "prefix" Type: "String" }
+                KeyColumnNames: ["id"]
+            }
+            IndexDescription {
+                Name: "VectorIndex"
+                KeyColumnNames: ["prefix", "embedding"]
+                Type: EIndexTypeGlobalVectorKmeansTree
+                VectorIndexKmeansTreeDescription: { Settings: { settings: { metric: DISTANCE_COSINE, vector_type: VECTOR_TYPE_FLOAT, vector_dimension: 4 }, clusters: 4, levels: 2 } }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const TString index = "/MyRoot/Dead/VectorIndex";
+        const TPathId tablePathId = GetPathId(DescribePath(runtime, "/MyRoot/Dead"));
+        const TPathId indexPathId = GetPathId(DescribePath(runtime, index));
+        TVector<TPathId> gone = {indexPathId};
+        TVector<ui64> tablets;
+        for (const auto* name : {"indexImplLevelTable", "indexImplPostingTable", "indexImplPrefixTable"}) {
+            const auto impl = DescribePrivatePath(runtime, index + "/" + name, true);
+            gone.push_back(GetPathId(impl));
+            for (const auto& part : impl.GetPathDescription().GetTablePartitions()) {
+                tablets.push_back(part.GetDatashardId());
+            }
+        }
+        const TPathId sequencePathId = GetPathId(DescribePrivatePath(runtime, index + "/indexImplPrefixTable/__ydb_id_sequence"));
+        gone.push_back(sequencePathId);
+
+        EraseIndexMetadata(runtime, indexPathId, tablePathId);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> dropBlocker(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetInternal();
+        });
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("orphan drop", [&]{ return !dropBlocker.empty(); });
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Dead"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        dropBlocker.Stop().Unblock();
+        env.TestWaitTabletDeletion(runtime, tablets);
+
+        auto check = [&]() {
+            for (const auto& pathId : gone) {
+                TestDescribeResult(DescribeById(runtime, pathId), {NLs::PathNotExist});
+            }
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Dead"), {NLs::PathExist, NLs::IsTable, NLs::IndexesCount(0)});
+        };
+        for (int i = 0; i < 100 && DescribeById(runtime, sequencePathId).GetStatus() != NKikimrScheme::StatusPathDoesNotExist; ++i) {
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        }
+        check();
+        WaitDroppedTableCleaned(runtime, tablePathId);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        check();
+    }
+
     ui64 CreateMigratedTenant(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId, const std::function<void()>& populate) {
         TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "Tenant")");
         TestAlterSubDomain(runtime, ++txId, "/MyRoot", R"(

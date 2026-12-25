@@ -169,6 +169,7 @@ ISubOperation::TPtr CascadeDropTableChildren(TVector<ISubOperation::TPtr>& resul
         if (child.IsSequence()) {
             auto dropSequence = TransactionTemplate(table.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpDropSequence);
             dropSequence.MutableDrop()->SetName(ToString(child->Name));
+            addressById(dropSequence, childPathId);
 
             result.push_back(CreateDropSequence(NextPartId(id, result), dropSequence));
             continue;

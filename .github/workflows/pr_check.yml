@@ -239,29 +239,102 @@ jobs:
             core.info(`commit_sha=${mergeSha} (approved head: ${approvedHeadSha})`);
             core.setOutput('commit_sha', mergeSha);
             return true;
+
+  resolve-build-preset:
+    needs: check-running-allowed
+    if: >-
+      ${{ !cancelled() &&
+          ((github.event_name == 'pull_request_target' &&
+            needs.check-running-allowed.outputs.result == 'true' &&
+            needs.check-running-allowed.outputs.commit_sha != '') ||
+           (github.event_name == 'push' && vars.CHECKS_SWITCH != '' &&
+            fromJSON(vars.CHECKS_SWITCH).postcommit_relwithdebinfo == true)) }}
+    runs-on: [self-hosted, tiny-worker]
+    outputs:
+      preset: ${{ steps.resolve.outputs.preset }}
+      snapshot: ${{ steps.resolve.outputs.snapshot }}
+    steps:
+      - name: Read legacy preset from build profile
+        id: resolve
+        shell: python3 -I {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUIRED_BUILD_PROFILE: &pr_check_build_profile ci-tests
+        run: |
+          import base64
+          import os
+          import runpy
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_WORKFLOW_SHA"]
+          api = os.environ["GITHUB_API_URL"]
+          content = subprocess.check_output([
+              "curl", "--fail", "--silent", "--show-error",
+              "--connect-timeout", "10", "--max-time", "25",
+              "--retry", "2", "--retry-max-time", "60",
+              "--header", "Accept: application/vnd.github.raw+json",
+              "--header", "@-",
+              f"{api}/repos/{repo}/contents/ydb/ci/build_profiles/build_profiles.py?ref={sha}",
+          ], input=f"Authorization: Bearer {os.environ['GH_TOKEN']}\n".encode("ascii"))
+          name = os.environ["REQUIRED_BUILD_PROFILE"]
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
+              profile_path = Path(directory) / "build_profiles.py"
+              profile_path.write_bytes(content)
+              profiles = runpy.run_path(str(profile_path))
+              profile = profiles["get_profile"](name)
+          if profile is None:
+              raise SystemExit(f"Build profile {name!r} is missing from workflow revision {sha}")
+          # The required build/test statuses and runner label use this preset.
+          preset = profile.get("legacy_build_preset")
+          if preset != "relwithdebinfo":
+              raise SystemExit(f"Build profile {name!r} must use legacy preset 'relwithdebinfo' for PR-check")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"preset={preset}", file=output)
+              snapshot = base64.b64encode(content).decode("ascii")
+              print(f"snapshot={snapshot}", file=output)
+      - name: Report build profile resolution failure
+        if: failure() && github.event_name == 'pull_request_target' && github.event.pull_request.state == 'open'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            await github.rest.repos.createCommitStatus({
+              ...context.repo,
+              sha: context.payload.pull_request.head.sha,
+              state: 'failure',
+              context: 'checks_integrated',
+              description: 'Build profile resolution failed',
+              target_url: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${context.runId}`,
+            });
+
   build_and_test:
     needs:
       - check-running-allowed
+      - resolve-build-preset
     if: github.event_name == 'pull_request_target' && needs.check-running-allowed.outputs.result == 'true' && needs.check-running-allowed.outputs.commit_sha != ''
     strategy:
       fail-fast: false
       matrix:
         include:
-          - build_preset: relwithdebinfo
+          - build_profile: *pr_check_build_profile
             threads_count: 64
             timeout: 240
             build_target: "ydb/"
             test_size: small,medium
-    runs-on: [ self-hosted, auto-provisioned, "${{ format('build-preset-{0}', matrix.build_preset) }}" ]
-    name: Build and test ${{ matrix.build_preset }}
+    runs-on: [ self-hosted, auto-provisioned, "${{ format('build-preset-{0}', needs.resolve-build-preset.outputs.preset) }}" ]
+    name: Build and test ${{ needs.resolve-build-preset.outputs.preset }}
     steps:
-    - name: Probe GitHub speed
+    - &probe_github_speed
+      name: Probe GitHub speed
       if: vars.GH_PROXY_URL != ''
       continue-on-error: true
       env:
         GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
       shell: bash
-      run: &github_proxy_probe |
+      run: |
         python3 - <<'PY'
         from __future__ import annotations
 
@@ -418,13 +491,14 @@ jobs:
         ref: ${{ needs.check-running-allowed.outputs.commit_sha }}
         fetch-depth: 2
         allow-unsafe-pr-checkout: true
-    - name: Switch checkout route
+    - &switch_checkout_route
+      name: Switch checkout route
       id: switch_checkout_route
       if: ${{ !cancelled() && steps.checkout.outcome == 'failure' && vars.GH_PROXY_URL != '' }}
       env:
         GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
       shell: bash
-      run: &switch_checkout_route |
+      run: |
         cd "${RUNNER_TEMP}"
         workspace="${GITHUB_WORKSPACE}"
         # Timed-out actions/checkout can leave git alive after the Node step dies.
@@ -483,24 +557,46 @@ jobs:
       with:
         ci_ydb_service_account_key_file_credentials: ${{ secrets.CI_YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS }}
         ydb_qa_config: ${{ vars.YDB_QA_CONFIG }}
+    - &snapshot_build_profiles
+      name: Materialize CI build profiles
+      id: resolve-profile
+      shell: python3 -I {0}
+      env:
+        PROFILE_SNAPSHOT_BASE64: ${{ needs.resolve-build-preset.outputs.snapshot }}
+      run: |
+        import base64
+        import os
+        import tempfile
+        from pathlib import Path
+
+        content = os.environ["PROFILE_SNAPSHOT_BASE64"]
+        if not content:
+            raise SystemExit("CI build profile snapshot is missing")
+        directory = Path(tempfile.mkdtemp(prefix="ydb-build-profile.", dir=os.environ["RUNNER_TEMP"]))
+        snapshot = directory / "build_profiles.py"
+        snapshot.write_bytes(base64.b64decode(content, validate=True))
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"snapshot={snapshot}", file=output)
     - name: Build and test
       if: |
-          (matrix.build_preset == 'release-asan') || 
-          (matrix.build_preset == 'relwithdebinfo') || 
-            
-            (matrix.build_preset == 'release-tsan' && 
-            contains(github.event.pull_request.labels.*.name, 'run-tsan-tests') || 
-            contains(github.event.pull_request.labels.*.name, 'run-sanitizer-tests')) || 
-            
-            (matrix.build_preset == 'release-msan' && 
-            contains(github.event.pull_request.labels.*.name, 'run-msan-tests') || 
+          (matrix.build_profile == 'ci-tests-asan') ||
+          (matrix.build_profile == 'ci-tests') ||
+
+            (matrix.build_profile == 'ci-tests-tsan' &&
+            contains(github.event.pull_request.labels.*.name, 'run-tsan-tests') ||
+            contains(github.event.pull_request.labels.*.name, 'run-sanitizer-tests')) ||
+
+            (matrix.build_profile == 'ci-tests-msan' &&
+            contains(github.event.pull_request.labels.*.name, 'run-msan-tests') ||
             contains(github.event.pull_request.labels.*.name, 'run-sanitizer-tests'))
       uses: ./.github/actions/build_and_test_ya
       with:
-        build_preset: ${{ matrix.build_preset }}
+        build_profiles_snapshot: ${{ steps.resolve-profile.outputs.snapshot }}
+        build_profile: ${{ matrix.build_profile }}
+        build_preset: ${{ needs.resolve-build-preset.outputs.preset }}
         build_target: ${{ matrix.build_target }}
         increment: true
-        run_tests: ${{ contains(fromJSON('["relwithdebinfo", "release-asan", "release-tsan", "release-msan"]'), matrix.build_preset) }}
+        run_tests: ${{ contains(fromJSON('["ci-tests", "ci-tests-asan", "ci-tests-tsan", "ci-tests-msan"]'), matrix.build_profile) }}
         test_size: ${{ matrix.test_size }}
         test_threads: ${{ matrix.threads_count }}
         put_build_results_to_cache: true
@@ -510,26 +606,23 @@ jobs:
         vars: ${{ format('{{"AWS_BUCKET":"{0}","AWS_ENDPOINT":"{1}","REMOTE_CACHE_URL":"{2}","GH_ALERTS_TG_LOGINS":"{3}","GH_ALERTS_TG_CHAT":"{4}"}}',
           vars.AWS_BUCKET, vars.AWS_ENDPOINT, vars.REMOTE_CACHE_URL_YA, vars.GH_ALERTS_TG_LOGINS, vars.GH_ALERTS_TG_CHAT ) }}
   postcommit_build_and_test:
+    needs: resolve-build-preset
     if: >-
-      github.event_name == 'push'
+      ${{ !cancelled()
+      && needs.resolve-build-preset.result == 'success'
+      && github.event_name == 'push'
       && vars.CHECKS_SWITCH != ''
-      && fromJSON(vars.CHECKS_SWITCH).postcommit_relwithdebinfo == true
+      && fromJSON(vars.CHECKS_SWITCH).postcommit_relwithdebinfo == true }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - build_preset: relwithdebinfo
+          - build_profile: *pr_check_build_profile
             switch_key: postcommit_relwithdebinfo
-    runs-on: [ self-hosted, auto-provisioned, "${{ format('build-preset-{0}', matrix.build_preset) }}", postcommit ]
-    name: Postcommit · Build and test ${{ matrix.build_preset }}
+    runs-on: [ self-hosted, auto-provisioned, "${{ format('build-preset-{0}', needs.resolve-build-preset.outputs.preset) }}", postcommit ]
+    name: Postcommit · Build and test ${{ needs.resolve-build-preset.outputs.preset }}
     steps:
-    - name: Probe GitHub speed
-      if: vars.GH_PROXY_URL != ''
-      continue-on-error: true
-      env:
-        GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
-      shell: bash
-      run: *github_proxy_probe
+    - *probe_github_speed
     - name: Checkout
       id: checkout
       continue-on-error: ${{ vars.GH_PROXY_URL != '' }}
@@ -538,13 +631,7 @@ jobs:
       env: *checkout_env
       with: &checkout_inputs_2
         fetch-depth: 2
-    - name: Switch checkout route
-      id: switch_checkout_route
-      if: ${{ !cancelled() && steps.checkout.outcome == 'failure' && vars.GH_PROXY_URL != '' }}
-      env:
-        GH_PROXY_URL: ${{ vars.GH_PROXY_URL }}
-      shell: bash
-      run: *switch_checkout_route
+    - *switch_checkout_route
     - name: Retry checkout
       if: steps.switch_checkout_route.outcome == 'success'
       timeout-minutes: ${{ vars.GH_PROXY_URL != '' && 30 || 360 }}
@@ -565,11 +652,14 @@ jobs:
       with:
         ci_ydb_service_account_key_file_credentials: ${{ secrets.CI_YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS }}
         ydb_qa_config: ${{ vars.YDB_QA_CONFIG }}
+    - *snapshot_build_profiles
     - name: Build and test
       if: fromJSON(vars.CHECKS_SWITCH)[matrix.switch_key] == true
       uses: ./.github/actions/build_and_test_ya
       with:
-        build_preset: ${{ matrix.build_preset }}
+        build_profiles_snapshot: ${{ steps.resolve-profile.outputs.snapshot }}
+        build_profile: ${{ matrix.build_profile }}
+        build_preset: ${{ needs.resolve-build-preset.outputs.preset }}
         build_target: "ydb/"
         increment: true
         run_tests: true

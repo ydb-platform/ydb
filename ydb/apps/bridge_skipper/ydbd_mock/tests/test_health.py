@@ -61,12 +61,16 @@ class MinimalStyleTest(HealthCase):
 
     async def test_override_beats_the_computed_verdict(self):
         c = await self.make()
-        inst = c.inst("pile1")
-        inst.node_faults[0].self_check = "MAINTENANCE_REQUIRED"
-        inst.node_faults[0].blame_storage = {"pile2"}
-        result = self.build(c)
-        self.assertEqual(result.self_check_result, ydb_monitoring_pb2.SelfCheck.MAINTENANCE_REQUIRED)
-        self.assertEqual(len(result.issue_log), 1)
+        faults = c.inst("pile1").node_faults[0]
+        faults.blame_storage = {"pile2"}
+        computed = self.build(c)
+        self.assertEqual(computed.self_check_result, ydb_monitoring_pb2.SelfCheck.MAINTENANCE_REQUIRED)
+        self.assertEqual(len(computed.issue_log), 1)
+
+        faults.self_check = "GOOD"
+        overridden = self.build(c)
+        self.assertEqual(overridden.self_check_result, ydb_monitoring_pb2.SelfCheck.GOOD)
+        self.assertEqual(overridden.issue_log, computed.issue_log)
 
 
 class AutomaticBlameTest(HealthCase):

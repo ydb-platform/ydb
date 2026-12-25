@@ -120,8 +120,13 @@ void TSchemeShard::Handle(TEvPrivate::TEvRetryIndexBuildCleanup::TPtr& ev, const
         return;
     }
 
-    const auto state = (*build)->State;
-    if (state == TIndexBuildInfo::EState::Rejection_Applying || state == TIndexBuildInfo::EState::Cancellation_Applying) {
+    auto& buildInfo = **build;
+    if (!buildInfo.CleanupRetryAt || ctx.Monotonic() < buildInfo.CleanupRetryAt) {
+        return;
+    }
+
+    buildInfo.CleanupRetryAt = {};
+    if (buildInfo.State == TIndexBuildInfo::EState::Rejection_Applying || buildInfo.State == TIndexBuildInfo::EState::Cancellation_Applying) {
         Execute(CreateTxProgress(buildId), ctx);
     }
 }

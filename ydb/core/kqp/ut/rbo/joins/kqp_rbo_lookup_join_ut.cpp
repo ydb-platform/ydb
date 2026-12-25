@@ -940,6 +940,41 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoins) {
                 ORDER BY a;
             )", 0},
 
+            {"transitive equality preserves the lookup on t2.a", R"(
+                PRAGMA ydb.CostBasedOptimizationLevel = '3';
+                PRAGMA ydb.OptimizerHints = 'JoinOrder((t1 t5) t2) Rows(t1 # 2) Bytes(t1 # 72) Rows(t5 # 3) Bytes(t5 # 108) Rows(t2 # 10000000) Bytes(t2 # 360000000)';
+                SELECT t1.a AS t1a, t5.a AS t5a, t2.b AS t2b
+                FROM `/Root/t1` AS t1
+                    INNER JOIN `/Root/t5` AS t5 ON t1.b = t5.b
+                    INNER JOIN `/Root/t2` AS t2 ON t5.b = t2.a
+                ORDER BY t1a, t5a;
+            )", 1},
+
+            {"inner join with two equalities on the same lookup column", R"(
+                PRAGMA ydb.CostBasedOptimizationLevel = '0';
+                SELECT t1.a AS a, t2.b AS t2b
+                FROM `/Root/t1` AS t1
+                    INNER JOIN `/Root/t2` AS t2 ON t1.b = t2.a AND t1.c = t2.a
+                ORDER BY a;
+            )", 1, R"([[[1];["n1"]];[[2];["n1"]];[[3];["n2"]]])"},
+
+            {"repeated lookup column with non-nullable inputs", R"(
+                PRAGMA ydb.CostBasedOptimizationLevel = '0';
+                SELECT t6.a AS a, t2.b AS t2b
+                FROM `/Root/t6` AS t6
+                    INNER JOIN `/Root/t2` AS t2 ON t6.a = t2.a AND t6.b = t2.a
+                ORDER BY a;
+            )", 1, R"([[1;["n1"]]])"},
+
+            {"left join with two equalities on the same lookup column", R"(
+                PRAGMA ydb.CostBasedOptimizationLevel = '3';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 10000000) Bytes(t2 # 360000000)';
+                SELECT t1.a AS a, t2.b AS t2b
+                FROM `/Root/t1` AS t1
+                    LEFT JOIN `/Root/t2` AS t2 ON t1.b = t2.a AND t1.c = t2.a
+                ORDER BY a;
+            )", 1, R"([[[1];["n1"]];[[2];["n1"]];[[3];["n2"]];[[4];#];[[5];#];[[6];#];[[7];#]])"},
+
             {"inner join with a residual non-key join key", R"(
                 PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 100) Bytes(t2 # 1000) Rows(t3 # 100) Bytes(t3 # 1000) Rows(t4 # 100) Bytes(t4 # 1000) Rows(t5 # 100) Bytes(t5 # 1000)';
                 SELECT t1.a AS a, t5.d AS t5d

@@ -607,7 +607,6 @@ namespace NKikimr::NStorage {
         ui64 CommitRequestCookie = 0;
         bool ProposeRequestInFlight = false;
         bool CommitRequestInFlight = false;
-        bool ConsoleNeedsAnotherCommit = false;
         std::optional<std::tuple<ui64, ui32>> ProposedConfigHashVersion;
         TString ProposedConfigYaml;
         std::vector<std::tuple<TActorId, TString, bool, ui64>> ConsoleConfigValidationQ;

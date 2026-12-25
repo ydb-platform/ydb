@@ -344,7 +344,7 @@ TString RecoverPDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDi
     const auto main = NYaml::Yaml2Json(YAML::Load(yaml), true);
     NYaml::ValidateMetadata(main["metadata"]);
     if (main["metadata"]["kind"] != "MainConfig" || !main["config"].IsMap() || !metadata.Cluster
-            || metadata.Cluster != previous.Cluster || !previous.Version || !metadata.Version
+            || *metadata.Cluster != base.GetClusterUUID() || !previous.Version || !metadata.Version
             || latest >= Max<ui32>() - 1 || *metadata.Version != latest + 1) {
         ythrow yexception() << "Expected the next MainConfig YAML version for the same cluster";
     }

@@ -13969,7 +13969,7 @@ selector_config: []
         CheckDurableConfigConverges(fixture, fixture.Config);
     }
 
-    void CheckConsolePublishesLatestConfig(bool delayPropose, bool voting, bool behind = false) {
+    void CheckConsolePublishesLatestConfig(bool delayPropose, bool voting) {
         TCommitConfirmationFixture fixture(true);
         fixture.UseMirror3dcGroup(3, voting);
         fixture.State.RequiredRootNodeId = 1;
@@ -14032,8 +14032,6 @@ selector_config: []
                 auto result = std::make_unique<TEvBlobStorage::TEvControllerProposeConfigResponse>();
                 if (ev->Get<TEvBlobStorage::TEvControllerProposeConfigRequest>()->Record.HasConfigHash()) {
                     ++proposes;
-                    UNIT_ASSERT(proposes <= 3);
-                    result->Record.SetConsoleConfigVersion(behind && proposes == 2 ? 0 : Min(commits, 1u));
                     result->Record.SetStatus(NKikimrBlobStorage::TEvControllerProposeConfigResponse::CommitIsNeeded);
                     if (delayPropose && proposes == 1) {
                         firstProposeResponse = IEventHandle::CreateUnique(ev->Sender, tabletServer,
@@ -14092,19 +14090,14 @@ selector_config: []
         runtime.Send(duplicateCommitResponse.release(), 1);
         SimUntil(runtime, [] { return false; }, TDuration::MilliSeconds(1));
         runtime.Send(secondProposeResponse.release(), 1);
-        const ui32 expected = behind && voting ? 3 : 2;
-        UNIT_ASSERT(SimUntil(runtime, [&] { return commits == expected; }));
+        UNIT_ASSERT(SimUntil(runtime, [&] { return commits == 2; }));
         UNIT_ASSERT_VALUES_EQUAL(publishedYaml, fixture.MakeReplacementYaml(1, "mirror-3-dc"));
         const auto winner = QueryKeeper(runtime, fixture.Keepers.front()).GetQueryConfig().GetConfig();
         UNIT_ASSERT_VALUES_EQUAL(winner.GetGeneration(), 3);
         CheckDurableConfigConverges(fixture, winner);
         SimUntil(runtime, [] { return false; }, TDuration::Seconds(1));
-        UNIT_ASSERT_VALUES_EQUAL(proposes, expected);
-        UNIT_ASSERT_VALUES_EQUAL(commits, expected);
-    }
-
-    Y_UNIT_TEST_TWIN(ConsoleCatchesUpAfterMissedVersion, voting) {
-        CheckConsolePublishesLatestConfig(false, voting, true);
+        UNIT_ASSERT_VALUES_EQUAL(proposes, 2);
+        UNIT_ASSERT_VALUES_EQUAL(commits, 2);
     }
 
     Y_UNIT_TEST_TWIN(ConsolePublishesLatestConfigAfterDelayedCommit, voting) {

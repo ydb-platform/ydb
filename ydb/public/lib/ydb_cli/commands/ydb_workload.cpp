@@ -327,18 +327,18 @@ int TWorkloadCommand::RunWorkload(NYdbWorkload::IWorkloadQueryGenerator& workloa
         }
     }, 0, Threads, NPar::TLocalExecutor::MED_PRIORITY);
 
-    const auto windowIt = RunWorkloadStatsLoop(StartTime, StopTime, TDuration::Seconds(WindowSec),
-        [this](ui32 window) { PrintWindowStats(window); }, WaitForStatsDeadline);
+    const auto lastWindow = RunWorkloadStatsLoop(StartTime, StopTime, TDuration::Seconds(WindowSec),
+        [this](TWorkloadStatsWindow window) { PrintWindowStats(window.Index, window.Seconds); }, WaitForStatsDeadline);
 
     for (auto f : futures) {
         f.Wait();
     }
 
-    PrintWindowStats(windowIt);
+    PrintWindowStats(lastWindow.Index, lastWindow.Seconds);
 
     auto stats = GetWorkloadStats(TotalHist);
     std::cout << std::endl << "Total\t" << std::setw(7) << "Txs" << "\tTxs/Sec\tRetries\tErrors\tp50(ms)\tp95(ms)\tp99(ms)\tpMax(ms)" << std::endl
-        << windowIt << "\t"
+        << lastWindow.Index << "\t"
         << std::setw(7) << stats.OpsCount << "\t" << stats.OpsCount / (TotalSec * 1.0) << "\t" << TotalRetries.load() << "\t"
         << TotalErrors.load() << "\t" << stats.Percentile50 << "\t" << stats.Percentile95 << "\t"
         << stats.Percentile99 << "\t" << stats.Percentile100 << std::endl;
@@ -346,7 +346,7 @@ int TWorkloadCommand::RunWorkload(NYdbWorkload::IWorkloadQueryGenerator& workloa
     return EXIT_SUCCESS;
 }
 
-void TWorkloadCommand::PrintWindowStats(int windowIt) {
+void TWorkloadCommand::PrintWindowStats(ui32 windowIt, double seconds) {
     TWorkloadStats stats;
     auto retries = WindowRetryCount.exchange(0);
     auto errors = WindowErrors.exchange(0);
@@ -355,7 +355,7 @@ void TWorkloadCommand::PrintWindowStats(int windowIt) {
         WindowHist.Reset();
     }
     if (!Quiet) {
-        std::cout << windowIt << "\t" << std::setw(7) << stats.OpsCount << "\t" << stats.OpsCount / WindowSec << "\t" << retries << "\t"
+        std::cout << windowIt << "\t" << std::setw(7) << stats.OpsCount << "\t" << WorkloadRate(stats.OpsCount, seconds) << "\t" << retries << "\t"
             << errors << "\t" << stats.Percentile50 << "\t" << stats.Percentile95 << "\t"
             << stats.Percentile99 << "\t" << stats.Percentile100;
         if (PrintTimestamp) {

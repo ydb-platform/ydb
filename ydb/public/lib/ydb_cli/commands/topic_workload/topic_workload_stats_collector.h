@@ -53,8 +53,7 @@ namespace NYdb {
             template<class T>
             void AddEvent(size_t index, TEventQueues<T>& queues, const T& event);
 
-            void PrintWindowStats(ui32 windowIt);
-            void PrintStats(TMaybe<ui32> windowIt) const;
+            void PrintStats(TMaybe<ui32> windowIt, double seconds) const;
 
             size_t WriterCount;
             size_t ReaderCount;

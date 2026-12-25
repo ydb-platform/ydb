@@ -97,41 +97,35 @@ void TTopicWorkloadStatsCollector::Init() {
 void TTopicWorkloadStatsCollector::PrintWindowStatsLoop() {
     Y_ABORT_UNLESS(WarmupTime != TInstant(), "Init() must be called before PrintWindowStatsLoop()");
 
-    PrintHeader();
-
     const auto startTime = Now();
     const auto stopTime = startTime + TDuration::Seconds(TotalSec + 1);
+    PrintHeader();
     RunWorkloadStatsLoop(startTime, stopTime, TDuration::Seconds(WindowSec),
-        [this](ui32 window) {
+        [this](TWorkloadStatsWindow window) {
             CollectThreadEvents();
-            PrintWindowStats(window);
+            PrintStats(window.Index, window.Seconds);
+            WindowStats = MakeHolder<TTopicWorkloadStats>();
         }, WaitForStatsDeadline, ErrorFlag.get());
 
     CollectThreadEvents();
 }
 
-void TTopicWorkloadStatsCollector::PrintWindowStats(ui32 windowIt) {
-    PrintStats(windowIt);
-
-    WindowStats = MakeHolder<TTopicWorkloadStats>();
-}
 void TTopicWorkloadStatsCollector::PrintTotalStats() const {
     PrintHeader(true);
-    PrintStats({});
+    PrintStats({}, TotalSec - WarmupSec);
 }
 
-void TTopicWorkloadStatsCollector::PrintStats(TMaybe<ui32> windowIt) const {
+void TTopicWorkloadStatsCollector::PrintStats(TMaybe<ui32> windowIt, double seconds) const {
     if (Quiet && windowIt.Defined())
         return;
 
     const auto& stats = windowIt.Empty() ? TotalStats : *WindowStats;
-    double seconds = windowIt.Empty() ? TotalSec - WarmupSec : WindowSec;
     TString totalIt = windowIt.Empty() ? "Total" : std::to_string(windowIt.GetRef());
 
     Cout << totalIt;
     if (WriterCount > 0) {
-        Cout << "\t" << (int)(stats.WriteMessages / seconds)
-             << "\t" << (int)(stats.WriteBytes / seconds / 1024 / 1024)
+        Cout << "\t" << WorkloadRate(stats.WriteMessages, seconds)
+             << "\t" << WorkloadRate(stats.WriteBytes / 1024.0 / 1024, seconds)
              << "\t" << stats.WriteTimeHist.GetValueAtPercentile(Percentile) << "\t"
              << "\t" << stats.InflightMessagesHist.GetValueAtPercentile(Percentile) << "\t";
     }
@@ -140,8 +134,8 @@ void TTopicWorkloadStatsCollector::PrintStats(TMaybe<ui32> windowIt) const {
             Cout << "\t" << stats.LagMessagesHist.GetValueAtPercentile(Percentile) << "\t"
                  << "\t" << stats.LagTimeHist.GetValueAtPercentile(Percentile) << "\t";
         }
-        Cout << "\t" << (int)(stats.ReadMessages / seconds)
-             << "\t" << (int)(stats.ReadBytes / seconds / 1024 / 1024)
+        Cout << "\t" << WorkloadRate(stats.ReadMessages, seconds)
+             << "\t" << WorkloadRate(stats.ReadBytes / 1024.0 / 1024, seconds)
              << "\t" << stats.FullTimeHist.GetValueAtPercentile(Percentile) << "\t";
     }
     if (TransferMode) {

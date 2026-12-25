@@ -19,7 +19,7 @@ namespace NYdb::NConsoleClient {
                                    IOutputStream& output = Cout);
 
         void PrintWindowStatsLoop(TInstant startTime, TInstant stopTime,
-                                  TFunctionRef<bool(TInstant)> waitForCompletion);
+                                  TFunctionRef<bool(TInstant)> waitForCompletion, TFunctionRef<TInstant()> now = &Now);
 
         void PrintHeader(bool total = false) const;
         void PrintTotalStats() const;
@@ -63,7 +63,7 @@ namespace NYdb::NConsoleClient {
         template <typename T>
         void AddEvent(THolder<TAutoLockFreeQueue<T>>& queue, const T& event);
 
-        void PrintWindowStats(ui32 windowIt);
+        void PrintWindowStats(ui32 windowIt, double seconds);
         void PrintStats(TMaybe<ui32> windowIt, double seconds) const;
 
         size_t WriterCount;

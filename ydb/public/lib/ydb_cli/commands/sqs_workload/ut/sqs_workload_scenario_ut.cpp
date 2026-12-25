@@ -178,6 +178,30 @@ namespace NYdb::NConsoleClient {
             UNIT_ASSERT_VALUES_EQUAL(clientConfiguration.region, defaultRegion);
         }
 
+        Y_UNIT_TEST(RequestSlotRechecksDeadlineAndErrorAfterWaiting) {
+            const auto check = [](ui32 elapsedMs, bool failed, bool shouldStart) {
+                auto now = TInstant::Seconds(10);
+                const auto endTime = now + TDuration::Seconds(1);
+                std::atomic_bool error = false;
+                size_t startedCount = 2;
+                const bool started = TryStartSqsRequestLocked(startedCount, /*workersCount=*/1, error, endTime,
+                    [&](TDuration timeout) {
+                        UNIT_ASSERT_VALUES_EQUAL(timeout, TDuration::Seconds(1));
+                        --startedCount;
+                        now += TDuration::MilliSeconds(elapsedMs);
+                        error = failed;
+                    }, [&] { return now; });
+
+                UNIT_ASSERT_VALUES_EQUAL(started, shouldStart);
+                UNIT_ASSERT_VALUES_EQUAL(startedCount, shouldStart ? 2 : 1);
+            };
+
+            check(1200, false, false);
+            check(1000, false, false);
+            check(500, true, false);
+            check(500, false, true);
+        }
+
         Y_UNIT_TEST(InitStatsCollectorCreatesCollector) {
             TSqsWorkloadScenario scenario;
             scenario.Quiet = true;
@@ -221,6 +245,39 @@ namespace NYdb::NConsoleClient {
                 UNIT_ASSERT_VALUES_EQUAL(row[5], "6");
                 UNIT_ASSERT_VALUES_EQUAL(row[6], "0");
             }
+        }
+
+        Y_UNIT_TEST(WriterReportsActualRateAcrossMissedWindows) {
+            TStringStream output;
+            TSqsWorkloadStatsCollector collector(1, 0, false, false, /*windowDurationSec=*/1,
+                /*totalDurationSec=*/6, /*warmupSec=*/0, 80.0, std::make_shared<std::atomic_bool>(false), output);
+            const auto start = TInstant::Seconds(10);
+            auto now = start;
+            // At 100 msg/s, sample at 1 s, 5.25 s and the end of the run.
+            const ui64 batches[] = {100, 425, 75};
+            const TStringBuf windows[] = {"1", "5", "6"};
+            size_t sample = 0;
+            collector.PrintWindowStatsLoop(start, start + TDuration::Seconds(6), [&](TInstant deadline) {
+                if (deadline == TInstant::Max()) {
+                    return true;
+                }
+                UNIT_ASSERT(sample < Y_ARRAY_SIZE(batches));
+                const auto messages = batches[sample++];
+                collector.AddPushAsyncRequestTaskToQueueEvent({});
+                collector.AddSentMessagesEvent({messages * 1024, messages});
+                now += TDuration::MilliSeconds(messages * 10);
+                return false;
+            }, [&] { return now; });
+
+            const auto lines = StringSplitter(output.Str()).Split('\n').SkipEmpty().ToList<TStringBuf>();
+            UNIT_ASSERT_VALUES_EQUAL(lines.size(), 2 + Y_ARRAY_SIZE(windows));
+            for (size_t i = 0; i < Y_ARRAY_SIZE(windows); ++i) {
+                const auto row = StringSplitter(lines[i + 2]).Split(' ').SkipEmpty().ToList<TStringBuf>();
+                UNIT_ASSERT_VALUES_EQUAL(row.size(), 7);
+                UNIT_ASSERT_VALUES_EQUAL(row[0], windows[i]);
+                UNIT_ASSERT_VALUES_EQUAL(row[1], "100");
+            }
+            UNIT_ASSERT_VALUES_EQUAL(collector.GetTotalWriteMessages(), 600);
         }
 
         Y_UNIT_TEST(QuietWriterReportsTotalsExcludingWarmup) {

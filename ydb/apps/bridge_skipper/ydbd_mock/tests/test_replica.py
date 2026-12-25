@@ -1,4 +1,5 @@
 """Persistence failures must not publish a replica change in memory."""
+import copy
 import json
 import os
 import tempfile
@@ -53,13 +54,15 @@ class ReplicaAtomicityTest(unittest.TestCase):
     def test_failed_install_preserves_memory_disk_and_prepared_state(self):
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "replica.json")
-            replica = Replica(2, path)
+            clock = mock.Mock(return_value=4.0)
+            replica = Replica(2, path, clock=clock)
             replica.save()
             with open(path) as f:
                 before_disk = json.load(f)
             before_state = replica.state.copy()
             prepared_state = model.derive(before_state, updates={1: model.Stored.DISCONNECTED})
             replica.prepared = Prepared("pending", prepared_state, 0, 1.0)
+            before_prepared = copy.deepcopy(replica.prepared)
             proposed = model.derive(before_state, updates={1: model.Stored.DISCONNECTED})
             proposed.generation = 2
             with mock.patch("ydb.apps.bridge_skipper.ydbd_mock.lib.replica.os.replace",
@@ -67,9 +70,14 @@ class ReplicaAtomicityTest(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "injected replace failure"):
                     replica.install(proposed)
             self.assertEqual(replica.state, before_state)
-            self.assertEqual(replica.prepared.proposal_id, "pending")
+            self.assertEqual(replica.prepared, before_prepared)
             with open(path) as f:
                 self.assertEqual(json.load(f), before_disk)
+
+            # The original reservation expires at 6, a refreshed one would last until 9.
+            clock.return_value = 7.0
+            self.assertTrue(replica.expire_prepared(ttl=5.0))
+            self.assertIsNone(replica.prepared)
 
     def test_failed_force_preserves_detached_flag_and_prepared_state(self):
         with tempfile.TemporaryDirectory() as root:

@@ -1799,9 +1799,7 @@ void TTenantsManager::Bootstrap(const TActorContext &ctx)
 
 void TTenantsManager::Detach()
 {
-    if (ShrinkHivePipe) {
-        NTabletPipe::CloseAndForgetClient(TActorIdentity(SelfId()), ShrinkHivePipe);
-    }
+    CloseShrinkHivePipe();
     PassAway();
 }
 
@@ -2221,13 +2219,14 @@ void TTenantsManager::SendPoolShrink(TPendingPoolShrink& shrink, const TActorCon
     if (!ShrinkHivePipe) {
         NTabletPipe::TClientConfig config;
         config.RetryPolicy = FastConnectRetryPolicy();
+        ShrinkReplyAddress = RegisterAlias();
         ShrinkHivePipe = ctx.Register(NTabletPipe::CreateClient(SelfId(), AppData()->DomainsInfo->GetHive(), config));
     }
 
     const auto& tenant = shrink.Tenant;
     const auto& pool = shrink.Pool;
     shrink.Pipe = ShrinkHivePipe;
-    shrink.Cookie = ++NextShrinkCookie;
+    shrink.Version = tenant->Generation;
     shrink.Phase = TPendingPoolShrink::EPhase::WaitingForReply;
     pool->Worker = SelfId();
 
@@ -2238,11 +2237,11 @@ void TTenantsManager::SendPoolShrink(TPendingPoolShrink& shrink, const TActorCon
     record.SetStoragePool(pool->Config.GetName());
     // If allocated < needed, it means we are cancelling the shrinking.
     record.SetNewSize(std::min<ui64>(pool->Config.GetNumGroups(), pool->AllocatedNumGroups));
-    record.SetVersion(tenant->Generation);
+    record.SetVersion(shrink.Version);
 
     YDB_LOG_TRACE_CTX(ctx, "Send TEvHive::TEvShrinkStoragePool",
         {"ev", record.ShortDebugString()});
-    NTabletPipe::SendData(ctx, ShrinkHivePipe, request.release(), shrink.Cookie);
+    NTabletPipe::SendData(ShrinkReplyAddress, ShrinkHivePipe, request.release());
 }
 
 void TTenantsManager::OnPoolShrinkCommitted(const TTenant::TPtr& tenant, const TStoragePool::TPtr& pool, const TActorContext &ctx)
@@ -2269,17 +2268,27 @@ bool TTenantsManager::ForgetPoolShrink(const TStoragePool::TPtr& pool)
     auto it = PendingPoolShrinks.find(pool->Config.GetName());
     if (it != PendingPoolShrinks.end() && it->second.Pool == pool) {
         PendingPoolShrinks.erase(it);
-        if (PendingPoolShrinks.empty() && ShrinkHivePipe) {
-            NTabletPipe::CloseAndForgetClient(TActorIdentity(SelfId()), ShrinkHivePipe);
+        if (PendingPoolShrinks.empty()) {
+            CloseShrinkHivePipe();
         }
         return true;
     }
     return false;
 }
 
+void TTenantsManager::CloseShrinkHivePipe()
+{
+    if (ShrinkHivePipe) {
+        NTabletPipe::CloseAndForgetClient(TActorIdentity(SelfId()), ShrinkHivePipe);
+        // A reply already sent to the old address cannot acknowledge a replay.
+        UnregisterAlias(ShrinkReplyAddress);
+        ShrinkReplyAddress = {};
+    }
+}
+
 void TTenantsManager::RetryPoolShrinks(const TActorContext &ctx)
 {
-    NTabletPipe::CloseAndForgetClient(TActorIdentity(SelfId()), ShrinkHivePipe);
+    CloseShrinkHivePipe();
     for (auto it = PendingPoolShrinks.begin(); it != PendingPoolShrinks.end();) {
         auto current = it++;
         auto& shrink = current->second;
@@ -4145,7 +4154,11 @@ void TTenantsManager::Handle(TEvHive::TEvShrinkStoragePoolReply::TPtr &ev, const
     }
 
     auto& shrink = it->second;
-    if (shrink.Cookie != ev->Cookie || shrink.Phase != TPendingPoolShrink::EPhase::WaitingForReply) {
+    // Root Hive may replace the transport cookie when forwarding to tenant Hive.
+    if (shrink.Phase != TPendingPoolShrink::EPhase::WaitingForReply
+            || ev->Recipient != ShrinkReplyAddress || record.GetVersion() != shrink.Version
+            || record.GetSubDomain().GetSchemeShard() != shrink.Tenant->DomainId.OwnerId
+            || record.GetSubDomain().GetPathId() != shrink.Tenant->DomainId.LocalPathId) {
         return;
     }
 

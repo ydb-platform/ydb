@@ -1085,14 +1085,16 @@ private:
         TTenant::TPtr Tenant;
         TStoragePool::TPtr Pool;
         TActorId Pipe;
-        ui64 Cookie = 0;
+        ui64 Version = 0;
         EPhase Phase = EPhase::WaitingForReply;
     };
 
     void SendPoolShrink(TPendingPoolShrink& shrink, const TActorContext &ctx);
     bool ForgetPoolShrink(const TStoragePool::TPtr& pool);
 
-    ui64 NextShrinkCookie = 0;
+    void CloseShrinkHivePipe();
+
+    TActorId ShrinkReplyAddress;
     THashMap<TString, TPendingPoolShrink> PendingPoolShrinks;
     THashMap<TString, TTenant::TPtr> Tenants;
     THashMap<TDomainId, TString> TenantIdToName;

@@ -1707,14 +1707,23 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
                           Ydb::Cms::GetDatabaseStatusResult::RUNNING, {{"hdd", 2, 2}}, {});
 
         TVector<NKikimrHive::TEvShrinkStoragePool> requests;
+        TActorId firstReplyAddress;
         auto hive = runtime.AddObserver<TEvHive::TEvShrinkStoragePool>([&](auto&& ev) {
             const auto& record = requests.emplace_back(ev->Get()->Record);
+            if (requests.size() == 1) {
+                firstReplyAddress = ev->Sender;
+            } else {
+                UNIT_ASSERT(ev->Sender != firstReplyAddress);
+                UNIT_ASSERT(!runtime.FindActor(firstReplyAddress));
+            }
             auto reply = std::make_unique<TEvHive::TEvShrinkStoragePoolReply>();
             reply->Record.MutableSubDomain()->CopyFrom(record.GetSubDomain());
             reply->Record.SetStoragePool(record.GetStoragePool());
             reply->Record.SetVersion(record.GetVersion());
             reply->Record.SetStatus(NKikimrProto::OK);
-            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.release(), 0, ev->Cookie));
+            // Forwarding Hive versions either omit the cookie or replace it with a tracking cookie.
+            ui64 cookie = beforePoolCommit ? 0 : 12345;
+            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.release(), 0, cookie));
             ev.Reset(); // Hive accepted the request. Withhold Done.
         });
 
@@ -1894,7 +1903,7 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
         TBlockEvents<TEvHive::TEvShrinkStoragePool> requests(runtime);
         CheckAlterTenantPools(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1, 2}, {"hdd-1", 1, 2}}, false);
         runtime.WaitFor("both shrinks sent", [&] { return requests.size() == 2; });
-        auto pipe = hiveClients.at(requests.front()->Sender);
+        auto pipe = hiveClients.at(runtime.FindActor(requests.front()->Sender)->SelfId());
         UNIT_ASSERT(runtime.FindActor(pipe));
 
         using TEvRemoved = TTenantsManager::TEvPrivate::TEvSubdomainRemoved;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/base/memory_controller_iface.h>
+#include <ydb/core/tx/columnshard/engines/global_dictionary.h>
 #include <ydb/core/tx/columnshard/engines/portions/data_accessor.h>
 #include <ydb/core/tx/columnshard/engines/portions/meta.h>
 #include <ydb/core/tx/general_cache/source/abstract.h>
@@ -25,6 +26,27 @@ public:
     TGlobalPortionAddress(const NActors::TActorId& actorId, const TPortionAddress& internalAddress);
 
     bool operator==(const TGlobalPortionAddress& item) const;
+
+    explicit operator size_t() const;
+
+    const TString Debug() const;
+};
+
+class TGlobalDictionaryEntryAddress {
+private:
+    YDB_READONLY_DEF(NActors::TActorId, TabletActorId);
+    NGlobalDictionary::TDictionaryAddress DictionaryAddress;
+    ui64 EntityId;
+
+public:
+    TGlobalDictionaryEntryAddress(
+        const NActors::TActorId& actorId, const NGlobalDictionary::TDictionaryAddress& dictionaryAddress, ui64 entityId);
+
+    const NGlobalDictionary::TDictionaryAddress& GetDictionaryAddress() const;
+
+    ui64 GetEntityId() const;
+
+    bool operator==(const TGlobalDictionaryEntryAddress& item) const;
 
     explicit operator size_t() const;
 

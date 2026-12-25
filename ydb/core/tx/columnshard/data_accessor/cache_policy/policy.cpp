@@ -142,6 +142,41 @@ const TString TGlobalPortionAddress::Debug() const {
     return TStringBuilder{} << "TabletActorId: " << TabletActorId << ", InternalPortionAddress: {" << InternalPortionAddress.Debug() << "}";
 }
 
+TGlobalDictionaryEntryAddress::TGlobalDictionaryEntryAddress(
+    const NActors::TActorId& actorId, const NGlobalDictionary::TDictionaryAddress& dictionaryAddress, const ui64 entityId)
+    : TabletActorId(actorId)
+    , DictionaryAddress(dictionaryAddress)
+    , EntityId(entityId)
+{
+}
+
+const NGlobalDictionary::TDictionaryAddress& TGlobalDictionaryEntryAddress::GetDictionaryAddress() const {
+    return DictionaryAddress;
+}
+
+ui64 TGlobalDictionaryEntryAddress::GetEntityId() const {
+    return EntityId;
+}
+
+bool TGlobalDictionaryEntryAddress::operator==(const TGlobalDictionaryEntryAddress& item) const {
+    return TabletActorId == item.TabletActorId && DictionaryAddress.InternalPathId == item.DictionaryAddress.InternalPathId &&
+           DictionaryAddress.ColumnId == item.DictionaryAddress.ColumnId &&
+           DictionaryAddress.DictionaryId == item.DictionaryAddress.DictionaryId && EntityId == item.EntityId;
+}
+
+TGlobalDictionaryEntryAddress::operator size_t() const {
+    ui64 hash = CombineHashes(ui64(TabletActorId.Hash()), DictionaryAddress.InternalPathId.GetRawValue());
+    hash = CombineHashes(hash, ui64(DictionaryAddress.ColumnId));
+    hash = CombineHashes(hash, DictionaryAddress.DictionaryId);
+    return CombineHashes(hash, EntityId);
+}
+
+const TString TGlobalDictionaryEntryAddress::Debug() const {
+    return TStringBuilder() << "TabletActorId: " << TabletActorId << ", DictionaryEntry: {path: " << DictionaryAddress.InternalPathId
+                            << ", column: " << DictionaryAddress.ColumnId << ", dictionary: " << DictionaryAddress.DictionaryId
+                            << ", entity: " << EntityId << "}";
+}
+
 TPortionsMetadataCachePolicy::TSourceId TPortionsMetadataCachePolicy::GetSourceId(const TAddress& address) {
     return address.GetTabletActorId();
 }

@@ -1752,18 +1752,18 @@ void TColumnShard::Handle(NColumnShard::TEvPrivate::TEvAskTabletDataAccessors::T
 class TTxAskDictionaryEntries: public TTransactionBase<TColumnShard> {
 private:
     using TBase = TTransactionBase<TColumnShard>;
-    using TAddress = NOlap::NGeneralCache::TAccessorCacheAddress;
-    using TValues = THashMap<TAddress, std::shared_ptr<const TString>>;
+    using TAddress = NOlap::NGeneralCache::TGlobalDictionaryEntryAddress;
+    using TValues = THashMap<TAddress, TString>;
     using TErrors = THashMap<TAddress, TString>;
 
     const THashSet<TAddress> Addresses;
-    std::shared_ptr<NOlap::NGeneralCache::IDictionaryEntriesCallback> Callback;
+    std::shared_ptr<NOlap::NDataAccessorControl::IDictionaryEntriesCallback> Callback;
     TValues Values;
     TErrors Errors;
 
 public:
     TTxAskDictionaryEntries(
-        TColumnShard* self, THashSet<TAddress>&& addresses, std::shared_ptr<NOlap::NGeneralCache::IDictionaryEntriesCallback> callback)
+        TColumnShard* self, THashSet<TAddress>&& addresses, std::shared_ptr<NOlap::NDataAccessorControl::IDictionaryEntriesCallback> callback)
         : TBase(self)
         , Addresses(std::move(addresses))
         , Callback(std::move(callback))
@@ -1775,7 +1775,7 @@ public:
         TErrors errors;
         std::map<std::tuple<ui64, ui32, ui64>, std::vector<TAddress>> groups;
         for (const auto& address : Addresses) {
-            if (!address.IsDictionaryEntry() || address.GetTabletActorId() != Self->SelfId()) {
+            if (address.GetTabletActorId() != Self->SelfId()) {
                 errors.emplace(address, "Invalid global dictionary cache address");
                 continue;
             }
@@ -1811,7 +1811,7 @@ public:
                     errors.emplace(
                         addresses[i], TStringBuilder() << "Global dictionary " << dictionary.DictionaryId << " has no entity " << ids[i]);
                 } else {
-                    values.emplace(addresses[i], std::make_shared<const TString>(std::move(*loaded[i])));
+                    values.emplace(addresses[i], std::move(*loaded[i]));
                 }
             }
         }

@@ -22,6 +22,14 @@ public:
     virtual ~IAccessorCallback() = default;
 };
 
+class IDictionaryEntriesCallback {
+public:
+    virtual ~IDictionaryEntriesCallback() = default;
+
+    virtual void OnFetched(THashMap<NGeneralCache::TGlobalDictionaryEntryAddress, TString>&& values,
+        THashMap<NGeneralCache::TGlobalDictionaryEntryAddress, TString>&& errors) = 0;
+};
+
 class TConsumerPortions {
 private:
     YDB_READONLY_DEF(std::vector<ui64>, PortionIds);

@@ -15,3 +15,17 @@ The failure table keeps its existing columns and size limits. Use source capture
 Version 1 was JSON. Version 2 stores raw SQL, parameter types and table metadata directly in protobuf. The query plan and PostgreSQL settings retain their existing serialized representations. The separate JSON returned by full query diagnostics is unchanged.
 
 Keep field 1 (`FormatVersion`) and all existing wire tags stable. Add optional fields with compatible defaults for additive changes. Reserve deleted field numbers. For an incompatible change, assign a new version, retain the old decoding path in [DecodeMessage](format/replay.cpp), and convert old records to the current in-memory representation before compiling. Test both versions before changing the producer. Unknown versions fail explicitly.
+
+## Optimizer inputs
+
+Version 2 can also carry the effective feature flags and table service configuration of the successful compilation attempt. Replay applies these settings before compiling. Older JSON and v2 records without the fields use the replay defaults.
+
+Index descriptors and their implementation tables are stored under each table in `Indexes` and `SecondaryGlobalIndexMetadata`. This preserves candidates that lost index selection. Each implementation includes column definitions, keys, row count and data size. Check `StatsLoaded` before using the counts.
+
+New RBO records its statistics requests and the available results in `ColumnStatistics`, keyed by full table or index implementation path. Statistics v1 stores distinct counts, count-min sketches, equi-width histograms and multi-column equi-height histograms. Keep its `FormatVersion` independent of the enclosing record. Increment it when changing the native sketch or histogram encoding and keep a reader for prior versions. Offline compilation uses only captured data. The legacy optimizer ignores this section.
+
+## Known replay limitations during rollout
+
+Older QR binaries can report `Module StatisticsInternal is not registered` for ANALYZE queries using HLLCreate, CMSCreate or EWHCreate. Group these exact missing-module diagnostics as one replay environment limitation when reviewing historical runs. The current tool links the server module and classifies a missing registration as `qr_internal_error`. Errors in individual functions of a registered module remain compilation errors.
+
+For a single INSERT RETURNING, the JSON plan may list the returned columns instead of the written columns. QR checks the physical sink for the same table before accepting the projection. A mismatch includes both original column lists.

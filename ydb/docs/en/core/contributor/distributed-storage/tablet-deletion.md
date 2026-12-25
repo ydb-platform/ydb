@@ -1,15 +1,15 @@
 # Tablet Deletion Garbage Collection
 
-Tablet deletion garbage collection is a background process in YDB [distributed storage](../distributed-storage.md) that removes data and obsolete metadata after a tablet is permanently deleted. It speeds up tablet deletion, reduces storage occupied by obsolete metadata, and reclaims disk space without application changes or manual storage cleanup.
+Tablet deletion garbage collection is a background process in YDB [distributed storage](../distributed-storage.md) that removes data and obsolete metadata after a tablet is permanently deleted. It allows data reclamation to start earlier, reduces storage occupied by obsolete metadata, and requires no application changes or manual storage cleanup.
 
-Previously, deleting a tablet could leave numerous garbage collection barriers on [VDisk](../../concepts/glossary.md#vdisk). A barrier is an internal metadata record that tells storage which old blobs can be removed. These barriers were no longer useful after complete tablet deletion, but could remain and occupy space. The new mechanism removes all barriers belonging to the deleted tablet while preserving the permanent block that marks the deletion.
+Previously, deleting a tablet could leave numerous garbage collection barriers on [VDisk](../../concepts/glossary.md#vdisk). A barrier is an internal metadata record that tells storage which old blobs can be removed. These barriers were no longer useful after complete tablet deletion, but could remain and occupy space. The new mechanism removes obsolete barriers belonging to the deleted tablet while preserving the permanent block that marks the deletion.
 
 This page describes what users and operators observe, the default configuration, and restart and rollback behavior.
 
 ## What Users and Operators Observe
 
-- **Faster tablet deletion.** VDisk and [BlobDepot](../../concepts/glossary.md#blob-depot) can begin data cleanup as soon as permanent deletion is recorded, without waiting for the final garbage collection barrier.
-- **Less obsolete metadata.** Background cleanup removes all garbage collection barriers for the deleted tablet, reducing metadata that would otherwise accumulate.
+- **Earlier data reclamation.** Hive still sends and waits for the final garbage collection requests, but VDisk and [BlobDepot](../../concepts/glossary.md#blob-depot) can begin data cleanup as soon as permanent deletion is recorded.
+- **Less obsolete metadata.** Background cleanup removes obsolete garbage collection barriers for the deleted tablet, reducing metadata that would otherwise accumulate.
 - **Asynchronous space reclamation.** Completing tablet deletion does not guarantee an immediate reduction in disk usage. Space occupied by data and metadata is returned as background cleanup and compaction progress.
 
 Operators can use the [VDisk space usage report](../vdisk-space-report.md) to inspect space held by barrier indexes and data eligible for garbage collection. Disk usage can remain elevated until background processing finishes.

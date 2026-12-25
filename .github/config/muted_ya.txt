@@ -31,7 +31,6 @@ ydb/core/tx/replication/service/ut_worker Worker.WriterRestartAfterAppliedReplay
 ydb/core/tx/schemeshard/ut_ttl TSchemeShardColumnTableTTL.AlterColumnTable_Negative
 ydb/core/tx/schemeshard/ut_ttl TSchemeShardTTLTests.ConditionalEraseRemovesRowWithNullEmbedding
 ydb/core/tx/schemeshard/ut_ttl unittest.[*/*] chunk
-ydb/core/tx/tx_proxy/ut_base_tenant TSubDomainTest.CoordinatorRunAtSubdomainNodeWhenAvailable
 ydb/core/viewer/tests test.py.TestViewer.test_topic_data_cdc
 ydb/core/viewer/ut Viewer.TabletMerging
 ydb/library/yql/providers/common/http_gateway/ut_large unittest.sole chunk
@@ -59,7 +58,6 @@ ydb/tests/functional/bridge/chaos test_bridge_chaos.py.TestBridgeChaos.test_brid
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_essential
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_list_fallback_to_legacy_api
 ydb/tests/functional/serverless test_serverless.py.test_create_table_with_quotas[enable_alter_database_create_hive_first--false-enable_pool_encryption--false]
-ydb/tests/functional/serverless test_serverless.py.test_discovery_with_inner_path[enable_alter_database_create_hive_first--true-enable_pool_encryption--true]
 ydb/tests/functional/serverless test_serverless.py.test_fixtures[enable_alter_database_create_hive_first--true-enable_pool_encryption--false]
 ydb/tests/functional/tenants test_system_views.py.TestQueryMetricsOneHourRestart.test_case
 ydb/tests/stress/oltp_workload/tests py3test.sole chunk

@@ -899,7 +899,6 @@ message ColumnMeta {
     }
     optional ColumnCompression compression = 8;
     repeated ColumnEncoding encoding = 9;
-    // Physical column ID (0 if unknown). Ignored by CreateTable.
     uint32 column_id = 12;
 }
 
@@ -1502,7 +1501,6 @@ message DescribeTableResult {
     // Actual number of table partitions (shards), always filled, so clients
     // don't need to request shard_key_bounds or table_stats.
     uint64 partition_count = 21;
-    // Next ID for ADD COLUMN (0 if unknown).
     uint32 next_column_id = 22;
 }
 

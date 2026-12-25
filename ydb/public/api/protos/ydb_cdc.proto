@@ -9,23 +9,19 @@ import "ydb/public/api/protos/ydb_table.proto";
 package Ydb.Cdc;
 option java_package = "com.yandex.ydb.cdc";
 
+// Each tag is the physical column ID of the corresponding cell in data.
 message SerializedCells {
-    // Physical column IDs in cell order.
     repeated uint32 tags = 1;
-    // Little-endian uint16 count, then (uint32 size, native value) pairs.
-    // Bit 31 of size marks NULL (no payload). Empty vectors use zero bytes.
     bytes data = 2;
 }
 
 message DataChange {
-    // Key columns appear only here, in primary key order.
     SerializedCells key = 1;
     SerializedCells old_image = 2;
     SerializedCells new_image = 3;
     oneof row_operation {
         SerializedCells upsert = 4;
         google.protobuf.Empty erase = 5;
-        // Unspecified columns revert to their defaults.
         SerializedCells reset = 6;
     }
     string user_sid = 7;
@@ -62,8 +58,6 @@ message ChecksumResult {
 }
 
 message ChangeRecord {
-    // Omitted for data changes unless virtual timestamps are enabled.
-    // Checksum records use the snapshot timestamp.
     optional uint64 step = 3;
     optional uint64 tx_id = 4;
     oneof kind {

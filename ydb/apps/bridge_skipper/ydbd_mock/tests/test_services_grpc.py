@@ -32,6 +32,23 @@ def update_request(*pairs, quorum=()):
     return req
 
 
+class OperationTest(unittest.TestCase):
+    def test_unpack_requires_completed_success(self):
+        result_type = ydb_bridge_pb2.GetClusterStateResult
+        result = result_type(generation=42)
+        op = operations.ok(result)
+        self.assertEqual(operations.unpack(op, result_type), result)
+
+        op.ready = False
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            operations.unpack(op, result_type)
+
+        op.ready = True
+        op.status = model.GENERIC_ERROR
+        with self.assertRaisesRegex(ValueError, "failed with status"):
+            operations.unpack(op, result_type)
+
+
 class GrpcCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self._clusters = []

@@ -2178,6 +2178,35 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT_VALUES_EQUAL(state.NodeWardenConfigs.at(2)->GetFingerprint(), committed.GetFingerprint());
     }
 
+    TActorId StartBridgeChecker(TTestActorSystem& runtime, ui32 nodeId, NStorage::TStorageConfigPtr config,
+            NStorage::TStorageConfigPtr committed) {
+        const auto info = NStorage::TDistributedConfigKeeper::GenerateBridgeInfo(*config,
+            *MakeNodeWardenConfig(*config, &runtime.GetAppDataBridgeConfig()), nodeId);
+        const auto checker = runtime.Register(CreateDistconfBridgeConnectionCheckerActor(
+            info->SelfNodePile->BridgePileId, info->SelfNodePile->Name), nodeId);
+        runtime.Send(IEventHandle::Create(checker, {}, NActors::NewEvent<TEvNodeWardenStorageConfig>(
+            config, true, info, committed)), nodeId);
+        return checker;
+    }
+
+    void CheckBridgeHandshake(TTestActorSystem& runtime, TActorId from, TActorId to, bool success) {
+        const auto edge = runtime.AllocateEdgeActor(from.NodeId());
+        runtime.Send(IEventHandle::Create(from, edge, NActors::NewEvent<TEvInterconnect::TEvPrepareOutgoingConnection>(
+            to.NodeId())), from.NodeId());
+        auto request = runtime.WaitForEdgeActorEvent<TEvInterconnect::TEvPrepareOutgoingConnectionResult>(edge, false);
+        if (const auto *error = std::get_if<TString>(&request->Get()->Conclusion)) {
+            UNIT_FAIL(*error);
+        }
+        const auto peerEdge = runtime.AllocateEdgeActor(to.NodeId());
+        runtime.Send(IEventHandle::Create(to, peerEdge, NActors::NewEvent<TEvInterconnect::TEvCheckIncomingConnection>(
+            from.NodeId(), std::get<THashMap<TString, TString>>(std::move(request->Get()->Conclusion)))), to.NodeId());
+        auto response = runtime.WaitForEdgeActorEvent<TEvInterconnect::TEvCheckIncomingConnectionResult>(peerEdge);
+        UNIT_ASSERT_VALUES_EQUAL(!response->Get()->ErrorReason, success);
+        runtime.Send(IEventHandle::Create(from, edge, NActors::NewEvent<TEvInterconnect::TEvNotifyOutgoingConnectionEstablished>(
+            to.NodeId(), success, std::move(response->Get()->ParamsToSend))), from.NodeId());
+        runtime.Sim([&] { return runtime.HasImmediateEvents(); });
+    }
+
     Y_UNIT_TEST(DisconnectedPileLearnsCommitAtSameGeneration) {
         const auto prev = MakeTwoPileBridgedConfig("pile0", "pile1");
         auto config = prev;
@@ -2204,15 +2233,9 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         runtime.Start();
         Y_DEFER { runtime.Stop(); };
         auto start = [&](ui32 nodeId, NStorage::TStorageConfigPtr committed) {
-            const auto info = NStorage::TDistributedConfigKeeper::GenerateBridgeInfo(config,
-                *MakeNodeWardenConfig(config, &bridge), nodeId);
             runtime.RegisterService(MakeBlobStorageNodeWardenID(nodeId), runtime.Register(new TIgnoreActor, nodeId));
             runtime.RegisterService(GetNameserviceActorId(), runtime.Register(new TIgnoreActor, nodeId));
-            const auto checker = runtime.Register(CreateDistconfBridgeConnectionCheckerActor(
-                info->SelfNodePile->BridgePileId, info->SelfNodePile->Name), nodeId);
-            runtime.Send(IEventHandle::Create(checker, {}, NActors::NewEvent<TEvNodeWardenStorageConfig>(
-                current, true, info, committed)), nodeId);
-            return checker;
+            return StartBridgeChecker(runtime, nodeId, current, committed);
         };
         const auto active = start(1, current);
         const auto stale = start(2, std::make_shared<const NKikimrBlobStorage::TStorageConfig>(prev));
@@ -2220,21 +2243,7 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         const auto restarted = start(4, nullptr);
         auto connect = [&](TActorId from, TActorId to, bool success) {
             updates.clear();
-            const auto edge = runtime.AllocateEdgeActor(from.NodeId());
-            runtime.Send(IEventHandle::Create(from, edge, NActors::NewEvent<TEvInterconnect::TEvPrepareOutgoingConnection>(
-                to.NodeId())), from.NodeId());
-            auto request = runtime.WaitForEdgeActorEvent<TEvInterconnect::TEvPrepareOutgoingConnectionResult>(edge, false);
-            if (const auto *error = std::get_if<TString>(&request->Get()->Conclusion)) {
-                UNIT_FAIL(*error);
-            }
-            const auto peerEdge = runtime.AllocateEdgeActor(to.NodeId());
-            runtime.Send(IEventHandle::Create(to, peerEdge, NActors::NewEvent<TEvInterconnect::TEvCheckIncomingConnection>(
-                from.NodeId(), std::get<THashMap<TString, TString>>(std::move(request->Get()->Conclusion)))), to.NodeId());
-            auto response = runtime.WaitForEdgeActorEvent<TEvInterconnect::TEvCheckIncomingConnectionResult>(peerEdge);
-            UNIT_ASSERT_VALUES_EQUAL(!response->Get()->ErrorReason, success);
-            runtime.Send(IEventHandle::Create(from, edge, NActors::NewEvent<TEvInterconnect::TEvNotifyOutgoingConnectionEstablished>(
-                to.NodeId(), success, std::move(response->Get()->ParamsToSend))), from.NodeId());
-            runtime.Sim([&] { return runtime.HasImmediateEvents(); });
+            CheckBridgeHandshake(runtime, from, to, success);
         };
         connect(stale, restarted, false); // neither has a committed copy of this generation
         UNIT_ASSERT(updates.empty());
@@ -13384,7 +13393,26 @@ selector_config: []
             }
         });
         THashSet<ui32> attempted;
+        bool rootPublished = false;
+        NStorage::TStorageConfigPtr leafCommit;
+        std::vector<std::unique_ptr<IEventHandle>> held;
+        bool delayRefill = indirect;
         f.InjectFault = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvNodeWardenStorageConfig::EventType &&
+                    ev->Recipient == MakeBlobStorageNodeWardenID(nodeId)) {
+                const auto& msg = *ev->Get<TEvNodeWardenStorageConfig>();
+                if (nodeId == 1 && msg.CommittedConfig) {
+                    rootPublished = msg.CommittedConfig->GetFingerprint() == f.Next.GetFingerprint();
+                } else if (nodeId == 4) {
+                    leafCommit = msg.CommittedConfig;
+                }
+            }
+            if (delayRefill && nodeId == 4 && ev->InterconnectSession &&
+                    ev->GetTypeRewrite() == NStorage::TEvNodeConfigReversePush::EventType &&
+                    ev->Get<NStorage::TEvNodeConfigReversePush>()->Record.HasCommittedStorageConfig()) {
+                held.push_back(std::move(ev));
+                return false;
+            }
             if (indirect && ev->Sender.NodeId() == 6 && nodeId == 5 && ev->InterconnectSession &&
                     ev->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRoot::EventType &&
                     ev->Get<NStorage::TEvNodeConfigInvokeOnRoot>()->Record.HasQueryWorkingRoot()) {
@@ -13405,14 +13433,39 @@ selector_config: []
         UNIT_ASSERT(SimUntil(f.Runtime, [&] { return attempted.size() == peers.size(); }, TDuration::Minutes(5)));
         UNIT_ASSERT_VALUES_EQUAL(f.State.NodeWardenConfigs.at(6)->GetFingerprint(), f.Config.GetFingerprint());
 
-        // Model the updates from rejected handshakes. An applied-only copy still needs a matching commit.
-        if (indirect) {
-            f.LearnDisconnect(f.Child, /*committed=*/ false);
+        // Node 4 restarts from the current checkpoint after the healthy root has published the disconnect.
+        for (ui32 nodeId : {1, 2, 3, 4}) {
+            f.State.RequiredParentNodeIds[nodeId] = nodeId == 1 ? 0 : 1;
+            f.Metadata(nodeId).MutableCommittedStorageConfig()->CopyFrom(f.Next);
         }
-        attempted.clear();
-        UNIT_ASSERT(SimUntil(f.Runtime, [&] { return attempted.contains(1); }, TDuration::Minutes(5)));
-        UNIT_ASSERT(!f.Committed(5));
-        f.LearnDisconnect(f.Child);
+        const auto root = f.StartNode(1);
+        f.StartNode(2);
+        f.StartNode(3);
+        UNIT_ASSERT(SimUntil(f.Runtime, [&] { return rootPublished; }));
+        UNIT_ASSERT(QueryKeeper(f.Runtime, root, true).HasScepter());
+        const auto leaf = f.StartNode(4);
+        UNIT_ASSERT(SimUntil(f.Runtime, [&] { return FindConvergedRoot(f.Runtime, {leaf}) == 1; }));
+
+        // Only a probe of node 4 gets a handshake. Use the actual config published to its NodeWarden.
+        auto probe = [&] {
+            attempted.clear();
+            UNIT_ASSERT(SimUntil(f.Runtime, [&] { return attempted.contains(4); }, TDuration::Minutes(5)));
+            const auto from = StartBridgeChecker(f.Runtime, 6, f.State.NodeWardenConfigs.at(6), nullptr);
+            const auto to = StartBridgeChecker(f.Runtime, 4, f.State.NodeWardenConfigs.at(4), leafCommit);
+            CheckBridgeHandshake(f.Runtime, from, to, false);
+        };
+        if (delayRefill) {
+            probe();
+            UNIT_ASSERT(!held.empty() && !leafCommit);
+            UNIT_ASSERT_VALUES_EQUAL(f.State.NodeWardenConfigs.at(6)->GetFingerprint(), f.Next.GetFingerprint());
+            UNIT_ASSERT(!f.Committed(5));
+            delayRefill = false;
+            ReplayDelayedEvents(f.Runtime, held);
+        }
+        UNIT_ASSERT(SimUntil(f.Runtime, [&] {
+            return leafCommit && leafCommit->GetFingerprint() == f.Next.GetFingerprint();
+        }));
+        probe();
         f.CheckConverged();
         UNIT_ASSERT(!pushes.empty());
         UNIT_ASSERT_VALUES_EQUAL(pushes.back().GetConfig().GetFingerprint(), f.Next.GetFingerprint());

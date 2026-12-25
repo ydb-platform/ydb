@@ -611,10 +611,10 @@ namespace NKikimr::NStorage {
         if (VotingLayout.DisksSize()) {
             *record.MutableVotingLayout() = VotingLayout;
         }
+        // Even a leaf with a current checkpoint needs the published commit to share it
+        // with a disconnected pile during an interconnect handshake.
         if (IsBridged() && StorageConfig->GetGeneration()
-            && ((!LocalCommittedStorageConfig
-                    || LocalCommittedStorageConfig->GetGeneration() < StorageConfig->GetGeneration())
-                || (!CommittedStorageConfig && !DirectBoundNodes.empty()))) {
+            && (!CommittedStorageConfig || CommittedStorageConfig->GetGeneration() < StorageConfig->GetGeneration())) {
             record.SetRequestedCommittedConfigGeneration(StorageConfig->GetGeneration());
         }
 

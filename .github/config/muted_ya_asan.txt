@@ -46,8 +46,10 @@ ydb/core/kqp/ut/scheme GeneratedStored.MultipleIndexesStayConsistentWithOneGener
 ydb/core/kqp/ut/scheme GeneratedStored.StoredComplexExpressionsMaterialize
 ydb/core/kqp/ut/scheme GeneratedStored.StoredNullableResultWithIndex
 ydb/core/kqp/ut/scheme GeneratedStored.StoredTypesUuidDyNumberJsonDocument
+ydb/core/kqp/ut/scheme GeneratedStored.StreamWriteModesMaterializeStoredColumn+EnableStreamWrite
 ydb/core/kqp/ut/scheme GeneratedStored.UpsertReturningGeneratedWithoutDependencies
 ydb/core/kqp/ut/scheme GeneratedStored.UpsertReturningIndependentColumn
+ydb/core/kqp/ut/scheme GeneratedVirtual.AlterAddGeneratedColumnIsRejected
 ydb/core/kqp/ut/scheme GeneratedVirtual.MetadataPersistsAcrossSchemeShardRestart
 ydb/core/kqp/ut/scheme GeneratedVirtual.NotNullPgVirtualDoesNotBecomeWriteConstraint
 ydb/core/kqp/ut/scheme GeneratedVirtual.ReadVirtualColumnThroughSecondaryIndex
@@ -223,12 +225,15 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DeferredDoneK
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DescribeShowsHeldWorkerError
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneFailsHeldTarget
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneFailsHeldTargetDuringBarrier
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneListsBlockedJoin
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncStates.DoneListsTableWithUnconfirmedScan
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DoneBeforeJoinAddsNoTarget
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DoneRequestedNoPartitionAlter
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.FailedPartitionAlterFailsReplicationUnderStrictPolicy
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.FailedPauseDetachIsNotPaused
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.PausedFollowsPartitionsAfterResume
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.PendingPartitionIncreaseIsNotThrottled
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.RestartDuringPartitionAlterConverges
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.SplitTopicBeforeFirstScan
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.TopicSchemaReplicationWithoutSplitReplayReportsTopicIssue
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithLaterMessageReportsDataLoss
@@ -293,6 +298,7 @@ ydb/tests/functional/dstool test_canonical_requests.py.Test.test_essential
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_filter_healthy_groups_requires_bsc_ready
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_list_fallback_to_legacy_api
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_list_legacy_api
+ydb/tests/functional/kqp/kqp_query_session KqpQuerySession.NoLocalAttach
 ydb/tests/functional/nbs test_nbs.py.TestNbs.test_nbs_500gb_disk_read_write
 ydb/tests/functional/nbs test_nbs.py.TestNbs.test_nbs_disk_creation
 ydb/tests/functional/nbs test_nbs.py.TestNbs.test_nbs_disk_creation_conflict

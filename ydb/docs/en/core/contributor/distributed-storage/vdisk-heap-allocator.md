@@ -49,7 +49,7 @@ To remove the override and inherit the global count again:
 ydb-dstool pool set --pool-name /Root/testdb:ssd --reset-vdisk-heap-allocator-num-leading-disks
 ```
 
-Configuration changes do not restart running VDisks or change their current allocation mode. Apply the flag using the [feature-flag procedure](../../reference/configuration/feature_flags.md#configuration) and its required storage-node restart. Later count changes take effect at each VDisk's next start.
+Configuration changes do not restart running VDisks or change their current allocation mode. Apply the flag using the [feature-flag procedure](../../reference/configuration/feature_flags.md#configuration) and its required storage-node restart. A changed count takes effect at the next VDisk start after NodeWarden receives the updated configuration.
 
 ## Safe selective rollout {#selective-rollout}
 
@@ -77,15 +77,17 @@ Use the [space usage report](../vdisk-space-report.md#stripe-heap) to track `Str
 
 Enabling or disabling the allocator changes only new allocations. A VDisk can contain both formats indefinitely, and VDisks in the same storage group can use different modes. Reads remain transparent, and restart recovery supports both formats regardless of the mode selected for new writes.
 
-A running VDisk keeps the mode selected at its start. Restart it to apply a changed global or per-pool count. This makes it possible to expand or reduce the rollout one VDisk at a time after the feature flag has been applied.
+A running VDisk keeps the mode selected at its start. To apply a changed global or per-pool count, restart it after NodeWarden receives the updated configuration. This makes it possible to expand or reduce the rollout one VDisk at a time after the feature flag has been applied.
 
 ## Disabling and rollback {#restart-and-rollback}
 
-To stop new heap allocations in one pool, set its override to 0 and restart the affected VDisks:
+To stop new heap allocations in one pool, set its override to 0. After NodeWarden receives the updated configuration, restart the affected VDisks:
 
 ```bash
 ydb-dstool pool set --pool-name /Root/testdb:ssd --vdisk-heap-allocator-num-leading-disks 0
 ```
+
+After rollback, verify the allocation counters described above: every affected non-donor VDisk should report fixed-size allocation with `HeapAllocatorSizeClass = 1` and `HeapAllocatorStripe = 0`. If a storage node is offline when its pool override changes from 1 to 0, it can later start VDisks from cached configuration that still contains the old value. A subsequent BS_CONTROLLER update replaces the record but does not restart or reconfigure the running VDisk, so new heap allocations can continue. A VDisk that started from stale cached configuration must be restarted after NodeWarden receives the updated record, then its counters must be checked again.
 
 The flag can remain enabled for other pools. Existing variable-size extents remain readable after the mode changes, and normal compaction and defragmentation can rewrite them over time. Disabling the allocator does not synchronously convert existing data.
 

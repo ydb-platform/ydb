@@ -6,7 +6,7 @@ This article explains which operations are affected, how to configure the safegu
 
 ## How the safeguard works {#how-it-works}
 
-The [BlobStorage Controller](../../concepts/glossary.md#ds-controller) monitors [VDisk](../../concepts/glossary.md#vdisk) space colors, which represent disk space consumption. A [storage group](../../concepts/glossary.md#storage-group) takes the worst reported color of its VDisks. When every group in at least one pool associated with a database reaches the configured block color or worse, the safeguard blocks new data for that database.
+The [BlobStorage Controller](../../concepts/glossary.md#ds-controller) monitors [VDisk](../../concepts/glossary.md#vdisk) space colors, which represent disk space consumption. A [storage group](../../concepts/glossary.md#storage-group) takes the worst reported color of its participating VDisks. For Mirror-3-DC, VDisks in realms in the `EXCLUDED` or `RECOVERING` state do not participate. For Bridge, VDisks in suspended (`SUSPENDED`) piles and other group parts outside the data quorum used for writes do not participate. When every group in at least one pool associated with a database reaches the configured block color or worse, the safeguard blocks new data for that database.
 
 The default thresholds use hysteresis, meaning that the threshold for restoring writes is lower than the threshold for blocking them. This prevents repeated blocking and unblocking when disk usage fluctuates around one threshold.
 
@@ -94,6 +94,6 @@ Free physical space or add capacity so that at least one group in every exhauste
 - [Add storage groups](adding_storage_groups.md) to increase pool capacity.
 - If necessary, [free space on physical devices](disk_end_space.md) or expand the cluster with additional block devices.
 
-Writes resume automatically after fresh VDisk metrics confirm recovery. If writes remain blocked after you free space, check that the affected VDisks have reported updated metrics. The condition and thresholds survive restarts, and incomplete VDisk reports cannot clear the condition. This prevents writes from being reenabled based on incomplete information after a restart or group reconfiguration.
+Writes normally resume automatically after fresh VDisk metrics confirm recovery. Changes to group topology or component states that exclude VDisks from participation can also unblock writes without fresh metrics from those VDisks. If writes remain blocked after you free space, check that the affected participating VDisks have reported updated metrics. The condition and thresholds survive restarts, and incomplete VDisk reports alone cannot clear the condition. This prevents writes from being reenabled based on incomplete information after a restart or group reconfiguration.
 
 Setting the block color to `GREEN` also removes the database-level write block, but it does not free disk space and disables the safeguard. Independent DataShard and ColumnShard channel checks remain active, so this setting cannot guarantee that writes or `DELETE` will succeed. Use this option for a version rollback or an emergency, then reenable protection after resolving the underlying issue.

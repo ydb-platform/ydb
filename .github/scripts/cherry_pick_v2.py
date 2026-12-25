@@ -17,7 +17,7 @@ import re
 import tempfile
 import shutil
 import json
-from typing import List, Optional, Tuple, Any
+from typing import Callable, List, Optional, Tuple, Any
 from dataclasses import dataclass, field
 from github import Github, GithubException, Auth
 import requests
@@ -689,7 +689,8 @@ def update_comments(backport_comments: List[Tuple[Any, object]], results: List, 
 def process_branch(
     repo_path: str, target_branch: str, dev_branch_name: str, commit_shas: List[str],
     repo_name: str, repo, token: str, sources: List[Source], workflow_triggerer: str,
-    workflow_url: Optional[str], summary_path: Optional[str], logger
+    workflow_url: Optional[str], summary_path: Optional[str], logger, *,
+    native_automerge: bool = True, validate_before_push: Optional[Callable[[str, str], None]] = None
 ):
     """Processes single branch"""
     all_conflict_files = []
@@ -761,6 +762,9 @@ def process_branch(
             f"All requested changes are already present in {target_branch}"
         )
     
+    if validate_before_push:
+        validate_before_push(repo_path, target_branch)
+
     # Push stays on github.com. Auth is configured here, after the fetches.
     configure_push_auth(repo_path, token, logger)
     run_git(repo_path, ['push', '--set-upstream', 'origin', dev_branch_name], logger)
@@ -800,7 +804,7 @@ def process_branch(
     
     # Enable automerge only when the PR is complete and conflict-free: an
     # incomplete backport must be reviewed manually before merging
-    if not has_conflicts and not any(s.incomplete_note for s in sources):
+    if native_automerge and not has_conflicts and not any(s.incomplete_note for s in sources):
         try:
             pr.enable_automerge(merge_method='MERGE')
         except Exception:

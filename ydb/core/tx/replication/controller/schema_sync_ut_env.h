@@ -179,6 +179,19 @@ public:
         return flags;
     }
 
+    static TFeatureFlags CdcFlags() {
+        auto flags = TopicFlags();
+        flags.FeatureFlags.SetEnableCdcReplication(true);
+        flags.FeatureFlags.SetEnableCdcHandoff(true);
+        return flags;
+    }
+
+    bool ManagesChangefeeds() {
+        const auto result = Destination.GetDescription(ReplicationPath);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetSchemeStatus(), NKikimrScheme::StatusSuccess);
+        return result.GetPathDescription().GetReplicationDescription().GetManagesChangefeeds();
+    }
+
     // Topic mirroring needs sourceHost "[::1]" (see topic_mirroring_ut.cpp).
     explicit TSchemaSyncEnv(bool schemaSync = true, const TFeatureFlags& flags = DefaultFlags(),
             const TVector<TString>& sourceSetup = {}, const TString& srcRoot = "/Root/src",

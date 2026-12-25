@@ -68,6 +68,9 @@ struct TSchemaSyncState {
     TInstant LastRoundTime;
     TInstant LastWalkTime;
     bool InitialRoundDone = false;
+    // Reconcile with SchemeShard after restart before admitting new CDC targets.
+    std::optional<bool> RegisteredCdc;
+    bool CdcJoinPending = false;
     TString RoundIssue;
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;

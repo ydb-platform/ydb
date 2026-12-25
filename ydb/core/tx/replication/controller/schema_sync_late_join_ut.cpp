@@ -1003,6 +1003,20 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT_VALUES_EQUAL(LateStreamState(env, tid), ui32(TReplication::EStreamState::Error));
     }
 
+    Y_UNIT_TEST(BlockedJoinDoesNotRegisterChangefeeds) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::CdcFlags());
+        BlockJoin(env, false);
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncWalkIntervalSeconds(0);
+        env.Exec(env.Source, "ALTER TABLE `/Root/src/late` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');");
+
+        const auto added = TInstant::Now();
+        env.WaitFor([&] { return env.WalkedAfter(added); }, "walk with a blocked changefeed");
+        env.WaitRound();
+        UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
+        UNIT_ASSERT(!env.ManagesChangefeeds());
+        env.Exec(env.Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE');");
+    }
+
     // A blocked join waiting out its backoff, its cleanup done, leaves the rounds to the version check.
     Y_UNIT_TEST(BlockedJoinInBackoffDoesNotForceWalks) {
         TSchemaSyncEnv env;

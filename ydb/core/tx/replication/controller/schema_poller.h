@@ -3,6 +3,7 @@
 #include "replication.h"
 
 #include <ydb/core/base/defs.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 
 #include <util/datetime/base.h>
 #include <util/generic/hash_set.h>
@@ -65,6 +66,10 @@ struct TSchemaRoundRequest {
     };
     TVector<TScanCheck> ScanChecks; // table and index targets whose initial scan is not confirmed yet
     ui64 ScanCheckAfter = 0; // checks start after this target id and wrap around
+
+    TPathId CdcOwner;
+    ui64 DiscoveryRevision = 0;
+    std::optional<bool> RegisterCdc;
 };
 
 IActor* CreateSchemaPoller(const TActorId& parent, ui64 rid, ui64 roundId, const TActorId& proxy,

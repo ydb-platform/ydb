@@ -131,6 +131,17 @@ void KeepFailingDstDropUntilPaused(TSchemaSyncEnv& env, ui64 rid, ui64 tid, TDur
     }
 }
 
+void PauseWithFailedDstDrop(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
+    FailDstDrop(env, rid, tid);
+
+    NKikimrSchemeOp::TReplicationDescription pause;
+    pause.MutableState()->MutablePaused();
+    UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause, false), NKikimrScheme::StatusAccepted);
+    const auto interval = env.Destination.GetRuntime().GetAppData().ReplicationConfig.GetSchemaSyncPollIntervalSeconds();
+    KeepFailingDstDropUntilPaused(env, rid, tid, TDuration::Seconds(interval));
+    env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+}
+
 bool TargetExists(TSchemaSyncEnv& env, ui64 rid, ui64 tid) {
     return env.LocalQuery(Sprintf(R"((
         (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
@@ -517,19 +528,34 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         UNIT_ASSERT(DstExists(env, "/Root/dst/keep"));
     }
 
+    Y_UNIT_TEST(DropStopsCdcAfterFailedTableRemoval) {
+        const TString feed = "ALTER TABLE `/Root/src/t` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');";
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::CdcFlags(), {CreateT, feed});
+        const auto topic = [&] {
+            return env.Destination.GetDescription("/Root/dst/t/feed/streamImpl").GetPathDescription();
+        };
+        env.WaitFor([&] {
+            return topic().GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom();
+        }, "CDC mirror started");
+
+        const auto rid = env.GetReplicationId();
+        const auto tid = TargetId(env.Describe(), "/Root/dst/t");
+        PauseWithFailedDstDrop(env, rid, tid);
+        env.HoldAllocateTxId(false);
+
+        env.Exec(env.Destination, "DROP ASYNC REPLICATION `/Root/replication`;");
+        const auto retained = topic();
+        UNIT_ASSERT(retained.HasPersQueueGroup());
+        UNIT_ASSERT(!retained.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
+    }
+
     // From PAUSED no round timer is left: the DONE that restarts the removal must start its remover itself.
     Y_UNIT_TEST(DoneFromPausedRetriesFailedDstDrop) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep}, "/Root/src", {}, {}, "root@builtin", 0, 3);
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
         const auto rid = env.GetReplicationId();
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
-        FailDstDrop(env, rid, tid);
-
-        NKikimrSchemeOp::TReplicationDescription pause;
-        pause.MutableState()->MutablePaused();
-        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause, false), NKikimrScheme::StatusAccepted);
-        KeepFailingDstDropUntilPaused(env, rid, tid, TDuration::Seconds(3));
-        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        PauseWithFailedDstDrop(env, rid, tid);
         UNIT_ASSERT_VALUES_EQUAL(TargetDstState(env, rid, tid), static_cast<ui32>(TReplication::EDstState::Error));
         // Let the last scheduled round fire: nothing else wakes the replication up.
         Sleep(TDuration::Seconds(4));

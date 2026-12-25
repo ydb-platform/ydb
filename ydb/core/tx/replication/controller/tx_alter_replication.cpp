@@ -391,6 +391,9 @@ public:
                 == NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE)
         {
             for (auto* target : Replication->GetTargets()) {
+                if (Self->IsSchemaSyncRemoval(*Replication, *target)) {
+                    continue;
+                }
                 if (auto* cdc = TTargetCdcTopic::Cast(target); cdc && cdc->PrepareForceDone(ctx)) {
                     db.Table<Schema::Targets>().Key(Replication->GetId(), target->GetId()).Update(
                         NIceDb::TUpdate<Schema::Targets::CdcState>(cdc->GetCdc().SerializeAsString()),

@@ -1,3 +1,4 @@
+#include "changefeed_discovery.h"
 #include "schema_sync.h"
 #include "schema_sync_ut_env.h"
 
@@ -369,6 +370,91 @@ void StartCatalog(TSchemaSyncEnv& env, bool followTopics = false) {
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
+    const TString AddFeed = "ALTER TABLE `/Root/src/t1` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');";
+
+    void WaitForCdcMirror(TSchemaSyncEnv& env, const TString& table) {
+        env.WaitFor([&] {
+            const auto topic = env.Destination.GetDescription(table + "/feed/streamImpl").GetPathDescription();
+            return topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom();
+        }, "changefeed mirror");
+    }
+
+    Y_UNIT_TEST_TWIN(RecoverRegistrationBeforeFirstJoin, Failed) {
+        namespace TEvSS = NSchemeShard::TEvSchemeShard;
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::CdcFlags(), {}, "/Root/src", TSchemaSyncEnv::UnreachableEndpoint);
+
+        // SchemeShard accepted the registration, but the controller has yet to persist the first child.
+        const auto ss = env.DestinationSchemeShard();
+        const auto txId = ++env.NextTxId;
+        auto request = MakeHolder<TEvSS::TEvModifySchemeTransaction>(txId, ss);
+        *request->Record.AddTransaction() = MakeChangefeedRegistration(env.ReplicationPathId, 1, true);
+        const auto result = env.Destination.Send<TEvSS::TEvModifySchemeTransactionResult>(ss, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+        env.Destination.Send<TEvSS::TEvNotifyTxCompletionResult>(ss, new TEvSS::TEvNotifyTxCompletion(txId));
+        UNIT_ASSERT(env.ManagesChangefeeds());
+
+        if (Failed) {
+            env.LocalQuery(Sprintf(R"((
+                (let key '('('Id (Uint64 '%lu))))
+                (return (AsList (UpdateRow 'Replications key '('('State (Uint8 '%u))))))
+            ))", env.GetReplicationId(), static_cast<ui32>(TReplication::EState::Error)));
+        }
+        env.RebootController();
+        env.WaitFor([&] { return !env.ManagesChangefeeds(); }, "registration released without the source");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetState().HasError(), Failed);
+        UNIT_ASSERT(!desc.GetSchemaSync().GetInitialRoundDone());
+    }
+
+    Y_UNIT_TEST_TWIN(DiscoverTableWithChangefeed, Directory) {
+        const TString unsupported = "ALTER TABLE `/Root/src/t1` ADD CHANGEFEED skipped WITH "
+            "(FORMAT = 'JSON', MODE = 'UPDATES', VIRTUAL_TIMESTAMPS = TRUE);";
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::CdcFlags(), {CreateT1, AddFeed, unsupported},
+            Directory ? "/Root/src" : "/Root/src/t1");
+
+        const TString table = Directory ? "/Root/dst/t1" : "/Root/dst";
+        WaitForCdcMirror(env, table);
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().HasSchemaSync(), Directory);
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 2);
+
+        if (Directory) {
+            env.RebootController();
+            env.SetDropStreamLimit(0);
+            env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+            env.WaitFor([&] {
+                const auto desc = env.Describe();
+                return desc.GetSchemaSync().ObjectsSize() && desc.GetSchemaSync().GetObjects(0).GetState()
+                    == NKikimrReplication::TSchemaSyncState::OBJECT_STATE_DROPPING;
+            }, "catalog removal started");
+
+            env.Exec(env.Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+            env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+            UNIT_ASSERT(env.ManagesChangefeeds());
+            env.SetDropStreamLimit(1);
+            env.PokeDropStreamQueue();
+            env.WaitFor([&] { return !env.Describe().TargetsSize() && !env.ManagesChangefeeds(); },
+                "CDC registration cleared while paused");
+
+            env.Exec(env.Source, CreateT1);
+            env.Exec(env.Source, AddFeed);
+            env.Exec(env.Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
+            WaitForCdcMirror(env, table);
+        }
+    }
+
+    Y_UNIT_TEST(MissingChangefeedDoesNotStrandResume) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::CdcFlags(), {CreateT1, AddFeed});
+        WaitForCdcMirror(env, "/Root/dst/t1");
+
+        env.Exec(env.Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.Exec(env.Destination, "DROP TABLE `/Root/dst/t1`;");
+        env.Exec(env.Destination, "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
+
+        env.WaitFor([&] { return env.Describe().GetState().HasStandBy(); }, "resume completed");
+        UNIT_ASSERT_STRING_CONTAINS(env.TargetIssue("/Root/dst/t1"), "destination topic does not exist");
+    }
+
     Y_UNIT_TEST(InitialRoundIsTheDiscovery) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
 

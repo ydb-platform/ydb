@@ -136,6 +136,10 @@ public:
                 object = Self->FindSchemaObject(*Replication, *target);
             }
             if (object) {
+                if (TTargetCdcTopic::Cast(target)) {
+                    FailWaitingTable(db, object->TargetId, target->GetIssue());
+                }
+
                 // Only this object fails: schema-sync rounds go on.
                 // This target may have been the last one a resume waited for.
                 if (Replication->GetState() != desired && desired == TReplication::EState::Ready
@@ -174,6 +178,20 @@ public:
         }
 
         return true;
+    }
+
+    void FailWaitingTable(NIceDb::TNiceDb& db, ui64 tableId, const TString& issue) {
+        auto* table = Replication->FindTarget(tableId);
+        if (!table || table->GetDstState() != TReplication::EDstState::Alter) {
+            return;
+        }
+
+        // Resume waits for all mirrors before starting the table workers.
+        table->SetDstState(TReplication::EDstState::Error);
+        table->SetIssue(issue);
+        db.Table<Schema::Targets>().Key(Replication->GetId(), tableId).Update(
+            NIceDb::TUpdate<Schema::Targets::DstState>(table->GetDstState()),
+            NIceDb::TUpdate<Schema::Targets::Issue>(table->GetIssue()));
     }
 
     TReplication::EDstState NextState(TReplication::EState state) {

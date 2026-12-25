@@ -1,3 +1,4 @@
+#include "changefeed_discovery.h"
 #include "logging.h"
 #include "private_events.h"
 #include "replication.h"
@@ -26,7 +27,9 @@
 
 namespace NKikimr::NReplication::NController {
 
-class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
+class TSchemaPoller: public TChangefeedDiscovery<TSchemaPoller> {
+    friend class TDstSchemeTxActor<TSchemaPoller>;
+    friend class TChangefeedDiscovery<TSchemaPoller>;
     using TResult = TEvPrivate::TEvSchemaRoundResult;
 
     enum class EKind {
@@ -372,6 +375,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
         for (const auto& index : description.GetIndexDescriptions()) {
             table.Indexes.emplace_back(index.GetIndexName());
+        }
+        if (CdcOwner && !CollectChangefeeds(table.Targets.front(), description)) {
+            // Leave this table pending for the next walk without holding up other tables.
+            table.Targets.clear();
         }
         MaybeDone();
     }
@@ -769,8 +776,16 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             {"objects", Result->Objects.size()},
             {"listedDirs", Result->ListedDirs.size()},
             {"absent", Result->Absent.size()});
+        Reply();
+    }
+
+    void Reply() {
         Send(Parent, Result.Release());
         PassAway();
+    }
+
+    void RegistrationFailed(const TString& reason) {
+        Fail(reason);
     }
 
     // The round ends once no call it sent is live, so the next round never overlaps its requests.
@@ -805,7 +820,8 @@ public:
 
     explicit TSchemaPoller(const TActorId& parent, ui64 rid, ui64 roundId, const TActorId& proxy,
             TSchemaRoundRequest request)
-        : Parent(parent)
+        : TChangefeedDiscovery(request.CdcOwner, request.DiscoveryRevision)
+        , Parent(parent)
         , ReplicationId(rid)
         , RoundId(roundId)
         , YdbProxy(proxy)
@@ -827,6 +843,12 @@ public:
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
+        if (Request.RegisterCdc) {
+            Result->RegisteredCdc = Request.RegisterCdc;
+            Result->Walked = false;
+            return RegisterChangefeeds(*Request.RegisterCdc);
+        }
+
         Become(&TThis::StateWork);
         if (!Request.Paths.empty()) {
             return Fail("Path-scoped rounds are not supported yet");

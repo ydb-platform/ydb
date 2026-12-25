@@ -50,14 +50,13 @@ public:
 
         auto& config = *record.MutableConfig();
         const auto& flags = AppData(ctx)->FeatureFlags;
-        const bool fixedTargets = config.HasSpecific() && !IsSchemaSync(config);
         const bool cdcEnabled = flags.GetEnableCdcReplication()
             && flags.GetEnableTopicReplication()
             && flags.GetEnableAsyncReplicationTableOwnership();
 
         const auto& source = config.GetSrcConnectionParams();
         const bool supportsMirroring = !source.HasStaticCredentials() && !source.HasIamCredentials() && !source.HasCaCert();
-        config.SetReplicateChangefeeds(fixedTargets && config.GetInitialScan() && cdcEnabled && supportsMirroring);
+        config.SetReplicateChangefeeds(config.HasSpecific() && config.GetInitialScan() && cdcEnabled && supportsMirroring);
 
         const auto initialState = InitialReplicationState(config);
 
@@ -77,6 +76,12 @@ public:
             config.MutableLocation()->CopyFrom(record.GetLocation());
         }
         Replication = Self->Add(rid, pathId, std::move(config), std::move(record.GetDatabase()));
+
+        // SchemeShard clears this flag on CREATE. After a restart it must be reconciled.
+        if (IsSchemaSync(Replication->GetConfig())) {
+            Replication->GetSchemaSync().RegisteredCdc = false;
+        }
+
         if (initialState == TReplication::EState::Paused) {
             Replication->SetState(initialState);
             Replication->SetDesiredState(initialState);

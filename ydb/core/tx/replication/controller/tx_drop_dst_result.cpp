@@ -167,9 +167,9 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     TargetsWithDeferredSchemaReport.erase({rid, targetId});
     const auto* removedObject = FindSchemaObject(replication, *removed);
     if (removedObject && removedObject->TargetId == targetId && replication.GetState() != TReplication::EState::Removing
-        && HasIndexTargets(replication, *removed))
+        && HasSchemaChildren(replication, *removed))
     {
-        // Index targets find their object through this target: park it until they are gone.
+        // Child targets find their object through this target: park it until they are gone.
         removed->SetDstPathId({});
         removed->SetDstState(TReplication::EDstState::Done);
         removed->SetStreamState(TReplication::EStreamState::Removed);
@@ -180,7 +180,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
         db.Table<Schema::SrcStreams>().Key(rid, targetId).Update<Schema::SrcStreams::State>(removed->GetStreamState());
         return;
     }
-    const auto* base = removedObject ? replication.FindBaseTableTarget(*removed) : nullptr;
+    const auto* base = removedObject ? FindSchemaParent(replication, *removed) : nullptr;
     const ui64 parkedBaseId = base && IsParkedTable(*base) ? base->GetId() : 0;
 
     DeleteProcessedSourceOffsets(rid, targetId, db);
@@ -245,7 +245,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     }
     replication.RemoveTarget(targetId);
 
-    if (parkedBaseId && !HasIndexTargets(replication, *replication.FindTarget(parkedBaseId))) {
+    if (parkedBaseId && !HasSchemaChildren(replication, *replication.FindTarget(parkedBaseId))) {
         RemoveTarget(db, replication, parkedBaseId);
     }
 }

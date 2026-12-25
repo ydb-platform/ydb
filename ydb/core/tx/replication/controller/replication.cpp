@@ -200,10 +200,12 @@ class TReplication::TImpl: public TLagProvider {
             if (!IsFailedTargetRemoval(*target.Ptr)) {
                 continue;
             }
-            if (target->GetKind() != ETargetKind::IndexTable) {
-                tables.insert(id);
-            } else {
+            if (const auto* cdc = TTargetCdcTopic::Cast(target.Ptr.Get())) {
+                tables.insert(cdc->GetCdc().GetParentTargetId());
+            } else if (target->GetKind() == ETargetKind::IndexTable) {
                 failedIndexes.push_back(target.Ptr.Get());
+            } else {
+                tables.insert(id);
             }
         }
         if (failedIndexes.empty()) {
@@ -253,11 +255,32 @@ class TReplication::TImpl: public TLagProvider {
         return false;
     }
 
+    void StartSchemaPoller(const TActorContext& ctx, TSchemaRoundRequest request) {
+        SchemaRoundRequested = false;
+        SchemaPollerRevision = CredentialsRevision;
+        SchemaPoller = ctx.Register(CreateSchemaPoller(ctx.SelfID, ReplicationId, ++SchemaRoundId, YdbProxy, std::move(request)));
+    }
+
     void ProgressSchemaSync(const TActorContext& ctx) {
-        if (SchemaPoller || !YdbProxy || DesiredState == EState::Done) {
+        if (SchemaPoller || DesiredState == EState::Done) {
             return;
         }
-        if (SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused)) {
+
+        TSchemaRoundRequest request;
+        request.RowConsistency = Config.GetConsistencySettings().HasRow();
+        const bool remoteSource = !Config.GetSrcConnectionParams().GetEndpoint().empty();
+        if (Config.GetReplicateChangefeeds() && request.RowConsistency && remoteSource) {
+            request.CdcOwner = PathId;
+        }
+
+        const bool paused = SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused);
+        const bool suspended = paused || State == EState::Error;
+        if (suspended) {
+            SchemaSync.CdcJoinPending = false;
+        }
+        const bool needsCdc = !CdcChildren.empty() || SchemaSync.CdcJoinPending;
+        const bool registerCdc = request.CdcOwner && SchemaSync.RegisteredCdc != needsCdc;
+        if (!registerCdc && (suspended || !YdbProxy)) {
             return;
         }
 
@@ -270,9 +293,15 @@ class TReplication::TImpl: public TLagProvider {
             return;
         }
 
-        const auto now = ctx.Now();
+        if (registerCdc) {
+            // Releasing the last feed only needs the destination SchemeShard, even while paused.
+            request.DiscoveryRevision = ++DiscoveryRevision;
+            request.RegisterCdc = needsCdc;
+            SchemaSync.RegisteredCdc.reset();
+            return StartSchemaPoller(ctx, std::move(request));
+        }
 
-        TSchemaRoundRequest request;
+        const auto now = ctx.Now();
         for (const auto& target : Config.GetSpecific().GetTargets()) {
             request.Roots.emplace_back(target.GetSrcPath(), target.GetDstPath());
         }
@@ -284,7 +313,7 @@ class TReplication::TImpl: public TLagProvider {
             }
         }
         for (const auto& [tid, target] : Targets) {
-            if (linked.contains(tid) || target->GetKind() == ETargetKind::IndexTable) {
+            if (linked.contains(tid) || EqualToOneOf(target->GetKind(), ETargetKind::IndexTable, ETargetKind::CdcTopic)) {
                 continue;
             }
             if (target->GetKind() == ETargetKind::Table) {
@@ -313,17 +342,13 @@ class TReplication::TImpl: public TLagProvider {
             }
         }
         request.ScanCheckAfter = ScanCheckCursor;
-        request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
-            == NKikimrReplication::TConsistencySettings::kRow;
         if (request.FollowTopics) {
             request.ConsumerName = Config.GetConsumerName();
             // The consumer name does not affect the check.
             request.TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
         }
 
-        SchemaRoundRequested = false;
-        SchemaPollerRevision = CredentialsRevision;
-        SchemaPoller = ctx.Register(CreateSchemaPoller(ctx.SelfID, ReplicationId, ++SchemaRoundId, YdbProxy, std::move(request)));
+        StartSchemaPoller(ctx, std::move(request));
     }
 
     void ProgressTargets(const TActorContext& ctx) {
@@ -399,6 +424,9 @@ public:
             if (parent->second.empty()) {
                 CdcChildren.erase(parent);
                 CheckChangefeedRegistration = CdcChildren.empty();
+                if (CheckChangefeedRegistration && IsSchemaSync(Config)) {
+                    SchemaRoundRequested = true;
+                }
             }
         }
 
@@ -457,6 +485,15 @@ public:
                 }
             }
             return ProgressTargets(ctx);
+        }
+
+        if (State == EState::Error && IsSchemaSync(Config)) {
+            return ProgressSchemaSync(ctx);
+        }
+
+        // An outstanding registration must be cleared even if source credentials cannot be resolved.
+        if (!YdbProxy && IsSchemaSync(Config) && EqualToOneOf(State, EState::Ready, EState::Paused)) {
+            ProgressSchemaSync(ctx);
         }
 
         if (!YdbProxy && !(State == EState::Removing && !HasSourceStreams())) {

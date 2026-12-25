@@ -1150,6 +1150,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
 
     Y_UNIT_TEST(CheckpointAcrossTopicSplit) {
         auto flags = ChecksumFlags();
+        flags.FeatureFlags.SetEnableCdcKeyRangePartitioning(false);
         flags.FeatureFlags.SetEnableTopicAutopartitioningForReplication(true);
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
         TEnv env(flags, true, ERuntimeMode::Simulated);
@@ -1829,6 +1830,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
 
     void CheckCdcPublicationWithData(bool global, bool autoPartition = false) {
         auto flags = ChecksumFlags();
+        flags.FeatureFlags.SetEnableCdcKeyRangePartitioning(global);
         flags.FeatureFlags.SetEnableTopicAutopartitioningForReplication(autoPartition);
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
         TEnv env(flags);

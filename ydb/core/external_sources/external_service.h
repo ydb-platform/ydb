@@ -1,0 +1,22 @@
+#pragma once
+
+#include <ydb/core/protos/flat_scheme_op.pb.h>
+
+#include <util/generic/string.h>
+
+namespace NKikimr::NExternalSource {
+
+// Public metadata only. The referenced secret is resolved by the query executor.
+struct TServiceConnectionSettings {
+    TString Protocol;
+    TString Endpoint;
+    bool UseTls = true;
+    TString CaCertificate;
+    TString SecretReference;
+
+    void Validate() const;
+};
+
+TServiceConnectionSettings ParseServiceConnection(const NKikimrSchemeOp::TExternalDataSourceDescription& description);
+
+}   // namespace NKikimr::NExternalSource

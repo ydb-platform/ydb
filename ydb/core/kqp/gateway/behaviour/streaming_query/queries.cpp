@@ -3324,10 +3324,12 @@ private:
     }
 
 protected:
-    static TString GetDefaultStreamingDisposition(bool force = true) {
-        NYql::NPq::NProto::StreamingDisposition result;
+    using TDisposition = NYql::NPq::NProto::StreamingDisposition;
+
+    static TDisposition GetDefaultStreamingDisposition(bool force) {
+        TDisposition result;
         result.mutable_from_last_checkpoint()->set_force(force);
-        return result.SerializeAsString();
+        return result;
     }
 
     NKikimrSchemeOp::TModifyScheme SchemeTx;
@@ -3384,7 +3386,8 @@ private:
         CHECK_STATUS(
             validator.SaveDefault(EName::WatermarkLateEventsPolicy, "drop", &TPropertyValidator::ValidateEnum<NYql::NHoppingWindow::EPolicy>));
         CHECK_STATUS(validator.SaveDefault(EName::StreamingDisposition,
-            GetDefaultStreamingDisposition(!SchemeInfo || !AppData()->FeatureFlags.GetEnableStreamingQueryStateRecompute() || force)));
+            GetDefaultStreamingDisposition(!SchemeInfo || !AppData()->FeatureFlags.GetEnableStreamingQueryStateRecompute() || force)
+                .SerializeAsString()));
         CHECK_STATUS(validator.SaveDefault(
             EName::CheckpointInterval, "", &TPropertyValidator::ValidateInterval<TPropertyValidator::MAX_PROTOBUF_DURATION_MICROSECONDS>));
         CHECK_STATUS(validator.Save(EName::InflightOperation, TStreamingQueryConfig::TOperations::Create));
@@ -3434,44 +3437,52 @@ private:
         using EName = TStreamingQueryConfig::TProperties;
 
         TPropertyValidator validator(*SchemeTx.MutableCreateStreamingQuery()->MutableProperties());
-        CHECK_STATUS(validator.SaveDefault(EName::Run, previousSettings.Run ? "true" : "false", &TPropertyValidator::ValidateBool));
+        CHECK_STATUS_RET(run, validator.ExtractDefault(EName::Run, previousSettings.Run ? "true" : "false", &TPropertyValidator::ValidateBool));
         CHECK_STATUS(validator.SaveDefault(EName::ResourcePool, previousSettings.ResourcePool));
         CHECK_STATUS(validator.SaveDefault(EName::CheckpointInterval, previousSettings.CheckpointIntervalString,
             &TPropertyValidator::ValidateInterval<TPropertyValidator::MAX_PROTOBUF_DURATION_MICROSECONDS>));
-        CHECK_STATUS_RET(force, validator.ExtractDefault(EName::Force, "false", &TPropertyValidator::ValidateBool));
+        CHECK_STATUS_RET(force, validator.ExtractOptional(EName::Force, &TPropertyValidator::ValidateBool));
         CHECK_STATUS_RET(queryText, validator.ExtractOptional(ESqlSettings::QUERY_TEXT_FEATURE, &TPropertyValidator::ValidateNotEmpty));
         CHECK_STATUS_RET(streamingDisposition, validator.ExtractOptional(EName::StreamingDisposition));
-        CHECK_STATUS_RET(watermarkLateEventsPolicy,
-            validator.ExtractOptional(EName::WatermarkLateEventsPolicy, &TPropertyValidator::ValidateEnum<NYql::NHoppingWindow::EPolicy>));
+        const TString previousPolicy = previousSettings.WatermarkLateEventsPolicy ? previousSettings.WatermarkLateEventsPolicy : "drop";
+        CHECK_STATUS_RET(watermarkLateEventsPolicy, validator.ExtractDefault(EName::WatermarkLateEventsPolicy, previousPolicy,
+                                                        &TPropertyValidator::ValidateEnum<NYql::NHoppingWindow::EPolicy>));
 
         const auto queryTextValue = queryText.DetachResult();
-        const bool stateRecomputeEnabled = AppData()->FeatureFlags.GetEnableStreamingQueryStateRecompute();
-        if (queryTextValue && force.GetResult() != "true" && !stateRecomputeEnabled) {
-            return TStatus::Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Changing the query text will result in the loss of the checkpoint.");
+        const bool queryChanged = queryTextValue || watermarkLateEventsPolicy.GetResult() != previousPolicy;
+        const auto& requested = streamingDisposition.GetResult();
+        if (run.GetResult() == "false" && (requested || (force.GetResult() && !queryChanged))) {
+            return TStatus::Fail(Ydb::StatusIds::PRECONDITION_FAILED,
+                "This ALTER would leave the query stopped. Specify startup settings when starting the query with RUN = TRUE.");
         }
 
-        const auto streamingDispositionValue = streamingDisposition.DetachResult();
-        auto queryTestRevision = previousSettings.QueryTextRevision;
-        if (queryTextValue) {
-            queryTestRevision++;
-        } else if (streamingDispositionValue) {
-            NYql::NPq::NProto::StreamingDisposition disposition;
-            Y_VALIDATE(disposition.ParseFromString(*streamingDispositionValue), "Failed to parse StreamingDisposition");
-            queryTestRevision += !disposition.has_from_last_checkpoint();   // Recompile query and drop checkpoint if disposition changed
-        } else if (watermarkLateEventsPolicy.GetResult() &&
-                   *watermarkLateEventsPolicy.GetResult() !=
-                       (previousSettings.WatermarkLateEventsPolicy ? previousSettings.WatermarkLateEventsPolicy : "drop")) {
-            queryTestRevision++;
+        const bool forceRecovery = force.GetResult() == "true";
+        if (queryChanged && !forceRecovery && !AppData()->FeatureFlags.GetEnableStreamingQueryStateRecompute()) {
+            return TStatus::Fail(Ydb::StatusIds::PRECONDITION_FAILED,
+                queryTextValue ? "Changing the query text will result in the loss of the checkpoint."
+                               : "Changing WATERMARK_LATE_EVENTS_POLICY will result in the loss of the checkpoint.");
         }
 
+        TDisposition disposition;
+        const auto* pending = previousSettings.Run ? nullptr : previousSettings.StreamingDisposition.get();
+        if (requested) {
+            Y_VALIDATE(disposition.ParseFromString(*requested), "Failed to parse StreamingDisposition");
+        } else if (pending && (!pending->has_from_last_checkpoint() || (!queryChanged && !forceRecovery))) {
+            disposition = *pending;
+        } else {
+            disposition = GetDefaultStreamingDisposition(!queryChanged || forceRecovery);
+        }
+
+        auto queryTextRevision = previousSettings.QueryTextRevision;
+        if (queryChanged || (requested && !disposition.has_from_last_checkpoint())) {
+            queryTextRevision++;
+        }
+
+        CHECK_STATUS(validator.Save(EName::Run, run));
         CHECK_STATUS(validator.Save(ESqlSettings::QUERY_TEXT_FEATURE, queryTextValue.value_or(previousSettings.QueryText)));
-        CHECK_STATUS(validator.Save(EName::QueryTextRevision, ToString(queryTestRevision)));
-        CHECK_STATUS(validator.Save(EName::WatermarkLateEventsPolicy,
-            watermarkLateEventsPolicy.GetResult().value_or(
-                previousSettings.WatermarkLateEventsPolicy ? previousSettings.WatermarkLateEventsPolicy : "drop")));
-        CHECK_STATUS(
-            validator.Save(EName::StreamingDisposition, streamingDispositionValue.value_or(GetDefaultStreamingDisposition(
-                                                            !queryTextValue || !stateRecomputeEnabled || force.GetResult() == "true"))));
+        CHECK_STATUS(validator.Save(EName::QueryTextRevision, ToString(queryTextRevision)));
+        CHECK_STATUS(validator.Save(EName::WatermarkLateEventsPolicy, watermarkLateEventsPolicy));
+        CHECK_STATUS(validator.Save(EName::StreamingDisposition, disposition.SerializeAsString()));
         CHECK_STATUS(validator.Save(EName::InflightOperation, TStreamingQueryConfig::TOperations::Alter));
 
         return validator.Finish();

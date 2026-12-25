@@ -4579,6 +4579,93 @@ Y_UNIT_TEST(SubstringSuggest) {
     }
 }
 
+Y_UNIT_TEST_TWIN(FulltextMatchRareTrigramInKey, Compact) {
+    const auto oldMaxSegment = NDataShard::gFulltextMaxSegment;
+    Y_DEFER { NDataShard::gFulltextMaxSegment = oldMaxSegment; };
+    NDataShard::gFulltextMaxSegment = 128;
+    auto kikimr = KikimrWithCompact(Compact);
+    auto db = kikimr.GetQueryClient();
+    ExecOk(db, "CREATE TABLE refs (name Utf8, commit String, PRIMARY KEY (name));");
+    ExecOk(db, R"sql(
+        $rows = ListMap(ListFromRange(0ul, 8192ul), ($k) -> (
+            AsStruct("refs/releases/"u || IF($k < 600ul, "s!x"u, ""u) || CAST($k AS Utf8) AS name, "slash" AS commit)
+        ));
+        UPSERT INTO refs SELECT * FROM AS_TABLE($rows);
+        UPSERT INTO refs (name, commit) VALUES
+            ("topic/RELEASES.1"u, "upper"), ("topic/releases.2"u, "two"), ("topic/releases.3"u, "three"),
+            ("topic/releases/notes.txt"u, "split"), ("topic/notes.txt"u, "unrelated");
+    )sql");
+    ExecOk(db, R"sql(
+        ALTER TABLE refs ADD INDEX name_index GLOBAL USING fulltext_plain ON (name)
+        WITH (tokenizer=keyword, use_filter_lowercase=true, use_filter_ngram=true,
+              filter_ngram_min_length=3, filter_ngram_max_length=3);
+    )sql");
+    ExecOk(db, R"sql(
+        $rows = ListMap(ListFromRange(0ul, 300ul), ($k) -> (
+            AsStruct("notes!"u || CAST($k AS Utf8) AS name)
+        ));
+        UPSERT INTO refs SELECT * FROM AS_TABLE($rows);
+    )sql");
+
+    const auto query = [&](const char* target, ui64 limit = 1000) {
+        const auto params = TParamsBuilder().AddParam("$target").String(target).Build()
+            .AddParam("$limit").Uint64(limit).Build().Build();
+        const auto result = db.ExecuteQuery(R"sql(
+            DECLARE $target AS String;
+            DECLARE $limit AS Uint64;
+            SELECT commit FROM (
+                SELECT name, commit FROM refs VIEW name_index
+                WHERE FulltextMatch(name, $target) AND NOT StartsWith(name, $target)
+                LIMIT $limit
+            ) ORDER BY name;
+        )sql", NQuery::TTxControl::NoTx(), params, NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic))
+            .ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        return result;
+    };
+    const auto postingBytes = [](const auto& result) {
+        ui64 bytes = 0;
+        for (const auto& phase : TProtoAccessor::GetProto(*result.GetStats()).query_phases()) {
+            for (const auto& access : phase.table_access()) {
+                if (access.name() == "/Root/refs/name_index/indexImplTable") {
+                    bytes += access.reads().bytes();
+                }
+            }
+        }
+        return bytes;
+    };
+
+    // Keywords match all trigrams, even when "es." occurs separately in "notes.txt".
+    for (ui64 limit : {4, 5}) {
+        const auto dot = query("releases.", limit);
+        CompareYson(R"([[["upper"]];[["two"]];[["three"]];[["split"]]])", FormatResultSetYson(dot.GetResultSet(0)));
+        // The six common grams need only their first batches, even when proving there is no fifth match.
+        const auto dotBytes = postingBytes(dot);
+        UNIT_ASSERT_GT(dotBytes, 0);
+        UNIT_ASSERT_LT(dotBytes, 64_KB);
+        // The unrelated key must not cause a payload read.
+        AssertTableStats(dot, "/Root/refs", {.ExpectedReads = 4});
+    }
+    const auto missing = query("releases~");
+    CompareYson("[]", FormatResultSetYson(missing.GetResultSet(0)));
+    UNIT_ASSERT_LT(postingBytes(missing), 64_KB);
+    UNIT_ASSERT_VALUES_EQUAL(query("releases/").GetResultSet(0).RowsCount(), 1000);
+
+    // Intersect similarly sized disjoint lists (300 "es!" and 600 "s!x") without resolving keys.
+    const auto balanced = query("es!x");
+    CompareYson("[]", FormatResultSetYson(balanced.GetResultSet(0)));
+    AssertTableStats(balanced, "/Root/refs/__ydb_unique_row_id/indexImplTable", {.ExpectedReads = 0});
+
+    // Plain postings probe and reject more than a batch. Compact postings stay with the intersection.
+    const auto rejected = query("releases!");
+    CompareYson("[]", FormatResultSetYson(rejected.GetResultSet(0)));
+    AssertTableStats(rejected, "/Root/refs/__ydb_unique_row_id/indexImplTable", {.ExpectedReads = Compact ? 0u : 300u});
+    ExecOk(db, R"sql(UPSERT INTO refs (name, commit) VALUES ("topic/releases!x"u, "late");)sql");
+    const auto late = query("releases!");
+    CompareYson(R"([[["late"]]])", FormatResultSetYson(late.GetResultSet(0)));
+    AssertTableStats(late, "/Root/refs", {.ExpectedReads = 1});
+}
+
 Y_UNIT_TEST(SubstringSuggestRefs) {
     auto kikimr = KikimrWithCompact(true);
     auto db = kikimr.GetQueryClient();

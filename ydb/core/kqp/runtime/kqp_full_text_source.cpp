@@ -495,6 +495,7 @@ class TDocumentInfo : public TSimpleRefCount<TDocumentInfo<TDocId>> {
 
 public:
     using TPtr = TIntrusivePtr<TDocumentInfo<TDocId>>;
+    bool VerifyKey = false;
     const TDocId DocumentNumId = 0;
     std::vector<ui32> TokenFrequencies;
 
@@ -798,6 +799,7 @@ public:
     void SetReadFinished() {
         ReadFinished = true;
     }
+    virtual std::optional<ui64> GetCompletePostingBound() const = 0;
     virtual TVector<TCell> GetResumeKey() const = 0;
     virtual std::pair<ui64, ui64> GetStats() const = 0;
     virtual ui32 GetUnprocessedDocumentCount() const = 0;
@@ -844,6 +846,10 @@ class TArrowTokenStream: public TTokenStream<TDocId> {
 public:
     bool IsEof() override {
         return UnprocessedDocumentCount == 0 && this->ReadFinished;
+    }
+
+    std::optional<ui64> GetCompletePostingBound() const override {
+        return this->ReadFinished ? std::optional{Rows} : std::nullopt;
     }
 
     TVector<TCell> GetResumeKey() const override {
@@ -1027,6 +1033,11 @@ public:
     bool IsEof() override {
         StartReader();
         return !Started && this->ReadFinished;
+    }
+
+    std::optional<ui64> GetCompletePostingBound() const override {
+        // Each encoded ID takes at least one byte, even in a delta segment.
+        return this->ReadFinished ? std::optional{Bytes} : std::nullopt;
     }
 
     TVector<TCell> GetResumeKey() const override {
@@ -1267,7 +1278,7 @@ public:
         return std::exchange(PendingCancellation, false);
     }
 
-    bool NeedsInput(ui64 tokenIndex) const {
+    virtual bool NeedsInput(ui64 tokenIndex) const {
         YQL_ENSURE(tokenIndex < Streams.size(), "Token index out of bounds");
         return Streams[tokenIndex]->GetUnprocessedDocumentCount() == 0 && !TermDone(tokenIndex);
     }
@@ -1533,7 +1544,7 @@ static TVector<TVector<size_t>> DisjointRegexBranches(const TVector<TRegexPostin
     return branches;
 }
 
-// A compact AND has one posting intersection. A disjoint OR merges the ascending
+// An unscored AND has one posting intersection. A disjoint OR merges the ascending
 // heads of several intersections and emits an ID once when multiple branches agree.
 template <typename TDocId>
 class TDisjointAndOptimizedMergeAlgorithm final : public IMergeAlgorithm<TDocId> {
@@ -1548,6 +1559,7 @@ class TDisjointAndOptimizedMergeAlgorithm final : public IMergeAlgorithm<TDocId>
     };
     TVector<TBranch> Branches;
     TVector<size_t> BranchByTerm;
+    const size_t KeyProbeLimit;
     bool SelectProbe;
     TVector<size_t> FullTerms;
     size_t ProbeBudget = FulltextProbeCandidateBudget;
@@ -1556,7 +1568,7 @@ class TDisjointAndOptimizedMergeAlgorithm final : public IMergeAlgorithm<TDocId>
         if (Streams[term]->IsEof()) {
             auto& branch = Branches[BranchByTerm[term]];
             branch.Finished = true;
-            if (branch.Terms.size() > 1) {
+            if (branch.Terms.size() > 1 || !FullTerms.empty()) {
                 this->PendingCancellation = true;
             }
         }
@@ -1655,6 +1667,29 @@ class TDisjointAndOptimizedMergeAlgorithm final : public IMergeAlgorithm<TDocId>
     }
 
     void SelectProbeTerms() {
+        constexpr ui64 ProbeSparsityFactor = 4;
+        if (KeyProbeLimit) {
+            // Only resolve keys if the candidate IDs are much cheaper than the
+            // first batches of the postings we can skip.
+            TVector<size_t> complete;
+            ui64 maxCandidates = std::numeric_limits<ui64>::max();
+            ui64 unfinishedBytes = 0;
+            auto& terms = Branches.front().Terms;
+            for (size_t term : terms) {
+                if (auto bound = Streams[term]->GetCompletePostingBound()) {
+                    complete.push_back(term);
+                    maxCandidates = std::min(maxCandidates, *bound);
+                } else {
+                    unfinishedBytes += Streams[term]->GetStats().second;
+                }
+            }
+            if (maxCandidates <= KeyProbeLimit && maxCandidates < unfinishedBytes / (ProbeSparsityFactor * sizeof(TDocId))) {
+                FullTerms.swap(terms);
+                terms.swap(complete);
+            }
+            return;
+        }
+
         TVector<typename TCompactTokenStream<TDocId>::TProbeSample> samples;
         for (size_t term = 0; term < Streams.size(); ++term) {
             const auto& stream = static_cast<const TCompactTokenStream<TDocId>&>(*Streams[term]);
@@ -1662,7 +1697,6 @@ class TDisjointAndOptimizedMergeAlgorithm final : public IMergeAlgorithm<TDocId>
         }
         Sort(samples, std::greater<>{});
         // Prefer two small complete lists, or two lists substantially sparser than the densest.
-        constexpr double ProbeSparsityFactor = 4;
         if (!samples.back().Complete && (samples[1].Complete ||
             samples[1].Priority > ProbeSparsityFactor * std::max(1.0, samples.back().Priority))) {
             auto& terms = Branches.front().Terms;
@@ -1673,10 +1707,11 @@ class TDisjointAndOptimizedMergeAlgorithm final : public IMergeAlgorithm<TDocId>
 
 public:
     TDisjointAndOptimizedMergeAlgorithm(std::vector<std::unique_ptr<TTokenStream<TDocId>>>&& streams,
-        TVector<TVector<size_t>>&& branches, bool selectProbe, const TConstArrayRef<NScheme::TTypeInfo>& keyColumnTypes)
+        TVector<TVector<size_t>>&& branches, bool regexProbe, size_t keyProbeLimit, const TConstArrayRef<NScheme::TTypeInfo>& keyColumnTypes)
         : TBase(std::move(streams), std::numeric_limits<ui64>::max(), false, keyColumnTypes)
         , BranchByTerm(Streams.size())
-        , SelectProbe(selectProbe)
+        , KeyProbeLimit(keyProbeLimit)
+        , SelectProbe(regexProbe || keyProbeLimit)
     {
         for (auto& terms : branches) {
             for (size_t term : terms) {
@@ -1699,6 +1734,15 @@ public:
         return Branches[BranchByTerm[term]].Finished;
     }
 
+    bool NeedsInput(ui64 term) const override {
+        // A compact read containing only deltas has no decoded IDs yet. Keep
+        // it paused until we know the full intersection will need it.
+        if (KeyProbeLimit && (SelectProbe || !FullTerms.empty()) && Streams[term]->GetStats().first) {
+            return false;
+        }
+        return TBase::NeedsInput(term);
+    }
+
     bool Done() const override {
         return AllOf(Branches, [](const auto& branch) { return branch.Finished; });
     }
@@ -1706,18 +1750,21 @@ public:
     std::vector<TDocInfoPtr> FindMatches(size_t maxMatches) override {
         std::vector<TDocInfoPtr> matches;
         if (SelectProbe) {
-            if (AnyOf(Streams, [](const auto& stream) { return !stream->GetUnprocessedDocumentCount(); })) {
+            if (Done() || AnyOf(Branches.front().Terms, [&](size_t term) { return NeedsInput(term); })) {
                 return matches;
             }
             SelectProbeTerms();
             SelectProbe = false;
         }
         while (matches.size() < maxMatches) {
+            // PopMatch may restore the full intersection on the last probe.
+            const bool verifyKey = KeyProbeLimit && !FullTerms.empty();
             auto id = PopMatch();
             if (!id) {
                 break;
             }
             matches.emplace_back(MakeIntrusive<TDocumentInfo<TDocId>>(*id));
+            matches.back()->VerifyKey = verifyKey;
         }
         return matches;
     }
@@ -2870,6 +2917,7 @@ private:
     TVector<TWordStatePtr> Words;                          // Tokenized query terms
     TVector<TRegexPostingExpr> RegexPatterns;
     ui32 InitialPostingReadBytes = 0;
+    size_t NgramKeyColumn = NPOS;
 
     // Merge algorithm.
     std::unique_ptr<TMergeAlgo> MergeAlgo;
@@ -2960,6 +3008,12 @@ private:
             if (!expr.empty()) {
                 for (const auto& term : NFulltext::BuildSearchTermsStructured(expr, column.analyzers())) {
                     addWord(term.Token, term.Required);
+                }
+                // Row ID resolution already supplies the indexed text if it is part of the key.
+                if (UseRowIdAsDocId && column.analyzers().use_filter_ngram()) {
+                    NgramKeyColumn = FindIndexIf(Settings->GetKeyColumns(), [&](const auto& key) {
+                        return key.GetName() == column.column();
+                    });
                 }
             }
         }
@@ -3252,8 +3306,9 @@ private:
 
         const bool strictAnd = requiredCount == Words.size() || (defaultOperator == EDefaultOperator::And && RegexPatterns.empty());
         const bool compactUnscored = IndexTableReader->GetIsCompact() && !MainTableReader->GetWithRelevance();
+        const bool probeKey = strictAnd && !MainTableReader->GetWithRelevance() && NgramKeyColumn != NPOS && Words.size() > 1;
         TVector<TVector<size_t>> branches;
-        if (compactUnscored && strictAnd) {
+        if ((compactUnscored && strictAnd) || probeKey) {
             auto& terms = branches.emplace_back(Words.size());
             std::iota(terms.begin(), terms.end(), size_t{0});
         } else if (compactUnscored && !requiredCount) {
@@ -3262,13 +3317,15 @@ private:
         if (!branches.empty()) {
             const auto& queries = Settings->GetQuerySettings().GetPatternQueries();
             using TPattern = NKqpProto::TKqpFullTextSource::TKqpQuerySettings::TPatternQuery;
+            // Compact postings are cheap to intersect. Avoid spending multiple batches on speculative key lookups.
+            const size_t keyProbeLimit = probeKey ? (compactUnscored ? MatchBatchSize : FulltextProbeCandidateBudget) : 0;
             // A single regex with many required grams always retains its SQL matcher.
-            const bool probe = strictAnd && Limit <= 0 && Words.size() >= 8 && queries.size() == 1 && queries.Get(0).GetMode() == TPattern::REGEX;
-            if (probe) {
+            const bool regexProbe = strictAnd && Limit <= 0 && Words.size() >= 8 && queries.size() == 1 && queries.Get(0).GetMode() == TPattern::REGEX;
+            if (regexProbe || probeKey) {
                 InitialPostingReadBytes = 4_KB;
             }
             MergeAlgo = std::make_unique<TDisjointAndOptimizedMergeAlgorithm<TDocId>>(
-                std::move(streams), std::move(branches), probe, MainTableReader->GetKeyColumnTypes());
+                std::move(streams), std::move(branches), regexProbe, keyProbeLimit, MainTableReader->GetKeyColumnTypes());
         } else if (strictAnd) {
             MergeAlgo = std::make_unique<TAndOptimizedMergeAlgorithm<TDocId>>(
                 std::move(streams),
@@ -3860,6 +3917,15 @@ public:
         EnqueueRowIdResolve(batch);
     }
 
+    // Keyword-mode matching requires every query gram, possibly in different
+    // parts of the text. Reproduce the index analysis before fetching payloads.
+    bool MatchesKey(const TDocInfo& doc) const {
+        const auto& analyzers = IndexDescription.GetSettings().columns(0).analyzers();
+        const auto tokens = NFulltext::Analyze(doc.GetResultCell(NgramKeyColumn).AsBuf(), analyzers);
+        const THashSet<TStringBuf> grams(tokens.begin(), tokens.end());
+        return AllOf(Words, [&](const auto& word) { return grams.contains(word->Word); });
+    }
+
     // Process unique-index resolve results: match returned rows by __ydb_row_id
     // (the first cell of the impl-table key) to the corresponding docs and
     // assign their primary-key cells from the remaining key columns.  When the
@@ -3897,13 +3963,19 @@ public:
         if (finished) {
             std::vector<TDocInfoPtr> resolvedDocs = std::move(it->second);
             RowIdResolveItems.erase(it);
-            for (auto& doc : resolvedDocs) {
+            const auto rejected = std::erase_if(resolvedDocs, [&](const auto& doc) {
                 YQL_ENSURE(doc->HasPkResolved(),
                     "Missing __ydb_row_id " << doc->DocumentNumId << " in unique index (orphan posting entry)");
-            }
+                return doc->VerifyKey && !MatchesKey(*doc);
+            });
+            MatchedItemsCount -= rejected;
             FetchDocumentDetails(resolvedDocs);
             // Dispatch the next batch from the pending queue (non-relevance batching).
             DrainRowIdResolveQueue();
+            if (rejected) {
+                // A whole batch can fail verification, leaving no output to trigger the next pull.
+                FetchNextMatches();
+            }
         }
     }
 

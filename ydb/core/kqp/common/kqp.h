@@ -63,8 +63,7 @@ private:
 class IQueryReplayBackend : public TNonCopyable {
 public:
 
-    /// Collect details about query:
-    /// Accepts query text
+    /// One binary NKikimrKqp::TQueryReplay per call, including embedded NULs.
     virtual void Collect(const TString& queryData) = 0;
 
     virtual bool IsNull() { return false; }

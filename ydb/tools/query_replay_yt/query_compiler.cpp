@@ -11,14 +11,12 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <library/cpp/json/json_writer.h>
-#include <library/cpp/protobuf/json/json2proto.h>
-#include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/digest/md5/md5.h>
 #include <library/cpp/json/json_value.h>
 #include <library/cpp/json/json_reader.h>
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
 #include <util/string/builder.h>
-#include <util/string/escape.h>
+#include <util/stream/file.h>
 #include <util/string/strip.h>
 #include <util/system/env.h>
 
@@ -35,13 +33,13 @@ using namespace NKikimr::NKqp;
 
 // Opt-in UT diagnostic only (YDB_QUERY_REPLAY_DUMP_GUC=1). Off by default:
 // real captures can contain ydb_user / session identity.
-static void MaybeDumpReplayGuc(const TGUCSettings& gucSettings, const NJson::TJsonValue& replayDetails) {
+static void MaybeDumpReplayGuc(const TGUCSettings& gucSettings, const TString& queryId) {
     if (GetEnv("YDB_QUERY_REPLAY_DUMP_GUC") != "1") {
         return;
     }
     // One write so concurrent --query actors cannot interleave prefix/payload.
     const TString line = TStringBuilder()
-        << "Replay GUC: query_id=" << replayDetails["query_id"].GetStringSafe() << ' '
+        << "Replay GUC: query_id=" << queryId << ' '
         << gucSettings.SerializeToString() << '\n';
     Cerr << line;
 }
@@ -51,7 +49,7 @@ struct TMetadataInfoHolder {
     THashMap<TString, NYql::TKikimrTableMetadataPtr> Indexes;
 
     explicit TMetadataInfoHolder(THashMap<TString,  NYql::TKikimrTableMetadataPtr>&& tableMetadata)
-        : TableMetadata(tableMetadata)
+        : TableMetadata(std::move(tableMetadata))
     {
         for (auto& [name, ptr] : TableMetadata) {
             for (auto implTable : ptr->ImplTables) {
@@ -92,40 +90,13 @@ struct TMetadataInfoHolder {
 };
 
 
-THashMap<TString, NYql::TKikimrTableMetadataPtr> ExtractStaticMetadata(const NJson::TJsonValue& data) {
-    EMetaSerializationType metaType = EMetaSerializationType::EncodedProto;
-    if (data.Has("table_meta_serialization_type")) {
-        metaType = static_cast<EMetaSerializationType>(data["table_meta_serialization_type"].GetUIntegerSafe());
-    }
+static THashMap<TString, NYql::TKikimrTableMetadataPtr> ExtractStaticMetadata(const NKikimrKqp::TQueryReplay& replay) {
     THashMap<TString, NYql::TKikimrTableMetadataPtr> meta;
-
-    if (metaType == EMetaSerializationType::EncodedProto) {
-        static NJson::TJsonReaderConfig readerConfig;
-        NJson::TJsonValue tablemetajson;
-        TStringInput in(data["table_metadata"].GetStringSafe());
-        NJson::ReadJsonTree(&in, &readerConfig, &tablemetajson, false);
-        Y_ENSURE(tablemetajson.IsArray());
-        for (auto& node : tablemetajson.GetArray()) {
-            NKikimrKqp::TKqpTableMetadataProto proto;
-
-            TString decoded = Base64Decode(node.GetStringRobust());
-            Y_ENSURE(proto.ParseFromString(decoded));
-
-            NYql::TKikimrTableMetadataPtr ptr = MakeIntrusive<NYql::TKikimrTableMetadata>(&proto);
-            meta.emplace(proto.GetName(), ptr);
-        }
-    } else {
-        Y_ENSURE(data["table_metadata"].IsArray());
-        for (auto& node : data["table_metadata"].GetArray()) {
-            NKikimrKqp::TKqpTableMetadataProto proto;
-            NProtobufJson::Json2Proto(node.GetStringRobust(), proto);
-            NYql::TKikimrTableMetadataPtr ptr = MakeIntrusive<NYql::TKikimrTableMetadata>(&proto);
-            meta.emplace(proto.GetName(), ptr);
-        }
+    for (const auto& table : replay.GetTableMetadata()) {
+        meta.emplace(table.GetName(), MakeIntrusive<NYql::TKikimrTableMetadata>(&table));
     }
     return meta;
 }
-
 
 class TStaticTableMetadataLoader: public NYql::IKikimrGateway::IKqpTableMetadataLoader, public NYql::IDbSchemeResolver {
     TActorSystem* ActorSystem;
@@ -268,9 +239,9 @@ private:
     void StartCompilation(bool useLegacyOptimizer = false) {
         Config = MakeIntrusive<TKikimrConfiguration>();
         Config->SetAntlr4ParserIsAmbiguityError(Antlr4ParserIsAmbiguityError);
-        Config->Init(KqpSettings.DefaultSettings.GetDefaultSettings(), ReplayDetails["query_cluster"].GetStringSafe(), KqpSettings.Settings, false);
+        Config->Init(KqpSettings.DefaultSettings.GetDefaultSettings(), ReplayDetails->GetQueryCluster(), KqpSettings.Settings, false);
         if (!Query->Database().empty()) {
-            Config->_KqpTablePathPrefix = ReplayDetails["query_database"].GetStringSafe();
+            Config->_KqpTablePathPrefix = ReplayDetails->GetQueryDatabase();
         }
         if (useLegacyOptimizer) {
             Config->SetEnableNewRBO(false);
@@ -289,11 +260,10 @@ private:
         auto federatedQuerySetup = std::make_optional<TKqpFederatedQuerySetup>(TKqpFederatedQuerySetup{
             .HttpGateway = HttpGateway,
         });
-        auto gucSettings = std::make_shared<TGUCSettings>();
-        gucSettings->ImportFromJson(ReplayDetails);
+        auto gucSettings = std::make_shared<TGUCSettings>(ReplayDetails->GetSerializedGUCSettings());
         KqpHost = CreateKqpHost(Gateway, TString(Query->Cluster()), TString(Query->Database()), Config, ModuleResolverState->ModuleResolver,
             federatedQuerySetup, nullptr, gucSettings, NKikimrConfig::TQueryServiceConfig(), Nothing(), FunctionRegistry, false);
-        MaybeDumpReplayGuc(*gucSettings, ReplayDetails);
+        MaybeDumpReplayGuc(*gucSettings, ReplayDetails->GetQueryId());
 
         IKqpHost::TPrepareSettings prepareSettings;
         prepareSettings.DocumentApiRestricted = false;
@@ -433,14 +403,19 @@ private:
         return result;
     }
 
+    void WriteRepro() {
+        TFileOutput out(ReplayDetails->GetQueryId() + "-repro.pb");
+        out.Write(ReplayDetails->SerializeAsString());
+    }
+
     void WriteJsonData(const TString& fname, const NJson::TJsonValue& data) {
-        TFileOutput out(ReplayDetails["query_id"].GetStringSafe() + fname);
+        TFileOutput out(ReplayDetails->GetQueryId() + fname);
         NJson::WriteJson(&out, &data, true);
     }
 
     void WriteQueryMismatchInfo(const NJson::TJsonValue& lhs, const NJson::TJsonValue& rhs) {
-        Cerr << "Found plan mismatch, query " << ReplayDetails["query_id"].GetStringSafe() << Endl;
-        WriteJsonData("-repro.txt", ReplayDetails);
+        Cerr << "Found plan mismatch, query " << ReplayDetails->GetQueryId() << Endl;
+        WriteRepro();
         WriteJsonData("-plan-lhs.txt", lhs);
         WriteJsonData("-plan-rhs.txt", rhs);
     }
@@ -495,7 +470,7 @@ private:
     std::pair<TQueryReplayEvents::TCheckQueryPlanStatus, TString> CheckQueryPlan(std::unique_ptr<TQueryReplayEvents::TEvCompileResponse>& ev,
         const NJson::TJsonValue& newEnginePlan)
     {
-        NJson::TJsonValue oldEnginePlan = ExtractQueryPlan(ReplayDetails["query_plan"].GetStringSafe());
+        NJson::TJsonValue oldEnginePlan = ExtractQueryPlan(ReplayDetails->GetQueryPlan());
         const auto oldEngineStats = ExtractTableStats(oldEnginePlan);
         ev->EngineTableStats = ExtractTableStats(newEnginePlan);
 
@@ -529,7 +504,7 @@ private:
         ev->Status = TQueryReplayEvents::QrInternalError;
         ev->Message = message;
         Cerr << "Query replay internal error: " << ev->Message << Endl;
-        WriteJsonData("-repro.txt", ReplayDetails);
+        WriteRepro();
         Send(Owner, ev.release());
         PassAway();
     }
@@ -552,7 +527,7 @@ private:
             }
             ev->Message = issues.ToString();
             Cerr << "Failed to compile query: " << ev->Message << Endl;
-            WriteJsonData("-repro.txt", ReplayDetails);
+            WriteRepro();
         } else {
             Y_ENSURE(queryPlan);
             ev->Plan = *queryPlan;
@@ -568,48 +543,20 @@ private:
 
         ReplayDetails = std::move(ev->Get()->ReplayDetails);
 
-        TableMetadata = std::make_shared<TMetadataInfoHolder>(std::move(ExtractStaticMetadata(ReplayDetails)));
-        TString queryText = UnescapeC(ReplayDetails["query_text"].GetStringSafe());
-
-        std::map<TString, Ydb::Type> queryParameterTypes;
-        if (ReplayDetails.Has("query_parameter_types")) {
-            NJson::TJsonValue qpt;
-            Y_ENSURE(ReplayDetails["query_parameter_types"].IsString());
-            static NJson::TJsonReaderConfig readConfig;
-            TStringInput in(ReplayDetails["query_parameter_types"].GetStringSafe());
-            NJson::ReadJsonTree(&in, &readConfig, &qpt, false);
-
-            Y_ENSURE(qpt.IsMap());
-            for (const auto& [paramName, paramType] : qpt.GetMapSafe()) {
-                if (!queryParameterTypes[paramName].ParseFromString(Base64Decode(paramType.GetStringSafe()))) {
-                    queryParameterTypes.erase(paramName);
-                }
+        TableMetadata = std::make_shared<TMetadataInfoHolder>(ExtractStaticMetadata(*ReplayDetails));
+        std::shared_ptr<TKqpQueryId::TParameterTypes> types;
+        if (!ReplayDetails->GetQueryParameterTypes().empty()) {
+            types = std::make_shared<TKqpQueryId::TParameterTypes>();
+            for (const auto& [name, type] : ReplayDetails->GetQueryParameterTypes()) {
+                types->emplace(name, type);
             }
         }
 
-        const google::protobuf::EnumDescriptor *descriptor = NKikimrKqp::EQueryType_descriptor();
-        auto queryType = NKikimrKqp::QUERY_TYPE_SQL_DML;
-        if (ReplayDetails.Has("query_type")) {
-            auto res = descriptor->FindValueByName(ReplayDetails["query_type"].GetStringSafe());
-            if (res) {
-                queryType = static_cast<NKikimrKqp::EQueryType>(res->number());
-            }
-        }
-
-        QueryId = ReplayDetails["query_id"].GetStringSafe();
-
-        TKqpQuerySettings settings(queryType);
-        const auto& database = ReplayDetails["query_database"].GetStringSafe();
-        Query = std::make_unique<NKikimr::NKqp::TKqpQueryId>(
-            ReplayDetails["query_cluster"].GetStringSafe(),
-            database,
-            database,
-            queryText,
-            settings,
-            !queryParameterTypes.empty()
-                ? std::make_shared<std::map<TString, Ydb::Type>>(std::move(queryParameterTypes))
-                : nullptr,
-            TGUCSettings());
+        const auto& database = ReplayDetails->GetQueryDatabase();
+        Query = std::make_unique<TKqpQueryId>(
+            ReplayDetails->GetQueryCluster(), database, database, ReplayDetails->GetQueryText(),
+            TKqpQuerySettings(ReplayDetails->GetQueryType()), std::move(types),
+            TGUCSettings(ReplayDetails->GetSerializedGUCSettings()));
 
         StartCompilation();
         Schedule(TDuration::Seconds(60), new TEvents::TEvWakeup());
@@ -655,7 +602,6 @@ private:
 private:
     TActorId Owner;
     TIntrusivePtr<TModuleResolverState> ModuleResolverState;
-    TString QueryId;
     std::unique_ptr<TKqpQueryId> Query;
     TKqpSettings KqpSettings;
     TKikimrConfiguration::TPtr Config;
@@ -665,7 +611,7 @@ private:
     const NMiniKQL::IFunctionRegistry* FunctionRegistry;
     std::shared_ptr<TMetadataInfoHolder> TableMetadata;
     TActorId MiniKQLCompileService;
-    NJson::TJsonValue ReplayDetails;
+    TReplayPtr ReplayDetails;
     std::shared_ptr<TStaticTableMetadataLoader> MetadataLoader;
     NYql::IHTTPGateway::TPtr HttpGateway;
     const bool Antlr4ParserIsAmbiguityError;

@@ -1,4 +1,5 @@
 #include "query_replay.h"
+#include "format/replay.h"
 
 #include <ydb/library/actors/core/actorsystem.h>
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
@@ -13,7 +14,7 @@
 #include <yt/cpp/mapreduce/interface/config.h>
 
 #include <yt/cpp/mapreduce/interface/logging/logger.h>
-#include <library/cpp/json/json_reader.h>
+#include <util/stream/file.h>
 #include <library/cpp/logger/backend.h>
 #include <ydb/library/yql/utils/actor_log/log.h>
 
@@ -191,82 +192,52 @@ public:
         Y_ABORT_UNLESS(GetYqlDefaultModuleResolver(ModuleResolverState->ExprCtx, ModuleResolverState->ModuleResolver));
     }
 
-    THolder<TQueryReplayEvents::TEvCompileResponse> RunReplay(NJson::TJsonValue&& json) {
-        TString queryType = json["query_type"].GetStringSafe();
-        if (queryType == "QUERY_TYPE_AST_SCAN" || queryType == "QUERY_TYPE_AST_DML") {
+    THolder<TQueryReplayEvents::TEvCompileResponse> RunReplay(TReplayPtr replay) {
+        const auto type = replay->GetQueryType();
+        if (type == NKikimrKqp::QUERY_TYPE_AST_SCAN || type == NKikimrKqp::QUERY_TYPE_AST_DML
+            || type == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_SCRIPT) {
             return nullptr;
         }
 
-        if (queryType == "QUERY_TYPE_SQL_GENERIC_SCRIPT") {
-            return nullptr;
-        }
-
-        NJson::TJsonValue replayJson = std::move(json);
-
-        THolder<TQueryReplayEvents::TEvCompileResponse> replayResult;
-        {
-            NJson::TJsonValue firstCompileReplayJson = replayJson;
-            auto compileActorId = ActorSystem->Register(CreateQueryCompiler(ModuleResolverState, FunctionRegistry.Get(), HttpGateway, Antlr4ParserIsAmbiguityError));
-
-            auto future = ActorSystem->Ask<TQueryReplayEvents::TEvCompileResponse>(
-                compileActorId,
-                THolder(new TQueryReplayEvents::TEvCompileRequest(std::move(firstCompileReplayJson))),
-                TDuration::Seconds(600));
-
-            replayResult.Reset(future.ExtractValueSync().Release());
-        }
-
-        return replayResult;
+        auto compileActorId = ActorSystem->Register(CreateQueryCompiler(ModuleResolverState, FunctionRegistry.Get(),
+            HttpGateway, Antlr4ParserIsAmbiguityError));
+        auto future = ActorSystem->Ask<TQueryReplayEvents::TEvCompileResponse>(
+            compileActorId, MakeHolder<TQueryReplayEvents::TEvCompileRequest>(std::move(replay)), TDuration::Seconds(600));
+        return future.ExtractValueSync();
     }
 
     void Do(NYT::TTableReader<NYT::TNode>* in, NYT::TTableWriter<NYT::TNode>* out) override {
         for (; in->IsValid(); in->Next()) {
             const auto& row = in->GetRow();
-            const TString queryId = row["query_id"].AsString();
-            NJson::TJsonValue json(NJson::JSON_MAP);
-            for (const auto& [key, child]: row.AsMap()) {
-                if (key == "_logfeller_timestamp")
-                    continue;
-                json.InsertValue(key, NJson::TJsonValue(child.AsString()));
-            }
-
-            auto response = RunReplay(std::move(json));
-            if (response == nullptr)
-                continue;
-
-            auto status = response.Get()->Status;
-
-            TString failReason = GetFailReason(status);
-
-            if (failReason == "unspecified" || status == TQueryReplayEvents::MissingTableMetadata) {
+            TReplayPtr replay;
+            try {
+                replay = std::make_shared<NKikimrKqp::TQueryReplay>(NQueryReplay::DecodeRow(row));
+            } catch (const std::exception& e) {
+                // A damaged record or an unsupported version must not fail the entire YT job.
+                NYT::TNode error;
+                error["fail_reason"] = GetFailReason(TQueryReplayEvents::QrInternalError);
+                error["extra_message"] = TruncateOutputField(e.what(), "extra_message", {});
+                out->AddRow(error);
                 continue;
             }
 
-            const TString queryPlan = TruncateOutputField(row["query_plan"].AsString(), "query_plan", queryId);
-            const TString queryText = TruncateOutputField(row["query_text"].AsString(), "query_text", queryId);
-            const TString tableMetadata = TruncateOutputField(row["table_metadata"].AsString(), "table_metadata", queryId);
-            const TString extraMessage = TruncateOutputField(response.Get()->Message, "extra_message", queryId);
-            const TString newQueryPlan = TruncateOutputField(response.Get()->Plan, "new_query_plan", queryId);
+            auto response = RunReplay(replay);
+            if (!response || response->Status == TQueryReplayEvents::MissingTableMetadata) {
+                continue;
+            }
+            const auto failReason = GetFailReason(response->Status);
+            if (failReason == "unspecified") {
+                continue;
+            }
 
-            NYT::TNode result;
-            result = result("query_id", queryId);
-
-            result = result("created_at", row["created_at"].AsString());
-            result = result("query_cluster", row["query_cluster"].AsString());
-            result = result("query_database", row["query_database"].AsString());
-
-            result = result("query_plan", queryPlan);
-            result = result("query_syntax", row["query_syntax"].AsString());
-            result = result("query_text", queryText);
-
-            result = result("query_type", row["query_type"].AsString());
-            result = result("table_metadata", tableMetadata);
-            result = result("version", row["version"].AsString());
-
-            result = result("fail_reason", failReason);
-            result = result("extra_message", extraMessage);
-            result = result("new_query_plan", newQueryPlan);
-
+            auto result = NQueryReplay::MakeOutputRow(row, *replay);
+            const auto& queryId = replay->GetQueryId();
+            for (const auto* key : {"query_plan", "query_text", "table_metadata"}) {
+                result[key] = TruncateOutputField(result[key].AsString(), key, queryId);
+            }
+            result["fail_reason"] = failReason;
+            result["extra_message"] = TruncateOutputField(response->Message, "extra_message", queryId);
+            result["new_query_plan"] = TruncateOutputField(response->Plan, "new_query_plan", queryId);
             out->AddRow(result);
         }
     }
@@ -321,34 +292,31 @@ int main(int argc, const char** argv) {
 
     if (config.QueryFile) {
         Cerr << "Running in local mode for single query file: " << config.QueryFile << Endl;
+        TReplayPtr replay;
+        try {
+            replay = std::make_shared<NKikimrKqp::TQueryReplay>(
+                NQueryReplay::DecodeMessage(TFileInput(config.QueryFile).ReadAll()));
+        } catch (const std::exception& e) {
+            Cerr << "Cannot read replay message: " << e.what() << Endl;
+            return EXIT_FAILURE;
+        }
+
         auto fakeMapper = TQueryReplayMapper(config.UdfFiles, config.ActorSystemThreadsCount, config.Antlr4ParserIsAmbiguityError, config.YqlLogLevel);
         fakeMapper.Start(nullptr);
         Y_DEFER {
             fakeMapper.Finish(nullptr);
         };
 
-        NJson::TJsonValue queryJson;
-        {
-            static NJson::TJsonReaderConfig readConfig;
-            TFileInput in(config.QueryFile);
-            NJson::ReadJsonTree(&in, &readConfig, &queryJson, false);
-        }
-
         Cerr << "Running local replay of the query:" << Endl
-            << "Database: " << queryJson["query_database"].GetStringSafe() << Endl
-            << UnescapeC(queryJson["query_text"].GetStringSafe()) << Endl;
-
-        auto TableMetadata = ExtractStaticMetadata(queryJson);
+            << "Database: " << replay->GetQueryDatabase() << Endl
+            << replay->GetQueryText() << Endl;
         Cerr << "Tables: " << Endl;
-
-	    for(auto& [name, meta]: TableMetadata) {
-            Cerr << "TableName: " << name << Endl;
-            NKikimrKqp::TKqpTableMetadataProto protoDescription;
-            meta->ToMessage(&protoDescription);
-            Cerr << protoDescription.Utf8DebugString() << Endl;
+        for (const auto& table : replay->GetTableMetadata()) {
+            Cerr << "TableName: " << table.GetName() << Endl;
+            Cerr << table.Utf8DebugString() << Endl;
         }
 
-        auto result = fakeMapper.RunReplay(std::move(queryJson));
+        auto result = fakeMapper.RunReplay(std::move(replay));
         if (!result) {
             if (fakeMapper.HasUdfLoadFailed()) {
                 Cerr << "One or more --udf-file failed to load" << Endl;

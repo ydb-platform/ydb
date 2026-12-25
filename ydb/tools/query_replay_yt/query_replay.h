@@ -9,7 +9,9 @@
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 
-#include <library/cpp/json/json_value.h>
+#include <ydb/core/protos/kqp_replay.pb.h>
+
+using TReplayPtr = std::shared_ptr<const NKikimrKqp::TQueryReplay>;
 
 struct TQueryReplayConfig {
     TString Cluster;
@@ -106,9 +108,9 @@ struct TQueryReplayEvents {
     };
 
     struct TEvCompileRequest: public NActors::TEventLocal<TEvCompileRequest, EvCompileRequest> {
-        NJson::TJsonValue ReplayDetails;
+        TReplayPtr ReplayDetails;
 
-        TEvCompileRequest(NJson::TJsonValue replayDetails)
+        explicit TEvCompileRequest(TReplayPtr replayDetails)
             : ReplayDetails(std::move(replayDetails))
         {
         }
@@ -128,8 +130,6 @@ struct TQueryReplayEvents {
         }
     };
 };
-
-THashMap<TString, NYql::TKikimrTableMetadataPtr> ExtractStaticMetadata(const NJson::TJsonValue& data);
 
 NActors::IActor* CreateQueryCompiler(TIntrusivePtr<NKikimr::NKqp::TModuleResolverState> moduleResolverState,
     const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry, std::shared_ptr<NYql::IHTTPGateway> httpGateway,

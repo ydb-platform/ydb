@@ -1,0 +1,117 @@
+#include <ydb/tools/query_replay_yt/format/replay.h>
+
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/json/json_writer.h>
+#include <library/cpp/string_utils/base64/base64.h>
+#include <library/cpp/testing/unittest/registar.h>
+#include <util/string/escape.h>
+
+namespace NQueryReplay {
+namespace {
+
+TQueryReplay MakeRecord() {
+    TQueryReplay replay;
+    replay.SetFormatVersion(TQueryReplay::V2);
+    replay.SetQueryId("id");
+    replay.SetCreatedAtSeconds(1700000000);
+    replay.SetQueryCluster("local");
+    replay.SetQueryDatabase("/Root");
+    replay.SetQueryType(NKikimrKqp::QUERY_TYPE_SQL_DML);
+    replay.SetQuerySyntax(1);
+    replay.SetQueryText("SELECT 'a\\nb', $x\nFROM t;");
+    replay.SetQueryPlan(R"({"tables":[]})");
+    replay.AddTableMetadata()->SetName("/Root/t");
+    (*replay.MutableQueryParameterTypes())["$x"].set_type_id(Ydb::Type::UINT64);
+    replay.SetSerializedGUCSettings(R"({"guc_settings":{"settings":{"ydb_user":"test"}}})");
+    return replay;
+}
+
+void CheckRecord(const TQueryReplay& replay) {
+    const auto expected = MakeRecord();
+    UNIT_ASSERT_VALUES_EQUAL(replay.GetFormatVersion(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(replay.GetQueryId(), expected.GetQueryId());
+    UNIT_ASSERT_VALUES_EQUAL(replay.GetCreatedAtSeconds(), expected.GetCreatedAtSeconds());
+    UNIT_ASSERT_VALUES_EQUAL(replay.GetQueryCluster(), expected.GetQueryCluster());
+    UNIT_ASSERT_VALUES_EQUAL(replay.GetQueryDatabase(), expected.GetQueryDatabase());
+    UNIT_ASSERT(replay.GetQueryType() == expected.GetQueryType());
+    UNIT_ASSERT_VALUES_EQUAL(replay.GetQuerySyntax(), expected.GetQuerySyntax());
+    UNIT_ASSERT_VALUES_EQUAL(replay.GetQueryText(), expected.GetQueryText());
+    UNIT_ASSERT_VALUES_EQUAL(replay.GetQueryPlan(), expected.GetQueryPlan());
+    UNIT_ASSERT_VALUES_EQUAL(replay.TableMetadataSize(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(replay.GetTableMetadata(0).GetName(), "/Root/t");
+    UNIT_ASSERT(replay.GetQueryParameterTypes().at("$x").type_id() == Ydb::Type::UINT64);
+    NJson::TJsonValue guc;
+    UNIT_ASSERT(NJson::ReadJsonTree(replay.GetSerializedGUCSettings(), &guc));
+    UNIT_ASSERT_VALUES_EQUAL(guc["guc_settings"]["settings"]["ydb_user"].GetStringSafe(), "test");
+}
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(QueryReplayFormat) {
+    Y_UNIT_TEST(BinaryFileAndRow) {
+        auto record = MakeRecord();
+        const auto data = record.SerializeAsString();
+        CheckRecord(DecodeMessage(data));
+        NYT::TNode row;
+        row["replay_message"] = data;
+        row["query_id"] = NYT::TNode::CreateEntity();
+        const auto decoded = DecodeRow(row);
+        CheckRecord(decoded);
+        const auto output = MakeOutputRow(row, decoded);
+        UNIT_ASSERT_VALUES_EQUAL(output["query_id"].AsString(), "id");
+        UNIT_ASSERT_VALUES_EQUAL(output["query_text"].AsString(), EscapeC(record.GetQueryText()));
+        UNIT_ASSERT_VALUES_EQUAL(output["version"].AsString(), "2");
+        UNIT_ASSERT_VALUES_EQUAL(output["query_type"].AsString(), "QUERY_TYPE_SQL_DML");
+    }
+
+    Y_UNIT_TEST(LegacyFileAndFlattenedRow) {
+        const auto record = MakeRecord();
+        NJson::TJsonValue json;
+        json["version"] = "1.0";
+        json["query_id"] = "id";
+        json["created_at"] = "1700000000";
+        json["query_cluster"] = "local";
+        json["query_database"] = "/Root";
+        json["query_syntax"] = "1";
+        json["query_type"] = "QUERY_TYPE_SQL_DML";
+        json["query_text"] = EscapeC(record.GetQueryText());
+        json["query_plan"] = record.GetQueryPlan();
+        json["query_parameter_types"]["$x"] = Base64Encode(record.GetQueryParameterTypes().at("$x").SerializeAsString());
+        json["guc_settings"]["settings"]["ydb_user"] = "test";
+        json["table_meta_serialization_type"] = 1;
+        NJson::TJsonValue tables(NJson::JSON_ARRAY);
+        tables.AppendValue(Base64Encode(record.GetTableMetadata(0).SerializeAsString()));
+        json["table_metadata"] = NJson::WriteJson(tables, false);
+        CheckRecord(DecodeMessage(" \n" + NJson::WriteJson(json, false)));
+
+        NYT::TNode row;
+        for (const auto& [key, value] : json.GetMapSafe()) {
+            row[key] = value.GetStringRobust();
+        }
+        row["replay_message"] = NYT::TNode::CreateEntity();
+        row["_logfeller_timestamp"] = 17;
+        const auto decoded = DecodeRow(row);
+        CheckRecord(decoded);
+        UNIT_ASSERT_VALUES_EQUAL(MakeOutputRow(row, decoded)["version"].AsString(), "1.0");
+
+        json["table_meta_serialization_type"] = 2;
+        json["table_metadata"] = NJson::TJsonValue(NJson::JSON_ARRAY);
+        json["table_metadata"].AppendValue(R"({"Name":"/Root/t"})");
+        CheckRecord(DecodeMessage(NJson::WriteJson(json, false)));
+    }
+
+    Y_UNIT_TEST(InvalidAndUnsupportedMessages) {
+        auto record = MakeRecord();
+        record.SetFormatVersion(99);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(DecodeMessage(record.SerializeAsString()), yexception, "Unsupported replay format version 99");
+        record.ClearFormatVersion();
+        UNIT_ASSERT_EXCEPTION_CONTAINS(DecodeMessage(record.SerializeAsString()), yexception, "missing format version");
+        UNIT_ASSERT_EXCEPTION(DecodeMessage("{"), yexception);
+        UNIT_ASSERT_EXCEPTION(DecodeMessage(""), yexception);
+        auto data = MakeRecord().SerializeAsString();
+        data.pop_back();
+        UNIT_ASSERT_EXCEPTION(DecodeMessage(data), yexception);
+    }
+}
+
+} // namespace NQueryReplay

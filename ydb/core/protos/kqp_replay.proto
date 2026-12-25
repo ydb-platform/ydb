@@ -1,0 +1,29 @@
+syntax = "proto2";
+
+package NKikimrKqp;
+option java_package = "ru.yandex.kikimr.proto";
+
+import "ydb/core/protos/kqp.proto";
+import "ydb/public/api/protos/ydb_value.proto";
+
+// One binary record per IQueryReplayBackend::Collect call. Version 1 was JSON.
+// Keep field 1 stable across revisions. Add optional fields without bumping the
+// version. A change in semantics needs a new version and an upgrade in the reader.
+message TQueryReplay {
+    enum EVersion {
+        V2 = 2;
+    }
+    // A numeric field lets an older reader report an unrecognized version.
+    optional uint32 FormatVersion = 1;
+    optional string QueryId = 2;
+    optional uint64 CreatedAtSeconds = 3;
+    optional string QueryCluster = 4;
+    optional string QueryDatabase = 5;
+    optional EQueryType QueryType = 6;
+    optional uint32 QuerySyntax = 7;
+    optional bytes QueryText = 8; // Original bytes, without C escaping.
+    optional string QueryPlan = 9;
+    map<string, Ydb.Type> QueryParameterTypes = 10;
+    repeated TKqpTableMetadataProto TableMetadata = 11;
+    optional string SerializedGUCSettings = 12; // TGUCSettings::SerializeToString()
+}

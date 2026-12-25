@@ -180,7 +180,7 @@ namespace NKikimr::NBsController {
                 const ui32 y1 = NumDisksInDomain[domainIdx] += value;
                 const ui32 y2 = NumDisksPerDomain[domainIdx][pos.Domain] += value;
                 const ui32 y3 = NumDisksPerDomainTotal[pos.Domain] += value;
-                NumDecommittedDisksInDomain[vdisk.FailDomain] += value * decommitted;
+                NumDecommittedDisksInDomain[domainIdx] += value * decommitted;
 
                 NumDisksPerDevice[pos.Device] += value;
 

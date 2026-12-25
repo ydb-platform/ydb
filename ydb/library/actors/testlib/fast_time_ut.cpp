@@ -52,7 +52,7 @@ void CheckRescheduleTimeout(bool fast) {
         ++observed;
         return TTestActorRuntimeBase::EEventAction::RESCHEDULE;
     });
-    runtime.Send(new IEventHandle(actor, {}, new TEvValue(1)), 0, true);
+    runtime.Send(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvValue>(1)), 0, true);
     TDispatchOptions options;
     options.CustomFinalCondition = [] { return false; };
     // No simulated-time deadline: the dispatch budget must still stop the loop
@@ -93,11 +93,11 @@ Y_UNIT_TEST_SUITE(TestRuntimeFastTime) {
                 values.push_back(value);
                 times.push_back(runtime.GetCurrentTime().MilliSeconds());
                 if (value < 6) {
-                    runtime.Schedule(new IEventHandle(actor, {}, new TEvValue(value + 1)), TDuration::MilliSeconds(5));
+                    runtime.Schedule(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvValue>(value + 1)), TDuration::MilliSeconds(5));
                 }
             }));
             runtime.EnableScheduleForActor(actor);
-            runtime.Send(new IEventHandle(actor, {}, new TEvValue(1)), 0, true);
+            runtime.Send(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvValue>(1)), 0, true);
             TDispatchOptions options;
             options.CustomFinalCondition = [&] { return values.size() == 6; };
             UNIT_ASSERT(runtime.DispatchEvents(options, TDuration::Seconds(1)));
@@ -117,9 +117,9 @@ Y_UNIT_TEST_SUITE(TestRuntimeFastTime) {
             const auto actor = runtime.Register(new TReceiver([&](ui64) {
                 UNIT_ASSERT_VALUES_EQUAL(TActivationContext::Monotonic(), start + TDuration::Seconds(3));
                 TActivationContext::Schedule(TActivationContext::Monotonic() + TDuration::Seconds(2),
-                    new IEventHandle(edge, {}, new TEvValue(2)));
+                    IEventHandle::Create(edge, {}, NActors::NewEvent<TEvValue>(2)));
             }));
-            runtime.Schedule(new IEventHandle(actor, {}, new TEvValue(1)), TDuration::Seconds(3));
+            runtime.Schedule(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvValue>(1)), TDuration::Seconds(3));
             runtime.UpdateCurrentWallTime(wall);
             runtime.AdvanceCurrentTime(TDuration::Seconds(1));
             UNIT_ASSERT_VALUES_EQUAL(runtime.GetCurrentMonotonicTime(), start + TDuration::Seconds(1));
@@ -133,7 +133,7 @@ Y_UNIT_TEST_SUITE(TestRuntimeFastTime) {
         TTestActorRuntimeBase runtime;
         runtime.Initialize();
         const auto edge = runtime.AllocateEdgeActor();
-        runtime.Schedule(new IEventHandle(edge, {}, new TEvValue(1)), TDuration::Seconds(3));
+        runtime.Schedule(IEventHandle::Create(edge, {}, NActors::NewEvent<TEvValue>(1)), TDuration::Seconds(3));
         runtime.UpdateCurrentMonotonicTime(TMonotonic::Seconds(2));
         runtime.GrabEdgeEventRethrow<TEvValue>(edge);
         UNIT_ASSERT_VALUES_EQUAL(runtime.GetCurrentMonotonicTime(), TMonotonic::Seconds(3));
@@ -145,7 +145,7 @@ Y_UNIT_TEST_SUITE(TestRuntimeFastTime) {
         EnableTimers(runtime);
         runtime.Initialize();
         const auto actor = runtime.Register(new TReceiver([](ui64) { UNIT_FAIL("Quiet dispatch consumed a timer"); }));
-        runtime.Schedule(new IEventHandle(actor, {}, new TEvValue(1)), TDuration::Seconds(1));
+        runtime.Schedule(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvValue>(1)), TDuration::Seconds(1));
         runtime.SetDispatchTimeout(TDuration::MilliSeconds(20));
         TDispatchOptions options;
         options.Quiet = true;
@@ -163,7 +163,7 @@ Y_UNIT_TEST_SUITE(TestRuntimeFastTime) {
             runtime.Initialize();
             const auto actor = runtime.Register(new TReceiver([](ui64) { UNIT_FAIL("Unselected timer was delivered"); }));
             runtime.EnableScheduleForActor(actor);
-            runtime.Schedule(new IEventHandle(actor, {}, new TEvValue(1)), TDuration::Seconds(1));
+            runtime.Schedule(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvValue>(1)), TDuration::Seconds(1));
             runtime.SetScheduledEventsSelectorFunc([](TTestActorRuntimeBase&, TScheduledEventsList&, TEventsList&) {});
             runtime.SetDispatchTimeout(TDuration::MilliSeconds(30));
             TDispatchOptions options;
@@ -189,7 +189,7 @@ Y_UNIT_TEST_SUITE(TestRuntimeFastTime) {
             if (ready.wait_for(std::chrono::seconds(2)) != std::future_status::ready) return;
             // Deliberately arrive after several idle waits, with no modelled work.
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
-            system->Send(new IEventHandle(actor, {}, new TEvValue(1)));
+            system->Send(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvValue>(1)));
         });
         bool started = false;
         runtime.SetDispatchTimeout(TDuration::Seconds(2));
@@ -225,7 +225,7 @@ Y_UNIT_TEST_SUITE(TestRuntimeFastTime) {
                 values.push_back(value);
                 times.push_back(runtime.GetCurrentTime().MilliSeconds());
                 if (value == 1) {
-                    runtime.Schedule(new IEventHandle(actor, {}, new TEvValue(2)), TDuration::MilliSeconds(5));
+                    runtime.Schedule(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvValue>(2)), TDuration::MilliSeconds(5));
                 } else if (value == 2) {
                     start.set_value();
                     // Actor callbacks release the runtime mutex. Establish that
@@ -233,18 +233,18 @@ Y_UNIT_TEST_SUITE(TestRuntimeFastTime) {
                     // a real-time pause alone cannot guarantee this ordering.
                     UNIT_ASSERT(sentFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
                     sentFuture.get();
-                    runtime.Schedule(new IEventHandle(actor, {}, new TEvValue(4)), TDuration::MilliSeconds(5));
+                    runtime.Schedule(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvValue>(4)), TDuration::MilliSeconds(5));
                 }
             }));
             runtime.EnableScheduleForActor(actor);
             auto* system = runtime.GetActorSystem(0);
             auto sender = std::async(std::launch::async, [&] {
                 if (ready.wait_for(std::chrono::seconds(2)) != std::future_status::ready) return false;
-                system->Send(new IEventHandle(actor, {}, new TEvValue(3)));
+                system->Send(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvValue>(3)));
                 sent.set_value();
                 return true;
             });
-            runtime.Send(new IEventHandle(actor, {}, new TEvValue(1)), 0, true);
+            runtime.Send(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvValue>(1)), 0, true);
             TDispatchOptions options;
             options.CustomFinalCondition = [&] { return values.size() == 4; };
             UNIT_ASSERT(runtime.DispatchEvents(options, TDuration::Seconds(1)));

@@ -10,30 +10,42 @@ repository-relative name. The report and trusted config remain outside the scan.
 from __future__ import annotations
 
 import argparse
+import http.client
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from typing import NamedTuple
 
 from codecov_suites import COVERAGE_EXCLUDE_REGEXP, SUITES
 
 
 UPLOAD_TIMEOUT_SECONDS = 15 * 60
+MAX_UPLOAD_ATTEMPTS = 3
+MAX_PR_CHECK_ATTEMPTS = 3
 
 
 class UploadError(Exception):
     """An upload cannot be prepared without changing or broadening its scope."""
 
 
+class TransientPRCheckError(UploadError):
+    """A temporary GitHub failure; never permission to upload without checking."""
+
+
 def clean_environment(environ: dict[str, str]) -> dict[str, str]:
     # Git discovery must depend on cwd, not an inherited GIT_DIR/config override.
-    return {key: value for key, value in environ.items() if not key.startswith("GIT_")}
+    # Neither Git nor Codecov needs the read-only token used to check the PR.
+    return {key: value for key, value in environ.items()
+            if not key.startswith("GIT_") and key != "PR_CHECK_TOKEN"}
 
 
 def git(directory: Path, *args: str) -> subprocess.CompletedProcess:
@@ -110,9 +122,81 @@ def safe_output(text: str) -> str:
     return text.replace(token, "[REDACTED]") if token else text
 
 
-def annotation(message: str) -> None:
+def annotation(message: str, *, warning: bool = False) -> None:
     text = safe_output(message).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-    print(f"::error title=Codecov publication::{text}", flush=True)
+    level = "warning" if warning else "error"
+    print(f"::{level} title=Codecov publication::{text}", flush=True)
+
+
+class UploadResult(NamedTuple):
+    code: int
+    attempts: int
+    payload_bytes: int | None
+    reason: str
+    transient: bool = False
+
+
+def transient_failure(last_line: str, payload_bytes: int | None) -> str | None:
+    # Match the terminal error only. A CLI retry message or a filename containing
+    # "ExpiredToken" must not mask a subsequent authentication or config error.
+    if payload_bytes and "<Error><Code>ExpiredToken</Code>" in last_line:
+        return "ExpiredToken: Codecov storage rejected an expired upload URL"
+    # codecov-cli 11.3.1 wraps exhausted connection, timeout and HTTP 5xx
+    # retries in the same exception for both the initial POST and storage PUT.
+    if last_line.startswith("Exception: Request failed after too many retries. URL: https://"):
+        return "Codecov CLI exhausted its network or server error retries"
+    if re.match(r"^(?:requests\.exceptions\.(?:ReadTimeout|ConnectTimeout)|"
+                r"urllib3\.exceptions\.(?:ReadTimeoutError|ConnectTimeoutError)|ConnectionResetError):", last_line):
+        return "Codecov connection timed out or was reset"
+    return None
+
+
+def pr_is_current(number: str, head: str, timeout: float) -> bool:
+    """Check immediately before each CLI launch, including after upload backoff."""
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    token = os.environ.get("PR_CHECK_TOKEN", "")
+    if (not re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", repo) or not token
+            or not re.fullmatch(r"[1-9][0-9]*", number) or not re.fullmatch(r"[a-f0-9]{40}", head)):
+        raise UploadError("Missing or invalid PR verification inputs")
+    # Use the GitHub API directly; never follow redirects with the token.
+    connection = http.client.HTTPSConnection("api.github.com", timeout=timeout)
+    try:
+        connection.request("GET", f"/repos/{repo}/pulls/{number}", headers={
+            "User-Agent": "ydb-coverage", "Authorization": f"Bearer {token}",
+        })
+        response = connection.getresponse()
+        if response.status != 200:
+            error = TransientPRCheckError if 500 <= response.status < 600 else UploadError
+            raise error(f"Could not verify the current PR head: GitHub returned HTTP {response.status}")
+        pr = json.load(response)
+        return pr["state"] == "open" and pr["base"]["ref"] == "main" and pr["head"]["sha"] == head
+    except (ssl.SSLCertVerificationError, ValueError, KeyError, TypeError) as exc:
+        raise UploadError("Could not verify the current PR head with GitHub") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise TransientPRCheckError(f"GitHub PR head check failed: {type(exc).__name__}") from exc
+    finally:
+        connection.close()
+
+
+def check_pr_before_upload(number: str, head: str, deadline: float, uploads: int) -> UploadResult | None:
+    """Retry the GitHub read separately; only a verified current head can proceed."""
+    for check in range(1, MAX_PR_CHECK_ATTEMPTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            if not pr_is_current(number, head, timeout=min(remaining, 15)):
+                return UploadResult(0, uploads, None, "Skipped: PR closed, changed target or moved to another commit")
+            if time.monotonic() >= deadline:
+                break
+            return None
+        except TransientPRCheckError as exc:
+            delay = 2 ** check
+            if check == MAX_PR_CHECK_ATTEMPTS or time.monotonic() + delay >= deadline:
+                return UploadResult(1, uploads, None, str(exc), transient=True)
+            print(f"PR check {check}/{MAX_PR_CHECK_ATTEMPTS}: {exc}. Retrying in {delay}s.", flush=True)
+            time.sleep(delay)
+    return UploadResult(124, uploads, None, "Codecov upload budget exhausted")
 
 
 def upload(args: argparse.Namespace) -> int:
@@ -152,7 +236,36 @@ def upload(args: argparse.Namespace) -> int:
             "--network-root-folder", str(directory),
         ]
         started = time.monotonic()
-        expired = False
+        result = publish(command, directory, started + UPLOAD_TIMEOUT_SECONDS, args.verify_pr)
+        elapsed = time.monotonic() - started
+        warning = args.allow_transient_failure and result.transient
+        if result.code:
+            annotation(f"{args.suite}: coverage report is ready, but publication failed "
+                       f"after {result.attempts} attempt(s): {result.reason}. Tests were not rerun."
+                       + (" Patch coverage will use local LCOV." if warning else ""), warning=warning)
+        elif result.reason:
+            print(result.reason, flush=True)
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as stream:
+                stream.write(f"### Codecov publication: {args.suite}\n\n"
+                             f"- Sources: {len(files)} measured files; no repository-wide scan.\n"
+                             f"- LCOV: {report.stat().st_size} bytes, unchanged; file fixes enabled.\n"
+                             f"- Upload payload: {result.payload_bytes or 'not reported'} bytes.\n"
+                             f"- Attempts: {result.attempts}. Duration: {elapsed:.1f}s.\n"
+                             f"- Result: {'failed — ' + result.reason if result.code else result.reason or 'success'}.\n\n")
+        return 0 if warning else result.code
+
+
+def publish(command: list[str], directory: Path, deadline: float, verify_pr: list[str] | None = None) -> UploadResult:
+    # Start a new CLI process to request a fresh signed URL for the same report.
+    # Share one timeout across attempts, including the backoff.
+    for attempt in range(1, MAX_UPLOAD_ATTEMPTS + 1):
+        if verify_pr:
+            stopped = check_pr_before_upload(*verify_pr, deadline, attempt - 1)
+            if stopped is not None:
+                return stopped
+        last_line = ""
         payload_bytes = None
         timed_out = threading.Event()
         with subprocess.Popen(
@@ -173,12 +286,13 @@ def upload(args: argparse.Namespace) -> int:
                 stop_upload_processes()
 
             # A timeout on wait() alone cannot interrupt a blocked stdout read.
-            watchdog = threading.Timer(UPLOAD_TIMEOUT_SECONDS, expire)
+            watchdog = threading.Timer(max(0, deadline - time.monotonic()), expire)
             watchdog.daemon = True
             watchdog.start()
             try:
                 for line in process.stdout:
-                    expired = expired or "ExpiredToken" in line
+                    if line.strip():
+                        last_line = line.strip()
                     size = re.search(r"Sending upload \((\d+) bytes\)", line)
                     if size:
                         payload_bytes = int(size[1])
@@ -194,24 +308,20 @@ def upload(args: argparse.Namespace) -> int:
             finally:
                 watchdog.cancel()
                 watchdog.join()
-        elapsed = time.monotonic() - started
         if timed_out.is_set():
-            code = 124
             reason = f"Codecov CLI timed out after {UPLOAD_TIMEOUT_SECONDS:g}s; upload processes stopped"
-        else:
-            reason = "ExpiredToken: Codecov storage rejected an expired upload URL" if expired else f"CLI exit code {code}"
-        if code:
-            annotation(f"Coverage report is ready, but publication failed: {reason}. Tests were not rerun.")
-        summary = os.environ.get("GITHUB_STEP_SUMMARY")
-        if summary:
-            with open(summary, "a", encoding="utf-8") as stream:
-                stream.write(f"### Codecov publication: {args.suite}\n\n"
-                             f"- Sources: {len(files)} measured files; no repository-wide scan.\n"
-                             f"- LCOV: {report.stat().st_size} bytes, unchanged; file fixes enabled.\n"
-                             f"- Upload payload: {payload_bytes if payload_bytes is not None else 'not reported'} bytes.\n"
-                             f"- Duration: {elapsed:.1f}s.\n"
-                             f"- Result: {'failed — ' + reason if code else 'success'}.\n\n")
-        return code if code >= 0 else 128 - code
+            return UploadResult(124, attempt, payload_bytes, reason)
+        if not code:
+            return UploadResult(0, attempt, payload_bytes, "")
+        transient = transient_failure(last_line, payload_bytes) if code > 0 else None
+        if not transient:
+            return UploadResult(code if code > 0 else 128 - code, attempt, payload_bytes, f"CLI exit code {code}")
+        delay = 2 ** attempt
+        if attempt == MAX_UPLOAD_ATTEMPTS or time.monotonic() + delay >= deadline:
+            return UploadResult(code, attempt, payload_bytes, transient, transient=True)
+        print(f"Codecov attempt {attempt}/{MAX_UPLOAD_ATTEMPTS}: {transient}. "
+              f"Retrying publication only in {delay}s.", flush=True)
+        time.sleep(delay)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -222,6 +332,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path)
     parser.add_argument("--temp-dir", type=Path)
     parser.add_argument("--cli", default="codecovcli")
+    parser.add_argument("--verify-pr", nargs=2, metavar=("NUMBER", "HEAD_SHA"),
+                        help="Verify that the PR still targets main at this commit before every upload")
+    parser.add_argument("--allow-transient-failure", action="store_true",
+                        help="Warn on exhausted network retries when a PR has an independent LCOV verdict")
     parser.add_argument("upload_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     try:

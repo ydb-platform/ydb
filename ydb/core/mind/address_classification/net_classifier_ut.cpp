@@ -47,8 +47,8 @@ static TAutoPtr<IEventHandle> GetClassifierUpdate(TServer& server, const TActorI
     auto& actorSystem = *server.GetRuntime();
 
     actorSystem.Send(
-        new IEventHandle(MakeNetClassifierID(), sender,
-            new TEvNetClassifier::TEvSubscribe()
+        IEventHandle::Create(MakeNetClassifierID(), sender,
+            NActors::NewEvent<TEvNetClassifier::TEvSubscribe>()
     ));
 
     TAutoPtr<IEventHandle> handle;
@@ -140,7 +140,7 @@ Y_UNIT_TEST_SUITE(TNetClassifierTest) {
                                                  << netData.size() << "\r\n\r\n" << netData;
         NHttp::THttpOutgoingResponsePtr httpResponse = request->Request->CreateResponseString(content);
 
-        return new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(httpResponse);
+        return NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(httpResponse);
     }
 
     Y_UNIT_TEST(TestInitFromRemoteSource) {
@@ -168,11 +168,11 @@ Y_UNIT_TEST_SUITE(TNetClassifierTest) {
         NActors::TActorId proxyId = actorSystem.Register(proxy);
 
         actorSystem.Send(
-            new NActors::IEventHandle(proxyId, TActorId(), new NHttp::TEvHttpProxy::TEvAddListeningPort(netDataSourcePort)), 0, true
+            NActors::IEventHandle::Create(proxyId, TActorId(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(netDataSourcePort)), 0, true
         );
 
         NActors::TActorId serverId = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(new NActors::IEventHandle(proxyId, serverId, new NHttp::TEvHttpProxy::TEvRegisterHandler(uri, serverId)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::Create(proxyId, serverId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>(uri, serverId)), 0, true);
 
         const TActorId sender = cleverServer.GetRuntime()->AllocateEdgeActor();
 

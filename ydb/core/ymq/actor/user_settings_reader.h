@@ -30,13 +30,11 @@ private:
 
     STATEFN(StateFunc);
     void HandleWakeup(TEvWakeup::TPtr& ev);
-    void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev);
+    void HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev);
 
     void StartReading();
     void NextRequest();
-    void OnUserSettingsRead(const TSqsEvents::TEvExecuted::TRecord& record);
-    void CompileRequest();
-    void OnRequestCompiled(const TSqsEvents::TEvExecuted::TRecord& record);
+    void OnUserSettingsRead(const NKikimrKqp::TEvQueryResponse& record);
     void ScheduleNextUpdate();
     void FinishScan();
     void CompareUserSettings(const TString& userName, const TSettingsPtr& oldSettings, const TSettingsPtr& newSettings);
@@ -44,8 +42,6 @@ private:
     void OnAddUserSettings(const TString& userName, const TSettingsPtr& currentSettings);
 
 private:
-    TString CompiledQuery;
-
     TIntrusivePtr<TTransactionCounters> TransactionCounters;
     TString CurrentUser;
     TString CurrentName;

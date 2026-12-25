@@ -4,6 +4,48 @@ The workload exercises streaming queries and validates their output. Optional
 streamlookup join (SLJ) probes run alongside the existing windowed workload and
 look up **local YDB tables**. Deprecated generic lookup sources are excluded.
 
+## Topic workloads
+
+Run the streaming binary with either `--exactly-once` or `--read-from`.
+Both accept `--endpoint`, `--database`, `--path`, `--duration` and
+`--partitions-count`. Pass `--mon-endpoint` for each execution node to
+verify checkpoint progress. Each workload creates its own objects under a
+fresh path and removes them on exit. Long runs repeat in five-minute
+intervals to bound the number of message IDs held in memory.
+
+## Exactly-once topic writes
+
+`tests/test_exactly_once.py` runs `--exactly-once` with four partitions.
+Enable exactly-once topic writes and deferred publication on the cluster.
+Supply the writer token through `YDB_ACCESS_TOKEN_CREDENTIALS`.
+
+The producer keeps writing numbered messages while the workload stops and
+resumes the query. Each recovery must deliver the backlog and complete a
+new checkpoint. After the final batch the workload waits for two more
+checkpoints, checks for unfinished publications belonging to the query and
+compares both topics' end offsets with the acknowledged count. This catches
+trailing duplicates while allowing SDK redelivery.
+
+## READ_FROM under load
+
+`tests/test_read_from.py` runs `--read-from` with three
+queries against one four-partition topic. Two use named consumers, one reading
+directly and one through a shared external source. The third reads locally
+without a consumer. The producer keeps writing across all four phases.
+
+1. Start with `LATEST`. Skip both committed and uncommitted history and require
+   every message acknowledged after all readers start.
+2. Commit both consumers to the end of each partition. Rewind to a timestamp
+   between two batches and check the exact range of replayed IDs.
+3. Stop and resume without `READ_FROM`. Check delivery across the restart,
+   including writes while stopped, and reject replay of the checkpointed prefix.
+4. Advance the consumers again. Replay the entire input using `EARLIEST` and
+   a relative timestamp predating the test, then drain the final writes.
+
+Each phase checks every input partition and checkpoint progress for all three
+queries. The test counts duplicates separately to allow at-least-once delivery.
+`stress_default_duration` sets the total sampling time across the four phases.
+
 ## SLJ coverage
 
 The probes use a small named scenario matrix rather than all combinations:

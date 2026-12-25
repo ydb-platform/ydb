@@ -7,14 +7,13 @@
 #include <ydb/core/ymq/base/query_id.h>
 #include <ydb/core/ymq/base/queue_path.h>
 
-#include <yql/essentials/minikql/aligned_page_pool.h>
-
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
 #include <util/system/spinlock.h>
 #include <util/generic/hash.h>
 
 #include <atomic>
+#include <memory>
 #include <utility>
 
 namespace NKikimr::NSQS {
@@ -444,9 +443,6 @@ struct TTransactionCounters : public TAtomicRefCount<TTransactionCounters> {
     // Query types are declared in ydb/core/ymq/base/query_id.h.
     TQueryTypeCounters QueryTypeCounters[EQueryId::QUERY_VECTOR_SIZE];
 
-    std::shared_ptr<TAlignedPagePoolCounters> AllocPoolCounters; // counters for kikimr core.
-
-    TLazyCachedCounter CompileQueryCount; // Compiles count.
     TLazyCachedCounter TransactionsCount; // Transactions processed.
     TLazyCachedCounter TransactionsInfly; // Current transactions count inflight.
     TLazyCachedCounter TransactionRetryTimeouts; // Count of times when we got temporary error from transaction, but can't retry, because there is no time left.
@@ -458,8 +454,7 @@ struct TTransactionCounters : public TAtomicRefCount<TTransactionCounters> {
     void SetAggregatedParent(const TIntrusivePtr<TTransactionCounters>& parent);
 
 public:
-    void Init(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& rootCounters,
-        std::shared_ptr<TAlignedPagePoolCounters> poolCounters, bool forQueue);
+    void Init(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& rootCounters, bool forQueue);
 };
 
 // Amazon status codes.
@@ -500,7 +495,6 @@ struct TUserCounters : public TAtomicRefCount<TUserCounters> {
         TLazyCachedCounter CreateAccountOnTheFly_Errors; // Account that were failed to create on the fly (Yandex Cloud mode).
 
         void Init(const TIntrusivePtrCntrCouple& userCounters,
-                  const std::shared_ptr<TAlignedPagePoolCounters>& allocPoolCounters,
                   const NKikimrConfig::TSqsConfig& cfg);
         void SetAggregatedParent(TDetailedCounters* parent);
     };
@@ -523,7 +517,7 @@ struct TUserCounters : public TAtomicRefCount<TUserCounters> {
     TUserCounters(
             const NKikimrConfig::TSqsConfig& cfg, const TIntrusivePtr<::NMonitoring::TDynamicCounters>& sqsCoreCounters,
             const TIntrusivePtr<::NMonitoring::TDynamicCounters>& ymqRootCounters,
-            const std::shared_ptr<TAlignedPagePoolCounters>& allocPoolCounters, const TString& userName,
+            const TString& userName,
             const TIntrusivePtr<TUserCounters>& aggregatedParent,
             bool isAggregatedCounters = false
     )
@@ -533,7 +527,7 @@ struct TUserCounters : public TAtomicRefCount<TUserCounters> {
         , AggregatedParent(aggregatedParent)
         , IsAggregatedCounters(isAggregatedCounters)
     {
-        InitCounters(userName, allocPoolCounters);
+        InitCounters(userName);
     }
 
     TIntrusivePtr<TQueueCounters> CreateQueueCounters(const TString& queueName, const TString& folderId, bool insertCounters);
@@ -568,7 +562,7 @@ struct TUserCounters : public TAtomicRefCount<TUserCounters> {
     }
 
 private:
-    void InitCounters(const TString& userName, const std::shared_ptr<TAlignedPagePoolCounters>& allocPoolCounters);
+    void InitCounters(const TString& userName);
     TIntrusivePtr<TQueueCounters> CreateQueueCountersImpl(const TString& queueName, const TString& folderId, bool insertCounters, bool aggregated = false);
 
     friend struct TQueueCounters;
@@ -658,8 +652,7 @@ struct TQueueCounters : public TAtomicRefCount<TQueueCounters> {
 
         TLazyCachedHistogram ReceiveMessageImmediate_Duration; // Time for receive message request that was processed with only one attempt (without wait or try many shards). Histogram with buckets for durations (== 18 counters).
 
-        void Init(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& queueCounters,
-            const std::shared_ptr<TAlignedPagePoolCounters>& allocPoolCounters, bool forLeaderNode);
+        void Init(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& queueCounters, bool forLeaderNode);
         void SetAggregatedParent(TDetailedCounters* parent);
     };
 
@@ -732,7 +725,6 @@ private:
     std::shared_ptr<std::atomic<ui64>> ShowDetailedCountersDeadline = std::make_shared<std::atomic<ui64>>(0ul); // TInstant value
     std::shared_ptr<std::atomic<ui64>> UserShowDetailedCountersDeadline;
     TDetailedCounters DetailedCounters;
-    std::shared_ptr<TAlignedPagePoolCounters> AllocPoolCounters; // Transaction counters for kikimr core.
     TIntrusivePtr<TQueueCounters> AggregatedParent;
 };
 

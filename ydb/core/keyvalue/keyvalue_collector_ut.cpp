@@ -86,7 +86,7 @@ public:
     }
 
     void Send(IEventBase *ev, ui64 cookie = 0) {
-        Runtime->Send(new IEventHandle(CollectorId, Sender, ev, 0, cookie));
+        Runtime->Send(IEventHandle::Create(CollectorId, Sender, ev, 0, cookie));
     }
 
     TActorId GetTabletActorId() {
@@ -142,7 +142,7 @@ Y_UNIT_TEST(TestKeyValueCollectorEmpty) {
         auto collect = context.GrabEvent<TEvBlobStorage::TEvCollectGarbage>(handle);
         UNIT_ASSERT(collect);
 
-        context.Send(new TEvBlobStorage::TEvCollectGarbageResult(NKikimrProto::OK, collect->TabletId,
+        context.Send(NActors::NewEvent<TEvBlobStorage::TEvCollectGarbageResult>(NKikimrProto::OK, collect->TabletId,
                     collect->RecordGeneration, collect->PerGenerationCounter, collect->Channel), handle->Cookie);
     }
 
@@ -177,7 +177,7 @@ Y_UNIT_TEST(TestKeyValueCollectorSingle) {
             UNIT_ASSERT(!collect->Keep.Get());
         }
 
-        context.Send(new TEvBlobStorage::TEvCollectGarbageResult(NKikimrProto::OK, collect->TabletId,
+        context.Send(NActors::NewEvent<TEvBlobStorage::TEvCollectGarbageResult>(NKikimrProto::OK, collect->TabletId,
                     collect->RecordGeneration, collect->PerGenerationCounter, collect->Channel), handle->Cookie);
     }
     UNIT_ASSERT(erased == 1);
@@ -208,17 +208,17 @@ Y_UNIT_TEST(TestKeyValueCollectorSingleWithOneError) {
             UNIT_ASSERT(*collect->Keep == keep);
             if (flag) {
                 context.AllowSchedule(handle->Sender);
-                context.Send(new TEvBlobStorage::TEvCollectGarbageResult(NKikimrProto::ERROR, collect->TabletId,
+                context.Send(NActors::NewEvent<TEvBlobStorage::TEvCollectGarbageResult>(NKikimrProto::ERROR, collect->TabletId,
                         collect->RecordGeneration, collect->PerGenerationCounter, collect->Channel), handle->Cookie);
             } else {
-                context.Send(new TEvBlobStorage::TEvCollectGarbageResult(NKikimrProto::OK, collect->TabletId,
+                context.Send(NActors::NewEvent<TEvBlobStorage::TEvCollectGarbageResult>(NKikimrProto::OK, collect->TabletId,
                         collect->RecordGeneration, collect->PerGenerationCounter, collect->Channel), handle->Cookie);
                 ++erased;
             }
             flag = false;
         } else {
             UNIT_ASSERT(!collect->Keep);
-            context.Send(new TEvBlobStorage::TEvCollectGarbageResult(NKikimrProto::OK, collect->TabletId,
+            context.Send(NActors::NewEvent<TEvBlobStorage::TEvCollectGarbageResult>(NKikimrProto::OK, collect->TabletId,
                     collect->RecordGeneration, collect->PerGenerationCounter, collect->Channel), handle->Cookie);
         }
     }
@@ -261,7 +261,7 @@ Y_UNIT_TEST(TestKeyValueCollectorMultiple) {
         UNIT_ASSERT(collect);
         if (collect->DoNotKeep && collect->DoNotKeep->size()) {
             context.AllowSchedule(handle->Sender);
-            context.Send(new TEvBlobStorage::TEvCollectGarbageResult(NKikimrProto::ERROR, collect->TabletId,
+            context.Send(NActors::NewEvent<TEvBlobStorage::TEvCollectGarbageResult>(NKikimrProto::ERROR, collect->TabletId,
                     collect->RecordGeneration, collect->PerGenerationCounter, collect->Channel), handle->Cookie);
             collect = context.GrabEvent<TEvBlobStorage::TEvCollectGarbage>(handle);
         }
@@ -281,7 +281,7 @@ Y_UNIT_TEST(TestKeyValueCollectorMultiple) {
             UNIT_ASSERT(!collect->DoNotKeep.Get());
         }
 
-        context.Send(new TEvBlobStorage::TEvCollectGarbageResult(NKikimrProto::OK, collect->TabletId,
+        context.Send(NActors::NewEvent<TEvBlobStorage::TEvCollectGarbageResult>(NKikimrProto::OK, collect->TabletId,
                     collect->RecordGeneration, collect->PerGenerationCounter, collect->Channel), handle->Cookie);
     }
     UNIT_ASSERT(erased == 8);
@@ -318,7 +318,7 @@ Y_UNIT_TEST(TestKeyValueCollectorMany) {
         UNIT_ASSERT(collect);
         const TFlagCounts counts(collect->Keep ? collect->Keep->size() : 0, collect->DoNotKeep ? collect->DoNotKeep->size() : 0);
         (handle->Recipient == chunkedProxy ? chunkedMessages : smallMessages).push_back(counts);
-        context.Send(new TEvBlobStorage::TEvCollectGarbageResult(NKikimrProto::OK, collect->TabletId,
+        context.Send(NActors::NewEvent<TEvBlobStorage::TEvCollectGarbageResult>(NKikimrProto::OK, collect->TabletId,
                     collect->RecordGeneration, collect->PerGenerationCounter, collect->Channel), handle->Cookie);
     }
 
@@ -379,7 +379,7 @@ void TestChunkedCollect(ui32 failedMessageIndex) {
         UNIT_ASSERT_VALUES_EQUAL(collect->CollectStep, 100);
 
         auto reply = [&](NKikimrProto::EReplyStatus status) {
-            context.Send(new TEvBlobStorage::TEvCollectGarbageResult(status, collect->TabletId,
+            context.Send(NActors::NewEvent<TEvBlobStorage::TEvCollectGarbageResult>(status, collect->TabletId,
                     collect->RecordGeneration, collect->PerGenerationCounter, collect->Channel), handle->Cookie);
         };
 
@@ -467,7 +467,7 @@ Y_UNIT_TEST(TestKeyValueCollectorExactlyOneChunk) {
         } else {
             UNIT_ASSERT(!collect->Keep);
         }
-        context.Send(new TEvBlobStorage::TEvCollectGarbageResult(NKikimrProto::OK, collect->TabletId,
+        context.Send(NActors::NewEvent<TEvBlobStorage::TEvCollectGarbageResult>(NKikimrProto::OK, collect->TabletId,
                     collect->RecordGeneration, collect->PerGenerationCounter, collect->Channel), handle->Cookie);
     }
     UNIT_ASSERT_VALUES_EQUAL(dataMessages, 1);
@@ -516,7 +516,7 @@ Y_UNIT_TEST(TestKeyValueCollectorDoNotKeepOnly) {
     UNIT_ASSERT_VALUES_EQUAL(held.size(), chunkCount);
     for (size_t idx = held.size(); idx-- > 0;) {
         const auto* collect = held[idx]->Get<TEvBlobStorage::TEvCollectGarbage>();
-        context.Send(new TEvBlobStorage::TEvCollectGarbageResult(NKikimrProto::OK, collect->TabletId,
+        context.Send(NActors::NewEvent<TEvBlobStorage::TEvCollectGarbageResult>(NKikimrProto::OK, collect->TabletId,
                     collect->RecordGeneration, collect->PerGenerationCounter, collect->Channel), held[idx]->Cookie);
     }
 
@@ -537,7 +537,7 @@ TVector<TLogoBlobID> MakeBlobIds(ui32 generation, ui32 channel, ui32 count) {
 
 void ReplyToCollect(TContext& context, const TEvBlobStorage::TEvCollectGarbage* collect, const TAutoPtr<IEventHandle>& handle,
         NKikimrProto::EReplyStatus status) {
-    context.Send(new TEvBlobStorage::TEvCollectGarbageResult(status, collect->TabletId,
+    context.Send(NActors::NewEvent<TEvBlobStorage::TEvCollectGarbageResult>(status, collect->TabletId,
                 collect->RecordGeneration, collect->PerGenerationCounter, collect->Channel), handle->Cookie);
 }
 

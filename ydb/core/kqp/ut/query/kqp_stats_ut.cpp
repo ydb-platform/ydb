@@ -138,7 +138,7 @@ Y_UNIT_TEST_TWIN(CompilationCacheHitMissCounters, CompileCacheV2) {
                     bool split = false, TInstant deadline = TInstant::Max()) {
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin", text,
             TKqpQuerySettings(type), nullptr, *gucSettings);
-        runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvCompileRequest(
+        runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(
             token, "", Nothing(), std::move(query), true, false, deadline, nullptr, gucSettings,
             Nothing(), std::make_shared<std::atomic<bool>>(true), context, NLWTrace::TOrbit(), tempTables, false, split)));
     };
@@ -167,7 +167,7 @@ Y_UNIT_TEST_TWIN(CompilationCacheHitMissCounters, CompileCacheV2) {
 
     // Recompile bypasses the cache and is neither a hit nor a miss.
     auto recompile = [&](const TMaybe<TKqpQueryId>& query, bool disablePgCompatibility) {
-        runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvRecompileRequest(token, "", uid, query, false,
+        runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvRecompileRequest>(token, "", uid, query, false,
             TInstant::Max(), nullptr, gucSettings, Nothing(), std::make_shared<std::atomic<bool>>(true), context,
             NLWTrace::TOrbit(), nullptr, false, nullptr, nullptr, false, false, disablePgCompatibility)));
         auto response = receive();
@@ -194,7 +194,7 @@ Y_UNIT_TEST_TWIN(CompilationCacheHitMissCounters, CompileCacheV2) {
     flags.SetDisablePgCompatibility(true);
     appData.UpdateRuntimeFlags(flags);
     auto sendByUid = [&](const TString& cachedUid) {
-        runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvCompileRequest(token, "", cachedUid, Nothing(), true, false,
+        runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(token, "", cachedUid, Nothing(), true, false,
             TInstant::Max(), nullptr, gucSettings, Nothing(), std::make_shared<std::atomic<bool>>(true), context)));
     };
     {
@@ -288,22 +288,22 @@ public:
     void Prepare(const TActorId& sender, const TString& text) {
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin", text,
             TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_DML), nullptr, *GucSettings);
-        Send(sender, new TEvKqp::TEvCompileRequest(Token, "", Nothing(), std::move(query), true, true,
+        Send(sender, NActors::NewEvent<TEvKqp::TEvCompileRequest>(Token, "", Nothing(), std::move(query), true, true,
             TInstant::Max(), nullptr, GucSettings, Nothing(), std::make_shared<std::atomic<bool>>(true), Context));
     }
 
     void CompileByUid(const TString& uid) {
-        Send(Edge, new TEvKqp::TEvCompileRequest(Token, "", uid, Nothing(), true, false,
+        Send(Edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(Token, "", uid, Nothing(), true, false,
             TInstant::Max(), nullptr, GucSettings, Nothing(), std::make_shared<std::atomic<bool>>(true), Context));
     }
 
     void Recompile(const TActorId& sender, const TString& uid) {
-        Send(sender, new TEvKqp::TEvRecompileRequest(Token, "", uid, Nothing(), false,
+        Send(sender, NActors::NewEvent<TEvKqp::TEvRecompileRequest>(Token, "", uid, Nothing(), false,
             TInstant::Max(), nullptr, GucSettings, Nothing(), std::make_shared<std::atomic<bool>>(true), Context));
     }
 
     void Invalidate(const TKqpCompileResult::TConstPtr& plan) {
-        Send(Edge, new TEvKqp::TEvCompileInvalidateRequest(plan->Uid, plan, nullptr));
+        Send(Edge, NActors::NewEvent<TEvKqp::TEvCompileInvalidateRequest>(plan->Uid, plan, nullptr));
     }
 
     TEvKqp::TEvCompileResponse::TPtr Receive(const TActorId& recipient, Ydb::StatusIds::StatusCode expected = Ydb::StatusIds::SUCCESS) {
@@ -320,7 +320,7 @@ public:
 
 private:
     void Send(const TActorId& sender, NActors::IEventBase* event) {
-        Runtime.Send(new IEventHandle(Service, sender, event));
+        Runtime.Send(IEventHandle::Create(Service, sender, event));
     }
 
     TIntrusiveConstPtr<NACLib::TUserToken> Token = new NACLib::TUserToken("root@builtin", {});
@@ -440,7 +440,7 @@ Y_UNIT_TEST_TWIN(PathAliasesInvalidateCompilationCache, CompileCacheV2) {
     auto compile = [&](const TString& expectedPath, bool fromCache) {
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
             "SELECT Key FROM `/Alias/KeyValue`;", TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_DML), nullptr, *gucSettings);
-        runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvCompileRequest(
+        runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(
             token, "", Nothing(), std::move(query), true, false, TInstant::Max(), nullptr, gucSettings,
             Nothing(), std::make_shared<std::atomic<bool>>(true), context)));
         auto response = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(edge, TDuration::Seconds(30));
@@ -501,12 +501,12 @@ Y_UNIT_TEST_TWIN(InFlightCompileResultDroppedFromCacheOnConfigChange, CompileCac
     };
     auto send = [&](const TString& text, bool prepare = false, TInstant deadline = TInstant::Max()) {
         TMaybe<TKqpQueryId> query = makeQuery(text);
-        runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvCompileRequest(
+        runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(
             token, "", Nothing(), std::move(query), true, prepare, deadline, nullptr, gucSettings,
             Nothing(), std::make_shared<std::atomic<bool>>(true), context)));
     };
     auto recompile = [&](const TString& uid) {
-        runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvRecompileRequest(
+        runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvRecompileRequest>(
             token, "", uid, Nothing(), /*isQueryActionPrepare=*/false, TInstant::Max(), nullptr, gucSettings,
             Nothing(), std::make_shared<std::atomic<bool>>(true), context)));
     };
@@ -597,7 +597,7 @@ Y_UNIT_TEST_TWIN(InFlightCompileResultDroppedFromCacheOnConfigChange, CompileCac
     invalidateCache();
     runtime.Send(blockedCompile.Release());
     const TString preparedUid = receive(false)->Get()->CompileResult->Uid;
-    runtime.Send(new IEventHandle(service, edge, new TEvKqp::TEvCompileRequest(
+    runtime.Send(IEventHandle::Create(service, edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(
         token, "", preparedUid, Nothing(), true, false, TInstant::Max(), nullptr, gucSettings,
         Nothing(), std::make_shared<std::atomic<bool>>(true), context)));
     auto execute = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(edge, TDuration::Seconds(30));

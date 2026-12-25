@@ -43,7 +43,8 @@ struct THttpStatus {
     static const inline TString NOT_FOUND = "404 Not Found";
 };
 
-NMon::TEvRemoteBinaryInfoRes* MakeRawHttpEvent(const TString& status, const TString& content);
+NMon::TEvRemoteBinaryInfoRes* MakeRawHttpEvent(const TString& status, const TString& content,
+    TStringBuf contentType = "application/json");
 
 }
 }

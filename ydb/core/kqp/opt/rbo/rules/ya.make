@@ -5,13 +5,15 @@ SRCS(
     eliminate_zero_limit.cpp
     expand_insert_revert.cpp
     expand_replicate.cpp
+    fuse_column_read.cpp
     inline_join_filters.cpp
     materialize_join_key_casts.cpp
     kqp_rbo_index_selection.cpp
     propagate_topsort_through_stage.cpp
     pull_up_map_over_cbo.cpp
     push_map_elements_through_input.cpp
-    share_row_reads.cpp
+    share_table_reads.cpp
+    simplify_join_filters.cpp
 )
 
 JOIN_SRCS(
@@ -101,6 +103,7 @@ JOIN_SRCS(
 
 PEERDIR(
     ydb/core/kqp/opt/peephole
+    ydb/core/kqp/opt/physical
     ydb/core/kqp/opt/cbo
     ydb/core/kqp/opt/cbo/solver
 )

@@ -199,7 +199,7 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 currentStageBody = stageBodies.at(opStageId);
             }
 
-            // On a shared read, transform just this port before sending its rows over the channel.
+            // On a shared read, transform just this output before sending its rows over the channel.
             const auto transformOutput = [&](auto&& transform) {
                 if (!currentStageBody) {
                     currentStageBody = NPhysicalConvertionUtils::TStageBody::Narrow(makeStageInput(*op));
@@ -211,7 +211,17 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
             };
 
             if (op->Kind == EOperator::Replicate) {
-                auto& replicate = CastOperator<TOpReplicate>(*op).GetReplicate();
+                auto& replicateOutput = CastOperator<TOpReplicate>(*op);
+                auto& replicate = replicateOutput.GetReplicate();
+                if (IsMaterializedReplicateOutput(replicateOutput)) {
+                    if (opStageId == *replicateOutput.GetInput()->Props.StageId) {
+                        continue;
+                    }
+                    stageBodies[opStageId] = NPhysicalConvertionUtils::TStageBody::Narrow(
+                        NPhysicalConvertionUtils::BuildReplicateOutput(makeStageInput(replicateOutput), replicateOutput, names, ctx));
+                    stagePos[opStageId] = op->Pos;
+                    continue;
+                }
                 if (!builtReplicates.insert(&replicate).second) {
                     continue;
                 }
@@ -291,8 +301,16 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 auto& join = CastOperator<TOpJoin>(*op);
                 Y_ENSURE(join.Props.UseBlockHashJoin.has_value(), "Physical join implementation has not been selected");
 
-                const auto leftInput = makeStageInput(*op);
-                const auto rightInput = makeStageInput(*op, 1);
+                auto leftInput = join.GetLeftInput()->Props.StageId == opStageId
+                    ? currentStageBody.AsNarrow(ctx) : makeStageInput(*op);
+                if (IsMaterializedReplicateOutput(*join.GetLeftInput())) {
+                    auto& replicateOutput = CastOperator<TOpReplicate>(*join.GetLeftInput());
+                    if (!replicateOutput.IsPrimary()) {
+                        leftInput = NPhysicalConvertionUtils::BuildReplicateOutput(leftInput, replicateOutput, names, ctx);
+                    }
+                }
+                const auto rightInput = join.GetRightInput()->Props.StageId == opStageId
+                    ? currentStageBody.AsNarrow(ctx) : makeStageInput(*op, 1);
                 currentStageBody = Build<TPhysicalJoinBuilder>(join, ctx, op->Pos, names, leftInput, rightInput, *join.Props.UseBlockHashJoin, rboCtx.TypeCtx);
 
                 stageBodies[opStageId] = currentStageBody;

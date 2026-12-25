@@ -17,6 +17,7 @@
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include "upload_workload_manager.h"
+#include <ydb/core/tx/data_events/common/error_codes.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/upload_rows_counters.h>
@@ -37,6 +38,7 @@
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
 #include <yql/essentials/public/issue/protos/issue_id.pb.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 
 #include <boost/container_hash/hash_fwd.hpp>
 #include <util/generic/size_literals.h>
@@ -202,6 +204,7 @@ protected:
     bool AllowWriteToIndexImplTable = false;
     bool DisableChangeCollection = false;
     bool DiskQuotaExceeded = false;
+    std::optional<bool> StorageSpaceExhausted;
     bool UpsertIfExists = false;
 
     TBackoff Backoff = TBackoff(5, TDuration::Seconds(1), TDuration::Seconds(15));
@@ -227,6 +230,7 @@ public:
                              TIntrusivePtr<NACLib::TUserContext> userCtx,
                              TDuration timeout = TDuration::Max(),
                              bool diskQuotaExceeded = false,
+                             std::optional<bool> storageSpaceExhausted = std::nullopt,
                              NWilson::TSpan span = {})
         : TBase()
         , UserCtx(userCtx)
@@ -236,6 +240,7 @@ public:
         , Status(Ydb::StatusIds::SUCCESS)
         , UploadCountersGuard(UploadCounters.BuildGuard(TMonotonic::Now()))
         , DiskQuotaExceeded(diskQuotaExceeded)
+        , StorageSpaceExhausted(storageSpaceExhausted)
         , Rows(std::move(rows))
         , Span(std::move(span))
     {}
@@ -245,7 +250,7 @@ public:
         OnBeforeStart(ctx);
         AuditContextStart();
         TimeoutTimerActorId = CreateLongTimer(ctx, Timeout,
-            new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup(static_cast<ui64>(EWakeupTags::Timeout))));
+            IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvents::TEvWakeup>(static_cast<ui64>(EWakeupTags::Timeout))));
         ResolveTable(GetTable(), ctx);
     }
 
@@ -254,10 +259,10 @@ public:
         for (auto& pr : ShardUploadRetryStates) {
             if (pr.second.SentOverloadSeqNo) {
                 auto* msg = new TEvDataShard::TEvOverloadUnsubscribe(pr.second.SentOverloadSeqNo);
-                ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvForward(msg, pr.first, false), 0, 0, Span.GetTraceId());
+                ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(msg, pr.first, false), 0, 0, Span.GetTraceId());
             }
         }
-        ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvUnlink(0), 0, 0, Span.GetTraceId());
+        ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0), 0, 0, Span.GetTraceId());
         if (TimeoutTimerActorId) {
             ctx.Send(TimeoutTimerActorId, new TEvents::TEvPoisonPill());
         }
@@ -752,7 +757,7 @@ private:
         entry.SyncVersion = true;
         entry.ShowPrivatePath = AllowWriteToPrivateTable;
         request->ResultSet.emplace_back(entry);
-        ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySet(request), 0, 0, Span.GetTraceId());
+        ctx.Send(SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request), 0, 0, Span.GetTraceId());
 
         TBase::Become(&TThis::StateWaitResolveTable);
     }
@@ -822,10 +827,17 @@ private:
                                       "cannot perform writes: disabled by config"),
                 ctx);
         }
-        if (IsColumnTable() && DiskQuotaExceeded) {
-            return ReplyWithError(TUploadStatus(Ydb::StatusIds::UNAVAILABLE, TUploadStatus::ECustomSubcode::DISK_QUOTA_EXCEEDED,
-                                      "cannot perform writes: database is out of disk space"),
-                ctx);
+        if (IsColumnTable() && (DiskQuotaExceeded || StorageSpaceExhausted.value_or(false))) {
+            if (!StorageSpaceExhausted.has_value()) {
+                return ReplyWithError(TUploadStatus(Ydb::StatusIds::UNAVAILABLE, TUploadStatus::ECustomSubcode::DISK_QUOTA_EXCEEDED,
+                    "cannot perform writes: database is out of disk space"), ctx);
+            }
+            namespace NError = NEvWrite::NErrorCodes;
+            const auto subcode = DiskQuotaExceeded ? TUploadStatus::ECustomSubcode::DISK_QUOTA_EXCEEDED
+                                                   : TUploadStatus::ECustomSubcode::STORAGE_SPACE_EXHAUSTED;
+            const TUploadStatus status(Ydb::StatusIds::UNAVAILABLE, subcode,
+                NError::DatabaseSpaceErrorMessage(DiskQuotaExceeded, *StorageSpaceExhausted));
+            return ReplyWithError(status, ctx, NError::DatabaseSpaceIssues(DiskQuotaExceeded, *StorageSpaceExhausted));
         }
 
         TString errorMessage;
@@ -1231,7 +1243,7 @@ private:
         request->DatabaseName = GetDatabase();
         request->ResultSet.emplace_back(std::move(keyRange));
 
-        TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> resolveReq(new TEvTxProxySchemeCache::TEvResolveKeySet(request));
+        TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> resolveReq(NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request));
         ctx.Send(SchemeCache, resolveReq.Release(), 0, 0, Span.GetTraceId());
 
         TBase::Become(&TThis::StateWaitResolveShards);
@@ -1439,7 +1451,7 @@ private:
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr &ev, const TActorContext &ctx) {
-        ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(GetKeyRange()->TableId, TActorId()), 0, 0, Span.GetTraceId());
+        ctx.Send(SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvInvalidateTable>(GetKeyRange()->TableId, TActorId()), 0, 0, Span.GetTraceId());
 
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Failed to connect to shard",
             {"selfId", ctx.SelfID},
@@ -1502,16 +1514,24 @@ private:
             }
 
             if (!ev->Get()->IsRetriableError() || !Backoff.HasMore()) {
-                return ReplyWithError(
-                    TUploadStatus(static_cast<NKikimrTxDataShard::TError::EKind>(shardResponse.GetStatus()),
-                    shardResponse.GetErrorDescription()), ctx);
+                const auto kind = static_cast<NKikimrTxDataShard::TError::EKind>(shardResponse.GetStatus());
+                const TUploadStatus status(kind, shardResponse.GetErrorDescription());
+                if (shardResponse.IssuesSize()) {
+                    NYql::TIssues issues;
+                    NYql::IssuesFromMessage(shardResponse.GetIssues(), issues);
+                    return ReplyWithError(status, ctx, issues);
+                }
+                if (kind == NKikimrTxDataShard::TError::DATABASE_STORAGE_SPACE_EXHAUSTED) {
+                    return ReplyWithError(status, ctx, NEvWrite::NErrorCodes::DatabaseSpaceIssues(false, true));
+                }
+                return ReplyWithError(status, ctx);
             }
 
-            ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(GetKeyRange()->TableId, TActorId()), 0, 0, Span.GetTraceId());
+            ctx.Send(SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvInvalidateTable>(GetKeyRange()->TableId, TActorId()), 0, 0, Span.GetTraceId());
         }
 
         // Notify the cache that we are done with the pipe
-        ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvUnlink(shardId), 0, 0, Span.GetTraceId());
+        ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(shardId), 0, 0, Span.GetTraceId());
 
         ShardRepliesLeft.erase(shardId);
 
@@ -1533,7 +1553,7 @@ private:
     }
 
     void DoRetry(const NActors::TActorContext& ctx) {
-        ctx.Schedule(Backoff.Next(), new TEvents::TEvWakeup(static_cast<ui64>(EWakeupTags::Retry)));
+        ctx.Schedule(Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>(static_cast<ui64>(EWakeupTags::Retry)));
         TBase::Become(&TThis::StateDoRetry);
     }
 
@@ -1610,11 +1630,19 @@ private:
 
     void ReplyWithError(const TUploadStatus& status, const TActorContext& ctx,
                         NYql::TIssueCode issueCode = NYql::TIssuesIds::DEFAULT_ERROR) {
+        NYql::TIssue issue(LogPrefix() << status.GetErrorMessage());
+        issue.SetCode(issueCode, NYql::TSeverityIds::S_ERROR);
+        ReplyWithError(status, ctx, {issue});
+    }
+
+    void ReplyWithError(const TUploadStatus& status, const TActorContext& ctx, const NYql::TIssues& issues) {
         YDB_LOG_VERIFY(status.GetCode() != Ydb::StatusIds::SUCCESS);
         YDB_LOG_NOTICE_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Error",
             {"logPrefix", LogPrefix()},
             {"error", status.GetErrorMessage()});
-        RaiseIssue(NYql::TIssue(LogPrefix() << status.GetErrorMessage()).SetCode(issueCode, NYql::TSeverityIds::S_ERROR));
+        for (const auto& issue : issues) {
+            RaiseIssue(issue);
+        }
         ReplyWithResult(status, ctx);
     }
 

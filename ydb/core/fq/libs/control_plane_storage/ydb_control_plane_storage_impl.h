@@ -896,7 +896,7 @@ public:
                 str << Endl;
             }
         }
-        Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+        Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
     }
 
     /*

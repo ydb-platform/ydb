@@ -10,8 +10,6 @@
 #include <ydb/core/ymq/base/dlq_helpers.h>
 #include <ydb/core/ymq/base/queue_attributes.h>
 #include <ydb/core/ymq/queues/common/key_hashes.h>
-#include <ydb/public/lib/value/value.h>
-
 #include <library/cpp/scheme/scheme.h>
 
 #include <util/generic/maybe.h>
@@ -114,7 +112,7 @@ private:
     STATEFN(StateFunc) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup,      HandleWakeup);
-            hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
+            hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
             hFunc(TSqsEvents::TEvQueueId,  HandleQueueId);
             hFunc(NPQ::NSchema::TEvSchemaResponse, Handle);
         }
@@ -136,18 +134,12 @@ private:
         SendReplyAndDie();
     }
 
-    void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
+    void HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
         const auto& record = ev->Get()->Record;
-        const ui32 status = record.GetStatus();
         auto* result = Response_.MutableSetQueueAttributes();
 
-        if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-            // OK
-            if (IsTopicCreated()) {
-                return UpdateTopic();
-            } else {
-                NotifyQueueLeader();
-            }
+        if (ev->Get()->IsOk()) {
+            return UpdateTopic();
         } else {
             RLOG_SQS_WARN("Request failed: " << record);
             MakeError(result, NErrors::INTERNAL_FAILURE);

@@ -54,7 +54,7 @@ namespace NDataShardReadTableTest {
         void NotifyReady(const TActorContext& ctx) {
             if (!Ready) {
                 Ready = true;
-                ctx.Send(Edge, new TEvReady);
+                ctx.Send(Edge, NActors::NewEvent<TEvReady>());
             }
         }
 
@@ -89,17 +89,17 @@ namespace NDataShardReadTableTest {
                         result << Endl;
                     }
                     NotifyReady(ctx);
-                    ctx.Send(Edge, new TEvResult(result, false, false));
+                    ctx.Send(Edge, NActors::NewEvent<TEvResult>(result, false, false));
                     break;
                 }
                 case TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete: {
                     NotifyReady(ctx);
-                    ctx.Send(Edge, new TEvResult({ }, true, false));
+                    ctx.Send(Edge, NActors::NewEvent<TEvResult>(TString{}, true, false));
                     return Die(ctx);
                 }
                 default: {
                     NotifyReady(ctx);
-                    ctx.Send(Edge, new TEvResult(TStringBuilder() << "ERROR: " << status << Endl, true, true));
+                    ctx.Send(Edge, NActors::NewEvent<TEvResult>(TStringBuilder() << "ERROR: " << status << Endl, true, true));
                     return Die(ctx);
                 }
             }
@@ -225,7 +225,7 @@ namespace NDataShardReadTableTest {
 
         bool Next() {
             if (!Finished) {
-                Runtime.Send(new IEventHandle(Driver, TActorId(), new TReadTableDriver::TEvNext()), 0, true);
+                Runtime.Send(IEventHandle::Create(Driver, TActorId(), NActors::NewEvent<TReadTableDriver::TEvNext>()), 0, true);
                 auto ev = Runtime.GrabEdgeEventRethrow<TReadTableDriver::TEvResult>(Edge);
                 LastResult = ev->Get()->Result;
                 Finished = ev->Get()->Finished;

@@ -403,7 +403,7 @@ public:
         if (message) {
             Issues.AddIssue(TIssue(message));
         }
-        Send(ParentId, new NFq::TEvents::TEvEffectApplicationResult(Issues, fatal));
+        Send(ParentId, NActors::NewEvent<NFq::TEvents::TEvEffectApplicationResult>(Issues, fatal));
         PassAway();
     }
 
@@ -601,7 +601,8 @@ public:
 
     static void OnCommitMultipartUpload(
         NActors::TActorSystem* actorSystem, NActors::TActorId selfId, TCompleteMultipartUpload::TPtr state, IHTTPGateway::TResult&& result) {
-        actorSystem->Send(new NActors::IEventHandle(selfId, {}, new TEvPrivate::TEvCommitMultipartUpload(state, std::move(result))));
+        actorSystem->Send(
+            NActors::IEventHandle::Create(selfId, {}, NActors::NewEvent<TEvPrivate::TEvCommitMultipartUpload>(state, std::move(result))));
     }
 
     void ListMultipartUploads(TListMultipartUploads::TPtr state) {
@@ -614,7 +615,8 @@ public:
 
     static void OnListMultipartUploads(
         NActors::TActorSystem* actorSystem, NActors::TActorId selfId, TListMultipartUploads::TPtr state, IHTTPGateway::TResult&& result) {
-        actorSystem->Send(new NActors::IEventHandle(selfId, {}, new TEvPrivate::TEvListMultipartUploads(state, std::move(result))));
+        actorSystem->Send(
+            NActors::IEventHandle::Create(selfId, {}, NActors::NewEvent<TEvPrivate::TEvListMultipartUploads>(state, std::move(result))));
     }
 
     void AbortMultipartUpload(TAbortMultipartUpload::TPtr state) {
@@ -627,7 +629,8 @@ public:
 
     static void OnAbortMultipartUpload(
         NActors::TActorSystem* actorSystem, NActors::TActorId selfId, TAbortMultipartUpload::TPtr state, IHTTPGateway::TResult&& result) {
-        actorSystem->Send(new NActors::IEventHandle(selfId, {}, new TEvPrivate::TEvAbortMultipartUpload(state, std::move(result))));
+        actorSystem->Send(
+            NActors::IEventHandle::Create(selfId, {}, NActors::NewEvent<TEvPrivate::TEvAbortMultipartUpload>(state, std::move(result))));
     }
 
     void ListParts(TListParts::TPtr state) {
@@ -640,7 +643,7 @@ public:
 
     static void OnListParts(
         NActors::TActorSystem* actorSystem, NActors::TActorId selfId, TListParts::TPtr state, IHTTPGateway::TResult&& result) {
-        actorSystem->Send(new NActors::IEventHandle(selfId, {}, new TEvPrivate::TEvListParts(state, std::move(result))));
+        actorSystem->Send(NActors::IEventHandle::Create(selfId, {}, NActors::NewEvent<TEvPrivate::TEvListParts>(state, std::move(result))));
     }
 
     IHTTPGateway::TRetryPolicy::IRetryState::TPtr& GetRetryState(const TString& operationName) {

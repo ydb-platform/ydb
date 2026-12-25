@@ -31,6 +31,10 @@ class IFunctionRegistry;
 
 namespace NFq {
 
+namespace NWasmServices {
+class IServiceModuleSource;
+}
+
 NActors::TActorId MakePendingFetcherId(ui32 nodeId);
 
 NActors::IActor* CreatePendingFetcher(const NFq::TYqSharedResources::TPtr& yqSharedResources,
@@ -41,10 +45,10 @@ NActors::IActor* CreatePendingFetcher(const NFq::TYqSharedResources::TPtr& yqSha
     NYql::IHTTPGateway::TPtr s3Gateway, NYql::NConnector::IClient::TPtr clientConnector,
     ::NPq::NConfigurationManager::IConnections::TPtr pqCmConnections, const ::NMonitoring::TDynamicCounterPtr& clientCounters,
     const TString& tenantName, NActors::TMon* monitoring, std::shared_ptr<NYql::NDq::IS3ActorsFactory> s3ActorsFactory,
-    NYql::IPqGatewayFactory::TPtr pqGatewayFactory);
+    NYql::IPqGatewayFactory::TPtr pqGatewayFactory, std::shared_ptr<const NWasmServices::IServiceModuleSource> wasmModules);
 
-NActors::IActor* CreateRunActor(
-    const NActors::TActorId& fetcherId, const ::NYql::NCommon::TServiceCounters& serviceCounters, TRunActorParams&& params);
+NActors::IActor* CreateRunActor(const NActors::TActorId& fetcherId, const ::NYql::NCommon::TServiceCounters& serviceCounters,
+    TRunActorParams&& params, std::shared_ptr<const NWasmServices::IServiceModuleSource> wasmModules);
 
 struct TResultId {
     TString Id;

@@ -141,7 +141,7 @@ struct TColumnLineageEntry {
     TString SourceAlias;
     TString TableName;
     TString ColumnName;
-    // Distinct for every Read, Aggregate and Replicate port that introduces a
+    // Distinct for every Read, Aggregate and Replicate output that introduces a
     // relation instance; separates the two sides of a self-join.
     ui32 Relation = 0;
 
@@ -202,6 +202,12 @@ struct TPlanProps {
 
     TInfoUnitRegistry InfoUnitRegistry;
     TStageGraph StageGraph;
+    struct TMaterializedCte {
+        TString PlanName;
+        TString BindingName;
+        TString GatherStageGuid;
+    };
+    THashMap<TStageOutput, TMaterializedCte> MaterializedCtes;
     TSubplans Subplans;
     TColumnLineage ColumnLineage;
     bool PgSyntax = false;

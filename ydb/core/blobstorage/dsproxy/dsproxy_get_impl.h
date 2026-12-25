@@ -56,6 +56,7 @@ class TGetImpl {
     const TString RequestPrefix;
 
     const bool PhantomCheck;
+    const ui64 PhantomCheckUnfencedDisks;
     const std::optional<ui32> ReplicationTarget;
     const std::shared_ptr<const TReplicationQueues> ReplicationQueues;
     const bool Decommission;
@@ -94,6 +95,7 @@ public:
         , Blackboard(info, groupQueues, NKikimrBlobStorage::AsyncBlob, ev->GetHandleClass)
         , RequestPrefix(requestPrefix)
         , PhantomCheck(ev->PhantomCheck)
+        , PhantomCheckUnfencedDisks(ev->PhantomCheckUnfencedDisks)
         , ReplicationTarget(ev->ReplicationTarget)
         , ReplicationQueues(std::move(ev->ReplicationQueues))
         , Decommission(ev->Decommission)
@@ -110,6 +112,7 @@ public:
             ReportDetailedPartMap);
         ev->RestartCounter = counter;
         ev->PhantomCheck = PhantomCheck;
+        ev->PhantomCheckUnfencedDisks = PhantomCheckUnfencedDisks;
         ev->ReplicationTarget = ReplicationTarget;
         ev->ReplicationQueues = ReplicationQueues;
         ev->Decommission = Decommission;
@@ -319,10 +322,11 @@ public:
         }
     }
 
-    // The VDisk doesn't have the parts it has confirmed before. They can't become Unknown here, as it means that the VDisk
-    // is still going to answer the read request.
-    void InvalidatePartStates(ui32 orderNumber) {
-        Blackboard.InvalidatePartStates(orderNumber, TBlobState::ESituation::Lost);
+    // The parts the VDisk has confirmed before can't be relied on anymore: they are Lost when the VDisk doesn't have them,
+    // and in Error when this is not known. They can't become Unknown here, as it means that the VDisk is still going to
+    // answer the read request.
+    void InvalidatePartStates(ui32 orderNumber, TBlobState::ESituation situation) {
+        Blackboard.InvalidatePartStates(orderNumber, situation);
     }
 
     void AccelerateGet(TLogContext &logCtx, ui32 slowDisksMask,

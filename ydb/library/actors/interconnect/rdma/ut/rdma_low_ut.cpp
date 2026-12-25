@@ -35,6 +35,32 @@ static const size_t MEM_REG_SZ = 4096;
 class TRdmaLow : public TSkipFixture {};
 class TCqMode : public TSkipFixtureWithParams<NInterconnect::NRdma::ECqMode> {};
 
+TEST(RdmaSend, HoldsQueuePairUntilCompletion) {
+    TTestActorRuntimeBase runtime;
+    runtime.Initialize();
+    const auto edge = runtime.AllocateEdgeActor();
+    auto qp = std::make_shared<TQueuePair>();
+    std::weak_ptr<TQueuePair> postedQp = qp;
+    auto region = CreateDummyMemPool(/*emulateRegistration=*/true)->Alloc(MEM_REG_SZ, IMemPool::EMPTY);
+    ASSERT_TRUE(region);
+
+    TWr wr(0, nullptr);
+    wr.AttachCb(MakeSendCallback(edge, qp, region, 123));
+    qp.reset();
+    ASSERT_FALSE(postedQp.expired());
+    ASSERT_FALSE(region->IsPrivate());
+
+    ibv_wc wc{};
+    wc.status = IBV_WC_WR_FLUSH_ERR;
+    wr.Reply(runtime.GetActorSystem(0), &wc);
+    EXPECT_TRUE(postedQp.expired());
+    EXPECT_TRUE(region->IsPrivate());
+    auto done = runtime.GrabEdgeEvent<TEvRdmaIoDone>(edge, TDuration::Seconds(1));
+    ASSERT_TRUE(done);
+    EXPECT_EQ(done->Cookie, 123u);
+    EXPECT_EQ(done->Get()->GetErrCode(), IBV_WC_WR_FLUSH_ERR);
+}
+
 struct TRegistrationTestCq {
     THolder<TTestActorRuntimeBase> ActorSystem;
     TRdmaCtx* Ctx = nullptr;

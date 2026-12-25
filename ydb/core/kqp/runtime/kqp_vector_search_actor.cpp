@@ -2,6 +2,8 @@
 #include "kqp_read_actor.h"
 
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_base.h>
+#include <ydb/core/kqp/runtime/scheduler/kqp_schedulable_task.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/table_index.h>
@@ -16,9 +18,11 @@
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_impl.h>
 
 #include <util/generic/is_in.h>
+#include <util/generic/scope.h>
 #include <util/string/vector.h>
 
 #include <algorithm>
+#include <util/system/hp_timer.h>
 #include <cmath>
 #include <limits>
 
@@ -78,7 +82,7 @@ namespace NKikimr {
                 const NWilson::TTraceId& traceId,
                 TIntrusivePtr<TKqpCounters> counters,
                 TIntrusivePtr<TVectorIndexLevelsCache> levelsCache,
-                TKqpVectorInnerReadFactory innerReadFactory)
+                TKqpVectorInnerReadFactory innerReadFactory, bool collectCpuTime)
                 : Settings(std::move(settings))
                 , TopK(Settings.GetTopK())
                 , LevelTop(std::max<ui32>(1, Settings.GetLevelTop()))
@@ -99,6 +103,7 @@ namespace NKikimr {
                 , TraceId(traceId)
                 , LevelsCache(std::move(levelsCache))
                 , InnerReadFactory(std::move(innerReadFactory))
+                , CollectCpuTime(collectCpuTime)
                 , MySpan(TWilsonKqp::VectorResolveActor, NWilson::TTraceId(traceId), "VectorSearchActor")
             {
                 YQL_ENSURE(!Settings.HasScoreColumnIndex()
@@ -188,8 +193,15 @@ namespace NKikimr {
                 }
             }
 
+            void SetQuery(const NScheduler::NHdrf::NDynamic::TQueryPtr& query) {
+                Scheduling.emplace(NScheduler::TSchedulableOptions{.Query = query, .IsSchedulable = true});
+            }
+
             void Bootstrap() {
                 CA_LOG_D("Start vector search actor");
+                if (Scheduling) {
+                    Scheduling->RegisterForResume(SelfId());
+                }
                 Become(&TKqpVectorSearchActor::StateFunc);
             }
 
@@ -202,13 +214,20 @@ namespace NKikimr {
             }
 
             STFUNC(StateFunc) {
+                const auto started = CollectCpuTime ? GetCycleCountFast() : 0;
                 try {
                     switch (ev->GetTypeRewrite()) {
                         hFunc(TEvNewAsyncInputDataArrived, HandleRead);
+                        hFunc(TEvents::TEvWakeup, HandleResume);
                         hFunc(IDqComputeActorAsyncInput::TEvAsyncInputError, OnAsyncInputError);
                     }
+                } catch (const TMemoryLimitExceededException&) {
+                    RuntimeError("Vector search memory limit exceeded", NYql::NDqProto::StatusIds::PRECONDITION_FAILED);
                 } catch (const yexception& e) {
                     RuntimeError(e.what(), NYql::NDqProto::StatusIds::INTERNAL_ERROR);
+                }
+                if (CollectCpuTime) {
+                    CpuTimeUs += NHPTimer::GetSeconds(GetCycleCountFast() - started) * 1'000'000;
                 }
             }
 
@@ -221,6 +240,9 @@ namespace NKikimr {
             }
 
             void PassAway() final {
+                if (Scheduling && (Scheduling->IsThrottled() || Scheduling->IsExecuting())) {
+                    Scheduling->StopExecution();
+                }
                 StopAllReads();
                 {
                     auto guard = BindAllocator();
@@ -767,12 +789,11 @@ namespace NKikimr {
                 topK->SetTargetVector(TargetVector);
                 topK->SetLimit(limit);
                 // Only the posting read addresses this index's local graph.
-                if (Settings.HasHnswIndexId()
+                if (IsHnsw()
                         && src->GetTable().GetTableId().SerializeAsString() == Settings.GetPostingTable().GetTableId().SerializeAsString()) {
-                    *topK->MutableHnswIndexId() = Settings.GetHnswIndexId();
-                }
-                if (Settings.HasHnswEfSearch()
-                        && src->GetTable().GetTableId().SerializeAsString() == Settings.GetPostingTable().GetTableId().SerializeAsString()) {
+                    if (Settings.HasHnswIndexId()) {
+                        *topK->MutableHnswIndexId() = Settings.GetHnswIndexId();
+                    }
                     topK->SetHnswEfSearch(EffectiveHnswEfSearch);
                 }
                 return topK;
@@ -1055,6 +1076,31 @@ namespace NKikimr {
             // Inner reads notify via TEvNewAsyncInputDataArrived (all with the same input
             // index); every wake-up re-polls the whole active set.
             void HandleRead(TEvNewAsyncInputDataArrived::TPtr) {
+                if (!Scheduling || !Scheduling->IsThrottled()) {
+                    RunRead();
+                }
+            }
+
+            void HandleResume(TEvents::TEvWakeup::TPtr& ev) {
+                if (Scheduling && Scheduling->IsThrottled() && NScheduler::TSchedulableTask::IsResumeEvent(ev)) {
+                    Scheduling->NotifyResumed(ev->Sender != SelfId());
+                    RunRead();
+                }
+            }
+
+            void RunRead() {
+                if (Failed || ActiveReads.empty()) {
+                    return;
+                }
+                if (!Scheduling) {
+                    PollActiveReads();
+                    return;
+                }
+                if (const auto delay = Scheduling->TryStartExecution(TMonotonic::Now())) {
+                    Schedule(*delay, NScheduler::TSchedulableTask::GetResumeEvent().release());
+                    return;
+                }
+                Y_DEFER { Scheduling->StopExecution(); };
                 PollActiveReads();
             }
 
@@ -1341,6 +1387,9 @@ namespace NKikimr {
             }
 
             void FillExtraStats(NDqProto::TDqTaskStats* stats, bool last, const NYql::NDq::TDqMeteringStats*) override {
+                if (CollectCpuTime) {
+                    stats->SetCpuTimeUs(stats->GetCpuTimeUs() + static_cast<ui64>(CpuTimeUs));
+                }
                 if (!last) {
                     return;
                 }
@@ -1474,6 +1523,9 @@ namespace NKikimr {
             TIntrusivePtr<TVectorIndexLevelsCache> LevelsCache;
             // Launches every inner read; defaults to CreateKqpReadActor, substituted by tests.
             TKqpVectorInnerReadFactory InnerReadFactory;
+            const bool CollectCpuTime;
+            std::optional<NScheduler::TSchedulableBase> Scheduling;
+            double CpuTimeUs = 0;
             TPathId LevelTablePathId;
             bool UseLevelCache = false;
             // Per-parent accumulators for the round's cache-miss parents; their read rows
@@ -1524,23 +1576,32 @@ namespace NKikimr {
             const NWilson::TTraceId& traceId,
             TIntrusivePtr<TKqpCounters> counters,
             TIntrusivePtr<TVectorIndexLevelsCache> levelsCache,
-            TKqpVectorInnerReadFactory innerReadFactory)
+            TKqpVectorInnerReadFactory innerReadFactory, bool collectCpuTime)
         {
             auto actor = new TKqpVectorSearchActor(std::move(settings), inputIndex, input, statsLevel, txId,
                                                    taskId, computeActorId, typeEnv, holderFactory, alloc, traceId, counters, std::move(levelsCache),
-                                                   std::move(innerReadFactory));
+                                                   std::move(innerReadFactory), collectCpuTime);
             return {actor, actor};
         }
 
         void RegisterKqpVectorSearchActor(NYql::NDq::TDqAsyncIoFactory& factory, TIntrusivePtr<TKqpCounters> counters,
                                           TIntrusivePtr<TVectorIndexLevelsCache> levelsCache) {
-            factory.RegisterInputTransform<NKikimrTxDataShard::TKqpVectorSearchSettings>(
-                "VectorSearchInputTransformer", [counters, levelsCache](NKikimrTxDataShard::TKqpVectorSearchSettings&& settings,
-                                                                        NYql::NDq::TDqAsyncIoFactory::TInputTransformArguments&& args) -> std::pair<NYql::NDq::IDqComputeActorAsyncInput*, IActor*> {
+            auto creator = [counters, levelsCache](bool collectCpuTime) {
+                return [counters, levelsCache, collectCpuTime](NKikimrTxDataShard::TKqpVectorSearchSettings&& settings,
+                    NYql::NDq::TDqAsyncIoFactory::TInputTransformArguments&& args) -> std::pair<NYql::NDq::IDqComputeActorAsyncInput*, IActor*> {
                     return CreateKqpVectorSearchActor(std::move(settings),
-                                                      args.InputIndex, args.TransformInput, args.StatsLevel, args.TxId, args.TaskId, args.ComputeActorId,
-                                                      args.TypeEnv, args.HolderFactory, args.Alloc, args.TraceId, counters, levelsCache);
-                });
+                        args.InputIndex, args.TransformInput, args.StatsLevel, args.TxId, args.TaskId, args.ComputeActorId,
+                        args.TypeEnv, args.HolderFactory, args.Alloc, args.TraceId, counters, levelsCache, {}, collectCpuTime);
+                };
+            };
+            factory.RegisterInputTransform<NKikimrTxDataShard::TKqpVectorSearchSettings>(
+                "VectorSearchInputTransformer", creator(false));
+            factory.RegisterInputTransform<NKikimrTxDataShard::TKqpVectorSearchSettings>(
+                "VectorSearchExecution", creator(true));
+        }
+
+        void SetKqpVectorExecutionQuery(IActor& actor, const NScheduler::NHdrf::NDynamic::TQueryPtr& query) {
+            static_cast<TKqpVectorSearchActor&>(actor).SetQuery(query);
         }
 
     } // namespace NKqp

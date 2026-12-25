@@ -151,7 +151,7 @@ public:
     std::string RejectAndGetAuditLine(const NKikimrClient::TSqsRequest& request, const TString& expectedSourceAddress) {
         Run(request, expectedSourceAddress);
         Runtime_.GetAppData().EnforceUserTokenCheckRequirement = true;
-        Runtime_.Send(new IEventHandle(ActionActor_, EdgeActor_, new TEvTicketParser::TEvAuthorizeTicketResult(
+        Runtime_.Send(IEventHandle::Create(ActionActor_, EdgeActor_, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicketResult>(
             Ticket, TEvTicketParser::TError{.Message = "Invalid token", .Retryable = false})));
 
         Runtime_.WaitFor("YMQ audit record", [&] {
@@ -164,7 +164,7 @@ private:
     NActors::TTestActorRuntimeBase::EEventAction Observe(TAutoPtr<IEventHandle>& ev) {
         switch (ev->GetTypeRewrite()) {
             case TSqsEvents::EvGetConfiguration: {
-                auto configuration = MakeHolder<TSqsEvents::TEvConfiguration>();
+                auto configuration = NActors::MakeEventUnique<TSqsEvents::TEvConfiguration>();
                 configuration->UserExists = true;
                 configuration->QueueExists = true;
                 configuration->RootUrl = "http://localhost:8771";
@@ -174,7 +174,7 @@ private:
                 configuration->QueueVersion = 1;
                 configuration->Shards = 1;
 
-                Runtime_.Send(new IEventHandle(ev->Sender, ev->Recipient, configuration.Release()));
+                Runtime_.Send(IEventHandle::Create(ev->Sender, ev->Recipient, configuration.release()));
                 return NActors::TTestActorRuntimeBase::EEventAction::DROP;
             }
             case TEvTicketParser::EvAuthorizeTicket: {

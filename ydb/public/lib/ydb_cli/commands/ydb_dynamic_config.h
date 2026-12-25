@@ -84,7 +84,7 @@ private:
     bool FromCluster = false;
     bool RemoteResolve = false;
     bool SkipVolatile = false;
-    ui64 NodeId;
+    ui64 NodeId = 0;
 };
 
 class TCommandConfigMerge : public TYdbReadOnlyCommand {

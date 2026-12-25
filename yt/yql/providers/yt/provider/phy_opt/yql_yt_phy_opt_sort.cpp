@@ -689,7 +689,7 @@ TMaybeNode<TExprBase> TYtPhysicalOptProposalTransformer::OptimizeAssumeConstrain
 
     if (maybeOp.Maybe<TYtDqProcessWrite>()) {
         TNodeOnNodeOwnedMap remaps;
-        if (builder && builder->NeedMap()) {
+        if (!equalSort && builder && builder->NeedMap()) {
             VisitExpr(maybeOp.Cast<TYtDqProcessWrite>().Input().Ptr(), [&builder, &remaps, &ctx](const TExprNode::TPtr& n) {
                 if (TYtOutput::Match(n.Get())) {
                     // Stop traversing dependent operations

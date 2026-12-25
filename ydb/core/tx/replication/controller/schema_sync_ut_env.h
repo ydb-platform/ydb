@@ -389,7 +389,7 @@ public:
     }
 
     void PokeDropStreamQueue() {
-        ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelDropStream());
+        ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), NActors::NewEvent<TEvPrivate::TEvCancelDropStream>());
     }
 
     // Source stream creates wait for permission while the limit is zero; Poke re-runs the queue.
@@ -398,7 +398,7 @@ public:
     }
 
     void PokeCreateStreamQueue() {
-        ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelCreateStream());
+        ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), NActors::NewEvent<TEvPrivate::TEvCancelCreateStream>());
     }
 
     // Another replication into /Root/dst, without schema sync.
@@ -411,8 +411,8 @@ public:
     void HoldSchemaChangeResult(bool hold) {
         SchemaChangeResultHeld->store(hold);
         if (!hold) {
-            Destination.GetRuntime().Send(new IEventHandle(ServiceGate, Destination.GetSender(),
-                new TEvents::TEvWakeup(TServiceGate::ReleaseSchemaResultsTag)));
+            Destination.GetRuntime().Send(IEventHandle::Create(ServiceGate, Destination.GetSender(),
+                NActors::NewEvent<TEvents::TEvWakeup>(TServiceGate::ReleaseSchemaResultsTag)));
         }
     }
 
@@ -429,8 +429,8 @@ public:
     void HoldStopWorker(bool hold) {
         StopWorkerHeld->store(hold);
         if (!hold) {
-            Destination.GetRuntime().Send(new IEventHandle(ServiceGate, Destination.GetSender(),
-                new TEvents::TEvWakeup(TServiceGate::ReleaseTag)));
+            Destination.GetRuntime().Send(IEventHandle::Create(ServiceGate, Destination.GetSender(),
+                NActors::NewEvent<TEvents::TEvWakeup>(TServiceGate::ReleaseTag)));
         }
     }
 
@@ -449,8 +449,8 @@ public:
         }
         AllocateHeld->store(hold);
         if (!hold) {
-            runtime.Send(new IEventHandle(TxProxyGate, Destination.GetSender(),
-                new TEvents::TEvWakeup(TTxProxyGate::ReleaseTag)));
+            runtime.Send(IEventHandle::Create(TxProxyGate, Destination.GetSender(),
+                NActors::NewEvent<TEvents::TEvWakeup>(TTxProxyGate::ReleaseTag)));
         }
     }
 
@@ -604,7 +604,7 @@ private:
     ui32 Generation(ui64 tabletId) {
         auto& runtime = Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeStateStorageProxyID(), edge, new TEvStateStorage::TEvLookup(tabletId, 0)));
+        runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), edge, NActors::NewEvent<TEvStateStorage::TEvLookup>(tabletId, 0)));
         const auto ev = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(edge);
         return ev && ev->Get()->Status == NKikimrProto::OK ? ev->Get()->CurrentGeneration : 0;
     }

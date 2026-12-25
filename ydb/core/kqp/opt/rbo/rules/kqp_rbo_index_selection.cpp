@@ -151,9 +151,6 @@ std::shared_ptr<TOptimizerStatistics> BuildAccessPathStatistics(TOpRead& read, d
             return nullptr;
         }
         read.ComputeMetadata(rboCtx, props);
-        if (!read.Props.Metadata) {
-            return nullptr;
-        }
     }
 
     auto stats = std::make_shared<TOptimizerStatistics>(BuildOptimizerStatistics(read, props.ColumnLineage, false, rboCtx.TypeCtx));

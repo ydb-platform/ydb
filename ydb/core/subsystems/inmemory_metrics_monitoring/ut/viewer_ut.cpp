@@ -89,7 +89,7 @@ struct TViewerRuntime {
     }
 
     void SendRequest(ui64 cookie) {
-        Runtime.SendAsync(new IEventHandle(Viewer, Client, new NMon::TEvHttpInfo(Request), 0, cookie));
+        Runtime.SendAsync(IEventHandle::Create(Viewer, Client, NActors::NewEvent<NMon::TEvHttpInfo>(Request), 0, cookie));
     }
 
     void CheckReply(ui64 cookie, TStringBuf status) {

@@ -137,7 +137,8 @@ private:
 
     void PassAway() override {
         if (ControlPlaneSubscribed) {
-            Send(NActors::TActivationContext::InterconnectProxy(ControlPlaneActorId.NodeId()), new NActors::TEvents::TEvUnsubscribe());
+            Send(NActors::TActivationContext::InterconnectProxy(ControlPlaneActorId.NodeId()),
+                NActors::NewEvent<NActors::TEvents::TEvUnsubscribe>());
         }
         TActorBootstrapped::PassAway();
     }
@@ -172,7 +173,7 @@ private:
             TopicClient->CommitPosition(NFq::TMessageStreamPartitionId{ partition.GetPartitionId() }, Connection.GetConsumerName(), offset)
                 .Subscribe([partitionId = partition.GetPartitionId(), actorSystem = NActors::TActivationContext::ActorSystem(),
                                selfId = SelfId()](const auto& future) {
-                    actorSystem->Send(selfId, new TEvRewindFinished(partitionId, future));
+                    actorSystem->Send(selfId, NActors::NewEvent<TEvRewindFinished>(partitionId, future));
                 });
         }
 
@@ -220,7 +221,7 @@ private:
     }
 
     void Finish(TIssues issues) {
-        Send(ReaderId, new NActors::TEvents::TEvInvokeResult(
+        Send(ReaderId, NActors::NewEvent<NActors::TEvents::TEvInvokeResult>(
                            [complete = std::move(Complete), issues = std::move(issues)](auto&, const auto&) mutable {
                                complete(std::move(issues));
                            },
@@ -301,8 +302,9 @@ void TPqReadState::InitConsumerOffsets(const NActors::TActorId& selfId,
     auto complete = [this](TIssues issues) {
         if (!issues.Empty()) {
             ConsumerOffsetsRewindFailed = true;
-            NActors::TActivationContext::Send(new NActors::IEventHandle(ComputeActorId, NActors::TActivationContext::AsActorContext().SelfID,
-                new IDqComputeActorAsyncInput::TEvAsyncInputError(InputIndex, std::move(issues), NDqProto::StatusIds::EXTERNAL_ERROR)));
+            NActors::TActivationContext::Send(NActors::IEventHandle::Create(ComputeActorId, NActors::TActivationContext::AsActorContext().SelfID,
+                NActors::NewEvent<IDqComputeActorAsyncInput::TEvAsyncInputError>(
+                    InputIndex, std::move(issues), NDqProto::StatusIds::EXTERNAL_ERROR)));
             StopConsumerOffsetInitialization();
             return;
         }

@@ -50,6 +50,7 @@ private:
     void HandleDeferredTopicCreationResult(TSqsEvents::TEvDeferredTopicCreationResult::TPtr& ev);
     void HandleDescribeSchemeResult(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev);
     void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev);
+    void HandleYqlExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev);
     void HandlePipeClientConnected(TEvTabletPipe::TEvClientConnected::TPtr& ev);
     void HandlePipeClientDisconnected(TEvTabletPipe::TEvClientDestroyed::TPtr& ev);
     void HandleGetLeaderNodeForQueueRequest(TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr& ev);
@@ -62,7 +63,6 @@ private:
     void HandleInsertQueueCounters(TSqsEvents::TEvInsertQueueCounters::TPtr& ev);
     void HandleUserSettingsChanged(TSqsEvents::TEvUserSettingsChanged::TPtr& ev);
     void HandleQueuesList(TSqsEvents::TEvQueuesList::TPtr& ev);
-    void HandleReloadStateRequest(TSqsEvents::TEvReloadStateRequest::TPtr& ev);
     void HandleLeaderStarted(TSqsEvents::TEvLeaderStarted::TPtr& ev);
     void HandleNodeTrackingSubscriptionStatus(TSqsEvents::TEvNodeTrackerSubscriptionStatus::TPtr& ev);
     void CreateNodeTrackingSubscription(TQueueInfoPtr queueInfo);
@@ -148,7 +148,6 @@ private:
 
     void AnswerCountQueuesRequests(const TUserInfoPtr& user);
 
-    void NotifyLocalDeadLetterQueuesLeaders(const std::vector<TSqsEvents::TEvQueuesList::TQueueRecord>& sortedQueues) const;
 
     void MakeAndRegisterYcEventsProcessor();
     void MakeAndRegisterCloudEventsProcessor();
@@ -157,7 +156,6 @@ private:
     TString RootUrl_;
     TIntrusivePtr<::NMonitoring::TDynamicCounters> SqsCoreCounters_;
     TIntrusivePtr<::NMonitoring::TDynamicCounters> YmqRootCounters_;
-    std::shared_ptr<TAlignedPagePoolCounters> AllocPoolCounters_;
     TIntrusivePtr<TUserCounters> AggregatedUserCounters_;
     TIntrusivePtr<TMonitoringCounters> MonitoringCounters_;
     TUsersMap Users_;

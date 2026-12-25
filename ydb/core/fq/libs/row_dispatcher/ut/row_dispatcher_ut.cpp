@@ -1,6 +1,7 @@
 #include <ydb/core/fq/libs/events/events.h>
 #include <ydb/core/fq/libs/row_dispatcher/actors_factory.h>
 #include <ydb/core/fq/libs/row_dispatcher/events/data_plane.h>
+#include <ydb/core/fq/libs/row_dispatcher/events/topic_session_stats.h>
 #include <ydb/core/fq/libs/row_dispatcher/probes.h>
 #include <ydb/core/fq/libs/row_dispatcher/row_dispatcher.h>
 #include <ydb/core/fq/libs/ydb/ydb.h>
@@ -254,6 +255,37 @@ public:
         ExpectMessageBatch(readActorId);
     }
 
+    // Send a mock TEvSessionStatistic from a topic session actor to the RowDispatcher.
+    // This simulates the topic session reporting current queue state for a given partition.
+    void MockSessionStatistic(NActors::TActorId topicSessionId, const NYql::NPq::NProto::TDqPqTopicSource& source, NActors::TActorId readActorId,
+        ui32 partitionId, i64 queuedBytes, i64 queuedRows)
+    {
+        NFq::TTopicSessionStatistic stat;
+        stat.SessionKey.ReadGroup = source.GetReadGroup();
+        stat.SessionKey.Endpoint = source.GetEndpoint();
+        stat.SessionKey.Database = source.GetDatabase();
+        stat.SessionKey.TopicPath = source.GetTopicPath();
+        stat.SessionKey.PartitionId = partitionId;
+        stat.Common.QueuedBytes = queuedBytes;
+
+        NFq::TTopicSessionClientStatistic clientStat;
+        clientStat.ReadActorId = readActorId;
+        clientStat.Generation = 1;
+        clientStat.PartitionId = partitionId;
+        clientStat.QueuedBytes = queuedBytes;
+        clientStat.QueuedRows = queuedRows;
+        stat.Clients.push_back(clientStat);
+
+        auto event = std::make_unique<NFq::TEvRowDispatcher::TEvSessionStatistic>(stat);
+        Runtime.Send(new IEventHandle(RowDispatcher, topicSessionId, event.release()));
+    }
+
+    NFq::NRowDispatcherProto::TEvStatistics ExpectStatistics(NActors::TActorId readActorId) {
+        auto eventHolder = Runtime.GrabEdgeEvent<NFq::TEvRowDispatcher::TEvStatistics>(readActorId, TDuration::Seconds(5));
+        UNIT_ASSERT(eventHolder.Get() != nullptr);
+        return eventHolder->Get()->Record;
+    }
+
     TActorSystemStub actorSystemStub;
     NActors::TTestActorRuntime Runtime;
     const NKikimr::NMiniKQL::IFunctionRegistry::TPtr FunctionRegistry;
@@ -342,7 +374,7 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
         client.Generation = 1;
         client.PartitionId = PartitionId0;
         client.Offset = 1000;
-        Runtime.Send(new IEventHandle(RowDispatcher, session, new TEvRowDispatcher::TEvSessionStatistic(stat)));
+        Runtime.Send(IEventHandle::Create(RowDispatcher, session, NActors::NewEvent<TEvRowDispatcher::TEvSessionStatistic>(stat)));
 
         auto event = Runtime.GrabEdgeEvent<TEvRowDispatcher::TEvStatistics>(ReadActorId1, TDuration::Seconds(5));
         UNIT_ASSERT(event);
@@ -351,7 +383,7 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
 
         client.Generation = 2;
         client.Offset = 10;
-        Runtime.Send(new IEventHandle(RowDispatcher, session, new TEvRowDispatcher::TEvSessionStatistic(stat)));
+        Runtime.Send(IEventHandle::Create(RowDispatcher, session, NActors::NewEvent<TEvRowDispatcher::TEvSessionStatistic>(stat)));
         Runtime.WaitFor("current generation statistics", [&] {
             auto current = Runtime.GrabEdgeEvent<TEvRowDispatcher::TEvStatistics>(ReadActorId1, TDuration::Seconds(5));
             if (!current || !current->Get()->Record.PartitionSize()) {
@@ -370,7 +402,8 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
         ExpectStartSession(firstSession);
         ExpectStartSession(secondSession);
 
-        Runtime.Send(new IEventHandle(RowDispatcher, EdgeActor, new TEvRowDispatcher::TEvCoordinatorChanged(Coordinator1, 1)));
+        Runtime.Send(
+            IEventHandle::Create(RowDispatcher, EdgeActor, NActors::NewEvent<TEvRowDispatcher::TEvCoordinatorChanged>(Coordinator1, 1)));
         Runtime.GrabEdgeEvent<NActors::TEvents::TEvPing>(Coordinator1);
 
         TSet<TActorId> children;
@@ -406,7 +439,8 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
         block->MutableProbeDesc()->SetProvider("FQ_ROW_DISPATCHER_PROVIDER");
         block->AddAction()->MutableLogAction();
         manager.New("first_coordinator", query);
-        Runtime.Send(new IEventHandle(RowDispatcher, EdgeActor, new TEvRowDispatcher::TEvCoordinatorChanged(Coordinator1, 0)));
+        Runtime.Send(
+            IEventHandle::Create(RowDispatcher, EdgeActor, NActors::NewEvent<TEvRowDispatcher::TEvCoordinatorChanged>(Coordinator1, 0)));
         Runtime.GrabEdgeEvent<NActors::TEvents::TEvPing>(Coordinator1);
     }
 
@@ -453,10 +487,13 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
     }
 
     Y_UNIT_TEST_F(CoordinatorSubscribe, TFixture) {
-        Runtime.Send(new IEventHandle(RowDispatcher, EdgeActor, new NFq::TEvRowDispatcher::TEvCoordinatorChanged(Coordinator1, 10)));
-        Runtime.Send(new IEventHandle(RowDispatcher, EdgeActor, new NFq::TEvRowDispatcher::TEvCoordinatorChanged(Coordinator2, 9)));   // ignore
+        Runtime.Send(
+            IEventHandle::Create(RowDispatcher, EdgeActor, NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChanged>(Coordinator1, 10)));
+        Runtime.Send(IEventHandle::Create(
+            RowDispatcher, EdgeActor, NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChanged>(Coordinator2, 9)));   // ignore
 
-        Runtime.Send(new IEventHandle(RowDispatcher, ReadActorId1, new NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe));
+        Runtime.Send(
+            IEventHandle::Create(RowDispatcher, ReadActorId1, NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe>()));
 
         auto eventHolder = Runtime.GrabEdgeEvent<NFq::TEvRowDispatcher::TEvCoordinatorChanged>(ReadActorId1);
         UNIT_ASSERT(eventHolder.Get() != nullptr);
@@ -464,10 +501,13 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
     }
 
     Y_UNIT_TEST_F(CoordinatorSubscribeBeforeCoordinatorChanged, TFixture) {
-        Runtime.Send(new IEventHandle(RowDispatcher, ReadActorId1, new NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe));
-        Runtime.Send(new IEventHandle(RowDispatcher, ReadActorId2, new NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe));
+        Runtime.Send(
+            IEventHandle::Create(RowDispatcher, ReadActorId1, NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe>()));
+        Runtime.Send(
+            IEventHandle::Create(RowDispatcher, ReadActorId2, NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChangesSubscribe>()));
 
-        Runtime.Send(new IEventHandle(RowDispatcher, EdgeActor, new NFq::TEvRowDispatcher::TEvCoordinatorChanged(Coordinator1, 0)));
+        Runtime.Send(
+            IEventHandle::Create(RowDispatcher, EdgeActor, NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChanged>(Coordinator1, 0)));
 
         auto eventHolder = Runtime.GrabEdgeEvent<NFq::TEvRowDispatcher::TEvCoordinatorChanged>(ReadActorId1);
         UNIT_ASSERT(eventHolder.Get() != nullptr);
@@ -659,6 +699,44 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
 
         MockHeartbeat(PartitionId0, ReadActorId1, generation);
         ExpectNoSession(ReadActorId1, generation);
+    }
+
+    Y_UNIT_TEST_F(QueuedBytesFromAllPartitionsIncludedInStatistics, TFixture) {
+        MockAddSession(Source1, { PartitionId0, PartitionId1 }, ReadActorId1);
+        auto topicSession0 = ExpectRegisterTopicSession();   // for PartitionId0 (100)
+        auto topicSession1 = ExpectRegisterTopicSession();   // for PartitionId1 (101)
+        ExpectStartSessionAck(ReadActorId1);
+        ExpectStartSession(topicSession0);
+        ExpectStartSession(topicSession1);
+
+        MockSessionStatistic(topicSession0, Source1, ReadActorId1, PartitionId0, 100, 10);
+        MockSessionStatistic(topicSession1, Source1, ReadActorId1, PartitionId1, 50, 5);
+
+        const auto first = ExpectStatistics(ReadActorId1);
+        UNIT_ASSERT_VALUES_EQUAL(first.PartitionSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(first.GetQueuedBytes(), 150);
+        UNIT_ASSERT_VALUES_EQUAL(first.GetQueuedRows(), 15);
+
+        MockSessionStatistic(topicSession0, Source1, ReadActorId1, PartitionId0, 120, 12);
+
+        const auto second = ExpectStatistics(ReadActorId1);
+        UNIT_ASSERT_VALUES_EQUAL(second.PartitionSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetPartition(0).GetPartitionId(), PartitionId0);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetQueuedBytes(), 170);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetQueuedRows(), 17);
+
+        const auto unchanged = ExpectStatistics(ReadActorId1);
+        UNIT_ASSERT_VALUES_EQUAL(unchanged.PartitionSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(unchanged.GetQueuedBytes(), 170);
+        UNIT_ASSERT_VALUES_EQUAL(unchanged.GetQueuedRows(), 17);
+
+        MockSessionStatistic(topicSession0, Source1, ReadActorId1, PartitionId0, 0, 0);
+
+        const auto emptied = ExpectStatistics(ReadActorId1);
+        UNIT_ASSERT_VALUES_EQUAL(emptied.PartitionSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(emptied.GetPartition(0).GetPartitionId(), PartitionId0);
+        UNIT_ASSERT_VALUES_EQUAL(emptied.GetQueuedBytes(), 50);
+        UNIT_ASSERT_VALUES_EQUAL(emptied.GetQueuedRows(), 5);
     }
 
     Y_UNIT_TEST_F(TwoSessionsFatalError, TFixture) {

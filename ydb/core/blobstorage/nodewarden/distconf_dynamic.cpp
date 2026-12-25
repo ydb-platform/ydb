@@ -21,7 +21,7 @@ namespace NKikimr::NStorage {
             auto ev = std::make_unique<TEvNodeWardenDynamicConfigSubscribe>();
             ev->Record.SetBridgeCapable(static_cast<bool>(Cfg->BridgeConfig));
             ev->Record.SetPileListChangeCapable(true);
-            ev->Record.SetBridgeFeatureLevel(BridgeFeatureLevel);
+            ev->Record.SetBridgeFeatureLevel(BridgeFeatureLevelCombined);
             TActivationContext::Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(ConnectedToStaticNode), SelfId(),
                 ev.release(), IEventHandle::FlagSubscribeOnSession, ++StaticNodeSubscriptionCookie));
         } else if (timestamp != TMonotonic::Max()) {
@@ -137,17 +137,26 @@ namespace NKikimr::NStorage {
         auto ev = std::make_unique<TEvNodeWardenDynamicConfigPush>();
         auto& record = ev->Record;
         const auto& config = SelfManagementEnabled ? StorageConfig : BaseConfig;
-        if (!PartOfNodeQuorum()) { // this configuration is not reliable, don't push anything
-            ev->Record.SetNoQuorum(true);
+        const bool disconnected = SelfManagementEnabled && IsBridged() && BridgeInfo->SelfNodePile->State ==
+            NKikimrBridge::TClusterState::DISCONNECTED;
+        if (!PartOfNodeQuorum()) {
+            record.SetNoQuorum(true);
+            // A disconnected pile cannot regain quorum on its own. Its dynamic nodes still need to stop serving.
+            // A retry on the same session follows receipt of NoQuorum, so send the config only once per session.
+            if (disconnected && SupportsBridgeConfig(bridgeFeatureLevel, *config)
+                    && std::exchange(DisconnectConfigSessions[actorId.NodeId()], sessionId) != sessionId) {
+                record.MutableConfig()->CopyFrom(*config);
+            }
         } else if (!StorageConfig) {
             // no storage configuration -- no nothing
-        } else if (const ui32 required = GetRequiredBridgeFeatureLevel(*config); bridgeFeatureLevel < required) {
+        } else if (bridgeFeatureLevel < GetRequiredBridgeFeatureLevel(*config)
+                || (disconnected && !SupportsBridgeConfig(bridgeFeatureLevel, *config))) {
             // the node can't work with this configuration, it has to be upgraded
             YDB_LOG_WARN("Dynamic node runs version not supporting bridge features of the config, config is not pushed",
                 {"marker", "NWDC88"},
                 {"nodeId", actorId.NodeId()},
                 {"bridgeFeatureLevel", bridgeFeatureLevel},
-                {"requiredBridgeFeatureLevel", required});
+                {"requiredBridgeFeatureLevel", GetBridgeConfigWireLevel(*config)});
         } else {
             record.MutableConfig()->CopyFrom(*config);
         }

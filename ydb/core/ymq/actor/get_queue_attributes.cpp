@@ -11,11 +11,9 @@
 #include <ydb/core/ymq/base/limits.h>
 #include <ydb/core/ymq/base/dlq_helpers.h>
 #include <ydb/core/ymq/queues/common/key_hashes.h>
-#include <ydb/public/lib/value/value.h>
+#include "yql_result.h"
 
 #include <util/string/cast.h>
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 
@@ -151,18 +149,12 @@ private:
         }
 
         if (NeedRuntimeAttributes_) {
-            if (!FeatureFlags_.EnableSQSMigrationFinished_) {
-                Send(QueueLeader_, MakeHolder<TSqsEvents::TEvGetRuntimeQueueAttributes>(RequestId_));
-                ++WaitCount_;
-            }
-            if (FeatureFlags_.EnableSQSMigrationCompatibility_ && IsTopicCreated()) {
-                Register(NPQ::NMLP::CreateDescriber(SelfId(), {
-                    .DatabasePath = GetDatabaseName(),
-                    .TopicName = GetTopicName(),
-                    .Consumer = ConsumerName,
-                }));
-                ++WaitCount_;
-            }
+            Register(NPQ::NMLP::CreateDescriber(SelfId(), {
+                .DatabasePath = GetDatabaseName(),
+                .TopicName = GetTopicName(),
+                .Consumer = ConsumerName,
+            }));
+            ++WaitCount_;
         }
 
         if (NeedArn_) {
@@ -185,8 +177,7 @@ private:
     STATEFN(StateFunc) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup,      HandleWakeup);
-            hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
-            hFunc(TSqsEvents::TEvGetRuntimeQueueAttributesResponse, HandleRuntimeAttributes);
+            hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
             hFunc(TSqsEvents::TEvQueueFolderIdAndCustomName, HandleQueueFolderIdAndCustomName);
             hFunc(NPQ::NMLP::TEvDescribeResponse, Handle);
         }
@@ -222,52 +213,53 @@ private:
         ReplyIfReady();
     }
 
-    void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
+    void HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
         const auto& record = ev->Get()->Record;
-        const ui32 status = record.GetStatus();
         auto* result = Response_.MutableGetQueueAttributes();
         bool queueExists = true;
 
-        if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-            const TValue val(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
-            queueExists = val["queueExists"];
+        if (ev->Get()->IsOk()) {
+            queueExists = YqlHasRows(record, 0);
             if (queueExists) {
-                const TValue& attrs(val["attrs"]);
+                auto attrs = YqlResultSet(record, 0);
+                Y_ABORT_UNLESS(attrs.TryNextRow());
 
-                if (HasAttributeName("CreatedTimestamp")) {
-                    const TValue& createdTimestamp(val["createdTimestamp"]);
-                    if (createdTimestamp.HaveValue()) {
-                        result->SetCreatedTimestamp(TInstant::MilliSeconds(ui64(createdTimestamp)).Seconds());
+                if (HasAttributeName("CreatedTimestamp") && YqlHasRows(record, 1)) {
+                    auto queues = YqlResultSet(record, 1);
+                    if (queues.TryNextRow()) {
+                        if (auto createdTimestamp = queues.ColumnParser("CreatedTimestamp").GetOptionalUint64()) {
+                            result->SetCreatedTimestamp(TInstant::MilliSeconds(*createdTimestamp).Seconds());
+                        }
                     }
                 }
                 if (HasAttributeName("ContentBasedDeduplication")) {
-                    result->SetContentBasedDeduplication(bool(attrs["ContentBasedDeduplication"]));
+                    result->SetContentBasedDeduplication(attrs.ColumnParser("ContentBasedDeduplication").GetOptionalBool().value_or(false));
                 }
                 if (HasAttributeName("DelaySeconds")) {
-                    result->SetDelaySeconds(TDuration::MilliSeconds(ui64(attrs["DelaySeconds"])).Seconds());
+                    result->SetDelaySeconds(TDuration::MilliSeconds(attrs.ColumnParser("DelaySeconds").GetOptionalUint64().value_or(0)).Seconds());
                 }
                 if (HasAttributeName("FifoQueue")) {
-                    result->SetFifoQueue(bool(attrs["FifoQueue"]));
+                    result->SetFifoQueue(attrs.ColumnParser("FifoQueue").GetOptionalBool().value_or(false));
                 }
                 if (HasAttributeName("MaximumMessageSize")) {
-                    result->SetMaximumMessageSize(ui64(attrs["MaximumMessageSize"]));
+                    result->SetMaximumMessageSize(attrs.ColumnParser("MaximumMessageSize").GetOptionalUint64().value_or(0));
                 }
                 if (HasAttributeName("MessageRetentionPeriod")) {
-                    result->SetMessageRetentionPeriod(TDuration::MilliSeconds(ui64(attrs["MessageRetentionPeriod"])).Seconds());
+                    result->SetMessageRetentionPeriod(TDuration::MilliSeconds(attrs.ColumnParser("MessageRetentionPeriod").GetOptionalUint64().value_or(0)).Seconds());
                 }
                 if (HasAttributeName("ReceiveMessageWaitTimeSeconds")) {
-                    result->SetReceiveMessageWaitTimeSeconds(TDuration::MilliSeconds(ui64(attrs["ReceiveMessageWaitTime"])).Seconds());
+                    result->SetReceiveMessageWaitTimeSeconds(TDuration::MilliSeconds(attrs.ColumnParser("ReceiveMessageWaitTime").GetOptionalUint64().value_or(0)).Seconds());
                 }
                 if (HasAttributeName("VisibilityTimeout")) {
-                    result->SetVisibilityTimeout(TDuration::MilliSeconds(ui64(attrs["VisibilityTimeout"])).Seconds());
+                    result->SetVisibilityTimeout(TDuration::MilliSeconds(attrs.ColumnParser("VisibilityTimeout").GetOptionalUint64().value_or(0)).Seconds());
                 }
                 if (HasAttributeName("RedrivePolicy")) {
-                    const TValue& dlqArn(attrs["DlqArn"]);
-                    if (dlqArn.HaveValue() && !TString(dlqArn).empty()) {
+                    const TString dlqArn = attrs.ColumnParser("DlqArn").GetOptionalUtf8().value_or("");
+                    if (!dlqArn.empty()) {
                         // the attributes can't be set separately, so we check only one
                         TRedrivePolicy redrivePolicy;
-                        redrivePolicy.TargetArn = TString(dlqArn);
-                        redrivePolicy.MaxReceiveCount = ui64(attrs["MaxReceiveCount"]);
+                        redrivePolicy.TargetArn = dlqArn;
+                        redrivePolicy.MaxReceiveCount = attrs.ColumnParser("MaxReceiveCount").GetOptionalUint64().value_or(0);
                         result->SetRedrivePolicy(redrivePolicy.ToJson());
                     }
                 }
@@ -281,30 +273,6 @@ private:
         RLOG_SQS_ERROR("Get queue attributes query failed, queue exists: " << queueExists << ", answer: " << record);
         MakeError(result, queueExists ? NErrors::INTERNAL_FAILURE : NErrors::NON_EXISTENT_QUEUE);
         SendReplyAndDie();
-    }
-
-    void HandleRuntimeAttributes(TSqsEvents::TEvGetRuntimeQueueAttributesResponse::TPtr& ev) {
-        auto* result = Response_.MutableGetQueueAttributes();
-
-        if (ev->Get()->Failed) {
-            RLOG_SQS_ERROR("Get runtime queue attributes failed");
-            MakeError(result, NErrors::INTERNAL_FAILURE);
-            SendReplyAndDie();
-            return;
-        }
-
-        if (HasAttributeName("ApproximateNumberOfMessages")) {
-            result->SetApproximateNumberOfMessages(ev->Get()->MessagesCount + result->GetApproximateNumberOfMessages());
-        }
-        if (HasAttributeName("ApproximateNumberOfMessagesNotVisible")) {
-            result->SetApproximateNumberOfMessagesNotVisible(ev->Get()->InflyMessagesCount + result->GetApproximateNumberOfMessagesNotVisible());
-        }
-        if (HasAttributeName("ApproximateNumberOfMessagesDelayed")) {
-            result->SetApproximateNumberOfMessagesDelayed(ev->Get()->MessagesDelayed + result->GetApproximateNumberOfMessagesDelayed());
-        }
-
-        --WaitCount_;
-        ReplyIfReady();
     }
 
     void HandleQueueFolderIdAndCustomName(TSqsEvents::TEvQueueFolderIdAndCustomName::TPtr& ev) {

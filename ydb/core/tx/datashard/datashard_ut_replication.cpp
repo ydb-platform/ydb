@@ -17,6 +17,7 @@
 #include <util/string/join.h>
 #include <util/string/strip.h>
 
+#include <algorithm>
 #include <functional>
 
 namespace NKikimr {
@@ -944,7 +945,8 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         }
     }
 
-    void EnableReplication(Tests::TServer::TPtr server) {
+    void EnableReplication(Tests::TServer::TPtr server,
+            NKikimrSchemeOp::TTableReplicationConfig::EConsistencyLevel consistencyLevel) {
         auto& runtime = *server->GetRuntime();
         const auto sender = runtime.AllocateEdgeActor();
         auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
@@ -955,7 +957,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         auto& table = *tx.MutableAlterTable();
         table.SetName("table-1");
         table.MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
-        table.MutableReplicationConfig()->SetConsistencyLevel(NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_ROW);
+        table.MutableReplicationConfig()->SetConsistencyLevel(consistencyLevel);
         runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
         auto response = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
         UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(),
@@ -1066,32 +1068,92 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             << ", offsets=" << offsets << ", streamed=" << streamed << ", reboot=" << Reboot);
     }
 
-    Y_UNIT_TEST_TWIN(ReenableReplicationAcceptsFreshOffsets, Reboot) {
+    void WaitForContent(TServer::TPtr server, const TString& tablePath, const TString& expected);
+
+    Y_UNIT_TEST_QUAD(ReenableReplicationAcceptsFreshOffsets, Reboot, Global) {
+        // given
         TPortManager pm;
         TServerSettings settings(pm.GetPort(2134));
+        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(true);
         settings.SetDomainName("Root").SetUseRealThreads(false);
         Tests::TServer::TPtr server = new TServer(settings);
         auto& runtime = *server->GetRuntime();
         const auto sender = runtime.AllocateEdgeActor();
         InitRoot(server, sender);
         CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
-            .Replicated(true).ReplicationConsistencyLevel(EConsistencyLevel::Row));
+            .Replicated(true).ReplicationConsistencyLevel(Global ? EConsistencyLevel::Global : EConsistencyLevel::Row)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}}));
+        const TString indexPath = "/Root/table-1/by_value/indexImplTable";
         const auto shard = GetTableShards(server, sender, "/Root/table-1").at(0);
         auto tableId = ResolveTableId(server, sender, "/Root/table-1");
         ApplyChanges(server, shard, tableId, "reused-source", {
-            TChange{.Offset = 100, .WriteTxId = 0, .Key = 1, .Value = 11},
+            TChange{.Offset = 100, .WriteTxId = Global ? 123u : 0u, .Key = 1, .Value = 11},
         });
+        if (Global) {
+            CommitWrites(server, {"/Root/table-1"}, 123);
+            ApplyChanges(server, shard, tableId, "reused-source", {
+                TChange{.Offset = 101, .WriteTxId = 234, .Key = 1, .Value = 22},
+            });
+        }
 
         WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
         if (Reboot) {
             RebootTablet(runtime, shard, sender);
         }
-        EnableReplication(server);
+        EnableReplication(server, Global
+            ? NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_GLOBAL
+            : NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_ROW);
         tableId = ResolveTableId(server, sender, "/Root/table-1");
+
+        // when
         ApplyChanges(server, shard, tableId, "reused-source", {
-            TChange{.Offset = 0, .WriteTxId = 0, .Key = 1, .Value = 22},
+            TChange{.Offset = 0, .WriteTxId = Global ? 345u : 0u, .Key = 1, .Value = 33},
         });
-        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "key = 1, value = 22\n");
+        if (Global) {
+            CommitWrites(server, {"/Root/table-1"}, 345);
+        }
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "key = 1, value = 33\n");
+        WaitForContent(server, indexPath, "value = 33, key = 1");
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldRejectRemovedCommitWhenReplicationIsReenabled, Reboot) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(true);
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+        const TString indexPath = "/Root/table-1/by_value/indexImplTable";
+        ApplyChanges(server, shards.at(0), tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 11},
+        });
+        CommitWrites(server, {"/Root/table-1"}, 123);
+        WaitForContent(server, indexPath, "value = 11, key = 1");
+        ApplyChanges(server, shards.at(0), tableId, "source", {
+            TChange{.Offset = 1, .WriteTxId = 234, .Key = 1, .Value = 22},
+        });
+        WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
+        EnableReplication(server, NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_GLOBAL);
+        if (Reboot) {
+            RebootTablet(runtime, shards.at(0), sender);
+        }
+
+        // when
+        CommitWrites(server, {"/Root/table-1"}, 234, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardNotAvailable);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "key = 1, value = 11\n");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, indexPath), "value = 11, key = 1\n");
     }
 
 
@@ -1141,7 +1203,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         UNIT_ASSERT_VALUES_EQUAL(CountPersistedReplicationMetadata(runtime, shard, true), 2);
         RebootTablet(runtime, shard, sender);
 
-        EnableReplication(server);
+        EnableReplication(server, NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_ROW);
         tableId = ResolveTableId(server, sender, "/Root/table-1");
         ApplyChanges(server, shard, tableId, "new-source", {
             TChange{.Offset = 0, .WriteTxId = 0, .Key = 20, .Value = 11},
@@ -1392,8 +1454,8 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         auto step = MakeIntrusive<TMediatorTimecastSharedEntry>();
         step->Set(initialStep);
         auto entry = MakeIntrusive<TMediatorTimecastEntry>(step, step);
-        runtime.Send(new IEventHandle(shardActor, sender,
-            new TEvMediatorTimecast::TEvRegisterTabletResult(tabletId, entry)));
+        runtime.Send(IEventHandle::Create(shardActor, sender,
+            NActors::NewEvent<TEvMediatorTimecast::TEvRegisterTabletResult>(tabletId, entry)));
 
         const auto runTx = [&](TReplicationSetupTx::TCallback callback) {
             bool done = false;
@@ -1755,7 +1817,82 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             << "value = " << expectedValue << ", key = 1\nvalue = 33, key = 2");
     }
 
-    Y_UNIT_TEST(ShouldIndexWriteCommittedAfterReplicationStops) {
+    Y_UNIT_TEST(ShouldCommitWritesWhenTableIsUnderIncrementalRestore) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        auto& modify = *request->Record.MutableTransaction()->MutableModifyScheme();
+        modify.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateTable);
+        modify.SetWorkingDir("/Root");
+        modify.SetInternal(true);
+        auto& desc = *modify.MutableCreateTable();
+        desc.SetName("table-1");
+        for (const TString name : {"key", "value"}) {
+            auto* column = desc.AddColumns();
+            column->SetName(name);
+            column->SetType("Uint32");
+        }
+        desc.AddKeyColumnNames("key");
+        auto* config = desc.MutableIncrementalBackupConfig();
+        config->SetMode(NKikimrSchemeOp::TTableIncrementalBackupConfig::RESTORE_MODE_INCREMENTAL_BACKUP);
+        config->SetConsistency(NKikimrSchemeOp::TTableIncrementalBackupConfig::CONSISTENCY_STRONG);
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        const auto created = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(created->Get()->Record.GetStatus(),
+            TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
+        WaitTxNotification(server, sender, created->Get()->Record.GetTxId());
+        const auto shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+        const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+        ApplyChanges(server, shard, tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 11},
+        });
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "");
+
+        // when
+        CommitWrites(server, {"/Root/table-1"}, 123);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "key = 1, value = 11\n");
+    }
+
+    Y_UNIT_TEST(ShouldRejectCommitWhenTableIsWrittenAfterReplicationStops) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(true);
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+        const TString indexPath = "/Root/table-1/by_value/indexImplTable";
+        ApplyChanges(server, shards.at(0), tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 22},
+        });
+        WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
+        ExecSQL(server, sender, "UPSERT INTO `/Root/table-1` (key, value) VALUES (1, 33);");
+        WaitForContent(server, indexPath, "value = 33, key = 1");
+
+        // when
+        CommitWrites(server, {"/Root/table-1"}, 123, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardNotAvailable);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "key = 1, value = 33\n");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, indexPath), "value = 33, key = 1\n");
+    }
+
+    Y_UNIT_TEST(ShouldRejectCommitWhenShardRestartsAfterReplicationStops) {
         // given
         TPortManager pm;
         TServerSettings settings(pm.GetPort(2134));
@@ -1771,15 +1908,112 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
         );
         ApplyChanges(server, shards.at(0), tableId, "source", {
-            TChange{.Offset = 0, .WriteTxId = 234, .Key = 1, .Value = 22},
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 22},
         });
+        WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
+        RebootTablet(runtime, shards.at(0), sender);
+
+        // when
+        CommitWrites(server, {"/Root/table-1"}, 123, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardNotAvailable);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1/by_value/indexImplTable"), "");
+    }
+
+    ui64 CreateReplicaWithUncommittedRow(Tests::TServer::TPtr server, const TString& name, ui32 value) {
+        const auto sender = server->GetRuntime()->AllocateEdgeActor();
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", name, TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global));
+        ApplyChanges(server, shards.at(0), tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = value},
+        });
+        return shards.at(0);
+    }
+
+    TActorId SendCommitWrites(TTestActorRuntime& runtime, const TVector<TString>& tables, ui64 writeTxId) {
+        const auto sender = runtime.AllocateEdgeActor();
+        auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        auto* tx = request->Record.MutableTransaction()->MutableCommitWrites();
+        for (const auto& path : tables) {
+            tx->AddTables()->SetTablePath(path);
+        }
+        tx->SetWriteTxId(writeTxId);
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        return sender;
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldKeepGroupWholeWhenReplicationStopsBeforeItsCommitIsPlanned, PlanLost) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        const auto first = CreateReplicaWithUncommittedRow(server, "table-1", 11);
+        const auto second = CreateReplicaWithUncommittedRow(server, "table-2", 22);
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> plans(runtime, [&](const auto& ev) {
+            const auto& affectedSet = ev->Get()->Record.GetTransaction().GetAffectedSet();
+            return std::all_of(affectedSet.begin(), affectedSet.end(), [&](const auto& item) {
+                return item.GetTabletId() == first || item.GetTabletId() == second;
+            });
+        });
+        const auto committer = SendCommitWrites(runtime, {"/Root/table-1", "/Root/table-2"}, 123);
+        runtime.WaitFor("commit prepared in both tables", [&] { return plans.size() == 1; });
+
+        // when
+        const auto alterTxId = AsyncAlterDropReplicationConfig(server, "/Root", "table-1");
+        SimulateSleep(server, TDuration::Seconds(1));
+        plans.Stop();
+        if (PlanLost) {
+            plans.clear();
+        } else {
+            plans.Unblock();
+        }
+        WaitTxNotification(server, sender, alterTxId);
+
+        // then
+        if (!PlanLost) {
+            const auto status = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(committer);
+            UNIT_ASSERT_VALUES_EQUAL(status->Get()->Record.GetStatus(),
+                static_cast<ui32>(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), PlanLost ? "" : "key = 1, value = 11\n");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-2"), PlanLost ? "" : "key = 1, value = 22\n");
+    }
+
+    Y_UNIT_TEST(ShouldRejectCommitInAllTablesWhenReplicationOfOneTableStopsBeforeItIsPrepared) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        const auto stoppedShard = CreateReplicaWithUncommittedRow(server, "table-1", 11);
+        CreateReplicaWithUncommittedRow(server, "table-2", 22);
+        const auto stoppedShardActor = ResolveTablet(runtime, stoppedShard);
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> proposals(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == stoppedShardActor
+                && ev->Get()->GetTxKind() == NKikimrTxDataShard::TX_KIND_COMMIT_WRITES;
+        });
+        const auto committer = SendCommitWrites(runtime, {"/Root/table-1", "/Root/table-2"}, 123);
+        runtime.WaitFor("commit proposal to the stopped table", [&] { return proposals.size() == 1; });
         WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
 
         // when
-        CommitWrites(server, {"/Root/table-1"}, 234);
+        proposals.Stop().Unblock();
 
         // then
-        WaitForContent(server, "/Root/table-1/by_value/indexImplTable", "value = 22, key = 1");
+        const auto status = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(committer);
+        UNIT_ASSERT_VALUES_EQUAL(status->Get()->Record.GetStatus(),
+            static_cast<ui32>(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardNotAvailable));
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-2"), "");
     }
 
     Y_UNIT_TEST_QUAD(ShouldIndexGlobalWritesWhenShardSplitsBeforeCommit, Merge, Reboot) {
@@ -2255,8 +2489,8 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         blocked.Stop();
         blocked.clear();
 
-        runtime.Send(new IEventHandle(advanceSender, requester,
-            new NSequenceProxy::TEvSequenceProxy::TEvAdvanceSequenceResult(tableId.PathId, 42, true),
+        runtime.Send(IEventHandle::Create(advanceSender, requester,
+            NActors::NewEvent<NSequenceProxy::TEvSequenceProxy::TEvAdvanceSequenceResult>(tableId.PathId, 42, true),
             0, advanceCookie));
 
         auto result = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvApplyReplicationChangesResult>(requester);
@@ -2288,8 +2522,8 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "key = 1, value = 42\n");
 
         const auto nextValSender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(NSequenceProxy::MakeSequenceProxyServiceID(0), nextValSender,
-            new NSequenceProxy::TEvSequenceProxy::TEvNextVal("/Root", "/Root/table-1/seq")));
+        runtime.Send(IEventHandle::Create(NSequenceProxy::MakeSequenceProxyServiceID(0), nextValSender,
+            NActors::NewEvent<NSequenceProxy::TEvSequenceProxy::TEvNextVal>("/Root", "/Root/table-1/seq")));
 
         auto nextVal = runtime.GrabEdgeEventRethrow<NSequenceProxy::TEvSequenceProxy::TEvNextValResult>(nextValSender);
         UNIT_ASSERT_VALUES_EQUAL(nextVal->Get()->Status, Ydb::StatusIds::SUCCESS);

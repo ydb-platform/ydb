@@ -5,8 +5,6 @@ These tests depend only on the mock testkit and generated public protobufs.
 import asyncio
 import unittest
 
-import grpc
-
 from ydb.apps.bridge_skipper.ydbd_mock.lib import model, operations
 from ydb.apps.bridge_skipper.ydbd_mock.lib.testkit import LiveCluster, tiny_timings, wait_until
 from ydb.public.api.protos.draft import ydb_bridge_pb2 as B
@@ -138,15 +136,19 @@ class WireContractsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_disconnected_listener_closes(self):
         c = await self.make()
-        await self.update(c, {"": model.PUB_DISCONNECTED})
+        node = c.topo.node_by_label(c.label(""))
 
         async def refused():
             try:
-                await c.bridge(c.label("")).GetClusterState(B.GetClusterStateRequest(), timeout=0.3)
-            except grpc.aio.AioRpcError as error:
-                return error.code() in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED)
+                _, writer = await asyncio.wait_for(asyncio.open_connection(node.host, node.grpc_port), timeout=1)
+            except ConnectionRefusedError:
+                return True
+            writer.close()
+            await writer.wait_closed()
             return False
 
+        self.assertFalse(await refused())
+        await self.update(c, {"": model.PUB_DISCONNECTED})
         await wait_until(refused, message="disconnected listener closure")
         self.assertTrue((await self.state(c)).pile_states)
 

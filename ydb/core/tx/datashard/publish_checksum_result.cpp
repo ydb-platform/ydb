@@ -48,8 +48,7 @@ public:
     }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
-        if (Self->State != TShardState::Ready || Self->Stopping || Self->Pipeline.HasDrop() ||
-            Self->DatabaseFreeze.GetStage() >= NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC) {
+        if (Self->State != TShardState::Ready || Self->Stopping || Self->Pipeline.HasDrop()) {
             Status = Ydb::StatusIds::UNAVAILABLE;
             return true;
         }

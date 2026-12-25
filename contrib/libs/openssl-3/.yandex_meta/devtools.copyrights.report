@@ -544,7 +544,8 @@ BELONGS crypto/ya.make ya.make
         Score           : 100.00
         Match type      : COPYRIGHT
     Files with this license:
-        asm/aarch64/crypto/sm4/vpsm4-armv8.S [1:1]
+        asm-kept/aarch64/crypto/sm4/vpsm4-armv8.S [1:1]
+        asm-kept/darwin-arm64/crypto/sm4/vpsm4-armv8.S [1:1]
         crypto/bn/rsaz_exp_x2.c [2:2]
         crypto/encode_decode/decoder_lib.c [2:2]
         crypto/encode_decode/decoder_meth.c [2:2]
@@ -1423,7 +1424,8 @@ BELONGS crypto/ya.make ya.make
         Score           : 100.00
         Match type      : COPYRIGHT
     Files with this license:
-        asm/aarch64/crypto/sm4/vpsm4_ex-armv8.S [1:1]
+        asm-kept/aarch64/crypto/sm4/vpsm4_ex-armv8.S [1:1]
+        asm-kept/darwin-arm64/crypto/sm4/vpsm4_ex-armv8.S [1:1]
         crypto/bio/bss_dgram_pair.c [2:2]
         crypto/cmp/cmp_genm.c [2:2]
         crypto/hpke/hpke_util.c [2:2]
@@ -2547,12 +2549,15 @@ BELONGS ya.make
         Score           : 100.00
         Match type      : COPYRIGHT
     Files with this license:
+        crypto/ec/ecp_sm2p256.c [2:2]
         include/internal/quic_port.h [2:2]
         include/internal/rcu.h [2:2]
         ssl/quic/quic_lcidm.c [2:2]
         ssl/quic/quic_port.c [2:2]
         ssl/quic/quic_port_local.h [2:2]
         ssl/quic/quic_srtm.c [2:2]
+    Belongs difference:
+        - crypto/ya.make
 
 KEEP     COPYRIGHT_SERVICE_LABEL a10a39b471e28ef1974869706a4fac5b
 BELONGS apps/ya.make crypto/ya.make ya.make
@@ -2980,13 +2985,16 @@ BELONGS apps/ya.make crypto/ya.make
 KEEP     COPYRIGHT_SERVICE_LABEL b192579fac047c54ad3ab69f41d9f68f
 BELONGS crypto/ya.make ya.make
     License text:
-         * Copyright 2014-2025 The OpenSSL Project Authors. All Rights Reserved.
+        // Copyright 2014-2025 The OpenSSL Project Authors. All Rights Reserved.
     Scancode info:
         Original SPDX id: COPYRIGHT_SERVICE_LABEL
         Score           : 100.00
         Match type      : COPYRIGHT
     Files with this license:
+        asm-kept/darwin-arm64/crypto/sha/sha256-armv8.S [1:1]
+        asm-kept/darwin-arm64/crypto/sha/sha512-armv8.S [1:1]
         crypto/buildinf-linux.h [5:5]
+        crypto/buildinf-osx-arm64.h [5:5]
         crypto/ec/ecp_nistz256.c [2:2]
         crypto/x509/x509_local.h [2:2]
         include/crypto/bn.h [2:2]
@@ -3492,8 +3500,10 @@ BELONGS crypto/ya.make ya.make
         Score           : 100.00
         Match type      : COPYRIGHT
     Files with this license:
-        asm/aarch64/crypto/chacha/chacha-armv8-sve.S [1:1]
-        asm/aarch64/crypto/sm4/sm4-armv8.S [1:1]
+        asm-kept/aarch64/crypto/chacha/chacha-armv8-sve.S [1:1]
+        asm-kept/aarch64/crypto/sm4/sm4-armv8.S [1:1]
+        asm-kept/darwin-arm64/crypto/chacha/chacha-armv8-sve.S [1:1]
+        asm-kept/darwin-arm64/crypto/sm4/sm4-armv8.S [1:1]
         crypto/evp/mac_meth.c [2:2]
         crypto/sleep.c [2:2]
         include/internal/quic_reactor.h [2:2]
@@ -3524,8 +3534,10 @@ BELONGS crypto/ya.make ya.make
         Score           : 100.00
         Match type      : COPYRIGHT
     Files with this license:
-        asm/aarch64/crypto/aes/bsaes-armv8.S [1:1]
-        asm/aarch64/crypto/sm3/sm3-armv8.S [1:1]
+        asm-kept/aarch64/crypto/aes/bsaes-armv8.S [1:1]
+        asm-kept/aarch64/crypto/sm3/sm3-armv8.S [1:1]
+        asm-kept/darwin-arm64/crypto/aes/bsaes-armv8.S [1:1]
+        asm-kept/darwin-arm64/crypto/sm3/sm3-armv8.S [1:1]
         crypto/evp/ctrl_params_translate.c [2:2]
         crypto/params_dup.c [2:2]
         providers/implementations/include/prov/names.h [2:2]
@@ -4168,6 +4180,7 @@ BELONGS crypto/ya.make ya.make
         Score           : 100.00
         Match type      : COPYRIGHT
     Files with this license:
+        crypto/ec/ecp_sm2p256_table.c [2:2]
         crypto/err/err_save.c [2:2]
         crypto/params_idx.c [5:5]
         crypto/rand/rand_uniform.c [2:2]

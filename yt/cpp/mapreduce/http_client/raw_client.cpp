@@ -1310,6 +1310,11 @@ IRawClientPtr THttpRawClient::Clone(const TClientContext& context)
     return ::MakeIntrusive<THttpRawClient>(context);
 }
 
+bool THttpRawClient::SupportsIOStatistics(EIOStatistics /*statistics*/) const
+{
+    return false;
+}
+
 void THttpRawClient::InitPingClient() {
     auto httpPoller = NConcurrency::CreateThreadPoolPoller(
         Context_.Config->AsyncHttpClientThreads,

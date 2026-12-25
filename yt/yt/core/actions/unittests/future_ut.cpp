@@ -1555,7 +1555,7 @@ TEST_F(TFutureTest, SingleInputTimeout)
     EXPECT_FALSE(promise.IsCanceled());
 }
 
-TEST_F(TFutureTest, AnySetTimeoutBeforeReadyInputCallback)
+TEST_F(TFutureTest, AnySetTimeoutDelayedInputCallback)
 {
     auto queue = New<TActionQueue>();
     auto invoker = CreateSuspendableInvoker(queue->GetInvoker());
@@ -1639,11 +1639,12 @@ TEST_F(TFutureTest, AnySetMatchingTimeout)
     EXPECT_TRUE(result.Results[0]->IsOK());
 }
 
-TEST_PI(TFutureTest, AllSetWithTimeoutWorks, testing::Bool())
+TEST_PI(TFutureTest, AllSetTimeoutWorks, testing::Bool())
 {
     bool cancelInputOnShortcut = GetParam();
     TFutureCombinerOptions combinerOptions{
         .CancelInputOnShortcut = cancelInputOnShortcut,
+        .Timeout = TDuration::MilliSeconds(100),
     };
 
     auto p1 = NewPromise<void>();
@@ -1654,7 +1655,7 @@ TEST_PI(TFutureTest, AllSetWithTimeoutWorks, testing::Bool())
         p2.ToFuture(),
         p3.ToFuture()
     };
-    auto f = AllSetWithTimeout(futures, TDuration::MilliSeconds(100), combinerOptions);
+    auto f = AllSet(futures, combinerOptions);
 
     p1.Set();
     EXPECT_FALSE(f.IsSet());
@@ -1676,7 +1677,7 @@ TEST_PI(TFutureTest, AllSetWithTimeoutWorks, testing::Bool())
     EXPECT_FALSE(resultOrError.Value()[2].IsOK());
 }
 
-TEST_F(TFutureTest, AllSetWithTimeoutBeforeReadyInputCallback)
+TEST_F(TFutureTest, AllSetTimeoutDelayedInputCallback)
 {
     auto queue = New<TActionQueue>();
     auto invoker = CreateSuspendableInvoker(queue->GetInvoker());
@@ -1684,11 +1685,9 @@ TEST_F(TFutureTest, AllSetWithTimeoutBeforeReadyInputCallback)
 
     auto promise = NewPromise<int>();
     auto future = promise.ToFuture();
-    auto combined = AllSetWithTimeout(
+    auto combined = AllSet(
         std::vector{future},
-        TDuration::Zero(),
-        {.TimeoutInvoker = GetNullInvoker()},
-        invoker);
+        {.Timeout = TDuration::Zero(), .TimeoutInvoker = invoker});
 
     // Void handlers run before typed handlers.
     future.AsVoid().Subscribe(BIND([invoker, combined] (const TError& /*error*/) {
@@ -1718,24 +1717,23 @@ TEST_F(TFutureTest, AllSetReleasesSuspendedTimeoutInvoker)
     EXPECT_EQ(NYT::EErrorCode::Canceled, combined.GetOrCrash().GetCode());
 }
 
-TEST_F(TFutureTest, AllSetWithTimeoutInvokerDropsCallback)
+TEST_F(TFutureTest, AllSetTimeoutInvokerDropsCallback)
 {
     auto promise = NewPromise<void>();
-    auto combined = AllSetWithTimeout(
+    auto combined = AllSet(
         std::vector{promise.ToFuture()},
-        TDuration::Zero(),
-        {.CancelInputOnShortcut = false, .TimeoutInvoker = GetNullInvoker()});
+        {.CancelInputOnShortcut = false, .Timeout = TDuration::Zero(), .TimeoutInvoker = GetNullInvoker()});
 
     ASSERT_TRUE(combined.BlockingWait(TDuration::Seconds(5)));
     EXPECT_EQ(NYT::EErrorCode::Canceled, combined.GetOrCrash().GetCode());
     EXPECT_FALSE(promise.IsCanceled());
 }
 
-TEST_F(TFutureTest, AllSetWithTimeoutDuplicateInput)
+TEST_F(TFutureTest, AllSetTimeoutDuplicateInput)
 {
     auto promise = NewPromise<void>();
     auto future = promise.ToFuture();
-    auto combined = AllSetWithTimeout(std::vector{future, future}, TDuration::Zero());
+    auto combined = AllSet(std::vector{future, future}, {.Timeout = TDuration::Zero()});
 
     auto results = WaitFor(combined)
         .ValueOrThrow();
@@ -1744,7 +1742,7 @@ TEST_F(TFutureTest, AllSetWithTimeoutDuplicateInput)
     EXPECT_EQ(NYT::EErrorCode::Timeout, results[1].GetCode());
 }
 
-TEST_F(TFutureTest, AllSetWithTimeoutFuturesAreReleased)
+TEST_F(TFutureTest, AllSetTimeoutFuturesAreReleased)
 {
     TWeakPtr<TRefCounted> wip1;
     TWeakPtr<TRefCounted> wip2;
@@ -1755,7 +1753,7 @@ TEST_F(TFutureTest, AllSetWithTimeoutFuturesAreReleased)
             p1.ToFuture(),
             p2.ToFuture()
         };
-        auto f = AllSetWithTimeout(futures, TDuration::MilliSeconds(100));
+        auto f = AllSet(futures, {.Timeout = TDuration::MilliSeconds(100)});
 
         auto ip1 = New<TRefCounted>();
         wip1 = MakeWeak(ip1);
@@ -1768,18 +1766,19 @@ TEST_F(TFutureTest, AllSetWithTimeoutFuturesAreReleased)
         EXPECT_TRUE(f.IsSet());
     }
 
-    // The WaitFor below ensures that the internal delayed executor cookie in AllSetWithTimeout is actually cancelled.
+    // Let the delayed executor process timer cancelation.
     WaitFor(TDelayedExecutor::MakeDelayed(TDuration::Zero()))
         .ThrowOnError();
     EXPECT_TRUE(wip1.IsExpired());
     EXPECT_TRUE(wip2.IsExpired());
 }
 
-TEST_PI(TFutureTest, AllSetWithTimeoutCancellation, testing::Bool())
+TEST_PI(TFutureTest, AllSetTimeoutCancellation, testing::Bool())
 {
     bool propagateCancelation = GetParam();
     TFutureCombinerOptions combinerOptions{
         .PropagateCancelationToInput = propagateCancelation,
+        .Timeout = TDuration::MilliSeconds(100),
     };
 
     auto p1 = NewPromise<void>();
@@ -1790,7 +1789,7 @@ TEST_PI(TFutureTest, AllSetWithTimeoutCancellation, testing::Bool())
         p2.ToFuture(),
         p3.ToFuture()
     };
-    auto f = AllSetWithTimeout(futures, TDuration::MilliSeconds(100), combinerOptions);
+    auto f = AllSet(futures, combinerOptions);
 
     Sleep(TDuration::MilliSeconds(20));
     p3.Set();

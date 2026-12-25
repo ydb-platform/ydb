@@ -32,6 +32,23 @@ def update_request(*pairs, quorum=()):
     return req
 
 
+class OperationTest(unittest.TestCase):
+    def test_unpack_requires_completed_success(self):
+        result_type = ydb_bridge_pb2.GetClusterStateResult
+        result = result_type(generation=42)
+        op = operations.ok(result)
+        self.assertEqual(operations.unpack(op, result_type), result)
+
+        op.ready = False
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            operations.unpack(op, result_type)
+
+        op.ready = True
+        op.status = model.GENERIC_ERROR
+        with self.assertRaisesRegex(ValueError, "failed with status"):
+            operations.unpack(op, result_type)
+
+
 class GrpcCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self._clusters = []
@@ -478,6 +495,11 @@ class HealthOverGrpcTest(GrpcCase):
 
         await wait_until(blamed, message="auto blame of the dead pile")
         data = await self.self_check(c, label)
+        blamed_piles = {
+            issue["location"]["storage"]["pool"]["group"]["pile"]["name"]
+            for issue in data.get("issue_log", []) if self.demo_filter(issue)
+        }
+        self.assertEqual(blamed_piles, {"pile2"})
         # The dead pile's state storage also reports RED PILE_* issues, as on the server.
         self.assertEqual(data["self_check_result"], "EMERGENCY")
         op = await self.update(c, label, ("pile2", DISC))

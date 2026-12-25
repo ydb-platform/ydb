@@ -126,9 +126,9 @@ public:
 
     void MockCoordinatorChanged(NActors::TActorId coordinatorId, NActors::TActorId readActorId = {}) const {
         CaSetup->Execute([&](TFakeActor& actor) {
-            auto event = new NFq::TEvRowDispatcher::TEvCoordinatorChanged(coordinatorId, 0);
+            auto event = NActors::NewEvent<NFq::TEvRowDispatcher::TEvCoordinatorChanged>(coordinatorId, 0);
             CaSetup->Runtime->Send(
-                new NActors::IEventHandle(readActorId ? readActorId : *actor.DqAsyncInputActorId, LocalRowDispatcherId, event));
+                NActors::IEventHandle::Create(readActorId ? readActorId : *actor.DqAsyncInputActorId, LocalRowDispatcherId, event));
         });
     }
 
@@ -314,15 +314,15 @@ public:
 
     void MockDisconnected(NActors::TActorId rowDispatcherId) const {
         CaSetup->Execute([&](TFakeActor& actor) {
-            auto event = new NActors::TEvInterconnect::TEvNodeDisconnected(CaSetup->Runtime->GetNodeId(0));
-            CaSetup->Runtime->Send(new NActors::IEventHandle(*actor.DqAsyncInputActorId, rowDispatcherId, event));
+            auto event = NActors::NewEvent<NActors::TEvInterconnect::TEvNodeDisconnected>(CaSetup->Runtime->GetNodeId(0));
+            CaSetup->Runtime->Send(NActors::IEventHandle::Create(*actor.DqAsyncInputActorId, rowDispatcherId, event));
         });
     }
 
     void MockConnected(NActors::TActorId rowDispatcherId) const {
         CaSetup->Execute([&](TFakeActor& actor) {
-            auto event = new NActors::TEvInterconnect::TEvNodeConnected(CaSetup->Runtime->GetNodeId(0));
-            CaSetup->Runtime->Send(new NActors::IEventHandle(*actor.DqAsyncInputActorId, rowDispatcherId, event));
+            auto event = NActors::NewEvent<NActors::TEvInterconnect::TEvNodeConnected>(CaSetup->Runtime->GetNodeId(0));
+            CaSetup->Runtime->Send(NActors::IEventHandle::Create(*actor.DqAsyncInputActorId, rowDispatcherId, event));
         });
     }
 

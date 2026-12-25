@@ -1845,6 +1845,9 @@ namespace NKikimr {
             if (expectedMsgId) {
                 expectedMsgId->Serialize(*record.MutableExpectedMsgId());
             }
+            if (status == NKikimrProto::OK) {
+                record.SetRecoveryEpoch(VCtx->GetRecoveryEpoch());
+            }
             if (VCtx->CostModel && status == NKikimrProto::OK) {
                 FillInCostSettings(*record.MutableCostSettings());
                 record.MutableCostSettings()->SetMinHugeBlobInBytes(VCtx->CostModel->GetMinHugeBlobPayloadSize());

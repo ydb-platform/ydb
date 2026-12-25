@@ -144,6 +144,12 @@
     "max_values": 1
   },
   {
+    "name": "yt.DQRPCWriterTimeout",
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
     "name": "yt.DataSizePerJob",
     "allow_in_project_settings": true,
     "min_values": 1,
@@ -2589,6 +2595,12 @@
     "name": "StrictSqlPragmaArgsValidation",
     "allow_in_project_settings": false,
     "min_values": 0,
+    "max_values": 1
+  },
+  {
+    "name": "StructMergeFix",
+    "allow_in_project_settings": false,
+    "min_values": 1,
     "max_values": 1
   },
   {

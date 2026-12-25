@@ -184,4 +184,110 @@ Y_UNIT_TEST_SUITE(Discover) {
     Y_UNIT_TEST(UnreadableNewestBlob_mirror3of4) {
         UnreadableNewestBlobTest(TBlobStorageGroupType::ErasureMirror3of4);
     }
+
+    ui32 GetSubgroupNodeId(const TBlobStorageGroupInfo& info, const TLogoBlobID& id, ui32 idxInSubgroup) {
+        return info.GetActorId(info.GetVDiskInSubgroup(idxInSubgroup, id.Hash())).NodeId();
+    }
+
+    // the controller node keeps running in the tests below, so make it the last handoff one for the blob
+    TLogoBlobID PickNewestBlobId(const TEnvironmentSetup& env, const TBlobStorageGroupInfo& info, ui64 tabletId, ui32 size) {
+        for (ui32 step = 2;; ++step) {
+            const TLogoBlobID id(tabletId, 1, step, 0, size, 0);
+            if (GetSubgroupNodeId(info, id, info.Type.BlobSubgroupSize() - 1) == env.Settings.ControllerNodeId) {
+                return id;
+            }
+        }
+    }
+
+    // The newest blob is written in full, but a node goes down before the other VDisks learn about the part written there.
+    // Then the drive of another VDisk is replaced with an empty one, and one more node goes down before the blob gets
+    // replicated. The blob can't be restored until the nodes are back, but Discover must not report that there is no such
+    // blob.
+    Y_UNIT_TEST(NewestBlobWithFailedAndReplacedDisks_block42) {
+        const TBlobStorageGroupType type = TBlobStorageGroupType::Erasure4Plus2Block;
+        TEnvironmentSetup env{{
+            .NodeCount = type.BlobSubgroupSize(),
+            .VDiskReplPausedAtStart = true,
+            .Erasure = type,
+        }};
+        env.CreateBoxAndPool(1, 1);
+        env.CommenceReplication();
+        const ui32 groupId = env.GetGroups().front();
+        const auto info = env.GetGroupInfo(groupId);
+        const TActorId edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
+
+        const ui64 tabletId = 1;
+        const TString data(1000, 'x');
+        const TLogoBlobID id = PickNewestBlobId(env, *info, tabletId, data.size());
+        PutBlobs(env, edge, groupId, {id}, data);
+
+        const ui32 firstFailedNode = GetSubgroupNodeId(*info, id, 0);
+        env.StopNode(firstFailedNode);
+        env.Sim(TDuration::Seconds(30));
+
+        const ui32 replacedIdx = 1;
+        const TVDiskID replacedDisk = info->GetVDiskInSubgroup(replacedIdx, id.Hash());
+        const auto [nodeId, pdiskId, vslotId] = DecomposeVDiskServiceId(info->GetActorId(replacedDisk));
+        env.StopNode(nodeId);
+        env.PDiskMockStates.at({nodeId, pdiskId}).Reset();
+        env.StartNode(nodeId);
+        env.Sim(TDuration::Minutes(1));
+
+        const ui32 secondFailedNode = GetSubgroupNodeId(*info, id, 2);
+        env.StopNode(secondFailedNode);
+        env.Sim(TDuration::Seconds(30));
+
+        // the replaced VDisk works, and it knows that it has to have the part
+        TDataPartSet parts;
+        type.SplitData((TErasureType::ECrcMode)id.CrcMode(), data, parts);
+        env.CheckBlob(info->GetActorId(replacedDisk), replacedDisk, TLogoBlobID(id, replacedIdx + 1),
+            parts.Parts[replacedIdx].OwnedString.ConvertToString(), NKikimrProto::NOT_YET);
+
+        auto res = RunDiscover(env, edge, groupId, tabletId, false);
+        UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::ERROR);
+
+        env.StartNode(firstFailedNode);
+        env.StartNode(secondFailedNode);
+        env.Sim(TDuration::Minutes(1));
+        res = RunDiscover(env, edge, groupId, tabletId, false);
+        UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::OK, res->Get()->ErrorReason);
+        UNIT_ASSERT_VALUES_EQUAL(res->Get()->Id, id);
+        UNIT_ASSERT_VALUES_EQUAL(res->Get()->Buffer, data);
+    }
+
+    // The writer of the newest blob fails when only four parts are written, so the blob isn't confirmed. Two nodes are
+    // down, and one of them has a part the other VDisks know about. The group is within its failure model, so Discover has
+    // to return the older blob, otherwise the tablet couldn't boot until the nodes are back.
+    Y_UNIT_TEST(NewestBlobNotFullyWrittenWithFailedDisks_block42) {
+        const TBlobStorageGroupType type = TBlobStorageGroupType::Erasure4Plus2Block;
+        TEnvironmentSetup env{{.NodeCount = type.BlobSubgroupSize(), .Erasure = type}};
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Minutes(1));
+        const ui32 groupId = env.GetGroups().front();
+        const auto info = env.GetGroupInfo(groupId);
+        const TActorId edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
+
+        const ui64 tabletId = 1;
+        const TString data(1000, 'x');
+        const TLogoBlobID older(tabletId, 1, 1, 0, data.size(), 0);
+        const TLogoBlobID newest = PickNewestBlobId(env, *info, tabletId, data.size());
+        PutBlobs(env, edge, groupId, {older}, data);
+
+        TDataPartSet parts;
+        type.SplitData((TErasureType::ECrcMode)newest.CrcMode(), data, parts);
+        for (ui32 idx = 0; idx < type.MinimalRestorablePartCount(); ++idx) {
+            env.PutBlob(info->GetVDiskInSubgroup(idx, newest.Hash()), TLogoBlobID(newest, idx + 1),
+                parts.Parts[idx].OwnedString.ConvertToString());
+        }
+        env.Sim(TDuration::Seconds(30));
+
+        env.StopNode(GetSubgroupNodeId(*info, newest, 3));
+        env.StopNode(GetSubgroupNodeId(*info, newest, 4));
+        env.Sim(TDuration::Seconds(30));
+
+        const auto res = RunDiscover(env, edge, groupId, tabletId, false);
+        UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::OK, res->Get()->ErrorReason);
+        UNIT_ASSERT_VALUES_EQUAL(res->Get()->Id, older);
+        UNIT_ASSERT_VALUES_EQUAL(res->Get()->Buffer, data);
+    }
 }

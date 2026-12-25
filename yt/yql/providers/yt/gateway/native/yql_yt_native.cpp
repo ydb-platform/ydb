@@ -2619,7 +2619,7 @@ private:
         auto cluster = execCtx->Cluster_;
         auto entry = execCtx->GetEntry();
 
-        const bool enableDynamicTablesWrite = execCtx->Options_.Config()->_EnableDynamicTablesWrite.Get(cluster).GetOrElse(false);
+        const bool enableDynamicTablesWrite = execCtx->Options_.Config()->_EnableDynamicTablesWrite.Get(cluster).GetOrElse(true);
         YQL_ENSURE(!dstIsDynamic || enableDynamicTablesWrite);
 
         TString tmpFolder = GetTablesTmpFolder(*execCtx->Options_.Config(), cluster, execCtx->Session_->UseSecureTmp_, execCtx->Session_->OperationOptions_);

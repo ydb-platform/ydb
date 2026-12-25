@@ -567,6 +567,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, PassOptLLVMToDqCodecs);
     REGISTER_SETTING(*this, DQRPCReaderInflight).Lower(1);
     REGISTER_SETTING(*this, DQRPCReaderTimeout);
+    REGISTER_SETTING(*this, DQRPCWriterTimeout);
     REGISTER_SETTING(*this, BlockReaderSupportedTypes);
     REGISTER_SETTING(*this, BlockReaderSupportedDataTypes)
         .Parser([](const TString& v) {

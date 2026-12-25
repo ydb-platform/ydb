@@ -317,3 +317,81 @@ class TestDefaultColumns(RestartToAnotherVersionFixture):
         with ydb.QuerySessionPool(self.driver) as session_pool:
             with pytest.raises(Exception):
                 session_pool.execute_with_retries(query)
+
+
+class TestDefaultFromExpression(RestartToAnotherVersionFixture):
+    # Keep the expression volatile while making its result predictable.
+    default_expr = "RandomNumber(1) * 0ul + 42ul"
+
+    @pytest.fixture(autouse=True, scope="function")
+    def setup(self):
+        if min(self.versions) < (27, 1):
+            pytest.skip("DEFAULT from expression is supported since 27.1")
+
+        yield from self.setup_cluster(extra_feature_flags=["enable_default_from_expression"])
+
+    def query(self, sql):
+        with ydb.QuerySessionPool(self.driver) as pool:
+            return pool.execute_with_retries(sql)
+
+    def check_rows(self, expected):
+        rows = self.query("SELECT id, value FROM expression_defaults ORDER BY id;")[0].rows
+        assert [(row.id, row.value) for row in rows] == expected
+
+    def check_default_expression(self):
+        row, = self.query("SHOW CREATE TABLE expression_defaults;")[0].rows
+        assert f"DEFAULT {self.default_expr}" in row.CreateQuery
+
+    def test_create_table(self):
+        self.query(f"""
+            CREATE TABLE expression_defaults (
+                id Int32 NOT NULL,
+                value Uint64 DEFAULT {self.default_expr},
+                PRIMARY KEY (id)
+            );
+        """)
+        self.query("INSERT INTO expression_defaults (id) VALUES (1);")
+        self.query("INSERT INTO expression_defaults (id, value) VALUES (2, 7ul);")
+        self.check_rows([(1, 42), (2, 7)])
+
+        self.change_cluster_version()
+
+        self.check_default_expression()
+        self.check_rows([(1, 42), (2, 7)])
+        self.query("INSERT INTO expression_defaults (id) VALUES (3);")
+        self.check_rows([(1, 42), (2, 7), (3, 42)])
+
+    def test_set_default(self):
+        self.query("""
+            CREATE TABLE expression_defaults (
+                id Int32 NOT NULL,
+                value Uint64,
+                PRIMARY KEY (id)
+            );
+        """)
+        self.query("INSERT INTO expression_defaults (id) VALUES (1);")
+        self.query(f"ALTER TABLE expression_defaults ALTER COLUMN value SET DEFAULT {self.default_expr};")
+        self.query("INSERT INTO expression_defaults (id) VALUES (2);")
+        self.check_rows([(1, None), (2, 42)])
+
+        self.change_cluster_version()
+
+        self.check_default_expression()
+        self.check_rows([(1, None), (2, 42)])
+        self.query("INSERT INTO expression_defaults (id) VALUES (3);")
+        self.check_rows([(1, None), (2, 42), (3, 42)])
+
+    @pytest.mark.skip(reason="ADD COLUMN with an arbitrary DEFAULT is pending (#64105)")
+    def test_add_column(self):
+        self.query("CREATE TABLE expression_defaults (id Int32 NOT NULL, PRIMARY KEY (id));")
+        self.query("INSERT INTO expression_defaults (id) VALUES (1);")
+        self.query(f"ALTER TABLE expression_defaults ADD COLUMN value Uint64 DEFAULT {self.default_expr};")
+        self.query("INSERT INTO expression_defaults (id) VALUES (2);")
+        self.check_rows([(1, 42), (2, 42)])
+
+        self.change_cluster_version()
+
+        self.check_default_expression()
+        self.check_rows([(1, 42), (2, 42)])
+        self.query("INSERT INTO expression_defaults (id) VALUES (3);")
+        self.check_rows([(1, 42), (2, 42), (3, 42)])

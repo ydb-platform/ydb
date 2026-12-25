@@ -1,4 +1,5 @@
 #include <ydb/core/kqp/opt/cbo/solver/kqp_opt_predicate_selectivity.h>
+#include <ydb/core/kqp/opt/rbo/copy_logical_subtree.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_rules.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_statistics.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
@@ -218,6 +219,56 @@ TExprNode::TPtr BuildLiteralRange(const IPredicateRangeExtractor::TBuildResult& 
         .To(to.Cast())
     .Done().Ptr();
     // clang-format on
+}
+
+// A computed key cannot be passed directly to the read source. For a single point, evaluate
+// the key in the input stage of a stream lookup instead of materializing ranges in a separate transaction.
+TIntrusivePtr<TOpTableLookup> TryBuildComputedPointLookup(const TOpRead& read, const TKikimrTableDescription& table,
+                                                         const IPredicateRangeExtractor::TBuildResult& result,
+                                                         TInfoUnitRegistry& registry, TExprContext& ctx) {
+    const auto& keys = table.Metadata->KeyColumnNames;
+    if (!result.LiteralRange || keys.empty() || result.PointPrefixLen != keys.size()
+        || read.Limit || read.RequireSortedRead || read.SortDir != ESortDir::None || !read.ForceIndex.empty()) {
+        return {};
+    }
+
+    const auto& range = *result.LiteralRange;
+    if (!range.Left.Inclusive || !range.Right.Inclusive || range.Left.Columns.size() != keys.size()
+        || range.Left.Columns != range.Right.Columns) {
+        return {};
+    }
+
+    // The lookup consumes the expressions as is, without the range builder's conversions.
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto& value = range.Left.Columns[i];
+        const auto type = value->GetTypeAnn();
+        const auto* keyType = table.SchemeNode->FindItemType(keys[i]);
+        if (!type || type->GetKind() != ETypeAnnotationKind::Data || !keyType
+            || !IsSameAnnotation(*type, *RemoveOptionalType(keyType)) || !IsRepeatable(value)) {
+            return {};
+        }
+    }
+
+    TVector<TExprBase> fields;
+    TUnorderedIUs columns;
+    TOpTableLookup::TLookupKeys lookupKeys;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto id = registry.Add(TInfoUnit("", keys[i]));
+        columns.Add(id);
+        lookupKeys.Append(id, keys[i]);
+        fields.push_back(Build<TCoNameValueTuple>(ctx, read.Pos)
+            .Name().Build(keys[i])
+            .Value(range.Left.Columns[i])
+            .Done());
+    }
+
+    auto rows = Build<TCoAsList>(ctx, read.Pos)
+        .Add<TCoAsStruct>()
+            .Add(fields)
+            .Build()
+        .Done();
+    auto input = MakeIntrusive<TOpEmptySource>(read.Pos, rows.Ptr(), std::move(columns));
+    return MakeIntrusive<TOpTableLookup>(std::move(input), read.Pos, read.GetTable(), read.GetColumns(), std::move(lookupKeys));
 }
 
 // The extractor needs the complete table schema, including keys absent from the Read.
@@ -1064,7 +1115,11 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         // index read cannot be limited. Instead read the single range in the sort order, keep the order through the
         // lookup and let a limit above the filter stop the stream.
         ESortDir orderedStreamDir = ESortDir::None;
-        if (!lookupConjuncts.empty() && top && kqpCtx.Config->OrderPreservingLookupJoinEnabled()
+        const bool orderedStreamEnabled = kqpCtx.Config->OptOrderedIndexLookupStream.Get().GetOrElse(false)
+            || kqpCtx.Config->OrderPreservingLookupJoinEnabled();
+        // The sort column comes from the main table, so a lagging asynchronous index could emit it out of order.
+        const auto* lookupIndex = FindIndexByImplTable(mainMeta, lookupIndexMeta->Name);
+        if (!lookupConjuncts.empty() && top && orderedStreamEnabled && lookupIndex && IsSyncSecondaryIndex(*lookupIndex)
             && CanEvaluateRowReadLimit(*top->Sort.LimitCond) && rangeInfo && rangeInfo->ExpectedMaxRanges
             && *rangeInfo->ExpectedMaxRanges == 1) {
 
@@ -1131,6 +1186,12 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
                                                             std::move(lookupKeys), "Inner", MakeConjunction(lookupConjuncts), std::nullopt);
             // The index supplies actual primary keys, including any NULL components.
             joinLookup->AllowNullKeys = true;
+            joinLookup->KeepRowsOrder = true;
+            if (const auto count = TExprBase(top->Sort.LimitCond->GetExpressionBody()).Maybe<TCoUint64>()) {
+                const ui64 limit = FromString<ui64>(count.Cast().Literal().Value());
+                // Clamp before doubling: 2 * limit wraps for limits from 2^63.
+                joinLookup->MaxRowsProcessing = 2 * std::clamp<ui64>(limit, 50, 32768);
+            }
             auto lookupJoin = MakeIntrusive<TOpIndexLookupJoin>(std::move(joinLookup), read->Pos, "Inner", TJoinIUs{});
             lookupJoin->SatisfiesTopSort = &top->Sort;
             return lookupJoin;
@@ -1217,24 +1278,30 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
 
     // Only the row storage read source takes a literal range, but explain shows it for any storage.
     rangeInfo.LiteralRange = BuildLiteralRange(chosen, chosenKeyColumns, *schemeType, read->Pos, ctx);
+    TIntrusivePtr<IOperator> source;
     if (rangeInfo.LiteralRange) {
         YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Literal range: " << KqpExprToPrettyString(*rangeInfo.LiteralRange, ctx);
+    } else if (kqpCtx.IsScanQuery() && storageType == NYql::EStorageType::RowStorage && !chosenIndexMeta) {
+        source = TryBuildComputedPointLookup(*read, *tableDesc, chosen, props.InfoUnitRegistry, ctx);
     }
 
-    const auto tableCallable = chosenIndexMeta ? BuildTableCallable(*chosenIndexMeta, read->Pos, ctx) : read->TableCallable;
-    const auto sortDir = chosenIndexMeta ? ESortDir::None : read->SortDir;
+    if (!source) {
+        const auto tableCallable = chosenIndexMeta ? BuildTableCallable(*chosenIndexMeta, read->Pos, ctx) : read->TableCallable;
+        const auto sortDir = chosenIndexMeta ? ESortDir::None : read->SortDir;
 
-    auto newRead = MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), storageType, tableCallable, read->OlapFilterLambda,
-                                          read->Limit, std::move(rangeInfo), TExpression(originalLambda, &ctx, &props), sortDir, read->Props, read->Pos);
-    newRead->ForcePrimary = read->ForcePrimary;
-    newRead->ForceIndex = read->ForceIndex;
+        auto newRead = MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), storageType, tableCallable, read->OlapFilterLambda,
+                                              read->Limit, std::move(rangeInfo), TExpression(originalLambda, &ctx, &props), sortDir, read->Props, read->Pos);
+        newRead->ForcePrimary = read->ForcePrimary;
+        newRead->ForceIndex = read->ForceIndex;
+        source = std::move(newRead);
+    }
 
     // An always true filter would stand between the read and its consumers, e.g. an OLAP aggregate.
     if (IsPrunedToTrue(chosen.PrunedLambda)) {
-        return newRead;
+        return source;
     }
 
-    return MakeIntrusive<TOpFilter>(newRead, filter->Pos, filter->Props, TExpression(chosen.PrunedLambda, &ctx, &props), true);
+    return MakeIntrusive<TOpFilter>(std::move(source), filter->Pos, filter->Props, TExpression(chosen.PrunedLambda, &ctx, &props), true);
 }
 
 bool TSelectIndexForTopSortRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {

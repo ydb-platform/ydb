@@ -10,6 +10,7 @@ PEERDIR(
 
 SRCS(
     decorator_ut.cpp
+    event_collision_ut.cpp
     subsystem_ut.cpp
 )
 

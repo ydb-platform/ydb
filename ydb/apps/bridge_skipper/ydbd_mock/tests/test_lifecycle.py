@@ -106,7 +106,7 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(issue.level, 2)
             self.assertEqual(issue.location.compute.state_storage.pile.name, "pile1")
         self.assertEqual(before.self_check_result, health.SelfCheck.DEGRADED)
-        self.assertFalse(before.location.HasField("pile"))
+        self.assertEqual(before.location.pile.name, "pile1")
         self.assertCountEqual([i.type for i in before.issue_log], kinds)
         for issue in before.issue_log:
             self.assertEqual(issue.level, 1)

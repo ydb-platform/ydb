@@ -201,8 +201,7 @@ def build(instance, node) -> ydb_monitoring_pb2.SelfCheckResult:
     result.location.id = node.node_id
     result.location.host = node.label
     result.location.port = node.grpc_port
-    if instance.state.bridged:
-        result.location.pile.name = node.pile_name
+    result.location.pile.name = node.pile_name
     # Explicit diagnostic coverage is required to distinguish healthy storage
     # from an incomplete SelfCheck response with no reported issues.
     database = result.database_status.add(name="/Root", overall=overall)

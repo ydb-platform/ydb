@@ -578,7 +578,7 @@ message ChangefeedFormat {
         FORMAT_DYNAMODB_STREAMS_JSON = 2;
         // Debezium-like change record JSON format for common (row oriented) tables
         FORMAT_DEBEZIUM_JSON = 3;
-        // Ydb.Cdc.ChangeRecord with native row-table cells.
+        // Serialized Ydb.Cdc.ChangeRecord.
         FORMAT_BINARY = 4;
     }
 }
@@ -899,7 +899,7 @@ message ColumnMeta {
     }
     optional ColumnCompression compression = 8;
     repeated ColumnEncoding encoding = 9;
-    // Physical row-table column id, or zero if unspecified. Ignored by CreateTable.
+    // Physical column ID (0 if unknown). Ignored by CreateTable.
     uint32 column_id = 12;
 }
 
@@ -1219,8 +1219,6 @@ message CreateTableRequest {
     repeated TableMultiColumnStatistics statistics = 22;
     // Named storage tiers for a row table.
     repeated Tier tiers = 23;
-    // Used by backup and restore. Zero if unspecified. Ignored by CreateTable.
-    uint32 next_column_id = 24;
 }
 
 message CreateTableResponse {
@@ -1504,7 +1502,7 @@ message DescribeTableResult {
     // Actual number of table partitions (shards), always filled, so clients
     // don't need to request shard_key_bounds or table_stats.
     uint64 partition_count = 21;
-    // Zero if unspecified. May exceed max(column id) + 1 after DROP COLUMN.
+    // Next ID for ADD COLUMN (0 if unknown).
     uint32 next_column_id = 22;
 }
 

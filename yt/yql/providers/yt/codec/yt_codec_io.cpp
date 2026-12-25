@@ -1552,6 +1552,14 @@ public:
         auto rowIndices = batch->GetColumnByName("$row_index");
         YQL_ENSURE(rowIndices || decoder.Dynamic || Specs_.IsTableContent_);
 
+        // index of the first row in the block
+        ui64 blockRowIndex = rowIndices ? std::dynamic_pointer_cast<arrow::Int64Scalar>(ARROW_RESULT(rowIndices->GetScalar(0)))->value : 0;
+
+        if (decoder.StructSize == 0 || (decoder.StructSize == 1 && decoder.FillBlockStructSize)) {
+            Chunks_.emplace_back(blockRowIndex, batch->num_rows(), std::vector<arrow::Datum>{});
+            return true;
+        }
+
         arrow::compute::ExecContext execContext(Pool_);
         std::vector<arrow::Datum> convertedBatch(decoder.StructSize);
         for (size_t i = 0; i < inputFields.size(); i++) {
@@ -1595,9 +1603,6 @@ public:
 
             convertedBatch[inputFields[i].StructIndex] = ColumnConverters_[i]->Convert(batchColumn->data());
         }
-
-        // index of the first row in the block
-        ui64 blockRowIndex = rowIndices ? std::dynamic_pointer_cast<arrow::Int64Scalar>(ARROW_RESULT(rowIndices->GetScalar(0)))->value : 0;
 
         NUdf::TArgsDechunker dechunker(std::move(convertedBatch));
         std::vector<arrow::Datum> chunk;

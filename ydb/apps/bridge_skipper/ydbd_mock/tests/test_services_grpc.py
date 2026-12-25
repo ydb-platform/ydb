@@ -190,6 +190,17 @@ class SuccessEnvelopeTest(GrpcCase):
 
 
 class BridgeFlowTest(GrpcCase):
+    async def test_hot_standby_is_visible_from_the_primary(self):
+        c = await self.make()
+        label = c.label("pile1")
+        hot = ydb_bridge_common_pb2.PileState.HOT_STANDBY
+        op = await self.update(c, label, ("pile2", hot))
+        self.assertEqual(op.status, model.SUCCESS)
+        got = await self.get_state(c, label)
+        self.assertEqual(got.generation, 2)
+        self.assertEqual([(s.pile_name, s.state) for s in got.pile_states], [("pile1", PRIMARY), ("pile2", hot)])
+        await wait_until(lambda: self._replica_vector(c, "pile2", [PRIMARY, hot]), message="standby replica")
+
     async def test_failover_on_one_instance_is_seen_on_the_other(self):
         c = await self.make()
         op = await self.update(c, c.label("pile1"), ("pile2", DISC))
@@ -222,8 +233,6 @@ class BridgeFlowTest(GrpcCase):
             ([("pile2", NOTSYNC)], model.INTERNAL_ERROR,
              "Invalid transition from SYNCHRONIZED to NOT_SYNCHRONIZED_1"),
             ([("pile2", ydb_bridge_common_pb2.PileState.UNSPECIFIED)], model.INTERNAL_ERROR,
-             "Unsupported pile state"),
-            ([("pile2", ydb_bridge_common_pb2.PileState.HOT_STANDBY)], model.INTERNAL_ERROR,
              "Unsupported pile state"),
             ([("pile2", getattr(ydb_bridge_common_pb2.PileState, "INACTIVE", 7))],
              model.BAD_REQUEST if model.PUB_INACTIVE is not None else model.INTERNAL_ERROR,

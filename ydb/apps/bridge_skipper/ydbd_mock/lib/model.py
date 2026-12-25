@@ -20,6 +20,7 @@ PUB_SYNCHRONIZED = PileState.SYNCHRONIZED
 PUB_NOT_SYNCHRONIZED = PileState.NOT_SYNCHRONIZED
 PUB_SUSPENDED = PileState.SUSPENDED
 PUB_DISCONNECTED = PileState.DISCONNECTED
+PUB_HOT_STANDBY = PileState.HOT_STANDBY
 # Older schemas do not have the state used by the add/remove-pile API.
 PUB_INACTIVE = getattr(PileState, "INACTIVE", None)
 
@@ -56,6 +57,7 @@ class Stored(enum.IntEnum):
     SYNCHRONIZED = 3
     SUSPENDED = 4
     INACTIVE = 5
+    HOT_STANDBY = 6
 
 
 class Stage(enum.IntEnum):
@@ -75,6 +77,7 @@ TRAITS = {
     Stored.DISCONNECTED: (False, False, False),
     Stored.SUSPENDED: (False, True, True),
     Stored.INACTIVE: (False, False, False),
+    Stored.HOT_STANDBY: (False, False, True),
 }
 
 
@@ -235,6 +238,8 @@ def public_state(state: ClusterState, index: int) -> int:
         return PUB_SYNCHRONIZED
     if stored == Stored.INACTIVE:
         return PUB_INACTIVE
+    if stored == Stored.HOT_STANDBY:
+        return PUB_HOT_STANDBY
     return PUB_SUSPENDED
 
 
@@ -259,10 +264,11 @@ def derive(
 
     `per_pile` replaces the whole vector, `updates` replaces individual entries.
     Sync record rules (the same for admin requests and follow-ups):
-    - a pile that changed to DISCONNECTED or SUSPENDED is marked unsynced at the new generation, except
+    - a pile that changed to DISCONNECTED, SUSPENDED or HOT_STANDBY is marked unsynced at the new generation, except
       SUSPENDED -> DISCONNECTED, which keeps the record of the suspension (NotifyBridgeSuspended);
     - a pile that changed to SYNCHRONIZED drops its record;
-    - NOT_SYNCHRONIZED_1 and _2 leave the record untouched.
+    - fast rejoin from HOT_STANDBY to NOT_SYNCHRONIZED_2 starts a new sync record;
+    - other transitions to NOT_SYNCHRONIZED_1 and _2 leave the record untouched.
     """
     new = old.copy()
     if per_pile is not None:
@@ -281,7 +287,8 @@ def derive(
         now = new.stored(i)
         if now == Stored.DISCONNECTED and old.stored(i) == Stored.SUSPENDED and i in new.sync:
             continue
-        if now in (Stored.DISCONNECTED, Stored.SUSPENDED):
+        if now in (Stored.DISCONNECTED, Stored.SUSPENDED, Stored.HOT_STANDBY) or (
+                old.stored(i) == Stored.HOT_STANDBY and now == Stored.NOT_SYNCHRONIZED_2):
             new.sync[i] = new.generation
         elif now == Stored.SYNCHRONIZED:
             new.sync.pop(i, None)
@@ -325,7 +332,7 @@ class SyncTracker:
     def on_commit(self, old: ClusterState, new: ClusterState) -> None:
         for i in changed_piles(old, new):
             now = new.stored(i)
-            if now in (Stored.DISCONNECTED, Stored.SUSPENDED):
+            if now in (Stored.DISCONNECTED, Stored.SUSPENDED, Stored.HOT_STANDBY):
                 self.stage[i] = Stage.BLOCKS
                 self.bsc_cleared[i] = False
             elif now == Stored.SYNCHRONIZED:

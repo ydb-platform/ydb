@@ -34,6 +34,7 @@ class TraitsTest(unittest.TestCase):
             D: (False, False, False),
             X: (False, True, True),
             Stored.INACTIVE: (False, False, False),
+            Stored.HOT_STANDBY: (False, False, True),
         }
         self.assertEqual(model.TRAITS, expected)
         for stored, (data, config, connect) in expected.items():
@@ -58,6 +59,7 @@ class PublicStateTest(unittest.TestCase):
             S: model.PUB_SYNCHRONIZED,
             X: model.PUB_SUSPENDED,
             Stored.INACTIVE: model.PUB_INACTIVE,
+            Stored.HOT_STANDBY: model.PUB_HOT_STANDBY,
         }
         for n in (1, 2, 3):
             for combo in itertools.product(list(Stored), repeat=n):
@@ -89,6 +91,17 @@ class PublicStateTest(unittest.TestCase):
 
 
 class JsonTest(unittest.TestCase):
+    def test_hot_standby_snapshot(self):
+        data = st([S, S], generation=7, sync={1: 5}).to_json()
+        data["per_pile"][1] = 6
+        state = ClusterState.from_json(data)
+        state.validate(2)
+        self.assertEqual(state.stored(1), Stored.HOT_STANDBY)
+        self.assertEqual(state.to_json(), data)
+        self.assertEqual(model.public_name(model.public_state(state, 1)), "HOT_STANDBY")
+        self.assertEqual(model.required_set(state), [0])
+        self.assertEqual(model.push_targets(state, state), [1])
+
     def test_round_trip(self):
         s = st([D, N2, X], primary=1, promoted=1, generation=7, quorum_piles_last=["a"], sync={0: 3, 2: 5})
         data = s.to_json()

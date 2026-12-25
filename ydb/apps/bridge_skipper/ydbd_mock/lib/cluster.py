@@ -297,7 +297,8 @@ class PileInstance:
                     return MockError(model.UNAVAILABLE, "Node has cluster state generation# %d older than "
                                      "expected_generation# %d, the update was not applied" % (
                                          cur.generation, expected_generation))
-            result = validator.validate_update(cur, updates, quorum_piles, self.names)
+            result = validator.validate_update(
+                cur, updates, quorum_piles, self.names, has_static_quorum=self.has_static_quorum)
             return result.state if result.ok else result.error
 
         async def run() -> Outcome:

@@ -3308,6 +3308,8 @@ message TColumnShardConfig {
     // A write is rejected if a row it produces takes more uncompressed bytes than this, 0 means no limit.
     // The default is under the 8 MiB blob limit: a serialized value takes more bytes than the value itself.
     optional uint64 MaxRowSizeBytes = 82 [default = 8192000];
+    optional uint64 GlobalDictionaryMaxSizeBytes = 83 [default = 524288000];
+    optional uint64 GlobalDictionaryMaxEntriesCount = 84 [default = 100000];
 }
 
 // Cluster config for the database-wide small-blobs quota. Per-database limits are derived from

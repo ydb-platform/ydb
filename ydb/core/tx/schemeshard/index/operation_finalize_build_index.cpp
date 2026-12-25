@@ -389,18 +389,14 @@ public:
             const auto* column = context.SS->Tables.at(tablePathId)->Columns.FindPtr(finalizeMainTable.GetBuildColumnId());
             const auto& outcome = finalizeMainTable.GetOutcome();
             const bool apply = outcome.HasApply() && !outcome.GetApply().HasIndexPathId();
-            const bool cancel = !finalizeMainTable.HasOutcome();
             if (!Transaction.GetInternal() || !build || !(*build)->IsBuildGeneratedColumn() || (*build)->IsBroken
                 || (*build)->ApplyTxId != OperationId.GetTxId() || (*build)->ApplyTxDone
                 || (*build)->ApplyTxStatus == NKikimrScheme::StatusAccepted
                 || (*build)->TablePathId != tablePathId || !(*build)->LockTxId
                 || Transaction.GetLockGuard().GetOwnerTxId() != ui64((*build)->LockTxId)
                 || finalizeMainTable.GetBuildColumnId() != (*build)->BuildColumns.front().ColumnId
-                || !(apply && (*build)->State == TIndexBuildInfo::EState::Applying
-                    || cancel && ((*build)->State == TIndexBuildInfo::EState::Cancellation_Applying
-                        || (*build)->State == TIndexBuildInfo::EState::Rejection_Applying))
-                || (apply && (!column || column->IsDropped() || !column->IsBuildInProgress))
-                || (cancel && column && !column->IsDropped()))
+                || !apply || (*build)->State != TIndexBuildInfo::EState::Applying
+                || !column || column->IsDropped() || !column->IsBuildInProgress)
             {
                 result->SetError(NKikimrScheme::StatusInvalidParameter, "Generated-column finalization target changed or published");
                 return result;

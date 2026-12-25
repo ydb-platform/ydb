@@ -153,7 +153,7 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
         }
         if (buildColumnId) {
             op->SetBuildColumnId(buildColumnId);
-            op->MutableOutcome()->MutableApplyColumn();
+            op->MutableOutcome()->MutableApply();
         }
         if (!indexName.empty()) {
             TPath index = table.Child(indexName);

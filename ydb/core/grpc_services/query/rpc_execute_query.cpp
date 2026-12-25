@@ -298,8 +298,11 @@ private:
             : NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY;
 
 
-        auto cachePolicy = google::protobuf::Arena::CreateMessage<Ydb::Table::QueryCachePolicy>(Request_->GetArena());
-        cachePolicy->set_keep_in_cache(true);
+        static const Ydb::Table::QueryCachePolicy cachePolicy = [] {
+            Ydb::Table::QueryCachePolicy policy;
+            policy.set_keep_in_cache(true);
+            return policy;
+        }();
 
         auto settings = NKqp::NPrivateEvents::TQueryRequestSettings()
             .SetKeepSession(false)
@@ -321,7 +324,7 @@ private:
             txControl,
             &req->parameters(),
             GetCollectStatsMode(req->stats_mode()),
-            cachePolicy,
+            &cachePolicy,
             nullptr, // operationParams
             settings,
             req->pool_id(),
@@ -451,7 +454,11 @@ private:
             return;
         }
 
-        Ydb::Query::ExecuteQueryResponsePart response;
+        Ydb::Query::ExecuteQueryResponsePart localResponse;
+        // Swapping a result set across arenas would copy its rows and columns.
+        auto& response = kqpResponse.GetYdbResults().empty()
+            ? localResponse
+            : *ev->Get()->Arena->Allocate<Ydb::Query::ExecuteQueryResponsePart>();
 
         if (NeedReportStats(*Request_->GetProtoRequest())) {
             hasTrailingMessage = true;
@@ -496,8 +503,6 @@ private:
             Y_PROTOBUF_SUPPRESS_NODISCARD response.SerializeToString(&out);
             ReplySerializedAndFinishStream(record.GetYdbStatus(), std::move(out));
         } else {
-            NYql::TIssues issues;
-            NYql::IssuesFromMessage(issueMessage, issues);
             ReplyFinishStream(record.GetYdbStatus(), issueMessage);
         }
     }

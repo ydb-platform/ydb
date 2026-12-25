@@ -21,6 +21,10 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
+TString ExportDirName(ui64 exportId) {
+    return Sprintf("export-%" PRIu64, exportId);
+}
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> MkDirPropose(
     TSchemeShard* ss,
     TTxId txId,
@@ -37,7 +41,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> MkDirPropose(
     modifyScheme.SetWorkingDir(domainPath.PathString());
 
     auto& mkDir = *modifyScheme.MutableMkDir();
-    mkDir.SetName(Sprintf("export-%" PRIu64, exportInfo.Id));
+    mkDir.SetName(ExportDirName(exportInfo.Id));
 
     return propose;
 }
@@ -52,6 +56,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CopyTablesPropose(
 
     auto& modifyScheme = *record.AddTransaction();
     modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables);
+    // Copy destinations are names. Do not copy into a replacement directory.
+    modifyScheme.AddApplyIf()->SetPathId(exportInfo.ExportPathId.LocalPathId);
     modifyScheme.SetInternal(true);
 
     auto& copyTables = *modifyScheme.MutableCreateConsistentCopyTables()->MutableCopyTableDescriptions();
@@ -65,7 +71,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CopyTablesPropose(
 
         auto& desc = *copyTables.Add();
         desc.SetSrcPath(item.SourcePathName);
-        desc.SetDstPath(ExportItemPathName(ss, exportInfo, itemIdx));
+        desc.SetDstPath(ExportItemPath(ss, exportInfo, itemIdx).PathString());
         desc.SetOmitIndexes(!exportInfo.IncludeIndexData);
         desc.SetOmitFollowers(true);
         desc.SetIsBackup(true);
@@ -221,7 +227,7 @@ TTableInfo* FindExportBackupPublication(
     {
         return nullptr;
     }
-    const auto path = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
+    const auto path = ExportItemPath(ss, exportInfo, itemIdx);
     if (!path.IsResolved()) {
         return nullptr;
     }
@@ -401,6 +407,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
     auto& modifyScheme = *record.AddTransaction();
     modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpBackup);
     modifyScheme.SetInternal(true);
+    modifyScheme.AddApplyIf()->SetPathId(exportInfo.ExportPathId.LocalPathId);
 
     const TPath exportPath = TPath::Init(exportInfo.ExportPathId, ss);
     auto& task = *modifyScheme.MutableBackup();
@@ -577,6 +584,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> DropPropose(
 
     auto& drop = *modifyScheme.MutableDrop();
     drop.SetName(ToString(itemIdx));
+    // Bind cleanup to the original directory even if the name is reused before execution.
+    modifyScheme.AddApplyIf()->SetPathId(exportInfo.ExportPathId.LocalPathId);
 
     return propose;
 }
@@ -597,7 +606,8 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> DropPropose(
     modifyScheme.SetWorkingDir(domainPath.PathString());
 
     auto& drop = *modifyScheme.MutableDrop();
-    drop.SetName(Sprintf("export-%" PRIu64, exportInfo.Id));
+    drop.SetId(exportInfo.ExportPathId.LocalPathId);
+    drop.SetName(ExportDirName(exportInfo.Id));
 
     return propose;
 }
@@ -615,16 +625,20 @@ THolder<TEvSchemeShard::TEvCancelTx> CancelPropose(
     return propose;
 }
 
-TString ExportItemPathName(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx) {
+TPath ExportItemPath(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx) {
     Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
     const auto& item = exportInfo.Items[itemIdx];
 
     const TPath exportPath = TPath::Init(exportInfo.ExportPathId, ss);
-    if (item.ParentIdx == Max<ui32>()) {
-        return TStringBuilder() << exportPath.PathString() << "/" << itemIdx;
-    } else {
-        return TStringBuilder() << exportPath.PathString() << "/" << item.ParentIdx << "/" << item.SourcePathName;
+    // Looking the directory up again by name could attach recovery to a
+    // transaction running on a replacement table under a different directory.
+    if (!exportPath.Check().IsResolved().NotDeleted()) {
+        return TPath(ss);
     }
+    if (item.ParentIdx == Max<ui32>()) {
+        return exportPath.Child(ToString(itemIdx));
+    }
+    return exportPath.Child(ToString(item.ParentIdx)).Child(item.SourcePathName, TPath::TSplitChildTag{});
 }
 
 void PrepareDropping(
@@ -645,7 +659,7 @@ void PrepareDropping(
 
         item.WaitTxId = InvalidTxId;
         item.State = TExportInfo::EState::Dropped;
-        const TPath itemPath = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
+        const TPath itemPath = ExportItemPath(ss, exportInfo, itemIdx);
         if (IsPathTypeTable(item) && itemPath.IsResolved() && !itemPath.IsDeleted()) {
             item.State = TExportInfo::EState::Dropping;
             if (exportInfo.State == TExportInfo::EState::AutoDropping) {

@@ -51,7 +51,7 @@ namespace {
             itemProgress.set_parts_completed(txState.Shards.size() - txState.ShardsInProgress.size());
             *itemProgress.mutable_start_time() = SecondsToProtoTimeStamp(txState.StartTime.Seconds());
         } else {
-            const auto path = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
+            const auto path = ExportItemPath(ss, exportInfo, itemIdx);
             if (!path.IsResolved() || !ss->Tables.contains(path.Base()->PathId)) {
                 return;
             }

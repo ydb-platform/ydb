@@ -66,7 +66,7 @@ struct TSchemeShard::TExport::TTxForget: public TSchemeShard::TXxport::TTxBase {
         NIceDb::TNiceDb db(txc.DB);
 
         const TPath exportPath = TPath::Init(exportInfo->ExportPathId, Self);
-        if (!exportPath.IsResolved()) {
+        if (!exportPath.Check().IsResolved().NotDeleted()) {
             SendNotificationsIfFinished(exportInfo, true); // for tests
 
             Self->PersistRemoveExport(db, *exportInfo);

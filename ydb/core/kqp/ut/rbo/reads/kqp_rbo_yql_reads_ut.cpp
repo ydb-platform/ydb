@@ -2013,6 +2013,67 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         CompareYson("[[1u]]", FormatResultSetYson(limitedGroups.GetResultSet(0)));
     }
 
+    Y_UNIT_TEST_QUAD(ScanQueryRowReader, SourceRead, PhysicalStagePeephole) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
+        config->SetEnableKqpScanQuerySourceRead(SourceRead);
+        config->SetEnableNewRBOPhysicalStagePeephole(PhysicalStagePeephole);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        const auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE t (a Int64 NOT NULL, b String NOT NULL, c Int64 NOT NULL, PRIMARY KEY (a, c))
+                WITH (PARTITION_AT_KEYS = (3, 6));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+        InsertIntoSchema0(db, "/Root/t", 9);
+
+        const auto before = GetNewRBOCompileCounters(kikimr);
+
+        size_t queries = 0;
+        const auto check = [&](const TString& query, const TString& expected, const TString& scanRead,
+                               const TParams& params = TParamsBuilder().Build()) {
+            ++queries;
+            auto stream = db.StreamExecuteScanQuery(query, params,
+                TStreamExecScanQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(stream.IsSuccess(), query << ": " << stream.GetIssues().ToString());
+            const auto result = CollectStreamResult(stream);
+            CompareYson(expected, result.ResultSetYson);
+            UNIT_ASSERT_C(result.QueryStats && result.Ast, query);
+            const auto& ast = *result.Ast;
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("KqpRowsSourceSettings"), SourceRead, query << ": " << ast);
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("KqpWideReadTable"), !SourceRead, query << ": " << ast);
+            if (!SourceRead) {
+                UNIT_ASSERT_STRING_CONTAINS(ast, "(" + scanRead + " ");
+            }
+            return result;
+        };
+
+        check("SELECT COUNT(*) FROM t;", "[[9u]]", "KqpWideReadTableRanges");
+        const auto key = TParamsBuilder().AddParam("$key").Int64(2).Build().Build();
+        const auto point = check("DECLARE $key AS Int64; SELECT * FROM t WHERE a = $key AND c = 3;",
+            R"([[2;"2_b";3]])", "KqpWideReadTable", key);
+        UNIT_ASSERT_VALUES_EQUAL(point.QueryStats->query_phases_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(point.QueryStats->query_phases(0).affected_shards(), 1);
+        // Only a read source can return the single partition directly.
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(*point.Ast, "DqCnUnionAll"), SourceRead ? 0 : 1, *point.Ast);
+
+        check("SELECT a FROM t WHERE a >= 2 ORDER BY a LIMIT 2;", "[[2];[3]]", "KqpWideReadTable");
+        // A scan fetcher cannot reverse its input, so it must retain the descending sort.
+        check("SELECT a FROM t WHERE a <= 3 ORDER BY a DESC LIMIT 2;", "[[3];[2]]", "KqpWideReadTable");
+        // The range list is computed in a separate transaction for either reader.
+        check("SELECT a FROM t WHERE a IN (1, 7) ORDER BY a;", "[[1];[7]]", "KqpWideReadTableRanges");
+
+        const auto after = GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT(after.first >= before.first + queries);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+    }
+
     Y_UNIT_TEST(ComputedPointLookup) {
         NKikimrConfig::TAppConfig appConfig;
         auto* config = appConfig.MutableTableServiceConfig();

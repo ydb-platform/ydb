@@ -1017,6 +1017,148 @@ Y_UNIT_TEST_SUITE(TStreamingOffsetRecoveryPlan) {
         UNIT_ASSERT(!plan.at(6).GetProgram().HasForeignTaskId());
     }
 
+    Y_UNIT_TEST(AggregationRequiresSameUpstreamSourcesPerTable) {
+        TReplayTestGraph graph;
+        graph.Source();
+        auto other = graph.Builder.Task(/* id */ 2);
+        other.Input().TopicSource("other", /* partitionsCount */ 1, /* dqPartitionsCount */ 1, /* eachPartition */ 0);
+        SetReplayProgram(*other.Task);
+        auto merge = graph.Builder.Task(/* id */ 3);
+        merge.Input().Channel().In->MutableChannels(0)->SetSrcTaskId(1);
+        SetReplayProgram(*merge.Task);
+        auto first = graph.Builder.Task(/* id */ 4);
+        first.Task->SetStageId(4);
+        first.Input().Channel().In->MutableChannels(0)->SetSrcTaskId(3);
+        SetAggregationProgram(*first.Task, "/Root/first");
+        auto second = graph.Builder.Task(/* id */ 5);
+        second.Task->SetStageId(5);
+        second.Input().Channel().In->MutableChannels(0)->SetSrcTaskId(2);
+        SetAggregationProgram(*second.Task, "/Root/second");
+
+        const auto single = graph.Params();
+        merge.Task->MutableInputs(0)->AddChannels()->SetSrcTaskId(2);
+        const auto both = graph.Params();
+
+        auto reordered = both;
+        reordered.MutableTasks(2)->MutableInputs(0)->MutableChannels()->SwapElements(/* index1 */ 0, /* index2 */ 1);
+        reordered.MutableTasks(3)->MutableInputs(0)->AddChannels()->SetSrcTaskId(1);
+        TStateLoadPlan restored;
+        NYql::TIssues restoreIssues;
+        UNIT_ASSERT_C(OffsetPlan(both, reordered, /* force */ false, restored, restoreIssues), restoreIssues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(restored.at(4).GetProgram().GetForeignTaskId(), 4);
+
+        for (bool addSource : { false, true }) {
+            const auto& previous = addSource ? single : both;
+            const auto& next = addSource ? both : single;
+
+            for (bool force : { false, true }) {
+                TStateLoadPlan plan;
+                NYql::TIssues issues;
+                UNIT_ASSERT_VALUES_EQUAL_C(OffsetPlan(previous, next, force, plan, issues), force, issues.ToString());
+                UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Streaming aggregation sources changed for output table /Root/first");
+
+                if (force) {
+                    UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "FORCE=true discards this state");
+                    UNIT_ASSERT(!plan.at(4).GetProgram().HasForeignTaskId());
+                    UNIT_ASSERT_VALUES_EQUAL(plan.at(5).GetProgram().GetForeignTaskId(), 5);
+                    UNIT_ASSERT_VALUES_EQUAL(plan.at(1).GetSources(0).GetForeignTasksSources(0).GetTaskId(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(plan.at(2).GetSources(0).GetForeignTasksSources(0).GetTaskId(), 2);
+                } else {
+                    UNIT_ASSERT(plan.empty());
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(ManyAggregationsShareAnUpstreamBranch) {
+        TReplayTestGraph graph;
+        graph.Source(/* id */ 100, /* partition */ 0, /* partitions */ 2);
+        graph.Source(/* id */ 101, /* partition */ 1, /* partitions */ 2);
+        auto shared = graph.Builder.Task(/* id */ 90);
+        shared.Input().Channel().In->MutableChannels(0)->SetSrcTaskId(100);
+        SetReplayProgram(*shared.Task);
+
+        constexpr ui32 aggregationCount = 70;
+        for (ui32 id = 1; id <= aggregationCount; ++id) {
+            auto output = graph.Builder.Task(id);
+            output.Task->SetStageId(id);
+            auto* input = output.Input().Channel().In;
+            input->MutableChannels(0)->SetSrcTaskId(90);
+
+            if (id % 2) {
+                input->AddChannels()->SetSrcTaskId(101);
+            }
+
+            SetAggregationProgram(*output.Task, TStringBuilder() << "/Root/result" << id);
+        }
+
+        const auto previous = graph.Params();
+        shared.Task->MutableInputs(0)->AddChannels()->SetSrcTaskId(101);
+        const auto next = graph.Params();
+        TStateLoadPlan plan;
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(OffsetPlan(previous, next, /* force */ true, plan, issues), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(issues.Size(), aggregationCount / 2);
+
+        for (ui32 id = 1; id <= aggregationCount; ++id) {
+            const auto& program = plan.at(id).GetProgram();
+            if (id % 2) {
+                UNIT_ASSERT_VALUES_EQUAL(program.GetForeignTaskId(), id);
+            } else {
+                UNIT_ASSERT(!program.HasForeignTaskId());
+            }
+        }
+    }
+
+    Y_UNIT_TEST(UnresolvedDependenciesOnlyInvalidateAffectedAggregations) {
+        TReplayTestGraph graph;
+        graph.Source();
+        auto branch = graph.Builder.Task(/* id */ 2);
+        branch.Input().Channel().In->MutableChannels(0)->SetSrcTaskId(1);
+        SetReplayProgram(*branch.Task);
+
+        for (ui32 id : { 3, 4 }) {
+            auto output = graph.Builder.Task(id);
+            output.Task->SetStageId(id);
+            output.Input().Channel().In->MutableChannels(0)->SetSrcTaskId(id == 3 ? 2 : 1);
+            SetAggregationProgram(*output.Task, TStringBuilder() << "/Root/result" << id);
+        }
+
+        const auto previous = graph.Params();
+
+        for (ui64 parent : { 3, 99 }) {   // Cycle or missing parent.
+            branch.Task->MutableInputs(0)->MutableChannels(0)->SetSrcTaskId(parent);
+            const auto next = graph.Params();
+            TStateLoadPlan plan;
+            NYql::TIssues issues;
+            UNIT_ASSERT(!OffsetPlan(previous, next, /* force */ false, plan, issues));
+            UNIT_ASSERT(plan.empty());
+            UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Cannot validate streaming aggregation sources for output table /Root/result3");
+            issues.Clear();
+            UNIT_ASSERT_C(OffsetPlan(previous, next, /* force */ true, plan, issues), issues.ToString());
+            UNIT_ASSERT(!plan.at(3).GetProgram().HasForeignTaskId());
+            UNIT_ASSERT_VALUES_EQUAL(plan.at(4).GetProgram().GetForeignTaskId(), 4);
+        }
+    }
+
+    Y_UNIT_TEST(AggregationChecksPhysicalInputsEvenWhenTopicPathsMatch) {
+        TReplayTestGraph graph;
+        graph.Source(/* id */ 1, /* partition */ 0, /* partitions */ 2);
+        graph.Source(/* id */ 2, /* partition */ 1, /* partitions */ 2);
+        SetAggregationProgram(*graph.Builder.Graph.Mutable(0), "/Root/first");
+        SetAggregationProgram(*graph.Builder.Graph.Mutable(1), "/Root/second");
+        const auto previous = graph.Params();
+        auto next = previous;
+        next.MutableTasks(0)->MutableMeta()->Swap(next.MutableTasks(1)->MutableMeta());
+
+        TStateLoadPlan plan;
+        NYql::TIssues issues;
+        UNIT_ASSERT(!OffsetPlan(previous, next, /* force */ false, plan, issues));
+        UNIT_ASSERT(plan.empty());
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Streaming aggregation sources changed for output table /Root/first");
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Streaming aggregation sources changed for output table /Root/second");
+    }
+
     Y_UNIT_TEST(RemovedAggregationAndChangedTaskCountRequireForce) {
         for (bool removed : { false, true }) {
             TReplayTestGraph old;

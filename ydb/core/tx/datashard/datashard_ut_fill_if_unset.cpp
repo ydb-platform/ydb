@@ -354,7 +354,7 @@ public:
         NKikimrSchemeOp::TTableDescription schema;
         active.GetSchema(schema);
         auto ready = MakeIntrusive<NDataShard::TUserTable>(active, schema);
-        UNIT_ASSERT(ready->FinishOwnedColumnBuilding(ValueColumn, BuildId, NDataShard::TUserTable::EColumnBuildOutcome::Apply));
+        UNIT_ASSERT(ready->PublishGeneratedColumn(ValueColumn, BuildId));
         UNIT_ASSERT(!ready->Columns.at(ValueColumn).IsBuildInProgress);
         UNIT_ASSERT_VALUES_EQUAL(ready->Columns.at(ValueColumn).BuildIndexId, 0u);
 

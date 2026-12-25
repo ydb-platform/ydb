@@ -747,7 +747,8 @@ namespace NKikimr::NStorage {
             // the operation of any kind waiting out pile leases has proposed nothing, and the failover has to wait too
             throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
         }
-        if (WaitingForConfigValidation && ControllerOp == EControllerOp::OTHER) {
+        if (WaitingForConfigValidation && (ControllerOp == EControllerOp::OTHER ||
+                (ControllerOp == EControllerOp::BRIDGE_CONVERSION && failover == EKind::DataCenterFailover))) {
             const char *kind = failover == EKind::BridgeFailover ? "bridge" : "data center";
             throw TExRace() << "Config validation interrupted by " << kind << " failover";
         }
@@ -922,6 +923,8 @@ namespace NKikimr::NStorage {
                     : "Can't convert the cluster to bridge mode: BSC has an incompatible group state: ")
                     << record.GetErrorReason();
             }
+            // The BSC reply may arrive ahead of EvFailoverQueued after the failover has entered the queue.
+            HandleFailoverQueued();
             WaitingForConfigValidation = false;
             NTabletPipe::CloseAndForgetClient(SelfId(), ControllerPipeId); // BSC is not needed anymore
             return StartProposition(&ProposedStorageConfig);

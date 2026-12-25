@@ -3024,7 +3024,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
                 PRIMARY KEY (Key1, Key2),
                 INDEX idx_bloom1 LOCAL USING bloom_filter ON (Key1) WITH (false_positive_probability=0.03),
                 INDEX idx_bloom2 LOCAL USING bloom_filter ON (Key1, Key2)
-            );
+            ) WITH (KEY_BLOOM_FILTER = DISABLED);
         )");
 
         // (1) Both bloom filters are TTableIndex scheme objects (children of the table), and the
@@ -3034,7 +3034,12 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         };
         UNIT_ASSERT_VALUES_EQUAL(pathType("/Root/T/idx_bloom1"), NKikimrSchemeOp::EPathTypeTableIndex);
         UNIT_ASSERT_VALUES_EQUAL(pathType("/Root/T/idx_bloom2"), NKikimrSchemeOp::EPathTypeTableIndex);
-        UNIT_ASSERT_VALUES_EQUAL(BloomFilterPartitionConfig(kikimr).ByKeyFilterPrefixesSize(), 2);
+        const auto config = BloomFilterPartitionConfig(kikimr);
+        UNIT_ASSERT(config.HasEnableFilterByKey() && !config.GetEnableFilterByKey());
+        UNIT_ASSERT_VALUES_EQUAL(config.ByKeyFilterPrefixesSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(0).GetPrefixLength(), 1);
+        UNIT_ASSERT_DOUBLES_EQUAL(config.GetByKeyFilterPrefixes(0).GetFalsePositiveProbability(), 0.03, 1e-9);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(1).GetPrefixLength(), 2);
 
         // (2) DescribeTable lists each named bloom filter exactly once (the per-index engine prefix
         // must NOT also synthesize an "idx_bloom_<N>" entry for a prefix backed by a scheme object).

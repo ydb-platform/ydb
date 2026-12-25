@@ -1603,6 +1603,33 @@ column_families {
         CheckVectorIndexDescriptionRoundTrip(false);
     }
 
+    Y_UNIT_TEST(RestoreNamedBloomFiltersWithoutGlobalIndexes) {
+        TActorSystemStub actorSystem;
+        Ydb::Table::CreateTableRequest request;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(R"(
+            primary_key: ["k1", "k2"]
+            indexes { name: "ix" index_columns: "k1" local_bloom_filter_index {} }
+            indexes { name: "rebuild" index_columns: "v" global_index {} }
+            indexes { name: "idx_bloom_1" index_columns: ["k1", "k2"] local_bloom_filter_index { false_positive_probability: 0.02 } }
+        )", &request));
+
+        NKikimrSchemeOp::TIndexedTableCreationConfig indexed;
+        auto status = Ydb::StatusIds::SUCCESS;
+        TString error;
+        UNIT_ASSERT_C(FillIndexDescription(indexed, request, false, status, error, EIndexDescriptionFilter::OnlyLocalBloom), error);
+        UNIT_ASSERT_VALUES_EQUAL(indexed.IndexDescriptionSize(), 2);
+        const auto& first = indexed.GetIndexDescription(0);
+        UNIT_ASSERT_VALUES_EQUAL(first.GetName(), "ix");
+        UNIT_ASSERT_VALUES_EQUAL(first.GetType(), NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
+        UNIT_ASSERT_VALUES_EQUAL(NTable::GetBloomFilterFpp(first.GetBloomFilterDescription()), NTable::DefaultBloomFilterFpp);
+        const auto& second = indexed.GetIndexDescription(1);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetName(), "idx_bloom_1");
+        UNIT_ASSERT_VALUES_EQUAL(second.KeyColumnNamesSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(second.GetKeyColumnNames(0), "k1");
+        UNIT_ASSERT_VALUES_EQUAL(second.GetKeyColumnNames(1), "k2");
+        UNIT_ASSERT_VALUES_EQUAL(second.GetBloomFilterDescription().GetFalsePositiveProbability(), 0.02);
+    }
+
     Y_UNIT_TEST(RestorePhysicalBloomFilterPrefixesAndGlobalIndex) {
         TActorSystemStub actorSystem;
         Ydb::Table::CreateTableRequest request;
@@ -1622,7 +1649,7 @@ column_families {
         TString error;
         UNIT_ASSERT_C(FillTableDescription(scheme, request, TTableProfiles{}, status, error, true), error);
         auto& indexed = *scheme.MutableCreateIndexedTable();
-        UNIT_ASSERT_C(FillIndexDescription(indexed, request, false, status, error, true /* physicalBloomOnly */), error);
+        UNIT_ASSERT_C(FillIndexDescription(indexed, request, false, status, error, EIndexDescriptionFilter::SkipLocalBloom), error);
         RestoreRowTableBloomFilterSettings(*indexed.MutableTableDescription(), request);
 
         const auto& config = indexed.GetTableDescription().GetPartitionConfig();
@@ -1729,6 +1756,25 @@ column_families {
         UNIT_ASSERT_VALUES_EQUAL(prefixes.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(0).GetPrefixLength(), 1);
         UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(1).GetPrefixLength(), 2);
+    }
+
+    Y_UNIT_TEST_TWIN(BloomFilterNamesWithChangefeeds, SchemeObjects) {
+        NKikimrSchemeOp::TTableDescription table;
+        table.AddKeyColumnNames("k1");
+        table.AddCdcStreams()->SetName("idx_bloom_1");
+        table.MutablePartitionConfig()->AddByKeyFilterPrefixes()->SetPrefixLength(1);
+        if (SchemeObjects) {
+            // A real name that looks generated must survive export unchanged.
+            auto* index = table.AddTableIndexes();
+            index->SetName("idx_bloom_1_7");
+            index->SetType(NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
+            index->AddKeyColumnNames("k1");
+        }
+
+        Ydb::Table::CreateTableRequest exported;
+        FillIndexDescription(exported, table, !SchemeObjects);
+        UNIT_ASSERT_VALUES_EQUAL(exported.indexes_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(exported.indexes(0).name(), SchemeObjects ? "idx_bloom_1_7" : "idx_bloom_1_1");
     }
 
     Y_UNIT_TEST(IndexDescriptionLocalBloomFilter) {

@@ -181,10 +181,16 @@ void FillIndexDescription(Ydb::Table::DescribeTableResult& out,
     const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly = false);
 void FillIndexDescription(Ydb::Table::CreateTableRequest& out,
     const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly = false);
-// in
+
+enum class EIndexDescriptionFilter {
+    All,
+    SkipLocalBloom,
+    OnlyLocalBloom,
+};
+
 bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
     const Ydb::Table::CreateTableRequest& in, bool enableCompactFulltext, Ydb::StatusIds::StatusCode& status, TString& error,
-    bool physicalBloomOnly = false);
+    EIndexDescriptionFilter filter = EIndexDescriptionFilter::All);
 
 // out
 void FillMultiColumnStatisticsDescription(Ydb::Table::DescribeTableResult& out,

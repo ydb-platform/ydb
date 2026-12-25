@@ -20,6 +20,7 @@
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/table_digest/table_digest.h>
 #include <ydb/core/tablet/resource_broker.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/tablet_flat/flat_boot_cookie.h>
 #include <ydb/core/testlib/actor_helpers.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -31,6 +32,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/tx/schemeshard/ut_helpers/local_indexes.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/test_with_reboots.h>
 #include <ydb/core/wrappers/events/get_object.h>
 #include <ydb/core/wrappers/ut_helpers/s3_mock.h>
@@ -6142,6 +6144,119 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             desc.GetPathDescription().GetTablePartitions(0).GetDatashardId(), "Table", {"key"}, {"key", "value"}));
     }
 
+    Y_UNIT_TEST_TWIN(ReplicaImportNamedBloom, Import) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        CreateReplicaPlaceholder(runtime, env, 10);
+        const auto backup = GenerateTestData(TStringBuilder() << Utf8KeyValueScheme() << R"(
+            primary_key: "value"
+            key_bloom_filter: DISABLED
+            indexes { name: "both" index_columns: ["key", "value"] local_bloom_filter_index {} }
+            indexes { name: "ix" index_columns: "key" local_bloom_filter_index { false_positive_probability: 0.02 } }
+        )", {{"a", 1}});
+
+        ui32 builds = 0;
+        auto observer = runtime.AddObserver<TEvIndexBuilder::TEvCreateRequest>([&](auto&) { ++builds; });
+        if (Import) {
+            Run(runtime, env, ConvertTestData({{"/a", backup}}), BloomImportRequest(false));
+        } else {
+            Run(runtime, env, ConvertTestData(backup), ImportTableRequest());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(builds, 0);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        CheckImportedReplica(runtime, "/MyRoot/Table");
+        NLocalIndexes::CheckRowTableBloomSchemeObjects(runtime, "/MyRoot/Table", {1, 2},
+            {{"ix", {"key"}}, {"both", {"key", "value"}}});
+        const auto desc = DescribePrivatePath(runtime, "/MyRoot/Table", true, true);
+        const auto& table = desc.GetPathDescription().GetTable();
+        const auto& config = table.GetPartitionConfig();
+        UNIT_ASSERT(config.HasEnableFilterByKey() && !config.GetEnableFilterByKey());
+        UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(0).GetFalsePositiveProbability(), 0.02);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(1).GetFalsePositiveProbability(), NTable::DefaultBloomFilterFpp);
+        for (const auto& index : table.GetTableIndexes()) {
+            UNIT_ASSERT_VALUES_EQUAL(index.IndexImplTableDescriptionsSize(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(NTable::GetBloomFilterFpp(index.GetBloomFilterDescription()),
+                index.GetName() == "ix" ? 0.02 : NTable::DefaultBloomFilterFpp);
+        }
+        NKqp::CompareYson(backup.Data[0].YsonStr, ReadTable(runtime,
+            desc.GetPathDescription().GetTablePartitions(0).GetDatashardId(), "Table", {"key", "value"}, {"key", "value"}));
+    }
+
+    Y_UNIT_TEST(RejectInvalidNamedBloomBeforePersist) {
+        for (const auto& indexes : {
+                R"(indexes { name: "ix" index_columns: "value" local_bloom_filter_index {} })",
+                R"(indexes { name: "bad/name" index_columns: "key" local_bloom_filter_index {} })",
+                R"(indexes { name: "ix" index_columns: "key" local_bloom_filter_index { false_positive_probability: 1 } })",
+                R"(indexes { name: "ix" index_columns: "key" local_bloom_filter_index {} }
+                   indexes { name: "other" index_columns: "key" local_bloom_filter_index {} })",
+                R"(indexes { name: "ix" index_columns: "key" local_bloom_filter_index {} }
+                   indexes { name: "ix" index_columns: "value" global_index {} })"}) {
+            TTestBasicRuntime runtime;
+            TTestEnv env(runtime);
+            runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+            CreateReplicaPlaceholder(runtime, env, 10);
+            const auto placeholder = DescribePath(runtime, "/MyRoot/Table").GetPathId();
+            const auto backup = GenerateTestData(TStringBuilder() << Utf8KeyValueScheme() << indexes);
+            Run(runtime, env, ConvertTestData(backup), ImportTableRequest(), Ydb::StatusIds::CANCELLED);
+            const auto stored = ReadSystemTable(runtime, TTestTxConfig::SchemeShard, "ImportItems",
+                {"ImportId", "Index"}, {"Scheme"});
+            const auto& rows = stored.GetValue().GetStruct(0).GetOptional().GetStruct(0);
+            UNIT_ASSERT_VALUES_EQUAL(rows.ListSize(), 1);
+            UNIT_ASSERT(!rows.GetList(0).GetStruct(0).HasOptional());
+            UNIT_ASSERT_VALUES_EQUAL(DescribePath(runtime, "/MyRoot/Table").GetPathId(), placeholder);
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(RejectMaterializedBloomBeforePersist, Auto, SchemeObjects) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(SchemeObjects);
+        CreateReplicaPlaceholder(runtime, env, 10);
+        const auto placeholder = DescribePath(runtime, "/MyRoot/Table").GetPathId();
+
+        const auto table = GenerateTestData(TStringBuilder() << Utf8KeyValueScheme() << R"(
+            indexes { name: "ix" index_columns: "key" local_bloom_filter_index {} }
+        )", {{"a", 1}}, "", R"({"version": 1, "indexes": [
+            {"export_prefix": "ix/indexImplTable", "impl_table_prefix": "ix/indexImplTable"}
+        ]})");
+        const auto id = Run(runtime, env, ConvertTestData({
+            {"/a", table}, {"/a/ix/indexImplTable", GenerateTestData(Utf8KeyValueScheme())}
+        }), BloomImportRequest(Auto), Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, id, Ydb::StatusIds::CANCELLED), "Unexpected materialized index data for 'ix'");
+        UNIT_ASSERT_VALUES_EQUAL(DescribePath(runtime, "/MyRoot/Table").GetPathId(), placeholder);
+        const auto stored = ReadSystemTable(runtime, TTestTxConfig::SchemeShard, "ImportItems",
+            {"ImportId", "Index"}, {"Scheme"});
+        const auto& rows = stored.GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        UNIT_ASSERT_VALUES_EQUAL(rows.ListSize(), 1);
+        UNIT_ASSERT(!rows.GetList(0).GetStruct(0).HasOptional());
+    }
+
+    Y_UNIT_TEST_TWIN(RejectNamedBloomOverIndexLimitBeforeDrop, DeferredGlobal) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        CreateReplicaPlaceholder(runtime, env, 10);
+        const auto placeholder = DescribePath(runtime, "/MyRoot/Table").GetPathId();
+        TSchemeLimits limits;
+        limits.MaxTableIndices = 1;
+        SetSchemeshardSchemaLimits(runtime, limits);
+
+        TStringBuilder scheme;
+        scheme << Utf8KeyValueScheme() << R"(
+            indexes { name: "ix" index_columns: "key" local_bloom_filter_index {} }
+        )" << (DeferredGlobal
+            ? R"(indexes { name: "by_value" index_columns: "value" global_index {} })"
+            : R"(primary_key: "value"
+                 indexes { name: "both" index_columns: ["key", "value"] local_bloom_filter_index {} })");
+        const auto id = Run(runtime, env, ConvertTestData(GenerateTestData(scheme)), ImportTableRequest(), Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, id, Ydb::StatusIds::CANCELLED), "Table index count 2 exceeds the limit of 1");
+        const auto dst = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(dst.GetPathId(), placeholder);
+        UNIT_ASSERT_VALUES_EQUAL(dst.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
+            TTableReplicationConfig::WAITING_IMPORT);
+    }
+
     Y_UNIT_TEST_TWIN(ImportLegacyBloomIndexes, IntoReplica) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -8572,6 +8687,27 @@ Y_UNIT_TEST_SUITE(TImportTests) {
                 });
             }
         };
+    }
+
+    Y_UNIT_TEST_TWIN(ImportBloomNameConflictsWithChangefeed, ImportChangefeeds) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        runtime.GetAppData().FeatureFlags.SetEnableChangefeedsImport(ImportChangefeeds);
+        CreateReplicaPlaceholder(runtime, env, 10);
+        const auto placeholder = DescribePath(runtime, "/MyRoot/Table").GetPathId();
+
+        const auto table = GenerateTestData(TStringBuilder() << Utf8KeyValueScheme() << R"(
+            indexes { name: "updates_feed1" index_columns: "key" local_bloom_filter_index {} }
+        )");
+        const auto id = Run(runtime, env, ConvertTestData({{"/a", table}, GenChangefeed(1, false, "a").Changefeed}),
+            BloomImportRequest(true), ImportChangefeeds ? Ydb::StatusIds::CANCELLED : Ydb::StatusIds::SUCCESS);
+        if (ImportChangefeeds) {
+            UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, id, Ydb::StatusIds::CANCELLED), "conflicts with changefeed");
+            UNIT_ASSERT_VALUES_EQUAL(DescribePath(runtime, "/MyRoot/Table").GetPathId(), placeholder);
+        } else {
+            NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/Table", "updates_feed1", EIndexTypeLocalBloomFilter, {"key"});
+        }
     }
 
     TVector<std::function<void(TTestBasicRuntime&)>> GenChangefeeds(
@@ -15959,6 +16095,76 @@ void ExportImportComplexIndex(bool isFs, NKikimrSchemeOp::EIndexType type, const
 } // namespace
 
 Y_UNIT_TEST_SUITE(TEncryptedMaterializedIndexTests) {
+    Y_UNIT_TEST_QUAD(NamedBloomWithGlobal, IsFs, Materialized) {
+        TBackupStorage storage(IsFs, "AES-128-GCM");
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
+        ConfigureIndexBackup(runtime, IsFs);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        ui64 txId = 100;
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: "key"
+            }
+            IndexDescription {
+                Name: "ix" Type: EIndexTypeLocalBloomFilter KeyColumnNames: "key"
+                BloomFilterDescription { FalsePositiveProbability: 0.02 }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        WriteRow(runtime, ++txId, "/MyRoot/Table", 0, 1, "value1");
+        Ydb::Table::TableIndex global;
+        global.set_name("by_value");
+        global.add_index_columns("value");
+        global.mutable_global_index();
+        TestBuildIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", global);
+        env.TestWaitNotification(runtime, txId);
+        TestExport(runtime, ++txId, "/MyRoot", storage.ExportRequest({{"/MyRoot/Table", "backup"}}, Materialized));
+        env.TestWaitNotification(runtime, txId);
+        TestGetExport(runtime, txId, "/MyRoot");
+        const auto metadata = NBackup::TMetadata::Deserialize(storage.ReadBackupFile("backup/metadata.json"));
+        UNIT_ASSERT(metadata.GetIndexes());
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetIndexes()->size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(metadata.GetIndexes()->front().ImplTablePrefix, "by_value/indexImplTable");
+
+        using TSettings = Ydb::Import::ImportFromS3Settings;
+        for (const auto mode : {TSettings::INDEX_POPULATION_MODE_BUILD, TSettings::INDEX_POPULATION_MODE_AUTO,
+                TSettings::INDEX_POPULATION_MODE_IMPORT}) {
+            if (!Materialized && mode == TSettings::INDEX_POPULATION_MODE_IMPORT) {
+                continue; // IMPORT needs the global index data.
+            }
+            const TString dst = TStringBuilder() << "/MyRoot/Restored" << static_cast<int>(mode);
+            TVector<TString> builds;
+            auto observer = ObserveIndexBuilds(runtime, builds);
+            TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(runtime, [&](const auto& ev) {
+                return mode == TSettings::INDEX_POPULATION_MODE_AUTO
+                    && ev->Get()->Record.GetTransaction(0).GetOperationType() == ESchemeOpCreateIndexedTable;
+            });
+            TestImport(runtime, ++txId, "/MyRoot", storage.ImportRequest(mode, {dst}));
+            if (mode == TSettings::INDEX_POPULATION_MODE_AUTO) {
+                // Resume from the saved scheme and any persisted global index children.
+                runtime.WaitFor("import table creation", [&] { return !create.empty(); });
+                create.Stop().clear();
+                RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+            }
+            env.TestWaitNotification(runtime, txId);
+            TestGetImport(runtime, txId, "/MyRoot");
+            const bool rebuild = !Materialized || mode == TSettings::INDEX_POPULATION_MODE_BUILD;
+            UNIT_ASSERT_VALUES_EQUAL(builds, rebuild ? TVector<TString>{"by_value"} : TVector<TString>{});
+            NLocalIndexes::CheckLocalIndexReady(runtime, dst, "ix", EIndexTypeLocalBloomFilter, {"key"});
+            const auto desc = DescribePath(runtime, dst, true);
+            const auto& config = desc.GetPathDescription().GetTable().GetPartitionConfig();
+            UNIT_ASSERT_VALUES_EQUAL(config.ByKeyFilterPrefixesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(0).GetPrefixLength(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(config.GetByKeyFilterPrefixes(0).GetFalsePositiveProbability(), 0.02);
+            CheckRestoredRows(runtime, dst, "", 1);
+            CheckRestoredRows(runtime, dst, "/by_value/indexImplTable", 1);
+        }
+    }
+
     Y_UNIT_TEST_QUAD(ImportWithoutIndexData, IsFs, Encrypted) {
         TBackupStorage storage(IsFs, Encrypted ? "AES-128-GCM" : "");
         TTestBasicRuntime runtime;

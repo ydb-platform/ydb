@@ -1,6 +1,7 @@
 #include <ydb/core/protos/blockstore_config.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/schemeshard/schemeshard_effective_acl.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
@@ -7713,16 +7714,12 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             }
         )";
         // Physical prefixes can coexist with a disabled full-key filter on CREATE.
-        if (!SchemeObjects) {
-            TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(schema, "", 3u), {NKikimrScheme::StatusInvalidParameter});
-        }
-        TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(schema, SchemeObjects ? "" : "EnableFilterByKey: false", 1u));
+        TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(schema, "", 3u), {NKikimrScheme::StatusInvalidParameter});
+        TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(schema, "EnableFilterByKey: false", 1u));
         env.TestWaitNotification(runtime, txId);
         {
             auto cfg = getPartitionConfig();
-            if (!SchemeObjects) {
-                UNIT_ASSERT(cfg.HasEnableFilterByKey() && !cfg.GetEnableFilterByKey());
-            }
+            UNIT_ASSERT(cfg.HasEnableFilterByKey() && !cfg.GetEnableFilterByKey());
             UNIT_ASSERT_VALUES_EQUAL(cfg.ByKeyFilterPrefixesSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(cfg.GetByKeyFilterPrefixes(0).GetPrefixLength(), 1);
             UNIT_ASSERT_DOUBLES_EQUAL(cfg.GetByKeyFilterPrefixes(0).GetFalsePositiveProbability(), 0.02, 1e-9);
@@ -7756,6 +7753,70 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             UNIT_ASSERT_VALUES_EQUAL(cfg.GetEnableFilterByKey(), false);
             UNIT_ASSERT_VALUES_EQUAL(cfg.ByKeyFilterPrefixesSize(), 0);
         }
+    }
+
+    Y_UNIT_TEST(RowTableLocalBloomIndexPhysicalSettings) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        ui64 txId = 100;
+        constexpr char schema[] = R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "k1" Type: "Uint64" }
+                Columns { Name: "k2" Type: "Uint64" }
+                KeyColumnNames: ["k1", "k2"]
+                PartitionConfig { %s }
+            }
+            IndexDescription {
+                Name: "ix"
+                Type: EIndexTypeLocalBloomFilter
+                KeyColumnNames: "k1"
+                BloomFilterDescription { FalsePositiveProbability: 0.02 }
+            }
+            IndexDescription {
+                Name: "both"
+                Type: EIndexTypeLocalBloomFilter
+                KeyColumnNames: ["k1", "k2"]
+                BloomFilterDescription {}
+            }
+        )";
+        for (const char* conflict : {
+            "ByKeyFilterPrefixes { PrefixLength: 1 FalsePositiveProbability: 0.03 }",
+            "ByKeyFilterPrefixes { PrefixLength: 1 }",
+            "ByKeyFilterPrefixes { PrefixLength: 2 FalsePositiveProbability: 0.02 }",
+            "DropByKeyFilterPrefixLengths: 1",
+        }) {
+            TestCreateIndexedTable(runtime, ++txId, "/MyRoot", Sprintf(schema, conflict),
+                {NKikimrScheme::StatusInvalidParameter});
+        }
+
+        // Accept an existing matching prefix and derive only the missing one.
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", Sprintf(schema,
+            "ByKeyFilterPrefixes { PrefixLength: 2 }"));
+        env.TestWaitNotification(runtime, txId);
+        auto check = [&] {
+            auto result = DescribePath(runtime, "/MyRoot/Table", true);
+            const auto& table = result.GetPathDescription().GetTable();
+            UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 2);
+            const auto& cfg = table.GetPartitionConfig();
+            UNIT_ASSERT_VALUES_EQUAL(cfg.ByKeyFilterPrefixesSize(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(cfg.GetByKeyFilterPrefixes(0).GetPrefixLength(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(cfg.GetByKeyFilterPrefixes(0).GetFalsePositiveProbability(), 0.02);
+            UNIT_ASSERT_VALUES_EQUAL(cfg.GetByKeyFilterPrefixes(1).GetPrefixLength(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(cfg.GetByKeyFilterPrefixes(1).GetFalsePositiveProbability(), NTable::DefaultBloomFilterFpp);
+            for (const auto& index : table.GetTableIndexes()) {
+                UNIT_ASSERT_VALUES_EQUAL(index.GetType(), NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
+                UNIT_ASSERT_VALUES_EQUAL(index.GetState(), NKikimrSchemeOp::EIndexStateReady);
+                UNIT_ASSERT_VALUES_EQUAL(index.IndexImplTableDescriptionsSize(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(index.GetName(), index.KeyColumnNamesSize() == 1 ? "ix" : "both");
+                UNIT_ASSERT_VALUES_EQUAL(index.GetBloomFilterDescription().GetFalsePositiveProbability(),
+                    cfg.GetByKeyFilterPrefixes(index.KeyColumnNamesSize() - 1).GetFalsePositiveProbability());
+            }
+        };
+        check();
+        GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        check();
     }
 
     Y_UNIT_TEST(RowTableLocalBloomIndexMigration) {

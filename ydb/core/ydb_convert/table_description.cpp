@@ -2842,7 +2842,7 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
         }
     }
 
-    // Reserve real index and sequence names before naming the physical filters.
+    // Indexes, sequences and changefeeds share the table's child namespace.
     if (in.GetPartitionConfig().ByKeyFilterPrefixesSize()) {
         const auto& pkCols = in.GetKeyColumnNames();
         THashSet<ui32> listedPrefixes;
@@ -2855,6 +2855,9 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
         }
         for (const auto& sequence : in.GetSequences()) {
             usedNames.insert(sequence.GetName());
+        }
+        for (const auto& stream : in.GetCdcStreams()) {
+            usedNames.insert(stream.GetName());
         }
 
         for (auto&& filterPrefix : in.GetPartitionConfig().GetByKeyFilterPrefixes()) {
@@ -2989,7 +2992,7 @@ bool IsSingleIntegerPrimaryKey(const Ydb::Table::CreateTableRequest& in) {
 
 bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
     const Ydb::Table::CreateTableRequest& in, bool enableCompactFulltext, Ydb::StatusIds::StatusCode& status, TString& error,
-    bool physicalBloomOnly) {
+    EIndexDescriptionFilter filter) {
 
     auto returnError = [&status, &error](Ydb::StatusIds::StatusCode code, const TString& msg) -> bool {
         status = code;
@@ -3004,7 +3007,8 @@ bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
     const bool rowIdMode = !IsSingleIntegerPrimaryKey(in);
 
     for (const auto& index : in.indexes()) {
-        if (physicalBloomOnly && index.has_local_bloom_filter_index()) {
+        if ((filter == EIndexDescriptionFilter::SkipLocalBloom && index.has_local_bloom_filter_index())
+                || (filter == EIndexDescriptionFilter::OnlyLocalBloom && !index.has_local_bloom_filter_index())) {
             continue;
         }
         auto indexDesc = out.MutableIndexDescription()->Add();

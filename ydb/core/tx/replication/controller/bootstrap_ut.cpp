@@ -20,6 +20,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 #include <util/string/builder.h>
 #include <util/string/printf.h>
@@ -54,7 +55,7 @@ void WaitForOperation(NYdb::NOperation::TOperationClient& client, const TOperati
 }
 
 void TestBootstrap(bool withIndex, bool materialized, bool directImport,
-        bool globalConsistency = true, bool dropCascade = false) {
+        bool globalConsistency = true, bool dropCascade = false, bool withBloom = false) {
     InitAwsAPI();
     Y_DEFER { ShutdownAwsAPI(); };
     TPortManager ports;
@@ -69,6 +70,10 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     flags.FeatureFlags.SetEnableChangefeedsExport(true);
     flags.FeatureFlags.SetEnableChangefeedsImport(true);
     flags.FeatureFlags.SetEnableDataShardDirectPartImport(directImport);
+    if (withBloom) {
+        flags.FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+    }
     NTestHelpers::TEnv env(flags);
     auto& runtime = env.GetRuntime();
     runtime.GetAppData().DataShardExportFactory = &exportFactory;
@@ -96,9 +101,10 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
 
     scheme(Sprintf(R"(
         CREATE TABLE `/Root/source` (
-            key Uint32, value Utf8, payload Utf8, PRIMARY KEY (key)%s
+            key Uint32, value Utf8, payload Utf8, PRIMARY KEY (key)%s%s
         );
-    )", withIndex ? ", INDEX by_value GLOBAL SYNC ON (value)" : ""));
+    )", withIndex ? ", INDEX by_value GLOBAL SYNC ON (value)" : "",
+        withBloom ? ", INDEX ix LOCAL USING bloom_filter ON (key) WITH (false_positive_probability=0.02)" : ""));
 
     NYdb::NTopic::TTopicClient topicClient(env.GetDriver());
     if (!withIndex) {
@@ -161,6 +167,23 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     UNIT_ASSERT(checkConfig("/Root/replica", TReplicationConfig::IMPORTED));
     UNIT_ASSERT_VALUES_EQUAL(read("`/Root/replica`"), snapshot);
     const auto checkRestoredObjects = [&](TStringBuf phase) {
+        if (withBloom) {
+            const auto description = env.GetDescription("/Root/replica");
+            const auto& table = description.GetPathDescription().GetTable();
+            const auto& prefixes = table.GetPartitionConfig().GetByKeyFilterPrefixes();
+            UNIT_ASSERT_VALUES_EQUAL_C(prefixes.size(), 1, phase);
+            UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(0).GetPrefixLength(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(prefixes.Get(0).GetFalsePositiveProbability(), 0.02);
+            const auto result = session.DescribeTable("/Root/replica").ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto indexes = result.GetTableDescription().GetIndexDescriptions();
+            const auto* bloom = FindIfPtr(indexes, [](const auto& index) { return index.GetIndexName() == "ix"; });
+            UNIT_ASSERT_C(bloom, phase);
+            UNIT_ASSERT_VALUES_EQUAL(bloom->GetIndexType(), NYdb::NTable::EIndexType::LocalBloomFilter);
+            const auto& settings = std::get<NYdb::NTable::TLocalBloomFilterSettings>(bloom->GetIndexSettings());
+            UNIT_ASSERT(settings.FalsePositiveProbability);
+            UNIT_ASSERT_VALUES_EQUAL(*settings.FalsePositiveProbability, 0.02);
+        }
         if (withIndex) {
             const auto description = env.GetDescription("/Root/replica/by_value/indexImplTable");
             const auto& config = description.GetPathDescription().GetTable().GetReplicationConfig();
@@ -255,6 +278,10 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
 Y_UNIT_TEST_SUITE(BootstrapImport) {
     Y_UNIT_TEST_QUAD(SourceWithIndex, Materialized, DirectImport) {
         TestBootstrap(true, Materialized, DirectImport);
+    }
+
+    Y_UNIT_TEST_TWIN(SourceWithNamedBloom, Materialized) {
+        TestBootstrap(true, Materialized, false, true, false, true);
     }
 
     Y_UNIT_TEST_TWIN(SourceWithCdc, DirectImport) {

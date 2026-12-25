@@ -6,6 +6,9 @@
 #include <ydb/core/base/domain.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/persqueue/public/utils.h>
+#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
+
+#include <util/generic/is_in.h>
 
 namespace NKikimr {
 namespace NTableIndex {
@@ -157,6 +160,48 @@ TIndexObjectCounts GetIndexObjectCounts(const NKikimrSchemeOp::TIndexCreationCon
         res.IndexTableShards = res.IndexTableCount;
     }
     return res;
+}
+
+bool ApplyBloomFilterIndex(NKikimrSchemeOp::TTableDescription& table,
+        NKikimrSchemeOp::TIndexCreationConfig& index, THashSet<ui32>& bloomPrefixes, TString& error) {
+    if (index.DataColumnNamesSize() || !NTable::IsBloomFilterKeyPrefix(index.GetKeyColumnNames(), table.GetKeyColumnNames())) {
+        error = "A row bloom filter must cover a primary key prefix and have no data columns";
+        return false;
+    }
+    const ui32 length = index.KeyColumnNamesSize();
+    if (!bloomPrefixes.insert(length).second) {
+        error = "Duplicate Bloom filter prefix";
+        return false;
+    }
+    const double fpp = NTable::GetBloomFilterFpp(index.GetBloomFilterDescription());
+    if (!NTable::IsValidBloomFilterFpp(fpp)) {
+        error = TStringBuilder() << "Invalid Bloom filter probability for index '" << index.GetName() << "'";
+        return false;
+    }
+
+    // SQL supplies both representations. Import, replication and TableService may supply only the index.
+    auto& config = *table.MutablePartitionConfig();
+    bool found = false;
+    for (const auto& prefix : config.GetByKeyFilterPrefixes()) {
+        if (prefix.GetPrefixLength() == length) {
+            if (NTable::GetBloomFilterFpp(prefix) != fpp) {
+                error = TStringBuilder() << "Conflicting Bloom filter probabilities for prefix length " << length;
+                return false;
+            }
+            found = true;
+        }
+    }
+    if (IsIn(config.GetDropByKeyFilterPrefixLengths(), length)) {
+        error = TStringBuilder() << "Cannot create and drop Bloom filter prefix of length " << length;
+        return false;
+    }
+    if (!found) {
+        auto* prefix = config.AddByKeyFilterPrefixes();
+        prefix->SetPrefixLength(length);
+        prefix->SetFalsePositiveProbability(fpp);
+    }
+    index.MutableBloomFilterDescription()->SetFalsePositiveProbability(fpp);
+    return true;
 }
 
 TTableColumns ExtractInfo(const NKikimrSchemeOp::TTableDescription &tableDescr) {

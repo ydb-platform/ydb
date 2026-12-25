@@ -25,6 +25,10 @@ struct TIndexObjectCounts {
 
 TIndexObjectCounts GetIndexObjectCounts(const NKikimrSchemeOp::TIndexCreationConfig& indexDesc);
 
+// Used both when preflighting an import and when creating the indexed row table.
+bool ApplyBloomFilterIndex(NKikimrSchemeOp::TTableDescription& table,
+    NKikimrSchemeOp::TIndexCreationConfig& index, THashSet<ui32>& bloomPrefixes, TString& error);
+
 void FilterIndexTableTierIds(NKikimrSchemeOp::TPartitionConfig& config);
 
 ui64 GetHnswPostingPartitionLimit(const NSchemeShard::TSubDomainInfo& domain,

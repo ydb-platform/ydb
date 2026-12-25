@@ -123,7 +123,8 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
 
     auto& baseTableDescription = *indexedTable.MutableTableDescription();
 
-    const bool usePhysicalBloomFilters = !tx.GetInternal() && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+    const bool namedBloomFilters = AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+    const bool usePhysicalBloomFilters = !tx.GetInternal() && !namedBloomFilters;
     const auto isPhysicalBloom = [usePhysicalBloomFilters](const auto& index) {
         return usePhysicalBloomFilters && GetIndexType(index) == NKikimrSchemeOp::EIndexTypeLocalBloomFilter;
     };
@@ -242,22 +243,13 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
                 return {CreateReject(nextId, NKikimrScheme::EStatus::StatusInvalidParameter,
                     TStringBuilder() << "Can't create indexes with not unique names for table, for example: " << indexName)};
             }
-            const double fpp = NTable::GetBloomFilterFpp(indexDescription.GetBloomFilterDescription());
-            if (isPhysicalBloom(indexDescription)) {
-                if (indexDescription.DataColumnNamesSize() ||
-                    !NTable::IsBloomFilterKeyPrefix(indexDescription.GetKeyColumnNames(), baseTableDescription.GetKeyColumnNames())) {
-                    return {CreateReject(nextId, NKikimrScheme::StatusInvalidParameter,
-                        "A row bloom filter must cover a primary key prefix and have no data columns")};
+            if (namedBloomFilters || isPhysicalBloom(indexDescription)) {
+                if (!ApplyBloomFilterIndex(baseTableDescription, indexDescription, bloomPrefixes, msg)) {
+                    return {CreateReject(nextId, NKikimrScheme::StatusInvalidParameter, msg)};
                 }
-                const auto prefixLength = indexDescription.KeyColumnNamesSize();
-                if (!bloomPrefixes.insert(prefixLength).second) {
-                    return {CreateReject(nextId, NKikimrScheme::StatusInvalidParameter, "Duplicate Bloom filter prefix")};
-                }
-                auto* prefix = baseTableDescription.MutablePartitionConfig()->AddByKeyFilterPrefixes();
-                prefix->SetPrefixLength(prefixLength);
-                prefix->SetFalsePositiveProbability(fpp);
             } else {
-                // Older replication controllers can omit the default FPP. A named index must serialize to a nonempty description.
+                // Preserve internal requests from older controllers with scheme objects disabled.
+                const double fpp = NTable::GetBloomFilterFpp(indexDescription.GetBloomFilterDescription());
                 indexDescription.MutableBloomFilterDescription()->SetFalsePositiveProbability(fpp);
             }
             indexes.emplace(indexName, TTableColumns{});

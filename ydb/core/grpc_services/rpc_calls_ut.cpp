@@ -1,8 +1,32 @@
 #include "rpc_calls.h"
+#include "list_endpoints_log_throttler.h"
 #include <library/cpp/testing/unittest/tests_data.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 namespace NKikimr {
+
+Y_UNIT_TEST_SUITE(ListEndpointsLogThrottler) {
+    Y_UNIT_TEST(RepeatedRequestsDoNotExtendTheInterval) {
+        NGRpcService::TListEndpointsLogThrottler throttler;
+        const auto start = NActors::TMonotonic::Zero();
+        UNIT_ASSERT(throttler.ShouldLog("/a", "sdk/1", start));
+        UNIT_ASSERT(!throttler.ShouldLog("/a", "sdk/1", start + TDuration::Minutes(4)));
+        UNIT_ASSERT(throttler.ShouldLog("/b", "sdk/1", start + TDuration::Minutes(4)));
+        UNIT_ASSERT(throttler.ShouldLog("/a", "sdk/2", start + TDuration::Minutes(4)));
+        UNIT_ASSERT(throttler.ShouldLog("/a", "sdk/1", start + TDuration::Minutes(5)));
+    }
+
+    Y_UNIT_TEST(EvictsLeastRecentlyUsedPair) {
+        NGRpcService::TListEndpointsLogThrottler throttler(2);
+        const auto now = NActors::TMonotonic::Zero();
+        UNIT_ASSERT(throttler.ShouldLog("/a", "sdk/1", now));
+        UNIT_ASSERT(throttler.ShouldLog("/b", "sdk/1", now));
+        UNIT_ASSERT(!throttler.ShouldLog("/a", "sdk/1", now));
+        UNIT_ASSERT(throttler.ShouldLog("/c", "sdk/1", now));
+        UNIT_ASSERT(!throttler.ShouldLog("/a", "sdk/1", now));
+        UNIT_ASSERT(throttler.ShouldLog("/b", "sdk/1", now));
+    }
+}
 
 Y_UNIT_TEST_SUITE(SplitPathTests) {
     Y_UNIT_TEST(WithoutDatabaseShouldSuccess) {

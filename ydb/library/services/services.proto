@@ -430,6 +430,7 @@ enum EServiceKikimr {
     // Discovery
     DISCOVERY = 1800;
     DISCOVERY_CACHE = 1801;
+    GRPC_LIST_ENDPOINTS = 1802;
 
     EXT_INDEX = 1900;
     TX_CONVEYOR = 2000;

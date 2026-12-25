@@ -8,6 +8,7 @@
 #include <yql/essentials/ast/yql_ast_escaping.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/core/yql_opt_utils.h>
 #include <util/stream/str.h>
 #include <util/string/cast.h>
 
@@ -651,6 +652,9 @@ private:
             if (node->IsArgument()) { used.insert(node.Get()); }
             // Native lowering bypasses RewriteSelect. Let it decide whether
             // these expressions require the YQL optimizer for their sources.
+            if (const auto type = node->GetTypeAnn(); type && RemoveOptionalType(type)->GetKind() == ETypeAnnotationKind::Pg) {
+                Unsupported(range, "PG expressions");
+            }
             if (node->IsCallable("HybridRank") || (NNodes::TCoJsonQueryBase::Match(node.Get()) && HasRowTable())) {
                 Unsupported(range, "hybrid search or row-table JSON functions");
             }
@@ -1565,6 +1569,10 @@ private:
     // order so an outer join's surviving side can supply the result.
     // This allocates no output IU and leaves naming/materialization to the caller.
     TRboExpression StarColumn(const TExpression& star, TColumnId column, TPositionHandle pos, const TColumnMappings& columnMappings) {
+        // Star expansion can reference a PG column without lowering a scalar expression.
+        if (const auto type = Annotations.Columns[column]; type && RemoveOptionalType(type)->GetKind() == ETypeAnnotationKind::Pg) {
+            Unsupported(star.Range, "PG columns");
+        }
         const auto* coalesces = Names.StarCoalesces.FindPtr(&star);
         if (const auto* inputs = coalesces ? coalesces->FindPtr(column) : nullptr) {
             TExprNode::TListType arguments;

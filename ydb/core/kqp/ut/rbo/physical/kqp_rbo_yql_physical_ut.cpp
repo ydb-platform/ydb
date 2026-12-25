@@ -2389,6 +2389,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         config->SetEnableFallbackToYqlOptimizer(false);
         config->SetEnableFallbackOnRowTables(false);
         config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
         config->SetAllowOlapDataQuery(true);
         TKikimrRunner kikimr(settings);
 

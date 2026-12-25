@@ -2763,6 +2763,61 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         UNIT_ASSERT(limit.IsDefined());
     }
 
+    Y_UNIT_TEST_TWIN(PrimaryKeyInRanges, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        const TString query = "SELECT * FROM `/Root/EightShard` WHERE Key IN (101, 103, 201, 203, 301, 101);";
+        const auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(),
+            TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 5);
+        AssertTableReads(result, "/Root/EightShard", 5);
+
+        const auto explain = session.ExplainDataQuery(query).ExtractValueSync();
+        UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+        NJson::TJsonValue plan;
+        NJson::ReadJsonTree(explain.GetPlan(), &plan, true);
+        UNIT_ASSERT_VALUES_EQUAL(plan["tables"].GetArraySafe().size(), 1);
+        const auto& reads = plan["tables"][0]["reads"].GetArraySafe();
+        UNIT_ASSERT_VALUES_EQUAL(reads.size(), 1);
+        const auto& read = reads.front();
+        if (NewRbo) {
+            const auto scan = FindPlanNodeByKv(plan, "Name", "TableRangeScan");
+            UNIT_ASSERT_C(scan.IsDefined(), plan);
+            const auto& ranges = scan["ReadRanges"].GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(ranges.size(), 5);
+            UNIT_ASSERT_VALUES_EQUAL(ranges[0], "[{Key: 101}, {Key: 101}]");
+            UNIT_ASSERT_VALUES_EQUAL(ranges[1], "[{Key: 103}, {Key: 103}]");
+            UNIT_ASSERT_VALUES_EQUAL(ranges[2], "[{Key: 201}, {Key: 201}]");
+            UNIT_ASSERT_VALUES_EQUAL(ranges[3], "[{Key: 203}, {Key: 203}]");
+            UNIT_ASSERT_VALUES_EQUAL(ranges[4], "[{Key: 301}, {Key: 301}]");
+            // FIXME: The EXPLAIN table summary loses the computed ranges and reports FullScan.
+            // The physical TableRangeScan reads only the five distinct keys above.
+            UNIT_ASSERT_VALUES_EQUAL(read["type"], "FullScan");
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(read["type"], "Scan");
+            UNIT_ASSERT_VALUES_EQUAL(read["scan_by"].GetArraySafe().size(), 5);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(EmptyPrimaryKeyRanges, NewRbo) {
+        TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
+        auto db = kikimr.GetTableClient();
+        auto params = db.GetParamsBuilder().AddParam("$keys")
+            .EmptyList(TTypeBuilder().Primitive(EPrimitiveType::Uint64).Build())
+            .Build().Build();
+        auto it = db.StreamExecuteScanQuery(R"(
+            DECLARE $keys AS List<Uint64>;
+            SELECT * FROM `/Root/EightShard` WHERE Key IN $keys;
+        )", params, TStreamExecScanQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).GetValueSync();
+        UNIT_ASSERT_C(it.IsSuccess(), it.GetIssues().ToString());
+        const auto result = CollectStreamResult(it);
+        UNIT_ASSERT_VALUES_EQUAL(result.RowsCount, 0);
+        UNIT_ASSERT(result.QueryStats);
+        AssertTableStats(*result.QueryStats, "/Root/EightShard", {.ExpectedReads = 0});
+    }
+
     Y_UNIT_TEST_TWIN(Like, NewRbo) {
         TKikimrRunner kikimr(RowTablePlanConfig(NewRbo));
         auto db = kikimr.GetTableClient();

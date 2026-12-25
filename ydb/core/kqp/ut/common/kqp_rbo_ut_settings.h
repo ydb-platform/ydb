@@ -8,6 +8,7 @@ namespace NKikimr::NKqp {
 inline void DisableRowTableDmlFallbacks(auto& tableService) {
     tableService.SetEnableFallbackToYqlOptimizer(false);
     tableService.SetEnableFallbackOnDML(false);
+    tableService.SetEnableFallbackOnMultipleStatements(false);
     // Older schemas predate the separate RBO fallback for row-table reads.
     if constexpr (requires { tableService.SetEnableFallbackOnRowTables(false); }) {
         tableService.SetEnableFallbackOnRowTables(false);
@@ -20,6 +21,7 @@ inline NKikimrConfig::TAppConfig RowTablePlanConfig(bool newRbo, NKikimrConfig::
     config.SetEnableNewRBO(newRbo);
     config.SetNewRBORolloutRatio(1.0);
     config.SetEnableFallbackOnRowTables(false);
+    config.SetEnableFallbackOnMultipleStatements(false);
     return appConfig;
 }
 

@@ -1105,7 +1105,7 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
 
     // the pool is being made bridged in synchronized pile 1, and its syncers wait for the only slot; when pile 2 gets back,
     // the slot goes to it
-    Y_UNIT_TEST(RejoiningPileGoesAheadOfWaitingSyncers) {
+    Y_UNIT_TEST_TWIN(RejoiningPileGoesAheadOfWaitingSyncers, vertical) {
         TSyncerTracker tracker;
         TEnvironmentSetup env(MakePileSettings(3));
         env.CreatePool();
@@ -1115,6 +1115,7 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         SwitchBridgePileState(env, 2, NKikimrBridge::TClusterState::DISCONNECTED);
         WaitForPileState(env, 2, NKikimrBridge::TClusterState::DISCONNECTED);
         SetBridgeSyncMaxSyncers(env, 1);
+        SetBridgeSyncVerticalSlots(env, vertical);
 
         tracker.Hold = true;
         env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {

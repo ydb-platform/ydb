@@ -2584,6 +2584,11 @@ private:
     // syncers beyond this number wait for their turn, which comes after each stage; those of static groups only count, as
     // there are few of them and they matter the most; 0 means no limit
     Schema::State::BridgeSyncMaxSyncers::Type BridgeSyncMaxSyncers = Schema::State::BridgeSyncMaxSyncers::Default;
+    // Up to this many targets of the piles rejoining go through all the stages without waiting for their turn: a slot is
+    // kept for each of them while its stage is being committed. A target gets here when it finishes a stage, and leaves
+    // when it gets synced or can't go on at once.
+    Schema::State::BridgeSyncVerticalSlots::Type BridgeSyncVerticalSlots = Schema::State::BridgeSyncVerticalSlots::Default;
+    THashSet<TGroupId> VerticalSyncTargets;
 
     // the limit for the whole cluster gets divided equally between the nodes hosting syncers; the nodes get a new share
     // only when one of them starts hosting or stops doing so, or when the limit changes
@@ -2800,7 +2805,12 @@ private:
 
     void CheckSyncerDisconnectedNodes();
 
-    void EnqueueSyncer(TSyncerState& syncerState);
+    size_t GetMaxVerticalSyncTargets() const {
+        return Min(BridgeSyncVerticalSlots, BridgeSyncMaxSyncers); // no slots to keep when their number is not limited
+    }
+
+    // the target from VerticalSyncTargets stays there only when its next stage has just been committed
+    void EnqueueSyncer(TSyncerState& syncerState, bool stageCommitted = false);
     void ScheduleSyncers();
     void HandleProcessSyncers();
     void ProcessSyncers(THashSet<TNodeId> nodesToUpdate = {}, TSyncerState *only = nullptr);

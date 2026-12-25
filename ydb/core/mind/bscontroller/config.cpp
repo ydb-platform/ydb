@@ -2232,6 +2232,7 @@ namespace NKikimr::NBsController {
             settings->AddTryToRelocateBrokenDisksLocallyFirst(TryToRelocateBrokenDisksLocallyFirst);
             settings->AddBridgeSyncTotalRateBytesPerSecond(BridgeSyncTotalRate);
             settings->AddBridgeSyncMaxSyncers(BridgeSyncMaxSyncers);
+            settings->AddBridgeSyncVerticalSlots(BridgeSyncVerticalSlots);
         }
 
         void TBlobStorageController::TConfigState::ExecuteStep(const NKikimrBlobStorage::TGetInterfaceVersion& /*cmd*/,

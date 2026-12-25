@@ -7,6 +7,7 @@ DATA(
 )
 
 TEST_SRCS(
+    conftest.py
     test_client.py
 )
 

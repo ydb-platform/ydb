@@ -2,16 +2,9 @@
 
 from __future__ import annotations
 
-import sys
 import unittest
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _paths import TEST_METRICS, add_product_paths  # noqa: E402
-
-add_product_paths(TEST_METRICS)
-
-from dashboard_html_payload import _build_headline_stats, _phase_durations_sec  # noqa: E402
+from dashboard_html_payload import _build_headline_stats, _phase_durations_sec
 
 
 class HeadlineHostStatsTest(unittest.TestCase):
@@ -181,7 +174,3 @@ class HeadlineHostStatsTest(unittest.TestCase):
         self.assertAlmostEqual(phases["build_duration_sec"], 10.0)
         self.assertAlmostEqual(phases["test_duration_sec"], 5.0)
         self.assertAlmostEqual(phases["total_duration_sec"], 25.0)
-
-
-if __name__ == "__main__":
-    unittest.main()

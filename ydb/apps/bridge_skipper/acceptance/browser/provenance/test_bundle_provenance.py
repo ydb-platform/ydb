@@ -426,7 +426,7 @@ class BundleProvenanceTest(unittest.TestCase):
         native = native.rename(self.root / "browser builds")
         library = native / "libfixture.so"
         library.touch()
-        result = SimpleNamespace(returncode=0, stdout=f"libfixture.so => {library} (0x1234)\n")
+        result = SimpleNamespace(returncode=0, stderr="", stdout=f"libfixture.so => {library} (0x1234)\n")
         with mock.patch.object(self.preparer.subprocess, "run", return_value=result):
             self.preparer.linux_closure(browser, native)
             result.stdout = f"libfixture.so => {native} outside/libfixture.so (0x1234)\n"
@@ -434,6 +434,23 @@ class BundleProvenanceTest(unittest.TestCase):
                 self.preparer.linux_closure(browser, native)
             result.stdout = "libfixture.so => not found\n"
             with self.assertRaisesRegex(ValueError, "missing native dependency"):
+                self.preparer.linux_closure(browser, native)
+
+    def test_linux_closure_rejects_missing_symbol_version_on_ldd_success(self):
+        browser, native = self.linux_closure_fixture()
+        native = native.rename(self.root / "browser builds")
+        consumer = native / "libconsumer.so"
+        consumer.write_bytes(b"\x7fELFconsumer")
+        diagnostic = f"{consumer}: /lib/libc.so.6: version `GLIBC_2.38' not found (required by {consumer})\n"
+        resolved = "libc.so.6 => /lib/libc.so.6 (0x1234)\n"
+
+        def ldd(command, **kwargs):
+            if command == ["ldd", str(consumer)]:
+                return SimpleNamespace(returncode=0, stdout=diagnostic + resolved, stderr="")
+            return SimpleNamespace(returncode=0, stdout=resolved, stderr="")
+
+        with mock.patch.object(self.preparer.subprocess, "run", side_effect=ldd):
+            with self.assertRaisesRegex(ValueError, "missing native symbol version.*GLIBC_2[.]38"):
                 self.preparer.linux_closure(browser, native)
 
     def test_linux_closure_accepts_recognized_glibc_requirements(self):

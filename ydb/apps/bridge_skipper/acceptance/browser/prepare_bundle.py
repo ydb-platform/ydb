@@ -224,11 +224,16 @@ def linux_closure(browser, native, readelf=None):
         print(json.dumps({"elf_names": len(definitions), "highest_required_glibc": ".".join(map(str, highest_glibc)),
                           "supported_host_glibc_baseline": "2.31", "non_glibc_version_closure": "passed"}))
         return
+    # ldd can report missing symbol versions even when it exits successfully.
+    env["LC_ALL"] = "C"
     for binary in files:
         result = subprocess.run(["ldd", str(binary)], env=env, text=True,
                                 capture_output=True, check=False)
         if result.returncode:
             raise ValueError("ldd failed for %s: %s" % (binary, result.stderr))
+        for diagnostic in (result.stdout + "\n" + result.stderr).splitlines():
+            if ": version " in diagnostic and " not found (required by " in diagnostic:
+                raise ValueError("missing native symbol version for %s: %s" % (binary, diagnostic.strip()))
         for line in result.stdout.splitlines():
             # Strip the load address, preserving spaces in the resolved path.
             entry = re.sub(r"\s+\(0x[0-9a-fA-F]+\)$", "", line.strip())

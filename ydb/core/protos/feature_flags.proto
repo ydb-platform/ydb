@@ -570,6 +570,8 @@ message TFeatureFlags {
     // In NORMAL mirror-3-dc groups, let Osiris accept 2+2 as well as 1+1+1.
     // Until either layout is complete, handoffs can also restore a missing copy.
     optional bool EnableMirror3DCNormalOsirisLayout111Or22 = 438 [default = false];
+    // Tablets report their memory through Local to the memory controller and get a zone and a share back
+    optional bool EnableTabletMemoryHost = 440 [default = false];
     optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
     // Enable only after all nodes support restoring a decommitted group to physical storage.
     optional bool EnableGroupRecommission = 440 [default = false];

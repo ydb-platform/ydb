@@ -33,11 +33,13 @@ The client sends an HTTP/2 PING frame and waits for an acknowledgment. The peer 
 
 The Go SDK enables keepalive by default. After 10 seconds without receiving data on the connection, gRPC sends a PING. If it receives nothing from the server for another 10 seconds, gRPC closes the connection.
 
-{% cut "What happens if the connection breaks while the Go SDK reads query results" %}
+{% cut "Why a Go SDK callback may process the same rows more than once after a connection failure" %}
 
 Suppose you set a one-minute query deadline and stream the results of `s.Query` inside the `db.Query().Do` callback. The network stops delivering packets just after the client receives the first batch of results. Reading the next batch may fail with an `Unavailable` error about 20 seconds later. If the connection fails with only 5 seconds left before the query deadline, the client may stop waiting before gRPC sends the PING. To apply the deadline when reading results, pass the same `ctx` with the deadline to `s.Query`, `NextResultSet`, and `NextRow`.
 
 With `query.WithIdempotent()`, the SDK may retry the operation if the callback returns `Unavailable`. On each retry, the SDK runs the entire callback again. This means you may process the same rows more than once. If the retry succeeds, `Do` returns `nil`.
+
+If you collect rows in a list, create a new list for each attempt. If you send them to an external system, make the writes idempotent.
 
 {% endcut %}
 

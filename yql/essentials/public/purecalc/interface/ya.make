@@ -26,7 +26,6 @@ PEERDIR(
     yql/essentials/public/langver
     yql/essentials/public/mkql_alloc
     yql/essentials/public/udf
-    yql/essentials/utils
 )
 
 GENERATE_ENUM_SERIALIZATION(interface.h)

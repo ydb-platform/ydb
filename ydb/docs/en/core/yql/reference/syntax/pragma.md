@@ -228,8 +228,16 @@ Output the [column order](select/order_by.md) in SELECT/JOIN/UNION ALL and prese
 
 ### PositionalUnionAll {#positionalunionall}
 
+{% if backend_name == "YDB" %}
+
+Match columns by position in [`UNION`, `INTERSECT`, and `EXCEPT`](select/index.md#compound-select-overview), including their `ALL` and `DISTINCT` forms. This pragma automatically enables [ordered columns](#orderedcolumns).
+
+{% else %}
+
 Enable the standard column-by-column execution for [UNION ALL](select/union.md#union-all). This automatically enables
 [ordered columns](#orderedcolumns).
+
+{% endif %}
 
 ### RegexUseRe2
 

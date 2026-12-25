@@ -236,8 +236,16 @@ StrictJoinKeyTypes является [scoped](#pragmascope) настройкой.
 
 ### PositionalUnionAll {#positionalunionall}
 
+{% if backend_name == "YDB" %}
+
+Сопоставляет колонки по позиции в операциях [`UNION`, `INTERSECT` и `EXCEPT`](select/index.md#compound-select-overview), в том числе с `ALL` и `DISTINCT`. Прагма автоматически включает [упорядоченность колонок](#orderedcolumns).
+
+{% else %}
+
 Включить соответствующий стандарту поколоночный режим выполнения [UNION ALL](select/union.md#union-all). При этом автоматически включается
 [упорядоченность колонок](#orderedcolumns).
+
+{% endif %}
 
 ### RegexUseRe2
 

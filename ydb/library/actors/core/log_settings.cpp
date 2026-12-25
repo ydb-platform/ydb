@@ -237,12 +237,21 @@ namespace NActors {
             return InvalidComponent;
         }
 
-        TSettings::~TSettings() {
-            if (Sinks) {
-                for (auto sink: *Sinks) {
-                    sink.second->Stop();
+        void TSettings::StopSinks() {
+            const TLogSinkMapSPtr sinks = Sinks.atomic_load();
+            if (!sinks) {
+                return;
+            }
+            Sinks.atomic_store(TLogSinkMapSPtr{});
+            for (const auto& sinkEntry : *sinks) {
+                if (const auto& sink = sinkEntry.second) {
+                    sink->Stop();
                 }
             }
+        }
+
+        TSettings::~TSettings() {
+            StopSinks();
         }
 
     }

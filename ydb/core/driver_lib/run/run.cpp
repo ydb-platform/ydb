@@ -32,6 +32,9 @@
 #include <ydb/library/actors/core/executor_pool_io.h>
 #include <ydb/library/actors/core/scheduler_basic.h>
 
+#include <ydb/library/actors/struct_log/otel/base_otel_log_sink.h>
+#include <ydb/library/actors/struct_log/otel/full_otel_log_sink.h>
+
 #include <ydb/library/actors/interconnect/interconnect.h>
 #include <ydb/library/actors/interconnect/poller/poller_tcp.h>
 #include <ydb/library/actors/interconnect/interconnect_tcp_proxy.h>
@@ -207,6 +210,12 @@
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NActorsServices::GLOBAL
+
+namespace {
+
+const TString DefaultSinkName("Default");
+
+}
 
 namespace NKikimr {
 
@@ -1965,6 +1974,93 @@ void TKikimrRunner::InitializeLogSettings(const TKikimrRunConfig& runConfig)
     LogSettings->ShortHostName = fullHostName.substr(0, firstDot);
 }
 
+
+
+NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
+GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& effective) {
+
+    NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings settings;
+    settings.CollectorUri = effective.GetCollectorUri();
+    settings.ScopeName = effective.GetScopeName();
+    settings.RpcTimeout = TDuration::MilliSeconds(effective.GetRpcTimeout());
+    settings.MaxFlushBatchSize = effective.GetMaxBatchSize();
+    settings.AutoFlushBatchSize = effective.GetFlushBatchSize();
+    settings.AutoFlushInterval = TDuration::MilliSeconds(effective.GetFlushBatchTimeout());
+    settings.MaxActiveRequests = effective.GetMaxActiveWrites();
+    settings.MaxQueuedMessages = effective.GetMaxQueueSize();
+    settings.FirstRetryBackoff = TDuration::MilliSeconds(effective.GetFirstRetryTimeout());
+    settings.LastRetryBackoff = TDuration::MilliSeconds(effective.GetMaxRetryTimeout());
+    settings.MaxRetryCount = effective.GetMaxWriteAttempts();
+
+    return settings;
+}
+
+std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink) {
+
+    auto eventSource = sink.GetSource();
+    auto destination = sink.GetDestination();
+
+#define TRY_CREATE_SINK(Class, GetSettings) if (eventSource == Class :: GetSinkSourceName()    \
+             && destination == Class :: GetSinkDestinationName()) {                            \
+        return std::make_shared<Class>(GetSettings(sink));                                     \
+    }
+
+    // Common logs to otel
+    TRY_CREATE_SINK(NActors::NStructuredLog::TFullOtelLogSink, GetBaseOtelSettings);
+
+#undef TRY_CREATE_SINK
+    return nullptr;
+}
+
+void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, NLog::TSettings& logSettings) {
+    NActors::NLog::TSettings::TLogSinkMap sinks;
+
+    const NKikimrConfig::TLogConfig_TSink* defaultSinkPtr{nullptr};
+    TString defaultSinkConfig;
+    for(const auto& sink: config.GetSink()) {
+        if (sink.GetSource() == DefaultSinkName) {
+            defaultSinkConfig = sink.ShortDebugString();
+            defaultSinkPtr = & sink;
+            break;
+        }
+    }
+
+    std::set<TString> keys;
+    for(const auto& sink: config.GetSink()) {
+        if (&sink == defaultSinkPtr) {
+            continue;
+        }
+
+        NKikimrConfig::TLogConfig_TSink effectiveSettings;
+        if (defaultSinkPtr != nullptr) {
+            effectiveSettings.CopyFrom(*defaultSinkPtr);
+        }
+        effectiveSettings.MergeFrom(sink);
+
+        auto sinkConfig = effectiveSettings.ShortDebugString();
+
+        if (!sink.HasSource()) {
+            Cerr << "LogSinksConfig: Source is not specified for config=" << sinkConfig << Endl;
+            continue;
+        }
+
+        if (keys.contains(sinkConfig)) {
+            Cerr << "LogSinksConfig: Configuration has duplicate sinks config=" << sinkConfig << Endl;
+            continue;
+        }
+        keys.insert(sinkConfig);
+
+        auto sinkPtr = CreateLogSink(effectiveSettings);
+        if (sinkPtr != nullptr) {
+            sinks[sinkConfig] = sinkPtr;
+        } else {
+            Cerr << "LogSinksConfig: Can't create sink config=" << sinkConfig << Endl;
+        }
+    }
+
+    logSettings.Sinks.atomic_store(MakeTrueAtomicShared<NLog::TSettings::TLogSinkMap>(std::move(sinks)));
+}
+
 void TKikimrRunner::ApplyLogSettings(const TKikimrRunConfig& runConfig)
 {
     if (!runConfig.AppConfig.HasLogConfig())
@@ -2006,6 +2102,8 @@ void TKikimrRunner::ApplyLogSettings(const TKikimrRunConfig& runConfig)
             Y_ABORT_UNLESS(LogSettings->SetSamplingRate(entry.GetSamplingRate(), component, explanation) == 0);
         }
     }
+
+    ApplyLogSinkSettings(logConfig, *LogSettings);
 }
 
 void TKikimrRunner::InitializeActorSystem(
@@ -2642,6 +2740,10 @@ void TKikimrRunner::KikimrStop(bool graceful) {
 
     if (ActorSystem) {
         ActorSystem->Stop();
+    }
+
+    if (LogSettings) {
+        LogSettings->StopSinks();
     }
 
     // Actors may reply to in-flight requests until the actor system stops;

@@ -1,3 +1,0 @@
-items:
-- name: Optimal gRPC keep-alive settings for {{ ydb-short-name }}
-  href: grpc-keep-alive.md

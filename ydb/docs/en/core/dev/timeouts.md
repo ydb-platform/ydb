@@ -23,6 +23,46 @@ The ``cancel_after`` value shows the time after which the server will start canc
 
 The client must set a transport timeout for each query. This value lets you determine the amount of time that the client is ready to wait for a response from the server. If the server doesn't respond during this time, the client will get a transport error with the ``DeadlineExceeded`` code. Be sure to set such a client timeout value that won't trigger transport timeouts under the normal operation of the application and network.
 
+## Detecting a broken connection with gRPC keepalive {#grpc-keepalive}
+
+If the network stops delivering packets during a long-running query, the client may wait until the [transport timeout](#transport) expires. To detect the failure sooner, gRPC checks the connection using HTTP/2 PING frames. The peer can acknowledge a PING even if the query has stalled. Always set a query deadline, even with keepalive enabled.
+
+With the default Go SDK settings, gRPC sends a PING after 10 seconds without receiving data on the connection. If it receives nothing from the server for another 10 seconds, gRPC closes the connection. If the connection fails with only 5 seconds left before the query deadline, the client may stop waiting before gRPC sends the PING.
+
+{% cut "How to measure the time it takes to detect a broken connection" %}
+
+1. In a test environment, use `session.Query` in the Go SDK to run a query that returns results in batches. Set a one-minute deadline.
+2. As soon as you receive the first batch, start dropping incoming data on that connection without closing it. Continue reading the results.
+3. Inside the `db.Query().Do` callback, measure the time from the last batch to the first read error. With the default settings, expect an `Unavailable` error after about 20 seconds. The `Do` call itself may take longer if the SDK retries the query.
+
+{% endcut %}
+
+Keep the defaults if the detection time meets your needs. Shorter intervals generate more traffic. If the PING timeout is too short, a temporary network delay can cause gRPC to close a healthy connection.
+
+| SDK | How to set the PING interval and timeout | PINGs without active calls by default |
+|---|---|---|
+| Go | `Time` and `Timeout` in `keepalive.ClientParameters`. The minimum interval in grpc-go is 10 seconds | Yes |
+| Python | `DriverConfig.grpc_keep_alive_timeout` sets both values in milliseconds | No |
+{% if oss == true %}
+| C++ | `TDriverConfig::SetGRpcKeepAliveTimeout` sets both values | Yes |
+{% endif %}
+
+If the first query after an idle period fails, check whether a proxy closes idle connections and whether it counts PING frames as activity. If the logs show a `GOAWAY` frame with `too_many_pings`, identify the peer that sent it. Check how often it allows clients to send PINGs and whether it allows them without active calls.
+
+{% cut "How to comply with a proxy's PING policy in the Go SDK" %}
+
+Suppose your proxy allows PINGs at most once a minute and only during active calls. Pass the following option to `ydb.Open` to meet these requirements and keep the 10-second timeout.
+
+```go
+ydb.With(config.WithGrpcOptions(grpc.WithKeepaliveParams(keepalive.ClientParameters{
+    Time:                time.Minute,
+    Timeout:             10 * time.Second,
+    PermitWithoutStream: false,
+})))
+```
+
+{% endcut %}
+
 ## Using timeouts {#usage}
 
 We recommend that you always set an operation timeout and transport timeout. The value of the transport timeout should be 50-100 milliseconds more than that of the operation timeout, that way there is some time left for the client to get a server error with the ``Timeout`` code.

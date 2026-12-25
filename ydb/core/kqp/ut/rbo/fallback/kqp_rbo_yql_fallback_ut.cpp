@@ -253,6 +253,13 @@ using namespace NYqlTests;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
 
+    Y_UNIT_TEST(DetailedFallbackDefaults) {
+        const NKikimrConfig::TTableServiceConfig config;
+        UNIT_ASSERT(config.GetEnableFallbackOnDML());
+        UNIT_ASSERT(config.GetEnableFallbackOnMultipleStatements());
+        UNIT_ASSERT(config.GetEnableFallbackOnRowTables());
+    }
+
     Y_UNIT_TEST_TWIN(RowTableFallback, FallbackOnRowTables) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

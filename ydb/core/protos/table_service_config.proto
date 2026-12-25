@@ -625,10 +625,10 @@ message TTableServiceConfig {
     optional bool EnableBlockHashJoinEqualNulls = 149 [default = false, (InvalidateCompileCache) = true];
 
     // Fallback to legacy optimizer on data manipulation queries
-    optional bool EnableFallbackOnDML = 150 [default = false, (InvalidateCompileCache) = true];
+    optional bool EnableFallbackOnDML = 150 [default = true, (InvalidateCompileCache) = true];
 
     // Fallback to legacy optimizer on multiple statements in a query
-    optional bool EnableFallbackOnMultipleStatements = 151 [default = false, (InvalidateCompileCache) = true];
+    optional bool EnableFallbackOnMultipleStatements = 151 [default = true, (InvalidateCompileCache) = true];
 
     optional uint32 DqHashAggregationDescriptorVersion = 152 [default = 0, (InvalidateCompileCache) = true];
 
@@ -644,7 +644,7 @@ message TTableServiceConfig {
 
     // Reject row-table reads in the new RBO to trigger fallback to the YQL optimizer.
     // Implicitly enables EnableFallbackToYqlOptimizer.
-    optional bool EnableFallbackOnRowTables = 157 [default = false, (InvalidateCompileCache) = true];
+    optional bool EnableFallbackOnRowTables = 157 [default = true, (InvalidateCompileCache) = true];
 
     optional bool EnableNarrowWindowAggregateInput = 158 [default = false, (InvalidateCompileCache) = true];
 

@@ -168,7 +168,20 @@ TKikimrRunner::TKikimrRunner(const TKikimrSettings& settings) {
 
     NKikimrConfig::TAppConfig appConfig = settings.AppConfig;
     appConfig.MutableColumnShardConfig()->SetDisabledOnSchemeShard(false);
-    appConfig.MutableTableServiceConfig()->SetEnableRowsDuplicationCheck(true);
+    auto* tableService = appConfig.MutableTableServiceConfig();
+    tableService->SetEnableRowsDuplicationCheck(true);
+    // Tests that opt into NewRBO should exercise its plans unless they request a fallback policy.
+    if (tableService->GetEnableNewRBO()) {
+        if (!tableService->HasEnableFallbackOnDML()) {
+            tableService->SetEnableFallbackOnDML(false);
+        }
+        if (!tableService->HasEnableFallbackOnMultipleStatements()) {
+            tableService->SetEnableFallbackOnMultipleStatements(false);
+        }
+        if (!tableService->HasEnableFallbackOnRowTables()) {
+            tableService->SetEnableFallbackOnRowTables(false);
+        }
+    }
     if (settings.EnableStorageProxy) {
         NFq::TCheckpointCoordinatorSettings::DefaultCheckpointingPeriod = settings.CheckpointPeriod;
 

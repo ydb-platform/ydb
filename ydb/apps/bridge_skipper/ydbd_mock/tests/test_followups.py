@@ -94,7 +94,7 @@ class DueTest(unittest.TestCase):
     def test_several_at_once(self):
         s = st([S, N1, X, S], primary=0, promoted=3, sync={1: 2, 2: 2})
         got = {d.key for d in due(s)}
-        self.assertEqual(got, {("promote", 3), ("connect", 1), ("suspend", 2)})
+        self.assertEqual(got, {("promote", 3, None), ("connect", 1, None), ("suspend", 2, None)})
 
     def test_commit_flag(self):
         self.assertTrue(Due("promote", 0).commits)

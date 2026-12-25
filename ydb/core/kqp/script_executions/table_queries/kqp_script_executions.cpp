@@ -785,8 +785,7 @@ public:
         if (ev.QueryPhysicalGraph) {
             disablePgCompatibility = AppData()->FeatureFlags.GetDisablePgCompatibility();
             if (*disablePgCompatibility && !CanRunSavedGraphWithoutPg(*ev.QueryPhysicalGraph)) {
-                SendFailResponse(
-                    Ydb::StatusIds::UNSUPPORTED, "PostgreSQL compatibility is disabled for the saved plan");
+                SendFailResponse(Ydb::StatusIds::UNSUPPORTED, "PostgreSQL compatibility is disabled for the saved plan");
                 return;
             }
         }

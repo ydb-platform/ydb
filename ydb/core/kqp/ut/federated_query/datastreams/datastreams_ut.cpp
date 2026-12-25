@@ -631,7 +631,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
         auto* sourceRange = stage->AddSources()->MutableReadRangesSource()->MutableKeyRange();
         auto* sysViewRange = stage->AddSources()->MutableSysViewSource()->MutableKeyRange();
 
-        for (auto* range : {tableRange, sourceRange, sysViewRange}) {
+        for (auto* range : { tableRange, sourceRange, sysViewRange }) {
             auto* lower = range->MutableFrom()->AddValues()->MutableLiteralValue();
             auto* upper = range->MutableTo()->AddValues()->MutableLiteralValue();
             lower->mutable_type()->set_type_id(Ydb::Type::INT32);
@@ -716,7 +716,7 @@ Y_UNIT_TEST_SUITE(KqpFederatedQueryDatastreams) {
                 UNIT_ASSERT(!operation.Ready());
                 error = operation.Status().GetIssues().ToOneLineString();
                 return error.Contains("failed with code UNSUPPORTED") &&
-                    error.Contains("PostgreSQL compatibility is disabled for the saved plan");
+                       error.Contains("PostgreSQL compatibility is disabled for the saved plan");
             });
             UNIT_ASSERT_VALUES_EQUAL(restored->Val(), initialRestores);
             flags.SetDisablePgCompatibility(false);

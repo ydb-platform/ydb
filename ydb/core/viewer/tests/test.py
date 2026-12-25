@@ -657,6 +657,7 @@ class TestViewer(object):
         replace_with_values.update({'Available',
                                     'AllocationUnits',
                                     'Limit',
+                                    'LimitMicroCores',
                                     'MaxPDiskUsage',
                                     'MaxNormalizedOccupancy',
                                     })

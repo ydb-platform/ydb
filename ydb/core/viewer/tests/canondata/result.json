@@ -9657,30 +9657,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -9730,30 +9735,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -9806,30 +9816,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -9885,30 +9900,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -9966,30 +9986,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -10031,30 +10056,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -10099,30 +10129,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -10311,30 +10346,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -10695,30 +10735,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -10907,30 +10952,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -11109,30 +11159,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -11356,30 +11411,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -11782,30 +11842,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -11984,30 +12049,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -12140,30 +12210,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -12206,30 +12281,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -12275,30 +12355,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -12359,30 +12444,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -12425,30 +12515,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -12494,30 +12589,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -14145,30 +14245,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -14225,30 +14330,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -14305,30 +14415,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -14388,30 +14503,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -14467,30 +14587,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -14676,30 +14801,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -15095,30 +15225,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -15514,30 +15649,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -15933,30 +16073,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -16352,30 +16497,35 @@
                         "PoolStats": [
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "System",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "User",
                                 "Threads": 3,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "Batch",
                                 "Threads": 2,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IO",
                                 "Threads": 1,
                                 "Usage": "number"
                             },
                             {
                                 "Limit": "not-zero-number",
+                                "LimitMicroCores": "not-zero-number-text",
                                 "Name": "IC",
                                 "Threads": 1,
                                 "Usage": "number"
@@ -16697,30 +16847,35 @@
                     "PoolStats": [
                         {
                             "Limit": "not-zero-number",
+                            "LimitMicroCores": "not-zero-number-text",
                             "Name": "System",
                             "Threads": 2,
                             "Usage": "number"
                         },
                         {
                             "Limit": "not-zero-number",
+                            "LimitMicroCores": "not-zero-number-text",
                             "Name": "User",
                             "Threads": 3,
                             "Usage": "number"
                         },
                         {
                             "Limit": "not-zero-number",
+                            "LimitMicroCores": "not-zero-number-text",
                             "Name": "Batch",
                             "Threads": 2,
                             "Usage": "number"
                         },
                         {
                             "Limit": "not-zero-number",
+                            "LimitMicroCores": "not-zero-number-text",
                             "Name": "IO",
                             "Threads": 1,
                             "Usage": "number"
                         },
                         {
                             "Limit": "not-zero-number",
+                            "LimitMicroCores": "not-zero-number-text",
                             "Name": "IC",
                             "Threads": 1,
                             "Usage": "number"
@@ -16776,30 +16931,35 @@
                     "PoolStats": [
                         {
                             "Limit": "not-zero-number",
+                            "LimitMicroCores": "not-zero-number-text",
                             "Name": "System",
                             "Threads": 2,
                             "Usage": "number"
                         },
                         {
                             "Limit": "not-zero-number",
+                            "LimitMicroCores": "not-zero-number-text",
                             "Name": "User",
                             "Threads": 3,
                             "Usage": "number"
                         },
                         {
                             "Limit": "not-zero-number",
+                            "LimitMicroCores": "not-zero-number-text",
                             "Name": "Batch",
                             "Threads": 2,
                             "Usage": "number"
                         },
                         {
                             "Limit": "not-zero-number",
+                            "LimitMicroCores": "not-zero-number-text",
                             "Name": "IO",
                             "Threads": 1,
                             "Usage": "number"
                         },
                         {
                             "Limit": "not-zero-number",
+                            "LimitMicroCores": "not-zero-number-text",
                             "Name": "IC",
                             "Threads": 1,
                             "Usage": "number"
@@ -16848,30 +17008,35 @@
                 "PoolStats": [
                     {
                         "Limit": "not-zero-number",
+                        "LimitMicroCores": "not-zero-number-text",
                         "Name": "System",
                         "Threads": 2,
                         "Usage": "number"
                     },
                     {
                         "Limit": "not-zero-number",
+                        "LimitMicroCores": "not-zero-number-text",
                         "Name": "User",
                         "Threads": 3,
                         "Usage": "number"
                     },
                     {
                         "Limit": "not-zero-number",
+                        "LimitMicroCores": "not-zero-number-text",
                         "Name": "Batch",
                         "Threads": 2,
                         "Usage": "number"
                     },
                     {
                         "Limit": "not-zero-number",
+                        "LimitMicroCores": "not-zero-number-text",
                         "Name": "IO",
                         "Threads": 1,
                         "Usage": "number"
                     },
                     {
                         "Limit": "not-zero-number",
+                        "LimitMicroCores": "not-zero-number-text",
                         "Name": "IC",
                         "Threads": 1,
                         "Usage": "number"
@@ -16914,30 +17079,35 @@
                 "PoolStats": [
                     {
                         "Limit": "not-zero-number",
+                        "LimitMicroCores": "not-zero-number-text",
                         "Name": "System",
                         "Threads": 2,
                         "Usage": "number"
                     },
                     {
                         "Limit": "not-zero-number",
+                        "LimitMicroCores": "not-zero-number-text",
                         "Name": "User",
                         "Threads": 3,
                         "Usage": "number"
                     },
                     {
                         "Limit": "not-zero-number",
+                        "LimitMicroCores": "not-zero-number-text",
                         "Name": "Batch",
                         "Threads": 2,
                         "Usage": "number"
                     },
                     {
                         "Limit": "not-zero-number",
+                        "LimitMicroCores": "not-zero-number-text",
                         "Name": "IO",
                         "Threads": 1,
                         "Usage": "number"
                     },
                     {
                         "Limit": "not-zero-number",
+                        "LimitMicroCores": "not-zero-number-text",
                         "Name": "IC",
                         "Threads": 1,
                         "Usage": "number"
@@ -16981,30 +17151,35 @@
                 "PoolStats": [
                     {
                         "Limit": "not-zero-number",
+                        "LimitMicroCores": "not-zero-number-text",
                         "Name": "System",
                         "Threads": 2,
                         "Usage": "number"
                     },
                     {
                         "Limit": "not-zero-number",
+                        "LimitMicroCores": "not-zero-number-text",
                         "Name": "User",
                         "Threads": 3,
                         "Usage": "number"
                     },
                     {
                         "Limit": "not-zero-number",
+                        "LimitMicroCores": "not-zero-number-text",
                         "Name": "Batch",
                         "Threads": 2,
                         "Usage": "number"
                     },
                     {
                         "Limit": "not-zero-number",
+                        "LimitMicroCores": "not-zero-number-text",
                         "Name": "IO",
                         "Threads": 1,
                         "Usage": "number"
                     },
                     {
                         "Limit": "not-zero-number",
+                        "LimitMicroCores": "not-zero-number-text",
                         "Name": "IC",
                         "Threads": 1,
                         "Usage": "number"

@@ -1,6 +1,7 @@
 #include "pool_stats_collector.h"
 
 #include "counters.h"
+#include "pool_cpu_limit.h"
 
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 
@@ -63,7 +64,7 @@ private:
             pb.SetName(pool.Name);
             pb.SetUsage(pool.Usage);
             pb.SetThreads(static_cast<ui32>(pool.Threads));
-            pb.SetLimit(static_cast<ui32>(pool.LimitThreads));
+            SetPoolCpuLimit(pb, pool.LimitThreads);
             if (pool.Name != "IO") {
                 coresTotal += static_cast<ui32>(pool.DefaultThreads);
             }

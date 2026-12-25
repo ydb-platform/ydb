@@ -124,6 +124,7 @@ class ReplicaAtomicityTest(unittest.TestCase):
             lower = replica.state.copy()
             lower.generation = 3
             replica.force(lower, detached=False)
+            self.assertEqual(replica.state.generation, 3)
             self.assertEqual(replica.max_generation, 8)
 
             reloaded = Replica(2, path)

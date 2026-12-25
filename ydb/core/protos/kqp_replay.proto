@@ -3,7 +3,9 @@ syntax = "proto2";
 package NKikimrKqp;
 option java_package = "ru.yandex.kikimr.proto";
 
+import "ydb/core/protos/feature_flags.proto";
 import "ydb/core/protos/kqp.proto";
+import "ydb/core/protos/table_service_config.proto";
 import "ydb/public/api/protos/ydb_value.proto";
 
 // One binary record per IQueryReplayBackend::Collect call. Version 1 was JSON.
@@ -24,6 +26,42 @@ message TQueryReplay {
     optional bytes QueryText = 8; // Original bytes, without C escaping.
     optional string QueryPlan = 9;
     map<string, Ydb.Type> QueryParameterTypes = 10;
+    // Includes every candidate index in Indexes and SecondaryGlobalIndexMetadata.
     repeated TKqpTableMetadataProto TableMetadata = 11;
     optional string SerializedGUCSettings = 12; // TGUCSettings::SerializeToString()
+    optional NKikimrConfig.TFeatureFlags FeatureFlags = 13;
+    optional NKikimrConfig.TTableServiceConfig TableServiceConfig = 14;
+    optional TReplayColumnStatistics ColumnStatistics = 15;
+}
+
+// New RBO only. Version the statistics encodings independently of the query.
+message TReplayColumnStatistics {
+    enum EVersion {
+        V1 = 1;
+    }
+    message TColumn {
+        optional string Type = 1;
+        optional double NumUniqueVals = 2;
+        optional double HyperLogLog = 3;
+        optional bytes CountMinSketch = 4; // TCountMinSketch::AsStringBuf
+        optional bytes EqWidthHistogram = 5; // TEqWidthHistogram::Serialize
+    }
+    message TTuple {
+        repeated string Columns = 1;
+        repeated string Types = 2;
+        optional bytes CountMinSketch = 3;
+        optional bytes EqHeightHistogram = 4; // TEqHeightHistogramResult
+    }
+    message TTable {
+        map<string, TColumn> Columns = 1;
+        repeated TTuple Tuples = 2;
+        // A request may have returned no data. Keep it distinct from a zero estimate.
+        repeated string RequestedCountMinSketch = 3;
+        repeated string RequestedEqWidthHistogram = 4;
+        repeated string RequestedSimpleColumn = 5;
+        repeated TTuple RequestedEqHeightHistogram = 6;
+    }
+    optional uint32 FormatVersion = 1;
+    // Full paths, including index implementation tables.
+    map<string, TTable> Tables = 2;
 }

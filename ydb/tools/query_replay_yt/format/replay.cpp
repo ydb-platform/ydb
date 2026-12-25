@@ -1,5 +1,7 @@
 #include "replay.h"
 
+#include <ydb/core/protos/table_service_config.pb.h>
+
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/protobuf/json/json2proto.h>
@@ -90,6 +92,11 @@ TQueryReplay DecodeMessage(TStringBuf data) {
             Y_ENSURE(replay.HasQueryId() && replay.HasQueryText() && replay.HasQueryType()
                 && replay.HasQueryDatabase() && replay.HasQueryCluster() && replay.HasQueryPlan(),
                 "Incomplete v2 replay message");
+            if (replay.HasColumnStatistics() && replay.GetTableServiceConfig().GetEnableNewRBO()) {
+                const auto version = replay.GetColumnStatistics().GetFormatVersion();
+                Y_ENSURE(version == NKikimrKqp::TReplayColumnStatistics::V1,
+                    "Unsupported replay column statistics version " << version);
+            }
             return replay;
         default:
             ythrow yexception() << "Unsupported replay format version " << replay.GetFormatVersion();

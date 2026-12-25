@@ -1,5 +1,8 @@
 #include <ydb/tools/query_replay_yt/format/replay.h>
 
+#include <ydb/core/protos/feature_flags.pb.h>
+#include <ydb/core/protos/table_service_config.pb.h>
+
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/string_utils/base64/base64.h>
@@ -98,6 +101,21 @@ Y_UNIT_TEST_SUITE(QueryReplayFormat) {
         json["table_metadata"] = NJson::TJsonValue(NJson::JSON_ARRAY);
         json["table_metadata"].AppendValue(R"({"Name":"/Root/t"})");
         CheckRecord(DecodeMessage(NJson::WriteJson(json, false)));
+    }
+
+    Y_UNIT_TEST(IndependentStatisticsVersion) {
+        auto record = MakeRecord();
+        record.MutableFeatureFlags()->SetEnableColumnStatistics(true);
+        record.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        record.MutableColumnStatistics()->SetFormatVersion(NKikimrKqp::TReplayColumnStatistics::V1);
+        auto replay = DecodeMessage(record.SerializeAsString());
+        UNIT_ASSERT(replay.GetFeatureFlags().GetEnableColumnStatistics());
+        UNIT_ASSERT_VALUES_EQUAL(replay.GetColumnStatistics().GetFormatVersion(), 1);
+        record.MutableColumnStatistics()->SetFormatVersion(99);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(DecodeMessage(record.SerializeAsString()), yexception,
+            "Unsupported replay column statistics version 99");
+        record.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        UNIT_ASSERT(!DecodeMessage(record.SerializeAsString()).GetTableServiceConfig().GetEnableNewRBO());
     }
 
     Y_UNIT_TEST(InvalidAndUnsupportedMessages) {

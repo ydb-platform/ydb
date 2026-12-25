@@ -199,6 +199,9 @@ public:
             return nullptr;
         }
 
+        // The mapper compiles one row at a time. Reset even for legacy captures
+        // so providers reading AppData cannot inherit flags from a previous row.
+        AppData->InitFeatureFlags(replay->GetFeatureFlags());
         auto compileActorId = ActorSystem->Register(CreateQueryCompiler(ModuleResolverState, FunctionRegistry.Get(),
             HttpGateway, Antlr4ParserIsAmbiguityError));
         auto future = ActorSystem->Ask<TQueryReplayEvents::TEvCompileResponse>(

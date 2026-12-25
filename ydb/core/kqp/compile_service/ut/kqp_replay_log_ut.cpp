@@ -1,5 +1,9 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/common/kqp_replay_test_helpers.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
+#include <ydb/core/kqp/opt/rbo/kqp_replay_statistics.h>
+#include <yql/essentials/core/histogram/eq_height_histogram_reader.h>
+#include <yql/essentials/core/yql_type_annotation.h>
 #include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
@@ -85,6 +89,119 @@ void ExecuteQueryWithParams(TKikimrRunner& kikimr, const TString& query, const N
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpReplayLog) {
+    Y_UNIT_TEST_TWIN(OptimizerInputs, NewRbo) {
+        auto collected = std::make_shared<TVector<TString>>();
+        TKikimrSettings settings;
+        settings.SetUseRealThreads(false);
+        settings.SetWithSampleTables(false);
+        settings.SetQueryReplayBackendFactory(std::make_shared<NTest::TTestQueryReplayBackendFactory>(collected));
+        settings.AppConfig.MutableFeatureFlags()->SetEnableColumnStatistics(true);
+        auto& service = *settings.AppConfig.MutableTableServiceConfig();
+        service.SetEnableNewRBO(NewRbo);
+        DisableRowTableDmlFallbacks(service);
+
+        const TString sql = "SELECT id FROM t WHERE a = 1 AND b = 2";
+        {
+            TKikimrRunner kikimr(settings);
+            ExecuteSchemeQuery(kikimr, R"(
+                CREATE TABLE t (
+                    id Int32, a Int32, b Int32,
+                    INDEX by_a GLOBAL ON (a),
+                    INDEX by_b GLOBAL ON (b),
+                    PRIMARY KEY(id)
+                )
+            )");
+            CompileQuery(*kikimr.GetTestServer().GetRuntime(), sql);
+        }
+        for (const auto& message : *collected) {
+            NKikimrKqp::TQueryReplay replay;
+            UNIT_ASSERT(replay.ParseFromString(message));
+            if (replay.GetQueryText() != sql) {
+                continue;
+            }
+            UNIT_ASSERT(replay.HasFeatureFlags() && replay.GetFeatureFlags().GetEnableColumnStatistics());
+            UNIT_ASSERT(replay.HasTableServiceConfig());
+            UNIT_ASSERT_VALUES_EQUAL(replay.GetTableServiceConfig().GetEnableNewRBO(), NewRbo);
+            UNIT_ASSERT(!replay.GetTableServiceConfig().GetEnableFallbackOnRowTables());
+            UNIT_ASSERT_VALUES_EQUAL(replay.HasColumnStatistics(), NewRbo);
+            if (NewRbo) {
+                const auto& stats = replay.GetColumnStatistics();
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetFormatVersion(), 1);
+                const auto& requests = stats.GetTables().at("/Root/t");
+                UNIT_ASSERT_VALUES_EQUAL(requests.RequestedCountMinSketchSize(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(requests.RequestedSimpleColumnSize(), 2);
+
+                UNIT_ASSERT(replay.TableMetadataSize());
+                const auto& table = replay.GetTableMetadata(0);
+                UNIT_ASSERT_VALUES_EQUAL(table.IndexesSize(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(table.SecondaryGlobalIndexMetadataSize(), 2);
+                THashSet<TString> paths;
+                for (const auto& index : table.GetSecondaryGlobalIndexMetadata()) {
+                    paths.insert(index.GetName());
+                    UNIT_ASSERT_VALUES_EQUAL(index.ColumnsSize(), 2);
+                    UNIT_ASSERT_VALUES_EQUAL(index.KeyColunmNamesSize(), 2);
+                    UNIT_ASSERT(index.HasRecordsCount() && index.HasDataSize() && index.HasStatsLoaded());
+                }
+                UNIT_ASSERT(paths.contains("/Root/t/by_a/indexImplTable"));
+                UNIT_ASSERT(paths.contains("/Root/t/by_b/indexImplTable"));
+            }
+            return;
+        }
+        UNIT_FAIL("Missing capture for " << sql);
+    }
+
+    Y_UNIT_TEST(ReplayStatisticsRoundTrip) {
+        NYql::TTypeAnnotationContext input;
+        const TString index = "/Root/t/by_a/indexImplTable";
+        for (const TString& path : TVector<TString>{"/Root/t", index}) {
+            auto& stats = input.ColumnStatisticsByTableName[path];
+            stats = MakeIntrusive<NYql::TOptimizerStatistics::TColumnStatMap>();
+            auto& column = stats->Data["a"];
+            column.Type = "Int32";
+            column.HyperLogLog = path == index ? 17.0 : 0.0;
+            column.NumUniqueVals = 123;
+            column.CountMinSketch.reset(TCountMinSketch::Create());
+            column.CountMinSketch->Count("v", 1);
+            auto histogram = std::make_shared<TEqWidthHistogram>(2, EHistogramValueType::Int32);
+            histogram->InitializeBuckets(i32{0}, i32{10});
+            histogram->AddElement(i32{3});
+            column.EqWidthHistogramEstimator = std::make_shared<TEqWidthHistogramEstimator>(histogram);
+
+            auto& tuple = stats->MultiData[NYql::MakeMultiColumnKey({"a", "id"})];
+            tuple.Columns = {"a", "id"};
+            tuple.Types = {"Int32", "Uint64"};
+            tuple.CountMinSketch = column.CountMinSketch;
+            TEqHeightHistogramResult result;
+            result.SetNumBuckets(1);
+            result.SetTotalCount(5);
+            auto* bucket = result.AddBuckets();
+            bucket->SetUpperBound("x");
+            bucket->SetCumulativeCount(5);
+            tuple.EqHeightHistogram = std::make_shared<TEqHeightHistogram>(result);
+        }
+
+        NKikimrKqp::TReplayColumnStatistics encoded, decoded;
+        SaveReplayStatistics(input, encoded);
+        UNIT_ASSERT(decoded.ParseFromString(encoded.SerializeAsString()));
+        NYql::TTypeAnnotationContext output;
+        RestoreReplayStatistics(decoded, output);
+        for (const auto& [path, original] : input.ColumnStatisticsByTableName) {
+            const auto& stats = *output.ColumnStatisticsByTableName.at(path);
+            const auto& column = stats.Data.at("a");
+            UNIT_ASSERT_VALUES_EQUAL(column.Type, "Int32");
+            UNIT_ASSERT(column.HyperLogLog == original->Data.at("a").HyperLogLog);
+            UNIT_ASSERT(column.NumUniqueVals == 123);
+            UNIT_ASSERT_VALUES_EQUAL(column.CountMinSketch->Probe("v", 1), 1);
+            UNIT_ASSERT_VALUES_EQUAL(column.EqWidthHistogramEstimator->EstimateLessOrEqual<i32>(11), 1);
+            const auto& tuple = stats.MultiData.at(NYql::MakeMultiColumnKey({"a", "id"}));
+            UNIT_ASSERT_VALUES_EQUAL(tuple.Types.at(1), "Uint64");
+            UNIT_ASSERT_VALUES_EQUAL(tuple.CountMinSketch->Probe("v", 1), 1);
+            UNIT_ASSERT_VALUES_EQUAL(tuple.EqHeightHistogram->EstimateLessOrEqual("x"), 5);
+        }
+        (*(*decoded.MutableTables())[index].MutableColumns())["a"].SetCountMinSketch("bad");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(RestoreReplayStatistics(decoded, output), yexception, "Truncated replay sketch");
+    }
+
     Y_UNIT_TEST_TWIN(SensitiveQueriesAreNotWrittenToReplayLog, CompileCacheV2) {
         auto collected = std::make_shared<TVector<TString>>();
         auto replayFactory = std::make_shared<NTest::TTestQueryReplayBackendFactory>(collected);

@@ -153,6 +153,9 @@ public:
         // ANALYZE scans use UDAF factories unsupported by new RBO. Select the
         // YQL optimizer on their first attempt, as well as on fallback retries.
         config->SetEnableNewRBO(EnableNewRBO);
+        if (EnableNewRBO) {
+            config->ReplayStatisticsOutput = std::make_shared<NKikimrKqp::TReplayColumnStatistics>();
+        }
 
         if (QueryId.Settings().QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_SCRIPT || QueryId.Settings().QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY) {
             ui32 scriptResultRowsLimit = QueryServiceConfig.GetScriptResultRowsLimit();
@@ -537,6 +540,12 @@ private:
         replay.SetQueryPlan(queryPlan);
         replay.SetQueryText(QueryId.Text());
         replay.SetSerializedGUCSettings(GUCSettings->SerializeToString());
+        // Capture the effective optimizer choice after rollout and any fallback.
+        *replay.MutableFeatureFlags() = Config->FeatureFlags;
+        replay.MutableTableServiceConfig()->CopyFrom(*Config);
+        if (Config->GetEnableNewRBO() && Config->ReplayStatisticsOutput && Config->ReplayStatisticsOutput->HasFormatVersion()) {
+            replay.MutableColumnStatistics()->Swap(Config->ReplayStatisticsOutput.get());
+        }
         if (QueryId.QueryParameterTypes()) {
             for (const auto& [name, type] : *QueryId.QueryParameterTypes()) {
                 (*replay.MutableQueryParameterTypes())[name] = type;

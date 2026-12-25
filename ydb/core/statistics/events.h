@@ -204,6 +204,8 @@ struct TEvStatistics {
         EvAnalyzeScanBudgetClose,
         EvAnalyzeScanBudgetStopped,
         EvAnalyzeScanBudgetSetUserDependencies,
+        EvCleanupDescribeResult,
+        EvReadStatisticsKeysResponse,
 
         EvEnd
     };

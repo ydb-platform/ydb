@@ -113,6 +113,9 @@ void TStatisticsAggregator::HandleConfig(NConsole::TEvConsole::TEvConfigNotifica
     if (!wasEnabled && EnableColumnStatistics) {
         InitializeStatisticsTable();
         StartTraversalScheduler();
+    } else if (!EnableColumnStatistics) {
+        CleanupPass.reset();
+        CleanupWaiting.clear();
     }
     Send(ScanBudgetActorId, new TEvAnalyzeScanBudget::TEvConfigure(
         StatisticsConfig.GetAnalyzeMaxTotalScanActorsInFlight(), StatisticsConfig.GetAnalyzeMaxPerNodeScanActorsInFlight()));
@@ -494,6 +497,7 @@ void TStatisticsAggregator::Handle(TEvStatistics::TEvStatTableCreationResponse::
         {"tabletId", TabletID()});
 
     IsStatisticsTableCreated = true;
+    ScheduleCleanupTick();
     ResolveStatisticsTablePathId();
     std::vector<TPathId> waiting;
     for (const auto& [path, traversal] : ActiveTraversals) {
@@ -640,6 +644,10 @@ void TStatisticsAggregator::Handle(TEvStatistics::TEvSaveStatisticsQueryResponse
 }
 
 void TStatisticsAggregator::Handle(TEvStatistics::TEvDeleteStatisticsQueryResponse::TPtr& ev) {
+    if (CleanupPass && ev->Sender == CleanupPass->Query) {
+        HandleCleanupDelete(ev);
+        return;
+    }
     auto* traversal = FindTraversalByActor(ev->Sender, &TTraversal::DeleteQueryActorId);
     if (!traversal) {
         return;
@@ -829,7 +837,7 @@ void TStatisticsAggregator::ScheduleTraversalsForScan(NIceDb::TNiceDb& db, const
             if (table.Status != EStatus::None) {
                 continue;
             }
-            if (ActiveTraversals.contains(table.PathId)) {
+            if (ActiveTraversals.contains(table.PathId) || IsReservedForCleanup(table.PathId)) {
                 continue;
             }
             if (!IsKnownTable(table.PathId).has_value() && !PendingBackgroundChecks.contains(table.PathId)) {
@@ -851,14 +859,23 @@ void TStatisticsAggregator::ScheduleTraversalsForScan(NIceDb::TNiceDb& db, const
     if (!allowBackground || !StatisticsTablePathId || !StatisticsConfig.GetEnableBackgroundColumnStatsCollection()) {
         return;
     }
-    while (ActiveTraversals.size() < limit && !PendingBackgroundChecks.empty()) {
-        reserve(*PendingBackgroundChecks.begin(), {}, {});
+    for (auto it = PendingBackgroundChecks.begin(); it != PendingBackgroundChecks.end() && ActiveTraversals.size() < limit;) {
+        const auto path = *it++;
+        if (!IsReservedForCleanup(path)) {
+            reserve(path, {}, {});
+        }
     }
+    std::vector<TScheduleTraversal*> deferred;
     while (ActiveTraversals.size() < limit && !ScheduleTraversalsByTime.Empty()) {
         auto* table = ScheduleTraversalsByTime.Top();
         if (IsStatisticsTable(table->PathId) || ActiveTraversals.contains(table->PathId)) {
             // Active paths re-enter this heap on completion.
             ScheduleTraversalsByTime.Remove(table);
+            continue;
+        }
+        if (IsReservedForCleanup(table->PathId)) {
+            ScheduleTraversalsByTime.Remove(table);
+            deferred.push_back(table);
             continue;
         }
         // Zero is the persisted marker for a table awaiting its first collection.
@@ -871,6 +888,9 @@ void TStatisticsAggregator::ScheduleTraversalsForScan(NIceDb::TNiceDb& db, const
             break;
         }
         reserve(table->PathId, {}, {});
+    }
+    for (auto* table : deferred) {
+        ScheduleTraversalsByTime.Add(table);
     }
 }
 
@@ -1154,6 +1174,7 @@ void TStatisticsAggregator::StartTraversal(const TActorContext& ctx, TTraversal&
     const auto* table = ForceTraversalTable(operationId, pathId);
     const auto scheduled = ScheduleTraversals.find(pathId);
     const auto schemeShardId = scheduled != ScheduleTraversals.end() ? scheduled->second.SchemeShardId : pathId.OwnerId;
+    CleanupTables.try_emplace(pathId, TCleanupTable{.SchemeShard = schemeShardId});
     auto analyzeActorConfig = TAnalyzeActor::TConfig{
         .ColumnTableWholeTableScanMaxBytes = StatisticsConfig.GetAnalyzeColumnTableWholeTableScanMaxBytes(),
         .RowTableWholeTableScanMaxBytes = StatisticsConfig.GetAnalyzeRowTableWholeTableScanMaxBytes(),
@@ -1212,6 +1233,7 @@ void TStatisticsAggregator::RemoveTraversal(NIceDb::TNiceDb& db, TTraversal& tra
     }
     DeletePersistedTraversal(db, path);
     ActiveTraversals.erase(path);
+    ResumeCleanupAfterTraversal(path);
 }
 
 void TStatisticsAggregator::DiscardOperationTraversals(const TString& operationId, NIceDb::TNiceDb& db) {
@@ -1486,7 +1508,7 @@ std::vector<const TStatisticsAggregator::TScheduleTraversal*> TStatisticsAggrega
     };
 
     for (const auto& [pathId, traversal] : ScheduleTraversals) {
-        if (IsStatisticsTable(pathId) || ActiveTraversals.contains(pathId)) {
+        if (IsStatisticsTable(pathId) || ActiveTraversals.contains(pathId) || IsReservedForCleanup(pathId)) {
             continue;
         }
         // The newest selected table is at the front of the bounded heap.

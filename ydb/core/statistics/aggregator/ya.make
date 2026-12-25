@@ -9,6 +9,9 @@ SRCS(
     analyze_actor.cpp
     analyze_scan_budget.h
     analyze_scan_budget.cpp
+    cleanup.cpp
+    cleanup_schema.cpp
+    cleanup_schema.h
     column_statistic_eval.h
     column_statistic_eval.cpp
     key_range_predicate.h

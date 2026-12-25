@@ -343,6 +343,7 @@ private:
 
 public:
     bool CheckExpressionNodeForPushdown(const TExprBase& node) {
+        Cerr << node.Raw()->Dump() << Endl;
         if (auto maybeMember = node.Maybe<TCoMember>()) {
             return IsMemberColumn(maybeMember.Cast());
         }
@@ -366,6 +367,13 @@ public:
         }
         if (auto maybeData = node.Maybe<TCoDataCtor>()) {
             return IsSupportedDataType(maybeData.Cast());
+        }
+        if (Settings.IsEnabled(EFlag::JsonPassthrough) && node.Maybe<TCoJsonQueryBase>()) {
+            const auto& jsonQueryBase = node.Cast<TCoJsonQueryBase>();
+            TStringBuilder err;
+            return ExtractJsonPassthrough(jsonQueryBase, err) &&
+                   CheckExpressionNodeForPushdown(jsonQueryBase.Json()) &&
+                   CheckExpressionNodeForPushdown(jsonQueryBase.JsonPath());
         }
         if (Settings.IsEnabled(EFlag::JsonQueryOperators) && node.Maybe<TCoJsonQueryBase>()) {
             if (!node.Maybe<TCoJsonValue>()) {
@@ -949,6 +957,71 @@ std::optional<TLikeSettings> ExtractLikeSettings(const NNodes::TExprBase& node)
         return std::nullopt;
     }
     return settings;
+}
+
+std::optional<TJsonPassthroughSettings> ExtractJsonPassthrough(const NNodes::TExprBase& node, TStringBuilder& err) {
+    const auto& maybeJsonQueryBase = node.Maybe<TCoJsonQueryBase>();
+    if (!maybeJsonQueryBase) {
+        return std::nullopt;
+    }
+    const auto& jsonQueryBase = maybeJsonQueryBase.Cast();
+    if (!jsonQueryBase.Variables().Ptr()->IsCallable("EmptyDict")) {
+        err << "Unsupported PASSING: " << jsonQueryBase.Variables().Ptr()->Dump();
+        return std::nullopt;
+    }
+    if (const auto& maybeJsonValue = node.Maybe<TCoJsonValue>()) {
+        const auto& jsonValue = maybeJsonValue.Cast();
+        if (const auto& emptyMode = jsonValue.OnEmptyMode().StringValue(); emptyMode != "DefaultValue") {
+            err << "JSON_VALUE: Unsupported EmptyMode: " << emptyMode;
+            return std::nullopt;
+        }
+        if (!jsonValue.OnEmpty().Maybe<TCoNull>()) {
+            err << "JSON_VALUE: Unsupported OnEmpty: " << jsonValue.OnEmpty().Ptr()->Dump();
+            return std::nullopt;
+        }
+        if (const auto& errorMode = jsonValue.OnErrorMode().StringValue(); errorMode != "DefaultValue") {
+            err << "JSON_VALUE: Unsupported ErrorMode: " << errorMode;
+            return std::nullopt;
+        }
+        if (!jsonValue.OnError().Maybe<TCoNull>()) {
+            err << "JSON_VALUE: Unsupported OnError: " << jsonValue.OnError().Ptr()->Dump();
+            return std::nullopt;
+        }
+        // TODO ReturningType is not validated
+        return TJsonPassthroughSettings {};
+    }
+    if (const auto& maybeJsonExists = node.Maybe<TCoJsonExists>()) {
+        const auto& jsonExists = maybeJsonExists.Cast();
+        if (jsonExists.OnError()) {
+            if (const auto& maybeJust = jsonExists.OnError().Maybe<TCoJust>()) {
+                if (const auto& maybeBool = maybeJust.Cast().Input().Maybe<TCoBool>()) {
+                    if (!FromString<bool>(maybeBool.Cast().Literal().StringValue())) {
+                        return TJsonPassthroughSettings {};
+                    }
+                }
+            }
+            err << "JSON_EXISTS: Unsupported OnError: " << jsonExists.OnError().Raw()->Dump();
+            return std::nullopt;
+        }
+        return TJsonPassthroughSettings {};
+    }
+    if (const auto& maybeJsonQuery = node.Maybe<TCoJsonQuery>()) {
+        const auto& jsonQuery = maybeJsonQuery.Cast();
+        if (const auto& emptyMode = jsonQuery.OnEmpty().StringValue(); emptyMode != "Null") {
+            err << "JSON_QUERY: Unsupported OnEmpty: " << emptyMode;
+            return std::nullopt;
+        }
+        if (const auto& errorMode = jsonQuery.OnError().StringValue(); errorMode != "Null") {
+            err << "JSON_QUERY: Unsupported OnError: " << errorMode;
+            return std::nullopt;
+        }
+        if (const auto& wrapMode = jsonQuery.WrapMode().StringValue(); wrapMode != "NoWrap") {
+            err << "JSON_QUERY: Unsupported WrapMode: " << wrapMode;
+            return std::nullopt;
+        }
+        return TJsonPassthroughSettings {};
+    }
+    return std::nullopt;
 }
 
 void CollectPredicates(TExprContext& ctx, const TExprBase& predicate, TPredicateNode& predicateTree, const TExprBase& lambdaArg,

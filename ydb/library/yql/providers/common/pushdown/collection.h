@@ -23,4 +23,9 @@ struct TLikeSettings {
 
 std::optional<TLikeSettings> ExtractLikeSettings(const NNodes::TExprBase& node);
 
+struct TJsonPassthroughSettings {
+};
+
+std::optional<TJsonPassthroughSettings> ExtractJsonPassthrough(const NNodes::TExprBase& node, TStringBuilder& err);
+
 }   // namespace NYql::NPushdown

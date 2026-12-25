@@ -17,11 +17,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _paths import TEST_METRICS, add_product_paths
+from _paths import TEST_METRICS, add_product_paths  # noqa: E402
 
 add_product_paths(TEST_METRICS)
 
-from dashboard_cpu_recommendations import _marker_suite_start_us, build_cpu_recommendations
+from dashboard_cpu_recommendations import _marker_suite_start_us, build_cpu_recommendations  # noqa: E402
 
 try:
     import pytest

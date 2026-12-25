@@ -15,13 +15,15 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 TEST_DIR = Path(__file__).resolve().parent
 CODECOV_DIR = TEST_DIR.parent
 GITHUB_DIR = CODECOV_DIR.parent.parent
 sys.path.insert(0, str(CODECOV_DIR))
 
-from codecov_suites import SUITES, suites_from_paths
-from export_coverage_lcov import (
+from codecov_suites import SUITES, suites_from_paths  # noqa: E402
+from export_coverage_lcov import (  # noqa: E402
     filter_lcov,
     filter_suite_lcov,
     generate_html_report,
@@ -229,8 +231,9 @@ end_of_record
         self.assertNotIn("appdata.cpp", filtered)
         self.assertEqual(filtered.count("end_of_record"), 1)
 
+    # ya sets TMPDIR inside .ya/build/build_root, which LCOV treats as generated code.
     def test_suite_filter_drops_all_ya_build_root_sources(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
             root = Path(directory)
             existing = root / "ydb" / "library" / "workload" / "source.cpp"
             existing.parent.mkdir(parents=True)
@@ -262,7 +265,7 @@ end_of_record
             self.assertEqual(dropped, [str(generated), str(missing_generated)])
 
     def test_suite_filter_refuses_a_missing_checked_in_source(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
             missing = Path(directory) / "ydb" / "apps" / "ydb" / "missing.cpp"
             lcov = f"TN:\nSF:{missing}\nDA:1,1\nend_of_record\n"
             with contextlib.redirect_stderr(io.StringIO()):
@@ -341,7 +344,7 @@ end_of_record
                 self.assertEqual(lcov_sources(filtered), owned_paths)
 
     def test_html_uses_the_same_filtered_sources_as_lcov(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
             ya_output = Path(directory)
             report = ya_output / "coverage.report"
             report.mkdir()
@@ -615,20 +618,7 @@ class OverlayTrustedCodecovCiTest(unittest.TestCase):
 class WorkflowContractTest(unittest.TestCase):
     def test_measured_checkout_is_shallow_but_pr_detection_keeps_history(self) -> None:
         path = GITHUB_DIR / "workflows" / "cpp_codecov.yml"
-        proc = subprocess.run(
-            [
-                "ruby",
-                "-rjson",
-                "-ryaml",
-                "-e",
-                "puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0)), aliases: false))",
-                str(path),
-            ],
-            check=True,
-            text=True,
-            capture_output=True,
-        )
-        jobs = json.loads(proc.stdout)["jobs"]
+        jobs = yaml.safe_load(path.read_text())["jobs"]
         measured = next(
             step for step in jobs["coverage"]["steps"]
             if step.get("name") == "Checkout measured code"
@@ -651,20 +641,7 @@ class WorkflowContractTest(unittest.TestCase):
 
     def test_codecov_flag_paths_match_suite_owned_prefixes(self) -> None:
         path = GITHUB_DIR / "codecov.yml"
-        proc = subprocess.run(
-            [
-                "ruby",
-                "-rjson",
-                "-ryaml",
-                "-e",
-                "puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0)), aliases: true))",
-                str(path),
-            ],
-            check=True,
-            text=True,
-            capture_output=True,
-        )
-        config = json.loads(proc.stdout)
+        config = yaml.safe_load(path.read_text())
         self.assertEqual(config["codecov"]["strict_yaml_branch"], "default")
         self.assertIs(config["codecov"]["require_ci_to_pass"], False)
         self.assertIs(config["codecov"]["notify"]["wait_for_ci"], True)
@@ -745,20 +722,7 @@ class WorkflowContractTest(unittest.TestCase):
 
     def test_production_triggers_cover_only_runtime_paths(self) -> None:
         path = GITHUB_DIR / "workflows" / "cpp_codecov.yml"
-        proc = subprocess.run(
-            [
-                "ruby",
-                "-rjson",
-                "-ryaml",
-                "-e",
-                "puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0)), aliases: false))",
-                str(path),
-            ],
-            check=True,
-            text=True,
-            capture_output=True,
-        )
-        config = json.loads(proc.stdout)
+        config = yaml.safe_load(path.read_text())
         expected_paths = [
             "ydb/public/sdk/cpp/**",
             "ydb/apps/ydb/**",
@@ -773,7 +737,7 @@ class WorkflowContractTest(unittest.TestCase):
             ".github/workflows/cpp_codecov.yml",
             ".github/codecov.yml",
         ]
-        triggers = config["true"]
+        triggers = config[True]
         pr_paths = [p for p in expected_paths if p != "!ydb/apps/ydb/experimental/**"]
         self.assertEqual(triggers["pull_request_target"]["paths"], pr_paths)
         self.assertEqual(triggers["push"]["paths"], expected_paths)
@@ -836,12 +800,7 @@ class WorkflowContractTest(unittest.TestCase):
 
     def test_main_baseline_never_gates_detection_or_the_patch_verdict(self) -> None:
         path = GITHUB_DIR / "workflows" / "cpp_codecov.yml"
-        proc = subprocess.run(
-            ["ruby", "-rjson", "-ryaml", "-e",
-             "puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0)), aliases: false))",
-             str(path)], check=True, text=True, capture_output=True,
-        )
-        jobs = json.loads(proc.stdout)["jobs"]
+        jobs = yaml.safe_load(path.read_text())["jobs"]
         detection = json.dumps(jobs["detect"])
         self.assertNotIn("Validate PR base coverage state", detection)
         self.assertNotIn("Classify PR base commit", detection)
@@ -863,15 +822,9 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertLess(jobs["patch"]["steps"].index(check),
                         jobs["patch"]["steps"].index(observer))
 
-    @unittest.skipUnless(shutil.which("node"), "Node.js is needed to exercise github-script")
     def test_main_baseline_summary_handles_pending_failed_missing_and_api_errors(self) -> None:
         path = GITHUB_DIR / "workflows" / "cpp_codecov.yml"
-        proc = subprocess.run(
-            ["ruby", "-rjson", "-ryaml", "-e",
-             "puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0)), aliases: false))",
-             str(path)], check=True, text=True, capture_output=True,
-        )
-        jobs = json.loads(proc.stdout)["jobs"]
+        jobs = yaml.safe_load(path.read_text())["jobs"]
         observer = next(step for step in jobs["patch"]["steps"]
                         if step.get("name") == "Explain main baseline availability")
         script = observer["with"]["script"]
@@ -933,12 +886,7 @@ new AsyncFunction('github', 'context', 'core', input.script)(
 
     def test_patch_status_job_uses_available_reports_after_pr_matrix_finishes(self) -> None:
         path = GITHUB_DIR / "workflows" / "cpp_codecov.yml"
-        proc = subprocess.run(
-            ["ruby", "-rjson", "-ryaml", "-e",
-             "puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0)), aliases: false))",
-             str(path)], check=True, text=True, capture_output=True,
-        )
-        workflow = json.loads(proc.stdout)
+        workflow = yaml.safe_load(path.read_text())
         jobs = workflow["jobs"]
         patch = jobs["patch"]
         self.assertEqual(patch["name"], "Publish coverage statuses")
@@ -1001,6 +949,7 @@ new AsyncFunction('github', 'context', 'core', input.script)(
         self.assertIn("_trusted_coverage_ci/.github/config/muted_ya.txt",
                       run_suite["with"]["muted_tests_file"])
 
+    @unittest.skipUnless(shutil.which("ruby"), "The workflow runs Ruby to read the Codecov policy")
     def test_actual_workflow_reads_the_single_shared_policy(self) -> None:
         workflow = subprocess.run(
             ["ruby", "-rjson", "-ryaml", "-e",
@@ -1078,12 +1027,7 @@ new AsyncFunction('github', 'context', 'core', input.script)(
 
     def test_pr_lcov_is_pinned_before_publication_and_survives_upload_failure(self) -> None:
         path = GITHUB_DIR / "actions" / "run_clang_codecov" / "action.yaml"
-        proc = subprocess.run(
-            ["ruby", "-rjson", "-ryaml", "-e",
-             "puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0)), aliases: false))",
-             str(path)], check=True, text=True, capture_output=True,
-        )
-        steps = json.loads(proc.stdout)["runs"]["steps"]
+        steps = yaml.safe_load(path.read_text())["runs"]["steps"]
         upload = next(step for step in steps if step.get("name") == "Upload to Codecov")
         pin = next(step for step in steps if step.get("name") == "Pin PR coverage report")
         receipt = next(step for step in steps if step.get("name") == "Save PR coverage report and receipt")

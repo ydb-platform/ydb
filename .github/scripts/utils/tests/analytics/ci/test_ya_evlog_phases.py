@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "analytics" / "github_actions"))
 
-from ya_evlog_phases import phases_from_events
+from ya_evlog_phases import phases_from_events  # noqa: E402
 
 
 def _node(name: str, start: float, end: float) -> dict:

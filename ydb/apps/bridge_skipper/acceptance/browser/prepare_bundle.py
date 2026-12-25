@@ -241,10 +241,15 @@ def linux_closure(browser, native, readelf=None):
             name, resolved = parts[0], parts[-1]
             if resolved == "not found":
                 raise ValueError("missing native dependency of %s: %s" % (binary, line.strip()))
-            if not name or name.startswith("linux-vdso") or HOST_GLIBC.fullmatch(Path(name).name):
+            if not entry or entry in ("linux-vdso.so.1", "statically linked"):
                 continue
             path = Path(resolved)
-            if path.is_absolute() and not path.resolve().is_relative_to(native.resolve()):
+            # Relative dependencies can exist only in the build working directory.
+            if not path.is_absolute():
+                raise ValueError("relative native dependency of %s: %s" % (binary, line.strip()))
+            if HOST_GLIBC.fullmatch(Path(name).name):
+                continue
+            if not path.resolve().is_relative_to(native.resolve()):
                 raise ValueError("unbundled native dependency of %s: %s" % (binary, line.strip()))
 
 

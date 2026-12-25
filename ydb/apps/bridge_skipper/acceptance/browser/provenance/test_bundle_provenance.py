@@ -436,6 +436,17 @@ class BundleProvenanceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing native dependency"):
                 self.preparer.linux_closure(browser, native)
 
+    def test_linux_closure_rejects_relative_dependencies(self):
+        browser, native = self.linux_closure_fixture()
+        result = SimpleNamespace(returncode=0, stderr="", stdout="linux-vdso.so.1 (0x1234)\nstatically linked\n")
+        with mock.patch.object(self.preparer.subprocess, "run", return_value=result):
+            self.preparer.linux_closure(browser, native)
+            for entry in ("./libx.so", "libx.so => local libs/libx.so", "./libc.so.6"):
+                with self.subTest(entry=entry):
+                    result.stdout = f"{entry} (0x1234)\n"
+                    with self.assertRaisesRegex(ValueError, "relative native dependency"):
+                        self.preparer.linux_closure(browser, native)
+
     def test_linux_closure_rejects_missing_symbol_version_on_ldd_success(self):
         browser, native = self.linux_closure_fixture()
         native = native.rename(self.root / "browser builds")

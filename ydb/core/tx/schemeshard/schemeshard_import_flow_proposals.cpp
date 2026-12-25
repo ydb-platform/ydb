@@ -720,7 +720,12 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateChangefeedPropose(
     }
 
     if (item.ReplicationConfig) {
-        if (changefeed.state() == Ydb::Table::ChangefeedDescription::STATE_DISABLED) {
+        // The source feed may disappear between the snapshot and STANDBY.
+        // Keep its restored copy inactive even if there is no longer a mirror to attach.
+        const auto* owner = ss->Replications.FindPtr(TPathId::FromProto(item.ReplicationConfig->GetOwnerPathId()));
+        const bool mirrored = owner && (*owner)->Description.GetManagesChangefeeds()
+            && topic.attributes().contains("_ydb_replication_consumer");
+        if (mirrored || changefeed.state() == Ydb::Table::ChangefeedDescription::STATE_DISABLED) {
             cdcStreamDescription.SetState(NKikimrSchemeOp::ECdcStreamStateDisabled);
         }
 

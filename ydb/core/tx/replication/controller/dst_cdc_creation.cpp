@@ -1,5 +1,6 @@
 #include "dst_cdc_creation.h"
 #include "dst_creator.h"
+#include "private_events.h"
 #include "target_cdc.h"
 
 #include <ydb/core/base/path.h>
@@ -9,7 +10,6 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/control_plane.h>
 
 #include <google/protobuf/util/message_differencer.h>
@@ -59,20 +59,6 @@ void AddPathVersionCondition(NKikimrSchemeOp::TModifyScheme& tx, const TPathId& 
 }
 
 } // anonymous namespace
-
-bool TCdcCreation::MatchesSource(const NYdb::NTable::TTableDescription& table,
-        const Ydb::Table::ChangefeedDescription& expected) const
-{
-    const auto& feeds = table.GetChangefeedDescriptions();
-    const auto feed = FindIf(feeds, [&](const auto& item) { return item.GetName() == expected.name(); });
-    if (feed == feeds.end()) {
-        return false;
-    }
-
-    Ydb::Table::ChangefeedDescription actual;
-    feed->SerializeTo(actual);
-    return google::protobuf::util::MessageDifferencer::Equivalent(expected, actual);
-}
 
 bool TCdcCreation::SupportsPartitions(const NYdb::NTopic::TTopicDescription& topic) {
     const auto& partitions = topic.GetPartitions();
@@ -183,7 +169,7 @@ bool TCdcCreation::CheckTable(const NKikimrScheme::TEvDescribeSchemeResult& reco
 }
 
 bool TCdcCreation::CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& record, ui64 schemeShardId,
-        const TString& owner, TString& error)
+        const TString& owner, TString& error, ECdcCreateFailure& failure)
 {
     const auto& desc = record.GetPathDescription();
     const auto& self = desc.GetSelf();
@@ -196,22 +182,26 @@ bool TCdcCreation::CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& rec
         return false;
     }
 
+    if (self.GetOwner() != owner || !self.GetACL().empty()) {
+        error = "CDC destination requires inherited owner and ACL";
+        return false;
+    }
+
     Ydb::Table::ChangefeedDescription expected, actual;
     FillChangefeedDescription(expected, Definition.GetStreamDescription());
     FillChangefeedDescription(actual, desc.GetCdcStreamDescription());
-    NeedsDisable = AttachExisting && ActivateOnDetach && actual.state() == Ydb::Table::ChangefeedDescription::STATE_ENABLED;
+    NeedsDisable = AttachExisting && actual.state() == Ydb::Table::ChangefeedDescription::STATE_ENABLED;
     if (NeedsDisable) {
         expected.set_state(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
     }
     if (!google::protobuf::util::MessageDifferencer::Equivalent(expected, actual)) {
         error = "CDC destination stream configuration changed";
+        if (AttachExisting && !Settings.StreamPathId && !Settings.TopicPathId) {
+            failure = ECdcCreateFailure::IncompatibleStream;
+        }
         return false;
     }
 
-    if (self.GetOwner() != owner || !self.GetACL().empty()) {
-        error = "CDC destination requires inherited owner and ACL";
-        return false;
-    }
     if (!AttachExisting && InitialCreateTxId
         && (self.GetCreateTxId() != InitialCreateTxId || self.GetVersion().GetCdcStreamVersion() != 1))
     {

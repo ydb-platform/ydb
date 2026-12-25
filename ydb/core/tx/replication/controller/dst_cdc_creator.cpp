@@ -24,6 +24,7 @@
 #include <ydb/public/api/protos/ydb_topic.pb.h>
 
 #include <google/protobuf/util/message_differencer.h>
+#include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -80,14 +81,37 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
             return;
         }
 
-        if (!Cdc.MatchesSource(result.GetTableDescription(), SourceStream)) {
+        const auto feeds = result.GetTableDescription().GetChangefeedDescriptions();
+        const auto feed = FindIf(feeds, [&](const auto& item) { return item.GetName() == SourceStream.name(); });
+        if (feed == feeds.end()) {
+            return Error(NKikimrScheme::StatusPathDoesNotExist, "Source CDC removed after discovery",
+                FromBackup ? ECdcCreateFailure::SourceRemoved : ECdcCreateFailure::Other);
+        }
+
+        if (MissingTopic) {
+            return Error(ConvertDstCreateStatus(MissingTopic->GetStatus()), MissingTopic->GetIssues().ToOneLineString());
+        }
+
+        Ydb::Table::ChangefeedDescription actual;
+        feed->SerializeTo(actual);
+        if (FromBackup && actual.state() == Ydb::Table::ChangefeedDescription::STATE_DISABLED) {
+            SourceStream.set_state(actual.state());
+        }
+        if (!google::protobuf::util::MessageDifferencer::Equivalent(SourceStream, actual)) {
             return Error(NKikimrScheme::StatusPreconditionFailed, "Source CDC definition changed after discovery");
         }
+
         Send(YdbProxy, new TEvYdbProxy::TEvDescribeTopicRequest(SrcPath, {}), 0, ++RetryGeneration);
     }
 
     void HandleCdcSourceTopic(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
         const auto& result = ev->Get()->Result;
+        const bool missing = EqualToOneOf(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::NOT_FOUND);
+        if (FromBackup && ev->Cookie == RetryGeneration && missing) {
+            MissingTopic = result;
+            return DescribeCdcSource();
+        }
+
         if (!CheckSourceResponse(ev->Cookie, result)) {
             return;
         }
@@ -250,11 +274,12 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
         }
 
         TString error;
-        if (!Cdc.CheckStream(record, SchemeShardId, Owner, error)) {
+        auto failure = ECdcCreateFailure::Other;
+        if (!Cdc.CheckStream(record, SchemeShardId, Owner, error, failure)) {
             const auto createTxId = record.GetPathDescription().GetSelf().GetCreateTxId();
             const bool otherCreator = !Cdc.AttachExisting && createTxId && createTxId != Cdc.InitialCreateTxId;
             return Error(NKikimrScheme::StatusPreconditionFailed, error,
-                otherCreator ? ECdcCreateFailure::StreamAbsent : ECdcCreateFailure::Other);
+                otherCreator ? ECdcCreateFailure::StreamAbsent : failure);
         }
 
         DescribeCdc(EPath::Topic);
@@ -466,12 +491,13 @@ public:
 
     TDstCdcCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy, const TString& database,
             const TPathId& replicationPathId, ui64 rid, ui64 tid, const TString& srcPath,
-            const TPathId& tablePathId, const Ydb::Table::ChangefeedDescription& sourceStream, const TString& consumer)
+            const TPathId& tablePathId, const Ydb::Table::ChangefeedDescription& sourceStream, const TString& consumer, bool fromBackup)
         : TDstCdcCreator(EMode::Prepare, parent, schemeShardId, database, replicationPathId, rid, tid)
     {
         YdbProxy = proxy;
         SrcPath = srcPath;
         SourceStream = sourceStream;
+        FromBackup = fromBackup;
         Cdc.Settings.TablePathId = tablePathId;
         Cdc.Settings.Consumer = consumer;
     }
@@ -526,6 +552,8 @@ private:
     TActorId YdbProxy;
     TString SrcPath;
     Ydb::Table::ChangefeedDescription SourceStream;
+    bool FromBackup = false;
+    std::optional<NYdb::TStatus> MissingTopic;
     NKikimrSchemeOp::TCreateCdcStream Definition;
     NKikimrPQ::TPQTabletConfig Topic;
     TCdcCreation Cdc;
@@ -545,10 +573,10 @@ private:
 
 NActors::IActor* CreateDstCdcCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
         const TString& database, const TPathId& replicationPathId, ui64 rid, ui64 tid, const TString& srcPath,
-        const TPathId& tablePathId, const Ydb::Table::ChangefeedDescription& sourceStream, const TString& consumer)
+        const TPathId& tablePathId, const Ydb::Table::ChangefeedDescription& sourceStream, const TString& consumer, bool fromBackup)
 {
     return new TDstCdcCreator(parent, schemeShardId, proxy, database, replicationPathId, rid, tid, srcPath,
-        tablePathId, sourceStream, consumer);
+        tablePathId, sourceStream, consumer, fromBackup);
 }
 
 IActor* TTargetCdcTopic::MakeDstCreator(const TActorContext& ctx, bool /*probeOnly*/) const {
@@ -566,7 +594,8 @@ IActor* TTargetCdcTopic::MakeDstCreator(const TActorContext& ctx, bool /*probeOn
 
     return CreateDstCdcCreator(ctx.SelfID, replication->GetSchemeShardId(), replication->GetYdbProxy(),
         replication->GetDatabase(), replication->GetPathId(), replication->GetId(), GetId(),
-        GetSrcPath(), table->GetDstPathId(), cdc.GetSourceStream(), GetStreamConsumerName());
+        GetSrcPath(), table->GetDstPathId(), cdc.GetSourceStream(), GetStreamConsumerName(),
+        replication->GetConfig().GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_IMPORT);
 }
 
 }

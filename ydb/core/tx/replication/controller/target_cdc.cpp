@@ -163,12 +163,18 @@ bool TTargetCdcTopic::PrepareDirectDrop() {
 
 bool TTargetCdcTopic::HandleCreateFailure(ECdcCreateFailure failure, const TActorContext& ctx) {
     switch (failure) {
+    case ECdcCreateFailure::SourceRemoved:
+        if (GetDstState() != EDstState::Creating || Cdc->HasInitialCreateTxId() || GetDstPathId()) {
+            return false;
+        }
+        break;
     case ECdcCreateFailure::UnsupportedPartitions:
         // The source consumer was registered before we knew both partition layouts.
         if (GetStreamState() == EStreamState::Ready) {
             SetStreamState(EStreamState::Removing);
         }
         break;
+    case ECdcCreateFailure::IncompatibleStream:
     case ECdcCreateFailure::StreamAbsent: {
         const auto* replication = GetReplication();
         const bool stoppingForDone = replication->GetDesiredState() == TReplication::EState::Done

@@ -58,7 +58,7 @@ void WaitForOperation(NYdb::NOperation::TOperationClient& client, const TOperati
     }, "S3 operation");
 }
 
-void CreateDisabledFeed(NTestHelpers::TEnv<>& env) {
+void DisableFeed(NTestHelpers::TEnv<>& env) {
     namespace TEvSS = NSchemeShard::TEvSchemeShard;
 
     constexpr ui64 txId = 100500;
@@ -66,14 +66,11 @@ void CreateDisabledFeed(NTestHelpers::TEnv<>& env) {
     auto request = MakeHolder<TEvSS::TEvModifySchemeTransaction>(txId, ssId);
     auto& tx = *request->Record.AddTransaction();
     tx.SetWorkingDir("/Root");
-    tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateCdcStream);
-    auto& create = *tx.MutableCreateCdcStream();
-    create.SetTableName("source");
-    auto& feed = *create.MutableStreamDescription();
-    feed.SetName("disabled");
-    feed.SetMode(NKikimrSchemeOp::ECdcStreamModeUpdate);
-    feed.SetFormat(NKikimrSchemeOp::ECdcStreamFormatJson);
-    feed.SetState(NKikimrSchemeOp::ECdcStreamStateDisabled);
+    tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterCdcStream);
+    auto& alter = *tx.MutableAlterCdcStream();
+    alter.SetTableName("source");
+    alter.SetStreamName("disabled");
+    alter.MutableDisable();
 
     const auto result = env.Send<TEvSS::TEvModifySchemeTransactionResult>(ssId, std::move(request));
     UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted,
@@ -109,12 +106,14 @@ enum class ECdcScenario {
     Restore,
     DropCascade,
     Mirror,
+    ChangeDuringImport,
     ImportDisabled,
 };
 
 void TestBootstrap(bool withIndex, bool materialized, bool directImport,
         bool globalConsistency = true, ECdcScenario cdc = ECdcScenario::Restore) {
-    const bool mirrorCdc = cdc == ECdcScenario::Mirror;
+    const bool changeDuringImport = cdc == ECdcScenario::ChangeDuringImport;
+    const bool mirrorCdc = cdc == ECdcScenario::Mirror || changeDuringImport;
     const bool importCdc = cdc != ECdcScenario::ImportDisabled;
     const bool bootstrapImport = mirrorCdc || cdc == ECdcScenario::ImportDisabled;
 
@@ -175,7 +174,12 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
         scheme(R"(ALTER TABLE `/Root/source` ADD CHANGEFEED updates WITH (MODE='UPDATES', FORMAT='JSON');)");
         if (mirrorCdc) {
             ConfigureSourceFeed(env);
-            CreateDisabledFeed(env);
+            scheme(R"(ALTER TABLE `/Root/source` ADD CHANGEFEED disabled WITH (MODE='UPDATES', FORMAT='JSON');)");
+            if (changeDuringImport) {
+                scheme(R"(ALTER TABLE `/Root/source` ADD CHANGEFEED obsolete WITH (MODE='UPDATES', FORMAT='JSON');)");
+            } else {
+                DisableFeed(env);
+            }
         } else {
             NYdb::NTopic::TAlterTopicSettings settings;
             settings.BeginAddConsumer().ConsumerName("consumer").EndAddConsumer();
@@ -209,10 +213,14 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     }, "WAITING_IMPORT placeholders");
 
     if (mirrorCdc) {
-        WaitFor([&] {
-            const auto topic = topicClient.DescribeTopic("/Root/source/updates").ExtractValueSync();
+        const auto registered = [&](const char* path) {
+            const auto topic = topicClient.DescribeTopic(path).ExtractValueSync();
             return topic.IsSuccess() && topic.GetTopicDescription().GetAttributes().contains("_ydb_replication_consumer");
-        }, "source CDC consumer before backup");
+        };
+        WaitFor([&] {
+            return registered("/Root/source/updates") && registered("/Root/source/disabled")
+                && (!changeDuringImport || registered("/Root/source/obsolete"));
+        }, "source CDC consumers before backup");
     }
 
     if (!importCdc) {
@@ -316,6 +324,11 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     UNIT_ASSERT(checkConfig("/Root/replica", TReplicationConfig::IMPORTED));
     checkRestoredObjects("after SchemeShard restart");
 
+    if (changeDuringImport) {
+        DisableFeed(env);
+        scheme(R"(ALTER TABLE `/Root/source` DROP CHANGEFEED obsolete;)");
+    }
+
     const auto replicationId = env.GetPathId("/Root/replication");
     const auto controllerId = env.GetDescription("/Root/replication").GetPathDescription()
         .GetReplicationDescription().GetControllerId();
@@ -345,6 +358,13 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
         UNIT_ASSERT(topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
         const auto disabled = env.GetDescription("/Root/replica/disabled/streamImpl").GetPathDescription();
         UNIT_ASSERT(disabled.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
+        if (changeDuringImport) {
+            const auto feed = env.GetDescription("/Root/replica/obsolete").GetPathDescription();
+            UNIT_ASSERT_VALUES_EQUAL(feed.GetCdcStreamDescription().GetState(), NKikimrSchemeOp::ECdcStreamStateDisabled);
+            const auto topic = env.GetDescription("/Root/replica/obsolete/streamImpl").GetPathDescription();
+            UNIT_ASSERT(topic.HasPersQueueGroup());
+            UNIT_ASSERT(!topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
+        }
         const auto source = NTestHelpers::ReadTopic(env, "/Root/source/updates", 6);
         const auto replica = NTestHelpers::ReadTopic(env, "/Root/replica/updates", source.size());
         for (size_t i = 0; i < source.size(); ++i) {
@@ -386,8 +406,8 @@ Y_UNIT_TEST_SUITE(BootstrapImport) {
         TestBootstrap(false, false, DirectImport);
     }
 
-    Y_UNIT_TEST(MirrorRestoredCdc) {
-        TestBootstrap(false, false, false, false, ECdcScenario::Mirror);
+    Y_UNIT_TEST_TWIN(MirrorRestoredCdc, ChangeDuringImport) {
+        TestBootstrap(false, false, false, false, ChangeDuringImport ? ECdcScenario::ChangeDuringImport : ECdcScenario::Mirror);
     }
 
     Y_UNIT_TEST(SkipCdcWhenImportDisabled) {

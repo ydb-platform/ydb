@@ -1,7 +1,6 @@
 #pragma once
 
 #include <ydb/core/scheme/scheme_pathid.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/fwd.h>
 
 namespace NKikimrPQ {
     class TPQTabletConfig;
@@ -26,6 +25,7 @@ namespace Ydb::Table {
 
 namespace NKikimr::NReplication::NController {
 
+enum class ECdcCreateFailure;
 enum class EConsistencyLevel;
 
 struct TCdcCreation {
@@ -52,14 +52,13 @@ struct TCdcCreation {
     NKikimrPQ::TPQTabletConfig& Topic;
     TString TablePath;
 
-    bool MatchesSource(const NYdb::NTable::TTableDescription& table, const Ydb::Table::ChangefeedDescription& expected) const;
     static bool SupportsPartitions(const NYdb::NTopic::TTopicDescription& topic);
     bool Prepare(const NYdb::NTopic::TTopicDescription& topic, const Ydb::Table::ChangefeedDescription& source, TString& error);
     bool SetTopicSetup(const NKikimrPQ::TPQTabletConfig& config, TString& error);
     bool CheckTable(const NKikimrScheme::TEvDescribeSchemeResult& record,
         const TPathId& replicationPathId, ui64 schemeShardId, EConsistencyLevel consistency, TString& owner, TString& error);
     bool CheckStream(const NKikimrScheme::TEvDescribeSchemeResult& record, ui64 schemeShardId,
-        const TString& owner, TString& error);
+        const TString& owner, TString& error, ECdcCreateFailure& failure);
     bool CheckTopic(const NKikimrScheme::TEvDescribeSchemeResult& record, ui64 schemeShardId,
         const TString& owner, TString& error);
     void FillDisable(NKikimrSchemeOp::TModifyScheme& tx, ui64 topicVersion) const;

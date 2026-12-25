@@ -1,6 +1,7 @@
 #include "private_events.h"
 #include "public_events.h"
 
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
@@ -246,9 +247,32 @@ public:
         WaitForRow(env, 1, 10);
     }
 
-    static void ResumeAttachedSwitchover() {
+    static void DisableSourceFeed(TEnv<>& env) {
+        namespace TEvSS = NSchemeShard::TEvSchemeShard;
+        constexpr ui64 txId = 100500;
+        const auto ss = env.GetSchemeshardId("/Root/source");
+        auto request = MakeHolder<TEvSS::TEvModifySchemeTransaction>(txId, ss);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetWorkingDir("/Root");
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterCdcStream);
+        auto& alter = *tx.MutableAlterCdcStream();
+        alter.SetTableName("source");
+        alter.SetStreamName("feed");
+        alter.MutableDisable();
+
+        const auto result = env.Send<TEvSS::TEvModifySchemeTransactionResult>(ss, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted,
+            result->Get()->Record.GetReason());
+        env.Send<TEvSS::TEvNotifyTxCompletionResult>(ss, new TEvSS::TEvNotifyTxCompletion(txId));
+    }
+
+    static void ResumeAttachedSwitchover(bool disabledSource) {
         TEnv<> env(CdcReplicationFlags(true), true, ERuntimeMode::Simulated);
         SetupSource(env);
+        if (disabledSource) {
+            DisableSourceFeed(env);
+        }
+
         auto& runtime = env.GetRuntime();
         bool blocked = false;
         auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
@@ -485,10 +509,12 @@ public:
         Scheme(Destination, "CREATE TABLE `/Root/replica` (key Uint32, value Uint32, PRIMARY KEY (key));");
         CreateSwitchover(Destination, Source.GetEndpoint());
         WaitForState(NKikimrReplication::TReplicationState::kError, "CDC attachment requires an existing destination stream");
-        DropWithAbsentStream(forceDone, sourceFeedId);
+        FinishFailedSwitchover(forceDone, sourceFeedId);
+        UNIT_ASSERT_VALUES_EQUAL(Destination.GetDescription(DestinationFeed).GetSchemeStatus(),
+            NKikimrScheme::StatusPathDoesNotExist);
     }
 
-    void DropAfterIncompatibleSwitchover() {
+    void DropAfterIncompatibleSwitchover(bool forceDone) {
         const auto sourceFeedId = Source.GetPathId(SourceFeed);
         Scheme(Destination, "CREATE TABLE `/Root/replica` (key Uint32, value Uint32, PRIMARY KEY (key));");
         Scheme(Destination, "ALTER TABLE `/Root/replica` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'KEYS_ONLY');");
@@ -496,14 +522,14 @@ public:
 
         CreateSwitchover(Destination, Source.GetEndpoint());
         WaitForState(NKikimrReplication::TReplicationState::kError, "CDC destination stream configuration changed");
-        DropAndCheckSource(sourceFeedId);
+        FinishFailedSwitchover(forceDone, sourceFeedId);
 
         UNIT_ASSERT_VALUES_EQUAL(Destination.GetPathId(DestinationFeed), feedId);
         const auto feed = Destination.GetDescription(DestinationFeed).GetPathDescription().GetCdcStreamDescription();
         UNIT_ASSERT_VALUES_EQUAL(feed.GetState(), NKikimrSchemeOp::ECdcStreamStateReady);
     }
 
-    void DropWithAbsentStream(bool forceDone, const TPathId& sourceFeedId) {
+    void FinishFailedSwitchover(bool forceDone, const TPathId& sourceFeedId) {
         if (forceDone) {
             ForceDone(Destination);
             WaitForState(NKikimrReplication::TReplicationState::kDone);
@@ -511,8 +537,6 @@ public:
         }
 
         DropAndCheckSource(sourceFeedId);
-        UNIT_ASSERT_VALUES_EQUAL(Destination.GetDescription(DestinationFeed).GetSchemeStatus(),
-            NKikimrScheme::StatusPathDoesNotExist);
     }
 
     void DropAndCheckSource(const TPathId& sourceFeedId) {
@@ -706,8 +730,8 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
         TLiveCdcMirror::ResumeBeforeParentAttachment();
     }
 
-    Y_UNIT_TEST(ResumeAttachedSwitchover) {
-        TLiveCdcMirror::ResumeAttachedSwitchover();
+    Y_UNIT_TEST_TWIN(ResumeAttachedSwitchover, DisabledSource) {
+        TLiveCdcMirror::ResumeAttachedSwitchover(DisabledSource);
     }
 
     Y_UNIT_TEST(DropBeforeSwitchoverDisable) {
@@ -741,9 +765,9 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
         test.DropWithFrozenSource();
     }
 
-    Y_UNIT_TEST(DropAfterIncompatibleSwitchover) {
+    Y_UNIT_TEST_TWIN(DropAfterIncompatibleSwitchover, ForceDone) {
         TLiveCdcMirror test(CdcReplicationFlags(true));
-        test.DropAfterIncompatibleSwitchover();
+        test.DropAfterIncompatibleSwitchover(ForceDone);
     }
 
     Y_UNIT_TEST_TWIN(DropAfterSwitchoverWithMissingFeed, ForceDone) {

@@ -15,8 +15,5 @@ PEERDIR(
 
 SIZE(MEDIUM)
 REQUIREMENTS(ram:8 cpu:1)
-IF (SANITIZER_TYPE == "address")
-    REQUIREMENTS(ram:8 cpu:2)
-ENDIF()
 
 END()

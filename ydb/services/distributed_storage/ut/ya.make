@@ -1,9 +1,6 @@
 UNITTEST_FOR(ydb/services/distributed_storage)
 
 SIZE(MEDIUM)
-IF (SANITIZER_TYPE == "address")
-    REQUIREMENTS(cpu:2)
-ENDIF()
 
 SRCS(
     distributed_storage_ut.cpp

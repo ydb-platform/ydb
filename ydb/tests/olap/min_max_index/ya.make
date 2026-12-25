@@ -6,9 +6,6 @@ TEST_SRCS(
 )
 
 SIZE(MEDIUM)
-IF (SANITIZER_TYPE == "address")
-    REQUIREMENTS(cpu:2)
-ENDIF()
 
 PEERDIR(
     ydb/tests/sql/lib

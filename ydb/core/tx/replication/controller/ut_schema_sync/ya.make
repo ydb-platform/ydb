@@ -3,9 +3,6 @@ UNITTEST_FOR(ydb/core/tx/replication/controller)
 FORK_SUBTESTS()
 
 SIZE(MEDIUM)
-IF (SANITIZER_TYPE == "address")
-    REQUIREMENTS(cpu:2)
-ENDIF()
 
 TIMEOUT(600)
 

@@ -10,9 +10,6 @@ TEST_SRCS(
 )
 
 REQUIREMENTS(ram:32 cpu:2)
-IF (SANITIZER_TYPE == "address")
-    REQUIREMENTS(ram:32 cpu:4)
-ENDIF()
 
 SIZE(MEDIUM)
 

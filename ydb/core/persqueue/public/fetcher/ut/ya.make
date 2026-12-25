@@ -1,9 +1,6 @@
 UNITTEST_FOR(ydb/core/persqueue/public/fetcher)
 
 SIZE(MEDIUM)
-IF (SANITIZER_TYPE == "address")
-    REQUIREMENTS(cpu:2)
-ENDIF()
 
 YQL_LAST_ABI_VERSION()
 

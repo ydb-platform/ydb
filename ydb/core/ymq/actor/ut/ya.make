@@ -16,6 +16,7 @@ SRCS(
     create_topic_tx_ut.cpp
     sha256_ut.cpp
     metering_ut.cpp
+    queue_quoter_ut.cpp
     source_address_ut.cpp
     topic_created_before_configuration_ut.cpp
     topic_sqs_action_metrics_ut.cpp

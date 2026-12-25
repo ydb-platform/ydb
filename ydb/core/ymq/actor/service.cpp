@@ -8,6 +8,7 @@
 #include "monitoring.h"
 #include "params.h"
 #include "proxy_service.h"
+#include "queue_quoter.h"
 #include "queues_list_reader.h"
 #include "user_settings_names.h"
 #include "user_settings_reader.h"
@@ -295,6 +296,9 @@ void TSqsService::Bootstrap() {
 
     InitSchemeCache();
     NodeTrackerActor_ = Register(new TNodeTrackerActor(SchemeCache_));
+    if (const auto& quoting = Cfg().GetQuotingConfig(); quoting.GetEnableQuoting() && quoting.HasLocalRateLimiterConfig() && quoting.GetEnableSharedQueueQuotas()) {
+        QueueQuoter_ = Register(CreateQueueQuoter(MonitoringCounters_));
+    }
 
     Register(new TCleanupQueueDataActor(MonitoringCounters_));
     Register(new TMonitoringActor(MonitoringCounters_));
@@ -642,6 +646,7 @@ void TSqsService::AnswerConfiguration(TSqsEvents::TEvGetConfiguration::TPtr& ev,
     answer->UserCounters = queueInfo->UserCounters_;
     answer->Fail = false;
     answer->SchemeCache = SchemeCache_;
+    answer->QueueQuoter = QueueQuoter_;
     answer->QuoterResources = queueInfo->QuoterResources_ ? queueInfo->QuoterResources_ : queueInfo->QuoterResourcesForUser_;
     answer->Fifo = queueInfo->IsFifo_;
     answer->TopicCreated = queueInfo->TopicCreated_;

@@ -256,6 +256,8 @@ struct TEvPQ {
         EvUnused,
         EvApplyReplicationConfig,
         EvReadBalancerChanged,
+        EvSqsQuotaRequest,
+        EvSqsQuotaResponse,
         EvEnd,
     };
 
@@ -2042,6 +2044,25 @@ struct TEvPQ {
 
     struct TEvTopicSqsActionMetrics : TEventPB<TEvTopicSqsActionMetrics, NKikimrPQ::TEvTopicSqsActionMetrics, EvTopicSqsActionMetrics> {
         TEvTopicSqsActionMetrics() = default;
+    };
+
+    struct TEvSqsQuotaRequest : TEventPB<TEvSqsQuotaRequest, NKikimrPQ::TEvSqsQuotaRequest, EvSqsQuotaRequest> {
+        TEvSqsQuotaRequest() = default;
+
+        TEvSqsQuotaRequest(NKikimrPQ::ESqsQuotaResource resource, ui64 rate, ui64 amount) {
+            Record.SetResource(resource);
+            Record.SetRate(rate);
+            Record.SetAmount(amount);
+        }
+    };
+
+    struct TEvSqsQuotaResponse : TEventPB<TEvSqsQuotaResponse, NKikimrPQ::TEvSqsQuotaResponse, EvSqsQuotaResponse> {
+        TEvSqsQuotaResponse() = default;
+
+        TEvSqsQuotaResponse(NKikimrPQ::ESqsQuotaResource resource, ui64 amount) {
+            Record.SetResource(resource);
+            Record.SetAmount(amount);
+        }
     };
 };
 

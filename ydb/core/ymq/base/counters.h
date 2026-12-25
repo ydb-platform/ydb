@@ -838,6 +838,7 @@ struct TMonitoringCounters : public TAtomicRefCount<TMonitoringCounters> {
     TLazyCachedCounter CleanupRemovedQueuesRows;
     TLazyCachedCounter CleanupRemovedQueuesErrors;
 
+    TLazyCachedCounter QueueQuotaLocalLimitSwitches; // The shared quota of a queue became unavailable for the node.
 
     TMonitoringCounters(const NKikimrConfig::TSqsConfig& config, const TIntrusivePtr<::NMonitoring::TDynamicCounters>& monitoringCounters)
         : MonitoringCounters(monitoringCounters)

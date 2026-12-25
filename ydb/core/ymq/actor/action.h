@@ -8,6 +8,7 @@
 #include "limits.h"
 #include "log.h"
 #include "proxy_actor.h"
+#include "queue_quoter.h"
 #include "serviceid.h"
 #include "topic_pqrb_metrics.h"
 #include "schema.h"
@@ -763,6 +764,7 @@ private:
             QueueTags_ = *ev->Get()->QueueTags;
         }
         SchemeCache_ = ev->Get()->SchemeCache;
+        QueueQuoter_ = ev->Get()->QueueQuoter;
         SqsCoreCounters_ = std::move(ev->Get()->SqsCoreCounters);
         QueueCounters_ = std::move(ev->Get()->QueueCounters);
         UserCounters_ = std::move(ev->Get()->UserCounters);
@@ -912,9 +914,24 @@ private:
             this->Become(&TActionActor::WaitQuotaState);
             RLOG_SQS_DEBUG("Requesting quota");
             QuotaRequestTs_ = TActivationContext::Now();
+            TDuration deadline = TDuration::Max(); // defaut deadline is infinity
+            if (Cfg().GetQuotingConfig().HasQuotaDeadlineMs()) {
+                deadline = TDuration::MilliSeconds(Cfg().GetQuotingConfig().GetQuotaDeadlineMs());
+            }
+
+            if (const auto queueQuota = QueueQuoter_ ? GetQueueQuota(Action_, IsFifoQueue(), Cfg()) : Nothing()) {
+                auto request = NActors::MakeEventUnique<TSqsEvents::TEvQueueQuotaRequest>();
+                request->Database = GetDatabaseName();
+                request->TopicPath = GetTopicName();
+                request->Resource = queueQuota->Resource;
+                request->Rate = queueQuota->Rate;
+                request->Timeout = deadline;
+                this->Send(QueueQuoter_, request.release());
+                return;
+            }
+
             ui64 quoterId = 0;
             ui64 resourceId = 0;
-            TDuration deadline = TDuration::Max(); // defaut deadline is infinity
             auto resourceForAction = QuoterResources_->ActionsResources.find(Action_);
             if (resourceForAction != QuoterResources_->ActionsResources.end()) {
                 quoterId = resourceForAction->second.QuoterId;
@@ -922,9 +939,6 @@ private:
             } else {
                 quoterId = QuoterResources_->OtherActions.QuoterId;
                 resourceId = QuoterResources_->OtherActions.ResourceId;
-            }
-            if (Cfg().GetQuotingConfig().HasQuotaDeadlineMs()) {
-                deadline = TDuration::MilliSeconds(Cfg().GetQuotingConfig().GetQuotaDeadlineMs());
             }
             this->Send(MakeQuoterServiceID(),
                 new TEvQuota::TEvRequest(
@@ -1042,6 +1056,7 @@ protected:
     TMaybe<NJson::TJsonMap> QueueTags_;
     NKikimrClient::TSqsResponse Response_;
     TActorId SchemeCache_;
+    TActorId QueueQuoter_;
     bool StartRequestWasCalled_ = false;
     bool FinishRequestWasCalled_ = false;
     TInstant QuotaRequestTs_;

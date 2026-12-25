@@ -188,3 +188,11 @@ class TestSqsQuotingWithLocalRateLimiter(KikimrSqsTestBase):
         duration = time.time() - start_time
         logging.debug('Duration: {}'.format(duration))
         assert_that(duration, greater_than(5))  # reserve 1 second for test stability
+
+
+class TestSqsQuotingWithSharedQueueQuotas(TestSqsQuotingWithLocalRateLimiter):
+    @classmethod
+    def _setup_config_generator(cls):
+        config_generator = super(TestSqsQuotingWithSharedQueueQuotas, cls)._setup_config_generator()
+        config_generator.yaml_config['sqs_config']['quoting_config']['enable_shared_queue_quotas'] = True
+        return config_generator

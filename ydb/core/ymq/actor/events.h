@@ -9,6 +9,7 @@
 #include <ydb/library/http_proxy/error/error.h>
 
 #include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/persqueue/events/internal/protos/events.pb.h>
 #include <ydb/core/ymq/base/action.h>
 #include <ydb/core/ymq/base/counters.h>
 #include <ydb/core/ymq/base/processed_request_attributes.h>
@@ -146,6 +147,8 @@ struct TSqsEvents {
         EvDeferredTopicCreationResult, // not used
         /// Notification about completed YQL query
         EvYqlExecuted,
+        /// Request for quota that is shared between the nodes, the answer is TEvQuota::TEvClearance
+        EvQueueQuotaRequest,
 
         EvEnd,
     };
@@ -254,6 +257,15 @@ struct TSqsEvents {
         // Common info
         TString RootUrl;
         TActorId SchemeCache;
+        TActorId QueueQuoter; // is set if the quotas of queues are shared between the nodes
+    };
+
+    struct TEvQueueQuotaRequest : public NActors::TEventLocal<TEvQueueQuotaRequest, EvQueueQuotaRequest> {
+        TString Database;
+        TString TopicPath;
+        NKikimrPQ::ESqsQuotaResource Resource = NKikimrPQ::SQS_QUOTA_RESOURCE_UNSPECIFIED;
+        ui32 Rate = 0; // requests per second
+        TDuration Timeout = TDuration::Max();
     };
 
     struct TEvClearQueueAttributesCache : public NActors::TEventLocal<TEvClearQueueAttributesCache, EvClearQueueAttributesCache> {

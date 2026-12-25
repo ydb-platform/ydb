@@ -171,6 +171,7 @@ private:
     THashMultiMap<TString, TSqsEvents::TEvCountQueues::TPtr> CountQueuesRequests_; // user name -> request
 
     TActorId NodeTrackerActor_;
+    TActorId QueueQuoter_; // is not set if the quotas of queues are not shared between the nodes
     THashMap<ui64, TQueueInfoPtr> QueuePerNodeTrackingSubscription;
     ui64 MaxNodeTrackingSubscriptionId = 0;
 

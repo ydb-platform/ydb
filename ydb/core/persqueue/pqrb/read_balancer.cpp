@@ -204,6 +204,14 @@ void TPersQueueReadBalancer::HandleWakeup(TEvents::TEvWakeup::TPtr& ev, const TA
             ProcessPartitionsLocationQueue(ctx);
             break;
         }
+        case SQS_QUOTAS_WAKEUP_TAG: {
+            --SqsQuotasWakeupsScheduled;
+            if (!SqsQuotasWakeupsScheduled || (SqsQuotasWakeupAt && ctx.Now() >= *SqsQuotasWakeupAt)) {
+                SqsQuotasWakeupAt.reset();
+            }
+            SendSqsQuotaResponses(SqsQuotas.Process(ctx.Now()), ctx);
+            break;
+        }
         default: {
             ProcessPartitionsLocationQueue(ctx);
             GetStat(ctx); //TODO: do it only on signals from outerspace right now
@@ -1129,6 +1137,30 @@ void TPersQueueReadBalancer::Handle(TEvPQ::TEvTopicSqsActionMetrics::TPtr& ev, c
     TopicMetricsHandler->AddSqsActionMetrics(ev->Get()->Record);
 }
 
+void TPersQueueReadBalancer::Handle(TEvPQ::TEvSqsQuotaRequest::TPtr& ev, const TActorContext& ctx) {
+    const auto& record = ev->Get()->Record;
+    SendSqsQuotaResponses(SqsQuotas.Request({
+        .Sender = ev->Sender,
+        .Cookie = ev->Cookie,
+        .Resource = record.GetResource(),
+        .Rate = record.GetRate(),
+        .Amount = record.GetAmount(),
+    }, ctx.Now()), ctx);
+}
+
+void TPersQueueReadBalancer::SendSqsQuotaResponses(const std::vector<TSqsQuotas::TResponse>& responses, const TActorContext& ctx) {
+    for (const auto& response : responses) {
+        Send(response.Recipient, new TEvPQ::TEvSqsQuotaResponse(response.Resource, response.Amount), 0, response.Cookie);
+    }
+
+    const auto nextProcessTime = SqsQuotas.GetNextProcessTime();
+    if (nextProcessTime && (!SqsQuotasWakeupAt || *nextProcessTime < *SqsQuotasWakeupAt)) {
+        SqsQuotasWakeupAt = nextProcessTime;
+        ++SqsQuotasWakeupsScheduled;
+        ctx.Schedule(Max(*nextProcessTime - ctx.Now(), TDuration::MilliSeconds(1)), new TEvents::TEvWakeup(SQS_QUOTAS_WAKEUP_TAG));
+    }
+}
+
 //
 // Replication
 //
@@ -1385,6 +1417,7 @@ STFUNC(TPersQueueReadBalancer::StateInit) {
         HFunc(TEvPQ::TEvMLPConsumerStatus, Handle);
         hFunc(TEvPQ::TEvMLPGetRuntimeAttributesRequest, Handle);
         HFunc(TEvPQ::TEvTopicSqsActionMetrics, Handle);
+        HFunc(TEvPQ::TEvSqsQuotaRequest, Handle);
         // From kafka
         HFunc(TEvPersQueue::TEvBalancingSubscribe, Handle);
         HFunc(TEvPersQueue::TEvBalancingUnsubscribe, Handle);
@@ -1435,6 +1468,7 @@ STFUNC(TPersQueueReadBalancer::StateWork) {
         hFunc(TEvPQ::TEvMLPGetRuntimeAttributesRequest, Handle);
         HFunc(TEvPQ::TEvMLPConsumerStatus, Handle);
         HFunc(TEvPQ::TEvTopicSqsActionMetrics, Handle);
+        HFunc(TEvPQ::TEvSqsQuotaRequest, Handle);
         default:
             HandleDefaultEvents(ev, SelfId());
             break;

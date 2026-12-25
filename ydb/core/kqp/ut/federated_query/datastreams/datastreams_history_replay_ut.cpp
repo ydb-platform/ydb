@@ -249,6 +249,28 @@ Y_UNIT_TEST_SUITE(StreamingHistoryReplay) {
         AssertNoEarlierMetrics(sensor, base.Seconds() + 6);
     }
 
+    Y_UNIT_TEST_TWIN_F(FailedStartKeepsReadFromUntilSuccessfulRetry, ExplicitForceFalse, THistoryReplayFixture) {
+        Init(/* enabled */ true, /* readFrom */ true);
+        CreateScopedTopic(InputTopic);
+        CreateScopedTopic(OutputTopic);
+        WriteTopicMessage(InputTopic, "backlog");
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY historyQuery WITH (RUN = FALSE, READ_FROM = EARLIEST) AS DO BEGIN
+                INSERT INTO historySource.`{output_topic}` SELECT Data FROM historySource.`{input_topic}`
+            END DO
+        )", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
+        ExecQuery(R"(ALTER STREAMING QUERY historyQuery SET (RUN = TRUE, RESOURCE_POOL = "unknown_pool"))", NYdb::EStatus::NOT_FOUND,
+            R"(Resource pool "unknown_pool" does not exist)");
+        ExecQuery(ExplicitForceFalse ? R"(ALTER STREAMING QUERY historyQuery SET (RESOURCE_POOL = "default", FORCE = FALSE))"
+                                     : R"(ALTER STREAMING QUERY historyQuery SET (RESOURCE_POOL = "default"))");
+        ReadTopicMessages(OutputTopic, { "backlog" });
+        WaitCheckpoint();
+        ExecQuery("ALTER STREAMING QUERY historyQuery SET (RUN = FALSE)");
+        WriteTopicMessage(InputTopic, "live");
+        ExecQuery("ALTER STREAMING QUERY historyQuery SET (RUN = TRUE)");
+        ReadTopicMessages(OutputTopic, { "backlog", "live" });
+    }
+
     Y_UNIT_TEST_F(StoppedReadFromAppliesOnce, THistoryReplayFixture) {
         Init(/* enabled */ true, /* readFrom */ true);
         CreateScopedTopic(InputTopic);
@@ -449,9 +471,10 @@ Y_UNIT_TEST_SUITE(StreamingHistoryReplay) {
         END DO)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic);
 
         if constexpr (Stopped) {
-            ExecQuery("ALTER STREAMING QUERY historyQuery SET (RUN = FALSE)");
-            ExecQuery("ALTER STREAMING QUERY historyQuery" + body);
+            ExecQuery("ALTER STREAMING QUERY historyQuery SET (RUN = FALSE, FORCE = TRUE)" + body);
             ExecQuery("ALTER STREAMING QUERY historyQuery SET (CHECKPOINT_INTERVAL = 'PT1S')");
+            ExecQuery(
+                "ALTER STREAMING QUERY historyQuery SET (RUN = TRUE, FORCE = FALSE)", NYdb::EStatus::BAD_REQUEST, "PQ sinks with deduplication");
             ExecQuery("ALTER STREAMING QUERY historyQuery SET (RUN = TRUE)", NYdb::EStatus::BAD_REQUEST, "PQ sinks with deduplication");
         } else {
             ExecQuery(
@@ -543,7 +566,10 @@ Y_UNIT_TEST_SUITE(StreamingHistoryReplay) {
         END DO)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic);
         ExecQuery("ALTER STREAMING QUERY historyQuery SET (FORCE = FALSE)" + body, NYdb::EStatus::PRECONDITION_FAILED,
             "Changing the query text will result in the loss of the checkpoint.");
-        ExecQuery("ALTER STREAMING QUERY historyQuery SET (FORCE = TRUE)" + body);
+        ExecQuery("ALTER STREAMING QUERY historyQuery SET (RUN = FALSE, FORCE = TRUE)" + body);
+        ExecQuery("ALTER STREAMING QUERY historyQuery SET (RUN = TRUE, FORCE = FALSE)", NYdb::EStatus::PRECONDITION_FAILED,
+            "state recomputation is disabled");
+        ExecQuery("ALTER STREAMING QUERY historyQuery SET (RUN = TRUE)");
         WriteTopicMessage(InputTopic, "live");
         ReadTopicMessages(OutputTopic, { "old", "new:live" });
     }

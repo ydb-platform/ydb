@@ -311,9 +311,10 @@ Y_UNIT_TEST_SUITE(KqpSchemeStreamingQuery) {
         }
 
         const auto before = TInstant::Now() - TDuration::Seconds(/* s */ 1);
-        const auto result = db.ExecuteQuery("ALTER STREAMING QUERY MyQuery SET (READ_FROM = CurrentUtcTimestamp() - Interval(\"PT1S\"));",
-                                  NQuery::TTxControl::NoTx())
-                                .ExtractValueSync();
+        const auto result =
+            db.ExecuteQuery("ALTER STREAMING QUERY MyQuery SET (READ_FROM = CurrentUtcTimestamp() - Interval(\"PT1S\"), FORCE = FALSE);",
+                  NQuery::TTxControl::NoTx())
+                .ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         const auto after = TInstant::Now() - TDuration::Seconds(/* s */ 1);
         const auto entry = Navigate(runtime, runtime.AllocateEdgeActor(), "/Root/MyQuery", NSchemeCache::TSchemeCacheNavigate::EOp::OpUnknown);
@@ -342,11 +343,52 @@ Y_UNIT_TEST_SUITE(KqpSchemeStreamingQuery) {
                                                       : "ALTER STREAMING QUERY MyQuery SET (RUN = TRUE") +
                                       force + disposition + ")" + body;
                 const auto result = db.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+
+                if (!Replace && force == ", FORCE = FALSE" && disposition == ", STREAMING_DISPOSITION = from_checkpoint_force") {
+                    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::PRECONDITION_FAILED, query << "\n" << result.GetIssues().ToString());
+                    UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "FORCE = FALSE is incompatible");
+                    continue;
+                }
+
                 UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
                 NYql::NPq::NProto::StreamingDisposition expected;
                 expected.mutable_from_last_checkpoint()->set_force(
                     disposition.empty() ? force == ", FORCE = TRUE" : disposition == ", STREAMING_DISPOSITION = from_checkpoint_force");
                 CheckObjectProperties(runtime, "/Root/MyQuery", { { "streaming_disposition", expected.SerializeAsString() } });
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(StreamingQueryResumeForce, EnableStateRecompute) {
+        auto kikimr = SetupStreamingSource(/* enableStreamingQueries */ true, EnableStateRecompute);
+        auto& runtime = *kikimr->GetTestServer().GetRuntime();
+        auto db = kikimr->GetQueryClient();
+        const auto execute = [&](const TString& sql, EStatus status = EStatus::SUCCESS) {
+            const auto result = db.ExecuteQuery(sql, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), status, sql << "\n" << result.GetIssues().ToString());
+        };
+        const auto check = [&](bool run, bool force) {
+            NYql::NPq::NProto::StreamingDisposition expected;
+            expected.mutable_from_last_checkpoint()->set_force(force);
+            CheckObjectProperties(
+                runtime, "/Root/MyQuery", { { "run", run ? "true" : "false" }, { "streaming_disposition", expected.SerializeAsString() } });
+        };
+        execute("CREATE STREAMING QUERY MyQuery AS DO BEGIN INSERT INTO MySource.MyTopic SELECT * FROM MySource.MyTopic END DO");
+
+        for (const TString& stop : { "RUN = FALSE, WATERMARK_LATE_EVENTS_POLICY = ADJUST, FORCE = TRUE", "RUN = FALSE" }) {
+            execute("ALTER STREAMING QUERY MyQuery SET (" + stop + ")");
+            execute("ALTER STREAMING QUERY MyQuery SET (CHECKPOINT_INTERVAL = 'PT3S')");
+            check(/* run */ false, /* force */ true);
+
+            const TString resume = "ALTER STREAMING QUERY MyQuery SET (RUN = TRUE, FORCE = FALSE)";
+            if constexpr (EnableStateRecompute) {
+                execute(resume);
+                check(/* run */ true, /* force */ false);
+            } else {
+                execute(resume, EStatus::PRECONDITION_FAILED);
+                check(/* run */ false, /* force */ true);
+                execute("ALTER STREAMING QUERY MyQuery SET (RUN = TRUE)");
+                check(/* run */ true, /* force */ true);
             }
         }
     }

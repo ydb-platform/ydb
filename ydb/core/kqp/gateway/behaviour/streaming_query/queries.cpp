@@ -3195,6 +3195,16 @@ private:
                 auto& properties = *create.MutableProperties()->MutableProperties();
                 properties.erase(TStreamingQueryConfig::TProperties::InflightOperation);
                 properties.erase(TStreamingQueryConfig::TProperties::OperationOwnerUserToken);
+
+                // RUN remains true even when the requested execution failed to start.
+                if (QuerySettings.InflightOperation != TStreamingQueryConfig::TOperations::Drop) {
+                    if (QuerySettings.Run && (QueryState.GetStatus() != NKikimrKqp::TStreamingQueryState::STATUS_RUNNING ||
+                                                 QueryState.GetQueryTextRevision() != QuerySettings.QueryTextRevision)) {
+                        properties[TStreamingQueryConfig::TProperties::StartPending] = "true";
+                    } else {
+                        properties.erase(TStreamingQueryConfig::TProperties::StartPending);
+                    }
+                }
             } else {
                 ActorIdToProto(TBase::SelfId(), create.MutableOperationOwnerActorId());
                 auto& properties = *create.MutableProperties()->MutableProperties();
@@ -3457,20 +3467,34 @@ private:
         }
 
         const bool forceRecovery = force.GetResult() == "true";
-        if (queryChanged && !forceRecovery && !AppData()->FeatureFlags.GetEnableStreamingQueryStateRecompute()) {
+        const bool recompute = AppData()->FeatureFlags.GetEnableStreamingQueryStateRecompute();
+        if (queryChanged && !forceRecovery && !recompute) {
             return TStatus::Fail(Ydb::StatusIds::PRECONDITION_FAILED,
                 queryTextValue ? "Changing the query text will result in the loss of the checkpoint."
                                : "Changing WATERMARK_LATE_EVENTS_POLICY will result in the loss of the checkpoint.");
         }
 
+        const auto* pending = !previousSettings.Run || previousSettings.StartPending ? previousSettings.StreamingDisposition.get() : nullptr;
         TDisposition disposition;
-        const auto* pending = previousSettings.Run ? nullptr : previousSettings.StreamingDisposition.get();
         if (requested) {
             Y_VALIDATE(disposition.ParseFromString(*requested), "Failed to parse StreamingDisposition");
-        } else if (pending && (!pending->has_from_last_checkpoint() || (!queryChanged && !forceRecovery))) {
+        } else if (pending && !pending->has_from_last_checkpoint()) {
             disposition = *pending;
         } else {
-            disposition = GetDefaultStreamingDisposition(!queryChanged || forceRecovery);
+            const bool defaultForce = !queryChanged && (!pending || pending->from_last_checkpoint().force());
+            disposition = GetDefaultStreamingDisposition(force.GetResult() ? forceRecovery : defaultForce);
+        }
+
+        if (force.GetResult() == "false" && disposition.has_from_last_checkpoint()) {
+            if (disposition.from_last_checkpoint().force()) {
+                return TStatus::Fail(
+                    Ydb::StatusIds::PRECONDITION_FAILED, "FORCE = FALSE is incompatible with STREAMING_DISPOSITION = FROM_CHECKPOINT_FORCE.");
+            }
+
+            if (!recompute && (!pending || pending->from_last_checkpoint().force())) {
+                return TStatus::Fail(
+                    Ydb::StatusIds::PRECONDITION_FAILED, "Cannot switch to FORCE = FALSE because state recomputation is disabled.");
+            }
         }
 
         auto queryTextRevision = previousSettings.QueryTextRevision;

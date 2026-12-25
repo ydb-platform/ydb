@@ -25,15 +25,16 @@ private:
     struct TProcessGroup {
         THashMap<ui64, std::optional<size_t>> Positions;
         std::map<TQueueKey, std::weak_ptr<TProcess>> Queued;
+        std::optional<size_t> ActiveIndex;
     };
 
     THashMap<TSchedulerQueryIdentity, TProcessGroup> ProcessesByIdentity;
     std::map<TDuration, std::vector<std::weak_ptr<TProcess>>> ByUsage;
-    size_t QueuedManagedProcesses = 0;
+    std::vector<TSchedulerQueryIdentity> ActiveQueries;
     std::shared_ptr<const TProcessScope> CommonManagedScope;
 
     TProcessGroup& GetRegisteredGroup(const TProcess& process);
-    void RemoveManagedProcesses(size_t count);
+    void RemoveActiveQuery(const TSchedulerQueryIdentity& identity, TProcessGroup& group);
 
 public:
     void Register(ui64 processId, const TSchedulerQueryIdentity& identity);
@@ -49,7 +50,11 @@ public:
     }
 
     bool HasManagedTasks() const {
-        return QueuedManagedProcesses && (!CommonManagedScope || CommonManagedScope->CheckToRun());
+        return !ActiveQueries.empty() && (!CommonManagedScope || CommonManagedScope->CheckToRun());
+    }
+
+    const auto& GetActiveQueries() const {
+        return ActiveQueries;
     }
 
     TDuration GetMinUsage() const {
@@ -111,6 +116,10 @@ public:
     bool HasTasks() const;
     bool HasManagedTasks() const {
         return Queue.HasManagedTasks();
+    }
+
+    const auto& GetActiveQueries() const {
+        return Queue.GetActiveQueries();
     }
 
     bool HasTasks(const TSchedulerQueryIdentity& identity, ui64 workerIdx = 0,

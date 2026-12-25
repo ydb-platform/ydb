@@ -7,6 +7,7 @@
 #include <iterator>
 #include <numeric>
 #include <tuple>
+#include <util/generic/hash.h>
 #include <util/generic/scope.h>
 #include <util/generic/ylimits.h>
 
@@ -238,23 +239,26 @@ std::vector<TWorkersPool::TQueryCandidate> TWorkersPool::BuildQueryCandidates(TD
     if (serviceUsage) {
         candidates.push_back({kServiceQueryIdentity, *context.AverageWakeUpDeadline, *serviceUsage});
     }
-    for (const auto& identity : queries.GetIdentitiesView()) {
-        if (identity.IsServiceQuery) {
-            continue;
-        }
-        const auto& state = queries.GetStateVerified(identity);
-        if (!state.IsReady()) {
-            continue;
-        }
-        std::optional<TDuration> minimum;
-        for (const auto* category : managedCategories) {
-            const auto usage = category->GetMinProcessUsage(identity, 0, HeavyLimits);
-            if (usage && (!minimum || *usage < *minimum)) {
-                minimum = usage;
+    THashMap<TSchedulerQueryIdentity, size_t> candidateIndexes;
+    for (const auto* category : managedCategories) {
+        for (const auto& identity : category->GetActiveQueries()) {
+            const auto& state = queries.GetStateVerified(identity);
+            if (!state.IsReady()) {
+                continue;
             }
-        }
-        if (minimum) {
-            candidates.push_back({identity, state.GetWakeUpDeadline().value_or(*context.AverageWakeUpDeadline), *minimum});
+            const auto usage = category->GetMinProcessUsage(identity, 0, HeavyLimits);
+            if (!usage) {
+                continue;
+            }
+            if (managedCategories.size() > 1) {
+                auto [it, inserted] = candidateIndexes.try_emplace(identity, candidates.size());
+                if (!inserted) {
+                    auto& minimum = candidates[it->second].MinProcessUsage;
+                    minimum = std::min(minimum, *usage);
+                    continue;
+                }
+            }
+            candidates.push_back({identity, state.GetWakeUpDeadline().value_or(*context.AverageWakeUpDeadline), *usage});
         }
     }
     if (HeavyLimits.empty() && ActiveWorkersIdx.size() == 1 && !candidates.empty()) {

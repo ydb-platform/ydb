@@ -35,6 +35,7 @@ ui64 TWeightedProcess::MoveProcessesToService(const TSchedulerQueryIdentity& ide
     if (it == ProcessesByIdentity.end()) {
         return 0;
     }
+    RemoveActiveQuery(identity, it->second);
     auto group = std::move(it->second);
     ProcessesByIdentity.erase(it);
     auto& service = ProcessesByIdentity[kServiceQueryIdentity];
@@ -43,7 +44,6 @@ ui64 TWeightedProcess::MoveProcessesToService(const TSchedulerQueryIdentity& ide
         processes[id]->MoveToServiceQuery();
         Y_ENSURE(service.Positions.emplace(id, position).second, "duplicate service process " << id);
     }
-    RemoveManagedProcesses(group.Queued.size());
     service.Queued.merge(group.Queued);
     Y_ENSURE(group.Queued.empty(), "duplicate queue key during migration to service");
     return group.Positions.size();
@@ -59,20 +59,35 @@ void TWeightedProcess::Add(const std::shared_ptr<TProcess>& process) {
     bucket.emplace_back(process);
     Y_ENSURE(group.Queued.emplace(TQueueKey{usage, *position}, process).second,
         "duplicate queue key for process " << process->GetProcessId());
-    if (!process->GetSchedulerQueryIdentity().IsServiceQuery) {
-        if (!QueuedManagedProcesses) {
+    const auto& identity = process->GetSchedulerQueryIdentity();
+    if (!identity.IsServiceQuery) {
+        if (ActiveQueries.empty()) {
             CommonManagedScope = process->GetScope();
         } else if (CommonManagedScope != process->GetScope()) {
             CommonManagedScope.reset();
         }
-        ++QueuedManagedProcesses;
+        if (!group.ActiveIndex) {
+            group.ActiveIndex = ActiveQueries.size();
+            ActiveQueries.push_back(identity);
+        }
     }
 }
 
-void TWeightedProcess::RemoveManagedProcesses(const size_t count) {
-    Y_ENSURE(count <= QueuedManagedProcesses, "invalid managed process count");
-    QueuedManagedProcesses -= count;
-    if (!QueuedManagedProcesses) {
+void TWeightedProcess::RemoveActiveQuery(const TSchedulerQueryIdentity& identity, TProcessGroup& group) {
+    if (!group.ActiveIndex) {
+        return;
+    }
+    const size_t index = *group.ActiveIndex;
+    Y_ENSURE(index < ActiveQueries.size() && ActiveQueries[index] == identity, "invalid active query index");
+    if (index != ActiveQueries.size() - 1) {
+        auto last = ProcessesByIdentity.find(ActiveQueries.back());
+        Y_ENSURE(last != ProcessesByIdentity.end(), "missing active query group");
+        ActiveQueries[index] = last->first;
+        last->second.ActiveIndex = index;
+    }
+    ActiveQueries.pop_back();
+    group.ActiveIndex.reset();
+    if (ActiveQueries.empty()) {
         CommonManagedScope.reset();
     }
 }
@@ -89,8 +104,8 @@ void TWeightedProcess::Remove(const TProcess& process) {
     auto& bucket = it->second;
     Y_ENSURE(position && *position < bucket.size(), "invalid queue position for process " << process.GetProcessId());
     Y_ENSURE(group.Queued.erase(TQueueKey{usage, *position}) == 1, "process not queued: " << process.GetProcessId());
-    if (!process.GetSchedulerQueryIdentity().IsServiceQuery) {
-        RemoveManagedProcesses(1);
+    if (group.Queued.empty()) {
+        RemoveActiveQuery(process.GetSchedulerQueryIdentity(), group);
     }
 
     if (*position != bucket.size() - 1) {

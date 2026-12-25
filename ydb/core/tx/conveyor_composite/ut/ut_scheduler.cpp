@@ -354,10 +354,14 @@ namespace NKikimr::NConveyorComposite {
                     category.RegisterTask(id, std::make_shared<TCounterTask>(executed));
                 }
 
+                UNIT_ASSERT_VALUES_EQUAL(category.GetActiveQueries().size(), 2);
                 // Removing 1 moves 3 ahead of 2 in the shared weight bucket.
                 manager.UnregisterProcess(scan, 1);
+                UNIT_ASSERT_VALUES_EQUAL(category.GetActiveQueries().size(), 1);
+                UNIT_ASSERT(category.GetActiveQueries().front() == query);
                 if (Migrate) {
                     manager.MovePendingQueryToService(query);
+                    UNIT_ASSERT(category.GetActiveQueries().empty());
                 }
                 const auto identity = Migrate ? kServiceQueryIdentity : query;
                 for (ui64 id : {3, 2}) {
@@ -391,6 +395,7 @@ namespace NKikimr::NConveyorComposite {
                     scopes.clear();
                     category.PutTaskResult(task->GetResult(TMonotonic::MicroSeconds(1), TMonotonic::MicroSeconds(11)), scopes);
                 }
+                UNIT_ASSERT_VALUES_EQUAL(category.GetActiveQueries().size(), 2);
                 UNIT_ASSERT_VALUES_EQUAL(*category.GetMinProcessUsage(MakeIdentity(2)), TDuration::MicroSeconds(20));
                 manager.UnregisterProcess(scan, 1);
                 category.RegisterTask(3, std::make_shared<TCounterTask>(executed));
@@ -425,6 +430,50 @@ namespace NKikimr::NConveyorComposite {
                 manager.MovePendingQueryToService(MakeIdentity(2));
                 UNIT_ASSERT(!category.HasManagedTasks());
                 UNIT_ASSERT(category.HasTasks(kServiceQueryIdentity));
+            });
+        }
+
+        Y_UNIT_TEST_TWIN(ActiveQueryUsesMinimumAcrossCategories, BlockInsert) {
+            TManagerFixture fixture;
+            TAtomicCounter executed;
+            const auto scan = ESpecialTaskCategory::Scan;
+            const auto insert = ESpecialTaskCategory::Insert;
+            auto first = MakeSchedulerQuery(MakeIdentity(1), TDuration::Seconds(1), 0);
+            auto second = MakeSchedulerQuery(MakeIdentity(2), TDuration::Seconds(2), 0);
+            fixture.Run(BuildConfig({1}, {{{scan, 1}, {insert, 1}}}), [&](TTasksManager& manager) {
+                auto& scans = manager.MutableCategoryVerified(scan);
+                auto& inserts = manager.MutableCategoryVerified(insert);
+                for (ui64 id : {1, 2}) {
+                    manager.RegisterProcess(scan, "scan", id, TCPULimitsConfig(1), MakeIdentity(id));
+                    manager.SetQuery(MakeIdentity(id), id == 1 ? first.Query : second.Query);
+                    scans.RegisterTask(id, std::make_shared<TCounterTask>(executed));
+                }
+                manager.RegisterProcess(insert, "insert", 3, TCPULimitsConfig(1), MakeIdentity(1));
+                inserts.RegisterTask(3, std::make_shared<TCounterTask>(executed));
+
+                // Query 1 loses on scan usage but wins the tie at zero when insert is runnable.
+                scans.RegisterTask(1, std::make_shared<TCounterTask>(executed));
+                THashSet<TString> scopes;
+                const auto signals = fixture.Counters.GetWorkersPoolSignals("test")->GetCategorySignals(scan);
+                auto task = scans.ExtractTaskWithPrediction(signals, scopes, MakeIdentity(1), 0, {});
+                UNIT_ASSERT(task);
+                scopes.clear();
+                scans.PutTaskResult(task->GetResult(TMonotonic::MicroSeconds(1), TMonotonic::MicroSeconds(11)), scopes);
+                if (BlockInsert) {
+                    inserts.MutableProcessScope("insert").IncInFlight();
+                }
+
+                TDrainContext context{.Now = TMonotonic::Now()};
+                auto& pool = manager.MutableWorkersPool(NConfig::GetDefaultWorkersPoolTemplates().size());
+                UNIT_ASSERT(!pool.DrainTasks(context));
+                UNIT_ASSERT_VALUES_EQUAL(context.RetryQueries.size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(context.RetryQueries[0]->GetWakeUpDeadline().value(),
+                    context.Now + TDuration::Seconds(BlockInsert ? 2 : 1));
+                UNIT_ASSERT_VALUES_EQUAL(context.RetryQueries[1]->GetWakeUpDeadline().value(),
+                    context.Now + TDuration::Seconds(BlockInsert ? 1 : 2));
+                if (BlockInsert) {
+                    inserts.MutableProcessScope("insert").DecInFlight();
+                }
             });
         }
 

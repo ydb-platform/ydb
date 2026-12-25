@@ -2146,14 +2146,12 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
                 } else {
                     UNIT_ASSERT(shardType != 0);
                     UNIT_ASSERT(read.HasVectorTopK());
-                    auto & topK = read.GetVectorTopK();
+                    const auto& topK = read.GetVectorTopK();
                     ++vectorReads;
-                    if (shardType == postingType) {
-                        UNIT_ASSERT_VALUES_EQUAL(topK.GetHnswIndexId().GetOwnerId(), read.GetTableId().GetOwnerId());
-                        UNIT_ASSERT_GT(topK.GetHnswIndexId().GetLocalId(), 0u);
-                    } else {
-                        UNIT_ASSERT(!topK.HasHnswIndexId());
-                    }
+                    // This fixture uses a KMeans index. The vector search actor
+                    // sets graph settings only on HNSW posting reads.
+                    UNIT_ASSERT(!topK.HasHnswIndexId());
+                    UNIT_ASSERT(!topK.HasHnswEfSearch());
                     // Check that target and limit are pushed down
                     UNIT_ASSERT(topK.GetTargetVector() == "\x67\x71\x02");
                     if (shardType == (Covered ? postingType : mainType)) {
@@ -2182,7 +2180,8 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
                     Followers ? TTxSettings::StaleRO() : TTxSettings::SerializableRW()).CommitTx())
                     .ExtractValueSync();
             });
-            UNIT_ASSERT(result.IsSuccess());
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 3u);
         }
         UNIT_ASSERT_GT(vectorReads, 0u);
         if (omitIndexOwner) { UNIT_ASSERT_GT(ownersCleared, 0u); }

@@ -53,7 +53,11 @@ This applies to ordinary `mirror-3-dc` groups that span piles in clusters with [
    ydbd admin bs config invoke --proto 'Command { QueryBaseConfig {} }'
    ```
 
-   In a successful response, use each group's active `VSlotId` entries and match them to the VSlots of the current generation. Map `NodeId` to its pile using the cluster topology. Exclude the target pile and count only slots with `Status = "READY"` and `Ready = true`. Match each slot to its PDisk by `NodeId` and `PDiskId`. Exclude slots with `ReadOnly: true` on either the slot or the PDisk. For a group with `Mirror3dcState = NORMAL` (the default when omitted) and all three `FailRealms` in state `INCLUDED`, a necessary condition for write quorum is that the remaining slots cover all three `FailRealmIdx` values with at least one `FailDomainIdx` each, or two realms with at least two distinct domains each. Defer takedown if the group state, layout, or status is unknown, or if you cannot verify the applicable quorum.
+   In a successful response, use each group's active `VSlotId` entries and match them to the VSlots of the current generation. Map `NodeId` to its pile using the cluster topology. Exclude the target pile and count only slots with `Status = "READY"` and `Ready = true`. Match each slot to its PDisk by `NodeId` and `PDiskId`. Exclude slots with `ReadOnly: true` on either the slot or the PDisk.
+
+   Group the remaining slots by `FailRealmIdx` and count distinct `FailDomainIdx` values within each realm. In the text output, treat an omitted `FailRealmIdx` or `FailDomainIdx` inside a `VSlot` as zero.
+
+   For a standard `mirror-3-dc` group (three realms, three domains per realm, one VDisk per domain) with `Mirror3dcState = NORMAL` (the default when omitted) and all three `FailRealms` in state `INCLUDED`, the failure model requires all three domains in one realm and at least two in another. The minimum is `3+2+0` in any order. With `2+2+0`, defer the takedown. Also defer it if you cannot determine the group state, layout, or slot status, or verify the applicable quorum.
 
 ## Examples {#examples}
 

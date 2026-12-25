@@ -473,13 +473,15 @@ public:
         ui32 percentileCountersQnt,
         const char* const * simpleCountersMetaInfo,
         const char* const * cumulativeCountersMetaInfo,
-        const char* const * percentileCountersMetaInfo)
+        const char* const * percentileCountersMetaInfo,
+        const ui8* cumulativeLazy = nullptr)
         : SimpleCounters(simpleCountersQnt)
         , CumulativeCounters(cumulativeCountersQnt)
         , PercentileCounters(percentileCountersQnt)
         , SimpleCountersMetaInfo(simpleCountersMetaInfo)
         , CumulativeCountersMetaInfo(cumulativeCountersMetaInfo)
         , PercentileCountersMetaInfo(percentileCountersMetaInfo)
+        , CumulativeLazy(cumulativeLazy)
     {}
 
     //Constructor only for access of other counters. Lifetime of class constructed this way must not exceed lifetime of existed one.
@@ -493,6 +495,7 @@ public:
         , SimpleCountersMetaInfo(counters->SimpleCountersMetaInfo + simpleOffset)
         , CumulativeCountersMetaInfo(counters->CumulativeCountersMetaInfo + cumulativeOffset)
         , PercentileCountersMetaInfo(counters->PercentileCountersMetaInfo + percentileOffset)
+        , CumulativeLazy(counters->CumulativeLazy ? counters->CumulativeLazy + cumulativeOffset : nullptr)
 
     {
         Y_DEBUG_ABORT_UNLESS(counters->Simple().Size() > simpleOffset);
@@ -547,6 +550,10 @@ public:
         return CumulativeCountersMetaInfo[index];
     }
 
+    bool IsCumulativeCounterLazy(ui32 index) const {
+        return CumulativeLazy && CumulativeLazy[index];
+    }
+
     const char* PercentileCounterName(ui32 index) const {
         return PercentileCountersMetaInfo[index];
     }
@@ -558,6 +565,7 @@ public:
 
             CumulativeCounters.Reset(rp.CumulativeCounters);
             CumulativeCountersMetaInfo = rp.CumulativeCountersMetaInfo;
+            CumulativeLazy = rp.CumulativeLazy;
 
             PercentileCounters.Reset(rp.PercentileCounters);
             PercentileCountersMetaInfo = rp.PercentileCountersMetaInfo;
@@ -590,6 +598,7 @@ private:
     const char* const * SimpleCountersMetaInfo;
     const char* const * CumulativeCountersMetaInfo;
     const char* const * PercentileCountersMetaInfo;
+    const ui8* CumulativeLazy = nullptr;
 };
 
 

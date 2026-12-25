@@ -79,8 +79,9 @@ void TAggregatedTabletCounters::Initialize(const TTabletCountersBase* counters, 
             } else {
                 AggregatedCumulativeCounters.AddCumulativeCounter(name);
             }
-            auto counter = CounterGroup->GetCounter(name, true, Visibility, MemOnly);
-            CumulativeCounters.push_back(counter);
+            const bool lazy = counters->IsCumulativeCounterLazy(i);
+            CumulativeCounters.push_back(lazy ? CounterGroup->GetLazyRate(name, Visibility, MemOnly)
+                : CounterGroup->GetCounter(name, true, Visibility, MemOnly));
         }
     }
 
@@ -134,7 +135,7 @@ void TAggregatedTabletCounters::Apply(
         const ui64 valueDiff = counters->Cumulative()[i].Get();
         cumulativeValues[offset] = DifferentiateToPerSecondRate(valueDiff, diff);
         Y_ABORT_UNLESS(offset < CumulativeCounters.size(), "inconsistent counters for tablet type %s", TTabletTypes::TypeToStr(tabletType));
-        *CumulativeCounters[offset] += valueDiff;
+        CumulativeCounters[offset]->Add(valueDiff, now.Seconds());
     }
     AggregatedCumulativeCounters.SetValues(key, cumulativeValues, tabletType);
 
@@ -220,7 +221,12 @@ void TAggregatedTabletCounters::Convert(
             (*cumulativeSum)[i] = *CumulativeCounters[offset];
             (*cumulativeMax)[i] = AggregatedCumulativeCounters.GetMax(offset);
         } else {
-            *CumulativeCounters[offset] = (*cumulativeSum)[i];
+            // The dense checkpoint also stores zero for an unpublished rate.
+            if (const auto total = (*cumulativeSum)[i]) {
+                CumulativeCounters[offset]->Restore(total);
+            } else {
+                CumulativeCounters[offset]->Reset();
+            }
             AggregatedCumulativeCounters.SetMax(offset, (*cumulativeMax)[i]);
         }
     }

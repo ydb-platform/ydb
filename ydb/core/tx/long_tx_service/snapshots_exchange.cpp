@@ -628,6 +628,9 @@ private:
         }
 
         SubscriberRetryDelay = TDuration::Zero();
+        // A new subscription reports the full membership, without drops for publishers lost during the gap.
+        PublisherIdToExchangeActorId.clear();
+        ExchangeActorIdToDataCenterId.clear();
         UpdateNodes(ev->Get()->InfoEntries);
 
         if (CurrentStateFunc() == &TThis::StatePrepare) {

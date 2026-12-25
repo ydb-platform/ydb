@@ -330,8 +330,9 @@ class ConnectionPool(IConnectionPool):
 
     def _on_disconnected(self, connection: Connection) -> Callable[[], Any]:
         async def __wrapper__() -> None:
-            await connection.close()
+            # Without discovery, keep the only channel so gRPC can reconnect.
             if self._discovery:
+                await connection.close()
                 self._discovery.notify_disconnected()
 
         return __wrapper__

@@ -117,6 +117,12 @@ def _to_bool(key: str, value) -> bool:
     raise TopologyError("policy %s must be a boolean, got %r" % (key, value))
 
 
+def _node_count(value: int) -> int:
+    if type(value) is not int or value < 1:
+        raise TopologyError("node count must be a positive integer, got %r" % (value,))
+    return value
+
+
 def _host_family(host: str) -> int:
     if ":" in host:
         try:
@@ -207,9 +213,9 @@ class Topology:
             for name in nodes_per_pile:
                 if name not in known_piles:
                     raise TopologyError("unknown pile in per_pile: %r" % (name,))
-            self.nodes_per_pile = {name: int(nodes_per_pile.get(name, 3)) for name in self.pile_names}
+            self.nodes_per_pile = {name: _node_count(nodes_per_pile.get(name, 3)) for name in self.pile_names}
         else:
-            self.nodes_per_pile = {name: int(nodes_per_pile) for name in self.pile_names}
+            self.nodes_per_pile = dict.fromkeys(self.pile_names, _node_count(nodes_per_pile))
         if static_quorum is not None and not isinstance(static_quorum, dict):
             raise TopologyError("static_quorum must map pile names to node counts")
         self.static_quorum = {name: count // 2 + 1 for name, count in self.nodes_per_pile.items()}
@@ -251,7 +257,7 @@ class Topology:
         **kwargs,
     ) -> "Topology":
         piles = list(pile_names)
-        wanted = len(piles) * (1 + nodes_per_pile)
+        wanted = len(piles) * (1 + _node_count(nodes_per_pile))
         ports = _free_ports(wanted, kwargs.get("host", "127.0.0.1"))
         control = ports[:len(piles)]
         rest = ports[len(piles):]
@@ -268,7 +274,9 @@ class Topology:
         piles = data.get("piles", ["pile1", "pile2"])
         if not isinstance(piles, list) or not all(isinstance(x, str) for x in piles):
             raise TopologyError("piles must be a list of names")
-        nodes = data.get("per_pile") or data.get("nodes_per_pile", 3)
+        nodes = data.get("per_pile", {})
+        if nodes == {}:
+            nodes = data.get("nodes_per_pile", 3)
         timings = Timings()
         timings.update(data.get("timings") or {})
         policies = Policies()
@@ -361,8 +369,6 @@ class Topology:
         except (KeyError, IndexError, ValueError) as e:
             raise TopologyError("bad label_format %r: %s" % (self.label_format, e))
         for name, count in self.nodes_per_pile.items():
-            if count < 1:
-                raise TopologyError("pile %s needs at least one node" % name)
             if self.grpc_ports is None and count > self.port_stride:
                 raise TopologyError("pile %s has %d nodes, more than port_stride %d" % (name, count, self.port_stride))
             if count < 3:

@@ -2,16 +2,9 @@
 
 from __future__ import annotations
 
-import sys
 import unittest
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _paths import DASHBOARD, add_product_paths  # noqa: E402
-
-add_product_paths(DASHBOARD)
-
-from runner_footprint import (  # noqa: E402
+from runner_footprint import (
     enrich_resources_overlay,
     footprint_key_for_preset,
     mem_cpu_tiers_for,

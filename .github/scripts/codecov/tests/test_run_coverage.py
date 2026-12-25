@@ -16,11 +16,10 @@ import tempfile
 import unittest
 from unittest import mock
 
+import run_coverage as coverage
+
 CODECOV_DIR = Path(__file__).resolve().parent.parent
 GITHUB_DIR = CODECOV_DIR.parent.parent
-sys.path.insert(0, str(CODECOV_DIR))
-
-import run_coverage as coverage  # noqa: E402
 
 
 def successful_report() -> dict:

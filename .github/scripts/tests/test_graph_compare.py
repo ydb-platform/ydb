@@ -1,11 +1,7 @@
 import copy
-import sys
 import unittest
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from graph_compare import use_directory_outputs  # noqa: E402
+from graph_compare import use_directory_outputs
 
 
 class DirectoryOutputsTest(unittest.TestCase):

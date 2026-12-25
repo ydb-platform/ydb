@@ -1,24 +1,13 @@
 #!/usr/bin/env python3
 """Tests for the cold-start / incremental-resume logic in ``flaky_tests_history.py``.
 
-Run from ``.github/scripts/tests/mute``: ``python3 -m unittest discover -s tests``
-(running from the repo root shadows the installed ``ydb`` package).
+Run from the repository root: ./ya make -t .github/scripts/tests/mute/tests
 """
 import datetime
-import sys
 import unittest
-from pathlib import Path
 from unittest import mock
 
-_HERE = Path(__file__).resolve().parent
-_MUTE_DIR = _HERE.parent
-_TESTS_DIR = _MUTE_DIR.parent
-_SCRIPTS_DIR = _TESTS_DIR.parent
-for _p in (str(_TESTS_DIR), str(_SCRIPTS_DIR), str(_SCRIPTS_DIR / 'analytics')):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-
-import flaky_tests_history as fth  # noqa: E402
+import flaky_tests_history as fth
 
 
 class DetermineStartDateTest(unittest.TestCase):

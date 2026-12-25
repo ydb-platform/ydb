@@ -8,7 +8,6 @@ import hashlib
 import io
 import json
 import subprocess
-import sys
 import tempfile
 import unittest
 from decimal import Decimal
@@ -17,8 +16,7 @@ from unittest import mock
 
 from yaml import safe_load
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import check_patch_coverage as gate  # noqa: E402
+import check_patch_coverage as gate
 
 BASE = "a" * 40
 HEAD = "b" * 40

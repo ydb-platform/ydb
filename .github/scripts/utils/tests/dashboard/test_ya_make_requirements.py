@@ -1,29 +1,16 @@
 """
 Tests for ya_make_requirements: ya.make conditionals and effective split parsing.
 
-Run: python3 -m unittest discover -s .github/scripts/utils/tests -p 'test_*.py'
+Run: ./ya make -t .github/scripts/utils/tests/dashboard
 """
 
 from __future__ import annotations
 
-import importlib.util
 import tempfile
-import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _paths import TEST_METRICS  # noqa: E402
-
-_MODULE_PATH = TEST_METRICS / "ya_make_requirements.py"
-_SPEC = importlib.util.spec_from_file_location("ya_make_requirements", _MODULE_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-_ya_make_requirements = importlib.util.module_from_spec(_SPEC)
-sys.modules[_SPEC.name] = _ya_make_requirements
-_SPEC.loader.exec_module(_ya_make_requirements)
-
-_parse_active_attrs = _ya_make_requirements._parse_active_attrs
-get_requirements_for_suite = _ya_make_requirements.get_requirements_for_suite
+from ya_make_requirements import _parse_active_attrs, get_requirements_for_suite
 
 
 def test_sanitizer_conditional_requirements():

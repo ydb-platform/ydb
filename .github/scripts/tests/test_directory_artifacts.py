@@ -1,15 +1,12 @@
 """Verify that CI diagnostics consume directories without an intermediate test tar."""
 
 import json
-import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import transform_build_results  # noqa: E402
+import transform_build_results
 
 
 class DirectoryArtifactsTest(unittest.TestCase):

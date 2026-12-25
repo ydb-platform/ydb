@@ -4,16 +4,12 @@
 from __future__ import annotations
 
 import os
-import sys
 import unittest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "analytics"))
-
-from collector.schema import TTL_MINUTES  # noqa: E402
-from github_actions.export_runner_capacity import (  # noqa: E402
+from collector.schema import TTL_MINUTES
+from github_actions.export_runner_capacity import (
     IncompleteGitHubJobs,
     build_create_capacity_table_sql,
     build_snapshot_rows,

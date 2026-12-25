@@ -3,23 +3,17 @@
 from __future__ import annotations
 
 import ast
-import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _paths import TEST_METRICS, add_product_paths  # noqa: E402
-
-add_product_paths(TEST_METRICS)
-
-from html_embed import (  # noqa: E402
+from html_embed import (
     js_script_json,
     sanitize_for_json,
     strip_suggestion_hover_text,
     write_dashboard_data_json,
 )
 
-_DIR = TEST_METRICS
+_DIR = Path(__file__).resolve().parents[2] / "dashboard" / "test_metrics"
 
 
 class JsScriptJsonTest(unittest.TestCase):

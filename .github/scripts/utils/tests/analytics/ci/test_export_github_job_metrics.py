@@ -4,19 +4,15 @@
 from __future__ import annotations
 
 import os
-import sys
 import unittest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "analytics"))
-
-from github_actions import ci_metrics  # noqa: E402
-from github_actions import export_github_job_metrics  # noqa: E402
-from github_actions import state  # noqa: E402
-from github_actions.github_api import NotFound, RateLimitExhausted  # noqa: E402
-from github_actions.export_github_job_metrics import (  # noqa: E402
+from github_actions import ci_metrics
+from github_actions import export_github_job_metrics
+from github_actions import state
+from github_actions.github_api import NotFound, RateLimitExhausted
+from github_actions.export_github_job_metrics import (
     ATTEMPT_COMPLETE,
     DEFAULT_METRICS_WORKFLOWS,
     already_exported,
@@ -33,7 +29,7 @@ from github_actions.export_github_job_metrics import (  # noqa: E402
     selected_workflows,
     since_for_workflow,
 )
-from github_actions.github_api import format_rate_limit  # noqa: E402
+from github_actions.github_api import format_rate_limit
 
 
 class WorkflowNamesTest(unittest.TestCase):

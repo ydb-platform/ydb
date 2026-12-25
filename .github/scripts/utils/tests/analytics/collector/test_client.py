@@ -14,9 +14,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "analytics"))
-
-from collector import (  # noqa: E402
+from collector import (
     end,
     enrich,
     flush_file,
@@ -26,16 +24,16 @@ from collector import (  # noqa: E402
     start,
     track,
 )
-from collector.buffer import (  # noqa: E402
+from collector.buffer import (
     append_record,
     load_unsent_lines,
     read_pending_spans,
     split_jsonl,
     write_send_offset,
 )
-from collector.flush import classify_jsonl_lines  # noqa: E402
-from collector.spans import attach_context  # noqa: E402
-from collector.values import build_track_record, parse_datetime, parse_labels  # noqa: E402
+from collector.flush import classify_jsonl_lines
+from collector.spans import attach_context
+from collector.values import build_track_record, parse_datetime, parse_labels
 
 # json.dumps(ensure_ascii=False) writes these raw, and str.splitlines() treats
 # each of them as a line break.

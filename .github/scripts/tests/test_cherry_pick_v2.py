@@ -6,10 +6,7 @@ import os
 import subprocess
 import sys
 import unittest
-from pathlib import Path
 from unittest import mock
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
 # PyGithub is not bundled with ya. These tests use mock repositories and

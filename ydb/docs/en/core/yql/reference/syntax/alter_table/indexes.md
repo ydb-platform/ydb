@@ -297,7 +297,7 @@ ALTER TABLE `my_table` REBUILD INDEX `my_sync_index`;
 The [feature flag](../../../../reference/configuration/feature_flags.md#configuration) `enable_rebuild_global_sync_indexes` defaults to `false`. It controls whether the cluster accepts new `GLOBAL SYNC` rebuilds. An admitted rebuild can finish after the flag is disabled, including after a restart.
 
 1. Keep the flag set to `false` throughout the [rolling upgrade](../../../../devops/deployment-options/manual/update-executable.md#upgrade-order). Upgrade every node that can host a SchemeShard or DataShard tablet to a version that supports `GLOBAL SYNC` rebuild publication. Older DataShard binaries can apply the index path remap while leaving the replacement index in the `WriteOnly` state.
-2. Set the flag to `true` after the upgrade completes.
+2. Wait for any S3 and filesystem exports with index data that started before the cluster supported export schema snapshots to finish. Set the flag to `true` after the upgrade and these exports are complete.
 3. Before rolling back to a version without this support, set the flag to `false` in the cluster configuration and its overrides, and verify that the effective configuration disables it across the cluster. Keep the upgraded binaries running until every admitted `GLOBAL SYNC` rebuild reaches a terminal state. Use [`operation list buildindex`](../../../../reference/ydb-cli/operation-list.md) in each database and check all pages. The list includes other index builds. If you cannot identify the rebuilds by operation ID, wait until every listed operation has `ready: true`. Keep the flag disabled throughout the rollback.
 
 ## Deleting an index {#drop-index}

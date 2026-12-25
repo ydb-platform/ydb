@@ -337,8 +337,8 @@ class ValidateSnapshotTest(unittest.TestCase):
     def test_bad_snapshots_raise_value_error(self):
         bad = {
             "wrong number of piles": st([S, S, S]),
-            "primary out of range": st([S, S], primary=2),
-            "negative primary": st([S, S], primary=-1),
+            "primary out of range": st([S, S], primary=2, promoted=0),
+            "negative primary": st([S, S], primary=-1, promoted=0),
             "promoted out of range": st([S, S], promoted=5),
             "generation below one": st([S, S], generation=0),
             "sync of a pile that does not exist": st([S, S], sync={4: 2}),

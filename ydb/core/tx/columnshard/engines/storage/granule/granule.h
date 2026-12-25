@@ -433,6 +433,10 @@ public:
         }
     }
 
+    bool HasInsertedPortion(const ui64 portionId) const {
+        return InsertedPortionsById.contains(portionId);
+    }
+
     std::shared_ptr<TPortionInfo> GetPortionOptional(const ui64 portion, const bool committedOnly = true) const {
         if (auto it = Portions.find(portion); it != Portions.end()) {
             return it->second;

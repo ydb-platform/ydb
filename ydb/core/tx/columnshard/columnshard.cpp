@@ -6,6 +6,7 @@
 #include "engines/column_engine_logs.h"
 #include "engines/writer/buffer/actor2.h"
 #include "hooks/abstract/abstract.h"
+#include "maintenance/move_data/coordinator.h"
 #include "resource_subscriber/actor.h"
 #include "transactions/locks/read_finished.h"
 
@@ -56,6 +57,7 @@ void TColumnShard::CleanupActors(const TActorContext& ctx) {
     for (auto&& i : ActorsToStop) {
         ctx.Send(i, new TEvents::TEvPoisonPill);
     }
+    MoveDataCoordinator->Stop(ctx);
 
     StoragesManager->Stop();
     DataLocksManager->Stop();
@@ -117,6 +119,7 @@ void TColumnShard::TrySwitchToWork(const TActorContext& ctx) {
     AFL_VERIFY(!!StartInstant);
     Counters.GetCSCounters().Initialization.OnSwitchToWork(TMonotonic::Now() - *StartInstant, TMonotonic::Now() - CreateInstant);
     NYDBTest::TControllers::GetColumnShardController()->OnTabletInitCompleted(*this);
+    MoveDataCoordinator->OnAllPortionsLoaded(ctx);
 }
 
 void TColumnShard::OnActivateExecutor(const TActorContext& ctx) {
@@ -354,6 +357,7 @@ void TColumnShard::Handle(TEvPrivate::TEvPeriodicWakeup::TPtr& ev, const TActorC
         EnqueueBackgroundActivities();
         ctx.Schedule(PeriodicWakeupActivationPeriod, new TEvPrivate::TEvPeriodicWakeup());
     }
+    MoveDataCoordinator->OnShardWakeup();
 }
 
 void TColumnShard::Handle(NActors::TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx) {
@@ -369,7 +373,7 @@ void TColumnShard::Handle(NActors::TEvents::TEvWakeup::TPtr& ev, const TActorCon
     }
 }
 
-void TColumnShard::Handle(TEvMediatorTimecast::TEvRegisterTabletResult::TPtr& ev, const TActorContext&) {
+void TColumnShard::Handle(TEvMediatorTimecast::TEvRegisterTabletResult::TPtr& ev, const TActorContext& ctx) {
     const auto* msg = ev->Get();
     Y_ABORT_UNLESS(msg->TabletId == TabletID());
     MediatorTimeCastEntry = msg->Entry;
@@ -378,6 +382,7 @@ void TColumnShard::Handle(TEvMediatorTimecast::TEvRegisterTabletResult::TPtr& ev
         {"tabletId", TabletID()});
 
     RescheduleWaitingReads();
+    MoveDataCoordinator->OnMediatorTimeReady(ctx);
 }
 
 void TColumnShard::Handle(TEvMediatorTimecast::TEvNotifyPlanStep::TPtr& ev, const TActorContext&) {

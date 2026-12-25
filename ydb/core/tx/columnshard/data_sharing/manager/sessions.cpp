@@ -10,10 +10,22 @@
 
 namespace NKikimr::NOlap::NDataSharing {
 
+namespace {
+
+void EnsureDataSharingSupported() {
+    AFL_VERIFY(!HasAppData() || !AppDataVerified().FeatureFlags.GetEnableColumnshardMoveData())
+        ("reason", "data sharing is not supported with ColumnShard MoveData");
+}
+
+}   // namespace
+
 void TSessionsManager::Start(NColumnShard::TColumnShard& shard) const {
     YDB_LOG_CREATE_CONTEXT(
         {"sessions", "start"},
         {"tabletId", shard.TabletID()});
+    if (!SourceSessions.empty() || !DestSessions.empty()) {
+        EnsureDataSharingSupported();
+    }
     for (auto&& i : SourceSessions) {
         if (i.second->IsReadyForStarting()) {
             i.second->PrepareToStart(shard);
@@ -129,6 +141,7 @@ bool TSessionsManager::Load(NTable::TDatabase& database, const TColumnEngineForL
 
 std::unique_ptr<NTabletFlatExecutor::ITransaction> TSessionsManager::ProposeDestSession(
     NColumnShard::TColumnShard* self, const std::shared_ptr<TDestinationSession>& session) {
+    EnsureDataSharingSupported();
     AFL_VERIFY(session);
     return std::make_unique<TTxProposeFromInitiator>(self, session, DestSessions, "tx_propose_from_initiator");
 }
@@ -141,6 +154,7 @@ std::unique_ptr<NTabletFlatExecutor::ITransaction> TSessionsManager::ConfirmDest
 
 std::unique_ptr<NTabletFlatExecutor::ITransaction> TSessionsManager::InitializeSourceSession(
     NColumnShard::TColumnShard* self, const std::shared_ptr<TSourceSession>& session) {
+    EnsureDataSharingSupported();
     AFL_VERIFY(session);
     return std::make_unique<TTxStartToSource>(self, session, SourceSessions, "tx_start_to_source");
 }

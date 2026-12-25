@@ -20,13 +20,18 @@ void TChangesWithAppend::DoWriteIndexOnExecute(NColumnShard::TColumnShard* self,
         PortionsToRemove.ApplyOnExecute(self, context, *FetchedDataAccessors);
         PortionsToMove.ApplyOnExecute(self, context, *FetchedDataAccessors);
     }
-    const auto predRemoveDroppedTable = [self](const TWritePortionInfoWithBlobsResult& item) {
+    const auto predRemoveDroppedTable = [this, self](const TWritePortionInfoWithBlobsResult& item) {
         auto& portionInfo = item.GetPortionResult();
         if (!!self && !self->TablesManager.HasTable(portionInfo.GetPortionInfo().GetPathId(), false)) {
             YDB_LOG_WARN("",
                 {"event", "skip_inserted_data"},
                 {"reason", "table_removed"},
                 {"pathId", portionInfo.GetPortionInfo().GetPathId()});
+            // The successful write batch still records Keep for these blobs, but no portion will own them.
+            for (const auto& blob : item.GetBlobs()) {
+                BlobsAction.GetRemoving(blob.GetOperator()->GetStorageId())->DeclareRemove(static_cast<TTabletId>(self->TabletID()),
+                    blob.GetBlobIdVerified());
+            }
             return true;
         } else {
             return false;

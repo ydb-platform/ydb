@@ -31,14 +31,12 @@ inline std::shared_ptr<arrow::RecordBatch> MakePortionTestPKBatch(const ui64 sta
     return arrow::RecordBatch::Make(schema, 2, { array });
 }
 
-inline std::shared_ptr<TPortionInfo> MakeTestCompactedPortion(const TInternalPathId pathId, const ui64 portionId, const ui64 startKey,
-    const ui64 endKey, const ui32 recordsCount, const TSnapshot& appearanceSnapshot, const std::optional<TSnapshot>& removeSnapshot,
-    const TString& tierName = {}) {
+inline TPortionMetaConstructor MakeTestPortionMeta(const ui64 startKey, const ui64 endKey, const ui32 recordsCount,
+    const TSnapshot& appearanceSnapshot, const TString& tierName, bool compacted) {
     TString serialized = NArrow::SerializeBatchNoCompression(MakePortionTestPKBatch(startKey, endKey));
     TIndexInfo indexInfo = MakePortionTestIndexInfo();
 
     NKikimrTxColumnShard::TIndexPortionMeta metaProto;
-    metaProto.SetIsCompacted(true);
     metaProto.SetPrimaryKeyBorders(serialized);
     metaProto.MutableRecordSnapshotMin()->SetPlanStep(appearanceSnapshot.GetPlanStep());
     metaProto.MutableRecordSnapshotMin()->SetTxId(appearanceSnapshot.GetTxId());
@@ -53,22 +51,39 @@ inline std::shared_ptr<TPortionInfo> MakeTestCompactedPortion(const TInternalPat
     metaProto.SetIndexBlobBytes(0);
     metaProto.SetNumSlices(1);
     metaProto.SetTierName(tierName);
-    metaProto.MutableCompactedPortion()->MutableAppearanceSnapshot()->SetPlanStep(appearanceSnapshot.GetPlanStep());
-    metaProto.MutableCompactedPortion()->MutableAppearanceSnapshot()->SetTxId(appearanceSnapshot.GetTxId());
+    if (compacted) {
+        metaProto.SetIsCompacted(true);
+        metaProto.MutableCompactedPortion()->MutableAppearanceSnapshot()->SetPlanStep(appearanceSnapshot.GetPlanStep());
+        metaProto.MutableCompactedPortion()->MutableAppearanceSnapshot()->SetTxId(appearanceSnapshot.GetTxId());
+    }
 
     TPortionMetaConstructor metaConstructor;
     TFakeGroupSelector groupSelector;
     AFL_VERIFY(metaConstructor.LoadMetadata(metaProto, indexInfo, groupSelector));
+    return metaConstructor;
+}
 
+inline std::shared_ptr<TPortionInfo> MakeTestCompactedPortion(const TInternalPathId pathId, const ui64 portionId, const ui64 startKey,
+    const ui64 endKey, const ui32 recordsCount, const TSnapshot& appearanceSnapshot, const std::optional<TSnapshot>& removeSnapshot,
+    const TString& tierName = {}) {
     TCompactedPortionInfoConstructor constructor(pathId, portionId);
     constructor.SetSchemaVersion(1);
     constructor.SetAppearanceSnapshot(appearanceSnapshot);
-    constructor.MutableMeta() = metaConstructor;
+    constructor.MutableMeta() = MakeTestPortionMeta(startKey, endKey, recordsCount, appearanceSnapshot, tierName, true);
     if (removeSnapshot) {
         constructor.SetRemoveSnapshot(*removeSnapshot);
     }
 
     return constructor.Build();
+}
+
+inline std::shared_ptr<TWrittenPortionInfo> MakeTestUncommittedPortion(
+    const TInternalPathId pathId, const ui64 portionId, const ui32 recordsCount) {
+    TWrittenPortionInfoConstructor constructor(pathId, portionId);
+    constructor.SetSchemaVersion(1);
+    constructor.SetInsertWriteId(TInsertWriteId(portionId));
+    constructor.MutableMeta() = MakeTestPortionMeta(1, 2, recordsCount, TSnapshot(1, 1), {}, false);
+    return std::static_pointer_cast<TWrittenPortionInfo>(constructor.Build());
 }
 
 }   // namespace NKikimr::NOlap::NTest

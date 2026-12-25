@@ -48,6 +48,8 @@ private:
     std::optional<TString> TargetTierName;
     const TString CurrentTierName;
     std::optional<NActualizer::TRWAddress> RWAddress;
+    // MoveData rewrites blobs even when tier and schema stay the same.
+    bool ForcedMove = false;
 
 public:
     TPortionEvictionFeatures(const std::shared_ptr<ISnapshotSchema>& currentScheme, const std::shared_ptr<ISnapshotSchema>& targetScheme,
@@ -57,6 +59,14 @@ public:
         , CurrentTierName(currentTierName)
     {
         AFL_VERIFY(CurrentTierName);
+    }
+
+    bool GetForcedMove() const noexcept {
+        return ForcedMove;
+    }
+
+    void SetForcedMove() noexcept {
+        ForcedMove = true;
     }
 
     const TString& GetTargetTierName() const {
@@ -102,6 +112,9 @@ public:
             return true;
         }
         if (CurrentScheme->GetVersion() != TargetScheme->GetVersion()) {
+            return true;
+        }
+        if (ForcedMove) {
             return true;
         }
         AFL_VERIFY(false);

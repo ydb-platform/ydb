@@ -113,6 +113,19 @@ bool TUserTable::ResetTableSchemaVersion()
     return false;
 }
 
+bool TUserTable::CanInitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) const {
+    const auto* column = Columns.FindPtr(columnId);
+    if (!column || !column->IsStoredGenerated || !column->IsBuildInProgress
+        || (column->BuildIndexId && column->BuildIndexId != buildIndexId))
+    {
+        return false;
+    }
+
+    return !AnyOf(Columns, [&](const auto& entry) {
+        return entry.first != columnId && entry.second.MatchesActiveBuild(buildIndexId);
+    });
+}
+
 void TUserTable::InitiateGeneratedColumnBuild(ui32 columnId, ui64 buildIndexId) {
     Y_ENSURE(buildIndexId);
     auto& column = Columns.at(columnId);

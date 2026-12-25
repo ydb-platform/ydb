@@ -3661,6 +3661,38 @@ Y_UNIT_TEST(CompactExactRegexConjunctionProbe) {
     UNIT_ASSERT_LT(postingRows(both), postingRows(fullFoo));
 }
 
+Y_UNIT_TEST_TWIN(FulltextWildcardCaseSensitiveProbe, Compact) {
+    const auto oldMaxSegment = NDataShard::gFulltextMaxSegment;
+    Y_DEFER { NDataShard::gFulltextMaxSegment = oldMaxSegment; };
+    NDataShard::gFulltextMaxSegment = 128;
+
+    auto kikimr = KikimrWithCompact(Compact);
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db, true);
+    ExecOk(db, R"sql(
+        UPSERT INTO `/Root/Texts` (Key, Text, Data) VALUES
+            (1, "FOO bar"u, "no"u), (2, "foo bar"u, "no"u);
+    )sql");
+    AddIndexNGram(db, 3, 3, false, false, false, "whitespace", {.Lowercase = false});
+
+    const auto query = [&]() {
+        auto result = db.ExecuteQuery(R"sql(
+            SELECT Key FROM `/Root/Texts` VIEW fulltext_idx
+            WHERE FulltextMatch(Text, '%foo%bar%', 'Wildcard' AS Mode) ORDER BY Key;
+        )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        return result;
+    };
+
+    CompareYson("[[[2u]]]", FormatResultSetYson(query().GetResultSet(0)));
+
+    ExecOk(db, R"sql(
+        $tail = ListMap(ListFromRange(3ul, 8195ul), ($k) -> (AsStruct($k AS Key, "foo"u AS Text, "no"u AS Data)));
+        UPSERT INTO `/Root/Texts` SELECT * FROM AS_TABLE($tail);
+    )sql");
+    CompareYson("[[[2u]]]", FormatResultSetYson(query().GetResultSet(0)));
+}
+
 Y_UNIT_TEST(CompactRegexPostingWindowWithOnlineUpdates) {
     const auto oldSegment = NDataShard::gFulltextMaxSegment;
     const auto oldRead = GetDefaultReadSettings();

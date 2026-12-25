@@ -85,7 +85,7 @@ TExprNode::TPtr BuildRegexPostfilter(TExprContext& ctx, TPositionHandle pos, TEx
 }
 
 TExprNode::TPtr BuildWildcardPostfilter(TExprContext& ctx, TPositionHandle pos, TExprNode::TPtr pattern,
-    TExprNode::TPtr column)
+    TExprNode::TPtr column, bool caseSensitive)
 {
     auto patternExpr = ctx.Builder(pos)
         .Callable("Apply")
@@ -107,7 +107,7 @@ TExprNode::TPtr BuildWildcardPostfilter(TExprContext& ctx, TPositionHandle pos, 
                 .List(0)
                     .Atom(0, "CaseSensitive")
                     .Callable(1, "Bool")
-                        .Atom(0, "false", TNodeFlags::Default)
+                        .Atom(0, caseSensitive ? "true" : "false", TNodeFlags::Default)
                     .Seal()
                 .Seal()
             .Seal()
@@ -603,7 +603,8 @@ TFulltextRestrictions CollectFulltextConjuncts(const TExprBase& body, const TFul
         if (match->IsMatchQuery() && match->PatternMode != "REGEX") {
             auto postfilter = match->PatternMode.empty()
                 ? Build<TCoBool>(ctx, body.Pos()).Literal().Build("true").Done().Ptr()
-                : BuildWildcardPostfilter(ctx, body.Pos(), match->Query, match->Column);
+                : BuildWildcardPostfilter(ctx, body.Pos(), match->Query, match->Column,
+                    !matchContext.Analyzers->use_filter_lowercase());
             result.Replaces.emplace(match->Node.Get(), postfilter);
         }
 

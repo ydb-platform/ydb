@@ -129,42 +129,36 @@ public:
         return !HasExternalSources && !HasOlapTable && !HasDatashardSourceScan;
     }
 
-    bool TryPinSnapshotlessHnswSearch() {
+    const NKikimrTxDataShard::TKqpVectorSearchSettings* FindSnapshotlessHnswSearch() const {
         if (Request.IsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_STALE
                 || !AppData()->FeatureFlags.GetEnableHnswIndex()
-                || !ReadOnlyTx || GetSnapshot().IsValid() || !CanRunTasksLocally()) {
-            return false;
+                || !ReadOnlyTx || GetSnapshot().IsValid() || !CanRunTasksLocally()
+                || HasPersistentChannels || GetUserRequestContext()->IsStreamingQuery) {
+            return nullptr;
         }
 
         // A single covered, unprefixed search can defer the snapshot decision
         // until its read actor knows which posting shards it will read.
-        TTask* searchTask = nullptr;
-        for (auto& task : TasksGraph.GetTasks()) {
+        const NKikimrTxDataShard::TKqpVectorSearchSettings* search = nullptr;
+        for (const auto& task : TasksGraph.GetTasks()) {
             if ((task.Meta.Reads && !task.Meta.Reads->empty()) || task.Meta.Writes) {
-                return false;
+                return nullptr;
             }
             for (const auto& input : task.Inputs) {
                 if (input.Type() == TTaskInputType::Source) {
-                    return false;
+                    return nullptr;
                 }
                 if (input.Transform) {
-                    const auto* search = input.Meta.VectorSearchSettings;
-                    if (searchTask || !search || !search->HasHnswEfSearch()
-                            || search->GetHasPrefix() || !search->GetPostingCovers()) {
-                        return false;
+                    const auto* settings = input.Meta.VectorSearchSettings;
+                    if (search || !settings || !settings->HasHnswEfSearch()
+                            || settings->GetHasPrefix() || !settings->GetPostingCovers()) {
+                        return nullptr;
                     }
-                    searchTask = &task;
+                    search = settings;
                 }
             }
         }
-        if (!searchTask) {
-            return false;
-        }
-
-        // During a rolling upgrade, a remote worker may lack the shared-snapshot
-        // fallback. Run this task directly on the same node as the executer.
-        searchTask->Meta.ExpectedNodeId = SelfId().NodeId();
-        return true;
+        return search;
     }
 
     bool ForceAcquireSnapshot() const {
@@ -174,8 +168,7 @@ public:
             !ImmediateTx &&
             !HasPersistentChannels &&
             !HasOlapTable &&
-            (!Database.empty() || AppData()->EnableMvccSnapshotWithLegacyDomainRoot) &&
-            !HnswSearchPinnedLocally
+            (!Database.empty() || AppData()->EnableMvccSnapshotWithLegacyDomainRoot)
         );
         YDB_LOG_ENSURE(!forceSnapshot || Request.IsolationLevel != NKqpProto::ISOLATION_LEVEL_READ_COMMITTED_RW);
 
@@ -246,9 +239,7 @@ public:
             // next, if snapshot is already defined, so in this case followers are not allowed.
             !GetSnapshot().IsValid() &&
             // ensure that followers are allowed only for read only transactions.
-            ReadOnlyTx &&
-            // if we are forced to acquire snapshot by some reason, so we cannot use followers.
-            !ForceAcquireSnapshot()
+            ReadOnlyTx
         );
     }
 
@@ -911,9 +902,7 @@ private:
         }
 
         ComputeTasks = std::move(computeTasks);
-
-        HnswSearchPinnedLocally = TryPinSnapshotlessHnswSearch();
-        TasksGraph.GetMeta().UseFollowers = GetUseFollowers();
+        TasksGraph.GetMeta().UseFollowers = GetUseFollowers() && !ForceAcquireSnapshot();
 
         // TODO: use coroutines here.
         if (Request.SaveQueryPhysicalGraph) {
@@ -1008,28 +997,29 @@ private:
     }
 
     void OnShardsResolve() {
+        if (const auto* search = FindSnapshotlessHnswSearch()) {
+            BuildPlanner();
+            // An older remote worker may lack the shared-snapshot fallback.
+            // Only defer the snapshot after admitting the query on this node.
+            if (Planner->TryReserveLocalCompute()) {
+                ContinueExecute();
+                return;
+            }
+
+            const auto& posting = search->GetPostingTable();
+            const auto& tableId = posting.GetTableId();
+            HnswSnapshotTable = TTableId(tableId.GetOwnerId(), tableId.GetTableId(), posting.GetSchemaVersion());
+            if (Database.empty()) {
+                Become(&TKqpDataExecuter::WaitSnapshotState);
+                NavigateSnapshotPath(*HnswSnapshotTable, /* databasePath */ false);
+            } else {
+                AcquireSnapshot(Database);
+            }
+            return;
+        }
+
         if (ForceAcquireSnapshot()) {
-            ExecuterStateSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::DataExecuterAcquireSnapshot,
-                ExecuterSpan.GetTraceId(), {
-                    .Name = "Acquire snapshot",
-                    .Phase = "Snapshot",
-                    .ActorType = "TKqpDataExecuter",
-                    .Component = "KqpExecuter.Prepare",
-                    .PeerActorType = "TLongTxService",
-                });
-            auto longTxService = NLongTxService::MakeLongTxServiceID(SelfId().NodeId());
-            Send(longTxService, NActors::NewEvent<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
-                Database, TableIdsForSnapshot, GetUserRequestContext()->SessionId),
-                0, 0, ExecuterStateSpan.GetTraceId());
-
-            YDB_LOG_TRACE("Create temporary mvcc snapshot, become WaitSnapshotState",
-                {"marker", "KQPDATA"},
-                {"actorId", SelfId()},
-                {"txId", TxId},
-                {"ctx", *GetUserRequestContext()},
-                {"traceId", TraceId()});
-            Become(&TKqpDataExecuter::WaitSnapshotState);
-
+            AcquireSnapshot(Database);
             return;
         }
 
@@ -1037,10 +1027,65 @@ private:
     }
 
 private:
+    void AcquireSnapshot(const TString& database) {
+        ExecuterStateSpan = MakeQueryPhaseTraceSpan(TWilsonKqp::DataExecuterAcquireSnapshot,
+            ExecuterSpan.GetTraceId(), {
+                .Name = "Acquire snapshot",
+                .Phase = "Snapshot",
+                .ActorType = "TKqpDataExecuter",
+                .Component = "KqpExecuter.Prepare",
+                .PeerActorType = "TLongTxService",
+            });
+        if (HnswSnapshotTable && !IsIn(TableIdsForSnapshot, *HnswSnapshotTable)) {
+            TableIdsForSnapshot.push_back(*HnswSnapshotTable);
+        }
+        Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()),
+            NActors::NewEvent<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
+                database, TableIdsForSnapshot, GetUserRequestContext()->SessionId),
+            0, 0, ExecuterStateSpan.GetTraceId());
+
+        YDB_LOG_TRACE("Create temporary mvcc snapshot, become WaitSnapshotState",
+            {"marker", "KQPDATA"},
+            {"actorId", SelfId()},
+            {"txId", TxId},
+            {"ctx", *GetUserRequestContext()},
+            {"traceId", TraceId()});
+        Become(&TKqpDataExecuter::WaitSnapshotState);
+    }
+
+    void NavigateSnapshotPath(const TTableId& id, bool databasePath) {
+        auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
+        request->DatabaseName = AppData()->DomainsInfo->GetDomain()->Name;
+        auto& entry = request->ResultSet.emplace_back();
+        entry.TableId = id;
+        entry.RequestType = NSchemeCache::TSchemeCacheNavigate::TEntry::ERequestType::ByTableId;
+        entry.Operation = databasePath ? NSchemeCache::TSchemeCacheNavigate::OpPath : NSchemeCache::TSchemeCacheNavigate::OpTable;
+        entry.RedirectRequired = false;
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request.release()), 0, databasePath);
+    }
+
+    void HandleSnapshotPath(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        const auto& request = *ev->Get()->Request;
+        const auto* entry = request.ResultSet.empty() ? nullptr : &request.ResultSet.front();
+        const bool databasePath = ev->Cookie;
+        if (request.ErrorCount || !entry || (databasePath ? entry->Path.empty() : !entry->DomainInfo)) {
+            NYql::TIssues issues;
+            issues.AddIssue("Cannot resolve the database for the HNSW posting read");
+            ReplyErrorAndDie(Ydb::StatusIds::SCHEME_ERROR, issues);
+            return;
+        }
+        if (databasePath) {
+            AcquireSnapshot(CanonizePath(entry->Path));
+        } else {
+            NavigateSnapshotPath(TTableId(entry->DomainInfo->DomainKey), /* databasePath */ true);
+        }
+    }
+
     STATEFN(WaitSnapshotState) {
         try {
             switch (ev->GetTypeRewrite()) {
                 hFunc(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult, Handle);
+                hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleSnapshotPath);
                 hFunc(TEvKqp::TEvAbortExecution, HandleAbortExecution);
                 hFunc(TEvKqpBuffer::TEvError, Handle);
                 IgnoreFunc(TEvents::TEvWakeup);
@@ -1084,6 +1129,9 @@ private:
         ExecuterStateSpan.EndOk();
 
         SetSnapshot(msg->Snapshot.Step, msg->Snapshot.TxId);
+        if (HnswSnapshotTable) {
+            HnswSnapshotHandle = std::move(msg->SnapshotHandle);
+        }
         ImmediateTx = true;
 
         ContinueExecute();
@@ -1223,6 +1271,7 @@ private:
             RunVectorWork(&TThis::StartVectorExecution);
             return;
         }
+        TasksGraph.GetMeta().UseFollowers = GetUseFollowers();
         OnEmptyResult();
 
         StartStreamingQueryActors();
@@ -1346,7 +1395,7 @@ private:
 
         Send(MakePipePerNodeCacheID(false), NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
 
-        if (GetUseFollowers()) {
+        if (TasksGraph.GetMeta().UseFollowers) {
             Send(MakePipePerNodeCacheID(true), NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
         }
 
@@ -1647,6 +1696,8 @@ private:
 
     TShardIdToTableInfoPtr ShardIdToTableInfo;
     TVector<NKikimr::TTableId> TableIdsForSnapshot;
+    std::optional<TTableId> HnswSnapshotTable;
+    TSnapshotHandle HnswSnapshotHandle;
 
     bool HasExternalSources = false;
     bool SecretSnapshotRequired = false;
@@ -1664,7 +1715,6 @@ private:
     TInstant LastPrepareReply;
 
     bool HasPersistentChannels = false;
-    bool HnswSearchPinnedLocally = false;
 
     TVector<ui64> ComputeTasks;
 

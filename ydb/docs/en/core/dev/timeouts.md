@@ -33,9 +33,13 @@ The client sends an HTTP/2 PING frame and waits for an acknowledgment. The peer 
 
 The Go SDK enables keepalive by default. After 10 seconds without receiving data on the connection, gRPC sends a PING. If it receives nothing from the server for another 10 seconds, gRPC closes the connection.
 
+{% cut "What happens if the connection breaks while the Go SDK reads query results" %}
+
 Suppose you set a one-minute query deadline and stream the results of `s.Query` inside the `db.Query().Do` callback. The network stops delivering packets just after the client receives the first batch of results. Reading the next batch may fail with an `Unavailable` error about 20 seconds later. If the connection fails with only 5 seconds left before the query deadline, the client may stop waiting before gRPC sends the PING. To apply the deadline when reading results, pass the same `ctx` with the deadline to `s.Query`, `NextResultSet`, and `NextRow`.
 
 With `query.WithIdempotent()`, the SDK may retry the operation if the callback returns `Unavailable`. On each retry, the SDK runs the entire callback again. This means you may process the same rows more than once. If the retry succeeds, `Do` returns `nil`.
+
+{% endcut %}
 
 Shorter intervals generate more traffic. If the PING timeout is too short, a temporary network delay can cause gRPC to close a healthy connection.
 
@@ -51,6 +55,8 @@ If the first query after an idle period fails, check whether a proxy closes idle
 
 {% cut "How to comply with a proxy's keepalive policy in the Go SDK" %}
 
+If the proxy terminates the client's HTTP/2 connection, a PING acknowledgment confirms only that the client can reach the proxy. The connection between the proxy and {{ ydb-short-name }} may still be broken.
+
 Suppose your proxy allows keepalive PINGs at most once a minute and only during active gRPC calls. Pass the following option to `ydb.Open` to meet these requirements and keep the 10-second timeout.
 
 ```go
@@ -63,7 +69,7 @@ ydb.With(config.WithGrpcOptions(grpc.WithKeepaliveParams(keepalive.ClientParamet
 
 With `PermitWithoutStream: false`, gRPC sends keepalive PINGs only during active calls. An open `AttachSession` stream for a pooled session counts as an active call even between SQL queries.
 
-If a call remains active and the network stops delivering packets, gRPC detects the failure about 70 seconds after the client last received data. With a one-minute deadline, the client stops waiting sooner.
+If a call remains active and the network stops delivering packets, gRPC detects the failure about 70 seconds after the client last received data. If the client received the last data on the connection during a query with a one-minute deadline, the deadline expires first. After an idle period, keepalive may detect the failure first.
 
 {% endcut %}
 

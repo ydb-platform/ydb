@@ -242,8 +242,10 @@ class Ipv6LoopbackTest(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(cluster.stop)
         await cluster.start()
         for own, peer in (("pile1", 1), ("pile2", 0)):
-            await wait_until(lambda own=own, peer=peer: cluster.inst(own).connected(peer),
-                             message="IPv6 peer heartbeat")
+            reach = cluster.inst(own).reach
+            # During startup a peer can appear connected before its first reply.
+            await wait_until(lambda reach=reach, peer=peer: peer in reach.last_ok and reach.connected(peer),
+                             message=f"IPv6 heartbeat from {own} to peer {peer}")
             status, state = await cluster.http(own, "GET", "/state")
             self.assertEqual(status, 200, state)
             self.assertEqual(state["pile"], own)

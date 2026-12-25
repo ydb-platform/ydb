@@ -60,8 +60,6 @@ static bool IsGeneratedBuildReplyOutOfPhase(const TIndexBuildInfo& buildInfo, TT
         case EState::Initiating:
             return txId != buildInfo.InitiateTxId;
         case EState::Applying:
-        case EState::Cancellation_Applying:
-        case EState::Rejection_Applying:
             return txId != buildInfo.ApplyTxId;
         case EState::Cancellation_DroppingColumns:
         case EState::Rejection_DroppingColumns:
@@ -3704,12 +3702,6 @@ public:
                 status = &buildInfo.DropColumnsTxStatus;
                 done = &buildInfo.DropColumnsTxDone;
                 break;
-            case TIndexBuildInfo::EState::Cancellation_Applying:
-            case TIndexBuildInfo::EState::Rejection_Applying:
-                id = &buildInfo.ApplyTxId;
-                status = &buildInfo.ApplyTxStatus;
-                done = &buildInfo.ApplyTxDone;
-                break;
             case TIndexBuildInfo::EState::Unlocking:
             case TIndexBuildInfo::EState::Cancellation_Unlocking:
             case TIndexBuildInfo::EState::Rejection_Unlocking:
@@ -3728,8 +3720,6 @@ public:
                 NIceDb::TNiceDb db(txc.DB);
                 if (id == &buildInfo.DropColumnsTxId) {
                     Self->PersistBuildIndexDropColumnsTx(db, buildInfo);
-                } else if (id == &buildInfo.ApplyTxId) {
-                    Self->PersistBuildIndexApplyTx(db, buildInfo);
                 } else {
                     Self->PersistBuildIndexUnlockTx(db, buildInfo);
                 }
@@ -3808,11 +3798,7 @@ public:
                     Self->PersistBuildIndexAddIssue(db, buildInfo,
                         "Generated column cleanup blocked: original table lock is missing; restore ownership before retrying");
                     *status = NKikimrScheme::StatusPreconditionFailed;
-                    if (id == &buildInfo.DropColumnsTxId) {
-                        Self->PersistBuildIndexDropColumnsTx(db, buildInfo);
-                    } else {
-                        Self->PersistBuildIndexApplyTx(db, buildInfo);
-                    }
+                    Self->PersistBuildIndexDropColumnsTx(db, buildInfo);
                     Progress(BuildId);
                     return true;
                 }
@@ -3832,8 +3818,6 @@ public:
                 NIceDb::TNiceDb db(txc.DB);
                 if (id == &buildInfo.DropColumnsTxId) {
                     Self->PersistBuildIndexDropColumnsTx(db, buildInfo);
-                } else if (id == &buildInfo.ApplyTxId) {
-                    Self->PersistBuildIndexApplyTx(db, buildInfo);
                 } else {
                     Self->PersistBuildIndexUnlockTx(db, buildInfo);
                 }
@@ -4385,7 +4369,10 @@ public:
             } else if (!buildInfo.DropColumnsTxDone) {
                 Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.DropColumnsTxId)));
             } else {
-                ChangeState(BuildId, TIndexBuildInfo::EState::Cancellation_Applying);
+                // DROP has already removed the snapshot-free generated build on every shard.
+                ChangeState(BuildId, buildInfo.IsBuildGeneratedColumn()
+                    ? TIndexBuildInfo::EState::Cancellation_Unlocking
+                    : TIndexBuildInfo::EState::Cancellation_Applying);
                 Progress(BuildId);
             }
             break;
@@ -4430,7 +4417,7 @@ public:
                 Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.DropColumnsTxId)));
             } else {
                 auto notApplied = !buildInfo.ApplyTxDone && buildInfo.ApplyTxStatus == NKikimrScheme::StatusSuccess;
-                if (buildInfo.InitiateTxDone && notApplied) {
+                if (!buildInfo.IsBuildGeneratedColumn() && buildInfo.InitiateTxDone && notApplied) {
                     ChangeState(BuildId, TIndexBuildInfo::EState::Rejection_Applying);
                 } else {
                     ChangeState(BuildId, TIndexBuildInfo::EState::Rejection_Unlocking);
@@ -5711,14 +5698,6 @@ public:
             ChangeState(buildInfo.Id, to);
         };
 
-        auto resetApplyTx = [&] (NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess) {
-            Self->TxIdToIndexBuilds.erase(txId);
-            buildInfo.ApplyTxId = InvalidTxId;
-            buildInfo.ApplyTxStatus = status;
-            buildInfo.ApplyTxDone = false;
-            Self->PersistBuildIndexApplyTx(db, buildInfo);
-        };
-
         auto rejectedProposal = [&] {
             switch (record.GetStatus()) {
             case NKikimrScheme::StatusPathDoesNotExist:
@@ -6010,9 +5989,6 @@ public:
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
                 if (buildInfo.IsBuildColumns()) {
                     ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_DroppingColumns);
-                    if (buildInfo.IsBuildGeneratedColumn() && buildInfo.InitiateTxDone && rejectedProposal()) {
-                        resetApplyTx();
-                    }
                 } else if (!buildInfo.RebuildIndexName.empty() && record.GetStatus() != NKikimrScheme::StatusAccepted) {
                     buildInfo.ApplyTxId = {};
                     buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
@@ -6029,27 +6005,11 @@ public:
         {
             Y_ENSURE(txId == buildInfo.ApplyTxId);
 
-            if (keepGeneratedFinalize()) {
-                Progress(BuildId);
-                return true;
-            }
             if (shouldRetry()) {
-                if (buildInfo.IsBuildGeneratedColumn()) {
-                    Self->TxIdToIndexBuilds.erase(txId);
-                }
                 buildInfo.ApplyTxId = InvalidTxId;
                 buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
                 buildInfo.ApplyTxDone = false;
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
-            } else if (buildInfo.IsBuildGeneratedColumn() && buildInfo.InitiateTxDone && rejectedProposal()) {
-                resetApplyTx(record.GetStatus());
-                if (!IsTransientGeneratedCleanupStatus(record.GetStatus())) {
-                    Self->PersistBuildIndexAddIssue(db, buildInfo, TStringBuilder()
-                        << "Generated column cancellation blocked: " << NKikimrScheme::EStatus_Name(record.GetStatus())
-                        << ": " << record.GetReason() << "; automatic recovery probes retain the table lock");
-                }
-                Progress(BuildId);
-                return true;
             } else {
                 buildInfo.ApplyTxStatus = record.GetStatus();
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
@@ -6122,27 +6082,11 @@ public:
         {
             Y_ENSURE(txId == buildInfo.ApplyTxId);
 
-            if (keepGeneratedFinalize()) {
-                Progress(BuildId);
-                return true;
-            }
             if (shouldRetry()) {
-                if (buildInfo.IsBuildGeneratedColumn()) {
-                    Self->TxIdToIndexBuilds.erase(txId);
-                }
                 buildInfo.ApplyTxId = InvalidTxId;
                 buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
                 buildInfo.ApplyTxDone = false;
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
-            } else if (buildInfo.IsBuildGeneratedColumn() && buildInfo.InitiateTxDone && rejectedProposal()) {
-                resetApplyTx(record.GetStatus());
-                if (!IsTransientGeneratedCleanupStatus(record.GetStatus())) {
-                    Self->PersistBuildIndexAddIssue(db, buildInfo, TStringBuilder()
-                        << "Generated column cancellation blocked: " << NKikimrScheme::EStatus_Name(record.GetStatus())
-                        << ": " << record.GetReason() << "; automatic recovery probes retain the table lock");
-                }
-                Progress(BuildId);
-                return true;
             } else {
                 buildInfo.ApplyTxStatus = record.GetStatus();
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
@@ -6247,8 +6191,6 @@ public:
         if (buildInfo.IsBuildGeneratedColumn() &&
             (buildInfo.State == TIndexBuildInfo::EState::Cancellation_DroppingColumns ||
              buildInfo.State == TIndexBuildInfo::EState::Rejection_DroppingColumns ||
-             buildInfo.State == TIndexBuildInfo::EState::Cancellation_Applying ||
-             buildInfo.State == TIndexBuildInfo::EState::Rejection_Applying ||
              buildInfo.State == TIndexBuildInfo::EState::Unlocking ||
              buildInfo.State == TIndexBuildInfo::EState::Cancellation_Unlocking ||
              buildInfo.State == TIndexBuildInfo::EState::Rejection_Unlocking))
@@ -6256,9 +6198,7 @@ public:
             const bool unlocking = buildInfo.State == TIndexBuildInfo::EState::Unlocking ||
                 buildInfo.State == TIndexBuildInfo::EState::Cancellation_Unlocking ||
                 buildInfo.State == TIndexBuildInfo::EState::Rejection_Unlocking;
-            const bool dropping = buildInfo.State == TIndexBuildInfo::EState::Cancellation_DroppingColumns ||
-                buildInfo.State == TIndexBuildInfo::EState::Rejection_DroppingColumns;
-            const auto currentId = unlocking ? buildInfo.UnlockTxId : dropping ? buildInfo.DropColumnsTxId : buildInfo.ApplyTxId;
+            const auto currentId = unlocking ? buildInfo.UnlockTxId : buildInfo.DropColumnsTxId;
             if (currentId != InvalidTxId) {
                 return true;
             }

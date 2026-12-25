@@ -7,6 +7,27 @@
 namespace NKikimr {
 namespace NDataShard {
 
+void TDataShard::CleanupBuildIndexScan(ui32 localTid, ui64 buildId, TTransactionContext& txc) {
+    // The shared scan slot may belong to another operation.
+    if (ScanManager.Has(buildId)) {
+        const auto* record = ScanManager.Get(buildId);
+        for (auto scanId : record->ScanIds) {
+            CancelScan(localTid, scanId);
+        }
+        ScanManager.Drop(buildId);
+    }
+
+    if (const auto* info = BuildIndexScanManager.GetScans().FindPtr(buildId)) {
+        NIceDb::TNiceDb db(txc.DB);
+        BuildIndexScanManager.PersistRemove(db, buildId, info->SeqNoGeneration, info->SeqNoRound);
+    }
+
+    // Clear any reply published by an earlier progress transaction at commit.
+    txc.DB.OnPersistent([this, buildId] {
+        PendingBuildIndexFinalResponses.erase(buildId);
+    });
+}
+
 class TFinalizeBuildIndexUnit : public TExecutionUnit {
     THolder<TEvChangeExchange::TEvRemoveSender> RemoveSender;
 
@@ -89,20 +110,7 @@ public:
         ui64 txId = params.GetSnapshotTxId();
         Y_ENSURE(step != 0 || columnId);
 
-        const ui64 buildIndexId = params.GetBuildIndexId();
-        auto& scanManager = DataShard.GetScanManager();
-        if (scanManager.Has(buildIndexId)) {
-            for (auto scanId : scanManager.Get(buildIndexId)->ScanIds) {
-                DataShard.CancelScan(tableInfo->LocalTid, scanId);
-            }
-            scanManager.Drop(buildIndexId);
-        }
-
-        const auto& scans = DataShard.GetBuildIndexScanManager().GetScans();
-        if (const auto* info = scans.FindPtr(buildIndexId)) {
-            DataShard.GetBuildIndexScanManager().PersistRemove(db, buildIndexId, info->SeqNoGeneration, info->SeqNoRound);
-        }
-        DataShard.ClearPendingBuildIndexFinalResponse(buildIndexId);
+        DataShard.CleanupBuildIndexScan(tableInfo->LocalTid, params.GetBuildIndexId(), txc);
 
         if (step) {
             const TSnapshotKey key(pathId, step, txId);

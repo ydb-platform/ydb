@@ -91,13 +91,17 @@ class ReplicaAtomicityTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "replica.json")
             replica = Replica(2, path)
-            replica.save()
-            before_state = replica.state.copy()
+            before_state = model.derive(replica.state, updates={1: model.Stored.DISCONNECTED})
+            replica.force(before_state, detached=False)
             with mock.patch("ydb.apps.bridge_skipper.ydbd_mock.lib.replica.os.replace",
                             side_effect=OSError("injected replace failure")):
                 with self.assertRaisesRegex(OSError, "injected replace failure"):
                     replica.reset(9)
             self.assertEqual(replica.state, before_state)
+
+            reloaded = Replica(2, path)
+            self.assertTrue(reloaded.load())
+            self.assertEqual(reloaded.state, before_state)
 
     def test_max_generation_survives_lower_force_and_reload(self):
         with tempfile.TemporaryDirectory() as root:

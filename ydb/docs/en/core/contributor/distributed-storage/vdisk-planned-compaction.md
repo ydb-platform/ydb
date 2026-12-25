@@ -2,7 +2,7 @@
 
 VDisk planned compaction helps YDB reclaim storage space effectively when a [PDisk](../../concepts/glossary.md#pdisk) is running low on free chunks. It prevents concurrent [compactions](../../concepts/glossary.md#compaction) on the [VDisks](../../concepts/glossary.md#vdisk) sharing that PDisk from consuming the remaining space with their output and leaving too little room to finish.
 
-The mechanism is enabled by default and operates automatically under space pressure. It selects space-reclaiming level compactions, runs them one at a time per PDisk, and reserves space for the selected compaction before writing. This page describes activation, thresholds, observable effects, and rollback.
+The mechanism is enabled by default and operates automatically under space pressure. It prioritizes level compactions by estimated space reclamation, runs them one at a time per PDisk, and reserves space for the selected compaction before writing. This page describes activation, thresholds, observable effects, and rollback.
 
 ## Activation and verification {#activation}
 
@@ -23,24 +23,30 @@ The `PDiskControls.CompactionAdmissionColor` immediate control sets the starting
 
 Hysteresis prevents frequent mode switches near the threshold. With the default setting, arbitration starts at `YELLOW` or worse, remains active at `LIGHT_YELLOW`, and stops when the effective color improves to `CYAN` or `GREEN`.
 
+With `CYAN`, arbitration starts at `CYAN` or worse, and hysteresis keeps it active even after the effective color returns to `GREEN`. Unlike `GREEN`, the `CYAN` setting does not start arbitration from an inactive state at `GREEN`.
+
 Outside arbitration, VDisks schedule level compactions independently. When pressure starts, compactions already in progress finish, and subsequent level compactions require PDisk permission. When pressure ends, VDisks return to independent scheduling, while a compaction already selected by PDisk finishes.
 
-## How space is reclaimed {#arbitration}
+## How candidates are selected {#arbitration}
 
-Each eligible VDisk estimates how many chunks its candidate compaction would require and how many it would free. PDisk selects a currently feasible candidate with the largest net space gain and grants one job permission to run. It repeats the choice after each job as the available work and space change.
+Each eligible VDisk estimates how many chunks its candidate compaction would require and how many it would free. PDisk selects a currently feasible candidate with the largest estimated net space gain and grants one job permission to run. It repeats the choice after each job as the available work and space change.
+
+Positive net gain is not required for selection. Space reclamation is therefore prioritized but not guaranteed: for example, rewriting live metadata SSTs during shredding can consume exactly as many chunks as it releases.
 
 Before writing, the selected VDisk calculates the required output space and reserves the chunks. If the reservation cannot be made, the job stops before writing, and PDisk retries as space or compaction work changes. Reserving output up front and serializing new jobs protect the remaining free space from concurrent temporary output.
 
 ## Observable effects and limitations {#effects}
 
-- Under sustained pressure, an individual VDisk can wait longer for level compaction because jobs on its PDisk run sequentially. This favors completing space-reclaiming work over starting multiple jobs that may exhaust the remaining space. Different PDisks still run their selected compactions concurrently.
-- As compactions complete, they release chunks and allow the effective space color to recover. Arbitration then disengages according to the hysteresis described above.
+- Under sustained pressure, an individual VDisk can wait longer for level compaction because jobs on its PDisk run sequentially. This favors completing work with the best estimated space gain over starting multiple jobs that may exhaust the remaining space. Different PDisks still run their selected compactions concurrently.
+- If completed compactions release enough chunks, the effective space color can recover. Arbitration then disengages according to the hysteresis described above.
 - Only level compaction of the `LogoBlobs`, `Blocks`, and `Barriers` indexes participates. Fresh compaction of recent write buffers continues independently, so this mechanism does not serialize the Fresh path. Level compaction is enabled by default; read-only VDisks and VDisks in donor mode do not participate because they do not run this work.
 - Planned output uses reserved exclusive chunks and does not allocate new Huge slots or [shared stripe chunks](../vdisk-space-report.md#stripe-heap). Data that an unplanned compaction might move to a new Huge slot can remain inline, which keeps output within the reservation.
 - The limit is one selected level compaction per PDisk, reflecting competition for that physical device's free chunks. It is not a cluster-wide or storage-group-wide limit.
 - Outside planned mode, `MaxActiveCompactionsPerPDisk` continues to limit level compactions through the existing token broker when configured. Under space pressure, PDisk permission replaces token acquisition for new planned jobs.
 
 ## Restart and rollback {#restart-rollback}
+
+If tight PDisk space colors are enabled, restore normal thresholds before disabling planned compaction or Fresh space projection (`enable_vdisk_fresh_space_projection`). Set `enable_tight_pdisk_space_colors: false` and restart the affected storage nodes first. Keep both safeguards enabled while tight thresholds remain active: disabling either one does not automatically restore conservative thresholds.
 
 PDisk and VDisk decide whether to participate at startup. To disable planned compaction, set `enable_vdisk_planned_compaction: false` and restart the affected storage nodes with a consistent configuration. This restores independent level-compaction scheduling.
 

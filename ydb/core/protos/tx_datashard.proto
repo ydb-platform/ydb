@@ -1177,6 +1177,8 @@ message TEvGetTableStats {
     optional uint64 HnswProbeRound = 7;
     optional bool HnswStartBuild = 10;
     optional bool HnswReleaseBuild = 11;
+    // Probe only this disabled stream before reverse mirroring.
+    optional NKikimrProto.TPathID CdcStreamPathId = 12;
 }
 
 message TEvGetTableStatsResult {
@@ -1199,6 +1201,7 @@ message TEvGetTableStatsResult {
     optional bool HnswBuildFinished = 17;
     optional string HnswFallbackReason = 18;
     optional bool HnswBuildReleased = 19;
+    optional bool CdcStreamDrained = 20;
 }
 
 message TEvPeriodicTableStats {

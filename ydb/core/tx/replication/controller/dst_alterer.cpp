@@ -10,6 +10,7 @@
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -17,9 +18,12 @@
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -29,6 +33,7 @@ using namespace NSchemeShard;
 
 enum class ECdcOperation {
     None,
+    WaitForDelivery,
     CompleteSetup,
     Detach,
 };
@@ -54,11 +59,12 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
     void DescribeDst(const TPathId& pathId) {
         auto request = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(pathId);
         request->Record.MutableOptions()->SetShowPrivateTable(Kind == TReplication::ETargetKind::CdcTopic);
-        Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), SchemeShardId));
+        request->Record.MutableOptions()->SetReturnRangeKey(false);
+        Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), SchemeShardId), 0, ++DescribeCookie);
     }
 
     void DescribeCdcTable() {
-        DescribeDst(DstPathId);
+        DescribeDst(CdcTableId);
         Become(&TThis::StateDescribeCdcTable);
     }
 
@@ -71,6 +77,10 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
     }
 
     void HandleCdcTable(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        if (ev->Cookie != DescribeCookie) {
+            return;
+        }
+
         const auto& record = ev->Get()->GetRecord();
         if (record.GetStatus() != NKikimrScheme::StatusSuccess) {
             return Error(record.GetStatus(), record.GetReason());
@@ -78,7 +88,7 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
 
         const auto& desc = record.GetPathDescription();
         const auto& self = desc.GetSelf();
-        if (!desc.HasTable() || TPathId(self.GetSchemeshardId(), self.GetPathId()) != DstPathId) {
+        if (!desc.HasTable() || TPathId(self.GetSchemeshardId(), self.GetPathId()) != CdcTableId) {
             return Error(NKikimrScheme::StatusPreconditionFailed, "CDC parent identity changed");
         }
 
@@ -104,9 +114,12 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
             return Error(NKikimrScheme::StatusPreconditionFailed, "CDC parent import is not complete");
         }
 
-        if (CdcOperation == ECdcOperation::CompleteSetup) {
+        if (CdcOperation != ECdcOperation::Detach) {
             if (detached) {
                 return Error(NKikimrScheme::StatusPreconditionFailed, "CDC setup parent is no longer a replica");
+            }
+            if (CdcOperation == ECdcOperation::WaitForDelivery) {
+                return CheckDelivery(desc);
             }
             return Success();
         }
@@ -115,6 +128,74 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
         }
 
         AlterTable(self.GetPathVersion());
+    }
+
+    void CheckDelivery(const NKikimrSchemeOp::TPathDescription& desc) {
+        if (!desc.TablePartitionsSize() || std::cmp_not_equal(desc.TablePartitionsSize(), desc.GetTable().GetPartitionCount())) {
+            return Retry();
+        }
+
+        DeliveryProgress = false;
+        Shards.clear();
+        Pending.clear();
+        for (const auto& partition : desc.GetTablePartitions()) {
+            Shards.push_back(partition.GetDatashardId());
+        }
+
+        Become(&TThis::StateCheckDelivery);
+        Schedule(RetryInterval, new TEvents::TEvWakeup(TxId));
+        RequestDeliveryStatus();
+    }
+
+    void RequestDeliveryStatus() {
+        constexpr size_t MaxInflight = 32;
+        while (!Shards.empty() && Pending.size() < MaxInflight) {
+            const auto shard = Shards.back();
+            Shards.pop_back();
+            Pending.insert(shard);
+
+            auto request = MakeHolder<TEvDataShard::TEvGetTableStats>(CdcTableId.LocalPathId);
+            CdcStreams.front().PathId.ToProto(request->Record.MutableCdcStreamPathId());
+            Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), shard, false), 0, TxId);
+        }
+    }
+
+    STATEFN(StateCheckDelivery) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvDataShard::TEvGetTableStatsResult, HandleDeliveryStatus);
+            hFunc(TEvents::TEvWakeup, HandleDeliveryTimeout);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void HandleDeliveryTimeout(TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->Get()->Tag != TxId) {
+            return;
+        }
+
+        // A full pass over a large table may take several intervals.
+        if (std::exchange(DeliveryProgress, false)) {
+            return Schedule(RetryInterval, new TEvents::TEvWakeup(TxId));
+        }
+        AllocateTxId();
+    }
+
+    void HandleDeliveryStatus(TEvDataShard::TEvGetTableStatsResult::TPtr& ev) {
+        const auto& result = ev->Get()->Record;
+        if (ev->Cookie != TxId || !Pending.erase(result.GetDatashardId())) {
+            return;
+        }
+
+        if (!result.GetCdcStreamDrained()) {
+            return Retry();
+        }
+
+        DeliveryProgress = true;
+        RequestDeliveryStatus();
+        if (Pending.empty()) {
+            DescribeTopic(false);
+        }
     }
 
     bool CheckCdcStreams(const NKikimrSchemeOp::TTableDescription& table, bool detached) const {
@@ -440,8 +521,14 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
         // Retired proposals and duplicate delivery failures cannot complete the
         // operation or schedule additional retries while the backoff is pending.
         switch (ev->GetTypeRewrite()) {
-            sFunc(TEvents::TEvWakeup, AllocateTxId);
+            hFunc(TEvents::TEvWakeup, HandleRetry);
             sFunc(TEvents::TEvPoison, PassAway);
+        }
+    }
+
+    void HandleRetry(TEvents::TEvWakeup::TPtr& ev) {
+        if (!ev->Get()->Tag) {
+            AllocateTxId();
         }
     }
 
@@ -490,6 +577,15 @@ public:
         , PartitionCount(partitionCount)
         , LogPrefix(CreateActorLogPrefix("DstAlterer", ReplicationId, TargetId))
     {
+    }
+
+    TDstAlterer(const TDstAltererSettings& settings, TTopicMirrorSettings&& topicMirror,
+            const NKikimrReplicationController::TCdcTarget& cdc)
+        : TDstAlterer(settings, std::move(topicMirror), false, 0)
+    {
+        CdcOperation = ECdcOperation::WaitForDelivery;
+        CdcTableId = TPathId::FromProto(cdc.GetTablePathId());
+        CdcStreams.push_back({TPathId::FromProto(cdc.GetStreamPathId()), false});
     }
 
     TDstAlterer(const TDstAltererSettings& settings, TVector<TCdcDetachStream>&& streams, ECdcOperation operation)
@@ -573,6 +669,10 @@ private:
     NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     ECdcOperation CdcOperation = ECdcOperation::None;
+    TPathId CdcTableId = DstPathId;
+    TVector<ui64> Shards;
+    THashSet<ui64> Pending;
+    bool DeliveryProgress = false;
     ui64 DescribeCookie = 0;
     bool CheckingTopicOwnership = false;
     TString AlterError;
@@ -607,7 +707,10 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
     if (IsTopicTarget(target->GetKind())) {
         TTopicMirrorSettings topicMirror(replication->GetConfig().GetSrcConnectionParams(),
             target->GetSrcPath(), target->GetStreamConsumerName());
-        if (target->GetKind() == TReplication::ETargetKind::CdcTopic) {
+        if (const auto* cdc = TTargetCdcTopic::Cast(target)) {
+            if (desiredState == TReplication::EState::Ready && IsSwitchover(replication->GetConfig())) {
+                return new TDstAlterer(settings, std::move(topicMirror), cdc->GetCdc());
+            }
             return new TDstAlterer(settings, std::move(topicMirror), false, 0);
         }
 

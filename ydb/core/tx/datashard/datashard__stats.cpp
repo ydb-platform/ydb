@@ -9,6 +9,7 @@
 #include <ydb/core/tablet_flat/flat_dbase_sz_env.h>
 #include "ydb/core/tablet_flat/shared_sausagecache.h"
 #include <ydb/core/protos/datashard_config.pb.h>
+#include <util/generic/algorithm.h>
 
 namespace NKikimr {
 namespace NDataShard {
@@ -298,6 +299,25 @@ public:
 
         Result = new TEvDataShard::TEvGetTableStatsResult(Self->TabletID(), Self->PathOwnerId, tableId);
         Result->Record.SetFollowerId(Self->FollowerId());
+        if (Ev->Get()->Record.HasCdcStreamPathId()) {
+            const auto streamId = TPathId::FromProto(Ev->Get()->Record.GetCdcStreamPathId());
+            const auto* table = Self->TableInfos.FindPtr(tableId);
+            const auto* stream = table ? (*table)->CdcStreams.FindPtr(streamId) : nullptr;
+            if (Self->IsFollower() || Self->State != TShardState::Ready) {
+                return true;
+            }
+            if (!stream || stream->State != NKikimrSchemeOp::ECdcStreamStateDisabled) {
+                return true;
+            }
+
+            // A split child must also wait for delivery from the previous shards.
+            const bool pending = AnyOf(Self->ChangesQueue, [&](const auto& item) {
+                return item.second.PathId == streamId;
+            });
+            Result->Record.SetCdcStreamDrained(!pending && Self->ReceiveActivationsFrom.empty());
+            return true;
+        }
+
         if (Ev->Get()->Record.HasHnswIndexBuildId()) {
             Result->Record.SetHnswIndexBuildId(Ev->Get()->Record.GetHnswIndexBuildId());
             Result->Record.SetHnswProbeRound(Ev->Get()->Record.GetHnswProbeRound());
@@ -521,7 +541,7 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        ctx.Send(Ev->Sender, Result.Release());
+        ctx.Send(Ev->Sender, Result.Release(), 0, Ev->Get()->Record.HasCdcStreamPathId() ? Ev->Cookie : 0);
     }
 
 private:

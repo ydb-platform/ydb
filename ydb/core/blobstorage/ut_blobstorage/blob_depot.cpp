@@ -325,6 +325,21 @@ void CheckReadFailure(EReadFailure failure) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(BlobDepot) {
+    Y_UNIT_TEST(HiveStartsWithFakeConfigDispatcher) {
+        TEnvironmentSetup env({.NodeCount = 1, .SetupHive = true, .UseFakeConfigDispatcher = true});
+        const auto hive = env.Runtime->GetDomainsInfo()->GetHive();
+        const auto expectHiveReady = [&] {
+            const auto edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
+            env.Runtime->SendToPipe(hive, edge, NActors::NewEvent<TEvHive::TEvRequestHiveInfo>(), 0,
+                TTestActorSystem::GetPipeConfigWithRetries());
+            UNIT_ASSERT(env.WaitForEdgeActorEvent<TEvHive::TEvResponseHiveInfo>(edge, true, env.Now() + TDuration::Seconds(10)));
+        };
+
+        expectHiveReady();
+        env.RebootTablet(hive);
+        expectHiveReady();
+    }
+
     Y_UNIT_TEST_TWIN(GetDeadline, holdResolve) {
         CheckReadFailure<TEvBlobStorage::TEvGet, TEvBlobStorage::TEvGetResult>(
             holdResolve ? EReadFailure::HeldResolve : EReadFailure::HeldRead);

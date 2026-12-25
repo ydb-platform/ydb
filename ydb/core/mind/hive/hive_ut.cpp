@@ -14163,7 +14163,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
     void CheckExternalPartitionInitialAssignment(bool restartHive) {
         using NHive::ETabletState;
         TTestBasicRuntime runtime(1, false);
-        Setup(runtime);
+        Setup(runtime, true, 1, [](TAppPrepare& app) {
+            app.HiveConfig.SetReassignRecoveryInflight(1);
+        });
         const ui64 hiveTablet = MakeDefaultHiveID();
         const ui64 owner = MakeTabletID(false, 1);
         const auto sender = runtime.AllocateEdgeActor();

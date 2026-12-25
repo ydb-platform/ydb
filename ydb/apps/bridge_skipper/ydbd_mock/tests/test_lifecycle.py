@@ -126,6 +126,61 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(issue.status, health.StatusFlag.BLUE)
             self.assertEqual(issue.message, "One ring has unavailable replicas")
 
+    async def test_unbridged_report_requires_admin_and_excludes_inventory_only_nodes(self):
+        cluster = await self.make(initial={"configured_piles": ["pile1"], "bridged": False},
+                                  policies=Policies(admin_token="admin", read_token="reader"))
+        stub = cluster.bridge(cluster.label("pile1"))
+        reader = (("x-ydb-auth-ticket", "reader"),)
+        admin = (("x-ydb-auth-ticket", "admin"),)
+        request = bridge.GetClusterStateRequest(include_unbridged_status=True, include_pile_connectivity=True)
+        plain = await stub.GetClusterState(bridge.GetClusterStateRequest(), metadata=reader, timeout=2)
+        self.assertEqual(plain.operation.status, model.NOT_FOUND)
+        denied = await stub.GetClusterState(request, metadata=reader, timeout=2)
+        self.assertEqual(denied.operation.status, model.UNAUTHORIZED)
+        cluster.inst("pile1").node_faults[1].down = True
+        response = await stub.GetClusterState(request, metadata=admin, timeout=2)
+        self.assertEqual(response.operation.status, model.SUCCESS)
+        result = operations.unpack(response.operation, bridge.GetClusterStateResult)
+        self.assertEqual(result, bridge.GetClusterStateResult(unbridged_status=bridge.UnbridgedStatus(
+            bridge_config_node_ids=[1, 3], unreported_static_node_ids=[2])))
+
+    async def test_unbridged_report_uses_reachable_peer_observations(self):
+        cluster = await self.make(initial={"bridged": False})
+        inst = cluster.inst("pile1")
+        cluster.inst("pile2").node_faults[0].down = True
+        await inst.heartbeat_once()
+        stub = cluster.bridge(cluster.label("pile1"))
+        request = bridge.GetClusterStateRequest(include_unbridged_status=True)
+
+        async def report():
+            response = await stub.GetClusterState(request, timeout=2)
+            self.assertEqual(response.operation.status, model.SUCCESS)
+            return operations.unpack(response.operation, bridge.GetClusterStateResult).unbridged_status
+
+        self.assertEqual(await report(), bridge.UnbridgedStatus(
+            bridge_config_node_ids=[1, 2, 3, 5, 6], unreported_static_node_ids=[4]))
+        inst.set_blocked([1])
+        self.assertEqual(await report(), bridge.UnbridgedStatus(
+            bridge_config_node_ids=[1, 2, 3], unreported_static_node_ids=[4, 5, 6]))
+
+    async def test_unbridged_report_preserves_read_policy_and_self_management_check(self):
+        cluster = await self.make(initial={"bridged": False}, policies=Policies(read_token="reader"))
+        stub = cluster.bridge(cluster.label("pile1"))
+        request = bridge.GetClusterStateRequest(include_unbridged_status=True)
+        self.assertEqual((await stub.GetClusterState(request, timeout=2)).operation.status, model.UNAUTHORIZED)
+        await self.control(cluster, "/topology", {"self_management": False})
+        response = await stub.GetClusterState(request, metadata=(("x-ydb-auth-ticket", "reader"),), timeout=2)
+        self.assertEqual(response.operation.status, model.UNSUPPORTED)
+
+    async def test_unbridged_flag_does_not_require_admin_for_bridge_snapshot(self):
+        cluster = await self.make(policies=Policies(admin_token="admin"))
+        stub = cluster.bridge(cluster.label("pile1"))
+        response = await stub.GetClusterState(bridge.GetClusterStateRequest(include_unbridged_status=True), timeout=2)
+        self.assertEqual(response.operation.status, model.SUCCESS)
+        result = operations.unpack(response.operation, bridge.GetClusterStateResult)
+        self.assertFalse(result.HasField("unbridged_status"))
+        self.assertTrue(result.pile_states)
+
     async def test_preconversion_and_same_generation_completion(self):
         cluster = await self.make(piles=3, initial={"configured_piles": ["pile1"], "bridged": False})
         stub = cluster.bridge(cluster.label("pile1"))

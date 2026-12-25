@@ -294,7 +294,92 @@ using namespace NYqlTests;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
 
-    
+    Y_UNIT_TEST(BroadcastDistinctSemiJoinKeys) {
+        NStat::TTestEnv env(1, 1, true, [](Tests::TServerSettings& settings) {
+            auto* config = settings.AppConfig->MutableTableServiceConfig();
+            config->SetEnableNewRBO(true);
+            config->SetEnableNewYqlParser(true);
+            config->SetDefaultLangVer(NYql::GetMaxLangVersion());
+            config->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+            config->SetEnableFallbackToYqlOptimizer(false);
+            config->SetEnableFallbackOnRowTables(false);
+            config->SetDefaultCostBasedOptimizationLevel(4);
+        });
+        const auto database = NStat::CreateDatabase(env, "Database");
+        TDriver driver(TDriverConfig().SetEndpoint(env.GetEndpoint()).SetDatabase(database)
+            .SetDiscoveryMode(EDiscoveryMode::Off));
+        TTableClient tables(driver);
+        auto created = tables.CreateSession().GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        auto session = created.GetSession();
+        const auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE a (id Int32 NOT NULL, k Int32, s String, PRIMARY KEY (id));
+            CREATE TABLE b (id Int32 NOT NULL, k Int32, s String, PRIMARY KEY (id)) WITH (PARTITION_AT_KEYS = (2));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+        const auto data = session.ExecuteDataQuery(R"(
+            UPSERT INTO a (id, k, s) VALUES (1, 7, 'red'), (2, 7, 'red'), (3, 8, 'blue'), (4, NULL, NULL);
+            UPSERT INTO b (id, k, s) VALUES (1, 7, 'red'), (2, 7, 'red'), (3, NULL, NULL);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(data.IsSuccess(), data.GetIssues().ToString());
+        NQuery::TQueryClient client(driver);
+        auto opened = client.GetSession().GetValueSync();
+        UNIT_ASSERT_C(opened.IsSuccess(), opened.GetIssues().ToString());
+        auto query = opened.GetSession();
+        // Vary the size seen by the cost model. The distinct count always comes from ANALYZE.
+        auto check = [&](TStringBuf clause, const TString& expected, bool distinct, TStringBuf settings = {},
+                         TStringBuf hints = "Rows(b # 1000000) Bytes(b # 8000000)") {
+            const TString sql = TStringBuilder() << settings << R"(
+                PRAGMA ydb.UseBlockHashJoin = 'false';
+                PRAGMA ydb.OptimizerHints = ')" << hints << R"(';
+                SELECT a.id FROM a AS a )" << clause << " ORDER BY a.id;";
+            const auto result = query.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), sql);
+            const TString plan{*result.GetStats()->GetPlan()};
+            const auto simplified = GetSimplifiedPlan(plan);
+            // Some residual predicates use an unrelated aggregate for a lookup.
+            const auto* broadcast = FindConnectionNode(simplified, "Broadcast");
+            const auto* aggregate = broadcast ? FindOperatorByStringField(*broadcast, "Name", "Aggregate") : nullptr;
+            UNIT_ASSERT_VALUES_EQUAL_C(aggregate != nullptr, distinct, sql << "\n" << plan);
+            if (distinct) {
+                UNIT_ASSERT_C(FindOperatorByStringField(simplified, "JoinAlgo", "Map"), plan);
+                UNIT_ASSERT_VALUES_EQUAL_C((*aggregate)["E-Rows"].GetDoubleSafe(), 2., plan);
+                UNIT_ASSERT_VALUES_EQUAL_C((*aggregate)["E-Size"].GetDoubleSafe(), 8., plan);
+                UNIT_ASSERT_C((*aggregate)["E-Cost"].GetDoubleSafe() > 0., plan);
+            }
+        };
+        check("LEFT SEMI JOIN b AS b ON b.k = a.k", "[[1];[2]]", false);
+        const auto analyzed = session.ExecuteSchemeQuery(TStringBuilder() << "ANALYZE `" << database << "/b`").GetValueSync();
+        UNIT_ASSERT_C(analyzed.IsSuccess(), analyzed.GetIssues().ToString());
+
+        constexpr TStringBuf semi = "LEFT SEMI JOIN b AS b ON a.k = b.k";
+        check(semi, "[[1];[2]]", true);
+        check(semi, "[[1];[2]]", true, "PRAGMA ydb.OptShuffleElimination = 'false';");
+        check(semi, "[[1];[2]]", true, "PRAGMA ydb.ShuffleEliminationJoinNumCutoff = '0';");
+        check("LEFT ONLY JOIN b AS b ON a.k = b.k", "[[3];[4]]", true);
+        check("WHERE EXISTS (SELECT 1 FROM b AS b WHERE a.k = b.k)", "[[1];[2]]", true);
+        check("WHERE NOT EXISTS (SELECT 1 FROM b AS b WHERE b.k = a.k)", "[[3];[4]]", true);
+
+        // Grouping can cost more than it saves. Two Int32 keys need eight
+        // bytes, and the broadcast limit is exclusive.
+        check(semi, "[[1];[2]]", false, {}, "Rows(b # 3) Bytes(b # 12)");
+        check(semi, "[[1];[2]]", false, "PRAGMA ydb.OptCBOConstsMapJoinMaxRightBytes = '8';");
+        check(semi, "[[1];[2]]", true, "PRAGMA ydb.OptCBOConstsMapJoinMaxRightBytes = '9';");
+        // Variable-width keys use the input's average width (four or eight bytes here).
+        constexpr TStringBuf byString = "LEFT SEMI JOIN b AS b ON a.s = b.s";
+        check(byString, "[[1];[2]]", true, {}, "Rows(b # 1000000) Bytes(b # 4000000)");
+        check(byString, "[[1];[2]]", false, "PRAGMA ydb.OptCBOConstsMapJoinMaxRightBytes = '9';");
+
+        check("LEFT SEMI JOIN b AS b ON a.k = b.k AND a.id = b.id", "[[1];[2]]", false);
+        check("LEFT SEMI JOIN b AS b ON a.id = b.id", "[[1];[2];[3]]", false);
+        // The SQL frontend represents this NULL-safe comparison as a filter.
+        check("LEFT SEMI JOIN b AS b ON a.k IS NOT DISTINCT FROM b.k", "[[1];[2];[4]]", false);
+        check("LEFT SEMI JOIN b AS b ON a.k = b.k AND a.id > b.id", "[[2]]", false);
+        check("INNER JOIN b AS b ON a.k = b.k", "[[1];[1];[2];[2]]", false);
+    }
+
     Y_UNIT_TEST(PushConstantConditionOnJoinKeyBothSides) {
         TExplainPlanTestContext testContext;
         auto& session = testContext.GetSession();

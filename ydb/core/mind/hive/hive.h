@@ -161,6 +161,10 @@ struct TCompleteNotifications {
         SelfID = selfId;
     }
 
+    void Send(THolder<IEventHandle> event) {
+        Notifications.emplace_back(event.Release());
+    }
+
     void Send(const TActorId& recipient, IEventBase* ev, ui32 flags = 0, ui64 cookie = 0) {
         Y_ABORT_UNLESS(!!SelfID);
         Notifications.emplace_back(IEventHandle::Create(recipient, SelfID, ev, flags, cookie));

@@ -171,10 +171,7 @@ public:
     }
 
     void PostponeCreateTablet() {
-        THive::TPendingCreateTablet& pendingCreateTablet(Self->PendingCreateTablets[{OwnerId, OwnerIdx}]);
-        pendingCreateTablet.CreateTablet = RequestData; // TODO: consider std::move
-        pendingCreateTablet.Sender = Sender;
-        pendingCreateTablet.Cookie = Cookie;
+        Self->PendingCreateTablets[{OwnerId, OwnerIdx}].push_back({std::move(RequestData), Sender, Cookie});
     }
 
     void RequestFreeSequence() {
@@ -268,18 +265,17 @@ public:
                         ReplyToSender(NKikimrProto::ERROR);
                         return true;
                     }
-                    if (existingTabletType != TabletType || tablet->SeizedByChild) {
-                        if (tablet->SeizedByChild) {
-                            YDB_LOG_WARN("THive::TTxCreateTablet::Execute existing tablet seized by child, operation postponed",
-                                {"logPrefix", GetLogPrefix()},
-                                {"tabletInfo", tablet->ToString()});
-                            PostponeCreateTablet();
-                        } else {
-                            YDB_LOG_ERROR("THive::TTxCreateTablet::Execute existing tablet has different type",
-                                {"logPrefix", GetLogPrefix()},
-                                {"tabletInfo", tablet->ToString()});
-                            ReplyToSender(NKikimrProto::ERROR);
-                        }
+                    if (tablet->SeizedByChild || tablet->IsWaitingForParentRelease()) {
+                        // The parent needs the resolved ID to redirect owner/index-only requests after release.
+                        RequestData.SetTabletID(tabletId);
+                        PostponeCreateTablet();
+                        return true;
+                    }
+                    if (existingTabletType != TabletType) {
+                        YDB_LOG_ERROR("THive::TTxCreateTablet::Execute existing tablet has different type",
+                            {"logPrefix", GetLogPrefix()},
+                            {"tabletInfo", tablet->ToString()});
+                        ReplyToSender(NKikimrProto::ERROR);
                         return true;
                     }
                     YDB_LOG_DEBUG("THive::TTxCreateTablet::Execute updating existing tablet",
@@ -476,8 +472,6 @@ public:
                                                         NIceDb::TUpdate<Schema::Tablet::StoppedByTenant>(tablet.StoppedByTenant),
                                                         NIceDb::TUpdate<Schema::Tablet::IsBackup>(tablet.IsBackup),
                                                         NIceDb::TUpdate<Schema::Tablet::ConfirmedStorageVersion>(tablet.ConfirmedStorageVersion));
-
-        Self->PendingCreateTablets.erase({OwnerId, OwnerIdx});
 
         if (TabletCategory.HasTabletCategoryID()) {
             TTabletCategoryInfo* tabletCategory = nullptr;

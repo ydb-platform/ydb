@@ -26,7 +26,18 @@ public:
         for (const NKikimrHive::TTabletInfo& protoTabletInfo : request.GetTablets()) {
             TTabletId tabletId = protoTabletInfo.GetTabletID();
             std::pair<ui64, ui64> owner(protoTabletInfo.GetTabletOwner().GetOwner(), protoTabletInfo.GetTabletOwner().GetOwnerIdx());
+            auto* existing = Self->FindTabletEvenInDeleting(tabletId);
+            if (existing ? existing->ParentReleaseState != EParentReleaseState::AwaitingReply
+                         : Self->Keeper.GetOwner(UniqPartFromTabletID(tabletId)) == Self->TabletID()) {
+                // Once release starts, even an uncommitted release supersedes this snapshot.
+                TabletIds.emplace_back(tabletId);
+                continue;
+            }
+            if (existing) {
+                Self->RemoveTabletChannelHistory(*existing, db);
+            }
             TLeaderTabletInfo& tablet = Self->GetTablet(tabletId);
+            tablet.ParentReleaseState = EParentReleaseState::AwaitingReply;
             // A repeated import must remove the previous resources before replacing tablet data.
             tablet.BecomeStopped(EHiveEventReason::Seized);
             tablet.SetType(protoTabletInfo.GetTabletType());
@@ -79,6 +90,7 @@ public:
                 }
             }
             tablet.BoundChannels.clear();
+            tablet.ChannelProfileNewGroup.reset();
             tablet.TabletStorageInfo.Reset(new TTabletStorageInfo(tablet.Id, tablet.Type));
             tablet.TabletStorageInfo->TenantPathId = tablet.GetTenant();
             tablet.TabletStorageInfo->Version = protoTabletInfo.GetTabletStorageVersion();
@@ -152,6 +164,9 @@ public:
                     channel.History.emplace_back(generation, groupId, timestamp, protoTabletChannelGen.GetVersion());
                 }
 
+                if (!channel.History.empty()) {
+                    Self->TabletCounters->Percentile()[NHive::COUNTER_TABLET_CHANNEL_HISTORY_SIZE].IncrementFor(channel.History.size());
+                }
                 ++channelId;
             }
 

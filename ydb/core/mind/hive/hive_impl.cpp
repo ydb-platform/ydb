@@ -548,7 +548,7 @@ static bool IsBackupPile(const TBridgeInfo::TPile& pile) {
     return !pile.IsFreeSlot && pile.Type == NKikimrBridge::BACKUP;
 }
 
-TVector<TTabletId> THive::UpdateStoragePool(TStoragePoolInfo& pool,
+std::unordered_set<TTabletId> THive::UpdateStoragePool(TStoragePoolInfo& pool,
         const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TGroupMetrics::TGroupParameters>& groups,
         ui64 replyRevision) {
     pool.RefreshRevision = replyRevision;
@@ -704,17 +704,19 @@ void THive::Handle(TEvPrivate::TEvBootTablets::TPtr&) {
         node->Ping();
     }
     ProcessNodePingQueue();
-    TVector<TTabletId> tabletsToReleaseFromParent;
+    TVector<TTabletId> tabletsToReleaseFromParent(DeletedTabletsAwaitingParentRelease.begin(), DeletedTabletsAwaitingParentRelease.end());
     TSideEffects sideEffects;
     sideEffects.Reset(SelfId());
     std::vector<TReassignOperation> reassigns;
     for (auto& tab : Tablets) {
         TLeaderTabletInfo& tablet = tab.second;
-        if (tablet.NeedToReleaseFromParent) {
-            YDB_LOG_DEBUG("Handle TEvPrivate::TEvBootTablets: need to release tablet from parent",
-                {"logPrefix", GetLogPrefix()},
-                {"tabletId", tablet.Id});
-            tabletsToReleaseFromParent.push_back(tablet.Id);
+        if (tablet.IsWaitingForParentRelease()) {
+            if (tablet.ParentReleaseState == EParentReleaseState::AwaitingReply) {
+                YDB_LOG_DEBUG("Handle TEvPrivate::TEvBootTablets: need to release tablet from parent",
+                    {"logPrefix", GetLogPrefix()},
+                    {"tabletId", tablet.Id});
+                tabletsToReleaseFromParent.push_back(tablet.Id);
+            }
         } else if (tablet.IsReadyToBoot()) {
             tablet.InitiateBoot();
         } else if (tablet.IsReadyToAssignGroups()) {
@@ -5474,6 +5476,19 @@ bool THive::MoveDataInactiveGroups(TStoragePoolInfo& pool) {
         const std::vector<TStorageGroupId> groups(groupsToMove.begin(), groupsToMove.end());
         StartMoveDataActor(std::move(tabletsToMoveData), groups, SelfId(), 1, TStringBuilder() << "shrink pool " << pool.Name, std::make_unique<TShrinkPoolMoveDataCallback>(pool.Name), true);
         return true;
+    }
+}
+
+void THive::RemoveTabletChannelHistory(TLeaderTabletInfo& tablet, NIceDb::TNiceDb& db) {
+    auto& histogram = TabletCounters->Percentile()[NHive::COUNTER_TABLET_CHANNEL_HISTORY_SIZE];
+    for (const TTabletChannelInfo& channelInfo : tablet.TabletStorageInfo->Channels) {
+        if (!channelInfo.History.empty()) {
+            histogram.DecrementFor(channelInfo.History.size());
+        }
+        for (const TTabletChannelInfo::THistoryEntry& historyInfo : channelInfo.History) {
+            db.Table<Schema::TabletChannelGen>().Key(tablet.Id, channelInfo.Channel, historyInfo.FromGeneration).Delete();
+        }
+        db.Table<Schema::TabletChannel>().Key(tablet.Id, channelInfo.Channel).Delete();
     }
 }
 

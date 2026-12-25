@@ -537,6 +537,7 @@ protected:
     std::unique_ptr<TBalanceCounters> BalanceCounters;
     NKikimrHive::EMigrationState MigrationState = NKikimrHive::EMigrationState::MIGRATION_UNKNOWN;
     i32 MigrationProgress = 0;
+    std::unordered_set<TTabletId> DeletedTabletsAwaitingParentRelease;
     NKikimrHive::TEvSeizeTablets MigrationFilter;
     TBridgeInfo::TPtr BridgeInfo;
 
@@ -594,7 +595,9 @@ protected:
         ui64 Cookie;
     };
 
-    std::unordered_map<std::pair<ui64, ui64>, TPendingCreateTablet> PendingCreateTablets;
+    std::unordered_map<TOwnerIdxType::TValueType, TVector<TPendingCreateTablet>> PendingCreateTablets;
+    void RetryPendingCreates(const TOwnerIdxType::TValueType& owner, TCompleteNotifications& notifications);
+    void RejectPendingCreates(const TOwnerIdxType::TValueType& owner, NKikimrProto::EReplyStatus status, TCompleteNotifications& notifications);
     std::deque<THolder<IEventHandle>> PendingOperations;
 
     ui64 UpdateTabletMetricsInProgress = 0;
@@ -1422,7 +1425,7 @@ protected:
             const TMetrics& after,
             const TTabletInfo* tablet);
     static void DivideMetrics(TMetrics& metrics, ui64 divider);
-    TVector<TTabletId> UpdateStoragePool(TStoragePoolInfo& pool,
+    std::unordered_set<TTabletId> UpdateStoragePool(TStoragePoolInfo& pool,
         const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TGroupMetrics::TGroupParameters>& groups,
         ui64 replyRevision);
     void InitDefaultChannelBind(TChannelBind& bind);
@@ -1443,6 +1446,7 @@ protected:
     void StartShrinkPool(TStoragePoolInfo& pool);
     bool ReassignInactiveGroups(TStoragePoolInfo& pool);
     bool MoveDataInactiveGroups(TStoragePoolInfo& pool);
+    void RemoveTabletChannelHistory(TLeaderTabletInfo& tablet, NIceDb::TNiceDb& db);
     void CheckRemainingHistory(TStoragePoolInfo& pool);
 };
 

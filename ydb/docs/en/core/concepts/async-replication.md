@@ -92,7 +92,7 @@ With `INITIAL_SCAN = FALSE`, the initial data is transferred using server-side [
 
 Replication is created in the `PAUSED` state and prepares changefeeds without an initial scan. After all changefeeds are ready, the user creates a backup of the source tables and restores them on the target. Changes on the source accumulate in the changefeeds during the transfer. Replication creates empty target tables in the `WAITING_IMPORT` state for the import. The target starts applying changes only after the import and the switch to `STANDBY`.
 
-After the restore is complete, the user switches replication to `STANDBY` using [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md). The target checks the restored table schemas, attaches the tables as replica objects, and starts applying accumulated changes. Attached tables become read-only.
+After the restore is complete, the user switches replication to `STANDBY` using [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md). The target checks the restored table schemas, attaches the tables as replica objects, and starts applying accumulated changes. Attached tables remain read-only.
 
 To ensure data completeness, changefeeds must be ready before the backup is created, and accumulated records must remain available until their processing is acknowledged. The availability period is set with the [AVAILABILITY_PERIOD](#availability-period) parameter. For the procedure and checks, see the [guide to initial synchronization using backup and restore](../devops/async-replication-initial-sync.md).
 
@@ -165,7 +165,8 @@ For recommendations on grouping tables by application and consistency requiremen
 
   * [User topics](datamodel/topic.md) under the following conditions:
 
-    * Topic replication is enabled in the destination cluster configuration.
+    {% include [topic-replication-experimental-warning](../_includes/topic-replication-experimental-warning.md) %}
+
     * The [consistency level](#consistency-levels) is `ROW`.
     * When replication creates a new destination topic, all source partitions must be active, have consecutive IDs starting at zero, and have no parent or child partitions.
 

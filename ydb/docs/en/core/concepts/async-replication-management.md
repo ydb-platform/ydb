@@ -22,7 +22,7 @@ You cannot resume completed asynchronous replication.
 
 {% endnote %}
 
-To complete asynchronous replication, use the [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md) YQL expression.
+To complete asynchronous replication, use the [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md) YQL expression. After running the command, wait for the `done` field to replace `running` in the replication description and verify writes using the application account. See the [application cutover step](../recipes/async-replication/migration.md#cutover) for the checks.
 
 ## Dropping an Asynchronous Replication Instance {#drop}
 

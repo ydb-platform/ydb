@@ -22,7 +22,7 @@
 
 {% endnote %}
 
-Для завершения асинхронной репликации используйте выражение [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md).
+Для завершения асинхронной репликации используйте выражение [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md). После команды дождитесь поля `done` вместо `running` в описании репликации и проверьте запись от имени приложения. Порядок проверки приведён в [шаге переключения приложения](../recipes/async-replication/migration.md#cutover).
 
 ## Удаление асинхронной репликации {#drop}
 

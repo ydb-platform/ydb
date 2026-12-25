@@ -6,7 +6,7 @@ This article explains which operations are affected, how to configure the safegu
 
 ## How the safeguard works {#how-it-works}
 
-The [BlobStorage Controller](../../concepts/glossary.md#ds-controller) monitors [VDisk](../../concepts/glossary.md#vdisk) space colors, which represent disk space consumption. A [storage group](../../concepts/glossary.md#storage-group) takes the worst reported color of its participating VDisks. For Mirror-3-DC, VDisks in realms in the `EXCLUDED` or `RECOVERING` state do not participate. For Bridge, VDisks in suspended (`SUSPENDED`) piles and other group parts outside the data quorum used for writes do not participate. When every group in at least one pool associated with a database reaches the configured block color or worse, the safeguard blocks new data for that database.
+The [BlobStorage Controller](../../concepts/glossary.md#ds-controller) monitors [VDisk](../../concepts/glossary.md#vdisk) space colors, which represent disk space consumption. A [storage group](../../concepts/glossary.md#storage-group) takes the worst reported color of its participating VDisks. For Mirror-3-DC, only VDisks in realms in the `INCLUDED` state participate. For Bridge, VDisks in suspended (`SUSPENDED`) piles and other group parts outside the data quorum used for writes do not participate. When every group in at least one pool associated with a database reaches the configured block color or worse, the safeguard blocks new data for that database.
 
 The default thresholds use hysteresis, meaning that the threshold for restoring writes is lower than the threshold for blocking them. This prevents repeated blocking and unblocking when disk usage fluctuates around one threshold.
 

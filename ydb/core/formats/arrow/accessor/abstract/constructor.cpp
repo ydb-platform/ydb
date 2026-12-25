@@ -16,14 +16,13 @@ bool IConstructor::IsEqualWithSameTypeTo(const IConstructor& item) const {
 
 TConclusion<std::shared_ptr<IChunkedArray>> IConstructor::Reconstruct(
     const std::shared_ptr<IChunkedArray>& originalArray, const TChunkConstructionData& externalInfo) const {
-    YDB_LOG_VERIFY_OR_THROW(originalArray);
+    AFL_VERIFY(originalArray);
     auto result = DoConstruct(originalArray, externalInfo);
     if (result.IsFail()) {
         return result;
     }
-    YDB_LOG_VERIFY_OR_THROW(result.GetResult()->GetRecordsCount() == originalArray->GetRecordsCount(),
-        {"result", result.GetResult()->GetRecordsCount()},
-        {"original", originalArray->GetRecordsCount()});
+    AFL_VERIFY(result.GetResult()->GetRecordsCount() == originalArray->GetRecordsCount())("result", result.GetResult()->GetRecordsCount())(
+                                                          "original", originalArray->GetRecordsCount());
     return result;
 }
 

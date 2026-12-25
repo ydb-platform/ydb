@@ -1,11 +1,7 @@
 YQL_LIBRARY()
 
 PEERDIR(
-<<<<<<< HEAD
-=======
     contrib/libs/protobuf
-    ydb/library/conclusion/verify
->>>>>>> cb7afe16329 ([YDBBUGS-1580] Reconstruct actualized portion if settings changed. (#64759))
     contrib/libs/apache/arrow
     contrib/libs/apache/arrow_next
     ydb/library/conclusion

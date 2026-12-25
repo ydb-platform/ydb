@@ -66,17 +66,6 @@ public:
         AFL_VERIFY(originalArray);
         if (originalArray->GetType() == GetType()) {
             return originalArray;
-<<<<<<< HEAD
-        } else {
-            auto result = DoConstruct(originalArray, externalInfo);
-            if (result.IsFail()) {
-                return result;
-            }
-            AFL_VERIFY(result.GetResult()->GetRecordsCount() == originalArray->GetRecordsCount())("result", result.GetResult()->GetRecordsCount())(
-                                                      "original", originalArray->GetRecordsCount());
-            return result;
-=======
->>>>>>> cb7afe16329 ([YDBBUGS-1580] Reconstruct actualized portion if settings changed. (#64759))
         }
         return Reconstruct(originalArray, externalInfo);
     }

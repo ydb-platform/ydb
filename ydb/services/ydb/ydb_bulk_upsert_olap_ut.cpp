@@ -206,8 +206,9 @@ Y_UNIT_TEST_SUITE(YdbTableBulkUpsertOlap) {
         UNIT_ASSERT_EQUAL_C(invalid.GetStatus(), EStatus::SCHEME_ERROR, invalid.GetIssues().ToString());
     }
 
-    Y_UNIT_TEST(UpsertArrowTimestampTypes) {
+    Y_UNIT_TEST_TWIN(UpsertArrowTimestampTypes, Enabled) {
         auto config = GetAppConfig();
+        config.MutableColumnShardConfig()->SetEnableBulkUpsertValidation(Enabled);
         config.MutableColumnShardConfig()->SetBulkUpsertRequireAllColumns(false);
         TKikimrWithGrpcAndRootSchema server(config);
         TTestOlap::CreateTable(*server.ServerSettings);
@@ -245,8 +246,11 @@ Y_UNIT_TEST_SUITE(YdbTableBulkUpsertOlap) {
                         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected,
                             "empty=" << isEmpty << ", schema=" << withValue->ToString() << ", issues=" << result.GetIssues().ToString());
                         if (isEmpty && expected == EStatus::BAD_REQUEST) {
-                            const auto& invalidType = validKey ? valueType : keyType;
-                            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "timestamp[us] vs " + invalidType->ToString());
+                            // Temporal validation can report a bad unit before the exact type check sees a timezone mismatch.
+                            const auto issues = result.GetIssues().ToString();
+                            UNIT_ASSERT_STRING_CONTAINS(issues, "timestamp[us]");
+                            UNIT_ASSERT_C((!validKey && issues.find(keyType->ToString()) != std::string::npos) ||
+                                (!validValue && issues.find(valueType->ToString()) != std::string::npos), issues);
                         }
                     }
                 }

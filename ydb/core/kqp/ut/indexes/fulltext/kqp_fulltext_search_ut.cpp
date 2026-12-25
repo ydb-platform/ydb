@@ -3769,6 +3769,86 @@ Y_UNIT_TEST(CompactRegexPostingWindowWithOnlineUpdates) {
     }
 }
 
+Y_UNIT_TEST(CompactProbeFirstAckBounded) {
+    const auto oldMaxSegment = NDataShard::gFulltextMaxSegment;
+    const auto oldRead = GetDefaultReadSettings();
+    const auto oldAck = GetDefaultReadAckSettings();
+    Y_DEFER {
+        NDataShard::gFulltextMaxSegment = oldMaxSegment;
+        SetDefaultReadSettings(oldRead->Record);
+        SetDefaultReadAckSettings(oldAck->Record);
+    };
+    NDataShard::gFulltextMaxSegment = 128;
+
+    auto settings = TKikimrSettings().SetFeatureFlags(CompactRegexFlags()).SetUseRealThreads(false);
+    settings.AppConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+    settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
+    TKikimrRunner kikimr(settings);
+    auto db = kikimr.GetQueryClient();
+    auto& runtime = *kikimr.GetTestServer().GetRuntime();
+    kikimr.RunCall([&] {
+        CreateTexts(db, true);
+        ExecOk(db, R"sql(
+            $rows = ListMap(ListFromRange(1ul, 8193ul), ($k) -> (AsStruct($k AS Key, "foo bar"u AS Text)));
+            UPSERT INTO `/Root/Texts` SELECT * FROM AS_TABLE($rows);
+        )sql");
+        AddIndexNGram(db, 3, 3, false, false, false, "whitespace", {.Lowercase = false});
+    });
+    const auto posting = DescribeTable(&kikimr.GetTestServer(), runtime.AllocateEdgeActor(),
+        TStringBuilder() << "/Root/Texts/fulltext_idx/" << NTableIndex::ImplTable).GetPathDescription();
+    UNIT_ASSERT_VALUES_EQUAL(posting.GetTablePartitions().size(), 1);
+    SetDefaultIteratorQuotaSettings(32767, 1_MB);
+
+    TActorId source;
+    THashMap<ui64, TVector<ui32>> ackBytes;
+    TVector<ui32> initialBytes;
+    auto observer = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+        const auto* forward = ev->Get();
+        if (forward->TabletId != posting.GetTablePartitions(0).GetDatashardId()) {
+            return;
+        }
+        const auto* message = forward->Ev.Get();
+        if (message->Type() == TEvDataShard::TEvRead::EventType) {
+            const auto& read = static_cast<const TEvDataShard::TEvRead*>(message)->Record;
+            if (read.GetTableId().GetTableId() == posting.GetSelf().GetPathId()) {
+                if (!source) {
+                    source = ev->Sender;
+                }
+                initialBytes.push_back(read.GetMaxBytes());
+                ackBytes[read.GetReadId()];
+            }
+        } else if (message->Type() == TEvDataShard::TEvReadAck::EventType && ev->Sender == source) {
+            const auto& ack = static_cast<const TEvDataShard::TEvReadAck*>(message)->Record;
+            if (auto it = ackBytes.find(ack.GetReadId()); it != ackBytes.end()) {
+                it->second.push_back(ack.GetMaxBytes());
+            }
+        }
+    });
+    const auto result = kikimr.RunCall([&] {
+        return db.ExecuteQuery(R"sql(
+            SELECT COUNT(*) FROM `/Root/Texts` VIEW fulltext_idx
+            WHERE Text REGEXP 'foo' AND Text REGEXP 'bar';
+        )sql", NQuery::TTxControl::NoTx(), NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic))
+            .ExtractValueSync();
+    });
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    CompareYson("[[8192u]]", FormatResultSetYson(result.GetResultSet(0)));
+    UNIT_ASSERT(!initialBytes.empty());
+    for (ui32 bytes : initialBytes) {
+        UNIT_ASSERT_VALUES_EQUAL(bytes, 4_KB);
+    }
+    bool sawAck = false;
+    for (const auto& [readId, acks] : ackBytes) {
+        if (acks.empty()) {
+            continue;
+        }
+        sawAck = true;
+        // The first refill stays within the old 64 KiB initial regex window.
+        UNIT_ASSERT_VALUES_EQUAL(acks.front(), 64_KB);
+    }
+    UNIT_ASSERT(sawAck);
+}
+
 Y_UNIT_TEST(CompactRegexRarePostingCandidates) {
     const auto oldMaxSegment = NDataShard::gFulltextMaxSegment;
     Y_DEFER { NDataShard::gFulltextMaxSegment = oldMaxSegment; };

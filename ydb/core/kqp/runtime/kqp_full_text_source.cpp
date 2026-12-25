@@ -2267,6 +2267,7 @@ struct TReadInfo {
     ui64 LastSeqNo = 0;  // Last received sequence number (for flow control)
     ui32 MaxRows = 0;    // Quota to restore on ack; 0 = use default
     ui32 MaxBytes = 0;   // Quota to restore on ack; 0 = use default
+    ui32 FirstAckMaxBytes = 0; // Bound the first refill after a small probe sample
     bool PendingAck = false;
     bool RetryScheduled = false;
 };
@@ -2511,9 +2512,11 @@ public:
         if (readInfo.MaxRows) {
             request->Record.SetMaxRows(readInfo.MaxRows);
         }
-        if (readInfo.MaxBytes) {
-            request->Record.SetMaxBytes(readInfo.MaxBytes);
+        const ui32 ackMaxBytes = readInfo.FirstAckMaxBytes ? readInfo.FirstAckMaxBytes : readInfo.MaxBytes;
+        if (ackMaxBytes) {
+            request->Record.SetMaxBytes(ackMaxBytes);
         }
+        readInfo.FirstAckMaxBytes = 0;
         Counters->SentIteratorAcks->Inc();
         auto shardInfoIt = ReadsByShardId.find(shardId);
         if (shardInfoIt != ReadsByShardId.end()) {
@@ -2549,6 +2552,9 @@ public:
         readInfo.MaxBytes = record.GetMaxBytes();
         if (initialMaxBytes) {
             record.SetMaxBytes(std::min(initialMaxBytes, readInfo.MaxBytes));
+            if (initialMaxBytes == InitialProbePostingReadBytes) {
+                readInfo.FirstAckMaxBytes = std::min(readInfo.MaxBytes, InitialRegexPostingReadBytes);
+            }
         }
 
         YDB_LOG_DEBUG("Sending EvRead request from full text source",

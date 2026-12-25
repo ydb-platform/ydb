@@ -1,4 +1,4 @@
-# Removing storage groups from a database
+# Removing storage groups
 
 As a [database](../../concepts/glossary.md#database) evolves, it may end up with more [storage groups](../../concepts/glossary.md#storage-group) than it needs: for example, after data has been deleted, or after the database was temporarily expanded. Each storage group occupies [slots](../../concepts/glossary.md#slot) on [PDisks](../../concepts/glossary.md#pdisk), so unused groups keep cluster resources that could be given to other databases.
 
@@ -31,7 +31,7 @@ The duration of the process depends mostly on the amount of data stored in the r
 ## Limitations
 
 * At least one storage unit of each kind must remain in the database. A request that removes all storage units of a kind is rejected.
-* Storage units can only be removed from dedicated databases. Shared and serverless databases don't support this operation.
+* Storage units can only be removed from dedicated databases. Serverless databases don't support this operation.
 * You specify how many groups to remove. The system selects the groups automatically.
 * The remaining groups of the pool must have enough free space and throughput to accommodate the data moved from the removed groups.
 

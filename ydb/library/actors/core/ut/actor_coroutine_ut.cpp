@@ -13,6 +13,7 @@
 #include <util/string/cast.h>
 
 #include <cstdlib>
+#include <latch>
 
 using namespace NActors;
 
@@ -75,10 +76,8 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
     template <EChainCoroStackKind StackKind>
     class TChainCoroActor;
 
-    struct TChainCoroCompletion;
-
     template <EChainCoroStackKind StackKind>
-    IActor* CreateChainCoroActor(TChainCoroCompletion& completion, ui32 step, ui32 chainLength);
+    IActor* CreateChainCoroActor(std::latch& completion, ui32 step, ui32 chainLength);
 
     class TBasicResponderActor: public TActorBootstrapped<TBasicResponderActor> {
         TDeque<TActorId> RespondTo;
@@ -116,26 +115,6 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
 
     static constexpr ui32 ChainCoroStackSize = 64 * 1024;
 
-    struct TChainCoroCompletion {
-        explicit TChainCoroCompletion(ui32 chainCount) {
-            AtomicSet(RemainingChains, chainCount);
-        }
-
-        void CompleteChain() {
-            if (AtomicDecrement(RemainingChains) == 0) {
-                DoneEvent.Signal();
-            }
-        }
-
-        void Wait() {
-            DoneEvent.WaitI();
-        }
-
-    private:
-        TManualEvent DoneEvent;
-        TAtomic RemainingChains = 0;
-    };
-
     template <EChainCoroStackKind StackKind>
     struct TChainCoroStackArg;
 
@@ -157,12 +136,12 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
 
     template <EChainCoroStackKind StackKind>
     class TChainCoroActor: public TActorCoroImpl {
-        TChainCoroCompletion& Completion;
+        std::latch& Completion;
         const ui32 Step;
         const ui32 ChainLength;
 
     public:
-        TChainCoroActor(TChainCoroCompletion& completion, ui32 step, ui32 chainLength)
+        TChainCoroActor(std::latch& completion, ui32 step, ui32 chainLength)
             : TActorCoroImpl(TChainCoroStackArg<StackKind>::Create())
             , Completion(completion)
             , Step(step)
@@ -190,14 +169,12 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
             UNIT_ASSERT_VALUES_EQUAL(ev->Get<TEvChainMessageReceived>()->Step, nextStep);
             UNIT_ASSERT_C(ev->Sender == nextActor, "TEvChainMessageReceived sender mismatch");
 
-            if (nextStep == ChainLength) {
-                Completion.CompleteChain();
-            }
+            Completion.count_down();
         }
     };
 
     template <EChainCoroStackKind StackKind>
-    IActor* CreateChainCoroActor(TChainCoroCompletion& completion, ui32 step, ui32 chainLength) {
+    IActor* CreateChainCoroActor(std::latch& completion, ui32 step, ui32 chainLength) {
         return new TActorCoro(MakeHolder<TChainCoroActor<StackKind>>(completion, step, chainLength));
     }
 
@@ -372,14 +349,18 @@ Y_UNIT_TEST_SUITE(ActorCoro) {
         TActorSystem actorSystem(setup);
         actorSystem.Start();
 
-        TChainCoroCompletion completion(chainCount);
+        // On parallel executors the last link can finish before earlier actors
+        // receive their replies. Drain every acknowledgement before Stop().
+        const ui64 replies = ui64(chainCount) * chainLength;
+        UNIT_ASSERT(replies <= ui64(std::latch::max()));
+        std::latch completion(replies);
 
         THPTimer timer;
         timer.Reset();
         for (ui32 chain = 0; chain < chainCount; ++chain) {
             actorSystem.Register(CreateChainCoroActor<StackKind>(completion, 0, chainLength));
         }
-        completion.Wait();
+        completion.wait();
         const double elapsedUs = timer.Passed() * 1000000.0;
         const double perChainStepUs = elapsedUs / chainLength;
 

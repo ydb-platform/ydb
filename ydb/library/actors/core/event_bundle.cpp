@@ -4,7 +4,7 @@ namespace NActors {
     namespace NEventBundle {
         TAllocation* TAllocation::Allocate(size_t payloadSize, size_t alignment) {
             alignment = std::max(alignment, alignof(TAllocation));
-            const size_t offset = AlignOffset(PrefixSize, alignment);
+            const size_t offset = PayloadOffset(alignment);
             if (payloadSize > SIZE_MAX - offset) {
                 throw std::bad_alloc();
             }
@@ -63,7 +63,7 @@ namespace NActors {
             }
             const size_t alignment = size_t(1) << AlignmentShift;
             const size_t size = Size;
-            auto* memory = reinterpret_cast<std::byte*>(this) - (AlignOffset(PrefixSize, alignment) - PrefixSize);
+            auto* memory = reinterpret_cast<std::byte*>(this) - (PayloadOffset(alignment) - PrefixSize);
             this->~TAllocation();
             if (alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
                 ::operator delete(memory, size, std::align_val_t(alignment));

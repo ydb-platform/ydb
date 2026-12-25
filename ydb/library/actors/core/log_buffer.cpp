@@ -14,7 +14,7 @@ TLogBuffer::TLogBuffer(ILoggerMetrics &metrics, const NLog::TSettings &settings)
 
 size_t TLogBuffer::GetLogCostInBytes(NLog::TEvLog *log) const {
     // A detached log keeps its entire allocation until it leaves the buffer.
-    constexpr size_t prefix = NEventBundle::AlignOffset(NEventBundle::PrefixSize, alignof(NLog::TEvLog));
+    constexpr size_t prefix = NEventBundle::PayloadOffset(alignof(NLog::TEvLog));
     return sizeof(NLog::TEvLog) + log->Line.length() + (log->HasBundledStorage() ? prefix : 0);
 }
 

@@ -75,6 +75,10 @@ namespace NActors {
         static_assert(sizeof(IEventHandle) % alignof(TAllocation) == 0);
         inline constexpr size_t PrefixSize = sizeof(TAllocation) + sizeof(IEventHandle);
 
+        constexpr size_t PayloadOffset(size_t alignment) noexcept {
+            return AlignOffset(PrefixSize, alignment);
+        }
+
         inline std::unique_ptr<IEventHandle> Wrap(TBundledEventOptions&& options, IEventBase* event) {
             return IEventHandle::MakeUnique(options.Recipient, options.Sender, event, options.Flags,
                 options.Cookie, options.ForwardOnNondelivery, std::move(options.TraceId));

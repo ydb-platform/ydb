@@ -5,7 +5,7 @@ import unittest
 
 import grpc
 
-from ydb.apps.bridge_skipper.ydbd_mock.lib import lifecycle, model, operations
+from ydb.apps.bridge_skipper.ydbd_mock.lib import health, lifecycle, model, operations
 from ydb.apps.bridge_skipper.ydbd_mock.lib.cluster import PileInstance
 from ydb.apps.bridge_skipper.ydbd_mock.lib.peers import InMemoryNetwork
 from ydb.apps.bridge_skipper.ydbd_mock.lib.replica import Replica
@@ -86,6 +86,33 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         response = await cluster.bridge(cluster.label(pile)).GetClusterState(bridge.GetClusterStateRequest())
         self.assertEqual(response.operation.status, model.SUCCESS, response.operation.issues)
         return operations.unpack(response.operation, bridge.GetClusterStateResult)
+
+    async def test_self_check_ring_issues_acquire_pile_context_on_conversion(self):
+        cluster = await self.make(piles=3, initial={"configured_piles": ["pile1"], "bridged": False})
+        inst = cluster.inst("pile1")
+        inst.node_faults[2].down = True
+        node = inst.pile_info.nodes[0]
+        before = health.build(inst, node)
+        stub = cluster.bridge(cluster.label("pile1"))
+        response = await stub.ConvertToBridge(bridge.ConvertToBridgeRequest(), timeout=2)
+        self.assertEqual(response.operation.status, model.SUCCESS)
+        await wait_until(lambda: not inst.state.conversion_in_progress)
+        after = health.build(inst, node)
+
+        kinds = ["STATE_STORAGE", "SCHEME_BOARD", "BOARD"]
+        self.assertEqual(after.location.pile.name, "pile1")
+        self.assertCountEqual([i.type for i in after.issue_log], ["PILE_" + kind for kind in kinds])
+        for issue in after.issue_log:
+            self.assertEqual(issue.level, 2)
+            self.assertEqual(issue.location.compute.state_storage.pile.name, "pile1")
+        self.assertEqual(before.self_check_result, health.SelfCheck.DEGRADED)
+        self.assertEqual(before.location.pile.name, "pile1")
+        self.assertCountEqual([i.type for i in before.issue_log], kinds)
+        for issue in before.issue_log:
+            self.assertEqual(issue.level, 1)
+            self.assertFalse(issue.location.compute.state_storage.HasField("pile"))
+            self.assertEqual(issue.status, health.StatusFlag.BLUE)
+            self.assertEqual(issue.message, "One ring has unavailable replicas")
 
     async def test_preconversion_and_same_generation_completion(self):
         cluster = await self.make(piles=3, initial={"configured_piles": ["pile1"], "bridged": False})

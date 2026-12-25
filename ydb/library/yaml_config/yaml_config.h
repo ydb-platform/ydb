@@ -144,6 +144,12 @@ public:
         const NKikimrConfig::TAppConfig& config,
         std::vector<TString>& msg) const;
 
+    virtual EValidationResult ValidateStartupConfig(
+        const NKikimrConfig::TAppConfig& config,
+        std::vector<TString>& msg) const {
+        return ValidateConfig(config, msg);
+    }
+
     // Custom validators require the complete config unless they declare independent groups.
     virtual TVector<TVector<TString>> GetValidationDependencies() const {
         return {{"/"}};

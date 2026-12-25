@@ -39,6 +39,7 @@ namespace {
             NScheme::ESchemeEntryType::Topic,
             NScheme::ESchemeEntryType::CoordinationNode,
             NScheme::ESchemeEntryType::ExternalDataSource,
+            NScheme::ESchemeEntryType::ExternalTable,
         }, entry.Type);
     }
 

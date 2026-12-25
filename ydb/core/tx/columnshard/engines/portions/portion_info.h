@@ -428,6 +428,7 @@ public:
         return Meta.IndexKeyEndRef();
     }
 
+    virtual const TSnapshot& GetAppearanceSnapshotVerified() const = 0;
     virtual const TSnapshot& RecordSnapshotMin(const std::optional<TSnapshot>& snapshotDefault = std::nullopt) const = 0;
     virtual const TSnapshot& RecordSnapshotMax(const std::optional<TSnapshot>& snapshotDefault = std::nullopt) const = 0;
 

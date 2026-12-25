@@ -316,6 +316,18 @@ namespace NKikimr {
             GuidRecoveryId = TActorId();
             GuidRecovOutcome = std::make_unique<NSyncer::TOutcome>(std::move(ev->Get()->Outcome));
 
+            // Only the first run proves that the database hasn't replaced a lost one. DbBirthLsn can't tell this, as it is zero
+            // until the recovery finishes.
+            ui64 unfencedPeers = 0;
+            if (GuidRecovOutcome->Decision != EDecision::FirstRun) {
+                for (const auto& x : *SyncerData->Neighbors) {
+                    if (!x.Myself && x.Get().PeerSyncState.SyncState == TSyncState()) {
+                        unfencedPeers |= ui64(1) << x.OrderNumber;
+                    }
+                }
+            }
+            SyncerCtx->VCtx->SetUnfencedPeers(unfencedPeers);
+
             switch (GuidRecovOutcome->Decision) {
                 case EDecision::FirstRun:
                 case EDecision::Good:

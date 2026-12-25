@@ -160,7 +160,7 @@ public:
     void Bootstrap() {
         Become(&TResourcesWaiterActor::StateFunc);
 
-        Schedule(Settings_.HealthCheckTimeout, new NActors::TEvents::TEvWakeup());
+        Schedule(Settings_.HealthCheckTimeout, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
 
         HealthCheckStage_ = EHealthCheck::NodesCount;
         DoHealthCheck();
@@ -252,7 +252,7 @@ private:
     }
 
     void StartScriptQuery() {
-        auto event = MakeHolder<NKikimr::NKqp::TEvKqp::TEvScriptRequest>();
+        auto event = NActors::MakeEventUnique<NKikimr::NKqp::TEvKqp::TEvScriptRequest>();
         event->Record.SetUserToken(NACLib::TUserToken("", BUILTIN_ACL_ROOT, {}).SerializeAsString());
 
         auto request = event->Record.MutableRequest();
@@ -261,7 +261,7 @@ private:
         request->SetAction(NKikimrKqp::EQueryAction::QUERY_ACTION_EXECUTE);
         request->SetDatabase(Settings_.Database);
 
-        Send(NKikimr::NKqp::MakeKqpProxyID(SelfId().NodeId()), event.Release());
+        Send(NKikimr::NKqp::MakeKqpProxyID(SelfId().NodeId()), event.release());
     }
 
     void Retry(const TString& message, bool shortRetry) {
@@ -275,7 +275,7 @@ private:
                                                      << " " << message << CoutColors_.Default();
                 Cout << str << Endl;
             }
-            Schedule(*delay, new NActors::TEvents::TEvWakeup());
+            Schedule(*delay, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
         } else {
             FailTimeout();
         }
@@ -371,7 +371,7 @@ public:
             OpenPromise_.SetValue(SessionId_);
         }
 
-        Schedule(TDuration::Seconds(1), new NActors::TEvents::TEvWakeup());
+        Schedule(TDuration::Seconds(1), NActors::NewEvent<NActors::TEvents::TEvWakeup>());
     }
 
     void CloseSession() {

@@ -940,9 +940,9 @@ public:
             auto *mainKey = static_cast<const NPDisk::TMainKey*>(evControl.Cookie);
             Y_VERIFY_S(mainKey, PCtx->PDiskLogPrefix);
             MainKey = *mainKey;
-            StartPDiskThread();
             ControledStartResult = IEventHandle::CreateUnique(ev->Sender, SelfId(),
                     NActors::NewEvent<TEvYardControlResult>(NKikimrProto::OK, evControl.Cookie, TString{}));
+            StartPDiskThread();
             break;
         }
         default:

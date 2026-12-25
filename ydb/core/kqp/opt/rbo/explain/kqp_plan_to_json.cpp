@@ -95,8 +95,8 @@ bool IsReplicateOperator(const IOperator& op) {
     return op.Kind == EOperator::Replicate;
 }
 
-// Replicate ports only rebind IDs; explain shows the shared producer under each consumer.
-IOperator* SkipReplicatePorts(IOperator* op) {
+// Replicate outputs only rebind IDs; explain shows the shared producer under each consumer.
+IOperator* SkipReplicateOutputs(IOperator* op) {
     while (op->Kind == EOperator::Replicate) {
         op = CastOperator<TOpReplicate>(*op).GetReplicate().GetInput().Get();
     }
@@ -105,7 +105,7 @@ IOperator* SkipReplicatePorts(IOperator* op) {
 
 NJson::TJsonValue GetExplainJsonRec(IOperator* op, TExplainJsonContext& ctx) {
     const bool enableCompilerOptimizations = ctx.Explain.EnableCompilerOptimizations;
-    op = SkipReplicatePorts(op);
+    op = SkipReplicateOutputs(op);
     NJson::TJsonValue result;
     result["PlanNodeId"] = ctx.NextNodeId();
     result["Node Type"] = op->GetExplainName();

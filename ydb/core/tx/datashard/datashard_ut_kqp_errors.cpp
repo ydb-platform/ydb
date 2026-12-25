@@ -259,8 +259,8 @@ void TestProposeResultLost(TTestActorRuntime& runtime, TActorId client, const TS
                 if (ev->Sender.NodeId() == executer.NodeId()) {
                     ++droppedEvents;
                     // Cerr << "-- send undelivery to " << ev->Recipient << ", executer: " << executer << Endl;
-                    runtime.Send(new IEventHandle(executer, ev->Sender,
-                        new TEvPipeCache::TEvDeliveryProblem(msg->GetOrigin(), /* NotDelivered */ false)));
+                    runtime.Send(IEventHandle::Create(executer, ev->Sender,
+                        NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(msg->GetOrigin(), /* NotDelivered */ false)));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
             }
@@ -272,8 +272,8 @@ void TestProposeResultLost(TTestActorRuntime& runtime, TActorId client, const TS
                 if (ev->Sender.NodeId() == executer.NodeId()) {
                     ++droppedEvents;
                     // Cerr << "-- send undelivery to " << ev->Recipient << ", executer: " << executer << Endl;
-                    runtime.Send(new IEventHandle(executer, ev->Sender,
-                        new TEvPipeCache::TEvDeliveryProblem(msg->Record.GetOrigin(), /* NotDelivered */ false)));
+                    runtime.Send(IEventHandle::Create(executer, ev->Sender,
+                        NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(msg->Record.GetOrigin(), /* NotDelivered */ false)));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
             }

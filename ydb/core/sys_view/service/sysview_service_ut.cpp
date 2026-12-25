@@ -104,7 +104,7 @@ namespace NKikimr {
                         entry.DomainInfo = domainInfo;
                     }
 
-                    Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.Release()));
+                    Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(request)));
                 }
             };
 
@@ -132,16 +132,16 @@ namespace NKikimr {
                                                             NKikimrSysView::EDbCountersService service)
             {
                 auto stub = MakeIntrusive<TStubDetailedCounters>();
-                auto ev = MakeHolder<TEvSysView::TEvRegisterDbDetailedCounters>(Database, service, stub);
-                runtime.Send(new IEventHandle(serviceId, runtime.AllocateEdgeActor(), ev.Release()), 0, true);
+                runtime.Send(IEventHandle::Create(serviceId, runtime.AllocateEdgeActor(),
+                    NActors::NewEvent<TEvSysView::TEvRegisterDbDetailedCounters>(Database, service, stub)), 0, true);
                 return stub;
             }
 
             void UnregisterRole(TTestBasicRuntime& runtime, const TActorId& serviceId,
                                 NKikimrSysView::EDbCountersService service)
             {
-                auto ev = MakeHolder<TEvSysView::TEvUnregisterDbDetailedCounters>(Database, service);
-                runtime.Send(new IEventHandle(serviceId, runtime.AllocateEdgeActor(), ev.Release()), 0, true);
+                runtime.Send(IEventHandle::Create(serviceId, runtime.AllocateEdgeActor(),
+                    NActors::NewEvent<TEvSysView::TEvUnregisterDbDetailedCounters>(Database, service)), 0, true);
             }
 
             NKikimrSysView::TEvSendDbCountersRequest GrabRequest(TTestBasicRuntime& runtime, const TActorId& pipeCacheEdge) {
@@ -301,8 +301,8 @@ namespace NKikimr {
                 runtime.GetAppData().DomainsInfo->AddDomain(TDomainsInfo::TDomain::ConstructEmptyDomain("Root").Release());
 
                 for (auto service : {NKikimrSysView::TABLETS, NKikimrSysView::TABLETS_FOLLOWERS}) {
-                    runtime.Send(new IEventHandle(serviceId, runtime.AllocateEdgeActor(),
-                        new TEvSysView::TEvRegisterDbCounters(service, TPathId(1, 2), MakeIntrusive<TStubDbCounters>())),
+                    runtime.Send(IEventHandle::Create(serviceId, runtime.AllocateEdgeActor(),
+                        NActors::NewEvent<TEvSysView::TEvRegisterDbCounters>(service, TPathId(1, 2), MakeIntrusive<TStubDbCounters>())),
                         0, true);
                 }
 

@@ -113,7 +113,7 @@ void RunTokenatorIntegrationTest(TFederatedTestContext& ctx) {
                 "Host: oidcproxy.net\r\n"
                 "Cookie: yc_session=allowed_session_cookie;" + CreateNameSessionCookie(settings.ClientId) + "=" + Base64Encode("session_cookie") + "\r\n\r\n");
 
-    runtime.Send(new IEventHandle(target, edge, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(incomingRequest)));
+    runtime.Send(IEventHandle::Create(target, edge, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(incomingRequest)));
     TAutoPtr<IEventHandle> handle;
 
     auto outgoingRequestEv = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(handle);

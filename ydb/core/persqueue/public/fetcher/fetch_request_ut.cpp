@@ -685,7 +685,7 @@ Y_UNIT_TEST_SUITE(TFetchRequestTests) {
         // for quota this re-triggers RequestDataQuota; otherwise the wakeup is ignored safely.
         THolder<TEvPQ::TEvFetchResponse> ev;
         for (ui32 i = 0; i < 200 && !ev; ++i) {
-            runtime.Send(new IEventHandle(fetchId, fetchId, new TEvents::TEvWakeup(RlNoResourceTag)), 0, true);
+            runtime.Send(IEventHandle::Create(fetchId, fetchId, NActors::NewEvent<TEvents::TEvWakeup>(RlNoResourceTag)), 0, true);
             runtime.DispatchEvents(TDispatchOptions{}, TDuration::MilliSeconds(50));
             ev = runtime.GrabEdgeEvent<TEvPQ::TEvFetchResponse>(TDuration::MilliSeconds(1));
         }

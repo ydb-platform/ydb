@@ -266,9 +266,9 @@ message TFeatureFlags {
     optional bool EnableBlobIdInSectorChecksum = 236 [default = false];
     optional bool TransferInternalDataDecompression = 237 [default = false];
     optional bool EnableJsonIndex = 238 [default = true];
-    optional bool EnableSQSMigrationTopicCreation = 239 [default = false];
-    optional bool EnableSQSMigrationCompatibility = 240 [default = false];
-    optional bool EnableSQSMigrationFinished = 241 [default = false];
+    reserved 239; // EnableSQSMigrationTopicCreation
+    reserved 240; // EnableSQSMigrationCompatibility
+    reserved 241; // EnableSQSMigrationFinished
     optional bool EnablePDiskSpaceColorOverride = 242 [default = false];
     optional bool EnableSkipConflictCheckForTopicsInTransaction = 243 [default = false];
     // Split protocol control.
@@ -298,7 +298,7 @@ message TFeatureFlags {
     optional bool EnableNodeShutdownHints = 257 [default = true];
     optional bool EnableTopicPartitionSplitBasedOnMessages = 258 [default = false];
     reserved 259; // ForbidDiscoveryInnerDbPaths
-    optional bool EnableStreamingQueryDisposition = 260 [default = true];
+    optional bool EnableStreamingQueryDisposition = 260 [default = false];
     // Skip persisting partition rows that are not affected by a split/merge operation.
     optional bool EnableSplitMergePartialPersistence = 261 [default = true];
     optional bool EnableLocalMinMaxIndex = 262 [default = true];
@@ -373,7 +373,7 @@ message TFeatureFlags {
     // Offloads TEvDataShard::TEvPeriodicTableStats parsing to a dedicated aux actor to reduce
     // SchemeShard's single-threaded load.
     optional bool EnablePeriodicTableStatsParseOffload = 317 [default = false];
-    optional bool EnableTruncateColumnTable = 318 [default = false];
+    optional bool EnableTruncateColumnTable = 318 [default = true];
     optional bool EnableSuperLemmer = 319 [default = true];
     optional bool EnableImportInParquet = 320 [default = false];
     optional bool EnableS3Scheduling = 321 [default = false];
@@ -402,7 +402,7 @@ message TFeatureFlags {
     // still overrides the cyan permille; floors stay on while this flag is on.
     optional bool EnableTightPDiskSpaceColors = 333 [default = false, (RequireRestart) = true];
     optional bool CollectHourMetric = 334 [default = true];
-    optional bool EnableStreamingQueryReadFrom = 335 [default = false];
+    optional bool EnableStreamingQueryReadFrom = 335 [default = true];
     optional bool EnableIamDelegationSecrets = 336 [default = false]; // YDBFEATURES-144
     optional bool EnableStreamingQueryStateRecompute = 337 [default = false];
     // Enables CDC schema records for newly created asynchronous replication streams.
@@ -581,4 +581,8 @@ message TFeatureFlags {
     // Enable only after all KQP nodes understand TEvStartKqpTasksRequest.StagePrograms.
     // TODO(KIKIMR-27292): when all older readers get updated, remove the flag.
     optional bool EnableKqpStageProgramSharing = 444 [default = false];
+
+    // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
+    optional bool EnableCdcReplication = 445 [default = false];
+    optional bool EnableFederationDiscoveryReturnEmptySelfLocation = 446 [default = false];
 }

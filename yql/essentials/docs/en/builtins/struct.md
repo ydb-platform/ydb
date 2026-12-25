@@ -364,6 +364,8 @@ Arguments:
 2. `right` - second structure.
 3. `mergeLambda` - _(optional)_ function to merge fields with the same name (arguments: field name, `Optional` field value of the first struct, `Optional` field value of the second struct - arguments are `Nothing<T?>` in case of absence of the corresponding struct field). By default, if present, the first structure's field value is used; otherwise, the second one's value is used.
 
+Starting with 2026.03, the default merge keeps the left field's type and value even if the value is `NULL` or an empty optional. For earlier behavior and migration options, see [StructMergeFix](../syntax/pragma/global.md#structmergefix).
+
 #### Examples
 
 ```yql

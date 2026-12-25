@@ -160,8 +160,8 @@ private:
             const ui64 cookie = ++NextCookie;
             PathByCookie[cookie] = path;
 
-            Send(MakeStateStorageProxyID(), new TEvStateStorage::TEvResolveSchemeBoard(path), 0, cookie);
-            Schedule(DefaultTimeout, new TEvents::TEvWakeup(cookie));
+            Send(MakeStateStorageProxyID(), NActors::NewEvent<TEvStateStorage::TEvResolveSchemeBoard>(path), 0, cookie);
+            Schedule(DefaultTimeout, NActors::NewEvent<TEvents::TEvWakeup>(cookie));
 
             YDB_LOG_DEBUG("ProcessPaths",
                 {"path", path},
@@ -229,7 +229,7 @@ private:
             Send(SelectReplica(replicas), new TSchemeBoardMonEvents::TEvDescribeRequest(path), 0, cookie);
         }
 
-        Schedule(DefaultTimeout, new TEvents::TEvWakeup(cookie));
+        Schedule(DefaultTimeout, NActors::NewEvent<TEvents::TEvWakeup>(cookie));
     }
 
     static TActorId SelectReplica(const TVector<TActorId>& replicas) {
@@ -387,7 +387,7 @@ private:
             {"timeouts", Timeouts.size()},
             {"deliveryProblems", Undelivered.size()},
             {"emptyReplicaList", EmptyReplicaList.size()});
-        Send(Parent, new TSchemeBoardMonEvents::TEvBackupProgress(TotalPaths, ProcessedPaths));
+        Send(Parent, NActors::NewEvent<TSchemeBoardMonEvents::TEvBackupProgress>(TotalPaths, ProcessedPaths));
     }
 
     TMaybe<TString> BuildWarning() const {
@@ -408,12 +408,12 @@ private:
     }
 
     void ReplyError(const TString& error) {
-        Send(Parent, new TSchemeBoardMonEvents::TEvBackupResult(error, BuildWarning()));
+        Send(Parent, NActors::NewEvent<TSchemeBoardMonEvents::TEvBackupResult>(error, BuildWarning()));
         PassAway();
     }
 
     void ReplySuccess() {
-        Send(Parent, new TSchemeBoardMonEvents::TEvBackupResult(Nothing(), BuildWarning()));
+        Send(Parent, NActors::NewEvent<TSchemeBoardMonEvents::TEvBackupResult>(Nothing(), BuildWarning()));
         PassAway();
     }
 
@@ -556,16 +556,16 @@ private:
     }
 
     void SendProgressUpdate() {
-        Send(Parent, new TSchemeBoardMonEvents::TEvRestoreProgress(TotalPaths, ProcessedPaths));
+        Send(Parent, NActors::NewEvent<TSchemeBoardMonEvents::TEvRestoreProgress>(TotalPaths, ProcessedPaths));
     }
 
     void ReplyError(const TString& error) {
-        Send(Parent, new TSchemeBoardMonEvents::TEvRestoreResult(error));
+        Send(Parent, NActors::NewEvent<TSchemeBoardMonEvents::TEvRestoreResult>(error));
         PassAway();
     }
 
     void ReplySuccess() {
-        Send(Parent, new TSchemeBoardMonEvents::TEvRestoreResult());
+        Send(Parent, NActors::NewEvent<TSchemeBoardMonEvents::TEvRestoreResult>());
         PassAway();
     }
 

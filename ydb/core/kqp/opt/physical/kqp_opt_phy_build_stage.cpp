@@ -414,10 +414,10 @@ TExprBase KqpBuildReadTableVectorIndexStage(TExprBase node, TExprContext& ctx, c
     }
 
     TDqStageSettings searchStageSettings;
-    if (!hasPrefix && indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
+    if (!hasPrefix && (indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw || read.ScoreColumn().IsValid())
             && kqpCtx.Config->HNSWFuseTopSort.Get().GetOrElse(false)) {
         // The vector transform merges all selected posting shards into one
-        // stream, including full-range search. Make its single task explicit.
+        // stream. Make its single task explicit.
         searchStageSettings.SetPartitionMode(TDqStageSettings::EPartitionMode::Single);
     }
 

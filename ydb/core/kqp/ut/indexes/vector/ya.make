@@ -14,6 +14,7 @@ ENDIF()
 SRCS(
     kqp_indexes_vector_ut.cpp
     kqp_indexes_hnsw_ut.cpp
+    kqp_vector_execution_ut.cpp
 )
 
 PEERDIR(

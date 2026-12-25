@@ -46,9 +46,11 @@ namespace NKikimr::NKqp::NScheduler {
 
         namespace NDynamic {
             struct TTreeElement;
+            struct TMemoryDemandLeaf;
 
             class TQuery;
             class TPool;
+            class TDefaultPool;
             class TDatabase;
             class TRoot;
 
@@ -81,6 +83,9 @@ namespace NKikimr::NKqp::NScheduler {
     class TSchedulableReadFactory;
     using TSchedulableReadPtr = std::shared_ptr<TSchedulableRead>;
     using TSchedulableReadFactoryPtr = std::unique_ptr<TSchedulableReadFactory>;
+
+    class TSchedulableMemory;
+    using TSchedulableMemoryPtr = std::shared_ptr<TSchedulableMemory>;
 
     // These params are used when calculating delay for schedulable task, but are taken from the scheduler configuration.
     struct TDelayParams {

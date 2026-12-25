@@ -108,7 +108,7 @@ public:
         const TString cloudId = request.CloudId;
         const TString databaseId = GetPathLastComponent(request.Path);
 
-        auto forwardRequest = std::make_unique<TEvPrivate::TEvCreateDatabaseRequest>();
+        auto forwardRequest = NActors::MakeEventUnique<TEvPrivate::TEvCreateDatabaseRequest>();
         forwardRequest->Request.mutable_operation_params()->set_operation_mode(Ydb::Operations::OperationParams::SYNC);
         forwardRequest->Request.mutable_serverless_resources()->set_shared_database_path(request.BasePath);
         if (!folderId.empty()) {
@@ -123,8 +123,8 @@ public:
         forwardRequest->Request.set_path(request.Path);
         SetYdbRequestToken(*forwardRequest, CredentialsProvider->GetAuthInfo());
         forwardRequest->Headers.emplace(NYdb::YDB_DATABASE_HEADER, request.BasePath);
-        TEvPrivate::TEvCreateDatabaseRequest::TPtr forwardEvent = (NActors::TEventHandle<TEvPrivate::TEvCreateDatabaseRequest>*)new IEventHandle(
-            SelfId(), SelfId(), forwardRequest.release(), 0, Cookie);
+        auto forwardEvent = IEventHandle::Downcast<TEvPrivate::TEvCreateDatabaseRequest>(
+            IEventHandle::Create(SelfId(), SelfId(), forwardRequest.release(), 0, Cookie));
         TCmsGrpcClient::MakeCall<TCreateDatabaseGrpcRequest>(std::move(forwardEvent));
         Requests[Cookie++] = ev;
     }
@@ -145,7 +145,7 @@ public:
         }
         auto request = *requestPtr;
 
-        auto forwardResponse = std::make_unique<TEvYdbCompute::TEvCreateDatabaseResponse>();
+        auto forwardResponse = NActors::MakeEventUnique<TEvYdbCompute::TEvCreateDatabaseResponse>();
         if (!status.Ok() && status.GRpcStatusCode != grpc::StatusCode::ALREADY_EXISTS) {
             forwardResponse->Issues.AddIssue("GrpcCode: " + ToString(status.GRpcStatusCode));
             forwardResponse->Issues.AddIssue("Message: " + status.Msg);
@@ -179,7 +179,7 @@ public:
         auto request = it->second;
         ModifyPermissionsRequests.erase(it);
 
-        auto forwardResponse = std::make_unique<TEvYdbCompute::TEvCreateDatabaseResponse>();
+        auto forwardResponse = NActors::MakeEventUnique<TEvYdbCompute::TEvCreateDatabaseResponse>();
         if (!status.Ok()) {
             forwardResponse->Issues.AddIssue("GrpcCode: " + ToString(status.GRpcStatusCode));
             forwardResponse->Issues.AddIssue("Message: " + status.Msg);
@@ -205,12 +205,12 @@ public:
     }
 
     void Handle(TEvYdbCompute::TEvListDatabasesRequest::TPtr& ev) {
-        auto forwardRequest = std::make_unique<TEvPrivate::TEvListDatabasesRequest>();
+        auto forwardRequest = NActors::MakeEventUnique<TEvPrivate::TEvListDatabasesRequest>();
         SetYdbRequestToken(*forwardRequest, CredentialsProvider->GetAuthInfo());
         forwardRequest->Headers.emplace(NYdb::YDB_DATABASE_HEADER, ev->Get()->Database);
 
-        TEvPrivate::TEvListDatabasesRequest::TPtr forwardEvent = (NActors::TEventHandle<TEvPrivate::TEvListDatabasesRequest>*)new IEventHandle(
-            SelfId(), SelfId(), forwardRequest.release(), 0, Cookie);
+        auto forwardEvent = IEventHandle::Downcast<TEvPrivate::TEvListDatabasesRequest>(
+            IEventHandle::Create(SelfId(), SelfId(), forwardRequest.release(), 0, Cookie));
         TCmsGrpcClient::MakeCall<TListDatabasesGrpcRequest>(std::move(forwardEvent));
         Requests[Cookie++] = ev;
     }
@@ -234,7 +234,7 @@ public:
         }
         auto request = *requestPtr;
 
-        auto forwardResponse = std::make_unique<TEvYdbCompute::TEvListDatabasesResponse>();
+        auto forwardResponse = NActors::MakeEventUnique<TEvYdbCompute::TEvListDatabasesResponse>();
         if (!status.Ok()) {
             forwardResponse->Issues.AddIssue("GrpcCode: " + ToString(status.GRpcStatusCode));
             forwardResponse->Issues.AddIssue("Message: " + status.Msg);
@@ -265,13 +265,13 @@ private:
     void ModifyDatabasePermissions(TEvYdbCompute::TEvCreateDatabaseRequest::TPtr request) {
         const TString databaseId = GetPathLastComponent(request->Get()->Path);
         if (databaseId.empty()) {
-            auto forwardResponse = std::make_unique<TEvYdbCompute::TEvCreateDatabaseResponse>();
+            auto forwardResponse = NActors::MakeEventUnique<TEvYdbCompute::TEvCreateDatabaseResponse>();
             forwardResponse->Issues.AddIssue(TStringBuilder() << "Cannot get database_id from path: " << request->Get()->Path);
             Send(request->Sender, forwardResponse.release(), 0, request->Cookie);
             return;
         }
 
-        auto forwardRequest = std::make_unique<TEvPrivate::TEvModifyPermissionsRequest>();
+        auto forwardRequest = NActors::MakeEventUnique<TEvPrivate::TEvModifyPermissionsRequest>();
         forwardRequest->Request.mutable_operation_params()->set_operation_mode(Ydb::Operations::OperationParams::SYNC);
         forwardRequest->Request.set_path(request->Get()->Path);
 
@@ -280,9 +280,8 @@ private:
         grant->add_permission_names("ydb.generic.use");
 
         SetYdbRequestToken(*forwardRequest, CredentialsProvider->GetAuthInfo());
-        TEvPrivate::TEvModifyPermissionsRequest::TPtr forwardEvent =
-            (NActors::TEventHandle<TEvPrivate::TEvModifyPermissionsRequest>*)new IEventHandle(
-                SelfId(), SelfId(), forwardRequest.release(), 0, Cookie);
+        auto forwardEvent = IEventHandle::Downcast<TEvPrivate::TEvModifyPermissionsRequest>(
+            IEventHandle::Create(SelfId(), SelfId(), forwardRequest.release(), 0, Cookie));
         TSchemeGrpcClient::MakeCall<TModifyPermissionsGrpcRequest>(std::move(forwardEvent));
         ModifyPermissionsRequests[Cookie++] = request;
     }

@@ -99,6 +99,7 @@ public:
 
     /* Disable optimizer rules */
     NCommon::TConfSetting<bool, Static> OptDisableTopSort;
+    NCommon::TConfSetting<bool, Static> OptOrderedIndexLookupStream;
     NCommon::TConfSetting<bool, Static> OptDisableAutoIndexSelection;
     NCommon::TConfSetting<bool, Static> EnableAutoIndexSelectionForIndexLookupJoin;
     NCommon::TConfSetting<bool, Static> OptDisableSqlInToJoin;
@@ -186,6 +187,7 @@ public:
     NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinRightSidePow;
     NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinOutputMult;
     NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinOutputPow;
+    NCommon::TConfSetting<double, Static> OptCBOConstsMapJoinMaxRightBytes;
 
     NCommon::TConfSetting<double, Static> OptCBOConstsGraceJoinLeftSideMult;
     NCommon::TConfSetting<double, Static> OptCBOConstsGraceJoinLeftSidePow;

@@ -1005,6 +1005,37 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         });
     }
 
+    CUSTOM_UNIT_TEST(PDiskSchedulerFallbackWarning) {
+        TTestActorSystem runtime(1);
+        runtime.SetupNodeSubSystems = [](ui32, TActorSystemSetup* setup) {
+            setup->RegisterSubSystem<IPDiskSubsystem>(CreatePDiskSubsystem());
+        };
+        runtime.Start();
+        auto config = MakeIntrusive<TNodeWardenConfig>();
+        const auto wardenId = runtime.Register(CreateBSNodeWarden(config), 1);
+        UNIT_ASSERT(runtime.WrapInActorContext(wardenId, [&](IActor* actor) {
+            auto& warden = *dynamic_cast<NStorage::TNodeWarden*>(actor);
+            NKikimrBlobStorage::TNodeWardenServiceSet::TPDisk pdisk;
+            pdisk.SetNodeID(1);
+            pdisk.SetPDiskID(1);
+            pdisk.SetPDiskGuid(12345);
+            pdisk.SetPath("/unused-scheduler-config-test");
+            pdisk.MutablePDiskConfig()->SetLowReadWeight(0);
+            pdisk.MutablePDiskConfig()->SetDeviceInFlight(32);
+            TString warning;
+            auto result = warden.CreatePDiskConfig(pdisk, &warning);
+            UNIT_ASSERT_STRING_CONTAINS(warning, "LowReadWeight");
+            UNIT_ASSERT_VALUES_EQUAL(result->SchedulerCfg.LowReadWeight, LowWeightDefault);
+            UNIT_ASSERT_VALUES_EQUAL(result->DeviceInFlight, 32);
+
+            pdisk.MutablePDiskConfig()->SetLowReadWeight(42);
+            config->PDiskConfigOverlay.SetLowReadWeight(0);
+            result = warden.CreatePDiskConfig(pdisk, &warning);
+            UNIT_ASSERT_STRING_CONTAINS(warning, "PDiskConfigOverlay");
+            UNIT_ASSERT_VALUES_EQUAL(result->SchedulerCfg.LowReadWeight, 42);
+        }));
+    }
+
     CUSTOM_UNIT_TEST(PhysicalChunkSizeConfigPrecedence) {
         TTestActorSystem runtime(1);
         runtime.SetupNodeSubSystems = [](ui32, TActorSystemSetup* setup) {
@@ -5276,6 +5307,68 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
 
     Y_UNIT_TEST(GroupResolverNodeRetrySurvivesWallClockStepBack) {
         CheckGroupResolverClockStep(true);
+    }
+
+    void CheckGroupResolverReplies(bool duplicateIds) {
+        TTestActorSystem runtime(1);
+        runtime.Start();
+        const auto edge = runtime.AllocateEdgeActor(1);
+        runtime.RegisterService(MakeBlobStorageNodeWardenID(1), edge);
+        const auto nameservice = runtime.AllocateEdgeActor(1);
+        runtime.RegisterService(GetNameserviceActorId(), nameservice);
+
+        NStorage::TNodeWarden warden(MakeIntrusive<TNodeWardenConfig>());
+        const ui32 groupId = TGroupID(EGroupConfigurationType::Dynamic, 1, 100).GetRaw();
+        const auto resolverId = runtime.Register(warden.CreateGroupResolverActor(groupId), 1);
+        runtime.WaitForEdgeActorEvent<TEvInterconnect::TEvListNodes>(nameservice, false);
+        auto nodes = MakeIntrusive<TIntrusiveVector<TEvInterconnect::TNodeInfo>>();
+        nodes->emplace_back().NodeId = 1;
+        runtime.Send(IEventHandle::Create(resolverId, nameservice, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes)), 1);
+
+        auto reply = [&](std::optional<ui32> payloadGroupId) {
+            auto query = runtime.WaitForEdgeActorEvent({edge});
+            UNIT_ASSERT_VALUES_EQUAL(query->GetTypeRewrite(), TEvNodeWardenQueryGroupInfo::EventType);
+            UNIT_ASSERT_VALUES_EQUAL(query->Get<TEvNodeWardenQueryGroupInfo>()->Record.GetGroupId(), groupId);
+
+            auto* response = NActors::NewEvent<TEvNodeWardenGroupInfo>();
+            response->Record.AddStartedGroupIds(groupId);
+            if (duplicateIds) {
+                response->Record.AddStartedGroupIds(groupId);
+            }
+            if (payloadGroupId) {
+                auto* group = response->Record.MutableGroup();
+                group->SetGroupID(*payloadGroupId);
+                group->SetGroupGeneration(1);
+                group->SetErasureSpecies(TErasureType::ErasureNone);
+                auto* location = group->AddRings()->AddFailDomains()->AddVDiskLocations();
+                location->SetNodeID(1);
+                location->SetPDiskID(1);
+                location->SetVDiskSlotID(0);
+            }
+            runtime.Send(IEventHandle::Create(query->Sender, edge, response, 0, query->Cookie), 1);
+        };
+
+        if (duplicateIds) {
+            reply(std::nullopt);
+        } else {
+            reply(groupId + 1);
+        }
+        reply(groupId);
+
+        const auto update = runtime.WaitForEdgeActorEvent<TEvBlobStorage::TEvUpdateGroupInfo>(edge, false);
+        UNIT_ASSERT_VALUES_EQUAL(update->Get()->GroupId.GetRawId(), groupId);
+        UNIT_ASSERT_VALUES_EQUAL(update->Get()->GroupGeneration, 1);
+        UNIT_ASSERT(update->Get()->GroupInfo);
+        UNIT_ASSERT_VALUES_EQUAL(update->Get()->GroupInfo->GetGroupID(), groupId);
+        runtime.Stop();
+    }
+
+    Y_UNIT_TEST(GroupResolverIgnoresDuplicateStartedGroupIds) {
+        CheckGroupResolverReplies(true);
+    }
+
+    Y_UNIT_TEST(GroupResolverIgnoresMismatchedGroupInfo) {
+        CheckGroupResolverReplies(false);
     }
 
     Y_UNIT_TEST(TestUnknownStaticGroupPendingRequestsForwardedAfterConfig) {

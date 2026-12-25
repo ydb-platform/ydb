@@ -212,7 +212,7 @@ private:
             const auto runnerId = *PendingRequests.begin();
             PendingRequests.erase(runnerId);
 
-            Send(runnerId, new TEvQueryRunner::TEvContinueExecution(NewPromise()));
+            Send(runnerId, NActors::NewEvent<TEvQueryRunner::TEvContinueExecution>(NewPromise()));
             RunningRequests.insert(runnerId);
         }
     }
@@ -242,7 +242,7 @@ struct TFakeTicketParserActor: public TActor<TFakeTicketParserActor> {
         NACLib::TUserToken::TUserTokenInitFields args;
         args.UserSID = ev->Get()->Ticket;
         TIntrusivePtr<NACLib::TUserToken> userToken = MakeIntrusive<NACLib::TUserToken>(args);
-        Send(ev->Sender, new TEvTicketParser::TEvAuthorizeTicketResult(ev->Get()->Ticket, userToken));
+        Send(ev->Sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicketResult>(ev->Get()->Ticket, userToken));
     }
 };
 
@@ -698,7 +698,7 @@ private:
     std::unique_ptr<NKqp::TEvKqp::TEvQueryRequest> GetQueryRequest(const TString& query, const TQueryRunnerSettings& settings) const {
         UNIT_ASSERT_C(settings.PoolId_, "Query pool id is not specified");
 
-        auto event = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+        auto event = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
         event->Record.SetUserToken(NACLib::TUserToken("", settings.UserSID_, settings.GroupSIDs_).SerializeAsString());
 
         auto request = event->Record.MutableRequest();

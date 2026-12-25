@@ -4,23 +4,20 @@
 #include "params.h"
 #include "schema.h"
 
+#include "yql_result.h"
+
 #include <ydb/core/base/tablet_pipe.h>
-#include <ydb/core/client/minikql_compile/mkql_compile_service.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/ymq/base/constants.h>
 #include <ydb/core/ymq/base/limits.h>
 #include <ydb/core/ymq/queues/fifo/schema.h>
 #include <ydb/core/ymq/queues/std/schema.h>
 
-#include <ydb/public/lib/value/value.h>
-
 #include <util/generic/guid.h>
 #include <util/generic/utility.h>
 #include <util/string/ascii.h>
 #include <util/string/cast.h>
 #include <util/string/join.h>
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 
@@ -30,23 +27,14 @@ extern const TString RPS_QUOTA_NAME = "RPSQuota";
 namespace {
 
 static const char* const GetNextAtomicValueQuery = R"__(
-    (
-        (let counterTable '%1$s/.AtomicCounter)
-        (let counterRow '(
-            '('counter_key (Uint64 '0))))
-        (let counterSelect '(
-            'value))
-        (let counterRead
-            (SelectRow counterTable counterRow counterSelect))
-        (let newValue
-            (Add (Member counterRead 'value) (Uint64 '1)))
-        (let counterUpdate '(
-            '('value newValue)))
-        (return (Extend
-            (AsList (SetResult 'value newValue))
-            (AsList (UpdateRow counterTable counterRow counterUpdate))
-        ))
-    )
+--!syntax_v1
+UPDATE `%1$s/.AtomicCounter`
+SET value = value + 1
+WHERE counter_key = 0;
+
+SELECT value
+FROM `%1$s/.AtomicCounter`
+WHERE counter_key = 0;
 )__";
 
 static bool SuccessStatusCode(ui32 code) {
@@ -113,18 +101,6 @@ static void SetOnePartitionPerShardSettings(NKikimrSchemeOp::TTableDescription& 
 }
 
 } // namespace
-
-THolder<TEvTxUserProxy::TEvProposeTransaction>
-    MakeExecuteEvent(const TString& query)
-{
-    auto ev = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
-    auto* trans = ev->Record.MutableTransaction()->MutableMiniKQLTransaction();
-    trans->SetMode(NKikimrTxUserProxy::TMiniKQLTransaction::COMPILE_AND_EXEC);
-    trans->SetFlatMKQL(true);
-    trans->MutableProgram()->SetText(query);
-
-    return ev;
-}
 
 THolder<TEvTxUserProxy::TEvProposeTransaction>
     MakeCreateTableEvent(const TString& root,
@@ -319,15 +295,15 @@ void TCreateUserSchemaActor::Process() {
                 PassAway();
                 return;
             }
-            Register(new TMiniKqlExecutionActor(SelfId(), RequestId_, MakeMkDirRequest(TString(mainRoot), TString(sqsDirName)), false, TQueuePath(Root_, UserName_, TString()), GetTransactionCounters(UserCounters_)));
+            Register(new TSchemeExecutionActor(SelfId(), RequestId_, MakeMkDirRequest(TString(mainRoot), TString(sqsDirName)), false, TQueuePath(Root_, UserName_, TString()), GetTransactionCounters(UserCounters_)));
             break;
         }
         case ECreating::MakeDirectory: {
-            Register(new TMiniKqlExecutionActor(SelfId(), RequestId_, MakeMkDirRequest(Root_, UserName_), false, TQueuePath(Root_, UserName_, TString()), GetTransactionCounters(UserCounters_)));
+            Register(new TSchemeExecutionActor(SelfId(), RequestId_, MakeMkDirRequest(Root_, UserName_), false, TQueuePath(Root_, UserName_, TString()), GetTransactionCounters(UserCounters_)));
             break;
         }
         case ECreating::Quoter: {
-            Register(new TMiniKqlExecutionActor(
+            Register(new TSchemeExecutionActor(
                 SelfId(), RequestId_, MakeCreateKesusEvent(Root_ + "/" + UserName_, QUOTER_KESUS_NAME), false, TQueuePath(Root_, UserName_, TString()), GetTransactionCounters(UserCounters_))
             );
             break;
@@ -440,13 +416,13 @@ void TDeleteUserSchemaActor::Process() {
 
     switch (EDeleting(SI_)) {
         case EDeleting::RemoveQuoter: {
-            Register(new TMiniKqlExecutionActor(
+            Register(new TSchemeExecutionActor(
                 SelfId(), RequestId_, MakeRemoveKesusEvent(Root_ + "/" + Name_, QUOTER_KESUS_NAME), false, TQueuePath(Root_, Name_, TString()), GetTransactionCounters(UserCounters_))
             );
             break;
         }
         case EDeleting::RemoveDirectory: {
-            Register(new TMiniKqlExecutionActor(
+            Register(new TSchemeExecutionActor(
                 SelfId(), RequestId_, MakeRemoveDirectoryEvent(Root_, Name_), false, TQueuePath(Root_, Name_, TString()), GetTransactionCounters(UserCounters_))
             );
             break;
@@ -468,7 +444,7 @@ void TDeleteUserSchemaActor::HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
     } else {
         RLOG_SQS_WARN("request execution error: " << record);
 
-        Send(Sender_, MakeHolder<TSqsEvents::TEvUserDeleted>(false, record.GetMiniKQLErrors()));
+        Send(Sender_, MakeHolder<TSqsEvents::TEvUserDeleted>(false, TStringBuilder() << "status=" << status));
         PassAway();
     }
 }
@@ -484,18 +460,21 @@ TAtomicCounterActor::~TAtomicCounterActor() = default;
 
 void TAtomicCounterActor::Bootstrap() {
     Become(&TThis::StateFunc);
-    auto ev = MakeExecuteEvent(Sprintf(GetNextAtomicValueQuery, RootPath_.c_str()));
-    Register(new TMiniKqlExecutionActor(SelfId(), RequestId_, std::move(ev), true, TQueuePath(), nullptr));
+    TExecutorBuilder(SelfId(), RequestId_)
+        .RetryOnTimeout()
+        .Text(Sprintf(GetNextAtomicValueQuery, RootPath_.c_str()))
+        .Start();
 }
 
-void TAtomicCounterActor::HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
+void TAtomicCounterActor::HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
     const auto& record = ev->Get()->Record;
-    const auto status = record.GetStatus();
 
-    if (SuccessStatusCode(status)) {
-        const TValue val(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
+    const size_t resultIndex = record.GetResponse().YdbResultsSize() ? record.GetResponse().YdbResultsSize() - 1 : 0;
+    if (ev->Get()->IsOk() && YqlHasRows(record, resultIndex)) {
+        auto parser = YqlResultSet(record, resultIndex);
+        Y_ABORT_UNLESS(parser.TryNextRow());
         Send(Sender_,
-                 MakeHolder<TSqsEvents::TEvAtomicCounterIncrementResult>(true, "ok", val["value"]));
+                 MakeHolder<TSqsEvents::TEvAtomicCounterIncrementResult>(true, "ok", parser.ColumnParser("value").GetOptionalUint64().value_or(0)));
     } else {
         RLOG_SQS_ERROR("Failed to increment the atomic counter: bad status code");
         Send(Sender_,

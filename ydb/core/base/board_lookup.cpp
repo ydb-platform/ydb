@@ -120,7 +120,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
                 {"clusterStateGuid", ClusterStateGuid},
                 {"msgGuid", msgGuid});
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
-                new NStorage::TEvNodeWardenNotifyConfigMismatch(sender.NodeId(), msgGeneration, msgGuid));
+                NActors::NewEvent<NStorage::TEvNodeWardenNotifyConfigMismatch>(sender.NodeId(), msgGeneration, msgGuid));
             NotAvailable();
             return false;
         }
@@ -139,7 +139,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
                     Send(replica.Replica, new TEvStateStorage::TEvReplicaBoardUnsubscribe(ClusterStateGeneration, ClusterStateGuid));
                 }
                 if (replica.Replica.NodeId() != SelfId().NodeId()) {
-                    Send(TActivationContext::InterconnectProxy(replica.Replica.NodeId()), new TEvents::TEvUnsubscribe());
+                    Send(TActivationContext::InterconnectProxy(replica.Replica.NodeId()), NActors::NewEvent<TEvents::TEvUnsubscribe>());
                 }
             }
         TActor::PassAway();
@@ -147,11 +147,11 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
 
     void NotAvailable() {
         if (CurrentStateFunc() != &TThis::StateSubscribe) {
-            Send(Owner, new TEvStateStorage::TEvBoardInfo(
+            Send(Owner, NActors::NewEvent<TEvStateStorage::TEvBoardInfo>(
                 TEvStateStorage::TEvBoardInfo::EStatus::NotAvailable, Path), 0, Cookie);
         } else {
             Send(Owner,
-                new TEvStateStorage::TEvBoardInfoUpdate(
+                NActors::NewEvent<TEvStateStorage::TEvBoardInfoUpdate>(
                     TEvStateStorage::TEvBoardInfo::EStatus::NotAvailable, Path
                 ), 0, Cookie
             );
@@ -198,12 +198,12 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
                 if (Mode == EBoardLookupMode::SecondWithAllReplies && !AllStatsReplied() && !collectionTimedOut) {
                     if (!CollectingReplies) {
                         CollectingReplies = true;
-                        Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+                        Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
                     }
                     return;
                 }
-                auto reply = MakeHolder<TEvStateStorage::TEvBoardInfo>(
-                    TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path);
+                auto reply = THolder(NActors::NewEvent<TEvStateStorage::TEvBoardInfo>(
+                    TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path));
                 reply->InfoEntries = std::move(Info);
                 Send(Owner, std::move(reply), 0, Cookie);
                 if (Subscriber) {
@@ -338,8 +338,8 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
                 }
             }
             if (update.has_value()) {
-                auto reply = MakeHolder<TEvStateStorage::TEvBoardInfoUpdate>(
-                    TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path);
+                auto reply = THolder(NActors::NewEvent<TEvStateStorage::TEvBoardInfoUpdate>(
+                    TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path));
                 reply->Updates = { { oid, std::move(update.value()) } };
                 Send(Owner, std::move(reply), 0, Cookie);
             }
@@ -413,8 +413,8 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
             }
 
             if (isStateSubscribe && !updates.empty()) {
-                auto reply = MakeHolder<TEvStateStorage::TEvBoardInfoUpdate>(
-                    TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path);
+                auto reply = THolder(NActors::NewEvent<TEvStateStorage::TEvBoardInfoUpdate>(
+                    TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path));
                 reply->Updates = std::move(updates);
                 Send(Owner, std::move(reply), 0, Cookie);
             }
@@ -538,7 +538,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
         if (now - replica.LastReconnectAt < GetCurrentDelay(replica)) {
             auto at = replica.LastReconnectAt + GetReconnectDelayForReplica(replica);
             replica.IsScheduled = true;
-            Schedule(at - now, new TEvPrivate::TEvReconnectReplicas(groupIdx, replicaIdx));
+            Schedule(at - now, NActors::NewEvent<TEvPrivate::TEvReconnectReplicas>(groupIdx, replicaIdx));
             return;
         }
         if (!fromReconnect) {
@@ -546,7 +546,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
             delay *= AppData()->RandomProvider->Uniform(10, 200);
             delay /= 100;
             replica.IsScheduled = true;
-            Schedule(delay, new TEvPrivate::TEvReconnectReplicas(groupIdx, replicaIdx));
+            Schedule(delay, NActors::NewEvent<TEvPrivate::TEvReconnectReplicas>(groupIdx, replicaIdx));
             return;
         }
 
@@ -600,8 +600,8 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
             }
         }
         if (isStateSubscribe && !updates.empty()) {
-            auto reply = MakeHolder<TEvStateStorage::TEvBoardInfoUpdate>(
-                TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path);
+            auto reply = THolder(NActors::NewEvent<TEvStateStorage::TEvBoardInfoUpdate>(
+                TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path));
             reply->Updates = std::move(updates);
             Send(Owner, std::move(reply), 0, Cookie);
         }
@@ -625,7 +625,7 @@ public:
 
     void Bootstrap() {
         const TActorId proxyId = MakeStateStorageProxyID();
-        Send(proxyId, new TEvStateStorage::TEvResolveBoard(Path, Subscriber), IEventHandle::FlagTrackDelivery);
+        Send(proxyId, NActors::NewEvent<TEvStateStorage::TEvResolveBoard>(Path, Subscriber), IEventHandle::FlagTrackDelivery);
         Become(&TThis::StateResolve);
     }
 

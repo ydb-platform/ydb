@@ -2598,6 +2598,12 @@
     "max_values": 1
   },
   {
+    "name": "StructMergeFix",
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
     "name": "TablePathPrefix",
     "allow_in_project_settings": true,
     "min_values": 1,

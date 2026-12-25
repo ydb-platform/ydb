@@ -554,7 +554,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
 
         for (const auto& [_, portion] : portions) {
             if (const auto* compacted = dynamic_cast<const NOlap::TCompactedPortionInfo*>(portion.get())) {
-                UNIT_ASSERT_VALUES_EQUAL(compacted->GetAppeared(), schemaSnapshot);
+                UNIT_ASSERT_VALUES_EQUAL(compacted->GetAppearanceSnapshotVerified(), schemaSnapshot);
                 UNIT_ASSERT_VALUES_EQUAL(portion->RecordSnapshotMax(), writeSnapshot);
             } else {
                 UNIT_ASSERT_VALUES_EQUAL(portion->GetRemoveSnapshotVerified(), schemaSnapshot);
@@ -815,7 +815,9 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         const auto step = shard.QueueNoTxWriteBehindSchemaChange();
         constexpr ui64 readerLockId = 123;
         TBlockEvents<TEvPrivate::TEvReadFinished> readFinished(shard.Runtime, [](const auto& ev) {
-            return ev->Get()->TxId == readerLockId;
+            // Other actors reuse the same private event ID.
+            const auto* finished = dynamic_cast<const TEvPrivate::TEvReadFinished*>(ev->GetBase());
+            return finished && finished->TxId == readerLockId;
         });
 
         const auto readAt = NOlap::TSnapshot::MaxForPlanStep(step.Val() - 1);

@@ -99,10 +99,10 @@ void NFq::TYdbControlPlaneStorageActor::Handle(NFq::TEvControlPlaneStorage::TEvD
 
         size_t responseByteSize = 0;
         if (issues) {
-            auto event = std::make_unique<TEvControlPlaneStorage::TEvDeleteFolderResourcesResponse>(issues);
+            auto event = NActors::MakeEventUnique<TEvControlPlaneStorage::TEvDeleteFolderResourcesResponse>(issues);
             event->DebugInfo = debugInfo;
             responseByteSize = event->GetByteSize();
-            NActors::TActivationContext::ActorSystem()->Send(new IEventHandle(sender, selfId, event.release(), 0, cookie));
+            NActors::TActivationContext::ActorSystem()->Send(IEventHandle::Create(sender, selfId, event.release(), 0, cookie));
             requestCounters.IncError();
             for (const auto& issue : issues) {
                 NYql::WalkThroughIssues(issue, true, [&requestCounters](const NYql::TIssue& err, ui16 level) {
@@ -115,10 +115,10 @@ void NFq::TYdbControlPlaneStorageActor::Handle(NFq::TEvControlPlaneStorage::TEvD
                     {"name", name},
                     {"result", TrimForLogs(SecureDebugString(result))});
             std::unique_ptr<TEvControlPlaneStorage::TEvDeleteFolderResourcesResponse> event;
-            event = std::make_unique<TEvControlPlaneStorage::TEvDeleteFolderResourcesResponse>(result);
+            event = NActors::MakeEventUnique<TEvControlPlaneStorage::TEvDeleteFolderResourcesResponse>(result);
             event->DebugInfo = debugInfo;
             responseByteSize = event->GetByteSize();
-            NActors::TActivationContext::ActorSystem()->Send(new IEventHandle(sender, selfId, event.release(), 0, cookie));
+            NActors::TActivationContext::ActorSystem()->Send(IEventHandle::Create(sender, selfId, event.release(), 0, cookie));
             requestCounters.IncOk();
         }
         requestCounters.DecInFly();

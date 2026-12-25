@@ -1,5 +1,5 @@
 #include "table_writer.h"
-#include "topic_reader.h"
+#include "topic_reader_ut.h"
 #include "worker.h"
 #include "service.h"
 
@@ -14,6 +14,7 @@
 #include <ydb/services/persqueue_v1/actors/events.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
@@ -51,14 +52,21 @@ Y_UNIT_TEST_SUITE(ServiceCredentials) {
                 .KeyColumns = {"key"},
                 .Columns = {{.Name = "key", .Type = "Uint32"}, {.Name = "value", .Type = "Utf8"}},
             }));
-            Runtime.Send(new IEventHandle(Service, Edge, new TEvService::TEvHandshake(42, 1)));
-            UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvService::TEvStatus>(Edge, TDuration::Seconds(30)));
+            Handshake(42, 1);
         }
 
-        TActorId Start(ui64 id, const NKikimrReplication::TConnectionParams& credentials) {
+        NKikimrReplication::TEvStatus Handshake(ui64 tabletId, ui64 generation) {
+            Runtime.Send(new IEventHandle(Service, Edge, new TEvService::TEvHandshake(tabletId, generation)));
+            auto status = Runtime.GrabEdgeEvent<TEvService::TEvStatus>(Edge, TDuration::Seconds(30));
+            UNIT_ASSERT(status);
+            ControllerGenerations[tabletId] = generation;
+            return status->Get()->Record;
+        }
+
+        TActorId Start(ui64 id, const NKikimrReplication::TConnectionParams& credentials, ui64 tabletId = 42) {
             auto run = MakeHolder<TEvService::TEvRunWorker>();
-            run->Record.MutableController()->SetTabletId(42);
-            run->Record.MutableController()->SetGeneration(1);
+            run->Record.MutableController()->SetTabletId(tabletId);
+            run->Record.MutableController()->SetGeneration(ControllerGenerations.at(tabletId));
             auto* worker = run->Record.MutableWorker();
             worker->SetReplicationId(1);
             worker->SetTargetId(1);
@@ -78,22 +86,48 @@ Y_UNIT_TEST_SUITE(ServiceCredentials) {
             Runtime.Send(new IEventHandle(Service, Edge, run.Release()));
             RequireStatus(id, NKikimrReplication::TEvWorkerStatus::STATUS_RUNNING);
             Runtime.WaitFor("remote reader request", [&] { return Blocked.size() == requestCount + 1; }, TDuration::Seconds(30));
-            Workers.emplace(id, Blocked.back()->Sender);
+            Workers.emplace(id, std::make_pair(Blocked.back()->Sender, tabletId));
             return Blocked.back()->GetRecipientRewrite();
         }
 
-        void Stop(ui64 id) {
+        void SendStop(ui64 id, ui64 generation) {
             auto stop = MakeHolder<TEvService::TEvStopWorker>();
-            stop->Record.MutableController()->SetTabletId(42);
-            stop->Record.MutableController()->SetGeneration(1);
+            stop->Record.MutableController()->SetTabletId(Workers.at(id).second);
+            stop->Record.MutableController()->SetGeneration(generation);
             stop->Record.MutableWorker()->SetReplicationId(1);
             stop->Record.MutableWorker()->SetTargetId(1);
             stop->Record.MutableWorker()->SetWorkerId(id);
             Runtime.Send(new IEventHandle(Service, Edge, stop.Release()));
+        }
+
+        TActorId Stop(ui64 id) {
+            const auto [reader, tabletId] = Workers.at(id);
+            SendStop(id, ControllerGenerations.at(tabletId));
             RequireStatus(id, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED);
-            const auto reader = Workers.at(id);
-            Runtime.WaitFor("worker stopped its reader", [&] { return Poisoned.contains(reader); }, TDuration::Seconds(30));
             Workers.erase(id);
+            Runtime.WaitFor("worker stopped its reader", [&] { return Poisoned.contains(reader); }, TDuration::Seconds(30));
+            return reader;
+        }
+
+        void CompleteStoppedReader(const TActorId& reader) {
+            for (const auto& request : Blocked) {
+                if (request->Sender == reader) {
+                    Runtime.Send(new IEventHandle(reader, request->GetRecipientRewrite(),
+                        new TEvYdbProxy::TEvCreateTopicReaderResponse(TActorId{})));
+                    Runtime.WaitFor("stopped reader completed creation", [&] {
+                        return !Runtime.FindActor(reader);
+                    }, TDuration::Seconds(30));
+                    return;
+                }
+            }
+            UNIT_FAIL("missing held reader creation");
+        }
+
+        void RequireReclaimed(const TActorId& proxy) {
+            Runtime.WaitFor("unused remote proxy reclaimed while service survives", [&] {
+                UNIT_ASSERT(Runtime.FindActor(Service));
+                return !Runtime.FindActor(proxy);
+            }, TDuration::Seconds(90));
         }
 
         void Finish() {
@@ -146,7 +180,8 @@ Y_UNIT_TEST_SUITE(ServiceCredentials) {
             UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(record.GetStatus()), static_cast<int>(expected));
         }
 
-        THashMap<ui64, TActorId> Workers;
+        THashMap<ui64, std::pair<TActorId, ui64>> Workers;
+        THashMap<ui64, ui64> ControllerGenerations;
         TTestActorRuntime::TEventObserverHolder PoisonObserver;
     };
 
@@ -168,6 +203,89 @@ Y_UNIT_TEST_SUITE(ServiceCredentials) {
         env.Stop(3);
         UNIT_ASSERT(env.Runtime.FindActor(original));
         UNIT_ASSERT(!env.Poisoned.contains(original));
+        env.Finish();
+    }
+
+    Y_UNIT_TEST(IdleProxiesRetireAfterTheLastReaderStops) {
+        TCredentialCacheEnv env;
+        size_t wakeups = 0;
+        auto observer = env.Runtime.AddObserver<TEvents::TEvWakeup>([&](TEvents::TEvWakeup::TPtr& ev) {
+            if (ev->GetRecipientRewrite() == env.Service) {
+                ++wakeups;
+            }
+        });
+        env.Runtime.SimulateSleep(TDuration::Seconds(35));
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, 0);
+
+        NKikimrReplication::TConnectionParams credentials;
+        credentials.MutableStaticCredentials()->SetUser("user");
+        credentials.MutableStaticCredentials()->SetPassword("first");
+        const auto originalCredentials = credentials;
+        const auto original = env.Start(1, credentials);
+        env.Handshake(43, 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.Start(2, credentials, 43), original);
+        credentials.MutableStaticCredentials()->SetPassword("second");
+        const auto refreshed = env.Start(3, credentials);
+        UNIT_ASSERT(refreshed != original);
+        UNIT_ASSERT_VALUES_EQUAL(env.Start(4, credentials), refreshed);
+        credentials.MutableStaticCredentials()->SetPassword("third");
+        const auto third = env.Start(5, credentials);
+        UNIT_ASSERT(third != original && third != refreshed);
+
+        env.CompleteStoppedReader(env.Stop(1));
+        env.Runtime.SimulateSleep(TDuration::Seconds(35));
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, 1);
+        UNIT_ASSERT(env.Runtime.FindActor(original)); // Another session still uses it.
+        UNIT_ASSERT_VALUES_EQUAL(env.Start(6, originalCredentials), original);
+        env.CompleteStoppedReader(env.Stop(3));
+        env.CompleteStoppedReader(env.Stop(4));
+        env.RequireReclaimed(refreshed);
+        UNIT_ASSERT(env.Runtime.FindActor(original));
+        UNIT_ASSERT(env.Runtime.FindActor(third));
+        env.CompleteStoppedReader(env.Stop(2));
+        env.Runtime.SimulateSleep(TDuration::Seconds(35));
+        UNIT_ASSERT(env.Runtime.FindActor(original)); // Its other session still uses it.
+        env.CompleteStoppedReader(env.Stop(6));
+        env.RequireReclaimed(original);
+        // The stopped worker's pending reader is the last user of this proxy.
+        const auto reader = env.Stop(5);
+        env.Runtime.SimulateSleep(TDuration::Seconds(35));
+        UNIT_ASSERT(env.Runtime.FindActor(reader));
+        UNIT_ASSERT(env.Runtime.FindActor(third));
+        env.CompleteStoppedReader(reader);
+        env.RequireReclaimed(third);
+        const auto lastWakeup = wakeups;
+        env.Runtime.SimulateSleep(TDuration::Seconds(35));
+        UNIT_ASSERT_VALUES_EQUAL(wakeups, lastWakeup);
+
+        const auto restarted = env.Start(7, credentials);
+        env.CompleteStoppedReader(env.Stop(7));
+        env.RequireReclaimed(restarted);
+        observer.Remove();
+        env.Finish();
+    }
+
+    Y_UNIT_TEST(ControllerHandshakeAdoptsLiveProxyUsers) {
+        TCredentialCacheEnv env;
+        NKikimrReplication::TConnectionParams credentials;
+        credentials.MutableStaticCredentials()->SetUser("user");
+        credentials.MutableStaticCredentials()->SetPassword("password");
+        const auto proxy = env.Start(1, credentials);
+        const auto reader = env.Blocked.back()->Sender;
+        const auto adopted = env.Handshake(42, 2);
+        UNIT_ASSERT_VALUES_EQUAL(adopted.GetWorkers().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(adopted.GetWorkers(0).GetWorkerId(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.Start(2, credentials), proxy);
+        env.SendStop(1, 1); // The old controller cannot stop its adopted worker.
+        env.Runtime.SimulateSleep(TDuration::Seconds(35));
+        UNIT_ASSERT(env.Runtime.FindActor(reader));
+        UNIT_ASSERT(!env.Poisoned.contains(reader));
+        UNIT_ASSERT(env.Runtime.FindActor(proxy));
+        env.CompleteStoppedReader(env.Stop(1));
+        env.Runtime.SimulateSleep(TDuration::Seconds(35));
+        UNIT_ASSERT(env.Runtime.FindActor(proxy));
+        env.CompleteStoppedReader(env.Stop(2));
+        env.RequireReclaimed(proxy);
         env.Finish();
     }
 

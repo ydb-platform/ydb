@@ -5,6 +5,7 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/kqp/common/kqp_resolve.h>
 #include <ydb/core/kqp/common/kqp_tx_manager.h>
 #include <ydb/core/kqp/common/simple/reattach.h>
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
@@ -73,7 +74,11 @@ public:
         , TraceId(traceId)
     {
         YQL_ENSURE(phyTx);
-        MainTablePath = phyTx->GetUnsafeTruncate().GetTablePath();
+        const auto settings = phyTx->GetUnsafeTruncate();
+        MainTablePath = settings.GetTablePath();
+        if (settings.HasTable()) {
+            ExpectedTableId = MakeTableId(settings.GetTable());
+        }
 
         ResponseEv = std::make_unique<TEvKqpExecuter::TEvTxResponse>(
             std::move(txAlloc), TEvKqpExecuter::TEvTxResponse::EExecutionType::Data);
@@ -164,8 +169,10 @@ private:
 
         auto request = std::make_unique<NSchemeCache::TSchemeCacheNavigate>();
         request->DatabaseName = Database;
-        // Like TKqpTableResolver, refresh metadata here and check operation permissions in ResolveTables.
-        // DescribeSchema was checked by the metadata loader during compilation.
+        // Cache hits skip the metadata loader. Recheck DescribeSchema here and EraseRow in ResolveTables.
+        if (UserToken && !UserToken->GetSerializedToken().empty()) {
+            request->UserToken = UserToken;
+        }
 
         for (const size_t i : PendingNavigate) {
             NSchemeCache::TSchemeCacheNavigate::TEntry entry;
@@ -218,6 +225,13 @@ private:
                 ReplyError(Ydb::StatusIds::PRECONDITION_FAILED, NYql::TIssuesIds::KIKIMR_BAD_OPERATION,
                     TStringBuilder() << "Unsafe TRUNCATE TABLE cannot truncate index implementation table "
                                      << table.Path << ", truncate the table it belongs to instead");
+                return;
+            }
+
+            // A name can be rebound after the cache check, including between resolve attempts.
+            if (table.IsExplicitTarget && ExpectedTableId && entry.TableId != *ExpectedTableId) {
+                ReplyError(Ydb::StatusIds::SCHEME_ERROR, NYql::TIssuesIds::KIKIMR_SCHEME_MISMATCH,
+                    TStringBuilder() << "Table changed since unsafe TRUNCATE TABLE was compiled: " << table.Path);
                 return;
             }
 
@@ -742,6 +756,7 @@ private:
     const TString TraceId;
 
     TString MainTablePath;
+    std::optional<TTableId> ExpectedTableId;
     TVector<TTableToTruncate> Tables;
     TVector<size_t> PendingNavigate;
     THashMap<ui64, TVector<TTableId>> ShardTables;

@@ -149,7 +149,8 @@ void PreFillArgs(std::vector<TString>& args, const TString& configPath) {
 NKikimrConfig::TAppConfig RunConfigurator(const std::vector<TString>& args, NConfig::IEnv& env,
         NConfig::INodeBrokerClient& nodeBrokerClient, NConfig::IDynConfigClient& dynConfigClient,
         NConfig::TConfigsDispatcherInitInfo& configsDispatcherInitInfo,
-        std::unique_ptr<NConfig::IConfigClient> configClient = NConfig::MakeNoopConfigClient()) {
+        std::unique_ptr<NConfig::IConfigClient> configClient = NConfig::MakeNoopConfigClient(),
+        NYamlConfig::IConfigSwissKnife* validator = nullptr) {
     auto errorCollector = NConfig::MakeDefaultErrorCollector();
     auto protoConfigFileProvider = NConfig::MakeDefaultProtoConfigFileProvider();
     auto configUpdateTracer = NConfig::MakeDefaultConfigUpdateTracer();
@@ -183,7 +184,7 @@ NKikimrConfig::TAppConfig RunConfigurator(const std::vector<TString>& args, NCon
     NLastGetopt::TOptsParseResult parseResult(&opts, argv.size(), argv.data());
 
     initCfg->ValidateOptions(opts, parseResult);
-    initCfg->Parse(parseResult.GetFreeArgs(), nullptr);
+    initCfg->Parse(parseResult.GetFreeArgs(), validator);
 
     NKikimrConfig::TAppConfig appConfig;
     ui32 nodeId;
@@ -236,6 +237,38 @@ std::unique_ptr<NConfig::IEnv> GetEnvMock(const TString& hostName = "localhost",
 } // namespace
 
 Y_UNIT_TEST_SUITE(InitStructuredErrors) {
+    Y_UNIT_TEST(StartupWithLegacyPDiskSchedulerWeight) {
+        TTempDir dir;
+        TFileOutput((dir.Path() / CONFIG_NAME).GetPath()).Write(R"(
+metadata: {kind: MainConfig, cluster: test, version: 1}
+config:
+  self_management_config: {enabled: true}
+  host_configs:
+    - drive:
+        - path: disk1
+          type: SSD
+          pdisk_config: {low_read_weight: 0}
+  hosts: [{host: localhost, port: 9001}]
+)");
+        auto validator = NYamlConfig::CreateDefaultConfigSwissKnife();
+        TNodeBrokerClientMock nodeBroker;
+        TDynConfigClientMock console;
+        TConfigsDispatcherInitInfo dispatcher;
+        const auto config = RunConfigurator({"server", "--node", "static", "--ic-port", "9001",
+            "--config-dir", dir.Name()}, *GetEnvMock(), nodeBroker, console, dispatcher,
+            MakeNoopConfigClient(), validator.get());
+        const auto& drive = config.GetBlobStorageConfig().GetDefineHostConfig(0).GetDrive(0);
+        UNIT_ASSERT(drive.GetPDiskConfig().HasLowReadWeight());
+        UNIT_ASSERT_VALUES_EQUAL(drive.GetPDiskConfig().GetLowReadWeight(), 0);
+
+        std::vector<TString> messages;
+        UNIT_ASSERT_EQUAL(validator->ValidateStartupConfig(config, messages), NYamlConfig::EValidationResult::Warn);
+        UNIT_ASSERT_STRING_CONTAINS(messages.front(), "LowReadWeight");
+        messages.clear();
+        UNIT_ASSERT_EQUAL(validator->ValidateConfig(config, messages), NYamlConfig::EValidationResult::Error);
+        UNIT_ASSERT_STRING_CONTAINS(messages.front(), "LowReadWeight");
+    }
+
     Y_UNIT_TEST(RejectDedicatedStorageConfig) {
         TTempDir configDir;
         const auto main = (configDir.Path() / CONFIG_NAME).GetPath();

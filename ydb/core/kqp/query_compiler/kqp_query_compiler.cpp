@@ -1,5 +1,6 @@
 #include "kqp_query_compiler.h"
 #include "remote_embedder/secrets.h"
+#include "vector_execution/kqp_vector_execution.h"
 
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/table_index.h>
@@ -1406,6 +1407,9 @@ private:
         for (const auto& secretName : SecretNames) {
             txProto.AddSecretNames(secretName);
         }
+        if (SecretNames.empty()) {
+            TryCompileVectorExecution(tx, txProto);
+        }
     }
 
     void FillKqpSource(const TDqSource& source, NKqpProto::TKqpSource* protoSource, bool allowSystemColumns,
@@ -2724,7 +2728,14 @@ private:
         const TStringBuf dataSinkCategory = sink.DataSink().Cast<TCoDataSink>().Category();
         if (dataSinkCategory == KqpTableTruncateSinkName) {
             const auto settings = sink.Settings().Cast<TKqpTableTruncateSettings>();
-            protoSink->MutableInternalSink()->MutableTableTruncateSettings()->SetTablePath(settings.TablePath().StringValue());
+            const auto& meta = TablesData->ExistingTable(Cluster, settings.TablePath().Value()).Metadata;
+            YQL_ENSURE(meta);
+            auto* truncate = protoSink->MutableInternalSink()->MutableTableTruncateSettings();
+            // The resolved path includes the session directory for a temporary table.
+            truncate->SetTablePath(meta->Name);
+            if (meta->Kind == EKikimrTableKind::Datashard && !meta->IsIndexImplTable) {
+                FillTableId(*meta, *truncate->MutableTable());
+            }
         } else if (IsTableSink(dataSinkCategory)) {
             auto settings = sink.Settings().Maybe<TKqpTableSinkSettings>();
             YQL_ENSURE(settings, "Unsupported sink type");
@@ -3029,7 +3040,11 @@ private:
 
             auto settings = TKqpStreamLookupSettings::Parse(streamLookup);
             streamLookupProto.SetLookupStrategy(GetStreamLookupStrategy(settings.Strategy));
-            streamLookupProto.SetKeepRowsOrder(!settings.LookupJoinUniqueKeys && Config->OrderPreservingLookupJoinEnabled());
+            streamLookupProto.SetKeepRowsOrder(!settings.LookupJoinUniqueKeys
+                && (Config->OrderPreservingLookupJoinEnabled() || settings.KeepRowsOrder));
+            if (settings.MaxRowsProcessing) {
+                streamLookupProto.SetMaxRowsProcessing(*settings.MaxRowsProcessing);
+            }
             if (Config->GetEnableStreamLookupJoinCookieV2()) {
                 // 1 == StreamLookupJoinCookieVersionV1 (see kqp_stream_lookup_join_helpers.h);
                 // kept as a literal to avoid a runtime PEERDIR from the compiler.
@@ -3255,10 +3270,6 @@ private:
 
             const auto* indexDesc = tableMeta->GetIndex(vectorSearch.Index().Value()).second;
             YQL_ENSURE(indexDesc);
-            proto.MutableHnswIndexId()->SetOwnerId(
-                indexDesc->PathOwnerId ? indexDesc->PathOwnerId : tableMeta->PathId.OwnerId());
-            proto.MutableHnswIndexId()->SetLocalId(indexDesc->LocalPathId);
-
             // Index settings
             const auto& kmeansDesc = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(indexDesc->SpecializedIndexDescription);
             *proto.MutableIndexSettings() = kmeansDesc.GetSettings().Getsettings();
@@ -3272,6 +3283,9 @@ private:
             const bool withOverlap = kmeansDesc.GetSettings().overlap_clusters() > 1;
             proto.SetLevelTop(Config->KMeansTreeSearchTopSize.Get().GetOrElse(withOverlap ? 4 : 10));
             if (indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw) {
+                proto.MutableHnswIndexId()->SetOwnerId(
+                    indexDesc->PathOwnerId ? indexDesc->PathOwnerId : tableMeta->PathId.OwnerId());
+                proto.MutableHnswIndexId()->SetLocalId(indexDesc->LocalPathId);
                 proto.SetHnswEfSearch(Config->HNSWEfSearch.Get().GetOrElse(NKikimr::NKMeans::DefaultHnswEfSearch));
                 if (!proto.GetHasPrefix() && proto.GetLevels() == 1) {
                     proto.SetHnswAdaptiveProbeRatio(Config->HNSWAdaptiveProbeRatio.Get().GetOrElse(0.0));

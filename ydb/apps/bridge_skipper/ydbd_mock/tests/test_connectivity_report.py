@@ -59,6 +59,7 @@ class ConnectivityReportTest(unittest.IsolatedAsyncioTestCase):
         clock[0] += inst.reach.timeout + 0.01
         report = (await self.read()).pile_connectivity
         self.assertFalse(report.binding_in_progress, "never-observed lost peers must become usable evidence")
+        self.assertCountEqual([part.pile_name for part in report.piles], ["pile1", "pile2", "pile3"])
         for part in report.piles:
             if part.pile_name != "pile1":
                 self.assertEqual(part.connected_static_nodes, 0)

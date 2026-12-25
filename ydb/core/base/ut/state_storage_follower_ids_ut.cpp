@@ -281,10 +281,10 @@ void SetupRuntimeAndHive(TTestBasicRuntime& runtime) {
     pipeConfig.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
 
     runtime.Send(
-        new IEventHandle(
+        IEventHandle::Create(
             GetNameserviceActorId(),
             senderActorId,
-            new TEvInterconnect::TEvListNodes
+            NActors::NewEvent<TEvInterconnect::TEvListNodes>()
         )
     );
 
@@ -469,10 +469,10 @@ void StartTabletWithFollowers(
 
     for (;;) {
         runtime.Send(
-            new IEventHandle(
+            IEventHandle::Create(
                 MakeStateStorageProxyID(),
                 senderActorId,
-                new TEvStateStorage::TEvLookup(tabletId, 123456789)
+                NActors::NewEvent<TEvStateStorage::TEvLookup>(tabletId, 123456789)
             )
         );
 
@@ -505,10 +505,10 @@ TAutoPtr<TEvStateStorage::TEvInfo> LookupTabletInfo(
     const TActorId senderActorId = runtime.AllocateEdgeActor();
 
     runtime.Send(
-        new IEventHandle(
+        IEventHandle::Create(
             MakeStateStorageProxyID(),
             senderActorId,
-            new TEvStateStorage::TEvLookup(tabletId, 123456789)
+            NActors::NewEvent<TEvStateStorage::TEvLookup>(tabletId, 123456789)
         )
     );
 

@@ -278,7 +278,7 @@ void TSideEffects::DoActivateOps(TSchemeShard* ss, const TActorContext& ctx) {
             YDB_LOG_TRACE_CTX(ctx, "Activate send for suboperation",
                 {"subopId", TOperationId(txId, partIdx)},
             );
-            ctx.Send(ctx.SelfID, new TEvPrivate::TEvProgressOperation(ui64(txId), partIdx));
+            ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvProgressOperation>(ui64(txId), partIdx));
         }
     }
 
@@ -303,7 +303,7 @@ void TSideEffects::DoActivateOps(TSchemeShard* ss, const TActorContext& ctx) {
         YDB_LOG_TRACE_CTX(ctx, "Activate send for suboperation",
             {"subopId", subopId},
         );
-        ctx.Send(ctx.SelfID, new TEvPrivate::TEvProgressOperation(ui64(subopId.GetTxId()), subopId.GetSubTxId()));
+        ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvProgressOperation>(ui64(subopId.GetTxId()), subopId.GetSubTxId()));
     }
 }
 
@@ -981,8 +981,8 @@ void TSideEffects::DoUpdateTempDirsToRemoveState(TSchemeShard* ss, const TActorC
                 }
                 if (itStates->second.Owners.empty()) {
                     nodeStates.erase(itStates);
-                    ctx.Send(new IEventHandle(TActivationContext::InterconnectProxy(nodeId), ss->SelfId(),
-                        new TEvents::TEvUnsubscribe, 0));
+                    ctx.Send(IEventHandle::Create(TActivationContext::InterconnectProxy(nodeId), ss->SelfId(),
+                        NActors::NewEvent<TEvents::TEvUnsubscribe>(), 0));
                 }
             }
         }
@@ -1075,7 +1075,7 @@ void TSideEffects::DoFireFullBackupItemDone(TSchemeShard* ss, const TActorContex
             {"success", success},
         );
         ctx.Send(ss->SelfId(),
-            new TEvPrivate::TEvFullBackupItemDone(id, dstPathId, success));
+            NActors::NewEvent<TEvPrivate::TEvFullBackupItemDone>(id, dstPathId, success));
     }
     PendingFullBackupItemDone.clear();
 }
@@ -1280,9 +1280,8 @@ void TSideEffects::DoCheckBarriers(TSchemeShard *ss, NTabletFlatExecutor::TTrans
         TStorageChanges dbChanges;
         TOperationContext context{ss, txc, ctx, *this, dbChanges};
 
-        THolder<TEvPrivate::TEvCompleteBarrier> msg = MakeHolder<TEvPrivate::TEvCompleteBarrier>(txId, name);
-        TEvPrivate::TEvCompleteBarrier::TPtr personalEv = (TEventHandle<TEvPrivate::TEvCompleteBarrier>*) new IEventHandle(
-                    context.SS->SelfId(), context.SS->SelfId(), msg.Release());
+        auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvCompleteBarrier>(IEventHandle::Create(
+            context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvCompleteBarrier>(txId, name)));
 
         for (auto& partId: blockedParts) {
             operation->Parts.at(partId)->HandleReply(personalEv, context);

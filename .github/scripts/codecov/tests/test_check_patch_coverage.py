@@ -15,8 +15,10 @@ from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
+from yaml import safe_load
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import check_patch_coverage as gate
+import check_patch_coverage as gate  # noqa: E402
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -126,13 +128,9 @@ class PatchPolicyTest(unittest.TestCase):
         yaml = source.read_text()
         self.assertEqual(yaml.count("target: 80%"), 1)
         for text, expected in ((yaml, Decimal(80)), (yaml.replace("target: 80%", "target: 90%"), Decimal(90))):
-            parsed = subprocess.run(
-                ["ruby", "-rjson", "-ryaml", "-e",
-                 "puts JSON.generate(YAML.safe_load(STDIN.read, aliases: true))"],
-                input=text, check=True, capture_output=True, text=True,
-            )
+            parsed = safe_load(text)
             for flag in gate.SUITES:
-                policy = self.read(json.loads(parsed.stdout), flag)
+                policy = self.read(parsed, flag)
                 self.assertEqual(policy.minimum, expected)
                 self.assertEqual(gate.Totals(8, 2, 0).passes(policy.minimum), expected == 80)
 
@@ -436,7 +434,9 @@ class CliTest(unittest.TestCase):
     def invoke(self, args):
         # Reproduce a completely unavailable remote service. A local verdict
         # must still work, including N/A and genuine below-threshold failures.
-        with mock.patch("socket.create_connection", side_effect=AssertionError("network is forbidden")) as network, mock.patch.dict(gate.os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary)}), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch("socket.create_connection", side_effect=AssertionError("network is forbidden")) as network, \
+                mock.patch.dict(gate.os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary)}), \
+                contextlib.redirect_stdout(io.StringIO()):
             result = gate.main(args)
         network.assert_not_called()
         return result

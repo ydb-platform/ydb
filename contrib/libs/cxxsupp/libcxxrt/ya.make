@@ -11,9 +11,9 @@ LICENSE(
 
 LICENSE_TEXTS(.yandex_meta/licenses.list.txt)
 
-VERSION(2025-02-25)
+VERSION(2026-12-20)
 
-ORIGINAL_SOURCE(https://github.com/libcxxrt/libcxxrt/archive/a6f71cbc3a1e1b8b9df241e081fa0ffdcde96249.tar.gz)
+ORIGINAL_SOURCE(https://github.com/libcxxrt/libcxxrt/archive/d0e7548cfebc49d9f5ed3419276968d529ef4ffb.tar.gz)
 
 PEERDIR(
     contrib/libs/libunwind

@@ -16,19 +16,19 @@ IOperator* SkipRemainingFilter(IOperator* input) {
     return input->Kind == EOperator::Filter ? input->GetChildren().front() : input;
 }
 
-// The port the map reads when other operators share its read (the spilling plan keeps one read for them), or null.
-TOpReplicate* GetSharedReadPort(IOperator* input) {
+// Return the Replicate output for a shared read, or null for other inputs.
+TOpReplicate* GetSharedReadReplicateOutput(IOperator* input) {
     if (input->Kind != EOperator::Replicate) {
         return nullptr;
     }
-    auto& port = CastOperator<TOpReplicate>(*input);
-    return port.GetInput()->Kind == EOperator::Source ? &port : nullptr;
+    auto& replicateOutput = CastOperator<TOpReplicate>(*input);
+    return replicateOutput.GetInput()->Kind == EOperator::Source ? &replicateOutput : nullptr;
 }
 
-// The read under the map: directly, under the remaining filter, or shared through a port.
+// The map can read directly, through a remaining filter, or through a Replicate output.
 IOperator* GetReadUnderMap(IOperator* input) {
-    if (auto* port = GetSharedReadPort(input)) {
-        return port->GetInput().Get();
+    if (auto* replicateOutput = GetSharedReadReplicateOutput(input)) {
+        return replicateOutput->GetInput().Get();
     }
     return SkipRemainingFilter(input);
 }
@@ -84,18 +84,18 @@ TIntrusivePtr<IOperator> TPushOlapProjectionRule::SimpleMatchAndApply(const TInt
     if (map->GetInput()->Kind == EOperator::Filter) {
         filter = CastOperator<TOpFilter>(map->GetInput());
     }
-    auto* port = GetSharedReadPort(map->GetInput().Get());
+    auto* replicateOutput = GetSharedReadReplicateOutput(map->GetInput().Get());
     const auto read = CastOperator<TOpRead>(GetReadUnderMap(map->GetInput().Get()));
     // A shared read takes the projections of one consumer: those of another would nest in its program.
-    if (port && HasOlapProjections(read->OlapFilterLambda)) {
+    if (replicateOutput && HasOlapProjections(read->OlapFilterLambda)) {
         return input;
     }
-    // A port other than the first names the columns of the read by its own IDs. The projections are found and built over
-    // the IDs of the read, and the elements which read them are renamed back to the IDs of the port.
+    // Non-primary Replicate outputs have their own column IDs. Build projections using
+    // the read's IDs, then translate references back to the output's IDs.
     TSubstitutions toRead;
     TSubstitutions fromRead;
-    if (port && !port->IsPrimary()) {
-        for (const auto& [source, output] : port->GetRebindings().Items()) {
+    if (replicateOutput && !replicateOutput->IsPrimary()) {
+        for (const auto& [source, output] : replicateOutput->GetRebindings().Items()) {
             toRead.Add(output, source);
             fromRead.Add(source, output);
         }
@@ -121,9 +121,9 @@ TIntrusivePtr<IOperator> TPushOlapProjectionRule::SimpleMatchAndApply(const TInt
     // OLAP projection overwrites the source field. An implicit pass-through
     // or an explicit copy still needs its original value and type.
     auto passthrough = GetLiveOut(map.Get());
-    if (port) {
-        passthrough.IntersectWith(port->GetOutputIUs());
-        passthrough = port->MapToInput(passthrough);
+    if (replicateOutput) {
+        passthrough.IntersectWith(replicateOutput->GetOutputIUs());
+        passthrough = replicateOutput->MapToInput(passthrough);
     } else {
         passthrough.IntersectWith(read->GetOutputIUs());
     }
@@ -135,10 +135,10 @@ TIntrusivePtr<IOperator> TPushOlapProjectionRule::SimpleMatchAndApply(const TInt
             notSuitableToPushMembers.insert(ToString(element.GetColumnAccess()));
         }
     }
-    if (port) {
-        // The projection overwrites its column in the read all the ports share, so no other port may still read the column.
-        for (auto* other : port->GetReplicate().GetOutputs()) {
-            if (other != port) {
+    if (replicateOutput) {
+        // A projection can overwrite a shared column only if no other Replicate output uses it.
+        for (auto* other : replicateOutput->GetReplicate().GetOutputs()) {
+            if (other != replicateOutput) {
                 for (const auto id : other->MapToInput(GetLiveOut(other))) {
                     notSuitableToPushMembers.insert(ToString(id));
                 }
@@ -172,9 +172,9 @@ TIntrusivePtr<IOperator> TPushOlapProjectionRule::SimpleMatchAndApply(const TInt
                 if (ReadsColumnBesideProjection(body, *projection, arg, column, ctx.ExprCtx)) {
                     notSuitableToPushMembers.insert(column);
                 }
-                // The ports of a shared read do not pass a column added to the read. That projection stays in compute
+                // The outputs of a shared read do not pass a column added to the read. That projection stays in compute
                 // and reads the stored column, so the first projection may not overwrite it.
-                if (port && colName != column) {
+                if (replicateOutput && colName != column) {
                     notSuitableToPushMembers.insert(colName);
                     notSuitableToPushMembers.insert(column);
                 }
@@ -283,9 +283,9 @@ TIntrusivePtr<IOperator> TPushOlapProjectionRule::SimpleMatchAndApply(const TInt
     TIntrusivePtr<IOperator> newInput = MakeIntrusive<TOpRead>(
         read->Alias, std::move(readColumns), read->StorageType, read->TableCallable, newLambda, read->Limit,
         read->RangeInfo, read->OriginalPredicate, read->SortDir, read->Props, read->Pos, read->RequireSortedRead);
-    if (port) {
-        // Every port reads the new read. The others do not read the columns it overwrites.
-        port->GetReplicate().SetInput(std::move(newInput));
+    if (replicateOutput) {
+        // All Replicate outputs now use the updated read.
+        replicateOutput->GetReplicate().SetInput(std::move(newInput));
         return MakeIntrusive<TOpMap>(map->GetInput(), map->Pos, newMapElements);
     }
     if (filter) {

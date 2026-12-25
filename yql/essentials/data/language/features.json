@@ -46,6 +46,10 @@
         "description": "Preserve empty input when deduplicating rows without columns",
         "min_langver": "2026.03"
     },
+    "StructMergeFix": {
+        "description": "Keep the left field type and value in StructUnion and StructIntersection",
+        "min_langver": "2026.03"
+    },
     "FixLibraryTranslationLangver": {
         "description": "Use the query language version when translating attached SQL libraries",
         "min_langver": "2026.03"

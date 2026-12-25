@@ -157,7 +157,7 @@ class MonitoringServicer(_Servicer, ydb_monitoring_v1_pb2_grpc.MonitoringService
 
     async def SelfCheck(self, request, context):
         async def call():
-            result = health.build(self.inst, self.node)
+            result = health.build(self.inst, self.node, request)
             return await self._read("SelfCheck", context, result, ydb_monitoring_pb2.SelfCheckResponse)
 
         summary = "verbose=%s merge=%s cache=%s" % (

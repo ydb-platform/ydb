@@ -1532,6 +1532,11 @@ namespace NKikimr {
             return result.HasBufferData() || result.HasPayloadId();
         }
 
+        // The index is set by the sender, and GetPayload() throws when it is out of range.
+        bool IsPayloadIdValid(const NKikimrBlobStorage::TQueryResult& result) const {
+            return !result.HasPayloadId() || result.GetPayloadId() < GetPayloadCount();
+        }
+
         ui32 GetBlobSize(const NKikimrBlobStorage::TQueryResult& result) const {
             return result.HasBufferData() ? result.GetBufferData().size()
                 : result.HasPayloadId() ? GetPayload(result.GetPayloadId()).size()
@@ -1568,7 +1573,9 @@ namespace NKikimr {
                     str << " BufferData# "
                         << (data.size() <= 16 ? Base64Encode(data) : (TStringBuilder() << "<too_large>" << data.size() << 'b'));
                 }
-                if (result.HasPayloadId()) {
+                if (!IsPayloadIdValid(result)) {
+                    str << " PayloadId# " << result.GetPayloadId() << " Data# <missing>";
+                } else if (result.HasPayloadId()) {
                     const TRope& data = GetPayload(result.GetPayloadId());
                     str << " PayloadId# " << result.GetPayloadId()
                         << " Data# " << (data.size() <= 16 ? Base64Encode(data.ConvertToString()) : (TStringBuilder() << "<too_large>" << data.size() << 'b'));
@@ -2597,7 +2604,7 @@ namespace NKikimr {
             Record.SetRecordGeneration(recordGeneration);
             Record.SetChannel(channel);
             VDiskIDFromVDiskID(vdisk, Record.MutableVDiskID());
-            if (status == NKikimrProto::OK) {
+            if (status == NKikimrProto::OK || status == NKikimrProto::ALREADY) {
                 Record.SetIncarnationGuid(incarnationGuid);
             }
         }

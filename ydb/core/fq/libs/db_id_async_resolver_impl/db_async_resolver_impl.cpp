@@ -38,8 +38,8 @@ TFuture<NYql::TDatabaseResolverResponse> TDatabaseAsyncResolverImpl::ResolveIds(
 
     NActors::TActorId callbackId = ActorSystem->Register(callback.Release());
 
-    ActorSystem->Send(new NActors::IEventHandle(
-        Recipient, callbackId, new TEvents::TEvEndpointRequest(ids, YdbMvpEndpoint, MdbGateway, TraceId, MdbEndpointGenerator)));
+    ActorSystem->Send(NActors::IEventHandle::Create(
+        Recipient, callbackId, NActors::NewEvent<TEvents::TEvEndpointRequest>(ids, YdbMvpEndpoint, MdbGateway, TraceId, MdbEndpointGenerator)));
 
     return promise.GetFuture();
 }

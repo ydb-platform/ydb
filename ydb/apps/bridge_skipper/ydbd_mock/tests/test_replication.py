@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest import mock
 
-from ydb.apps.bridge_skipper.ydbd_mock.lib import model
+from ydb.apps.bridge_skipper.ydbd_mock.lib import model, peers
 from ydb.apps.bridge_skipper.ydbd_mock.lib.cluster import PileInstance
 from ydb.apps.bridge_skipper.ydbd_mock.lib.model import Stored
 from ydb.apps.bridge_skipper.ydbd_mock.lib.peers import InMemoryNetwork, PeerError
@@ -575,6 +575,59 @@ class PrepareSlotTest(ReplicationCase):
 
 
 class LinkTest(ReplicationCase):
+    def during_delay(self, callback):
+        # Interleave the fault with delivery without changing the heartbeat timers.
+        return mock.patch.object(peers, "asyncio", wraps=asyncio, sleep=callback, TimeoutError=asyncio.TimeoutError)
+
+    async def test_delayed_ping_rechecks_destination_and_link(self):
+        for fault in ("kill", "replace", "cut"):
+            with self.subTest(fault=fault):
+                net = InMemoryNetwork()
+                target = mock.AsyncMock()
+                target.handle_peer.return_value = {"generation": 1}
+                replacement = mock.AsyncMock()
+                replacement.handle_peer.return_value = {"generation": 2}
+                net.delays[0, 1] = 1.0
+                net.register(1, target)
+
+                async def disrupt_link(delay, fault=fault):
+                    if fault == "cut":
+                        net.cut_both(0, 1)
+                    else:
+                        net.kill(1)
+                        if fault == "replace":
+                            net.register(1, replacement)
+
+                with self.during_delay(disrupt_link):
+                    with self.assertRaisesRegex(PeerError, "unreachable"):
+                        await net.call(0, 1, "ping", {}, timeout=5)
+                target.handle_peer.assert_not_awaited()
+                replacement.handle_peer.assert_not_awaited()
+                if fault == "replace":
+                    net.heal()
+                    reply = await net.call(0, 1, "ping", {}, timeout=5)
+                    self.assertEqual(reply["generation"], 2)
+
+    async def test_delayed_push_cannot_overwrite_a_restarted_replica(self):
+        h = await self.make(2, persist=True)
+        await h.kill(0)  # Keep background heartbeats off the delayed link.
+        stale = model.derive(h.instances[1].state)
+        current = model.derive(stale)
+        h.net.delays[0, 1] = 1.0
+
+        async def restart_during_delay(delay):
+            await h.kill(1)
+            receiver = await h.restart(1)
+            reply = await receiver.handle_peer("push", 0, {"snapshot": current.to_json()})
+            self.assertTrue(reply["installed"])
+
+        with self.during_delay(restart_during_delay):
+            with self.assertRaisesRegex(PeerError, "unreachable"):
+                await h.net.call(0, 1, "push", {"snapshot": stale.to_json()}, timeout=5)
+        self.assertEqual(h.instances[1].state.generation, current.generation)
+        reloaded = await h.restart(1)
+        self.assertEqual(reloaded.state.generation, current.generation)
+
     async def test_partition_makes_both_sides_see_each_other_down(self):
         h = await self.make(2)
         h.net.cut_both(0, 1)

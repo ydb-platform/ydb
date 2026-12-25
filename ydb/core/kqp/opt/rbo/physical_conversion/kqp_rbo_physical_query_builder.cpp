@@ -355,13 +355,18 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildRowReadStage(int rootIdx, const TSta
     const auto& args = StageArgs[rootIdx].at(id);
     auto program = Stages[rootIdx].at(id);
 
+    // Both readers accept literal bounds directly and computed ranges as a parameter.
+    const auto materializeRanges = [&](const TExprBase& ranges) {
+        if (ranges.Maybe<TCoVoid>() || ranges.Maybe<TKqlKeyRange>()) {
+            return ranges.Ptr();
+        }
+        return BuildMaterialize(rootIdx, ranges.Ptr());
+    };
+
     // System views keep their own source. Only DataShard reads can use the scan fetcher.
     if (auto row = TDqSource(source).Settings().Maybe<TKqpReadRangesSourceSettings>()) {
         const auto read = row.Cast();
-        auto ranges = read.RangesExpr().Ptr();
-        if (!read.RangesExpr().Maybe<TCoVoid>() && !read.RangesExpr().Maybe<TKqlKeyRange>()) {
-            ranges = BuildMaterialize(rootIdx, std::move(ranges));
-        }
+        auto ranges = materializeRanges(read.RangesExpr());
         auto settings = MaterializeReadLimit(rootIdx, read.Settings());
         const auto& kqpCtx = RBOCtx.KqpCtx;
         const auto& table = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, read.Table().Path());
@@ -385,6 +390,12 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildRowReadStage(int rootIdx, const TSta
             .Done().Ptr();
             // clang-format on
             source = ctx.ReplaceNode(std::move(source), read.Ref(), updated);
+        }
+    } else if (auto view = TDqSource(source).Settings().Maybe<TKqpReadSysViewSourceSettings>()) {
+        const auto ranges = view.Cast().RangesExpr();
+        auto materialized = materializeRanges(ranges);
+        if (materialized != ranges.Ptr()) {
+            source = ctx.ReplaceNode(std::move(source), ranges.Ref(), std::move(materialized));
         }
     }
 

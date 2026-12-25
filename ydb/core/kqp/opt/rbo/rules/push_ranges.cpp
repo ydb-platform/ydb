@@ -796,7 +796,11 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     }
 
     const auto tableKind = tableDesc->Metadata->Kind;
-    if (tableKind != EKikimrTableKind::Olap && tableKind != EKikimrTableKind::Datashard) {
+    const bool isDataShard = tableKind == EKikimrTableKind::Datashard;
+    if (!isDataShard && tableKind != EKikimrTableKind::Olap && tableKind != EKikimrTableKind::SysView) {
+        return input;
+    }
+    if (tableKind == EKikimrTableKind::SysView && tableDesc->Metadata->KeyColumnNames.empty()) {
         return input;
     }
 
@@ -827,8 +831,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
         Y_ENSURE(forcedIndexMeta && FindTable(kqpCtx, forcedIndexMeta->Name), "No metadata of the index " << read->ForceIndex);
     }
     const auto mainKeyColumns = ResolveExposedKeyColumns(extractorNames, mainMeta.KeyColumnNames);
-    auto top = read->GetTableStorageType() == NYql::EStorageType::RowStorage
-        ? FindConsumingTopSort(*input, props.InfoUnitRegistry) : std::nullopt;
+    auto top = isDataShard ? FindConsumingTopSort(*input, props.InfoUnitRegistry) : std::nullopt;
     // Only a uniform direction can benefit from reading the index in key order.
     const auto sortColumns = top && GetKeyReadDirection(top->Sort.GetSortElements())
         ? ResolveExposedKeyColumns(extractorNames, top->Columns) : TVector<TString>();
@@ -862,8 +865,8 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
 
     // Point prefixes are computed for every table the read can be redirected to, so a lookup join can
     // choose the one which fits its keys best. Otherwise only the table chosen for the read gets one.
-    // Point lookups are only applicable to row storage tables.
-    const bool allPointPrefixes = kqpCtx.Config->GetEnableLookupJoinPointPrefixes();
+    // System views accept key ranges, but even a full-key point must go through the system-view reader.
+    const bool allPointPrefixes = isDataShard && kqpCtx.Config->GetEnableLookupJoinPointPrefixes();
     TVector<TOpRead::TPointPrefix> pointPrefixes;
     // The conjuncts each point prefix enforces, by prefix, when the read is chosen by cost
     TVector<std::shared_ptr<TTreeNode>> pointPrefixPredicates;
@@ -871,9 +874,6 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     // Rule-based, the points are extracted right away. Cost-based, the prefix is predicted on the normalized predicate
     // and the lookup join which takes it builds its points, so the extractor runs only for the chosen candidate.
     auto addPointPrefix = [&](const TKikimrTableMetadata& tableMeta, const TKeyRangeMatch& match, const TVector<TString>& exposedKeyColumns) {
-        if (read->GetTableStorageType() != NYql::EStorageType::RowStorage) {
-            return;
-        }
         auto prefix = costBasedSelection
             ? MakePointPrefix(match.PointPrefixLen, match.PointRanges, lambda.Ptr(), schemeType, possibleKeys, exposedKeyColumns, tableMeta, settings)
             : ExtractPointPrefix(match.PointPrefixLen, lambda.Ptr(), schemeType, possibleKeys, exposedKeyColumns, tableMeta, settings, rboCtx);
@@ -1202,7 +1202,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
 
         // Keep the read predicate and the point prefixes, so a lookup join can still probe the main table
         // or an index instead of this subtree.
-        if (allPointPrefixes && read->GetTableStorageType() == NYql::EStorageType::RowStorage) {
+        if (allPointPrefixes) {
             lookup->SourceRead = TOpTableLookup::TSourceRead{
                 .Predicate = TExpression(originalLambda, &ctx, &props),
                 .PointPrefixes = std::move(pointPrefixes),
@@ -1227,8 +1227,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
             && kqpCtx.Config->IsAutoIndexSelectionForIndexLookupJoinEnabled()
             && kqpCtx.Config->GetEnableKqpDataQueryStreamIdxLookupJoin() && (kqpCtx.IsDataQuery() || kqpCtx.IsGenericQuery());
 
-        if (winnerIdx == 0 && !forcedIndexMeta && lookupJoinCanUsePrefixes
-            && read->GetTableStorageType() == NYql::EStorageType::RowStorage && !pointPrefixes.empty()) {
+        if (winnerIdx == 0 && !forcedIndexMeta && lookupJoinCanUsePrefixes && !pointPrefixes.empty()) {
             read->RangeInfo = TOpRead::TRangeInfo {
                 .KeyColumns = mainMeta.KeyColumnNames,
                 .PointPrefixes = std::move(pointPrefixes),
@@ -1252,7 +1251,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
 
     // The prefix of the chosen table only. It is extracted, not predicted: the ranges of the read count the points over the
     // whole key, while a lookup join limits the points of the prefix columns alone.
-    if (!allPointPrefixes && read->GetTableStorageType() == NYql::EStorageType::RowStorage) {
+    if (isDataShard && !allPointPrefixes) {
         if (auto prefix = ExtractPointPrefix(chosen.PointPrefixLen, lambda.Ptr(), schemeType, possibleKeys, chosenKeyColumns,
                                              chosenIndexMeta ? *chosenIndexMeta : mainMeta, settings, rboCtx)) {
             if (costBasedSelection) {
@@ -1281,7 +1280,7 @@ TIntrusivePtr<IOperator> TPushRangesRule::SimpleMatchAndApply(const TIntrusivePt
     TIntrusivePtr<IOperator> source;
     if (rangeInfo.LiteralRange) {
         YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Literal range: " << KqpExprToPrettyString(*rangeInfo.LiteralRange, ctx);
-    } else if (kqpCtx.IsScanQuery() && storageType == NYql::EStorageType::RowStorage && !chosenIndexMeta) {
+    } else if (isDataShard && kqpCtx.IsScanQuery() && !chosenIndexMeta) {
         source = TryBuildComputedPointLookup(*read, *tableDesc, chosen, props.InfoUnitRegistry, ctx);
     }
 

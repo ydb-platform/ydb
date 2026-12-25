@@ -5823,6 +5823,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::ABORTED, result.GetIssues().ToString());
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Index implementation table disappeared");
 
+        AssertSuccessResult(execute("ALTER TABLE `/Root/TestTable` DROP INDEX idx;", TTxControl::NoTx()));
         AssertSuccessResult(execute(upsert, TTxControl::BeginTx().CommitTx()));
     }
 

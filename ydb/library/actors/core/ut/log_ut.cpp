@@ -354,7 +354,7 @@ Y_UNIT_TEST_SUITE(TLoggerActorTest) {
         TLoggerCounters counters(MakeIntrusive<TDynamicCounters>());
         const TString line = "short";
         const size_t plain = sizeof(TEvLog) + line.size();
-        const size_t bundled = plain + NEventBundle::AlignOffset(NEventBundle::PrefixSize, alignof(TEvLog));
+        const size_t bundled = plain + NEventBundle::PayloadOffset(alignof(TEvLog));
         auto settings = BufferSettings(bundled - 1);
         TLogBuffer buffer(counters, *settings);
         auto enqueue = [&] {

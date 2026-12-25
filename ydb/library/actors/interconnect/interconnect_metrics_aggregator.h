@@ -16,8 +16,8 @@ enum EMetricsAggregatorEvents {
 
 struct TPeerState {
     ui32 Connected = 0;
-    i64 ClockSkew = 0;
     ui32 RdmaRetryWatchdogPending = 0;
+    i64 ClockSkew = 0;
 };
 
 struct TEvRegisterPeer : TEventLocal<TEvRegisterPeer, EvRegisterPeer> {

@@ -1600,12 +1600,12 @@ Y_UNIT_TEST_SUITE(Interconnect) {
         };
 
         send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>("rack-a", "peer-1",
-            NInterconnectMetricsAggregator::TPeerState{.Connected = 1, .ClockSkew = 7, .RdmaRetryWatchdogPending = 1}));
+            NInterconnectMetricsAggregator::TPeerState{.Connected = 1, .RdmaRetryWatchdogPending = 1, .ClockSkew = 7}));
         waitForPendingSessions(1);
         UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "rack-a", "RdmaRetryWatchdogPendingSessions"), 1);
 
         send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>("rack-a", "peer-2",
-            NInterconnectMetricsAggregator::TPeerState{.Connected = 1, .ClockSkew = 14, .RdmaRetryWatchdogPending = 1}));
+            NInterconnectMetricsAggregator::TPeerState{.Connected = 1, .RdmaRetryWatchdogPending = 1, .ClockSkew = 14}));
         waitForPendingSessions(2);
         UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "rack-a", "Connected"), 2);
         UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "rack-a", "ClockSkewMicrosec"), 14);

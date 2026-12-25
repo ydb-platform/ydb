@@ -7012,7 +7012,6 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             CREATE TABLE `/Root/TestTable` (
                 Key Uint64,
                 Data String,
-                Embedding String,
                 PRIMARY KEY (Key),
                 INDEX secondary_idx GLOBAL ON (Data)
             );

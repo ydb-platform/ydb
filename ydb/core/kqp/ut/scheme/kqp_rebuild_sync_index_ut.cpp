@@ -74,8 +74,8 @@ public:
         });
     }
 
-    TExecuteQueryResult Execute(const TString& sql, const TExecuteQuerySettings& settings = NoRetryExecuteQuerySettings()) {
-        auto result = RunQuery(sql, settings);
+    TExecuteQueryResult Execute(const TString& sql) {
+        auto result = RunQuery(sql);
         UNIT_ASSERT_C(result.IsSuccess(), sql << "\n" << result.GetIssues().ToString());
         return result;
     }
@@ -218,7 +218,9 @@ void CheckChangefeedSchema(const TEvWriteRequest& event, const TString& expected
         NJson::TJsonValue schema;
         UNIT_ASSERT_C(NJson::ReadJsonTree(chunk.GetData(), &schema), chunk.GetData());
 
-        const auto& table = schema["tableChanges"].GetArraySafe().at(0)["table"];
+        const auto& tableChanges = schema["tableChanges"].GetArraySafe();
+        UNIT_ASSERT_VALUES_EQUAL_C(tableChanges.size(), 1, chunk.GetData());
+        const auto& table = tableChanges.front()["table"];
         UNIT_ASSERT_C(table["columns"].Has(expectedColumn), chunk.GetData());
         const auto& indexes = table["indexes"].GetMapSafe();
         UNIT_ASSERT_VALUES_EQUAL_C(indexes.size(), 1, chunk.GetData());
@@ -422,7 +424,7 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
     Y_UNIT_TEST(SerializesOwnerChangeWithRebuild) {
         TRebuildFixture test;
         auto& runtime = test.Runtime();
-        test.Execute(CreateIndexedTable, TExecuteQuerySettings());
+        AssertSuccessResult(test.RunQuery(CreateIndexedTable, TExecuteQuerySettings()));
 
         const TString originalOwner = "initial-owner@builtin";
         const TString newOwner = "new-owner@builtin";

@@ -127,6 +127,7 @@ public:
         } else if (settings.has_index()) {
             const bool isRebuild = settings.is_rebuild();
             const auto& indexPath = tablePath.Child(settings.index().name());
+            const TTableIndexInfo* existingIndex = nullptr;
             if (isRebuild) {
                 // For REBUILD INDEX, the index must already exist and be Ready
                 const auto checks = indexPath.Check();
@@ -148,7 +149,8 @@ public:
 
                 buildInfo->IsRebuild = true;
                 buildInfo->RebuildIndexName = TStringBuilder() << "__ydb_rebuild_" << ui64(BuildId);
-                if (Self->Indexes.at(indexPath.Base()->PathId)->State != NKikimrSchemeOp::EIndexStateReady) {
+                existingIndex = Self->Indexes.at(indexPath.Base()->PathId).Get();
+                if (existingIndex->State != NKikimrSchemeOp::EIndexStateReady) {
                     return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX requires a Ready index");
                 }
                 if (NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath)) {
@@ -204,7 +206,7 @@ public:
             }
 
             TString explain;
-            if (!Prepare(*buildInfo, settings, tableInfo, indexPath, explain)) {
+            if (!Prepare(*buildInfo, settings, tableInfo, existingIndex, explain)) {
                 return makeReply(explain);
             }
 
@@ -451,10 +453,9 @@ private:
     }
 
     bool Prepare(TIndexBuildInfo& buildInfo, const NKikimrIndexBuilder::TIndexBuildSettings& settings,
-                 TTableInfo::TPtr tableInfo, const TPath& indexPath, TString& explain) {
+                 TTableInfo::TPtr tableInfo, const TTableIndexInfo* existingIndex, TString& explain) {
         Y_ASSERT(settings.has_index());
         const auto& index = settings.index();
-        const auto* existingIndex = buildInfo.IsRebuild ? Self->Indexes.at(indexPath.Base()->PathId).Get() : nullptr;
 
         switch (index.type_case()) {
         case Ydb::Table::TableIndex::TypeCase::TYPE_NOT_SET:

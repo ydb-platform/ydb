@@ -527,10 +527,6 @@ OpenSSL is licensed under the Apache License 2.0, which means that
 
 
 ====================COPYRIGHT====================
- * Copyright 2014-2025 The OpenSSL Project Authors. All Rights Reserved.
-
-
-====================COPYRIGHT====================
  * Copyright 2015-2021 The OpenSSL Project Authors. All Rights Reserved.
 
 
@@ -767,6 +763,10 @@ OpenSSL is licensed under the Apache License 2.0, which means that
 
 
 ====================COPYRIGHT====================
+// Copyright 2014-2025 The OpenSSL Project Authors. All Rights Reserved.
+
+
+====================COPYRIGHT====================
 // Copyright 2020-2025 The OpenSSL Project Authors. All Rights Reserved.
 
 
@@ -870,6 +870,14 @@ License
 =======
 
 OpenSSL is licensed under the Apache License 2.0, which means that
+
+
+====================OpenSSL AND BSD-3-Clause====================
+// project. The module is, however, dual licensed under OpenSSL and
+// CRYPTOGAMS licenses depending on where you obtain it. For further
+// details see http://www.openssl.org/~appro/cryptogams/.
+//
+// Permission to use under GPLv2 terms is granted.
 
 
 ====================OpenSSL AND LicenseRef-scancode-other-permissive====================

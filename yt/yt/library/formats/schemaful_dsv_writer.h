@@ -3,8 +3,9 @@
 #include "helpers.h"
 #include "schemaless_writer_adapter.h"
 
-#include <yt/yt/client/formats/public.h>
 #include <yt/yt/client/formats/config.h>
+#include <yt/yt/client/formats/format_writer.h>
+#include <yt/yt/client/formats/public.h>
 
 #include <yt/yt/client/table_client/unversioned_writer.h>
 
@@ -36,12 +37,12 @@ ISchemalessFormatWriterPtr CreateSchemalessWriterForSchemafulDsv(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-NTableClient::IUnversionedRowsetWriterPtr CreateSchemafulWriterForSchemafulDsv(
+ISchemafulFormatWriterPtr CreateSchemafulWriterForSchemafulDsv(
     TSchemafulDsvFormatConfigPtr config,
     NTableClient::TTableSchemaPtr schema,
     NConcurrency::IAsyncOutputStreamPtr stream);
 
-NTableClient::IUnversionedRowsetWriterPtr CreateSchemafulWriterForSchemafulDsv(
+ISchemafulFormatWriterPtr CreateSchemafulWriterForSchemafulDsv(
     const NYTree::IAttributeDictionary& attributes,
     NTableClient::TTableSchemaPtr schema,
     NConcurrency::IAsyncOutputStreamPtr stream);

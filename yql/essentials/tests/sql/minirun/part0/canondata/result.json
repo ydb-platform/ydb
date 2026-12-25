@@ -1373,9 +1373,9 @@
     ],
     "test.test[select-distinct_empty_struct-new_2026_03-Debug]": [
         {
-            "checksum": "44d5ef86940344d859a7c26505d09445",
-            "size": 1943,
-            "uri": "https://{canondata_backend}/1889210/e36d97138cdd0c122c20e7eda32956ea73634652/resource.tar.gz#test.test_select-distinct_empty_struct-new_2026_03-Debug_/opt.yql"
+            "checksum": "20dd48ebc1753df08e8d470342bb4f45",
+            "size": 1948,
+            "uri": "https://{canondata_backend}/1597364/3b3879d1acf61f4ff0a34f8141900886cc6e257c/resource.tar.gz#test.test_select-distinct_empty_struct-new_2026_03-Debug_/opt.yql"
         }
     ],
     "test.test[select-distinct_empty_struct-new_2026_03-Results]": [

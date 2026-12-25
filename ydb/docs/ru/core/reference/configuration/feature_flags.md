@@ -102,3 +102,4 @@ feature_flags:
 | `enable_stable_node_names`                               | Включение [стабильных имен динамических узлов](node_broker_config.md) |
 | `enable_alter_database`                                  | Оператор [`ALTER DATABASE`](../../yql/reference/syntax/alter_database/index.md): изменение владельца и настроек базы данных |
 | `enable_alter_database_create_hive_first`                | Создание отдельного Hive для системных таблеток базы при создании базы данных |
+| `enable_vdisk_heap_allocator` | [Выделение stripe переменного размера](../../contributor/distributed-storage/vdisk-heap-allocator.md) для крупных блобов и небольших SST метаданных на выбранных VDisk |

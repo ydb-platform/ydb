@@ -40,6 +40,8 @@ items:
     items:
     - name: NodeWarden
       href: distributed-storage/node-warden.md
+    - name: Heap-аллокатор VDisk
+      href: distributed-storage/vdisk-heap-allocator.md
     - name: Группы прямого блочного доступа
       href: distributed-storage/direct-block-groups.md
     - name: DDisk

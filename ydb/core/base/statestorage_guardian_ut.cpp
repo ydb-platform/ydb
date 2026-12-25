@@ -21,6 +21,8 @@ enum class ERegistrationFailure {
     Undelivered,
     StaleStep,
     StaleSignature,
+    NoData,
+    UnexpectedStatus,
 };
 
 void CheckGuardianRegistration(ERegistrationFailure failure) {
@@ -88,13 +90,23 @@ void CheckGuardianRegistration(ERegistrationFailure failure) {
             // Return an old lookup snapshot while the real replica already has
             // a newer step or signature. Its registration check stays unchanged.
             if (!injected && service->second == replicas.front() && record.GetCookie() == 1) {
-                if (failure == ERegistrationFailure::StaleStep) {
+                if (failure == ERegistrationFailure::NoData) {
+                    record.SetStatus(NKikimrProto::NODATA);
+                    injected = true;
+                } else if (failure == ERegistrationFailure::StaleStep) {
                     record.SetCurrentStep(step - 1);
                     injected = true;
                 } else if (failure == ERegistrationFailure::StaleSignature) {
                     record.SetSignature(record.GetSignature() ^ 1);
                     injected = true;
                 }
+            }
+            if (failure == ERegistrationFailure::UnexpectedStatus && !injected
+                    && service->second == replicas.front() && record.GetCookie() == 2) {
+                // The registration reached the replica, but its reply cannot confirm it.
+                record.SetStatus(NKikimrProto::RACE);
+                runtime.EnableScheduleForActor(ev->Recipient);
+                injected = true;
             }
             if (record.FollowerInfoSize()) {
                 UNIT_ASSERT_VALUES_EQUAL(ActorIdFromProto(record.GetFollowerInfo(0).GetFollower()), follower);
@@ -111,8 +123,14 @@ void CheckGuardianRegistration(ERegistrationFailure failure) {
             return;
         }
         const ui32 attempt = ++attempts[ev->Recipient];
-        const ui32 expectedStep = failure == ERegistrationFailure::StaleStep
-            && ev->Recipient == replicas.front() && attempt == 1 ? step - 1 : step;
+        ui32 expectedStep = step;
+        if (ev->Recipient == replicas.front() && attempt == 1) {
+            if (failure == ERegistrationFailure::StaleStep) {
+                expectedStep = step - 1;
+            } else if (failure == ERegistrationFailure::NoData) {
+                expectedStep = 0;
+            }
+        }
         UNIT_ASSERT_VALUES_EQUAL(record.GetProposedStep(), expectedStep);
         if (failure == ERegistrationFailure::Undelivered && !injected && ev->Recipient == replicas.front()) {
             injected = true;
@@ -290,6 +308,14 @@ Y_UNIT_TEST_SUITE(TStateStorageGuardian) {
 
     Y_UNIT_TEST(GuardianRetriesUndeliveredRegistration) {
         CheckGuardianRegistration(ERegistrationFailure::Undelivered);
+    }
+
+    Y_UNIT_TEST(GuardianRegistersAfterNoDataLookup) {
+        CheckGuardianRegistration(ERegistrationFailure::NoData);
+    }
+
+    Y_UNIT_TEST(GuardianRetriesRegistrationAfterUnexpectedStatus) {
+        CheckGuardianRegistration(ERegistrationFailure::UnexpectedStatus);
     }
 
     Y_UNIT_TEST(GuardianRetriesRegistrationWithStaleStep) {

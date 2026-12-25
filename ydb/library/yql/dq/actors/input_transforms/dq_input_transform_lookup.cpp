@@ -968,7 +968,7 @@ private:
                             output.OutputListItems[i] = rightRowItems;
                         }
                     }
-                    continue; // Size accounted separetaly (header size is always added, boxed/string accounted in FillOutputRow)
+                    continue;   // Size accounted separetaly (header size is always added, boxed/string accounted in FillOutputRow)
                 case EOutputRowItemSource::None:
                     Y_ABORT();
                     break;

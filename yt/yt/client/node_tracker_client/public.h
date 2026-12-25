@@ -69,6 +69,8 @@ using TNodeAddressMap = THashMap<EAddressType, TAddressMap>;
 
 DECLARE_REFCOUNTED_CLASS(TNodeDirectory)
 class TNodeDescriptor;
+template <class TTags>
+struct TNodeDescriptorView;
 
 extern const std::string DefaultNetworkName;
 extern const TNetworkPreferenceList DefaultNetworkPreferences;

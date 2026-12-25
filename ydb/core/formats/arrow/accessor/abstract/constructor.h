@@ -26,13 +26,7 @@ private:
     virtual TString DoDebugString() const {
         return "";
     }
-<<<<<<< HEAD
-    virtual bool DoIsEqualWithSameTypeTo(const IConstructor& item) const = 0;
     virtual TString DoSerializeToString(const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const = 0;
-=======
-    virtual TBlobWithAdditionalAccessorData DoSerializeToBlobAndMeta(
-        const std::shared_ptr<IChunkedArray>& columnData, const TChunkConstructionData& externalInfo) const = 0;
->>>>>>> cb7afe16329 ([YDBBUGS-1580] Reconstruct actualized portion if settings changed. (#64759))
 
     virtual TConclusion<std::shared_ptr<IChunkedArray>> DoConstruct(
         const std::shared_ptr<NArrow::NAccessor::IChunkedArray>& originalArray, const TChunkConstructionData& externalInfo) const = 0;
@@ -70,17 +64,6 @@ public:
         AFL_VERIFY(originalArray);
         if (originalArray->GetType() == GetType()) {
             return originalArray;
-<<<<<<< HEAD
-        } else {
-            auto result = DoConstruct(originalArray, externalInfo);
-            if (result.IsFail()) {
-                return result;
-            }
-            AFL_VERIFY(result.GetResult()->GetRecordsCount() == originalArray->GetRecordsCount())("result", result.GetResult()->GetRecordsCount())(
-                                                      "original", originalArray->GetRecordsCount());
-            return result;
-=======
->>>>>>> cb7afe16329 ([YDBBUGS-1580] Reconstruct actualized portion if settings changed. (#64759))
         }
         return Reconstruct(originalArray, externalInfo);
     }

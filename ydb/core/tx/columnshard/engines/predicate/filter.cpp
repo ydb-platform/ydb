@@ -1,5 +1,6 @@
 #include "filter.h"
 
+#include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/formats/arrow/arrow_batch_builder.h>
 #include <ydb/core/formats/arrow/serializer/native.h>
 
@@ -10,9 +11,131 @@
 
 namespace NKikimr::NOlap {
 
+namespace {
+
+// First index in [from, to) where isBefore is false; isBefore must hold on a prefix of the range. Takes O(log(distance from `from`)) probes,
+// so walking two sorted sequences with it costs O(K log(M / K)) for K matches among M rows.
+template <class TIsBefore>
+ui64 GallopPartitionPoint(const ui64 from, const ui64 to, const TIsBefore& isBefore) {
+    ui64 low = from;
+    ui64 high = from;
+    ui64 step = 1;
+    while (high < to && isBefore(high)) {
+        low = high + 1;
+        high = (to - high > step) ? high + step : to;
+        step *= 2;
+    }
+    while (low < high) {
+        const ui64 middle = low + (high - low) / 2;
+        if (isBefore(middle)) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    return low;
+}
+
+ui64 GetSortableScanDataMemorySize(const ui64 columnsCount) {
+    // Every column is an accessor object in its own shared_ptr control block, plus the address of the current chunk.
+    return sizeof(NArrow::NMerger::TSortableScanData) +
+           columnsCount * (sizeof(NArrow::NAccessor::TTrivialArray) + 2 * sizeof(std::shared_ptr<void>) +
+                              sizeof(NArrow::NAccessor::IChunkedArray::TFullDataAddress) + sizeof(std::shared_ptr<arrow::Field>));
+}
+
+ui64 GetPredicateMemorySize(const TPredicateContainer& predicate) {
+    return predicate.IsAll() ? 0 : GetSortableScanDataMemorySize(predicate.NumColumns());
+}
+
+ui64 GetRangeMemorySize(const TPKRangeFilter& range) {
+    return sizeof(TPKRangeFilter) + GetPredicateMemorySize(range.GetPredicateFrom()) + GetPredicateMemorySize(range.GetPredicateTo());
+}
+
+}   // namespace
+
+size_t TPKRangesFilter::GetMemorySize() const {
+    return DataMemorySize + RangesMemorySize + (Points ? GetSortableScanDataMemorySize(Points->GetColumns().size()) : 0);
+}
+
+ui64 TPKRangesFilter::LowerBoundPoint(const NArrow::NMerger::TSortableBatchPosition& key, const ui64 from) const {
+    YDB_LOG_VERIFY(Points);
+    return GallopPartitionPoint(from, GetPointsCount(), [&](const ui64 pointIdx) {
+        return Points->ComparePartial(pointIdx, *key.GetSorting(), key.GetPosition()) == std::partial_ordering::less;
+    });
+}
+
+TPKRangeFilter TPKRangesFilter::BuildPointRange(const ui64 pointIdx) const {
+    YDB_LOG_VERIFY(pointIdx < GetPointsCount());
+    NArrow::NMerger::TSortableBatchPosition row(Data, pointIdx, false);
+    auto from = TPredicateContainer::BuildPredicateFrom(TPredicate(NKernels::EOperation::GreaterEqual, row)).DetachResult();
+    auto to = TPredicateContainer::BuildPredicateTo(TPredicate(NKernels::EOperation::LessEqual, row)).DetachResult();
+    return TPKRangeFilter::Build(std::move(from), std::move(to)).DetachResult();
+}
+
+bool TPKRangesFilter::ForEachRange(const std::function<bool(const TPKRangeFilter&)>& callback) const {
+    if (Points) {
+        for (ui64 i = 0; i < GetPointsCount(); ++i) {
+            if (!callback(BuildPointRange(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for (auto&& i : SortedRanges) {
+        if (!callback(i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+TConclusion<NArrow::TColumnFilter> TPKRangesFilter::BuildPointsFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const {
+    auto result = NArrow::TColumnFilter::BuildDenyFilter();
+    const ui64 recordsCount = data->num_rows();
+    if (!recordsCount) {
+        return result;
+    }
+    NArrow::NMerger::TSortableScanData rows(0, data, Data->schema()->field_names());
+    const auto compare = [&](const ui64 pointIdx, const ui64 rowIdx) {
+        YDB_LOG_VERIFY(rows.InitPosition(rowIdx));
+        return Points->Compare(pointIdx, rows, rowIdx);
+    };
+    const ui64 pointsCount = GetPointsCount();
+    ui64 pointIdx = GallopPartitionPoint(0, pointsCount, [&](const ui64 idx) {
+        return compare(idx, 0) == std::partial_ordering::less;
+    });
+    ui64 rowIdx = 0;
+    ui64 filled = 0;
+    while (pointIdx < pointsCount && rowIdx < recordsCount) {
+        rowIdx = GallopPartitionPoint(rowIdx, recordsCount, [&](const ui64 idx) {
+            return compare(pointIdx, idx) == std::partial_ordering::greater;
+        });
+        if (rowIdx == recordsCount) {
+            break;
+        }
+        const std::partial_ordering cmp = compare(pointIdx, rowIdx);
+        if (cmp == std::partial_ordering::equivalent) {
+            result.Add(false, rowIdx - filled);
+            result.Add(true, 1);
+            filled = ++rowIdx;
+        } else if (cmp == std::partial_ordering::less) {
+            pointIdx = GallopPartitionPoint(pointIdx + 1, pointsCount, [&](const ui64 idx) {
+                return compare(idx, rowIdx) == std::partial_ordering::less;
+            });
+        } else {
+            ++rowIdx;
+        }
+    }
+    result.Add(false, recordsCount - filled);
+    return result;
+}
+
 TConclusion<NArrow::TColumnFilter> TPKRangesFilter::BuildFilter(const std::shared_ptr<NArrow::TGeneralContainer>& data) const {
     if (IsEmpty()) {
         return NArrow::TColumnFilter::BuildAllowFilter();
+    }
+    if (Points) {
+        return BuildPointsFilter(data);
     }
 
     auto result = NArrow::TColumnFilter::BuildDenyFilter();
@@ -119,12 +242,20 @@ TConclusionStatus TPKRangesFilter::Add(std::optional<NOlap::TPredicate> f, std::
     if (FakeRanges) {
         FakeRanges = false;
         SortedRanges.clear();
+        RangesMemorySize = 0;
     }
     SortedRanges.emplace_back(pkRangeFilterConclusion.DetachResult());
+    RangesMemorySize += GetRangeMemorySize(SortedRanges.back());
+    MemoryGuard.Reset(GetMemorySize());
     return TConclusionStatus::Success();
 }
 
 TString TPKRangesFilter::DebugString() const {
+    if (Points) {
+        const ui64 count = GetPointsCount();
+        return TStringBuilder() << "points{count=" << count << ";first=" << Points->DebugJson(0).GetStringRobust()
+                                << ";last=" << Points->DebugJson(count - 1).GetStringRobust() << "}";
+    }
     if (SortedRanges.empty()) {
         return "no_ranges";
     } else {
@@ -138,6 +269,12 @@ TString TPKRangesFilter::DebugString() const {
 
 std::set<ui32> TPKRangesFilter::GetColumnIds(const TIndexInfo& indexInfo) const {
     std::set<ui32> result;
+    if (Points) {
+        for (auto&& f : Points->GetFields()) {
+            result.emplace(indexInfo.GetColumnIdVerified(f->name()));
+        }
+        return result;
+    }
     for (auto&& i : SortedRanges) {
         for (auto&& c : i.GetColumnIds(indexInfo)) {
             result.emplace(c);
@@ -147,6 +284,11 @@ std::set<ui32> TPKRangesFilter::GetColumnIds(const TIndexInfo& indexInfo) const 
 }
 
 bool TPKRangesFilter::CheckPoint(const NArrow::NMerger::TSortableBatchPosition& point) const {
+    if (Points) {
+        const ui64 idx = LowerBoundPoint(point, 0);
+        return idx < GetPointsCount() &&
+               Points->ComparePartial(idx, *point.GetSorting(), point.GetPosition()) == std::partial_ordering::equivalent;
+    }
     for (auto&& i : SortedRanges) {
         if (i.CheckPoint(point)) {
             return true;
@@ -157,6 +299,23 @@ bool TPKRangesFilter::CheckPoint(const NArrow::NMerger::TSortableBatchPosition& 
 
 TPKRangeFilter::EUsageClass TPKRangesFilter::GetUsageClass(
     const NArrow::NMerger::TSortableBatchPosition& start, const NArrow::NMerger::TSortableBatchPosition& end) const {
+    if (Points) {
+        const ui64 idx = LowerBoundPoint(start, 0);
+        if (idx == GetPointsCount()) {
+            return TPKRangeFilter::EUsageClass::NoUsage;
+        }
+        // The same decisions TPKRangeFilter::GetUsageClass takes for the range [point, point]
+        const std::partial_ordering withStart = Points->ComparePartial(idx, *start.GetSorting(), start.GetPosition());
+        const std::partial_ordering withEnd = Points->ComparePartial(idx, *end.GetSorting(), end.GetPosition());
+        if (withStart != std::partial_ordering::greater && withStart != std::partial_ordering::unordered &&
+            withEnd != std::partial_ordering::less && withEnd != std::partial_ordering::unordered) {
+            return TPKRangeFilter::EUsageClass::FullUsage;
+        }
+        if (withEnd == std::partial_ordering::greater) {
+            return TPKRangeFilter::EUsageClass::NoUsage;
+        }
+        return TPKRangeFilter::EUsageClass::PartialUsage;
+    }
     if (SortedRanges.empty()) {
         return TPKRangeFilter::EUsageClass::FullUsage;
     }
@@ -176,6 +335,7 @@ TPKRangeFilter::EUsageClass TPKRangesFilter::GetUsageClass(
 
 TPKRangesFilter::TPKRangesFilter(const std::shared_ptr<arrow::RecordBatch>& data)
     : Data(data)
+    , DataMemorySize(NArrow::GetBatchMemorySize(data))
     , MemoryGuard(GetMemorySize())
 {
     auto range = TPKRangeFilter::Build(TPredicateContainer::BuildNullPredicateFrom(), TPredicateContainer::BuildNullPredicateTo());
@@ -186,8 +346,8 @@ TPKRangesFilter::TPKRangesFilter(const std::shared_ptr<arrow::RecordBatch>& data
 std::shared_ptr<arrow::RecordBatch> TPKRangesFilter::SerializeToRecordBatch(const std::shared_ptr<arrow::Schema>& pkSchema) const {
     auto fullSchema = NArrow::TStatusValidator::GetValid(
         pkSchema->AddField(pkSchema->num_fields(), std::make_shared<arrow::Field>(".ydb_operation_type", arrow::uint32())));
-    auto builders = NArrow::MakeBuilders(fullSchema, SortedRanges.size() * 2);
-    for (auto&& i : SortedRanges) {
+    auto builders = NArrow::MakeBuilders(fullSchema, Size() * 2);
+    ForEachRange([&](const TPKRangeFilter& i) {
         i.GetPredicateFrom().AppendPointTo(builders);
         for (ui32 idx = i.GetPredicateFrom().NumColumns(); idx < (ui32)pkSchema->num_fields(); ++idx) {
             NArrow::TStatusValidator::Validate(builders[idx]->AppendNull());
@@ -199,16 +359,25 @@ std::shared_ptr<arrow::RecordBatch> TPKRangesFilter::SerializeToRecordBatch(cons
             NArrow::TStatusValidator::Validate(builders[idx]->AppendNull());
         }
         NArrow::Append<arrow::UInt32Type>(*builders[pkSchema->num_fields()], (ui32)i.GetPredicateTo().GetCompareType());
-    }
-    return arrow::RecordBatch::Make(fullSchema, SortedRanges.size() * 2, NArrow::Finish(std::move(builders)));
+        return true;
+    });
+    return arrow::RecordBatch::Make(fullSchema, Size() * 2, NArrow::Finish(std::move(builders)));
 }
 
 std::shared_ptr<NKikimr::NOlap::TPKRangesFilter> TPKRangesFilter::BuildFromRecordBatchLines(const std::shared_ptr<arrow::RecordBatch>& batch) {
     std::shared_ptr<TPKRangesFilter> result = std::make_shared<TPKRangesFilter>(TPKRangesFilter(batch));
-    for (ui32 i = 0; i < batch->num_rows(); ++i) {
-        NArrow::NMerger::TSortableBatchPosition batchRow(batch, i, false);
-        result->Add(TPredicate(NKernels::EOperation::GreaterEqual, batchRow), TPredicate(NKernels::EOperation::LessEqual, batchRow)).Validate();
+    if (!batch->num_rows()) {
+        return result;
     }
+    result->FakeRanges = false;
+    result->SortedRanges.clear();
+    result->Points = std::make_shared<NArrow::NMerger::TSortableScanData>(0, batch);
+    for (ui64 i = 1; i < result->GetPointsCount(); ++i) {
+        YDB_LOG_VERIFY(result->Points->Compare(i - 1, *result->Points, i) == std::partial_ordering::less,
+            {"event", "points_not_sorted"},
+            {"position", i});
+    }
+    result->MemoryGuard.Reset(result->GetMemorySize());
     return result;
 }
 

@@ -102,9 +102,11 @@ Y_UNIT_TEST_SUITE(TColumnShardPredicateRangesBuilder) {
         UNIT_ASSERT_C(!dbg.empty(), dbg);
         // Explicit NULL in the second key column must be counted into the predicate prefix
         // (old behavior produced NumColumns==1 for the To predicate).
-        const NOlap::TPKRangeFilter& pkRange = *filter->begin();
-        UNIT_ASSERT_VALUES_EQUAL(pkRange.GetPredicateFrom().NumColumns(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(pkRange.GetPredicateTo().NumColumns(), 2u);
+        filter->ForEachRange([](const NOlap::TPKRangeFilter& pkRange) {
+            UNIT_ASSERT_VALUES_EQUAL(pkRange.GetPredicateFrom().NumColumns(), 2u);
+            UNIT_ASSERT_VALUES_EQUAL(pkRange.GetPredicateTo().NumColumns(), 2u);
+            return true;
+        });
     }
 
     Y_UNIT_TEST_TWIN(QueryServiceAst_And_Execute_RangeByPrefix, NewRbo) {
@@ -446,9 +448,12 @@ Y_UNIT_TEST_SUITE(TColumnShardPredicateRangesBuilder) {
         builder.AddRange(std::move(ser));
         auto filter = builder.Finish();
         UNIT_ASSERT_C(filter.IsSuccess(), filter.GetErrorMessage());
-        const NOlap::TPKRangeFilter& pkRange = *filter->begin();
-        UNIT_ASSERT_VALUES_EQUAL(pkRange.GetPredicateFrom().NumColumns(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(pkRange.GetPredicateTo().NumColumns(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(filter->Size(), 1);
+        filter->ForEachRange([](const NOlap::TPKRangeFilter& pkRange) {
+            UNIT_ASSERT_VALUES_EQUAL(pkRange.GetPredicateFrom().NumColumns(), 2u);
+            UNIT_ASSERT_VALUES_EQUAL(pkRange.GetPredicateTo().NumColumns(), 2u);
+            return true;
+        });
     }
 
     // 2-column PK only: reject 3-column serialized prefix (IsAmbiguousReason).

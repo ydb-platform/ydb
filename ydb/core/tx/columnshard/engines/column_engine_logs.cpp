@@ -215,20 +215,30 @@ private:
             intervals.EachRange(collector);
         }
 
-        for (auto& filter : PkRangesFilter) {
-            const auto& from = filter.GetPredicateFrom();
-            const auto& to = filter.GetPredicateTo();
+        if (PkRangesFilter.HasPoints()) {
+            const auto& points = PkRangesFilter.GetPointsVerified();
+            for (i64 i = 0; i < points->num_rows(); ++i) {
+                const auto& leftBorder = TBorder::MakeLeft(TPositionView(NArrow::TSimpleRow(points, i)), true);
+                const auto& rightBorder = TBorder::MakeRight(TPositionView(NArrow::TSimpleRow(points, i)), true);
+                intervals.EachIntersection(leftBorder, rightBorder, collector);
+            }
+        } else {
+            PkRangesFilter.ForEachRange([&](const TPKRangeFilter& filter) {
+                const auto& from = filter.GetPredicateFrom();
+                const auto& to = filter.GetPredicateTo();
 
-            const auto& leftBorder =
-                from.IsAll() ? TBorder::MakeLeft(TPositionView::MakeLeftInf(), false)
-                             : TBorder::MakeLeft(
-                                   TPositionView(NArrow::TSimpleRow(from.GetSortableBatchPosition().MakeRecordBatch(), 0)), from.IsInclude());
-            const auto& rightBorder =
-                to.IsAll()
-                    ? TBorder::MakeRight(TPositionView::MakeRightInf(), false)
-                    : TBorder::MakeRight(TPositionView(NArrow::TSimpleRow(to.GetSortableBatchPosition().MakeRecordBatch(), 0)), to.IsInclude());
+                const auto& leftBorder =
+                    from.IsAll() ? TBorder::MakeLeft(TPositionView::MakeLeftInf(), false)
+                                 : TBorder::MakeLeft(TPositionView(NArrow::TSimpleRow(from.GetSortableBatchPosition().MakeRecordBatch(), 0)),
+                                       from.IsInclude());
+                const auto& rightBorder =
+                    to.IsAll() ? TBorder::MakeRight(TPositionView::MakeRightInf(), false)
+                               : TBorder::MakeRight(
+                                     TPositionView(NArrow::TSimpleRow(to.GetSortableBatchPosition().MakeRecordBatch(), 0)), to.IsInclude());
 
-            intervals.EachIntersection(leftBorder, rightBorder, collector);
+                intervals.EachIntersection(leftBorder, rightBorder, collector);
+                return true;
+            });
         }
 
         TotalPortionsCount += selectedPortionsMap.size();

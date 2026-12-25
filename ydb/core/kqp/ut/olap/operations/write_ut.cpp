@@ -9,6 +9,7 @@
 #include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/runtime/kqp_write_actor_settings.h>
+#include <ydb/core/tx/columnshard/engines/predicate/filter.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/test_helper/controllers.h>
 #include <ydb/core/protos/long_tx_service_config.pb.h>
@@ -18,8 +19,12 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/random/fast.h>
+#include <util/system/mem_info.h>
+#include <util/system/rusage.h>
 
+#include <atomic>
 #include <limits>
+#include <thread>
 
 namespace NKikimr::NKqp {
 
@@ -658,6 +663,125 @@ Y_UNIT_TEST_SUITE(KqpOlapWrite) {
         helper.SendDataViaActorSystem("/Root/TextTable", makeBatch(1, 6000));
         helper.SendDataViaActorSystem("/Root/TextTable", makeBatch(2, 20000), Ydb::StatusIds::BAD_REQUEST);
         UNIT_ASSERT_VALUES_EQUAL(helper.GetQueryResult("SELECT COUNT(*) FROM `/Root/TextTable`;"), "[[1u]]");
+    }
+
+    class TPeakMemorySampler {
+    private:
+        const ui64 StartRss;
+        std::atomic<bool> Stopped = false;
+        std::atomic<ui64> PeakRss;
+        std::atomic<ui64> PeakFiltersBytes = 0;
+        std::thread Thread;
+
+        static ui64 GetRss() {
+            return NMemInfo::GetMemInfo().RSS;
+        }
+
+        static void UpdateMax(std::atomic<ui64>& peak, const ui64 value) {
+            ui64 current = peak.load();
+            while (value > current && !peak.compare_exchange_weak(current, value)) {
+            }
+        }
+
+    public:
+        TPeakMemorySampler()
+            : StartRss(GetRss())
+            , PeakRss(StartRss)
+            , Thread([this]() {
+                while (!Stopped.load()) {
+                    UpdateMax(PeakRss, GetRss());
+                    UpdateMax(PeakFiltersBytes, NOlap::TPKRangesFilter::GetFiltersTotalMemorySize());
+                    Sleep(TDuration::MilliSeconds(5));
+                }
+            })
+        {
+        }
+
+        ~TPeakMemorySampler() {
+            Stop();
+        }
+
+        void Stop() {
+            if (Thread.joinable()) {
+                Stopped = true;
+                Thread.join();
+            }
+        }
+
+        ui64 GetRssGrowth() const {
+            return PeakRss.load() - StartRss;
+        }
+
+        ui64 GetPeakFiltersBytes() const {
+            return PeakFiltersBytes.load();
+        }
+    };
+
+    // An UPSERT without some of the columns makes the shard read the stored rows of the batch before the write. That read must take
+    // memory comparable to the write itself: a single write operation is up to 64 MB, and a node runs many of them at once (YDB-3871).
+    Y_UNIT_TEST(UpsertWithAbsentColumnMemory) {
+        auto csController = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<NKikimr::NYDBTest::NColumnShard::TController>();
+        csController->DisableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
+
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableOlapSink(true);
+        TKikimrRunner kikimr(settings);
+        auto queryClient = kikimr.GetQueryClient();
+
+        TTypedLocalHelper helper("Utf8", kikimr);
+        for (const TString name : { "RestoreFull", "RestorePartial" }) {
+            helper.ExecuteSchemeQuery(TStringBuilder() << "CREATE TABLE `/Root/" << name << R"(` (
+                    ts Timestamp NOT NULL,
+                    user_id Uint64 NOT NULL,
+                    event_id Uint64 NOT NULL,
+                    value Uint64,
+                    extra Timestamp,
+                    PRIMARY KEY (ts, user_id, event_id)
+                )
+                PARTITION BY HASH(user_id)
+                WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+            )");
+        }
+
+        constexpr ui64 RowsCount = 500000;
+        const auto upsert = [&](const TString& table, const bool withExtra) {
+            const TString query = TStringBuilder() << R"(
+                $rows = ListMap(ListFromRange(0ul, )" << RowsCount << R"(ul), ($x) -> { RETURN AsStruct($x AS item); });
+                UPSERT INTO `/Root/)" << table << "` (ts, user_id, event_id, value" << (withExtra ? ", extra" : "") << R"()
+                SELECT Unwrap(CAST(item AS Timestamp)) AS ts, item AS user_id, item AS event_id, item AS value)"
+                << (withExtra ? ", Nothing(Timestamp?) AS extra" : "") << R"(
+                FROM AS_TABLE($rows);
+            )";
+            const auto cpuTime = []() {
+                const TRusage usage = TRusage::Get();
+                return usage.Utime + usage.Stime;
+            };
+            TPeakMemorySampler sampler;
+            const TInstant start = TInstant::Now();
+            const TDuration cpuStart = cpuTime();
+            const auto result = queryClient
+                                    .ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx(),
+                                        NYdb::NQuery::TExecuteQuerySettings().ClientTimeout(TDuration::Minutes(5)))
+                                    .ExtractValueSync();
+            const TDuration cpu = cpuTime() - cpuStart;
+            const TDuration duration = TInstant::Now() - start;
+            sampler.Stop();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            Cerr << "UPSERT INTO " << table << (withExtra ? " with all columns" : " without extra") << ": RSS growth "
+                 << sampler.GetRssGrowth() / 1_MB << " MB, PK ranges filters accounted " << sampler.GetPeakFiltersBytes() / 1_MB << " MB, time "
+                 << duration.MilliSeconds() << " ms, process CPU " << cpu.MilliSeconds() << " ms" << Endl;
+            return sampler.GetRssGrowth();
+        };
+
+        // the first write sets the baseline: a later write may reuse the memory the allocator keeps, so its growth is not overstated
+        const ui64 fullGrowth = upsert("RestoreFull", true);
+        const ui64 partialNewGrowth = upsert("RestorePartial", false);
+        const ui64 partialExistingGrowth = upsert("RestorePartial", false);
+        UNIT_ASSERT_VALUES_EQUAL(helper.GetQueryResult("SELECT COUNT(*) FROM `/Root/RestorePartial`;"), "[[500000u]]");
+        UNIT_ASSERT_LT_C(partialNewGrowth, 4 * fullGrowth, "an UPSERT without extra into an empty table takes "
+            << partialNewGrowth / 1_MB << " MB, with all columns " << fullGrowth / 1_MB << " MB");
+        UNIT_ASSERT_LT_C(partialExistingGrowth, 4 * fullGrowth, "an UPSERT without extra over stored rows takes "
+            << partialExistingGrowth / 1_MB << " MB, with all columns " << fullGrowth / 1_MB << " MB");
     }
 
     Y_UNIT_TEST(MultiWriteInTimeDiffSchemas) {

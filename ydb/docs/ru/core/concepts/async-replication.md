@@ -165,7 +165,9 @@ replication-scope: прежний адрес раздела исходной с�
 
   * [Пользовательские топики](datamodel/topic.md) при выполнении условий:
 
+{% if feature_flags.enable_topic_replication == false %}
     {% include [topic-replication-experimental-warning](../_includes/topic-replication-experimental-warning.md) %}
+{% endif %}
 
     * [уровень согласованности](#consistency-levels) `ROW`;
     * при создании нового целевого топика все партиции исходного топика активны, имеют последовательные идентификаторы с нуля и не имеют родительских или дочерних партиций.

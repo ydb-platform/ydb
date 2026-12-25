@@ -165,7 +165,9 @@ For recommendations on grouping tables by application and consistency requiremen
 
   * [User topics](datamodel/topic.md) under the following conditions:
 
+{% if feature_flags.enable_topic_replication == false %}
     {% include [topic-replication-experimental-warning](../_includes/topic-replication-experimental-warning.md) %}
+{% endif %}
 
     * The [consistency level](#consistency-levels) is `ROW`.
     * When replication creates a new destination topic, all source partitions must be active, have consecutive IDs starting at zero, and have no parent or child partitions.

@@ -97,20 +97,25 @@ namespace NYdb::inline Dev::NTopic {
 
         Y_UNIT_TEST(FlushSubscriberCanCloseWithoutLosingAck) {
             TAckServer server;
+            server.Service.AcksPerResponse = 2;
             auto settings = WriteSettings();
-            auto acked = NThreading::NewPromise();
-            settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor()).AcksHandler([acked](auto&) mutable {
-                acked.SetValue();
+            NThreading::TFuture<bool> second;
+            auto acked = NThreading::NewPromise<bool>();
+            settings.EventHandlers_.HandlersExecutor(CreateSyncExecutor()).AcksHandler([acked, &second](auto& event) mutable {
+                acked.SetValue(event.Acks.size() == 2 && second.HasValue());
             });
             auto session = CreateSession(server, settings, CreateSyncExecutor());
-            session->Write(TakeToken(*session), "payload");
+            session->Write(TakeToken(*session), "first");
+            auto first = session->Flush();
+            session->Write(TakeToken(*session), "second");
+            second = session->Flush();
             auto closed = NThreading::NewPromise<bool>();
-            session->Flush().Subscribe([session, closed](const auto& result) mutable {
+            first.Subscribe([session, closed](const auto& result) mutable {
                 closed.SetValue(result.GetValue() && session->Close());
             });
             server.Service.AllowAck.SetValue();
             UNIT_ASSERT(closed.GetFuture().GetValue(Timeout));
-            UNIT_ASSERT(acked.GetFuture().HasValue());
+            UNIT_ASSERT(acked.GetFuture().GetValue(Timeout));
         }
     } // Y_UNIT_TEST_SUITE(TopicWriteSessionFlush)
 } // namespace NYdb::NTopic

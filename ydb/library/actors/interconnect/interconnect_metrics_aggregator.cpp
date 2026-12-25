@@ -12,12 +12,6 @@ namespace {
 class TInterconnectMetricsAggregatorActor
     : public TActorBootstrapped<TInterconnectMetricsAggregatorActor>
 {
-    struct TPeerState {
-        ui32 Connected = 0;
-        i64 ClockSkew = 0;
-        ui32 RdmaRetryWatchdogPending = 0;
-    };
-
     struct TLabelState {
         THashMap<TString, TPeerState> Peers;
         NMonitoring::TDynamicCounters::TCounterPtr ConnectedCounter;
@@ -106,7 +100,7 @@ private:
 
     void Handle(TEvRegisterPeer::TPtr& ev) {
         auto& label = GetLabelState(ev->Get()->PeerLabel);
-        label.Peers.try_emplace(ev->Get()->PeerName);
+        label.Peers.insert_or_assign(ev->Get()->PeerName, ev->Get()->State);
         RecalculateAndPublish(label);
     }
 

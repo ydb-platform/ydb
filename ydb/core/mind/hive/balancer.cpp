@@ -225,7 +225,7 @@ protected:
                 {"logPrefix", GetLogPrefix()});
             Hive->ProcessTabletBalancer();
         } else {
-            Send(Hive->SelfId(), new TEvPrivate::TEvBalancerOut());
+            Send(Hive->SelfId(), NActors::NewEvent<TEvPrivate::TEvBalancerOut>());
         }
         return IActor::PassAway();
     }

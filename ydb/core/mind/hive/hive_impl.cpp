@@ -1310,7 +1310,7 @@ void THive::Handle(TEvHive::TEvReassignTablet::TPtr &ev) {
         if (!tablet->CanParticipateInReassign()
                 && Find(tablet->ActorsToNotifyOnRestart, ev->Sender) != tablet->ActorsToNotifyOnRestart.end())
         {
-            Send(ev->Sender, new TEvPrivate::TEvRestartCancelled(tablet->GetFullTabletId()));
+            Send(ev->Sender, NActors::NewEvent<TEvPrivate::TEvRestartCancelled>(tablet->GetFullTabletId()));
             return;
         }
         const auto& record(ev->Get()->Record);

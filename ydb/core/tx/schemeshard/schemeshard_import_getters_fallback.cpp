@@ -25,7 +25,7 @@ public:
     }
 
     void Bootstrap() {
-        Send(ReplyTo, new TEvPrivate::TEvImportSchemeReady(ImportInfo->Id, ItemIdx, false, GetImportDisabledMessage(*ImportInfo)));
+        Send(ReplyTo, NActors::NewEvent<TEvPrivate::TEvImportSchemeReady>(ImportInfo->Id, ItemIdx, false, GetImportDisabledMessage(*ImportInfo)));
         PassAway();
     }
 
@@ -44,7 +44,7 @@ public:
     }
 
     void Bootstrap() {
-        Send(ReplyTo, new TEvPrivate::TEvImportSchemaMappingReady(ImportInfo->Id, false, GetImportDisabledMessage(*ImportInfo)));
+        Send(ReplyTo, NActors::NewEvent<TEvPrivate::TEvImportSchemaMappingReady>(ImportInfo->Id, false, GetImportDisabledMessage(*ImportInfo)));
         PassAway();
     }
 

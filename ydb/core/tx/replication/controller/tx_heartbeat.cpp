@@ -291,7 +291,7 @@ public:
 
         for (const auto replicationId : Self->DeferredAlters) {
             if (!Self->HasPendingAlter(replicationId)) {
-                ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
+                ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvResumeDeferredAlter>(replicationId));
             }
         }
 
@@ -424,7 +424,7 @@ public:
 
         for (const auto replicationId : Self->DeferredAlters) {
             if (!Self->HasPendingAlter(replicationId)) {
-                ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
+                ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvResumeDeferredAlter>(replicationId));
             }
         }
     }
@@ -462,7 +462,7 @@ void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, 
     if (global) {
         CommitRetryScheduled = true;
     }
-    ctx.Schedule(delay, new TEvPrivate::TEvRetryCommit(*kind, std::move(ev)));
+    ctx.Schedule(delay, NActors::NewEvent<TEvPrivate::TEvRetryCommit>(*kind, std::move(ev)));
 }
 
 void TController::Handle(TEvPrivate::TEvRetryCommit::TPtr& ev, const TActorContext& ctx) {

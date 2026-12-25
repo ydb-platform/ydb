@@ -13,7 +13,7 @@ namespace NKikimr::NBlobDepot {
                 if (!Agent.ManagedBridgeChild) {
                     return EndWithError(NKikimrProto::ERROR, "not implemented");
                 }
-                auto get = std::make_unique<TEvBlobStorage::TEvGet>(Request.OriginalId, 0, 0,
+                auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(Request.OriginalId, 0, 0,
                     Request.Deadline, NKikimrBlobStorage::AsyncRead);
                 if (Request.OriginalGroupId == Agent.VirtualGroupId) {
                     get->ForceGroupGeneration = Request.ForceGroupGeneration;
@@ -45,7 +45,7 @@ namespace NKikimr::NBlobDepot {
                         }
                         memcpy(data.Detach() + diff.Offset, diff.Buffer.data(), diff.Buffer.size());
                     }
-                    auto put = std::make_unique<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
+                    auto put = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
                         .BlobId = Request.PatchedId,
                         .Buffer = TRope(std::move(data)),
                         .Deadline = Request.Deadline,

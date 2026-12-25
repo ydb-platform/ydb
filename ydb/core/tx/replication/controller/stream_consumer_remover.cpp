@@ -15,7 +15,7 @@ namespace NKikimr::NReplication::NController {
 
 class TStreamConsumerRemover: public TActorBootstrapped<TStreamConsumerRemover> {
     void RequestPermission() {
-        Send(Parent, new TEvPrivate::TEvRequestDropStream());
+        Send(Parent, NActors::NewEvent<TEvPrivate::TEvRequestDropStream>());
         Become(&TThis::StateRequestPermission);
     }
 

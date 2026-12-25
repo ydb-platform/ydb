@@ -93,7 +93,7 @@ public:
     }
 
     void ReplyAndDie(bool success = true, const TString& error = "") {
-        Send(SchemeShard, new TEvPrivate::TEvContinuousBackupCleanerResult(BackupId, Item, success, error));
+        Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvContinuousBackupCleanerResult>(BackupId, Item, success, error));
         PassAway();
     }
 

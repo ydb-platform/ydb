@@ -374,7 +374,7 @@ public:
 
     void Bootstrap() {
         Deadline = Now() + TDuration::Minutes(1);
-        Schedule(TDuration::Minutes(1), new TEvPrivate::TEvExportKesusTimeout());
+        Schedule(TDuration::Minutes(1), NActors::NewEvent<TEvPrivate::TEvExportKesusTimeout>());
         DescribeResources();
     }
 
@@ -513,7 +513,7 @@ private:
             result->Error = std::move(error);
             Send(Owner, result.Release());
         } else {
-            Send(Owner, new TEvPrivate::TEvKesusResourcesDescribeResult(success, std::move(resources), std::move(error)));
+            Send(Owner, NActors::NewEvent<TEvPrivate::TEvKesusResourcesDescribeResult>(success, std::move(resources), std::move(error)));
         }
         PassAway();
     }
@@ -743,7 +743,7 @@ class TSchemeUploader: public TExportFilesUploader<TSchemeUploader<TSettings>, T
             {"error", error},
         );
 
-        this->Send(SchemeShard, new TEvPrivate::TEvExportSchemeUploadResult(ExportId, ItemIdx, success, error));
+        this->Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvExportSchemeUploadResult>(ExportId, ItemIdx, success, error));
         this->PassAway();
     }
 
@@ -933,7 +933,7 @@ private:
             {"error", error},
         );
 
-        this->Send(SchemeShard, new TEvPrivate::TEvExportUploadMetadataResult(ExportId, success, error));
+        this->Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvExportUploadMetadataResult>(ExportId, success, error));
         this->PassAway();
     }
 

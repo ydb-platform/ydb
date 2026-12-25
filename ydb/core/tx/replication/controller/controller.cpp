@@ -189,7 +189,7 @@ void TController::SwitchToWork(const TActorContext& ctx) {
     // but their commands are not. Otherwise a child partition that is not running
     // anywhere is never read. Boot them after a grace period, so that workers still
     // running on nodes are re-adopted from TEvStatus first instead of being doubled.
-    Schedule(BootPersistedWorkersDelay, new TEvPrivate::TEvBootPersistedWorkers());
+    Schedule(BootPersistedWorkersDelay, NActors::NewEvent<TEvPrivate::TEvBootPersistedWorkers>());
 
     ProgressChecksumsAndAlters(ctx);
     RunTxIndexBuild(ctx);
@@ -341,7 +341,7 @@ void TController::UpdateDoneWait(ui64 replicationId, NIceDb::TNiceDb& db, const 
         PauseAlteringTargets(db, *replication);
         const auto timeout = TDuration::Seconds(DoneCommitTimeoutSeconds);
         wait.Deadline = ctx.Monotonic() + timeout;
-        ctx.Schedule(timeout, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
+        ctx.Schedule(timeout, NActors::NewEvent<TEvPrivate::TEvResumeDeferredAlter>(replicationId));
         return;
     }
     if (wait.Expired || ctx.Monotonic() < wait.Deadline) {
@@ -366,7 +366,7 @@ bool TController::CanProposeGlobalCommit(const TReplication& replication) const 
 
 void TController::MaybeResumeDeferredAlter(ui64 replicationId, const TActorContext& ctx) {
     if (DeferredAlters.contains(replicationId) && !HasPendingAlter(replicationId)) {
-        ctx.Send(ctx.SelfID, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
+        ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvResumeDeferredAlter>(replicationId));
     }
 }
 
@@ -812,9 +812,9 @@ void TController::ScheduleLagExpiry(const TActorContext& ctx) {
     LagExpiryScheduled = true;
     if (*deadline <= ctx.Monotonic()) {
         // Yield the mailbox between batches when many workers expire together.
-        Send(SelfId(), new TEvPrivate::TEvExpireWorkerLag());
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvExpireWorkerLag>());
     } else {
-        ctx.Schedule(*deadline, new TEvPrivate::TEvExpireWorkerLag());
+        ctx.Schedule(*deadline, NActors::NewEvent<TEvPrivate::TEvExpireWorkerLag>());
     }
 }
 
@@ -925,7 +925,7 @@ void TController::RemoveParentsWithReadyChildren(const TActorContext& ctx) {
     for (const auto& parent : ready) {
         YDB_LOG_NOTICE_CTX(ctx, "Remove parent partition worker after its children reported heartbeats",
             {"workerId", parent});
-        Send(SelfId(), new TEvPrivate::TEvRemoveWorker(parent.ReplicationId(), parent.TargetId(), parent.WorkerId()));
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvRemoveWorker>(parent.ReplicationId(), parent.TargetId(), parent.WorkerId()));
     }
 }
 
@@ -1004,7 +1004,7 @@ void TController::ScheduleProcessQueues() {
         return;
     }
 
-    Schedule(TDuration::MilliSeconds(100), new TEvPrivate::TEvProcessQueues());
+    Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvPrivate::TEvProcessQueues>());
     ProcessQueuesScheduled = true;
 }
 
@@ -1381,7 +1381,7 @@ void TController::Handle(TEvInterconnect::TEvNodeDisconnected::TPtr& ev, const T
     if (Sessions.contains(nodeId)) {
         DeleteSession(nodeId, ctx);
         // the node is still in discovery, so it will not be reported as a new one
-        Schedule(RestoreSessionInterval, new TEvPrivate::TEvRestoreSession(nodeId));
+        Schedule(RestoreSessionInterval, NActors::NewEvent<TEvPrivate::TEvRestoreSession>(nodeId));
     }
 }
 

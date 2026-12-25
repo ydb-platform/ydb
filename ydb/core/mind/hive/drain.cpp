@@ -363,7 +363,7 @@ void THive::ProcessPileDrains() {
         return;
     }
     ProcessPileDrainsScheduled = true;
-    Send(SelfId(), new TEvPrivate::TEvProcessPileDrains());
+    Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvProcessPileDrains>());
 }
 
 void THive::HandleInit(TEvPrivate::TEvProcessPileDrains::TPtr&) {

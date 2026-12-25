@@ -135,9 +135,9 @@ public:
         }
 
         if (StreamToProgress && ProgressDelay) {
-            ctx.Schedule(ProgressDelay, new TEvPrivate::TEvRunCdcStreamScan(StreamToProgress));
+            ctx.Schedule(ProgressDelay, NActors::NewEvent<TEvPrivate::TEvRunCdcStreamScan>(StreamToProgress));
         } else if (StreamToProgress) {
-            ctx.Send(ctx.SelfID, new TEvPrivate::TEvRunCdcStreamScan(StreamToProgress));
+            ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvRunCdcStreamScan>(StreamToProgress));
         }
 
         if (Metering) {
@@ -478,7 +478,7 @@ void TSchemeShard::Handle(TEvDataShard::TEvCdcStreamScanResponse::TPtr& ev, cons
 
 void TSchemeShard::ResumeCdcStreamScans(const TVector<TPathId>& ids, const TActorContext& ctx) {
     for (const auto& id : ids) {
-        Send(ctx.SelfID, new TEvPrivate::TEvRunCdcStreamScan(id));
+        Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvRunCdcStreamScan>(id));
     }
 }
 

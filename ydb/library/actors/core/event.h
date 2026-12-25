@@ -332,6 +332,12 @@ namespace NActors {
         }
 
     public:
+#ifdef ACTORSLIB_STRICT_LOCAL_EVENTS
+        template <class TEv> requires requires { typename TEv::TLocalEventBase; }
+        IEventHandle(const TActorId&, const TActorId&, TEv*, TEventFlags = 0, ui64 = 0,
+                     const TActorId* = nullptr, NWilson::TTraceId = {}) = delete;
+#endif
+
         // Existing callers can still construct a separate envelope until they
         // migrate to New. Only the factories can use a payload's reserved storage.
         IEventHandle(const TActorId& recipient, const TActorId& sender, IEventBase* ev, TEventFlags flags = 0, ui64 cookie = 0,

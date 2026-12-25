@@ -404,7 +404,7 @@ private:
     }
 
     void Finish(bool success, const TString& error) {
-        Send(SchemeShard, new TEvPrivate::TEvImportKesusResult(ImportId, ItemIdx, success, error));
+        Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvImportKesusResult>(ImportId, ItemIdx, success, error));
         PassAway();
     }
 

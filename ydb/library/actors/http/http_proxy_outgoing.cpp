@@ -2,7 +2,7 @@
 #include "http_proxy_sock_impl.h"
 #include "http2.h"
 
-#include <ydb/library/actors/core/scheduler_cookie.h>
+#include <ydb/library/actors/core/event_bundle.h>
 
 #include <type_traits>
 
@@ -236,8 +236,10 @@ protected:
     }
 
     void ScheduleTimeout(TDuration delay) {
-        TimeoutCookie.Reset(NActors::ISchedulerCookie::Make2Way());
-        Schedule(delay, NActors::NewEvent<NActors::TEvents::TEvWakeup>(++TimeoutGeneration), TimeoutCookie.Get());
+        auto timer = NActors::MakeBundledWithCookie<NActors::TEvents::TEvWakeup>(
+            {.Recipient = SelfId()}, ++TimeoutGeneration);
+        NActors::TActivationContext::Schedule(delay, std::move(timer.Event), timer.SchedulerCookie.Release());
+        TimeoutCookie.Reset(timer.OwnerCookie.Release());
     }
 
     void PerformRequest() {

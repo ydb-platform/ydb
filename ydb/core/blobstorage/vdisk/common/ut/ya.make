@@ -3,7 +3,7 @@ UNITTEST_FOR(ydb/core/blobstorage/vdisk/common)
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:1)
 IF (SANITIZER_TYPE == "address")
-    REQUIREMENTS(cpu:2)
+    REQUIREMENTS(cpu:4)
 ENDIF()
 
 PEERDIR(

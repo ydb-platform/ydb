@@ -20,7 +20,7 @@ ELSE()
 ENDIF()
 
 IF (SANITIZER_TYPE == "address")
-    REQUIREMENTS(cpu:2)
+    REQUIREMENTS(cpu:4)
 ENDIF()
 
 RUN(test_integr)

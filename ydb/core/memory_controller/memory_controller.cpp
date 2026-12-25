@@ -435,9 +435,8 @@ private:
             SafeDiff(targetConsumersConsumption, consumersConsumption);
         auto& memTable = consumers[memTableIndex];
         // Budget only MemTable growth that the RSS ceiling allows us to grant
-        if (memTable.MinBytes
-            && residentBudget.MemTableGrowthHeadroom
-                < SafeDiff(memTable.MaxBytes, memTable.Consumption))
+        if (residentBudget.MemTableGrowthHeadroom
+            < SafeDiff(memTable.MaxBytes, memTable.Consumption))
         {
             memTable.ResidentLimitBytes =
                 memTable.Consumption + residentBudget.MemTableGrowthHeadroom;

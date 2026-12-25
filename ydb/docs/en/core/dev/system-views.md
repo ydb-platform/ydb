@@ -207,6 +207,8 @@ The hourly view accumulates query statistics over the hour and updates as minute
 
 The [`collect_hour_metric`](../reference/configuration/feature_flags.md) flag controls the collection of new hourly metrics. The view remains available when collection is disabled.
 
+{% include [query-metrics-one-hour-experimental-warning](../_includes/query-metrics-one-hour-experimental-warning.md) %}
+
 Each row of the view contains information about multiple queries with the same text that occurred during the interval. The view fields contain the minimum, maximum, and total values for each tracked query characteristic. Within the interval, queries are sorted in descending order of total CPU time spent.
 
 Limitations:

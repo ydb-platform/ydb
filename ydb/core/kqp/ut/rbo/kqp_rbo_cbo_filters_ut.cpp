@@ -87,6 +87,18 @@ Y_UNIT_TEST_SUITE(KqpRboCboFilters) {
                     ? "[[1;[1]];[1;[1]];[2;[2]];[3;[3]]]" : "[[1;[1]];[1;[1]];[2;#];[3;#]]");
             }
             if (!newRbo) {
+                // Each comparison with b.a is valid, but a.k and c.k cannot be compared directly.
+                auto mixed = execute(R"(
+                    PRAGMA YqlSelect = 'disable';
+                    PRAGMA ydb.CostBasedOptimizationLevel = '4';
+                    PRAGMA ydb.OptimizerHints = 'JoinOrder((a b) c)';
+                    SELECT COUNT(*)
+                    FROM (SELECT CAST(k AS Decimal(12, 2)) AS k FROM `/Root/A`) AS a
+                    JOIN `/Root/B` AS b ON a.k = b.a
+                    JOIN (SELECT CAST(k AS Double) AS k FROM `/Root/F`) AS c ON b.a = c.k;
+                )");
+                UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(mixed.GetResultSet(0)), "[[4u]]");
+
                 // Both x values for a=1 match two C rows. Both matches must use the same B row.
                 execute("UPSERT INTO `/Root/C` (k, a, x) VALUES (103, 1, 5), (104, 1, 6), (105, 1, 6);");
                 for (const auto joinKind : {"LEFT", "INNER"}) {

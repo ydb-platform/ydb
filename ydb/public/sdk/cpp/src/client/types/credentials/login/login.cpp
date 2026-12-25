@@ -49,8 +49,8 @@ bool IsRetryable(EStatus status) {
 }
 
 bool IsRetryableOperation(EStatus status) {
-    return status == EStatus::ABORTED || status == EStatus::UNAVAILABLE || status == EStatus::OVERLOADED ||
-        status == EStatus::TIMEOUT || status == EStatus::SESSION_BUSY;
+    return status == EStatus::INTERNAL_ERROR || status == EStatus::ABORTED || status == EStatus::UNAVAILABLE ||
+        status == EStatus::OVERLOADED || status == EStatus::TIMEOUT || status == EStatus::SESSION_BUSY;
 }
 }
 

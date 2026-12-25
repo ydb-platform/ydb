@@ -126,20 +126,22 @@ namespace {
 
 Y_UNIT_TEST_SUITE(Login) {
     Y_UNIT_TEST(InitialTransientOperationRetries) {
-        WithProvider(Ydb::StatusIds::UNAVAILABLE, [](const auto& service, const auto& future) {
-            UNIT_ASSERT_C(future.Wait(TDuration::Seconds(10)), "Initial login did not finish after a transient operation failure");
-            UNIT_ASSERT_C(!future.HasException(), "Cold Login operation UNAVAILABLE permanently failed the original auth future");
-            UNIT_ASSERT_VALUES_EQUAL(future.GetValueSync(), service.Token);
-            UNIT_ASSERT(service.Requests.load() >= 2);
-            UNIT_ASSERT(service.CredentialsMatch.load());
-        });
+        for (auto status : {Ydb::StatusIds::UNAVAILABLE, Ydb::StatusIds::INTERNAL_ERROR}) {
+            WithProvider(status, [](const auto& service, const auto& future) {
+                UNIT_ASSERT_C(future.Wait(TDuration::Seconds(10)), "Initial login did not finish after a transient operation failure");
+                UNIT_ASSERT_C(!future.HasException(), "Initial Login failed permanently after " << Ydb::StatusIds::StatusCode_Name(service.FirstStatus));
+                UNIT_ASSERT_VALUES_EQUAL(future.GetValueSync(), service.Token);
+                UNIT_ASSERT_VALUES_EQUAL(service.Requests.load(), 2);
+                UNIT_ASSERT(service.CredentialsMatch.load());
+            });
+        }
     }
 
     Y_UNIT_TEST(InitialUnauthorizedFails) {
         WithProvider(Ydb::StatusIds::UNAUTHORIZED, [](const auto& service, const auto& future) {
             UNIT_ASSERT_C(future.Wait(TDuration::Seconds(10)), "Rejected credentials left the initial auth future pending");
             UNIT_ASSERT(future.HasException());
-            UNIT_ASSERT(service.Requests.load() >= 1);
+            UNIT_ASSERT_VALUES_EQUAL(service.Requests.load(), 1);
             UNIT_ASSERT(service.CredentialsMatch.load());
         });
     }

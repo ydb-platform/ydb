@@ -91,7 +91,7 @@ namespace NInterconnect {
         }
 
         void Handle(TEvQueryTrafficCounter::TPtr ev, const TActorContext& ctx) {
-            ctx.Send(ev->Sender, new TEvTrafficCounter(Traffic));
+            ctx.Send(ev->Sender, NActors::NewEvent<TEvTrafficCounter>(Traffic));
         }
 
         void Die(const TActorContext& ctx) override {
@@ -172,7 +172,7 @@ namespace NInterconnect {
 
         void Bootstrap(const TActorContext& ctx) {
             Become(&TLoadActor::QueryTrafficCounter);
-            ctx.Send(MakeLoadResponderActorId(SelfId().NodeId()), new TEvQueryTrafficCounter);
+            ctx.Send(MakeLoadResponderActorId(SelfId().NodeId()), NActors::NewEvent<TEvQueryTrafficCounter>());
         }
 
         void Handle(TEvTrafficCounter::TPtr ev, const TActorContext& ctx) {
@@ -246,7 +246,7 @@ namespace NInterconnect {
 
             // schedule next generate messages call
             if (NextMessageTimestamp > ctx.Monotonic() && InFly.size() < Params.InFlyMax) {
-                ctx.Schedule(NextMessageTimestamp - ctx.Monotonic(), new TEvGenerateMessages);
+                ctx.Schedule(NextMessageTimestamp - ctx.Monotonic(), NActors::NewEvent<TEvGenerateMessages>());
             }
         }
 
@@ -331,7 +331,7 @@ namespace NInterconnect {
         }
 
         void ScheduleWakeup(const TActorContext& ctx) {
-            ctx.Schedule(TimeoutQueue.front().first - ctx.Monotonic(), new TEvents::TEvWakeup);
+            ctx.Schedule(TimeoutQueue.front().first - ctx.Monotonic(), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void HandleWakeup(const TActorContext& ctx) {
@@ -363,7 +363,7 @@ namespace NInterconnect {
         TMonotonic RunFirstSample = TMonotonic::Zero();
 
         void SchedulePublishResults(const TActorContext& ctx) {
-            ctx.Schedule(ResultPublishPeriod, new TEvPublishResults);
+            ctx.Schedule(ResultPublishPeriod, NActors::NewEvent<TEvPublishResults>());
         }
 
         void PublishResults(const TActorContext& ctx, bool schedule = true) {
@@ -483,7 +483,7 @@ namespace NInterconnect {
         )
 
         void Handle(NMon::TEvHttpInfo::TPtr& ev, const TActorContext& ctx) {
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(RenderHTML(false, ctx), ev->Get()->SubRequestId));
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(RenderHTML(false, ctx), ev->Get()->SubRequestId));
         }
 
         void Die(const TActorContext& ctx) override {

@@ -105,7 +105,7 @@ namespace NKikimr::NBlobDepot {
                 if (!check.SealToken || (*check.SealToken && check.SealToken == RecommissionSealToken)) {
                     RecommissionSealToken.reset();
                     RecommissionSealApproved = true;
-                    Send(RecommissionerId, new TEvents::TEvWakeup);
+                    Send(RecommissionerId, NActors::NewEvent<TEvents::TEvWakeup>());
                     return;
                 }
             }

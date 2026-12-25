@@ -519,7 +519,7 @@ namespace NActors {
         EInterconnectSessionVersion GetSessionVersion() const override { return EInterconnectSessionVersion::V1; }
 
         static TEvTerminate* NewEvTerminate(TDisconnectReason reason) {
-            return new TEvTerminate(std::move(reason));
+            return NActors::NewEvent<TEvTerminate>(std::move(reason));
         }
 
         TDuration GetPingRTT() const override {

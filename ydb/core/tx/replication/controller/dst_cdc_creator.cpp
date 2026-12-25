@@ -330,7 +330,7 @@ class TDstCdcCreator: public TDstSchemeTxActor<TDstCdcCreator> {
 
     void Retry() {
         YDB_LOG_DEBUG("Retry");
-        Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup(RetryGeneration));
+        Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>(RetryGeneration));
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {

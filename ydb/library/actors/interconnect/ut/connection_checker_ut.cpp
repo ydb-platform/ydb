@@ -98,7 +98,7 @@ namespace {
 
             THashMap<TString, TString> params;
             params.emplace("recipient", NodeId == 1 ? "pinger" : "ponger");
-            Send(ev->Sender, new TEvInterconnect::TEvPrepareOutgoingConnectionResult(std::move(params)), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvPrepareOutgoingConnectionResult>(std::move(params)), 0, ev->Cookie);
 
             ++*NumOutgoing;
         }
@@ -110,12 +110,12 @@ namespace {
             Y_ABORT_UNLESS(msg.Params.size() == 1);
 
             if (Reject) {
-                Send(ev->Sender, new TEvInterconnect::TEvCheckIncomingConnectionResult("rejected", {{"hello", "world"}}),
+                Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvCheckIncomingConnectionResult>("rejected", THashMap<TString, TString>{{"hello", "world"}}),
                     0, ev->Cookie);
             } else {
                 THashMap<TString, TString> params;
                 params.emplace("hello", "world");
-                Send(ev->Sender, new TEvInterconnect::TEvCheckIncomingConnectionResult(std::nullopt, std::move(params)), 0, ev->Cookie);
+                Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvCheckIncomingConnectionResult>(std::nullopt, std::move(params)), 0, ev->Cookie);
             }
 
             ++*NumIncoming;

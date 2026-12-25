@@ -39,7 +39,7 @@ class TSecretResolver: public TActorBootstrapped<TSecretResolver> {
         default:
             YDB_LOG_WARN("Unexpected status",
                 {"entry", entry});
-            return Schedule(RetryInterval, new TEvents::TEvWakeup);
+            return Schedule(RetryInterval, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         if (!entry.SecurityObject) {

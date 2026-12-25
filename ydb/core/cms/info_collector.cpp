@@ -188,7 +188,7 @@ void TInfoCollector::PassAway() {
 
 void TInfoCollector::Bootstrap() {
     Send(GetNameserviceActorId(), new TEvInterconnect::TEvListNodes());
-    Schedule(Timeout, new TEvents::TEvWakeup());
+    Schedule(Timeout, NActors::NewEvent<TEvents::TEvWakeup>());
     Become(&TThis::StateWork);
 }
 

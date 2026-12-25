@@ -200,7 +200,7 @@ Y_UNIT_TEST_SUITE(InMemoryMetricsSubsystem) {
                     }
                     UNIT_ASSERT(GetInMemoryMetrics()->RequestSnapshot(SelfId()));
                 } else {
-                    Send(Edge, new TEvents::TEvWakeup());
+                    Send(Edge, NActors::NewEvent<TEvents::TEvWakeup>());
                     PassAway();
                 }
             }

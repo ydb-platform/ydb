@@ -53,7 +53,7 @@ public:
 
             ctx.Send(Cms, event.Release());
 
-            Become(&TThis::StateWork, ctx, TDuration::Seconds(10), new TEvents::TEvWakeup());
+            Become(&TThis::StateWork, ctx, TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
         } else {
             for (auto &id : task.Permissions) {
                 if (State->Permissions.contains(id))

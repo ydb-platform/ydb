@@ -1258,7 +1258,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         const auto request = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
         UNIT_ASSERT_VALUES_UNEQUAL(request->Cookie, oldRequest->Cookie);
         UNIT_ASSERT_VALUES_EQUAL(*TStreamSetup::Settings(request).SetRetentionPeriod_, TDuration::Seconds(1));
-        setup.Runtime.Send(setup.Creator, oldProxy, new TEvents::TEvWakeup(oldRequest->Cookie));
+        setup.Runtime.Send(setup.Creator, oldProxy, NActors::NewEvent<TEvents::TEvWakeup>(oldRequest->Cookie));
         setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(oldRequest->Cookie, NYdb::EStatus::UNAUTHORIZED);
         setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(request->Cookie);
         setup.Finish();

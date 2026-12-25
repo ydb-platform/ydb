@@ -102,7 +102,7 @@ public:
         if (ev->Sender == PipeClient) {
             if (msg.Status != NKikimrProto::OK) {
                 NTabletPipe::CloseAndForgetClient(SelfId(), PipeClient);
-                Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
+                Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 UNIT_ASSERT(!Connected);
                 Connected = true;
@@ -140,7 +140,7 @@ public:
             PipeClient = {};
             Connected = false;
             SwitchToState(EState::INITIAL);
-            Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
+            Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 

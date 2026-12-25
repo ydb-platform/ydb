@@ -337,14 +337,14 @@ TEST_F(TQpCacheTest, StalePollerReadyAfterCqInvalidation) {
     ASSERT_TRUE(env.AsyncEventDescriptor);
     const TActorId edge = env.ActorSystem->AllocateEdgeActor();
     auto sendStaleReady = [&] {
-        env.ActorSystem->Send(env.CqActor, {}, new TEvPollerReady(env.AsyncEventDescriptor, true, false));
+        env.ActorSystem->Send(env.CqActor, {}, NActors::NewEvent<TEvPollerReady>(env.AsyncEventDescriptor, true, false));
     };
 
-    env.ActorSystem->Send(env.CqActor, edge, new TEvPrivateInvalidateCq(env.Ctx, env.Cq, EIO));
+    env.ActorSystem->Send(env.CqActor, edge, NActors::NewEvent<TEvPrivateInvalidateCq>(env.Ctx, env.Cq, EIO));
     sendStaleReady();
 
     // Send invokes the CQ actor synchronously, but registration completes only during dispatch.
-    env.ActorSystem->Send(env.CqActor, edge, new TEvGetCqHandle(env.Ctx));
+    env.ActorSystem->Send(env.CqActor, edge, NActors::NewEvent<TEvGetCqHandle>(env.Ctx));
     sendStaleReady();
     auto reply = env.ActorSystem->GrabEdgeEvent<TEvGetCqHandle>(edge, TDuration::Seconds(10));
     ASSERT_TRUE(reply);

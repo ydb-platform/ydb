@@ -1180,13 +1180,13 @@ CRA/5XcX13GJwHHj6LCoc3sL7mt8qV9HKY2AOZ88mpObzISZxgPpdKCfjsrdm63V
         actorSystem.Start();
         NHttp::THttpProxy* incomingProxy = new NHttp::THttpProxy();
         NActors::TActorId incomingProxyId = actorSystem.Register(incomingProxy);
-        actorSystem.Send(incomingProxyId, new NHttp::TEvHttpProxy::TEvAddListeningPort(13337));
+        actorSystem.Send(incomingProxyId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(13337));
 
         NHttp::THttpProxy* outgoingProxy = new NHttp::THttpProxy();
         NActors::TActorId outgoingProxyId = actorSystem.Register(outgoingProxy);
 
         THolder<NHttp::THttpStaticStringRequest> httpRequest = MakeHolder<NHttp::THttpStaticStringRequest>("GET /test HTTP/1.1\r\n\r\n");
-        actorSystem.Send(outgoingProxyId, new NHttp::TEvHttpProxy::TEvHttpOutgoingRequest("[::]:13337", std::move(httpRequest)));
+        actorSystem.Send(outgoingProxyId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>("[::]:13337", std::move(httpRequest)));
 
         Sleep(TDuration::Minutes(60));
     }*/

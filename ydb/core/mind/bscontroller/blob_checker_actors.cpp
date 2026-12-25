@@ -408,7 +408,7 @@ private:
             SendRequest(groupId);
         }
         CheckGroups();
-        Schedule(BSCRequestDelay, new TEvents::TEvWakeup);
+        Schedule(BSCRequestDelay, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
 private:

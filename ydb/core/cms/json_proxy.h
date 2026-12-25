@@ -79,7 +79,7 @@ public:
         Pipe = ctx.RegisterWithSameMailbox(NTabletPipe::CreateClient(ctx.SelfID, tid, pipeConfig));
         NTabletPipe::SendData(ctx, Pipe, request.Release());
 
-        TBase::Become(&TBase::TThis::StateWork, ctx, TDuration::Seconds(120), new TEvents::TEvWakeup());
+        TBase::Become(&TBase::TThis::StateWork, ctx, TDuration::Seconds(120), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     virtual TAutoPtr<TRequestEvent> PrepareRequest(const TActorContext &ctx) = 0;

@@ -166,7 +166,7 @@ class TLoadProducer: public TActorBootstrapped<TLoadProducer> {
         Modify(RandomPathId());
 
         const TDuration delta = TDuration::MicroSeconds(1000000 / Config.InFlightModifications);
-        Schedule(delta, new TEvents::TEvWakeup(TAG_MODIFY));
+        Schedule(delta, NActors::NewEvent<TEvents::TEvWakeup>(TAG_MODIFY));
     }
 
     void Change() {
@@ -179,7 +179,7 @@ class TLoadProducer: public TActorBootstrapped<TLoadProducer> {
         }
 
         const TDuration delta = TDuration::MicroSeconds(1000000 / Config.InFlightChanges);
-        Schedule(delta, new TEvents::TEvWakeup(TAG_CHANGE));
+        Schedule(delta, NActors::NewEvent<TEvents::TEvWakeup>(TAG_CHANGE));
     }
 
     void Boot() {
@@ -343,7 +343,7 @@ class TLoadConsumer: public TActorBootstrapped<TLoadConsumer> {
             return;
         }
 
-        Schedule(TDuration::MilliSeconds(20), new TEvents::TEvWakeup(nextPathId));
+        Schedule(TDuration::MilliSeconds(20), NActors::NewEvent<TEvents::TEvWakeup>(nextPathId));
     }
 
     void Handle(TSchemeBoardEvents::TEvNotifyUpdate::TPtr& ev) {

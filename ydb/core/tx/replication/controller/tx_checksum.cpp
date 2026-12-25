@@ -313,7 +313,7 @@ void TController::ProgressChecksumsAndAlters(const TActorContext& ctx) {
 
     if (needsTimer && !ChecksumTimerScheduled) {
         ChecksumTimerScheduled = true;
-        ctx.Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup());
+        ctx.Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     for (const auto& [key, barrier] : SchemaBarriers) {

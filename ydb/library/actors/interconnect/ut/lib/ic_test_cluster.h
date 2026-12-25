@@ -150,7 +150,7 @@ public:
 
             void Bootstrap() {
                 NMonitoring::TMonService2HttpRequest monReq(nullptr, nullptr, nullptr, nullptr, "", nullptr);
-                Send(IcProxy, new NMon::TEvHttpInfo(monReq));
+                Send(IcProxy, NActors::NewEvent<NMon::TEvHttpInfo>(monReq));
                 Become(&TGetHttpInfoActor::StateFunc);
             }
 

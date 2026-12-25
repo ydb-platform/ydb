@@ -44,7 +44,7 @@ namespace NActors::NDetail {
                 // Send an event using the actor system
                 ActorSystem->Send(
                     SelfId,
-                    new TEvents::TEvResumeRunnable(this),
+                    NActors::NewEvent<TEvents::TEvResumeRunnable>(static_cast<TActorRunnableItem*>(this)),
                     TEvents::TEvResumeRunnable::EventFlags);
             }
         }
@@ -122,7 +122,7 @@ namespace NActors::NDetail {
                     // Send an event using the actor system
                     Self.ActorSystem->Send(
                         Self.SelfId,
-                        new TEvents::TEvResumeRunnable(this),
+                        NActors::NewEvent<TEvents::TEvResumeRunnable>(static_cast<TActorRunnableItem*>(this)),
                         TEvents::TEvResumeRunnable::EventFlags);
                 }
             }

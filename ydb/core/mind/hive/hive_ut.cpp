@@ -15553,7 +15553,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             STATEFN(StateTestAction) {
                 if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType) {
                     Action();
-                    Send(ev->Sender, new TEvents::TEvWakeup());
+                    Send(ev->Sender, NActors::NewEvent<TEvents::TEvWakeup>());
                 } else {
                     NHive::THive::StateWork(ev);
                 }
@@ -15566,7 +15566,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 Action = std::move(action);
                 Become(&TMoveDataCountersHive::StateTestAction);
                 const auto sender = runtime.AllocateEdgeActor();
-                runtime.Send(new IEventHandle(SelfId(), sender, new TEvents::TEvWakeup()));
+                runtime.Send(IEventHandle::New(SelfId(), sender, NActors::NewEvent<TEvents::TEvWakeup>()));
                 runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
                 Action = {};
             }

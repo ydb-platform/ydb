@@ -219,7 +219,7 @@ public:
             }
         }
 
-        Become(&TThis::StateWork, ctx, TDuration::MilliSeconds(timeout), new TEvents::TEvWakeup());
+        Become(&TThis::StateWork, ctx, TDuration::MilliSeconds(timeout), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
 private:

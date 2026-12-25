@@ -70,7 +70,7 @@ class TWorkerRegistar: public TActorBootstrapped<TWorkerRegistar> {
 
     void Retry() {
         YDB_LOG_DEBUG("Retry");
-        Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup());
+        Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
 public:

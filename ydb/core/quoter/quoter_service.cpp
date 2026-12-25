@@ -391,7 +391,7 @@ void TQuoterService::TryTickSchedule(TInstant now) {
     if (!TickScheduled) {
         TickScheduled = true;
         LastProcessed = TimeToGranularity(now != TInstant::Zero() ? now : TActivationContext::Now());
-        Schedule(Config.ScheduleTickSize, new TEvents::TEvWakeup());
+        Schedule(Config.ScheduleTickSize, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 }
 
@@ -1220,7 +1220,7 @@ void TQuoterService::StartCleanupPass() {
 }
 
 void TQuoterService::ScheduleNextCleanupPass() {
-    Schedule(CleanupPeriod, new TEvents::TEvWakeup(WakeupTagCleanup));
+    Schedule(CleanupPeriod, NActors::NewEvent<TEvents::TEvWakeup>(WakeupTagCleanup));
 }
 
 void TQuoterService::HandleCleanup() {
@@ -1284,7 +1284,7 @@ void TQuoterService::HandleCleanup() {
 
     if (!CleanupQuoters.empty()) {
         // Allow external requests to be processed
-        Send(SelfId(), new TEvents::TEvWakeup(WakeupTagCleanup));
+        Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(WakeupTagCleanup));
         return;
     }
 
@@ -1706,7 +1706,7 @@ void TQuoterService::HandleTick() {
     }
 
     if (ScheduleAllocation || ScheduleFeed || ScheduleDeadline) {
-        Schedule(Config.ScheduleTickSize, new TEvents::TEvWakeup());
+        Schedule(Config.ScheduleTickSize, NActors::NewEvent<TEvents::TEvWakeup>());
     } else {
         TickScheduled = false;
     }

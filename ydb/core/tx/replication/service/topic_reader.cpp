@@ -78,7 +78,7 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
         TResponseDataTracker req{GetElapsedTicksAsSeconds(), Now() - ReadQueue.front().ReadStartTime, ev};
         if (AppData()->FeatureFlags.GetTransferInternalDataDecompression()) {
             DecompressQueue.emplace_back(std::move(req));
-            Send(SelfId(), new TEvents::TEvWakeup(DecompressWakeupTag));
+            Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(DecompressWakeupTag));
         } else {
             ResponseQueue.emplace_back(std::move(req));
             ProcessData();
@@ -112,7 +112,7 @@ class TRemoteTopicReader: public TActor<TRemoteTopicReader> {
         }
         ResponseQueue.emplace_back(std::move(requestData));
         DecompressQueue.pop_front();
-        Send(SelfId(), new TEvents::TEvWakeup(DecompressionDoneWakeupTag));
+        Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(DecompressionDoneWakeupTag));
     }
 
     void DecompressMessage(TTopicMessage& message) {

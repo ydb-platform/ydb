@@ -978,7 +978,7 @@ class TWorker: public TActorBootstrapped<TWorker> {
 
     void ScheduleLagReport() {
         const auto random = TDuration::MicroSeconds(TAppData::RandomProvider->GenRand64() % LagReportInterval.MicroSeconds());
-        Schedule(LagReportInterval + random, new TEvents::TEvWakeup(LagReportWakeupTag));
+        Schedule(LagReportInterval + random, NActors::NewEvent<TEvents::TEvWakeup>(LagReportWakeupTag));
     }
 
     void HandleWakeup(TEvents::TEvWakeup::TPtr& ev) {
@@ -986,7 +986,7 @@ class TWorker: public TActorBootstrapped<TWorker> {
             return ReportLag();
         }
         YDB_LOG_VERIFY(ev->Get()->Tag == SourceOffsetCommitWakeupTag);
-        Schedule(SourceOffsetCommitInterval, new TEvents::TEvWakeup(SourceOffsetCommitWakeupTag));
+        Schedule(SourceOffsetCommitInterval, NActors::NewEvent<TEvents::TEvWakeup>(SourceOffsetCommitWakeupTag));
         if (!IsReaderValidated() || PendingSchemaChange || PendingWriterCheckpoint
             || !CompletedSourceOffset || *CompletedSourceOffset <= ReaderCommittedOffset.GetOrElse(0))
         {
@@ -1096,7 +1096,7 @@ public:
                 intervalMs = NKikimrReplication::TReplicationDefaults::default_instance().GetSourceOffsetCommitIntervalMilliSeconds();
             }
             SourceOffsetCommitInterval = TDuration::MilliSeconds(intervalMs);
-            Schedule(SourceOffsetCommitInterval, new TEvents::TEvWakeup(SourceOffsetCommitWakeupTag));
+            Schedule(SourceOffsetCommitInterval, NActors::NewEvent<TEvents::TEvWakeup>(SourceOffsetCommitWakeupTag));
         }
     }
 

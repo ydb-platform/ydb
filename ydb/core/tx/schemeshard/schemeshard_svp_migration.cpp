@@ -21,7 +21,7 @@ public:
     {}
 
     void Bootstrap() {
-        Schedule(TDuration::Seconds(15), new TEvents::TEvWakeup);
+        Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvents::TEvWakeup>());
         Become(&TTabletMigrator::StateWork);
     }
 

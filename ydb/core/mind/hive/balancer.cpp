@@ -476,7 +476,7 @@ protected:
             if (tabletsProcessed == MAX_TABLETS_PROCESSED) {
                 YDB_LOG_TRACE("Balancer rescheduling after processing max tablets",
                     {"logPrefix", GetLogPrefix()});
-                Send(SelfId(), new TEvents::TEvWakeup);
+                Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
                 return;
             }
             std::optional<TFullTabletId> tabletId = GetNextTablet(now);

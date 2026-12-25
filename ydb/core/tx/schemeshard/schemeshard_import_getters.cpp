@@ -170,7 +170,7 @@ protected:
         const auto shouldRetry = NWrappers::ShouldRetry(error);
         if (Attempt < Retries && shouldRetry) {
             Delay = Min(Delay * ++Attempt, MaxDelay);
-            this->Schedule(Delay, new TEvents::TEvWakeup());
+            this->Schedule(Delay, NActors::NewEvent<TEvents::TEvWakeup>());
         } else {
             const TString message = TStringBuilder()
                 << CurrentRequestKey << ": " << StoragePrefix << " error: " << error;

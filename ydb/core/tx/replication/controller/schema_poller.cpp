@@ -100,7 +100,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             break;
         }
         // The SDK call ends with the same timeout, so a retry never overlaps requests of an earlier one.
-        Schedule(Request.RequestTimeout, new TEvents::TEvWakeup(id << 1));
+        Schedule(Request.RequestTimeout, NActors::NewEvent<TEvents::TEvWakeup>(id << 1));
         Inflight.emplace(id, std::move(req));
     }
 
@@ -135,7 +135,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return false;
         }
         const ui64 id = NextId++;
-        Schedule(req.Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
+        Schedule(req.Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>((id << 1) | 1));
         Waiting.emplace(id, std::move(req));
         return true;
     }
@@ -810,7 +810,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 auto retry = failed;
                 retry.Error.clear();
                 const ui64 id = NextId++;
-                Schedule(retry.Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
+                Schedule(retry.Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>((id << 1) | 1));
                 Waiting.emplace(id, std::move(retry));
                 return;
             }
@@ -837,7 +837,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             {"described", TStringBuilder() << created.PlanStep << ':' << created.TxId});
         if (req.Backoff.HasMore()) {
             const ui64 id = NextId++;
-            Schedule(req.Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
+            Schedule(req.Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>((id << 1) | 1));
             Waiting.emplace(id, std::move(req));
             return true;
         }
@@ -1002,7 +1002,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
         DescribingDestinations = DestinationsDescribed = true;
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
-        Schedule(Request.RequestTimeout, new TEvents::TEvWakeup(DestinationsTimeoutTag));
+        Schedule(Request.RequestTimeout, NActors::NewEvent<TEvents::TEvWakeup>(DestinationsTimeoutTag));
     }
 
     // An entry that cannot be described stays unknown: its adoption waits for a round that can.

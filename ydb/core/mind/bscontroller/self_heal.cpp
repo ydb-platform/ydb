@@ -78,7 +78,7 @@ namespace NKikimr::NBsController {
 
         void Bootstrap(const TActorId& parent) {
             SelfHealId = parent;
-            Become(&TThis::StateFunc, TDuration::Seconds(60), new TEvents::TEvWakeup);
+            Become(&TThis::StateFunc, TDuration::Seconds(60), NActors::NewEvent<TEvents::TEvWakeup>());
 
             YDB_LOG_DEBUG("Reassigner starting",
                 {"marker", "BSSH01"},
@@ -730,7 +730,7 @@ namespace NKikimr::NBsController {
 
         void HandleWakeup() {
             CheckGroups();
-            Schedule(SelfHealWakeupPeriod, new TEvents::TEvWakeup());
+            Schedule(SelfHealWakeupPeriod, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(NMon::TEvRemoteHttpInfo::TPtr& ev) {

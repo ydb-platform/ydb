@@ -631,7 +631,7 @@ namespace NActors {
             template <class... Types>
             TEventSenderFromActor(const IActor* owner, Types&&... args)
                 : SenderId(owner->SelfId())
-                , Event(new TEventBase(std::forward<Types>(args)...)) {
+                , Event(NActors::MakeEventUnique<TEventBase>(std::forward<Types>(args)...)) {
 
             }
 

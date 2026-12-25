@@ -5639,7 +5639,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         // the proposal reply is lost; the retry sees the index while the build tx may still be running
         env.Runtime.Send(env.Alterer, env.PipeCache,
             new TEvPipeCache::TEvDeliveryProblem(env.DstPathId.OwnerId, false));
-        env.Runtime.Send(env.Alterer, env.Parent, new TEvents::TEvWakeup());
+        env.Runtime.Send(env.Alterer, env.Parent, NActors::NewEvent<TEvents::TEvWakeup>());
         env.Runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(env.Allocator);
         NTxProxy::TTxProxyServices services;
         services.LeaderPipeCache = env.PipeCache;
@@ -5807,7 +5807,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(result.GetValue().GetStruct(0).GetOptional().GetOptional()
             .GetStruct(0).GetOptional().GetText(), "");
         runtime.RegisterService(pipeService, pipeCache);
-        env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
+        env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TSchemaDescribeGate::Release));
     }
 
     Y_UNIT_TEST(RecoveryWaitsForDestinationShardCompletion) {
@@ -5855,7 +5855,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         // Losing the proposal response must not release the worker on retry.
         env.Runtime.Send(env.Alterer, env.PipeCache,
             new TEvPipeCache::TEvDeliveryProblem(env.DstPathId.OwnerId, false));
-        env.Runtime.Send(env.Alterer, env.Parent, new TEvents::TEvWakeup());
+        env.Runtime.Send(env.Alterer, env.Parent, NActors::NewEvent<TEvents::TEvWakeup>());
         env.Runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(env.Allocator);
         NTxProxy::TTxProxyServices services;
         services.LeaderPipeCache = env.PipeCache;

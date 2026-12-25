@@ -81,7 +81,7 @@ public:
         }
 
         if (status == NKikimrScheme::StatusMultipleModifications) {
-            return Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup);
+            return Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         ReplyAndDie(false, record.GetReason());

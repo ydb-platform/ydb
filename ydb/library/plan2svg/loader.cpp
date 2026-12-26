@@ -57,10 +57,6 @@ void TPlan::LoadNode(const NJson::TJsonValue& node) {
         auto clusterNode = std::make_shared<TClusterNode>(nodeIdNode->GetIntegerSafe());
         ReadUi64(node, "Tasks", clusterNode->Tasks);
         ReadUi64(node, "FinishedTasks", clusterNode->FinishedTasks);
-        if (auto* maxMemoryUsageNode = node.GetValueByPath("MaxMemoryUsage")) {
-            clusterNode->MaxMemoryUsage = std::make_shared<TSingleMetric>(&NodeMaxMemoryUsage, *maxMemoryUsageNode);
-            clusterNode->MaxMemoryUsage->MinMaxDistribution = false;
-        }
         if (auto* memoryUsageNode = node.GetValueByPath("MemoryUsageMB")) {
             clusterNode->MemoryUsage = std::make_shared<TSingleMetric>(&NodeMemoryUsage, *memoryUsageNode);
             clusterNode->MemoryUsage->MinMaxDistribution = false;
@@ -982,12 +978,8 @@ void TPlan::LoadStageTimings(const std::shared_ptr<TStage>& stage, const NJson::
         MergeTotalCpu(stage->CpuTime);
     }
 
-    if (auto* mmuNode = stage->StatsNode->GetValueByPath("MemoryUsageMB")) {
-        stage->MemoryUsage = std::make_shared<TSingleMetric>(&MemoryUsage, *mmuNode, stage->MinTime, stage->MaxTime);
-    }
-
-    if (auto* mmuNode = stage->StatsNode->GetValueByPath("MaxMemoryUsage")) {
-        stage->MaxMemoryUsage = std::make_shared<TSingleMetric>(&MaxMemoryUsage, *mmuNode, stage->MinTime, stage->MaxTime);
+    if (auto* memoryUsageNode = stage->StatsNode->GetValueByPath("MemoryUsageMB")) {
+        stage->MemoryUsage = std::make_shared<TSingleMetric>(&MemoryUsage, *memoryUsageNode, stage->MinTime, stage->MaxTime);
     }
 
     if (auto* witNode = stage->StatsNode->GetValueByPath("WaitInputTimeUs")) {

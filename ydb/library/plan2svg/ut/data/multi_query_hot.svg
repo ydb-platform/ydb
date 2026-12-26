@@ -328,9 +328,9 @@
   <rect class='cpupath' data-groups='g2,g3,g4,g5,g6,g7,g8,g9,g10' x='468' y='15' width='66' height='10' stroke-width='0' fill='var(--cpu-medium, #A36D7B)'/>
   <text class='cpupath' data-groups='g2,g3,g4,g5,g6,g7,g8,g9,g10' font-family='Verdana' font-size='8px' fill='var(--text-light, #FFFFFF)' x='470' y='23'>8m 07s</text>
 </g>
-<g><title>Memory 9.31GB</title>
+<g><title>Memory 9.28GB</title>
   <rect x='536' y='15' width='65' height='10' stroke-width='0' fill='var(--mem-medium, #7E4E5B)'/>
-  <text font-family='Verdana' font-size='8px' fill='var(--text-light, #FFFFFF)' x='538' y='23'>9.31GB</text>
+  <text font-family='Verdana' font-size='8px' fill='var(--text-light, #FFFFFF)' x='538' y='23'>9.28GB</text>
 </g>
 <g><title>Duration: 0:02.39, Total 0:03.86</title>
   <rect class='timepath' data-groups='g2,g3,g4,g5,g6,g7,g8,g9,g10' x='1214' y='5' width='65' height='10' stroke-width='0' fill='var(--stage-grid, #B2B2B2)'/>
@@ -374,11 +374,11 @@
 <polygon points='1159,15 1159,15 1163,15 1167,15 1170,15 1174,15 1178,15 1182,15 1185,15 1189,15 1192,15 1196,15 1200,15 1204,15 1207,15 1211,15 1215,15 1218,15 1222,15 1226,15 1229,15 1233,15 1237,15 1241,15 1244,15 1248,15 1252,15 1255,15 1259,15 1263,15 1266,15 1270,15 1274,15 1278,2 1278,15 ' stroke='none' fill='var(--output-light, #6F93C3)' />
 <path d='M1159,15c1,0,2,0,4,0c1,0,2,0,4,0c1,0,2,0,3,0c1,0,2,0,4,0c1,0,2,0,4,0c1,0,2,0,4,0c1,0,2,0,3,0c1,0,2,0,4,0c1,0,2,0,3,0c1,0,2,0,4,0c1,0,2,0,4,0c1,0,2,0,4,0c1,0,2,0,3,0c1,0,2,0,4,0c1,0,2,0,4,0c1,0,2,0,3,0c1,0,2,0,4,0c1,0,2,0,4,0c1,0,2,0,3,0c1,0,2,0,4,0c1,0,2,0,4,0c1,0,2,0,4,0c1,0,2,0,3,0c1,0,2,0,4,0c1,0,2,0,4,0c1,0,2,0,3,0c1,0,2,0,4,0c1,0,2,0,4,0c1,0,2,0,3,0c1,0,2,0,4,0c1,0,2,0,4,0c1,0,2,-13,4,-13c0,0,0,13,0,13z' stroke-width='1' stroke='var(--output-dark, #41689C)' fill='none' />
 </g>
-<g><title>Memory 0%, 34.00MB</title>
+<g><title>Memory 0%, 1.00MB</title>
 <use href='#icon_memory' transform='translate(401 18) scale(0.6 0.6)' fill='var(--mem-medium, #7E4E5B)'/>
   <rect x='419' y='18' width='1' height='14' stroke-width='0' fill='var(--mem-light, #AA7785)'/>  <polygon points='419,18 419,18 420,18 420,32 419,32' stroke='none' fill='var(--mem-medium, #7E4E5B)'/>
-<rect x='419' y='21' width='39' height='9' stroke-width='0' opacity='0.5' fill='var(--stage-main, #F2F2F2)'/>
-<text font-family='Verdana' font-size='8px' fill='var(--text-summary, #262626)' x='419' y='29'>34.00MB</text>
+<rect x='419' y='21' width='33' height='9' stroke-width='0' opacity='0.5' fill='var(--stage-main, #F2F2F2)'/>
+<text font-family='Verdana' font-size='8px' fill='var(--text-summary, #262626)' x='419' y='29'>1.00MB</text>
 </g>
 <g><title>Max MEM 34.00MB</title>
 <path d='M1152,31c41,0,82,-13,123,-13c1,0,2,0,3,0c0,0,0,13,0,13z' stroke-width='1' stroke='var(--mem-medium, #7E4E5B)' fill='var(--mem-medium, #7E4E5B)' />

@@ -1874,6 +1874,9 @@ Y_UNIT_TEST_SUITE(TSyncComputeActorTest) {
         auto ev = ActorSystem.GrabEdgeEvent<TEvDqCompute::TEvState>(EdgeActor, TDuration::Seconds(5));
         UNIT_ASSERT(ev);
         UNIT_ASSERT(ev->Get()->Record.HasStats());
+        const auto& stats = ev->Get()->Record.GetStats();
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetMemoryUsage(), 40_MB);
+        UNIT_ASSERT_VALUES_EQUAL(stats.GetMaxMemoryUsage(), 64_MB);
     }
 
     // Reproduces crash: kqp_query_control_plane.cpp always creates TMemoryQuotaManager with

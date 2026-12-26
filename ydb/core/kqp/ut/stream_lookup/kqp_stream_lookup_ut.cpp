@@ -26,9 +26,9 @@ void PrintMemoryStats(const TString& testName, const TDataQueryResult& result) {
             const auto& s = node["Stats"];
             auto nodeType = node.Has("Node Type") ? node["Node Type"].GetStringRobust() : "?";
             ui64 stageId = s.Has("PhysicalStageId") ? s["PhysicalStageId"].GetUIntegerRobust() : 0;
-            ui64 peakMem = 0;
-            if (s.Has("MaxMemoryUsage") && s["MaxMemoryUsage"].Has("Sum")) {
-                peakMem = s["MaxMemoryUsage"]["Sum"].GetUIntegerRobust();
+            ui64 memoryUsageMB = 0;
+            if (s.Has("MemoryUsageMB") && s["MemoryUsageMB"].Has("Sum")) {
+                memoryUsageMB = s["MemoryUsageMB"]["Sum"].GetUIntegerRobust();
             }
             ui64 outputBytes = s.Has("OutputBytes") ? s["OutputBytes"]["Sum"].GetUIntegerRobust() : 0;
             ui64 inputBytes = s.Has("InputBytes") ? s["InputBytes"]["Sum"].GetUIntegerRobust() : 0;
@@ -42,7 +42,7 @@ void PrintMemoryStats(const TString& testName, const TDataQueryResult& result) {
             }
 
             Cerr << "  Stage " << stageId << " (" << nodeType << ")"
-                 << ": PeakMemory=" << (peakMem / 1024 / 1024) << "MB"
+                 << ": Memory=" << memoryUsageMB << "MB"
                  << ", Duration=" << (durationUs / 1000) << "ms"
                  << ", Cpu=" << (cpuUs / 1000) << "ms"
                  << ", In=" << (inputBytes / 1024 / 1024) << "MB"

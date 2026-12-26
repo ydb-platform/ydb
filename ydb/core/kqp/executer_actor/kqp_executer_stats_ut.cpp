@@ -13,7 +13,7 @@ NYql::NDqProto::TDqTaskStats TaskStats(ui64 taskId) {
 }
 
 void Report(TStageExecutionStats& stage, ui32 nodeId, ui64 taskId, NYql::NDqProto::EComputeState state) {
-    stage.UpdateStats(nodeId, TaskStats(taskId), state, 0, 0, 0);
+    stage.UpdateStats(nodeId, TaskStats(taskId), state, std::nullopt, 0);
 }
 
 TStageExecutionStats PreparedStage(ui32 taskCount) {
@@ -29,6 +29,50 @@ TStageExecutionStats PreparedStage(ui32 taskCount) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpExecuterStats) {
+
+    Y_UNIT_TEST(CurrentMemoryUsage) {
+        TQueryExecutionStats query(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_PROFILE, nullptr, nullptr, 0);
+        auto& stage = query.StageStats[1];
+        stage = PreparedStage(3);
+        TNodeExecutionStats node;
+        stage.SetHistorySampleCount(32);
+        node.SetHistorySampleCount(32);
+
+        auto report = [&](ui64 taskId, ui64 bytes) {
+            auto task = TaskStats(taskId);
+            stage.UpdateStats(7, task, NYql::NDqProto::COMPUTE_STATE_EXECUTING, bytes, 0);
+            node.UpdateStats(task, NYql::NDqProto::COMPUTE_STATE_EXECUTING, bytes);
+        };
+        auto check = [&](ui64 bytes, ui64 minMB, ui64 maxMB) {
+            TAggExecStat metrics;
+            query.ExportAggExecStats(&metrics);
+            UNIT_ASSERT_VALUES_EQUAL(metrics.MemoryUsageBytes, bytes);
+            for (auto* memory : {&stage.MemoryUsage, &node.MemoryUsage}) {
+                NYql::NDqProto::TDqStatsAggr stats;
+                memory->ExportAggStats(0, stats);
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetCnt(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetMin(), minMB);
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetMax(), maxMB);
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetSum(), bytes / 1_MB);
+                UNIT_ASSERT(!stats.GetHistory().empty());
+                UNIT_ASSERT_VALUES_EQUAL(stats.GetHistory().rbegin()->GetValue(), bytes / 1_MB);
+            }
+        };
+
+        Report(stage, 0, 3, NYql::NDqProto::COMPUTE_STATE_FINISHED);
+        UNIT_ASSERT(stage.MemoryUsage.History.empty());
+        report(1, 2_MB);
+        report(2, 4_MB);
+        check(6_MB, 2, 4);
+        report(1, 8_MB);
+        check(12_MB, 4, 8);
+        report(1, 1_MB + 512_KB);
+        check(5_MB + 512_KB, 1, 4);
+        report(2, 0);
+        check(1_MB + 512_KB, 0, 1);
+        report(1, 0);
+        check(0, 0, 0);
+    }
 
     Y_UNIT_TEST(StageNodeCountedOnFirstReport) {
         auto stage = PreparedStage(3);

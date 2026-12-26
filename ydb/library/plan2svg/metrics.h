@@ -13,6 +13,8 @@ namespace NPlan2Svg {
 class TSummaryMetric {
 
 public:
+    // Convert JSON measurements to the display unit before averaging over tasks.
+    ui64 InputScale = 1;
     ui64 Value = 0;
     ui32 Count = 0;
     ui64 Min = 0;
@@ -44,7 +46,7 @@ struct TAggregation {
 
     TAggregation() {}
     TAggregation(ui64 value) : Min(value), Max(value), Avg(value), Sum(value), Count(1) {}
-    bool Load(const NJson::TJsonValue& node);
+    bool Load(const NJson::TJsonValue& node, ui64 scale = 1);
 };
 
 struct TMetricHistory {
@@ -56,7 +58,7 @@ struct TMetricHistory {
     ui64 MaxTime = 0;
     ui64 AvgValue = 0;
 
-    void Load(const NJson::TJsonValue& node, ui64 explicitMinTime, ui64 explicitMaxTime); // time + value
+    void Load(const NJson::TJsonValue& node, ui64 explicitMinTime, ui64 explicitMaxTime, ui64 scale = 1); // time + value
     void Load(std::vector<ui64>& times, const NJson::TJsonValue& node, ui64 explicitMinTime, ui64 explicitMaxTime); // value only
     void Load(std::vector<ui64>& times, std::vector<ui64>& values, ui64 explicitMinTime, ui64 explicitMaxTime); // explicit
     ui64 Integrate();

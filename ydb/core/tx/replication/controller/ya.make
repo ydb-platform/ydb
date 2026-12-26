@@ -12,6 +12,7 @@ PEERDIR(
     ydb/core/tablet
     ydb/core/tablet_flat
     ydb/core/tx/replication/common
+    ydb/core/tx/replication/controller/protos
     ydb/core/tx/replication/ydb_proxy
     ydb/core/tx/replication/ydb_proxy/local_proxy
     ydb/core/tx/scheme_board
@@ -31,6 +32,8 @@ SRCS(
     controller.cpp
     dst_alterer.cpp
     dst_creator.cpp
+    dst_cdc_creation.cpp
+    dst_cdc_creator.cpp
     dst_remover.cpp
     event_util.cpp
     lag_provider.cpp
@@ -46,6 +49,7 @@ SRCS(
     stream_creator.cpp
     stream_remover.cpp
     sys_params.cpp
+    target_cdc.cpp
     target_base.cpp
     target_discoverer.cpp
     target_table.cpp

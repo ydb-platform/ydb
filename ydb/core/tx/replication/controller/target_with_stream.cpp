@@ -4,8 +4,10 @@
 #include "stream_creator.h"
 #include "stream_remover.h"
 #include "target_with_stream.h"
+#include "target_cdc.h"
 #include "util.h"
 
+#include <ydb/core/base/path.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -16,6 +18,8 @@
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash_set.h>
+
+#include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -306,6 +310,16 @@ bool TTargetWithStreamCounters::UpdateWithSingleStatsItem(ui64, ui64 key, i64 va
     return true;
 }
 
+TString TTargetWithStream::GetCanonicalSourceTopicPath() const {
+    const auto& path = GetSrcPath();
+    return CanonizePath(IsStartWithSlash(path) ? path
+        : GetReplication()->GetConfig().GetSrcConnectionParams().GetDatabase() + "/" + path);
+}
+
+IActor* TTargetWithStream::MakeStreamRemover(const TActorContext& ctx) const {
+    return CreateStreamRemover(GetReplication(), GetId(), ctx);
+}
+
 bool TTargetWithStream::CanDetachWithoutStream() const {
     if (GetReplication()->GetDesiredState() != TReplication::EState::Done) {
         return false;
@@ -326,39 +340,72 @@ bool TTargetWithStream::CanDetachWithoutStream() const {
     }
 }
 
-void TTargetWithStream::Progress(const TActorContext& ctx) {
-    auto replication = GetReplication();
+bool TTargetWithStream::ProgressRemoving(const TActorContext& ctx) {
+    auto* replication = GetReplication();
+    if (replication->GetState() != TReplication::EState::Removing) {
+        return false;
+    }
 
-    if (GetKind() == TReplication::ETargetKind::Topic
-        && replication->GetState() == TReplication::EState::Removing)
-    {
-        switch (GetDstState()) {
-        case EDstState::Alter:
-        case EDstState::Removing:
+    const bool hasCdcChildren = GetKind() == ETargetKind::Table && !replication->GetCdcChildren(GetId()).empty();
+    switch (GetDstState()) {
+    case EDstState::Alter:
+        if (IsTopicTarget(GetKind()) || hasCdcChildren) {
             // Complete destination cleanup before removing the source consumer.
             TTargetBase::Progress(ctx);
-            return;
-        default:
-            break;
+            return true;
         }
+        break;
+    case EDstState::Removing:
+        if (IsTopicTarget(GetKind())) {
+            TTargetBase::Progress(ctx);
+            return true;
+        }
+        break;
+    default:
+        break;
     }
 
-    if (replication->GetState() == TReplication::EState::Removing
-        && GetStreamState() == EStreamState::Removed)
-    {
-        Reset(StreamCreator);
-        Reset(StreamRemover);
-        if (GetDstState() != EDstState::Removing && GetDstState() != EDstState::Attaching) {
-            if (HasWorkers()) {
-                RemoveWorkers(ctx);
-            } else {
-                ctx.Send(ctx.SelfID, new TEvPrivate::TEvDropStreamResult(
-                    replication->GetId(), GetId(), NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
-            }
-            return;
-        }
+    if (GetStreamState() != EStreamState::Removed) {
+        return false;
     }
 
+    Reset(StreamCreator);
+    Reset(StreamRemover);
+    if (EqualToOneOf(GetDstState(), EDstState::Removing, EDstState::Attaching)) {
+        return false;
+    }
+
+    if (HasWorkers()) {
+        RemoveWorkers(ctx);
+    } else {
+        ctx.Send(ctx.SelfID, new TEvPrivate::TEvDropStreamResult(
+            replication->GetId(), GetId(), NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
+    }
+    return true;
+}
+
+bool TTargetWithStream::ShouldWaitForCdcBeforeStartingWorkers() const {
+    if (GetKind() != ETargetKind::Table || HasWorkers()) {
+        return false;
+    }
+
+    const bool resuming = GetDstState() == EDstState::Alter
+        && GetReplication()->GetDesiredState() == TReplication::EState::Ready;
+    if (!EqualToOneOf(GetDstState(), EDstState::Ready, EDstState::PreparingCdc) && !resuming) {
+        return false;
+    }
+
+    return AnyOf(GetReplication()->GetCdcChildren(GetId()), [](const auto* child) {
+        return child->GetDstState() != EDstState::Ready;
+    });
+}
+
+void TTargetWithStream::Progress(const TActorContext& ctx) {
+    if (ProgressRemoving(ctx)) {
+        return;
+    }
+
+    auto* replication = GetReplication();
     if (CanDetachWithoutStream()) {
         Reset(StreamCreator);
         // Keep the stream metadata so a later DROP can clean up a stream whose
@@ -390,13 +437,17 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
         if (HasWorkers()) {
             RemoveWorkers(ctx);
         } else if (!StreamRemover) {
-            StreamRemover = ctx.Register(CreateStreamRemover(replication, GetId(), ctx));
+            StreamRemover = ctx.Register(MakeStreamRemover(ctx));
         }
         return;
     case EStreamState::Ready:
     case EStreamState::Removed:
     case EStreamState::Error:
         break;
+    }
+
+    if (ShouldWaitForCdcBeforeStartingWorkers()) {
+        return;
     }
 
     TTargetBase::Progress(ctx);

@@ -1,5 +1,14 @@
 UNITTEST_FOR(ydb/public/sdk/cpp/src/client/topic)
 
-SRCS(endpoint_ut.cpp)
+FORK_SUBTESTS()
+
+SRCS(
+    endpoint_ut.cpp
+    producer_close_ut.cpp
+)
+
+PEERDIR(
+    ydb/public/api/grpc
+)
 
 END()

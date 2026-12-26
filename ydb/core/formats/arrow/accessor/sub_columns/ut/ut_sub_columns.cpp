@@ -436,7 +436,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
     Y_UNIT_TEST(JsonRestorer) {
         NKikimr::NArrow::NAccessor::TJsonRestorer restorer;
         const auto setValue = [&](const TStringBuf path, const NJson::TJsonValue& value) {
-            auto parsedResult = NSubColumns::ParseJsonPath(NSubColumns::ToJsonPath(path.empty() ? "\"\"" : path));
+            auto parsedResult = NSubColumns::ParseJsonPathAsSubcolumn(NSubColumns::ToJsonPath(path.empty() ? "\"\"" : path));
             UNIT_ASSERT_C(parsedResult.IsSuccess(), parsedResult.GetErrorMessage());
             restorer.SetValueByPath(parsedResult.DetachResult().Items, value);
         };
@@ -462,12 +462,12 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         UNIT_ASSERT_VALUES_EQUAL(expected, restorer.GetResult());
     }
 
-    Y_UNIT_TEST(ValidateJsonPath) {
-        UNIT_ASSERT(NSubColumns::IsValidJsonPath(R"($."type")"));
-        UNIT_ASSERT(NSubColumns::IsValidJsonPath(R"($."deployment.environment")"));
-        UNIT_ASSERT(!NSubColumns::IsValidJsonPath(R"("deployment.environment")"));
+    Y_UNIT_TEST(ValidateSubcolumnPath) {
+        UNIT_ASSERT(NSubColumns::IsValidSubcolumnPath(R"($."type")"));
+        UNIT_ASSERT(NSubColumns::IsValidSubcolumnPath(R"($."deployment.environment")"));
+        UNIT_ASSERT(!NSubColumns::IsValidSubcolumnPath(R"("deployment.environment")"));
 
-        const auto invalidResult = NSubColumns::ValidateJsonPath(R"("deployment.environment")");
+        const auto invalidResult = NSubColumns::ValidateSubcolumnPath(R"("deployment.environment")");
         UNIT_ASSERT(invalidResult.IsFail());
         UNIT_ASSERT(invalidResult.GetErrorMessage().Contains("Unsupported path"));
 
@@ -475,7 +475,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         UNIT_ASSERT(!stats.GetKeyOrPrefixIndexOptional("\""));
     }
 
-    Y_UNIT_TEST(ParseJsonPath) {
+    Y_UNIT_TEST(ParseJsonPathAsSubcolumn) {
         TString path = R"($.a."b".'c'.'d"'."'"."\"".""."."[0,2].b[0].c[3][4].d[2 to 5].e[last])";
         TVector<TString> expectedItems = {"a", "b", "c", "d\"", "'", "\"", "", ".", "[0,2]", "b", "[0]", "c", "[3]", "[4]", "d", "[2 to 5]", "e", "[last]"};
         using enum NYql::NJsonPath::EJsonPathItemType;
@@ -483,7 +483,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
             MemberAccess, ArrayAccess, MemberAccess, ArrayAccess, ArrayAccess, MemberAccess, ArrayAccess, MemberAccess, ArrayAccess};
         TVector<NKikimr::NArrow::NAccessor::NSubColumns::TJsonPathBuf::size_type> expectedStartPositions = {1, 3, 7, 11, 16, 20, 25, 28, 32, 37, 39, 42, 44, 47, 50, 52, 60, 62};
 
-        auto result = NKikimr::NArrow::NAccessor::NSubColumns::ParseJsonPath(path);
+        auto result = NKikimr::NArrow::NAccessor::NSubColumns::ParseJsonPathAsSubcolumn(path);
         UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
         const auto [pathItems, pathTypes, startPositions] = result.DetachResult().Items;
 
@@ -758,7 +758,7 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
             NJson::TJsonValue expected;
 
             const auto path = NSubColumns::ToSubcolumnName(NSubColumns::QuoteJsonItem(str));
-            auto parsedResult = NSubColumns::ParseJsonPath(NSubColumns::ToJsonPath(path));
+            auto parsedResult = NSubColumns::ParseJsonPathAsSubcolumn(NSubColumns::ToJsonPath(path));
             UNIT_ASSERT_C(parsedResult.IsSuccess(), parsedResult.GetErrorMessage());
             restorer.SetValueByPath(parsedResult.DetachResult().Items, 1);
             expected[str] = 1;

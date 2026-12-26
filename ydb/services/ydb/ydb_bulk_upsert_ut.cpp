@@ -1,11 +1,17 @@
 #include "ydb_common_ut.h"
 
+#include <ydb/core/grpc_services/local_rpc/local_rpc.h>
+#include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
+
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/lib/yson_value/ydb_yson_value.h>
 
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
+#include <yql/essentials/public/udf/udf_data_type.h>
+
+#include <limits>
 
 using namespace NYdb;
 
@@ -1046,6 +1052,84 @@ Y_UNIT_TEST_SUITE(YdbTableBulkUpsert) {
             Cerr << res.GetIssues().ToString() << Endl;
             UNIT_ASSERT_VALUES_EQUAL(res.GetStatus(), EStatus::BAD_REQUEST);
         }
+    }
+
+    Y_UNIT_TEST(RejectOverflowBeforeShardWrite) {
+        TPortManager ports;
+        Tests::TServerSettings settings(ports.GetPort());
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new Tests::TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        NKqp::InitRoot(server, sender);
+        ExecSQL(server, sender, "CREATE TABLE `/Root/uploads` (id Uint64, d Date, i8 Int8, u8 Uint8, "
+            "i16 Int16, u16 Uint16, PRIMARY KEY (id))", false);
+
+        bool wrote = false;
+        auto observer = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](auto&) {
+            wrote = true;
+        });
+
+        Ydb::Table::BulkUpsertRequest request;
+        request.set_table("/Root/uploads");
+        auto* rows = request.mutable_rows();
+        auto* type = rows->mutable_type()->mutable_list_type()->mutable_item()->mutable_struct_type();
+        auto* row = rows->mutable_value()->add_items();
+        auto addColumn = [&](const char* name, Ydb::Type::PrimitiveTypeId id) {
+            auto* member = type->add_members();
+            member->set_name(name);
+            member->mutable_type()->set_type_id(id);
+            return row->add_items();
+        };
+        addColumn("id", Ydb::Type::UINT64)->set_uint64_value(1);
+        auto* date = addColumn("d", Ydb::Type::DATE);
+        auto* i8Value = addColumn("i8", Ydb::Type::INT8);
+        auto* u8Value = addColumn("u8", Ydb::Type::UINT8);
+        auto* i16Value = addColumn("i16", Ydb::Type::INT16);
+        auto* u16Value = addColumn("u16", Ydb::Type::UINT16);
+
+        auto check = [&](Ydb::StatusIds::StatusCode expected) {
+            using TRpc = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::BulkUpsertRequest, Ydb::Table::BulkUpsertResponse>;
+            wrote = false;
+            auto future = NRpcService::DoLocalRpc<TRpc>(Ydb::Table::BulkUpsertRequest(request), "/Root", Nothing(), runtime.GetActorSystem(0));
+            auto response = runtime.WaitFuture(future);
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), expected, response.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(wrote, expected == Ydb::StatusIds::SUCCESS);
+        };
+
+        date->set_uint32_value(NYql::NUdf::MAX_DATE - 1);
+        i8Value->set_int32_value(std::numeric_limits<i8>::max());
+        u8Value->set_uint32_value(std::numeric_limits<ui8>::max());
+        i16Value->set_int32_value(std::numeric_limits<i16>::max());
+        u16Value->set_uint32_value(std::numeric_limits<ui16>::max());
+        check(Ydb::StatusIds::SUCCESS);
+
+        date->set_uint32_value(std::numeric_limits<ui16>::max() + 1);
+        check(Ydb::StatusIds::BAD_REQUEST);
+        date->set_uint32_value(NYql::NUdf::MAX_DATE);
+        check(Ydb::StatusIds::BAD_REQUEST);
+        date->set_uint32_value(std::numeric_limits<ui16>::min());
+
+        i8Value->set_int32_value(std::numeric_limits<i8>::max() + 1);
+        check(Ydb::StatusIds::BAD_REQUEST);
+        i8Value->set_int32_value(std::numeric_limits<i8>::min() - 1);
+        check(Ydb::StatusIds::BAD_REQUEST);
+        i8Value->set_int32_value(std::numeric_limits<i8>::min());
+
+        u8Value->set_uint32_value(std::numeric_limits<ui8>::max() + 1);
+        check(Ydb::StatusIds::BAD_REQUEST);
+        u8Value->set_uint32_value(std::numeric_limits<ui8>::min());
+
+        i16Value->set_int32_value(std::numeric_limits<i16>::max() + 1);
+        check(Ydb::StatusIds::BAD_REQUEST);
+        i16Value->set_int32_value(std::numeric_limits<i16>::min() - 1);
+        check(Ydb::StatusIds::BAD_REQUEST);
+        i16Value->set_int32_value(std::numeric_limits<i16>::min());
+
+        u16Value->set_uint32_value(std::numeric_limits<ui16>::max() + 1);
+        check(Ydb::StatusIds::BAD_REQUEST);
+        u16Value->set_uint32_value(std::numeric_limits<ui16>::min());
+        check(Ydb::StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST(Uint8) {

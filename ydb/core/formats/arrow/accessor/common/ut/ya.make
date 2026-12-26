@@ -10,6 +10,7 @@ PEERDIR(
 )
 
 SRCS(
+    ut_additional_data.cpp
     ut_json_value_view.cpp
 )
 

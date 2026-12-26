@@ -122,7 +122,7 @@ message TSubColumnsAccessor {
     optional uint32 OtherRecordsCount = 5;
 }
 
-// New-format diagrams below: hex tags, V(x) = varint, PB(x) = protobuf bytes.
+// SubColumns V2 diagrams below: hex tags, V(x) = varint, PB(x) = protobuf bytes.
 // Optional fields may be absent; the illustrated protobuf field order is not required.
 // Payload: [header_size:u32le][header: header_size bytes][encoded body].
 // Header PB: [08 V(version)][10 V(type)][18 V(dense)][20 V(count)][28 V(raw)][encoding].
@@ -192,9 +192,9 @@ message TOthersPayloadHeader {
 }
 
 // External chunk metadata, stored in TAdditionalAccessorData.SubColumnsAccessorData:
-// [08 V(version)][12 V(len) PB(TKeySubColumn)]*[1A V(len) PB(TOtherSubColumn)]*.
+// [08 V(version)][12 V(len) PB(TKeySubColumn)]*[1A V(len) PB(TOtherSubColumn)]*[20 V(DictionaryId)].
 // Chunk payload: [key payload 0] ... [key payload K-1][optional others payload].
-// Path names come from GlobalDictionary; others starts after sum(KeySubColumns.Size).
+// Path names come from GlobalDictionary(DictionaryId) of this column; others starts after sum(KeySubColumns.Size).
 //
 // TKeySubColumn PB: [08 V(GlobalPathId)][10 V(Size)].
 // Size covers [header_size:u32le][PB TSubColumnPayloadHeader][encoded body].
@@ -216,4 +216,5 @@ message TSubColumnsAccessorData {
 
     repeated TKeySubColumn KeySubColumns = 2;
     repeated TOtherSubColumn OtherSubColumns = 3;
+    optional uint64 DictionaryId = 4;
 }

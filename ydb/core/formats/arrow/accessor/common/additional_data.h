@@ -23,7 +23,7 @@ struct IAdditionalAccessorData {
 };
 
 // Default "no extra metadata" implementation: carries nothing and serializes nothing.
-// Used by accessors whose blob is self-describing (for now everything except dictionary encoding).
+// Used by accessors whose blob is self-describing.
 struct TEmptyAdditionalData : IAdditionalAccessorData {
     std::optional<NKikimrArrowAccessorProto::TAdditionalAccessorData> SerializeToProto() const override {
         return std::nullopt;
@@ -42,6 +42,18 @@ struct TDictionaryAccessorData : IAdditionalAccessorData {
         , PositionsBlobSize(positionsBlobSize) {
     }
 
+    std::optional<NKikimrArrowAccessorProto::TAdditionalAccessorData> SerializeToProto() const override;
+    NJson::TJsonValue DebugJson() const override;
+};
+
+class TSubColumnsAccessorData: public IAdditionalAccessorData {
+private:
+    const NKikimrArrowAccessorProto::TSubColumnsAccessorData Proto;
+
+public:
+    explicit TSubColumnsAccessorData(NKikimrArrowAccessorProto::TSubColumnsAccessorData proto);
+
+    const NKikimrArrowAccessorProto::TSubColumnsAccessorData& GetProto() const;
     std::optional<NKikimrArrowAccessorProto::TAdditionalAccessorData> SerializeToProto() const override;
     NJson::TJsonValue DebugJson() const override;
 };

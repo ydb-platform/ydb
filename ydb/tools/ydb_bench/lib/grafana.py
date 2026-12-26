@@ -14,25 +14,36 @@ from ydb.tools.ydb_bench.lib.hosts import NoRedirect
 from ydb.tools.ydb_bench.lib.monitoring_settings import exchange
 
 RESOURCE_PREFIX = 'ydb/deploy/helm/ydb-prometheus/dashboards/'
+BUNDLE_VERSION = 'v2'
 BUNDLES = {
     path.removeprefix(RESOURCE_PREFIX).removesuffix('.json'): json.loads(resource.resfs_read(path))['title']
     for path in sorted(resource.resfs_files(RESOURCE_PREFIX))
     if path.endswith('.json')
 }
 SCOPE = ('bench_host', 'bench_run', 'bench_benchmark', 'bench_profile', 'bench_attempt')
+# Bench links select one run. Use equality for indexed lookups and dotted IDs.
+# Grafana 9's default Prometheus formatter adds backslashes before apostrophes.
+SCOPE_MATCHERS = ','.join(
+    'bench_run=${bench_run:doublequote}' if key == 'bench_run' else f'{key}=~"${key}"' for key in SCOPE
+)
 
 
-def bundle_uid(name):
+def bundle_uid(name, version=BUNDLE_VERSION):
     if name not in BUNDLES:
         raise BenchmarkError('unknown bundled dashboard')
-    uid = 'ydb-bench-' + name + '-v1'
+    uid = f'ydb-bench-{name}-{version}'
     if len(uid) > 40:
-        uid = 'ydb-bench-' + name[:18] + '-' + hashlib.sha256(name.encode()).hexdigest()[:8] + '-v1'
+        uid = 'ydb-bench-' + name[:18] + '-' + hashlib.sha256(name.encode()).hexdigest()[:8] + '-' + version
     return uid
 
 
+def bundle_title(name):
+    return f'YDB benchmark · {BUNDLES[name]} ({BUNDLE_VERSION})'
+
+
 def scoped_expression(expression):
-    matchers = ','.join(key + '=~"${' + key + ':regex}"' for key in SCOPE)
+    # Benchmark archives use the same job for foreground and background VDisk metrics.
+    expression = expression.replace('job=~`${vdiskJob:regex}_(async|extended)`', 'job="$vdiskJob"')
     # Protect strings, ranges and grouping labels while adding selectors to bare metrics.
     tokens = re.compile(
         r'"(?:\\.|[^"\\])*"|\{(?:"(?:\\.|[^"\\])*"|[^}"])*\}|\[[^\]]*\]'
@@ -41,8 +52,10 @@ def scoped_expression(expression):
         r'|[a-zA-Z_:][a-zA-Z0-9_:]*'
     )
 
-    def bare_selector(match):
+    def scope_token(match):
         token = match.group()
+        if token.startswith('{'):
+            return '{' + SCOPE_MATCHERS + (',' if token != '{}' else '') + token[1:]
         if not re.fullmatch(r'[a-zA-Z_:][a-zA-Z0-9_:]*', token):
             return token
         tail = expression[match.end() :].lstrip()
@@ -62,21 +75,9 @@ def scoped_expression(expression):
             'group_right',
         }:
             return token
-        return token + '{}'
+        return token + '{' + SCOPE_MATCHERS + '}'
 
-    expression = tokens.sub(bare_selector, expression)
-    result, quoted, escaped = [], False, False
-    for character in expression:
-        result.append(character)
-        if escaped:
-            escaped = False
-        elif character == '\\' and quoted:
-            escaped = True
-        elif character == '"':
-            quoted = not quoted
-        elif character == '{' and not quoted:
-            result.append(matchers + ',')
-    return ''.join(result).replace('database="$database"', 'database=~"${database:regex}"')
+    return tokens.sub(scope_token, expression).replace('database="$database"', 'database=~"$database"')
 
 
 def dashboard(name, datasource_uid):
@@ -85,7 +86,7 @@ def dashboard(name, datasource_uid):
     value.update(
         id=None,
         uid=uid,
-        title='YDB benchmark · ' + BUNDLES[name],
+        title=bundle_title(name),
         version=0,
         refresh='',
         tags=['ydb-bench'],
@@ -109,28 +110,25 @@ def dashboard(name, datasource_uid):
     for variable in variables:
         if variable['name'] == 'ds':
             variable['current'] = dict(text=datasource_uid, value=datasource_uid)
-        elif variable['name'] == 'database':
-            selector = '{' + ','.join(key + '=~"${' + key + ':regex}"' for key in SCOPE) + '}'
-            query = 'label_values(' + selector + ', database)'
-            variable.update(
-                definition=query,
-                query=dict(query=query, refId='StandardVariableQuery'),
-                includeAll=True,
-                allValue='.*',
-                current=dict(text='All', value='$__all'),
-            )
         elif variable.get('type') == 'query':
             query_value = variable.get('query', '')
             query = query_value.get('query', '') if isinstance(query_value, dict) else query_value
-            label_query = re.fullmatch(r'label_values\(([a-zA-Z_][a-zA-Z0-9_]*)\)', query)
-            if label_query:
-                query = 'label_values({' + ','.join(key + '=~"${' + key + ':regex}"' for key in SCOPE)
-                query += '},' + label_query[1] + ')'
-            elif query.startswith('label_values({'):
-                query = query.replace('{', '{' + ','.join(key + '=~"${' + key + ':regex}"' for key in SCOPE) + ',', 1)
-            else:
+            label_query = re.fullmatch(r'label_values\((?:(.+),\s*)?([a-zA-Z_][a-zA-Z0-9_]*)\)', query)
+            if not label_query:
                 continue
+            selector, label = label_query.groups()
+            query = f'label_values({scoped_expression(selector or "{}")}, {label})'
+            # Grafana 12 rechecks /series with unanchored regexes that retain
+            # PromQL escapes. A single character and the empty prefix pass there.
+            # Prometheus anchors the regexes, so the two alternatives are disjoint.
+            # Only selected values pass both, without a broad != "" lookup.
+            for key in ('bench_profile', 'database'):
+                query = query.replace(f'{key}=~"${key}"', f'{key}=~"${key}|.",{key}=~"${key}|"')
             variable['definition'] = query
+            if variable['name'] == 'database':
+                # DSProxy pool discovery excludes samples without a database label.
+                all_value = '.+' if any(v['name'] == 'dsProxyPool' for v in variables) else '.*'
+                variable.update(includeAll=True, allValue=all_value, current=dict(text='All', value='$__all'))
             if isinstance(query_value, dict):
                 variable['query'] = dict(query_value, query=query)
             else:
@@ -141,9 +139,10 @@ def dashboard(name, datasource_uid):
             label=key.removeprefix('bench_').title(),
             type='custom',
             query='',
-            includeAll=True,
-            allValue='.*',
-            multi=False,
+            # Grafana 12 aliases a literal URL value "All" to $__all when includeAll is enabled.
+            includeAll=False,
+            allValue={'bench_run': None, 'bench_profile': '.+'}.get(key, '.*'),
+            multi=key != 'bench_run',
             current=dict(text='Not selected', value='__unset__'),
             options=[],
         )
@@ -214,17 +213,17 @@ class Grafana:
         if operation == 'catalog':
             installed = self._request(settings, '/api/search?type=dash-db&limit=1000')
             sources = self._request(settings, '/api/datasources')
-            bundles = {bundle_uid(name): name for name in BUNDLES}
+            # Older installed copies still need the database override when opened from Bench.
+            bundles = {bundle_uid(name, version): name for name in BUNDLES for version in ('v1', BUNDLE_VERSION)}
             items = {}
             for item in installed:
                 uid = item.get('uid', '')
                 if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', uid):
                     continue
                 items[uid] = dict(uid=uid, title=item['title'], installed=True, bundle=bundles.get(uid))
-            for uid, name in bundles.items():
-                items.setdefault(
-                    uid, dict(uid=uid, title='YDB benchmark · ' + BUNDLES[name], installed=False, bundle=name)
-                )
+            for name in BUNDLES:
+                uid = bundle_uid(name)
+                items.setdefault(uid, dict(uid=uid, title=bundle_title(name), installed=False, bundle=name))
             return dict(
                 url=settings['grafana_url'],
                 revision=snapshot['revision'],

@@ -1,0 +1,6 @@
+# On an existing release, applying this file alone replaces the pod and loses
+# the default emptyDir SQLite database. Migrate local data first (README.md).
+kube-prometheus-stack:
+  grafana:
+    image:
+      tag: "12.4.17"

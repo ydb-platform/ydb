@@ -7,6 +7,8 @@ items:
     href: commands.md
   - name: Сервисные команды
     href: commands/service.md
+  - name: Автодополнение команд
+    href: commands/config-completion.md
   - name: Глобальные параметры
     href: commands/global-options.md
   - name: Команды YDB CLI
@@ -15,12 +17,28 @@ items:
       href: table-attribute-add.md
     - name: table attribute drop
       href: table-attribute-drop.md
+    - name: Атрибуты базы данных
+      href: commands/database-attribute.md
+    - name: Инициализация кластера
+      href: commands/cluster-bootstrap.md
+    - name: Обслуживание кластера (admin cluster maintenance)
+      href: commands/maintenance.md
+    - name: Базы данных (admin database)
+      href: commands/admin-database.md
+    - name: Узлы (admin node)
+      href: commands/admin-node.md
+    - name: Таблетки (admin tablet)
+      href: commands/admin-tablet.md
   - name: Работа со схемой БД
     items:
     - name: Список объектов
       href: commands/scheme-ls.md
     - name: Информация об объекте
       href: commands/scheme-describe.md
+    - name: Копирование объектов (scheme cp)
+      href: commands/scheme-cp.md
+    - name: Удаление объектов (scheme rm)
+      href: commands/scheme-rm.md
     - name: Права
       href: commands/scheme-permissions.md
     - name: Директории
@@ -61,10 +79,14 @@ items:
       href: topic-drop.md
     - name: Добавление читателя топика
       href: topic-consumer-add.md
+    - name: Информация о читателе топика
+      href: topic-consumer-describe.md
     - name: Удаление читателя топика
       href: topic-consumer-drop.md
     - name: Сохранение позиции чтения
       href: topic-consumer-offset-commit.md
+    - name: Сброс позиции чтения
+      href: topic-consumer-offset-reset.md
     - name: Чтение из топика
       href: topic-read.md
     - name: Запись в топик
@@ -124,12 +146,16 @@ items:
       href: version.md
     - name: Проверка состояния базы данных
       href: commands/monitoring-healthcheck.md
+    - name: Диагностика соединения
+      href: commands/debug.md
   - name: Нагрузочное тестирование
     items:
     - name: Обзор
       href: commands/workload/index.md
     - name: Stock нагрузка
       href: commands/workload/stock.md
+    - name: Log нагрузка
+      href: workload-log.md
     - name: ClickBench нагрузка
       href: workload-click-bench.md
     - name: Key-Value нагрузка

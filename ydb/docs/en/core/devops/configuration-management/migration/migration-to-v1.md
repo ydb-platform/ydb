@@ -80,7 +80,7 @@ To migrate the {{ ydb-short-name }} cluster to configuration V1, you need to per
 
     - Manual
 
-        When starting manually, add the `--yaml-config` option to the `ydbd server` command, without specifying the `--config-dir` option:
+        When starting manually, add the `--yaml-config` option to the [`ydbd server`](../../../reference/ydbd/server.md) command, without specifying the `--config-dir` option:
 
         ```bash
         ydbd server --yaml-config /opt/ydb/cfg/config.yaml

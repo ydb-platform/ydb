@@ -51,7 +51,7 @@ To enable node authentication and authorization, you must prepare the certificat
    | `--grpc-cert` | Path to the node certificate file `node.crt`. |
    | `--grpc-key` | Path to the node secret key file `node.key`. |
 
-   Example of starting a database node:
+   Example of starting a database node with [`ydbd server`](../../reference/ydbd/server.md):
 
 
     ```bash

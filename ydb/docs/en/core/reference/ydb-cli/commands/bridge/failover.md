@@ -4,6 +4,8 @@
 
 Use the `admin cluster bridge failover` command to perform [emergency disable](../../../../concepts/bridge.md#failover) of one or more unavailable piles. You can optionally specify the pile that will become the new `PRIMARY`.
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 General command syntax:

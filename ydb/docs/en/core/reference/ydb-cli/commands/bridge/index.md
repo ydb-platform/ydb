@@ -4,6 +4,8 @@
 
 Commands for managing the cluster in [bridge mode](../../../../concepts/bridge.md) let you convert an ordinary cluster and return it to ordinary mode, view [pile](../../../../concepts/glossary.md#pile) state, add and remove piles, switch database storage modes, and perform planned or emergency pile operations.
 
+{% include [experimental-commands](../_includes/experimental-commands.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 General syntax for bridge cluster management commands:
@@ -36,3 +38,4 @@ Command / subcommand | Brief description
 [admin cluster bridge takedown](./takedown.md) | Take pile out of cluster
 [admin cluster bridge destroy-pile](./destroy-pile.md) | Delete a disconnected pile's storage and data
 [admin cluster bridge set-database-mode](./set-database-mode.md) | Switch a database between bridged and ordinary storage
+[admin cluster bridge set-s3-keys](./set-s3-keys.md) | Set or rotate S3 credentials for a backup pile

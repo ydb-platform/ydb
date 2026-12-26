@@ -4,6 +4,8 @@
 
 Use the `admin cluster bridge destroy-pile` command to delete a disconnected pile's storage-group parts together with all their data and make the pile `INACTIVE`. This operation is irreversible.
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 {% note warning %}

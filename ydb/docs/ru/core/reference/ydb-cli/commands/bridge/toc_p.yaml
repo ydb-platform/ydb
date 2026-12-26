@@ -21,3 +21,5 @@ items:
     href: destroy-pile.md
   - name: ydb admin cluster bridge set-database-mode
     href: set-database-mode.md
+  - name: ydb admin cluster bridge set-s3-keys
+    href: set-s3-keys.md

@@ -123,7 +123,7 @@ If you only added `bridge_config` and restarted nodes but did not run [convert](
     {{ ydb-cli }} -e grpc://<node>:2135 -y admin cluster config replace -f config.yaml
     ```
 
-    Remove `--bridge-pile-name` from the `ydbd server` startup options for dynamic nodes. Nodes that were disconnected must also be restarted without these settings before reconnecting.
+    Remove `--bridge-pile-name` from the [`ydbd server`](../../../reference/ydbd/server.md) startup options for dynamic nodes. Nodes that were disconnected must also be restarted without these settings before reconnecting.
 
 7. Verify rollback completion:
 

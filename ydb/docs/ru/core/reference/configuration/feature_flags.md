@@ -78,6 +78,10 @@ feature_flags:
 | `enable_access_to_index_impl_tables`                     | Возможность [указания числа реплик](../../yql/reference/syntax/alter_table/indexes.md) для вторичного индекса |
 | `enable_backup_service` | [Коллекции резервных копий](../../concepts/datamodel/backup-collection.md): полные и инкрементальные резервные копии строковых таблиц |
 | `enable_changefeeds_export`, `enable_changefeeds_import` | Поддержка потоков изменений (changefeed) в операциях резервного копирования и восстановления |
+| `database_yaml_config_allowed` | [Замена YAML-конфигурации отдельной базы данных](../ydb-cli/commands/configuration/database.md#replace) |
+| `enable_get_node_labels` | [Получение меток узла для вычисления конфигурации](../ydb-cli/commands/configuration/database.md#resolve) |
+| `enable_single_composite_action_group` | [Запрос разрешений на обслуживание нескольких целей одной группой](../ydb-cli/commands/maintenance.md#lock) |
+| `enable_cms_smart_availability_mode` | [Режим проверки доступности `smart` при обслуживании](../ydb-cli/commands/maintenance.md#lock) |
 | `enable_checksum_table` | Вычисление контрольных сумм с помощью [`CHECKSUM TABLE`](../../yql/reference/syntax/checksum-table.md) и [`DigestAggregate`](../../yql/reference/udf/list/digest-aggregate.md). |
 | `enable_column_statistics` | Сбор [статистики столбцов](../../yql/reference/syntax/analyze.md) командой `ANALYZE` и её использование [стоимостным оптимизатором](../../concepts/query_execution/optimizer.md#statistics) при выборе плана запроса |
 | `enable_analyze_sampling` | [Сбор статистики по выборке](../../yql/reference/syntax/analyze.md#sampling) командой `ANALYZE ... SAMPLE` |

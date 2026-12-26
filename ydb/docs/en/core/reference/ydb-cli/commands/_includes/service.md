@@ -5,8 +5,10 @@ These commands have to do with the {{ ydb-short-name }} CLI client itself and do
 | Name | Description |
 | --- | --- |
 | `-?`, `-h`, `--help` | Output the {{ ydb-short-name }} CLI syntax help |
+| `-hh` | Display the available command tree |
 | `version` | Output the {{ ydb-short-name }} CLI version (for public builds) |
 | `update` | Update the {{ ydb-short-name }} CLI to the latest version (for public builds) |
+| [config completion](../config-completion.md) | Generate a shell completion script |
 | `config info` | Displaying [connection parameters](../../connect.md) |
 | `--license` | Show the license (for public builds) |
 | `--credits` | Show third-party product licenses (for public builds) |

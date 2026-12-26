@@ -31,7 +31,7 @@ The following describes the settings necessary to enable database node authentic
     | `--grpc-cert`           | Path to the node certificate file `node.crt`. |
     | `--grpc-key`            | Path to the node private key file `node.key`. |
 
-    Example command for starting a database node with options specifying paths to TLS keys and certificates for the gRPC protocol:
+    Example of starting a database node with [`ydbd server`](../../../reference/ydbd/server.md) and specifying the TLS key and certificate paths for gRPC:
 
     ```bash
     /opt/ydb/bin/ydbd server --config-dir /opt/ydb/cfg --tenant /Root/testdb \

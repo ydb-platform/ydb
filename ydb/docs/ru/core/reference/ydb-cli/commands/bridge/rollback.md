@@ -6,6 +6,8 @@
 
 Команда преобразует статические группы хранения в обычные, после чего контроллер хранилища преобразует динамические группы и пулы, а состояние bridge удаляется. Затем необходимо вручную удалить `bridge_config` и имена pile из конфигурации и перезапустить узлы без них.
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 {% note warning %}

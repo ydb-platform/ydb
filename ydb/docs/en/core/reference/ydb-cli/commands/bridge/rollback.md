@@ -6,6 +6,8 @@ Use the `admin cluster bridge rollback` command to return a cluster previously [
 
 The command makes static storage groups ordinary, after which the storage controller makes dynamic groups and pools ordinary, and then the bridge cluster state is removed. You must then manually remove `bridge_config` and pile names from the configuration and restart the nodes without them.
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 {% note warning %}

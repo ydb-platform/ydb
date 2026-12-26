@@ -4,6 +4,8 @@
 
 Use the `admin cluster bridge provision-pile` command to prepare storage for a pile already listed in `bridge_config`. The command creates the pile's parts of static and bridged storage groups and leaves the pile `DISCONNECTED` so it can then be connected with [join-pile](rejoin.md). Ordinary storage groups are not changed.
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 General command syntax:

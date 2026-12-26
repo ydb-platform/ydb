@@ -4,6 +4,8 @@
 
 С помощью команды `admin cluster bridge provision-pile` можно подготовить хранилище для pile, уже указанного в `bridge_config`. Команда создаёт части этого pile в статических группах и группах хранения в режиме bridge и оставляет pile в состоянии `DISCONNECTED`, чтобы затем подключить его командой [join-pile](rejoin.md). Обычные группы хранения не изменяются.
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 Общий вид команды:

@@ -46,3 +46,8 @@ Last modified: Thu, 17 Jun 2021 11:01:06 UTC
 Created: Thu, 17 Jun 2021 11:00:29 UTC
 ```
 
+{% note warning "Experimental API" %}
+
+For asynchronous replications and transfers, `scheme describe` uses a draft {{ ydb-short-name }} API. The output format for these objects may change in incompatible ways.
+
+{% endnote %}

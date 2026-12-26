@@ -16,6 +16,12 @@ A [cluster configuration](../../../../devops/configuration-management/configurat
 
 ## Database {#db}
 
+{% note warning "Experimental API" %}
+
+The `admin database dump` and `tools dump` commands use a draft {{ ydb-short-name }} API to export asynchronous replications and transfers. Support for exporting these objects may change in incompatible ways.
+
+{% endnote %}
+
 The `admin database dump` command dumps the database' data and metadata to the client file system in the format described in [{#T}](../file-structure.md):
 
 {% include [limitation](./limitation-dump-secrets.md) %}

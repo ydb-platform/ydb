@@ -2,12 +2,14 @@
 
 The {{ ydb-short-name }} CLI provides software for managing your data in {{ ydb-short-name }}.
 
-To use the {{ ydb-short-name }} CLI, first [install](../install.md) it and then set up the [connection and authentication](../connect.md).
+[Install {{ ydb-short-name }} CLI](../install.md) or use the [embedded `ydbd client`](../../ydbd/client.md). To work with a database, configure the [connection and authentication](../connect.md).
 
-For a full description of {{ ydb-short-name }} CLI commands, see the following articles of this section:
+Browse [all commands](../commands.md) or go directly to an operation:
 
 * [List of objects](../commands/scheme-ls.md).
 * [Getting information about schema objects](../commands/scheme-describe.md).
+* [Copying schema objects](../commands/scheme-cp.md).
+* [Removing schema objects](../commands/scheme-rm.md).
 * [Working with directories](../commands/dir.md).
 * [Query execution](../yql-query-overview.md).
 * [Streaming table reads](../commands/readtable.md).

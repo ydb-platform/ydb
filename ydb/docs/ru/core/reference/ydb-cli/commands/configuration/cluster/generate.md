@@ -2,6 +2,8 @@
 
 С помощью команды `admin cluster config generate` вы можете сгенерировать для кластера {{ ydb-short-name }} [конфигурацию V2](../../../../../devops/configuration-management/configuration-v2/index.md) на основе его текущей [конфигурации V1](../../../../../devops/configuration-management/configuration-v1/index.md). Это один из шагов при [миграции кластера на конфигурацию V2](../../../../../devops/configuration-management/migration/migration-to-v2.md).
 
+{% include [experimental-command](../../_includes/experimental-command.md) %}
+
 Общий вид команды:
 
 ```bash

@@ -102,7 +102,7 @@ To migrate the {{ ydb-short-name }} cluster to configuration V2, you need to per
 
     - Manual
 
-        When starting manually, add the `--config-dir` option to the `ydbd server` command, without specifying the `--yaml-config` option:
+        When starting manually, add the `--config-dir` option to the [`ydbd server`](../../../reference/ydbd/server.md) command, without specifying the `--yaml-config` option:
 
         ```bash
         ydbd server --config-dir /opt/ydb/config-dir

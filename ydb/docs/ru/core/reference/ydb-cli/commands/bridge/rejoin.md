@@ -4,6 +4,8 @@
 
 С помощью команды `admin cluster bridge join-pile` можно подключить подготовленный pile или [вернуть](../../../../concepts/bridge.md#rejoin) pile в кластер после обслуживания или восстановления. `rejoin` — псевдоним `join-pile`. Pile переходит из состояния `DISCONNECTED` в `NOT_SYNCHRONIZED`, синхронизируется в фоновом режиме, а затем автоматически становится `SYNCHRONIZED`.
 
+{% include [experimental-command](../_includes/experimental-command.md) %}
+
 {% include [danger-warning](../_includes/danger-warning.md) %}
 
 Общий вид команды:

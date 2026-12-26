@@ -9,6 +9,21 @@
 
 namespace NKikimr::NOlap {
 
+// Counts the stored rows a write has read back in the node-wide bytes of writes in flight, so that the next writes see the node as loaded.
+// The current write is never rejected by it.
+class TRestoredDataMemoryGuard: TNonCopyable {
+private:
+    ui64 Bytes = 0;
+
+public:
+    void Add(const ui64 bytes);
+    void Release();
+
+    ~TRestoredDataMemoryGuard() {
+        Release();
+    }
+};
+
 class TModificationRestoreTask: public NDataReader::IRestoreTask, public NColumnShard::TMonitoringObjectsCounter<TModificationRestoreTask> {
 private:
     using TBase = NDataReader::IRestoreTask;
@@ -18,6 +33,7 @@ private:
     NArrow::TContainerWithIndexes<arrow::RecordBatch> IncomingData;
     const TWritingContext Context;
     const EReadMode ReadMode;
+    TRestoredDataMemoryGuard RestoredDataMemory;
     virtual std::unique_ptr<TEvColumnShard::TEvInternalScan> DoBuildRequestInitiator() const override;
 
     using EErrorClass = NColumnShard::TEvPrivate::TEvWriteBlobsResult::EErrorClass;

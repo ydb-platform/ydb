@@ -65,6 +65,7 @@ SRCS(
     ut_index_info_schema_diff.cpp
     ut_shared_schema_cache.cpp
     ut_loaded_key_ranges.cpp
+    ut_pk_points_filter.cpp
     ut_cleanup_tables.cpp
     ut_data_locks.cpp
     ut_index_key_order.cpp

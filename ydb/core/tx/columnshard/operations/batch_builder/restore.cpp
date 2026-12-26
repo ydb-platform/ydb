@@ -4,8 +4,11 @@
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
 #include <ydb/core/tx/columnshard/engines/writer/buffer/events.h>
 #include <ydb/core/tx/columnshard/operations/slice_builder/builder.h>
+#include <ydb/core/tx/columnshard/overload_manager/overload_manager_service.h>
 #include <ydb/core/tx/conveyor/usage/service.h>
 #include <ydb/core/tx/conveyor_composite/usage/service.h>
+
+#include <ydb/library/formats/arrow/size_calcer.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD_RESTORE
 
@@ -29,7 +32,21 @@ std::unique_ptr<TEvColumnShard::TEvInternalScan> TModificationRestoreTask::DoBui
     return request;
 }
 
+void TRestoredDataMemoryGuard::Add(const ui64 bytes) {
+    if (NColumnShard::NOverload::TOverloadManagerServiceOperator::RequestResources(0, bytes) == NColumnShard::NOverload::EResourcesStatus::Ok) {
+        Bytes += bytes;
+    }
+}
+
+void TRestoredDataMemoryGuard::Release() {
+    if (Bytes) {
+        NColumnShard::NOverload::TOverloadManagerServiceOperator::ReleaseResources(0, Bytes);
+        Bytes = 0;
+    }
+}
+
 TConclusionStatus TModificationRestoreTask::DoOnDataChunk(const std::shared_ptr<arrow::Table>& data) {
+    RestoredDataMemory.Add(NArrow::GetTableMemorySize(data));
     auto result = Merger->AddExistsDataOrdered(data);
     if (result.IsFail()) {
         OnError(result.GetErrorMessage(),
@@ -44,6 +61,7 @@ void TModificationRestoreTask::DoOnError(const Ydb::StatusIds::StatusCode status
 }
 
 void TModificationRestoreTask::OnError(const TString& errorMessage, const EErrorClass errorClass) {
+    RestoredDataMemory.Release();
     if (errorClass == EErrorClass::Internal) {
         YDB_LOG_ERROR("",
             {"event", "restore_data_problems"},
@@ -85,6 +103,7 @@ NKikimr::TConclusionStatus TModificationRestoreTask::DoOnFinished() {
             new NWritingPortions::TEvAddInsertedDataToBuffer(
                 std::make_shared<NEvWrite::TWriteData>(WriteData), batchResult, std::make_shared<TWritingContext>(Context)));
     }
+    RestoredDataMemory.Release();
     return TConclusionStatus::Success();
 }
 

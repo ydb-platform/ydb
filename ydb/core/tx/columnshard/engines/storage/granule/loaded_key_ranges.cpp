@@ -48,7 +48,15 @@ bool TLoadedKeyRanges::Covers(const TPKRangesFilter& ranges) const {
     if (ranges.IsEmpty()) {
         return false;
     }
-    return std::all_of(ranges.begin(), ranges.end(), [&](const TPKRangeFilter& range) {
+    if (ranges.HasPoints()) {
+        // Points are sorted full keys, so the first one starts the lowest
+        return ranges.GetPointsVerified()->num_rows() &&
+               StartsAtOrAbove(
+                   TPredicateContainer::BuildPredicateFrom(TPredicate(NKernels::EOperation::GreaterEqual,
+                                                               NArrow::NMerger::TSortableBatchPosition(ranges.GetPointsVerified(), 0, false)))
+                       .DetachResult(), *FromKeyPosition);
+    }
+    return ranges.ForEachRange([&](const TPKRangeFilter& range) {
         return StartsAtOrAbove(range.GetPredicateFrom(), *FromKeyPosition);
     });
 }

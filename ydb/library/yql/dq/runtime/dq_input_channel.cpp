@@ -57,6 +57,7 @@ class TDqInputChannel : public IDqInputChannel {
 private:
     std::deque<std::variant<TDqSerializedBatch, TInstant>> DataForDeserialize;
     ui64 StoredSerializedBytes = 0;
+    ui64 QuotedBlockMetadata = 0;
 
     void PushImpl(TDqSerializedBatch&& data) {
         const i64 space = data.Size();
@@ -83,7 +84,7 @@ private:
                 [this](TDqSerializedBatch& data) {
                     auto size = data.Size();
                     PushImpl(std::move(data));
-                    if (QuotaManager) {
+                    if (QuotaManager && !QuoteBlockMetadata) {
                         QuotaManager->FreeQuota(size);
                     }
                     StoredSerializedBytes -= size;
@@ -99,15 +100,19 @@ private:
 
 public:
     TDqInputChannel(const TDqChannelSettings& settings, const NKikimr::NMiniKQL::TTypeEnvironment& typeEnv)
-        : Impl(settings.ChannelId, settings.SrcStageId, settings.RowType, settings.MaxStoredBytes, settings.Level, settings.ChannelQuotaManager)
+        : QuoteBlockMetadata(settings.UseBlockMetadataQuota())
+        // Hold one metadata reservation from Push to Pop, including while Impl stores the decoded blocks.
+        , Impl(settings.ChannelId, settings.SrcStageId, settings.RowType, settings.MaxStoredBytes, settings.Level,
+               QuoteBlockMetadata ? nullptr : settings.ChannelQuotaManager)
         , DataSerializer(typeEnv, *settings.HolderFactory, settings.TransportVersion, settings.PackerVersion, settings.DatumValidationMode)
         , QuotaManager(settings.ChannelQuotaManager)
     {
     }
 
     ~TDqInputChannel() override {
-        if (StoredSerializedBytes && QuotaManager) {
-            QuotaManager->FreeQuota(StoredSerializedBytes);
+        const auto quota = QuoteBlockMetadata ? QuotedBlockMetadata : StoredSerializedBytes;
+        if (quota && QuotaManager) {
+            QuotaManager->FreeQuota(quota);
         }
     }
 
@@ -148,7 +153,15 @@ public:
         if (Impl.Empty() && !Impl.IsPaused()) {
             DeserializeAllData();
         }
-        return Impl.Pop(batch, watermark);
+        if (!Impl.Pop(batch, watermark)) {
+            return false;
+        }
+        if (QuotaManager && QuoteBlockMetadata && !batch.empty()) {
+            const auto quota = batch.RowCount() * BlockMetadataSize;
+            QuotaManager->FreeQuota(quota);
+            QuotedBlockMetadata -= quota;
+        }
+        return true;
     }
 
     void Push(TDqSerializedBatch&& data) override {
@@ -156,8 +169,14 @@ public:
         if (Y_UNLIKELY(data.Proto.GetChunks() == 0)) {
             return;
         }
-        if (QuotaManager && !QuotaManager->AllocateQuota(data.Size(), /* isOptional = */ false)) {
-            throw NKikimr::TMemoryLimitExceededException();
+        if (QuotaManager) {
+            const auto quota = QuoteBlockMetadata ? data.ChunkCount() * BlockMetadataSize : data.Size();
+            if (!QuotaManager->AllocateQuota(quota, /* isOptional = */ false)) {
+                throw NKikimr::TMemoryLimitExceededException();
+            }
+            if (QuoteBlockMetadata) {
+                QuotedBlockMetadata += quota;
+            }
         }
         StoredSerializedBytes += data.Size();
 
@@ -209,6 +228,7 @@ public:
     }
 
 private:
+    const bool QuoteBlockMetadata;
     TDqInputChannelImpl Impl;
     TDqDataSerializer DataSerializer;
     bool IsLocalChannel = false;

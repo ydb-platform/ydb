@@ -31,10 +31,21 @@ namespace NYql::NDq {
     };
 
     // Bridge between the MKQL allocator of a task and IMemoryQuotaManager (RFC dq_memory_quota_20, section 2).
-    // Also the operator-facing IDqOperatorMemoryQuota: the owner binds it to the executing thread with
-    // TDqOperatorMemoryQuotaScope around graph execution (see GetOperatorQuota).
+    // The owner binds both the task's operator quota and the query's Arrow quota during graph execution.
     class TDqMemoryQuota final : public IDqOperatorMemoryQuota {
     public:
+        class TExecutionScope {
+        public:
+            explicit TExecutionScope(TDqMemoryQuota* quota)
+                : OperatorScope(quota ? quota->GetOperatorQuota() : nullptr)
+                , ArrowScope(quota ? quota->MemoryLimits.ArrowQuotaManager : nullptr, quota)
+            {}
+
+        private:
+            TDqOperatorMemoryQuotaScope OperatorScope;
+            TDqArrowMemoryQuotaScope ArrowScope;
+        };
+
         TDqMemoryQuota(::NMonitoring::TDynamicCounters::TCounterPtr& mkqlMemoryQuota, ui64 initialMkqlMemoryLimit, const NYql::NDq::TComputeMemoryLimits& memoryLimits, NYql::NDq::TTxId txId, ui64 taskId, bool profileStats, NActors::TActorSystem* actorSystem)
             : MkqlMemoryQuota(mkqlMemoryQuota)
             , InitialMkqlMemoryLimit(initialMkqlMemoryLimit)
@@ -60,22 +71,21 @@ namespace NYql::NDq {
             }
         }
 
-        // The bound allocator holds a callback into this object and the executing thread may hold the operator
-        // binding: detach from both before dying. Every owner keeps the allocator alive longer than the quota
+        // The bound allocator holds a callback into this object and the executing thread may hold quota
+        // bindings. Detach from both before dying. Every owner keeps the allocator alive longer than the quota
         // (a shared_ptr declared before it, see the compute actor and the task runner actor), so the allocator
         // is still there to be detached from.
         ~TDqMemoryQuota() {
-            UnbindOperatorQuota();
+            UnbindExecutionQuotas();
             if (Alloc) {
                 Alloc->Ref().SetIncreaseMemoryLimitCallback({});
             }
         }
 
-        // Take the operator binding of the executing thread away before the graph is torn down, so that the
-        // operators see no quota while they die (see IDqOperatorMemoryQuota): the owner may terminate from
-        // inside an execution, i.e. under the scope it bound for that execution.
-        void UnbindOperatorQuota() {
+        // The owner can terminate inside an execution. Clear its bindings before tearing down the graph.
+        void UnbindExecutionQuotas() {
             UnbindDqOperatorMemoryQuota(this);
+            UnbindDqArrowMemoryQuota(this);
         }
 
         ui64 GetMkqlMemoryLimit() const {

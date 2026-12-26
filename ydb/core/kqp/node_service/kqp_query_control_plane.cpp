@@ -15,6 +15,7 @@
 #include <util/generic/bitops.h>
 #include <util/generic/hash.h>
 #include <util/stream/format.h>
+#include <util/system/align.h>
 #include <util/system/backtrace.h>
 
 #include <algorithm>
@@ -79,8 +80,16 @@ public:
         return ChannelReservedMemory.load(std::memory_order_relaxed);
     }
 
+    void AddArrowMemory(ui64 bytes) {
+        ArrowReservedMemory.fetch_add(bytes, std::memory_order_relaxed);
+    }
+
+    void FreeArrowMemory(ui64 bytes) {
+        ArrowReservedMemory.fetch_sub(bytes, std::memory_order_relaxed);
+    }
+
     TQueryMemoryTotals GetTotals() const {
-        return {TaskReservedMemory.load(std::memory_order_relaxed) + GetChannelMemory(),
+        return {TaskReservedMemory.load(std::memory_order_relaxed) + GetChannelMemory() + ArrowReservedMemory.load(std::memory_order_relaxed),
             TotalExtraMemory.load(std::memory_order_relaxed)};
     }
 
@@ -97,7 +106,8 @@ public:
 
     TQueryMemoryDetails GetDetails() const {
         std::lock_guard guard(Mutex);
-        TQueryMemoryDetails details{.Tasks = {}, .ChannelReservedMemory = GetChannelMemory(), .Total = GetTotals()};
+        TQueryMemoryDetails details{.Tasks = {}, .ChannelReservedMemory = GetChannelMemory(),
+            .ArrowReservedMemory = ArrowReservedMemory.load(std::memory_order_relaxed), .Total = GetTotals()};
         details.Tasks.reserve(Tasks.size());
         for (const auto& task : Tasks) {
             details.Tasks.push_back({task.TaskId, {task.ReservedMemory.load(std::memory_order_relaxed),
@@ -126,6 +136,7 @@ private:
     std::atomic<ui64> TaskReservedMemory = 0;
     std::atomic<ui64> TotalExtraMemory = 0;
     std::atomic<ui64> ChannelReservedMemory = 0;
+    std::atomic<ui64> ArrowReservedMemory = 0;
 };
 
 IQueryQuotaManager::IQueryQuotaManager(bool enableTaskAwareMemoryAvailability)
@@ -158,7 +169,7 @@ public:
         Y_ABORT_UNLESS(Tx && Tx->ResourceManager);
     }
 
-    // the task and channel quota managers keep it alive: their Memory is back by now. The external memory left is the
+    // the task, channel and Arrow quota managers keep it alive: their Memory is back by now. The external memory left is the
     // one of the channels and of the tasks whose compute actors did not terminate
     ~TQueryQuotaManager() override {
         const ui64 externalMemory = ExternalMemory.load();
@@ -279,7 +290,7 @@ public:
         Y_ABORT_UNLESS(Tx && Tx->ResourceManager && Tx->Counters);
     }
 
-    // the task and channel quota managers keep it alive: their Memory is back by now. The external memory left is the
+    // the task, channel and Arrow quota managers keep it alive: their Memory is back by now. The external memory left is the
     // one of the channels and of the tasks whose compute actors did not terminate
     ~TSchedulerQueryQuotaManager() override {
         const ui64 externalMemory = ExternalMemory.load();
@@ -807,6 +818,117 @@ NYql::NDq::IMemoryQuotaManager::TPtr CreateChannelQuotaManager(TQueryQuotaManage
     return std::make_shared<TChannelQuotaManager>(std::move(queryQuotaManager), initialMemoryLimit, allocationStep);
 }
 
+class TArrowQuotaManager final : public NYql::NDq::IMemoryQuotaManager {
+public:
+    TArrowQuotaManager(TQueryQuotaManagerPtr query, ui64 step)
+        : Query(std::move(query))
+        , AllocationStep(step)
+    {
+        Y_ABORT_UNLESS(IsPowerOf2(step) && step <= std::numeric_limits<i64>::max() / CacheSteps);
+    }
+
+    ~TArrowQuotaManager() override {
+        // Buffers only hold weak references and may outlive the query.
+        if (const ui64 reserved = AvailableQuota.load() + AllocatedQuota.load()) {
+            Release(reserved);
+        }
+    }
+
+    bool AllocateQuota(ui64 memorySize, bool isOptional) override {
+        ui64 available = AvailableQuota.load();
+        for (;;) {
+            if (available < memorySize) {
+                if (!RefillAndAllocate(memorySize, isOptional)) {
+                    return false;
+                }
+                break;
+            }
+            if (AvailableQuota.compare_exchange_weak(available, available - memorySize)) {
+                break;
+            }
+        }
+        const ui64 allocated = AllocatedQuota.fetch_add(memorySize) + memorySize;
+        ui64 peak = PeakQuota.load();
+        while (peak < allocated && !PeakQuota.compare_exchange_weak(peak, allocated)) {
+        }
+        return true;
+    }
+
+    void FreeQuota(ui64 memorySize) override {
+        const ui64 previous = AllocatedQuota.fetch_sub(memorySize);
+        Y_DEBUG_ABORT_UNLESS(previous >= memorySize);
+        ReturnQuota(memorySize);
+    }
+
+    ui64 GetCurrentQuota() const override {
+        return AllocatedQuota.load();
+    }
+
+    ui64 GetMaxMemorySize() const override {
+        return PeakQuota.load();
+    }
+
+    i64 GetMemoryAvailability() const override {
+        return NYql::NDq::CombineMemoryAvailability(AvailableQuota.load(), Query->GetMemoryAvailability());
+    }
+
+    TString MemoryConsumptionDetails() const override {
+        return Query->MemoryConsumptionDetails();
+    }
+
+private:
+    // Serialize refills so a burst of small allocations only requests one new step. Claim the
+    // prepaid bytes first, leaving concurrent frees and allocations free to use the cache.
+    bool RefillAndAllocate(ui64 bytes, bool isOptional) {
+        std::lock_guard guard(RefillMutex);
+        ui64 available = AvailableQuota.exchange(0);
+        if (available < bytes) {
+            const ui64 missing = bytes - available;
+            if (missing > std::numeric_limits<i64>::max() - (AllocationStep - 1)) {
+                ReturnQuota(available);
+                return false;
+            }
+            const ui64 required = AlignUp(missing, AllocationStep);
+            if (!Query->AllocateQuota(required, isOptional)) {
+                ReturnQuota(available);
+                return false;
+            }
+            Query->MemoryAccounting->AddArrowMemory(required);
+            available += required;
+        }
+        ReturnQuota(available - bytes);
+        return true;
+    }
+
+    void ReturnQuota(ui64 bytes) {
+        ui64 available = AvailableQuota.fetch_add(bytes) + bytes;
+        while (available > CacheSteps * AllocationStep) {
+            const ui64 excess = AlignUp(available - CacheSteps * AllocationStep, AllocationStep);
+            if (AvailableQuota.compare_exchange_weak(available, available - excess)) {
+                Release(excess);
+                break;
+            }
+        }
+    }
+
+    void Release(ui64 bytes) {
+        Query->MemoryAccounting->FreeArrowMemory(bytes);
+        Query->FreeQuota(bytes);
+    }
+
+    static constexpr ui64 CacheSteps = 10;
+    const TQueryQuotaManagerPtr Query;
+    const ui64 AllocationStep;
+    std::mutex RefillMutex;
+    std::atomic<ui64> AvailableQuota = 0;
+    std::atomic<ui64> AllocatedQuota = 0;
+    std::atomic<ui64> PeakQuota = 0;
+};
+
+NYql::NDq::IMemoryQuotaManager::TPtr CreateArrowQuotaManager(TQueryQuotaManagerPtr queryQuotaManager, ui64 allocationStep) {
+    return std::make_shared<TArrowQuotaManager>(std::move(queryQuotaManager), allocationStep);
+}
+
 template <class TTasksCollection>
 TString TasksIdsStr(const TTasksCollection& tasks) {
     TVector<ui64> ids;
@@ -1052,6 +1174,9 @@ public:
         if (EnableChannelMemoryTracking && !ChannelQuotaManager) {
             ChannelQuotaManager = CreateChannelQuotaManager(QueryQuotaManager, channelMemory);
         }
+        if (!ArrowQuotaManager) {
+            ArrowQuotaManager = CreateArrowQuotaManager(QueryQuotaManager);
+        }
 
         auto reportStatsSettings = ReportStatsSettingsFromProto(runtimeSettings);
 
@@ -1073,6 +1198,7 @@ public:
                 .TxInfo = QueryQuotaManager->GetTx(),
                 .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, taskId, initialMemoryLimit),
                 .ChannelQuotaManager = ChannelQuotaManager,
+                .ArrowQuotaManager = ArrowQuotaManager,
                 .ReportStatsSettings = reportStatsSettings,
                 .TraceId = NWilson::TTraceId(ev->TraceId),
                 .SerializedGUCSettings = serializedGUCSettings,
@@ -1256,6 +1382,7 @@ private:
     ::NMonitoring::TDynamicCounters::TCounterPtr OutputBufferWaiterBytes;
     ::NMonitoring::TDynamicCounters::TCounterPtr LocalBufferInflightBytes;
     NYql::NDq::IMemoryQuotaManager::TPtr ChannelQuotaManager;
+    NYql::NDq::IMemoryQuotaManager::TPtr ArrowQuotaManager;
     const bool EnableSmallComputeMemoryAllocations;
     const bool EnableChannelMemoryTracking;
 };

@@ -212,6 +212,7 @@ public:
     void BindStorage(std::shared_ptr<TLocalBuffer>& self, IDqChannelStorage::TPtr storage);
     void StorageWakeupHandler();
 
+    bool ReserveInflight(ui64 bytes);
     void PushDataChunk(TDataChunk&& data);
     void NotifyInput(bool force);
     void NotifyOutput(bool force);
@@ -243,6 +244,7 @@ public:
     IDqChannelStorage::TPtr Storage;
 
     std::atomic<ui64> InflightBytes = 0;
+    ui64 InflightQuotaBytes = 0; // under Mutex, includes pending reloads
     std::atomic<ui64> SpilledBytes = 0;
     const ui64 MaxInflightBytes; // NoLimit => HardLimit
     const ui64 MinInflightBytes; // HardLimit => NoLimit
@@ -362,21 +364,21 @@ public:
     }
 
     // must be called only if IsQuotaAssigned() is true
-    bool AllocateQuota(ui64 bytes) {
-        return QuotaManager->AllocateQuota(bytes, /* isOptional = */ false);
+    bool AllocateChunkQuota(ui64 bytes) {
+        return QuotaManager->AllocateQuota(Info.QuotaBytes(bytes), /* isOptional = */ false);
     }
 
-    // must be called only for the bytes allocated by AllocateQuota
-    void FreeQuota(ui64 bytes) {
-        QuotaManager->FreeQuota(bytes);
+    void FreeChunkQuota(ui64 bytes) {
+        QuotaManager->FreeQuota(Info.QuotaBytes(bytes));
     }
 
     IMemoryQuotaManager::TPtr GetQuotaManager() const {
         return IsQuotaAssigned() ? QuotaManager : nullptr;
     }
 
-    void SetQuotaManager(IMemoryQuotaManager::TPtr quotaManager) {
+    void SetQuotaManager(IMemoryQuotaManager::TPtr quotaManager, bool useBlockMetadataQuota) {
         if (quotaManager && !QuotaManagerAssigned.load(std::memory_order_relaxed)) {
+            Info.UseBlockMetadataQuota = useBlockMetadataQuota;
             QuotaManager = std::move(quotaManager);
             QuotaManagerAssigned.store(true, std::memory_order_release);
         }
@@ -387,18 +389,18 @@ public:
     // some quoted chunk is already waiting, allocates quota for it - SendFromWaiters relies on the fact
     // that unquoted chunks always precede quoted ones in the WaitQueue.
     // Returns false if the quota limit is exceeded, the caller has to abort the channel then.
-    bool PrepareWaitQuota(bool& quoted, ui64 bytes) {
+    bool PrepareWaitQuota(bool quoted, ui64 bytes) {
         if (!quoted) {
-            if (WaitQueueBytes.load() > UnquotedWaitBytes) {
-                // there is a quoted chunk in the queue already, so QuotaManager is definitely assigned
-                if (!AllocateQuota(bytes)) {
-                    return false;
-                }
-                quoted = true;
-            } else {
+            if (WaitQueueBytes.load() == UnquotedWaitBytes) {
                 UnquotedWaitBytes += bytes;
+                return true;
+            }
+            // There is a quoted chunk in the queue already, so QuotaManager is assigned.
+            if (!AllocateChunkQuota(bytes)) {
+                return false;
             }
         }
+        WaitQueueQuotaBytes += Info.QuotaBytes(bytes);
         return true;
     }
 
@@ -425,6 +427,7 @@ public:
     std::atomic<ui64> WaitQueueBytes = 0;
     std::atomic<ui64> WaitQueueSize = 0;
     mutable std::queue<TDataChunk> WaitQueue;
+    ui64 WaitQueueQuotaBytes = 0; // only the reservation for the quoted suffix
     ui64 UnquotedWaitBytes = 0; // bytes of the WaitQueue chunks which are not tracked by QuotaManager
     mutable TInstant WaitTimestamp;
 
@@ -500,7 +503,7 @@ public:
 
     TDataChunk Data;
     std::shared_ptr<TOutputDescriptor> Descriptor;
-    const bool IsQuoted; // whether Data.Bytes is tracked by Descriptor's QuotaManager
+    const bool IsQuoted; // whether the descriptor reserved quota for this chunk
     ui64 SeqNo = 0;
     bool Leading = false;
     ui64 ChannelSeqNo = 0;
@@ -596,6 +599,11 @@ public:
     // changed under QueueMutex, read without it by IsEmptyFast; a push increments it before it takes NeedToNotifyInput
     std::atomic<ui64> QueueSize = 0;
     std::atomic<ui64> QueueBytes = 0;
+    // The channel type may only become known at bind time, after data has arrived.
+    ui64 QueueBlockQuotaBytes = 0;
+    ui64 GetQueueQuotaBytes() const {
+        return Info.UseBlockMetadataQuota ? QueueBlockQuotaBytes : QueueBytes.load();
+    }
     mutable std::queue<TInputItem> Queue;
     std::atomic<ui64> InflightBytes = 0;
     std::atomic<ui64> SeqNo = 0;

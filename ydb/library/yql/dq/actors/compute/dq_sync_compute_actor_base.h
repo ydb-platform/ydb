@@ -386,6 +386,7 @@ protected:
         limits.ArrayBufferMinFillPercentage = this->MemoryLimits.ArrayBufferMinFillPercentage;
         limits.BufferPageAllocSize = this->MemoryLimits.BufferPageAllocSize;
         limits.ChannelQuotaManager = TBase::MemoryLimits.ChannelQuotaManager;
+        limits.EnableArrowQuotedAllocator = this->MemoryLimits.EnableArrowQuotedAllocator;
 
         if (!limits.OutputChunkMaxSize) {
             limits.OutputChunkMaxSize = GetDqExecutionSettings().FlowControl.MaxOutputChunkSize;

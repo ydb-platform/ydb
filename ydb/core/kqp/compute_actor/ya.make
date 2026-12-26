@@ -43,6 +43,7 @@ PEERDIR(
     ydb/library/yql/providers/yt/async_io
     ydb/library/yql/public/udf
     ydb/services/udf_store/wasm
+    yql/essentials/minikql
     yql/essentials/public/issue
 )
 

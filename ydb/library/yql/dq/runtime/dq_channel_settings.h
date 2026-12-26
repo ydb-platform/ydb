@@ -14,6 +14,9 @@
 
 namespace NYql::NDq {
 
+// Estimated channel metadata per Arrow block. The quoted allocator accounts for the buffers.
+inline constexpr ui64 BlockMetadataSize = 256;
+
 struct TDqChannelSettings {
 
     // Common settings
@@ -29,6 +32,7 @@ struct TDqChannelSettings {
     NYql::EDatumValidationMode DatumValidationMode = DefaultDatumValidationMode;
     ui64 MaxStoredBytes = 8_MB;
     IMemoryQuotaManager::TPtr ChannelQuotaManager;
+    bool EnableArrowQuotedAllocator = false;
 
     // Output channels settings (may changed in future)
 
@@ -37,6 +41,15 @@ struct TDqChannelSettings {
     IDqChannelStorage::TPtr ChannelStorage;
     TMaybe<ui8> ArrayBufferMinFillPercentage;
     TMaybe<size_t> BufferPageAllocSize;
+
+    bool UseBlockMetadataQuota() const {
+        if (!EnableArrowQuotedAllocator || !RowType) {
+            return false;
+        }
+        ui32 lengthIndex;
+        TVector<const NKikimr::NMiniKQL::TBlockType*> items;
+        return IsMultiBlock(RowType, lengthIndex, items) || IsLegacyStructBlock(RowType, lengthIndex, items);
+    }
 };
 
 } // namespace NYql::NDq

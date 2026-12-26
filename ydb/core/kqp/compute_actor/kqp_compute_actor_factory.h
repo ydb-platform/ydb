@@ -122,6 +122,7 @@ public:
         TIntrusivePtr<NRm::TTxState> TxInfo;
         NYql::NDq::IMemoryQuotaManager::TPtr TaskQuotaManager;
         NYql::NDq::IMemoryQuotaManager::TPtr ChannelQuotaManager;
+        NYql::NDq::IMemoryQuotaManager::TPtr ArrowQuotaManager;
         TMaybe<NYql::NDq::TReportStatsSettings> ReportStatsSettings;
         NWilson::TTraceId TraceId;
         const TString& SerializedGUCSettings;

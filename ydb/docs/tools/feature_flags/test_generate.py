@@ -81,6 +81,29 @@ message TFeatureFlags {
             variables, _ = gen.variables_from_schema(gen.compile_schema(root, ['fixture.proto']), {'fixture.proto'})
             self.assertEqual(variables['feature_flags'], {'enable_true': True, 'enable_implicit': False, 'enable_retired': None})
 
+    def test_column_expression_fields_keep_table_inventory_category(self):
+        for name in ('flat_scheme_op.proto', 'generated_column.proto'):
+            with self.subTest(source=name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                source = f'ydb/core/protos/{name}'
+                path = root / source
+                path.parent.mkdir(parents=True)
+                path.write_text('''syntax = "proto2";
+package NKikimrSchemeOp;
+message TDefaultExpressionColumnDescription {
+  optional bool Stored = 3 [default = false];
+  optional bool Writable = 4 [default = false];
+}
+''')
+                schema = self.schema()
+                schema.MergeFrom(gen.compile_schema(root, [source]))
+                _, catalog = gen.variables_from_schema(schema, {'flags.proto', source})
+                fields = {item['field']: item['kind'] for item in catalog if item['source'] == source}
+                self.assertEqual(fields, {
+                    'Stored': 'per_table_or_operation',
+                    'Writable': 'per_table_or_operation',
+                })
+
     def test_cpp_literals_and_unknown_expression(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

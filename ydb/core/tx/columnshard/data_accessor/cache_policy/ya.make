@@ -2,6 +2,7 @@ LIBRARY()
 
 SRCS(
     consumers.cpp
+    dictionary.cpp
     policy.cpp
 )
 
@@ -14,3 +15,5 @@ PEERDIR(
 )
 
 END()
+
+RECURSE_FOR_TESTS(ut)

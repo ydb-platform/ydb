@@ -1,4 +1,5 @@
 #include "query_plan.h"
+#include "cs_scan_stats.h"
 #include "table_label.h"
 
 #include <ydb/core/protos/kqp_stats.pb.h>
@@ -800,7 +801,8 @@ void FillAsyncAggrStat(NJson::TJsonValue& node, const NYql::NDqProto::TDqAsyncSt
     }
 }
 
-TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TDqExecutionStats& stats, bool newRboEnabled) {
+TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TDqExecutionStats& stats, bool newRboEnabled,
+                             const TColumnResolverFactory& makeColumnResolver) {
     if (txPlanJson.empty()) {
         return {};
     }
@@ -1184,6 +1186,13 @@ TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TD
 
                 NKqpProto::TKqpStageExtraStats kqpStageStats;
                 if ((*stat)->GetExtra().UnpackTo(&kqpStageStats)) {
+                    if (kqpStageStats.HasCsScanStats()) {
+                        const auto resolveColumn = makeColumnResolver ? makeColumnResolver((*stat)->GetStageId()) : TColumnNameResolver{};
+                        auto scan = SerializeCsScanStats(*kqpStageStats.MutableCsScanStats(), resolveColumn);
+                        if (scan.IsDefined()) {
+                            stats["CsScanStats"] = std::move(scan);
+                        }
+                    }
                     auto& nodesStats = stats.InsertValue("NodesScanShards", NJson::JSON_ARRAY);
                     for (auto&& i : kqpStageStats.GetNodeStats()) {
                         auto& nodeInfo = nodesStats.AppendValue(NJson::JSON_MAP);

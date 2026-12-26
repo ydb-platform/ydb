@@ -218,6 +218,11 @@ namespace NKikimr::NBsController {
                             db.Table<T>().Key(true).Update<T::BridgeSyncMaxSyncers>(Self->BridgeSyncMaxSyncers);
                             Self->ScheduleSyncers();
                         }
+                        for (ui32 value : settings.GetBridgeSyncVerticalSlots()) {
+                            Self->BridgeSyncVerticalSlots = value;
+                            db.Table<T>().Key(true).Update<T::BridgeSyncVerticalSlots>(Self->BridgeSyncVerticalSlots);
+                            Self->ScheduleSyncers();
+                        }
                         return;
                     }
 

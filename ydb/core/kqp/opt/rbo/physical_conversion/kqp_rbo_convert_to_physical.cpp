@@ -199,7 +199,7 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 currentStageBody = stageBodies.at(opStageId);
             }
 
-            // On a shared read, transform just this port before sending its rows over the channel.
+            // On a shared read, transform just this output before sending its rows over the channel.
             const auto transformOutput = [&](auto&& transform) {
                 if (!currentStageBody) {
                     currentStageBody = NPhysicalConvertionUtils::TStageBody::Narrow(makeStageInput(*op));
@@ -211,14 +211,14 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
             };
 
             if (op->Kind == EOperator::Replicate) {
-                auto& port = CastOperator<TOpReplicate>(*op);
-                auto& replicate = port.GetReplicate();
-                if (IsMaterializedPort(port)) {
-                    if (opStageId == *port.GetInput()->Props.StageId) {
+                auto& replicateOutput = CastOperator<TOpReplicate>(*op);
+                auto& replicate = replicateOutput.GetReplicate();
+                if (IsMaterializedReplicateOutput(replicateOutput)) {
+                    if (opStageId == *replicateOutput.GetInput()->Props.StageId) {
                         continue;
                     }
                     stageBodies[opStageId] = NPhysicalConvertionUtils::TStageBody::Narrow(
-                        NPhysicalConvertionUtils::BuildReplicateOutput(makeStageInput(port), port, names, ctx));
+                        NPhysicalConvertionUtils::BuildReplicateOutput(makeStageInput(replicateOutput), replicateOutput, names, ctx));
                     stagePos[opStageId] = op->Pos;
                     continue;
                 }
@@ -303,10 +303,10 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
 
                 auto leftInput = join.GetLeftInput()->Props.StageId == opStageId
                     ? currentStageBody.AsNarrow(ctx) : makeStageInput(*op);
-                if (IsMaterializedPort(*join.GetLeftInput())) {
-                    auto& port = CastOperator<TOpReplicate>(*join.GetLeftInput());
-                    if (!port.IsPrimary()) {
-                        leftInput = NPhysicalConvertionUtils::BuildReplicateOutput(leftInput, port, names, ctx);
+                if (IsMaterializedReplicateOutput(*join.GetLeftInput())) {
+                    auto& replicateOutput = CastOperator<TOpReplicate>(*join.GetLeftInput());
+                    if (!replicateOutput.IsPrimary()) {
+                        leftInput = NPhysicalConvertionUtils::BuildReplicateOutput(leftInput, replicateOutput, names, ctx);
                     }
                 }
                 const auto rightInput = join.GetRightInput()->Props.StageId == opStageId

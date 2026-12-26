@@ -21,6 +21,7 @@ namespace NKikimr::NStorage {
         const std::weak_ptr<TLifetimeToken> Lifetime;
         const TBinding Binding;
         ui64 RequestCookie = 0;
+        ui32 PendingRoot = 0;
         ui32 Failures = 0;
         bool Waiting = false;
         bool DisconnectRequested = false;
@@ -34,6 +35,38 @@ namespace NKikimr::NStorage {
             const auto jitter = TDuration::MilliSeconds(RandomNumber<ui32>(5000));
             TActivationContext::Schedule(ProbeInterval + jitter,
                 IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
+        }
+
+        bool NeedsBridgeDiscovery() const {
+            if (!Keeper->IsBridged() || Keeper->Halted) {
+                return false;
+            }
+            const auto state = Keeper->BridgeInfo->SelfNodePile->State;
+            // A handshake with a dynamic node may have supplied only the applied config. A static
+            // peer can still supply the matching commit the rest of the tree needs.
+            return NBridge::PileStateTraits(state).AllowsConnection ||
+                (state == NKikimrBridge::TClusterState::DISCONNECTED && (!Keeper->LocalCommittedStorageConfig ||
+                    Keeper->LocalCommittedStorageConfig->GetGeneration() < Keeper->StorageConfig->GetGeneration()));
+        }
+
+        void FinishRootCheck(ui32 scepterNodeId) {
+            const ui32 root = std::exchange(PendingRoot, 0);
+            if (root == scepterNodeId || root != Keeper->GetRootNodeId() || !NeedsBridgeDiscovery()) {
+                return;
+            }
+            const auto now = TActivationContext::Monotonic();
+            TMonotonic next;
+            while (const auto peer = Keeper->OtherPilesBindQueue.Pick(now, &next)) {
+                const auto *pile = Keeper->BridgeInfo->GetPileForNode(*peer);
+                if (pile && NBridge::PileStateTraits(pile->State).AllowsConnection
+                        && !Keeper->SubscribedSessions.contains(*peer)) {
+                    // Even a rejected handshake exchanges configs. We need neither a binding nor
+                    // a lasting subscription to this peer.
+                    Keeper->SubscribeToPeerNode(*peer, {});
+                    Keeper->UnsubscribeInterconnect(*peer);
+                    break;
+                }
+            }
         }
 
         void Request() {
@@ -52,6 +85,9 @@ namespace NKikimr::NStorage {
             if (ev->Cookie != RequestCookie || DisconnectRequested) {
                 return;
             }
+            if (PendingRoot) {
+                FinishRootCheck(0); // direct path to the top timed out, the parent may still be healthy
+            }
             if (Waiting && ++Failures == MaxFailures) {
                 DisconnectRequested = true;
                 if (auto *queue = Keeper->GetBindQueue(Binding.NodeId)) {
@@ -67,15 +103,38 @@ namespace NKikimr::NStorage {
         }
 
         void Handle(TEvNodeConfigInvokeOnRootResult::TPtr ev) {
-            if (!Waiting || DisconnectRequested || ev->Cookie != RequestCookie
-                || ev->Sender.NodeId() != Binding.NodeId || ev->InterconnectSession != Binding.SessionId
-                || ev->Get()->Record.GetStatus() != NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK) {
+            const auto& record = ev->Get()->Record;
+            if (DisconnectRequested || ev->Cookie != RequestCookie) {
+                return;
+            }
+            if (!Waiting) {
+                // Older roots also report their scepter on an unsupported request.
+                if (ev->Sender.NodeId() == PendingRoot) {
+                    FinishRootCheck(record.GetScepter().GetNodeId());
+                }
+                return;
+            }
+            if (ev->Sender.NodeId() != Binding.NodeId || ev->InterconnectSession != Binding.SessionId
+                || record.GetStatus() != NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK) {
                 return;
             }
             Waiting = false;
             Failures = 0;
             ++RequestCookie;
             ScheduleProbe();
+
+            // QueryWorkingRoot only reports the responder's own scepter. If the parent is
+            // an intermediate node, check the current top independently of parent liveness.
+            if (!record.HasScepter() && NeedsBridgeDiscovery()) {
+                PendingRoot = Keeper->GetRootNodeId();
+                if (PendingRoot == Binding.NodeId) {
+                    FinishRootCheck(0);
+                } else {
+                    auto request = std::make_unique<TEvNodeConfigInvokeOnRoot>();
+                    request->Record.MutableQueryWorkingRoot();
+                    Send(MakeBlobStorageNodeWardenID(PendingRoot), request.release(), 0, RequestCookie);
+                }
+            }
         }
 
         STFUNC(StateFunc) {
@@ -552,10 +611,10 @@ namespace NKikimr::NStorage {
         if (VotingLayout.DisksSize()) {
             *record.MutableVotingLayout() = VotingLayout;
         }
+        // Even a leaf with a current checkpoint needs the published commit to share it
+        // with a disconnected pile during an interconnect handshake.
         if (IsBridged() && StorageConfig->GetGeneration()
-            && ((!LocalCommittedStorageConfig
-                    || LocalCommittedStorageConfig->GetGeneration() < StorageConfig->GetGeneration())
-                || (!CommittedStorageConfig && !DirectBoundNodes.empty()))) {
+            && (!CommittedStorageConfig || CommittedStorageConfig->GetGeneration() < StorageConfig->GetGeneration())) {
             record.SetRequestedCommittedConfigGeneration(StorageConfig->GetGeneration());
         }
 

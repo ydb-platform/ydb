@@ -160,6 +160,9 @@ struct IProtobufWriter
     //! Parts are concatenated for a singular message; each part is an element for a repeated field.
     //! Bytes are copied without parsing or validation.
     virtual bool TryOnProtobufMessage(TRange<TStringBuf> parts) = 0;
+
+    //! Same fallback contract for a single message, including a repeated field item.
+    virtual bool TryOnProtobufMessage(const ::google::protobuf::Message& message) = 0;
 };
 
 //! Creates a YSON consumer that converts IYsonConsumer calls into

@@ -38,6 +38,13 @@ class PartitionGrowthTraffic:
             if future.done():
                 future.result()
 
+    def _write_batch(self, writer, sequence, partition):
+        messages = [
+            json.dumps({"id": sequence + i, "partition": partition, "sent_at": time.monotonic(), "data": "x" * 512})
+            for i in range(self.BATCH_SIZE)
+        ]
+        writer.write_with_ack(messages, timeout=30)
+
     def _write(self):
         writers = {}
         sequence = 0
@@ -50,19 +57,16 @@ class PartitionGrowthTraffic:
                     writer = self.topic_client.writer(self.input_topic, partition_id=partition)
                     cleanup.callback(writer.close, flush=False, timeout=30)
                     writers[partition] = writer
-                messages = [
-                    json.dumps(
-                        {"id": sequence + i, "partition": partition, "sent_at": time.monotonic(), "data": "x" * 512}
-                    )
-                    for i in range(batch_size)
-                ]
-                writers[partition].write_with_ack(messages, timeout=30)
+                self._write_batch(writers[partition], sequence, partition)
                 with self.lock:
                     self.expected.update(range(sequence, sequence + batch_size))
                     self.last_ack_time = time.time()
                 sequence += batch_size
                 # Bound input and memory while keeping the same offered load in each phase.
                 self.stop_producer.wait(self.BATCH_INTERVAL)
+
+    def _decode(self, data):
+        return json.loads(data)
 
     def _read(self, topic):
         reader = self.topic_client.reader(topic, consumer=self.consumer)
@@ -77,7 +81,7 @@ class PartitionGrowthTraffic:
                 now = time.monotonic()
                 with self.lock:
                     for message in batch.messages:
-                        value = json.loads(message.data)
+                        value = self._decode(message.data)
                         message_id = value["id"]
                         if message_id in self.received[topic]:
                             self.duplicates[topic] += 1

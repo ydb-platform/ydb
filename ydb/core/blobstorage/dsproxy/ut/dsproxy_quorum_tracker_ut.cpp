@@ -142,10 +142,11 @@ Y_UNIT_TEST_SUITE(TDsProxyQuorumTracker) {
     Y_UNIT_TEST(CooldownRechecksNormalRealmQuorum) {
         const auto info = MakeMirror3dcInfo({NKikimrBlobStorage::TGroupState::DC_SOLO_RECOVERY_INV2_PENDING, {TDataCenterState::INCLUDED, TDataCenterState::RECOVERING, TDataCenterState::EXCLUDED}});
         TGroupQuorumTracker tracker(&info);
-        const auto now = TInstant::Seconds(1);
+        const auto now = TMonotonic::Seconds(1);
         std::vector<TVDiskID> queryStatus;
         std::vector<TVDiskID> resend;
         for (ui32 disk = 0; disk < 3; ++disk) {
+            tracker.RequestSent(info.GetVDiskId(disk), now);
             UNIT_ASSERT_VALUES_EQUAL(tracker.ProcessReplyWithCooldown(info.GetVDiskId(disk), NKikimrProto::OK,
                 now, 1, queryStatus, resend), disk == 2 ? NKikimrProto::OK : NKikimrProto::UNKNOWN);
         }
@@ -155,9 +156,49 @@ Y_UNIT_TEST_SUITE(TDsProxyQuorumTracker) {
         UNIT_ASSERT_VALUES_EQUAL(queryStatus.size(), 3);
         UNIT_ASSERT(resend.empty());
         for (ui32 disk = 0; disk < 3; ++disk) {
+            tracker.RequestSent(info.GetVDiskId(disk), expired);
             UNIT_ASSERT_VALUES_EQUAL(tracker.ProcessReplyWithCooldown(info.GetVDiskId(disk), NKikimrProto::OK,
                 expired, 1, queryStatus, resend), disk == 2 ? NKikimrProto::OK : NKikimrProto::UNKNOWN);
         }
+    }
+
+    Y_UNIT_TEST(CooldownStartsWhenRequestIsSent) {
+        const TBlobStorageGroupInfo info(TBlobStorageGroupType::Erasure4Plus2Block, 1, 8, 1);
+        const ui32 quorum = 6;
+        const ui32 wiped = 0;
+        TGroupQuorumTracker tracker(&info);
+        std::vector<TVDiskID> queryStatus;
+        std::vector<TVDiskID> resend;
+        auto send = [&](ui32 disk, TMonotonic now) {
+            tracker.RequestSent(info.GetVDiskId(disk), now);
+        };
+        auto reply = [&](ui32 disk, TMonotonic now, ui64 incarnationGuid) {
+            return tracker.ProcessReplyWithCooldown(info.GetVDiskId(disk), NKikimrProto::OK, now, incarnationGuid,
+                queryStatus, resend);
+        };
+
+        // the reply of the first VDisk has been delayed, and the others receive their requests much later
+        const auto start = TMonotonic::Seconds(1);
+        const auto now = start + VDiskCooldownTimeoutOnProxy;
+        send(wiped, start);
+        for (ui32 disk = 1; disk < quorum; ++disk) {
+            send(disk, now);
+        }
+        for (ui32 disk = 0; disk < quorum; ++disk) {
+            UNIT_ASSERT_VALUES_EQUAL(reply(disk, now, 1), NKikimrProto::UNKNOWN);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(queryStatus.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(queryStatus.front(), info.GetVDiskId(wiped));
+        UNIT_ASSERT(resend.empty());
+
+        // the status shows that the VDisk has restarted since then
+        send(wiped, now);
+        UNIT_ASSERT_VALUES_EQUAL(reply(wiped, now, 2), NKikimrProto::UNKNOWN);
+        UNIT_ASSERT_VALUES_EQUAL(resend.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(resend.front(), info.GetVDiskId(wiped));
+        send(wiped, now);
+        UNIT_ASSERT_VALUES_EQUAL(reply(wiped, now + TDuration::Seconds(1), 2), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(queryStatus.size(), 1);
     }
 
 #define UNIT_TEST_FOR_ERASURE(ERASURE) \

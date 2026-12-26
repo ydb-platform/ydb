@@ -221,13 +221,6 @@ public:
     void InitializeServices(NActors::TActorSystemSetup *setup, const NKikimr::TAppData *appData) override;
 };
 
-class TLongTxServiceInitializer : public IKikimrServicesInitializer {
-public:
-    TLongTxServiceInitializer(const TKikimrRunConfig& runConfig);
-
-    void InitializeServices(NActors::TActorSystemSetup *setup, const NKikimr::TAppData *appData) override;
-};
-
 class TSequenceProxyServiceInitializer : public IKikimrServicesInitializer {
 public:
     TSequenceProxyServiceInitializer(const TKikimrRunConfig& runConfig);

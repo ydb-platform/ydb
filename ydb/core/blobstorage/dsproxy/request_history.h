@@ -30,7 +30,9 @@ public:
 
     struct TVRequestEntry : public TBaseEntry {
         ui8 OrderNumber;
+        bool Replied = false;
         ui32 QueryCount;
+        TMonotonic SendTimestamp; // actor system time, the lifetime of the reply is counted from it
 
         TVRequestEntry(TMonotonic startTime, ui32 queryCount, ui8 orderNumber)
             : TBaseEntry(startTime)
@@ -113,11 +115,13 @@ public:
             TLogoBlobID BlobId;
             ui32 Shift;
             ui32 Size;
+            ui32 Cookie;
 
-            TSubrequest(const TLogoBlobID& blobId, ui32 shift, ui32 size)
+            TSubrequest(const TLogoBlobID& blobId, ui32 shift, ui32 size, ui32 cookie)
                 : BlobId(blobId)
                 , Shift(shift)
                 , Size(size)
+                , Cookie(cookie)
             {}
 
             void Output(IOutputStream& str) const {
@@ -134,8 +138,8 @@ public:
             : TVRequestEntry(startTime, queryCount, orderNumber)
         {}
 
-        void AddSubrequest(const TLogoBlobID& blobId, ui32 shift, ui32 size) {
-            Subrequests.emplace_back(blobId, shift, size);
+        void AddSubrequest(const TLogoBlobID& blobId, ui32 shift, ui32 size, ui32 cookie) {
+            Subrequests.emplace_back(blobId, shift, size, cookie);
         }
 
         void Output(IOutputStream& str, const TIntrusivePtr<TBlobStorageGroupInfo>& info) const {
@@ -324,14 +328,42 @@ public:
         Entries.emplace_back(TAccelerationEntry(StartTime, type));
     }
 
-    void AddAllWaiting() {
+    // The local queue cookie identifies the request even if the VDisk omits or changes an item.
+    template<class T>
+    const T* TakeRequest(const TVDiskID& disk, std::optional<ui64> cookie) {
+        auto match = [&](TEntry& entry) -> const T* {
+            auto* p = std::get_if<T>(&entry);
+            if (p && !p->Replied && Info->GetVDiskId(p->OrderNumber).SameExceptGeneration(disk)) {
+                p->Replied = true;
+                return p;
+            }
+            return nullptr;
+        };
+        if (cookie) {
+            return *cookie < Entries.size() ? match(Entries[*cookie]) : nullptr;
+        }
+        // Direct callers process generated requests without sending them through a queue.
+        for (auto& entry : WaitingEntries) {
+            if (auto* p = match(entry)) {
+                return p;
+            }
+        }
+        return nullptr;
+    }
+
+    size_t AddAllWaiting(TMonotonic sendTimestamp) {
+        const size_t first = Entries.size();
         for (TEntry& entry : WaitingEntries) {
             std::visit([&](auto& e) {
                 e.Timestamp = TMonotonic::Now() - StartTime;
+                if constexpr (std::is_base_of_v<TVRequestEntry, std::decay_t<decltype(e)>>) {
+                    e.SendTimestamp = sendTimestamp;
+                }
                 Entries.push_back(std::move(e));
             }, entry);
         }
         WaitingEntries.clear();
+        return first;
     }
 
     TString Print() const {

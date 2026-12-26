@@ -856,6 +856,13 @@ namespace NBridgeTest {
         UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
     }
 
+    inline void SetBridgeSyncVerticalSlots(TEnvironmentSetup& env, ui32 verticalSlots) {
+        NKikimrBlobStorage::TConfigRequest request;
+        request.AddCommand()->MutableUpdateSettings()->AddBridgeSyncVerticalSlots(verticalSlots);
+        const auto response = env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+    }
+
     // Follows the syncers of dynamic groups as BSC assigns them to nodes, and holds their completions on demand, so that
     // they stay running. Updates for different nodes may come in any order, so the numbers are exact when things settle.
     struct TSyncerTracker {
@@ -908,6 +915,26 @@ namespace NBridgeTest {
             Held.pop_front();
             Released.insert(ev->Get<NStorage::TEvNodeWardenNotifySyncerFinished>());
             env.Runtime->Send(ev.release(), nodeId);
+        }
+
+        // the held completion of the syncer of the target group, nullptr if there is none
+        NStorage::TEvNodeWardenNotifySyncerFinished *FindHeld(ui32 targetGroupId) {
+            for (auto& [nodeId, ev] : Held) {
+                if (auto *msg = ev->Get<NStorage::TEvNodeWardenNotifySyncerFinished>(); msg->TargetGroupId.GetRawId() == targetGroupId) {
+                    return msg;
+                }
+            }
+            return nullptr;
+        }
+
+        void Release(TEnvironmentSetup& env, ui32 targetGroupId) {
+            const auto *msg = FindHeld(targetGroupId);
+            UNIT_ASSERT(msg);
+            const auto it = std::ranges::find_if(Held, [&](const auto& held) {
+                return held.second->template Get<NStorage::TEvNodeWardenNotifySyncerFinished>() == msg;
+            });
+            std::swap(*it, Held.front());
+            ReleaseOne(env);
         }
 
         // lets held syncers finish one by one until the condition is met, checking the number of the running ones

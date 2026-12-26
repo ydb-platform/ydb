@@ -93,7 +93,7 @@ bool IsUsablePointPrefix(const TOpRead::TPointPrefix& prefix, const TVector<TStr
     return prefix.ExpectedMaxPoints.Defined() && *prefix.ExpectedMaxPoints <= pointsLimit;
 }
 
-// A shared producer is reached through a Replicate port.
+// A shared producer is reached through a Replicate output.
 bool IsSharedRelNode(const std::shared_ptr<IBaseOptimizerNode>& node) {
     if (node->Kind != EOptimizerNodeKind::RelNodeType) {
         return false;
@@ -134,7 +134,6 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
 
     auto* read = rightSide->Read.Get();
     auto* rightFilter = rightSide->Filter.Get();
-    Y_ENSURE(read->Props.Metadata, "Lookup applicability requires Read metadata");
 
     THashSet<TString> rightJoinKeys;
     for (const auto& joinCol : joinColumns) {

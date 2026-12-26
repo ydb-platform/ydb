@@ -46,7 +46,7 @@ void SendToOverloadManager(NActors::IEventBase* event) {
         delete event;
         return;
     }
-    actorSystem->Send(new NActors::IEventHandle(TOverloadManagerServiceOperator::MakeServiceId(), NActors::TActorId(), event));
+    actorSystem->Send(NActors::IEventHandle::Create(TOverloadManagerServiceOperator::MakeServiceId(), NActors::TActorId(), event));
 }
 
 bool TrySendToOverloadManager(NActors::IEventBase* event) {
@@ -55,7 +55,7 @@ bool TrySendToOverloadManager(NActors::IEventBase* event) {
         delete event;
         return false;
     }
-    actorSystem->Send(new NActors::IEventHandle(TOverloadManagerServiceOperator::MakeServiceId(), NActors::TActorId(), event));
+    actorSystem->Send(NActors::IEventHandle::Create(TOverloadManagerServiceOperator::MakeServiceId(), NActors::TActorId(), event));
     return true;
 }
 
@@ -76,7 +76,7 @@ EResourcesStatus UpdateWriteResources(TUpdate update, bool forceNotification = f
         const bool statusChanged = current.Status != next.Status;
         const bool recovered = statusChanged && next.Status == EResourcesStatus::Ok;
         if (recovered || (forceNotification && next.BelowSoftLimits())) {
-            SendToOverloadManager(new NOverload::TEvOverloadResourcesReleased());
+            SendToOverloadManager(NActors::NewEvent<NOverload::TEvOverloadResourcesReleased>());
         }
         if (statusChanged) {
             TOverloadManagerServiceOperator::SyncNodeOverloadPublication();
@@ -140,7 +140,7 @@ void TOverloadManagerServiceOperator::SyncNodeOverloadPublication() {
     if (!TFlowControlManagerServiceOperator::IsEnabled()) {
         return;
     }
-    SendToOverloadManager(new TEvSyncNodeOverloadPublication());
+    SendToOverloadManager(NActors::NewEvent<TEvSyncNodeOverloadPublication>());
 }
 
 EResourcesStatus TOverloadManagerServiceOperator::RequestResources(ui64 writesCount, ui64 writesSize) {
@@ -189,7 +189,7 @@ bool TOverloadManagerServiceOperator::ReportCompactionOverload(ui64 tabletId, bo
     if (!TFlowControlManagerServiceOperator::IsEnabled()) {
         return false;
     }
-    return TrySendToOverloadManager(new TEvCompactionOverloadState(tabletId, overloaded));
+    return TrySendToOverloadManager(NActors::NewEvent<TEvCompactionOverloadState>(tabletId, overloaded));
 }
 
 }   // namespace NKikimr::NColumnShard::NOverload

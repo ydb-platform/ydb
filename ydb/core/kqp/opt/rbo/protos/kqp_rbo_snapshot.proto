@@ -256,7 +256,7 @@ message TReplicateHub {
     optional uint32 NextOutputIndex = 3;
 }
 
-message TReplicatePort {
+message TReplicateOutput {
     optional uint32 Hub = 1;
     optional uint32 Index = 2;
     repeated TIdPair Rebindings = 3;
@@ -264,7 +264,7 @@ message TReplicatePort {
 
 message TOperator {
     optional TPosition Pos = 1;
-    // Indices of earlier operators. Empty for a Replicate port: it reads its hub's input.
+    // Indices of earlier operators. Empty for a Replicate output: it reads its hub's input.
     repeated uint32 Inputs = 2 [packed = true];
 
     oneof Kind {
@@ -281,7 +281,7 @@ message TOperator {
         TUnionAll UnionAll = 20;
         TTableLookup TableLookup = 21;
         TTableEffect TableEffect = 22;
-        TReplicatePort Replicate = 23;
+        TReplicateOutput Replicate = 23;
         TSequencer Sequencer = 24;
     }
 }

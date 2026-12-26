@@ -1,5 +1,7 @@
 #include "kqp_rules_include.h"
 
+#include <ydb/core/kqp/opt/physical/kqp_opt_phy_rules.h>
+
 namespace NKikimr {
 namespace NKqp {
 
@@ -256,8 +258,7 @@ struct TSortedRowRead {
     TIntrusivePtr<TOpRead> Read;
     // The operator whose input is the read: the sort itself, or the lowest filter or map over the read.
     IOperator* ReadConsumer = nullptr;
-    // A filter drops rows, so the read cannot take the limit of the sort.
-    bool Filtered = false;
+    bool CanPushLimit = true;
     ESortDir SortDir = ESortDir::None;
 };
 
@@ -295,7 +296,8 @@ std::optional<TSortedRowRead> MatchSortedRowRead(const TIntrusivePtr<TOpSort>& s
             return std::nullopt;
         }
         if (input->Kind == EOperator::Filter) {
-            result.Filtered = true;
+            // The limit must apply after the filter.
+            result.CanPushLimit = false;
         } else {
             const auto& mapElements = CastOperator<TOpMap>(input)->GetMapElements();
             for (auto& key : keys) {
@@ -324,6 +326,15 @@ std::optional<TSortedRowRead> MatchSortedRowRead(const TIntrusivePtr<TOpSort>& s
     // System views have no datashard partitions read in the key order.
     if (!table || !table->Metadata || table->Metadata->Kind == NYql::EKikimrTableKind::SysView) {
         return std::nullopt;
+    }
+
+    if (!NOpt::UseSource(kqpCtx, *table)) {
+        // The scan fetcher reads in ascending key order. Keep a descending sort
+        // and apply the per-task limit in the program, as in the old optimizer.
+        if (!ascending) {
+            return std::nullopt;
+        }
+        result.CanPushLimit = false;
     }
 
     size_t pointPrefixLen = 0;
@@ -407,16 +418,15 @@ TIntrusivePtr<IOperator> TPropagateTopSortThroughStageRule::SimpleMatchAndApply(
     const auto sortInput = sort->GetInput();
     ui32 sortDirecion = ESortDir::None;
 
-    if (TShareRowReadsStage::CanFuseWithInput(*sort, ctx, props)) {
+    if (TShareTableReadsStage::CanFuseWithInput(*sort, ctx, props)) {
         return MaybePushToStageAndUpdateConnection(sort, sortInput, ctx.ExprCtx, props);
     } else if (IsOverOrderedLookupStream(sort, props)) {
         YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Top sort over an ordered index lookup stream becomes a limit per task";
         return MakeIntrusive<TOpLimit>(sortInput, sort->Pos, sort->Props, *sort->LimitCond, EOpPhase::Intermediate);
     } else if (const auto sortedRead = MatchSortedRowRead(sort, ctx, props)) {
         const auto& read = sortedRead->Read;
-        // Each task takes the first rows itself, unless a filter drops some of them later.
         TExprNode::TPtr limit;
-        if (!sortedRead->Filtered && sort->LimitCond && CanEvaluateRowReadLimit(*sort->LimitCond)) {
+        if (sortedRead->CanPushLimit && sort->LimitCond && CanEvaluateRowReadLimit(*sort->LimitCond)) {
             limit = sort->LimitCond->GetExpressionBody();
         }
         TIntrusivePtr<IOperator> result = MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), read->GetTableStorageType(), read->TableCallable,

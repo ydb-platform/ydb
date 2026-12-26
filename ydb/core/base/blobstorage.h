@@ -1124,6 +1124,9 @@ struct TEvBlobStorage {
         bool CollectDebugInfo = false; // collect query debug info and return in response
         bool ReportDetailedPartMap = false;
         bool PhantomCheck = false;
+        // Valid only with PhantomCheck. A VDisk from this set (a bit for each order number) can still apply a delayed write, so
+        // the absence of a part on it proves nothing.
+        ui64 PhantomCheckUnfencedDisks = 0;
         // Replication requests complete physical parts (explicit part IDs, zero shift and size).
         // Exclude this group order number in ForceGroupGeneration. Unavailable parts return ERROR.
         std::optional<ui32> ReplicationTarget;
@@ -1161,6 +1164,7 @@ struct TEvBlobStorage {
             , CollectDebugInfo(origin.CollectDebugInfo)
             , ReportDetailedPartMap(origin.ReportDetailedPartMap)
             , PhantomCheck(origin.PhantomCheck)
+            , PhantomCheckUnfencedDisks(origin.PhantomCheckUnfencedDisks)
             , ReplicationTarget(origin.ReplicationTarget)
             , ReplicationQueues(origin.ReplicationQueues)
             , Decommission(origin.Decommission)

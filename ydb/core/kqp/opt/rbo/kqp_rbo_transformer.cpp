@@ -560,10 +560,6 @@ NThreading::TFuture<void> TKqpNewRBOTransformer::DoGetAsyncFuture(const TExprNod
     return ColumnStatisticsReadiness;
 }
 
-bool TKqpNewRBOTransformer::IsSuitableToCollectStatistics(IOperator* op) const {
-    return op->Props.Metadata.has_value();
-}
-
 void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(IOperator* op, const TColumnLineage& lineage) {
     if (MatchOperator<TOpFilter>(op)) {
         const auto& filter = CastOperator<TOpFilter>(*op);
@@ -754,9 +750,7 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(TExprContext& ctx) {
     for (auto & root : Roots) {
         root->ComputePlanMetadata(rboCtx);
         for (const auto& it : *root) {
-            if (IsSuitableToCollectStatistics(it.Current)) {
-                CollectTablesAndColumnsNames(it.Current, root->PlanProps.ColumnLineage);
-            }
+            CollectTablesAndColumnsNames(it.Current, root->PlanProps.ColumnLineage);
         }
     }
 }
@@ -1210,7 +1204,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     const bool materializeLookups = (KqpCtx.IsDataQuery() || KqpCtx.IsGenericQuery())
         && !KqpCtx.Config->GetEnableKqpDataQueryStreamIdxLookupJoin();
     if (allowChannelSpilling || materializeLookups) {
-        RBO.AddStage(std::make_unique<TShareRowReadsStage>(allowChannelSpilling));
+        RBO.AddStage(std::make_unique<TShareTableReadsStage>(allowChannelSpilling));
     }
 
     // Assign physical stages.

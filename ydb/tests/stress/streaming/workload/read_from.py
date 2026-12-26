@@ -1,5 +1,6 @@
 import logging
 import time
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 
 from .partition_growth import PartitionGrowthTraffic
@@ -127,3 +128,103 @@ class ReadFromTraffic(PartitionGrowthTraffic):
                 self.partitions_seen[topic].clear()
                 self.duplicates[topic] = 0
         return tail
+
+
+def run_read_from(workload, duration):
+    partitions = workload.partitions_count
+    prefix = workload.prefix
+    source_name = f"{prefix}/source"
+    input_topic = f"{prefix}/input"
+    queries = {
+        f"{prefix}/direct": (f"`{input_topic}`", "direct_reader"),
+        f"{prefix}/shared": (f"`{source_name}`.`{input_topic}`", "shared_reader"),
+        f"{prefix}/anonymous": (f"`{input_topic}`", None),
+    }
+    consumers = [consumer for _, consumer in queries.values() if consumer]
+    outputs = {name: f"{name}_out" for name in queries}
+    with ExitStack() as cleanup:
+        execute = workload.pool.execute_with_retries
+        execute(f"""
+            CREATE TOPIC `{input_topic}` (CONSUMER direct_reader, CONSUMER shared_reader)
+                WITH (MIN_ACTIVE_PARTITIONS = {partitions}, MAX_ACTIVE_PARTITIONS = {partitions});
+        """)
+        cleanup.callback(execute, f"DROP TOPIC `{input_topic}`;")
+        execute(f"""
+            CREATE EXTERNAL DATA SOURCE `{source_name}` WITH (
+                SOURCE_TYPE = "Ydb", LOCATION = "{workload.endpoint}",
+                DATABASE_NAME = "{workload.database}", AUTH_METHOD = "NONE", SHARED_READING = "TRUE"
+            );
+        """)
+        cleanup.callback(execute, f"DROP EXTERNAL DATA SOURCE `{source_name}`;")
+        for topic in outputs.values():
+            execute(f"CREATE TOPIC `{topic}` (CONSUMER validator);")
+            cleanup.callback(execute, f"DROP TOPIC `{topic}`;")
+
+        def verify(first=None, previous=None):
+            traffic.wait_for_partitions(partitions)
+            traffic.wait_for_sessions(consumers, active=True)
+            # LATEST starts independently on each reader while writes continue.
+            if first is None:
+                first = traffic.acknowledged()
+            traffic.sample(seconds=max(1, duration // 4))
+            end = traffic.acknowledged()
+            traffic.wait_for_delivery(first, end, previous)
+            workload.wait_for_checkpoints(queries)
+            return end
+
+        def stop(phase, excluded, end):
+            for name in queries:
+                execute(f"ALTER STREAMING QUERY `{name}` SET (RUN = FALSE);")
+            traffic.wait_for_sessions(consumers, active=False)
+            return traffic.finish_phase(phase, excluded, end)
+
+        with ReadFromTraffic(
+            workload.driver.topic_client,
+            input_topic,
+            list(outputs.values()),
+            consumer="validator",
+            partitions_count=partitions,
+        ) as traffic:
+            timestamp, replay_start = traffic.timestamp_boundary()
+            traffic.commit_backlog(consumers)
+            # Leave uncommitted history, too. LATEST must skip both kinds.
+            backlog_end = traffic.wait_for_backlog()
+            for name, (source, consumer) in queries.items():
+                pragma = f'PRAGMA pq.Consumer = "{consumer}";' if consumer else ""
+                execute(f"""
+                    CREATE STREAMING QUERY `{name}` WITH (
+                        READ_FROM = LATEST, CHECKPOINT_INTERVAL = "PT2S"
+                    ) AS DO BEGIN
+                        {pragma}
+                        INSERT INTO `{outputs[name]}` SELECT Data FROM {source};
+                    END DO;
+                """)
+                cleanup.callback(execute, f"DROP STREAMING QUERY IF EXISTS `{name}`;")
+
+            live_end = verify()
+            stop(phase="LATEST", excluded=backlog_end, end=live_end)
+
+            traffic.commit_backlog(consumers)
+            for name in queries:
+                execute(f'ALTER STREAMING QUERY `{name}` SET (RUN = TRUE, READ_FROM = Timestamp("{timestamp}"));')
+            checkpointed = verify(first=replay_start)
+            tail = stop(phase="timestamp", excluded=replay_start, end=checkpointed)
+
+            # Each query can checkpoint a different tail while stopping.
+            # Require the union across the restart, including all writes during downtime.
+            traffic.wait_for_backlog()
+            for name in queries:
+                execute(f"ALTER STREAMING QUERY `{name}` SET (RUN = TRUE);")
+            resumed_end = verify(first=checkpointed, previous=tail)
+            stop(phase="checkpoint", excluded=checkpointed, end=resumed_end)
+
+            traffic.commit_backlog(consumers)
+            lookback = duration + 3600
+            relative = f'CurrentUtcTimestamp() - Interval("PT{lookback}S")'
+            for name in queries:
+                position = relative if name == f"{prefix}/shared" else "EARLIEST"
+                execute(f"ALTER STREAMING QUERY `{name}` SET (RUN = TRUE, READ_FROM = {position});")
+            verify(first=0)
+
+        # Context exit stops the writer and checks the entire input, including the tail.
+        logger.info("Replayed %d acknowledged messages, duplicates: %s", len(traffic.expected), traffic.duplicates)

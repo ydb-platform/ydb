@@ -4,6 +4,7 @@
 #include <ydb/core/kqp/ut/olap/helpers/writer.h>
 #include <ydb/core/kqp/ut/olap/helpers/test_case.h>
 #include <ydb/core/kqp/common/events/events.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/core/kqp/common/simple/query_id.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/common/simple/settings.h>
@@ -467,6 +468,18 @@ TVector<TString> GetReadStageOperators(const NJson::TJsonValue& node, const TStr
     return {};
 }
 
+TKikimrSettings MakeSysViewSettings() {
+    TKikimrSettings settings;
+    settings.SetWithSampleTables(false);
+    auto& config = *settings.AppConfig.MutableTableServiceConfig();
+    config.SetEnableNewRBO(true);
+    config.SetEnableFallbackOnRowTables(false);
+    config.SetEnableFallbackOnDML(false);
+    config.SetEnableFallbackOnMultipleStatements(false);
+    config.SetEnableFallbackToYqlOptimizer(false);
+    return settings;
+}
+
 TKikimrSettings MakeSharedReadSettings(bool channelSpilling) {
     TKikimrSettings settings;
     auto& config = *settings.AppConfig.MutableTableServiceConfig();
@@ -644,54 +657,84 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
     }
 
-    Y_UNIT_TEST_TWIN(SharedReadsOnlyForRowTables, Spilling) {
+    Y_UNIT_TEST_TWIN(SharedColumnReads, Spilling) {
         TKikimrRunner kikimr(MakeSharedReadSettings(Spilling));
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
         const auto schema = session.ExecuteSchemeQuery(R"(
-            CREATE TABLE ColumnKeys (Key Uint64 NOT NULL, PRIMARY KEY (Key))
+            CREATE TABLE ColumnKeys (Key Uint64 NOT NULL, Val Uint64 NOT NULL, PRIMARY KEY (Key))
             PARTITION BY HASH(Key) WITH (STORE = COLUMN);
         )").GetValueSync();
         UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
         NYdb::TValueBuilder rows;
-        rows.BeginList().AddListItem().BeginStruct().AddMember("Key").Uint64(3).EndStruct().EndList();
+        rows.BeginList().AddListItem().BeginStruct().AddMember("Key").Uint64(3).AddMember("Val").Uint64(4).EndStruct().EndList();
         const auto upsert = db.BulkUpsert("/Root/ColumnKeys", rows.Build()).GetValueSync();
         UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
 
         const auto before = GetNewRBOCompileCounters(kikimr);
+        size_t queries = 0;
         const auto check = [&](const TString& query, const TString& expected, ui32 rowScans, ui32 columnScans) {
+            ++queries;
             const auto result = RunSharedReadScan(db, query, expected);
             UNIT_ASSERT_C(result.PlanJson, query);
             NJson::TJsonValue plan;
             UNIT_ASSERT_C(NJson::ReadJsonTree(*result.PlanJson, &plan, true), *result.PlanJson);
             UNIT_ASSERT_VALUES_EQUAL_C(CountPlanNodesByKv(plan, "Path", "/Root/ColumnKeys"), columnScans, *result.PlanJson);
             UNIT_ASSERT_VALUES_EQUAL_C(CountPlanNodesByKv(plan, "Path", "/Root/KeyValue"), rowScans, *result.PlanJson);
-            return *result.PlanJson;
+            return result;
         };
 
-        // Independent column reads must stay separate, even when row reads share the same plan.
+        // The shared scan fetches both columns and keeps each branch's output bindings.
         check(R"(
-            SELECT Key FROM ColumnKeys UNION ALL SELECT Key FROM ColumnKeys;
-        )", "[[3u];[3u]]", 0, 2);
+            SELECT Key FROM ColumnKeys UNION ALL SELECT Val AS Key FROM ColumnKeys;
+        )", "[[3u];[4u]]", 0, Spilling ? 1 : 2);
         check(R"(
             SELECT COALESCE(Key, 0ul) AS Key FROM KeyValue
             UNION ALL SELECT Key FROM ColumnKeys
             UNION ALL SELECT COALESCE(Key, 0ul) AS Key FROM KeyValue
             UNION ALL SELECT Key FROM ColumnKeys;
-        )", "[[1u];[2u];[3u];[1u];[2u];[3u]]", Spilling ? 1 : 2, 2);
+        )", "[[1u];[2u];[3u];[1u];[2u];[3u]]", Spilling ? 1 : 2, Spilling ? 1 : 2);
 
-        // A named column input can already have several consumers. Keep their work outside its scan.
+        // Even identical column shard filters must stay separate.
+        const auto filtered = check(R"(
+            PRAGMA Kikimr.OptEnableOlapPushdown = "true";
+            SELECT Key FROM ColumnKeys WHERE Val = 4ul
+            UNION ALL SELECT Key FROM ColumnKeys WHERE Val = 4ul;
+        )", "[[3u];[3u]]", 0, 2);
+        UNIT_ASSERT_C(filtered.Ast && filtered.Ast->Contains("KqpOlapFilter"), *filtered.PlanJson);
+
+        // Only matching literal bounds can share, and only without a residual OLAP filter.
+        check(R"(
+            SELECT Val FROM ColumnKeys WHERE Key = 3ul
+            UNION ALL SELECT Val FROM ColumnKeys WHERE Key = 3ul;
+        )", "[[4u];[4u]]", 0, Spilling ? 1 : 2);
+        check(R"(
+            SELECT Val FROM ColumnKeys WHERE Key = 3ul
+            UNION ALL SELECT Val FROM ColumnKeys WHERE Key = 5ul;
+        )", "[[4u]]", 0, 2);
+        const auto residual = check(R"(
+            PRAGMA Kikimr.OptEnableOlapPushdown = "true";
+            SELECT Val FROM ColumnKeys WHERE Key = 3ul
+            UNION ALL SELECT Val FROM ColumnKeys WHERE Key = 3ul AND Val = 5ul;
+        )", "[[4u]]", 0, 2);
+        UNIT_ASSERT_C(residual.Ast && residual.Ast->Contains("KqpOlapFilter"), *residual.PlanJson);
+        check(R"(
+            SELECT Val FROM ColumnKeys WHERE Key IN (3ul, 5ul)
+            UNION ALL SELECT Val FROM ColumnKeys WHERE Key IN (3ul, 5ul);
+        )", "[[4u];[4u]]", 0, 2);
+
+        // A named input can already have several consumers. Only one branch takes the top row.
         const auto named = check(R"(
             $keys = SELECT Key FROM ColumnKeys;
             SELECT * FROM (SELECT Key FROM $keys ORDER BY Key DESC LIMIT 1)
             UNION ALL SELECT Key FROM $keys;
         )", "[[3u];[3u]]", 0, Spilling ? 1 : 2);
         if (Spilling) {
-            CheckReadStage(named, "/Root/ColumnKeys", "TopSort", 0);
+            CheckReadStage(*named.PlanJson, "/Root/ColumnKeys", "TopSort", 1);
         }
 
         const auto after = GetNewRBOCompileCounters(kikimr);
-        UNIT_ASSERT(after.first >= before.first + 3);
+        UNIT_ASSERT(after.first >= before.first + queries);
         UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
     }
 
@@ -2013,6 +2056,148 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         CompareYson("[[1u]]", FormatResultSetYson(limitedGroups.GetResultSet(0)));
     }
 
+    Y_UNIT_TEST_QUAD(ScanQueryRowReader, SourceRead, PhysicalStagePeephole) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
+        config->SetEnableKqpScanQuerySourceRead(SourceRead);
+        config->SetEnableNewRBOPhysicalStagePeephole(PhysicalStagePeephole);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        const auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE t (a Int64 NOT NULL, b String NOT NULL, c Int64 NOT NULL, PRIMARY KEY (a, c))
+                WITH (PARTITION_AT_KEYS = (3, 6));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+        InsertIntoSchema0(db, "/Root/t", 9);
+
+        const auto before = GetNewRBOCompileCounters(kikimr);
+
+        size_t queries = 0;
+        const auto check = [&](const TString& query, const TString& expected, const TString& scanRead,
+                               const TParams& params = TParamsBuilder().Build()) {
+            ++queries;
+            auto stream = db.StreamExecuteScanQuery(query, params,
+                TStreamExecScanQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(stream.IsSuccess(), query << ": " << stream.GetIssues().ToString());
+            const auto result = CollectStreamResult(stream);
+            CompareYson(expected, result.ResultSetYson);
+            UNIT_ASSERT_C(result.QueryStats && result.Ast, query);
+            const auto& ast = *result.Ast;
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("KqpRowsSourceSettings"), SourceRead, query << ": " << ast);
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("KqpWideReadTable"), !SourceRead, query << ": " << ast);
+            if (!SourceRead) {
+                UNIT_ASSERT_STRING_CONTAINS(ast, "(" + scanRead + " ");
+            }
+            return result;
+        };
+
+        check("SELECT COUNT(*) FROM t;", "[[9u]]", "KqpWideReadTableRanges");
+        const auto key = TParamsBuilder().AddParam("$key").Int64(2).Build().Build();
+        const auto point = check("DECLARE $key AS Int64; SELECT * FROM t WHERE a = $key AND c = 3;",
+            R"([[2;"2_b";3]])", "KqpWideReadTable", key);
+        UNIT_ASSERT_VALUES_EQUAL(point.QueryStats->query_phases_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(point.QueryStats->query_phases(0).affected_shards(), 1);
+        // Only a read source can return the single partition directly.
+        UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(*point.Ast, "DqCnUnionAll"), SourceRead ? 0 : 1, *point.Ast);
+
+        check("SELECT a FROM t WHERE a >= 2 ORDER BY a LIMIT 2;", "[[2];[3]]", "KqpWideReadTable");
+        // A scan fetcher cannot reverse its input, so it must retain the descending sort.
+        check("SELECT a FROM t WHERE a <= 3 ORDER BY a DESC LIMIT 2;", "[[3];[2]]", "KqpWideReadTable");
+        // The range list is computed in a separate transaction for either reader.
+        check("SELECT a FROM t WHERE a IN (1, 7) ORDER BY a;", "[[1];[7]]", "KqpWideReadTableRanges");
+
+        const auto after = GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT(after.first >= before.first + queries);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+    }
+
+    Y_UNIT_TEST(SysViewKeyRanges) {
+        TKikimrRunner kikimr(MakeSysViewSettings().SetNodeCount(2));
+        auto db = kikimr.GetTableClient();
+        const auto first = kikimr.GetTestServer().GetRuntime()->GetNodeId(0);
+        const auto params = TParamsBuilder().AddParam("$node").Uint32(first).Build().Build();
+        const auto before = GetNewRBOCompileCounters(kikimr);
+        const auto check = [&](const TString& predicate, const TString& expected, const TString& range) {
+            const TString query = TStringBuilder() << "DECLARE $node AS Uint32; SELECT NodeId FROM `/Root/.sys/nodes` WHERE " << predicate;
+            auto stream = db.StreamExecuteScanQuery(query, params,
+                TStreamExecScanQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(stream.IsSuccess(), query << ": " << stream.GetIssues().ToString());
+            const auto result = CollectStreamResult(stream);
+            CompareYsonUnordered(expected, result.ResultSetYson, query);
+            UNIT_ASSERT_C(result.Ast, query);
+            UNIT_ASSERT_C(result.Ast->Contains("KqpSysViewSourceSettings"), *result.Ast);
+            UNIT_ASSERT_C(result.Ast->Contains(range), *result.Ast);
+            UNIT_ASSERT_C(!result.Ast->Contains("KqpCnStreamLookup"), *result.Ast);
+        };
+
+        check("NodeId = $node", Sprintf("[[[%du]]]", first), "KqlKeyInc");
+        check("NodeId = $node AND Host = 'missing'u", "[]", "KqlKeyInc");
+        check("NodeId = $node + 1u", Sprintf("[[[%du]]]", first + 1), "RangeFinalize");
+        const auto after = GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + 3);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+    }
+
+    Y_UNIT_TEST(SysViewCompositeKeyRanges) {
+        NKikimrConfig::TFeatureFlags flags;
+        flags.SetEnableCompileCacheView(true);
+        TKikimrRunner kikimr(MakeSysViewSettings().SetNodeCount(3).SetUseRealThreads(false).SetFeatureFlags(flags));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        const auto lo = runtime.GetNodeId(0);
+        const auto mid = runtime.GetNodeId(1);
+        const auto hi = runtime.GetNodeId(2);
+        const auto nodesObserver = runtime.AddObserver<TEvKqp::TEvListProxyNodesResponse>(
+            [&](TEvKqp::TEvListProxyNodesResponse::TPtr& ev) {
+                ev->Get()->ProxyNodes = {lo, mid, hi};
+            });
+
+        // A post-scan filter returns the same rows. Check which peers actually read their caches.
+        THashSet<ui32> requested;
+        const auto requestObserver = runtime.AddObserver<IEventHandle>([&](IEventHandle::TPtr& ev) {
+            if (ev->Type == TEvKqp::TEvListQueryCacheQueriesRequest::EventType && ev->HasEvent()) {
+                const auto& request = ev->Get<TEvKqp::TEvListQueryCacheQueriesRequest>()->Record;
+                // A zero limit only checks access on the local node.
+                if (!request.HasLimit() || request.GetLimit() != 0) {
+                    requested.insert(ev->Cookie);
+                }
+            }
+        });
+
+        auto db = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync(); });
+        UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
+        const auto before = GetNewRBOCompileCounters(kikimr);
+        const auto bounded = kikimr.RunCall([&] {
+            return session.GetSession().ExecuteDataQuery(
+                TStringBuilder() << "SELECT QueryId FROM `/Root/.sys/compile_cache_queries` WHERE NodeId > " << lo << " AND NodeId < " << hi,
+                TTxControl::BeginTx().CommitTx()).GetValueSync();
+        });
+        UNIT_ASSERT_C(bounded.IsSuccess(), bounded.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(requested.size(), 1u);
+        UNIT_ASSERT(requested.contains(mid));
+
+        requested.clear();
+        auto params = TParamsBuilder().AddParam("$nodes")
+            .EmptyList(TTypeBuilder().Primitive(EPrimitiveType::Uint32).Build()).Build().Build();
+        const auto empty = kikimr.RunCall([&] {
+            return session.GetSession().ExecuteDataQuery(
+                "DECLARE $nodes AS List<Uint32>; SELECT QueryId FROM `/Root/.sys/compile_cache_queries` WHERE NodeId IN $nodes",
+                TTxControl::BeginTx().CommitTx(), params).GetValueSync();
+        });
+        UNIT_ASSERT_C(empty.IsSuccess(), empty.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(empty.GetResultSet(0).RowsCount(), 0u);
+        UNIT_ASSERT(requested.empty());
+        const auto after = GetNewRBOCompileCounters(kikimr);
+        UNIT_ASSERT_VALUES_EQUAL(after.first, before.first + 2);
+        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+    }
+
     Y_UNIT_TEST(ComputedPointLookup) {
         NKikimrConfig::TAppConfig appConfig;
         auto* config = appConfig.MutableTableServiceConfig();
@@ -3182,6 +3367,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             .AddNullableColumn("payload", EPrimitiveType::String)
             .SetPrimaryKeyColumn("id")
             .AddSecondaryIndex(NYdb::NTable::TIndexDescription("idx_doc_line", EIndexType::GlobalSync, {"doc", "line"}, {}, {indexSettings}))
+            .AddSecondaryIndex(NYdb::NTable::TIndexDescription("idx_doc_line_async", EIndexType::GlobalAsync, {"doc", "line"}, {}))
             .Build();
         auto createResult = session.CreateTable("/Root/moves", std::move(table)).GetValueSync();
         UNIT_ASSERT_C(createResult.IsSuccess(), createResult.GetIssues().ToString());
@@ -3212,9 +3398,12 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
         for (const auto& testCase : cases) {
-            for (const bool ordered : {false, true}) {
+            for (const auto& [pragmaOn, level] : std::vector<std::pair<bool, int>>{{false, 4}, {true, 4}, {true, 0}}) {
+                // The ordered stream does not depend on the CBO level.
+                const bool ordered = pragmaOn;
                 const TString query = TStringBuilder() << "PRAGMA YqlSelect = \x27" << "force\x27; "
-                    << "PRAGMA ydb.EnableOrderPreservingLookupJoin = \"" << (ordered ? "true" : "false") << "\"; "
+                    << "PRAGMA ydb.CostBasedOptimizationLevel = \"" << level << "\"; "
+                    << "PRAGMA ydb.OptOrderedIndexLookupStream = \"" << (pragmaOn ? "true" : "false") << "\"; "
                     << testCase.Query << ";";
                 const auto plan = ExecuteExplain(querySession, query);
                 NJson::TJsonValue planJson;
@@ -3233,6 +3422,13 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                     NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).ExtractValueSync();
                 UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
                 CompareYson(testCase.Expected, FormatResultSetYson(result.GetResultSet(0)));
+                const auto explained = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                    NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).ExtractValueSync();
+                UNIT_ASSERT_C(explained.IsSuccess() && explained.GetStats() && explained.GetStats()->GetAst(), explained.GetIssues().ToString());
+                const TString ast{*explained.GetStats()->GetAst()};
+                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("KeepRowsOrder"), ordered, query << ": " << ast);
+                // LIMIT 5: twice the limit, raised to the minimum fetch of 100 input rows.
+                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("'('\"MaxRowsProcessing\" '\"100\")"), ordered, query << ": " << ast);
                 if (ordered) {
                     // One lookup task per index shard, so the merge connection really orders several streams.
                     const TString statsPlan{*result.GetStats()->GetPlan()};
@@ -3240,6 +3436,90 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 }
             }
         }
+
+        // The ordered stream keeps the order only of the lookup it needs: a lookup join that no sort
+        // relies on stays unordered.
+        auto docsResult = querySession.ExecuteQuery(R"sql(
+            CREATE TABLE `/Root/docs` (doc Int64 NOT NULL, PRIMARY KEY (doc));
+        )sql", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(docsResult.IsSuccess(), docsResult.GetIssues().ToString());
+        docsResult = querySession.ExecuteQuery("UPSERT INTO `/Root/docs` (doc) VALUES (1), (2);",
+            NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(docsResult.IsSuccess(), docsResult.GetIssues().ToString());
+
+        const TString joinQuery = TStringBuilder() << "PRAGMA YqlSelect = \x27" << "force\x27; "
+            << "PRAGMA ydb.CostBasedOptimizationLevel = \"4\"; "
+            << "PRAGMA ydb.OptOrderedIndexLookupStream = \"true\"; "
+            << "PRAGMA ydb.OptimizerHints = \x27JoinType(d m Lookup)\x27; "
+            << "select count(*) from `/Root/docs` as d join `/Root/moves` view idx_doc_line as m on d.doc = m.doc "
+            << "where m.flag = 1;";
+        const auto joinExplained = querySession.ExecuteQuery(joinQuery, NYdb::NQuery::TTxControl::NoTx(),
+            NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).ExtractValueSync();
+        UNIT_ASSERT_C(joinExplained.IsSuccess() && joinExplained.GetStats() && joinExplained.GetStats()->GetAst(),
+            joinExplained.GetIssues().ToString());
+        const TString joinAst{*joinExplained.GetStats()->GetAst()};
+        UNIT_ASSERT_C(joinAst.Contains("LookupJoinRows"), "expected a lookup join: " << joinAst);
+        UNIT_ASSERT_C(!joinAst.Contains("KeepRowsOrder"), "lookup join without a sort must stay unordered: " << joinAst);
+        UNIT_ASSERT_C(!joinAst.Contains("MaxRowsProcessing"), "lookup join without a limit keeps the node batch: " << joinAst);
+        const auto joinResult = querySession.ExecuteQuery(joinQuery, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(joinResult.IsSuccess(), joinResult.GetIssues().ToString());
+        CompareYson("[[20u]]", FormatResultSetYson(joinResult.GetResultSet(0)));
+
+        const auto explainAst = [&](const TString& query) {
+            const auto explained = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain)).ExtractValueSync();
+            UNIT_ASSERT_C(explained.IsSuccess() && explained.GetStats() && explained.GetStats()->GetAst(),
+                query << ": " << explained.GetIssues().ToString());
+            return TString{*explained.GetStats()->GetAst()};
+        };
+        const TString pragmas = TStringBuilder() << "PRAGMA YqlSelect = \x27" << "force\x27; "
+            << "PRAGMA ydb.CostBasedOptimizationLevel = \"4\"; "
+            << "PRAGMA ydb.OptOrderedIndexLookupStream = \"true\"; ";
+
+        // An asynchronous index may lag behind the main table that supplies the sort column, so the top sort stays.
+        const TString asyncQuery = pragmas + "select line, payload from `/Root/moves` view idx_doc_line_async "
+            "where doc = 1 and line > 10 and flag = 1 order by line limit 5;";
+        const TString asyncAst = explainAst(asyncQuery);
+        UNIT_ASSERT_C(!asyncAst.Contains("KeepRowsOrder"), asyncQuery << ": " << asyncAst);
+        UNIT_ASSERT_C(!asyncAst.Contains("MaxRowsProcessing"), asyncQuery << ": " << asyncAst);
+
+        // The batch is twice the limit, clamped before doubling, so a huge limit cannot wrap it to zero.
+        const TString hugeLimitQuery = pragmas + "select line, payload from `/Root/moves` view idx_doc_line "
+            "where doc = 1 and line > 10 and flag = 1 order by line limit 9223372036854775808ul;";
+        const TString hugeLimitAst = explainAst(hugeLimitQuery);
+        UNIT_ASSERT_C(hugeLimitAst.Contains("KeepRowsOrder"), hugeLimitQuery << ": " << hugeLimitAst);
+        UNIT_ASSERT_C(hugeLimitAst.Contains("'('\"MaxRowsProcessing\" '\"65536\")"), hugeLimitQuery << ": " << hugeLimitAst);
+
+        // Document 2 has 5000 lines in one index shard and one main-table shard; every 500th line has flag 1.
+        // LIMIT 2 needs lines up to 1000: batches of 100, 200, 400, 800 input rows cover them, so the lookup
+        // stops well before the 5000 keys and the matches beyond the first batch still come in order.
+        TStringBuilder upsertDoc2;
+        upsertDoc2 << "UPSERT INTO `/Root/moves` (id, doc, line, flag, payload) VALUES ";
+        for (i64 line = 1; line <= 5000; ++line) {
+            upsertDoc2 << (line > 1 ? ", " : "") << "(" << 1000 + line << ", 2, " << line << ", " << (line % 500 == 0 ? 1 : 0)
+                << ", \"q" << line << "\")";
+        }
+        const auto doc2Result = upsertSession.ExecuteQuery(upsertDoc2, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(doc2Result.IsSuccess(), doc2Result.GetIssues().ToString());
+
+        const TString sparseQuery = pragmas + "select line, payload from `/Root/moves` view idx_doc_line "
+            "where doc = 2 and line > 0 and flag = 1 order by line limit 2;";
+        const TString sparseAst = explainAst(sparseQuery);
+        UNIT_ASSERT_C(sparseAst.Contains("'('\"MaxRowsProcessing\" '\"100\")"), sparseQuery << ": " << sparseAst);
+        const auto sparseResult = querySession.ExecuteQuery(sparseQuery, NYdb::NQuery::TTxControl::NoTx(),
+            NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).ExtractValueSync();
+        UNIT_ASSERT_C(sparseResult.IsSuccess(), sparseResult.GetIssues().ToString());
+        CompareYson("[[[500];[\"q500\"]];[[1000];[\"q1000\"]]]", FormatResultSetYson(sparseResult.GetResultSet(0)));
+        ui64 mainReads = 0;
+        const auto& sparseStats = NYdb::TProtoAccessor::GetProto(*sparseResult.GetStats());
+        for (const auto& phase : sparseStats.query_phases()) {
+            for (const auto& access : phase.table_access()) {
+                if (access.name() == "/Root/moves") {
+                    mainReads += access.reads().rows();
+                }
+            }
+        }
+        UNIT_ASSERT_C(mainReads >= 1000 && mainReads < 5000, sparseQuery << ": main table rows read " << mainReads);
     }
 
 }

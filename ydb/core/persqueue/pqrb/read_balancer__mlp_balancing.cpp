@@ -1,6 +1,8 @@
 #include "read_balancer__mlp_balancing.h"
 #include "read_balancer_log.h"
 
+#include <ydb/core/base/appdata.h>
+
 #include <util/generic/ymath.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PERSQUEUE_READ_BALANCER
@@ -11,6 +13,23 @@ namespace {
 
 ui64 ReceiveAttemptExpiryToSeconds(TInstant expiry) {
     return CeilDiv<ui64>(expiry.MicroSeconds(), 1'000'000ULL);
+}
+
+TMLPReadLoad MakeReadLoad(const NKikimrPQ::TEvMLPConsumerStatus& record) {
+    if (record.HasReadyMessageCount()) {
+        return {
+            .ReadyMessages = record.GetReadyMessageCount(),
+            .WaitingRequests = record.GetWaitingReadRequestCount(),
+            .DelayedMessages = record.GetDelayedMessageCount(),
+        };
+    }
+
+    // The partition is served by a previous version.
+    const ui64 unavailable = record.GetDelayedMessageCount() + record.GetLockedMessageCount();
+    return {
+        .ReadyMessages = record.GetMessageCount() > unavailable ? record.GetMessageCount() - unavailable : 0,
+        .DelayedMessages = record.GetDelayedMessageCount(),
+    };
 }
 
 } // namespace
@@ -51,7 +70,13 @@ TStructuredMessage TMLPConsumer::LogPrefix() const {
         {"consumer", ConsumerName});
 }
 
-const TPartitionGraph::Node* TMLPConsumer::PickNextPartition() {
+const TPartitionGraph::Node* TMLPConsumer::PickNextPartition(ui32 maxNumberOfMessages) {
+    if (AppData()->FeatureFlags.GetEnableMLPLoadAwareReadBalancing()) {
+        if (const auto partitionId = PartitionSelector.Select(maxNumberOfMessages)) {
+            return GetPartitionGraph().GetPartition(*partitionId);
+        }
+    }
+
     if (PartitionsForBalancing.empty()) {
         const auto& activePartitions = Balancer.GetActivePartitions();
         if (activePartitions.empty()) {
@@ -65,7 +90,7 @@ const TPartitionGraph::Node* TMLPConsumer::PickNextPartition() {
     return GetPartitionGraph().GetPartition(PartitionsForBalancing[partitionId]);
 }
 
-TPrepareGetPartitionResponse TMLPConsumer::PrepareGetPartitionResponse(const TString& receiveAttemptId, TInstant now) {
+TPrepareGetPartitionResponse TMLPConsumer::PrepareGetPartitionResponse(const TString& receiveAttemptId, ui32 maxNumberOfMessages, TInstant now) {
     TPrepareGetPartitionResponse result;
 
     if (!receiveAttemptId.empty()) {
@@ -90,7 +115,7 @@ TPrepareGetPartitionResponse TMLPConsumer::PrepareGetPartitionResponse(const TSt
         }
     }
 
-    result.Node = PickNextPartition();
+    result.Node = PickNextPartition(maxNumberOfMessages);
     if (!result.Node) {
         return result;
     }
@@ -149,6 +174,7 @@ bool TMLPConsumer::SetUseForReading(
     std::optional<bool> readingIsFinished,
     std::optional<bool> useForReading,
     const std::optional<TMetrics>& metrics,
+    const std::optional<TMLPReadLoad>& load,
     ui32 generation,
     ui64 cookie
 ) {
@@ -176,6 +202,10 @@ bool TMLPConsumer::SetUseForReading(
             Metrics.DelayedMessages = calc(Metrics.DelayedMessages, status.Metrics.DelayedMessages, metrics->DelayedMessages);
             Metrics.LockedMessages = calc(Metrics.LockedMessages, status.Metrics.LockedMessages, metrics->LockedMessages);
             status.Metrics = *metrics;
+        }
+
+        if (load) {
+            PartitionSelector.UpdateLoad(partitionId, *load);
         }
 
         status.Generation = generation;
@@ -211,6 +241,7 @@ void TMLPConsumer::Rebuild() {
             PartitionsForBalancing.push_back(partitionId);
         }
     }
+    PartitionSelector.SetPartitions(PartitionsForBalancing);
 
     LOG_D("Rebuild partitions for balancing", {"partitionsForBalancing", JoinSeq(",", PartitionsForBalancing)});
 }
@@ -233,6 +264,7 @@ TStructuredMessage TMLPBalancer::LogPrefix() const {
 TPrepareGetPartitionResponse TMLPBalancer::PrepareGetPartitionResponse(
     const TString& consumerName,
     const TString& receiveAttemptId,
+    ui32 maxNumberOfMessages,
     TInstant now
 ) {
     TPrepareGetPartitionResponse result;
@@ -260,7 +292,7 @@ TPrepareGetPartitionResponse TMLPBalancer::PrepareGetPartitionResponse(
         consumer.Rebuild();
     }
 
-    result = consumer.PrepareGetPartitionResponse(receiveAttemptId, now);
+    result = consumer.PrepareGetPartitionResponse(receiveAttemptId, maxNumberOfMessages, now);
     if (!result.IsError && !result.Node) {
         result.IsError = true;
         result.ErrorStatus = Ydb::StatusIds::SCHEME_ERROR;
@@ -360,7 +392,7 @@ void TMLPBalancer::Handle(TEvPersQueue::TEvStatusResponse::TPtr& ev, const TActo
                     .DelayedMessages = consumerResult.GetMLPDelayedMessageCount(),
                     .LockedMessages = consumerResult.GetMLPLockedMessageCount(),
                 };
-                mit->second |= consumer.SetUseForReading(partitionId, readingIsFinished, useForReading, metrics, generation, cookie) || inserted;
+                mit->second |= consumer.SetUseForReading(partitionId, readingIsFinished, useForReading, metrics, std::nullopt, generation, cookie) || inserted;
             }
         }
     }
@@ -384,6 +416,7 @@ void TMLPBalancer::Handle(TEvPQ::TEvReadingPartitionStatusRequest::TPtr& ev, con
                         .DelayedMessages = record.GetDelayedMessageCount(),
                         .LockedMessages = record.GetLockedMessageCount(),
                      },
+                     std::nullopt, // read load
                      record.GetGeneration(),
                      record.GetCookie());
 }
@@ -400,6 +433,7 @@ void TMLPBalancer::Handle(TEvPQ::TEvMLPConsumerStatus::TPtr& ev) {
                         .DelayedMessages = record.GetDelayedMessageCount(),
                         .LockedMessages = record.GetLockedMessageCount(),
                      },
+                     MakeReadLoad(record),
                      record.GetGeneration(),
                      record.GetCookie());
 }
@@ -419,7 +453,7 @@ std::vector<TReceiveAttemptPartitionDelete> TMLPBalancer::UpdateConfig(const std
 
         if (mlpConsumers.contains(consumerName)) {
             for (const auto& partitionId : addedPartitions) {
-                consumer.SetUseForReading(partitionId, false, false, std::nullopt, 0, 0);
+                consumer.SetUseForReading(partitionId, false, false, std::nullopt, std::nullopt, 0, 0);
             }
             if (!addedPartitions.empty()) {
                 consumer.Rebuild();
@@ -446,6 +480,7 @@ void TMLPBalancer::SetUseForReading(const TString& consumerName,
                                     std::optional<bool> readingIsFinished,
                                     std::optional<bool> useForReading,
                                     const std::optional<TMLPConsumer::TMetrics>& metrics,
+                                    const std::optional<TMLPReadLoad>& load,
                                     ui32 generation,
                                     ui64 cookie) {
     auto* consumerConfig = NPQ::GetConsumer(GetConfig(), consumerName);
@@ -462,7 +497,7 @@ void TMLPBalancer::SetUseForReading(const TString& consumerName,
     auto [it, _] = Consumers.try_emplace(consumerName, *this, consumerName);
     auto& consumer = it->second;
 
-    if (consumer.SetUseForReading(partitionId, readingIsFinished, useForReading, metrics, generation, cookie)) {
+    if (consumer.SetUseForReading(partitionId, readingIsFinished, useForReading, metrics, load, generation, cookie)) {
         consumer.Rebuild();
     }
 }

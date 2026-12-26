@@ -165,7 +165,7 @@ namespace NActors {
                     break;
                 case TRequest::EType::Snapshot:
                     system->Send(IEventHandle::Create(request->Recipient, sender,
-                        NActors::NewEvent<TEvInMemoryMetricsSnapshot>(Backend.CaptureSnapshot(), Backend.GetStats()), 0, request->Cookie));
+                        NActors::NewEvent<TEvInMemoryMetricsSnapshot>(Backend.CaptureSnapshot(), Backend.GetStats(), Backend.GetPoolUsage()), 0, request->Cookie));
                     break;
             }
             request.reset();

@@ -675,7 +675,7 @@ struct TKeyValuePair {
 
 template <typename TRequestEvent>
 void SendRequest(const decltype(std::declval<TRequestEvent>().Record) &record, TTestContext &tc) {
-    auto request = std::make_unique<TRequestEvent>();
+    auto request = NActors::MakeEventUnique<TRequestEvent>();
     request->Record = record;
     TestLog("Send event# ", TypeName(*request));
     tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, request.release(), 0, GetPipeConfigWithRetries());
@@ -1396,8 +1396,8 @@ Y_UNIT_TEST(TestBlockedEvGetRequest) {
     UNIT_ASSERT(keyValueTabletId);
     UNIT_ASSERT(keyValueTabletGeneration);
     auto generation = *keyValueTabletGeneration;
-    auto ev = std::make_unique<TEvBlobStorage::TEvBlock>(*keyValueTabletId, generation, TInstant::Max());
-    tc.Runtime->Send(new IEventHandle(*dsProxyActor, *tabletActor, ev.release()));
+    tc.Runtime->Send(IEventHandle::Create(*dsProxyActor, *tabletActor,
+        NActors::NewEvent<TEvBlobStorage::TEvBlock>(*keyValueTabletId, generation, TInstant::Max())));
 
     // read with the blocked generation should fail and lead to a restart of the key value tablet
     ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_BLOCKED>(tc, "key", "", 0, 0, 0);

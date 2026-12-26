@@ -65,7 +65,20 @@ TString GetValidJoinKind(const TString& joinKind) {
 
 namespace {
 
-bool BadKeyTypeForHashJoin(const TTypeAnnotationNode* type) {
+bool IsMultiColumnBlockValue(const TTypeAnnotationNode& type) {
+    switch (type.GetKind()) {
+        case ETypeAnnotationKind::Tuple:
+        case ETypeAnnotationKind::Struct:
+            return true;
+        case ETypeAnnotationKind::Data:
+            return NUdf::GetDataTypeInfo(type.Cast<TDataExprType>()->GetSlot()).Features & NUdf::TzDateType;
+        default:
+            return false;
+    }
+}
+
+bool BadKeyTypeForHashJoin(const TTypeAnnotationNode* type, bool equalNulls) {
+    const bool nullable = type && type->HasOptionalOrNull();
     while (type && (type->GetKind() == ETypeAnnotationKind::Tagged || type->GetKind() == ETypeAnnotationKind::Optional)) {
         if (type->GetKind() == ETypeAnnotationKind::Tagged) {
             type = type->Cast<TTaggedExprType>()->GetBaseType();
@@ -76,6 +89,12 @@ bool BadKeyTypeForHashJoin(const TTypeAnnotationNode* type) {
 
     Y_ENSURE(type, "Null type for join key");
 
+    // Ordinary equality must reject NULLs inside a composite key. The block
+    // join compares the flattened components and can match two such NULLs.
+    if (!equalNulls && nullable && IsMultiColumnBlockValue(*type)) {
+        return true;
+    }
+
     switch (type->GetKind()) {
         case ETypeAnnotationKind::List:
         case ETypeAnnotationKind::Dict:
@@ -84,14 +103,14 @@ bool BadKeyTypeForHashJoin(const TTypeAnnotationNode* type) {
             return true;
         case ETypeAnnotationKind::Struct:
             for (const auto* item : type->Cast<TStructExprType>()->GetItems()) {
-                if (BadKeyTypeForHashJoin(item->GetItemType())) {
+                if (BadKeyTypeForHashJoin(item->GetItemType(), equalNulls)) {
                     return true;
                 }
             }
             return false;
         case ETypeAnnotationKind::Tuple:
             for (const auto* element : type->Cast<TTupleExprType>()->GetItems()) {
-                if (BadKeyTypeForHashJoin(element)) {
+                if (BadKeyTypeForHashJoin(element, equalNulls)) {
                     return true;
                 }
             }
@@ -99,6 +118,33 @@ bool BadKeyTypeForHashJoin(const TTypeAnnotationNode* type) {
         default:
             return false;
     }
+}
+
+// The block join flattens compound values. It cannot restore a separate
+// null bitmap for the enclosing value, including NULLs added by an outer join.
+bool CanPackBlockJoinOutput(const TTypeAnnotationNode& type) {
+    if (type.HasNestedOptional()) {
+        return false;
+    }
+    return type.GetKind() != ETypeAnnotationKind::Optional ||
+           !IsMultiColumnBlockValue(*type.Cast<TOptionalExprType>()->GetItemType());
+}
+
+bool CanPackBlockJoinOutputs(const TOpJoin& join, TExprContext& ctx) {
+    if (!join.Type || !join.Type->HasOptional()) {
+        return true;
+    }
+    // Only check columns returned by the join. Earlier rules may run before liveness analysis.
+    if (const auto& outputs = join.Props.Analysis.LiveOut) {
+        for (const auto id : *outputs) {
+            if (const auto* type = join.GetIUType(id, ctx); type && !CanPackBlockJoinOutput(*type)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    const auto& columns = join.Type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>()->GetItems();
+    return AllOf(columns, [](const auto* column) { return CanPackBlockJoinOutput(*column->GetItemType()); });
 }
 
 } // anonymous namespace
@@ -115,7 +161,7 @@ EJoinAlgoType GetPhysicalJoinAlgo(const TOpJoin& join, const TRBOContext& ctx) {
 
 bool CanUseBlockHashJoin(const TOpJoin& join, const TRBOContext& ctx) {
     const auto& config = *ctx.KqpCtx.Config;
-    if (!config.GetUseBlockHashJoin()) {
+    if (!config.GetUseBlockHashJoin() || !CanPackBlockJoinOutputs(join, ctx.ExprCtx)) {
         return false;
     }
     const auto kind = GetValidJoinKind(join.JoinKind);
@@ -130,8 +176,8 @@ bool CanUseBlockHashJoin(const TOpJoin& join, const TRBOContext& ctx) {
         return false;
     }
     for (const auto& key : join.GetAllKeys()) {
-        if (BadKeyTypeForHashJoin(join.GetLeftInput()->GetIUType(key.first, ctx.ExprCtx)) ||
-            BadKeyTypeForHashJoin(join.GetRightInput()->GetIUType(key.second, ctx.ExprCtx))) {
+        if (BadKeyTypeForHashJoin(join.GetLeftInput()->GetIUType(key.first, ctx.ExprCtx), key.EqualNulls) ||
+            BadKeyTypeForHashJoin(join.GetRightInput()->GetIUType(key.second, ctx.ExprCtx), key.EqualNulls)) {
             return false;
         }
     }
@@ -142,10 +188,12 @@ std::pair<TOrderedIUs<>, TOrderedIUs<>> GetInputPartitioning(const TOpJoin& join
     const bool requestLeft = join.LeftShuffleBy && !join.LeftShuffleBy->Items().empty();
     const bool requestRight = join.RightShuffleBy && !join.RightShuffleBy->Items().empty();
     const TOrderedIUs<> empty;
-    const auto& leftInput = allowReuse ? join.GetLeftInput()->Props.Metadata->ShuffledByColumns : empty;
-    const auto& rightInput = allowReuse ? join.GetRightInput()->Props.Metadata->ShuffledByColumns : empty;
-    const auto& left = requestLeft ? *join.LeftShuffleBy : leftInput;
-    const auto& right = requestRight ? *join.RightShuffleBy : rightInput;
+    const auto inputKeys = [&](const IOperator& input) -> const TOrderedIUs<>& {
+        const auto& shuffle = input.Props.Metadata->ShuffledByColumns;
+        return allowReuse && shuffle ? *shuffle : empty;
+    };
+    const auto& left = requestLeft ? *join.LeftShuffleBy : inputKeys(*join.GetLeftInput());
+    const auto& right = requestRight ? *join.RightShuffleBy : inputKeys(*join.GetRightInput());
 
     // CBO can match an equivalent column through an alias. With no requested
     // order on either side, derive the pair from the current join keys below.
@@ -241,27 +289,33 @@ TOrderedIUs<> GetAggregateOutputShuffle(const TOpAggregate& aggregate) {
     return result;
 }
 
-TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TRBOContext& ctx) {
+std::optional<TOrderedIUs<>> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const TRBOContext& ctx) {
     if (aggregate.GetKeyColumns().Items().empty()) {
-        return {};
+        return std::nullopt;
     }
 
     const bool enableShuffleElimination = ctx.KqpCtx.Config->OptShuffleElimination.Get()
         .GetOrElse(ctx.KqpCtx.Config->GetDefaultEnableShuffleElimination());
     if (!enableShuffleElimination) {
-        return {};
+        return std::nullopt;
     }
 
-    const auto& input = *aggregate.GetInput();
-    if (!input.Props.Metadata || input.Props.Metadata->ShuffledByColumns.Items().empty()) {
-        return {};
+    const auto& shuffle = aggregate.GetInput()->Props.Metadata->ShuffledByColumns;
+    if (!shuffle || shuffle->Items().empty()) {
+        return std::nullopt;
     }
 
+    return GetAggregatePreservedShuffling(aggregate, shuffle);
+}
+
+std::optional<TOrderedIUs<>> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, const std::optional<TOrderedIUs<>>& shuffledBy) {
+    if (!shuffledBy) {
+        return std::nullopt;
+    }
     // Example: input partitioned by {id} needs no reshuffle for GROUP BY {id, date},
     // because every group has a single id and is already colocated.
-    const auto& shuffledBy = input.Props.Metadata->ShuffledByColumns;
-    if (!shuffledBy.Unordered().IsSubsetOf(aggregate.GetKeyColumns().Unordered())) {
-        return {};
+    if (!shuffledBy->Unordered().IsSubsetOf(aggregate.GetKeyColumns().Unordered())) {
+        return std::nullopt;
     }
 
     if (!aggregate.IsDistinctAll()) {
@@ -271,7 +325,7 @@ TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, cons
     // DISTINCT returns the trait results, not the grouping keys. Preserve the
     // hash key order while translating through the intermediate/final aliases.
     TOrderedIUs<> result;
-    for (const auto key : shuffledBy.Items()) {
+    for (const auto key : shuffledBy->Items()) {
         bool found = false;
         for (const auto& [output, trait] : aggregate.GetAggregationTraits().Items()) {
             if (trait.Input == key && trait.AggFunction == "distinct") {
@@ -281,14 +335,14 @@ TOrderedIUs<> GetAggregatePreservedShuffling(const TOpAggregate& aggregate, cons
             }
         }
         if (!found) {
-            return {};
+            return std::nullopt;
         }
     }
     return result;
 }
 
 bool CanEliminateAggregateShuffle(const TOpAggregate& aggregate, const TRBOContext& ctx) {
-    return !GetAggregatePreservedShuffling(aggregate, ctx).Items().empty();
+    return GetAggregatePreservedShuffling(aggregate, ctx).has_value();
 }
 
 const TIndexDescription* FindIndexByImplTable(const TKikimrTableMetadata& mainMeta, const TString& indexTable) {
@@ -299,6 +353,13 @@ const TIndexDescription* FindIndexByImplTable(const TKikimrTableMetadata& mainMe
         }
     }
     return nullptr;
+}
+
+// Match the distance and similarity functions used by the YQL optimizer's VectorTopK pushdown.
+bool IsVectorSearchMetric(const TExprNode::TPtr& node) {
+    return node->IsCallable("Udf") && node->Head().IsAtom({
+        "Knn.CosineDistance", "Knn.CosineSimilarity", "Knn.InnerProductSimilarity",
+        "Knn.ManhattanDistance", "Knn.EuclideanDistance"});
 }
 
 bool CanEvaluateRowReadLimit(const TExpression& limit) {

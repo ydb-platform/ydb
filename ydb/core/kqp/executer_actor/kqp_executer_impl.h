@@ -853,7 +853,7 @@ protected:
                         Stats->ExportExecStats(execStats);
                         for (ui32 txId = 0; txId < Request.Transactions.size(); ++txId) {
                             const auto& tx = Request.Transactions[txId].Body;
-                            auto planWithStats = AddExecStatsToTxPlan(tx->GetPlan(), execStats, NewRboEnabled);
+                            auto planWithStats = AddExecStatsToTxPlan(tx->GetPlan(), execStats, NewRboEnabled, Stats->GetColumnResolverFactory());
                             execStats.AddTxPlansWithStats(planWithStats);
                         }
                         this->Send(Target, progress.Release());
@@ -964,6 +964,13 @@ protected:
         }
     }
 
+    void HandleCsScanStats(TEvKqp::TEvSendCsScanStats::TPtr& ev) {
+        auto& record = ev->Get()->Record;
+        if (record.HasStageId() && record.HasStats()) {
+            Stats->AddCsScanStats(record.GetStageId(), std::move(*record.MutableStats()));
+        }
+    }
+
     void HandleHttpInfo(NMon::TEvHttpInfo::TPtr& ev) {
 
         TStringStream str;
@@ -983,7 +990,7 @@ protected:
                 // parses the tx plan with throwing accessors, and the loader
                 // rejects plans it does not understand.
                 try {
-                    auto plans = AddExecStatsToTxPlan(tx->GetPlan(), execStats, NewRboEnabled);
+                    auto plans = AddExecStatsToTxPlan(tx->GetPlan(), execStats, NewRboEnabled, Stats->GetColumnResolverFactory());
 
                     NJson::TJsonReaderConfig jsonConfig;
                     NJson::TJsonValue jsonNode;
@@ -1028,8 +1035,8 @@ protected:
                     TABLEBODY() {
                         for (const auto& [stageId, stageStat] : Stats->StageStats) {
                             TABLER() {
-                                TABLED() {str << stageId.TxId;}
-                                TABLED() {str << stageId.StageId;}
+                                TABLED() {str << stageStat.StageId.TxId;}
+                                TABLED() {str << stageId;}
                                 TABLED() {str << stageStat.Task2Index.size();}
                                 TABLED() {str << stageStat.FinishedCount;}
                                 TABLED() {str << stageStat.IsDeadlocked(60'000'000);}
@@ -1886,7 +1893,8 @@ protected:
                     response.MutableResult()->MutableStats()->ClearTxPlansWithStats();
                     for (ui32 txId = 0; txId < Request.Transactions.size(); ++txId) {
                         const auto& tx = Request.Transactions[txId].Body;
-                        auto planWithStats = AddExecStatsToTxPlan(tx->GetPlan(), response.GetResult().GetStats(), NewRboEnabled);
+                        auto planWithStats = AddExecStatsToTxPlan(tx->GetPlan(), response.GetResult().GetStats(), NewRboEnabled,
+                                                                 Stats->GetColumnResolverFactory());
                         jsonSize += planWithStats.size();
                         response.MutableResult()->MutableStats()->AddTxPlansWithStats(planWithStats);
                     }

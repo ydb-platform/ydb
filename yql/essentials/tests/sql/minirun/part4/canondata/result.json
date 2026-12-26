@@ -695,6 +695,20 @@
             "uri": "https://{canondata_backend}/1781765/ebc2c9ced00acf4b92a198c3c88c4101d1edb251/resource.tar.gz#test.test_expr-struct_literal--Results_/results.txt"
         }
     ],
+    "test.test[expr-struct_merge_new-default.txt-Debug]": [
+        {
+            "checksum": "c9b26af1e134775dd1d326b188230ded",
+            "size": 578,
+            "uri": "https://{canondata_backend}/1809005/3f0671a5c1c9e8e9a8ff6ef0a8776026405f50f7/resource.tar.gz#test.test_expr-struct_merge_new-default.txt-Debug_/opt.yql"
+        }
+    ],
+    "test.test[expr-struct_merge_new-default.txt-Results]": [
+        {
+            "checksum": "494eca99f95ccd80324fe310f0b1f8ea",
+            "size": 9560,
+            "uri": "https://{canondata_backend}/1773845/3432db7667c3e0ef825dedfdba8b6f54b9fb8e84/resource.tar.gz#test.test_expr-struct_merge_new-default.txt-Results_/results.txt"
+        }
+    ],
     "test.test[expr-to_hashed_set_varstruct_key-default.txt-Debug]": [
         {
             "checksum": "8bde79399884bcc828be48f677fc8842",

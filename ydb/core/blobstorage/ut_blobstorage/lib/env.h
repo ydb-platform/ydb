@@ -133,6 +133,7 @@ struct TEnvironmentSetup {
 
         STFUNC(StateWork) {
             switch (ev->GetTypeRewrite()) {
+                hFunc(NConsole::TEvConfigsDispatcher::TEvGetConfigRequest, Handle)
                 hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest, Handle)
                 hFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, Handle)
                 hFunc(NConsole::TEvConsole::TEvConfigNotificationResponse, Handle)
@@ -141,9 +142,16 @@ struct TEnvironmentSetup {
             }
         }
 
+        void Handle(NConsole::TEvConfigsDispatcher::TEvGetConfigRequest::TPtr& ev) {
+            // The fake dispatcher only distributes explicit test updates.
+            auto response = std::make_unique<NConsole::TEvConfigsDispatcher::TEvGetConfigResponse>();
+            response->Config = std::make_shared<NKikimrConfig::TAppConfig>();
+            Send(ev->Sender, std::move(response), 0, ev->Cookie);
+        }
+
         void Handle(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest::TPtr& ev) {
-            auto& items = ev->Get()->ConfigItemKinds;
-            if (items.at(0) != NKikimrConsole::TConfigItem::BlobStorageConfigItem) {
+            const auto& items = ev->Get()->ConfigItemKinds;
+            if (items.empty() || items.front() != NKikimrConsole::TConfigItem::BlobStorageConfigItem) {
                 return;
             }
             Cconf << "@ subscribed " << ev->Sender << Endl;

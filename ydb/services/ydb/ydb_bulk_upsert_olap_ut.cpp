@@ -1,5 +1,6 @@
 #include "ydb_common_ut.h"
 
+#include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/library/testlib/helpers.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -179,6 +180,83 @@ void CreateExtTable(const TServerSettings& settings, ui32 shards = 2,
 }
 
 Y_UNIT_TEST_SUITE(YdbTableBulkUpsertOlap) {
+
+    Y_UNIT_TEST(UpsertArrowEmptyBatch) {
+        TKikimrWithGrpcAndRootSchema server(GetAppConfig());
+        TTestOlap::CreateTable(*server.ServerSettings);
+
+        ui16 grpc = server.GetPort();
+        auto connection = NYdb::TDriver(TDriverConfig().SetEndpoint(TStringBuilder() << "localhost:" << grpc));
+        NYdb::NTable::TTableClient client(connection);
+
+        auto batch = TTestOlap::SampleBatch(false, 0);
+        auto strSchema = NArrow::SerializeSchema(*batch->schema());
+        auto strBatch = NArrow::SerializeBatchNoCompression(batch);
+        auto result = client.BulkUpsert(TTestOlap::TablePath,
+            NYdb::NTable::EDataFormat::ApacheArrow, strBatch, strSchema).GetValueSync();
+
+        UNIT_ASSERT_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+        auto scan = client.StreamExecuteScanQuery(Sprintf("SELECT * FROM `%s`", TTestOlap::TablePath)).GetValueSync();
+        UNIT_ASSERT_C(scan.IsSuccess(), scan.GetIssues().ToString());
+        NKqp::CompareYson("[]", NKqp::StreamResultToYson(scan));
+
+        auto missingKey = batch->RemoveColumn(0).ValueOrDie();
+        auto invalid = client.BulkUpsert(TTestOlap::TablePath, NYdb::NTable::EDataFormat::ApacheArrow,
+            NArrow::SerializeBatchNoCompression(missingKey), NArrow::SerializeSchema(*missingKey->schema())).GetValueSync();
+        UNIT_ASSERT_EQUAL_C(invalid.GetStatus(), EStatus::SCHEME_ERROR, invalid.GetIssues().ToString());
+    }
+
+    Y_UNIT_TEST_TWIN(UpsertArrowTimestampTypes, Enabled) {
+        auto config = GetAppConfig();
+        config.MutableColumnShardConfig()->SetEnableBulkUpsertValidation(Enabled);
+        config.MutableColumnShardConfig()->SetBulkUpsertRequireAllColumns(false);
+        TKikimrWithGrpcAndRootSchema server(config);
+        TTestOlap::CreateTable(*server.ServerSettings);
+        auto connection = NYdb::TDriver(TDriverConfig().SetEndpoint(TStringBuilder() << "localhost:" << server.GetPort()));
+        NYdb::NTable::TTableClient client(connection);
+
+        const auto full = TTestOlap::SampleBatch(false, 1);
+        const auto partial = NArrow::TColumnOperator().VerifyIfAbsent().Extract(full, std::vector<TString>{"saved_at", "uid", "timestamp"});
+        const std::vector<std::pair<std::shared_ptr<arrow::DataType>, bool>> types = {
+            {arrow::timestamp(arrow::TimeUnit::MICRO), true},
+            {arrow::timestamp(arrow::TimeUnit::MILLI), false},
+            {arrow::timestamp(arrow::TimeUnit::SECOND), false},
+            {arrow::timestamp(arrow::TimeUnit::NANO), false},
+            {arrow::timestamp(arrow::TimeUnit::MICRO, "UTC"), false},
+            {arrow::int64(), true},
+            {arrow::uint64(), true},
+        };
+        for (const auto& [data, valueName] : {std::pair{full, "ingested_at"}, std::pair{partial, "saved_at"}}) {
+            const auto schema = data->schema();
+            const int key = schema->GetFieldIndex("timestamp");
+            const int value = schema->GetFieldIndex(valueName);
+            UNIT_ASSERT(key >= 0 && value >= 0);
+            // All tested types share the same 64-bit Arrow payload.
+            const auto empty = NArrow::SerializeBatchNoCompression(data->Slice(0, 0));
+            const auto populated = NArrow::SerializeBatchNoCompression(data);
+            for (const auto& [keyType, validKey] : types) {
+                auto withKey = schema->SetField(key, schema->field(key)->WithType(keyType)).ValueOrDie();
+                for (const auto& [valueType, validValue] : types) {
+                    auto withValue = withKey->SetField(value, schema->field(value)->WithType(valueType)).ValueOrDie();
+                    const auto serialized = NArrow::SerializeSchema(*withValue);
+                    const auto expected = validKey && validValue ? EStatus::SUCCESS : EStatus::BAD_REQUEST;
+                    for (bool isEmpty : {false, true}) {
+                        auto result = client.BulkUpsert(TTestOlap::TablePath, NYdb::NTable::EDataFormat::ApacheArrow,
+                            isEmpty ? empty : populated, serialized).GetValueSync();
+                        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected,
+                            "empty=" << isEmpty << ", schema=" << withValue->ToString() << ", issues=" << result.GetIssues().ToString());
+                        if (isEmpty && expected == EStatus::BAD_REQUEST) {
+                            // Temporal validation can report a bad unit before the exact type check sees a timezone mismatch.
+                            const auto issues = result.GetIssues().ToString();
+                            UNIT_ASSERT_STRING_CONTAINS(issues, "timestamp[us]");
+                            UNIT_ASSERT_C((!validKey && issues.find(keyType->ToString()) != std::string::npos) ||
+                                (!validValue && issues.find(valueType->ToString()) != std::string::npos), issues);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     Y_UNIT_TEST(UpsertArrowBatch) {
         TKikimrWithGrpcAndRootSchema server(GetAppConfig());
@@ -849,6 +927,13 @@ Y_UNIT_TEST_SUITE(YdbTableBulkUpsertOlap) {
         TString strSchema = NArrow::SerializeSchema(*schema);
         TString strBatch = NArrow::SerializeBatchNoCompression(srcBatch);
         ui32 numRows = srcBatch->num_rows();
+
+        {
+            auto emptyBatch = NArrow::SerializeBatchNoCompression(srcBatch->Slice(0, 0));
+            auto res = client.BulkUpsert(tablePath,
+                NYdb::NTable::EDataFormat::ApacheArrow, emptyBatch, strSchema).GetValueSync();
+            UNIT_ASSERT_EQUAL_C(res.GetStatus(), EStatus::SUCCESS, res.GetIssues().ToString());
+        }
 
         TInstant start = TInstant::Now();
         {

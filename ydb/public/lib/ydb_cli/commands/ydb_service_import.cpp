@@ -190,12 +190,13 @@ void TCommandImportBase::FillCommonImportSettings(TSettings& settings) {
 }
 
 bool IsSupportedObject(TStringBuf& key) {
-    return key.ChopSuffix(NDump::NFiles::TableScheme().FileName)
+    const bool matched = key.ChopSuffix(NDump::NFiles::TableScheme().FileName)
         || key.ChopSuffix(NDump::NFiles::CreateView().FileName)
         || key.ChopSuffix(NDump::NFiles::CreateTopic().FileName)
         || key.ChopSuffix(NDump::NFiles::CreateCoordinationNode().FileName)
         || key.ChopSuffix(NDump::NFiles::CreateExternalDataSource().FileName)
         || key.ChopSuffix(NDump::NFiles::CreateExternalTable().FileName);
+    return matched && (key.empty() || key.EndsWith('/'));
 }
 
 template <typename TSettings>

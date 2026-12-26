@@ -1146,6 +1146,38 @@ Y_UNIT_TEST_SUITE(TestYmqHttpProxy) {
         UNIT_ASSERT_VALUES_EQUAL(describe.GetTopicDescription().GetPartitions()[0].GetPartitionStats()->GetEndOffset(), 2); // check that message was written
     }
 
+    Y_UNIT_TEST_F(SendMessageZeroDelayOverridesQueueDelay, THttpProxyTestMock) {
+        PrepareConfigs(KikimrServer.Get());
+
+        auto json = CreateQueue({
+            {"QueueName", "DelayedQueue"},
+            {"Attributes", NJson::TJsonMap{{"DelaySeconds", "900"}}}
+        });
+        const TString queueUrl = GetByPath<TString>(json, "QueueUrl");
+
+        SendMessage({{"QueueUrl", queueUrl}, {"MessageBody", "queue-delay"}});
+        SendMessage({{"QueueUrl", queueUrl}, {"MessageBody", "zero-delay"}, {"DelaySeconds", 0}});
+
+        json = ReceiveMessage({{"QueueUrl", queueUrl}, {"WaitTimeSeconds", 10}, {"MaxNumberOfMessages", 10}});
+        UNIT_ASSERT_VALUES_EQUAL(json["Messages"].GetArray().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(json["Messages"][0]["Body"].GetString(), "zero-delay");
+    }
+
+    Y_UNIT_TEST_F(CreateQueueZeroVisibilityTimeoutIsSetInTopic, THttpProxyTestMock) {
+        PrepareConfigs(KikimrServer.Get());
+
+        for (const ui64 timeout : {0, 45}) {
+            const TString queueName = TStringBuilder() << "Visibility" << timeout;
+            auto json = CreateQueue({
+                {"QueueName", queueName},
+                {"Attributes", NJson::TJsonMap{{"VisibilityTimeout", ::ToString(timeout)}}}
+            });
+            const auto description = DescribeMigrationTopicByQueueUrl(*this, GetByPath<TString>(json, "QueueUrl"), queueName);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetConsumers().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetConsumers()[0].GetDefaultProcessingTimeout(), TDuration::Seconds(timeout));
+        }
+    }
+
     Y_UNIT_TEST_F(SendMessageOmittedMessageGroupIdIsNotAPartitionKey, THttpProxyTestMock) {
         PrepareConfigs(KikimrServer.Get());
 

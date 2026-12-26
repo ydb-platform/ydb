@@ -7619,10 +7619,20 @@ namespace {
             if (!EnsureArgsCount(*input, 3, ctx.Expr)) {
                 return IGraphTransformer::TStatus::Error;
             }
+            const auto rowTypeAnnotation = input->Child(1)->GetTypeAnn();
+            if (rowTypeAnnotation && rowTypeAnnotation->GetKind() == ETypeAnnotationKind::Universal) {
+                input->SetTypeAnn(rowTypeAnnotation);
+                return IGraphTransformer::TStatus::Ok;
+            }
             if (auto status = EnsureTypeRewrite(input->ChildRef(1), ctx.Expr); status != IGraphTransformer::TStatus::Ok) {
                 return status;
             }
             auto itemType = input->Child(1)->GetTypeAnn()->Cast<TTypeExprType>()->GetType();
+            if (itemType->GetKind() == ETypeAnnotationKind::Universal ||
+                itemType->GetKind() == ETypeAnnotationKind::UniversalStruct) {
+                input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
+                return IGraphTransformer::TStatus::Ok;
+            }
             if (!EnsureStructType(input->Child(1)->Pos(), *itemType, ctx.Expr)) {
                 return IGraphTransformer::TStatus::Error;
             }
@@ -7634,7 +7644,10 @@ namespace {
                 return status;
             }
 
-            YQL_ENSURE(!isUniversal);
+            if (isUniversal) {
+                input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
+                return IGraphTransformer::TStatus::Ok;
+            }
             if (!UpdateLambdaAllArgumentsTypes(lambda, {itemType}, ctx.Expr)) {
                 return IGraphTransformer::TStatus::Error;
             }

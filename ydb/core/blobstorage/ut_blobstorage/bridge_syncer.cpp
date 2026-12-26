@@ -2203,7 +2203,7 @@ Y_UNIT_TEST_SUITE(BridgeSyncerGeneration) {
         auto& runtime = env.Runtime;
         std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> heldFinishes;
         THashSet<const IEventHandle*> released;
-        bool controlProgress = false;
+        std::optional<ui32> previousStageGeneration;
         const IEventHandle *injected = nullptr;
         TActorId progressSender;
         TActorId progressRecipient;
@@ -2218,11 +2218,15 @@ Y_UNIT_TEST_SUITE(BridgeSyncerGeneration) {
                 return false;
             }
             if (ev->GetTypeRewrite() == TEvBlobStorage::TEvControllerUpdateSyncerState::EventType) {
-                for (const auto& syncer : ev->Get<TEvBlobStorage::TEvControllerUpdateSyncerState>()->Record.GetSyncers()) {
+                for (auto& syncer : *ev->Get<TEvBlobStorage::TEvControllerUpdateSyncerState>()->Record.MutableSyncers()) {
                     if (syncer.GetTargetGroupId() == targetGroupId) {
                         progressSender = ev->Sender;
                         progressRecipient = ev->GetRecipientRewrite();
-                        return !controlProgress;
+                        if (previousStageGeneration == syncer.GetBridgeProxyGroupGeneration() && syncer.GetFinished()) {
+                            syncer.SetBytesToCopy(100u << 20);
+                            syncer.SetScanFinished(true);
+                        }
+                        return !previousStageGeneration || syncer.GetBridgeProxyGroupGeneration() <= *previousStageGeneration;
                     }
                 }
             }
@@ -2233,9 +2237,13 @@ Y_UNIT_TEST_SUITE(BridgeSyncerGeneration) {
         SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
         for (;;) {
             WaitUntil(env, [&] { return !heldFinishes.empty(); }, "target syncer completion");
-            if (GetGroupInfo(env, groupId).GetBridgeGroupState().GetPile(1).GetStage() ==
-                    NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP_DATA) {
+            const auto group = GetGroupInfo(env, groupId);
+            const auto stage = group.GetBridgeGroupState().GetPile(1).GetStage();
+            if (stage == NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP_DATA) {
                 break;
+            }
+            if (stage == NKikimrBridge::TGroupState::WRITE_KEEP_BARRIER_DONOTKEEP) {
+                previousStageGeneration = group.GetGroupGeneration();
             }
             for (auto& [nodeId, ev] : std::exchange(heldFinishes, {})) {
                 released.insert(ev.get());
@@ -2245,18 +2253,21 @@ Y_UNIT_TEST_SUITE(BridgeSyncerGeneration) {
         env.Sim(TDuration::Seconds(11));
         UNIT_ASSERT(progressSender);
         const ui32 assignedNodeId = progressSender.NodeId();
-        controlProgress = true;
         const auto before = GetGroupInfo(env, groupId);
         auto report = NKikimrBlobStorage::TEvControllerUpdateSyncerState::TSyncer();
         report.SetBridgeProxyGroupId(groupId);
         report.SetBridgeProxyGroupGeneration(before.GetGroupGeneration());
         report.SetSourceGroupId(sourceGroupId);
         report.SetTargetGroupId(targetGroupId);
+        ui64 foundMiB = 90;
         auto sendProgress = [&](bool withCounters, ui64 copiedMiB = 0) {
             auto update = std::make_unique<TEvBlobStorage::TEvControllerUpdateSyncerState>();
             auto *item = update->Record.AddSyncers();
             item->CopyFrom(report);
             if (withCounters) {
+                item->SetBlobsTotal(foundMiB);
+                item->SetBytesToCopy(foundMiB << 20);
+                item->SetScanFinished(false);
                 item->SetBytesDone(copiedMiB << 20);
                 item->SetBytesCopied(copiedMiB << 20);
                 item->SetBlobsDone(copiedMiB);
@@ -2272,11 +2283,29 @@ Y_UNIT_TEST_SUITE(BridgeSyncerGeneration) {
             UNIT_ASSERT(info.HasBridgeSyncLastProgressTimestamp());
             return info.GetBridgeSyncLastProgressTimestamp();
         };
+        auto checkEstimate = [&](ui64 remainingMiB, ui64 estimatedMiB) {
+            NKikimrBridge::TStorageQuery query;
+            query.SetView(NKikimrBridge::TStorageQuery::DATABASES);
+            query.SetGroupByStoragePool(true);
+            query.SetStoragePool(env.StoragePoolName);
+            query.SetPileName("pile_2");
+            query.SetIncludeSyncMetrics(true);
+            const auto result = QueryStorageDiagnostics(env, query);
+            UNIT_ASSERT_C(result.GetStatus() == Ydb::StatusIds::SUCCESS, result.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetDatabases().databases_size(), 1, result.ShortDebugString());
+            const auto& row = result.GetDatabases().databases(0);
+            UNIT_ASSERT(row.has_remaining_bytes_complete() && !row.remaining_bytes_complete());
+            UNIT_ASSERT_VALUES_EQUAL(row.remaining_bytes(), remainingMiB << 20);
+            UNIT_ASSERT(row.has_copy_estimate());
+            UNIT_ASSERT_VALUES_EQUAL(row.copy_estimate().remaining_bytes(), estimatedMiB << 20);
+        };
         sendProgress(true);
         const ui64 baselineProgress = lastProgress();
-        sendProgress(true, 4);
+        sendProgress(true, 80);
         const ui64 oldProgress = lastProgress();
         UNIT_ASSERT_GT(oldProgress, baselineProgress);
+        sendProgress(true, 80);
+        checkEstimate(10, 20);
         const auto bytesCopied = GetServiceCounters(runtime->GetNode(env.Settings.ControllerNodeId)->AppData->Counters, "bridge")
             ->GetSubgroup("subsystem", "bsc")->GetSubgroup("pile", "pile_2")->GetSubgroup("database", env.StoragePoolName)
             ->GetSubgroup("storagePool", env.StoragePoolName)->GetCounter("SyncBytesCopied", true);
@@ -2304,19 +2333,22 @@ Y_UNIT_TEST_SUITE(BridgeSyncerGeneration) {
         report.SetBridgeProxyGroupGeneration(after.GetGroupGeneration());
         sendProgress(false);
         UNIT_ASSERT_VALUES_EQUAL(lastProgress(), oldProgress);
-        sendProgress(true, 6);
+        foundMiB = 20;
+        sendProgress(true, 10);
         UNIT_ASSERT_VALUES_EQUAL(lastProgress(), oldProgress);
-        UNIT_ASSERT_VALUES_EQUAL(bytesCopied->Val(), beforeRestart + (6u << 20));
-        sendProgress(true, 50);
+        UNIT_ASSERT_VALUES_EQUAL(bytesCopied->Val(), beforeRestart + (10u << 20));
+        checkEstimate(10, 10);
+        sendProgress(true, 15);
         const ui64 newProgress = lastProgress();
         UNIT_ASSERT_GT(newProgress, oldProgress);
-        for (ui64 copiedMiB : {50, 25, 50}) {
+        for (ui64 copiedMiB : {15, 12, 15}) {
             sendProgress(true, copiedMiB);
             UNIT_ASSERT_VALUES_EQUAL(lastProgress(), newProgress);
         }
-        sendProgress(true, 100);
+        checkEstimate(5, 5);
+        sendProgress(true, 20);
         UNIT_ASSERT_GT(lastProgress(), newProgress);
-        UNIT_ASSERT_VALUES_EQUAL(bytesCopied->Val(), beforeRestart + (100u << 20));
+        UNIT_ASSERT_VALUES_EQUAL(bytesCopied->Val(), beforeRestart + (20u << 20));
         runtime->FilterFunction = {};
     }
 

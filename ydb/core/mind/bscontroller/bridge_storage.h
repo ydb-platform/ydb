@@ -48,6 +48,17 @@ namespace NKikimr::NBsController::NBridgeStorage {
 
     TCopyObservation ObserveCopy(const TCopyContext& context);
 
+    // Per assignment. The normal one-minute rate includes the time spent waiting
+    // for a slot and scanning metadata, which can dominate a new copy's ETA.
+    struct TCopyRateEstimate {
+        TMonotonic First;
+        TMonotonic Last;
+        ui64 FirstBytes = 0;
+
+        void RecordProgress(TMonotonic now, ui64 copied);
+        ui64 GetRate(TMonotonic now, ui64 copied, ui64 windowRate, TDuration window) const;
+    };
+
     struct TCounts {
         ui64 Total = 0;
         ui64 Synced = 0;

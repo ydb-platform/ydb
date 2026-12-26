@@ -36,6 +36,18 @@ namespace {
 } // namespace
 
 Y_UNIT_TEST_SUITE(BridgeStorageState) {
+    Y_UNIT_TEST(CopyRateAfterWaitingForSlot) {
+        TCopyRateEstimate estimate;
+        const auto start = TMonotonic::Seconds(120);
+        const auto window = TDuration::Minutes(1);
+        estimate.RecordProgress(start, 3000);
+        UNIT_ASSERT_VALUES_EQUAL(estimate.GetRate(start, 3000, 50, window), 0);
+        estimate.RecordProgress(start + TDuration::Seconds(10), 4000);
+        UNIT_ASSERT_VALUES_EQUAL(estimate.GetRate(start + TDuration::Seconds(15), 4000, 66, window), 100);
+        UNIT_ASSERT_VALUES_EQUAL(estimate.GetRate(start + window, 4000, 83, window), 83);
+        UNIT_ASSERT_VALUES_EQUAL(estimate.GetRate(start + window * 2, 4000, 0, window), 0);
+    }
+
     Y_UNIT_TEST(RejoiningCopyUsesPileSyncGenerationAndRealStage) {
         auto group = MakeGroup();
         NKikimrBridge::TClusterStateDetails::TPileSyncState sync;

@@ -167,6 +167,16 @@ message TDatabaseSynchronization {
     optional bool remaining_bytes_complete = 7;
     // Sum of the one-minute rates of unfinished required copies. Omitted for unknown copies or while syncers re-register after restart.
     optional uint64 copy_bytes_per_second = 8;
+
+    message TCopyEstimate {
+        message TNode {
+            uint64 remaining_bytes = 1;
+            uint64 bytes_per_second = 2;
+        }
+        uint64 remaining_bytes = 1; // includes queued copies
+        map<uint32, TNode> nodes = 2; // active syncers sharing a node's read quota
+    }
+    TCopyEstimate copy_estimate = 9;
 }
 
 message TGroupSynchronization {

@@ -2509,6 +2509,7 @@ private:
                 ui64 BlobsDone = 0;
                 ui64 BytesCopied = 0;
                 ui64 ScannedItems = 0;
+                NBridgeStorage::TCopyRateEstimate CopyRate;
             };
             TGroupId SourceGroupId;
             TSyncerProgress Progress;
@@ -2536,6 +2537,7 @@ private:
         ui64 CopyRound = 0; // BecameUnsyncedGeneration of LastProgress and KnownRemaining
         std::optional<TSyncerProgress> LastProgress; // the latest report of a syncer in CopyStage
         std::optional<ui64> KnownRemaining; // what was left at the latest report with a finished scan in CopyStage
+        ui64 CopiedSinceScan = 0; // bytes confirmed across attempts since the scan providing the estimate
         // bytes copied into the target by all of its syncers, and its samples over BridgeSyncRateWindow for the rate
         ui64 CopiedTotal = 0;
         std::deque<std::tuple<TMonotonic, ui64>> CopiedSamples;
@@ -2786,6 +2788,7 @@ private:
     struct TBridgeSyncRemaining {
         ui64 Bytes = 0;
         bool Complete = false;
+        std::optional<ui64> EstimatedBytes = std::nullopt;
     };
     std::optional<TBridgeSyncRemaining> GetBridgeSyncRemaining(const NKikimrBridge::TGroupState::TPile& pile) const;
     const NKikimrBridge::TGroupState::TPile* FindBridgeSyncPile(TGroupId targetGroupId, ui64* currentRound = nullptr);
@@ -2793,7 +2796,7 @@ private:
     void RecordBridgeSyncProgress(TGroupId targetGroupId, ui64 round, TInstant timestamp);
     void ForgetBridgeSyncProgress(TGroupId targetGroupId, ui64 round);
     void UpdateBridgeSyncCopyProgress(TSyncerState& syncerState, const NKikimrBridge::TGroupState::TPile& pile,
-        const TSyncerProgress& progress);
+        const TSyncerProgress& progress, ui64 copiedDelta);
     void UpdateBridgeSyncCopyRates();
     static constexpr TDuration BridgeSyncRateWindow = TDuration::Minutes(1);
 

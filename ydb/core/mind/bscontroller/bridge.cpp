@@ -1345,7 +1345,8 @@ std::optional<TBlobStorageController::TBridgeSyncRemaining> TBlobStorageControll
     }
 
     const TSyncerProgress *progress = nullptr;
-    std::optional<ui64> base; // what was left after a scan over all the blobs, before the copying of the current syncer
+    std::optional<ui64> base;
+    ui64 copiedSinceScan = 0;
     auto left = [](ui64 x, ui64 y) { return x > y ? x - y : 0; };
     if (const auto it = TargetGroupToSyncerState.find(targetGroupId); it != TargetGroupToSyncerState.end()) {
         const auto& syncerState = it->second;
@@ -1361,10 +1362,11 @@ std::optional<TBlobStorageController::TBridgeSyncRemaining> TBlobStorageControll
         if (syncerState.CopyStage == stage && syncerState.CopyRound == round) {
             progress = syncerState.LastProgress ? &*syncerState.LastProgress : nullptr;
             base = syncerState.KnownRemaining;
+            copiedSinceScan = syncerState.CopiedSinceScan;
         }
     }
-    if (progress && (progress->ScanFinished || progress->BlobsTotal)) {
-        return TBridgeSyncRemaining{.Bytes = left(progress->BytesToCopy, progress->BytesCopied), .Complete = progress->ScanFinished};
+    if (progress && progress->ScanFinished) {
+        return TBridgeSyncRemaining{.Bytes = left(progress->BytesToCopy, progress->BytesCopied), .Complete = true};
     }
     if (!base) { // no scan of this stage has finished yet, the one of the previous stage is the best guess
         if (const auto it = BridgeSyncState.find(targetGroupId);
@@ -1374,10 +1376,17 @@ std::optional<TBlobStorageController::TBridgeSyncRemaining> TBlobStorageControll
     }
 
     // the scan of the current syncer is under way: what it has found so far is a lower bound
-    const ui64 copied = progress ? progress->BytesCopied : 0;
-    const ui64 partial = progress ? left(progress->BytesToCopy, copied) : 0;
+    const ui64 partial = progress ? left(progress->BytesToCopy, progress->BytesCopied) : 0;
+    const ui64 estimate = Max(left(base.value_or(0), copiedSinceScan), partial);
+    if (progress && progress->BlobsTotal) {
+        return TBridgeSyncRemaining{
+            .Bytes = partial,
+            .Complete = false,
+            .EstimatedBytes = estimate,
+        };
+    }
     if (base) {
-        return TBridgeSyncRemaining{.Bytes = Max(left(*base, copied), partial), .Complete = true};
+        return TBridgeSyncRemaining{.Bytes = estimate, .Complete = true};
     } else if (progress) {
         return TBridgeSyncRemaining{.Bytes = partial, .Complete = false};
     } else {
@@ -1460,15 +1469,18 @@ void TBlobStorageController::ForgetBridgeSyncProgress(TGroupId targetGroupId, ui
 }
 
 void TBlobStorageController::UpdateBridgeSyncCopyProgress(TSyncerState& syncerState,
-        const NKikimrBridge::TGroupState::TPile& pile, const TSyncerProgress& progress) {
+        const NKikimrBridge::TGroupState::TPile& pile, const TSyncerProgress& progress, ui64 copiedDelta) {
     if (syncerState.CopyStage != pile.GetStage() || syncerState.CopyRound != pile.GetBecameUnsyncedGeneration()) {
         syncerState.CopyStage = pile.GetStage();
         syncerState.CopyRound = pile.GetBecameUnsyncedGeneration();
-        syncerState.LastProgress.reset();
         syncerState.KnownRemaining.reset();
+        syncerState.CopiedSinceScan = progress.BytesCopied;
+    } else {
+        syncerState.CopiedSinceScan += copiedDelta;
     }
     syncerState.LastProgress = progress;
     if (progress.ScanFinished) {
+        syncerState.CopiedSinceScan = 0;
         syncerState.KnownRemaining = progress.BytesToCopy > progress.BytesCopied
             ? progress.BytesToCopy - progress.BytesCopied
             : 0;
@@ -1695,6 +1707,9 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
             observe(syncer.HasBlobsDone(), 2, baseline.BlobsDone, progress.BlobsDone);
             observe(syncer.HasBytesCopied(), 4, baseline.BytesCopied, progress.BytesCopied);
             observe(syncer.HasScannedItems(), 8, baseline.ScannedItems, progress.ScannedItems);
+            if (baseline.BytesCopied > previousBytesCopied) {
+                baseline.CopyRate.RecordProgress(TActivationContext::Monotonic(), baseline.BytesCopied);
+            }
             // First reports establish baselines, and replays preserve high-water marks.
             perNodeInfo.ProgressBaselineFields |= reportedFields;
             if (advanced && !reset && targetPile) {
@@ -1704,7 +1719,7 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
             if (targetPile) {
                 const ui64 copied = adopted ? 0 : baseline.BytesCopied - previousBytesCopied;
                 syncerState.CopiedTotal += copied;
-                UpdateBridgeSyncCopyProgress(syncerState, *targetPile, progress);
+                UpdateBridgeSyncCopyProgress(syncerState, *targetPile, progress, copied);
                 if (perNodeInfo.Repairs == EStandbyDirty::Data && progress.ScanFinished && syncerState.StandbyDirty != EStandbyDirty::Data) {
                     // A miss reported during this pass still needs the next thorough scan.
                     syncerState.StandbyScanCurrent = true;

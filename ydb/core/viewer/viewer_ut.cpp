@@ -1590,6 +1590,44 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT(ambiguous.Resolve(THashSet<TString>{"own-ordinary"}));
     }
 
+    Y_UNIT_TEST(BridgeDatabaseCopyEstimate) {
+        NKikimrBridge::TStorageState state;
+        state.SetStatus(Ydb::StatusIds::SUCCESS);
+        auto add = [&](ui64 pool, const char* name, const char* pile, ui32 node, ui64 bytes, ui64 rate) {
+            auto& row = AddBridgePoolSnapshotRow(state, pool, name, NKikimrBridge::BRIDGED, pile, NKikimrBridge::SYNCING);
+            row.set_remaining_bytes(bytes);
+            row.set_remaining_bytes_complete(true);
+            row.set_copy_bytes_per_second(rate);
+            auto* estimate = row.mutable_copy_estimate();
+            estimate->set_remaining_bytes(bytes);
+            auto& worker = (*estimate->mutable_nodes())[node];
+            worker.set_remaining_bytes(bytes);
+            worker.set_bytes_per_second(rate);
+        };
+        add(10, "a", "pile1", 1, 900, 30);
+        add(20, "b", "pile1", 1, 100, 70);
+        add(20, "b", "pile2", 2, 600, 100);
+        const TBridgeStorageSnapshot snapshot(state);
+        const auto a = snapshot.Resolve({"a"});
+        const auto both = snapshot.Resolve({"a", "b"});
+        UNIT_ASSERT(a && both);
+        UNIT_ASSERT_VALUES_EQUAL(a->SecondsLeft.value(), 30);
+        UNIT_ASSERT_VALUES_EQUAL(both->SecondsLeft.value(), 10);
+
+        auto& queued = AddBridgePoolSnapshotRow(state, 10, "a", NKikimrBridge::BRIDGED, "pile2", NKikimrBridge::PENDING);
+        queued.set_remaining_bytes(1200);
+        queued.set_remaining_bytes_complete(true);
+        queued.set_copy_bytes_per_second(0);
+        const auto withQueue = TBridgeStorageSnapshot(state).Resolve({"a", "b"});
+        UNIT_ASSERT(withQueue);
+        UNIT_ASSERT_VALUES_EQUAL(withQueue->SecondsLeft.value(), 14);
+
+        add(20, "b", "pile3", 2, 2400, 100);
+        const auto sharedNode = TBridgeStorageSnapshot(state).Resolve({"b"});
+        UNIT_ASSERT(sharedNode);
+        UNIT_ASSERT_VALUES_EQUAL(sharedNode->SecondsLeft.value(), 15);
+    }
+
     Y_UNIT_TEST(TenantInfoBridgeStorage) {
         TPortManager ports;
         auto settings = TServerSettings(ports.GetPort(2134))
@@ -1608,6 +1646,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         bool hasMetrics = true;
         bool firstPileSynced = false;
         bool pendingEstimated = true;
+        bool scanning = false;
         ui64 rate = 100;
         runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvTxProxySchemeCache::EvNavigateKeySetResult &&
@@ -1638,8 +1677,11 @@ Y_UNIT_TEST_SUITE(Viewer) {
                     firstPileSynced ? NKikimrBridge::SYNCED : NKikimrBridge::SYNCING);
                 if (hasMetrics && mode == NKikimrBridge::BRIDGED) {
                     first.set_remaining_bytes(firstPileSynced ? 0 : 1200);
-                    first.set_remaining_bytes_complete(true);
+                    first.set_remaining_bytes_complete(!scanning);
                     first.set_copy_bytes_per_second(firstPileSynced ? 0 : rate);
+                    if (scanning) {
+                        first.mutable_copy_estimate()->set_remaining_bytes(1700);
+                    }
                 }
                 auto& pending = AddBridgePoolSnapshotRow(record, 10, "database-pool", mode, "pile2", NKikimrBridge::PENDING);
                 if (hasMetrics && mode == NKikimrBridge::BRIDGED) {
@@ -1682,12 +1724,19 @@ Y_UNIT_TEST_SUITE(Viewer) {
         UNIT_ASSERT_VALUES_EQUAL(sync["BytesPerSecond"].GetStringRobust(), "100");
         UNIT_ASSERT_VALUES_EQUAL(sync["SecondsLeft"].GetStringRobust(), "15");
 
+        scanning = true;
+        tenant = getTenant();
+        UNIT_ASSERT(!tenant["BridgeSync"]["BytesRemainingComplete"].GetBoolean());
+        UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSync"]["BytesRemaining"].GetStringRobust(), "1500");
+        UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSync"]["SecondsLeft"].GetStringRobust(), "20");
+
         rate = 0;
         tenant = getTenant();
         UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSync"]["BytesPerSecond"].GetStringRobust(), "0");
         UNIT_ASSERT(!tenant["BridgeSync"].Has("SecondsLeft"));
         rate = 100;
         pendingEstimated = false;
+        scanning = false;
         tenant = getTenant();
         UNIT_ASSERT_VALUES_EQUAL(tenant["BridgeSync"]["BytesRemaining"].GetStringRobust(), "1200");
         UNIT_ASSERT(tenant["BridgeSync"].Has("BytesRemainingComplete"));

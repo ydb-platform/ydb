@@ -668,10 +668,14 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
             return true;
         };
         runtime->FilterFunction = filter;
+        auto releaseOne = [&](auto& item) {
+            auto& [nodeId, ev] = item;
+            released.insert(ev.get());
+            runtime->Send(ev.release(), nodeId);
+        };
         auto release = [&](auto& held) {
-            for (auto& [nodeId, ev] : std::exchange(held, {})) {
-                released.insert(ev.get());
-                runtime->Send(ev.release(), nodeId);
+            for (auto& item : std::exchange(held, {})) {
+                releaseOne(item);
             }
         };
 
@@ -753,6 +757,23 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
         NBridgeTest::WaitUntil(env, [&] {
             return !heldTargetChecks.empty() && lastTargetProgress && lastTargetProgress->GetBlobsTotal() >= step;
         }, "target check after the blob index scan", TDuration::Seconds(1), 120);
+        auto sendProgress = [&](const auto& progress) {
+            auto update = std::make_unique<TEvBlobStorage::TEvControllerUpdateSyncerState>();
+            update->Record.AddSyncers()->CopyFrom(progress);
+            runtime->Send(IEventHandle::Create(progressRecipient, progressSender, update.release()),
+                env.Settings.ControllerNodeId);
+        };
+        const auto initial = *lastTargetProgress;
+        auto partial = initial;
+        partial.SetBytesToCopy(expected / 2);
+        sendProgress(partial);
+        const auto scanning = databaseMetrics(false);
+        UNIT_ASSERT_VALUES_EQUAL(scanning.remaining_bytes(), expected / 2);
+        UNIT_ASSERT_VALUES_EQUAL(scanning.copy_estimate().remaining_bytes(), expected);
+        partial.SetBytesToCopy(expected + 1);
+        sendProgress(partial);
+        UNIT_ASSERT_VALUES_EQUAL(databaseMetrics(false).copy_estimate().remaining_bytes(), expected + 1);
+        sendProgress(initial);
         UNIT_ASSERT_VALUES_EQUAL(databaseMetrics(false).remaining_bytes(), expected);
         holdTargetCheck = false;
         expected += checkedId.BlobSize();
@@ -764,6 +785,7 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
         UNIT_ASSERT_VALUES_EQUAL(scanned.GetBridgeSyncCopyBytesPerSecond(), 0);
         const auto scannedDatabase = databaseMetrics();
         UNIT_ASSERT_VALUES_EQUAL(scannedDatabase.remaining_bytes(), expected);
+        UNIT_ASSERT_VALUES_EQUAL(scannedDatabase.copy_estimate().remaining_bytes(), expected);
         UNIT_ASSERT_VALUES_EQUAL(scannedDatabase.copy_bytes_per_second(), 0);
         UNIT_ASSERT(scanned.HasBridgeSyncLastProgressTimestamp());
         const ui64 scanProgress = scanned.GetBridgeSyncLastProgressTimestamp();
@@ -772,12 +794,6 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
         UNIT_ASSERT(lastTargetProgress);
         UNIT_ASSERT_GT(lastTargetProgress->GetScannedItems(), 0);
         const auto scanReport = *lastTargetProgress;
-        auto sendProgress = [&](const auto& progress) {
-            auto update = std::make_unique<TEvBlobStorage::TEvControllerUpdateSyncerState>();
-            update->Record.AddSyncers()->CopyFrom(progress);
-            runtime->Send(IEventHandle::Create(progressRecipient, progressSender, update.release()),
-                env.Settings.ControllerNodeId);
-        };
         env.Sim(TDuration::Seconds(11));
         sendProgress(scanReport);
         UNIT_ASSERT_VALUES_EQUAL(checkRemaining(expected).GetBridgeSyncLastProgressTimestamp(), scanProgress);
@@ -790,6 +806,19 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
         UNIT_ASSERT_VALUES_EQUAL(checkRemaining(expected).GetBridgeSyncLastProgressTimestamp(), scanProgress);
         sendProgress(scanReport);
         UNIT_ASSERT_VALUES_EQUAL(checkRemaining(expected).GetBridgeSyncLastProgressTimestamp(), scanProgress);
+
+        for (ui32 i = 0; i < 2; ++i) {
+            auto put = std::move(heldPuts.back());
+            heldPuts.pop_back();
+            releaseOne(put);
+            env.Sim(TDuration::Seconds(11));
+        }
+        const auto copying = databaseMetrics();
+        UNIT_ASSERT_VALUES_EQUAL(copying.copy_estimate().nodes_size(), 1);
+        const auto& node = copying.copy_estimate().nodes().begin()->second;
+        UNIT_ASSERT_GT(node.bytes_per_second(), 0);
+        UNIT_ASSERT_GT(node.remaining_bytes(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(node.remaining_bytes(), copying.remaining_bytes());
 
         // the data has been copied, but the stage hasn't finished yet
         mark("copying");

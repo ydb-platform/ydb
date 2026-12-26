@@ -5943,6 +5943,68 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
         CheckObjectOwnerIsSystem(testEnv.GetDriver(), topic, alwaysSetSystemOwner);
     }
 
+    void TestSecretBackupRestore(bool alwaysSetSystemOwner) {
+        TS3TestEnv testEnv(alwaysSetSystemOwner);
+        auto& runtime = *testEnv.GetServer().GetRuntime();
+        auto& appData = runtime.GetAppData();
+        appData.FeatureFlags.SetEnableSchemaSecrets(/* value */ true);
+        appData.FeatureFlags.SetEnablePermissionsExport(/* value */ true);
+        auto& controls = appData.Icb->BackupControls.S3Controls;
+        NKikimr::TControlBoard::SetValue(1, controls.EnableSecretsExport);
+        NKikimr::TControlBoard::SetValue(1, controls.EnableSecretsImport);
+
+        const auto& driver = testEnv.GetDriver();
+        auto& session = testEnv.GetQuerySession();
+        TSchemeClient schemeClient(driver);
+        NExport::TExportClient exportClient(driver);
+        NOperation::TOperationClient operationClient(driver);
+        const TString path = "/Root/secret";
+        const TPermissions grant("reader@builtin", {"ydb.granular.select_row"});
+        ExecuteQuery(session, "CREATE SECRET `/Root/secret` WITH (value = 'backup-test-value');", /* isDDL */ true);
+        const auto modified = schemeClient.ModifyPermissions(path, TModifyPermissionsSettings()
+            .AddGrantPermissions(grant)
+            .AddInterruptInheritance(/* value */ true)).ExtractValueSync();
+        UNIT_ASSERT_C(modified.IsSuccess(), modified.GetIssues());
+        const auto original = schemeClient.DescribePath(path, TDescribePathSettings{}).ExtractValueSync();
+        UNIT_ASSERT_C(original.IsSuccess(), original.GetIssues());
+
+        const auto exported = exportClient.ExportToS3(NExport::TExportToS3Settings()
+            .Endpoint(Sprintf("localhost:%u", testEnv.GetS3Port()))
+            .Scheme(ES3Scheme::HTTP)
+            .Bucket("test_bucket")
+            .AccessKey("test_key")
+            .SecretKey("test_secret")
+            .AppendItem({.Src = path, .Dst = "secret"})).ExtractValueSync();
+        UNIT_ASSERT_C(exported.Status().IsSuccess(), exported.Status().GetIssues());
+        UNIT_ASSERT(WaitForOperation<NExport::TExportToS3Response>(
+            operationClient, exported.Id(), /* retries */ 10, TDuration::MilliSeconds(100)));
+        ExecuteQuery(session, "DROP SECRET `/Root/secret`;", /* isDDL */ true);
+        CreateRestoreLambda(driver, testEnv.GetS3Port(), {"secret"}, "/Root")();
+
+        const auto restored = schemeClient.DescribePath(path, TDescribePathSettings{}).ExtractValueSync();
+        UNIT_ASSERT_C(restored.IsSuccess(), restored.GetIssues());
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetEntry().Type, ESchemeEntryType::Secret);
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetEntry().Owner, original.GetEntry().Owner);
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetEntry().InterruptInheritance, original.GetEntry().InterruptInheritance);
+        UNIT_ASSERT(AnyOf(restored.GetEntry().Permissions, [&](const auto& permissions) {
+            return permissions.Subject == grant.Subject && permissions.PermissionNames == grant.PermissionNames;
+        }));
+        CheckObjectOwnerIsSystem(driver, path, alwaysSetSystemOwner);
+
+        const auto edge = runtime.AllocateEdgeActor();
+        auto request = MakeHolder<NKikimr::TEvTxUserProxy::TEvNavigate>();
+        request->Record.SetDatabaseName("/Root");
+        auto& describe = *request->Record.MutableDescribePath();
+        describe.SetPath(path);
+        describe.MutableOptions()->SetReturnSecretValue(/* value */ true);
+        runtime.Send(new NActors::IEventHandle(NKikimr::MakeTxProxyID(), edge, request.Release()));
+        auto response = runtime.GrabEdgeEventRethrow<NKikimr::NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(
+            edge, TDuration::Seconds(10));
+        const auto& result = response->Get()->GetRecord();
+        UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrScheme::StatusSuccess);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetPathDescription().GetSecretDescription().GetValue(), "backup-test-value");
+    }
+
     Y_UNIT_TEST_ALL_PROTO_ENUM_VALUES_WITH_FLAG(TestAllSchemeObjectTypes, NKikimrSchemeOp::EPathType, AlwaysSetSystemOwner) {
         using namespace NKikimrSchemeOp;
 
@@ -6003,7 +6065,8 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
             case EPathTypeColumnTable:
                 break; // https://github.com/ydb-platform/ydb/issues/10459
             case EPathTypeSecret:
-                break; // TODO(yurikiselev): Support backups [issue:23489]
+                TestSecretBackupRestore(AlwaysSetSystemOwner);
+                break;
             case EPathTypeInvalid:
             case EPathTypeBackupCollection:
             case EPathTypeBlobDepot:

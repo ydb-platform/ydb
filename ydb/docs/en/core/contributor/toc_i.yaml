@@ -40,6 +40,8 @@ items:
     items:
     - name: NodeWarden
       href: distributed-storage/node-warden.md
+    - name: Tablet Deletion Garbage Collection
+      href: distributed-storage/tablet-deletion.md
     - name: Direct Block Groups
       href: distributed-storage/direct-block-groups.md
     - name: DDisk

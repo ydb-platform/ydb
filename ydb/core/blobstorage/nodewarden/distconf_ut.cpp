@@ -1,5 +1,6 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 
+#include <ydb/core/base/bridge.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/base/nameservice.h>
 #include <ydb/core/base/tabletid.h>
@@ -22,6 +23,7 @@
 #include <ydb/core/blobstorage/nodewarden/distconf.h>
 #include <ydb/core/blobstorage/nodewarden/distconf_quorum.h>
 
+#include <algorithm>
 #include <array>
 
 namespace NKikimr {
@@ -224,6 +226,53 @@ namespace {
     };
 
 } // anonymous namespace
+
+Y_UNIT_TEST_SUITE(TDistconfBridgeHistory) {
+    Y_UNIT_TEST(KeepCommittedStatesDuringRejoin) {
+        using TState = NKikimrBridge::TClusterState;
+        using TKeeper = NStorage::TDistributedConfigKeeper;
+        NKikimrBlobStorage::TStorageConfig config;
+        config.MutableClusterState()->AddPerPileState(TState::SYNCHRONIZED);
+        config.MutableClusterState()->AddPerPileState(TState::SYNCHRONIZED);
+
+        auto advance = [&](TState::EPileState state) {
+            if (config.GetGeneration()) {
+                auto prev = config;
+                prev.ClearPrevConfig();
+                config.MutablePrevConfig()->CopyFrom(prev);
+            }
+            config.SetGeneration(config.GetGeneration() + 1);
+            config.MutableClusterState()->SetPerPileState(1, state);
+            UNIT_ASSERT(!TKeeper::UpdateClusterStateGeneration(&config));
+            UNIT_ASSERT(!TKeeper::TrimHistoryEntries(&config));
+        };
+        auto hasState = [&](const TState& state) {
+            const auto& history = config.GetClusterStateDetails().GetUnsyncedHistory();
+            return std::ranges::any_of(history, [&](const auto& entry) {
+                return NBridge::IsSameClusterState(entry.GetClusterState(), state);
+            });
+        };
+
+        advance(TState::SYNCHRONIZED);
+        advance(TState::DISCONNECTED);
+        const auto disconnected = config.GetClusterState();
+        advance(TState::NOT_SYNCHRONIZED_1);
+        const auto rejoining = config.GetClusterState();
+        advance(TState::NOT_SYNCHRONIZED_2);
+        UNIT_ASSERT(hasState(disconnected));
+        UNIT_ASSERT(hasState(rejoining));
+
+        const auto joined = config.GetClusterState();
+        advance(TState::SYNCHRONIZED);
+        UNIT_ASSERT(hasState(joined));
+        UNIT_ASSERT(!hasState(rejoining));
+
+        const auto synced = config.GetClusterState();
+        advance(TState::SYNCHRONIZED);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetClusterStateDetails().GetUnsyncedHistory().size(), 1);
+        UNIT_ASSERT(hasState(synced));
+    }
+}
 
 Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
     NKikimrBlobStorage::TStorageConfig MakeStorageConfig(ui32 nodeCount, ui64 generation = 1,

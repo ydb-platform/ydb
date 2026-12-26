@@ -323,11 +323,22 @@ class PileInstance:
                 return
             operation_id = snapshot.pending_pile_operation["operation_id"]
 
+            topology_replaced = False
+
             def observe() -> None:
+                nonlocal topology_replaced
                 if result.done():
                     return
                 if epoch != self._reset_epoch:
                     result.set_result(Outcome(error=MockError(model.INTERNAL_ERROR, "mock: operation interrupted by reset")))
+                    return
+                # Dropping bridge mode clears the pending operation without a BSC result.
+                # Keep waiting for reset or reconversion, but never use the new registry as proof of completion.
+                if not self.state.bridged:
+                    topology_replaced = True
+                    return
+                if topology_replaced:
+                    result.set_result(Outcome(error=MockError(model.INTERNAL_ERROR, "mock: pile topology replaced")))
                     return
                 outcome = self._lifecycle_result(kind, name, operation_id)
                 if outcome is not None:
@@ -367,7 +378,7 @@ class PileInstance:
         stored = state.stored(self.names.index(name))
         finished = (registered and stored != Stored.INACTIVE if kind == "add"
                     else not registered or stored == Stored.INACTIVE)
-        if state.bridged and finished:
+        if finished:
             return Outcome(state=state.copy())
         return None
 

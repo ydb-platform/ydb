@@ -420,6 +420,31 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         await self.gates(cluster, release=["add"])
         await wait_until(lambda: cluster.inst("pile1").state.pending_pile_operation is None)
 
+    async def test_reconversion_does_not_complete_a_delayed_remove(self):
+        cluster = await self.make()
+        label = cluster.label("pile1")
+        stub = cluster.bridge(label)
+        req = bridge.UpdateClusterStateRequest()
+        req.updates.add(pile_name="pile2", state=model.PUB_DISCONNECTED)
+        self.assertEqual((await stub.UpdateClusterState(req, timeout=3)).operation.status, model.SUCCESS)
+        await self.gates(cluster, hold=["remove"])
+        gate = {"label": label, "method": "/Ydb.Bridge.V1.BridgeService/RemovePile", "stage": "after_commit"}
+        await self.control(cluster, "/failpoints", gate)
+        removed = stub.RemovePile(bridge.RemovePileRequest(pile_name="pile2"), timeout=10)
+        try:
+            await wait_until(lambda: cluster.procs["pile1"].runtimes[0].failpoints_json()[0]["hits"] == 1)
+            self.assertEqual(cluster.inst("pile1").state.pending_pile_operation["kind"], "REMOVE")
+            await self.control(cluster, "/topology", {"configured_piles": ["pile1"], "bridged": False})
+            converted = await stub.ConvertToBridge(bridge.ConvertToBridgeRequest(), timeout=3)
+            self.assertEqual(converted.operation.status, model.SUCCESS, converted.operation.issues)
+            await self.control(cluster, "/reset-prepare", {})
+            await self.control(cluster, "/reset-cancel", {})
+        finally:
+            await self.control(cluster, "/failpoints", dict(gate, action="release"))
+        result = (await removed).operation
+        self.assertEqual(result.status, model.INTERNAL_ERROR)
+        self.assertIn("topology replaced", result.issues[0].message)
+
     async def test_pending_disappearance_without_postcondition_is_not_success(self):
         cluster = await self.make(initial={"configured_piles": ["pile1"]})
         await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2"]})

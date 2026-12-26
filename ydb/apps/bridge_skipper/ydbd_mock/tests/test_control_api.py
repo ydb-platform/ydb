@@ -259,6 +259,8 @@ class ReplicaOverrideTest(ApiCase):
             ({"states": {"pile2": "BOGUS"}}, 400),
             ({"states": ["pile2"]}, 400),
             ({"generation": -1}, 400),
+            ({"generation": 0}, 400),
+            ({"generation": True}, 400),
             ({"generation": "x"}, 400),
             ({"states": {"pile1": "SYNCHRONIZED"}}, 400),  # no primary left
             ({"states": {"pile2": "PRIMARY"}}, 400),       # two primaries

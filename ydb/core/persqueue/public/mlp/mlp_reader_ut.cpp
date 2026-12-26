@@ -89,6 +89,54 @@ Y_UNIT_TEST_SUITE(TMLPReaderTests) {
         UNIT_ASSERT_LE_C(response->WaitDuration, waitDurationMajor, LabeledOutput(response->WaitDuration, waitDurationMajor));
     }
 
+    Y_UNIT_TEST(LoadAwareBalancingPrefersPartitionWithReadyMessages) {
+        auto setup = CreateSetup();
+        auto& runtime = setup->GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableMLPLoadAwareReadBalancing(true);
+
+        CreateTopic(setup, "/Root/topic1", "mlp-consumer", 2);
+
+        auto read = [&]() {
+            CreateReaderActor(runtime, {
+                .DatabasePath = "/Root",
+                .TopicName = "/Root/topic1",
+                .Consumer = "mlp-consumer",
+                .WaitTime = TDuration::Seconds(0),
+                .ProcessingTimeout = TDuration::Minutes(10),
+                .MaxNumberOfMessage = 1,
+            });
+            return GetReadResponse(runtime, TDuration::Seconds(10));
+        };
+
+        // The only message of partition 0 is locked. The partition still takes part in balancing,
+        // since the message is not committed, but there is nothing to read from it.
+        setup->Write("/Root/topic1", "locked", 0);
+        for (size_t i = 0; ; ++i) {
+            UNIT_ASSERT_C(i < 50, "Failed to lock the message");
+            if (read()->Messages.size() == 1) {
+                break;
+            }
+            Sleep(TDuration::MilliSeconds(200));
+        }
+
+        WriteMany(setup, "/Root/topic1", 1, 100, 50);
+        // Wait until both partitions report their load.
+        Sleep(TDuration::Seconds(4));
+
+        // Round-robin would send half of the requests to partition 0.
+        size_t empty = 0;
+        for (size_t i = 0; i < 20; ++i) {
+            auto response = read();
+            if (response->Messages.empty()) {
+                ++empty;
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(response->Messages[0].MessageId.PartitionId, 1);
+            }
+        }
+        // Every tenth request may check the partition without ready messages.
+        UNIT_ASSERT_LE_C(empty, 2, empty);
+    }
+
     Y_UNIT_TEST(TopicWithData) {
         auto setup = CreateSetup();
 

@@ -3291,6 +3291,65 @@ Y_UNIT_TEST_QUAD(SelectWithFulltextMatchShorterThanMinNgram, RELEVANCE, UTF8) {
     }
 }
 
+Y_UNIT_TEST(CompactPostingIntersection) {
+    const auto oldMaxSegment = NDataShard::gFulltextMaxSegment;
+    const auto oldRead = GetDefaultReadSettings();
+    const auto oldAck = GetDefaultReadAckSettings();
+    Y_DEFER {
+        NDataShard::gFulltextMaxSegment = oldMaxSegment;
+        SetDefaultReadSettings(oldRead->Record);
+        SetDefaultReadAckSettings(oldAck->Record);
+    };
+    NDataShard::gFulltextMaxSegment = 2;
+    auto kikimr = KikimrWithCompact(true);
+    auto db = kikimr.GetQueryClient();
+    CreateTexts(db, true);
+    auto upsert = db.ExecuteQuery(R"sql(
+        UPSERT INTO `/Root/Texts` (Key, Text) VALUES
+            (1, "cobalt"), (2, "amber"), (3, "cobalt amber"), (4, "cob oba bal alt");
+        $tail = ListMap(ListFromRange(5ul, 133ul), ($key) -> (
+            AsStruct($key AS Key, "cob"u AS Text)));
+        UPSERT INTO `/Root/Texts` SELECT * FROM AS_TABLE($tail);
+    )sql", NQuery::TTxControl::NoTx()).ExtractValueSync();
+    UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
+    AddIndexNGram(db);
+    SetDefaultIteratorQuotaSettings(1, 1024);
+
+    const auto query = [&](const std::string& pattern) {
+        auto result = db.ExecuteQuery(R"sql(
+            DECLARE $pattern AS String;
+            SELECT Key FROM Texts VIEW fulltext_idx WHERE Text LIKE $pattern ORDER BY Key;
+        )sql", NQuery::TTxControl::NoTx(), FulltextPatternParams(pattern), NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic))
+            .ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        return result;
+    };
+    const auto postingRows = [](const auto& result) {
+        const TString postingTable = TStringBuilder() << "/Root/Texts/fulltext_idx/" << NTableIndex::ImplTable;
+        ui64 rows = 0;
+        for (const auto& phase : TProtoAccessor::GetProto(*result.GetStats()).query_phases()) {
+            for (const auto& access : phase.table_access()) {
+                if (access.name() == postingTable) {
+                    rows += access.reads().rows();
+                }
+            }
+        }
+        return rows;
+    };
+    const auto common = query("%cob%");
+    UNIT_ASSERT_VALUES_EQUAL(common.GetResultSet(0).RowsCount(), 131);
+    UNIT_ASSERT_GT(postingRows(common), 5);
+
+    // A missing or short required gram ends a LIKE intersection before its long "cob" posting.
+    const auto missingAnd = query("%cob%qzx%");
+    UNIT_ASSERT_VALUES_EQUAL(missingAnd.GetResultSet(0).RowsCount(), 0);
+    UNIT_ASSERT_LE(postingRows(missingAnd), 1);
+    const auto shortAnd = query("%cob%alt%");
+    CompareYson("[[[1u]];[[3u]];[[4u]]]", FormatResultSetYson(shortAnd.GetResultSet(0)));
+    // Each gram needs two segments through key 4, plus a possible final read.
+    UNIT_ASSERT_LE(postingRows(shortAnd), 5);
+}
+
 Y_UNIT_TEST(NgramScanFallback) {
     auto kikimr = KikimrWithCompact(true);
     auto db = kikimr.GetQueryClient();

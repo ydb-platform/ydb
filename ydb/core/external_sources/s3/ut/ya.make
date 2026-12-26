@@ -3,7 +3,7 @@ UNITTEST_FOR(ydb/core/external_sources/s3)
 NO_CHECK_IMPORTS()
 
 DATA(arcadia/ydb/core/external_sources/s3/ut/docker-compose.yml)
-ENV(COMPOSE_PROJECT_NAME=s3)
+ENV(COMPOSE_PROJECT_NAME=externals3)
 ENV(TZ="UTC+13")
 
 IF (AUTOCHECK) 

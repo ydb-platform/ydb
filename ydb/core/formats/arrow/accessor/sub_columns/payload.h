@@ -64,6 +64,10 @@ public:
     const TPayloadRange& GetValuesRange() const {
         return ValuesRange;
     }
+
+    TPayloadRange GetBodyRange() const {
+        return { RecordIndicesRange.Offset, ValuesRange.Offset - RecordIndicesRange.Offset + ValuesRange.Size };
+    }
 };
 
 }

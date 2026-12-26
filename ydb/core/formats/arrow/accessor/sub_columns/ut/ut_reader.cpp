@@ -3,6 +3,7 @@
 #include <ydb/core/formats/arrow/accessor/sub_columns/constructor.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/dense_encoding/constructors.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/direct_builder.h>
+#include <ydb/core/formats/arrow/accessor/sub_columns/partial.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/ut_common/ut_helpers.h>
 #include <ydb/core/formats/arrow/serializer/abstract.h>
 
@@ -147,6 +148,29 @@ struct TReaderFixture {
         return std::make_shared<TSubColumnsAccessorData>(Metadata)->WithPathNames(Names);
     }
 
+    std::shared_ptr<TSubColumnsPartialArray> BuildPartial() const {
+        auto layout = NV2::TReadLayout::Build(ResolvedMetadata(), Blob.size());
+        UNIT_ASSERT_C(layout.IsSuccess(), layout.GetErrorMessage());
+        return std::make_shared<TSubColumnsPartialArray>(
+            std::make_shared<const NV2::TReadLayout>(layout.DetachResult()), Rows, arrow::binary(), TSettings());
+    }
+
+    TString LoadColumnHeader(TSubColumnsPartialArray& partial, const ui32 index) const {
+        const auto& range = partial.GetReadLayout().GetColumnReadRange(index);
+        const TString payload = Blob.substr(range.Offset, range.Size);
+        UNIT_ASSERT(partial.InitColumnHeader(index, payload).IsSuccess());
+        const auto& body = partial.GetColumnPayloadHeader(index)->GetBodyRange();
+        return payload.substr(body.Offset, body.Size);
+    }
+
+    TString LoadOthersHeader(TSubColumnsPartialArray& partial) const {
+        const auto& range = *partial.GetReadLayout().GetOthersReadRange();
+        const TString payload = Blob.substr(range.Offset, range.Size);
+        UNIT_ASSERT(partial.InitOthersHeader(payload).IsSuccess());
+        const auto& body = partial.GetOthersPayloadHeader()->GetBodyRange();
+        return payload.substr(body.Offset, body.Size);
+    }
+
     std::shared_ptr<TSubColumnsArray> Read(const TSettings& settings = TSettings()) const {
         auto result = TConstructor(settings).DeserializeFromString(Blob, Context(ResolvedMetadata()));
         UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
@@ -155,6 +179,24 @@ struct TReaderFixture {
         return array;
     }
 };
+
+void CheckPartialValues(
+    const TSubColumnsPartialArray& partial, const TStringBuf path, const std::initializer_list<std::optional<TString>>& expected) {
+    auto parsed = ParseJsonPath(path);
+    UNIT_ASSERT(parsed.IsSuccess());
+    auto accessor = partial.GetPathAccessor(parsed.GetResult(), partial.GetRecordsCount());
+    UNIT_ASSERT_C(accessor.IsSuccess(), accessor.GetErrorMessage());
+    auto it = expected.begin();
+    accessor.GetResult()->VisitValues([&](const std::optional<TStringBuf>& value) {
+        UNIT_ASSERT(it != expected.end());
+        UNIT_ASSERT_VALUES_EQUAL(value.has_value(), it->has_value());
+        if (value) {
+            UNIT_ASSERT_VALUES_EQUAL(*value, **it);
+        }
+        ++it;
+    });
+    UNIT_ASSERT(it == expected.end());
+}
 
 }
 
@@ -261,6 +303,85 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Reader) {
             fixture.AddOthers({ R"("a")" }, triples);
             UNIT_ASSERT(TConstructor().DeserializeFromString(fixture.Blob, fixture.Context(fixture.ResolvedMetadata())).IsFail());
         }
+    }
+
+    Y_UNIT_TEST(PartialBodiesLoadSelectedCodecsAndOthersIndependently) {
+        for (const auto& [encoding, dense] : std::vector<std::pair<TEncoding, ui32>>{ { TEncoding::Array, 0 }, { TEncoding::Array, 1 },
+                 { TEncoding::SparsedArray, 0 }, { TEncoding::Dictionary, 0 }, { TEncoding::Dictionary, 1 } }) {
+            TReaderFixture fixture;
+            fixture.AddKey(R"("selected")", EValueType::String, encoding, dense, { { 0, R"("x")" }, { 2, R"("x")" } });
+            fixture.AddKey(R"("pending")", EValueType::Double, TEncoding::Array, 0, { { 1, "4" } });
+            fixture.AddOthers({ R"("z")", R"("a")" }, { { 0, 0, "1" }, { 2, 1, "2" } });
+            auto partial = fixture.BuildPartial();
+            const auto body = fixture.LoadColumnHeader(*partial, 0);
+            UNIT_ASSERT(partial->InitColumnBody(0, body, fixture.Context()).IsSuccess());
+            UNIT_ASSERT(!partial->NeedFetch(R"("selected")"));
+            UNIT_ASSERT(partial->NeedFetch(R"("pending")"));
+            UNIT_ASSERT(partial->NeedFetch(R"("z")"));
+            CheckPartialValues(*partial, "$.selected", { "x", std::nullopt, "x" });
+            const auto othersBody = fixture.LoadOthersHeader(*partial);
+            UNIT_ASSERT(partial->InitOthersBody(othersBody, fixture.Context()).IsSuccess());
+            UNIT_ASSERT(partial->HasOthers());
+            UNIT_ASSERT(!partial->NeedFetch(R"("z")"));
+            UNIT_ASSERT(partial->NeedFetch(R"("pending")"));
+            CheckPartialValues(*partial, "$.z", { "1", std::nullopt, std::nullopt });
+            CheckPartialValues(*partial, "$.a", { std::nullopt, std::nullopt, "2" });
+        }
+    }
+
+    Y_UNIT_TEST(LateBodiesApplyOriginalFilterAndRemapOthers) {
+        TReaderFixture fixture;
+        fixture.AddKey(R"("s")", EValueType::String, TEncoding::Dictionary, 1, { { 0, R"("a")" }, { 1, R"("b")" }, { 2, R"("c")" } });
+        fixture.AddOthers({ R"("z")", R"("a")" }, { { 0, 1, "7" }, { 1, 0, "8" }, { 2, 0, "9" } });
+        const auto source = fixture.BuildPartial();
+        auto filter = std::make_shared<TColumnFilter>(TColumnFilter::BuildAllowFilter());
+        filter->Add(false, 1);
+        filter->Add(true, 2);
+        auto partial = std::dynamic_pointer_cast<TSubColumnsPartialArray>(filter->Apply(source));
+        UNIT_ASSERT(partial);
+        UNIT_ASSERT_VALUES_EQUAL(partial->GetRecordsCount(), 2);
+        const auto body = fixture.LoadColumnHeader(*partial, 0);
+        const auto othersBody = fixture.LoadOthersHeader(*partial);
+        UNIT_ASSERT(partial->InitColumnBody(0, body, fixture.Context()).IsFail());
+        UNIT_ASSERT(partial->NeedFetch(R"("s")"));
+        UNIT_ASSERT(partial->InitOthersBody(othersBody, fixture.Context()).IsFail());
+        UNIT_ASSERT(!partial->HasOthers());
+        UNIT_ASSERT(partial->InitColumnBody(0, body, fixture.Context(), filter).IsSuccess());
+        UNIT_ASSERT(partial->InitOthersBody(othersBody, fixture.Context(), filter).IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(partial->GetColumnPayloadHeader(0)->GetProto().GetRecordsCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(partial->GetOthersPayloadHeader()->GetProto().GetRecordsCount(), 3);
+        UNIT_ASSERT(!partial->NeedFetch(R"("a")"));
+        CheckPartialValues(*partial, "$.s", { "b", "c" });
+        CheckPartialValues(*partial, "$.z", { "8", "9" });
+        CheckPartialValues(*partial, "$.a", { std::nullopt, std::nullopt });
+        UNIT_ASSERT(source->NeedFetch(R"("s")"));
+        UNIT_ASSERT(!source->HasOthers());
+    }
+
+    Y_UNIT_TEST(InvalidBodiesAndContextLeaveStateUnchanged) {
+        TReaderFixture fixture;
+        fixture.AddKey(R"("s")", EValueType::String, TEncoding::Array, 0, { { 0, R"("a")" }, { 2, R"("b")" } });
+        fixture.AddOthers({ R"("z")" }, { { 0, 0, "1" }, { 2, 0, "2" } });
+        auto partial = fixture.BuildPartial();
+        const auto body = fixture.LoadColumnHeader(*partial, 0);
+        const auto othersBody = fixture.LoadOthersHeader(*partial);
+        const auto wrongRows = fixture.Context().GetSubset(2);
+        UNIT_ASSERT(partial->InitColumnBody(0, body.substr(0, body.size() - 1), fixture.Context()).IsFail());
+        UNIT_ASSERT(partial->InitColumnBody(0, body, wrongRows).IsFail());
+        UNIT_ASSERT(partial->NeedFetch(R"("s")"));
+        UNIT_ASSERT(partial->InitOthersBody(othersBody.substr(0, othersBody.size() - 1), fixture.Context()).IsFail());
+        UNIT_ASSERT(partial->InitOthersBody(othersBody, wrongRows).IsFail());
+        UNIT_ASSERT(!partial->HasOthers());
+        UNIT_ASSERT(partial->NeedFetch(R"("z")"));
+        UNIT_ASSERT(partial->InitColumnBody(0, body, fixture.Context()).IsSuccess());
+        UNIT_ASSERT(partial->InitColumnBody(0, body, fixture.Context()).IsFail());
+        UNIT_ASSERT(!partial->NeedFetch(R"("s")"));
+        CheckPartialValues(*partial, "$.s", { "a", std::nullopt, "b" });
+        UNIT_ASSERT(partial->InitOthersBody(othersBody, fixture.Context()).IsSuccess());
+        UNIT_ASSERT(partial->InitOthersBody(othersBody, fixture.Context()).IsFail());
+        UNIT_ASSERT(partial->HasOthers());
+        UNIT_ASSERT(!partial->NeedFetch(R"("z")"));
+        CheckPartialValues(*partial, "$.z", { "1", std::nullopt, "2" });
     }
 }
 

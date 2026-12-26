@@ -1,5 +1,6 @@
 #include "constructor.h"
 #include "partial.h"
+#include "reader.h"
 
 #include <ydb/library/conclusion/verify/verify.h>
 
@@ -108,6 +109,70 @@ TConclusionStatus TSubColumnsPartialArray::InitOthersHeader(const TStringBuf pre
         return header;
     }
     state.OthersHeader = header.DetachResult();
+    return TConclusionStatus::Success();
+}
+
+TConclusionStatus TSubColumnsPartialArray::ValidateV2BodyContext(
+    const TChunkConstructionData& externalInfo, const std::shared_ptr<TColumnFilter>& applyFilter) const {
+    YDB_LOG_VERIFY_OR_THROW(IsSubColumnsV2());
+    const ui32 sourceRecordsCount = std::get<TV2State>(ReadState).SourceRecordsCount;
+    if (externalInfo.GetRecordsCount() != sourceRecordsCount) {
+        return TConclusionStatus::Fail("SubColumns V2 body context does not match source rows count");
+    }
+    ui32 recordsCount = sourceRecordsCount;
+    if (applyFilter) {
+        if (const auto count = applyFilter->GetRecordsCount(); count && *count != sourceRecordsCount) {
+            return TConclusionStatus::Fail("SubColumns V2 body filter does not match source rows count");
+        }
+        recordsCount = applyFilter->GetFilteredCount().value_or(sourceRecordsCount);
+    }
+    if (recordsCount != GetRecordsCount()) {
+        return TConclusionStatus::Fail("SubColumns V2 body filter does not match accessor rows count");
+    }
+    return TConclusionStatus::Success();
+}
+
+TConclusionStatus TSubColumnsPartialArray::InitColumnBody(
+    const ui32 index, const TString& body, const TChunkConstructionData& externalInfo, const std::shared_ptr<TColumnFilter>& applyFilter) {
+    const auto* header = GetColumnPayloadHeader(index);
+    if (!header || PartialColumnsData.HasColumn(index)) {
+        return TConclusionStatus::Fail("SubColumns V2 key header is not loaded or body is already loaded");
+    }
+    auto status = ValidateV2BodyContext(externalInfo, applyFilter);
+    if (status.IsFail()) {
+        return status;
+    }
+    auto result = NSubColumns::NV2::DeserializeColumnBody(body, *header, externalInfo);
+    if (result.IsFail()) {
+        return result;
+    }
+    auto array = result.DetachResult();
+    if (applyFilter) {
+        array = applyFilter->Apply(array);
+    }
+    AddColumn(index, array);
+    return TConclusionStatus::Success();
+}
+
+TConclusionStatus TSubColumnsPartialArray::InitOthersBody(
+    const TString& body, const TChunkConstructionData& externalInfo, const std::shared_ptr<TColumnFilter>& applyFilter) {
+    const auto* header = GetOthersPayloadHeader();
+    if (!header || OthersData) {
+        return TConclusionStatus::Fail("SubColumns V2 others header is not loaded or body is already loaded");
+    }
+    auto status = ValidateV2BodyContext(externalInfo, applyFilter);
+    if (status.IsFail()) {
+        return status;
+    }
+    auto result = NSubColumns::NV2::DeserializeOthersBody(body, *header, GetReadLayout().GetPathNames().OtherPaths, externalInfo);
+    if (result.IsFail()) {
+        return result;
+    }
+    auto others = result.DetachResult();
+    if (applyFilter) {
+        others = others.ApplyFilter(*applyFilter, Settings);
+    }
+    AddOthers(std::move(others));
     return TConclusionStatus::Success();
 }
 

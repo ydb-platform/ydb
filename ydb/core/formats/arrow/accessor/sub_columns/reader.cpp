@@ -7,29 +7,50 @@
 
 #include <algorithm>
 #include <iterator>
-#include <limits>
 #include <map>
 #include <numeric>
 #include <utility>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns::NV2 {
-namespace {
 
-TConclusion<TOthersData> ReadOthers(
-    const TStringBuf data, const std::vector<std::shared_ptr<const TString>>& paths, const TChunkConstructionData& externalInfo) {
-    if (data.size() > std::numeric_limits<ui32>::max()) {
-        return TConclusionStatus::Fail("SubColumns V2 others payload exceeds maximum size");
+TConclusion<std::shared_ptr<IChunkedArray>> DeserializeColumnBody(
+    const TString& body, const TSubColumnPayloadHeader& header, const TChunkConstructionData& externalInfo) {
+    if (body.size() != header.GetBodyRange().Size) {
+        return TConclusionStatus::Fail("SubColumns V2 key body size does not match header");
     }
-    auto header = TOthersPayloadHeader::ReadHeader(data, data.size(), externalInfo.GetRecordsCount(), paths.size());
-    if (header.IsFail()) {
-        return header;
+    if (header.GetProto().GetRecordsCount() > externalInfo.GetRecordsCount()) {
+        return TConclusionStatus::Fail("SubColumns V2 path records count exceeds chunk rows count");
     }
-    const auto& proto = header->GetProto();
-    const TPayloadRange ranges[] = { header->GetRecordIndicesRange(), header->GetKeysRange(), header->GetValuesRange() };
+    const TChunkConstructionData context(externalInfo.GetRecordsCount(), nullptr,
+        GetArrowTypeForValueType(static_cast<EValueType>(header.GetProto().GetValueType())), externalInfo.GetDefaultSerializer(), std::nullopt,
+        header.BuildAdditionalAccessorData());
+    auto array = header.BuildAccessorConstructor().DeserializeFromString(body, context);
+    if (array.IsFail()) {
+        return array;
+    }
+    if ((*array)->GetRecordsCount() != externalInfo.GetRecordsCount() ||
+        (*array)->GetNullsCount() != externalInfo.GetRecordsCount() - header.GetProto().GetRecordsCount()) {
+        return TConclusionStatus::Fail("SubColumns V2 key values do not match records count");
+    }
+    return array;
+}
+
+TConclusion<TOthersData> DeserializeOthersBody(const TStringBuf body, const TOthersPayloadHeader& header,
+    const std::vector<std::shared_ptr<const TString>>& paths, const TChunkConstructionData& externalInfo) {
+    const auto bodyRange = header.GetBodyRange();
+    if (body.size() != bodyRange.Size) {
+        return TConclusionStatus::Fail("SubColumns V2 others body size does not match header");
+    }
+    const auto& proto = header.GetProto();
+    if (paths.size() != static_cast<size_t>(proto.GetPathStats().size())) {
+        return TConclusionStatus::Fail("SubColumns V2 others statistics count does not match paths count");
+    }
+    const TPayloadRange ranges[] = { header.GetRecordIndicesRange(), header.GetKeysRange(), header.GetValuesRange() };
     arrow::ArrayVector arrays;
     for (ui32 i = 0; i < std::size(ranges); ++i) {
         auto schema = arrow::schema({ arrow::field("val", TOthersData::GetSchema()->field(i)->type()) });
-        auto batch = externalInfo.GetDefaultSerializer()->Deserialize(TString(data.data() + ranges[i].Offset, ranges[i].Size), schema);
+        auto batch = externalInfo.GetDefaultSerializer()->Deserialize(
+            TString(body.data() + (ranges[i].Offset - bodyRange.Offset), ranges[i].Size), schema);
         if (!batch.ok()) {
             return TConclusionStatus::Fail(TStringBuilder() << "Cannot read SubColumns V2 others array: " << batch.status().ToString());
         }
@@ -110,8 +131,6 @@ TConclusion<TOthersData> ReadOthers(
     return builder.Finish(TOthersData::TFinishContext(stats));
 }
 
-}
-
 TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(const TString& data, const TChunkConstructionData& externalInfo,
     std::shared_ptr<const TSubColumnsAccessorData> metadata, const TSettings& settings) {
     auto layout = TReadLayout::Build(std::move(metadata), data.size());
@@ -134,16 +153,9 @@ TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(const TString& data, con
             return header;
         }
         const auto& body = header->GetBodyRange();
-        const TChunkConstructionData context(externalInfo.GetRecordsCount(), nullptr,
-            GetArrowTypeForValueType(static_cast<EValueType>(header->GetProto().GetValueType())), externalInfo.GetDefaultSerializer(),
-            std::nullopt, header->BuildAdditionalAccessorData());
-        auto array = header->BuildAccessorConstructor().DeserializeFromString(TString(payload.data() + body.Offset, body.Size), context);
+        auto array = DeserializeColumnBody(TString(payload.data() + body.Offset, body.Size), *header, externalInfo);
         if (array.IsFail()) {
             return array;
-        }
-        if ((*array)->GetRecordsCount() != externalInfo.GetRecordsCount() ||
-            (*array)->GetNullsCount() != externalInfo.GetRecordsCount() - header->GetProto().GetRecordsCount()) {
-            return TConclusionStatus::Fail("SubColumns V2 key values do not match records count");
         }
         if (header->GetProto().GetRecordsCount()) {
             keys.emplace(*paths.KeyPaths[i], TKeyColumn{ header.DetachResult(), array.DetachResult() });
@@ -151,7 +163,13 @@ TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(const TString& data, con
     }
     TOthersData others = TOthersData::BuildEmpty();
     if (const auto& range = layout->GetOthersReadRange()) {
-        auto result = ReadOthers(TStringBuf(data.data() + range->Offset, range->Size), paths.OtherPaths, externalInfo);
+        const TStringBuf payload(data.data() + range->Offset, range->Size);
+        auto header = TOthersPayloadHeader::ReadHeader(payload, range->Size, externalInfo.GetRecordsCount(), paths.OtherPaths.size());
+        if (header.IsFail()) {
+            return header;
+        }
+        const auto body = header->GetBodyRange();
+        auto result = DeserializeOthersBody(TStringBuf(payload.data() + body.Offset, body.Size), *header, paths.OtherPaths, externalInfo);
         if (result.IsFail()) {
             return result;
         }

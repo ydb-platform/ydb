@@ -216,6 +216,9 @@ public:
             ReadingInitialized = true;
             for (size_t i = 0; i < subColumns.size(); ++i) {
                 const auto& subColumnName = subColumns[i];
+                if (PartialArray->HasSubColumnData(subColumnName)) {
+                    continue;
+                }
                 auto pathResult = PartialArray->ResolveLegacyPath(parsedPaths[i]);
                 YDB_LOG_VERIFY(pathResult.IsSuccess(),
                     {"subColumnName", subColumnName},

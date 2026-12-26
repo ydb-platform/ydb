@@ -70,6 +70,7 @@ private:
     TString StoreOthersString;
 
     bool HasV2PathValues(const NSubColumns::NV2::TReadLayout::TPathAddress& address) const;
+    TConclusionStatus ValidateV2BodyContext(const TChunkConstructionData& externalInfo, const std::shared_ptr<TColumnFilter>& applyFilter) const;
     TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> GetV2PathAccessor(
         const NSubColumns::TParsedJsonPath& parsedPath, ui32 recordsCount) const;
 
@@ -128,6 +129,10 @@ public:
     const NSubColumns::NV2::TOthersPayloadHeader* GetOthersPayloadHeader() const;
     TConclusionStatus InitColumnHeader(ui32 index, TStringBuf prefix);
     TConclusionStatus InitOthersHeader(TStringBuf prefix);
+    TConclusionStatus InitColumnBody(ui32 index, const TString& body, const TChunkConstructionData& externalInfo,
+        const std::shared_ptr<TColumnFilter>& applyFilter = nullptr);
+    TConclusionStatus InitOthersBody(
+        const TString& body, const TChunkConstructionData& externalInfo, const std::shared_ptr<TColumnFilter>& applyFilter = nullptr);
     std::optional<NSubColumns::NV2::TReadLayout::TResolvedPath> ResolveV2Path(const NSubColumns::TParsedJsonPath& path) const;
     TConclusion<std::optional<NSubColumns::TResolvedPathMatch>> ResolveLegacyPath(const NSubColumns::TParsedJsonPath& path) const;
 

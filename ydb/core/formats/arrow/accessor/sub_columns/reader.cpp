@@ -1,5 +1,6 @@
 #include "accessor.h"
 #include "payload.h"
+#include "read_layout.h"
 #include "reader.h"
 
 #include <ydb/core/formats/arrow/serializer/abstract.h>
@@ -9,7 +10,6 @@
 #include <limits>
 #include <map>
 #include <numeric>
-#include <set>
 #include <utility>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns::NV2 {
@@ -113,30 +113,13 @@ TConclusion<TOthersData> ReadOthers(
 }
 
 TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(
-    const TString& data, const TChunkConstructionData& externalInfo, const TSubColumnsAccessorData& metadata, const TSettings& settings) {
-    const auto& proto = metadata.GetProto();
-    if (proto.GetFormatVersion() != 1) {
-        return TConclusionStatus::Fail("Unsupported SubColumns V2 metadata format version");
+    const TString& data, const TChunkConstructionData& externalInfo, std::shared_ptr<const TSubColumnsAccessorData> metadata,
+    const TSettings& settings) {
+    auto layout = TReadLayout::Build(std::move(metadata), data.size());
+    if (layout.IsFail()) {
+        return layout;
     }
-    if (!metadata.GetPathNames()) {
-        return TConclusionStatus::Fail("SubColumns V2 path names must be loaded before deserialization");
-    }
-    const auto& paths = *metadata.GetPathNames();
-    std::set<TStringBuf> names;
-    std::set<ui64> ids;
-    auto addPath = [&](const ui64 id, const TString& name) {
-        return proto.GetDictionaryId() && id && ids.emplace(id).second && names.emplace(name).second;
-    };
-    for (ui32 i = 0; i < paths.KeyPaths.size(); ++i) {
-        if (!addPath(proto.GetKeySubColumns(i).GetGlobalPathId(), *paths.KeyPaths[i])) {
-            return TConclusionStatus::Fail("SubColumns V2 key paths have missing IDs or duplicate entries");
-        }
-    }
-    for (ui32 i = 0; i < paths.OtherPaths.size(); ++i) {
-        if (!addPath(proto.GetOtherSubColumns(i).GetGlobalPathId(), *paths.OtherPaths[i])) {
-            return TConclusionStatus::Fail("SubColumns V2 others paths have missing IDs or duplicate entries");
-        }
-    }
+    const auto& paths = layout->GetPathNames();
 
     struct TKeyColumn {
         TSubColumnPayloadHeader Header;
@@ -144,14 +127,10 @@ TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(
     };
 
     std::map<TStringBuf, TKeyColumn> keys;
-    size_t offset = 0;
     for (ui32 i = 0; i < paths.KeyPaths.size(); ++i) {
-        const ui32 size = proto.GetKeySubColumns(i).GetSize();
-        if (size > data.size() - offset) {
-            return TConclusionStatus::Fail("SubColumns V2 key payload exceeds chunk size");
-        }
-        const TStringBuf payload(data.data() + offset, size);
-        auto header = TSubColumnPayloadHeader::ReadHeader(payload, size, externalInfo.GetRecordsCount());
+        const auto& range = layout->GetColumnReadRange(i);
+        const TStringBuf payload(data.data() + range.Offset, range.Size);
+        auto header = TSubColumnPayloadHeader::ReadHeader(payload, range.Size, externalInfo.GetRecordsCount());
         if (header.IsFail()) {
             return header;
         }
@@ -170,17 +149,14 @@ TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(
         if (header->GetProto().GetRecordsCount()) {
             keys.emplace(*paths.KeyPaths[i], TKeyColumn{ header.DetachResult(), array.DetachResult() });
         }
-        offset += size;
     }
     TOthersData others = TOthersData::BuildEmpty();
-    if (!paths.OtherPaths.empty()) {
-        auto result = ReadOthers(TStringBuf(data.data() + offset, data.size() - offset), paths.OtherPaths, externalInfo);
+    if (const auto& range = layout->GetOthersReadRange()) {
+        auto result = ReadOthers(TStringBuf(data.data() + range->Offset, range->Size), paths.OtherPaths, externalInfo);
         if (result.IsFail()) {
             return result;
         }
         others = result.DetachResult();
-    } else if (offset != data.size()) {
-        return TConclusionStatus::Fail("SubColumns V2 chunk has trailing bytes without others paths");
     }
     TColumnsData columns = TColumnsData::BuildEmpty(externalInfo.GetRecordsCount());
     if (!keys.empty()) {

@@ -22,6 +22,7 @@ SRCS(
     ut_key_ownership.cpp
     ut_payload.cpp
     ut_reader.cpp
+    ut_read_layout.cpp
 )
 
 YQL_LAST_ABI_VERSION()

@@ -30,8 +30,8 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoConstructDefault(con
 
 TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoDeserializeFromString(
     const TString& originalData, const TChunkConstructionData& externalInfo) const {
-    if (const auto* metadata = dynamic_cast<const TSubColumnsAccessorData*>(externalInfo.GetAdditionalAccessorData().get())) {
-        return NV2::Deserialize(originalData, externalInfo, *metadata, Settings);
+    if (auto metadata = std::dynamic_pointer_cast<const TSubColumnsAccessorData>(externalInfo.GetAdditionalAccessorData())) {
+        return NV2::Deserialize(originalData, externalInfo, std::move(metadata), Settings);
     }
     if (auto conclusion = ValidateSettings(Settings); conclusion.IsFail()) {
         return conclusion;

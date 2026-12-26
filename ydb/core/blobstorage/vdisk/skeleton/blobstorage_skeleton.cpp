@@ -17,7 +17,7 @@
 #include "skeleton_capturevdisklayout.h"
 #include "skeleton_compactionstate.h"
 #include "skeleton_block_and_get.h"
-#include "skeleton_burst_counter_publisher.h"
+#include "skeleton_disk_resource_publisher.h"
 #include "skeleton_shred.h"
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/blobstorage/base/blobstorage_checksum.h>
@@ -128,18 +128,30 @@ namespace NKikimr {
             ctx.Send(*SkeletonFrontIDPtr, ev.release());
             // send VDisk's metric to NodeWarden
             const bool enableThrottlingReport = AppData()->FeatureFlags.GetEnableThrottlingReport();
-            ctx.Send(NodeWardenServiceId,
-                     new TEvBlobStorage::TEvControllerUpdateDiskStatus(
-                         SelfVDiskId,
-                         SelfId().NodeId(),
-                         Config->BaseInfo.PDiskId,
-                         Config->BaseInfo.VDiskSlotId,
-                         OverloadHandler ? OverloadHandler->GetIntegralRankPercent() : 0,
-                         state,
-                         replicated,
-                         outOfSpaceFlags,
-                         enableThrottlingReport ? std::make_optional(OverloadHandler ? OverloadHandler->IsThrottling() : false) : std::nullopt,
-                         enableThrottlingReport ? std::make_optional(OverloadHandler ? OverloadHandler->GetThrottlingRate() : 0) : std::nullopt));
+            auto report = std::make_unique<TEvBlobStorage::TEvControllerUpdateDiskStatus>(
+                SelfVDiskId,
+                SelfId().NodeId(),
+                Config->BaseInfo.PDiskId,
+                Config->BaseInfo.VDiskSlotId,
+                OverloadHandler ? OverloadHandler->GetIntegralRankPercent() : 0,
+                state,
+                replicated,
+                outOfSpaceFlags,
+                enableThrottlingReport ? std::make_optional(OverloadHandler ? OverloadHandler->IsThrottling() : false) : std::nullopt,
+                enableThrottlingReport ? std::make_optional(OverloadHandler ? OverloadHandler->GetThrottlingRate() : 0) : std::nullopt);
+            // Local recovery creates the cost tracker on another actor.
+            if (LocalDbInitialized && VCtx->CostTracker) {
+                if (const std::optional<TVDiskResourceValues> values = VCtx->CostTracker->GetPublishedDiskResourceValues()) {
+                    // This constructor adds the single entry for this VDisk's status and metrics.
+                    Y_ABORT_UNLESS(report->Record.VDisksMetricsSize() == 1);
+                    auto* metrics = report->Record.MutableVDisksMetrics(0);
+                    metrics->SetDiskResourceAvailable(values->DiskResourceAvailable);
+                    metrics->SetDiskResourceConsumed(values->DiskResourceConsumed);
+                    metrics->SetBurstDurationRatio(values->BurstDurationRatio);
+                    metrics->SetDiskResourceTimestampUs(values->ObservedAtUs);
+                }
+            }
+            ctx.Send(NodeWardenServiceId, report.release());
             // repeat later
             ctx.Schedule(Config->StatsUpdateInterval, NActors::NewEvent<TEvTimeToUpdateStats>());
         }
@@ -2689,7 +2701,9 @@ namespace NKikimr {
             ActiveActors.Insert(Db->DskSpaceTrackerID, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE); // keep forever
 
             if (VCtx->CostTracker) {
-                const TActorId publisher = Register(CreateBurstCounterPublisher(VCtx, Config->StatsUpdateInterval));
+                const bool publishResourceValues = !Config->BaseInfo.DonorMode;
+                const TActorId publisher = Register(CreateDiskResourcePublisher(VCtx, Config->StatsUpdateInterval, publishResourceValues),
+                    TMailboxType::HTSwap, AppData()->BatchPoolId);
                 ActiveActors.Insert(publisher, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             }
 

@@ -935,6 +935,34 @@ Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
         UNIT_ASSERT_VALUES_EQUAL(accepted.GetStatus(), "READY");
     }
 
+    Y_UNIT_TEST_TWIN(ResourceMetricsSequence, staticGroup) {
+        TEnv env(staticGroup);
+        env.Register(env.Owner);
+        const auto update = [&](ui64 sequence, bool valid) {
+            auto ev = std::make_unique<TEvBlobStorage::TEvControllerUpdateDiskStatus>();
+            ev->Record.SetMetricsSequence(sequence);
+            auto* metrics = ev->Record.AddVDisksMetrics();
+            metrics->MutableVDiskId()->CopyFrom(env.Status.GetVDiskId());
+            metrics->SetDiskResourceValid(valid);
+            if (valid) {
+                metrics->SetDiskResourceAvailable(250);
+                metrics->SetDiskResourceConsumed(sequence);
+                metrics->SetBurstDurationRatio(42);
+            }
+            env.Send(env.Owner, ev.release());
+            return FindVSlot(FetchBaseConfig(&env), env.Slot.GetVSlotId()).GetVDiskMetrics();
+        };
+
+        // A high-priority recovery batch overtakes the older expiry.
+        UNIT_ASSERT_VALUES_EQUAL(update(3, true).GetDiskResourceConsumed(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(update(2, false).GetDiskResourceConsumed(), 3);
+        UNIT_ASSERT(!update(4, false).HasDiskResourceConsumed());
+        UNIT_ASSERT(!update(3, true).HasDiskResourceConsumed());
+
+        env.Register(env.Owner);
+        UNIT_ASSERT_VALUES_EQUAL(update(1, true).GetDiskResourceConsumed(), 1);
+    }
+
     Y_UNIT_TEST_TWIN(RegistrationStatus, staticGroup) {
         TEnv env(staticGroup);
         env.Register(env.Other, &env.Status);
@@ -995,6 +1023,24 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         const auto& result = response->Get()->Record;
         UNIT_ASSERT_C(result.GetStatus() == NKikimrBlobStorage::TEvControllerDistconfResponse::Error, result.DebugString());
         UNIT_ASSERT_STRING_CONTAINS(result.GetErrorReason(), "storage.yaml");
+    }
+
+    Y_UNIT_TEST(RollingVDiskResourcesDoNotChangeDurableMetrics) {
+        NKikimrBlobStorage::TVDiskMetrics persisted;
+        persisted.SetAllocatedSize(100);
+        NKikimrBlobStorage::TVDiskMetrics updated(persisted);
+        updated.SetDiskResourceAvailable(250'000'000);
+        updated.SetDiskResourceConsumed(123);
+        updated.SetBurstDurationRatio(42);
+        updated.SetDiskResourceTimestampUs(10'000'000);
+        updated.SetDiskResourceValid(true);
+
+        TBlobStorageController::ClearVDiskResourceMetrics(updated);
+        UNIT_ASSERT(!TBlobStorageController::CompareMetrics(persisted, updated, false));
+        UNIT_ASSERT(!TBlobStorageController::CompareMetrics(persisted, updated, true));
+
+        updated.SetAllocatedSize(200);
+        UNIT_ASSERT(TBlobStorageController::CompareMetrics(persisted, updated, true));
     }
 
     Y_UNIT_TEST(InternalTablesPagination) {

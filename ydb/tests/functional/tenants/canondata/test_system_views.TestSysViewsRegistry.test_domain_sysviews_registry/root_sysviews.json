@@ -450,6 +450,26 @@
       {
         "name": "SpaceExhausted",
         "type": "Bool?"
+      },
+      {
+        "name": "DiskResourceAvailable",
+        "type": "Uint64?"
+      },
+      {
+        "name": "DiskResourceConsumed",
+        "type": "Uint64?"
+      },
+      {
+        "name": "BurstDurationRatio",
+        "type": "Uint64?"
+      },
+      {
+        "name": "ExpectedVDiskCount",
+        "type": "Uint32?"
+      },
+      {
+        "name": "ReportingVDiskCount",
+        "type": "Uint32?"
       }
     ],
     "primary_key": [

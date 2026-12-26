@@ -200,6 +200,7 @@ bool TNodeWarden::CanConnectToController() const {
 
 template<typename TPredicate>
 void TNodeWarden::RetireLocalVDisksIf(TPredicate&& predicate) {
+    std::unique_ptr<TEvBlobStorage::TEvControllerUpdateDiskStatus> expired;
     for (auto it = LocalVDisks.begin(); it != LocalVDisks.end(); ) {
         TVDiskRecord& vdisk = it->second;
         const bool staticVDisk = TGroupID(vdisk.GetGroupId()).ConfigurationType() == EGroupConfigurationType::Static;
@@ -208,12 +209,26 @@ void TNodeWarden::RetireLocalVDisksIf(TPredicate&& predicate) {
                 {"marker", "NW122"},
                 {"VSlotId", vdisk.GetVSlotId()},
                 {"VDiskId", vdisk.GetVDiskId()});
+            // The controller can still own the slot after we discard its local expiry deadline.
+            if (vdisk.DiskResourceDeadline) {
+                if (!expired) {
+                    expired = std::make_unique<TEvBlobStorage::TEvControllerUpdateDiskStatus>();
+                }
+                auto* metrics = expired->Record.AddVDisksMetrics();
+                SetCurrentVDiskId(vdisk, metrics);
+                it->first.Serialize(metrics->MutableVSlotId());
+                metrics->SetDiskResourceValid(false);
+            }
             PoisonLocalVDisk(vdisk);
             DestroyLocalVDisk(vdisk);
             it = LocalVDisks.erase(it);
         } else {
             ++it;
         }
+    }
+    if (expired) {
+        expired->Record.SetMetricsSequence(++MetricsSequence);
+        SendToController(std::move(expired));
     }
 }
 

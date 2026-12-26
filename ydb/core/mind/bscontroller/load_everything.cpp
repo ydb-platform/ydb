@@ -553,7 +553,10 @@ public:
                 const TVDiskID key(TGroupId::FromValue(table.GetValue<Table::GroupID>()), table.GetValue<Table::GroupGeneration>(),
                     table.GetValue<Table::Ring>(), table.GetValue<Table::FailDomain>(), table.GetValue<Table::VDisk>());
                 if (TVSlotInfo *slot = Self->FindVSlot(key)) {
-                    slot->PersistedMetrics = slot->Metrics = table.GetValueOrDefault<Table::Metrics>();
+                    slot->PersistedMetrics = table.GetValueOrDefault<Table::Metrics>();
+                    // Older controllers may have written rolling gauges to this row.
+                    ClearVDiskResourceMetrics(slot->PersistedMetrics);
+                    slot->Metrics = slot->PersistedMetrics;
                     slot->UpdateVDiskMetrics();
                 } else {
                     vdiskMetricsToDelete.push_back(table.GetKey());

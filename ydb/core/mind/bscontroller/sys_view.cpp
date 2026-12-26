@@ -587,13 +587,37 @@ void CopyInfo(TDstMap& dst, TDeletedSet& deleted, const TSrcMap& src, TChangedSe
 void TBlobStorageController::UpdateSystemViews() {
     const TMonotonic now = TActivationContext::Monotonic();
     const TDuration expiration = TDuration::Seconds(15);
+    TPoolResourceMap poolResources;
     for (auto& [key, value] : VSlots) {
         if (!value->VDiskStatus && value->VDiskStatusTimestamp + expiration <= now) {
             value->VDiskStatus = NKikimrBlobStorage::ERROR;
             value->OnlyPhantomsRemain = false;
             SysViewChangedVSlots.insert(key);
         }
+        if (value->Group && !value->Group->DDisk && IsDynamicGroup(value->GroupId)) {
+            TPoolResources& total = poolResources[value->Group->StoragePoolId];
+            ++total.Expected;
+            const auto& metrics = value->Metrics;
+            if (metrics.GetDiskResourceValid()) {
+                ++total.Reporting;
+                total.DiskResourceAvailable += Min(metrics.GetDiskResourceAvailable(), Max<ui64>() - total.DiskResourceAvailable);
+                total.DiskResourceConsumed += Min(metrics.GetDiskResourceConsumed(), Max<ui64>() - total.DiskResourceConsumed);
+                total.BurstDurationRatio += Min(metrics.GetBurstDurationRatio(), Max<ui64>() - total.BurstDurationRatio);
+            }
+        }
     }
+    for (const auto& [poolId, pool] : StoragePools) {
+        if (pool.DDisk) {
+            continue;
+        }
+        // Include empty pools so removing the last assigned slot publishes zero coverage.
+        const TPoolResources& total = poolResources[poolId];
+        const auto it = LastPoolResources.find(poolId);
+        if (it == LastPoolResources.end() || it->second != total) {
+            SysViewChangedStoragePools.insert(poolId);
+        }
+    }
+    LastPoolResources.swap(poolResources);
     for (auto& [key, value] : StaticVSlots) {
         if (!value.VDiskStatus && value.VDiskStatusTimestamp + expiration <= now) {
             value.VDiskStatus = NKikimrBlobStorage::ERROR;
@@ -656,6 +680,24 @@ void TBlobStorageController::UpdateSystemViews() {
         CopyInfo(state.StoragePools, update->DeletedStoragePools, StoragePools, SysViewChangedStoragePools, finder,
             BridgeInfo.get());
         for (auto& [poolId, pb] : state.StoragePools) {
+            if (const auto it = LastPoolResources.find(poolId); it != LastPoolResources.end()) {
+                const TPoolResources& total = it->second;
+                pb.SetExpectedVDiskCount(total.Expected);
+                pb.SetReportingVDiskCount(total.Reporting);
+                if (total.Reporting) {
+                    pb.SetDiskResourceAvailable(total.DiskResourceAvailable);
+                    pb.SetDiskResourceConsumed(total.DiskResourceConsumed);
+                    pb.SetBurstDurationRatio(total.BurstDurationRatio);
+                }
+            } else {
+                pb.SetExpectedVDiskCount(0);
+                pb.SetReportingVDiskCount(0);
+            }
+            if (!pb.GetReportingVDiskCount()) {
+                pb.ClearDiskResourceAvailable();
+                pb.ClearDiskResourceConsumed();
+                pb.ClearBurstDurationRatio();
+            }
             if (const auto poolState = DatabaseSpace.GetPoolState(poolId)) {
                 if (poolState->BestColor) {
                     pb.SetBestSpaceColor(NKikimrBlobStorage::TPDiskSpaceColor::E_Name(*poolState->BestColor));

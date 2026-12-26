@@ -56,6 +56,24 @@ Y_UNIT_TEST_SUITE(TLockFreeLightBucketTest) {
         CheckStats(bucket, 7 * Second, 3 * Second);
     }
 
+    Y_UNIT_TEST(TakeOverflowStatsClearsDurations) {
+        const TIntrusivePtr<TTestClock> clock = MakeIntrusive<TTestClock>();
+        TLockFreeLightBucket bucket(10'000, 10'000, clock);
+        clock->SetTimeNs(Second);
+        bucket.Take(15'000);
+        clock->SetTimeNs(2 * Second);
+
+        const auto [firstGreen, firstRed] = bucket.TakeOverflowStats();
+        UNIT_ASSERT_VALUES_EQUAL(firstGreen, 3 * Second / 2);
+        UNIT_ASSERT_VALUES_EQUAL(firstRed, Second / 2);
+        CheckStats(bucket, 0, 0);
+
+        clock->SetTimeNs(3 * Second);
+        const auto [nextGreen, nextRed] = bucket.TakeOverflowStats();
+        UNIT_ASSERT_VALUES_EQUAL(nextGreen, Second);
+        UNIT_ASSERT_VALUES_EQUAL(nextRed, 0);
+    }
+
     Y_UNIT_TEST(RefillCanRecoverBeforeAnotherWithdrawal) {
         const TIntrusivePtr<TTestClock> clock = MakeIntrusive<TTestClock>();
         TLockFreeLightBucket bucket(20'000, 10'000, clock);

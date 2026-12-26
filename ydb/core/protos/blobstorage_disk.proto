@@ -71,6 +71,13 @@ message TVDiskMetrics {
     optional uint32 ThrottlingRate = 15;
     optional double VDiskSlotUsage = 16;  // 100.0 * Owner.Used / Owner.LightYellowLimit
     optional double VDiskRawUsage = 17;  // 100.0 * Owner.Used / Owner.HardLimit
+    // Computed by the VDisk over its last five minutes.
+    // The available rate uses the live budget when the fair share is unknown.
+    optional uint64 DiskResourceAvailable = 18; // minimum available rate, ns/s
+    optional uint64 DiskResourceConsumed = 19; // maximum estimated cost rate, ns/s
+    optional uint64 BurstDurationRatio = 20; // observed time in debt, per mille
+    optional uint64 DiskResourceTimestampUs = 21; // VDisk observation time since Unix epoch, consumed locally by NodeWarden
+    optional bool DiskResourceValid = 22; // NodeWarden explicitly sends false on expiry because reports are merged
 }
 
 message TPDiskMetrics {

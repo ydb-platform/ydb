@@ -2013,6 +2013,18 @@ private:
 
     static constexpr TDuration UpdateSystemViewsPeriod = TDuration::Seconds(5);
 
+    struct TPoolResources {
+        ui32 Expected = 0;
+        ui32 Reporting = 0;
+        ui64 DiskResourceAvailable = 0;
+        ui64 DiskResourceConsumed = 0;
+        ui64 BurstDurationRatio = 0;
+
+        bool operator==(const TPoolResources&) const = default;
+    };
+    using TPoolResourceMap = std::unordered_map<TBoxStoragePoolId, TPoolResources, THash<TBoxStoragePoolId>>;
+    TPoolResourceMap LastPoolResources;
+
     std::unordered_set<TPDiskId, THash<TPDiskId>> SysViewChangedPDisks;
     std::unordered_set<TVSlotId, THash<TVSlotId>> SysViewChangedVSlots;
     std::unordered_set<TGroupId, THash<TGroupId>> SysViewChangedGroups;
@@ -3328,6 +3340,7 @@ public:
 
         std::optional<NKikimrBlobStorage::TVDiskMetrics> PersistedVDiskMetrics;
         std::optional<NKikimrBlobStorage::TVDiskMetrics> VDiskMetrics;
+        ui64 LastMetricsSequence = 0;
         std::optional<NKikimrBlobStorage::EVDiskStatus> VDiskStatus;
         TMonotonic VDiskStatusTimestamp;
         TMonotonic ReadySince = TMonotonic::Max(); // when IsReady becomes true for this disk; Max() in non-READY state
@@ -3346,6 +3359,7 @@ public:
                 const TStaticVSlotInfo& item = it->second;
                 PersistedVDiskMetrics = item.PersistedVDiskMetrics;
                 VDiskMetrics = item.VDiskMetrics;
+                LastMetricsSequence = item.LastMetricsSequence;
                 MetricsCommitted = item.MetricsCommitted;
                 VDiskStatus = item.VDiskStatus;
                 VDiskStatusTimestamp = item.VDiskStatusTimestamp;
@@ -3495,6 +3509,8 @@ public:
     void SerializeSettings(NKikimrBlobStorage::TUpdateSettings *settings);
 
     static NKikimrBlobStorage::TGroupStatus::E DeriveStatus(const TBlobStorageGroupInfo::TGroupVDisks& failed);
+
+    static void ClearVDiskResourceMetrics(NKikimrBlobStorage::TVDiskMetrics& metrics);
 
     static bool CompareMetrics(const NKikimrBlobStorage::TPDiskMetrics& prev, const NKikimrBlobStorage::TPDiskMetrics& cur,
         bool committedAtLeastOnce);

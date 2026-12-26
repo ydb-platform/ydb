@@ -1,6 +1,7 @@
 UNITTEST_FOR(ydb/core/tx/columnshard/data_accessor/cache_policy)
 
 SRCS(
+    ut_cache_contract.cpp
     ut_dictionary_policy.cpp
 )
 

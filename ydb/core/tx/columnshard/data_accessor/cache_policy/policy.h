@@ -9,6 +9,8 @@
 
 #include <ydb/library/actors/core/actorid.h>
 
+#include <variant>
+
 namespace NKikimr::NOlap::NGeneralCache {
 
 class TGlobalPortionAddress {
@@ -51,6 +53,42 @@ public:
     explicit operator size_t() const;
 
     const TString Debug() const;
+};
+
+class TAccessorCacheAddress {
+private:
+    std::variant<TGlobalPortionAddress, TGlobalDictionaryEntryAddress> Address;
+
+public:
+    explicit TAccessorCacheAddress(TGlobalPortionAddress address);
+    explicit TAccessorCacheAddress(TGlobalDictionaryEntryAddress address);
+
+    bool IsPortion() const;
+    bool IsDictionaryEntry() const;
+
+    const TGlobalPortionAddress& GetPortionAddressVerified() const;
+    const TGlobalDictionaryEntryAddress& GetDictionaryEntryAddressVerified() const;
+    const NActors::TActorId& GetTabletActorId() const;
+
+    bool operator==(const TAccessorCacheAddress& other) const;
+    explicit operator size_t() const;
+    TString Debug() const;
+};
+
+class TAccessorCacheObject {
+private:
+    std::variant<std::shared_ptr<TPortionDataAccessor>, std::shared_ptr<const TString>> Data;
+
+public:
+    explicit TAccessorCacheObject(std::shared_ptr<TPortionDataAccessor> accessor);
+    explicit TAccessorCacheObject(std::shared_ptr<const TString> value);
+
+    bool IsPortion() const;
+    bool IsDictionaryEntry() const;
+
+    const std::shared_ptr<TPortionDataAccessor>& GetPortionAccessorVerified() const;
+    const std::shared_ptr<const TString>& GetDictionaryValueVerified() const;
+    ui64 GetMemorySize() const;
 };
 
 class TPortionsMetadataCachePolicy {

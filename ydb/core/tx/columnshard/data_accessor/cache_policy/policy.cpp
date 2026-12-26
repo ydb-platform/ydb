@@ -177,6 +177,99 @@ const TString TGlobalDictionaryEntryAddress::Debug() const {
                             << ", entity: " << EntityId << "}";
 }
 
+TAccessorCacheAddress::TAccessorCacheAddress(TGlobalPortionAddress address)
+    : Address(std::move(address))
+{
+}
+
+TAccessorCacheAddress::TAccessorCacheAddress(TGlobalDictionaryEntryAddress address)
+    : Address(std::move(address))
+{
+}
+
+bool TAccessorCacheAddress::IsPortion() const {
+    return std::holds_alternative<TGlobalPortionAddress>(Address);
+}
+
+bool TAccessorCacheAddress::IsDictionaryEntry() const {
+    return std::holds_alternative<TGlobalDictionaryEntryAddress>(Address);
+}
+
+const TGlobalPortionAddress& TAccessorCacheAddress::GetPortionAddressVerified() const {
+    const auto* address = std::get_if<TGlobalPortionAddress>(&Address);
+    YDB_LOG_VERIFY(address);
+    return *address;
+}
+
+const TGlobalDictionaryEntryAddress& TAccessorCacheAddress::GetDictionaryEntryAddressVerified() const {
+    const auto* address = std::get_if<TGlobalDictionaryEntryAddress>(&Address);
+    YDB_LOG_VERIFY(address);
+    return *address;
+}
+
+const NActors::TActorId& TAccessorCacheAddress::GetTabletActorId() const {
+    return std::visit([](const auto& address) -> const NActors::TActorId& {
+        return address.GetTabletActorId();
+    }, Address);
+}
+
+bool TAccessorCacheAddress::operator==(const TAccessorCacheAddress& other) const {
+    return Address == other.Address;
+}
+
+TAccessorCacheAddress::operator size_t() const {
+    const ui64 hash = std::visit([](const auto& address) {
+        return ui64(static_cast<size_t>(address));
+    }, Address);
+    return CombineHashes(ui64(Address.index()), hash);
+}
+
+TString TAccessorCacheAddress::Debug() const {
+    return std::visit([](const auto& address) -> TString {
+        return address.Debug();
+    }, Address);
+}
+
+TAccessorCacheObject::TAccessorCacheObject(std::shared_ptr<TPortionDataAccessor> accessor)
+    : Data(std::move(accessor))
+{
+    YDB_LOG_VERIFY(GetPortionAccessorVerified());
+}
+
+TAccessorCacheObject::TAccessorCacheObject(std::shared_ptr<const TString> value)
+    : Data(std::move(value))
+{
+    YDB_LOG_VERIFY(GetDictionaryValueVerified());
+}
+
+bool TAccessorCacheObject::IsPortion() const {
+    return std::holds_alternative<std::shared_ptr<TPortionDataAccessor>>(Data);
+}
+
+bool TAccessorCacheObject::IsDictionaryEntry() const {
+    return std::holds_alternative<std::shared_ptr<const TString>>(Data);
+}
+
+const std::shared_ptr<TPortionDataAccessor>& TAccessorCacheObject::GetPortionAccessorVerified() const {
+    const auto* accessor = std::get_if<std::shared_ptr<TPortionDataAccessor>>(&Data);
+    YDB_LOG_VERIFY(accessor);
+    return *accessor;
+}
+
+const std::shared_ptr<const TString>& TAccessorCacheObject::GetDictionaryValueVerified() const {
+    const auto* value = std::get_if<std::shared_ptr<const TString>>(&Data);
+    YDB_LOG_VERIFY(value);
+    return *value;
+}
+
+ui64 TAccessorCacheObject::GetMemorySize() const {
+    const ui64 entrySize = sizeof(TAccessorCacheAddress) + sizeof(TAccessorCacheObject);
+    if (IsPortion()) {
+        return entrySize + GetPortionAccessorVerified()->GetMetadataSize();
+    }
+    return entrySize + sizeof(TString) + GetDictionaryValueVerified()->capacity();
+}
+
 TPortionsMetadataCachePolicy::TSourceId TPortionsMetadataCachePolicy::GetSourceId(const TAddress& address) {
     return address.GetTabletActorId();
 }

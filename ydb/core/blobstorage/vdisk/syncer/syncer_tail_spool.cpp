@@ -41,7 +41,7 @@ namespace {
 
         void Fail(NKikimrProto::EReplyStatus status) {
             if (!Stopping) {
-                Send(Owner, new TEvTailSpoolError(status));
+                Send(Owner, NActors::NewEvent<TEvTailSpoolError>(status));
             }
             Stop();
         }
@@ -55,7 +55,7 @@ namespace {
                     for (const auto& chunk : Chunks) {
                         ids.push_back(chunk.Id);
                     }
-                    Send(PDisk->PDiskId, new NPDisk::TEvChunkForget(PDisk->Dsk->Owner, PDisk->Dsk->OwnerRound,
+                    Send(PDisk->PDiskId, NActors::NewEvent<NPDisk::TEvChunkForget>(PDisk->Dsk->Owner, PDisk->Dsk->OwnerRound,
                             std::move(ids)));
                 }
                 PassAway();
@@ -98,7 +98,7 @@ namespace {
                 if (Tail.size() >= size) {
                     InFlight = true;
                     if (needChunk) {
-                        auto* reserve = new NPDisk::TEvChunkReserve(dsk.Owner, dsk.OwnerRound, 1, false,
+                        auto* reserve = NActors::NewEvent<NPDisk::TEvChunkReserve>(dsk.Owner, dsk.OwnerRound, 1, false,
                                 NKikimrBlobStorage::TPDiskSpaceColor::PRE_ORANGE);
                         reserve->ReplyOnStop = true;
                         Send(PDisk->PDiskId, reserve, IEventHandle::FlagTrackDelivery);
@@ -107,13 +107,13 @@ namespace {
                         Tail.ExtractFront(size, &data);
                         IoSize = size;
                         auto parts = MakeIntrusive<NPDisk::TEvChunkWrite::TRopeAlignedParts>(std::move(data), size);
-                        Send(PDisk->PDiskId, new NPDisk::TEvChunkWrite(dsk.Owner, dsk.OwnerRound, Chunks.back().Id,
+                        Send(PDisk->PDiskId, NActors::NewEvent<NPDisk::TEvChunkWrite>(dsk.Owner, dsk.OwnerRound, Chunks.back().Id,
                                 Chunks.back().End, parts, nullptr, false, NPriWrite::SyncLog, TWriteSource::SyncerTailSpill),
                                 IEventHandle::FlagTrackDelivery);
                     }
                     return;
                 }
-                Send(Owner, new TEvTailAppended(*AppendEnd));
+                Send(Owner, NActors::NewEvent<TEvTailAppended>(*AppendEnd));
                 AppendEnd.reset();
             }
             if (Reading) {
@@ -134,7 +134,7 @@ namespace {
                 Head.ExtractFrontPlain(data.Detach(), data.size());
                 QueuedBytes -= sizeof(header) + data.size();
                 Reading = false;
-                Send(Owner, new TEvTailFragment(TSyncState(header.Guid, header.EndLsn), std::move(data)));
+                Send(Owner, NActors::NewEvent<TEvTailFragment>(TSyncState(header.Guid, header.EndLsn), std::move(data)));
             }
         }
 
@@ -154,7 +154,7 @@ namespace {
             IoSize = Min(BlockSize, chunk.End - chunk.Begin);
             Y_ABORT_UNLESS(IoSize);
             InFlight = true;
-            Send(PDisk->PDiskId, new NPDisk::TEvChunkRead(PDisk->Dsk->Owner, PDisk->Dsk->OwnerRound,
+            Send(PDisk->PDiskId, NActors::NewEvent<NPDisk::TEvChunkRead>(PDisk->Dsk->Owner, PDisk->Dsk->OwnerRound,
                     chunk.Id, chunk.Begin, IoSize, NPriRead::SyncLog, nullptr), IEventHandle::FlagTrackDelivery);
             return false;
         }
@@ -193,7 +193,7 @@ namespace {
             chunk.Begin += IoSize;
             if (chunk.Begin == chunk.End) {
                 InFlight = true;
-                auto* forget = new NPDisk::TEvChunkForget(PDisk->Dsk->Owner, PDisk->Dsk->OwnerRound, {chunk.Id});
+                auto* forget = NActors::NewEvent<NPDisk::TEvChunkForget>(PDisk->Dsk->Owner, PDisk->Dsk->OwnerRound, TVector<NKikimr::TChunkIdx>{chunk.Id});
                 forget->ReplyOnStop = true;
                 Send(PDisk->PDiskId, forget, IEventHandle::FlagTrackDelivery);
             } else {

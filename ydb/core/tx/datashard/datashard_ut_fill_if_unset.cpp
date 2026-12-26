@@ -1,4 +1,4 @@
-#include "datashard_ut_common_kqp.h"
+#include "ut_common/upload_test_table.h"
 
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -10,8 +10,6 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
-#include <util/generic/map.h>
-
 #include <optional>
 
 namespace NKikimr {
@@ -21,61 +19,21 @@ using namespace Tests;
 using TWrite = NKikimrDataEvents::TEvWrite;
 using TUpload = TEvDataShard::TEvUploadRowsRequest;
 
-class TFillIfUnsetTest {
-    static constexpr ui32 KeyColumn = 1;
-    static constexpr ui32 ValueColumn = 2;
-    static constexpr ui64 BuildId = 42;
+class TFillIfUnsetTest : public NDataShard::NTest::TUploadTestTable {
+    static constexpr ui64 TargetId = 42;
 
 public:
-    using TRows = TMap<ui32, std::optional<ui32>>;
-
     explicit TFillIfUnsetTest(ui32 shardCount = 1)
         : TFillIfUnsetTest(TShardedTableOptions().Shards(shardCount))
     {}
 
     explicit TFillIfUnsetTest(const TShardedTableOptions& options)
-        : Server(new TServer(TServerSettings(Ports.GetPort(2134))
-            .SetDomainName("Root").SetUseRealThreads(false).SetEnableDataShardVolatileTransactions(true)))
-        , Runtime(*Server->GetRuntime())
-        , Writer(Runtime.AllocateEdgeActor())
-        , Uploader(Runtime.AllocateEdgeActor())
-    {
-        InitRoot(Server, Writer);
-        // Supply the active build metadata at the SchemeShard-to-DataShard boundary.
-        auto installBuild = Runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([](auto& ev) {
-            auto& record = ev->Get()->Record;
-            if (record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
-                return;
-            }
-
-            NKikimrTxDataShard::TFlatSchemeTransaction tx;
-            UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
-            if (!tx.HasCreateTable() || tx.GetCreateTable().GetName() != "Table") {
-                return;
-            }
-
-            for (auto& column : *tx.MutableCreateTable()->MutableColumns()) {
-                if (column.GetId() == ValueColumn) {
-                    column.SetIsBuildInProgress(true);
-                    column.SetBuildIndexId(BuildId);
-                }
-            }
-            record.SetTxBody(tx.SerializeAsString());
-        });
-        std::tie(Shards, TableId) = CreateShardedTable(Server, Writer, "/Root", "Table", options);
-    }
-
-    void InsertKeys(std::initializer_list<ui32> keys) {
-        WriteKeys(TWrite::TOperation::OPERATION_UPSERT, keys);
-    }
-
-    void DeleteKeys(std::initializer_list<ui32> keys) {
-        WriteKeys(TWrite::TOperation::OPERATION_DELETE, keys);
-    }
-
-    void UpsertRows(const TRows& rows) {
-        Write(TWrite::TOperation::OPERATION_UPSERT, {KeyColumn, ValueColumn}, EncodeRows(rows));
-    }
+        : TUploadTestTable(options, [](auto& value) {
+            // Supply the target identity checked by the conditional upload.
+            value.SetIsBuildInProgress(true);
+            value.SetBuildIndexId(TargetId);
+        })
+    {}
 
     void UpsertRow(ui32 key, const TCell& value) {
         Write(TWrite::TOperation::OPERATION_UPSERT, {KeyColumn, ValueColumn}, {TCell::Make(key), value});
@@ -129,35 +87,6 @@ public:
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->Issues.ToString());
     }
 
-    void FillWithUploadActor(std::initializer_list<ui32> keys, ui32 value) {
-        Ydb::Type type;
-        type.set_type_id(Ydb::Type::UINT32);
-        auto types = std::make_shared<NTxProxy::TUploadTypes>(NTxProxy::TUploadTypes{{"key", type}, {"value", type}});
-        auto rows = std::make_shared<NTxProxy::TUploadRows>();
-        const auto cells = TSerializedCellVec::Serialize({TCell::Make(value)});
-        for (ui32 key : keys) {
-            rows->emplace_back(TSerializedCellVec({TCell::Make(key)}), cells);
-        }
-
-        bool sentFill = false;
-        auto inspectUpload = Runtime.AddObserver<TUpload>([&](const auto& event) {
-            const auto& record = event->Get()->Record;
-            UNIT_ASSERT(record.HasFillIfUnset());
-            UNIT_ASSERT_VALUES_EQUAL(record.GetFillIfUnset().GetBuildIndexId(), BuildId);
-            UNIT_ASSERT_VALUES_EQUAL(record.GetFillIfUnset().GetColumnId(), ValueColumn);
-            UNIT_ASSERT(record.GetUpsertIfExists());
-            UNIT_ASSERT(record.GetDisableChangeCollection());
-            UNIT_ASSERT(!record.GetWriteToTableShadow());
-            sentFill = true;
-        });
-
-        Runtime.Register(NTxProxy::CreateUploadColumnBuild(Uploader, "/Root", "/Root/Table", std::move(types), std::move(rows),
-            NTxProxy::TColumnBuildTarget{BuildId, ValueColumn}));
-        const auto result = Runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvUploadRowsResponse>(Uploader);
-        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->Issues.ToString());
-        UNIT_ASSERT(sentFill);
-    }
-
     void StartVolatileWrite(ui64 txId, const TRows& values) {
         UNIT_ASSERT_VALUES_EQUAL(Shards.size(), 2u);
         auto prepare = [&](size_t partition, const TRows& rows) {
@@ -190,16 +119,6 @@ public:
         }
     }
 
-    TActorId ResolveFirstShard() {
-        return ResolveTablet(Runtime, Shards.front());
-    }
-
-    NDataShard::TDataShard& FirstShard() {
-        auto* shard = dynamic_cast<NDataShard::TDataShard*>(Runtime.FindActor(ResolveFirstShard()));
-        UNIT_ASSERT(shard);
-        return *shard;
-    }
-
     THolder<TUpload> MakeFillRequest(std::initializer_list<ui32> keys, ui32 value) const {
         return MakeFillRequest(keys, TCell::Make(value));
     }
@@ -213,7 +132,7 @@ public:
         record.SetDisableChangeCollection(true);
         auto& target = *record.MutableFillIfUnset();
         target.SetColumnId(ValueColumn);
-        target.SetBuildIndexId(BuildId);
+        target.SetBuildIndexId(TargetId);
         record.MutableRowScheme()->AddKeyColumnIds(KeyColumn);
         record.MutableRowScheme()->AddValueColumnIds(ValueColumn);
 
@@ -227,7 +146,7 @@ public:
     }
 
     void SendFill(THolder<TUpload> request) {
-        Runtime.SendToPipe(Shards.front(), Uploader, request.Release(), 0, GetPipeConfigWithRetries());
+        Runtime.SendToPipe(Shards.front(), FillReplyTo, request.Release(), 0, GetPipeConfigWithRetries());
     }
 
     void SendFill(std::initializer_list<ui32> keys, ui32 value) {
@@ -235,7 +154,7 @@ public:
     }
 
     void WaitFill(NKikimrTxDataShard::TError::EKind expected = NKikimrTxDataShard::TError::OK) {
-        const auto result = Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvUploadRowsResponse>(Uploader);
+        const auto result = Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvUploadRowsResponse>(FillReplyTo);
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), ui32(expected), result->Get()->Record.DebugString());
     }
 
@@ -258,81 +177,23 @@ public:
         WaitFill();
     }
 
-    void RestartShard() {
-        RebootTablet(Runtime, Shards.front(), Writer);
-    }
-
     void CompactShard() {
         CompactTable(Runtime, Shards.front(), TableId);
     }
 
-    void MoveValueToAlternateFamily() {
-        bool buildingColumnInDelta = false;
-        // Keep the mock build state when SchemeShard sends the real family change.
-        auto keepBuilding = Runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](auto& ev) {
-            auto& record = ev->Get()->Record;
-            if (record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
-                return;
-            }
-
-            NKikimrTxDataShard::TFlatSchemeTransaction tx;
-            UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
-            if (!tx.HasAlterTable() || tx.GetAlterTable().GetName() != "Table") {
-                return;
-            }
-
-            for (auto& column : *tx.MutableAlterTable()->MutableColumns()) {
-                if (column.GetId() == ValueColumn) {
-                    UNIT_ASSERT(!column.HasBuildIndexId());
-                    column.SetIsBuildInProgress(true);
-                    buildingColumnInDelta = true;
-                }
-            }
-            record.SetTxBody(tx.SerializeAsString());
-        });
-        WaitTxNotification(Server, AsyncSetColumnFamily(Server, "/Root", "Table", "value", {.Name = "alt"}));
-        UNIT_ASSERT(buildingColumnInDelta);
-        TableId = ResolveTableId(Server, Writer, "/Root/Table");
-    }
-
-    ui64 GetShardId() const {
-        return Shards.front();
-    }
-
-    TRowVersion TakeSnapshot() {
-        return CreateVolatileSnapshot(Server, {"/Root/Table"});
-    }
-
-    void PublishColumnForReads() {
+    void MakeValueReadable() {
+        // Clear the fixture's target metadata for read assertions after the last upload.
         auto& shard = FirstShard();
-        const auto& active = *shard.GetUserTables().at(TableId.PathId.LocalPathId);
-        UNIT_ASSERT(active.Columns.at(ValueColumn).MatchesActiveBuild(BuildId));
-
+        const auto& table = *shard.GetUserTables().at(TableId.PathId.LocalPathId);
         NKikimrSchemeOp::TTableDescription schema;
-        active.GetSchema(schema);
-        auto ready = MakeIntrusive<NDataShard::TUserTable>(active, schema);
-        UNIT_ASSERT(ready->FinishColumnBuilding());
-        UNIT_ASSERT(!ready->Columns.at(ValueColumn).IsBuildInProgress);
-        UNIT_ASSERT_VALUES_EQUAL(ready->Columns.at(ValueColumn).BuildIndexId, 0u);
-
-        ready->GetSchema(schema);
-        const auto* column = FindIfPtr(schema.GetColumns(), [](const auto& column) { return column.GetId() == ValueColumn; });
-        UNIT_ASSERT(column);
-        UNIT_ASSERT(!column->GetIsBuildInProgress());
-        UNIT_ASSERT(!column->HasBuildIndexId());
-        shard.SetUserTable(TableId.PathId, std::move(ready));
-    }
-
-    std::unique_ptr<TEvDataShard::TEvReadResult> ReadRows(const TRowVersion& snapshot = {}) {
-        const auto tables = GetTables(Server, Shards.front()).first;
-        const auto& description = tables.at("Table").GetDescription();
-        auto request = GetBaseReadRequest(TableId, description, ++ReadId, NKikimrDataEvents::FORMAT_CELLVEC, snapshot);
-        AddFullRangeQuery(*request);
-        auto response = SendRead(Server, Shards.front(), request.release(), Writer);
-        UNIT_ASSERT(response);
-        UNIT_ASSERT_VALUES_EQUAL_C(response->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS, response->Record.DebugString());
-        UNIT_ASSERT(response->Record.GetFinished());
-        return response;
+        table.GetSchema(schema);
+        auto* value = FindIfPtr(*schema.MutableColumns(), [](const auto& column) {
+            return column.GetId() == ValueColumn;
+        });
+        UNIT_ASSERT(value);
+        value->SetIsBuildInProgress(false);
+        value->ClearBuildIndexId();
+        shard.SetUserTable(TableId.PathId, MakeIntrusive<NDataShard::TUserTable>(table, schema));
     }
 
     void ExpectSnapshotRows(const TRowVersion& snapshot, const TRows& expected) {
@@ -348,72 +209,11 @@ public:
         UNIT_ASSERT_C(actual == expected, response->Record.DebugString());
     }
 
-    void ExpectRows(const TRows& expected) {
-        // Inspect the building column through the tablet's local MiniKQL test interface.
-        auto request = MakeHolder<TEvTablet::TEvLocalMKQL>();
-        request->Record.MutableProgram()->MutableProgram()->SetText(R"((
-            (let range '('('key (Null) (Void))))
-            (let result (SelectRange '__user__Table range '('key 'value) '()))
-            (return (AsList (SetResult 'Result result)))
-        ))");
-        Runtime.SendToPipe(Shards.front(), Writer, request.Release(), 0, GetPipeConfigWithRetries());
-        const auto response = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvLocalMKQLResponse>(Writer);
-        const auto& record = response->Get()->Record;
-        UNIT_ASSERT_VALUES_EQUAL_C(record.GetStatus(), NKikimrProto::OK, record.DebugString());
-        const auto& result = record.GetExecutionEngineEvaluatedResponse();
-        const auto& rows = result.GetValue().GetStruct(0).GetOptional().GetStruct(0).GetList();
-
-        TRows actual;
-        for (const auto& row : rows) {
-            UNIT_ASSERT(row.GetStruct(0).HasOptional());
-            const auto key = row.GetStruct(0).GetOptional().GetUint32();
-            const auto& value = row.GetStruct(1);
-            actual[key] = value.HasOptional() ? std::optional(value.GetOptional().GetUint32()) : std::nullopt;
-        }
-        UNIT_ASSERT_C(actual == expected, result.DebugString());
-    }
-
 private:
-    static std::vector<TCell> EncodeRows(const TRows& rows) {
-        std::vector<TCell> cells;
-        cells.reserve(rows.size() * 2);
-        for (const auto& [key, value] : rows) {
-            cells.push_back(TCell::Make(key));
-            cells.push_back(value ? TCell::Make(*value) : TCell());
-        }
-        return cells;
-    }
-
-    void WriteKeys(TWrite::TOperation::EOperationType op, std::initializer_list<ui32> keys) {
-        std::vector<TCell> cells;
-        cells.reserve(keys.size());
-        for (ui32 key : keys) {
-            cells.push_back(TCell::Make(key));
-        }
-        Write(op, {KeyColumn}, cells);
-    }
-
-    void Write(TWrite::TOperation::EOperationType op, const std::vector<ui32>& columns, const std::vector<TCell>& cells) {
-        auto request = MakeWriteRequest(std::nullopt, TWrite::MODE_IMMEDIATE, op, TableId, columns, cells);
-        Runtime.SendToPipe(Shards.front(), Writer, request.release(), 0, GetPipeConfigWithRetries());
-        WaitForWriteCompleted(Runtime, Writer);
-    }
-
-    TPortManager Ports;
-    const TServer::TPtr Server;
-
-public:
-    TTestActorRuntime& Runtime;
-
-private:
-    const TActorId Writer;
-    const TActorId Uploader;
-    TTableId TableId;
-    TVector<ui64> Shards;
-    ui64 ReadId = 0;
+    const TActorId FillReplyTo = Runtime.AllocateEdgeActor();
 };
 
-void CheckFillWaitsForVolatileWrite(bool commit) {
+void CheckFillWaitsForVolatileWrite(bool commit, const TFillIfUnsetTest::TRows& expectedRows) {
     TFillIfUnsetTest test(2);
     test.InsertKeys({1, 2, 3});
     const auto& shard = test.FirstShard();
@@ -451,12 +251,9 @@ void CheckFillWaitsForVolatileWrite(bool commit) {
 
     if (commit) {
         test.WaitVolatileWrite();
-        test.WaitFill();
-        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
-    } else {
-        test.WaitFill();
-        test.ExpectRows({{1, 100}, {2, 100}, {3, 100}});
     }
+    test.WaitFill();
+    test.ExpectRows(expectedRows);
 }
 
 } // namespace
@@ -468,16 +265,6 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         test.InsertKeys({3});
 
         test.Fill({1, 2, 3, 4}, 100);
-        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
-    }
-
-    Y_UNIT_TEST(UploadActorFillsUnsetCellsOfExistingRows) {
-        TFillIfUnsetTest test;
-        test.UpsertRows({{1, 11}, {2, std::nullopt}});
-        test.InsertKeys({3, 4});
-        test.DeleteKeys({4});
-
-        test.FillWithUploadActor({1, 2, 3, 4, 5}, 100);
         test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
     }
 
@@ -529,11 +316,11 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
     }
 
     Y_UNIT_TEST(PreservesWritesAfterVolatileCommit) {
-        CheckFillWaitsForVolatileWrite(true);
+        CheckFillWaitsForVolatileWrite(/*commit=*/true, {{1, 11}, {2, std::nullopt}, {3, 100}});
     }
 
     Y_UNIT_TEST(FillsUnsetCellsAfterVolatileAbort) {
-        CheckFillWaitsForVolatileWrite(false);
+        CheckFillWaitsForVolatileWrite(/*commit=*/false, {{1, 100}, {2, 100}, {3, 100}});
     }
 
     Y_UNIT_TEST(PreservesSnapshotsBeforeAndAfterFill) {
@@ -549,7 +336,7 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         test.Fill({1, 2, 3}, 200);
         test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, std::nullopt}});
 
-        test.PublishColumnForReads();
+        test.MakeValueReadable();
         test.ExpectSnapshotRows(beforeFill, {{1, 11}, {2, std::nullopt}, {3, std::nullopt}});
         test.ExpectSnapshotRows(afterFill, {{1, 11}, {2, std::nullopt}, {3, 100}});
     }
@@ -594,7 +381,7 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         test.WaitFill();
         UNIT_ASSERT_C(!requestedPayload, "FillIfUnset fetched the stored blob");
 
-        test.PublishColumnForReads();
+        test.MakeValueReadable();
         const auto result = test.ReadRows();
         UNIT_ASSERT_VALUES_EQUAL(result->GetRowsCount(), 3u);
         UNIT_ASSERT_VALUES_EQUAL(result->GetCells(0)[0].AsValue<ui32>(), 1u);
@@ -606,19 +393,7 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         UNIT_ASSERT_C(requestedPayload, "A regular read must fetch the cold blob");
     }
 
-    Y_UNIT_TEST(PreservesBuildIdAcrossColumnFamilyChange) {
-        TFillIfUnsetTest test;
-        test.UpsertRows({{1, 11}, {2, std::nullopt}});
-        test.InsertKeys({3});
-
-        test.MoveValueToAlternateFamily();
-        test.RestartShard();
-
-        test.Fill({1, 2, 3}, 100);
-        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
-    }
-
-    Y_UNIT_TEST(RejectsStaleBuild) {
+    Y_UNIT_TEST(RejectsMismatchedTargetId) {
         TFillIfUnsetTest test;
         test.InsertKeys({1});
         auto request = test.MakeFillRequest({1}, 100);

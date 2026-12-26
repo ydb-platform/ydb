@@ -2,7 +2,6 @@
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/ymq/actor/cfg/cfg.h>
 #include "error.h"
-#include "executor.h"
 #include "log.h"
 #include "params.h"
 
@@ -10,17 +9,12 @@
 
 #include <ydb/core/persqueue/public/mlp/mlp.h>
 #include <ydb/core/ymq/attributes/attributes.h>
-#include <ydb/core/ymq/attributes/attributes_md5.h>
 #include <ydb/core/ymq/base/limits.h>
 #include <ydb/core/ymq/base/helpers.h>
 #include <ydb/core/ymq/base/utils.h>
-#include <ydb/core/ymq/proto/records.pb.h>
-#include <ydb/public/lib/value/value.h>
 
 #include <library/cpp/digest/md5/md5.h>
 #include <library/cpp/monlib/metrics/histogram_collector.h>
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 
@@ -43,26 +37,6 @@ private:
             return TDuration::Seconds(Request().GetVisibilityTimeout());
         } else {
             return QueueAttributes_->VisibilityTimeout;
-        }
-    }
-
-    TInstant WaitDeadline() const {
-        return StartTs_ + WaitTime_;
-    }
-
-    bool MaybeScheduleWait() {
-        const TInstant waitDeadline = WaitDeadline();
-        const TInstant now = TActivationContext::Now();
-        const TDuration timeLeft = now < waitDeadline ? waitDeadline - now : TDuration::Zero();
-        if (timeLeft >= TDuration::MilliSeconds(Cfg().GetMinTimeLeftForReceiveMessageWaitMs())) {
-            const TDuration waitStep = Min(TDuration::Seconds(1), waitDeadline - now);
-            this->Schedule(waitStep, new TEvWakeup());
-            TotalWaitDuration_ += waitStep;
-            RLOG_SQS_DEBUG("Schedule wait for " << waitStep.MilliSeconds() << "ms");
-            Retried_ = true;
-            return true;
-        } else {
-            return false;
         }
     }
 
@@ -131,20 +105,7 @@ private:
 
         InitParams();
 
-        if (!FeatureFlags_.EnableSQSMigrationFinished_ || !IsTopicCreated()) {
-            auto receiveRequest = MakeHolder<TSqsEvents::TEvReceiveMessageBatch>();
-            receiveRequest->RequestId = RequestId_;
-            receiveRequest->MaxMessagesCount = MaxMessagesCount_;
-            receiveRequest->ReceiveAttemptId = ReceiveAttemptId_;
-            receiveRequest->VisibilityTimeout = GetVisibilityTimeout();
-            if (WaitTime_ && !FeatureFlags_.EnableSQSMigrationCompatibility_) {
-                receiveRequest->WaitDeadline = WaitDeadline();
-            }
-
-            Send(QueueLeader_, std::move(receiveRequest));
-        } else {
-            DoActionTopicImplementation();
-        }
+        DoActionTopicImplementation();
     }
 
     TString DoGetQueueName() const override {
@@ -152,15 +113,9 @@ private:
     }
 
     void DoFinish() override {
-        if (!Retried_) {
-            const TDuration duration = GetRequestDuration();
-            this->Send(
-                QueueLeader_,
-                new TSqsEvents::TEvLocalCounterChanged(
-                    TSqsEvents::TEvLocalCounterChanged::ECounterType::ReceiveMessageImmediateDuration,
-                    duration.MilliSeconds()
-                )
-            );
+        if (!Retried_ && QueueCounters_) {
+            auto* detailedCounters = QueueCounters_->GetDetailedCounters();
+            COLLECT_HISTOGRAM_COUNTER(detailedCounters, ReceiveMessageImmediate_Duration, GetRequestDuration().MilliSeconds());
         }
     }
 
@@ -172,7 +127,6 @@ private:
             .WaitTime = WaitTime_,
             .ProcessingTimeout = GetVisibilityTimeout(),
             .MaxNumberOfMessage = static_cast<ui32>(MaxMessagesCount_),
-            .SkipMessageGroups = std::move(LockedMessageGroups_),
         };
         // Only client-supplied receive-request-attempt-id enables replay semantics; an
         // auto-generated id would be unique per request and never replayed.
@@ -187,94 +141,6 @@ private:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup, HandleWakeup);
             hFunc(NPQ::NMLP::TEvReadResponse, Handle);
-            hFunc(TSqsEvents::TEvGetMessageGroupsResponse, Handle);
-            hFunc(TSqsEvents::TEvReceiveMessageBatchResponse, HandleReceiveMessageBatchResponse);
-        }
-    }
-
-    void HandleReceiveMessageBatchResponse(TSqsEvents::TEvReceiveMessageBatchResponse::TPtr& ev) {
-        if (ev->Get()->Retried) {
-            Retried_ = true;
-        }
-
-        if (ev->Get()->Failed) {
-            MakeError(Response_.MutableReceiveMessage(), NErrors::INTERNAL_FAILURE);
-        } else if (ev->Get()->OverLimit) {
-            MakeError(Response_.MutableReceiveMessage(), NErrors::OVER_LIMIT);
-        } else {
-            if (ev->Get()->Messages.empty()) {
-                // Fall through to the topic path only when the migration topic exists.
-                // Otherwise Compatibility with TopicCreated=false would hit a missing topic
-                // and surface as an error instead of an empty AWS-compatible receive.
-                if (FeatureFlags_.EnableSQSMigrationCompatibility_ && IsTopicCreated()) {
-                    if (FeatureFlags_.EnableSQSMigrationFinished_ || !IsFifo_) {
-                        return DoActionTopicImplementation();
-                    } else {
-                        Send(QueueLeader_, new TSqsEvents::TEvGetMessageGroups(RequestId_));
-                        return;
-                    }
-                }
-                if (MaybeScheduleWait()) {
-                    return;
-                } else {
-                    this->Send(
-                        QueueLeader_,
-                        new TSqsEvents::TEvLocalCounterChanged(
-                            TSqsEvents::TEvLocalCounterChanged:: ECounterType::ReceiveMessageEmptyCount,
-                            1
-                        )
-                    );
-                }
-            }
-
-            for (auto& message : ev->Get()->Messages) {
-                auto* item = Response_.MutableReceiveMessage()->AddMessages();
-                item->SetApproximateFirstReceiveTimestamp(message.FirstReceiveTimestamp.MilliSeconds());
-                item->SetApproximateReceiveCount(message.ReceiveCount);
-                item->SetMessageId(message.MessageId);
-                item->SetData(message.Data);
-                item->SetMD5OfMessageBody(MD5::Calc(message.Data));
-                item->SetReceiptHandle(EncodeReceiptHandle(message.ReceiptHandle));
-                RLOG_SQS_DEBUG("Encoded receipt handle: " << message.ReceiptHandle);
-                item->SetSentTimestamp(message.SentTimestamp.MilliSeconds());
-                if (message.SenderId) {
-                    item->SetSenderId(message.SenderId);
-                }
-
-                if (message.MessageAttributes) {
-                    TMessageAttributeList attrs;
-                    if (attrs.ParseFromString(message.MessageAttributes)) {
-                        for (auto& a : *attrs.MutableAttributes()) {
-                            item->AddMessageAttributes()->Swap(&a);
-                        }
-                    }
-                    if (item->MessageAttributesSize() > 0) {
-                        const TString md5 = CalcMD5OfMessageAttributes(item->GetMessageAttributes());
-                        item->SetMD5OfMessageAttributes(md5);
-                    }
-                }
-
-                if (IsFifoQueue()) {
-                    item->SetMessageDeduplicationId(message.MessageDeduplicationId);
-                    item->SetMessageGroupId(message.MessageGroupId);
-                    item->SetSequenceNumber(message.SequenceNumber);
-                }
-            }
-        }
-        SendReplyAndDie();
-    }
-
-    void Handle(TSqsEvents::TEvGetMessageGroupsResponse::TPtr& ev) {
-        auto status = ev->Get()->StatusCode;
-        if (status == Ydb::StatusIds::SUCCESS) {
-            LockedMessageGroups_ = std::move(ev->Get()->MessageGroups);
-            DoActionTopicImplementation();
-        } else if (status == Ydb::StatusIds::OVERLOADED) {
-            // a lot of messages. do not fetch from topic
-            SendReplyAndDie();
-        } else {
-            MakeError(Response_.MutableReceiveMessage(), NErrors::INTERNAL_FAILURE);
-            SendReplyAndDie();
         }
     }
 
@@ -434,8 +300,6 @@ private:
     bool ParamsAreInited_ = false;
     size_t MaxMessagesCount_ = 0;
     TDuration TotalWaitDuration_;
-
-    std::vector<TString> LockedMessageGroups_;
 };
 
 IActor* CreateReceiveMessageActor(const NKikimrClient::TSqsRequest& sourceSqsRequest, THolder<IReplyCallback> cb) {

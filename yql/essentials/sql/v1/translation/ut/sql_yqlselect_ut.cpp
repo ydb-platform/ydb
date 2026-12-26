@@ -30,34 +30,34 @@ struct TJoinUsingErrorCase {
 
 constexpr std::array JoinUsingErrorCases = {
     TJoinUsingErrorCase{
-        "SELECT * FROM (VALUES (0)) AS l(key) CROSS JOIN (VALUES (0)) AS r(key) USING (key);",
-        "Cross join should not have ON or USING expression"},
+        .Query = "SELECT * FROM (VALUES (0)) AS l(key) CROSS JOIN (VALUES (0)) AS r(key) USING (key);",
+        .Error = "Cross join should not have ON or USING expression"},
     TJoinUsingErrorCase{
-        "SELECT * FROM (VALUES (1)) JOIN (VALUES (1)) USING (key);",
-        "<main>:1:46: Error: At least one correlation name is required in join"},
+        .Query = "SELECT * FROM (VALUES (1)) JOIN (VALUES (1)) USING (key);",
+        .Error = "<main>:1:46: Error: At least one correlation name is required in join"},
     TJoinUsingErrorCase{
-        "SELECT * FROM (VALUES (1)) JOIN (VALUES (1)) AS rhs(key) USING (key);",
-        "<main>:1:24: Error: JOIN: missing correlation name for source"},
+        .Query = "SELECT * FROM (VALUES (1)) JOIN (VALUES (1)) AS rhs(key) USING (key);",
+        .Error = "<main>:1:24: Error: JOIN: missing correlation name for source"},
     TJoinUsingErrorCase{
-        "SELECT * FROM (VALUES (1)) AS lhs(key) JOIN (VALUES (1)) USING (key);",
-        "<main>:1:54: Error: JOIN: missing correlation name for source"},
+        .Query = "SELECT * FROM (VALUES (1)) AS lhs(key) JOIN (VALUES (1)) USING (key);",
+        .Error = "<main>:1:54: Error: JOIN: missing correlation name for source"},
     TJoinUsingErrorCase{
-        "SELECT * FROM (VALUES (1)) AS `l.h.s`(key) JOIN (VALUES (1)) AS rhs(key) USING (key);",
-        "<main>:1:31: Error: Invalid label: l.h.s, unable to use name with dot symbol"},
+        .Query = "SELECT * FROM (VALUES (1)) AS `l.h.s`(key) JOIN (VALUES (1)) AS rhs(key) USING (key);",
+        .Error = "<main>:1:31: Error: Invalid label: l.h.s, unable to use name with dot symbol"},
     TJoinUsingErrorCase{
-        "SELECT * FROM (VALUES (1)) AS src(key) JOIN (VALUES (1)) AS src(key) USING (key);",
-        "<main>:1:61: Error: Self joins are not supporting ON syntax"},
+        .Query = "SELECT * FROM (VALUES (1)) AS src(key) JOIN (VALUES (1)) AS src(key) USING (key);",
+        .Error = "<main>:1:61: Error: Self joins are not supporting ON syntax"},
     TJoinUsingErrorCase{
-        "WITH x AS (SELECT 1 AS k) SELECT k FROM x JOIN x USING (k);",
-        "<main>:1:48: Error: Self joins are not supporting ON syntax"},
+        .Query = "WITH x AS (SELECT 1 AS k) SELECT k FROM x JOIN x USING (k);",
+        .Error = "<main>:1:48: Error: Self joins are not supporting ON syntax"},
     TJoinUsingErrorCase{
-        "SELECT * FROM (VALUES (1)) AS x(key) JOIN (VALUES (1)) AS y(key) ON x.key = y.key "
-        "JOIN (VALUES (1)) AS z(key) USING (key);",
-        "<main>:1:111: Error: Multi-way JOINs should be connected with ON clause instead of USING clause"},
+        .Query = "SELECT * FROM (VALUES (1)) AS x(key) JOIN (VALUES (1)) AS y(key) ON x.key = y.key "
+                 "JOIN (VALUES (1)) AS z(key) USING (key);",
+        .Error = "<main>:1:111: Error: Multi-way JOINs should be connected with ON clause instead of USING clause"},
     TJoinUsingErrorCase{
-        "SELECT * FROM (VALUES (0)) AS l(key) JOIN (VALUES (0)) AS r(key) USING (key) "
-        "JOIN (VALUES (0)) AS e(key) USING (key);",
-        "<main>:1:66: Error: Multi-way JOINs should be connected with ON clause instead of USING clause"},
+        .Query = "SELECT * FROM (VALUES (0)) AS l(key) JOIN (VALUES (0)) AS r(key) USING (key) "
+                 "JOIN (VALUES (0)) AS e(key) USING (key);",
+        .Error = "<main>:1:66: Error: Multi-way JOINs should be connected with ON clause instead of USING clause"},
 };
 
 } // namespace

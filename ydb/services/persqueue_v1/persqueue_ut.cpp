@@ -13,6 +13,7 @@
 #include <ydb/core/mon/mon.h>
 #include <ydb/core/testlib/test_pq_client.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
+#include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/public/cluster_tracker/cluster_tracker.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
@@ -69,8 +70,8 @@ using namespace NNetClassifier;
 TAutoPtr<IEventHandle> GetClassifierUpdate(TServer& server, const TActorId sender) {
     auto& actorSystem = *server.GetRuntime();
     actorSystem.Send(
-            new IEventHandle(MakeNetClassifierID(), sender,
-            new TEvNetClassifier::TEvSubscribe()
+            IEventHandle::Create(MakeNetClassifierID(), sender,
+            NActors::NewEvent<TEvNetClassifier::TEvSubscribe>()
         ));
 
     TAutoPtr<IEventHandle> handle;
@@ -1351,7 +1352,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         // Without retrying the test is flaky as the cachedData might be empty.
         THolder<TEvPQ::TEvGetFullDirectReadData> cachedData;
         while (true) {
-            cachedData = RequestCacheData(runtime, new TEvPQ::TEvGetFullDirectReadData());
+            cachedData = RequestCacheData(runtime, NActors::NewEvent<TEvPQ::TEvGetFullDirectReadData>());
             if (!cachedData->Data.empty()) {
                 break;
             }
@@ -1364,7 +1365,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         setup.DoRead(assignResult.AssignId, nextReadId, totalMsg, 30);
 
         Sleep(TDuration::Seconds(1));
-        cachedData = RequestCacheData(runtime, new TEvPQ::TEvGetFullDirectReadData());
+        cachedData = RequestCacheData(runtime, NActors::NewEvent<TEvPQ::TEvGetFullDirectReadData>());
         UNIT_ASSERT_VALUES_EQUAL(cachedData->Data.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(cachedData->Data.begin()->second.StagedReads.size(), 0);
         UNIT_ASSERT_VALUES_EQUAL(cachedData->Data.begin()->second.Reads.size(), 0);
@@ -1399,7 +1400,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         setup.DoRead(assignId, nextReadId, totalMsg, 50);
 
         Sleep(TDuration::Seconds(1));
-        auto cachedData = RequestCacheData(runtime, new TEvPQ::TEvGetFullDirectReadData());
+        auto cachedData = RequestCacheData(runtime, NActors::NewEvent<TEvPQ::TEvGetFullDirectReadData>());
         UNIT_ASSERT_VALUES_EQUAL(cachedData->Data.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(cachedData->Data.begin()->second.StagedReads.size(), 0);
         UNIT_ASSERT_VALUES_EQUAL(cachedData->Data.begin()->second.Reads.size(), 0);
@@ -1811,7 +1812,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         // No control session:
         setup.SendReadSessionAssign(assignId, 1, 0, Ydb::StatusIds::BAD_REQUEST);
 
-        auto cachedData = RequestCacheData(runtime, new TEvPQ::TEvGetFullDirectReadData());
+        auto cachedData = RequestCacheData(runtime, NActors::NewEvent<TEvPQ::TEvGetFullDirectReadData>());
         UNIT_ASSERT_VALUES_EQUAL(cachedData->Data.size(), 0);
     }
 
@@ -1945,7 +1946,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         UNIT_ASSERT(setup.DirectStream->Read(&resp));
 
         Cerr << "Request cache data\n";
-        auto cachedData = RequestCacheData(runtime, new TEvPQ::TEvGetFullDirectReadData());
+        auto cachedData = RequestCacheData(runtime, NActors::NewEvent<TEvPQ::TEvGetFullDirectReadData>());
         UNIT_ASSERT_VALUES_EQUAL(cachedData->Data.size(), 1);
 
         Cerr << "Kill the tablet\n";
@@ -1953,7 +1954,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         Cerr << "Get session closure\n";
         setup.ExpectDestroyPartitionSession(assignId);
         Cerr << "Check caching service data empty\n";
-        cachedData = RequestCacheData(runtime, new TEvPQ::TEvGetFullDirectReadData());
+        cachedData = RequestCacheData(runtime, NActors::NewEvent<TEvPQ::TEvGetFullDirectReadData>());
         UNIT_ASSERT_VALUES_EQUAL(cachedData->Data.size(), 0);
     }
 
@@ -2025,7 +2026,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
     }
 
             Cerr << " checkCachedData for Gen: " << generation << Endl;
-            auto cachedData = RequestCacheData(runtime, new TEvPQ::TEvGetFullDirectReadData());
+            auto cachedData = RequestCacheData(runtime, NActors::NewEvent<TEvPQ::TEvGetFullDirectReadData>());
             CHECK_EQUAL(cachedData->Data.size(), 1);
             CHECK_EQUAL(cachedData->Data[0].first.PartitionSessionId, assignId);
             if (generation) {
@@ -2378,6 +2379,62 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
             }
 
             context.TryCancel();
+        }
+    }
+
+    Y_UNIT_TEST(TopicServiceRejectsInvalidWriteRequestFormat) {
+        auto settings = PQSettings();
+        settings.PQConfig.SetTopicsAreFirstClassCitizen(true);
+        settings.PQConfig.SetUseSrcIdMetaMappingInFirstClass(false);
+
+        NPersQueue::TTestServer server(settings);
+        const TString topic = "/Root/PQ/mixed-write-request";
+        server.AnnoyingClient->CreateTopicNoLegacy(topic, 1);
+        auto channel = grpc::CreateChannel("localhost:" + ToString(server.GrpcPort), grpc::InsecureChannelCredentials());
+        auto stub = Ydb::Topic::V1::TopicService::NewStub(channel);
+
+        for (const auto& [codec, mixed] : std::initializer_list<std::pair<i32, bool>>{
+                 {Ydb::Topic::CODEC_RAW, true},
+                 {Ydb::Topic::CODEC_BATCH_KAFKA, true},
+                 {Ydb::Topic::CODEC_BATCH_KAFKA, false},
+                 {20001, false}}) {
+            grpc::ClientContext context;
+            context.AddMetadata("x-ydb-database", "/Root");
+            context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(30));
+            auto stream = stub->StreamWrite(&context);
+
+            Ydb::Topic::StreamWriteMessage::FromClient request;
+            Ydb::Topic::StreamWriteMessage::FromServer response;
+            auto* init = request.mutable_init_request();
+            init->set_path(topic);
+            init->set_producer_id(TStringBuilder() << codec << "-" << mixed);
+            init->set_partition_id(0);
+
+            UNIT_ASSERT(stream->Write(request));
+            UNIT_ASSERT(stream->Read(&response));
+            UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::SUCCESS, response.ShortDebugString());
+
+            request.Clear();
+            auto* write = request.mutable_write_request();
+            write->set_codec(codec);
+            auto* message = write->add_messages();
+            message->set_seq_no(1);
+            message->set_data("ordinary message");
+            if (mixed) {
+                auto* batch = write->add_encoded_batch();
+                batch->set_min_seq_no(2);
+                batch->set_max_seq_no(3);
+                batch->set_messages_count(2);
+                batch->set_data("encoded batch");
+            }
+
+            UNIT_ASSERT(stream->Write(request));
+            UNIT_ASSERT(stream->Read(&response));
+            UNIT_ASSERT_VALUES_EQUAL_C(response.status(), Ydb::StatusIds::BAD_REQUEST, response.ShortDebugString());
+            UNIT_ASSERT_STRING_CONTAINS(response.ShortDebugString(), mixed
+                ? "Write request contains both messages and encoded batches"
+                : "requires encoded_batch instead of messages");
+            UNIT_ASSERT(!stream->Read(&response));
         }
     }
 
@@ -4605,9 +4662,9 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         runtime->Send(new IEventHandle(session, edge, init.Release()));
 
         auto acknowledgeWrite = [&] {
-            auto result = MakeHolder<TStreamContext::TEvWriteFinished>();
+            auto result = NActors::MakeEventUnique<TStreamContext::TEvWriteFinished>();
             result->Success = true;
-            runtime->Send(new IEventHandle(session, edge, result.Release()));
+            runtime->Send(IEventHandle::Create(session, edge, result.release()));
         };
 
         using TEvWriteRequest = TStreamContext::TRpcEvents::TEvWriteRequest;
@@ -6360,7 +6417,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
 
         const auto edgeActorID = setup.GetServer().GetRuntime()->AllocateEdgeActor();
 
-        setup.GetServer().GetRuntime()->Send(new IEventHandle(NPQ::NClusterTracker::MakeClusterTrackerID(), edgeActorID, new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe));
+        setup.GetServer().GetRuntime()->Send(IEventHandle::Create(NPQ::NClusterTracker::MakeClusterTrackerID(), edgeActorID, NActors::NewEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe>()));
         log << TLOG_INFO << "Wait for cluster tracker event";
         auto clustersUpdate = setup.GetServer().GetRuntime()->GrabEdgeEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvClustersUpdate>();
 
@@ -6398,7 +6455,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         TInstant now(TInstant::Now());
         auto session = setup.InitWriteSession(GenerateSessionSetupWithPreferredCluster(setup.GetRemoteCluster()));
 
-        setup.GetServer().GetRuntime()->Send(new IEventHandle(NPQ::NClusterTracker::MakeClusterTrackerID(), edgeActorID, new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe));
+        setup.GetServer().GetRuntime()->Send(IEventHandle::Create(NPQ::NClusterTracker::MakeClusterTrackerID(), edgeActorID, NActors::NewEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe>()));
         log << TLOG_INFO << "Wait for cluster tracker event";
         auto clustersUpdate = setup.GetServer().GetRuntime()->GrabEdgeEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvClustersUpdate>();
         AssertStreamingSessionAlive(session.first);
@@ -6422,7 +6479,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
 
         setup.GetFlatMsgBusPQClient().UpdateDC(setup.GetRemoteCluster(), false, true);
 
-        setup.GetServer().GetRuntime()->Send(new IEventHandle(NPQ::NClusterTracker::MakeClusterTrackerID(), edgeActorID, new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe));
+        setup.GetServer().GetRuntime()->Send(IEventHandle::Create(NPQ::NClusterTracker::MakeClusterTrackerID(), edgeActorID, NActors::NewEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe>()));
         log << TLOG_INFO << "Wait for cluster tracker event";
         auto clustersUpdate = setup.GetServer().GetRuntime()->GrabEdgeEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvClustersUpdate>();
         TInstant now(TInstant::Now());

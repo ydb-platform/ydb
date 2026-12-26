@@ -107,6 +107,49 @@ Y_UNIT_TEST_SUITE(KqpOlapCompact) {
         UNIT_ASSERT_VALUES_EQUAL(CountPortionsWithColumn(testHelper, "Extra"), 0);
         testHelper.ReadData("SELECT COUNT(*) FROM `/Root/ColumnTable` WHERE Extra IS NULL", "[[1000u]]");
     }
+
+    Y_UNIT_TEST(CascadeActualizesSubColumnsDenseEncoding) {
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+        csController->SetOverridePeriodicWakeupActivationPeriod(TDuration::Seconds(1));
+        csController->SetOverrideTasksActualizationLag(TDuration::Zero());
+        csController->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
+
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        settings.FeatureFlags.SetEnableForcedColumnCompactions(true);
+        settings.AppConfig.MutableColumnShardConfig()->SetReaderClassName("TRIVIAL");
+        TTestHelper testHelper(settings);
+
+        testHelper.ExecuteQuery(R"(
+            CREATE TABLE `/Root/ColumnTable` (Col1 Uint64 NOT NULL, Col2 JsonDocument, PRIMARY KEY (Col1))
+            PARTITION BY HASH(Col1) WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        )");
+        testHelper.ExecuteQuery(R"(
+            ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2,
+                `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `OTHERS_ALLOWED_FRACTION`=`0`,
+                `DENSE_ENCODING_VERSION`=`0`);
+        )");
+        testHelper.ExecuteQuery(R"(
+            UPSERT INTO `/Root/ColumnTable` (Col1, Col2) VALUES
+                (1u, JsonDocument('{"a":"one"}')), (2u, JsonDocument('{"a":"two"}'));
+        )");
+        const TString select = "SELECT Col1, Col2 FROM `/Root/ColumnTable` ORDER BY Col1";
+        const TString expected = R"([[1u;["{\"a\":\"one\"}"]];[2u;["{\"a\":\"two\"}"]]])";
+        testHelper.ReadDataExecQuery(select, expected);
+        const auto versionsBefore = GetPortionSchemaVersions(testHelper);
+        UNIT_ASSERT_VALUES_EQUAL(versionsBefore.size(), 1);
+
+        testHelper.ExecuteQuery(R"(
+            ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (ACTION=ALTER_COLUMN, NAME=Col2,
+                `DATA_ACCESSOR_CONSTRUCTOR.CLASS_NAME`=`SUB_COLUMNS`, `OTHERS_ALLOWED_FRACTION`=`0`,
+                `DENSE_ENCODING_VERSION`=`1`);
+        )");
+        csController->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
+        Compact(testHelper, /*cascade=*/true);
+        const auto versionsAfter = GetPortionSchemaVersions(testHelper);
+        UNIT_ASSERT_VALUES_EQUAL(versionsAfter.size(), 1);
+        UNIT_ASSERT_GT(versionsAfter.front(), versionsBefore.front());
+        testHelper.ReadDataExecQuery(select, expected);
+    }
 }
 
 }   // namespace NKikimr::NKqp

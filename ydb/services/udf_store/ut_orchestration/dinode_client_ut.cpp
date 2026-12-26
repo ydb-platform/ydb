@@ -9,6 +9,7 @@
 #include <ydb/services/udf_store/compile_controller/events.h>
 #include <ydb/services/udf_store/events.h>
 #include <ydb/services/udf_store/service.h>
+#include <ydb/services/udf_store/wasm_artifact_load_actor.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
@@ -59,7 +60,7 @@ private:
                 entry.DomainInfo->Params.SetWasmCompileController(ControllerTabletId);
             }
         }
-        Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(navigate), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(navigate), 0, ev->Cookie);
     }
 
     const ui64 ControllerTabletId;
@@ -138,18 +139,19 @@ public:
     //! can serve. Delivering its result directly is the seam that lets the
     //! orchestration code run without a database behind it.
     void InitializeService() {
-        SendToService(new TEvArtifactTableInitialized(TStringBuilder() << TestDatabase << "/.metadata/udf_store/artifacts/" << TestCpuSpec));
+        SendToService(NActors::NewEvent<TEvArtifactTableInitialized>(
+            TStringBuilder() << TestDatabase << "/.metadata/udf_store/artifacts/" << TestCpuSpec));
         Settle();
     }
 
     void SendToService(NActors::IEventBase* event) {
-        Runtime.Send(new IEventHandle(ServiceId, Sender, event), 0, true);
+        Runtime.Send(IEventHandle::Create(ServiceId, Sender, event), 0, true);
     }
 
     //! Hands the service an assignment the way the controller would, without
     //! having to drive the controller into producing exactly this one.
     void SendAssignment(const TString& name, const TString& uid, ui64 assignmentId, const TString& cpuSpec = TestCpuSpec, bool isLibrary = false,
-        TMaybe<ui64> generation = Nothing())
+        TMaybe<ui64> generation = Nothing(), const TString& manifest = "{}")
     {
         auto ev = std::make_unique<TEvCompileController::TEvAssignCompile>();
         auto& record = ev->Record;
@@ -159,7 +161,7 @@ public:
         key.SetUid(uid);
         key.SetCpuSpec(cpuSpec);
         record.SetAssignmentId(assignmentId);
-        record.SetManifest("{}");
+        record.SetManifest(manifest);
         // By default speak for the leader the service actually registered with,
         // so that only the tests about generations have to think about them.
         record.SetControllerGeneration(generation.GetOrElse(SeenGeneration));
@@ -170,19 +172,39 @@ public:
     //! Delivers a snapshot the way the metadata provider would, which is what
     //! makes the service decide whether a module needs compiling at all.
     void SendSnapshot(const TVector<TModuleDesc>& modules) {
-        SendToService(new NMetadata::NProvider::TEvRefreshSubscriberData(MakeSnapshot(modules)));
+        SendToService(NActors::NewEvent<NMetadata::NProvider::TEvRefreshSubscriberData>(MakeSnapshot(modules)));
         Settle();
     }
 
     //! Stands in for the compile actor's local reply. The actor itself cannot
     //! run here: every step of it goes through YQL.
     void ReportCompileResult(const TString& name, bool success, bool deferred = false) {
-        SendToService(new TEvWasmCompileResponse(success, name, success ? TString() : "boom", deferred));
+        SendToService(NActors::NewEvent<TEvWasmCompileResponse>(success, name, success ? TString() : "boom", deferred));
+        Settle();
+    }
+
+    void SendReady(const TString& name, const TString& uid, bool library = false) {
+        auto ready = std::make_unique<TEvCompileController::TEvArtifactReady>();
+        auto& key = *ready->Record.MutableKey();
+        key.SetName(name);
+        key.SetKind(library ? NKikimrUdfStore::ARTIFACT_KIND_LIBRARY : NKikimrUdfStore::ARTIFACT_KIND_MODULE);
+        key.SetUid(uid);
+        key.SetCpuSpec(TestCpuSpec);
+        SendToService(ready.release());
+        Settle();
+    }
+
+    void FinishLoad(const TString& name) {
+        SendToService(new TEvReadBodyResponse(true, name, EUdfType::WASM));
         Settle();
     }
 
     void Settle(TDuration duration = SettleTime) {
         Runtime.SimulateSleep(duration);
+    }
+
+    ui32 ArtifactLoads() const {
+        return SeenArtifactLoads;
     }
 
     ui32 NavigateCount() const {
@@ -226,6 +248,11 @@ public:
 private:
     void Observe(TAutoPtr<IEventHandle>& ev) {
         switch (ev->GetTypeRewrite()) {
+            case NActors::TEvents::TSystem::Bootstrap:
+                if (ev->Sender == ServiceId && dynamic_cast<TWasmArtifactLoadActor*>(Runtime.FindActor(ev->GetRecipientRewrite()))) {
+                    ++SeenArtifactLoads;
+                }
+                break;
             case TEvTxProxySchemeCache::TEvNavigateKeySet::EventType: {
                 // The store initializer navigates too, for the metadata tables
                 // it creates. Only a lookup of the database itself, which is a
@@ -264,6 +291,7 @@ private:
     TActorId Sender;
     TActorId ServiceId;
 
+    ui32 SeenArtifactLoads = 0;
     ui32 SeenNavigates = 0;
     ui64 SeenGeneration = 0;
     TVector<NKikimrUdfStore::TEvRegister> SeenRegisters;
@@ -318,6 +346,125 @@ Y_UNIT_TEST_SUITE(WasmCompileControllerClient) {
         UNIT_ASSERT_VALUES_EQUAL(key.GetUid(), "u1");
         UNIT_ASSERT_VALUES_EQUAL(key.GetCpuSpec(), TestCpuSpec);
         UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(key.GetKind()), static_cast<int>(NKikimrUdfStore::ARTIFACT_KIND_MODULE));
+    }
+
+    Y_UNIT_TEST(DisabledNativeImportsSkipPreviouslyStoredConsumers) {
+        TDinodeEnv env;
+        env.InitializeService();
+        const TString withHost = R"({
+            "module_name":"WithHost","module_type":"module","module_kind":"wasm",
+            "required_native_modules":["native_math"],"functions":[{"name":"f","result_type":"Int64"}]})";
+        env.SendSnapshot({
+            { .Name = "WithHost", .Uid = "u1", .Manifest = withHost },
+            { .Name = "Plain", .Uid = "u2" },
+        });
+
+        UNIT_ASSERT_VALUES_EQUAL(env.NeedArtifacts().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.NeedArtifacts().front().GetKey().GetName(), "Plain");
+
+        env.SendAssignment("WithHost", "u1", 42, TestCpuSpec, false, Nothing(), withHost);
+        env.ReportCompileResult("WithHost", true);
+        UNIT_ASSERT_VALUES_EQUAL(env.Done().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.Done().front().GetAssignmentId(), 42);
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 0);
+
+        env.SendAssignment("Plain", "u2", 43, TestCpuSpec, false, Nothing(), MakeManifest("Plain"));
+        env.ReportCompileResult("Plain", true);
+        UNIT_ASSERT_VALUES_EQUAL(env.Done().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
+    }
+
+    void CheckWasmReplacement(bool compileFirst) {
+        TDinodeEnv env;
+        env.InitializeService();
+        const auto manifest = MakeManifest("M");
+        env.SendSnapshot({ { .Name = "M", .Uid = "u1" } });
+        env.SendAssignment("M", "u1", 42, TestCpuSpec, false, Nothing(), manifest);
+        env.ReportCompileResult("M", true);
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
+
+        // The metadata update overtakes the old loader's response.
+        env.SendSnapshot({ { .Name = "M", .Uid = "u2" } });
+        env.SendAssignment("M", "u2", 43, TestCpuSpec, false, Nothing(), manifest);
+        UNIT_ASSERT(env.Failed().empty());
+
+        if (compileFirst) {
+            env.ReportCompileResult("M", true);
+            UNIT_ASSERT_VALUES_EQUAL(env.Done().size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
+        }
+        env.FinishLoad("M");
+        if (!compileFirst) {
+            env.ReportCompileResult("M", true);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(env.Done().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(env.Done().back().GetAssignmentId(), 43);
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
+
+        env.FinishLoad("M");
+        env.SendReady("M", "u2");
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
+    }
+
+    Y_UNIT_TEST(LateWasmLoadDoesNotHideReplacement) {
+        CheckWasmReplacement(false);
+    }
+
+    Y_UNIT_TEST(WasmReplacementCompilesWhilePreviousVersionLoads) {
+        CheckWasmReplacement(true);
+    }
+
+    Y_UNIT_TEST(SupersededQueuedWasmLoadIsSkipped) {
+        TDinodeEnv env;
+        env.InitializeService();
+        const auto manifest = MakeManifest("M");
+        for (ui64 id = 1; id <= 3; ++id) {
+            const TString uid = TStringBuilder() << "u" << id;
+            env.SendSnapshot({ { .Name = "M", .Uid = uid } });
+            env.SendAssignment("M", uid, id, TestCpuSpec, false, Nothing(), manifest);
+            env.ReportCompileResult("M", true);
+        }
+        UNIT_ASSERT(env.Failed().empty());
+        UNIT_ASSERT_VALUES_EQUAL(env.Done().size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
+        // Once u1 finishes, only u3 is still current.
+        env.FinishLoad("M");
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
+        env.FinishLoad("M");
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
+    }
+
+    Y_UNIT_TEST(QueuedAndActiveWasmLoadsTrackLibraryVersions) {
+        TDinodeEnv env;
+        env.InitializeService();
+        const auto snapshot = [&](const TString& uid, const TString& libraryUid) {
+            env.SendSnapshot({
+                { .Name = "L", .Uid = libraryUid, .Type = EUdfType::LIBRARY },
+                { .Name = "M", .Uid = uid, .Manifest = MakeManifest("M", { "L" }) },
+            });
+        };
+        snapshot("u1", "v1");
+        env.SendReady("L", "v1", true);
+        env.SendReady("M", "u1");
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
+        snapshot("u2", "v1");
+        env.SendReady("M", "u2");
+        // The queued u2 still refers to v1 when its dependency changes.
+        snapshot("u2", "v2");
+        env.FinishLoad("M");
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
+        env.SendReady("L", "v2", true);
+        env.SendReady("M", "u2");
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
+        // A ready replacement also has to survive a late reply from v2.
+        snapshot("u2", "v3");
+        env.SendReady("L", "v3", true);
+        env.SendReady("M", "u2");
+        env.FinishLoad("M");
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 3);
+        env.FinishLoad("M");
+        env.SendReady("M", "u2");
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 3);
     }
 
     Y_UNIT_TEST(GapIsReportedOncePerUid) {

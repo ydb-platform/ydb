@@ -14,6 +14,7 @@
 #include <ydb/core/kqp/opt/rbo/kqp_rbo.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider_impl.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <ydb/core/kqp/query_plan/table_label.h>
 #include <ydb/library/formats/arrow/protos/ssa.pb.h>
 #include <ydb/library/yql/dq/actors/protos/dq_stats.pb.h>
 #include <ydb/library/yql/dq/opt/dq_opt.h>
@@ -139,6 +140,13 @@ struct TSerializerCtx {
         , OptimizeCtx(optCtx)
     {}
 
+    NJson::TJsonValue TableLabel(const TKikimrTableDescription& table, const TString& path) const {
+        if (TablesData->IsBoundPath(path)) {
+            return DeferredTableLabel(path, Database);
+        }
+        return table.RelativePath ? *table.RelativePath : path;
+    }
+
     TMap<TString, TTableInfo> Tables;
     TMap<TString, TExprNode::TPtr> BindNameToStage;
     TMap<TString, ui32> StageGuidToId;
@@ -257,6 +265,11 @@ public:
         for (ui32 resId = 0; resId < Tx.Results().Size(); ++resId) {
             auto res = Tx.Results().Item(resId);
             auto& planNode = AddPlanNode(phaseNode);
+            if (TxProto.HasVectorExecution()) {
+                // Runtime isolation/resource checks can still select the
+                // ordinary stages retained in this cached plan.
+                planNode.NodeInfo["VectorExecutionCandidate"] = true;
+            }
 
             TStringBuilder typeName;
             if (SerializerCtx.PrecomputePhases.find(TxId) != SerializerCtx.PrecomputePhases.end()) {
@@ -652,7 +665,7 @@ private:
             readInfo.Type = EPlanTableReadType::Lookup;
             TString tablePath(tableLookup.Table().Path().Value());
             auto& tableData = SerializerCtx.TablesData->GetTable(SerializerCtx.Cluster, tablePath);
-            planNode.NodeInfo["Table"] = tableData.RelativePath ? *tableData.RelativePath : tablePath;
+            planNode.NodeInfo["Table"] = SerializerCtx.TableLabel(tableData, tablePath);
             planNode.NodeInfo["Path"] = tablePath;
 
             readInfo.Columns.reserve(tableLookup.Columns().Size());
@@ -739,6 +752,10 @@ private:
             TVector<TString> readColumns;
             readColumns.reserve(vectorSearch.Columns().Size());
             for (const auto& column : vectorSearch.Columns()) {
+                if (vectorSearch.ScoreColumn().IsValid() && column.Value() == vectorSearch.ScoreColumn().Cast().Value()) {
+                    planNode.NodeInfo["VectorScores"] = true;
+                    continue;
+                }
                 columns.AppendValue(column.Value());
                 readColumns.push_back(TString(column.Value()));
                 if (postingMeta && !postingMeta->Columns.contains(readColumns.back())) {
@@ -747,7 +764,7 @@ private:
             }
 
             if (!covered) {
-                planNode.NodeInfo["Table"] = tableData.RelativePath ? *tableData.RelativePath : tablePath;
+                planNode.NodeInfo["Table"] = SerializerCtx.TableLabel(tableData, tablePath);
                 planNode.NodeInfo["Path"] = tablePath;
 
                 TTableRead readInfo;
@@ -800,7 +817,7 @@ private:
     template<typename TColumnsIterator>
     void ProcessReadRangesCommon(const TReadRangesParams& params, TTableRead& readInfo, TOperator& op, TQueryPlanNode& planNode, TColumnsIterator columnsIter) {
         auto& tableData = SerializerCtx.TablesData->GetTable(SerializerCtx.Cluster, params.TablePath);
-        op.Properties["Table"] = tableData.RelativePath ? *tableData.RelativePath : params.TablePath;
+        op.Properties["Table"] = SerializerCtx.TableLabel(tableData, params.TablePath);
         op.Properties["Path"] = params.TablePath;
         planNode.NodeInfo["Tables"].AppendValue(op.Properties["Table"]);
 
@@ -1267,7 +1284,7 @@ private:
             if (settings.Mode().StringValue() != "fill_table") {
                 tablePath = settings.Table().Path().StringValue();
                 const auto& tableData = SerializerCtx.TablesData->GetTable(SerializerCtx.Cluster, tablePath);
-                op.Properties["Table"] = tableData.RelativePath ? *tableData.RelativePath : tablePath;
+                op.Properties["Table"] = SerializerCtx.TableLabel(tableData, tablePath);
                 op.Properties["Path"] = tablePath;
             } else {
                 const auto originalPathNode = GetSetting(settings.Settings().Ref(), "OriginalPath");
@@ -2282,7 +2299,7 @@ private:
 
         TOperator op;
         op.Properties["Name"] = readName;
-        op.Properties["Table"] = tableData.RelativePath ? *tableData.RelativePath : tablePath;
+        op.Properties["Table"] = SerializerCtx.TableLabel(tableData, tablePath);
         op.Properties["Path"] = tablePath;
         auto& columns = op.Properties["ReadColumns"];
         for (auto const& col : lookup.Columns()) {
@@ -2376,7 +2393,7 @@ private:
             std::string ColumnName{};
         };
         auto& tableData = SerializerCtx.TablesData->GetTable(SerializerCtx.Cluster, tablePath);
-        op.Properties["Table"] = tableData.RelativePath ? *tableData.RelativePath : tablePath;
+        op.Properties["Table"] = SerializerCtx.TableLabel(tableData, tablePath);
         op.Properties["Path"] = tablePath;
         planNode.NodeInfo["Tables"].AppendValue(op.Properties["Table"]);
         TVector<TKeyPartRange> scanRangeDescr(tableData.Metadata->KeyColumnNames.size());

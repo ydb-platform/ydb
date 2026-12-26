@@ -212,7 +212,7 @@ private:
     void HandleTick(TEvSkipper::TEvTick::TPtr& ev) {
         Tick();
         if (ev->Sender) {
-            Send(ev->Sender, new TEvSkipper::TEvTickComplete());
+            Send(ev->Sender, NActors::NewEvent<TEvSkipper::TEvTickComplete>());
         }
     }
 
@@ -228,7 +228,7 @@ private:
         Evaluate(now);
         Publish(now);
         if (!IsStopping() && Options.ScheduleTicks) {
-            Schedule(ControllerTickInterval, new TEvSkipper::TEvTick());
+            Schedule(ControllerTickInterval, NActors::NewEvent<TEvSkipper::TEvTick>());
         }
     }
 
@@ -264,7 +264,7 @@ private:
         const auto recipient = SelfId();
         if (method == EYdbMethod::SelfCheck) {
             Options.Clients->SelfCheck(std::move(request), [system, recipient](TSelfCheckResult result) {
-                system->Send(new NActors::IEventHandle(recipient, {}, new TEvSkipper::TEvSelfCheckReply(std::move(result))));
+                system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvSkipper::TEvSelfCheckReply>(std::move(result))));
             });
             return true;
         }
@@ -272,7 +272,7 @@ private:
             endpoint.RepollConnectivity = false;
         }
         Options.Clients->GetState(std::move(request), method, [system, recipient](TStateResult result) {
-            system->Send(new NActors::IEventHandle(recipient, {}, new TEvSkipper::TEvStateReply(std::move(result))));
+            system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvSkipper::TEvStateReply>(std::move(result))));
         });
         return true;
     }
@@ -339,7 +339,7 @@ private:
                 HealthRotation.erase(pile);
                 ConnectivityRotation.erase(pile);
             }
-            HealthState.EndpointModes.erase(uri);
+            HealthState.EndpointSelfChecks.erase(uri);
             WarnedAbsent.erase(uri);
             it = Endpoints.erase(it);
         }
@@ -386,7 +386,7 @@ private:
         auto* system = NActors::TActivationContext::ActorSystem();
         const auto recipient = SelfId();
         Options.Clients->Discover(std::move(request), [system, recipient](TInventoryResult result) {
-            system->Send(new NActors::IEventHandle(recipient, {}, new TEvSkipper::TEvInventoryReply(std::move(result))));
+            system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvSkipper::TEvInventoryReply>(std::move(result))));
         });
     }
 
@@ -556,7 +556,7 @@ private:
         auto* system = NActors::TActivationContext::ActorSystem();
         const auto recipient = SelfId();
         Options.Clients->ReadDatabases(std::move(request), method, std::move(path), [system, recipient](TDatabaseResult result) {
-            system->Send(new NActors::IEventHandle(recipient, {}, new TEvSkipper::TEvDatabaseReply(std::move(result))));
+            system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvSkipper::TEvDatabaseReply>(std::move(result))));
         });
     }
 
@@ -927,11 +927,10 @@ private:
 
     void ResetContinuity() {
         ActiveGeneration.reset();
-        // A missing view breaks evidence continuity, but not knowledge of the
-        // last roles or their reset boundary. Recovery must still detect a BSC
-        // move and exclude cached replies sent before an observed role change.
+        // Keep the last roles and their reset boundary to detect a BSC move
+        // on recovery. Endpoint replies also survive a missing view, so keep
+        // their modes and send times to distinguish returns from cached fallback.
         HealthState.CleanSince.clear();
-        HealthState.EndpointModes.clear();
         Confirmations = {};
     }
 
@@ -1233,7 +1232,7 @@ private:
         auto* system = NActors::TActivationContext::ActorSystem();
         const auto recipient = SelfId();
         if (!Options.Clients->Update(std::move(request), plan, authorization, [system, recipient](TUpdateResult result) {
-            system->Send(new NActors::IEventHandle(recipient, {}, new TEvSkipper::TEvUpdateReply(std::move(result))));
+            system->Send(NActors::IEventHandle::Create(recipient, {}, NActors::NewEvent<TEvSkipper::TEvUpdateReply>(std::move(result))));
         })) {
             // Local preparation used up the authorization: no callback will
             // arrive and no invocation may be counted or own this slot.
@@ -1659,7 +1658,7 @@ private:
                     result = *error;
                 } else if (!rechecked && review->second.Command.Action != EOperationKind::Rejoin) {
                     if (DatabaseRecheck) {
-                        Send(sender, new TEvSkipper::TEvCommandResult(Error(409, "DATABASE_RECHECK_IN_PROGRESS")), 0, cookie);
+                        Send(sender, NActors::NewEvent<TEvSkipper::TEvCommandResult>(Error(409, "DATABASE_RECHECK_IN_PROGRESS")), 0, cookie);
                         return;
                     }
                     const auto& uri = review->second.Plan.Endpoint;
@@ -1691,11 +1690,11 @@ private:
             }
             Publish(now);
         }
-        Send(sender, new TEvSkipper::TEvCommandResult(std::move(result)), 0, cookie);
+        Send(sender, NActors::NewEvent<TEvSkipper::TEvCommandResult>(std::move(result)), 0, cookie);
     }
 
     void HandleReady(TEvSkipper::TEvReady::TPtr& ev) {
-        Send(ev->Sender, new TEvSkipper::TEvReadyAck(), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<TEvSkipper::TEvReadyAck>(), 0, ev->Cookie);
     }
 
     void Publish(TMonotonic now) {
@@ -1769,7 +1768,7 @@ private:
     void HandleStop(TEvSkipper::TEvStop::TPtr& ev) {
         Stopping = true;
         Publish(NActors::TActivationContext::Monotonic());
-        Send(ev->Sender, new TEvSkipper::TEvStopped());
+        Send(ev->Sender, NActors::NewEvent<TEvSkipper::TEvStopped>());
     }
 
     STRICT_STFUNC(StateWork,

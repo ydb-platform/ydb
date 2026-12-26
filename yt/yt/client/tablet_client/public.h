@@ -251,6 +251,7 @@ DEFINE_ENUM(ESecondaryIndexKind,
     ((FullSync)                 (0))
     ((Unfolding)                (1))
     ((Unique)                   (2))
+    ((Projection)               (3))
 );
 
 struct TUnfoldedColumns;

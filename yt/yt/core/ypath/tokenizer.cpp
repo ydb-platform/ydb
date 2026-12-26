@@ -2,18 +2,49 @@
 
 #include <yt/yt/core/misc/error.h>
 
-#include <yt/yt/core/yson/token.h>
-
 namespace NYT::NYPath {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TTokenizer::TTokenizer(TYPathBuf path)
+namespace {
+
+[[noreturn]] void ThrowMalformedEscapeSequence(TStringBuf context)
+{
+    THROW_ERROR_EXCEPTION("Malformed escape sequence %Qv in YPath",
+        context);
+}
+
+int ParseHexDigit(char ch, TStringBuf context)
+{
+    if (ch >= '0' && ch <= '9') {
+        return ch - '0';
+    }
+
+    if (ch >= 'a' && ch <= 'f') {
+        return ch - 'a' + 10;
+    }
+
+    if (ch >= 'A' && ch <= 'F') {
+        return ch - 'A' + 10;
+    }
+
+    ThrowMalformedEscapeSequence(context);
+}
+
+} // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace NDetail {
+
+template <bool StoreLiteralValues>
+TBasicTokenizer<StoreLiteralValues>::TBasicTokenizer(TYPathBuf path)
 {
     Reset(path);
 }
 
-void TTokenizer::Reset(TYPathBuf path)
+template <bool StoreLiteralValues>
+void TBasicTokenizer<StoreLiteralValues>::Reset(TYPathBuf path)
 {
     Path_ = path;
     Type_ = ETokenType::StartOfStream;
@@ -21,15 +52,20 @@ void TTokenizer::Reset(TYPathBuf path)
     Token_ = TStringBuf();
     Input_ = Path_;
 
-    LiteralValue_.clear();
-    LiteralValue_.reserve(Path_.length());
+    if constexpr (StoreLiteralValues) {
+        LiteralValue_.clear();
+        LiteralValue_.reserve(Path_.length());
+    }
 }
 
-ETokenType TTokenizer::Advance()
+template <bool StoreLiteralValues>
+ETokenType TBasicTokenizer<StoreLiteralValues>::Advance()
 {
     // Replace Input_ with suffix.
     Input_ = TStringBuf(Input_.begin() + Token_.length(), Input_.end());
-    LiteralValue_.clear();
+    if constexpr (StoreLiteralValues) {
+        LiteralValue_.clear();
+    }
 
     // Check for EndOfStream.
     const char* current = Input_.begin();
@@ -42,19 +78,16 @@ ETokenType TTokenizer::Advance()
     SetType(ETokenType::Literal);
     bool proceed = true;
     while (proceed && current != Input_.end()) {
-        auto token = NYson::CharToTokenType(*current);
-        if (token == NYson::ETokenType::LeftBracket ||
-            token == NYson::ETokenType::LeftBrace)
-        {
-            if (current == Input_.begin()) {
-                SetType(ETokenType::Range);
-                current = Input_.end();
-            }
-            proceed = false;
-            continue;
-        }
-
         switch (*current) {
+            case '[':
+            case '{':
+                if (current == Input_.begin()) {
+                    SetType(ETokenType::Range);
+                    current = Input_.end();
+                }
+                proceed = false;
+                break;
+
             case '/':
             case '@':
             case '&':
@@ -78,7 +111,9 @@ ETokenType TTokenizer::Advance()
                 break;
 
             default:
-                LiteralValue_.push_back(*current);
+                if constexpr (StoreLiteralValues) {
+                    LiteralValue_.push_back(*current);
+                }
                 ++current;
                 break;
         }
@@ -88,67 +123,46 @@ ETokenType TTokenizer::Advance()
     return Type_;
 }
 
-void TTokenizer::ThrowMalformedEscapeSequence(TStringBuf context)
-{
-    THROW_ERROR_EXCEPTION("Malformed escape sequence %Qv in YPath",
-        context);
-}
-
-void TTokenizer::SetType(ETokenType type)
+template <bool StoreLiteralValues>
+void TBasicTokenizer<StoreLiteralValues>::SetType(ETokenType type)
 {
     PreviousType_ = Type_;
     Type_ = type;
 }
 
-const char* TTokenizer::AdvanceEscaped(const char* current)
+template <bool StoreLiteralValues>
+const char* TBasicTokenizer<StoreLiteralValues>::AdvanceEscaped(const char* current)
 {
     YT_ASSERT(*current == '\\');
     ++current;
-
     if (current == Input_.end()) {
         THROW_ERROR_EXCEPTION("Unexpected end-of-string in YPath while parsing escape sequence");
     }
 
+    char value;
     if (IsSpecialCharacter(*current)) {
-        LiteralValue_.push_back(*current);
-        ++current;
-    } else {
-        if (*current == 'x') {
-            if (current + 2 >= Input_.end()) {
-                ThrowMalformedEscapeSequence(TStringBuf(current - 1, Input_.end()));
-            }
-            TStringBuf context(current - 1, current + 3);
-            int hi = ParseHexDigit(current[1], context);
-            int lo = ParseHexDigit(current[2], context);
-            LiteralValue_.push_back(static_cast<char>((hi << 4) + lo));
-            current = context.end();
-        } else {
-            ThrowMalformedEscapeSequence(TStringBuf(current - 1, current + 1));
+        value = *current++;
+    } else if (*current == 'x') {
+        if (Input_.end() - current < 3) {
+            ThrowMalformedEscapeSequence(TStringBuf(current - 1, Input_.end()));
         }
+        TStringBuf context(current - 1, current + 3);
+        int hi = ParseHexDigit(current[1], context);
+        int lo = ParseHexDigit(current[2], context);
+        value = static_cast<char>((hi << 4) + lo);
+        current = context.end();
+    } else {
+        ThrowMalformedEscapeSequence(TStringBuf(current - 1, current + 1));
     }
 
+    if constexpr (StoreLiteralValues) {
+        LiteralValue_.push_back(value);
+    }
     return current;
 }
 
-int TTokenizer::ParseHexDigit(char ch, TStringBuf context)
-{
-    if (ch >= '0' && ch <= '9') {
-        return ch - '0';
-    }
-
-    if (ch >= 'a' && ch <= 'f') {
-        return ch - 'a' + 10;
-    }
-
-    if (ch >= 'A' && ch <= 'F') {
-        return ch - 'A' + 10;
-    }
-
-    ThrowMalformedEscapeSequence(context);
-    YT_ABORT();
-}
-
-void TTokenizer::Expect(ETokenType expectedType, TSourceLocation location) const
+template <bool StoreLiteralValues>
+void TBasicTokenizer<StoreLiteralValues>::Expect(ETokenType expectedType, TSourceLocation location) const
 {
     if (expectedType == Type_) {
         return;
@@ -173,7 +187,9 @@ void TTokenizer::Expect(ETokenType expectedType, TSourceLocation location) const
     }
 }
 
-void TTokenizer::ExpectListIndex(TSourceLocation location) const
+template <bool StoreLiteralValues>
+void TBasicTokenizer<StoreLiteralValues>::ExpectListIndex(TSourceLocation location) const
+    requires StoreLiteralValues
 {
     Expect(NYPath::ETokenType::Literal, location);
 
@@ -186,7 +202,8 @@ void TTokenizer::ExpectListIndex(TSourceLocation location) const
     }
 }
 
-bool TTokenizer::Skip(ETokenType expectedType)
+template <bool StoreLiteralValues>
+bool TBasicTokenizer<StoreLiteralValues>::Skip(ETokenType expectedType)
 {
     if (Type_ == expectedType) {
         Advance();
@@ -196,7 +213,8 @@ bool TTokenizer::Skip(ETokenType expectedType)
     return false;
 }
 
-void TTokenizer::ThrowUnexpected(TSourceLocation location) const
+template <bool StoreLiteralValues>
+void TBasicTokenizer<StoreLiteralValues>::ThrowUnexpected(TSourceLocation location) const
 {
     auto guard = MakeSourceLocationErrorCodicil(location);
 
@@ -214,54 +232,65 @@ void TTokenizer::ThrowUnexpected(TSourceLocation location) const
     }
 }
 
-ETokenType TTokenizer::GetType() const
+template <bool StoreLiteralValues>
+ETokenType TBasicTokenizer<StoreLiteralValues>::GetType() const
 {
     return Type_;
 }
 
-ETokenType TTokenizer::GetPreviousType() const
+template <bool StoreLiteralValues>
+ETokenType TBasicTokenizer<StoreLiteralValues>::GetPreviousType() const
 {
     return PreviousType_;
 }
 
-TStringBuf TTokenizer::GetToken() const
+template <bool StoreLiteralValues>
+TStringBuf TBasicTokenizer<StoreLiteralValues>::GetToken() const
 {
     return Token_;
 }
 
-TStringBuf TTokenizer::GetPrefix() const
+template <bool StoreLiteralValues>
+TStringBuf TBasicTokenizer<StoreLiteralValues>::GetPrefix() const
 {
     return TStringBuf(Path_.begin(), Input_.begin());
 }
 
-TStringBuf TTokenizer::GetPrefixPlusToken() const
+template <bool StoreLiteralValues>
+TStringBuf TBasicTokenizer<StoreLiteralValues>::GetPrefixPlusToken() const
 {
     return TStringBuf(Path_.begin(), Input_.begin() + Token_.length());
 }
 
-TStringBuf TTokenizer::GetSuffix() const
+template <bool StoreLiteralValues>
+TStringBuf TBasicTokenizer<StoreLiteralValues>::GetSuffix() const
 {
     return TStringBuf(Input_.begin() + Token_.length(), Input_.end());
 }
 
-TStringBuf TTokenizer::GetInput() const
+template <bool StoreLiteralValues>
+TStringBuf TBasicTokenizer<StoreLiteralValues>::GetInput() const
 {
     return Input_;
 }
 
-TStringBuf TTokenizer::GetPath() const
+template <bool StoreLiteralValues>
+TStringBuf TBasicTokenizer<StoreLiteralValues>::GetPath() const
 {
     return Path_;
 }
 
-const std::string& TTokenizer::GetLiteralValue() const
+template <bool StoreLiteralValues>
+const std::string& TBasicTokenizer<StoreLiteralValues>::GetLiteralValue() const
+    requires StoreLiteralValues
 {
     return LiteralValue_;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TTokenizer::TCheckpoint::TCheckpoint(TTokenizer& tokenizer)
+template <bool StoreLiteralValues>
+TBasicTokenizer<StoreLiteralValues>::TCheckpoint::TCheckpoint(TBasicTokenizer& tokenizer)
     : Tokenizer_(tokenizer)
     , Path_(tokenizer.Path_)
     , Type_(tokenizer.Type_)
@@ -270,22 +299,32 @@ TTokenizer::TCheckpoint::TCheckpoint(TTokenizer& tokenizer)
     , Input_(tokenizer.Input_)
 { }
 
-TTokenizer::TCheckpoint::~TCheckpoint()
+template <bool StoreLiteralValues>
+TBasicTokenizer<StoreLiteralValues>::TCheckpoint::~TCheckpoint()
 {
     Tokenizer_.Path_ = Path_;
     Tokenizer_.Type_ = Type_;
     Tokenizer_.PreviousType_ = PreviousType_;
     Tokenizer_.Token_ = Token_;
     Tokenizer_.Input_ = Input_;
-    Tokenizer_.LiteralValue_.clear();
+    if constexpr (StoreLiteralValues) {
+        Tokenizer_.LiteralValue_.clear();
+    }
 }
+
+////////////////////////////////////////////////////////////////////////////////
+
+template class TBasicTokenizer<true>;
+template class TBasicTokenizer<false>;
+
+} // namespace NDetail
 
 ////////////////////////////////////////////////////////////////////////////////
 
 bool HasPrefix(TYPathBuf fullPath, TYPathBuf prefixPath)
 {
-    TTokenizer fullTokenizer(fullPath);
-    TTokenizer prefixTokenizer(prefixPath);
+    TTokenizerWithoutLiteralValues fullTokenizer(fullPath);
+    TTokenizerWithoutLiteralValues prefixTokenizer(prefixPath);
 
     while (true) {
         if (prefixTokenizer.Advance() == ETokenType::EndOfStream) {

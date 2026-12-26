@@ -89,8 +89,8 @@ std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> ReadPDiskMetadata(
         }
 
         void Bootstrap() {
-            Send(PDiskActorId, new NPDisk::TEvReadMetadata());
-            Become(&TThis::StateFunc, TDuration::Seconds(kMetaTimeoutSeconds), new TEvents::TEvWakeup);
+            Send(PDiskActorId, NActors::NewEvent<NPDisk::TEvReadMetadata>());
+            Become(&TThis::StateFunc, TDuration::Seconds(kMetaTimeoutSeconds), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(NPDisk::TEvReadMetadataResult::TPtr ev) {
@@ -205,8 +205,8 @@ void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMet
                 PassAway();
                 return;
             }
-            Send(PDiskActorId, new NPDisk::TEvWriteMetadata(TRcBuf(std::move(data))));
-            Become(&TThis::StateFunc, TDuration::Seconds(kMetaTimeoutSeconds), new TEvents::TEvWakeup);
+            Send(PDiskActorId, NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(std::move(data))));
+            Become(&TThis::StateFunc, TDuration::Seconds(kMetaTimeoutSeconds), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(NPDisk::TEvWriteMetadataResult::TPtr ev) {

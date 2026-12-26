@@ -192,7 +192,7 @@ namespace NKikimr {
             rope.EraseBack(rope.size() - rawSize);
             NPDisk::TEvChunkWrite::TPartsPtr parts(new NPDisk::TEvChunkWrite::TRopeAlignedParts(std::move(rope), rawSize));
             std::unique_ptr<NPDisk::TEvChunkWrite> ev =
-                std::make_unique<NPDisk::TEvChunkWrite>(Owner, OwnerRound, ChunkIdx, offsetInChunk, parts,
+                NActors::MakeEventUnique<NPDisk::TEvChunkWrite>(Owner, OwnerRound, ChunkIdx, offsetInChunk, parts,
                 nullptr, true, Priority, TWriteSource::HullWriteSst, true);
             ev->PreformattedSectors = true;
             ev->FirstSectorNonce = ChunkNonce + firstSectorIdx;
@@ -211,7 +211,7 @@ namespace NKikimr {
                 Y_ABORT_UNLESS(offsetInChunk % AppendBlockSize == 0);
                 Y_ABORT_UNLESS(ChunkIdx);
                 NPDisk::TEvChunkWrite::TPartsPtr parts(new NPDisk::TEvChunkWrite::TBufBackedUpParts(std::move(Buffer)));
-                auto ev = std::make_unique<NPDisk::TEvChunkWrite>(Owner, OwnerRound, ChunkIdx, offsetInChunk, parts,
+                auto ev = NActors::MakeEventUnique<NPDisk::TEvChunkWrite>(Owner, OwnerRound, ChunkIdx, offsetInChunk, parts,
                     nullptr, true, Priority, TWriteSource::HullWriteSst, true);
                 MsgQueue.push(std::move(ev));
                 HasBuffer = false;

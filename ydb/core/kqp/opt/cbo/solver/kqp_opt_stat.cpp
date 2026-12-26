@@ -76,7 +76,7 @@ namespace {
         return Nothing();
     }
 
-    TVector<TString> UdfBlackList = {
+    const THashSet<TString> UdfBlackList = {
         "Knn.ApplyRemoteEmbedder",
         "RandomNumber",
         "Random",
@@ -91,6 +91,13 @@ namespace {
     bool IsConstantExprPg(const TExprNode::TPtr& input);
     bool IsSuitableToFoldFlatMap(const TExprNode::TPtr& input);
 
+    bool IsBlockedUdf(const TExprNode& udf) {
+        const auto name = udf.Head().Content();
+        return AnyOf(UdfBlackList, [name](const auto& pattern) {
+            return name.find(pattern) != TStringBuf::npos;
+        });
+    }
+
     bool IsConstantUdf(const TExprNode::TPtr& input, bool withParams) {
         Y_UNUSED(withParams);
 
@@ -99,12 +106,8 @@ namespace {
         }
 
         if (input->Child(0)->IsCallable("Udf")) {
-            auto udf = TCoUdf(input->Child(0));
-            auto udfName = udf.MethodName().StringValue();
-            for (auto blck : UdfBlackList) {
-                if (udfName.find(blck) != TString::npos) {
-                    return false;
-                }
+            if (IsBlockedUdf(input->Head())) {
+                return false;
             }
 
             for (size_t i=1; i<input->ChildrenSize(); i++) {
@@ -145,28 +148,44 @@ namespace {
         return false;
     }
 
+    bool IsConstantMapInput(const TExprNode::TPtr& source) {
+        if (IsConstantExpr(source)) {
+            return true;
+        }
+
+        // DateTime::Parse(format)(text) produces a resource. Evaluate the
+        // nested application only as part of the enclosing Map or FlatMap.
+        return source->IsCallable("Apply") && source->ChildrenSize() == 2 &&
+            IsConstantUdf(source->HeadPtr()) && IsConstantExpr(source->TailPtr());
+    }
+
     bool IsSuitableToFoldFlatMap(const TExprNode::TPtr& input) {
         if (!TCoFlatMap::Match(input.Get()) && !TCoMap::Match(input.Get())) {
             return false;
         }
 
-        // Remote calls require runtime secret resolution, including when they
-        // are nested inside a map over constant input.
-        if (NYql::FindNode(input->ChildPtr(1), [](const TExprNode::TPtr& node) {
-                return node->IsCallable("Udf") && node->Head().Content() == "Knn.ApplyRemoteEmbedder";
-            })) {
+        const auto lambda = input->ChildPtr(1);
+        if (!IsConstantMapInput(input->HeadPtr()) || !IsPureIsolatedLambda(*lambda)) {
             return false;
         }
 
-        if (!IsPureIsolatedLambda(*input->Child(1))) {
-            return false;
-        }
-
-        if (!IsConstantExpr(input->Child(0))) {
-            return false;
-        }
-
-        return true;
+        // A map over a constant can still capture a row column or a query
+        // parameter. Only arguments bound inside this lambda are available.
+        NYql::TNodeSet boundArgs;
+        return !NYql::FindNode(lambda, [&](const TExprNode::TPtr& node) {
+            if (node->IsArguments()) {
+                for (const auto& arg : node->Children()) {
+                    boundArgs.insert(arg.Get());
+                }
+            }
+            if (node->IsArgument()) {
+                return !boundArgs.contains(node.Get());
+            }
+            if (node->IsCallable("Udf")) {
+                return IsBlockedUdf(*node);
+            }
+            return node->IsCallable("Parameter") || node->IsCallable(UdfBlackList);
+        });
     }
 
     TString RemoveAliases(TString attributeName) {
@@ -1399,7 +1418,7 @@ bool IsConstantExpr(const TExprNode::TPtr& input, bool foldUdfs) {
     } else if (input->IsCallable(ConstantFoldingWhiteList)) {
         for (size_t i = 0; i < input->ChildrenSize(); i++) {
             auto callableInput = input->Child(i);
-            if (callableInput->GetTypeAnn()->GetKind() != NYql::ETypeAnnotationKind::Type && !IsConstantExpr(callableInput)) {
+            if (callableInput->GetTypeAnn()->GetKind() != NYql::ETypeAnnotationKind::Type && !IsConstantExpr(callableInput, foldUdfs)) {
                 return false;
             }
         }

@@ -22,10 +22,6 @@ namespace NKikimr {
 
     using namespace NRepl;
 
-    // a vector of proxies we are using to interoperate with other disks; index designates VDisk order number inside the
-    // group; for those disks we don't use, the pointer is set to null
-    using TVDiskProxySet = TStackVec<TVDiskProxyPtr, 32>;
-
     struct TEvReplPlanFinished : public TEventLocal<TEvReplPlanFinished, TEvBlobStorage::EvReplPlanFinished> {
         std::unique_ptr<TRecoveryMachine> RecoveryMachine;
         TLogoBlobID LastKey;
@@ -73,7 +69,7 @@ namespace NKikimr {
             RecoveryMachine = std::make_unique<TRecoveryMachine>(ReplCtx, ReplInfo);
 
             // request for snapshot
-            Send(ReplCtx->SkeletonId, new TEvTakeHullSnapshot(true));
+            Send(ReplCtx->SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(true));
 
             // switch state func
             Become(&TThis::StateFunc);
@@ -96,7 +92,7 @@ namespace NKikimr {
                 // iterate over queue items and match them with iterator
                 for (; !BlobsToReplicatePtr->IsEmpty() && AddingTasks; BlobsToReplicatePtr->PopFront()) {
                     if (++counter % 1024 == 0 && GetCycleCountFast() >= plannedEndTime) {
-                        Send(ReplCtx->SkeletonId, new TEvTakeHullSnapshot(true));
+                        Send(ReplCtx->SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(true));
                         return;
                     } else {
                         const TLogoBlobID& key = BlobsToReplicatePtr->Front();
@@ -121,7 +117,7 @@ namespace NKikimr {
                     if (++counter % 1024 == 0 && GetCycleCountFast() >= plannedEndTime) {
                         // we have event processing timer expired, restart processing later with new snapshot starting
                         // with current key
-                        Send(ReplCtx->SkeletonId, new TEvTakeHullSnapshot(true));
+                        Send(ReplCtx->SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(true));
                         return true;
                     }
                     return false;
@@ -182,7 +178,7 @@ namespace NKikimr {
             }
 
             // the planning stage has finished, issue reply to the job actor
-            Send(Recipient, new TEvReplPlanFinished(std::move(RecoveryMachine), KeyToResumeNextTime.value_or(TLogoBlobID()),
+            Send(Recipient, NActors::NewEvent<TEvReplPlanFinished>(std::move(RecoveryMachine), KeyToResumeNextTime.value_or(TLogoBlobID()),
                 eof, std::move(DroppedBlobs), std::move(MilestoneQueue)));
 
             // finish processing for this actor
@@ -277,11 +273,6 @@ namespace NKikimr {
     ////////////////////////////////////////////////////////////////////////////
     class THullReplJobActor : public TActorBootstrapped<THullReplJobActor> {
     private:
-        struct TLogoBlobInfo {
-            TLogoBlobID Id;
-            TIngress Ingress;
-        };
-
         enum class EProcessQueueAction {
             Continue,
             Restart,
@@ -292,7 +283,6 @@ namespace NKikimr {
         TIntrusivePtr<TBlobStorageGroupInfo> GInfo;
         const TActorId ParentId;
         const TLogoBlobID StartKey;
-        TVector<TVDiskProxyPtr> MergeHeap;
         TEvReplFinished::TInfoPtr ReplInfo;
         TRecoveryMachine::TRecoveredBlobsQueue RecoveryQueue;
         TReplSstStreamWriter Writer;
@@ -310,13 +300,13 @@ namespace NKikimr {
         TUnreplicatedBlobRecords UnreplicatedBlobRecords;
         TMilestoneQueue MilestoneQueue;
         std::optional<std::pair<TVDiskID, TActorId>> Donor;
+        TVDiskProxyPtr DonorProxy;
+        std::optional<TRecoveryMachine::TPartSet> DonorItem;
 
         // parameters from planner
         std::unique_ptr<TRecoveryMachine> RecoveryMachine;
         TLogoBlobID LastKey;
         bool Eof = false;
-        TVDiskProxySet DiskProxySet;
-        ui32 NumRunningProxies = 0;
 
         struct TPeerRead {
             ui32 NumBlobs = 0;
@@ -349,9 +339,6 @@ namespace NKikimr {
 
         friend class TActorBootstrapped<THullReplJobActor>;
 
-        std::optional<TRecoveryMachine::TPartSet> CurrentItem;
-        TLogoBlobID LastProcessedKey;
-
         // OOS handling
         constexpr static TDuration OOSRecoveryRetryDelay = TDuration::Seconds(60);
         enum class EStatus {
@@ -376,31 +363,21 @@ namespace NKikimr {
                 YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "sending phantoms"),
                     {"marker", "BSVR06"},
                     {"numPhantoms", Phantoms.size()});
-                Send(ReplCtx->SkeletonId, new TEvDetectedPhantomBlob(std::exchange(Phantoms, {})));
+                Send(ReplCtx->SkeletonId, NActors::NewEvent<TEvDetectedPhantomBlob>(std::exchange(Phantoms, {})));
             }
         }
 
         void HandleDetectedPhantomBlobCommitted() {
-            bool dropDonor = true;
-            bool bsQueueNotReady = true;
-            for (const auto& proxy : DiskProxySet) {
-                dropDonor = dropDonor && proxy && proxy->NoTransientErrors();
-                bsQueueNotReady = bsQueueNotReady && proxy && proxy->IsBSQueueNotReady();
-            }
-            ReplInfo->Finish(LastKey, Eof, Donor && dropDonor, Donor && bsQueueNotReady, std::move(UnreplicatedBlobRecords), std::move(MilestoneQueue));
-
-            TProxyStat stat = PeerStat;
-            for (const TVDiskProxyPtr& p : DiskProxySet) {
-                if (p) {
-                    stat += p->Stat;
-                }
-            }
-            ReplInfo->ProxyStat = std::make_unique<TProxyStat>(stat);
+            const bool dropDonor = Donor && (!DonorProxy || DonorProxy->NoTransientErrors());
+            const bool donorNotReady = DonorProxy && DonorProxy->IsBSQueueNotReady();
+            ReplInfo->Finish(LastKey, Eof, dropDonor, donorNotReady, std::move(UnreplicatedBlobRecords),
+                std::move(MilestoneQueue));
+            ReplInfo->ProxyStat = std::make_unique<TProxyStat>(DonorProxy ? DonorProxy->Stat : PeerStat);
 
             TimeAccount.SetState(ETimeState::COUNT);
             TimeAccount.UpdateInfo(*ReplInfo);
 
-            Send(ParentId, new TEvReplFinished(ReplInfo));
+            Send(ParentId, NActors::NewEvent<TEvReplFinished>(ReplInfo));
             PassAway();
         }
 
@@ -454,7 +431,7 @@ namespace NKikimr {
             }
 
             // we will receive TEvReplResume from the Recipient a bit later
-            Send(ParentId, new TEvReplStarted);
+            Send(ParentId, NActors::NewEvent<TEvReplStarted>());
             TimeAccount.SetState(ETimeState::TOKEN_WAIT);
             Become(&TThis::StateToken);
         }
@@ -464,45 +441,70 @@ namespace NKikimr {
                 {"marker", "BSVR04"});
             TimeAccount.SetState(ETimeState::PROXY_WAIT);
 
-            if (!Donor) {
+            Become(&TThis::StateMerge);
+            if (Donor) {
+                SetupDonorProxy();
+                if (DonorProxy) {
+                    ActiveActors.Insert(DonorProxy->Run(SelfId()), __FILE__, __LINE__, TActivationContext::AsActorContext(),
+                        NKikimrServices::BLOBSTORAGE);
+                    return;
+                }
+            } else {
                 PeerReadOwner = std::make_shared<TMessageRelevanceTracker>();
                 ReplicationQueues = std::make_shared<TReplicationQueues>(QueueActorMapPtr, PeerReadOwner);
-                Become(&TThis::StateMerge);
                 PrefetchPeerReads();
-                Merge();
-                return;
             }
-
-            SetupDonorProxy();
-            Y_VERIFY_S(!NumRunningProxies, ReplCtx->VCtx->VDiskLogPrefix);
-            for (const TVDiskProxyPtr& p : DiskProxySet) {
-                if (p) {
-                    ActiveActors.Insert(p->Run(SelfId()), __FILE__, __LINE__, TActivationContext::AsActorContext(),
-                        NKikimrServices::BLOBSTORAGE);
-                    ++NumRunningProxies;
-                }
-            }
-            if (NumRunningProxies) {
-                Become(&TThis::StateInit);
-            } else {
-                Become(&TThis::StateMerge);
-                Merge();
-            }
+            Merge();
         }
 
         void SetupDonorProxy() {
-            RecoveryMachine->ClearPossiblePhantom();
-            DiskProxySet.resize(1);
-            TVDiskProxyPtr& proxy = DiskProxySet[0];
-            RecoveryMachine->ForEach([&](const TLogoBlobID& fullId, NMatrix::TVectorType parts, TIngress /*ingress*/) {
-                if (!proxy) {
-                    proxy = MakeIntrusive<TVDiskProxy>(ReplCtx, Donor->first, Donor->second);
+            for (size_t i = 0; i < RecoveryMachine->NumTasks(); ++i) {
+                const auto& task = RecoveryMachine->GetTask(i);
+                const auto parts = task.PartsToRecover;
+                if (parts.Empty()) {
+                    continue; // Metadata parts are generated locally.
                 }
-                for (ui8 i = parts.FirstPosition(); i != parts.GetSize(); i = parts.NextPosition(i)) {
-                    const TLogoBlobID id(fullId, i + 1);
-                    proxy->Put(id, GInfo->Type.PartSize(id));
+                if (!DonorProxy) {
+                    DonorProxy = MakeIntrusive<TVDiskProxy>(ReplCtx, Donor->first, Donor->second);
                 }
-            });
+                for (ui8 j = parts.FirstPosition(); j != parts.GetSize(); j = parts.NextPosition(j)) {
+                    const TLogoBlobID id(task.Id, j + 1);
+                    DonorProxy->Put(id, GInfo->Type.PartSize(id));
+                }
+            }
+        }
+
+        bool RecoverDonorBlob() {
+            // A writer callback may resume the job while the next portion is in flight.
+            if (DonorProxy && !DonorProxy->Valid() && !DonorProxy->IsEof()) {
+                return false;
+            }
+
+            TimeAccount.SetState(ETimeState::MERGE);
+            const auto& task = RecoveryMachine->GetTask(0);
+            if (!DonorItem) {
+                DonorItem.emplace(task.Id, GInfo->Type);
+            }
+
+            // The donor returns parts in request order. One blob can span several portions.
+            while (DonorProxy && DonorProxy->Valid() && DonorProxy->GenLogoBlobId() == task.Id) {
+                TLogoBlobID id;
+                NKikimrProto::EReplyStatus status;
+                TRope data;
+                DonorProxy->FetchData(&id, &status, &data);
+                if (status != NKikimrProto::OK || data) {
+                    DonorItem->AddData(ReplCtx->VCtx->Top->GetIdxInSubgroup(DonorProxy->VDiskId, id.Hash()), id, status,
+                        std::move(data));
+                }
+                if (!DonorProxy->Valid() && !DonorProxy->IsEof()) {
+                    DonorProxy->SendNextRequest();
+                    return false;
+                }
+            }
+
+            RecoveryMachine->Recover(*DonorItem, RecoveryQueue, *this);
+            DonorItem.reset();
+            return true;
         }
 
         void PrefetchPeerReads() {
@@ -550,7 +552,7 @@ namespace NKikimr {
                             batch.Queries[index++].Set(TLogoBlobID(task.Id, j + 1));
                         }
                     }
-                    if (!Send(MakeBlobStorageReplBrokerID(), new TEvQueryReplMemToken(batch.Bytes), 0, cookie)) {
+                    if (!Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvQueryReplMemToken>(batch.Bytes), 0, cookie)) {
                         SendPeerRead(cookie, batch);
                     }
                 } else {
@@ -563,7 +565,7 @@ namespace NKikimr {
 
         void SendPeerRead(ui64 cookie, TPeerRead& batch) {
             const TInstant deadline = ReplCtx->VDiskCfg->ReplRequestTimeout.ToDeadLine(TAppData::TimeProvider->Now());
-            auto get = std::make_unique<TEvBlobStorage::TEvGet>(batch.Queries, batch.NumQueries, deadline,
+            auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(batch.Queries, batch.NumQueries, deadline,
                 NKikimrBlobStorage::AsyncRead);
             get->ReplicationTarget = GInfo->GetOrderNumber(ReplCtx->VCtx->ShortSelfVDisk);
             get->ReplicationQueues = ReplicationQueues;
@@ -582,15 +584,15 @@ namespace NKikimr {
             auto& batch = PeerReads.at(ev->Cookie);
             batch.Result.reset(ev->Release().Release());
             if (batch.Token) {
-                Send(MakeBlobStorageReplBrokerID(), new TEvUpdateReplMemToken(*batch.Token, batch.Result->PayloadSizeBytes()));
+                Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvUpdateReplMemToken>(*batch.Token, batch.Result->PayloadSizeBytes()));
             }
             if (const auto& stat = batch.Result->ReplicationStat) {
                 PeerStat += *stat;
             }
             // Peer queues charge the incoming VGet bytes, including late replies to accelerated requests.
             // Wait for that traffic here, outside the GET deadline.
-            TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplNodeRequestQuoter, std::make_unique<IEventHandle>(
-                SelfId(), SelfId(), new TEvents::TEvWakeup(ev->Cookie)), 0, 0,
+            TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplNodeRequestQuoter, IEventHandle::CreateUnique(
+                SelfId(), SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(ev->Cookie)), 0, 0,
                 ReplCtx->MonGroup.ReplNodeRequestThrottledMicrosecondsPtr());
         }
 
@@ -598,14 +600,19 @@ namespace NKikimr {
             auto& batch = PeerReads.at(ev->Get()->Tag);
             // The writer can be blocked on disk space. Only bounded prefetch remains after admission.
             if (batch.Token) {
-                Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplMemToken(*batch.Token));
+                Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvReleaseReplMemToken>(*batch.Token));
             }
             batch.Ready = true;
             Merge();
         }
 
-        void RecoverPeerBlob() {
+        bool RecoverPeerBlob() {
             auto& batch = PeerReads.begin()->second;
+            if (!batch.Ready) {
+                return false;
+            }
+
+            TimeAccount.SetState(ETimeState::MERGE);
             const auto& task = RecoveryMachine->GetTask(0);
             TRecoveryMachine::TPartSet item(task.Id, GInfo->Type);
             if (batch.Result && batch.Result->Status == NKikimrProto::OK) {
@@ -634,6 +641,7 @@ namespace NKikimr {
                 PeerReads.erase(PeerReads.begin());
                 PrefetchPeerReads();
             }
+            return true;
         }
 
         void Merge() {
@@ -673,7 +681,7 @@ namespace NKikimr {
                             const ui64 bytes = write->PartsPtr ? write->PartsPtr->ByteSize() : 0;
                             ReplInfo->SstBytesWritten += bytes;
                             // and check if we have to postpone it
-                            TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, std::make_unique<IEventHandle>(
+                            TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, IEventHandle::CreateUnique(
                                 ReplCtx->PDiskCtx->PDiskId, SelfId(), msg.release()), bytes, 0, ReplCtx->MonGroup.ReplPDiskWriteThrottledMicrosecondsPtr()
                             );
                         } else {
@@ -720,112 +728,24 @@ namespace NKikimr {
                     return false;
             }
 
-            // merge queue is not empty, but we are waiting for some events from proxies to come
-            Y_DEBUG_ABORT_UNLESS(MergeHeap.size() <= NumRunningProxies);
-            if (MergeHeap.size() != NumRunningProxies) {
-                return false;
-            }
-
             { Y_DEFER {
                 RunPhantomChecks();
             };
 
-            while (!PeerReads.empty()) {
-                if (!PeerReads.begin()->second.Ready) {
+            while (RecoveryMachine->NumTasks()) {
+                if (DonorProxy && DonorProxy->IsEof() && !DonorItem
+                        && !RecoveryMachine->GetTask(0).PartsToRecover.Empty()) {
+                    break; // Finish queues unattempted tasks for retry after a donor failure.
+                }
+                const bool processed = Donor ? RecoverDonorBlob() : RecoverPeerBlob();
+                if (!processed) {
                     TimeAccount.SetState(ETimeState::PROXY_WAIT);
                     return false;
                 }
-                TimeAccount.SetState(ETimeState::MERGE);
-                RecoverPeerBlob();
                 const auto action = ProcessQueue();
                 if (action != EProcessQueueAction::Continue) {
                     TimeAccount.SetState(ETimeState::OTHER);
                     return action == EProcessQueueAction::Restart;
-                }
-            }
-
-            while (!MergeHeap.empty()) {
-                TimeAccount.SetState(ETimeState::MERGE);
-
-                // acquire current key; front item contains the least key
-                if (!CurrentItem) {
-                    const TLogoBlobID id = MergeHeap.front()->GenLogoBlobId();
-                    CurrentItem.emplace(id, ReplCtx->VCtx->Top->GType);
-                    Y_VERIFY_S(std::exchange(LastProcessedKey, id) < id, ReplCtx->VCtx->VDiskLogPrefix);
-                }
-                auto& item = *CurrentItem;
-
-                // find out which proxies carry items with the same key
-                TVector<TVDiskProxyPtr>::iterator lastIter = MergeHeap.end();
-                while (lastIter != MergeHeap.begin() && MergeHeap.front()->GenLogoBlobId() == item.Id) {
-                    PopHeap(MergeHeap.begin(), lastIter, TVDiskProxy::TPtrGreater());
-                    --lastIter;
-                }
-
-                // now proxies in range [ lastIter, MergeHeap.end() ) have the same current key; some of them may
-                // contain runs of items with this key, so we should check it also; process those proxies and put
-                // data to merger
-                while (lastIter != MergeHeap.end()) {
-                    // process all items with specified current key
-                    TVDiskProxyPtr proxy = *lastIter;
-                    while (proxy->Valid() && proxy->GenLogoBlobId() == item.Id) {
-                        TLogoBlobID id;
-                        NKikimrProto::EReplyStatus status;
-                        TRope data;
-                        proxy->FetchData(&id, &status, &data);
-                        if (status != NKikimrProto::OK || data) {
-                            item.AddData(ReplCtx->VCtx->Top->GetIdxInSubgroup(proxy->VDiskId, id.Hash()), id, status,
-                                std::move(data));
-                        }
-                    }
-                    Y_DEBUG_ABORT_UNLESS(!proxy->Valid() || item.Id < proxy->GenLogoBlobId());
-
-                    // if proxy is not exhausted yet, then put it back into merge queue
-                    if (proxy->Valid()) {
-                        PushHeap(MergeHeap.begin(), ++lastIter, TVDiskProxy::TPtrGreater());
-                    } else {
-                        // there's no more data in proxy, we don't put it back to merger; moreover we remove this
-                        // proxy from merger queue and check if it is in EOF state or just needs some more requests
-                        // to VDisk
-                        DoSwap(*lastIter, MergeHeap.back());
-                        MergeHeap.pop_back();
-                        if (proxy->IsEof()) {
-                            // count this proxy as finished one
-                            YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "proxy finished"),
-                                {"marker", "BSVR05"},
-                                {"VDiskId", proxy->VDiskId});
-                            --NumRunningProxies;
-                        } else {
-                            // put this proxy on wait queue
-                            proxy->SendNextRequest();
-                        }
-                    }
-                }
-
-                // if we're waiting for proxy data to arrive, then exit main cycle
-                if (MergeHeap.size() != NumRunningProxies) {
-                    TimeAccount.SetState(ETimeState::PROXY_WAIT);
-                    return false;
-                }
-
-                // recover data
-                RecoveryMachine->Recover(item, RecoveryQueue, *this);
-                CurrentItem.reset();
-
-                // process recovered items, if any; queueProcessed.first will be false when writer is not ready for new data
-                EProcessQueueAction action = ProcessQueue();
-
-                // if merger state has changed, then restart merge cycle; maybe writer wants to put some chunks to disks or make a commit
-                if (action != EProcessQueueAction::Continue) {
-                    TimeAccount.SetState(ETimeState::OTHER);
-                    switch (action) {
-                        case EProcessQueueAction::Restart:
-                            return true;
-                        case EProcessQueueAction::Exit:
-                            return false;
-                        default:
-                            Y_ABORT("invalid EProcessQueueAction");
-                    }
                 }
             }
 
@@ -837,7 +757,7 @@ namespace NKikimr {
             }
             Y_VERIFY_S(PhantomChecksPending.empty(), ReplCtx->VCtx->VDiskLogPrefix);
 
-            Y_VERIFY_S(!NumRunningProxies && MergeHeap.empty() && RecoveryQueue.empty(),
+            Y_VERIFY_S((!DonorProxy || DonorProxy->IsEof()) && PeerReads.empty() && RecoveryQueue.empty(),
                 ReplCtx->VCtx->VDiskLogPrefix);
             TimeAccount.SetState(ETimeState::OTHER);
 
@@ -896,9 +816,10 @@ namespace NKikimr {
                     PhantomChecksPending.pop_front();
                 }
 
-                auto ev = std::make_unique<TEvBlobStorage::TEvGet>(queries, numItems, TInstant::Max(),
+                auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(queries, numItems, TInstant::Max(),
                     NKikimrBlobStorage::EGetHandleClass::AsyncRead);
                 ev->PhantomCheck = true;
+                ev->PhantomCheckUnfencedDisks = ReplCtx->VCtx->GetUnfencedPeers();
                 ev->ForceGroupGeneration = GInfo->GroupGeneration;
                 SendToBSProxy(SelfId(), GInfo->GroupID, ev.release(), cookie);
             }
@@ -974,7 +895,7 @@ namespace NKikimr {
             if (!looksLikePhantom && !std::exchange(ReplInfo->UnrecoveredNonphantomBlobs, true)) {
                 // Revoke the previous pass's phantom-only verdict as soon as contrary evidence is known,
                 // even if other work prevents this quantum from finishing.
-                TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvReplDone, 0, ParentId,
+                TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvReplDone, 0, ParentId,
                     SelfId(), nullptr, static_cast<ui64>(EReplDone::NonPhantomsRemain)));
             }
         }
@@ -1014,8 +935,8 @@ namespace NKikimr {
                     ReplCtx->MonGroup.ReplHugeBlobBytesRecovered() += front.Data.GetSize();
 
                     const ui64 bytes = front.Data.GetSize();
-                    TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, std::make_unique<IEventHandle>(
-                        ReplCtx->SkeletonId, SelfId(), new TEvRecoveredHugeBlob(front.Id, std::move(front.Data))),
+                    TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplPDiskWriteQuoter, IEventHandle::CreateUnique(
+                        ReplCtx->SkeletonId, SelfId(), NActors::NewEvent<TEvRecoveredHugeBlob>(front.Id, std::move(front.Data))),
                         bytes, 0, ReplCtx->MonGroup.ReplPDiskWriteThrottledMicrosecondsPtr());
 
                     RecoveryQueue.pop();
@@ -1063,33 +984,10 @@ namespace NKikimr {
             Merge();
         }
 
-        void Handle(TEvReplProxyNextResult::TPtr &ev) {
-            YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "THullReplJobActor::Handle(TEvReplProxyNextResult)"),
-                {"marker", "BSVR11"});
-            TEvReplProxyNextResult *msg = ev->Get();
-            TIntrusivePtr<TVDiskProxy> proxy = DiskProxySet.at(Donor ? 0 : ReplCtx->VCtx->Top->GetOrderNumber(msg->VDiskId));
-            proxy->HandleNext(ev);
-
-            if (proxy->IsEof()) {
-                YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "proxy finished"),
-                    {"marker", "BSVR12"},
-                    {"VDiskId", msg->VDiskId});
-                --NumRunningProxies;
-            } else {
-                Y_VERIFY_S(proxy->Valid(), ReplCtx->VCtx->VDiskLogPrefix);
-                MergeHeap.push_back(proxy);
-                PushHeap(MergeHeap.begin(), MergeHeap.end(), TVDiskProxy::TPtrGreater());
-            }
-
-            YDB_LOG_DEBUG(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "THullReplJobActor::Handle(TEvReplProxyNextResult)"),
-                {"marker", "BSVR13"},
-                {"mergeHeapSize", MergeHeap.size()},
-                {"numRunningProxies", NumRunningProxies});
-
-            if (MergeHeap.size() == NumRunningProxies) {
-                Become(&TThis::StateMerge);
-                Merge();
-            }
+        void Handle(TEvReplProxyNextResult::TPtr& ev) {
+            Y_VERIFY_S(DonorProxy && DonorProxy->VDiskId == ev->Get()->VDiskId, ReplCtx->VCtx->VDiskLogPrefix);
+            DonorProxy->HandleNext(ev);
+            Merge();
         }
 
         void Handle(TEvAddBulkSstResult::TPtr& ev) {
@@ -1137,10 +1035,8 @@ namespace NKikimr {
         void ScheduleSpaceCheck() {
             ui8 owner = ReplCtx->PDiskCtx->Dsk->Owner;
             ui64 ownerRound = ReplCtx->PDiskCtx->Dsk->OwnerRound;
-            std::unique_ptr<IEventHandle> ev = std::make_unique<IEventHandle>(
-                    ReplCtx->PDiskCtx->PDiskId, SelfId(), new NPDisk::TEvCheckSpace(owner, ownerRound));
-
-            TActivationContext::Schedule(OOSRecoveryRetryDelay, ev.release());
+            TActivationContext::Schedule(OOSRecoveryRetryDelay, IEventHandle::Create(
+                    ReplCtx->PDiskCtx->PDiskId, SelfId(), NActors::NewEvent<NPDisk::TEvCheckSpace>(owner, ownerRound)));
         }
 
         template <class TYardEventPtr>
@@ -1170,7 +1066,7 @@ namespace NKikimr {
         void PassAway() override {
             if (PeerReadOwner) {
                 PeerReadOwner.reset();
-                Send(MakeBlobStorageReplBrokerID(), new TEvPruneQueue);
+                Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvPruneQueue>());
             }
             ActiveActors.KillAndClear(ActorContext());
             TActorBootstrapped::PassAway();
@@ -1202,12 +1098,6 @@ namespace NKikimr {
             cFunc(TEvents::TSystem::Poison, PassAway)
             hFunc(TEvReplInvoke, Handle)
             hFunc(NPDisk::TEvCheckSpaceResult, Handle)
-        )
-
-        STRICT_STFUNC(StateInit,
-            hFunc(TEvReplProxyNextResult, Handle)
-            cFunc(TEvents::TSystem::Poison, PassAway)
-            hFunc(TEvReplInvoke, Handle)
         )
 
         STRICT_STFUNC(StateToken,

@@ -323,6 +323,32 @@ Y_UNIT_TEST(ReceiveError) {
     UNIT_ASSERT_EQUAL(response->Record.GetStatusCode(), NYql::NDqProto::StatusIds::UNAVAILABLE);
 }
 
+Y_UNIT_TEST(WriterFailureBeforeGraphSuccess) {
+    TTestActorRuntimeBase runtime;
+    runtime.Initialize();
+    const auto executerId = runtime.AllocateEdgeActor();
+    const auto writerId = runtime.AllocateEdgeActor();
+    const auto receiverId = runtime.Register(ResultReceiver(executerId).Release());
+
+    runtime.Send(receiverId, writerId, new TEvDqFailure(NDqProto::StatusIds::UNSUPPORTED, TIssue("write failed")));
+    runtime.Send(receiverId, writerId, new TEvents::TEvGone());
+
+    // The executer has already sent SUCCESS and ignores the forwarded failure.
+    auto response = MakeHolder<TEvQueryResponse>();
+    response->Record.SetStatusCode(NDqProto::StatusIds::SUCCESS);
+    auto* warning = response->Record.AddIssues();
+    warning->set_message("graph warning");
+    warning->set_severity(TSeverityIds::S_WARNING);
+    runtime.Send(receiverId, executerId, response.Release());
+
+    auto reply = runtime.GrabEdgeEvent<TEvQueryResponse>(executerId);
+    const auto& result = reply->Get()->Record;
+    UNIT_ASSERT(result.GetStatusCode() == NDqProto::StatusIds::UNSUPPORTED);
+    UNIT_ASSERT_VALUES_EQUAL(result.IssuesSize(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(result.GetIssues(0).message(), "graph warning");
+    UNIT_ASSERT_VALUES_EQUAL(result.GetIssues(1).message(), "write failed");
+}
+
 Y_UNIT_TEST(WriteQueue) {
     NYql::NDqs::NExecutionHelpers::TWriteQueue q;
     UNIT_ASSERT(q.empty());

@@ -115,7 +115,7 @@ public:
         config->RingGroups.at(1).State = DISCONNECTED;
         BoardConfig = config;
         for (ui32 nodeIndex = 0; nodeIndex < Runtime.GetNodeCount(); ++nodeIndex) {
-            Runtime.Send(new IEventHandle(MakeStateStorageProxyID(), {}, new TEvStateStorage::TEvUpdateGroupConfig(config, config, config)),
+            Runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), {}, NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(config, config, config)),
                          nodeIndex,
                          true);
         }
@@ -174,17 +174,17 @@ public:
     }
 
     void SendBoardInfo(const TActorId& sender, EBoardStatus status) {
-        Runtime.Send(new IEventHandle(Exchanger, sender, new TEvStateStorage::TEvBoardInfo(status, BoardPath), 0, InjectedCookie), 0, true);
+        Runtime.Send(IEventHandle::Create(Exchanger, sender, NActors::NewEvent<TEvStateStorage::TEvBoardInfo>(status, BoardPath), 0, InjectedCookie), 0, true);
     }
 
     void SendBoardUpdate(const TActorId& sender, EBoardStatus status) {
-        auto* update = new TEvStateStorage::TEvBoardInfoUpdate(status, BoardPath);
+        auto* update = NActors::NewEvent<TEvStateStorage::TEvBoardInfoUpdate>(status, BoardPath);
         if (status == EBoardStatus::Ok) {
             NKikimrLongTxService::TSnapshotExchangeBoardNodeInfo info;
             ActorIdToProto(Peer, info.MutableOwner());
             update->Updates.emplace(Peer, TEvStateStorage::TBoardInfoEntry{info.SerializeAsString(), false});
         }
-        Runtime.Send(new IEventHandle(Exchanger, sender, update, 0, InjectedCookie), 0, true);
+        Runtime.Send(IEventHandle::Create(Exchanger, sender, update, 0, InjectedCookie), 0, true);
     }
 
     TTestBasicRuntime Runtime;

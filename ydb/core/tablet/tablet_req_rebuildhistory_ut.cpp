@@ -40,8 +40,8 @@ namespace {
             if (ev->Get()->TabletId != tabletId) {
                 return;
             }
-            auto* result = new TEvBlobStorage::TEvDiscoverResult(latestId, 0, latestBody);
-            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, result, 0, ev->Cookie), 0, true);
+            auto* result = NActors::NewEvent<TEvBlobStorage::TEvDiscoverResult>(latestId, 0, latestBody);
+            runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, result, 0, ev->Cookie), 0, true);
             ev.Reset();
         });
 
@@ -52,7 +52,7 @@ namespace {
                 return;
             }
             ++rangeRequests;
-            auto* result = new TEvBlobStorage::TEvRangeResult(NKikimrProto::OK, msg->From, msg->To, groupId);
+            auto* result = NActors::NewEvent<TEvBlobStorage::TEvRangeResult>(NKikimrProto::OK, msg->From, msg->To, groupId);
             if (response != ERangeResponse::MalformedSnapshot) {
                 result->Responses.emplace_back(snapshotId, snapshotBody);
             }
@@ -62,7 +62,7 @@ namespace {
                 const TLogoBlobID malformedId(tabletId, 1, 1, 0, malformedBody.size(), cookie);
                 result->Responses.emplace_back(malformedId, malformedBody);
             }
-            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, result, 0, ev->Cookie), 0, true);
+            runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, result, 0, ev->Cookie), 0, true);
             ev.Reset();
         });
 

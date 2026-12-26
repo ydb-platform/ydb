@@ -140,7 +140,7 @@ bool ValidateProjectParameterDefaults(const NYT::TNode& parameters, TExprContext
             return false;
         }
     }
-    return DecodeParameterValues(types, parameters, ctx, functionRegistry, nullptr);
+    return DecodeParameterValues(types, parameters, ctx, functionRegistry, /*paramValues=*/nullptr);
 }
 
 bool ExtractParametersMetaAsYson(const TExprNode::TPtr& input, TTypeAnnotationContext& types,

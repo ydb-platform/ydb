@@ -32,7 +32,7 @@ class TBlobStorageGroupCheckIntegrityRequest : public TBlobStorageGroupRequestAc
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
         if (status != NKikimrProto::OK) {
-            PendingResult.reset(new TEvCheckIntegrityResult(status));
+            PendingResult.reset(NActors::NewEvent<TEvCheckIntegrityResult>(status));
             PendingResult->ErrorReason = ErrorReason;
             PendingResult->PlacementStatus = TEvCheckIntegrityResult::PS_UNKNOWN;
             PendingResult->DataStatus = TEvCheckIntegrityResult::DS_UNKNOWN;
@@ -49,27 +49,40 @@ class TBlobStorageGroupCheckIntegrityRequest : public TBlobStorageGroupRequestAc
         return str.Str();
     }
 
+    bool IsValidResult(const TEvBlobStorage::TEvVGetResult& msg) const {
+        if (!msg.Record.ResultSize()) {
+            return false;
+        }
+        for (const auto& item : msg.Record.GetResult()) {
+            const auto id = LogoBlobIDFromLogoBlobID(item.GetBlobID());
+            if (!item.HasBlobID() || !item.HasStatus() || id.FullID() != Id || id.PartId() > Info->Type.TotalPartCount()) {
+                return false;
+            }
+            switch (item.GetStatus()) {
+                case NKikimrProto::NODATA:
+                    break;
+                case NKikimrProto::OK:
+                    if (!id.PartId() || item.GetShift() || msg.GetBlobSize(item) != Info->Type.PartSize(id)) {
+                        return false;
+                    }
+                    break;
+                case NKikimrProto::NOT_YET:
+                case NKikimrProto::CORRUPTED: // the disk can neither read this part nor restore it from other disks
+                    if (!id.PartId()) {
+                        return false;
+                    }
+                    break;
+                default:
+                    return false;
+            }
+        }
+        return true;
+    }
+
     void UpdateFromResponseData(TEvBlobStorage::TEvVGetResult* ev,
-            const NKikimrBlobStorage::TQueryResult& result, const TVDiskID& vDiskId) {
-        if (!result.HasBlobID()) {
-            return;
-        }
-        const TLogoBlobID id = LogoBlobIDFromLogoBlobID(result.GetBlobID());
-        if (id.FullID() != Id) {
-            return;
-        }
-        if (!result.HasStatus()) {
-            return;
-        }
-        const NKikimrProto::EReplyStatus status = result.GetStatus();
-
-        ui32 diskIdx = Info->GetTopology().GetIdxInSubgroup(vDiskId, Id.Hash());
-        const ui32 partId = id.PartId();
-
-        if (!partId) {
-            return;
-        }
-
+            const NKikimrBlobStorage::TQueryResult& result, ui32 diskIdx) {
+        const auto status = result.GetStatus();
+        const ui32 partId = LogoBlobIDFromLogoBlobID(result.GetBlobID()).PartId();
         switch (status) {
             case NKikimrProto::OK:
                 PartLayout.AddItem(diskIdx, partId - 1, Info->Type);
@@ -91,25 +104,22 @@ class TBlobStorageGroupCheckIntegrityRequest : public TBlobStorageGroupRequestAc
 
         const NKikimrBlobStorage::TEvVGetResult& record = ev->Get()->Record;
 
-        if (!record.HasStatus()) {
-            ErrorReason = "error in TEvVGetResult - no status";
-            ReplyAndDie(NKikimrProto::ERROR);
-            return;
-        }
-        NKikimrProto::EReplyStatus status = record.GetStatus();
-
-        if (!record.HasVDiskID()) {
-            ErrorReason = "error in TEvVGetResult - no VDisk id";
-            ReplyAndDie(NKikimrProto::ERROR);
-            return;
-        }
         const TVDiskID vDiskId = VDiskIDFromVDiskID(record.GetVDiskID());
-
-        Y_ABORT_UNLESS(VGetsInFlight > 0);
+        const ui32 idxInSubgroup = Info->GetTopology().GetIdxInSubgroup(vDiskId, Id.Hash());
+        if (ev->Cookie != TVDiskIdShort(vDiskId).GetRaw() || idxInSubgroup >= Info->Type.BlobSubgroupSize() ||
+                VGetsResults.contains(idxInSubgroup)) {
+            ErrorReason = "Unexpected TEvVGetResult in integrity check";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
         --VGetsInFlight;
 
-        TEvBlobStorage::TEvVGetResult* msg = ev->Get();
-        const ui32 idxInSubgroup = Info->GetIdxInSubgroup(vDiskId, Id.Hash());
+        auto* msg = ev->Get();
+        auto status = record.GetStatus();
+        if (!TGroupQuorumTracker::IsValidStatus(status) || (status == NKikimrProto::OK && !IsValidResult(*msg))) {
+            DSP_LOG_ERROR_S("BPG78", "Invalid integrity check reply from " << vDiskId << " for " << Id);
+            status = NKikimrProto::ERROR;
+            msg->Record.SetStatus(status);
+        }
 
         switch (NKikimrProto::EReplyStatus newStatus = QuorumTracker.ProcessReply(vDiskId, status)) {
             case NKikimrProto::ERROR:
@@ -127,7 +137,7 @@ class TBlobStorageGroupCheckIntegrityRequest : public TBlobStorageGroupRequestAc
 
         if (status == NKikimrProto::OK) {
             for (size_t i = 0; i < record.ResultSize(); ++i) {
-                UpdateFromResponseData(msg, record.GetResult(i), vDiskId);
+                UpdateFromResponseData(msg, record.GetResult(i), idxInSubgroup);
             }
         } else {
             HasErrorDisks = true;
@@ -141,7 +151,7 @@ class TBlobStorageGroupCheckIntegrityRequest : public TBlobStorageGroupRequestAc
     }
 
     void Analyze() {
-        PendingResult.reset(new TEvCheckIntegrityResult(NKikimrProto::OK));
+        PendingResult.reset(NActors::NewEvent<TEvCheckIntegrityResult>(NKikimrProto::OK));
         PendingResult->DataStatus = TEvCheckIntegrityResult::DS_UNKNOWN;
 
         const TBlobStorageGroupInfo::TSubgroupVDisks faultyDisks(&Info->GetTopology());
@@ -220,7 +230,7 @@ class TBlobStorageGroupCheckIntegrityRequest : public TBlobStorageGroupRequestAc
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartCheckIntegrity;
 
-        auto ev = std::make_unique<TEvBlobStorage::TEvCheckIntegrity>(
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCheckIntegrity>(
             Id, Deadline, GetHandleClass, SingleLine, OmitDataInfoUnlessError);
         ev->RestartCounter = counter;
         return ev;
@@ -262,7 +272,7 @@ public:
                 vDiskId, Deadline, GetHandleClass, TEvBlobStorage::TEvVGet::EFlags::ShowInternals);
             vGet->AddExtremeQuery(Id, 0, 0);
 
-            SendToQueue(std::move(vGet), 0);
+            SendToQueue(std::move(vGet), TVDiskIdShort(vDiskId).GetRaw());
             ++VGetsInFlight;
         }
 

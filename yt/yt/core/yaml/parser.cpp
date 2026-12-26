@@ -174,7 +174,14 @@ public:
         // We strip it off, as our YSON consumers expect a YSON node to be serialized during OnAlias call.
         YT_VERIFY(yson.ends_with(NYson::NDetail::ItemSeparatorSymbol));
         yson.remove_suffix(1);
-        OnRaw(yson, EYsonType::Node);
+
+        if (IsInRun()) {
+            // Copy the YSON out of #RunListStream_: while another anchor is being recorded, #OnRaw() writes into this
+            // stream, which may reallocate it under the view.
+            OnRaw(std::string(yson), EYsonType::Node);
+        } else {
+            OnRaw(yson, EYsonType::Node);
+        }
     }
 
 private:

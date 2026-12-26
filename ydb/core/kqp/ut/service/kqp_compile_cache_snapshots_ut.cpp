@@ -1,4 +1,6 @@
+#include <ydb/core/base/counters.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/feature_flags_service.h>
 #include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/compile_cache/types.h>
@@ -23,6 +25,11 @@ namespace NKikimr::NKqp {
 namespace {
 
 const TString Query = "SELECT id, name FROM `/Root/foo` WHERE name = '3_name';";
+
+struct TTestPeepholeFragment : TPeepholeResult {
+    // Two fragments exceed the service's 64 MiB budget.
+    ui64 ByteSize() const override { return 40ull << 20; }
+};
 
 TKikimrSettings MakeSettings(bool compileCacheV2, bool readCommitted, ui32 cacheSize,
     std::shared_ptr<IQueryReplayBackendFactory> replayFactory) {
@@ -61,8 +68,10 @@ struct TPreCboFixture {
         // held response released later would overtake them.
         ServiceActor = Runtime.GetLocalServiceId(MakeKqpCompileServiceID(Runtime.GetNodeId(0)));
         RboHook = [this](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
-            output.PreCboGraph = EchoInput ? input.PreCboGraph : Output;
-            output.ShouldInvalidateInputGraph = RejectInput && bool(input.PreCboGraph);
+            if (input.EnablePreCboCache) {
+                output.PreCboGraph = EchoInput ? input.PreCboGraph : Output;
+                output.ShouldInvalidateInputGraph = RejectInput && bool(input.PreCboGraph);
+            }
         };
         Observer = Runtime.AddObserver<TEvKqp::TEvCompileResponse>([this](TEvKqp::TEvCompileResponse::TPtr& ev) {
             if (ev->Recipient != ServiceActor) {
@@ -91,34 +100,34 @@ struct TPreCboFixture {
         auto interest = std::make_shared<std::atomic<bool>>(true);
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", user, text,
             TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY), nullptr, TGUCSettings{});
-        Runtime.Send(new IEventHandle(ServiceActor, Edge, new TEvKqp::TEvCompileRequest(Token(user), "", Nothing(),
+        Runtime.Send(IEventHandle::Create(ServiceActor, Edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(Token(user), "", Nothing(),
             std::move(query), keepInCache, prepare, deadline, nullptr, std::make_shared<TGUCSettings>(), Nothing(),
-            interest, Context(), {}, std::move(tempTables))));
+            interest, Context(), NLWTrace::TOrbit{}, std::move(tempTables))));
         return interest;
     }
 
     void SendByUid(const TString& uid, const TString& user = "root@builtin", bool usePessimisticLocks = false,
         bool warmup = false, TInstant deadline = TInstant::Max(),
         TGUCSettings::TPtr guc = std::make_shared<TGUCSettings>(), TKqpTempTablesState::TConstPtr tempTables = nullptr) {
-        auto request = MakeHolder<TEvKqp::TEvCompileRequest>(Token(user), "", uid,
+        auto request = NActors::MakeEventUnique<TEvKqp::TEvCompileRequest>(Token(user), "", uid,
             Nothing(), true, false, deadline, DbCounters, std::move(guc), Nothing(),
             std::make_shared<std::atomic<bool>>(true), Context());
         request->TempTablesState = std::move(tempTables);
         request->UsePessimisticLocks = usePessimisticLocks;
         request->IsWarmupCompilation = warmup;
-        Runtime.Send(new IEventHandle(ServiceActor, Edge, request.Release()));
+        Runtime.Send(IEventHandle::Create(ServiceActor, Edge, request.release()));
     }
 
     void SendRecompile(const TString& uid, const TString& user = "root@builtin", TQueryCacheEntryToken stale = {}, bool prepare = false,
         TGUCSettings::TPtr guc = std::make_shared<TGUCSettings>(), bool usePessimisticLocks = false,
         TKqpTempTablesState::TConstPtr tempTables = nullptr) {
-        auto request = MakeHolder<TEvKqp::TEvRecompileRequest>(Token(user), "", uid,
+        auto request = NActors::MakeEventUnique<TEvKqp::TEvRecompileRequest>(Token(user), "", uid,
             Nothing(), prepare, TInstant::Max(), nullptr, std::move(guc), Nothing(),
             std::make_shared<std::atomic<bool>>(true), Context());
         request->TempTablesState = std::move(tempTables);
         request->StaleEntry = std::move(stale);
         request->UsePessimisticLocks = usePessimisticLocks;
-        Runtime.Send(new IEventHandle(ServiceActor, Edge, request.Release()));
+        Runtime.Send(IEventHandle::Create(ServiceActor, Edge, request.release()));
     }
 
     void SetPgCompatibilityDisabled(bool disabled) {
@@ -201,6 +210,119 @@ struct TPreCboFixture {
 };
 
 } // namespace
+
+Y_UNIT_TEST_SUITE(KqpPeepholeCacheCompilation) {
+    Y_UNIT_TEST(FragmentPublicationAndInvalidation) {
+        auto settings = MakeSettings(true, true, 100, {});
+        settings.AppConfig.MutableFeatureFlags()->SetEnableKqpPeepholeCache(true);
+        settings.SetEnableTempTables(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableTempTablesForUser(true);
+        TPreCboFixture f(settings);
+        auto client = f.Kikimr.GetQueryClient();
+        auto session = f.Kikimr.RunCall([&] { return client.GetSession().GetValueSync().GetSession(); });
+        auto executeInSession = [&](const char* sql, NYdb::NQuery::TTxControl tx) {
+            auto result = f.Kikimr.RunCall([&] { return session.ExecuteQuery(sql, tx).ExtractValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        executeInSession("CREATE TEMP TABLE TempFragments (id Int64 NOT NULL, PRIMARY KEY (id));", NYdb::NQuery::TTxControl::NoTx());
+
+        auto setEnabled = [&](bool enabled) {
+            auto& appData = f.Runtime.GetAppData();
+            NKikimrConfig::TFeatureFlags flags = appData.FeatureFlags;
+            flags.SetEnableKqpPeepholeCache(enabled);
+            appData.UpdateRuntimeFlags(flags);
+            f.Runtime.Send(f.ServiceActor, f.Edge, new TEvFeatureFlags::TEvChanged());
+        };
+        const TString selectIds = "SELECT id FROM `/Root/foo` WHERE id > 1;";
+        auto sendOneOff = [&](TKqpTempTablesState::TConstPtr tempTables = nullptr) {
+            f.Send("root@builtin", std::move(tempTables), selectIds, /*prepare=*/false, /*keepInCache=*/false);
+        };
+
+        TString key = "first";
+        TVector<bool> hits;
+        bool hasLookup = false;
+        std::weak_ptr<const TPeepholeResult> lastFragment;
+        f.RboHook = [&](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
+            hasLookup = bool(input.PeepholeLookup);
+            auto fragment = input.PeepholeLookup ? input.PeepholeLookup->Find(key) : nullptr;
+            hits.push_back(bool(fragment));
+            if (!fragment) {
+                fragment = std::make_shared<TTestPeepholeFragment>();
+                output.NewPeephole.emplace(key, fragment);
+            }
+            lastFragment = fragment;
+        };
+
+        f.Send();
+        const auto firstPlan = f.Receive(false);
+
+        // The next compilation can reuse the fragment even though the full plan was uncacheable.
+        key = "uncacheable-plan";
+        f.Send("root@builtin", nullptr, selectIds);
+        f.Hold();
+        f.ReleaseUncacheable();
+        UNIT_ASSERT(!f.Receive(false)->AllowCache);
+        const auto fragment = lastFragment;
+        UNIT_ASSERT(!fragment.expired());
+        sendOneOff();
+        f.Receive(false);
+        UNIT_ASSERT_EQUAL(lastFragment.lock(), fragment.lock());
+
+        // The hook returns a shareable fragment while this query reads a temp table.
+        key = "shared";
+        executeInSession("SELECT id FROM TempFragments WHERE id > 1;", NYdb::NQuery::TTxControl::BeginTx().CommitTx());
+        UNIT_ASSERT(hasLookup);
+        const auto shared = lastFragment;
+        UNIT_ASSERT(!shared.expired());
+        f.Send("root@builtin", nullptr, "SELECT name FROM `/Root/foo` WHERE id > 1;");
+        f.Receive(false);
+        UNIT_ASSERT_EQUAL(lastFragment.lock(), shared.lock());
+
+        // A different query can reuse a fragment published by a recompile with changed settings.
+        key = "override";
+        auto guc = std::make_shared<TGUCSettings>();
+        guc->Set("search_path", "custom");
+        f.SendRecompile(firstPlan->Uid, "root@builtin", {}, false, guc);
+        UNIT_ASSERT(f.Receive(false)->Query->DecodeGUCSettings() == *guc);
+        UNIT_ASSERT(hasLookup);
+        const auto overrideFragment = lastFragment;
+        UNIT_ASSERT(!overrideFragment.expired());
+        sendOneOff(NTest::SomeTempTables());
+        f.Receive(false);
+        UNIT_ASSERT_EQUAL(lastFragment.lock(), overrideFragment.lock());
+        UNIT_ASSERT_EQUAL(hits, (TVector<bool>{false, false, true, false, true, false, true}));
+
+        // Hold one response across a flag restart. Other queries can finish while it is held.
+        key = "pending";
+        sendOneOff();
+        f.Hold();
+        const auto pending = lastFragment;
+        UNIT_ASSERT(!pending.expired());
+        setEnabled(false);
+        UNIT_ASSERT(overrideFragment.expired());
+        f.Send();
+        UNIT_ASSERT_EQUAL(f.Receive(true), firstPlan);
+        f.Send("root@builtin", nullptr, "SELECT id FROM `/Root/foo` WHERE id = 42;");
+        f.Receive(false);
+        UNIT_ASSERT(lastFragment.expired());
+        setEnabled(true);
+        f.Release();
+        f.Receive(false);
+        UNIT_ASSERT(pending.expired());
+
+        sendOneOff();
+        f.Receive(false);
+        UNIT_ASSERT(!hits.back());
+        UNIT_ASSERT(!lastFragment.expired());
+
+        // Removing the table service section invalidates both the fragment and the cached plan.
+        f.Runtime.Send(f.ServiceActor, f.Edge, new NConsole::TEvConsole::TEvConfigNotificationRequest());
+        UNIT_ASSERT(f.Runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(f.Edge, TDuration::Seconds(30)));
+        UNIT_ASSERT(lastFragment.expired());
+        f.Send();
+        f.Receive(false);
+    }
+}
 
 Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
 
@@ -320,13 +442,18 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Receive(false);
         f.SendByUid(uid);
         f.Receive(true);
+        f.SendByUid(uid, "other@builtin");
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
 
         // Check the counters exported by the system view processor after the node-to-DB round trip.
         NSysView::TDbServiceCounters proto;
         f.DbCounters->ToProto(proto);
         auto group = MakeIntrusive<::NMonitoring::TDynamicCounters>();
-        TKqpDbCounters exported(MakeIntrusive<::NMonitoring::TDynamicCounters>(), group);
+        auto ydb = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        TKqpDbCounters exported(ydb, group);
         exported.FromProto(proto);
+        UNIT_ASSERT_VALUES_EQUAL(ydb->GetNamedCounter("name", "table.query.compilation.cache_hits", true)->Val(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(ydb->GetNamedCounter("name", "table.query.compilation.cache_misses", true)->Val(), 3);
         UNIT_ASSERT_VALUES_EQUAL(group->GetCounter("Compilation/PreCboGraph/Attempts", true)->Val(), 2);
         UNIT_ASSERT_VALUES_EQUAL(group->GetCounter("Compilation/PreCboGraph/Resumed", true)->Val(), 1);
         UNIT_ASSERT_VALUES_EQUAL(group->GetCounter("Compilation/PreCboGraph/Rejected", true)->Val(), 1);
@@ -436,6 +563,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
 
     Y_UNIT_TEST_TWIN(FailedSnapshotCompilationEvictsSource, LegacyFallback) {
         auto settings = MakeSettings(true, true, 100, {});
+        settings.AppConfig.MutableFeatureFlags()->SetEnableKqpPeepholeCache(true);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(LegacyFallback);
         TPreCboFixture f(settings);
         TKqpCounters counters(f.Runtime.GetAppData().Counters);
@@ -456,6 +584,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/PreCboGraph/Rejected", true)->Val(), 0);
         f.RboHook = [](const TOptimizerInput& input, TOptimizerCacheOutput& output) {
             if (input.PreCboGraph) {
+                output.NewPeephole.emplace("failed-rbo", std::make_shared<TTestPeepholeFragment>());
                 output.ShouldInvalidateInputGraph = true;
                 ythrow yexception() << "test compilation failure with a rejected graph";
             }
@@ -463,6 +592,9 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         if (LegacyFallback) {
             f.SendByUid(uid);
             f.Hold();
+            const auto* response = f.Held->Get<TEvKqp::TEvCompileResponse>();
+            UNIT_ASSERT(!response->CompileResult->UsedNewRbo);
+            UNIT_ASSERT(response->CacheOutput.NewPeephole.empty());
             f.ReleaseUncacheable();
             f.Receive(false);
         } else {
@@ -672,6 +804,11 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
     Y_UNIT_TEST_TWIN(SessionSkipsSnapshot, CompileCacheV2) {
         TPreCboFixture f(CompileCacheV2);
         f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        auto ydb = GetServiceCounters(f.Runtime.GetAppData().Counters, "ydb");
+        auto hits = ydb->GetNamedCounter("name", "table.query.compilation.cache_hits", true);
+        auto misses = ydb->GetNamedCounter("name", "table.query.compilation.cache_misses", true);
+        const auto initialHits = hits->Val();
+        const auto initialMisses = misses->Val();
 
         auto fromCache = [&] {
             auto result = f.Kikimr.RunCall([&] {
@@ -683,7 +820,13 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             return result.GetStats()->GetCompilation()->IsFromCache();
         };
         UNIT_ASSERT(!fromCache());
+        UNIT_ASSERT_VALUES_EQUAL(misses->Val(), initialMisses + 1);
+        // V2 finds a graph on both lookups, then stores the physical plan for the next request.
+        f.Output.reset();
         UNIT_ASSERT_VALUES_EQUAL(fromCache(), !CompileCacheV2);
+        UNIT_ASSERT(fromCache());
+        UNIT_ASSERT_VALUES_EQUAL(hits->Val(), initialHits + (CompileCacheV2 ? 1 : 2));
+        UNIT_ASSERT_VALUES_EQUAL(misses->Val(), initialMisses + (CompileCacheV2 ? 2 : 1));
     }
 
     Y_UNIT_TEST(EvictedSnapshotDoesNotServeWaitingTextRequest) {
@@ -834,7 +977,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         const TString uid = response->Get()->CompileResult->Uid;
 
         auto invalidate = [&](const auto& ev) {
-            f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, new TEvKqp::TEvCompileInvalidateRequest(
+            f.Runtime.Send(IEventHandle::Create(f.ServiceActor, f.Edge, NActors::NewEvent<TEvKqp::TEvCompileInvalidateRequest>(
                 ev->CompileResult->Uid, ev->PublishedEntry, nullptr)));
         };
 
@@ -964,7 +1107,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Send("root@builtin", nullptr, sql, /*prepare=*/true);
         auto response = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
         UNIT_ASSERT(!response->Get()->PublishedEntry.expired());
-        f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, new TEvKqp::TEvCompileInvalidateRequest(
+        f.Runtime.Send(IEventHandle::Create(f.ServiceActor, f.Edge, NActors::NewEvent<TEvKqp::TEvCompileInvalidateRequest>(
             response->Get()->CompileResult->Uid, response->Get()->PublishedEntry, nullptr)));
         UNIT_ASSERT_VALUES_EQUAL(countEntries(), 0);
 
@@ -974,8 +1117,8 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(countEntries(), 2);
     }
 
-    Y_UNIT_TEST(ParameterizedPrepareCountsBothEvictions) {
-        TPreCboFixture f(true, true, 1);
+    Y_UNIT_TEST_TWIN(ParameterizedPrepareCountsBothEvictions, CompileCacheV2) {
+        TPreCboFixture f(CompileCacheV2, true, 1);
         TKqpCounters counters(f.Runtime.GetAppData().Counters);
         f.Send();
         f.Receive(false);

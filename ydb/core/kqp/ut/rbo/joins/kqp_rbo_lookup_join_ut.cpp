@@ -941,6 +941,349 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
         AssertTableReads(result, "/Root/r", 2);
     }
 
+    Y_UNIT_TEST(MaterializedLookupCteLinks) {
+        TKikimrRunner kikimr(StreamLookupSettings(/*streamLookup=*/false));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        CreateStreamLookupTables(session);
+
+        auto check = [&](const TString& query, ui32 tx) {
+            const auto result = session.ExplainDataQuery(query).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            NJson::TJsonValue plan;
+            NJson::ReadJsonTree(result.GetPlan(), &plan, true);
+            for (ui32 i = 0; i < 2; ++i) {
+                const TString name = TStringBuilder() << "precompute_" << tx << "_" << i;
+                UNIT_ASSERT_C(FindPlanNodeByKv(plan, "CTE Name", name).IsDefined(), result.GetPlan());
+                UNIT_ASSERT_C(FindPlanNodeByKv(plan, "Subplan Name", "CTE " + name).IsDefined(), result.GetPlan());
+            }
+        };
+        check(R"(
+            SELECT l.Value, r.Value1 FROM KeyValue AS l INNER JOIN TwoShard AS r ON l.Key = r.Key;
+            SELECT l.Value1, r.Value FROM TwoShard AS l LEFT JOIN KeyValue AS r ON l.Key = r.Key;
+        )", 0);
+        // Both materialized reads share a transaction after the computed count.
+        check(R"(
+            DECLARE $n AS Uint64;
+            SELECT l.Value, r.Value1 FROM (SELECT * FROM KeyValue ORDER BY Key LIMIT ($n + 1ul)) AS l
+                INNER JOIN TwoShard AS r ON l.Key = r.Key;
+            SELECT l.Value1, r.Value FROM TwoShard AS l LEFT JOIN KeyValue AS r ON l.Key = r.Key;
+        )", 1);
+    }
+
+    Y_UNIT_TEST_QUAD(SharedMaterializedLookupRows, Spilling, PhysicalStagePeephole) {
+        auto settings = StreamLookupSettings(/*streamLookup=*/false);
+        auto& config = *settings.AppConfig.MutableTableServiceConfig();
+        config.SetEnableNewRBOPhysicalStagePeephole(PhysicalStagePeephole);
+        config.SetEnableQueryServiceSpilling(Spilling);
+        NKikimrKqp::TKqpSetting spilling;
+        spilling.SetName("_KqpEnableSpilling");
+        spilling.SetValue("true");
+        TKikimrRunner kikimr(settings.SetKqpSettings({spilling}));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        CreateStreamLookupTables(session);
+
+        struct TExpectedPlan {
+            ui32 Bindings = 1;
+            ui32 KeyValueReads = 2;
+            bool KeysOnly = true;
+            bool SameProbe = false;
+        };
+        auto check = [&](const TString& query, const TString& expected, TExpectedPlan plan = {}) {
+            auto verify = [&](const auto& result, bool queryService) {
+                UNIT_ASSERT_C(result.IsSuccess(), query << " " << result.GetIssues().ToString());
+                CompareYsonUnordered(expected, FormatResultSetYson(result.GetResultSet(0)), query);
+                UNIT_ASSERT(result.GetStats() && result.GetStats()->GetAst());
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStats()->GetQueryPhases().size(), 2, query);
+                const TString ast{*result.GetStats()->GetAst()};
+                UNIT_ASSERT_C(ast.Contains("KqpCnStreamLookup"), ast);
+                AssertTableStats(result, "/Root/KeyValue", {.ExpectedReads = plan.KeyValueReads});
+                if (query.Contains("Random(")) {
+                    UNIT_ASSERT_C(ast.Contains("(Random ") && ast.find("(Random ") == ast.rfind("(Random "), ast);
+                }
+                if (plan.SameProbe) {
+                    AssertTableStats(result, "/Root/TwoShard", {.ExpectedReads = queryService && Spilling ? 2u : 4u});
+                }
+                for (ui32 i = 0; i <= plan.Bindings; ++i) {
+                    const auto declaration = "(declare %kqp_physical_tx_param_binding_" + ToString(i) + " ";
+                    UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains(declaration), i < plan.Bindings, ast);
+                }
+                if (plan.KeysOnly) {
+                    // A filter-only String in the stored rows can exceed the transaction result limit.
+                    UNIT_ASSERT_C(!TStringBuf(ast).SubStr(0, ast.find("(let ")).Contains("String"), ast);
+                }
+            };
+            verify(session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(),
+                TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Full)).ExtractValueSync(), false);
+            verify(kikimr.GetQueryClient().ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).ExtractValueSync(), true);
+        };
+
+        // Each join uses its own column IDs for the same materialized rows.
+        check(R"(
+            SELECT r.Value1 AS v FROM KeyValue AS a LEFT JOIN TwoShard AS r ON a.Key = r.Key
+            UNION ALL
+            SELECT r.Value1 AS v FROM KeyValue AS b INNER JOIN TwoShard AS r ON b.Key = r.Key;
+        )", R"([[["One"]];[["Two"]];[["One"]];[["Two"]]])", {.SameProbe = true});
+        // Different key columns on the same scan must keep separate probes.
+        check(R"(
+            SELECT d.Value AS v FROM TwoShard AS s INNER JOIN KeyValue AS d ON s.Value2 = d.Key
+            UNION ALL
+            SELECT d.Value AS v FROM TwoShard AS s INNER JOIN KeyValue AS d ON s.Key = d.Key;
+        )", R"([[["One"]];[["One"]];[["One"]];[["Two"]]])", {.KeyValueReads = 3});
+        // Only one branch needs the extra column and filters its rows.
+        check(R"(
+            SELECT a.Value AS v FROM KeyValue AS a INNER JOIN TwoShard AS r ON a.Key = r.Key WHERE a.Value = 'Two'
+            UNION ALL
+            SELECT r.Value1 AS v FROM KeyValue AS b LEFT JOIN TwoShard AS r ON b.Key = r.Key;
+        )", R"([[["Two"]];[["One"]];[["Two"]]])", {.Bindings = 2, .KeysOnly = false});
+        // The filter column must be removed before collection.
+        check(R"(
+            SELECT r.Value1 AS v FROM KeyValue AS a LEFT JOIN TwoShard AS r ON a.Key = r.Key
+            UNION ALL
+            SELECT r.Value1 AS v FROM KeyValue AS b INNER JOIN TwoShard AS r ON b.Key = r.Key WHERE b.Value = 'One';
+        )", R"([[["One"]];[["Two"]];[["One"]]])", {.Bindings = 2});
+        // Two independently filtered branches share the scan without an unfiltered input.
+        check(R"(
+            SELECT r.Value1 AS v FROM KeyValue AS a LEFT JOIN TwoShard AS r ON a.Key = r.Key WHERE a.Value = 'Two'
+            UNION ALL
+            SELECT r.Value1 AS v FROM KeyValue AS b INNER JOIN TwoShard AS r ON b.Key = r.Key WHERE b.Value = 'One';
+        )", R"([[["Two"]];[["One"]]])", {.Bindings = 2});
+        // Store the computed key without retaining the source string.
+        check(R"(
+            SELECT r.Value1 AS v FROM KeyValue AS a INNER JOIN TwoShard AS r ON a.Key = r.Key
+            UNION ALL
+            SELECT r.Value1 AS v FROM (SELECT CAST(LENGTH(Value) AS Uint32) AS k FROM KeyValue) AS b
+            LEFT JOIN TwoShard AS r ON b.k = r.Key;
+        )", R"([[["One"]];[["Two"]];[["Three"]];[["Three"]]])", {.Bindings = 2});
+        // A volatile filter must run once before its result is reused by both consumers.
+        check(R"(
+            SELECT r.Value1 AS v FROM KeyValue AS a LEFT JOIN TwoShard AS r ON a.Key = r.Key
+            UNION ALL
+            SELECT r.Value1 AS v FROM KeyValue AS b LEFT JOIN TwoShard AS r ON b.Key = r.Key WHERE Random(b.Key) >= 0.0;
+        )", R"([[["One"]];[["Two"]];[["One"]];[["Two"]]])", {.Bindings = 2});
+        // The shifted key must be used for both the probe and the final LEFT JOIN.
+        check(R"(
+            SELECT r.Value1 AS v FROM KeyValue AS a INNER JOIN TwoShard AS r ON a.Key = r.Key
+            UNION ALL
+            SELECT r.Value1 AS v FROM (SELECT Key + 2ul AS k FROM KeyValue) AS b LEFT JOIN TwoShard AS r ON b.k = r.Key;
+        )", R"([[["One"]];[["Two"]];[["Three"]];[#]])");
+        // A shared channel cannot supply a filtered lookup input and a later result transaction.
+        check(R"(
+            SELECT a.Value AS v FROM KeyValue AS a INNER JOIN TwoShard AS r ON a.Key = r.Key WHERE a.Value = 'One'
+            UNION ALL
+            SELECT Value AS v FROM KeyValue WHERE Value = 'Two';
+        )", R"([[["One"]];[["Two"]]])", {.KeyValueReads = 4, .KeysOnly = false});
+        // A later result must not add its filter column to the lookup binding.
+        check(R"(
+            SELECT r.Value1 AS v FROM KeyValue AS a LEFT JOIN TwoShard AS r ON a.Key = r.Key
+            UNION ALL
+            SELECT Just('Match') AS v FROM KeyValue WHERE Value = 'One';
+        )", R"([[["One"]];[["Two"]];[["Match"]]])", {.KeyValueReads = 4});
+    }
+
+    Y_UNIT_TEST_QUAD(MaterializedForwardLookupJoin, QueryService, PhysicalStagePeephole) {
+        auto settings = StreamLookupSettings(/*streamLookup=*/false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(PhysicalStagePeephole);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE src (id Uint32, k Uint64, PRIMARY KEY (id)) WITH (PARTITION_AT_KEYS = (100));
+            CREATE TABLE dst (k Uint64, seq Uint32, v Uint32, PRIMARY KEY (k, seq));
+        )").GetValueSync());
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO src (id, k) VALUES (1u, 1ul), (2u, NULL), (101u, 1ul), (102u, 2ul), (103u, 3ul);
+            REPLACE INTO dst (k, seq, v) VALUES
+                (NULL, 1u, 0u), (1ul, 1u, 10u), (1ul, 2u, 11u), (2ul, 1u, 20u), (4ul, 1u, 40u);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
+
+        auto check = [&](const TString& sql, const TString& expected, ui64 rightReads, ui64 leftReads = 5,
+                         const TParams& params = TParamsBuilder().Build()) {
+            if (QueryService) {
+                auto result = kikimr.GetQueryClient().ExecuteQuery(sql, NQuery::TTxControl::NoTx(), params,
+                    NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).ExtractValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), sql);
+                AssertTableStats(result, "/Root/src", {.ExpectedReads = leftReads});
+                AssertTableStats(result, "/Root/dst", {.ExpectedReads = rightReads});
+                return result.GetStats()->GetQueryPhases().size();
+            } else {
+                auto result = ExecQueryAndTestResult(session, sql, params, expected);
+                AssertTableReads(result, "/Root/src", leftReads);
+                AssertTableReads(result, "/Root/dst", rightReads);
+                return result.GetStats()->GetQueryPhases().size();
+            }
+        };
+
+        // The same prefix occurs on both shards. Fetch its two rows once and join both to each left row.
+        check("SELECT s.id, d.v FROM src AS s INNER JOIN dst AS d ON s.k = d.k ORDER BY s.id, d.v",
+              "[[[1u];[10u]];[[1u];[11u]];[[101u];[10u]];[[101u];[11u]];[[102u];[20u]]]", 3);
+        check("SELECT s.id, d.v FROM src AS s LEFT JOIN dst AS d ON s.k = d.k ORDER BY s.id, d.v",
+              "[[[1u];[10u]];[[1u];[11u]];[[2u];#];[[101u];[10u]];[[101u];[11u]];[[102u];[20u]];[[103u];#]]", 3);
+        // A right-side filter must run before the join so a rejected match still produces a left row.
+        check("SELECT s.id, d.v FROM src AS s LEFT JOIN (SELECT * FROM dst WHERE v = 11u) AS d "
+              "ON s.k = d.k ORDER BY s.id", "[[[1u];[11u]];[[2u];#];[[101u];[11u]];[[102u];#];[[103u];#]]", 3);
+        check("SELECT COUNT(*) FROM src AS s INNER JOIN dst AS d ON s.k = d.k AND s.id = d.seq", "[[1u]]", 1);
+        // Only k is a lookup key. The computed equality still belongs to the final join.
+        check("SELECT s.id, d.v FROM (SELECT id, k, id + 9u AS v FROM src) AS s LEFT JOIN dst AS d "
+              "ON s.k = d.k AND s.v = d.v ORDER BY s.id", "[[[1u];[10u]];[[2u];#];[[101u];#];[[102u];#];[[103u];#]]", 3);
+        check("SELECT s.id, d.v FROM (SELECT * FROM src WHERE id >= 100u) AS s LEFT JOIN dst AS d "
+              "ON s.k = d.k ORDER BY s.id, d.v", "[[[101u];[10u]];[[101u];[11u]];[[102u];[20u]];[[103u];#]]", 3, 3);
+        // A pushed range on the right already reads fewer rows than probing all left keys.
+        check("SELECT s.id, d.v FROM src AS s INNER JOIN (SELECT * FROM dst WHERE k > 1ul) AS d "
+              "ON s.k = d.k ORDER BY s.id", "[[[102u];[20u]]]", 2);
+        check("SELECT s.id, d.v FROM src AS s LEFT JOIN (SELECT * FROM dst WHERE k > 1ul) AS d "
+              "ON s.k = d.k ORDER BY s.id", "[[[1u];#];[[2u];#];[[101u];#];[[102u];[20u]];[[103u];#]]", 2);
+
+        // The pushed-down count and ranges must be available before the left read executes.
+        const auto page = TParamsBuilder().AddParam("$n").Uint64(2).Build().AddParam("$skip").Uint64(1).Build().Build();
+        UNIT_ASSERT_VALUES_EQUAL(check(R"(
+            DECLARE $n AS Uint64;
+            DECLARE $skip AS Uint64;
+            SELECT s.id, d.v FROM (SELECT * FROM src ORDER BY id LIMIT $n OFFSET $skip) AS s
+            LEFT JOIN dst AS d ON s.k = d.k ORDER BY s.id, d.v
+        )", "[[[2u];#];[[101u];[10u]];[[101u];[11u]]]", 2, 3, page), 3);
+        const auto count = TParamsBuilder().AddParam("$n").Uint64(2).Build().Build();
+        UNIT_ASSERT_VALUES_EQUAL(check(R"(
+            DECLARE $n AS Uint64;
+            SELECT s.id, d.v FROM (SELECT * FROM src ORDER BY id DESC LIMIT ($n + 1ul)) AS s
+            INNER JOIN dst AS d ON s.k = d.k ORDER BY s.id, d.v
+        )", "[[[101u];[10u]];[[101u];[11u]];[[102u];[20u]]]", 3, 3, count), 3);
+        UNIT_ASSERT_VALUES_EQUAL(check(R"(
+            SELECT s.id, d.v FROM (SELECT * FROM src WHERE id IN (1u, 101u)) AS s
+            INNER JOIN dst AS d ON s.k = d.k ORDER BY s.id, d.v
+        )", "[[[1u];[10u]];[[1u];[11u]];[[101u];[10u]];[[101u];[11u]]]", 2, 2), 3);
+    }
+
+    Y_UNIT_TEST(MaterializedLookupKeyProjection) {
+        TKikimrRunner kikimr(StreamLookupSettings(/*streamLookup=*/false));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE src (id Uint32, sk Utf8, x String, y String, PRIMARY KEY (id));
+            CREATE TABLE dst (k String, v Uint32, PRIMARY KEY (k));
+        )").GetValueSync());
+
+        // A generated lookup key can double the bound data and exceed the intermediate result limit.
+        // Inspect the materialized row type without building a 48 MiB fixture.
+        for (const TString& predicate : {TString("s.sk = d.k"), TString("s.x = d.k AND s.y = d.k")}) {
+            const auto result = session.ExplainDataQuery(
+                "SELECT s.id, d.v FROM src AS s INNER JOIN dst AS d ON " + predicate).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const TString ast{result.GetAst()};
+            UNIT_ASSERT_C(ast.Contains("KqpCnStreamLookup"), ast);
+            const auto start = ast.find("(declare %kqp_physical_tx_param_binding_");
+            UNIT_ASSERT_C(start != TString::npos, ast);
+            const auto type = ast.substr(start, ast.find('\n', start) - start);
+            UNIT_ASSERT_C(type.Contains("ListType") && type.Contains("StructType"), ast);
+            UNIT_ASSERT_C(!type.Contains("lookup_key_cast") && !type.Contains("conditional_lookup_key"), ast);
+        }
+    }
+
+    Y_UNIT_TEST(ScalarSubqueryLookup) {
+        TKikimrRunner kikimr(StreamLookupSettings(/*streamLookup=*/true));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        CreateStreamLookupTables(session);
+
+        auto result = ExecQueryAndTestResult(session, R"(
+            $key = (SELECT Value2 FROM TwoShard WHERE Key = 3u);
+            SELECT Value FROM KeyValue WHERE Key = $key;
+        )", R"([[["One"]]])");
+        AssertTableReads(result, "/Root/TwoShard", 1);
+        AssertTableReads(result, "/Root/KeyValue", 1);
+
+        auto empty = ExecQueryAndTestResult(session, R"(
+            $key = (SELECT Value2 FROM TwoShard WHERE Key = 9999u);
+            SELECT Value FROM KeyValue WHERE Key = $key;
+        )", "[]");
+        AssertTableReads(empty, "/Root/KeyValue", 0);
+
+        auto multiple = session.ExecuteDataQuery(R"(
+            $key = (SELECT Value2 FROM TwoShard WHERE Key IN (2u, 3u));
+            SELECT Value FROM KeyValue WHERE Key = $key;
+        )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL(multiple.GetStatus(), EStatus::PRECONDITION_FAILED);
+        UNIT_ASSERT_STRING_CONTAINS(multiple.GetIssues().ToString(), "Scalar subquery returned more than one row");
+    }
+
+    Y_UNIT_TEST(InLookupWithFixedPrefix) {
+        TKikimrRunner kikimr(StreamLookupSettings(/*streamLookup=*/true));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE src (k Int32, PRIMARY KEY (k));
+            CREATE TABLE pairs (a Uint64, b Int64, v Uint32, PRIMARY KEY (a, b));
+        )").GetValueSync());
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO src (k) VALUES (101), (102), (103);
+            REPLACE INTO pairs (a, b, v) VALUES
+                (2ul, 101, 30u), (2ul, 102, 10u), (2ul, 103, 20u), (3ul, 103, 40u), (NULL, 101, 50u);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
+
+        // A restricted left input should probe src even when the lookup key needs a cast.
+        auto check = [&](i32 prefix, const TString& expected, ui64 reads) {
+            auto result = ExecQueryAndTestResult(session, R"(
+                DECLARE $p AS Int32;
+                SELECT v FROM pairs WHERE a = $p AND b IN (SELECT k FROM src);
+            )", TParamsBuilder().AddParam("$p").Int32(prefix).Build().Build(), expected);
+            AssertTableReads(result, "/Root/pairs", reads);
+            AssertTableReads(result, "/Root/src", reads);
+        };
+        check(3, "[[[40u]]]", 1);
+        check(-2, "[]", 0);
+
+        AssertSuccessResult(session.ExecuteSchemeQuery("ALTER TABLE pairs ADD INDEX by_v GLOBAL ON (a, v);").GetValueSync());
+        auto indexed = ExecQueryAndTestResult(session, R"(
+            DECLARE $p AS Int32;
+            SELECT v FROM pairs VIEW by_v WHERE a = $p AND b IN (SELECT k FROM src);
+        )", TParamsBuilder().AddParam("$p").Int32(3).Build().Build(), "[[[40u]]]");
+        AssertTableReads(indexed, "/Root/pairs/by_v/indexImplTable", 1);
+        AssertTableReads(indexed, "/Root/src", 1);
+
+        // In the other direction, limit the index rows before fetching the base rows.
+        auto limited = ExecQueryAndTestResult(session, R"(
+            SELECT b FROM pairs WHERE a = 2ul AND b IN (
+                SELECT b FROM pairs VIEW by_v WHERE a = 2ul ORDER BY a DESC, v DESC LIMIT 2
+            ) ORDER BY b;
+        )", "[[[101]];[[103]]]");
+        AssertTableReads(limited, "/Root/pairs/by_v/indexImplTable", 2);
+        AssertTableReads(limited, "/Root/pairs", 2);
+    }
+
+    Y_UNIT_TEST_TWIN(LeftLookupByNonCoveringIndex, CookieV2) {
+        auto settings = StreamLookupSettings(/*streamLookup=*/true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableStreamLookupJoinCookieV2(CookieV2);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE src (id Uint32, k Uint32, b Uint32, PRIMARY KEY (id));
+            CREATE TABLE dst (id Uint32, k Uint32, b Uint32, v String, PRIMARY KEY (id));
+        )").GetValueSync());
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO src (id, k, b) VALUES (1u, 6u, 1u), (2u, 8u, 1u), (3u, 6u, 2u), (4u, 6u, 3u);
+            REPLACE INTO dst (id, k, b, v) VALUES (1u, 6u, 1u, "x"), (NULL, 6u, 2u, "y"), (2u, 7u, 1u, "z");
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
+        AssertSuccessResult(session.ExecuteSchemeQuery("ALTER TABLE dst ADD INDEX by_k GLOBAL ON (k);").GetValueSync());
+
+        // An index miss must not probe the real row with a NULL primary key.
+        auto result = ExecQueryAndTestResult(session, R"(
+            SELECT s.id, d.v FROM src AS s LEFT JOIN dst VIEW by_k AS d ON s.k = d.k
+            WHERE s.id <= 2u ORDER BY s.id, d.v;
+        )", R"([[[1u];["x"]];[[1u];["y"]];[[2u];#]])");
+        AssertTableReads(result, "/Root/dst/by_k/indexImplTable", 2);
+        AssertTableReads(result, "/Root/dst", 2);
+
+        // Rows 1, 3 and 4 probe the same key. Only row 4 rejects both candidates.
+        const TString query = R"(
+            SELECT s.id, d.v FROM src AS s LEFT JOIN dst VIEW by_k AS d ON s.k = d.k AND s.b = d.b
+            ORDER BY s.id;
+        )";
+        ExecQueryAndTestResult(session, query, R"([[[1u];["x"]];[[2u];#];[[3u];["y"]];[[4u];#]])");
+        const auto explained = session.ExplainDataQuery(query).ExtractValueSync();
+        UNIT_ASSERT_C(explained.IsSuccess(), explained.GetIssues().ToString());
+        const TString ast{explained.GetAst()};
+        UNIT_ASSERT_VALUES_EQUAL_C(StreamLookupsInto(ast, "/Root/dst/by_k/indexImplTable").size(), 1, ast);
+        UNIT_ASSERT_VALUES_EQUAL_C(StreamLookupsInto(ast, "/Root/dst").size(), 1, ast);
+        UNIT_ASSERT_C(ast.Contains("KqpIndexLookupJoin"), ast);
+    }
+
     Y_UNIT_TEST_TWIN(ReverseSemiJoinTableSource, StreamLookup) {
         TKikimrRunner kikimr(StreamLookupSettings(StreamLookup));
         auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
@@ -1055,16 +1398,67 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
               "WHERE p.a = s.a AND p.b = s.b AND p.v = s.b) ORDER BY p.v", "[[[3u]]]");
         check("SELECT p.v FROM pairs AS p WHERE NOT EXISTS (SELECT 1 FROM src AS s WHERE p.a = s.a AND p.b = s.b) ORDER BY p.v",
               "[[[4u]];[[5u]];[[6u]]]");
+        // The fixed prefix supplies pairs.a. Duplicate, null and overflowing src.a values
+        // must not produce duplicate matches or probe the rows with b = NULL or b = 3.
+        if (StreamLookup) {
+            check("SELECT v FROM pairs WHERE a = 2ul AND b IN (SELECT a FROM src)",
+                  "[[[4u]]]", "/Root/pairs", 1);
+            check("SELECT v FROM pairs WHERE a = 2ul AND b IN (SELECT a FROM empty_keys)",
+                  "[]", "/Root/pairs", 0);
+        }
+
         // Streaming probes src by id. With streaming disabled, materialize the ids and probe dst.
         check("SELECT v FROM dst WHERE k IN (SELECT id FROM src) ORDER BY v",
               "[[[10u]];[[20u]];[[30u]]]", StreamLookup ? "/Root/src" : "/Root/dst", 3);
     }
 
+    Y_UNIT_TEST(RepeatedKeysSkipUnmatchableLookups) {
+        auto settings = StreamLookupSettings(/*streamLookup=*/true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(true);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE probes (id Uint32 NOT NULL, x Int32, y Int32, z Int32, a Int64, b Uint64, PRIMARY KEY (id));
+            CREATE TABLE tenants (tenant Int32, bucket Int32, seq Int32, tag Int32, PRIMARY KEY (tenant, bucket, seq));
+        )").GetValueSync());
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO probes (id, x, y, z, a, b) VALUES
+                (1u, 1, 1, 1, 1l, 1ul), (2u, 2, 2, 3, 2l, 3ul), (3u, 3, 2, 2, 3l, 2ul), (4u, 2, NULL, 2, 2l, NULL);
+            REPLACE INTO tenants (tenant, bucket, seq, tag) VALUES
+                (1, 1, 10, 1), (1, 1, 11, 1), (2, 2, 20, 2), (3, 2, 30, 3);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto check = [&](TStringBuf clause, const TString& expected, ui64 reads) {
+            const TString query = TStringBuilder() << "SELECT l.id FROM probes AS l " << clause << " ORDER BY l.id";
+            const auto result = querySession.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
+            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), query);
+            AssertTableStats(result, "/Root/tenants", {.ExpectedReads = reads});
+        };
+        // Every possible probe for a disagreeing row exists. Only tenant 1 should be read.
+        const TString leftRows = "[[1u];[1u];[2u];[3u];[4u]]";
+        check("LEFT JOIN tenants AS r ON l.x = r.tenant AND l.y = r.tenant AND l.z = r.tenant", leftRows, 2);
+        check("WHERE NOT EXISTS (SELECT 1 FROM tenants AS r WHERE l.x = r.tenant AND l.y = r.tenant AND l.z = r.tenant)",
+              "[[2u];[3u];[4u]]", 2);
+        check("LEFT JOIN tenants AS r ON l.a = r.tenant AND l.b = r.tenant", leftRows, 2);
+        // The second component can suppress a probe even when the first one agrees.
+        check("WHERE NOT EXISTS (SELECT 1 FROM tenants AS r "
+              "WHERE l.x = r.tenant AND l.a = r.tenant AND l.y = r.bucket AND l.z = r.bucket)",
+              "[[2u];[4u]]", 3);
+        // Neither row with bucket 2 satisfies both equalities on the fixed prefix.
+        check("LEFT JOIN (SELECT * FROM tenants WHERE tenant = 2) AS r "
+              "ON l.x = r.tenant AND l.y = r.tenant AND l.z = r.bucket", "[[1u];[2u];[3u];[4u]]", 0);
+        // Only probes 1 and 3 agree on the non-key column. The fetched tag still has to match.
+        check("WHERE NOT EXISTS (SELECT 1 FROM tenants AS r WHERE l.x = r.tenant AND l.y = r.tag AND l.z = r.tag)",
+              "[[2u];[3u];[4u]]", 3);
+    }
+
     // A lookup key of another type than its key column is cast to the column type when the cast keeps equality: an
     // integer to another integer, Utf8 to String. A value out of the range of the column must find no row, as a hash join
-    // finds none. A lookup join over other types falls back to a map join: a shuffle join would partition each side by
-    // its own key type and lose the matches of 4.0 and 4. Below level 4 nothing is cast, so every lookup join over keys
-    // of different types falls back to a map join, as before.
+    // finds none. Other types fall back to a map join since a shuffle by different key types could lose matches.
+    // At level 3 a lookup chosen by the CBO can use checked casts only on repeated columns.
     Y_UNIT_TEST_TWIN(LookupJoinKeyTypes, CostBased) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
@@ -1083,8 +1477,10 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
                 id  Int64 NOT NULL,
                 k32 Int32,
                 k64 Int64,
+                other64 Int64 NOT NULL,
                 kd  Double,
                 ks  Utf8,
+                ks2 Utf8,
                 PRIMARY KEY (id)
             );
 
@@ -1113,12 +1509,15 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             NYdb::TValueBuilder rows;
             rows.BeginList();
             for (i64 id = 0; id < 10; ++id) {
+                const i64 k64 = id == 9 ? (i64(1) << 32) + 2 : id * 2;
                 rows.AddListItem().BeginStruct()
                     .AddMember("id").Int64(id)
                     .AddMember("k32").OptionalInt32(id * 2)
-                    .AddMember("k64").OptionalInt64(id == 9 ? (i64(1) << 32) + 2 : id * 2)
+                    .AddMember("k64").OptionalInt64(k64)
+                    .AddMember("other64").Int64(id == 9 ? k64 : id)
                     .AddMember("kd").OptionalDouble(id == 1 ? 2.5 : id * 2.0)
                     .AddMember("ks").OptionalUtf8(ToString(id * 2))
+                    .AddMember("ks2").OptionalUtf8(ToString(id))
                     .EndStruct();
             }
             rows.EndList();
@@ -1145,23 +1544,41 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
         }
 
+        enum class EPlan { Lookup, CastLookup, Broadcast };
         struct TCase {
             TString Name;
-            TString LeftKey;
+            TString Condition;
             TString RightTable;
             TString JoinKind;
-            bool Lookup;
+            EPlan Plan;
             TString Expected;
         };
+        const auto castPlan = CostBased ? EPlan::CastLookup : EPlan::Broadcast;
+        const auto mixedResidualPlan = CostBased ? EPlan::Lookup : EPlan::Broadcast;
         const TString matched = R"([[0;[100]];[1;[102]];[2;[104]];[3;[106]];[4;[108]]])";
         const TVector<TCase> cases = {
-            {"same type", "k64", "r64", "JOIN", true, matched},
-            {"Int32 to Int64", "k32", "r64", "JOIN", true, matched},
-            {"Int64 to Int32, 2^32 + 2 out of range", "k64", "r32", "JOIN", true, matched},
-            {"Int64 to Int32, left join", "k64", "r32", "LEFT JOIN", true,
+            {"same type", "l.k64 = r.id", "r64", "JOIN", EPlan::Lookup, matched},
+            {"Int32 to Int64", "l.k32 = r.id", "r64", "JOIN", castPlan, matched},
+            {"Int64 to Int32, 2^32 + 2 out of range", "l.k64 = r.id", "r32", "JOIN", castPlan, matched},
+            {"Int64 to Int32, left join", "l.k64 = r.id", "r32", "LEFT JOIN", castPlan,
              R"([[0;[100]];[1;[102]];[2;[104]];[3;[106]];[4;[108]];[5;#];[6;#];[7;#];[8;#];[9;#]])"},
-            {"Utf8 to String", "ks", "rs", "JOIN", true, matched},
-            {"Double to Int64, not cast, map join", "kd", "r64", "JOIN", false, R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
+            {"Utf8 to String", "l.ks = r.id", "rs", "JOIN", castPlan, matched},
+            {"repeated Utf8 to String", "l.ks = r.id AND l.ks2 = r.id", "rs", "JOIN", EPlan::CastLookup, R"([[0;[100]]])"},
+            {"Double to Int64", "l.kd = r.id", "r64", "JOIN", EPlan::Broadcast, R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
+            {"exact key second", "l.k32 = r.id AND l.k64 = r.id", "r64", "JOIN", EPlan::Lookup, matched},
+            {"exact key first", "l.k64 = r.id AND l.k32 = r.id", "r64", "JOIN", EPlan::Lookup, matched},
+            {"second equality rejects a hit", "l.k32 = r.id AND l.id = r.id", "r32", "LEFT JOIN", EPlan::Lookup,
+             R"([[0;[100]];[1;#];[2;#];[3;#];[4;#];[5;#];[6;#];[7;#];[8;#];[9;#]])"},
+            {"no exact key", "l.id = r.id AND l.k64 = r.id", "r32", "JOIN", EPlan::CastLookup, R"([[0;[100]]])"},
+            {"repeated keys agree out of Int32 range", "l.other64 = r.id AND l.k64 = r.id", "r32", "LEFT JOIN", EPlan::CastLookup,
+             R"([[0;[100]];[1;#];[2;#];[3;#];[4;#];[5;#];[6;#];[7;#];[8;#];[9;#]])"},
+            {"Double alongside a castable key", "l.kd = r.id AND l.k64 = r.id", "r32", "JOIN", EPlan::Broadcast,
+             R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
+            {"Double alongside an exact key", "l.k32 = r.id AND l.kd = r.id", "r32", "JOIN", EPlan::Broadcast,
+             R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
+            {"unrelated residual", "l.k64 = r.id AND l.k32 = r.v", "r64", "JOIN", mixedResidualPlan, "[]"},
+            {"repeated probe and mixed residual", "l.k64 = r.id AND l.other64 = r.id AND l.k32 = r.v", "r64", "JOIN", mixedResidualPlan, "[]"},
+            {"mixed probe and repeated residual", "l.k32 = r.id AND l.k64 = r.v AND l.other64 = r.v", "r64", "JOIN", castPlan, "[]"},
         };
 
         auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
@@ -1172,7 +1589,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
                 SELECT l.id, r.v
                 FROM `/Root/l` AS l
                 )" << c.JoinKind << " `/Root/" << c.RightTable << R"(` AS r
-                  ON l.)" << c.LeftKey << R"( = r.id
+                  ON )" << c.Condition << R"(
                 ORDER BY l.id;
             )";
 
@@ -1185,20 +1602,10 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             UNIT_ASSERT_C(result.IsSuccess(), c.Name << ": " << result.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), c.Expected, c.Name);
 
-            const bool sameType = c.LeftKey == "k64" && c.RightTable == "r64";
-            if (!CostBased) {
-                // Level 3 forces the lookup join, and the rewrite falls back to a map join over keys of different types
-                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("KqpIndexLookupJoin"), sameType, c.Name << "\n" << ast);
-                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("DqCnBroadcast"), !sameType, c.Name << "\n" << ast);
-                continue;
-            }
-
-            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("KqpIndexLookupJoin"), c.Lookup, c.Name << "\n" << ast);
-            if (!c.Lookup) {
-                // The fallback of the rewrite is a map join, which broadcasts the right side
-                UNIT_ASSERT_C(ast.Contains("DqCnBroadcast"), c.Name << "\n" << ast);
-            } else if (!sameType) {
-                UNIT_ASSERT_C(ast.Contains("SafeCast"), c.Name << "\n" << ast);
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("KqpIndexLookupJoin"), c.Plan != EPlan::Broadcast, c.Name << "\n" << ast);
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("DqCnBroadcast"), c.Plan == EPlan::Broadcast, c.Name << "\n" << ast);
+            if (c.Plan != EPlan::Broadcast) {
+                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("SafeCast"), c.Plan == EPlan::CastLookup, c.Name << "\n" << ast);
             }
         }
     }
@@ -1916,6 +2323,23 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
                     INNER JOIN `/Root/t2` AS t2 ON t1.f = t2.a
                 ORDER BY a;
             )", 1},
+
+            {"inner join with two equalities on the same lookup column", R"(
+                PRAGMA ydb.CostBasedOptimizationLevel = '0';
+                SELECT t1.a AS a, t2.b AS t2b
+                FROM `/Root/t1` AS t1
+                    INNER JOIN `/Root/t2` AS t2 ON t1.b = t2.a AND t1.c = t2.a
+                ORDER BY a;
+            )", 1, R"([[[1];["n1"]];[[2];["n1"]];[[3];["n2"]]])"},
+
+            {"left join with two equalities on the same lookup column", R"(
+                PRAGMA ydb.CostBasedOptimizationLevel = '3';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 10000000) Bytes(t2 # 360000000)';
+                SELECT t1.a AS a, t2.b AS t2b
+                FROM `/Root/t1` AS t1
+                    LEFT JOIN `/Root/t2` AS t2 ON t1.b = t2.a AND t1.c = t2.a
+                ORDER BY a;
+            )", 1, R"([[[1];["n1"]];[[2];["n1"]];[[3];["n2"]];[[4];#];[[5];#];[[6];#];[[7];#]])"},
 
             {"inner join with a residual non-key join key", R"(
                 PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';

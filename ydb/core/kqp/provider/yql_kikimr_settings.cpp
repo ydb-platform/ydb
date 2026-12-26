@@ -67,6 +67,8 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, _KqpAllowUnsafeCommit);
     REGISTER_SETTING(*this, _KqpMaxComputeActors);
     REGISTER_SETTING(*this, _KqpEnableSpilling);
+    REGISTER_SETTING(*this, _KqpEnableHnswScoreTransport);
+    REGISTER_SETTING(*this, _KqpShuffleEliminationBothSides);
     REGISTER_SETTING(*this, _KqpDisableLlvmForUdfStages);
     REGISTER_SETTING(*this, _KqpYqlCombinerMemoryLimit).Lower(0ULL).Upper(1_GB);
     REGISTER_SETTING(*this, _KqpYqlConstraintsTransformerEnabled);
@@ -102,7 +104,16 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, OptEnableOlapProvideComputeSharding);
     REGISTER_SETTING(*this, OptOverrideStatistics);
     REGISTER_SETTING(*this, OptimizerHints).Parser([](const TString& v) { return NKikimr::NKqp::TOptimizerHints::Parse(v); });
+    REGISTER_SETTING(*this, TableBindings).Parser([](const TString& v) {
+        TString error;
+        auto bindings = NKikimr::NKqp::TTableBindings::Parse(v, error);
+        if (!bindings) {
+            throw yexception() << error;
+        }
+        return bindings;
+    });
     REGISTER_SETTING(*this, OptShuffleElimination);
+    REGISTER_SETTING(*this, OptOrderedIndexLookupStream);
     REGISTER_SETTING(*this, OptShuffleEliminationWithMap);
     REGISTER_SETTING(*this, OptShuffleEliminationForAggregation);
     REGISTER_SETTING(*this, WindowFunctionsV2);
@@ -231,6 +242,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, OptCBOConstsMapJoinRightSidePow);
     REGISTER_SETTING(*this, OptCBOConstsMapJoinOutputMult);
     REGISTER_SETTING(*this, OptCBOConstsMapJoinOutputPow);
+    REGISTER_SETTING(*this, OptCBOConstsMapJoinMaxRightBytes);
 
     REGISTER_SETTING(*this, OptCBOConstsGraceJoinLeftSideMult);
     REGISTER_SETTING(*this, OptCBOConstsGraceJoinLeftSidePow);
@@ -386,6 +398,10 @@ NSQLTranslation::EBindingsMode TKikimrConfiguration::GetYqlBindingsMode() const 
     }
 
     return NSQLTranslation::EBindingsMode::ENABLED;
+}
+
+bool TKikimrConfiguration::GetEnableShuffleElimination() const {
+    return OptShuffleElimination.Get().GetOrElse(GetDefaultEnableShuffleElimination());
 }
 
 NDq::EHashShuffleFuncType TKikimrConfiguration::GetDqDefaultHashShuffleFuncType() const {

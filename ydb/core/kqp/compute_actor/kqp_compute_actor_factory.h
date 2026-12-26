@@ -110,8 +110,6 @@ struct IKqpNodeComputeActorFactory {
     std::atomic<bool> AccountDefaultPoolInScheduler = false;
     std::atomic<ui64> MkqlLightProgramMemoryLimit = 0;
     std::atomic<ui64> MkqlHeavyProgramMemoryLimit = 0;
-    std::atomic<ui64> TaskMemory = 0;
-    std::atomic<double> ElasticMemoryPercent = 100;
 
 public:
     struct TCreateArgs {
@@ -120,14 +118,13 @@ public:
         const TMaybe<ui64> LockTxId;
         const ui32 LockNodeId;
         const TMaybe<NKikimrDataEvents::ELockMode> LockMode;
-        NYql::NDqProto::TDqTask* Task;
+        NYql::NDq::TDqTaskSettings Task;
         TIntrusivePtr<NRm::TTxState> TxInfo;
         NYql::NDq::IMemoryQuotaManager::TPtr TaskQuotaManager;
         NYql::NDq::IMemoryQuotaManager::TPtr ChannelQuotaManager;
         NYql::NDq::IMemoryQuotaManager::TPtr ArrowQuotaManager;
         TMaybe<NYql::NDq::TReportStatsSettings> ReportStatsSettings;
         NWilson::TTraceId TraceId;
-        TIntrusivePtr<NActors::TProtoArenaHolder> Arena;
         const TString& SerializedGUCSettings;
         const ui32 NumberOfTasks;
         const ui64 OutputChunkMaxSize;

@@ -323,7 +323,7 @@ TExprBase KqpBuildReadTableVectorIndexStage(TExprBase node, TExprContext& ctx, c
     Y_UNUSED(implTable);
     const auto& embeddingColumn = indexDesc->KeyColumns.back();
 
-    const bool hasPrefix = read.PrefixRows().IsValid();
+    const bool hasPrefix = read.PrefixRows().IsValid() && !read.PrefixRows().Maybe<TCoVoid>();
 
     TMaybeNode<TDqStage> inputStageMaybe;
     const TTypeAnnotationNode* inputType = nullptr;
@@ -407,12 +407,17 @@ TExprBase KqpBuildReadTableVectorIndexStage(TExprBase node, TExprContext& ctx, c
         .TopK(topK)
         .HasPrefix(ctx.NewAtom(pos, hasPrefix ? "true" : "false"))
         .Done();
+    if (read.ScoreColumn().IsValid()) {
+        auto children = connection.Ref().ChildrenList();
+        children.push_back(read.ScoreColumn().Cast().Ptr());
+        connection = TKqpCnVectorSearch{ctx.ChangeChildren(connection.Ref(), std::move(children))};
+    }
 
     TDqStageSettings searchStageSettings;
-    if (!hasPrefix && indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
+    if (!hasPrefix && (indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw || read.ScoreColumn().IsValid())
             && kqpCtx.Config->HNSWFuseTopSort.Get().GetOrElse(false)) {
         // The vector transform merges all selected posting shards into one
-        // stream, including full-range search. Make its single task explicit.
+        // stream. Make its single task explicit.
         searchStageSettings.SetPartitionMode(TDqStageSettings::EPartitionMode::Single);
     }
 

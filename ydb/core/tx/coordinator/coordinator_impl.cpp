@@ -280,9 +280,9 @@ void TTxCoordinator::SchedulePlanTick() {
         {"delay", delay},
         {"atMonotonic", (monotonic + delay)});
     if (delay > TDuration::Zero()) {
-        Schedule(monotonic + delay, new TEvPrivate::TEvPlanTick(next));
+        Schedule(monotonic + delay, NActors::NewEvent<TEvPrivate::TEvPlanTick>(next));
     } else {
-        Send(SelfId(), new TEvPrivate::TEvPlanTick(next));
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvPlanTick>(next));
     }
     PendingPlanTicks.push_front(next);
 }
@@ -308,9 +308,9 @@ void TTxCoordinator::SchedulePlanTickExact(ui64 next) {
         {"delay", delay},
         {"atMonotonic", (monotonic + delay)});
     if (delay > TDuration::Zero()) {
-        Schedule(monotonic + delay, new TEvPrivate::TEvPlanTick(next));
+        Schedule(monotonic + delay, NActors::NewEvent<TEvPrivate::TEvPlanTick>(next));
     } else {
-        Send(SelfId(), new TEvPrivate::TEvPlanTick(next));
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvPlanTick>(next));
     }
     PendingPlanTicks.push_front(next);
 }
@@ -502,7 +502,7 @@ void TTxCoordinator::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr& ev, cons
     PipeServers.erase(it);
 
     if (ReadStepSubscriptionManager) {
-        ctx.Send(ReadStepSubscriptionManager, new TEvPrivate::TEvPipeServerDisconnected(ev->Get()->ServerId));
+        ctx.Send(ReadStepSubscriptionManager, NActors::NewEvent<TEvPrivate::TEvPipeServerDisconnected>(ev->Get()->ServerId));
     }
 }
 
@@ -607,12 +607,12 @@ void TTxCoordinator::SendMediatorStep(TMediator &mediator, const TActorContext &
         if (VolatileState.LastSentStep < it->Step) {
             VolatileState.LastSentStep = it->Step;
             if (ReadStepSubscriptionManager) {
-                ctx.Send(ReadStepSubscriptionManager, new TEvPrivate::TEvReadStepUpdated(VolatileState.LastSentStep));
+                ctx.Send(ReadStepSubscriptionManager, NActors::NewEvent<TEvPrivate::TEvReadStepUpdated>(VolatileState.LastSentStep));
             }
         }
 
         if (!msg) {
-            msg.reset(new TEvMediatorQueueStep());
+            msg.reset(NActors::NewEvent<TEvMediatorQueueStep>());
         }
         msg->SpliceStep(mediator.Queue, it);
     }
@@ -689,7 +689,7 @@ void TTxCoordinator::OnStopGuardStarting(const TActorContext &ctx) {
 
 void TTxCoordinator::OnStopGuardComplete(const TActorContext &ctx) {
     // We have cleanly completed the last commit
-    ctx.Send(Tablet(), new TEvTablet::TEvTabletStopped());
+    ctx.Send(Tablet(), NActors::NewEvent<TEvTablet::TEvTabletStopped>());
 }
 
 } // namespace NFlatTxCoordinator

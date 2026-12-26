@@ -61,7 +61,7 @@ namespace NKikimr::NStorage {
     void TDistributedConfigKeeper::ScheduleBeat() {
         if (!BeatScheduled && PileLeasesActive()) {
             BeatScheduled = true;
-            TActivationContext::Schedule(NBridge::PileLeaseBeatPeriod, new IEventHandle(TEvPrivate::EvBeat, 0, SelfId(),
+            TActivationContext::Schedule(NBridge::PileLeaseBeatPeriod, IEventHandle::Create(TEvPrivate::EvBeat, 0, SelfId(),
                 {}, nullptr, 0));
         }
     }
@@ -279,10 +279,10 @@ namespace NKikimr::NStorage {
             if (const auto it = DynamicNodeFeatureLevels.find(actorId.NodeId()); it != DynamicNodeFeatureLevels.end() &&
                     it->second >= BridgeFeatureLevelLocalLeases) {
                 const auto ack = DynamicBeatAcks.find(sessionId);
-                auto handle = std::make_unique<IEventHandle>(actorId, SelfId(), make(ack != DynamicBeatAcks.end()
+                auto handle = IEventHandle::CreateUnique(actorId, SelfId(), make(ack != DynamicBeatAcks.end()
                     ? std::make_optional(ack->second) : std::nullopt).release());
                 handle->Rewrite(TEvInterconnect::EvForward, sessionId);
-                TActivationContext::Send(handle.release());
+                TActivationContext::Send(std::move(handle));
             }
         }
     }

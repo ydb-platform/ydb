@@ -101,7 +101,7 @@ public:
                 co_return;
             }
 
-            WarnAndContinue("History replay is unavailable, FORCE=true resumes from streaming offsets");
+            WarnAndContinue("History replay is unavailable. Trying to resume from streaming offsets");
         }
 
         // Directly transfer state and offsets from old graph to new one
@@ -161,8 +161,9 @@ private:
             co_return true;
         }
 
-        const auto ev = co_await NActors::ActorRequest<NYql::NDq::TEvDqCompute::TEvGetTaskStateResult>(Settings.StorageProxy,
-            new NYql::NDq::TEvDqCompute::TEvGetTaskState(Settings.GraphId, taskIds, Settings.Checkpoint, Settings.CoordinatorGeneration));
+        const auto ev = co_await NActors::ActorRequest<NYql::NDq::TEvDqCompute::TEvGetTaskStateResult>(
+            Settings.StorageProxy, NActors::NewEvent<NYql::NDq::TEvDqCompute::TEvGetTaskState>(
+                                       Settings.GraphId, taskIds, Settings.Checkpoint, Settings.CoordinatorGeneration));
         const auto& result = *ev->Get();
         YQL_ENSURE(result.Generation == Settings.CoordinatorGeneration && result.Checkpoint.GetId() == Settings.Checkpoint.GetId() &&
                        result.Checkpoint.GetGeneration() == Settings.Checkpoint.GetGeneration(),
@@ -283,7 +284,8 @@ private:
                 return issues;
             })
             .Subscribe([system = ActorContext().ActorSystem(), self = SelfId(), cookie](const auto& result) {
-                system->Send(new NActors::IEventHandle(self, {}, new TEvPrivate::TEvSourcesPrepared(result), /* flags */ 0, cookie));
+                system->Send(
+                    NActors::IEventHandle::Create(self, {}, NActors::NewEvent<TEvPrivate::TEvSourcesPrepared>(result), /* flags */ 0, cookie));
             });
 
         const auto ev = co_await NActors::ActorWaitForEvent<TEvPrivate::TEvSourcesPrepared>(cookie);
@@ -321,8 +323,8 @@ private:
             Plan.clear();
         }
 
-        Send(Owner, new TEvCheckpointCoordinator::TEvPrepareStateLoadPlanResult(success, std::move(Plan), std::move(Issues)), /* flags */ 0,
-            Cookie);
+        Send(Owner, NActors::NewEvent<TEvCheckpointCoordinator::TEvPrepareStateLoadPlanResult>(success, std::move(Plan), std::move(Issues)),
+            /* flags */ 0, Cookie);
         PassAway();
     }
 

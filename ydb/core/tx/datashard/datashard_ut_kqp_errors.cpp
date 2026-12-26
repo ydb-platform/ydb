@@ -1,5 +1,6 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/rm_service/kqp_rm_service.h>
+#include <ydb/core/tx/data_events/common/error_codes.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/datashard_ut_common_kqp.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -153,6 +154,7 @@ Y_UNIT_TEST(ProposeErrorEvWrite) {
         IssuesFromMessage(record.GetResponse().GetQueryIssues(), issues);
         UNIT_ASSERT_C(HasIssueContains(issues, issue, issueMessage), "issue not found, issue: " << (int) issue
             << ", message: " << issueMessage << ", response: " << record.GetResponse().DebugString());
+        return issues;
     };
 
     test(NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED,                    // propose error
@@ -200,6 +202,24 @@ Y_UNIT_TEST(ProposeErrorEvWrite) {
          NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
          "Disk space exhausted.");
 
+    test(NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED,
+         Ydb::StatusIds::UNAVAILABLE,
+         NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED,
+         "Database storage space exhausted.");
+
+    const auto both = test(
+        NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
+        Ydb::StatusIds::UNAVAILABLE,
+        NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
+        "Disk space exhausted.",
+        [](auto& record) {
+            NYql::IssuesToMessage(NEvWrite::NErrorCodes::DatabaseSpaceIssues(true, true), record.MutableIssues());
+        });
+    UNIT_ASSERT(HasIssueContains(both, NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
+        "Database disk space quota exceeded"));
+    UNIT_ASSERT(HasIssueContains(both, NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED,
+        "Database storage space exhausted"));
+
     test(NKikimrDataEvents::TEvWriteResult::STATUS_WRONG_SHARD_STATE,
          Ydb::StatusIds::UNAVAILABLE,
          NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE,
@@ -239,8 +259,8 @@ void TestProposeResultLost(TTestActorRuntime& runtime, TActorId client, const TS
                 if (ev->Sender.NodeId() == executer.NodeId()) {
                     ++droppedEvents;
                     // Cerr << "-- send undelivery to " << ev->Recipient << ", executer: " << executer << Endl;
-                    runtime.Send(new IEventHandle(executer, ev->Sender,
-                        new TEvPipeCache::TEvDeliveryProblem(msg->GetOrigin(), /* NotDelivered */ false)));
+                    runtime.Send(IEventHandle::Create(executer, ev->Sender,
+                        NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(msg->GetOrigin(), /* NotDelivered */ false)));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
             }
@@ -252,8 +272,8 @@ void TestProposeResultLost(TTestActorRuntime& runtime, TActorId client, const TS
                 if (ev->Sender.NodeId() == executer.NodeId()) {
                     ++droppedEvents;
                     // Cerr << "-- send undelivery to " << ev->Recipient << ", executer: " << executer << Endl;
-                    runtime.Send(new IEventHandle(executer, ev->Sender,
-                        new TEvPipeCache::TEvDeliveryProblem(msg->Record.GetOrigin(), /* NotDelivered */ false)));
+                    runtime.Send(IEventHandle::Create(executer, ev->Sender,
+                        NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(msg->Record.GetOrigin(), /* NotDelivered */ false)));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
             }

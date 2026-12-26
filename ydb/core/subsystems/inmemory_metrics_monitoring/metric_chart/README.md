@@ -46,14 +46,14 @@ releases it and removes the component's DOM.
 The data client is optional: other sources can provide the same series format.
 `request({line, seconds, signal})` reads the viewer's existing JSON protocol;
 `queryMany(queries, {seconds, signal, catalog})` returns `{catalog, series, limited}`.
-It fetches histories sequentially and reuses each line response within the batch.
+It fetches histories sequentially and reuses each line response within the batch. If a detail response has a different `instance_id` from the catalog, it discards the batch and retries once with a fresh catalog. On a pool page it selects series from `history_lines`.
 Limits remain 8 selectors, 16 matching series per selector, and 64 series per batch. Use an
 AbortController and discard stale results when switching requests. Authentication
 uses the existing same-origin monitoring session. Cross-origin access requires
 configuration of the destination server; the module does not change access rules.
 
 The in-memory overview at `/actors/metrics?page=overview` is a second consumer.
-It uses the same chart and JSON client without the viewer's query editor.
+It shows pool routing, storage, chunk capacity and usage, and registry history. Follow a pool link to `?page=pool&pool=<name>` for its line catalog and chunk allocation. Both pages support node-proxied monitoring URLs.
 
 Pass `settings: {type: 'area', height: 240, unit: 'bytes', precision: 2,
 min: 0, max: null}` to `createMetricChart`, or call `chart.setSettings(patch)`

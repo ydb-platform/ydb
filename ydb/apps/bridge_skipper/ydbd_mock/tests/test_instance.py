@@ -18,14 +18,20 @@ from ydb.public.api.protos.draft import ydb_bridge_pb2
 class PersistentPilePathsTest(unittest.IsolatedAsyncioTestCase):
     async def test_existing_literal_replica_paths_still_load(self):
         with tempfile.TemporaryDirectory() as root:
-            names = ["pile%1", "pile one", "пайл"]
-            for name in names:
-                Replica(len(names), os.path.join(root, name, "replica.json")).set_detached(True)
+            generations = {"pile%1": 2, "pile one": 3, "пайл": 4}
+            names = list(generations)
+            for name, generation in generations.items():
+                state = model.initial_state(len(names))
+                state.generation = generation
+                replica = Replica(len(names), os.path.join(root, name, "replica.json"))
+                replica.force(state, detached=True)
             cluster = LiveCluster(topology=Topology.with_free_ports(names, 1), state_root=root)
             try:
                 await cluster.start()
-                for name in names:
-                    self.assertTrue((await cluster.state(name))["detached"])
+                for name, generation in generations.items():
+                    state = await cluster.state(name)
+                    self.assertTrue(state["detached"], name)
+                    self.assertEqual(state["generation"], generation, name)
             finally:
                 await cluster.stop()
 
@@ -242,14 +248,22 @@ class Ipv6LoopbackTest(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(cluster.stop)
         await cluster.start()
         for own, peer in (("pile1", 1), ("pile2", 0)):
-            await wait_until(lambda own=own, peer=peer: cluster.inst(own).connected(peer),
-                             message="IPv6 peer heartbeat")
+            reach = cluster.inst(own).reach
+            # During startup a peer can appear connected before its first reply.
+            await wait_until(lambda reach=reach, peer=peer: peer in reach.last_ok and reach.connected(peer),
+                             message=f"IPv6 heartbeat from {own} to peer {peer}")
             status, state = await cluster.http(own, "GET", "/state")
             self.assertEqual(status, 200, state)
             self.assertEqual(state["pile"], own)
-            response = await cluster.bridge(cluster.label(own)).GetClusterState(
+            label = cluster.label(own)
+            events = cluster.inst(own).events
+            since = events.last_seq
+            response = await cluster.bridge(label).GetClusterState(
                 ydb_bridge_pb2.GetClusterStateRequest(), timeout=2)
             self.assertEqual(response.operation.status, model.SUCCESS, response)
+            starts = events.query(since=since, kind="rpc.start")
+            self.assertIn((label, "/Ydb.Bridge.V1.BridgeService/GetClusterState"),
+                          [(event["node"], event["method"]) for event in starts])
 
 
 if __name__ == "__main__":

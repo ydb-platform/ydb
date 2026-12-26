@@ -66,6 +66,7 @@ struct TNameResolutionSettings {
     // External parameter types belong to the caller's expression context and
     // names include '$'. SQL DECLARE takes precedence over these SDK types.
     THashMap<TString, const NYql::TTypeAnnotationNode*> Parameters = {};
+    TVector<TString> ExtraSystemColumnPrefixes = {};
 };
 
 // These IDs identify logical column occurrences, not catalog column numbers.
@@ -137,6 +138,8 @@ struct TResolvedNames {
     THashMap<const TParameter*, const TExpression*> Definitions;
     THashMap<const TParameter*, const TQuery*> NamedQueries;
     THashMap<const TSource*, const TQuery*> NamedSources;
+    // A CTE can produce rows even when its projection has no visible columns.
+    THashMap<const TSource*, const TQuery*> CteSources;
 };
 
 struct TNameResolutionResult {

@@ -25,7 +25,7 @@ public:
             domain->Description = Description;
             entry.DomainDescription = domain;
         }
-        Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(request), 0, ev->Cookie);
     }
 
     STRICT_STFUNC(StateFunc,

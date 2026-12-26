@@ -45,7 +45,7 @@ public:
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartDiscover;
-        auto ev = std::make_unique<TEvBlobStorage::TEvDiscover>(TabletId, MinGeneration, ReadBody,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscover>(TabletId, MinGeneration, ReadBody,
             DiscoverBlockedGeneration, Deadline, ForceBlockedGeneration, FromLeader);
         ev->RestartCounter = counter;
         return ev;
@@ -65,7 +65,7 @@ public:
         Become(&TBlobStorageGroupMirror3of4DiscoverRequest::StateFunc);
 
         if (Deadline != TInstant::Max()) {
-            Schedule(Deadline - TActivationContext::Now(), new TEvents::TEvWakeup);
+            Schedule(Deadline - TActivationContext::Now(), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         // start discovery by issuing range-read queries to all disks of a group
@@ -94,8 +94,8 @@ public:
             << " Status# " << NKikimrProto::EReplyStatus_Name(status)
             << " ErrorReason# " << (ErrorReason ? ErrorReason : "<none>")
             << " FailedGroupDisks# " << formatFailedGroupDisks());
-        std::unique_ptr<TEvBlobStorage::TEvDiscoverResult> response(new TEvBlobStorage::TEvDiscoverResult(status, MinGeneration,
-            0U));
+        auto response = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(status, MinGeneration,
+            0U);
         response->ErrorReason = ErrorReason;
         SendResponseAndDie(std::move(response));
     }
@@ -156,7 +156,7 @@ public:
             query->Record.SetTabletId(TabletId);
             query->Record.SetAcquireBlockedGeneration(true);
         }
-        SendToQueue(std::move(query), 0);
+        SendToQueue(std::move(query), TVDiskIdShort(state.VDiskId).GetRaw());
         const EDiskState prev = std::exchange(state.State, EDiskState::READ_PENDING);
         Y_ABORT_UNLESS(prev == EDiskState::IDLE);
     }
@@ -164,19 +164,15 @@ public:
     void Handle(TEvBlobStorage::TEvVGetResult::TPtr ev) {
         ProcessReplyFromQueue(ev->Get());
         auto& record = ev->Get()->Record;
-        if (!record.HasStatus() || !record.HasVDiskID()) {
-            return ReplyAndDie(NKikimrProto::ERROR, "incorrect TEvVGetResult from VDisk");
-        }
         if (record.HasBlockedGeneration() && record.GetBlockedGeneration() > BlockedGeneration) {
             BlockedGeneration = record.GetBlockedGeneration();
         }
-        const TVDiskID& vdiskId = VDiskIDFromVDiskID(record.GetVDiskID());
-        Y_ABORT_UNLESS(Info->GetTopology().IsValidId(vdiskId), "incorrect VDiskId# %s", vdiskId.ToString().data());
-        const ui32 orderNumber = Info->GetOrderNumber(vdiskId);
-        TDiskState& disk = DiskState[orderNumber];
-        Y_DEBUG_ABORT_UNLESS(disk.VDiskId == vdiskId);
-        const EDiskState prev = std::exchange(disk.State, EDiskState::IDLE);
-        Y_ABORT_UNLESS(prev == EDiskState::READ_PENDING);
+        const TVDiskIdShort vdiskId(VDiskIDFromVDiskID(record.GetVDiskID()));
+        TDiskState& disk = DiskState[Info->GetOrderNumber(vdiskId)];
+        if (ev->Cookie != vdiskId.GetRaw() || disk.State != EDiskState::READ_PENDING) {
+            return ReplyAndDie(NKikimrProto::ERROR, "unexpected TEvVGetResult from VDisk");
+        }
+        disk.State = EDiskState::IDLE;
         NumUnrepliedDisks -= !std::exchange(disk.Replied, true);
         switch (record.GetStatus()) {
             case NKikimrProto::OK: {
@@ -188,16 +184,20 @@ public:
                         return ReplyAndDie(NKikimrProto::ERROR, "incorrect blob status in returned index query");
                     }
                     const TLogoBlobID& id = LogoBlobIDFromLogoBlobID(blob.GetBlobID());
-                    if (id.PartId()) {
-                        return ReplyAndDie(NKikimrProto::ERROR, "non-zero part id in returned index query");
+                    if (!id || !id.BlobSize() || id.PartId() || !TErasureType::IsCrcModeValid(id.CrcMode()) ||
+                        id > disk.From || id < TLogoBlobID(TabletId, MinGeneration, 0, 0, 0, 0)) {
+                        return ReplyAndDie(NKikimrProto::ERROR, "invalid blob id in returned index query");
                     } else if (lastId && !(id < *lastId)) {
                         return ReplyAndDie(NKikimrProto::ERROR, "incorrect sorting order in index query");
                     }
+                    const ui32 nodeId = Info->GetTopology().GetIdxInSubgroup(vdiskId, id.Hash());
+                    if (nodeId == Info->Type.BlobSubgroupSize()) {
+                        return ReplyAndDie(NKikimrProto::ERROR, "blob does not match subgroup in index query");
+                    }
                     auto& layout = BlobMetadata[id];
                     for (const ui32 partId : blob.GetParts()) {
-                        const ui32 nodeId = Info->GetIdxInSubgroup(vdiskId, id.Hash());
-                        if (nodeId == Info->Type.BlobSubgroupSize()) {
-                            return ReplyAndDie(NKikimrProto::ERROR, "blob does not match subgroup in index query");
+                        if (!partId || partId > Info->Type.TotalPartCount()) {
+                            return ReplyAndDie(NKikimrProto::ERROR, "invalid part id in returned index query");
                         }
                         layout.AddItem(nodeId, partId - 1, Info->Type);
                     }
@@ -284,7 +284,7 @@ public:
                 case TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY:
                 case TBlobStorageGroupInfo::EBS_FULL: {
                     // we have to process this blob
-                    auto query = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, Deadline, HandleClass, true, !ReadBody, TEvBlobStorage::TEvGet::TForceBlockTabletData(TabletId, ForceBlockedGeneration));
+                    auto query = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(id, 0, 0, Deadline, HandleClass, true, !ReadBody, TEvBlobStorage::TEvGet::TForceBlockTabletData(TabletId, ForceBlockedGeneration));
                     query->IsInternal = true;
                     SendToProxy(std::move(query));
                     GetIssuedFor = id;
@@ -310,7 +310,7 @@ public:
             allFinished &= disk.State == EDiskState::FINISHED;
         }
         if (allFinished) {
-            SendResponseAndDie(std::make_unique<TEvBlobStorage::TEvDiscoverResult>(NKikimrProto::NODATA, MinGeneration,
+            SendResponseAndDie(NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(NKikimrProto::NODATA, MinGeneration,
                 BlockedGeneration));
         }
     }
@@ -339,7 +339,7 @@ public:
                 break;
 
             case NKikimrProto::OK:
-                SendResponseAndDie(std::make_unique<TEvBlobStorage::TEvDiscoverResult>(resp.Id, MinGeneration,
+                SendResponseAndDie(NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(resp.Id, MinGeneration,
                     resp.Buffer.ConvertToString(), BlockedGeneration));
                 break;
 

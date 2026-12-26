@@ -131,11 +131,6 @@ struct TPhysicalOpProps {
     std::optional<bool> UseBlockHashJoin;
     std::optional<double> Cost;
 
-    // CBO chooses the input shuffles. The cast stage finalizes them before stage assignment.
-    // std::nullopt means there was no explicit decision.
-    // Empty vector means shuffle is eliminated.
-    std::optional<TOrderedIUs<>> LeftShuffleBy;
-    std::optional<TOrderedIUs<>> RightShuffleBy;
     // Cached output information units
     std::optional<TUnorderedIUs> OutputIUs;
 
@@ -154,8 +149,6 @@ private:
         JoinAlgo = other.JoinAlgo;
         UseBlockHashJoin = other.UseBlockHashJoin;
         Cost = other.Cost;
-        LeftShuffleBy = other.LeftShuffleBy;
-        RightShuffleBy = other.RightShuffleBy;
         // OutputIUs depends on both the operator and its current inputs. Props
         // are frequently copied into a newly constructed, rewritten operator,
         // so carrying this cache across the copy can make lazy reads stale.
@@ -309,7 +302,7 @@ public:
     TIntrusivePtr<IOperator> Copy(TPlanProps& props, TSubstitutions& renames) const;
 
     // Rebuild only this operator, using the supplied children and their already
-    // recorded substitutions. Replicate ports require graph-level handling.
+    // recorded substitutions. Replicate outputs require graph-level handling.
     TIntrusivePtr<IOperator> CopyWithInputs(TVector<TIntrusivePtr<IOperator>> inputs,
         TInfoUnitRegistry& registry, TSubstitutions& renames) const;
 
@@ -320,6 +313,8 @@ public:
      */
     virtual void RenameUsedIUs(const TSubstitutions& substitutions);
 
+    // Called bottom up. Each operator must populate Props.Metadata even when
+    // individual properties such as the output partitioning are unknown.
     virtual void ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) = 0;
     virtual void ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) = 0;
     virtual void PropagateLiveness(ILivenessContext& ctx);
@@ -475,26 +470,33 @@ public:
 
 class TOpReplicate;
 
-// Shared binding, not an operator or materialization. All ports expose this
+// Shared binding, not an operator or materialization. All outputs expose this
 // same input slot, so rewriting the producer updates every consumer.
 class TReplicate final: public TSimpleRefCount<TReplicate> {
 public:
-    // The plan's registry must outlive this Replicate and all its output ports.
+    // The plan's registry must outlive this Replicate and all its outputs.
     static TIntrusivePtr<TReplicate> Create(TIntrusivePtr<IOperator> input, TPositionHandle pos, TInfoUnitRegistry& registry);
     TReplicate(const TReplicate&) = delete;
     TReplicate& operator=(const TReplicate&) = delete;
 
-    TIntrusivePtr<TOpReplicate> AddOutput();
+    // When replacing an existing branch, reuse its IDs for the corresponding input columns.
+    TIntrusivePtr<TOpReplicate> AddOutput(TSubstitutions rebindings = {});
     TIntrusivePtr<IOperator>& GetInput() Y_LIFETIME_BOUND { return Input_; }
     const TIntrusivePtr<IOperator>& GetInput() const Y_LIFETIME_BOUND { return Input_; }
     void SetInput(TIntrusivePtr<IOperator> input) {
         Y_ENSURE(input);
         Input_ = std::move(input);
     }
-    // Reachable ports, rebuilt together with parent edges. Independent of local
+    // Reachable outputs, rebuilt together with parent edges. Independent of local
     // references and of producer replacements during the ensuing rewrite.
     const TVector<TOpReplicate*>& GetOutputs() const { return Outputs_; }
 
+    enum class EMode {
+        Channels,         // Send each Switch output to its consumer.
+        MaterializeInput, // Each output iterates over the same transaction result.
+        CollectOutputs,   // Collect each Switch output separately in one transaction.
+    };
+    EMode Mode = EMode::Channels;
     const TPositionHandle Pos;
 
 private:
@@ -511,8 +513,8 @@ private:
 };
 
 // One row schema per consumer, so ordinary operators retain one output set/type.
-// Only AddOutput can create a port; its ordinal and existing bindings never move
-// when another port disappears or the producer's output set changes.
+// AddOutput creates each Replicate output. Its ordinal and existing bindings stay
+// stable when another output disappears or the producer's column set changes.
 class TOpReplicate final: public IUnaryOperator {
 public:
     TOpReplicate(const TOpReplicate&) = delete;
@@ -538,14 +540,14 @@ public:
     bool IsPrimary() const { return Index_ == 0; }
 
     const TUnorderedIUs& GetOutputIUs() override;
-    // Source -> port IDs. Empty for the identity port. May include sources absent
+    // Source -> output IDs. Empty for the identity output. May include sources absent
     // from the current input; enumerate GetInput()->GetOutputIUs() for the schema.
     const TMappedIUs<TInfoUnitId>& GetRebindings() Y_LIFETIME_BOUND;
     TUnorderedIUs MapToInput(const TUnorderedIUs& outputIUs);
 
     // Simultaneously rekey the stored source -> local correspondence. Fresh
     // sources retain their local IDs; coalesced sources return local substitutions.
-    // The primary port needs no local substitutions. Do not refresh output sets
+    // The primary output needs no local substitutions. Do not refresh output sets
     // until both producer and consumers have been rewritten.
     TSubstitutions RebindInputs(const TSubstitutions& substitutions);
 
@@ -569,8 +571,16 @@ private:
     TUnorderedIUs InputIUs_;
 };
 
-// Follow same-stage unary inputs to a Replicate port, or return nullopt.
-// Its physical index is its rank among the hub's reachable logical port ordinals.
+// A separate consumer stage gathers a replicated read through UnionAll.
+bool IsReplicatedRead(const IOperator& op);
+
+inline bool IsMaterializedReplicateOutput(const IOperator& op) {
+    return op.Kind == EOperator::Replicate
+        && CastOperator<TOpReplicate>(op).GetReplicate().Mode == TReplicate::EMode::MaterializeInput;
+}
+
+// Follow same-stage unary inputs to a Replicate output, or return nullopt.
+// Its physical index is its rank among the hub's reachable logical output ordinals.
 std::optional<ui32> GetReplicateOutputIndex(const IOperator& op);
 
 class TOpEmptySource: public IOperator {
@@ -689,6 +699,14 @@ public:
 
     const TUnorderedIUs& GetColumns() const Y_LIFETIME_BOUND { return Columns_; }
     TUnorderedIUs& GetColumns() Y_LIFETIME_BOUND { return Columns_; }
+    // OriginalPredicate keeps range keys available for lookup rewrites. Once the range is final,
+    // a row source only returns columns used by the remaining plan. Diagnostic plans may lack liveness.
+    const TUnorderedIUs& GetSourceColumns() const Y_LIFETIME_BOUND {
+        if (StorageType == NYql::EStorageType::RowStorage && HasRanges() && Props.Analysis.LiveOut) {
+            return *Props.Analysis.LiveOut;
+        }
+        return Columns_;
+    }
     // Columns needed by embedded programs, independently of consumer liveness.
     // Inspect the OLAP program; never rewrite it as part of column pruning.
     TUnorderedIUs GetRequiredColumns(TExprContext& ctx) const;
@@ -1145,9 +1163,7 @@ public:
     TIntrusivePtr<TOpJoin> WithInputs(TIntrusivePtr<IOperator> leftArg, TIntrusivePtr<IOperator> rightArg, TJoinIUs joinKeys) const;
 
     bool IsMarkJoin() const { return MarkOutput.has_value(); }
-
-    // Effective keys for a physical input. An empty list means no shuffle.
-    TOrderedIUs<> GetInputShuffle(ui32 inputIndex) const;
+    bool HasShuffleRequests() const { return LeftShuffleBy || RightShuffleBy; }
 
     // The join keys, then the mark keys: the key order of the physical join.
     TJoinIUs::TPairs GetAllKeys() const;
@@ -1174,6 +1190,22 @@ public:
     // Set only for a LeftMark join.
     TJoinIUs MarkKeys;
     std::optional<TInfoUnitId> MarkOutput;
+
+    // Partitioning enforcers for the join inputs, usually set together by CBO.
+    // A nonempty list requires hashing on those columns in that order. An empty
+    // list asks to reuse the input's partitioning when possible. With both unset,
+    // the join derives compatible partitionings from its keys and input metadata.
+    //
+    // ComputeMetadata treats the enforcers as already applied. It derives the
+    // output partitioning without changing the requests or rewriting the plan.
+    // We enforce the requirements when creating stages, comparing each input's
+    // ShuffledByColumns with the required keys to decide which shuffles to insert.
+    //
+    // Rewrites that reorder inputs or change join keys must rebind or clear
+    // both requests before recomputing metadata. Stale requests can pair the
+    // wrong keys across the two inputs.
+    std::optional<TOrderedIUs<>> LeftShuffleBy;
+    std::optional<TOrderedIUs<>> RightShuffleBy;
 
 protected:
     TIntrusivePtr<IOperator> CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const override;
@@ -1324,6 +1356,9 @@ public:
     TString GetExplainName() const override { return IsTopSort() ? "TopSort" : "Sort"; }
 
     std::optional<TExpression> LimitCond;
+    // The input yields the rows in the sort order within each task (an ordered index lookup stream). Once a merge
+    // connection orders the tasks, each task only has to apply the limit.
+    bool InputOrdered = false;
 
 protected:
     TIntrusivePtr<IOperator> CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const override;
@@ -1386,6 +1421,10 @@ public:
     // Lookup keys can be null: they are key columns of rows found in another table, e.g. the primary key
     // of rows found in an index, and the primary key can have nulls.
     bool AllowNullKeys = false;
+    // The join lookup emits its rows in the order of its input: a plan above it relies on that order.
+    bool KeepRowsOrder = false;
+    // Input rows per fetch, so a limit above the ordered stream can stop it after a few fetches.
+    std::optional<ui64> MaxRowsProcessing;
     // The input is a lookup in join mode too, and the rows it fetches are the lookup keys of this one:
     // e.g. this lookup fetches main table rows by the primary key found in an index. Both lookups share
     // the left rows, so a single lookup join consumes the result of the chain.
@@ -1436,6 +1475,7 @@ public:
 
     TString JoinKind;
     TJoinIUs JoinKeys;
+    const IOperator* SatisfiesTopSort = nullptr;
 };
 
 /***

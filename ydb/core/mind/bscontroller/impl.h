@@ -987,10 +987,14 @@ public:
             }
         }
 
+        bool CountsTowardsGroupSpace(const TVSlotInfo& slot) const {
+            return !FailRealmStates || IsIncluded(FailRealmStates->at(slot.RingIdx));
+        }
+
         TStorageStatusFlags GetStorageStatusFlags() const {
             TStorageStatusFlags res;
             for (const TVSlotInfo *slot : VDisksInGroup) {
-                if (const auto& m = slot->Metrics; m.HasStatusFlags()) {
+                if (const auto& m = slot->Metrics; CountsTowardsGroupSpace(*slot) && m.HasStatusFlags()) {
                     res.Merge(m.GetStatusFlags());
                 }
             }
@@ -1980,6 +1984,7 @@ private:
             EvRetryBridgeConversion,
             EvRetryBridgePileOperation,
             EvRetryBridgeGroupModes,
+            EvRetryUnsyncedBridgePiles,
             EvCheckBridgeGroupModes,
             EvProcessSyncers,
             EvRetrySyncers,
@@ -2579,6 +2584,11 @@ private:
     // syncers beyond this number wait for their turn, which comes after each stage; those of static groups only count, as
     // there are few of them and they matter the most; 0 means no limit
     Schema::State::BridgeSyncMaxSyncers::Type BridgeSyncMaxSyncers = Schema::State::BridgeSyncMaxSyncers::Default;
+    // Up to this many targets of the piles rejoining go through all the stages without waiting for their turn: a slot is
+    // kept for each of them while its stage is being committed. A target gets here when it finishes a stage, and leaves
+    // when it gets synced or can't go on at once.
+    Schema::State::BridgeSyncVerticalSlots::Type BridgeSyncVerticalSlots = Schema::State::BridgeSyncVerticalSlots::Default;
+    THashSet<TGroupId> VerticalSyncTargets;
 
     // the limit for the whole cluster gets divided equally between the nodes hosting syncers; the nodes get a new share
     // only when one of them starts hosting or stops doing so, or when the limit changes
@@ -2586,13 +2596,6 @@ private:
     std::optional<ui64> BridgeSyncNodeRate; // unset until nodes have had time to report their syncers after BSC start
     bool BridgeSyncNodeRatesDirty = true; // syncer placement or the limit has changed since BridgeSyncNodeRate was found
     THashMap<TNodeId, ui64> SentBridgeSyncNodeRates; // the rate last sent to a node by this BSC instance
-
-    bool CheckingUnsyncedBridgePiles = false;
-    bool NotifyBridgeSyncFinishedErrors = false;
-    bool RecheckUnsyncedBridgePiles = false;
-    ui32 NumPendingBridgeSyncFinishedResponses = 0;
-
-    void CheckUnsyncedBridgePiles();
 
     // BSC part of an operation driven by distconf state, performed until it succeeds: it is checked again when the state
     // changes while the step is running, and retried after a while when it fails
@@ -2609,6 +2612,15 @@ private:
     // returns true when the step has to be checked again right away
     bool FinishRetriableStep(TRetriableStep& step, bool failed);
     void OnRetriableStepRetry(TRetriableStep& step);
+
+    // reset parts of the groups in the piles to be synced and notify distconf of the piles having all of them synced
+    TRetriableStep UnsyncedBridgePilesStep{TEvPrivate::EvRetryUnsyncedBridgePiles};
+    bool NotifyBridgeSyncFinishedErrors = false;
+    ui32 NumPendingBridgeSyncFinishedResponses = 0;
+
+    void CheckUnsyncedBridgePiles();
+    void OnUnsyncedBridgePilesStepDone(bool failed);
+    void HandleRetryUnsyncedBridgePiles();
 
     TRetriableStep BridgeConversionStep{TEvPrivate::EvRetryBridgeConversion};
 
@@ -2793,7 +2805,12 @@ private:
 
     void CheckSyncerDisconnectedNodes();
 
-    void EnqueueSyncer(TSyncerState& syncerState);
+    size_t GetMaxVerticalSyncTargets() const {
+        return Min(BridgeSyncVerticalSlots, BridgeSyncMaxSyncers); // no slots to keep when their number is not limited
+    }
+
+    // the target from VerticalSyncTargets stays there only when its next stage has just been committed
+    void EnqueueSyncer(TSyncerState& syncerState, bool stageCommitted = false);
     void ScheduleSyncers();
     void HandleProcessSyncers();
     void ProcessSyncers(THashSet<TNodeId> nodesToUpdate = {}, TSyncerState *only = nullptr);
@@ -3060,7 +3077,6 @@ public:
         // piles: the ones not reset for the current sync of the pile yet are reset now, and if everything is synced
         // already (e.g. the notification got lost with the restart), distconf gets notified
         if (StorageConfig && BridgeInfo) {
-            RecheckUnsyncedBridgePiles = true;
             CheckUnsyncedBridgePiles();
         }
 
@@ -3229,13 +3245,13 @@ public:
             Execute(CreateTxUpdateLastSeenReady(std::move(timingQ)));
         }
         if (!updates.empty()) {
-            Send(SelfHealId, new TEvControllerUpdateSelfHealInfo(std::move(updates)));
+            Send(SelfHealId, NActors::NewEvent<TEvControllerUpdateSelfHealInfo>(std::move(updates)));
         }
     }
 
     void ScheduleVSlotReadyUpdate() {
         if (!VSlotReadyTimestampQ.empty() && !std::exchange(VSlotReadyUpdateScheduled, true)) {
-            Schedule(VSlotReadyTimestampQ.front().first, new TEvPrivate::TEvVSlotReadyUpdate);
+            Schedule(VSlotReadyTimestampQ.front().first, NActors::NewEvent<TEvPrivate::TEvVSlotReadyUpdate>());
         }
     }
 
@@ -3268,7 +3284,7 @@ public:
                 Y_DEBUG_ABORT_UNLESS(false);
             }
         }
-        Schedule(TDuration::Seconds(15), new TEvPrivate::TEvVSlotNotReadyHistogramUpdate);
+        Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvPrivate::TEvVSlotNotReadyHistogramUpdate>());
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

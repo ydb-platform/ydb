@@ -21,7 +21,7 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
     }
 
     void CheckRead(TRecommissionFixture& f, ui32 node, const TBlobInfo& blob, std::optional<ui32> generation = {}) {
-        auto request = std::make_unique<BS::TEvGet>(blob.Id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead);
+        auto request = NActors::MakeEventUnique<BS::TEvGet>(blob.Id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead);
         const auto result = Query<BS::TEvGetResult>(f, std::move(request), generation, node);
         const auto& msg = *result->Get();
         UNIT_ASSERT_VALUES_EQUAL_C(msg.Status, NKikimrProto::OK, msg.ToString());
@@ -45,7 +45,7 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
             TWriteSource::BlobDepotRestore);
         request->AddVPut(TLogoBlobID(f.Tablet, 3, 1, 0, 17, 0, 1), TRcBuf(TString(17, 'b')), nullptr, false, true,
             false, nullptr, {}, false, TWriteSource::BlobDepotPut);
-        f.Env.Runtime->Send(new IEventHandle(actor, edge, request.release()), edge.NodeId());
+        f.Env.Runtime->Send(IEventHandle::Create(actor, edge, request.release()), edge.NodeId());
         const auto result = f.Env.WaitForEdgeActorEvent<BS::TEvVMultiPutResult>(edge, true,
             f.Env.Runtime->GetClock() + TDuration::Seconds(30));
         UNIT_ASSERT(result);
@@ -118,17 +118,16 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
         const auto expires = issued + TDuration::MilliSeconds(ttlMs);
         auto checkBlock = [&](ui32 node) {
             const auto result = Query<BS::TEvGetBlockResult>(f,
-                std::make_unique<BS::TEvGetBlock>(f.Tablet, TInstant::Max()), {}, node);
+                NActors::MakeEventUnique<BS::TEvGetBlock>(f.Tablet, TInstant::Max()), {}, node);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->BlockedGeneration, 1);
         };
-        checkBlock(1);
         TActorId reader;
         if (legacyAck) {
             // Keep a query in flight on the upgraded agent while the other agent delays preparation.
             reader = runtime.AllocateEdgeActor(2, __FILE__, __LINE__);
             runtime.WrapInActorContext(reader, [&] {
-                SendToBSProxy(reader, f.Group, new BS::TEvGetBlock(f.Tablet, TInstant::Max()));
+                SendToBSProxy(reader, f.Group, NActors::NewEvent<BS::TEvGetBlock>(f.Tablet, TInstant::Max()));
             });
             f.WaitFor([&](const auto&) { return !!delayed; });
         } else {
@@ -241,20 +240,20 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
         const auto& original = f.Blobs.back();
         const auto until = runtime.GetClock() + TDuration::Seconds(30);
         runtime.WrapInActorContext(writer, [&] {
-            SendToBSProxy(writer, f.Group, new BS::TEvPut(written.Id, written.Data, until), 42);
-            SendToBSProxy(reader, f.Group, new BS::TEvGet(original.Id, 0, 0, until, NKikimrBlobStorage::FastRead), 43);
+            SendToBSProxy(writer, f.Group, NActors::NewEvent<BS::TEvPut>(written.Id, written.Data, until), 42);
+            SendToBSProxy(reader, f.Group, NActors::NewEvent<BS::TEvGet>(original.Id, 0, 0, until, NKikimrBlobStorage::FastRead), 43);
         });
 
         // Expire the last request without releasing the two ahead of it.
         const auto deadline = runtime.GetClock() + TDuration::MilliSeconds(100);
-        const auto timeout = Query<BS::TEvPutResult>(f, std::make_unique<BS::TEvPut>(expired.Id, expired.Data, deadline));
+        const auto timeout = Query<BS::TEvPutResult>(f, NActors::MakeEventUnique<BS::TEvPut>(expired.Id, expired.Data, deadline));
         UNIT_ASSERT_VALUES_EQUAL(timeout->Get()->Status, NKikimrProto::TIMEOUT);
         UNIT_ASSERT(runtime.GetClock() >= deadline);
 
         runtime.FilterFunction = {};
         runtime.Send(held.release(), heldNode);
         // The physical proxy may complete the two requests in either order.
-        runtime.Schedule(until, new IEventHandle(writer, {}, new TEvents::TEvWakeup), nullptr, writer.NodeId());
+        runtime.Schedule(until, IEventHandle::Create(writer, {}, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, writer.NodeId());
         auto put = runtime.WaitForEdgeActorEvent({writer, reader});
         UNIT_ASSERT(put->GetTypeRewrite() != TEvents::TSystem::Wakeup);
         auto get = runtime.WaitForEdgeActorEvent({writer, reader});
@@ -303,7 +302,7 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
             return true;
         };
         runtime.WrapInActorContext(writer, [&] {
-            SendToBSProxy(writer, f.Group, new BS::TEvPut(first.Id, first.Data, until));
+            SendToBSProxy(writer, f.Group, NActors::NewEvent<BS::TEvPut>(first.Id, first.Data, until));
         });
         f.WaitFor([&](const auto&) { return !!commit; });
 
@@ -329,7 +328,7 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
         f.WaitFor([&](const auto&) { return !!copied; });
         runtime.FilterFunction = {};
         runtime.WrapInActorContext(writer, [&] {
-            SendToBSProxy(writer, f.Group, new BS::TEvPut(second.Id, second.Data, until));
+            SendToBSProxy(writer, f.Group, NActors::NewEvent<BS::TEvPut>(second.Id, second.Data, until));
         });
         UNIT_ASSERT(!f.Env.WaitForEdgeActorEvent<BS::TEvPutResult>(writer, false, runtime.GetClock() + TDuration::MilliSeconds(5)));
 
@@ -442,7 +441,7 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
             if (!cleanup && ev->GetTypeRewrite() == BS::EvCollectGarbage) {
                 const auto& msg = *ev->Get<BS::TEvCollectGarbage>();
                 if (msg.Decommission && msg.TabletId == f.Tablet) {
-                    cleanup = std::make_unique<BS::TEvCollectGarbage>(BS::CloneEventPolicy, msg);
+                    cleanup = NActors::MakeEventUnique<BS::TEvCollectGarbage>(BS::CloneEventPolicy, msg);
                 }
             } else if (!held && ev->GetTypeRewrite() == BS::EvPut) {
                 const auto& msg = *ev->Get<BS::TEvPut>();
@@ -472,7 +471,7 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
         }
 
         auto put = [&](TWriteSource source, std::optional<ui32> fence) {
-            auto msg = std::make_unique<BS::TEvPut>(BS::TEvPut::TParameters{
+            auto msg = NActors::MakeEventUnique<BS::TEvPut>(BS::TEvPut::TParameters{
                 .BlobId = blob.Id,
                 .Buffer = TRope(blob.Data),
                 .Deadline = TInstant::Max(),
@@ -484,10 +483,10 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
         UNIT_ASSERT_VALUES_EQUAL(put(TWriteSource::BlobDepotPut, generation), NKikimrProto::ERROR);
         UNIT_ASSERT_VALUES_EQUAL(put(TWriteSource::BlobDepotRestore, {}), NKikimrProto::ERROR);
         UNIT_ASSERT_VALUES_EQUAL(put(TWriteSource::BlobDepotRestore, generation - 1), NKikimrProto::RACE);
-        auto block = std::make_unique<BS::TEvBlock>(f.Tablet, 5, TInstant::Max(), TWriteSource::BlobDepotBlock);
+        auto block = NActors::MakeEventUnique<BS::TEvBlock>(f.Tablet, 5, TInstant::Max(), TWriteSource::BlobDepotBlock);
         UNIT_ASSERT_VALUES_EQUAL(Query<BS::TEvBlockResult>(f, std::move(block), generation)->Get()->Status,
             NKikimrProto::ERROR);
-        auto hard = std::make_unique<BS::TEvCollectGarbage>(BS::CloneEventPolicy, *cleanup);
+        auto hard = NActors::MakeEventUnique<BS::TEvCollectGarbage>(BS::CloneEventPolicy, *cleanup);
         hard->Decommission = false;
         hard->DecommissionTabletId = 0;
         UNIT_ASSERT_VALUES_EQUAL(Query<BS::TEvCollectGarbageResult>(f, std::move(hard), generation)->Get()->Status,
@@ -505,7 +504,7 @@ Y_UNIT_TEST_SUITE(BlobDepotRecommission) {
         UNIT_ASSERT_VALUES_EQUAL(put(TWriteSource::BlobDepotRestore, published), NKikimrProto::ERROR);
 
         // A delayed assimilation barrier and a tablet deletion can have identical barrier coordinates.
-        auto obsolete = std::make_unique<BS::TEvCollectGarbage>(BS::CloneEventPolicy, *cleanup);
+        auto obsolete = NActors::MakeEventUnique<BS::TEvCollectGarbage>(BS::CloneEventPolicy, *cleanup);
         obsolete->DecommissionTabletId = 0;
         UNIT_ASSERT_VALUES_EQUAL(Query<BS::TEvCollectGarbageResult>(f, std::move(obsolete))->Get()->Status, NKikimrProto::ERROR);
         UNIT_ASSERT_VALUES_EQUAL(Query<BS::TEvCollectGarbageResult>(f, std::move(cleanup), published)->Get()->Status,

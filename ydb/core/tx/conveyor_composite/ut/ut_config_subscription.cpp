@@ -24,8 +24,8 @@ private:
         const auto& kinds = ev->Get()->ConfigItemKinds;
         UNIT_ASSERT_VALUES_EQUAL(kinds.size(), 1);
         const ui64 observation = kinds.front() | (ui64(ev->Flags & NActors::IEventHandle::FlagTrackDelivery) << 32);
-        ctx.Send(Sink, new NActors::TEvents::TEvWakeup(observation));
-        ctx.Send(ev->Sender, new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse());
+        ctx.Send(Sink, NActors::NewEvent<NActors::TEvents::TEvWakeup>(observation));
+        ctx.Send(ev->Sender, NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse>());
 
         auto notification = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
         notification->Record.SetSubscriptionId(SubscriptionId);

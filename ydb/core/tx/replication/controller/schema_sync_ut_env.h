@@ -184,7 +184,10 @@ public:
             const TVector<TString>& sourceSetup = {}, const TString& srcRoot = "/Root/src",
             const TString& endpointOverride = {}, const TString& sourceHost = {},
             const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0,
-            ui32 pollIntervalSeconds = 1)
+            ui32 pollIntervalSeconds = 1,
+            NKikimrReplication::TReplicationConfig::EBootstrapMode bootstrap =
+                NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED,
+            const TString& consumerName = {})
         : Source(flags)
         , Destination(flags)
     {
@@ -203,7 +206,14 @@ public:
         const auto endpoint = sourceHost
             ? sourceHost + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'))
             : Source.GetEndpoint();
-        CreateReplication(schemaSync, srcRoot, endpointOverride ? endpointOverride : endpoint, sourceToken);
+        auto config = MakeConfig(endpointOverride ? endpointOverride : endpoint, schemaSync, srcRoot, sourceToken);
+        if (bootstrap != NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED) {
+            config.SetBootstrap(bootstrap);
+        }
+        if (consumerName) {
+            config.SetConsumerName(consumerName);
+        }
+        CreateReplication(std::move(config));
         ControllerId = Destination.GetDescription(ReplicationPath)
             .GetPathDescription().GetReplicationDescription().GetControllerId();
         UNIT_ASSERT(ControllerId);
@@ -379,7 +389,7 @@ public:
     }
 
     void PokeDropStreamQueue() {
-        ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelDropStream());
+        ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), NActors::NewEvent<TEvPrivate::TEvCancelDropStream>());
     }
 
     // Source stream creates wait for permission while the limit is zero; Poke re-runs the queue.
@@ -388,20 +398,21 @@ public:
     }
 
     void PokeCreateStreamQueue() {
-        ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelCreateStream());
+        ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), NActors::NewEvent<TEvPrivate::TEvCancelCreateStream>());
     }
 
     // Another replication into /Root/dst, without schema sync.
     void CreateLegacyReplication(const TString& name, const TString& srcRoot) {
-        CreateReplication(false, srcRoot, Source.GetEndpoint(), "root@builtin", name, ++NextTxId);
+        auto config = MakeConfig(Source.GetEndpoint(), false, srcRoot);
+        CreateReplication(std::move(config), name, ++NextTxId);
     }
 
     // Schema barrier replies to workers wait at the service while held.
     void HoldSchemaChangeResult(bool hold) {
         SchemaChangeResultHeld->store(hold);
         if (!hold) {
-            Destination.GetRuntime().Send(new IEventHandle(ServiceGate, Destination.GetSender(),
-                new TEvents::TEvWakeup(TServiceGate::ReleaseSchemaResultsTag)));
+            Destination.GetRuntime().Send(IEventHandle::Create(ServiceGate, Destination.GetSender(),
+                NActors::NewEvent<TEvents::TEvWakeup>(TServiceGate::ReleaseSchemaResultsTag)));
         }
     }
 
@@ -418,8 +429,8 @@ public:
     void HoldStopWorker(bool hold) {
         StopWorkerHeld->store(hold);
         if (!hold) {
-            Destination.GetRuntime().Send(new IEventHandle(ServiceGate, Destination.GetSender(),
-                new TEvents::TEvWakeup(TServiceGate::ReleaseTag)));
+            Destination.GetRuntime().Send(IEventHandle::Create(ServiceGate, Destination.GetSender(),
+                NActors::NewEvent<TEvents::TEvWakeup>(TServiceGate::ReleaseTag)));
         }
     }
 
@@ -438,8 +449,8 @@ public:
         }
         AllocateHeld->store(hold);
         if (!hold) {
-            runtime.Send(new IEventHandle(TxProxyGate, Destination.GetSender(),
-                new TEvents::TEvWakeup(TTxProxyGate::ReleaseTag)));
+            runtime.Send(IEventHandle::Create(TxProxyGate, Destination.GetSender(),
+                NActors::NewEvent<TEvents::TEvWakeup>(TTxProxyGate::ReleaseTag)));
         }
     }
 
@@ -525,6 +536,37 @@ public:
         return result;
     }
 
+    // SrcStreams.State of a target; Max<ui32>() without a row.
+    ui32 StreamState(ui64 tid) {
+        const auto row = LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+            (return (AsList (SetResult 'R (SelectRow 'SrcStreams key '('State)))))
+        ))", GetReplicationId(), tid)).GetValue().GetStruct(0).GetOptional();
+        return row.HasOptional() ? row.GetOptional().GetStruct(0).GetOptional().GetUint32() : Max<ui32>();
+    }
+
+    // Targets a round has marked initial sync done.
+    ui32 SyncDoneTargets() {
+        const auto rows = LocalQuery(R"((
+            (let range '('('ReplicationId (Null) (Void)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'Targets range '('InitialSyncDone) '()))))
+        ))").GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        ui32 count = 0;
+        for (size_t i = 0; i < rows.ListSize(); ++i) {
+            const auto& value = rows.GetList(i).GetStruct(0);
+            count += value.HasOptional() && value.GetOptional().GetBool();
+        }
+        return count;
+    }
+
+    ui32 SchemaObjectRows() {
+        const auto rows = LocalQuery(R"((
+            (let range '('('ReplicationId (Null) (Void)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id) '()))))
+        ))").GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        return rows.ListSize();
+    }
+
     ui64 GetReplicationId() {
         const auto result = LocalQuery(R"((
             (let range '('('Id (Null) (Void))))
@@ -536,7 +578,7 @@ public:
     }
 
 private:
-    void CreateReplication(bool schemaSync, const TString& srcRoot, const TString& endpoint, const TString& token,
+    void CreateReplication(NKikimrReplication::TReplicationConfig config,
             const TString& name = "replication", ui64 txId = 281474976715000) {
         namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
         const ui64 schemeShard = Destination.GetPathId("/Root").OwnerId;
@@ -546,7 +588,7 @@ private:
         tx.SetWorkingDir("/Root");
         auto& desc = *tx.MutableReplication();
         desc.SetName(name);
-        *desc.MutableConfig() = MakeConfig(endpoint, schemaSync, srcRoot, token);
+        *desc.MutableConfig() = std::move(config);
 
         auto& runtime = Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
@@ -562,7 +604,7 @@ private:
     ui32 Generation(ui64 tabletId) {
         auto& runtime = Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeStateStorageProxyID(), edge, new TEvStateStorage::TEvLookup(tabletId, 0)));
+        runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), edge, NActors::NewEvent<TEvStateStorage::TEvLookup>(tabletId, 0)));
         const auto ev = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(edge);
         return ev && ev->Get()->Status == NKikimrProto::OK ? ev->Get()->CurrentGeneration : 0;
     }

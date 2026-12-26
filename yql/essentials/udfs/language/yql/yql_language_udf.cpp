@@ -436,7 +436,9 @@ using TSql2YqlResult = TTuple<
     /*IsOk=*/bool,
     /*Issues=*/TListType<char*>>;
 
-static TUnboxedValue RunSql2Yql(const IValueBuilder* valueBuilder, const TUnboxedValuePod* args) try {
+namespace {
+
+TUnboxedValue RunSql2Yql(const IValueBuilder* valueBuilder, const TUnboxedValuePod* args) try {
     NYqlLangModule::TSql2YqlInput input = {
         .Query = TString(args[0].AsStringRef()),
         .LangVersion = TString(args[1].AsStringRef()),
@@ -467,8 +469,8 @@ static TUnboxedValue RunSql2Yql(const IValueBuilder* valueBuilder, const TUnboxe
     return tuple;
 }
 
-static void EnsurePostgisCatalog(const TStringRef& path) {
-    static const TString catalogPath = [path] {
+void EnsurePostgisCatalog(const TStringRef& path) {
+    static const TString CatalogPath = [path] {
         NPg::TExtensionDesc postgis;
         postgis.Name = "postgis";
         postgis.InstallName = "$libdir/postgis-3";
@@ -479,8 +481,10 @@ static void EnsurePostgisCatalog(const TStringRef& path) {
         NPg::GetSqlLanguageParser()->Freeze();
         return TString(path);
     }();
-    Y_ENSURE(TStringBuf(path) == catalogPath, "Cannot change the PostGIS catalog in a running job");
+    Y_ENSURE(TStringBuf(path) == CatalogPath, "Cannot change the PostGIS catalog in a running job");
 }
+
+} // namespace
 
 SIMPLE_UDF_WITH_OPTIONAL_ARGS(TSql2Yql, TSql2YqlResult(TAutoMap<char*>,
                                                        TAutoMap<char*>,

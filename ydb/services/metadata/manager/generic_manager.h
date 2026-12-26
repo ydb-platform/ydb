@@ -70,8 +70,8 @@ protected:
                 case EActivityType::Undefined:
                     return NThreading::MakeFuture<TYqlConclusionStatus>(TYqlConclusionStatus::Fail("undefined action type"));
             }
-            TActivationContext::Send(
-                new IEventHandle(NProvider::MakeServiceId(nodeId), {}, new NProvider::TEvObjectsOperation(modifyObjectCommand)));
+            TActivationContext::Send(IEventHandle::Create(
+                NProvider::MakeServiceId(nodeId), {}, NActors::NewEvent<NProvider::TEvObjectsOperation>(modifyObjectCommand)));
         }
         return promise;
     }
@@ -159,7 +159,7 @@ protected:
                 return NThreading::MakeFuture<TYqlConclusionStatus>(TYqlConclusionStatus::Fail("undefined operation type"));
         }
         TActivationContext::Send(
-            new IEventHandle(NProvider::MakeServiceId(nodeId), {}, new NProvider::TEvObjectsOperation(modifyObjectCommand)));
+            IEventHandle::Create(NProvider::MakeServiceId(nodeId), {}, NActors::NewEvent<NProvider::TEvObjectsOperation>(modifyObjectCommand)));
 
         return promise;
     }

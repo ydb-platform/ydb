@@ -58,28 +58,50 @@ namespace NKikimr::NStorage {
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Inter-config validation
 
-    std::optional<TString> ValidateConfigUpdate(const NKikimrBlobStorage::TNodeWardenServiceSet& current,
+    std::optional<TString> ValidateConfigUpdate(const NKikimrBlobStorage::TStorageConfig& base,
             const NKikimrBlobStorage::TNodeWardenServiceSet& proposed, const THashSet<ui32>& invalidatedNodeIds,
             const THashSet<TBridgePileId>& removedPileIds) {
-        THashMap<std::tuple<ui32, ui32>, std::tuple<TString, ui64>> pdisks;
+        const auto& current = base.GetBlobStorageConfig().GetServiceSet();
+        THashMap<std::tuple<ui32, ui32>, const NKikimrBlobStorage::TNodeWardenServiceSet::TPDisk*> pdisks;
         for (const auto& pdisk : current.GetPDisks()) {
             if (const auto [_, inserted] = pdisks.try_emplace(std::tuple(pdisk.GetNodeID(), pdisk.GetPDiskID()),
-                    pdisk.GetPath(), pdisk.GetPDiskGuid()); !inserted) {
+                    &pdisk); !inserted) {
                 return "duplicate NodeID:PDiskID in current config";
             }
         }
         THashSet<std::tuple<ui32, ui32>> invalidatedPDiskIds;
         for (const auto& pdisk : proposed.GetPDisks()) {
-            if (invalidatedNodeIds.contains(pdisk.GetNodeID())) { // this node gets invalidated, skip it
-                continue;
-            }
-            if (const auto it = pdisks.find(std::make_tuple(pdisk.GetNodeID(), pdisk.GetPDiskID())); it != pdisks.end()) {
-                const auto& [path, pdiskGuid] = it->second;
-                if (path != pdisk.GetPath()) {
+            const auto it = pdisks.find(std::make_tuple(pdisk.GetNodeID(), pdisk.GetPDiskID()));
+            if (it != pdisks.end() && !invalidatedNodeIds.contains(pdisk.GetNodeID())) {
+                const auto& previous = *it->second;
+                if (previous.GetPath() != pdisk.GetPath()) {
                     invalidatedPDiskIds.insert(it->first);
-                } else if (pdiskGuid != pdisk.GetPDiskGuid()) {
+                } else if (previous.GetPDiskGuid() != pdisk.GetPDiskGuid()) {
                     return TStringBuilder() << "PDiskGuid gets changed for pdisk " << pdisk.GetNodeID() << ':'
                         << pdisk.GetPDiskID();
+                } else if (google::protobuf::util::MessageDifferencer::Equals(
+                        previous.GetPDiskConfig(), pdisk.GetPDiskConfig())) {
+                    // A committed configuration must remain recoverable even if its scheduler weights are invalid.
+                    continue;
+                }
+            }
+            if (pdisk.HasPDiskConfig()) {
+                const TString context = TStringBuilder() << "pdisk NodeID# " << pdisk.GetNodeID()
+                    << " PDiskID# " << pdisk.GetPDiskID();
+                if (auto error = ValidatePDiskSchedulerConfig(pdisk.GetPDiskConfig(), context)) {
+                    // Self-heal can assign a static VDisk to a drive with legacy weights.
+                    bool inherited = false;
+                    if (it == pdisks.end() && !invalidatedNodeIds.contains(pdisk.GetNodeID())) {
+                        EnumerateConfigDrives(base, pdisk.GetNodeID(), [&](const auto&, const auto& drive) {
+                            if (drive.GetPath() == pdisk.GetPath() && google::protobuf::util::MessageDifferencer::Equals(
+                                    drive.GetPDiskConfig(), pdisk.GetPDiskConfig())) {
+                                inherited = true;
+                            }
+                        }, nullptr, true);
+                    }
+                    if (!inherited) {
+                        return error;
+                    }
                 }
             }
         }
@@ -180,39 +202,28 @@ namespace NKikimr::NStorage {
         return {};
     }
 
-    std::optional<TString> ValidateConfigUpdate(const NKikimrConfig::TBlobStorageConfig& current,
-            const NKikimrConfig::TBlobStorageConfig& proposed, const THashSet<ui32>& invalidatedNodeIds,
-            const THashSet<TBridgePileId>& removedPileIds) {
-        if (current.HasServiceSet() && proposed.HasServiceSet()) {
-            if (auto error = ValidateConfigUpdate(current.GetServiceSet(), proposed.GetServiceSet(), invalidatedNodeIds,
-                    removedPileIds)) {
-                return error;
-            }
-        } else if (current.HasServiceSet()) {
-            return "ServiceSet section disappeared in proposed config";
-        }
-
-        return {};
-    }
-
     std::optional<TString> ValidateConfigUpdate(const NKikimrBlobStorage::TStorageConfig& current,
             const NKikimrBlobStorage::TStorageConfig& proposed) {
         if (proposed.GetGeneration() <= current.GetGeneration()) {
             return TStringBuilder() << "invalid proposed config generation current# " << current.GetGeneration()
                 << " proposed# " << proposed.GetGeneration();
         }
-        if (IsVotingConfig(current) && !IsVotingConfig(proposed)) {
-            return "Disabling configuration voting or converting a voting cluster to bridge is not supported";
-        }
-        if (IsVotingConfig(proposed)) {
+        const bool voting = IsVotingConfig(current);
+        const bool nextVoting = IsVotingConfig(proposed);
+        if (voting || nextVoting) {
             if (!current.GetGeneration()) {
                 return "Enable configuration voting after bootstrapping the cluster";
             }
-            if (!IsVotingConfig(current) && !HasSameConfiguredDrives(current, proposed)) {
-                return "Enable configuration voting separately from changing the disk list";
+            if (!proposed.GetSelfManagementConfig().GetEnabled() || proposed.HasClusterState()) {
+                return "Disable configuration voting before disabling distconf or converting to bridge";
             }
-            if (!GetConfigVoters(proposed).DisksSize()) {
+            const auto voters = GetConfigVoters(proposed);
+            if (!voters.DisksSize()) {
                 return "Configuration voting requires one static group on configured disks";
+            }
+            if (voting != nextVoting && (!HasSameConfiguredDrives(current, proposed)
+                    || !SameConfigVoters(GetConfigVoters(current), voters))) {
+                return "Switch configuration voting separately from changing the disk list or static group";
             }
             if (current.GetSelfAssemblyUUID() != proposed.GetSelfAssemblyUUID() || current.GetClusterUUID() != proposed.GetClusterUUID()) {
                 return "Changing the cluster identity is not supported while using configuration voting";
@@ -247,6 +258,33 @@ namespace NKikimr::NStorage {
                 return error;
             }
         }
+
+        // A direct UpdateConfig can change host settings before any static PDisk uses the drive.
+        THashMap<ui64, const NKikimrBlobStorage::TDefineHostConfig*> hosts;
+        for (const auto& host : current.GetBlobStorageConfig().GetDefineHostConfig()) {
+            hosts.emplace(host.GetHostConfigId(), &host);
+        }
+        for (const auto& host : proposed.GetBlobStorageConfig().GetDefineHostConfig()) {
+            const auto it = hosts.find(host.GetHostConfigId());
+            if (it != hosts.end() && google::protobuf::util::MessageDifferencer::Equals(*it->second, host)) {
+                continue;
+            }
+            const TString context = TStringBuilder() << "HostConfigId# " << host.GetHostConfigId();
+            if (host.HasDefaultHostPDiskConfig()) {
+                if (auto error = ValidatePDiskSchedulerConfig(host.GetDefaultHostPDiskConfig(), context)) {
+                    return error;
+                }
+            }
+            for (const auto& drive : host.GetDrive()) {
+                if (drive.HasPDiskConfig()) {
+                    if (auto error = ValidatePDiskSchedulerConfig(drive.GetPDiskConfig(),
+                            TStringBuilder() << context << " Path# " << drive.GetPath())) {
+                        return error;
+                    }
+                }
+            }
+        }
+
         const auto& currentDetails = current.GetClusterStateDetails();
         const bool clusterStateRemoved = NBridge::IsRollbackPending(currentDetails) && !proposed.HasClusterState();
         if (currentDetails.GetNonUniformStorageEnabled() && !proposed.GetClusterStateDetails().GetNonUniformStorageEnabled()
@@ -293,13 +331,13 @@ namespace NKikimr::NStorage {
             }
         }
 
-        if (current.HasBlobStorageConfig() && proposed.HasBlobStorageConfig()) {
-            if (auto error = ValidateConfigUpdate(current.GetBlobStorageConfig(), proposed.GetBlobStorageConfig(),
-                    invalidatedNodeIds, removedPileIds)) {
-                return error;
-            }
-        } else if (current.HasBlobStorageConfig()) {
+        if (proposed.GetBlobStorageConfig().HasServiceSet()) {
+            return ValidateConfigUpdate(current, proposed.GetBlobStorageConfig().GetServiceSet(), invalidatedNodeIds,
+                removedPileIds);
+        } else if (current.HasBlobStorageConfig() && !proposed.HasBlobStorageConfig()) {
             return "BlobStorageConfig section disappeared in proposed config";
+        } else if (current.GetBlobStorageConfig().HasServiceSet()) {
+            return "ServiceSet section disappeared in proposed config";
         }
 
         return {};
@@ -333,7 +371,7 @@ namespace NKikimr::NStorage {
             const ui32 pdiskId = pdisk.GetPDiskID();
             if (pdisk.HasPDiskConfig()) {
                 const TString context = TStringBuilder() << "pdisk NodeID# " << nodeId << " PDiskID# " << pdiskId;
-                if (auto error = ::NKikimr::ValidatePDiskConfig(pdisk.GetPDiskConfig(), context)) {
+                if (auto error = ::NKikimr::ValidatePDiskSlotConfig(pdisk.GetPDiskConfig(), context)) {
                     return error;
                 }
             }

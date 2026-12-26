@@ -1,4 +1,4 @@
 RECURSE(
-    block_coalesce
-    switch
+    llvm16
+    no_llvm
 )

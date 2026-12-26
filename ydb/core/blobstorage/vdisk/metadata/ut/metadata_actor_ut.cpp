@@ -54,7 +54,7 @@ struct TMetadataActorFixture {
     }
 
     void Send(const TActorId& sender, TEvCommitVDiskMetadata* event, ui64 cookie = 0) {
-        Runtime.Send(new IEventHandle(MetadataActorId, sender, event, 0, cookie));
+        Runtime.Send(IEventHandle::Create(MetadataActorId, sender, event, 0, cookie));
     }
 
     NPDisk::TEvLog::TPtr GrabLog() {
@@ -66,7 +66,7 @@ struct TMetadataActorFixture {
     }
 
     void Complete(const NPDisk::TEvLog::TPtr& log) {
-        auto result = std::make_unique<NPDisk::TEvLogResult>(NKikimrProto::OK, 0, TString(), 0);
+        auto result = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::OK, 0, TString(), 0);
         result->Results.emplace_back(log->Get()->Lsn, log->Get()->Cookie);
         Runtime.Send(MetadataActorId, LoggerId, result.release());
     }
@@ -126,9 +126,9 @@ Y_UNIT_TEST(UpdatesAreCommittedFifo) {
     const auto firstSender = fixture.Runtime.AllocateEdgeActor();
     const auto secondSender = fixture.Runtime.AllocateEdgeActor();
 
-    fixture.Send(firstSender, new TEvCommitVDiskMetadata(MakeElectionState(5, 100)), 1001);
+    fixture.Send(firstSender, NActors::NewEvent<TEvCommitVDiskMetadata>(MakeElectionState(5, 100)), 1001);
     auto firstLog = fixture.GrabLog();
-    fixture.Send(secondSender, new TEvCommitVDiskMetadata(MakeElectionState(6, 200)), 1002);
+    fixture.Send(secondSender, NActors::NewEvent<TEvCommitVDiskMetadata>(MakeElectionState(6, 200)), 1002);
     fixture.AssertNoEvents(fixture.LoggerId);
     fixture.AssertNoEvents(firstSender);
     fixture.AssertNoEvents(secondSender);
@@ -163,12 +163,12 @@ Y_UNIT_TEST(CutOnlyWriteDoesNotAcknowledgeQueuedElection) {
     TMetadataActorFixture fixture(true);
     const auto sender = fixture.Runtime.AllocateEdgeActor();
 
-    fixture.Runtime.Send(new IEventHandle(fixture.MetadataActorId, fixture.LogCutterId,
-        new NPDisk::TEvCutLog(1, 0, 1, 0, 0, 0, 0)));
+    fixture.Runtime.Send(IEventHandle::Create(fixture.MetadataActorId, fixture.LogCutterId,
+        NActors::NewEvent<NPDisk::TEvCutLog>(1, 0, 1, 0, 0, 0, 0)));
     auto cutLog = fixture.GrabLog();
     UNIT_ASSERT(!fixture.Decode(cutLog).HasElection());
 
-    fixture.Send(sender, new TEvCommitVDiskMetadata(MakeElectionState(5, 100)), 1001);
+    fixture.Send(sender, NActors::NewEvent<TEvCommitVDiskMetadata>(MakeElectionState(5, 100)), 1001);
     fixture.AssertNoEvents(sender);
     fixture.Complete(cutLog);
     fixture.AssertNoEvents(sender);
@@ -184,12 +184,12 @@ Y_UNIT_TEST(CutOnlyWriteDoesNotAcknowledgeQueuedElection) {
 Y_UNIT_TEST(CutDuringElectionWriteReachesRequestedLsn) {
     TMetadataActorFixture fixture(true);
     const auto sender = fixture.Runtime.AllocateEdgeActor();
-    fixture.Send(sender, new TEvCommitVDiskMetadata(MakeElectionState(5, 100)), 1001);
+    fixture.Send(sender, NActors::NewEvent<TEvCommitVDiskMetadata>(MakeElectionState(5, 100)), 1001);
     auto election = fixture.GrabLog();
     const ui64 lsn = election->Get()->Lsn;
     for (ui64 cut : {lsn + 1, lsn}) {
         fixture.Runtime.Send(fixture.MetadataActorId, fixture.LogCutterId,
-            new NPDisk::TEvCutLog(1, 0, cut, 0, 0, 0, 0));
+            NActors::NewEvent<NPDisk::TEvCutLog>(1, 0, cut, 0, 0, 0, 0));
     }
     fixture.AssertNoEvents(fixture.LoggerId);
 
@@ -215,7 +215,7 @@ Y_UNIT_TEST(EmptyStartupCommitKeepsExistingBehavior) {
     TMetadataActorFixture fixture(true, initial);
     const auto sender = fixture.Runtime.AllocateEdgeActor();
 
-    fixture.Send(sender, new TEvCommitVDiskMetadata);
+    fixture.Send(sender, NActors::NewEvent<TEvCommitVDiskMetadata>());
     auto log = fixture.GrabLog();
     fixture.AssertNoEvents(sender);
     auto written = fixture.Decode(log);
@@ -233,12 +233,12 @@ Y_UNIT_TEST(DisabledWritesRejectElectionUpdate) {
     TMetadataActorFixture fixture(false);
     const auto sender = fixture.Runtime.AllocateEdgeActor();
 
-    fixture.Send(sender, new TEvCommitVDiskMetadata);
+    fixture.Send(sender, NActors::NewEvent<TEvCommitVDiskMetadata>());
     auto startupDone = fixture.GrabDone(sender);
     UNIT_ASSERT_VALUES_EQUAL(startupDone->Get()->Status, NKikimrProto::OK);
     UNIT_ASSERT_VALUES_EQUAL(startupDone->Cookie, 0);
 
-    fixture.Send(sender, new TEvCommitVDiskMetadata(MakeElectionState(5, 100)), 1001);
+    fixture.Send(sender, NActors::NewEvent<TEvCommitVDiskMetadata>(MakeElectionState(5, 100)), 1001);
     auto electionDone = fixture.GrabDone(sender);
     UNIT_ASSERT_VALUES_EQUAL(electionDone->Get()->Status, NKikimrProto::ERROR);
     UNIT_ASSERT_VALUES_EQUAL(electionDone->Cookie, 1001);

@@ -448,7 +448,7 @@ void TLocalBuffer::BindStorage(std::shared_ptr<TLocalBuffer>& self, IDqChannelSt
 void TLocalBuffer::NotifyInput(bool force) {
     if (NeedToNotifyInput.exchange(false) || force) {
         NActors::TActivationContext::Send<NActors::ESendingType::Tail>(
-            new NActors::IEventHandle(Info.InputActorId, NActors::TActorId{}, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback})
+            NActors::IEventHandle::Create(Info.InputActorId, NActors::TActorId{}, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback))
         );
         LastInputNotificationTime.store(TInstant::Now());
     }
@@ -457,7 +457,7 @@ void TLocalBuffer::NotifyInput(bool force) {
 void TLocalBuffer::NotifyOutput(bool force) {
     if (NeedToNotifyOutput.exchange(false) || force) {
         NActors::TActivationContext::Send<NActors::ESendingType::Tail>(
-            new NActors::IEventHandle(Info.OutputActorId, NActors::TActorId{}, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback})
+            NActors::IEventHandle::Create(Info.OutputActorId, NActors::TActorId{}, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback))
         );
         LastOutputNotificationTime.store(TInstant::Now());
     }
@@ -586,7 +586,7 @@ void TOutputDescriptor::OnFinishConfirmed() {
     if (FinishEpoch) {
         (*FinishEpoch)++;
     }
-    ActorSystem->Send(Info.OutputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+    ActorSystem->Send(Info.OutputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
 }
 
 bool TOutputDescriptor::IsStorageEmpty() const {
@@ -752,7 +752,7 @@ void TOutputDescriptor::UpdatePopBytes(ui64 bytes, TNodeState* nodeState, std::s
     }
 
     if (notifyOutput) {
-        ActorSystem->Send(Info.OutputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+        ActorSystem->Send(Info.OutputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
     }
 }
 
@@ -834,7 +834,7 @@ void TOutputDescriptor::UpdateMemoryPressure(bool memoryPressure, TNodeState* no
     }
 
     if (wakeup) {
-        ActorSystem->Send(Info.OutputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+        ActorSystem->Send(Info.OutputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
     }
 }
 
@@ -896,7 +896,7 @@ void TOutputDescriptor::StorageWakeupHandler(TNodeState* nodeState, std::shared_
         }
         FillLevel = EDqFillLevel::SoftLimit;
         NeedToNotifyOutput.store(false);
-        ActorSystem->Send(Info.OutputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+        ActorSystem->Send(Info.OutputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
     }
 
     DrainLoadingQueue(nodeState, self);
@@ -1012,7 +1012,7 @@ bool TInputDescriptor::PushDataChunk(TDataChunk&& data) {
                 std::lock_guard lock(QueueMutex);
                 ReadyHook.Mark();
             }
-            ActorSystem->Send(Info.InputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+            ActorSystem->Send(Info.InputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
         }
 
         // Checkpoints may be generated after channel finish
@@ -1062,7 +1062,7 @@ bool TInputDescriptor::PushDataChunk(TDataChunk&& data) {
     Queue.emplace(std::move(data));
     ReadyHook.Mark();
     if (NeedToNotifyInput.exchange(false)) {
-        ActorSystem->Send(Info.InputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+        ActorSystem->Send(Info.InputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
     }
 
     return false;
@@ -1406,7 +1406,7 @@ void TNodeState::PushDataChunk(TDataChunk&& data, std::shared_ptr<TOutputDescrip
         WaitersQueueSize++;
         (*OutputBufferWaiterCount)++;
         if (forceSendWaiters) {
-            ActorSystem->Send(NodeActorId, new TEvPrivate::TEvSendWaiters());
+            ActorSystem->Send(NodeActorId, NActors::NewEvent<TEvPrivate::TEvSendWaiters>());
         }
     }
 }
@@ -2330,7 +2330,7 @@ std::shared_ptr<TOutputDescriptor> TNodeState::GetOrCreateOutputDescriptor(const
             result->Info.SrcStageId = info.SrcStageId;
             result->Info.DstStageId = info.DstStageId;
             result->SetQuotaManager(std::move(quotaManager), info.UseBlockMetadataQuota);
-            ActorSystem->Send(result->Info.OutputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+            ActorSystem->Send(result->Info.OutputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
         }
         return result;
     }
@@ -2378,7 +2378,7 @@ std::shared_ptr<TInputDescriptor> TNodeState::GetOrCreateInputDescriptor(const T
             }
             result->QuotaManager = quotaManager;
             result->RefreshMemoryPressure();
-            ActorSystem->Send(result->Info.InputActorId, new TEvDqCompute::TEvResumeExecution{EResumeSource::CAWakeupCallback});
+            ActorSystem->Send(result->Info.InputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
         }
         return result;
     }
@@ -2424,8 +2424,8 @@ void TNodeState::TerminateOutputDescriptor(const std::shared_ptr<TOutputDescript
     }
     if (Limits.IdleDestroyPeriod == TDuration::Zero() && InputDescriptors.empty() && OutputDescriptors.empty()) {
         Terminating.store(true);
-        ActorSystem->Send(new NActors::IEventHandle(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
-            new TEvPrivate::TEvFreeNodeSession(NodeId)));
+        ActorSystem->Send(NActors::IEventHandle::Create(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
+            NActors::NewEvent<TEvPrivate::TEvFreeNodeSession>(NodeId)));
     }
 }
 
@@ -2444,8 +2444,8 @@ void TNodeState::TerminateInputDescriptor(const std::shared_ptr<TInputDescriptor
     }
     if (Limits.IdleDestroyPeriod == TDuration::Zero() && InputDescriptors.empty() && OutputDescriptors.empty()) {
         Terminating.store(true);
-        ActorSystem->Send(new NActors::IEventHandle(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
-            new TEvPrivate::TEvFreeNodeSession(NodeId)));
+        ActorSystem->Send(NActors::IEventHandle::Create(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
+            NActors::NewEvent<TEvPrivate::TEvFreeNodeSession>(NodeId)));
     }
 }
 
@@ -2501,8 +2501,8 @@ void TNodeState::HandleCleanup() {
         // is the session still in use: a question about the peer, which its traffic answers
         if (idlePeriod > Limits.IdleDestroyPeriod) {
             Terminating.store(true);
-            ActorSystem->Send(new NActors::IEventHandle(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
-                new TEvPrivate::TEvFreeNodeSession(NodeId)));
+            ActorSystem->Send(NActors::IEventHandle::Create(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
+                NActors::NewEvent<TEvPrivate::TEvFreeNodeSession>(NodeId)));
         }
     } else if (queueStuck || idlePeriod > Limits.IdlePingPeriod) {
         // With nothing stuck it is the 1st question again: a peer which freed its session with the link up
@@ -2589,8 +2589,8 @@ void TNodeState::DoReconciliation(char logSymbol) {
             Terminating.store(true);
             FailDescriptors(TStringBuilder() << "Node session terminated, the peer has not answered "
                 << ReconciliationCount << " discoveries in a row");
-            ActorSystem->Send(new NActors::IEventHandle(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
-                new TEvPrivate::TEvFreeNodeSession(NodeId)));
+            ActorSystem->Send(NActors::IEventHandle::Create(MakeChannelServiceActorID(NodeActorId.NodeId()), NodeActorId,
+                NActors::NewEvent<TEvPrivate::TEvFreeNodeSession>(NodeId)));
             return;
         }
     }
@@ -2643,7 +2643,7 @@ void TNodeState::DoReconciliation(char logSymbol) {
     SendDiscovery();
     ReconSent.store(TInstant::Now());
     ActorSystem->Schedule(reconciliationTimeout,
-        new NActors::IEventHandle(NodeActorId, NodeActorId, new TEvPrivate::TEvReconciliation(GenMajor, GenMinor, ReconciliationCount)));
+        NActors::IEventHandle::Create(NodeActorId, NodeActorId, NActors::NewEvent<TEvPrivate::TEvReconciliation>(GenMajor, GenMinor, ReconciliationCount)));
 }
 
 void TNodeState::SendDiscovery() {
@@ -2711,8 +2711,8 @@ void TDebugNodeState::OnWaiterDequeued() {
 }
 
 void TDebugNodeState::StartSession() {
-    ActorSystem->Send(new NActors::IEventHandle(NodeActorId, NodeActorId,
-        new TEvPrivate::TEvReconciliation(GenMajor, GenMinor, ReconciliationCount)));
+    ActorSystem->Send(NActors::IEventHandle::Create(NodeActorId, NodeActorId,
+        NActors::NewEvent<TEvPrivate::TEvReconciliation>(GenMajor, GenMinor, ReconciliationCount)));
 }
 
 void TDebugNodeState::PauseChannelData() {
@@ -2721,7 +2721,7 @@ void TDebugNodeState::PauseChannelData() {
 
 void TDebugNodeState::ResumeChannelData() {
     ChannelDataPaused.store(false);
-    ActorSystem->Send(new NActors::IEventHandle(NodeActorId, NodeActorId, new TEvPrivate::TEvProcessPending(0)));
+    ActorSystem->Send(NActors::IEventHandle::Create(NodeActorId, NodeActorId, NActors::NewEvent<TEvPrivate::TEvProcessPending>(0)));
 }
 
 void TDebugNodeState::PauseChannelAck() {
@@ -2730,7 +2730,7 @@ void TDebugNodeState::PauseChannelAck() {
 
 void TDebugNodeState::ResumeChannelAck() {
     ChannelAckPaused.store(false);
-    ActorSystem->Send(new NActors::IEventHandle(NodeActorId, NodeActorId, new TEvPrivate::TEvProcessPending(0)));
+    ActorSystem->Send(NActors::IEventHandle::Create(NodeActorId, NodeActorId, NActors::NewEvent<TEvPrivate::TEvProcessPending>(0)));
 }
 
 void TDebugNodeState::PauseChannelUpdate() {
@@ -2739,7 +2739,7 @@ void TDebugNodeState::PauseChannelUpdate() {
 
 void TDebugNodeState::ResumeChannelUpdate() {
     ChannelUpdatePaused.store(false);
-    ActorSystem->Send(new NActors::IEventHandle(NodeActorId, NodeActorId, new TEvPrivate::TEvProcessPending(0)));
+    ActorSystem->Send(NActors::IEventHandle::Create(NodeActorId, NodeActorId, NActors::NewEvent<TEvPrivate::TEvProcessPending>(0)));
 }
 
 void TDebugNodeState::SetLossProbability(double dataLossProbability, ui64 dataLossCount, double ackLossProbability, ui64 ackLossCount) {
@@ -2774,7 +2774,7 @@ bool TDebugNodeState::ShouldLooseAck() {
 }
 
 void TDebugNodeState::ProcessPending(ui32 maxCount) {
-    ActorSystem->Send(new NActors::IEventHandle(NodeActorId, NodeActorId, new TEvPrivate::TEvProcessPending(maxCount)));
+    ActorSystem->Send(NActors::IEventHandle::Create(NodeActorId, NodeActorId, NActors::NewEvent<TEvPrivate::TEvProcessPending>(maxCount)));
 }
 
 void TDebugNodeState::SetNullMode() {
@@ -2801,9 +2801,9 @@ std::shared_ptr<TNodeState> TDqChannelService::GetOrCreateNodeState(ui32 nodeId)
     nodeState->LogPrefix = TStringBuilder() << '[' << nodeState->NodeActorId.NodeId() << "=>" << nodeId << "] ";
     NodeStates.emplace(nodeId, nodeState);
     LOG_D(nodeState->LogPrefix << "CREATED, NodeActorId=" << nodeState->NodeActorId);
-    ActorSystem->Send(new NActors::IEventHandle(nodeState->NodeActorId, nodeState->NodeActorId, new TEvPrivate::TEvReconciliation(nodeState->GenMajor, nodeState->GenMinor, nodeState->ReconciliationCount)));
+    ActorSystem->Send(NActors::IEventHandle::Create(nodeState->NodeActorId, nodeState->NodeActorId, NActors::NewEvent<TEvPrivate::TEvReconciliation>(nodeState->GenMajor, nodeState->GenMinor, nodeState->ReconciliationCount)));
     if (!CleanupScheduled.exchange(true)) { // we need no cleanup until very first node session
-        ActorSystem->Schedule(Limits.CleanupPeriod, new NActors::IEventHandle(ServiceActorId, ServiceActorId, new TEvPrivate::TEvCleanup()));
+        ActorSystem->Schedule(Limits.CleanupPeriod, NActors::IEventHandle::Create(ServiceActorId, ServiceActorId, NActors::NewEvent<TEvPrivate::TEvCleanup>()));
     }
     return nodeState;
 }
@@ -2821,7 +2821,7 @@ std::shared_ptr<TDebugNodeState> TDqChannelService::CreateDebugNodeState(ui32 no
     // Discovering here would make the service of the peer create a session of its own, failing the
     // Y_ENSURE above for a test which means to register a debug session there too.
     if (!CleanupScheduled.exchange(true)) { // as GetOrCreateNodeState does, or this session gets no cleanup
-        ActorSystem->Schedule(Limits.CleanupPeriod, new NActors::IEventHandle(ServiceActorId, ServiceActorId, new TEvPrivate::TEvCleanup()));
+        ActorSystem->Schedule(Limits.CleanupPeriod, NActors::IEventHandle::Create(ServiceActorId, ServiceActorId, NActors::NewEvent<TEvPrivate::TEvCleanup>()));
     }
     return nodeState;
 }
@@ -2857,8 +2857,8 @@ void TNodeState::HandlePoison() {
     // resubscribe; an update which has taken the flag holds SubscribeMutex until it is sent
     std::lock_guard subscribeLock(SubscribeMutex);
     if (Subscribed.exchange(true)) {
-        ActorSystem->Send(new NActors::IEventHandle(ActorSystem->InterconnectProxy(NodeId), NodeActorId,
-            new NActors::TEvents::TEvUnsubscribe()));
+        ActorSystem->Send(NActors::IEventHandle::Create(ActorSystem->InterconnectProxy(NodeId), NodeActorId,
+            NActors::NewEvent<NActors::TEvents::TEvUnsubscribe>()));
     }
 }
 
@@ -2938,10 +2938,10 @@ IDqInputChannel::TPtr TDqChannelService::GetInputChannel(const TDqChannelSetting
 
 void TDqChannelService::NotifyCleanup() {
     LOG_T("CLEANUP");
-    ActorSystem->Schedule(Limits.CleanupPeriod, new NActors::IEventHandle(ServiceActorId, ServiceActorId, new TEvPrivate::TEvCleanup()));
+    ActorSystem->Schedule(Limits.CleanupPeriod, NActors::IEventHandle::Create(ServiceActorId, ServiceActorId, NActors::NewEvent<TEvPrivate::TEvCleanup>()));
     std::lock_guard lock(Mutex);
     for (auto& [_, nodeState] : NodeStates) {
-        ActorSystem->Send(nodeState->NodeActorId, new TEvPrivate::TEvCleanup());
+        ActorSystem->Send(nodeState->NodeActorId, NActors::NewEvent<TEvPrivate::TEvCleanup>());
     }
 }
 
@@ -3045,7 +3045,7 @@ void TChannelServiceActor::Handle(NActors::NMon::TEvHttpInfo::TPtr& ev) {
                 if (auto it = ChannelService->NodeStates.find(nodeId); it != ChannelService->NodeStates.end()) {
                     if (failure == "destroy") {
                         it->second->Terminating.store(true);
-                        Send(new NActors::IEventHandle(SelfId(), it->second->NodeActorId, new TEvPrivate::TEvFreeNodeSession(nodeId)));
+                        Send(NActors::IEventHandle::Create(SelfId(), it->second->NodeActorId, NActors::NewEvent<TEvPrivate::TEvFreeNodeSession>(nodeId)));
 #if !defined(NDEBUG)
                     } else if (failure == "loss") {
                         it->second->FailureLossSend++;
@@ -3063,7 +3063,7 @@ void TChannelServiceActor::Handle(NActors::NMon::TEvHttpInfo::TPtr& ev) {
                 response << "Location: /node/" << nodeId << "/actors/kqp_channels" << "\r\n";
                 response << "Connection: Keep-Alive\r\n";
                 response << "\r\n";
-                Send(ev->Sender, new NActors::NMon::TEvHttpInfoRes(response.Str(), 0, NActors::NMon::IEvHttpInfoRes::EContentType::Custom));
+                Send(ev->Sender, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(response.Str(), 0, NActors::NMon::IEvHttpInfoRes::EContentType::Custom));
                 return;
             }
         }
@@ -3447,7 +3447,7 @@ void TChannelServiceActor::Handle(NActors::NMon::TEvHttpInfo::TPtr& ev) {
             }
         }
     }
-    Send(ev->Sender, new NActors::NMon::TEvHttpInfoRes(str.Str()));
+    Send(ev->Sender, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(str.Str()));
 }
 
 void TNodeSessionActor::Handle(NActors::TEvents::TEvPoison::TPtr&) {

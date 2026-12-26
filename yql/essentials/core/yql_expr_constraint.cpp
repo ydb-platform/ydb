@@ -28,7 +28,7 @@ namespace {
 bool NeedMultiConstraintInferenceFix(const TTypeAnnotationContext* types) {
     YQL_ENSURE(types);
     static const char Flag[] = "FixMultiConstraintInference";
-    return IsOptimizerEnabled<Flag>(*types) || !IsOptimizerDisabled<Flag>(*types);
+    return IsOptimizerEnabled<Flag>(*types) && !IsOptimizerDisabled<Flag>(*types);
 }
 
 TConstraintNode::TListType GetRecurringStateConstraints(const TExprNode& initialState) {
@@ -193,6 +193,7 @@ public:
         Functions_["Head"] = &TCallableConstraintTransformer::FromFirst<TEmptyConstraintNode, TVarIndexConstraintNode, TMultiConstraintNode>;
         Functions_["Last"] = &TCallableConstraintTransformer::FromFirst<TEmptyConstraintNode, TVarIndexConstraintNode, TMultiConstraintNode>;
         Functions_["Reverse"] = &TCallableConstraintTransformer::ReverseWrap;
+        Functions_["Uniq"] = &TCallableConstraintTransformer::FromFirst<TEmptyConstraintNode>;
         Functions_["Replicate"] = &TCallableConstraintTransformer::FromFirst<TVarIndexConstraintNode, TMultiConstraintNode>;
         Functions_["AddMember"] = &TCallableConstraintTransformer::AddMemberWrap;
         Functions_["RemoveMember"] = &TCallableConstraintTransformer::RemoveMemberWrap;
@@ -1183,9 +1184,19 @@ private:
         }
     }
 
+    static const TConstraintSet* GetMappedInputConstraints(const TMultiConstraintNode& multi, ui32 source) {
+        // A constant branch is reachable but inherits no constraints from an input alternative.
+        if (source == Max<ui32>()) {
+            static const TConstraintSet Unconstrained;
+            return &Unconstrained;
+        }
+        return multi.GetItem(source);
+    }
+
     template <bool Ordered, bool Flat, bool WideInput = false, bool WideOutput = false>
     TStatus MapWrap(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) const {
-        auto argConstraints = GetConstraintsForInputArgument<Ordered, WideInput>(*input, ctx);
+        const auto inputMulti = input->Head().GetConstraint<TMultiConstraintNode>();
+        auto argConstraints = GetConstraintsForInputArgument<Ordered, WideInput>(*input, ctx, inputMulti);
 
         if constexpr (Ordered && !(Flat || WideInput || WideOutput)) {
             // TODO: is temporary crutch for MapNext.
@@ -1212,7 +1223,7 @@ private:
         if (const auto varIndex = input->Head().GetConstraint<TVarIndexConstraintNode>()) {
             if (multiInput) {
                 if (lambdaVarIndex) {
-                    if (const auto outVarIndex = GetVarIndexOverVarIndexConstraint(*varIndex, *lambdaVarIndex, ctx)) {
+                    if (const auto outVarIndex = GetVarIndexOverVarIndexConstraint(*varIndex, lambdaVarIndex->GetIndexMapping(), ctx)) {
                         input->AddConstraint(outVarIndex);
                     }
                 }
@@ -1235,7 +1246,6 @@ private:
         }
 
         const bool fixMultiInference = NeedMultiConstraintInferenceFix(&Types_);
-        const auto inputMulti = input->Head().GetConstraint<TMultiConstraintNode>();
         if (lambdaMulti && !input->Head().GetConstraint<TEmptyConstraintNode>()) {
             TMultiConstraintNode::TMapType remappedItems;
             for (auto& item : lambdaMulti->GetItems()) {
@@ -1246,12 +1256,13 @@ private:
                     GetFromMapLambda<TPartOfSortedConstraintNode, Ordered>(input->Head(), item.second, remappedItems.back().second, singleItem, ctx);
                     GetFromMapLambda<TPartOfChoppedConstraintNode, Ordered>(input->Head(), item.second, remappedItems.back().second, singleItem, ctx);
                     GetFromMapLambda<TPartOfStreamingConstraintNode, Ordered>(input->Head(), item.second, remappedItems.back().second, singleItem, ctx);
-
-                    if (const auto empty = item.second.template GetConstraint<TEmptyConstraintNode>()) {
-                        remappedItems.pop_back();
-                    }
                 } else if (lambdaVarIndex && inputMulti) {
                     const auto range = lambdaVarIndex->GetIndexMapping().equal_range(item.first);
+                    // A constant branch can produce this alternative independently of the mapped inputs.
+                    if (std::any_of(range.first, range.second, [](const auto& mapping) { return mapping.second == Max<ui32>(); })) {
+                        PreserveStreamingProperty(input->Head(), remappedItems.back().second, ctx);
+                        continue;
+                    }
                     switch (std::distance(range.first, range.second)) {
                         case 0: // new index
                             PreserveStreamingProperty(input->Head(), remappedItems.back().second, ctx);
@@ -1263,28 +1274,20 @@ private:
                                 GetFromMapLambda<TPartOfSortedConstraintNode, Ordered>(*origConstr, item.second, remappedItems.back().second, singleItem, ctx);
                                 GetFromMapLambda<TPartOfChoppedConstraintNode, Ordered>(*origConstr, item.second, remappedItems.back().second, singleItem, ctx);
                                 GetFromMapLambda<TPartOfStreamingConstraintNode, Ordered>(*origConstr, item.second, remappedItems.back().second, singleItem, ctx);
-
-                                if (const auto empty = item.second.template GetConstraint<TEmptyConstraintNode>()) {
-                                    remappedItems.pop_back();
-                                }
                             } else {
-                                remappedItems.pop_back();
+                                PreserveStreamingProperty(input->Head(), remappedItems.back().second, ctx);
                             }
                             break;
                         default: // remapping many to one
                         {
-                            std::vector<const TConstraintSet*> nonEmpty;
+                            std::vector<const TConstraintSet*> reachable;
                             for (auto i = range.first; i != range.second; ++i) {
                                 if (auto origConstr = inputMulti->GetItem(i->second)) {
-                                    nonEmpty.push_back(origConstr);
+                                    reachable.push_back(origConstr);
                                 }
                             }
-                            EraseIf(nonEmpty, [](const TConstraintSet* c) { return !!c->GetConstraint<TEmptyConstraintNode>(); });
-
-                            if (nonEmpty.empty()) {
-                                remappedItems.back().second.AddConstraint(ctx.MakeConstraint<TEmptyConstraintNode>());
-                            } else if (nonEmpty.size() == 1) {
-                                remappedItems.back().second = *nonEmpty.front();
+                            if (reachable.size() == 1 && !reachable.front()->GetConstraint<TEmptyConstraintNode>()) {
+                                remappedItems.back().second = *reachable.front();
                             }
                             PreserveStreamingProperty(input->Head(), remappedItems.back().second, ctx);
                         }
@@ -1294,17 +1297,12 @@ private:
                     PreserveStreamingProperty(input->Head(), remappedItems.back().second, ctx);
                 }
             }
-            if (remappedItems) {
-                input->AddConstraint(ctx.MakeConstraint<TMultiConstraintNode>(std::move(remappedItems)));
-            }
+            input->AddConstraint(ctx.MakeConstraint<TMultiConstraintNode>(std::move(remappedItems)));
         } else if (inputMulti && lambdaVarIndex && !fixMultiInference) { // Many to one
             const auto range = lambdaVarIndex->GetIndexMapping().equal_range(0);
-            static const TConstraintSet DefConstr;
             std::vector<const TConstraintSet*> nonEmpty;
             for (auto i = range.first; i != range.second; ++i) {
-                if (i->second == Max<ui32>()) {
-                    nonEmpty.push_back(&DefConstr);
-                } else if (auto origConstr = inputMulti->GetItem(i->second)) {
+                if (auto origConstr = GetMappedInputConstraints(*inputMulti, i->second)) {
                     nonEmpty.push_back(origConstr);
                 }
             }
@@ -1445,7 +1443,15 @@ private:
 
     template <bool Union>
     TStatus MergeWrap(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) const {
-        if (auto sort = MakeCommonConstraint<TSortedConstraintNode>(input, 0, ctx)) {
+        // Only inputs that can contribute rows determine the merge order.
+        std::vector<const TConstraintSet*> sources;
+        sources.reserve(input->ChildrenSize());
+        for (const auto& child : input->Children()) {
+            if (!child->GetConstraint<TEmptyConstraintNode>()) {
+                sources.push_back(&child->GetConstraintSet());
+            }
+        }
+        if (auto sort = sources.empty() ? MakeCommonConstraint<TSortedConstraintNode>(input, 0, ctx) : TSortedConstraintNode::MakeCommon(sources, ctx)) {
             if (Union && input->ChildrenSize() > 1) {
                 // Check and exclude modified keys from final constraint
                 const auto resultItemType = input->GetTypeAnn()->Cast<TListExprType>()->GetItemType();
@@ -1599,7 +1605,7 @@ private:
         if (!streaming.empty()) {
             input->AddConstraint(ctx.MakeConstraint<TPartOfStreamingConstraintNode>(std::move(streaming)));
         }
-        if (const auto varIndex = TVarIndexConstraintNode::MakeCommon(structConstraints, ctx)) {
+        if (const auto varIndex = TVarIndexConstraintNode::MergeFields(structConstraints, ctx)) {
             input->AddConstraint(varIndex);
         }
 
@@ -1650,7 +1656,7 @@ private:
         if (!streaming.empty()) {
             input->AddConstraint(ctx.MakeConstraint<TPartOfStreamingConstraintNode>(std::move(streaming)));
         }
-        if (const auto varIndex = TVarIndexConstraintNode::MakeCommon(structConstraints, ctx)) {
+        if (const auto varIndex = TVarIndexConstraintNode::MergeFields(structConstraints, ctx)) {
             input->AddConstraint(varIndex);
         }
         if (NeedMultiConstraintInferenceFix(&Types_)) {
@@ -1754,7 +1760,7 @@ private:
         structConstraints.push_back(&addStructNode.GetConstraintSet());
         structConstraints.push_back(&extraFieldNode.GetConstraintSet());
 
-        if (const auto varIndex = TVarIndexConstraintNode::MakeCommon(structConstraints, ctx)) {
+        if (const auto varIndex = TVarIndexConstraintNode::MergeFields(structConstraints, ctx)) {
             input->AddConstraint(varIndex);
         }
         return TStatus::Ok;
@@ -1782,7 +1788,7 @@ private:
         ReplacePartOf<TPartOfDistinctConstraintNode>(input, ctx);
         ReplacePartOf<TPartOfStreamingConstraintNode>(input, ctx);
 
-        if (const auto varIndex = TVarIndexConstraintNode::MakeCommon(structConstraints, ctx)) {
+        if (const auto varIndex = TVarIndexConstraintNode::MergeFields(structConstraints, ctx)) {
             input->AddConstraint(varIndex);
         }
 
@@ -1801,51 +1807,36 @@ private:
         return CommonFromChildren<1, TVarIndexConstraintNode, TMultiConstraintNode>(input, output, ctx);
     }
 
+    template <class TKey>
+    static void AddWideArgumentConstraints(TSmallVec<TConstraintNode::TListType>& args, TExprContext& ctx, const TKey* key,
+                                           const TPartOfConstraintNode<TKey>* partial = nullptr) {
+        using TPart = TPartOfConstraintNode<TKey>;
+        if (const auto mapping = TPart::GetCommonMapping(key, partial); !mapping.empty()) {
+            for (ui32 i = 0; i < args.size(); ++i) {
+                if (auto field = TPart::ExtractField(mapping, ctx.GetIndexAsString(i)); !field.empty()) {
+                    args[i].emplace_back(ctx.MakeConstraint<TPart>(std::move(field)));
+                }
+            }
+        }
+    }
+
     template <bool Ordered, bool WideInput, bool WithUnique = true>
-    static TSmallVec<TConstraintNode::TListType> GetConstraintsForInputArgument(const TExprNode& node, TExprContext& ctx) {
+    static TSmallVec<TConstraintNode::TListType> GetConstraintsForInputArgument(const TExprNode& node, TExprContext& ctx, const TMultiConstraintNode* alternatives = nullptr) {
         TSmallVec<TConstraintNode::TListType> argsConstraints(WideInput ? node.Child(1U)->Head().ChildrenSize() : 1U);
         if constexpr (WideInput) {
+            const auto& source = node.Head();
+            const auto addKey = [&]<class TKey>(const TKey* key) {
+                AddWideArgumentConstraints(argsConstraints, ctx, GetDetailed(key, *source.GetTypeAnn(), ctx), source.GetConstraint<TPartOfConstraintNode<TKey>>());
+            };
             if constexpr (Ordered) {
-                if (const auto& mapping = TPartOfSortedConstraintNode::GetCommonMapping(node.Head().GetConstraint<TSortedConstraintNode>(), node.Head().GetConstraint<TPartOfSortedConstraintNode>()); !mapping.empty()) {
-                    for (ui32 i = 0U; i < argsConstraints.size(); ++i) {
-                        if (auto extracted = TPartOfSortedConstraintNode::ExtractField(mapping, ctx.GetIndexAsString(i)); !extracted.empty()) {
-                            argsConstraints[i].emplace_back(ctx.MakeConstraint<TPartOfSortedConstraintNode>(std::move(extracted)));
-                        }
-                    }
-                }
-                if (const auto& mapping = TPartOfChoppedConstraintNode::GetCommonMapping(node.Head().GetConstraint<TChoppedConstraintNode>(), node.Head().GetConstraint<TPartOfChoppedConstraintNode>()); !mapping.empty()) {
-                    for (ui32 i = 0U; i < argsConstraints.size(); ++i) {
-                        if (auto extracted = TPartOfChoppedConstraintNode::ExtractField(mapping, ctx.GetIndexAsString(i)); !extracted.empty()) {
-                            argsConstraints[i].emplace_back(ctx.MakeConstraint<TPartOfChoppedConstraintNode>(std::move(extracted)));
-                        }
-                    }
-                }
+                addKey(source.GetConstraint<TSortedConstraintNode>());
+                addKey(source.GetConstraint<TChoppedConstraintNode>());
             }
-
             if constexpr (WithUnique) {
-                if (const auto& mapping = TPartOfUniqueConstraintNode::GetCommonMapping(node.Head().GetConstraint<TUniqueConstraintNode>(), node.Head().GetConstraint<TPartOfUniqueConstraintNode>()); !mapping.empty()) {
-                    for (ui32 i = 0U; i < argsConstraints.size(); ++i) {
-                        if (auto extracted = TPartOfUniqueConstraintNode::ExtractField(mapping, ctx.GetIndexAsString(i)); !extracted.empty()) {
-                            argsConstraints[i].emplace_back(ctx.MakeConstraint<TPartOfUniqueConstraintNode>(std::move(extracted)));
-                        }
-                    }
-                }
-
-                if (const auto& mapping = TPartOfDistinctConstraintNode::GetCommonMapping(node.Head().GetConstraint<TDistinctConstraintNode>(), node.Head().GetConstraint<TPartOfDistinctConstraintNode>()); !mapping.empty()) {
-                    for (ui32 i = 0U; i < argsConstraints.size(); ++i) {
-                        if (auto extracted = TPartOfDistinctConstraintNode::ExtractField(mapping, ctx.GetIndexAsString(i)); !extracted.empty()) {
-                            argsConstraints[i].emplace_back(ctx.MakeConstraint<TPartOfDistinctConstraintNode>(std::move(extracted)));
-                        }
-                    }
-                }
+                addKey(source.GetConstraint<TUniqueConstraintNode>());
+                addKey(source.GetConstraint<TDistinctConstraintNode>());
             }
-            if (const auto& mapping = TPartOfStreamingConstraintNode::GetCommonMapping(node.Head().GetConstraint<TStreamingConstraintNode>(), node.Head().GetConstraint<TPartOfStreamingConstraintNode>()); !mapping.empty()) {
-                for (ui32 i = 0U; i < argsConstraints.size(); ++i) {
-                    if (auto extracted = TPartOfStreamingConstraintNode::ExtractField(mapping, ctx.GetIndexAsString(i)); !extracted.empty()) {
-                        argsConstraints[i].emplace_back(ctx.MakeConstraint<TPartOfStreamingConstraintNode>(std::move(extracted)));
-                    }
-                }
-            }
+            AddWideArgumentConstraints(argsConstraints, ctx, source.GetConstraint<TStreamingConstraintNode>(), source.GetConstraint<TPartOfStreamingConstraintNode>());
         } else {
             if (const auto inItemType = GetSeqItemType(node.Head().GetTypeAnn())) {
                 if (inItemType->GetKind() == ETypeAnnotationKind::Variant) {
@@ -1855,6 +1846,10 @@ private:
                         TMultiConstraintNode::TMapType multiItems;
                         multiItems.reserve(tupleType->GetSize());
                         for (size_t i = 0; i < tupleType->GetSize(); ++i) {
+                            // Visit must know which branches can run before their results are combined.
+                            if (alternatives && !alternatives->GetItem(i)) {
+                                continue;
+                            }
                             multiItems.emplace_back(i, TConstraintSet{});
                             if constexpr (WithUnique) {
                                 const auto inputMulti = node.Head().GetConstraint<TMultiConstraintNode>();
@@ -2128,6 +2123,11 @@ private:
                 if (inputVarIndex) {
                     if (auto varIndex = lambda->GetConstraint<TVarIndexConstraintNode>()) {
                         for (auto& item : varIndex->GetIndexMapping()) {
+                            // Max<ui32>() marks a constant branch with no source input, so only the output index shifts.
+                            if (item.second == Max<ui32>()) {
+                                remapItems.emplace_back(outIndexOffset + item.first, item.second);
+                                continue;
+                            }
                             YQL_ENSURE(item.second < input->Child(i)->ChildrenSize());
                             const auto srcIndex = FromString<size_t>(input->Child(i)->Child(item.second)->Content());
                             remapItems.push_back(std::make_pair(outIndexOffset + item.first, srcIndex));
@@ -2168,16 +2168,8 @@ private:
             }
 
             if (inputVarIndex && !remapItems.empty()) {
-                TVarIndexConstraintNode::TMapType result;
-                for (auto& item : remapItems) {
-                    auto range = inputVarIndex->GetIndexMapping().equal_range(item.second);
-                    for (auto it = range.first; it != range.second; ++it) {
-                        result.push_back(std::make_pair(item.first, it->second));
-                    }
-                }
-                if (!result.empty()) {
-                    ::Sort(result);
-                    input->AddConstraint(ctx.MakeConstraint<TVarIndexConstraintNode>(std::move(result)));
+                if (const auto outVarIndex = GetVarIndexOverVarIndexConstraint(*inputVarIndex, remapItems, ctx)) {
+                    input->AddConstraint(outVarIndex);
                 }
             }
 
@@ -2364,7 +2356,8 @@ private:
 
         const auto underlyingType = inputType->Cast<TVariantExprType>()->GetUnderlyingType();
         if (underlyingType->GetKind() == ETypeAnnotationKind::Tuple) {
-            if (auto multi = input->Head().GetConstraint<TMultiConstraintNode>()) {
+            const auto* multi = input->Head().GetConstraint<TMultiConstraintNode>();
+            if (multi) {
                 std::vector<TMultiConstraintNode::TMapType::value_type> nonEmpty;
                 std::copy_if(multi->GetItems().begin(), multi->GetItems().end(), std::back_inserter(nonEmpty),
                              [](const TMultiConstraintNode::TMapType::value_type& v) {
@@ -2379,8 +2372,10 @@ private:
             }
             if (auto varIndex = input->Head().GetConstraint<TVarIndexConstraintNode>()) {
                 TVarIndexConstraintNode::TMapType varIndexItems;
-                for (auto& item : varIndex->GetIndexMapping()) {
-                    varIndexItems.push_back(std::make_pair(0, item.second));
+                for (const auto& [index, source] : varIndex->GetIndexMapping()) {
+                    if (!multi || multi->GetItem(index)) {
+                        varIndexItems.emplace_back(0, source);
+                    }
                 }
                 if (!varIndexItems.empty()) {
                     ::SortUnique(varIndexItems);
@@ -2395,7 +2390,7 @@ private:
         if (input->GetTypeAnn()->Cast<TVariantExprType>()->GetUnderlyingType()->GetKind() == ETypeAnnotationKind::Tuple) {
             const auto index = FromString<ui32>(input->Child(1)->Content());
             TConstraintSet target;
-            CopyExcept(target, input->Head().GetConstraintSet(), TVarIndexConstraintNode::Name());
+            CopyExcept(target, input->Head().GetConstraintSet(), {TVarIndexConstraintNode::Name(), TEmptyConstraintNode::Name()});
             input->AddConstraint(ctx.MakeConstraint<TMultiConstraintNode>(index, target));
             if (auto varIndex = input->Head().GetConstraint<TVarIndexConstraintNode>()) {
                 TVarIndexConstraintNode::TMapType filteredItems;
@@ -2416,7 +2411,7 @@ private:
 
         if (auto underlyingType = type->Cast<TVariantExprType>()->GetUnderlyingType(); underlyingType->GetKind() == ETypeAnnotationKind::Tuple) {
             TConstraintSet target;
-            CopyExcept(target, input->Head().GetConstraintSet(), TVarIndexConstraintNode::Name());
+            CopyExcept(target, input->Head().GetConstraintSet(), {TVarIndexConstraintNode::Name(), TEmptyConstraintNode::Name()});
             TMultiConstraintNode::TMapType items;
             for (ui32 i = 0; i < underlyingType->Cast<TTupleExprType>()->GetSize(); ++i) {
                 items.emplace_back(i, target);
@@ -2998,36 +2993,43 @@ private:
     }
 
     template <bool Wide>
-    static TPartOfConstraintBase::TSetType GetSimpleKeys(const TExprNode& node, const TExprNode::TChildrenType& args, TExprContext& ctx) {
+    static TPartOfConstraintBase::TSetType GetSimpleKeys(const TExprNode& body, const TExprNode::TChildrenType& args, TExprContext& ctx) {
         TPartOfConstraintBase::TSetType keys;
-        if (node.IsCallable("AggrNotEquals")) {
-            const TExprNode& body = node.Head().IsCallable("StablePickle") ? node.Head() : node;
-            if (body.Head().IsList() && body.Tail().IsList() && body.Head().ChildrenSize() == body.Tail().ChildrenSize()) {
-                keys.reserve(body.Tail().ChildrenSize());
-                for (auto i = 0U; i < body.Head().ChildrenSize(); ++i) {
-                    if (auto l = GetPathToKey(*body.Head().Child(i), args), r = GetPathToKey(*body.Tail().Child(i), args); l && r && *l == *r) {
-                        if constexpr (Wide) {
-                            auto path = r->first;
-                            path.emplace_front(ctx.GetIndexAsString(r->second));
-                        } else {
-                            YQL_ENSURE(l->second == 0U, "Unexpected arg index: " << l->second);
-                            keys.insert_unique(l->first);
-                        }
+        if (body.IsCallable("AggrNotEquals")) {
+            const bool packed = body.Head().IsCallable("StablePickle") && body.Tail().IsCallable("StablePickle");
+            const auto& left = packed ? body.Head().Head() : body.Head();
+            const auto& right = packed ? body.Tail().Head() : body.Tail();
+            const auto addKey = [&](const TExprNode& lhs, const TExprNode& rhs) {
+                const bool packedField = lhs.IsCallable("StablePickle") && rhs.IsCallable("StablePickle");
+                auto path = GetPathToKey<true>(packedField ? lhs.Head() : lhs, args);
+                if (!path || path != GetPathToKey<true>(packedField ? rhs.Head() : rhs, args)) {
+                    return false;
+                }
+                if constexpr (Wide) {
+                    path->first.emplace_front(ctx.GetIndexAsString(path->second));
+                } else {
+                    YQL_ENSURE(path->second == 0U, "Unexpected arg index: " << path->second);
+                }
+                keys.insert_unique(std::move(path->first));
+                return true;
+            };
+            if (left.IsList() && right.IsList() && left.ChildrenSize() == right.ChildrenSize()) {
+                keys.reserve(left.ChildrenSize());
+                for (auto i = 0U; i < left.ChildrenSize(); ++i) {
+                    if (!addKey(*left.Child(i), *right.Child(i))) {
+                        return {};
                     }
                 }
-            } else if (auto l = GetPathToKey(body.Head(), args), r = GetPathToKey(body.Tail(), args); l && r && *l == *r) {
-                if constexpr (Wide) {
-                    auto path = l->first;
-                    path.emplace_front(ctx.GetIndexAsString(l->second));
-                } else {
-                    YQL_ENSURE(r->second == 0U, "Unexpected arg index: " << r->second);
-                    keys.insert_unique(r->first);
-                }
+            } else if (!addKey(left, right)) {
+                return {};
             }
-        } else if (node.IsCallable("Or")) {
-            keys.reserve(node.ChildrenSize());
-            for (auto i = 0U; i < node.ChildrenSize(); ++i) {
-                const auto& part = GetSimpleKeys<Wide>(*node.Child(i), args, ctx);
+        } else if (body.IsCallable("Or")) {
+            keys.reserve(body.ChildrenSize());
+            for (auto i = 0U; i < body.ChildrenSize(); ++i) {
+                const auto& part = GetSimpleKeys<Wide>(*body.Child(i), args, ctx);
+                if (part.empty()) {
+                    return {};
+                }
                 keys.insert_unique(part.cbegin(), part.cend());
             }
         }
@@ -3083,21 +3085,72 @@ private:
         return FromFirst<TEmptyConstraintNode>(input, output, ctx);
     }
 
-    template <class TConstraint, bool Wide>
-    static void GetCommonFromBothLambdas(const TExprNode::TPtr& input, const typename TConstraint::TMainConstraint* original, TExprContext& ctx) {
-        if (original) {
-            if (const auto initPart = GetConstraintFromLambda<TConstraint, Wide>(*input->Child(1), ctx)) {
-                if (const auto init = TConstraint::MakeComplete(ctx, initPart->GetColumnMapping(), original)) {
-                    if (const auto updatePart = GetConstraintFromLambda<TConstraint, Wide>(input->Tail(), ctx)) {
-                        if (const auto update = TConstraint::MakeComplete(ctx, updatePart->GetColumnMapping(), original)) {
-                            if (const auto common = init->MakeCommon(update, ctx)) {
-                                input->AddConstraint(common->GetSimplifiedForType(*input->GetTypeAnn(), ctx));
-                            }
-                        }
-                    }
+    // PartOf tracks source paths even through encodings such as ToString and
+    // ToBytes. Require the same projection and encoding on both rows.
+    static bool MatchesInput(const TExprNode& init, const TExprNode& update, const TExprNode* first, const TExprNode* next) {
+        while (first->IsCallable() && next->IsCallable(first->Content())) {
+            if (first->IsCallable({"Member", "Nth"})) {
+                if (first->Tail().Content() != next->Tail().Content()) {
+                    return false;
                 }
+            } else if (first->ChildrenSize() != 1 || next->ChildrenSize() != 1) {
+                return false;
             }
+            first = &first->Head();
+            next = &next->Head();
         }
+        if (!first->IsArgument()) {
+            return false;
+        }
+        const auto i = first->GetArgIndex();
+        return i < init.Head().ChildrenSize() && init.Head().Child(i) == first && update.Head().Child(i) == next;
+    }
+
+    template <class TConstraint, bool Wide>
+    static bool GetCommonFromBothLambdas(const TExprNode::TPtr& input, const typename TConstraint::TMainConstraint* original, TExprContext& ctx,
+                                         const TPartOfConstraintBase::TPathFilter& filter = {}) {
+        if (!original) {
+            return false;
+        }
+        const auto* init = GetConstraintFromLambda<TConstraint, Wide>(*input->Child(1), ctx);
+        const auto* update = GetConstraintFromLambda<TConstraint, Wide>(input->Tail(), ctx);
+        if (!init || !update) {
+            return false;
+        }
+        if constexpr (std::is_same_v<TConstraint, TPartOfStreamingConstraintNode>) {
+            // Different input aliases can carry the same event time. Intersect
+            // the output paths after each lambda has projected those aliases.
+            const auto* first = TConstraint::MakeComplete(ctx, init, original);
+            const auto* next = TConstraint::MakeComplete(ctx, update, original);
+            if (!first || !next) {
+                return false;
+            }
+            input->AddConstraint(first->MakeCommon(next, ctx)->GetSimplifiedForType(*input->GetTypeAnn(), ctx));
+            return true;
+        }
+
+        const auto first = init->GetColumnMapping().find(original);
+        const auto next = update->GetColumnMapping().find(original);
+        if (first == init->GetColumnMapping().end() || next == update->GetColumnMapping().end()) {
+            return false;
+        }
+
+        // Swapping columns preserves the output key set, so intersect pairs
+        // of input and output paths before completing the key.
+        typename TConstraint::TMapType mapping;
+        auto& common = mapping[original];
+        std::ranges::set_intersection(first->second, next->second, std::back_inserter(common));
+        if (filter) {
+            EraseIf(common, [&](const auto& pair) { return !filter(pair.first); });
+        }
+        if (common.empty()) {
+            return false;
+        }
+        if (const auto* complete = TConstraint::MakeComplete(ctx, mapping, original)) {
+            input->AddConstraint(complete->GetSimplifiedForType(*input->GetTypeAnn(), ctx));
+            return true;
+        }
+        return false;
     }
 
     template <bool Wide>
@@ -3110,7 +3163,31 @@ private:
         const TDistinctConstraintNode* distinct = nullptr;
         const auto sorted = input->Head().GetConstraint<TSortedConstraintNode>();
         const auto chopped = input->Head().GetConstraint<TChoppedConstraintNode>();
-        if (sorted || chopped) {
+        TPartOfConstraintBase::TPathFilter stable;
+        // FuseInitLambda analyzes the switch using the initial state. If an update
+        // changes a field the switch reads, it can split a run of equal keys
+        // into multiple groups, invalidating Unique and Distinct.
+        bool stableSwitch = true;
+        if constexpr (Wide) {
+            if (sorted || chopped) {
+                const auto& update = input->Tail();
+                const auto width = initLambda->Head().ChildrenSize();
+                TNodeSet changed;
+                for (ui32 i = 0; i + 1 < initLambda->ChildrenSize(); ++i) {
+                    const auto* value = update.Child(i + 1);
+                    if (value != update.Head().Child(width + i) && !MatchesInput(*initLambda, update, initLambda->Child(i + 1), value)) {
+                        changed.insert(switchLambda->Head().Child(width + i));
+                    }
+                }
+                if (!changed.empty()) {
+                    stableSwitch = !FindNode(switchLambda->TailPtr(), [&](const TExprNode::TPtr& node) { return changed.contains(node.Get()); });
+                    stable = [changed = std::move(changed), args = switchLambda->HeadPtr(), width](const auto& path) {
+                        return !changed.contains(args->Child(width + ::FromString<ui32>(path.front())));
+                    };
+                }
+            }
+        }
+        if (stableSwitch && (sorted || chopped)) {
             if (const auto& keys = GetSimpleKeys<Wide>(*FuseInitLambda(*initLambda, *switchLambda, ctx), ctx); !keys.empty()) {
                 if (sorted && (sorted->StartsWith(keys) || sorted->GetSimplifiedForType(*input->Head().GetTypeAnn(), ctx)->StartsWith(keys)) ||
                     chopped && (chopped->Equals(keys) || chopped->GetSimplifiedForType(*input->Head().GetTypeAnn(), ctx)->Equals(keys))) {
@@ -3122,21 +3199,8 @@ private:
                     unique = ctx.MakeConstraint<TUniqueConstraintNode>(TUniqueConstraintNode::TContentType{sets})->GetComplicatedForType(*input->Head().GetTypeAnn(), ctx);
                     distinct = ctx.MakeConstraint<TDistinctConstraintNode>(TDistinctConstraintNode::TContentType{sets})->GetComplicatedForType(*input->Head().GetTypeAnn(), ctx);
                     if constexpr (Wide) {
-                        if (const auto& mapping = TPartOfUniqueConstraintNode::GetCommonMapping(unique); !mapping.empty()) {
-                            for (ui32 i = 0U; i < argsConstraints.size(); ++i) {
-                                if (auto extracted = TPartOfUniqueConstraintNode::ExtractField(mapping, ctx.GetIndexAsString(i)); !extracted.empty()) {
-                                    argsConstraints[i].emplace_back(ctx.MakeConstraint<TPartOfUniqueConstraintNode>(std::move(extracted)));
-                                }
-                            }
-                        }
-
-                        if (const auto& mapping = TPartOfDistinctConstraintNode::GetCommonMapping(distinct); !mapping.empty()) {
-                            for (ui32 i = 0U; i < argsConstraints.size(); ++i) {
-                                if (auto extracted = TPartOfDistinctConstraintNode::ExtractField(mapping, ctx.GetIndexAsString(i)); !extracted.empty()) {
-                                    argsConstraints[i].emplace_back(ctx.MakeConstraint<TPartOfDistinctConstraintNode>(std::move(extracted)));
-                                }
-                            }
-                        }
+                        AddWideArgumentConstraints(argsConstraints, ctx, unique);
+                        AddWideArgumentConstraints(argsConstraints, ctx, distinct);
                     } else {
                         argsConstraints.front().emplace_back(ctx.MakeConstraint<TPartOfUniqueConstraintNode>(TPartOfUniqueConstraintNode::GetCommonMapping(unique)));
                         argsConstraints.front().emplace_back(ctx.MakeConstraint<TPartOfDistinctConstraintNode>(TPartOfDistinctConstraintNode::GetCommonMapping(distinct)));
@@ -3160,28 +3224,9 @@ private:
             return status;
         }
 
-        GetCommonFromBothLambdas<TPartOfUniqueConstraintNode, Wide>(input, unique, ctx);
-        GetCommonFromBothLambdas<TPartOfDistinctConstraintNode, Wide>(input, distinct, ctx);
+        GetCommonFromBothLambdas<TPartOfUniqueConstraintNode, Wide>(input, unique, ctx, stable);
+        GetCommonFromBothLambdas<TPartOfDistinctConstraintNode, Wide>(input, distinct, ctx, stable);
         return FromFirst<TEmptyConstraintNode>(input, output, ctx);
-    }
-
-    template <class TConstraint, bool Wide>
-    static bool GetCommonFromBothLambdas(const TExprNode::TPtr& input, TExprContext& ctx) {
-        if (const auto original = input->Head().GetConstraint<typename TConstraint::TMainConstraint>()) {
-            if (const auto initPart = GetConstraintFromLambda<TConstraint, Wide>(*input->Child(1), ctx)) {
-                if (const auto init = TConstraint::MakeComplete(ctx, initPart->GetColumnMapping(), original)) {
-                    if (const auto updatePart = GetConstraintFromLambda<TConstraint, Wide>(input->Tail(), ctx)) {
-                        if (const auto update = TConstraint::MakeComplete(ctx, updatePart->GetColumnMapping(), original)) {
-                            if (const auto common = init->MakeCommon(update, ctx)) {
-                                input->AddConstraint(common->GetSimplifiedForType(*input->GetTypeAnn(), ctx));
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return false;
     }
 
     template <bool Wide>
@@ -3194,19 +3239,71 @@ private:
         const auto initLambda = input->Child(1);
         argsConstraints.reserve(argsConstraints.size() + initLambda->ChildrenSize() - 1U);
         for (ui32 i = 1U; i < initLambda->ChildrenSize(); ++i) {
-            argsConstraints.emplace_back(GetRecurringStateConstraints(*initLambda->Child(i)));
+            auto& stateConstraints = argsConstraints.emplace_back(GetRecurringStateConstraints(*initLambda->Child(i)));
+            // A key carried from an earlier row can repeat or arrive out of order.
+            std::erase_if(stateConstraints, [](const TConstraintNode* constraint) {
+                const auto name = constraint->GetName();
+                return name == TPartOfSortedConstraintNode::Name() ||
+                       name == TPartOfChoppedConstraintNode::Name() ||
+                       name == TPartOfUniqueConstraintNode::Name() ||
+                       name == TPartOfDistinctConstraintNode::Name();
+            });
         }
 
         if (const auto status = UpdateLambdaConstraints(input->ChildRef(2), ctx, argsConstraints); status != TStatus::Ok) {
             return status;
         }
 
-        GetCommonFromBothLambdas<TPartOfSortedConstraintNode, Wide>(input, ctx);
-        GetCommonFromBothLambdas<TPartOfChoppedConstraintNode, Wide>(input, ctx);
-        GetCommonFromBothLambdas<TPartOfUniqueConstraintNode, Wide>(input, ctx);
-        GetCommonFromBothLambdas<TPartOfDistinctConstraintNode, Wide>(input, ctx);
-        const auto restored = GetCommonFromBothLambdas<TPartOfStreamingConstraintNode, Wide>(input, ctx);
-        if (input->Head().GetConstraint<TStreamingConstraintNode>() && !restored) {
+        const auto& update = input->Tail();
+        const TPartOfConstraintBase::TPathFilter sameValue = [&](const auto& path) {
+            // Child 0 holds the arguments. For wide lambdas the first path
+            // component selects a result column, starting at child 1.
+            auto it = path.begin();
+            ui32 index = 1;
+            if constexpr (Wide) {
+                YQL_ENSURE(it != path.end());
+                index += ::FromString<ui32>(*it++);
+            }
+            // Either lambda may forward a row or rebuild part of it.
+            const auto project = [&](const TExprNode* value) {
+                auto field = it;
+                for (; field != path.end(); ++field) {
+                    if (value->IsList()) {
+                        value = value->Child(::FromString<ui32>(*field));
+                    } else if (value->IsCallable("AsStruct")) {
+                        const auto member = GetSetting(*value, *field);
+                        YQL_ENSURE(member);
+                        value = &member->Tail();
+                    } else {
+                        break;
+                    }
+                }
+                return std::pair{value, field};
+            };
+            auto [first, firstEnd] = project(initLambda->Child(index));
+            auto [next, nextEnd] = project(update.Child(index));
+
+            // A rebuilt field must explicitly select the path that is implicit
+            // in the forwarded value. Peel those selectors from outside in.
+            auto& rebuilt = firstEnd > nextEnd ? first : next;
+            const auto [begin, end] = std::minmax(firstEnd, nextEnd);
+            for (auto pos = end; pos != begin;) {
+                --pos;
+                if (!rebuilt->IsCallable({"Member", "Nth"}) || rebuilt->Tail().Content() != *pos) {
+                    return false;
+                }
+                rebuilt = &rebuilt->Head();
+            }
+            return MatchesInput(*initLambda, update, first, next);
+        };
+        const auto& source = input->Head();
+        const auto& type = *source.GetTypeAnn();
+        GetCommonFromBothLambdas<TPartOfSortedConstraintNode, Wide>(input, GetDetailed(source.GetConstraint<TSortedConstraintNode>(), type, ctx), ctx, sameValue);
+        GetCommonFromBothLambdas<TPartOfChoppedConstraintNode, Wide>(input, GetDetailed(source.GetConstraint<TChoppedConstraintNode>(), type, ctx), ctx, sameValue);
+        GetCommonFromBothLambdas<TPartOfUniqueConstraintNode, Wide>(input, GetDetailed(source.GetConstraint<TUniqueConstraintNode>(), type, ctx), ctx, sameValue);
+        GetCommonFromBothLambdas<TPartOfDistinctConstraintNode, Wide>(input, GetDetailed(source.GetConstraint<TDistinctConstraintNode>(), type, ctx), ctx, sameValue);
+        const auto* streaming = input->Head().GetConstraint<TStreamingConstraintNode>();
+        if (streaming && !GetCommonFromBothLambdas<TPartOfStreamingConstraintNode, Wide>(input, streaming, ctx)) {
             input->AddConstraint(ctx.MakeConstraint<TStreamingConstraintNode>());
         }
         return FromFirst<TEmptyConstraintNode>(input, output, ctx);
@@ -3330,7 +3427,7 @@ private:
         if (const auto varIndex = input->Head().template GetConstraint<TVarIndexConstraintNode>()) {
             if (multiInput) {
                 if (lambdaVarIndex) {
-                    if (auto outVarIndex = GetVarIndexOverVarIndexConstraint(*varIndex, *lambdaVarIndex, ctx)) {
+                    if (auto outVarIndex = GetVarIndexOverVarIndexConstraint(*varIndex, lambdaVarIndex->GetIndexMapping(), ctx)) {
                         input->AddConstraint(outVarIndex);
                     }
                 }
@@ -3373,7 +3470,7 @@ private:
                         case 0: // new index
                             break;
                         case 1: // remapping 1 to 1
-                            if (auto origConstr = multi->GetItem(range.first->second)) {
+                            if (GetMappedInputConstraints(*multi, range.first->second)) {
                                 if (const auto empty = item.second.template GetConstraint<TEmptyConstraintNode>()) {
                                     remappedItems.pop_back();
                                 } else {
@@ -3392,7 +3489,7 @@ private:
                         {
                             std::vector<const TConstraintSet*> nonEmpty;
                             for (auto i = range.first; i != range.second; ++i) {
-                                if (auto origConstr = multi->GetItem(i->second)) {
+                                if (auto origConstr = GetMappedInputConstraints(*multi, i->second)) {
                                     nonEmpty.push_back(origConstr);
                                 }
                             }
@@ -3416,7 +3513,7 @@ private:
             const auto range = lambdaVarIndex->GetIndexMapping().equal_range(0);
             std::vector<const TConstraintSet*> nonEmpty;
             for (auto i = range.first; i != range.second; ++i) {
-                if (auto origConstr = multi->GetItem(i->second)) {
+                if (auto origConstr = GetMappedInputConstraints(*multi, i->second)) {
                     nonEmpty.push_back(origConstr);
                 }
             }
@@ -3709,16 +3806,21 @@ private:
     }
 
     static const TVarIndexConstraintNode* GetVarIndexOverVarIndexConstraint(const TVarIndexConstraintNode& inputVarIndex,
-                                                                            const TVarIndexConstraintNode& varIndex, TExprContext& ctx)
+                                                                            const TVarIndexConstraintNode::TMapType& mapping, TExprContext& ctx)
     {
         TVarIndexConstraintNode::TMapType result;
-        for (auto& item : varIndex.GetIndexMapping()) {
+        for (const auto& item : mapping) {
+            if (item.second == Max<ui32>()) {
+                result.push_back(item);
+                continue;
+            }
             auto range = inputVarIndex.GetIndexMapping().equal_range(item.second);
             for (auto it = range.first; it != range.second; ++it) {
                 result.push_back(std::make_pair(item.first, it->second));
             }
         }
         if (!result.empty()) {
+            ::Sort(result);
             return ctx.MakeConstraint<TVarIndexConstraintNode>(std::move(result));
         }
         return nullptr;
@@ -3818,7 +3920,7 @@ TCallableConstraintTransformer::TCallableConstraintTransformer::GetConstraintFro
         structConstraints.push_back(&lambda.Child(i)->GetConstraintSet());
     }
 
-    return TVarIndexConstraintNode::MakeCommon(structConstraints, ctx);
+    return TVarIndexConstraintNode::MergeFields(structConstraints, ctx);
 }
 
 template <class TConstraint>

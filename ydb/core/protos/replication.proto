@@ -202,8 +202,13 @@ message TReplicationConfig {
         // Topics under the roots follow too. Set with Enabled when EnableTopicReplication is on.
         optional bool FollowTopics = 2;
     }
-    // 14 and 15 are claimed by the seeded-bootstrap and link plans.
+    // 15 is claimed by the link plan.
     optional TSchemaSync SchemaSync = 16;
+
+    // Replication creates and owns this source consumer (in the source topic
+    // or a table's CDC stream). If omitted, use the target's default name.
+    // Immutable after CREATE.
+    optional string ConsumerName = 14;
 
     reserved 6; // InitialSync
 }
@@ -389,6 +394,12 @@ message TSchemaSyncState {
         optional EObjectKind Kind = 6;
     }
 
+    message TNotReplicatedObject {
+        optional string SrcPath = 1;
+        optional string Reason = 2;
+        optional bool Topic = 3; // the controller's local db only
+    }
+
     optional bool Enabled = 1;
     optional bool InitialRoundDone = 2;
     optional google.protobuf.Timestamp LastRoundTime = 3;
@@ -396,10 +407,10 @@ message TSchemaSyncState {
     optional uint64 Version = 5;
     optional string RoundIssue = 6;
     optional uint32 ObjectCount = 7;
-    // Objects that are not active, with their reasons.
+    // Objects (catalog rows) that are not active, and active ones kept at DONE, with their issues.
     repeated TObject Objects = 8;
-    // Paths seen in scope and not replicated: other kinds, nested databases, indexes of kinds not followed.
-    repeated string NotReplicated = 9;
+    // Objects in scope that are not replicated, identified by source path, with reasons: other kinds, nested databases, indexes of kinds not followed.
+    repeated TNotReplicatedObject NotReplicatedObjects = 10;
 }
 
 message TControllerIdentity {

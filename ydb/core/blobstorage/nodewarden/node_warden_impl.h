@@ -114,6 +114,11 @@ namespace NKikimr::NStorage {
         const std::shared_ptr<TLifetimeToken> LifetimeToken = std::make_shared<TLifetimeToken>();
         ui32 RefCount = 0;
         std::array<TActorId, 2> ConfigVoteActors;
+        struct TVoterRecovery {
+            TActorId PDiskActor;
+            ui64 Generation = 0;
+        };
+        TVoterRecovery VoterRecovery;
         bool Temporary = false;
         TMonotonic TemporaryIdleDeadline;
         ui64 StopCookie = 0;
@@ -188,8 +193,10 @@ namespace NKikimr::NStorage {
         ui32 AvailDomainId;
         std::optional<TString> InstanceId; // instance ID of BS_CONTROLLER running this node
         TActorId PipeClientId;
+        ui64 RegisterNodeCookie = 0;
         ui64 ControllerServiceSetGeneration = 0;
         ui64 LastConfirmedControllerServiceSetGeneration = 0;
+        bool RegisteredAtController = false; // BSC has confirmed registration over the current pipe
         bool ControllerServicesDropped = false; // BSC has to resend disk services this node had to ignore
 
         ui64 NextConfigCookie = 1;
@@ -245,6 +252,7 @@ namespace NKikimr::NStorage {
                 std::weak_ptr<TPDiskRecord::TLifetimeToken> PDiskLifetime;
                 std::optional<TString> ReadPath;
                 std::unique_ptr<IEventHandle> Forward;
+                TPDiskRecord::TVoterRecovery VoterRecovery;
 
                 TEvDereferencePDisk(TPDiskKey pdiskKey, std::weak_ptr<TPDiskRecord::TLifetimeToken> pdiskLifetime,
                         std::optional<TString> readPath = {},
@@ -517,7 +525,6 @@ namespace NKikimr::NStorage {
         };
 
         std::map<TPathId, TDatabaseSpaceSubscription> DatabaseSpaceSubscriptions; // database's domain key -> subscription
-        bool RegisteredAtController = false; // BSC has confirmed registration over the current pipe
 
         void OnRegisteredAtController();
         void Handle(TEvBlobStorage::TEvControllerSubscribeDatabaseSpace::TPtr ev);

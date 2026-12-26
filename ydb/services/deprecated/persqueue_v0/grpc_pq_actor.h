@@ -590,6 +590,7 @@ private:
     TString FolderId;
     TIntrusivePtr<TSecurityObject> SecurityObject;
     TPQGroupInfoPtr PQInfo;
+    bool IsServerless = false;
 
     NKikimrPQClient::TDataChunk InitMeta;
     TString LocalDC;

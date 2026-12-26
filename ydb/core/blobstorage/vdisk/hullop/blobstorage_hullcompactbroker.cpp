@@ -335,7 +335,7 @@ namespace NKikimr {
 
         void Bootstrap(const TActorContext &ctx) {
             TThis::Become(&TThis::StateFunc);
-            ctx.Schedule(TDuration::Seconds(15), new TEvents::TEvWakeup);
+            ctx.Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(TEvCompactionTokenRequest::TPtr& ev, const TActorContext &ctx) {
@@ -364,7 +364,7 @@ namespace NKikimr {
             YDB_LOG_TRACE_CTX(ctx, "Handle TEvWakeup");
 
             TryToStartNewCompactions(ctx);
-            ctx.Schedule(TDuration::Seconds(15), new TEvents::TEvWakeup);
+            ctx.Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void HandleUndelivered(TEvents::TEvUndelivered::TPtr& ev, const TActorContext& ctx) {
@@ -395,7 +395,7 @@ namespace NKikimr {
                     {"compaction", compactionInfo->ToString()});
                 Mon->CompBrokerTokenGrants->Inc();
                 Send(compactionInfo->ActorId,
-                    new TEvCompactionTokenResult(compactionInfo->Token, compactionInfo->GroupId, compactionInfo->VDiskId),
+                    NActors::NewEvent<TEvCompactionTokenResult>(compactionInfo->Token, compactionInfo->GroupId, compactionInfo->VDiskId),
                     IEventHandle::FlagTrackDelivery);
                 Token++;
             }

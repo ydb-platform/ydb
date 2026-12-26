@@ -18,6 +18,7 @@
 #include <util/generic/hash_multi_map.h>
 #include <ydb/core/mind/bscontroller/group_mapper.h>
 
+#include <algorithm>
 #include <map>
 #include <set>
 
@@ -84,6 +85,14 @@ namespace NKikimr::NStorage {
             && config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }
 
+    inline bool IsVotingExit(const NKikimrBlobStorage::TStorageConfig& config) {
+        return RequiresCommitBarrier(config) && config.GetPrevConfig().GetGeneration() && !config.HasClusterState()
+            && config.GetSelfManagementConfig().GetEnabled() && !config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
+    }
+
+    bool StageLegacyCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+        const NKikimrBlobStorage::TStorageConfig& config);
+
     // The staged record may only be written after the root confirms this exact checkpoint as fresh.
     bool StageReplicaCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
         const NKikimrBlobStorage::TStorageConfig& config, ui32 nodeId, const TString& path);
@@ -96,6 +105,13 @@ namespace NKikimr::NStorage {
 
     inline bool HasConfigBallot(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
         return record.HasPromisedBallot() || record.HasAcceptedBallot();
+    }
+
+    inline bool ShouldStageLegacyCheckpoint(const TEvNodeWardenWriteMetadata& write,
+            const NKikimrBlobStorage::TPDiskMetadataRecord& current) {
+        const auto& published = write.Record.GetCommittedStorageConfig();
+        return write.IsCheckpoint && !IsVotingConfig(published) && (IsVotingExit(published)
+            || IsVotingConfig(current.GetCommittedStorageConfig()) || (!HasConfigBallot(current) && HasConfigBallot(write.Record)));
     }
 
     void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent);
@@ -163,6 +179,7 @@ namespace NKikimr::NStorage {
                EvLeasesRetired,
                EvBeat,
                EvPileLeaseGate,
+               EvPDiskRestarted,
             };
 
             struct TEvUpdateBridgeFeatureRequirement
@@ -279,6 +296,7 @@ namespace NKikimr::NStorage {
             ui32 LastReportedRootNodeId;
             std::optional<ui32> ReportedSubtreeHeight;
             bool SupportsMetadataOnlyCollect = false;
+            std::optional<ui64> BridgeCapabilityTaskId;
             std::optional<std::tuple<ui64, TMonotonic>> LastBeatAck; // its cookie and the time it has come at
 
             TBoundNode(ui64 cookie, TActorId sessionId, ui32 lastReportedRootNodeId)
@@ -391,6 +409,7 @@ namespace NKikimr::NStorage {
 
         // currently active storage config
         TStorageConfigPtr StorageConfig;
+        TStorageConfigPtr RecoveredLegacyBase; // published after voting ended, pending full proposal recovery
         TString MainConfigYaml; // YAML sent to Console
         std::optional<ui64> MainConfigYamlVersion;
         TString MainConfigFetchYaml; // YAML returned by Console
@@ -467,6 +486,7 @@ namespace NKikimr::NStorage {
         };
         THashMap<ui32, TBoundNode> DirectBoundNodes; // a set of nodes directly bound to this one
         std::multiset<ui32> BoundSubtreeHeights;
+        bool BridgeConfigCheckPending = false;
         bool ConfigPropagationRetryScheduled = false;
         TDuration ConfigPropagationRetryDelay = TDuration::Seconds(1);
         std::optional<TStorageConfigMeta> KnownAppliedConfig;
@@ -615,6 +635,12 @@ namespace NKikimr::NStorage {
     public:
         class TDistconfBridgeConnectionCheckerActor;
 
+        struct TEvPDiskRestarted : TEventLocal<TEvPDiskRestarted, TEvPrivate::EvPDiskRestarted> {
+            TString Path;
+            explicit TEvPDiskRestarted(const TString& path) : Path(path) {}
+        };
+        void CheckVoterAfterRestart(const TString& path);
+
     public:
         static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
             return NKikimrServices::TActivity::NODEWARDEN_DISTRIBUTED_CONFIG;
@@ -628,6 +654,7 @@ namespace NKikimr::NStorage {
         void HandleHalt();
         bool ApplyStorageConfig(const NKikimrBlobStorage::TStorageConfig& config);
         void ApplyCommittedStorageConfig(const NKikimrBlobStorage::TStorageConfig& config);
+        void StoreCommittedStorageConfig(const NKikimrBlobStorage::TStorageConfig& config);
         void Handle(TEvNodeWardenUpdateConfigFromPeer::TPtr ev);
         void HandleConfigConfirm(STATEFN_SIG);
         void ReportStorageConfigToNodeWarden();
@@ -693,9 +720,14 @@ namespace NKikimr::NStorage {
         void RequestConfigRefill();
         void CancelConfigRefill();
         bool DeferConfigRefill(const NKikimrBlobStorage::TStorageConfig& config);
-        void FanOutReversePush(const NKikimrBlobStorage::TStorageConfig *committedStorageConfig, bool onlyOutdated = false);
+        void ApplyDisconnectedPileConfig(const NKikimrBlobStorage::TStorageConfig& config, ui64 taskId);
+        void FanOutReversePush(const NKikimrBlobStorage::TStorageConfig *committedStorageConfig, bool onlyOutdated = false,
+                               std::optional<ui64> recoveryTaskId = std::nullopt);
         bool NeedsConfigUpdate(ui32 refererNodeId, const TBoundNode& node,
                                const NKikimrBlobStorage::TStorageConfig& config) const;
+        std::optional<TStorageConfigMeta> GetDisconnectedPileConfig() const;
+        bool CanPropagateDisconnectedPileConfig(const NKikimrBlobStorage::TStorageConfig& config) const;
+        void ScheduleConfigPropagationRetry();
         void HandleRetryConfigPropagation(STATEFN_SIG);
         bool RememberAppliedConfig(const TStorageConfigMeta& meta);
         void RequestConfigRecovery(bool invalidateInFlight);
@@ -945,6 +977,12 @@ namespace NKikimr::NStorage {
         std::weak_ptr<TFreshConfigQueryGroup> PendingFreshConfigQueryGroup;
         THashMap<ui32, std::weak_ptr<TFreshConfigQueryGroup>> PendingRefillQueryGroups;
 
+        struct TCollectDisconnectedPileConfig {
+            TStorageConfigMeta Expected;
+            ui64 CapabilityTaskId = 0;
+            bool Retry = true;
+        };
+
         struct TCollectConfigsAndPropose {
         };
 
@@ -962,6 +1000,7 @@ namespace NKikimr::NStorage {
 
         using TInvokeQuery = std::variant<
             TInvokeExternalOperation,
+            TCollectDisconnectedPileConfig,
             TCollectConfigsAndPropose,
             TProposeConfig,
             TPromoteStaticGroup
@@ -1027,6 +1066,7 @@ namespace NKikimr::NStorage {
 
         TBindQueue StaticBindQueue;
         THashMap<TActorId, TActorId> DynamicConfigSubscribers; // <session id> -> <actor id>
+        THashMap<ui32, TActorId> DisconnectConfigSessions; // last session sent the current DISCONNECTED config per dynamic node
         ui32 ConnectedToStaticNode = 0;
         TActorId StaticNodeSessionId;
         bool ReconnectScheduled = false;
@@ -1296,6 +1336,8 @@ namespace NKikimr::NStorage {
         BridgeFeatureLevelBackupPile = 7,
         // tablets confirm their leases within the local pile; once enabled, nodes not keeping pile leases can't come back
         BridgeFeatureLevelLocalLeases = 8,
+        // Advertised on the wire only. Level 8 in 26.4 supports local leases but skips hot standby and backup piles.
+        BridgeFeatureLevelCombined = 9,
     };
 
     // bridge feature level of this version; every node has to support it to change the list of piles, add and remove them
@@ -1310,6 +1352,34 @@ namespace NKikimr::NStorage {
         const auto& registry = config.GetClusterStateDetails().GetPileRegistry();
         return Max<ui32>(registry.GetRequiredFeatureLevel(),
             registry.GetPileListChanged() ? BridgeFeatureLevelPileList : 0);
+    }
+
+    inline ui32 GetBridgeConfigWireLevel(const NKikimrBlobStorage::TStorageConfig& config) {
+        const ui32 required = GetRequiredBridgeFeatureLevel(config);
+        if (required == BridgeFeatureLevelLocalLeases) {
+            // The persisted maximum can hide features used together with local leases.
+            const auto& states = config.GetClusterState().GetPerPileState();
+            const auto& details = config.GetClusterStateDetails();
+            if (std::ranges::find(states, NKikimrBridge::TClusterState::HOT_STANDBY) != states.end()
+                    || std::ranges::any_of(details.GetPileRegistry().GetPiles(), [](const auto& pile) {
+                        return pile.GetType() == NKikimrBridge::BACKUP;
+                    }) || std::ranges::any_of(details.GetPileSyncState(), [](const auto& state) {
+                        return state.GetFromHotStandby();
+                    })) {
+                return BridgeFeatureLevelCombined;
+            }
+        }
+        return required;
+    }
+
+    inline bool SupportsBridgeFeatureLevel(ui32 level, ui32 required) {
+        return level >= required && (level != BridgeFeatureLevelLocalLeases ||
+            (required != BridgeFeatureLevelHotStandby && required != BridgeFeatureLevelBackupPile));
+    }
+
+    inline bool SupportsBridgeConfig(ui32 level, const NKikimrBlobStorage::TStorageConfig& config) {
+        return SupportsBridgeFeatureLevel(level, level == BridgeFeatureLevelLocalLeases
+            ? GetBridgeConfigWireLevel(config) : GetRequiredBridgeFeatureLevel(config));
     }
 
     // bridge feature level of the node from its report (older versions report only PileListChangeCapable flag)

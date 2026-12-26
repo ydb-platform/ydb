@@ -406,7 +406,7 @@ Y_UNIT_TEST_QUAD(TestSwitchEmptyInputYieldsBeforeFinish, LLVM, StreamInput) {
         auto& pb = *setup.PgmBuilder;
         const auto variantType = NTest::ConvertToMinikqlType<std::variant<ui32, TStringBuf>>(pb);
         TCallableBuilder source(*setup.Env, "TestScriptedStream", pb.NewStreamType(variantType));
-        const TRuntimeNode stream(source.Build(), false);
+        const TRuntimeNode stream(source.Build(), /*isImmediate=*/false);
         const auto input = StreamInput ? stream : pb.ToFlow(stream, {});
         const auto itemType = NTest::ConvertToMinikqlType<ui32>(pb);
         const auto handlerType = StreamInput ? pb.NewStreamType(itemType) : pb.NewFlowType(itemType);
@@ -438,7 +438,7 @@ Y_UNIT_TEST_QUAD(TestSwitchStartsHandlerAfterYield, LLVM, StreamInput) {
     auto& pb = *setup.PgmBuilder;
     const auto variantType = NTest::ConvertToMinikqlType<std::variant<ui32, TStringBuf>>(pb);
     TCallableBuilder source(*setup.Env, "TestScriptedStream", pb.NewStreamType(variantType));
-    const TRuntimeNode stream(source.Build(), false);
+    const TRuntimeNode stream(source.Build(), /*isImmediate=*/false);
     const auto input = StreamInput ? stream : pb.ToFlow(stream, {});
     const auto numbers = NTest::ConvertToMinikqlType<ui32>(pb);
     const auto handlerType = StreamInput ? pb.NewStreamType(numbers) : pb.NewFlowType(numbers);
@@ -471,7 +471,7 @@ Y_UNIT_TEST_QUAD(TestSwitchHandlerYieldOnLastRow, LLVM, StreamInput) {
     const auto variant = NTest::ConvertToMinikqlType<std::variant<ui32, TStringBuf>>(pb);
     const auto number = NTest::ConvertToMinikqlType<ui32>(pb);
     TCallableBuilder source(*setup.Env, "TestScriptedStream", pb.NewStreamType(variant));
-    const TRuntimeNode stream(source.Build(), false);
+    const TRuntimeNode stream(source.Build(), /*isImmediate=*/false);
     const auto input = StreamInput ? stream : pb.ToFlow(stream, {});
     const auto type = StreamInput ? pb.NewStreamType(number) : pb.NewFlowType(number);
     const auto handler = [&](ui32 index, TRuntimeNode items) {
@@ -480,7 +480,7 @@ Y_UNIT_TEST_QUAD(TestSwitchHandlerYieldOnLastRow, LLVM, StreamInput) {
         }
         TCallableBuilder yielding(*setup.Env, "TestYieldMidBufferHandler", pb.NewStreamType(number));
         yielding.Add(StreamInput ? items : pb.FromFlow(items));
-        const TRuntimeNode result(yielding.Build(), false);
+        const TRuntimeNode result(yielding.Build(), /*isImmediate=*/false);
         return StreamInput ? result : pb.ToFlow(result, {});
     };
     const auto switched = pb.Switch(input, {{{0U}, type, std::nullopt}, {{0U}, type, std::nullopt}}, handler, 0ULL, type);
@@ -503,9 +503,10 @@ void CheckSwitchAbsentHandlers(ui32 distinctTags, ui32 rows) {
     ui32 tagReads = 0;
     TVector<TStreamScript> script;
     for (ui32 i = 0; i < rows; ++i) {
-        script.emplace_back(TRejectedVariantMark{i % distinctTags, &tagReads});
+        script.emplace_back(TRejectedVariantMark{.Index = i % distinctTags, .TagReads = &tagReads});
     }
-    size_t memoryBefore = 0, memoryAfter = 0;
+    size_t memoryBefore = 0;
+    size_t memoryAfter = 0;
     std::get<TRejectedVariantMark>(script.front()).MemorySample = &memoryBefore;
     std::get<TRejectedVariantMark>(script.back()).MemorySample = &memoryAfter;
     TSetup<LLVM> setup(GetSwitchTestFactory(script, 0U));
@@ -514,7 +515,7 @@ void CheckSwitchAbsentHandlers(ui32 distinctTags, ui32 rows) {
     const auto number = NTest::ConvertToMinikqlType<ui32>(pb);
     const auto variant = pb.NewVariantType(pb.NewTupleType(TVector<TType*>(distinctTags + 1, number)));
     TCallableBuilder source(*setup.Env, "TestScriptedStream", pb.NewStreamType(variant));
-    const TRuntimeNode stream(source.Build(), false);
+    const TRuntimeNode stream(source.Build(), /*isImmediate=*/false);
     const auto input = StreamInput ? stream : pb.ToFlow(stream, {});
     const auto type = StreamInput ? pb.NewStreamType(number) : pb.NewFlowType(number);
     const TVector<TSwitchInput> handlers(8, {{distinctTags}, type, std::nullopt});
@@ -572,15 +573,15 @@ Y_UNIT_TEST_QUAD(TestSwitchCachedSeekAcrossYield, LLVM, StreamInput) {
     const TString second = "second matching payload retained after finish";
     ui32 trailingTagReads = 0;
     const TVector<TStreamScript> script = {
-        TTaggedString{0, "a"},
-        TTaggedString{0, "b"},
-        TTaggedString{0, "c"},
-        TTaggedString{63, first},
-        TRejectedVariantMark{65, &trailingTagReads},
+        TTaggedString{.Index = 0, .Value = "a"},
+        TTaggedString{.Index = 0, .Value = "b"},
+        TTaggedString{.Index = 0, .Value = "c"},
+        TTaggedString{.Index = 63, .Value = first},
+        TRejectedVariantMark{.Index = 65, .TagReads = &trailingTagReads},
         TYieldMark{},
-        TTaggedString{0, "d"},
-        TTaggedString{64, second},
-        TRejectedVariantMark{65, &trailingTagReads},
+        TTaggedString{.Index = 0, .Value = "d"},
+        TTaggedString{.Index = 64, .Value = second},
+        TRejectedVariantMark{.Index = 65, .TagReads = &trailingTagReads},
     };
     TSetup<LLVM> setup(GetSwitchTestFactory(script, 0U));
     setup.RuntimeSettings->FixedSwitchBehavior.Set(true);
@@ -589,7 +590,7 @@ Y_UNIT_TEST_QUAD(TestSwitchCachedSeekAcrossYield, LLVM, StreamInput) {
     const TVector<TType*> alternatives(66, stringType);
     const auto variant = pb.NewVariantType(pb.NewTupleType(alternatives));
     TCallableBuilder source(*setup.Env, "TestScriptedStream", pb.NewStreamType(variant));
-    const TRuntimeNode stream(source.Build(), false);
+    const TRuntimeNode stream(source.Build(), /*isImmediate=*/false);
     const auto input = StreamInput ? stream : pb.ToFlow(stream, {});
     const auto type = StreamInput ? pb.NewStreamType(stringType) : pb.NewFlowType(stringType);
     const auto identity = [](ui32, TRuntimeNode items) { return items; };
@@ -626,7 +627,7 @@ Y_UNIT_TEST_QUAD(TestSwitchConstantHandlersWithEmptyAlternatives, LLVM, StreamIn
             cloneSettings->FixedSwitchBehavior.Set(!fixedSwitchBehavior);
             const TComputationOptsFull cloneOpts(setup.StatsRegistry.Get(), setup.Alloc.Ref(), *setup.Env,
                                                  *setup.RandomProvider, *setup.TimeProvider, NUdf::EValidatePolicy::Exception,
-                                                 nullptr, setup.CountersProvider, nullptr, NYql::UnknownLangVersion,
+                                                 /*secureParamsProvider=*/nullptr, setup.CountersProvider, /*logProvider=*/nullptr, NYql::UnknownLangVersion,
                                                  cloneSettings, NUdf::EBridgeMode::None, {});
             const auto clone = setup.Pattern->Clone(cloneOpts);
             const auto output = clone->GetValue();

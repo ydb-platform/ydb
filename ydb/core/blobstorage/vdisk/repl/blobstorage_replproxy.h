@@ -295,14 +295,6 @@ namespace NKikimr {
             TDataPortion DataPortion;
             bool HasTransientErrors = false;
             bool BSQueueNotReady = false;
-
-        public:
-            struct TPtrGreater {
-                bool operator() (const TVDiskProxyPtr &x, const TVDiskProxyPtr &y) const {
-                    Y_DEBUG_ABORT_UNLESS(x->Valid() && y->Valid());
-                    return x->GenLogoBlobId() > y->GenLogoBlobId();
-                }
-            };
         };
 
     } // NRepl

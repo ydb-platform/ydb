@@ -121,7 +121,7 @@ public:
         Config.MutableDatabase()->SetDatabase(NKikimr::CanonizePath(Config.GetDatabase().GetDatabase()));   // Crutch for rate limiter grpc
         YdbConnection = NewYdbConnection(Config.GetDatabase(), CredProviderFactory, YqSharedResources->CoreYdbDriver);
 
-        Schedule(CLEANUP_PERIOD, new NActors::TEvents::TEvWakeup());
+        Schedule(CLEANUP_PERIOD, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
     }
 
     void Handle(NKikimr::TEvQuota::TEvRequest::TPtr& ev) {
@@ -168,8 +168,8 @@ public:
         Counters.InFlySubscribe->Inc();
         asyncStatus.Subscribe([actorSystem = NActors::TActivationContext::ActorSystem(), selfId = SelfId(), cookie, key, amount](
                                   const NYdb::TAsyncStatus& status) {
-            actorSystem->Send(new NActors::IEventHandle(
-                selfId, selfId, new TEvPrivate::TEvQuotaReceived(status.GetValueSync(), key.first, key.second, amount), 0, cookie));
+            actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId,
+                NActors::NewEvent<TEvPrivate::TEvQuotaReceived>(status.GetValueSync(), key.first, key.second, amount), 0, cookie));
         });
     }
 
@@ -183,7 +183,8 @@ public:
             {"requiredAmount", proc.RequiredAmount},
             {"requestedAmount", proc.RequestedAmount});
         while (!proc.Requests.empty() && proc.AvailableAmount >= proc.Requests.front()->Get()->Reqs[0].Amount) {
-            Send(proc.Requests.front()->Sender, new NKikimr::TEvQuota::TEvClearance(NKikimr::TEvQuota::TEvClearance::EResult::Success));
+            Send(proc.Requests.front()->Sender,
+                NActors::NewEvent<NKikimr::TEvQuota::TEvClearance>(NKikimr::TEvQuota::TEvClearance::EResult::Success));
             proc.AvailableAmount -= proc.Requests.front()->Get()->Reqs[0].Amount;
             proc.RequiredAmount -= proc.Requests.front()->Get()->Reqs[0].Amount;
             proc.Requests.pop_front();
@@ -201,7 +202,8 @@ public:
 
     void FailRequests(TResourceProcessor& proc, ui64 amount) {
         while (!proc.Requests.empty() && amount >= proc.Requests.front()->Get()->Reqs[0].Amount) {
-            Send(proc.Requests.front()->Sender, new NKikimr::TEvQuota::TEvClearance(NKikimr::TEvQuota::TEvClearance::EResult::GenericError));
+            Send(proc.Requests.front()->Sender,
+                NActors::NewEvent<NKikimr::TEvQuota::TEvClearance>(NKikimr::TEvQuota::TEvClearance::EResult::GenericError));
             proc.RequiredAmount -= proc.Requests.front()->Get()->Reqs[0].Amount;
             proc.Requests.pop_front();
         }
@@ -243,7 +245,7 @@ public:
                 {"value", key.second},
                 {"status", ev->Get()->Status.GetStatus()},
                 {"issues", ev->Get()->Status.GetIssues().ToOneLineString()});
-            Schedule(*delay, new TEvPrivate::TEvRetryQuotaRequest(key.first, key.second, ev->Get()->Amount, ev->Cookie));
+            Schedule(*delay, NActors::NewEvent<TEvPrivate::TEvRetryQuotaRequest>(key.first, key.second, ev->Get()->Amount, ev->Cookie));
             return true;
         } else {
             proc.RateLimiterRequests.erase(ev->Cookie);
@@ -301,7 +303,7 @@ public:
     void Handle(NActors::TEvents::TEvWakeup::TPtr& ev) {
         Y_UNUSED(ev);
         CleanupEmpty();
-        Schedule(CLEANUP_PERIOD, new NActors::TEvents::TEvWakeup());
+        Schedule(CLEANUP_PERIOD, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
     }
 
     void CleanupEmpty() {

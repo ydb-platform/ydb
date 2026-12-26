@@ -10,7 +10,7 @@ import time
 import grpc
 from google.protobuf import json_format
 
-from ydb.apps.bridge_skipper.ydbd_mock.lib import config_yaml, health, model, operations
+from ydb.apps.bridge_skipper.ydbd_mock.lib import config_yaml, health, lifecycle, model, operations
 from ydb.public.api.grpc import ydb_config_v1_pb2
 from ydb.public.api.grpc import ydb_config_v1_pb2_grpc
 from ydb.public.api.grpc import ydb_discovery_v1_pb2
@@ -59,8 +59,7 @@ class _Servicer:
                   MONITORING: ydb_monitoring_pb2, BRIDGE: ydb_bridge_pb2}[self.SERVICE]
 
         async def dispatch():
-            mutation = self.SERVICE == BRIDGE and method != "GetClusterState"
-            if self._authorized(context, mutation=mutation):
+            if self._rpc_authorized(method, context, request):
                 override = self.rt.take_rpc_override(method)
                 if override is not None:
                     raw = override.pop("_raw_result", None)
@@ -96,8 +95,18 @@ class _Servicer:
                 return bool(token) and metadata.get(AUTH_TICKET_HEADER) == token
         return not token or metadata.get(AUTH_TICKET_HEADER) == token
 
-    async def _read(self, method, context, result, response_type):
-        if not self._authorized(context):
+    def _rpc_authorized(self, method, context, request):
+        if self.SERVICE != BRIDGE or method != "GetClusterState":
+            return self._authorized(context, mutation=self.SERVICE == BRIDGE)
+        policies = self.inst.policies
+        if (request.include_unbridged_status and self.inst.state.self_management and not self.inst.state.bridged and
+                (policies.admin_token or policies.admin_certificate_cn)):
+            # A separate admin credential replaces the read ticket for this report.
+            return self._authorized(context, mutation=True)
+        return self._authorized(context)
+
+    async def _read(self, method, context, result, response_type, request=None):
+        if not self._rpc_authorized(method, context, request):
             return response_type(operation=operations.error(model.UNAUTHORIZED, "Authentication token is required"))
         override = self.rt.response_override(method)
         if override is not None:
@@ -157,7 +166,7 @@ class MonitoringServicer(_Servicer, ydb_monitoring_v1_pb2_grpc.MonitoringService
 
     async def SelfCheck(self, request, context):
         async def call():
-            result = health.build(self.inst, self.node)
+            result = health.build(self.inst, self.node, request)
             return await self._read("SelfCheck", context, result, ydb_monitoring_pb2.SelfCheckResponse)
 
         summary = "verbose=%s merge=%s cache=%s" % (
@@ -178,15 +187,36 @@ class BridgeServicer(_Servicer, ydb_bridge_v1_pb2_grpc.BridgeServiceServicer):
         return any(model.requires_config_quorum(state.stored(i)) and not self.inst.has_static_quorum(i)
                    for i in range(len(self.inst.names)))
 
+    def _unbridged_status(self, state):
+        # The mock renders BridgeConfig for every configured host. Only down nodes
+        # and missing heartbeat observations fail to report it, not RPC silence.
+        report = ydb_bridge_pb2.UnbridgedStatus()
+        configured = set(lifecycle.configured(state, self.inst.names))
+        for i, name in enumerate(self.inst.names):
+            if name not in configured:
+                continue
+            outcomes = (self.inst.node_health() if i == self.inst.index else
+                        self.inst.reach.last_node_health.get(i, []) if self.inst.reach.reachable(i) else [])
+            for index, node in enumerate(self.inst.topo.pile(i).nodes):
+                if index < len(outcomes) and outcomes[index] in ("up", "silent"):
+                    report.bridge_config_node_ids.append(node.node_id)
+                else:
+                    report.unreported_static_node_ids.append(node.node_id)
+        return report
+
     async def GetClusterState(self, request, context):
         async def call():
             state = self.inst.replica.state
-            if not self._authorized(context):
+            if not self._rpc_authorized("GetClusterState", context, request):
                 return ydb_bridge_pb2.GetClusterStateResponse(operation=operations.error(
                     model.UNAUTHORIZED, "Authentication token is required"))
             if not state.self_management:
                 return ydb_bridge_pb2.GetClusterStateResponse(operation=operations.error(
                     model.UNSUPPORTED, "Bridge operations require self-management mode to be enabled"))
+            if not state.bridged and request.include_unbridged_status:
+                result = ydb_bridge_pb2.GetClusterStateResult(unbridged_status=self._unbridged_status(state))
+                return await self._read("GetClusterState", context, result, ydb_bridge_pb2.GetClusterStateResponse,
+                                        request)
             if not state.bridged:
                 return ydb_bridge_pb2.GetClusterStateResponse(operation=operations.error(
                     model.NOT_FOUND, "Bridge cluster state is not configured"))
@@ -219,7 +249,7 @@ class BridgeServicer(_Servicer, ydb_bridge_v1_pb2_grpc.BridgeServiceServicer):
                         has_node_quorum=self.inst.has_static_quorum(i),
                         in_config_quorum=model.requires_config_quorum(state.stored(i)),
                         in_data_quorum=model.requires_data_quorum(state.stored(i)))
-            return await self._read("GetClusterState", context, result, ydb_bridge_pb2.GetClusterStateResponse)
+            return await self._read("GetClusterState", context, result, ydb_bridge_pb2.GetClusterStateResponse, request)
 
         return await self._run("GetClusterState", context, call, request=request)
 

@@ -1,8 +1,10 @@
 #include "kqp_rbo_transformer.h"
+#include "kqp_rbo_utils.h"
 
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/logical/kqp_opt_log_rules.h>
 
+#include <yql/essentials/core/type_ann/type_ann_sql.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_opt_utils.h>
@@ -569,15 +571,18 @@ TExprNode::TPtr BuildOpReadSettings(const TKqlReadTableRangesBase& read, TExprCo
 // lookup join. Null for an index which only the expansion of the read here reads.
 TExprNode::TPtr BuildViewIndexOpRead(const TKqlReadTableIndexRanges& read, TStringBuf alias, const TKqpOptimizeContext& kqpCtx,
                                      ui64& uniqueSourceIdCounter, TExprContext& ctx, TPositionHandle pos) {
-    if (!read.Ranges().Maybe<TCoVoid>()) {
-        return nullptr;
-    }
     const auto& tableDesc = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, read.Table().Path());
     if (tableDesc.Metadata->Kind != EKikimrTableKind::Datashard) {
         return nullptr;
     }
     const auto [indexMeta, index] = tableDesc.Metadata->GetIndex(read.Index().Value());
     if (!indexMeta || !index) {
+        return nullptr;
+    }
+    Y_ENSURE(!TIndexDescription::IsVectorIndex(index->Type), "Vector index reads require the YQL optimizer");
+    Y_ENSURE(index->Type != TIndexDescription::EType::GlobalJson && index->Type != TIndexDescription::EType::GlobalJsonCompact,
+        "JSON index reads require the YQL optimizer");
+    if (!read.Ranges().Maybe<TCoVoid>()) {
         return nullptr;
     }
     switch (index->Type) {
@@ -1644,6 +1649,191 @@ TExprNode::TPtr BuildLimit(TExprNode::TPtr input, TExprNode::TPtr limit, TExprNo
     return limitBuilder.Done().Ptr();
 }
 
+bool IsHiddenStarColumn(TStringBuf name, const TVector<TString>& prefixes) {
+    return AnyOf(prefixes, [&](const TString& prefix) { return name.StartsWith(prefix); });
+}
+
+bool IsStarProjection(const TExprNode& projection, const TExprNode& settings) {
+    // PreserveExplicitWithoutProjections gives explicit items a settings list.
+    // Only items synthesized by WITHOUT lack it after star expansion.
+    return projection.Head().IsList() || (projection.ChildrenSize() == 3 && HasSetting(settings, "without"));
+}
+
+bool HasMatchingSetColumns(const TExprNode& items) {
+    // Set operations pair the fields of the annotated structs by index.
+    // Compare field names in that order, allowing nullability to differ.
+    const auto fields = [](const TExprNode& item) -> const auto& {
+        return item.GetTypeAnn()->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>()->GetItems();
+    };
+    const auto& first = fields(items.Head());
+    for (ui32 i = 1; i < items.ChildrenSize(); ++i) {
+        const auto& current = fields(*items.Child(i));
+        if (!std::ranges::equal(first, current, {}, &TItemExprType::GetName, &TItemExprType::GetName)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void CollectHiddenStarColumns(const TExprNode& source, TStringBuf alias, const TExprContext& ctx,
+                              const TVector<TString>& prefixes, THashSet<TString>& hidden) {
+    const auto* select = &source;
+    while (select->IsCallable("YqlSelect")) {
+        const auto& item = GetSetting(select->Head(), "set_items")->Tail().Head();
+        const auto result = GetSetting(item.Tail(), "result");
+        if (!result || !result->Tail().ChildrenSize()) {
+            return;
+        }
+
+        // Follow the SELECT * wrappers generated for named queries to the original projection.
+        const auto& projections = result->Tail();
+        const auto& first = projections.Head();
+        if (projections.ChildrenSize() == 1 && first.Head().IsList() && first.Pos(ctx) == first.Head().Pos(ctx)) {
+            const auto from = GetSetting(item.Tail(), "from");
+            if (from && from->Child(1)->ChildrenSize() == 1) {
+                select = &from->Child(1)->Head().Head();
+                continue;
+            }
+        }
+
+        const auto collect = [&](TStringBuf name) {
+            if (IsHiddenStarColumn(name, prefixes)) {
+                hidden.insert(NTypeAnnImpl::MakeAliasedColumn(alias, name));
+            }
+        };
+        for (const auto& projection : projections.Children()) {
+            if (!IsStarProjection(*projection, item.Tail())) {
+                continue;
+            }
+            if (projection->Head().IsAtom()) {
+                collect(projection->Head().Content());
+            } else {
+                for (const auto& column : projection->Head().Children()) {
+                    collect((column->IsList() ? column->Head() : *column).Content());
+                }
+            }
+        }
+        return;
+    }
+}
+
+// Validate each SELECT in its own scope before RewriteSublinks turns SQL
+// column references into plan bindings. A subquery can reuse an outer alias.
+bool ValidateHiddenStarReferences(const TExprNode::TPtr& item, const TVector<TString>& prefixes, TExprContext& ctx) {
+    const auto from = GetSetting(item->Tail(), "from");
+    if (!from) {
+        return true;
+    }
+
+    THashSet<TString> hidden;
+    for (const auto& source : from->Child(1)->Children()) {
+        CollectHiddenStarColumns(source->Head(), source->Child(1)->Content(), ctx, prefixes, hidden);
+    }
+    if (hidden.empty()) {
+        return true;
+    }
+
+    const auto check = [&](TStringBuf name, TPositionHandle pos) {
+        if (!hidden.contains(name)) {
+            return true;
+        }
+        ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder() << "Member not found: " << NTypeAnnImpl::RemoveAlias(name)));
+        return false;
+    };
+    bool valid = true;
+    VisitExpr(item, [&](const TExprNode::TPtr& expr) {
+        if (!valid || expr->IsCallable("YqlSelect")
+            || (expr->IsCallable("YqlResultItem") && IsStarProjection(*expr, item->Tail()))) {
+            return false;
+        }
+        if (expr->IsCallable("Member") && expr->Head().IsArgument()) {
+            valid = check(expr->Tail().Content(), expr->Pos());
+        } else if (expr->IsCallable("YqlSubLink")) {
+            for (const auto& [name, _] : NTypeAnnImpl::ExtractExternalColumns(*expr->Child(4))) {
+                if (!check(name, expr->Pos())) {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        return valid;
+    });
+    return valid;
+}
+
+bool ReadsRowTable(const TExprNode::TPtr& source, const TKqpOptimizeContext& kqpCtx) {
+    return !!FindNode(source, [&](const TExprNode::TPtr& expr) {
+        if (auto read = TMaybeNode<TKqlReadTableRangesBase>(expr)) {
+            const auto& table = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, read.Cast().Table().Path());
+            return table.Metadata->Kind == EKikimrTableKind::Datashard;
+        }
+        return false;
+    });
+}
+
+bool JsonReadsRowTable(const TExprNode& json, const TExprNode& from, const TKqpOptimizeContext& kqpCtx) {
+    // In a mixed join the JSON column can belong to the column table.
+    const auto& sources = from.Child(1)->Children();
+    if (sources.size() > 1 && json.IsCallable("Member") && json.Head().IsArgument()) {
+        const auto alias = SplitAliasedMemberName(TString(json.Tail().Content())).first;
+        for (const auto& source : sources) {
+            if (source->Child(1)->Content() == alias) {
+                return ReadsRowTable(source->HeadPtr(), kqpCtx);
+            }
+        }
+    }
+    return ReadsRowTable(from.ChildPtr(1), kqpCtx);
+}
+
+bool OrdersByVectorMetric(const TExprNode& item) {
+    const auto sort = GetSetting(item.Tail(), "sort");
+    if (!sort) {
+        return false;
+    }
+    if (FindNode(sort, IsVectorSearchMetric)) {
+        return true;
+    }
+    // ORDER BY may refer to a projected score by its alias.
+    const auto result = GetSetting(item.Tail(), "result");
+    if (!result) {
+        return false;
+    }
+    for (const auto& key : sort->Tail().Children()) {
+        const auto& body = key->Child(1)->Tail();
+        if (!body.IsCallable("Member")) {
+            continue;
+        }
+        for (const auto& projection : result->Tail().Children()) {
+            if (projection->Head().IsAtom(body.Tail().Content()) && FindNode(projection->TailPtr(), IsVectorSearchMetric)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void CheckSearchFunctions(const TExprNode::TPtr& item, const TExprNode::TPtr& from, bool hasLimit,
+                          const TKqpOptimizeContext& kqpCtx) {
+    // Check each SELECT against its own FROM, including separate UNION arms.
+    bool hasVectorMetric = false;
+    VisitExpr(item, [&](const TExprNode::TPtr& expr) {
+        if (IsNestedSelectNode(expr)) {
+            return false;
+        }
+        Y_ENSURE(!expr->IsCallable("HybridRank"), "HybridRank requires the YQL optimizer");
+        if (from && TCoJsonQueryBase::Match(expr.Get())) {
+            Y_ENSURE(!JsonReadsRowTable(expr->Head(), *from, kqpCtx), "JSON functions on row tables require the YQL optimizer");
+        }
+        hasVectorMetric |= hasLimit && IsVectorSearchMetric(expr);
+        return true;
+    });
+
+    // A vector top-K can read a posting table directly, without VIEW.
+    if (from && hasVectorMetric && OrdersByVectorMetric(*item)) {
+        Y_ENSURE(!ReadsRowTable(from, kqpCtx), "Vector search on row tables requires the YQL optimizer");
+    }
+}
+
 bool HasSplitOrderByAndLimit(const TExprNode& from, const TExprNode& projection, const TExprContext& ctx) {
     // ToTableExpression builds SELECT * at a single SQL position. In an
     // explicit SELECT * the star has its own position. The source position
@@ -1721,6 +1911,9 @@ TExprNode::TPtr RewriteSublinks(TExprNode::TPtr& node, TExprContext& ctx, const 
         TExprNode::TPtr newNode;
 
         auto newSubquery = RewriteSelect(sublink->ChildPtr(4), ctx, typeCtx, kqpCtx, uniqueSourceIdCounter, uniqueColumnIdCounter, translated, false);
+        if (!newSubquery) {
+            return nullptr;
+        }
         auto sublinkType = sublink->Child(0)->Content();
 
         if (sublinkType == "expr") {
@@ -2027,6 +2220,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
     if(translated.contains(input.Get())) {
         return translated.at(input.Get());
     }
+    const auto& hiddenPrefixes = kqpCtx.QueryCtx->TranslationSettings.ExtraSystemColumnPrefixes;
     TVector<TString> finalColumnOrder;
     bool starResult = false;
     // Generated column names must be unique across the whole query.
@@ -2035,7 +2229,15 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
     TExprNode::TPtr node = input;
 
     if (generateRoot) {
+        if (!hiddenPrefixes.empty() && FindNode(input, [&](const TExprNode::TPtr& expr) {
+            return expr->IsCallable("YqlSetItem") && !ValidateHiddenStarReferences(expr, hiddenPrefixes, ctx);
+        })) {
+            return nullptr;
+        }
         node = RewriteSublinks(node, ctx, typeCtx, kqpCtx, uniqueSourceIdCounter, uniqueColumnIdCounter, translated);
+        if (!node) {
+            return nullptr;
+        }
     }
 
     const auto& originalSetItems = GetSetting(input->Head(), "set_items")->Tail();
@@ -2043,6 +2245,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
     auto limit = GetSetting(node->Head(), "limit");
     auto offset = GetSetting(node->Head(), "offset");
     TVector<TExprNode::TPtr> setItemsResults;
+    THashMap<TStringBuf, ui32> hiddenSetColumns;
     for (ui32 i = 0; i < setItems->ChildrenSize(); ++i) {
         auto setItem = setItems->ChildPtr(i);
 
@@ -2098,6 +2301,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         auto correlatedCols = GetSetting(setItem->Tail(), "final_ext_types");
 
         auto from = GetSetting(setItem->Tail(), "from");
+        CheckSearchFunctions(setItem, from, bool(limit), kqpCtx);
         THashMap<TString, TExprNode::TPtr> aliasToInputMap;
         TVector<TExprNode::TPtr> inputsInOrder;
         TVector<TString> fromAliases;
@@ -2150,6 +2354,9 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                         subquery = translated.at(childExpr.Get());
                     } else {
                         subquery = RewriteSelect(childExpr, ctx, typeCtx, kqpCtx, uniqueSourceIdCounter, uniqueColumnIdCounter, translated, false);
+                        if (!subquery) {
+                            return nullptr;
+                        }
                     }
 
                     // The legacy frontend moves ORDER BY into its generated
@@ -2591,7 +2798,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         TVector<TString> finalProjection;
         TVector<std::pair<TString, TExprNode::TPtr>> projectedGroups;
         THashMap<TStringBuf, TExprNode::TPtr> projectedMembers;
-        auto processResultColumn = [&](TExprNode::TPtr column, TExprNode::TPtr itemLambda) {
+        auto processResultColumn = [&](TExprNode::TPtr column, TExprNode::TPtr itemLambda, bool fromStar) {
             TString columnName = TString(column->Content());
             auto lambda = TCoLambda(ctx.DeepCopyLambda(*(itemLambda)));
 
@@ -2628,7 +2835,13 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                 resultElementCounters[columnName] = 1;
             }
 
-            finalColumnOrder.push_back(columnName);
+            // Keep the annotated row intact for internal uses such as ORDER BY.
+            // Apply the configured system prefixes only to wildcard output.
+            if (!fromStar || !IsHiddenStarColumn(column->Content(), hiddenPrefixes)) {
+                finalColumnOrder.push_back(columnName);
+            } else if (setItems->ChildrenSize() > 1) {
+                ++hiddenSetColumns[column->Content()];
+            }
             auto variable = Build<TCoAtom>(ctx, node->Pos()).Value(columnName).Done();
 
             // clang-format off
@@ -2666,7 +2879,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
 
             // We can have a single column or mutlitple columns in the item
             if (maybeColumn->IsAtom()) {
-                processResultColumn(maybeColumn, resultItem->TailPtr());
+                processResultColumn(maybeColumn, resultItem->TailPtr(), IsStarProjection(*resultItem, setItem->Tail()));
             }
             // In case of a list of columns, we have different cases:
             // - Each column can be a list of input/output column names
@@ -2674,8 +2887,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
             // - Each column is an atom, and there is no input column (lambda return arg)
 
             else if (maybeColumn->IsList()) {
-                for (size_t i=0; i<maybeColumn->ChildrenSize(); i++) {
-                    auto columnSpec = maybeColumn->Child(i);
+                for (const auto& columnSpec : maybeColumn->Children()) {
                     TExprNode::TPtr outputColumn;
                     TExprNode::TPtr inputColumn;
                     TExprNode::TPtr mapLambda;
@@ -2703,9 +2915,12 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                         outputColumn = columnSpec;
                         auto starLambda = resultItem->TailPtr();
                         Y_ENSURE(starLambda->IsLambda());
-                        // Output column can be found in the struct inside lambda
                         if (starLambda->Tail().IsCallable("AsStruct")) {
-                            const auto& value = starLambda->Tail().Child(i)->Tail();
+                            // The projection can follow schema order while AsStruct fields are sorted by name.
+                            const auto& fields = starLambda->Tail();
+                            const auto field = fields.GetTypeAnn()->Cast<TStructExprType>()->FindItem(outputColumn->Content());
+                            Y_ENSURE(field, "Missing qualified star column " << outputColumn->Content());
+                            const auto& value = fields.Child(*field)->Tail();
                             Y_ENSURE(value.IsCallable("Member"), "New RBO supports only direct input columns in qualified star projections");
                             inputColumn = value.TailPtr();
                         }
@@ -2727,7 +2942,7 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
                         // clang-format on
                     }
 
-                    processResultColumn(outputColumn, mapLambda);
+                    processResultColumn(outputColumn, mapLambda, /*fromStar=*/true);
                 }
             } else {
                 Y_ENSURE(false, "Uknown entity in result items");
@@ -2815,6 +3030,15 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
     Y_ENSURE(setOps && setItemsResults.size());
 
     auto setOpsList = setOps->TailPtr();
+    if (!hiddenSetColumns.empty()) {
+        // A hidden field must never line up with a visible field in another input.
+        if (!AllOf(hiddenSetColumns, [&](const auto& entry) { return entry.second == setItems->ChildrenSize(); })
+            || !HasMatchingSetColumns(originalSetItems)
+            || !AllOf(setOpsList->Children(), [](const auto& op) { return op->IsAtom("push") || op->IsAtom("union_all"); })) {
+            ctx.AddError(TIssue(ctx.GetPosition(node->Pos()), "New RBO cannot preserve hidden columns in this set operation"));
+            return nullptr;
+        }
+    }
     TExprNode::TPtr opResult = setItemsResults.front();
     for (ui32 i = 0, end = setOpsList->ChildrenSize(), setItemsIndex = 0, opsInputCount = 0; i < end; ++i) {
         if (setOpsList->ChildPtr(i)->Content() == "push") {

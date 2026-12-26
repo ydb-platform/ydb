@@ -10,7 +10,7 @@ Yson pragmas apply to subsequent expressions until the end of the module.
 | --- | --- | --- |
 | Flag | false | Yes |
 
-Automatically converts values to the required type in explicit and implicit Yson UDF calls. Omit the value or specify `"true"` to enable conversion. Specify `"false"` to disable it.
+Enables automatic conversion to the required type in explicit and implicit Yson UDF calls. With [strict SQL pragma argument validation](global.md#strictsqlpragmaargsvalidation), omit the value or specify `"true"` to enable conversion and specify `"false"` to disable it. When strict validation is disabled, this pragma ignores its argument and always enables conversion.
 
 ## `yson.Strict` {#strict}
 

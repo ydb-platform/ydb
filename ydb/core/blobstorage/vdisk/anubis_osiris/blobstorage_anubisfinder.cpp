@@ -108,7 +108,7 @@ namespace NKikimr {
 
             YDB_LOG_INFO_CTX(ctx, VDISKP(HullCtx->VCtx->VDiskLogPrefix, "TAnubisCandidatesFinderActor actor: %s", res.ToString().data()));
 
-            ctx.Send(ParentId, new TEvAnubisCandidates(std::move(res)));
+            ctx.Send(ParentId, NActors::NewEvent<TEvAnubisCandidates>(std::move(res)));
             TThis::Die(ctx);
         }
 

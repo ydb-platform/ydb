@@ -34,7 +34,7 @@ namespace NKikimr {
         {}
 
         void Bootstrap() {
-            Become(&TThis::StateFunc, TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
+            Become(&TThis::StateFunc, TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(TEvQuerySyncToken::TPtr& ev) {
@@ -43,7 +43,7 @@ namespace NKikimr {
 
             if (const auto it = Active.find(vDiskActorId); it != Active.end()) {
                 it->second.insert(actorId);
-                Send(actorId, new TEvSyncToken);
+                Send(actorId, NActors::NewEvent<TEvSyncToken>());
 
                 YDB_LOG_DEBUG("TEvQuerySyncToken, token sent (1): VDisk actor actor",
                     {"id", vDiskActorId},
@@ -57,7 +57,7 @@ namespace NKikimr {
 
             if (!limit || Active.size() < limit) {
                 Active[vDiskActorId].insert(actorId);
-                Send(actorId, new TEvSyncToken);
+                Send(actorId, NActors::NewEvent<TEvSyncToken>());
 
                 YDB_LOG_DEBUG("TEvQuerySyncToken, token sent (2): VDisk actor actor",
                     {"id", vDiskActorId},
@@ -99,7 +99,7 @@ namespace NKikimr {
             while (!WaitQueue.empty() && (!limit || Active.size() < limit)) {
                 const auto& waitSync = WaitQueue.front();
                 for (const auto& actorId : waitSync.ActorIds) {
-                    Send(actorId, new TEvSyncToken);
+                    Send(actorId, NActors::NewEvent<TEvSyncToken>());
 
                     YDB_LOG_DEBUG("ProcessQueue(), token sent: VDisk actor actor",
                         {"id", waitSync.VDiskActorId},
@@ -158,7 +158,7 @@ namespace NKikimr {
 
         void Handle(TEvents::TEvWakeup::TPtr&) {
             ProcessQueue();
-            Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
+            Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     };
 

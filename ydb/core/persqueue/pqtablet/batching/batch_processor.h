@@ -4,6 +4,7 @@
 #include <ydb/core/persqueue/events/internal.h>
 
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
@@ -17,6 +18,7 @@ struct TReadProcessingContext {
     ui64 Offset = 0;
     ui32 Count = std::numeric_limits<ui32>::max();
     ui64 LastOffset = 0;
+    THashSet<i32> SupportedBatchCodecs;
     NActors::TActorId ResponseActor;
     THolder<NActors::IEventBase> Event;
 };

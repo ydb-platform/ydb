@@ -453,7 +453,7 @@ private:
     THashMap<TString, i64> MaxLagByTopic;
 
     bool ReadOnlyLocal;
-    bool BatchingSupported = false;
+    THashSet<i32> SupportedBatchCodecs;
     bool SupportsReplicationMessages = false;
     TDuration CommitInterval;
 

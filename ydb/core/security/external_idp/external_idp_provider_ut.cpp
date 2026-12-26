@@ -60,9 +60,9 @@ void ReplyHttp(
             << "Content-Length: " << ToString(body.length()) << "\r\n\r\n"
             << body);
     rt->Send(
-        new IEventHandle(
+        IEventHandle::Create(
             req->Sender, proxy,
-            new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(req->Get()->Request, resp)),
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(req->Get()->Request, resp)),
         node);
 }
 
@@ -72,9 +72,9 @@ void ReplyHttpError(
     const TString& err)
 {
     rt->Send(
-        new IEventHandle(
+        IEventHandle::Create(
             req->Sender, proxy,
-            new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(req->Get()->Request, nullptr, err)),
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(req->Get()->Request, nullptr, err)),
         node);
 }
 
@@ -361,7 +361,7 @@ struct TSetup : public NUnitTest::TBaseFixture {
     }
 
     void SendAuth(const TActorId& to, const TString& key, const TString& token) {
-        Rt->Send(new IEventHandle(to, Edge, new TEvExternalIdpProvider::TEvAuthenticateRequest(key, token)), Node);
+        Rt->Send(IEventHandle::Create(to, Edge, NActors::NewEvent<TEvExternalIdpProvider::TEvAuthenticateRequest>(key, token)), Node);
     }
 
     auto WaitAuth() {

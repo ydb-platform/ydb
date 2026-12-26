@@ -25,11 +25,13 @@ class TBlobStorageGroupMultiGetRequest : public TBlobStorageGroupRequestActor {
     const TInstant Deadline;
     const bool IsInternal;
     const bool PhantomCheck;
+    const ui64 PhantomCheckUnfencedDisks;
     const bool Decommission;
     TArrayHolder<TEvBlobStorage::TEvGetResult::TResponse> Responses;
 
     const bool MustRestoreFirst;
     const NKikimrBlobStorage::EGetHandleClass GetHandleClass;
+    const std::optional<TEvBlobStorage::TEvGet::TReaderTabletData> ReaderTabletData;
     const std::optional<TEvBlobStorage::TEvGet::TForceBlockTabletData> ForceBlockTabletData;
 
     static constexpr ui64 MaxRequestsInFlight = 3;
@@ -37,8 +39,6 @@ class TBlobStorageGroupMultiGetRequest : public TBlobStorageGroupRequestActor {
     std::deque<std::pair<std::unique_ptr<TEvBlobStorage::TEvGet>, ui64>> PendingGets;
 
     TStackVec<TRequestInfo, TypicalDisksInGroup> RequestInfos;
-
-    std::optional<TEvBlobStorage::TEvGet::TReaderTabletData> ReaderTabletData;
 
     void Handle(TEvBlobStorage::TEvGetResult::TPtr &ev) {
         RequestsInFlight--;
@@ -65,7 +65,7 @@ class TBlobStorageGroupMultiGetRequest : public TBlobStorageGroupRequestActor {
     }
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
-        std::unique_ptr<TEvBlobStorage::TEvGetResult> ev(new TEvBlobStorage::TEvGetResult(status, QuerySize, Info->GroupID));
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGetResult>(status, QuerySize, Info->GroupID);
         Y_ABORT_UNLESS(status != NKikimrProto::NODATA);
         for (ui32 i = 0, e = QuerySize; i != e; ++i) {
             const TEvBlobStorage::TEvGet::TQuery &query = Queries[i];
@@ -101,10 +101,12 @@ public:
         , Deadline(params.Common.Event->Deadline)
         , IsInternal(params.Common.Event->IsInternal)
         , PhantomCheck(params.Common.Event->PhantomCheck)
+        , PhantomCheckUnfencedDisks(params.Common.Event->PhantomCheckUnfencedDisks)
         , Decommission(params.Common.Event->Decommission)
         , Responses(new TEvBlobStorage::TEvGetResult::TResponse[QuerySize])
         , MustRestoreFirst(params.Common.Event->MustRestoreFirst)
         , GetHandleClass(params.Common.Event->GetHandleClass)
+        , ReaderTabletData(params.Common.Event->ReaderTabletData)
         , ForceBlockTabletData(params.Common.Event->ForceBlockTabletData)
     {}
 
@@ -116,11 +118,12 @@ public:
         for (ui32 idx = beginIdx; idx < endIdx; ++idx) {
             queries[idx - beginIdx] = Queries[idx];
         }
-        auto ev = std::make_unique<TEvBlobStorage::TEvGet>(queries, endIdx - beginIdx, Deadline, GetHandleClass,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(queries, endIdx - beginIdx, Deadline, GetHandleClass,
             MustRestoreFirst, false, ForceBlockTabletData);
         ev->IsInternal = IsInternal;
         ev->ReaderTabletData = ReaderTabletData;
         ev->PhantomCheck = PhantomCheck;
+        ev->PhantomCheckUnfencedDisks = PhantomCheckUnfencedDisks;
         ev->Decommission = Decommission;
         PendingGets.emplace_back(std::move(ev), cookie);
     }
@@ -134,7 +137,7 @@ public:
             for (size_t i = 0; PhantomCheck && i < QuerySize; ++i) {
                 Y_DEBUG_ABORT_UNLESS(Responses[i].LooksLikePhantom.has_value());
             }
-            auto ev = std::make_unique<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, 0, Info->GroupID);
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, 0, Info->GroupID);
             ev->ResponseSz = QuerySize;
             ev->Responses = std::move(Responses);
             Mon->CountGetResponseTime(Info->GetDeviceType(), GetHandleClass, ev->PayloadSizeBytes(),

@@ -16,7 +16,7 @@ public:
     { }
 
     void OnRoutesRequest(TEvRoutesRequest::TPtr& ev, const NActors::TActorContext& ctx) {
-        auto localRequest = MakeHolder<NActors::TEvInterconnect::TEvListNodes>();
+        auto localRequest = THolder(NActors::NewEvent<NActors::TEvInterconnect::TEvListNodes>());
 
         auto replyTo = ev->Sender;
         auto* actorSystem = ctx.ActorSystem();
@@ -37,7 +37,7 @@ public:
 
         auto callbackId = ctx.Register(callback.Release());
 
-        ctx.Send(new NActors::IEventHandle(NActors::GetNameserviceActorId(), callbackId, localRequest.Release()));
+        ctx.Send(NActors::IEventHandle::Create(NActors::GetNameserviceActorId(), callbackId, localRequest.Release()));
     }
 };
 

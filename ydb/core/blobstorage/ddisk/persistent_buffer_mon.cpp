@@ -237,7 +237,7 @@ namespace NKikimr {
                         inflight.Responses.empty() ? "404 Not Found" : "200 OK")
                         << "\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n"
                         << NJson::WriteJson(result, false);
-                    Send(inflight.Sender, new NMon::TEvHttpInfoRes(response.Str(), inflight.SubRequestId,
+                    Send(inflight.Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(response.Str(), inflight.SubRequestId,
                         NMon::TEvHttpInfoRes::Custom), 0, inflight.Cookie);
                     Inflight.erase(it);
                     return;
@@ -655,7 +655,7 @@ reschedule();
                     }
                     str << "</div>";
                 }
-                Send(inflight.Sender, new NMon::TEvHttpInfoRes(str.Str(), inflight.SubRequestId), 0, inflight.Cookie);
+                Send(inflight.Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), inflight.SubRequestId), 0, inflight.Cookie);
                 YDB_LOG_DEBUG("TPersistentBufferMonActor::Reply()",
                     {"marker", "BSDD39"},
                     {"responses", inflight.Responses.size()},
@@ -730,7 +730,7 @@ reschedule();
                     inflight.Requests.insert({reqCookie, r.PersistentBufferId});
                     inflight.CookieToService.insert({reqCookie, r.PersistentBufferId});
                     PBuffersInflight[reqCookie] = cookie;
-                    auto infoReq = std::make_unique<NDDisk::TEvGetPersistentBufferInfo>();
+                    auto infoReq = NActors::MakeEventUnique<NDDisk::TEvGetPersistentBufferInfo>();
                     infoReq->DescribeFreeSpace = inflight.DescribeFreeSpace;
                     infoReq->DescribeTablets = inflight.TabletsOnly;
                     infoReq->TabletsLimit = inflight.TabletsPageSize;
@@ -746,7 +746,7 @@ reschedule();
                     Reply(cookie);
                     return;
                 }
-                Schedule(TDuration::MilliSeconds(5000), new TEvents::TEvWakeup(cookie));
+                Schedule(TDuration::MilliSeconds(5000), NActors::NewEvent<TEvents::TEvWakeup>(cookie));
             }
 
             void Handle(NMon::TEvHttpInfo::TPtr& ev) {
@@ -765,7 +765,7 @@ reschedule();
                         out << "Content-Type: text/plain\r\nConnection: close\r\n\r\n" << msg << "\r\n";
                     }
 
-                    Send(ev->Sender, new NMon::TEvHttpInfoRes(out.Str(), ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom), 0,
+                    Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(out.Str(), ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom), 0,
                         ev->Cookie);
                 };
                 // When the settings form is submitted (formPresent=1), an absent checkbox
@@ -856,7 +856,7 @@ reschedule();
                     .SelectedPBs = std::move(selectedPBs),
                 };
                 auto nwId = MakeBlobStorageNodeWardenID(SelfId().NodeId());
-                Send(nwId, new TEvNodeWardenListLocalDDisks(), 0, cookie);
+                Send(nwId, NActors::NewEvent<TEvNodeWardenListLocalDDisks>(), 0, cookie);
                 YDB_LOG_DEBUG("TPersistentBufferMonActor::Handle(TEvHttpInfo)",
                     {"marker", "BSDD37"},
                     {"cookie", cookie});

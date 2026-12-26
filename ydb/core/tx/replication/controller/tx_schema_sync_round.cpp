@@ -53,10 +53,19 @@ public:
         const auto now = ctx.Now();
         Now = now;
         Replication->FinishSchemaRound(ctx.Monotonic(), result.Success);
+        if (result.SourceMismatch) {
+            Replication->RevokeSourceVerified();
+        }
+        if (!result.Success && Replication->GetDesiredState() == TReplication::EState::Done) {
+            Replication->SetSourceCheckFailed();
+        }
 
         if (Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Paused)
         {
+            if (result.Success) {
+                Replication->SetSourceVerified();
+            }
             return true;
         }
 
@@ -83,11 +92,29 @@ public:
             return true;
         }
 
+        Replication->SetSourceVerified();
+
+        if (result.LastScanCheck) {
+            Replication->SetScanCheckCursor(result.LastScanCheck);
+        }
+        for (const ui64 tid : result.ScanDone) {
+            if (Replication->FindTarget(tid) && !Replication->IsInitialSyncDone(tid)) {
+                Replication->MarkInitialSyncDone(tid);
+                db.Table<Schema::Targets>().Key(rid, tid).Update(NIceDb::TUpdate<Schema::Targets::InitialSyncDone>(true));
+            }
+        }
+
         if (result.Walked) {
+            if (!state.SourceDatabaseIdentity) {
+                state.SourceDatabaseIdentity = result.SourceDatabaseIdentity;
+            }
+            state.SourceRootIdentities.insert(result.SourceRootIdentities.begin(), result.SourceRootIdentities.end());
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
-            state.NotReplicated = result.NotReplicated;
-            state.NotReplicatedCount = result.NotReplicated.size();
+            if (SetNotReplicatedObjects(state, result.NotReplicatedObjects)) {
+                PersistNotReplicatedObjects(db, rid, state.NotReplicatedObjects);
+            }
+            state.LegacyNotReplicatedCount = 0;
             Replication->SetSchemaWalkAgain(WalkAgain);
         }
 
@@ -443,13 +470,13 @@ private:
         }
         row.PartitionCount = 0; // the destination's count is unknown: TryJoin follows the source one
         if (seen.DstIndexes) {
-            TVector<TString> skipped;
+            TVector<TNotReplicatedObject> skipped;
             for (const auto& index : seen.Indexes) {
                 if (!IsIn(*seen.DstIndexes, index)) {
-                    skipped.push_back(index);
+                    skipped.push_back({index, "Index is missing on the destination table"});
                 }
             }
-            Sort(skipped);
+            SortBy(skipped, [](const auto& index) { return index.SrcPath; });
             SetNotReplicatedIndexes(row, skipped);
         }
         row.State = ESchemaObjectState::Active;
@@ -813,20 +840,119 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
     if (replication.GetState() != TReplication::EState::Done || !IsSchemaSync(replication.GetConfig())) {
         return;
     }
-    EraseSchemaSync(db, replication.GetId(), replication.GetSchemaSync());
-    replication.GetSchemaSync() = {};
+    // An object that never joined stays listed with its reason: nothing replicates it.
+    static constexpr TStringBuf notJoined = "Not replicated: DONE before the object joined";
+    // Rounds confirm a bounded number of scans and DONE does not check the rest: listed, unlinked from its target.
+    static constexpr TStringBuf notScanned = "Initial scan not checked: DONE before its completion was confirmed";
+    static constexpr TStringBuf notAdopted = "Replica may not follow this source: DONE before its legacy target was adopted";
+    const auto rid = replication.GetId();
+    auto& state = replication.GetSchemaSync();
+    // Table targets whose own initial sync or that of one of their index targets is not done.
+    THashSet<ui64> unsyncedTables;
+    if (replication.GetConfig().GetInitialScan()) {
+        THashMap<TString, ui64> tables;
+        for (const auto* target : replication.GetTargets()) {
+            if (target->GetKind() == TReplication::ETargetKind::Table) {
+                tables.emplace(CanonizePath(target->GetSrcPath()), target->GetId());
+            }
+        }
+        for (const auto* target : replication.GetTargets()) {
+            if (replication.IsInitialSyncDone(target->GetId())) {
+                continue;
+            }
+            if (target->GetKind() == TReplication::ETargetKind::Table) {
+                unsyncedTables.insert(target->GetId());
+            } else if (target->GetKind() == TReplication::ETargetKind::IndexTable) {
+                if (const auto* tid = tables.FindPtr(CanonizePath(TString(ExtractParent(target->GetSrcIndexPath()))))) {
+                    unsyncedTables.insert(*tid);
+                }
+            }
+        }
+    }
+    // A target made before the catalog replicates its object without a row: a deferred adoption is not unjoined.
+    THashSet<ui64> linked;
+    for (const auto& [_, object] : state.Objects) {
+        linked.insert(object.TargetId);
+    }
+    THashMap<TString, const TReplication::ITarget*> legacyBySrcPath;
+    for (const auto* target : replication.GetTargets()) {
+        if (EqualToOneOf(target->GetKind(), TReplication::ETargetKind::Table, TReplication::ETargetKind::Topic)
+            && !linked.contains(target->GetId()))
+        {
+            legacyBySrcPath.emplace(CanonizePath(target->GetSrcPath()), target);
+        }
+    }
+    TMap<ui64, TSchemaObject> kept;
+    for (auto& [id, object] : state.Objects) {
+        const auto* legacy = object.TargetId ? nullptr : legacyBySrcPath.Value(object.SrcPath, nullptr);
+        if (legacy && legacy->GetKind() == object.Kind && CanonizePath(legacy->GetDstPath()) == CanonizePath(object.DstPath)) {
+            // Only adoption proves the legacy target follows this source rather than an earlier one at its path.
+            object.Issue = TString(notAdopted);
+            PersistSchemaObject(db, rid, object);
+            kept.emplace(id, std::move(object));
+            continue;
+        }
+        const bool unsynced = unsyncedTables.contains(object.TargetId);
+        // A table that lacks indexes on the replica is listed with them, unlinked from its target.
+        if (object.State == ESchemaObjectState::Active && (unsynced || !object.TargetId || !object.NotReplicatedIndexes.empty())) {
+            if (object.TargetId) {
+                object.TargetId = 0;
+                if (unsynced) {
+                    object.Issue = TString(notScanned);
+                }
+                PersistSchemaObject(db, rid, object);
+            }
+            kept.emplace(id, std::move(object));
+            continue;
+        }
+        const bool unjoined = !object.TargetId
+            && (object.State == ESchemaObjectState::Pending || object.State == ESchemaObjectState::Blocked);
+        if (!unjoined) {
+            EraseSchemaObject(db, rid, id);
+            continue;
+        }
+        if (!object.Issue.StartsWith(notJoined)) {
+            object.Issue = object.Issue ? TString(TStringBuilder() << notJoined << ": " << object.Issue) : TString(notJoined);
+            PersistSchemaObject(db, rid, object);
+        }
+        kept.emplace(id, std::move(object));
+    }
+    // The last walk's topics that are not replicated stay listed as rows with their reasons.
+    THashSet<TString> keptPaths;
+    for (const auto& [_, object] : kept) {
+        if (object.Kind == TReplication::ETargetKind::Topic) {
+            keptPaths.insert(object.SrcPath);
+        }
+    }
+    for (const auto& entry : state.NotReplicatedObjects) {
+        if (!entry.Topic || !keptPaths.insert(entry.SrcPath).second) {
+            continue;
+        }
+        // An unadopted legacy mirror at the path may still follow an earlier topic there.
+        const auto* legacy = legacyBySrcPath.Value(entry.SrcPath, nullptr);
+        const TStringBuf prefix = legacy && legacy->GetKind() == TReplication::ETargetKind::Topic
+            ? notAdopted : TStringBuf("Not replicated");
+        TSchemaObject object{.Id = state.NextObjectId++, .SrcPath = entry.SrcPath, .State = ESchemaObjectState::Blocked,
+            .Issue = TStringBuilder() << prefix << ": " << entry.Reason, .Kind = TReplication::ETargetKind::Topic};
+        PersistSchemaObject(db, rid, object);
+        kept.emplace(object.Id, std::move(object));
+    }
+    db.Table<Schema::SchemaSync>().Key(rid).Delete();
+    state = {};
+    state.Objects = std::move(kept);
 }
 
 void TController::UpdateSchemaSyncCounters(ui64 rid) {
     auto replication = Find(rid);
-    if (!replication || !IsSchemaSync(replication->GetConfig())) {
+    // Rows kept at DONE only describe what was left out; nothing degrades any more.
+    if (!replication || !IsSchemaSync(replication->GetConfig()) || replication->GetState() == TReplication::EState::Done) {
         SchemaSyncCounts.erase(rid);
         return UpdateSchemaSyncCounters();
     }
     const auto& state = replication->GetSchemaSync();
     TSchemaSyncCounts counts;
     counts.FailedTargets = CountFailedTargets(*replication);
-    counts.NotReplicatedObjects = state.NotReplicatedCount;
+    counts.NotReplicatedObjects = state.NotReplicatedObjects.size() + state.LegacyNotReplicatedCount;
     for (const auto& [_, object] : state.Objects) {
         counts.NotReplicatedObjects += object.NotReplicatedIndexes.size();
         counts.BlockedObjects += object.State == ESchemaObjectState::Blocked;

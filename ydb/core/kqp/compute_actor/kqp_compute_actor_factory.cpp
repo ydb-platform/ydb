@@ -68,8 +68,6 @@ public:
 
         MkqlLightProgramMemoryLimit.store(config.GetMkqlLightProgramMemoryLimit());
         MkqlHeavyProgramMemoryLimit.store(config.GetMkqlHeavyProgramMemoryLimit());
-        TaskMemory.store(config.GetExecutionUnitMemory());
-        ElasticMemoryPercent.store(config.GetSpillingPercent());
         MinChannelBufferSize.store(config.GetMinChannelBufferSize());
         ChannelChunkSizeLimit.store(config.GetChannelChunkSizeLimit());
         MinMemAllocSize.store(config.GetMinMemAllocSize());
@@ -87,7 +85,8 @@ public:
     }
 
     TActorId CreateKqpComputeActor(TCreateArgs&& args) override {
-        args.TraceId = GetTaskTraceParent(*args.Task, args.TraceId);
+        auto& task = *args.Task.GetTask();
+        args.TraceId = GetTaskTraceParent(task, args.TraceId);
         NYql::NDq::TComputeMemoryLimits memoryLimits;
         memoryLimits.ChannelBufferSize = 0;
         memoryLimits.MkqlLightProgramMemoryLimit = MkqlLightProgramMemoryLimit.load();
@@ -95,12 +94,13 @@ public:
         memoryLimits.MinMemAllocSize = MinMemAllocSize.load();
         memoryLimits.MinMemFreeSize = MinMemFreeSize.load();
         memoryLimits.EnableOperatorMemoryQuota = EnableOperatorMemoryQuota.load();
-        memoryLimits.ArrayBufferMinFillPercentage = args.Task->GetArrayBufferMinFillPercentage();
-        if (args.Task->HasBufferPageAllocSize()) {
-            memoryLimits.BufferPageAllocSize = args.Task->GetBufferPageAllocSize();
+        memoryLimits.ArrayBufferMinFillPercentage = task.GetArrayBufferMinFillPercentage();
+        if (task.HasBufferPageAllocSize()) {
+            memoryLimits.BufferPageAllocSize = task.GetBufferPageAllocSize();
         }
 
-        auto estimation = ResourceManager_->EstimateTaskResources(*args.Task, args.NumberOfTasks);
+        auto estimation = BuildInitialTaskResources(task, args.Task.GetProgram());
+        ResourceManager_->EstimateTaskResources(estimation, args.NumberOfTasks);
 
         NScheduler::TSchedulableOptions schedulableOptions {
             .Query = args.Query,
@@ -109,7 +109,7 @@ public:
 
         {
             ui32 inputChannelsCount = 0;
-            for (auto&& i : args.Task->GetInputs()) {
+            for (auto&& i : task.GetInputs()) {
                 inputChannelsCount += i.ChannelsSize();
             }
 
@@ -121,7 +121,7 @@ public:
                 {"chSize", estimation.ChannelBufferMemoryLimit},
                 {"chCount", estimation.ChannelBuffersCount},
                 {"chLimit", memoryLimits.ChannelBufferSize},
-                {"inputs", args.Task->InputsSize()},
+                {"inputs", task.InputsSize()},
                 {"inputChannelsCount", inputChannelsCount});
         }
 
@@ -138,7 +138,7 @@ public:
         runtimeSettings.WithProgressStats = args.WithProgressStats;
 
         if (runtimeSettings.UseSpilling) {
-            args.Task->SetEnableSpilling(runtimeSettings.UseSpilling);
+            task.SetEnableSpilling(runtimeSettings.UseSpilling);
         }
 
         if (args.Deadline) {
@@ -151,7 +151,7 @@ public:
 
         runtimeSettings.TerminateHandler = [state=args.State, query=args.QueryQuotaManager, initialMemoryLimit=args.InitialMemoryLimit,
                 elasticMemory=args.ElasticMemory,
-                txId=args.TxId, executerId=args.ExecuterId, taskId=args.Task->GetId()]
+                txId=args.TxId, executerId=args.ExecuterId, taskId=task.GetId()]
             (bool success, const NYql::TIssues& issues) {
                 YDB_LOG_DEBUG("Compute actor terminated",
                     {"problem", "finish_compute_actor"},
@@ -181,23 +181,23 @@ public:
         };
 
         ETableKind tableKind = ETableKind::Unknown;
-        if (args.Task->HasMetaId()) {
+        if (task.HasMetaId()) {
             YQL_ENSURE(args.ComputesByStages);
-            YQL_ENSURE(args.ComputesByStages->GetMetaById(*args.Task, meta) || args.Task->GetMeta().UnpackTo(&meta), "cannot take meta on MetaId exists in tasks");
+            YQL_ENSURE(args.ComputesByStages->GetMetaById(task, meta) || task.GetMeta().UnpackTo(&meta), "cannot take meta on MetaId exists in tasks");
             tableKind = tableKindExtract(meta);
-        } else if (args.Task->GetMeta().UnpackTo(&meta)) {
+        } else if (task.GetMeta().UnpackTo(&meta)) {
             tableKind = tableKindExtract(meta);
         }
 
         if (tableKind == ETableKind::Datashard || tableKind == ETableKind::Olap) {
             YQL_ENSURE(args.ComputesByStages);
-            auto& info = args.ComputesByStages->UpsertTaskWithScan(*args.Task, meta);
+            auto& info = args.ComputesByStages->UpsertTaskWithScan(task, meta);
             info.TraceId = NWilson::TTraceId(args.TraceId);
             // Allocate bookkeeping before registering the actor.
             auto& actorId = info.MutableActorIds().emplace_back();
             IActor* computeActor = CreateKqpScanComputeActor(
-                args.ExecuterId, args.TxId, args.Task, AsyncIoFactory, runtimeSettings, memoryLimits,
-                std::move(args.TraceId), std::move(args.Arena),
+                args.ExecuterId, args.TxId, std::move(args.Task), AsyncIoFactory, runtimeSettings, memoryLimits,
+                std::move(args.TraceId),
                 std::move(schedulableOptions), args.BlockTrackingMode, std::move(args.UserToken), args.Database);
             actorId = args.UseBatchPool
                 ? TlsActivationContext->Register(computeActor, TActorId(), TMailboxType::HTSwap, AppData()->BatchPoolId)
@@ -209,8 +209,8 @@ public:
                 GUCSettings = std::make_shared<TGUCSettings>(args.SerializedGUCSettings);
             }
             IActor* computeActor = NKqp::CreateKqpComputeActor(
-                args.ExecuterId, args.TxId, args.Task, AsyncIoFactory, runtimeSettings, memoryLimits,
-                std::move(args.TraceId), std::move(args.Arena),
+                args.ExecuterId, args.TxId, std::move(args.Task), AsyncIoFactory, runtimeSettings, memoryLimits,
+                std::move(args.TraceId),
                 FederatedQuerySetup, GUCSettings,
                 std::move(schedulableOptions), args.BlockTrackingMode, std::move(args.UserToken), args.Database);
             if (args.UseBatchPool) {

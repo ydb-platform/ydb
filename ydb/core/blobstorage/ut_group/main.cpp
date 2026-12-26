@@ -262,7 +262,7 @@ public:
             {"VDiskId", disk.VDiskId},
             {"overNodeId", disk.NodeId},
             {"PDiskId", disk.PDiskId});
-        runtime.Send(new IEventHandle(TEvents::TSystem::Poison, 0, disk.VDiskActorId, TActorId(), nullptr, 0), disk.NodeId);
+        runtime.Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, disk.VDiskActorId, TActorId(), nullptr, 0), disk.NodeId);
         StartVDisk(runtime, disk);
     }
 
@@ -272,7 +272,7 @@ public:
             {"overNodeId", disk.NodeId},
             {"PDiskId", disk.PDiskId},
             {"diskStatus", GetDiskStatusMap()});
-        runtime.Send(new IEventHandle(TEvents::TSystem::Poison, 0, disk.VDiskActorId, TActorId(), nullptr, 0), disk.NodeId);
+        runtime.Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, disk.VDiskActorId, TActorId(), nullptr, 0), disk.NodeId);
         Slay(runtime, disk);
         StartVDisk(runtime, disk);
     }
@@ -307,7 +307,7 @@ public:
         Slay(runtime, disk);
 
         // terminate running VDisk directly
-        runtime.Send(new IEventHandle(TEvents::TSystem::Poison, 0, disk.VDiskActorId, TActorId(), nullptr, 0), disk.NodeId);
+        runtime.Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, disk.VDiskActorId, TActorId(), nullptr, 0), disk.NodeId);
 
         // fill in new VDisk params
         const ui32 vdiskSlotId = ++NextVDiskSlotId[std::make_tuple(nodeId, pdiskId)];
@@ -334,22 +334,22 @@ public:
         for (TDiskRecord& disk : Disks) {
             if (disk.VDiskId.GroupGeneration != Info->GroupGeneration) {
                 disk.VDiskId = TVDiskID(Info->GroupID, Info->GroupGeneration, disk.VDiskId);
-                runtime.Send(new IEventHandle(disk.VDiskActorId, {}, new TEvVGenerationChange(disk.VDiskId, Info)),
+                runtime.Send(IEventHandle::Create(disk.VDiskActorId, {}, NActors::NewEvent<TEvVGenerationChange>(disk.VDiskId, Info)),
                     disk.VDiskActorId.NodeId());
             }
         }
 
         // update group info for proxy
-        runtime.Send(new IEventHandle(MakeBlobStorageProxyID(Info->GroupID), TActorId(),
-            new TEvBlobStorage::TEvConfigureProxy(Info, nullptr, StoragePoolCounters)), 1);
+        runtime.Send(IEventHandle::Create(MakeBlobStorageProxyID(Info->GroupID), TActorId(),
+            NActors::NewEvent<TEvBlobStorage::TEvConfigureProxy>(Info, nullptr, StoragePoolCounters)), 1);
     }
 
     void Slay(TTestActorSystem& runtime, TDiskRecord& disk) {
         YDB_LOG_INFO_CTX(runtime, "Slaying",
             {"VDiskId", disk.VDiskId});
         const TActorId& edge = runtime.AllocateEdgeActor(disk.NodeId);
-        auto slay = std::make_unique<NPDisk::TEvSlay>(disk.VDiskId, ++Round, disk.PDiskId, disk.VDiskSlotId);
-        runtime.Send(new IEventHandle(disk.PDiskActorId, edge, slay.release()), disk.NodeId);
+        auto slay = NActors::MakeEventUnique<NPDisk::TEvSlay>(disk.VDiskId, ++Round, disk.PDiskId, disk.VDiskSlotId);
+        runtime.Send(IEventHandle::Create(disk.PDiskActorId, edge, slay.release()), disk.NodeId);
         auto res = runtime.WaitForEdgeActorEvent({edge});
         if (const auto *ev = res->CastAsLocal<NPDisk::TEvSlayResult>()) {
             Y_VERIFY_S(ev->Status == NKikimrProto::OK || ev->Status == NKikimrProto::ALREADY, "TEvSlayResult# " << ev->ToString());
@@ -487,13 +487,13 @@ public:
 
     template<typename TEvent, typename... TArgs>
     TAutoPtr<TEventHandle<TResultFor<TEvent>>> Query(TArgs&&... args) {
-        auto q = std::make_unique<TEvent>(std::forward<TArgs>(args)...);
+        auto q = NActors::MakeEventUnique<TEvent>(std::forward<TArgs>(args)...);
         YDB_LOG_DEBUG_CTX(GetActorContext(), "Sending",
             {"prefix", Prefix},
             {"eventType", TypeName<TEvent>()},
             {"request", q->Print(false)});
         GetActorSystem()->Schedule(TDuration::MicroSeconds(TAppData::RandomProvider->Uniform(10, 100)),
-            new IEventHandle(ProxyId, SelfActorId, q.release()));
+            IEventHandle::Create(ProxyId, SelfActorId, q.release()));
         ++*Counter;
         auto ev = WaitForSpecificEvent<TResultFor<TEvent>>(&TActivityActorImpl::ProcessUnexpectedEvent);
         YDB_LOG_DEBUG_CTX(GetActorContext(), "Received",
@@ -544,7 +544,7 @@ public:
         while (readsInFlight || !readQueue.empty()) {
             const TMonotonic now = TActorCoroImpl::Monotonic();
             if (readQueue.size() && now >= nextSendTimestamp && readsInFlight < maxReadsInFlight) {
-                auto ev = std::make_unique<TEvBlobStorage::TEvGet>(readQueue.front(), 0, 0, TInstant::Max(),
+                auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(readQueue.front(), 0, 0, TInstant::Max(),
                     NKikimrBlobStorage::EGetHandleClass::FastRead, true, false);
                 YDB_LOG_DEBUG_CTX(GetActorContext(), "Sending",
                     {"prefix", Prefix},
@@ -592,7 +592,7 @@ public:
             if (numWritesRemain && now >= nextSendTimestamp && writesInFlight.size() < maxWritesInFlight) {
                 TString buffer = GenerateRandomBuffer(Cache);
                 const TLogoBlobID id(TabletId, generation, step++, 0, buffer.size(), 0);
-                auto ev = std::make_unique<TEvBlobStorage::TEvPut>(id, buffer, TInstant::Max());
+                auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(id, buffer, TInstant::Max());
                 YDB_LOG_DEBUG_CTX(GetActorContext(), "Sending",
                     {"prefix", Prefix},
                     {"TEvPut", ev->Print(false)});

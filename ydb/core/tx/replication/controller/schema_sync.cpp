@@ -9,6 +9,9 @@
 #include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 #include <util/string/join.h>
+#include <util/string/split.h>
+
+#include <tuple>
 
 namespace NKikimr::NReplication::NController {
 
@@ -128,11 +131,70 @@ bool IsTopicConsumerUnmarked(const TVector<TString>& listed, const TString& mark
     return !IsIn(listed, consumer) && publicName != marked && IsIn(listed, publicName);
 }
 
-bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes) {
+TVector<TString> SrcPaths(const TVector<TNotReplicatedObject>& entries) {
+    TVector<TString> paths(Reserve(entries.size()));
+    for (const auto& entry : entries) {
+        paths.push_back(entry.SrcPath);
+    }
+    return paths;
+}
+
+TString TControllerSchema::SchemaObjects::NotReplicatedIndexes::Encode(const Type& entries) {
+    return JoinSeq("/", SrcPaths(entries));
+}
+
+TControllerSchema::SchemaObjects::NotReplicatedIndexes::Type
+TControllerSchema::SchemaObjects::NotReplicatedIndexes::Decode(TStringBuf data) {
+    Type entries;
+    for (const auto& it : StringSplitter(data).Split('/').SkipEmpty()) {
+        entries.push_back({.SrcPath = TString(it.Token())});
+    }
+    return entries;
+}
+
+TString TControllerSchema::SchemaObjects::NotReplicatedReasons::Encode(const Type& entries) {
+    TVector<TString> reasons(Reserve(entries.size()));
+    for (const auto& entry : entries) {
+        reasons.push_back(entry.Reason);
+    }
+    return JoinSeq("\n", reasons);
+}
+
+TControllerSchema::SchemaObjects::NotReplicatedReasons::Type
+TControllerSchema::SchemaObjects::NotReplicatedReasons::Decode(TStringBuf data) {
+    Type entries;
+    for (const auto& it : StringSplitter(data).Split('\n')) {
+        entries.push_back({.Reason = TString(it.Token())});
+    }
+    return entries;
+}
+
+TVector<TNotReplicatedObject> MergeNotReplicatedReasons(
+        TVector<TNotReplicatedObject> names, const TVector<TNotReplicatedObject>& reasons) {
+    for (size_t i = 0; i < names.size(); ++i) {
+        names[i].Reason = i < reasons.size() && reasons[i].Reason
+            ? reasons[i].Reason : TString("Reason not recorded by an earlier version");
+    }
+    return names;
+}
+
+bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TNotReplicatedObject>>& indexes) {
     if (!indexes || object.NotReplicatedIndexes == *indexes) {
         return false;
     }
     object.NotReplicatedIndexes = *indexes;
+    return true;
+}
+
+bool SetNotReplicatedObjects(TSchemaSyncState& state, TVector<TNotReplicatedObject> walked) {
+    // Replies arrive in any order: keep the list sorted so an unchanged walk compares equal.
+    Sort(walked, [](const TNotReplicatedObject& a, const TNotReplicatedObject& b) {
+        return std::tie(a.SrcPath, a.Topic, a.Reason) < std::tie(b.SrcPath, b.Topic, b.Reason);
+    });
+    if (state.NotReplicatedObjects == walked) {
+        return false;
+    }
+    state.NotReplicatedObjects = std::move(walked);
     return true;
 }
 
@@ -152,8 +214,8 @@ void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) cons
     }
     out.SetObjectCount(Objects.size());
     for (const auto& [_, object] : Objects) {
-        if (object.State == ESchemaObjectState::Active) {
-            continue;
+        if (object.State == ESchemaObjectState::Active && object.TargetId) {
+            continue; // an Active row without a target is kept at DONE with its issue
         }
         auto& item = *out.AddObjects();
         item.SetSrcPath(object.SrcPath);
@@ -167,12 +229,17 @@ void TSchemaSyncState::Serialize(NKikimrReplication::TSchemaSyncState& out) cons
             item.SetIssue(object.Issue);
         }
     }
-    for (const auto& path : NotReplicated) {
-        out.AddNotReplicated(path);
+    auto add = [&](const TString& path, const TString& reason) {
+        auto& skipped = *out.AddNotReplicatedObjects();
+        skipped.SetSrcPath(path);
+        skipped.SetReason(reason);
+    };
+    for (const auto& entry : NotReplicatedObjects) {
+        add(entry.SrcPath, entry.Reason);
     }
     for (const auto& [_, object] : Objects) {
-        for (const auto& name : object.NotReplicatedIndexes) {
-            out.AddNotReplicated(TStringBuilder() << object.SrcPath << "/" << name);
+        for (const auto& index : object.NotReplicatedIndexes) {
+            add(TStringBuilder() << object.SrcPath << "/" << index.SrcPath, index.Reason);
         }
     }
 }
@@ -187,7 +254,8 @@ void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& obj
         NIceDb::TUpdate<Schema::SchemaObjects::TargetId>(object.TargetId),
         NIceDb::TUpdate<Schema::SchemaObjects::MissingCount>(object.MissingCount),
         NIceDb::TUpdate<Schema::SchemaObjects::Issue>(object.Issue),
-        NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedIndexes>(JoinSeq("/", object.NotReplicatedIndexes)),
+        NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedIndexes>(object.NotReplicatedIndexes),
+        NIceDb::TUpdate<Schema::SchemaObjects::NotReplicatedReasons>(object.NotReplicatedIndexes),
         NIceDb::TUpdate<Schema::SchemaObjects::Kind>(object.Kind),
         NIceDb::TUpdate<Schema::SchemaObjects::PartitionCount>(object.PartitionCount),
         NIceDb::TUpdate<Schema::SchemaObjects::RetryAfter>(object.RetryAfter.MicroSeconds()),
@@ -201,6 +269,18 @@ void EraseSchemaObject(NIceDb::TNiceDb& db, ui64 rid, ui64 objectId) {
     db.Table<TControllerSchema::SchemaObjects>().Key(rid, objectId).Delete();
 }
 
+TMap<TString, TString> ParseRootIdentities(const TString& value) {
+    TMap<TString, TString> identities;
+    for (const auto& line : StringSplitter(value).Split('\n').SkipEmpty()) {
+        const TStringBuf token = line.Token();
+        const auto pos = token.rfind('=');
+        if (pos != TStringBuf::npos) {
+            identities.emplace(TString(token.substr(0, pos)), TString(token.substr(pos + 1)));
+        }
+    }
+    return identities;
+}
+
 void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncState& state) {
     using Schema = TControllerSchema;
     auto row = db.Table<Schema::SchemaSync>().Key(rid);
@@ -210,12 +290,55 @@ void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncStat
         NIceDb::TUpdate<Schema::SchemaSync::InitialRoundDone>(state.InitialRoundDone),
         NIceDb::TUpdate<Schema::SchemaSync::RoundIssue>(state.RoundIssue),
         NIceDb::TUpdate<Schema::SchemaSync::NextObjectId>(state.NextObjectId),
-        NIceDb::TUpdate<Schema::SchemaSync::NotReplicatedCount>(state.NotReplicatedCount));
+        NIceDb::TUpdate<Schema::SchemaSync::NotReplicatedCount>(state.NotReplicatedObjects.size() + state.LegacyNotReplicatedCount));
+    if (state.SourceDatabaseIdentity) {
+        row.Update(NIceDb::TUpdate<Schema::SchemaSync::SourceDatabaseIdentity>(state.SourceDatabaseIdentity));
+    } else {
+        row.UpdateToNull<Schema::SchemaSync::SourceDatabaseIdentity>();
+    }
+    if (state.SourceRootIdentities) {
+        TStringBuilder roots;
+        for (const auto& [path, identity] : state.SourceRootIdentities) {
+            roots << path << '=' << identity << '\n';
+        }
+        row.Update(NIceDb::TUpdate<Schema::SchemaSync::SourceRootIdentities>(roots));
+    } else {
+        row.UpdateToNull<Schema::SchemaSync::SourceRootIdentities>();
+    }
     if (state.Version) {
         row.Update(NIceDb::TUpdate<Schema::SchemaSync::Version>(*state.Version));
     } else {
         row.Update(NIceDb::TNull<Schema::SchemaSync::Version>());
     }
+}
+
+void PersistNotReplicatedObjects(NIceDb::TNiceDb& db, ui64 rid, const TVector<TNotReplicatedObject>& entries) {
+    using Schema = TControllerSchema;
+    auto row = db.Table<Schema::SchemaSync>().Key(rid);
+    if (entries.empty()) {
+        row.Update(NIceDb::TNull<Schema::SchemaSync::NotReplicated>());
+        return;
+    }
+    NKikimrReplication::TSchemaSyncState proto;
+    for (const auto& entry : entries) {
+        auto& item = *proto.AddNotReplicatedObjects();
+        item.SetSrcPath(entry.SrcPath);
+        item.SetReason(entry.Reason);
+        item.SetTopic(entry.Topic);
+    }
+    row.Update(NIceDb::TUpdate<Schema::SchemaSync::NotReplicated>(proto.SerializeAsString()));
+}
+
+TVector<TNotReplicatedObject> ParseNotReplicatedObjects(const TString& data) {
+    NKikimrReplication::TSchemaSyncState proto;
+    TVector<TNotReplicatedObject> entries;
+    if (!proto.ParseFromString(data)) {
+        return entries; // informational: the next walk lists them again
+    }
+    for (const auto& item : proto.GetNotReplicatedObjects()) {
+        entries.push_back({item.GetSrcPath(), item.GetReason(), item.GetTopic()});
+    }
+    return entries;
 }
 
 void EraseSchemaSync(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncState& state) {

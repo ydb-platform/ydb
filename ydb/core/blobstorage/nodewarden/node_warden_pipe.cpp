@@ -51,6 +51,9 @@ void TNodeWarden::EstablishPipe() {
 
 void TNodeWarden::Handle(TEvTabletPipe::TEvClientConnected::TPtr ev) {
     TEvTabletPipe::TEvClientConnected *msg = ev->Get();
+    if (msg->ClientId != PipeClientId) {
+        return;
+    }
     if (msg->Status != NKikimrProto::OK) {
         YDB_LOG_ERROR("TEvTabletPipe::TEvClientConnected",
             {"marker", "NW71"},
@@ -72,6 +75,9 @@ void TNodeWarden::Handle(TEvTabletPipe::TEvClientConnected::TPtr ev) {
 
 void TNodeWarden::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr ev) {
     TEvTabletPipe::TEvClientDestroyed *msg = ev->Get();
+    if (msg->ClientId && msg->ClientId != PipeClientId) {
+        return;
+    }
     YDB_LOG_ERROR("Handle(TEvTabletPipe::TEvClientDestroyed)",
         {"marker", "NW42"},
         {"clientId", msg->ClientId},
@@ -138,7 +144,7 @@ void TNodeWarden::SendRegisterNode() {
         FillInWorkingSyncer(ev->Record.MutableSyncerState(), const_cast<TWorkingSyncer&>(syncer), true);
     }
 
-    SendToController(std::move(ev));
+    SendToController(std::move(ev), ++RegisterNodeCookie);
 }
 
 void TNodeWarden::SendInitialGroupRequests() {

@@ -88,15 +88,6 @@ public:
         return dropped.size() - before;
     }
 
-    void Clear(TVector<TValue>& dropped) {
-        dropped.reserve(dropped.size() + Index.size());
-        for (const TItem& item : Index) {
-            dropped.push_back(std::move(Mutable(item).Value.Value));
-        }
-        Index.clear();   // item destructors unlink from the list; counters need the reset below
-        List = TList(List.GetMaxSize());
-    }
-
     template <typename F>
     void ForEach(F&& f) const {
         for (const TItem& item : Index) {
@@ -123,6 +114,17 @@ private:
 
     using TIndex = THashSet<TItem, typename TItem::THash, typename TItem::TEqualTo>;
 
+public:
+    using TRetiredEntries = TIndex;
+
+    void DetachEntries(TRetiredEntries& retired) {
+        Y_ASSERT(retired.empty());
+        Index.swap(retired);
+        // The retired nodes must no longer link to the active LRU sentinel.
+        List = TList(List.GetMaxSize());
+    }
+
+private:
     // Only the key participates in the hash.
     static TItem& Mutable(const TItem& item) {
         return const_cast<TItem&>(item);

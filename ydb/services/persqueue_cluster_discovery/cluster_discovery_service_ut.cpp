@@ -329,7 +329,7 @@ public:
 
         TActorId clientId = ActorSystem().AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest = NHttp::THttpOutgoingRequest::CreateRequestGet("http://[::1]:" + ToString(MonPort()) + path);
-        ActorSystem().Send(new NActors::IEventHandle(HttpProxyId_, clientId, new NHttp::TEvHttpProxy::TEvHttpOutgoingRequest(httpRequest)), 0, true);
+        ActorSystem().Send(NActors::IEventHandle::Create(HttpProxyId_, clientId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest)), 0, true);
 
         return ActorSystem().GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(clientId);
     }
@@ -421,8 +421,8 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
             const TActorId sender = actorSystem.AllocateEdgeActor();
 
             actorSystem.Send(
-                new IEventHandle(NNetClassifier::MakeNetClassifierID(), sender,
-                    new NNetClassifier::TEvNetClassifier::TEvSubscribe()
+                IEventHandle::Create(NNetClassifier::MakeNetClassifierID(), sender,
+                    NActors::NewEvent<NNetClassifier::TEvNetClassifier::TEvSubscribe>()
             ));
 
             TAutoPtr<IEventHandle> handle;
@@ -450,8 +450,8 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
             const TActorId sender = actorSystem.AllocateEdgeActor();
 
             actorSystem.Send(
-                new IEventHandle(NPQ::NClusterTracker::MakeClusterTrackerID(), sender,
-                    new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe()
+                IEventHandle::Create(NPQ::NClusterTracker::MakeClusterTrackerID(), sender,
+                    NActors::NewEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe>()
             ));
 
             TAutoPtr<IEventHandle> handle;
@@ -479,10 +479,10 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
         {
             auto& actorSystem = server.ActorSystem();
             const TActorId sender = actorSystem.AllocateEdgeActor();
-            actorSystem.Send(new IEventHandle(
+            actorSystem.Send(IEventHandle::Create(
                 NPQ::NClusterTracker::MakeClusterTrackerID(),
                 sender,
-                new NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe()));
+                NActors::NewEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvSubscribe>()));
             TAutoPtr<IEventHandle> handle;
             const auto event = actorSystem.GrabEdgeEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvClustersUpdate>(handle);
             UNIT_ASSERT(event->ClustersList);
@@ -713,8 +713,8 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
             const TActorId sender = actorSystem.AllocateEdgeActor();
 
             actorSystem.Send(
-                new IEventHandle(NNetClassifier::MakeNetClassifierID(), sender,
-                    new NNetClassifier::TEvNetClassifier::TEvSubscribe()
+                IEventHandle::Create(NNetClassifier::MakeNetClassifierID(), sender,
+                    NActors::NewEvent<NNetClassifier::TEvNetClassifier::TEvSubscribe>()
             ));
 
             TAutoPtr<IEventHandle> handle;
@@ -807,10 +807,10 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
 
     static bool RequestGetClustersListSuccess(TTestActorRuntime& actorSystem) {
         const TActorId sender = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(new IEventHandle(
+        actorSystem.Send(IEventHandle::Create(
             NPQ::NClusterTracker::MakeClusterTrackerID(),
             sender,
-            new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList()));
+            NActors::NewEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList>()));
         TAutoPtr<IEventHandle> handle;
         const auto* event = actorSystem.GrabEdgeEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse>(handle);
         UNIT_ASSERT(event);
@@ -906,10 +906,10 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
         {
             auto& actorSystem = server.ActorSystem();
             const TActorId sender = actorSystem.AllocateEdgeActor();
-            actorSystem.Send(new IEventHandle(
+            actorSystem.Send(IEventHandle::Create(
                 NPQ::NClusterTracker::MakeClusterTrackerID(),
                 sender,
-                new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList()));
+                NActors::NewEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList>()));
             TAutoPtr<IEventHandle> handle;
             const auto event = actorSystem.GrabEdgeEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse>(handle);
             UNIT_ASSERT(event->Success);
@@ -1089,10 +1089,10 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
         auto& actorSystem = server.ActorSystem();
         const TActorId sender = actorSystem.AllocateEdgeActor();
         for (size_t i = 0; i < 32; ++i) {
-            actorSystem.Send(new IEventHandle(
+            actorSystem.Send(IEventHandle::Create(
                 NPQ::NClusterTracker::MakeClusterTrackerID(),
                 sender,
-                new TEvents::TEvWakeup()));
+                NActors::NewEvent<TEvents::TEvWakeup>()));
         }
 
         TFancyGRpcWrapper wrapper(server.GrpcPort());
@@ -1339,10 +1339,10 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
         TWriteWeights last;
         for (size_t i = 0; i < 100; ++i) {
             const TActorId sender = actorSystem.AllocateEdgeActor();
-            actorSystem.Send(new IEventHandle(
+            actorSystem.Send(IEventHandle::Create(
                 NPQ::NClusterTracker::MakeClusterTrackerID(),
                 sender,
-                new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList()));
+                NActors::NewEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList>()));
             TAutoPtr<IEventHandle> handle;
             const auto* event = actorSystem.GrabEdgeEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse>(handle);
             UNIT_ASSERT(event);
@@ -1410,10 +1410,10 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
         WaitForAccountWriteWeights(server.ActorSystem(), "prod", {{"dc1", 8}, {"dc2", 4}});
         {
             const TActorId sender = server.ActorSystem().AllocateEdgeActor();
-            server.ActorSystem().Send(new IEventHandle(
+            server.ActorSystem().Send(IEventHandle::Create(
                 NPQ::NClusterTracker::MakeClusterTrackerID(),
                 sender,
-                new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList()));
+                NActors::NewEvent<NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList>()));
             TAutoPtr<IEventHandle> handle;
             const auto* event = server.ActorSystem().GrabEdgeEvent<
                 NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse>(handle);
@@ -1444,6 +1444,64 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
         UNIT_ASSERT_VALUES_EQUAL(
             result.write_sessions_clusters(0).primary_cluster_selection_reason(),
             WriteSessionClusters::CLIENT_PREFERENCE);
+    }
+
+    Y_UNIT_TEST(TestLocalClusterOnly) {
+        TPQCDServer server;
+        server.SetNetDataViaFile("::1/128\tfancy_datacenter");
+        server.MutableSettings().FeatureFlags.SetEnablePQClusterDiscoveryLocalOnly(true);
+        server.Run();
+
+        server.PQClient().InitRoot();
+        server.PQClient().InitDCs(NPersQueueTests::DEFAULT_CLUSTERS_LIST, "dc1");
+        server.WaitUntilHealthy();
+
+        TFancyGRpcWrapper wrapper(server.GrpcPort());
+        wrapper.WaitForExactClustersDataVersion(1);
+
+        ClusterInfo c1Info;
+        c1Info.set_name("dc1");
+        c1Info.set_endpoint("localhost");
+        c1Info.set_available(true);
+
+        {
+            DiscoverClustersRequest request;
+            request.add_read_sessions()->mutable_all_original();
+            auto* writeSessionParams = request.add_write_sessions();
+            writeSessionParams->set_topic("topic12");
+            writeSessionParams->set_source_id("topic1.log");
+            writeSessionParams->set_partition_group(42);
+
+            DiscoverClustersResult result;
+            CallPQCDAndAssert(wrapper, request, result, 1, 1, 1);
+
+            const auto& writeSessionClusters = result.write_sessions_clusters(0);
+            UNIT_ASSERT_VALUES_EQUAL(writeSessionClusters.clusters_size(), 1);
+            VerifyEqualClusterInfo(writeSessionClusters.clusters(0), c1Info);
+
+            const auto& readSessionClusters = result.read_sessions_clusters(0);
+            UNIT_ASSERT_VALUES_EQUAL(readSessionClusters.clusters_size(), 1);
+            VerifyEqualClusterInfo(readSessionClusters.clusters(0), c1Info);
+        }
+        {
+            DiscoverClustersRequest request;
+            auto* writeSessionParams = request.add_write_sessions();
+            writeSessionParams->set_topic("topic");
+            writeSessionParams->set_source_id("topic1.log");
+            writeSessionParams->set_preferred_cluster_name("dc2");
+
+            DiscoverClustersResult result;
+            UNIT_ASSERT_VALUES_EQUAL(wrapper.PerformRpc(request, result), Ydb::StatusIds::BAD_REQUEST);
+        }
+        {
+            DiscoverClustersRequest request;
+            auto* readSessionParams = request.add_read_sessions();
+            readSessionParams->set_mirror_to_cluster("dc2");
+            readSessionParams->set_topic("megatopic");
+
+            DiscoverClustersResult result;
+            UNIT_ASSERT_VALUES_EQUAL(wrapper.PerformRpc(request, result), Ydb::StatusIds::BAD_REQUEST);
+        }
     }
 
     Y_UNIT_TEST(TestHealthAndPingPages) {

@@ -870,164 +870,12 @@ void TAlterTableCommand::DoExecute(ICommandContextPtr context)
 void TSelectRowsCommand::Register(TRegistrar registrar)
 {
     registrar.Parameter("query", &TThis::Query);
-
-    registrar.ParameterWithUniversalAccessor<std::optional<i64>>(
-        "input_row_limit",
-        [] (TThis* command) -> auto& {
-            return command->Options.InputRowLimit;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<std::optional<i64>>(
-        "output_row_limit",
-        [] (TThis* command) -> auto& {
-            return command->Options.OutputRowLimit;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<bool>(
-        "allow_full_scan",
-        [] (TThis* command) -> auto& {
-            return command->Options.AllowFullScan;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<bool>(
-        "allow_join_without_index",
-        [] (TThis* command) -> auto& {
-            return command->Options.AllowJoinWithoutIndex;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<std::optional<std::string>>(
-        "execution_pool",
-        [] (TThis* command) -> auto& {
-            return command->Options.ExecutionPool;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<bool>(
-        "fail_on_incomplete_result",
-        [] (TThis* command) -> auto& {
-            return command->Options.FailOnIncompleteResult;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<bool>(
-        "enable_code_cache",
-        [] (TThis* command) -> auto& {
-            return command->Options.EnableCodeCache;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<TUserWorkloadDescriptor>(
-        "workload_descriptor",
-        [] (TThis* command) -> auto& {
-            return command->Options.WorkloadDescriptor;
-        })
-        .Optional(/*init*/ false);
-
     registrar.Parameter("enable_statistics", &TThis::EnableStatistics)
         .Optional();
-
-    registrar.ParameterWithUniversalAccessor<EReplicaConsistency>(
-        "replica_consistency",
-        [] (TThis* command) -> auto& {
-            return command->Options.ReplicaConsistency;
-        })
-        .Optional(/*init*/ false);
-
     registrar.Parameter("placeholder_values", &TThis::PlaceholderValues)
         .Optional();
 
-    registrar.ParameterWithUniversalAccessor<bool>(
-        "use_canonical_null_relations",
-        [] (TThis* command) -> auto& {
-            return command->Options.UseCanonicalNullRelations;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<std::optional<EExecutionBackend>>(
-        "execution_backend",
-        [] (TThis* command) -> auto& {
-            return command->Options.ExecutionBackend;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<std::optional<EOptimizationLevel>>(
-        "optimization_level",
-        [] (TThis* command) -> auto& {
-            return command->Options.OptimizationLevel;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<TVersionedReadOptions>(
-        "versioned_read_options",
-        [] (TThis* command) -> auto& {
-            return command->Options.VersionedReadOptions;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<std::optional<bool>>(
-        "use_lookup_cache",
-        [] (TThis* command) -> auto& {
-            return command->Options.UseLookupCache;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<std::optional<i64>>(
-        "rowset_processing_batch_size",
-        [] (TThis* command) -> auto& {
-            return command->Options.RowsetProcessingBatchSize;
-        })
-        .GreaterThan(0)
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<std::optional<i64>>(
-        "write_rowset_size",
-        [] (TThis* command) -> auto& {
-            return command->Options.WriteRowsetSize;
-        })
-        .GreaterThan(0)
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<std::optional<i64>>(
-        "max_join_batch_size",
-        [] (TThis* command) -> auto& {
-            return command->Options.MaxJoinBatchSize;
-        })
-        .GreaterThan(0)
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<std::optional<bool>>(
-        "use_order_by_in_join_subqueries",
-        [] (TThis* command) -> auto& {
-            return command->Options.UseOrderByInJoinSubqueries;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<std::optional<bool>>(
-        "enable_parallelize_unordered_group_by",
-        [] (TThis* command) -> auto& {
-            return command->Options.EnableParallelizeUnorderedGroupBy;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<std::optional<EStatisticsAggregation>>(
-        "statistics_aggregation",
-        [] (TThis* command) -> auto& {
-            return command->Options.StatisticsAggregation;
-        })
-        .Optional(/*init*/ false);
-
-    registrar.ParameterWithUniversalAccessor<std::optional<int>>(
-        "hyper_log_log_precision",
-        [] (TThis* command) -> auto& {
-            return command->Options.HyperLogLogPrecision;
-        })
-        .GreaterThan(6)
-        .LessThan(15)
-        .Optional(/*init*/ false);
+    NApi::NDetail::RegisterSelectRowsOptions(MakeOptionsRegistrar(registrar));
 }
 
 bool TSelectRowsCommand::HasResponseParameters() const
@@ -1072,9 +920,9 @@ void TSelectRowsCommand::DoExecute(ICommandContextPtr context)
     auto output = context->Request().OutputStream;
     auto writer = CreateSchemafulWriterForFormat(format, rowset->GetSchema(), output);
 
-    Y_UNUSED(writer->Write(rowset->GetRows()));
-
-    WaitFor(writer->Close())
+    WaitForFast(writer->WriteRows(rowset->GetRows()))
+        .ThrowOnError();
+    WaitForFast(writer->Close())
         .ThrowOnError();
 }
 
@@ -1370,8 +1218,9 @@ void TLookupRowsCommand::DoExecute(ICommandContextPtr context)
             .ValueOrThrow();
         produceResponseParameters(result);
         auto writer = CreateVersionedWriterForFormat(format, result.Rowset->GetSchema(), output);
-        Y_UNUSED(writer->Write(result.Rowset->GetRows()));
-        WaitFor(writer->Close())
+        WaitForFast(writer->WriteRows(result.Rowset->GetRows()))
+            .ThrowOnError();
+        WaitForFast(writer->Close())
             .ThrowOnError();
     } else {
         auto resultFuture = clientBase->LookupRows(
@@ -1383,8 +1232,9 @@ void TLookupRowsCommand::DoExecute(ICommandContextPtr context)
             .ValueOrThrow();
         produceResponseParameters(result);
         auto writer = CreateSchemafulWriterForFormat(format, result.Rowset->GetSchema(), output);
-        Y_UNUSED(writer->Write(result.Rowset->GetRows()));
-        WaitFor(writer->Close())
+        WaitForFast(writer->WriteRows(result.Rowset->GetRows()))
+            .ThrowOnError();
+        WaitForFast(writer->Close())
             .ThrowOnError();
     }
 }
@@ -1454,13 +1304,15 @@ void TPullRowsCommand::DoExecute(ICommandContextPtr context)
 
     if (pullResult.Versioned) {
         auto writer = CreateVersionedWriterForFormat(format, pullResult.Rowset->GetSchema(), output);
-        Y_UNUSED(writer->Write(ReinterpretCastRange<TVersionedRow>(pullResult.Rowset->GetRows())));
-        WaitFor(writer->Close())
+        WaitForFast(writer->WriteRows(ReinterpretCastRange<TVersionedRow>(pullResult.Rowset->GetRows())))
+            .ThrowOnError();
+        WaitForFast(writer->Close())
             .ThrowOnError();
     } else {
         auto writer = CreateSchemafulWriterForFormat(format, pullResult.Rowset->GetSchema(), output);
-        Y_UNUSED(writer->Write(ReinterpretCastRange<TUnversionedRow>(pullResult.Rowset->GetRows())));
-        WaitFor(writer->Close())
+        WaitForFast(writer->WriteRows(ReinterpretCastRange<TUnversionedRow>(pullResult.Rowset->GetRows())))
+            .ThrowOnError();
+        WaitForFast(writer->Close())
             .ThrowOnError();
     }
 }

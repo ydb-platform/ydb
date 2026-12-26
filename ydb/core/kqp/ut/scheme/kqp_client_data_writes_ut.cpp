@@ -1,3 +1,4 @@
+#include <ydb/core/blobstorage/base/blobstorage_database_space_events.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
@@ -5,6 +6,13 @@
 #include <ydb/core/grpc_services/service_yql_scripting.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/protos/index_builder.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/tablet_helpers/runtime.h>
+#include <ydb/core/tx/data_events/common/error_codes.h>
+#include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/scheme_board/events.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 #include <ydb/public/api/protos/ydb_scripting.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/import/import.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_scripting.h>
@@ -38,6 +46,50 @@ void CreateTable(NYdb::NTable::TSession& session, bool column = false) {
         << (column ? " PARTITION BY HASH(Key) WITH (STORE = COLUMN)" : "");
     auto result = session.ExecuteSchemeQuery(sql).GetValueSync();
     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+}
+
+void CheckImportDataSchemeError(const NYdb::TStatus& status, TStringBuf error) {
+    UNIT_ASSERT_VALUES_EQUAL_C(status.GetStatus(), NYdb::EStatus::SCHEME_ERROR, status.GetIssues().ToString());
+    UNIT_ASSERT_STRING_CONTAINS(status.GetIssues().ToString(), error);
+}
+
+void CheckImportDataRejectsBuildingColumn(NActors::TTestActorRuntime& runtime, NYdb::NImport::TImportClient& import,
+        const TString& tablePath, const NYdb::NImport::TImportYdbDumpDataSettings& importSettings)
+{
+    // Both imports need to see the schema published for the active build.
+    const auto path = SplitPath(tablePath);
+    auto syncLookup = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](const auto& ev) {
+        for (auto& entry : ev->Get()->Request->ResultSet) {
+            if (entry.Path == path) {
+                entry.SyncVersion = true;
+            }
+        }
+    });
+    bool sentUpload = false;
+    auto observeUpload = runtime.AddObserver<TEvDataShard::TEvUploadRowsRequest>([&](const auto& ev) {
+        UNIT_ASSERT(ev->Get()->Record.GetRequireNoActiveColumnBuild());
+        sentUpload = true;
+    });
+    auto withBuildingColumn = importSettings;
+    withBuildingColumn.AppendColumns("DefaultValue");
+    const auto overwrite = [&] {
+        return runtime.WaitFuture(import.ImportData(tablePath, TString("1,\"one\",999\n"), withBuildingColumn));
+    };
+    CheckImportDataSchemeError(overwrite(), "column DefaultValue is being built");
+    UNIT_ASSERT(!sentUpload);
+
+    // Hide the build flag from the RPC to exercise the DataShard check with the same schema version.
+    auto hideBuild = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](const auto& ev) {
+        for (auto& entry : ev->Get()->Request->ResultSet) {
+            if (entry.Path == path) {
+                for (auto& [_, column] : entry.Columns) {
+                    column.IsBuildInProgress = false;
+                }
+            }
+        }
+    });
+    CheckImportDataSchemeError(overwrite(), "column DefaultValue is being built");
+    UNIT_ASSERT(sentUpload);
 }
 
 } // namespace
@@ -241,7 +293,7 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
 
         if constexpr (streaming) {
             const auto sender = runtime.AllocateEdgeActor();
-            auto request = MakeHolder<TEvKqp::TEvQueryRequest>();
+            auto request = NActors::MakeEventUnique<TEvKqp::TEvQueryRequest>();
             ActorIdToProto(sender, request->Record.MutableRequestActorId());
 
             auto* query = request->Record.MutableRequest();
@@ -250,7 +302,7 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
             query->SetType(NKikimrKqp::QUERY_TYPE_SQL_SCRIPT_STREAMING);
             query->SetQuery(write);
             query->SetIsInternalCall(internalCall);
-            runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeKqpProxyID(runtime.GetNodeId()), sender, request.release()));
 
             auto response = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender, TDuration::Seconds(30));
             UNIT_ASSERT(response);
@@ -327,6 +379,114 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
             NArrow::SerializeBatchNoCompression(batch), NArrow::SerializeSchema(*schema)).GetValueSync(), enableClientModifications);
     }
 
+    Y_UNIT_TEST_TWIN(BulkUpsertColumnTableSpaceErrors, separate) {
+        auto settings = Settings(true).SetUseRealThreads(false).SetAuthToken("root@builtin");
+        settings.AppConfig.MutableGRpcConfig()->SetGRpcProxyCount(1);
+        TKikimrRunner kikimr(settings);
+        auto& server = kikimr.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        auto client = kikimr.GetTableClient(NYdb::NTable::TClientSettings()
+            .RetrySettings(NYdb::NRetry::TRetryOperationSettings().MaxRetries(0)));
+        auto session = kikimr.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        kikimr.RunCall([&] { CreateTable(session, true); });
+
+        const auto proxy = runtime.GetLocalServiceId(NGRpcService::CreateGRpcRequestProxyId());
+        bool exhausted = false;
+        auto observer = runtime.AddObserver<TSchemeBoardEvents::TEvNotifyUpdate>([&](const auto& ev) {
+            if (ev->Recipient == proxy && ev->Get()->Path == "/Root") {
+                const auto& state = ev->Get()->DescribeSchemeResult.GetPathDescription().GetDomainDescription().GetDomainState();
+                exhausted = state.GetStorageSpaceExhausted() && state.GetSeparateStorageSpaceErrors() == separate;
+            }
+        });
+        const auto schemeShard = Tests::ChangeStateStorage(Tests::SchemeRoot, server.GetSettings().Domain);
+        ForwardToTablet(runtime, schemeShard, runtime.AllocateEdgeActor(),
+            new TEvBlobStorage::TEvControllerDatabaseSpaceState(TPathId(schemeShard, 1), true, separate));
+        runtime.WaitFor("storage exhaustion at the gRPC proxy", [&] { return exhausted; });
+
+        const auto check = [](const NYdb::TStatus& result) {
+            const auto& issues = result.GetIssues();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::UNAVAILABLE, issues.ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(issues.Size(), 1, issues.ToString());
+            const auto& issue = *issues.begin();
+            if constexpr (separate) {
+                UNIT_ASSERT_VALUES_EQUAL(issue.GetCode(), static_cast<ui32>(NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED));
+                UNIT_ASSERT_VALUES_EQUAL(issue.GetMessage(), "Database storage space exhausted");
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(issue.GetCode(), static_cast<ui32>(NYql::TIssuesIds::DEFAULT_ERROR));
+                UNIT_ASSERT_STRING_CONTAINS(issue.GetMessage(), "database is out of disk space");
+            }
+        };
+        auto rows = NYdb::TValueBuilder().BeginList().AddListItem().BeginStruct()
+            .AddMember("Key").Uint64(1).AddMember("Value").Utf8("one")
+            .EndStruct().EndList().Build();
+        check(runtime.WaitFuture(client.BulkUpsert("/Root/Test", std::move(rows))));
+        Ydb::Formats::CsvSettings csv;
+        csv.set_header(true);
+        check(runtime.WaitFuture(client.BulkUpsert("/Root/Test", NYdb::NTable::EDataFormat::CSV,
+            "Key,Value\n2,two\n", {}, NYdb::NTable::TBulkUpsertSettings().FormatSettings(csv.SerializeAsString()))));
+    }
+
+    Y_UNIT_TEST(UploadRowsSpaceErrors) {
+        TKikimrRunner kikimr(Settings(true).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetTableClient(NYdb::NTable::TClientSettings()
+            .RetrySettings(NYdb::NRetry::TRetryOperationSettings().MaxRetries(0)));
+        auto session = kikimr.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        kikimr.RunCall([&] { CreateTable(session); });
+        NYdb::NImport::TImportClient import(kikimr.GetDriver());
+
+        // Simulate replies from tablets with and without structured space issues.
+        const auto check = [&](bool quota, bool storage, bool structured) {
+            auto observer = runtime.AddObserver<TEvDataShard::TEvUploadRowsResponse>([&](const auto& ev) {
+                auto& record = ev->Get()->Record;
+                record.SetStatus(quota ? NKikimrTxDataShard::TError::DATABASE_DISK_SPACE_QUOTA_EXCEEDED
+                                       : NKikimrTxDataShard::TError::DATABASE_STORAGE_SPACE_EXHAUSTED);
+                if (structured) {
+                    NYql::IssuesToMessage(NEvWrite::NErrorCodes::DatabaseSpaceIssues(quota, storage), record.MutableIssues());
+                } else {
+                    record.SetErrorDescription("Cannot perform writes: database is out of disk space");
+                }
+            });
+            const auto checkResult = [&](const NYdb::TStatus& result) {
+                const auto& issues = result.GetIssues();
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::UNAVAILABLE, issues.ToString());
+                UNIT_ASSERT_VALUES_EQUAL_C(issues.Size(), quota && storage ? 2 : 1, issues.ToString());
+                auto issue = issues.begin();
+                if (quota && !structured) {
+                    UNIT_ASSERT_VALUES_EQUAL(issue->GetCode(), static_cast<ui32>(NYql::TIssuesIds::DEFAULT_ERROR));
+                    UNIT_ASSERT_STRING_CONTAINS(issue->GetMessage(), "database is out of disk space");
+                    return;
+                }
+                if (quota) {
+                    UNIT_ASSERT_VALUES_EQUAL(issue->GetCode(), static_cast<ui32>(NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED));
+                    UNIT_ASSERT_VALUES_EQUAL(issue->GetMessage(), "Database disk space quota exceeded");
+                    ++issue;
+                }
+                if (storage) {
+                    UNIT_ASSERT_VALUES_EQUAL(issue->GetCode(), static_cast<ui32>(NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED));
+                    UNIT_ASSERT_VALUES_EQUAL(issue->GetMessage(), "Database storage space exhausted");
+                }
+            };
+            auto rows = NYdb::TValueBuilder().BeginList().AddListItem().BeginStruct()
+                .AddMember("Key").Uint64(1).AddMember("Value").Utf8("one")
+                .EndStruct().EndList().Build();
+            checkResult(runtime.WaitFuture(client.BulkUpsert("/Root/Test", std::move(rows))));
+            const auto imported = runtime.WaitFuture(import.ImportData("/Root/Test", TString("1,\"one\"\n"),
+                NYdb::NImport::TImportYdbDumpDataSettings().AppendColumns("Key").AppendColumns("Value")));
+            if (quota && !structured) {
+                UNIT_ASSERT_VALUES_EQUAL(imported.GetStatus(), NYdb::EStatus::INTERNAL_ERROR);
+                UNIT_ASSERT_STRING_CONTAINS(imported.GetIssues().ToString(), "database is out of disk space");
+            } else {
+                checkResult(imported);
+            }
+        };
+        for (bool structured : {false, true}) {
+            check(true, false, structured);
+            check(false, true, structured);
+        }
+        check(true, true, true);
+    }
+
     Y_UNIT_TEST_TWIN(LocalBulkUpsert, enableClientModifications) {
         TKikimrRunner kikimr(Settings(enableClientModifications));
         auto client = kikimr.GetTableClient();
@@ -356,6 +516,99 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
         NYdb::NImport::TImportClient import(kikimr.GetDriver());
         CheckWrite(import.ImportData("/Root/Test", TString("1,\"one\"\n"),
             NYdb::NImport::TImportYdbDumpDataSettings().AppendColumns("Key").AppendColumns("Value")).GetValueSync(), enableClientModifications);
+    }
+
+    Y_UNIT_TEST_TWIN(ImportDataRejectsStaleSchema, DuringDefaultBackfill) {
+        TKikimrRunner kikimr(Settings(true).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        kikimr.RunCall([&] { CreateTable(session); });
+
+        const TString tablePath = "/Root/Test";
+        NYdb::NImport::TImportClient import(kikimr.GetDriver());
+        NYdb::NImport::TImportYdbDumpDataSettings importSettings;
+        importSettings.AppendColumns("Key").AppendColumns("Value");
+        const auto seed = runtime.WaitFuture(import.ImportData(tablePath, TString("1,\"one\"\n3,\"three\"\n"), importSettings));
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+
+        NActors::TBlockEvents<TEvDataShard::TEvUploadRowsRequest> upload(runtime);
+        auto staleImport = import.ImportData(tablePath, TString("2,\"two\"\n"), importSettings);
+        runtime.WaitFor("ImportData upload", [&] { return !upload.empty(); });
+        upload.Stop();
+
+        NActors::TBlockEvents<TEvDataShard::TEvBuildIndexProgressResponse> backfillDone(runtime, [](const auto& ev) {
+            return DuringDefaultBackfill && ev->Get()->Record.GetStatus() == NKikimrIndexBuilder::EBuildStatus::DONE;
+        });
+        auto query = kikimr.GetQueryClient();
+        auto alter = query.ExecuteQuery("ALTER TABLE `/Root/Test` ADD COLUMN DefaultValue Int32 NOT NULL DEFAULT 42",
+            NYdb::NQuery::TTxControl::NoTx());
+        if constexpr (DuringDefaultBackfill) {
+            // Hold the completion event after the scan has passed key 2 and before the schema is finalized.
+            runtime.WaitFor("backfill scan completion", [&] { return !backfillDone.empty(); });
+
+            CheckImportDataRejectsBuildingColumn(runtime, import, tablePath, importSettings);
+        } else {
+            runtime.WaitFor("ALTER TABLE completion", [&] { return alter.HasValue() || alter.HasException(); });
+        }
+
+        upload.Unblock();
+        const auto result = runtime.WaitFuture(staleImport);
+        backfillDone.Stop().Unblock();
+        const auto altered = runtime.WaitFuture(alter);
+        UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+
+        CheckImportDataSchemeError(result, DuringDefaultBackfill ? "column DefaultValue is being built" : "Schema version mismatch");
+        const auto read = runtime.WaitFuture(query.ExecuteQuery("SELECT Key, DefaultValue FROM `/Root/Test` ORDER BY Key",
+            NYdb::NQuery::TTxControl::BeginTx().CommitTx()));
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        CompareYson("[[1u;42];[3u;42]]", FormatResultSetYson(read.GetResultSet(0)));
+    }
+
+    Y_UNIT_TEST(ImportDataRejectsUploadDuringGlobalSyncIndexBuild) {
+        TKikimrRunner kikimr(Settings(true).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+        kikimr.RunCall([&] { CreateTable(session); });
+
+        const TString tablePath = "/Root/Test";
+        NYdb::NImport::TImportClient import(kikimr.GetDriver());
+        NYdb::NImport::TImportYdbDumpDataSettings importSettings;
+        importSettings.AppendColumns("Key").AppendColumns("Value");
+        const auto seed = runtime.WaitFuture(import.ImportData(tablePath, TString("1,\"one\"\n3,\"three\"\n"), importSettings));
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+
+        NActors::TBlockEvents<TEvDataShard::TEvUploadRowsRequest> upload(runtime);
+        auto staleImport = import.ImportData(tablePath, TString("2,\"two\"\n"), importSettings);
+        runtime.WaitFor("ImportData upload before ADD INDEX", [&] { return !upload.empty(); });
+        upload.Stop();
+
+        // Release the upload after the index scan has passed key 2, while the build is still active.
+        NActors::TBlockEvents<TEvDataShard::TEvBuildIndexProgressResponse> backfillDone(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetStatus() == NKikimrIndexBuilder::EBuildStatus::DONE;
+        });
+        auto query = kikimr.GetQueryClient();
+        auto alter = query.ExecuteQuery("ALTER TABLE `/Root/Test` ADD INDEX ValueIndex GLOBAL SYNC ON (Value)",
+            NYdb::NQuery::TTxControl::NoTx());
+        runtime.WaitFor("index backfill scan completion", [&] { return !backfillDone.empty(); });
+
+        upload.Unblock();
+        const auto imported = runtime.WaitFuture(staleImport);
+        backfillDone.Stop().Unblock();
+        const auto altered = runtime.WaitFuture(alter);
+        UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+
+        const auto readKeys = [&](const TString& sql) {
+            const auto result = runtime.WaitFuture(query.ExecuteQuery(sql, NYdb::NQuery::TTxControl::BeginTx().CommitTx()));
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return FormatResultSetYson(result.GetResultSet(0));
+        };
+        const auto tableKeys = readKeys("SELECT Key FROM `/Root/Test` ORDER BY Key");
+        const auto indexKeys = readKeys("SELECT Key FROM `/Root/Test` VIEW ValueIndex WHERE Value IS NOT NULL ORDER BY Key");
+        UNIT_ASSERT_VALUES_EQUAL_C(tableKeys, indexKeys, "ImportData status: " << imported.GetStatus());
+        CompareYson("[[1u];[3u]]", tableKeys);
+        CheckImportDataSchemeError(imported, "Schema version mismatch");
     }
 }
 } // namespace NKikimr::NKqp

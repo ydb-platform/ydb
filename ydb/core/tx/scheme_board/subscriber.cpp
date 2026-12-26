@@ -415,11 +415,11 @@ class TReplicaSubscriber: public TMonitorableActor<TDerived> {
     void PassAway() override {
         YDB_LOG_CREATE_CONTEXT(LogPrefix());
         if (Replica.NodeId() != this->SelfId().NodeId()) {
-            this->Send(MakeInterconnectProxyId(Replica.NodeId()), new TEvents::TEvUnsubscribe());
+            this->Send(MakeInterconnectProxyId(Replica.NodeId()), NActors::NewEvent<TEvents::TEvUnsubscribe>());
         }
 
         this->Send(Replica, new NInternalEvents::TEvUnsubscribe(Path));
-        this->Send(Parent, new TEvents::TEvGone());
+        this->Send(Parent, NActors::NewEvent<TEvents::TEvGone>());
 
         TMonitorableActor<TDerived>::PassAway();
     }
@@ -519,7 +519,7 @@ class TSubscriberProxy: public TMonitorableActor<TDerived> {
 
         ReplicaSubscriber = TActorId();
         this->Send(Parent, new NInternalEvents::TEvNotifyBuilder(Path, true));
-        this->Become(&TDerived::StateSleep, Delay, new TEvents::TEvWakeup());
+        this->Become(&TDerived::StateSleep, Delay, NActors::NewEvent<TEvents::TEvWakeup>());
         Delay = Min(Delay * 2, MaxDelay);
     }
 
@@ -1036,7 +1036,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
                 {"cookie", ev->Cookie});
         }
 
-        this->Send(Owner, new NInternalEvents::TEvSyncResponse(Path, !syncIsComplete), 0, ev->Cookie);
+        this->Send(Owner, NActors::NewEvent<NInternalEvents::TEvSyncResponse>(Path, !syncIsComplete), 0, ev->Cookie);
 
         CurrentSyncRequest = 0;
         PendingSync.clear();
@@ -1219,7 +1219,7 @@ public:
         TMonitorableActor<TDerived>::Bootstrap();
 
         const TActorId proxy = MakeStateStorageProxyID();
-        this->Send(proxy, new TEvStateStorage::TEvResolveSchemeBoard(Path, true), IEventHandle::FlagTrackDelivery);
+        this->Send(proxy, NActors::NewEvent<TEvStateStorage::TEvResolveSchemeBoard>(Path, true), IEventHandle::FlagTrackDelivery);
         this->Become(&TDerived::StateResolve);
     }
 

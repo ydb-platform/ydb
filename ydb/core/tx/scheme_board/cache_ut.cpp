@@ -82,7 +82,7 @@ TNavigate::TEntry TCacheTestBase::TestNavigateImpl(THolder<TNavigate> request, T
     }
 
     const TActorId edge = Context->AllocateEdgeActor();
-    Context->Send(SchemeCache, edge, new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()), 0, cookie, 0, true);
+    Context->Send(SchemeCache, edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)), 0, cookie, 0, true);
     auto ev = Context->GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(edge);
 
     UNIT_ASSERT(ev->Get());
@@ -140,7 +140,7 @@ TResolve::TEntry TCacheTestBase::TestResolve(const TTableId& tableId, TResolve::
     }
 
     const TActorId edge = Context->AllocateEdgeActor();
-    Context->Send(SchemeCache, edge, new TEvTxProxySchemeCache::TEvResolveKeySet(request.Release()), 0, 0, 0, true);
+    Context->Send(SchemeCache, edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(std::move(request)), 0, 0, 0, true);
     auto ev = Context->GrabEdgeEvent<TEvTxProxySchemeCache::TEvResolveKeySetResult>(edge);
 
     UNIT_ASSERT(ev->Get());
@@ -153,12 +153,12 @@ TResolve::TEntry TCacheTestBase::TestResolve(const TTableId& tableId, TResolve::
 
 TActorId TCacheTestBase::TestWatch(const TPathId& pathId, const TActorId& watcher, ui64 key) {
     const TActorId edge = watcher ? watcher : Context->AllocateEdgeActor();
-    Context->Send(SchemeCache, edge, new TEvTxProxySchemeCache::TEvWatchPathId(pathId, key), 0, 0, 0, true);
+    Context->Send(SchemeCache, edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchPathId>(pathId, key), 0, 0, 0, true);
     return edge;
 }
 
 void TCacheTestBase::TestWatchRemove(const TActorId& watcher, ui64 key) {
-    Context->Send(SchemeCache, watcher, new TEvTxProxySchemeCache::TEvWatchRemove(key), 0, 0, 0, true);
+    Context->Send(SchemeCache, watcher, NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchRemove>(key), 0, 0, 0, true);
 }
 
 NSchemeCache::TDescribeResult::TCPtr TCacheTestBase::ExpectWatchUpdated(const TActorId& watcher, const TString& expectedPath) {
@@ -377,7 +377,7 @@ void TCacheTest::RacyCreateAndSync() {
     request->ResultSet.push_back(entry);
 
     const TActorId edge = Context->AllocateEdgeActor();
-    Context->Send(SchemeCache, edge, new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()), 0, 0, 0, true);
+    Context->Send(SchemeCache, edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)), 0, 0, 0, true);
 
     if (!delayedSyncRequest) {
         TDispatchOptions opts;
@@ -431,7 +431,7 @@ void TCacheTest::RacyRecreateAndSync() {
     request->ResultSet.push_back(entry);
 
     const TActorId edge = Context->AllocateEdgeActor();
-    Context->Send(SchemeCache, edge, new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()), 0, 0, 0, true);
+    Context->Send(SchemeCache, edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)), 0, 0, 0, true);
 
     if (!delayedSyncRequest) {
         TDispatchOptions opts;
@@ -922,7 +922,7 @@ void TCacheTest::MigrationUndo() {
 
 void SimulateSleep(TTestContext& context, TDuration duration) {
     auto sender = context.AllocateEdgeActor();
-    context.Schedule(new IEventHandle(sender, sender, new TEvents::TEvWakeup()), duration);
+    context.Schedule(IEventHandle::Create(sender, sender, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
     context.GrabEdgeEventRethrow<TEvents::TEvWakeup>(sender);
 }
 

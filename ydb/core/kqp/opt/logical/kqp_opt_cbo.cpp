@@ -211,6 +211,7 @@ void TKqpProviderContext::SetConstants(const TKikimrConfiguration::TPtr& config)
     CONSTS_MAPJOIN_RIGHT_SIDE_POW = config->OptCBOConstsMapJoinRightSidePow.Get().GetOrElse(CONSTS_MAPJOIN_RIGHT_SIDE_POW);
     CONSTS_MAPJOIN_OUTPUT_MULT = config->OptCBOConstsMapJoinOutputMult.Get().GetOrElse(CONSTS_MAPJOIN_OUTPUT_MULT);
     CONSTS_MAPJOIN_OUTPUT_POW = config->OptCBOConstsMapJoinOutputPow.Get().GetOrElse(CONSTS_MAPJOIN_OUTPUT_POW);
+    CONSTS_MAPJOIN_MAX_RIGHT_BYTES = config->OptCBOConstsMapJoinMaxRightBytes.Get().GetOrElse(CONSTS_MAPJOIN_MAX_RIGHT_BYTES);
 
     CONSTS_GRACEJOIN_LEFT_SIDE_MULT = config->OptCBOConstsGraceJoinLeftSideMult.Get().GetOrElse(CONSTS_GRACEJOIN_LEFT_SIDE_MULT);
     CONSTS_GRACEJOIN_LEFT_SIDE_POW = config->OptCBOConstsGraceJoinLeftSidePow.Get().GetOrElse(CONSTS_GRACEJOIN_LEFT_SIDE_POW);
@@ -244,7 +245,8 @@ bool TKqpProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
             return IsLookupJoinApplicable(right, left, rightJoinKeys, leftJoinKeys, *this);
         }
         case EJoinAlgoType::MapJoin:
-            return joinKind != EJoinKind::OuterJoin && joinKind != EJoinKind::Exclusion && right->Stats.ByteSize < 1e6;
+            return joinKind != EJoinKind::OuterJoin && joinKind != EJoinKind::Exclusion
+                && right->Stats.ByteSize < CONSTS_MAPJOIN_MAX_RIGHT_BYTES;
         case EJoinAlgoType::GraceJoin:
             return true;
         case EJoinAlgoType::ReverseBlockJoin:
@@ -693,6 +695,20 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
         } else {
             /* for example, join predicate between a column and a scalar aggregate */
             newCard = 0.2 * effectiveLeft * effectiveRight;
+        }
+
+        /* Under the containment assumption an inner equi-join cannot emit fewer rows than its smaller */
+        if (newCard < std::min(leftStats.Nrows, rightStats.Nrows)) {
+            const double rawLeft = leftStats.Type == EStatisticsType::ManyManyJoin ? leftStats.Nrows : effectiveLeft;
+            const double rawRight = rightStats.Type == EStatisticsType::ManyManyJoin ? rightStats.Nrows : effectiveRight;
+
+            if (lhsUniqueVals.Defined() && rhsUniqueVals.Defined()) {
+                newCard = rawLeft * rawRight / std::max(std::max(lhsUniqueVals.GetRef(), rhsUniqueVals.GetRef()), 1.0);
+            } else if (lhsUniqueVals.Defined()) {
+                newCard = rawRight * (rawLeft / std::max(lhsUniqueVals.GetRef(), 1.0));
+            } else if (rhsUniqueVals.Defined()) {
+                newCard = rawLeft * (rawRight / std::max(rhsUniqueVals.GetRef(), 1.0));
+            }
         }
 
         selectivity = std::min(1.0, newCard / std::max((leftStats.Nrows * rightStats.Nrows), 1.0));

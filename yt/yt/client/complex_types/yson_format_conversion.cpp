@@ -837,7 +837,6 @@ TYsonCursorConverter CreateNamedToPositionalVariantStructConverter(
                 descriptor.GetDescription());
         }
         cursor->Next();
-        EnsureVariantValuePresent(descriptor, *cursor);
 
         const auto& [variantIndex, converter] = it->second;
         ysonConsumer->OnBeginList();
@@ -910,7 +909,6 @@ TYsonCursorConverter CreateVariantStructFieldsConverter(
         ysonConsumer->OnInt64Scalar(tag);
 
         cursor->Next();
-        EnsureVariantValuePresent(descriptor, *cursor);
         ysonConsumer->OnListItem();
         alternatives[tag].second(cursor, ysonConsumer);
 

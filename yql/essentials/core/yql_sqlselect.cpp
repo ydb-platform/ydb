@@ -168,7 +168,7 @@ TMaybe<TYqlUnionByName> BuildYqlUnionByName(
         result.Renames.push_back(names.RenameLambda(input, *order, ctx));
         result.Types.push_back(names.RenameStructType(*order, structure, ctx));
     }
-    result.Order = std::move(names.Order);
+    result.Order = names.Order;
     return result;
 }
 

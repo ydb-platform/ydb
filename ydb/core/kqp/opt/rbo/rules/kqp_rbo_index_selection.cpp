@@ -16,17 +16,13 @@ using namespace NYql::NNodes;
 
 namespace {
 
-// Lexicographic on (score, main table, covering, sort match, name), so a strict weak order as std::stable_sort needs
+// Compare the range score, coverage and ordering in the same order as the legacy index selector.
 bool IsBetterCandidate(const TReadCandidate& candidate, const TReadCandidate& other) {
     if (other.Score < candidate.Score) {
         return true;
     }
     if (candidate.Score < other.Score) {
         return false;
-    }
-    // Index never wins a tie against the main table
-    if (candidate.IndexName.empty() != other.IndexName.empty()) {
-        return candidate.IndexName.empty();
     }
     // Covering index beats non-covering one
     if (candidate.Covering != other.Covering) {
@@ -35,7 +31,7 @@ bool IsBetterCandidate(const TReadCandidate& candidate, const TReadCandidate& ot
     if (candidate.Score.SortMatches != other.Score.SortMatches) {
         return candidate.Score.SortMatches;
     }
-    // Lexicographically smallest index name wins
+    // The main table has an empty name and wins a tie.
     return candidate.IndexName < other.IndexName;
 }
 
@@ -94,19 +90,20 @@ double ComputeIndexSelectivity(const std::shared_ptr<TTreeNode>& predicate, cons
 
 } // anonymous namespace
 
-TIndexScore ScoreKeyOrder(const TKeyRangeMatch& result, size_t keyLen, const TVector<TString>& sortColumns,
-                          const TVector<TString>& keyColumns, bool covering) {
+TIndexScore ScoreKeyOrder(const TKeyRangeMatch& result, const TVector<TString>& sortColumns,
+                          const TVector<TString>& keyColumns, bool canUseKeyOrder, bool preservesColumns) {
+    const size_t keyLen = keyColumns.size();
     TIndexScore score;
     score.PointCoversKey = keyLen != 0 && result.PointPrefixLen == keyLen;
     score.PointPrefixLen = score.PointCoversKey ? 0 : result.PointPrefixLen;
     score.UsedCoversKey = keyLen != 0 && result.UsedPrefixLen == keyLen;
     score.UsedPrefixLen = score.UsedCoversKey ? 0 : result.UsedPrefixLen;
 
-    if (covering && !sortColumns.empty()) {
+    if (canUseKeyOrder && !sortColumns.empty()) {
         const size_t pointPrefixLen =
             (result.ExpectedMaxRanges && *result.ExpectedMaxRanges == 1) ? std::min(result.PointPrefixLen, keyColumns.size()) : 0;
         score.SortMatches = SortMatchesKeyOrder(sortColumns, keyColumns, pointPrefixLen);
-        score.SortMatchesAndNoResidual = score.SortMatches && !result.HasResidual;
+        score.SortMatchesAndNoResidual = score.SortMatches && !result.HasResidual && preservesColumns;
     }
 
     return score;
@@ -154,9 +151,6 @@ std::shared_ptr<TOptimizerStatistics> BuildAccessPathStatistics(TOpRead& read, d
             return nullptr;
         }
         read.ComputeMetadata(rboCtx, props);
-        if (!read.Props.Metadata) {
-            return nullptr;
-        }
     }
 
     auto stats = std::make_shared<TOptimizerStatistics>(BuildOptimizerStatistics(read, props.ColumnLineage, false, rboCtx.TypeCtx));

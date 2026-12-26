@@ -230,6 +230,58 @@ Y_UNIT_TEST_SUITE(KqpYqlCoverage) {
         UNIT_ASSERT_STRING_CONTAINS(disabled.GetIssues().ToString(), "Unknown column");
     }
 
+    Y_UNIT_TEST(HiddenStarPreservesRowsWithoutColumns) {
+        TCoverageFixture f(true);
+        f.Check("WITH c AS (SELECT * FROM (SELECT 1 AS __ydb_row_id) AS s) SELECT 1 FROM c;", "[[1]]");
+
+        const TString named = "$q = SELECT * FROM (SELECT 1 AS __ydb_offset) AS s; ";
+        f.Check(named + "SELECT 1 FROM $q AS d;", "[[1]]");
+        f.Check(named + "SELECT 1 AS k FROM $q AS d UNION ALL SELECT 1 AS k FROM $q AS d;", "[[1];[1]]");
+    }
+
+    Y_UNIT_TEST(HiddenRowIdInStarProjection) {
+        TCoverageFixture f(true);
+        f.Schema("CREATE TABLE `/Root/docs` (k Uint64 NOT NULL, v Utf8 NOT NULL, __ydb_row_id Uint64, PRIMARY KEY(k));");
+        TValueBuilder rows;
+        rows.BeginList();
+        for (ui64 key : {1, 2}) {
+            rows.AddListItem().BeginStruct()
+                .AddMember("k").Uint64(key)
+                .AddMember("v").Utf8(key == 1 ? "a" : "b")
+                .AddMember("__ydb_row_id").OptionalUint64(30 - 10 * key)
+                .EndStruct();
+        }
+        const auto seed = f.Kikimr.GetTableClient().BulkUpsert("/Root/docs", rows.EndList().Build()).GetValueSync();
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+
+        f.Check("SELECT * FROM `/Root/docs` ORDER BY __ydb_row_id;", R"([[2u;"b"];[1u;"a"]])");
+        f.Check("SELECT d.* FROM `/Root/docs` AS d ORDER BY d.k;", R"([[1u;"a"];[2u;"b"]])");
+        f.Check("SELECT d.* FROM `/Root/docs` AS d (id, value) ORDER BY d.__ydb_row_id;", R"([[2u;"b"];[1u;"a"]])");
+        f.Check("SELECT d.aa, d.bb, d.rid FROM `/Root/docs` AS d (aa, bb, rid) ORDER BY aa;",
+            R"([[1u;"a";[20u]];[2u;"b";[10u]]])");
+        f.Check("PRAGMA kikimr.EnableSystemColumns = 'true'; SELECT d.* FROM `/Root/docs` AS d (aa, bb, rid) ORDER BY aa;",
+            R"([[1u;"a";[20u]];[2u;"b";[10u]]])");
+        f.Check("SELECT d.* FROM (SELECT __ydb_row_id FROM `/Root/docs`) AS d (rid) ORDER BY rid;",
+            "[[[10u]];[[20u]]]");
+        f.Check("SELECT * FROM (SELECT 1 AS k, 2 AS __ydb_offset) AS d;", "[[1]]");
+        f.Check("PRAGMA OrderedColumns; SELECT d.*, d.__ydb_row_id AS rid FROM `/Root/docs` AS d ORDER BY d.k;",
+            R"([[1u;"a";[20u]];[2u;"b";[10u]]])");
+        f.Check("SELECT k AS __ydb_row_id FROM `/Root/docs` ORDER BY k;", "[[1u];[2u]]");
+        f.Check("$d = SELECT k, __ydb_row_id FROM `/Root/docs`; SELECT __ydb_row_id FROM $d ORDER BY k;",
+            "[[[20u]];[[10u]]]");
+        f.Check("SELECT * FROM (SELECT * FROM `/Root/docs`) AS d ORDER BY k;", R"([[1u;"a"];[2u;"b"]])");
+        f.Check("SELECT * FROM (SELECT 1 AS k, 10 AS __ydb_row_id) AS a "
+            "UNION SELECT * FROM (SELECT 1 AS k, 20 AS __ydb_row_id) AS b;", "[[1]]");
+
+        f.Check("WITH c AS (SELECT * FROM (SELECT __ydb_row_id FROM `/Root/docs`) AS s) "
+            "SELECT 1 FROM c;", "[[1];[1]]");
+
+        const auto hidden = f.Session.ExecuteQuery("SELECT d.__ydb_row_id FROM (SELECT * FROM `/Root/docs`) AS d;",
+            NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT(!hidden.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(hidden.GetIssues().ToString(), "Unknown column");
+    }
+
     Y_UNIT_TEST(SystemViewsUseNativeCatalogIdentity) {
         TCoverageFixture f(true);
         const auto result = f.Run("SELECT NodeId FROM `/Root/.sys/nodes` WHERE NodeId > 0u;", true);

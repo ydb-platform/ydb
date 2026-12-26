@@ -64,7 +64,7 @@ public:
                         endpoint.Valid = true;
                         ProcessEndpointRequests(nodeId, &endpoint); // fulfill pending requests
                     } else {
-                        Send(GetNameserviceActorId(), new TEvInterconnect::TEvGetNode(nodeId));
+                        Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvGetNode>(nodeId));
                     }
                     return;
                 }
@@ -114,7 +114,7 @@ public:
         TString url = endpoint && endpoint->Valid // TODO: bastion, viewer
             ? Sprintf("http://%s:%u/%s", endpoint->Address.data(), endpoint->Port, ev->Get()->Path.data())
             : TString();
-        Send(ev->Sender, new TEvCrossRef(url), 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<TEvCrossRef>(url), 0, ev->Cookie);
     }
 
     void Handle(NActors::TEvents::TEvWakeup::TPtr ev) {

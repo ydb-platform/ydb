@@ -22,11 +22,6 @@ PEERDIR(
     library/cpp/enumbitset
 )
 
-PEERDIR_FROM_POLICY(
-    ALLOW
-    transfer_manager/go/cmd/yql/yql_serverd
-)
-
 END()
 
 RECURSE(

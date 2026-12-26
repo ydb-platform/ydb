@@ -137,7 +137,7 @@ namespace NKikimr {
                 const TActorContext& ctx) {
             TInitQueueItem& item = *it;
             std::sort(item.Items.begin(), item.Items.end(), [](const auto& x, const auto& y) { return x.Lsn < y.Lsn; });
-            ctx.Send(item.Sender, new TEvIncrHugeInitResult(status, std::move(item.Items)), 0, item.Cookie);
+            ctx.Send(item.Sender, NActors::NewEvent<TEvIncrHugeInitResult>(status, std::move(item.Items)), 0, item.Cookie);
             InitQueue.erase(it);
         }
 

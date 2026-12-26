@@ -190,11 +190,13 @@ void TCommandImportBase::FillCommonImportSettings(TSettings& settings) {
 }
 
 bool IsSupportedObject(TStringBuf& key) {
-    return key.ChopSuffix(NDump::NFiles::TableScheme().FileName)
+    const bool matched = key.ChopSuffix(NDump::NFiles::TableScheme().FileName)
         || key.ChopSuffix(NDump::NFiles::CreateView().FileName)
         || key.ChopSuffix(NDump::NFiles::CreateTopic().FileName)
         || key.ChopSuffix(NDump::NFiles::CreateCoordinationNode().FileName)
-        || key.ChopSuffix(NDump::NFiles::CreateExternalDataSource().FileName);
+        || key.ChopSuffix(NDump::NFiles::CreateExternalDataSource().FileName)
+        || key.ChopSuffix(NDump::NFiles::CreateExternalTable().FileName);
+    return matched && (key.empty() || key.EndsWith('/'));
 }
 
 template <typename TSettings>
@@ -206,7 +208,7 @@ void TCommandImportBase::FillItems(TSettings& settings) const {
     }
 
     const bool hadItemsSpecified = !Items.empty() || !IncludePaths.empty(); // Two ways of setting items explicitly
-    ExcludeItems(settings, ExclusionPatterns);
+    ExcludeItems(settings, ExclusionPatterns, /* relativeRoot */ "");
 
     if (hadItemsSpecified && settings.Item_.empty()) {
         throw TMisuseException() << "No objects to import: the list of objects is empty after applying all filters";

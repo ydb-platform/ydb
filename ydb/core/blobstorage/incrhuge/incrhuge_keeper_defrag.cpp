@@ -163,7 +163,7 @@ namespace NKikimr {
                     // issue read
                     const ui32 offset = OffsetInBlocks * Keeper.State.BlockSize;
                     const ui32 size = sizeInBlocks * Keeper.State.BlockSize;
-                    ctx.Send(Keeper.State.Settings.PDiskActorId, new NPDisk::TEvChunkRead(Keeper.State.PDiskParams->Owner,
+                    ctx.Send(Keeper.State.Settings.PDiskActorId, NActors::NewEvent<NPDisk::TEvChunkRead>(Keeper.State.PDiskParams->Owner,
                             Keeper.State.PDiskParams->OwnerRound, ChunkInProgress, offset, size, NPriRead::HullComp,
                             Keeper.RegisterYardCallback(MakeCallback(std::move(callback)))));
 

@@ -10,11 +10,9 @@
 #include <ydb/core/ymq/base/limits.h>
 #include <ydb/core/ymq/base/dlq_helpers.h>
 #include <ydb/core/ymq/queues/common/key_hashes.h>
-#include <ydb/public/lib/value/value.h>
+#include "yql_result.h"
 
 #include <util/string/cast.h>
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 
@@ -80,7 +78,8 @@ private:
                 .User(UserName_)
                 .Queue(GetQueueName())
                 .TablesFormat(TablesFormat())
-                .QueueLeader(QueueLeader_)
+                .QueueVersion(QueueVersion_.GetRef())
+                .Fifo(IsFifoQueue())
                 .QueryId(TAG_QUEUE_ID)
                 .Counters(QueueCounters_)
                 .RetryOnTimeout()
@@ -104,7 +103,8 @@ private:
                 .User(UserName_)
                 .Queue(GetQueueName())
                 .TablesFormat(TablesFormat())
-                .QueueLeader(QueueLeader_)
+                .QueueVersion(QueueVersion_.GetRef())
+                .Fifo(IsFifoQueue())
                 .QueryId(TAG_QUEUE_ID)
                 .Counters(QueueCounters_)
                 .RetryOnTimeout()
@@ -125,7 +125,7 @@ private:
     STATEFN(StateFunc) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup, HandleWakeup);
-            hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
+            hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
         }
     }
 
@@ -137,17 +137,19 @@ private:
         }
     }
 
-    void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
+    void HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
         const auto& record = ev->Get()->Record;
-        const ui32 status = record.GetStatus();
         auto* result = Response_.MutableUntagQueue();
 
-        if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-            const TValue val(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
-            bool updated = val["updated"];
+        if (ev->Get()->IsOk()) {
+            const size_t resultIndex = YqlLastResultIndex(record);
+            bool updated = false;
+            if (YqlHasRows(record, resultIndex)) {
+                auto parser = YqlResultSet(record, resultIndex);
+                updated = parser.TryNextRow() && YqlBool(parser.ColumnParser("updated"));
+            }
             if (updated) {
-                RLOG_SQS_DEBUG("Sending clear attributes cache event for queue [" << UserName_ << "/" << GetQueueName() << "]");
-                Send(QueueLeader_, MakeHolder<TSqsEvents::TEvClearQueueAttributesCache>());
+                ClearQueueAttributesCache();
             } else {
                 auto message = "Untag queue query failed, conflicting query in parallel";
                 RLOG_SQS_ERROR(message << ": " << record);

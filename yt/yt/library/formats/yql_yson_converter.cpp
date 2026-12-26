@@ -6,12 +6,17 @@
 
 #include <yt/yt/library/decimal/decimal.h>
 
+#include <yt/yt/library/tz_types/io.h>
+#include <yt/yt/library/tz_types/tz_types.h>
+
 #include <yt/yt/core/json/json_writer.h>
 
 #include <yt/yt/core/yson/pull_parser.h>
 #include <yt/yt/core/yson/token_writer.h>
 
 #include <library/cpp/string_utils/base64/base64.h>
+
+#include <library/cpp/yt/string/stream.h>
 
 #include <util/charset/utf8.h>
 
@@ -302,7 +307,7 @@ public:
             if (Config_->StringWeightLimit) {
                 bytesLeft = std::min(bytesLeft, *Config_->StringWeightLimit);
             }
-            return bytesLeft;
+            return std::max<i64>(0, bytesLeft);
         };
 
         const auto& item = cursor->GetCurrent();
@@ -348,10 +353,90 @@ private:
     TYqlConverterConfigPtr Config_;
 };
 
+DEFINE_ENUM(EInputKind,
+    (Yson)
+    (RequiredUnversionedValue)
+    (OptionalUnversionedValue)
+);
+
+template <ESimpleLogicalValueType Type, auto Write, EInputKind InputKind>
+class TTzTemporalToYqlConverter
+{
+public:
+    void operator()(TYsonPullParserCursor* cursor, TYqlJsonWriter* consumer, i64 /*totalLimit*/)
+        requires (InputKind == EInputKind::Yson)
+    {
+        Convert(cursor->GetCurrent().UncheckedAsString(), consumer);
+        cursor->Next();
+    }
+
+    void operator()(TUnversionedValue value, TYqlJsonWriter* consumer, i64 /*totalLimit*/)
+        requires (InputKind != EInputKind::Yson)
+    {
+        constexpr bool IsOptional = InputKind == EInputKind::OptionalUnversionedValue;
+        if constexpr (IsOptional) {
+            if (value.Type == EValueType::Null) {
+                consumer->OnEntity();
+                return;
+            }
+
+            consumer->OnBeginList();
+        }
+
+        Convert(value.AsStringBuf(), consumer);
+
+        if constexpr (IsOptional) {
+            consumer->OnEndList();
+        }
+    }
+
+private:
+    TStdStringStream Buffer_;
+
+    void Convert(TStringBuf value, TYqlJsonWriter* consumer)
+    {
+        using TTemporal = TUnderlyingTimestampIntegerType<GetUnderlyingDateType<Type>()>;
+
+        Buffer_.Clear();
+        Write(Buffer_, NTzTypes::ParseTzValue<TTemporal>(value));
+        consumer->OnStringScalarNoWeightLimit(Buffer_.Str());
+    }
+};
+
+template <EInputKind InputKind>
+std::conditional_t<
+    InputKind == EInputKind::Yson,
+    TWeightLimitedYsonToYqlConverter,
+    TWeightLimitedUnversionedValueToYqlConverter
+> CreateTzTemporalToYqlConverter(ESimpleLogicalValueType simpleType)
+{
+    switch (simpleType) {
+#define CASE(type) \
+        case ESimpleLogicalValueType::type: \
+            return TTzTemporalToYqlConverter<ESimpleLogicalValueType::type, NTzTypes::Write##type, InputKind>{};
+
+        CASE(TzDate)
+        CASE(TzDatetime)
+        CASE(TzTimestamp)
+        CASE(TzDate32)
+        CASE(TzDatetime64)
+        CASE(TzTimestamp64)
+#undef CASE
+
+        default:
+            YT_ABORT();
+    }
+}
+
 TWeightLimitedYsonToYqlConverter CreateSimpleTypeYsonToYqlConverter(
-    EValueType physicalType,
+    ESimpleLogicalValueType simpleLogicalType,
     TYqlConverterConfigPtr config)
 {
+    if (IsTzType(simpleLogicalType)) {
+        return CreateTzTemporalToYqlConverter<EInputKind::Yson>(simpleLogicalType);
+    }
+
+    auto physicalType = GetPhysicalType(simpleLogicalType);
     switch (physicalType) {
         case EValueType::Int64:
             return TSimpleYsonToYqlConverter<EValueType::Int64>(std::move(config));
@@ -602,10 +687,12 @@ static TWeightLimitedYsonToYqlConverter CreateWeightLimitedYsonToYqlConverter(
     TYqlConverterConfigPtr config)
 {
     switch (logicalType->GetMetatype()) {
-        case ELogicalMetatype::Simple:
-            return CreateSimpleTypeYsonToYqlConverter(
-                GetPhysicalType(logicalType->AsSimpleTypeRef().GetElement()),
-                std::move(config));
+        case ELogicalMetatype::Simple: {
+            auto simpleLogicalType = logicalType->AsSimpleTypeRef().GetElement();
+
+            return CreateSimpleTypeYsonToYqlConverter(simpleLogicalType, std::move(config));
+        }
+
         case ELogicalMetatype::Decimal:
             return TDecimalYsonToYqlConverter(
                 logicalType->AsDecimalTypeRef().GetPrecision(),
@@ -771,10 +858,17 @@ private:
 };
 
 static TWeightLimitedUnversionedValueToYqlConverter CreateSimpleUnversionedValueToYqlConverter(
-    EValueType type,
+    ESimpleLogicalValueType simpleLogicalType,
     bool isRequired)
 {
-    switch (type) {
+    if (IsTzType(simpleLogicalType)) {
+        return isRequired
+            ? CreateTzTemporalToYqlConverter<EInputKind::RequiredUnversionedValue>(simpleLogicalType)
+            : CreateTzTemporalToYqlConverter<EInputKind::OptionalUnversionedValue>(simpleLogicalType);
+    }
+
+    auto physicalType = GetPhysicalType(simpleLogicalType);
+    switch (physicalType) {
 #define CASE(type) \
         case type: \
             if (isRequired) { \
@@ -798,7 +892,7 @@ static TWeightLimitedUnversionedValueToYqlConverter CreateSimpleUnversionedValue
         case EValueType::TheBottom:
             break;
     }
-    ThrowUnexpectedValueType(type);
+    ThrowUnexpectedValueType(physicalType);
 }
 
 static TWeightLimitedUnversionedValueToYqlConverter CreateWeightLimitedUnversionedValueToYqlConverter(
@@ -808,9 +902,8 @@ static TWeightLimitedUnversionedValueToYqlConverter CreateWeightLimitedUnversion
     auto denullifiedLogicalType = DenullifyLogicalType(logicalType);
     switch (denullifiedLogicalType->GetMetatype()) {
         case ELogicalMetatype::Simple: {
-            auto[simpleType, isRequired] = CastToV1Type(logicalType);
-            auto physicalType = GetPhysicalType(simpleType);
-            return CreateSimpleUnversionedValueToYqlConverter(physicalType, isRequired);
+            auto [simpleLogicalType, isRequired] = CastToV1Type(logicalType);
+            return CreateSimpleUnversionedValueToYqlConverter(simpleLogicalType, isRequired);
         }
         case ELogicalMetatype::Decimal: {
             const int precision = denullifiedLogicalType->AsDecimalTypeRef().GetPrecision();

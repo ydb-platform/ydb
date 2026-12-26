@@ -158,8 +158,8 @@ Y_UNIT_TEST_SUITE(BootstrapperTest) {
                     return;
                 }
                 ui32 index = ev->Sender.NodeId() - runtime.GetNodeId(0);
-                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                    new TEvNodeWardenStorageConfig(c.WithStorageConfig ? config : nullptr, true,
+                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                    NActors::NewEvent<TEvNodeWardenStorageConfig>(c.WithStorageConfig ? config : nullptr, true,
                         c.WithBridgeInfo ? bridge[index] : nullptr)), index);
                 ev.Reset();
             });
@@ -170,7 +170,7 @@ Y_UNIT_TEST_SUITE(BootstrapperTest) {
                     return;
                 }
                 ++lookupCount;
-                auto reply = MakeHolder<TEvStateStorage::TEvInfo>(
+                auto reply = NActors::MakeEventUnique<TEvStateStorage::TEvInfo>(
                     c.LookupHasLeader ? NKikimrProto::OK : NKikimrProto::NODATA,
                     TTestTxConfig::TxTablet0, ev->Get()->Cookie,
                     c.LookupHasLeader ? oldLeader : TActorId{}, TActorId{},
@@ -178,7 +178,7 @@ Y_UNIT_TEST_SUITE(BootstrapperTest) {
                     TVector<TEvStateStorage::TEvInfo::TFollowerInfo>{});
                 reply->ClusterStateGeneration = c.LookupGeneration;
                 reply->ClusterStateGuid = c.LookupGuid;
-                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.Release(), 0, ev->Cookie),
+                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, reply.release(), 0, ev->Cookie),
                     ev->Sender.NodeId() - runtime.GetNodeId(0));
                 ev.Reset();
             });

@@ -562,7 +562,7 @@ Y_UNIT_TEST_SUITE(TFetchRequestTests) {
 
     // ---- P2: flags / RL / consumer ----
 
-    Y_UNIT_TEST(ReadTimestampMsAndCanReadBatches) {
+    Y_UNIT_TEST(ReadTimestampMsAndSupportedBatchCodecs) {
         auto setup = std::make_shared<TTopicSdkTestSetup>(TEST_CASE_NAME, TTopicSdkTestSetup::MakeServerSettings(), false);
         EnableFetchLogs(*setup);
         auto& runtime = setup->GetRuntime();
@@ -574,7 +574,7 @@ Y_UNIT_TEST_SUITE(TFetchRequestTests) {
         const ui64 readTs = 123456;
         TPartitionFetchRequest part{"/Root/topic1", 0, 0, 10000, readTs};
         auto settings = MakeSettings({part});
-        settings.CanReadBatches = true;
+        settings.SupportedBatchCodecs = {Ydb::Topic::CODEC_BATCH_KAFKA};
 
         auto ev = Fetch(runtime, settings);
         UNIT_ASSERT_VALUES_EQUAL_C(ev->Status, Ydb::StatusIds::SUCCESS, ev->Message);
@@ -685,7 +685,7 @@ Y_UNIT_TEST_SUITE(TFetchRequestTests) {
         // for quota this re-triggers RequestDataQuota; otherwise the wakeup is ignored safely.
         THolder<TEvPQ::TEvFetchResponse> ev;
         for (ui32 i = 0; i < 200 && !ev; ++i) {
-            runtime.Send(new IEventHandle(fetchId, fetchId, new TEvents::TEvWakeup(RlNoResourceTag)), 0, true);
+            runtime.Send(IEventHandle::Create(fetchId, fetchId, NActors::NewEvent<TEvents::TEvWakeup>(RlNoResourceTag)), 0, true);
             runtime.DispatchEvents(TDispatchOptions{}, TDuration::MilliSeconds(50));
             ev = runtime.GrabEdgeEvent<TEvPQ::TEvFetchResponse>(TDuration::MilliSeconds(1));
         }

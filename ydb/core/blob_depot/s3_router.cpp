@@ -612,7 +612,7 @@ namespace NKikimr::NBlobDepot {
                 {"id", LogId},
                 {"url", url});
 
-            Send(HttpProxyId, new NHttp::TEvHttpProxy::TEvHttpOutgoingRequest(
+            Send(HttpProxyId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(
                 NHttp::THttpOutgoingRequest::CreateRequestGet(url),
                 TDuration::Seconds(10)));
             RefreshInFlight = true;

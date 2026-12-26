@@ -151,7 +151,7 @@ struct TSetup {
             TDuration timeout = TDuration::Seconds(1))
     {
         // Wait for either the query or a terminal marker; an absent event must not leave the runtime idle forever.
-        Runtime.Schedule(new IEventHandle(NodeWarden, {}, new TEvents::TEvWakeup()), timeout);
+        Runtime.Schedule(IEventHandle::Create(NodeWarden, {}, NActors::NewEvent<TEvents::TEvWakeup>()), timeout);
         std::optional<NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot> query;
         Runtime.WaitForEdgeEvents([&](auto&, TAutoPtr<IEventHandle>& event) {
             if (event->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRoot::EventType && event->Sender == rpc) {
@@ -187,8 +187,8 @@ struct TSetup {
         bridge->Piles[0].State = NKikimrBridge::TClusterState::SYNCHRONIZED;
         bridge->Piles[1].State = secondaryState;
         bridge->SelfNodePile = &bridge->Piles[1];
-        Runtime.Send(new IEventHandle(MakeGRpcServersManagerId(Runtime.GetNodeId(0)), NodeWarden,
-            new TEvNodeWardenStorageConfig(config, true, bridge, config)), 0, true);
+        Runtime.Send(IEventHandle::Create(MakeGRpcServersManagerId(Runtime.GetNodeId(0)), NodeWarden,
+            NActors::NewEvent<TEvNodeWardenStorageConfig>(config, true, bridge, config)), 0, true);
         Runtime.WaitFor("configuration publication", [&] { return ConfigUpdates == 1; }, TDuration::Seconds(1));
     }
 
@@ -208,7 +208,7 @@ struct TSetup {
         if (!generation) {
             // A prepared cluster can already have implicit pile information before it has a cluster state.
             bridge->IsImplicit = true;
-            Runtime.Send(new IEventHandle(rpc, NodeWarden, new TEvNodeWardenStorageConfig(config, true, bridge)), 0, true);
+            Runtime.Send(IEventHandle::Create(rpc, NodeWarden, NActors::NewEvent<TEvNodeWardenStorageConfig>(config, true, bridge)), 0, true);
             return rpc;
         }
         auto *state = config->MutableClusterState();
@@ -227,7 +227,7 @@ struct TSetup {
         bridge->Piles[1].Type = secondaryType;
         bridge->PrimaryPile = &bridge->Piles[0];
         bridge->SelfNodePile = &bridge->Piles[1];
-        Runtime.Send(new IEventHandle(rpc, NodeWarden, new TEvNodeWardenStorageConfig(config, true, bridge)), 0, true);
+        Runtime.Send(IEventHandle::Create(rpc, NodeWarden, NActors::NewEvent<TEvNodeWardenStorageConfig>(config, true, bridge)), 0, true);
         return rpc;
     }
 };
@@ -249,10 +249,10 @@ void TestCompletion(ECompletion completion,
         UNIT_ASSERT_VALUES_EQUAL(setup.Finished, 0);
     }
     if (completion == ECompletion::Timeout) {
-        setup.Runtime.Send(new IEventHandle(rpc, {}, new TEvents::TEvWakeup(TRpcRequestWithOperationParamsActor<
+        setup.Runtime.Send(IEventHandle::Create(rpc, {}, NActors::NewEvent<TEvents::TEvWakeup>(TRpcRequestWithOperationParamsActor<
             TStartRequest, TRpc, true>::WakeupTagTimeout)), 0, true);
     } else if (completion == ECompletion::ClientLost) {
-        setup.Runtime.Send(new IEventHandle(rpc, {}, new TRpcServices::TEvForgetOperation()), 0, true);
+        setup.Runtime.Send(IEventHandle::Create(rpc, {}, NActors::NewEvent<TRpcServices::TEvForgetOperation>()), 0, true);
     } else {
         auto response = std::make_unique<NStorage::TEvNodeConfigInvokeOnRootResult>();
         response->Record.SetStatus(completion == ECompletion::Success
@@ -455,10 +455,10 @@ Y_UNIT_TEST_SUITE(BridgeDatabaseMode) {
             setup.Describe();
             setup.GrabBscRequest();
             if (timeout) {
-                setup.Runtime.Send(new IEventHandle(setup.Rpc, {}, new TEvents::TEvWakeup(TRpcRequestWithOperationParamsActor<
+                setup.Runtime.Send(IEventHandle::Create(setup.Rpc, {}, NActors::NewEvent<TEvents::TEvWakeup>(TRpcRequestWithOperationParamsActor<
                     TStartRequest, TModeRpc, true>::WakeupTagTimeout)), 0, true);
             } else {
-                setup.Runtime.Send(new IEventHandle(setup.Rpc, {}, new TRpcServices::TEvForgetOperation()), 0, true);
+                setup.Runtime.Send(IEventHandle::Create(setup.Rpc, {}, NActors::NewEvent<TRpcServices::TEvForgetOperation>()), 0, true);
             }
             setup.Runtime.WaitFuture(future);
             UNIT_ASSERT(!setup.Runtime.FindActor(setup.Rpc));
@@ -591,10 +591,10 @@ Y_UNIT_TEST_SUITE(BridgeGetClusterStateConnectivity) {
         if (timeout) {
             using TGetRpc = TGrpcRequestOperationCall<Ydb::Bridge::GetClusterStateRequest,
                 Ydb::Bridge::GetClusterStateResponse>;
-            setup.Runtime.Send(new IEventHandle(rpc, {}, new TEvents::TEvWakeup(TRpcRequestWithOperationParamsActor<
+            setup.Runtime.Send(IEventHandle::Create(rpc, {}, NActors::NewEvent<TEvents::TEvWakeup>(TRpcRequestWithOperationParamsActor<
                 TStartRequest, TGetRpc, true>::WakeupTagTimeout)), 0, true);
         } else {
-            setup.Runtime.Send(new IEventHandle(rpc, {}, new TRpcServices::TEvForgetOperation()), 0, true);
+            setup.Runtime.Send(IEventHandle::Create(rpc, {}, NActors::NewEvent<TRpcServices::TEvForgetOperation>()), 0, true);
         }
         setup.Runtime.WaitFuture(future);
         UNIT_ASSERT(!setup.Runtime.FindActor(rpc));
@@ -810,8 +810,8 @@ struct TStorageMetadataSetup : TStorageSetup {
             entry.Path = NKikimr::SplitPath(path);
         }
         const auto edge = Runtime.AllocateEdgeActor();
-        Runtime.Send(new IEventHandle(SchemeCache, edge,
-            new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release())), 0, true);
+        Runtime.Send(IEventHandle::Create(SchemeCache, edge,
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request))), 0, true);
 
         NKikimrScheme::TEvDescribeSchemeResult description;
         description.SetStatus(NKikimrScheme::StatusSuccess);
@@ -834,9 +834,9 @@ struct TStorageMetadataSetup : TStorageSetup {
             domain->AddStoragePools()->SetName(pool);
         }
         auto notification = byId
-            ? std::make_unique<TSchemeBoardEvents::TEvNotifyUpdate>(selfId, std::move(description))
-            : std::make_unique<TSchemeBoardEvents::TEvNotifyUpdate>(path, selfId, std::move(description));
-        Runtime.Send(new IEventHandle(SchemeCache, edge, notification.release()), 0, true);
+            ? NActors::MakeEventUnique<TSchemeBoardEvents::TEvNotifyUpdate>(selfId, std::move(description))
+            : NActors::MakeEventUnique<TSchemeBoardEvents::TEvNotifyUpdate>(path, selfId, std::move(description));
+        Runtime.Send(IEventHandle::Create(SchemeCache, edge, notification.release()), 0, true);
         const auto result = Runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(edge);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Request->ResultSet.front().Status, TNavigate::EStatus::Ok);
     }
@@ -1109,8 +1109,8 @@ Y_UNIT_TEST_SUITE(BridgeStorageDiagnostics) {
         observer.Remove();
 
         // The controller is no longer needed; owner metadata must still finish the accepted result.
-        setup.Runtime.Send(new IEventHandle(rpc, pipe,
-            new TEvTabletPipe::TEvClientDestroyed(MakeBSControllerID(), pipe, {})), 0, true);
+        setup.Runtime.Send(IEventHandle::Create(rpc, pipe,
+            NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(MakeBSControllerID(), pipe, NActors::TActorId{})), 0, true);
         setup.Runtime.Send(ownerReply.Release(), 0, true);
 
         const auto result = GetStorageResult(setup.Runtime.WaitFuture(future));

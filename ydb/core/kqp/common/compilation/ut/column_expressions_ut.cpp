@@ -1,5 +1,6 @@
 #include <ydb/core/kqp/common/compilation/column_expressions.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/public/api/protos/ydb_value.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>

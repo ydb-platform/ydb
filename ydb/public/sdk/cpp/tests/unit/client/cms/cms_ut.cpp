@@ -18,8 +18,11 @@ public:
         : Options(options)
     {}
 
+    Ydb::Cms::RemoveDatabaseRequest LastRemove;
+
     grpc::Status RemoveDatabase(grpc::ServerContext*, const Ydb::Cms::RemoveDatabaseRequest* request,
                                 Ydb::Cms::RemoveDatabaseResponse* response) override {
+        LastRemove = *request;
         auto& op = *response->mutable_operation();
         op.set_ready(true);
         if (request->path() == "/Root/orders") {
@@ -114,12 +117,23 @@ Y_UNIT_TEST_SUITE(CmsDatabase) {
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "CMS unavailable");
     }
 
-    Y_UNIT_TEST(RemoveUsesTargetPathAndReturnsOperationStatus) {
+    Y_UNIT_TEST(RemoveWaitsForCompletionOnServerByDefault) {
         TFixture f;
         UNIT_ASSERT(f.Client.RemoveDatabase("/Root/orders").GetValueSync().IsSuccess());
-        const auto missing = f.Client.RemoveDatabase("/Root/missing").GetValueSync();
-        UNIT_ASSERT(missing.GetStatus() == EStatus::NOT_FOUND);
-        UNIT_ASSERT_STRING_CONTAINS(missing.GetIssues().ToString(), "Database not found");
+        UNIT_ASSERT_VALUES_EQUAL(f.Service.LastRemove.path(), "/Root/orders");
+        UNIT_ASSERT(f.Service.LastRemove.operation_params().operation_mode() == Ydb::Operations::OperationParams::SYNC);
+    }
+
+    Y_UNIT_TEST(RemovePreservesTimeoutAndServerErrors) {
+        TFixture f;
+        const auto settings = TRemoveDatabaseSettings().OperationTimeout(TDuration::Seconds(15));
+        const auto status = f.Client.RemoveDatabase("/Root/missing", settings).GetValueSync();
+        const auto& request = f.Service.LastRemove;
+        UNIT_ASSERT_VALUES_EQUAL(request.path(), "/Root/missing");
+        UNIT_ASSERT(request.operation_params().operation_mode() == Ydb::Operations::OperationParams::SYNC);
+        UNIT_ASSERT_VALUES_EQUAL(request.operation_params().operation_timeout().seconds(), 15);
+        UNIT_ASSERT(status.GetStatus() == EStatus::NOT_FOUND);
+        UNIT_ASSERT_STRING_CONTAINS(status.GetIssues().ToString(), "Database not found");
     }
 
     Y_UNIT_TEST(CreateCopiesOptionsAttributesAndQuotas) {

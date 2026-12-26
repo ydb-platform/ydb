@@ -11,20 +11,15 @@ SRCS(
     create_queue.cpp
     create_topic_tx.cpp
     create_user.cpp
-    deduplicator.cpp
-    deferred_create_topic.cpp
     delete_message.cpp
     delete_queue.cpp
     delete_user.cpp
     error.cpp
     executor.cpp
-    fifo_cleanup.cpp
     garbage_collector.cpp
-    get_message_groups.cpp
     get_queue_attributes.cpp
     get_queue_url.cpp
     index_events_processor.cpp
-    infly.cpp
     log.cpp
     list_dead_letter_source_queues.cpp
     list_permissions.cpp
@@ -32,17 +27,13 @@ SRCS(
     list_queues.cpp
     list_users.cpp
     local_rate_limiter_allocator.cpp
-    message_delay_stats.cpp
     metering.cpp
     modify_permissions.cpp
     monitoring.cpp
     node_tracker.cpp
     proxy_actor.cpp
-    purge.cpp
     purge_queue.cpp
-    queue_leader.cpp
     receive_message.cpp
-    retention.cpp
     schema.cpp
     sha256.cpp
     send_message.cpp
@@ -69,8 +60,6 @@ PEERDIR(
     library/cpp/monlib/service/pages
     library/cpp/scheme
     ydb/core/base
-    ydb/core/client/minikql_compile
-    ydb/core/engine
     ydb/core/kesus/tablet
     ydb/core/kqp/common/events
     ydb/core/kqp/common/simple
@@ -99,25 +88,20 @@ PEERDIR(
     ydb/library/actors/core
     ydb/library/http_proxy/authorization
     ydb/library/http_proxy/error
-    ydb/library/mkql_proto/protos
     ydb/library/security
     ydb/library/ycloud/impl
     ydb/public/lib/deprecated/client
-    ydb/public/lib/scheme_types
-    ydb/public/lib/value
+    ydb/public/sdk/cpp/src/client/params
+    ydb/public/sdk/cpp/src/client/proto
+    ydb/public/sdk/cpp/src/client/result
     ydb/public/sdk/cpp/src/client/types/core_facility
     ydb/public/sdk/cpp/src/client/types/credentials
     ydb/public/sdk/cpp/src/library/grpc/client
-    yql/essentials/minikql
 )
-
-YQL_LAST_ABI_VERSION()
 
 GENERATE_ENUM_SERIALIZATION(events.h)
 
 GENERATE_ENUM_SERIALIZATION(metering.h)
-
-GENERATE_ENUM_SERIALIZATION(fifo_cleanup.h)
 
 GENERATE_ENUM_SERIALIZATION(queue_schema.h)
 

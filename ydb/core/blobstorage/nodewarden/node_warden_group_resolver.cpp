@@ -75,7 +75,7 @@ namespace NKikimr::NStorage {
             YDB_LOG_INFO("TGroupResolverActor::Bootstrap",
                 {"marker", "NW79"},
                 {"groupId", GroupId});
-            Become(&TThis::StateWaitStart, GroupResolverStartTimeout, new TEvents::TEvWakeup);
+            Become(&TThis::StateWaitStart, GroupResolverStartTimeout, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -92,7 +92,7 @@ namespace NKikimr::NStorage {
                 Ctx.NodeIdsWaitQueue.emplace(SelfId());
             } else { // start new request
                 Ctx.NodeIdsRequestPending = true;
-                Send(GetNameserviceActorId(), new TEvInterconnect::TEvListNodes);
+                Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvListNodes>());
             }
         }
 
@@ -105,7 +105,7 @@ namespace NKikimr::NStorage {
                 }
             }
             for (TActorId actorId : std::exchange(Ctx.NodeIdsWaitQueue, {})) { // notify waiting actors
-                TActivationContext::Send(new IEventHandle(TEvPrivate::EvNodeIdsObtained, 0, actorId, {}, {}, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvNodeIdsObtained, 0, actorId, {}, {}, 0));
             }
             HandleNodeIdsObtained();
         }
@@ -144,7 +144,7 @@ namespace NKikimr::NStorage {
                 QueriesInFlight.emplace(nodeId, cookie);
                 QueryTimeoutQ.push_back(TQueryTimeout{TActivationContext::Monotonic() + QueryTimeout, nodeId, cookie});
                 if (QueryTimeoutQ.size() == 1) {
-                    Schedule(QueryTimeoutQ.front().Expires, new TEvPrivate::TEvQueryTimeout);
+                    Schedule(QueryTimeoutQ.front().Expires, NActors::NewEvent<TEvPrivate::TEvQueryTimeout>());
                 }
 
                 // remove this node from unprocessed node list
@@ -207,16 +207,15 @@ namespace NKikimr::NStorage {
             nodeInfo.StartedGroupIds.clear();
 
             // fill in new started groups vector and create appropriate map
-            const auto& startedGroupIds = record.GetStartedGroupIds();
-            nodeInfo.StartedGroupIds.insert(nodeInfo.StartedGroupIds.end(), startedGroupIds.begin(), startedGroupIds.end());
             bool trustworthy = false;
-            for (ui32 groupId : nodeInfo.StartedGroupIds) {
-                const bool inserted = Ctx.StartedGroupIdToNodes.emplace(groupId, nodeId).second;
-                Y_ABORT_UNLESS(inserted);
+            for (ui32 groupId : record.GetStartedGroupIds()) {
+                if (Ctx.StartedGroupIdToNodes.emplace(groupId, nodeId).second) {
+                    nodeInfo.StartedGroupIds.push_back(groupId);
+                }
                 trustworthy |= groupId == GroupId; // the group we are looking for
             }
 
-            if (trustworthy && record.HasGroup()) { // remember group info
+            if (trustworthy && record.HasGroup() && record.GetGroup().GetGroupID() == GroupId) { // remember group info
                 GroupInfoReceived.emplace(nodeId, record.GetGroup());
             }
 
@@ -235,7 +234,7 @@ namespace NKikimr::NStorage {
             }
             QueryTimeoutQ.erase(QueryTimeoutQ.begin(), it);
             if (!QueryTimeoutQ.empty()) {
-                Schedule(QueryTimeoutQ.front().Expires, new TEvPrivate::TEvQueryTimeout);
+                Schedule(QueryTimeoutQ.front().Expires, NActors::NewEvent<TEvPrivate::TEvQueryTimeout>());
             }
             IssueQueriesAndCheckIfDone();
         }
@@ -272,7 +271,7 @@ namespace NKikimr::NStorage {
                     {"marker", "NW86"},
                     {"groupId", GroupId},
                     {"result", *result});
-                Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvBlobStorage::TEvUpdateGroupInfo(TGroupId::FromValue(GroupId),
+                Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvBlobStorage::TEvUpdateGroupInfo>(TGroupId::FromValue(GroupId),
                     result->GetGroupGeneration(), *result));
                 PassAway();
             } else { // restart from the beginning
@@ -285,7 +284,7 @@ namespace NKikimr::NStorage {
                 {"marker", "NW81"},
                 {"groupId", GroupId});
             for (ui32 nodeId : SubscribedNodes) {
-                Send(TActivationContext::InterconnectProxy(nodeId), new TEvents::TEvUnsubscribe);
+                Send(TActivationContext::InterconnectProxy(nodeId), NActors::NewEvent<TEvents::TEvUnsubscribe>());
             }
             TActorBootstrapped::PassAway();
         }
@@ -308,7 +307,7 @@ namespace NKikimr::NStorage {
             QueriesInFlight.erase(nodeId);
             NodeTimeoutQ.push_back(TNodeTimeout{TActivationContext::Monotonic() + NodeTimeout, nodeId});
             if (NodeTimeoutQ.size() == 1) {
-                Schedule(NodeTimeoutQ.front().Expires, new TEvPrivate::TEvNodeTimeout);
+                Schedule(NodeTimeoutQ.front().Expires, NActors::NewEvent<TEvPrivate::TEvNodeTimeout>());
             }
         }
 
@@ -320,7 +319,7 @@ namespace NKikimr::NStorage {
             }
             NodeTimeoutQ.erase(NodeTimeoutQ.begin(), it);
             if (!NodeTimeoutQ.empty()) {
-                Schedule(NodeTimeoutQ.front().Expires, new TEvPrivate::TEvNodeTimeout);
+                Schedule(NodeTimeoutQ.front().Expires, NActors::NewEvent<TEvPrivate::TEvNodeTimeout>());
             }
             IssueQueriesAndCheckIfDone();
         }

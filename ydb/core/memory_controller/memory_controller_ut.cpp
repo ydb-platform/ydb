@@ -1333,6 +1333,19 @@ Y_UNIT_TEST(ResidentBudgetUsesRssWhenAllocatorStatsAreEmpty) {
     UNIT_ASSERT_VALUES_EQUAL(headroom(0), 550_MB);
 }
 
+Y_UNIT_TEST(HostBudgetUsesRssWhenAnonRssAndAllocatorStatsAreMissing) {
+    TProcessMemoryInfo memory{};
+    memory.MemTotal = 1000_MB;
+    memory.MemAvailable = 400_MB;
+    memory.Rss = 560_MB;
+    const auto budget = [&](ui64 intentBytes) {
+        return GetResidentBudget(memory, 400_MB, intentBytes, 1000_MB, true, false, 0);
+    };
+    UNIT_ASSERT_VALUES_EQUAL(budget(0).ExternalConsumption, 40_MB);
+    UNIT_ASSERT_VALUES_EQUAL(budget(0).MemTableGrowthHeadroom, 350_MB);
+    UNIT_ASSERT_VALUES_EQUAL(budget(32_MB).MemTableGrowthHeadroom, 318_MB);
+}
+
 Y_UNIT_TEST(AllocatorPressureHostBudgetUsesAllocatorFootprintWhenRssIsMissing) {
     TProcessMemoryInfo memory{};
     memory.AllocatedMemory = 7_GB;

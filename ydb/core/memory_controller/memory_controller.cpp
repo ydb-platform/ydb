@@ -990,19 +990,19 @@ TResidentBudget GetResidentBudget(
     const ui64 retainedBytes = hasAllocatorRetentionStats ? info.AllocatorCachesMemory : 0;
     const ui64 allocatorFootprint = info.AllocatedMemory + retainedBytes;
 
-    if (hasMemTotalHardLimit && info.MemTotal.has_value() && info.MemAvailable.has_value()) {
-        const ui64 hostBusyBytes = SafeDiff(info.MemTotal.value(), info.MemAvailable.value());
-        budget.ExternalConsumption =
-            SafeDiff(hostBusyBytes, info.AnonRss.value_or(allocatorFootprint));
-    }
-
-    const ui64 anonRss = info.AnonRss.value_or(0);
-    // Host-wide accounting already includes non-anonymous pages in external consumption
-    const ui64 observedRss = hasMemTotalHardLimit ? anonRss : Max(info.Rss.value_or(0), anonRss);
-    // Pending buffers can still increase RSS after allocation.
-    // Charge their full size against growth headroom even if it overlaps the allocator footprint.
     // TFakeAllocState and LFAlloc without counters both report {0, 0}
     const bool emptyAllocatorSample = !info.AllocatedMemory && !info.AllocatorCachesMemory;
+    const ui64 rss = info.Rss.value_or(0);
+    const auto hostRss = emptyAllocatorSample && !info.AnonRss ? info.Rss : info.AnonRss;
+    if (hasMemTotalHardLimit && info.MemTotal.has_value() && info.MemAvailable.has_value()) {
+        const ui64 hostBusyBytes = SafeDiff(info.MemTotal.value(), info.MemAvailable.value());
+        budget.ExternalConsumption = SafeDiff(hostBusyBytes, hostRss.value_or(allocatorFootprint));
+    }
+
+    const ui64 observedRss =
+        hasMemTotalHardLimit ? hostRss.value_or(0) : Max(rss, info.AnonRss.value_or(0));
+    // Pending buffers can still increase RSS after allocation.
+    // Charge their full size against growth headroom even if it overlaps the allocator footprint.
     const ui64 accountedBytes = emptyAllocatorSample ? observedRss : info.AllocatedMemory;
     const ui64 outstandingBytes =
         Max(intentBytes, SafeDiff(consumersConsumption, accountedBytes));

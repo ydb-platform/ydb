@@ -6,12 +6,19 @@
 #include <ydb/core/tablet/tablet_exception.h>
 #include <ydb/core/tablet_flat/flat_tier_predicate.h>
 
+#include <google/protobuf/util/message_differencer.h>
+
 #include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
 namespace NKikimr {
 namespace NDataShard {
+
+static bool IsGeneratedBuildTx(const NKikimrTxDataShard::TFlatSchemeTransaction& tx) {
+    const auto& initiate = tx.GetInitiateBuildIndex();
+    return initiate.HasBuildColumnId() || initiate.HasBuildIndexId() || tx.GetFinalizeBuildIndex().HasBuildColumnId();
+}
 
 class TCheckSchemeTxUnit : public TExecutionUnit {
 public:
@@ -27,6 +34,10 @@ public:
                   const TActorContext &ctx) override;
 
 private:
+    enum class EBuildRetry { Accept, Reject, Restart };
+    EBuildRetry CheckBuildRetry(ui64 txId, const NKikimrTxDataShard::TFlatSchemeTransaction& retry,
+        TTransactionContext& txc);
+
     bool CheckSchemeTx(TActiveTransaction *activeTx);
     bool CheckCreate(TActiveTransaction *activeTx);
     bool CheckDrop(TActiveTransaction *activeTx);
@@ -40,6 +51,7 @@ private:
     bool CheckInitiateBuildIndex(TActiveTransaction *activeTx);
     bool CheckPrepareIndexValidation(TActiveTransaction *activeTx);
     bool CheckFinalizeBuildIndex(TActiveTransaction *activeTx);
+    bool CheckGeneratedBuildIdentity(TActiveTransaction *activeTx);
     bool CheckDropIndexNotice(TActiveTransaction *activeTx);
     bool CheckMoveTable(TActiveTransaction *activeTx);
     bool CheckMoveIndex(TActiveTransaction *activeTx);
@@ -64,7 +76,7 @@ private:
 
 TCheckSchemeTxUnit::TCheckSchemeTxUnit(TDataShard &dataShard,
                                        TPipeline &pipeline)
-    : TExecutionUnit(EExecutionUnitKind::CheckSchemeTx, false, dataShard, pipeline)
+    : TExecutionUnit(EExecutionUnitKind::CheckSchemeTx, true, dataShard, pipeline)
 {
 }
 
@@ -75,6 +87,28 @@ TCheckSchemeTxUnit::~TCheckSchemeTxUnit()
 bool TCheckSchemeTxUnit::IsReadyToExecute(TOperation::TPtr) const
 {
     return true;
+}
+
+TCheckSchemeTxUnit::EBuildRetry TCheckSchemeTxUnit::CheckBuildRetry(
+    ui64 txId, const NKikimrTxDataShard::TFlatSchemeTransaction& retry, TTransactionContext& txc)
+{
+    using TTxDetails = TDataShard::Schema::TxDetails;
+    NIceDb::TNiceDb db(txc.DB);
+    auto row = db.Table<TTxDetails>().Key(txId, DataShard.TabletID()).Select<TTxDetails::Body>();
+    if (!row.IsReady()) {
+        return EBuildRetry::Restart;
+    }
+
+    Y_ENSURE(!row.EndOfSet(), "Cannot find details for tx " << txId);
+    NKikimrTxDataShard::TFlatSchemeTransaction prepared;
+    Y_ENSURE(prepared.ParseFromString(row.GetValue<TTxDetails::Body>()), "Invalid scheme tx body for tx " << txId);
+    if (!IsGeneratedBuildTx(prepared) && !IsGeneratedBuildTx(retry)) {
+        return EBuildRetry::Accept;
+    }
+
+    google::protobuf::util::MessageDifferencer diff;
+    diff.IgnoreField(prepared.GetDescriptor()->FindFieldByNumber(NKikimrTxDataShard::TFlatSchemeTransaction::kSeqNoFieldNumber));
+    return diff.Compare(prepared, retry) ? EBuildRetry::Accept : EBuildRetry::Reject;
 }
 
 EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
@@ -143,6 +177,32 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
         {"generation", seqNo.Generation},
         {"round", seqNo.Round});
 
+    const auto existingOp = Pipeline.FindOp(op->GetTxId());
+    const bool retry = existingOp && existingOp->IsSchemeTx();
+    // The prepared operation may have been restored without its body.
+    const auto* schemaOp = retry ? Pipeline.FindSchemaTx(op->GetTxId()) : nullptr;
+    Y_ENSURE(!retry || schemaOp, "Unexpected failure to find schema tx " << op->GetTxId());
+
+    if (!schemaOp && !CheckGeneratedBuildIdentity(activeTx)) {
+        op->Abort(EExecutionUnitKind::FinishPropose);
+        return EExecutionStatus::Executed;
+    }
+
+    if (schemaOp && (schemaOp->IsInitiateBuildIndex() || schemaOp->IsFinalizeBuildIndex() || IsGeneratedBuildTx(tx))) {
+        // A planned transaction can still be in flight. Validate the retry before advancing the sequence number.
+        switch (CheckBuildRetry(op->GetTxId(), tx, txc)) {
+            case EBuildRetry::Accept:
+                break;
+            case EBuildRetry::Restart:
+                return EExecutionStatus::Restart;
+            case EBuildRetry::Reject:
+                BuildResult(op)->SetProcessError(NKikimrTxDataShard::TError::SCHEME_CHANGED,
+                    "Retry changed the prepared generated column build");
+                op->Abort(EExecutionUnitKind::FinishPropose);
+                return EExecutionStatus::Executed;
+        }
+    }
+
     // Preserve new seqno to correctly filter out tx duplicates.
     DataShard.UpdateLastSchemeOpSeqNo(seqNo, txc);
 
@@ -151,14 +211,7 @@ EExecutionStatus TCheckSchemeTxUnit::Execute(TOperation::TPtr op,
         Pipeline.ActivateWaitingSchemeOps(ctx);
     }
 
-    // Check if existing transaction matches the proposal
-    auto existingOp = Pipeline.FindOp(activeTx->GetTxId());
-    if (existingOp && existingOp->IsSchemeTx()) {
-        // Check if we have propose for the same transaction type
-        auto *schemaOp = Pipeline.FindSchemaTx(activeTx->GetTxId());
-        Y_ENSURE(schemaOp, "Unexpected failure to find schema tx " << activeTx->GetTxId());
-
-        // N.B. cannot use existingOp as it may not be loaded yet
+    if (schemaOp) {
         if (activeTx->GetSchemeTxType() != schemaOp->Type) {
             BuildResult(op)->SetProcessError(NKikimrTxDataShard::TError::BAD_ARGUMENT,
                 TStringBuilder()
@@ -778,6 +831,49 @@ bool TCheckSchemeTxUnit::CheckInitiateBuildIndex(TActiveTransaction *activeTx) {
     return CheckSchemaVersion(activeTx, initiate);
 }
 
+bool TCheckSchemeTxUnit::CheckGeneratedBuildIdentity(TActiveTransaction *activeTx) {
+    const auto& tx = activeTx->GetSchemeTx();
+    if (!IsGeneratedBuildTx(tx)) {
+        return true;
+    }
+
+    const auto& initiate = tx.GetInitiateBuildIndex();
+    const auto& finalize = tx.GetFinalizeBuildIndex();
+    const bool starting = tx.HasInitiateBuildIndex();
+    const auto& outcome = finalize.GetOutcome();
+    if (!starting && (!outcome.HasApply() || outcome.GetApply().HasIndexPathId())) {
+        BuildResult(activeTx)->SetProcessError(NKikimrTxDataShard::TError::SCHEME_CHANGED,
+            "Generated column finalization expects an empty Apply");
+        return false;
+    }
+
+    const auto pathId = TPathId::FromProto(starting ? initiate.GetPathId() : finalize.GetPathId());
+    const auto table = pathId.OwnerId == DataShard.GetPathOwnerId() ? DataShard.FindUserTable(pathId) : nullptr;
+    const auto columnId = starting ? initiate.GetBuildColumnId() : finalize.GetBuildColumnId();
+    const auto buildId = starting ? initiate.GetBuildIndexId() : finalize.GetBuildIndexId();
+    const auto version = starting ? initiate.GetTableSchemaVersion() : finalize.GetTableSchemaVersion();
+    const auto* column = table ? table->Columns.FindPtr(columnId) : nullptr;
+
+    const bool validShape = starting
+        ? !initiate.HasIndexDescription() && !initiate.HasSnapshotName()
+        : !finalize.HasSnapshotStep() && !finalize.HasSnapshotTxId()
+            && !finalize.HasExtraSnapshotStep() && !finalize.HasExtraSnapshotTxId();
+
+    const bool validColumn = starting
+        ? table && table->CanInitiateGeneratedColumnBuild(columnId, buildId)
+        : column && column->IsStoredGenerated && column->MatchesActiveBuild(buildId);
+
+    if (validShape && table && columnId && buildId && validColumn
+            && version && version == table->GetTableSchemaVersion() + 1) {
+        return true;
+    }
+
+    BuildResult(activeTx, NKikimrTxDataShard::TEvProposeTransactionResult::ERROR)
+        ->AddError(NKikimrTxDataShard::TError::SCHEME_CHANGED, TStringBuilder()
+            << "Generated column build identity mismatch for column " << columnId << " and build " << buildId);
+    return false;
+}
+
 bool TCheckSchemeTxUnit::CheckFinalizeBuildIndex(TActiveTransaction *activeTx) {
     if (HasDuplicate(activeTx, "FinalizeBuildIndex", &TPipeline::HasFinalizeBuilIndex)) {
         return false;
@@ -791,7 +887,7 @@ bool TCheckSchemeTxUnit::CheckFinalizeBuildIndex(TActiveTransaction *activeTx) {
     const auto pathId = GetPathId(finalize);
     const auto snapshotKey = TSnapshotKey(pathId, finalize.GetSnapshotStep(), finalize.GetSnapshotTxId());
 
-    if (DataShard.GetSnapshotManager().FindAvailable(snapshotKey) == nullptr) {
+    if (!finalize.GetBuildColumnId() && DataShard.GetSnapshotManager().FindAvailable(snapshotKey) == nullptr) {
         YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "TCheckSchemeTxUnit::CheckFinalizeBuildIndex: description has nonexistent snapshot key",
             {"tabletId", DataShard.TabletID()},
             {"activeTxId", activeTx->GetTxId()},

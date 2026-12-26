@@ -31,6 +31,10 @@ struct TScanRecord {
 
 class TScanManager {
 public:
+    const TScanRecord* Find(ui64 id) const {
+        return Id != 0 && Id == id ? &Record : nullptr;
+    }
+
     const TScanRecord* Get(ui64 id) const {
         Y_ENSURE(id != 0);
         if (Id == id) {

@@ -34,6 +34,7 @@ public:
         const auto pathId = TPathId::FromProto(params.GetPathId());
         Y_ENSURE(pathId.OwnerId == DataShard.GetPathOwnerId());
 
+        const auto columnId = params.GetBuildColumnId();
         const auto version = params.GetTableSchemaVersion();
         Y_ENSURE(version);
 
@@ -49,6 +50,11 @@ public:
             }
 
             tableInfo = DataShard.AlterTableAddIndex(ctx, txc, pathId, version, indexDesc);
+        } else if (columnId) {
+            tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
+            tableInfo->InitiateGeneratedColumnBuild(columnId, params.GetBuildIndexId());
+            NIceDb::TNiceDb db(txc.DB);
+            DataShard.PersistUserTable(db, pathId.LocalPathId, *tableInfo);
         } else {
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version);
         }
@@ -65,11 +71,13 @@ public:
         ui64 txId = tx->GetTxId();
         Y_ENSURE(step != 0);
 
-        const TSnapshotKey key(pathId, step, txId);
-        const ui64 flags = TSnapshot::FlagScheme;
+        if (!columnId) {
+            const TSnapshotKey key(pathId, step, txId);
+            const ui64 flags = TSnapshot::FlagScheme;
 
-        DataShard.GetSnapshotManager().AddSnapshot(
-            txc.DB, key, params.GetSnapshotName(), flags, TDuration::Zero());
+            DataShard.GetSnapshotManager().AddSnapshot(
+                txc.DB, key, params.GetSnapshotName(), flags, TDuration::Zero());
+        }
 
         BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);
         op->Result()->SetStepOrderId(op->GetStepOrder().ToPair());

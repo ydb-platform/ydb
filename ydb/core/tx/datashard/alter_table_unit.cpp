@@ -342,6 +342,13 @@ EExecutionStatus TAlterTableUnit::Execute(TOperation::TPtr op,
         }
     }
     auto newInfo = DataShard.AlterUserTable(ctx, txc, alterTableTx);
+    for (const auto& dropped : alterTableTx.GetDropColumns()) {
+        const auto& column = oldInfo->Columns.at(dropped.GetId());
+        if (column.IsStoredGenerated && column.IsBuildInProgress && column.BuildIndexId) {
+            DataShard.CleanupBuildIndexScan(oldInfo->LocalTid, column.BuildIndexId, txc);
+        }
+    }
+
     TDataShardLocksDb locksDb(DataShard, txc);
     DataShard.ReplaceUserTable(tableId, newInfo, locksDb);
 

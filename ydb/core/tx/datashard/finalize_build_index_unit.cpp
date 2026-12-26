@@ -7,6 +7,26 @@
 namespace NKikimr {
 namespace NDataShard {
 
+void TDataShard::CleanupBuildIndexScan(ui32 localTid, ui64 buildId, TTransactionContext& txc) {
+    // The shared scan slot may belong to another operation.
+    if (const auto* record = ScanManager.Find(buildId)) {
+        for (auto scanId : record->ScanIds) {
+            CancelScan(localTid, scanId);
+        }
+        ScanManager.Drop(buildId);
+    }
+
+    if (const auto* info = BuildIndexScanManager.GetScans().FindPtr(buildId)) {
+        NIceDb::TNiceDb db(txc.DB);
+        BuildIndexScanManager.PersistRemove(db, buildId, info->SeqNoGeneration, info->SeqNoRound);
+    }
+
+    // Clear any reply published by an earlier progress transaction at commit.
+    txc.DB.OnPersistent([this, buildId] {
+        PendingBuildIndexFinalResponses.erase(buildId);
+    });
+}
+
 class TFinalizeBuildIndexUnit : public TExecutionUnit {
     THolder<TEvChangeExchange::TEvRemoveSender> RemoveSender;
 
@@ -38,19 +58,22 @@ public:
         const auto version = params.GetTableSchemaVersion();
         Y_ENSURE(version);
 
+        const auto columnId = params.GetBuildColumnId();
+        const auto& outcome = params.GetOutcome();
+        NIceDb::TNiceDb db(txc.DB);
         TUserTable::TPtr tableInfo;
-        bool schemaChanged = false;
-        if (params.HasOutcome() && params.GetOutcome().HasApply()) {
-            const auto indexPathId = TPathId::FromProto(params.GetOutcome().GetApply().GetIndexPathId());
+        bool publishSchemaForCdc = false;
+        if (!columnId && outcome.HasApply()) {
+            const auto indexPathId = TPathId::FromProto(outcome.GetApply().GetIndexPathId());
 
             const auto oldTable = DataShard.FindUserTable(pathId);
             if (const auto it = oldTable->Indexes.find(indexPathId); it != oldTable->Indexes.end()) {
-                schemaChanged = it->second.State != NKikimrSchemeOp::EIndexStateReady;
+                publishSchemaForCdc = it->second.State != NKikimrSchemeOp::EIndexStateReady;
             }
 
             tableInfo = DataShard.AlterTableSwitchIndexState(ctx, txc, pathId, version, indexPathId, NKikimrSchemeOp::EIndexStateReady);
-        } else if (params.HasOutcome() && params.GetOutcome().HasCancel()) {
-            const auto indexPathId = TPathId::FromProto(params.GetOutcome().GetCancel().GetIndexPathId());
+        } else if (!columnId && outcome.HasCancel()) {
+            const auto indexPathId = TPathId::FromProto(outcome.GetCancel().GetIndexPathId());
 
             const auto& userTables = DataShard.GetUserTables();
             Y_ENSURE(userTables.contains(pathId.LocalPathId));
@@ -60,11 +83,12 @@ public:
 
             tableInfo = DataShard.AlterTableDropIndex(ctx, txc, pathId, version, indexPathId);
         } else {
-            // Column builds carry no outcome. Successful builds make their columns ready;
-            // cancelled builds have already dropped their columns.
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
-            schemaChanged = tableInfo->FinishColumnBuilding();
-            NIceDb::TNiceDb db(txc.DB);
+            if (!columnId) {
+                publishSchemaForCdc = tableInfo->FinishColumnBuilding();
+            } else if (outcome.HasApply()) {
+                publishSchemaForCdc = tableInfo->PublishGeneratedColumn(columnId, params.GetBuildIndexId());
+            }
             DataShard.PersistUserTable(db, pathId.LocalPathId, *tableInfo);
         }
 
@@ -76,31 +100,20 @@ public:
             DataShard.AddSchemaSnapshot(pathId, version, op->GetStep(), op->GetTxId(), txc, ctx);
         }
 
-        if (schemaChanged) {
+        if (publishSchemaForCdc) {
             PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo);
         }
 
         ui64 step = params.GetSnapshotStep();
         ui64 txId = params.GetSnapshotTxId();
-        Y_ENSURE(step != 0);
+        Y_ENSURE(step != 0 || columnId);
 
-        const ui64 buildIndexId = params.GetBuildIndexId();
-        if (const auto* record = DataShard.GetScanManager().Get(buildIndexId)) {
-            for (auto scanId : record->ScanIds) {
-                DataShard.CancelScan(tableInfo->LocalTid, scanId);
-            }
-            DataShard.GetScanManager().Drop(buildIndexId);
+        DataShard.CleanupBuildIndexScan(tableInfo->LocalTid, params.GetBuildIndexId(), txc);
+
+        if (step) {
+            const TSnapshotKey key(pathId, step, txId);
+            DataShard.GetSnapshotManager().RemoveSnapshot(txc.DB, key);
         }
-
-        NIceDb::TNiceDb db(txc.DB);
-        const auto& scans = DataShard.GetBuildIndexScanManager().GetScans();
-        if (const auto* info = scans.FindPtr(buildIndexId)) {
-            DataShard.GetBuildIndexScanManager().PersistRemove(db, buildIndexId, info->SeqNoGeneration, info->SeqNoRound);
-        }
-        DataShard.ClearPendingBuildIndexFinalResponse(buildIndexId);
-
-        const TSnapshotKey key(pathId, step, txId);
-        DataShard.GetSnapshotManager().RemoveSnapshot(txc.DB, key);
 
         if (params.HasExtraSnapshotTxId() && params.GetExtraSnapshotStep()) {
             const TSnapshotKey extraKey(pathId, params.GetExtraSnapshotStep(), params.GetExtraSnapshotTxId());

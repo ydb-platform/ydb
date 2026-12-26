@@ -16,6 +16,7 @@ namespace NKikimr {
         enum EEv {
             EvConnect = EventSpaceBegin(TKikimrEvents::ES_PRIVATE),
             EvSend,
+            EvSendLocalEvent,
             EvEnd
         };
 
@@ -42,6 +43,8 @@ namespace NKikimr {
 
             const bool UseShutdown;
         };
+
+        struct TEvSendLocalEvent : public TEventLocal<TEvSendLocalEvent, EvSendLocalEvent> {};
     };
 
     struct TEvConsumerTablet {
@@ -80,6 +83,7 @@ namespace NKikimr {
                 HFunc(TEvTablet::TEvTabletDead, HandleTabletDead);
                 HFunc(TEvProducerTablet::TEvConnect, Handle);
                 HFunc(TEvProducerTablet::TEvSend, Handle);
+                HFunc(TEvProducerTablet::TEvSendLocalEvent, Handle);
                 HFunc(TEvTabletPipe::TEvClientConnected, Handle);
                 HFunc(TEvTabletPipe::TEvClientDestroyed, Handle);
                 HFunc(TEvents::TEvPong, Handle);
@@ -117,6 +121,17 @@ namespace NKikimr {
                 IsShutdown = true;
                 NTabletPipe::ShutdownClient(ctx, ClientId);
             }
+        }
+
+        void Handle(TEvProducerTablet::TEvSendLocalEvent::TPtr &ev, const TActorContext &ctx) {
+            Y_UNUSED(ev);
+            if (!ClientId)
+                return;
+
+            // Push a local (non-serializable) event into the pipe. When the pipe server lives on
+            // another node this used to crash the whole node during remote push serialization.
+            NTabletPipe::SendData(ctx, ClientId, new TEvTabletPipe::TEvClientConnected(
+                TabletID(), NKikimrProto::OK, ctx.SelfID, TActorId(), true, false, 0));
         }
 
         void Handle(TEvTabletPipe::TEvClientConnected::TPtr &ev, const TActorContext &ctx) {
@@ -821,6 +836,57 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong));
             runtime.DispatchEvents(options);
         }
+    }
+
+    Y_UNIT_TEST(TestLocalEventToRemotePipe) {
+        TTestBasicRuntime runtime(2);
+        SetupTabletServices(runtime);
+
+        TActorId sender = runtime.AllocateEdgeActor(0);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(TTestTxConfig::TxTablet0, TTabletTypes::Dummy), [](const TActorId & tablet, TTabletStorageInfo* info) {
+            return new TProducerTablet(tablet, info);
+        }, 0);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(TTestTxConfig::TxTablet1, TTabletTypes::Dummy), [](const TActorId & tablet, TTabletStorageInfo* info) {
+            return new TConsumerTablet(tablet, info);
+        }, 1);
+
+        {
+            TDispatchOptions options;
+            options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot, 2));
+            runtime.DispatchEvents(options);
+        }
+
+        // Connect the pipe to a remote consumer and immediately push a local event while the pipe
+        // is still connecting, so the event is queued and then flushed through the remote push path.
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvConnect(), 0);
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvSendLocalEvent(), 0);
+        // Queue a serializable ping right behind the local event, before the connect result is
+        // released. If dropping the local event truncated the payload queue, this ping would be
+        // lost while the pipe still answered later requests.
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvProducerTablet::TEvSend(), 0);
+        // All queued events are flushed while the connect notification is being dispatched, so a
+        // single wait covers both pongs: the first one proves the ping queued behind the dropped
+        // local event was delivered through the survived pipe, the second one belongs to the ping
+        // the producer sends when the pipe opens.
+        {
+            TDispatchOptions options;
+            options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvents::THelloWorld::Pong, 2));
+            runtime.DispatchEvents(options);
+        }
+
+        // Pongs alone do not prove the original pipe survived: if it was destroyed and recreated
+        // after the drop, a fresh client would deliver them as well. Check the consumer-side pipe
+        // counters: exactly one pipe was opened and none was closed.
+        // TEvGetServerPipeInfo is a local test event and cannot cross node boundaries, so it is
+        // sent directly to the consumer tablet actor on the consumer node rather than wrapped
+        // into TEvTabletResolver::TEvForward, which would need a cross-node resend.
+        TActorId consumerSideSender = runtime.AllocateEdgeActor(1);
+        TActorId consumerTablet = ResolveTablet(runtime, TTestTxConfig::TxTablet1, 0);
+        runtime.Send(new IEventHandle(consumerTablet, consumerSideSender, new TEvPrivate::TEvGetServerPipeInfo()), 1);
+        TAutoPtr<IEventHandle> handle;
+        const TEvPrivate::TEvServerPipeInfo* info = runtime.GrabEdgeEvent<TEvPrivate::TEvServerPipeInfo>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(info->ServerPipesOpened, 1);
+        UNIT_ASSERT_VALUES_EQUAL(info->ServerPipesClosed, 0);
     }
 
     Y_UNIT_TEST(TestClientDisconnectAfterPipeOpen) {

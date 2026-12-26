@@ -88,8 +88,10 @@ public:
 };
 
 class TLocalServiceInitializer : public IKikimrServicesInitializer {
+    TServiceInitializersList& Initializers;
+
 public:
-    TLocalServiceInitializer(const TKikimrRunConfig& runConfig);
+    TLocalServiceInitializer(const TKikimrRunConfig& runConfig, TServiceInitializersList& initializers);
 
     void InitializeServices(NActors::TActorSystemSetup *setup, const NKikimr::TAppData *appData) override;
 };
@@ -97,13 +99,6 @@ public:
 class TSharedCacheInitializer : public IKikimrServicesInitializer {
 public:
     TSharedCacheInitializer(const TKikimrRunConfig& runConfig);
-
-    void InitializeServices(NActors::TActorSystemSetup *setup, const NKikimr::TAppData *appData) override;
-};
-
-class TBlobCacheInitializer : public IKikimrServicesInitializer {
-public:
-    TBlobCacheInitializer(const TKikimrRunConfig& runConfig);
 
     void InitializeServices(NActors::TActorSystemSetup *setup, const NKikimr::TAppData *appData) override;
 };
@@ -442,24 +437,6 @@ public:
     void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
 };
 
-class TCompositeConveyorInitializer : public IKikimrServicesInitializer {
-public:
-    TCompositeConveyorInitializer(const TKikimrRunConfig& runConfig);
-	void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
-class TGeneralCachePortionsMetadataInitializer: public IKikimrServicesInitializer {
-public:
-    TGeneralCachePortionsMetadataInitializer(const TKikimrRunConfig& runConfig);
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
-class TGeneralCacheColumnDataInitializer: public IKikimrServicesInitializer {
-public:
-    TGeneralCacheColumnDataInitializer(const TKikimrRunConfig& runConfig);
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
 class TMetadataProviderInitializer: public IKikimrServicesInitializer {
 public:
     TMetadataProviderInitializer(const TKikimrRunConfig& runConfig);
@@ -637,18 +614,6 @@ class TAwsApiInitializer : public IServiceInitializer {
 public:
     TAwsApiInitializer(IGlobalObjectStorage& globalObjects);
 
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
-class TOverloadManagerInitializer: public IKikimrServicesInitializer {
-public:
-    TOverloadManagerInitializer(const TKikimrRunConfig& runConfig);
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
-class TFlowControlManagerInitializer: public IKikimrServicesInitializer {
-public:
-    TFlowControlManagerInitializer(const TKikimrRunConfig& runConfig);
     void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
 };
 

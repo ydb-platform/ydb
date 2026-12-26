@@ -2901,13 +2901,30 @@ void TBlobStorageController::CommitSyncerUpdates(TConfigState& state, TTransacti
             THashSet<TNodeId> nodeIds;
             for (TGroupId groupId : groupIds) {
                 if (const TGroupInfo *group = FindGroup(groupId); group && group->BridgeGroupInfo) {
-                    NBridge::ForEachGroupPile(group->BridgeGroupInfo->GetBridgeGroupState(), [&](TBridgePileId,
+                    const auto poolIt = StoragePools.find(group->StoragePoolId);
+                    const bool poolBridgeMode = poolIt == StoragePools.end() || poolIt->second.BridgeMode;
+                    NBridge::ForEachGroupPile(group->BridgeGroupInfo->GetBridgeGroupState(), [&](TBridgePileId pileId,
                             const NKikimrBridge::TGroupState::TPile& pile) {
                         const auto targetGroupId = TGroupId::FromProto(&pile, &NKikimrBridge::TGroupState::TPile::GetGroupId);
-                        if (const auto it = TargetGroupToSyncerState.find(targetGroupId); it != TargetGroupToSyncerState.end()) {
-                            for (TNodeId nodeId : it->second.NodeIds | std::views::keys) {
-                                nodeIds.insert(nodeId);
+                        const auto it = TargetGroupToSyncerState.find(targetGroupId);
+                        if (it == TargetGroupToSyncerState.end() || !it->second.NodeIds) {
+                            return;
+                        }
+                        TSyncerState& syncerState = it->second;
+                        const bool dropped = group->IsBridgePartDropped(pileId, poolBridgeMode);
+                        for (const auto& [nodeId, item] : syncerState.NodeIds) {
+                            nodeIds.insert(nodeId);
+                            if (dropped) {
+                                MarkStandbyDirty(syncerState, item.Repairs);
+                                const size_t numErased = NodeToSyncerState.erase({nodeId, &syncerState});
+                                Y_ABORT_UNLESS(numErased == 1);
                             }
+                        }
+                        if (dropped) { // the part is going away, so its syncer is stopped and gives its slot to others
+                            syncerState.NodeIds.clear();
+                            BridgeSyncNodeRatesDirty = true;
+                            SysViewChangedGroups.insert(targetGroupId);
+                            EnqueueSyncer(syncerState);
                         }
                     });
                 }

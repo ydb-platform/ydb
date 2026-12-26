@@ -1541,6 +1541,48 @@ Y_UNIT_TEST_SUITE(BridgePoolMode) {
         env.Runtime->FilterFunction = {};
     }
 
+    // the part dropped by the pool made ordinary doesn't need its syncer anymore, so the group of another pool gets the only
+    // slot at once
+    Y_UNIT_TEST(MakeOrdinaryGivesSyncerSlotUp) {
+        TSyncerTracker tracker;
+        TEnvironmentSetup env(MakeTwoPileSettings());
+        env.CreatePool();
+        CreateAnotherPool(env, 2);
+        env.Sim(TDuration::Seconds(30));
+        TFilterChain chain(env);
+        chain.Add([&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) { return tracker.OnEvent(nodeId, ev); });
+        std::map<ui32, std::pair<ui64, ui32>> poolAndGroup; // by the part being synced
+        TDataChecker checker(env);
+        for (ui64 poolId : {1, 2}) {
+            const ui32 groupId = GetLogicalPoolGroups(env, poolId).front();
+            poolAndGroup.emplace(GetPileGroups(env, groupId).at(1), std::make_pair(poolId, groupId));
+            checker.Write(groupId);
+        }
+        SetBridgeSyncMaxSyncers(env, 1);
+        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        WaitForPileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
+        tracker.Hold = true;
+        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
+        WaitForPileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2);
+        WaitUntil(env, [&] { return !tracker.Held.empty(); }, "syncer finished");
+        UNIT_ASSERT_VALUES_EQUAL(tracker.GetNumRunning(), 1);
+
+        const ui32 droppedPartId = tracker.Started.back().second;
+        const auto [droppedPoolId, droppedGroupId] = poolAndGroup.at(droppedPartId);
+        const auto response = ChangeStoragePoolBridgeMode(env, droppedPoolId, false);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+        env.Sim(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(tracker.GetNumRunning(), 1);
+        UNIT_ASSERT_VALUES_UNEQUAL(tracker.Started.back().second, droppedPartId);
+        UNIT_ASSERT_C(HasGroup(env.FetchBaseConfig(), droppedPartId), "part deleted before the delay passed");
+
+        tracker.RunUntil(env, 1, "pile synchronized", [&] {
+            return GetPileState(env, 1) == NKikimrBridge::TClusterState::SYNCHRONIZED;
+        });
+        WaitUntil(env, [&] { return HasOnlyPart(env, GetGroupInfo(env, droppedGroupId), 0); }, "group with the only part");
+        checker.CheckAll();
+    }
+
     // the part dropped by the pool made ordinary stops getting requests for the whole delay before it is deleted, even
     // when the pool has been made bridged and ordinary again in between
     Y_UNIT_TEST(RepeatedModeChanges) {

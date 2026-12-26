@@ -1184,6 +1184,7 @@ TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TD
 
                 NKqpProto::TKqpStageExtraStats kqpStageStats;
                 if ((*stat)->GetExtra().UnpackTo(&kqpStageStats)) {
+                    // TODO: Add kqpStageStats.GetCsScanStats() to the stage's JSON stats when present.
                     auto& nodesStats = stats.InsertValue("NodesScanShards", NJson::JSON_ARRAY);
                     for (auto&& i : kqpStageStats.GetNodeStats()) {
                         auto& nodeInfo = nodesStats.AppendValue(NJson::JSON_MAP);

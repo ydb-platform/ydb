@@ -65,10 +65,6 @@ public:
 };
 
 class TDetectInMemStep: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
-        return NColumnShard::TFetchColumnsStepDetails{ .Columns = NCommon::ResolveStatisticsColumns(Columns.GetColumnIds(), context) };
-    }
-
 private:
     using TBase = IFetchingStep;
     const TColumnsSetIds Columns;
@@ -93,10 +89,6 @@ public:
 };
 
 class TPrepareResultStep: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext*) const override {
-        return NColumnShard::TPrepareResultStepDetails{ .StartResultBuildingInplace = { StartResultBuildingInplace } };
-    }
-
 private:
     using TBase = IFetchingStep;
     const bool StartResultBuildingInplace;
@@ -114,19 +106,14 @@ public:
         return 0;
     }
 
-    TPrepareResultStep(const bool startResultBuildingInplace)
-        : TBase("PREPARE_RESULT")
+    TPrepareResultStep(const bool startResultBuildingInplace, NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("PREPARE_RESULT", kind)
         , StartResultBuildingInplace(startResultBuildingInplace)
     {
     }
 };
 
 class TBuildResultStep: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext*) const override {
-        using TDetails = NColumnShard::TBuildResultStepDetails;
-        return TDetails{ .PageBounds = TDetails::TPageBounds{ StartIndex, StartIndex, RecordsCount, RecordsCount } };
-    }
-
 private:
     using TBase = IFetchingStep;
     const ui32 StartIndex;
@@ -147,8 +134,8 @@ public:
         return 0;
     }
 
-    TBuildResultStep(const ui32 startIndex, const ui32 recordsCount)
-        : TBase("BUILD_RESULT")
+    TBuildResultStep(const ui32 startIndex, const ui32 recordsCount, NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("BUILD_RESULT", kind)
         , StartIndex(startIndex)
         , RecordsCount(recordsCount)
     {
@@ -156,10 +143,6 @@ public:
 };
 
 class TColumnBlobsFetchingStep: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
-        return NColumnShard::TFetchColumnsStepDetails{ .Columns = NCommon::ResolveStatisticsColumns(Columns.GetColumnIds(), context) };
-    }
-
 private:
     using TBase = IFetchingStep;
     TColumnsSetIds Columns;
@@ -203,12 +186,6 @@ public:
 };
 
 class TFilterCutLimit: public IFetchingStep {
-public:
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext*) const override {
-        return NColumnShard::TLimitStepDetails{ .Limits = { { Limit, Reverse } } };
-    }
-
-private:
 private:
     using TBase = IFetchingStep;
     const ui32 Limit;
@@ -228,8 +205,11 @@ public:
 };
 
 class TPredicateFilter: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext*) const override {
-        return NColumnShard::TPKFilterDetails{};
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext* context) const override {
+        if (context) {
+            const auto& ids = context->GetPredicateColumns()->GetColumnIds();
+            step.MutablePKFilter()->MutableColumnIds()->Add(ids.begin(), ids.end());
+        }
     }
 
 private:
@@ -239,8 +219,8 @@ private:
 public:
     virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TPredicateFilter()
-        : TBase("PREDICATE")
+    TPredicateFilter(NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("PREDICATE", kind)
     {
     }
 };
@@ -253,8 +233,8 @@ private:
 public:
     virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TConflictDetector()
-        : TBase("CONFLICT_DETECTOR")
+    TConflictDetector(NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("CONFLICT_DETECTOR", kind)
     {
     }
 };
@@ -267,8 +247,8 @@ private:
 public:
     virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TInitializeSourceStep()
-        : TBase("INITIALIZE_SOURCE")
+    TInitializeSourceStep(NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("INITIALIZE_SOURCE", kind)
     {
     }
 };
@@ -283,19 +263,14 @@ private:
 public:
     virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TDetectInMemFlag(const TColumnsSetIds& columns)
-        : TBase("DETECT_IN_MEM_FLAG")
+    TDetectInMemFlag(const TColumnsSetIds& columns, NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("DETECT_IN_MEM_FLAG", kind)
         , Columns(columns)
     {
     }
 };
 
 class TDeletionFilter: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
-        return NColumnShard::TDeletionFilterStepDetails{ .Columns = NCommon::ResolveStatisticsColumns(
-                                                             { static_cast<ui32>(IIndexInfo::ESpecialColumn::DELETE_FLAG) }, context) };
-    }
-
 private:
     using TBase = IFetchingStep;
     void ReportTracing(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const;
@@ -303,15 +278,18 @@ private:
 public:
     virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TDeletionFilter()
-        : TBase("DELETION")
+    TDeletionFilter(NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("DELETION", kind)
     {
     }
 };
 
 class TShardingFilter: public IFetchingStep {
-    NColumnShard::TStepDetails BuildStatisticsDetails(const NCommon::TSpecialReadContext* context) const override {
-        return NCommon::BuildShardingFilterStatistics(context);
+    void BuildStatisticsDetails(NColumnShard::TStep& step, const NCommon::TSpecialReadContext* context) const override {
+        if (context) {
+            const auto& ids = context->GetShardingColumns()->GetColumnIds();
+            step.MutableShardingFilter()->MutableColumnIds()->Add(ids.begin(), ids.end());
+        }
     }
 
 private:
@@ -321,8 +299,8 @@ private:
 public:
     virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TShardingFilter()
-        : TBase("SHARDING")
+    TShardingFilter(NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("SHARDING", kind)
     {
     }
 };
@@ -346,7 +324,7 @@ private:
         class TStartJob: public NCommon::IAsyncJob {
         private:
             const NActors::TActorId DuplicatesManager;
-            const TFetchingScriptCursor Step;
+            TFetchingScriptCursor Step;
             const std::optional<ui32> OutputResourceId;
 
         public:
@@ -360,8 +338,8 @@ private:
             virtual void Start(std::unique_ptr<NCommon::TDataSourceLease> sourceLease) override;
         };
 
-        TFilterSubscriber(std::unique_ptr<NCommon::TDataSourceLease> sourceLease, const TFetchingScriptCursor& step,
-            const std::optional<ui32> outputResourceId);
+        TFilterSubscriber(
+            std::unique_ptr<NCommon::TDataSourceLease> sourceLease, TFetchingScriptCursor&& step, const std::optional<ui32> outputResourceId);
     };
 
     static TConclusion<TExecutionResult> Start(
@@ -372,8 +350,8 @@ public:
 
     virtual TConclusion<TExecutionResult> DoExecuteInplace(NCommon::IDataSource& source, const TFetchingScriptCursor& step) const override;
 
-    TDuplicateFilter()
-        : TBase("DUPLICATE")
+    TDuplicateFilter(NColumnShard::EMetastepKind kind = NColumnShard::UNSPECIFIED)
+        : TBase("DUPLICATE", kind)
     {
     }
 };

@@ -81,7 +81,8 @@ IActor* CreateKqpScanComputeActor(const TActorId& executerId, ui64 txId, NYql::N
     NKikimrConfig::TTableServiceConfig::EBlockTrackingMode mode,
     TIntrusiveConstPtr<NACLib::TUserToken> userToken, const TString& database);
 
-IActor* CreateKqpScanFetcher(const NKikimrKqp::TKqpSnapshot& snapshot, std::vector<NActors::TActorId>&& computeActors,
+IActor* CreateKqpScanFetcher(const TActorId& executerId, ui32 stageId,
+    const NKikimrKqp::TKqpSnapshot& snapshot, std::vector<NActors::TActorId>&& computeActors,
     const NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta& meta, const NYql::NDq::TComputeRuntimeSettings& settings,
     const TString& databasePath, const std::optional<NScheduler::NHdrf::TFullPoolId>& schedulerPool,
     const ui64 txId, TMaybe<ui64> lockTxId, ui32 lockNodeId,

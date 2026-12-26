@@ -8,6 +8,7 @@
 #include "kqp_tasks_graph.h"
 #include <ydb/core/kqp/common/simple/current_query_stats.h>
 
+#include <ydb/core/protos/cs_scan_stats.pb.h>
 #include <ydb/core/protos/query_stats.pb.h>
 #include <ydb/library/yql/dq/actors/protos/dq_events.pb.h>
 #include <ydb/library/yql/dq/actors/protos/dq_stats.pb.h>
@@ -285,6 +286,7 @@ struct TStageExecutionStats {
     std::vector<TStageExecutionStats*> InputStages;
     std::vector<TStageExecutionStats*> OutputStages;
     std::unordered_map<ui32, NYql::NDqProto::TDqComputeActorStats> ComputeActors;
+    std::optional<NColumnShard::TScanStats> CsScanStats;
 
     TStageExecutionStats() {
         MemoryUsage.Scale = 1_MB;
@@ -438,7 +440,7 @@ private:
     void ExportAggAsyncStats(TAsyncStats& data, NYql::NDqProto::TDqAsyncStatsAggr& stats);
     void ExportAggAsyncBufferStats(TAsyncBufferStats& data, NYql::NDqProto::TDqAsyncBufferStatsAggr& stats);
 public:
-    THashMap<NYql::NDq::TStageId, TStageExecutionStats> StageStats;
+    THashMap<ui64, TStageExecutionStats> StageStats;
     const Ydb::Table::QueryStatsCollection::Mode StatsMode;
     const TKqpTasksGraph* const TasksGraph = nullptr;
     NYql::NDqProto::TDqExecutionStats* const Result;
@@ -526,6 +528,7 @@ public:
     void UpdateTaskStats(ui32 nodeId, ui64 taskId, const NYql::NDqProto::TDqComputeActorStats& stats, NKikimrQueryStats::TTxStats* txStats,
         NYql::NDqProto::EComputeState state, TDuration collectLongTaskStatsTimeout);
     void UpdateNodeStats(ui32 nodeId, const NYql::NDqProto::TEvNodeState& state);
+    void AddCsScanStats(ui64 stageId, NColumnShard::TScanStats&& delta);
     void ExportExecStats(NYql::NDqProto::TDqExecutionStats& stats);
     void FillStageDurationUs(NYql::NDqProto::TDqStageStats& stats);
     ui64 EstimateCollectMem();

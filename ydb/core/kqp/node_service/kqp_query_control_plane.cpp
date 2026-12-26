@@ -1285,10 +1285,11 @@ public:
         if (query) {
             schedulerPool = query->GetFullPoolId();
         }
-        for (auto&& i : computesByStage) {
-            for (auto&& m : i.second.MutableMetaInfo()) {
-                Register(CreateKqpScanFetcher(msg.GetSnapshot(), std::move(m.MutableActorIds()),
-                    m.GetMeta(), NYql::NDq::TComputeRuntimeSettings(), msg.GetDatabase(), schedulerPool, txId, lockTxId, lockNodeId, lockMode,
+        for (auto& [stageId, stageInfo] : computesByStage) {
+            for (auto&& m : stageInfo.MutableMetaInfo()) {
+                Register(CreateKqpScanFetcher(executerId, stageId, msg.GetSnapshot(), std::move(m.MutableActorIds()),
+                    m.GetMeta(), {.StatsMode = runtimeSettings.GetStatsMode(), .ReportStatsSettings = reportStatsSettings},
+                    msg.GetDatabase(), schedulerPool, txId, lockTxId, lockNodeId, lockMode,
                     CaFactory_->GetShardsScanningPolicy(), Counters_, NWilson::TTraceId(m.TraceId), cpuLimits,
                     msg.GetUseBatchPool()));
             }

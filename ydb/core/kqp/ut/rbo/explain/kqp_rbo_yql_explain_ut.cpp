@@ -371,6 +371,65 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(ExplainComputedRangeSummary, CompilerOptimizations) {
+        auto config = CreateExplainPlanTestAppConfig();
+        config.MutableTableServiceConfig()->SetEnableCompilerOptimizations(CompilerOptimizations);
+        TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
+        auto schemeSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto schema = schemeSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE numbers (Key Uint64 NOT NULL, PRIMARY KEY (Key));
+            CREATE TABLE strings (Key Utf8, PRIMARY KEY (Key));
+            CREATE TABLE column_table (Key Uint64 NOT NULL, PRIMARY KEY (Key)) WITH (STORE = column);
+        )").ExtractValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+        auto session = CreateQuerySession(kikimr);
+
+        const auto explain = [&](const TString& query) {
+            NJson::TJsonValue plan;
+            UNIT_ASSERT(NJson::ReadJsonTree(ExecuteExplain(session, query), &plan, true));
+            return plan;
+        };
+        const auto check = [](const NJson::TJsonValue& plan, const TString& path, const TVector<TString>& bounds) {
+            const auto table = FindPlanNodeByKv(plan["tables"], "name", path);
+            UNIT_ASSERT_C(table.IsDefined(), plan);
+            const auto& reads = table["reads"].GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL_C(reads.size(), 1, plan);
+            const auto& read = reads.front();
+            UNIT_ASSERT_VALUES_EQUAL_C(read["type"], "Scan", plan);
+            const auto& op = FindRequiredOperatorByStringField(plan["SimplifiedPlan"], "Path", path);
+            UNIT_ASSERT_VALUES_EQUAL_C(op["Name"], "TableRangeScan", plan);
+            if (bounds.empty()) {
+                UNIT_ASSERT_C(op.Has("ReadRangesExpression"), plan);
+                UNIT_ASSERT_C(!read.Has("scan_by"), plan);
+                return;
+            }
+            UNIT_ASSERT_VALUES_EQUAL_C(op["ReadRanges"].GetArraySafe().size(), bounds.size(), plan);
+            // With compiler optimizations, EXPLAIN skips execution of literal transactions.
+            if (!CompilerOptimizations || read.Has("scan_by")) {
+                const auto& scanBy = read["scan_by"].GetArraySafe();
+                UNIT_ASSERT_VALUES_EQUAL_C(scanBy.size(), bounds.size(), plan);
+                for (size_t i = 0; i < bounds.size(); ++i) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(scanBy[i], bounds[i], plan);
+                }
+            }
+        };
+
+        // The two reads bind different results of a single transaction.
+        const auto plan = explain(R"(
+            SELECT 1 AS x FROM numbers WHERE Key IN (101, 103, 201, 203, 301, 101)
+            UNION ALL
+            SELECT 1 AS x FROM strings WHERE Key LIKE "SomeString%";
+        )");
+        check(plan, "/Root/numbers",
+              {"Key [101, 101]", "Key [103, 103]", "Key [201, 201]", "Key [203, 203]", "Key [301, 301]"});
+        check(plan, "/Root/strings", {"Key [SomeString, SomeStrinh)"});
+        check(explain("SELECT * FROM column_table WHERE Key IN (1, 7);"), "/Root/column_table", {"Key [1, 1]", "Key [7, 7]"});
+        check(explain("DECLARE $keys AS List<Uint64>; SELECT * FROM numbers WHERE Key IN $keys;"), "/Root/numbers", {});
+
+        const auto fullScan = explain("SELECT * FROM numbers;");
+        UNIT_ASSERT_VALUES_EQUAL_C(fullScan["tables"][0]["reads"][0]["type"], "FullScan", fullScan);
+    }
+
     Y_UNIT_TEST_TWIN(ExplainPlanRenderers, NewRbo) {
         using NYdb::NConsoleClient::EDataFormat;
         using NYdb::NConsoleClient::TQueryPlanPrinter;

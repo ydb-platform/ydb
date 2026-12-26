@@ -250,6 +250,22 @@ TExprNode::TPtr TPhysicalSourceBuilder::AddOlapComputeSharding(TExprNode::TPtr s
     return NYql::AddSetting(*settings, Pos, name, Ctx.NewList(Pos, std::move(columns)), Ctx);
 }
 
+// Computed bounds become a parameter during physical conversion. Keep the constrained
+// key prefix on the read so the EXPLAIN table summary can distinguish it from a full scan.
+static TCoNameValueTupleList BuildReadExplainPrompt(const TOpRead& read, TExprContext& ctx, TPositionHandle pos) {
+    if (!read.GetRanges() || (read.GetTableStorageType() == NYql::EStorageType::RowStorage && read.GetLiteralRange())) {
+        return Build<TCoNameValueTupleList>(ctx, pos).Done();
+    }
+
+    const auto& ranges = *read.RangeInfo;
+    NYql::TKqpReadTableExplainPrompt prompt;
+    const auto used = Min(ranges.UsedPrefixLen, ranges.KeyColumns.size());
+    prompt.UsedKeyColumns.assign(ranges.KeyColumns.begin(), ranges.KeyColumns.begin() + used);
+    prompt.PointPrefixLen = ranges.PointPrefixLen;
+    prompt.ExpectedMaxRanges = ranges.ExpectedMaxRanges;
+    return prompt.BuildNode(ctx, pos);
+}
+
 NPhysicalConvertionUtils::TStageBody TPhysicalSourceBuilder::BuildPhysicalOp() {
     TExprNode::TPtr source;
     TVector<TString> storageColumns;
@@ -329,7 +345,7 @@ NPhysicalConvertionUtils::TStageBody TPhysicalSourceBuilder::BuildPhysicalOp() {
                     .Build()
                     .Settings(settings.BuildNode(Ctx, Pos))
                     .RangesExpr(ranges)
-                    .ExplainPrompt<TCoNameValueTupleList>().Build()
+                    .ExplainPrompt(BuildReadExplainPrompt(Read, Ctx, Pos))
                 .Done().Ptr();
                 // clang-format on
             }
@@ -434,7 +450,7 @@ NPhysicalConvertionUtils::TStageBody TPhysicalSourceBuilder::BuildPhysicalOp() {
                 .Ranges(ranges)
                 .Columns().Add(columns).Build()
                 .Settings(settingsNode)
-                .ExplainPrompt<TCoNameValueTupleList>().Build()
+                .ExplainPrompt(BuildReadExplainPrompt(Read, Ctx, Pos))
                 .Process(processLambda)
             .Done().Ptr();
 

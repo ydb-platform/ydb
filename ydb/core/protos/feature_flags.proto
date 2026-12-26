@@ -585,4 +585,7 @@ message TFeatureFlags {
     // Enable only after the destination meets the EnableCdcHandoff rollout requirements.
     optional bool EnableCdcReplication = 445 [default = false];
     optional bool EnableFederationDiscoveryReturnEmptySelfLocation = 446 [default = false];
+
+    // Enable only after all DataShards support retryable volatile commits.
+    optional bool EnableCommitRetry = 447 [default = false];
 }

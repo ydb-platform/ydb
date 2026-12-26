@@ -159,6 +159,7 @@ class TWriteOperation : public TOperation {
     friend class TExecuteWriteUnit;
 public:
     using TPtr = TIntrusivePtr<TWriteOperation>;
+    using TCommitHistory = TVector<std::unique_ptr<NKikimrDataEvents::TEvWriteResult>>;
 
     static TWriteOperation* CastWriteOperation(TOperation::TPtr op);
     static TWriteOperation* TryCastWriteOperation(TOperation::TPtr op);
@@ -172,6 +173,9 @@ public:
     void FillVolatileTxData(TDataShard* self);
 
     TString GetTxBody() const;
+    ui64 GetCommitId() const {
+        return WriteRequest ? WriteRequest->Record.GetCommitId() : 0;
+    }
     bool TrySetTxBody(const TString& txBody);
     void SetTxBody(const TString& txBody);
     void ClearTxBody();
@@ -321,6 +325,7 @@ private:
     YDB_ACCESSOR_DEF(ui64, SubDomainPathId);
     YDB_ACCESSOR_DEF(NKikimrSubDomains::TProcessingParams, ProcessingParams);
     YDB_ACCESSOR_DEF(absl::flat_hash_set<size_t>, DuplicateWriteOpIdxs);
+    YDB_READONLY_DEF(TCommitHistory, History);
 
     ui64 PageFaultCount = 0;
 };

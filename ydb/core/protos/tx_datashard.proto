@@ -1101,6 +1101,23 @@ message TEvSplitTransferSnapshot {
     repeated TSplitSrcLockInfo Locks = 20;
     optional TIndexBuildUploadFence IndexBuildUploadFence = 21;
     optional bool TransferLockChangeRecords = 22;
+
+    message TCommitResult {
+        optional uint64 CommitId = 1;
+        optional uint32 OwnerNodeId = 2;
+        // Result.Origin identifies the original participant across split and merge.
+        optional NKikimrDataEvents.TEvWriteResult Result = 3;
+    }
+
+    message TCommitLock {
+        optional uint64 CommitId = 1;
+        optional uint64 LockId = 2;
+        optional uint32 OwnerNodeId = 3;
+        optional bool CleanupRequested = 4;
+    }
+
+    repeated TCommitLock CommitLocks = 23;
+    repeated TCommitResult CommitResults = 24;
 }
 
 message TLockChangeRecordsCursor {
@@ -3196,6 +3213,8 @@ message TTxVolatileDetails {
     // optimistic volatile execution for compatibility with shards which don't
     // support readset flags.
     optional bool DisableExpectations = 10;
+
+    optional uint64 CommitId = 11;
 }
 
 // Sent by datashard when some overload reason stopped being relevant

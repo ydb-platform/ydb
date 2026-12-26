@@ -28,7 +28,8 @@ bool TOutReadSets::LoadReadSets(NIceDb::TNiceDb& db) {
                                     Schema::OutReadSets::Origin,
                                     Schema::OutReadSets::From,
                                     Schema::OutReadSets::To,
-                                    Schema::OutReadSets::Body>();
+                                    Schema::OutReadSets::Body,
+                                    Schema::OutReadSets::Flags>();
     if (!rowset.IsReady())
         return false;
     while (!rowset.EndOfSet()) {
@@ -46,6 +47,7 @@ bool TOutReadSets::LoadReadSets(NIceDb::TNiceDb& db) {
         rsInfo.Origin = origin;
         rsInfo.From = source;
         rsInfo.To = target;
+        rsInfo.Flags = rowset.GetValueOrDefault<Schema::OutReadSets::Flags>();
         // Cache it regardless of size, since we're going to send it soon
         rsInfo.Body = std::move(body);
 
@@ -63,7 +65,7 @@ bool TOutReadSets::LoadReadSets(NIceDb::TNiceDb& db) {
     return true;
 }
 
-void TOutReadSets::SaveReadSet(NIceDb::TNiceDb& db, ui64 seqNo, ui64 step, const TReadSetKey& rsKey, const TString& body) {
+void TOutReadSets::SaveReadSet(NIceDb::TNiceDb& db, ui64 seqNo, ui64 step, const TReadSetKey& rsKey, const TString& body, ui32 flags) {
     using Schema = TDataShard::Schema;
 
     Y_ENSURE(!CurrentReadSets.contains(seqNo));
@@ -71,6 +73,7 @@ void TOutReadSets::SaveReadSet(NIceDb::TNiceDb& db, ui64 seqNo, ui64 step, const
 
     TReadSetInfo rsInfo(rsKey);
     rsInfo.Step = step;
+    rsInfo.Flags = flags;
     if (body.size() <= SmallReadSetCacheLimit) {
         rsInfo.Body = body;
     }
@@ -81,7 +84,8 @@ void TOutReadSets::SaveReadSet(NIceDb::TNiceDb& db, ui64 seqNo, ui64 step, const
         NIceDb::TUpdate<Schema::OutReadSets::Origin>(rsInfo.Origin),
         NIceDb::TUpdate<Schema::OutReadSets::From>(rsInfo.From),
         NIceDb::TUpdate<Schema::OutReadSets::To>(rsInfo.To),
-        NIceDb::TUpdate<Schema::OutReadSets::Body>(body));
+        NIceDb::TUpdate<Schema::OutReadSets::Body>(body),
+        NIceDb::TUpdate<Schema::OutReadSets::Flags>(flags));
 
     CurrentReadSetKeys[rsKey] = seqNo;
     CurrentReadSets[seqNo] = std::move(rsInfo);
@@ -101,13 +105,17 @@ void TOutReadSets::RemoveReadSet(NIceDb::TNiceDb& db, ui64 seqNo) {
     }
 }
 
-TReadSetInfo TOutReadSets::ReplaceReadSet(NIceDb::TNiceDb& db, ui64 seqNo, const TString& body) {
+TReadSetInfo TOutReadSets::ReplaceReadSet(NIceDb::TNiceDb& db, ui64 seqNo, const TString& body, ui32 flags) {
     using Schema = TDataShard::Schema;
 
     auto it = CurrentReadSets.find(seqNo);
     if (it != CurrentReadSets.end()) {
         db.Table<Schema::OutReadSets>().Key(seqNo).Update(
-            NIceDb::TUpdate<Schema::OutReadSets::Body>(body));
+            NIceDb::TUpdate<Schema::OutReadSets::Body>(body),
+            NIceDb::TUpdate<Schema::OutReadSets::Flags>(flags));
+        it->second.Flags = flags;
+        // The replacement is the arbiter's final vote and may be resent immediately.
+        it->second.OnHold = false;
         if (body.size() <= SmallReadSetCacheLimit) {
             it->second.Body = body;
         } else {
@@ -272,7 +280,7 @@ bool TOutReadSets::ResendRS(NTabletFlatExecutor::TTransactionContext &txc, const
 
     txc.DB.NoMoreReadsForTx();
 
-    Self->ResendReadSet(ctx, step, txId, from, to, body, seqNo);
+    Self->ResendReadSet(ctx, step, txId, from, to, body, seqNo, info->Flags);
     return true;
 }
 

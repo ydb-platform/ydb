@@ -12,19 +12,23 @@ void TDataShardLocksDb::PersistLockCounter(ui64 lockId, ui64 counter) {
     }
 }
 
-void TDataShardLocksDb::PersistRemoveLock(ui64 lockId) {
-    // We remove lock changes unless it's managed by volatile tx manager
-    bool isVolatile = Self.GetVolatileTxManager().FindByCommitTxId(lockId);
-    if (!isVolatile) {
-        for (auto& pr : Self.GetUserTables()) {
-            auto tid = pr.second->LocalTid;
-            // Removing the lock also removes any uncommitted data
-            if (DB.HasOpenTx(tid, lockId)) {
-                DB.RemoveTx(tid, lockId);
-                Self.AbortHnswIndexChanges(tid, lockId, DB);
-                Self.GetConflictsCache().GetTableCache(tid).RemoveUncommittedWrites(lockId, DB);
-            }
+void TDataShardLocksDb::RemoveLockDeltas(ui64 lockId) {
+    for (auto& pr : Self.GetUserTables()) {
+        auto tid = pr.second->LocalTid;
+        if (DB.HasOpenTx(tid, lockId)) {
+            DB.RemoveTx(tid, lockId);
+            Self.AbortHnswIndexChanges(tid, lockId, DB);
+            Self.GetConflictsCache().GetTableCache(tid).RemoveUncommittedWrites(lockId, DB);
         }
+    }
+}
+
+void TDataShardLocksDb::PersistRemoveLock(ui64 lockId) {
+    // A retryable abort returns ownership of the deltas to the lock in Execute.
+    // The attempt stays indexed until Complete, so FindByCommitTxId would skip cleanup in that window.
+    bool volatileTxOwnsDeltas = Self.GetVolatileTxManager().OwnsLockDeltas(lockId);
+    if (!volatileTxOwnsDeltas) {
+        RemoveLockDeltas(lockId);
     }
 
     using Schema = TDataShard::Schema;
@@ -34,7 +38,7 @@ void TDataShardLocksDb::PersistRemoveLock(ui64 lockId) {
 
     Self.GetMultiTxIdManager().OnLockRemoved(db, lockId);
 
-    if (!isVolatile) {
+    if (!volatileTxOwnsDeltas) {
         Self.ScheduleRemoveLockChanges(lockId);
     }
 }

@@ -35,6 +35,10 @@ TConclusion<NErrorCodes::TOperator::TYdbStatusInfo> TOperator::GetStatusInfo(
             return TConclusionStatus::Fail("Incorrect status for interpretation to YdbStatus");
         case NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED:
             return TYdbStatusInfo(Ydb::StatusIds::ABORTED, NYql::TIssuesIds::KIKIMR_OPERATION_ABORTED, "Request aborted");
+        case NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL:
+            return TYdbStatusInfo(Ydb::StatusIds::UNAVAILABLE, NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE, "Commit attempt aborted");
+        case NKikimrDataEvents::TEvWriteResult::STATUS_UNDETERMINED:
+            return TYdbStatusInfo(Ydb::StatusIds::UNDETERMINED, NYql::TIssuesIds::KIKIMR_OPERATION_STATE_UNKNOWN, "Transaction state unknown");
         case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED:
             // Tablets also return this status for storage exhaustion in legacy reporting mode.
             return TYdbStatusInfo(Ydb::StatusIds::UNAVAILABLE, NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED, "Disk space exhausted");

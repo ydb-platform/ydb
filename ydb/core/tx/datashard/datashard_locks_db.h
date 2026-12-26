@@ -17,6 +17,7 @@ public:
     bool HasPendingAncestorGc(ui64 lockId) const override;
     void PersistLockCounter(ui64 lockId, ui64 counter) override;
     void PersistRemoveLock(ui64 lockId) override;
+    void RemoveLockDeltas(ui64 lockId);
 
     enum class EAncestorGcStage {
         Branches,     // Delete branch rows first. A writer-only task ends here.

@@ -660,7 +660,7 @@ public:
         }
         return AllowVolatile
             && !HasOlapTable()
-            && !IsSingleShard()
+            && !IsSingleShardForCommit()
             && !HasTopics();
 
         // TODO: && !HasPersistentChannels;
@@ -684,7 +684,7 @@ public:
     }
 
     bool CanUseImmediateCommit() const override {
-        return IsSingleShard() && !HasOlapTable()
+        return IsSingleShardForCommit() && !HasOlapTable()
             && GetTopicOperations().GetSize() <= 1
             && IsolationLevel != NKqpProto::ISOLATION_LEVEL_STRICT_SERIALIZABLE;
     }
@@ -796,7 +796,21 @@ public:
         return Coordinator;
     }
 
-    void StartPrepare() override {
+    void ResetForCommitRetry() override {
+        YDB_LOG_ENSURE(!CommitAttempts.empty() && (State == ETransactionState::PREPARING || State == ETransactionState::EXECUTING));
+        State = ETransactionState::COLLECTING;
+        SendingShards.clear();
+        ReceivingShards.clear();
+        Arbiter.reset();
+        ShardsToWait.clear();
+        // Keep CachedIsVolatile even if a merge leaves just one participant.
+        for (auto& [_, shard] : ShardsInfo) {
+            shard.State = EShardState::PROCESSING;
+            shard.ReattachState = {};
+        }
+    }
+
+    void StartPrepare(bool retryableCommit) override {
         YDB_LOG_ENSURE(!CollectOnly);
         YDB_LOG_ENSURE(State == ETransactionState::COLLECTING);
         YDB_LOG_ENSURE(NeedCommit());
@@ -808,23 +822,23 @@ public:
         // IsVolatile() may count all participants. Their membership is fixed during prepare.
         const bool isVolatile = IsVolatile();
         CachedIsVolatile = isVolatile;
+        YDB_LOG_ENSURE(!retryableCommit || isVolatile);
+        RetryableCommit = retryableCommit;
         for (auto& [shardId, shardInfo] : ShardsInfo) {
             if (!ParticipatesInCommit(shardInfo)) {
-                // Phantom shard holds no reads/writes/locks and does not take
-                // part in the distributed commit; it stays in PROCESSING.
+                // Non-participants stay in PROCESSING, including inherited
+                // roles without expected locks during commit retry.
                 YDB_LOG_ENSURE(shardInfo.State == EShardState::PROCESSING);
                 continue;
             }
-            if (shardInfo.Flags & (EAction::WRITE | EAction::PESSIMISTIC_LOCK)) {
+            const bool receiving = RetryableCommit || (shardInfo.Flags & (EAction::WRITE | EAction::PESSIMISTIC_LOCK));
+            if (receiving) {
                 ReceivingShards.insert(shardId);
                 if (shardInfo.IsOlap) {
                     receivingColumnShardsSet.insert(shardId);
                 }
-                if (isVolatile) {
-                    SendingShards.insert(shardId);
-                }
             }
-            if (!shardInfo.Locks.empty() || (shardInfo.Flags & EAction::READ)) {
+            if ((isVolatile && receiving) || !shardInfo.Locks.empty() || (shardInfo.Flags & EAction::READ)) {
                 SendingShards.insert(shardId);
                 if (shardInfo.IsOlap) {
                     sendingColumnShardsSet.insert(shardId);
@@ -984,6 +998,120 @@ public:
         return ShardsToWait.empty();
     }
 
+    bool StartCommitAttempt(ui64 txId, THashSet<ui64> participants) override {
+        YDB_LOG_ENSURE(!participants.empty() && !participants.contains(0));
+        YDB_LOG_ENSURE(!CommittedTxId && !CommitFatalError);
+        const bool mayHaveCommittedBefore = HasUndeterminedCommitAttempt();
+        if (txId) {
+            const bool inserted = CommitAttempts.try_emplace(txId, std::move(participants)).second;
+            YDB_LOG_ENSURE(inserted, {"txId", txId});
+        } else {
+            // All IMMEDIATE sends target the same shard and precede the first PREPARE.
+            YDB_LOG_ENSURE(participants.size() == 1);
+            const ui64 shardId = *participants.begin();
+            auto& immediate = CommitAttempts.try_emplace(0, std::move(participants)).first->second;
+            YDB_LOG_ENSURE(CommitAttempts.size() == 1 && immediate.Participants.size() == 1);
+            YDB_LOG_ENSURE(immediate.Participants.contains(shardId), {"shardId", shardId});
+            // IMMEDIATE can commit as soon as the shard receives EvWrite, without a coordinator proposal.
+            immediate.State = ECommitAttemptState::Proposed;
+            immediate.MayHaveCommittedBefore = mayHaveCommittedBefore;
+        }
+        return mayHaveCommittedBefore;
+    }
+
+    void MarkCommitAttemptProposed(ui64 txId) override {
+        auto& attempt = CommitAttempts.at(txId);
+        YDB_LOG_ENSURE(attempt.State == ECommitAttemptState::Preparing, {"txId", txId});
+        attempt.State = ECommitAttemptState::Proposed;
+    }
+
+    void MarkCommitAttemptNotPlanned(ui64 txId) override {
+        auto& attempt = CommitAttempts.at(txId);
+        YDB_LOG_ENSURE(attempt.CompletedOrigins.empty(), {"txId", txId});
+        // Rejecting the latest IMMEDIATE cannot rule out an earlier lost reply.
+        if (!attempt.MayHaveCommittedBefore) {
+            attempt.State = ECommitAttemptState::NotCommitted;
+        }
+    }
+
+    bool ConsumeCommitAttemptResult(const NKikimrDataEvents::TEvWriteResult& result) override {
+        using TWriteResult = NKikimrDataEvents::TEvWriteResult;
+        const ui64 origin = result.GetOrigin();
+        auto it = CommitAttempts.find(result.GetTxId());
+        if (it == CommitAttempts.end() || !it->second.Participants.contains(origin)) {
+            // IMMEDIATE replies carry a shard-assigned id. Match them by origin,
+            // even if that id happens to equal a later coordinator TxId.
+            it = CommitAttempts.find(0);
+            YDB_LOG_ENSURE(it != CommitAttempts.end() && it->second.Participants.contains(origin),
+                {"txId", result.GetTxId()}, {"origin", origin});
+        }
+        auto& [txId, attempt] = *it;
+
+        switch (result.GetStatus()) {
+            case TWriteResult::STATUS_COMPLETED: {
+                YDB_LOG_ENSURE(attempt.State == ECommitAttemptState::Proposed
+                    || attempt.State == ECommitAttemptState::Committed, {"txId", txId});
+                YDB_LOG_ENSURE(!attempt.AbortedOrigins.contains(origin), {"txId", txId}, {"origin", origin});
+                const bool inserted = attempt.CompletedOrigins.insert(origin).second;
+                if (inserted && attempt.CompletedOrigins.size() == attempt.Participants.size()) {
+                    YDB_LOG_ENSURE(!CommittedTxId, {"txId", txId});
+                    attempt.State = ECommitAttemptState::Committed;
+                    CommittedTxId = txId;
+                }
+                return inserted;
+            }
+            case TWriteResult::STATUS_ABORTED_NOT_FATAL: {
+                // A local refusal can arrive before the rest of the participants
+                // have reported their outcome. Only a full set excludes success.
+                YDB_LOG_ENSURE(!attempt.CompletedOrigins.contains(origin), {"txId", txId}, {"origin", origin});
+                const bool inserted = attempt.AbortedOrigins.insert(origin).second;
+                if (attempt.AbortedOrigins.size() == attempt.Participants.size()) {
+                    attempt.State = ECommitAttemptState::NotCommitted;
+                }
+                return inserted;
+            }
+            case TWriteResult::STATUS_WRONG_SHARD_STATE:
+            case TWriteResult::STATUS_OVERLOADED:
+            case TWriteResult::STATUS_DISK_GROUP_OUT_OF_SPACE:
+                break;
+            case TWriteResult::STATUS_PREPARED:
+                YDB_LOG_ENSURE(false, {"txId", txId}, {"origin", origin});
+                break;
+            default:
+                if (!CommitFatalError) {
+                    CommitFatalError = std::make_unique<TWriteResult>(result);
+                    // A fatal PREPARE error only rules out this attempt.
+                    // The client must still account for an earlier proposal.
+                    if (attempt.State == ECommitAttemptState::Preparing && HasUndeterminedCommitAttempt()) {
+                        CommitFatalError->SetStatus(TWriteResult::STATUS_UNDETERMINED);
+                    }
+                }
+                // Each shard may report its own broken locks, even after we chose
+                // the client error. Split descendants can replay the same report.
+                return attempt.FatalOrigins.insert(origin).second;
+        }
+        return false;
+    }
+
+    TCommitRetryResult GetCommitRetryResult() const override {
+        // A full set of historical confirmations wins over an error reported
+        // while recovering the outcome of that logical commit.
+        if (CommittedTxId) {
+            return {ECommitRetryState::COMMITTED, *CommittedTxId};
+        }
+        if (CommitFatalError) {
+            return {ECommitRetryState::FATAL_ABORTED, 0, CommitFatalError.get()};
+        }
+        return {HasUndeterminedCommitAttempt()
+            ? ECommitRetryState::UNDETERMINED
+            : ECommitRetryState::NOT_COMMITTED};
+    }
+
+    Ydb::StatusIds::StatusCode GetCommitRetryLimitStatus() const override {
+        YDB_LOG_ENSURE(!CommittedTxId && !CommitFatalError);
+        return HasUndeterminedCommitAttempt() ? Ydb::StatusIds::UNDETERMINED : Ydb::StatusIds::UNAVAILABLE;
+    }
+
     const THashSet<ui64>& StartRollback() override {
         YDB_LOG_ENSURE(State != ETransactionState::ROLLINGBACK);
         State = ETransactionState::ROLLINGBACK;
@@ -1011,9 +1139,38 @@ public:
     }
 
 private:
+    enum class ECommitAttemptState {
+        Preparing,
+        Proposed,
+        NotCommitted,
+        Committed,
+    };
+
+    struct TCommitAttempt {
+        explicit TCommitAttempt(THashSet<ui64> participants)
+            : Participants(std::move(participants))
+        {}
+
+        // Current transaction participants can change while this attempt is
+        // still unresolved. Historical responses use the original tablet ID.
+        const THashSet<ui64> Participants;
+        THashSet<ui64> CompletedOrigins;
+        THashSet<ui64> AbortedOrigins;
+        THashSet<ui64> FatalOrigins;
+        ECommitAttemptState State = ECommitAttemptState::Preparing;
+        bool MayHaveCommittedBefore = false; // An earlier IMMEDIATE send may already have committed.
+    };
+
+    bool HasUndeterminedCommitAttempt() const {
+        return std::ranges::any_of(CommitAttempts, [](const auto& entry) {
+            return entry.second.State == ECommitAttemptState::Proposed;
+        });
+    }
+
     bool CollectOnly = false;
     ETransactionState State = ETransactionState::COLLECTING;
     std::optional<bool> CachedIsVolatile;
+    bool RetryableCommit = false;
 
     struct TShardInfo {
         EShardState State = EShardState::PROCESSING;
@@ -1067,9 +1224,19 @@ private:
         }
     }
 
-    static bool ParticipatesInCommit(const TShardInfo& shardInfo) {
-        // Only shards with reads/writes/locks.
-        return shardInfo.Flags != 0 || !shardInfo.Locks.empty();
+    bool ParticipatesInCommit(const TShardInfo& shardInfo) const {
+        // After merge and split, inherited roles may cover more shards than the locks.
+        return !shardInfo.Locks.empty() || (!RetryableCommit && shardInfo.Flags != 0);
+    }
+
+    bool IsSingleShardForCommit() const {
+        // Only a sent IMMEDIATE pins the participant. A merge before the first send is safe.
+        const auto* immediate = CommitAttempts.FindPtr(0);
+        if (!immediate) {
+            return IsSingleShard();
+        }
+        const auto* shard = ShardsInfo.FindPtr(*immediate->Participants.begin());
+        return shard && ParticipatesInCommit(*shard) && IsSingleShard();
     }
 
     ui64 GetParticipatingShardsCount() const {
@@ -1143,6 +1310,10 @@ private:
     std::optional<ui64> ArbiterColumnShard;
 
     THashSet<ui64> ShardsToWait;
+
+    THashMap<ui64, TCommitAttempt> CommitAttempts;
+    std::optional<ui64> CommittedTxId;
+    std::unique_ptr<NKikimrDataEvents::TEvWriteResult> CommitFatalError;
 
     NTopic::TTopicOperations TopicOperations;
     bool SkipTopicsConflictCheck = false;

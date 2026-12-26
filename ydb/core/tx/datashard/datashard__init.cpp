@@ -351,6 +351,8 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         PRECHARGE_SYS_TABLE(Schema::ChangeRecordCommits);
         PRECHARGE_SYS_TABLE(Schema::TxVolatileDetails);
         PRECHARGE_SYS_TABLE(Schema::TxVolatileParticipants);
+        PRECHARGE_SYS_TABLE(Schema::CommitResults);
+        PRECHARGE_SYS_TABLE(Schema::CommitIdToLockIds);
         PRECHARGE_SYS_TABLE(Schema::CdcStreamScans);
         PRECHARGE_SYS_TABLE(Schema::CdcStreamHeartbeats);
         PRECHARGE_SYS_TABLE(Schema::MultiTxIds);
@@ -714,6 +716,9 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
     }
 
     if (Self->State != TShardState::Offline) {
+        if (!Self->LoadCommitOwners(db)) {
+            return false;
+        }
         if (!Self->VolatileTxManager.Load(db)) {
             return false;
         }

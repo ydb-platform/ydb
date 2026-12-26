@@ -552,6 +552,17 @@ public:
 
         RestoreLocksFromSnapshot(record, txc, ctx);
 
+        // Defer subscriptions until all sources have finished lending their data.
+        for (const auto& entry : record.GetCommitResults()) {
+            // Merge sources may carry identical copies of the original result.
+            Self->PersistCommitResult(db, entry.GetCommitId(), entry.GetOwnerNodeId(), entry.GetResult());
+            Self->RestoreCommitOwner(entry.GetCommitId(), entry.GetOwnerNodeId());
+        }
+        for (const auto& entry : record.GetCommitLocks()) {
+            Self->PersistCommitLock(db, entry.GetCommitId(), entry.GetLockId(), entry.GetOwnerNodeId(), entry.GetCleanupRequested());
+            Self->RestoreCommitOwner(entry.GetCommitId(), entry.GetOwnerNodeId(), entry.GetCleanupRequested());
+        }
+
         // Persist the fact that the snapshot has been received, so that duplicate event can be ignored
         db.Table<Schema::SplitDstReceivedSnapshots>().Key(srcTabletId).Update();
         Self->ReceiveSnapshotsFrom.erase(srcTabletId);

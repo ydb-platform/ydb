@@ -779,9 +779,10 @@ class TDataShard
             struct To :             Column<6, NScheme::NTypeIds::Uint64> {};
             struct Body :           Column<7, NScheme::NTypeIds::String> { using Type = TString; };
             struct SplitTraj :      Column<8, NScheme::NTypeIds::String> { using Type = TString; };
+            struct Flags :          Column<9, NScheme::NTypeIds::Uint32> {};
 
             using TKey = TableKey<Seqno>;
-            using TColumns = TableColumns<Seqno, Step, TxId, Origin, From, To, Body, SplitTraj>;
+            using TColumns = TableColumns<Seqno, Step, TxId, Origin, From, To, Body, SplitTraj, Flags>;
         };
 
         struct PlanQueue : Table<7> {
@@ -1328,6 +1329,26 @@ class TDataShard
             using TColumns = TableColumns<LockId, Owner, CreatedOn, WriterIndex, ShardsPath, WriteSeqNum, WriteResult>;
         };
 
+        struct CommitResults : Table<48> {
+            struct CommitId : Column<1, NScheme::NTypeIds::Uint64> {};
+            struct OriginalShardId : Column<2, NScheme::NTypeIds::Uint64> {};
+            struct OwnerNodeId : Column<3, NScheme::NTypeIds::Uint32> {};
+            struct Result : Column<4, NScheme::NTypeIds::String> { using Type = NKikimrDataEvents::TEvWriteResult; };
+
+            using TKey = TableKey<CommitId, OriginalShardId>;
+            using TColumns = TableColumns<CommitId, OriginalShardId, OwnerNodeId, Result>;
+        };
+
+        struct CommitIdToLockIds : Table<47> {
+            struct CommitId : Column<1, NScheme::NTypeIds::Uint64> {};
+            struct LockId : Column<2, NScheme::NTypeIds::Uint64> {};
+            struct OwnerNodeId : Column<3, NScheme::NTypeIds::Uint32> {};
+            struct CleanupRequested : Column<4, NScheme::NTypeIds::Bool> {};
+
+            using TKey = TableKey<CommitId, LockId>;
+            using TColumns = TableColumns<CommitId, LockId, OwnerNodeId, CleanupRequested>;
+        };
+
         using TTables = SchemaTables<Sys, UserTables, TxMain, TxDetails, InReadSets, OutReadSets, PlanQueue,
             DeadlineQueue, SchemaOperations, SplitSrcSnapshots, SplitDstReceivedSnapshots, TxArtifacts, ScanProgress,
             Snapshots, S3Uploads, S3Downloads, ChangeRecords, ChangeRecordDetails, ChangeSenders, S3UploadedParts,
@@ -1337,7 +1358,8 @@ class TDataShard
             LockChangeRecords, LockChangeRecordDetails, ChangeRecordCommits,
             TxVolatileDetails, TxVolatileParticipants, CdcStreamScans,
             LockVolatileDependencies, CdcStreamHeartbeats, MultiTxIds, MultiTxIdGraph, IndexBuildScans,
-            LockWriteSeqNums, AncestorShardsLocks, AncestorLockWriteSeqNums, AncestorLockBranches>;
+            LockWriteSeqNums, AncestorShardsLocks, AncestorLockWriteSeqNums, AncestorLockBranches,
+            CommitResults, CommitIdToLockIds>;
 
         // These settings are persisted on each Init. So we use empty settings in order not to overwrite what
         // was changed by the user
@@ -1810,12 +1832,13 @@ public:
                                    const TMap<std::pair<ui64, ui64>, TString>& outReadSets,
                                    TVector<THolder<TEvTxProcessing::TEvReadSet>> &preparedRS,
                                    TTransactionContext& txc,
-                                   const TActorContext& ctx);
+                                   const TActorContext& ctx,
+                                   ui32 flags = 0);
     THolder<TEvTxProcessing::TEvReadSet> PrepareReadSet(ui64 step, ui64 txId, ui64 source, ui64 target,
-                                                        const TString& body, ui64 seqno);
+                                                        const TString& body, ui64 seqno, ui32 flags = 0);
     THolder<TEvTxProcessing::TEvReadSet> PrepareReadSetExpectation(ui64 step, ui64 txId, ui64 source, ui64 target);
     void SendReadSet(const TActorContext& ctx, THolder<TEvTxProcessing::TEvReadSet>&& rs);
-    void SendReadSet(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target, const TString& body, ui64 seqno);
+    void SendReadSet(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target, const TString& body, ui64 seqno, ui32 flags = 0);
     bool AddExpectation(ui64 target, ui64 step, ui64 txId);
     bool RemoveExpectation(ui64 target, ui64 txId);
     void SendReadSetExpectation(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target);
@@ -1824,7 +1847,7 @@ public:
     bool ProcessReadSetExpectation(TEvTxProcessing::TEvReadSet::TPtr& ev);
     void SendReadSets(const TActorContext& ctx,
                       TVector<THolder<TEvTxProcessing::TEvReadSet>> &&readsets);
-    void ResendReadSet(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target, const TString& body, ui64 seqno);
+    void ResendReadSet(const TActorContext& ctx, ui64 step, ui64 txId, ui64 source, ui64 target, const TString& body, ui64 seqno, ui32 flags);
     void SendDelayedAcks(const TActorContext& ctx, TVector<THolder<IEventHandle>>& delayedAcks) const;
     void GetCleanupReplies(TOperation* op, std::vector<std::unique_ptr<IEventHandle>>& cleanupReplies);
     void GetCleanupReplies(const TOperation::TPtr& op, std::vector<std::unique_ptr<IEventHandle>>& cleanupReplies);
@@ -2570,6 +2593,15 @@ public:
     TVolatileTxManager& GetVolatileTxManager() { return VolatileTxManager; }
     const TVolatileTxManager& GetVolatileTxManager() const { return VolatileTxManager; }
 
+    bool LoadCommitResults(NIceDb::TNiceDb& db, ui64 commitId, TWriteOperation::TCommitHistory& results);
+    void PersistCommitResult(NIceDb::TNiceDb& db, ui64 commitId, ui32 ownerNodeId,
+        const NKikimrDataEvents::TEvWriteResult& result);
+    void PersistCommitLock(NIceDb::TNiceDb& db, ui64 commitId, ui64 lockId, ui32 ownerNodeId, bool cleanupRequested = false);
+    // Call after the last possible restart because sending a subscription cannot be rolled back.
+    void TrackCommitOwner(ui64 commitId, ui32 ownerNodeId);
+    bool HasCommitState(ui64 commitId) const { return CommitOwners.contains(commitId); }
+    bool CleanupCommit(ui64 commitId, TTransactionContext& txc);
+
     TConflictsCache& GetConflictsCache() { return ConflictsCache; }
 
     TCdcStreamScanManager& GetCdcStreamScanManager() { return CdcStreamScanManager; }
@@ -3300,6 +3332,8 @@ private:
     // Persistent write-only locks collected during split to transfer to dst shards.
     // Populated in TTxStartSplit when all remaining locks are qualifying (persistent, no reads).
     TVector<NKikimrTxDataShard::TSplitSrcLockInfo> SrcLocksToTransfer;
+    TVector<NKikimrTxDataShard::TEvSplitTransferSnapshot::TCommitResult> SrcCommitResultsToTransfer;
+    TVector<NKikimrTxDataShard::TEvSplitTransferSnapshot::TCommitLock> SrcCommitLocksToTransfer;
     // TODO: make this persitent
     THashSet<ui64> ReceiveSnapshotsFrom;
     ui64 DstSplitOpId;
@@ -3467,6 +3501,15 @@ private:
     TSnapshotManager SnapshotManager;
     TSchemaSnapshotManager SchemaSnapshotManager;
     TVolatileTxManager VolatileTxManager;
+    struct TCommitOwner {
+        ui32 NodeId;
+        bool CleanupRequested = false;
+    };
+    THashMap<ui64, TCommitOwner> CommitOwners;
+    void RestoreCommitOwner(ui64 commitId, ui32 ownerNodeId, bool cleanupRequested = false);
+    bool LoadCommitOwners(NIceDb::TNiceDb& db);
+    void StartCommitSubscriptions();
+    void ResumeCommitCleanup(ui64 commitId);
     TConflictsCache ConflictsCache;
     TCdcStreamScanManager CdcStreamScanManager;
     TCdcStreamHeartbeatManager CdcStreamHeartbeatManager;

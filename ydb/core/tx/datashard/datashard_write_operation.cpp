@@ -871,7 +871,12 @@ bool TWriteOperation::OnStopping(TDataShard& self, const TActorContext& ctx) {
 
 void TWriteOperation::OnCleanup(TDataShard& self, std::vector<std::unique_ptr<IEventHandle>>& replies) {
     if (!IsImmediate() && GetTarget() && !HasCompletedFlag()) {
-        auto status = NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED;
+        const bool isRetryableCommit = HasVolatilePrepareFlag() && GetCommitId();
+        // CleanupVolatile checks the step, and planning removes the operation from DeadlineQueue.
+        Y_ENSURE(!isRetryableCommit || !GetStep());
+        const auto status = isRetryableCommit
+            ? NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED_NOT_FATAL
+            : NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED;
 
         TString reason;
         if (self.State == TShardState::SplitSrcWaitForNoTxInFlight) {

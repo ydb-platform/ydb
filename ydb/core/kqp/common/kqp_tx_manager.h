@@ -8,6 +8,7 @@
 #include <ydb/core/util/ulid.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/core/protos/data_events.pb.h>
+#include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 
 namespace NKikimr {
@@ -169,7 +170,9 @@ public:
 
     virtual ui64 GetCoordinator() const = 0;
 
-    virtual void StartPrepare() = 0;
+    virtual void StartPrepare(bool retryableCommit = false) = 0;
+    // Allow re-resolving participants without losing earlier attempts.
+    virtual void ResetForCommitRetry() = 0;
 
     struct TPrepareInfo {
         const THashSet<ui64>& SendingShards;
@@ -207,6 +210,35 @@ public:
     virtual TCommitInfo GetCommitInfo() = 0;
 
     virtual bool ConsumeCommitResult(ui64 shardId) = 0;
+
+    enum class ECommitRetryState {
+        NOT_COMMITTED,
+        UNDETERMINED,
+        COMMITTED,
+        FATAL_ABORTED,
+    };
+
+    struct TCommitRetryResult {
+        ECommitRetryState State;
+        ui64 CommittedTxId = 0;
+        const NKikimrDataEvents::TEvWriteResult* FatalError = nullptr;
+    };
+
+    // Register the original participants and return MayHaveCommittedBefore.
+    // IMMEDIATE (txId = 0) may commit as soon as it is sent, without a proposal.
+    virtual bool StartCommitAttempt(ui64 txId, THashSet<ui64> participants) = 0;
+    virtual void MarkCommitAttemptProposed(ui64 txId) = 0;
+    // Only when the proposal could not reach planning or IMMEDIATE could not execute.
+    virtual void MarkCommitAttemptNotPlanned(ui64 txId) = 0;
+    // The caller filters obsolete cookies. Accepts IMMEDIATE replies, PREPARE
+    // errors and results after proposal. Any current shard may replay history.
+    // Returns true for the first completion, non-fatal abort or fatal error
+    // per attempt and origin so the caller collects its statistics only once.
+    virtual bool ConsumeCommitAttemptResult(const NKikimrDataEvents::TEvWriteResult& result) = 0;
+    // Choose the final result after the caller has collected all available responses.
+    virtual TCommitRetryResult GetCommitRetryResult() const = 0;
+    // Choose the client status when another attempt is needed but cannot be started.
+    virtual Ydb::StatusIds::StatusCode GetCommitRetryLimitStatus() const = 0;
 
     virtual const THashSet<ui64>& StartRollback() = 0;
     virtual bool ConsumeRollbackResult(ui64 shardId) = 0;

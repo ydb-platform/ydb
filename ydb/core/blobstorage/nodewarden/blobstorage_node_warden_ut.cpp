@@ -5109,9 +5109,10 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         TDDiskLifecycleTestSetup setup;
         const auto oldActor = setup.LookupDDiskActor();
         std::unique_ptr<IEventHandle> gone;
+        bool holdGone = true;
         std::unique_ptr<IEventHandle> slay;
         setup.Runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
-            if (ev->GetTypeRewrite() == TEvents::TEvGone::EventType && ev->Sender == oldActor) {
+            if (holdGone && ev->GetTypeRewrite() == TEvents::TEvGone::EventType && ev->Sender == oldActor) {
                 gone = std::move(ev);
                 return false;
             }
@@ -5134,6 +5135,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             UNIT_ASSERT(warden.DDiskActors.contains(oldActor));
             UNIT_ASSERT_VALUES_EQUAL(warden.SlayInFlight.at({setup.NodeId, setup.PDiskId, setup.VDiskSlotId}).Round, 0);
         });
+        holdGone = false;
         setup.Runtime.Send(std::move(gone), setup.NodeId);
         setup.DispatchUntil([&] { return bool(slay); }, "Slot deletion must request PDisk slay after Gone");
         setup.Runtime.FilterFunction = {};

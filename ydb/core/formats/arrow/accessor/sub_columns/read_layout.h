@@ -28,7 +28,8 @@ private:
     absl::flat_hash_map<std::string_view, ui32> PathIndexes;
 
     explicit TReadLayout(std::shared_ptr<const TSubColumnsAccessorData> metadata)
-        : Metadata(std::move(metadata)) {
+        : Metadata(std::move(metadata))
+    {
     }
 
     TPathAddress GetAddress(const ui32 index) const {

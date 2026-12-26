@@ -9,9 +9,8 @@ class TSettings;
 
 namespace NV2 {
 
-TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(
-    const TString& data, const TChunkConstructionData& externalInfo, std::shared_ptr<const TSubColumnsAccessorData> metadata,
-    const TSettings& settings);
+TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(const TString& data, const TChunkConstructionData& externalInfo,
+    std::shared_ptr<const TSubColumnsAccessorData> metadata, const TSettings& settings);
 
 }
 

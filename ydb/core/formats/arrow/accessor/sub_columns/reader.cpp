@@ -112,9 +112,8 @@ TConclusion<TOthersData> ReadOthers(
 
 }
 
-TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(
-    const TString& data, const TChunkConstructionData& externalInfo, std::shared_ptr<const TSubColumnsAccessorData> metadata,
-    const TSettings& settings) {
+TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(const TString& data, const TChunkConstructionData& externalInfo,
+    std::shared_ptr<const TSubColumnsAccessorData> metadata, const TSettings& settings) {
     auto layout = TReadLayout::Build(std::move(metadata), data.size());
     if (layout.IsFail()) {
         return layout;

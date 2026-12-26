@@ -13,12 +13,9 @@ namespace NKikimr::NKqp {
 // Memo_[S] holds the alternatives for one relation set S. For each cut of S,
 // Join tries the legal orientations and algorithms against the two child groups.
 // With no properties the same search keeps just the cheapest plan for S.
-//
-// Each property seeds the leaves (Seed) and compares plans for all future
-// consumers (Covers). Bind supplies rules for one oriented cut and algorithm.
-// A rule filters each input before pairing, offers actions for a pair (Choices)
-// and derives the output state (Deliver). See TDistributionProperty.
-template <class TNodeSet, class... TProperties>
+// See properties/contract.h for the interfaces and TDistributionProperty
+// for a property that can offer several physical choices.
+template <class TNodeSet, CJoinProperty<typename TJoinCut<TNodeSet>::TOrientation>... TProperties>
 class TPropertyJoinSolver {
     using TGraph = TJoinHypergraph<TNodeSet>;
     using TEdge = typename TGraph::TEdge;
@@ -175,7 +172,9 @@ private:
     Y_FORCE_INLINE void TryAlgorithm(const TJoinContext& cut, const TFrontier& left, const TFrontier& right,
                                      const TOrientation& inputs, EJoinAlgoType algo, const TRules&... rules) {
         if constexpr (sizeof...(rules) < sizeof...(TProperties)) {
-            std::get<sizeof...(rules)>(Properties_).Bind(inputs, algo, [&](const auto& rule) {
+            using TProperty = std::tuple_element_t<sizeof...(rules), decltype(Properties_)>;
+            const auto& property = std::get<TProperty>(Properties_);
+            property.Bind(inputs, algo, [&](const CJoinRule<typename TProperty::TState> auto& rule) {
                 TryAlgorithm(cut, left, right, inputs, algo, rules..., rule);
             });
         } else {

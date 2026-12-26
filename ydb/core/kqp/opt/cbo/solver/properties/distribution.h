@@ -1,6 +1,8 @@
 #pragma once
 
-#include "../kqp_opt_join_properties.h"
+#include "contract.h"
+
+#include <library/cpp/containers/stack_vector/stack_vec.h>
 
 #include <limits>
 

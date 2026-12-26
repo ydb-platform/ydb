@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kqp_opt_join_tree_node.h"
+#include "properties/contract.h"
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 
@@ -8,27 +8,6 @@
 #include <tuple>
 
 namespace NKikimr::NKqp {
-
-using TJoinPlan = std::shared_ptr<IBaseOptimizerNode>;
-
-// The provider prices these actions and Apply records them on the plan.
-// A present key requests an exchange, even when its value is NoOrdering
-// (use the join keys). An absent key costs no exchange on that side.
-struct TJoinActions {
-    std::optional<i64> ShuffleLeft;
-    std::optional<i64> ShuffleRight;
-    // Distinguish an explicit decision to reuse both inputs from classical
-    // search, which leaves the node's default shuffle keys in place.
-    bool HasShuffleDecision = false;
-    bool Alternative = false;
-
-    void Apply(TJoinOptimizerNodeInternal& node) const {
-        if (HasShuffleDecision) {
-            node.ShuffleLeftSideByOrderingIdx = ShuffleLeft.value_or(TJoinOptimizerNodeInternal::DontShuffle);
-            node.ShuffleRightSideByOrderingIdx = ShuffleRight.value_or(TJoinOptimizerNodeInternal::DontShuffle);
-        }
-    }
-};
 
 // Each property owns its state. Key by the property type so two properties
 // can both use a bool or an integer without sharing storage.

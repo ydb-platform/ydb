@@ -5,156 +5,71 @@
 #include <ydb/core/blobstorage/vdisk/common/memusage.h>
 
 #include <algorithm>
-#include <optional>
 
 namespace NKikimr::NLogoBlobIndex {
 
-#pragma pack(push, 4)
-    struct TLogoBlobIdHigh {
-        union {
-            struct {
-                ui64 TabletId; // 8 bytes
-                ui64 StepR1 : 24; // 8 bytes
-                ui64 Generation : 32;
-                ui64 Channel : 8;
-            } N;
-
-            ui64 X[2];
-        } Raw;
-
-        TLogoBlobIdHigh() {
-            Raw.X[0] = Raw.X[1] = 0;
-        }
-
-        explicit TLogoBlobIdHigh(const TLogoBlobID& id) {
-            Raw.X[0] = id.GetRaw()[0];
-            Raw.X[1] = id.GetRaw()[1];
-        }
-
-        TLogoBlobIdHigh(ui64 tabletId, ui32 generation, ui32 step, ui8 channel) {
-            Raw.N.TabletId = tabletId;
-            Raw.N.Channel = channel;
-            Raw.N.Generation = generation;
-            Raw.N.StepR1 = (step & 0xFFFFFF00ull) >> 8;
-        }
-
-        bool operator == (const TLogoBlobIdHigh& r) const {
-            return Raw.X[0] == r.Raw.X[0] && Raw.X[1] == r.Raw.X[1];
-        }
-
-        bool operator != (const TLogoBlobIdHigh& r) const {
-            return !(operator == (r));
-        }
-
-        bool operator < (const TLogoBlobIdHigh& r) const {
-            return Raw.X[0] != r.Raw.X[0] ? Raw.X[0] < r.Raw.X[0] : Raw.X[1] < r.Raw.X[1];
-        }
-    };
-
-    static_assert(sizeof(TLogoBlobIdHigh) == 16, "expect sizeof(TLogoBlobIdHigh) == 16");
-
-    struct TLogoBlobIdLow {
-        union {
-            struct {
-                ui64 PartId : 4; // 8 bytes
-                ui64 BlobSize : 26;
-                ui64 CrcMode : 2;
-                ui64 Cookie : 24;
-                ui64 StepR2 : 8;
-            } N;
-
-            ui64 X;
-        } Raw;
-
-        TLogoBlobIdLow() {
-            Raw.X = 0;
-        }
-
-        explicit TLogoBlobIdLow(const TLogoBlobID& id) {
-            Raw.X = id.GetRaw()[2];
-        }
-
-        TLogoBlobIdLow(ui32 step, ui32 cookie, ui32 crcMode, ui32 blobSize, ui32 partId) {
-            Raw.N.StepR2 = step & 0x000000FFull;
-            Raw.N.Cookie = cookie;
-            Raw.N.CrcMode = crcMode;
-            Raw.N.BlobSize = blobSize;
-            Raw.N.PartId = partId;
-        }
-
-        bool operator == (const TLogoBlobIdLow& r) const {
-            return Raw.X == r.Raw.X;
-        }
-
-        bool operator != (const TLogoBlobIdLow& r) const {
-            return !(operator == (r));
-        }
-
-        bool operator < (const TLogoBlobIdLow& r) const {
-            return Raw.X < r.Raw.X;
-        }
-    };
-
-    static_assert(sizeof(TLogoBlobIdLow) == 8, "expect sizeof(TLogoBlobIdLow) == 8");
-
+    // High key: TabletId, Channel and Generation. Step is kept in the low part, because tablets that advance
+    // Step on every commit would otherwise start a new high record for almost every record.
     struct TRecHigh {
-    private:
-        TLogoBlobIdHigh Key;
+        // TLogoBlobID::GetRaw()[1] is Channel:8 | Generation:32 | the high 24 bits of Step;
+        // the low 8 bits of Step start TLogoBlobID::GetRaw()[2].
+        static constexpr ui32 StepHighBits = 24;
+        static constexpr ui32 StepLowBits = 8;
+
+        ui64 TabletId;
+        ui64 ChannelGeneration; // Channel << 32 | Generation
         ui32 LowRangeEndIndex = 0;
 
-    public:
-        TRecHigh(TLogoBlobIdHigh key)
-            : Key(key)
+        explicit TRecHigh(const TLogoBlobID& id)
+            : TabletId(id.GetRaw()[0])
+            , ChannelGeneration(id.GetRaw()[1] >> StepHighBits)
         {}
 
-        TLogoBlobIdHigh GetKey() const {
-            return ReadUnaligned<TLogoBlobIdHigh>(&Key);
+        // TLogoBlobID::GetRaw()[1] of a blob in this high record with the given Step
+        ui64 Raw1(ui32 step) const {
+            return ChannelGeneration << StepHighBits | step >> StepLowBits;
         }
 
-        ui32 GetLowRangeEndIndex() const {
-            return LowRangeEndIndex;
+        bool SameKey(const TRecHigh& r) const {
+            return TabletId == r.TabletId && ChannelGeneration == r.ChannelGeneration;
         }
 
-        void SetLowRangeEndIndex(ui32 i) {
-            LowRangeEndIndex = i;
-        }
-
-        bool operator < (const TLogoBlobIdHigh &key) const {
-            return GetKey() < key;
+        bool operator < (const TRecHigh& r) const {
+            return TabletId != r.TabletId ? TabletId < r.TabletId : ChannelGeneration < r.ChannelGeneration;
         }
     };
 
-    static_assert(sizeof(TRecHigh) == 20, "expect sizeof(TRecHigh) == 20");
+    static_assert(sizeof(TRecHigh) == 24, "expect sizeof(TRecHigh) == 24");
+    static_assert(alignof(TRecHigh) == 8, "expect alignof(TRecHigh) == 8");
 
-    struct TRecLow {
-    private:
-        TLogoBlobIdLow Key;
+    // Field order keeps every field naturally aligned;
+    // 32-byte alignment keeps every record within a cache line.
+    struct alignas(32) TRecLow {
+        ui64 Raw2; // TLogoBlobID::GetRaw()[2]: Step & 0xFF | Cookie | CrcMode | BlobSize | PartId
         TMemRecLogoBlob MemRec;
+        ui32 Step;
 
-    public:
-        TRecLow(TLogoBlobIdLow key, TMemRecLogoBlob memRec)
-            : Key(key)
+        explicit TRecLow(const TLogoBlobID& id, const TMemRecLogoBlob& memRec = {})
+            : Raw2(id.GetRaw()[2])
             , MemRec(memRec)
+            , Step(id.Step())
         {}
 
-        TLogoBlobIdLow GetKey() const {
-            return ReadUnaligned<TLogoBlobIdLow>(&Key);
+        const TMemRecLogoBlob& GetMemRec() const {
+            return MemRec;
         }
 
-        TMemRecLogoBlob GetMemRec() const {
-            return ReadUnaligned<TMemRecLogoBlob>(&MemRec);
-        }
-
-        bool operator < (const TLogoBlobIdLow &key) const {
-            return GetKey() < key;
+        bool operator < (const TRecLow& r) const {
+            return Step != r.Step ? Step < r.Step : Raw2 < r.Raw2;
         }
     };
 
-    static_assert(sizeof(TRecLow) == 28, "expect sizeof(TRecLow) == 28");
-#pragma pack(pop)
+    static_assert(sizeof(TRecLow) == 32, "expect sizeof(TRecLow) == 32");
+    static_assert(alignof(TRecLow) == 32, "expect alignof(TRecLow) == 32");
+    static_assert(offsetof(TRecLow, MemRec) == 8, "expect offsetof(TRecLow, MemRec) == 8");
 
-    inline bool StartsHighRun(const TLogoBlobIdHigh& high, const std::optional<TLogoBlobIdHigh>& previous) {
-        return !previous || *previous != high;
+    inline TLogoBlobID MakeLogoBlobId(const TRecHigh& high, const TRecLow& low) {
+        return TLogoBlobID(high.TabletId, high.Raw1(low.Step), low.Raw2);
     }
 
     // High records delimit consecutive runs of equal high key bits in the low records.
@@ -170,13 +85,12 @@ namespace NKikimr::NLogoBlobIndex {
         // Append records in key order. Equal keys share a high record too.
         void Append(const TKeyLogoBlob& key, const TMemRecLogoBlob& memRec) {
             const auto id = key.LogoBlobID();
-            const TLogoBlobIdHigh high(id);
-            const auto previous = IndexHigh.empty() ? std::nullopt : std::optional{IndexHigh.back().GetKey()};
-            if (StartsHighRun(high, previous)) {
-                IndexHigh.emplace_back(high);
+            const TRecHigh high(id);
+            if (IndexHigh.empty() || !IndexHigh.back().SameKey(high)) {
+                IndexHigh.push_back(high);
             }
-            IndexLow.emplace_back(TLogoBlobIdLow(id), memRec);
-            IndexHigh.back().SetLowRangeEndIndex(IndexLow.size());
+            IndexLow.emplace_back(id, memRec);
+            IndexHigh.back().LowRangeEndIndex = IndexLow.size();
         }
 
         class TIterator {
@@ -192,7 +106,7 @@ namespace NKikimr::NLogoBlobIndex {
             void Next() {
                 Y_DEBUG_ABORT_UNLESS(Valid());
                 ++Low;
-                if (Y_UNLIKELY(Low == Index->IndexLow.begin() + High->GetLowRangeEndIndex())) {
+                if (Y_UNLIKELY(Low == Index->IndexLow.begin() + High->LowRangeEndIndex)) {
                     ++High;
                     LowRangeBegin = Low;
                 }
@@ -229,12 +143,12 @@ namespace NKikimr::NLogoBlobIndex {
             void Seek(const TKeyLogoBlob& key) {
                 Y_DEBUG_ABORT_UNLESS(Index);
                 const auto id = key.LogoBlobID();
-                const TLogoBlobIdHigh keyHigh(id);
+                const TRecHigh keyHigh(id);
                 High = std::lower_bound(Index->IndexHigh.begin(), Index->IndexHigh.end(), keyHigh);
                 Low = LowRangeBegin = GetLowRangeBegin();
-                if (High != Index->IndexHigh.end() && High->GetKey() == keyHigh) {
-                    const auto rangeEnd = Index->IndexLow.begin() + High->GetLowRangeEndIndex();
-                    Low = std::lower_bound(LowRangeBegin, rangeEnd, TLogoBlobIdLow(id));
+                if (High != Index->IndexHigh.end() && High->SameKey(keyHigh)) {
+                    const auto rangeEnd = Index->IndexLow.begin() + High->LowRangeEndIndex;
+                    Low = std::lower_bound(LowRangeBegin, rangeEnd, TRecLow(id));
                     if (Low == rangeEnd) {
                         ++High;
                         LowRangeBegin = Low;
@@ -244,12 +158,10 @@ namespace NKikimr::NLogoBlobIndex {
 
             TKeyLogoBlob GetKey() const {
                 Y_DEBUG_ABORT_UNLESS(Valid());
-                const auto high = High->GetKey();
-                const auto low = Low->GetKey();
-                return TKeyLogoBlob(TLogoBlobID(high.Raw.X[0], high.Raw.X[1], low.Raw.X));
+                return TKeyLogoBlob(MakeLogoBlobId(*High, *Low));
             }
 
-            TMemRecLogoBlob GetMemRec() const {
+            const TMemRecLogoBlob& GetMemRec() const {
                 Y_DEBUG_ABORT_UNLESS(Valid());
                 return Low->GetMemRec();
             }
@@ -272,7 +184,7 @@ namespace NKikimr::NLogoBlobIndex {
         private:
             const TRecLow* GetLowRangeBegin() const {
                 return Index->IndexLow.begin() +
-                    (High == Index->IndexHigh.begin() ? 0 : (High - 1)->GetLowRangeEndIndex());
+                    (High == Index->IndexHigh.begin() ? 0 : (High - 1)->LowRangeEndIndex);
             }
 
             const TSplitIndex* Index;

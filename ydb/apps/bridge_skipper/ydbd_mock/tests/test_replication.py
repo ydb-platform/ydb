@@ -451,10 +451,18 @@ class FollowupTest(ReplicationCase):
         self.assertCommitsAreConsistent(h)
 
     async def test_followups_do_not_run_when_the_proposer_is_disconnected(self):
-        h = await self.make(2)
-        self.assertTrue((await h.instances[0].admin_update([("pile2", DISC)])).ok)
-        await wait_until(lambda: h.gens() == [2, 2])
-        self.assertEqual(h.instances[1].pending_followups(), [])
+        # Keep the promotion pending while all three replicas install the same snapshot.
+        h = await self.make(3, timings=tiny_timings(promote_delay=60.0))
+        active, disconnected, _ = h.instances
+        self.assertTrue((await active.admin_update([("pile3", PROMOTED)])).ok)
+        await wait_until(lambda: h.gens() == [2, 2, 2])
+        self.assertEqual([(f["kind"], f["pile"]) for f in disconnected.pending_followups()], [("promote", "pile3")])
+        self.assertTrue((await active.admin_update([("pile2", DISC)])).ok)
+        await wait_until(lambda: h.gens() == [3, 3, 3])
+        self.assertEqual(disconnected.state.stored(1), D)
+        self.assertEqual(disconnected.state.promoted, 2)
+        self.assertEqual([(f["kind"], f["pile"]) for f in active.pending_followups()], [("promote", "pile3")])
+        self.assertEqual(disconnected.pending_followups(), [])
 
     async def test_racing_followups_produce_one_commit_per_generation(self):
         # Every instance arms the same promote follow-up. The generation CAS must leave exactly one commit.

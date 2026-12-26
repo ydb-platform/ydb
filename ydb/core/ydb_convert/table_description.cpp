@@ -3272,6 +3272,10 @@ bool FillChangefeedDescriptionCommon(NKikimrSchemeOp::TCdcStreamDescription& out
     case Ydb::Table::ChangefeedFormat::FORMAT_DEBEZIUM_JSON:
         out.SetFormat(NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatDebeziumJson);
         break;
+    case Ydb::Table::ChangefeedFormat::FORMAT_BINARY:
+        status = Ydb::StatusIds::UNSUPPORTED;
+        error = "BINARY changefeed format is not supported yet";
+        return false;
     default:
         status = Ydb::StatusIds::BAD_REQUEST;
         error = "Invalid changefeed format";

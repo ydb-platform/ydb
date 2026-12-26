@@ -2591,6 +2591,7 @@ PRAGMA ydb.OptimizerHints = '
 
     Y_UNIT_TEST(ShuffleEliminationSimpleJoinKeysBothSides) {
         NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetUseBlockHashJoin(true);
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);

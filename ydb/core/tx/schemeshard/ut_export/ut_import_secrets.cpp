@@ -349,6 +349,35 @@ Y_UNIT_TEST_SUITE_F(TSchemaSecretsImport, TSecretBackupFixture) {
         CheckRoundTrip(*Backup, /* isFs */ IsFs, /* encrypted */ true, InheritPermissions);
     }
 
+    Y_UNIT_TEST(AuditsSecretImportInDirectoryWithDatabaseRoot) {
+        auto& t = *Backup;
+        const TString target = "/MyRoot/restored";
+        const auto exported = t.Call(
+            t.BuildExportRequest<false>(/* excludeSecrets */ false, /* encrypted */ false, "/MyRoot/secret"),
+            OWNER_SID, /* groups */ {}, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL_C(exported.status(), Ydb::StatusIds::SUCCESS, exported.ShortDebugString());
+        t.Wait();
+
+        TestMkDir(t.Runtime, ++t.TxId, "/MyRoot", "restored");
+        t.Env->TestWaitNotification(t.Runtime, t.TxId);
+        auto databaseName = t.Runtime.AddObserver<TEvImport::TEvCreateImportRequest>([&](auto& ev) {
+            ev->Get()->Record.SetDatabaseName(target);
+        });
+        const auto imported = t.Call(
+            t.BuildImportRequest<false>(/* excludeSecrets */ false, /* encrypted */ false, target),
+            OWNER_SID, /* groups */ {}, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL_C(imported.status(), Ydb::StatusIds::SUCCESS, imported.ShortDebugString());
+        t.Env->TestWaitNotification(t.Runtime, t.ImportId);
+        TestGetImport(t.Runtime, t.ImportId, target, Ydb::StatusIds::SUCCESS);
+
+        for (const auto* operation : {"IMPORT START", "IMPORT SECRET", "IMPORT END"}) {
+            const auto audit = NKikimr::Tests::FindAuditLine(
+                t.AuditLines, TStringBuilder() << "operation=" << operation);
+            UNIT_ASSERT_STRING_CONTAINS(audit, "database=/MyRoot");
+            UNIT_ASSERT(audit.find("database=/MyRoot/restored") == TString::npos);
+        }
+    }
+
     Y_UNIT_TEST(ParquetBackupRestoresTableAndSecret) {
         auto& t = *Backup;
         auto& flags = t.Runtime.GetAppData().FeatureFlags;

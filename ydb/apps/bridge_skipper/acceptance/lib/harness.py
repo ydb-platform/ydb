@@ -1,4 +1,8 @@
-"""Real C++ binary/SDK against mock gRPC listeners; no production test hooks."""
+"""Run Skipper with the C++ SDK against mock gRPC listeners.
+
+The startup SIGTERM case uses a separate executable that raises the signal
+through the shared entry point's afterListenCheckpoint callback.
+"""
 import asyncio
 import json
 from pathlib import Path

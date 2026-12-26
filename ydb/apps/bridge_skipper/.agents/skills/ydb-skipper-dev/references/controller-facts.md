@@ -6,14 +6,15 @@ Paths are relative to `ydb/apps/bridge_skipper/`. Re-verify line numbers before 
 
 | Directory | Contents | Tests |
 | --- | --- | --- |
-| `main.cpp`, `ya.make` | `PROGRAM(bridge_skipper)`; startup, signal handling, actor system, HTTP listener | — |
+| `main.cpp`, `ya.make` | `PROGRAM(bridge_skipper)` calls `RunSkipper` | — |
+| `service/` | `entrypoint.cpp` (startup, signal handling, actor system, HTTP listener) | Startup SIGTERM case in `acceptance/tests` |
 | `config/` | YAML config parsing and validation (`config.cpp`), `example.yaml` | `config/ut` (`UNITTEST`, `config_ut.cpp`) |
 | `domain/` | Pure decision code: `types.*` (enums, cluster view, state record), `health.*` (SelfCheck classification, pile verdicts), `policy.*` (`Decide`, `BuildFailoverUpdate`, `PlanLifecycle`, confirmations), `mutation.*` (outcomes, resend, endpoint selection), `view.*` (view selection, transition explanation) | `domain/ut` (`UNITTEST_FOR`, `policy_ut.cpp`, `health_ut.cpp`, `admin_ut.cpp`; `fixtures/*.pbtxt` synthetic SelfCheck replies pinned to server `7596b0fcb34`) |
 | `runtime/` | `skipper.cpp` (actor: scheduling, evaluation, persistence, dispatch, HTTP commands), `ydb_clients.cpp` (SDK calls, deadlines, token reload, outcome classification), `state_file.cpp` (`state.json`, lock), `diagnostics.cpp` (history/log stores, `boot_id`), `events.h`, `commands.h` | `runtime/ut` (`UNITTEST`, `skipper_ut.cpp`, `ydb_clients_ut.cpp`, `state_file_ut.cpp`, `diagnostics_ut.cpp`) |
 | `http/` | `actor.cpp` (routes, Host/Origin guard, command parsing), `state_json.cpp` (`/api/state` schema 3), `page.cpp` (HTML UI), `metrics.cpp` (Prometheus) | `http/ut` (`UNITTEST_FOR`, `http_ut.cpp`, `commands_ut.cpp`) |
 | `docs/` | `operations.md` (runbook, command API, recovery constraints), `monitoring.md` (state schema, metrics, alerts, log events), `alerts.yaml` (10 example rules) | — |
 | `ydbd_mock/` | Python mock of Bridge, Monitoring, Discovery `ListEndpoints` and Config `FetchConfig` with per-pile control HTTP, fault injection and a cluster lab (`scripts/lab.sh`, `supervisor.py`) | `ydbd_mock/tests` (`PY3TEST`, 24 files) |
-| `acceptance/` | Python harness driving the real binary against the mock (`lib/harness.py`, `tests/test_e2e.py`, `test_standalone.py`, `test_ports.py`); browser test target is blocked until resource IDs are registered | `acceptance/tests` (`PY3TEST`, `DEPENDS(ydbd_mock, bridge_skipper)`) |
+| `acceptance/` | Python harness driving the real binary against the mock (`lib/harness.py`, `tests/test_e2e.py`, `test_standalone.py`, `test_ports.py`); browser test target is blocked until resource IDs are registered | `acceptance/tests` (`PY3TEST`, `DEPENDS(ydbd_mock, acceptance/tests/sigterm_at_startup, bridge_skipper)`) |
 | `README.md` | Safety summary, required server/SDK commits, release checklist (10 recording cases, M1–M4, all open) | — |
 | `IMPLEMENTATION-index.md` | Source map, actors/threads, observation and policy invariants, validation map, web-administration contracts | — |
 
@@ -22,7 +23,7 @@ The binary target is `ydb/apps/bridge_skipper`. Its unit test targets are
 Mock lab: `YDBD_MOCK_IMPL=ya ydb/apps/bridge_skipper/ydbd_mock/scripts/lab.sh --fresh` (2 piles × 3 hosts,
 skipper on `:8080`, control UI on `:21999`). Mock and acceptance passes are not qualification.
 
-## CLI and startup (`config/config.cpp:339-392`, `main.cpp`)
+## CLI and startup (`config/config.cpp:339-392`, `service/entrypoint.cpp`)
 
 - Flags: `--config FILE` (required), `--state-dir DIR` (required to run, ignored by `--check-config`),
   `--check-config`, `--clear-pending-mutation`, `--version`, `--help`. No flags for mode, HTTP port or
@@ -31,8 +32,11 @@ skipper on `:8080`, control UI on `:21999`). Mock and acceptance passes are not 
   and **forces mode Observe** (`runtime/state_file.cpp:292-297`).
 - Startup: parse args → load config and credentials → `TStateFile::Open` (flock `skipper.lock`,
   load/create `state.json`, check `cluster_id`) → actor system (pool "skipper" + IO pool
-  "skipper-controller-io") → SDK clients → HTTP listener → Skipper actor ready handshake. Startup
-  failures print a raw `startup_failed` JSON line with category `arguments|config|credentials|state|runtime`.
+  "skipper-controller-io") → SDK clients → HTTP listener → Skipper actor ready handshake. The entry
+  point checks for a stop signal after the listener binds and after the ready handshake, before
+  opening command admission. The controller also reads the signal flag before starting polls or
+  processing commands. Startup failures print a raw `startup_failed` JSON line with category
+  `arguments|config|credentials|state|runtime`.
 
 ## Config (`config/config.h`, `config.cpp`)
 

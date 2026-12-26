@@ -1,7 +1,8 @@
 # Executable acceptance
 
-`tests` is a MEDIUM repository PY3TEST target. Its dependency supplies the real
-`bridge_skipper` executable; the slim harness starts mock gRPC and peer HTTP
+`tests` is a MEDIUM repository PY3TEST target. Its dependencies supply the real
+`bridge_skipper` executable and a `sigterm_at_startup` executable that uses the
+shared service entry point. The harness starts mock gRPC and peer HTTP
 listeners with the existing `LiveCluster` testkit. All skipper requests use the
 real C++ SDK. No external virtualenv or YDB CLI is required.
 
@@ -25,7 +26,9 @@ cleanup, avoiding ephemeral ports and collisions with parallel test workers.
   binding (e17);
 - shutdown: SIGTERM during a hung SelfCheck within the default stop bound;
 - startup: a locked state directory reports `startup_failed` and exits;
-  HTTP and Skipper logs retain their distinct component names at debug level.
+  HTTP and Skipper logs retain their distinct component names at debug level;
+  SIGTERM after the listener's shutdown check and before controller registration
+  exits successfully without sending any `GetClusterState` or `SelfCheck` requests.
 
 Every skipper mutation assertion parses the mock request log and requires the
 exact overlay, empty `quorum_piles`, and `expected_generation` equal to G captured

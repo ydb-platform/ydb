@@ -19,6 +19,7 @@ TEST_SRCS(
 
 DEPENDS(
     ydb/apps/bridge_skipper/ydbd_mock
+    ydb/apps/bridge_skipper/acceptance/tests/sigterm_at_startup
     ydb/apps/bridge_skipper
 )
 

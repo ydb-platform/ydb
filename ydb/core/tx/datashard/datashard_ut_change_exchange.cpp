@@ -4,6 +4,7 @@
 #include "datashard_ut_common_kqp.h"
 
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
+#include <ydb/core/tx/datashard/ut_common/datashard_ut_common_tx.h>
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/change_exchange/change_sender.h>
@@ -6201,6 +6202,40 @@ Y_UNIT_TEST_SUITE(Cdc) {
                     "Record with ts " << ts << " after resolved " << resolved);
             }
         }
+    }
+
+    Y_UNIT_TEST(BuildSequenceAndPgLiteral) {
+        TPortManager portManager;
+        TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
+            .SetUseRealThreads(false)
+            .SetDomainName("Root")
+            .SetEnableTablePgTypes(true));
+        auto& runtime = *server->GetRuntime();
+        runtime.GetAppData().FeatureFlags.SetEnableAddColumsWithDefaults(true);
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "Table", SimpleTable());
+        ExecSQL(server, sender, "UPSERT INTO `/Root/Table` (key, value) VALUES (1, 10);");
+
+        const TString text(80, 'x');
+        Ydb::TypedValue literal;
+        literal.mutable_type()->mutable_pg_type()->set_type_name("pgtext");
+        literal.mutable_value()->set_bytes_value(text);
+
+        const auto buildId = NTxHelpers::AllocateTxId(runtime, sender);
+        auto request = CreateBuildColumnRequest(buildId, "/Root", "/Root/Table", "label", literal);
+        auto* sequence = request->Record.MutableSettings()->mutable_column_build_operation()->add_column();
+        sequence->SetColumnName("id");
+        sequence->set_default_from_sequence("seq");
+        sequence->mutable_default_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT64);
+
+        runtime.SendToPipe(tableId.PathId.OwnerId, sender, request.release(), 0, GetPipeConfigWithRetries());
+        const auto created = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(sender);
+        UNIT_ASSERT_VALUES_EQUAL_C(created->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
+            created->Get()->Record.DebugString());
+        WaitTxNotification(server, sender, buildId);
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/Table"),
+            TStringBuilder() << "key = 1, value = 10, label = " << text.Quote() << ", id = 1\n");
     }
 
 } // Cdc

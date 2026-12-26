@@ -507,4 +507,7 @@ message TFeatureFlags {
     // Replicate ADD SYNC INDEX under ROW consistency; enable once every controller supports it.
     optional bool EnableAsyncReplicationRowSyncIndex = 434 [default = false];
     optional bool EnableFederationDiscoveryReturnEmptySelfLocation = 446 [default = false];
+    // Route reads of shared (MLP) consumers by the number of ready messages and waiting read requests
+    // in partitions instead of plain round-robin.
+    optional bool EnableMLPLoadAwareReadBalancing = 447 [default = false];
 }

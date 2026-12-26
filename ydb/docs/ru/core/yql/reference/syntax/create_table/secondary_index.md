@@ -3,18 +3,30 @@
 Конструкция `INDEX` используется для определения {% if concept_secondary_index %}[вторичного индекса]({{ concept_secondary_index }}){% else %}вторичного индекса{% endif %} {% if backend_name == "YDB" and oss == true %}для [строковых](../../../../concepts/datamodel/table.md#row-oriented-tables) и [колоночных](../../../../concepts/datamodel/table.md#column-oriented-tables) таблиц{% else %}на таблице{% endif %}:
 
 ```yql
-CREATE TABLE `<table_name>` (
-  ...
-    INDEX `<index_name>`
+CREATE TABLE <table_name> (
+    <column_definition> [, ...]
+    , <index_definition> [, ...]
+    , PRIMARY KEY ( <column_name> [, ...] )
+)
+```
+
+где `<index_definition>` — это:
+
+```yql
+INDEX <index_name>
     { GLOBAL [SYNC | ASYNC]
     | GLOBAL UNIQUE [SYNC]
     | GLOBAL [SYNC] USING <index_type>
     | LOCAL USING <index_type> }
     ON ( <index_columns> )
     [COVER ( <cover_columns> )]
-    [WITH ( <parameter_name> = <parameter_value>[, ...])]
-  [,   ...]
-)
+    [WITH ( <index_parameter> [, ...] )]
+```
+
+`<index_parameter>` — это:
+
+```yql
+<parameter_name> = <parameter_value>
 ```
 
 где:

@@ -539,6 +539,8 @@ message TKqpFullTextSource {
     optional bool MainTableCovered = 17;
     // Return candidates in ascending primary-key order.
     optional bool Sorted = 18;
+    // Every required query term skipped by the probe is rechecked by a residual filter.
+    optional bool AllowProbe = 19;
 }
 
 message TKqpReadSampling {

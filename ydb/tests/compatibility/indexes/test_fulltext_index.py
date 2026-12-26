@@ -1,13 +1,41 @@
-import pytest
 import re
-import yatest.common
-import ydb as ydbs
+from typing import NamedTuple
 
-from ydb.tests.library.fixtures import fulltext
+import pytest
+import yatest.common
+
+import ydb as ydbs
 from ydb.tests.library.common.wait_for import wait_for, wait_for_and_assert
 from ydb.tests.library.compatibility.fixtures import RollingUpgradeAndDowngradeFixture
+from ydb.tests.library.fixtures import fulltext
 from ydb.tests.library.harness.param_constants import ydb_cli_path
 from ydb.tests.oss.ydb_sdk_import import ydb
+
+
+class _Query(NamedTuple):
+    is_select: bool
+    sql: str
+    insert_check: str | None = None
+
+
+def _execute_insert(pool, query, check):
+    # A node restart can lose the commit response. Never replay an INSERT blindly:
+    # check the row written by this test in the same transaction as the retry.
+    attempted = False
+
+    def execute(session):
+        nonlocal attempted
+        with session.transaction() as tx:
+            if attempted:
+                (result,) = tx.execute(check)
+                if result.rows:
+                    tx.commit()
+                    assert result.rows[0].matches, f"Unexpected row after an ambiguous insert: {check}"
+                    return
+            attempted = True
+            list(tx.execute(query, commit_tx=True))
+
+    pool.retry_operation_sync(execute, retry_settings=ydb.RetrySettings(idempotent=True))
 
 
 class TestFulltextIndex(RollingUpgradeAndDowngradeFixture):
@@ -161,7 +189,7 @@ class TestFulltextIndex(RollingUpgradeAndDowngradeFixture):
                 # good_queries may skip source rows that do not contain three usable terms, so the
                 # list position is not the original row key. Retain the actual row's prefix.
                 user_id = self.good_query_users[table_name][i]
-                queries.append([
+                queries.append(_Query(
                     True, f"""
                     SELECT `key`, `text`
                     FROM `{table_name}`
@@ -169,9 +197,9 @@ class TestFulltextIndex(RollingUpgradeAndDowngradeFixture):
                     WHERE user_id = {user_id} AND FulltextMatch(`text`, "{query}")
                     LIMIT {self.limit};
                     """
-                ])
+                ))
                 if index_type == 'fulltext_relevance':
-                    queries.append([
+                    queries.append(_Query(
                         True, f"""
                         SELECT `key`, `text`, FulltextScore(`text`, "{query}") as `rel`
                         FROM `{table_name}`
@@ -180,34 +208,36 @@ class TestFulltextIndex(RollingUpgradeAndDowngradeFixture):
                         ORDER BY `rel` DESC
                         LIMIT {self.limit};
                         """
-                    ])
+                    ))
                 # Insert, update, upsert, delete with prefix
-                key = self.row_count+1
-                queries.append([
+                key = self.row_count + 1
+                text = fulltext.get_random_text()
+                queries.append(_Query(
                     False, f"""
                     INSERT INTO `{table_name}` (`key`, `user_id`, `text`)
-                    VALUES ({key}, {user_id}, "{fulltext.get_random_text()}")
-                    """
-                ])
-                queries.append([
+                    VALUES ({key}, {user_id}, "{text}")
+                    """,
+                    insert_check=f'SELECT `user_id` = {user_id} AND `text` = "{text}" AS matches FROM `{table_name}` WHERE key = {key}'
+                ))
+                queries.append(_Query(
                     False, f"""
                     UPDATE `{table_name}` SET `text`="{fulltext.get_random_text()}"
                     WHERE key={key}
                     """
-                ])
-                queries.append([
+                ))
+                queries.append(_Query(
                     False, f"""
                     UPSERT INTO `{table_name}` (`key`, `user_id`, `text`)
                     VALUES ({key}, {user_id}, "{fulltext.get_random_text()}")
                     """
-                ])
-                queries.append([
+                ))
+                queries.append(_Query(
                     False, f"""
                     DELETE FROM `{table_name}` WHERE key={key}
                     """
-                ])
+                ))
             else:
-                queries.append([
+                queries.append(_Query(
                     True, f"""
                     SELECT `key`, `text`
                     FROM `{table_name}`
@@ -215,9 +245,9 @@ class TestFulltextIndex(RollingUpgradeAndDowngradeFixture):
                     WHERE FulltextMatch(`text`, "{query}")
                     LIMIT {self.limit};
                     """
-                ])
+                ))
                 if index_type == 'fulltext_relevance':
-                    queries.append([
+                    queries.append(_Query(
                         True, f"""
                         SELECT `key`, `text`, FulltextScore(`text`, "{query}") as `rel`
                         FROM `{table_name}`
@@ -226,39 +256,46 @@ class TestFulltextIndex(RollingUpgradeAndDowngradeFixture):
                         ORDER BY `rel` DESC
                         LIMIT {self.limit};
                         """
-                    ])
+                    ))
                 # Insert, update, upsert, delete
-                key = self.row_count+1
-                queries.append([
+                key = self.row_count + 1
+                text = fulltext.get_random_text()
+                queries.append(_Query(
                     False, f"""
                     INSERT INTO `{table_name}` (`key`, `text`)
-                    VALUES ({key}, "{fulltext.get_random_text()}")
-                    """
-                ])
-                queries.append([
+                    VALUES ({key}, "{text}")
+                    """,
+                    insert_check=f'SELECT `text` = "{text}" AS matches FROM `{table_name}` WHERE key = {key}'
+                ))
+                queries.append(_Query(
                     False, f"""
                     UPDATE `{table_name}` SET `text`="{fulltext.get_random_text()}"
                     WHERE key={key}
                     """
-                ])
-                queries.append([
+                ))
+                queries.append(_Query(
                     False, f"""
                     UPSERT INTO `{table_name}` (`key`, `text`)
                     VALUES ({key}, "{fulltext.get_random_text()}")
                     """
-                ])
-                queries.append([
+                ))
+                queries.append(_Query(
                     False, f"""
                     DELETE FROM `{table_name}` WHERE key={key}
                     """
-                ])
+                ))
         return queries
 
     def _do_queries(self, queries):
         with ydb.QuerySessionPool(self.driver) as session_pool:
-            for [is_select, query] in queries:
-                result_sets = session_pool.execute_with_retries(query)
-                if is_select:
+            # The remaining writes set fixed values or delete a fixed key.
+            retries = ydb.RetrySettings(idempotent=True)
+            for query in queries:
+                if query.insert_check:
+                    _execute_insert(session_pool, query.sql, query.insert_check)
+                    continue
+                result_sets = session_pool.execute_with_retries(query.sql, retry_settings=retries)
+                if query.is_select:
                     assert len(result_sets[0].rows) > 0, "Query returned an empty set"
                     rows = result_sets[0].rows
                     for row in rows:
@@ -308,8 +345,10 @@ class TestFulltextIndex(RollingUpgradeAndDowngradeFixture):
         self.wait_index_ready()
         self.select_from_index()
 
-    def _execute(self, query):
+    def _execute(self, query, *, insert_check=None):
         with ydb.QuerySessionPool(self.driver) as session_pool:
+            if insert_check:
+                return _execute_insert(session_pool, query, insert_check)
             return session_pool.execute_with_retries(query)
 
     def _select_column(self, query, column):
@@ -537,6 +576,9 @@ class TestFulltextIndex(RollingUpgradeAndDowngradeFixture):
             INSERT INTO `compact_docs` (`key`, `text`)
                 VALUES ({scratch_key}, "anchor scratch {step}"u);
             DELETE FROM `compact_docs` WHERE `key` = {scratch_key};
+        """, insert_check=f"""
+            SELECT `text` = "anchor final {step}"u AS matches
+            FROM `compact_docs` WHERE `key` = {compact_key};
         """)
 
         self._execute(f"""
@@ -549,6 +591,9 @@ class TestFulltextIndex(RollingUpgradeAndDowngradeFixture):
             INSERT INTO `rowid_docs` (`pk`, `text`)
                 VALUES ("{rowid_scratch}", "rowanchor scratch {step}"u);
             DELETE FROM `rowid_docs` WHERE `pk` = "{rowid_scratch}";
+        """, insert_check=f"""
+            SELECT `text` = "rowanchor final {step}"u AS matches
+            FROM `rowid_docs` WHERE `pk` = "{rowid_pk}";
         """)
 
         self._execute(f"""
@@ -561,6 +606,9 @@ class TestFulltextIndex(RollingUpgradeAndDowngradeFixture):
             INSERT INTO `prefix_docs` (`key`, `tenant`, `text`)
                 VALUES ({prefix_scratch}, 2, "prefixanchor scratch {step}"u);
             DELETE FROM `prefix_docs` WHERE `key` = {prefix_scratch};
+        """, insert_check=f"""
+            SELECT `tenant` = 1 AND `text` = "prefixanchor final {step}"u AS matches
+            FROM `prefix_docs` WHERE `key` = {prefix_key};
         """)
 
         expected_compact = [1] + [1000 + i for i in range(step + 1)]

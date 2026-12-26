@@ -51,6 +51,7 @@ void ISyncPoint::OnSourcePrepared(std::unique_ptr<NCommon::TDataSourceLease> lea
         auto& frontSource = front.Lease->GetSource();
         switch (OnSourceReady(*front.Lease, reader)) {
             case ESourceAction::Finish: {
+                frontSource.FlushStepStats();
                 YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_SCAN, "",
                     {"event", "finish_source"},
                     {"sourceIdx", frontSource.GetSourceIdx()});

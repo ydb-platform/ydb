@@ -34,11 +34,15 @@ struct TUsingColumn {
     TString PhysicalName;
     // Repeated keys retain input identity; FULL JOIN creates a distinct coalesce for each key.
     TString ValueIdentity;
+    // Aliases supplying the key in coalesce order for correlated predicates.
+    TVector<TString> ValueAliases;
 
     bool Contains(TStringBuf alias, TStringBuf physicalName) const;
 };
 
 using TUsingColumns = THashMap<TString, TUsingColumn>;
+using TJoinInputRange = std::pair<ui32, ui32>;
+using TJoinUsingScopes = THashMap<TJoinInputRange, TUsingColumns>;
 
 const TUsingColumn* FindUsingColumn(const TUsingColumns& columns, TStringBuf name, TStringBuf alias, TStringBuf physicalName);
 
@@ -52,7 +56,8 @@ bool ScanSqlLambdaColumns(
 
 IGraphTransformer::TStatus RebuildSubLinks(
     const TExprNode::TPtr& root, TExprNode::TPtr& newRoot, const TNodeSet& sublinks,
-    const TInputs& inputs, const TExprNode::TPtr& rowType, TExtContext& ctx);
+    const TInputs& inputs, const TExprNode::TPtr& rowType, TExtContext& ctx, const TUsingColumns& usingColumns = {},
+    const TJoinUsingScopes& joinUsingScopes = {});
 
 TExprNode::TPtr BuildSqlColumnRefMember(
     const TExprNode::TPtr& node, const TExprNode::TPtr& argument,

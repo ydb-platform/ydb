@@ -62,6 +62,7 @@ void SaveLineageReplaySettings(const TTypeAnnotationContext& typeCtx, const TLin
     auto settings = NYT::TNode::CreateMap();
     settings["Version"] = static_cast<i64>(options.Version);
     settings["YsonTypeFormat"] = options.YsonTypeFormat;
+    settings["MayChangeLineage"] = typeCtx.MayChangeLineage;
     typeCtx.QContext.GetWriter()->Put({.Component = LineageComponent, .Label = LineageSettingsLabel}, NYT::NodeToYsonString(settings)).GetValueSync();
 }
 
@@ -98,12 +99,15 @@ void RestoreLegacyLineageReplayOptions(TLineageRunOptions& options, const TStrin
     options.YsonTypeFormat = false;
 }
 
-void RestoreLineageReplayOptions(const TTypeAnnotationContext& typeCtx, TLineageRunOptions& options, const TString& loadedLineage) {
+void RestoreLineageReplaySettings(TTypeAnnotationContext& typeCtx, TLineageRunOptions& options, const TString& loadedLineage) {
     const auto loaded = typeCtx.QContext.GetReader()->Get({.Component = LineageComponent, .Label = LineageSettingsLabel}).GetValueSync();
     if (loaded) {
         const auto settings = NYT::NodeFromYsonString(loaded->Value);
         options.Version = SafeIntegerCast<ui32>(settings["Version"].AsInt64());
         options.YsonTypeFormat = settings["YsonTypeFormat"].AsBool();
+        if (settings.HasKey("MayChangeLineage")) {
+            typeCtx.MayChangeLineage |= settings["MayChangeLineage"].AsBool();
+        }
     } else if (options.Standalone) {
         // Older captures encode settings in the lineage payload.
         RestoreLegacyLineageReplayOptions(options, loadedLineage);
@@ -111,6 +115,7 @@ void RestoreLineageReplayOptions(const TTypeAnnotationContext& typeCtx, TLineage
         options.Version = ReadLineageReplayVersion(loadedLineage);
     }
     YQL_LOG(INFO) << "Lineage replay version restored from capture: " << options.Version;
+    RestoreLineageReplayFlags(typeCtx);
 }
 
 bool IsLineageResourceLimitError(const std::exception& error) {
@@ -302,7 +307,6 @@ TTransformationPipeline& TTransformationPipeline::AddOptimizationWithLineage(boo
                                 auto loaded = typeCtx->QContext.GetReader()->Get({.Component = LineageComponent, .Label = LineageResultLabel}).GetValueSync();
                                 if (loaded.Defined()) {
                                     loadedLineage = loaded->Value;
-                                    RestoreLineageReplayFlags(*typeCtx);
                                 } else {
                                     YQL_LOG(INFO) << "There is no lineage in QStorage, lineage calculation is skipped in replay mode";
                                     return IGraphTransformer::TStatus::Ok;
@@ -316,7 +320,7 @@ TTransformationPipeline& TTransformationPipeline::AddOptimizationWithLineage(boo
                                 lineageOptions.Version = typeCtx->LineageSettings.LineageVersion;
                                 lineageOptions.AmbiguousReadSchemas = &ambiguousReadSchemas;
                                 if (typeCtx->QContext.CanRead()) {
-                                    RestoreLineageReplayOptions(*typeCtx, lineageOptions, loadedLineage);
+                                    RestoreLineageReplaySettings(*typeCtx, lineageOptions, loadedLineage);
                                 }
                                 calculatedLineage = CalculateLineage(*input, *typeCtx, ctx, lineageOptions);
                                 typeCtx->LineageStats.Size = calculatedLineage.size();
@@ -431,9 +435,6 @@ TTransformationPipeline& TTransformationPipeline::AddLineageOptimization(TMaybe<
                 THashSet<TString> ambiguousReadSchemas;
                 if (typeCtx->QContext && typeCtx->QContext.CanRead()) {
                     loaded = typeCtx->QContext.GetReader()->Get({.Component = LineageComponent, .Label = StandaloneLineageLabel}).GetValueSync();
-                    if (loaded) {
-                        RestoreLineageReplayFlags(*typeCtx);
-                    }
                 }
                 TLineageRunOptions lineageOptions;
                 try {
@@ -441,7 +442,7 @@ TTransformationPipeline& TTransformationPipeline::AddLineageOptimization(TMaybe<
                     lineageOptions.AmbiguousReadSchemas = &ambiguousReadSchemas;
                     lineageOptions.Version = typeCtx->LineageSettings.LineageStandaloneVersion;
                     if (loaded) {
-                        RestoreLineageReplayOptions(*typeCtx, lineageOptions, loaded->Value);
+                        RestoreLineageReplaySettings(*typeCtx, lineageOptions, loaded->Value);
                     } else if (const auto attrs = typeCtx->OperationOptions.AttrsYson) {
                         const auto paramData = NYT::NodeFromYsonString(*attrs);
                         if (const auto param = paramData.AsMap().FindPtr("lineage_version")) {

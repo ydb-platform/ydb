@@ -571,6 +571,9 @@ public:
     UNIMPLEMENTED_METHOD(TFuture<TCellIdToConsistentStateMap>, GetMasterConsistentState, (
         const TGetMasterConsistentStateOptions& /*options*/))
 
+    UNIMPLEMENTED_METHOD(TFuture<TSequoiaSnapshotCutoff>, CaptureSequoiaSnapshotCutoff, (
+        const TCaptureSequoiaSnapshotCutoffOptions& /*options*/))
+
     UNIMPLEMENTED_METHOD(TFuture<void>, ExitReadOnly, (
         NHydra::TCellId /*cellId*/,
         const TExitReadOnlyOptions& /*options*/))

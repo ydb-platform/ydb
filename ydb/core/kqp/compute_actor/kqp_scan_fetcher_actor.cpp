@@ -5,6 +5,7 @@
 #include <ydb/library/formats/arrow/size_calcer.h>
 #include <ydb/core/kqp/common/kqp_resolve.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tx/datashard/range_ops.h>
 
@@ -24,16 +25,23 @@ using namespace NKikimr::NKqp::NComputeActor;
 constexpr TDuration REGISTRATION_TIMEOUT = TDuration::Seconds(60);
 constexpr TDuration PING_PERIOD = TDuration::Seconds(30);
 
+enum EEvWakeupTag: ui64 {
+    ReportCsScanStats = 1,
+};
+
 }   // anonymous namespace
 
-TKqpScanFetcherActor::TKqpScanFetcherActor(const NKikimrKqp::TKqpSnapshot& snapshot, const TComputeRuntimeSettings& settings,
+TKqpScanFetcherActor::TKqpScanFetcherActor(const TActorId& executerId, ui32 stageId,
+    const NKikimrKqp::TKqpSnapshot& snapshot, const TComputeRuntimeSettings& settings,
     std::vector<NActors::TActorId>&& computeActors, const ui64 txId, const TMaybe<ui64> lockTxId, const ui32 lockNodeId,
     const TMaybe<NKikimrDataEvents::ELockMode> lockMode, const TString& databasePath,
     const std::optional<NScheduler::NHdrf::TFullPoolId>& schedulerPool,
     const NKikimrTxDataShard::TKqpTransaction_TScanTaskMeta& meta, const TShardsScanningPolicy& shardsScanningPolicy,
     TIntrusivePtr<TKqpCounters> counters, NWilson::TTraceId traceId,
     const TCPULimits& cpuLimits, const bool useBatchPool)
-    : Meta(meta)
+    : ExecuterId(executerId)
+    , StageId(stageId)
+    , Meta(meta)
     , ScanDataMeta(Meta)
     , RuntimeSettings(settings)
     , DatabasePath(databasePath)
@@ -510,10 +518,17 @@ bool TKqpScanFetcherActor::SendGlobalFail(
     return true;
 }
 
+void TKqpScanFetcherActor::SendCsScanStats() {
+    if (PendingCsScanStats) {
+        Send(ExecuterId, PendingCsScanStats.Release());
+    }
+}
+
 bool TKqpScanFetcherActor::SendScanFinished() {
+    SendCsScanStats();
     EndQueryTraceSpan(ScanSpan, Ydb::StatusIds::SUCCESS);
-    for (auto&& i : ComputeActorIds) {
-        Sender<TEvScanExchange::TEvFetcherFinished>().SendTo(i);
+    for (const auto& actorId : ComputeActorIds) {
+        Send(actorId, new TEvScanExchange::TEvFetcherFinished());
     }
     return true;
 }
@@ -549,7 +564,7 @@ std::unique_ptr<NKikimr::TEvDataShard::TEvKqpScan> TKqpScanFetcherActor::BuildEv
     if (RuntimeSettings.Timeout) {
         ev->Record.SetTimeoutMs(RuntimeSettings.Timeout.Get()->MilliSeconds());
     }
-    ev->Record.SetStatsMode(RuntimeSettings.StatsMode);
+    ev->Record.SetStatsMode(TableKind == ETableKind::Olap ? RuntimeSettings.StatsMode : NDqProto::DQ_STATS_MODE_NONE);
     ev->Record.SetScanId(scanId);
     ev->Record.SetTxId(std::get<ui64>(TxId));
     if (LockTxId) {
@@ -633,6 +648,18 @@ void TKqpScanFetcherActor::ProcessPendingScanDataItem(TEvKqpCompute::TEvScanData
 
     state->LastKey = std::move(msg.LastKey);
     state->LastCursorProto = std::move(msg.LastCursorProto);
+    if (msg.CsScanStats && TableKind == ETableKind::Olap && RuntimeSettings.CollectProfile() && msg.CsScanStats->MetastepsSize()) {
+        if (PendingCsScanStats) {
+            MergeScanStats(*PendingCsScanStats->Record.MutableStats(), *msg.CsScanStats);
+        } else {
+            PendingCsScanStats = MakeHolder<TEvKqp::TEvSendCsScanStats>();
+            PendingCsScanStats->Record.SetStageId(StageId);
+            *PendingCsScanStats->Record.MutableStats() = std::move(*msg.CsScanStats);
+            if (RuntimeSettings.ReportStatsSettings && RuntimeSettings.ReportStatsSettings->MaxInterval) {
+                Schedule(RuntimeSettings.ReportStatsSettings->MaxInterval, new NActors::TEvents::TEvWakeup(EEvWakeupTag::ReportCsScanStats));
+            }
+        }
+    }
     const ui64 rowsCount = msg.GetRowsCount();
     ++BlocksReceived;
     if (msg.ArrowBatch) {
@@ -844,7 +871,12 @@ void TKqpScanFetcherActor::CheckFinish() {
     }
 }
 
-void TKqpScanFetcherActor::HandleExecute(NActors::TEvents::TEvWakeup::TPtr&) {
+void TKqpScanFetcherActor::HandleExecute(NActors::TEvents::TEvWakeup::TPtr& ev) {
+    if (ev->Get()->Tag == EEvWakeupTag::ReportCsScanStats) {
+        SendCsScanStats();
+        return;
+    }
+
     if (RegistrationFinished) {
         InFlightShards.PingAllScanners();
     } else if (Now() - RegistrationStartTime > REGISTRATION_TIMEOUT) {

@@ -314,6 +314,8 @@ Y_UNIT_TEST_SUITE(THttpServerTest) {
         TEchoServer serverImpl(res);
         THttpServer server(&serverImpl, THttpServer::TOptions(port).EnableKeepAlive(true).EnableCompression(true));
 
+        UNIT_ASSERT_VALUES_EQUAL(server.Options().MaxQueueSize, 128);
+        UNIT_ASSERT_VALUES_EQUAL(server.Options().MaxFQueueSize, 16);
         for (int i = 0; i < 2; ++i) {
             UNIT_ASSERT(server.Start());
 
@@ -423,6 +425,52 @@ Y_UNIT_TEST_SUITE(THttpServerTest) {
         UNIT_ASSERT_VALUES_EQUAL(TTestRequest(primaryPort).Execute(), "ready");
         UNIT_ASSERT_VALUES_EQUAL(TTestRequest(additionalPort).Execute(), "ready");
         server.Stop();
+    }
+
+    Y_UNIT_TEST(ElasticOverloadReturns503WithDefaultFailQueue) {
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        TEchoServer callback("ok");
+        THttpServer server(&callback, THttpServer::TOptions(port).SetThreads(1).SetMaxQueueSize(1).EnableElasticQueues(true));
+        UNIT_ASSERT(server.Start());
+
+        const TNetworkAddress address("localhost", port);
+        TSocket pending(address, TDuration::Seconds(10));
+        pending.SetSocketTimeout(10);
+        TSocketOutput(pending).Write("POST / HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n");
+        TSocketInput pendingInput(pending);
+        UNIT_ASSERT_VALUES_EQUAL(pendingInput.ReadLine(), "HTTP/1.1 100 Continue");
+        UNIT_ASSERT(pendingInput.ReadLine().empty());
+
+        TSocket rejected(address, TDuration::Seconds(10));
+        rejected.SetSocketTimeout(10);
+        TSocketOutput(rejected).Write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        TSocketInput input(rejected);
+        THttpInput response(&input);
+        UNIT_ASSERT_STRING_CONTAINS(response.FirstLine(), " 503 ");
+        UNIT_ASSERT_VALUES_EQUAL(response.ReadAll(), "Service Unavailable\r\n");
+
+        TSocketOutput(pending).Write("x");
+        UNIT_ASSERT_VALUES_EQUAL(THttpInput(&pendingInput).ReadAll(), "x");
+    }
+
+    Y_UNIT_TEST(ZeroQueueLimits) {
+        TPortManager ports;
+        TEchoServer callback("ok");
+
+        THttpServer::TOptions options(ports.GetPort());
+        options.SetThreads(1).EnableElasticQueues(true);
+        options.MaxFQueueSize = 0;
+        UNIT_ASSERT_EXCEPTION(THttpServer(&callback, options).Start(), yexception);
+
+        options.SetMaxQueueSize();
+        auto mainWorkers = MakeSimpleShared<TThreadPool>(SystemThreadFactory());
+        auto failWorkers = MakeSimpleShared<TThreadPool>(SystemThreadFactory());
+        THttpServer server(&callback, mainWorkers, failWorkers, options);
+
+        UNIT_ASSERT(server.Start());
+        UNIT_ASSERT_VALUES_EQUAL(mainWorkers->GetMaxQueueSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(failWorkers->GetMaxQueueSize(), 0);
     }
 
     Y_UNIT_TEST(TestFailServer) {

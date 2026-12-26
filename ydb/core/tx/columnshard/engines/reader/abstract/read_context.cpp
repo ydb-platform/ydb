@@ -1,9 +1,12 @@
 #include "read_context.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/resource_pools/resource_pool_settings.h>
 #include <ydb/core/tx/columnshard/engines/reader/common_reader/constructor/resolver.h>
 #include <ydb/core/tx/conveyor_composite/usage/service.h>
+
+#include <utility>
 
 namespace NKikimr::NOlap::NReader {
 
@@ -45,6 +48,18 @@ TReadContext::TReadContext(const std::shared_ptr<IStoragesManager>& storagesMana
     if (ReadMetadata->HasResultSchema()) {
         Resolver = std::make_shared<NCommon::TIndexColumnResolver>(ReadMetadata->GetResultSchema()->GetIndexInfo());
     }
+}
+
+void TReadContext::AddPendingStats(NColumnShard::TScanStats&& stats) {
+    if (PendingStats) {
+        NKqp::MergeScanStats(*PendingStats, stats);
+    } else {
+        PendingStats.emplace(std::move(stats));
+    }
+}
+
+std::optional<NColumnShard::TScanStats> TReadContext::ExtractPendingStats() {
+    return std::exchange(PendingStats, std::nullopt);
 }
 
 }   // namespace NKikimr::NOlap::NReader

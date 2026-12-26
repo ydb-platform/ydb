@@ -64,7 +64,13 @@ class Session(BaseSession):
             _apis.TableService.StreamReadTable,
             settings=settings,
         )
-        return _utilities.AsyncResponseIterator(stream_it, _session_impl.wrap_read_table_response)
+        return _utilities.AsyncResponseIterator(
+            stream_it,
+            lambda response: _session_impl.wrap_read_table_response(
+                response,
+                self._state.type_mapping,
+            ),
+        )
 
     async def keep_alive(self, settings=None):  # pylint: disable=W0236
         return await super().keep_alive(settings)
@@ -173,8 +179,8 @@ class TableClient(BaseTableClient["AsyncDriver"]):
     def session(self):
         return Session(self._driver, self._table_client_settings)
 
-    async def bulk_upsert(self, *args, **kwargs):  # pylint: disable=W0236
-        return await super().bulk_upsert(*args, **kwargs)
+    async def bulk_upsert(self, table_path, rows, column_types=None, settings=None, *, model=None):  # pylint: disable=W0236
+        return await super().bulk_upsert(table_path, rows, column_types, settings, model=model)
 
     async def read_rows(self, *args, **kwargs):  # pylint: disable=W0236
         return await super().read_rows(*args, **kwargs)
@@ -200,7 +206,7 @@ class TableClient(BaseTableClient["AsyncDriver"]):
         )
         return _utilities.AsyncResponseIterator(
             response,
-            lambda resp: _wrap_scan_query_response(resp, self._table_client_settings),
+            lambda resp: _wrap_scan_query_response(resp, self._table_client_settings, self._type_mapping),
         )
 
     def _init_pool_if_needed(self) -> None:
@@ -640,7 +646,7 @@ class SessionPool:
 
         if self._active_count < self._size:
             self._logger.debug(
-                "Session pool is not large enough (active_count < size: %d < %d). " "will create a new session.",
+                "Session pool is not large enough (active_count < size: %d < %d). will create a new session.",
                 self._active_count,
                 self._size,
             )

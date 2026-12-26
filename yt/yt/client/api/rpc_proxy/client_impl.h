@@ -450,6 +450,9 @@ public:
     TFuture<TCellIdToConsistentStateMap> GetMasterConsistentState(
         const TGetMasterConsistentStateOptions& options) override;
 
+    TFuture<TSequoiaSnapshotCutoff> CaptureSequoiaSnapshotCutoff(
+        const TCaptureSequoiaSnapshotCutoffOptions& options) override;
+
     TFuture<void> ExitReadOnly(
         NHydra::TCellId cellId,
         const TExitReadOnlyOptions& options) override;

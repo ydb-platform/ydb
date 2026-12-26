@@ -234,7 +234,7 @@ std::unique_ptr<TOutputSerializer> CreateSerializer(const TDqChannelSettings& se
     if (settings.RowType->IsMulti()) {
         ui32 blockLengthIndex;
         TVector<const NKikimr::NMiniKQL::TBlockType*> items;
-        if (IsLegacyStructBlock(settings.RowType, blockLengthIndex, items) || IsMultiBlock(settings.RowType, blockLengthIndex, items)) {
+        if (IsMultiBlock(settings.RowType, blockLengthIndex, items)) {
 
             auto chunkSizeLimit = settings.ChunkSizeLimit;
             if (settings.ArrayBufferMinFillPercentage && *settings.ArrayBufferMinFillPercentage > 0) {
@@ -252,7 +252,9 @@ std::unique_ptr<TOutputSerializer> CreateSerializer(const TDqChannelSettings& se
             return std::make_unique<TWideSerializer<fast>>(buffer, settings.RowType, settings.TransportVersion, settings.PackerVersion, settings.DatumValidationMode, std::min(settings.MaxStoredBytes, settings.MaxChunkBytes), settings.BufferPageAllocSize);
         }
     } else {
-        return std::make_unique<TNarrowSerializer<fast>>(buffer, settings.RowType, settings.TransportVersion, settings.PackerVersion, settings.DatumValidationMode, std::min(settings.MaxStoredBytes, settings.MaxChunkBytes), settings.BufferPageAllocSize);
+        // Keep one block per chunk for metadata accounting, including legacy struct blocks.
+        const auto maxBytes = buffer->Info.UseBlockMetadataQuota ? 0 : std::min(settings.MaxStoredBytes, settings.MaxChunkBytes);
+        return std::make_unique<TNarrowSerializer<fast>>(buffer, settings.RowType, settings.TransportVersion, settings.PackerVersion, settings.DatumValidationMode, maxBytes, settings.BufferPageAllocSize);
     }
 }
 
@@ -271,7 +273,8 @@ std::unique_ptr<TOutputSerializer> ConvertToLocalSerializer(std::unique_ptr<TOut
     ui32 blockLengthIndex;
     TVector<const NKikimr::NMiniKQL::TBlockType*> items;
     auto rowType = serializer->RowType;
-    if (IsLegacyStructBlock(rowType, blockLengthIndex, items) || IsMultiBlock(rowType, blockLengthIndex, items)) {
+    // Struct blocks use Push(), which is only supported by the narrow serializer.
+    if (IsMultiBlock(rowType, blockLengthIndex, items)) {
         if (serializer->TransportVersion == NDqProto::EDataTransportVersion::DATA_TRANSPORT_UV_FAST_PICKLE_1_0
                 || serializer->TransportVersion == NDqProto::EDataTransportVersion::DATA_TRANSPORT_OOB_FAST_PICKLE_1_0) {
             return std::make_unique<TBlockSerializer<true>>(serializer->Buffer, rowType, serializer->TransportVersion, serializer->PackerVersion, serializer->DatumValidationMode, serializer->BufferPageAllocSize, Nothing());

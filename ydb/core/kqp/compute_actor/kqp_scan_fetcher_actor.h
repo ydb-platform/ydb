@@ -10,6 +10,7 @@
 
 #include <ydb/core/base/events.h>
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/kqp_resolve.h>
 #include <ydb/core/kqp/runtime/kqp_scan_data_meta.h>
 #include <ydb/core/protos/kqp.pb.h>
@@ -50,6 +51,8 @@ private:
             }
         };
     };
+    const TActorId ExecuterId;
+    const ui32 StageId;
     NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta Meta;
     const NMiniKQL::TScanDataMetaFull ScanDataMeta;
     const NYql::NDq::TComputeRuntimeSettings RuntimeSettings;
@@ -67,7 +70,8 @@ public:
         return NKikimrServices::TActivity::KQP_SCAN_FETCH_ACTOR;
     }
 
-    TKqpScanFetcherActor(const NKikimrKqp::TKqpSnapshot& snapshot, const NYql::NDq::TComputeRuntimeSettings& settings,
+    TKqpScanFetcherActor(const TActorId& executerId, ui32 stageId,
+        const NKikimrKqp::TKqpSnapshot& snapshot, const NYql::NDq::TComputeRuntimeSettings& settings,
         std::vector<NActors::TActorId>&& computeActors, const ui64 txId, const TMaybe<ui64> lockTxId, const ui32 lockNodeId,
         const TMaybe<NKikimrDataEvents::ELockMode> lockMode, const TString& databasePath,
         const std::optional<NScheduler::NHdrf::TFullPoolId>& schedulerPool,
@@ -130,6 +134,7 @@ private:
     bool SendGlobalFail(
         const NYql::NDqProto::EComputeState state, NYql::NDqProto::StatusIds::StatusCode statusCode, const NYql::TIssues& issues);
 
+    void SendCsScanStats();
     bool SendScanFinished();
 
     virtual std::unique_ptr<NKikimr::TEvDataShard::TEvKqpScan> BuildEvKqpScan(const ui32 scanId, const ui32 gen,
@@ -191,6 +196,7 @@ private:
     TShardsScanningPolicy ShardsScanningPolicy;
     TIntrusivePtr<TKqpCounters> Counters;
     TScannedDataStats Stats;
+    THolder<TEvKqp::TEvSendCsScanStats> PendingCsScanStats;
     TVector<NScheme::TTypeInfo> KeyColumnTypes;
     std::deque<std::pair<TEvKqpCompute::TEvScanData::TPtr, TInstant>> PendingScanData;
     std::deque<TShardState> PendingShards;

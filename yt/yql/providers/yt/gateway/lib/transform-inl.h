@@ -123,7 +123,7 @@ TCallableVisitFunc TGatewayTransformer<TExecContextPtr>::operator()(TInternName 
                 }
 
                 auto deliveryMode = ForceLocalTableContent_ ? ETableContentDeliveryMode::File : Settings_->TableContentDeliveryMode.Get(cluster).GetOrElse(ETableContentDeliveryMode::Native);
-                bool useSkiff = !useBlocks && !ForceDisableSkiff_ && Settings_->TableContentUseSkiff.Get(cluster).GetOrElse(DEFAULT_USE_SKIFF);
+                const bool useSkiff = !useBlocks && !ForceDisableSkiff_ && Settings_->TableContentUseSkiff.Get(cluster).GetOrElse(DEFAULT_USE_SKIFF);
                 const bool ensureOldTypesOnly = !useSkiff;
                 const ui64 maxChunksForNativeDelivery = Settings_->TableContentMaxChunksForNativeDelivery.Get().GetOrElse(1000ul);
                 const ui64 localDataSizeLimit = Settings_->_LocalTableContentLimit.Get().GetOrElse(DEFAULT_LOCAL_TABLE_CONTENT_LIMIT);
@@ -140,12 +140,8 @@ TCallableVisitFunc TGatewayTransformer<TExecContextPtr>::operator()(TInternName 
                     YQL_ENSURE(!useBlocks);
                     auto itemType = AS_TYPE(TListType, callable.GetType()->GetReturnType())->GetItemType();
                     TStructType* itemTypeStruct = AS_TYPE(TStructType, itemType);
-                    if (itemTypeStruct->GetMembersCount() == 0) {
-                        useSkiff = false; // TODO: YT-12235
-                    } else {
-                        for (ui32 index = 0; index < itemTypeStruct->GetMembersCount(); ++index) {
-                            structColumns.emplace(itemTypeStruct->GetMemberName(index), index);
-                        }
+                    for (ui32 index = 0; index < itemTypeStruct->GetMembersCount(); ++index) {
+                        structColumns.emplace(itemTypeStruct->GetMemberName(index), index);
                     }
                 }
                 downloaderOptions.StructColumns = structColumns;

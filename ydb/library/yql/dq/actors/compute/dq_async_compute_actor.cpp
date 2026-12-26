@@ -96,6 +96,7 @@ public:
         TDqTaskRunnerMemoryLimits limits;
         limits.ChannelBufferSize = MemoryLimits.ChannelBufferSize;
         limits.OutputChunkMaxSize = GetDqExecutionSettings().FlowControl.MaxOutputChunkSize;
+        limits.EnableArrowQuotedAllocator = MemoryLimits.EnableArrowQuotedAllocator;
 
         for (auto& [_, source]: SourcesMap) {
             source.TaskRunnerActor = TaskRunnerActor;

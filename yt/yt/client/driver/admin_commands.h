@@ -48,6 +48,20 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+class TCaptureSequoiaSnapshotCutoffCommand
+    : public TTypedCommand<NApi::TCaptureSequoiaSnapshotCutoffOptions>
+{
+public:
+    REGISTER_YSON_STRUCT_LITE(TCaptureSequoiaSnapshotCutoffCommand);
+
+    static void Register(TRegistrar registrar);
+
+private:
+    void DoExecute(ICommandContextPtr context) override;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TExitReadOnlyCommand
     : public TTypedCommand<NApi::TExitReadOnlyOptions>
 {

@@ -1,5 +1,6 @@
 #pragma once
 #include <ydb/core/formats/arrow/accessor/plain/accessor.h>
+#include <ydb/core/kqp/common/stats/cs_scan_stats.h>
 #include <ydb/core/tx/columnshard/engines/reader/common_reader/iterator/constructor.h>
 #include <ydb/core/tx/columnshard/engines/reader/trivial_reader/iterator/source.h>
 
@@ -31,18 +32,28 @@ private:
     // sorted scans require every implementation to emit rows ordered by the sys view PK
     virtual std::shared_ptr<arrow::Array> BuildArrayAccessor(const ui64 columnId, const ui32 recordsCount) const = 0;
 
-    virtual void DoAssembleColumns(const std::shared_ptr<NReader::NCommon::TColumnsSet>& columns, const bool /*sequential*/) override {
+    void DoAssembleColumns(
+        const std::shared_ptr<NReader::NCommon::TColumnsSet>& columns, bool, NColumnShard::TAssembleDetails* assemblerStats) override {
         const ui32 recordsCount = GetRecordsCount();
         for (auto&& i : columns->GetColumnIds()) {
+            std::shared_ptr<arrow::Array> array;
             if (i == (ui64)IIndexInfo::ESpecialColumn::PLAN_STEP || i == (ui64)IIndexInfo::ESpecialColumn::TX_ID ||
                 i == (ui64)IIndexInfo::ESpecialColumn::WRITE_ID) {
-                MutableStageData().MutableTable().AddVerified(
-                    i, std::make_shared<NArrow::NAccessor::TTrivialArray>(NArrow::TThreadSimpleArraysCache::GetConst(arrow::uint64(),
-                           std::make_shared<arrow::UInt64Scalar>(0), recordsCount)), true);
+                array = NArrow::TThreadSimpleArraysCache::GetConst(arrow::uint64(), std::make_shared<arrow::UInt64Scalar>(0), recordsCount);
             } else {
-                MutableStageData().MutableTable().AddVerified(
-                    i, std::make_shared<NArrow::NAccessor::TTrivialArray>(BuildArrayAccessor(i, recordsCount)), true);
+                array = BuildArrayAccessor(i, recordsCount);
             }
+            auto accessor = std::make_shared<NArrow::NAccessor::TTrivialArray>(array);
+            if (assemblerStats) {
+                auto& info = *assemblerStats->AddColumns();
+                info.SetColumnId(i);
+                if (const auto loader = SourceSchema->GetColumnLoaderOptional(i)) {
+                    info.SetEncoding(loader->GetAccessorConstructor()->GetClassName());
+                }
+                NKqp::SetSingleMeasurement(*info.MutableInputBytes(), 0);
+                NKqp::SetSingleMeasurement(*info.MutableOutputBytes(), accessor->GetRawSizeVerified());
+            }
+            MutableStageData().MutableTable().AddVerified(i, std::move(accessor), true);
         }
     }
 

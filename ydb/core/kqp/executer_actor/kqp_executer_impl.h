@@ -964,6 +964,13 @@ protected:
         }
     }
 
+    void HandleCsScanStats(TEvKqp::TEvSendCsScanStats::TPtr& ev) {
+        auto& record = ev->Get()->Record;
+        if (record.HasStageId() && record.HasStats()) {
+            Stats->AddCsScanStats(record.GetStageId(), std::move(*record.MutableStats()));
+        }
+    }
+
     void HandleHttpInfo(NMon::TEvHttpInfo::TPtr& ev) {
 
         TStringStream str;
@@ -1028,8 +1035,8 @@ protected:
                     TABLEBODY() {
                         for (const auto& [stageId, stageStat] : Stats->StageStats) {
                             TABLER() {
-                                TABLED() {str << stageId.TxId;}
-                                TABLED() {str << stageId.StageId;}
+                                TABLED() {str << stageStat.StageId.TxId;}
+                                TABLED() {str << stageId;}
                                 TABLED() {str << stageStat.Task2Index.size();}
                                 TABLED() {str << stageStat.FinishedCount;}
                                 TABLED() {str << stageStat.IsDeadlocked(60'000'000);}

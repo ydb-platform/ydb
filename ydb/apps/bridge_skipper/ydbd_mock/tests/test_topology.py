@@ -186,6 +186,7 @@ class SerializationTest(unittest.TestCase):
         self.assertEqual(again.endpoint_map(), t.endpoint_map())
         self.assertEqual(again.timings.promote_delay, 0.1)
         self.assertEqual(again.policies.admin_token, "t")
+        self.assertIs(again.policies.auto_blame_dead_piles, False)
 
     def test_save_and_load(self):
         with tempfile.TemporaryDirectory() as d:

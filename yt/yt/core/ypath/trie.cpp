@@ -29,7 +29,7 @@ static const TStringBuf OutlierSentinel = OutlierString;
 std::vector<TStringBuf> TokenizeTriePath(const TYPath &path Y_LIFETIME_BOUND)
 {
     std::vector<TStringBuf> tokenizedPath;
-    TTokenizerWithoutLiteralValues tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     tokenizer.Expect(ETokenType::StartOfStream);
     tokenizer.Advance();
 

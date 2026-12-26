@@ -144,8 +144,7 @@ EDqFillLevel TLocalBuffer::GetFillLevel() const {
 
 TLocalBuffer::~TLocalBuffer() {
     if (QuotaManager) {
-        // InflightBytes are always allocated in the QuotaManager, release quota for the chunks which were never popped
-        QuotaManager->FreeQuota(InflightBytes.load());
+        QuotaManager->FreeQuota(InflightQuotaBytes);
     }
     *Registry->LocalBufferInflightBytes -= InflightBytes.load();
     Registry->DeleteLocalBufferInfo(Info);
@@ -171,6 +170,19 @@ void TLocalBuffer::Push(TDataChunk&& data) {
     }
 }
 
+// Under Mutex. Count the reservation even before the peer supplies a quota manager.
+bool TLocalBuffer::ReserveInflight(ui64 bytes) {
+    const auto quota = Info.QuotaBytes(bytes);
+    if (QuotaManager && !QuotaManager->AllocateQuota(quota, /* isOptional = */ false)) {
+        AbortChannelByMemoryLimit(quota);
+        return false;
+    }
+    InflightQuotaBytes += quota;
+    InflightBytes += bytes;
+    *Registry->LocalBufferInflightBytes += bytes;
+    return true;
+}
+
 void TLocalBuffer::PushDataChunk(TDataChunk&& data) {
     std::lock_guard lock(Mutex);
 
@@ -186,34 +198,20 @@ void TLocalBuffer::PushDataChunk(TDataChunk&& data) {
     RefreshMemoryPressure();
     auto maxInflightBytes = GetMaxInflightBytes();
 
-    if (Storage) {
-        if ((SpilledBytes.load() > 0) || InflightBytes.load() >= maxInflightBytes) {
-            // if there is something spilled and not loaded yet, continue to spill to avoid reordering
-            SpilledChunkBytes.push(data.Bytes);
-            SpilledBytes += data.Bytes;
-            Storage->Put(++HeadBlobId, DataToBuffer(std::move(data)));
-            // and always report soft/hard limit even if we have small inflight
-            fillLevel = Storage->IsFull() ? EDqFillLevel::HardLimit : EDqFillLevel::SoftLimit;
-        } else {
-            // allocate quota before the chunk is counted as inflight to keep InflightBytes always allocated
-            if (QuotaManager && !QuotaManager->AllocateQuota(data.Bytes, /* isOptional = */ false)) {
-                AbortChannelByMemoryLimit(data.Bytes);
-                return;
-            }
-            InflightBytes += data.Bytes;
-            *Registry->LocalBufferInflightBytes += data.Bytes;
-            Queue.push(std::move(data));
-            fillLevel = InflightBytes.load() >= maxInflightBytes ? EDqFillLevel::SoftLimit : EDqFillLevel::NoLimit;
-        }
+    if (Storage && (SpilledBytes.load() > 0 || InflightBytes.load() >= maxInflightBytes)) {
+        // Continue spilling until earlier chunks have been loaded to preserve order.
+        SpilledChunkBytes.push(data.Bytes);
+        SpilledBytes += data.Bytes;
+        Storage->Put(++HeadBlobId, DataToBuffer(std::move(data)));
+        fillLevel = Storage->IsFull() ? EDqFillLevel::HardLimit : EDqFillLevel::SoftLimit;
     } else {
-        if (QuotaManager && !QuotaManager->AllocateQuota(data.Bytes, /* isOptional = */ false)) {
-            AbortChannelByMemoryLimit(data.Bytes);
+        if (!ReserveInflight(data.Bytes)) {
             return;
         }
-        InflightBytes += data.Bytes;
-        *Registry->LocalBufferInflightBytes += data.Bytes;
         Queue.push(std::move(data));
-        fillLevel = InflightBytes.load() >= maxInflightBytes ? EDqFillLevel::HardLimit : EDqFillLevel::NoLimit;
+        fillLevel = InflightBytes.load() >= maxInflightBytes
+            ? (Storage ? EDqFillLevel::SoftLimit : EDqFillLevel::HardLimit)
+            : EDqFillLevel::NoLimit;
     }
 
     if (FillLevel != fillLevel) {
@@ -270,8 +268,10 @@ bool TLocalBuffer::Pop(TDataChunk& data) {
     data = std::move(Queue.front());
     Queue.pop();
 
+    const auto quota = Info.QuotaBytes(data.Bytes);
+    InflightQuotaBytes -= quota;
     if (QuotaManager) {
-        QuotaManager->FreeQuota(data.Bytes);
+        QuotaManager->FreeQuota(quota);
     }
 
     if (PopStats.CollectBasic()) {
@@ -303,13 +303,10 @@ bool TLocalBuffer::Pop(TDataChunk& data) {
             auto bytes = SpilledChunkBytes.front();
             // quota for a spilled chunk is allocated as soon as it is counted as inflight (and released on pop),
             // no matter whether it is loaded right here or via LoadingQueue
-            if (QuotaManager && !QuotaManager->AllocateQuota(bytes, /* isOptional = */ false)) {
-                AbortChannelByMemoryLimit(bytes);
+            if (!ReserveInflight(bytes)) {
                 break;
             }
             SpilledChunkBytes.pop();
-            InflightBytes += bytes;
-            *Registry->LocalBufferInflightBytes += bytes;
             Y_ENSURE(TailBlobId < HeadBlobId);
 
             TLoadingInfo info(++TailBlobId, bytes);
@@ -496,8 +493,7 @@ TOutputDescriptor::~TOutputDescriptor() {
     }
     if (IsQuotaAssigned()) {
         // no concurrency here, all TOutputItems hold a reference to the descriptor and are already destroyed
-        auto waitQueueBytes = WaitQueueBytes.load();
-        FreeQuota(waitQueueBytes - std::min(waitQueueBytes, UnquotedWaitBytes));
+        QuotaManager->FreeQuota(WaitQueueQuotaBytes);
     }
 }
 
@@ -911,7 +907,7 @@ void TOutputDescriptor::StorageWakeupHandler(TNodeState* nodeState, std::shared_
 
 TOutputItem::~TOutputItem() {
     if (IsQuoted && Data.Bytes) {
-        Descriptor->FreeQuota(Data.Bytes);
+        Descriptor->FreeChunkQuota(Data.Bytes);
     }
 }
 
@@ -969,8 +965,7 @@ void TOutputBuffer::ExportPopStats(TDqAsyncStats& stats) {
 
 TInputDescriptor::~TInputDescriptor() {
     if (QuotaManager) {
-        // QueueBytes are always allocated in the QuotaManager, release quota for the chunks which were never popped
-        QuotaManager->FreeQuota(QueueBytes.load());
+        QuotaManager->FreeQuota(GetQueueQuotaBytes());
     }
     *InputBufferInflightBytes -= InflightBytes.load();
 }
@@ -1030,8 +1025,9 @@ bool TInputDescriptor::PushDataChunk(TDataChunk&& data) {
 
     RefreshMemoryPressure();
 
-    if (QuotaManager && !QuotaManager->AllocateQuota(data.Bytes, /* isOptional = */ false)) {
-        AbortChannelByMemoryLimit(data.Bytes);
+    const auto quota = Info.QuotaBytes(data.Bytes);
+    if (QuotaManager && !QuotaManager->AllocateQuota(quota, /* isOptional = */ false)) {
+        AbortChannelByMemoryLimit(quota);
         return false;
     }
 
@@ -1044,11 +1040,13 @@ bool TInputDescriptor::PushDataChunk(TDataChunk&& data) {
             std::queue<TInputItem> tmpQueue;
             Queue.swap(tmpQueue);
             QueueSize.store(0);
+            const auto quotaBytes = GetQueueQuotaBytes() + quota;
+            QueueBlockQuotaBytes = 0;
             auto queueBytes = QueueBytes.exchange(0) + data.Bytes;
 
             PopStats.Bytes += queueBytes;
             if (QuotaManager) {
-                QuotaManager->FreeQuota(queueBytes);
+                QuotaManager->FreeQuota(quotaBytes);
             }
             InflightBytes -= queueBytes;
             *InputBufferInflightBytes -= queueBytes;
@@ -1058,6 +1056,7 @@ bool TInputDescriptor::PushDataChunk(TDataChunk&& data) {
         }
     }
 
+    QueueBlockQuotaBytes += TChannelFullInfo::BlockQuotaBytes(data.Bytes);
     QueueBytes += data.Bytes;
     QueueSize++;
     Queue.emplace(std::move(data));
@@ -1104,6 +1103,7 @@ bool TInputDescriptor::PopDataChunk(TDataChunk& data) {
         PopStats.Bytes += data.Bytes;
         Queue.pop();
         QueueSize--;
+        QueueBlockQuotaBytes -= TChannelFullInfo::BlockQuotaBytes(data.Bytes);
         QueueBytes -= data.Bytes;
         if (data.Finished) {
             Finishing.store(true);
@@ -1111,7 +1111,7 @@ bool TInputDescriptor::PopDataChunk(TDataChunk& data) {
         InflightBytes -= data.Bytes;
         *InputBufferInflightBytes -= data.Bytes;
         if (QuotaManager) {
-            QuotaManager->FreeQuota(data.Bytes);
+            QuotaManager->FreeQuota(Info.QuotaBytes(data.Bytes));
         }
         return true;
     }
@@ -1124,10 +1124,12 @@ bool TInputDescriptor::EarlyFinish() {
             std::queue<TInputItem> tmpQueue;
             Queue.swap(tmpQueue);
             QueueSize.store(0);
+            const auto quotaBytes = GetQueueQuotaBytes();
+            QueueBlockQuotaBytes = 0;
             auto queueBytes = QueueBytes.exchange(0);
             PopStats.Bytes += queueBytes;
             if (QuotaManager) {
-                QuotaManager->FreeQuota(queueBytes);
+                QuotaManager->FreeQuota(quotaBytes);
             }
             InflightBytes -= queueBytes;
             *InputBufferInflightBytes -= queueBytes;
@@ -1227,10 +1229,13 @@ std::shared_ptr<TLocalBuffer> TLocalBufferRegistry::GetOrCreateLocalBuffer(const
                 result->Info.DstStageId = info.DstStageId;
             }
             // Planner-local producers can push without a quota manager before the consumer binds.
-            // Account their queued data before publishing the manager: Pop and the destructor
-            // release every inflight byte through it, including chunks already being loaded.
+            // Include pending reloads. The executor can create an empty buffer before
+            // the producer supplies the row type.
             if (!result->QuotaManager && quotaManager) {
-                const auto bytes = result->InflightBytes.load();
+                if (!result->InflightBytes.load()) {
+                    result->Info.UseBlockMetadataQuota = info.UseBlockMetadataQuota;
+                }
+                const auto bytes = result->InflightQuotaBytes;
                 if (!bytes || quotaManager->AllocateQuota(bytes, /* isOptional = */ false)) {
                     result->QuotaManager = std::move(quotaManager);
                 } else if (!result->Aborted.exchange(true)) {
@@ -1288,8 +1293,8 @@ void TNodeState::PushDataChunk(TDataChunk&& data, std::shared_ptr<TOutputDescrip
 
     // hot path is lock free, the chunk is not tracked by the quota if QuotaManager is not assigned yet
     bool quoted = descriptor->IsQuotaAssigned();
-    if (quoted && !descriptor->AllocateQuota(bytes)) {
-        descriptor->AbortChannelByMemoryLimit(bytes);
+    if (quoted && !descriptor->AllocateChunkQuota(bytes)) {
+        descriptor->AbortChannelByMemoryLimit(descriptor->Info.QuotaBytes(bytes));
         return;
     }
 
@@ -1301,14 +1306,14 @@ void TNodeState::PushDataChunk(TDataChunk&& data, std::shared_ptr<TOutputDescrip
         if (descriptor->Aborted.load()) {
             // never to be sent, see DrainAbortedWaiter
             if (quoted) {
-                descriptor->FreeQuota(bytes);
+                descriptor->FreeChunkQuota(bytes);
             }
             return;
         }
         if (!descriptor->WaitQueue.empty()) {
 
             if (!descriptor->PrepareWaitQuota(quoted, bytes)) {
-                descriptor->AbortChannelByMemoryLimit(bytes);
+                descriptor->AbortChannelByMemoryLimit(descriptor->Info.QuotaBytes(bytes));
                 return;
             }
 
@@ -1370,13 +1375,13 @@ void TNodeState::PushDataChunk(TDataChunk&& data, std::shared_ptr<TOutputDescrip
     // left WaitersQueue for good in SendFromWaiters, or will do so there, see DrainAbortedWaiter
     if (descriptor->Aborted.load()) {
         if (quoted) {
-            descriptor->FreeQuota(bytes);
+            descriptor->FreeChunkQuota(bytes);
         }
         return;
     }
 
     if (!descriptor->PrepareWaitQuota(quoted, bytes)) {
-        descriptor->AbortChannelByMemoryLimit(bytes);
+        descriptor->AbortChannelByMemoryLimit(descriptor->Info.QuotaBytes(bytes));
         return;
     }
 
@@ -1939,20 +1944,20 @@ void TNodeState::SendFromWaiters(std::shared_ptr<TOutputDescriptor> waiter) {
                 bytes = data.Bytes;
 
                 // unquoted chunks always precede quoted ones in the WaitQueue, see TOutputDescriptor::PrepareWaitQuota
-                bool quoted = true;
-                if (waiter->UnquotedWaitBytes) {
-                    quoted = false;
+                const bool quoted = !waiter->UnquotedWaitBytes;
+                // built off Mutex, the WaitQueueMutex held keeps the rest of the channel behind this chunk meanwhile
+                auto ev = BuildDataEvent(data, *waiter);
+                auto item = std::make_shared<TOutputItem>(std::move(data), waiter, quoted);
+                if (!quoted) {
                     Y_DEBUG_ABORT_UNLESS(waiter->UnquotedWaitBytes >= bytes,
                         "UnquotedWaitBytes underflow: %" PRIu64 " < %" PRIu64, waiter->UnquotedWaitBytes, bytes);
                     // clamped on purpose: an underflow here would make UnquotedWaitBytes wrap and every
                     // subsequent chunk of the descriptor would be treated as unquoted, leaking the quota
                     waiter->UnquotedWaitBytes -= std::min(waiter->UnquotedWaitBytes, bytes);
+                } else if (bytes) {
+                    waiter->WaitQueueQuotaBytes -= waiter->Info.QuotaBytes(bytes);
                 }
-
-                waiter->AddPopChunk(data.Bytes, data.Rows);
-                // built off Mutex, the WaitQueueMutex held keeps the rest of the channel behind this chunk meanwhile
-                auto ev = BuildDataEvent(data, *waiter);
-                auto item = std::make_shared<TOutputItem>(std::move(data), waiter, quoted);
+                waiter->AddPopChunk(bytes, item->Data.Rows);
                 waiter->WaitQueue.pop();
                 waiter->WaitQueueBytes -= bytes;
                 OnWaiterDequeued();
@@ -2011,12 +2016,12 @@ void TNodeState::DrainAbortedWaiter(const std::shared_ptr<TOutputDescriptor>& de
         drained.swap(descriptor->WaitQueue);
         bytes = descriptor->WaitQueueBytes.exchange(0);
         size = descriptor->WaitQueueSize.exchange(0);
-        quotedBytes = bytes - std::min(bytes, descriptor->UnquotedWaitBytes);
+        quotedBytes = std::exchange(descriptor->WaitQueueQuotaBytes, 0);
         descriptor->UnquotedWaitBytes = 0;
     }
     // a quoted chunk means the QuotaManager is assigned, see TOutputDescriptor::PrepareWaitQuota
     if (quotedBytes) {
-        descriptor->FreeQuota(quotedBytes);
+        descriptor->GetQuotaManager()->FreeQuota(quotedBytes);
     }
     WaiterBytes -= bytes;
     WaiterMessages -= size;
@@ -2324,7 +2329,7 @@ std::shared_ptr<TOutputDescriptor> TNodeState::GetOrCreateOutputDescriptor(const
             result->IsBound = true;
             result->Info.SrcStageId = info.SrcStageId;
             result->Info.DstStageId = info.DstStageId;
-            result->SetQuotaManager(std::move(quotaManager));
+            result->SetQuotaManager(std::move(quotaManager), info.UseBlockMetadataQuota);
             ActorSystem->Send(result->Info.OutputActorId, NActors::NewEvent<TEvDqCompute::TEvResumeExecution>(EResumeSource::CAWakeupCallback));
         }
         return result;
@@ -2363,10 +2368,12 @@ std::shared_ptr<TInputDescriptor> TNodeState::GetOrCreateInputDescriptor(const T
             result->Info.SrcStageId = info.SrcStageId;
             result->Info.DstStageId = info.DstStageId;
             if (result->QuotaManager) {
-                result->QuotaManager->FreeQuota(result->QueueBytes);
+                result->QuotaManager->FreeQuota(result->GetQueueQuotaBytes());
             }
-            if (quotaManager && !quotaManager->AllocateQuota(result->QueueBytes, /* isOptional = */ false)) {
-                result->AbortChannelByMemoryLimit(result->QueueBytes, quotaManager);
+            result->Info.UseBlockMetadataQuota = info.UseBlockMetadataQuota;
+            const auto quotaBytes = result->GetQueueQuotaBytes();
+            if (quotaManager && !quotaManager->AllocateQuota(quotaBytes, /* isOptional = */ false)) {
+                result->AbortChannelByMemoryLimit(quotaBytes, quotaManager);
                 quotaManager = nullptr;
             }
             result->QuotaManager = quotaManager;
@@ -2920,12 +2927,12 @@ std::shared_ptr<IChannelBuffer> TDqChannelService::GetLocalBuffer(const TChannel
 // unbinded channels
 
 IDqOutputChannel::TPtr TDqChannelService::GetOutputChannel(const TDqChannelSettings& settings) {
-    auto buffer = GetUnboundBuffer(TChannelFullInfo(settings.ChannelId, {}, {}, settings.SrcStageId, settings.DstStageId, settings.Level));
+    auto buffer = GetUnboundBuffer(TChannelFullInfo(settings));
     return new TFastDqOutputChannel(Self, settings, buffer, false);
 }
 
 IDqInputChannel::TPtr TDqChannelService::GetInputChannel(const TDqChannelSettings& settings) {
-    auto buffer = GetUnboundBuffer(TChannelFullInfo(settings.ChannelId, {}, {}, settings.SrcStageId, settings.DstStageId, settings.Level));
+    auto buffer = GetUnboundBuffer(TChannelFullInfo(settings));
     return new TFastDqInputChannel(Self, settings, buffer);
 }
 

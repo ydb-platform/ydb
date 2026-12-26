@@ -6,6 +6,8 @@
 
 #include <yt/yt/client/chaos_client/public.h>
 
+#include <yt/yt/client/transaction_client/public.h>
+
 namespace NYT::NApi {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -31,6 +33,13 @@ struct TBuildMasterSnapshotsOptions
 };
 
 struct TGetMasterConsistentStateOptions
+    : public TTimeoutOptions
+{
+    //! Defaults to a cutoff selected by the primary master.
+    std::optional<NHydra::TCausalTime> CausalTime;
+};
+
+struct TCaptureSequoiaSnapshotCutoffOptions
     : public TTimeoutOptions
 { };
 
@@ -173,6 +182,12 @@ struct TMasterConsistentState
 using TCellIdToSnapshotIdMap = THashMap<NHydra::TCellId, int>;
 using TCellIdToConsistentStateMap = THashMap<NHydra::TCellId, TMasterConsistentState>;
 
+struct TSequoiaSnapshotCutoff
+{
+    NHydra::TCausalTime MasterCausalTime;
+    NTransactionClient::TTimestamp GroundTimestamp;
+};
+
 struct TAddMaintenanceOptions
     : public TTimeoutOptions
 { };
@@ -244,6 +259,9 @@ struct IAdminClient
 
     virtual TFuture<TCellIdToConsistentStateMap> GetMasterConsistentState(
         const TGetMasterConsistentStateOptions& options = {}) = 0;
+
+    virtual TFuture<TSequoiaSnapshotCutoff> CaptureSequoiaSnapshotCutoff(
+        const TCaptureSequoiaSnapshotCutoffOptions& options = {}) = 0;
 
     virtual TFuture<void> ExitReadOnly(
         NHydra::TCellId cellId,

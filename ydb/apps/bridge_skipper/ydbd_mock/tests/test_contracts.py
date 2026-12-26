@@ -10,6 +10,41 @@ from ydb.apps.bridge_skipper.ydbd_mock.lib.testkit import LiveCluster, tiny_timi
 from ydb.public.api.protos.draft import ydb_bridge_pb2 as B
 
 
+class WaitUntilTest(unittest.IsolatedAsyncioTestCase):
+    async def test_cancels_stalled_predicate(self):
+        cancelled = asyncio.Event()
+
+        async def stalled():
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        with self.assertRaisesRegex(AssertionError, "timed out waiting for rejoin"):
+            await asyncio.wait_for(wait_until(stalled, timeout=0.05, message="rejoin"), timeout=2)
+        self.assertTrue(cancelled.is_set())
+
+    async def test_limits_poll_interval(self):
+        with self.assertRaisesRegex(AssertionError, "timed out waiting for condition"):
+            await asyncio.wait_for(wait_until(lambda: False, timeout=0.05, step=10), timeout=2)
+
+    async def test_preserves_predicate_timeout(self):
+        async def failed():
+            raise TimeoutError("RPC deadline")
+
+        with self.assertRaisesRegex(TimeoutError, "RPC deadline"):
+            await wait_until(failed)
+
+    async def test_retries_until_success(self):
+        results = iter([False, True])
+
+        async def ready():
+            return next(results)
+
+        await wait_until(ready, step=0)
+
+
 class WireContractsTest(unittest.IsolatedAsyncioTestCase):
     async def make(self, initial=None):
         c = LiveCluster(pile_names=["a", "b", ""], initial=initial,

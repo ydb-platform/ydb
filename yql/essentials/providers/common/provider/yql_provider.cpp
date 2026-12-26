@@ -1524,6 +1524,13 @@ double GetDataReplicationFactor(double factor, const TExprNode* node, const TExp
                 factor *= 5.0;
             }
         }
+    } else if (TCoBlockMapJoinCore::Match(node)) {
+        const TCoBlockMapJoinCore join(node);
+        const auto index = join.RightInput().Maybe<TCoBlockMapJoinIndex>();
+        const bool any = index && HasSetting(index.Cast().Options().Ref(), "any");
+        if (!any && !join.JoinKind().Ref().IsAtom({"LeftSemi", "LeftOnly"})) {
+            factor *= 5.0;
+        }
     } else if (TCoSwitch::Match(node)) {
         double switchFactor = 0.0;
         for (size_t i = 3; i < node->ChildrenSize(); i += 2) {

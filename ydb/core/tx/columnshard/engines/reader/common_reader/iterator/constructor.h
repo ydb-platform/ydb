@@ -105,7 +105,7 @@ public:
     private:
         TReadActionsCollection ReadActions;
         const THashMap<ui32, std::shared_ptr<IKernelFetchLogic>> Fetchers;
-        const TFetchingScriptCursor Cursor;
+        TFetchingScriptCursor Cursor;
         const TString TaskCustomer;
 
     public:
@@ -122,12 +122,12 @@ public:
     };
 
     TColumnsFetcherTask(TReadActionsCollection&& actions, const THashMap<ui32, std::shared_ptr<IKernelFetchLogic>>& fetchers,
-        std::unique_ptr<TDataSourceLease> sourceLease, const TFetchingScriptCursor& cursor, const TString& taskCustomer,
+        std::unique_ptr<TDataSourceLease> sourceLease, TFetchingScriptCursor&& cursor, const TString& taskCustomer,
         const TString& externalTaskId = "")
         : TBase(actions, taskCustomer, externalTaskId)
         , SourceLease(std::move(sourceLease))
         , DataFetchers(fetchers)
-        , Cursor(cursor)
+        , Cursor(std::move(cursor))
         , Guard(SourceLease->GetSource().GetContext()->GetCommonContext()->GetCounters().GetFetchBlobsGuard())
     {
         FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, SourceLease->GetSource().AddEvent("scf"));
@@ -149,7 +149,7 @@ public:
     class TStartJob: public IAsyncJob {
     private:
         const std::vector<std::shared_ptr<IBlobsReadingAction>> ReadActions;
-        const TFetchingScriptCursor Step;
+        TFetchingScriptCursor Step;
         const TString TaskCustomer;
 
     public:
@@ -165,7 +165,7 @@ public:
     };
 
     TBlobsFetcherTask(const std::vector<std::shared_ptr<IBlobsReadingAction>>& readActions, std::unique_ptr<TDataSourceLease> sourceLease,
-        const TFetchingScriptCursor& step, const TString& taskCustomer);
+        TFetchingScriptCursor&& step, const TString& taskCustomer);
 };
 
 }   // namespace NKikimr::NOlap::NReader::NCommon

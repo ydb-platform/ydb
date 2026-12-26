@@ -1,9 +1,9 @@
 #pragma once
 
-#include "step_details.h"
 #include "sub_columns.h"
 
 #include <ydb/core/kqp/common/events/scan_stats.h>
+#include <ydb/core/protos/cs_scan_stats.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/tx/columnshard/counters/duplicate_filtering.h>
 #include <ydb/core/tx/columnshard/counters/thread_safe_value.h>
@@ -16,10 +16,9 @@
 
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
-#include <list>
+#include <bitset>
 #include <memory>
 #include <optional>
-#include <variant>
 #include <vector>
 
 namespace NKikimr::NArrow::NSSA::NGraph::NExecution {
@@ -302,57 +301,26 @@ public:
     }
 };
 
-struct TStepMeasurementCounters {
-    ui64 Sum = 0;
-    ui64 Count = 0;
-};
+class TMetastepCounters {
+    TScanStats Stats;
+    std::bitset<EMetastepKind_ARRAYSIZE> EnteredMetasteps;
+    TDuration ActiveTimeReduction = TDuration::Zero();
 
-struct TStepStatisticsCounters {
-    ui64 Calls = 0;
-    TDuration ActiveTime;
-    TDuration WaitTime;
-    TStepMeasurementCounters InputRows;
-    TStepMeasurementCounters OutputRows;
-    TStepMeasurementCounters InputBytes;
-    TStepMeasurementCounters OutputBytes;
-    TStepMeasurementCounters ReadBytes;
-};
+    TMetastep& GetMetastep(EMetastepKind kind);
 
-struct TStepCounters {
-    TString Name;
-    TStepStatisticsCounters Statistics;
-    TStepDetails Details;
+public:
+    // Exclude work already recorded by the nested cursor from the next AddStepExecution.
+    void ReduceActiveTime(TDuration duration) {
+        ActiveTimeReduction += duration;
+    }
+
+    void AddStepExecution(EMetastepKind kind, const TStep& description, TDuration activeTime);
+    void AddStepWait(EMetastepKind kind, TStringBuf name, TDuration waitTime);
+    void AddStepDetails(EMetastepKind kind, const TStep& description);
+    std::optional<TScanStats> TakeStepStats(std::optional<TScanStats> pending = std::nullopt);
 };
 
 class TConcreteScanCounters: public TScanCounters {
-    using TStepList = std::list<TStepCounters>;
-    std::shared_ptr<TThreadSafeValue<TStepList>> FetchingStepCounters = std::make_shared<TThreadSafeValue<TStepList>>();
-
-public:
-    class TStepHandle {
-        friend class TConcreteScanCounters;
-
-        TStepList::iterator Position;
-
-        explicit TStepHandle(TStepList::iterator position)
-            : Position(position)
-        {
-        }
-    };
-
-    std::vector<TStepHandle> RegisterSteps(const std::vector<TStepDescription>& descriptions) const;
-    void RecordStepExecution(TStepHandle handle, TDuration activeTime, std::optional<ui64> inputRows = {}, std::optional<ui64> outputRows = {},
-        std::optional<ui64> inputBytes = {}, std::optional<ui64> outputBytes = {}) const;
-    void AddStepWait(TStepHandle handle, TDuration waitTime) const;
-    void AddStepReadBytes(TStepHandle handle, ui64 readBytes) const;
-    std::vector<TStepCounters> GetStepStats() const;
-
-    template <class TDetails, class TCallback>
-    void UpdateStepDetails(TStepHandle handle, TCallback&& callback) const {
-        auto lock = FetchingStepCounters->WriteGuard();
-        callback(std::get<TDetails>(handle.Position->Details));
-    }
-
 public:
     struct TPerStepAtomicCounters {
         std::shared_ptr<TAtomicCounter> ExecutionDurationMicroSeconds =

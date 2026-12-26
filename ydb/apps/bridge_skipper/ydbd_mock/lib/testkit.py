@@ -6,7 +6,6 @@ mock itself.
 import asyncio
 import json
 import os
-import time
 import typing
 
 import aiohttp
@@ -30,14 +29,23 @@ def tiny_timings(**over) -> Timings:
 
 
 async def wait_until(predicate, timeout: float = 5.0, step: float = 0.02, message: str = "condition") -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        result = predicate()
-        if asyncio.iscoroutine(result):
-            result = await result
-        if result:
-            return
-        await asyncio.sleep(step)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    budget = asyncio.timeout_at(deadline)
+    try:
+        async with budget:
+            while loop.time() < deadline:
+                result = predicate()
+                if asyncio.iscoroutine(result):
+                    result = await result
+                if loop.time() >= deadline:
+                    break
+                if result:
+                    return
+                await asyncio.sleep(step)
+    except TimeoutError:
+        if not budget.expired():
+            raise  # The predicate itself timed out.
     raise AssertionError("timed out waiting for %s" % message)
 
 

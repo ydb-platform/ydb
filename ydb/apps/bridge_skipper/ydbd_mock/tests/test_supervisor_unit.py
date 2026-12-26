@@ -303,19 +303,142 @@ class SupervisorRegressionTest(unittest.TestCase):
         class FakeCluster:
             topology = Topology(["pile1", "pile2"], 3)
 
-            def _macros(self):
-                return [{"kind": "keeper_split", "pile": "pile1", "already": ["mock-pile1-2"]}]
-
             def request(self, pile, method, path, body):
                 calls.append((pile, body))
 
         calls = []
-        supervisor._reapply_macros(FakeCluster(), "pile1")
+        macros = [{"kind": "keeper_split", "pile": "pile1", "already": ["mock-pile1-2"]}]
+        supervisor._reapply_macros(FakeCluster(), "pile1", macros)
         if calls and calls[0][1].get("all"):
             self.assertEqual(calls[0][1], {"all": True, "op": "unavailable", "on": True})
         else:
             self.assertEqual([body["label"] for _, body in calls],
                              ["mock-pile1-1", "mock-pile1-2", "mock-pile1-3"])
+
+    def test_heal_during_revive_retries_after_replay(self):
+        with tempfile.TemporaryDirectory() as run, mock.patch.object(supervisor, "_scenario"):
+            Topology(["pile1", "pile2"], 3).save(os.path.join(run, "topology.yaml"))
+            reviver = supervisor.Cluster(run)
+            healer = supervisor.Cluster(run)
+            split = [{"kind": "keeper_split", "pile": "pile1", "already": []}]
+            reviver._save_macros(split)
+            reviver.alive = lambda pile: False
+            reviver.spawn = mock.Mock()
+            healer.alive = lambda pile: pile == "pile1"
+            unavailable = set()
+
+            def request(pile, method, path, body):
+                if path == "/control":
+                    if body.get("all"):
+                        unavailable.update(node.label for node in healer.topology.pile(pile).nodes)
+                    elif not body["on"]:
+                        unavailable.remove(body["label"])
+                return {}
+
+            def wait(piles, procs):
+                with self.assertRaisesRegex(supervisor.SupervisorError, "retry later"):
+                    supervisor.cmd_heal(healer, argparse.Namespace())
+                self.assertEqual(healer._macros(), split)
+
+            reviver.request = healer.request = request
+            reviver.wait_responsive = wait
+            supervisor.revive_pile(reviver, "pile1")
+            self.assertEqual(len(unavailable), 3)
+            self.assertEqual(supervisor.cmd_heal(healer, argparse.Namespace()), 0)
+            self.assertFalse(unavailable)
+            self.assertEqual(healer._macros(), [])
+
+    def test_revive_validates_macros_before_spawn_and_retries_after_repair(self):
+        with tempfile.TemporaryDirectory() as run:
+            Topology(["pile1", "pile2"], 3).save(os.path.join(run, "topology.yaml"))
+            cluster = supervisor.Cluster(run)
+            cluster.spawn = mock.Mock()
+            cluster.alive = lambda pile: cluster.spawn.called
+            cluster.wait_responsive = mock.Mock()
+            cluster.request = mock.Mock()
+            split = {"kind": "keeper_split", "pile": "pile1", "already": "bad"}
+            with open(cluster.path("macros.json"), "w") as f:
+                json.dump([split], f)
+
+            with self.assertRaisesRegex(supervisor.SupervisorError, "macros.json"):
+                supervisor.revive_pile(cluster, "pile1")
+            cluster.spawn.assert_not_called()
+            cluster.request.assert_not_called()
+
+            split["already"] = []
+            cluster._save_macros([split])
+            supervisor.revive_pile(cluster, "pile1")
+            cluster.spawn.assert_called_once_with("pile1")
+            cluster.request.assert_called_once_with(
+                "pile1", "POST", "/control", {"all": True, "op": "unavailable", "on": True})
+
+    def test_interrupted_macro_write_preserves_keeper_split_for_heal(self):
+        with tempfile.TemporaryDirectory() as run:
+            topology = Topology(["pile1", "pile2"], 3)
+            topology.save(os.path.join(run, "topology.yaml"))
+            labels = [node.label for node in topology.pile("pile1").nodes]
+            cluster = supervisor.Cluster(run)
+            saved = [{"kind": "keeper_split", "pile": "pile1", "already": labels[:1]}]
+            cluster._save_macros(saved)
+            files = set(os.listdir(run))
+
+            def interrupt(data, stream):
+                stream.write("[")
+                raise OSError("interrupted write")
+
+            with mock.patch.object(supervisor.json, "dump", side_effect=interrupt):
+                with self.assertRaisesRegex(OSError, "interrupted write"):
+                    cluster.record_macro({"kind": "partition", "spec": "pile1|pile2"})
+
+            self.assertEqual(set(os.listdir(run)), files)
+            recovered = supervisor.Cluster(run)
+            self.assertEqual(recovered._macros(), saved)
+            recovered.live_piles = lambda: ["pile1"]
+            recovered.alive = lambda pile: True
+            unavailable = dict.fromkeys(labels, True)
+
+            def request(pile, method, path, body):
+                if path == "/control":
+                    unavailable[body["label"]] = body["on"]
+                return {}
+
+            recovered.request = request
+            with mock.patch.object(supervisor, "_scenario"):
+                with mock.patch.object(supervisor.os, "replace", side_effect=OSError("replace failed")):
+                    with self.assertRaisesRegex(supervisor.PartialMutationError, "replace failed"):
+                        supervisor.cmd_heal(recovered, argparse.Namespace())
+                self.assertEqual(recovered._macros(), saved)
+                self.assertEqual(set(os.listdir(run)), files)
+                self.assertEqual(supervisor.cmd_heal(recovered, argparse.Namespace()), 0)
+            self.assertEqual(unavailable, {label: label == labels[0] for label in labels})
+            self.assertEqual(recovered._macros(), [])
+
+    def test_heal_rejects_corrupt_macro_log_before_changing_faults(self):
+        with tempfile.TemporaryDirectory() as run:
+            Topology(["pile1", "pile2"], 3).save(os.path.join(run, "topology.yaml"))
+            cluster = supervisor.Cluster(run)
+            self.assertEqual(cluster._macros(), [])
+            cluster.live_piles = lambda: ["pile1"]
+            cluster.request = mock.Mock(return_value={})
+            path = cluster.path("macros.json")
+            with mock.patch("builtins.open", side_effect=PermissionError("read denied")):
+                with self.assertRaisesRegex(supervisor.SupervisorError, "read denied"):
+                    cluster._macros()
+            for damaged in (
+                "[", "{}", "[null]", '[{"kind":"keeper_split"}]',
+                '[{"kind":"keeper_split","pile":"pile1","already":"bad"}]',
+                '[{"kind":"partition","spec":"pile1|pile2"},{"kind":"unknown"}]',
+                '[{"kind":"partition","spec":"pile1"}]',
+            ):
+                with self.subTest(damaged=damaged):
+                    with open(path, "w") as f:
+                        f.write(damaged)
+                    with mock.patch.object(supervisor, "_scenario"):
+                        with self.assertRaisesRegex(supervisor.SupervisorError, "macros.json"):
+                            supervisor.cmd_heal(cluster, argparse.Namespace())
+                    cluster.request.assert_not_called()
+                    with open(path) as f:
+                        self.assertEqual(f.read(), damaged)
 
     def test_failed_heal_preserves_macro_record_for_retry(self):
         with tempfile.TemporaryDirectory() as root:
@@ -473,6 +596,9 @@ class SupervisorRegressionTest(unittest.TestCase):
 
         calls = []
         cluster = FakeCluster()
+        run = tempfile.TemporaryDirectory()
+        self.addCleanup(run.cleanup)
+        cluster.run = run.name
         with mock.patch.object(supervisor, "_signal"), mock.patch.object(supervisor, "_scenario"):
             with self.assertRaisesRegex(supervisor.SupervisorError, "lost prepare reply"):
                 supervisor.cmd_reset(cluster, argparse.Namespace())
@@ -502,12 +628,15 @@ class SupervisorRegressionTest(unittest.TestCase):
 
         calls = []
         cluster = FakeCluster()
+        run = tempfile.TemporaryDirectory()
+        self.addCleanup(run.cleanup)
+        cluster.run = run.name
         with mock.patch.object(supervisor, "_signal"), mock.patch.object(supervisor, "_scenario"), mock.patch.object(
                 supervisor, "_print"):
             with self.assertRaisesRegex(supervisor.SupervisorError, "could not resume piles"):
                 supervisor.cmd_reset(cluster, argparse.Namespace())
-        reset_bodies = [body for _, path, body in calls if path == "/reset-local"]
-        self.assertEqual(reset_bodies, [{"generation": 10}, {"generation": 10}])
+        resets = [(pile, body) for pile, path, body in calls if path == "/reset-local"]
+        self.assertCountEqual(resets, [("pile1", {"generation": 10}), ("pile2", {"generation": 10})])
         self.assertEqual([pile for pile, path, _ in calls if path == "/reset-cancel"], ["pile1", "pile2"])
 
 

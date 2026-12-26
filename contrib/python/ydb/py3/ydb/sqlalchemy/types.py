@@ -21,7 +21,6 @@ class UInt8(Integer):
 
 
 class Lambda(ColumnElement):
-
     __visit_name__ = "lambda"
 
     def __init__(self, func):

@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest import mock
 
-from ydb.apps.bridge_skipper.ydbd_mock.lib import model
+from ydb.apps.bridge_skipper.ydbd_mock.lib import model, peers
 from ydb.apps.bridge_skipper.ydbd_mock.lib.cluster import PileInstance
 from ydb.apps.bridge_skipper.ydbd_mock.lib.model import Stored
 from ydb.apps.bridge_skipper.ydbd_mock.lib.peers import InMemoryNetwork, PeerError
@@ -574,7 +574,107 @@ class PrepareSlotTest(ReplicationCase):
         self.assertFalse(outcome.ok)
 
 
+class HeartbeatOrderTest(unittest.IsolatedAsyncioTestCase):
+    async def test_pre_reset_ping_cannot_repopulate_peer_state(self):
+        inst = PileInstance(Topology(["a", "b"], 3), 0, InMemoryNetwork())
+
+        async def ping(peer, op, payload):
+            inst.reset_local(2)
+            return {"generation": 1, "ready": False}
+
+        with mock.patch.object(inst, "_call", ping):
+            await inst.heartbeat_once()
+        self.assertNotIn(1, inst.reach.last_ok)
+        self.assertNotIn(1, inst._peer_versions)
+
+    async def test_older_heartbeat_reply_cannot_overwrite_a_newer_observation(self):
+        inst = PileInstance(Topology(["a", "b"], 3), 0, InMemoryNetwork())
+
+        async def delayed_ping(peer, op, payload):
+            # Finish another round while the first reply is still in flight.
+            with mock.patch.object(inst, "_call", return_value={"generation": 2, "ready": True}):
+                await inst.heartbeat_once()
+            return {"generation": 1, "ready": False}
+
+        with mock.patch.object(inst, "_call", delayed_ping):
+            await inst.heartbeat_once()
+        self.assertTrue(inst.connected(1))
+        self.assertEqual(inst._peer_versions[1], (2, 0))
+
+    async def test_newer_round_supersedes_only_peers_that_replied(self):
+        inst = PileInstance(Topology(["a", "b", "c"], 3), 0, InMemoryNetwork())
+
+        async def newer_ping(peer, op, payload):
+            if peer == 2:
+                raise PeerError("unreachable")
+            return {"generation": 2, "ready": True}
+
+        async def older_ping(peer, op, payload):
+            if peer == 2:
+                with mock.patch.object(inst, "_call", newer_ping):
+                    await inst.heartbeat_once()
+            return {"generation": 1, "ready": True}
+
+        with mock.patch.object(inst, "_call", older_ping):
+            await inst.heartbeat_once()
+        self.assertEqual(inst._peer_versions, {1: (2, 0), 2: (1, 0)})
+        self.assertTrue(inst.connected(2))
+
+
 class LinkTest(ReplicationCase):
+    def during_delay(self, callback):
+        # Interleave the fault with delivery without changing the heartbeat timers.
+        return mock.patch.object(peers, "asyncio", wraps=asyncio, sleep=callback, TimeoutError=asyncio.TimeoutError)
+
+    async def test_delayed_ping_rechecks_destination_and_link(self):
+        for fault in ("kill", "replace", "cut"):
+            with self.subTest(fault=fault):
+                net = InMemoryNetwork()
+                target = mock.AsyncMock()
+                target.handle_peer.return_value = {"generation": 1}
+                replacement = mock.AsyncMock()
+                replacement.handle_peer.return_value = {"generation": 2}
+                net.delays[0, 1] = 1.0
+                net.register(1, target)
+
+                async def disrupt_link(delay, fault=fault):
+                    if fault == "cut":
+                        net.cut_both(0, 1)
+                    else:
+                        net.kill(1)
+                        if fault == "replace":
+                            net.register(1, replacement)
+
+                with self.during_delay(disrupt_link):
+                    with self.assertRaisesRegex(PeerError, "unreachable"):
+                        await net.call(0, 1, "ping", {}, timeout=5)
+                target.handle_peer.assert_not_awaited()
+                replacement.handle_peer.assert_not_awaited()
+                if fault == "replace":
+                    net.heal()
+                    reply = await net.call(0, 1, "ping", {}, timeout=5)
+                    self.assertEqual(reply["generation"], 2)
+
+    async def test_delayed_push_cannot_overwrite_a_restarted_replica(self):
+        h = await self.make(2, persist=True)
+        await h.kill(0)  # Keep background heartbeats off the delayed link.
+        stale = model.derive(h.instances[1].state)
+        current = model.derive(stale)
+        h.net.delays[0, 1] = 1.0
+
+        async def restart_during_delay(delay):
+            await h.kill(1)
+            receiver = await h.restart(1)
+            reply = await receiver.handle_peer("push", 0, {"snapshot": current.to_json()})
+            self.assertTrue(reply["installed"])
+
+        with self.during_delay(restart_during_delay):
+            with self.assertRaisesRegex(PeerError, "unreachable"):
+                await h.net.call(0, 1, "push", {"snapshot": stale.to_json()}, timeout=5)
+        self.assertEqual(h.instances[1].state.generation, current.generation)
+        reloaded = await h.restart(1)
+        self.assertEqual(reloaded.state.generation, current.generation)
+
     async def test_partition_makes_both_sides_see_each_other_down(self):
         h = await self.make(2)
         h.net.cut_both(0, 1)
@@ -630,6 +730,32 @@ class ResetTest(ReplicationCase):
             self.assertEqual(inst.state.sync, {})
         await asyncio.sleep(0.1)
         self.assertEqual(h.gens(), [9, 9])
+
+    async def test_reset_local_persists_the_configured_snapshot_once(self):
+        topo = Topology(["pile1", "pile2"], 3, initial={"bridged": False})
+        inst = PileInstance(topo, 0, InMemoryNetwork(), state_dir=self._tmp.name)
+        inst.replica.force(model.initial_state(2), detached=True)
+        before = inst.state.copy()
+
+        def reload_replica():
+            other = PileInstance(topo, 0, InMemoryNetwork(), state_dir=self._tmp.name)
+            self.assertTrue(other.replica.load(inst.names))
+            return other.replica
+
+        with mock.patch("ydb.apps.bridge_skipper.ydbd_mock.lib.replica.os.replace", side_effect=OSError):
+            with self.assertRaises(OSError):
+                inst.reset_local(9)
+        for replica in (inst.replica, reload_replica()):
+            self.assertEqual(replica.state, before)
+            self.assertTrue(replica.detached)
+
+        with mock.patch.object(inst.replica, "save", wraps=inst.replica.save) as save:
+            inst.reset_local(9)
+        save.assert_called_once()
+        for replica in (inst.replica, reload_replica()):
+            self.assertEqual(replica.state.generation, 9)
+            self.assertFalse(replica.state.bridged)
+            self.assertFalse(replica.detached)
 
     async def test_reset_fences_a_proposal_waiting_for_config_quorum(self):
         h = await self.make(3, timings=tiny_timings(quorum_fail_delay=2.0))
@@ -832,30 +958,50 @@ class CancelledProposalTest(ReplicationCase):
         self.assertTrue(outcome.ok, outcome.error)
         self.assertCommitsAreConsistent(h)
 
+    async def _start_with_prepared_peer(self, h, proposal):
+        # Deliver the prepare, but keep its reply in flight until the proposer is cancelled.
+        proposer, peer = h.instances
+        call = proposer._call
+        prepared = asyncio.Event()
+
+        async def hold_reply(dst, op, payload):
+            reply = await call(dst, op, payload)
+            if dst == 1 and op == "prepare" and reply["ok"]:
+                prepared.set()
+                await asyncio.Future()
+            return reply
+
+        with mock.patch.object(proposer, "_call", hold_reply):
+            task = asyncio.create_task(proposal)
+            try:
+                await asyncio.wait_for(prepared.wait(), timeout=1.0)
+                self.assertIsNotNone(peer.replica.prepared)
+                return task
+            except BaseException:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+
     async def test_cancelling_the_pipeline_aborts_every_prepared_slot(self):
         h = await self.make(2, timings=tiny_timings(prepare_ttl=5.0))
-        h.net.delays[(0, 1)] = 0.15
         new = model.derive(h.instances[0].state, updates={1: Stored.SUSPENDED})   # both piles must accept
-        task = asyncio.get_running_loop().create_task(h.instances[0]._two_phase(new, "admin"))
-        await asyncio.sleep(0.05)
+        task = await self._start_with_prepared_peer(h, h.instances[0]._two_phase(new, "admin"))
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
-        h.net.delays.clear()
         await wait_until(lambda: all(i.replica.prepared is None for i in h.instances),
                          timeout=1.0, message="aborts reached everybody before the ttl")
+        self.assertNotIn("prepare.expired", h.instances[1].events.kinds())
         self.assertEqual(h.gens(), [1, 1])
 
     async def test_a_stopped_instance_abandons_its_proposals_and_leaves_no_slots(self):
         h = await self.make(2, timings=tiny_timings(prepare_ttl=5.0))
-        h.net.delays[(0, 1)] = 0.15
-        task = asyncio.get_running_loop().create_task(h.instances[0].admin_update([("pile2", PROMOTED)]))
-        await asyncio.sleep(0.05)
+        task = await self._start_with_prepared_peer(h, h.instances[0].admin_update([("pile2", PROMOTED)]))
         await h.instances[0].stop()
-        h.net.delays.clear()
         await asyncio.gather(task, return_exceptions=True)
         await wait_until(lambda: h.instances[1].replica.prepared is None, timeout=1.0,
                          message="the peer's slot released by an abort, not by the ttl")
+        self.assertNotIn("prepare.expired", h.instances[1].events.kinds())
         self.assertEqual(h.gens(), [1, 1], "a stopped instance must not finish a commit")
 
     async def test_a_timed_out_prepare_is_aborted_on_the_peer(self):
@@ -888,11 +1034,22 @@ class CommitWithoutPrepareTest(ReplicationCase):
         self.assertEqual(inst.state.per_pile[0], D)
 
     async def test_a_commit_after_the_slot_expired_is_still_installed_when_nothing_conflicts(self):
-        h = await self.make(2)
+        h = await self.make(2, timings=tiny_timings(prepare_ttl=0.2))
         inst = h.instances[1]
-        snap = model.derive(inst.state, updates={0: Stored.SUSPENDED}).to_json()
-        reply = await inst.handle_peer("commit", 0, {"proposal_id": "p", "snapshot": snap, "cause": "admin"})
+        before = inst.state.to_json()
+        snap = model.derive(inst.state, updates={1: Stored.SUSPENDED}).to_json()
+        proposal = {"proposal_id": "p", "snapshot": snap}
+        prepared = await inst.handle_peer("prepare", 0, proposal)
+        self.assertTrue(prepared["ok"])
+        self.assertIsNotNone(inst.replica.prepared)
+        self.assertEqual(inst.replica.prepared.proposal_id, "p")
+        await wait_until(lambda: inst.replica.prepared is None, message="prepare ttl")
+        self.assertIn("prepare.expired", inst.events.kinds())
+        self.assertEqual(inst.state.to_json(), before)
+
+        reply = await inst.handle_peer("commit", 0, {**proposal, "cause": "admin"})
         self.assertTrue(reply["installed"])
+        self.assertEqual(inst.state.to_json(), snap)
 
 
 class ReplicaFileTest(ReplicationCase):

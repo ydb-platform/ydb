@@ -19,7 +19,10 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/concatenate.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/api_scalar.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <utility>
 
 namespace NKikimr {
 namespace NMiniKQL {

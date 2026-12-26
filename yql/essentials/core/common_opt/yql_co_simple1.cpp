@@ -6059,6 +6059,7 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
         }
 
         YQL_CLOG(DEBUG, Core) << "Pushdown finish subset fields over Some AggregationTraits";
+        optCtx.Types->MayChangeLineage = true;
         return Build<TCoAggregationTraits>(ctx, node->Pos())
             .InitFrom(self)
             .InitHandler(newInit)

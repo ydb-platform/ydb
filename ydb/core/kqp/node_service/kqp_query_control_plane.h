@@ -33,6 +33,7 @@ struct TQueryMemoryDetails {
 
     TVector<TTask> Tasks;
     ui64 ChannelReservedMemory;
+    ui64 ArrowReservedMemory;
     TQueryMemoryTotals Total;
 };
 
@@ -40,7 +41,7 @@ struct TQueryMemoryDetails {
 // in the cpp twice, see CreateQueryQuotaManager(): by TQueryQuotaManager, which takes everything from the resource
 // manager, and by TSchedulerQueryQuotaManager, which takes the execution units from the resource manager and the memory
 // from the compute scheduler (see NScheduler::TSchedulableMemory). It holds the execution units and the external memory
-// of the started tasks, see AllocateTasks(); the task and channel quota managers keep it alive and take Memory from it
+// of the started tasks, see AllocateTasks(); the task, channel and Arrow quota managers keep it alive and take Memory from it
 // through AllocateQuota() and FreeQuota(). GetCurrentQuota() is what the query holds: Memory + ExternalMemory.
 // Called from compute actors and from the channel service (under its locks), so it must never wait for an actor: its
 // own state is atomics, and the resource manager calls it makes take short mutexes (resource manager, resource broker)
@@ -93,5 +94,8 @@ NYql::NDq::IMemoryQuotaManager::TPtr CreateTaskQuotaManager(TQueryQuotaManagerPt
 NYql::NDq::IMemoryQuotaManager::TPtr CreateChannelQuotaManager(TQueryQuotaManagerPtr queryQuotaManager,
     ui64 initialMemoryLimit, ui64 allocationStep = 1_MB);
 
+// Shared by the query's compute actors. Arrow takes memory on demand, without an initial reservation.
+NYql::NDq::IMemoryQuotaManager::TPtr CreateArrowQuotaManager(TQueryQuotaManagerPtr queryQuotaManager,
+    ui64 allocationStep = 1_MB);
 
 } // namespace NKikimr::NKqp

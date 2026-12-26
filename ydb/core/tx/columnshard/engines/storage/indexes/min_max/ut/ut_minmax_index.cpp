@@ -1,10 +1,14 @@
 #include <ydb/core/formats/arrow/accessor/abstract/minmax_utils.h>
+#include <ydb/core/tx/columnshard/engines/scheme/index_info.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/meta.h>
+#include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
+#include <ydb/core/tx/columnshard/test_helper/helper.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/scalar.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/datetime/base.h>
 #include <util/generic/ylimits.h>
 
 namespace NKikimr::NArrow::NAccessor {
@@ -67,7 +71,25 @@ TMinMax MakeChunk(i32 min, i32 max) {
 }
 
 bool Skip(TMinMax indexValues, i32 request, EOp op) {
-    return TIndexMeta::Skip(indexValues, std::make_shared<arrow::Int32Scalar>(request), NArrow::NSSA::TIndexCheckOperation(op, true));
+    return TIndexMeta::Skip(
+        indexValues, std::make_shared<arrow::Int32Scalar>(request), NArrow::NSSA::TIndexCheckOperation(op, true, std::nullopt));
+}
+
+bool CheckMinMaxIndexValue(const NScheme::TTypeInfo& columnType, const std::shared_ptr<arrow::Scalar>& storedValue,
+    const std::shared_ptr<arrow::Scalar>& requestValue, const std::optional<ui32> requestTypeId) {
+    constexpr ui32 ValueColumnId = 1;
+    NKikimrSchemeOp::TColumnTableSchema proto;
+    *proto.AddColumns() = NArrow::NTest::TTestColumn("value", columnType).CreateColumn(ValueColumnId);
+    proto.AddKeyColumnNames("value");
+    proto.SetVersion(1);
+    auto cache = std::make_shared<NOlap::TSchemaObjectsCache>();
+    auto indexInfo = NOlap::TIndexInfo::BuildFromProto(1, proto, NOlap::TTestStoragesManager::GetInstance(), cache);
+    UNIT_ASSERT(indexInfo);
+
+    const TIndexMeta index(ValueColumnId, "minmax_value", NOlap::IStoragesManager::DefaultStorageId, false, ValueColumnId,
+        NOlap::NIndexes::TReadDataExtractorContainer(std::make_shared<NOlap::NIndexes::TDefaultDataExtractor>()));
+    const auto indexData = MakeChunkFromScalars(storedValue, storedValue).ToBinaryString();
+    return index.CheckValue(indexData, std::nullopt, requestValue, { EOp::Equals, true, requestTypeId }, *indexInfo);
 }
 
 }   // namespace
@@ -139,20 +161,58 @@ Y_UNIT_TEST_SUITE(TMinMaxIndexSkipCorrectness) {
         const auto type = arrow::duration(arrow::TimeUnit::MICRO);
         const auto indexValues =
             MakeChunkFromScalars(std::make_shared<arrow::DurationScalar>(-20, type), std::make_shared<arrow::DurationScalar>(-10, type));
-        UNIT_ASSERT(!TIndexMeta::Skip(indexValues, std::make_shared<arrow::Int64Scalar>(-15), { EOp::Equals, true }));
-        UNIT_ASSERT(TIndexMeta::Skip(indexValues, std::make_shared<arrow::Int64Scalar>(-25), { EOp::Equals, true }));
+        UNIT_ASSERT(!TIndexMeta::Skip(indexValues, std::make_shared<arrow::Int64Scalar>(-15), { EOp::Equals, true, std::nullopt }));
+        UNIT_ASSERT(TIndexMeta::Skip(indexValues, std::make_shared<arrow::Int64Scalar>(-25), { EOp::Equals, true, std::nullopt }));
     }
 
     Y_UNIT_TEST(UInt64BoundsOutsideInt64Range) {
         const auto bound = std::make_shared<arrow::UInt64Scalar>(Max<ui64>());
         const auto indexValues = MakeChunkFromScalars(bound, bound);
-        UNIT_ASSERT(!TIndexMeta::Skip(indexValues, std::make_shared<arrow::Int64Scalar>(-1), { EOp::Greater, true }));
-        UNIT_ASSERT(TIndexMeta::Skip(indexValues, bound, { EOp::Greater, true }));
+        UNIT_ASSERT(!TIndexMeta::Skip(indexValues, std::make_shared<arrow::Int64Scalar>(-1), { EOp::Greater, true, std::nullopt }));
+        UNIT_ASSERT(TIndexMeta::Skip(indexValues, bound, { EOp::Greater, true, std::nullopt }));
     }
 
     Y_UNIT_TEST(Int64UpperBoundOutsideExactDoubleRange) {
         const auto indexValues = MakeChunkFromScalars(std::make_shared<arrow::Int64Scalar>(0), std::make_shared<arrow::Int64Scalar>(Max<i64>()));
-        UNIT_ASSERT(!TIndexMeta::Skip(indexValues, std::make_shared<arrow::DoubleScalar>(1.5), { EOp::Equals, true }));
+        UNIT_ASSERT(!TIndexMeta::Skip(indexValues, std::make_shared<arrow::DoubleScalar>(1.5), { EOp::Equals, true, std::nullopt }));
+    }
+
+    Y_UNIT_TEST(MixedInt64DateTypesKeepPortion) {
+        const auto seconds = static_cast<i64>(TDuration::Seconds(1).Seconds());
+        const auto micros = static_cast<i64>(TDuration::Seconds(1).MicroSeconds());
+        UNIT_ASSERT(CheckMinMaxIndexValue(NScheme::TTypeInfo(NScheme::NTypeIds::Datetime64), std::make_shared<arrow::Int64Scalar>(seconds),
+            std::make_shared<arrow::Int64Scalar>(micros), NScheme::NTypeIds::Timestamp64));
+        UNIT_ASSERT(CheckMinMaxIndexValue(NScheme::TTypeInfo(NScheme::NTypeIds::Timestamp64), std::make_shared<arrow::Int64Scalar>(micros),
+            std::make_shared<arrow::Int64Scalar>(seconds), NScheme::NTypeIds::Datetime64));
+    }
+
+    Y_UNIT_TEST(MixedDateAndTimestampKeepPortion) {
+        const auto micros = static_cast<ui64>(TDuration::Seconds(1).MicroSeconds());
+        UNIT_ASSERT(CheckMinMaxIndexValue(NScheme::TTypeInfo(NScheme::NTypeIds::Timestamp),
+            std::make_shared<arrow::TimestampScalar>(micros, arrow::timestamp(arrow::TimeUnit::MICRO)), std::make_shared<arrow::UInt16Scalar>(1),
+            NScheme::NTypeIds::Date));
+    }
+
+    Y_UNIT_TEST(SameInt64DateTypesSkipAbsentValue) {
+        const auto seconds = static_cast<i64>(TDuration::Seconds(1).Seconds());
+        const auto micros = static_cast<i64>(TDuration::Seconds(1).MicroSeconds());
+        UNIT_ASSERT(!CheckMinMaxIndexValue(NScheme::TTypeInfo(NScheme::NTypeIds::Datetime64), std::make_shared<arrow::Int64Scalar>(seconds),
+            std::make_shared<arrow::Int64Scalar>(0), NScheme::NTypeIds::Datetime64));
+        UNIT_ASSERT(!CheckMinMaxIndexValue(NScheme::TTypeInfo(NScheme::NTypeIds::Timestamp64), std::make_shared<arrow::Int64Scalar>(micros),
+            std::make_shared<arrow::Int64Scalar>(0), NScheme::NTypeIds::Timestamp64));
+    }
+
+    Y_UNIT_TEST(SameTimestampSkipsAbsentValue) {
+        const auto micros = static_cast<i64>(TDuration::Seconds(1).MicroSeconds());
+        UNIT_ASSERT(!CheckMinMaxIndexValue(NScheme::TTypeInfo(NScheme::NTypeIds::Timestamp),
+            std::make_shared<arrow::TimestampScalar>(micros, arrow::timestamp(arrow::TimeUnit::MICRO)), std::make_shared<arrow::UInt64Scalar>(0),
+            NScheme::NTypeIds::Timestamp));
+    }
+
+    Y_UNIT_TEST(UnknownInt64DateTypeKeepsPortion) {
+        const auto seconds = static_cast<i64>(TDuration::Seconds(1).Seconds());
+        UNIT_ASSERT(CheckMinMaxIndexValue(NScheme::TTypeInfo(NScheme::NTypeIds::Datetime64), std::make_shared<arrow::Int64Scalar>(seconds),
+            std::make_shared<arrow::Int64Scalar>(0), std::nullopt));
     }
 
 }   // Y_UNIT_TEST_SUITE

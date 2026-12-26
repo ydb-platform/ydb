@@ -125,7 +125,7 @@ std::vector<TPatternIndexHint> BuildLikeIndexHints(const TStringBuf pattern, con
             if (!seen.insert(key).second) {
                 continue;
             }
-            hints.emplace_back(inputIndex, TIndexCheckOperation(operation, caseSensitive), piece.Bytes);
+            hints.emplace_back(inputIndex, TIndexCheckOperation(operation, caseSensitive, std::nullopt), piece.Bytes);
         }
     }
     return hints;

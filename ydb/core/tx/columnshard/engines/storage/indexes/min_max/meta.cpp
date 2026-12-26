@@ -74,6 +74,9 @@ bool TIndexMeta::DoCheckValue(const TString& data, const std::optional<ui64> cat
     const NArrow::NSSA::TIndexCheckOperation& op, const TIndexInfo& info) const {
     YDB_LOG_VERIFY(!cat.has_value(),
         {"error", "category shouldn't be passed to min_max index"});
+    if (!HasCompatibleDateValueType(*requestValue, op, info)) {
+        return true;
+    }
     auto chunkValue = NArrow::NAccessor::TMinMax::FromBinaryString(data, info.GetColumnFeaturesVerified(GetColumnId()).GetArrowField()->type());
     if (chunkValue.ElementType()->Equals(arrow::timestamp(arrow::TimeUnit::MICRO))) {
         chunkValue.Min() = chunkValue.Min()->CastTo(arrow::uint64()).ValueOrDie();

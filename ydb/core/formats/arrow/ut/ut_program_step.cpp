@@ -363,7 +363,7 @@ std::shared_ptr<NExecution::TCompiledGraph> BuildMergeFilterSimpleGraph(const bo
     }
     {
         auto proc = TCalculationProcessor::Build(TColumnChainInfo::BuildVector({1, 3}), TColumnChainInfo(1003), std::make_shared<TSimpleFunction>(EOperation::Equal),
-            std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::Equals)).DetachResult();
+            std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::Equals, std::nullopt)).DetachResult();
         builder.Add(proc);
     }
     {
@@ -391,8 +391,7 @@ std::shared_ptr<NExecution::TCompiledGraph> BuildSingleIndexFilterGraph(const bo
     {
         auto proc = TCalculationProcessor::Build(TColumnChainInfo::BuildVector({ 1, 3 }), TColumnChainInfo(1003),
             std::make_shared<TSimpleFunction>(EOperation::Equal),
-            std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::Equals))
-                        .DetachResult();
+            std::make_shared<TCompareKernel>(false, TIndexCheckOperation::EOperation::Equals, std::nullopt)) .DetachResult();
         builder.Add(proc);
     }
     {

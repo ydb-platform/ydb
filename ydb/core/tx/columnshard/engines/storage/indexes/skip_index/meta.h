@@ -12,6 +12,9 @@ class TSkipIndex: public TIndexByColumns {
 private:
     using TBase = TIndexByColumns;
 
+protected:
+    bool HasCompatibleDateValueType(const arrow::Scalar& value, const NArrow::NSSA::TIndexCheckOperation& op, const TIndexInfo& info) const;
+
 public:
     using EOperation = NArrow::NSSA::TIndexCheckOperation::EOperation;
 

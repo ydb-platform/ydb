@@ -12,6 +12,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/util.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/datetime/base.h>
 #include <yql/essentials/types/binary_json/write.h>
 
 #include <climits>
@@ -92,7 +93,11 @@ std::shared_ptr<NIndexes::TBloomIndexMeta> MakeBloomMeta(const double falsePosit
         NIndexes::IBitsStorageConstructor::GetDefault());
 }
 
-using TBloomCheck = std::pair<std::shared_ptr<arrow::Scalar>, bool>;
+struct TBloomCheck {
+    const std::shared_ptr<arrow::Scalar> Value;
+    const bool Expected;
+    const std::optional<ui32> RightTypeId = std::nullopt;
+};
 
 std::vector<TBloomCheck> MakeZeroChecks(const bool expected) {
     return {
@@ -115,10 +120,10 @@ void CheckBloomValues(
     const auto result = index->BuildIndexOptional(data, 1, schema->GetIndexInfo());
     UNIT_ASSERT(result);
     UNIT_ASSERT_VALUES_EQUAL(result->size(), 1);
-    const NArrow::NSSA::TIndexCheckOperation operation(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals, true);
-    for (const auto& [value, expected] : checks) {
-        UNIT_ASSERT_VALUES_EQUAL_C(
-            index->CheckValue(result->front()->GetData(), std::nullopt, value, operation, schema->GetIndexInfo()), expected, value->ToString());
+    for (const auto& check : checks) {
+        const NArrow::NSSA::TIndexCheckOperation operation(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals, true, check.RightTypeId);
+        UNIT_ASSERT_VALUES_EQUAL_C(index->CheckValue(result->front()->GetData(), std::nullopt, check.Value, operation, schema->GetIndexInfo()),
+            check.Expected, check.Value->ToString());
     }
 }
 
@@ -220,7 +225,7 @@ Y_UNIT_TEST_SUITE(TBloomIndexSizing) {
         UNIT_ASSERT_VALUES_EQUAL(result->size(), 1);
         const auto index = schema->GetIndexInfo().GetIndexVerified(BloomIndexId).GetObjectPtrVerifiedAs<NIndexes::TBloomIndexMeta>();
         const auto valueToCheck = std::make_shared<arrow::StringScalar>("unknown");
-        const NArrow::NSSA::TIndexCheckOperation operation(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals, true);
+        const NArrow::NSSA::TIndexCheckOperation operation(NArrow::NSSA::TIndexCheckOperation::EOperation::Equals, true, std::nullopt);
         const auto modeCategory = index->CalcCategory(NArrow::NAccessor::NSubColumns::TCanonicalSubColumnName::Parse("$.mode"));
         const auto resultCategory = index->CalcCategory(NArrow::NAccessor::NSubColumns::TCanonicalSubColumnName::Parse("$.result"));
         UNIT_ASSERT(modeCategory);
@@ -330,6 +335,24 @@ Y_UNIT_TEST_SUITE(TBloomIndexCheck) {
     Y_UNIT_TEST(FloatingZeroAgainstIntegerColumn) {
         CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Int32), std::make_shared<arrow::Int32Scalar>(0), MakeZeroChecks(true));
         CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Int32), std::make_shared<arrow::Int32Scalar>(1), MakeZeroChecks(false));
+    }
+
+    Y_UNIT_TEST(MixedInt64DateTypesKeepPortion) {
+        const auto seconds = static_cast<i64>(TDuration::Seconds(1).Seconds());
+        const auto micros = static_cast<i64>(TDuration::Seconds(1).MicroSeconds());
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Timestamp64), std::make_shared<arrow::Int64Scalar>(micros),
+            { { std::make_shared<arrow::Int64Scalar>(seconds), true, NScheme::NTypeIds::Datetime64 } });
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Datetime64), std::make_shared<arrow::Int64Scalar>(seconds),
+            { { std::make_shared<arrow::Int64Scalar>(micros), true, NScheme::NTypeIds::Timestamp64 } });
+    }
+
+    Y_UNIT_TEST(SameTimestamp64SkipsAbsentValue) {
+        const auto micros = static_cast<i64>(TDuration::Seconds(1).MicroSeconds());
+        CheckBloomValues(NScheme::TTypeInfo(NScheme::NTypeIds::Timestamp64), std::make_shared<arrow::Int64Scalar>(micros),
+            {
+                { std::make_shared<arrow::Int64Scalar>(micros), true, NScheme::NTypeIds::Timestamp64 },
+                { std::make_shared<arrow::Int64Scalar>(0), false, NScheme::NTypeIds::Timestamp64 },
+            });
     }
 }
 

@@ -77,6 +77,8 @@ def start(current, kind, name, names):
             return fail("Cluster is already bridged one")
         new = model.derive_metadata(current)
         new.bridged = True
+        # GetConversionBridgeFeatureLevel already requires HOT_STANDBY support.
+        new.hot_standby_enabled = True
         new.conversion_in_progress = True
         return new
     if not current.bridged:

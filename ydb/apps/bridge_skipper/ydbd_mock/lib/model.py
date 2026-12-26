@@ -20,6 +20,7 @@ PUB_SYNCHRONIZED = PileState.SYNCHRONIZED
 PUB_NOT_SYNCHRONIZED = PileState.NOT_SYNCHRONIZED
 PUB_SUSPENDED = PileState.SUSPENDED
 PUB_DISCONNECTED = PileState.DISCONNECTED
+PUB_HOT_STANDBY = PileState.HOT_STANDBY
 # Older schemas do not have the state used by the add/remove-pile API.
 PUB_INACTIVE = getattr(PileState, "INACTIVE", None)
 
@@ -56,6 +57,7 @@ class Stored(enum.IntEnum):
     SYNCHRONIZED = 3
     SUSPENDED = 4
     INACTIVE = 5
+    HOT_STANDBY = 6
 
 
 class Stage(enum.IntEnum):
@@ -75,6 +77,7 @@ TRAITS = {
     Stored.DISCONNECTED: (False, False, False),
     Stored.SUSPENDED: (False, True, True),
     Stored.INACTIVE: (False, False, False),
+    Stored.HOT_STANDBY: (False, False, True),
 }
 
 
@@ -110,6 +113,9 @@ class ClusterState:
     conversion_in_progress: bool = False
     pending_pile_operation: typing.Optional[dict] = None
 
+    # The feature requirement survives leaving HOT_STANDBY and replica restarts.
+    hot_standby_enabled: bool = False
+
     def copy(self) -> "ClusterState":
         return ClusterState(
             per_pile=[Stored(x) for x in self.per_pile],
@@ -118,6 +124,7 @@ class ClusterState:
             generation=self.generation,
             quorum_piles_last=list(self.quorum_piles_last),
             sync=dict(self.sync),
+            hot_standby_enabled=self.hot_standby_enabled,
             revision=self.revision,
             bridged=self.bridged,
             self_management=self.self_management,
@@ -136,6 +143,7 @@ class ClusterState:
             "quorum_piles_last": list(self.quorum_piles_last),
             "sync": {str(k): v for k, v in sorted(self.sync.items())},
             "revision": self.revision,
+            "hot_standby_enabled": self.hot_standby_enabled,
             "bridged": self.bridged,
             "self_management": self.self_management,
             "configured_piles": self.configured_piles,
@@ -154,6 +162,7 @@ class ClusterState:
             quorum_piles_last=list(data.get("quorum_piles_last", [])),
             sync={int(k): int(v) for k, v in data.get("sync", {}).items()},
             revision=int(data.get("revision", data["generation"])),
+            hot_standby_enabled=bool(data.get("hot_standby_enabled")) or Stored.HOT_STANDBY in data["per_pile"],
             bridged=bool(data.get("bridged", True)),
             self_management=bool(data.get("self_management", True)),
             configured_piles=copy.deepcopy(data.get("configured_piles")),
@@ -244,6 +253,8 @@ def public_state(state: ClusterState, index: int) -> int:
         return PUB_SYNCHRONIZED
     if stored == Stored.INACTIVE:
         return PUB_INACTIVE
+    if stored == Stored.HOT_STANDBY:
+        return PUB_HOT_STANDBY
     return PUB_SUSPENDED
 
 
@@ -268,10 +279,12 @@ def derive(
 
     `per_pile` replaces the whole vector, `updates` replaces individual entries.
     Sync record rules (the same for admin requests and follow-ups):
-    - a pile that changed to DISCONNECTED or SUSPENDED is marked unsynced at the new generation, except
+    - a pile that changed to DISCONNECTED, SUSPENDED or HOT_STANDBY is marked unsynced at the new generation, except
       SUSPENDED -> DISCONNECTED, which keeps the record of the suspension (NotifyBridgeSuspended);
     - a pile that changed to SYNCHRONIZED drops its record;
-    - NOT_SYNCHRONIZED_1 and _2 leave the record untouched.
+    - entering stage 2 (including fast rejoin from HOT_STANDBY) starts a new sync record;
+    - restarting rejoin from stage 2 resets progress because writers skip stage 1;
+    - losing a synchronized source restarts every unfinished sync.
     """
     new = old.copy()
     if per_pile is not None:
@@ -286,14 +299,25 @@ def derive(
         new.quorum_piles_last = list(quorum_piles)
     new.generation = old.generation + 1
     new.revision = old.revision + 1
+    source_lost = False
     for i in changed_piles(old, new):
         now = new.stored(i)
+        if now == Stored.HOT_STANDBY:
+            new.hot_standby_enabled = True
         if now == Stored.DISCONNECTED and old.stored(i) == Stored.SUSPENDED and i in new.sync:
             continue
-        if now in (Stored.DISCONNECTED, Stored.SUSPENDED):
+        if now in (Stored.DISCONNECTED, Stored.SUSPENDED, Stored.HOT_STANDBY, Stored.NOT_SYNCHRONIZED_2) or (
+                old.stored(i) == Stored.NOT_SYNCHRONIZED_2 and now == Stored.NOT_SYNCHRONIZED_1):
             new.sync[i] = new.generation
+            if old.stored(i) == Stored.SYNCHRONIZED:
+                source_lost = True
         elif now == Stored.SYNCHRONIZED:
             new.sync.pop(i, None)
+    if source_lost:
+        # Groups already reported as synced may have copied from the lost source.
+        for i, state in enumerate(new.per_pile):
+            if state in (Stored.NOT_SYNCHRONIZED_1, Stored.NOT_SYNCHRONIZED_2):
+                new.sync[i] = new.generation
     return new
 
 
@@ -334,7 +358,7 @@ class SyncTracker:
     def on_commit(self, old: ClusterState, new: ClusterState) -> None:
         for i in changed_piles(old, new):
             now = new.stored(i)
-            if now in (Stored.DISCONNECTED, Stored.SUSPENDED):
+            if now in (Stored.DISCONNECTED, Stored.SUSPENDED, Stored.HOT_STANDBY):
                 self.stage[i] = Stage.BLOCKS
                 self.bsc_cleared[i] = False
             elif now == Stored.SYNCHRONIZED:

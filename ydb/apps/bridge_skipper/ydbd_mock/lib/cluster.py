@@ -299,8 +299,11 @@ class PileInstance:
                     return MockError(model.UNAVAILABLE, "Node has cluster state generation# %d older than "
                                      "expected_generation# %d, the update was not applied" % (
                                          cur.generation, expected_generation))
-            result = validator.validate_update(cur, updates, quorum_piles, self.names)
-            return result.state if result.ok else result.error
+            result = validator.validate_update(
+                cur, updates, quorum_piles, self.names, has_static_quorum=self.has_static_quorum)
+            if not result.ok:
+                return result.error
+            return result.state
 
         async def run() -> Outcome:
             outcome = await self._commit_loop(
@@ -595,6 +598,21 @@ class PileInstance:
         self._signal_state()
         return True
 
+    async def _all_static_nodes_connected(self, current: ClusterState) -> bool:
+        # RequireConnectedNodesCapability needs fresh reports from the old configuration.
+        # A heartbeat can predate a node failure, and prepare only checks a quorum.
+        async def check(peer: int) -> bool:
+            try:
+                reply = await self._call(peer, "ping", {})
+            except PeerError:
+                return False
+            return reply.get("static_up") == self.topo.nodes_per_pile[self.names[peer]]
+
+        required = [i for i in range(len(self.names)) if model.allows_connection(current.stored(i))]
+        reports = await asyncio.gather(*(check(i) for i in required if i != self.index))
+        return all(reports) and (self.index not in required or
+                                 self.connected_static_nodes(self.index) == self.topo.nodes_per_pile[self.name])
+
     async def _commit_loop(
         self,
         make_new: typing.Callable[[ClusterState], typing.Union[ClusterState, MockError, None]],
@@ -618,6 +636,16 @@ class PileInstance:
                 return Outcome(error=new)
             if new is None:
                 return Outcome(skipped=True)
+            if cause == "admin" and new.hot_standby_enabled and not current.hot_standby_enabled:
+                connected = await self._all_static_nodes_connected(current)
+                if self._reset_pending or reset_epoch != self._reset_epoch:
+                    return Outcome(error=reset_error)
+                if self.replica.state is not current:
+                    continue  # a commit or push arrived while collecting the reports
+                if not connected:
+                    return Outcome(error=MockError(
+                        model.INTERNAL_ERROR, "Some static nodes did not report their BridgeConfig, "
+                        "they must be running and connected"))
             if accepted is not None:
                 hook, accepted = accepted, None
                 await hook()
@@ -969,6 +997,7 @@ class PileInstance:
             raise ValueError("one primary pile is required")
         new = cur.copy()
         new.per_pile = per_pile
+        new.hot_standby_enabled = cur.hot_standby_enabled or Stored.HOT_STANDBY in per_pile
         new.primary = primary
         new.promoted = primary if promoted is None else promoted
         new.generation = cur.generation if generation is None else generation

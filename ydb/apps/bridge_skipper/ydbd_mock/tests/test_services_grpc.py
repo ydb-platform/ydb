@@ -190,6 +190,107 @@ class SuccessEnvelopeTest(GrpcCase):
 
 
 class BridgeFlowTest(GrpcCase):
+    async def test_hot_standby_checks_all_static_nodes_only_on_first_use(self):
+        c = await self.make(nodes=3)
+        label = c.label("pile1")
+        node = c.label("pile1", 3)
+        hot = model.PUB_HOT_STANDBY
+        await self.control(c, "pile1", label=node, op="down", on=True)
+        self.assertTrue(c.inst("pile1").ready())
+        self.assertEqual((await self.update(c, label, ("pile2", hot))).status, model.INTERNAL_ERROR)
+        self.assertEqual((await self.get_state(c, label)).generation, 1)
+        await self.control(c, "pile1", label=node, op="down", on=False)
+        self.assertEqual((await self.update(c, label, ("pile2", hot))).status, model.SUCCESS)
+        self.assertEqual((await self.update(c, label, ("pile2", DISC))).status, model.SUCCESS)
+        await self.control(c, "pile1", label=node, op="down", on=True)
+        self.assertEqual((await self.update(c, label, ("pile2", hot))).status, model.SUCCESS)
+        self.assertEqual((await self.get_state(c, label)).generation, 4)
+
+    async def test_hot_standby_requires_fresh_remote_static_node_reports(self):
+        c = await self.make(nodes=3, timings=tiny_timings(heartbeat_interval=60, heartbeat_timeout=60))
+        source = c.inst("pile1")
+        remote = c.inst("pile2")
+        label = c.label("pile1")
+        hot = ("pile2", model.PUB_HOT_STANDBY)
+        await source.heartbeat_once()
+        await self.control(c, "pile2", label=c.label("pile2", 3), op="down", on=True)
+        self.assertTrue(remote.ready())
+        self.assertEqual(remote.connected_static_nodes(1), 2)
+        self.assertEqual(source.connected_static_nodes(1), 3)
+        self.assertEqual((await self.update(c, label, hot)).status, model.INTERNAL_ERROR)
+        for inst in (source, remote):
+            self.assertEqual(inst.state.generation, 1)
+            self.assertFalse(inst.state.hot_standby_enabled)
+
+        # Recovery must also be visible before the next heartbeat.
+        await source.heartbeat_once()
+        await self.control(c, "pile2", label=c.label("pile2", 3), op="down", on=False)
+        self.assertEqual(source.connected_static_nodes(1), 2)
+        self.assertEqual((await self.update(c, label, hot)).status, model.SUCCESS)
+        self.assertEqual((await self.get_state(c, label)).generation, 2)
+
+    async def test_hot_standby_ignores_previously_disconnected_nodes(self):
+        c = await self.make()
+        label = c.label("pile1")
+        self.assertEqual((await self.update(c, label, ("pile2", DISC))).status, model.SUCCESS)
+        await c.kill("pile2")
+        await wait_until(lambda: c.inst("pile1").connected_static_nodes(1) == 0, message="pile2 offline")
+        self.assertEqual((await self.update(c, label, ("pile2", model.PUB_HOT_STANDBY))).status, model.SUCCESS)
+
+    async def test_repeated_rejoin_from_hot_standby_discards_pending_bsc_progress(self):
+        c = await self.make()
+        label = c.label("pile1")
+        primary = c.inst("pile1")
+        for name in primary.names:
+            c.inst(name).control_followups({"hold": ["bsc_done"]})
+        for state in (model.PUB_HOT_STANDBY, NOTSYNC):
+            self.assertEqual((await self.update(c, label, ("pile2", state))).status, model.SUCCESS)
+        await wait_until(lambda: primary.tracker.synced(1), message="standby waiting for BSC")
+        self.assertEqual(primary.state.generation, 3)  # Fast rejoin skipped stage 1.
+        for name in primary.names:
+            c.inst(name).control_followups({"hold": ["connect", "sync_step"]})
+        self.assertEqual((await self.update(c, label, ("pile2", NOTSYNC))).status, model.SUCCESS)
+        self.assertEqual(primary.state.stored(1), model.Stored.NOT_SYNCHRONIZED_1)
+        self.assertEqual(primary.state.sync[1], primary.state.generation)
+        self.assertEqual(primary.tracker.stage[1], model.Stage.BLOCKS)
+        for name in primary.names:
+            c.inst(name).control_followups({"release": ["connect", "bsc_done"]})
+        await wait_until(lambda: primary.state.stored(1) == model.Stored.NOT_SYNCHRONIZED_2,
+                         message="reconnected pile")
+        self.assertEqual(primary.state.sync[1], primary.state.generation)
+        self.assertEqual(primary.tracker.stage[1], model.Stage.BLOCKS)
+        self.assertFalse(primary.tracker.bsc_cleared[1])
+        for name in primary.names:
+            c.inst(name).control_followups({"release": ["sync_step"]})
+        await wait_until(lambda: primary.state.stored(1) == model.Stored.SYNCHRONIZED, message="resynced pile")
+
+    async def test_hot_standby_restarts_sync_after_source_loss(self):
+        c = await self.make(piles=3)
+        label = c.label("pile1")
+        primary = c.inst("pile1")
+        for name in primary.names:
+            c.inst(name).control_followups({"hold": ["bsc_done"]})
+        for state in (DISC, NOTSYNC):
+            self.assertEqual((await self.update(c, label, ("pile3", state))).status, model.SUCCESS)
+        await wait_until(lambda: primary.tracker.synced(2), message="pile3 waiting for BSC")
+        for name in primary.names:
+            c.inst(name).control_followups({"hold": ["sync_step"]})
+        self.assertEqual((await self.update(c, label, ("pile2", model.PUB_HOT_STANDBY))).status, model.SUCCESS)
+        self.assertEqual(primary.state.sync[2], primary.state.generation)
+        self.assertEqual(primary.tracker.stage[2], model.Stage.BLOCKS)
+        self.assertFalse(primary.tracker.bsc_cleared[2])
+
+    async def test_hot_standby_is_visible_from_the_primary(self):
+        c = await self.make()
+        label = c.label("pile1")
+        hot = ydb_bridge_common_pb2.PileState.HOT_STANDBY
+        op = await self.update(c, label, ("pile2", hot))
+        self.assertEqual(op.status, model.SUCCESS)
+        got = await self.get_state(c, label)
+        self.assertEqual(got.generation, 2)
+        self.assertEqual([(s.pile_name, s.state) for s in got.pile_states], [("pile1", PRIMARY), ("pile2", hot)])
+        await wait_until(lambda: self._replica_vector(c, "pile2", [PRIMARY, hot]), message="standby replica")
+
     async def test_failover_on_one_instance_is_seen_on_the_other(self):
         c = await self.make()
         op = await self.update(c, c.label("pile1"), ("pile2", DISC))
@@ -222,8 +323,6 @@ class BridgeFlowTest(GrpcCase):
             ([("pile2", NOTSYNC)], model.INTERNAL_ERROR,
              "Invalid transition from SYNCHRONIZED to NOT_SYNCHRONIZED_1"),
             ([("pile2", ydb_bridge_common_pb2.PileState.UNSPECIFIED)], model.INTERNAL_ERROR,
-             "Unsupported pile state"),
-            ([("pile2", ydb_bridge_common_pb2.PileState.HOT_STANDBY)], model.INTERNAL_ERROR,
              "Unsupported pile state"),
             ([("pile2", getattr(ydb_bridge_common_pb2.PileState, "INACTIVE", 7))],
              model.BAD_REQUEST if model.PUB_INACTIVE is not None else model.INTERNAL_ERROR,

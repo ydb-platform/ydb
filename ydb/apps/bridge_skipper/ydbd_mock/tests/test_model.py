@@ -34,6 +34,7 @@ class TraitsTest(unittest.TestCase):
             D: (False, False, False),
             X: (False, True, True),
             Stored.INACTIVE: (False, False, False),
+            Stored.HOT_STANDBY: (False, False, True),
         }
         self.assertEqual(model.TRAITS, expected)
         for stored, (data, config, connect) in expected.items():
@@ -58,6 +59,7 @@ class PublicStateTest(unittest.TestCase):
             S: model.PUB_SYNCHRONIZED,
             X: model.PUB_SUSPENDED,
             Stored.INACTIVE: model.PUB_INACTIVE,
+            Stored.HOT_STANDBY: model.PUB_HOT_STANDBY,
         }
         for n in (1, 2, 3):
             for combo in itertools.product(list(Stored), repeat=n):
@@ -89,6 +91,18 @@ class PublicStateTest(unittest.TestCase):
 
 
 class JsonTest(unittest.TestCase):
+    def test_hot_standby_snapshot(self):
+        data = st([S, S], generation=7, sync={1: 5}).to_json()
+        data["per_pile"][1] = 6
+        data["hot_standby_enabled"] = True
+        state = ClusterState.from_json(data)
+        state.validate(2)
+        self.assertEqual(state.stored(1), Stored.HOT_STANDBY)
+        self.assertEqual(state.to_json(), data)
+        self.assertEqual(model.public_name(model.public_state(state, 1)), "HOT_STANDBY")
+        self.assertEqual(model.required_set(state), [0])
+        self.assertEqual(model.push_targets(state, state), [1])
+
     def test_round_trip(self):
         s = st([D, N2, X], primary=1, promoted=1, generation=7, quorum_piles_last=["a"], sync={0: 3, 2: 5})
         data = s.to_json()
@@ -134,6 +148,19 @@ class DeriveTest(unittest.TestCase):
         self.assertEqual(old.per_pile, [S, S])
         self.assertEqual(new.per_pile, [S, D])
 
+    def test_hot_standby_requirement_survives_disconnect_and_restart(self):
+        hot = model.derive(st([S, S]), updates={1: Stored.HOT_STANDBY})
+        disconnected = model.derive(hot, updates={1: D})
+        self.assertTrue(ClusterState.from_json(disconnected.to_json()).hot_standby_enabled)
+
+    def test_source_loss_restarts_unfinished_sync_only(self):
+        for target in (Stored.HOT_STANDBY, D, X):
+            old = st([S, S, N1, N2, D], generation=5, sync={2: 2, 3: 3, 4: 4})
+            new = model.derive(old, updates={1: target})
+            self.assertEqual(new.sync, {1: 6, 2: 6, 3: 6, 4: 4})
+        old = st([S, D, N2], generation=5, sync={1: 2, 2: 3})
+        self.assertEqual(model.derive(old, updates={1: Stored.HOT_STANDBY}).sync, {1: 6, 2: 3})
+
     def test_disconnect_marks_unsynced_at_the_new_generation(self):
         new = model.derive(st([S, S], generation=5), updates={1: D})
         self.assertEqual(new.sync, {1: 6})
@@ -147,15 +174,14 @@ class DeriveTest(unittest.TestCase):
         new = model.derive(old, updates={1: S})
         self.assertEqual(new.sync, {})
 
-    def test_not_synchronized_keeps_the_record(self):
+    def test_rejoin_refreshes_the_record_on_entry_to_and_restart_from_stage_two(self):
         old = st([S, D], generation=4, sync={1: 2})
-        for target in (N1,):
-            new = model.derive(old, updates={1: target})
-            self.assertEqual(new.sync, {1: 2})
-        again = model.derive(st([S, N2], generation=4, sync={1: 2}), updates={1: N1})
-        self.assertEqual(again.sync, {1: 2})
-        up = model.derive(st([S, N1], generation=4, sync={1: 2}), updates={1: N2})
-        self.assertEqual(up.sync, {1: 2})
+        first = model.derive(old, updates={1: N1})
+        self.assertEqual(first.sync, {1: 2})
+        up = model.derive(first, updates={1: N2})
+        self.assertEqual(up.sync, {1: 6})
+        again = model.derive(up, updates={1: N1})
+        self.assertEqual(again.sync, {1: 7})
 
     def test_no_op_does_not_touch_the_record(self):
         old = st([S, D], generation=4, sync={1: 2})
@@ -247,16 +273,15 @@ class SyncTrackerTest(unittest.TestCase):
         self.assertTrue(self.t.synced(0))
         self.assertFalse(self.t.done(0))
 
-    def test_not_synchronized_1_does_not_reset_the_stage(self):
-        # Hazard copied from real distconf: going back to _1 keeps the stage.
-        old = st([S, N2], sync={1: 2})
+    def test_restart_from_stage_two_resets_progress(self):
+        old = st([S, N2], generation=4, sync={1: 2})
         self.t.reset_from(old)
         self.t.step(1)
         self.t.step(1)
         self.assertEqual(self.t.stage[1], Stage.WRITE_KEEP_BARRIER_DONOTKEEP)
         back = model.derive(old, updates={1: N1})
         self.commit(old, back)
-        self.assertEqual(self.t.stage[1], Stage.WRITE_KEEP_BARRIER_DONOTKEEP)
+        self.assertEqual(self.t.stage[1], Stage.BLOCKS)
 
     def test_second_disconnect_resets_the_stage(self):
         old = st([S, N2], sync={1: 2}, generation=2)

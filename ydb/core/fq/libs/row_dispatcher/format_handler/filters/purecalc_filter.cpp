@@ -69,6 +69,7 @@ NYT::TNode MakeOutputSchema(IProcessedDataConsumer::TPtr consumer) {
 struct TInputType {
     const TVector<std::span<NYql::NUdf::TUnboxedValue>>& Values;
     ui64 NumberRows;
+    TRowSelection Selection;
 };
 
 class TInputSpec: public NYql::NPureCalc::TInputSpecBase {
@@ -148,7 +149,7 @@ public:
 
             auto& holderFactory = Worker->GetGraph().GetHolderFactory();
 
-            for (ui64 rowId = 0; rowId < input.NumberRows; ++rowId) {
+            input.Selection.ForEach([&](ui64 rowId) {
                 NYql::NUdf::TUnboxedValue* items = nullptr;
                 NYql::NUdf::TUnboxedValue result = Cache.NewArray(holderFactory, static_cast<ui32>(input.Values.size() + 1), items);
 
@@ -160,7 +161,7 @@ public:
                 }
 
                 Worker->Push(std::move(result));
-            }
+            });
         }
     }
 
@@ -391,26 +392,30 @@ public:
         ActiveFilters_->Dec();
     }
 
-    void ProcessData(const TVector<std::span<NYql::NUdf::TUnboxedValue>>& values, ui64 numberRows) const override {
+    void ProcessData(const TVector<std::span<NYql::NUdf::TUnboxedValue>>& values, ui64 numberRows,
+        std::optional<TRowSelection> selection = std::nullopt) const override {
         YDB_LOG_TRACE("ProcessData for rows",
             {"logPrefix", LogPrefix},
             {"numberRows", numberRows});
 
+        const auto rows = selection.value_or(TRowSelection{ .End = numberRows });
         if (!ProgramHolder_) {
             YDB_LOG_TRACE("Add rows to client without processing",
                 {"logPrefix", LogPrefix},
                 {"numberRows", numberRows},
                 {"clientId", Consumer_->GetClientId()});
-            for (ui64 rowId = 0; rowId < numberRows; ++rowId) {
+            rows.ForEach([&](ui64 rowId) {
                 NYql::NUdf::TUnboxedValue value = NYql::NUdf::TUnboxedValuePod{ rowId };
                 Consumer_->OnData(&value);
-            }
+            });
+            Consumer_->OnBatchFinish();
             return;
         }
 
         auto* programHolder = dynamic_cast<TProgramHolder*>(ProgramHolder_.Get());
         Y_ENSURE(programHolder, "Expected TProgramHolder");
-        programHolder->GetConsumer().OnObject({ .Values = values, .NumberRows = numberRows });
+        programHolder->GetConsumer().OnObject({ .Values = values, .NumberRows = numberRows, .Selection = rows });
+        Consumer_->OnBatchFinish();
     }
 
 private:

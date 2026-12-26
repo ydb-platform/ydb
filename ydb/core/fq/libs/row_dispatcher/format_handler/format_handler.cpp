@@ -47,6 +47,8 @@ private:
         }
     };
 
+    using TColumnKey = std::pair<TString, TString>;   // Original JSON field name and exact type YSON
+
     struct TColumnDesc {
         ui64 ColumnId;   // Stable column id, used in TClientHandler
         TString TypeYson;
@@ -70,6 +72,10 @@ private:
             return ParerSchema;
         }
 
+        bool SupportsColumnErrors() const override {
+            return true;
+        }
+
         void OnParsingError(TStatus status) override {
             YDB_LOG_ERROR("Got parsing error",
                 {"logPrefix", LogPrefix},
@@ -87,10 +93,18 @@ private:
                 {"numberRows", numberRows});
 
             Self.ParsedData.assign(ParerSchema.size(), std::span<NYql::NUdf::TUnboxedValue>());
+            Self.ColumnFailures.clear();
             for (size_t i = 0; i < ParerSchema.size(); ++i) {
-                auto columnStatus = Self.Parser->GetParsedColumn(i);
+                auto columnStatus = Self.Parser->GetParsedColumnView(i);
                 if (Y_LIKELY(columnStatus.IsSuccess())) {
-                    Self.ParsedData[i] = columnStatus.DetachResult();
+                    const auto column = columnStatus.DetachResult();
+                    Self.ParsedData[i] = column.Values;
+                    if (!column.Failures.empty()) {
+                        if (Self.ColumnFailures.empty()) {
+                            Self.ColumnFailures.resize(ParerSchema.size());
+                        }
+                        Self.ColumnFailures[i] = column.Failures;
+                    }
                 } else {
                     OnColumnError(i, columnStatus);
                 }
@@ -108,7 +122,7 @@ private:
                 {"column", column},
                 {"error", status.GetErrorMessage()});
 
-            const auto columnIt = Self.ColumnsDesc.find(column.Name);
+            const auto columnIt = Self.ColumnsDesc.find({ column.Name, column.TypeYson });
             if (columnIt == Self.ColumnsDesc.end()) {
                 return;
             }
@@ -157,7 +171,7 @@ private:
         }
 
         bool IsStarted() const override {
-            return ClientStarted;
+            return ClientStarted && !ClientFailed;
         }
 
         TStatus SetupColumns() {
@@ -166,14 +180,17 @@ private:
             }
 
             for (const auto& column : Columns) {
-                const auto it = Self.ColumnsDesc.find(column.Name);
-                if (it != Self.ColumnsDesc.end()) {
-                    if (it->second.TypeYson != column.TypeYson) {
+                if (Self.Settings.ParsingFormat != "json_each_row") {
+                    const auto existing = Self.ColumnsDesc.lower_bound({ column.Name, TString() });
+                    if (existing != Self.ColumnsDesc.end() && existing->first.first == column.Name &&
+                        existing->first.second != column.TypeYson) {
                         return TStatus::Fail(EStatusId::SCHEME_ERROR,
                             TStringBuilder() << "Use the same column type in all queries via RD, current type for column `" << column.Name
-                                             << "` is " << it->second.TypeYson << " (requested type is " << column.TypeYson << ")");
+                                             << "` is " << existing->first.second << " (requested type is " << column.TypeYson << ")");
                     }
-
+                }
+                const auto it = Self.ColumnsDesc.find({ column.Name, column.TypeYson });
+                if (it != Self.ColumnsDesc.end()) {
                     it->second.Clients.emplace(Client->GetClientId());
                     ColumnsIds.emplace_back(it->second.ColumnId);
                 } else {
@@ -183,7 +200,7 @@ private:
                         Self.FreeColumnIds.pop_back();
                     }
 
-                    Self.ColumnsDesc[column.Name] =
+                    Self.ColumnsDesc[{ column.Name, column.TypeYson }] =
                         TColumnDesc{ .ColumnId = columnId, .TypeYson = column.TypeYson, .Clients = { Client->GetClientId() } };
                     Self.MaxColumnId = std::max(Self.MaxColumnId, columnId + 1);
                     ColumnsIds.emplace_back(columnId);
@@ -223,6 +240,10 @@ private:
         }
 
         void OnClientError(TStatus status) {
+            if (ClientFailed) {
+                return;
+            }
+            ClientFailed = true;
             YDB_LOG_WARN("OnClientError",
                 {"logPrefix", LogPrefix},
                 {"error", status.GetErrorMessage()});
@@ -259,7 +280,7 @@ private:
         }
 
         void OnError(TStatus status) override {
-            Client->OnClientError(status);
+            OnClientError(std::move(status));
         }
 
         void OnStart() override {
@@ -304,7 +325,11 @@ private:
             }
 
             Y_ENSURE(rowId < Self.Offsets.size());
-            Offset = Self.Offsets[rowId];
+            const auto offset = Self.Offsets[rowId];
+            if (PendingMessage && Offset != offset) {
+                FinishMessage();
+            }
+            Offset = offset;
             if (const auto nextOffset = Client->GetNextMessageOffset(); nextOffset && Offset < *nextOffset) {
                 YDB_LOG_TRACE("OnData, skip due to next message offset",
                     {"logPrefix", LogPrefix},
@@ -313,6 +338,7 @@ private:
                 return;
             }
 
+            PendingMessage = true;
             auto newNumberRows = NumberRows;
             auto newDataPackerSize = DataPackerSize;
             if (filter) {
@@ -344,13 +370,18 @@ private:
             MessageSize += newDataPackerSize - DataPackerSize;
             NumberRows = newNumberRows;
             DataPackerSize = newDataPackerSize;
+        }
 
-            // All rows of a topic message share its offset. Advance the client
-            // and finish packing only after the last row, so the remaining rows
-            // cannot be discarded as historical or split across checkpoints.
-            if (rowId + 1 < Self.Offsets.size() && Self.Offsets[rowId + 1] == Offset) {
+        void OnBatchFinish() override {
+            FinishMessage();
+        }
+
+    private:
+        void FinishMessage() {
+            if (!PendingMessage) {
                 return;
             }
+            PendingMessage = false;
             if (MessageRows || Watermark) {
                 YDB_LOG_TRACE("OnBatchFinish",
                     {"logPrefix", LogPrefix},
@@ -417,6 +448,8 @@ private:
         TVector<ui64> ColumnsIds;
         bool Accepted = false;
         bool ClientStarted = false;
+        bool ClientFailed = false;
+        bool PendingMessage = false;
 
         // Filtered data
         ui64 Offset;
@@ -626,7 +659,7 @@ public:
         }
 
         for (const auto& column : client->GetColumns()) {
-            const auto columnIt = ColumnsDesc.find(column.Name);
+            const auto columnIt = ColumnsDesc.find({ column.Name, column.TypeYson });
             if (columnIt == ColumnsDesc.end()) {
                 continue;
             }
@@ -687,8 +720,8 @@ private:
     TStatus UpdateParser() {
         TVector<TSchemaColumn> parerSchema;
         parerSchema.reserve(ColumnsDesc.size());
-        for (const auto& [columnName, columnDesc] : ColumnsDesc) {
-            parerSchema.emplace_back(TSchemaColumn{ .Name = columnName, .TypeYson = columnDesc.TypeYson });
+        for (const auto& [columnKey, columnDesc] : ColumnsDesc) {
+            parerSchema.emplace_back(TSchemaColumn{ .Name = columnKey.first, .TypeYson = columnDesc.TypeYson });
         }
 
         if (ParserHandler && parerSchema == ParserHandler->GetColumns()) {
@@ -756,7 +789,9 @@ private:
 
     void CreateFilters() {
         if (!Filters) {
-            Filters = CreateTopicFilters(SelfId(), Config.FiltersConfig, Counters.Desc.CountersSubgroup);
+            auto config = Config.FiltersConfig;
+            config.MemoryQuotaManager = Config.MemoryQuotaManager;
+            Filters = CreateTopicFilters(SelfId(), config, Counters.Desc.CountersSubgroup);
         }
     }
 
@@ -775,7 +810,7 @@ private:
             {"lastOffset", lastOffset});
 
         if (Filters) {
-            Filters->ProcessData(ParserSchemaIndex, Offsets, ParsedData, numberRows);
+            Filters->ProcessData(ParserSchemaIndex, Offsets, ParsedData, numberRows, ColumnFailures, Config.JsonParserConfig.SkipErrors);
         }
 
         for (const auto& [_, client] : Clients) {
@@ -815,7 +850,7 @@ private:
     ui64 MaxColumnId = 0;
     TVector<ui64> FreeColumnIds;
     TVector<ui64> ParserSchemaIndex;   // Column id to index in parser schema
-    std::map<TString, TColumnDesc> ColumnsDesc;
+    std::map<TColumnKey, TColumnDesc> ColumnsDesc;
     std::unordered_map<NActors::TActorId, TClientHandler::TPtr> Clients;
 
     // Parser and filters
@@ -827,6 +862,7 @@ private:
     // Parsed data
     std::span<const ui64> Offsets;
     TVector<std::span<NYql::NUdf::TUnboxedValue>> ParsedData;
+    TVector<std::span<const TColumnFailure>> ColumnFailures;
     bool RefreshScheduled = false;
     std::optional<TStatus> FatalErrorStatus;
 

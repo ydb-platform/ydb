@@ -398,6 +398,188 @@ Y_UNIT_TEST_SUITE(BulkUpsertWorkloadManager) {
         UNIT_ASSERT_VALUES_EQUAL(f.CleanupSessions.size(), 2);
     }
 
+    Y_UNIT_TEST_TWIN(ShouldRejectStaleResolveDuringHandlerChange, AtHandler) {
+        TUploadFixture f(false);
+        f.CreatePool();
+        auto& runtime = f.Runtime();
+        const auto service = MakeServiceId(runtime.GetNodeId());
+        const auto worker = runtime.AllocateEdgeActor();
+        const auto subscriber = runtime.AllocateEdgeActor();
+        runtime.Send(service, subscriber, new TEvSubscribeOnPoolChanges("/Root", "uploads"));
+        auto initial = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(subscriber, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(initial && initial->Get()->Config && initial->Get()->Config->ConcurrentQueryLimit == 1);
+
+        NActors::TBlockEvents<TEvPrivate::TEvResolvePoolResponse> resolve(runtime, [&](const auto& ev) {
+            return ev->Get()->Event->Get()->SessionId == "stale-resolve" && (!AtHandler || ev->GetRecipientRewrite() == initial->Sender);
+        });
+        runtime.Send(service, worker, new TEvPlaceRequestIntoPool(1, "/Root", "stale-resolve", "uploads", nullptr));
+        runtime.WaitFor("resolve before ALTER", [&] {
+            return !resolve.empty();
+        }, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT_VALUES_EQUAL(resolve.front()->Get()->PoolConfig.ConcurrentQueryLimit, 1);
+
+        size_t stopped = 0;
+        auto observer = runtime.AddObserver<TEvPrivate::TEvStopPoolHandlerResponse>([&](auto& ev) {
+            if (ev->Get()->PoolId == "uploads") {
+                ++stopped;
+            }
+        });
+        f.Ddl("ALTER RESOURCE POOL uploads SET (CONCURRENT_QUERY_LIMIT=0)");
+        if (AtHandler) {
+            // The service cannot replace the FIFO handler until it acknowledges placement.
+            auto update = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(subscriber, FUTURE_WAIT_TIMEOUT);
+            UNIT_ASSERT(update && update->Get()->Config && update->Get()->Config->IsDisabled());
+        } else {
+            runtime.WaitFor("FIFO handler stopped", [&] {
+                return stopped == 1;
+            }, FUTURE_WAIT_TIMEOUT);
+        }
+        NActors::TBlockEvents<TEvPrivate::TEvFinishRequestInPool> finished(runtime, [](const auto& ev) {
+            return ev->Get()->PoolId == "uploads";
+        });
+        resolve.Stop().Unblock();
+        auto rejected = runtime.GrabEdgeEvent<TEvContinueRequest>(worker, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(rejected);
+        UNIT_ASSERT_VALUES_EQUAL(rejected->Get()->Status, Ydb::StatusIds::PRECONDITION_FAILED);
+
+        if (AtHandler) {
+            runtime.WaitFor("FIFO handler stopped after rejection", [&] {
+                return stopped == 1;
+            }, FUTURE_WAIT_TIMEOUT);
+        }
+        UNIT_ASSERT(finished.empty());
+        finished.Stop();
+        if (AtHandler) {
+            return;
+        }
+
+        // The replacement handler must subscribe even when rejecting its first request.
+        f.Ddl("ALTER RESOURCE POOL uploads SET (CONCURRENT_QUERY_LIMIT=1)");
+        runtime.WaitFor("unlimited handler stopped", [&] {
+            return stopped == 2;
+        }, FUTURE_WAIT_TIMEOUT);
+
+        // Late replies from the stopped FIFO handler must not decrement the new handler's counter.
+        runtime.Send(service, initial->Sender, new TEvPrivate::TEvPlaceRequestIntoPoolResponse("/Root", "uploads", "stale-resolve", false));
+        runtime.Send(service, initial->Sender, new TEvPrivate::TEvFinishRequestInPool("/Root", "uploads", {}, {}, false));
+        runtime.Send(service, worker, new TEvPlaceRequestIntoPool(2, "/Root", "stale-resolve", "uploads", nullptr));
+        auto admitted = runtime.GrabEdgeEvent<TEvContinueRequest>(worker, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(admitted && admitted->Get()->Status == Ydb::StatusIds::SUCCESS);
+        runtime.Send(service, worker, new TEvCleanupRequest("/Root", "stale-resolve", "uploads", {}, {}));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvCleanupResponse>(worker, FUTURE_WAIT_TIMEOUT));
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldRejectUploadWhenDisabledDuringStart, ZeroCpu) {
+        TUploadFixture f(false);
+        f.CreatePool();
+        NActors::TBlockEvents<TEvPrivate::TEvStartRequestResponse> start(f.Runtime());
+        auto upload = f.Upload(f.Request());
+        f.Runtime().WaitFor("pending admission", [&] {
+            return !start.empty();
+        });
+        auto& runtime = f.Runtime();
+        const auto subscriber = runtime.AllocateEdgeActor();
+        runtime.Send(MakeServiceId(runtime.GetNodeId()), subscriber, new TEvSubscribeOnPoolChanges("/Root", "uploads"));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(subscriber, FUTURE_WAIT_TIMEOUT));
+        f.Ddl(ZeroCpu ? "ALTER RESOURCE POOL uploads SET (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=0)"
+                      : "ALTER RESOURCE POOL uploads SET (CONCURRENT_QUERY_LIMIT=0)");
+        auto update = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(subscriber, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(update && update->Get()->Config && update->Get()->Config->IsDisabled());
+        start.Stop().Unblock();
+        f.Expect(upload, Ydb::StatusIds::PRECONDITION_FAILED);
+        f.WaitPool(0, 0);
+        UNIT_ASSERT(f.Writes.empty());
+    }
+
+    Y_UNIT_TEST(ShouldKeepNewRequestWhenOldHandlerCleansUp) {
+        TUploadFixture f(false);
+        f.CreatePool();
+        auto& runtime = f.Runtime();
+        const auto service = MakeServiceId(runtime.GetNodeId());
+        const auto worker = runtime.AllocateEdgeActor();
+        const TString session = "reused/session";
+        NActors::TBlockEvents<TEvPrivate::TEvStartRequestResponse> start(runtime);
+        runtime.Send(service, worker, new TEvPlaceRequestIntoPool(1, "/Root", session, "uploads", nullptr));
+        runtime.WaitFor("first start", [&] {
+            return !start.empty();
+        }, FUTURE_WAIT_TIMEOUT);
+
+        // Disable the FIFO handler after the running row has been written.
+        const auto subscriber = runtime.AllocateEdgeActor();
+        runtime.Send(service, subscriber, new TEvSubscribeOnPoolChanges("/Root", "uploads"));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(subscriber, FUTURE_WAIT_TIMEOUT));
+        f.Ddl("ALTER RESOURCE POOL uploads SET (CONCURRENT_QUERY_LIMIT=0)");
+        auto disabled = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(subscriber, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(disabled && disabled->Get()->Config && disabled->Get()->Config->IsDisabled());
+
+        // Hold the old DELETE before execution, not just its reply.
+        NActors::TBlockEvents<NKqp::TEvKqp::TEvQueryRequest> cleanup(runtime, [](const auto& ev) {
+            return ev->Get()->GetQuery().Contains("TCleanupRequestsQuery::OnRunQuery");
+        });
+        start.Stop().Unblock();
+        auto first = runtime.GrabEdgeEvent<TEvContinueRequest>(worker, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(first && first->Get()->Status == Ydb::StatusIds::PRECONDITION_FAILED);
+        runtime.WaitFor("old cleanup", [&] {
+            return !cleanup.empty();
+        }, FUTURE_WAIT_TIMEOUT);
+
+        const auto replacement = runtime.AllocateEdgeActor();
+        runtime.Send(service, replacement, new TEvSubscribeOnPoolChanges("/Root", "uploads"));
+        auto initial = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(replacement, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(initial && initial->Get()->Config && initial->Get()->Config->IsDisabled());
+        f.Ddl("ALTER RESOURCE POOL uploads SET (CONCURRENT_QUERY_LIMIT=2)");
+        auto enabled = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(replacement, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(enabled && enabled->Get()->Config && enabled->Get()->Config->ConcurrentQueryLimit == 2);
+        runtime.Send(service, worker, new TEvPlaceRequestIntoPool(2, "/Root", session, "uploads", nullptr));
+        auto second = runtime.GrabEdgeEvent<TEvContinueRequest>(worker, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(second && second->Get()->Status == Ydb::StatusIds::SUCCESS);
+
+        NActors::TBlockEvents<TEvPrivate::TEvCleanupRequestsResponse> completed(runtime);
+        cleanup.Stop().Unblock();
+        runtime.WaitFor("old cleanup executed", [&] {
+            return !completed.empty();
+        }, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT_VALUES_EQUAL(completed.front()->Get()->Status, Ydb::StatusIds::SUCCESS);
+        completed.Stop().Unblock();
+        f.WaitPool(1, 0);
+        runtime.Send(service, worker, new TEvCleanupRequest("/Root", session, "uploads", {}, {}));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvCleanupResponse>(worker, FUTURE_WAIT_TIMEOUT));
+        f.WaitPool(0, 0);
+    }
+
+    Y_UNIT_TEST(ShouldIgnorePreviousDeadlineAfterSessionReuse) {
+        TUploadFixture f(false);
+        f.CreatePoolWithDeadline();
+        auto& runtime = f.Runtime();
+        const auto service = MakeServiceId(runtime.GetNodeId());
+        const auto worker = runtime.AllocateEdgeActor();
+        const TString session = "reused-session";
+        NActors::TBlockEvents<TEvPrivate::TEvCancelRequest> deadline(runtime, [&](const auto& ev) {
+            const auto* cancel = ev->HasEvent() ? dynamic_cast<const TEvPrivate::TEvCancelRequest*>(ev->GetBase()) : nullptr;
+            return cancel && cancel->SessionId == session;
+        });
+        runtime.Send(service, worker, new TEvPlaceRequestIntoPool(1, "/Root", session, "uploads", nullptr));
+        auto first = runtime.GrabEdgeEvent<TEvContinueRequest>(worker, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(first && first->Get()->Status == Ydb::StatusIds::SUCCESS);
+        runtime.Send(service, worker, new TEvCleanupRequest("/Root", session, "uploads", {}, {}));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvCleanupResponse>(worker, FUTURE_WAIT_TIMEOUT));
+        runtime.WaitFor("first deadline", [&] {
+            return !deadline.empty();
+        }, FUTURE_WAIT_TIMEOUT);
+
+        THeldUpload hold(f);
+        runtime.Send(service, worker, new TEvPlaceRequestIntoPool(2, "/Root", session, "uploads", nullptr));
+        f.WaitPool(1, 1);
+        deadline.Stop().Unblock();
+        hold.Release();
+        auto second = runtime.GrabEdgeEvent<TEvContinueRequest>(worker, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(second);
+        UNIT_ASSERT_VALUES_EQUAL(second->Get()->QueryId, 2);
+        UNIT_ASSERT_VALUES_EQUAL(second->Get()->Status, Ydb::StatusIds::SUCCESS);
+        runtime.Send(service, worker, new TEvCleanupRequest("/Root", session, "uploads", {}, {}));
+        f.WaitPool(0, 0);
+    }
+
     Y_UNIT_TEST_TWIN(ShouldCleanUpTimedOutQueuedUpload, Column) {
         TUploadFixture f(Column);
         f.CreatePool();

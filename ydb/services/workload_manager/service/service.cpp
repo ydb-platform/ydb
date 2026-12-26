@@ -450,19 +450,21 @@ private:
             {"sessionId", sessionId});
 
         auto poolState = GetPoolState(databaseId, poolId);
-        GetOrCreateDatabaseState(databaseId)->RemovePendingSession(sessionId, [this, poolState](TEvCleanupRequest::TPtr event) {
-            if (poolState) {
-                poolState->DoCleanupRequest(std::move(event));
-            } else {
-                ReplyCleanupError(event->Sender, Ydb::StatusIds::NOT_FOUND, TStringBuilder() << "Pool " << event->Get()->PoolId << " not found");
-            }
+        if (!poolState || ev->Sender != poolState->PoolHandler) {
+            return;
+        }
+
+        GetOrCreateDatabaseState(databaseId)->RemovePendingSession(sessionId, [poolState](TEvCleanupRequest::TPtr event) {
+            poolState->DoCleanupRequest(std::move(event));
         });
 
-        if (poolState) {
-            poolState->PlaceRequestRunning = false;
-            poolState->UpdateHandler();
-            poolState->StartPlaceRequest();
+        if (!ev->Get()->Registered) {
+            // A request rejected before registration will not send TEvFinishRequestInPool.
+            poolState->OnRequestFinished();
         }
+        poolState->PlaceRequestRunning = false;
+        poolState->UpdateHandler();
+        poolState->StartPlaceRequest();
     }
 
     void Handle(TEvPrivate::TEvNodesInfoRequest::TPtr& ev) const {
@@ -508,7 +510,9 @@ private:
             {"adjustCpuQuota", ev->Get()->AdjustCpuQuota});
 
         if (auto poolState = GetPoolState(databaseId, poolId)) {
-            poolState->OnRequestFinished();
+            if (ev->Sender == poolState->PoolHandler || poolState->PreviousPoolHandlers.contains(ev->Sender)) {
+                poolState->OnRequestFinished();
+            }
         }
         if (ev->Get()->AdjustCpuQuota) {
             CpuQuotaManager->AdjustCpuQuota(ev->Get()->Duration, ev->Get()->CpuConsumed.SecondsFloat());
@@ -542,7 +546,7 @@ private:
         if (ev->Get()->Success) {
             YDB_LOG_DEBUG("[WorkloadService] Cleanup completed",
                 {"logPrefix", LogPrefix()},
-                {"tablesExists", ev->Get()->TablesExists});
+                {"tablesReady", ev->Get()->TablesReady});
         } else {
             YDB_LOG_DEBUG("[WorkloadService] Failed to cleanup tables",
                 {"logPrefix", LogPrefix()},
@@ -550,7 +554,7 @@ private:
         }
 
         TablesCreationStatus = ETablesCreationStatus::NotStarted;
-        if (ev->Get()->TablesExists) {
+        if (ev->Get()->TablesReady) {
             TablesCreationStatus = ETablesCreationStatus::Finished;
             OnTabelsCreated(true);
         } else {

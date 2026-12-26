@@ -153,16 +153,29 @@ void CheckWmAdmissionResult(ui32 issueCode, bool cancel, bool delayed = false) {
     NResourcePool::TPoolSettings pool;
     pool.ConcurrentQueryLimit = 1;
     pool.QueueSize = 10;
+    pool.QueryCancelAfter = TDuration::Seconds(10);
     auto updater = std::make_shared<TWmSessionUpdater>();
     updater->SetPoolContext({"pool", "USER"});
     updater->SetStateObserver(observer, 101);
     const auto handler = runtime.Register(WM::CreatePoolHandlerActor(
         "/Root", "pool", pool, MakeIntrusive<NMonitoring::TDynamicCounters>()));
+    // Capture the handler's placement ID and trigger cancellation explicitly below.
+    WM::TRequestKey requestKey{"session", 0};
+    TTestActorRuntimeBase::TScheduledEventFilter previousFilter;
+    previousFilter = runtime.SetScheduledEventFilter([&](auto& rt, auto& event, TDuration delay, TInstant& deadline) {
+        if (event->GetRecipientRewrite() == handler && event->GetTypeRewrite() == WM::TEvPrivate::TEvCancelRequest::EventType) {
+            requestKey.PlacementId = event->Cookie;
+            return true;
+        }
+        return previousFilter(rt, event, delay, deadline);
+    });
     runtime.Send(IEventHandle::Create(service, worker,
-        NActors::NewEvent<WM::TEvPlaceRequestIntoPool>(1, "/Root", "session", "pool", nullptr, "SELECT 1;", updater)));
+        NActors::NewEvent<WM::TEvPlaceRequestIntoPool>(1, "/Root", requestKey.SessionId, "pool", nullptr, "SELECT 1;", updater)));
     auto placement = runtime.GrabEdgeEvent<WM::TEvPlaceRequestIntoPool>(service);
     runtime.Send(IEventHandle::Create(handler, service, NActors::NewEvent<WM::TEvPrivate::TEvResolvePoolResponse>(Ydb::StatusIds::SUCCESS, pool, NKikimr::TPathId{}, false, std::move(placement))));
     auto pending = runtime.GrabEdgeEvent<WM::TEvWmStateChanged>(observer);
+    runtime.SetScheduledEventFilter(previousFilter);
+    UNIT_ASSERT(requestKey.PlacementId);
     UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(pending->Get()->State), static_cast<ui32>(EState::PENDING));
 
     bool cancelHandled = false;
@@ -177,20 +190,23 @@ void CheckWmAdmissionResult(ui32 issueCode, bool cancel, bool delayed = false) {
         }
         return TTestActorRuntime::EEventAction::PROCESS;
     });
-    if (delayed) {
-        UNIT_ASSERT(cancel);
-        // Occupy the available slot to force a real FIFO placement. This sets
-        // CleanupRequired, so cancellation must wait for the cleanup response.
+    if (delayed || !cancel) {
+        // Force a real FIFO delay operation before supplying its response.
         WM::TPoolStateDescription poolState;
         poolState.RunningRequests = 1;
         runtime.Send(IEventHandle::Create(handler, service, NActors::NewEvent<WM::TEvPrivate::TEvRefreshPoolStateResponse>(Ydb::StatusIds::SUCCESS, poolState, NYql::TIssues{})));
-        runtime.Send(IEventHandle::Create(handler, service, NActors::NewEvent<WM::TEvPrivate::TEvDelayRequestResponse>(Ydb::StatusIds::SUCCESS, "session", NYql::TIssues{})));
+    }
+    if (delayed) {
+        UNIT_ASSERT(cancel);
+        runtime.Send(IEventHandle::Create(handler, service, NActors::NewEvent<WM::TEvPrivate::TEvDelayRequestResponse>(
+            Ydb::StatusIds::SUCCESS, requestKey, NYql::TIssues{}), 0, requestKey.PlacementId));
         auto queued = runtime.GrabEdgeEvent<WM::TEvWmStateChanged>(observer);
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(queued->Get()->State), static_cast<ui32>(EState::DELAYED));
     }
 
     if (cancel) {
-        runtime.Send(IEventHandle::Create(handler, service, NActors::NewEvent<WM::TEvPrivate::TEvCancelRequest>("session")), 0, true);
+        runtime.Send(IEventHandle::Create(handler, service, NActors::NewEvent<WM::TEvPrivate::TEvCancelRequest>(
+            requestKey.SessionId), 0, requestKey.PlacementId), 0, true);
     } else {
         NYql::TIssues issues;
         if (issueCode) {
@@ -200,13 +216,14 @@ void CheckWmAdmissionResult(ui32 issueCode, bool cancel, bool delayed = false) {
         }
         runtime.Send(IEventHandle::Create(handler, service, NActors::NewEvent<WM::TEvPrivate::TEvDelayRequestResponse>(
             issueCode ? Ydb::StatusIds::PRECONDITION_FAILED : Ydb::StatusIds::OVERLOADED,
-            "session", issues)));
+            requestKey, issues), 0, requestKey.PlacementId));
     }
     if (delayed) {
         runtime.WaitFor("cancellation waits for FIFO cleanup", [&] { return cancelHandled; });
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(updater->GetState()), static_cast<ui32>(EState::DELAYED));
         CheckNoWmNotifications(runtime, observer);
-        runtime.Send(IEventHandle::Create(handler, service, NActors::NewEvent<WM::TEvPrivate::TEvCleanupRequestsResponse>(Ydb::StatusIds::SUCCESS, std::vector<TString>{"session"}, NYql::TIssues{})));
+        runtime.Send(IEventHandle::Create(handler, service, NActors::NewEvent<WM::TEvPrivate::TEvCleanupRequestsResponse>(
+            Ydb::StatusIds::SUCCESS, std::vector<WM::TRequestKey>{requestKey}, NYql::TIssues{})));
     }
     auto notification = runtime.GrabEdgeEvent<WM::TEvWmStateChanged>(observer);
     UNIT_ASSERT_VALUES_EQUAL(notification->Cookie, 101);

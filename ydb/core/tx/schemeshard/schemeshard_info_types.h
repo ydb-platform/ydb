@@ -2047,17 +2047,19 @@ struct TTopicInfo : TSimpleRefCount<TTopicInfo> {
 
     bool HasBalancer() const { return bool(BalancerTabletID); }
 
-    ui32 ExpectedShardCount() const {
+    static ui32 ExpectedShardCount(ui32 totalPartitionCount, ui32 maxPartsPerTablet) {
+        Y_ENSURE(totalPartitionCount);
+        Y_ENSURE(maxPartsPerTablet);
 
-        Y_ENSURE(TotalPartitionCount);
-        Y_ENSURE(MaxPartsPerTablet);
-
-        ui32 partsPerTablet = MaxPartsPerTablet;
-        ui32 pqTabletCount = TotalPartitionCount / partsPerTablet;
-        if (TotalPartitionCount % partsPerTablet) {
+        ui32 pqTabletCount = totalPartitionCount / maxPartsPerTablet;
+        if (totalPartitionCount % maxPartsPerTablet) {
             ++pqTabletCount;
         }
         return pqTabletCount;
+    }
+
+    ui32 ExpectedShardCount() const {
+        return ExpectedShardCount(TotalPartitionCount, MaxPartsPerTablet);
     }
 
     ui32 ShardCount() const {

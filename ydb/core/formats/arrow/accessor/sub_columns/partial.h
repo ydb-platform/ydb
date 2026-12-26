@@ -1,10 +1,14 @@
 #pragma once
 #include "header.h"
 #include "others_storage.h"
+#include "read_layout.h"
 
 #include <ydb/core/formats/arrow/accessor/sub_columns/json_value_path.h>
 #include <ydb/core/formats/arrow/filter/filter.h>
+
 #include <ydb/library/conclusion/verify/verify.h>
+
+#include <variant>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -20,6 +24,8 @@ public:
     bool HasColumn(const ui32 columnId) const {
         return ColumnsData.contains(columnId);
     }
+
+    bool IsColumnEmpty(const ui32 columnId) const;
 
     const std::shared_ptr<IChunkedArray>& GetAccessorVerified(const ui32 columnId) const {
         auto it = ColumnsData.find(columnId);
@@ -48,11 +54,27 @@ class TSubColumnsPartialArray: public IChunkedArray {
 private:
     using TBase = IChunkedArray;
     using TSubColumnsHeader = NSubColumns::TSubColumnsHeader;
-    const TSubColumnsHeader Header;
+
+    struct TV2State {
+        std::shared_ptr<const NSubColumns::NV2::TReadLayout> Layout;
+        ui32 SourceRecordsCount;
+        THashMap<ui32, NSubColumns::NV2::TSubColumnPayloadHeader> ColumnHeaders;
+        std::optional<NSubColumns::NV2::TOthersPayloadHeader> OthersHeader;
+    };
+
+    using TReadState = std::variant<TSubColumnsHeader, TV2State>;
+    TReadState ReadState;
     TPartialColumnsData PartialColumnsData;
     std::optional<NSubColumns::TOthersData> OthersData;
     NSubColumns::TSettings Settings;
     TString StoreOthersString;
+
+    bool HasV2PathValues(const NSubColumns::NV2::TReadLayout::TPathAddress& address) const;
+    TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> GetV2PathAccessor(
+        const NSubColumns::TParsedJsonPath& parsedPath, ui32 recordsCount) const;
+
+    TSubColumnsPartialArray(TReadState readState, TPartialColumnsData columnsData, std::optional<NSubColumns::TOthersData> othersData,
+        const std::shared_ptr<arrow::DataType>& dataType, ui32 recordsCount, const NSubColumns::TSettings& settings);
 
     virtual void DoVisitValues(const TValuesSimpleVisitor& /*visitor*/) const override {
         YDB_LOG_VERIFY_OR_THROW(false);
@@ -80,32 +102,34 @@ protected:
     virtual std::optional<ui64> DoGetRawSize() const override {
         return std::nullopt;
     }
-    virtual std::shared_ptr<IChunkedArray> DoApplyFilter(const TColumnFilter& filter) const override {
-        std::optional<NSubColumns::TOthersData> others;
-        if (OthersData) {
-            others = OthersData->ApplyFilter(filter, Settings);
-        }
-        return std::make_shared<TSubColumnsPartialArray>(
-            Header, PartialColumnsData.ApplyFilter(filter), std::move(others), GetDataType(), filter.GetFilteredCountVerified(), Settings);
-    }
 
-    virtual std::shared_ptr<IChunkedArray> DoISlice(const ui32 offset, const ui32 count) const override {
-        std::optional<NSubColumns::TOthersData> others;
-        if (OthersData) {
-            others = OthersData->Slice(offset, count, Settings);
-        }
-        return std::make_shared<TSubColumnsPartialArray>(
-            Header, PartialColumnsData.Slice(offset, count), std::move(others), GetDataType(), count, Settings);
-    }
+    virtual std::shared_ptr<IChunkedArray> DoApplyFilter(const TColumnFilter& filter) const override;
+
+    virtual std::shared_ptr<IChunkedArray> DoISlice(ui32 offset, ui32 count) const override;
 
 public:
     TSubColumnsPartialArray(TSubColumnsHeader&& header, const ui32 recordsCount, const std::shared_ptr<arrow::DataType>& dataType,
         const NSubColumns::TSettings& settings)
         : TBase(recordsCount, EType::SubColumnsPartialArray, dataType)
-        , Header(std::move(header))
+        , ReadState(std::move(header))
         , Settings(settings)
     {
     }
+
+    TSubColumnsPartialArray(std::shared_ptr<const NSubColumns::NV2::TReadLayout> layout, ui32 recordsCount,
+        const std::shared_ptr<arrow::DataType>& dataType, const NSubColumns::TSettings& settings);
+
+    bool IsSubColumnsV2() const {
+        return std::holds_alternative<TV2State>(ReadState);
+    }
+
+    const NSubColumns::NV2::TReadLayout& GetReadLayout() const;
+    const NSubColumns::NV2::TSubColumnPayloadHeader* GetColumnPayloadHeader(ui32 index) const;
+    const NSubColumns::NV2::TOthersPayloadHeader* GetOthersPayloadHeader() const;
+    TConclusionStatus InitColumnHeader(ui32 index, TStringBuf prefix);
+    TConclusionStatus InitOthersHeader(TStringBuf prefix);
+    std::optional<NSubColumns::NV2::TReadLayout::TResolvedPath> ResolveV2Path(const NSubColumns::TParsedJsonPath& path) const;
+    TConclusion<std::optional<NSubColumns::TResolvedPathMatch>> ResolveLegacyPath(const NSubColumns::TParsedJsonPath& path) const;
 
     virtual bool HasWholeDataVolume() const override {
         return false;
@@ -124,7 +148,8 @@ public:
     }
 
     const TSubColumnsHeader& GetHeader() const {
-        return Header;
+        YDB_LOG_VERIFY_OR_THROW(!IsSubColumnsV2());
+        return std::get<TSubColumnsHeader>(ReadState);
     }
 
     const NSubColumns::TSettings& GetSettings() const {
@@ -134,21 +159,10 @@ public:
     TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> GetPathAccessor(
         const NSubColumns::TParsedJsonPath& parsedPath, const ui32 recordsCount) const;
 
-    bool NeedFetch(const std::string_view colName) const {
-        auto pathResult = NSubColumns::ResolveBestPath(Header.GetColumnStats(), Header.GetOtherStats(), NSubColumns::ToJsonPath(colName));
-        YDB_LOG_VERIFY_OR_THROW(pathResult.IsSuccess(),
-            {"column", colName},
-            {"error", pathResult.GetErrorMessage()});
-        const auto path = pathResult.DetachResult();
-        if (path && path->IsColumn) {
-            return !PartialColumnsData.HasColumn(path->Path.ColumnIndex);
-        }
-        return path && !OthersData;
-    }
+    bool NeedFetch(std::string_view colName) const;
 
-    void AddColumn(const ui32 columnIndex, const std::shared_ptr<IChunkedArray>& arr) {
-        PartialColumnsData.AddColumn(columnIndex, arr);
-    }
+    void AddColumn(ui32 columnIndex, const std::shared_ptr<IChunkedArray>& arr);
+    void AddOthers(NSubColumns::TOthersData data);
 
     bool HasOthers() const {
         return !!OthersData;
@@ -158,14 +172,18 @@ public:
         const bool deserialize);
 
     NSubColumns::TReadRange GetColumnReadRange(const ui32 colIndex) const {
-        return Header.GetColumnReadRange(colIndex);
+        if (IsSubColumnsV2()) {
+            const auto& range = GetReadLayout().GetColumnReadRange(colIndex);
+            return NSubColumns::TReadRange(range.Offset, range.Size);
+        }
+        return GetHeader().GetColumnReadRange(colIndex);
     }
 
     TSubColumnsPartialArray(const TSubColumnsHeader& header, TPartialColumnsData&& columnsData,
         std::optional<NSubColumns::TOthersData>&& othersData, const std::shared_ptr<arrow::DataType>& dataType, const ui32 recordsCount,
         const NSubColumns::TSettings& settings)
         : TBase(recordsCount, EType::SubColumnsPartialArray, dataType)
-        , Header(header)
+        , ReadState(header)
         , PartialColumnsData(std::move(columnsData))
         , OthersData(std::move(othersData))
         , Settings(settings)

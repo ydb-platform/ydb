@@ -190,8 +190,7 @@ public:
         if (PartialArray->HasSubColumnData(subColumnName)) {
             return false;
         }
-        auto pathResult = NArrow::NAccessor::NSubColumns::ResolveBestPath(
-            PartialArray->GetHeader().GetColumnStats(), PartialArray->GetHeader().GetOtherStats(), parsedPath);
+        auto pathResult = PartialArray->ResolveLegacyPath(parsedPath);
         if (pathResult.IsFail()) {
             return false;
         }
@@ -217,8 +216,7 @@ public:
             ReadingInitialized = true;
             for (size_t i = 0; i < subColumns.size(); ++i) {
                 const auto& subColumnName = subColumns[i];
-                auto pathResult = NArrow::NAccessor::NSubColumns::ResolveBestPath(
-                    PartialArray->GetHeader().GetColumnStats(), PartialArray->GetHeader().GetOtherStats(), parsedPaths[i]);
+                auto pathResult = PartialArray->ResolveLegacyPath(parsedPaths[i]);
                 YDB_LOG_VERIFY(pathResult.IsSuccess(),
                     {"subColumnName", subColumnName},
                     {"error", pathResult.GetErrorMessage()});

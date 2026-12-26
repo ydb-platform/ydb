@@ -23,6 +23,7 @@ SRCS(
     ut_payload.cpp
     ut_reader.cpp
     ut_read_layout.cpp
+    ut_partial_v2.cpp
 )
 
 YQL_LAST_ABI_VERSION()

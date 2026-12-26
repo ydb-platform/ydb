@@ -2,6 +2,7 @@
 #include "ticket_parser_settings.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/auth.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/domain.h>
 #include <ydb/core/base/ticket_parser.h>
@@ -121,16 +122,6 @@ protected:
         TTokenRecordBase(const TTokenRecordBase&) = delete;
         TTokenRecordBase& operator =(const TTokenRecordBase&) = delete;
 
-        static constexpr const char* UnknownAuthType = "Unknown";
-        static constexpr const char* UnsupportedAuthType = "Unsupported";
-        static constexpr const char* BuiltinAuthType = "Builtin";
-        static constexpr const char* LoginAuthType = "Login";
-        static constexpr const char* AccessServiceAuthType = "AccessService";
-        static constexpr const char* NebiusAccessServiceAuthType = "NebiusAccessService";
-        static constexpr const char* ApiKeyAuthType = "ApiKey";
-        static constexpr const char* CertificateAuthType = "Certificate";
-        static constexpr const char* ExternalIdpAuthType = "ExternalIdp";
-
         TString Ticket;
         typename TDerived::ETokenType TokenType = TDerived::ETokenType::Unknown;
         NKikimr::TEvTicketParser::TEvAuthorizeTicket::TAccessKeySignature Signature;
@@ -213,23 +204,23 @@ protected:
         TString GetAuthType() const {
             switch (TokenType) {
                 case TDerived::ETokenType::Unknown:
-                    return UnknownAuthType;
+                    return NAuthType::Unknown;
                 case TDerived::ETokenType::Unsupported:
-                    return UnsupportedAuthType;
+                    return NAuthType::Unsupported;
                 case TDerived::ETokenType::Builtin:
-                    return BuiltinAuthType;
+                    return NAuthType::Builtin;
                 case TDerived::ETokenType::Login:
-                    return LoginAuthType;
+                    return NAuthType::Login;
                 case TDerived::ETokenType::AccessService:
-                    return AccessServiceAuthType;
+                    return NAuthType::AccessService;
                 case TDerived::ETokenType::NebiusAccessService:
-                    return NebiusAccessServiceAuthType;
+                    return NAuthType::NebiusAccessService;
                 case TDerived::ETokenType::ApiKey:
-                    return ApiKeyAuthType;
+                    return NAuthType::ApiKey;
                 case TDerived::ETokenType::Certificate:
-                    return CertificateAuthType;
+                    return NAuthType::Certificate;
                 case TDerived::ETokenType::ExternalIdp:
-                    return ExternalIdpAuthType;
+                    return NAuthType::ExternalIdp;
             }
         }
 
@@ -1095,7 +1086,7 @@ private:
         // so a certificate sent as a bearer ticket must not reach a record created for a verified peer.
         // The explicit "Certificate <PEM>" form is a certificate too, although it does not start with a PEM header.
         const bool isCertificate = IsTicketCertificate(ev->Get()->Ticket)
-            || ticketType == TDerived::TTokenRecord::CertificateAuthType;
+            || ticketType == NAuthType::Certificate;
         if (isCertificate != isClientCertificate) {
             CounterTicketsReceived->Inc();
             TEvTicketParser::TError error;
@@ -1114,7 +1105,7 @@ private:
         }
         if (isClientCertificate) {
             ticket = ev->Get()->Ticket;
-            ticketType = TDerived::TTokenRecord::CertificateAuthType;
+            ticketType = NAuthType::Certificate;
         }
 
         TString key = GetKey(ev->Get());

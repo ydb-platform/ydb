@@ -108,6 +108,7 @@ public:
     using NACLibProto::TUserToken::SetSanitizedToken;
     using NACLibProto::TUserToken::GetSubjectType;
     using NACLibProto::TUserToken::SetSubjectType;
+    using NACLibProto::TUserToken::GetAuthType;
     TVector<TSID> GetGroupSIDs() const;
     TString GetOriginalUserToken() const;
     TString SerializeAsString() const;

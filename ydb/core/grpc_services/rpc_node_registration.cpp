@@ -73,7 +73,7 @@ public:
         if (request->has_path()) {
             nodeBrokerRequest->Record.SetPath(request->path());
         }
-        nodeBrokerRequest->Record.SetAuthorizedByCertificate(IsNodeAuthorizedByCertificate);
+        nodeBrokerRequest->Record.SetAuthorizedByCertificate(IsCertificateToken(Request->GetInternalToken().Get()));
 
         NTabletPipe::SendData(ctx, NodeBrokerPipe, nodeBrokerRequest.Release());
 
@@ -259,7 +259,6 @@ private:
     Ydb::Discovery::NodeRegistrationResult Result;
     Ydb::StatusIds_StatusCode Status = Ydb::StatusIds::SUCCESS;
     TActorId NodeBrokerPipe;
-    bool IsNodeAuthorizedByCertificate = false;
     TEvInterconnect::TEvNodesInfo::TPtr EvNodesInfo;
 };
 

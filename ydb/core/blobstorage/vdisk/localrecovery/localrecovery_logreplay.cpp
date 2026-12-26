@@ -395,95 +395,6 @@ namespace NKikimr {
             }
         }
 
-        void PutLogoBlobsBatchToHull(
-                const TActorContext &ctx,
-                std::shared_ptr<TFreshAppendixLogoBlobs> &&logoBlobs,
-                TLsnSeg seg)
-        {
-            // skip records that already in index
-            if (LocRecCtx->HullDbRecovery->GetHullDs()->LogoBlobs->SkipRecord(seg.Last)) {
-                LocRecCtx->RecovInfo->FreshSkipLogoBlobsBatch();
-                YDB_LOG_DEBUG_CTX(ctx, "RECORD (LOGOBLOBS_BATCH) SKIPPED",
-                    {"VDiskLogPrefix", LocRecCtx->VCtx->VDiskLogPrefix},
-                    {"lsn", seg});
-            } else {
-                LocRecCtx->RecovInfo->FreshApplyLogoBlobsBatch();
-                YDB_LOG_DEBUG_CTX(ctx, "RECORD (LOGOBLOBS_BATCH) ADDED",
-                    {"VDiskLogPrefix", LocRecCtx->VCtx->VDiskLogPrefix},
-                    {"lsn", seg});
-
-                LocRecCtx->HullDbRecovery->ReplaySyncDataCmd_LogoBlobsBatch(ctx, std::move(logoBlobs),
-                        seg, THullDbRecovery::RECOVERY);
-            }
-        }
-
-        void PutBlocksBatchToHull(
-                const TActorContext &ctx,
-                std::shared_ptr<TFreshAppendixBlocks> &&blocks,
-                TLsnSeg seg)
-        {
-            // skip records that already in index
-            if (LocRecCtx->HullDbRecovery->GetHullDs()->Blocks->SkipRecord(seg.Last)) {
-                LocRecCtx->RecovInfo->FreshSkipBlocksBatch();
-                YDB_LOG_DEBUG_CTX(ctx, "RECORD (BLOCKS_BATCH) SKIPPED",
-                    {"VDiskLogPrefix", LocRecCtx->VCtx->VDiskLogPrefix},
-                    {"lsn", seg});
-            } else {
-                LocRecCtx->RecovInfo->FreshApplyBlocksBatch();
-                YDB_LOG_DEBUG_CTX(ctx, "RECORD (BLOCKS_BATCH) ADDED",
-                    {"VDiskLogPrefix", LocRecCtx->VCtx->VDiskLogPrefix},
-                    {"lsn", seg});
-
-                LocRecCtx->HullDbRecovery->ReplaySyncDataCmd_BlocksBatch(ctx, std::move(blocks),
-                        seg, THullDbRecovery::RECOVERY);
-            }
-        }
-
-        void PutBarriersBatchToHull(
-                const TActorContext &ctx,
-                std::shared_ptr<TFreshAppendixBarriers> &&barriers,
-                TLsnSeg seg)
-        {
-            // skip records that already in index
-            if (LocRecCtx->HullDbRecovery->GetHullDs()->Barriers->SkipRecord(seg.Last)) {
-                LocRecCtx->RecovInfo->FreshSkipBarriersBatch();
-                YDB_LOG_DEBUG_CTX(ctx, "RECORD (BARRIERS_BATCH) SKIPPED",
-                    {"VDiskLogPrefix", LocRecCtx->VCtx->VDiskLogPrefix},
-                    {"lsn", seg});
-            } else {
-                LocRecCtx->RecovInfo->FreshApplyBarriersBatch();
-                YDB_LOG_DEBUG_CTX(ctx, "RECORD (BARRIERS_BATCH) ADDED",
-                    {"VDiskLogPrefix", LocRecCtx->VCtx->VDiskLogPrefix},
-                    {"lsn", seg});
-                LocRecCtx->HullDbRecovery->ReplaySyncDataCmd_BarriersBatch(ctx, std::move(barriers),
-                        seg, THullDbRecovery::RECOVERY);
-            }
-        }
-
-        void ApplySyncDataViaBatch(const TActorContext &ctx, ui64 recordLsn) {
-            LocalSyncDataMsg.UnpackData(LocRecCtx->VCtx);
-
-            auto &freshBatch = LocalSyncDataMsg.Extracted;
-            ui64 curLsn = recordLsn - freshBatch.GetRecords() + 1;
-            if (freshBatch.LogoBlobs) {
-                const ui64 logoBlobsCount = freshBatch.LogoBlobs->GetSize();
-                PutLogoBlobsBatchToHull(ctx, std::move(freshBatch.LogoBlobs), {curLsn, curLsn + logoBlobsCount - 1});
-                curLsn += logoBlobsCount;
-            }
-
-            if (freshBatch.Blocks) {
-                const ui64 blocksCount = freshBatch.Blocks->GetSize();
-                PutBlocksBatchToHull(ctx, std::move(freshBatch.Blocks), {curLsn, curLsn + blocksCount - 1});
-                curLsn += blocksCount;
-            }
-
-            if (freshBatch.Barriers) {
-                const ui64 barriersCount = freshBatch.Barriers->GetSize();
-                PutBarriersBatchToHull(ctx, std::move(freshBatch.Barriers), {curLsn, curLsn + barriersCount - 1});
-                curLsn += barriersCount;
-            }
-        }
-
         EDispatchStatus HandleSyncData(const TActorContext &ctx, const NPDisk::TLogRecord &record) {
             TMemoryInput str(record.Data.GetData(), record.Data.GetSize());
             bool success = LocalSyncDataMsg.Deserialize(str);
@@ -491,11 +402,7 @@ namespace NKikimr {
                 return EDispatchStatus::Error;
 
             // data to apply
-#ifdef UNPACK_LOCALSYNCDATA
-            ApplySyncDataViaBatch(ctx, record.Lsn);
-#else
             ApplySyncDataByRecord(ctx, record.Lsn);
-#endif
 
             if (LocRecCtx->SyncerData) {
                 LocRecCtx->SyncerData->PutFromRecoveryLog(LocalSyncDataMsg.VDiskID, LocalSyncDataMsg.SyncState,

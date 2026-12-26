@@ -229,6 +229,34 @@ namespace NKikimr {
             check(T::TForwardIterator(hullCtx, &snap), withMerge, [](auto& iter) { return iter.GetCurKey(); });
             check(T::TIteratorWOMerge(hullCtx, &snap), withoutMerge, [](auto& iter) { return iter.GetUnmergedKey(); });
         }
+
+        Y_UNIT_TEST(AppendixOnly) {
+            auto hullCtx = GetLevelIndexSetting().HullCtx;
+            auto seg = MakeIntrusive<TFreshSegment>(hullCtx, ui64(1) << 20, TAppData::TimeProvider->Now(), Arena);
+            UNIT_ASSERT(seg->Empty());
+
+            constexpr ui32 count = 1000;
+            ui64 lsn = 1;
+            const auto put = [&](ui32 generation) {
+                auto appendix = std::make_shared<TAppendix>(hullCtx->VCtx->FreshIndex);
+                for (ui32 step = 1; step <= count; ++step) {
+                    appendix->Add(TKeyLogoBlob(TLogoBlobID(1, generation, step, 0, 0, 0)), TMemRecLogoBlob());
+                }
+                seg->PutAppendix(std::move(appendix), lsn, lsn + count - 1);
+                lsn += count;
+            };
+
+            put(1);
+            UNIT_ASSERT(!seg->Empty());
+            UNIT_ASSERT_VALUES_EQUAL(seg->GetFirstLsn(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(seg->GetLastLsn(), count);
+            UNIT_ASSERT(!seg->NeedsCompactionBySize());
+
+            for (ui32 generation = 2; !seg->NeedsCompactionBySize(); ++generation) {
+                UNIT_ASSERT_C(generation < 1000, "appendices alone must be able to trigger compaction");
+                put(generation);
+            }
+        }
     }
 
 } // NKikimr

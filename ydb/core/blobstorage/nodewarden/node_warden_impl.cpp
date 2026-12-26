@@ -136,6 +136,7 @@ TNodeWarden::TNodeWarden(const TIntrusivePtr<TNodeWardenConfig> &cfg)
     , EnableChecksumCalcAndValidationOnDsProxy(0, 0, 1)
     , EnableDeepScrubbing(false, false, true)
     , EnableFreshSyncDataThrottling(0, 0, 1)
+    , EnableFreshSyncDataAppendix(0, 0, 1)
     , EnableStorageRetroTraceGeneration(DefaultEnableStorageRetroTraceGeneration, false, true)
     , EnableStorageRetroTraceCollectionSlowRequests(DefaultEnableStorageRetroTraceCollectionSlowRequests, false, true)
 {
@@ -646,6 +647,7 @@ void TNodeWarden::Bootstrap() {
         TControlBoard::RegisterSharedControl(EnableChecksumCalcAndValidationOnDsProxy, icb->DSProxyControls.EnableChecksumCalcAndValidationOnDsProxy);
 
         TControlBoard::RegisterSharedControl(EnableFreshSyncDataThrottling, icb->VDiskControls.EnableFreshSyncDataThrottling);
+        TControlBoard::RegisterSharedControl(EnableFreshSyncDataAppendix, icb->VDiskControls.EnableFreshSyncDataAppendix);
         TControlBoard::RegisterSharedControl(EnableStorageRetroTraceGeneration,
                 icb->RetroTracingControls.EnableStorageGeneration);
         TControlBoard::RegisterSharedControl(EnableStorageRetroTraceCollectionSlowRequests,

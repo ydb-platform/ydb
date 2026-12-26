@@ -7,6 +7,8 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/hull_ds_all.h>
 #include <ydb/core/base/blobstorage.h>
 
+#include <optional>
+
 
 namespace NKikimr {
 
@@ -17,16 +19,15 @@ namespace NKikimr {
     struct TEvLocalSyncData :
         public TEventLocal<TEvLocalSyncData, TEvBlobStorage::EvLocalSyncData>
     {
-        // NOTES on Extracted field:
-        // The Data field of TEvLocalSyncDatafield contains sync data that we got from another VDisk.
-        // Extracted has this data prepared for being applied to the Hull database. Preparation
-        // takes time and CPU, so it's better to do this async
+        // The Data field contains sync data that we got from another VDisk. It is what gets written to the recovery log.
+        // The other two hold the same data decoded; that takes CPU, so it is better done outside of Skeleton.
 
         TVDiskID VDiskID;           // data obtained from this vdisk
         TSyncState SyncState;       // current sync state
         TString Data;               // data from other node to apply
 
-        TFreshBatch Extracted;      // upacked Data that is ready to be applied to Hull
+        TFreshBatch Extracted;      // unpacked Data for full sync, which writes it directly to SST
+        std::optional<TFreshSyncBatch> Prepared; // unpacked Data that is ready to be applied to Hull
 
         ui64 LogoBlobsSize = 0;
         ui64 BlocksSize = 0;
@@ -39,8 +40,12 @@ namespace NKikimr {
         void Serialize(IOutputStream &s) const;
         bool Deserialize(IInputStream &s);
 
-        // prepare data from the field Data for inserting into Hull database
+        // fill in Extracted from Data
         void UnpackData(const TIntrusivePtr<TVDiskContext> &vctx);
+
+        // fill in Prepared from Data
+        void Prepare(const TIntrusivePtr<TVDiskContext> &vctx);
+        void SetPrepared(TFreshSyncBatch&& batch);
 
         size_t ByteSize() const {
             return sizeof(TVDiskID) + sizeof(TSyncState) + sizeof(ui32) + Data.size();

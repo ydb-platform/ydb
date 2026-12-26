@@ -216,5 +216,31 @@ namespace NKikimr {
                 CheckSnap(lastSnap, lastCanonized);
             }
         }
+
+        Y_UNIT_TEST(OneCompactionAtATime) {
+            TSTree<TBundle, TCtx> stree(TCtx(), 4, 4, 4);
+            int next = 0;
+            const auto add = [&](int count) {
+                while (count--) {
+                    stree.Add(std::make_shared<TBundle>(next++));
+                }
+            };
+
+            add(5);
+            auto job = stree.Compact();
+            UNIT_ASSERT(job);
+            add(5);
+            UNIT_ASSERT(!stree.Compact()); // it would start from the same elements as the job in progress
+            job->Work();
+            job = stree.ApplyCompactionResult(job);
+            UNIT_ASSERT(job); // the elements added meanwhile have reached the threshold
+            UNIT_ASSERT(!stree.Compact());
+            job->Work();
+            UNIT_ASSERT(!stree.ApplyCompactionResult(job));
+
+            CheckSnap(stree.GetSnapshot(), "Staging: \nLevel# 0 Value# [0 1 2 3 4]\nLevel# 0 Value# [5 6 7 8 9]\n");
+            add(5);
+            UNIT_ASSERT(stree.Compact());
+        }
     }
 } // NKikimr

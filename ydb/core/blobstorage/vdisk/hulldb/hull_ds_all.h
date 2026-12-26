@@ -5,6 +5,9 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/barriers/barriers_public.h>
 #include "hull_ds_all_snap.h"
 
+#include <variant>
+#include <vector>
+
 namespace NKikimr {
 
     ////////////////////////////////////////////////////////////////////////////
@@ -49,10 +52,35 @@ namespace NKikimr {
             Blocks.reset();
             Barriers.reset();
         }
-        ui64 GetRecords() const {
-            return (LogoBlobs ? LogoBlobs->GetSize() : 0)
-                + (Blocks ? Blocks->GetSize() : 0) + (Barriers ? Barriers->GetSize() : 0);
-        }
+    };
+
+    ////////////////////////////////////////////////////////////////////////////
+    // Incremental sync data decoded and sorted ahead of Skeleton.
+    // Only LogoBlobs make up an appendix: there is a record per peer for every blob written. Blocks and
+    // barriers are rare and have in-memory state updated record by record, so they are still applied one by one.
+    ////////////////////////////////////////////////////////////////////////////
+    struct TFreshSyncBatch {
+        struct TBlock {
+            ui64 TabletId;
+            ui32 Generation;
+            ui64 IssuerGuid;
+        };
+        struct TBarrier {
+            TKeyBarrier Key;
+            TMemRecBarrier MemRec;
+        };
+        struct TOther {
+            ui32 Index; // position in the source fragment, i.e. offset of the record's LSN in the batch's LSN segment
+            std::variant<TBlock, TBarrier> Record;
+        };
+
+        std::shared_ptr<TFreshAppendixLogoBlobs> LogoBlobs; // sorted, one record per key
+        std::vector<TOther> Others; // in the source order
+        // Number of records in the source fragment. Every one of them takes an LSN, even if it has been merged with
+        // another one: recovery replays the fragment record by record and derives their LSNs from this number.
+        ui32 Records = 0;
+        ui32 Blocks = 0;
+        ui32 Barriers = 0;
     };
 
     ////////////////////////////////////////////////////////////////////////////

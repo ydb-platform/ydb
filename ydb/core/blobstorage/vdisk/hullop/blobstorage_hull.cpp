@@ -9,6 +9,8 @@
 #include <ydb/core/blobstorage/vdisk/common/blobstorage_dblogcutter.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgreader.h>
 
+#include <util/generic/overloaded.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_HULLRECS
 
 template<>
@@ -580,23 +582,16 @@ namespace NKikimr {
         return seg;
     }
 
-    TLsnSeg THull::AllocateLsnForSyncDataCmd(const TFreshBatch &freshBatch) {
-        const ui64 logoBlobsCount = freshBatch.LogoBlobs ? freshBatch.LogoBlobs->GetSize() : 0;
-        const ui64 blocksCount = freshBatch.Blocks ? freshBatch.Blocks->GetSize() : 0;
-        const ui64 barriersCount = freshBatch.Barriers ? freshBatch.Barriers->GetSize() : 0;
-        const ui64 lsnAdvance = logoBlobsCount + blocksCount + barriersCount;
+    TLsnSeg THull::AllocateLsnForSyncDataCmd(const TFreshSyncBatch &batch) {
+        // the same LSN layout as for the source fragment, see TFreshSyncBatch::Records
+        Y_VERIFY_S(batch.Records > 0, HullDs->HullCtx->VCtx->VDiskLogPrefix);
+        auto seg = Fields->LsnMngr->AllocLsnForHull(batch.Records);
 
-        // allocate LsnSeg; we reserve a diapason of lsns since we put multiple records
-        Y_VERIFY_S(lsnAdvance > 0, HullDs->HullCtx->VCtx->VDiskLogPrefix);
-        auto seg = Fields->LsnMngr->AllocLsnForHull(lsnAdvance);
-
-        if (freshBatch.Blocks) {
-            ui64 curLsn = seg.First + logoBlobsCount;
-            TFreshAppendixBlocks::TIterator it(HullDs->HullCtx, freshBatch.Blocks.get());
-            it.SeekToFirst();
-            while (it.Valid()) {
-                BlocksCache.UpdateInFlight(it.GetCurKey().TabletId, {it.GetMemRec().BlockedGeneration, 0}, curLsn++);
-                it.Next();
+        // update blocks cache by blocks that are in flight
+        for (const auto& item : batch.Others) {
+            if (const auto *block = std::get_if<TFreshSyncBatch::TBlock>(&item.Record)) {
+                BlocksCache.UpdateInFlight(block->TabletId, {block->Generation, block->IssuerGuid},
+                    seg.First + item.Index);
             }
         }
 
@@ -656,72 +651,48 @@ namespace NKikimr {
             false, Fields->AllowGarbageCollection);
     }
 
-    // run fresh segment or fresh appendix compaction if required
-    template <class TKey, class TMemRec>
-    void CompactFreshIfRequired(
-            const TActorContext &ctx,
-            TIntrusivePtr<THullDs> &hullDs,
-            std::shared_ptr<TLevelIndexRunTimeCtx<TKey, TMemRec>> &rtCtx,
-            TLevelIndex<TKey, TMemRec> &levelIndex,
-            bool allowGarbageCollection)
-    {
-        // try to start fresh compaction
-        bool freshSegmentCompaction = CompactFreshSegmentIfRequired<TKey, TMemRec>(hullDs, nullptr, 0, rtCtx, ctx, false,
-            allowGarbageCollection);
-        if (!freshSegmentCompaction) {
-            // if not, try to start appendix compaction
-            auto cjob = levelIndex.CompactFreshAppendix();
-            if (!cjob.Empty()) {
-                // we don't save actorId, because the actor we born only has Bootstrap method and that's all
-                RunFreshAppendixCompaction<TKey, TMemRec>(ctx, hullDs->HullCtx->VCtx,
-                        levelIndex.LIActor, std::move(cjob));
-            }
-        }
-    }
-
     void THull::AddSyncDataCmd(
             const TActorContext &ctx,
-            TFreshBatch &&freshBatch,
+            TFreshSyncBatch &&batch,
             const TLsnSeg &seg,
             const TReplySender &replySender)
     {
-        ui64 curLsn = seg.First;
-        if (freshBatch.LogoBlobs) {
-            const ui64 logoBlobsCount = freshBatch.LogoBlobs->GetSize();
-            TLsnSeg s(curLsn, curLsn + logoBlobsCount - 1);
-            ReplaySyncDataCmd_LogoBlobsBatch(ctx, std::move(freshBatch.LogoBlobs), s, THullDbRecovery::NORMAL);
-            curLsn += logoBlobsCount;
-            CompactFreshIfRequired<TKeyLogoBlob, TMemRecLogoBlob>(ctx, HullDs,
-                    Fields->LogoBlobsRunTimeCtx, *HullDs->LogoBlobs, Fields->AllowGarbageCollection);
+        Y_VERIFY_S(seg.Last - seg.First + 1 == batch.Records, HullDs->HullCtx->VCtx->VDiskLogPrefix);
+
+        if (batch.LogoBlobs) {
+            // The appendix lands in a single Fresh segment and claims all the LSNs of the batch, so LogoBlobs are
+            // either compacted all together or not at all, which is what recovery relies on.
+            ReplaySyncDataCmd_LogoBlobsBatch(ctx, std::move(batch.LogoBlobs), seg, THullDbRecovery::NORMAL);
         }
 
-        if (freshBatch.Blocks) {
-            const ui64 blocksCount = freshBatch.Blocks->GetSize();
-            TLsnSeg s(curLsn, curLsn + blocksCount - 1);
+        for (const auto& item : batch.Others) {
+            const ui64 lsn = seg.First + item.Index;
+            std::visit(TOverloaded{
+                [&](const TFreshSyncBatch::TBlock& block) {
+                    ReplayAddBlockCmd(ctx, block.TabletId, block.Generation, block.IssuerGuid, lsn,
+                        THullDbRecovery::NORMAL);
+                    Fields->DelayedResponses.ConfirmLsn(lsn, replySender);
+                },
+                [&](const TFreshSyncBatch::TBarrier& barrier) {
+                    const auto& [key, memRec] = barrier;
+                    ReplayAddBarrierCmd(ctx, key.TabletId, key.Channel, key.Gen, key.GenCounter, memRec.CollectGen,
+                        memRec.CollectStep, key.Hard, memRec.Ingress, lsn, THullDbRecovery::NORMAL);
+                }
+            }, item.Record);
+        }
 
-            // confirm lsns
-            TFreshAppendixBlocks::TIterator it(HullDs->HullCtx, freshBatch.Blocks.get());
-            it.SeekToFirst();
-            while (it.Valid()) {
-                Fields->DelayedResponses.ConfirmLsn(curLsn++, replySender);
-                it.Next();
+        // run compaction if required
+        if (!CompactFreshLogoBlobsIfRequired(ctx)) {
+            if (auto job = HullDs->LogoBlobs->CompactFreshAppendix(); !job.Empty()) {
+                // we don't save actorId, because the actor we born only has Bootstrap method and that's all
+                RunFreshAppendixCompaction<TKeyLogoBlob, TMemRecLogoBlob>(ctx, HullDs->HullCtx->VCtx,
+                    HullDs->LogoBlobs->LIActor, std::move(job));
             }
-
-            ReplaySyncDataCmd_BlocksBatch(ctx, std::move(freshBatch.Blocks), s, THullDbRecovery::NORMAL);
-            // curLsn already updated in cycle
-            CompactFreshIfRequired<TKeyBlock, TMemRecBlock>(ctx, HullDs,
-                Fields->BlocksRunTimeCtx, *HullDs->Blocks, Fields->AllowGarbageCollection);
         }
-
-        if (freshBatch.Barriers) {
-            const ui64 barriersCount = freshBatch.Barriers->GetSize();
-            TLsnSeg s(curLsn, curLsn + barriersCount - 1);
-            ReplaySyncDataCmd_BarriersBatch(ctx, std::move(freshBatch.Barriers), s, THullDbRecovery::NORMAL);
-            curLsn += barriersCount;
-            CompactFreshIfRequired<TKeyBarrier, TMemRecBarrier>(ctx, HullDs,
-                Fields->BarriersRunTimeCtx, *HullDs->Barriers, Fields->AllowGarbageCollection);
-        }
-        Y_VERIFY_S(curLsn == seg.Last + 1, HullDs->HullCtx->VCtx->VDiskLogPrefix);
+        CompactFreshSegmentIfRequired<TKeyBlock, TMemRecBlock>(HullDs, nullptr, 0, Fields->BlocksRunTimeCtx, ctx, false,
+            Fields->AllowGarbageCollection);
+        CompactFreshSegmentIfRequired<TKeyBarrier, TMemRecBarrier>(HullDs, nullptr, 0, Fields->BarriersRunTimeCtx, ctx,
+            false, Fields->AllowGarbageCollection);
     }
 
     void THull::AddLocalSyncDataInFlight(ui64 logoBlobsSize, ui64 blocksSize, ui64 barriersSize) {
@@ -871,8 +842,8 @@ namespace NKikimr {
         });
     }
 
-    void THull::CompactFreshLogoBlobsIfRequired(const TActorContext& ctx) {
-        CompactFreshSegmentIfRequired<TKeyLogoBlob, TMemRecLogoBlob>(HullDs, Fields->HugeBlobCtx,
+    bool THull::CompactFreshLogoBlobsIfRequired(const TActorContext& ctx) {
+        return CompactFreshSegmentIfRequired<TKeyLogoBlob, TMemRecLogoBlob>(HullDs, Fields->HugeBlobCtx,
             Fields->MinHugeBlobInBytes, Fields->LogoBlobsRunTimeCtx, ctx, false, Fields->AllowGarbageCollection);
     }
 

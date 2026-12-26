@@ -218,7 +218,7 @@ namespace NKikimr {
 
         ///////////////// SYNC //////////////////////////////////////////////////////
         TLsnSeg AllocateLsnForSyncDataCmd(const TString &data);
-        TLsnSeg AllocateLsnForSyncDataCmd(const TFreshBatch &freshBatch);
+        TLsnSeg AllocateLsnForSyncDataCmd(const TFreshSyncBatch &batch);
         void AddSyncDataCmd(
                 const TActorContext &ctx,
                 const TString &data,
@@ -226,7 +226,7 @@ namespace NKikimr {
                 const TReplySender &replySender);
         void AddSyncDataCmd(
                 const TActorContext &ctx,
-                TFreshBatch &&freshBatch,
+                TFreshSyncBatch &&batch,
                 const TLsnSeg &seg,
                 const TReplySender &replySender);
 
@@ -272,7 +272,7 @@ namespace NKikimr {
 
         void ApplyHugeBlobSize(ui32 minHugeBlobInBytes, const TActorContext& ctx);
 
-        void CompactFreshLogoBlobsIfRequired(const TActorContext& ctx);
+        bool CompactFreshLogoBlobsIfRequired(const TActorContext& ctx);
     };
 
     // FIXME:

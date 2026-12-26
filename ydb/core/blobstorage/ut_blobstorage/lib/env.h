@@ -677,6 +677,7 @@ config:
                 ADD_ICB_CONTROL(VDiskControls.HullCompEmergencyMaxSsts, 8, 0, 64, 8);
                 ADD_ICB_CONTROL(VDiskControls.HullCompEmergencyChunkReserve, 1, 0, 64, 1);
                 ADD_ICB_CONTROL(VDiskControls.HullCompEmergencyEnableAtColor, 15, 0, 60, 15);
+                ADD_ICB_CONTROL(VDiskControls.EnableFreshSyncDataAppendix, 0, 0, 1, 0);
 #undef ADD_ICB_CONTROL
 
                 {

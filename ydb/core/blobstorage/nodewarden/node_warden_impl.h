@@ -405,6 +405,7 @@ namespace NKikimr::NStorage {
         TControlWrapper EnableDeepScrubbing;
 
         TControlWrapper EnableFreshSyncDataThrottling;
+        TControlWrapper EnableFreshSyncDataAppendix;
 
         // retro-tracing controls
         TControlWrapper EnableStorageRetroTraceGeneration;

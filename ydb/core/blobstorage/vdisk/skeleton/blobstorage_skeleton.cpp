@@ -2092,11 +2092,9 @@ namespace NKikimr {
         }
 
         void Handle(TEvLocalSyncData::TPtr &ev, const TActorContext &ctx) {
-#ifdef UNPACK_LOCALSYNCDATA
-            Y_VERIFY_S(ev->Get()->Extracted.IsReady(), VCtx->VDiskLogPrefix);
-#else
-            ev->Get()->CalculateSizesFromData();
-#endif
+            if (!ev->Get()->Prepared) {
+                ev->Get()->CalculateSizesFromData();
+            }
 
             if (!LocalSyncDataQueue.empty()) {
                 LocalSyncDataQueue.push(ev);
@@ -2158,12 +2156,10 @@ namespace NKikimr {
                 return;
             }
 
-#ifdef UNPACK_LOCALSYNCDATA
-            Y_VERIFY_S(ev->Get()->Extracted.IsReady(), VCtx->VDiskLogPrefix);
-            TLsnSeg seg = Hull->AllocateLsnForSyncDataCmd(ev->Get()->Extracted);
-#else
-            TLsnSeg seg = Hull->AllocateLsnForSyncDataCmd(ev->Get()->Data);
-#endif
+            const auto& prepared = ev->Get()->Prepared;
+            TLsnSeg seg = prepared
+                ? Hull->AllocateLsnForSyncDataCmd(*prepared)
+                : Hull->AllocateLsnForSyncDataCmd(ev->Get()->Data);
             auto result = NActors::MakeEventUnique<TEvLocalSyncDataResult>(NKikimrProto::OK, now, SyncLogIFaceGroup.LocalSyncResMsgsPtr(),
                 nullptr);
 

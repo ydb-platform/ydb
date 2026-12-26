@@ -267,11 +267,12 @@ namespace NKikimr {
         hull.RemoveLocalSyncDataInFlight(
             OrigEv->Get()->LogoBlobsSize, OrigEv->Get()->BlocksSize, OrigEv->Get()->BarriersSize);
 
-#ifdef UNPACK_LOCALSYNCDATA
-        hull.AddSyncDataCmd(ctx, std::move(OrigEv->Get()->Extracted), Seg, replySender);
-#else
-        hull.AddSyncDataCmd(ctx, OrigEv->Get()->Data, Seg, replySender);
-#endif
+        if (auto& prepared = OrigEv->Get()->Prepared) {
+            hull.AddSyncDataCmd(ctx, std::move(*prepared), Seg, replySender);
+            prepared.reset();
+        } else {
+            hull.AddSyncDataCmd(ctx, OrigEv->Get()->Data, Seg, replySender);
+        }
         Span.EndOk();
         SendVDiskResponse(ctx, OrigEv->Sender, Result.release(), OrigEv->Cookie, vCtx, {});
         TActivationContext::Send(std::unique_ptr<IEventHandle>(OrigEv->Forward(SyncLogActorId).Release()));

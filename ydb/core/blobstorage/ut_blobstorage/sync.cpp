@@ -87,6 +87,244 @@ Y_UNIT_TEST_SUITE(BlobStorageSync) {
             "The rejected metadata batch must be fetched again and applied");
     }
 
+    struct TFreshAppendixTest {
+        static constexpr ui32 NumNodes = 8;
+
+        TEnvironmentSetup Env;
+        std::vector<TControlWrapper> CuttingControls;
+        TIntrusivePtr<TBlobStorageGroupInfo> Info;
+
+        explicit TFreshAppendixTest(bool cutting)
+            : Env({
+                .NodeCount = NumNodes,
+                .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+            })
+        {
+            SetAppendix(true);
+            for (ui32 nodeId = 1; nodeId <= NumNodes; ++nodeId) {
+                CuttingControls.emplace_back(cutting, 0, 1);
+                TControlBoard::RegisterSharedControl(CuttingControls.back(),
+                    Env.Runtime->GetNode(nodeId)->AppData->Icb->VDiskControls.EnableLocalSyncLogDataCutting);
+            }
+            Env.CreateBoxAndPool(1, 1);
+            Env.Sim(TDuration::Seconds(30));
+            Info = Env.GetGroupInfo(Env.GetGroups().front());
+        }
+
+        void SetAppendix(bool enable) {
+            Env.SetIcbControl(0, "VDiskControls.EnableFreshSyncDataAppendix", enable);
+        }
+
+        ui64 AppendixRecords(ui32 orderNumber) {
+            const auto stat = Env.SyncQuery<TEvVDiskStatResponse, TEvVDiskStatRequest>(Info->GetActorId(orderNumber));
+            const auto& fresh = stat->Record.statistic().logoblobs().fresh();
+            return fresh.current().appendix_tree().inserted_elements()
+                + fresh.dreg().appendix_tree().inserted_elements()
+                + fresh.old().appendix_tree().inserted_elements();
+        }
+
+        // full index state of the blobs on every disk; a disk that knows nothing about a blob has nullopt for it
+        std::vector<std::optional<ui64>> CollectIngress(const std::vector<TLogoBlobID>& blobs) {
+            std::vector<std::optional<ui64>> res;
+            for (ui32 i = 0; i < Info->GetTotalVDisksNum(); ++i) {
+                for (const TLogoBlobID& id : blobs) {
+                    const auto ev = Env.SyncQueryFactory<TEvBlobStorage::TEvVGetResult>(Info->GetActorId(i), [&] {
+                        return TEvBlobStorage::TEvVGet::CreateExtremeIndexQuery(Info->GetVDiskId(i), TInstant::Max(),
+                            NKikimrBlobStorage::FastRead, TEvBlobStorage::TEvVGet::EFlags::ShowInternals, {}, {id});
+                    });
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Record.GetStatus(), NKikimrProto::OK);
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Record.ResultSize(), 1);
+                    const auto& item = ev->Record.GetResult(0);
+                    res.push_back(item.HasIngress() ? std::make_optional<ui64>(item.GetIngress()) : std::nullopt);
+                }
+            }
+            return res;
+        }
+
+        void RestartAll() {
+            for (ui32 nodeId = 1; nodeId <= NumNodes; ++nodeId) {
+                Env.StopNode(nodeId);
+            }
+            for (ui32 nodeId = 1; nodeId <= NumNodes; ++nodeId) {
+                Env.StartNode(nodeId);
+            }
+            Env.Sim(TDuration::Seconds(60));
+        }
+
+        void CheckRead(const TLogoBlobID& id, const TString& data) {
+            const TActorId edge = Env.Runtime->AllocateEdgeActor(1);
+            Env.Runtime->WrapInActorContext(edge, [&] {
+                SendToBSProxy(edge, Info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
+                    NKikimrBlobStorage::EGetHandleClass::FastRead));
+            });
+            const auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge);
+            UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(res->Get()->ResponseSz, 1);
+            UNIT_ASSERT_VALUES_EQUAL(res->Get()->Responses[0].Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(res->Get()->Responses[0].Buffer.ConvertToString(), data);
+        }
+    };
+
+    void TestFreshAppendixRestart(bool cutting) {
+        TFreshAppendixTest test(cutting);
+        auto& env = test.Env;
+        const TString data(100, 'x');
+        std::vector<TLogoBlobID> blobs;
+
+        const auto write = [&](ui32 rounds) {
+            for (ui32 round = 0; round < rounds; ++round) {
+                for (ui32 i = 0; i < 10; ++i) {
+                    blobs.emplace_back(1 + i % 3, 1, blobs.size() + 1, 0, data.size(), 0);
+                    env.PutBlob(test.Info->GroupID.GetRawId(), blobs.back(), data);
+                }
+                env.Sim(TDuration::Seconds(5)); // a batch from every peer per round
+            }
+        };
+        const auto appendixRecords = [&] {
+            std::vector<ui64> res;
+            for (ui32 i = 0; i < test.NumNodes; ++i) {
+                res.push_back(test.AppendixRecords(i));
+            }
+            return res;
+        };
+        const auto collectSynced = [&] {
+            env.Sim(TDuration::Seconds(30));
+            auto res = test.CollectIngress(blobs);
+            for (const auto& ingress : res) {
+                UNIT_ASSERT_C(ingress, "every disk must know about every blob");
+            }
+            return res;
+        };
+
+        // enough batches for appendices to be merged with each other
+        write(6);
+        for (ui64 records : appendixRecords()) {
+            UNIT_ASSERT_C(records, "sync data must have gone to appendices");
+        }
+        for (ui32 i = 0; i < test.NumNodes; i += 2) {
+            // a part of batches gets to SST and must not be replayed, the rest is only in the recovery log
+            env.CompactVDisk(test.Info->GetActorId(i), true);
+        }
+        write(6);
+        const auto written = collectSynced();
+
+        test.RestartAll();
+        for (ui64 records : appendixRecords()) {
+            UNIT_ASSERT_VALUES_EQUAL_C(records, 0, "recovery applies sync data record by record");
+        }
+        UNIT_ASSERT(collectSynced() == written);
+
+        // appendices on top of the records recovered from the log, then without appendices again
+        write(3);
+        UNIT_ASSERT(test.AppendixRecords(0));
+        test.SetAppendix(false);
+        write(3);
+        const auto mixed = collectSynced();
+        test.RestartAll();
+        UNIT_ASSERT(collectSynced() == mixed);
+
+        for (ui32 i = 0; i < test.NumNodes; ++i) {
+            env.CompactVDisk(test.Info->GetActorId(i));
+        }
+        UNIT_ASSERT(collectSynced() == mixed);
+        test.RestartAll();
+        UNIT_ASSERT(collectSynced() == mixed);
+        for (const TLogoBlobID& id : blobs) {
+            test.CheckRead(id, data);
+        }
+    }
+
+    Y_UNIT_TEST(FreshAppendixRestart) {
+        TestFreshAppendixRestart(false);
+    }
+
+    Y_UNIT_TEST(FreshAppendixRestartWithCutting) {
+        TestFreshAppendixRestart(true);
+    }
+
+    void TestFreshAppendixGarbage(bool cutting) {
+        TFreshAppendixTest test(cutting);
+        auto& env = test.Env;
+        const ui32 groupId = test.Info->GroupID.GetRawId();
+        const TString data(100, 'x');
+        const ui64 tabletId = 1;
+        const ui64 blockedTabletId = 2;
+        const ui32 generation = 1;
+        const ui32 numBlobs = 40;
+
+        std::vector<TLogoBlobID> kept;
+        std::vector<TLogoBlobID> garbage;
+        for (ui32 step = 1; step <= numBlobs; ++step) {
+            const TLogoBlobID id(tabletId, generation, step, 0, data.size(), 0);
+            env.PutBlob(groupId, id, data);
+            (step % 2 ? kept : garbage).push_back(id);
+        }
+        env.Sim(TDuration::Seconds(30));
+
+        // the disk learns about the keep flags, the barrier and the block from its peers only
+        const ui32 orderNumber = 3;
+        const TActorId vdiskActorId = test.Info->GetActorId(orderNumber);
+        const TVDiskID vdiskId = test.Info->GetVDiskId(orderNumber);
+        env.StopNode(vdiskActorId.NodeId());
+
+        const TActorId edge = env.Runtime->AllocateEdgeActor(vdiskActorId.NodeId() == 1 ? 2 : 1);
+        env.Runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(tabletId, generation, 1, 0,
+                true, generation, numBlobs, new TVector<TLogoBlobID>(kept.begin(), kept.end()), nullptr,
+                TInstant::Max(), false));
+        });
+        UNIT_ASSERT_VALUES_EQUAL(env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(edge, false)
+            ->Get()->Status, NKikimrProto::OK);
+        env.Runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvBlock>(blockedTabletId, 5, TInstant::Max()));
+        });
+        UNIT_ASSERT_VALUES_EQUAL(env.WaitForEdgeActorEvent<TEvBlobStorage::TEvBlockResult>(edge)
+            ->Get()->Status, NKikimrProto::OK);
+
+        env.StartNode(vdiskActorId.NodeId());
+        env.Sim(TDuration::Seconds(60));
+        UNIT_ASSERT(test.AppendixRecords(orderNumber));
+
+        const auto checkBlock = [&] {
+            const TLogoBlobID id(blockedTabletId, 4, 1, 0, data.size(), 0, 1);
+            const auto res = env.SyncQueryFactory<TEvBlobStorage::TEvVPutResult>(vdiskActorId, [&] {
+                return std::make_unique<TEvBlobStorage::TEvVPut>(id, TRope(TString(test.Info->Type.PartSize(id), 'x')),
+                    vdiskId, false, nullptr, TInstant::Max(), NKikimrBlobStorage::EPutHandleClass::TabletLog, false);
+            });
+            UNIT_ASSERT_VALUES_EQUAL(res->Record.GetStatus(), NKikimrProto::BLOCKED);
+        };
+        const auto checkBlobs = [&] {
+            for (const auto& ingress : test.CollectIngress(kept)) {
+                UNIT_ASSERT_C(ingress, "a blob with the keep flag has been lost");
+            }
+            for (const auto& ingress : test.CollectIngress(garbage)) {
+                UNIT_ASSERT_C(!ingress, "garbage has not been collected");
+            }
+            for (const TLogoBlobID& id : kept) {
+                test.CheckRead(id, data);
+            }
+        };
+
+        checkBlock();
+        for (ui32 i = 0; i < test.NumNodes; ++i) {
+            env.CompactVDisk(test.Info->GetActorId(i));
+        }
+        env.Sim(TDuration::Seconds(30));
+        checkBlobs();
+
+        test.RestartAll();
+        checkBlock();
+        checkBlobs();
+    }
+
+    Y_UNIT_TEST(FreshAppendixGarbage) {
+        TestFreshAppendixGarbage(false);
+    }
+
+    Y_UNIT_TEST(FreshAppendixGarbageWithCutting) {
+        TestFreshAppendixGarbage(true);
+    }
+
     void TestCutting(TBlobStorageGroupType groupType) {
         const ui32 groupSize = groupType.BlobSubgroupSize();
 

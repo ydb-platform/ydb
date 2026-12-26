@@ -58,6 +58,17 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual(replica.try_prepare("fresh", fresh, 0, 1), (True, None))
         self.assertTrue(fresh.conversion_in_progress)
 
+    def test_conversion_identity_survives_replication_and_snapshot_copy(self):
+        names = ["a"]
+        legacy = model.initial_state(1).to_json()
+        del legacy["conversion_id"]
+        old = model.ClusterState.from_json(legacy)
+        unbridged = lifecycle.configure(old, {"bridged": False}, names)
+        converted = lifecycle.start(unbridged, "convert", "", names)
+        self.assertNotEqual(converted.conversion_id, old.conversion_id)
+        replica = model.ClusterState.from_json(converted.to_json())
+        self.assertEqual(model.derive_metadata(replica).conversion_id, converted.conversion_id)
+
     def test_metadata_persists_and_older_details_are_ignored(self):
         with tempfile.TemporaryDirectory() as root:
             path = root + "/replica.json"
@@ -421,7 +432,14 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         await wait_until(lambda: cluster.inst("pile1").state.pending_pile_operation is None)
 
     async def test_reconversion_does_not_complete_a_delayed_remove(self):
-        cluster = await self.make()
+        await self.check_delayed_remove_after_reconversion("pile1")
+
+    async def test_reconversion_missed_by_isolated_replica_does_not_complete_remove(self):
+        await self.check_delayed_remove_after_reconversion("pile3")
+
+    async def check_delayed_remove_after_reconversion(self, survivor):
+        remote = survivor != "pile1"
+        cluster = await self.make(piles=3 if remote else 2)
         label = cluster.label("pile1")
         stub = cluster.bridge(label)
         req = bridge.UpdateClusterStateRequest()
@@ -434,9 +452,19 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         try:
             await wait_until(lambda: cluster.procs["pile1"].runtimes[0].failpoints_json()[0]["hits"] == 1)
             self.assertEqual(cluster.inst("pile1").state.pending_pile_operation["kind"], "REMOVE")
-            await self.control(cluster, "/topology", {"configured_piles": ["pile1"], "bridged": False})
-            converted = await stub.ConvertToBridge(bridge.ConvertToBridgeRequest(), timeout=3)
+            origin = cluster.inst("pile1")
+            if remote:
+                origin.set_blocked([1, 2])
+            await self.control(cluster, "/topology", {"configured_piles": [survivor], "bridged": False}, survivor)
+            target = cluster.bridge(cluster.label(survivor))
+            converted = await target.ConvertToBridge(bridge.ConvertToBridgeRequest(), timeout=3)
             self.assertEqual(converted.operation.status, model.SUCCESS, converted.operation.issues)
+            if remote:
+                # The first snapshot seen after the partition is already bridged again.
+                self.assertIsNotNone(origin.state.pending_pile_operation)
+                origin.set_blocked([1])
+                await origin._pull(cluster.inst(survivor).index, why="reconnect")
+                await wait_until(lambda: origin.state.registry == [survivor] and origin.state.bridged)
             await self.control(cluster, "/reset-prepare", {})
             await self.control(cluster, "/reset-cancel", {})
         finally:

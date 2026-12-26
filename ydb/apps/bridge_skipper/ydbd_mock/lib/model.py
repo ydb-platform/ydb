@@ -109,6 +109,8 @@ class ClusterState:
     registry: typing.Optional[typing.List[typing.Optional[str]]] = None
     conversion_in_progress: bool = False
     pending_pile_operation: typing.Optional[dict] = None
+    # A replica can miss the unbridged snapshot and pull only the next conversion.
+    conversion_id: str = ""
 
     def copy(self) -> "ClusterState":
         return ClusterState(
@@ -125,6 +127,7 @@ class ClusterState:
             registry=copy.deepcopy(self.registry),
             conversion_in_progress=self.conversion_in_progress,
             pending_pile_operation=copy.deepcopy(self.pending_pile_operation),
+            conversion_id=self.conversion_id,
         )
 
     def to_json(self) -> dict:
@@ -142,6 +145,7 @@ class ClusterState:
             "registry": self.registry,
             "conversion_in_progress": self.conversion_in_progress,
             "pending_pile_operation": copy.deepcopy(self.pending_pile_operation),
+            "conversion_id": self.conversion_id,
         }
 
     @staticmethod
@@ -160,6 +164,7 @@ class ClusterState:
             registry=copy.deepcopy(data.get("registry")),
             conversion_in_progress=bool(data.get("conversion_in_progress", False)),
             pending_pile_operation=copy.deepcopy(data.get("pending_pile_operation")),
+            conversion_id=data.get("conversion_id", ""),
         )
 
     def num_piles(self) -> int:

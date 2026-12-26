@@ -3,6 +3,8 @@
 Physical processes are provisioned by Topology; registry slots are independent of
 their inventory indexes. Dropped slots are reused and trailing holes are trimmed.
 """
+import uuid
+
 from ydb.apps.bridge_skipper.ydbd_mock.lib import model
 from ydb.apps.bridge_skipper.ydbd_mock.lib.model import MockError, Stored
 
@@ -77,6 +79,7 @@ def start(current, kind, name, names):
             return fail("Cluster is already bridged one")
         new = model.derive_metadata(current)
         new.bridged = True
+        new.conversion_id = uuid.uuid4().hex
         new.conversion_in_progress = True
         return new
     if not current.bridged:

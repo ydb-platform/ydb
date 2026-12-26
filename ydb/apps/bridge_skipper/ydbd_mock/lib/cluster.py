@@ -322,11 +322,9 @@ class PileInstance:
             if kind == "convert" or result.cancelled():
                 return
             operation_id = snapshot.pending_pile_operation["operation_id"]
-
-            topology_replaced = False
+            conversion_id = snapshot.conversion_id
 
             def observe() -> None:
-                nonlocal topology_replaced
                 if result.done():
                     return
                 if epoch != self._reset_epoch:
@@ -335,9 +333,8 @@ class PileInstance:
                 # Dropping bridge mode clears the pending operation without a BSC result.
                 # Keep waiting for reset or reconversion, but never use the new registry as proof of completion.
                 if not self.state.bridged:
-                    topology_replaced = True
                     return
-                if topology_replaced:
+                if self.state.conversion_id != conversion_id:
                     result.set_result(Outcome(error=MockError(model.INTERNAL_ERROR, "mock: pile topology replaced")))
                     return
                 outcome = self._lifecycle_result(kind, name, operation_id)

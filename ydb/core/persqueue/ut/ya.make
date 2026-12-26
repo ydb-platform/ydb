@@ -52,6 +52,7 @@ SRCS(
     utils_ut.cpp
     events_ut.cpp
     write_id_ut.cpp
+    yellow_stop_ut.cpp
     pqdata_transaction_compat_ut.cpp
 )
 

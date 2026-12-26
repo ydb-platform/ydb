@@ -164,6 +164,7 @@ protected:
             YDB_LOG_DEBUG_COMP(NKikimrServices::KEYVALUE, "TTxRequest Complete",
                 {"keyValue", Self->TabletID()});
             Self->State.PushTrashBeingCommitted(TrashBeingCommitted, ctx);
+            Self->UpdateTabletYellow();
             Self->State.RequestComplete(Intermediate, ctx, Self->Info());
         }
 
@@ -473,10 +474,12 @@ protected:
     }
 
     void Handle(TEvKeyValue::TEvExecuteTransaction::TPtr &ev) {
+        UpdateTabletYellow();
         State.OnEvExecuteTransaction(ev, TActivationContext::AsActorContext(), Info());
     }
 
     void Handle(TEvKeyValue::TEvGetStorageChannelStatus::TPtr &ev) {
+        UpdateTabletYellow();
         State.OnEvGetStorageChannelStatus(ev, TActivationContext::AsActorContext(), Info());
     }
 
@@ -941,13 +944,28 @@ public:
 
     void UpdateTabletYellow() {
         if (Executor()) {
-            State.SetTabletYellowMove(Executor()->GetStats().IsAnyChannelYellowMove);
-            State.SetTabletYellowStop(Executor()->GetStats().IsAnyChannelYellowStop);
+            const NTabletFlatExecutor::TExecutorStats &stats = Executor()->GetStats();
+            // Inline data is stored in the system channels: in the tablet log and in the local database
+            bool isInlineYellowMove = false;
+            bool isInlineYellowStop = false;
+            for (ui32 channel = 0; channel < BLOB_CHANNEL; ++channel) {
+                isInlineYellowMove = isInlineYellowMove || stats.IsYellowMoveChannel(channel);
+                isInlineYellowStop = isInlineYellowStop || stats.IsYellowStopChannel(channel);
+            }
+            State.SetInlineYellowMove(isInlineYellowMove);
+            State.SetInlineYellowStop(isInlineYellowStop);
+            State.SetRejectUserWrites(RejectWritesOnYellowStop() && stats.IsAnyChannelYellowStop);
         } else {
-            State.SetTabletYellowMove(true);
-            State.SetTabletYellowStop(true);
+            State.SetInlineYellowMove(true);
+            State.SetInlineYellowStop(true);
+            State.SetRejectUserWrites(RejectWritesOnYellowStop());
         }
+    }
 
+    // Derived tablets, which store their own metadata using key-value requests,
+    // must reject writes of user data themselves
+    virtual bool RejectWritesOnYellowStop() const {
+        return true;
     }
 
     bool ReassignChannelsEnabled() const override {

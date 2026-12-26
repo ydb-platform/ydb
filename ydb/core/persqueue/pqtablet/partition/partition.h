@@ -184,6 +184,7 @@ public:
         WriteBlobsForCompaction,
         CompactificationWrite,
         ReadBlobForResetOffset,
+        DiskStatusCheck,
         End
     };
 
@@ -258,6 +259,10 @@ private:
     void Handle(TEvPQ::TEvGetMaxSeqNoRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TEvGetPartitionClientInfo::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TEvHandleWriteResponse::TPtr&, const TActorContext& ctx);
+    void Handle(TEvPQ::TEvCheckDiskStatus::TPtr& ev);
+    void HandleDiskStatusResponse(const NKikimrClient::TResponse& response);
+    void OnDiskIsFull();
+    void ScheduleDiskStatusCheck();
     void Handle(TEvPQ::TEvMirrorerCounters::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TEvPartitionOffsets::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TEvPartitionStatus::TPtr& ev, const TActorContext& ctx);
@@ -721,6 +726,7 @@ private:
             CFunc(TEvents::TSystem::Wakeup, HandleWakeup);
             HFuncTraced(TEvKeyValue::TEvResponse, Handle);
             HFuncTraced(TEvPQ::TEvHandleWriteResponse, Handle);
+            hFuncTraced(TEvPQ::TEvCheckDiskStatus, Handle);
             HFuncTraced(TEvPQ::TEvBlobResponse, Handle);
             HFuncTraced(TEvPQ::TEvWrite, HandleOnIdle);
             HFuncTraced(TEvPQ::TEvRead, Handle);
@@ -965,7 +971,6 @@ private:
                                           TAffectedSourceIdsAndConsumers& affectedSourceIdsAndConsumers);
 
     bool HaveWriteMsg = false;
-    bool HaveCheckDisk = false;
     bool HaveDrop = false;
     TMaybe<TPartitionSourceManager::TModificationBatch> SourceIdBatch;
     TMaybe<ProcessParameters> Parameters;
@@ -975,7 +980,7 @@ private:
 
     void AttachPersistRequestSpan(NWilson::TSpan& span); // create persist request span if we have non empty trace id in input span, then link it
 
-    void BeginHandleRequests(TEvKeyValue::TEvRequest* request, const TActorContext& ctx);
+    void BeginHandleRequests(const TActorContext& ctx);
     void EndHandleRequests(TEvKeyValue::TEvRequest* request, const TActorContext& ctx);
     void BeginProcessWrites(const TActorContext& ctx);
     void EndProcessWrites(TEvKeyValue::TEvRequest* request, const TActorContext& ctx);
@@ -1101,6 +1106,8 @@ private:
     TInstant CurrentTimestamp;
 
     bool DiskIsFull;
+    bool DiskStatusCheckInFlight = false; // scheduled or waiting for the response
+    bool DiskIsFullSinceLastCheck = false;
     bool SubDomainDiskQuotaExceeded;
     bool SubDomainStorageSpaceExhausted;
     bool SubDomainStorageSpaceKnown;

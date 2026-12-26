@@ -230,8 +230,20 @@ public:
         ui64 durationMs = (now - GetStatusSentAt).MilliSeconds();
         IntermediateResults->Stat.GetStatusLatencies.push_back(durationMs);
 
-        ui64 cookie = ev->Cookie; // groupId
-        CheckYellow(ev->Get()->StatusFlags, cookie);
+        ui64 cookie = ev->Cookie;
+        ui64 idx = cookie;
+        if (idx >= IntermediateResults->GetStatuses.size()) {
+            TStringStream str;
+            str << "KeyValue# " << TabletInfo->TabletID;
+            str << " EvStatus cookie# " << (ui64)cookie;
+            str << " > GetStatuses# " << (ui32)IntermediateResults->GetStatuses.size();
+            str << " Marker# KV29";
+            ReplyErrorAndDie(ctx, str.Str());
+            return;
+        }
+        TIntermediate::TGetStatus &getStatus = IntermediateResults->GetStatuses[idx];
+        // A failed request may carry the flags of the disks which have replied
+        CheckYellow(ev->Get()->StatusFlags, getStatus.GroupId);
 
         NKikimrProto::EReplyStatus status = ev->Get()->Status;
         if (status != NKikimrProto::OK) {
@@ -251,17 +263,7 @@ public:
                 status == NKikimrProto::TIMEOUT ? NMsgBusProxy::MSTATUS_TIMEOUT : NMsgBusProxy::MSTATUS_INTERNALERROR);
             return;
         }
-        ui64 idx = cookie;
-        if (idx >= IntermediateResults->GetStatuses.size()) {
-            TStringStream str;
-            str << "KeyValue# " << TabletInfo->TabletID;
-            str << " EvStatus cookie# " << (ui64)cookie;
-            str << " > GetStatuses# " << (ui32)IntermediateResults->GetStatuses.size();
-            str << " Marker# KV29";
-            ReplyErrorAndDie(ctx, str.Str());
-            return;
-        }
-        IntermediateResults->GetStatuses[idx].StatusFlags.Merge(ev->Get()->StatusFlags.Raw);
+        getStatus.StatusFlags.Merge(ev->Get()->StatusFlags.Raw);
         ++GetStatusRequestsReplied;
         UpdateRequest(ctx);
     }

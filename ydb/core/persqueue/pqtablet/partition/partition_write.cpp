@@ -2011,7 +2011,7 @@ void TPartition::HandlePendingRequests(const TActorContext& ctx)
     ProcessTxsAndUserActs(ctx);
 }
 
-void TPartition::BeginHandleRequests(TEvKeyValue::TEvRequest* request, const TActorContext& ctx)
+void TPartition::BeginHandleRequests(const TActorContext& ctx)
 {
     PQ_ENSURE(BlobEncoder.Head.PackedSize + BlobEncoder.NewHead.PackedSize <= 2 * MaxSizeCheck);
 
@@ -2019,20 +2019,12 @@ void TPartition::BeginHandleRequests(TEvKeyValue::TEvRequest* request, const TAc
     WriteCycleStartTime = now;
 
     BlobEncoder.HaveData = false;
-    HaveCheckDisk = false;
-
-    if (!DiskIsFull) {
-        return;
-    }
-
-    AddCheckDiskRequest(request, NumChannels);
-    HaveCheckDisk = true;
 }
 
 void TPartition::EndHandleRequests(TEvKeyValue::TEvRequest* request, const TActorContext& ctx)
 {
     ProcessReserveRequests(ctx);
-    if (!BlobEncoder.HaveData && !HaveDrop && !HaveCheckDisk) { //no data writed/deleted
+    if (!BlobEncoder.HaveData && !HaveDrop) { //no data writed/deleted
         return;
     }
 

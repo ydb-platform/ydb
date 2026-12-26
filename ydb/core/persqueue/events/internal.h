@@ -256,7 +256,11 @@ struct TEvPQ {
         EvUnused,
         EvApplyReplicationConfig,
         EvReadBalancerChanged,
+        EvCheckDiskStatus,
         EvEnd,
+    };
+
+    struct TEvCheckDiskStatus : TEventLocal<TEvCheckDiskStatus, EvCheckDiskStatus> {
     };
 
     struct TEvHandleWriteResponse : TEventLocal<TEvHandleWriteResponse, EvHandleWriteResponse> {

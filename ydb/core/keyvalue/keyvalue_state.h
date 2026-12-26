@@ -337,8 +337,9 @@ protected:
     bool IsStatePresent;
     bool IsEmptyDbStart;
     bool IsDamaged;
-    bool IsTabletYellowMove;
-    bool IsTabletYellowStop;
+    bool IsInlineYellowMove;
+    bool IsInlineYellowStop;
+    bool RejectUserWrites = false;
     TActorId ChannelBalancerActorId;
     ui64 InitialCollectsSent = 0;
 
@@ -626,6 +627,12 @@ public:
     bool CheckGeneration(const TActorContext &ctx, NKikimrClient::TKeyValueRequest &kvRequest,
         THolder<TIntermediate> &intermediate);
 
+    bool CheckDiskSpace(const TActorContext &ctx, const NKikimrClient::TKeyValueRequest &kvRequest,
+        THolder<TIntermediate> &intermediate);
+    bool CheckDiskSpace(const TActorContext &ctx, const NKikimrKeyValue::ExecuteTransactionRequest &kvRequest,
+        THolder<TIntermediate> &intermediate);
+    TString MakeOutOfDiskSpaceError() const;
+
     template <typename TGrpcRequestWithLockGeneration>
     bool CheckGeneration(const TActorContext &ctx, TGrpcRequestWithLockGeneration *kvRequest,
             THolder<TIntermediate> &intermediate)
@@ -851,20 +858,17 @@ public:
         return IsDamaged;
     }
 
-    bool GetIsTabletYellowMove() const {
-        return IsTabletYellowMove;
+    // User writes are rejected until the storage has free space again
+    void SetRejectUserWrites(bool reject) {
+        RejectUserWrites = reject;
     }
 
-    bool GetIsTabletYellowStop() const {
-        return IsTabletYellowStop;
+    void SetInlineYellowStop(bool isYellow) {
+        IsInlineYellowStop = isYellow;
     }
 
-    void SetTabletYellowStop(bool isTabletYellow) {
-        IsTabletYellowStop = isTabletYellow;
-    }
-
-    void SetTabletYellowMove(bool isTabletYellow) {
-        IsTabletYellowMove = isTabletYellow;
+    void SetInlineYellowMove(bool isYellow) {
+        IsInlineYellowMove = isYellow;
     }
 
     ui64 GetTrashTotalBytes() const {
@@ -892,6 +896,10 @@ public:
     }
 
 private:
+    // The status of the groups where inline data is stored
+    TStorageStatusFlags GetInlineStatusFlags() const;
+    void UpdateInlineWriteStatusFlags(TIntermediate &intermediate);
+
     static TStateBytes GetIndexRecordBytes(const TString& key, const TIndexRecord& record);
     void SubtractStateBytes(ui64& total, ui64 bytes);
     void AccountIndexRecord(const TString& key, const TIndexRecord& record);

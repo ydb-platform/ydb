@@ -125,6 +125,8 @@ struct TIsSimpleSharedPtr<TSimpleSharedPtr<U>> : std::true_type {
 namespace NKikimr::NPQ {
 
 static const TDuration WAKE_TIMEOUT = TDuration::Seconds(5);
+static const TDuration DISK_STATUS_CHECK_PERIOD = TDuration::Seconds(1);
+static const TDuration DISK_STATUS_CHECK_TIMEOUT = TDuration::Seconds(10);
 static const TDuration UPDATE_AVAIL_SIZE_INTERVAL = TDuration::MilliSeconds(100);
 static const TDuration MIN_UPDATE_COUNTERS_DELAY = TDuration::MilliSeconds(300);
 static const TDuration READ_METRICS_RESET_DELAY = TDuration::Seconds(60);
@@ -352,6 +354,8 @@ void AddCheckDiskRequest(TEvKeyValue::TEvRequest *request, ui32 numChannels) {
     for (ui32 i = 0; i < numChannels; ++i) {
         request->Record.AddCmdGetStatus()->SetStorageChannel(GetChannel(i));
     }
+    // Offsets, source ids and small blobs are stored in the tablet log
+    request->Record.AddCmdGetStatus()->SetStorageChannel(NKikimrClient::TKeyValueRequest::INLINE);
 }
 
 bool TPartition::HasSubDomainSpaceStatus() const {
@@ -757,8 +761,8 @@ void TPartition::HandleWakeup(const TActorContext& ctx) {
 
     AutopartitioningManager->CleanUp();
 
-    // HandlePendingRequests does not run retention while the database is out of space.
-    if (AppData()->FeatureFlags.GetEnableTopicRetentionDeleteLastBlob() || WaitingForSubDomainQuota()) {
+    // There are no writes to run retention while the database or the disk is out of space.
+    if (AppData()->FeatureFlags.GetEnableTopicRetentionDeleteLastBlob() || WaitingForSubDomainQuota() || DiskIsFull) {
         ProcessTxsAndUserActs(ctx);
     }
 }
@@ -1094,6 +1098,10 @@ void TPartition::InitComplete(const TActorContext& ctx) {
     InitializeMLPConsumers();
 
     InitUserInfoForImportantClients(ctx);
+
+    if (DiskIsFull) {
+        ScheduleDiskStatusCheck();
+    }
 
     FillReadFromTimestamps(ctx);
     ProcessPendingEvents(ctx);
@@ -2865,6 +2873,11 @@ void TPartition::Handle(TEvKeyValue::TEvResponse::TPtr& ev, const TActorContext&
         return;
     }
 
+    if (response.HasCookie() && (response.GetCookie() == static_cast<ui64>(ERequestCookie::DiskStatusCheck))) {
+        HandleDiskStatusResponse(response);
+        return;
+    }
+
     //check correctness of response
     if (response.GetStatus() != NMsgBusProxy::MSTATUS_OK) {
         LOG_E(
@@ -2901,24 +2914,10 @@ void TPartition::Handle(TEvKeyValue::TEvResponse::TPtr& ev, const TActorContext&
             }
             diskIsOk = diskIsOk && CheckDiskStatus(response.GetWriteResult(i).GetStatusFlags());
         }
-        DiskIsFull = !diskIsOk;
-    }
-    bool diskIsOk = true;
-    for (ui32 i = 0; i < response.GetStatusResultSize(); ++i) {
-        auto& res = response.GetGetStatusResult(i);
-        if (res.GetStatus() != NKikimrProto::OK) {
-            LOG_E(
-                "OnWrite topic partition are not processed at all, got KV error in CmdGetStatus",
-                {"topicName", TopicName()},
-                {"status", res.GetStatus()}
-            );
-            ctx.Send(TabletActorId, new TEvents::TEvPoisonPill());
-            return;
+        if (!diskIsOk) {
+            // Only a check of all channels can tell that there is free space again
+            OnDiskIsFull();
         }
-        diskIsOk = diskIsOk && CheckDiskStatus(res.GetStatusFlags());
-    }
-    if (response.GetStatusResultSize()) {
-        DiskIsFull = !diskIsOk;
     }
     const auto writeDuration = ctx.Now() - WriteStartTime;
     const auto minWriteLatency = TDuration::MilliSeconds(AppData(ctx)->PQConfig.GetMinWriteLatencyMs());
@@ -2935,6 +2934,68 @@ void TPartition::Handle(TEvKeyValue::TEvResponse::TPtr& ev, const TActorContext&
     }
 }
 
+
+void TPartition::OnDiskIsFull()
+{
+    if (!DiskIsFull) {
+        LOG_W("Disk is full, user writes are rejected",
+            {"topicName", TopicName()});
+    }
+    DiskIsFull = true;
+    DiskIsFullSinceLastCheck = true;
+    ScheduleDiskStatusCheck();
+}
+
+void TPartition::ScheduleDiskStatusCheck()
+{
+    if (DiskStatusCheckInFlight) {
+        return;
+    }
+    DiskStatusCheckInFlight = true;
+    Schedule(DISK_STATUS_CHECK_PERIOD, new TEvPQ::TEvCheckDiskStatus());
+}
+
+void TPartition::Handle(TEvPQ::TEvCheckDiskStatus::TPtr&)
+{
+    THolder<TEvKeyValue::TEvRequest> request = MakeHolder<TEvKeyValue::TEvRequest>();
+    request->Record.SetCookie(static_cast<ui64>(ERequestCookie::DiskStatusCheck));
+    // Without a deadline a lost reply of a group would stop the checks
+    request->Record.SetDeadlineInstantMs((TActivationContext::Now() + DISK_STATUS_CHECK_TIMEOUT).MilliSeconds());
+    AddCheckDiskRequest(request.Get(), NumChannels);
+
+    DiskIsFullSinceLastCheck = false;
+    Send(TabletActorId, request.Release());
+}
+
+void TPartition::HandleDiskStatusResponse(const NKikimrClient::TResponse& response)
+{
+    DiskStatusCheckInFlight = false;
+
+    bool isValid = response.GetStatus() == NMsgBusProxy::MSTATUS_OK && response.GetStatusResultSize() > 0;
+    bool diskIsOk = true;
+    for (const NKikimrClient::TKeyValueResponse::TGetStatusResult& res : response.GetGetStatusResult()) {
+        const TStorageStatusFlags flags = res.GetStatusFlags();
+        // A group may reply OK without the status of its disks
+        isValid = isValid && res.GetStatus() == NKikimrProto::OK && flags.Check(NKikimrBlobStorage::StatusIsValid);
+        diskIsOk = diskIsOk && CheckDiskStatus(flags);
+    }
+
+    if (!isValid) {
+        // Nothing is known about the space, so user writes are still rejected
+        LOG_W("Disk status is unknown",
+            {"topicName", TopicName()},
+            {"reason", response.DebugString()});
+    }
+
+    if (!isValid || !diskIsOk || DiskIsFullSinceLastCheck) {
+        ScheduleDiskStatusCheck();
+        return;
+    }
+
+    LOG_I("Disk has free space, user writes are allowed",
+        {"topicName", TopicName()});
+    DiskIsFull = false;
+}
 
 void TPartition::PushBackDistrTx(TSimpleSharedPtr<TEvPQ::TEvTxCalcPredicate> event)
 {
@@ -3312,20 +3373,15 @@ void TPartition::RunPersist() {
 
     HaveDrop = CleanUp(PersistRequest.Get(), ctx);
     bool haveChanges = HaveDrop;
-    if (DiskIsFull) {
-        AddCheckDiskRequest(PersistRequest.Get(), NumChannels);
-        haveChanges = true;
-    }
 
     ProcessReserveRequests(ctx);
 
     WriteStartTime = TActivationContext::Now();
 
     if (HaveWriteMsg) {
-        if (!DiskIsFull) {
-            EndAppendHeadWithNewWrites(ctx);
-            EndProcessWrites(PersistRequest.Get(), ctx);
-        }
+        // Requests accepted before the disk became full must be completed
+        EndAppendHeadWithNewWrites(ctx);
+        EndProcessWrites(PersistRequest.Get(), ctx);
         EndHandleRequests(PersistRequest.Get(), ctx);
     }
 
@@ -4006,11 +4062,9 @@ void TPartition::CommitWriteOperations(TTransaction& t)
 
     if (!discardStaging) {
         if (!HaveWriteMsg) {
-            BeginHandleRequests(PersistRequest.Get(), ctx);
-            if (!DiskIsFull) {
-                BeginProcessWrites(ctx);
-                BeginAppendHeadWithNewWrites(ctx);
-            }
+            BeginHandleRequests(ctx);
+            BeginProcessWrites(ctx);
+            BeginAppendHeadWithNewWrites(ctx);
             HaveWriteMsg = true;
         }
 
@@ -4644,11 +4698,9 @@ bool TPartition::ExecUserActionOrTransaction(TMessage& msg,
 {
     const auto& ctx = ActorContext();
     if (!HaveWriteMsg) {
-        BeginHandleRequests(request, ctx);
-        if (!DiskIsFull) {
-            BeginProcessWrites(ctx);
-            BeginAppendHeadWithNewWrites(ctx);
-        }
+        BeginHandleRequests(ctx);
+        BeginProcessWrites(ctx);
+        BeginAppendHeadWithNewWrites(ctx);
         HaveWriteMsg = true;
     }
 

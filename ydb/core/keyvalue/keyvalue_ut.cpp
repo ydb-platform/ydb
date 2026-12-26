@@ -5,6 +5,8 @@
 #include "keyvalue_state.h"
 #include "ut/keyvalue_test_enums.h"
 #include <ydb/public/lib/base/msgbus.h>
+#include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/actors/yellow_stop.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/blobstorage/dsproxy/mock/model.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -86,6 +88,9 @@ struct TTestContext {
     THolder<TTestActorRuntime> Runtime;
     TActorId Edge;
     TVector<TIntrusivePtr<NFake::TProxyDS>> DsProxies;
+    TIntrusivePtr<NFake::TProxyDS> MainGroup; // a separate mock group for the main channel
+    TIntrusivePtr<NFake::TProxyDS> ExtraGroup; // and for the other data channels
+    bool EnableTabletSchedule = false;
 
     TTestContext() {
         TabletType = TTabletTypes::KeyValue;
@@ -105,6 +110,10 @@ struct TTestContext {
             DsProxies.emplace_back(new NFake::TProxyDS(TGroupId::FromValue(0)));
             DsProxies.emplace_back(new NFake::TProxyDS(TGroupId::FromValue(2181038080)));
             DsProxies.emplace_back(new NFake::TProxyDS(TGroupId::FromValue(4294967295)));
+            if (MainGroup) {
+                DsProxies.push_back(MainGroup);
+                DsProxies.push_back(ExtraGroup);
+            }
         }
         SetupTabletServices(
             *Runtime,
@@ -115,9 +124,17 @@ struct TTestContext {
             /*forceFollowers*/ false,
             DsProxies);
         setup(*Runtime);
-        CreateTestBootstrapper(*Runtime,
-            CreateTestTabletInfo(TabletId, TabletType, TErasureType::ErasureNone),
-            &CreateKeyValueFlat);
+        TTabletStorageInfo *info = CreateTestTabletInfo(TabletId, TabletType, TErasureType::ErasureNone);
+        if (MainGroup) {
+            for (ui32 channel = NKeyValue::BLOB_CHANNEL; channel < info->Channels.size(); ++channel) {
+                const TIntrusivePtr<NFake::TProxyDS> &group = channel == NKeyValue::BLOB_CHANNEL ? MainGroup : ExtraGroup;
+                info->Channels[channel].History[0].GroupID = group->GetGroupId().GetRawId();
+            }
+        }
+        const TActorId bootstrapper = CreateTestBootstrapper(*Runtime, info, &CreateKeyValueFlat);
+        if (EnableTabletSchedule) {
+            Runtime->EnableScheduleForActor(bootstrapper);
+        }
 
         TDispatchOptions options;
         options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
@@ -4262,6 +4279,480 @@ Y_UNIT_TEST(TestStateBytesCountersDuringStalledWrite) {
         NKikimrKeyValue::Statuses::RSTATUS_OK);
     UNIT_ASSERT_VALUES_EQUAL(refCountsGauge(), GetTabletState(tc, tabletActor).GetStateBytes().RefCountsBytes);
     ExpectContents(tc, {{"m0", TString(30, 'z')}, {"m1", TString(100, 'a')}, {"m2", TString(200, 'b')}});
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// YELLOW STOP
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+struct TYellowStopContext : TTestContext {
+    void Prepare() {
+        // The periodic check of the storage groups is a scheduled event
+        EnableTabletSchedule = true;
+        bool activeZone = false;
+        TTestContext::Prepare(INITIAL_TEST_DISPATCH_NAME, [](TTestActorRuntime &){}, activeZone);
+        Runtime->SetScheduledLimit(100'000);
+    }
+
+    NKikimrClient::TResponse Request(const NKikimrClient::TKeyValueRequest &record) {
+        SendRequest<TEvKeyValue::TEvRequest>(record, *this);
+        return ReceiveKeyValueResponse(*this);
+    }
+
+    static TString MakeValue(const TString &marker) {
+        return marker + TString(1000, 'v');
+    }
+
+    bool Write(const TString &marker, NKikimrClient::TKeyValueRequest::EStorageChannel channel) {
+        SendRequestEvent(MakeWriteRequest(0, marker, MakeValue(marker), channel), *this);
+        const NKikimrClient::TResponse response = ReceiveKeyValueResponse(*this);
+        return response.GetStatus() == NMsgBusProxy::MSTATUS_OK
+            && response.WriteResultSize() == 1
+            && response.GetWriteResult(0).GetStatus() == NKikimrProto::OK;
+    }
+
+    bool Patch(const TString &originalKey, const TString &marker) {
+        NKikimrClient::TKeyValueRequest record;
+        NKikimrClient::TKeyValueRequest::TCmdPatch *patch = record.AddCmdPatch();
+        patch->SetOriginalKey(originalKey);
+        patch->SetPatchedKey(marker);
+        patch->SetStorageChannel(NKikimrClient::TKeyValueRequest::MAIN);
+        NKikimrClient::TKeyValueRequest::TCmdPatch::TDiff *diff = patch->AddDiffs();
+        diff->SetOffset(0);
+        diff->SetValue(marker);
+
+        const NKikimrClient::TResponse response = Request(record);
+        return response.GetStatus() == NMsgBusProxy::MSTATUS_OK
+            && response.PatchResultSize() == 1
+            && response.GetPatchResult(0).GetStatus() == NKikimrProto::OK;
+    }
+
+    NKikimrKeyValue::ExecuteTransactionResult ExecuteTransaction(const TString &marker, ui64 channel) {
+        SendWrite(*this, {{marker, MakeValue(marker)}}, 0, channel, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
+        return ReceiveResponse<TEvKeyValue::TEvExecuteTransactionResponse>(*this);
+    }
+
+    bool Read(const TString &marker) {
+        SendRequestEvent(MakeReadRequest(0, {marker}), *this);
+        const NKikimrClient::TResponse response = ReceiveKeyValueResponse(*this);
+        UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), static_cast<ui32>(NMsgBusProxy::MSTATUS_OK));
+        UNIT_ASSERT_VALUES_EQUAL(response.ReadResultSize(), 1);
+        const NKikimrClient::TKeyValueResponse::TReadResult &result = response.GetReadResult(0);
+        if (result.GetStatus() == NKikimrProto::NODATA) {
+            return false;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(NKikimrProto::EReplyStatus_Name(result.GetStatus()), "OK");
+        UNIT_ASSERT(result.GetValue().StartsWith(marker));
+        return true;
+    }
+
+    void CheckYellowStop(std::function<bool(const TString &marker)> write) {
+        CheckUserWritesStopOnYellowStop(*Runtime, TabletId, {
+            .Write = std::move(write),
+            .Read = [this](const TString &marker) { return Read(marker); },
+        });
+    }
+
+    // The tablet learns about yellow stop from the answer to this write
+    THolder<TYellowStopSimulator> EnterYellowStop() {
+        THolder<TYellowStopSimulator> simulator = MakeHolder<TYellowStopSimulator>(*Runtime, TabletId);
+        simulator->TurnOn();
+        Write("last", NKikimrClient::TKeyValueRequest::MAIN);
+        Runtime->SimulateSleep(TDuration::Seconds(1));
+        UNIT_ASSERT(!Write("refused", NKikimrClient::TKeyValueRequest::MAIN));
+        return simulator;
+    }
+};
+
+Y_UNIT_TEST(YellowStopWriteBlob) {
+    TYellowStopContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    tc.CheckYellowStop([&](const TString &marker) {
+        return tc.Write(marker, NKikimrClient::TKeyValueRequest::MAIN);
+    });
+}
+
+Y_UNIT_TEST(YellowStopWriteInline) {
+    TYellowStopContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    tc.CheckYellowStop([&](const TString &marker) {
+        return tc.Write(marker, NKikimrClient::TKeyValueRequest::INLINE);
+    });
+}
+
+Y_UNIT_TEST(YellowStopPatch) {
+    TYellowStopContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    const TString originalKey = "original";
+    UNIT_ASSERT(tc.Write(originalKey, NKikimrClient::TKeyValueRequest::MAIN));
+    tc.CheckYellowStop([&](const TString &marker) {
+        return tc.Patch(originalKey, marker);
+    });
+}
+
+Y_UNIT_TEST(YellowStopExecuteTransactionBlob) {
+    TYellowStopContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    tc.CheckYellowStop([&](const TString &marker) {
+        return tc.ExecuteTransaction(marker, NKeyValue::MainStorageChannelInPublicApi).status()
+            == NKikimrKeyValue::Statuses::RSTATUS_OK;
+    });
+}
+
+Y_UNIT_TEST(YellowStopExecuteTransactionInline) {
+    TYellowStopContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    tc.CheckYellowStop([&](const TString &marker) {
+        return tc.ExecuteTransaction(marker, NKeyValue::InlineStorageChannelInPublicApi).status()
+            == NKikimrKeyValue::Statuses::RSTATUS_OK;
+    });
+}
+
+Y_UNIT_TEST(YellowStopInlineWriteReportsItsOwnFlags) {
+    TYellowStopContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    TYellowStopSimulator simulator(*tc.Runtime, tc.TabletId);
+    simulator.TurnOn();
+
+    SendRequestEvent(MakeWriteRequest(0, "key", "value", NKikimrClient::TKeyValueRequest::INLINE), tc);
+    const NKikimrClient::TResponse response = ReceiveKeyValueResponse(tc);
+    UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), static_cast<ui32>(NMsgBusProxy::MSTATUS_OK));
+    UNIT_ASSERT_VALUES_EQUAL(response.WriteResultSize(), 1);
+    const TStorageStatusFlags flags(response.GetWriteResult(0).GetStatusFlags());
+    UNIT_ASSERT(flags.Check(NKikimrBlobStorage::StatusIsValid));
+    UNIT_ASSERT(flags.Check(NKikimrBlobStorage::StatusDiskSpaceYellowStop));
+}
+
+constexpr ui64 ExtraStorageChannelInPublicApi = NKeyValue::MainStorageChannelInPublicApi + 1;
+
+// The inline, main and extra channels use different groups
+struct TSeparateGroupsContext : TTestContext {
+    void Prepare() {
+        MainGroup = MakeIntrusive<NFake::TProxyDS>(TGroupId::FromValue(2181038081));
+        ExtraGroup = MakeIntrusive<NFake::TProxyDS>(TGroupId::FromValue(2181038082));
+        // The periodic check of the storage groups is a scheduled event
+        EnableTabletSchedule = true;
+        bool activeZone = false;
+        TTestContext::Prepare(INITIAL_TEST_DISPATCH_NAME, [](TTestActorRuntime &){}, activeZone, /*mockGroup*/ true);
+        Runtime->SetScheduledLimit(100'000);
+    }
+
+    NFake::TProxyDS &GetGroup(ui64 channel) {
+        switch (channel) {
+            case NKeyValue::InlineStorageChannelInPublicApi:
+                // The system channels, where inline data is stored, use the group 0
+                return *DsProxies[0];
+            case NKeyValue::MainStorageChannelInPublicApi:
+                return *MainGroup;
+            default:
+                return *ExtraGroup;
+        }
+    }
+
+    void SetFull(ui64 channel, bool isFull) {
+        GetGroup(channel).SetStorageStatusFlags(TStorageStatusFlags(isFull
+            ? NKikimrBlobStorage::StatusIsValid | NKikimrBlobStorage::StatusDiskSpaceYellowStop
+            : NKikimrBlobStorage::StatusIsValid));
+    }
+
+    template <NKikimrKeyValue::Statuses::ReplyStatus ExpectedStatus = NKikimrKeyValue::Statuses::RSTATUS_OK>
+    void Write(const TString &key, ui64 channel) {
+        ExecuteWrite<ExpectedStatus>(*this, {{key, "value"}}, 0, channel, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
+    }
+
+    NKikimrKeyValue::GetStorageChannelStatusResult GetStatus(const TVector<ui64> &channels) {
+        TDesiredPair<TEvKeyValue::TEvGetStorageChannelStatus> status;
+        status.Request.set_tablet_id(TabletId);
+        for (const ui64 channel : channels) {
+            status.Request.add_storage_channel(channel);
+        }
+        ExecuteEvent(status, *this);
+        return status.Response;
+    }
+};
+
+template <typename TResponse>
+void CheckChannelStatus(const TResponse &response, int index, ui64 channel, bool isFull) {
+    UNIT_ASSERT_C(index < response.storage_channel_size(), "no status of channel " << channel);
+    const NKikimrKeyValue::StorageChannel &status = response.storage_channel(index);
+    UNIT_ASSERT_VALUES_EQUAL(status.storage_channel(), channel);
+    UNIT_ASSERT_VALUES_EQUAL_C(NKikimrKeyValue::StorageChannel::StatusFlag_Name(status.status_flag()),
+        isFull ? "STATUS_FLAG_YELLOW_STOP" : "STATUS_FLAG_GREEN", "channel " << channel);
+}
+
+void CheckYellowStopIsReportedByChannel(ui64 fullChannel) {
+    TSeparateGroupsContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    tc.SetFull(fullChannel, true);
+
+    const TVector<ui64> channels = {NKeyValue::MainStorageChannelInPublicApi, ExtraStorageChannelInPublicApi,
+        NKeyValue::InlineStorageChannelInPublicApi};
+
+    TDesiredPair<TEvKeyValue::TEvExecuteTransaction> transaction;
+    transaction.Request.set_tablet_id(tc.TabletId);
+    for (const ui64 channel : channels) {
+        NKikimrKeyValue::ExecuteTransactionRequest::Command::Write *write = transaction.Request.add_commands()->mutable_write();
+        write->set_key(TStringBuilder() << "key" << channel);
+        write->set_value("value");
+        write->set_storage_channel(channel);
+        write->set_priority(NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
+    }
+    ExecuteEvent(transaction, tc);
+    UNIT_ASSERT_VALUES_EQUAL_C(NKikimrKeyValue::Statuses::ReplyStatus_Name(transaction.Response.status()), "RSTATUS_OK",
+        transaction.Response.msg());
+    // In the order of the commands
+    for (size_t i = 0; i < channels.size(); ++i) {
+        CheckChannelStatus(transaction.Response, i, channels[i], channels[i] == fullChannel);
+    }
+
+    for (const ui64 channel : channels) {
+        CheckChannelStatus(tc.GetStatus({channel}), 0, channel, channel == fullChannel);
+        // New data is refused in any case, whichever of the groups is full
+        tc.Write<NKikimrKeyValue::Statuses::RSTATUS_BLOCKED>("refused", channel);
+    }
+}
+
+Y_UNIT_TEST(EmptyValueIsReportedInMainChannel) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    bool activeZone = false;
+    tc.Prepare(INITIAL_TEST_DISPATCH_NAME, [](TTestActorRuntime &){}, activeZone);
+
+    TDesiredPair<TEvKeyValue::TEvExecuteTransaction> transaction;
+    transaction.Request.set_tablet_id(tc.TabletId);
+    NKikimrKeyValue::ExecuteTransactionRequest::Command::Write *write = transaction.Request.add_commands()->mutable_write();
+    write->set_key("empty");
+    write->set_storage_channel(NKeyValue::MainStorageChannelInPublicApi);
+    ExecuteEvent(transaction, tc);
+    CheckChannelStatus(transaction.Response, 0, NKeyValue::MainStorageChannelInPublicApi, false);
+}
+
+Y_UNIT_TEST(YellowStopOfMainGroupIsNotReportedForInline) {
+    CheckYellowStopIsReportedByChannel(NKeyValue::MainStorageChannelInPublicApi);
+}
+
+Y_UNIT_TEST(YellowStopOfExtraGroupIsNotReportedForMain) {
+    CheckYellowStopIsReportedByChannel(ExtraStorageChannelInPublicApi);
+}
+
+Y_UNIT_TEST(YellowStopOfSystemGroupIsReportedForInline) {
+    CheckYellowStopIsReportedByChannel(NKeyValue::InlineStorageChannelInPublicApi);
+}
+
+Y_UNIT_TEST(YellowStopIsLearnedFromStatusRequest) {
+    TSeparateGroupsContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    tc.SetFull(NKeyValue::MainStorageChannelInPublicApi, true);
+
+    const NKikimrKeyValue::GetStorageChannelStatusResult status =
+        tc.GetStatus({NKeyValue::InlineStorageChannelInPublicApi, NKeyValue::MainStorageChannelInPublicApi});
+    UNIT_ASSERT_VALUES_EQUAL(status.storage_channel_size(), 2);
+    CheckChannelStatus(status, 0, NKeyValue::InlineStorageChannelInPublicApi, false);
+    CheckChannelStatus(status, 1, NKeyValue::MainStorageChannelInPublicApi, true);
+
+    // No data has been written to the full group, so only the status request could tell about it
+    tc.Write<NKikimrKeyValue::Statuses::RSTATUS_BLOCKED>("refused", NKeyValue::MainStorageChannelInPublicApi);
+}
+
+Y_UNIT_TEST(YellowStopIsLearnedFromFailedStatusRequest) {
+    TSeparateGroupsContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    tc.SetFull(NKeyValue::MainStorageChannelInPublicApi, true);
+
+    // The group has lost its quorum, but some of the disks have reported yellow stop
+    size_t errors = 0;
+    const TTestActorRuntime::TEventObserverHolder observer = tc.Runtime->AddObserver<TEvBlobStorage::TEvStatusResult>(
+        [&](TEvBlobStorage::TEvStatusResult::TPtr &ev) {
+            if (ev->Get()->StatusFlags.Check(NKikimrBlobStorage::StatusDiskSpaceYellowStop)) {
+                ev->Get()->Status = NKikimrProto::ERROR;
+                ++errors;
+            }
+        });
+    const NKikimrKeyValue::GetStorageChannelStatusResult status = tc.GetStatus({NKeyValue::MainStorageChannelInPublicApi});
+    UNIT_ASSERT_VALUES_EQUAL(NKikimrKeyValue::Statuses::ReplyStatus_Name(status.status()), "RSTATUS_INTERNAL_ERROR");
+    UNIT_ASSERT_VALUES_EQUAL(errors, 1);
+
+    tc.Write<NKikimrKeyValue::Statuses::RSTATUS_BLOCKED>("refused", NKeyValue::MainStorageChannelInPublicApi);
+}
+
+// Both writes are reported in the same entry of the response, and only one of them gets to the storage
+void CheckEmptyWriteKeepsYellowStop(const TVector<TString> &values) {
+    TSeparateGroupsContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    tc.SetFull(NKeyValue::MainStorageChannelInPublicApi, true);
+
+    TDesiredPair<TEvKeyValue::TEvExecuteTransaction> transaction;
+    transaction.Request.set_tablet_id(tc.TabletId);
+    for (size_t i = 0; i < values.size(); ++i) {
+        NKikimrKeyValue::ExecuteTransactionRequest::Command::Write *write = transaction.Request.add_commands()->mutable_write();
+        write->set_key(TStringBuilder() << "key" << i);
+        write->set_value(values[i]);
+        write->set_storage_channel(NKeyValue::MainStorageChannelInPublicApi);
+        write->set_priority(NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
+    }
+    ExecuteEvent(transaction, tc);
+    UNIT_ASSERT_VALUES_EQUAL_C(NKikimrKeyValue::Statuses::ReplyStatus_Name(transaction.Response.status()), "RSTATUS_OK",
+        transaction.Response.msg());
+    UNIT_ASSERT_VALUES_EQUAL(transaction.Response.storage_channel_size(), 1);
+    CheckChannelStatus(transaction.Response, 0, NKeyValue::MainStorageChannelInPublicApi, true);
+}
+
+Y_UNIT_TEST(YellowStopIsReportedWhenEmptyWriteIsLast) {
+    CheckEmptyWriteKeepsYellowStop({"value", ""});
+}
+
+Y_UNIT_TEST(YellowStopIsReportedWhenEmptyWriteIsFirst) {
+    CheckEmptyWriteKeepsYellowStop({"", "value"});
+}
+
+Y_UNIT_TEST(YellowStopEndsWhenOnlyAnotherGroupIsSilent) {
+    TSeparateGroupsContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    tc.SetFull(NKeyValue::MainStorageChannelInPublicApi, true);
+    tc.Write("last", NKeyValue::MainStorageChannelInPublicApi);
+    tc.Write<NKikimrKeyValue::Statuses::RSTATUS_BLOCKED>("refused", NKeyValue::MainStorageChannelInPublicApi);
+    tc.SetFull(NKeyValue::MainStorageChannelInPublicApi, false);
+
+    // The periodic check uses the number of the group as the cookie
+    const ui64 silentGroup = tc.ExtraGroup->GetGroupId().GetRawId();
+    TBlockEvents<TEvBlobStorage::TEvStatusResult> lostReplies(*tc.Runtime,
+        [&](const TEvBlobStorage::TEvStatusResult::TPtr &ev) { return ev->Cookie == silentGroup; });
+    size_t checks = 0;
+    const TTestActorRuntime::TEventObserverHolder checkObserver = tc.Runtime->AddObserver<TEvTablet::TEvCheckBlobstorageStatusResult>(
+        [&](TEvTablet::TEvCheckBlobstorageStatusResult::TPtr &) { ++checks; });
+    tc.Runtime->WaitFor("the end of the status check", [&] { return checks > 0; }, TDuration::Seconds(60));
+    UNIT_ASSERT(!lostReplies.empty());
+
+    tc.Write("accepted", NKeyValue::MainStorageChannelInPublicApi);
+}
+
+// The main group is found to be full after it has answered the periodic check, but before the check ends
+void CheckYellowStopReportedDuringStatusCheck(bool isAlreadyKnown) {
+    TSeparateGroupsContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    const ui64 mainChannel = NKeyValue::MainStorageChannelInPublicApi;
+    const ui64 firstFullChannel = isAlreadyKnown ? mainChannel : ExtraStorageChannelInPublicApi;
+    tc.SetFull(firstFullChannel, true);
+    tc.Write("last", firstFullChannel);
+    tc.Write<NKikimrKeyValue::Statuses::RSTATUS_BLOCKED>("refused", firstFullChannel);
+    tc.SetFull(firstFullChannel, false);
+
+    // The periodic check uses the number of the group as the cookie
+    const ui64 mainGroup = tc.MainGroup->GetGroupId().GetRawId();
+    const ui64 slowGroup = tc.ExtraGroup->GetGroupId().GetRawId();
+    bool hasMainGroupReplied = false;
+    const TTestActorRuntime::TEventObserverHolder replyObserver = tc.Runtime->AddObserver<TEvBlobStorage::TEvStatusResult>(
+        [&](TEvBlobStorage::TEvStatusResult::TPtr &ev) {
+            hasMainGroupReplied = hasMainGroupReplied || ev->Cookie == mainGroup;
+        });
+    TBlockEvents<TEvBlobStorage::TEvStatusResult> slowReplies(*tc.Runtime,
+        [&](const TEvBlobStorage::TEvStatusResult::TPtr &ev) { return ev->Cookie == slowGroup; });
+    size_t checks = 0;
+    const TTestActorRuntime::TEventObserverHolder checkObserver = tc.Runtime->AddObserver<TEvTablet::TEvCheckBlobstorageStatusResult>(
+        [&](TEvTablet::TEvCheckBlobstorageStatusResult::TPtr &) { ++checks; });
+    tc.Runtime->WaitFor("the reply of the main group", [&] { return hasMainGroupReplied && !slowReplies.empty(); },
+        TDuration::Seconds(60));
+
+    tc.SetFull(mainChannel, true);
+    CheckChannelStatus(tc.GetStatus({mainChannel}), 0, mainChannel, true);
+    UNIT_ASSERT_VALUES_EQUAL(checks, 0);
+
+    slowReplies.Unblock().Stop();
+    tc.Runtime->WaitFor("the end of the status check", [&] { return checks > 0; }, TDuration::Seconds(60));
+    UNIT_ASSERT_VALUES_EQUAL(checks, 1);
+    // A write to another group cannot find out that the main one is full
+    tc.Write<NKikimrKeyValue::Statuses::RSTATUS_BLOCKED>("refused", NKeyValue::InlineStorageChannelInPublicApi);
+
+    // The next check is newer than this report
+    tc.SetFull(mainChannel, false);
+    tc.Runtime->WaitFor("the next status check", [&] { return checks > 1; }, TDuration::Seconds(60));
+    tc.Write("accepted", NKeyValue::InlineStorageChannelInPublicApi);
+}
+
+Y_UNIT_TEST(YellowStopReportedDuringStatusCheckIsKept) {
+    CheckYellowStopReportedDuringStatusCheck(/*isAlreadyKnown*/ false);
+}
+
+Y_UNIT_TEST(YellowStopRepeatedDuringStatusCheckIsKept) {
+    CheckYellowStopReportedDuringStatusCheck(/*isAlreadyKnown*/ true);
+}
+
+Y_UNIT_TEST(YellowStopRefusalStatus) {
+    TYellowStopContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    const THolder<TYellowStopSimulator> simulator = tc.EnterYellowStop();
+
+    SendRequestEvent(MakeWriteRequest(0, "key", "value", NKikimrClient::TKeyValueRequest::MAIN), tc);
+    const NKikimrClient::TResponse response = ReceiveKeyValueResponse(tc);
+    UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), static_cast<ui32>(NMsgBusProxy::MSTATUS_REJECTED));
+    UNIT_ASSERT_STRING_CONTAINS(response.GetErrorReason(), "out of disk space");
+
+    const NKikimrKeyValue::ExecuteTransactionResult result =
+        tc.ExecuteTransaction("key", NKeyValue::MainStorageChannelInPublicApi);
+    UNIT_ASSERT_VALUES_EQUAL(NKikimrKeyValue::Statuses::ReplyStatus_Name(result.status()), "RSTATUS_BLOCKED");
+    UNIT_ASSERT_STRING_CONTAINS(result.msg(), "out of disk space");
+}
+
+Y_UNIT_TEST(YellowStopRefusesOnlyNewData) {
+    TYellowStopContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    UNIT_ASSERT(tc.Write("a", NKikimrClient::TKeyValueRequest::MAIN));
+    UNIT_ASSERT(tc.Write("b", NKikimrClient::TKeyValueRequest::MAIN));
+    const THolder<TYellowStopSimulator> simulator = tc.EnterYellowStop();
+
+    const auto isAccepted = [&](std::function<void(NKikimrClient::TKeyValueRequest&)> fill) {
+        NKikimrClient::TKeyValueRequest record;
+        fill(record);
+        return tc.Request(record).GetStatus() == NMsgBusProxy::MSTATUS_OK;
+    };
+
+    UNIT_ASSERT_C(!isAccepted([](NKikimrClient::TKeyValueRequest &record) {
+        NKikimrClient::TKeyValueRequest::TCmdCopyRange *copy = record.AddCmdCopyRange();
+        copy->MutableRange()->SetFrom("a");
+        copy->MutableRange()->SetIncludeFrom(true);
+        copy->MutableRange()->SetTo("a");
+        copy->MutableRange()->SetIncludeTo(true);
+        copy->SetPrefixToAdd("copy-");
+    }), "CopyRange is accepted");
+    UNIT_ASSERT_C(!isAccepted([](NKikimrClient::TKeyValueRequest &record) {
+        NKikimrClient::TKeyValueRequest::TCmdConcat *concat = record.AddCmdConcat();
+        concat->AddInputKeys("a");
+        concat->AddInputKeys("b");
+        concat->SetOutputKey("concat");
+    }), "Concat is accepted");
+
+    // A request is refused as a whole
+    UNIT_ASSERT_C(!isAccepted([&](NKikimrClient::TKeyValueRequest &record) {
+        NKikimrClient::TKeyValueRequest::TKeyRange *range = record.AddCmdDeleteRange()->MutableRange();
+        range->SetFrom("a");
+        range->SetIncludeFrom(true);
+        range->SetTo("a");
+        range->SetIncludeTo(true);
+        NKikimrClient::TKeyValueRequest::TCmdWrite *write = record.AddCmdWrite();
+        write->SetKey("c");
+        write->SetValue("c");
+    }), "Write with DeleteRange is accepted");
+    CmdRead({"a", "c"}, NKikimrClient::TKeyValueRequest::REALTIME, {tc.MakeValue("a"), ""}, {false, true}, tc);
+
+    CmdRename("b", "b2", tc);
+    CmdRead({"b", "b2"}, NKikimrClient::TKeyValueRequest::REALTIME, {"", tc.MakeValue("b")}, {true, false}, tc);
+
+    CmdDeleteRange("a", true, "a", true, tc);
+    CmdRead({"a", "b2"}, NKikimrClient::TKeyValueRequest::REALTIME, {"", tc.MakeValue("b")}, {true, false}, tc);
 }
 
 } // TKeyValueTest

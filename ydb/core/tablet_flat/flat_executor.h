@@ -516,6 +516,10 @@ class TExecutor
 
     THolder<TExecutorStatsImpl> Stats;
     bool HasYellowCheckInFly = false;
+    // Channels reported while the status of the groups is being requested
+    bool IsYellowStatusRequested = false;
+    TVector<ui32> YellowMoveChannelsSinceRequest;
+    TVector<ui32> YellowStopChannelsSinceRequest;
 
     TDeque<TPendingPartSwitch> PendingPartSwitches;
     TIntrusivePtr<IPageMetadataWorkingSet> ActiveMetadataWorkingSet;

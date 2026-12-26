@@ -4974,17 +4974,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
 
             if (!path->IsRoot()) {
-                bool isBackupTable = Self->IsBackupTable(item.first);
-                EPathCategory pathCategory;
-                if (isBackupTable) {
-                    pathCategory = EPathCategory::Backup;
-                } else if (path->IsSystemDirectory() || path->IsSysView()) {
-                    pathCategory = EPathCategory::System;
-                } else {
-                    pathCategory = EPathCategory::Regular;
-                }
-
-                parent->IncAliveChildrenPrivate(isBackupTable);
+                path->IsBackupIndex = path->IsTableIndex() && Self->IsBackupTable(path->ParentPathId);
+                const auto pathCategory = Self->GetPathCategory(*path);
+                parent->IncAliveChildrenPrivate(pathCategory == EPathCategory::Backup);
                 inclusiveDomainInfo->IncPathsInside(Self, 1, pathCategory);
             }
 

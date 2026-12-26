@@ -104,9 +104,9 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, OptEnableOlapProvideComputeSharding);
     REGISTER_SETTING(*this, OptOverrideStatistics);
     REGISTER_SETTING(*this, OptimizerHints).Parser([](const TString& v) { return NKikimr::NKqp::TOptimizerHints::Parse(v); });
-    REGISTER_SETTING(*this, TableBindings).Parser([](const TString& v) {
+    REGISTER_SETTING(*this, TableBindings).Parser([this](const TString& v) {
         TString error;
-        auto bindings = NKikimr::NKqp::TTableBindings::Parse(v, error);
+        auto bindings = NKikimr::NKqp::TTableBindings::Parse(v, error, GetTableBindingsLimits());
         if (!bindings) {
             throw yexception() << error;
         }

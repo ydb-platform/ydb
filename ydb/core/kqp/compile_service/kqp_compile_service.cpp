@@ -1,4 +1,5 @@
 #include "kqp_compile_service.h"
+#include "kqp_generic_plan_cache.h"
 #include "kqp_column_expression_validation.h"
 #include "peephole_cache.h"
 #include "helpers/kqp_compile_service_helpers.h"
@@ -31,6 +32,7 @@
 #include <library/cpp/cache/cache.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/size_literals.h>
 #include <util/string/ascii.h>
 #include <util/string/escape.h>
 
@@ -104,7 +106,7 @@ struct TKqpCompileRequest {
     TGUCSettings::TPtr GUCSettings;
     TMaybe<TString> ApplicationName;
     TActorId CompileActor;
-    std::shared_ptr<TGenericPlanBuild> GenericPlanBuild;
+    std::shared_ptr<TGenericPlanCache::TBuild> GenericPlanBuild;
 
     TIntrusivePtr<TUserRequestContext> UserRequestContext;
     NLWTrace::TOrbit Orbit;
@@ -772,6 +774,7 @@ private:
     }
 
     void PassAway() override {
+        ResetGenericPlans();
         Send(MakeTenantPoolRootID(), new TEvents::TEvUnsubscribe());
         Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvUnsubscribe());
         if (PeepholeCache) {
@@ -899,6 +902,9 @@ private:
     }
 
     void HandleFeatureFlagsChanged() {
+        if (!AppData()->FeatureFlags.GetEnableFdwTempTableCache()) {
+            ResetGenericPlans();
+        }
         ConfigurePeepholeCache(false);
     }
 
@@ -916,6 +922,13 @@ private:
         PeepholeCache = enabled ? std::make_shared<TKqpPeepholeCache>(Budget, Counters->PeepholeCache) : nullptr;
     }
 
+    void ResetGenericPlans() {
+        if (GenericPlans) {
+            GenericPlans->Clear();
+            GenericPlans.reset();
+        }
+    }
+
     void HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev, const TActorContext& ctx) {
         auto &event = ev->Get()->Record;
         const bool aliasesChanged = ev->Get()->PathNormalizer.has_value()
@@ -924,7 +937,8 @@ private:
             PathNormalizer = *ev->Get()->PathNormalizer;
         }
 
-        auto diff = ShouldInvalidateCompileCache(TableServiceConfig, event.GetConfig().GetTableServiceConfig());
+        const auto& newConfig = event.GetConfig().GetTableServiceConfig();
+        auto diff = ShouldInvalidateCompileCache(TableServiceConfig, newConfig);
         if (aliasesChanged || diff.has_value()) {
             YDB_LOG_NOTICE("Query cache was invalidated due to config change, config change differencer",
                 {"output", diff.value_or("path aliases changed")});
@@ -933,6 +947,10 @@ private:
             ++ConfigGeneration;
         }
 
+        if (aliasesChanged || diff.has_value() || !newConfig.GetCompileQueryCacheSize()
+            || newConfig.GetCompileQueryCacheTTLSec() != TableServiceConfig.GetCompileQueryCacheTTLSec()) {
+            ResetGenericPlans();
+        }
         TableServiceConfig.Swap(event.MutableConfig()->MutableTableServiceConfig());
         ValidationQueue.SetLimits(TableServiceConfig.GetColumnExpressionValidationConfig());
         ConfigurePeepholeCache(aliasesChanged || diff.has_value());
@@ -1315,12 +1333,11 @@ private:
                             {"requestGeneration", compileRequest.ConfigGeneration},
                             {"currentGeneration", ConfigGeneration});
                     } else {
-                        if (compileRequest.GenericPlanBuild && ev->Get()->CapturedGenericPlan && rule.OnMiss != ECacheMissPolicy::Skip) {
+                        if (compileRequest.GenericPlanBuild && compileRequest.GenericPlanBuild->BelongsTo(GenericPlans)
+                            && ev->Get()->CapturedGenericPlan && rule.OnMiss != ECacheMissPolicy::Skip) {
                             const auto& plan = ev->Get()->CapturedGenericPlan;
                             YQL_ENSURE(plan->Execution.Llvm);
-                            if (QueryCache->PublishGenericPlan(plan)) {
-                                Counters->CompileQueryCacheEvicted->Inc();
-                            }
+                            GenericPlans->Publish(plan);
                             compileRequest.GenericPlanBuild->Finish(plan);
                         }
                         // A bound plan is private to this execution. A joined PREPARE still needs a UID.
@@ -1427,8 +1444,8 @@ private:
         Counters->ReportCompileRequestInvalidate(dbCounters);
 
         QueryCache->EraseIfCurrent(request.Uid, request.PublishedEntry);
-        if (auto plan = request.GenericPlan.lock()) {
-            QueryCache->EraseIfCurrent(*plan);
+        if (auto plan = request.GenericPlan.lock(); plan && GenericPlans) {
+            GenericPlans->EraseIfCurrent(*plan);
         }
     }
 
@@ -1446,6 +1463,9 @@ private:
 
     void HandleTtlTimer(const TActorContext& ctx) {
         YDB_LOG_DEBUG_CTX(ctx, "Received check queries TTL timeout");
+        if (GenericPlans) {
+            GenericPlans->EraseExpired();
+        }
         ReportLegacyEvictions(QueryCache->EraseExpiredQueries());
         StartCheckQueriesTtlTimer();
     }
@@ -1695,16 +1715,22 @@ private:
         }
         request.Attempt.MayBindTables = request.CanBindTables(AppData(ctx)->FeatureFlags.GetEnableFdwTempTableCache());
         std::shared_ptr<TGenericPlanSettings> genericPlan;
-        if (request.CanUseGenericPlan() && QueryCache->SupportsGenericPlans()) {
+        if (request.CanUseGenericPlan() && TableServiceConfig.GetCompileQueryCacheSize()) {
+            if (!GenericPlans) {
+                constexpr size_t Budget = 64_MB;
+                GenericPlans = std::make_shared<TGenericPlanCache>(Budget,
+                    TDuration::Seconds(TableServiceConfig.GetCompileQueryCacheTTLSec()), Counters->GetKqpCounters());
+            }
             genericPlan = std::make_shared<TGenericPlanSettings>();
             genericPlan->QueryContext = request.Query.CompilationContextKey();
             genericPlan->DisablePgCompatibility = request.Query.DisablePgCompatibility();
             genericPlan->ConfigGeneration = ConfigGeneration;
-            request.GenericPlanBuild = std::make_shared<TGenericPlanBuild>();
-            genericPlan->Lookup = [cache = QueryCache, build = request.GenericPlanBuild](const TGenericPlanKey& key, const TVector<TGenericPlanTableStats>& sizes) {
-                return cache->FindOrStartGenericPlanBuild(key, sizes, *build);
+            request.GenericPlanBuild = std::make_shared<TGenericPlanCache::TBuild>(GenericPlans);
+            genericPlan->Lookup = [build = request.GenericPlanBuild](const TGenericPlanKey& key,
+                const TVector<TGenericPlanTableStats>& sizes) {
+                return build->FindOrStart(key, sizes);
             };
-            genericPlan->Reject = [cache = QueryCache](const TGenericPlan& candidate) {
+            genericPlan->Reject = [cache = GenericPlans](const TGenericPlan& candidate) {
                 cache->EraseIfCurrent(candidate);
             };
         }
@@ -1806,6 +1832,7 @@ private:
 
 private:
     TKqpQueryCachePtr QueryCache;
+    std::shared_ptr<TGenericPlanCache> GenericPlans;
     const bool CompileCacheV2;
     NActors::TTrivialLogThrottler GraphRejectionLog{TDuration::Minutes(1)};
     std::shared_ptr<TKqpPeepholeCache> PeepholeCache;
@@ -1912,8 +1939,7 @@ TQueryCachePublication TKqpQueryCacheV1::Publish(const TKqpCompileResult::TConst
         return {};
     }
     TGuard<TAdaptiveLock> guard(Lock);
-    const TQueryCacheKey key = result->Uid;
-    auto it = Index.find(key);
+    auto it = Index.find(TItem(result->Uid));
     if (it != Index.end()) {
         ReplaceLocked(const_cast<TItem&>(*it), result);
         return {.Record = result};
@@ -1921,86 +1947,42 @@ TQueryCachePublication TKqpQueryCacheV1::Publish(const TKqpCompileResult::TConst
     if (write.OnMiss == ECacheMissPolicy::Skip) {
         return {};
     }
-    const auto ts = TInstant::Now();
-    InsertQuery(result);
-    return {.Record = result, .Inserted = true, .Evicted = InsertLocked(key, {result, TAppData::TimeProvider->Now() + Ttl}, ts)};
+    return {.Record = result, .Inserted = true, .Evicted = InsertLocked(result)};
 }
 
-bool TKqpQueryCacheV1::PublishGenericPlan(const TGenericPlanPtr& plan) {
-    const auto bytes = plan->ByteSize();
-    const TQueryCacheKey key = plan->Key;
-    TGuard<TAdaptiveLock> guard(Lock);
-    if (!SupportsGenericPlans()) {
-        return false;
-    }
-    if (auto it = Index.find(key); it != Index.end()) {
-        List.Erase(&const_cast<TItem&>(*it));
-        ForgetLocked(*it);
-    }
-    IncBytes(bytes);
-    return InsertLocked(key, {plan, TAppData::TimeProvider->Now() + Ttl});
-}
+bool TKqpQueryCacheV1::InsertLocked(const TKqpCompileResult::TConstPtr& compileResult) {
+    auto ts = TInstant::Now();
+    InsertQuery(compileResult);
 
-TGenericPlanFuture TKqpQueryCacheV1::FindOrStartGenericPlanBuild(const TGenericPlanKey& key,
-    const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build)
-{
-    build.Finish({});
-    TGuard<TAdaptiveLock> guard(Lock);
-    if (auto it = Index.find(TQueryCacheKey(key)); it != Index.end()) {
-        auto& item = const_cast<TItem&>(*it);
-        const auto& plan = std::get<TGenericPlanPtr>(item.Value.Body);
-        if (TGenericPlanTableStats::MayMatch(sizes, plan->Sizes)) {
-            item.Value.ExpiredAt = TAppData::TimeProvider->Now() + Ttl;
-            List.Promote(&item);
-            return NThreading::MakeFuture(plan);
+    auto it = Index.emplace(compileResult->Uid, TCacheEntry{compileResult, TAppData::TimeProvider->Now() + Ttl});
+    Y_ABORT_UNLESS(it.second);
+
+    TItem* item = &const_cast<TItem&>(*it.first);
+    auto removedItem = List.Insert(item);
+
+    CacheView.Insert(compileResult->Uid, item->Value.CompileResult, ts);
+    IncBytes(item->Value.CompileResult->PreparedQuery->ByteSize());
+
+    if (removedItem) {
+        DecBytes(removedItem->Value.CompileResult->PreparedQuery->ByteSize());
+
+        CacheView.Erase(removedItem->Value.CompileResult->Uid);
+        EraseQueryIndex(*removedItem->Value.CompileResult);
+        auto indexIt = Index.find(*removedItem);
+        if (indexIt != Index.end()) {
+            Index.erase(indexIt);
         }
     }
-    return GenericBuilds.JoinOrStartLocked(key, sizes, build);
-}
 
-void TKqpQueryCacheV1::EraseIfCurrent(const TGenericPlan& candidate) {
-    TGuard<TAdaptiveLock> guard(Lock);
-    auto it = Index.find(TQueryCacheKey(candidate.Key));
-    if (it != Index.end() && std::get<TGenericPlanPtr>(it->Value.Body).get() == &candidate) {
-        List.Erase(&const_cast<TItem&>(*it));
-        ForgetLocked(*it);
-    }
-}
-
-bool TKqpQueryCacheV1::InsertLocked(const TQueryCacheKey& key, TCacheEntry entry, TInstant touchedAt) {
-    auto [it, inserted] = Index.emplace(key, std::move(entry));
-    Y_ABORT_UNLESS(inserted);
-    auto* victim = List.Insert(&const_cast<TItem&>(*it));
-    if (const auto* result = std::get_if<TKqpCompileResult::TConstPtr>(&it->Value.Body)) {
-        CacheView.Insert((*result)->Uid, *result, touchedAt);
-        IncBytes((*result)->PreparedQuery->ByteSize());
-    }
-    if (victim) {
-        ForgetLocked(*victim);
-        return true;
-    }
     Y_ABORT_UNLESS(List.GetSize() == Index.size());
-    return false;
-}
 
-void TKqpQueryCacheV1::ForgetLocked(const TItem& unlinked) {
-    const auto& entry = unlinked.Value;
-    if (auto* plan = std::get_if<TGenericPlanPtr>(&entry.Body)) {
-        DecBytes((*plan)->ByteSize());
-    } else {
-        const auto& result = *std::get<TKqpCompileResult::TConstPtr>(entry.Body);
-        DecBytes(result.PreparedQuery->ByteSize());
-        CacheView.Erase(result.Uid);
-        EraseQueryIndex(result);
-    }
-    Index.erase(unlinked);
-    Y_ABORT_UNLESS(List.GetSize() == Index.size());
+    return removedItem != nullptr;
 }
 
 void TKqpQueryCacheV1::AttachReplayMessage(const TString uid, TString replayMessage) {
     TGuard<TAdaptiveLock> guard(Lock);
 
-    auto it = Index.find(TQueryCacheKey(uid));
+    auto it = Index.find(TItem(uid));
     if (it != Index.end()) {
         TItem* item = &const_cast<TItem&>(*it);
         DecBytes(item->Value.ReplayMessage.size());
@@ -2015,7 +1997,7 @@ void TKqpQueryCacheV1::AttachReplayMessage(const TString uid, TString replayMess
 TString TKqpQueryCacheV1::ReplayMessageByUid(const TString uid, TDuration timeout) {
     TGuard<TAdaptiveLock> guard(Lock);
 
-    auto it = Index.find(TQueryCacheKey(uid));
+    auto it = Index.find(TItem(uid));
     if (it != Index.end()) {
         TInstant& lastReplayTime = const_cast<TItem&>(*it).Value.LastReplayTime;
         TInstant now = TInstant::Now();
@@ -2029,11 +2011,10 @@ TString TKqpQueryCacheV1::ReplayMessageByUid(const TString uid, TDuration timeou
 }
 
 TKqpCompileResult::TConstPtr TKqpQueryCacheV1::FindByUidImpl(const TString& uid, bool promote, std::optional<bool> disablePgCompatibility) {
-    auto it = Index.find(TQueryCacheKey(uid));
+    auto it = Index.find(TItem(uid));
     if (it != Index.end()) {
         TItem* item = &const_cast<TItem&>(*it);
-        const auto& result = std::get<TKqpCompileResult::TConstPtr>(item->Value.Body);
-        if (disablePgCompatibility && result->Query->DisablePgCompatibility() != *disablePgCompatibility) {
+        if (disablePgCompatibility && item->Value.CompileResult->Query->DisablePgCompatibility() != *disablePgCompatibility) {
             return nullptr;
         }
         if (promote) {
@@ -2043,7 +2024,7 @@ TKqpCompileResult::TConstPtr TKqpQueryCacheV1::FindByUidImpl(const TString& uid,
             CacheView.Touch(uid, ts);
         }
 
-        return result;
+        return item->Value.CompileResult;
     }
 
     return nullptr;
@@ -2055,24 +2036,35 @@ TKqpCompileResult::TConstPtr TKqpQueryCacheV1::FindByQueryImpl(const TKqpQueryId
         return nullptr;
     }
 
+    // we're holding read and assume it's recursive
     return FindByUidImpl(*uid, promote);
 }
 
 bool TKqpQueryCacheV1::EraseByUidImpl(const TString& uid) {
-    auto it = Index.find(TQueryCacheKey(uid));
+    auto it = Index.find(TItem(uid));
     if (it == Index.end()) {
         return false;
     }
 
     TItem* item = &const_cast<TItem&>(*it);
     List.Erase(item);
+
+    DecBytes(item->Value.CompileResult->PreparedQuery->ByteSize());
     DecBytes(item->Value.ReplayMessage.size());
-    ForgetLocked(*item);
+
+    Y_ABORT_UNLESS(item->Value.CompileResult);
+    CacheView.Erase(uid);
+    Y_ABORT_UNLESS(item->Value.CompileResult->Query);
+    EraseQueryIndex(*item->Value.CompileResult);
+
+    Index.erase(it);
+
+    Y_ABORT_UNLESS(List.GetSize() == Index.size());
     return true;
 }
 
 void TKqpQueryCacheV1::ReplaceLocked(TItem& item, const TKqpCompileResult::TConstPtr& compileResult) {
-    const auto& previous = *std::get<TKqpCompileResult::TConstPtr>(item.Value.Body);
+    const auto& previous = *item.Value.CompileResult;
     if (*previous.Query != *compileResult->Query) {
         // Preserve the existing text lookup when this prepared UID changes mode.
         QueryIndex.try_emplace(*compileResult->Query, compileResult->Uid);
@@ -2081,7 +2073,7 @@ void TKqpQueryCacheV1::ReplaceLocked(TItem& item, const TKqpCompileResult::TCons
         IncBytes(compileResult->PreparedQuery->ByteSize());
     }
     CacheView.Erase(previous.Uid);
-    item.Value.Body = compileResult;
+    item.Value.CompileResult = compileResult;
     CacheView.Insert(compileResult->Uid, compileResult, TInstant::Now());
 }
 
@@ -2173,10 +2165,7 @@ size_t TKqpQueryCacheV1::EraseExpiredQueries() {
 
     auto now = TAppData::TimeProvider->Now();
     while (List.GetSize() && List.GetOldest()->Value.ExpiredAt <= now) {
-        auto* oldest = List.GetOldest();
-        List.Erase(oldest);
-        DecBytes(oldest->Value.ReplayMessage.size());
-        ForgetLocked(*oldest);
+        EraseByUidImpl(List.GetOldest()->Key);
     }
 
     Y_ABORT_UNLESS(List.GetSize() == Index.size());

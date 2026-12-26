@@ -11,6 +11,7 @@
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/kqp/common/simple/generic_plan.h>
+#include <ydb/core/kqp/host/kqp_table_parameters.h>
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
 #include <ydb/core/kqp/query_plan/query_plan.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
@@ -500,6 +501,38 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         UNIT_ASSERT(!largest.Fits({Max<ui64>() / 2, 0}));
     }
 
+    Y_UNIT_TEST(GenericPlanJsonBindings) {
+        TString error;
+        const auto bindings = TTableBindings::Parse(R"({"version":1,"tables":{"__ydb_bind/0":"/Root/pool/a\"b"}})", error);
+        UNIT_ASSERT_C(bindings, error);
+        NKqpProto::TKqpPhyQuery query;
+        query.SetQueryPlan(R"({"Alias":"__ydb_bind/0","Tables":["__ydb_bind/0",{"TableParameter":"__ydb_bind/0","RelativeTo":"/Root"}]})");
+        for (int i = 0; i < 2; ++i) {
+            query.AddTransactions()->SetPlan(R"({"Path":"/Root/__ydb_bind/0/by_v/indexImplTable","Table":"0/by_v/indexImplTable","Index":"by_v"})");
+        }
+        query.AddTransactions()->SetPlan(R"({"name":"__ydb_bind/0","Value":null})");
+        const auto parameters = TTableParameters::TryCreate(query, *bindings);
+        UNIT_ASSERT(parameters);
+        UNIT_ASSERT(parameters->Bind(query, *bindings, {}));
+        NJson::TJsonValue plan;
+        NJson::ReadJsonTree(query.GetQueryPlan(), &plan, true);
+        UNIT_ASSERT_VALUES_EQUAL(plan["Alias"].GetStringSafe(), "__ydb_bind/0");
+        UNIT_ASSERT_VALUES_EQUAL(plan["Tables"][0].GetStringSafe(), "/Root/pool/a\"b");
+        UNIT_ASSERT_VALUES_EQUAL(plan["Tables"][1].GetStringSafe(), "pool/a\"b");
+        UNIT_ASSERT_VALUES_EQUAL(query.GetTransactions(0).GetPlan(), query.GetTransactions(1).GetPlan());
+        NJson::ReadJsonTree(query.GetTransactions(1).GetPlan(), &plan, true);
+        UNIT_ASSERT_VALUES_EQUAL(plan["Table"].GetStringSafe(), "a\"b/by_v/indexImplTable");
+        NJson::ReadJsonTree(query.GetTransactions(2).GetPlan(), &plan, true);
+        UNIT_ASSERT_VALUES_EQUAL(plan["name"].GetStringSafe(), "/Root/pool/a\"b");
+
+        NKqpProto::TKqpPhyQuery malformed;
+        malformed.SetQueryPlan("{");
+        UNIT_ASSERT(!TTableParameters::TryCreate(malformed, *bindings));
+        malformed.ClearQueryPlan();
+        malformed.AddTransactions()->SetPlan("[");
+        UNIT_ASSERT(!TTableParameters::TryCreate(malformed, *bindings));
+    }
+
     Y_UNIT_TEST_TWIN(GenericPlanExecutionSettings, NewRbo) {
         TKikimrSettings settings;
         auto replay = std::make_shared<TVector<TString>>();
@@ -798,6 +831,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         TKikimrSettings settings(config);
         settings.SetWithSampleTables(false);
         settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        settings.FeatureFlags.SetEnableDefaultFromExpression(true);
         TKikimrRunner kikimr(settings);
         auto schema = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         auto client = kikimr.GetQueryClient();
@@ -1062,10 +1096,21 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         }
         write("UPSERT INTO `/Root/_temp/tmp_101` (id, v) VALUES (1ul, 30ul)");
         write("UPSERT INTO `/Root/_temp/tmp_102` (id, v) VALUES (2ul, 40ul)");
-        auto readIndex = [&](const char* pool) -> TString {
+        auto indexQuery = [&](const char* pool) -> TString {
             TText text;
             const TString ref = text.Ref(pool);
-            return TStringBuilder() << text.Header() << prelude << " SELECT id, v FROM " << ref << " VIEW by_v ORDER BY v";
+            return TStringBuilder() << text.Header() << prelude << " SELECT id, v FROM " << ref << " VIEW by_v";
+        };
+        // A whole-index scan warns on both optimizers. Reusing the plan would lose the warning.
+        for (const auto* table : {"tmp_101", "tmp_102"}) {
+            const auto result = session.ExecuteQuery(indexQuery(table) + " ORDER BY v", tx,
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_C(HasIssue(result.GetIssues(), NYql::TIssuesIds::KIKIMR_WRONG_INDEX_USAGE), result.GetIssues().ToString());
+            UNIT_ASSERT(!result.GetStats()->GetCompilation()->IsFromCache());
+        }
+        auto readIndex = [&](const char* pool) {
+            return indexQuery(pool) + " WHERE v >= 1ul ORDER BY v";
         };
         checkQuery(readIndex("tmp_101"), EHit::Miss, "[[1u;30u]]", {"tmp_101/by_v/indexImplTable"});
         checkQuery(readIndex("tmp_102"), EHit::GenericPlan, "[[2u;40u]]", {"tmp_102/by_v/indexImplTable"});
@@ -1138,6 +1183,17 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             }
         }
 
+        // A missing value uses the expression compiled for the current schema.
+        auto insertDefault = [&](const char* name, unsigned value, bool hit) {
+            ddl(TStringBuilder() << "CREATE TABLE `/Root/_temp/" << name
+                << "` (id Uint64 NOT NULL, v Uint64 DEFAULT RandomNumber(1) * 0ul + " << value << "ul, PRIMARY KEY (id))");
+            checkWrite("INSERT INTO $table (id) VALUES (1ul)", name, hit);
+            checkQuery(single(name), std::nullopt, (TStringBuilder() << "[[[" << value << "u]]]").c_str());
+        };
+        insertDefault("tmp_201", 42, false);
+        insertDefault("tmp_202", 42, true);
+        insertDefault("tmp_203", 43, false);
+
         // The base schemas match. Only the key column of the last index differs.
         for (const auto& [table, indexKey] : {std::pair{"tmp_103", "v"}, {"tmp_104", "v"}, {"tmp_105", "g"}}) {
             ddl(TStringBuilder() << "CREATE TABLE `/Root/_temp/" << table
@@ -1194,9 +1250,9 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         }
     }
 
-    Y_UNIT_TEST_QUAD(GenericPlanUsesOneCacheEntry, NewRbo, CompileCacheV2) {
+    Y_UNIT_TEST_QUAD(GenericPlanCacheIsolation, NewRbo, CompileCacheV2) {
         NKikimrConfig::TAppConfig config;
-        config.MutableTableServiceConfig()->SetCompileQueryCacheSize(2);
+        config.MutableTableServiceConfig()->SetCompileQueryCacheSize(1);
         config.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
         DisableRowTableDmlFallbacks(*config.MutableTableServiceConfig());
         TKikimrSettings settings(config);
@@ -1232,7 +1288,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL(result.GetStats()->GetCompilation()->IsFromCache(), hit);
         };
-        // One exact query and one generic plan fit in two slots, regardless of binding count.
+        // Generic plans must not evict the only exact entry.
         plain(false);
         TKqpCounters counters(kikimr.GetTestServer().GetRuntime()->GetAppData().Counters);
         const auto rboSuccess = counters.GetKqpCounters()->GetCounter("Compilation/NewRBO/Success");
@@ -1244,6 +1300,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         select("tmp_3", 1);
         UNIT_ASSERT_VALUES_EQUAL(rboSuccess->Val() - before, NewRbo ? 1 : 0);
         plain(true);
+        UNIT_ASSERT_VALUES_EQUAL(counters.GetKqpCounters()->GetCounter("Compilation/GenericPlanCache/Entries")->Val(), 1);
 
         // ExecuteDataQuery can return a prepared handle without an explicit PREPARE.
         const auto cached = scheme.ExecuteDataQuery(BindTables({"/Root/_temp/tmp_2"}) + "SELECT id FROM " + BoundTable(0),
@@ -1260,6 +1317,25 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         auto handle = prepared.GetQuery();
         const auto executed = handle.Execute(TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_C(executed.IsSuccess(), executed.GetIssues().ToString());
+
+        // Replacing the exact entry by UID must not evict the template either.
+        select("tmp_1", 1);
+    }
+
+    Y_UNIT_TEST_TWIN(GenericPlanDisabledAtZeroCapacity, CompileCacheV2) {
+        TKikimrSettings settings;
+        settings.AppConfig.MutableTableServiceConfig()->SetCompileQueryCacheSize(0);
+        settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        settings.FeatureFlags.SetEnableCompileCacheV2(CompileCacheV2);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        for (const auto* path : {"/Root/KeyValue", "/Root/KeyValue2", "/Root/KeyValue"}) {
+            const auto result = session.ExecuteQuery(BindTables({path}) + "SELECT Key FROM " + BoundTable(0),
+                NQuery::TTxControl::BeginTx().CommitTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT(!result.GetStats()->GetCompilation()->IsFromCache());
+        }
     }
 
     Y_UNIT_TEST_TWIN(BoundViewSchemaChange, NewRbo) {

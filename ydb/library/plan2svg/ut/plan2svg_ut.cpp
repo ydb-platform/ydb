@@ -496,6 +496,18 @@ Y_UNIT_TEST_SUITE(TPlan2SvgLoad) {
         UNIT_ASSERT_C(arrow < channel && channel < extra && extra < task && task < svg.find("<title>Max CPU "), svg);
     }
 
+    Y_UNIT_TEST(SubpixelArrowMemory) {
+        TVisualizer viz;
+        viz.LoadPlans(TString(R"({"Plan":{"Plans":[{"Node Type":"ResultSet","QueryMemoryUsageMB":{
+            "TimeMs":[0,50,100],"TaskMemoryMB":[1000,901,1000],"ExtraMemoryMB":[0,0,0],
+            "ChannelMemoryMB":[0,0,0],"ArrowMemoryMB":[0,2,0]}}]}})"));
+        const auto svg = viz.PrintSvg();
+        const auto middle = viz.Config.TimelineLeft + viz.Config.TimelineWidth / 2;
+        // Integer heights would put both boundaries at y=17 and obscure all of Arrow.
+        UNIT_ASSERT_C(svg.Contains(TStringBuilder() << " " << middle << ",16.94 "), svg);
+        UNIT_ASSERT_C(svg.Contains(TStringBuilder() << " " << middle << ",16.98 "), svg);
+    }
+
     Y_UNIT_TEST(QueryMemoryForEachPhase) {
         TVisualizer viz;
         viz.LoadPlans(TString(R"({"Plan":{"Plans":[

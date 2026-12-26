@@ -527,6 +527,11 @@ void TPlan::PrintQueryMemory(ui64 maxTime, ui32 timelineDelta, ui32 y) {
     const auto right = xAt(MaxTime);
     const auto left = std::min(xAt(samples.front().TimeMs), right - 1);
     const ui32 bottom = y + height;
+    // Keep fractional coordinates so a small reservation cannot round down
+    // to the same boundary as the layer beneath it.
+    const auto yAt = [&](ui64 cumulativeMB) {
+        return bottom - static_cast<double>(height) * cumulativeMB / memory.PeakMB;
+    };
     // Paint the cumulative areas from the top of the stack down, all on the
     // same scale. The lower areas cover the base of each higher one.
     for (size_t i = colors.size(); i-- > 0;) {
@@ -536,10 +541,10 @@ void TPlan::PrintQueryMemory(ui64 maxTime, ui32 timelineDelta, ui32 y) {
         SummaryBuilder << "<polygon points='" << left << ',' << bottom;
         for (size_t j = 0; j < samples.size(); ++j) {
             const auto x = j ? xAt(samples[j].TimeMs) : left;
-            SummaryBuilder << ' ' << x << ',' << bottom - samples[j].CumulativeMB[i] * height / memory.PeakMB;
+            SummaryBuilder << ' ' << x << ',' << yAt(samples[j].CumulativeMB[i]);
         }
         if (samples.size() == 1 || samples.back().TimeMs < MaxTime) {
-            SummaryBuilder << ' ' << right << ',' << bottom - samples.back().CumulativeMB[i] * height / memory.PeakMB;
+            SummaryBuilder << ' ' << right << ',' << yAt(samples.back().CumulativeMB[i]);
         }
         SummaryBuilder << ' ' << right << ',' << bottom << "' stroke='none' fill='" << colors[i] << "'/>" << Endl;
     }

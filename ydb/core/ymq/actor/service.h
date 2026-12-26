@@ -39,30 +39,26 @@ private:
 
     using TQueueInfoPtr = TIntrusivePtr<TQueueInfo>;
 
-    class TLocalLeaderManager;
-
     STATEFN(StateFunc);
 
     void InitSchemeCache();
 
     void HandleWakeup(TEvWakeup::TPtr& ev);
-    void HandlePeriodicCreateTopic(TSqsEvents::TEvPeriodicCreateTopic::TPtr& ev);
-    void HandleDeferredTopicCreationResult(TSqsEvents::TEvDeferredTopicCreationResult::TPtr& ev);
     void HandleDescribeSchemeResult(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev);
     void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev);
+    void HandleYqlExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev);
     void HandlePipeClientConnected(TEvTabletPipe::TEvClientConnected::TPtr& ev);
     void HandlePipeClientDisconnected(TEvTabletPipe::TEvClientDestroyed::TPtr& ev);
     void HandleGetLeaderNodeForQueueRequest(TSqsEvents::TEvGetLeaderNodeForQueueRequest::TPtr& ev);
     void HandleGetConfiguration(TSqsEvents::TEvGetConfiguration::TPtr& ev);
     void HandleSqsRequest(TSqsEvents::TEvSqsRequest::TPtr& ev); // request from nodes with old version
-    void HandleQueueLeaderDecRef(TSqsEvents::TEvQueueLeaderDecRef::TPtr& ev);
     void HandleGetQueueId(TSqsEvents::TEvGetQueueId::TPtr& ev);
     void HandleGetQueueFolderIdAndCustomName(TSqsEvents::TEvGetQueueFolderIdAndCustomName::TPtr& ev);
     void HandleCountQueues(TSqsEvents::TEvCountQueues::TPtr& ev);
     void HandleInsertQueueCounters(TSqsEvents::TEvInsertQueueCounters::TPtr& ev);
     void HandleUserSettingsChanged(TSqsEvents::TEvUserSettingsChanged::TPtr& ev);
     void HandleQueuesList(TSqsEvents::TEvQueuesList::TPtr& ev);
-    void HandleLeaderStarted(TSqsEvents::TEvLeaderStarted::TPtr& ev);
+    void HandleClearQueueAttributesCache(TSqsEvents::TEvClearQueueAttributesCache::TPtr& ev);
     void HandleNodeTrackingSubscriptionStatus(TSqsEvents::TEvNodeTrackerSubscriptionStatus::TPtr& ev);
     void CreateNodeTrackingSubscription(TQueueInfoPtr queueInfo);
     void CancleNodeTrackingSubscription(TQueueInfoPtr queueInfo);
@@ -71,12 +67,9 @@ private:
     void ScheduleRequestSqsUsersList();
     void RequestSqsUsersList();
 
-    TString MakeDeferredTopicCreationKey(const TString& userName, const TString& queueName) const;
-
     void ScheduleRequestSqsQueuesList();
     void RequestSqsQueuesList();
 
-    void SchedulePeriodicCreateTopic();
     bool RequestQueueListForUser(const TUserInfoPtr& user, const TString& reqId, bool throttlingEnabled = true) Y_WARN_UNUSED_RESULT;
 
     void RemoveQueue(const TString& userName, const TString& queue);
@@ -94,11 +87,11 @@ private:
     void AnswerErrorToRequests();
     void AnswerErrorToRequests(const TUserInfoPtr& user);
 
-    void AnswerLeaderlessConfiguration(TSqsEvents::TEvGetConfiguration::TPtr& ev, const TUserInfoPtr& userInfo, const TQueueInfoPtr& queueInfo);
-    void ProcessConfigurationRequestForQueue(TSqsEvents::TEvGetConfiguration::TPtr& ev, const TUserInfoPtr& userInfo, const TQueueInfoPtr& queueInfo);
-
-    void IncLocalLeaderRef(const TActorId& referer, const TQueueInfoPtr& queueInfo, const TString& reason);
-    void DecLocalLeaderRef(const TActorId& referer, const TString& reason);
+    void AnswerConfiguration(TSqsEvents::TEvGetConfiguration::TPtr& ev, const TQueueInfoPtr& queueInfo);
+    void AnswerConfigurationError(TSqsEvents::TEvGetConfiguration::TPtr& ev, const TQueueInfoPtr& queueInfo, bool queueExists);
+    void ProcessConfigurationRequestForQueue(TSqsEvents::TEvGetConfiguration::TPtr& ev, const TQueueInfoPtr& queueInfo);
+    void RequestQueueAttributes(const TQueueInfoPtr& queueInfo);
+    void OnQueueAttributes(const TQueueInfoPtr& queueInfo, ui64 generation, const NKikimrKqp::TEvQueryResponse& record);
 
     template <class TEvent>
     TUserInfoPtr GetUserOrWait(TAutoPtr<TEvent>& ev);
@@ -155,11 +148,9 @@ private:
     TString RootUrl_;
     TIntrusivePtr<::NMonitoring::TDynamicCounters> SqsCoreCounters_;
     TIntrusivePtr<::NMonitoring::TDynamicCounters> YmqRootCounters_;
-    std::shared_ptr<TAlignedPagePoolCounters> AllocPoolCounters_;
     TIntrusivePtr<TUserCounters> AggregatedUserCounters_;
     TIntrusivePtr<TMonitoringCounters> MonitoringCounters_;
     TUsersMap Users_;
-    THashMap<TActorId, TQueueInfoPtr> LocalLeaderRefs_; // referer -> queue info
     TActorId SchemeCache_;
     TActorId QueuesListReader_;
 
@@ -201,11 +192,6 @@ private:
         bool TenantMode = false;
     };
     TCloudEventsConfig CloudEventsConfig;
-
-    THolder<TLocalLeaderManager> LocalLeaderManager;
-
-    /// Queues for which a deferred topic creation actor is already running (user\\0queue).
-    THashSet<TString> PendingDeferredTopicCreations_;
 };
 
 } // namespace NKikimr::NSQS

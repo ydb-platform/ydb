@@ -1013,6 +1013,15 @@ public:
                 return;
             }
 
+            if (QueryState->PreparedQuery->HasUnsafeTruncate()) {
+                // Recompiling under the old UID could let a prepared truncate wipe a replacement
+                // table. Retire that UID and perform a fresh lookup by text or prepared ID.
+                QueryCache->EraseIfCurrent(QueryState->CompileResult->Uid, QueryState->PublishedEntry);
+                QueryState->TableVersions.clear();
+                CompileQuery();
+                return;
+            }
+
             auto txCtx = GetTxContextForCompilation();
             auto ev = QueryState->BuildReCompileRequest(CompilationCookie, GUCSettings, BuildQueryId(txCtx), txCtx);
             Send(MakeKqpCompileServiceID(SelfId().NodeId()), ev.release(), 0, QueryState->QueryId,
@@ -2278,6 +2287,11 @@ public:
     }
 
     void ExecuteUnsafeTruncate(const TKqpPhyTxHolder::TConstPtr& tx) {
+        if (!AppData()->FeatureFlags.GetEnableUnsafeTruncateTable()) {
+            return ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED,
+                "TRUNCATE TABLE ... WITH (unsafe = true) is disabled");
+        }
+
         // Unsafe truncate runs in its own distributed transaction, applied
         // immediately and never rolled back with the surrounding user transaction.
         if (QueryState->TxCtx->Readonly) {

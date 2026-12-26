@@ -10,8 +10,6 @@
 #include <ydb/core/ymq/base/dlq_helpers.h>
 #include <ydb/core/ymq/base/queue_attributes.h>
 #include <ydb/core/ymq/queues/common/key_hashes.h>
-#include <ydb/public/lib/value/value.h>
-
 #include <library/cpp/scheme/scheme.h>
 
 #include <util/generic/maybe.h>
@@ -65,7 +63,8 @@ private:
         builder
             .User(UserName_)
             .Queue(GetQueueName())
-            .QueueLeader(QueueLeader_)
+            .QueueVersion(QueueVersion_.GetRef())
+            .Fifo(IsFifoQueue())
             .TablesFormat(TablesFormat())
             .QueryId(SET_QUEUE_ATTRIBUTES_ID)
             .Counters(QueueCounters_)
@@ -114,7 +113,7 @@ private:
     STATEFN(StateFunc) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup,      HandleWakeup);
-            hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
+            hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
             hFunc(TSqsEvents::TEvQueueId,  HandleQueueId);
             hFunc(NPQ::NSchema::TEvSchemaResponse, Handle);
         }
@@ -136,13 +135,11 @@ private:
         SendReplyAndDie();
     }
 
-    void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
+    void HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
         const auto& record = ev->Get()->Record;
-        const ui32 status = record.GetStatus();
         auto* result = Response_.MutableSetQueueAttributes();
 
-        if (status == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
-            // OK
+        if (ev->Get()->IsOk()) {
             return UpdateTopic();
         } else {
             RLOG_SQS_WARN("Request failed: " << record);
@@ -198,15 +195,10 @@ private:
         }));
     }
 
-    void NotifyQueueLeader() {
-        RLOG_SQS_DEBUG("Sending clear attributes cache event for queue [" << UserName_ << "/" << GetQueueName() << "]");
-        Send(QueueLeader_, MakeHolder<TSqsEvents::TEvClearQueueAttributesCache>());
-    }
-
     void Handle(NPQ::NSchema::TEvSchemaResponse::TPtr& ev) {
         const auto& response = *ev->Get();
         if (response.Status == Ydb::StatusIds::SUCCESS) {
-            NotifyQueueLeader();
+            ClearQueueAttributesCache();
         } else {
             RLOG_SQS_WARN("Failed to alter topic: " << response.ErrorMessage);
             MakeError(MutableErrorDesc(), NErrors::INTERNAL_FAILURE);

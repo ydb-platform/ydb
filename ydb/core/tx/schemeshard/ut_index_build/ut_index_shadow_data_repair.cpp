@@ -313,8 +313,8 @@ Y_UNIT_TEST_SUITE(IndexShadowDataRepairTest) {
             query.ShowPrivatePath = true;
             query.SyncVersion = true;
             const auto sender = test.Runtime.AllocateEdgeActor();
-            test.Runtime.Send(new IEventHandle(MakeSchemeCacheID(), sender,
-                new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release())));
+            test.Runtime.Send(IEventHandle::Create(MakeSchemeCacheID(), sender,
+                NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request))));
             auto response = test.Runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(sender);
             const auto& result = response->Get()->Request;
             const auto& entry = result->ResultSet.at(0);

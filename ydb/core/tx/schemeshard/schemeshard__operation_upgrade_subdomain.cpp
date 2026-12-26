@@ -1207,9 +1207,8 @@ public:
             TOperation::TPtr operation = context.SS->Operations.at(OperationId.GetTxId());
             Y_ABORT_UNLESS(operation->Parts.size());
 
-            THolder<TEvPrivate::TEvUndoTenantUpdate> msg = MakeHolder<TEvPrivate::TEvUndoTenantUpdate>();
-            TEvPrivate::TEvUndoTenantUpdate::TPtr personalEv = (TEventHandle<TEvPrivate::TEvUndoTenantUpdate>*) new IEventHandle(
-                context.SS->SelfId(), context.SS->SelfId(), msg.Release());
+            auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvUndoTenantUpdate>(IEventHandle::Create(
+                context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvUndoTenantUpdate>()));
             operation->Parts.front()->HandleReply(personalEv, context);
         }
 
@@ -1345,16 +1344,14 @@ public:
 
         switch (decision) {
         case NKikimrSchemeOp::TUpgradeSubDomain::Commit: {
-            THolder<TEvPrivate::TEvCommitTenantUpdate> msg = MakeHolder<TEvPrivate::TEvCommitTenantUpdate>();
-            TEvPrivate::TEvCommitTenantUpdate::TPtr personalEv = (TEventHandle<TEvPrivate::TEvCommitTenantUpdate>*) new IEventHandle(
-                context.SS->SelfId(), context.SS->SelfId(), msg.Release());
+            auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvCommitTenantUpdate>(IEventHandle::Create(
+                context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvCommitTenantUpdate>()));
             operation->Parts.front()->HandleReply(personalEv, context);
             break;
         }
         case NKikimrSchemeOp::TUpgradeSubDomain::Undo: {
-            THolder<TEvPrivate::TEvUndoTenantUpdate> msg = MakeHolder<TEvPrivate::TEvUndoTenantUpdate>();
-            TEvPrivate::TEvUndoTenantUpdate::TPtr personalEv = (TEventHandle<TEvPrivate::TEvUndoTenantUpdate>*) new IEventHandle(
-                context.SS->SelfId(), context.SS->SelfId(), msg.Release());
+            auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvUndoTenantUpdate>(IEventHandle::Create(
+                context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvUndoTenantUpdate>()));
             operation->Parts.front()->HandleReply(personalEv, context);
             break;
         }

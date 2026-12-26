@@ -21,10 +21,12 @@ class TBlobStorageGroupStatusRequest : public TBlobStorageGroupRequestActor {
     void Handle(TEvBlobStorage::TEvVStatusResult::TPtr &ev) {
         ProcessReplyFromQueue(ev->Get());
         const NKikimrBlobStorage::TEvVStatusResult& record = ev->Get()->Record;
-        Y_ABORT_UNLESS(record.HasStatus());
         const NKikimrProto::EReplyStatus status = record.GetStatus();
-        Y_ABORT_UNLESS(record.HasVDiskID());
         const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
+        if (ev->Cookie != TVDiskIdShort(vdisk).GetRaw() || !TGroupQuorumTracker::IsValidStatus(status)) {
+            ErrorReason = "Invalid TEvVStatusResult";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
 
         DSP_LOG_LOG_S(PriorityForStatusInbound(status), "DSPS01", "Handle TEvVStatusResult"
             << " status# " << NKikimrProto::EReplyStatus_Name(status).data()

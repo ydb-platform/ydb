@@ -5,6 +5,7 @@ import pytest
 import time
 from typing import Generator, Self
 
+from ydb.tests.compatibility.streaming.common import disabled_feature_flags
 from ydb.tests.library.compatibility.fixtures import (
     MixedClusterFixture,
     RestartToAnotherVersionFixture,
@@ -39,7 +40,7 @@ class StreamingTestBase:
         os.environ["YDB_TEST_DEFAULT_CHECKPOINTING_PERIOD_MS"] = "200"
         os.environ["YDB_TEST_LEASE_DURATION_SEC"] = "15"
         for _ in super().setup_cluster(
-            disabled_feature_flags=["enable_drain_on_shutdown"],
+            disabled_feature_flags=disabled_feature_flags(self.versions),
             extra_feature_flags=extra_feature_flags,
             additional_log_configs={
                 'KQP_COMPUTE': LogLevels.TRACE,

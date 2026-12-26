@@ -436,7 +436,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         const auto acksBeforeWait = acks;
         // The first wakeup may have been scheduled before enabling the actor's
         // timers. Trigger it explicitly and verify the following periodic pings.
-        runtime.Send(new IEventHandle(exportActor, sender, new TEvents::TEvWakeup()), 0, true);
+        runtime.Send(IEventHandle::Create(exportActor, sender, NActors::NewEvent<TEvents::TEvWakeup>()), 0, true);
         runtime.SimulateSleep(TDuration::Seconds(45));
         UNIT_ASSERT_VALUES_EQUAL(acks, acksBeforeWait);
         if (allowPings) {
@@ -447,7 +447,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
 
         if (failDuringSave) {
             const TString error = "injected uploader scan reset";
-            runtime.Send(new IEventHandle(exportActor, sender, new TEvPrivate::TEvBackupExportError(error)), 0, true);
+            runtime.Send(IEventHandle::Create(exportActor, sender, NActors::NewEvent<TEvPrivate::TEvBackupExportError>(error)), 0, true);
             runtime.SimulateSleep(TDuration::Seconds(1));
             blockSave.Stop().Unblock();
             TestWaitCondition(runtime, "export failed after cursor save", [&]() {
@@ -1231,8 +1231,8 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         {
             auto& batchEv = blockExportBatch.front();
             const TActorId exportActorId = batchEv->GetRecipientRewrite();
-            runtime.Send(
-                new IEventHandle(exportActorId, sender, new TEvPrivate::TEvBackupExportError("injected export error for scan-abort repro")));
+            runtime.Send(IEventHandle::Create(
+                exportActorId, sender, NActors::NewEvent<TEvPrivate::TEvBackupExportError>("injected export error for scan-abort repro")));
         }
 
         TestWaitCondition(runtime, "export_finished_after_error", [&]() {

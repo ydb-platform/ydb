@@ -54,12 +54,12 @@ bool TSchedulableTask::TryIncreaseUsage() {
                 fairShare = Query->GetAllowMinFairShare();
             }
         }
-    } else { // The pool of the query is not in the snapshot yet - see TQuery::InitSnapshot().
+    } else { // The pool of the query is not in the snapshot yet - see TQuery::CreateSnapshot().
         fairShare = Query->GetAllowMinFairShare();
         poolOrQuery = Query.get();
     }
 
-    ui64 newUsage = poolOrQuery->CpuUsage.load();
+    ui64 newUsage = poolOrQuery->CpuUsage;
 
     while (!increased && newUsage < fairShare) {
         increased = poolOrQuery->CpuUsage.compare_exchange_weak(newUsage, newUsage + 1);
@@ -100,16 +100,7 @@ void TSchedulableTask::DecreaseUsage(TDuration burstUsage, EUsageType usageType)
                 break;
         }
     }
-}
-
-size_t TSchedulableTask::GetSpareUsage() const {
-    if (const auto snapshot = Query->GetSnapshot()) {
-        auto usage = Query->GetParent()->CpuUsage.load(std::memory_order_relaxed);
-        auto fairShare = snapshot->CpuFairShare;
-        return fairShare >= usage ? (fairShare - usage) : 0;
-    }
-
-    return 0;
+    Query->ResumeAfterCpuRelease();
 }
 
 void TSchedulableTask::IncreaseBurstThrottle(TDuration burstThrottle) {

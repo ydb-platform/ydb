@@ -41,7 +41,7 @@ void InitReaderTable(Tests::TServer::TPtr server, TActorId sender) {
 }
 
 THolder<TEvReadTableRangeRequest> MakeReadRequest(ui64 requestId, TMaybe<ui32> from, TMaybe<ui32> to) {
-    auto request = MakeHolder<TEvReadTableRangeRequest>();
+    auto request = THolder(NActors::NewEvent<TEvReadTableRangeRequest>());
     request->RequestId = requestId;
     request->DatabaseName = "/Root";
     request->TablePath = kReaderTable;
@@ -87,7 +87,7 @@ TVector<std::pair<ui32, TString>> CollectRows(const TEvReadTableRangeResponse& r
 }
 
 TEvReadTableRangeResponse::TPtr DoRead(TTestActorRuntime& runtime, TActorId reader, TActorId sender, THolder<TEvReadTableRangeRequest> request) {
-    runtime.Send(new IEventHandle(reader, sender, request.Release()));
+    runtime.Send(IEventHandle::Create(reader, sender, request.Release()));
     auto response = runtime.GrabEdgeEventRethrow<TEvReadTableRangeResponse>(sender);
     UNIT_ASSERT_C(response->Get()->Success, response->Get()->Issues.ToOneLineString());
     return response;
@@ -300,8 +300,8 @@ Y_UNIT_TEST_SUITE(TTableRangeReaderTest) {
         runtime.Send(new IEventHandle(reader, readerSender, MakeReadRequest(61, {}, {}).Release()));
         runtime.WaitFor("read to the deleted tablet", [&] { return rejectedReads != 0; }, TDuration::Seconds(10));
 
-        runtime.Send(new IEventHandle(reader, readerSender,
-            new TEvPipeCache::TEvDeliveryProblem(shards.at(0), false, true, /* isDeleted */ true)));
+        runtime.Send(IEventHandle::Create(reader, readerSender,
+            NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(shards.at(0), false, true, /* isDeleted */ true)));
 
         auto response = runtime.GrabEdgeEventRethrow<TEvReadTableRangeResponse>(readerSender, TDuration::Seconds(30));
         UNIT_ASSERT_C(response, "request was never completed");
@@ -457,8 +457,8 @@ Y_UNIT_TEST_SUITE(TTableRangeReaderTest) {
         runtime.Send(new IEventHandle(reader, readerSender, MakeReadRequest(70, {}, {}).Release()));
         runtime.WaitFor("first batch", [&] { return firstAckDropped; }, TDuration::Seconds(10));
 
-        runtime.Send(new IEventHandle(reader, readerSender,
-            new TEvPipeCache::TEvDeliveryProblem(shards.at(0), false, true, /* isDeleted */ false)));
+        runtime.Send(IEventHandle::Create(reader, readerSender,
+            NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(shards.at(0), false, true, /* isDeleted */ false)));
 
         auto response = runtime.GrabEdgeEventRethrow<TEvReadTableRangeResponse>(readerSender, TDuration::Seconds(30));
         UNIT_ASSERT_C(response, "request was never completed");

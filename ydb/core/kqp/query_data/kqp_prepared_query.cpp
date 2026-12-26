@@ -401,6 +401,10 @@ TPreparedQueryHolder::TPreparedQueryHolder(NKikimrKqp::TPreparedQuery* proto,
             for (const auto& sink : stage.GetSinks()) {
                 if (sink.HasInternalSink() && sink.GetInternalSink().HasTableSinkSettings()) {
                     fillFromSettings(sink.GetInternalSink().GetTableSinkSettings(), EBatchMode::Sink);
+                } else if (sink.GetInternalSink().HasTableTruncateSettings()) {
+                    properties.HasUnsafeTruncate = true;
+                    // Include the path in temporary table checks without marking a user transaction write.
+                    addUnbounded(sink.GetInternalSink().GetTableTruncateSettings().GetTablePath());
                 }
             }
             for (const auto& transform : stage.GetOutputTransforms()) {

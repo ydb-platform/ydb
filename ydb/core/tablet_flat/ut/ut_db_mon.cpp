@@ -58,7 +58,7 @@ struct TDbMonRowsModel {
 
         void Complete(const TActorContext& ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
     };
 
@@ -89,7 +89,7 @@ struct TDbMonRowsModel {
 
         void Complete(const TActorContext& ctx) override
         {
-            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
         }
 
     private:
@@ -120,7 +120,7 @@ public:
 private:
     void CompactionComplete(ui32 table, const TActorContext&) override
     {
-        Send(Sender, new NFake::TEvCompacted(table));
+        Send(Sender, NActors::NewEvent<NFake::TEvCompacted>(table));
     }
 
     void Handle(NFake::TEvExecute::TPtr& ev, const TActorContext& ctx)
@@ -140,12 +140,12 @@ private:
         } else {
             Executor()->CompactTable(ev->Get()->Table);
         }
-        Send(Sender, new TEvents::TEvWakeup);
+        Send(Sender, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(NFake::TEvReturn::TPtr&, const TActorContext&)
     {
-        Send(Sender, new TEvents::TEvWakeup);
+        Send(Sender, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(TEvents::TEvPoison::TPtr&, const TActorContext& ctx)
@@ -153,7 +153,7 @@ private:
         Become(&TThis::StateBroken);
         Executor()->DetachTablet();
         Detach(ctx);
-        ctx.Send(Sender, new TEvents::TEvGone);
+        ctx.Send(Sender, NActors::NewEvent<TEvents::TEvGone>());
     }
 
     void DefaultSignalTabletActive(const TActorContext&) override
@@ -164,7 +164,7 @@ private:
         Executor()->RegisterExternalTabletCounters(new TTabletCountersBase);
         Become(&TThis::StateWork);
         SignalTabletActive(SelfId());
-        Send(Sender, new TEvents::TEvWakeup);
+        Send(Sender, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void OnDetach(const TActorContext& ctx) override
@@ -563,7 +563,7 @@ Y_UNIT_TEST_SUITE(TabletMon) {
         auto post = [&](TCgiParameters params) {
             TDbMonHttpRequest request(std::move(params));
             NMonitoring::TMonService2HttpRequest mon(nullptr, &request, nullptr, nullptr, "/db", nullptr);
-            env.Env.Send(new IEventHandle(proxy, env.Edge, new NMon::TEvHttpInfo(mon)));
+            env.Env.Send(IEventHandle::Create(proxy, env.Edge, NActors::NewEvent<NMon::TEvHttpInfo>(mon)));
             TStringStream body;
             env.GrabEdgeEvent<NMon::TEvHttpInfoRes>()->Get()->Output(body);
             return body.Str();
@@ -825,7 +825,7 @@ Y_UNIT_TEST_SUITE(TabletMon) {
             "/db",
             nullptr);
 
-        env.Env.Send(new IEventHandle(proxy, env.Edge, new NMon::TEvHttpInfo(monRequest)));
+        env.Env.Send(IEventHandle::Create(proxy, env.Edge, NActors::NewEvent<NMon::TEvHttpInfo>(monRequest)));
 
         auto dispatchUntil = [&](std::function<bool()> condition, TDuration timeout) {
             TDispatchOptions options;

@@ -515,6 +515,47 @@ void TestWriteOverload(const TestTableDescription& table) {
     UNIT_ASSERT(WriteData(runtime, sender, ++writeId, tableId, testBlob, table.Schema));   // OK after overload
 }
 
+// The runtime destructor cleans up mailboxes on the test thread, which has no activation context,
+// the same way TActorSystem::Stop does on a node. ~TWritesMonitor releases the in-flight write there.
+void TestShutdownWithWriteInFlightWhileOverloaded(const TestTableDescription& table) {
+    TTestBasicRuntime runtime;
+    TTester::Setup(runtime);
+    runtime.GetAppData(0).ColumnShardConfig.SetWritingInFlightRequestsCountLimit(1);
+    auto csDefaultControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
+    TActorId sender = runtime.AllocateEdgeActor();
+    CreateTestBootstrapper(runtime, CreateTestTabletInfo(TTestTxConfig::TxTablet0, TTabletTypes::ColumnShard), &CreateColumnShard);
+
+    TDispatchOptions options;
+    options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
+    runtime.DispatchEvents(options);
+
+    const ui64 tableId = 1;
+    Y_UNUSED(SetupSchema(runtime, sender, tableId, table));
+
+    ui32 capturedCount = 0;
+    TDeque<TAutoPtr<IEventHandle>> capturedWrites;
+    runtime.SetEventFilter([&](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
+        if (TryGetPrivateEvent<NColumnShard::NPrivateEvents::NWrite::TEvWritePortionResult>(ev)) {
+            ++capturedCount;
+            capturedWrites.push_back(ev.Release());
+            return true;
+        }
+        return false;
+    });
+
+    UNIT_ASSERT(WriteData(runtime, sender, 1, tableId, MakeTestBlob({ 0, 100 }, table.Schema), table.Schema, false));
+    TDispatchOptions writeOptions;
+    writeOptions.CustomFinalCondition = [&]() {
+        return capturedCount > 0;
+    };
+    runtime.DispatchEvents(writeOptions, TDuration::Seconds(10));
+    UNIT_ASSERT_VALUES_EQUAL(capturedCount, 1);
+    UNIT_ASSERT_VALUES_EQUAL(NOverload::TOverloadManagerServiceOperator::GetShardWritesInFly(), 1);
+
+    UNIT_ASSERT(!TlsActivationContext);
+    capturedWrites.clear();
+}
+
 // TODO: Improve test. It does not catch KIKIMR-14890
 void TestWriteReadDup(const TestTableDescription& table = {}) {
     TTestBasicRuntime runtime;
@@ -2200,8 +2241,9 @@ Y_UNIT_TEST_SUITE(TColumnShardInit) {
                     userActors.insert(msg->UserTabletActor);
                     if (!injected) {
                         injected = true;
-                        runtime.Send(new IEventHandle(msg->UserTabletActor, TActorId(),
-                                         new TEvTxProxySchemeCache::TEvWatchNotifyUnavailable(0, "/Root", TPathId(1, 1))), 0, true);
+                        runtime.Send(
+                            IEventHandle::Create(msg->UserTabletActor, TActorId(),
+                                NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchNotifyUnavailable>(0, "/Root", TPathId(1, 1))), 0, true);
                     }
                 }
             }
@@ -2286,7 +2328,7 @@ Y_UNIT_TEST_SUITE(TColumnShardInit) {
         RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         csControllerGuard->EnableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
         for (ui32 i = 0; i < 60 && !csControllerGuard->GetCompactionFinishedCounter().Val(); ++i) {
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new NColumnShard::TEvPrivate::TEvPeriodicWakeup(true));
+            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<NColumnShard::TEvPrivate::TEvPeriodicWakeup>(true));
             runtime.SimulateSleep(TDuration::Seconds(1));
         }
         UNIT_ASSERT_GT(csControllerGuard->GetCompactionFinishedCounter().Val(), 0);
@@ -3084,6 +3126,11 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         TestWriteOverload(table);
     }
 
+    Y_UNIT_TEST(ShutdownWithWriteInFlightWhileOverloaded) {
+        TestTableDescription table;
+        TestShutdownWithWriteInFlightWhileOverloaded(table);
+    }
+
     // A shard with one standalone table on the given planner; the test sends the schemeshard's TEvCompactTable requests
     // itself, see TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr&).
     class TForcedCompactionTest {
@@ -3293,7 +3340,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
 
         void RunBackground(const ui32 rounds) {
             for (ui32 i = 0; i < rounds; ++i) {
-                ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, new NColumnShard::TEvPrivate::TEvPeriodicWakeup(true));
+                ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, NActors::NewEvent<NColumnShard::TEvPrivate::TEvPeriodicWakeup>(true));
                 Runtime.SimulateSleep(TDuration::Seconds(1));
             }
         }
@@ -4140,7 +4187,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
                     ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, compactRequest.release());
                     TEvDataShard::TEvCompactTableResult::TPtr compacted;
                     for (ui32 attempt = 0; attempt < 30 && !compacted; ++attempt) {
-                        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvPrivate::TEvPeriodicWakeup(true));
+                        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<TEvPrivate::TEvPeriodicWakeup>(true));
                         runtime.SimulateSleep(TDuration::Seconds(1));
                         compacted = runtime.GrabEdgeEvent<TEvDataShard::TEvCompactTableResult>(sender, TDuration::MilliSeconds(1));
                     }
@@ -4709,7 +4756,8 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             ui64 sumInsertedRows = 0;
             while (true) {
                 ui32 resultLimit = 1024 * 1024;
-                runtime.Send(new IEventHandle(scanActorId, sender, new NKqp::TEvKqpCompute::TEvScanDataAck(resultLimit, 0, 1)));
+                runtime.Send(
+                    IEventHandle::Create(scanActorId, sender, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(resultLimit, 0, 1)));
                 auto scan = runtime.GrabEdgeEvent<NKqp::TEvKqpCompute::TEvScanData>(handle);
                 if (scan->Finished) {
                     YDB_LOG_VERIFY(!scan->ArrowBatch || !scan->ArrowBatch->num_rows());
@@ -5072,10 +5120,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         for (ui32 i = 0; i < numWrites; ++i, ++writeId, ++txId) {
             writeAndCommit(triggerData);
         }
-        {
-            auto pingShanpshot = std::make_unique<NColumnShard::TEvPrivate::TEvPingSnapshotsUsage>();
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, pingShanpshot.release());
-        }
+        { ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<NColumnShard::TEvPrivate::TEvPingSnapshotsUsage>()); }
 
         Cerr << "Compactions happened: " << csDefaultControllerGuard->GetCompactionStartedCounter().Val() << Endl;
         Cerr << "Cleanups happened: " << csDefaultControllerGuard->GetCleaningStartedCounter().Val() << Endl;
@@ -5095,28 +5140,22 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         blockReadFinished = false;
         UNIT_ASSERT_VALUES_EQUAL(inFlightReads.size(), 1);
         {
-            auto read = std::make_unique<NColumnShard::TEvPrivate::TEvReadFinished>(*inFlightReads.begin());
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, read.release());
+            ForwardToTablet(
+                runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<NColumnShard::TEvPrivate::TEvReadFinished>(*inFlightReads.begin()));
         }
 
         // Advance the time and trigger some more cleanups withno compactions
         csDefaultControllerGuard->SetOverrideUsedSnapshotLivetime(
             csDefaultControllerGuard->GetMaxReadStalenessInMem() - TDuration::MilliSeconds(1));
         csDefaultControllerGuard->DisableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
-        {
-            auto read = std::make_unique<NColumnShard::TEvPrivate::TEvPingSnapshotsUsage>();
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, read.release());
-        }
+        { ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<NColumnShard::TEvPrivate::TEvPingSnapshotsUsage>()); }
         for (ui32 i = 0; i < numWrites; ++i, ++writeId, ++txId) {
             writeAndCommit(triggerData);
         }
         //        UNIT_ASSERT_EQUAL(cleanupsHappened, 0);
         csDefaultControllerGuard->SetOverrideStalenessLivetimePing(TDuration::Zero());
         csDefaultControllerGuard->SetOverrideUsedSnapshotLivetime(TDuration::Zero());
-        {
-            auto read = std::make_unique<NColumnShard::TEvPrivate::TEvPingSnapshotsUsage>();
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, read.release());
-        }
+        { ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, NActors::NewEvent<NColumnShard::TEvPrivate::TEvPingSnapshotsUsage>()); }
         for (ui32 i = 0; i < numWrites; ++i, ++writeId, ++txId) {
             writeAndCommit(triggerData);
         }

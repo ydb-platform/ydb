@@ -132,7 +132,7 @@ namespace NKqpHelpers {
         const bool collectStats = false)
     {
         Y_UNUSED(collectStats);
-        auto request = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+        auto request = THolder(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
         request->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         request->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_SCAN);
         request->Record.MutableRequest()->SetKeepSession(false);

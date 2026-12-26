@@ -5172,7 +5172,7 @@ TExprNode::TPtr OptimizeCondense1(const TExprNode::TPtr& node, TExprContext& ctx
 
         YQL_CLOG(DEBUG, CorePeepHole) << "Swap " << node->Content() << " with " << node->Head().Content();
         // clang-format off
-        return ctx.Builder(node->Pos())
+        auto result = ctx.Builder(node->Pos())
             .Callable("NarrowMap")
                 .Callable(0, "WideCondense1")
                     .Add(0, node->Head().HeadPtr())
@@ -5263,6 +5263,7 @@ TExprNode::TPtr OptimizeCondense1(const TExprNode::TPtr& node, TExprContext& ctx
                 .Seal()
             .Seal().Build();
         // clang-format on
+        return KeepUniqueDistinct(std::move(result), *node, ctx);
     }
 
     return node;
@@ -7290,7 +7291,7 @@ TExprNode::TPtr OptimizeWideMaps(const TExprNode::TPtr& node, TExprContext& ctx)
             if (const auto& unusedState = UnusedState<1U>(*input.Child(1), input.Tail(), {&node->Tail()}); !unusedState.empty()) {
                 YQL_CLOG(DEBUG, CorePeepHole) << node->Content() << " over " << input.Content() << " with " << unusedState.size() << " unused fields.";
                 // clang-format off
-                return ctx.Builder(node->Pos())
+                auto result = ctx.Builder(node->Pos())
                     .Callable(node->Content())
                         .Callable(0, input.Content())
                             .Add(0, input.HeadPtr())
@@ -7300,6 +7301,9 @@ TExprNode::TPtr OptimizeWideMaps(const TExprNode::TPtr& node, TExprContext& ctx)
                         .Add(1, DropUnusedArgs(node->Tail(), unusedState, ctx))
                     .Seal().Build();
                 // clang-format on
+                // Recompute ordering from the projection. AssumeSorted would keep
+                // only one output alias for each sort key.
+                return KeepUniqueDistinct(std::move(result), *node, ctx);
             }
         } else if (input.IsCallable({"GraceJoinCore", "GraceSelfJoinCore", "MapJoinCore"})) {
             YQL_CLOG(DEBUG, CorePeepHole) << node->Content() << " over " << input.Content() << " with " << unused.size() << " unused fields.";

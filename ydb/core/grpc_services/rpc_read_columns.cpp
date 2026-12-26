@@ -115,7 +115,7 @@ public:
     void Die(const NActors::TActorContext& ctx) override {
         Y_ABORT_UNLESS(Finished);
         Y_ABORT_UNLESS(!WaitingResolveReply);
-        ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvUnlink(0));
+        ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
         if (TimeoutTimerActorId) {
             ctx.Send(TimeoutTimerActorId, new TEvents::TEvPoisonPill());
         }
@@ -166,10 +166,10 @@ private:
             entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
             request->ResultSet.emplace_back(entry);
 
-            ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySet(request));
+            ctx.Send(SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request));
 
             TimeoutTimerActorId = CreateLongTimer(ctx, Timeout,
-                new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup()));
+                IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvents::TEvWakeup>()));
 
             TBase::Become(&TThis::StateWaitResolveTable);
             WaitingResolveReply = true;
@@ -346,8 +346,7 @@ private:
 
             SysViewScanActor = ctx.Register(tableScanActor.Release());
 
-            auto ackEv = MakeHolder<NKqp::TEvKqpCompute::TEvScanDataAck>(0);
-            ctx.Send(SysViewScanActor, ackEv.Release());
+            ctx.Send(SysViewScanActor, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(0));
         }
 
         TBase::Become(&TThis::StateSysViewScan);
@@ -416,11 +415,10 @@ private:
             TDbTupleRef rowKey(KeyColumnTypes.data(), row.data(), keyColumnCount);
 
             if (!skippedBeforeMinKey) {
-                int cmp = CompareTypedCellVectors(MinKey.GetCells().data(), rowKey.Cells().data(),
-                                                  KeyColumnTypes.data(),
-                                                  MinKey.GetCells().size(), rowKey.Cells().size());
-
-                // Skip rows before MinKey just in case (because currently sys view scan ignores key range)
+                // Some system views ignore the range. A partial from_key applies to the whole prefix.
+                const auto from = MinKey.GetCells();
+                const int cmp = CompareTypedCellVectors(from.data(), rowKey.Cells().data(),
+                                                        KeyColumnTypes.data(), from.size());
                 if (cmp > 0 || (cmp == 0 && !MinKeyInclusive)) {
                     YDB_LOG_DEBUG_CTX(ctx, "Skipped rows by sys view scan");
                     continue;
@@ -439,9 +437,6 @@ private:
             }
         }
 
-        auto ackEv = MakeHolder<NKqp::TEvKqpCompute::TEvScanDataAck>(0);
-        ctx.Send(ev->Sender, ackEv.Release());
-
         bool done =
                 ev->Get()->Finished ||
                 SysViewRowsReceived >= SysViewMaxRows ||
@@ -457,6 +452,8 @@ private:
             Result.set_eos(ev->Get()->Finished && rowsExtracted == ev->Get()->Rows.size());
             return ReplySuccess(ctx);
         }
+
+        ctx.Send(ev->Sender, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(0));
     }
 
     void Handle(NKqp::TEvKqpCompute::TEvScanError::TPtr& ev, const TActorContext& ctx) {
@@ -604,7 +601,7 @@ private:
         request->DatabaseName = Request->GetDatabaseName().GetOrElse("");
         request->ResultSet.emplace_back(std::move(KeyRange));
 
-        TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> resolveReq(new TEvTxProxySchemeCache::TEvResolveKeySet(request));
+        TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> resolveReq(NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request));
         ctx.Send(SchemeCache, resolveReq.Release());
 
         TBase::Become(&TThis::StateWaitResolveShards);
@@ -716,7 +713,7 @@ private:
         const auto& shardResponse = ev->Get()->Record;
 
         // Notify the cache that we are done with the pipe
-        ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvUnlink(shardResponse.GetTabletID()));
+        ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(shardResponse.GetTabletID()));
 
         if (shardResponse.GetStatus() != NKikimrTxDataShard::TError::OK) {
             StatusIds::StatusCode status = Ydb::StatusIds::GENERIC_ERROR;
@@ -759,7 +756,7 @@ private:
         const auto& shardResponse = ev->Get()->Record;
 
         // Notify the cache that we are done with the pipe
-        ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvUnlink(shardResponse.GetTabletID()));
+        ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(shardResponse.GetTabletID()));
 
         if (shardResponse.GetStatus() != Ydb::StatusIds::SUCCESS) {
             ReplyWithError((StatusIds::StatusCode)shardResponse.GetStatus(), shardResponse.GetErrorDescription(), ctx);

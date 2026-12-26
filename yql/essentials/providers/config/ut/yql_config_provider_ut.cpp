@@ -1,4 +1,5 @@
 #include <yql/essentials/providers/config/yql_config_provider.h>
+#include <yql/essentials/providers/config/yql_config_flags.h>
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/ast/yql_expr.h>
@@ -36,6 +37,20 @@ IGraphTransformer::TStatus ApplyPragma(IDataProvider& provider, TExprContext& ct
 } // namespace
 
 Y_UNIT_TEST_SUITE(TConfigProviderFlagsTest) {
+Y_UNIT_TEST(DedicatedPragmasAreNotEnumeratedAsFlags) {
+    TTypeAnnotationContext types;
+    TConfigFlags flags(types, {}, /*forPartialTypeCheck=*/false);
+    THashSet<TString> names;
+    flags.Enumerate([&](TStringBuf name, TConfigFlags::TPragmaMeta) {
+        UNIT_ASSERT(!name.StartsWith("Impl_"));
+        names.emplace(name);
+    });
+    UNIT_ASSERT(!names.contains("EmptyStructDistinctFix"));
+    UNIT_ASSERT(!names.contains("StructMergeFix"));
+    UNIT_ASSERT(names.contains("DisableMatchRecognize"));
+    UNIT_ASSERT(names.contains("DisableStreamLookupJoin"));
+}
+
 Y_UNIT_TEST(ValidatesRegisteredArgumentBounds) {
     TTypeAnnotationContext types;
     TExprContext ctx;

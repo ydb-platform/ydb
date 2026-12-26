@@ -151,6 +151,19 @@ message TActorSystemConfig {
     // Maximum idle coroutine allocation bytes per actor-system worker. Zero disables caching.
     optional uint64 AsyncFrameCacheSizeBytes = 26 [default = 4194304];
 
+    message TInMemoryMetricPool {
+        optional string Name = 1;
+        repeated string Prefix = 2;
+        optional uint64 MemoryBytes = 3;
+        optional uint32 ChunkSizeBytes = 4 [default = 4096];
+        optional uint32 MaxLines = 5;
+        // A private tmpfs file prefix. The node appends its ID to the path.
+        // Leave empty for a volatile heap-backed pool.
+        optional string SharedMemoryPath = 6;
+    }
+    repeated TInMemoryMetricPool InMemoryMetricPool = 27;
+    optional uint64 DefaultMetricPoolBytes = 28 [default = 8388608];
+
     optional bool MonitorStuckActors = 15;
     optional EActorSystemProfile ActorSystemProfile = 16;
 
@@ -3095,6 +3108,7 @@ message THiveConfig {
     optional uint64 MaxMovementsOnDataCenterBalancer = 102 [default = 10, (ParamDescription) = "Maximum number of tablet movements per data center balancing iteration. Zero means no limit."];
     optional bool ExcludeSharedCacheFromNodeMemoryUsage = 103 [default = false, (ParamDescription) = "Whether Locals subtract the shared cache consumption from the node memory usage they report. The shared cache is not attributed to tablets and shrinks under memory pressure."];
     optional uint64 NodeRestartPenaltyCooldownSeconds = 104 [default = 600, (ParamDescription) = "Time after the most recent node restart during which the restart count can reduce placement priority, in seconds. Zero disables this penalty."];
+    optional uint32 ReassignRecoveryInflight = 105 [default = 100, (ParamDescription) = "Maximum number of tablets whose pending storage group assignments or storage blocks Hive resumes concurrently after restart. Zero is treated as one."];
 }
 
 message THealthCheckConfig {

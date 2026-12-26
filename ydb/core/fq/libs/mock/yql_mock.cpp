@@ -63,7 +63,7 @@ private:
         NJson::WriteJson(&stream, &json);
         NHttp::THttpOutgoingResponsePtr response = (ok) ? request->CreateResponseOK(stream.Str(), "application/json; charset=utf-8")
                                                         : request->CreateResponseNotFound(stream.Str(), "application/json; charset=utf-8");
-        Send(event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response));
+        Send(event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(response));
     }
 
     TMockLocation Location;
@@ -77,10 +77,11 @@ void InitTest(NActors::TTestActorRuntime* runtime, int httpPort, int grpcPort, c
 
     TActorId mockActorId = runtime->Register(CreateYqlMockActor(grpcPort));
 
-    runtime->Send(new NActors::IEventHandle(httpProxyId, TActorId(), new NHttp::TEvHttpProxy::TEvAddListeningPort(httpPort)), 0, true);
+    runtime->Send(
+        NActors::IEventHandle::Create(httpProxyId, TActorId(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(httpPort)), 0, true);
 
-    runtime->Send(new NActors::IEventHandle(
-                      httpProxyId, TActorId(), new NHttp::TEvHttpProxy::TEvRegisterHandler("/yql-mock/abc/database", mockActorId)), 0, true);
+    runtime->Send(NActors::IEventHandle::Create(httpProxyId, TActorId(),
+                      NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/yql-mock/abc/database", mockActorId)), 0, true);
 }
 
 NActors::IActor* CreateYqlMockActor(int grpcPort) {

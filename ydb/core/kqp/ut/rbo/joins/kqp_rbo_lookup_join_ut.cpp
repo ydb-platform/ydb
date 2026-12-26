@@ -1412,11 +1412,53 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
               "[[[10u]];[[20u]];[[30u]]]", StreamLookup ? "/Root/src" : "/Root/dst", 3);
     }
 
+    Y_UNIT_TEST(RepeatedKeysSkipUnmatchableLookups) {
+        auto settings = StreamLookupSettings(/*streamLookup=*/true);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableLookupJoinPointPrefixes(true);
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        AssertSuccessResult(session.ExecuteSchemeQuery(R"(
+            CREATE TABLE probes (id Uint32 NOT NULL, x Int32, y Int32, z Int32, a Int64, b Uint64, PRIMARY KEY (id));
+            CREATE TABLE tenants (tenant Int32, bucket Int32, seq Int32, tag Int32, PRIMARY KEY (tenant, bucket, seq));
+        )").GetValueSync());
+        AssertSuccessResult(session.ExecuteDataQuery(R"(
+            REPLACE INTO probes (id, x, y, z, a, b) VALUES
+                (1u, 1, 1, 1, 1l, 1ul), (2u, 2, 2, 3, 2l, 3ul), (3u, 3, 2, 2, 3l, 2ul), (4u, 2, NULL, 2, 2l, NULL);
+            REPLACE INTO tenants (tenant, bucket, seq, tag) VALUES
+                (1, 1, 10, 1), (1, 1, 11, 1), (2, 2, 20, 2), (3, 2, 30, 3);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync());
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto check = [&](TStringBuf clause, const TString& expected, ui64 reads) {
+            const TString query = TStringBuilder() << "SELECT l.id FROM probes AS l " << clause << " ORDER BY l.id";
+            const auto result = querySession.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
+            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), query);
+            AssertTableStats(result, "/Root/tenants", {.ExpectedReads = reads});
+        };
+        // Every possible probe for a disagreeing row exists. Only tenant 1 should be read.
+        const TString leftRows = "[[1u];[1u];[2u];[3u];[4u]]";
+        check("LEFT JOIN tenants AS r ON l.x = r.tenant AND l.y = r.tenant AND l.z = r.tenant", leftRows, 2);
+        check("WHERE NOT EXISTS (SELECT 1 FROM tenants AS r WHERE l.x = r.tenant AND l.y = r.tenant AND l.z = r.tenant)",
+              "[[2u];[3u];[4u]]", 2);
+        check("LEFT JOIN tenants AS r ON l.a = r.tenant AND l.b = r.tenant", leftRows, 2);
+        // The second component can suppress a probe even when the first one agrees.
+        check("WHERE NOT EXISTS (SELECT 1 FROM tenants AS r "
+              "WHERE l.x = r.tenant AND l.a = r.tenant AND l.y = r.bucket AND l.z = r.bucket)",
+              "[[2u];[4u]]", 3);
+        // Neither row with bucket 2 satisfies both equalities on the fixed prefix.
+        check("LEFT JOIN (SELECT * FROM tenants WHERE tenant = 2) AS r "
+              "ON l.x = r.tenant AND l.y = r.tenant AND l.z = r.bucket", "[[1u];[2u];[3u];[4u]]", 0);
+        // Only probes 1 and 3 agree on the non-key column. The fetched tag still has to match.
+        check("WHERE NOT EXISTS (SELECT 1 FROM tenants AS r WHERE l.x = r.tenant AND l.y = r.tag AND l.z = r.tag)",
+              "[[2u];[3u];[4u]]", 3);
+    }
+
     // A lookup key of another type than its key column is cast to the column type when the cast keeps equality: an
     // integer to another integer, Utf8 to String. A value out of the range of the column must find no row, as a hash join
-    // finds none. A lookup join over other types falls back to a map join: a shuffle join would partition each side by
-    // its own key type and lose the matches of 4.0 and 4. Below level 4 nothing is cast, so every lookup join over keys
-    // of different types falls back to a map join, as before.
+    // finds none. Other types fall back to a map join since a shuffle by different key types could lose matches.
+    // At level 3 a lookup chosen by the CBO can use checked casts only on repeated columns.
     Y_UNIT_TEST_TWIN(LookupJoinKeyTypes, CostBased) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
@@ -1435,8 +1477,10 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
                 id  Int64 NOT NULL,
                 k32 Int32,
                 k64 Int64,
+                other64 Int64 NOT NULL,
                 kd  Double,
                 ks  Utf8,
+                ks2 Utf8,
                 PRIMARY KEY (id)
             );
 
@@ -1465,12 +1509,15 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             NYdb::TValueBuilder rows;
             rows.BeginList();
             for (i64 id = 0; id < 10; ++id) {
+                const i64 k64 = id == 9 ? (i64(1) << 32) + 2 : id * 2;
                 rows.AddListItem().BeginStruct()
                     .AddMember("id").Int64(id)
                     .AddMember("k32").OptionalInt32(id * 2)
-                    .AddMember("k64").OptionalInt64(id == 9 ? (i64(1) << 32) + 2 : id * 2)
+                    .AddMember("k64").OptionalInt64(k64)
+                    .AddMember("other64").Int64(id == 9 ? k64 : id)
                     .AddMember("kd").OptionalDouble(id == 1 ? 2.5 : id * 2.0)
                     .AddMember("ks").OptionalUtf8(ToString(id * 2))
+                    .AddMember("ks2").OptionalUtf8(ToString(id))
                     .EndStruct();
             }
             rows.EndList();
@@ -1497,23 +1544,41 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             UNIT_ASSERT_C(upsertResult.IsSuccess(), upsertResult.GetIssues().ToString());
         }
 
+        enum class EPlan { Lookup, CastLookup, Broadcast };
         struct TCase {
             TString Name;
-            TString LeftKey;
+            TString Condition;
             TString RightTable;
             TString JoinKind;
-            bool Lookup;
+            EPlan Plan;
             TString Expected;
         };
+        const auto castPlan = CostBased ? EPlan::CastLookup : EPlan::Broadcast;
+        const auto mixedResidualPlan = CostBased ? EPlan::Lookup : EPlan::Broadcast;
         const TString matched = R"([[0;[100]];[1;[102]];[2;[104]];[3;[106]];[4;[108]]])";
         const TVector<TCase> cases = {
-            {"same type", "k64", "r64", "JOIN", true, matched},
-            {"Int32 to Int64", "k32", "r64", "JOIN", true, matched},
-            {"Int64 to Int32, 2^32 + 2 out of range", "k64", "r32", "JOIN", true, matched},
-            {"Int64 to Int32, left join", "k64", "r32", "LEFT JOIN", true,
+            {"same type", "l.k64 = r.id", "r64", "JOIN", EPlan::Lookup, matched},
+            {"Int32 to Int64", "l.k32 = r.id", "r64", "JOIN", castPlan, matched},
+            {"Int64 to Int32, 2^32 + 2 out of range", "l.k64 = r.id", "r32", "JOIN", castPlan, matched},
+            {"Int64 to Int32, left join", "l.k64 = r.id", "r32", "LEFT JOIN", castPlan,
              R"([[0;[100]];[1;[102]];[2;[104]];[3;[106]];[4;[108]];[5;#];[6;#];[7;#];[8;#];[9;#]])"},
-            {"Utf8 to String", "ks", "rs", "JOIN", true, matched},
-            {"Double to Int64, not cast, map join", "kd", "r64", "JOIN", false, R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
+            {"Utf8 to String", "l.ks = r.id", "rs", "JOIN", castPlan, matched},
+            {"repeated Utf8 to String", "l.ks = r.id AND l.ks2 = r.id", "rs", "JOIN", EPlan::CastLookup, R"([[0;[100]]])"},
+            {"Double to Int64", "l.kd = r.id", "r64", "JOIN", EPlan::Broadcast, R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
+            {"exact key second", "l.k32 = r.id AND l.k64 = r.id", "r64", "JOIN", EPlan::Lookup, matched},
+            {"exact key first", "l.k64 = r.id AND l.k32 = r.id", "r64", "JOIN", EPlan::Lookup, matched},
+            {"second equality rejects a hit", "l.k32 = r.id AND l.id = r.id", "r32", "LEFT JOIN", EPlan::Lookup,
+             R"([[0;[100]];[1;#];[2;#];[3;#];[4;#];[5;#];[6;#];[7;#];[8;#];[9;#]])"},
+            {"no exact key", "l.id = r.id AND l.k64 = r.id", "r32", "JOIN", EPlan::CastLookup, R"([[0;[100]]])"},
+            {"repeated keys agree out of Int32 range", "l.other64 = r.id AND l.k64 = r.id", "r32", "LEFT JOIN", EPlan::CastLookup,
+             R"([[0;[100]];[1;#];[2;#];[3;#];[4;#];[5;#];[6;#];[7;#];[8;#];[9;#]])"},
+            {"Double alongside a castable key", "l.kd = r.id AND l.k64 = r.id", "r32", "JOIN", EPlan::Broadcast,
+             R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
+            {"Double alongside an exact key", "l.k32 = r.id AND l.kd = r.id", "r32", "JOIN", EPlan::Broadcast,
+             R"([[0;[100]];[2;[104]];[3;[106]];[4;[108]]])"},
+            {"unrelated residual", "l.k64 = r.id AND l.k32 = r.v", "r64", "JOIN", mixedResidualPlan, "[]"},
+            {"repeated probe and mixed residual", "l.k64 = r.id AND l.other64 = r.id AND l.k32 = r.v", "r64", "JOIN", mixedResidualPlan, "[]"},
+            {"mixed probe and repeated residual", "l.k32 = r.id AND l.k64 = r.v AND l.other64 = r.v", "r64", "JOIN", castPlan, "[]"},
         };
 
         auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
@@ -1524,7 +1589,7 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
                 SELECT l.id, r.v
                 FROM `/Root/l` AS l
                 )" << c.JoinKind << " `/Root/" << c.RightTable << R"(` AS r
-                  ON l.)" << c.LeftKey << R"( = r.id
+                  ON )" << c.Condition << R"(
                 ORDER BY l.id;
             )";
 
@@ -1537,20 +1602,10 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
             UNIT_ASSERT_C(result.IsSuccess(), c.Name << ": " << result.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), c.Expected, c.Name);
 
-            const bool sameType = c.LeftKey == "k64" && c.RightTable == "r64";
-            if (!CostBased) {
-                // Level 3 forces the lookup join, and the rewrite falls back to a map join over keys of different types
-                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("KqpIndexLookupJoin"), sameType, c.Name << "\n" << ast);
-                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("DqCnBroadcast"), !sameType, c.Name << "\n" << ast);
-                continue;
-            }
-
-            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("KqpIndexLookupJoin"), c.Lookup, c.Name << "\n" << ast);
-            if (!c.Lookup) {
-                // The fallback of the rewrite is a map join, which broadcasts the right side
-                UNIT_ASSERT_C(ast.Contains("DqCnBroadcast"), c.Name << "\n" << ast);
-            } else if (!sameType) {
-                UNIT_ASSERT_C(ast.Contains("SafeCast"), c.Name << "\n" << ast);
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("KqpIndexLookupJoin"), c.Plan != EPlan::Broadcast, c.Name << "\n" << ast);
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("DqCnBroadcast"), c.Plan == EPlan::Broadcast, c.Name << "\n" << ast);
+            if (c.Plan != EPlan::Broadcast) {
+                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("SafeCast"), c.Plan == EPlan::CastLookup, c.Name << "\n" << ast);
             }
         }
     }
@@ -2268,6 +2323,23 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
                     INNER JOIN `/Root/t2` AS t2 ON t1.f = t2.a
                 ORDER BY a;
             )", 1},
+
+            {"inner join with two equalities on the same lookup column", R"(
+                PRAGMA ydb.CostBasedOptimizationLevel = '0';
+                SELECT t1.a AS a, t2.b AS t2b
+                FROM `/Root/t1` AS t1
+                    INNER JOIN `/Root/t2` AS t2 ON t1.b = t2.a AND t1.c = t2.a
+                ORDER BY a;
+            )", 1, R"([[[1];["n1"]];[[2];["n1"]];[[3];["n2"]]])"},
+
+            {"left join with two equalities on the same lookup column", R"(
+                PRAGMA ydb.CostBasedOptimizationLevel = '3';
+                PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000) Rows(t2 # 10000000) Bytes(t2 # 360000000)';
+                SELECT t1.a AS a, t2.b AS t2b
+                FROM `/Root/t1` AS t1
+                    LEFT JOIN `/Root/t2` AS t2 ON t1.b = t2.a AND t1.c = t2.a
+                ORDER BY a;
+            )", 1, R"([[[1];["n1"]];[[2];["n1"]];[[3];["n2"]];[[4];#];[[5];#];[[6];#];[[7];#]])"},
 
             {"inner join with a residual non-key join key", R"(
                 PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';

@@ -144,7 +144,7 @@ struct TCheckpointContextFixture : TRestoreFixture {
 
             void Bootstrap() {
                 Callback();
-                Send(ReplyTo, new TEvents::TEvWakeup());
+                Send(ReplyTo, NActors::NewEvent<TEvents::TEvWakeup>());
                 PassAway();
             }
 
@@ -222,7 +222,7 @@ void CheckCheckpointSources(bool explicitState, bool failLoad = false) {
     UNIT_ASSERT(!fixture.LoadedState);
     UNIT_ASSERT_VALUES_EQUAL(request->Get()->TaskIds.size(), 1);
     UNIT_ASSERT_VALUES_EQUAL(request->Get()->TaskIds.front(), 20);
-    auto response = std::make_unique<TEvDqCompute::TEvGetTaskStateResult>(request->Get()->Checkpoint, TIssues{}, 2);
+    auto response = NActors::MakeEventUnique<TEvDqCompute::TEvGetTaskStateResult>(request->Get()->Checkpoint, TIssues{}, 2);
     auto& saved = response->States.emplace_back();
     saved.MiniKqlProgram.ConstructInPlace().Data.Blob = "old program must not be restored";
     for (const auto inputIndex : {2, 3}) {
@@ -231,7 +231,7 @@ void CheckCheckpointSources(bool explicitState, bool failLoad = false) {
         source.Data.emplace_back(ToString(inputIndex), 1);
         source.Data.emplace_back("another partition", 2);
     }
-    fixture.Runtime.Send(new IEventHandle(fixture.CheckpointsId, fixture.Storage, response.release()));
+    fixture.Runtime.Send(IEventHandle::Create(fixture.CheckpointsId, fixture.Storage, response.release()));
     fixture.CheckRestoreResult();
 
     const auto& restored = *fixture.LoadedState;
@@ -419,10 +419,10 @@ Y_UNIT_TEST_SUITE(TComputeActorStateRestore) {
         fixture.Restore(plan, 123);
         auto request = fixture.Runtime.GrabEdgeEvent<TEvDqCompute::TEvGetTaskState>(fixture.Storage);
         UNIT_ASSERT_VALUES_EQUAL(request->Get()->TaskIds, (std::vector<ui64>{20}));
-        auto response = std::make_unique<TEvDqCompute::TEvGetTaskStateResult>(request->Get()->Checkpoint, TIssues{}, 2);
+        auto response = NActors::MakeEventUnique<TEvDqCompute::TEvGetTaskStateResult>(request->Get()->Checkpoint, TIssues{}, 2);
         auto& program = response->States.emplace_back().MiniKqlProgram.ConstructInPlace();
         program.Data = {"program only", TDqComputeActorCheckpoints::ComputeActorCurrentStateVersion};
-        fixture.Runtime.Send(new IEventHandle(fixture.CheckpointsId, fixture.Storage, response.release(), 0, request->Cookie));
+        fixture.Runtime.Send(IEventHandle::Create(fixture.CheckpointsId, fixture.Storage, response.release(), 0, request->Cookie));
         fixture.CheckRestoreResult(123);
         UNIT_ASSERT_VALUES_EQUAL(fixture.LoadedState->MiniKqlProgram->Data.Blob, "program only");
         UNIT_ASSERT(fixture.LoadedState->Sources.empty());
@@ -437,10 +437,10 @@ Y_UNIT_TEST_SUITE(TComputeActorStateRestore) {
             if (own) {
                 auto request = fixture.Runtime.GrabEdgeEvent<TEvDqCompute::TEvGetTaskState>(fixture.Storage);
                 UNIT_ASSERT_VALUES_EQUAL(request->Get()->TaskIds, (std::vector<ui64>{42}));
-                auto response = std::make_unique<TEvDqCompute::TEvGetTaskStateResult>(request->Get()->Checkpoint, TIssues{}, 2);
+                auto response = NActors::MakeEventUnique<TEvDqCompute::TEvGetTaskStateResult>(request->Get()->Checkpoint, TIssues{}, 2);
                 auto& program = response->States.emplace_back().MiniKqlProgram.ConstructInPlace();
                 program.Data = {"own program", TDqComputeActorCheckpoints::ComputeActorCurrentStateVersion};
-                fixture.Runtime.Send(new IEventHandle(fixture.CheckpointsId, fixture.Storage, response.release(), 0, request->Cookie));
+                fixture.Runtime.Send(IEventHandle::Create(fixture.CheckpointsId, fixture.Storage, response.release(), 0, request->Cookie));
                 fixture.CheckRestoreResult(789);
             } else {
                 auto result = fixture.Runtime.GrabEdgeEvent<TEvDqCompute::TEvRestoreFromCheckpointResult>(fixture.Coordinator);
@@ -467,7 +467,7 @@ Y_UNIT_TEST_SUITE(TComputeActorStateRestore) {
                 UNIT_ASSERT_VALUES_EQUAL(request->Cookie, 123);
                 UNIT_ASSERT_VALUES_EQUAL(request->Get()->TaskIds.size(), sameTask ? 1 : 2);
                 UNIT_ASSERT_VALUES_EQUAL(request->Get()->TaskIds.back(), 20);
-                auto response = std::make_unique<TEvDqCompute::TEvGetTaskStateResult>(request->Get()->Checkpoint, TIssues{}, 2);
+                auto response = NActors::MakeEventUnique<TEvDqCompute::TEvGetTaskStateResult>(request->Get()->Checkpoint, TIssues{}, 2);
                 for (auto id : request->Get()->TaskIds) {
                     auto& saved = response->States.emplace_back();
                     auto& program = saved.MiniKqlProgram.ConstructInPlace();
@@ -478,7 +478,7 @@ Y_UNIT_TEST_SUITE(TComputeActorStateRestore) {
                     input.Data.emplace_back("partition offsets", 3);
                     saved.Sinks.emplace_back(); // Must never be copied from the foreign task.
                 }
-                fixture.Runtime.Send(new IEventHandle(fixture.CheckpointsId, fixture.Storage, response.release(), 0, request->Cookie));
+                fixture.Runtime.Send(IEventHandle::Create(fixture.CheckpointsId, fixture.Storage, response.release(), 0, request->Cookie));
                 fixture.CheckRestoreResult(123, 17);
                 UNIT_ASSERT_VALUES_EQUAL(fixture.LoadedState->MiniKqlProgram->Data.Blob, blob);
                 UNIT_ASSERT_VALUES_EQUAL(fixture.LoadedState->MiniKqlProgram->RuntimeVersion, 42);
@@ -500,11 +500,11 @@ Y_UNIT_TEST_SUITE(TComputeActorStateRestore) {
             fixture.Restore(plan, 456);
             if (missing != 0) {
                 auto request = fixture.Runtime.GrabEdgeEvent<TEvDqCompute::TEvGetTaskState>(fixture.Storage);
-                auto response = std::make_unique<TEvDqCompute::TEvGetTaskStateResult>(request->Get()->Checkpoint, TIssues{}, 2);
+                auto response = NActors::MakeEventUnique<TEvDqCompute::TEvGetTaskStateResult>(request->Get()->Checkpoint, TIssues{}, 2);
                 if (missing == 1) {
                     response->States.emplace_back();
                 }
-                fixture.Runtime.Send(new IEventHandle(fixture.CheckpointsId, fixture.Storage, response.release(), 0, request->Cookie));
+                fixture.Runtime.Send(IEventHandle::Create(fixture.CheckpointsId, fixture.Storage, response.release(), 0, request->Cookie));
             }
             if (missing == 2) {
                 auto result = fixture.Runtime.GrabEdgeEvent<TEvDqCompute::TEvRestoreFromCheckpointResult>(fixture.Coordinator);

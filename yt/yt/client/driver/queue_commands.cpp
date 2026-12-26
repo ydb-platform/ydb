@@ -191,9 +191,9 @@ void TPullQueueCommand::DoExecute(ICommandContextPtr context)
     auto output = context->Request().OutputStream;
     auto writer = CreateSchemafulWriterForFormat(format, result.Rowset->GetSchema(), output);
 
-    Y_UNUSED(writer->Write(result.Rowset->GetRows()));
-
-    WaitFor(writer->Close())
+    WaitForFast(writer->WriteRows(result.Rowset->GetRows()))
+        .ThrowOnError();
+    WaitForFast(writer->Close())
         .ThrowOnError();
 }
 
@@ -273,9 +273,9 @@ void TPullQueueConsumerCommand::DoExecute(ICommandContextPtr context)
     auto output = context->Request().OutputStream;
     auto writer = CreateSchemafulWriterForFormat(format, result.Rowset->GetSchema(), output);
 
-    Y_UNUSED(writer->Write(result.Rowset->GetRows()));
-
-    WaitFor(writer->Close())
+    WaitForFast(writer->WriteRows(result.Rowset->GetRows()))
+        .ThrowOnError();
+    WaitForFast(writer->Close())
         .ThrowOnError();
 }
 

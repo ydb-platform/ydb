@@ -23,6 +23,7 @@ public:
 
 private:
     TVector<NYql::TExprNode::TPtr> BuildPhysicalStageGraph(int rootIdx);
+    NYql::TExprNode::TPtr BuildRowReadStage(int rootIdx, const TStage& stage, bool singlePartition);
     TVector<NYql::TExprNode::TPtr> OptimizePhysicalStages(TVector<NYql::TExprNode::TPtr>&& physicalStages);
     TVector<NYql::TExprNode::TPtr> MaterializeRows(int rootIdx, const TStage& stage, const NYql::TExprNode::TPtr& producer);
     NYql::TExprNode::TPtr BindMaterializedResult(int rootIdx, NYql::TExprNode::TPtr result, std::optional<TStageOutput> output = std::nullopt);

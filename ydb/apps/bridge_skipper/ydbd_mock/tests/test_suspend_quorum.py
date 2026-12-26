@@ -9,7 +9,7 @@ from ydb.public.api.protos.draft import ydb_bridge_pb2 as B
 
 
 class SuspendQuorumTest(unittest.IsolatedAsyncioTestCase):
-    async def test_suspension_stays_pending_until_the_suspended_pile_recovers(self):
+    async def suspend_and_lose_quorum(self):
         c = LiveCluster(timings=tiny_timings(suspend_delay=0.1))
         self.addAsyncCleanup(c.stop)
         await c.start()
@@ -31,11 +31,21 @@ class SuspendQuorumTest(unittest.IsolatedAsyncioTestCase):
         for name in c.topo.pile_names:
             self.assertEqual(c.inst(name).state.stored(1), model.Stored.SUSPENDED)
             self.assertEqual(c.inst(name).state.generation, 2)
-        request.expected_generation = 2
-        request.updates[0].state = model.PUB_DISCONNECTED
+        return c
+
+    async def test_explicit_failover_can_disconnect_a_suspended_pile_without_quorum(self):
+        c = await self.suspend_and_lose_quorum()
+        request = B.UpdateClusterStateRequest(expected_generation=2)
+        request.updates.add(pile_name="pile2", state=model.PUB_DISCONNECTED)
         response = await c.bridge(c.label("pile1")).UpdateClusterState(request, timeout=2)
-        self.assertEqual(response.operation.status, model.BAD_REQUEST,
-                         "the public API cannot recover a failed SUSPENDED pile")
+        self.assertEqual(response.operation.status, model.SUCCESS)
+        state = c.inst("pile1").state
+        self.assertEqual(state.stored(1), model.Stored.DISCONNECTED)
+        self.assertEqual(state.generation, 3)
+        self.assertEqual(state.sync[1], 3)
+
+    async def test_suspension_stays_pending_until_the_suspended_pile_recovers(self):
+        c = await self.suspend_and_lose_quorum()
         await c.procs["pile2"].set_node_down(0, False)
         await wait_until(lambda: c.inst("pile1").state.stored(1) == model.Stored.DISCONNECTED,
                          message="suspension finishes after node quorum returns")

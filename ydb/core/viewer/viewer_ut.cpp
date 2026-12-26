@@ -377,12 +377,12 @@ Y_UNIT_TEST_SUITE(Viewer) {
         NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
             "GET /storage/groups HTTP/1.1\r\n\r\n", endpoint, {});
         auto ev = IEventHandle::Downcast<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(
-            new IEventHandle(TActorId(), TActorId(), new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+            IEventHandle::Create(TActorId(), TActorId(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
 
         auto handler = std::make_unique<TStorageGroups>(nullptr, ev);
         UNIT_ASSERT(handler);
         ev = IEventHandle::Downcast<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(
-            new IEventHandle(TActorId(), TActorId(), new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+            IEventHandle::Create(TActorId(), TActorId(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
         ev->Get()->Database = "/Root/resolved_database";
         auto healthcheck = std::make_unique<TJsonHealthCheck>(nullptr, ev);
         UNIT_ASSERT_VALUES_EQUAL(healthcheck->MakeSelfCheckRequest()->Database, "/Root/resolved_database");
@@ -434,10 +434,10 @@ Y_UNIT_TEST_SUITE(Viewer) {
                         << serializedBody.size() << "\r\n\r\n" << serializedBody,
                     endpoint, {});
                 auto sender = runtime.AllocateEdgeActor();
-                auto requestEvent = new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request);
+                auto requestEvent = NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request);
                 requestEvent->PathNormalizer = std::make_shared<const std::function<TString(TStringBuf)>>(
                     [normalizer = runtime.GetAppData().GetPathNormalizer()](TStringBuf path) { return normalizer->NormalizePath(path); });
-                runtime.Send(new IEventHandle(MakeViewerID(0), sender, requestEvent));
+                runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, requestEvent));
                 TAutoPtr<IEventHandle> handle;
                 UNIT_ASSERT(runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle, TDuration::Seconds(30)));
                 UNIT_ASSERT_VALUES_EQUAL(navigatedPaths.size(), 1);
@@ -482,9 +482,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
             }
             auto page = MakeHolder<TMonPage>("viewer", "title");
             TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, page.Get(), "/json/nodelist", nullptr);
-            auto request = MakeHolder<NMon::TEvHttpInfo>(monReq);
+            auto request = NActors::MakeEventUnique<NMon::TEvHttpInfo>(monReq);
 
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, request.Release(), 0));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, request.release(), 0));
             runtime.GrabEdgeEvent<NMon::TEvHttpInfoRes>();
 
             UNIT_ASSERT(traceVerbosity);
@@ -576,8 +576,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 node.Location = locations[i];
             }
             auto response = IEventHandle::Downcast<TEvInterconnect::TEvNodesInfo>(
-                new IEventHandle(event->Recipient, event->Sender,
-                    new TEvInterconnect::TEvNodesInfo(nodes, std::move(event->Get()->PileMap)),
+                IEventHandle::Create(event->Recipient, event->Sender,
+                    NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes, std::move(event->Get()->PileMap)),
                     event->Flags, event->Cookie, nullptr, std::move(event->TraceId)));
             event.Swap(response);
         });
@@ -586,7 +586,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         THttpRequest httpReq(HTTP_METHOD_GET);
         auto page = MakeHolder<TMonPage>("viewer", "title");
         TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, page.Get(), "/json/nodelist", nullptr);
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NMon::TEvHttpInfo(monReq)));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
         TAutoPtr<IEventHandle> handle;
         auto* response = runtime.GrabEdgeEvent<NMon::TEvHttpInfoRes>(handle);
         observer.Remove();
@@ -658,7 +658,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         }
 
         auto newEv = IEventHandle::Downcast<TEvInterconnect::TEvNodesInfo>(
-            new IEventHandle((*ev)->Recipient, (*ev)->Sender, new TEvInterconnect::TEvNodesInfo(nodes))
+            IEventHandle::Create((*ev)->Recipient, (*ev)->Sender, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes))
         );
         ev->Swap(newEv);
     }
@@ -673,7 +673,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             nodeInfo.Location = TNodeLocation(location);
         }
         auto newEv = IEventHandle::Downcast<TEvInterconnect::TEvNodesInfo>(
-            new IEventHandle((*ev)->Recipient, (*ev)->Sender, new TEvInterconnect::TEvNodesInfo(nodes))
+            IEventHandle::Create((*ev)->Recipient, (*ev)->Sender, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes))
         );
         ev->Swap(newEv);
     }
@@ -774,7 +774,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         httpReq.CgiParameters.emplace("tablets", "true");
         auto page = MakeHolder<TMonPage>("viewer", "title");
         TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, page.Get(), "/json/cluster", nullptr);
-        auto request = MakeHolder<NMon::TEvHttpInfo>(monReq);
+        auto request = THolder(NActors::NewEvent<NMon::TEvHttpInfo>(monReq));
 
         int tabletIdCount = 1;
         int nodeIdCount = 1;
@@ -806,7 +806,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
 
         THPTimer timer;
 
-        runtime.Send(new IEventHandle(NKikimr::NViewer::MakeViewerID(0), sender, request.Release(), 0));
+        runtime.Send(IEventHandle::Create(NKikimr::NViewer::MakeViewerID(0), sender, request.Release(), 0));
         runtime.GrabEdgeEvent<NMon::TEvHttpInfoRes>(handle);
 
         Ctest << "Request timer = " << timer.Passed() << Endl;
@@ -844,7 +844,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         httpReq.CgiParameters.emplace("storage", "true");
         auto page = MakeHolder<TMonPage>("viewer", "title");
         TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, page.Get(), "/json/tenantinfo", nullptr);
-        auto request = MakeHolder<NMon::TEvHttpInfo>(monReq);
+        auto request = THolder(NActors::NewEvent<NMon::TEvHttpInfo>(monReq));
 
         int tabletIdCount = 1;
         int nodeIdCount = 1;
@@ -893,7 +893,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
 
         THPTimer timer;
 
-        runtime.Send(new IEventHandle(NKikimr::NViewer::MakeViewerID(0), sender, request.Release(), 0));
+        runtime.Send(IEventHandle::Create(NKikimr::NViewer::MakeViewerID(0), sender, request.Release(), 0));
         runtime.GrabEdgeEvent<NMon::TEvHttpInfoRes>(handle);
 
         Ctest << "Request timer = " << timer.Passed() << Endl;
@@ -1029,14 +1029,14 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 TEvTicketParser::TError error;
                 error.Message = "Token is not valid for this database";
                 error.Retryable = false;
-                Send(ev->Sender, new TEvTicketParser::TEvAuthorizeTicketResult(request.Ticket, error));
+                Send(ev->Sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicketResult>(request.Ticket, error));
                 return;
             }
             NACLib::TUserToken::TUserTokenInitFields fields;
             fields.UserSID = request.Ticket == ROOT_TOKEN ? ROOT_TOKEN : "username";
             auto token = MakeIntrusive<NACLib::TUserToken>(fields);
             token->SaveSerializationInfo();
-            Send(ev->Sender, new TEvTicketParser::TEvAuthorizeTicketResult(request.Ticket, token));
+            Send(ev->Sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicketResult>(request.Ticket, token));
         }
 
         STFUNC(StateFunc) {
@@ -1213,7 +1213,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         httpReq.CgiParameters.emplace("version", "v2");
         auto page = MakeHolder<TMonPage>("viewer", "title");
         TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, page.Get(), "/json/storage", nullptr);
-        auto request = MakeHolder<NMon::TEvHttpInfo>(monReq);
+        auto request = THolder(NActors::NewEvent<NMon::TEvHttpInfo>(monReq));
 
         auto observerFunc = [&](TAutoPtr<IEventHandle>& ev) {
             Y_UNUSED(ev);
@@ -1226,7 +1226,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        runtime.Send(new IEventHandle(NKikimr::NViewer::MakeViewerID(0), sender, request.Release(), 0));
+        runtime.Send(IEventHandle::Create(NKikimr::NViewer::MakeViewerID(0), sender, request.Release(), 0));
         NMon::TEvHttpInfoRes* result = runtime.GrabEdgeEvent<NMon::TEvHttpInfoRes>(handle);
 
         size_t pos = result->Answer.find('{');
@@ -1284,8 +1284,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
             mode = responseMode;
             NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
                 "GET /storage/nbs HTTP/1.1\r\n\r\n", endpoint, {});
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender,
-                new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender,
+                NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
             TAutoPtr<IEventHandle> handle;
             auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
             NJson::TJsonValue json;
@@ -1469,7 +1469,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             : "/viewer/tenantinfo?storage=true&use_cache=false";
         NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
             TStringBuilder() << "GET " << path << " HTTP/1.1\r\n\r\n", endpoint, {});
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         TAutoPtr<IEventHandle> handle;
         auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL_C(result->Response->Status, "200", result->Response->Body);
@@ -1658,7 +1658,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
             NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
                 "GET /viewer/tenantinfo HTTP/1.1\r\n\r\n", endpoint, {});
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
             TAutoPtr<IEventHandle> handle;
             const auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
             UNIT_ASSERT_VALUES_EQUAL_C(response->Response->Status, "200", response->Response->Body);
@@ -1806,8 +1806,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
                     }
                     entry.DomainDescription = description;
                 }
-                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                    new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request.release()), 0, ev->Cookie));
+                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                    NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(request.release())), 0, ev->Cookie));
                 return TTestActorRuntime::EEventAction::DROP;
             }
             if (ev->GetTypeRewrite() == NConsole::TEvConsole::EvListTenantsResponse &&
@@ -1821,8 +1821,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
             if (ev->GetTypeRewrite() == TEvStateStorage::EvBoardInfo &&
                     actors.contains(ev->GetRecipientRewrite()) &&
                     ev->Get<TEvStateStorage::TEvBoardInfo>()->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
-                runtime.Send(new IEventHandle(ev->GetRecipientRewrite(), ev->Sender,
-                    new TEvStateStorage::TEvBoardInfo(TEvStateStorage::TEvBoardInfo::EStatus::Ok,
+                runtime.Send(IEventHandle::Create(ev->GetRecipientRewrite(), ev->Sender,
+                    NActors::NewEvent<TEvStateStorage::TEvBoardInfo>(TEvStateStorage::TEvBoardInfo::EStatus::Ok,
                         ev->Get<TEvStateStorage::TEvBoardInfo>()->Path), 0, ev->Cookie));
                 return TTestActorRuntime::EEventAction::DROP;
             }
@@ -1929,9 +1929,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
             auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
             NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
                 TStringBuilder() << "GET " << path << " HTTP/1.1\r\n\r\n", endpoint, {});
-            auto event = std::make_unique<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request);
+            auto event = NActors::MakeEventUnique<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request);
             event->UserToken = token;
-            runtime.Send(new IEventHandle(MakeViewerID(0), client, event.release()));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), client, event.release()));
         };
         auto receiveJson = [&](const TActorId& client) {
             auto ev = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(client, TDuration::Seconds(30));
@@ -2001,11 +2001,11 @@ Y_UNIT_TEST_SUITE(Viewer) {
             ui32 warmRequests = 0;
             auto requests = runtime.AddObserver<NSysView::TEvSysView::TEvGetStoragePoolsRequest>([&](auto&) { ++warmRequests; });
             UNIT_ASSERT(getDatabaseSettings()["BridgeModeEnabled"].GetBoolean());
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new TEvViewer::TEvUpdateSharedCacheTabletResponse(ordinary)));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<TEvViewer::TEvUpdateSharedCacheTabletResponse>(ordinary)));
             const auto ordinarySettings = getDatabaseSettings();
             UNIT_ASSERT(ordinarySettings.Has("BridgeModeEnabled"));
             UNIT_ASSERT(!ordinarySettings["BridgeModeEnabled"].GetBoolean());
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new TEvViewer::TEvUpdateSharedCacheTabletResponse(ambiguous)));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<TEvViewer::TEvUpdateSharedCacheTabletResponse>(ambiguous)));
             UNIT_ASSERT(!getDatabaseSettings().Has("BridgeModeEnabled"));
             UNIT_ASSERT_VALUES_EQUAL(warmRequests, 0);
             return;
@@ -2360,15 +2360,15 @@ Y_UNIT_TEST_SUITE(Viewer) {
                         return TTestActorRuntime::EEventAction::DROP;
                     }
                     if (attempt < options.HttpsErrors.size()) {
-                        runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                            new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoing->Request, nullptr,
+                        runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoing->Request, nullptr,
                                 options.HttpsErrors[attempt])), options.ServingNodeIndex);
                     } else if (options.HttpsBody) {
                         auto request = outgoing->Request->Reverse();
                         request->Endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
                         auto response = request->CreateResponse(options.HttpsStatus, "Response", "application/json", options.HttpsBody);
-                        runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                            new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(outgoing->Request,
+                        runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(outgoing->Request,
                                 response->Reverse(outgoing->Request))), options.ServingNodeIndex);
                     } else {
                         // Exercise the real /cluster handler in B, with only the HTTPS transport mocked.
@@ -2378,16 +2378,16 @@ Y_UNIT_TEST_SUITE(Viewer) {
                         auto request = outgoing->Request->Reverse();
                         request->Endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
                         const auto viewer = runtime.GetLocalServiceId(MakeViewerID(remoteNodeIndex), remoteNodeIndex);
-                        runtime.Send(new IEventHandle(viewer, sender,
-                            new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)), remoteNodeIndex);
+                        runtime.Send(IEventHandle::Create(viewer, sender,
+                            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)), remoteNodeIndex);
                     }
                     return TTestActorRuntime::EEventAction::DROP;
                 }
                 case NHttp::TEvHttpProxy::EvHttpOutgoingResponse: {
                     if (auto it = forwarded.find(ev->GetRecipientRewrite()); it != forwarded.end()) {
                         auto response = ev->Get<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>()->Response;
-                        runtime.Send(new IEventHandle(it->second.Sender, ev->Sender,
-                            new NHttp::TEvHttpProxy::TEvHttpIncomingResponse(it->second.Request,
+                        runtime.Send(IEventHandle::Create(it->second.Sender, ev->Sender,
+                            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(it->second.Request,
                                 response->Reverse(it->second.Request))), options.ServingNodeIndex);
                         forwarded.erase(it);
                         return TTestActorRuntime::EEventAction::DROP;
@@ -2501,8 +2501,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
                         config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
                         config->MutableClusterState()->SetGeneration(42);
                     }
-                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                        new TEvNodeWardenStorageConfig(config, false,
+                    runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                        NActors::NewEvent<TEvNodeWardenStorageConfig>(config, false,
                             ev->Sender.NodeId() - firstNodeId >= 4 ? remoteBridgeInfo : bridgeInfo), 0, ev->Cookie),
                         ev->Sender.NodeId() - firstNodeId);
                     return TTestActorRuntime::EEventAction::DROP;
@@ -2521,8 +2521,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
                                 std::erase_if(pile, [&](ui32 nodeId) { return unmapped.contains(nodeId - firstNodeId); });
                             }
                         }
-                        runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                            new TEvInterconnect::TEvNodesInfo(responseNodes, responsePileMap),
+                        runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                            NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(responseNodes, responsePileMap),
                             0, ev->Cookie), ev->Sender.NodeId() - firstNodeId);
                     }
                     return TTestActorRuntime::EEventAction::DROP;
@@ -2594,8 +2594,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 << "\r\n", endpoint, std::make_shared<TSockAddrInet>("127.0.0.1", 12345));
         const TActorId sender = runtime.AllocateEdgeActor(options.ServingNodeIndex);
         const TActorId viewerId = runtime.GetLocalServiceId(MakeViewerID(options.ServingNodeIndex), options.ServingNodeIndex);
-        runtime.Send(new IEventHandle(viewerId, sender,
-            new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)), options.ServingNodeIndex, /*viaActorSystem=*/true);
+        runtime.Send(IEventHandle::Create(viewerId, sender,
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)), options.ServingNodeIndex, /*viaActorSystem=*/true);
         TAutoPtr<IEventHandle> handle;
         auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL_C(response->Response->Status, options.ExpectedStatus, response->Response->Body);
@@ -3177,7 +3177,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
         NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
             "GET /viewer/tenantinfo?storage=true&use_cache=false HTTP/1.1\r\n\r\n", endpoint, {});
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         TAutoPtr<IEventHandle> handle;
         auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL_C(result->Response->Status, "200", result->Response->Body);
@@ -3381,7 +3381,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
             "GET /viewer/tenantinfo?database=/Root/sub&storage=true&direct=true&use_cache=false HTTP/1.1\r\n\r\n",
             endpoint, {});
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         TAutoPtr<IEventHandle> handle;
         auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL_C(result->Response->Status, "200", result->Response->Body);
@@ -3833,7 +3833,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        runtime.Send(new IEventHandle(NKikimr::NViewer::MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(NKikimr::NViewer::MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         NHttp::TEvHttpProxy::TEvHttpOutgoingResponse* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
 
         Ctest << "result: " << result->Response->Body << Endl;
@@ -4014,8 +4014,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
         auto queryNodes = [&](TStringBuf params) {
             NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
                 TStringBuilder() << "GET /viewer/nodes?" << params << " HTTP/1.1\r\n\r\n", endpoint, {});
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender,
-                new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender,
+                NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
             TAutoPtr<IEventHandle> handle;
             auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
             NJson::TJsonValue json;
@@ -4031,8 +4031,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             }
             auto page = MakeHolder<TMonPage>("pdisk", "title");
             TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, page.Get(), "/info", nullptr);
-            auto request = MakeHolder<NMon::TEvHttpInfo>(monReq);
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
             TAutoPtr<IEventHandle> handle;
             auto* result = runtime.GrabEdgeEvent<NMon::TEvHttpInfoRes>(handle);
             const auto bodyPos = result->Answer.find("\r\n\r\n");
@@ -4149,9 +4148,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
             if (useCache) {
                 // Install completed legacy snapshots to exercise fallback without additional controller requests.
                 UNIT_ASSERT(cachedVSlots && cachedPools && cachedGroups);
-                runtime.Send(new IEventHandle(MakeViewerID(0), sender, new TEvViewer::TEvUpdateSharedCacheTabletResponse(cachedVSlots)));
-                runtime.Send(new IEventHandle(MakeViewerID(0), sender, new TEvViewer::TEvUpdateSharedCacheTabletResponse(cachedPools)));
-                runtime.Send(new IEventHandle(MakeViewerID(0), sender, new TEvViewer::TEvUpdateSharedCacheTabletResponse(cachedGroups)));
+                runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<TEvViewer::TEvUpdateSharedCacheTabletResponse>(cachedVSlots)));
+                runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<TEvViewer::TEvUpdateSharedCacheTabletResponse>(cachedPools)));
+                runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<TEvViewer::TEvUpdateSharedCacheTabletResponse>(cachedGroups)));
             }
             storagePoolRequests = 0;
             groupRequests = 0;
@@ -4277,7 +4276,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             httpReq.CgiParameters.emplace("include_ddisks", "true");
             auto page = MakeHolder<TMonPage>("pdisk", "title");
             TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, page.Get(), "/info", nullptr);
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NMon::TEvHttpInfo(monReq)));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
             TAutoPtr<IEventHandle> handle;
             const auto* result = runtime.GrabEdgeEvent<NMon::TEvHttpInfoRes>(handle);
             const auto bodyPos = result->Answer.find("\r\n\r\n");
@@ -4367,7 +4366,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         });
         const TTestActorRuntime::TEventObserverHolder board = runtime.AddObserver<TEvStateStorage::TEvBoardInfo>([&](auto& ev) {
             if (ev->Get()->Path == MakeEndpointsBoardPath("/Root") && ev->Get()->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
-                runtime.Send(new IEventHandle(ev->Recipient, ev->Sender, new TEvStateStorage::TEvBoardInfo(
+                runtime.Send(IEventHandle::Create(ev->Recipient, ev->Sender, NActors::NewEvent<TEvStateStorage::TEvBoardInfo>(
                     TEvStateStorage::TEvBoardInfo::EStatus::Ok, ev->Get()->Path), 0, ev->Cookie));
                 ev.Reset();
             }
@@ -4381,9 +4380,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
         const TActorId otherVDisk = runtime.AllocateEdgeActor();
         using TGrant = TEvViewer::TEvStartStorageStatsVDisk;
         const auto queueOtherGroup = [&] {
-            std::unique_ptr<TEvViewer::TEvQueueStorageStats> queue = std::make_unique<TEvViewer::TEvQueueStorageStats>();
+            std::unique_ptr<TEvViewer::TEvQueueStorageStats> queue = NActors::MakeEventUnique<TEvViewer::TEvQueueStorageStats>();
             queue->VDisks.push_back(otherVDisk);
-            runtime.Send(new IEventHandle(scheduler, otherClient, queue.release(), 0, 18), 0, true);
+            runtime.Send(IEventHandle::Create(scheduler, otherClient, queue.release(), 0, 18), 0, true);
         };
         TActorId describeClient;
         const TTestActorRuntime::TEventObserverHolder describe = runtime.AddObserver<TEvTxUserProxy::TEvNavigate>([&](auto& ev) {
@@ -4407,7 +4406,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         }
         TMonPage page("viewer", "viewer");
         TMonService2HttpRequest request(nullptr, &http, nullptr, &page, "/storage_stats", nullptr);
-        runtime.Send(new IEventHandle(MakeViewerID(0), client, new NMon::TEvHttpInfo(request)));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), client, NActors::NewEvent<NMon::TEvHttpInfo>(request)));
         const TDuration timeout = TDuration::Seconds(5);
         if (blockedPipe) {
             runtime.WaitFor("scheme describe occupying the only HTTP slot", [&] { return !heldDescribe.empty(); }, timeout);
@@ -4416,7 +4415,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT(independent);
             UNIT_ASSERT_VALUES_EQUAL(independent->Get()->VDisk, otherVDisk);
             UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatRequest>(vdisks, TDuration::Zero()));
-            runtime.Send(new IEventHandle(scheduler, otherClient, new TEvViewer::TEvStorageStatsVDiskFinished, 0, independent->Cookie), 0, true);
+            runtime.Send(IEventHandle::Create(scheduler, otherClient, NActors::NewEvent<TEvViewer::TEvStorageStatsVDiskFinished>(), 0, independent->Cookie), 0, true);
             heldDescribe.Stop().Unblock();
         }
         const TEvGetLogoBlobIndexStatRequest::TPtr streamed = runtime.GrabEdgeEventRethrow<TEvGetLogoBlobIndexStatRequest>(vdisks, timeout);
@@ -4536,9 +4535,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
         THotSwap<TControl>& limit = runtime.GetAppData().Icb->ViewerControls.StorageStatsMaxStreamsInFlight;
         TControlBoard::SetValue(2, limit);
         const auto enqueue = [&](TActorId client, ui32 group) {
-            std::unique_ptr<TEvViewer::TEvQueueStorageStats> queue = std::make_unique<TEvViewer::TEvQueueStorageStats>();
+            std::unique_ptr<TEvViewer::TEvQueueStorageStats> queue = NActors::MakeEventUnique<TEvViewer::TEvQueueStorageStats>();
             queue->VDisks.push_back(MakeBlobStorageVDiskID(runtime.GetNodeId(), group, 1));
-            runtime.Send(new IEventHandle(scheduler, client, queue.release(), 0, group), 0, true);
+            runtime.Send(IEventHandle::Create(scheduler, client, queue.release(), 0, group), 0, true);
         };
         using TGrant = TEvViewer::TEvStartStorageStatsVDisk;
         const auto expectGrant = [&](TActorId client, ui32 group) {
@@ -4556,11 +4555,11 @@ Y_UNIT_TEST_SUITE(Viewer) {
 
         // A lower limit takes effect as current scans finish. Cancelling also drops queued work.
         TControlBoard::SetValue(1, limit);
-        runtime.Send(new IEventHandle(scheduler, second, new TEvViewer::TEvCancelStorageStats), 0, true);
+        runtime.Send(IEventHandle::Create(scheduler, second, NActors::NewEvent<TEvViewer::TEvCancelStorageStats>()), 0, true);
         UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TGrant>(third, TDuration::Zero()));
-        runtime.Send(new IEventHandle(scheduler, first, new TEvViewer::TEvStorageStatsVDiskFinished, 0, 1), 0, true);
+        runtime.Send(IEventHandle::Create(scheduler, first, NActors::NewEvent<TEvViewer::TEvStorageStatsVDiskFinished>(), 0, 1), 0, true);
         expectGrant(third, 3);
-        runtime.Send(new IEventHandle(scheduler, third, new TEvViewer::TEvStorageStatsVDiskFinished, 0, 3), 0, true);
+        runtime.Send(IEventHandle::Create(scheduler, third, NActors::NewEvent<TEvViewer::TEvStorageStatsVDiskFinished>(), 0, 3), 0, true);
         UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TGrant>(second, TDuration::Zero()));
     }
 
@@ -4602,8 +4601,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 : "/storage/groups?sort=GroupId";
             NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
                 TStringBuilder() << "GET " << path << " HTTP/1.1\r\n\r\n", endpoint, {});
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender,
-                new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender,
+                NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
             TAutoPtr<IEventHandle> handle;
             auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
             NJson::TJsonValue json;
@@ -4676,8 +4675,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 : "/storage/groups?whiteboard_only=true";
             NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
                 TStringBuilder() << "GET " << path << " HTTP/1.1\r\n\r\n", endpoint, {});
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender,
-                new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender,
+                NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
             TAutoPtr<IEventHandle> handle;
             const auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
             NJson::TJsonValue json;
@@ -4764,7 +4763,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             "/viewer/json/nodes?type=static&fields_required=NodeId,VDisks&offload_merge=false";
         NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
             TStringBuilder() << "GET " << path << " HTTP/1.1\r\n\r\n", endpoint, {});
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         TAutoPtr<IEventHandle> handle;
         auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         NJson::TJsonValue json;
@@ -5014,7 +5013,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
                 TStringBuilder() << "GET /storage/groups" << params << " HTTP/1.1\r\n\r\n", endpoint, {});
             const auto sender = runtime.AllocateEdgeActor();
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
             TAutoPtr<IEventHandle> handle;
             const auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
             UNIT_ASSERT_VALUES_EQUAL_C(response->Response->Status, "200", response->Response->Body);
@@ -5133,8 +5132,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
         }
         auto configObserver = runtime.AddObserver<TEvNodeWardenQueryStorageConfig>([&](auto& ev) {
             if (dynamic_cast<TStorageGroups*>(runtime.FindActor(ev->Sender))) {
-                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                    new TEvNodeWardenStorageConfig(nullptr, false, bridgeInfo), 0, ev->Cookie));
+                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                    NActors::NewEvent<TEvNodeWardenStorageConfig>(nullptr, false, bridgeInfo), 0, ev->Cookie));
                 ev.Reset();
             }
         });
@@ -5200,7 +5199,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
                 TStringBuilder() << "GET /storage/groups" << params << " HTTP/1.1\r\n\r\n", endpoint, {});
             const auto sender = runtime.AllocateEdgeActor();
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
             TAutoPtr<IEventHandle> handle;
             const auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
             UNIT_ASSERT_VALUES_EQUAL_C(response->Response->Status, "200", response->Response->Body);
@@ -5343,9 +5342,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
             NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
                 TStringBuilder() << "GET /storage/groups" << params << " HTTP/1.1\r\n\r\n", endpoint, {});
             const auto sender = runtime.AllocateEdgeActor();
-            auto event = std::make_unique<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request);
+            auto event = NActors::MakeEventUnique<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request);
             event->UserToken = userToken;
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, event.release(), 0));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, event.release(), 0));
             TAutoPtr<IEventHandle> handle;
             const auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
             UNIT_ASSERT_VALUES_EQUAL_C(response->Response->Status, "200", response->Response->Body);
@@ -5438,15 +5437,15 @@ Y_UNIT_TEST_SUITE(Viewer) {
             entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
             entry.Path = SplitPath("/Root");
             entry.DomainInfo = new NSchemeCache::TDomainInfo(rootKey, rootKey);
-            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                new TEvTxProxySchemeCache::TEvNavigateKeySetResult(result.release()), 0, ev->Cookie));
+            runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(result.release())), 0, ev->Cookie));
             ev.Reset();
         });
         auto board = runtime.AddObserver<TEvStateStorage::TEvBoardInfo>([&](auto& ev) {
             if (scopedActors.contains(ev->GetRecipientRewrite()) &&
                     ev->Get()->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
-                runtime.Send(new IEventHandle(ev->GetRecipientRewrite(), ev->Sender,
-                    new TEvStateStorage::TEvBoardInfo(TEvStateStorage::TEvBoardInfo::EStatus::Ok, ev->Get()->Path),
+                runtime.Send(IEventHandle::Create(ev->GetRecipientRewrite(), ev->Sender,
+                    NActors::NewEvent<TEvStateStorage::TEvBoardInfo>(TEvStateStorage::TEvBoardInfo::EStatus::Ok, ev->Get()->Path),
                     0, ev->Cookie));
                 ev.Reset();
             }
@@ -5559,7 +5558,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
                 TStringBuilder() << "GET /storage/groups?group_id=2&fields_required=" << fields
                     << (whiteboard ? "&whiteboard_only=true" : "") << " HTTP/1.1\r\n\r\n", endpoint, {});
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
             TAutoPtr<IEventHandle> handle;
             auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
             NJson::TJsonValue json;
@@ -5672,10 +5671,10 @@ Y_UNIT_TEST_SUITE(Viewer) {
 
         auto disconnectNode = [&](TAutoPtr<IEventHandle>& ev) {
             ++disconnects;
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                 ev->Sender,
                 ev->Recipient,
-                new TEvInterconnect::TEvNodeDisconnected(nodeId),
+                NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(nodeId),
                 0,
                 0));
             return TTestActorRuntime::EEventAction::DROP;
@@ -5729,7 +5728,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
             TStringBuilder() << "GET /storage/groups?" << (fallback ? "whiteboard_only=true" : "fields_required=VDisk,Read")
                 << " HTTP/1.1\r\n\r\n", endpoint, {});
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         TAutoPtr<IEventHandle> handle;
         auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         NJson::TJsonValue json;
@@ -5763,7 +5762,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
         NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
             TStringBuilder() << "GET /storage/groups?whiteboard_only=true" << query << " HTTP/1.1\r\n\r\n", endpoint, {});
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         TAutoPtr<IEventHandle> handle;
         auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         NJson::TJsonValue json;
@@ -5831,7 +5830,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
             NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
                 TStringBuilder() << "GET /storage/groups?whiteboard_only=true" << query << " HTTP/1.1\r\n\r\n", endpoint, {});
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
             TAutoPtr<IEventHandle> handle;
             auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
             const TString context = TStringBuilder() << query << ": " << response->Response->Body;
@@ -5869,9 +5868,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 using EStatus = TEvStateStorage::TEvBoardInfo::EStatus;
                 const auto* info = ev->Get<TEvStateStorage::TEvBoardInfo>();
                 if (info->Path == "gpc+/Root" && info->Status != EStatus::Ok) {
-                    auto available = std::make_unique<TEvStateStorage::TEvBoardInfo>(EStatus::Ok, info->Path);
+                    auto available = NActors::MakeEventUnique<TEvStateStorage::TEvBoardInfo>(EStatus::Ok, info->Path);
                     available->InfoEntries = info->InfoEntries;
-                    ev.Reset(new IEventHandle(ev->GetRecipientRewrite(), ev->Sender, available.release(),
+                    ev.Reset(IEventHandle::Create(ev->GetRecipientRewrite(), ev->Sender, available.release(),
                         ev->Flags, ev->Cookie));
                 }
             } else if (ev->GetTypeRewrite() == TEvTxProxySchemeCache::EvNavigateKeySetResult) {
@@ -5901,7 +5900,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
             NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
                 "GET /storage/groups?whiteboard_only=true&database=/Root&direct=1 HTTP/1.1\r\n\r\n", endpoint, {});
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
             TAutoPtr<IEventHandle> handle;
             auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
             const TString context = TStringBuilder() << (expectDatabaseInfo ? "with" : "without")
@@ -6081,7 +6080,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         }
         NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
             TStringBuilder() << "GET " << path << " HTTP/1.1\r\n\r\n", endpoint, {});
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         TAutoPtr<IEventHandle> handle;
         auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         NJson::TJsonValue json;
@@ -6257,7 +6256,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             << "&offload_merge=" << (offloadMerge ? "true" : "false")
             << "&offload_merge_attempts=1&timeout=100 HTTP/1.1\r\n\r\n", endpoint, {});
         const TActorId sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
         TAutoPtr<IEventHandle> handle;
         auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         NJson::TJsonValue json;
@@ -6329,7 +6328,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
             "GET /storage/groups HTTP/1.1\r\n\r\n", endpoint, {});
         auto ev = IEventHandle::Downcast<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(
-            new IEventHandle(TActorId(), TActorId(), new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+            IEventHandle::Create(TActorId(), TActorId(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
         auto handler = std::make_unique<TStorageGroupsForTest>(nullptr, ev);
         handler->FieldsRequested.set(+EGroupFields::PDisk);
         return handler;
@@ -6524,7 +6523,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             << "&storage=true&offload_merge=" << (offloadMerge ? "true" : "false")
             << "&offload_merge_attempts=1&timeout=10 HTTP/1.1\r\n\r\n", endpoint, {});
         TActorId sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
         TAutoPtr<IEventHandle> handle;
         auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         NJson::TJsonValue json;
@@ -6579,7 +6578,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             TStringBuilder() << "GET /viewer/json/nodes?type=static&sort=NodeId&offload_merge=false"
                 << "&use_cache=false&timeout=1000&limit=20&offset=0&with=all" << query << " HTTP/1.1\r\n\r\n", endpoint, {});
         const TActorId sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
         TAutoPtr<IEventHandle> handle;
         auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         const TString context = TStringBuilder() << query << ": " << result->Response->Body;
@@ -6634,7 +6633,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 << "&use_cache=false&timeout=1000&with=all&database=/Root&direct=1" << fields
                 << (page ? "&offset=1&limit=1" : "&offset=0&limit=20") << " HTTP/1.1\r\n\r\n", endpoint, {});
         const TActorId sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
         TAutoPtr<IEventHandle> handle;
         auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         const TString context = TStringBuilder() << fields << (page ? " (page)" : "") << ": " << result->Response->Body;
@@ -6678,7 +6677,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 << "&use_cache=false&timeout=1000&limit=20&offset=0&with=all&fields_required=NodeId,VDisks,SystemState"
                 << "&database=/Root&direct=1 HTTP/1.1\r\n\r\n", endpoint, {});
         const TActorId sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
         if (beforeReply) {
             beforeReply();
         }
@@ -6798,9 +6797,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 const auto* info = ev->Get<TEvStateStorage::TEvBoardInfo>();
                 if (info->Path == "gpc+/Root" && info->Status != EStatus::Ok) {
                     // the status is a const member: the event is replaced, not changed
-                    auto available = std::make_unique<TEvStateStorage::TEvBoardInfo>(EStatus::Ok, info->Path);
+                    auto available = NActors::MakeEventUnique<TEvStateStorage::TEvBoardInfo>(EStatus::Ok, info->Path);
                     available->InfoEntries = info->InfoEntries;
-                    ev.Reset(new IEventHandle(ev->GetRecipientRewrite(), ev->Sender, available.release(),
+                    ev.Reset(IEventHandle::Create(ev->GetRecipientRewrite(), ev->Sender, available.release(),
                         ev->Flags, ev->Cookie));
                 }
             } else if (ev->GetTypeRewrite() == TEvTxProxySchemeCache::EvNavigateKeySetResult) {
@@ -6951,7 +6950,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                     << "&use_cache=false&timeout=1000&limit=20&offset=0" << (group ? "&group=NodeId" : "&sort=NodeId")
                     << " HTTP/1.1\r\n\r\n", endpoint, {});
             const TActorId sender = runtime.AllocateEdgeActor();
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
             TAutoPtr<IEventHandle> handle;
             auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
             NJson::TJsonValue json;
@@ -7049,7 +7048,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                     << "&offload_merge=" << (offloadMerge ? "true" : "false")
                     << "&offload_merge_attempts=1&timeout=1000&sort=" << sort << " HTTP/1.1\r\n\r\n", endpoint, {});
             TActorId sender = runtime.AllocateEdgeActor();
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
             TAutoPtr<IEventHandle> handle;
             auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
             NJson::TJsonValue json;
@@ -7137,7 +7136,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
                 TStringBuilder() << "GET " << path << " HTTP/1.1\r\n\r\n", endpoint, {});
             TActorId sender = runtime.AllocateEdgeActor();
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
             TAutoPtr<IEventHandle> handle;
             auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
             NJson::TJsonValue json;
@@ -7279,7 +7278,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 "GET /viewer/json/nodes?type=static&fields_required=NodeId,SystemState&sort=NodeId"
                 "&offload_merge=true&offload_merge_attempts=1&timeout=1000&enums=true HTTP/1.1\r\n\r\n", endpoint, {});
             TActorId sender = runtime.AllocateEdgeActor();
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
             TAutoPtr<IEventHandle> handle;
             auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
             NJson::TJsonValue json;
@@ -7359,7 +7358,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             "GET /viewer/json/nodes?type=static&fields_required=NodeId,SystemState,Tablets&sort=NodeId"
             "&offload_merge=true&offload_merge_attempts=1&timeout=1000&enums=true HTTP/1.1\r\n\r\n", endpoint, {});
         TActorId sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         TAutoPtr<IEventHandle> handle;
         auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         NJson::TJsonValue json;
@@ -7428,7 +7427,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             "GET /viewer/json/nodes?type=static&fields_required=NodeId,SystemState,Tablets&sort=NodeId"
             "&offload_merge=true&offload_merge_attempts=1&timeout=1000&enums=true HTTP/1.1\r\n\r\n", endpoint, {});
         TActorId sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         TAutoPtr<IEventHandle> handle;
         auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         NJson::TJsonValue json;
@@ -7499,7 +7498,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             "GET /viewer/json/nodes?type=static&fields_required=NodeId,SystemState,Tablets,PDisks&sort=NodeId"
             "&offload_merge=true&offload_merge_attempts=1&timeout=1000&enums=true HTTP/1.1\r\n\r\n", endpoint, {});
         TActorId sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
 
         // the proxy gives up at half of the timeout of the request, long before the handler does
         TDispatchOptions options;
@@ -7611,7 +7610,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        runtime.Send(new IEventHandle(NKikimr::NViewer::MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(NKikimr::NViewer::MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         NHttp::TEvHttpProxy::TEvHttpOutgoingResponse* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
 
         NJson::TJsonValue json;
@@ -7726,7 +7725,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        runtime.Send(new IEventHandle(NKikimr::NViewer::MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(NKikimr::NViewer::MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         NHttp::TEvHttpProxy::TEvHttpOutgoingResponse* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
 
         NJson::TJsonValue json;
@@ -7825,7 +7824,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        runtime.Send(new IEventHandle(NKikimr::NViewer::MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(NKikimr::NViewer::MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         NHttp::TEvHttpProxy::TEvHttpOutgoingResponse* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
 
         NJson::TJsonValue json;
@@ -7855,8 +7854,8 @@ Y_UNIT_TEST_SUITE(Viewer) {
             "GET /viewer/tabletinfo?enums=true&direct=1 HTTP/1.1\r\n\r\n", endpoint, {});
 
         TAutoPtr<IEventHandle> handle;
-        runtime.Send(new IEventHandle(NKikimr::NViewer::MakeViewerID(0), sender,
-            new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(NKikimr::NViewer::MakeViewerID(0), sender,
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         auto* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
 
         NJson::TJsonValue json;
@@ -7996,7 +7995,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                         nodeInfo.Location = TNodeLocation(location);
                     }
                     auto newEv = IEventHandle::Downcast<TEvInterconnect::TEvNodesInfo>(
-                        new IEventHandle((*x)->Recipient, (*x)->Sender, new TEvInterconnect::TEvNodesInfo(nodes))
+                        IEventHandle::Create((*x)->Recipient, (*x)->Sender, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes))
                     );
                     x->Swap(newEv);
                     break;
@@ -8019,7 +8018,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        runtime.Send(new IEventHandle(NKikimr::NViewer::MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(NKikimr::NViewer::MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         NHttp::TEvHttpProxy::TEvHttpOutgoingResponse* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
 
         Ctest << "result: " << result->Response->Body << Endl;
@@ -8095,7 +8094,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        runtime.Send(new IEventHandle(NKikimr::NViewer::MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(NKikimr::NViewer::MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         NHttp::TEvHttpProxy::TEvHttpOutgoingResponse* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
 
         Ctest << "result: " << result->Response->Body << Endl;
@@ -8164,7 +8163,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        runtime.Send(new IEventHandle(NKikimr::NViewer::MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request), 0));
+        runtime.Send(IEventHandle::Create(NKikimr::NViewer::MakeViewerID(0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request), 0));
         NHttp::TEvHttpProxy::TEvHttpOutgoingResponse* result = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
 
         Ctest << "result: " << result->Response->Body << Endl;
@@ -8353,7 +8352,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         }
         auto page = MakeHolder<TMonPage>("viewer", "title");
         TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, page.Get(), "/json/storage", nullptr);
-        auto request = MakeHolder<NMon::TEvHttpInfo>(monReq);
+        auto request = THolder(NActors::NewEvent<NMon::TEvHttpInfo>(monReq));
 
         auto observerFunc = [&](TAutoPtr<IEventHandle>& ev) {
             Y_UNUSED(ev);
@@ -8392,7 +8391,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        runtime.Send(new IEventHandle(NKikimr::NViewer::MakeViewerID(0), sender, request.Release(), 0));
+        runtime.Send(IEventHandle::Create(NKikimr::NViewer::MakeViewerID(0), sender, request.Release(), 0));
         NMon::TEvHttpInfoRes* result = runtime.GrabEdgeEvent<NMon::TEvHttpInfoRes>(handle);
 
         size_t pos = result->Answer.find('{');
@@ -9543,10 +9542,10 @@ Y_UNIT_TEST_SUITE(Viewer) {
         };
         runtime.SetObserverFunc(observerFunc);
 
-        runtime.Send(new IEventHandle(
+        runtime.Send(IEventHandle::Create(
             NKikimr::NViewer::MakeViewerID(0),
             sender,
-            new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request),
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request),
             0));
         runtime.DispatchEvents(TDispatchOptions(), TDuration::Seconds(10));
     }
@@ -9577,8 +9576,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             auto page = MakeHolder<TMonPage>("viewer", "title");
             TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, page.Get(), "/acl", nullptr);
 
-            auto request = MakeHolder<NMon::TEvHttpInfo>(monReq);
-            runtime.Send(new IEventHandle(MakeViewerID(0), sender, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, NActors::NewEvent<NMon::TEvHttpInfo>(monReq)));
 
             TAutoPtr<IEventHandle> handle;
             return runtime.GrabEdgeEvent<NMon::TEvHttpInfoRes>(handle)->Answer;

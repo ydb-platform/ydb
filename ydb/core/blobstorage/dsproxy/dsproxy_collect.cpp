@@ -38,10 +38,12 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
         ProcessReplyFromQueue(ev->Get());
         ResponsesReceived++;
         const NKikimrBlobStorage::TEvVCollectGarbageResult &record = ev->Get()->Record;
-        Y_ABORT_UNLESS(record.HasStatus());
         const NKikimrProto::EReplyStatus status = record.GetStatus();
-        Y_ABORT_UNLESS(record.HasVDiskID());
         const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
+        if (ev->Cookie != TVDiskIdShort(vdisk).GetRaw()) {
+            ErrorReason = "Invalid TEvVCollectGarbageResult";
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
 
         DSP_LOG_LOG_S(PriorityForStatusInbound(status), "DSPC01", "received"
                << " TEvVCollectGarbageResult# " << ev->Get()->ToString());
@@ -54,10 +56,13 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
         ProcessReplyFromQueue(ev->Get());
         ResponsesReceived++;
         const auto& record = ev->Get()->Record;
-        if (record.HasStatus() && record.HasVDiskID()) {
-            Process(record.GetStatus(), VDiskIDFromVDiskID(record.GetVDiskID()), record.HasIncarnationGuid()
-                ? std::make_optional(record.GetIncarnationGuid()) : std::nullopt);
+        const TVDiskID vdisk = VDiskIDFromVDiskID(record.GetVDiskID());
+        if (ev->Cookie != TVDiskIdShort(vdisk).GetRaw()) {
+            ErrorReason = "Invalid TEvVStatusResult";
+            return ReplyAndDie(NKikimrProto::ERROR);
         }
+        Process(record.GetStatus(), vdisk, record.HasIncarnationGuid()
+            ? std::make_optional(record.GetIncarnationGuid()) : std::nullopt);
         CheckProgress();
     }
 
@@ -65,6 +70,10 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
         std::vector<TVDiskID> queryStatus, resend;
         // replace already status to be treated as non-terminating OK for this kind of request
         status = status != NKikimrProto::ALREADY ? status : NKikimrProto::OK;
+        if (!TGroupQuorumTracker::IsValidStatus(status)) {
+            ErrorReason = TStringBuilder() << "Unexpected VDisk status " << status << " from " << vdisk;
+            return ReplyAndDie(NKikimrProto::ERROR);
+        }
         switch (NKikimrProto::EReplyStatus newStatus = incarnationGuid
                 ? QuorumTracker.ProcessReplyWithCooldown(vdisk, status, TActivationContext::Monotonic(), *incarnationGuid, queryStatus, resend)
                 : QuorumTracker.ProcessReply(vdisk, status)) {
@@ -95,7 +104,7 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
         }
         for (const TVDiskID& vdiskId : queryStatus) {
             QuorumTracker.RequestSent(vdiskId, TActivationContext::Monotonic());
-            SendToQueue(std::make_unique<TEvBlobStorage::TEvVStatus>(vdiskId), 0);
+            SendToQueue(std::make_unique<TEvBlobStorage::TEvVStatus>(vdiskId), TVDiskIdShort(vdiskId).GetRaw());
             RequestsSent++;
         }
         for (const TVDiskID& vdiskId : resend) {

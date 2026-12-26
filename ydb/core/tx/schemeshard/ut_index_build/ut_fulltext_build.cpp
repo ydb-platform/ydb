@@ -768,10 +768,10 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
             auto sender = runtime.AllocateEdgeActor();
             NYql::TIssueManager issueManager;
             issueManager.RaiseIssue(MakeIssue(NKikimrIssues::TIssuesIds::SHARD_NOT_AVAILABLE, "Sequence shard is unavailable"));
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                 dsId,
                 sender,
-                new NSequenceProxy::TEvSequenceProxy::TEvNextValResult(Ydb::StatusIds::UNAVAILABLE, issueManager.GetIssues()),
+                NActors::NewEvent<NSequenceProxy::TEvSequenceProxy::TEvNextValResult>(Ydb::StatusIds::UNAVAILABLE, issueManager.GetIssues()),
                 0,
                 cookie
             ));
@@ -859,10 +859,10 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
             auto sender = runtime.AllocateEdgeActor();
             NYql::TIssueManager issueManager;
             issueManager.RaiseIssue(MakeIssue(NKikimrIssues::TIssuesIds::SHARD_NOT_AVAILABLE, "Sequence shard is unavailable"));
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                 dsId,
                 sender,
-                new NSequenceProxy::TEvSequenceProxy::TEvNextValResult(Ydb::StatusIds::UNAVAILABLE, issueManager.GetIssues()),
+                NActors::NewEvent<NSequenceProxy::TEvSequenceProxy::TEvNextValResult>(Ydb::StatusIds::UNAVAILABLE, issueManager.GetIssues()),
                 0,
                 cookie
             ));

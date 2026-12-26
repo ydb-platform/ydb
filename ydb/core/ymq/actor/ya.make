@@ -11,7 +11,6 @@ SRCS(
     create_queue.cpp
     create_topic_tx.cpp
     create_user.cpp
-    deferred_create_topic.cpp
     delete_message.cpp
     delete_queue.cpp
     delete_user.cpp
@@ -34,7 +33,6 @@ SRCS(
     node_tracker.cpp
     proxy_actor.cpp
     purge_queue.cpp
-    queue_leader.cpp
     receive_message.cpp
     schema.cpp
     sha256.cpp
@@ -62,8 +60,6 @@ PEERDIR(
     library/cpp/monlib/service/pages
     library/cpp/scheme
     ydb/core/base
-    ydb/core/client/minikql_compile
-    ydb/core/engine
     ydb/core/kesus/tablet
     ydb/core/kqp/common/events
     ydb/core/kqp/common/simple
@@ -92,19 +88,16 @@ PEERDIR(
     ydb/library/actors/core
     ydb/library/http_proxy/authorization
     ydb/library/http_proxy/error
-    ydb/library/mkql_proto/protos
     ydb/library/security
     ydb/library/ycloud/impl
     ydb/public/lib/deprecated/client
-    ydb/public/lib/scheme_types
-    ydb/public/lib/value
+    ydb/public/sdk/cpp/src/client/params
+    ydb/public/sdk/cpp/src/client/proto
+    ydb/public/sdk/cpp/src/client/result
     ydb/public/sdk/cpp/src/client/types/core_facility
     ydb/public/sdk/cpp/src/client/types/credentials
     ydb/public/sdk/cpp/src/library/grpc/client
-    yql/essentials/minikql
 )
-
-YQL_LAST_ABI_VERSION()
 
 GENERATE_ENUM_SERIALIZATION(events.h)
 

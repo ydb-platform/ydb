@@ -539,8 +539,13 @@ namespace NKikimr::NStorage {
     void TNodeWarden::HandleGone(STATEFN_SIG) {
         std::optional<ui32> restartPDisk;
         if (auto it = DDiskActors.find(ev->Sender); it != DDiskActors.end()) {
-            const ui32 pdiskId = it->second.PDiskId;
+            const auto slot = it->second;
+            const ui32 pdiskId = slot.PDiskId;
             DDiskActors.erase(it);
+            // A destroy may already have removed the local record.
+            if (auto slay = SlayInFlight.find(slot); slay != SlayInFlight.end() && !slay->second.Round) {
+                IssueSlay(slot, slay->second);
+            }
             if (auto jt = PDiskRestartInFlight.find(pdiskId); jt != PDiskRestartInFlight.end()) {
                 jt->second.WaitingFor.erase(ev->Sender);
                 restartPDisk = pdiskId;
@@ -734,6 +739,16 @@ namespace NKikimr::NStorage {
     }
 
     void TNodeWarden::IssueSlay(const TVSlotId& vslotId, TSlayInFlight& slay) {
+        // PDisk cannot see direct writes. Keep the slot fenced without starting a
+        // slay round or its retry timer until DDisk and its PersistentBuffer drain.
+        if (!slay.Round) {
+            for (const auto& [actorId, slot] : DDiskActors) {
+                if (slot == vslotId) {
+                    return;
+                }
+            }
+        }
+
         const ui64 round = NextLocalPDiskInitOwnerRound();
         slay.Round = round;
 

@@ -85,6 +85,12 @@ struct TConsumerState {
     {
     }
 
+    TConsumerState(EMemoryConsumerKind kind, TConsumerCollection::TReport report)
+        : TConsumerState(kind, report.GetTotal())
+    {
+        CollectionReport.emplace(std::move(report));
+    }
+
     ui64 GetLimit(double coefficient) const {
         Y_DEBUG_ABORT_UNLESS(MinBytes <= MaxBytes);
         const ui64 limitBytes = coefficient == 1.0
@@ -384,6 +390,26 @@ private:
 
     void HandleWakeup(const TActorContext& ctx) noexcept {
         CollectRetiredConsumers();
+        TVector<TConsumerState> consumers(::Reserve(2 + Collections.size()));
+        ui64 consumersConsumption = 0;
+        ui64 intentBytes = 0;
+        const auto addConsumer = [&](TConsumerState consumer) {
+            consumersConsumption += consumer.Consumption;
+            intentBytes += consumer.IntentBytes;
+            consumers.push_back(std::move(consumer));
+        };
+        const auto memTableIndex = consumers.size();
+        addConsumer(TConsumerState(EMemoryConsumerKind::MemTable, MemTables->GetReport()));
+        const ui64 portionsBytes =
+            NOlap::NStorageOptimizer::IOptimizerPlanner::GetNodePortionsConsumption();
+        addConsumer(TConsumerState(
+            EMemoryConsumerKind::ColumnTablesPortionsMetaDataCache,
+            TConsumerReport{ .Used = portionsBytes }));
+        for (const auto& [kind, collection] : Collections) {
+            addConsumer(TConsumerState(kind, collection.GetReport()));
+        }
+
+        // Snapshot pending reads first so reads completing during RSS sampling still count against growth.
         auto processMemoryInfo = ProcessMemoryInfoProvider->Get();
 
         bool hasMemTotalHardLimit = false;
@@ -394,24 +420,8 @@ private:
             ? ResourceBrokerSelfConfig.LimitBytes // for backward compatibility
             : GetResourceBrokerLimitBytes(Config, hardLimitBytes, Collections.contains(EMemoryConsumerKind::QueryExecution));
 
-        TVector<TConsumerState> consumers(::Reserve(2 + Collections.size()));
-        ui64 consumersConsumption = 0;
-        ui64 intentBytes = 0;
-        const auto addConsumer = [&](TConsumerState consumer) {
-            consumersConsumption += consumer.Consumption;
-            intentBytes += consumer.IntentBytes;
-            consumers.push_back(std::move(consumer));
-        };
-        const auto memTableIndex = consumers.size();
-        addConsumer(BuildConsumerState(
-            EMemoryConsumerKind::MemTable, MemTables->GetReport(), hardLimitBytes));
-        const ui64 portionsBytes =
-            NOlap::NStorageOptimizer::IOptimizerPlanner::GetNodePortionsConsumption();
-        addConsumer(BuildConsumerState(
-            EMemoryConsumerKind::ColumnTablesPortionsMetaDataCache,
-            TConsumerReport{ .Used = portionsBytes }, hardLimitBytes));
-        for (const auto& [kind, collection] : Collections) {
-            addConsumer(BuildConsumerState(kind, collection, hardLimitBytes));
+        for (auto& consumer : consumers) {
+            SetLimitBounds(consumer, hardLimitBytes);
         }
 
         // allocatedMemory = otherConsumption + consumersConsumption
@@ -924,27 +934,6 @@ private:
         const auto& traits = GetConsumerTraits(consumer.Kind);
         traits.WriteStats(
             stats, consumer, traits.StatsSummed, traits.StatsWithLimit, plan.LimitBytes);
-    }
-
-    TConsumerState BuildConsumerState(
-        EMemoryConsumerKind kind,
-        const TConsumerReport& report,
-        ui64 hardLimitBytes) const
-    {
-        TConsumerState result(kind, report);
-        SetLimitBounds(result, hardLimitBytes);
-        return result;
-    }
-
-    TConsumerState BuildConsumerState(
-        EMemoryConsumerKind kind,
-        const TConsumerCollection& collection,
-        ui64 hardLimitBytes) const
-    {
-        auto report = collection.GetReport();
-        auto result = BuildConsumerState(kind, report.GetTotal(), hardLimitBytes);
-        result.CollectionReport = std::move(report);
-        return result;
     }
 
     void SetLimitBounds(TConsumerState& result, ui64 hardLimitBytes) const {

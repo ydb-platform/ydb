@@ -30,7 +30,9 @@ struct TConsumerReport {
     // This share of the effective limit is reserved for MetadataBytes first, then Reclaimable.
     ui32 ActivePagesReservationPercent = 0;
     ui64 LimitCap = Max<ui64>(); // configured upper bound the consumer applies to a delivered limit
-    ui64 IntentBytes = 0; // part of Used for pending work that can still increase RSS
+    // Conservative estimate of pending bytes included in Used. Some or all may already be
+    // resident, but RSS cannot tell us which bytes will still fault in.
+    ui64 IntentBytes = 0;
 };
 
 inline ui64 GetActivePagesReservationBytes(ui64 limit, ui32 percent) noexcept {

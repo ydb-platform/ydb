@@ -47,9 +47,14 @@ void UpsertRows(TServer::TPtr server, TActorId sender, ui32 keyFrom = 0, ui32 ke
 // Bare-runtime tests need a provider they can drive without a whole server
 struct TFixedProcessMemoryInfoProvider : public IProcessMemoryInfoProvider {
     TProcessMemoryInfo Get() const override {
-        return ProcessMemoryInfo;
+        auto sample = ProcessMemoryInfo;
+        if (AfterSample) {
+            AfterSample();
+        }
+        return sample;
     }
 
+    std::function<void()> AfterSample;
     TProcessMemoryInfo ProcessMemoryInfo{0_MB, 0_MB, {}, {}, {}, {}, {}};
 };
 
@@ -1099,6 +1104,36 @@ Y_UNIT_TEST(AllocatorPressureReservesMemTableGrowthBeforeSharedCache) {
     constexpr ui64 MemTableRssLimit = 2_GB * 95 / 100;
     checkGrants(MemTableRssLimit - 96_MB, 64_MB, 0);
     checkGrants(MemTableRssLimit, 0, 0);
+}
+
+Y_UNIT_TEST(CompletedReadsStayReservedUntilNextRssSample) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(2_GB);
+    config.SetTargetUtilizationBytes(1_GB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(1_GB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(1_GB);
+    TControllerFixture fixture(config, false);
+    const auto actor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(actor, EMemoryConsumerKind::SharedCache);
+    fixture.RegisterMemTable(fixture.Runtime.AllocateEdgeActor(), 1)->SetConsumption(128_MB);
+    auto& memory = fixture.Provider->ProcessMemoryInfo;
+    memory.AllocatedMemory = 384_MB;
+    memory.Rss = 2_GB * 95 / 100 - 96_MB;
+    const auto tick = [&] {
+        fixture.Runtime.Send(
+            new IEventHandle(fixture.MemoryController, actor, new TEvents::TEvWakeup()));
+        fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(actor);
+        return fixture.Counter("Consumer/MemTable/Reservation");
+    };
+    cache->SetReport({ .Used = 256_MB, .Demand = 256_MB, .IntentBytes = 32_MB });
+    fixture.Provider->AfterSample = [&] {
+        cache->SetConsumption(256_MB);
+    };
+    UNIT_ASSERT_VALUES_EQUAL(tick(), 64_MB);
+    fixture.Provider->AfterSample = {};
+    UNIT_ASSERT_VALUES_EQUAL(tick(), 96_MB);
 }
 
 Y_UNIT_TEST_TWIN(MemTableMinimumGrowthReclaimsCacheWhenTargetHeadroomIsInsufficient, AtSoftLimit) {

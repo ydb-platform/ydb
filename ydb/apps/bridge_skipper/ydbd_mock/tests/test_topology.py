@@ -10,6 +10,22 @@ from ydb.apps.bridge_skipper.ydbd_mock.lib.topology import Policies, Timings, To
 
 
 class DefaultsTest(unittest.TestCase):
+    def test_node_counts_require_positive_integers(self):
+        for count in (True, False, 2.9, 3.0, "3", None, 0, -1):
+            with self.subTest(count=count):
+                with self.assertRaises(TopologyError):
+                    Topology(["east"], count)
+                with self.assertRaises(TopologyError):
+                    Topology.with_free_ports(["east"], count)
+                for data in ({"nodes_per_pile": count}, {"per_pile": {"east": count}}, {"per_pile": count}):
+                    with self.assertRaises(TopologyError):
+                        Topology.from_yaml(yaml.safe_dump({"piles": ["east"], **data}))
+
+    def test_empty_per_pile_keeps_default_node_count(self):
+        t = Topology.from_yaml("piles: [east]\nnodes_per_pile: 5\nper_pile: {}")
+        self.assertEqual(t.nodes_per_pile, {"east": 5})
+        self.assertEqual(t.static_quorum, {"east": 3})
+
     def test_per_pile_rejects_unknown_names(self):
         with self.assertRaisesRegex(TopologyError, "wset"):
             Topology(["east", "west"], {"east": 5, "wset": 7})

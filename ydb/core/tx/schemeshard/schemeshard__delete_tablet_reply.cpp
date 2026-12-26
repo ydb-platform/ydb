@@ -169,7 +169,8 @@ struct TSchemeShard::TTxDeleteTabletReply : public TSchemeShard::TRwTxBase {
             }
 
             TabletId = shardInfo.TabletID;
-            Self->TabletIdToShardIdx[TabletId] = ShardIdx;
+            // After adoption the same tablet may already belong to a newer shard.
+            Self->TabletIdToShardIdx.try_emplace(TabletId, ShardIdx);
 
             Self->ShardInfos.erase(ShardIdx);
 

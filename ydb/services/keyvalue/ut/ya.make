@@ -29,6 +29,7 @@ PEERDIR(
     ydb/public/api/grpc
     ydb/public/sdk/cpp/src/client/resources
     ydb/public/sdk/cpp/src/library/grpc/client
+    yql/essentials/public/issue/protos
 )
 
 YQL_LAST_ABI_VERSION()

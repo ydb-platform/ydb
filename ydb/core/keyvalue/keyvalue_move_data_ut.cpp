@@ -3,6 +3,7 @@
 #include "keyvalue_flat_impl.h"
 #include "keyvalue_state.h"
 #include "ut/keyvalue_move_data_test_enums.h"
+#include <library/cpp/json/json_reader.h>
 #include <util/generic/serialized_enum.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/blobstorage/dsproxy/mock/model.h>
@@ -64,6 +65,9 @@ TIntrusivePtr<TTabletStorageInfo> CreateReassignedTabletInfo(
         x->Channels[channel].History[1].GroupID = groupId2;
     }
 
+    x->Channels[0].StoragePool = "log";
+    x->Channels[1].StoragePool = "local";
+    x->Channels[NKeyValue::BLOB_CHANNEL].StoragePool = "new";
     return x;
 }
 
@@ -498,6 +502,72 @@ Y_UNIT_TEST(ReassignGroups) {
     CmdRead({"key2"}, NKikimrClient::TKeyValueRequest::REALTIME, {tc.Value}, {}, tc);
 }
 
+Y_UNIT_TEST(ReportUsageByBlobGroupUntilMoveData) {
+    struct TStateAccessor : NKeyValue::TKeyValueFlat {
+        static const NKeyValue::TKeyValueState& Get(NKeyValue::TKeyValueFlat& tablet) {
+            return tablet.*(&TStateAccessor::State);
+        }
+    };
+
+    TActorId userTablet;
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare([&](TTestActorRuntime& runtime) {
+        runtime.SetRegistrationObserverFunc([&](TTestActorRuntimeBase& runtime, const TActorId&, const TActorId& id) {
+            if (dynamic_cast<NKeyValue::TKeyValueFlat*>(runtime.FindActor(id))) {
+                userTablet = id;
+            }
+        });
+    });
+
+    using TRequest = NKikimrClient::TKeyValueRequest;
+    CmdWrite("old", tc.Value, TRequest::MAIN, TRequest::REALTIME, tc);
+    tc.PoisonTablet();
+    tc.StartReassignedTablet();
+    CmdWrite("new", tc.Value, TRequest::MAIN, TRequest::REALTIME, tc);
+    auto* tablet = dynamic_cast<NKeyValue::TKeyValueFlat*>(tc.Runtime->FindActor(userTablet));
+    UNIT_ASSERT(tablet);
+    const auto& state = TStateAccessor::Get(*tablet);
+
+    const auto getUsage = [&] {
+        NKikimrKeyValue::TEvPeriodicKeyValueStats report;
+        state.FillPeriodicKeyValueStats(report, {{"log", "ssd"}, {"local", "hdd"}, {"new", "virtual"}, {"old", "ssd"}},
+            {{2181038080u, "old"}});
+        TMap<TString, ui64> usage;
+        for (const auto& pool : report.storage_pools().GetPoolsUsage()) {
+            usage[pool.GetPoolKind()] = pool.GetDataSize();
+        }
+
+        return usage;
+    };
+
+    auto usage = getUsage();
+    UNIT_ASSERT_VALUES_EQUAL(usage.at("ssd"), tc.Value.size());
+    UNIT_ASSERT_VALUES_EQUAL(usage.at("virtual"), tc.Value.size());
+    const ui64 metadataBytes = usage.at("hdd");
+    UNIT_ASSERT(metadataBytes > 0);
+
+    NKeyValue::TIndexRecord emptyInline;
+    emptyInline.Chain.emplace_back(TRope(), 0);
+    const ui64 emptyBytes = NKeyValue::THelpers::GenerateKeyFor(NKeyValue::EIT_KEYVALUE_1, "e").size()
+        + emptyInline.Serialize().size();
+    CmdWrite("e", "", TRequest::INLINE, TRequest::REALTIME, tc);
+    usage = getUsage();
+    UNIT_ASSERT_VALUES_EQUAL(usage.at("hdd"), metadataBytes + emptyBytes);
+    CmdWrite("i", "abc", TRequest::INLINE, TRequest::REALTIME, tc);
+    usage = getUsage();
+    UNIT_ASSERT_VALUES_EQUAL(usage.at("ssd"), tc.Value.size());
+    UNIT_ASSERT_VALUES_EQUAL(usage.at("hdd"), metadataBytes + 2 * emptyBytes + 3);
+    CmdDeleteRange("e", true, "i", true, tc);
+
+    tc.ExecuteMoveData();
+    usage = getUsage();
+    UNIT_ASSERT(state.GetHistoricalGroupUsage().empty());
+    UNIT_ASSERT(!usage.contains("ssd"));
+    UNIT_ASSERT_VALUES_EQUAL(usage.at("virtual"), 2 * tc.Value.size());
+    UNIT_ASSERT_VALUES_EQUAL(usage.at("hdd"), metadataBytes);
+}
+
 Y_UNIT_TEST(MoveDataOneBlob) {
     TTestContext tc;
     TFinalizer finalizer(tc);
@@ -543,6 +613,13 @@ Y_UNIT_TEST(MoveDataReferencedByTwoKeys) {
     tc.StartReassignedTablet();
 
     tc.ExecuteMoveData();
+
+    tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, new NMon::TEvRemoteHttpInfo("/app?section=channelstat"), 0, GetPipeConfigWithRetries());
+    const auto reply = tc.Runtime->GrabEdgeEvent<NMon::TEvRemoteJsonInfoRes>(tc.Edge);
+    UNIT_ASSERT(reply);
+    NJson::TJsonValue usage;
+    UNIT_ASSERT_C(NJson::ReadJsonTree(reply->Get()->Json, &usage), reply->Get()->Json);
+    UNIT_ASSERT_VALUES_EQUAL(usage[ToString(NKeyValue::BLOB_CHANNEL)].GetUIntegerSafe(), tc.Value.size());
 
     CmdRead({"key"}, NKikimrClient::TKeyValueRequest::REALTIME, {tc.Value}, {}, tc);
     CmdRead({"_key"}, NKikimrClient::TKeyValueRequest::REALTIME, {tc.Value}, {}, tc);

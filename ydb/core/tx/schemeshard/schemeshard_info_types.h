@@ -25,6 +25,7 @@
 #include <ydb/core/base/fulltext.h>
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/storage_pools.h>
+#include <ydb/core/protos/subdomains.pb.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tx_processing.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
@@ -2235,6 +2236,8 @@ struct TSolomonPartitionInfo: TSimpleRefCount<TSolomonPartitionInfo> {
     ui64 PartitionId;
     TTabletId TabletId;
 
+    NKikimrSubDomains::TKeyValuePartitionUsage StorageUsage;
+
     TSolomonPartitionInfo(ui64 partId, TTabletId tabletId = InvalidTabletId)
         : PartitionId(partId)
         , TabletId(tabletId)
@@ -2334,9 +2337,12 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
             ui64 UsedReserveSize = 0;
         } Topics;
 
+        ui64 KeyValueBytes = 0;
+
         struct TStoragePoolUsage {
             ui64 DataSize = 0;
             ui64 IndexSize = 0;
+            ui64 KeyValueBytes = 0;
         };
         THashMap<TString, TStoragePoolUsage> StoragePoolsUsage;
     };
@@ -2792,6 +2798,7 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
     Returns true when DiskQuotaExceeded value has changed and needs to be persisted and pushed to scheme board.
     */
     bool CheckDiskSpaceQuotas(IQuotaCounters* counters);
+    bool NeedsDiskQuotaRecheck() const;
 
     /*
     Describes the disk space quotas and usage that CheckDiskSpaceQuotas() compares: both use GetDiskSpaceQuotaView().
@@ -2810,18 +2817,14 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
     */
     bool CheckQuotas(IQuotaCounters* counters);
 
-    ui64 TotalDiskSpaceUsage() const {
-        return DiskSpaceUsage.Tables.TotalSize + (AppData()->FeatureFlags.GetEnableTopicDiskSubDomainQuota() ? GetPQAccountStorage() : 0);
-    }
-
-    ui64 DiskSpaceQuotasAvailable() {
-        auto quotas = GetDiskSpaceQuotas();
-        if (!quotas) {
+    ui64 DiskSpaceQuotasAvailable() const {
+        const auto view = GetDiskSpaceQuotaView();
+        if (!view) {
             return Max<ui64>();
         }
 
-        auto usage = TotalDiskSpaceUsage();
-        return usage < quotas.HardQuota ? quotas.HardQuota - usage : 0;
+        const ui64 hardQuota = view.OverallQuotas.HardQuota;
+        return view.OverallUsage < hardQuota ? hardQuota - view.OverallUsage : 0;
     }
 
     const TStoragePools& GetStoragePools() const {
@@ -2989,6 +2992,9 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
     void AggrDiskSpaceUsage(IQuotaCounters* counters, const TPartitionStats& newAggr, const TPartitionStats& oldAggr = {});
     void AggrDiskSpaceUsage(IQuotaCounters* counters, const TDiskSpaceUsageDelta& delta);
     void AggrSmallBlobsUsage(IQuotaCounters* counters, i64 bytesDelta, i64 countDelta);
+
+    void UpdateKeyValueUsage(const NKikimrSubDomains::TKeyValuePartitionUsage& next,
+                             const NKikimrSubDomains::TKeyValuePartitionUsage& previous = {});
 
     void AggrDiskSpaceUsage(const TTopicStats& newAggr, const TTopicStats& oldAggr = {});
 
@@ -3193,6 +3199,7 @@ private:
     TMaybe<Ydb::Cms::DatabaseQuotas> DatabaseQuotas;
     ui64 DomainStateVersion = 0;
     bool DiskQuotaExceeded = false;
+    std::optional<bool> LastSeparateDiskSpaceQuotas;
     bool SmallBlobsQuotaExceeded = false;
     bool StorageSpaceExhausted = false;
     bool SeparateStorageSpaceErrors = false;

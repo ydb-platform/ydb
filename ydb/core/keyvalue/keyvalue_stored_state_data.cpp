@@ -19,15 +19,16 @@ void TKeyValueStoredStateData::Clear() {
     CollectStep = 0;
     ChannelGeneration = 0;
     ChannelStep = 0;
+    DiskQuotaExceeded = 0;
 }
 
 void TKeyValueStoredStateData::UpdateChecksum() {
     DataHeader.Checksum = 0;
-    DataHeader.Checksum = THelpers::Checksum(0, sizeof(TKeyValueStoredStateData), (const ui8*)this);
+    DataHeader.Checksum = THelpers::Checksum(0, LegacyStateSize, (const ui8*)this);
 }
 
 bool TKeyValueStoredStateData::CheckChecksum() const {
-    ui8 sum = THelpers::Checksum(0, sizeof(TKeyValueStoredStateData), (const ui8*)this);
+    ui8 sum = THelpers::Checksum(0, LegacyStateSize, (const ui8*)this);
     return (sum == 0);
 }
 

@@ -1351,6 +1351,10 @@ void TPathDescriber::DescribeDomainRoot(TPathElement::TPtr pathEl) {
     diskSpaceUsage->MutableTables()->SetTotalSize(subDomainInfo->GetDiskSpaceUsage().Tables.TotalSize);
     diskSpaceUsage->MutableTables()->SetDataSize(subDomainInfo->GetDiskSpaceUsage().Tables.DataSize);
     diskSpaceUsage->MutableTables()->SetIndexSize(subDomainInfo->GetDiskSpaceUsage().Tables.IndexSize);
+    if (const ui64 bytes = subDomainInfo->GetDiskSpaceUsage().KeyValueBytes) {
+        diskSpaceUsage->MutableKeyValue()->SetTotalSize(bytes);
+    }
+
     diskSpaceUsage->MutableTopics()->SetReserveSize(subDomainInfo->GetPQReservedStorage());
     diskSpaceUsage->MutableTopics()->SetAccountSize(subDomainInfo->GetPQAccountStorage());
     diskSpaceUsage->MutableTopics()->SetDataSize(subDomainInfo->GetDiskSpaceUsage().Topics.DataSize);
@@ -1359,9 +1363,10 @@ void TPathDescriber::DescribeDomainRoot(TPathElement::TPtr pathEl) {
     for (const auto& [poolKind, usage] : subDomainInfo->GetDiskSpaceUsage().StoragePoolsUsage) {
         auto* storagePoolUsage = storagePoolsUsage->Add();
         storagePoolUsage->SetPoolKind(poolKind);
-        storagePoolUsage->SetDataSize(usage.DataSize);
+        const ui64 dataSize = usage.DataSize + usage.KeyValueBytes;
+        storagePoolUsage->SetDataSize(dataSize);
         storagePoolUsage->SetIndexSize(usage.IndexSize);
-        storagePoolUsage->SetTotalSize(usage.DataSize + usage.IndexSize);
+        storagePoolUsage->SetTotalSize(dataSize + usage.IndexSize);
     }
 
     if (subDomainInfo->GetDeclaredSchemeQuotas()) {

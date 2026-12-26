@@ -11,13 +11,18 @@
 #include <ydb/core/mind/local.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
 #include <ydb/core/tablet/tablet_metrics.h>
+#include <ydb/core/tablet_flat/flat_dbase_scheme.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/wilson_ids/wilson.h>
+#include <yql/essentials/core/issue/yql_issue.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 #include <library/cpp/monlib/service/pages/templates.h>
 #include <library/cpp/json/writer/json_value.h>
 #include <util/generic/algorithm.h>
 #include <util/string/escape.h>
 #include <util/charset/utf8.h>
+#include <algorithm>
+#include <cstring>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KEYVALUE
 
@@ -179,6 +184,7 @@ void TKeyValueState::Clear() {
     CollectOperation.Reset(nullptr);
     IsCollectEventSent = false;
     ChannelDataUsage.fill(0);
+    HistoricalGroupUsage.clear();
     UsedChannels.reset();
 
     TabletId = 0;
@@ -198,6 +204,10 @@ void TKeyValueState::Clear() {
         ClearTabletCounters();
         CountStarting();
     }
+}
+
+void TKeyValueState::PersistState(ISimpleDb& db) {
+    THelpers::DbUpdateState(StoredState, db);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -395,6 +405,38 @@ void TKeyValueState::CountRequestIncoming(TRequestType::EType requestType) {
     }
 }
 
+void TKeyValueState::FillPeriodicKeyValueStats(NKikimrKeyValue::TEvPeriodicKeyValueStats& report,
+        const THashMap<TString, TString>& poolKindsByName, const THashMap<ui32, TString>& historicalGroupPools) const {
+    report.set_tablet_id(TabletId);
+    report.set_generation(ExecutorGeneration);
+    TMap<TString, ui64> bytesByKind;
+    const auto addUsage = [&](const TString& pool, ui64 bytes) {
+        const auto* kind = poolKindsByName.FindPtr(pool);
+        bytesByKind[kind ? *kind : TString()] += bytes;
+    };
+
+    // Slot 0 denotes inline payloads, already included in the serialized LocalDB records.
+    auto channelBytes = ChannelDataUsage;
+    channelBytes[NTable::TScheme::DefaultChannel] = StateBytes.LocalDbBytes;
+    for (const auto& [key, bytes] : HistoricalGroupUsage) {
+        const auto [channel, group] = key;
+        channelBytes[channel] -= bytes;
+        addUsage(historicalGroupPools.at(group), bytes);
+    }
+
+    for (ui32 channel = NTable::TScheme::DefaultChannel; channel < channelBytes.size(); ++channel) {
+        if (const ui64 bytes = channelBytes[channel]) {
+            addUsage(channel < TabletInfo->Channels.size() ? TabletInfo->Channels[channel].StoragePool : TString(), bytes);
+        }
+    }
+
+    for (const auto& [kind, bytes] : bytesByKind) {
+        auto* usage = report.mutable_storage_pools()->AddPoolsUsage();
+        usage->SetPoolKind(kind);
+        usage->SetDataSize(bytes);
+    }
+}
+
 void TKeyValueState::CountTrashRecord(const TLogoBlobID& id) {
     CountUncommittedTrashRecord(id);
     TabletCounters->Simple()[COUNTER_RECORD_COUNT] -= 1;
@@ -403,6 +445,16 @@ void TKeyValueState::CountTrashRecord(const TLogoBlobID& id) {
     ResourceMetrics->StorageUser.Set(bytes.Get());
     Y_ABORT_UNLESS(id.Channel() < ChannelDataUsage.size());
     ChannelDataUsage[id.Channel()] -= id.BlobSize();
+    if (!HistoricalGroupUsage.empty()) {
+        auto it = HistoricalGroupUsage.find(std::pair<ui32, ui32>{id.Channel(), TabletInfo->GroupFor(id)});
+        if (it != HistoricalGroupUsage.end()) {
+            Y_ABORT_UNLESS(it->second >= id.BlobSize());
+            it->second -= id.BlobSize();
+            if (!it->second) {
+                HistoricalGroupUsage.erase(it);
+            }
+        }
+    }
 }
 
 void TKeyValueState::CountWriteRecord(const TLogoBlobID& id) {
@@ -604,11 +656,12 @@ void TKeyValueState::Load(const TString &key, const TString& value) {
             Y_ABORT_UNLESS(!IsStatePresent);
             IsStatePresent = true;
             Y_ABORT_UNLESS(arbitraryPart.size() == 0);
-            Y_ABORT_UNLESS(value.size() >= sizeof(TKeyValueStoredStateData));
-            const TKeyValueStoredStateData *data = (const TKeyValueStoredStateData *) value.data();
-            Y_ABORT_UNLESS(data->CheckChecksum());
-            Y_ABORT_UNLESS(data->DataHeader.ItemType == EIT_STATE);
-            StoredState = *data;
+            Y_ABORT_UNLESS(value.size() >= LegacyStateSize);
+            StoredState.DiskQuotaExceeded = 0;
+            std::memcpy(&StoredState, value.data(), std::min(value.size(), sizeof(StoredState)));
+            Y_ABORT_UNLESS(StoredState.CheckChecksum());
+            Y_ABORT_UNLESS(StoredState.DataHeader.ItemType == EIT_STATE);
+            Y_ABORT_UNLESS(StoredState.DiskQuotaExceeded <= 1);
             break;
         }
         case EIT_VACUUM_GENERATION: {
@@ -702,6 +755,11 @@ void TKeyValueState::InitExecute(ui64 tabletId, TActorId keyValueActorId, ui32 e
             // update minimum barrier value for this channel/group
             const ui32 group = info->GroupFor(channel, generation);
             Y_ABORT_UNLESS(group != Max<ui32>());
+            // Rebinding restarts the tablet. Only blobs loaded at boot can belong to old groups.
+            if (info->TabletType == TTabletTypes::KeyValue && group != info->Channels[channel].History.back().GroupID) {
+                HistoricalGroupUsage[{channel, group}] += id.BlobSize();
+            }
+
             if (const auto [it, inserted] = hardBarriers.try_emplace(TGroupChannel(group, channel), current); !inserted) {
                 it->second = Min(it->second, current);
             }
@@ -780,7 +838,7 @@ void TKeyValueState::InitExecute(ui64 tabletId, TActorId keyValueActorId, ui32 e
 
     THelpers::DbEraseCollect(db);
     if (IsEmptyDbStart) {
-        THelpers::DbUpdateState(StoredState, db);
+        PersistState(db);
     }
 
     // corner case, if no CollectGarbage events were sent
@@ -815,7 +873,7 @@ void TKeyValueState::RegisterInitialGCCompletionExecute(ISimpleDb &db, const TAc
     Y_ABORT_UNLESS(ExecutorGeneration);
     StoredState.SetCollectGeneration(ExecutorGeneration - 1);
     StoredState.SetCollectStep(Max<ui32>());
-    THelpers::DbUpdateState(StoredState, db);
+    PersistState(db);
 }
 
 void TKeyValueState::RegisterInitialGCCompletionComplete(const TActorContext &ctx, const TTabletStorageInfo *info) {
@@ -1899,7 +1957,7 @@ bool TKeyValueState::IncrementGeneration(THolder<TIntermediate> &intermediate, I
     Y_ABORT_UNLESS(nextGeneration > StoredState.GetUserGeneration());
     StoredState.SetUserGeneration(nextGeneration);
 
-    THelpers::DbUpdateState(StoredState, db);
+    PersistState(db);
 
     intermediate->Response.MutableIncrementGenerationResult()->SetGeneration(nextGeneration);
     intermediate->Response.SetStatus(NMsgBusProxy::MSTATUS_OK);
@@ -1910,7 +1968,9 @@ bool TKeyValueState::IncrementGeneration(THolder<TIntermediate> &intermediate, I
 TKeyValueState::TStateBytes TKeyValueState::GetIndexRecordBytes(const TString& key, const TIndexRecord& record) {
     TStateBytes bytes;
     bytes.IndexBytes = IndexNodeBytes + key.size() + record.Chain.size() * ChainItemBytes;
+    bytes.LocalDbBytes = sizeof(TKeyHeader) + key.size() + sizeof(TKeyValueData2);
     for (const TIndexRecord::TChainItem& item : record.Chain) {
+        bytes.LocalDbBytes += item.GetSerializedSize();
         if (item.IsInline()) {
             bytes.InlineDataBytes += item.InlineData.size();
         }
@@ -1930,12 +1990,14 @@ void TKeyValueState::AccountIndexRecord(const TString& key, const TIndexRecord& 
     const TStateBytes bytes = GetIndexRecordBytes(key, record);
     StateBytes.IndexBytes += bytes.IndexBytes;
     StateBytes.InlineDataBytes += bytes.InlineDataBytes;
+    StateBytes.LocalDbBytes += bytes.LocalDbBytes;
 }
 
 void TKeyValueState::UnaccountIndexRecord(const TString& key, const TIndexRecord& record) {
     const TStateBytes bytes = GetIndexRecordBytes(key, record);
     SubtractStateBytes(StateBytes.IndexBytes, bytes.IndexBytes);
     SubtractStateBytes(StateBytes.InlineDataBytes, bytes.InlineDataBytes);
+    SubtractStateBytes(StateBytes.LocalDbBytes, bytes.LocalDbBytes);
 }
 
 TVector<TIndexRecord::TChainItem> TKeyValueState::EraseIndexRecord(TIndex::iterator it) {
@@ -1976,6 +2038,7 @@ TKeyValueState::TStateBytes TKeyValueState::RecountStateBytes() const {
         const TStateBytes recordBytes = GetIndexRecordBytes(key, record);
         bytes.IndexBytes += recordBytes.IndexBytes;
         bytes.InlineDataBytes += recordBytes.InlineDataBytes;
+        bytes.LocalDbBytes += recordBytes.LocalDbBytes;
     }
     bytes.RefCountsBytes = RefCounts.size() * RefCountNodeBytes;
     bytes.TrashBytes = GetTrashCount() * TrashNodeBytes;
@@ -3583,6 +3646,15 @@ bool TKeyValueState::PrepareExecuteTransactionRequest(const TActorContext &ctx,
         return false;
     }
 
+    if (GetDiskQuotaExceeded() && AnyOf(request.commands(), [](const auto& cmd) { return !cmd.has_delete_range(); })) {
+        const TString message = "Database disk quota exceeded";
+        const auto issue = NYql::YqlIssue({}, NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED, message);
+        NYql::IssueToMessage(issue, intermediate->ExecuteTransactionResponse.add_issues());
+        ReplyError<TEvKeyValue::TEvExecuteTransactionResponse>(ctx, message,
+            NKikimrKeyValue::Statuses::RSTATUS_BLOCKED, intermediate);
+        return false;
+    }
+
     TPrepareResult result = PrepareCommands(request, intermediate, info, ctx, *ev->Get());
 
     if (result.WithError) {
@@ -4039,6 +4111,13 @@ bool TKeyValueState::PrepareIntermediate(TEvKeyValue::TEvRequest::TPtr &ev, THol
     }
 
     if (CheckGeneration(ctx, request, intermediate)) {
+        return false;
+    }
+
+    if (GetDiskQuotaExceeded() && (request.CmdWriteSize() || request.CmdPatchSize() || request.CmdRenameSize()
+            || request.CmdCopyRangeSize() || request.CmdConcatSize())) {
+        ReplyError(ctx, "Database disk quota exceeded", NMsgBusProxy::MSTATUS_REJECTED,
+            NKikimrKeyValue::Statuses::RSTATUS_BLOCKED, intermediate);
         return false;
     }
 

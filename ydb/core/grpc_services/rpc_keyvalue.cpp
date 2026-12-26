@@ -1186,7 +1186,15 @@ protected:
             : PullStatus(ev->Get()->Record);
         if constexpr (HasMsgV<decltype(ev->Get()->Record)>) {
             if (status != Ydb::StatusIds::SUCCESS && !requestLimitReached) {
-                this->Reply(status, ev->Get()->Record.msg(), NKikimrIssues::TIssuesIds::DEFAULT_ERROR);
+                const auto& record = ev->Get()->Record;
+                if constexpr (requires { record.issues(); }) {
+                    if (!record.issues().empty()) {
+                        this->Reply(status, record.issues());
+                        return;
+                    }
+                }
+
+                this->Reply(status, record.msg(), NKikimrIssues::TIssuesIds::DEFAULT_ERROR);
                 return;
             }
         }

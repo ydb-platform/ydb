@@ -1,3 +1,4 @@
+#include "dictionary.h"
 #include "policy.h"
 
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
@@ -51,6 +52,7 @@ TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& ser
     private:
         const NActors::TActorId OwnerActorId;
         const std::shared_ptr<NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPortionsMetadataCachePolicy>> Callback;
+        const std::shared_ptr<TDictionaryStringInterner> Interner;
         THashSet<TGlobalDictionaryEntryAddress> RequestedAddresses;
 
         void OnFetched(
@@ -58,7 +60,7 @@ TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& ser
             THashMap<TAddress, TObject> objects;
             for (auto& [address, value] : values) {
                 YDB_LOG_VERIFY(RequestedAddresses.erase(address));
-                objects.emplace(TAddress(address), TObject(std::make_shared<const TString>(std::move(value))));
+                objects.emplace(TAddress(address), TObject(std::move(value), Interner));
             }
             THashMap<TAddress, TString> errorAddresses;
             for (auto& [address, error] : errors) {
@@ -71,9 +73,10 @@ TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& ser
     public:
         TDictionaryEntriesCallback(const NActors::TActorId& ownerActorId,
             const std::shared_ptr<NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPortionsMetadataCachePolicy>>& callback,
-            THashSet<TGlobalDictionaryEntryAddress> requestedAddresses)
+            const std::shared_ptr<TDictionaryStringInterner>& interner, THashSet<TGlobalDictionaryEntryAddress> requestedAddresses)
             : OwnerActorId(ownerActorId)
             , Callback(callback)
+            , Interner(interner)
             , RequestedAddresses(std::move(requestedAddresses))
         {
         }
@@ -99,6 +102,7 @@ TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& ser
         using TSelf = NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPortionsMetadataCachePolicy>;
 
         const NActors::TActorId ServiceActorId;
+        const std::shared_ptr<TDictionaryStringInterner> DictionaryInterner;
 
         class TActorRequestData {
         private:
@@ -141,7 +145,7 @@ TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& ser
                                  std::make_shared<TAccessorsCallback>(i.first, selfPtr, i.second.ExtractRequestedAddresses())), 0, cookie);
             }
             for (auto& [owner, addresses] : dictionaryRequests) {
-                auto callback = std::make_shared<TDictionaryEntriesCallback>(owner, selfPtr, addresses);
+                auto callback = std::make_shared<TDictionaryEntriesCallback>(owner, selfPtr, DictionaryInterner, addresses);
                 NActors::TActivationContext::Send(owner,
                     std::make_unique<NColumnShard::TEvPrivate::TEvAskTabletDictionaryEntries>(std::move(addresses), std::move(callback)), 0,
                     cookie);
@@ -161,6 +165,7 @@ TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& ser
     public:
         TObjectsProcessor(const NActors::TActorId& serviceActorId)
             : ServiceActorId(serviceActorId)
+            , DictionaryInterner(std::make_shared<TDictionaryStringInterner>(serviceActorId))
         {
         }
     };
@@ -286,16 +291,43 @@ TString TAccessorCacheAddress::Debug() const {
     }, Address);
 }
 
+class TAccessorCacheObject::TDictionaryEntry {
+private:
+    const std::shared_ptr<TDictionaryStringInterner> Interner;
+    const ui64 MemorySize;
+    std::variant<TString, std::shared_ptr<const TString>> Value;
+
+public:
+    TDictionaryEntry(TString value, std::shared_ptr<TDictionaryStringInterner> interner)
+        : Interner(std::move(interner))
+        , MemorySize(sizeof(TDictionaryEntry) + sizeof(TString) + value.capacity())
+        , Value(std::move(value))
+    {
+        YDB_LOG_VERIFY(Interner);
+    }
+
+    std::shared_ptr<const TString> Intern() {
+        Interner->VerifyActorContext();
+        if (const auto* raw = std::get_if<TString>(&Value)) {
+            Value = Interner->Intern(*raw);
+        }
+        return std::get<std::shared_ptr<const TString>>(Value);
+    }
+
+    ui64 GetMemorySize() const {
+        return MemorySize;
+    }
+};
+
 TAccessorCacheObject::TAccessorCacheObject(std::shared_ptr<TPortionDataAccessor> accessor)
     : Data(std::move(accessor))
 {
     YDB_LOG_VERIFY(GetPortionAccessorVerified());
 }
 
-TAccessorCacheObject::TAccessorCacheObject(std::shared_ptr<const TString> value)
-    : Data(std::move(value))
+TAccessorCacheObject::TAccessorCacheObject(TString value, std::shared_ptr<TDictionaryStringInterner> interner)
+    : Data(std::make_shared<TDictionaryEntry>(std::move(value), std::move(interner)))
 {
-    YDB_LOG_VERIFY(GetDictionaryValueVerified());
 }
 
 bool TAccessorCacheObject::IsPortion() const {
@@ -303,7 +335,7 @@ bool TAccessorCacheObject::IsPortion() const {
 }
 
 bool TAccessorCacheObject::IsDictionaryEntry() const {
-    return std::holds_alternative<std::shared_ptr<const TString>>(Data);
+    return std::holds_alternative<std::shared_ptr<TDictionaryEntry>>(Data);
 }
 
 const std::shared_ptr<TPortionDataAccessor>& TAccessorCacheObject::GetPortionAccessorVerified() const {
@@ -312,10 +344,10 @@ const std::shared_ptr<TPortionDataAccessor>& TAccessorCacheObject::GetPortionAcc
     return *accessor;
 }
 
-const std::shared_ptr<const TString>& TAccessorCacheObject::GetDictionaryValueVerified() const {
-    const auto* value = std::get_if<std::shared_ptr<const TString>>(&Data);
+std::shared_ptr<const TString> TAccessorCacheObject::InternDictionaryValue() const {
+    const auto* value = std::get_if<std::shared_ptr<TDictionaryEntry>>(&Data);
     YDB_LOG_VERIFY(value);
-    return *value;
+    return (*value)->Intern();
 }
 
 ui64 TAccessorCacheObject::GetMemorySize() const {
@@ -323,7 +355,7 @@ ui64 TAccessorCacheObject::GetMemorySize() const {
     if (IsPortion()) {
         return entrySize + GetPortionAccessorVerified()->GetMetadataSize();
     }
-    return entrySize + sizeof(TString) + GetDictionaryValueVerified()->capacity();
+    return entrySize + std::get<std::shared_ptr<TDictionaryEntry>>(Data)->GetMemorySize();
 }
 
 TPortionsMetadataCachePolicy::TSourceId TPortionsMetadataCachePolicy::GetSourceId(const TAddress& address) {

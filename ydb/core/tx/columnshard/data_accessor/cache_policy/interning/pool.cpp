@@ -41,7 +41,7 @@ std::shared_ptr<const TString> TDictionaryStringPool::Intern(const TString& valu
             it = Erase(it);
         }
     }
-    auto result = std::make_shared<const TString>(value);
+    auto result = std::make_shared<const TString>(value.data(), value.size());
     Entries.emplace(hash, result);
     return result;
 }

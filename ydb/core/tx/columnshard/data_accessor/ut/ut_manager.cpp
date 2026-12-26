@@ -233,8 +233,11 @@ Y_UNIT_TEST_SUITE(TActorAccessorsManagerTests) {
         const auto secondOwner = runtime.AllocateEdgeActor();
         const NGlobalDictionary::TDictionaryAddress dictionary{ TInternalPathId::FromRawValue(10), 3, 7 };
         const TAddress binary(firstOwner, dictionary, 1);
-        const TAddress empty(secondOwner, dictionary, 1);
-        const TAddress failed(firstOwner, dictionary, 2);
+        const TAddress otherBinary(secondOwner, dictionary, 1);
+        const TAddress empty(firstOwner, dictionary, 2);
+        const TAddress otherEmpty(secondOwner, dictionary, 2);
+        const TAddress failed(firstOwner, dictionary, 3);
+        const TAddress late(secondOwner, dictionary, 3);
         const TString bytes("\0a\xff", 3);
         std::vector<TEvRequest::TPtr> tabletRequests;
         auto observer = runtime.AddObserver<TEvRequest>([&](auto& event) {
@@ -253,7 +256,7 @@ Y_UNIT_TEST_SUITE(TActorAccessorsManagerTests) {
                 return callback->Finished;
             }, TDuration::Seconds(1));
         };
-        const auto reply = [&](const NActors::TActorId owner, const THashSet<TAddress>& addresses, TValues values, TValues errors) {
+        const auto takeRequest = [&](const NActors::TActorId owner, const THashSet<TAddress>& addresses) {
             TEvRequest::TPtr event;
             runtime.WaitFor("dictionary tablet request", [&] {
                 if (event) {
@@ -272,6 +275,10 @@ Y_UNIT_TEST_SUITE(TActorAccessorsManagerTests) {
             for (const auto& address : addresses) {
                 UNIT_ASSERT(event->Get()->GetAddresses().contains(address));
             }
+            return event;
+        };
+        const auto reply = [&](const NActors::TActorId owner, const THashSet<TAddress>& addresses, TValues values, TValues errors) {
+            auto event = takeRequest(owner, addresses);
             runtime.RunCall([&] {
                 event->Get()->GetCallback()->OnFetched(std::move(values), std::move(errors));
                 event.Reset();
@@ -279,24 +286,27 @@ Y_UNIT_TEST_SUITE(TActorAccessorsManagerTests) {
             });
         };
 
-        const auto fetched = ask({ binary, empty, failed });
-        reply(firstOwner, { binary, failed }, { { binary, bytes } }, { { failed, "entry-not-found" } });
-        reply(secondOwner, { empty }, { { empty, TString() } }, {});
+        const auto fetched = ask({ binary, otherBinary, empty, otherEmpty, failed });
+        reply(firstOwner, { binary, empty, failed }, { { binary, bytes }, { empty, TString() } }, { { failed, "entry-not-found" } });
+        reply(secondOwner, { otherBinary, otherEmpty }, { { otherBinary, bytes }, { otherEmpty, TString() } }, {});
         wait(fetched);
         UNIT_ASSERT_VALUES_EQUAL(tabletRequests.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(fetched->Objects.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(fetched->Objects.size(), 4);
         UNIT_ASSERT_VALUES_EQUAL(*fetched->Objects.at(binary), bytes);
+        UNIT_ASSERT(fetched->Objects.at(binary) == fetched->Objects.at(otherBinary));
         UNIT_ASSERT(fetched->Objects.at(empty)->empty());
+        UNIT_ASSERT(fetched->Objects.at(empty) == fetched->Objects.at(otherEmpty));
         UNIT_ASSERT(fetched->Removed.empty());
         UNIT_ASSERT_VALUES_EQUAL(fetched->Errors.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(fetched->Errors.at(failed), "entry-not-found");
 
-        const auto cached = ask({ binary, empty });
+        const auto cached = ask({ binary, otherBinary, empty, otherEmpty });
         wait(cached);
         UNIT_ASSERT_VALUES_EQUAL(tabletRequests.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(cached->Objects.size(), 2);
-        UNIT_ASSERT(cached->Objects.at(binary) == fetched->Objects.at(binary));
-        UNIT_ASSERT(cached->Objects.at(empty) == fetched->Objects.at(empty));
+        UNIT_ASSERT_VALUES_EQUAL(cached->Objects.size(), 4);
+        for (const auto& address : { binary, otherBinary, empty, otherEmpty }) {
+            UNIT_ASSERT(cached->Objects.at(address) == fetched->Objects.at(address));
+        }
         UNIT_ASSERT(cached->Removed.empty());
         UNIT_ASSERT(cached->Errors.empty());
 
@@ -308,6 +318,32 @@ Y_UNIT_TEST_SUITE(TActorAccessorsManagerTests) {
         UNIT_ASSERT_VALUES_EQUAL(*retried->Objects.at(failed), "registered");
         UNIT_ASSERT(retried->Removed.empty());
         UNIT_ASSERT(retried->Errors.empty());
+
+        const auto interrupted = ask({ late });
+        auto lateRequest = takeRequest(secondOwner, { late });
+        runtime.RunCall([&] {
+            TGeneralCache::KillSource(secondOwner);
+            return true;
+        });
+        wait(interrupted);
+        UNIT_ASSERT(interrupted->Objects.empty());
+        UNIT_ASSERT(interrupted->Removed.empty());
+        UNIT_ASSERT_VALUES_EQUAL(interrupted->Errors.size(), 1);
+        UNIT_ASSERT(interrupted->Errors.contains(late));
+
+        const auto lateHit = std::make_shared<TTestDictionaryCallback>();
+        runtime.RunCall([&] {
+            lateRequest->Get()->GetCallback()->OnFetched({ { late, bytes } }, {});
+            lateRequest.Reset();
+            TDictionaryCache::AskObjects(TPortionsMetadataCachePolicy::DefaultConsumer(), { late }, lateHit);
+            return true;
+        });
+        wait(lateHit);
+        UNIT_ASSERT_VALUES_EQUAL(tabletRequests.size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(lateHit->Objects.size(), 1);
+        UNIT_ASSERT(lateHit->Objects.at(late) == fetched->Objects.at(binary));
+        UNIT_ASSERT(lateHit->Removed.empty());
+        UNIT_ASSERT(lateHit->Errors.empty());
     }
 
     Y_UNIT_TEST(AskDataHandlesNonEmptyRemovedAddresses) {

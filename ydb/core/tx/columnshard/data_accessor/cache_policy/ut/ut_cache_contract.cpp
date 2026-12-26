@@ -1,4 +1,6 @@
-#include <ydb/core/tx/columnshard/data_accessor/cache_policy/policy.h>
+#include <ydb/core/tx/columnshard/data_accessor/cache_policy/dictionary.h>
+
+#include <ydb/library/actors/testlib/test_runtime.h>
 
 #include <library/cpp/cache/cache.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -85,51 +87,69 @@ Y_UNIT_TEST_SUITE(TAccessorCacheContract) {
         const TObject accessor(portion);
         UNIT_ASSERT(accessor.IsPortion() && !accessor.IsDictionaryEntry());
         UNIT_ASSERT(accessor.GetPortionAccessorVerified() == portion);
-        for (const TString& bytes : { TString(), TString("\0a\xff", 3) }) {
-            const auto value = std::make_shared<const TString>(bytes);
-            const TObject original(value);
-            const TObject copy = original;
-            UNIT_ASSERT(copy.IsDictionaryEntry() && !copy.IsPortion());
-            UNIT_ASSERT(copy.GetDictionaryValueVerified() == value);
-            UNIT_ASSERT_VALUES_EQUAL(*copy.GetDictionaryValueVerified(), bytes);
-        }
+        NActors::TTestActorRuntimeBase runtime;
+        runtime.Initialize();
+        runtime.RunCall([&] {
+            const auto interner = std::make_shared<TDictionaryStringInterner>(NActors::TActivationContext::AsActorContext().SelfID);
+            for (const TString& bytes : { TString(), TString("\0a\xff", 3) }) {
+                const TObject original(bytes, interner);
+                const TObject copy = original;
+                UNIT_ASSERT(copy.IsDictionaryEntry() && !copy.IsPortion());
+                const auto value = copy.InternDictionaryValue();
+                UNIT_ASSERT(original.InternDictionaryValue() == value);
+                UNIT_ASSERT_VALUES_EQUAL(*value, bytes);
+            }
+            return true;
+        });
     }
 
     Y_UNIT_TEST(WeightedCacheEvictsEntriesAndResultsKeepPayloadAlive) {
-        const NActors::TActorId owner(3, 400);
-        const auto portion = std::make_shared<TPortionDataAccessor>(TPortionDataAccessor::BuildEmpty());
-        const TString bytes("\0a\xff", 3);
-        const ui64 portionSize = TObject(portion).GetMemorySize();
-        const ui64 dictionarySize = TObject(std::make_shared<const TString>(bytes)).GetMemorySize();
-        UNIT_ASSERT(portionSize > 0);
-        UNIT_ASSERT(dictionarySize > bytes.size());
-        std::weak_ptr<const TString> firstLifetime;
-        std::weak_ptr<const TString> secondLifetime;
-        {
-            TLRUCache<TAddress, TObject, TNoopDelete, TMemorySize> cache(portionSize + dictionarySize);
-            UNIT_ASSERT(cache.Insert(Portion(owner), TObject(portion)));
-            auto first = std::make_shared<const TString>(bytes);
-            firstLifetime = first;
-            UNIT_ASSERT(cache.Insert(Dictionary(owner), TObject(std::move(first))));
-            UNIT_ASSERT_VALUES_EQUAL(cache.TotalSize(), portionSize + dictionarySize);
-            const auto heldResult = cache.Find(Dictionary(owner)).Value();
-            UNIT_ASSERT(cache.Find(Portion(owner)) != cache.End());
-            auto second = std::make_shared<const TString>(bytes);
-            secondLifetime = second;
-            UNIT_ASSERT(cache.Insert(Dictionary(owner, 10, 3, 7, 21), TObject(std::move(second))));
-            UNIT_ASSERT(cache.Find(Dictionary(owner)) == cache.End());
-            UNIT_ASSERT(cache.Find(Portion(owner)) != cache.End());
-            UNIT_ASSERT_VALUES_EQUAL(cache.Size(), 2);
-            UNIT_ASSERT_VALUES_EQUAL(cache.TotalSize(), portionSize + dictionarySize);
-            UNIT_ASSERT(!firstLifetime.expired());
-            cache.Clear();
-            UNIT_ASSERT_VALUES_EQUAL(cache.TotalSize(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(cache.Size(), 0);
-            UNIT_ASSERT(secondLifetime.expired());
-            UNIT_ASSERT(!firstLifetime.expired());
-            UNIT_ASSERT_VALUES_EQUAL(*heldResult.GetDictionaryValueVerified(), bytes);
-        }
-        UNIT_ASSERT(firstLifetime.expired());
+        NActors::TTestActorRuntimeBase runtime;
+        runtime.Initialize();
+        std::weak_ptr<const TString> lifetime;
+        runtime.RunCall([&] {
+            const NActors::TActorId owner(3, 400);
+            const auto interner = std::make_shared<TDictionaryStringInterner>(NActors::TActivationContext::AsActorContext().SelfID);
+            const auto portion = std::make_shared<TPortionDataAccessor>(TPortionDataAccessor::BuildEmpty());
+            const TString bytes(128, 'x');
+            TString reserved = bytes;
+            reserved.reserve(4096);
+            TObject first(bytes, interner);
+            TObject second(std::move(reserved), interner);
+            const ui64 portionSize = TObject(portion).GetMemorySize();
+            const ui64 firstSize = first.GetMemorySize();
+            const ui64 secondSize = second.GetMemorySize();
+            UNIT_ASSERT(portionSize > 0);
+            UNIT_ASSERT(firstSize > bytes.size());
+            UNIT_ASSERT(secondSize > firstSize);
+            {
+                TLRUCache<TAddress, TObject, TNoopDelete, TMemorySize> cache(portionSize + secondSize);
+                UNIT_ASSERT(cache.Insert(Portion(owner), TObject(portion)));
+                UNIT_ASSERT(cache.Insert(Dictionary(owner), std::move(first)));
+                UNIT_ASSERT_VALUES_EQUAL(cache.TotalSize(), portionSize + firstSize);
+                const auto heldResult = cache.Find(Dictionary(owner)).Value();
+                lifetime = heldResult.InternDictionaryValue();
+                UNIT_ASSERT(second.InternDictionaryValue() == heldResult.InternDictionaryValue());
+                UNIT_ASSERT_VALUES_EQUAL(heldResult.GetMemorySize(), firstSize);
+                UNIT_ASSERT_VALUES_EQUAL(second.GetMemorySize(), secondSize);
+                UNIT_ASSERT_VALUES_EQUAL(cache.TotalSize(), portionSize + firstSize);
+                UNIT_ASSERT(cache.Find(Portion(owner)) != cache.End());
+                UNIT_ASSERT(cache.Insert(Dictionary(owner, 10, 3, 7, 21), std::move(second)));
+                UNIT_ASSERT(cache.Find(Dictionary(owner)) == cache.End());
+                UNIT_ASSERT(cache.Find(Portion(owner)) != cache.End());
+                UNIT_ASSERT_VALUES_EQUAL(cache.Size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(cache.TotalSize(), portionSize + secondSize);
+                UNIT_ASSERT(!lifetime.expired());
+                cache.Clear();
+                UNIT_ASSERT_VALUES_EQUAL(cache.TotalSize(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(cache.Size(), 0);
+                UNIT_ASSERT(!lifetime.expired());
+                UNIT_ASSERT_VALUES_EQUAL(*heldResult.InternDictionaryValue(), bytes);
+            }
+            UNIT_ASSERT(lifetime.expired());
+            return true;
+        });
+        UNIT_ASSERT(lifetime.expired());
     }
 }
 

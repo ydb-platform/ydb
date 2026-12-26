@@ -75,19 +75,22 @@ public:
     TString Debug() const;
 };
 
+class TDictionaryStringInterner;
+
 class TAccessorCacheObject {
 private:
-    std::variant<std::shared_ptr<TPortionDataAccessor>, std::shared_ptr<const TString>> Data;
+    class TDictionaryEntry;
+    std::variant<std::shared_ptr<TPortionDataAccessor>, std::shared_ptr<TDictionaryEntry>> Data;
 
 public:
     explicit TAccessorCacheObject(std::shared_ptr<TPortionDataAccessor> accessor);
-    explicit TAccessorCacheObject(std::shared_ptr<const TString> value);
+    TAccessorCacheObject(TString value, std::shared_ptr<TDictionaryStringInterner> interner);
 
     bool IsPortion() const;
     bool IsDictionaryEntry() const;
 
     const std::shared_ptr<TPortionDataAccessor>& GetPortionAccessorVerified() const;
-    const std::shared_ptr<const TString>& GetDictionaryValueVerified() const;
+    std::shared_ptr<const TString> InternDictionaryValue() const;
     ui64 GetMemorySize() const;
 };
 

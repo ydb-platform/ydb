@@ -48,7 +48,7 @@ public:
 
 struct TResponse {
     NActors::TActorId Owner;
-    THashMap<TCacheAddress, TCacheObject> Values;
+    THashMap<TCacheAddress, TPolicy::TObject> Values;
     THashSet<TCacheAddress> Removed;
     THashMap<TCacheAddress, TString> Errors;
 };
@@ -66,7 +66,11 @@ private:
     }
 
     void Handle(TEvResponse::TPtr& ev) {
-        Responses->push_back({ ev->Get()->GetSourceId(), ev->Get()->ExtractObjects(), ev->Get()->ExtractRemoved(), ev->Get()->ExtractErrors() });
+        THashMap<TCacheAddress, TPolicy::TObject> values;
+        for (const auto& [address, object] : ev->Get()->ExtractObjects()) {
+            values.emplace(address, object.InternDictionaryValue());
+        }
+        Responses->push_back({ ev->Get()->GetSourceId(), std::move(values), ev->Get()->ExtractRemoved(), ev->Get()->ExtractErrors() });
     }
 
     void Handle(NActors::TEvents::TEvPing::TPtr& ev) {
@@ -190,19 +194,18 @@ Y_UNIT_TEST_SUITE(TDictionaryEntriesCacheProtocol) {
         callback->Aborted = false;
         UNIT_ASSERT(!forwarded->IsAborted());
 
-        const auto bytes = std::make_shared<const TString>("\0a\xff", 3);
-        const auto emptyValue = std::make_shared<const TString>();
         harness.Run([&] {
+            const auto interner = std::make_shared<TDictionaryStringInterner>(NActors::TActivationContext::AsActorContext().SelfID);
+            const TCacheObject binaryObject(TString("\0a\xff", 3), interner);
             THashMap<TCacheAddress, TCacheObject> objects;
-            objects.emplace(TCacheAddress(binary), TCacheObject(bytes));
-            objects.emplace(TCacheAddress(empty), TCacheObject(emptyValue));
+            objects.emplace(TCacheAddress(binary), binaryObject);
+            objects.emplace(TCacheAddress(empty), TCacheObject(TString(), interner));
             forwarded->OnResultReady(std::move(objects), { TCacheAddress(removed) }, { { { TCacheAddress(failed), "lookup-failed" } } });
+            UNIT_ASSERT(callback->Values.at(binary) == binaryObject.InternDictionaryValue());
         });
         UNIT_ASSERT_VALUES_EQUAL(callback->Calls, 1);
         UNIT_ASSERT_VALUES_EQUAL(callback->Values.size(), 2);
-        UNIT_ASSERT(callback->Values.at(binary) == bytes);
         UNIT_ASSERT_VALUES_EQUAL(*callback->Values.at(binary), TString("\0a\xff", 3));
-        UNIT_ASSERT(callback->Values.at(empty) == emptyValue);
         UNIT_ASSERT(callback->Values.at(empty)->empty());
         UNIT_ASSERT_VALUES_EQUAL(callback->Removed.size(), 1);
         UNIT_ASSERT(callback->Removed.contains(removed));
@@ -218,10 +221,10 @@ Y_UNIT_TEST_SUITE(TDictionaryEntriesCacheProtocol) {
         const auto removed = MakeAddress(owner, 3);
         const auto failed = MakeAddress(owner, 4);
         const TString bytes("\0a\xff", 3);
-        const auto value = std::make_shared<const TString>(bytes);
+        const auto interner = std::make_shared<TDictionaryStringInterner>(harness.Cache);
         THashMap<TCacheAddress, TCacheObject> objects;
-        objects.emplace(TCacheAddress(binary), TCacheObject(value));
-        objects.emplace(TCacheAddress(empty), TCacheObject(std::make_shared<const TString>()));
+        objects.emplace(TCacheAddress(binary), TCacheObject(bytes, interner));
+        objects.emplace(TCacheAddress(empty), TCacheObject(TString(), interner));
         harness.Run([&, objects = std::move(objects)]() mutable {
             harness.Processor->OnReceiveData(
                 owner, std::move(objects), { TCacheAddress(removed) }, { { TCacheAddress(failed), "source-error" } });
@@ -230,9 +233,8 @@ Y_UNIT_TEST_SUITE(TDictionaryEntriesCacheProtocol) {
         const auto& response = harness.Responses->front();
         UNIT_ASSERT(response.Owner == owner);
         UNIT_ASSERT_VALUES_EQUAL(response.Values.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(*response.Values.at(TCacheAddress(binary)).GetDictionaryValueVerified(), bytes);
-        UNIT_ASSERT(response.Values.at(TCacheAddress(binary)).GetDictionaryValueVerified() == value);
-        UNIT_ASSERT(response.Values.at(TCacheAddress(empty)).GetDictionaryValueVerified()->empty());
+        UNIT_ASSERT_VALUES_EQUAL(*response.Values.at(TCacheAddress(binary)), bytes);
+        UNIT_ASSERT(response.Values.at(TCacheAddress(empty))->empty());
         UNIT_ASSERT_VALUES_EQUAL(response.Removed.size(), 1);
         UNIT_ASSERT(response.Removed.contains(TCacheAddress(removed)));
         UNIT_ASSERT_VALUES_EQUAL(response.Errors.size(), 1);
@@ -268,6 +270,8 @@ Y_UNIT_TEST_SUITE(TDictionaryEntriesCacheProtocol) {
         UNIT_ASSERT_VALUES_EQUAL(harness.Responses->size(), 2);
         UNIT_ASSERT(harness.Responses->at(0).Owner == firstOwner);
         UNIT_ASSERT(harness.Responses->at(1).Owner == secondOwner);
+        UNIT_ASSERT(harness.Responses->at(0).Values.at(TCacheAddress(first)) == harness.Responses->at(1).Values.at(TCacheAddress(third)));
+        UNIT_ASSERT(harness.Responses->at(0).Values.at(TCacheAddress(second)) == harness.Responses->at(1).Values.at(TCacheAddress(fourth)));
     }
 
     Y_UNIT_TEST(MixedRequestsKeepTypedTabletCallbacksIndependent) {
@@ -331,8 +335,8 @@ Y_UNIT_TEST_SUITE(TDictionaryEntriesCacheProtocol) {
         const auto& response = harness.Responses->front();
         UNIT_ASSERT(response.Owner == owner);
         UNIT_ASSERT_VALUES_EQUAL(response.Values.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(*response.Values.at(TCacheAddress(binary)).GetDictionaryValueVerified(), bytes);
-        UNIT_ASSERT(response.Values.at(TCacheAddress(empty)).GetDictionaryValueVerified()->empty());
+        UNIT_ASSERT_VALUES_EQUAL(*response.Values.at(TCacheAddress(binary)), bytes);
+        UNIT_ASSERT(response.Values.at(TCacheAddress(empty))->empty());
         UNIT_ASSERT(response.Removed.empty());
         UNIT_ASSERT_VALUES_EQUAL(response.Errors.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(response.Errors.at(TCacheAddress(failed)), "entry-not-found");
@@ -351,7 +355,7 @@ Y_UNIT_TEST_SUITE(TDictionaryEntriesCacheProtocol) {
         const auto& partial = harness.Responses->at(0);
         UNIT_ASSERT(partial.Owner == owner);
         UNIT_ASSERT_VALUES_EQUAL(partial.Values.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(*partial.Values.at(TCacheAddress(loaded)).GetDictionaryValueVerified(), "value");
+        UNIT_ASSERT_VALUES_EQUAL(*partial.Values.at(TCacheAddress(loaded)), "value");
         UNIT_ASSERT_VALUES_EQUAL(partial.Errors.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(partial.Errors.at(TCacheAddress(failed)), "lookup-failed");
         UNIT_ASSERT(partial.Removed.empty());

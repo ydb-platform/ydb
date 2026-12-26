@@ -1,5 +1,25 @@
 #include "dictionary.h"
 
+namespace NKikimr::NOlap::NGeneralCache {
+
+TDictionaryStringInterner::TDictionaryStringInterner(const NActors::TActorId& ownerActorId)
+    : OwnerActorId(ownerActorId)
+{
+    YDB_LOG_VERIFY(!!OwnerActorId);
+}
+
+void TDictionaryStringInterner::VerifyActorContext() const {
+    YDB_LOG_VERIFY(NActors::TlsActivationContext);
+    YDB_LOG_VERIFY(NActors::TActorContext::AsActorContext().SelfID == OwnerActorId);
+}
+
+std::shared_ptr<const TString> TDictionaryStringInterner::Intern(const TString& value) {
+    VerifyActorContext();
+    return Pool.Intern(value);
+}
+
+}   // namespace NKikimr::NOlap::NGeneralCache
+
 namespace NKikimr::NOlap::NDataAccessorControl {
 
 void TDictionaryCache::AskObjects(const EConsumer consumer, THashSet<TAddress>&& addresses, std::shared_ptr<ICallback>&& callback) {
@@ -15,7 +35,7 @@ void TDictionaryCache::AskObjects(const EConsumer consumer, THashSet<TAddress>&&
             NKikimr::NGeneralCache::NPublic::TErrorAddresses<NGeneralCache::TPortionsMetadataCachePolicy>&& errors) override {
             THashMap<TDictionaryCache::TAddress, TDictionaryCache::TObject> dictionaryObjects;
             for (const auto& [address, object] : objects) {
-                dictionaryObjects.emplace(address.GetDictionaryEntryAddressVerified(), object.GetDictionaryValueVerified());
+                dictionaryObjects.emplace(address.GetDictionaryEntryAddressVerified(), object.InternDictionaryValue());
             }
             THashSet<TDictionaryCache::TAddress> dictionaryRemoved;
             for (const auto& address : removed) {

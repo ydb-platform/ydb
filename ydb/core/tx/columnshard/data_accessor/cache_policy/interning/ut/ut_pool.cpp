@@ -26,6 +26,21 @@ Y_UNIT_TEST_SUITE(TDictionaryStringPoolTests) {
         UNIT_ASSERT_VALUES_EQUAL(*pool.Intern(embedded), embedded);
     }
 
+    Y_UNIT_TEST(CanonicalValueDoesNotRetainSourceCapacity) {
+        TDictionaryStringPool pool;
+        const TString bytes("dictionary\0path", 15);
+        TString source(bytes);
+        source.reserve(1024 * 1024);
+        const size_t sourceCapacity = source.capacity();
+        const auto first = pool.Intern(source);
+        const auto same = pool.Intern(bytes);
+        UNIT_ASSERT(first == same);
+        UNIT_ASSERT_VALUES_EQUAL(*first, bytes);
+        UNIT_ASSERT(first->capacity() < sourceCapacity);
+        UNIT_ASSERT_VALUES_EQUAL(source, bytes);
+        UNIT_ASSERT_VALUES_EQUAL(source.capacity(), sourceCapacity);
+    }
+
     Y_UNIT_TEST(ExpiredEntriesAreCleanedWithoutKeepingValuesAlive) {
         TDictionaryStringPool pool;
         auto live = pool.Intern("live");

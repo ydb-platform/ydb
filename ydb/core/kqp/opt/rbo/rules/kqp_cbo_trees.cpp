@@ -432,6 +432,16 @@ TIntrusivePtr<IOperator> ConvertOptimizedTree(
             joinKeys.Add({leftKey, rightKey, join->LeftJoinKeys[i].EqualNulls});
         }
 
+        // Build the selected preparation only on the winner. Group by the
+        // complete ON key, including keys restored by AddMissingConditions.
+        if (join->Preparation == EJoinPreparation::DistinctRightKeys) {
+            TOrderedIUs<> keys(joinKeys.Right().begin(), joinKeys.Right().end());
+            auto distinct = MakeIntrusive<TOpAggregate>(std::move(rightArg), TAggregationIUs{}, std::move(keys),
+                                                       EOpPhase::Undefined, /*distinctAll=*/false, pos);
+            distinct->DistinctJoinKeyStats = NOpt::EstimateDistinctJoinKeys(
+                join->RightArg->Stats, join->RightJoinKeys.front().AttributeName);
+            rightArg = std::move(distinct);
+        }
         auto joinKind = ConvertToJoinString(join->JoinType);
 
         auto res = MakeIntrusive<TOpJoin>(leftArg, rightArg, pos, joinKind, joinKeys);

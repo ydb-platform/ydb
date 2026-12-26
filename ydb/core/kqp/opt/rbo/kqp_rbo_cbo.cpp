@@ -2,6 +2,9 @@
 #include "kqp_rbo_lookup_join.h"
 #include "kqp_rbo_utils.h"
 #include <ydb/core/kqp/opt/rbo/copy_logical_subtree.h>
+#include <yql/essentials/public/udf/udf_data_type.h>
+
+#include <cmath>
 
 namespace {
 
@@ -103,7 +106,7 @@ bool IsSharedRelNode(const std::shared_ptr<IBaseOptimizerNode>& node) {
 }
 
 // The key of the lookup cost of a target: the right join keys name the right relation and its columns
-TString MakeLookupCostKey(const TVector<TJoinColumn>& rightJoinKeys, EJoinKind joinKind) {
+TString MakeLookupCostKey(const TJoinKeyList& rightJoinKeys, EJoinKind joinKind) {
     TVector<TString> keys;
     keys.reserve(rightJoinKeys.size());
 
@@ -121,7 +124,7 @@ TString MakeLookupCostKey(const TVector<TJoinColumn>& rightJoinKeys, EJoinKind j
 }
 
 // costPerLeftRow is set when the target is chosen by cost
-bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& node, const TVector<TJoinColumn>& joinColumns, EJoinKind joinKind,
+bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& node, const TJoinKeyList& joinColumns, EJoinKind joinKind,
     const NOpt::TRBOProviderContext& ctx, const TColumnLineage& lineage, std::optional<double>& costPerLeftRow) {
     auto rel = std::static_pointer_cast<TRBORelOptimizerNode>(node);
 
@@ -233,8 +236,8 @@ bool IsLookupJoinApplicableDetailed(const std::shared_ptr<TRelOptimizerNode>& no
 
 bool IsLookupJoinApplicable(std::shared_ptr<IBaseOptimizerNode> left,
     std::shared_ptr<IBaseOptimizerNode> right,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
+    const TJoinKeyList& leftJoinKeys,
+    const TJoinKeyList& rightJoinKeys,
     EJoinKind joinKind,
     NOpt::TRBOProviderContext& ctx,
     const TColumnLineage& lineage,
@@ -278,8 +281,8 @@ namespace {
 
 // The rewrite rule builds a lookup join only of these kinds, over keys without IS NOT DISTINCT FROM, and only for data
 // and generic queries with stream lookup joins. A lookup join the CBO chose otherwise would run as a shuffle join.
-bool IsLookupJoinRewritable(const TKqpOptimizeContext& kqpCtx, const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys, EJoinKind joinKind) {
+bool IsLookupJoinRewritable(const TKqpOptimizeContext& kqpCtx, const TJoinKeyList& leftJoinKeys,
+    const TJoinKeyList& rightJoinKeys, EJoinKind joinKind) {
     if (joinKind != EJoinKind::InnerJoin && joinKind != EJoinKind::LeftJoin && joinKind != EJoinKind::LeftSemi
         && joinKind != EJoinKind::LeftOnly) {
         return false;
@@ -299,8 +302,8 @@ bool IsLookupJoinRewritable(const TKqpOptimizeContext& kqpCtx, const TVector<TJo
 
 bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerNode>& left,
     const std::shared_ptr<IBaseOptimizerNode>& right,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
+    const TJoinKeyList& leftJoinKeys,
+    const TJoinKeyList& rightJoinKeys,
     EJoinAlgoType joinAlgo,
     EJoinKind joinKind) {
 
@@ -334,8 +337,7 @@ bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
         }
         */
         case EJoinAlgoType::MapJoin: {
-            bool result = joinKind != EJoinKind::OuterJoin && joinKind != EJoinKind::Exclusion && right->Stats.ByteSize < CONSTS_MAPJOIN_MAX_RIGHT_BYTES;
-            return result;
+            return CanBroadcast(joinKind, right->Stats.ByteSize);
         } case EJoinAlgoType::GraceJoin: {
             return true;
         } case EJoinAlgoType::ReverseBlockJoin: {
@@ -346,11 +348,66 @@ bool TRBOProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerN
     }
 }
 
+TConstArrayRef<TJoinImplementation> TRBOProviderContext::AdditionalJoinImplementations(EJoinKind kind) const {
+    // Semi and anti joins observe only the existence of a match. CBO trees
+    // contain equi-joins, so the complete right key determines that match.
+    static constexpr TJoinImplementation distinct[] = {{EJoinAlgoType::MapJoin, EJoinPreparation::DistinctRightKeys}};
+    if (kind == LeftSemi || kind == LeftOnly) {
+        return distinct;
+    }
+    return {};
+}
+
+std::optional<TRBOStatistics> EstimateDistinctJoinKeys(const TOptimizerStatistics& input, const TString& key) {
+    if (!input.ColumnStatistics || input.ByteSize <= 0.) {
+        return std::nullopt;
+    }
+    const auto* column = input.ColumnStatistics->Data.FindPtr(key);
+    const auto ndv = column ? column->GetDistinctCount() : std::nullopt;
+    if (!ndv || *ndv <= 0.) {
+        return std::nullopt;
+    }
+    const double rows = std::ceil(*ndv) + 1; // Allow a group for NULL.
+    if (rows >= input.Nrows) {
+        return std::nullopt;
+    }
+
+    // The broadcast carries only the key. Its fixed width is independent of
+    // compression and discarded payload. For variable keys use the input row.
+    const auto slot = NYql::NUdf::FindDataSlot(column->Type);
+    const auto width = slot ? NYql::NUdf::GetDataTypeInfo(*slot).FixedSize : 0;
+    const double bytes = rows * (width ? width : input.ByteSize / input.Nrows);
+    return TRBOStatistics{.ERows = rows, .EBytes = bytes, .Selectivity = input.Selectivity};
+}
+
+void TRBOProviderContext::WithPreparedInputs(TJoinImplementation impl, EJoinKind kind, TJoinInput left,
+                                             TJoinInput right, TVisitInputs visit) const {
+    Y_ASSERT(impl.Preparation == EJoinPreparation::DistinctRightKeys && impl.Algo == EJoinAlgoType::MapJoin);
+    // A single-column distinct count cannot predict the number of tuples.
+    if (right.Keys.size() != 1) {
+        return;
+    }
+    const auto& input = right.Plan.Stats;
+    const auto& key = right.Keys[0].AttributeName;
+    if (input.KeyColumns && input.KeyColumns->Data.size() == 1 && input.KeyColumns->Data.front() == key) {
+        return;
+    }
+    const auto keys = EstimateDistinctJoinKeys(input, key);
+    if (!keys || !CanBroadcast(kind, keys->EBytes)) {
+        return;
+    }
+    auto distinct = input;
+    distinct.Cost += ComputeDistinctRightKeysCost(input.Nrows, input.ByteSize);
+    distinct.Nrows = keys->ERows;
+    distinct.ByteSize = keys->EBytes;
+    visit(left.Plan.Stats, distinct);
+}
+
 TOptimizerStatistics TRBOProviderContext::ComputeJoinStats(
     const TOptimizerStatistics& leftStats,
     const TOptimizerStatistics& rightStats,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
+    const TJoinKeyList& leftJoinKeys,
+    const TJoinKeyList& rightJoinKeys,
     EJoinAlgoType joinAlgo,
     EJoinKind joinKind,
     TCardinalityHints::TCardinalityHint* maybeHint) const {

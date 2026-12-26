@@ -7,6 +7,7 @@ Run directory (YDBD_MOCK_RUN_DIR, default ~/ydbd_mock_work/run):
     cluster.json        how to respawn an instance
     macros.json         faults set by macros, cleared by `heal`
     pids/<encoded pile>.pid
+    pids/<encoded pile>.restore    PID awaiting macro restoration after revive
     state/<encoded pile>/replica.json
     logs/<encoded pile>.log             instance stdout and stderr
     logs/<encoded pile>.events.jsonl    event log, survives a kill
@@ -105,7 +106,7 @@ def command_line(pid: int) -> str:
                               capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return ""
-    return done.stdout.strip()
+    return done.stdout.strip() if done.returncode == 0 else ""
 
 
 class Cluster:
@@ -145,7 +146,7 @@ class Cluster:
         except (OSError, ValueError):
             return None
 
-    def alive(self, pile: str) -> bool:
+    def alive(self, pile: str, *, require_identity: bool = False) -> bool:
         """The pid file names a running process that really is this pile of this cluster.
 
         A pid file outlives its process (a reboot, a SIGKILL of the whole group): the pid may belong to
@@ -154,13 +155,25 @@ class Cluster:
         pid = self.pid(pile)
         if pid is None or not pid_alive(pid):
             return False
-        argv = command_line(pid) + " "
+        command = command_line(pid)
+        if require_identity and not command:
+            raise SupervisorError("cannot identify process %d for %s; retry revive" % (pid, pile))
+        argv = command + " "
         prefix = "--topology %s --pile" % self.path("topology.yaml")
         return (prefix + "=%s " % pile) in argv or (bool(pile) and (prefix + " %s " % pile) in argv)
 
     def _config(self) -> dict:
         with open(self.path("cluster.json")) as f:
             return json.load(f)
+
+    def restore_path(self, pile: str) -> str:
+        return self.path("pids", self.topology.pile_file_name(pile) + ".restore")
+
+    def clear_restore(self, pile: str) -> None:
+        try:
+            os.unlink(self.restore_path(pile))
+        except FileNotFoundError:
+            pass
 
     def spawn(self, pile: str, truncate_logs: bool = False) -> subprocess.Popen:
         config = self._config()
@@ -194,7 +207,7 @@ class Cluster:
         return proc
 
     def wait_responsive(self, piles: typing.Sequence[str], procs: typing.Dict[str, subprocess.Popen],
-                        timeout: float = 20.0) -> None:
+                        timeout: float = 20.0, *, expected_pids: typing.Optional[typing.Dict[str, int]] = None) -> None:
         deadline = time.monotonic() + timeout
         pending = list(piles)
         while pending and time.monotonic() < deadline:
@@ -206,7 +219,8 @@ class Cluster:
                 try:
                     state = self.request(pile, "GET", "/state", timeout=1.0)
                     # an answer from somebody else's process on our port does not count
-                    if proc is None or state.get("pid") == proc.pid:
+                    expected = proc.pid if proc is not None else (expected_pids or {}).get(pile)
+                    if expected is None or state.get("pid") == expected:
                         pending.remove(pile)
                 except SupervisorError:
                     pass
@@ -285,9 +299,10 @@ class Cluster:
         try:
             with open(self.path("macros.json")) as f:
                 macros = json.load(f)
-        except FileNotFoundError:
-            return []
         except (OSError, ValueError) as e:
+            # A configured cluster always has a journal, even when no faults are active.
+            if isinstance(e, FileNotFoundError) and not os.path.exists(self.path("cluster.json")):
+                return []
             raise SupervisorError("cannot read macros.json: %s" % e) from e
 
         # Validate the entire undo log before heal changes any links or faults.
@@ -437,6 +452,10 @@ def _start_cluster(cluster: Cluster, args, topology: Topology) -> int:
     try:
         for name in topology.pile_names:
             procs[name] = cluster.spawn(name, truncate_logs=True)
+            try:
+                cluster.clear_restore(name)
+            except OSError as e:
+                raise SupervisorError("cannot clear pending restore for %s: %s" % (name, e)) from e
         cluster.wait_responsive(topology.pile_names, procs)
         _print({
             "ready": True,
@@ -614,15 +633,53 @@ def revive_pile(cluster: Cluster, pile: str) -> None:
 
 
 def _revive_locked(cluster: Cluster, pile: str) -> None:
-    if cluster.alive(pile):
+    progress = _MutationReport("revive", [pile])
+
+    def clear_pending() -> None:
+        progress.step("clear_restore", pile, lambda: cluster.clear_restore(pile))
+
+    def read_pending() -> typing.Optional[int]:
+        try:
+            with open(cluster.restore_path(pile)) as f:
+                return int(f.read())
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as e:
+            raise SupervisorError("cannot read pending restore for %s: %s" % (pile, e)) from e
+
+    if cluster.alive(pile, require_identity=True):
         pid = cluster.pid(pile)
         _signal(pid, signal.SIGCONT)
-        return
-    # A failed journal read must not leave a live process that a retry would only resume.
-    macros = cluster._macros()
-    proc = cluster.spawn(pile)
-    cluster.wait_responsive([pile], {pile: proc})
-    _reapply_macros(cluster, pile, macros)
+        pending = progress.step("read_restore", pile, read_pending)
+        if pending is None:
+            return
+        if pending != pid:
+            clear_pending()
+            return
+        progress.step("wait_responsive", pile,
+                      lambda: cluster.wait_responsive([pile], {}, expected_pids={pile: pending}))
+        macros = progress.step("read_macros", pile, cluster._macros)
+    else:
+        # Validate the journal before starting a new process.
+        macros = cluster._macros()
+        # A failed launch can leave the previous instance and its pending restore intact.
+        try:
+            proc = cluster.spawn(pile)
+        except OSError as e:
+            raise SupervisorError("cannot start %s: %s" % (pile, e)) from e
+        # A retry can run in a separate CLI invocation after either step below fails.
+        try:
+            with open(cluster.restore_path(pile), "w") as f:
+                f.write("%d\n" % proc.pid)
+        except OSError as e:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            _remove_pid_file(cluster, pile)
+            raise SupervisorError("cannot record pending restore for %s: %s" % (pile, e)) from e
+        cluster.wait_responsive([pile], {pile: proc})
+    progress.step("restore", pile, lambda: _reapply_macros(cluster, pile, macros))
+    clear_pending()
 
 
 def _reapply_macros(cluster: Cluster, pile: str, macros: typing.List[dict]) -> None:
@@ -760,6 +817,12 @@ def cmd_partition(cluster: Cluster, args) -> int:
     return 0
 
 
+def _clear_macros(cluster: Cluster, progress: _MutationReport) -> None:
+    progress.step("record", "supervisor", lambda: cluster._save_macros([]))
+    for pile in cluster.piles():
+        progress.step("clear_restore", pile, lambda: cluster.clear_restore(pile))
+
+
 @_serialize_macros
 def cmd_heal(cluster: Cluster, args) -> int:
     macros = cluster._macros()
@@ -783,7 +846,7 @@ def cmd_heal(cluster: Cluster, args) -> int:
         raise PartialMutationError("could not heal every fault: %s" % "; ".join(errors), progress.data)
     # Keep the records until every undo succeeds, so a failed heal can be retried.
     # Dead processes have no faults left; forgetting their macros keeps revival healed.
-    progress.step("record", "supervisor", lambda: cluster._save_macros([]))
+    _clear_macros(cluster, progress)
     progress.step("scenario", "supervisor", lambda: _scenario(cluster, "heal", cluster.piles()[0]))
     return 0
 
@@ -891,7 +954,7 @@ def reset_cluster(cluster: Cluster) -> dict:
                 failure = PartialMutationError(message, progress.data)
     if failure is not None:
         raise failure
-    progress.step("record", "supervisor", lambda: cluster._save_macros([]))
+    _clear_macros(cluster, progress)
     progress.step("scenario", "supervisor", lambda: _scenario(cluster, "reset", piles[0], generation=new_generation))
     return {"reset": True, "generation": new_generation}
 

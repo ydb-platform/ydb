@@ -299,6 +299,202 @@ class SupervisorRegressionTest(unittest.TestCase):
             with open(os.path.join(run, "cluster.json")) as f:
                 self.assertEqual(f.read(), '{"sentinel": true}')
 
+    def test_revive_retries_failed_keeper_split_once_for_the_same_process(self):
+        with tempfile.TemporaryDirectory() as run:
+            topology = Topology(["pile1", "pile2"], 3)
+            topology.save(os.path.join(run, "topology.yaml"))
+            os.mkdir(os.path.join(run, "pids"))
+            cluster = supervisor.Cluster(run)
+            cluster.record_macro({"kind": "keeper_split", "pile": "pile1", "already": []})
+            proc = mock.Mock(pid=12345)
+
+            def spawn(pile):
+                with open(cluster.path("pids", topology.pile_file_name(pile) + ".pid"), "w") as f:
+                    f.write("%d\n" % proc.pid)
+                return proc
+
+            fault = mock.call("pile1", "POST", "/control", {"all": True, "op": "unavailable", "on": True})
+            request = mock.Mock(side_effect=[supervisor.SupervisorError("undelivered"), {}])
+            with mock.patch.object(supervisor.Cluster, "alive", side_effect=[False, True, True]), \
+                    mock.patch.object(supervisor.Cluster, "spawn", side_effect=spawn) as start, \
+                    mock.patch.object(supervisor.Cluster, "wait_responsive"), \
+                    mock.patch.object(supervisor.Cluster, "request", request), \
+                    mock.patch.object(supervisor, "_signal") as send_signal:
+                with self.assertRaisesRegex(supervisor.SupervisorError, "undelivered"):
+                    supervisor.revive_pile(cluster, "pile1")
+                self.assertEqual(request.call_args_list, [fault])
+
+                # Each CLI invocation loads a fresh supervisor from the same run directory.
+                supervisor.revive_pile(supervisor.Cluster(run), "pile1")
+                self.assertEqual(request.call_args_list, [fault, fault])
+                supervisor.revive_pile(supervisor.Cluster(run), "pile1")
+                self.assertEqual(request.call_args_list, [fault, fault])
+                start.assert_called_once_with("pile1")
+                self.assertEqual(send_signal.call_args_list, [mock.call(proc.pid, supervisor.signal.SIGCONT)] * 2)
+
+    def test_revive_preserves_pending_restore_on_journal_read_failure(self):
+        with tempfile.TemporaryDirectory() as run:
+            Topology(["pile1", "pile2"], 3).save(os.path.join(run, "topology.yaml"))
+            cluster = supervisor.Cluster(run)
+            os.mkdir(cluster.path("pids"))
+            with open(cluster.restore_path("pile1"), "w") as f:
+                f.write("12345")
+            cluster.record_macro({"kind": "keeper_split", "pile": "pile1", "already": []})
+            with mock.patch.object(cluster, "alive", return_value=True), mock.patch.object(
+                    cluster, "pid", return_value=12345), mock.patch.object(cluster, "wait_responsive"), mock.patch.object(
+                    cluster, "request") as request, mock.patch.object(supervisor, "_signal"):
+                with mock.patch.object(json, "load", side_effect=OSError("read failed")):
+                    with self.assertRaisesRegex(supervisor.SupervisorError, "read failed"):
+                        supervisor.revive_pile(cluster, "pile1")
+                request.assert_not_called()
+                self.assertTrue(os.path.exists(cluster.restore_path("pile1")))
+                supervisor.revive_pile(cluster, "pile1")
+                request.assert_called_once_with("pile1", "POST", "/control",
+                                                {"all": True, "op": "unavailable", "on": True})
+                self.assertFalse(os.path.exists(cluster.restore_path("pile1")))
+
+    def test_revive_keeps_pending_restore_when_replacement_fails(self):
+        with tempfile.TemporaryDirectory() as run:
+            Topology(["pile1", "pile2"], 3).save(os.path.join(run, "topology.yaml"))
+            cluster = supervisor.Cluster(run)
+            os.mkdir(cluster.path("pids"))
+            with open(cluster.restore_path("pile1"), "w") as f:
+                f.write("12345")
+            cluster.record_macro({"kind": "keeper_split", "pile": "pile1", "already": []})
+            with mock.patch.object(cluster, "alive", side_effect=[False, True]), mock.patch.object(
+                    cluster, "_config", return_value={"argv_prefix": ["mock"]}), mock.patch.object(
+                    supervisor.subprocess, "Popen", side_effect=BlockingIOError("try again")), mock.patch.object(
+                    cluster, "pid", return_value=12345), mock.patch.object(cluster, "wait_responsive"), mock.patch.object(
+                    cluster, "request") as request, mock.patch.object(supervisor, "_signal"):
+                with self.assertRaisesRegex(supervisor.SupervisorError, "try again"):
+                    supervisor.revive_pile(cluster, "pile1")
+                supervisor.revive_pile(cluster, "pile1")
+                request.assert_called_once_with("pile1", "POST", "/control",
+                                                {"all": True, "op": "unavailable", "on": True})
+
+    def test_revive_keeps_pid_and_restore_on_ps_timeout(self):
+        with tempfile.TemporaryDirectory() as run:
+            topology = Topology(["pile1", "pile2"], 3)
+            topology.save(os.path.join(run, "topology.yaml"))
+            cluster = supervisor.Cluster(run)
+            os.mkdir(cluster.path("pids"))
+            paths = (cluster.path("pids", topology.pile_file_name("pile1") + ".pid"), cluster.restore_path("pile1"))
+            for path in paths:
+                with open(path, "w") as f:
+                    f.write("12345")
+            with mock.patch.object(supervisor, "pid_alive", return_value=True), mock.patch.object(
+                    supervisor.subprocess, "run", side_effect=subprocess.TimeoutExpired("ps", 5)), mock.patch.object(
+                    cluster, "spawn") as spawn, mock.patch.object(supervisor, "_signal") as send_signal:
+                with self.assertRaisesRegex(supervisor.SupervisorError, "cannot identify"):
+                    supervisor.revive_pile(cluster, "pile1")
+                spawn.assert_not_called()
+                send_signal.assert_not_called()
+            for path in paths:
+                with open(path) as f:
+                    self.assertEqual(f.read(), "12345")
+
+    def test_revive_reports_failures_after_resume(self):
+        with tempfile.TemporaryDirectory() as run:
+            Topology(["pile1", "pile2"], 3).save(os.path.join(run, "topology.yaml"))
+            cluster = supervisor.Cluster(run)
+            os.mkdir(cluster.path("pids"))
+            for stage, marker in (("read_restore", "broken"), ("wait_responsive", "12345")):
+                with open(cluster.restore_path("pile1"), "w") as f:
+                    f.write(marker)
+                with self.subTest(stage=stage), mock.patch.object(cluster, "alive", return_value=True), mock.patch.object(
+                        cluster, "pid", return_value=12345), mock.patch.object(supervisor, "_signal") as send_signal, \
+                        mock.patch.object(cluster, "wait_responsive", side_effect=supervisor.SupervisorError("timeout")):
+                    with self.assertRaises(supervisor.PartialMutationError) as error:
+                        supervisor.revive_pile(cluster, "pile1")
+                    send_signal.assert_called_once_with(12345, supervisor.signal.SIGCONT)
+                    report = error.exception.report
+                    self.assertTrue(report["uncertain"])
+                    self.assertEqual(report["stage"], stage)
+                    self.assertIn("pile1", report["errors"][stage])
+                    with open(cluster.restore_path("pile1")) as f:
+                        self.assertEqual(f.read(), marker)
+
+    def test_revive_reports_restore_cleanup_failure(self):
+        with tempfile.TemporaryDirectory() as run:
+            Topology(["pile1", "pile2"], 3).save(os.path.join(run, "topology.yaml"))
+            cluster = supervisor.Cluster(run)
+            os.mkdir(cluster.path("pids"))
+            with open(cluster.restore_path("pile1"), "w") as f:
+                f.write("12345")
+            cluster.record_macro({"kind": "keeper_split", "pile": "pile1", "already": []})
+            for pid in (12345, 67890):
+                with self.subTest(pid=pid), mock.patch.object(cluster, "alive", return_value=True), mock.patch.object(
+                        cluster, "pid", return_value=pid), mock.patch.object(cluster, "wait_responsive"), mock.patch.object(
+                        cluster, "request") as request, mock.patch.object(supervisor, "_signal"), mock.patch.object(
+                        cluster, "clear_restore", side_effect=PermissionError("denied")):
+                    with self.assertRaises(supervisor.PartialMutationError) as error:
+                        supervisor.revive_pile(cluster, "pile1")
+                    report = error.exception.report
+                    self.assertEqual(report["action"], "revive")
+                    self.assertEqual(report["stage"], "clear_restore")
+                    self.assertEqual(report["errors"], {"clear_restore": {"pile1": "denied"}})
+                    self.assertEqual("restore" in report["results"], pid == 12345)
+                    self.assertEqual(request.call_count, int(pid == 12345))
+
+    def test_heal_reports_restore_cleanup_failure(self):
+        with tempfile.TemporaryDirectory() as run:
+            Topology(["pile1", "pile2"], 3).save(os.path.join(run, "topology.yaml"))
+            cluster = supervisor.Cluster(run)
+            cluster._save_macros([])
+            with mock.patch.object(cluster, "clear_restore", side_effect=PermissionError("denied")):
+                with self.assertRaises(supervisor.PartialMutationError) as error:
+                    supervisor.cmd_heal(cluster, argparse.Namespace())
+            self.assertEqual(error.exception.report["errors"], {"clear_restore": {"pile1": "denied"}})
+            self.assertIn("record", error.exception.report["results"])
+
+    def test_restore_waits_for_the_expected_instance(self):
+        with tempfile.TemporaryDirectory() as run:
+            cluster = supervisor.Cluster(run)
+            with mock.patch.object(cluster, "request", side_effect=[{"pid": 456}, {"pid": 123}]) as request, \
+                    mock.patch.object(supervisor.time, "sleep"):
+                cluster.wait_responsive(["pile1"], {}, expected_pids={"pile1": 123})
+            self.assertEqual(request.call_count, 2)
+
+    def test_revive_running_pile_without_pending_restore_only_resumes(self):
+        with tempfile.TemporaryDirectory() as run:
+            topology = Topology(["pile1", "pile2"], 3)
+            topology.save(os.path.join(run, "topology.yaml"))
+            cluster = supervisor.Cluster(run)
+            cluster.record_macro({"kind": "keeper_split", "pile": "pile1", "already": []})
+            with mock.patch.object(cluster, "alive", return_value=True), mock.patch.object(
+                    cluster, "pid", return_value=12345), mock.patch.object(
+                    cluster, "request") as request, mock.patch.object(supervisor, "_signal") as send_signal:
+                supervisor.revive_pile(cluster, "pile1")
+                send_signal.assert_called_once_with(12345, supervisor.signal.SIGCONT)
+                request.assert_not_called()
+
+    def test_revive_ignores_restore_for_another_pid_or_cleared_macro(self):
+        for action in ("replace", "heal", "reset"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as run:
+                Topology(["pile1", "pile2"], 3).save(os.path.join(run, "topology.yaml"))
+                cluster = supervisor.Cluster(run)
+                os.mkdir(cluster.path("pids"))
+                cluster.record_macro({"kind": "keeper_split", "pile": "pile1", "already": []})
+                with open(cluster.restore_path("pile1"), "w") as f:
+                    f.write("12345")
+                with mock.patch.object(supervisor, "_scenario"), mock.patch.object(supervisor, "_signal"):
+                    if action == "heal":
+                        supervisor.cmd_heal(cluster, argparse.Namespace())
+                    elif action == "reset":
+                        with mock.patch.object(cluster, "alive", return_value=True), mock.patch.object(
+                                cluster, "pid", return_value=12345), mock.patch.object(
+                                cluster, "request", return_value={"generation": 9}):
+                            supervisor.reset_cluster(cluster)
+                if action != "replace":
+                    self.assertEqual(cluster._macros(), [])
+                    cluster.record_macro({"kind": "keeper_split", "pile": "pile1", "already": []})
+                with mock.patch.object(cluster, "alive", return_value=True), mock.patch.object(
+                        cluster, "pid", return_value=67890 if action == "replace" else 12345), mock.patch.object(
+                        cluster, "request") as request, mock.patch.object(supervisor, "_signal"):
+                    supervisor.revive_pile(cluster, "pile1")
+                    request.assert_not_called()
+                self.assertFalse(os.path.exists(cluster.restore_path("pile1")))
+
     def test_revived_keeper_split_reapplies_fault_to_every_node(self):
         class FakeCluster:
             topology = Topology(["pile1", "pile2"], 3)
@@ -322,8 +518,9 @@ class SupervisorRegressionTest(unittest.TestCase):
             healer = supervisor.Cluster(run)
             split = [{"kind": "keeper_split", "pile": "pile1", "already": []}]
             reviver._save_macros(split)
-            reviver.alive = lambda pile: False
-            reviver.spawn = mock.Mock()
+            os.mkdir(reviver.path("pids"))
+            reviver.alive = lambda pile, **kwargs: False
+            reviver.spawn = mock.Mock(return_value=mock.Mock(pid=12345))
             healer.alive = lambda pile: pile == "pile1"
             unavailable = set()
 
@@ -352,8 +549,9 @@ class SupervisorRegressionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as run:
             Topology(["pile1", "pile2"], 3).save(os.path.join(run, "topology.yaml"))
             cluster = supervisor.Cluster(run)
-            cluster.spawn = mock.Mock()
-            cluster.alive = lambda pile: cluster.spawn.called
+            cluster.spawn = mock.Mock(return_value=mock.Mock(pid=12345))
+            os.mkdir(cluster.path("pids"))
+            cluster.alive = lambda pile, **kwargs: cluster.spawn.called
             cluster.wait_responsive = mock.Mock()
             cluster.request = mock.Mock()
             split = {"kind": "keeper_split", "pile": "pile1", "already": "bad"}
@@ -540,7 +738,7 @@ class SupervisorRegressionTest(unittest.TestCase):
 
                 recovered = supervisor.Cluster(run)
                 running = False
-                recovered.alive = lambda pile: running
+                recovered.alive = lambda pile, **kwargs: running
                 recovered.live_piles = lambda: ["pile1"] if running else []
 
                 def restored_request(pile, method, path, body):
@@ -552,7 +750,8 @@ class SupervisorRegressionTest(unittest.TestCase):
                 def spawn(pile):
                     nonlocal running
                     running = True
-                    return mock.Mock()
+                    os.makedirs(recovered.path("pids"), exist_ok=True)
+                    return mock.Mock(pid=12345)
 
                 recovered.request = restored_request
                 with mock.patch.object(supervisor, "_scenario"), mock.patch.object(

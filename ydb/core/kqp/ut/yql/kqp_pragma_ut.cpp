@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_scripting.h>
@@ -80,9 +81,9 @@ Y_UNIT_TEST_SUITE(KqpPragma) {
         UNIT_ASSERT(HasIssue(result.GetIssues(), NYql::TIssuesIds::CORE_TYPE_ANN));
     }
 
-    Y_UNIT_TEST(WindowFunctionsV2Override) {
+    Y_UNIT_TEST_TWIN(WindowFunctionsV2Override, NewRbo) {
         for (const bool serviceDefault : {false, true}) {
-            NKikimrConfig::TAppConfig appConfig;
+            auto appConfig = RowTablePlanConfig(NewRbo);
             appConfig.MutableTableServiceConfig()->SetEnableWindowFunctionsV2(serviceDefault);
 
             TKikimrRunner kikimr(appConfig);
@@ -95,16 +96,23 @@ Y_UNIT_TEST_SUITE(KqpPragma) {
                     query << "PRAGMA ydb.WindowFunctionsV2 = \""
                           << (*pragmaValue ? "true" : "false") << "\";\n";
                 }
-                query << "SELECT Key, Text,\n"
-                      << "    row_number() OVER (PARTITION BY Text ORDER BY Key) AS rn\n"
-                      << "FROM `/Root/EightShard`\n"
-                      << "WHERE Text = 'Value2';\n";
+                if (NewRbo) {
+                    // Ordered windows use WideSort in both modes. A full partition SUM changes plans.
+                    query << "SELECT Key, SUM(Data) OVER (PARTITION BY Text) AS total FROM `/Root/EightShard`;";
+                } else {
+                    query << "SELECT Key, Text,\n"
+                          << "    row_number() OVER (PARTITION BY Text ORDER BY Key) AS rn\n"
+                          << "FROM `/Root/EightShard`\n"
+                          << "WHERE Text = 'Value2';\n";
+                }
 
                 auto result = session.ExplainDataQuery(query).GetValueSync();
                 UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
                 const TString ast{result.GetAst()};
-                const bool hasV2 = ast.Contains("WideSort") && ast.Contains("Chopper");
-                const bool hasV1 = ast.Contains("SqueezeToDict");
+                const bool hasV2 = NewRbo
+                    ? ast.Contains("DqPhyHashCombine") && ast.Contains("BlockHashJoinCore")
+                    : ast.Contains("WideSort") && ast.Contains("Chopper");
+                const bool hasV1 = NewRbo ? ast.Contains("WideChopper") && ast.Contains("Fold1") : ast.Contains("SqueezeToDict");
                 UNIT_ASSERT_C(hasV2 != hasV1, ast);
                 return hasV2;
             };

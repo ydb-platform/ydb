@@ -1,14 +1,28 @@
 #pragma once
 
+#include <ydb/core/protos/config.pb.h>
+#include <ydb/core/protos/table_service_config.pb.h>
+
 namespace NKikimr::NKqp {
 
 inline void DisableRowTableDmlFallbacks(auto& tableService) {
     tableService.SetEnableFallbackToYqlOptimizer(false);
     tableService.SetEnableFallbackOnDML(false);
+    tableService.SetEnableFallbackOnMultipleStatements(false);
     // Older schemas predate the separate RBO fallback for row-table reads.
     if constexpr (requires { tableService.SetEnableFallbackOnRowTables(false); }) {
         tableService.SetEnableFallbackOnRowTables(false);
     }
+}
+
+// Exercise row-table SELECTs with the requested optimizer regardless of the rollout defaults.
+inline NKikimrConfig::TAppConfig RowTablePlanConfig(bool newRbo, NKikimrConfig::TAppConfig appConfig = {}) {
+    auto& config = *appConfig.MutableTableServiceConfig();
+    config.SetEnableNewRBO(newRbo);
+    config.SetNewRBORolloutRatio(1.0);
+    config.SetEnableFallbackOnRowTables(false);
+    config.SetEnableFallbackOnMultipleStatements(false);
+    return appConfig;
 }
 
 } // namespace NKikimr::NKqp

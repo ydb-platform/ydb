@@ -1843,6 +1843,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         config->SetEnableNewRBO(NewRbo);
         config->SetEnableFallbackOnRowTables(false);
         config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
         config->SetEnableFallbackToYqlOptimizer(false);
         config->SetEnableSimpleProgramsSinglePartitionOptimization(Simple);
         config->SetEnableSimpleProgramsSinglePartitionOptimizationBroadPrograms(Broad);

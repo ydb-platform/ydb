@@ -1,3 +1,4 @@
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
 #include <util/generic/size_literals.h>
@@ -586,8 +587,8 @@ Y_UNIT_TEST_SUITE(KqpMergeCn) {
             [["2021-02-02"];["2021-07-31T02:02:02Z"]]])", StreamResultToYson(result));
     }
 
-    Y_UNIT_TEST(SortBy_PK_Uint64_Desc) {
-        TKikimrSettings ksettings;
+    Y_UNIT_TEST_TWIN(SortBy_PK_Uint64_Desc, NewRbo) {
+        TKikimrSettings ksettings(RowTablePlanConfig(NewRbo));
         ksettings.AppConfig.MutableTableServiceConfig()->SetEnableKqpScanQuerySourceRead(false);
 
         TKikimrRunner kikimr{ksettings};
@@ -605,6 +606,7 @@ Y_UNIT_TEST_SUITE(KqpMergeCn) {
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 
         auto res = CollectStreamResult(result);
+        // The scan fetcher reads keys in ascending order, so both optimizers must sort before the merge.
         CheckPlanForMergeCn(res.PlanJson, false, "Sort");
 
         result = db.StreamExecuteScanQuery(query).GetValueSync();

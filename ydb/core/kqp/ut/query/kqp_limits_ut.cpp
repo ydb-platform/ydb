@@ -1370,10 +1370,58 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         }
     }
 
-    Y_UNIT_TEST(ManyPartitions) {
+    void CheckManyPartitionsRead(const NJson::TJsonValue& plan, bool newRbo, bool ordered, bool limited) {
+        const auto& query = plan["Plan"];
+        const auto& result = query["Plans"][0];
+        const auto& output = result["Plans"][0];
+        const auto& connection = output["Plans"][0];
+        const auto& stage = connection["Plans"][0];
+
+        if (ordered) {
+            UNIT_ASSERT_VALUES_EQUAL(query["Node Type"].GetStringSafe(), "Query");
+            UNIT_ASSERT_VALUES_EQUAL(result["Node Type"].GetStringSafe(), "ResultSet");
+            if (limited) {
+                UNIT_ASSERT_VALUES_EQUAL(output["Node Type"].GetStringSafe(), newRbo ? "Limit-Map" : "Limit");
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(output["Node Type"].GetStringSafe(), newRbo ? "Map" : "Stage");
+            }
+            UNIT_ASSERT_VALUES_EQUAL(connection["Node Type"].GetStringSafe(), "Merge");
+            const auto& key = connection["SortColumns"].GetArraySafe().at(0);
+            if (newRbo) {
+                UNIT_ASSERT_VALUES_EQUAL(key["Column"].GetStringSafe(), "/Root/ManyShardsTable.Key");
+                UNIT_ASSERT(key["Ascending"].GetBooleanSafe());
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(key, "Key (Asc)");
+            }
+        }
+
+        if (newRbo) {
+            auto scan = FindPlanNodeByKv(stage, "Name", "TableFullScan");
+            UNIT_ASSERT_VALUES_EQUAL(scan["Table"].GetStringSafe(), "ManyShardsTable");
+            if (ordered) {
+                UNIT_ASSERT_VALUES_EQUAL(scan["SortDirection"].GetStringSafe(), "asc");
+            }
+            if (limited) {
+                UNIT_ASSERT_VALUES_EQUAL(scan["Limit"].GetStringSafe(), "1100");
+            }
+        } else {
+            const auto& scan = stage["Plans"][0];
+            UNIT_ASSERT_VALUES_EQUAL(scan["Node Type"].GetStringSafe(), "TableFullScan");
+            UNIT_ASSERT_VALUES_EQUAL(scan["Tables"][0].GetStringSafe(), "ManyShardsTable");
+        }
+
+        const auto tasks = stage["Stats"]["Tasks"].GetIntegerSafe();
+        if (limited) {
+            UNIT_ASSERT_VALUES_EQUAL(tasks, 1);
+        } else {
+            UNIT_ASSERT_C(tasks > 1 && tasks < 100, tasks);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ManyPartitions, NewRbo) {
         SetRandomSeed(42);
 
-        auto settings = TKikimrSettings()
+        auto settings = TKikimrSettings(RowTablePlanConfig(NewRbo))
             .SetWithSampleTables(false);
         TKikimrRunner kikimr(settings);
         CreateManyShardsTable(kikimr, 1000, 100, 1000);
@@ -1395,16 +1443,14 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         NJson::ReadJsonTree(*result.GetStats()->GetPlan(), &plan, true);
         Cout << plan;
 
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Node Type"].GetStringSafe(), "TableFullScan");
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Tables"][0].GetStringSafe(), "ManyShardsTable");
-        UNIT_ASSERT(plan["Plan"]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Stats"]["Tasks"].GetIntegerSafe() < 100);
-        UNIT_ASSERT(plan["Plan"]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Stats"]["Tasks"].GetIntegerSafe() > 1);
+        CheckManyPartitionsRead(plan, NewRbo, /*ordered=*/false, /*limited=*/false);
+        CompareYson("[[1000u]]", FormatResultSetYson(result.GetResultSet(0)));
     }
 
-    Y_UNIT_TEST(ManyPartitionsSorting) {
+    Y_UNIT_TEST_TWIN(ManyPartitionsSorting, NewRbo) {
         SetRandomSeed(42);
 
-        auto settings = TKikimrSettings()
+        auto settings = TKikimrSettings(RowTablePlanConfig(NewRbo))
             .SetWithSampleTables(false);
         TKikimrRunner kikimr(settings);
         CreateManyShardsTable(kikimr, 1100, 100, 1000);
@@ -1426,16 +1472,7 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         NJson::TJsonValue plan;
         NJson::ReadJsonTree(*result.GetStats()->GetPlan(), &plan, true);
 
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Node Type"].GetStringSafe(), "Query");
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Plans"][0]["Node Type"].GetStringSafe(), "ResultSet");
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Plans"][0]["Plans"][0]["Node Type"].GetStringSafe(), "Stage");
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Plans"][0]["Plans"][0]["Plans"][0]["Node Type"].GetStringSafe(), "Merge");
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Plans"][0]["Plans"][0]["Plans"][0]["SortColumns"].GetArraySafe()[0], "Key (Asc)");
-
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Node Type"].GetStringSafe(), "TableFullScan");
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Tables"][0].GetStringSafe(), "ManyShardsTable");
-        UNIT_ASSERT(plan["Plan"]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Stats"]["Tasks"].GetIntegerSafe() < 100);
-        UNIT_ASSERT(plan["Plan"]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Stats"]["Tasks"].GetIntegerSafe() > 1);
+        CheckManyPartitionsRead(plan, NewRbo, /*ordered=*/true, /*limited=*/false);
 
         const auto resultSet = result.GetResultSet(0);
         UNIT_ASSERT_VALUES_EQUAL(resultSet.RowsCount(), 1100);
@@ -1448,10 +1485,10 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         }
     }
 
-    Y_UNIT_TEST(ManyPartitionsSortingLimit) {
+    Y_UNIT_TEST_TWIN(ManyPartitionsSortingLimit, NewRbo) {
         SetRandomSeed(42);
 
-        auto settings = TKikimrSettings()
+        auto settings = TKikimrSettings(RowTablePlanConfig(NewRbo))
             .SetWithSampleTables(false);
         TKikimrRunner kikimr(settings);
         CreateManyShardsTable(kikimr, 5000, 100, 1000);
@@ -1473,15 +1510,7 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
         NJson::ReadJsonTree(*result.GetStats()->GetPlan(), &plan, true);
         Cout << plan;
 
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Node Type"].GetStringSafe(), "Query");
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Plans"][0]["Node Type"].GetStringSafe(), "ResultSet");
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Plans"][0]["Plans"][0]["Node Type"].GetStringSafe(), "Limit");
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Plans"][0]["Plans"][0]["Plans"][0]["Node Type"].GetStringSafe(), "Merge");
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Plans"][0]["Plans"][0]["Plans"][0]["SortColumns"].GetArraySafe()[0], "Key (Asc)");
-
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Node Type"].GetStringSafe(), "TableFullScan");
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Tables"][0].GetStringSafe(), "ManyShardsTable");
-        UNIT_ASSERT_VALUES_EQUAL(plan["Plan"]["Plans"][0]["Plans"][0]["Plans"][0]["Plans"][0]["Stats"]["Tasks"].GetIntegerSafe(), 1);
+        CheckManyPartitionsRead(plan, NewRbo, /*ordered=*/true, /*limited=*/true);
 
         const auto resultSet = result.GetResultSet(0);
         UNIT_ASSERT_VALUES_EQUAL(resultSet.RowsCount(), 1100);

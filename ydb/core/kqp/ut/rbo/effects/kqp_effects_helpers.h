@@ -11,6 +11,7 @@ inline NKikimrConfig::TAppConfig NewRboAppConfig() {
     appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+    appConfig.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
     appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     return appConfig;
 }
@@ -19,6 +20,7 @@ inline void EnableNewRbo(TKikimrRunner& kikimr, NKikimrConfig::TTableServiceConf
     config.SetEnableNewRBO(true);
     config.SetEnableFallbackOnRowTables(false);
     config.SetEnableFallbackOnDML(false);
+    config.SetEnableFallbackOnMultipleStatements(false);
     config.SetEnableFallbackToYqlOptimizer(false);
 
     // Call only after schema and fixture queries have finished. Preserve the
@@ -66,6 +68,7 @@ private:
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(!settings.WithSampleTables);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackOnMultipleStatements(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         return settings;
     }

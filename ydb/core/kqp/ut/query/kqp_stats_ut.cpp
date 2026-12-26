@@ -7,6 +7,7 @@
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/opt/kqp_query_plan.h>
+#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/ut/common/kqp_stream_lookup_ut_helpers.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
@@ -707,8 +708,9 @@ Y_UNIT_TEST(JoinNoStatsScan) {
 
 template <typename Iterator>
 TCollectedStreamResult JoinStatsBasic(
-        std::function<Iterator(TKikimrRunner&, ECollectQueryStatsMode, const TString&)> getIter, bool StreamLookupJoin = false) {
-    TKikimrSettings settings;
+        std::function<Iterator(TKikimrRunner&, ECollectQueryStatsMode, const TString&)> getIter,
+        bool StreamLookupJoin = false, const NKikimrConfig::TAppConfig& appConfig = {}) {
+    TKikimrSettings settings(appConfig);
     settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpDataQueryStreamIdxLookupJoin(StreamLookupJoin);
     settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpScanQuerySourceRead(true);
     TKikimrRunner kikimr(settings);
@@ -740,10 +742,14 @@ Y_UNIT_TEST_TWIN(JoinStatsBasicYql, StreamLookupJoin) {
     }
 }
 
-Y_UNIT_TEST(JoinStatsBasicScan) {
-    auto res = JoinStatsBasic<NYdb::NTable::TScanQueryPartIterator>(GetScanStreamIterator);
+Y_UNIT_TEST_TWIN(JoinStatsBasicScan, NewRbo) {
+    auto res = JoinStatsBasic<NYdb::NTable::TScanQueryPartIterator>(GetScanStreamIterator,
+        /*StreamLookupJoin=*/false, RowTablePlanConfig(NewRbo));
 
-    UNIT_ASSERT_VALUES_EQUAL(res.QueryStats->query_phases().size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(res.QueryStats->query_phases().size(), NewRbo ? 1 : 2);
+    UNIT_ASSERT_VALUES_EQUAL(res.QueryStats->query_phases(0).table_access().size(), 2);
+    AssertTableStats(*res.QueryStats, "/Root/EightShard", {.ExpectedReads = 24});
+    AssertTableStats(*res.QueryStats, "/Root/KeyValue", {.ExpectedReads = 2});
     if (res.QueryStats->query_phases(0).table_access(0).name() == "/Root/KeyValue") {
         UNIT_ASSERT_VALUES_EQUAL(res.QueryStats->query_phases(0).table_access(0).name(), "/Root/KeyValue");
         UNIT_ASSERT_VALUES_EQUAL(res.QueryStats->query_phases(0).table_access(0).partitions_count(), 1);
@@ -761,8 +767,8 @@ Y_UNIT_TEST(JoinStatsBasicScan) {
 
 template <typename Iterator>
 void MultiTxStatsFull(
-        std::function<Iterator(TKikimrRunner&, ECollectQueryStatsMode, const TString&)> getResult) {
-    auto app = NKikimrConfig::TAppConfig();
+        std::function<Iterator(TKikimrRunner&, ECollectQueryStatsMode, const TString&)> getResult,
+        const TString& sortStage, NKikimrConfig::TAppConfig app = {}) {
     app.MutableTableServiceConfig()->SetEnableKqpScanQuerySourceRead(true);
     app.MutableTableServiceConfig()->SetEnableSimpleProgramsSinglePartitionOptimization(true);
     app.MutableTableServiceConfig()->SetExtractPredicateParameterListSizeLimit(10000);
@@ -788,16 +794,19 @@ void MultiTxStatsFull(
     NJson::TJsonValue plan;
     NJson::ReadJsonTree(*res.PlanJson, &plan, true);
     Cerr << plan << Endl;
-    auto node = FindPlanNodeByKv(plan, "Node Type", "TopSort");
+    auto node = FindPlanNodeByKv(plan, "Node Type", sortStage);
+    UNIT_ASSERT_C(node.IsDefined(), *res.PlanJson);
     UNIT_ASSERT_EQUAL(node.GetMap().at("Stats").GetMapSafe().at("Tasks").GetIntegerSafe(), 1);
 }
 
 Y_UNIT_TEST(MultiTxStatsFullYql) {
-    MultiTxStatsFull<NYdb::NScripting::TYqlResultPartIterator>(GetYqlStreamIterator);
+    MultiTxStatsFull<NYdb::NScripting::TYqlResultPartIterator>(GetYqlStreamIterator, "TopSort");
 }
 
-Y_UNIT_TEST(MultiTxStatsFullScan) {
-    MultiTxStatsFull<NYdb::NTable::TScanQueryPartIterator>(GetScanStreamIterator);
+Y_UNIT_TEST_TWIN(MultiTxStatsFullScan, NewRbo) {
+    // The scan and its local TopSort share the same stage in new RBO.
+    MultiTxStatsFull<NYdb::NTable::TScanQueryPartIterator>(GetScanStreamIterator,
+        NewRbo ? "TopSort-TableRangeScan" : "TopSort", RowTablePlanConfig(NewRbo));
 }
 
 Y_UNIT_TEST(DeferredEffects) {
@@ -886,8 +895,8 @@ Y_UNIT_TEST(DataQueryWithEffects) {
 }
 
 Y_UNIT_TEST_TWIN(DataQueryMulti, NewRbo) {
-    NKikimrConfig::TAppConfig app;
-    app.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+    // Keep all four statements on the selected optimizer even when multi-statement fallback is enabled by default.
+    auto app = RowTablePlanConfig(NewRbo);
     app.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
     TKikimrRunner kikimr(TKikimrSettings(app).SetWithSampleTables(false));
     auto db = kikimr.GetTableClient();

@@ -24,10 +24,10 @@
 #include <ydb/core/blockstore/core/blockstore.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/mind/bscontroller/types.h>
-#include <ydb/core/nbs/nbs1_compat_api/cloud/blockstore/libs/storage/api/service.h>
 #include <ydb/core/protos/blockstore_config.pb.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 
+#include <ydb/library/actors/core/event.h>
 #include <ydb/library/actors/core/mon.h>
 #include <ydb/library/services/services.pb.h>
 
@@ -145,6 +145,17 @@ public:
     static constexpr ui32 LogComponent = NKikimrServices::NBS_PARTITION;
     using TCounters = TPartitionCounters;
 
+protected:
+    // Lets the volume tablet take its own events. True if ev was consumed.
+    virtual bool HandleVolumeEvent(TAutoPtr<NActors::IEventHandle>& ev);
+
+    // Stored volume config. PartitionsSize() == 0 until the config is loaded.
+    [[nodiscard]] const NKikimrBlockStore::TVolumeConfig&
+    GetVolumeConfig() const;
+
+    // True after DeletePartition has moved the tablet into teardown.
+    [[nodiscard]] bool IsBeingDeleted() const;
+
 private:
     void StateInit(TAutoPtr<NActors::IEventHandle>& ev);
     STFUNC(StateWork);
@@ -261,18 +272,6 @@ private:
         const NKikimr::TEvBlockStore::TEvUpdateVolumeConfig::TPtr& ev,
         const NActors::TActorContext& ctx);
 
-    // Answers NBS1 StatVolume from the stored VolumeConfig. Volume gets
-    // DiskId, BlockSize, BlocksCount (partition 0), StorageMediaKind,
-    // ConfigVersion (VolumeConfig.Version), and ProjectId, FolderId, CloudId
-    // when the config has them. Clients stays empty. Before VolumeConfig is
-    // known (PartitionsSize() == 0): E_REJECTED, "volume config is not
-    // loaded". NoPartition is ignored: the reply never waits for IO
-    // readiness. The reply keeps the request cookie.
-    void HandleStatVolume(
-        const NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeRequest::
-            TPtr& ev,
-        const NActors::TActorContext& ctx);
-
     void HandleUpdateVChunkConfig(
         const TEvPartitionDirectPrivate::TEvUpdateVChunkConfig::TPtr& ev,
         const NActors::TActorContext& ctx);
@@ -351,13 +350,6 @@ private:
 
     void HandleUpdateVolumeConfigDuringDelete(
         const NKikimr::TEvBlockStore::TEvUpdateVolumeConfig::TPtr& ev,
-        const NActors::TActorContext& ctx);
-
-    // StatVolume during delete: E_REJECTED, "partition is being deleted".
-    // The reply keeps the request cookie and does not wait for IO readiness.
-    void HandleStatVolumeDuringDelete(
-        const NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeRequest::
-            TPtr& ev,
         const NActors::TActorContext& ctx);
 
     void HandleUpdateVChunkConfigDuringDelete(

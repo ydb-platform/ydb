@@ -4126,10 +4126,14 @@ public:
                 return;
             }
             default: {
+                // Preserve schema errors so the session can invalidate the cached query plan.
+                const auto status = statusCode == Ydb::StatusIds::SCHEME_ERROR
+                    ? NYql::NDqProto::StatusIds::SCHEME_ERROR
+                    : NYql::NDqProto::StatusIds::ABORTED;
                 RuntimeError(TStringBuilder() << "Read request aborted while reading table '" << tablePath
                     << "' (shard " << shardId << ", " << ReadKindName(static_cast<EReadKind>(readInfo.ReadKind))
                     << "), status: " << Ydb::StatusIds::StatusCode_Name(statusCode),
-                    NYql::NDqProto::StatusIds::ABORTED, shardIssues);
+                    status, shardIssues);
                 return;
             }
         }

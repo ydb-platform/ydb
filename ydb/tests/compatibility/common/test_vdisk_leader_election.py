@@ -2,6 +2,7 @@ import json
 import logging
 import time
 from collections import defaultdict
+from urllib.error import URLError
 from urllib.request import urlopen
 
 import pytest
@@ -22,6 +23,7 @@ CURRENT_BINARY_PATH = kikimr_driver_path()
 
 class TestVDiskLeaderElectionRolling(RollingUpgradeAndDowngradeFixture):
     LEADER_SENSORS = {"IsLeader", "HasQuorum", "Term", "ConnectedPeers"}
+    MONITORING_TIMEOUT = 30
     MIXED_SETTLING_TIMEOUT = 12
     CURRENT_LEADER_TIMEOUT = 120
 
@@ -77,17 +79,35 @@ class TestVDiskLeaderElectionRolling(RollingUpgradeAndDowngradeFixture):
             actual = [(item["id"], item["value"]) for item in result_sets[0].rows]
             assert actual == self.rows
 
+    def _read_leader_sensors(self, node, deadline=None):
+        url = f"http://{node.host}:{node.mon_port}/counters/counters=vdisks/json"
+        last_error = None
+        while True:
+            timeout = self.MONITORING_TIMEOUT if deadline is None else deadline - time.monotonic()
+            if timeout <= 0:
+                raise TimeoutError(
+                    f"VDisk monitoring unavailable on node {node.node_id} ({node.binary_path}): {url}"
+                ) from last_error
+            try:
+                with urlopen(url, timeout=timeout) as response:
+                    sensors = json.load(response)["sensors"]
+                break
+            except URLError as error:
+                if deadline is None or not isinstance(error.reason, ConnectionRefusedError) or not node.is_alive():
+                    raise
+                last_error = error
+                time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+
+        return [
+            sensor for sensor in sensors
+            if sensor.get("labels", {}).get("subsystem") == "leader"
+            and sensor.get("labels", {}).get("sensor") in self.LEADER_SENSORS
+        ]
+
     def _read_leader_snapshot(self):
         snapshot = {}
         for node_id, node in self.cluster.nodes.items():
-            url = f"http://{node.host}:{node.mon_port}/counters/counters=vdisks/json"
-            with urlopen(url, timeout=30) as response:
-                sensors = json.load(response).get("sensors", [])
-            leader_sensors = [
-                sensor for sensor in sensors
-                if sensor.get("labels", {}).get("subsystem") == "leader"
-                and sensor.get("labels", {}).get("sensor") in self.LEADER_SENSORS
-            ]
+            leader_sensors = self._read_leader_sensors(node)
             if node.binary_path != CURRENT_BINARY_PATH:
                 assert not leader_sensors, f"Old node {node_id} exports leader gauges: {leader_sensors}"
                 continue
@@ -102,8 +122,11 @@ class TestVDiskLeaderElectionRolling(RollingUpgradeAndDowngradeFixture):
         return snapshot
 
     def _assert_no_leader_gauges(self):
-        snapshot = self._read_leader_snapshot()
-        assert all(not vdisks for vdisks in snapshot.values()), f"Election-disabled nodes export gauges: {snapshot}"
+        # SQL can succeed on other nodes before the restarted node starts listening.
+        deadline = time.monotonic() + self.MONITORING_TIMEOUT
+        for node_id, node in self.cluster.nodes.items():
+            sensors = self._read_leader_sensors(node, deadline)
+            assert not sensors, f"Election-disabled node {node_id} exports leader gauges: {sensors}"
 
     def _group_gauges(self, snapshot):
         groups = defaultdict(dict)

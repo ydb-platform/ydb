@@ -159,11 +159,23 @@ Y_UNIT_TEST_SUITE(DataShardBloomFilter) {
         auto shards = GetTableShards(server, sender, "/Root/T");
         UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
 
-        auto prefixes = ShardBloomPrefixes(runtime, shards.at(0));
-        UNIT_ASSERT_VALUES_EQUAL(prefixes.size(), 2u);
-        // Explicit FPP is preserved; the unspecified one falls back to the engine default.
-        UNIT_ASSERT_DOUBLES_EQUAL(prefixes.at(1), 0.02, 1e-9);
-        UNIT_ASSERT_DOUBLES_EQUAL(prefixes.at(2), NTable::DefaultBloomFilterFpp, 1e-9);
+        const ui64 shard = shards.at(0);
+        auto checkPrefixes = [&](double expectedFpp) {
+            const auto prefixes = ShardBloomPrefixes(runtime, shard);
+            UNIT_ASSERT_VALUES_EQUAL(prefixes.size(), 2u);
+            UNIT_ASSERT_DOUBLES_EQUAL(prefixes.at(1), 0.02, 1e-9);
+            UNIT_ASSERT_DOUBLES_EQUAL(prefixes.at(2), expectedFpp, 1e-9);
+        };
+        checkPrefixes(NTable::DefaultBloomFilterFpp);
+
+        UNIT_ASSERT_VALUES_EQUAL(
+            KqpSchemeExec(runtime, R"(
+                ALTER TABLE `/Root/T` ALTER INDEX idx2 SET (false_positive_probability = 0.5);
+            )"), "SUCCESS");
+        checkPrefixes(0.5);
+
+        RebootTablet(runtime, shard, sender);
+        checkPrefixes(0.5);
     }
 
 } // Y_UNIT_TEST_SUITE(DataShardBloomFilter)

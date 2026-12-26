@@ -5402,6 +5402,16 @@ Y_UNIT_TEST_SUITE(TSchemeShardTest) {
             R"(Columns { Name: "add_1"  Type: "Uint32"})" << Endl <<
             R"(Columns { Name: "add_2"  Type: "Uint64"})";
 
+        // An index alter must not fall back to applying just the columns by Id_Deprecated.
+        auto* request = AlterTableRequest(++txId, "not used", schema);
+        auto* index = request->Record.MutableTransaction(0)->MutableAlterTableIndex();
+        index->SetName("idx");
+        index->MutableBloomFilterDescription()->SetFalsePositiveProbability(0.5);
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusInvalidParameter);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"),
+                           {NLs::CheckColumns("Table", cols, dropCols, keyCol)});
+
         cols.insert("add_1");
         cols.insert("add_2");
         TestAlterTable(runtime, ++txId, "not used", schema);

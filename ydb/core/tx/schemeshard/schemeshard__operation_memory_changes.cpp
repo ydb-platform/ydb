@@ -337,8 +337,9 @@ void TMemoryChanges::UnDo(TSchemeShard* ss) {
     while (TxStates) {
         const auto& [id, elem] = TxStates.top();
         if (!elem) {
-            // The path counters have already been restored above.
             if (auto* txState = ss->TxInFlight.FindPtr(id)) {
+                ss->TabletCounters->Simple()[TxTypeInFlightCounter(txState->TxType)].Sub(1);
+                // The path counters have already been restored above.
                 txState->DisarmPathRefs();
             }
             ss->TxInFlight.erase(id);

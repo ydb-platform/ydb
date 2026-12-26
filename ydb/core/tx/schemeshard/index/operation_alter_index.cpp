@@ -201,6 +201,10 @@ public:
         if (tableIndexAlter.HasHnswIndexDescription()) {
             newIndexData->SpecializedIndexDescription = tableIndexAlter.GetHnswIndexDescription();
         }
+        if (tableIndexAlter.HasBloomFilterDescription()) {
+            std::get<NKikimrSchemeOp::TBloomFilter>(newIndexData->SpecializedIndexDescription)
+                .SetFalsePositiveProbability(tableIndexAlter.GetBloomFilterDescription().GetFalsePositiveProbability());
+        }
 
         Y_ABORT_UNLESS(!context.SS->FindTx(OperationId));
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxAlterTableIndex, indexPath->PathId);

@@ -1,6 +1,7 @@
 """Basic Query Replay CLI scenarios: happy path and compile errors."""
 
 import json
+import os
 import subprocess
 
 import pytest
@@ -99,11 +100,43 @@ class TestQueryReplayBasic:
         assert ('New RBO finished, generating physical plan' in output) == new_rbo, output
         assert 'Fallback due to row table flag' not in output, output
 
+    def test_yt_flag_overrides(self, tmp_path):
+        replay = kqp_replay_pb2.TQueryReplay(
+            FormatVersion=2,
+            QueryId='override-flags',
+            QueryCluster='local',
+            QueryDatabase='/Root',
+            QueryType=kqp_pb2.QUERY_TYPE_SQL_GENERIC_QUERY,
+            QueryText=b'SELECT 1;',
+            QueryPlan='{"tables":[]}',
+            KqpEnableSpilling=False,
+        )
+        replay.FeatureFlags.EnableColumnStatistics = True
+        replay.TableServiceConfig.EnableNewRBO = False
+        replay.TableServiceConfig.EnableFallbackOnRowTables = False
+        capture = tmp_path / 'query.pb'
+        capture.write_bytes(replay.SerializeToString())
+        output = tmp_path / 'effective.pb'
+        self._check_capture(
+            capture,
+            '--feature-flag', 'EnableColumnStatistics=false',
+            '--feature-flag', 'EnableSeparationComputeActorsFromRead=false',
+            '--table-service-flag', 'EnableNewRBO=true',
+            '--table-service-flag', 'SpillingServiceConfig.LocalFileConfig.Enable=true',
+            env=dict(os.environ, QR_VERIFY=str(output)),
+        )
+        result = kqp_replay_pb2.TQueryReplay.FromString(output.read_bytes())
+        assert not result.FeatureFlags.EnableColumnStatistics
+        assert not result.FeatureFlags.EnableSeparationComputeActorsFromRead
+        assert result.TableServiceConfig.EnableNewRBO
+        assert not result.TableServiceConfig.EnableFallbackOnRowTables
+        assert result.KqpEnableSpilling
+
     @staticmethod
-    def _check_capture(capture, *options):
+    def _check_capture(capture, *options, env=None):
         result = subprocess.run(
             [yatest.common.binary_path(YT_BINARY), '--query', str(capture), *options],
-            cwd=capture.parent, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60,
+            cwd=capture.parent, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60, env=env,
         )
         assert result.returncode == 0, result.stdout
         assert 'unspecified' in result.stdout.splitlines(), result.stdout

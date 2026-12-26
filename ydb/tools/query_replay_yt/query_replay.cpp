@@ -21,6 +21,14 @@ void TQueryReplayConfig::ParseConfig(int argc, const char** argv) {
     opts.AddLongOption("threads", "Number of ActorSystem threads").StoreResult(&ActorSystemThreadsCount);
     opts.AddLongOption("udf-file", "UDFS to load").AppendTo(&UdfFiles);
     opts.AddLongOption("query", "Single binary protobuf or legacy JSON replay file").StoreResult(&QueryFile);
+    opts.AddLongOption("feature-flag", "Override a TFeatureFlags field (repeatable)")
+        .RequiredArgument("Name=Value").Handler1T<TString>([this](const TString& value) {
+            Overrides.SetFeatureFlag(value);
+        });
+    opts.AddLongOption("table-service-flag", "Override a TTableServiceConfig field (repeatable, dotted paths allowed)")
+        .RequiredArgument("Name=Value").Handler1T<TString>([this](const TString& value) {
+            Overrides.SetTableServiceFlag(value);
+        });
     opts.AddLongOption("log-level", "Yql log level").StoreResult(&YqlLogLevel);
     opts.AddLongOption("antlr4-parser-ambiguity-error", "Check queries ambiguity").NoArgument().SetFlag(&Antlr4ParserIsAmbiguityError);
 

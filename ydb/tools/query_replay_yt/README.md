@@ -2,6 +2,22 @@
 
 `query_replay_yt --query FILE` reads one binary protobuf capture or one legacy JSON object. The filename extension does not matter. The tool writes a binary `<query_id>-repro.pb` on compilation errors and plan mismatches. Pass that file back to `--query` to reproduce the result.
 
+## Override compiler flags
+
+Use `--feature-flag` and `--table-service-flag` with local files or YT jobs. Repeat either option to set several fields.
+
+```bash
+query_replay_yt --query capture.pb \
+    --feature-flag EnableColumnStatistics=false \
+    --table-service-flag EnableNewRBO=true \
+    --table-service-flag DefaultCostBasedOptimizationLevel=4 \
+    --table-service-flag SpillingServiceConfig.LocalFileConfig.Enable=true
+```
+
+Use the exact field names from [TFeatureFlags](../../core/protos/feature_flags.proto) and [TTableServiceConfig](../../core/protos/table_service_config.proto). Specify nested fields with dots. Singular scalar fields accept protobuf text values such as `true`, `false`, `4` or `Released`. String fields take the literal text after the first `=`. Unknown fields and invalid values fail before the job starts.
+
+Each compilation starts from its own capture or the legacy defaults. Explicit values take precedence, including `false`. The last assignment to a field wins. Setting `SpillingServiceConfig.LocalFileConfig.Enable` also overrides the captured KQP spilling setting. Repro files include the applied overrides. The original input stays unchanged.
+
 ## Transport
 
 The table service flag `QueryReplayVersion` defaults to `V1`. KQP continues to send the original JSON message with `"version":"1.0"` when the flag is absent or set to `V1`. Changing the version invalidates the compile cache because it stores serialized messages for later uploads.
@@ -21,6 +37,8 @@ Keep field 1 (`FormatVersion`) and all existing wire tags stable. Add optional f
 ## Optimizer inputs
 
 Version 2 can also carry the effective feature flags and table service configuration of the successful compilation attempt. Replay applies these settings before compiling. Older JSON and v2 records without the fields use the replay defaults.
+
+`KqpEnableSpilling` preserves the KQP setting required for shared stages in addition to the table service spilling flag. `NewRboTableInputs` records ordered partition keys and any row count or byte size overrides for the query's tables. Replay applies the overrides separately so the measured statistics in `TableMetadata` remain intact.
 
 Index descriptors and their implementation tables are stored under each table in `Indexes` and `SecondaryGlobalIndexMetadata`. This preserves candidates that lost index selection. Each implementation includes column definitions, keys, row count and data size. Check `StatsLoaded` before using the counts.
 

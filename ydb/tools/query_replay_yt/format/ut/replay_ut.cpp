@@ -7,6 +7,7 @@
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/stream/str.h>
 #include <util/string/escape.h>
 
 namespace NQueryReplay {
@@ -96,11 +97,69 @@ Y_UNIT_TEST_SUITE(QueryReplayFormat) {
         const auto decoded = DecodeRow(row);
         CheckRecord(decoded);
         UNIT_ASSERT_VALUES_EQUAL(MakeOutputRow(row, decoded)["version"].AsString(), "1.0");
+        TReplayOverrides overrides;
+        overrides.SetFeatureFlag("EnableColumnStatistics=false");
+        overrides.SetTableServiceFlag("EnableNewRBO=true");
+        for (const auto& replay : {DecodeRow(row, overrides), DecodeMessage(NJson::WriteJson(json), overrides)}) {
+            UNIT_ASSERT(!replay.GetFeatureFlags().GetEnableColumnStatistics());
+            UNIT_ASSERT(replay.GetTableServiceConfig().HasEnableNewRBO());
+            UNIT_ASSERT(replay.GetTableServiceConfig().GetEnableNewRBO());
+        }
 
         json["table_meta_serialization_type"] = 2;
         json["table_metadata"] = NJson::TJsonValue(NJson::JSON_ARRAY);
         json["table_metadata"].AppendValue(R"({"Name":"/Root/t"})");
         CheckRecord(DecodeMessage(NJson::WriteJson(json, false)));
+    }
+
+    Y_UNIT_TEST(OverrideFlagsPerRow) {
+        TReplayOverrides options;
+        options.SetFeatureFlag("EnableColumnStatistics=true");
+        options.SetFeatureFlag("EnableColumnStatistics=false");
+        options.SetTableServiceFlag("EnableNewRBO=false");
+        options.SetTableServiceFlag("DefaultCostBasedOptimizationLevel=4");
+        options.SetTableServiceFlag("BackportMode=Released");
+        options.SetTableServiceFlag("EnableSpillingNodes=GraceJoin");
+        options.SetTableServiceFlag("SpillingServiceConfig.LocalFileConfig.Enable=false");
+
+        TStringStream stream;
+        options.Save(&stream);
+        TReplayOverrides mapper;
+        mapper.Load(&stream);
+        for (bool enabled : {true, false}) {
+            auto record = MakeRecord();
+            record.MutableFeatureFlags()->SetEnableColumnStatistics(true);
+            record.MutableFeatureFlags()->SetEnableSeparationComputeActorsFromRead(enabled);
+            auto* service = record.MutableTableServiceConfig();
+            service->SetEnableNewRBO(true);
+            service->SetEnableFallbackOnRowTables(enabled);
+            service->MutableSpillingServiceConfig()->MutableLocalFileConfig()->SetMaxTotalSize(1234);
+            record.SetKqpEnableSpilling(true);
+            NYT::TNode row;
+            row["replay_message"] = record.SerializeAsString();
+            const auto replay = DecodeRow(row, mapper);
+            UNIT_ASSERT(!replay.GetFeatureFlags().GetEnableColumnStatistics());
+            UNIT_ASSERT_VALUES_EQUAL(replay.GetFeatureFlags().GetEnableSeparationComputeActorsFromRead(), enabled);
+            const auto& config = replay.GetTableServiceConfig();
+            UNIT_ASSERT(!config.GetEnableNewRBO());
+            UNIT_ASSERT_VALUES_EQUAL(config.GetEnableFallbackOnRowTables(), enabled);
+            UNIT_ASSERT_VALUES_EQUAL(config.GetDefaultCostBasedOptimizationLevel(), 4);
+            UNIT_ASSERT(config.GetBackportMode() == NKikimrConfig::TTableServiceConfig::Released);
+            UNIT_ASSERT_VALUES_EQUAL(config.GetEnableSpillingNodes(), "GraceJoin");
+            UNIT_ASSERT_VALUES_EQUAL(config.GetSpillingServiceConfig().GetLocalFileConfig().GetMaxTotalSize(), 1234);
+            UNIT_ASSERT(!config.GetSpillingServiceConfig().GetLocalFileConfig().GetEnable());
+            UNIT_ASSERT(replay.HasKqpEnableSpilling() && !replay.GetKqpEnableSpilling());
+            UNIT_ASSERT(DecodeRow(row).GetTableServiceConfig().GetEnableNewRBO());
+        }
+    }
+
+    Y_UNIT_TEST(InvalidFlagOverrides) {
+        TReplayOverrides overrides;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(overrides.SetFeatureFlag("Unknown=true"), yexception, "unknown field");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(overrides.SetFeatureFlag("EnableColumnStatistics=bad"), yexception, "invalid value");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(overrides.SetTableServiceFlag("EnableNewRBO"), yexception, "Name=Value");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(overrides.SetTableServiceFlag("ResourceManager.Unknown=true"), yexception, "unknown field");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(overrides.SetTableServiceFlag("EnableNewRBO.X=false"), yexception, "expected a message");
     }
 
     Y_UNIT_TEST(OrderedRuleFirings) {
@@ -131,6 +190,9 @@ Y_UNIT_TEST_SUITE(QueryReplayFormat) {
         record.MutableColumnStatistics()->SetFormatVersion(99);
         UNIT_ASSERT_EXCEPTION_CONTAINS(DecodeMessage(record.SerializeAsString()), yexception,
             "Unsupported replay column statistics version 99");
+        TReplayOverrides overrides;
+        overrides.SetTableServiceFlag("EnableNewRBO=false");
+        UNIT_ASSERT(!DecodeMessage(record.SerializeAsString(), overrides).GetTableServiceConfig().GetEnableNewRBO());
         record.MutableTableServiceConfig()->SetEnableNewRBO(false);
         UNIT_ASSERT(!DecodeMessage(record.SerializeAsString()).GetTableServiceConfig().GetEnableNewRBO());
     }

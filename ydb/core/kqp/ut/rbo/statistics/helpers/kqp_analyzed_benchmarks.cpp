@@ -1,7 +1,10 @@
 #include "kqp_analyzed_benchmarks.h"
 
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/counters/kqp_counters.h>
+#include <ydb/core/protos/kqp_replay.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <yql/essentials/public/langver/yql_langver.h>
@@ -45,8 +48,33 @@ NJson::TJsonValue ReadBaseStatistics(const TString& workload, double scale, bool
     return tables;
 }
 
+class TBenchmarkReplayBackend final : public IQueryReplayBackend {
+public:
+    void Collect(const TString& data) override {
+        NKikimrKqp::TQueryReplay message;
+        if (message.ParseFromString(data) && message.GetQueryText().StartsWith("-- tpch_sf")) {
+            TFileOutput out(GetOutputPath().Child(message.GetQueryId() + ".pb"));
+            out.Write(data);
+            out.Finish();
+        }
+    }
+    void UpdateConfig(const NKikimrConfig::TTableServiceConfig&) override {}
+    bool IsNull() override { return false; }
+};
+
+class TBenchmarkReplayBackendFactory final : public IQueryReplayBackendFactory {
+public:
+    IQueryReplayBackend* Create(const NKikimrConfig::TTableServiceConfig&, TIntrusivePtr<TKqpCounters>) override {
+        return new TBenchmarkReplayBackend;
+    }
+};
+
 void ConfigureBenchmark(Tests::TServerSettings& settings, const NJson::TJsonValue& baseStatistics) {
     auto* config = settings.AppConfig->MutableTableServiceConfig();
+    if (GetTestParam("CAPTURE_TPCH_REPLAY") == "true") {
+        settings.SetQueryReplayBackendFactory(std::make_shared<TBenchmarkReplayBackendFactory>());
+        config->SetQueryReplayVersion(NKikimrConfig::TTableServiceConfig::V2);
+    }
     config->SetEnableNewRBO(true);
     config->SetEnableFallbackOnRowTables(false);
     config->SetEnableFallbackOnDML(false);

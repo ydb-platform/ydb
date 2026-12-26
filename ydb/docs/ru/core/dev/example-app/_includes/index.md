@@ -12,6 +12,8 @@
 - [Python](../python/index.md)
 - [Rust](../rust/index.md)
 
+[Пример на Haskell](../../../reference/languages-and-apis/odbc-driver.md#example) работает со справочником сериалов через ODBC.
+
 {% note info %}
 
 Дополнительную информацию о том, как работают эти примеры приложений, можно найти в [справочной документации {{ ydb-short-name }} SDK](../../../reference/ydb-sdk/index.md).

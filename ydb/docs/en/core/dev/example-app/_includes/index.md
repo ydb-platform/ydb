@@ -15,6 +15,8 @@ This section outlines the implementation of example applications, all designed t
 - [Python](../python/index.md)
 - [Rust](../rust/index.md)
 
+The [Haskell example](../../../reference/languages-and-apis/odbc-driver.md#example) queries the same TV series data through ODBC.
+
 {% note info %}
 
 Refer to [{{ ydb-short-name }} SDK reference documentation](../../../reference/ydb-sdk/index.md) for more details.

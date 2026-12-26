@@ -9,5 +9,7 @@ items:
   include:
     mode: link
     path: jdbc-driver/toc_p.yaml
+- name: ODBC-драйвер
+  href: odbc-driver.md
 - name: Model Context Protocol
   href: mcp/index.md

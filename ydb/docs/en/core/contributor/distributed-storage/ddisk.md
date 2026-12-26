@@ -113,7 +113,12 @@ Every source request receives a fresh cookie identifying the owning Sync and exp
 
 The reply contains one result per original segment in input order. A piece failure skips the rest of that segment, preserves completed writes, drains accepted local branches, and continues later segments while the actor remains healthy. Data, metadata, and session outcomes retain their error precedence, including metadata corruption overriding a session mismatch for the failed piece. Broken or Stopping abandons pending source replies, prevents new destination work, and drains accepted local work. An already accepted native piece may succeed during Stopping after both branches retire and its mapping is committed. Before replying, Sync also waits for the final mapping-commit gate, including an error behind an unrelated allocation already in progress.
 
-A destination DDisk in the Broken state rejects new Sync requests with top-level `BROKEN` until it enters Stopping. In Stopping, it rejects new Sync requests with `SESSION_MISMATCH`. A Sync already in progress returns top-level `BROKEN` if the destination is Broken when the operation completes, including during shutdown. If a source read returns `BROKEN` and the destination is still running when Sync completes, the top-level status is `ERROR` and the affected segment returns `BROKEN`. If the destination is Stopping when Sync completes and its mapping is still uncommitted, the top-level status and every segment return `SESSION_MISMATCH`, unless the destination itself is Broken.
+A destination DDisk in the Broken state rejects new Sync requests with top-level `BROKEN`. Once it enters Stopping, it rejects new requests with `SESSION_MISMATCH`. If the destination is Broken when an in-flight Sync completes, both the top-level status and all segment statuses are `BROKEN`, even during shutdown.
+
+If a source read returns `BROKEN` and the destination is still running when Sync completes, Sync returns `ERROR` overall and `BROKEN` for the affected segment. For the same source error, if the destination is stopping but is not Broken, Sync returns `SESSION_MISMATCH` overall. The segment statuses depend on whether the destination has committed the chunk mapping:
+
+- Before the commit, all segments return `SESSION_MISMATCH`.
+- After the commit, the affected segment retains `BROKEN`. For example, if the first source returned `BROKEN` and shutdown interrupts the read from the second source, the two segment statuses are `BROKEN` and `SESSION_MISMATCH`, respectively.
 
 The operation reports `TEvSyncResult` after processing its destination work. It does not erase source PB records. The client decides when enough replicas have been flushed, whether repair is required, and when [PB erase](persistent-buffer.md#erase) is safe. A PB source can be remote even when it occupies the same logical DBG index as the destination DDisk.
 
@@ -225,10 +230,7 @@ operation to an actor-owned map; timers contain only IDs. Broken/Stopping cancel
 parked operations and stale timers do nothing. Exhaustion returns `ERROR` with
 attempt count and last errno; ordinary-I/O error mapping is unchanged.
 
-PB restore consumes payloads only after successful reads. The first failed read
-enters Broken and fails queued requests with `BROKEN`; late completions only
-retire accounting and cannot parse data, resume recovery or publish readiness.
-The restore set continues to mean chunks already scheduled.
+During PB restore, the actor processes data only after a successful read. If PDisk returns `INVALID_OWNER` or `INVALID_ROUND`, the actor has lost its PDisk session. It enters Stopping and rejects queued requests with `SESSION_MISMATCH`. Other read failures put the actor in the Broken state and fail queued requests with `BROKEN`. Late completions only update accounting. They cannot parse data, resume recovery or publish readiness. The restore set continues to mean chunks already scheduled.
 
 For a NodeWarden-requested PDisk restart, NodeWarden first requests shutdown of
 all affected DDisk actor incarnations. Each DDisk requests shutdown of its PB

@@ -21,6 +21,15 @@ void TQueryReplayConfig::ParseConfig(int argc, const char** argv) {
     opts.AddLongOption("threads", "Number of ActorSystem threads").StoreResult(&ActorSystemThreadsCount);
     opts.AddLongOption("udf-file", "UDFS to load").AppendTo(&UdfFiles);
     opts.AddLongOption("query", "Single binary protobuf or legacy JSON replay file").StoreResult(&QueryFile);
+    opts.AddLongOption("analysis-script", "Trusted Python analysis script (repeatable)")
+        .RequiredArgument("NAME=PATH").Handler1T<TString>([this](const TString& value) {
+            Analysis.AddScript(value);
+        });
+    opts.AddLongOption("analysis-dst", "YT table for per-script results").StoreResult(&AnalysisDst);
+    opts.AddLongOption("analysis-image", "YT job image with Python and script dependencies").StoreResult(&AnalysisImage);
+    opts.AddLongOption("analysis-interpreter", "Python 3 executable on the worker").StoreResult(&Analysis.Interpreter);
+    opts.AddLongOption("analysis-timeout", "Seconds per analysis, including worker startup (default 30)")
+        .StoreResult(&Analysis.TimeoutSeconds);
     opts.AddLongOption("feature-flag", "Override a TFeatureFlags field (repeatable)")
         .RequiredArgument("Name=Value").Handler1T<TString>([this](const TString& value) {
             Overrides.SetFeatureFlag(value);
@@ -33,6 +42,15 @@ void TQueryReplayConfig::ParseConfig(int argc, const char** argv) {
     opts.AddLongOption("antlr4-parser-ambiguity-error", "Check queries ambiguity").NoArgument().SetFlag(&Antlr4ParserIsAmbiguityError);
 
     NLastGetopt::TOptsParseResult parseResult(&opts, argc, argv);
+    Y_ENSURE(Analysis.TimeoutSeconds && Analysis.Interpreter, "Analysis requires a positive timeout and an interpreter");
+    if (QueryFile) {
+        Y_ENSURE(!AnalysisDst && !AnalysisImage, "--analysis-dst and --analysis-image are YT-only");
+    } else if (!Analysis.Scripts.empty()) {
+        Y_ENSURE(AnalysisDst && AnalysisDst != DstPath && AnalysisDst != SrcPath,
+            "YT analysis requires a distinct --analysis-dst table");
+    } else {
+        Y_ENSURE(!AnalysisDst && !AnalysisImage, "YT analysis options require --analysis-script");
+    }
 }
 
 THolder<TActorSystemSetup> BuildActorSystemSetup(ui32 threads, ui32 pools) {

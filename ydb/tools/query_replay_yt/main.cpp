@@ -7,7 +7,9 @@
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <ydb/library/yql/providers/common/http_gateway/yql_http_gateway.h>
 
+#include <library/cpp/json/json_writer.h>
 #include <library/cpp/monlib/dynamic_counters/counters.h>
+#include <library/cpp/yson/node/node_io.h>
 
 #include <yt/cpp/mapreduce/interface/operation.h>
 #include <yt/cpp/mapreduce/interface/client.h>
@@ -90,6 +92,9 @@ class TQueryReplayMapper
     bool Antlr4ParserIsAmbiguityError = false;
     NQueryReplay::TReplayOverrides Overrides;
     bool UdfLoadFailed = false;
+    NQueryReplay::TAnalysisConfig Analysis;
+    THolder<NQueryReplay::TAnalysisWorker> Worker;
+    bool AnalysisFailed = false;
 
 public:
     static TString GetFailReason(const TQueryReplayEvents::TCheckQueryPlanStatus& status) {
@@ -129,7 +134,7 @@ public:
 
     TQueryReplayMapper() = default;
 
-    Y_SAVELOAD_JOB(UdfFiles, ActorSystemThreadsCount, YqlLogPriority, Antlr4ParserIsAmbiguityError, Overrides);
+    Y_SAVELOAD_JOB(UdfFiles, ActorSystemThreadsCount, YqlLogPriority, Antlr4ParserIsAmbiguityError, Overrides, Analysis);
 
     explicit TQueryReplayMapper(const TQueryReplayConfig& config)
         : UdfFiles(config.UdfFiles)
@@ -137,9 +142,13 @@ public:
         , YqlLogPriority(config.YqlLogLevel)
         , Antlr4ParserIsAmbiguityError(config.Antlr4ParserIsAmbiguityError)
         , Overrides(config.Overrides)
+        , Analysis(config.Analysis)
     {}
 
     void Start(NYT::TTableWriter<NYT::TNode>*) override {
+        if (!Analysis.Scripts.empty()) {
+            Worker = MakeHolder<NQueryReplay::TAnalysisWorker>(Analysis);
+        }
         YqlLogger = std::make_unique<NYql::NLog::YqlLoggerScope>(&Cerr);
         NYql::NDq::SetYqlLogLevels(YqlLogPriority);
 
@@ -211,6 +220,36 @@ public:
         return future.ExtractValueSync();
     }
 
+    void Analyze(NYT::TTableWriter<NYT::TNode>* out, TStringBuf id, TStringBuf status,
+                 TStringBuf oldPlan, TStringBuf newPlan) {
+        for (const auto& result : Worker->Analyze(id, status, oldPlan, newPlan)) {
+            if (out) {
+                out->AddRow(NYT::NodeFromJsonValue(result), 1);
+            } else {
+                Cout << NJson::WriteJson(result, false) << Endl;
+                AnalysisFailed |= result["analysis_status"].GetStringSafe() == "error";
+            }
+        }
+    }
+
+    auto ProcessReplay(const TReplayPtr& replay, NYT::TTableWriter<NYT::TNode>* out) {
+        auto response = RunReplay(replay);
+        if (Worker) {
+            // Analyze successes too, before filtering or truncating the failure table.
+            TString status = "unsupported_query_type";
+            if (response) {
+                status = response->Status == TQueryReplayEvents::Success ? "success" : GetFailReason(response->Status);
+            }
+            Analyze(out, replay->GetQueryId(), status, replay->GetQueryPlan(),
+                response ? TStringBuf(response->Plan) : TStringBuf());
+        }
+        return response;
+    }
+
+    bool HasAnalysisFailed() const {
+        return AnalysisFailed;
+    }
+
     void Do(NYT::TTableReader<NYT::TNode>* in, NYT::TTableWriter<NYT::TNode>* out) override {
         for (; in->IsValid(); in->Next()) {
             const auto& row = in->GetRow();
@@ -223,10 +262,15 @@ public:
                 error["fail_reason"] = GetFailReason(TQueryReplayEvents::QrInternalError);
                 error["extra_message"] = TruncateOutputField(e.what(), "extra_message", {});
                 out->AddRow(error);
+                if (Worker) {
+                    const auto id = row.HasKey("query_id") && row["query_id"].IsString()
+                        ? TStringBuf(row["query_id"].AsString()) : TStringBuf();
+                    Analyze(out, id, "qr_internal_error", {}, {});
+                }
                 continue;
             }
 
-            auto response = RunReplay(replay);
+            auto response = ProcessReplay(replay, out);
             if (!response || response->Status == TQueryReplayEvents::MissingTableMetadata) {
                 continue;
             }
@@ -248,6 +292,7 @@ public:
     }
 
     void Finish(NYT::TTableWriter<NYT::TNode>*) override {
+        Worker.Reset();
         ActorSystem->Stop();
     }
 
@@ -255,6 +300,17 @@ public:
         return UdfLoadFailed;
     }
 };
+
+static NYT::TTableSchema AnalysisSchema() {
+    NYT::TTableSchema schema;
+    for (const auto* key : {"query_id", "analysis_name", "script_hash", "replay_status", "analysis_status", "error"}) {
+        schema.AddColumn(NYT::TColumnSchema().Name(key).Type(NYT::VT_STRING));
+    }
+    schema.AddColumn(NYT::TColumnSchema().Name("duration_us").Type(NYT::VT_INT64));
+    schema.AddColumn(NYT::TColumnSchema().Name("features").Type(NYT::VT_ANY));
+    schema.AddColumn(NYT::TColumnSchema().Name("checks").Type(NYT::VT_ANY));
+    return schema;
+}
 
 static NYT::TTableSchema OutputSchema() {
     NYT::TTableSchema schema;
@@ -284,7 +340,12 @@ int main(int argc, const char** argv) {
     NYT::Initialize(argc, argv);
 
     TQueryReplayConfig config;
-    config.ParseConfig(argc, argv);
+    try {
+        config.ParseConfig(argc, argv);
+    } catch (const std::exception& e) {
+        Cerr << "Invalid replay configuration: " << e.what() << Endl;
+        return EXIT_FAILURE;
+    }
     Cerr << "query_replay_yt config: "
         << "cluster=" << config.Cluster
         << ", src-path=" << config.SrcPath
@@ -321,7 +382,7 @@ int main(int argc, const char** argv) {
             Cerr << table.Utf8DebugString() << Endl;
         }
 
-        auto result = fakeMapper.RunReplay(std::move(replay));
+        auto result = fakeMapper.ProcessReplay(replay, nullptr);
         if (!result) {
             if (fakeMapper.HasUdfLoadFailed()) {
                 Cerr << "One or more --udf-file failed to load" << Endl;
@@ -337,7 +398,7 @@ int main(int argc, const char** argv) {
             Cerr << "One or more --udf-file failed to load" << Endl;
             return EXIT_FAILURE;
         }
-        return 0;
+        return fakeMapper.HasAnalysisFailed() ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 
     if (config.Cluster.empty() || config.SrcPath.empty() || config.DstPath.empty()) {
@@ -362,6 +423,19 @@ int main(int argc, const char** argv) {
             continue;
         }
         userJobSpec.AddLocalFile(udf, NYT::TAddLocalFileOptions().PathInJob(udfInJob));
+    }
+
+    if (!config.Analysis.Scripts.empty()) {
+        spec.AddOutput<NYT::TNode>(NYT::TRichYPath(config.AnalysisDst).Schema(AnalysisSchema()));
+        if (config.AnalysisImage) {
+            userJobSpec.DockerImage(config.AnalysisImage);
+        }
+        size_t index = 0;
+        for (auto& script : config.Analysis.Scripts) {
+            const TString path = TStringBuilder() << "qr_analysis_" << index++ << ".py";
+            userJobSpec.AddLocalFile(script.Path, NYT::TAddLocalFileOptions().PathInJob(path));
+            script.Path = path;
+        }
     }
 
     spec.MapperSpec(userJobSpec);

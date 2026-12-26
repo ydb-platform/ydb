@@ -128,6 +128,12 @@ endpoints = {pile.name: ["grpc://" + node.endpoint for node in pile.nodes] for p
 await cluster.kill("a")
 ```
 
+Before conversion, `GetClusterState` returns `NOT_FOUND` unless the caller sets
+`include_unbridged_status`. This report uses the admin credential when configured,
+otherwise the normal read policy. The mock treats configured hosts as running
+with BridgeConfig. Down nodes and nodes without a reachable heartbeat sample
+are listed as unreported. Inventory-only hosts are excluded.
+
 The nodes serve `GetClusterState` (plain and with pile connectivity),
 `UpdateClusterState` with `expected_generation`, `SelfCheck` with
 `BRIDGE_GROUP` RED issues for blamed piles (and the BSC-unavailable fallback),

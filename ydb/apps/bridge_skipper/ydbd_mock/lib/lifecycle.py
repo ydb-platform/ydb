@@ -92,8 +92,12 @@ def start(current, kind, name, names, *, skip_storage_pool_conversion=False, ena
         return fail("Self-management must be enabled for piles to be %s the cluster" % verb)
     if name not in current.registered_names(names):
         return fail("Pile '%s' is not listed in BridgeConfig" % name)
-    if current.pending_pile_operation:
-        return fail("Operation on pile '%s' is in progress" % current.pending_pile_operation["pile_name"])
+    pending = current.pending_pile_operation
+    if pending:
+        # As in distconf, removing the same pile replaces a stuck addition and its error.
+        cancels_add = kind == "remove" and pending["kind"] == "ADD" and pending["pile_name"] == name
+        if not cancels_add:
+            return fail("Operation on pile '%s' is in progress" % pending["pile_name"])
     index = names.index(name)
     expected = Stored.INACTIVE if kind == "add" else Stored.DISCONNECTED
     if current.stored(index) != expected:

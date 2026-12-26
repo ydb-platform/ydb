@@ -1,0 +1,1 @@
+Fixed delayed shutdown of `ydb workload` commands when statistics output fell behind or the reporting window exceeded the remaining run time. The CLI now combines missed windows and reports rates over the elapsed interval. SQS readers and writers stop queuing new requests at the deadline.

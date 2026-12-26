@@ -151,14 +151,8 @@ namespace NYdb::NConsoleClient {
             receiveMessageRequest.SetAdditionalCustomHeaderValue(
                 AMZ_TARGET_HEADER, SQS_TARGET_RECEIVE_MESSAGE);
 
-            {
-                std::unique_lock locker(*params.Mutex);
-                // WorkersCount tasks are running in parallel and also WorkersCount tasks are waiting in executor queue
-                while (*params.StartedCount >= params.WorkersCount * 2) {
-                    params.FinishedCond->wait(locker);
-                }
-
-                ++(*params.StartedCount);
+            if (!TryStartSqsRequest(params, endTime)) {
+                break;
             }
 
             params.StatsCollector->AddPushAsyncRequestTaskToQueueEvent(

@@ -204,6 +204,10 @@ class Topology:
         self.tls = tls
         self.data_centers = dict(data_centers or {})
         if isinstance(nodes_per_pile, dict):
+            known_piles = set(self.pile_names)
+            for name in nodes_per_pile:
+                if name not in known_piles:
+                    raise TopologyError("unknown pile in per_pile: %r" % (name,))
             self.nodes_per_pile = {name: int(nodes_per_pile.get(name, 3)) for name in self.pile_names}
         else:
             self.nodes_per_pile = {name: int(nodes_per_pile) for name in self.pile_names}

@@ -113,15 +113,9 @@ private:
     }
 
     void DoFinish() override {
-        if (!Retried_) {
-            const TDuration duration = GetRequestDuration();
-            this->Send(
-                QueueLeader_,
-                new TSqsEvents::TEvLocalCounterChanged(
-                    TSqsEvents::TEvLocalCounterChanged::ECounterType::ReceiveMessageImmediateDuration,
-                    duration.MilliSeconds()
-                )
-            );
+        if (!Retried_ && QueueCounters_) {
+            auto* detailedCounters = QueueCounters_->GetDetailedCounters();
+            COLLECT_HISTOGRAM_COUNTER(detailedCounters, ReceiveMessageImmediate_Duration, GetRequestDuration().MilliSeconds());
         }
     }
 

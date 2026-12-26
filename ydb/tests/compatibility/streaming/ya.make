@@ -9,6 +9,10 @@ FORK_TESTS()
 FORK_SUBTESTS()
 SPLIT_FACTOR(10)
 
+PY_SRCS(
+    common.py
+)
+
 TEST_SRCS(
     test_scalar_topic_write.py
     test_streaming.py

@@ -4,25 +4,6 @@
 
 namespace NKikimr::NSQS {
 
-extern const char* const GetQueueParamsQuery = R"__(
---!syntax_v1
-DECLARE $NAME AS Utf8;
-DECLARE $USER_NAME AS Utf8;
-
-SELECT
-    QueueId,
-    QueueState,
-    FifoQueue,
-    TopicCreated,
-    Shards,
-    Version,
-    Partitions,
-    TablesFormat
-FROM `%1$s/.Queues`
-WHERE Account = $USER_NAME
-  AND QueueName = $NAME;
-)__";
-
 extern const char* const MatchQueueAttributesQuery = R"__(
 --!syntax_v1
 DECLARE $QUEUE_ID_NUMBER AS Uint64;

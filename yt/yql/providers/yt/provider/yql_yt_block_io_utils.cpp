@@ -24,7 +24,9 @@ bool CheckBlockIOSupportedTypes(
         }
     } else if (itemType.GetKind() == ETypeAnnotationKind::Struct) {
         auto& items = itemType.Cast<TStructExprType>()->GetItems();
-        if (items.empty() || items.size() > wideFlowLimit) {
+        // Allow block lists with no columns for YtBlockTableContent
+        const bool allowEmpty = type.GetKind() == ETypeAnnotationKind::List && wideFlowLimit > 0;
+        if ((items.empty() && !allowEmpty) || items.size() > wideFlowLimit) {
             unsupportedTypeHandler("fields count doesn't satisfy wide flow requirements");
             return false;
         }

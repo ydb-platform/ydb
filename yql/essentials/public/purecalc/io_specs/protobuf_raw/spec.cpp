@@ -2,7 +2,7 @@
 #include "spec.h"
 
 #include <yql/essentials/public/udf/udf_value.h>
-#include <yql/essentials/utils/yql_panic.h>
+#include <util/generic/yexception.h>
 #include <google/protobuf/reflection.h>
 
 #include <utility>
@@ -183,7 +183,7 @@ void FillFieldMappingsImpl(
     const THashMap<TString, TString>& inverseFieldRenames) {
     static const THashMap<TString, TString> EmptyInverseFieldRenames;
     const TStructTypeInspector structure(helper, fromType);
-    YQL_ENSURE(structure, "Expected a struct type");
+    Y_ENSURE(structure, "Expected a struct type");
     mappings.resize(structure.GetMembersCount());
     for (ui32 i = 0; i < structure.GetMembersCount(); ++i) {
         const auto memberName = structure.GetMemberName(i);
@@ -194,7 +194,7 @@ void FillFieldMappingsImpl(
 
         mappings[i].Name = fieldName;
         mappings[i].Field = toType.FindFieldByName(fieldName);
-        YQL_ENSURE(
+        Y_ENSURE(
             mappings[i].Field || timestampColumn && *timestampColumn == fieldName,
             "Missing field: " << fieldName);
 
@@ -208,7 +208,7 @@ void FillFieldMappingsImpl(
             }
         }
         const TStructTypeInspector nested(helper, fieldType);
-        YQL_ENSURE(nested || TDataTypeInspector(helper, fieldType), "Unsupported type for field " << fieldName);
+        Y_ENSURE(nested || TDataTypeInspector(helper, fieldType), "Unsupported type for field " << fieldName);
         if (nested) {
             FillFieldMappingsImpl(
                 helper, fieldType,
@@ -272,7 +272,7 @@ void FillInputValue(
     for (ui32 i = 0; i < mappings.size(); ++i) {
         const auto& mapping = mappings[i];
         if (!mapping.Field) {
-            YQL_ENSURE(timestampColumn && mapping.Name == *timestampColumn);
+            Y_ENSURE(timestampColumn && mapping.Name == *timestampColumn);
             destination[i] = TUnboxedValuePod(worker.GetCurrentTimeMicroseconds());
             continue;
         }
@@ -870,7 +870,7 @@ public:
 
         auto status = WorkerHolder_->Fetch(value);
 
-        YQL_ENSURE(status != EFetchStatus::Yield, "Yield is not supported in pull mode");
+        Y_ENSURE(status != EFetchStatus::Yield, "Yield is not supported in pull mode");
 
         if (status == EFetchStatus::Finish) {
             WorkerHolder_->CheckState(true);

@@ -1362,6 +1362,66 @@ Y_UNIT_TEST(TestValue) {
     }
 } // TestValue
 
+Y_UNIT_TEST(TestValueMergeSpecialCases) {
+    google::protobuf::Value value;
+    value.set_string_value("keep");
+    MergeJson2Proto(NJson::TJsonValue(NJson::JSON_NULL), value);
+    UNIT_ASSERT(value.has_string_value());
+    UNIT_ASSERT_VALUES_EQUAL(value.string_value(), "keep");
+
+    MergeJson2Proto(NJson::TJsonValue(), value);
+    UNIT_ASSERT(value.kind_case() == google::protobuf::Value::KIND_NOT_SET);
+
+    MergeJson2Proto(NJson::TJsonValue(false), value);
+    UNIT_ASSERT(value.has_bool_value());
+    UNIT_ASSERT(!value.bool_value());
+
+    MergeJson2Proto(NJson::TJsonValue(NJson::JSON_MAP), value);
+    UNIT_ASSERT(value.has_struct_value());
+    UNIT_ASSERT(value.struct_value().fields().empty());
+
+    MergeJson2Proto(NJson::TJsonValue(NJson::JSON_ARRAY), value);
+    UNIT_ASSERT(value.has_list_value());
+    UNIT_ASSERT(value.list_value().values().empty());
+}
+
+Y_UNIT_TEST(TestValueNested) {
+    NJson::TJsonValue json(NJson::JSON_MAP);
+    json["numbers"].AppendValue(1LL << 53);
+    json["numbers"].AppendValue(Max<i64>());
+    json["numbers"].AppendValue(Max<ui64>());
+    json["numbers"].AppendValue(1.25);
+    json["string"] = TString("a\0b", 3);
+    json["null"] = NJson::TJsonValue(NJson::JSON_NULL);
+    json["undefined"] = NJson::TJsonValue();
+    json["nested"].AppendValue(NJson::TJsonValue(NJson::JSON_MAP));
+    json["nested"].AppendValue(NJson::TJsonValue(NJson::JSON_ARRAY));
+
+    google::protobuf::Value expected;
+    auto& fields = *expected.mutable_struct_value()->mutable_fields();
+    auto* numbers = fields["numbers"].mutable_list_value();
+    numbers->add_values()->set_number_value(static_cast<double>(1LL << 53));
+    // GetDouble() returns zero for integers outside its supported conversion range.
+    numbers->add_values()->set_number_value(0.0);
+    numbers->add_values()->set_number_value(0.0);
+    numbers->add_values()->set_number_value(1.25);
+    fields["string"].set_string_value(TString("a\0b", 3));
+    fields["null"];
+    fields["undefined"];
+    auto* nested = fields["nested"].mutable_list_value();
+    nested->add_values()->mutable_struct_value();
+    nested->add_values()->mutable_list_value();
+
+    google::protobuf::Value value;
+    value.set_string_value("replace");
+    MergeJson2Proto(json, value);
+    UNIT_ASSERT_PROTOS_EQUAL(value, expected);
+
+    google::protobuf::Struct structProto;
+    Json2Proto(json, structProto);
+    UNIT_ASSERT_PROTOS_EQUAL(structProto, expected.struct_value());
+}
+
 Y_UNIT_TEST(TestStruct) {
     NJson::TJsonValue json;
     json["str"] = "TestString";

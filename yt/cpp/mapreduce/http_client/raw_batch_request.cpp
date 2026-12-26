@@ -349,7 +349,11 @@ void THttpRawBatchRequest::ExecuteBatch(const TExecuteBatchOptions& options)
             SetErrorResult(std::current_exception());
             throw;
         }
-        ParseResponse(std::move(result), RequestRetryPolicy_.Get());
+        bool hasRetriableErrors;
+        ParseResponse(result, RequestRetryPolicy_, hasRetriableErrors);
+        if (!hasRetriableErrors) {
+            RequestRetryPolicy_->DiscountLastAttempt();
+        }
     }
 }
 
@@ -676,16 +680,18 @@ void THttpRawBatchRequest::FillParameterList(size_t maxSize, TNode* result, TIns
 void THttpRawBatchRequest::ParseResponse(
     const TResponseInfo& requestResult,
     const IRequestRetryPolicyPtr& retryPolicy,
+    bool& hasRetriableErrors,
     TInstant now)
 {
     TNode node = NodeFromYsonString(requestResult.Response);
-    return ParseResponse(node, requestResult.RequestId, retryPolicy, now);
+    ParseResponse(std::move(node), requestResult.RequestId, retryPolicy, hasRetriableErrors, now);
 }
 
 void THttpRawBatchRequest::ParseResponse(
     TNode node,
     const TString& requestId,
     const IRequestRetryPolicyPtr& retryPolicy,
+    bool& hasRetriableErrors,
     TInstant now)
 {
     auto& responseList = node.IsMap() ? node.ChildAsList("results") : node.AsList();
@@ -695,6 +701,7 @@ void THttpRawBatchRequest::ParseResponse(
         " size of batch: " << BatchItemList_.size() <<
         " size of server response: " << size << '.');
 
+    hasRetriableErrors = false;
     for (size_t i = 0; i != size; ++i) {
         try {
             EnsureType(responseList[i], TNode::Map);
@@ -708,7 +715,9 @@ void THttpRawBatchRequest::ParseResponse(
                     BatchItemList_[i].ResponseParser->SetResponse(Nothing());
                 } else {
                     TErrorResponse error(TYtError(errorIt->second), requestId);
-                    if (auto curInterval = IsRetriable(error) ? retryPolicy->OnRetriableError(error) : Nothing()) {
+                    const bool retriable = IsRetriable(error);
+                    hasRetriableErrors |= retriable;
+                    if (auto curInterval = retriable ? retryPolicy->OnRetriableError(error) : Nothing()) {
                         YT_TLOG_INFO("Batch subrequest failed; will retry")
                             .With("Request", RequestInfo(BatchItemList_[i].Parameters))
                             .With("Error", error.what());

@@ -280,8 +280,7 @@ class SessionPoolImpl(object):
                 self._waiters[waiter] = waiter
                 if self._active_count < self._size:
                     self._logger.debug(
-                        "Session pool is not large enough (active_count < size: %d < %d). "
-                        "will create a new session.",
+                        "Session pool is not large enough (active_count < size: %d < %d). will create a new session.",
                         self._active_count,
                         self._size,
                     )

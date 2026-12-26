@@ -110,6 +110,7 @@ Y_UNIT_TEST_SUITE(TElasticQueueTest) {
     }
 
     Y_UNIT_TEST(FillTest) {
+        UNIT_ASSERT_EXCEPTION(MakeQueue<TElasticQueue>()->Start(1, 0), yexception);
         FillTest<TElasticQueue>();
     }
 

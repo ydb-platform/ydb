@@ -412,6 +412,7 @@ struct TUdfCachedInfo {
 struct TLineageStats {
     TMaybe<bool> Correct;
     TMaybe<bool> CorrectStandalone;
+    ui64 ReplaySkipped = 0;
     ui64 Size = 0;
     ui64 Memory = 0;
     ui64 Duration = 0;
@@ -587,6 +588,8 @@ struct TTypeAnnotationContext: public TThrRefBase {
     NYT::TNode FlexibleStats = NYT::TNode::CreateMap();
     TLineageStats LineageStats;
     TLineageSettings LineageSettings;
+    // Set by rewrites that can change conservative field dependencies.
+    bool MayChangeLineage = false;
     // Report comparison failures after stages that can trigger DQ fallback.
     bool HasLineageReplayMismatch = false;
     bool FuzzUntypedLambda = false;

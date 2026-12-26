@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
+import copy
 import decimal
+import typing
 from google.protobuf import struct_pb2
 
-from . import issues, types, _apis
+from . import issues, models, types, _apis
 
 _SHIFT_BIT_COUNT = 64
 _SHIFT = 2**64
@@ -62,7 +64,16 @@ def _pb_to_decimal(type_pb, value_pb, table_client_settings):
         return decimal.Decimal("Inf")
     elif int128_value == _DecimalSignedInfRepr:
         return decimal.Decimal("-Inf")
-    return decimal.Decimal(int128_value) / decimal.Decimal(10**type_pb.decimal_type.scale)
+
+    scale = type_pb.decimal_type.scale
+    if not scale or not int128_value:
+        return decimal.Decimal(int128_value)
+
+    # Trim only fractional zeros and construct the value without context-dependent division.
+    while scale and int128_value % 10 == 0:
+        int128_value //= 10
+        scale -= 1
+    return decimal.Decimal(f"{int128_value}e-{scale}")
 
 
 def _pb_to_primitive(type_pb, value_pb, table_client_settings):
@@ -165,7 +176,37 @@ def _decimal_to_int128(value_type, value):
     return int128_value
 
 
-def _decimal_to_pb(value_type, value):
+_EXPLICIT_MODEL = object()
+
+
+class _ModelSerializationError(models.ModelConversionError):
+    """Collect path components as the serializer unwinds, without tracking successful values."""
+
+    def __init__(self, path, type_pb, cause):
+        self.path = path
+        self.type_pb = type_pb
+        self.cause = cause
+
+    def __str__(self):
+        type_pb = models._unwrap_optional_proto(self.type_pb)
+        kind = type_pb.WhichOneof("type")
+        if kind in ("type_id", "decimal_type"):
+            target = str(type_to_native(type_pb))
+        else:
+            target = kind.removesuffix("_type").capitalize()
+        return f"Failed to serialize {self.path.lstrip('.')} as {target}: {self.cause}"
+
+
+def _reraise_serialization_error(error, model_context, path, type_pb):
+    if isinstance(error, _ModelSerializationError):
+        error.path = path + error.path
+        raise
+    if not model_context:
+        raise
+    raise _ModelSerializationError(path, type_pb, error) from error
+
+
+def _decimal_to_pb(value_type, value, model_context=None):
     value_pb = _apis.ydb_value.Value()
     int128_value = _decimal_to_int128(value_type, value)
     if int128_value < 0:
@@ -178,51 +219,81 @@ def _decimal_to_pb(value_type, value):
     return value_pb
 
 
-def _primitive_to_pb(type_pb, value):
+def _primitive_to_pb(type_pb, value, model_context=None):
     value_pb = _apis.ydb_value.Value()
     data_type = _primitive_type_by_id.get(type_pb.type_id)
     data_type.set_value(value_pb, value)
     return value_pb
 
 
-def _optional_to_pb(type_pb, value):
+def _optional_to_pb(type_pb, value, model_context=None):
     if value is None:
         return _apis.ydb_value.Value(null_flag_value=struct_pb2.NULL_VALUE)
-    return _from_native_value(type_pb.optional_type.item, value)
+    return _from_native_value(type_pb.optional_type.item, value, model_context)
 
 
-def _list_to_pb(type_pb, value):
+def _list_to_pb(type_pb, value, model_context=None):
     value_pb = _apis.ydb_value.Value()
+    item_type = type_pb.list_type.item
     for element in value:
         value_item_proto = value_pb.items.add()
-        value_item_proto.MergeFrom(_from_native_value(type_pb.list_type.item, element))
+        try:
+            value_item_proto.MergeFrom(_from_native_value(item_type, element, model_context))
+        except Exception as error:
+            _reraise_serialization_error(error, model_context, f"[{len(value_pb.items) - 1}]", item_type)
     return value_pb
 
 
-def _tuple_to_pb(type_pb, value):
+def _tuple_to_pb(type_pb, value, model_context=None):
     value_pb = _apis.ydb_value.Value()
     for element_type, element_value in zip(type_pb.tuple_type.elements, value):
         value_item_proto = value_pb.items.add()
-        value_item_proto.MergeFrom(_from_native_value(element_type, element_value))
+        try:
+            value_item_proto.MergeFrom(_from_native_value(element_type, element_value, model_context))
+        except Exception as error:
+            _reraise_serialization_error(error, model_context, f"[{len(value_pb.items) - 1}]", element_type)
     return value_pb
 
 
-def _dict_to_pb(type_pb, value):
+def _dict_to_pb(type_pb, value, model_context=None):
     value_pb = _apis.ydb_value.Value()
+    key_type = type_pb.dict_type.key
+    payload_type = type_pb.dict_type.payload
+    has_payload = payload_type.WhichOneof("type") != "void_type"
     for key, payload in value.items():
         kv_pair = value_pb.pairs.add()
-        kv_pair.key.MergeFrom(_from_native_value(type_pb.dict_type.key, key))
-        if payload:
-            kv_pair.payload.MergeFrom(_from_native_value(type_pb.dict_type.payload, payload))
+        try:
+            kv_pair.key.MergeFrom(_from_native_value(key_type, key, model_context))
+        except Exception as error:
+            _reraise_serialization_error(error, model_context, f"[{len(value_pb.pairs) - 1}].key", key_type)
+        if has_payload:
+            try:
+                kv_pair.payload.MergeFrom(_from_native_value(payload_type, payload, model_context))
+            except Exception as error:
+                _reraise_serialization_error(error, model_context, f"[{len(value_pb.pairs) - 1}].value", payload_type)
     return value_pb
 
 
-def _struct_to_pb(type_pb, value):
+def _struct_to_pb(type_pb, value, model_context=None):
     value_pb = _apis.ydb_value.Value()
+    if model_context is not None and model_context is not _EXPLICIT_MODEL:
+        model_context.validate(value, type_pb)
+    is_dict = isinstance(value, dict)
+    aliases = None
+    if not is_dict:
+        aliases = models.get_model_field_names(type(value))
+        if aliases is not None and model_context is None:
+            model_context = _EXPLICIT_MODEL
     for member in type_pb.struct_type.members:
         value_item_proto = value_pb.items.add()
-        value_item = value[member.name] if isinstance(value, dict) else getattr(value, member.name)
-        value_item_proto.MergeFrom(_from_native_value(member.type, value_item))
+        name = member.name
+        if aliases:
+            name = aliases.get(name, name)
+        try:
+            value_item = value[name] if is_dict else getattr(value, name)
+            value_item_proto.MergeFrom(_from_native_value(member.type, value_item, model_context))
+        except Exception as error:
+            _reraise_serialization_error(error, model_context, f".{member.name}", member.type)
     return value_pb
 
 
@@ -270,14 +341,23 @@ def type_to_native(type_pb):
     return _type_to_native_map.get(type_pb.WhichOneof("type"))(type_pb)
 
 
-def _from_native_value(type_pb, value):
-    return _from_native_map.get(type_pb.WhichOneof("type"))(type_pb, value)
+def _from_native_value(type_pb, value, model_context=None):
+    return _from_native_map.get(type_pb.WhichOneof("type"))(type_pb, value, model_context)
 
 
-def to_typed_value_from_native(type_pb, value):
+def to_typed_value_from_native(type_pb, value, *, name="value", model_context=None):
     typed_value = _apis.ydb_value.TypedValue()
     typed_value.type.MergeFrom(type_pb)
-    typed_value.value.MergeFrom(from_native_value(type_pb, value))
+    try:
+        typed_value.value.MergeFrom(_from_native_value(type_pb, value, model_context))
+    except Exception as error:
+        if isinstance(error, _ModelSerializationError):
+            error.path = name + error.path
+            raise models.ModelConversionError(str(error)) from error.cause
+        if model_context:
+            failure = _ModelSerializationError(name, type_pb, error)
+            raise models.ModelConversionError(str(failure)) from error
+        raise
     return typed_value
 
 
@@ -299,25 +379,37 @@ def parameters_to_pb(parameters_types, parameters_values):
     return param_values_pb
 
 
-def query_parameters_to_pb(parameters):
+def query_parameters_to_pb(parameters, type_mapping=None):
     if parameters is None or not parameters:
         return {}
 
-    parameters_types = {}
-    parameters_values = {}
+    type_mapping = type_mapping or None
+    result = {}
     for name, value in parameters.items():
-        if isinstance(value, types.TypedValue):
+        model_context = None
+        if isinstance(value, models.ModelValue):
+            model_context = _EXPLICIT_MODEL
+            value = types.TypedValue(value.value, models.get_value_adapter(value.annotation, type_mapping).ydb_type)
+        elif isinstance(value, types.TypedValue):
             if value.value_type is None:
-                value.value_type = _type_from_python_native(value.value)
+                value.value_type = _type_from_python_native(value.value, type_mapping, copy_shared_types=True)
+                if models.contains_model_type(value.value_type):
+                    value._inferred_model_type = value.value_type
+            if value.value_type is value._inferred_model_type:
+                model_context = models.InferredModelSchema(type_mapping)
         elif isinstance(value, tuple):
             value = types.TypedValue(*value)
         else:
-            value = types.TypedValue(value, _type_from_python_native(value))
+            inferred = _type_from_python_native(value, type_mapping)
+            if not isinstance(inferred, types.PrimitiveType) and models.contains_model_type(inferred):
+                model_context = models.InferredModelSchema(type_mapping)
+            value = types.TypedValue(value, inferred)
 
-        parameters_values[name] = value.value
-        parameters_types[name] = value.value_type
-
-    return parameters_to_pb(parameters_types, parameters_values)
+        value_type = value.value_type
+        if isinstance(value_type, (types.PrimitiveType, types.AbstractTypeBuilder)):
+            value_type = value_type.proto
+        result[name] = to_typed_value_from_native(value_type, value.value, name=name, model_context=model_context)
+    return result
 
 
 _from_python_type_map = {
@@ -329,31 +421,45 @@ _from_python_type_map = {
 }
 
 
-def _type_from_python_native(value):
+def _type_from_python_native(value, type_mapping=None, *, copy_shared_types=False):
     t = type(value)
+
+    if type_mapping is not None and t in type_mapping:
+        mapped = models.get_value_adapter(t, type_mapping).ydb_type
+        return copy.deepcopy(mapped) if copy_shared_types else mapped
 
     if t in _from_python_type_map:
         return _from_python_type_map[t]
 
-    if t == list:
+    if t == list:  # noqa: E721 - Preserve equality for types with custom metaclasses.
         if len(value) == 0:
             raise ValueError(
                 "Could not map empty list to any type, please specify "
                 "it manually by tuple(value, type) or ydb.TypedValue"
             )
-        entry_type = _type_from_python_native(value[0])
+        entry_type = _type_from_python_native(value[0], type_mapping, copy_shared_types=copy_shared_types)
         return types.ListType(entry_type)
 
-    if t == dict:
+    if t is dict:
         if len(value) == 0:
             raise ValueError(
                 "Could not map empty dict to any type, please specify "
                 "it manually by tuple(value, type) or ydb.TypedValue"
             )
-        entry = list(value.items())[0]
-        key_type = _type_from_python_native(entry[0])
-        value_type = _type_from_python_native(entry[1])
+        entry = next(iter(value.items()))
+        key_type = _type_from_python_native(entry[0], type_mapping, copy_shared_types=copy_shared_types)
+        value_type = _type_from_python_native(entry[1], type_mapping, copy_shared_types=copy_shared_types)
         return types.DictType(key_type, value_type)
+
+    model_adapter = models.try_get_model_adapter(t, type_mapping)
+    if model_adapter is not None:
+        # A caller can mutate the inferred builder exposed by TypedValue.
+        return copy.deepcopy(model_adapter.struct_type) if copy_shared_types else model_adapter.struct_type
+
+    try:
+        return models.get_value_adapter(t, type_mapping).ydb_type
+    except models.ModelDefinitionError:
+        pass
 
     raise ValueError(
         "Could not map value to any type, please specify it manually by tuple(value, type) or ydb.TypedValue"
@@ -379,11 +485,33 @@ def _detach_columns(columns):
     return holder.columns
 
 
+_ModelT = typing.TypeVar("_ModelT")
+
+
 class _ResultSet(object):
-    __slots__ = ("columns", "rows", "truncated", "snapshot", "index", "format", "arrow_format_meta", "data")
+    __slots__ = (
+        "columns",
+        "rows",
+        "truncated",
+        "snapshot",
+        "index",
+        "format",
+        "arrow_format_meta",
+        "data",
+        "_model_type_mapping",
+    )
 
     def __init__(
-        self, columns, rows, truncated, snapshot=None, index=None, format=None, arrow_format_meta=None, data=None
+        self,
+        columns,
+        rows,
+        truncated,
+        snapshot=None,
+        index=None,
+        format=None,
+        arrow_format_meta=None,
+        data=None,
+        type_mapping=None,
     ):
         self.columns = columns
         self.rows = rows
@@ -393,6 +521,28 @@ class _ResultSet(object):
         self.format = format
         self.arrow_format_meta = arrow_format_meta
         self.data = data
+        self._model_type_mapping = type_mapping
+
+    def iter_rows_as(
+        self, model_type: typing.Type[_ModelT], *, strict_columns: bool = False
+    ) -> typing.Iterator[_ModelT]:
+        """Iterate over VALUE rows converted to dataclass or Pydantic instances."""
+        from ydb.query import QueryResultSetFormat
+
+        if self.format == QueryResultSetFormat.ARROW or self.data is not None:
+            raise models.ModelConversionError("Arrow result sets cannot be converted to Python models")
+        adapter = models.get_model_adapter(model_type, self._model_type_mapping)
+        column_types = {column.name: column.type for column in self.columns}
+        if strict_columns and column_types:
+            adapter.validate_columns(column_types)
+        # Results constructed without schema metadata can only be checked row by row.
+        check_each_row = strict_columns and not column_types
+        for row in self.rows:
+            yield adapter.from_row(row, strict_columns=check_each_row, column_types=column_types)
+
+    def rows_as(self, model_type: typing.Type[_ModelT], *, strict_columns: bool = False) -> typing.List[_ModelT]:
+        """Return VALUE rows converted to dataclass or Pydantic instances."""
+        return list(self.iter_rows_as(model_type, strict_columns=strict_columns))
 
     def _extend(self, other):
         """Merge another stream part of the same result set into this one.
@@ -409,7 +559,7 @@ class _ResultSet(object):
             self.columns = other.columns
 
     @classmethod
-    def from_message(cls, message, table_client_settings=None, snapshot=None, index=None):
+    def from_message(cls, message, table_client_settings=None, snapshot=None, index=None, type_mapping=None):
         rows = []
         # prepare column parsers before actually parsing
         column_parsers = []
@@ -449,11 +599,19 @@ class _ResultSet(object):
         data = message.data if message.data else None
 
         return cls(
-            _detach_columns(message.columns), rows, message.truncated, snapshot, index, result_format, arrow_meta, data
+            _detach_columns(message.columns),
+            rows,
+            message.truncated,
+            snapshot,
+            index,
+            result_format,
+            arrow_meta,
+            data,
+            type_mapping,
         )
 
     @classmethod
-    def lazy_from_message(cls, message, table_client_settings=None, snapshot=None):
+    def lazy_from_message(cls, message, table_client_settings=None, snapshot=None, type_mapping=None):
         from ydb.query import QueryResultSetFormat, ArrowFormatMeta
 
         # No _detach_columns here on purpose: _LazyRows defers parsing and keeps
@@ -467,7 +625,9 @@ class _ResultSet(object):
             arrow_meta = ArrowFormatMeta.from_proto(message.arrow_format_meta)
 
         data = message.data if message.data else None
-        return cls(message.columns, rows, message.truncated, snapshot, None, result_format, arrow_meta, data)
+        return cls(
+            message.columns, rows, message.truncated, snapshot, None, result_format, arrow_meta, data, type_mapping
+        )
 
 
 ResultSet = _ResultSet
@@ -537,7 +697,6 @@ class _Row(_DotDict):
 
 
 class _LazyRowItem:
-
     __slots__ = ["_item", "_type", "_table_client_settings", "_processed", "_parser"]
 
     def __init__(self, proto_item, proto_type, table_client_settings, parser):
@@ -549,7 +708,6 @@ class _LazyRowItem:
 
     def get(self):
         if not self._processed:
-
             self._item = self._parser(self._type, self._item, self._table_client_settings)
             self._processed = True
         return self._item
@@ -642,7 +800,7 @@ class _LazyParser:
 
 
 class ResultSets(list):
-    def __init__(self, result_sets_pb, table_client_settings=None):
+    def __init__(self, result_sets_pb, table_client_settings=None, type_mapping=None):
         make_lazy = False if table_client_settings is None else table_client_settings._make_result_sets_lazy
 
         allow_truncated_result = _default_allow_truncated_result
@@ -652,7 +810,7 @@ class ResultSets(list):
         result_sets = []
         initializer = _ResultSet.from_message if not make_lazy else _ResultSet.lazy_from_message
         for result_set in result_sets_pb:
-            result_set = initializer(result_set, table_client_settings)
+            result_set = initializer(result_set, table_client_settings, type_mapping=type_mapping)
             if result_set.truncated and not allow_truncated_result:
                 raise issues.TruncatedResponseError("Response for the request was truncated by server")
             result_sets.append(result_set)

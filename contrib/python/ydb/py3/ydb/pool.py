@@ -581,8 +581,9 @@ class ConnectionPool(IConnectionPool):
         :param connection: A disconnected connection
         :return: None
         """
-        connection.close()
+        # Without discovery, keep the only channel so gRPC can reconnect.
         if self._discovery_thread:
+            connection.close()
             self._discovery_thread.notify_disconnected()
 
     def _pessimize_node(self, node_id: int) -> None:

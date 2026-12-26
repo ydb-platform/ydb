@@ -1042,13 +1042,13 @@ namespace NKikimr::NDDisk {
             (PersistentBufferSpaceAllocator.OwnedChunks.size() * SectorInChunk - PersistentBufferSpaceAllocator.GetFreeSpace()) * SectorSize;
     }
 
-    void TDDiskActor::HandleErasePart(TPersistentBufferDiskOperationInFlight& inflight, ui64 opCookie, ui64 partCookie, bool resultStatus) {
+    void TDDiskActor::HandleErasePart(TPersistentBufferDiskOperationInFlight& inflight, ui64 opCookie, ui64 partCookie, bool clearRecords) {
         auto eraseCnt = inflight.OperationCookies.erase(partCookie);
         Y_ABORT_UNLESS(eraseCnt == 1);
         Y_ABORT_UNLESS(inflight.Records.size() == 1);
         auto& inflightRecord = inflight.Records.front();
         inflightRecord.Span.Event("Part erased");
-        if (resultStatus) {
+        if (clearRecords) {
             ClearPersistentBufferRecords(inflight, partCookie);
         }
         if (inflight.OperationCookies.empty()) {
@@ -1136,41 +1136,35 @@ namespace NKikimr::NDDisk {
             inflight.ErrorMessage = ev->Get()->ErrorMessage;
         }
         if (ev->Get()->IsErase) {
-            Y_ABORT_UNLESS(inflight.Records.size() == 1);
-            auto& inflightRecord = inflight.Records[0];
-            auto itErase = inflight.Erases.find(partCookie);
-            Y_ABORT_UNLESS(itErase != inflight.Erases.end());
-            for (auto& e : itErase->second) {
-                auto it = PersistentBufferEraseInflightsByRecord.find(TPersistentBufferRecordId{inflightRecord.TabletId, e.Generation, e.Lsn, inflightRecord.DirectBlockGroupIndex});
-                if (it == PersistentBufferEraseInflightsByRecord.end()) {
-                    continue;
+            bool clearRecords = resultStatus;
+            if (const auto it = PersistentBufferEraseInflights.find(partCookie);
+                    it != PersistentBufferEraseInflights.end()) {
+                auto erase = std::move(it->second);
+                PersistentBufferEraseInflights.erase(it);
+                const auto removed = PersistentBufferEraseCookiesBySector.erase(
+                    {erase.Sector.ChunkIdx, erase.Sector.SectorIdx});
+                Y_ABORT_UNLESS(removed == 1);
+
+                if (erase.ReclaimSector) {
+                    // Another erase already removed this physical record.
+                    clearRecords = false;
+                    PersistentBufferSpaceAllocator.Free(std::span(&erase.Sector, 1));
+                    ProcessDeallocatePersistentBufferChunk();
                 }
-                // The EraseCookie may differ from partCookie when a concurrent erase
-                // (e.g. BarrierErasePersistentBuffer or FastErasePersistentBuffer) and
-                // ErasePersistentBuffer both target the same record.  The barrier/fast-erase
-                // paths do not register in PersistentBufferEraseInflightsByRecord, so the
-                // entry may already belong to a different in-flight operation.  In that case
-                // this completion is not responsible for notifying the shared waiters — skip.
-                if (it->second.EraseCookie != partCookie) {
-                    continue;
-                }
-                for (auto opCookie2 : it->second.OperationsCookie) {
-                    if (opCookie2 != opCookie) {
-                        auto itInflight2 = PersistentBufferDiskOperationInflight.find(opCookie2);
-                        if (itInflight2 == PersistentBufferDiskOperationInflight.end()) {
-                            continue;
-                        }
-                        auto& inflight2 = itInflight2->second;
-                        if (!resultStatus) {
-                            inflight2.Status = status;
-                            inflight2.ErrorMessage = ev->Get()->ErrorMessage;
-                        }
-                        HandleErasePart(inflight2, opCookie2, partCookie, resultStatus);
+                for (const auto waiterCookie : erase.Waiters) {
+                    const auto waiter = PersistentBufferDiskOperationInflight.find(waiterCookie);
+                    if (waiter == PersistentBufferDiskOperationInflight.end()) {
+                        continue;
                     }
+                    auto& waiterInflight = waiter->second;
+                    if (!resultStatus) {
+                        waiterInflight.Status = status;
+                        waiterInflight.ErrorMessage = errorMessage;
+                    }
+                    HandleErasePart(waiterInflight, waiterCookie, partCookie, clearRecords);
                 }
-                PersistentBufferEraseInflightsByRecord.erase(it);
             }
-            HandleErasePart(inflight, opCookie, partCookie, resultStatus);
+            HandleErasePart(inflight, opCookie, partCookie, clearRecords);
         } else {
             HandleWritePart(inflight, opCookie, partCookie);
         }
@@ -2241,17 +2235,24 @@ namespace NKikimr::NDDisk {
             const auto jt = buffer.Records.find(lsn);
             TPersistentBuffer::TRecord& pr = jt->second;
 
-            auto &itErase = PersistentBufferEraseInflightsByRecord[TPersistentBufferRecordId{creds.TabletId, generation, lsn, static_cast<ui8>(creds.DirectBlockGroupIndex)}];
-            if (!itErase.OperationsCookie.empty()) {
-                inflightRecord->second.OperationCookies.insert(itErase.EraseCookie);
-                inflightRecord->second.Erases[itErase.EraseCookie].push_back(e);
-                itErase.OperationsCookie.push_back(batchEraseCookie);
+            const auto& sector = pr.Sectors[1];
+            const TPersistentBufferLocation location{sector.ChunkIdx, sector.SectorIdx};
+            const auto [itErase, newErase] = PersistentBufferEraseCookiesBySector.try_emplace(location, NextCookie);
+            const ui64 cookie = itErase->second;
+            if (!newErase) {
+                if (inflightRecord->second.OperationCookies.insert(cookie).second) {
+                    inflightRecord->second.Erases[cookie].push_back(e);
+                    PersistentBufferEraseInflights.at(cookie).Waiters.push_back(batchEraseCookie);
+                }
                 continue;
             }
 
-            const ui64 cookie = NextCookie++;
-            itErase.EraseCookie = cookie;
-            itErase.OperationsCookie.push_back(batchEraseCookie);
+            ++NextCookie;
+            const auto registered = PersistentBufferEraseInflights.try_emplace(cookie, TPersistentBufferEraseInflight{
+                .Waiters = {},
+                .Sector = sector,
+            }).second;
+            Y_ABORT_UNLESS(registered);
             inflightRecord->second.Erases[cookie].push_back(e);
             inflightRecord->second.OperationCookies.insert(cookie);
 
@@ -2364,12 +2365,23 @@ namespace NKikimr::NDDisk {
             Y_ABORT_UNLESS(pbhIt != PersistentBufferHeaders.end());
             auto& pbh = pbhIt->second;
             pbh.erase({inflightRecord.TabletId, generation, lsn, inflightRecord.DirectBlockGroupIndex});
-            if (pbh.empty()) {
+            const bool releaseHeader = pbh.empty();
+            if (releaseHeader) {
                 PersistentBufferHeaders.erase(pbhIt);
-                PersistentBufferSpaceAllocator.Free(pr.Sectors);
-            } else {
-                PersistentBufferSpaceAllocator.Free({pr.Sectors.begin() + 1, pr.Sectors.end()});
             }
+
+            auto sectors = std::span(pr.Sectors).subspan(releaseHeader ? 0 : 1);
+            const auto erase = PersistentBufferEraseCookiesBySector.find(
+                {pr.Sectors[1].ChunkIdx, pr.Sectors[1].SectorIdx});
+            if (erase != PersistentBufferEraseCookiesBySector.end()) {
+                // Keep the first data sector occupied until its invalidation write retires.
+                PersistentBufferEraseInflights.at(erase->second).ReclaimSector = true;
+                if (releaseHeader) {
+                    PersistentBufferSpaceAllocator.Free(sectors.first(1));
+                }
+                sectors = std::span(pr.Sectors).subspan(2);
+            }
+            PersistentBufferSpaceAllocator.Free(sectors);
             ProcessDeallocatePersistentBufferChunk();
 
             buffer.Size -= pr.Size;

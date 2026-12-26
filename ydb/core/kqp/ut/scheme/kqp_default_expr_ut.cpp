@@ -6,6 +6,7 @@
 #include <ydb/core/kqp/common/compilation/column_expressions.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/compile_service/kqp_column_expression_validation.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
 #include <ydb/core/scheme/scheme_type_info.h>
@@ -588,10 +589,11 @@ class TCompileAdmissionTest {
     using TValidationLimits = NKikimrConfig::TTableServiceConfig::TColumnExpressionValidationConfig;
 
     static TKikimrSettings MakeSettings(ui32 maxActive, ui32 queueSize,
-        const TValidationLimits& validationLimits, ui32 compileTimeoutMs)
+        const TValidationLimits& validationLimits, ui32 compileTimeoutMs, ui32 maxTasks)
     {
         auto config = DefaultExprAppConfig();
         config.MutableTableServiceConfig()->SetCompileMaxActiveRequests(maxActive);
+        config.MutableTableServiceConfig()->SetCompileMaxActiveTasks(maxTasks);
         config.MutableTableServiceConfig()->SetCompileRequestQueueSize(queueSize);
         auto* validationConfig = config.MutableTableServiceConfig()->MutableColumnExpressionValidationConfig();
         *validationConfig = validationLimits;
@@ -609,8 +611,8 @@ class TCompileAdmissionTest {
 public:
     explicit TCompileAdmissionTest(ui32 maxActive = 1, ui32 queueSize = 1,
         const TValidationLimits& validationLimits = {},
-        ui32 compileTimeoutMs = 60000)
-        : Fixture(MakeSettings(maxActive, queueSize, validationLimits, compileTimeoutMs))
+        ui32 compileTimeoutMs = 60000, ui32 maxTasks = 0)
+        : Fixture(MakeSettings(maxActive, queueSize, validationLimits, compileTimeoutMs, maxTasks))
     {}
 
     TTestActorRuntime& Runtime = *Fixture.Runner().GetTestServer().GetRuntime();
@@ -639,11 +641,14 @@ public:
         Runtime.Send(new IEventHandle(CompileServiceActor, Edge, pool.Release()));
     }
 
-    void UpdateValidationLimit(ui32 limit) {
+    void UpdateCompileLimits(ui32 validationLimit, std::optional<ui32> maxTasks = {}) {
         auto notification = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
         auto& config = *notification->Record.MutableConfig()->MutableTableServiceConfig();
         config = Fixture.Runner().GetTestServer().GetSettings().AppConfig->GetTableServiceConfig();
-        config.MutableColumnExpressionValidationConfig()->SetMaxActiveRequests(limit);
+        config.MutableColumnExpressionValidationConfig()->SetMaxActiveRequests(validationLimit);
+        if (maxTasks) {
+            config.SetCompileMaxActiveTasks(*maxTasks);
+        }
         Runtime.Send(new IEventHandle(CompileService, Edge, notification.Release()));
         UNIT_ASSERT(Runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(Edge, TDuration::Seconds(30)));
     }
@@ -660,7 +665,7 @@ public:
         Runtime.Send(lookup->Sender, Edge, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(navigate.Release()));
     }
 
-    void SendQuery(bool split = false, ui32 value = 42) {
+    void SendQuery(bool split = false, ui32 value = 42, bool warmup = false, TActorId sender = {}) {
         const TIntrusiveConstPtr<NACLib::TUserToken> token = new NACLib::TUserToken("root@builtin", {});
         const auto gucSettings = std::make_shared<TGUCSettings>();
         const auto context = MakeIntrusive<TUserRequestContext>("column-validation-limit", "/Root", "column-validation-limit");
@@ -671,8 +676,9 @@ public:
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
             sql, TKqpQuerySettings(type), nullptr, *gucSettings);
         auto request = THolder(NActors::NewEvent<TEvKqp::TEvCompileRequest>(token, "", Nothing(),
-            std::move(query), false, false, TInstant::Max(), nullptr, gucSettings, Nothing(),
-            std::make_shared<std::atomic<bool>>(true), context));
+            std::move(query), /*keepInCache=*/warmup, /*isQueryActionPrepare=*/warmup, TInstant::Max(),
+            nullptr, gucSettings, Nothing(), std::make_shared<std::atomic<bool>>(true), context));
+        request->IsWarmupCompilation = warmup;
         if (split) {
             auto tempTables = std::make_shared<TKqpTempTablesState>();
             tempTables->Database = "/Root";
@@ -680,7 +686,7 @@ public:
             request->TempTablesState = std::move(tempTables);
             request->Split = true;
         }
-        Runtime.Send(IEventHandle::Create(CompileService, Edge, request.Release()));
+        Runtime.Send(IEventHandle::Create(CompileService, sender ? sender : Edge, request.Release()));
     }
 
     static auto MakeValidationRequest(ui32 columnCount = 1, TInstant deadline = TInstant::Max(),
@@ -719,11 +725,14 @@ public:
         return response;
     }
 
-    void CheckQuerySucceeded() {
+    void CheckQuerySucceeded(TStringBuf expectedText = {}) {
         const auto response = Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(Edge, TDuration::Seconds(30));
         UNIT_ASSERT(response && response->Get()->CompileResult);
         UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->CompileResult->Status, Ydb::StatusIds::SUCCESS,
             response->Get()->CompileResult->Issues.ToString());
+        if (expectedText) {
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->CompileResult->Query->Text(), expectedText);
+        }
     }
 };
 
@@ -1530,7 +1539,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
 
         if constexpr (ValidationPaused) {
-            test.UpdateValidationLimit(1);
+            test.UpdateCompileLimits(1);
         } else {
             bootstraps.Unblock();
             UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(active)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
@@ -1807,13 +1816,107 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
         checkWorkers(5);
 
+        // Auto capacity is shared with warmup. A higher validation limit increases it immediately.
+        test.SendQuery(false, 5, /*warmup=*/true);
+        checkWorkers(5);
+        test.UpdateCompileLimits(/*validationLimit=*/2);
+        checkWorkers(6);
+
         bootstraps.Stop().Unblock();
-        for (ui32 i = 0; i < 5; ++i) {
+        for (ui32 i = 0; i < 6; ++i) {
             test.CheckQuerySucceeded();
         }
         for (const auto& sender : validationSenders) {
             UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(sender)->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
         }
+    }
+
+    Y_UNIT_TEST(CompileSchedulerSharesOneSlotAcrossAllClasses) {
+        TCompileAdmissionTest test(2, 8, {}, 60000, /*maxTasks=*/1);
+        auto workers = test.BlockWorkerBootstraps();
+        Y_DEFER { workers.Stop().Unblock(); };
+        const auto waitForWorker = [&] {
+            test.Runtime.WaitFor("one worker dispatched", [&] { return !workers.empty(); }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(workers.size(), 1u);
+        };
+
+        // Hold the only slot, then enqueue work in reverse priority order.
+        test.SendQuery(false, 1, /*warmup=*/true);
+        waitForWorker();
+        test.SendQuery(false, 2, /*warmup=*/true);
+        test.SendValidation();
+        test.SendQuery(false, 3);
+
+        // A rejected probe makes sure the service has handled all three requests.
+        const auto probe = test.Runtime.AllocateEdgeActor();
+        test.SendValidation(0, probe, 1, test.Runtime.GetCurrentTime());
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::TIMEOUT);
+        UNIT_ASSERT_VALUES_EQUAL(workers.size(), 1u);
+
+        workers.Unblock(1);
+        test.CheckQuerySucceeded("SELECT 1 AS compile_limit;");
+        waitForWorker();
+        workers.Unblock(1);
+        test.CheckQuerySucceeded("SELECT 3 AS compile_limit;");
+        waitForWorker();
+        workers.Unblock(1);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+
+        // Increasing the shared limit should start a queued validation while warmup is still running.
+        waitForWorker();
+        test.SendValidation();
+        test.UpdateCompileLimits(/*validationLimit=*/1, /*maxTasks=*/2);
+        test.Runtime.WaitFor("second slot admitted", [&] { return workers.size() == 2; }, TDuration::Seconds(30));
+        workers.Stop().Unblock();
+        test.CheckQuerySucceeded("SELECT 2 AS compile_limit;");
+        UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation()->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+    }
+
+    Y_UNIT_TEST(WarmupCompletionCancelsOnlyUnsharedWork) {
+        TCompileAdmissionTest test(2, 8, {}, 60000, /*maxTasks=*/2);
+        auto& runtime = test.Runtime;
+        const auto queue = runtime.GetAppData().Counters->GetSubgroup("counters", "kqp")->FindCounter("Compilation/QueueSize");
+        UNIT_ASSERT(queue);
+        NActors::TBlockEvents<TEvKqp::TEvContinueProcess> paused(runtime);
+        Y_DEFER { paused.Stop().Unblock(); };
+        const auto shared = runtime.AllocateEdgeActor();
+        const auto running = runtime.AllocateEdgeActor();
+        const auto queued = runtime.AllocateEdgeActor();
+        const auto expectCancelled = [&](const TActorId& sender) {
+            auto reply = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(sender, TDuration::Seconds(30));
+            UNIT_ASSERT(reply && reply->Get()->CompileResult);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->CompileResult->Status, Ydb::StatusIds::CANCELLED);
+        };
+
+        test.SendQuery(false, 1, true, shared);
+        test.SendQuery(false, 2, true, running);
+        runtime.WaitFor("two warmup workers paused", [&] { return paused.size() == 2; }, TDuration::Seconds(30));
+        test.SendQuery(false, 3, true, queued);
+        test.SendQuery(false, 1);
+        test.SendQuery(false, 4);
+        runtime.WaitFor("warmup and both clients queued", [&] { return queue->Val() == 3; }, TDuration::Seconds(30));
+
+        NActors::TBlockEvents<TEvKqp::TEvCompileResponse> cancelled(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == test.CompileServiceActor
+                && ev->Get()->CompileResult->Status == Ydb::StatusIds::CANCELLED;
+        });
+        runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId()), test.Edge, new TEvKqpWarmupComplete(false)));
+        expectCancelled(queued);
+        runtime.WaitFor("only the unshared worker aborted", [&] { return !cancelled.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(queue->Val(), 2u);
+        test.SendQuery(false, 5, true, queued);
+        expectCancelled(queued);
+
+        cancelled.Stop().Unblock();
+        expectCancelled(running);
+        runtime.WaitFor("client takes released slot", [&] { return queue->Val() == 1; }, TDuration::Seconds(30));
+        paused.Stop().Unblock();
+        test.CheckQuerySucceeded();
+        test.CheckQuerySucceeded();
+        auto reply = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(shared, TDuration::Seconds(30));
+        UNIT_ASSERT(reply && reply->Get()->CompileResult);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->CompileResult->Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(queue->Val(), 0u);
     }
 
     Y_UNIT_TEST(ColumnExpressionValidationResumesAfterIncreasingActiveLimit) {
@@ -1830,7 +1933,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         UNIT_ASSERT_VALUES_EQUAL(test.ReceiveValidation(probe)->Get()->Record.GetStatus(), Ydb::StatusIds::OVERLOADED);
         UNIT_ASSERT_VALUES_EQUAL(bootstraps.size(), 1u);
 
-        test.UpdateValidationLimit(2);
+        test.UpdateCompileLimits(2);
         test.Runtime.WaitFor("queued validation admitted", [&] { return bootstraps.size() == 2; }, TDuration::Seconds(30));
 
         test.SendValidation(4, probe);

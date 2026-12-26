@@ -22,8 +22,6 @@
 
 #include <util/generic/yexception.h>
 
-#include <algorithm>
-
 namespace NKikimr {
     namespace {
 
@@ -83,12 +81,10 @@ namespace NKikimr {
                     auto kqpProxySharedResources = std::make_shared<NKqp::TKqpProxySharedResources>();
 
                     const TString warmupDomainName = appData->DomainsInfo->Domain ? appData->DomainsInfo->Domain->Name : TString();
-                    TDuration warmupDeadline;
-                    if (NKqp::IsCompileCacheWarmupEnabled(Config.GetTableServiceConfig(), appData->TenantName, warmupDomainName)) {
-                        auto warmupProto = Config.GetTableServiceConfig().GetCompileCacheWarmupConfig();
-                        warmupDeadline = TDuration::Seconds(std::max(
-                            warmupProto.GetHardDeadlineSeconds(), warmupProto.GetSoftDeadlineSeconds()));
-                    }
+                    const bool warmupEnabled = NKqp::IsCompileCacheWarmupEnabled(
+                        Config.GetTableServiceConfig(), appData->TenantName, warmupDomainName);
+                    auto warmupConfig = NKqp::ImportWarmupConfigFromProto(Config.GetTableServiceConfig().GetCompileCacheWarmupConfig());
+                    const auto warmupDeadline = warmupEnabled ? warmupConfig.GetEffectiveHardDeadline() : TDuration::Zero();
 
                     // Create resource manager
                     auto rm = NKqp::CreateKqpResourceManagerActor(Config.GetTableServiceConfig().GetResourceManager(), nullptr,
@@ -113,9 +109,7 @@ namespace NKikimr {
                         NSecret::MakeDescribeSchemaSecretServiceId(NodeId),
                         TActorSetupCmd(describeSchemaSecretsService, TMailboxType::HTSwap, appData->UserPoolId)));
 
-                    if (NKqp::IsCompileCacheWarmupEnabled(Config.GetTableServiceConfig(), appData->TenantName, warmupDomainName)) {
-                        auto warmupConfig = NKqp::ImportWarmupConfigFromProto(Config.GetTableServiceConfig().GetCompileCacheWarmupConfig());
-
+                    if (warmupEnabled) {
                         const ui32 cacheSize = Config.GetTableServiceConfig().GetCompileQueryCacheSize();
                         if (cacheSize > 0 && warmupConfig.MaxQueriesToLoad > cacheSize) {
                             warmupConfig.MaxQueriesToLoad = cacheSize;

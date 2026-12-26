@@ -1,4 +1,5 @@
 #include "kqp_warmup_compile_actor.h"
+#include "kqp_compile_service.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/common/compilation/events.h>
@@ -352,22 +353,22 @@ public:
     void Bootstrap() {
         Counters = MakeIntrusive<TKqpCounters>(AppData()->Counters, &TlsActivationContext->AsActorContext());
         const auto softDeadline = Config.SoftDeadline;
-        const auto hardDeadline = std::max(Config.HardDeadline, softDeadline);
-        MaxConcurrentCompilations = std::max<ui32>(1u, Config.MaxConcurrentCompilations);
-        HardDeadlineTimestamp = TActivationContext::Now() + hardDeadline;
+        const auto hardDeadline = Config.GetEffectiveHardDeadline();
+        MaxConcurrentCompilations = ResolveWarmupConcurrency(Config.MaxConcurrentCompilations);
+        HardDeadlineTimestamp = TActivationContext::Monotonic() + hardDeadline;
 
         YDB_LOG_INFO("Warmup actor started, self-orchestrating topology discovery",
             {"logPrefix", LogPrefix()},
             {"database", Database},
             {"softDeadline", softDeadline},
             {"hardDeadline", hardDeadline},
-            {"hardDeadlineAdjusted", Config.HardDeadline < softDeadline},
+            {"hardDeadlineAdjusted", Config.HardDeadline != hardDeadline},
             {"originalHardDeadline", Config.HardDeadline},
             {"maxConcurrent", MaxConcurrentCompilations},
             {"maxConcurrentAdjusted", Config.MaxConcurrentCompilations == 0});
 
         // Soft deadline is armed only after the board is up (HandleCheckTopology), so a long board wait on a cold v2 bootstrap doesn't eat the compile budget.
-        Schedule(hardDeadline, new TEvPrivate::TEvHardDeadline());
+        Schedule(HardDeadlineTimestamp, new TEvPrivate::TEvHardDeadline());
 
         if (Database.empty()) {
             YDB_LOG_INFO("Database is empty, skipping warmup",
@@ -413,12 +414,21 @@ private:
     }
 
     STFUNC(StateWaitingTopology) {
+        if (ev->GetTypeRewrite() == NActors::TEvents::TEvPoison::EventType) {
+            return HandlePoison();
+        }
+        const auto now = TActivationContext::Monotonic();
+        if (now >= HardDeadlineTimestamp) {
+            return HandleHardDeadline();
+        }
+        if (now >= SoftDeadlineTimestamp) {
+            return HandleSoftDeadlineInTopology();
+        }
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvStartWarmup, HandleStartWarmup);
             cFunc(TEvPrivate::EvCheckTopology, HandleCheckTopology);
             cFunc(TEvPrivate::EvHardDeadline, HandleHardDeadline);
             cFunc(TEvPrivate::EvSoftDeadline, HandleSoftDeadlineInTopology);
-            cFunc(NActors::TEvents::TEvPoison::EventType, HandlePoison);
         default:
             YDB_LOG_WARN("StateWaitingTopology: unexpected event",
                 {"logPrefix", LogPrefix()},
@@ -492,7 +502,7 @@ private:
             {"count", NodeIds.size()},
             {"maxNodesToQuery", Config.MaxNodesToRequest},
             {"deadline", Config.SoftDeadline});
-        RescheduleSoftDeadlineForFetch();
+        ArmSoftDeadline();
         StartFetch();
     }
 
@@ -522,21 +532,36 @@ private:
             return;
         }
 
-        SoftDeadlineCookieHolder.Reset(NActors::ISchedulerCookie::Make2Way());
-        Schedule(Config.SoftDeadline, new TEvPrivate::TEvSoftDeadline(), SoftDeadlineCookieHolder.Get());
+        ArmSoftDeadline();
 
         YDB_LOG_INFO("Initial board sync delivered",
             {"logPrefix", LogPrefix()},
             {"peerCount", peerCount});
     }
 
-    void RescheduleSoftDeadlineForFetch() {
-        SoftDeadlineCookieHolder.Detach();
+    void ArmSoftDeadline() {
+        SoftDeadlineTimestamp = TActivationContext::Monotonic() + Config.SoftDeadline;
         SoftDeadlineCookieHolder.Reset(NActors::ISchedulerCookie::Make2Way());
-        Schedule(Config.SoftDeadline, new TEvPrivate::TEvSoftDeadline(), SoftDeadlineCookieHolder.Get());
+        Schedule(SoftDeadlineTimestamp, new TEvPrivate::TEvSoftDeadline(), SoftDeadlineCookieHolder.Get());
+    }
+
+    // A reply or a retry can reach the mailbox before an already due timer.
+    bool CanStartWork(TMonotonic now) {
+        if (now >= HardDeadlineTimestamp) {
+            HandleHardDeadline();
+            return false;
+        }
+        if (now >= SoftDeadlineTimestamp) {
+            HandleSoftDeadline();
+            return false;
+        }
+        return true;
     }
 
     void StartFetch() {
+        if (!CanStartWork(TActivationContext::Monotonic())) {
+            return;
+        }
         if (NodeIds.empty()) {
             YDB_LOG_WARN("StartFetch called with empty NodeIds, skipping warmup",
                 {"logPrefix", LogPrefix()});
@@ -572,6 +597,9 @@ private:
     }
 
     void HandleFetchResult(TEvPrivate::TEvFetchCacheResult::TPtr& ev) {
+        if (!CanStartWork(TActivationContext::Monotonic())) {
+            return;
+        }
         auto* result = ev->Get();
 
         if (!result->Success) {
@@ -580,7 +608,7 @@ private:
                 return;
             }
             // DB may not be resolvable yet this early after start; retry before giving up.
-            if (!SoftDeadlineReached && FetchAttempts < MaxFetchAttempts) {
+            if (FetchAttempts < MaxFetchAttempts) {
                 YDB_LOG_WARN("Fetch failed, retrying",
                     {"logPrefix", LogPrefix()},
                     {"fetchAttempts", FetchAttempts},
@@ -632,6 +660,9 @@ private:
     }
 
     void HandleQueryResponse(TEvKqp::TEvQueryResponse::TPtr& ev) {
+        if (TActivationContext::Monotonic() >= HardDeadlineTimestamp) {
+            return HandleHardDeadline();
+        }
         PendingCompilations--;
 
         const auto& record = ev->Get()->Record;
@@ -740,13 +771,7 @@ private:
         return queryEv;
     }
 
-    void SendPrepareRequest(const TEvPrivate::TQueryToCompile& query) {
-        auto remaining = HardDeadlineTimestamp - TActivationContext::Now();
-        auto timeout = std::min(Config.SoftDeadline, remaining);
-        if (timeout <= TDuration::Zero()) {
-            timeout = TDuration::MilliSeconds(100);
-        }
-
+    void SendPrepareRequest(const TEvPrivate::TQueryToCompile& query, TDuration timeout) {
         auto request = CreatePrepareRequest(Database, query.QueryText, query.UserSID,
                                             timeout, query.Metadata, query.QueryType, query.Syntax);
         if (!request) {
@@ -770,10 +795,18 @@ private:
 
     void StartCompilations() {
         while (!SoftDeadlineReached && PendingCompilations < MaxConcurrentCompilations && !QueriesToCompile.empty()) {
+            const auto now = TActivationContext::Monotonic();
+            if (!CanStartWork(now)) {
+                return;
+            }
+            const auto timeout = std::min(Config.SoftDeadline, HardDeadlineTimestamp - now);
+            if (!timeout.MilliSeconds()) {
+                // A zero timeout selects the default query timeout. Let the deadline timer finish instead.
+                return;
+            }
             auto query = std::move(QueriesToCompile.front());
             QueriesToCompile.pop_front();
-
-            SendPrepareRequest(query);
+            SendPrepareRequest(query, timeout);
         }
 
         if (PendingCompilations == 0 && QueriesToCompile.empty()) {
@@ -802,6 +835,14 @@ private:
     }
 
     void HandleSoftDeadline() {
+        const auto now = TActivationContext::Monotonic();
+        if (now >= HardDeadlineTimestamp) {
+            return HandleHardDeadline();
+        }
+        // The topology timer may have reached the mailbox before it was rearmed for fetch.
+        if (now < SoftDeadlineTimestamp || SoftDeadlineReached) {
+            return;
+        }
         SoftDeadlineReached = true;
         QueriesToCompile.clear();
 
@@ -880,7 +921,8 @@ private:
     bool InvalidGroupMetadataLogged = false;
     bool SoftDeadlineReached = false;
     NActors::TSchedulerCookieHolder SoftDeadlineCookieHolder;
-    TInstant HardDeadlineTimestamp;
+    TMonotonic SoftDeadlineTimestamp = TMonotonic::Max();
+    TMonotonic HardDeadlineTimestamp;
     TString SkipReason;
     TVector<ui32> NodeIds;
 };

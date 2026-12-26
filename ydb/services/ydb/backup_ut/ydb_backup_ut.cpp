@@ -5484,8 +5484,12 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
         csController->SetSkipSpecialCheckForEvict(true);
         csController->SetOverrideTasksActualizationLag(TDuration::Zero());
         TS3TestEnv testEnv;
-        testEnv.GetServer().GetRuntime()->GetAppData().FeatureFlags.SetEnableTieringInColumnShard(true);
-        testEnv.GetServer().GetRuntime()->GetAppData().FeatureFlags.SetEnableColumnTableImportDependencyRetry(true);
+        auto& appData = testEnv.GetServer().GetRuntime()->GetAppData();
+        appData.FeatureFlags.SetEnableTieringInColumnShard(/* value */ true);
+        appData.FeatureFlags.SetEnableColumnTableImportDependencyRetry(/* value */ false);
+        auto& controls = appData.Icb->BackupControls.S3Controls;
+        NKikimr::TControlBoard::SetValue(0, controls.EnableSecretsExport);
+        NKikimr::TControlBoard::SetValue(0, controls.EnableSecretsImport);
         auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", testEnv.GetServer().GetPort()))
             .SetDatabase("/Root").SetAuthToken("root@builtin"));
         TTableClient tableClient(driver);
@@ -5598,11 +5602,9 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
             NQuery::TQueryClient restoredQueryClient(restoredDriver);
             auto restoredSession = CreateSession(restoredQueryClient);
             const TString restoredTable = database + "/olap_tiering_backup";
-            // Finish restoring the external data sources before importing the table that references them.
-            CreateRestoreLambda(restoredDriver, testEnv.GetS3Port(), {"tier1", "tier2"}, database)();
             const auto writesBeforeImport = s3Writes.load();
             CreateRestoreLambda(restoredDriver, testEnv.GetS3Port(),
-                {"olap_tiering_backup"}, database)();
+                {"olap_tiering_backup", "tier1", "tier2"}, database)();
 
             waitForEviction(restoredTableClient, database, writesBeforeImport, "After import");
             CompareResults(GetTableContent(restoredSession, restoredTable.c_str(), "ts"), originalContent);
@@ -5624,9 +5626,11 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
 
         if constexpr (DifferentDatabase) {
             NKikimrConfig::TAppConfig restoredConfig;
-            restoredConfig.MutableFeatureFlags()->SetEnableTieringInColumnShard(true);
-            restoredConfig.MutableFeatureFlags()->SetEnableColumnTableImportDependencyRetry(true);
+            restoredConfig.MutableFeatureFlags()->SetEnableTieringInColumnShard(/* value */ true);
+            restoredConfig.MutableFeatureFlags()->SetEnableColumnTableImportDependencyRetry(/* value */ false);
             TBasicKikimrWithGrpcAndRootSchema<TTenantsTestSettings> restoredServer(restoredConfig);
+            auto& restoredControls = restoredServer.GetRuntime()->GetAppData().Icb->BackupControls.S3Controls;
+            NKikimr::TControlBoard::SetValue(0, restoredControls.EnableSecretsImport);
             CreateDatabase(*restoredServer.Tenants_, "/Root/restored", "ssd");
             TVector<ui32> databaseNodes;
             for (ui32 nodeIdx = 0; nodeIdx < restoredServer.GetServer().StaticNodes(); ++nodeIdx) {

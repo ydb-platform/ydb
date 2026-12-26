@@ -18,6 +18,7 @@
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
 #include <ydb/public/lib/ydb_cli/dump/util/compatibility/compatibility.h>
+#include <ydb/public/lib/ydb_cli/dump/util/query_utils.h>
 
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path_describer.h>
@@ -140,6 +141,49 @@ bool RewriteCreateQuery(
 
 TString GetDatabase(TSchemeShard& ss) {
     return CanonizePath(ss.RootPathElements);
+}
+
+bool HasPendingTtlExternalDataSource(const TImportInfo& importInfo, const TItem& table, const TString& database) {
+    if (!IsColumnTable(table)) {
+        return false;
+    }
+
+    return AnyOf(table.Table->ttl_settings().tiered_ttl().tiers(), [&](const auto& tier) {
+        if (!tier.has_evict_to_external_storage()) {
+            return false;
+        }
+        TString externalDataSourcePath = tier.evict_to_external_storage().storage();
+        if (table.Metadata.GetSourceDatabase()) {
+            externalDataSourcePath = NYdb::NDump::RewriteAbsolutePath(
+                externalDataSourcePath, table.Metadata.GetSourceDatabase(), database);
+        }
+        return AnyOf(importInfo.Items, [&](const TItem& candidate) {
+            if (candidate.DstPathName != externalDataSourcePath || candidate.State == EState::Done) {
+                return false;
+            }
+            const bool schemePending = candidate.State == EState::GetScheme;
+            const bool queryMayCreateExternalDataSource = !candidate.PreparedCreationQuery
+                || candidate.PreparedCreationQuery->HasCreateExternalDataSource();
+            return schemePending || (IsCreatedByQuery(candidate) && queryMayCreateExternalDataSource);
+        });
+    });
+}
+
+bool HasPendingExternalDataSourceSecret(const TImportInfo& importInfo, const TItem& externalDataSource) {
+    if (!importInfo.ImportSecrets) {
+        return false;
+    }
+
+    return AnyOf(NYdb::NDump::GetSecretSettings(externalDataSource.CreationQuery), [&](const auto& setting) {
+        if (!NYdb::NDump::IsSchemaSecret(setting.Value)) {
+            return false;
+        }
+        return AnyOf(importInfo.Items, [&](const TItem& candidate) {
+            // The import item type may still be unknown while the scheme is being fetched.
+            const bool mayBeSecret = candidate.State == EState::GetScheme || candidate.Secret.Defined();
+            return candidate.DstPathName == setting.Value && candidate.State != EState::Done && mayBeSecret;
+        });
+    });
 }
 
 bool ShouldDelayObjectCreationOnError(
@@ -1260,9 +1304,15 @@ private:
     void RetrySchemeObjectsCreation(TImportInfo& importInfo, NIceDb::TNiceDb& db, const TActorContext& ctx) {
         const auto database = GetDatabase(*Self);
         TVector<ui32> retriedItems;
+        int waitingItems = 0;
         for (ui32 itemIdx : xrange(importInfo.Items.size())) {
             auto& item = importInfo.Items[itemIdx];
-            if (item.State != EState::Waiting || (!IsCreatedByQuery(item) && !IsColumnTable(item))) {
+            if (item.State != EState::Waiting) {
+                continue;
+            }
+            ++waitingItems;
+            const bool canRetryCreation = IsCreatedByQuery(item) || IsColumnTable(item);
+            if (!canRetryCreation || HasPendingTtlExternalDataSource(importInfo, item, database)) {
                 continue;
             }
             if (item.PreparedCreationQuery || IsColumnTable(item)) {
@@ -1280,7 +1330,7 @@ private:
             retriedItems.emplace_back(itemIdx);
         }
         if (!retriedItems.empty()) {
-            importInfo.WaitingSchemeObjects = std::ssize(retriedItems);
+            importInfo.WaitingSchemeObjects = waitingItems;
             YDB_LOG_DEBUG("TImport::TTxProgress: retry scheme object creation",
                 {"id", importInfo.Id},
                 {"retriedItems", JoinSeq(", ", retriedItems)},
@@ -1812,15 +1862,20 @@ private:
             }
         }
 
-        // An item resumed after a restart may be finished already (e.g. its finalization was
-        // applied before the restart), so the import may be done without any notification.
-        if (importInfo->State == EState::Waiting && AllDone(CountItemsByState(importInfo->Items))) {
-            importInfo->State = EState::Done;
-            importInfo->EndTime = TAppData::TimeProvider->Now();
-
+        // Resume can complete an item without a transaction completion notification.
+        // Finish the import when all items are done, or retry deferred CREATEs once
+        // there is no active item left to wake them up.
+        if (importInfo->State == EState::Waiting) {
+            const auto stateCounts = CountItemsByState(importInfo->Items);
             NIceDb::TNiceDb db(txc.DB);
-            Self->PersistFinishedImport(db, *importInfo);
-            SendNotificationsIfFinished(importInfo);
+            if (AllDone(stateCounts)) {
+                importInfo->State = EState::Done;
+                importInfo->EndTime = TAppData::TimeProvider->Now();
+                Self->PersistFinishedImport(db, *importInfo);
+                SendNotificationsIfFinished(importInfo);
+            } else if (AllDoneOrWaiting(stateCounts)) {
+                RetrySchemeObjectsCreation(*importInfo, db, ctx);
+            }
         }
 
         if (importInfo->State == EState::Cancellation) {
@@ -2197,10 +2252,11 @@ private:
             }
         }
 
+        const bool waitForTtlExternalDataSource = HasPendingTtlExternalDataSource(*importInfo, item, GetDatabase(*Self));
         if (!IsCreatedByQuery(item)) {
             if (item.SysView) {
                 ProcessSysViewRestore(txc, importInfo, msg.ItemIdx, ctx);
-            } else {
+            } else if (!waitForTtlExternalDataSource) {
                 AllocateTxId(*importInfo, msg.ItemIdx);
             }
         }
@@ -2209,7 +2265,9 @@ private:
             Self->PersistImportItemScheme(db, *importInfo, msg.ItemIdx);
         }
 
-        if (item.State != EState::Done) {
+        if (waitForTtlExternalDataSource) {
+            item.State = EState::Waiting;
+        } else if (item.State != EState::Done) {
             item.State = item.ReplicationConfig ? EState::DropPlaceholder : EState::CreateSchemeObject;
         }
 
@@ -2252,8 +2310,11 @@ private:
             importInfo->EndTime = TAppData::TimeProvider->Now();
             Self->PersistFinishedImport(db, *importInfo);
         } else {
-            // TODO: Retry deferred objects when the last active item finishes here
-            // without a scheme transaction completion notification.
+            // A system view can finish in ProcessSysViewRestore without a scheme transaction
+            // notification. Its completion may leave only deferred CREATEs.
+            if (importInfo->State == EState::Waiting && AllDoneOrWaiting(stateCounts)) {
+                RetrySchemeObjectsCreation(*importInfo, db, ctx);
+            }
             Self->PersistImportState(db, *importInfo);
         }
 
@@ -2390,9 +2451,11 @@ private:
         if (item.State == EState::CreateSchemeObject) {
             item.PreparedCreationQuery = std::get<NKikimrSchemeOp::TModifyScheme>(message.Result);
             PersistImportItemPreparedCreationQuery(db, *importInfo, message.ItemIdx);
-            if (item.PreparedCreationQuery->HasReplication() || item.PreparedCreationQuery->HasCreateExternalDataSource()) {
-                // In case async replication, transfer or external data source is created, it is essential to execute modify scheme
-                // After all other objects, as they do not fail in case their dependencies are not imported yet
+            const bool waitForSecret = item.PreparedCreationQuery->HasCreateExternalDataSource()
+                && HasPendingExternalDataSourceSecret(*importInfo, item);
+            if (item.PreparedCreationQuery->HasReplication() || waitForSecret) {
+                // Replication and transfer can create placeholders for missing dependencies.
+                // An external source only waits for its own secrets in this import.
                 return DelayObjectCreation(importInfo, message.ItemIdx, db, error, ctx);
             }
             AllocateTxId(*importInfo, message.ItemIdx);

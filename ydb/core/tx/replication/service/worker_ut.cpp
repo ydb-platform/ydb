@@ -41,6 +41,12 @@ Y_UNIT_TEST_SUITE(ServiceCredentials) {
         NActors::TBlockEvents<TEvYdbProxy::TEvCreateTopicReaderRequest> Blocked{Runtime};
         THashSet<TActorId> Poisoned;
 
+        NKikimrReplication::TEvWorkerStatus WaitStopped(ui64 id) {
+            auto record = RequireStatus(id, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED);
+            Workers.erase(id);
+            return record;
+        }
+
         TCredentialCacheEnv()
             : PoisonObserver(Runtime.AddObserver<TEvents::TEvPoison>([this](TEvents::TEvPoison::TPtr& ev) {
                 Poisoned.insert(ev->GetRecipientRewrite());
@@ -170,14 +176,20 @@ Y_UNIT_TEST_SUITE(ServiceCredentials) {
         }
 
     private:
-        void RequireStatus(ui64 id, NKikimrReplication::TEvWorkerStatus::EStatus expected) {
-            auto status = Runtime.GrabEdgeEvent<TEvService::TEvWorkerStatus>(Edge, TDuration::Seconds(30));
+        NKikimrReplication::TEvWorkerStatus RequireStatus(ui64 id, NKikimrReplication::TEvWorkerStatus::EStatus expected) {
+            auto status = Runtime.GrabEdgeEventIf<TEvService::TEvWorkerStatus>(Edge, [](const auto& ev) {
+                // Ignore periodic reports while waiting for a worker lifecycle event.
+                const auto reason = ev->Get()->Record.GetReason();
+                return reason != NKikimrReplication::TEvWorkerStatus::REASON_INFO
+                    && reason != NKikimrReplication::TEvWorkerStatus::REASON_STATS;
+            }, TDuration::Seconds(30));
             UNIT_ASSERT(status);
             const auto& record = status->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetWorker().GetReplicationId(), 1);
             UNIT_ASSERT_VALUES_EQUAL(record.GetWorker().GetTargetId(), 1);
             UNIT_ASSERT_VALUES_EQUAL(record.GetWorker().GetWorkerId(), id);
             UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(record.GetStatus()), static_cast<int>(expected));
+            return record;
         }
 
         THashMap<ui64, std::pair<TActorId, ui64>> Workers;
@@ -301,6 +313,81 @@ Y_UNIT_TEST_SUITE(ServiceCredentials) {
         credentials.MutableIamCredentials()->SetServiceAccountId("account1");
         credentials.MutableIamCredentials()->SetResourceId("resource2");
         UNIT_ASSERT(env.Start(4, credentials) != original);
+        env.Finish();
+    }
+
+    Y_UNIT_TEST_TWIN(StaticInitializationStopsWhileOAuthRetries, StaticLogin) {
+        TCredentialCacheEnv env;
+        auto& runtime = env.Runtime;
+        NKikimrReplication::TConnectionParams credentials;
+        if (StaticLogin) {
+            credentials.MutableStaticCredentials()->SetUser("user");
+            credentials.MutableStaticCredentials()->SetPassword("password");
+        } else {
+            credentials.MutableOAuthToken()->SetToken("root@builtin");
+        }
+        credentials.SetCredentialInstanceId("current");
+        const auto proxy = env.Start(1, credentials);
+        const auto firstReader = env.Blocked.front()->Sender;
+        const auto session = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(firstReader, proxy, new TEvYdbProxy::TEvCreateTopicReaderResponse(session)));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvYdbProxy::TEvReadTopicRequest>(session, TDuration::Seconds(5)));
+
+        // A retry must reuse the provider while the worker handles the failed reader.
+        NActors::TBlockEvents<TEvWorker::TEvGone> gone(runtime,
+            [&](const TEvWorker::TEvGone::TPtr& ev) { return ev->Sender == firstReader; });
+        runtime.Send(new IEventHandle(firstReader, session, new TEvYdbProxy::TEvTopicReaderGone(
+            NYdb::TStatus(NYdb::EStatus::CLIENT_UNAUTHENTICATED, {}))));
+        runtime.WaitFor("old reader stopped", [&] { return gone.size() == 1 && !runtime.FindActor(firstReader); },
+            TDuration::Seconds(5));
+        runtime.SimulateSleep(TDuration::Seconds(35));
+        UNIT_ASSERT(runtime.FindActor(proxy));
+        gone.Stop().Unblock();
+
+        if (StaticLogin) {
+            const auto stopped = env.WaitStopped(1);
+            UNIT_ASSERT(stopped.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_ERROR);
+            UNIT_ASSERT(stopped.GetErrorKind() == NKikimrReplication::TEvWorkerStatus::ERROR_KIND_SOURCE_AUTHENTICATION);
+            UNIT_ASSERT_VALUES_EQUAL(stopped.GetCredentialInstanceId(), "current");
+            UNIT_ASSERT_STRING_CONTAINS(stopped.GetErrorDescription(), "authentication");
+            UNIT_ASSERT_VALUES_EQUAL(env.Blocked.size(), 1);
+        } else {
+            runtime.WaitFor("replacement reader", [&] { return env.Blocked.size() == 2; }, TDuration::Seconds(5));
+            const auto replacement = env.Blocked.back()->Sender;
+            UNIT_ASSERT_UNEQUAL(firstReader, replacement);
+            UNIT_ASSERT_VALUES_EQUAL(env.Blocked.back()->GetRecipientRewrite(), proxy);
+            const auto replacementSession = runtime.AllocateEdgeActor();
+            runtime.Send(new IEventHandle(replacement, proxy, new TEvYdbProxy::TEvCreateTopicReaderResponse(replacementSession)));
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvYdbProxy::TEvReadTopicRequest>(replacementSession, TDuration::Seconds(5)));
+            auto stop = MakeHolder<TEvService::TEvStopWorker>();
+            stop->Record.MutableController()->SetTabletId(42);
+            stop->Record.MutableController()->SetGeneration(1);
+            stop->Record.MutableWorker()->SetReplicationId(1);
+            stop->Record.MutableWorker()->SetTargetId(1);
+            stop->Record.MutableWorker()->SetWorkerId(1);
+            runtime.Send(new IEventHandle(env.Service, env.Edge, stop.Release()));
+            env.WaitStopped(1);
+            const auto poison = runtime.GrabEdgeEvent<TEvents::TEvPoison>(replacementSession, TDuration::Seconds(5));
+            UNIT_ASSERT(poison);
+            UNIT_ASSERT_VALUES_EQUAL(poison->Sender, replacement);
+        }
+        env.Finish();
+    }
+
+    Y_UNIT_TEST(NewCredentialIncarnationNeverReusesFailedProvider) {
+        TCredentialCacheEnv env;
+        NKikimrReplication::TConnectionParams credentials;
+        credentials.MutableStaticCredentials()->SetUser("user");
+        credentials.MutableStaticCredentials()->SetPassword("same-password");
+        credentials.SetCredentialInstanceId("first-resolve");
+        const auto original = env.Start(1, credentials);
+        credentials.SetCredentialInstanceId("new-secret-version");
+        const auto refreshed = env.Start(2, credentials);
+        UNIT_ASSERT_UNEQUAL(refreshed, original);
+        UNIT_ASSERT_VALUES_EQUAL(env.Start(3, credentials), refreshed);
+        credentials.SetCredentialInstanceId("reused-value-new-resolve");
+        const auto reused = env.Start(4, credentials);
+        UNIT_ASSERT(reused != original && reused != refreshed);
         env.Finish();
     }
 

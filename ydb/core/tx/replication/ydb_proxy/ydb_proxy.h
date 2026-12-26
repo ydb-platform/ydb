@@ -1,5 +1,6 @@
 #pragma once
 
+#include "authentication.h"
 #include "topic_message.h"
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
@@ -170,6 +171,7 @@ struct TEvYdbProxy {
         FLUENT_SETTING_DEFAULT(bool, AutoCommit, true);
         FLUENT_SETTING_DEFAULT(bool, ReportStats, false);
         FLUENT_SETTING_DEFAULT(bool, RetryOnSchemeError, false);
+        FLUENT_SETTING_DEFAULT(EAuthFailurePolicy, AuthFailurePolicy, EAuthFailurePolicy::SourceRejectionOnly);
         FLUENT_SETTING_DEFAULT(bool, FailOnDataLoss, false);
         FLUENT_SETTING_DEFAULT(bool, CheckStatusForDataLoss, false);
 

@@ -10,6 +10,8 @@
 #include <ydb/services/persqueue_v1/actors/events.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <library/cpp/logger/stream.h>
+#include <util/stream/str.h>
 
 #include <util/generic/hash_set.h>
 #include <util/generic/scope.h>
@@ -213,15 +215,24 @@ Y_UNIT_TEST_SUITE(RemoteTopicReader) {
         TActorId Reader;
 
         TMockReader(bool failOnDataLoss, bool checkStatusForDataLoss = false) {
+            Initialize(TEvYdbProxy::TTopicReaderSettings()
+                .FailOnDataLoss(failOnDataLoss)
+                .CheckStatusForDataLoss(checkStatusForDataLoss));
+        }
+
+        TMockReader(EAuthFailurePolicy policy, TStringStream& logs) {
+            Runtime.SetLogBackend(new TStreamLogBackend(&logs));
+            Initialize(TEvYdbProxy::TTopicReaderSettings().AuthFailurePolicy(policy));
+            Runtime.SetLogPriority(NKikimrServices::REPLICATION_SERVICE, NLog::PRI_DEBUG);
+        }
+
+        void Initialize(TEvYdbProxy::TTopicReaderSettings settings) {
             Runtime.Initialize(TAppPrepare().Unwrap());
             Worker = Runtime.AllocateEdgeActor();
             Proxy = Runtime.AllocateEdgeActor();
             Session = Runtime.AllocateEdgeActor();
-            const auto settings = TEvYdbProxy::TTopicReaderSettings()
-                                      .FailOnDataLoss(failOnDataLoss)
-                                      .CheckStatusForDataLoss(checkStatusForDataLoss)
-                                      .ConsumerName("consumer")
-                                      .AppendTopics(NYdb::NTopic::TTopicReadSettings().Path("/Root/topic").AppendPartitionIds(0));
+            settings.ConsumerName("consumer")
+                .AppendTopics(NYdb::NTopic::TTopicReadSettings().Path("/Root/topic").AppendPartitionIds(0));
             Reader = Runtime.Register(CreateRemoteTopicReader(Proxy, settings));
             Runtime.Send(Reader, Worker, new TEvWorker::TEvHandshake());
             Runtime.GrabEdgeEvent<TEvYdbProxy::TEvCreateTopicReaderRequest>(Proxy);
@@ -246,6 +257,84 @@ Y_UNIT_TEST_SUITE(RemoteTopicReader) {
             Runtime.Send(Reader, Session, new TEvYdbProxy::TEvReadTopicResponse(0, std::move(messages)));
         }
     };
+
+    Y_UNIT_TEST(AuthenticationFailureDependsOnSourceCredentials) {
+        NKikimrReplication::TConnectionParams params;
+        params.SetEndpoint("source:2135");
+        params.MutableStaticCredentials();
+        UNIT_ASSERT(ClassifyAuthFailure(NYdb::EStatus::CLIENT_UNAUTHENTICATED, GetAuthFailurePolicy(params)) == EAuthFailure::Stop);
+        const auto checkRetryOnInitialization = [&] {
+            const auto policy = GetAuthFailurePolicy(params);
+            UNIT_ASSERT(ClassifyAuthFailure(NYdb::EStatus::CLIENT_UNAUTHENTICATED, policy) == EAuthFailure::Retry);
+            UNIT_ASSERT(ClassifyAuthFailure(NYdb::EStatus::UNAUTHORIZED, policy) == EAuthFailure::Stop);
+            UNIT_ASSERT(ClassifyAuthFailure(NYdb::EStatus::UNAVAILABLE, policy) == EAuthFailure::None);
+        };
+        params.MutableIamCredentials();
+        checkRetryOnInitialization();
+        params.MutableOAuthToken();
+        checkRetryOnInitialization();
+        params.ClearEndpoint(); // Local proxies do not initialize static Login credentials.
+        params.MutableStaticCredentials();
+        checkRetryOnInitialization();
+    }
+
+    Y_UNIT_TEST_TWIN(AuthenticationPolicyPreservesRetriesAndSanitizesIssues, OffsetCommit) {
+        struct TCase {
+            NYdb::EStatus Status;
+            EAuthFailurePolicy Policy;
+            TEvWorker::TEvGone::EStatus Expected;
+        };
+        const TCase cases[] = {
+            {NYdb::EStatus::UNAUTHORIZED, EAuthFailurePolicy::StaticLoginInitialization, TEvWorker::TEvGone::AUTH_ERROR},
+            {NYdb::EStatus::CLIENT_UNAUTHENTICATED, EAuthFailurePolicy::StaticLoginInitialization, TEvWorker::TEvGone::AUTH_ERROR},
+            {NYdb::EStatus::UNAVAILABLE, EAuthFailurePolicy::StaticLoginInitialization, TEvWorker::TEvGone::UNAVAILABLE},
+            {NYdb::EStatus::TRANSPORT_UNAVAILABLE, EAuthFailurePolicy::StaticLoginInitialization, TEvWorker::TEvGone::UNAVAILABLE},
+            {NYdb::EStatus::CLIENT_DISCOVERY_FAILED, EAuthFailurePolicy::StaticLoginInitialization, TEvWorker::TEvGone::UNAVAILABLE},
+            {NYdb::EStatus::CLIENT_CANCELLED, EAuthFailurePolicy::StaticLoginInitialization, TEvWorker::TEvGone::UNAVAILABLE},
+            {NYdb::EStatus::CLIENT_UNAUTHENTICATED, EAuthFailurePolicy::SourceRejectionOnly, TEvWorker::TEvGone::UNAVAILABLE},
+            {NYdb::EStatus::UNAUTHORIZED, EAuthFailurePolicy::SourceRejectionOnly, TEvWorker::TEvGone::AUTH_ERROR},
+        };
+        for (const auto& test : cases) {
+            TStringStream logs;
+            TMockReader s(test.Policy, logs);
+            auto& runtime = s.Runtime;
+            const bool authStatus = test.Status == NYdb::EStatus::UNAUTHORIZED
+                || test.Status == NYdb::EStatus::CLIENT_UNAUTHENTICATED;
+            NYdb::NIssue::TIssues issues;
+            if (authStatus) {
+                NYdb::NIssue::TIssue issue("UntrustedPasswordMarker27516");
+                issue.AddSubIssue(MakeIntrusive<NYdb::NIssue::TIssue>("UntrustedTokenMarker27516"));
+                issues.AddIssue(issue);
+            }
+            NYdb::TStatus status(test.Status, std::move(issues));
+            if (OffsetCommit) {
+                s.Start("read-session", 0);
+                UNIT_ASSERT(runtime.GrabEdgeEvent<TEvWorker::TEvReaderStarted>(s.Worker, TDuration::Seconds(5)));
+                runtime.Send(s.Reader, s.Worker, new TEvWorker::TEvCommit(1));
+                UNIT_ASSERT(runtime.GrabEdgeEvent<TEvYdbProxy::TEvCommitOffsetRequest>(s.Proxy, TDuration::Seconds(5)));
+                runtime.Send(s.Reader, s.Proxy, new TEvYdbProxy::TEvCommitOffsetResponse(std::move(status)));
+            } else {
+                runtime.Send(s.Reader, s.Session, new TEvYdbProxy::TEvTopicReaderGone(std::move(status)));
+            }
+            const auto gone = runtime.GrabEdgeEvent<TEvWorker::TEvGone>(s.Worker, TDuration::Seconds(5));
+            UNIT_ASSERT(gone);
+            UNIT_ASSERT_VALUES_EQUAL(gone->Get()->Status, test.Expected);
+            if (authStatus) {
+                UNIT_ASSERT_STRING_CONTAINS(gone->Get()->ErrorDescription, "authentication");
+                UNIT_ASSERT_STRING_CONTAINS(gone->Get()->ErrorDescription, ToString(test.Status));
+                UNIT_ASSERT(!gone->Get()->ErrorDescription.Contains("UntrustedPasswordMarker27516"));
+                UNIT_ASSERT(!gone->Get()->ErrorDescription.Contains("UntrustedTokenMarker27516"));
+            }
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvPoison>(s.Session, TDuration::Seconds(5)));
+            // Drain the logger mailbox after the reader's closure and cleanup.
+            runtime.Send(runtime.GetActorSystem(0)->LoggerSettings()->LoggerActorId, s.Worker,
+                new TLogComponentLevelRequest(NLog::PRI_DEBUG, NKikimrServices::REPLICATION_SERVICE));
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TLogComponentLevelResponse>(s.Worker, TDuration::Seconds(5)));
+            UNIT_ASSERT(!logs.Str().empty());
+            UNIT_ASSERT(!logs.Str().Contains("UntrustedPasswordMarker27516"));
+            UNIT_ASSERT(!logs.Str().Contains("UntrustedTokenMarker27516"));
+        }
+    }
 
     void CheckCommitQueue(const TVector<ui64>& offsets, const TVector<ui64>& expectedOffsets) {
         TMockReader s(true);

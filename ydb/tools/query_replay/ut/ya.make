@@ -8,6 +8,7 @@ PY_SRCS(
 )
 
 TEST_SRCS(
+    test_query_replay_analysis.py
     test_query_replay_basic.py
     test_query_replay_compile.py
     test_query_replay_fallback.py

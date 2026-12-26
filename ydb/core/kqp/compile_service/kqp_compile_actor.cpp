@@ -12,6 +12,7 @@
 #include <ydb/core/kqp/gateway/kqp_metadata_loader.h>
 #include <ydb/core/kqp/host/kqp_host.h>
 #include <ydb/core/path_aliasing/path_normalizer.h>
+#include <ydb/core/protos/kqp_replay.pb.h>
 #include <ydb/core/kqp/session_actor/kqp_worker_common.h>
 
 #include <ydb/library/security/util.h>
@@ -152,6 +153,9 @@ public:
         // ANALYZE scans use UDAF factories unsupported by new RBO. Select the
         // YQL optimizer on their first attempt, as well as on fallback retries.
         config->SetEnableNewRBO(EnableNewRBO);
+        if (EnableNewRBO && tableServiceConfig.GetQueryReplayVersion() == TTableServiceConfig::V2) {
+            config->ReplayOutput = std::make_shared<NKikimrKqp::TQueryReplay>();
+        }
 
         if (QueryId.Settings().QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_SCRIPT || QueryId.Settings().QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY) {
             ui32 scriptResultRowsLimit = QueryServiceConfig.GetScriptResultRowsLimit();
@@ -525,13 +529,21 @@ private:
             return;
         }
 
-        NJson::TJsonValue replayMessage(NJson::JSON_MAP);
-
-        NJson::TJsonValue tablesMeta(NJson::JSON_ARRAY);
+        const bool writeV2 = TableServiceConfig.GetQueryReplayVersion() == TTableServiceConfig::V2;
+        const auto createdAt = TlsActivationContext->ActorSystem()->Timestamp().Seconds();
         auto collectedSchemeData = Gateway->GetCollectedSchemeData();
-        for (auto proto: collectedSchemeData) {
-            tablesMeta.AppendValue(Base64Encode(proto.SerializeAsString()));
+        if (!writeV2 || CollectFullDiagnostics) {
+            BuildReplayJson(queryPlan, collectedSchemeData, createdAt, /*writeV1=*/!writeV2);
         }
+        if (writeV2) {
+            BuildReplayProto(queryPlan, std::move(collectedSchemeData), createdAt);
+        }
+        YDB_LOG_DEBUG("Built the replay message", {"selfId", SelfId()}, {"bytes", ReplayMessage->size()});
+    }
+
+    void BuildReplayJson(const TString& queryPlan, const TVector<NKikimrKqp::TKqpTableMetadataProto>& collectedSchemeData,
+                         ui64 createdAt, bool writeV1) {
+        NJson::TJsonValue replayMessage(NJson::JSON_MAP);
 
         replayMessage.InsertValue("query_id", Uid);
         replayMessage.InsertValue("version", "1.0");
@@ -542,7 +554,7 @@ private:
             }
         }
         replayMessage.InsertValue("query_parameter_types", std::move(queryParameterTypes));
-        replayMessage.InsertValue("created_at", ToString(TlsActivationContext->ActorSystem()->Timestamp().Seconds()));
+        replayMessage.InsertValue("created_at", ToString(createdAt));
         // Keep the field for compatibility with existing query replay datasets.
         replayMessage.InsertValue("query_syntax", "1");
         replayMessage.InsertValue("query_database", QueryId.Database());
@@ -551,7 +563,7 @@ private:
 
         if (CollectFullDiagnostics) {
             NJson::TJsonValue tablesMetaUserView(NJson::JSON_ARRAY);
-            for (auto proto: collectedSchemeData) {
+            for (const auto& proto : collectedSchemeData) {
                 tablesMetaUserView.AppendValue(NProtobufJson::Proto2Json(proto));
             }
 
@@ -561,6 +573,14 @@ private:
             ReplayMessageUserView = NJson::WriteJson(replayMessage, /*formatOutput*/ false);
         }
 
+        if (!writeV1) {
+            return;
+        }
+
+        NJson::TJsonValue tablesMeta(NJson::JSON_ARRAY);
+        for (const auto& proto : collectedSchemeData) {
+            tablesMeta.AppendValue(Base64Encode(proto.SerializeAsString()));
+        }
         replayMessage.InsertValue("query_plan", queryPlan);
         replayMessage.InsertValue("query_text", EscapeC(QueryId.Text()));
         replayMessage.InsertValue("table_metadata", TString(NJson::WriteJson(tablesMeta, false)));
@@ -568,12 +588,39 @@ private:
 
         GUCSettings->ExportToJson(replayMessage);
 
-        TString message(NJson::WriteJson(replayMessage, /*formatOutput*/ false));
-        YDB_LOG_DEBUG("Built the replay message",
-            {"selfId", SelfId()},
-            {"message", message});
+        ReplayMessage = NJson::WriteJson(replayMessage, /*formatOutput*/ false);
+    }
 
-        ReplayMessage = std::move(message);
+    void BuildReplayProto(const TString& queryPlan, TVector<NKikimrKqp::TKqpTableMetadataProto>&& collectedSchemeData,
+                          ui64 createdAt) {
+        NKikimrKqp::TQueryReplay replay;
+        if (Config->GetEnableNewRBO() && Config->ReplayOutput) {
+            replay.Swap(Config->ReplayOutput.get());
+        }
+        replay.SetFormatVersion(NKikimrKqp::TQueryReplay::V2);
+        replay.SetQueryId(Uid);
+        replay.SetCreatedAtSeconds(createdAt);
+        replay.SetQuerySyntax(1); // Retain the syntax marker used in existing replay datasets.
+        replay.SetQueryDatabase(TString(QueryId.Database()));
+        replay.SetQueryCluster(TString(QueryId.Cluster()));
+        replay.SetQueryType(QueryId.Settings().QueryType);
+        replay.SetQueryPlan(queryPlan);
+        replay.SetQueryText(QueryId.Text());
+        replay.SetSerializedGUCSettings(GUCSettings->SerializeToString());
+        // Capture the effective optimizer choice after rollout and any fallback.
+        *replay.MutableFeatureFlags() = Config->FeatureFlags;
+        replay.MutableTableServiceConfig()->CopyFrom(*Config);
+        replay.SetKqpEnableSpilling(Config->SpillingEnabled());
+        if (QueryId.QueryParameterTypes()) {
+            for (const auto& [name, type] : *QueryId.QueryParameterTypes()) {
+                (*replay.MutableQueryParameterTypes())[name] = type;
+            }
+        }
+        for (auto& table : collectedSchemeData) {
+            *replay.AddTableMetadata() = std::move(table);
+        }
+
+        ReplayMessage = replay.SerializeAsString();
     }
 
     void Reply(TOptimizerCacheOutput cacheOutput = {}, std::optional<TString> preCboSnapshot = std::nullopt) {
@@ -925,7 +972,7 @@ private:
     TIntrusivePtr<IKqpHost::IAsyncQueryResult> AsyncCompileResult;
     TIntrusivePtr<IKqpHost::IAsyncSplitResult> AsyncSplitResult;
     std::shared_ptr<TKqpCompileResult> KqpCompileResult;
-    std::optional<TString> ReplayMessage;  // here metadata is encoded protobuf - for logs
+    std::optional<TString> ReplayMessage;  // V1 JSON or V2 protobuf for the log backend.
     std::optional<TString> ReplayMessageUserView;  // here metadata is part of json - full readable json for diagnostics
 
     TIntrusivePtr<TUserRequestContext> UserRequestContext;

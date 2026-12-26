@@ -1,0 +1,84 @@
+syntax = "proto2";
+
+package NKikimrKqp;
+option java_package = "ru.yandex.kikimr.proto";
+
+import "ydb/core/protos/feature_flags.proto";
+import "ydb/core/protos/kqp.proto";
+import "ydb/core/protos/table_service_config.proto";
+import "ydb/public/api/protos/ydb_value.proto";
+
+// One binary record per IQueryReplayBackend::Collect call. Version 1 was JSON.
+// Keep field 1 stable across revisions. Add optional fields without bumping the
+// version. A change in semantics needs a new version and an upgrade in the reader.
+message TQueryReplay {
+    enum EVersion {
+        V2 = 2;
+    }
+    // A numeric field lets an older reader report an unrecognized version.
+    optional uint32 FormatVersion = 1;
+    optional string QueryId = 2;
+    optional uint64 CreatedAtSeconds = 3;
+    optional string QueryCluster = 4;
+    optional string QueryDatabase = 5;
+    optional EQueryType QueryType = 6;
+    optional uint32 QuerySyntax = 7;
+    optional bytes QueryText = 8; // Original bytes, without C escaping.
+    optional string QueryPlan = 9;
+    map<string, Ydb.Type> QueryParameterTypes = 10;
+    // Includes every candidate index in Indexes and SecondaryGlobalIndexMetadata.
+    repeated TKqpTableMetadataProto TableMetadata = 11;
+    optional string SerializedGUCSettings = 12; // TGUCSettings::SerializeToString()
+    optional NKikimrConfig.TFeatureFlags FeatureFlags = 13;
+    optional NKikimrConfig.TTableServiceConfig TableServiceConfig = 14;
+    optional TReplayColumnStatistics ColumnStatistics = 15;
+
+    message TRuleFiring {
+        optional string StageName = 1;
+        optional string RuleName = 2;
+    }
+    // Successful applications in execution order, including repeated firings.
+    repeated TRuleFiring NewRboRuleFirings = 16;
+
+    // These optimizer inputs are separate from the table service configuration
+    // and the measured row counts and sizes in TableMetadata.
+    optional bool KqpEnableSpilling = 17;
+    message TTableOptimizerInputs {
+        repeated string PartitionedByColumns = 1;
+        optional double OverrideRows = 2;
+        optional double OverrideBytes = 3;
+    }
+    map<string, TTableOptimizerInputs> NewRboTableInputs = 18; // Full table path.
+}
+
+// New RBO only. Version the statistics encodings independently of the query.
+message TReplayColumnStatistics {
+    enum EVersion {
+        V1 = 1;
+    }
+    message TColumn {
+        optional string Type = 1;
+        optional double NumUniqueVals = 2;
+        optional double HyperLogLog = 3;
+        optional bytes CountMinSketch = 4; // TCountMinSketch::AsStringBuf
+        optional bytes EqWidthHistogram = 5; // TEqWidthHistogram::Serialize
+    }
+    message TTuple {
+        repeated string Columns = 1;
+        repeated string Types = 2;
+        optional bytes CountMinSketch = 3;
+        optional bytes EqHeightHistogram = 4; // TEqHeightHistogramResult
+    }
+    message TTable {
+        map<string, TColumn> Columns = 1;
+        repeated TTuple Tuples = 2;
+        // A request may have returned no data. Keep it distinct from a zero estimate.
+        repeated string RequestedCountMinSketch = 3;
+        repeated string RequestedEqWidthHistogram = 4;
+        repeated string RequestedSimpleColumn = 5;
+        repeated TTuple RequestedEqHeightHistogram = 6;
+    }
+    optional uint32 FormatVersion = 1;
+    // Full paths, including index implementation tables.
+    map<string, TTable> Tables = 2;
+}

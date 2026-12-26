@@ -196,6 +196,11 @@ message TTableServiceConfig {
         optional bool SupportRemoteSessionCreation = 14 [ default = false ];
     }
 
+    enum EQueryReplayVersion {
+        V1 = 1; // Legacy JSON
+        V2 = 2; // Binary NKikimrKqp.TQueryReplay
+    }
+
     message TQueryReplayConfig {
         // Flag that enables QueryReplay
         optional bool Enabled = 1 [default = false];
@@ -280,6 +285,8 @@ message TTableServiceConfig {
     reserved 19; // ForceNewEnginePercent
     optional uint32 CompileQueryCacheTTLSec = 20 [default = 0];
     optional TQueryReplayConfig QueryReplayConfig = 21;
+    // The compile cache retains serialized replay messages for subsequent uploads.
+    optional EQueryReplayVersion QueryReplayVersion = 166 [default = V1, (InvalidateCompileCache) = true];
     reserved 22; // ForceNewEngineLevel
     reserved 23; // optional bool EnableKqpSessionActor = 23 [default = true];
     reserved 24; // optional bool EnableKqpPatternCacheLiteral = 24 [default = false];

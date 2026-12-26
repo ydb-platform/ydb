@@ -10,6 +10,7 @@ SRCS(
     kqp_operator.cpp
     kqp_plan_conversion_utils.cpp
     kqp_plan_props.cpp
+    kqp_replay_statistics.cpp
     kqp_rbo_compute_statistics.cpp
     kqp_rbo_context.cpp
     kqp_rbo_statistics.cpp

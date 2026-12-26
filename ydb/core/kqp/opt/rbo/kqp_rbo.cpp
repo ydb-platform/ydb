@@ -4,6 +4,7 @@
 #include "kqp_plan_conversion_utils.h"
 
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
+#include <ydb/core/protos/kqp_replay.pb.h>
 
 #include <yql/essentials/utils/log/log.h>
 
@@ -224,6 +225,11 @@ void TRuleBasedStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
 
                 if (ruleApplied) {
                     fired = true;
+                    if (const auto& replay = ctx.KqpCtx.Config->ReplayOutput) {
+                        auto* firing = replay->AddNewRboRuleFirings();
+                        firing->SetStageName(StageName);
+                        firing->SetRuleName(rule->RuleName);
+                    }
 
                     YQL_CLOG(TRACE, CoreDq) << "Applied rule:" << rule->RuleName;
 

@@ -47,6 +47,7 @@ SET(YDB_REPLAY_PEERDIRS
     ydb/library/yql/udfs/common/knn
     ydb/library/yql/udfs/common/roaring
     ydb/library/yql/udfs/digest
+    ydb/library/yql/udfs/statistics_internal
     ydb/public/api/protos
     ydb/public/lib/base
     ydb/public/lib/deprecated/kicli
@@ -60,6 +61,7 @@ SET(YDB_REPLAY_PEERDIRS
     ydb/services/persqueue_v1
     ydb/services/rate_limiter
     ydb/services/ydb
+    ydb/tools/query_replay_yt/format
     yql/essentials/core/services/mounts
     yql/essentials/minikql/comp_nodes/llvm16
     yql/essentials/parser/pg_wrapper

@@ -66,6 +66,7 @@ void RunJoinOrderBenchmark(const TBenchmark& benchmark, bool columnStore, const 
     const TString profile = benchmark.Name + "_sf" + ToString(scale) + (columnStore ? "_column" : "_row");
     const auto artifacts = GetOutputPath().Child(profile);
     artifacts.MkDirs();
+    const bool captureReplay = benchmark.Type == NYqlTests::TPCH && GetTestParam("CAPTURE_TPCH_REPLAY") == "true";
     TString errors;
     for (ui32 id = 1; id <= benchmark.QueryCount; ++id) {
         if (!selected.empty() && !selected.contains(id)) {
@@ -78,7 +79,8 @@ void RunJoinOrderBenchmark(const TBenchmark& benchmark, bool columnStore, const 
         const TString context = profile + "/q" + ToString(id);
         Cerr << "Checking analyzed join order: " << context << Endl;
         try {
-            const TString query = R"(
+            const TString label = captureReplay ? "-- " + context + "\n" : TString();
+            const TString query = label + R"(
                 $to_decimal = ($x) -> { return cast($x as Decimal(12, 2)); };
                 $to_decimal_max_precision = ($x) -> { return cast($x as Decimal(35, 2)); };
                 $round = ($x,$y) -> {return $x;};

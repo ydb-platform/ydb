@@ -120,47 +120,11 @@ bool IsRboTraceLogEnabled() {
     return htmlTracePath.Defined() && !htmlTracePath->empty();
 }
 
-struct TInputRepeatability {
-    // The subtree contains a value that may change when evaluated again.
-    bool HasNonRepeatableExpression = false;
-    // The subtree contains a row producer that depends on such a value.
-    // Sharing this producer across roots may require evaluating its rows only once.
-    bool HasNonRepeatableProducer = false;
-};
-
-// Summarize the original expression DAG, caching each node's subtree properties.
-// Keep scalar nondeterminism separate from row production: a shared RandomNumber
-// node alone does not imply that two statements share the same input rows.
-TInputRepeatability AnalyzeInputRepeatability(const TExprNode* node, THashMap<const TExprNode*, TInputRepeatability>& memo) {
-    if (const auto it = memo.find(node); it != memo.end()) {
-        return it->second;
-    }
-    // Match the conservative treatment of opaque functions used by logical
-    // subtree copying. Sequencers also must not be evaluated independently.
-    TInputRepeatability result;
-    result.HasNonRepeatableExpression = TCoNonDeterministicBase::Match(node) || TKqlSequencer::Match(node)
-        || node->IsCallable({"Udf", "ScriptUdf", "SqlCall"});
-    for (const auto& child : node->Children()) {
-        const auto childInfo = AnalyzeInputRepeatability(child.Get(), memo);
-        result.HasNonRepeatableExpression |= childInfo.HasNonRepeatableExpression;
-        result.HasNonRepeatableProducer |= childInfo.HasNonRepeatableProducer;
-    }
-    const auto type = node->GetTypeAnn();
-    const bool producesRows = TCoYqlSelect::Match(node) || TKqlSequencer::Match(node)
-        || (type && (type->GetKind() == ETypeAnnotationKind::List
-            || type->GetKind() == ETypeAnnotationKind::Stream || type->GetKind() == ETypeAnnotationKind::Flow));
-    // Annotation may intern equal scalar calls in otherwise independent inputs.
-    // Only sharing a row producer requires preserving its evaluation across roots.
-    result.HasNonRepeatableProducer |= producesRows && result.HasNonRepeatableExpression;
-    memo.emplace(node, result);
-    return result;
-}
-
 // Each query root is imported independently by RBO. If two writes consume the
 // same random row producer, they can consequently store different generated keys.
 // Reject shared non-repeatable inputs involving an effect while compiling, so
 // fallback can retry the whole query with the legacy optimizer before execution.
-void CheckSharedNonRepeatableInputs(const TExprNode::TPtr& input) {
+void CheckSharedNonRepeatableInputs(const TExprNode::TPtr& input, TUdfDeterminism& udfs) {
     TVector<std::pair<const TExprNode*, bool>> roots;
     bool hasEffects = false;
     for (const auto query : TKqlQueryList(input)) {
@@ -196,7 +160,7 @@ void CheckSharedNonRepeatableInputs(const TExprNode::TPtr& input) {
             const auto [it, inserted] = owners.emplace(node, rootIndex);
             if (!inserted) {
                 if (it->second != rootIndex && (roots[it->second].second || roots[rootIndex].second)) {
-                    Y_ENSURE(!AnalyzeInputRepeatability(node, nonRepeatable).HasNonRepeatableProducer,
+                    Y_ENSURE(!AnalyzeInputRepeatability(node, nonRepeatable, udfs).HasNonRepeatableProducer,
                         "New RBO cannot independently evaluate shared non-repeatable input across query roots with effects");
                 }
                 // Descendants already belong to the first root. Checking the
@@ -242,7 +206,8 @@ IGraphTransformer::TStatus TKqpRewriteSelectTransformer::DoTransform(TExprNode::
 
     // RewriteSelect clones lambdas, and each root is later imported by a fresh
     // PlanConverter. Check sharing while original expression identity survives.
-    CheckSharedNonRepeatableInputs(input);
+    TUdfDeterminism udfs(&TypeCtx, &RboTransformer.FuncRegistry);
+    CheckSharedNonRepeatableInputs(input, udfs);
 
     TOptimizeExprSettings settings(&TypeCtx);
     const bool needTraceAst = IsRboTraceLogEnabled();
@@ -560,10 +525,10 @@ NThreading::TFuture<void> TKqpNewRBOTransformer::DoGetAsyncFuture(const TExprNod
     return ColumnStatisticsReadiness;
 }
 
-void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(IOperator* op, const TColumnLineage& lineage) {
+void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(IOperator* op, const TColumnLineage& lineage, NYql::TUdfDeterminism& udfs) {
     if (MatchOperator<TOpFilter>(op)) {
         const auto& filter = CastOperator<TOpFilter>(*op);
-        CollectTablesAndColumnsNames(filter.GetFilterExpression(), *filter.GetInput(), lineage);
+        CollectTablesAndColumnsNames(filter.GetFilterExpression(), *filter.GetInput(), lineage, udfs);
     } else if (MatchOperator<TOpJoin>(op)) {
         // Fetching statistics for join cardinality correction.
         CollectJoinKeysColumns(CastOperator<TOpJoin>(op), lineage);
@@ -571,19 +536,19 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(IOperator* op, const TC
         // Fetching statistics for filters already pushed down into the read.
         const auto read = CastOperator<TOpRead>(op);
         if (read->OriginalPredicate.has_value()) {
-            CollectTablesAndColumnsNames(read->OriginalPredicate.value(), *read, lineage);
+            CollectTablesAndColumnsNames(read->OriginalPredicate.value(), *read, lineage, udfs);
         }
     }
 }
 
-void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr, const IOperator& input, const TColumnLineage& lineage) {
+void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(const TExpression& expr, const IOperator& input, const TColumnLineage& lineage, NYql::TUdfDeterminism& udfs) {
     auto lambda = TCoLambda(expr.GetLambda());
 
     // Request only the statistic each filter predicate actually consumes during selectivity estimation:
     // equality predicates probe the count-min sketch, then the equi-width histogram (numeric/date types only),
     // then the distinct count (ANALYZE skips the sketch on near-unique columns); parameter equalities have no value
     // to probe with and use only the distinct count; range/inequality predicates use the equi-width histogram.
-    TPredicateSelectivityComputer computer(nullptr, /*collectColumnsStatUsedMembers=*/true,
+    TPredicateSelectivityComputer computer(MakeRboUdfFoldingCheck(udfs), nullptr, /*collectColumnsStatUsedMembers=*/true,
         /*collectMemberEqualities=*/true);
     computer.Compute(lambda.Body());
 
@@ -750,7 +715,7 @@ void TKqpNewRBOTransformer::CollectTablesAndColumnsNames(TExprContext& ctx) {
     for (auto & root : Roots) {
         root->ComputePlanMetadata(rboCtx);
         for (const auto& it : *root) {
-            CollectTablesAndColumnsNames(it.Current, root->PlanProps.ColumnLineage);
+            CollectTablesAndColumnsNames(it.Current, root->PlanProps.ColumnLineage, rboCtx.UdfDeterminism);
         }
     }
 }

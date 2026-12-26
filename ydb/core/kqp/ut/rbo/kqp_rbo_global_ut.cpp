@@ -542,6 +542,14 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
                     SELECT Unwrap(CAST(SUM(l.Value + r.Value) AS Uint64)) FROM $shared AS l
                     INNER JOIN $shared AS r ON l.Key = r.Key;
                 )", "[[6u]]"},
+                // Q15 uses the rounded revenue both to find the maximum and to select the matching rows.
+                {R"(
+                    PRAGMA YqlSelect = 'force';
+                    $revenue = (SELECT Key, Math::Round(SUM(CAST(Key AS Double)) / 3.0, 0) AS Value
+                                FROM `/Root/KeyValue` GROUP BY Key);
+                    $maximum = (SELECT MAX(Value) AS Value FROM $revenue);
+                    SELECT Unwrap(r.Key) FROM $revenue AS r INNER JOIN $maximum AS m ON r.Value = m.Value;
+                )", "[[2u]]"},
                 // Copy elimination renames the read column in the second consumer.
                 {R"(
                     PRAGMA YqlSelect = 'force';
@@ -560,15 +568,15 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
                 UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
                 UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), expected);
             }
-            const TString query = R"(
-                PRAGMA YqlSelect = 'force';
-                $shared = (SELECT Key, AVG(Key) AS Value FROM `/Root/KeyValue` GROUP BY Key);
-                SELECT SUM(l.Value + r.Value) FROM $shared AS l INNER JOIN $shared AS r ON l.Key = r.Key;
-            )";
-            auto result = client.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), spilling, query << result.GetIssues().ToString());
-            if (!spilling) {
-                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "with channel spilling disabled");
+            for (const TStringBuf value : {"AVG(Key)", "Math::Round(Math::Rint(SUM(CAST(Key AS Double))), 0)"}) {
+                const TString query = TStringBuilder() << "PRAGMA YqlSelect = 'force';"
+                    << "$shared = (SELECT Key, " << value << " AS Value FROM `/Root/KeyValue` GROUP BY Key);"
+                    << "SELECT SUM(l.Value + r.Value) FROM $shared AS l INNER JOIN $shared AS r ON l.Key = r.Key;";
+                auto result = client.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+                UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), spilling, query << result.GetIssues().ToString());
+                if (!spilling) {
+                    UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "with channel spilling disabled");
+                }
             }
         }
     }

@@ -426,7 +426,7 @@ TIntrusivePtr<IOperator> TPropagateTopSortThroughStageRule::SimpleMatchAndApply(
     } else if (const auto sortedRead = MatchSortedRowRead(sort, ctx, props)) {
         const auto& read = sortedRead->Read;
         TExprNode::TPtr limit;
-        if (sortedRead->CanPushLimit && sort->LimitCond && CanEvaluateRowReadLimit(*sort->LimitCond)) {
+        if (sortedRead->CanPushLimit && sort->LimitCond && CanEvaluateRowReadLimit(*sort->LimitCond, ctx.UdfDeterminism)) {
             limit = sort->LimitCond->GetExpressionBody();
         }
         TIntrusivePtr<IOperator> result = MakeIntrusive<TOpRead>(read->Alias, read->GetColumns(), read->GetTableStorageType(), read->TableCallable,

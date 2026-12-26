@@ -29,8 +29,15 @@ Y_UNIT_TEST_SUITE(KqpRboEffectsGuards) {
         // produces the same values and must not trigger the repeatability guard.
         TKikimrRunner kikimr(TKikimrSettings(GuardConfig()).SetWithSampleTables(false));
         CreateTables(kikimr);
+        auto client = kikimr.GetQueryClient();
+        const auto created = client.ExecuteQuery("CREATE TABLE Input (k Uint64 NOT NULL, PRIMARY KEY (k));",
+            TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        const auto seeded = client.ExecuteQuery("UPSERT INTO Input (k) VALUES (1ul);",
+            TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(seeded.IsSuccess(), seeded.GetIssues().ToString());
         ExecuteNatively(kikimr, R"(
-            $rows = SELECT 1ul AS k, 42ul AS v;
+            $rows = SELECT k, CAST(Math::Round(CAST(k AS Double) + 40.75, 0) AS Uint64) AS v FROM Input;
             UPSERT INTO A SELECT k, v FROM $rows;
             UPSERT INTO B SELECT k, v FROM $rows;
         )");

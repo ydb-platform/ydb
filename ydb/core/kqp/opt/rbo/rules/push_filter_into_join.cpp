@@ -164,7 +164,7 @@ TIntrusivePtr<IOperator> TPushFilterIntoJoinRule::SimpleMatchAndApply(const TInt
 
         // Check if left constant condition on the left key can be pushed to right side
         for (const auto& expr : pushLeft) {
-            if (expr.MaybeConstantCondition()) {
+            if (expr.MaybeConstantCondition(ctx.UdfDeterminism)) {
                 auto iu = *expr.GetInputIUs().begin();
                 if (auto it = std::find_if(join->JoinKeys.Items().begin(), join->JoinKeys.Items().end(), [&iu](const auto& cond)
                     {return iu == cond.first;}); it != join->JoinKeys.Items().end()) {
@@ -175,7 +175,7 @@ TIntrusivePtr<IOperator> TPushFilterIntoJoinRule::SimpleMatchAndApply(const TInt
         }
         // Check if right constant condition on the right key can be pushed to left side
         for (const auto& expr : pushRight) {
-            if (expr.MaybeConstantCondition()) {
+            if (expr.MaybeConstantCondition(ctx.UdfDeterminism)) {
                 auto iu = *expr.GetInputIUs().begin();
                 if (auto it = std::find_if(join->JoinKeys.Items().begin(), join->JoinKeys.Items().end(), [&iu](const auto& cond)
                     {return iu == cond.second;}); it != join->JoinKeys.Items().end()) {

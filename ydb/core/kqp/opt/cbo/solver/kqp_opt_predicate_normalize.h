@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kqp_opt_constant_expr.h"
+
 #include <ydb/library/yql/dq/opt/dq_opt.h>
 #include <ydb/core/kqp/opt/cbo/kqp_statistics.h>
 
@@ -130,11 +132,30 @@ public:
         bool collectMemberEqualities = false,
         bool collectConstantMembers = false
     )
+        : TPredicateTreeBuilder({}, std::move(stats), collectColumnsStatUsedMembers, collectMemberEqualities, collectConstantMembers)
+    {}
+
+    TPredicateTreeBuilder(
+        TUdfFoldingCheck canFoldUdfs,
+        std::shared_ptr<TOptimizerStatistics> stats,
+        bool collectColumnsStatUsedMembers = false,
+        bool collectMemberEqualities = false,
+        bool collectConstantMembers = false
+    )
         : Stats(std::move(stats))
+        , CanFoldUdfs(std::move(canFoldUdfs))
         , CollectColumnsStatUsedMembers(collectColumnsStatUsedMembers)
         , CollectMemberEqualities(collectMemberEqualities)
         , CollectConstantMembers(collectConstantMembers)
     {}
+
+    bool IsConstant(const TExprBase& expr) const {
+        return IsConstantExpr(expr.Ptr(), true, CanFoldUdfs);
+    }
+
+    bool IsConstantWithParams(const TExprBase& expr) const {
+        return IsConstantExprWithParams(expr.Ptr(), CanFoldUdfs);
+    }
 
     // Builds the predicate tree and collects members as configured.
     std::shared_ptr<TTreeNode> Build(const TExprBase& input);
@@ -223,6 +244,7 @@ protected:
 
 private:
     std::shared_ptr<TOptimizerStatistics> Stats;
+    TUdfFoldingCheck CanFoldUdfs;
 
     bool CollectColumnsStatUsedMembers = false;
     TColumnStatisticsUsedMembers ColumnStatsUsedMembers{};

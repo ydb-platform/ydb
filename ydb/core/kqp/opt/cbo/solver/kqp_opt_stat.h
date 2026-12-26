@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kqp_opt_constant_expr.h"
 #include "kqp_opt_predicate_selectivity.h"
 
 #include <ydb/library/yql/dq/opt/dq_opt.h>
@@ -65,7 +66,5 @@ bool NeedCalc(TExprBase node);
 // (TCoDataCtor, TCoNothing, or TCoJust wrapping a literal) and
 // does not need further evaluation via EvaluateExpr.
 bool IsLiteralDataExpr(TExprBase node);
-bool IsConstantExpr(const TExprNode::TPtr& input, bool foldUdfs = true);
-bool IsConstantExprWithParams(const TExprNode::TPtr& input);
 
 } // namespace NKikimr::NKqp

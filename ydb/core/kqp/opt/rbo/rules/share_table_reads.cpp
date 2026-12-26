@@ -142,14 +142,14 @@ bool HasReplicateParent(const TOpRead& read) {
 
 // Inlining evaluates the expression once for the lookup and once for the join.
 // A volatile predicate must run just once, before its branch is collected.
-bool CanInlineProjection(const TOpRead& read) {
+bool CanInlineProjection(const TOpRead& read, TUdfDeterminism& udfs) {
     auto current = std::cref<IOperator>(read);
     while (current.get().Parents.size() == 1) {
         const auto& parent = *current.get().Parents.front().first;
         if (!IsMapOrFilter(parent.Kind)) {
             break;
         }
-        if (!CanDuplicateOperator(parent)) {
+        if (!CanDuplicateOperator(parent, udfs)) {
             return false;
         }
         current = parent;
@@ -407,11 +407,11 @@ void ShareLookupProbe(const TLookupJoins& joins, TInfoUnitRegistry& registry) {
 
 // Keep the existing binding on the first output. Reuse it only if doing so
 // won't store an extra filter or projection column for every input row.
-TReads SelectMaterializedOutputs(TReadGroup& group, const TInfoUnitRegistry& registry) {
+TReads SelectMaterializedOutputs(TReadGroup& group, const TInfoUnitRegistry& registry, TUdfDeterminism& udfs) {
     const auto columns = GetFetchedColumns(group.Materialized, registry);
     TReads outputs{group.Materialized.front()};
     for (const auto& read : group.Projected) {
-        if (IsCovered(*read, columns, registry) && CanInlineProjection(*read)) {
+        if (IsCovered(*read, columns, registry) && CanInlineProjection(*read, udfs)) {
             group.Materialized.push_back(read);
         } else {
             outputs.push_back(read);
@@ -425,7 +425,7 @@ TReads SelectMaterializedOutputs(TReadGroup& group, const TInfoUnitRegistry& reg
     return outputs;
 }
 
-bool ShareReadGroup(const TReads& reads, TInfoUnitRegistry& registry, bool allowChannelSpilling) {
+bool ShareReadGroup(const TReads& reads, TInfoUnitRegistry& registry, bool allowChannelSpilling, TUdfDeterminism& udfs) {
     if (reads.size() < 2) {
         return false;
     }
@@ -445,7 +445,7 @@ bool ShareReadGroup(const TReads& reads, TInfoUnitRegistry& registry, bool allow
             CollectLookupProbes(*read, probes, registry);
         }
     }
-    const auto outputs = SelectMaterializedOutputs(group, registry);
+    const auto outputs = SelectMaterializedOutputs(group, registry, udfs);
     const bool shared = ShareReads(group.Materialized, registry, TReplicate::EMode::MaterializeInput);
     for (const auto& [_, joins] : probes) {
         if (joins.size() > 1) {
@@ -512,7 +512,7 @@ void TShareTableReadsStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
     auto& registry = root.PlanProps.InfoUnitRegistry;
     bool changed = false;
     for (const auto& [_, reads] : groups) {
-        changed |= ShareReadGroup(reads, registry, AllowChannelSpilling);
+        changed |= ShareReadGroup(reads, registry, AllowChannelSpilling, ctx.UdfDeterminism);
     }
     if (changed) {
         root.RecomputeOutputIUsSubtree();

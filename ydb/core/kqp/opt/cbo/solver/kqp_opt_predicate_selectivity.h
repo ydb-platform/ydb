@@ -17,8 +17,18 @@ public:
         bool collectMemberEqualities = false,
         bool collectConstantMembers = false
     )
+        : TPredicateSelectivityComputer({}, std::move(stats), collectColumnsStatUsedMembers, collectMemberEqualities, collectConstantMembers)
+    {}
+
+    TPredicateSelectivityComputer(
+        TUdfFoldingCheck canFoldUdfs,
+        std::shared_ptr<TOptimizerStatistics> stats,
+        bool collectColumnsStatUsedMembers = false,
+        bool collectMemberEqualities = false,
+        bool collectConstantMembers = false
+    )
         : Stats(std::move(stats))
-        , Builder(Stats, collectColumnsStatUsedMembers, collectMemberEqualities, collectConstantMembers)
+        , Builder(std::move(canFoldUdfs), Stats, collectColumnsStatUsedMembers, collectMemberEqualities, collectConstantMembers)
     {}
 
     // TPredicateTreeBuilder::Build, TPredicateTreeBuilder::Normalize, then ComputeSelectivity

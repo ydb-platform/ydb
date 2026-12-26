@@ -20,6 +20,7 @@
 #include <util/generic/deque.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/list.h>
 #include <util/string/cast.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -140,13 +141,15 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         return true;
     }
 
+    static bool Covers(const TString& src, const TString& path) {
+        return path.StartsWith(src) && (path.size() == src.size() || path[src.size()] == '/' || src == "/");
+    }
+
     // Longest matching root wins, so overlapping roots map a path deterministically.
     std::optional<TString> MapToDst(const TString& path) const {
         const std::pair<TString, TString>* best = nullptr;
         for (const auto& root : Roots) {
-            const auto& src = root.first;
-            if (path.StartsWith(src) && (path.size() == src.size() || path[src.size()] == '/' || src == "/")
-                && (!best || src.size() > best->first.size())) {
+            if (Covers(root.first, path) && (!best || root.first.size() > best->first.size())) {
                 best = &root;
             }
         }
@@ -246,6 +249,15 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             }
             if (identity) {
                 Result->SourceRootIdentities[req->SrcPath] = identity;
+            }
+            for (auto it = DeferredScans.begin(); it != DeferredScans.end();) {
+                it->second.erase(req->SrcPath);
+                if (it->second.empty()) {
+                    SendRequest(std::move(it->first));
+                    it = DeferredScans.erase(it);
+                } else {
+                    ++it;
+                }
             }
             switch (result.GetEntry().Type) {
             case NYdb::NScheme::ESchemeEntryType::SubDomain:
@@ -584,7 +596,6 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return FailMismatch(TStringBuilder() << "Source database identity changed: "
                 << IdentityChange(Request.SourceDatabaseIdentity, identity));
         }
-        StartScanChecks();
         // A new identity is stored only after a walk that checked the stored roots.
         const bool newIdentity = identity && !Request.SourceDatabaseIdentity;
         const bool throttled = !Request.VersionWalkAllowed && Request.KnownVersion;
@@ -597,8 +608,11 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 {"knownVersion", *Request.KnownVersion});
             Result->Version = Request.KnownVersion;
             Checking = WalkSkipped = true;
+            StartScanChecks();
             return MaybeDone();
         }
+        // Without a database identity, a stored scope root fences the scans under it until its describe.
+        StartScanChecks(!identity);
         StartWalk();
     }
 
@@ -1186,7 +1200,7 @@ public:
     }
 
     // Sent after the opening identity check, so the closing one brackets every confirmation.
-    void StartScanChecks() {
+    void StartScanChecks(bool gateOnRoots = false) {
         ScanChecksStarted = true;
         auto checks = Request.ScanChecks;
         SortBy(checks, [](const auto& check) { return check.TargetId; });
@@ -1195,8 +1209,19 @@ public:
         }), checks.end());
         checks.resize(Min<size_t>(checks.size(), Max<ui32>(Request.MaxScanChecks, 1)));
         for (const auto& check : checks) {
-            SendRequest(TRequest{.Kind = EKind::CheckScan, .SrcPath = check.SrcPath, .TargetId = check.TargetId,
-                .StreamName = check.StreamName});
+            TRequest req{.Kind = EKind::CheckScan, .SrcPath = check.SrcPath, .TargetId = check.TargetId,
+                .StreamName = check.StreamName};
+            THashSet<TString> fences;
+            for (const auto& [src, dst] : Roots) {
+                if (gateOnRoots && Covers(src, CanonizePath(check.SrcPath)) && Request.SourceRootIdentities.contains(src)) {
+                    fences.insert(src);
+                }
+            }
+            if (!fences.empty()) {
+                DeferredScans.emplace_back(std::move(req), std::move(fences));
+            } else {
+                SendRequest(std::move(req));
+            }
             Result->LastScanCheck = check.TargetId;
         }
     }
@@ -1257,6 +1282,7 @@ private:
     bool Partial = false; // an object was left undescribed
     bool Rechecked = false;
     bool ScanChecksStarted = false;
+    TList<std::pair<TRequest, THashSet<TString>>> DeferredScans; // scan checks, until every stored root above them is described
     bool WalkSkipped = false; // the version answered: nothing is listed or rechecked
     bool RootNotDirectory = false;
     static constexpr ui64 DestinationsTimeoutTag = 0; // request ids start at 1

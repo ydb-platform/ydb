@@ -87,7 +87,7 @@ struct TProxyState {
     THashMap<TString, EType> Paths;
     THashMap<TString, std::vector<NYdb::NScheme::TSchemeEntry>> Dirs;
     THashMap<TString, Ydb::Table::DescribeTableResult> Tables;
-    THashMap<TString, std::pair<TString, Ydb::Table::DescribeTableResult>> TablesBefore; // until that path is described
+    THashMap<TString, std::pair<TString, Ydb::Table::DescribeTableResult>> TablesBefore; // until that path is described successfully
     THashMap<TString, Ydb::Topic::DescribeTopicResult> Topics;
     THashMap<TString, ui64> Versions; // the database schema version in a path's entry
     THashMap<TString, std::pair<ui64, ui64>> CreatedAt; // step, txId of a path's entry; 1:1 when absent
@@ -100,6 +100,7 @@ struct TProxyState {
     THashSet<TString> ListedOnce; // full paths gone from their directory after its first listing
     THashMap<TString, std::vector<NYdb::NScheme::TSchemeEntry>> Relisted; // a directory on its later listings
     THashMap<TString, ui32> Calls; // "<op>:<path>"
+    THashMap<TString, ui32> Described; // successful path describes
     THashMap<TString, TInstant> CallTimes; // "<op>:<path>", the last call
     TVector<TDuration> ClientTimeouts;
     std::optional<TDuration> ReplyDelay; // replies are held this long, to count concurrent requests
@@ -173,6 +174,7 @@ class TMockProxy: public TActor<TMockProxy> {
         if (const auto* version = State->Versions.FindPtr(path)) {
             entry.Version = *version;
         }
+        ++State->Described[path];
         Reply<TEvYdbProxy::TEvDescribePathResponse>(ev, TProxyState::Status(NYdb::EStatus::SUCCESS), std::move(entry));
     }
 
@@ -237,7 +239,7 @@ class TMockProxy: public TActor<TMockProxy> {
         }
         auto desc = status ? Ydb::Table::DescribeTableResult() : State->Tables.at(path);
         const auto* before = State->TablesBefore.FindPtr(path);
-        if (!status && before && !State->Calls.Value("path:" + before->first, 0)) {
+        if (!status && before && !State->Described.Value(before->first, 0)) {
             desc = before->second;
         }
         Reply<TEvYdbProxy::TEvDescribeTableResponse>(ev,
@@ -2456,6 +2458,130 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
                 UNIT_ASSERT_VALUES_EQUAL(result->LastScanCheck, 1);
                 UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 1);
             }
+        }
+    }
+
+    // With only a scope root stored, a scan answered before that root's describe confirms nothing.
+    Y_UNIT_TEST(ScanChecksStartAfterScopeRootIdentityCheck) {
+        auto changefeed = [](Ydb::Table::ChangefeedDescription::State state) {
+            auto desc = TableProto(false);
+            auto& cf = *desc.add_changefeeds();
+            cf.set_name("cf");
+            cf.set_state(state);
+            return desc;
+        };
+        for (const bool foreign : {true, false}) {
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->Versions["/Root"] = 42;
+            f.State->CreatedAt["/Root"] = {0, 1};
+            f.State->CreatedAt["/Root/app"] = {100, 7};
+            if (foreign) {
+                f.State->Tables["/Root/app/t"] = changefeed(Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
+                f.State->TablesBefore["/Root/app/t"] = {"/Root/app", changefeed(Ydb::Table::ChangefeedDescription::STATE_ENABLED)};
+            } else {
+                f.State->Tables["/Root/app/t"] = changefeed(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+            }
+            auto request = f.Request();
+            request.KnownVersion = 42;
+            request.WalkDue = true;
+            request.MaxInflight = 1;
+            request.SourceRootIdentities = {{"/Root/app", "100:7"}};
+            request.ScanChecks.push_back({1, "/Root/app/t", "cf"});
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT(result->Walked);
+            UNIT_ASSERT(!result->SourceDatabaseIdentity);
+            UNIT_ASSERT_VALUES_EQUAL(result->ScanDone, foreign ? TVector<ui64>() : TVector<ui64>({1}));
+            UNIT_ASSERT_VALUES_EQUAL(result->LastScanCheck, 1);
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 1);
+        }
+    }
+
+    // A scan waits for its own scope root: another root's describe does not vouch for it.
+    Y_UNIT_TEST(ScanChecksWaitForTheirOwnScopeRoot) {
+        auto changefeed = [](Ydb::Table::ChangefeedDescription::State state) {
+            auto desc = TableProto(false);
+            auto& cf = *desc.add_changefeeds();
+            cf.set_name("cf");
+            cf.set_state(state);
+            return desc;
+        };
+        for (const bool foreign : {true, false}) {
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->Versions["/Root"] = 42;
+            f.State->CreatedAt["/Root"] = {0, 1};
+            f.State->Paths["/Root/b"] = EType::Directory;
+            f.State->Dirs["/Root/b"] = {};
+            f.State->CreatedAt["/Root/app"] = {100, 7};
+            f.State->CreatedAt["/Root/b"] = {200, 9};
+            f.State->Errors["path:/Root/b"] = {NYdb::EStatus::UNAVAILABLE};
+            f.State->Tables["/Root/app/t"] = changefeed(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+            if (foreign) {
+                f.State->Tables["/Root/b/t"] = changefeed(Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
+                f.State->TablesBefore["/Root/b/t"] = {"/Root/b", changefeed(Ydb::Table::ChangefeedDescription::STATE_ENABLED)};
+            } else {
+                f.State->Tables["/Root/b/t"] = changefeed(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+            }
+            auto request = f.Request();
+            request.Roots.push_back({"/Root/b", "/Dst/b"});
+            request.KnownVersion = 42;
+            request.WalkDue = true;
+            request.MaxInflight = 1;
+            request.SourceRootIdentities = {{"/Root/app", "100:7"}, {"/Root/b", "200:9"}};
+            request.ScanChecks.push_back({1, "/Root/app/t", "cf"});
+            request.ScanChecks.push_back({2, "/Root/b/t", "cf"});
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT(result->Walked);
+            UNIT_ASSERT(!result->SourceDatabaseIdentity);
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/b"), 3); // the failed describe, its retry and the recheck
+            auto scanDone = result->ScanDone;
+            Sort(scanDone);
+            UNIT_ASSERT_VALUES_EQUAL(scanDone, foreign ? TVector<ui64>({1}) : TVector<ui64>({1, 2}));
+            UNIT_ASSERT_VALUES_EQUAL(result->LastScanCheck, 2);
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/b/t"), 1);
+        }
+    }
+
+    // A nested root without a stored identity does not lift the fence of a stored root above it.
+    Y_UNIT_TEST(ScanChecksWaitForEveryCoveringStoredRoot) {
+        auto changefeed = [](Ydb::Table::ChangefeedDescription::State state) {
+            auto desc = TableProto(false);
+            auto& cf = *desc.add_changefeeds();
+            cf.set_name("cf");
+            cf.set_state(state);
+            return desc;
+        };
+        for (const bool foreign : {true, false}) {
+            TFixture f;
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->Versions["/Root"] = 42;
+            f.State->CreatedAt["/Root"] = {0, 1};
+            f.State->CreatedAt["/Root/app"] = {100, 7};
+            f.State->Paths["/Root/app/b"] = EType::Directory;
+            f.State->Dirs["/Root/app/b"] = {};
+            if (foreign) {
+                f.State->Tables["/Root/app/b/t"] = changefeed(Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
+                f.State->TablesBefore["/Root/app/b/t"] = {"/Root/app", changefeed(Ydb::Table::ChangefeedDescription::STATE_ENABLED)};
+            } else {
+                f.State->Tables["/Root/app/b/t"] = changefeed(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+            }
+            auto request = f.Request();
+            request.Roots.push_back({"/Root/app/b", "/Dst/b"});
+            request.KnownVersion = 42;
+            request.WalkDue = true;
+            request.MaxInflight = 1;
+            request.SourceRootIdentities = {{"/Root/app", "100:7"}};
+            request.ScanChecks.push_back({1, "/Root/app/b/t", "cf"});
+            auto result = f.Run(std::move(request));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT(result->Walked);
+            UNIT_ASSERT(!result->SourceDatabaseIdentity);
+            UNIT_ASSERT_VALUES_EQUAL(result->ScanDone, foreign ? TVector<ui64>() : TVector<ui64>({1}));
+            UNIT_ASSERT_VALUES_EQUAL(result->LastScanCheck, 1);
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/b/t"), 1);
         }
     }
 

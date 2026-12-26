@@ -3,6 +3,8 @@
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <ydb/library/services/services.pb.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io_factory.h>
+#include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_input_helper.h>
+#include <ydb/library/yql/dq/runtime/dq_async_input.h>
 #include <ydb/library/yql/dq/actors/input_transforms/dq_input_transform_lookup.h>
 #include <ydb/library/yql/dq/proto/dq_tasks.pb.h>
 #include <ydb/library/yql/dq/runtime/streaming/dq_compute_actor_watermarks.h>
@@ -34,12 +36,24 @@ public:
         if (Keys.empty()) {
             return NUdf::EFetchStatus::Yield;
         }
-        row = Row(Keys.front());
+        if (Boxed) {
+            NUdf::TUnboxedValue* columns;
+            row = Factory.CreateDirectArrayHolder(2, columns);
+            columns[0] = NUdf::TUnboxedValuePod(Keys.front());
+            NUdf::TUnboxedValue* items;
+            columns[1] = Factory.CreateDirectArrayHolder(256, items);
+            for (i32 i = 0; i < 256; ++i) {
+                items[i] = NUdf::TUnboxedValuePod(i);
+            }
+        } else {
+            row = Row(Keys.front());
+        }
         Keys.pop_front();
         return NUdf::EFetchStatus::Ok;
     }
 
     const THolderFactory& Factory;
+    bool Boxed = false;
     std::deque<i32> Keys;
 };
 
@@ -47,11 +61,12 @@ public:
 // test can inspect all requests from a poll, including the absence of a request.
 class TLookup : public TActor<TLookup>, public IDqAsyncLookupSource {
 public:
-    TLookup()
+    explicit TLookup(size_t maxKeys)
         : TActor(&TLookup::ReceiveEvent)
+        , MaxKeys(maxKeys)
     {}
 
-    size_t GetMaxSupportedKeysInRequest() const override { return 100; }
+    size_t GetMaxSupportedKeysInRequest() const override { return MaxKeys; }
     size_t GetMaxSupportedFullscanRequest() const override { return 100; }
     void AsyncLookup(std::weak_ptr<TUnboxedValueMap>) override { Y_ABORT(); }
 
@@ -68,6 +83,7 @@ public:
         }
     }
 
+    const size_t MaxKeys;
     TVector<THolder<TEvLookupRequest>> Requests;
 };
 
@@ -85,21 +101,32 @@ struct TLookupTest {
     TActorId TransformId;
     IDqComputeActorAsyncInput* Transform = nullptr;
 
-    explicit TLookupTest(ui32 limit, ui32 maxDelayedRows = 10) {
+    TStructType* OutputType = nullptr;
+
+    explicit TLookupTest(ui32 limit, ui32 maxDelayedRows = 10, bool boxed = false) {
         Runtime.Initialize();
         Runtime.GetLogSettings(0)->Append(NKikimrServices::EServiceKikimr_MIN, NKikimrServices::EServiceKikimr_MAX,
             NKikimrServices::EServiceKikimr_Name<NActors::NLog::EComponent>);
         Runtime.SetDispatchTimeout(TDuration::Seconds(5));
         Edge = Runtime.AllocateEdgeActor();
-        Io->RegisterLookupSource("controlled", [this](IDqAsyncIoFactory::TLookupSourceArguments&&) {
-            Source = new TLookup();
+        Io->RegisterLookupSource("controlled", [this](IDqAsyncIoFactory::TLookupSourceArguments&& args) {
+            Source = new TLookup(args.MaxKeysInRequest);
             return std::pair{Source, Source};
         });
 
         auto* type = TDataType::Create(NUdf::TDataType<i32>::Id, Env);
-        auto* input = TStructTypeBuilder(Env).Add("k", type).Build();
+        TStructTypeBuilder inputBuilder(Env), outputBuilder(Env);
+        inputBuilder.Add("k", type);
+        outputBuilder.Add("l.k", type);
+        Input->Boxed = boxed;
+        if (boxed) {
+            auto* list = TListType::Create(type, Env);
+            inputBuilder.Add("list", list);
+            outputBuilder.Add("l.list", list);
+        }
+        auto* input = inputBuilder.Build();
         auto* right = TStructTypeBuilder(Env).Add("k", type).Add("v", type).Build();
-        auto* output = TStructTypeBuilder(Env).Add("l.k", type).Add("r.v", TOptionalType::Create(type, Env)).Build();
+        OutputType = outputBuilder.Add("r.v", TOptionalType::Create(type, Env)).Build();
         NDqProto::TDqInputTransformLookupSettings settings;
         settings.SetLeftLabel("l");
         settings.SetRightLabel("r");
@@ -114,7 +141,7 @@ struct TLookupTest {
         settings.MutableRightSource()->SetProviderName("controlled");
         settings.MutableRightSource()->SetSerializedRowType(SerializeNode(right, Env));
         settings.SetNarrowInputRowType(SerializeNode(input, Env));
-        settings.SetNarrowOutputRowType(SerializeNode(output, Env));
+        settings.SetNarrowOutputRowType(SerializeNode(OutputType, Env));
         NDqProto::TTaskInput desc;
         desc.MutableTransform()->SetInputType(settings.GetNarrowInputRowType());
         desc.MutableTransform()->SetOutputType(settings.GetNarrowOutputRowType());
@@ -146,9 +173,13 @@ struct TLookupTest {
             });
             return result;
         });
+        Fence();
+        return rows;
+    }
+
+    void Fence() {
         Runtime.Send(Source->SelfId(), Edge, new TEvents::TEvWakeup(), 0, true);
         UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvents::TEvWakeup>(Edge, TDuration::Seconds(5)));
-        return rows;
     }
 
     void Reply(ui32 limit, i32 key, const TVector<i32>& values) {
@@ -261,6 +292,91 @@ Y_UNIT_TEST_SUITE(DqStreamLookup) {
             UNIT_ASSERT_VALUES_EQUAL(test.Poll(), (TRows{{1, 10}, {3, 30}}));
             UNIT_ASSERT(test.Source->Requests.empty());
         }
+    }
+
+    Y_UNIT_TEST(BatchDistinctKeys) {
+        for (i32 count : {999, 1000, 1001}) {
+            TLookupTest test(0, /* maxDelayedRows */ 2000);
+            TLookupTest::TRows expected;
+            for (i32 key = 1; key <= count; ++key) {
+                test.Input->Keys.push_back(key);
+                expected.emplace_back(key, key + 1);
+                if (key == 1 || key == 998) {
+                    test.Input->Keys.push_back(key);
+                    expected.emplace_back(key, key + 1);
+                }
+            }
+
+            UNIT_ASSERT(test.Poll().empty());
+            TLookupTest::TRows actual;
+            for (i32 first = 1; first <= count; first += 1000) {
+                auto& requests = test.Source->Requests;
+                UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(requests.front()->FullscanLimit, 0);
+                auto keys = requests.front()->Request.lock();
+                UNIT_ASSERT(keys);
+                const i32 end = Min(first + 1000, count + 1);
+                UNIT_ASSERT_VALUES_EQUAL(keys->size(), end - first);
+                for (i32 key = first; key < end; ++key) {
+                    auto it = keys->find(test.Input->Row(key));
+                    UNIT_ASSERT(it != keys->end());
+                    NUdf::TUnboxedValue* items;
+                    it->second = test.Factory.CreateDirectArrayHolder(1, items);
+                    items[0] = test.Input->Row(key + 1);
+                }
+                requests.clear();
+                test.Runtime.Send(test.TransformId, test.Source->SelfId(),
+                    new IDqAsyncLookupSource::TEvLookupResult(keys, keys->size(), 0));
+                keys.reset();
+                auto rows = test.Poll();
+                actual.insert(actual.end(), rows.begin(), rows.end());
+            }
+            UNIT_ASSERT_VALUES_EQUAL(actual, expected);
+            UNIT_ASSERT(test.Input->Keys.empty());
+            UNIT_ASSERT(test.Source->Requests.empty());
+        }
+    }
+
+    Y_UNIT_TEST(BoxedRowsBackpressure) {
+        TLookupTest test(0, 10, /* boxed */ true);
+        constexpr i64 capacity = 128;
+        TComputeActorAsyncInputHelperSync helper("lookup", 0, NDqProto::WATERMARKS_MODE_DISABLED, TDuration::Max());
+        helper.AsyncInput = test.Transform;
+        helper.Buffer = CreateDqAsyncInputBuffer(0, "lookup", test.OutputType, capacity, TCollectStatsLevel::Basic);
+        TDqComputeActorMetrics metrics{NMonitoring::TDynamicCounterPtr{}};
+        auto poll = [&] {
+            return test.Runtime.RunCall([&] { return helper.PollAsyncInput(metrics, capacity); });
+        };
+        auto drain = [&](i32 key) {
+            TUnboxedValueBatch batch;
+            TMaybe<TInstant> watermark;
+            UNIT_ASSERT(helper.Buffer->Pop(batch, watermark));
+            UNIT_ASSERT_VALUES_EQUAL(batch.RowCount(), 1);
+            batch.ForEachRow([&](const NUdf::TUnboxedValue& row) {
+                UNIT_ASSERT_VALUES_EQUAL(row.GetElement(0).Get<i32>(), key);
+                UNIT_ASSERT_VALUES_EQUAL(row.GetElement(1).GetListLength(), 256);
+                UNIT_ASSERT_VALUES_EQUAL(row.GetElement(2).Get<i32>(), 10 * key);
+            });
+            UNIT_ASSERT_VALUES_EQUAL(helper.GetFreeSpace(), capacity);
+        };
+
+        test.Input->Keys = {1};
+        UNIT_ASSERT(test.Poll().empty());
+        test.Reply(0, 1, {10});
+        UNIT_ASSERT(poll() == EResumeSource::CAPollAsync);
+        // The fixed-width columns alone would leave room for another poll.
+        UNIT_ASSERT(helper.GetFreeSpace() <= 0);
+        test.Input->Keys = {2};
+        UNIT_ASSERT(poll() == EResumeSource::CAPollAsyncNoSpace);
+        UNIT_ASSERT_VALUES_EQUAL(test.Input->Keys.size(), 1);
+        drain(1);
+
+        UNIT_ASSERT(!poll());
+        UNIT_ASSERT(test.Input->Keys.empty());
+        test.Fence();
+        test.Reply(0, 2, {20});
+        UNIT_ASSERT(poll() == EResumeSource::CAPollAsync);
+        drain(2);
     }
 }
 

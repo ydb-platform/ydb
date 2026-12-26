@@ -109,7 +109,7 @@ def create_table(
         ts Timestamp,
         dur Interval,
         tsd Date,
-        PRIMARY KEY(b, a));
+        PRIMARY KEY(b, a)){with_store};
     """)
     kikimr.ydb_client.query("""
     INSERT INTO simple_table (number) VALUES

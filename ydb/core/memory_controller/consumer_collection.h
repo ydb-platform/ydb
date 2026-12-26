@@ -6,7 +6,8 @@
 #include <util/generic/hash_set.h>
 #include <util/generic/vector.h>
 
-#include <atomic>
+#include <util/system/spinlock.h>
+
 #include <optional>
 
 namespace NKikimr::NMemory {
@@ -18,17 +19,12 @@ public:
     const bool DemandOnly;
     void SetReport(TConsumerReport report) override;
 
-    // Apply the read-side clamps because the counters may come from different reports
+    // Read a coherent snapshot of the latest report
     TConsumerReport GetReport() const;
 
 private:
-    std::atomic<ui64> Used{0};
-    std::atomic<ui64> Demand{0};
-    std::atomic<ui64> Reclaimable{0};
-    std::atomic<ui64> MetadataBytes{ 0 };
-    std::atomic<ui32> ActivePagesReservationPercent{ 0 };
-    std::atomic<ui64> LimitCap{ Max<ui64>() };
-    std::atomic<ui64> IntentBytes{ 0 };
+    mutable TAdaptiveLock Lock;
+    TConsumerReport Report;
 };
 
 // One registrant's slice of a distributed limit

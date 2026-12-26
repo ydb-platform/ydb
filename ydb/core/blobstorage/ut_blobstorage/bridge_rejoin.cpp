@@ -15,7 +15,7 @@ TNodeLocation GetRejoinLocation(ui32 nodeId) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(BridgeRejoin) {
-    Y_UNIT_TEST(TwoDisconnectedPilesRecoverData) {
+    void RunRejoin(bool delayRetry) {
         TEnvironmentSetup env{{
             .NodeCount = 24,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
@@ -89,6 +89,79 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
                     runtime->GetClock() < deadline, response.DebugString());
             }
         };
+
+        if (delayRetry) {
+            using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+            TActorId controller;
+            ui64 cookie = 0;
+            ui32 proxy = 0;
+            bool lostReply = false;
+            bool replay = false;
+            bool rejected = false;
+            std::unique_ptr<IEventHandle> retry;
+            std::unique_ptr<IEventHandle> next;
+            runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& event) {
+                if (event->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRoot::EventType) {
+                    const auto& record = event->Get<NStorage::TEvNodeConfigInvokeOnRoot>()->Record;
+                    if (!record.HasUpdateBridgeGroupInfo()) {
+                        return true;
+                    }
+                    const auto& cmd = record.GetUpdateBridgeGroupInfo();
+                    const auto& state = cmd.GetBridgeGroupInfo().GetBridgeGroupState();
+                    if (!cookie && state.PileSize() > 1 && state.GetPile(1).GetStage() == NKikimrBridge::TGroupState::SYNCED) {
+                        controller = event->Sender;
+                        cookie = event->Cookie;
+                        proxy = cmd.GetGroupId();
+                    } else if (lostReply && !replay && event->Sender == controller && cmd.GetGroupId() == proxy) {
+                        if (event->Cookie == cookie) {
+                            retry = std::move(event);
+                        } else {
+                            next = std::move(event);
+                        }
+                        return false;
+                    }
+                } else if (event->GetTypeRewrite() == NStorage::TEvNodeConfigInvokeOnRootResult::EventType &&
+                        cookie && event->Recipient == controller && event->Cookie == cookie) {
+                    auto& result = event->Get<NStorage::TEvNodeConfigInvokeOnRootResult>()->Record;
+                    if (!lostReply && result.GetStatus() == TResult::ERROR) {
+                        cookie = 0;
+                    } else if (!lostReply && result.GetStatus() == TResult::OK) {
+                        // The root has applied SYNCED, but the controller will retry this command.
+                        result.SetStatus(TResult::RACE);
+                        lostReply = true;
+                    } else if (replay && result.GetStatus() == TResult::ERROR) {
+                        rejected = true;
+                    }
+                }
+                return true;
+            };
+            auto waitFor = [&](auto ready, const char* step) {
+                const auto deadline = runtime->GetClock() + TDuration::Minutes(5);
+                while (!ready()) {
+                    UNIT_ASSERT_C(runtime->GetClock() < deadline, step);
+                    env.Sim(TDuration::MilliSeconds(100));
+                }
+            };
+            auto synced = [&] {
+                return query().GetClusterState().GetPerPileState(1) == NKikimrBridge::TClusterState::SYNCHRONIZED;
+            };
+            auto rejoin = [&] {
+                change(1, NKikimrBridge::TClusterState::DISCONNECTED);
+                change(1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1);
+            };
+            rejoin();
+            waitFor([&] { return retry && synced(); }, "Waiting for retry after lost acknowledgement");
+            rejoin();
+            waitFor([&] { return next != nullptr; }, "Waiting for a new commit for the same target");
+            // Deliver the stale failure while the replacement syncer has its own commit in flight.
+            replay = true;
+            runtime->Send(retry.release(), controller.NodeId());
+            waitFor([&] { return rejected; }, "Waiting for rejection of the old generation");
+            runtime->Send(next.release(), controller.NodeId());
+            waitFor(synced, "The replacement syncer must complete");
+            runtime->FilterFunction = {};
+            return;
+        }
 
         std::vector<std::pair<TLogoBlobID, TString>> blobs;
         auto put = [&](TString data) {
@@ -179,4 +252,11 @@ Y_UNIT_TEST_SUITE(BridgeRejoin) {
         }
     }
 
+    Y_UNIT_TEST(TwoDisconnectedPilesRecoverData) {
+        RunRejoin(false);
+    }
+
+    Y_UNIT_TEST(LateFailureAfterSyncerRecreation) {
+        RunRejoin(true);
+    }
 }

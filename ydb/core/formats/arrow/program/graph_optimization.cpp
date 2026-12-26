@@ -523,7 +523,11 @@ std::optional<TResourceAddress> TGraph::GetOriginalAddress(TGraphNode* condNode)
         TString path;
         if (constProc->GetScalarConstant()->type->id() == arrow::utf8()->id() ||
             constProc->GetScalarConstant()->type->id() == arrow::binary()->id()) {
-            path = NAccessor::NSubColumns::ToSubcolumnName(constProc->GetScalarConstant()->ToString());
+            const auto jsonPath = constProc->GetScalarConstant()->ToString();
+            if (!NAccessor::NSubColumns::IsValidSubcolumnPath(jsonPath)) {
+                return std::nullopt;
+            }
+            path = NAccessor::NSubColumns::ToSubcolumnName(jsonPath);
         } else {
             return std::nullopt;
         }

@@ -337,12 +337,12 @@ Y_UNIT_TEST_SUITE(SubColumnsArrayAccessor) {
         UNIT_ASSERT_VALUES_EQUAL(expected, restorer.GetResult());
     }
 
-    Y_UNIT_TEST(ValidateJsonPath) {
-        UNIT_ASSERT(NSubColumns::IsValidJsonPath(R"($."type")"));
-        UNIT_ASSERT(NSubColumns::IsValidJsonPath(R"($."deployment.environment")"));
-        UNIT_ASSERT(!NSubColumns::IsValidJsonPath(R"("deployment.environment")"));
+    Y_UNIT_TEST(ValidateSubcolumnPath) {
+        UNIT_ASSERT(NSubColumns::IsValidSubcolumnPath(R"($."type")"));
+        UNIT_ASSERT(NSubColumns::IsValidSubcolumnPath(R"($."deployment.environment")"));
+        UNIT_ASSERT(!NSubColumns::IsValidSubcolumnPath(R"("deployment.environment")"));
 
-        const auto invalidResult = NSubColumns::ValidateJsonPath(R"("deployment.environment")");
+        const auto invalidResult = NSubColumns::ValidateSubcolumnPath(R"("deployment.environment")");
         UNIT_ASSERT(invalidResult.IsFail());
         UNIT_ASSERT(invalidResult.GetErrorMessage().Contains("Unsupported path"));
     }

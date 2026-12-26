@@ -631,7 +631,7 @@ struct TQueueCounters : public TAtomicRefCount<TQueueCounters> {
 
         TLazyCachedHistogram ReceiveMessageImmediate_Duration; // Time for receive message request that was processed with only one attempt (without wait or try many shards). Histogram with buckets for durations (== 18 counters).
 
-        void Init(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& queueCounters, bool forLeaderNode);
+        void Init(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& queueCounters, bool forServingNode);
         void SetAggregatedParent(TDetailedCounters* parent);
     };
 
@@ -652,7 +652,7 @@ struct TQueueCounters : public TAtomicRefCount<TQueueCounters> {
     TIntrusivePtrCntrCouple FolderCounters; // Folder subtree in user tree (only for Yandex Cloud).
     TIntrusivePtrCntrCouple QueueCounters; // Queue subtree in user (or folder) tree.
 
-    // Creates counters for not leader node.
+    // Creates counters for a node that does not process the actions of the queue.
     TQueueCounters(const NKikimrConfig::TSqsConfig& cfg,
                    const TIntrusivePtrCntrCouple& sqsCoreCounters,
                    const TUserCounters* userCounters,
@@ -666,8 +666,8 @@ struct TQueueCounters : public TAtomicRefCount<TQueueCounters> {
     void InsertCounters();
     void RemoveCounters();
 
-    TIntrusivePtr<TQueueCounters> GetCountersForLeaderNode();
-    TIntrusivePtr<TQueueCounters> GetCountersForNotLeaderNode();
+    TIntrusivePtr<TQueueCounters> GetCountersForServingNode();
+    TIntrusivePtr<TQueueCounters> GetCountersForNotServingNode();
 
     void ShowDetailedCounters(TInstant deadline) {
         Y_ASSERT(ShowDetailedCountersDeadline);
@@ -694,13 +694,13 @@ struct TQueueCounters : public TAtomicRefCount<TQueueCounters> {
     void SetAggregatedParent(const TIntrusivePtr<TQueueCounters>& parent);
 
 private:
-    void InitCounters(bool forLeaderNode = false);
+    void InitCounters(bool forServingNode = false);
 
 private:
     const NKikimrConfig::TSqsConfig* Cfg = nullptr;
     const TString QueueName;
     bool AggregatedCounters = false;
-    TIntrusivePtr<TQueueCounters> NotLeaderNodeCounters;
+    TIntrusivePtr<TQueueCounters> NotServingNodeCounters;
     std::shared_ptr<std::atomic<ui64>> ShowDetailedCountersDeadline = std::make_shared<std::atomic<ui64>>(0ul); // TInstant value
     std::shared_ptr<std::atomic<ui64>> UserShowDetailedCountersDeadline;
     TDetailedCounters DetailedCounters;
@@ -838,6 +838,7 @@ struct TMonitoringCounters : public TAtomicRefCount<TMonitoringCounters> {
     TLazyCachedCounter CleanupRemovedQueuesRows;
     TLazyCachedCounter CleanupRemovedQueuesErrors;
 
+    TLazyCachedCounter QueueQuotaLocalLimitSwitches; // The shared quota of a queue became unavailable for the node.
 
     TMonitoringCounters(const NKikimrConfig::TSqsConfig& config, const TIntrusivePtr<::NMonitoring::TDynamicCounters>& monitoringCounters)
         : MonitoringCounters(monitoringCounters)

@@ -2,8 +2,9 @@
 
 #include <ydb/core/base/ticket_parser.h>
 #include <ydb/core/ymq/actor/cfg/cfg.h>
+#include <ydb/core/ymq/actor/actor.h>
 #include <ydb/core/ymq/actor/error.h>
-#include <ydb/core/ymq/actor/proxy_actor.h>
+#include <ydb/core/ymq/actor/log.h>
 #include <ydb/core/ymq/actor/serviceid.h>
 #include <ydb/public/sdk/cpp/src/client/types/core_facility/simple_core_facility.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/iam/iam.h>
@@ -536,7 +537,7 @@ void TCloudAuthRequestProxy::OnSuccessfulAuth() {
     SQS_SWITCH_REQUEST_CUSTOM(*RequestHolder_, ENUMERATE_ALL_ACTIONS, Y_ABORT_UNLESS(false));
 #undef SQS_REQUEST_CASE
 
-    Register(CreateProxyActionActor(*RequestHolder_, std::move(Callback_), EnableQueueLeader_), NActors::TMailboxType::HTSwap, PoolId_);
+    Register(CreateActionActor(*RequestHolder_, std::move(Callback_)), NActors::TMailboxType::HTSwap, PoolId_);
     PassAway();
 }
 

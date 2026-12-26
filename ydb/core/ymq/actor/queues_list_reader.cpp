@@ -73,17 +73,10 @@ void TQueuesListReader::OnQueuesList(const NKikimrKqp::TEvQueryResponse& record)
                 continue;
             }
 
-            auto leaderTabletId = parser.ColumnParser("MasterTabletId").GetOptionalUint64();
-            if (!leaderTabletId) {
-                LOG_SQS_ERROR("Queue [" << user << "/" << queue << "] without leader tablet id detected");
-                continue;
-            }
-
             Result->SortedQueues.emplace_back();
             auto& rec = Result->SortedQueues.back();
             rec.UserName = std::move(user);
             rec.QueueName = std::move(queue);
-            rec.LeaderTabletId = *leaderTabletId;
             if (cloudMode) {
                 rec.CustomName = parser.ColumnParser("CustomQueueName").GetOptionalUtf8().value_or("");
             } else {

@@ -15,7 +15,6 @@ class TestSqsRecompilesRequestsForOtherQueue(KikimrSqsTestBase):
     @classmethod
     def _setup_config_generator(cls):
         config_generator = super(TestSqsRecompilesRequestsForOtherQueue, cls)._setup_config_generator()
-        config_generator.yaml_config['sqs_config']['enable_queue_master'] = False
         config_generator.yaml_config['sqs_config']['leaders_describer_update_time_ms'] = 1000
         return config_generator
 

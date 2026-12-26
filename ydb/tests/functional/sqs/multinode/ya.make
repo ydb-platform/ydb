@@ -4,6 +4,7 @@ INCLUDE(${ARCADIA_ROOT}/ydb/tests/harness_dep.inc)
 TEST_SRCS(
     test_multinode_cluster.py
     test_recompiles_requests.py
+    test_shared_quotas.py
 )
 
 SIZE(LARGE)

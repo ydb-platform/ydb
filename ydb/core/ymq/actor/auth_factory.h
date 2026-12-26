@@ -21,7 +21,6 @@ struct TAuthActorData {
     THolder<NKikimrClient::TSqsRequest> SQSRequest;
     THolder<IReplyCallback> HTTPCallback;
     std::function<void(TString)> UserSidCallback;
-    bool EnableQueueLeader;
     // Used by private API only
     EAction Action;
     ui32 ExecutorPoolID;

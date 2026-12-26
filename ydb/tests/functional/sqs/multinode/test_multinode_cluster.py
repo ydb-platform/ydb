@@ -2,10 +2,9 @@
 # -*- coding: utf-8 -*-
 import logging
 import time
-import threading
 
 import pytest
-from hamcrest import assert_that, equal_to, not_none, raises, not_
+from hamcrest import assert_that, equal_to, not_none
 
 from ydb.tests.library.common.types import Erasure
 
@@ -32,7 +31,7 @@ class TestSqsMultinodeCluster(KikimrSqsTestBase):
 
     @pytest.mark.parametrize(**IS_FIFO_PARAMS)
     @pytest.mark.parametrize(**TABLES_FORMAT_PARAMS)
-    def test_sqs_writes_through_proxy_on_each_node(self, is_fifo, tables_format):
+    def test_sqs_writes_through_each_node(self, is_fifo, tables_format):
         self._init_with_params(is_fifo, tables_format)
         self._create_queue_and_assert(self.queue_name, is_fifo=is_fifo)
         message_ids = []
@@ -45,13 +44,13 @@ class TestSqsMultinodeCluster(KikimrSqsTestBase):
                 group_id = None
                 seq_no = None
             if i:
-                time.sleep(0.3)  # sleep such a time that node caches master info in the second request, but doesn't do so in the third one
+                time.sleep(0.3)
             node_index = i % self.cluster_nodes_count
             result = self._sqs_apis[node_index].send_message(self.queue_url, self._msg_body_template.format(next(self.counter)), deduplication_id=seq_no, group_id=group_id)
             assert_that(
                 result, not_none()
             )
-            logging.info('Message with id {} is sent to queue through proxy {}:{}'.format(result, self.server_fqdn, self.sqs_ports[node_index]))
+            logging.info('Message with id {} is sent to queue through node {}:{}'.format(result, self.server_fqdn, self.sqs_ports[node_index]))
             message_ids.append(result)
 
         self._read_messages_and_assert(
@@ -62,68 +61,55 @@ class TestSqsMultinodeCluster(KikimrSqsTestBase):
         )
 
     @pytest.mark.parametrize(**STOP_NODE_PARAMS)
-    def test_reassign_master(self, stop_node):
+    def test_works_after_node_loss(self, stop_node):
         self._init_with_params(tables_format=0)
         self._create_queue_and_assert(self.queue_name)
-        node_index = self._get_queue_master_node_index()
-        proxy_node_index = self._other_node(node_index)
-        assert_that(proxy_node_index, not_(equal_to(node_index)))
-        result = self._sqs_apis[proxy_node_index].send_message(self.queue_url, self._msg_body_template.format(next(self.counter)))
-        assert_that(
-            result, not_none()
-        )
+        lost_node_index = 1
 
-        # remove master from node
+        def send(node_index):
+            result = self._sqs_apis[node_index].send_message(self.queue_url, self._msg_body_template.format(next(self.counter)))
+            assert_that(result, not_none())
+
+        for node_index in range(self.cluster_nodes_count):
+            send(node_index)
+
         if stop_node:
-            self.cluster.nodes[node_index + 1].stop()  # nodes indices are one-based
-            logging.debug('Killed node {}'.format(node_index + 1))
+            self.cluster.nodes[lost_node_index + 1].stop()  # nodes indices are one-based
+            logging.debug('Killed node {}'.format(lost_node_index + 1))
         else:
-            self._kick_tablets_from_node(node_index)
+            self._kick_tablets_from_node(lost_node_index)
 
-        retries = 50
-        while retries:
-            retries -= 1
-            time.sleep(0.5)
-            try:
-                result = self._sqs_apis[proxy_node_index].send_message(self.queue_url, self._msg_body_template.format(next(self.counter)))
-                assert_that(
-                    result, not_none()
-                )
-                break
-            except RuntimeError:
+        for node_index in range(self.cluster_nodes_count):
+            if stop_node and node_index == lost_node_index:
                 continue
+            retries = 50  # the tablets of the topic may be moving from the lost node
+            while True:
+                retries -= 1
+                try:
+                    send(node_index)
+                    break
+                except RuntimeError:
+                    if not retries:
+                        raise
+                    time.sleep(0.5)
 
-    def _run_receive_message(self):
-        logging.debug('_run_receive_message started')
-        node_index = self._get_queue_master_node_index()
-        proxy_node_index = self._other_node(node_index)
-
-        def call_receive():
-            self._sqs_apis[proxy_node_index].receive_message(
-                self.queue_url, max_number_of_messages=10,
-                visibility_timeout=1000, wait_timeout=20
-            )
-
-        assert_that(
-            call_receive,
-            raises(RuntimeError, pattern='failed with status 50.*\n.*Queue leader session error.')
-        )
-        logging.debug('_run_receive_message finished')
-        self.receive_message_finished = True
-
-    def test_ends_request_after_kill(self):
-        self._init_with_params(tables_format=0)
+    def test_tags_are_changed_through_different_nodes(self):
+        self._init_with_params(tables_format=1)
         self._create_queue_and_assert(self.queue_name)
-        node_index = self._get_queue_master_node_index()
-        self.receive_message_finished = False
-        thread = threading.Thread(target=self._run_receive_message)
-        thread.start()
-        time.sleep(3)
-        self.cluster.nodes[node_index + 1].stop()  # nodes indices are one-based
-        thread.join()
-        assert_that(
-            self.receive_message_finished,
-            equal_to(
-                True
-            )
-        )
+
+        # every node has the tags in its cache
+        expected = {'key': 'value'}
+        self._sqs_apis[0].tag_queue(self.queue_url, expected)
+        for api in self._sqs_apis:
+            assert_that(api.list_queue_tags(self.queue_url), equal_to(expected))
+
+        for node_index in range(self.cluster_nodes_count):
+            key = 'key{}'.format(node_index)
+            self._sqs_apis[node_index].tag_queue(self.queue_url, {key: 'value'})
+            expected[key] = 'value'
+            other_node_index = (node_index + 1) % self.cluster_nodes_count
+            assert_that(self._sqs_apis[other_node_index].list_queue_tags(self.queue_url), equal_to(expected))
+
+        self._sqs_apis[0].untag_queue(self.queue_url, ['key1'])
+        del expected['key1']
+        assert_that(self._sqs_apis[1].list_queue_tags(self.queue_url), equal_to(expected))

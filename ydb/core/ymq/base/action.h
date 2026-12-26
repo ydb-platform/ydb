@@ -48,7 +48,7 @@ bool IsActionForQueue(EAction action);
 bool IsActionForQueueYMQ(EAction action);
 bool IsActionForUser(EAction action);
 bool IsActionForUserYMQ(EAction action);
-bool IsProxyAction(EAction action);
+bool IsActionWithExistingQueue(EAction action);
 bool IsActionForMessage(EAction action);
 bool IsFastAction(EAction action);
 bool IsPrivateAction(EAction action);
@@ -64,8 +64,6 @@ EAction GetNonBatchAction(EAction action);
         break;                                           \
     }
 
-// DO NOT proxy account creation or queue listing
-
 #define SQS_SWITCH_REQUEST_CUSTOM(request, enumerate, default_case) \
     switch ((request).GetRequestCase()) {                           \
         enumerate(SQS_REQUEST_CASE_WRAP)                            \
@@ -75,22 +73,22 @@ EAction GetNonBatchAction(EAction action);
 
 
 
-// Actions with proxy
-#define ENUMERATE_PROXY_ACTIONS(macro)      \
-        macro(ChangeMessageVisibility)      \
-        macro(ChangeMessageVisibilityBatch) \
-        macro(DeleteMessage)                \
-        macro(DeleteMessageBatch)           \
-        macro(DeleteQueue)                  \
-        macro(GetQueueAttributes)           \
-        macro(PurgeQueue)                   \
-        macro(ReceiveMessage)               \
-        macro(SendMessage)                  \
-        macro(SendMessageBatch)             \
-        macro(ListDeadLetterSourceQueues)   \
-        macro(SetQueueAttributes)           \
-        macro(ListQueueTags)                \
-        macro(TagQueue)                     \
+// Actions that require an existing queue
+#define ENUMERATE_ACTIONS_WITH_EXISTING_QUEUE(macro)\
+        macro(ChangeMessageVisibility)              \
+        macro(ChangeMessageVisibilityBatch)         \
+        macro(DeleteMessage)                        \
+        macro(DeleteMessageBatch)                   \
+        macro(DeleteQueue)                          \
+        macro(GetQueueAttributes)                   \
+        macro(PurgeQueue)                           \
+        macro(ReceiveMessage)                       \
+        macro(SendMessage)                          \
+        macro(SendMessageBatch)                     \
+        macro(ListDeadLetterSourceQueues)           \
+        macro(SetQueueAttributes)                   \
+        macro(ListQueueTags)                        \
+        macro(TagQueue)                             \
         macro(UntagQueue)
 
 

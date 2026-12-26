@@ -19,6 +19,10 @@ public:
         return true;
     }
 
+    static constexpr bool BypassQueueAttributesCache() {
+        return true;
+    }
+
     TListQueueTagsActor(const NKikimrClient::TSqsRequest& sourceSqsRequest, THolder<IReplyCallback> cb)
         : TActionActor(sourceSqsRequest, EAction::ListQueueTags, std::move(cb))
     {

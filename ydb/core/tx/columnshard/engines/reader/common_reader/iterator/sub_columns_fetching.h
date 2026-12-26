@@ -57,6 +57,9 @@ public:
 };
 
 class TColumnChunkRestoreInfo {
+public:
+    using TResolvedPaths = std::vector<std::optional<NArrow::NAccessor::NSubColumns::NV2::TReadLayout::TResolvedPath>>;
+
 private:
     struct TPayloadHeaderRead {
         NArrow::NAccessor::NSubColumns::NV2::TPayloadRange PayloadRange;
@@ -80,14 +83,12 @@ private:
     std::shared_ptr<NArrow::TColumnFilter> PlanningFilter;
 
     static ui32 GetHeaderPrefetchBytes();
-    std::shared_ptr<NArrow::NAccessor::TSubColumnsPartialArray> GetPlanningArray() const;
-    void InitV2Reading(const std::shared_ptr<IBlobsReadingAction>& reading,
-        const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths, bool dictionaryOnly);
+    void InitV2Reading(const std::shared_ptr<IBlobsReadingAction>& reading, const TResolvedPaths& resolvedPaths, bool dictionaryOnly);
 
 public:
     TConclusionStatus InitMetadataReader();
-    void InitHeaderReading(
-        const std::shared_ptr<IBlobsReadingAction>& reading, const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths);
+    TResolvedPaths ResolvePaths(const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths) const;
+    void InitHeaderReading(const std::shared_ptr<IBlobsReadingAction>& reading, const TResolvedPaths& resolvedPaths);
     TConclusion<ui64> ReadPayloadHeaders(
         const std::shared_ptr<IBlobsReadingAction>& reading, const TString& storageId, NBlobOperations::NRead::TCompositeReadBlobs& blobs);
     TConclusionStatus RestoreV2Bodies(const NColumnShard::TSubColumnCounters& counters);
@@ -252,14 +253,15 @@ public:
 
     // True when this chunk stores `subColumnName` as a dedicated dictionary-encoded key column whose prefix we can
     // restore without the row-aligned index. Chunks that keep the key in "others" or as a plain/sparsed column cannot.
-    bool CanRestoreDictionaryOnly(const TString& subColumnName, const NArrow::NAccessor::NSubColumns::TParsedJsonPath& parsedPath) const {
+    bool CanRestoreDictionaryOnly(const TString& subColumnName, const NArrow::NAccessor::NSubColumns::TParsedJsonPath& parsedPath,
+        const TResolvedPaths& resolvedPaths) const {
         YDB_LOG_VERIFY(PartialArray);
         if (PartialArray->HasSubColumnData(subColumnName)) {
             return false;
         }
         if (IsSubColumnsV2()) {
-            const auto planningArray = GetPlanningArray();
-            const auto path = planningArray ? planningArray->ResolveV2Path(parsedPath) : std::nullopt;
+            YDB_LOG_VERIFY(resolvedPaths.size() == 1);
+            const auto& path = resolvedPaths.front();
             return path && path->Address.IsColumn && GetDictionaryPrefixSize(path->Address.Index).has_value();
         }
         auto pathResult = PartialArray->ResolveLegacyPath(parsedPath);
@@ -282,10 +284,12 @@ public:
     // dictionary encoded (DISTINCT needs the distinct values, not the rows). Chunks that store the key differently
     // (plain/sparsed column, or in "others") fall back to the regular row-aligned read.
     void InitReading(const std::shared_ptr<IBlobsReadingAction>& reading, const std::vector<TString>& subColumns,
-        const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths, const bool dictionaryOnly) {
+        const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths, const TResolvedPaths& resolvedPaths,
+        const bool dictionaryOnly) {
         YDB_LOG_VERIFY(!HasPendingHeaders());
         if (IsSubColumnsV2()) {
-            InitV2Reading(reading, parsedPaths, dictionaryOnly);
+            YDB_LOG_VERIFY(resolvedPaths.size() == parsedPaths.size());
+            InitV2Reading(reading, resolvedPaths, dictionaryOnly);
             return;
         }
         if (!!PartialArray) {
@@ -399,7 +403,8 @@ private:
     // Dictionary-only restore is valid only when every real physical chunk of this sub-column is dictionary-encoded.
     // Mixed encodings would concatenate dictionary-entry rows with portion-aligned rows.
     bool AllChunksSupportDictionaryOnly(const std::vector<TColumnChunkRestoreInfo>& chunks, const std::vector<TString>& subColumns,
-        const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths) const;
+        const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths,
+        const std::vector<TColumnChunkRestoreInfo::TResolvedPaths>& resolvedPaths) const;
 
 public:
     explicit TSubColumnsReadPlanner(const bool dictionaryOnly)

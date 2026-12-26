@@ -7,14 +7,23 @@
 
 namespace NKikimr::NOlap::NReader::NCommon {
 
-std::shared_ptr<NArrow::NAccessor::TSubColumnsPartialArray> TColumnChunkRestoreInfo::GetPlanningArray() const {
-    if (!PlanningFilter || PlanningFilter->IsTotalAllowFilter()) {
-        return PartialArray;
+TColumnChunkRestoreInfo::TResolvedPaths TColumnChunkRestoreInfo::ResolvePaths(
+    const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths) const {
+    if (!IsSubColumnsV2()) {
+        return {};
     }
-    if (PlanningFilter->IsTotalDenyFilter()) {
-        return nullptr;
+    TResolvedPaths result(parsedPaths.size());
+    if (parsedPaths.empty() || (PlanningFilter && PlanningFilter->IsTotalDenyFilter())) {
+        return result;
     }
-    return std::static_pointer_cast<NArrow::NAccessor::TSubColumnsPartialArray>(PlanningFilter->Apply(PartialArray));
+    auto planningArray = PartialArray;
+    if (PlanningFilter && !PlanningFilter->IsTotalAllowFilter()) {
+        planningArray = std::static_pointer_cast<NArrow::NAccessor::TSubColumnsPartialArray>(PlanningFilter->Apply(PartialArray));
+    }
+    for (size_t i = 0; i < parsedPaths.size(); ++i) {
+        result[i] = planningArray->ResolveV2Path(parsedPaths[i]);
+    }
+    return result;
 }
 
 TConclusionStatus TColumnChunkRestoreInfo::InitMetadataReader() {
@@ -33,8 +42,7 @@ TConclusionStatus TColumnChunkRestoreInfo::InitMetadataReader() {
     return TConclusionStatus::Success();
 }
 
-void TColumnChunkRestoreInfo::InitHeaderReading(
-    const std::shared_ptr<IBlobsReadingAction>& reading, const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths) {
+void TColumnChunkRestoreInfo::InitHeaderReading(const std::shared_ptr<IBlobsReadingAction>& reading, const TResolvedPaths& resolvedPaths) {
     if (!PartialArray) {
         if (!HeaderRange) {
             HeaderRange = FullChunkRange.BuildSubset(0, std::min<ui32>(FullChunkRange.GetSize(), GetHeaderPrefetchBytes()));
@@ -45,13 +53,8 @@ void TColumnChunkRestoreInfo::InitHeaderReading(
     if (!IsSubColumnsV2()) {
         return;
     }
-    const auto planningArray = GetPlanningArray();
-    if (!planningArray) {
-        return;
-    }
     const auto& layout = PartialArray->GetReadLayout();
-    for (const auto& parsedPath : parsedPaths) {
-        const auto path = planningArray->ResolveV2Path(parsedPath);
+    for (const auto& path : resolvedPaths) {
         if (!path) {
             continue;
         }
@@ -110,15 +113,10 @@ TConclusion<ui64> TColumnChunkRestoreInfo::ReadPayloadHeaders(
     return bytesRead;
 }
 
-void TColumnChunkRestoreInfo::InitV2Reading(const std::shared_ptr<IBlobsReadingAction>& reading,
-    const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths, const bool dictionaryOnly) {
+void TColumnChunkRestoreInfo::InitV2Reading(
+    const std::shared_ptr<IBlobsReadingAction>& reading, const TResolvedPaths& resolvedPaths, const bool dictionaryOnly) {
     ReadingInitialized = true;
-    const auto planningArray = GetPlanningArray();
-    if (!planningArray) {
-        return;
-    }
-    for (const auto& parsedPath : parsedPaths) {
-        const auto path = planningArray->ResolveV2Path(parsedPath);
+    for (const auto& path : resolvedPaths) {
         if (!path) {
             continue;
         }
@@ -207,12 +205,14 @@ ui32 TColumnChunkRestoreInfo::GetHeaderPrefetchBytes() {
 }
 
 bool TSubColumnsReadPlanner::AllChunksSupportDictionaryOnly(const std::vector<TColumnChunkRestoreInfo>& chunks,
-    const std::vector<TString>& subColumns, const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths) const {
+    const std::vector<TString>& subColumns, const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths,
+    const std::vector<TColumnChunkRestoreInfo::TResolvedPaths>& resolvedPaths) const {
     if (!DictionaryOnly || subColumns.size() != 1) {
         return false;
     }
     bool anyRealChunk = false;
-    for (const auto& chunk : chunks) {
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const auto& chunk = chunks[i];
         if (!chunk.GetFullChunkRange().GetSize()) {
             continue;
         }
@@ -220,7 +220,7 @@ bool TSubColumnsReadPlanner::AllChunksSupportDictionaryOnly(const std::vector<TC
             return false;
         }
         anyRealChunk = true;
-        if (!chunk.CanRestoreDictionaryOnly(subColumns[0], parsedPaths[0])) {
+        if (!chunk.CanRestoreDictionaryOnly(subColumns[0], parsedPaths[0], resolvedPaths[i])) {
             return false;
         }
     }
@@ -231,9 +231,12 @@ void TSubColumnsReadPlanner::InitNextReading(std::vector<TColumnChunkRestoreInfo
     const std::vector<TString>& subColumns, const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths) {
     YDB_LOG_VERIFY(subColumns.size() == parsedPaths.size());
     bool headersPending = false;
-    for (auto& chunk : chunks) {
+    std::vector<TColumnChunkRestoreInfo::TResolvedPaths> resolvedPaths(chunks.size());
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        auto& chunk = chunks[i];
         if (chunk.GetFullChunkRange().GetSize()) {
-            chunk.InitHeaderReading(reading, parsedPaths);
+            resolvedPaths[i] = chunk.ResolvePaths(parsedPaths);
+            chunk.InitHeaderReading(reading, resolvedPaths[i]);
             headersPending |= chunk.HasPendingHeaders();
         }
     }
@@ -241,12 +244,13 @@ void TSubColumnsReadPlanner::InitNextReading(std::vector<TColumnChunkRestoreInfo
         return;
     }
     if (!BodyReadingStarted) {
-        DictionaryOnly = AllChunksSupportDictionaryOnly(chunks, subColumns, parsedPaths);
+        DictionaryOnly = AllChunksSupportDictionaryOnly(chunks, subColumns, parsedPaths, resolvedPaths);
         BodyReadingStarted = true;
     }
-    for (auto& chunk : chunks) {
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        auto& chunk = chunks[i];
         if (!chunk.GetReadingInitialized() && chunk.GetFullChunkRange().GetSize()) {
-            chunk.InitReading(reading, subColumns, parsedPaths, DictionaryOnly);
+            chunk.InitReading(reading, subColumns, parsedPaths, resolvedPaths[i], DictionaryOnly);
         }
     }
 }

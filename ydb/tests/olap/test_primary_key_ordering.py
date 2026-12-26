@@ -26,9 +26,12 @@ def integer_values(lower, upper):
     return sorted({lower, upper, *(value for value in boundaries if lower <= value <= upper)})
 
 
+# With nullable=True the key column `k` is nullable and NULL is one more of its values, the smallest one.
 @parameterized_class([
-    {"name": "with_interval_tree", "interval_tree": True},
-    {"name": "without_interval_tree", "interval_tree": False},
+    {"name": "with_interval_tree", "interval_tree": True, "nullable": False},
+    {"name": "without_interval_tree", "interval_tree": False, "nullable": False},
+    {"name": "nullable_with_interval_tree", "interval_tree": True, "nullable": True},
+    {"name": "nullable_without_interval_tree", "interval_tree": False, "nullable": True},
 ])
 class TestPrimaryKeyOrdering(unittest.TestCase):
     @classmethod
@@ -36,6 +39,7 @@ class TestPrimaryKeyOrdering(unittest.TestCase):
         config = KikimrConfigGenerator(
             nodes=1,
             column_shard_config={
+                "allow_nullable_columns_in_pk": cls.nullable,
                 "enable_interval_tree_for_metadata_select": cls.interval_tree,
                 "alter_object_enabled": True,
                 "periodic_wakeup_activation_period_ms": 1000,
@@ -112,6 +116,11 @@ class TestPrimaryKeyOrdering(unittest.TestCase):
                     self.assert_query(tables, f"ORDER BY {ordering}{limit}", None, pushdown, context)
             if composite:
                 self.assert_query(tables, "WHERE prefix = 1 ORDER BY k", None, pushdown, context)
+            if self.nullable:
+                for condition in ("IS NULL", "IS NOT NULL"):
+                    for direction in ("ASC", "DESC"):
+                        ordering = ", ".join(f"{column} {direction}" for column in order.split(", "))
+                        self.assert_query(tables, f"WHERE {prefix}k {condition} ORDER BY {ordering}", None, pushdown, context)
             for value in values:
                 for operator in ("=", "<", "<=", ">", ">="):
                     self.assert_query(
@@ -121,6 +130,11 @@ class TestPrimaryKeyOrdering(unittest.TestCase):
 
     def check_type(self, name, values, sdk_type=None):
         sdk_type = sdk_type or getattr(ydb.PrimitiveType, "UUID" if name == "Uuid" else name)
+        key_constraint = " NOT NULL"
+        if self.nullable:
+            values = [None] + list(values)
+            sdk_type = ydb.OptionalType(sdk_type)
+            key_constraint = ""
         row_type = (ydb.StructType().add_member("k", sdk_type)
                     .add_member("prefix", ydb.PrimitiveType.Uint32)
                     .add_member("id", ydb.PrimitiveType.Uint32)
@@ -137,7 +151,7 @@ class TestPrimaryKeyOrdering(unittest.TestCase):
             for table, store in zip(tables, ("ROW", "COLUMN")):
                 self.query(f"""
                     CREATE TABLE `{table}` (
-                        k {name} NOT NULL, prefix Uint32 NOT NULL,
+                        k {name}{key_constraint}, prefix Uint32 NOT NULL,
                         id Uint32 NOT NULL, revision Uint32 NOT NULL,
                         PRIMARY KEY ({pk})
                     ) WITH (STORE = {store}, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);

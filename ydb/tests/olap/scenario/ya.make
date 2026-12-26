@@ -9,6 +9,7 @@ PY3TEST()
     TEST_SRCS(
         test_alter_tiering.py
         test_insert.py
+        test_nullable_pk.py
         test_read_update_write_load.py
         test_scheme_load.py
         test_simple.py

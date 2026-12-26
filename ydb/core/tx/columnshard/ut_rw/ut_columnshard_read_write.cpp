@@ -453,6 +453,141 @@ void TestWrite(const TestTableDescription& table) {
     UNIT_ASSERT(ok);
 }
 
+// Whether a key column takes NULL is a property of the table schema. AllowNullableColumnsInPK only tells the schemeshard
+// whether such a table may be created, so the shard must behave the same with either value of it.
+// The key here is (k1 NOT NULL, k2, k3).
+void TestWriteNullKeyCells(const bool allowNullableKeys) {
+    TTestBasicRuntime runtime;
+    TTester::Setup(runtime);
+    runtime.GetAppData(0).ColumnShardConfig.SetAllowNullableColumnsInPK(allowNullableKeys);
+    auto csDefaultControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
+
+    TActorId sender = runtime.AllocateEdgeActor();
+    CreateTestBootstrapper(runtime, CreateTestTabletInfo(TTestTxConfig::TxTablet0, TTabletTypes::ColumnShard), &CreateColumnShard);
+
+    TDispatchOptions options;
+    options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
+    runtime.DispatchEvents(options);
+
+    const ui64 tableId = 1;
+    const std::vector<NArrow::NTest::TTestColumn> columns = {
+        NArrow::NTest::TTestColumn("k1", TTypeInfo(NTypeIds::Int64)),
+        NArrow::NTest::TTestColumn("k2", TTypeInfo(NTypeIds::Utf8)),
+        NArrow::NTest::TTestColumn("k3", TTypeInfo(NTypeIds::Int64)),
+        NArrow::NTest::TTestColumn("v", TTypeInfo(NTypeIds::Int32)),
+    };
+    const std::vector<NArrow::NTest::TTestColumn> pk(columns.begin(), columns.begin() + 3);
+
+    // The test schema helpers leave every column nullable, so k1 is marked NOT NULL in the schema itself. The batches
+    // below still declare the field nullable, as a client that sends a wrong batch would.
+    NKikimrTxColumnShard::TSchemaTxBody schemaTx;
+    UNIT_ASSERT(schemaTx.ParseFromString(TTestSchema::CreateStandaloneTableTxBody(tableId, columns, pk)));
+    for (auto& column : *schemaTx.MutableInitShard()->MutableTables(0)->MutableSchema()->MutableColumns()) {
+        if (column.GetName() == "k1") {
+            column.SetNotNull(true);
+        }
+    }
+    TString schemaTxBody;
+    UNIT_ASSERT(schemaTx.SerializeToString(&schemaTxBody));
+    auto planStep = SetupSchema(runtime, sender, schemaTxBody, 10);
+
+    struct TRow {
+        std::optional<i64> K1;
+        std::optional<TString> K2;
+        std::optional<i64> K3;
+        i32 V = 0;
+
+        bool operator<(const TRow& other) const {
+            return std::tie(K1, K2, K3, V) < std::tie(other.K1, other.K2, other.K3, other.V);
+        }
+
+        bool operator==(const TRow& other) const {
+            return std::tie(K1, K2, K3, V) == std::tie(other.K1, other.K2, other.K3, other.V);
+        }
+    };
+
+    ui64 writeId = 0;
+    ui64 txId = 100;
+    // Writes the rows as one batch whose fields go in the given order of column indexes. An accepted batch is committed.
+    const auto write = [&](const std::vector<TRow>& rows, const std::vector<ui32>& fieldsOrder) {
+        arrow::Int64Builder k1;
+        arrow::StringBuilder k2;
+        arrow::Int64Builder k3;
+        arrow::Int32Builder v;
+        for (const TRow& row : rows) {
+            UNIT_ASSERT((row.K1 ? k1.Append(*row.K1) : k1.AppendNull()).ok());
+            UNIT_ASSERT((row.K2 ? k2.Append(row.K2->data(), row.K2->size()) : k2.AppendNull()).ok());
+            UNIT_ASSERT((row.K3 ? k3.Append(*row.K3) : k3.AppendNull()).ok());
+            UNIT_ASSERT(v.Append(row.V).ok());
+        }
+        std::vector<std::shared_ptr<arrow::Array>> arrays(columns.size());
+        UNIT_ASSERT(k1.Finish(&arrays[0]).ok());
+        UNIT_ASSERT(k2.Finish(&arrays[1]).ok());
+        UNIT_ASSERT(k3.Finish(&arrays[2]).ok());
+        UNIT_ASSERT(v.Finish(&arrays[3]).ok());
+        std::vector<NArrow::NTest::TTestColumn> batchColumns;
+        std::vector<std::shared_ptr<arrow::Array>> batchArrays;
+        for (const ui32 index : fieldsOrder) {
+            batchColumns.push_back(columns[index]);
+            batchArrays.push_back(arrays[index]);
+        }
+        const TString blob =
+            NArrow::SerializeBatchNoCompression(arrow::RecordBatch::Make(NArrow::MakeArrowSchema(batchColumns), rows.size(), batchArrays));
+
+        const ui64 lockId = ++txId;
+        std::vector<ui64> writeIds;
+        const bool accepted =
+            WriteData(runtime, sender, ++writeId, tableId, blob, batchColumns, true, &writeIds, NEvWrite::EModificationType::Upsert, lockId);
+        if (accepted) {
+            planStep = ProposeCommit(runtime, sender, lockId, writeIds, lockId);
+            PlanCommit(runtime, sender, planStep, lockId);
+        }
+        return accepted;
+    };
+
+    const std::vector<ui32> schemaOrder = { 0, 1, 2, 3 };
+    const std::vector<ui32> otherOrder = { 2, 3, 1, 0 };
+    // NULL in the middle key column, in the last one, in both
+    const std::vector<TRow> first = { { 1, "a", 1, 1 }, { 1, std::nullopt, 2, 2 }, { 1, "b", std::nullopt, 3 },
+        { 2, std::nullopt, std::nullopt, 4 } };
+    UNIT_ASSERT(write(first, schemaOrder));
+    // one NULL in the NOT NULL column is enough to refuse the whole batch, its good rows included
+    UNIT_ASSERT(!write({ { std::nullopt, "a", 1, 5 }, { 3, "a", 1, 6 } }, schemaOrder));
+    UNIT_ASSERT(!write({ { 3, std::nullopt, std::nullopt, 6 }, { std::nullopt, std::nullopt, std::nullopt, 5 } }, schemaOrder));
+    // the columns are found by name, not by position
+    const std::vector<TRow> second = { { 2, std::nullopt, 5, 7 }, { 0, "z", std::nullopt, 8 }, { 1, "a", std::nullopt, 9 } };
+    UNIT_ASSERT(write(second, otherOrder));
+    UNIT_ASSERT(!write({ { 4, "a", 1, 10 }, { std::nullopt, std::nullopt, 5, 11 } }, otherOrder));
+
+    const auto batch = ReadAllAsBatch(runtime, tableId, NOlap::TSnapshot(planStep, txId), columns);
+    UNIT_ASSERT(batch);
+    std::set<TRow> expected(first.begin(), first.end());
+    expected.insert(second.begin(), second.end());
+    std::set<TRow> read;
+    const auto k1 = std::static_pointer_cast<arrow::Int64Array>(batch->GetColumnByName("k1"));
+    const auto k2 = std::static_pointer_cast<arrow::StringArray>(batch->GetColumnByName("k2"));
+    const auto k3 = std::static_pointer_cast<arrow::Int64Array>(batch->GetColumnByName("k3"));
+    const auto v = std::static_pointer_cast<arrow::Int32Array>(batch->GetColumnByName("v"));
+    UNIT_ASSERT(k1 && k2 && k3 && v);
+    for (i64 i = 0; i < batch->num_rows(); ++i) {
+        TRow row;
+        if (!k1->IsNull(i)) {
+            row.K1 = k1->Value(i);
+        }
+        if (!k2->IsNull(i)) {
+            const auto value = k2->GetView(i);
+            row.K2 = TString(value.data(), value.size());
+        }
+        if (!k3->IsNull(i)) {
+            row.K3 = k3->Value(i);
+        }
+        row.V = v->Value(i);
+        UNIT_ASSERT_C(read.insert(row).second, "row " << i << " is returned twice");
+    }
+    UNIT_ASSERT_VALUES_EQUAL(read.size(), expected.size());
+    UNIT_ASSERT_C(read == expected, batch->ToString());
+}
+
 void TestWriteOverload(const TestTableDescription& table) {
     TTestBasicRuntime runtime;
     TTester::Setup(runtime);
@@ -1680,6 +1815,122 @@ void TestScanResumedByCursorDeduplicates(const TString& readerClassName) {
         rowsCount += batch->num_rows();
     }
     UNIT_ASSERT_VALUES_EQUAL(rowsCount, portionsCount + 1);
+}
+
+// The same with NULL cells in the key: portion i holds the keys (NULL, i) and (duplicatedKey, NULL), so the scan is
+// resumed among portions whose bounds have a NULL cell at either place, and every key has to come out once.
+void TestScanResumedByCursorWithNullKeyCells(const TString& readerClassName) {
+    TTestBasicRuntime runtime;
+    TTester::Setup(runtime);
+    runtime.GetAppData(0).ColumnShardConfig.SetReaderClassName(readerClassName);
+    runtime.GetAppData(0).ColumnShardConfig.SetDeduplicationEnabled(true);
+    auto csControllerGuard = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
+    csControllerGuard->DisableBackground(NKikimr::NYDBTest::ICSController::EBackground::Compaction);
+
+    TActorId sender = runtime.AllocateEdgeActor();
+    CreateTestBootstrapper(runtime, CreateTestTabletInfo(TTestTxConfig::TxTablet0, TTabletTypes::ColumnShard), &CreateColumnShard);
+    {
+        TDispatchOptions options;
+        options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
+        runtime.DispatchEvents(options);
+    }
+
+    // the test schema helpers leave every column nullable, the key columns too
+    TestTableDescription table;
+    table.Schema = {
+        NArrow::NTest::TTestColumn("k1", TTypeInfo(NTypeIds::Int64)),
+        NArrow::NTest::TTestColumn("k2", TTypeInfo(NTypeIds::Int64)),
+        NArrow::NTest::TTestColumn("v", TTypeInfo(NTypeIds::Int32)),
+    };
+    table.Pk = { table.Schema[0], table.Schema[1] };
+    const ui64 tableId = 1;
+    auto planStep = SetupSchema(runtime, sender, tableId, table);
+
+    constexpr i64 portionsCount = 10;
+    constexpr i64 duplicatedKey = 300;
+    constexpr ui32 portionsBeforeInterruption = 5;
+
+    using TKey = std::pair<std::optional<i64>, std::optional<i64>>;
+    const auto makeBlob = [&](const std::vector<TKey>& keys, const i32 value) {
+        arrow::Int64Builder k1;
+        arrow::Int64Builder k2;
+        arrow::Int32Builder v;
+        for (const TKey& key : keys) {
+            UNIT_ASSERT((key.first ? k1.Append(*key.first) : k1.AppendNull()).ok());
+            UNIT_ASSERT((key.second ? k2.Append(*key.second) : k2.AppendNull()).ok());
+            UNIT_ASSERT(v.Append(value).ok());
+        }
+        std::vector<std::shared_ptr<arrow::Array>> arrays(3);
+        UNIT_ASSERT(k1.Finish(&arrays[0]).ok());
+        UNIT_ASSERT(k2.Finish(&arrays[1]).ok());
+        UNIT_ASSERT(v.Finish(&arrays[2]).ok());
+        return NArrow::SerializeBatchNoCompression(arrow::RecordBatch::Make(NArrow::MakeArrowSchema(table.Schema), keys.size(), arrays));
+    };
+
+    // As in TestScanResumedByCursorDeduplicates, the portions are written from the last one to the first one: the
+    // newest version of the duplicated key is in the portion that sorts first.
+    ui64 writeId = 0;
+    ui64 txId = 100;
+    for (i64 i = portionsCount; i >= 1; --i) {
+        std::vector<ui64> writeIds;
+        UNIT_ASSERT(WriteData(runtime, sender, ++writeId, tableId,
+            makeBlob({ { std::nullopt, i }, { duplicatedKey, std::nullopt } }, static_cast<i32>(i)), table.Schema, true, &writeIds));
+        planStep = ProposeCommit(runtime, sender, ++txId, writeIds);
+        PlanCommit(runtime, sender, planStep, txId);
+    }
+    runtime.SimulateSleep(TDuration::Seconds(2));
+    UNIT_ASSERT_VALUES_EQUAL(csControllerGuard->GetCompactionStartedCounter().Val(), 0);
+
+    const NOlap::TSnapshot snapshot(planStep, Max<ui64>());
+    const std::vector<ui32> columnIds = table.GetColumnIds({ "k1", "k2", "v" });
+
+    TShardReader interrupted(runtime, TTestTxConfig::TxTablet0, tableId, snapshot);
+    interrupted.SetReplyColumnIds(columnIds);
+    UNIT_ASSERT(interrupted.InitializeScanner());
+    for (ui32 i = 0; i < portionsBeforeInterruption; ++i) {
+        interrupted.Ack();
+        UNIT_ASSERT_C(interrupted.Receive(), "scan finished after " << i << " chunks, too early to resume it from a cursor");
+    }
+
+    TShardReader resumed(runtime, TTestTxConfig::TxTablet0, tableId, snapshot);
+    resumed.SetReplyColumnIds(columnIds);
+    resumed.SetScanCursor(interrupted.GetLastCursor());
+    resumed.ReadAll();
+    UNIT_ASSERT_C(
+        resumed.IsCorrectlyFinished(), resumed.GetErrors().empty() ? "resumed scan did not finish" : resumed.GetErrors().front().message());
+
+    std::vector<std::shared_ptr<arrow::RecordBatch>> batches = interrupted.GetReceivedBatches();
+    batches.insert(batches.end(), resumed.GetReceivedBatches().begin(), resumed.GetReceivedBatches().end());
+
+    std::map<TKey, std::vector<i32>> read;
+    for (const auto& batch : batches) {
+        const auto k1 = std::static_pointer_cast<arrow::Int64Array>(batch->GetColumnByName("k1"));
+        const auto k2 = std::static_pointer_cast<arrow::Int64Array>(batch->GetColumnByName("k2"));
+        const auto v = std::static_pointer_cast<arrow::Int32Array>(batch->GetColumnByName("v"));
+        UNIT_ASSERT(k1 && k2 && v);
+        for (i64 i = 0; i < batch->num_rows(); ++i) {
+            TKey key;
+            if (!k1->IsNull(i)) {
+                key.first = k1->Value(i);
+            }
+            if (!k2->IsNull(i)) {
+                key.second = k2->Value(i);
+            }
+            read[key].push_back(v->Value(i));
+        }
+    }
+    UNIT_ASSERT_VALUES_EQUAL(read.size(), static_cast<size_t>(portionsCount) + 1);
+    for (i64 i = 1; i <= portionsCount; ++i) {
+        const auto it = read.find(TKey(std::nullopt, i));
+        UNIT_ASSERT_C(it != read.end(), "the key (NULL, " << i << ") is lost");
+        UNIT_ASSERT_VALUES_EQUAL_C(it->second.size(), 1u, "the key (NULL, " << i << ") is returned more than once");
+        UNIT_ASSERT_VALUES_EQUAL(it->second.front(), static_cast<i32>(i));
+    }
+    const auto it = read.find(TKey(duplicatedKey, std::nullopt));
+    UNIT_ASSERT_C(it != read.end(), "the key (" << duplicatedKey << ", NULL) is lost");
+    UNIT_ASSERT_VALUES_EQUAL_C(it->second.size(), 1u, "the key (" << duplicatedKey << ", NULL) is returned more than once");
+    // its newest version is the one written last
+    UNIT_ASSERT_VALUES_EQUAL(it->second.front(), 1);
 }
 
 // Two rows per portion: {1,20}, {2,19} ... {10,11}. Every key once. Sorted by first key the portions
@@ -3121,6 +3372,10 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         TestWrite(table);
     }
 
+    Y_UNIT_TEST_TWIN(WriteNullKeyCells, AllowNullableKeys) {
+        TestWriteNullKeyCells(AllowNullableKeys);
+    }
+
     Y_UNIT_TEST_DUO(WriteOverload, Standalone) {
         TestTableDescription table{ .Standalone = Standalone };
         TestWriteOverload(table);
@@ -4103,6 +4358,14 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
 
     Y_UNIT_TEST(ScanResumedByCursorDeduplicatesSimpleReader) {
         TestScanResumedByCursorDeduplicates("SIMPLE");
+    }
+
+    Y_UNIT_TEST(ScanResumedByCursorWithNullKeyCells) {
+        TestScanResumedByCursorWithNullKeyCells("TRIVIAL");
+    }
+
+    Y_UNIT_TEST(ScanResumedByCursorWithNullKeyCellsSimpleReader) {
+        TestScanResumedByCursorWithNullKeyCells("SIMPLE");
     }
 
     Y_UNIT_TEST(ScanResumedByCursorWithoutSorting) {

@@ -42,6 +42,30 @@ private:
     mutable std::mutex Mutex;
 };
 
+// Validate complex values after the actual per-client transport packing/unpacking.
+class TCheckedCell: public TBaseFixture::ICell {
+public:
+    using TCheck = std::function<void(const NYql::NUdf::TUnboxedValue&)>;
+
+    TCheckedCell(TString type, TCheck check)
+        : Type(std::move(type))
+        , Check(std::move(check))
+    {
+    }
+
+    TString GetType() const override {
+        return Type;
+    }
+
+    void Validate(const NYql::NUdf::TUnboxedValue& value) const override {
+        Check(value);
+    }
+
+private:
+    const TString Type;
+    const TCheck Check;
+};
+
 class TFormatHandlerFixture: public TBaseFixture {
 public:
     using TBase = TBaseFixture;
@@ -294,7 +318,7 @@ public:
         for (auto& client : Clients) {
             client->ExpectOffsets({ records.back().Id.Offset });
             if (client->GetClientId() == clientId) {
-                client->ExpectError(statusCode, message);
+                client->ExpectError(statusCode, message, true);
             }
         }
         FormatHandler->ParseRecords(records);
@@ -369,9 +393,312 @@ public:
     ITopicFormatHandler::TPtr FormatHandler;
 };
 
+// Exercise original row indexes, client progress and serialized values together.
+class TProjectionIsolationFixture: public TBaseFixture {
+public:
+    class TClient: public IClientDataConsumer {
+    public:
+        NActors::TActorId Id;
+        TVector<TSchemaColumn> Columns;
+        TString Filter;
+        TString Watermark;
+        std::atomic<bool> Started = false;
+        ui64 Next = 42;
+        ui64 ExpectedErrors = 0;
+        TVector<TStatus> Errors;
+        TVector<std::pair<ui64, ui64>> Notifications;
+
+        bool IsStarted() const override {
+            return Started.load();
+        }
+
+        const TVector<TSchemaColumn>& GetColumns() const override {
+            return Columns;
+        }
+
+        const TString& GetWatermarkExpr() const override {
+            return Watermark;
+        }
+
+        const TString& GetFilterExpr() const override {
+            return Filter;
+        }
+
+        TPurecalcCompileSettings GetPurecalcSettings() const override {
+            return { .EnabledLLVM = false };
+        }
+
+        NActors::TActorId GetClientId() const override {
+            return Id;
+        }
+
+        std::optional<ui64> GetNextMessageOffset() const override {
+            return Next;
+        }
+
+        void OnClientError(TStatus status) override {
+            Errors.push_back(std::move(status));
+        }
+
+        void StartClientSession() override {
+            Started.store(true);
+        }
+
+        void AddDataToClient(ui64 offset, ui64 rows, ui64, TMaybe<TInstant>) override {
+            UNIT_ASSERT(Errors.empty());
+            UNIT_ASSERT_GE(offset, Next);
+            Notifications.emplace_back(offset, rows);
+            Next = offset + 1;
+        }
+
+        void UpdateClientOffset(ui64 offset) override {
+            UNIT_ASSERT(Errors.empty());
+            Next = std::max(Next, offset + 1);
+        }
+    };
+
+    void SetUp(NUnitTest::TTestContext& ctx) override {
+        TBaseFixture::SetUp(ctx);
+        CompileService = Runtime.Register(CreatePurecalcCompileServiceMock(Runtime.AllocateEdgeActor()));
+    }
+
+    void MakeHandler(bool skip, NYql::NDq::IMemoryQuotaManager::TPtr manager = {}, bool shared = true) {
+        Handler.Reset();
+        ValidateClients();
+        Clients.clear();
+        Handler = CreateTestFormatHandler(
+            { .FunctionRegistry = FunctionRegistry,
+                .JsonParserConfig = { .FunctionRegistry = FunctionRegistry, .LatencyLimit = TDuration::Zero(), .SkipErrors = skip,
+                    .UseSharedProjections = shared },
+                .FiltersConfig = { .CompileServiceId = CompileService },
+                .MemoryQuotaManager = std::move(manager) },
+            { .ParsingFormat = "json_each_row" }, Counters);
+    }
+
+    TIntrusivePtr<TClient> AddClient(TString type, TString filter = {}, ui64 offset = 42, TString watermark = {}) {
+        auto client = MakeIntrusive<TClient>();
+        client->Id = NActors::TActorId(1, Clients.size() + 1, 0, 0);
+        client->Columns = { { "v", std::move(type) } };
+        client->Filter = std::move(filter);
+        client->Watermark = std::move(watermark);
+        client->Next = offset;
+        CheckSuccess(Handler->AddClient(client));
+        Clients.push_back(client);
+        WaitFor(WAIT_TIMEOUT, "client filter compilation", [&] {
+            return client->Started.load();
+        });
+        return client;
+    }
+
+    static TRow IntRow(i64 value, bool narrow) {
+        return TRow().AddCell(MakeIntrusive<TCheckedCell>(narrow ? "[DataType; Int32]" : "[DataType; Int64]", [=](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(narrow ? v.template Get<i32>() : v.template Get<i64>(), value);
+        }), false);
+    }
+
+    void CheckData(const TIntrusivePtr<TClient>& client, const TVector<ui64>& offsets, const TBatch& expected, TMaybe<TInstant> watermark = {}) {
+        auto data = Handler->ExtractClientData(client->Id, Max<ui64>());
+        if (offsets.empty()) {
+            UNIT_ASSERT(data.empty());
+            return;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(data.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(data.front().Offsets, offsets);
+        UNIT_ASSERT_VALUES_EQUAL(data.front().Watermark, watermark);
+        UNIT_ASSERT_VALUES_EQUAL(data.front().Rows, expected.Rows.size());
+        CheckMessageBatch(data.front().SerializedData, expected);
+    }
+
+    void ValidateClients() {
+        for (const auto& client : Clients) {
+            UNIT_ASSERT_VALUES_EQUAL(client->Errors.size(), client->ExpectedErrors);
+        }
+    }
+
+    void TearDown(NUnitTest::TTestContext& ctx) override {
+        ValidateClients();
+        Handler.Reset();
+        Clients.clear();
+        TBaseFixture::TearDown(ctx);
+    }
+
+    ITopicFormatHandler::TPtr Handler;
+    TVector<TIntrusivePtr<TClient>> Clients;
+    NActors::TActorId CompileService;
+    TCountersDesc Counters;
+};
+
 }   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TestFormatHandler) {
+    Y_UNIT_TEST_F(ProjectionSkipIsolatesRowsAndMessageCompletion, TProjectionIsolationFixture) {
+        for (bool shared : { false, true }) {
+            for (const TString& filter : TVector<TString>{ "", "v > 0" }) {
+                MakeHandler(true, {}, shared);
+                auto narrow = AddClient("[DataType; Int32]", filter);
+                auto wide = AddClient("[DataType; Int64]", filter);
+                Handler->ParseRecords(
+                    { GetRecord(42, R"([{"v":1},{"v":2147483648},{"v":2},{"v":2147483648}])"), GetRecord(43, R"({"v":2147483648})") });
+                CheckData(narrow, { 42, 42 }, TBatch{ IntRow(1, true), IntRow(2, true) });
+                CheckData(wide, { 42, 42, 42, 42, 43 }, TBatch{ IntRow(1, false), IntRow(2147483648LL, false), IntRow(2, false),
+                                                            IntRow(2147483648LL, false), IntRow(2147483648LL, false) });
+                UNIT_ASSERT_VALUES_EQUAL(narrow->Notifications.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(narrow->Notifications[0], std::make_pair(ui64{ 42 }, ui64{ 2 }));
+                UNIT_ASSERT_VALUES_EQUAL(narrow->Next, 44);
+                UNIT_ASSERT_VALUES_EQUAL(wide->Next, 44);
+                Handler->ParseRecords({ GetRecord(44, R"({"v":3})") });
+                CheckData(narrow, { 44 }, TBatch{ IntRow(3, true) });
+                CheckData(wide, { 44 }, TBatch{ IntRow(3, false) });
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(ProjectionStrictFailsOnlyAffectedClient, TProjectionIsolationFixture) {
+        for (bool shared : { false, true }) {
+            MakeHandler(false, {}, shared);
+            auto narrow = AddClient("[DataType; Int32]", "v > 0");
+            auto wide = AddClient("[DataType; Int64]");
+            narrow->ExpectedErrors = 1;
+            Handler->ParseRecords({ GetRecord(42, R"({"v":1})"), GetRecord(43, R"({"v":2147483648})"), GetRecord(44, R"({"v":2})") });
+            CheckData(narrow, {}, {});
+            CheckData(wide, { 42, 43, 44 }, TBatch{ IntRow(1, false), IntRow(2147483648LL, false), IntRow(2, false) });
+            UNIT_ASSERT_VALUES_EQUAL(narrow->Next, 42);
+            UNIT_ASSERT(narrow->Errors.front().GetErrorMessage().Contains("offset 43"));
+            Handler->ParseRecords({ GetRecord(45, R"({"v":3})") });
+            CheckData(narrow, {}, {});
+            CheckData(wide, { 45 }, TBatch{ IntRow(3, false) });
+        }
+    }
+
+    Y_UNIT_TEST_F(ProjectionBatchSplitsAtOffsetRewind, TProjectionIsolationFixture) {
+        MakeHandler(false);
+        auto client = AddClient("[DataType; Int32]", {}, 100);
+        Handler->ParseRecords({ GetRecord(100, R"({"v":1})"), GetRecord(42, R"({"v":2147483648})") });
+        CheckData(client, { 100 }, TBatch{ IntRow(1, true) });
+        UNIT_ASSERT_VALUES_EQUAL(client->Next, 101);
+    }
+
+    Y_UNIT_TEST_F(ProjectionFailuresRespectClientOffsets, TProjectionIsolationFixture) {
+        for (bool skip : { false, true }) {
+            MakeHandler(skip);
+            auto early = AddClient("[DataType; Int32]");
+            auto late = AddClient("[DataType; Int32]", "v > 0", 100);
+            auto wide = AddClient("[DataType; Int64]");
+            early->ExpectedErrors = skip ? 0 : 1;
+            Handler->ParseRecords({ GetRecord(42, R"({"v":2147483648})"), GetRecord(99, R"({"v":2147483648})"), GetRecord(100, R"({"v":7})"),
+                GetRecord(101, R"({"v":8})") });
+            CheckData(late, { 100, 101 }, TBatch{ IntRow(7, true), IntRow(8, true) });
+            CheckData(wide, { 42, 99, 100, 101 },
+                TBatch{ IntRow(2147483648LL, false), IntRow(2147483648LL, false), IntRow(7, false), IntRow(8, false) });
+            if (skip) {
+                CheckData(early, { 100, 101 }, TBatch{ IntRow(7, true), IntRow(8, true) });
+            } else {
+                CheckData(early, {}, {});
+                UNIT_ASSERT_VALUES_EQUAL(early->Next, 42);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(late->Next, 102);
+        }
+    }
+
+    Y_UNIT_TEST_F(ProjectionTimestampFailuresAndWatermarks, TProjectionIsolationFixture) {
+        MakeHandler(true);
+        auto timestamp = AddClient("[DataType; Timestamp]", "v IS NOT NULL", 42, "v");
+        auto text = AddClient("[DataType; String]");
+        Handler->ParseRecords(
+            { GetRecord(42, R"([{"v":"1970-01-01T00:00:42Z"},{"v":"not a timestamp"}])"), GetRecord(43, R"({"v":"still invalid"})") });
+        auto tsCell = MakeIntrusive<TCheckedCell>("[DataType; Timestamp]", [](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(v.template Get<ui64>(), 42000000);
+        });
+        CheckData(timestamp, { 42 }, TBatch{ TRow().AddCell(tsCell, false) }, TInstant::Seconds(42));
+        CheckData(text, { 42, 42, 43 },
+            TBatch{ TRow().AddString("1970-01-01T00:00:42Z"), TRow().AddString("not a timestamp"), TRow().AddString("still invalid") });
+        UNIT_ASSERT_VALUES_EQUAL(timestamp->Next, 44);
+    }
+
+    Y_UNIT_TEST_F(ProjectionMissingAndNestedFailuresAreIndependent, TProjectionIsolationFixture) {
+        MakeHandler(true);
+        auto required = AddClient("[StructType; [[x; [DataType; Int32]]]]", "v.x > 0");
+        auto optional = AddClient("[OptionalType; [DataType; Json]]");
+        Handler->ParseRecords({ GetRecord(42, R"({})"), GetRecord(43, R"({"v":null})"), GetRecord(44, R"({"v":{"x":2147483648}})"),
+            GetRecord(45, R"({"v":{"x":5}})") });
+        auto nested = MakeIntrusive<TCheckedCell>("[StructType; [[x; [DataType; Int32]]]]", [](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(v.GetElement(0).template Get<i32>(), 5);
+        });
+        CheckData(required, { 45 }, TBatch{ TRow().AddCell(nested, false) });
+        auto rawCell = [](TString text) {
+            return MakeIntrusive<TCheckedCell>("[OptionalType; [DataType; Json]]", [text](const auto& v) {
+                if (text.empty()) {
+                    UNIT_ASSERT(!v);
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL(TString(v.AsStringRef()), text);
+                }
+            });
+        };
+        CheckData(optional, { 42, 43, 44, 45 },
+            TBatch{ TRow().AddCell(rawCell(""), false), TRow().AddCell(rawCell("null"), false),
+                TRow().AddCell(rawCell(R"({"x":2147483648})"), false), TRow().AddCell(rawCell(R"({"x":5})"), false) });
+        // Removing the narrow schema flushes and releases its failure state.
+        Handler->RemoveClient(required->Id);
+        auto replacement = AddClient("[DataType; Json]", {}, 46);
+        Handler->ParseRecords({ GetRecord(46, R"({"v":{"x":2147483648}})") });
+        CheckData(replacement, { 46 }, TBatch{ TRow().AddCell(MakeIntrusive<TCheckedCell>("[DataType; Json]", [](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(TString(v.AsStringRef()), R"({"x":2147483648})");
+        }), false) });
+    }
+
+    Y_UNIT_TEST_F(MalformedNestedReplayIsShared, TProjectionIsolationFixture) {
+        for (bool shared : { false, true }) {
+            for (bool skip : { false, true }) {
+                MakeHandler(skip, {}, shared);
+                auto x = AddClient("[StructType; [[x; [DataType; Int32]]]]");
+                auto y = AddClient("[StructType; [[y; [DataType; Int32]]]]");
+                x->ExpectedErrors = y->ExpectedErrors = skip ? 0 : 1;
+                Handler->ParseRecords({ GetRecord(42, R"({"v":{"y":1,"x":truX}})"), GetRecord(43, R"({"v":{"x":2,"y":2}})") });
+                for (const auto& client : { x, y }) {
+                    if (skip) {
+                        auto cell = MakeIntrusive<TCheckedCell>(client->Columns.front().TypeYson, [](const auto& v) {
+                            UNIT_ASSERT_VALUES_EQUAL(v.GetElement(0).template Get<i32>(), 2);
+                        });
+                        CheckData(client, { 43 }, TBatch{ TRow().AddCell(cell, false) });
+                    } else {
+                        CheckData(client, {}, {});
+                        UNIT_ASSERT_VALUES_EQUAL(client->Errors.size(), 1);
+                        UNIT_ASSERT(client->Errors.front().GetErrorMessage().Contains("offset 42"));
+                    }
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(UniqueFieldReleasesExceptionalReplay, TProjectionIsolationFixture) {
+        MakeHandler(true);
+        auto client = AddClient("[DataType; Int32]");
+        Handler->ParseRecords({ GetRecord(42, R"({"v":2147483648})"), GetRecord(43, R"({"v":2})") });
+        CheckData(client, { 43 }, TBatch{ IntRow(2, true) });
+        auto memory = Counters.ReadGroupSubgroup->GetSubgroup("component", "MemoryQuota");
+        UNIT_ASSERT_VALUES_EQUAL(memory->GetCounter("JsonReplayParserMemory")->Val(), 0);
+        UNIT_ASSERT(memory->FindCounter("ClientRowSelectionMemory"));
+    }
+
+    Y_UNIT_TEST_F(ProjectionFailureQuotaAndRecovery, TProjectionIsolationFixture) {
+        auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(32_MB, 32_MB);
+        MakeHandler(true, manager);
+        auto narrow = AddClient("[DataType; Int32]");
+        auto wide = AddClient("[DataType; Int64]");
+        for (size_t i = 0; i < 3; ++i) {
+            Handler->ParseRecords({ GetRecord(42 + i, R"({"v":2147483648})") });
+            CheckData(narrow, {}, {});
+            CheckData(wide, { 42 + i }, TBatch{ IntRow(2147483648LL, false) });
+            auto memory = Counters.ReadGroupSubgroup->GetSubgroup("component", "MemoryQuota");
+            UNIT_ASSERT_VALUES_EQUAL(memory->GetCounter("JsonColumnFailureMemory")->Val(), 0);
+        }
+        Handler.Reset();
+        Clients.clear();
+        WaitFor(WAIT_TIMEOUT, "projection handler quota release", [&] {
+            return manager->GetCurrentQuota() == 0;
+        });
+    }
+
     Y_UNIT_TEST_F(FatalParsingErrorStopsAllClients, TFormatHandlerFixture) {
         CreateFormatHandler({ .FunctionRegistry = FunctionRegistry, .JsonParserConfig = { .FunctionRegistry = FunctionRegistry },
                                 .FiltersConfig = { .CompileServiceId = CompileService } },
@@ -701,6 +1028,175 @@ Y_UNIT_TEST_SUITE(TestFormatHandler) {
         });
     }
 
+    Y_UNIT_TEST_F(AlternativeStructuredSchemas, TFormatHandlerFixture) {
+        const TString a1 =
+            "[OptionalType; [StructType; [[x; [OptionalType; [DataType; Int32]]];"
+            "[z; [ListType; [StructType; [[c; [OptionalType; [DataType; Int32]]]; [d; [DataType; String]]]]]]]]]";
+        const TString a2 =
+            "[OptionalType; [StructType; [[y; [OptionalType; [DataType; String]]];"
+            "[z; [ListType; [StructType; [[d; [DataType; String]]; [f; [OptionalType; [DataType; Bool]]]]]]]]]]";
+        const TVector<TSchemaColumn> schema1 = {
+            { "a", a1 },
+            { "b", "[OptionalType; [TupleType; [[DataType; Int32]; [DataType; String]]]]" },
+            { "c", "[OptionalType; [StructType; [[x; [OptionalType; [DataType; Int32]]]; [y; [OptionalType; [DataType; Int32]]]]]]" },
+            { "d", "[OptionalType; [TupleType; [[DataType; Int32]; [DataType; Int32]; [DataType; Int32]]]]" },
+        };
+        const TVector<TSchemaColumn> schema2 = {
+            { "a", a2 },
+            { "b", "[OptionalType; [TupleType; [[DataType; Int32]; [DataType; String]; [DataType; Bool]]]]" },
+            { "c", "[OptionalType; [DictType; [DataType; String]; [DataType; Int32]]]" },
+            { "d", "[OptionalType; [ListType; [DataType; Int32]]]" },
+        };
+        const TString jsonType = "[OptionalType; [DataType; Json]]";
+        const TVector<TSchemaColumn> schema3 = { { "a", jsonType }, { "b", jsonType }, { "c", jsonType }, { "d", jsonType } };
+        const TString nestedString = "long nested payload that must survive replay parser reuse";
+        const TString rawA1 = R"({"x":1,"y":"no","z":[{"c":3,"d":"long nested payload that must survive replay parser reuse","f":true}]})";
+        const TString rawA2 = R"({"x":2,"y":"yes","z":[{"c":3,"d":"long nested payload that must survive replay parser reuse","f":true}]})";
+        auto input = [](const TString& a) -> TString {
+            return TStringBuilder() << R"({"a":)" << a << R"(,"b":[10,"str",true],"c":{"x":7,"y":8},"d":[20,21,22]})";
+        };
+        auto cell = [](const TString& type, TCheckedCell::TCheck check) -> ICell::TPtr {
+            return MakeIntrusive<TCheckedCell>(type, std::move(check));
+        };
+        auto row1 = [&] {
+            return TRow()
+                .AddCell(cell(a1,
+                             [=](const auto& v) {
+                                 UNIT_ASSERT(v);
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetElement(0).template Get<i32>(), 1);
+                                 const auto z = v.GetElement(1);
+                                 UNIT_ASSERT_VALUES_EQUAL(z.GetListLength(), 1);
+                                 NYql::NUdf::TUnboxedValue item;
+                                 UNIT_ASSERT(z.GetListIterator().Next(item));
+                                 UNIT_ASSERT_VALUES_EQUAL(item.GetElement(0).template Get<i32>(), 3);
+                                 const auto d = item.GetElement(1);
+                                 UNIT_ASSERT_VALUES_EQUAL(TString(d.AsStringRef()), nestedString);
+                             }), false)
+                .AddCell(cell(schema1[1].TypeYson,
+                             [](const auto& v) {
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetListLength(), 2);
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetElement(0).template Get<i32>(), 10);
+                                 const auto text = v.GetElement(1);
+                                 UNIT_ASSERT_VALUES_EQUAL(TString(text.AsStringRef()), "str");
+                             }), false)
+                .AddCell(cell(schema1[2].TypeYson,
+                             [](const auto& v) {
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetElement(0).template Get<i32>(), 7);
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetElement(1).template Get<i32>(), 8);
+                             }), false)
+                .AddCell(cell(schema1[3].TypeYson, [](const auto& v) {
+                    UNIT_ASSERT_VALUES_EQUAL(v.GetListLength(), 3);
+                    for (ui32 i = 0; i < 3; ++i) {
+                        UNIT_ASSERT_VALUES_EQUAL(v.GetElement(i).template Get<i32>(), 20 + i);
+                    }
+                }), false);
+        };
+        auto row2 = [&] {
+            return TRow()
+                .AddCell(cell(a2,
+                             [=](const auto& v) {
+                                 UNIT_ASSERT(v);
+                                 const auto y = v.GetElement(0);
+                                 UNIT_ASSERT_VALUES_EQUAL(TString(y.AsStringRef()), "yes");
+                                 const auto z = v.GetElement(1);
+                                 UNIT_ASSERT_VALUES_EQUAL(z.GetListLength(), 1);
+                                 NYql::NUdf::TUnboxedValue item;
+                                 UNIT_ASSERT(z.GetListIterator().Next(item));
+                                 const auto d = item.GetElement(0);
+                                 UNIT_ASSERT_VALUES_EQUAL(TString(d.AsStringRef()), nestedString);
+                                 UNIT_ASSERT(item.GetElement(1).template Get<bool>());
+                             }), false)
+                .AddCell(cell(schema2[1].TypeYson,
+                             [](const auto& v) {
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetListLength(), 3);
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetElement(0).template Get<i32>(), 10);
+                                 const auto text = v.GetElement(1);
+                                 UNIT_ASSERT_VALUES_EQUAL(TString(text.AsStringRef()), "str");
+                                 UNIT_ASSERT(v.GetElement(2).template Get<bool>());
+                             }), false)
+                .AddCell(cell(schema2[2].TypeYson,
+                             [](const auto& v) {
+                                 UNIT_ASSERT_VALUES_EQUAL(v.GetDictLength(), 2);
+                                 UNIT_ASSERT_VALUES_EQUAL(v.Lookup(NKikimr::NMiniKQL::MakeString("x")).template Get<i32>(), 7);
+                                 UNIT_ASSERT_VALUES_EQUAL(v.Lookup(NKikimr::NMiniKQL::MakeString("y")).template Get<i32>(), 8);
+                             }), false)
+                .AddCell(cell(schema2[3].TypeYson, [](const auto& v) {
+                    UNIT_ASSERT_VALUES_EQUAL(v.GetListLength(), 3);
+                    auto iter = v.GetListIterator();
+                    NYql::NUdf::TUnboxedValue item;
+                    for (i32 i = 20; i < 23; ++i) {
+                        UNIT_ASSERT(iter.Next(item));
+                        UNIT_ASSERT_VALUES_EQUAL(item.template Get<i32>(), i);
+                    }
+                }), false);
+        };
+        auto jsonRow = [&](const TString& a) {
+            TRow row;
+            for (const TString& raw : TVector<TString>{ a, "[10,\"str\",true]", "{\"x\":7,\"y\":8}", "[20,21,22]" }) {
+                row.AddCell(cell(jsonType, [raw](const auto& v) {
+                    UNIT_ASSERT(v);
+                    UNIT_ASSERT_VALUES_EQUAL(TString(v.AsStringRef()), raw);
+                }), false);
+            }
+            return row;
+        };
+
+        CheckSuccess(MakeClient(schema1, "", "a.x = 1", BatchCheck({ { { 42 }, {}, TBatch{ row1() } } }), 1));
+        CheckSuccess(MakeClient(schema2, "", "a.y = 'yes'", BatchCheck({ { { 43 }, {}, TBatch{ row2() } } }), 1));
+        CheckSuccess(MakeClient(schema3, "", "",
+            BatchCheck({
+                { { 42, 43 }, {}, TBatch{ jsonRow(rawA1), jsonRow(rawA2) } },
+                { { 44, 45 }, {}, TBatch{ jsonRow(rawA1), jsonRow(rawA2) } },
+            }), 4));
+        // Identical types share their parsed output, including after the original client leaves.
+        CheckSuccess(MakeClient(schema1, "", "a.x = 1",
+            BatchCheck({
+                { { 42 }, {}, TBatch{ row1() } },
+                { { 44 }, {}, TBatch{ row1() } },
+            }), 2));
+        ParseRecords({ GetRecord(42, input(rawA1)), GetRecord(43, input(rawA2)) });
+        RemoveClient(ClientIds[0]);
+        RemoveClient(ClientIds[1]);
+        // Reuse freed column IDs, with a different per-client column order.
+        TVector<TSchemaColumn> reversedSchema(schema2.rbegin(), schema2.rend());
+        auto reversedRow = row2();
+        std::reverse(reversedRow.Cells.begin(), reversedRow.Cells.end());
+        CheckSuccess(MakeClient(reversedSchema, "", "a.y = 'yes'", BatchCheck({ { { 45 }, {}, TBatch{ reversedRow } } }), 1));
+        ParseRecords({ GetRecord(44, input(rawA1)), GetRecord(45, input(rawA2)) });
+    }
+
+    Y_UNIT_TEST_F(AlternativeSchemaClientError, TFormatHandlerFixture) {
+        const TString type = "[StructType; [[x; [DataType; Int32]]]]";
+        CheckSuccess(MakeClient({ { "a", type } }, "", "", EmptyCheck(), 0));
+        auto raw = MakeIntrusive<TCheckedCell>("[DataType; Json]", [](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(TString(v.AsStringRef()), R"({"x":"bad"})");
+        });
+        CheckSuccess(MakeClient({ { "a", "[DataType; Json]" }, { "tail", "[DataType; Uint64]" } }, "", "",
+            BatchCheck({ { { 42 }, {}, TBatch{ TRow().AddCell(raw, false).AddUint64(99) } } }), 1));
+        CheckClientError({ GetRecord(42, R"({"a":{"x":"bad"},"tail":99})") }, ClientIds[0], EStatusId::BAD_REQUEST,
+            TStringBuilder() << "Failed to parse json string at offset 42, got parsing error for column 'a' with type " << type);
+    }
+
+    Y_UNIT_TEST_F(AlternativeSchemasSkipErrors, TFormatHandlerFixture) {
+        CreateFormatHandler(
+            { .FunctionRegistry = FunctionRegistry, .JsonParserConfig = { .FunctionRegistry = FunctionRegistry, .SkipErrors = true },
+                .FiltersConfig = { .CompileServiceId = CompileService } });
+        const TString type = "[StructType; [[x; [DataType; Uint64]]]]";
+        auto parsed = MakeIntrusive<TCheckedCell>(type, [](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(v.GetElement(0).template Get<ui64>(), 123);
+        });
+        auto raw = MakeIntrusive<TCheckedCell>("[DataType; Json]", [](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(TString(v.AsStringRef()), R"({"x":123})");
+        });
+        CheckSuccess(MakeClient({ { "a", type } }, "", "", BatchCheck({ { { 43 }, {}, TBatch{ TRow().AddCell(parsed, false) } } }), 1));
+        auto badRaw = MakeIntrusive<TCheckedCell>("[DataType; Json]", [](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(TString(v.AsStringRef()), R"({"x":"bad"})");
+        });
+        CheckSuccess(MakeClient({ { "a", "[DataType; Json]" } }, "", "",
+            BatchCheck({ { { 42, 43 }, {}, TBatch{ TRow().AddCell(badRaw, false), TRow().AddCell(raw, false) } } }), 2));
+        ParseRecords({ GetRecord(42, R"({"a":{"x":"bad"}})"), GetRecord(43, R"({"a":{"x":123}})") });
+    }
+
     Y_UNIT_TEST_F(ClientValidation, TFormatHandlerFixture) {
         const TVector<TSchemaColumn> columns = { { "data", "[DataType; String]" } };
 
@@ -709,11 +1205,19 @@ Y_UNIT_TEST_SUITE(TestFormatHandler) {
         CheckError(FormatHandler->AddClient(MakeIntrusive<TClientDataConsumer>(ClientIds.back(), columns, "", "", EmptyCheck(),
                        static_cast<ui64>(0))), EStatusId::INTERNAL_ERROR, "Failed to create new client, client with id [0:0:0] already exists");
 
-        CheckError(MakeClient({ { "data", "[OptionalType; [DataType; String]]" } }, "", "", EmptyCheck(), 0), EStatusId::SCHEME_ERROR,
-            "Failed to modify common parsing schema");
+        CheckSuccess(MakeClient({ { "data", "[OptionalType; [DataType; String]]" } }, "", "", EmptyCheck(), 0));
 
         CheckError(MakeClient({ { "data_2", "[EmptyListType; [DataType; String]]" } }, "", "", EmptyCheck(), 0), EStatusId::UNSUPPORTED,
             "Failed to update parser with new client");
+    }
+
+    Y_UNIT_TEST_F(RawClientSchemaConflict, TFormatHandlerFixture) {
+        CreateFormatHandler({ .FunctionRegistry = FunctionRegistry, .JsonParserConfig = { .FunctionRegistry = FunctionRegistry },
+                                .FiltersConfig = { .CompileServiceId = CompileService } },
+            { .ParsingFormat = "raw" });
+        CheckSuccess(MakeClient({ { "data", "[DataType; String]" } }, "", "", EmptyCheck(), 0));
+        CheckError(MakeClient({ { "data", "[OptionalType; [DataType; String]]" } }, "", "", EmptyCheck(), 0), EStatusId::SCHEME_ERROR,
+            "Failed to modify common parsing schema");
     }
 
     Y_UNIT_TEST_F(ClientError, TFormatHandlerFixture) {
@@ -748,9 +1252,7 @@ Y_UNIT_TEST_SUITE(TestFormatHandler) {
 
         CheckClientError({ GetRecord(firstOffset + 0, R"({"common": "event0", "column_1": "str_second"})") }, ClientIds[0],
             EStatusId::PRECONDITION_FAILED,
-            TStringBuilder() << "Failed to parse json messages, found 1 missing values in non optional column 'column_0' with type [DataType; "
-                                "String], buffered offsets: "
-                             << firstOffset);
+            TStringBuilder() << "Missing non optional column 'column_0' with type [DataType; String] at offset " << firstOffset);
     }
 
     Y_UNIT_TEST_F(Watermark, TFormatHandlerFixture) {

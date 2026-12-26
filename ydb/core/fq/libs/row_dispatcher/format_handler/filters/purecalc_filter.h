@@ -65,7 +65,8 @@ public:
         return ProgramHolder_;
     }
 
-    virtual void ProcessData(const TVector<std::span<NYql::NUdf::TUnboxedValue>>& values, ui64 numberRows) const = 0;
+    virtual void ProcessData(const TVector<std::span<NYql::NUdf::TUnboxedValue>>& values, ui64 numberRows,
+        std::optional<TRowSelection> selection = std::nullopt) const = 0;
 
 protected:
     IProcessedDataConsumer::TPtr Consumer_;

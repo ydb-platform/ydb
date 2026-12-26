@@ -98,12 +98,7 @@ struct TJsonParserBuffer: public TNonCopyable {
         Y_ENSURE(!Finished, "Cannot add messages into finished buffer");
 
         const auto offset = record.Id.Offset;
-        if (Y_UNLIKELY(Offsets && Offsets.back() > offset)) {
-            YDB_LOG_WARN("Got message with offset which is less than previous offset",
-                {"logPrefix", LogPrefix},
-                {"offset", offset},
-                {"offsetsBack", Offsets.back()});
-        }
+        Y_ENSURE(Offsets.empty() || Offsets.back() <= offset, "JSON batch offsets must be nondecreasing");
 
         if (!record.Data) {
             ythrow TMessageStreamException(EMessageStreamStatus::Unsupported) << "PQ parser does not support null message payloads";
@@ -142,10 +137,10 @@ struct TJsonParserBuffer: public TNonCopyable {
 private:
     NKikimr::NMiniKQL::TScopedAlloc& Alloc;
     TParserString Values = {};
-    const TString LogPrefix = "TJsonParser: Buffer: ";
 };
 
 class TColumnParser: public TMoveOnly {
+    friend class TSharedJsonProjection;
     template <typename K, typename V>
     using TColumnMap = THashMap<K, V, THash<K>, TEqualTo<K>, NKikimr::NMiniKQL::TMKQLAllocator<std::pair<const K, V>>>;
     using TMemberNames = TColumnMap<std::string_view, size_t>;
@@ -165,6 +160,7 @@ public:
         IsOptional = false;
         SkipErrors = skipErrors;
         ParsedRows = parsedRows;
+        ProjectionType = typeMkql;
         TypeMkql = nullptr;
         HolderFactory = holderFactory;
         Status = ExtractDataSlot(typeMkql);
@@ -192,7 +188,10 @@ public:
     }
 
     bool ParseNestedValue(simdjson::builtin::ondemand::value jsonValue, NYql::NUdf::TUnboxedValue& resultValue, TStatus& status,
-        const NKikimr::NMiniKQL::TType* type, bool isOptional) const {
+        const NKikimr::NMiniKQL::TType* type, bool isOptional, std::string_view* rawJson = nullptr) const {
+        if (rawJson) {
+            *rawJson = jsonValue.raw_json_token();
+        }
         Y_ENSURE(HolderFactory);   // should be already verified by ParseNestedType
         simdjson::builtin::ondemand::json_type cellType;
         CHECK_JSON_ERROR(jsonValue.type().get(cellType)) {
@@ -226,7 +225,7 @@ public:
             case NKikimr::NMiniKQL::TTypeBase::EKind::Optional: {
                 Y_ENSURE(!isOptional);
                 return ParseNestedValue(
-                    std::move(jsonValue), resultValue, status, AS_TYPE(NKikimr::NMiniKQL::TOptionalType, type)->GetItemType(), true);
+                    std::move(jsonValue), resultValue, status, AS_TYPE(NKikimr::NMiniKQL::TOptionalType, type)->GetItemType(), true, rawJson);
             }
 
             case NKikimr::NMiniKQL::TTypeBase::EKind::List: {
@@ -238,7 +237,8 @@ public:
                 auto listType = AS_TYPE(NKikimr::NMiniKQL::TListType, type);
                 auto itemType = listType->GetItemType();
                 auto listBuilder = HolderFactory->NewList();
-                for (auto elt : jsonValue.get_array()) {
+                auto jsonArray = jsonValue.get_array();
+                for (auto elt : jsonArray) {
                     simdjson::builtin::ondemand::value eltValue;
                     CHECK_JSON_ERROR(elt.get(eltValue)) {
                         SetParsingError(error, jsonValue, "parse as array", status);
@@ -249,6 +249,12 @@ public:
                         return false;
                     }
                     listBuilder->Add(std::move(value));
+                }
+                if (rawJson) {
+                    CHECK_JSON_ERROR(jsonArray.raw_json().get(*rawJson)) {
+                        SetParsingError(error, jsonValue, "capture array", status);
+                        return false;
+                    }
                 }
                 resultValue = listBuilder->Build();
                 break;
@@ -265,7 +271,8 @@ public:
                 NYql::NUdf::TUnboxedValue* resultValues;
                 resultValue = HolderFactory->CreateDirectArrayHolder(elementsCount, resultValues);
                 size_t idx = 0;
-                for (auto elt : jsonValue.get_array()) {
+                auto jsonArray = jsonValue.get_array();
+                for (auto elt : jsonArray) {
                     if (idx == elementsCount) {
                         break;
                     }
@@ -278,6 +285,12 @@ public:
                         return false;
                     }
                     ++idx;
+                }
+                if (rawJson) {
+                    CHECK_JSON_ERROR(jsonArray.raw_json().get(*rawJson)) {
+                        SetParsingError(error, jsonValue, "capture tuple", status);
+                        return false;
+                    }
                 }
                 for (; idx != elementsCount; ++idx) {
                     // tail must be optional
@@ -308,7 +321,8 @@ public:
 
                 NYql::NUdf::TUnboxedValue* resultValues;
                 resultValue = HolderFactory->CreateDirectArrayHolder(membersCount, resultValues);
-                for (auto elt : jsonValue.get_object()) {
+                auto jsonObject = jsonValue.get_object();
+                for (auto elt : jsonObject) {
                     std::string_view name;   // fragile; don't use after any other simdjson call
                     {
                         CHECK_JSON_ERROR(ExtractJsonKey(elt, name)) {
@@ -333,6 +347,12 @@ public:
                     }
                 }
 
+                if (rawJson) {
+                    CHECK_JSON_ERROR(jsonObject.raw_json().get(*rawJson)) {
+                        SetParsingError(error, jsonValue, "capture object", status);
+                        return false;
+                    }
+                }
                 for (ui32 idx = 0; idx != membersCount; ++idx) {
                     if (!resultValues[idx] && structType->GetMemberType(idx)->GetKind() != NKikimr::NMiniKQL::TTypeBase::EKind::Optional) {
                         status = TStatus::Fail(EStatusId::PRECONDITION_FAILED,
@@ -358,6 +378,12 @@ public:
                         return false;
                     }
                     if (isEmpty) {
+                        if (rawJson) {
+                            CHECK_JSON_ERROR(jsonObject.raw_json().get(*rawJson)) {
+                                SetParsingError(error, jsonValue, "capture dictionary", status);
+                                return false;
+                            }
+                        }
                         resultValue = HolderFactory->GetEmptyContainerLazy();
                         return true;
                     }
@@ -397,6 +423,12 @@ public:
                         map.emplace(std::move(key), std::move(payload));
                     }
                 }, keyTypes, false, true, nullptr, nullptr, nullptr);
+                if (status.IsSuccess() && rawJson) {
+                    CHECK_JSON_ERROR(jsonObject.raw_json().get(*rawJson)) {
+                        SetParsingError(error, jsonValue, "capture dictionary", status);
+                        return false;
+                    }
+                }
                 return status.IsSuccess();
             }
 
@@ -408,15 +440,30 @@ public:
         return true;
     }
 
-    bool ParseJsonValue(ui64 offset, size_t rowId, simdjson::builtin::ondemand::value jsonValue, NYql::NUdf::TUnboxedValue& resultValue) {
-        if (Y_UNLIKELY(!SkipErrors && Status.IsFail())) {
+    void CommitProjection(size_t rowId, NYql::NUdf::TUnboxedValue value, NYql::NUdf::TUnboxedValue& result) {
+        ParsedRows[ParsedRowsCount++] = rowId;
+        Y_DEBUG_ABORT_UNLESS(ValidateObjectRefs(value));
+        result = LockObject(std::move(value));
+    }
+
+    bool HasParsedRow(size_t rowId) const {
+        return ParsedRowsCount > 0 && ParsedRows[ParsedRowsCount - 1] == rowId;
+    }
+
+    bool ParseJsonValue(ui64 offset, size_t rowId, simdjson::builtin::ondemand::value jsonValue, NYql::NUdf::TUnboxedValue& resultValue,
+        bool collectErrors = false) {
+        if (Y_UNLIKELY(!collectErrors && !SkipErrors && Status.IsFail())) {
             return false;
         }
-        if (ParsedRowsCount > 0 && ParsedRows[ParsedRowsCount - 1] == rowId) {
+        if (HasParsedRow(rowId)) {
             // duplicated key, ignore
             return true;
         }
         ParsedRows[ParsedRowsCount++] = rowId;
+        if (SkipErrors || collectErrors) {
+            // Legacy strict mode retains a failed status across subsequent rows.
+            Status = TStatus::Success();
+        }
         bool success = false;
         if (TypeMkql) {
             success = ParseNestedValue(std::move(jsonValue), resultValue, Status, TypeMkql, IsOptional);
@@ -428,7 +475,10 @@ public:
         Y_DEBUG_ABORT_UNLESS(ValidateObjectRefs(resultValue));
         resultValue = LockObject(std::move(resultValue));
 
-        if (Y_UNLIKELY(!SkipErrors && Status.IsFail())) {
+        if (Y_UNLIKELY(Status.IsFail())) {
+            if (SkipErrors) {
+                return false;
+            }
             Status.AddParentIssue(TStringBuilder() << "Failed to parse json string at offset " << offset << ", got parsing error for column '"
                                                    << TStringBuf(Name) << "' with type " << TStringBuf(TypeYson));
             return false;
@@ -454,7 +504,7 @@ public:
     }
 
     bool ClearParsedRow(size_t rowId) {
-        if (ParsedRowsCount > 0 && ParsedRows[ParsedRowsCount - 1] == rowId) {
+        if (HasParsedRow(rowId)) {
             --ParsedRowsCount;
             return true;
         }
@@ -764,7 +814,9 @@ private:
                     status.AddParentIssue(TStringBuilder() << "Failed to parse data type " << dataTypeName << " from json number (raw: '"
                                                            << TruncateString(jsonValue.raw_json_token()) << "')");
                 }
-                return resultValue.HasValue();
+                // A failed conversion may leave a previous value in this slot
+                // (for example, after a duplicate nested member).
+                return status.IsSuccess() && resultValue.HasValue();
             }
 
             case simdjson::builtin::ondemand::json_type::string: {
@@ -901,6 +953,7 @@ private:
 private:
     NKikimr::NMiniKQL::THolderFactory* HolderFactory;
     TStructMembers StructMembers;
+    const NKikimr::NMiniKQL::TType* ProjectionType = nullptr;
     const NKikimr::NMiniKQL::TType* TypeMkql = nullptr;   // for complex types
     NYql::NUdf::EDataSlot DataSlot;
     TStringBuf DataTypeName;
@@ -912,6 +965,606 @@ private:
     TStatus Status = TStatus::Success();
 };
 
+// Conservative estimate for non-threaded simdjson: structural indexes use
+// ~4 bytes per input byte, unescaped strings ~5/3. Double their sum for growth
+// (old and new buffers coexist), rounded up to 12. The 64 KiB covers depth stacks,
+// padding and fixed state; our input copy is charged separately by the allocator.
+// Streaming also allocates at least MINIMAL_BATCH_SIZE.
+size_t EstimateSimdJsonMemory(size_t size) {
+    return 12 * std::max(size, simdjson::ondemand::MINIMAL_BATCH_SIZE) + 64_KB;
+}
+
+// All leaf and legacy replays run sequentially. Keep one parser and reservation
+// per topic parser rather than retaining a quota-rounded allocation per field.
+struct TJsonReplayState {
+    TJsonReplayState(const NYql::NDq::IMemoryQuotaManager::TPtr& manager, const NMonitoring::TDynamicCounterPtr& counters)
+        : Memory(manager, "JsonReplayParserMemory", counters)
+    {
+        Parser.threaded = false;
+    }
+
+    // Destroy the buffer and parser before returning their quota.
+    TMemoryQuota Memory;
+    simdjson::ondemand::parser Parser;
+    TParserString Buffer;
+};
+
+// A compiled union of projections. Scratch values never share owned storage:
+// decoding is shared, while every output retains the parser's unique ownership.
+class TSharedJsonProjection {
+    using TType = NKikimr::NMiniKQL::TType;
+    using TKind = NKikimr::NMiniKQL::TTypeBase::EKind;
+    using TValue = NYql::NUdf::TUnboxedValue;
+    using TSlot = NYql::NUdf::EDataSlot;
+
+    struct TTarget {
+        TColumnParser* Column;
+        const TType* Type;
+        bool Optional = false;
+        bool TopLevel = false;
+
+        TTarget(TColumnParser* column, const TType* type, bool topLevel = false)
+            : Column(column)
+            , Type(type)
+            , TopLevel(topLevel)
+        {
+            if (Type->IsOptional()) {
+                Optional = true;
+                Type = AS_TYPE(NKikimr::NMiniKQL::TOptionalType, Type)->GetItemType();
+            }
+        }
+
+        bool IsJson() const {
+            return Type->IsData() && AS_TYPE(NKikimr::NMiniKQL::TDataType, Type)->GetDataSlot() == TSlot::Json;
+        }
+    };
+
+    struct TNode;
+
+    struct TBinding {
+        size_t Parent;
+        size_t Slot;
+    };
+
+    struct TEdge {
+        TParserVector<TBinding> Bindings;
+        std::unique_ptr<TNode> Node;
+    };
+
+    struct TNode {
+        TParserVector<TTarget> Targets;
+        TParserVector<size_t> Typed;
+        TParserVector<size_t> Json;
+        TKind Kind = TKind::Data;
+        bool Direct = false;
+        bool SamePrimitive = true;
+        bool Mixed = false;
+        absl::flat_hash_map<std::string_view, TEdge> Members;
+        TParserVector<TEdge> Elements;
+        TEdge Wildcard;
+        TParserVector<TValue> Values;
+        TParserVector<NYql::NUdf::IListValueBuilder::TPtr> Lists;
+        using TEntry = std::pair<TValue, TValue>;
+        TParserVector<TParserVector<TEntry>> Dictionaries;
+    };
+
+public:
+    TSharedJsonProjection(TParserVector<TColumnParser>& columns, const TParserVector<size_t>& ids, TJsonReplayState& replay, bool allowMixed,
+        const NMonitoring::TDynamicCounterPtr& counters)
+        : AllowMixed(allowMixed)
+        , Replay(replay)
+    {
+        TParserVector<TTarget> targets;
+        for (auto id : ids) {
+            targets.emplace_back(&columns[id], columns[id].ProjectionType, true);
+        }
+        Root = Compile(targets);
+        if (!Root) {
+            // Mixed wildcard/indexed schemas can expand exponentially. Discard
+            // the bounded speculative plan and replay the original projections.
+            counters->GetCounter("JsonProjectionPlanBudgetFallbacks", true)->Inc();
+            MetadataSize = 0;
+            Root = Compile(std::move(targets), true);
+        }
+    }
+
+    size_t GetMetadataSize() const {
+        return MetadataSize;
+    }
+
+    bool Parse(simdjson::ondemand::value value) {
+        bool success = false;
+        Y_DEFER {
+            if (!success) {
+                Clear();
+            }
+        };
+        success = Decode(*Root, value);
+        return success;
+    }
+
+    TValue Take(size_t index) {
+        return std::move(Root->Values[index]);
+    }
+
+    void Clear() {
+        Clear(*Root);
+    }
+
+    void ClearPending() {
+        if (std::any_of(Root->Values.begin(), Root->Values.end(), [](const auto& value) {
+                return bool(value);
+            })) {
+            Clear();
+        }
+    }
+
+private:
+    static const TType* ChildType(const TTarget& target, size_t slot) {
+        switch (target.Type->GetKind()) {
+            case TKind::Struct:
+                return AS_TYPE(NKikimr::NMiniKQL::TStructType, target.Type)->GetMemberType(slot);
+            case TKind::Tuple:
+                return AS_TYPE(NKikimr::NMiniKQL::TTupleType, target.Type)->GetElementType(slot);
+            case TKind::List:
+                return AS_TYPE(NKikimr::NMiniKQL::TListType, target.Type)->GetItemType();
+            case TKind::Dict:
+                return AS_TYPE(NKikimr::NMiniKQL::TDictType, target.Type)->GetPayloadType();
+            default:
+                Y_ABORT();
+        }
+    }
+
+    bool CompileEdge(TEdge& edge, const TParserVector<TTarget>& parents) {
+        if (edge.Bindings.empty()) {
+            return true;
+        }
+        TParserVector<TTarget> targets;
+        for (auto binding : edge.Bindings) {
+            const auto& parent = parents[binding.Parent];
+            targets.emplace_back(parent.Column, ChildType(parent, binding.Slot));
+        }
+        edge.Node = Compile(std::move(targets));
+        return bool(edge.Node);
+    }
+
+    std::unique_ptr<TNode> Compile(TParserVector<TTarget> targets, bool isolated = false) {
+        // Bound both nodes and per-node target storage before allocating. This
+        // caps repeated subtree expansion independently of schema nesting depth.
+        constexpr size_t maxCompiledNodes = 1024;
+        constexpr size_t maxCompiledTargets = 16384;
+        if (!isolated && (++CompiledNodes > maxCompiledNodes || (CompiledTargets += targets.size()) > maxCompiledTargets)) {
+            return nullptr;
+        }
+        auto node = std::make_unique<TNode>();
+        MetadataSize += sizeof(TNode);
+        node->Targets = std::move(targets);
+        node->Values.resize(node->Targets.size());
+        for (size_t i = 0; i < node->Targets.size(); ++i) {
+            (node->Targets[i].IsJson() ? node->Json : node->Typed).push_back(i);
+        }
+        if (isolated) {
+            node->Kind = TKind::Variant;
+            return node;
+        }
+        if (node->Typed.empty()) {
+            return node;
+        }
+        node->Kind = node->Targets[node->Typed.front()].Type->GetKind();
+        if (node->Typed.size() == 1) {
+            // One typed decoder plus any raw Json sinks: preserve the direct
+            // decoder's speed, and capture its container boundaries afterwards.
+            node->Direct = true;
+            return node;
+        }
+        for (auto id : node->Typed) {
+            auto kind = node->Targets[id].Type->GetKind();
+            if (kind != node->Kind) {
+                node->Mixed = true;
+            }
+            if (node->Kind == TKind::Data &&
+                (kind != TKind::Data || AS_TYPE(NKikimr::NMiniKQL::TDataType, node->Targets[id].Type)->GetDataSlot() !=
+                                            AS_TYPE(NKikimr::NMiniKQL::TDataType, node->Targets[node->Typed.front()].Type)->GetDataSlot())) {
+                node->SamePrimitive = false;
+            }
+        }
+        const bool objects = std::all_of(node->Typed.begin(), node->Typed.end(), [&](auto id) {
+            auto kind = node->Targets[id].Type->GetKind();
+            return kind == TKind::Struct || kind == TKind::Dict;
+        });
+        const bool arrays = std::all_of(node->Typed.begin(), node->Typed.end(), [&](auto id) {
+            auto kind = node->Targets[id].Type->GetKind();
+            return kind == TKind::List || kind == TKind::Tuple;
+        });
+        if (!AllowMixed && std::any_of(node->Typed.begin(), node->Typed.end(), [&](auto id) {
+                const auto kind = node->Targets[id].Type->GetKind();
+                return kind == TKind::Dict || kind == TKind::Tuple;
+            })) {
+            node->Kind = TKind::Variant;
+            return node;
+        }
+        // Each distinct member/index needs a child, plus one for the wildcard.
+        // Count bindings before growing the tables, including wildcard fan-out.
+        size_t childNodes = maxCompiledNodes - CompiledNodes;
+        size_t childTargets = maxCompiledTargets - CompiledTargets;
+        if (objects || arrays) {
+            for (auto id : node->Typed) {
+                const auto type = node->Targets[id].Type;
+                if (type->GetKind() == TKind::Dict || type->GetKind() == TKind::List) {
+                    node->Wildcard.Bindings.push_back({ id, 0 });
+                }
+            }
+            if (!node->Wildcard.Bindings.empty()) {
+                if (!childNodes || node->Wildcard.Bindings.size() > childTargets) {
+                    return nullptr;
+                }
+                --childNodes;
+                childTargets -= node->Wildcard.Bindings.size();
+            }
+        }
+        const size_t wildcards = node->Wildcard.Bindings.size();
+        if (objects) {
+            node->Kind = TKind::Struct;
+            for (auto id : node->Typed) {
+                const auto& target = node->Targets[id];
+                if (target.Type->GetKind() == TKind::Dict) {
+                    continue;
+                }
+                auto type = AS_TYPE(NKikimr::NMiniKQL::TStructType, target.Type);
+                if (type->GetMembersCount() > childNodes || type->GetMembersCount() > childTargets) {
+                    return nullptr;
+                }
+                childTargets -= type->GetMembersCount();
+                for (size_t slot = 0; slot < type->GetMembersCount(); ++slot) {
+                    const auto name = type->GetMemberName(slot);
+                    const std::string_view key(name.data(), name.size());
+                    if (!node->Members.contains(key)) {
+                        if (node->Members.size() == childNodes || wildcards > childTargets) {
+                            return nullptr;
+                        }
+                        childTargets -= wildcards;
+                    }
+                    node->Members[key].Bindings.push_back({ id, slot });
+                }
+            }
+            for (auto& [name, edge] : node->Members) {
+                edge.Bindings.insert(edge.Bindings.end(), node->Wildcard.Bindings.begin(), node->Wildcard.Bindings.end());
+                if (!CompileEdge(edge, node->Targets)) {
+                    return nullptr;
+                }
+            }
+            if (!CompileEdge(node->Wildcard, node->Targets)) {
+                return nullptr;
+            }
+            MetadataSize += node->Members.capacity() * (sizeof(decltype(node->Members)::value_type) + 1);
+        } else if (arrays) {
+            node->Kind = TKind::List;
+            size_t tupleSize = 0;
+            for (auto id : node->Typed) {
+                const auto& target = node->Targets[id];
+                if (target.Type->GetKind() == TKind::Tuple) {
+                    const size_t count = AS_TYPE(NKikimr::NMiniKQL::TTupleType, target.Type)->GetElementsCount();
+                    if (count > childNodes || count > childTargets) {
+                        return nullptr;
+                    }
+                    childTargets -= count;
+                    tupleSize = std::max(tupleSize, count);
+                }
+            }
+            if (tupleSize * wildcards > childTargets) {
+                return nullptr;
+            }
+            node->Elements.resize(tupleSize);
+            for (size_t slot = 0; slot < tupleSize; ++slot) {
+                auto& edge = node->Elements[slot];
+                edge.Bindings = node->Wildcard.Bindings;
+                for (auto id : node->Typed) {
+                    auto type = node->Targets[id].Type;
+                    if (type->GetKind() == TKind::Tuple && slot < AS_TYPE(NKikimr::NMiniKQL::TTupleType, type)->GetElementsCount()) {
+                        edge.Bindings.push_back({ id, slot });
+                    }
+                }
+                if (!CompileEdge(edge, node->Targets)) {
+                    return nullptr;
+                }
+            }
+            if (!CompileEdge(node->Wildcard, node->Targets)) {
+                return nullptr;
+            }
+        } else if (node->Kind != TKind::Data || node->Mixed) {
+            // Incompatible container shapes stay on the isolated legacy path.
+            node->Kind = TKind::Variant;
+        }
+        return node;
+    }
+
+    static void Clear(TNode& node) {
+        for (auto& value : node.Values) {
+            value.Clear();
+        }
+        node.Lists.clear();
+        node.Dictionaries.clear();
+        for (auto& [name, edge] : node.Members) {
+            Clear(*edge.Node);
+        }
+        for (auto& edge : node.Elements) {
+            Clear(*edge.Node);
+        }
+        if (node.Wildcard.Node) {
+            Clear(*node.Wildcard.Node);
+        }
+    }
+
+    static bool FinishJson(TNode& node, std::string_view raw) {
+        if (node.Json.empty()) {
+            return true;
+        }
+        if (!NYql::NDom::IsValidJson(raw)) {
+            return false;
+        }
+        for (auto id : node.Json) {
+            node.Values[id] = NKikimr::NMiniKQL::MakeString(raw);
+        }
+        return true;
+    }
+
+    bool ReplayLeaf(TNode& node, simdjson::ondemand::value value) {
+        std::string_view raw;
+        if (value.raw_json().get(raw)) {
+            return false;
+        }
+        const size_t size = raw.size() + 2;
+        Replay.Memory.Reserve(EstimateSimdJsonMemory(size));
+        Replay.Buffer.resize(size + simdjson::SIMDJSON_PADDING);
+        Replay.Buffer[0] = '[';
+        std::copy(raw.begin(), raw.end(), Replay.Buffer.begin() + 1);
+        Replay.Buffer[size - 1] = ']';
+        simdjson::ondemand::document document;
+        if (Replay.Parser.iterate(Replay.Buffer.data(), size, Replay.Buffer.size()).get(document)) {
+            return false;
+        }
+        for (auto id : node.Typed) {
+            document.rewind();
+            simdjson::ondemand::array array;
+            if (document.get_array().get(array)) {
+                return false;
+            }
+            auto element = *array.begin();
+            if (element.error()) {
+                return false;
+            }
+            const auto& target = node.Targets[id];
+            TStatus status = TStatus::Success();
+            if (target.Type->IsData()) {
+                const auto slot = *AS_TYPE(NKikimr::NMiniKQL::TDataType, target.Type)->GetDataSlot();
+                if (!target.Column->ParseDataType(
+                        element.value_unsafe(), node.Values[id], status, slot, target.Optional, NYql::NUdf::GetDataTypeInfo(slot).Name)) {
+                    return false;
+                }
+            } else if (!target.Column->ParseNestedValue(element.value_unsafe(), node.Values[id], status, target.Type, target.Optional)) {
+                return false;
+            }
+            if (status.IsFail()) {
+                return false;
+            }
+        }
+        return FinishJson(node, raw);
+    }
+
+    static bool Transfer(TEdge& edge, TNode& parent, std::string_view key = {}) {
+        for (size_t i = 0; i < edge.Bindings.size(); ++i) {
+            auto binding = edge.Bindings[i];
+            auto& target = parent.Targets[binding.Parent];
+            auto& value = edge.Node->Values[i];
+            switch (target.Type->GetKind()) {
+                case TKind::List:
+                    parent.Lists[binding.Parent]->Add(std::move(value));
+                    // This builder copies despite accepting an rvalue reference.
+                    value.Clear();
+                    break;
+                case TKind::Dict: {
+                    auto keyType = AS_TYPE(NKikimr::NMiniKQL::TDictType, target.Type)->GetKeyType();
+                    auto slot = *AS_TYPE(NKikimr::NMiniKQL::TDataType, keyType)->GetDataSlot();
+                    // Own the decoded key before any further simdjson operation.
+                    TValue parsedKey = NKikimr::NMiniKQL::ValueFromString(slot, key);
+                    parent.Dictionaries[binding.Parent].emplace_back(std::move(parsedKey), std::move(value));
+                    break;
+                }
+                default:
+                    const_cast<TValue&>(parent.Values[binding.Parent].GetElements()[binding.Slot]) = std::move(value);
+                    break;
+            }
+        }
+        return true;
+    }
+
+    bool Decode(TNode& node, simdjson::ondemand::value value) {
+        simdjson::ondemand::json_type jsonType;
+        if (value.type().get(jsonType)) {
+            return false;
+        }
+        if (jsonType == simdjson::ondemand::json_type::null) {
+            for (size_t id = 0; id < node.Targets.size(); ++id) {
+                const auto& target = node.Targets[id];
+                if (target.IsJson() && target.TopLevel) {
+                    const auto raw = value.raw_json_token();
+                    if (!NYql::NDom::IsValidJson(raw)) {
+                        return false;
+                    }
+                    node.Values[id] = NKikimr::NMiniKQL::MakeString(raw);
+                } else if (target.Optional) {
+                    node.Values[id].Clear();
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (node.Typed.empty()) {
+            std::string_view raw;
+            return !value.raw_json().get(raw) && FinishJson(node, raw);
+        }
+        if (node.Direct) {
+            const auto id = node.Typed.front();
+            const auto& target = node.Targets[id];
+            TStatus status = TStatus::Success();
+            std::string_view raw;
+            if (target.Type->IsData()) {
+                raw = value.raw_json_token();
+                const auto slot = *AS_TYPE(NKikimr::NMiniKQL::TDataType, target.Type)->GetDataSlot();
+                if (!target.Column->ParseDataType(
+                        value, node.Values[id], status, slot, target.Optional, NYql::NUdf::GetDataTypeInfo(slot).Name)) {
+                    return false;
+                }
+            } else if (!target.Column->ParseNestedValue(
+                           value, node.Values[id], status, target.Type, target.Optional, node.Json.empty() ? nullptr : &raw)) {
+                return false;
+            }
+            return status.IsSuccess() && FinishJson(node, raw);
+        }
+        if (node.Kind == TKind::Variant || (node.Kind == TKind::Data && !node.SamePrimitive)) {
+            return ReplayLeaf(node, value);
+        }
+        if (node.Kind == TKind::Data) {
+            const auto first = node.Typed.front();
+            const auto& target = node.Targets[first];
+            const auto raw = value.raw_json_token();
+            const auto slot = *AS_TYPE(NKikimr::NMiniKQL::TDataType, target.Type)->GetDataSlot();
+            TStatus status = TStatus::Success();
+            if (!target.Column->ParseDataType(
+                    value, node.Values[first], status, slot, target.Optional, NYql::NUdf::GetDataTypeInfo(slot).Name)) {
+                return false;
+            }
+            if (status.IsFail()) {
+                return false;
+            }
+            for (auto id : node.Typed) {
+                if (id == first) {
+                    continue;
+                }
+                const auto& parsed = node.Values[first];
+                if (parsed.IsString()) {
+                    node.Values[id] = NKikimr::NMiniKQL::MakeString(parsed.AsStringRef());
+                } else {
+                    node.Values[id] = parsed;
+                }
+            }
+            return FinishJson(node, raw);
+        }
+        auto* factory = node.Targets[node.Typed.front()].Column->HolderFactory;
+        node.Lists.resize(node.Targets.size());
+        node.Dictionaries.resize(node.Targets.size());
+        for (auto id : node.Typed) {
+            auto type = node.Targets[id].Type;
+            if (type->GetKind() == TKind::List) {
+                node.Lists[id] = factory->NewList();
+            } else if (type->GetKind() != TKind::Dict) {
+                size_t count = type->GetKind() == TKind::Struct ? AS_TYPE(NKikimr::NMiniKQL::TStructType, type)->GetMembersCount()
+                                                                : AS_TYPE(NKikimr::NMiniKQL::TTupleType, type)->GetElementsCount();
+                TValue* elements;
+                node.Values[id] = factory->CreateDirectArrayHolder(count, elements);
+            }
+        }
+        std::string_view raw;
+        if (node.Kind == TKind::Struct) {
+            simdjson::ondemand::object object;
+            if (value.get_object().get(object)) {
+                return false;
+            }
+            for (auto field : object) {
+                std::string_view key;
+                if (ExtractJsonKey(field, key)) {
+                    return false;
+                }
+                auto found = node.Members.find(key);
+                auto& edge = found == node.Members.end() ? node.Wildcard : found->second;
+                if (!edge.Node) {
+                    continue;
+                }
+                // Dict key decoding must precede recursive reads, which may reuse
+                // simdjson's string buffer. Store an owned key only for dict nodes.
+                const TParserString ownedKey = node.Wildcard.Node ? TParserString(key) : TParserString();
+                simdjson::ondemand::value child;
+                if (field.value().get(child) || !Decode(*edge.Node, child)) {
+                    return false;
+                }
+                Transfer(edge, node, node.Wildcard.Node ? std::string_view(ownedKey) : std::string_view());
+            }
+            if (!node.Json.empty() && object.raw_json().get(raw)) {
+                return false;
+            }
+            for (auto id : node.Typed) {
+                const auto& target = node.Targets[id];
+                if (target.Type->GetKind() == TKind::Dict) {
+                    NKikimr::NMiniKQL::TKeyTypes keyTypes;
+                    bool tuple, encoded, hash;
+                    auto keyType = AS_TYPE(NKikimr::NMiniKQL::TDictType, target.Type)->GetKeyType();
+                    GetDictionaryKeyTypes(keyType, keyTypes, tuple, encoded, hash);
+                    auto& entries = node.Dictionaries[id];
+                    node.Values[id] = factory->CreateDirectHashedDictHolder([&](auto& map) {
+                        for (auto& [key, payload] : entries) {
+                            map.emplace(std::move(key), std::move(payload));
+                        }
+                    }, keyTypes, false, true, nullptr, nullptr, nullptr);
+                    entries.clear();
+                } else {
+                    auto type = AS_TYPE(NKikimr::NMiniKQL::TStructType, target.Type);
+                    for (size_t slot = 0; slot < type->GetMembersCount(); ++slot) {
+                        if (!type->GetMemberType(slot)->IsOptional() && !node.Values[id].GetElements()[slot]) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        } else {
+            simdjson::ondemand::array array;
+            if (value.get_array().get(array)) {
+                return false;
+            }
+            size_t index = 0;
+            for (auto element : array) {
+                auto& edge = index < node.Elements.size() ? node.Elements[index] : node.Wildcard;
+                ++index;
+                if (!edge.Node) {
+                    continue;
+                }
+                simdjson::ondemand::value child;
+                if (element.get(child) || !Decode(*edge.Node, child)) {
+                    return false;
+                }
+                Transfer(edge, node);
+            }
+            if (!node.Json.empty() && array.raw_json().get(raw)) {
+                return false;
+            }
+            for (auto id : node.Typed) {
+                auto type = node.Targets[id].Type;
+                if (type->GetKind() == TKind::List) {
+                    node.Values[id] = node.Lists[id]->Build();
+                    node.Lists[id].Reset();
+                } else {
+                    auto tuple = AS_TYPE(NKikimr::NMiniKQL::TTupleType, type);
+                    for (size_t slot = index; slot < tuple->GetElementsCount(); ++slot) {
+                        if (!tuple->GetElementType(slot)->IsOptional()) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return FinishJson(node, raw);
+    }
+
+private:
+    // All destruction runs while TJsonParser's allocator is bound.
+    std::unique_ptr<TNode> Root;
+    size_t MetadataSize = 0;
+    const bool AllowMixed;
+    TJsonReplayState& Replay;
+    size_t CompiledNodes = 0;
+    size_t CompiledTargets = 0;
+};
+
 class TJsonParser: public TTopicParserBase {
 public:
     using TBase = TTopicParserBase;
@@ -920,7 +1573,6 @@ public:
     static constexpr ui64 NUMBER_ROWS_LIMIT = 1000;
     static_assert(NUMBER_ROWS_LIMIT <= Max<uint16_t>());
 
-public:
     TJsonParser(IParsedDataConsumer::TPtr consumer, const TJsonParserConfig& config, const TCountersDesc& counters)
         : TBase(std::move(consumer), __LOCATION__, config.FunctionRegistry, counters, config.MemoryQuotaManager, "JsonParserAlloc")
         , Config(config)
@@ -930,6 +1582,7 @@ public:
         , SimdJsonMemory(config.MemoryQuotaManager, "SimdJsonMemory", counters.ReadGroupSubgroup)
         , Buffer(Alloc)
         , Counters(counters.CountersSubgroup)
+        , ReadGroupCounters(counters.ReadGroupSubgroup)
         , PartitionParsingErrors(Counters->GetCounter("ParsingErrors", true))
         , ReadGroupParsingErrors(counters.ReadGroupSubgroup->GetCounter("JsonParsingErrors", true))
     {
@@ -956,6 +1609,11 @@ public:
     ~TJsonParser() override {
         with_lock(Alloc) {
             // Release capacities here: member destructors run after this guard.
+            ColumnsIndex.clear();
+            Projections.clear();
+            decltype(ColumnFailures)().swap(ColumnFailures);
+            FailureMemory.reset();
+            Replay.reset();
             decltype(Columns)().swap(Columns);
             decltype(ParsedValues)().swap(ParsedValues);
             decltype(ParsedValuesBuffer)().swap(ParsedValuesBuffer);
@@ -970,6 +1628,7 @@ public:
 
         const std::span parsedRowsIdxSpan(ParsedRowsIdxBuffer);
 
+        ReportColumnErrors = Consumer->SupportsColumnErrors();
         NonOptionalColumnsCount = 0;
         for (ui64 i = 0; i < consumerColumns.size(); ++i) {
             const auto& name = consumerColumns[i].Name;
@@ -989,6 +1648,24 @@ public:
             }
         }
 
+        if (Config.UseSharedProjections) {
+            size_t metadata = 0;
+            for (const auto& [name, ids] : ColumnsIndex) {
+                if (ids.size() > 1) {
+                    if (!Replay) {
+                        Replay = std::make_unique<TJsonReplayState>(Config.MemoryQuotaManager, ReadGroupCounters);
+                    }
+                    auto plan = std::make_unique<TSharedJsonProjection>(Columns, ids, *Replay, Config.UseMixedProjections, ReadGroupCounters);
+                    metadata += plan->GetMetadataSize() + sizeof(decltype(Projections)::value_type);
+                    if (!ProjectionPlanMemory) {
+                        ProjectionPlanMemory =
+                            std::make_unique<TMemoryQuota>(Config.MemoryQuotaManager, "JsonProjectionPlanMemory", ReadGroupCounters);
+                    }
+                    ProjectionPlanMemory->Reserve(metadata);
+                    Projections.emplace(name, std::move(plan));
+                }
+            }
+        }
         return TStatus::Success();
     }
 
@@ -1000,10 +1677,16 @@ public:
 
         Y_ENSURE(!Buffer.Finished, "Cannot parse messages with finished buffer");
         for (auto record = records.begin(); record != records.end();) {
+            // Topic restarts normally flush the parser. Also split at a rewind
+            // here so offset-based client selection always sees a sorted batch.
+            if (Buffer.IsReady() && Buffer.Offsets.back() > record->Id.Offset) {
+                ParseBuffer();
+            }
             with_lock(Alloc) {
                 do {
                     Buffer.AddRecord(*record++);
-                } while (record != records.end() && Buffer.NumberValues < MaxNumberRows && Buffer.GetSize() < Config.BatchSize);
+                } while (record != records.end() && Buffer.NumberValues < MaxNumberRows && Buffer.GetSize() < Config.BatchSize &&
+                         Buffer.Offsets.back() <= record->Id.Offset);
             }
             if (Buffer.IsReady() && (Buffer.NumberValues >= MaxNumberRows || Buffer.GetSize() >= Config.BatchSize)) {
                 ParseBuffer();
@@ -1064,10 +1747,21 @@ public:
     }
 
     TValueStatus<std::span<NYql::NUdf::TUnboxedValue>> GetParsedColumn(ui64 columnId) override {
+        if (ReportColumnErrors && !Config.SkipErrors && !ColumnFailures.empty() && !ColumnFailures[columnId].empty()) {
+            return *ColumnFailures[columnId].front().Status;
+        }
         if (auto status = Columns[columnId].GetStatus(); !Config.SkipErrors && status.IsFail()) {
             return status;
         }
         return ParsedValues[columnId].first(OutputOffsets.size());
+    }
+
+    TValueStatus<TParsedColumnView> GetParsedColumnView(ui64 columnId) override {
+        if (!ReportColumnErrors) {
+            return ITopicParser::GetParsedColumnView(columnId);
+        }
+        return TParsedColumnView{ ParsedValues[columnId].first(OutputOffsets.size()),
+            ColumnFailures.empty() ? std::span<const TColumnFailure>() : std::span<const TColumnFailure>(ColumnFailures[columnId]) };
     }
 
 protected:
@@ -1075,36 +1769,71 @@ protected:
         Y_ENSURE(Buffer.IsReady(), "Nothing to parse");
         Y_ENSURE(Buffer.NumberValues <= MaxNumberRows, "Too many values to parse");
 
-        SimdJsonMemory.Reserve(12 * std::max<size_t>(Buffer.GetSize(), simdjson::ondemand::MINIMAL_BATCH_SIZE) +
-                               64_KB);   // Approximated upper bound for simdjson memory
+        SimdJsonMemory.Reserve(EstimateSimdJsonMemory(Buffer.GetSize()));
         auto [values, size] = Buffer.Finish();
         OutputOffsets.clear();
         ParsingFailedRowCount = 0;
 
-        if (Buffer.NumberValues == 1 || ParseDocuments(values, size, Buffer.Offsets.front(), true).IsFail()) {
-            ClearParsedData();
-            for (size_t messageId = 0; messageId < Buffer.NumberValues; ++messageId) {
-                const size_t begin = Buffer.MessageOffsets[messageId];
-                const size_t end = Buffer.MessageOffsets[messageId + 1];
-                if (auto status = ParseDocuments(values + begin, end - begin, Buffer.Offsets[messageId]); status.IsFail()) {
-                    return status;
+        UseSharedProjections = Config.UseSharedProjections;
+        ProjectionFailed = false;
+        CollectColumnErrors = false;
+        auto parse = [&]() -> TStatus {
+            if (Buffer.NumberValues == 1 || ParseDocuments(values, size, Buffer.Offsets.front(), true).IsFail()) {
+                if (ProjectionFailed) {
+                    return TStatus::Success();
+                }
+                ClearParsedData();
+                for (size_t messageId = 0; messageId < Buffer.NumberValues; ++messageId) {
+                    const size_t begin = Buffer.MessageOffsets[messageId];
+                    const size_t end = Buffer.MessageOffsets[messageId + 1];
+                    if (auto status = ParseDocuments(values + begin, end - begin, Buffer.Offsets[messageId]); status.IsFail()) {
+                        return status;
+                    }
                 }
             }
+
+            return TStatus::Success();
+        };
+        auto status = parse();
+        if (ProjectionFailed) {
+            // No callbacks or counters have been published. Replay the original
+            // batch, preserving message recovery and collecting failures if requested.
+            for (auto& [name, plan] : Projections) {
+                plan->Clear();
+            }
+            ClearParsedData();
+            UseSharedProjections = false;
+            CollectColumnErrors = ReportColumnErrors;
+            ProjectionFailed = false;
+            status = parse();
+        }
+        if (status.IsFail()) {
+            return status;
         }
 
         if (ParsingFailedRowCount) {
             PartitionParsingErrors->Add(ParsingFailedRowCount);
             ReadGroupParsingErrors->Add(ParsingFailedRowCount);
         }
-        for (auto& column : Columns) {
-            column.ValidateNumberValues(OutputOffsets.size(), GetOffsets());
+        if (!CollectColumnErrors) {
+            for (auto& column : Columns) {
+                column.ValidateNumberValues(OutputOffsets.size(), GetOffsets());
+            }
         }
         return TStatus::Success();
     }
 
     void ClearBuffer() override {
+        // Commit can fail after Decode succeeds (for example during debug
+        // ownership validation). Release outputs not yet transferred as well.
+        for (auto& [name, plan] : Projections) {
+            plan->ClearPending();
+        }
         ClearParsedData();
         Buffer.Clear();
+        if (!HasAlternatives) {
+            Replay.reset();
+        }
     }
 
 private:
@@ -1125,10 +1854,33 @@ private:
         }
 
         OutputOffsets.clear();
+        decltype(ColumnFailures)().swap(ColumnFailures);
+        FailureMemory.reset();
+        FailureBytes = 0;
         ParsingFailedRowCount = 0;
     }
 
 private:
+    template <class TMakeStatus>
+    void AddColumnFailure(size_t columnId, size_t rowId, TMakeStatus makeStatus) {
+        if (ColumnFailures.empty()) {
+            ColumnFailures.resize(Columns.size());
+        }
+        if (Config.SkipErrors) {
+            ColumnFailures[columnId].push_back({ rowId, nullptr });
+            return;
+        }
+        auto status = makeStatus();
+        if (!FailureMemory) {
+            FailureMemory = std::make_unique<TMemoryQuota>(Config.MemoryQuotaManager, "JsonColumnFailureMemory", ReadGroupCounters);
+        }
+        // Vectors use the parser allocator. Reserve separately for diagnostics'
+        // issue trees/strings, which do not; include conservative fixed overhead.
+        FailureBytes += 2 * status.GetErrorMessage().size() + 256;
+        FailureMemory->Reserve(FailureBytes);
+        ColumnFailures[columnId].push_back({ rowId, std::make_unique<TStatus>(std::move(status)) });
+    }
+
     // In batch mode every document must fit within its original message.
     // The isolated mode is also the fallback for malformed batches, preserving
     // error diagnostics and SkipErrors recovery at topic message boundaries.
@@ -1139,6 +1891,10 @@ private:
                                                              << " Current data batch: " << TruncateString(std::string_view(values, size)));
         };
         auto handleError = [&](TStatus status) {
+            if (UseSharedProjections) {
+                ProjectionFailed = true;
+                return status;
+            }
             if (!batch && Config.SkipErrors) {
                 ++ParsingFailedRowCount;
                 return TStatus::Success();
@@ -1238,15 +1994,113 @@ private:
                     if (it == ColumnsIndex.end()) {
                         continue;
                     }
-                    const size_t columnId = it->second;
-                    auto& column = Columns[columnId];
-                    auto& value = ParsedValues[columnId][rowId];
-                    const bool valueWasSet = bool(value);
-                    const bool success = column.ParseJsonValue(offset, rowId, item.value(), value);
-                    if (!column.GetIsOptional() && !valueWasSet) {
-                        ++parsedNonOptional;
+                    const auto& columnIds = it->second;
+                    if (std::all_of(columnIds.begin(), columnIds.end(), [&](size_t columnId) {
+                            return Columns[columnId].HasParsedRow(rowId);
+                        })) {
+                        // Ignore duplicate keys before copying or allocating replay storage.
+                        continue;
                     }
-                    skipRow |= Config.SkipErrors && !success;
+                    auto parseColumn = [&](size_t columnId, simdjson::ondemand::value jsonValue) {
+                        auto& column = Columns[columnId];
+                        auto& value = ParsedValues[columnId][rowId];
+                        const bool valueWasSet = bool(value);
+                        const bool success = column.ParseJsonValue(offset, rowId, jsonValue, value, CollectColumnErrors);
+                        if (!success && CollectColumnErrors) {
+                            AddColumnFailure(columnId, rowId, [&] {
+                                auto status = column.GetStatus();
+                                if (status.IsSuccess()) {
+                                    status = TStatus::Fail(EStatusId::BAD_REQUEST, "Failed to decode column value");
+                                }
+                                return status;
+                            });
+                            ClearObject(value);
+                        }
+                        if (!column.GetIsOptional() && !valueWasSet) {
+                            ++parsedNonOptional;
+                        }
+                        skipRow |= Config.SkipErrors && !success;
+                        return success;
+                    };
+                    bool success = true;
+                    if (Y_LIKELY(columnIds.size() == 1 && !CollectColumnErrors)) {
+                        success = parseColumn(columnIds.front(), item.value());
+                    } else if (UseSharedProjections) {
+                        auto& projection = *Projections.at(it->first);
+                        if (!projection.Parse(item.value())) {
+                            ProjectionFailed = true;
+                            return TStatus::Fail(EStatusId::INTERNAL_ERROR, "Retry shared projection with legacy parser");
+                        }
+                        for (size_t i = 0; i < columnIds.size(); ++i) {
+                            const auto columnId = columnIds[i];
+                            Columns[columnId].CommitProjection(rowId, projection.Take(i), ParsedValues[columnId][rowId]);
+                            if (!Columns[columnId].GetIsOptional()) {
+                                ++parsedNonOptional;
+                            }
+                        }
+                    } else {
+                        // Consume the source value once. Each typed projection gets a fresh
+                        // iterator from a separate parser, so a failed projection cannot
+                        // abandon the outer document or prevent the other types from parsing.
+                        auto replayError = [&](simdjson::error_code error) {
+                            ClearRowBuffer(rowId);
+                            stopMessage = true;
+                            return handleError(parsingError(simdjson::error_message(error)));
+                        };
+                        std::string_view rawJson;
+                        if (const auto error = item.value().raw_json().get(rawJson); error) {
+                            return replayError(error);
+                        }
+                        if (!Replay) {
+                            Replay = std::make_unique<TJsonReplayState>(Config.MemoryQuotaManager, ReadGroupCounters);
+                        }
+                        const size_t replaySize = rawJson.size() + 2;
+                        Replay->Memory.Reserve(EstimateSimdJsonMemory(replaySize));
+                        Replay->Buffer.resize(replaySize + simdjson::SIMDJSON_PADDING);
+                        Replay->Buffer[0] = '[';
+                        std::copy(rawJson.begin(), rawJson.end(), Replay->Buffer.begin() + 1);
+                        Replay->Buffer[replaySize - 1] = ']';
+                        simdjson::ondemand::document replayDocument;
+                        bool indexed = false;
+                        for (const size_t columnId : columnIds) {
+                            if (indexed && replayDocument.is_alive()) {
+                                // Reuse stage 1's structural index; all previous value wrappers
+                                // have left scope before resetting the string and token cursors.
+                                replayDocument.rewind();
+                            } else {
+                                // A fatal projection error may abandon the iterator. Re-index
+                                // only in that case, so later projections still get a fresh view.
+                                if (const auto error =
+                                        Replay->Parser.iterate(Replay->Buffer.data(), replaySize, Replay->Buffer.size()).get(replayDocument);
+                                    error) {
+                                    return replayError(error);
+                                }
+                                indexed = true;
+                            }
+                            simdjson::ondemand::array replayArray;
+                            if (const auto error = replayDocument.get_array().get(replayArray); error) {
+                                return replayError(error);
+                            }
+                            auto replayValue = *replayArray.begin();
+                            if (const auto error = replayValue.error(); error) {
+                                return replayError(error);
+                            }
+                            const bool decoded = parseColumn(columnId, replayValue.value_unsafe());
+                            // The outer iterator only skipped this slice. On the first
+                            // failed conversion validate its syntax independently, even
+                            // if the replay iterator is still alive.
+                            if (CollectColumnErrors && success && !decoded && !NYql::NDom::IsValidJson(rawJson)) {
+                                ClearRowBuffer(rowId);
+                                stopMessage = true;
+                                return handleError(parsingError("invalid JSON in replayed field"));
+                            }
+                            success &= decoded;
+                        }
+                    }
+                    if (!success && ReportColumnErrors && !CollectColumnErrors) {
+                        ProjectionFailed = true;
+                        return TStatus::Fail(EStatusId::INTERNAL_ERROR, "Retry with row-level column failures");
+                    }
                     simdjson::ondemand::document& parsedDocument = document.value_unsafe();
                     if (!success && !parsedDocument.is_alive()) {
                         // Preserve the column diagnostic, but never continue an
@@ -1255,7 +2109,28 @@ private:
                         break;
                     }
                 }
-                if (Config.SkipErrors && (skipRow || parsedNonOptional != NonOptionalColumnsCount)) {
+                if (ReportColumnErrors && parsedNonOptional != NonOptionalColumnsCount) {
+                    if (!CollectColumnErrors) {
+                        ProjectionFailed = true;
+                        return TStatus::Fail(EStatusId::INTERNAL_ERROR, "Retry with missing-field failures");
+                    }
+                    for (size_t id = 0; id < Columns.size(); ++id) {
+                        if (!Columns[id].GetIsOptional() && !Columns[id].HasParsedRow(rowId)) {
+                            AddColumnFailure(id, rowId, [&] {
+                                const auto& schema = Consumer->GetColumns()[id];
+                                return TStatus::Fail(EStatusId::PRECONDITION_FAILED,
+                                    TStringBuilder() << "Missing non optional column '" << schema.Name << "' with type " << schema.TypeYson
+                                                     << " at offset " << offset);
+                            });
+                            skipRow = true;
+                        }
+                    }
+                }
+                if (CollectColumnErrors) {
+                    if (Config.SkipErrors && skipRow) {
+                        ++ParsingFailedRowCount;
+                    }
+                } else if (Config.SkipErrors && (skipRow || parsedNonOptional != NonOptionalColumnsCount)) {
                     ClearRowBuffer(rowId);
                     ++ParsingFailedRowCount;
                     if (unrecoverableColumnError) {
@@ -1335,6 +2210,12 @@ private:
     }
 
     void ClearRowBuffer(size_t outputRowId) {
+        for (auto& failures : ColumnFailures) {
+            if (!failures.empty() && failures.back().Row == outputRowId) {
+                failures.pop_back();
+            }
+        }
+
         for (size_t columnId = 0; columnId < Columns.size(); ++columnId) {
             if (Columns[columnId].ClearParsedRow(outputRowId)) {
                 Y_DEBUG_ABORT_UNLESS(Columns[columnId].ValidateObjectRefs(ParsedValues[columnId][outputRowId]));
@@ -1345,6 +2226,8 @@ private:
 
     void FillColumnsBuffers() {
         const TGuard<NKikimr::NMiniKQL::TScopedAlloc> guard(Alloc);
+        Projections.clear();
+        ProjectionPlanMemory.reset();
         const auto& consumerColumns = Consumer->GetColumns();
 
         if (consumerColumns.size() > ColumnsIndex.size()) {
@@ -1356,7 +2239,14 @@ private:
         ColumnsIndex.clear();
         ColumnsIndex.reserve(consumerColumns.size());
         for (ui64 i = 0; i < consumerColumns.size(); ++i) {
-            ColumnsIndex.emplace(std::string_view(consumerColumns[i].Name), i);
+            ColumnsIndex[std::string_view(consumerColumns[i].Name)].push_back(i);
+        }
+
+        HasAlternatives = std::any_of(ColumnsIndex.begin(), ColumnsIndex.end(), [](const auto& group) {
+            return group.second.size() > 1;
+        });
+        if (!HasAlternatives) {
+            Replay.reset();
         }
 
         const auto columns = consumerColumns.size();
@@ -1388,16 +2278,29 @@ private:
 
     TMemoryQuota ColumnIndexMemory;
     TMemoryQuota SimdJsonMemory;
+    std::unique_ptr<TMemoryQuota> ProjectionPlanMemory;
     TParserVector<ui64> OutputOffsets = {};
     TParserVector<TColumnParser> Columns;
     TParserVector<size_t> ParsedRowsIdxBuffer;
-    absl::flat_hash_map<std::string_view, size_t> ColumnsIndex;
+    absl::flat_hash_map<std::string_view, TParserVector<size_t>> ColumnsIndex;
+
+    absl::flat_hash_map<std::string_view, std::unique_ptr<TSharedJsonProjection>> Projections;
+    bool UseSharedProjections = false;
+    bool ProjectionFailed = false;
+    bool HasAlternatives = false;
+    bool ReportColumnErrors = false;
+    bool CollectColumnErrors = false;
+    TParserVector<TParserVector<TColumnFailure>> ColumnFailures;
+    std::unique_ptr<TMemoryQuota> FailureMemory;
+    size_t FailureBytes = 0;
 
     TJsonParserBuffer Buffer;
     simdjson::ondemand::parser Parser;
+    std::unique_ptr<TJsonReplayState> Replay;
     TParserVector<NYql::NUdf::TUnboxedValue> ParsedValuesBuffer;
     TParserVector<std::span<NYql::NUdf::TUnboxedValue>> ParsedValues;
     NMonitoring::TDynamicCounterPtr Counters;
+    NMonitoring::TDynamicCounterPtr ReadGroupCounters;
     NMonitoring::TDynamicCounters::TCounterPtr PartitionParsingErrors;
     NMonitoring::TDynamicCounters::TCounterPtr ReadGroupParsingErrors;
     ui64 ParsingFailedRowCount = 0;

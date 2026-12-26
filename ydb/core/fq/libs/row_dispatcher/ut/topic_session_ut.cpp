@@ -819,11 +819,12 @@ Y_UNIT_TEST_SUITE(TopicSessionTests) {
 
         PQWrite({ Json1 });
         ExpectMessageBatch(ReadActorId1, { JsonMessage(1) });
-        ExpectSessionError(ReadActorId2, EStatusId::PRECONDITION_FAILED, "Failed to parse json messages, found 1 missing values");
+        ExpectSessionError(ReadActorId2, EStatusId::PRECONDITION_FAILED,
+            "Error: Missing non optional column 'field1' with type [DataType; String] at offset 0");
 
+        // The first error is terminal for reader 2. Reader 1 continues independently.
         PQWrite({ Json2 });
         ExpectMessageBatch(ReadActorId1, { JsonMessage(2) });
-        ExpectSessionError(ReadActorId2, EStatusId::PRECONDITION_FAILED, "Failed to parse json messages, found 1 missing values");
 
         StopSession(ReadActorId1, source);
         StopSession(ReadActorId2, source);
@@ -1024,10 +1025,14 @@ Y_UNIT_TEST_SUITE(TopicSessionTests) {
         auto source2 = BuildSource();
         source2.AddColumns("field1");
         source2.AddColumnTypes("[DataType; String]");
-        StartSession(ReadActorId2, source2, Nothing(), true);
-        ExpectSessionError(ReadActorId2, EStatusId::SCHEME_ERROR,
-            "Use the same column type in all queries via RD, current type for column `field1` is [OptionalType; [DataType; String]] (requested "
-            "type is [DataType; String])");
+        StartSession(ReadActorId2, source2);
+        PQWrite({ R"({"dt":200,"field1":"shared","value":"value2"})" });
+        ExpectNewDataArrived({ ReadActorId1, ReadActorId2 });
+        ExpectMessageBatch(ReadActorId1, { JsonMessage(2).AddString("shared", true) }, false);
+        ExpectMessageBatch(ReadActorId2, { JsonMessage(2).AddString("shared") }, false);
+
+        StopSession(ReadActorId1, source1);
+        StopSession(ReadActorId2, source2);
     }
 
     Y_UNIT_TEST_F(RestartSessionIfQueryStopped, TMockTopicFixture) {

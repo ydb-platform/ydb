@@ -1,7 +1,11 @@
 #include "filters_set.h"
 #include "purecalc_filter.h"
 
+#include <ydb/core/fq/libs/row_dispatcher/format_handler/parsers/parser_abstract.h>
+
 #include <ydb/library/actors/core/log.h>
+
+#include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT ::NKikimrServices::FQ_ROW_DISPATCHER
 
@@ -33,7 +37,8 @@ public:
     }
 
     void ProcessData(const TVector<ui64>& columnIndex, std::span<const ui64> offsets,
-        const TVector<std::span<NYql::NUdf::TUnboxedValue>>& values, ui64 numberRows) override {
+        const TVector<std::span<NYql::NUdf::TUnboxedValue>>& values, ui64 numberRows,
+        const TVector<std::span<const TColumnFailure>>& failures = {}, bool skipErrors = false) override {
         YDB_LOG_TRACE("ProcessData for clients",
             {"logPrefix", LogPrefix},
             {"runHandlers", RunHandlers_.size()},
@@ -56,7 +61,54 @@ public:
                 continue;
             }
 
-            PushToRunner(runHandler, offsets, columnIndex, values, numberRows);
+            TRowSelection selection{ .End = numberRows };
+            if (const auto nextOffset = consumer->GetNextMessageOffset()) {
+                selection.Begin = std::lower_bound(offsets.begin(), offsets.end(), *nextOffset) - offsets.begin();
+            }
+            bool failed = false;
+            TVector<ui64> invalid;
+            TVector<ui64> selected;
+            std::unique_ptr<TMemoryQuota> selectionMemory;
+            for (auto columnId : consumer->GetColumnIds()) {
+                if (failures.empty()) {
+                    break;
+                }
+                const auto index = columnIndex.at(columnId);
+                for (const auto& failure : failures.at(index)) {
+                    if (failure.Row < selection.Begin) {
+                        continue;
+                    }
+                    if (!skipErrors) {
+                        Y_ENSURE(failure.Status);
+                        consumer->OnError(*failure.Status);
+                        failed = true;
+                        break;
+                    }
+                    if (invalid.empty()) {
+                        selectionMemory =
+                            std::make_unique<TMemoryQuota>(Config_.MemoryQuotaManager, "ClientRowSelectionMemory", Config_.ReadGroupCounters);
+                        selectionMemory->Reserve(((numberRows + 63) / 64 + numberRows) * sizeof(ui64));
+                        invalid.resize((numberRows + 63) / 64);
+                        selected.reserve(numberRows);
+                    }
+                    invalid[failure.Row / 64] |= ui64{ 1 } << (failure.Row % 64);
+                }
+                if (failed) {
+                    break;
+                }
+            }
+            if (failed) {
+                continue;
+            }
+            if (!invalid.empty()) {
+                for (ui64 row = selection.Begin; row < numberRows; ++row) {
+                    if (!(invalid[row / 64] & (ui64{ 1 } << (row % 64)))) {
+                        selected.push_back(row);
+                    }
+                }
+                selection.Indices = std::span<const ui64>(selected);
+            }
+            PushToRunner(runHandler, offsets, columnIndex, values, numberRows, selection);
         }
         Stats_.AddFilterLatency(TInstant::Now() - startProgram);
     }
@@ -230,7 +282,7 @@ private:
     }
 
     void PushToRunner(IProgramRunHandler::TPtr programRunHandler, std::span<const ui64> /* offsets */, const TVector<ui64>& columnIndex,
-        const TVector<std::span<NYql::NUdf::TUnboxedValue>>& values, ui64 numberRows) {
+        const TVector<std::span<NYql::NUdf::TUnboxedValue>>& values, ui64 numberRows, const TRowSelection& selection) {
         const auto consumer = programRunHandler->GetConsumer();
         const auto& columnIds = consumer->GetColumnIds();
 
@@ -257,7 +309,7 @@ private:
             {"logPrefix", LogPrefix},
             {"numberRows", numberRows},
             {"clientId", consumer->GetClientId()});
-        programRunHandler->ProcessData(result, numberRows);
+        programRunHandler->ProcessData(result, numberRows, selection);
     }
 
 private:

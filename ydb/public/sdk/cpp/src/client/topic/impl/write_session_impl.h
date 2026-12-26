@@ -10,6 +10,7 @@
 
 #include <util/generic/buffer.h>
 
+#include <deque>
 #include <variant>
 
 namespace NYdb::inline Dev::NTopic {
@@ -490,6 +491,9 @@ private:
     void SendBatchBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     void SendStandardBlock(const TBlock& block, Ydb::Topic::StreamWriteMessage_WriteRequest* writeRequest);
     [[nodiscard]] TPendingWrites AbortImpl();
+    void AbortAndCancelImpl();
+    void CompleteWritesImpl();
+    void DeliverAcksImpl();
     TCloseNotification PrepareCloseImpl(TSessionClosedEvent event, bool failInitSeqNo);
     void CloseImpl(EStatus statusCode, NYdb::NIssue::TIssues&& issues);
     void CloseImpl(EStatus statusCode, const std::string& message);
@@ -534,6 +538,8 @@ private:
     std::atomic_bool UpdateTokenInProgress = false;
     TInstant LastTokenUpdate = TInstant::Zero();
     std::shared_ptr<TWriteSessionEventsQueue> EventsQueue;
+    std::deque<std::variant<NThreading::TPromise<TStatus>, NThreading::TPromise<bool>>> PendingCompletions;
+    std::optional<TWriteSessionEvent::TAcksEvent> PendingAcks;
     NYdbGrpc::IQueueClientContextPtr ClientContext; // Common client context.
     NYdbGrpc::IQueueClientContextPtr ConnectContext;
     NYdbGrpc::IQueueClientContextPtr ConnectTimeoutContext;

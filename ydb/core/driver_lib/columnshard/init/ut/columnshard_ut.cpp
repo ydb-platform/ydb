@@ -130,6 +130,15 @@ Y_UNIT_TEST_SUITE(TColumnShardInitializerTest) {
 
             NActors::TActorSystemSetup setup;
             fixture.CreateInitializer()->InitializeServices(&setup, &fixture.AppData);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Config.HasScanGroupedMemoryLimiterConfig(), mask.EnableGroupedMemoryLimiter);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Config.HasCompGroupedMemoryLimiterConfig(), mask.EnableGroupedMemoryLimiter);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Config.HasDeduplicationGroupedMemoryLimiterConfig(), mask.EnableGroupedMemoryLimiter);
+            UNIT_ASSERT_VALUES_EQUAL(
+                fixture.Config.GetScanGroupedMemoryLimiterConfig().GetCountBuckets(), mask.EnableGroupedMemoryLimiter ? 10 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(
+                fixture.Config.GetCompGroupedMemoryLimiterConfig().GetCountBuckets(), mask.EnableGroupedMemoryLimiter ? 1 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(
+                fixture.Config.GetDeduplicationGroupedMemoryLimiterConfig().GetCountBuckets(), mask.EnableGroupedMemoryLimiter ? 1 : 0);
             UNIT_ASSERT_VALUES_EQUAL(setup.LocalServices.size(), expectedIds.size());
             for (const auto& [id, command] : setup.LocalServices) {
                 UNIT_ASSERT(command.Actor);
@@ -159,6 +168,10 @@ Y_UNIT_TEST_SUITE(TColumnShardInitializerTest) {
 
                 NActors::TActorSystemSetup setup;
                 fixture.CreateInitializer()->InitializeServices(&setup, &fixture.AppData);
+                UNIT_ASSERT_VALUES_EQUAL(fixture.Config.GetScanGroupedMemoryLimiterConfig().GetCountBuckets(), countBuckets ? countBuckets : 10);
+                UNIT_ASSERT_VALUES_EQUAL(fixture.Config.GetCompGroupedMemoryLimiterConfig().GetCountBuckets(), countBuckets ? countBuckets : 1);
+                UNIT_ASSERT_VALUES_EQUAL(
+                    fixture.Config.GetDeduplicationGroupedMemoryLimiterConfig().GetCountBuckets(), countBuckets ? countBuckets : 1);
                 UNIT_ASSERT_VALUES_EQUAL(setup.LocalServices.size(), enabled ? 5 : 0);
                 if (enabled) {
                     UNIT_ASSERT_VALUES_EQUAL(

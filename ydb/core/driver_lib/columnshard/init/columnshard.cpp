@@ -37,7 +37,7 @@ namespace {
 using namespace NActors;
 
 class TColumnShardServiceInitializer final: public IServiceInitializer {
-    const NKikimrConfig::TAppConfig& Config;
+    NKikimrConfig::TAppConfig& Config;
     const TBasicKikimrServicesMask ServicesMask;
     const ui32 NodeId;
 
@@ -306,7 +306,7 @@ void TColumnShardServiceInitializer::InitializeCompositeConveyor(TActorSystemSet
 
 void TColumnShardServiceInitializer::InitializeScanGroupedMemoryLimiter(TActorSystemSetup* setup, const TAppData* appData) {
     NOlap::NGroupedMemoryManager::TConfig serviceConfig;
-    auto protoConfig = Config.GetScanGroupedMemoryLimiterConfig();
+    auto& protoConfig = *Config.MutableScanGroupedMemoryLimiterConfig();
     if (protoConfig.GetCountBuckets() == 0) {
         protoConfig.SetCountBuckets(10);
     }
@@ -326,7 +326,7 @@ void TColumnShardServiceInitializer::InitializeScanGroupedMemoryLimiter(TActorSy
 
 void TColumnShardServiceInitializer::InitializeCompGroupedMemoryLimiter(TActorSystemSetup* setup, const TAppData* appData) {
     NOlap::NGroupedMemoryManager::TConfig serviceConfig;
-    auto protoConfig = Config.GetCompGroupedMemoryLimiterConfig();
+    auto& protoConfig = *Config.MutableCompGroupedMemoryLimiterConfig();
     if (protoConfig.GetCountBuckets() == 0) {
         protoConfig.SetCountBuckets(1);
     }
@@ -346,7 +346,7 @@ void TColumnShardServiceInitializer::InitializeCompGroupedMemoryLimiter(TActorSy
 
 void TColumnShardServiceInitializer::InitializeDeduplicationGroupedMemoryLimiter(TActorSystemSetup* setup, const TAppData* appData) {
     NOlap::NGroupedMemoryManager::TConfig serviceConfig;
-    auto protoConfig = Config.GetDeduplicationGroupedMemoryLimiterConfig();
+    auto& protoConfig = *Config.MutableDeduplicationGroupedMemoryLimiterConfig();
     if (protoConfig.GetCountBuckets() == 0) {
         protoConfig.SetCountBuckets(1);
     }

@@ -1,5 +1,6 @@
 RECURSE(
     blobsan
+    bridge_offline_failover
     cfg
     datashard_read_load
     disk_obliterator

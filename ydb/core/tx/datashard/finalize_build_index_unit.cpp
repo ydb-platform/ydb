@@ -59,11 +59,10 @@ public:
         Y_ENSURE(version);
 
         const auto columnId = params.GetBuildColumnId();
-        const auto& outcome = params.GetOutcome();
         TUserTable::TPtr tableInfo;
         bool schemaChanged = false;
-        if (!columnId && outcome.HasApply()) {
-            const auto indexPathId = TPathId::FromProto(outcome.GetApply().GetIndexPathId());
+        if (!columnId && params.HasOutcome() && params.GetOutcome().HasApply()) {
+            const auto indexPathId = TPathId::FromProto(params.GetOutcome().GetApply().GetIndexPathId());
 
             const auto oldTable = DataShard.FindUserTable(pathId);
             if (const auto it = oldTable->Indexes.find(indexPathId); it != oldTable->Indexes.end()) {
@@ -71,8 +70,8 @@ public:
             }
 
             tableInfo = DataShard.AlterTableSwitchIndexState(ctx, txc, pathId, version, indexPathId, NKikimrSchemeOp::EIndexStateReady);
-        } else if (!columnId && outcome.HasCancel()) {
-            const auto indexPathId = TPathId::FromProto(outcome.GetCancel().GetIndexPathId());
+        } else if (!columnId && params.HasOutcome() && params.GetOutcome().HasCancel()) {
+            const auto indexPathId = TPathId::FromProto(params.GetOutcome().GetCancel().GetIndexPathId());
 
             const auto& userTables = DataShard.GetUserTables();
             Y_ENSURE(userTables.contains(pathId.LocalPathId));
@@ -85,7 +84,7 @@ public:
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
             if (!columnId) {
                 schemaChanged = tableInfo->FinishColumnBuilding();
-            } else if (outcome.HasApply()) {
+            } else if (params.GetOutcome().HasApply()) {
                 schemaChanged = tableInfo->PublishGeneratedColumn(columnId, params.GetBuildIndexId());
             }
             NIceDb::TNiceDb db(txc.DB);
@@ -104,20 +103,35 @@ public:
             PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo);
         }
 
-        ui64 step = params.GetSnapshotStep();
-        ui64 txId = params.GetSnapshotTxId();
-        Y_ENSURE(step != 0 || columnId);
+        if (columnId) {
+            DataShard.CleanupBuildIndexScan(tableInfo->LocalTid, params.GetBuildIndexId(), txc);
+        } else {
+            ui64 step = params.GetSnapshotStep();
+            ui64 txId = params.GetSnapshotTxId();
+            Y_ENSURE(step != 0);
 
-        DataShard.CleanupBuildIndexScan(tableInfo->LocalTid, params.GetBuildIndexId(), txc);
+            const ui64 buildIndexId = params.GetBuildIndexId();
+            if (const auto* record = DataShard.GetScanManager().Get(buildIndexId)) {
+                for (auto scanId : record->ScanIds) {
+                    DataShard.CancelScan(tableInfo->LocalTid, scanId);
+                }
+                DataShard.GetScanManager().Drop(buildIndexId);
+            }
 
-        if (step) {
+            NIceDb::TNiceDb db(txc.DB);
+            const auto& scans = DataShard.GetBuildIndexScanManager().GetScans();
+            if (const auto* info = scans.FindPtr(buildIndexId)) {
+                DataShard.GetBuildIndexScanManager().PersistRemove(db, buildIndexId, info->SeqNoGeneration, info->SeqNoRound);
+            }
+            DataShard.ClearPendingBuildIndexFinalResponse(buildIndexId);
+
             const TSnapshotKey key(pathId, step, txId);
             DataShard.GetSnapshotManager().RemoveSnapshot(txc.DB, key);
-        }
 
-        if (params.HasExtraSnapshotTxId() && params.GetExtraSnapshotStep()) {
-            const TSnapshotKey extraKey(pathId, params.GetExtraSnapshotStep(), params.GetExtraSnapshotTxId());
-            DataShard.GetSnapshotManager().RemoveSnapshot(txc.DB, extraKey);
+            if (params.HasExtraSnapshotTxId() && params.GetExtraSnapshotStep()) {
+                const TSnapshotKey extraKey(pathId, params.GetExtraSnapshotStep(), params.GetExtraSnapshotTxId());
+                DataShard.GetSnapshotManager().RemoveSnapshot(txc.DB, extraKey);
+            }
         }
 
         BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);

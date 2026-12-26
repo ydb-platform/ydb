@@ -558,9 +558,8 @@ public:
             }
         }
 
-        if (SequenceColumns.empty()) {
-            ValueSerialized = TSerializedCellVec::Serialize(Value);
-        }
+        ValueSerialized = TSerializedCellVec::Serialize(Value);
+        Y_ENSURE(TSerializedCellVec::TryParseCells(ValueSerialized, Value));
     }
 
     TInitialState Prepare(IDriver* driver, TIntrusiveConstPtr<TScheme> scheme) override {

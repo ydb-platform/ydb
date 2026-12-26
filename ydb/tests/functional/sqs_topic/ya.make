@@ -33,6 +33,9 @@ ENV(YDB_USE_IN_MEMORY_PDISKS=true)
 
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:1)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:2)
+ENDIF()
 
 PEERDIR(
     ydb/tests/library

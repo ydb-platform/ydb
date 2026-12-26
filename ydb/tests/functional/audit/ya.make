@@ -32,7 +32,9 @@ PEERDIR(
     ydb/public/sdk/python
 )
 
-IF (SANITIZER_TYPE)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(ram:10 cpu:2)
+ELSEIF (SANITIZER_TYPE)
     REQUIREMENTS(ram:10 cpu:1)
 ENDIF()
 

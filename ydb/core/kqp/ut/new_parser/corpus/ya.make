@@ -6,6 +6,9 @@ FORK_SUBTESTS()
 SPLIT_FACTOR(128)
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:2)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:1)
+ENDIF()
 
 SRCS(
     kqp_parser_corpus_ut.cpp

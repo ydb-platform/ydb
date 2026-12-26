@@ -14,6 +14,9 @@ DEPENDS(ydb/tests/tools/kqprun)
 
 SIZE(MEDIUM)
 REQUIREMENTS(ram:8 cpu:4)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(ram:8 cpu:1)
+ENDIF()
 TIMEOUT(300)
 
 END()

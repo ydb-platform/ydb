@@ -2,6 +2,9 @@ UNITTEST_FOR(ydb/services/keyvalue)
 
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:2)
+IF (SANITIZER_TYPE == "address")
+    REQUIREMENTS(cpu:1)
+ENDIF()
 
 IF (OS_WINDOWS)
     CFLAGS(

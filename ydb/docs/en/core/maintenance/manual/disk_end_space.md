@@ -2,7 +2,7 @@
 
 When the disk space is used up, the database may start responding to all queries with an error. To keep the database healthy, we recommend deleting a part of the data or adding block store volumes to extend the cluster.
 
-Below are instructions that can help you add or free up disk space.
+Below are instructions that can help you add or free up disk space. For information about automatic write protection when database storage pools run low on space, see [Database storage exhaustion](database_storage_exhaustion.md).
 
 ## Defragment a VDisk
 

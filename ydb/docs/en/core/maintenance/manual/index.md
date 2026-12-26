@@ -23,4 +23,5 @@ Managing a cluster's disk subsystem includes the following actions:
 
   * [{#T}](failure_model.md).
   * [{#T}](balancing_load.md).
+  * [{#T}](database_storage_exhaustion.md).
   * [{#T}](disk_end_space.md).

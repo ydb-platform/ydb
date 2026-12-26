@@ -239,6 +239,7 @@ Y_UNIT_TEST_SUITE(KqpReplayLog) {
 
     Y_UNIT_TEST(ReplayStatisticsRoundTrip) {
         NYql::TTypeAnnotationContext input;
+        TReplayHistograms histograms;
         const TString index = "/Root/t/by_a/indexImplTable";
         for (const TString& path : TVector<TString>{"/Root/t", index}) {
             auto& stats = input.ColumnStatisticsByTableName[path];
@@ -252,7 +253,10 @@ Y_UNIT_TEST_SUITE(KqpReplayLog) {
             auto histogram = std::make_shared<TEqWidthHistogram>(2, EHistogramValueType::Int32);
             histogram->InitializeBuckets(i32{0}, i32{10});
             histogram->AddElement(i32{3});
-            column.EqWidthHistogramEstimator = std::make_shared<TEqWidthHistogramEstimator>(histogram);
+            if (path == index) {
+                histogram->AddElement(i32{7});
+            }
+            column.EqWidthHistogramEstimator = MakeHistogramEstimator(histogram, &histograms);
 
             auto& tuple = stats->MultiData[NYql::MakeMultiColumnKey({"a", "id"})];
             tuple.Columns = {"a", "id"};
@@ -268,10 +272,13 @@ Y_UNIT_TEST_SUITE(KqpReplayLog) {
         }
 
         NKikimrKqp::TReplayColumnStatistics encoded, decoded;
-        SaveReplayStatistics(input, encoded);
+        SaveReplayStatistics(input, encoded, histograms);
         UNIT_ASSERT(decoded.ParseFromString(encoded.SerializeAsString()));
         NYql::TTypeAnnotationContext output;
-        RestoreReplayStatistics(decoded, output);
+        TReplayHistograms restored;
+        RestoreReplayStatistics(decoded, output, &restored);
+        NKikimrKqp::TReplayColumnStatistics recaptured;
+        SaveReplayStatistics(output, recaptured, restored);
         for (const auto& [path, original] : input.ColumnStatisticsByTableName) {
             const auto& stats = *output.ColumnStatisticsByTableName.at(path);
             const auto& column = stats.Data.at("a");
@@ -279,7 +286,10 @@ Y_UNIT_TEST_SUITE(KqpReplayLog) {
             UNIT_ASSERT(column.HyperLogLog == original->Data.at("a").HyperLogLog);
             UNIT_ASSERT(column.NumUniqueVals == 123);
             UNIT_ASSERT_VALUES_EQUAL(column.CountMinSketch->Probe("v", 1), 1);
-            UNIT_ASSERT_VALUES_EQUAL(column.EqWidthHistogramEstimator->EstimateLessOrEqual<i32>(11), 1);
+            UNIT_ASSERT(column.EqWidthHistogramEstimator);
+            UNIT_ASSERT_VALUES_EQUAL(column.EqWidthHistogramEstimator->EstimateLessOrEqual<i32>(11), path == index ? 2 : 1);
+            UNIT_ASSERT_VALUES_EQUAL(recaptured.GetTables().at(path).GetColumns().at("a").GetEqWidthHistogram(),
+                                     encoded.GetTables().at(path).GetColumns().at("a").GetEqWidthHistogram());
             const auto& tuple = stats.MultiData.at(NYql::MakeMultiColumnKey({"a", "id"}));
             UNIT_ASSERT_VALUES_EQUAL(tuple.Types.at(1), "Uint64");
             UNIT_ASSERT_VALUES_EQUAL(tuple.CountMinSketch->Probe("v", 1), 1);

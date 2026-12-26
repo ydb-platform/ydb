@@ -115,6 +115,7 @@ private:
     TString Database;
     NActors::TActorSystem* ActorSystem;
     std::shared_ptr<TColumnStatisticsSharedState> SharedState;
+    std::shared_ptr<TReplayHistograms> ReplayHistograms;
     NThreading::TFuture<void> ColumnStatisticsReadiness;
 
     THashMap<TString, THashSet<TString>> CMColumnsByTableName;

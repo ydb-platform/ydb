@@ -20,7 +20,8 @@ struct TTableMeta {
 void DispatchStatRequests(TActorSystem* actorSystem, TVector<NThreading::TFuture<TColumnStatisticsResponse>>& futures,
                           TKikimrTablesData& tables, const TString& cluster, const TString& database,
                           const NKikimr::NStat::EStatType type,
-                          const TVector<std::pair<TString, TVector<TString>>>& columnTuples, TCompileTraceDependencies* trace) {
+                          const TVector<std::pair<TString, TVector<TString>>>& columnTuples, TCompileTraceDependencies* trace,
+                          std::shared_ptr<TReplayHistograms> replayHistograms = nullptr) {
     THashMap<TPathId, TTableMeta> tableMetaByPathId;
     std::vector<NKikimr::NStat::TRequest> statRequests;
 
@@ -75,8 +76,9 @@ void DispatchStatRequests(TActorSystem* actorSystem, TVector<NThreading::TFuture
     request->StatType = type;
     request->StatRequests = std::move(statRequests);
 
-    auto callback = [tableMetaByPathId = std::move(tableMetaByPathId)](NThreading::TPromise<TColumnStatisticsResponse> promise,
-                                                                       NStat::TEvStatistics::TEvGetStatisticsResult&& response) mutable {
+    auto callback = [tableMetaByPathId = std::move(tableMetaByPathId), replayHistograms = std::move(replayHistograms)](
+                        NThreading::TPromise<TColumnStatisticsResponse> promise,
+                        NStat::TEvStatistics::TEvGetStatisticsResult&& response) mutable {
         if (!response.Success) {
             promise.SetValue(NYql::NCommon::ResultFromError<TColumnStatisticsResponse>("can't get column statistics!"));
             return;
@@ -94,7 +96,7 @@ void DispatchStatRequests(TActorSystem* actorSystem, TVector<NThreading::TFuture
                     columnStatistics.CountMinSketch = std::move(stat.CountMinSketch.CountMin);
                 }
                 if (stat.EqWidthHistogram.Data) {
-                    columnStatistics.EqWidthHistogramEstimator = std::make_shared<NKikimr::TEqWidthHistogramEstimator>(stat.EqWidthHistogram.Data);
+                    columnStatistics.EqWidthHistogramEstimator = MakeHistogramEstimator(stat.EqWidthHistogram.Data, replayHistograms.get());
                 }
                 if (stat.SimpleColumn.Data && stat.SimpleColumn.Data->HasCountDistinct()) {
                     columnStatistics.HyperLogLog = static_cast<double>(stat.SimpleColumn.Data->GetCountDistinct());
@@ -143,7 +145,9 @@ void DispatchStatRequests(TActorSystem* actorSystem, TVector<NThreading::TFuture
 // These functions are moved from kqp_op_statistics_requester to be able to use them in other transformers.
 void AddStatRequest(TActorSystem* actorSystem, TVector<NThreading::TFuture<TColumnStatisticsResponse>>& futures, TKikimrTablesData& tables,
                     const TString& cluster, const TString& database, TTypeAnnotationContext& typesCtx, const NKikimr::NStat::EStatType type,
-                    const THashMap<TString, THashSet<TString>>& columnsByTableName, std::function<bool(const NYql::TColumnStatistics&)> alreadyHasStatistics, TCompileTraceDependencies* trace) {
+                    const THashMap<TString, THashSet<TString>>& columnsByTableName, std::function<bool(const NYql::TColumnStatistics&)> alreadyHasStatistics,
+                    TCompileTraceDependencies* trace,
+                    std::shared_ptr<TReplayHistograms> replayHistograms) {
     TVector<std::pair<TString, TVector<TString>>> columnTuples;
 
     for (const auto& [table, columns] : columnsByTableName) {
@@ -162,7 +166,7 @@ void AddStatRequest(TActorSystem* actorSystem, TVector<NThreading::TFuture<TColu
         }
     }
 
-    DispatchStatRequests(actorSystem, futures, tables, cluster, database, type, columnTuples, trace);
+    DispatchStatRequests(actorSystem, futures, tables, cluster, database, type, columnTuples, trace, std::move(replayHistograms));
 }
 
 void AddStatRequest(TActorSystem* actorSystem, TVector<NThreading::TFuture<TColumnStatisticsResponse>>& futures, TKikimrTablesData& tables,

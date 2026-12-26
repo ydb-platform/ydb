@@ -37,7 +37,8 @@ TString WriteHistogram(const TEqHeightHistogram& histogram) {
 
 } // namespace
 
-void SaveReplayStatistics(const NYql::TTypeAnnotationContext& types, TReplayColumnStatistics& output) {
+void SaveReplayStatistics(const NYql::TTypeAnnotationContext& types, TReplayColumnStatistics& output,
+                          const TReplayHistograms& histograms) {
     output.SetFormatVersion(TReplayColumnStatistics::V1);
     // New RBO looks up both base and index tables by their full physical names.
     // Preserve the actual inputs, including statistics of candidates that lost.
@@ -60,7 +61,7 @@ void SaveReplayStatistics(const NYql::TTypeAnnotationContext& types, TReplayColu
                 out.SetCountMinSketch(data.data(), data.size());
             }
             if (column.EqWidthHistogramEstimator) {
-                out.SetEqWidthHistogram(column.EqWidthHistogramEstimator->Serialize());
+                out.SetEqWidthHistogram(histograms.at(column.EqWidthHistogramEstimator)->Serialize());
             }
         }
         table.ClearTuples();
@@ -83,7 +84,8 @@ void SaveReplayStatistics(const NYql::TTypeAnnotationContext& types, TReplayColu
     }
 }
 
-void RestoreReplayStatistics(const TReplayColumnStatistics& input, NYql::TTypeAnnotationContext& types) {
+void RestoreReplayStatistics(const TReplayColumnStatistics& input, NYql::TTypeAnnotationContext& types,
+                             TReplayHistograms* histograms) {
     Y_ENSURE(input.GetFormatVersion() == TReplayColumnStatistics::V1,
         "Unsupported replay column statistics version " << input.GetFormatVersion());
     for (const auto& [path, table] : input.GetTables()) {
@@ -109,7 +111,7 @@ void RestoreReplayStatistics(const TReplayColumnStatistics& input, NYql::TTypeAn
                 auto histogram = std::make_shared<TEqWidthHistogram>(data.data(), data.size());
                 Y_ENSURE(histogram->GetNumBuckets() && histogram->GetType() < EHistogramValueType::NotSupported,
                     "Invalid replay histogram");
-                column.EqWidthHistogramEstimator = std::make_shared<TEqWidthHistogramEstimator>(std::move(histogram));
+                column.EqWidthHistogramEstimator = MakeHistogramEstimator(histogram, histograms);
             }
         }
         for (const auto& in : table.GetTuples()) {

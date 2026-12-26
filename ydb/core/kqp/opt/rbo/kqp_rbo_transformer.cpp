@@ -392,6 +392,9 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::DoTransform(TExprNode::TPtr in
 
 IGraphTransformer::TStatus TKqpNewRBOTransformer::RequestStatisticsAndContinue(TExprNode::TPtr input, TExprNode::TPtr& output,
                                                                                TExprContext& ctx) {
+    if (KqpCtx.Config->ReplayOutput && IsSuitableToRequestStatistics() && !ReplayHistograms) {
+        ReplayHistograms = std::make_shared<TReplayHistograms>();
+    }
     if (const auto& replay = KqpCtx.Config->ReplayInput) {
         if (replay->HasColumnStatistics() && IsSuitableToRequestStatistics()) {
             if (KqpCtx.Config->ReplayOutput) {
@@ -400,7 +403,7 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::RequestStatisticsAndContinue(T
                 TakeNotRequested(HistColumnsByTableName, RequestedHistColumns);
                 TakeNotRequested(SimpleColumnsByTableName, RequestedSimpleColumns);
             }
-            RestoreReplayStatistics(replay->GetColumnStatistics(), TypeCtx);
+            RestoreReplayStatistics(replay->GetColumnStatistics(), TypeCtx, ReplayHistograms.get());
         }
     } else if (IsSuitableToRequestStatistics()) {
         // Async request for statistics.
@@ -769,7 +772,7 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::RequestColumnStatistics(TExprC
                    [](const NYql::TColumnStatistics& stats) { return !!stats.CountMinSketch; }, &trace);
     AddStatRequest(ActorSystem, futures, Tables, Cluster, Database, TypeCtx, NStat::EStatType::EQ_WIDTH_HISTOGRAM,
                    TakeNotRequested(HistColumnsByTableName, RequestedHistColumns),
-                   [](const NYql::TColumnStatistics& stats) { return !!stats.EqWidthHistogramEstimator; }, &trace);
+                   [](const NYql::TColumnStatistics& stats) { return !!stats.EqWidthHistogramEstimator; }, &trace, ReplayHistograms);
     AddStatRequest(ActorSystem, futures, Tables, Cluster, Database, TypeCtx, NStat::EStatType::SIMPLE_COLUMN,
                    TakeNotRequested(SimpleColumnsByTableName, RequestedSimpleColumns),
                    [](const NYql::TColumnStatistics& stats) { return stats.HyperLogLog.has_value(); }, &trace);
@@ -856,7 +859,7 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     if (const auto& replay = KqpCtx.Config->ReplayOutput; replay && IsSuitableToRequestStatistics()) {
         auto* stats = replay->MutableColumnStatistics();
         stats->Clear();
-        SaveReplayStatistics(TypeCtx, *stats);
+        SaveReplayStatistics(TypeCtx, *stats, *ReplayHistograms);
         auto& tables = *stats->MutableTables();
         for (const auto& [path, columns] : RequestedCMColumns) {
             for (const auto& column : columns) {

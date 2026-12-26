@@ -337,10 +337,6 @@ class TEqWidthHistogramEstimator {
 public:
     explicit TEqWidthHistogramEstimator(std::shared_ptr<TEqWidthHistogram> histogram);
 
-    TString Serialize() const {
-        return Histogram_->Serialize();
-    }
-
     // all values <= `val`.
     template <typename T>
     ui64 EstimateLessOrEqual(T val) const {

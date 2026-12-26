@@ -376,7 +376,7 @@ void TDriver::Stop(bool wait) {
     auto impl = Impl_;
     impl->DriverScope_->DeferOrRun([impl, wait]() mutable {
         impl->Stop(wait);
-    });
+    }, impl->ResponseQueue_.get(), wait);
 }
 
 TDriverConfig TDriver::GetConfig() const {

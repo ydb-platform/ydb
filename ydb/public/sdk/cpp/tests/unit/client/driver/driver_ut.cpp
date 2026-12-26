@@ -10,6 +10,7 @@
 #include <ydb/public/sdk/cpp/tests/common/fake_trace_provider.h>
 
 #define INCLUDE_YDB_INTERNAL_H
+#include <ydb/public/sdk/cpp/src/client/impl/executor/executor_impl.h>
 #include <ydb/public/sdk/cpp/src/client/impl/internal/grpc_connections/grpc_connections.h>
 #include <ydb/public/sdk/cpp/src/client/impl/internal/sdk_runtime/runtime.h>
 #undef INCLUDE_YDB_INTERNAL_H
@@ -232,6 +233,125 @@ IGfPhGBVwOMnr+uhwtpj4PAOIrlOQD/fBsaRtYuBRdg2
 } // namespace
 
 Y_UNIT_TEST_SUITE(SdkRuntimeTest) {
+    Y_UNIT_TEST(StopExecutorFromOwnWorker) {
+        auto executor = CreateThreadPoolExecutor(1);
+        executor->Start();
+        auto returned = NThreading::NewPromise();
+        executor->Post([executor, returned]() mutable {
+            executor->Stop();
+            returned.SetValue();
+        });
+        UNIT_ASSERT(returned.GetFuture().Wait(TDuration::Seconds(10)));
+        executor->Stop();
+    }
+
+    Y_UNIT_TEST(SharedExecutorStopsOnce) {
+        struct TPool final : TFakeThreadPool {
+            void Stop() noexcept override { ++Stops; }
+            int Stops = 0;
+        };
+        auto pool = std::make_shared<TPool>();
+        auto executor = std::make_shared<TThreadPoolExecutor>(pool, 1, 0);
+        executor->Stop();
+        UNIT_ASSERT_VALUES_EQUAL(pool->Stops, 0);
+        auto config = TDriverConfig().SetEndpoint("localhost:1").SetDiscoveryMode(EDiscoveryMode::Off).SetExecutor(executor);
+        TDriver first(config);
+        TDriver second(config);
+        first.Stop(true);
+        second.Stop(true);
+        UNIT_ASSERT_VALUES_EQUAL(pool->Stops, 1);
+    }
+
+    void CheckStopFromPool(bool external, bool wait) {
+        IExecutor::TPtr executor;
+        if (external) {
+            auto pool = std::make_shared<TThreadPool>();
+            pool->Start(1);
+            executor = std::make_shared<TThreadPoolExecutor>(pool);
+        } else {
+            executor = CreateThreadPoolExecutor(1);
+        }
+        TDriver driver(TDriverConfig().SetEndpoint("localhost:1").SetDiscoveryMode(EDiscoveryMode::Off).SetExecutor(executor));
+        auto connections = CreateInternalInterface(driver);
+        auto context = connections->CreateContext();
+        auto guard = connections->GetCallbackGuardFactory()();
+        UNIT_ASSERT(guard->IsEntered());
+
+        // Keep another callback active until we know whether Stop cancelled the driver before returning.
+        auto cancelledFirst = NThreading::NewPromise<bool>();
+        auto returned = NThreading::NewPromise();
+        context->SubscribeCancel([cancelledFirst]() mutable { cancelledFirst.TrySetValue(true); });
+        executor->Post([driver, wait, cancelledFirst, returned]() mutable {
+            driver.Stop(wait);
+            cancelledFirst.TrySetValue(false);
+            returned.SetValue();
+        });
+        const auto timeout = TDuration::Seconds(10);
+        UNIT_ASSERT(cancelledFirst.GetFuture().GetValue(timeout));
+        context.reset();
+        if (external && wait) {
+            UNIT_ASSERT(!returned.GetFuture().HasValue());
+        } else {
+            UNIT_ASSERT(returned.GetFuture().Wait(timeout));
+        }
+        guard.reset();
+        UNIT_ASSERT(returned.GetFuture().Wait(timeout));
+        driver.Stop(true);
+    }
+
+    Y_UNIT_TEST(StopWaitsFromExternalPool) {
+        CheckStopFromPool(/*external=*/true, /*wait=*/true);
+    }
+
+    Y_UNIT_TEST(StopWithoutWaitCancelsFromExternalPool) {
+        CheckStopFromPool(/*external=*/true, /*wait=*/false);
+    }
+
+    Y_UNIT_TEST(StopFromSharedResponsePool) {
+        CheckStopFromPool(/*external=*/false, /*wait=*/true);
+    }
+
+    Y_UNIT_TEST(StopWithoutWaitCancelsFromOwnedPool) {
+        CheckStopFromPool(/*external=*/false, /*wait=*/false);
+    }
+
+    void CheckCrossPoolShutdown(bool withDrivers) {
+        auto first = CreateThreadPoolExecutor(1);
+        auto second = CreateThreadPoolExecutor(1);
+        first->Start();
+        second->Start();
+        auto start = NThreading::NewPromise();
+        auto release = [&](const IExecutor::TPtr& worker, const IExecutor::TPtr& other) {
+            std::shared_ptr<void> owner = other;
+            if (withDrivers) {
+                owner = std::make_shared<TDriver>(TDriverConfig().SetEndpoint("localhost:1")
+                    .SetDiscoveryMode(EDiscoveryMode::Off).SetExecutor(other));
+            }
+            auto done = NThreading::NewPromise();
+            worker->Post([start, owner = std::move(owner), done]() mutable {
+                start.GetFuture().Wait();
+                owner.reset();
+                done.SetValue();
+            });
+            return done.GetFuture();
+        };
+        auto a = release(first, second);
+        auto b = release(second, first);
+        first.reset();
+        second.reset();
+        start.SetValue();
+        UNIT_ASSERT(a.Wait(TDuration::Seconds(10)));
+        UNIT_ASSERT(b.Wait(TDuration::Seconds(10)));
+    }
+
+    Y_UNIT_TEST(ReleaseDriversOnEachOthersResponsePools) {
+        CheckCrossPoolShutdown(true);
+    }
+
+    Y_UNIT_TEST(ReleaseExecutorsOnEachOthersWorkers) {
+        CheckCrossPoolShutdown(false);
+    }
+
     Y_UNIT_TEST(RuntimeIsProcessSingleton) {
         constexpr size_t ThreadCount = 8;
         std::array<TSdkRuntime*, ThreadCount> runtimes{};

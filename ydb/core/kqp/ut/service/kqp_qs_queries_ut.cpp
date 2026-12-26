@@ -26,6 +26,59 @@ using namespace NYdb::NQuery;
 using namespace fmt::literals;
 
 Y_UNIT_TEST_SUITE(KqpQueryService) {
+    Y_UNIT_TEST(UnsupportedModuleDDL) {
+        auto kikimr = DefaultKikimrRunner();
+        auto db = kikimr.GetQueryClient();
+        for (const auto* sql : {
+                 "CREATE MODULE `/Root/geo` FROM `/Root/packages` WITH (TYPE = 'wasm');",
+                 "CREATE MODULE `/Root/geo` FROM storage.`geo/v3/geo.tar` WITH (TYPE = 'wasm');",
+                 "CREATE OBJECT geo (TYPE MODULE) WITH (type = 'wasm', source_table = 'packages');",
+                 "CREATE OBJECT geo (TYPE MODULE) WITH (type = 'wasm', data_source = 'storage', object_key = 'geo.tar');",
+                 "CREATE OBJECT geo (TYPE MODULE) WITH (type = 'wasm', source_table = '');",
+                 "CREATE OBJECT geo (TYPE MODULE) WITH (type = 'wasm', data_source = '', object_key = 'k');",
+                 "CREATE MODULE geo FROM storage.`` WITH (TYPE = 'wasm');",
+                 "DROP MODULE `/Root/geo`;"}) {
+            const auto result = db.ExecuteQuery(sql, TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(!result.IsSuccess(), sql);
+            UNIT_ASSERT_C(HasIssue(result.GetIssues(), NYql::TIssuesIds::KIKIMR_UNSUPPORTED), result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Unsupported object type");
+        }
+    }
+
+    Y_UNIT_TEST(InvalidModuleSettings) {
+        auto kikimr = DefaultKikimrRunner();
+        auto db = kikimr.GetQueryClient();
+        const auto check = [&](const TString& sql, const TString& message) {
+            const auto result = db.ExecuteQuery(sql, TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(!result.IsSuccess(), sql);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), message);
+        };
+        check("CREATE MODULE geo FROM packages WITH (extra = 'x');", "CREATE MODULE requires TYPE");
+        check("CREATE MODULE geo FROM packages WITH (TYPE = 'lua');", "Unsupported module type");
+        check("CREATE MODULE geo FROM storage.`geo.tar` WITH (TYPE = 'wasm', Extra = 'x');",
+              "Unknown CREATE MODULE setting: extra");
+    }
+
+    Y_UNIT_TEST(InvalidModuleSource) {
+        auto kikimr = DefaultKikimrRunner();
+        auto db = kikimr.GetQueryClient();
+        const auto check = [&](const TString& settings, const TString& message) {
+            const TString sql = TStringBuilder() << "CREATE OBJECT geo (TYPE MODULE) WITH (" << settings << ");";
+            const auto result = db.ExecuteQuery(sql, TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_C(!result.IsSuccess(), sql);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), message);
+        };
+        check("type = 'wasm'", "requires exactly one source");
+        check("type = 'wasm', source_table = 't', data_source = 's', object_key = 'k'", "requires exactly one source");
+        check("type = 'wasm', data_source = 's'", "requires data_source and object_key together");
+        check("type = 'wasm', object_key = 'k'", "requires data_source and object_key together");
+        check("type = 'wasm', source_table = 't', data_source = 's'", "requires data_source and object_key together");
+        check("type = 'wasm', source_table = 't', object_key = 'k'", "requires data_source and object_key together");
+        check("type = 'wasm', source_table", "requires a value for source_table");
+        check("type = 'wasm', data_source, object_key = 'k'", "requires a value for data_source");
+        check("type = 'wasm', data_source = 's', object_key", "requires a value for object_key");
+    }
+
     Y_UNIT_TEST(SessionFromPoolError) {
         auto kikimr = DefaultKikimrRunner();
         auto settings = NYdb::NQuery::TClientSettings().Database("WrongDB");

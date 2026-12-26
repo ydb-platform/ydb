@@ -3935,7 +3935,7 @@ void TKeyValueState::OnEvRequest(TEvKeyValue::TEvRequest::TPtr &ev, const TActor
     ResourceMetrics->Network.Increment(request.ByteSize());
     ResourceMetrics->TryUpdate(ctx);
 
-    bool hasWrites = request.CmdWriteSize() || request.CmdDeleteRangeSize() || request.CmdRenameSize()
+    bool hasWrites = request.CmdWriteSize() || request.CmdPatchSize() || request.CmdDeleteRangeSize() || request.CmdRenameSize()
                   || request.CmdCopyRangeSize() || request.CmdConcatSize() || request.HasCmdSetExecutorFastLogPolicy();
 
     bool hasReads = request.CmdReadSize() || request.CmdReadRangeSize();
@@ -4052,7 +4052,7 @@ bool TKeyValueState::PrepareIntermediate(TEvKeyValue::TEvRequest::TPtr &ev, THol
         intermediate->Stat.RequestType = inOutRequestType;
     }
 
-    ui32 cmdCount = request.CmdWriteSize() + request.CmdDeleteRangeSize() + request.CmdRenameSize()
+    ui32 cmdCount = request.CmdWriteSize() + request.CmdPatchSize() + request.CmdDeleteRangeSize() + request.CmdRenameSize()
             + request.CmdCopyRangeSize() + request.CmdConcatSize();
     intermediate->Commands.reserve(cmdCount);
 

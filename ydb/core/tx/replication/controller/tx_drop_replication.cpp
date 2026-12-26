@@ -109,7 +109,7 @@ public:
             it = Self->SchemaBarriers.erase(it);
         }
 
-        Replication->SetState(TReplication::EState::Removing);
+        Replication->RegisterDropRequest();
         db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::DeferredAlter>(false)

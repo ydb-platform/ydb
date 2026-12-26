@@ -386,7 +386,7 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
     }
 
     {
-        auto table = makeTable("Replications", {"ID", "Path ID", "Database", "State", "Desired state",
+        auto table = makeTable("Replications", {"ID", "Path ID", "Database", "Status", "State", "Desired state",
             "Credentials ready", "Availability period", "Source offset mismatch", "Lag",
             "Targets", "Next target ID", "Committed version", "Deferred alter", "Issue"});
         for (auto id : SortedKeys(Replications)) {
@@ -395,7 +395,7 @@ bool TController::RenderMonitoring(TStringStream& out, ui64 replicationId, ui32 
             }
             const auto& replication = *Replications.at(id);
             auto committed = CommittedVersions.find(id);
-            table.Row(id, replication.GetPathId(), replication.GetDatabase(), replication.GetState(),
+            table.Row(id, replication.GetPathId(), replication.GetDatabase(), replication.GetStatus(), replication.GetState(),
                 replication.GetDesiredState(), replication.IsCredentialsReady(), AvailabilityPeriod(replication.GetConfig()),
                 ReplicationsWithSourceOffsetMismatch.contains(id), Lag(replication.GetLag()), replication.GetTargets().size(),
                 replication.GetNextTargetId(), committed == CommittedVersions.end() ? "unknown" : ToString(committed->second),

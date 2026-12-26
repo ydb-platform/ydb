@@ -32,7 +32,7 @@ void TController::SetReplicationError(TReplication& replication, const TReplicat
     {
         return;
     }
-    replication.SetState(TReplication::EState::Error, TStringBuilder() << "Error in target #" << target.GetId()
+    replication.RegisterError(TStringBuilder() << "Error in target #" << target.GetId()
         << ": " << target.GetIssue());
 }
 

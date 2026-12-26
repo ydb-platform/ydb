@@ -121,7 +121,7 @@ public:
                     : TReplication::EDstState::Ready);
                 const bool deferred = IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid);
                 if (wasAltering && !deferred && Replication->CheckAlterDone()) {
-                    Replication->SetState(Replication->GetDesiredState());
+                    Replication->RegisterAltered();
                 }
             }
 
@@ -156,7 +156,7 @@ public:
                     && (desired == TReplication::EState::Ready || desired == TReplication::EState::Paused)
                     && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())
                 {
-                    Replication->SetState(desired);
+                    Replication->RegisterAltered();
                     db.Table<Schema::Replications>().Key(rid).Update(
                         NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()));
                 }

@@ -26,6 +26,7 @@
 #include <ydb/core/tx/columnshard/test_helper/shard_reader.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_writer.h>
 #include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
+#include <ydb/core/tx/conveyor_composite/service/service.h>
 #include <ydb/core/tx/datashard/datashard.h>
 
 #include <ydb/library/actors/protos/unittests.pb.h>
@@ -38,6 +39,7 @@
 
 #include <arrow/api.h>
 #include <arrow/ipc/reader.h>
+#include <util/generic/scope.h>
 #include <util/string/join.h>
 #include <util/string/printf.h>
 
@@ -3008,12 +3010,19 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
     constexpr ui32 Completed = NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED;
 
     // Only writes without a lock reach the writing buffer.
-    void SendNoTxWrite(TTestBasicRuntime & runtime, const TActorId& sender, const std::pair<ui64, ui64> keys, const bool isBulk) {
+    void SendNoTxWrite(TTestBasicRuntime & runtime, const TActorId& sender, const std::pair<ui64, ui64> keys, const bool isBulk,
+        const TString& database = {}, const TString& pool = {}) {
         auto write = std::make_unique<NEvents::TDataEvents::TEvWrite>(NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
         auto& operation = write->AddOperation(
             NKikimrDataEvents::TEvWrite::TOperation::OPERATION_REPLACE, TTableId(0, TableId, 1), {}, 0, NKikimrDataEvents::FORMAT_ARROW);
         *operation.MutablePayloadSchema() = NArrow::SerializeSchema(*NArrow::MakeArrowSchema(Schema));
         operation.SetIsBulk(isBulk);
+        if (database) {
+            write->Record.SetDatabaseId(database);
+        }
+        if (pool) {
+            write->Record.SetPoolId(pool);
+        }
         NEvWrite::TPayloadWriter<NEvents::TDataEvents::TEvWrite> writer(*write);
         writer.AddDataToPayload(MakeTestBlob(keys, Schema));
         ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, write.release());
@@ -3057,6 +3066,82 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
             Sender = Runtime.AllocateEdgeActor();
         }
     };
+
+    Y_UNIT_TEST(BulkUpsertProcessPerWriteAndPackPerPool) {
+        using namespace NConveyorComposite;
+        // CreateService changes the process-wide flag, while the distributor belongs to this runtime.
+        auto previousProto = NConveyorComposite::NConfig::TConfig::BuildDefaultProto();
+        previousProto.SetEnabled(TServiceOperator::IsEnabled());
+        auto previousConfig = NConveyorComposite::NConfig::TConfig::BuildFromProto(previousProto);
+        UNIT_ASSERT_C(previousConfig.IsSuccess(), previousConfig.GetErrorMessage());
+        Y_DEFER {
+            TServiceOperator::Register(previousConfig.GetResult());
+        };
+
+        TFlushCounter test;
+        auto& runtime = test.Runtime;
+        runtime.GetAppData().FeatureFlags.SetEnableCompositeConveyorScheduling(false);
+        auto proto = NConveyorComposite::NConfig::TConfig::BuildDefaultProto();
+        proto.SetEnabled(true);
+        for (auto& pool : *proto.MutableWorkerPools()) {
+            pool.SetWorkersCount(1);
+            pool.ClearDefaultFractionOfThreadsCount();
+        }
+        auto config = NConveyorComposite::NConfig::TConfig::BuildFromProto(proto);
+        UNIT_ASSERT_C(config.IsSuccess(), config.GetErrorMessage());
+        const auto distributor =
+            runtime.Register(NConveyorComposite::CreateService(config.DetachResult(), MakeIntrusive<NMonitoring::TDynamicCounters>()));
+        runtime.RegisterService(TServiceOperator::MakeServiceId(runtime.GetNodeId(0)), distributor);
+        runtime.EnableScheduleForActor(distributor, true);
+
+        THashMap<ui64, TString> active;
+        THashSet<ui64> processIds;
+        THashMap<TString, ui32> packs;
+        auto registrations = runtime.AddObserver<TEvExecution::TEvRegisterProcess>([&](auto& ev) {
+            const auto& process = *ev->Get();
+            UNIT_ASSERT(process.GetCategory() == ESpecialTaskCategory::Insert);
+            UNIT_ASSERT(process.GetSchedulerPool());
+            UNIT_ASSERT_VALUES_EQUAL(process.GetTxId(), 0);
+            UNIT_ASSERT(process.GetInternalProcessId() && processIds.insert(process.GetInternalProcessId()).second);
+            const auto& pool = *process.GetSchedulerPool();
+            const TString poolKey = pool.DatabaseId + "/" + pool.PoolId;
+            UNIT_ASSERT_VALUES_EQUAL(process.GetScopeId(), "BulkUpsert/" + poolKey);
+            UNIT_ASSERT_VALUES_EQUAL(process.GetCPULimits().GetCPUGroupThreadsLimitDef(0), 1000);
+            UNIT_ASSERT(active.emplace(process.GetInternalProcessId(), poolKey).second);
+        });
+        auto tasks = runtime.AddObserver<TEvExecution::TEvNewTask>([&](auto& ev) {
+            const auto& task = *ev->Get();
+            if (task.GetCategory() != ESpecialTaskCategory::Insert) {
+                return;
+            }
+            const auto id = task.GetInternalProcessId();
+            UNIT_ASSERT(!id || active.contains(id));
+            if (task.GetTask()->GetTaskClassIdentifier() == "Write::ConstructBlobs::PackSlices") {
+                ++packs[id ? active.at(id) : TString{}];
+            }
+        });
+        auto removals = runtime.AddObserver<TEvExecution::TEvUnregisterProcess>([&](auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(active.erase(ev->Get()->GetInternalProcessId()), 1);
+        });
+        SendNoTxWrite(runtime, test.Sender, { 0, 100 }, true, "db", "A");
+        SendNoTxWrite(runtime, test.Sender, { 100, 200 }, true, "db", "B");
+        SendNoTxWrite(runtime, test.Sender, { 200, 300 }, true, "db", "A");
+        SendNoTxWrite(runtime, test.Sender, { 300, 400 }, true, "other", "A");
+        SendNoTxWrite(runtime, test.Sender, { 400, 500 }, true);
+        SendNoTxWrite(runtime, test.Sender, { 500, 600 }, true, "", "A");
+        SendNoTxWrite(runtime, test.Sender, { 600, 700 }, true, "db", "");
+        for (ui32 i = 0; i < 7; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(runtime, TTestTxConfig::TxTablet0), Completed);
+        }
+        runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(test.Flushes, 1);
+        UNIT_ASSERT_VALUES_EQUAL(processIds.size(), 4);
+        UNIT_ASSERT(active.empty());
+        UNIT_ASSERT_VALUES_EQUAL(packs.size(), 4);
+        for (const auto* pool : { "db/A", "db/B", "other/A", "" }) {
+            UNIT_ASSERT_VALUES_EQUAL(packs.at(pool), 1);
+        }
+    }
 
     Y_UNIT_TEST(IdleShardDoesNotFlush) {
         TFlushCounter test;

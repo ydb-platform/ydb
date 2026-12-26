@@ -3,6 +3,7 @@
 #include <ydb/core/tx/columnshard/counters/columnshard.h>
 #include <ydb/core/tx/columnshard/counters/splitter.h>
 #include <ydb/core/tx/columnshard/engines/scheme/versions/abstract_scheme.h>
+#include <ydb/core/tx/conveyor_composite/usage/common.h>
 
 namespace NKikimr::NOlap {
 
@@ -52,9 +53,16 @@ private:
     YDB_READONLY(bool, NoTxWrite, false);
     YDB_READONLY(bool, IsBulk, false);
     YDB_READONLY(bool, PassWriteGate, false);
+    YDB_READONLY_DEF(std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>, SchedulerPool);
+    std::shared_ptr<NConveyorComposite::TProcessGuard> ProcessGuard;
+
+    void StartInsertProcess();
 
 public:
+    void SendTaskToExecute(const std::shared_ptr<NConveyor::ITask>& task) const;
+
     void MergeFrom(const TWritingContext& newContext) {
+        YDB_LOG_VERIFY(SchedulerPool == newContext.SchedulerPool);
         YDB_LOG_VERIFY(TabletId == newContext.TabletId);
         YDB_LOG_VERIFY(TabletActorId == newContext.TabletActorId);
         YDB_LOG_VERIFY(ActualSchema->GetVersion() == newContext.ActualSchema->GetVersion());
@@ -79,7 +87,8 @@ public:
         const std::shared_ptr<IStoragesManager>& operators, const std::shared_ptr<NColumnShard::TSplitterCounters>& splitterCounters,
         const std::shared_ptr<NColumnShard::TWriteCounters>& writingCounters, const TSnapshot& applyToSnapshot, const ui64 lockId,
         const std::optional<NKikimrDataEvents::ELockMode>& lockMode, const std::shared_ptr<TActivityChecker>& activityChecker,
-        const bool noTxWrite, const NActors::TActorId& bufferizationPortionsActorId, const bool isBulk, const bool passWriteGate)
+        const bool noTxWrite, const NActors::TActorId& bufferizationPortionsActorId, const bool isBulk, const bool passWriteGate,
+        const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>& schedulerPool = std::nullopt)
         : TabletId(tabletId)
         , BufferizationPortionsActorId(bufferizationPortionsActorId)
         , TabletActorId(tabletActorId)
@@ -94,8 +103,12 @@ public:
         , NoTxWrite(noTxWrite)
         , IsBulk(isBulk)
         , PassWriteGate(passWriteGate)
+        , SchedulerPool(schedulerPool)
     {
         YDB_LOG_VERIFY(ActivityChecker);
+        if (SchedulerPool) {
+            StartInsertProcess();
+        }
     }
 };
 }   // namespace NKikimr::NOlap

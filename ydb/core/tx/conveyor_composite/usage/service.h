@@ -50,6 +50,13 @@ public:
 
 class TInsertServiceOperator {
 public:
+    static TProcessGuard StartProcess(
+        ui64 lockId, const NKqp::NScheduler::NHdrf::TFullPoolId& schedulerPool) {
+        const TString scopeId = "BulkUpsert/" + schedulerPool.DatabaseId + "/" + schedulerPool.PoolId;
+        // Match the DEFAULT scope's in-flight limit independently for each resource pool.
+        return TServiceOperator::StartProcess(ESpecialTaskCategory::Insert, scopeId, lockId, TCPULimitsConfig(1000), /*txId=*/0, schedulerPool);
+    }
+
     static bool SendTaskToExecute(const std::shared_ptr<ITask>& task) {
         return TServiceOperator::SendTaskToExecute(task, ESpecialTaskCategory::Insert, 0);
     }

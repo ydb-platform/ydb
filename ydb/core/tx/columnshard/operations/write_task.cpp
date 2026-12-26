@@ -64,7 +64,7 @@ bool TWriteTask::Execute(TColumnShard* owner, const TActorContext& ctx) const {
     NOlap::TWritingContext wContext(owner->TabletID(), owner->SelfId(), Schema, owner->StoragesManager,
         owner->Counters.GetIndexationCounters().SplitterCounters, owner->Counters.GetCSCounters().WritingCounters, applyToMvccSnapshot, LockId,
         LockMode, writeOperation->GetActivityChecker(), Behaviour == EOperationBehaviour::NoTxWrite, owner->BufferizationPortionsWriteActorId,
-        IsBulk, !index.AreAllPortionsLoaded(PathId.GetInternalPathId()));
+        IsBulk, !index.AreAllPortionsLoaded(PathId.GetInternalPathId()), SchedulerPool);
     // We don't need to split here portions by the last level
     // ArrowData->SetSeparationPoints(owner->GetIndexAs<NOlap::TColumnEngineForLogs>().GetGranulePtrVerified(PathId.InternalPathId)->GetBucketPositions());
     writeOperation->Start(*owner, ArrowData, SourceId, wContext, Orbit, TxId, ReceivedAt);

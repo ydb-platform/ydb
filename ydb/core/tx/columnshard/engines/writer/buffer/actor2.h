@@ -20,24 +20,28 @@ private:
     const ui64 SchemaVersion;
     const NEvWrite::EModificationType ModificationType;
     const bool IsBulk;
+    const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId> SchedulerPool;
 
 public:
-    TAggregationId(const TInternalPathId pathId, const ui64 schemaVersion, const NEvWrite::EModificationType mType, bool isBulk)
+    TAggregationId(const TInternalPathId pathId, const ui64 schemaVersion, const NEvWrite::EModificationType mType, bool isBulk,
+        const std::optional<NKqp::NScheduler::NHdrf::TFullPoolId>& schedulerPool)
         : PathId(pathId)
         , SchemaVersion(schemaVersion)
         , ModificationType(mType)
         , IsBulk(isBulk)
+        , SchedulerPool(schedulerPool)
     {
     }
 
     bool operator==(const TAggregationId& item) const {
         return PathId == item.PathId && SchemaVersion == item.SchemaVersion && ModificationType == item.ModificationType &&
-               IsBulk == item.IsBulk;
+               IsBulk == item.IsBulk && SchedulerPool == item.SchedulerPool;
     }
 
     explicit operator size_t() const {
-        return CombineHashes<ui64>(
+        const ui64 hash = CombineHashes<ui64>(
             CombineHashes<ui64>(CombineHashes<ui64>(PathId.GetRawValue(), SchemaVersion), (ui64)ModificationType), ui64(IsBulk));
+        return SchedulerPool ? CombineHashes<ui64>(hash, THash<NKqp::NScheduler::NHdrf::TFullPoolId>{}(*SchedulerPool)) : hash;
     }
 };
 
@@ -88,7 +92,7 @@ public:
     TActor(ui64 tabletId, const TActorId& parent);
     ~TActor() = default;
 
-    void Handle(TEvAddInsertedDataToBuffer::TPtr& ev);
+    void Handle(TEvAddInsertedDataToBuffer::TPtr ev);
     void Handle(TEvFlushBuffer::TPtr& ev);
     void Bootstrap();
 

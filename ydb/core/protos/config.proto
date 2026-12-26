@@ -932,6 +932,9 @@ message TCompositeConveyorConfig {
     optional bool Enabled = 1 [default = true];
     repeated TWorkersPool WorkerPools = 2;
     repeated TCategory Categories = 3;
+    // Number of BulkUpsert processes assigned to one scheduler query per resource pool on a node.
+    // Zero shares one query while the pool is active. One gives each process its own query.
+    optional uint64 BulkUpsertProcessesPerQuery = 4 [default = 0];
 }
 
 message TPrioritiesQueueConfig {

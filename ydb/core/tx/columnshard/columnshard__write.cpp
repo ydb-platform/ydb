@@ -15,7 +15,6 @@
 #include <ydb/core/tx/columnshard/operations/write_task.h>
 #include <ydb/core/tx/columnshard/tracing/probes.h>
 #include <ydb/core/tx/columnshard/tracing/write_orbit.h>
-#include <ydb/core/tx/conveyor_composite/usage/service.h>
 #include <ydb/core/tx/data_events/events.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
@@ -632,8 +631,13 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
     trackStart(rawPathId, arrowData->GetSize(), modificationType, isBulk);
     LWTRACK(WriteEnqueued, *orbit, rawPathId, TabletID(), record.GetTxId(), cookie, TMonotonic::Now() - receivedAt);
 
-    GetWriteGate().AddToWriteQueue(TWriteTask(arrowData, schema, source, granuleShardingVersionId, pathId, cookie, mvccSnapshot, lockId,
-        lockNodeId, lockMode, *mType, behaviour, writeTimeout, record.GetTxId(), isBulk, std::move(orbit), receivedAt));
+    std::optional<NKqp::NScheduler::NHdrf::TFullPoolId> schedulerPool;
+    if (isBulk && behaviour == EOperationBehaviour::NoTxWrite && !record.GetDatabaseId().empty() && !record.GetPoolId().empty()) {
+        schedulerPool.emplace(record.GetDatabaseId(), record.GetPoolId());
+    }
+    GetWriteGate().AddToWriteQueue(
+        TWriteTask(arrowData, schema, source, granuleShardingVersionId, pathId, cookie, mvccSnapshot, lockId, lockNodeId, lockMode, *mType,
+            behaviour, writeTimeout, record.GetTxId(), isBulk, std::move(orbit), receivedAt, std::move(schedulerPool)));
     DrainWriteQueue(ctx);
 }
 
@@ -684,10 +688,10 @@ void TColumnShard::FinishFailedWrite(const TWriteOperation& operation) {
     }
 }
 
-void TColumnShard::Handle(NOlap::TEvPassWriteGate::TPtr& ev, const TActorContext& ctx) {
+void TColumnShard::Handle(NOlap::TEvPassWriteGate::TPtr ev, const TActorContext& ctx) {
     switch (GetWriteGate().PassPreparedBatch(ev, ctx)) {
         case TWriteGate::EBatchDecision::Pass:
-            NConveyorComposite::TInsertServiceOperator::SendTaskToExecute(std::make_shared<NOlap::TStartWritingPreparedBatchTask>(
+            ev->Get()->GetContext().SendTaskToExecute(std::make_shared<NOlap::TStartWritingPreparedBatchTask>(
                 std::move(ev->Get()->MutableWriteData()), ev->Get()->GetBatch(), ev->Get()->GetContext()));
             return;
         case TWriteGate::EBatchDecision::Hold:

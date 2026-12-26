@@ -10,9 +10,13 @@ struct TWorkloadManagerContext {
     TString DatabaseId;
     TString PoolId;
 
+    bool HasShardPool() const {
+        return !PoolId.empty() && PoolId != NResourcePool::DEFAULT_POOL_ID;
+    }
+
     template <typename TRecord>
     void ApplyToShardRequest(TRecord& record) const {
-        if (!PoolId.empty() && PoolId != NResourcePool::DEFAULT_POOL_ID) {
+        if (HasShardPool()) {
             record.SetDatabaseId(DatabaseId);
             record.SetPoolId(PoolId);
         }

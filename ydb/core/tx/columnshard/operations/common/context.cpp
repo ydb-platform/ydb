@@ -1,3 +1,21 @@
 #include "context.h"
 
-namespace NKikimr::NOlap {}   // namespace NKikimr::NOlap
+#include <ydb/core/tx/conveyor_composite/usage/service.h>
+
+namespace NKikimr::NOlap {
+
+void TWritingContext::StartInsertProcess() {
+    YDB_LOG_VERIFY(IsBulk && NoTxWrite && LockId);
+    ProcessGuard =
+        std::make_shared<NConveyorComposite::TProcessGuard>(NConveyorComposite::TInsertServiceOperator::StartProcess(LockId, *SchedulerPool));
+}
+
+void TWritingContext::SendTaskToExecute(const std::shared_ptr<NConveyor::ITask>& task) const {
+    if (ProcessGuard) {
+        ProcessGuard->SendTaskToExecute(task);
+    } else {
+        NConveyorComposite::TInsertServiceOperator::SendTaskToExecute(task);
+    }
+}
+
+}   // namespace NKikimr::NOlap

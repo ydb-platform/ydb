@@ -1,3 +1,4 @@
+#include <ydb/core/formats/arrow/accessor/plain/constructor.h>
 #include <ydb/core/formats/arrow/serializer/abstract.h>
 #include <ydb/core/tx/columnshard/blobs_action/counters/storage.h>
 #include <ydb/core/tx/columnshard/blobs_reader/task.h>
@@ -56,17 +57,32 @@ struct TFixture {
     TString Blob;
     NKikimrArrowAccessorProto::TSubColumnsAccessorData Metadata;
     NArrow::NAccessor::TSubColumnsAccessorData::TPathNames Names;
+    const ui32 Cookie;
+
+    explicit TFixture(ui32 cookie = 0)
+        : Cookie(cookie)
+    {
+    }
 
     template <class TProto>
-    TPayload Append(const TProto& header, ui32 bodySize) {
+    TPayload Append(const TProto& header, const TString& body) {
         const TString proto = header.SerializeAsString();
-        TPayload result{ static_cast<ui32>(Blob.size()), static_cast<ui32>(proto.size()), bodySize };
+        TPayload result{ static_cast<ui32>(Blob.size()), static_cast<ui32>(proto.size()), static_cast<ui32>(body.size()) };
         for (ui32 i = 0; i < 4; ++i) {
             Blob.append(1, static_cast<char>(proto.size() >> (i * 8)));
         }
         Blob += proto;
-        Blob += TString(bodySize, 'x');
+        Blob += body;
         return result;
+    }
+
+    TPayload AddKey(const TString& name, const NKikimrArrowAccessorProto::TSubColumnPayloadHeader& header, const TString& body) {
+        const auto payload = Append(header, body);
+        auto* key = Metadata.AddKeySubColumns();
+        key->SetGlobalPathId(Names.KeyPaths.size() + 1);
+        key->SetSize(4 + payload.HeaderSize + payload.BodySize);
+        Names.KeyPaths.emplace_back(std::make_shared<const TString>(name));
+        return payload;
     }
 
     TPayload AddKey(const TString& name, ui32 count, bool dictionary = false) {
@@ -80,12 +96,26 @@ struct TFixture {
         } else {
             header.MutablePlain();
         }
-        const auto payload = Append(header, 37);
-        auto* key = Metadata.AddKeySubColumns();
-        key->SetGlobalPathId(Names.KeyPaths.size() + 1);
-        key->SetSize(4 + payload.HeaderSize + payload.BodySize);
-        Names.KeyPaths.emplace_back(std::make_shared<const TString>(name));
-        return payload;
+        return AddKey(name, header, TString(37, 'x'));
+    }
+
+    TPayload AddPlainJsonKey(const TString& name, const std::vector<std::pair<ui32, TString>>& values) {
+        NArrow::NAccessor::TTrivialArray::TPlainBuilder<arrow::BinaryType> builder;
+        ui32 rawBytes = 0;
+        for (const auto& [row, json] : values) {
+            auto encoded = NBinaryJson::SerializeToBinaryJson(json);
+            const auto* value = std::get_if<NBinaryJson::TBinaryJson>(&encoded);
+            UNIT_ASSERT(value);
+            builder.AddRecord(row, std::string_view(value->data(), value->size()));
+            rawBytes += value->size();
+        }
+        NKikimrArrowAccessorProto::TSubColumnPayloadHeader header;
+        header.SetValueType(0);
+        header.SetRecordsCount(values.size());
+        header.SetRawBytes(rawBytes);
+        header.MutablePlain();
+        const auto body = NArrow::NAccessor::NPlain::TConstructor().SerializeToBlobAndMeta(builder.Finish(3), Context());
+        return AddKey(name, header, body.Blob);
     }
 
     TPayload AddOthers(const TString& name) {
@@ -97,20 +127,44 @@ struct TFixture {
         header.AddPathStats()->SetRecordsCount(1);
         Metadata.AddOtherSubColumns()->SetGlobalPathId(100);
         Names.OtherPaths.emplace_back(std::make_shared<const TString>(name));
-        return Append(header, 41);
+        return Append(header, TString(41, 'x'));
     }
 
     TBlobRange FullRange() const {
-        const TLogoBlobID id(72075186224040201, 1, 1, 0, 1000 + Blob.size(), 0);
+        const TLogoBlobID id(72075186224040201, 1, 1, 0, 1000 + Blob.size(), Cookie);
         return TBlobRange(TUnifiedBlobId(Max<ui32>(), id), 1000, Blob.size());
+    }
+
+    NArrow::NAccessor::TChunkConstructionData Context(std::shared_ptr<NArrow::NAccessor::IAdditionalAccessorData> metadata = nullptr) const {
+        return NArrow::NAccessor::TChunkConstructionData(
+            3, nullptr, arrow::binary(), NArrow::NSerialization::TSerializerContainer::GetDefaultSerializer(), std::nullopt, metadata);
     }
 
     TColumnChunkRestoreInfo Restore() {
         Metadata.SetDictionaryId(7);
         auto metadata = std::make_shared<NArrow::NAccessor::TSubColumnsAccessorData>(Metadata)->WithPathNames(Names);
-        NArrow::NAccessor::TChunkConstructionData context(
-            3, nullptr, arrow::binary(), NArrow::NSerialization::TSerializerContainer::GetDefaultSerializer(), std::nullopt, metadata);
-        return TColumnChunkRestoreInfo(FullRange(), context, NSubColumns::TSettings());
+        return TColumnChunkRestoreInfo(FullRange(), Context(metadata), NSubColumns::TSettings());
+    }
+
+    TColumnChunkRestoreInfo RestoreLegacy(bool dictionary) {
+        Blob = TString(137, 'x');
+        auto stats = NSubColumns::TDictStats::MakeBuilder();
+        stats.Add(TString(R"("x")"), 3, 3,
+            dictionary ? NArrow::NAccessor::IChunkedArray::EType::Dictionary : NArrow::NAccessor::IChunkedArray::EType::Array,
+            NSubColumns::EValueType::BinaryJson);
+        NKikimrArrowAccessorProto::TSubColumnsAccessor proto;
+        auto* key = proto.AddKeyColumns();
+        key->SetSize(37);
+        if (dictionary) {
+            auto* metadata = key->MutableAdditionalAccessorData()->MutableDictionaryAccessorData();
+            metadata->SetDictionaryBlobSize(11);
+            metadata->SetPositionsBlobSize(26);
+        }
+        NSubColumns::TSubColumnsHeader header(stats.Finish(), NSubColumns::TDictStats::BuildEmpty(), std::move(proto), 100);
+        TColumnChunkRestoreInfo result(FullRange(), Context(), NSubColumns::TSettings());
+        result.InitPartialReader(
+            std::make_shared<NArrow::NAccessor::TSubColumnsPartialArray>(std::move(header), 3, arrow::binary(), NSubColumns::TSettings()));
+        return result;
     }
 
     TBlobRange Range(ui32 offset, ui32 size) const {
@@ -120,6 +174,9 @@ struct TFixture {
     TReadBlobs Reply(const std::shared_ptr<TTestReadingAction>& action) const {
         TReadBlobs result;
         for (const auto& range : action->InspectRanges()) {
+            if (range.GetBlobId() != FullRange().GetBlobId()) {
+                continue;
+            }
             UNIT_ASSERT(range.Offset >= FullRange().Offset);
             UNIT_ASSERT(static_cast<ui64>(range.Offset) + range.Size <= static_cast<ui64>(FullRange().Offset) + Blob.size());
             result.Add("test", range, Blob.substr(range.Offset - FullRange().Offset, range.Size));
@@ -151,12 +208,32 @@ struct TFixture {
         UNIT_ASSERT(restore.GetChunks().empty());
         UNIT_ASSERT(!restore.GetOthersReadData());
     }
+
+    void ReadBody(TColumnChunkRestoreInfo& restore, const std::shared_ptr<TTestReadingAction>& action) const {
+        auto blobs = Reply(action);
+        for (auto& [_, chunk] : restore.MutableChunks()) {
+            chunk.SetBlobData(blobs.ExtractVerified("test", *chunk.GetBlobRangeOptional()));
+        }
+        const NColumnShard::TSubColumnCounters counters{ NColumnShard::TCommonCountersOwner("sub_columns_fetching") };
+        const auto status = restore.RestoreV2Bodies(counters);
+        UNIT_ASSERT_C(status.IsSuccess(), status.GetErrorMessage());
+        UNIT_ASSERT(blobs.IsEmpty());
+        UNIT_ASSERT(restore.GetChunks().empty());
+        UNIT_ASSERT(!restore.GetReadingInitialized());
+    }
 };
 
 NSubColumns::TParsedJsonPath Parse(TStringBuf path) {
     auto parsed = NSubColumns::ParseJsonPath(path);
     UNIT_ASSERT_C(parsed.IsSuccess(), parsed.GetErrorMessage());
     return parsed.DetachResult();
+}
+
+void CheckRanges(const std::shared_ptr<TTestReadingAction>& action, const std::initializer_list<TBlobRange>& ranges) {
+    UNIT_ASSERT_VALUES_EQUAL(action->GetExpectedBlobsCount(), ranges.size());
+    for (const auto& range : ranges) {
+        UNIT_ASSERT(action->InspectRanges().contains(range));
+    }
 }
 
 }   // namespace
@@ -272,6 +349,142 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         UNIT_ASSERT_VALUES_EQUAL(original->GetRecordsCount(), 3);
         UNIT_ASSERT_VALUES_EQUAL(original->GetNullsCount(), 2);
         UNIT_ASSERT(partial->HasSubColumnData(R"("a"."b")"));
+    }
+
+    Y_UNIT_TEST(PlannerWaitsForEveryHeaderAndLateAncestorBeforeChoosingRowMode) {
+        TFixture first(1);
+        TFixture second(2);
+        const auto dictionary = first.AddKey(R"("a"."b")", 3, true);
+        const auto empty = second.AddKey(R"("a"."b")", 0);
+        const auto others = second.AddOthers(R"("a")");
+        std::vector<TColumnChunkRestoreInfo> chunks{ first.Restore(), second.Restore() };
+        for (auto& chunk : chunks) {
+            UNIT_ASSERT(chunk.InitMetadataReader().IsSuccess());
+        }
+        TSubColumnsReadPlanner planner(true);
+        const std::vector<TString> names{ R"("a"."b")" };
+        const std::vector paths{ Parse("$.a.b") };
+        auto prefixes = std::make_shared<TTestReadingAction>();
+        planner.InitNextReading(chunks, prefixes, names, paths);
+        CheckRanges(prefixes, { first.Range(dictionary.Offset, 4), second.Range(empty.Offset, 4) });
+        auto protos = std::make_shared<TTestReadingAction>();
+        auto firstPrefix = first.Reply(prefixes);
+        auto secondPrefix = second.Reply(prefixes);
+        UNIT_ASSERT(chunks[0].ReadPayloadHeaders(protos, "test", firstPrefix).IsSuccess());
+        UNIT_ASSERT(chunks[1].ReadPayloadHeaders(protos, "test", secondPrefix).IsSuccess());
+        CheckRanges(protos, { first.Range(dictionary.Offset + 4, dictionary.HeaderSize), second.Range(empty.Offset + 4, empty.HeaderSize) });
+        auto firstProto = first.Reply(protos);
+        auto next = std::make_shared<TTestReadingAction>();
+        UNIT_ASSERT(chunks[0].ReadPayloadHeaders(next, "test", firstProto).IsSuccess());
+        planner.InitNextReading(chunks, next, names, paths);
+        UNIT_ASSERT_VALUES_EQUAL(next->GetExpectedBlobsCount(), 0);
+        UNIT_ASSERT(chunks[0].GetChunks().empty());
+        auto secondProto = second.Reply(protos);
+        UNIT_ASSERT(chunks[1].ReadPayloadHeaders(next, "test", secondProto).IsSuccess());
+        planner.InitNextReading(chunks, next, names, paths);
+        second.ReadHeader(chunks[1], next, others);
+        auto bodies = std::make_shared<TTestReadingAction>();
+        planner.InitNextReading(chunks, bodies, names, paths);
+        UNIT_ASSERT(!planner.IsDictionaryOnly());
+        CheckRanges(bodies, { first.Range(dictionary.Offset + 4 + dictionary.HeaderSize, dictionary.BodySize),
+                                second.Range(others.Offset + 4 + others.HeaderSize, others.BodySize) });
+        UNIT_ASSERT(!chunks[0].GetChunks().at(0).GetDictionaryOnly());
+        UNIT_ASSERT(chunks[1].GetOthersReadData());
+        auto repeated = std::make_shared<TTestReadingAction>();
+        planner.InitNextReading(chunks, repeated, names, paths);
+        UNIT_ASSERT_VALUES_EQUAL(repeated->GetExpectedBlobsCount(), 0);
+    }
+
+    Y_UNIT_TEST(PlannerUsesOneModeForLegacyAndV2Chunks) {
+        for (const bool legacyDictionary : { true, false }) {
+            TFixture modern(11);
+            TFixture legacy(12);
+            const auto payload = modern.AddKey(R"("x")", 3, true);
+            std::vector<TColumnChunkRestoreInfo> chunks{ modern.Restore(), legacy.RestoreLegacy(legacyDictionary) };
+            UNIT_ASSERT(chunks[0].InitMetadataReader().IsSuccess());
+            TSubColumnsReadPlanner planner(true);
+            const std::vector<TString> names{ R"("x")" };
+            const std::vector paths{ Parse("$.x") };
+            auto headers = std::make_shared<TTestReadingAction>();
+            planner.InitNextReading(chunks, headers, names, paths);
+            modern.ReadHeader(chunks[0], headers, payload);
+            UNIT_ASSERT(chunks[1].GetChunks().empty());
+            auto bodies = std::make_shared<TTestReadingAction>();
+            planner.InitNextReading(chunks, bodies, names, paths);
+            UNIT_ASSERT_VALUES_EQUAL(planner.IsDictionaryOnly(), legacyDictionary);
+            const ui32 size = legacyDictionary ? 11 : 37;
+            CheckRanges(bodies, { modern.Range(payload.Offset + 4 + payload.HeaderSize, size), legacy.Range(100, size) });
+            for (const auto& chunk : chunks) {
+                UNIT_ASSERT_VALUES_EQUAL(chunk.GetChunks().at(0).GetDictionaryOnly(), legacyDictionary);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(PlannerCompletesMissingAndSkippedChunksWithoutRequests) {
+        TFixture fixture(21);
+        fixture.AddKey(R"("other")", 3);
+        std::vector<TColumnChunkRestoreInfo> chunks{ fixture.Restore(),
+            TColumnChunkRestoreInfo::BuildEmpty(fixture.Context(), NSubColumns::TSettings()) };
+        UNIT_ASSERT(chunks[0].InitMetadataReader().IsSuccess());
+        TSubColumnsReadPlanner planner(true);
+        for (ui32 i = 0; i < 2; ++i) {
+            auto action = std::make_shared<TTestReadingAction>();
+            planner.InitNextReading(chunks, action, { R"("missing")" }, { Parse("$.missing") });
+            UNIT_ASSERT_VALUES_EQUAL(action->GetExpectedBlobsCount(), 0);
+            UNIT_ASSERT(!planner.IsDictionaryOnly());
+            UNIT_ASSERT(chunks[0].GetReadingInitialized());
+            for (const auto& chunk : chunks) {
+                UNIT_ASSERT(!chunk.HasPendingHeaders());
+                UNIT_ASSERT(chunk.GetChunks().empty());
+            }
+        }
+    }
+
+    Y_UNIT_TEST(FilteredContinuationReadsAncestorBodyUsingOriginalRows) {
+        TFixture fixture(31);
+        const auto ancestor = fixture.AddPlainJsonKey(R"("a")", { { 0, R"({"b":10})" }, { 1, R"({"b":20})" }, { 2, R"({"b":30})" } });
+        const auto descendant = fixture.AddPlainJsonKey(R"("a"."b")", { { 0, "1" } });
+        const std::vector<TString> names{ R"("a"."b")" };
+        const std::vector paths{ Parse("$.a.b") };
+        auto initial = fixture.Restore();
+        UNIT_ASSERT(initial.InitMetadataReader().IsSuccess());
+        auto headers = std::make_shared<TTestReadingAction>();
+        initial.InitHeaderReading(headers, paths);
+        fixture.ReadHeader(initial, headers, descendant);
+        auto firstBody = std::make_shared<TTestReadingAction>();
+        initial.InitReading(firstBody, names, paths, false);
+        fixture.ReadBody(initial, firstBody);
+
+        auto filter = std::make_shared<NArrow::TColumnFilter>(NArrow::TColumnFilter::BuildAllowFilter());
+        filter->Add(false, 1);
+        filter->Add(true, 2);
+        auto filtered = filter->Apply(initial.GetPartialArray());
+        std::vector<TColumnChunkRestoreInfo> chunks{ fixture.Restore() };
+        chunks[0].InitPartialReader(filtered);
+        chunks[0].SetBodyFilter(filter);
+        TSubColumnsReadPlanner planner(true);
+        planner.DisableDictionaryOnly();
+        auto nextHeader = std::make_shared<TTestReadingAction>();
+        planner.InitNextReading(chunks, nextHeader, names, paths);
+        fixture.ReadHeader(chunks[0], nextHeader, ancestor);
+        auto nextBody = std::make_shared<TTestReadingAction>();
+        planner.InitNextReading(chunks, nextBody, names, paths);
+        fixture.CheckRange(nextBody, ancestor.Offset + 4 + ancestor.HeaderSize, ancestor.BodySize);
+        fixture.ReadBody(chunks[0], nextBody);
+        UNIT_ASSERT_VALUES_EQUAL(chunks[0].GetRecordsCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(chunks[0].GetPartialArray()->GetRecordsCount(), 2);
+        auto accessor = chunks[0].GetPartialArray()->GetPathAccessor(paths[0], 2);
+        UNIT_ASSERT_C(accessor.IsSuccess(), accessor.GetErrorMessage());
+        std::vector<TString> values;
+        accessor.GetResult()->VisitValues([&](const std::optional<TStringBuf>& value) {
+            UNIT_ASSERT(value);
+            values.emplace_back(*value);
+        });
+        UNIT_ASSERT_VALUES_EQUAL(values, (std::vector<TString>{ "20", "30" }));
+        auto complete = std::make_shared<TTestReadingAction>();
+        planner.InitNextReading(chunks, complete, names, paths);
+        UNIT_ASSERT_VALUES_EQUAL(complete->GetExpectedBlobsCount(), 0);
+        UNIT_ASSERT(!planner.IsDictionaryOnly());
     }
 }
 

@@ -9,6 +9,7 @@
 #include <ydb/core/formats/arrow/accessor/sub_columns/constructor.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/dense_encoding/constructors.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/partial.h>
+#include <ydb/core/tx/columnshard/counters/sub_columns.h>
 #include <ydb/core/tx/columnshard/engines/reader/tracing/data_source_probes.h>
 
 #include <ydb/library/actors/core/log.h>
@@ -89,7 +90,7 @@ public:
         const std::shared_ptr<IBlobsReadingAction>& reading, const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths);
     TConclusion<ui64> ReadPayloadHeaders(
         const std::shared_ptr<IBlobsReadingAction>& reading, const TString& storageId, NBlobOperations::NRead::TCompositeReadBlobs& blobs);
-    TConclusionStatus RestoreV2Bodies(const IDataSource& source);
+    TConclusionStatus RestoreV2Bodies(const NColumnShard::TSubColumnCounters& counters);
 
     bool IsSubColumnsV2() const {
         return PartialArray && PartialArray->IsSubColumnsV2();
@@ -387,6 +388,38 @@ public:
     }
 };
 
+class TSubColumnsReadPlanner {
+private:
+    // Requested by the SSA optimizer (DISTINCT over a single sub-column): read only the dictionary values of the key
+    // column where a chunk stores it dictionary encoded. Rows of such chunks are dictionary entries, so the resulting
+    // accessor is not row-aligned with the portion (marked via MarkDictionaryOnlyFetch).
+    bool DictionaryOnly;
+    bool BodyReadingStarted = false;
+
+    // Dictionary-only restore is valid only when every real physical chunk of this sub-column is dictionary-encoded.
+    // Mixed encodings would concatenate dictionary-entry rows with portion-aligned rows.
+    bool AllChunksSupportDictionaryOnly(const std::vector<TColumnChunkRestoreInfo>& chunks, const std::vector<TString>& subColumns,
+        const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths) const;
+
+public:
+    explicit TSubColumnsReadPlanner(const bool dictionaryOnly)
+        : DictionaryOnly(dictionaryOnly)
+    {
+    }
+
+    void DisableDictionaryOnly() {
+        YDB_LOG_VERIFY(!BodyReadingStarted);
+        DictionaryOnly = false;
+    }
+
+    bool IsDictionaryOnly() const {
+        return DictionaryOnly;
+    }
+
+    void InitNextReading(std::vector<TColumnChunkRestoreInfo>& chunks, const std::shared_ptr<IBlobsReadingAction>& reading,
+        const std::vector<TString>& subColumns, const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths);
+};
+
 class TSubColumnsFetchLogic: public IKernelFetchLogic {
 private:
     using TBase = IKernelFetchLogic;
@@ -402,61 +435,13 @@ private:
     std::vector<TColumnChunkRestoreInfo> ColumnChunks;
     std::optional<TString> StorageId;
     bool NeedToAddResource = false;
-    // Requested by the SSA optimizer (DISTINCT over a single sub-column): read only the dictionary values of the key
-    // column where a chunk stores it dictionary encoded. Rows of such chunks are dictionary entries, so the resulting
-    // accessor is not row-aligned with the portion (marked via MarkDictionaryOnlyFetch).
-    bool DictionaryOnly = false;
-    bool BodyReadingStarted = false;
+    TSubColumnsReadPlanner ReadPlanner;
     std::optional<TString> ReadError;
-
-    void InitNextReading(const std::shared_ptr<IBlobsReadingAction>& reading) {
-        bool headersPending = false;
-        for (auto& chunk : ColumnChunks) {
-            if (chunk.GetFullChunkRange().GetSize()) {
-                chunk.InitHeaderReading(reading, ParsedPaths);
-                headersPending |= chunk.HasPendingHeaders();
-            }
-        }
-        if (headersPending) {
-            return;
-        }
-        if (!BodyReadingStarted) {
-            DictionaryOnly = AllChunksSupportDictionaryOnly();
-            BodyReadingStarted = true;
-        }
-        for (auto& chunk : ColumnChunks) {
-            if (!chunk.GetReadingInitialized() && chunk.GetFullChunkRange().GetSize()) {
-                chunk.InitReading(reading, SubColumns, ParsedPaths, DictionaryOnly);
-            }
-        }
-    }
 
     static const NArrow::NAccessor::NSubColumns::TSettings& GetSettings(const NArrow::NAccessor::TConstructorContainer& accessor) {
         const auto* subColumnsAccessor = dynamic_cast<const NArrow::NAccessor::NSubColumns::TConstructor*>(accessor.GetObjectPtr().get());
         YDB_LOG_VERIFY(subColumnsAccessor);
         return subColumnsAccessor->GetSettings();
-    }
-
-    // Dictionary-only restore is valid only when every real physical chunk of this sub-column is dictionary-encoded.
-    // Mixed encodings would concatenate dictionary-entry rows with portion-aligned rows.
-    bool AllChunksSupportDictionaryOnly() const {
-        if (!DictionaryOnly || SubColumns.size() != 1) {
-            return false;
-        }
-        bool anyRealChunk = false;
-        for (const auto& chunk : ColumnChunks) {
-            if (!chunk.GetFullChunkRange().GetSize()) {
-                continue;
-            }
-            if (!chunk.HasPartialArray()) {
-                return false;
-            }
-            anyRealChunk = true;
-            if (!chunk.CanRestoreDictionaryOnly(SubColumns[0], ParsedPaths[0])) {
-                return false;
-            }
-        }
-        return anyRealChunk;
     }
 
     virtual TConclusionStatus DoOnDataCollected(TFetchingResultContext& context) override {
@@ -467,7 +452,7 @@ private:
             NArrow::NAccessor::TCompositeChunkedArray::TBuilder compositeBuilder(ChunkExternalInfo.GetColumnType());
             // Mixed encodings across physical chunks of one sub-column cannot share a dictionary-only row space.
             // Either every restored chunk is dictionary-only, or none is (full row-aligned read).
-            bool usedDictionaryOnly = DictionaryOnly;
+            bool usedDictionaryOnly = ReadPlanner.IsDictionaryOnly();
             for (auto&& i : ColumnChunks) {
                 auto conclusion = i.Finish(nullptr, context.GetSource());
                 if (conclusion.IsFail()) {
@@ -494,7 +479,7 @@ private:
                 context.GetSource().GetContext()->GetCommonContext()->GetCounters().OnDictionaryOnlyOptimization();
             }
         } else {
-            YDB_LOG_VERIFY(!DictionaryOnly);
+            YDB_LOG_VERIFY(!ReadPlanner.IsDictionaryOnly());
             ui32 pos = 0;
             for (auto&& i : ColumnChunks) {
                 const auto& appliedFilter = context.GetAccessors().GetAppliedFilter();
@@ -616,14 +601,14 @@ private:
         }
         for (auto& chunk : ColumnChunks) {
             if (chunk.IsSubColumnsV2()) {
-                const auto result = chunk.RestoreV2Bodies(Source);
+                const auto result = chunk.RestoreV2Bodies(*Source.GetContext()->GetCommonContext()->GetCounters().GetSubColumns());
                 if (result.IsFail()) {
                     ReadError = result.GetErrorMessage();
                     return;
                 }
             }
         }
-        InitNextReading(reading);
+        ReadPlanner.InitNextReading(ColumnChunks, reading, SubColumns, ParsedPaths);
         nextRead.Add(reading);
     }
 
@@ -644,7 +629,7 @@ private:
         NeedToAddResource = !accessor;
         if (!NeedToAddResource || SubColumns.size() != 1 || !NCommon::IsDictionaryOnlyFetchCompatible(cFilter)) {
             // Existing (row-aligned) accessor or several keys of the column: dictionary values cannot replace rows.
-            DictionaryOnly = false;
+            ReadPlanner.DisableDictionaryOnly();
         }
         std::vector<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> chunks;
         if (!NeedToAddResource) {
@@ -696,7 +681,7 @@ private:
         YDB_LOG_VERIFY(itFinished,
             {"filter", itFilter.DebugString()},
             {"count", context.GetRecordsCount()});
-        InitNextReading(reading);
+        ReadPlanner.InitNextReading(ColumnChunks, reading, SubColumns, ParsedPaths);
         for (auto&& i : blobsAction.GetReadingActions()) {
             nextRead.Add(i);
         }
@@ -711,7 +696,7 @@ public:
         , SubColumns(subColumns)
         , Source(source)
         , SourceSchema(sourceSchema)
-        , DictionaryOnly(dictionaryOnly)
+        , ReadPlanner(dictionaryOnly)
     {
         JsonPaths.reserve(SubColumns.size());
         ParsedPaths.reserve(SubColumns.size());

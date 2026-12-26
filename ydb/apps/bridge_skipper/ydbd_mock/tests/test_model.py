@@ -376,14 +376,18 @@ class ValidateSnapshotTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     state.validate(2, ["a", "b"])
 
+    def test_last_pile_index_is_valid_for_promoted_and_sync(self):
+        st([S, S], promoted=1).validate(2)
+        st([S, D], sync={1: 1}).validate(2)
+
     def test_bad_snapshots_raise_value_error(self):
         bad = {
             "wrong number of piles": st([S, S, S]),
             "primary out of range": st([S, S], primary=2, promoted=0),
             "negative primary": st([S, S], primary=-1, promoted=0),
-            "promoted out of range": st([S, S], promoted=5),
+            "promoted out of range": st([S, S], promoted=2),
             "generation below one": st([S, S], generation=0),
-            "sync of a pile that does not exist": st([S, S], sync={4: 2}),
+            "sync of a pile that does not exist": st([S, D], sync={2: 1}),
         }
         for label, state in bad.items():
             with self.subTest(label):

@@ -10,4 +10,7 @@ public:
     static const inline TString LocalMetadataStorageId = "__LOCAL_METADATA";
 };
 
+inline bool IsValidColumnStorageId(const TString& storageId) {
+    return !storageId || storageId == TGlobal::DefaultStorageId || storageId == TGlobal::MemoryStorageId;
+}
 }   // namespace NKikimr::NOlap::NBlobOperations

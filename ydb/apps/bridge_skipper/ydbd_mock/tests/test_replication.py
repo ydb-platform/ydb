@@ -958,30 +958,50 @@ class CancelledProposalTest(ReplicationCase):
         self.assertTrue(outcome.ok, outcome.error)
         self.assertCommitsAreConsistent(h)
 
+    async def _start_with_prepared_peer(self, h, proposal):
+        # Deliver the prepare, but keep its reply in flight until the proposer is cancelled.
+        proposer, peer = h.instances
+        call = proposer._call
+        prepared = asyncio.Event()
+
+        async def hold_reply(dst, op, payload):
+            reply = await call(dst, op, payload)
+            if dst == 1 and op == "prepare" and reply["ok"]:
+                prepared.set()
+                await asyncio.Future()
+            return reply
+
+        with mock.patch.object(proposer, "_call", hold_reply):
+            task = asyncio.create_task(proposal)
+            try:
+                await asyncio.wait_for(prepared.wait(), timeout=1.0)
+                self.assertIsNotNone(peer.replica.prepared)
+                return task
+            except BaseException:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+
     async def test_cancelling_the_pipeline_aborts_every_prepared_slot(self):
         h = await self.make(2, timings=tiny_timings(prepare_ttl=5.0))
-        h.net.delays[(0, 1)] = 0.15
         new = model.derive(h.instances[0].state, updates={1: Stored.SUSPENDED})   # both piles must accept
-        task = asyncio.get_running_loop().create_task(h.instances[0]._two_phase(new, "admin"))
-        await asyncio.sleep(0.05)
+        task = await self._start_with_prepared_peer(h, h.instances[0]._two_phase(new, "admin"))
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
-        h.net.delays.clear()
         await wait_until(lambda: all(i.replica.prepared is None for i in h.instances),
                          timeout=1.0, message="aborts reached everybody before the ttl")
+        self.assertNotIn("prepare.expired", h.instances[1].events.kinds())
         self.assertEqual(h.gens(), [1, 1])
 
     async def test_a_stopped_instance_abandons_its_proposals_and_leaves_no_slots(self):
         h = await self.make(2, timings=tiny_timings(prepare_ttl=5.0))
-        h.net.delays[(0, 1)] = 0.15
-        task = asyncio.get_running_loop().create_task(h.instances[0].admin_update([("pile2", PROMOTED)]))
-        await asyncio.sleep(0.05)
+        task = await self._start_with_prepared_peer(h, h.instances[0].admin_update([("pile2", PROMOTED)]))
         await h.instances[0].stop()
-        h.net.delays.clear()
         await asyncio.gather(task, return_exceptions=True)
         await wait_until(lambda: h.instances[1].replica.prepared is None, timeout=1.0,
                          message="the peer's slot released by an abort, not by the ttl")
+        self.assertNotIn("prepare.expired", h.instances[1].events.kinds())
         self.assertEqual(h.gens(), [1, 1], "a stopped instance must not finish a commit")
 
     async def test_a_timed_out_prepare_is_aborted_on_the_peer(self):

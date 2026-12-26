@@ -25,6 +25,8 @@ protected:
         return Replication;
     }
 
+    virtual IActor* MakeDstCreator(const TActorContext& ctx, bool probeOnly) const;
+
     bool HasWorkers() const;
     bool HasWorker(ui64 id) const;
     void RemoveWorkers(const TActorContext& ctx);
@@ -113,6 +115,8 @@ public:
     bool CleansDstBeforeStream() const override { return false; }
 
 private:
+    bool ShouldWaitForCdcBeforeAlter() const;
+
     TReplication* const Replication;
     const ETargetKind Kind;
     const ui64 Id;

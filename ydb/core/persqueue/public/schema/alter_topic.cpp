@@ -106,6 +106,23 @@ TResult ProcessAlterConsumer(Ydb::Topic::Consumer& consumer, const Ydb::Topic::A
     return TResult();
 }
 
+bool IsReplicationConsumerDrop(const Ydb::Topic::AlterTopicRequest& request, const NKikimrPQ::TPQTabletConfig& config) {
+    if (request.drop_consumers_size() != 1 || !request.add_consumers().empty() || !request.alter_consumers().empty()) {
+        return false;
+    }
+
+    const auto* consumer = FindIfPtr(config.GetConsumers(), [](const auto& c) {
+        return c.GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION;
+    });
+    if (!consumer || consumer->GetName() == NPQ::CLIENTID_WITHOUT_CONSUMER) {
+        return false;
+    }
+
+    const auto& drop = request.drop_consumers(0);
+    const auto& name = consumer->GetName();
+    return drop == name || drop == NPersQueue::ConvertOldConsumerName(name, AppData()->PQConfig);
+}
+
 TResult ApplyChangesInt(
     const Ydb::Topic::AlterTopicRequest& request,
     NKikimrSchemeOp::TPersQueueGroupDescription& config,
@@ -342,6 +359,9 @@ TResult ApplyChangesInt(
     std::vector<std::pair<bool, Ydb::Topic::Consumer>> consumers;
     THashSet<TString> replicationConsumers;
 
+    // Replication cleanup must preserve unset fields and the order of the surviving quotas.
+    const bool dropReplicationConsumer = isCdcStream && IsReplicationConsumerDrop(request, *pqTabletConfig);
+    TString droppedName;
     i32 dropped = 0;
     for (const auto& c : pqTabletConfig->GetConsumers()) {
         auto& oldName = c.GetName();
@@ -350,6 +370,7 @@ TResult ApplyChangesInt(
         for (auto consumer: request.drop_consumers()) {
             if (consumer == name || consumer == oldName) {
                 erase = true;
+                droppedName = oldName;
                 ++dropped;
                 break;
             }
@@ -357,7 +378,7 @@ TResult ApplyChangesInt(
                 return {Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Cannot drop service consumer '" << consumer << "'from topic with compactification enabled"};
             }
         }
-        if (erase) continue;
+        if (erase || dropReplicationConsumer) continue;
         if (!pqTabletConfig->GetEnableCompactification() && (oldName == NPQ::CLIENTID_COMPACTION_CONSUMER || name == NPQ::CLIENTID_COMPACTION_CONSUMER))
             continue;
 
@@ -406,8 +427,13 @@ TResult ApplyChangesInt(
         }
     }
 
-    pqTabletConfig->ClearConsumers();
-    NPQ::ClearReadQuotaExceptWithoutConsumer(*pqTabletConfig);
+    if (dropReplicationConsumer) {
+        EraseIf(*pqTabletConfig->MutableConsumers(), [&](const auto& c) { return c.GetName() == droppedName; });
+        EraseIf(*partConfig->MutableReadQuota(), [&](const auto& quota) { return quota.GetClientId() == droppedName; });
+    } else {
+        pqTabletConfig->ClearConsumers();
+        NPQ::ClearReadQuotaExceptWithoutConsumer(*pqTabletConfig);
+    }
 
     for (const auto& rr : consumers) {
         auto result = AddConsumer(

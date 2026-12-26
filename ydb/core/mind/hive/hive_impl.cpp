@@ -34,14 +34,59 @@ Y_DECLARE_OUT_SPEC(inline, TArrayRef<const NKikimr::TSubDomainKey>, out, vec) {
 namespace NKikimr {
 namespace NHive {
 
+namespace {
+
+bool ValidCreateBatch(const NKikimrHive::TEvCreateTablet& request, ui32 limit) {
+    // Only accept placement settings that survive the existing Hive migration protocol.
+    if (request.HasTabletID() || request.BindedChannelsSize() > MAX_TABLET_CHANNELS
+            || request.HasTabletCategory() || request.AllowedNodeIDsSize()
+            || request.AllowedDataCentersSize() || request.AllowedDataCenterNumIDsSize()
+            || request.HasDataCentersPreference() || request.GetBalancerPolicy() != NKikimrHive::POLICY_BALANCE
+            || request.AllowedDomainsSize() > 1) {
+        return false;
+    }
+    // SchemeShard represents OmitFollowers with a single empty group.
+    if (request.HasFollowerCount() || request.HasAllowFollowerPromotion()
+            || request.HasCrossDataCenterFollowers() || request.HasCrossDataCenterFollowerCount()
+            || request.FollowerGroupsSize() > 1
+            || (request.FollowerGroupsSize() && request.GetFollowerGroups(0).ByteSizeLong())) {
+        return false;
+    }
+    if (request.HasCount()) {
+        const auto count = request.GetCount();
+        return request.HasOwnerIdx() && !request.OwnerIdxsSize() && count && count <= limit
+            && request.GetOwnerIdx() <= Max<ui64>() - (count - 1);
+    }
+    if (request.HasOwnerIdx() || !request.OwnerIdxsSize() || request.OwnerIdxsSize() > limit) {
+        return false;
+    }
+    THashSet<ui64> indices;
+    for (const ui64 index : request.GetOwnerIdxs()) {
+        if (!indices.insert(index).second) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 void THive::Handle(TEvHive::TEvCreateTablet::TPtr& ev) {
     NKikimrHive::TEvCreateTablet& rec = ev->Get()->Record;
-    if (rec.HasOwner() && rec.HasOwnerIdx() && rec.HasTabletType() && rec.BindedChannelsSize() != 0) {
+    const bool batch = rec.HasCount() || rec.OwnerIdxsSize();
+    const bool validIndices = batch
+        ? ValidCreateBatch(rec, CurrentConfig.GetMaxCreateTabletBatchSize())
+        : rec.HasOwnerIdx();
+    if (rec.HasOwner() && validIndices && rec.HasTabletType() && rec.BindedChannelsSize() != 0) {
         YDB_LOG_DEBUG("Handle TEvHive::TEvCreateTablet:",
             {"logPrefix", GetLogPrefix()},
             {"tabletType", rec.GetTabletType()},
             {"owner", rec.GetOwner()},
-            {"ownerIdx", rec.GetOwnerIdx()});
+            {"ownerIdx", rec.OwnerIdxsSize() ? rec.GetOwnerIdxs(0) : rec.GetOwnerIdx()},
+            {"count", rec.OwnerIdxsSize() ? rec.OwnerIdxsSize() : rec.HasCount() ? rec.GetCount() : 1});
+        if (batch) {
+            rec.ClearFollowerGroups();
+        }
         Execute(CreateCreateTablet(std::move(rec), ev->Sender, ev->Cookie));
     } else {
         YDB_LOG_ERROR("Handle TEvHive::TEvCreateTablet: invalid arguments",
@@ -4828,6 +4873,15 @@ void THive::Handle(NSysView::TEvSysView::TEvGetTabletsRequest::TPtr& ev) {
 
 const TTabletMetricsAggregates& THive::GetDefaultResourceMetricsAggregates() const {
     return DefaultResourceMetricsAggregates;
+}
+
+void THive::ForgetReleasedTablet(const TOwnerIdxType::TValueType& owner, NIceDb::TNiceDb& db) {
+    auto it = ReleasedTabletByOwner.find(owner);
+    if (it != ReleasedTabletByOwner.end()) {
+        const TSequencer::TSequence point(it->second);
+        db.Table<Schema::TabletOwners>().Key(point.Begin, point.End).UpdateToNull<Schema::TabletOwners::ReleasedTabletOwner>();
+        ReleasedTabletByOwner.erase(it);
+    }
 }
 
 bool THive::CheckForForwardTabletRequest(TTabletId tabletId, NKikimrHive::TForwardRequest& forwardRequest) {

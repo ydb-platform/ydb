@@ -2508,6 +2508,10 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             }
         } while (true);
 
+        TBlockEvents<TEvHive::TEvResponseTabletIdSequence> sequences(runtime, [&](auto&) {
+            return !objectDomain;
+        });
+
         THolder<TEvHive::TEvCreateTablet> createHive = MakeHolder<TEvHive::TEvCreateTablet>(testerTablet, 0, TTabletTypes::Hive, BINDED_CHANNELS);
         createHive->Record.AddAllowedDomains();
         createHive->Record.MutableAllowedDomains(0)->SetSchemeShard(subdomainKey.first);
@@ -2544,6 +2548,28 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         if (objectDomain) {
             createTablet1->Record.MutableObjectDomain()->CopyFrom(objectDomain);
         }
+        // Simulate a lost batch reply by retrying without the tablet ID after migration.
+        auto retry = createTablet1->Record;
+        retry.SetOwnerIdx(2);
+        retry.SetCount(1);
+        retry.SetIsBackup(true);
+        retry.SetObjectId(17);
+        retry.AddFollowerGroups();
+        if (!objectDomain) {
+            retry.MutableObjectDomain()->CopyFrom(subdomainKey);
+        }
+        const auto sendCreate = [&](ui64 target, const NKikimrHive::TEvCreateTablet& record) {
+            auto request = MakeHolder<TEvHive::TEvCreateTablet>();
+            request->Record = record;
+            runtime.SendToPipe(target, sender, request.Release(), 0, GetPipeConfigWithRetries());
+            return runtime.GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(handle)->Record;
+        };
+        const auto created = sendCreate(hiveTablet, retry);
+        UNIT_ASSERT_VALUES_EQUAL(created.ResultsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(created.GetResults(0).GetStatus(), NKikimrProto::OK);
+        const auto backupId = created.GetResults(0).GetTabletID();
+        MakeSureTabletIsUp(runtime, backupId, 0);
+
         ui64 tabletId1 = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(createTablet1), 0, true);
 
         MakeSureTabletIsUp(runtime, tabletId1, 0); // tablet up in root hive
@@ -2594,6 +2620,62 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT(createTabletReply);
         UNIT_ASSERT(createTabletReply->Record.HasForwardRequest());
         UNIT_ASSERT_VALUES_EQUAL(createTabletReply->Record.GetForwardRequest().GetHiveTabletId(), subHiveTablet);
+
+        // BSController may explicitly choose the root Hive for a tenant's BlobDepot.
+        auto createDepot = TEvHive::TEvCreateTablet(MakeBSControllerID(), 17, TTabletTypes::BlobDepot, BINDED_CHANNELS).Record;
+        createDepot.SetCount(1);
+        createDepot.SetTabletBootMode(NKikimrHive::TABLET_BOOT_MODE_EXTERNAL);
+        *createDepot.MutableObjectDomain() = subdomainKey;
+        const auto createdDepot = sendCreate(hiveTablet, createDepot);
+        UNIT_ASSERT_VALUES_EQUAL(createdDepot.GetOrigin(), hiveTablet);
+        UNIT_ASSERT_VALUES_EQUAL(createdDepot.ResultsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(createdDepot.GetResults(0).GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT(createdDepot.GetResults(0).GetTabletID());
+
+        RebootTablet(runtime, hiveTablet, runtime.AllocateEdgeActor());
+        const auto repeatedDepot = sendCreate(hiveTablet, createDepot);
+        UNIT_ASSERT_VALUES_EQUAL(repeatedDepot.SerializeAsString(), createdDepot.SerializeAsString());
+        if (objectDomain) {
+            RebootTablet(runtime, subHiveTablet, runtime.AllocateEdgeActor());
+        }
+        for (const ui64 target : {hiveTablet, subHiveTablet}) {
+            const auto reply = sendCreate(target, retry);
+            UNIT_ASSERT_VALUES_EQUAL(reply.ResultsSize(), 1);
+            const auto& result = reply.GetResults(0);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetOwnerIdx(), retry.GetOwnerIdx());
+            if (target == hiveTablet) {
+                UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrProto::INVALID_OWNER);
+                UNIT_ASSERT_VALUES_EQUAL(result.GetForwardRequest().GetHiveTabletId(), subHiveTablet);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(result.GetTabletID(), backupId);
+            }
+        }
+
+        if (!objectDomain) {
+            // No IDs are available in the child Hive until its grant arrives.
+            // Retrying the sparse subset must allocate each key exactly once.
+            retry.ClearCount();
+            retry.ClearOwnerIdx();
+            retry.AddOwnerIdxs(20);
+            retry.AddOwnerIdxs(25);
+            const auto pending = sendCreate(subHiveTablet, retry);
+            UNIT_ASSERT_VALUES_EQUAL(pending.ResultsSize(), 2);
+            for (const auto& result : pending.GetResults()) {
+                UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrProto::TRYLATER);
+            }
+            runtime.WaitFor("child Hive sequence grant", [&] { return !sequences.empty(); });
+            sequences.Stop().Unblock();
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+            const auto allocated = sendCreate(subHiveTablet, retry);
+            UNIT_ASSERT_VALUES_EQUAL(allocated.ResultsSize(), 2);
+            for (const auto& result : allocated.GetResults()) {
+                UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT(result.GetTabletID());
+            }
+            const auto duplicate = sendCreate(subHiveTablet, retry);
+            UNIT_ASSERT_VALUES_EQUAL(allocated.SerializeAsString(), duplicate.SerializeAsString());
+        }
 
         runtime.SetObserverFunc(prevObserverFunc);
     }
@@ -3694,6 +3776,242 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             ui64 tabletId = createTabletReply->Record.GetTabletID();
 
             MakeSureTabletIsUp(runtime, tabletId, 0);
+        }
+    }
+
+    void ApplyHiveConfig(TTestActorRuntime& runtime, ui64 hiveTablet,
+                         const TActorId& sender, const NKikimrConfig::THiveConfig& hiveConfig) {
+        auto config = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        config->Record.MutableConfig()->MutableHiveConfig()->CopyFrom(hiveConfig);
+        runtime.SendToPipe(hiveTablet, sender, config.Release(), 0, GetPipeConfigWithRetries());
+        TAutoPtr<IEventHandle> handle;
+        runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(handle);
+    }
+
+    Y_UNIT_TEST(TestCreateTabletBatch) {
+        TTestBasicRuntime runtime;
+        Setup(runtime, true, 1, [](TAppPrepare& app) {
+            app.FeatureFlags.SetEnablePacedBackupExport(true);
+            app.HiveConfig.SetMaxCreateTabletBatchSize(3);
+        });
+        const auto sender = runtime.AllocateEdgeActor();
+        const ui64 hive = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hive, TTabletTypes::Hive), &CreateDefaultHive);
+        auto send = [&](const NKikimrHive::TEvCreateTablet& record) {
+            auto request = MakeHolder<TEvHive::TEvCreateTablet>();
+            request->Record = record;
+            runtime.SendToPipe(hive, sender, request.Release(), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            return runtime.GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(handle)->Record;
+        };
+
+        const ui64 first = Max<ui64>() - 2;
+        auto batch = TEvHive::TEvCreateTablet(owner, first, TTabletTypes::Dummy, BINDED_CHANNELS).Record;
+        batch.SetCount(3);
+        batch.SetIsBackup(true);
+        batch.SetObjectId(17);
+        batch.AddFollowerGroups();
+        ui32 bootNotifications = 0;
+        auto notifications = runtime.AddObserver<TEvHive::TEvTabletCreationResult>([&](auto& ev) {
+            if (ev->Recipient == sender) {
+                ++bootNotifications;
+            }
+        });
+        THashMap<ui64, ui64> created;
+        const auto reply = send(batch);
+        UNIT_ASSERT_VALUES_EQUAL(reply.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(reply.GetOrigin(), hive);
+        UNIT_ASSERT_VALUES_EQUAL(reply.GetOwner(), owner);
+        UNIT_ASSERT_VALUES_EQUAL(reply.ResultsSize(), 3);
+        THashSet<ui64> tabletIds;
+        for (const auto& result : reply.GetResults()) {
+            UNIT_ASSERT(result.GetOwnerIdx() >= first);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT(result.GetTabletID());
+            UNIT_ASSERT(tabletIds.insert(result.GetTabletID()).second);
+            UNIT_ASSERT(created.emplace(result.GetOwnerIdx(), result.GetTabletID()).second);
+        }
+        for (auto id : tabletIds) {
+            MakeSureTabletIsUp(runtime, id, 0);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(bootNotifications, 0);
+        auto implicit = TEvHive::TEvCreateTablet(owner, 109, TTabletTypes::TxAllocator, BINDED_CHANNELS).Record;
+        implicit.SetCount(1);
+        const auto implicitReply = send(implicit);
+        UNIT_ASSERT_VALUES_EQUAL(implicitReply.ResultsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(implicitReply.GetResults(0).GetStatus(), NKikimrProto::OK);
+        const auto implicitId = implicitReply.GetResults(0).GetTabletID();
+
+        // Changing channel and category defaults must not invalidate an identical retry.
+        auto config = runtime.GetAppData(0).HiveConfig;
+        config.SetDefaultUnitIOPS(51);
+        config.SetDefaultUnitSize(413);
+        config.SetDefaultUnitThroughput(713);
+        config.SetSystemTabletCategoryId(config.GetSystemTabletCategoryId() + 1);
+        ApplyHiveConfig(runtime, hive, sender, config);
+        const auto implicitReplay = send(implicit);
+        UNIT_ASSERT_VALUES_EQUAL(implicitReplay.ResultsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(implicitReplay.GetResults(0).GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(implicitReplay.GetResults(0).GetTabletID(), implicitId);
+        const auto reconfigured = send(batch);
+        UNIT_ASSERT_VALUES_EQUAL(reconfigured.ResultsSize(), 3);
+        for (const auto& result : reconfigured.GetResults()) {
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetTabletID(), created.at(result.GetOwnerIdx()));
+        }
+        auto explicitBinding = batch;
+        explicitBinding.SetCount(1);
+        explicitBinding.MutableBindedChannels(0)->SetSize(413);
+        const auto conflict = send(explicitBinding);
+        UNIT_ASSERT_VALUES_EQUAL(conflict.ResultsSize(), 1);
+        UNIT_ASSERT_C(conflict.GetResults(0).GetErrorReason() == NKikimrHive::ERROR_REASON_CREATE_PARAMETERS_MISMATCH, conflict.GetResults(0).ShortDebugString());
+
+        const ui64 newOwner = MakeTabletID(false, 2);
+        runtime.SendToPipe(hive, sender,
+            new TEvHive::TEvAdoptTablet(implicitId, owner, implicit.GetOwnerIdx(), TTabletTypes::TxAllocator,
+                                        newOwner, implicit.GetOwnerIdx()), 0, GetPipeConfigWithRetries());
+        TAutoPtr<IEventHandle> adoptHandle;
+        const auto adopted = runtime.GrabEdgeEventRethrow<TEvHive::TEvAdoptTabletReply>(adoptHandle)->Record;
+        UNIT_ASSERT_VALUES_EQUAL(adopted.GetStatus(), NKikimrProto::OK);
+        implicit.SetOwner(newOwner);
+        const auto afterAdoption = send(implicit);
+        UNIT_ASSERT_VALUES_EQUAL(afterAdoption.ResultsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(afterAdoption.GetResults(0).GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(afterAdoption.GetResults(0).GetTabletID(), implicitId);
+
+        // Both the adopted key and the original range must survive a Hive restart.
+        RebootTablet(runtime, hive, sender);
+        const auto rebootedImplicit = send(implicit);
+        UNIT_ASSERT_VALUES_EQUAL(rebootedImplicit.ResultsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(rebootedImplicit.GetResults(0).GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(rebootedImplicit.GetResults(0).GetTabletID(), implicitId);
+        const auto replay = send(batch);
+        UNIT_ASSERT_VALUES_EQUAL(replay.ResultsSize(), 3);
+        for (const auto& result : replay.GetResults()) {
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetTabletID(), created.at(result.GetOwnerIdx()));
+        }
+
+        batch.ClearCount();
+        batch.ClearOwnerIdx();
+        batch.AddOwnerIdxs(first + 2);
+        batch.AddOwnerIdxs(42);
+        batch.SetObjectId(18);
+        const auto mixed = send(batch);
+        UNIT_ASSERT_VALUES_EQUAL(mixed.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(mixed.ResultsSize(), 2);
+        for (const auto& result : mixed.GetResults()) {
+            if (result.GetOwnerIdx() == 42) {
+                UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT(result.GetTabletID());
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(result.GetOwnerIdx(), first + 2);
+                UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrProto::ERROR);
+                UNIT_ASSERT_C(result.GetErrorReason() == NKikimrHive::ERROR_REASON_CREATE_PARAMETERS_MISMATCH, result.ShortDebugString());
+                UNIT_ASSERT(!result.HasTabletID());
+            }
+        }
+
+        batch.ClearOwnerIdxs();
+        batch.SetOwnerIdx(first + 2);
+        batch.SetCount(1);
+        batch.SetObjectId(17);
+        const auto singleBatch = send(batch);
+        UNIT_ASSERT_VALUES_EQUAL(singleBatch.ResultsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(singleBatch.GetResults(0).GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(singleBatch.GetResults(0).GetTabletID(), created.at(first + 2));
+    }
+
+    Y_UNIT_TEST(TestCreateTabletBatchValidation) {
+        TTestBasicRuntime runtime;
+        Setup(runtime, false, 1, [](TAppPrepare& app) {
+            app.HiveConfig.SetMaxCreateTabletBatchSize(2);
+        });
+        const auto sender = runtime.AllocateEdgeActor();
+        const ui64 hive = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hive, TTabletTypes::Hive), &CreateDefaultHive);
+        auto reject = [&](const NKikimrHive::TEvCreateTablet& record) {
+            auto request = MakeHolder<TEvHive::TEvCreateTablet>();
+            request->Record = record;
+            runtime.SendToPipe(hive, sender, request.Release(), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            const auto& result = runtime.GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(handle)->Record;
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrProto::ERROR);
+            UNIT_ASSERT_C(result.GetErrorReason() == NKikimrHive::ERROR_REASON_INVALID_ARGUMENTS, result.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(result.ResultsSize(), 0);
+        };
+        auto request = TEvHive::TEvCreateTablet(owner, 70, TTabletTypes::Dummy, BINDED_CHANNELS).Record;
+        // Hive accepts batches even when its local export flag is off.
+        auto accepted = MakeHolder<TEvHive::TEvCreateTablet>();
+        accepted->Record = request;
+        accepted->Record.SetOwnerIdx(80);
+        accepted->Record.SetCount(2);
+        runtime.SendToPipe(hive, sender, accepted.Release(), 0, GetPipeConfigWithRetries());
+        const auto reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.ResultsSize(), 2);
+        for (const auto& entry : reply->Get()->Record.GetResults()) {
+            UNIT_ASSERT_VALUES_EQUAL(entry.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT(entry.GetTabletID());
+        }
+        request.SetCount(0);
+        reject(request);
+        request.SetCount(3);
+        reject(request);
+        request.SetOwnerIdx(Max<ui64>());
+        request.SetCount(2);
+        reject(request);
+        request.ClearOwnerIdx();
+        reject(request);
+        request.AddOwnerIdxs(70);
+        reject(request);
+        request.ClearCount();
+        request.SetOwnerIdx(0);
+        reject(request);
+        request.ClearOwnerIdx();
+        request.AddOwnerIdxs(70);
+        reject(request);
+        request.SetOwnerIdxs(1, 71);
+        request.AddOwnerIdxs(72);
+        reject(request);
+        request.MutableOwnerIdxs()->RemoveLast();
+        request.SetTabletID(1);
+        reject(request);
+        request.ClearTabletID();
+        request.SetBackupPileAddedGeneration(1);
+        reject(request);
+        request.ClearBackupPileAddedGeneration();
+        request.MutableTabletCategory()->SetTabletCategoryID(19);
+        reject(request);
+        request.ClearTabletCategory();
+        request.AddAllowedNodeIDs(runtime.GetNodeId(0));
+        reject(request);
+        request.ClearAllowedNodeIDs();
+        request.AddAllowedDataCenters("1");
+        reject(request);
+        request.ClearAllowedDataCenters();
+        request.MutableDataCentersPreference()->AddDataCentersGroups()->AddDataCenter("1");
+        reject(request);
+        request.ClearDataCentersPreference();
+        request.SetBalancerPolicy(NKikimrHive::POLICY_IGNORE);
+        reject(request);
+        request.ClearBalancerPolicy();
+        request.AddAllowedDomains();
+        request.AddAllowedDomains();
+        reject(request);
+        request.ClearAllowedDomains();
+        request.AddFollowerGroups()->SetLocalNodeOnly(true);
+        reject(request);
+        request.ClearFollowerGroups();
+        request.SetFollowerCount(1);
+        reject(request);
+
+        for (ui64 index : {70, 71, 72}) {
+            runtime.SendToPipe(hive, sender, new TEvHive::TEvLookupTablet(owner, index), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            const auto& result = runtime.GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(handle)->Record;
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NKikimrProto::NODATA);
         }
     }
 
@@ -10874,15 +11192,6 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(handle);
     }
 
-    void ApplyHiveConfig(TTestActorRuntime& runtime, ui64 hiveTablet,
-                         const TActorId& sender, const NKikimrConfig::THiveConfig& hiveConfig) {
-        auto config = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
-        config->Record.MutableConfig()->MutableHiveConfig()->CopyFrom(hiveConfig);
-        runtime.SendToPipe(hiveTablet, sender, config.Release(), 0, GetPipeConfigWithRetries());
-        TAutoPtr<IEventHandle> handle;
-        runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(handle);
-    }
-
     Y_UNIT_TEST(TestUnlockTabletExecutionAfterDisablingMetrics) {
         for (bool externalBoot : {false, true}) {
             TTestBasicRuntime runtime(2, false);
@@ -17778,6 +18087,28 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
         CreateBackupBlobDepot(hive, 1, pileGeneration - 1, false, NKikimrProto::NOTREADY);
         const ui64 backupTablet = CreateBackupBlobDepot(hive, 1, pileGeneration, true);
+
+        runtime.GetAppData(0).FeatureFlags.SetEnablePacedBackupExport(true);
+        auto replay = [&](bool withPile) {
+            auto request = MakeHolder<TEvHive::TEvCreateTablet>(
+                MakeBSControllerID(), 1, TTabletTypes::BlobDepot, TChannelsBindings(3, GetChannelBind("def1")));
+            request->Record.SetCount(1);
+            if (withPile) {
+                TBridgePileId::FromPileIndex(1).CopyToProto(&request->Record, &NKikimrHive::TEvCreateTablet::SetBackupPileId);
+                request->Record.SetBackupPileAddedGeneration(pileGeneration);
+            }
+            runtime.SendToPipe(hive.HiveTablet, hive.Sender, request.Release(), 0, GetPipeConfigWithRetries());
+            TAutoPtr<IEventHandle> handle;
+            const auto& reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvCreateTabletReply>(handle)->Record;
+            UNIT_ASSERT_VALUES_EQUAL(reply.ResultsSize(), 1);
+            return reply.GetResults(0);
+        };
+        const auto matching = replay(true);
+        UNIT_ASSERT_VALUES_EQUAL(matching.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(matching.GetTabletID(), backupTablet);
+        const auto mismatching = replay(false);
+        UNIT_ASSERT_VALUES_EQUAL(mismatching.GetStatus(), NKikimrProto::ERROR);
+        UNIT_ASSERT_C(mismatching.GetErrorReason() == NKikimrHive::ERROR_REASON_CREATE_PARAMETERS_MISMATCH, mismatching.ShortDebugString());
 
         const ui64 owner = MakeTabletID(false, 1);
         const ui64 primaryTablet = SendCreateTestTablet(runtime, hive.HiveTablet, owner,

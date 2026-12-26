@@ -424,6 +424,7 @@ protected:
     std::unordered_map<ui64, TBootAttempt> BootAttempts;
     ui64 LastBootAttemptId = 0;
     std::unordered_map<TOwnerIdxType::TValueType, TTabletId> OwnerToTablet;
+    std::unordered_map<TOwnerIdxType::TValueType, TSequencer::TElementType> ReleasedTabletByOwner;
     std::unordered_map<TTabletCategoryId, TTabletCategoryInfo> TabletCategories;
     std::unordered_map<TTabletTypes::EType, TVector<i64>> TabletTypeAllowedMetrics;
     std::unordered_map<TTabletTypes::EType, TVector<i64>> TabletTypeAllowedMetricsDefaults; // built from CurrentConfig
@@ -967,6 +968,7 @@ public:
         return revision;
     }
     bool CheckForForwardTabletRequest(TTabletId tabletId, NKikimrHive::TForwardRequest& forwardRequest);
+    void ForgetReleasedTablet(const TOwnerIdxType::TValueType& owner, NIceDb::TNiceDb& db);
     TSubDomainKey GetRootDomainKey() const;
     TString GetLogPrefix() const;
 

@@ -3,6 +3,10 @@
 
 #include <ydb/core/base/tabletid.h>
 
+#include <util/string/join.h>
+
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::HIVE
 
 namespace NKikimr {
@@ -11,7 +15,11 @@ namespace NHive {
 class TTxCreateTablet : public TTransactionBase<THive> {
     NKikimrHive::TEvCreateTablet RequestData;
     const ui64 OwnerId;
-    const ui64 OwnerIdx;
+    ui64 OwnerIdx;
+    TVector<ui64> BatchIndices;
+    THashSet<ui64> ConflictingReplayParameters;
+    THolder<TEvHive::TEvCreateTabletReply> BatchReply;
+    TInstant ReceivedAt;
     const TTabletTypes::EType TabletType;
     const TBridgePileId BackupPileId;
 
@@ -99,6 +107,17 @@ public:
             compatibilityGroup.SetAllowClientRead(true);
         }
         ObjectId = RequestData.GetObjectId();
+        if (RequestData.HasCount()) {
+            BatchIndices.reserve(RequestData.GetCount());
+            for (ui32 offset = 0; offset < RequestData.GetCount(); ++offset) {
+                BatchIndices.push_back(OwnerIdx + offset);
+            }
+        } else {
+            BatchIndices.assign(RequestData.GetOwnerIdxs().begin(), RequestData.GetOwnerIdxs().end());
+        }
+        if (!BatchIndices.empty()) {
+            ReceivedAt = TlsActivationContext->Now();
+        }
     }
 
     bool UpdateChannelsBinding(TLeaderTabletInfo& tablet, NIceDb::TNiceDb& db) {
@@ -155,8 +174,8 @@ public:
             }
             db.Table<Schema::Tablet>().Key(TabletId)
                 .Update<Schema::Tablet::State, Schema::Tablet::ReassignReason, Schema::Tablet::ActorsToNotify>(
-                    tablet.State, NKikimrHive::TEvReassignTablet::HIVE_REASSIGN_REASON_NO, {Sender}
-                    );
+                    tablet.State, NKikimrHive::TEvReassignTablet::HIVE_REASSIGN_REASON_NO,
+                    BatchReply ? TVector<TActorId>{} : TVector<TActorId>{Sender});
             return true;
         }
         return false;
@@ -171,6 +190,11 @@ public:
     }
 
     void PostponeCreateTablet() {
+        if (BatchReply) {
+            // Let the caller retry this index without queuing the entire batch.
+            ReplyToSender(NKikimrProto::TRYLATER);
+            return;
+        }
         THive::TPendingCreateTablet& pendingCreateTablet(Self->PendingCreateTablets[{OwnerId, OwnerIdx}]);
         pendingCreateTablet.CreateTablet = RequestData; // TODO: consider std::move
         pendingCreateTablet.Sender = Sender;
@@ -188,8 +212,25 @@ public:
     void ReplyToSender(NKikimrProto::EReplyStatus status) {
         YDB_LOG_DEBUG("THive::TTxCreateTablet::Execute sending create tablet reply",
             {"logPrefix", GetLogPrefix()},
+            {"owner", OwnerId},
+            {"ownerIdx", OwnerIdx},
             {"tabletId", TabletId},
             {"status", NKikimrProto::EReplyStatus_Name(status)});
+        if (BatchReply) {
+            auto* result = BatchReply->Record.AddResults();
+            result->SetOwnerIdx(OwnerIdx);
+            result->SetStatus(status);
+            if (status == NKikimrProto::OK) {
+                result->SetTabletID(TabletId);
+            }
+            if (ErrorReason != NKikimrHive::ERROR_REASON_UNKNOWN) {
+                result->SetErrorReason(ErrorReason);
+            }
+            if (ForwardRequest.HasHiveTabletId()) {
+                *result->MutableForwardRequest() = ForwardRequest;
+            }
+            return;
+        }
         Y_ABORT_UNLESS(!!Sender);
         THolder<TEvHive::TEvCreateTabletReply> reply = MakeHolder<TEvHive::TEvCreateTabletReply>(status, OwnerId, OwnerIdx, TabletId, Self->TabletID(), ErrorReason);
         if (ForwardRequest.HasHiveTabletId()) {
@@ -212,15 +253,83 @@ public:
         }
     }
 
-    TTxType GetTxType() const override { return NHive::TXTYPE_CREATE_TABLET; }
+    TTxType GetTxType() const override {
+        return BatchIndices.empty() ? NHive::TXTYPE_CREATE_TABLET : NHive::TXTYPE_CREATE_TABLET_BATCH;
+    }
+
+    // Read stored parameters before modifying any tablet in the batch.
+    // In-memory channel bindings already include Hive defaults.
+    bool ReadReplayParameters(NIceDb::TNiceDb& db) {
+        ConflictingReplayParameters.clear();
+        for (const ui64 index : BatchIndices) {
+            const auto existing = Self->OwnerToTablet.find({OwnerId, index});
+            if (existing == Self->OwnerToTablet.end()) {
+                continue;
+            }
+            // A system tablet can have an implicit category even when the caller supplied none.
+            auto stored = db.Table<Schema::Tablet>().Key(existing->second).Select<Schema::Tablet::Category, Schema::Tablet::BalancerPolicy>();
+            if (!stored.IsReady()) {
+                return false;
+            }
+            if (stored.EndOfSet() || stored.GetValueOrDefault<Schema::Tablet::Category>()
+                    || stored.GetValueOrDefault<Schema::Tablet::BalancerPolicy>() != BalancerPolicy) {
+                ConflictingReplayParameters.insert(existing->second);
+                continue;
+            }
+
+            using TChannels = Schema::TabletChannel;
+            auto rows = db.Table<TChannels>().Range(existing->second).Select<TChannels::Binding, TChannels::StoragePool>();
+            if (!rows.IsReady()) {
+                return false;
+            }
+            size_t channel = 0;
+            while (!rows.EndOfSet() && channel < BoundChannels.size()) {
+                auto binding = rows.GetValueOrDefault<TChannels::Binding>();
+                if (!rows.HaveValue<TChannels::Binding>()) {
+                    binding.SetStoragePoolName(rows.GetValue<TChannels::StoragePool>());
+                }
+                if (binding.SerializeAsString() != BoundChannels[channel].SerializeAsString()) {
+                    break;
+                }
+                ++channel;
+                if (!rows.Next()) {
+                    return false;
+                }
+            }
+            if (!rows.EndOfSet() || channel != BoundChannels.size()) {
+                ConflictingReplayParameters.insert(existing->second);
+            }
+        }
+        return true;
+    }
+
+    bool MatchesCreateParameters(const TLeaderTabletInfo& tablet) const {
+        const auto domain = ObjectDomain ? ObjectDomain
+            : AllowedDomains.empty() ? Self->GetRootDomainKey() : AllowedDomains.front();
+        const auto allowed = AllowedDomains.empty() ? TVector<TSubDomainKey>{domain} : AllowedDomains;
+        // OwnerToTablet already matched the owner. After adoption the accounting
+        // key may still refer to the former owner until Hive reloads the tablet.
+        return tablet.Type == TabletType && tablet.ObjectId.second == ObjectId
+            && tablet.ObjectDomain == domain && tablet.NodeFilter.AllowedDomains == allowed
+            && tablet.IsBackup == IsBackup && tablet.BootMode == BootMode && tablet.BalancerPolicy == BalancerPolicy
+            && tablet.NodeFilter.BackupPileId == BackupPileId
+            && tablet.NodeFilter.BackupPileAddedGeneration == RequestData.GetBackupPileAddedGeneration()
+            && tablet.NodeFilter.AllowedNodes.empty() && !tablet.NodeFilter.AllowedDataCenters.ByteSizeLong()
+            && !tablet.DataCentersPreference.ByteSizeLong() && tablet.FollowerGroups.empty()
+            && !ConflictingReplayParameters.contains(tablet.Id);
+    }
 
     bool Execute(TTransactionContext &txc, const TActorContext&) override {
-        const TOwnerIdxType::TValueType ownerIdx(OwnerId, OwnerIdx);
         YDB_LOG_DEBUG("THive::TTxCreateTablet::Execute processing create tablet request",
             {"logPrefix", GetLogPrefix()},
             {"request", RequestData.ShortDebugString()});
         SideEffects.Reset(Self->SelfId());
         ErrorReason = NKikimrHive::ERROR_REASON_UNKNOWN;
+        if (!BatchIndices.empty() && !BackupPileId && RequestData.GetBackupPileAddedGeneration()) {
+            ErrorReason = NKikimrHive::ERROR_REASON_INVALID_ARGUMENTS;
+            ReplyToSender(NKikimrProto::ERROR);
+            return true;
+        }
         if (BackupPileId) {
             if (OwnerId != MakeBSControllerID() || TabletType != TTabletTypes::BlobDepot || Self->AreWeSubDomainHive() ||
                     !RequestData.GetBackupPileAddedGeneration() || !FollowerGroups.empty()) {
@@ -233,6 +342,10 @@ public:
                 return true;
             }
         }
+        NIceDb::TNiceDb db(txc.DB);
+        if (!BatchIndices.empty() && !ReadReplayParameters(db)) {
+            return false;
+        }
         for (const auto& domain : AllowedDomains) {
             if (!Self->SeenDomain(domain)) {
                 ++Self->ConfigurationGeneration;
@@ -243,20 +356,54 @@ public:
                 ++Self->ConfigurationGeneration;
             }
         }
+        if (!BatchIndices.empty()) {
+            BatchReply = MakeHolder<TEvHive::TEvCreateTabletReply>();
+            BatchReply->Record.SetOwner(OwnerId);
+            BatchReply->Record.SetOrigin(Self->TabletID());
+            BatchReply->Record.SetStatus(NKikimrProto::OK);
+            for (const ui64 index : BatchIndices) {
+                CreateTablet(index, txc);
+            }
+            SideEffects.Send(Sender, BatchReply.Release(), 0, Cookie);
+        } else {
+            CreateTablet(RequestData.GetOwnerIdx(), txc);
+        }
+        return true;
+    }
+
+    void CreateTablet(ui64 index, TTransactionContext& txc) {
+        NIceDb::TNiceDb db(txc.DB);
+        OwnerIdx = index;
+        TabletId = 0;
+        ErrorReason = NKikimrHive::ERROR_REASON_UNKNOWN;
+        ForwardRequest.Clear();
+        const TOwnerIdxType::TValueType ownerIdx(OwnerId, OwnerIdx);
         if (Self->BlockedOwners.count(OwnerId) != 0) {
             YDB_LOG_WARN("THive::TTxCreateTablet::Execute owner is blocked, rejecting create",
                 {"logPrefix", GetLogPrefix()},
                 {"ownerId", OwnerId});
             ReplyToSender(NKikimrProto::BLOCKED);
-            return true;
+            return;
         }
-        NIceDb::TNiceDb db(txc.DB);
         // check if tablet has already been created
 
         {
             auto itOwner = Self->OwnerToTablet.find(ownerIdx);
             if (itOwner != Self->OwnerToTablet.end()) { // tablet is already created
                 const ui64 tabletId = itOwner->second;
+                if (BatchReply) {
+                    auto* existing = Self->FindTablet(tabletId);
+                    TabletId = tabletId;
+                    if (existing && (existing->SeizedByChild || existing->NeedToReleaseFromParent)) {
+                        ReplyToSender(NKikimrProto::TRYLATER);
+                    } else if (!existing || !MatchesCreateParameters(*existing)) {
+                        ErrorReason = NKikimrHive::ERROR_REASON_CREATE_PARAMETERS_MISMATCH;
+                        ReplyToSender(NKikimrProto::ERROR);
+                    } else {
+                        ReplyToSender(NKikimrProto::OK);
+                    }
+                    return;
+                }
                 TLeaderTabletInfo* tablet = Self->FindTablet(tabletId);
                 if (tablet != nullptr) {
                     // make sure tablet type matches the requested one
@@ -266,7 +413,7 @@ public:
                             RequestData.GetBackupPileAddedGeneration()) {
                         ErrorReason = NKikimrHive::ERROR_REASON_INVALID_ARGUMENTS;
                         ReplyToSender(NKikimrProto::ERROR);
-                        return true;
+                        return;
                     }
                     if (existingTabletType != TabletType || tablet->SeizedByChild) {
                         if (tablet->SeizedByChild) {
@@ -280,7 +427,7 @@ public:
                                 {"tabletInfo", tablet->ToString()});
                             ReplyToSender(NKikimrProto::ERROR);
                         }
-                        return true;
+                        return;
                     }
                     YDB_LOG_DEBUG("THive::TTxCreateTablet::Execute updating existing tablet",
                         {"logPrefix", GetLogPrefix()},
@@ -292,7 +439,7 @@ public:
                             {"logPrefix", GetLogPrefix()},
                             {"tabletInfo", tablet->ToString()});
                         ReplyToSender(NKikimrProto::ERROR);
-                        return true;
+                        return;
                     }
 
                     if (BootMode == NKikimrHive::TABLET_BOOT_MODE_EXTERNAL) {
@@ -374,24 +521,38 @@ public:
                         {"logPrefix", GetLogPrefix()},
                         {"tabletInfo", tablet->ToString()});
                     ReplyToSender(NKikimrProto::OK);
-                    return true;
+                    return;
                 }
             } else if (RequestData.HasTabletID()) {
                 TTabletId tabletId = RequestData.GetTabletID();
                 if (Self->CheckForForwardTabletRequest(tabletId, ForwardRequest)) {
                     TabletId = tabletId;
-                    ReplyToSender(NKikimrProto::INVALID_OWNER); // actually this status from blob storage, but I think it fits this situation perfectly
-                    return true; // abort transaction
+                    ReplyToSender(NKikimrProto::INVALID_OWNER);
+                    return;
                 }
             }
         }
 
+        if (BatchReply) {
+            const auto released = Self->ReleasedTabletByOwner.find(ownerIdx);
+            if (released != Self->ReleasedTabletByOwner.end()) {
+                // Only a released key justifies a redirect. A tenant's BlobDepot can belong to the root Hive.
+                const auto hive = Self->Keeper.GetOwner(released->second);
+                if (hive != TSequencer::NO_OWNER && hive != Self->TabletID()) {
+                    ForwardRequest.SetHiveTabletId(hive);
+                    ReplyToSender(NKikimrProto::INVALID_OWNER);
+                } else {
+                    ReplyToSender(NKikimrProto::TRYLATER);
+                }
+                return;
+            }
+        }
         switch((TTabletTypes::EType)TabletType) {
         case TTabletTypes::BSController:
             YDB_LOG_ERROR("THive::TTxCreateTablet::Execute cannot create tablet of this type",
                 {"logPrefix", GetLogPrefix()});
             ReplyToSender(NKikimrProto::ERROR);
-            return true;
+            return;
         default:
             break;
         };
@@ -403,7 +564,7 @@ public:
                 {"logPrefix", GetLogPrefix()});
             PostponeCreateTablet();
             RequestFreeSequence();
-            return true;
+            return;
         } else {
             TabletId = MakeTabletID(true, tabletIdIndex);
             YDB_LOG_DEBUG("THive::TTxCreateTablet::Execute allocated tablet id from index",
@@ -433,7 +594,10 @@ public:
         tablet.SetType((TTabletTypes::EType)TabletType);
         tablet.KnownGeneration = 0; // because we will increase it on start
         tablet.State = ETabletState::GroupAssignment;
-        tablet.ActorsToNotify.push_back(Sender);
+        // Batch callers receive one metadata reply and no per-tablet boot notifications.
+        if (!BatchReply) {
+            tablet.ActorsToNotify.push_back(Sender);
+        }
         tablet.NodeFilter.AllowedNodes = AllowedNodeIds;
         tablet.NodeFilter.AllowedDataCenters = AllowedDataCenterIds;
         tablet.NodeFilter.BackupPileId = BackupPileId;
@@ -461,7 +625,7 @@ public:
                                                         NIceDb::TUpdate<Schema::Tablet::TabletType>(tablet.Type),
                                                         NIceDb::TUpdate<Schema::Tablet::KnownGeneration>(tablet.KnownGeneration),
                                                         NIceDb::TUpdate<Schema::Tablet::State>(tablet.State),
-                                                        NIceDb::TUpdate<Schema::Tablet::ActorsToNotify>(TVector<TActorId>(1, Sender)),
+                                                        NIceDb::TUpdate<Schema::Tablet::ActorsToNotify>(tablet.ActorsToNotify),
                                                         NIceDb::TUpdate<Schema::Tablet::AllowedNodes>(tablet.NodeFilter.AllowedNodes),
                                                         NIceDb::TUpdate<Schema::Tablet::BackupPileId>(BackupPileId.GetLocalDb()),
                                                         NIceDb::TUpdate<Schema::Tablet::BackupPileAddedGeneration>(tablet.NodeFilter.BackupPileAddedGeneration),
@@ -548,6 +712,7 @@ public:
         }
 
         Self->CreateTabletFollowers(tablet, db, SideEffects);
+        Self->ForgetReleasedTablet(ownerIdx, db);
         Self->OwnerToTablet.emplace(ownerIdx, TabletId);
         Self->ObjectToTabletMetrics[tablet.ObjectId].IncreaseCount();
         Self->TabletTypeToTabletMetrics[tablet.Type].IncreaseCount();
@@ -565,17 +730,27 @@ public:
         }
 
         ProcessTablet(tablet, txc);
-
-        return true;
     }
 
     void Complete(const TActorContext& ctx) override {
-        const TOwnerIdxType::TValueType ownerIdx(OwnerId, OwnerIdx);
-        YDB_LOG_DEBUG("THive::TTxCreateTablet::Complete",
-            {"logPrefix", GetLogPrefix()},
-            {"ownerIdx", ownerIdx},
-            {"tabletId", TabletId},
-            {"sideEffects", SideEffects});
+        if (!BatchIndices.empty()) {
+            YDB_LOG_DEBUG("THive::TTxCreateTablet::Complete batch",
+                {"logPrefix", GetLogPrefix()},
+                {"owner", OwnerId},
+                {"batchSize", BatchIndices.size()},
+                {"ownerIdxs", JoinSeq(",", BatchIndices)},
+                {"sideEffects", SideEffects});
+            auto& counters = Self->TabletCounters->Percentile();
+            counters[NHive::COUNTER_CREATE_TABLET_BATCH_SIZE].IncrementFor(BatchIndices.size());
+            counters[NHive::COUNTER_CREATE_TABLET_BATCH_DURATION_MS].IncrementFor((ctx.Now() - ReceivedAt).MilliSeconds());
+        } else {
+            const TOwnerIdxType::TValueType ownerIdx(OwnerId, OwnerIdx);
+            YDB_LOG_DEBUG("THive::TTxCreateTablet::Complete",
+                {"logPrefix", GetLogPrefix()},
+                {"ownerIdx", ownerIdx},
+                {"tabletId", TabletId},
+                {"sideEffects", SideEffects});
+        }
         SideEffects.Complete(ctx, Self->Requests);
         Self->TabletCounters->Simple()[NHive::COUNTER_SEQUENCE_FREE].Set(Self->Sequencer.FreeSize());
         Self->TabletCounters->Simple()[NHive::COUNTER_SEQUENCE_ALLOCATED].Set(Self->Sequencer.AllocatedSequencesSize());

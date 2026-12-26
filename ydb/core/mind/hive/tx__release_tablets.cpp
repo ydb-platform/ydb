@@ -67,13 +67,17 @@ public:
                     NeedToProcessPendingOperations = true;
                 }
                 Self->CancelForcedReassigns(*tablet, SideEffects);
+                const auto owner = tablet->Owner;
                 Self->DeleteTablet(tablet->Id);
 
                 ui64 uniqPart = UniqPartFromTabletID(tabletId);
                 ui64 newOwnerId = request.GetNewOwnerID();
                 TSequencer::TSequence pointSeq(uniqPart);
 
-                db.Table<Schema::TabletOwners>().Key(pointSeq.Begin, pointSeq.End).Update<Schema::TabletOwners::OwnerId>(newOwnerId);
+                db.Table<Schema::TabletOwners>().Key(pointSeq.Begin, pointSeq.End).Update(
+                    NIceDb::TUpdate<Schema::TabletOwners::OwnerId>(newOwnerId),
+                    NIceDb::TUpdate<Schema::TabletOwners::ReleasedTabletOwner>(owner));
+                Self->ReleasedTabletByOwner[owner] = uniqPart;
                 Self->Keeper.AddOwnedSequence(newOwnerId, pointSeq);
             }
 

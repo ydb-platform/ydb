@@ -312,9 +312,12 @@ struct Schema : NIceDb::Schema {
         struct Begin : Column<1, NScheme::NTypeIds::Uint64> {};
         struct End : Column<2, NScheme::NTypeIds::Uint64> {};
         struct OwnerId : Column<3, NScheme::NTypeIds::Uint64> {};
+        // ReleaseTablets stores (Owner, OwnerIdx) on the single-tablet range
+        // so the old Hive can redirect batch retries without a TabletID.
+        struct ReleasedTabletOwner : Column<4, Tablet::Owner::ColumnType> {};
 
         using TKey = TableKey<Begin, End>;
-        using TColumns = TableColumns<Begin, End, OwnerId>;
+        using TColumns = TableColumns<Begin, End, OwnerId, ReleasedTabletOwner>;
     };
 
     struct TabletAvailabilityRestrictions : Table<20> {

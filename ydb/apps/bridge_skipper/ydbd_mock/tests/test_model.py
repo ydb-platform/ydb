@@ -343,19 +343,20 @@ class ValidateSnapshotTest(unittest.TestCase):
 
     def test_pending_operation_requires_an_inventory_index(self):
         for kind in ("ADD", "REMOVE"):
-            op = {"kind": kind, "pile_name": "b"}
+            op = {"operation_id": 1, "kind": kind, "pile_name": "b"}
             bad_indices = [{"pile_index": i} for i in (None, "1", 1.0, True, False, -1, 2)]
             for fields in [{}] + bad_indices:
                 with self.subTest(kind=kind, fields=fields):
-                    state = st([S, D], pending_pile_operation={**op, **fields})
+                    state = st([S, D], revision=1, pending_pile_operation={**op, **fields})
                     with self.assertRaises(ValueError):
                         state.validate(2)
 
     def test_pending_operation_uses_inventory_order_not_registry_slots(self):
         for kind in ("ADD", "REMOVE"):
             with self.subTest(kind=kind):
-                op = {"kind": kind, "pile_name": "b", "pile_index": 1}
-                state = st([S, D], configured_piles=["b", "a"], registry=["b", "a"], pending_pile_operation=op)
+                op = {"operation_id": 1, "kind": kind, "pile_name": "b", "pile_index": 1}
+                state = st([S, D], revision=1, configured_piles=["b", "a"], registry=["b", "a"],
+                           pending_pile_operation=op)
                 state.validate(2, ["a", "b"])
                 op["pile_index"] = 0
                 with self.assertRaises(ValueError):

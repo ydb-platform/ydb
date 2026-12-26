@@ -188,6 +188,9 @@ class ClusterState:
             op = self.pending_pile_operation
             if not isinstance(op, dict) or op.get("kind") not in ("ADD", "REMOVE"):
                 raise ValueError("invalid pending pile operation")
+            operation_id = op.get("operation_id")
+            if type(operation_id) is not int or not 0 < operation_id <= self.revision:
+                raise ValueError("invalid pending pile operation ID")
             name = op.get("pile_name")
             index = op.get("pile_index")
             if not isinstance(name, str) or (self.registry is not None and name not in self.registry):

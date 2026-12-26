@@ -1,4 +1,5 @@
 #include "consumer_collection.h"
+#include <util/system/guard.h>
 
 namespace NKikimr::NMemory {
 
@@ -10,27 +11,17 @@ constexpr ui64 BootstrapLimitDivisor = 8;
 }
 
 void TRegistrantConsumer::SetReport(TConsumerReport report) {
-    Used.store(report.Used);
-    Demand.store(report.Demand);
-    Reclaimable.store(report.Reclaimable);
-    MetadataBytes.store(report.MetadataBytes);
-    ActivePagesReservationPercent.store(report.ActivePagesReservationPercent);
-    LimitCap.store(report.LimitCap);
-}
-
-TConsumerReport TRegistrantConsumer::GetReport() const {
-    TConsumerReport report{
-        .Used = Used.load(),
-        .Demand = Demand.load(),
-        .Reclaimable = Reclaimable.load(),
-        .MetadataBytes = MetadataBytes.load(),
-        .ActivePagesReservationPercent = ActivePagesReservationPercent.load(),
-        .LimitCap = LimitCap.load(),
-    };
+    report.IntentBytes = Min(report.IntentBytes, report.Used);
     report.Demand = Max(report.Demand, report.Used);
     report.Reclaimable = Min(report.Reclaimable, report.Used);
     report.MetadataBytes = Min(report.MetadataBytes, report.Used - report.Reclaimable);
-    return report;
+    auto guard = Guard(Lock);
+    Report = report;
+}
+
+TConsumerReport TRegistrantConsumer::GetReport() const {
+    auto guard = Guard(Lock);
+    return Report;
 }
 
 TIntrusivePtr<TRegistrantConsumer> TConsumerCollection::Register(TActorId registrant, bool demandOnly) {
@@ -76,6 +67,7 @@ TConsumerCollection::TReport TConsumerCollection::GetReport() const {
         collectionReport.Total.Demand += report.Demand;
         collectionReport.Total.Reclaimable += report.Reclaimable;
         collectionReport.Total.MetadataBytes += report.MetadataBytes;
+        collectionReport.Total.IntentBytes += report.IntentBytes;
         collectionReport.BootstrapConsumers += !consumer->DemandOnly;
         collectionReport.Entries.push_back({ registrant, report, consumer->DemandOnly, retiring });
     }

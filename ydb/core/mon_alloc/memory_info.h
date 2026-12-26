@@ -11,6 +11,7 @@ struct TProcessMemoryInfo {
     std::optional<ui64> CGroupLimit;
     std::optional<ui64> MemTotal;
     std::optional<ui64> MemAvailable;
+    std::optional<ui64> Rss;
 };
 
 struct IProcessMemoryInfoProvider : public TThrRefBase {

@@ -87,7 +87,8 @@ Y_UNIT_TEST(ClampsEachEntry) {
     degraded->SetConsumption(500);
     AssertReport(degraded->GetReport(), 500, 500, 0);
 
-    invalid->SetReport({.Used = 100, .Demand = 50, .Reclaimable = 200});
+    invalid->SetReport({ .Used = 100, .Demand = 50, .Reclaimable = 200, .IntentBytes = 150 });
+    UNIT_ASSERT_VALUES_EQUAL(invalid->GetReport().IntentBytes, 100);
     AssertReport(invalid->GetReport(), 100, 100, 100);
     AssertReport(collection.GetReport().GetTotal(), 600, 600, 100);
 }
@@ -328,9 +329,14 @@ Y_UNIT_TEST(ConcurrentReports) {
             started.fetch_add(1);
             for (ui64 iteration = 0; !stop.load(); ++iteration) {
                 const ui64 used = iteration % FinalUsed;
-                consumer->SetReport({.Used = used, .Demand = used + 2, .Reclaimable = used / 3});
+                consumer->SetReport(
+                    { .Used = used,
+                      .Demand = used + 2,
+                      .Reclaimable = used / 3,
+                      .IntentBytes = used });
             }
-            consumer->SetReport({.Used = FinalUsed, .Demand = FinalUsed + 2, .Reclaimable = 0});
+            consumer->SetReport(
+                { .Used = FinalUsed, .Demand = FinalUsed + 2, .IntentBytes = FinalUsed });
         });
     }
     threads.emplace_back([&] {
@@ -346,7 +352,12 @@ Y_UNIT_TEST(ConcurrentReports) {
         std::this_thread::yield();
     }
     // The writers run for the whole loop; each replacement is written to before the next round
+    bool mixedReport = false;
     for (size_t round = 0; round < Rounds; ++round) {
+        for (const auto& consumer : stable) {
+            const auto snapshot = consumer->GetReport();
+            mixedReport |= snapshot.IntentBytes != snapshot.Used;
+        }
         const auto report = collection.GetReport();
         const auto& total = report.GetTotal();
         UNIT_ASSERT_C(total.Used <= (ReporterCount + 1) * FinalUsed, "sum overflow, total.Used = " << total.Used);
@@ -367,6 +378,8 @@ Y_UNIT_TEST(ConcurrentReports) {
     for (auto& thread : threads) {
         thread.join();
     }
+
+    UNIT_ASSERT(!mixedReport);
 
     // Every writer ends on a known report into its current object, so the sum is exact
     AssertReport(

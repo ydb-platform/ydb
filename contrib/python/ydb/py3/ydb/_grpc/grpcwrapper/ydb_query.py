@@ -101,11 +101,23 @@ class BeginTransactionResponse(IFromProto["ydb_query_pb2.BeginTransactionRespons
 @dataclass
 class CommitTransactionResponse(IFromProto["ydb_query_pb2.CommitTransactionResponse", "CommitTransactionResponse"]):
     status: Optional[ServerStatus]
+    commit_timestamp: Optional[public_types.VirtualTimestamp] = None
 
     @staticmethod
-    def from_proto(msg: ydb_query_pb2.CommitTransactionResponse) -> "CommitTransactionResponse":
+    def from_proto(
+        msg: ydb_query_pb2.CommitTransactionResponse,
+        database: Optional[str] = None,
+        endpoint: Optional[str] = None,
+    ) -> "CommitTransactionResponse":
         return CommitTransactionResponse(
             status=ServerStatus(msg.status, msg.issues),
+            commit_timestamp=(
+                public_types.VirtualTimestamp(
+                    msg.commit_timestamp.plan_step, msg.commit_timestamp.tx_id, database, endpoint
+                )
+                if msg.HasField("commit_timestamp")
+                else None
+            ),
         )
 
 
@@ -168,6 +180,7 @@ class ExecuteQueryRequest(IToProto):
     result_set_format: int
     arrow_format_settings: Optional[public_types.ArrowFormatSettings]
     pool_id: Optional[str]
+    type_mapping: Optional[typing.Mapping] = None
 
     def to_proto(self) -> ydb_query_pb2.ExecuteQueryRequest:
         tx_control = self.tx_control.to_proto() if self.tx_control is not None else self.tx_control
@@ -184,7 +197,7 @@ class ExecuteQueryRequest(IToProto):
             result_set_format=self.result_set_format,
             arrow_format_settings=arrow_format_settings,
             concurrent_result_sets=self.concurrent_result_sets,
-            parameters=convert.query_parameters_to_pb(self.parameters),
+            parameters=convert.query_parameters_to_pb(self.parameters, self.type_mapping),
         )
         if self.pool_id is not None:
             req.pool_id = self.pool_id

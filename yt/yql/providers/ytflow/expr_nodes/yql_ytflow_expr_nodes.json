@@ -181,17 +181,53 @@
             "Match": {"Type": "Callable", "Name": "YtflowOutput"},
             "Children": [
                 {"Index": 0, "Name": "Operation", "Type": "TYtflowOpBase"},
-                {"Index": 1, "Name": "OutputIndex", "Type": "TCoAtom"}
+                {"Index": 1, "Name": "OutputIndex", "Type": "TCoAtom"},
+                {"Index": 2, "Name": "Settings", "Type": "TCoNameValueTupleList"}
+            ]
+        },
+        {
+            "Name": "TYtflowPersistentSinkBase",
+            "Base": "TCallable",
+            "Match": {"Type": "CallableBase"},
+            "Builder": {"Generate": "None"},
+            "Children": [
+                {"Index": 0, "Name": "World", "Type": "TExprBase"},
+                {"Index": 1, "Name": "Output", "Type": "TYtflowOutput"}
             ]
         },
         {
             "Name": "TYtflowPersistentSink",
-            "Base": "TCallable",
+            "Base": "TYtflowPersistentSinkBase",
             "Match": {"Type": "Callable", "Name": "YtflowPersistentSink"},
             "Children": [
-                {"Index": 0, "Name": "World", "Type": "TExprBase"},
-                {"Index": 1, "Name": "Output", "Type": "TYtflowOutput"},
                 {"Index": 2, "Name": "Write", "Type": "TYtflowWriteWrap"}
+            ]
+        },
+        {
+            "Name": "TYtflowResultSink",
+            "Base": "TYtflowPersistentSinkBase",
+            "Match": {"Type": "Callable", "Name": "YtflowResultSink"},
+            "Children": [
+                {"Index": 2, "Name": "OutputName", "Type": "TCoAtom"}
+            ]
+        },
+        {
+            "Name": "TYtflowResultRun",
+            "Base": "TCallable",
+            "Match": {"Type": "Callable", "Name": "YtflowResultRun!"},
+            "Children": [
+                {"Index": 0, "Name": "World", "Type": "TExprBase"},
+                {"Index": 1, "Name": "ResultSinks", "Type": "TExprList"},
+                {"Index": 2, "Name": "Settings", "Type": "TCoNameValueTupleList"}
+            ]
+        },
+        {
+            "Name": "TYtflowResultOutput",
+            "Base": "TCallable",
+            "Match": {"Type": "Callable", "Name": "YtflowResultOutput"},
+            "Children": [
+                {"Index": 0, "Name": "Run", "Type": "TYtflowResultRun"},
+                {"Index": 1, "Name": "OutputName", "Type": "TCoAtom"}
             ]
         },
         {

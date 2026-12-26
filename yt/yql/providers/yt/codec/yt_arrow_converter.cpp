@@ -12,10 +12,8 @@
 #include <yql/essentials/parser/pg_wrapper/interface/arrow.h>
 #include <yql/essentials/providers/common/codec/yql_codec_type_flags.h>
 
-#include <library/cpp/yson/node/node_io.h>
 #include <library/cpp/yson/detail.h>
-#include <library/cpp/yson/varint.h>
-#include <util/stream/mem.h>
+#include <library/cpp/yson/parser_detail.h>
 
 #include <arrow/array/data.h>
 #include <arrow/type.h>
@@ -44,23 +42,27 @@ class IYsonYQLComplexTypeReader : public IYsonComplexTypeReader {
 public:
     virtual NUdf::TBlockItem GetItem(TYsonBuffer& buf) = 0;
     virtual NUdf::TBlockItem GetNotNull(TYsonBuffer&) = 0;
-    NUdf::TBlockItem GetNullableItem(TYsonBuffer& buf) {
-        char prev = buf.Current();
+    NUdf::TBlockItem GetNullableItem(TYsonBuffer& buf, bool externalOptional = false) {
+        const char marker = buf.Current();
+        if (marker == EntitySymbol) {
+            buf.Next();
+            return NUdf::TBlockItem();
+        }
         if constexpr (Native) {
-            if (prev == EntitySymbol) {
-                buf.Next();
-                return NUdf::TBlockItem();
+            if (!externalOptional) {
+                return GetNotNull(buf).MakeOptional();
             }
+            YQL_ENSURE(marker == BeginListSymbol);
+        } else if (marker != BeginListSymbol) {
+            // ReadYsonValueInTableFormat also accepts unwrapped optional values.
             return GetNotNull(buf).MakeOptional();
         }
         buf.Next();
-        if (prev == EntitySymbol) {
-            return NUdf::TBlockItem();
-        }
-        YQL_ENSURE(prev == BeginListSymbol);
-        if (buf.Current() == EndListSymbol) {
-            buf.Next();
-            return NUdf::TBlockItem();
+        if constexpr (!Native) {
+            if (buf.Current() == EndListSymbol) {
+                buf.Next();
+                return NUdf::TBlockItem();
+            }
         }
         auto result = GetNotNull(buf);
         if (buf.Current() == ListItemSeparatorSymbol) {
@@ -319,70 +321,50 @@ std::unique_ptr<IYtColumnConverter> CreateArrowNativeColumnConverter(
 };
 
 namespace {
-void SkipYson(TYsonBuffer& buf) {
-    switch (buf.Current()) {
-    case BeginListSymbol: {
-        buf.Next();
-        for (;;) {
-            if (buf.Current() == EndListSymbol) {
-                break;
-            }
-            SkipYson(buf);
-            if (buf.Current() == ListItemSeparatorSymbol) {
-                buf.Next();
-            }
-        }
-        buf.Next();
-        break;
-    }
-    case BeginAttributesSymbol:
-    case BeginMapSymbol: {
-        auto originalEnd = buf.Current()  == BeginMapSymbol ? EndMapSymbol : EndAttributesSymbol;
-        buf.Next();
-        for (;;) {
-            if (buf.Current() == originalEnd) {
-                break;
-            }
-            SkipYson(buf);
-            YQL_ENSURE(buf.Current() == KeyValueSeparatorSymbol);
-            buf.Next();
-            SkipYson(buf);
-            if (buf.Current() == KeyedItemSeparatorSymbol) {
-                buf.Next();
-            }
-        }
-        buf.Next();
-        break;
-    }
-    case StringMarker:
-        buf.Next();
-        buf.Skip(buf.ReadVarI32());
-        break;
-    case Uint64Marker:
-    case Int64Marker:
-        buf.Next();
-        Y_UNUSED(buf.ReadVarI64());
-        break;
-    case EntitySymbol:
-    case TrueMarker:
-    case FalseMarker:
-        buf.Next();
-        break;
-    case DoubleMarker:
-        buf.Next();
-        Y_UNUSED(buf.NextDouble());
-        break;
-    default:
-        YQL_ENSURE(false, "Unexpected char: " + std::string{buf.Current()});
-    }
-}
+
+struct TSkipYsonConsumer {
+    void OnStringScalar(TStringBuf) {}
+    void OnInt64Scalar(i64) {}
+    void OnUint64Scalar(ui64) {}
+    void OnDoubleScalar(double) {}
+    void OnBooleanScalar(bool) {}
+    void OnEntity() {}
+    void OnListItem() {}
+    void OnKeyedItem(TStringBuf) {}
+
+    void OnBeginList() {}
+    void OnEndList() {}
+    void OnBeginMap() {}
+    void OnEndMap() {}
+    void OnBeginAttributes() {}
+    void OnEndAttributes() {}
 };
 
 NUdf::TBlockItem ReadYson(TYsonBuffer& buf) {
-    const char* beg = buf.Data();
-    SkipYson(buf);
-    return NUdf::TBlockItem(std::string_view(beg, buf.Data() - beg));
+    // Parse YSON to determine its size
+    const char* begin = buf.Data();
+    NYson::TStringReader input(begin, begin + buf.Available());
+    TSkipYsonConsumer consumer;
+    NYson::NDetail::TParser<TSkipYsonConsumer, NYson::TStringReader, false> parser(
+        input, &consumer, /*consumeUntilEof=*/false, Nothing());
+    parser.DoParse(NYson::EYsonType::Node);
+
+    const size_t length = parser.Begin() - begin;
+    buf.Skip(length);
+    return NUdf::TBlockItem(std::string_view(begin, length));
 }
+
+std::string_view ReadYsonString(TYsonBuffer& buf) {
+    YQL_ENSURE(buf.Current() == StringMarker);
+    buf.Next();
+    const i32 length = buf.ReadVarI32();
+    YQL_ENSURE(length >= 0);
+    const char* data = buf.Data();
+    buf.Skip(length);
+    return std::string_view(data, length);
+}
+
+} // namespace
 
 template<bool Nullable, bool Native>
 class TTupleYsonReader final : public IYsonYQLComplexTypeReader<Native> {
@@ -430,12 +412,7 @@ public:
 
     NUdf::TBlockItem GetNotNull(TYsonBuffer& buf) override final {
         if constexpr (NUdf::EDataSlot::Yson != OriginalT) {
-            YQL_ENSURE(buf.Current() == StringMarker);
-            buf.Next();
-            const i32 length = buf.ReadVarI32();
-            auto res = NUdf::TBlockItem(NUdf::TStringRef(buf.Data(), length));
-            buf.Skip(length);
-            return res;
+            return NUdf::TBlockItem(ReadYsonString(buf));
         } else {
             return ReadYson(buf);
         }
@@ -453,30 +430,29 @@ public:
     }
 
     NUdf::TBlockItem GetNotNull(TYsonBuffer& buf) override final {
-        using TLayout = typename NUdf::TDataType<T>::TLayout;
-        size_t length = sizeof(TLayout) + sizeof(NUdf::TTimezoneId);
-        Y_ASSERT(buf.Available() == length);
-
-        TLayout date;
+        const TStringBuf data = ReadYsonString(buf);
+        typename NUdf::TDataType<T>::TLayout date;
         NUdf::TTimezoneId tz;
 
+        bool isValid = false;
         if constexpr (std::is_same_v<T, NUdf::TTzDate>) {
-            DeserializeTzDate({buf.Data(), length}, date, tz);
+            isValid = DeserializeTzDate(data, date, tz);
         } else if constexpr (std::is_same_v<T, NUdf::TTzDatetime>) {
-            DeserializeTzDatetime({buf.Data(), length}, date, tz);
+            isValid = DeserializeTzDatetime(data, date, tz);
         } else if constexpr (std::is_same_v<T, NUdf::TTzTimestamp>) {
-            DeserializeTzTimestamp({buf.Data(), length}, date, tz);
+            isValid = DeserializeTzTimestamp(data, date, tz);
         } else if constexpr (std::is_same_v<T, NUdf::TTzDate32>) {
-            DeserializeTzDate32({buf.Data(), length}, date, tz);
+            isValid = DeserializeTzDate32(data, date, tz);
         } else if constexpr (std::is_same_v<T, NUdf::TTzDatetime64>) {
-            DeserializeTzDatetime64({buf.Data(), length}, date, tz);
+            isValid = DeserializeTzDatetime64(data, date, tz);
         } else if constexpr (std::is_same_v<T, NUdf::TTzTimestamp64>) {
-            DeserializeTzTimestamp64({buf.Data(), length}, date, tz);
+            isValid = DeserializeTzTimestamp64(data, date, tz);
         } else {
             static_assert(sizeof(T) == 0, "Unsupported tz date type");
         }
 
-        buf.Skip(length);
+        YQL_ENSURE(isValid, "Invalid timezone index");
+
         NUdf::TBlockItem res {date};
         res.SetTimezoneId(tz);
         return res;
@@ -550,7 +526,9 @@ public:
         } else if constexpr (std::is_floating_point_v<T>) {
             YQL_ENSURE(buf.Current() == DoubleMarker);
             buf.Next();
-            return NUdf::TBlockItem(T(buf.NextDouble()));
+            double value;
+            buf.ReadMany(&value, sizeof(value));
+            return NUdf::TBlockItem(T(value));
         } else {
             static_assert(std::is_floating_point_v<T>);
         }
@@ -568,29 +546,11 @@ public:
     {}
 
     NUdf::TBlockItem GetItem(TYsonBuffer& buf) final {
-        char prev = buf.Current();
-        buf.Next();
-        if (prev == EntitySymbol) {
-            return NUdf::TBlockItem();
-        }
-        YQL_ENSURE(prev == BeginListSymbol);
-        if constexpr (!Native) {
-            if (buf.Current() == EndListSymbol) {
-                buf.Next();
-                return NUdf::TBlockItem();
-            }
-        }
-        auto result = Underlying_->GetItem(buf);
-        if (buf.Current() == ListItemSeparatorSymbol) {
-            buf.Next();
-        }
-        YQL_ENSURE(buf.Current() == EndListSymbol);
-        buf.Next();
-        return result.MakeOptional();
+        return this->GetNullableItem(buf, /*externalOptional=*/true);
     }
 
-    NUdf::TBlockItem GetNotNull(TYsonBuffer&) override final {
-        Y_ABORT("Can't be called");
+    NUdf::TBlockItem GetNotNull(TYsonBuffer& buf) override final {
+        return Underlying_->GetItem(buf);
     }
 private:
     IYsonComplexTypeReader::TPtr Underlying_;
@@ -893,19 +853,30 @@ private:
 };
 
 template<arrow::Type::type Expected>
-class TTopLevelSimpleCastConverter final : public TCastConverterBase<Expected> {
-    using TBase = TCastConverterBase<Expected>;
-
+class TTopLevelSimpleCastConverter final : public IYtColumnConverter {
 public:
-    TTopLevelSimpleCastConverter(std::shared_ptr<TYtColumnConverterSettings> settings)
-        : TBase(settings, std::make_unique<TPrimitiveColumnConverter<true, false>>(settings))
+    explicit TTopLevelSimpleCastConverter(std::shared_ptr<TYtColumnConverterSettings> settings)
+        : Settings_(std::move(settings))
     {}
 
-    arrow::Datum Cast(arrow::Datum datum) const override {
-        auto result = arrow::compute::Cast(datum, this->Settings_->ArrowType);
-        YQL_ENSURE(result.ok());
-        return *result;
+    arrow::Datum Convert(std::shared_ptr<arrow::ArrayData> block) override {
+        const bool isDictionary = block->type->id() == arrow::Type::DICTIONARY;
+        const auto& inputType = isDictionary
+            ? static_cast<const arrow::DictionaryType&>(*block->type).value_type()
+            : block->type;
+        YQL_ENSURE(inputType->id() == Expected);
+
+        arrow::compute::ExecContext ctx(&Settings_->Pool);
+        const auto options = arrow::compute::CastOptions::Safe();
+        arrow::Datum values(std::move(block));
+        if (isDictionary) {
+            values = ARROW_RESULT(arrow::compute::Cast(values, inputType, options, &ctx));
+        }
+        return ARROW_RESULT(arrow::compute::Cast(values, Settings_->ArrowType, options, &ctx));
     }
+
+private:
+    std::shared_ptr<TYtColumnConverterSettings> Settings_;
 };
 
 class TTopLevelAsIsConverter final : public IYtColumnConverter {
@@ -1022,6 +993,9 @@ std::unique_ptr<IYtColumnConverter> MakeYtColumnConverterImpl(std::shared_ptr<TY
             // YT type for bool is arrow::Type::BOOL, but yql type is arrow::Type::UINT8
             return std::make_unique<TTopLevelSimpleCastConverter<arrow::Type::BOOL>>(std::move(settings));
         case NUdf::EDataSlot::Json:
+            if (nativeYtTypeFlags & NTCF_JSON) {
+                return std::make_unique<TTopLevelAsIsConverter>(std::move(settings));
+            }
             return std::make_unique<TTopLevelSimpleCastConverter<arrow::Type::BINARY>>(std::move(settings));
         case NUdf::EDataSlot::Float:
             if (nativeYtTypeFlags & NTCF_FLOAT) {
@@ -1117,7 +1091,7 @@ std::unique_ptr<IYtColumnConverter> MakeYtColumnConverterImpl(std::shared_ptr<TY
         }
     }
     // Complex type and/or 2+ optional levels
-    return TBoolDispatcher<IYtColumnConverter, TComplexTypeYsonColumnConverter, std::shared_ptr<TYtColumnConverterSettings>>().Dispatch(std::move(settings), nativeYtTypeFlags, isTopOptional);
+    return TBoolDispatcher<IYtColumnConverter, TComplexTypeYsonColumnConverter, std::shared_ptr<TYtColumnConverterSettings>>().Dispatch(std::move(settings), nativeYtTypeFlags & NTCF_COMPLEX, isTopOptional);
 }
 
 } // namespace

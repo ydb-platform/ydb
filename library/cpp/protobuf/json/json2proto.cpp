@@ -689,42 +689,58 @@ namespace NProtobufJson {
             proto.GetReflection()->Swap(&proto, &msg);
             return;
         } else if (descriptor->well_known_type() == google::protobuf::Descriptor::WELLKNOWNTYPE_VALUE) {
-            google::protobuf::Value msg;
-            switch (json.GetType()) {
-            case NJson::JSON_UNDEFINED:
-                break;
-            case NJson::JSON_NULL:
-                msg.set_null_value({});
-                break;
-            case NJson::JSON_BOOLEAN:
-                msg.set_bool_value(json.GetBoolean());
-                break;
-            case NJson::JSON_INTEGER:
-            case NJson::JSON_DOUBLE:
-            case NJson::JSON_UINTEGER:
-                msg.set_number_value(json.GetDouble());
-                break;
-            case NJson::JSON_STRING:
-                msg.set_string_value(json.GetString());
-                break;
-            case NJson::JSON_MAP:
-            {
-                auto* structValue = msg.mutable_struct_value();
-                MergeJson2Proto(json, *structValue, config);
-                break;
-            }
-            case NJson::JSON_ARRAY:
-            {
-                auto* arrayValue = msg.mutable_list_value();
-                const auto& jsonArray = json.GetArray();
-                arrayValue->mutable_values()->Reserve(jsonArray.size());
-                for (const auto& item : jsonArray) {
-                    MergeJson2Proto(item, *arrayValue->add_values(), config);
-                }
-                break;
-            }
-            }
+            struct TVisitor {
+                const NJson::TJsonValue& Source;
+                google::protobuf::Value& Target;
+                const TJson2ProtoConfig& Config;
 
+                void operator()(NJson::TJsonValue::TUndefined) const {}
+
+                void operator()(std::nullptr_t) const {
+                    Target.set_null_value({});
+                }
+
+                void operator()(bool value) const {
+                    Target.set_bool_value(value);
+                }
+
+                // Match GetDouble(): unsupported integer-to-double conversions yield zero.
+                void operator()(long long value) const {
+                    Target.set_number_value(Source.IsDouble() ? static_cast<double>(value) : 0.0);
+                }
+
+                void operator()(unsigned long long value) const {
+                    Target.set_number_value(Source.IsDouble() ? static_cast<double>(value) : 0.0);
+                }
+
+                void operator()(double value) const {
+                    Target.set_number_value(value);
+                }
+
+                void operator()(const TString& value) const {
+                    Target.set_string_value(value);
+                }
+
+                void operator()(const NJson::TJsonValue::TMapType& map) const {
+                    auto& fields = *Target.mutable_struct_value()->mutable_fields();
+                    for (const auto& [key, value] : map) {
+                        google::protobuf::Value valueMsg;
+                        MergeJson2Proto(value, valueMsg, Config);
+                        fields[key] = std::move(valueMsg);
+                    }
+                }
+
+                void operator()(const NJson::TJsonValue::TArray& array) const {
+                    auto* arrayValue = Target.mutable_list_value();
+                    arrayValue->mutable_values()->Reserve(array.size());
+                    for (const auto& item : array) {
+                        MergeJson2Proto(item, *arrayValue->add_values(), Config);
+                    }
+                }
+            };
+
+            google::protobuf::Value msg;
+            json.Visit(TVisitor{json, msg, config});
             proto.GetReflection()->Swap(&proto, &msg);
             return;
         }

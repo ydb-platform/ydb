@@ -1,13 +1,80 @@
 #include "dynumber.h"
 
-#include <library/cpp/containers/stack_vector/stack_vec.h>
-
 #include <util/string/cast.h>
 #include <util/string/builder.h>
-#include <util/stream/buffer.h>
-#include <util/stream/format.h>
+#include <array>
 
 namespace NKikimr::NDyNumber {
+
+namespace {
+constexpr size_t MaxPrecision = 38;
+constexpr i64 MinPower = -129;
+constexpr i64 MaxPower = 126;
+
+struct TNormalizedNumber {
+    bool Negative = false;
+    i64 Power = 0;
+    std::array<char, MaxPrecision> Digits{};
+    size_t Precision = 0;
+
+    bool ParseMantissa(TStringBuf mantissa) {
+        bool afterDot = false;
+        size_t digitCount = 0;
+        for (char digit : mantissa) {
+            if (digit == '.' && !afterDot) {
+                afterDot = true;
+                continue;
+            }
+            if (digit < '0' || digit > '9') {
+                return false;
+            }
+            if (digit == '0' && !digitCount) {
+                Power -= afterDot;
+                continue;
+            }
+            Power += !afterDot;
+            ++digitCount;
+            // Zeros only contribute to precision once followed by a nonzero digit.
+            if (digit != '0') {
+                if (digitCount > MaxPrecision) {
+                    return false;
+                }
+                Digits[digitCount - 1] = digit - '0';
+                Precision = digitCount;
+            }
+        }
+        return true;
+    }
+};
+
+TMaybe<TNormalizedNumber> NormalizeDyNumber(TStringBuf str) {
+    TNormalizedNumber number;
+    number.Negative = str.SkipPrefix("-");
+    if (!number.Negative) {
+        str.SkipPrefix("+");
+    }
+    if (str.empty()) {
+        return Nothing();
+    }
+
+    i64 exponent = 0;
+    const auto separator = str.find_first_of("eE");
+    if (separator != TStringBuf::npos && !TryFromString(str.SubStr(separator + 1), exponent)) {
+        return Nothing();
+    }
+    if (!number.ParseMantissa(str.SubStr(0, separator))) {
+        return Nothing();
+    }
+    if (number.Precision) {
+        // Check before adding so even extreme exponents cannot overflow.
+        if (exponent < MinPower - number.Power || exponent > MaxPower - number.Power) {
+            return Nothing();
+        }
+        number.Power += exponent;
+    }
+    return number;
+}
+} // namespace
 
 bool IsValidDyNumber(TStringBuf buffer) {
     const auto size = buffer.size();
@@ -44,208 +111,36 @@ bool IsValidDyNumber(TStringBuf buffer) {
 }
 
 bool IsValidDyNumberString(TStringBuf str) {
-    if (str.empty()) {
-        return false;
-    }
-    auto s = str.data();
-    auto l = str.size();
-    const bool neg = '-' == *s;
-    if (neg || '+' == *s) {
-        ++s;
-        --l;
-    }
-    if (!l) {
-        return false;
-    }
-    bool hasDot = false;
-    auto beforeDot = 0U;
-    auto nonZeroAfterDot = 0U;
-    bool hasNonZeroAfterDot = false;
-    auto zeroAfterDot = 0U;
-    i16 ePower = 0;
-    auto tailZeros = 0U;
-    for (auto i = 0U; i < l; ++i) {
-        const auto c = s[i];
-        const bool isZero = '0' == c;
-        if (!hasDot && isZero && !beforeDot) {
-            continue;
-        }
-        if (c == '.') {
-            if (hasDot) {
-                return false;
-            }
-            hasDot = true;
-            continue;
-        }
-        if (c == 'e' || c == 'E') {
-            if (++i >= l) {
-                return false;
-            }
-            if (!TryFromString(s + i, l - i, ePower)) {
-                return false;
-            }
-            break;
-        }
-        if (!std::isdigit(c)) {
-            return false;
-        }
-        if (!hasDot) {
-            ++beforeDot;
-        } else {
-            if (!isZero) {
-                hasNonZeroAfterDot = true;
-            }
-            if (hasNonZeroAfterDot) {
-                if (isZero) {
-                    ++tailZeros;
-                } else {
-                    nonZeroAfterDot += tailZeros;
-                    tailZeros = 0U;
-                }
-            } else {
-                ++zeroAfterDot;
-                if (beforeDot) {
-                    ++tailZeros;
-                }
-            }
-        }
-    }
-    auto effectivePower = ePower;
-    if (beforeDot) {
-        effectivePower += beforeDot;
-    } else if (hasNonZeroAfterDot) {
-        effectivePower -= zeroAfterDot;
-    } else {
-        return true;
-    }
-    if (beforeDot + zeroAfterDot + nonZeroAfterDot > 38U) {
-        return false;
-    }
-    if (effectivePower < -129 || effectivePower > 126) {
-        return false;
-    }
-    return true;
+    return NormalizeDyNumber(str).Defined();
 }
 
 TMaybe<TString> ParseDyNumberString(TStringBuf str) {
-    if (str.empty()) {
+    const auto number = NormalizeDyNumber(str);
+    if (!number) {
         return Nothing();
     }
-    auto s = str.data();
-    auto l = str.size();
-    const bool neg = '-' == *s;
-    if (neg || '+' == *s) {
-        ++s;
-        --l;
-    }
-    if (!l) {
-        return Nothing();
-    }
-    bool hasDot = false;
-    auto beforeDot = 0U;
-    auto nonZeroAfterDot = 0U;
-    bool hasNonZeroAfterDot = false;
-    auto zeroAfterDot = 0U;
-    auto tailZerosBeforeDot = 0U;
-    i16 ePower = 0;
-    auto tailZeros = 0U;
-    TSmallVec<char> data;
-    data.reserve(l);
-    for (auto i = 0U; i < l; ++i) {
-        const auto c = s[i];
-        const bool isZero = '0' == c;
-        if (!hasDot && isZero && !beforeDot) {
-            continue;
-        }
-        if (c == '.') {
-            if (hasDot) {
-                return Nothing();
-            }
-            hasDot = true;
-            continue;
-        }
-        if (c == 'e' || c == 'E') {
-            if (++i >= l) {
-                return Nothing();
-            }
-            if (!TryFromString(s + i, l - i, ePower)) {
-                return Nothing();
-            }
-            break;
-        }
-        if (!std::isdigit(c)) {
-            return Nothing();
-        }
-        if (!hasDot) {
-            ++beforeDot;
-            if (isZero) {
-                ++tailZerosBeforeDot;
-            } else {
-                for (; tailZerosBeforeDot; --tailZerosBeforeDot) {
-                    data.emplace_back('\x00');
-                }
-                data.emplace_back(c - '0');
-            }
-        } else {
-            if (!isZero) {
-                hasNonZeroAfterDot = true;
-            }
-            if (hasNonZeroAfterDot) {
-                if (isZero) {
-                    ++tailZeros;
-                } else {
-                    for (; tailZerosBeforeDot; --tailZerosBeforeDot) {
-                        data.emplace_back('\x00');
-                    }
-                    for (; tailZeros; --tailZeros) {
-                        data.emplace_back('\x00');
-                        ++nonZeroAfterDot;
-                    }
-                    data.emplace_back(c - '0');
-                }
-            } else {
-                ++zeroAfterDot;
-                if (beforeDot) {
-                    ++tailZeros;
-                }
-            }
-        }
-    }
-    auto effectivePower = ePower;
-    if (beforeDot) {
-        effectivePower += beforeDot;
-    } else if (hasNonZeroAfterDot) {
-        effectivePower -= zeroAfterDot;
-    } else {
+    if (!number->Precision) {
         return "\x01";
     }
-    if (beforeDot + zeroAfterDot + nonZeroAfterDot > 38U) {
-        return Nothing();
-    }
-    if (effectivePower < -129 || effectivePower > 126) {
-        return Nothing();
-    }
-    if (data.size() % 2U) {
-        data.emplace_back('\x00');
-    }
-
+    const auto effectivePower = number->Power;
+    const bool neg = number->Negative;
+    // The zero-initialized array provides the padding nibble for odd precision.
+    const auto& data = number->Digits;
     TString result;
-    result.reserve(2U + (data.size() >> 1U));
+    result.reserve(2U + (number->Precision + 1) / 2);
     if (neg) {
         result.append('\x00');
         result.append(char(126 - effectivePower));
-        for (auto i = 0U; i < data.size(); i += 2U) {
+        for (auto i = 0U; i < number->Precision; i += 2U) {
             result.append((('\x0F' - data[i]) << '\x04') | ('\x0F' - data[i + 1]));
         }
     } else {
         result.append('\x02');
         result.append(char(effectivePower + 129));
-        for (auto i = 0U; i < data.size(); i += 2U) {
+        for (auto i = 0U; i < number->Precision; i += 2U) {
             result.append((data[i] << '\x04') | data[i + 1]);
         }
     }
-
-    // Cerr << str << ": " << HexText(TStringBuf{result.c_str(), result.size()}) << Endl;
 
     return result;
 }

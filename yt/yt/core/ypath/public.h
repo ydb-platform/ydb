@@ -16,7 +16,7 @@ class TBasicTokenizer;
 } // namespace NDetail
 
 using TTokenizer = NDetail::TBasicTokenizer<true>;
-using TTokenizerWithoutLiteralValues = NDetail::TBasicTokenizer<false>;
+using TTokenizerWithoutDecoding = NDetail::TBasicTokenizer<false>;
 
 template <class... TValidator>
 class TConstrainedRichYPath;

@@ -3,7 +3,7 @@ import pytest
 import yatest.common
 from yql_utils import get_supported_providers, get_param, is_xsqlfail, get_langver
 
-from test_utils import pytest_generate_tests_for_run, get_config, SQLRUN_PATH, SQL_FLAGS, get_case_file
+from test_utils import pytest_generate_tests_for_run, get_config, SQLRUN_PATH, get_sql2yql_gateway_args, get_case_file
 
 DEFAULT_LANG_VER = '2026.01'
 DATA_PATH = yatest.common.source_path('yql/essentials/tests/sql/suites')
@@ -32,7 +32,7 @@ def _get_langver(suite, case, data_path):
     return langver
 
 
-def run_sql2yql(program_sql, out_dir, err_file_path, langver):
+def run_sql2yql(program_sql, out_dir, err_file_path, langver, gateway_args):
     def out_file(name):
         return os.path.join(out_dir, name)
 
@@ -45,15 +45,13 @@ def run_sql2yql(program_sql, out_dir, err_file_path, langver):
 
     cmd_sql = [
         SQLRUN_PATH,
+        *gateway_args,
         *flags,
         '--yql',
         '--output=' + program_yql,
         '--syntax-version=1',
         '/dev/stdin',
     ]
-
-    if SQL_FLAGS:
-        cmd_sql.append('--flags=%s' % ','.join(SQL_FLAGS))
 
     with open(program_sql) as f:
         sql_res = yatest.common.process.execute(cmd_sql, check_exit_code=False, stdin=f, env={'YQL_DETERMINISTIC_MODE': '1'})
@@ -87,7 +85,8 @@ def test(suite, case, cfg, tmpdir):
 
     err_file_path = os.path.join(out_dir, 'err_file.out')
     langver = _get_langver(suite, case, data_path=DATA_PATH)
-    res = run_sql2yql(program_sql, out_dir, err_file_path, langver)
+    gateway_args = get_sql2yql_gateway_args(config, suite, DATA_PATH, out_dir)
+    res = run_sql2yql(program_sql, out_dir, err_file_path, langver, gateway_args)
 
     with open(program_sql) as f:
         program_sql_content = f.read()

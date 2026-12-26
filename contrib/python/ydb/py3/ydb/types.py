@@ -478,14 +478,19 @@ class OptionalType(AbstractTypeBuilder):
 
 
 class ListType(AbstractTypeBuilder):
-    __slots__ = ("_repr", "_proto")
+    __slots__ = ("_repr", "_proto", "_item")
 
     def __init__(self, list_type: typing.Union[AbstractTypeBuilder, PrimitiveType]) -> None:
         """
         :param list_type: List item type builder
         """
         self._repr = "List<%s>" % str(list_type)
+        self._item = list_type
         self._proto = _apis.ydb_value.Type(list_type=_apis.ydb_value.ListType(item=list_type.proto))
+
+    @property
+    def item(self) -> typing.Union[AbstractTypeBuilder, PrimitiveType]:
+        return self._item
 
     @property
     def proto(self) -> ydb_value_pb2.Type:
@@ -500,7 +505,7 @@ class ListType(AbstractTypeBuilder):
 
 
 class DictType(AbstractTypeBuilder):
-    __slots__ = ("__repr", "__proto")
+    __slots__ = ("__repr", "__proto", "__key", "__payload")
 
     def __init__(
         self,
@@ -512,12 +517,22 @@ class DictType(AbstractTypeBuilder):
         :param payload_type: Payload type builder
         """
         self._repr = "Dict<%s,%s>" % (str(key_type), str(payload_type))
+        self.__key = key_type
+        self.__payload = payload_type
         self._proto = _apis.ydb_value.Type(
             dict_type=_apis.ydb_value.DictType(
                 key=key_type.proto,
                 payload=payload_type.proto,
             )
         )
+
+    @property
+    def key(self) -> typing.Union[AbstractTypeBuilder, PrimitiveType]:
+        return self.__key
+
+    @property
+    def payload(self) -> typing.Union[AbstractTypeBuilder, PrimitiveType]:
+        return self.__payload
 
     @property
     def proto(self) -> ydb_value_pb2.Type:
@@ -637,6 +652,9 @@ class BulkUpsertColumns(AbstractTypeBuilder):
 class TypedValue:
     value: typing.Any
     value_type: typing.Optional[typing.Union[PrimitiveType, AbstractTypeBuilder]] = None
+
+    # Explicit schemas may intentionally project a subset of a model's fields.
+    _inferred_model_type = None
 
 
 def convert_floats_to_embedding_bytes(values: typing.Sequence[typing.Union[int, float]]) -> bytes:

@@ -5,7 +5,7 @@ import re
 import yatest.common
 import zlib
 
-from yql_utils import get_param as yql_get_param
+from yql_utils import get_gateway_cfg_patch, get_param as yql_get_param, merge_gateway_cfg_patch
 from google.protobuf import text_format
 import yql.essentials.providers.common.proto.gateways_config_pb2 as gateways_config_pb2
 
@@ -24,26 +24,24 @@ def _make_hash(x):
     return zlib.crc32(repr(x).encode("utf-8")) & 0xffffffff
 
 
-def get_sql_flags():
-    gateway_config = gateways_config_pb2.TGatewaysConfig()
+def get_sql2yql_gateway_args(config, suite, data_path, out_dir):
+    # Let sql2yql parse extended translation flags with their arguments.
+    path = yatest.common.source_path('yql/essentials/cfg/tests/gateways.conf')
+    patch = get_gateway_cfg_patch(config)
+    if patch:
+        gateways = gateways_config_pb2.TGatewaysConfig()
+        with open(path) as f:
+            text_format.Merge(f.read(), gateways)
+        merge_gateway_cfg_patch(os.path.join(data_path, suite, patch), gateways)
+        path = os.path.join(out_dir, 'gateways.conf')
+        with open(path, 'w') as f:
+            f.write(text_format.MessageToString(gateways))
 
-    with open(yatest.common.source_path('yql/essentials/cfg/tests/gateways.conf')) as f:
-        text_format.Merge(f.read(), gateway_config)
-
-    if yql_get_param('SQL_FLAGS'):
-        flags = yql_get_param('SQL_FLAGS').split(',')
-        gateway_config.SqlCore.TranslationFlags.extend(flags)
-
-    for flag in gateway_config.SqlCore.ExtendedTranslationFlags:
-        gateway_config.SqlCore.TranslationFlags.append(flag.Name)
-
-    return gateway_config.SqlCore.TranslationFlags
-
-
-try:
-    SQL_FLAGS = get_sql_flags()
-except BaseException:
-    SQL_FLAGS = None
+    args = ['--gateways-cfg=' + path]
+    flags = yql_get_param('SQL_FLAGS')
+    if flags:
+        args.append('--flags=' + flags)
+    return args
 
 
 def recursive_glob(root, begin_template=None, end_template=None):

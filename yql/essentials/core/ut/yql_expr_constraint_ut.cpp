@@ -796,6 +796,106 @@ Y_UNIT_TEST(SortedOverNestedFlatMap) {
     CheckConstraint<TSortedConstraintNode>(exprRoot, "LazyList", "Sorted(x[asc];z[asc])");
 }
 
+Y_UNIT_TEST(SortedOverListKeyProjection) {
+    const auto s = R"((
+        (let res (DataSink 'result))
+        (let list (Parameter 'rows (ListType (StructType '('key (DataType 'Uint32)) '('items (ListType (DataType 'Uint32)))))))
+        (let sorted (Sort list (Bool 'True) (lambda '(row) '((Member row 'key) (Member row 'items)))))
+        (let map (OrderedFlatMap sorted (lambda '(row) (Just (AsStruct '('k (Member row 'key)) '('v (Member row 'items)))))))
+        (let world (Write! world res (Key) map '()))
+        (return (Commit! world res))
+    ))";
+
+    TExprContext ctx;
+    const auto root = ParseAndAnnotate(s, ctx);
+    CheckConstraint<TSortedConstraintNode>(root, "OrderedFlatMap", "Sorted(k[asc];v[asc])");
+}
+
+Y_UNIT_TEST(SortedOverOptionalListFields) {
+    const auto s = R"((
+        (let res (DataSink 'result))
+        (let list (Parameter 'rows (ListType (StructType
+            '('items (OptionalType (ListType (DataType 'Uint32))))
+            '('key (DataType 'Uint32))))))
+        (let sorted (Sort list (Bool 'True) (lambda '(row) '((Member row 'items) (Member row 'key)))))
+        (let map (OrderedMap sorted (lambda '(row) (block '(
+            (let items (ListFromRange (Uint32 '0) (Member row 'key) (Uint32 '1)))
+            (let nested (OrderedMap items (lambda '(i) (AsStruct '('i i) '('v (Member row 'key))))))
+            (return (AsStruct '('copy (Member row 'items)) '('nested (Just nested)) '('wrapped (Just (Just nested)))))
+        )))))
+        (let world (Write! world res (Key) map '()))
+        (return (Commit! world res))
+    ))";
+
+    TExprContext ctx;
+    const auto root = ParseAndAnnotate(s, ctx);
+    CheckConstraint<TSortedConstraintNode>(root, "OrderedMap", "Sorted(copy[asc])");
+}
+
+Y_UNIT_TEST(SortedOverFilteredNestedList) {
+    for (const auto key : {"(Uint32 '0)", "(Member row 'key)"}) {
+        const TString s = TStringBuilder() << R"((
+        (let res (DataSink 'result))
+        (let list (Parameter 'rows (ListType (StructType '('key (DataType 'Uint32)) '('subkey (DataType 'Uint32))))))
+        (let sorted (Sort list (Bool 'True) (lambda '(row) '((Member row 'key) (Member row 'subkey)))))
+        (let map (OrderedFlatMap sorted (lambda '(row) (block '(
+            (let items (ListFromRange (Uint32 '0) (Member row 'subkey) (Uint32 '1)))
+            (let filtered (OrderedFlatMap items (lambda '(i) (OptionalIf (> i (Uint32 '1)) (AsStruct '('i i) '('k )"
+                                           << key << R"())))))
+            (let nested (OrderedFlatMap filtered (lambda '(i) (Just (AsStruct '('i (Member i 'i)) '('v (Member row 'subkey)))))))
+            (return (Just (AsStruct '('k (Member row 'key)) '('nested nested))))
+        )))))
+        (let world (Write! world res (Key) map '()))
+        (return (Commit! world res))
+    ))";
+
+        for (bool optimize : {false, true}) {
+            TExprContext exprCtx;
+            const auto root = ParseAndAnnotate(s, exprCtx, {.EnableOptimization = optimize});
+            CheckConstraint<TSortedConstraintNode>(root, "OrderedFlatMap", "Sorted(k[asc])");
+        }
+    }
+}
+
+Y_UNIT_TEST(SortedOverFlattenedNestedMaps) {
+    const auto s = R"((
+        (let res (DataSink 'result))
+        (let list (Parameter 'rows (ListType (StructType '('key (DataType 'Uint32)) '('subkey (DataType 'Uint32))))))
+        (let sorted (Sort list (Bool 'True) (lambda '(row) '((Member row 'key) (Member row 'subkey)))))
+        (let map (OrderedFlatMap sorted (lambda '(row) (block '(
+            (let items (ListFromRange (Uint32 '0) (Member row 'subkey) (Uint32 '1)))
+            (let inner (OrderedMap items (lambda '(i) (AsStruct '('v (Member row 'subkey))))))
+            (return (OrderedMap inner (lambda '(x) (AsStruct '('k (Member row 'key)) '('v (Member x 'v))))))
+        )))))
+        (let world (Write! world res (Key) map '()))
+        (return (Commit! world res))
+    ))";
+    TExprContext ctx;
+    const auto root = ParseAndAnnotate(s, ctx);
+    CheckConstraint<TSortedConstraintNode>(root, "OrderedFlatMap", "Sorted(k[asc];v[asc])");
+}
+
+Y_UNIT_TEST(IfWithDifferentSortOrigins) {
+    for (const auto branches : {"(Member row 'key) (Member x 'subkey)", "(Member x 'subkey) (Member row 'key)"}) {
+        const TString s = TStringBuilder() << R"((
+        (let res (DataSink 'result))
+        (let list (Parameter 'rows (ListType (StructType '('key (DataType 'Uint32)) '('subkey (DataType 'Uint32))))))
+        (let sorted (Sort list (Bool 'True) (lambda '(row) (Member row 'key))))
+        (let map (OrderedFlatMap sorted (lambda '(row) (block '(
+            (let items (Sort list (Bool 'True) (lambda '(i) (Member i 'subkey))))
+            (return (OrderedMap items (lambda '(x) (If (== (Member x 'subkey) (Uint32 '2)) )"
+                                           << branches << R"())))
+        )))))
+        (let world (Write! world res (Key) map '()))
+        (return (Commit! world res))
+    ))";
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(s, ctx);
+        CheckConstraint<TSortedConstraintNode>(root, "OrderedMap", "");
+        CheckConstraint<TSortedConstraintNode>(root, "OrderedFlatMap", "");
+    }
+}
+
 Y_UNIT_TEST(SortedOverNestedOrderedFlatMapWithSort) {
     const auto s = R"((
             (let res (DataSink 'result))

@@ -1,7 +1,12 @@
 import logging
 import sys
+import time
+
+import grpc
 
 import tenacity as tc
+
+from ydb.core.protos import blobstorage_base3_pb2, blobstorage_disk_pb2, grpc_pb2_grpc, msgbus_pb2
 
 logger = logging.getLogger(__name__)
 
@@ -79,3 +84,63 @@ def run_blobstorage_config_init_with_retry(nodes, host, cmd):
             )
         )
         sys.exit(status_line)
+
+
+def _pending_disks(config, expected):
+    nodes = {node.NodeId: node for node in config.Node}
+    pending = dict.fromkeys(expected, 'not registered')
+    for disk in config.PDisk:
+        node = nodes.get(disk.NodeId)
+        if node is None:
+            continue
+        key = (node.HostKey.Fqdn, disk.Path)
+        if key not in pending:
+            continue
+        if not node.Connected:
+            pending[key] = 'node disconnected'
+        elif disk.DriveStatus != blobstorage_base3_pb2.ACTIVE:
+            pending[key] = blobstorage_base3_pb2.EDriveStatus.Name(disk.DriveStatus)
+        elif not disk.PDiskMetrics.HasField('State'):
+            pending[key] = 'no state reported'
+        elif disk.PDiskMetrics.State != blobstorage_disk_pb2.TPDiskState.Normal:
+            pending[key] = blobstorage_disk_pb2.TPDiskState.E.Name(disk.PDiskMetrics.State)
+        else:
+            del pending[key]
+    return pending
+
+
+def wait_pdisks_ready(endpoint, drives, timeout=60):
+    expected = set(drives)
+    if not expected:
+        raise RuntimeError('No configured drives to check before database creation')
+    request = msgbus_pb2.TBlobStorageConfigRequest(Domain=1)
+    query = request.Request.Command.add().QueryBaseConfig
+    query.SuppressVSlots = True
+    query.SuppressGroups = True
+    start = time.monotonic()
+    deadline = start + timeout
+    ready = set()
+    detail = 'no response'
+    with grpc.insecure_channel(endpoint) as channel:
+        stub = grpc_pb2_grpc.TGRpcServerStub(channel)
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                reply = stub.BlobStorageConfig(request, timeout=min(5, remaining))
+                statuses = reply.BlobStorageConfigResponse.Status
+                if reply.Status == 1 and statuses and statuses[0].Success:
+                    pending = _pending_disks(statuses[0].BaseConfig, expected)
+                    current = expected.difference(pending)
+                    for host, path in sorted(current - ready):
+                        logger.info('PDisk ready after %.3fs: %s %s', time.monotonic() - start, host, path)
+                    ready = current
+                    if not pending:
+                        logger.info('All %d PDisks ready after %.3fs before database creation', len(expected), time.monotonic() - start)
+                        return
+                    detail = str(pending)
+                else:
+                    detail = statuses[0].ErrorDescription if statuses else f'BSC request status {reply.Status}'
+            except grpc.RpcError as exc:
+                detail = str(exc)
+            logger.info('Waiting for PDisks on %s: %s', endpoint, detail)
+            time.sleep(max(0, min(1, deadline - time.monotonic())))
+    raise RuntimeError(f'PDisk readiness timeout after {timeout}s on {endpoint}: {detail}')

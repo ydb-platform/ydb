@@ -5,6 +5,8 @@ This command performs no network access or upload. Retain the emitted manifest
 and SHA256 beside the archive for repository-owner approval before registration.
 """
 import argparse
+from contextlib import ExitStack
+import ctypes
 import hashlib
 import gzip
 import json
@@ -14,6 +16,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -221,20 +224,51 @@ def linux_closure(browser, native, readelf=None):
         print(json.dumps({"elf_names": len(definitions), "highest_required_glibc": ".".join(map(str, highest_glibc)),
                           "supported_host_glibc_baseline": "2.31", "non_glibc_version_closure": "passed"}))
         return
+    # ldd can report missing symbol versions even when it exits successfully.
+    env["LC_ALL"] = "C"
     for binary in files:
         result = subprocess.run(["ldd", str(binary)], env=env, text=True,
                                 capture_output=True, check=False)
         if result.returncode:
             raise ValueError("ldd failed for %s: %s" % (binary, result.stderr))
+        for diagnostic in (result.stdout + "\n" + result.stderr).splitlines():
+            if ": version " in diagnostic and " not found (required by " in diagnostic:
+                raise ValueError("missing native symbol version for %s: %s" % (binary, diagnostic.strip()))
         for line in result.stdout.splitlines():
-            if "not found" in line:
+            # Strip the load address, preserving spaces in the resolved path.
+            entry = re.sub(r"\s+\(0x[0-9a-fA-F]+\)$", "", line.strip())
+            parts = re.split(r"\s+=>\s+", entry, maxsplit=1)
+            name, resolved = parts[0], parts[-1]
+            if resolved == "not found":
                 raise ValueError("missing native dependency of %s: %s" % (binary, line.strip()))
-            name = line.strip().split(" ", 1)[0]
-            if not name or name.startswith("linux-vdso") or HOST_GLIBC.fullmatch(Path(name).name):
+            if not entry or entry in ("linux-vdso.so.1", "statically linked"):
                 continue
-            match = re.search(r"(?:=>\s*)?(/[^ ]+)", line)
-            if match and not Path(match[1]).resolve().is_relative_to(native.resolve()):
+            path = Path(resolved)
+            # Relative dependencies can exist only in the build working directory.
+            if not path.is_absolute():
+                raise ValueError("relative native dependency of %s: %s" % (binary, line.strip()))
+            if HOST_GLIBC.fullmatch(Path(name).name):
+                continue
+            if not path.resolve().is_relative_to(native.resolve()):
                 raise ValueError("unbundled native dependency of %s: %s" % (binary, line.strip()))
+
+
+def publish_directory(source, target):
+    # Path.rename() can silently replace an empty directory created after
+    # the initial existence check. Request exclusive rename on the build host.
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(source), os.fsencode(target)
+    if sys.platform == "linux" and hasattr(libc, "renameat2"):
+        at_fdcwd, rename_noreplace = -100, 1
+        result = libc.renameat2(at_fdcwd, src, at_fdcwd, dst, rename_noreplace)
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        rename_excl = 0x00000004
+        result = libc.renamex_np(src, dst, rename_excl)
+    else:
+        raise OSError("exclusive directory rename unavailable on this host")
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(target))
 
 
 def prepare(args):
@@ -252,8 +286,11 @@ def prepare(args):
     verify_staged_browser(args.browser, getattr(args, "browser_archive", None), args.platform)
     verify_staged_fonts(args.fonts, args.font_license)
     output = args.output.resolve()
+    for source in (args.playwright, args.browser, args.native, args.native_licenses):
+        if source is not None and output.is_relative_to(source.resolve()):
+            raise ValueError("bundle output must be outside the source tree: %s" % source)
     output.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="skipper-browser-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="skipper-browser-", dir=output) as temporary:
         root = Path(temporary) / "bundle"
         root.mkdir()
         copy_tree(args.playwright, root / "node_modules" / "playwright-core")
@@ -291,10 +328,9 @@ def prepare(args):
                 manifest["files"][str(path.relative_to(root))] = sha256(path)
         (root / "bundle.json").write_text(json.dumps(manifest, indent=2) + "\n")
         prepared = output / args.platform
-        if prepared.exists():
+        if prepared.exists() or prepared.is_symlink():
             raise ValueError("prepared output directory already exists: %s" % prepared)
-        shutil.copytree(root, prepared, symlinks=True)
-        archive = output / ("skipper-browser-%s-pw%s-r%s.tar.gz" % (args.platform, PLAYWRIGHT, REVISION))
+        archive = Path(temporary) / ("skipper-browser-%s-pw%s-r%s.tar.gz" % (args.platform, PLAYWRIGHT, REVISION))
         # Normalize ownership/timestamps so approval hashes reproduce.
         def normalize(info):
             info.uid = info.gid = 0
@@ -307,8 +343,19 @@ def prepare(args):
                     for path in sorted(root.iterdir()):
                         packed.add(path, arcname=path.name, filter=normalize)
         manifest["archive_sha256"] = sha256(archive)
-        (output / (archive.name + ".manifest.json")).write_text(json.dumps(manifest, indent=2) + "\n")
-        print(json.dumps({"archive": str(archive), "sha256": manifest["archive_sha256"],
+        report = archive.with_name(archive.name + ".manifest.json")
+        report.write_text(json.dumps(manifest, indent=2) + "\n")
+
+        # Publish complete files without replacing existing outputs. The directory
+        # is the last step, so a failed publication can be retried in place.
+        with ExitStack() as rollback:
+            for staged in (archive, report):
+                target = output / staged.name
+                os.link(staged, target)
+                rollback.callback(target.unlink)
+            publish_directory(root, prepared)
+            rollback.pop_all()
+        print(json.dumps({"archive": str(output / archive.name), "sha256": manifest["archive_sha256"],
                           "upload": "not performed; repository-owner approval required"}))
 
 

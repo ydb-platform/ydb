@@ -235,6 +235,81 @@ class BundleProvenanceTest(unittest.TestCase):
             for name, expected in manifest["files"].items():
                 self.assertEqual(hashlib.sha256(packed.extractfile(name).read()).hexdigest(), expected, name)
 
+    def test_preparation_can_retry_after_archive_write_failure(self):
+        args, upstream = self.preparation()
+        args.output.mkdir()
+        existing = args.output / "keep.txt"
+        existing.write_bytes(b"keep")
+        with mock.patch.object(self.preparer.gzip.GzipFile, "write", side_effect=OSError("archive write failed")):
+            with self.assertRaisesRegex(OSError, "archive write failed"):
+                self.prepare(args, upstream)
+
+        leftovers = set(args.output.iterdir())
+        self.prepare(args, upstream)
+        self.assertEqual(leftovers, {existing})
+        self.assertEqual(existing.read_bytes(), b"keep")
+        self.assertTrue((args.output / PLATFORM / "bundle.json").is_file())
+        archive, = args.output.glob("*.tar.gz")
+        manifest = json.loads((args.output / (archive.name + ".manifest.json")).read_text())
+        self.assertEqual(manifest["archive_sha256"], digest(archive))
+
+    def test_preparation_rejects_staging_inside_a_source_tree(self):
+        args, upstream = self.preparation()
+        args.output = args.playwright / "output"
+        with self.assertRaisesRegex(ValueError, "bundle output must be outside the source tree"):
+            self.prepare(args, upstream)
+        self.assertFalse(args.output.exists())
+
+    def test_preparation_preserves_existing_output_directory(self):
+        args, upstream = self.preparation()
+        prepared = args.output / PLATFORM
+        prepared.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "prepared output directory already exists"):
+            self.prepare(args, upstream)
+        self.assertEqual(set(args.output.iterdir()), {prepared})
+        self.assertEqual(list(prepared.iterdir()), [])
+
+    def test_preparation_preserves_existing_archive_and_manifest(self):
+        args, upstream = self.preparation()
+        args.output.mkdir()
+        archive = args.output / ("skipper-browser-%s-pw%s-r%s.tar.gz" % (
+            PLATFORM, self.preparer.PLAYWRIGHT, self.preparer.REVISION))
+        for existing in (archive, args.output / (archive.name + ".manifest.json")):
+            with self.subTest(existing=existing.name):
+                existing.write_bytes(b"keep")
+                with self.assertRaises(FileExistsError):
+                    self.prepare(args, upstream)
+                self.assertEqual(set(args.output.iterdir()), {existing})
+                self.assertEqual(existing.read_bytes(), b"keep")
+                existing.unlink()
+
+    def test_preparation_preserves_directory_created_during_publication(self):
+        args, upstream = self.preparation()
+        prepared = args.output / PLATFORM
+        link = os.link
+
+        def create_directory_after_link(source, target):
+            link(source, target)
+            if target.name.endswith(".manifest.json"):
+                prepared.mkdir(mode=0o700)
+                self.created_inode = prepared.stat().st_ino
+
+        with mock.patch.object(os, "link", side_effect=create_directory_after_link):
+            with self.assertRaises(FileExistsError):
+                self.prepare(args, upstream)
+        self.assertEqual(set(args.output.iterdir()), {prepared})
+        self.assertEqual(prepared.stat().st_ino, self.created_inode)
+        self.assertEqual(list(prepared.iterdir()), [])
+
+    def test_preparation_rolls_back_files_when_directory_publication_fails(self):
+        args, upstream = self.preparation()
+        with mock.patch.object(self.preparer, "publish_directory", side_effect=OSError("rename failed")):
+            with self.assertRaisesRegex(OSError, "rename failed"):
+                self.prepare(args, upstream)
+        self.assertEqual(list(args.output.iterdir()), [])
+        self.prepare(args, upstream)
+        self.assertTrue((args.output / PLATFORM / "bundle.json").is_file())
+
     def test_preparation_rejects_tampered_pinned_archive(self):
         args, upstream = self.preparation()
         args.browser_archive.write_bytes(args.browser_archive.read_bytes() + b"tampered-archive")
@@ -345,6 +420,49 @@ class BundleProvenanceTest(unittest.TestCase):
         native = self.root / "native"
         native.mkdir()
         return browser, native
+
+    def test_linux_closure_checks_entire_ldd_path_with_spaces(self):
+        browser, native = self.linux_closure_fixture()
+        native = native.rename(self.root / "browser builds")
+        library = native / "libfixture.so"
+        library.touch()
+        result = SimpleNamespace(returncode=0, stderr="", stdout=f"libfixture.so => {library} (0x1234)\n")
+        with mock.patch.object(self.preparer.subprocess, "run", return_value=result):
+            self.preparer.linux_closure(browser, native)
+            result.stdout = f"libfixture.so => {native} outside/libfixture.so (0x1234)\n"
+            with self.assertRaisesRegex(ValueError, "unbundled native dependency"):
+                self.preparer.linux_closure(browser, native)
+            result.stdout = "libfixture.so => not found\n"
+            with self.assertRaisesRegex(ValueError, "missing native dependency"):
+                self.preparer.linux_closure(browser, native)
+
+    def test_linux_closure_rejects_relative_dependencies(self):
+        browser, native = self.linux_closure_fixture()
+        result = SimpleNamespace(returncode=0, stderr="", stdout="linux-vdso.so.1 (0x1234)\nstatically linked\n")
+        with mock.patch.object(self.preparer.subprocess, "run", return_value=result):
+            self.preparer.linux_closure(browser, native)
+            for entry in ("./libx.so", "libx.so => local libs/libx.so", "./libc.so.6"):
+                with self.subTest(entry=entry):
+                    result.stdout = f"{entry} (0x1234)\n"
+                    with self.assertRaisesRegex(ValueError, "relative native dependency"):
+                        self.preparer.linux_closure(browser, native)
+
+    def test_linux_closure_rejects_missing_symbol_version_on_ldd_success(self):
+        browser, native = self.linux_closure_fixture()
+        native = native.rename(self.root / "browser builds")
+        consumer = native / "libconsumer.so"
+        consumer.write_bytes(b"\x7fELFconsumer")
+        diagnostic = f"{consumer}: /lib/libc.so.6: version `GLIBC_2.38' not found (required by {consumer})\n"
+        resolved = "libc.so.6 => /lib/libc.so.6 (0x1234)\n"
+
+        def ldd(command, **kwargs):
+            if command == ["ldd", str(consumer)]:
+                return SimpleNamespace(returncode=0, stdout=diagnostic + resolved, stderr="")
+            return SimpleNamespace(returncode=0, stdout=resolved, stderr="")
+
+        with mock.patch.object(self.preparer.subprocess, "run", side_effect=ldd):
+            with self.assertRaisesRegex(ValueError, "missing native symbol version.*GLIBC_2[.]38"):
+                self.preparer.linux_closure(browser, native)
 
     def test_linux_closure_accepts_recognized_glibc_requirements(self):
         browser, native = self.linux_closure_fixture()

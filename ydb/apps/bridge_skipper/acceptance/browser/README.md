@@ -87,8 +87,10 @@ python3 prepare_bundle.py --platform darwin-arm64 --playwright /private/tmp/skip
 python3 prepare_bundle.py --platform linux-x86_64 --playwright /private/tmp/skipper-browser-bundles/package --playwright-archive /private/tmp/skipper-browser-bundles/playwright-core-1.64.1.tgz --browser /private/tmp/skipper-browser-bundles/linux-x86_64 --browser-archive /private/tmp/skipper-browser-bundles/chrome-headless-shell-linux64.zip --native /private/tmp/skipper-browser-bundles/native-libs --native-licenses /private/tmp/skipper-browser-bundles/native-licenses --readelf /path/to/pinned/llvm-readelf --font /private/tmp/skipper-browser-bundles/fonts/DejaVuSans.ttf --font /private/tmp/skipper-browser-bundles/fonts/DejaVuSansMono.ttf --font-license /private/tmp/skipper-browser-bundles/fonts/LICENSE_DEJAVU --provenance /private/tmp/skipper-browser-bundles/PROVENANCE-linux-x86_64.json --output /private/tmp/skipper-browser-bundles/output
 ```
 
-`prepare_bundle.py` refuses to overwrite an existing extracted output directory;
-use a fresh output root for reproduction. For macOS omit `--native` and provide
+`prepare_bundle.py` stages the bundle under the output root and refuses to
+overwrite an existing extracted directory, archive or manifest. Use a fresh
+output root outside the source trees. If writing the archive fails, retry
+with the same output root. For macOS omit `--native` and provide
 an unpacked browser directory containing
 `chrome-headless-shell-mac-arm64/chrome-headless-shell`. Linux's directory must
 contain `chrome-headless-shell-linux64/chrome-headless-shell`. Cross preparation

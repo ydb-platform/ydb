@@ -259,6 +259,16 @@ public:
     using TImportRPC::TImportRPC;
 };
 
+template <>
+IActor* TEvImportFromS3Request::CreateRpcActor(IRequestOpCtx* request) {
+    return new TImportFromS3RPC(request);
+}
+
+template <>
+IActor* TEvImportFromFsRequest::CreateRpcActor(IRequestOpCtx* request) {
+    return new TImportFromFsRPC(request);
+}
+
 void DoImportFromS3Request(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {
     f.RegisterActor(new TImportFromS3RPC(p.release()));
 }

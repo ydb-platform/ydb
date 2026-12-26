@@ -410,11 +410,12 @@ void AuditLogExportStart(const NKikimrExport::TEvCreateExportRequest& request, c
     _AuditLogXxportStart(request, response, "EXPORT START", ExportKindSpecificParts(request.GetRequest()), SS);
 }
 
-void AuditLogExportSecret(const TExportInfo& info, const TString& path, TSchemeShard* SS) {
+template <typename TInfo>
+void AuditLogSecret(const TInfo& info, const TString& path, const TString& operation, TSchemeShard* SS) {
     const auto databasePath = TPath::Init(info.DomainPathId, SS);
     auto [cloudId, folderId, databaseId] = GetDatabaseCloudIds(databasePath);
     AuditLogXxport({
-        .OperationName = "EXPORT SECRET",
+        .OperationName = operation,
         .Id = info.Id,
         .Uid = info.Uid,
         .RemoteAddress = NAddressClassifier::ExtractAddress(info.PeerName),
@@ -428,6 +429,14 @@ void AuditLogExportSecret(const TExportInfo& info, const TString& path, TSchemeS
         .FolderId = folderId,
         .ResourceId = databaseId,
     });
+}
+
+void AuditLogExportSecret(const TExportInfo& info, const TString& path, TSchemeShard* SS) {
+    AuditLogSecret(info, path, "EXPORT SECRET", SS);
+}
+
+void AuditLogImportSecret(const TImportInfo& info, const TString& path, TSchemeShard* SS) {
+    AuditLogSecret(info, path, "IMPORT SECRET", SS);
 }
 
 void AuditLogImportStart(const NKikimrImport::TEvCreateImportRequest& request, const NKikimrImport::TEvCreateImportResponse& response, TSchemeShard* SS) {

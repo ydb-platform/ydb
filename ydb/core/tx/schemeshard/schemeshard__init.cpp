@@ -5247,6 +5247,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     TImportInfo::TPtr importInfo = new TImportInfo(id, uid, kind, settings, domainPathId, peerName);
                     importInfo->EnableBackupTableChecksum =
                         rowset.GetValueOrDefault<Schema::Imports::EnableTableChecksum>(false);
+                    importInfo->ImportSecrets = rowset.GetValueOrDefault<Schema::Imports::ImportSecrets>(false);
 
                     if (rowset.HaveValue<Schema::Imports::UserSID>()) {
                         importInfo->UserSID = rowset.GetValue<Schema::Imports::UserSID>();
@@ -5361,6 +5362,12 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         NKikimrSchemeOp::TImportKesus kesus;
                         Y_ABORT_UNLESS(ParseFromStringNoSizeLimit(kesus, rowset.GetValue<Schema::ImportItems::Kesus>()));
                         item.Kesus = std::move(kesus);
+                    }
+                    if (rowset.HaveValue<Schema::ImportItems::Secret>()) {
+                        NKikimrSchemeOp::TSecretDescription secret;
+                        Y_ABORT_UNLESS(ParseFromStringNoSizeLimit(secret, rowset.GetValue<Schema::ImportItems::Secret>()));
+                        item.Secret = std::move(secret);
+                        importInfo->SecretItemIndices.push_back(itemIdx);
                     }
                     item.WaitTxId = rowset.GetValueOrDefault<Schema::ImportItems::WaitTxId>(InvalidTxId);
                     item.NextIndexIdx = rowset.GetValueOrDefault<Schema::ImportItems::NextIndexIdx>(0);

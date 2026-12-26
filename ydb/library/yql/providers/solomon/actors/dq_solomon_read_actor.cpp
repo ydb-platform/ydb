@@ -636,7 +636,8 @@ private:
         auto& batch = *newDataBatch->Get();
         auto request = std::move(batch.Request);
 
-        if (batch.Response.Status == NSo::EStatus::STATUS_RETRIABLE_ERROR) {
+        const bool retriable = batch.Response.Status == NSo::EStatus::STATUS_RETRIABLE_ERROR;
+        if (retriable) {
             if (auto retryIt = PendingDataRequests.find(request); retryIt != PendingDataRequests.end() && retryIt->second) {
                 if (auto delay = retryIt->second->GetNextRetryDelay(batch.Response)) {
                     SOURCE_LOG_D("HandleNewDataBatch: retrying data request, delay: " << delay->MilliSeconds());
@@ -663,7 +664,8 @@ private:
         if (batch.Response.Status != NSo::EStatus::STATUS_OK) {
             TIssues issues{ TIssue(batch.Response.Error) };
             SOURCE_LOG_W("Got " << "error data response[" << newDataBatch->Cookie << "] from solomon: " << issues.ToOneLineString());
-            Send(ComputeActorId, new TEvAsyncInputError(InputIndex, issues, NYql::NDqProto::StatusIds::BAD_REQUEST));
+            const auto status = retriable ? NYql::NDqProto::StatusIds::UNAVAILABLE : NYql::NDqProto::StatusIds::BAD_REQUEST;
+            Send(ComputeActorId, new TEvAsyncInputError(InputIndex, issues, status));
             return false;
         }
 

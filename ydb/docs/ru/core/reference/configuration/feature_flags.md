@@ -98,6 +98,7 @@ feature_flags:
 | `collect_hour_metric`                                    | Сбор [часовых метрик запросов](../../dev/system-views.md#query-metrics) в представлении `query_metrics_one_hour` |
 | `switch_to_config_v2`                                    | Переход с конфигурации V1 на [конфигурацию V2](../../devops/configuration-management/migration/migration-to-v2.md) |
 | `enable_streaming_queries`                               | Включение [потоковых запросов](../../concepts/streaming-query/streaming-query.md) |
+| `enable_streaming_query_read_from`                       | Выбор [начальной позиции чтения из топика](../../dev/streaming-query/read-from.md) в потоковых запросах с помощью `READ_FROM` |
 | `enable_user_attributes_in_topic_query`                  | [Пользовательские атрибуты сообщений](../../concepts/query_execution/topics.md#system-metadata) в запросах к топикам через `__ydb_user_attributes` |
 | `enable_stable_node_names`                               | Включение [стабильных имен динамических узлов](node_broker_config.md) |
 | `enable_alter_database`                                  | Оператор [`ALTER DATABASE`](../../yql/reference/syntax/alter_database/index.md): изменение владельца и настроек базы данных |

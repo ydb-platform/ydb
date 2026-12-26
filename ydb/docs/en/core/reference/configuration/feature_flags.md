@@ -98,6 +98,7 @@ feature_flags:
 | `collect_hour_metric` | Collecting [hourly query metrics](../../dev/system-views.md#query-metrics) in the `query_metrics_one_hour` view |
 | `switch_to_config_v2` | Switching from configuration V1 to [configuration V2](../../devops/configuration-management/migration/migration-to-v2.md) |
 | `enable_streaming_queries` | Enabling [streaming queries](../../concepts/streaming-query/streaming-query.md) |
+| `enable_streaming_query_read_from` | Specifying the [starting position in a topic](../../dev/streaming-query/read-from.md) in streaming queries using `READ_FROM` |
 | `enable_user_attributes_in_topic_query` | [User-defined message attributes](../../concepts/query_execution/topics.md#system-metadata) in topic queries via `__ydb_user_attributes` |
 | `enable_stable_node_names` | Enabling [stable names for dynamic nodes](node_broker_config.md) |
 | `enable_alter_database` | [`ALTER DATABASE`](../../yql/reference/syntax/alter_database/index.md) statement: changing the owner and settings of a database |

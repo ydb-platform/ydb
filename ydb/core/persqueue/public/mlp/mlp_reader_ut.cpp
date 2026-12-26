@@ -89,10 +89,10 @@ Y_UNIT_TEST_SUITE(TMLPReaderTests) {
         UNIT_ASSERT_LE_C(response->WaitDuration, waitDurationMajor, LabeledOutput(response->WaitDuration, waitDurationMajor));
     }
 
-    Y_UNIT_TEST(LoadAwareBalancingPrefersPartitionWithReadyMessages) {
+    void TestLoadAwareBalancing(bool enableAfterReports) {
         auto setup = CreateSetup();
         auto& runtime = setup->GetRuntime();
-        runtime.GetAppData().FeatureFlags.SetEnableMLPLoadAwareReadBalancing(true);
+        runtime.GetAppData().FeatureFlags.SetEnableMLPLoadAwareReadBalancing(!enableAfterReports);
 
         CreateTopic(setup, "/Root/topic1", "mlp-consumer", 2);
 
@@ -122,6 +122,7 @@ Y_UNIT_TEST_SUITE(TMLPReaderTests) {
         WriteMany(setup, "/Root/topic1", 1, 100, 50);
         // Wait until both partitions report their load.
         Sleep(TDuration::Seconds(4));
+        runtime.GetAppData().FeatureFlags.SetEnableMLPLoadAwareReadBalancing(true);
 
         // Round-robin would send half of the requests to partition 0.
         size_t empty = 0;
@@ -135,6 +136,14 @@ Y_UNIT_TEST_SUITE(TMLPReaderTests) {
         }
         // Every tenth request may check the partition without ready messages.
         UNIT_ASSERT_LE_C(empty, 2, empty);
+    }
+
+    Y_UNIT_TEST(LoadAwareBalancingPrefersPartitionWithReadyMessages) {
+        TestLoadAwareBalancing(false);
+    }
+
+    Y_UNIT_TEST(LoadAwareBalancingIsEnabledOnTheFly) {
+        TestLoadAwareBalancing(true);
     }
 
     Y_UNIT_TEST(TopicWithData) {

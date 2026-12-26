@@ -254,7 +254,8 @@ public:
 
     ui64 GetFirstOffset() const;
     size_t GetMessageCount() const;
-    // The number of messages that can be returned to readers. Locked and delayed messages are not ready.
+    // The number of messages that can be returned to readers. Locked, delayed and expired by retention
+    // messages are not ready.
     // * With KeepMessageOrder, an available group counts as one message, since only its head can be returned.
     //   Messages that are not fetched yet are not counted: they often belong to the groups that are already locked.
     // * Otherwise the number of inflight messages follows the number of reads, so messages that are not fetched yet
@@ -390,6 +391,8 @@ private:
     TReadMessage ConvertToReadMessage(ui64 offset, const TMessage& message) const;
     bool IsMessageGroupLocked(const TMessage& message, const absl::flat_hash_set<ui32>& skipMessageGroups) const;
     bool IsBehindHeadOfOrderedGroup(ui64 offset, const TMessage& message) const;
+    // Messages that could be returned to readers if they were not expired by retention.
+    ui64 GetExpiredReadyMessageCount() const;
 
     std::optional<TReadMessage> ReadForReplay(ui64 offset, TInstant deadline);
     void MarkReceiveAttemptOffsetInvalid(ui64 offset);

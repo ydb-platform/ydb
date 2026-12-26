@@ -163,6 +163,7 @@ ydb/core/tx/datashard/ut_change_exchange Cdc.InitialScanRacyProgressAndDrop
 ydb/core/tx/datashard/ut_change_exchange Cdc.MustNotLoseSchemaSnapshot
 ydb/core/tx/datashard/ut_change_exchange unittest.[*/*] chunk
 ydb/core/tx/datashard/ut_export unittest.sole chunk
+ydb/core/tx/datashard/ut_replication DataShardReplication.ApplyAdvancesSmallSerialSequence
 ydb/core/tx/datashard/ut_replication unittest.sole chunk
 ydb/core/tx/datashard/ut_truncate unittest.[*/*] chunk
 ydb/core/tx/datashard/ut_validate_row_condition unittest.sole chunk
@@ -190,6 +191,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.BlockedJoin
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.BlockedJoinIsForgottenWhenSourceIsDroppedDuringCleanup
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.BuildingIndexIssueNeverFailsTableTarget
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.CreateCompletionKeepsFailedSiblingBackoff
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootDropsOwnDstOfPathlessAlter
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootFinishesDstCreate
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootOnAnotherSourceCancelsIndexStreamCreate
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootWithoutSourceConnectionCancelsDstCreate

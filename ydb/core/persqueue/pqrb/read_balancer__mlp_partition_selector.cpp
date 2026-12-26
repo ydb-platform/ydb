@@ -28,7 +28,7 @@ void TMLPPartitionSelector::SetPartitions(const std::vector<ui32>& partitionIds)
     }
 }
 
-void TMLPPartitionSelector::UpdateLoad(ui32 partitionId, const TMLPReadLoad& load) {
+void TMLPPartitionSelector::UpdateLoad(ui32 partitionId, const TMLPReadLoad& load, TInstant now) {
     auto& partition = Partitions[partitionId];
     Exclude(partitionId, partition);
 
@@ -37,16 +37,29 @@ void TMLPPartitionSelector::UpdateLoad(ui32 partitionId, const TMLPReadLoad& loa
     partition.UncoveredMessages = load.ReadyMessages - covered;
     partition.WaitingRequests = load.WaitingRequests - covered;
     partition.DelayedMessages = load.DelayedMessages;
+    partition.ReportedAt = now;
 
     Include(partitionId, partition);
 }
 
-std::optional<ui32> TMLPPartitionSelector::Select(ui64 maxNumberOfMessages) {
+std::optional<ui32> TMLPPartitionSelector::Select(ui64 maxNumberOfMessages, TInstant now) {
     if (PartitionIds.empty()) {
         return std::nullopt;
     }
 
-    const ui32 partitionId = ShouldSelectCovered() ? std::get<ui32>(*Covered.begin()) : SelectUncovered();
+    ui32 partitionId = SelectCandidate();
+    // Each iteration drops an outdated load, so the loop is finite.
+    while (true) {
+        auto& candidate = Partitions[partitionId];
+        if (candidate.UncoveredMessages == 0 || now - candidate.ReportedAt <= LoadTtl) {
+            break;
+        }
+        Exclude(partitionId, candidate);
+        candidate.UncoveredMessages = 0;
+        candidate.DelayedMessages = 0;
+        Include(partitionId, candidate);
+        partitionId = SelectCandidate();
+    }
 
     auto& partition = Partitions[partitionId];
     Exclude(partitionId, partition);
@@ -81,6 +94,10 @@ void TMLPPartitionSelector::Exclude(ui32 partitionId, const TPartition& partitio
     } else {
         Covered.erase(MakeCoveredKey(partitionId, partition));
     }
+}
+
+ui32 TMLPPartitionSelector::SelectCandidate() {
+    return ShouldSelectCovered() ? std::get<ui32>(*Covered.begin()) : SelectUncovered();
 }
 
 bool TMLPPartitionSelector::ShouldSelectCovered() {

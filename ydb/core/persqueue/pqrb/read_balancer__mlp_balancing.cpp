@@ -70,9 +70,13 @@ TStructuredMessage TMLPConsumer::LogPrefix() const {
         {"consumer", ConsumerName});
 }
 
-const TPartitionGraph::Node* TMLPConsumer::PickNextPartition(ui32 maxNumberOfMessages) {
+const TPartitionGraph::Node* TMLPConsumer::PickNextPartition(ui32 maxNumberOfMessages, TInstant now) {
     if (AppData()->FeatureFlags.GetEnableMLPLoadAwareReadBalancing()) {
-        if (const auto partitionId = PartitionSelector.Select(maxNumberOfMessages)) {
+        if (PartitionSelectorOutdated) {
+            PartitionSelector.SetPartitions(PartitionsForBalancing);
+            PartitionSelectorOutdated = false;
+        }
+        if (const auto partitionId = PartitionSelector.Select(maxNumberOfMessages, now)) {
             return GetPartitionGraph().GetPartition(*partitionId);
         }
     }
@@ -115,7 +119,7 @@ TPrepareGetPartitionResponse TMLPConsumer::PrepareGetPartitionResponse(const TSt
         }
     }
 
-    result.Node = PickNextPartition(maxNumberOfMessages);
+    result.Node = PickNextPartition(maxNumberOfMessages, now);
     if (!result.Node) {
         return result;
     }
@@ -205,7 +209,7 @@ bool TMLPConsumer::SetUseForReading(
         }
 
         if (load) {
-            PartitionSelector.UpdateLoad(partitionId, *load);
+            PartitionSelector.UpdateLoad(partitionId, *load, TAppData::TimeProvider->Now());
         }
 
         status.Generation = generation;
@@ -241,7 +245,9 @@ void TMLPConsumer::Rebuild() {
             PartitionsForBalancing.push_back(partitionId);
         }
     }
-    PartitionSelector.SetPartitions(PartitionsForBalancing);
+    // The selector is updated by the next read request: rebuilds are frequent when the tablet starts,
+    // and the selector is not used at all when the feature flag is disabled.
+    PartitionSelectorOutdated = true;
 
     LOG_D("Rebuild partitions for balancing", {"partitionsForBalancing", JoinSeq(",", PartitionsForBalancing)});
 }

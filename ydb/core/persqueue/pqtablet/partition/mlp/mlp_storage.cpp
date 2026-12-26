@@ -1784,15 +1784,42 @@ ui64 GetMessageCountInQueue(const TStorage& storage, ui64 partitionEndOffset) {
     return uncommited + unreaded;
 }
 
+ui64 TStorage::GetExpiredReadyMessageCount() const {
+    const auto retentionDeadlineDelta = GetRetentionDeadlineDelta();
+    if (!retentionDeadlineDelta) {
+        return 0;
+    }
+
+    // Write timestamps are not monotonic, so Compact may leave expired messages behind a live one.
+    ui64 count = 0;
+    auto process = [&](ui64 offset, const TMessage& message) {
+        if (message.GetStatus() != EMessageStatus::Unprocessed || !RetentionExpired(message, retentionDeadlineDelta)) {
+            return;
+        }
+        if (message.HasMessageGroupId && (!CanReadMessageGroupIdHash(message.MessageGroupIdHash) || IsBehindHeadOfOrderedGroup(offset, message))) {
+            return;
+        }
+        ++count;
+    };
+
+    for (const auto& [offset, message] : SlowMessages) {
+        process(offset, message);
+    }
+    for (size_t i = 0; i < Messages.size(); ++i) {
+        process(FirstOffset + i, Messages[i]);
+    }
+    return count;
+}
+
 ui64 TStorage::GetReadyMessageCount(ui64 partitionEndOffset) const {
     if (KeepMessageOrder) {
         if (ReadWithKeepOrder() == NKikimrPQ::EReadWithKeepOrder::READ_WITH_KEEP_ORDER_BLOCK_ALL) {
             return 0;
         }
-        return MessageGroups.UnlockedMessageGroupsIdSize() + MessageGroups.UnorderedOffsets.size();
+        return SaturatedDiff(MessageGroups.UnlockedMessageGroupsIdSize() + MessageGroups.UnorderedOffsets.size(), GetExpiredReadyMessageCount());
     }
 
-    const ui64 ready = Metrics.UnprocessedMessageCount;
+    const ui64 ready = SaturatedDiff(Metrics.UnprocessedMessageCount, GetExpiredReadyMessageCount());
     const ui64 notFetched = SaturatedDiff(partitionEndOffset, GetLastOffset());
     if (notFetched == 0 || Metrics.InflightMessageCount >= MaxMessages) {
         // There is nothing to fetch or no room for it.

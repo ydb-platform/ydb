@@ -59,7 +59,7 @@ public:
 private:
     TDuration GetReceiveAttemptIdPeriod() const;
     TReceiveAttemptPartitionDelete MakeDeleteKey(const TString& receiveAttemptId) const;
-    const TPartitionGraph::Node* PickNextPartition(ui32 maxNumberOfMessages);
+    const TPartitionGraph::Node* PickNextPartition(ui32 maxNumberOfMessages, TInstant now);
 
     const TMLPBalancer& Balancer;
     const TString ConsumerName;
@@ -67,6 +67,8 @@ private:
     ui32 PartitionIterator = 0;
     std::vector<ui32> PartitionsForBalancing;
     TMLPPartitionSelector PartitionSelector;
+    // PartitionsForBalancing has changed since it was passed to PartitionSelector.
+    bool PartitionSelectorOutdated = false;
 
     // Mapping of SQS FIFO receive-request-attempt-id to the partition it was routed to.
     struct TReceiveAttemptPartition {

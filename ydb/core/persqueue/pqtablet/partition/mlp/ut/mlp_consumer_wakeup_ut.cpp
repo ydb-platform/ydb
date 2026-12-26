@@ -63,6 +63,23 @@ THolder<TEvKeyValue::TEvResponse> MakeEmptySnapshotResponse(ui64 cookie) {
     return response;
 }
 
+// All the messages before endOffset are committed.
+THolder<TEvKeyValue::TEvResponse> MakeDrainedSnapshotResponse(ui64 cookie, ui64 endOffset) {
+    TStorage storage(TAppData::TimeProvider, {});
+    storage.Purge(endOffset);
+
+    NKikimrPQ::TMLPStorageSnapshot snapshot;
+    snapshot.MutableConfiguration()->SetConsumerName(kConsumer);
+    snapshot.MutableConfiguration()->SetGeneration(1);
+    storage.SerializeTo(snapshot);
+
+    auto response = MakeEmptySnapshotResponse(cookie);
+    auto* readResult = response->Record.MutableReadResult(0);
+    readResult->SetStatus(NKikimrProto::OK);
+    readResult->SetValue(snapshot.SerializeAsString());
+    return response;
+}
+
 THolder<TEvKeyValue::TEvResponse> MakeKvWriteOk(ui64 cookie) {
     auto response = MakeHolder<TEvKeyValue::TEvResponse>();
     response->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
@@ -111,8 +128,9 @@ struct TConsumerEnv {
     NMonitoring::TDynamicCounterPtr Counters;
     ui32 RegularWakeupsAllowed = 0;
     bool DropProcessingWakeups = false;
+    ui64 InitialReadCookie = 0;
 
-    TConsumerEnv()
+    explicit TConsumerEnv(ui64 partitionEndOffset = 0, bool finishInitialization = true)
         : Runtime(1, false)
         , Counters(new NMonitoring::TDynamicCounters())
     {
@@ -156,14 +174,17 @@ struct TConsumerEnv {
             MakeTopicConfig(),
             MakeConsumerConfig(),
             std::nullopt,
-            0,
+            partitionEndOffset,
             Counters
         ));
         Runtime.EnableScheduleForActor(Consumer);
 
         auto kvReq = Runtime.GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(5));
         UNIT_ASSERT(kvReq);
-        Runtime.Send(new IEventHandle(Consumer, Tablet, MakeEmptySnapshotResponse(kvReq->Record.GetCookie()).Release()));
+        InitialReadCookie = kvReq->Record.GetCookie();
+        if (finishInitialization) {
+            Runtime.Send(new IEventHandle(Consumer, Tablet, MakeEmptySnapshotResponse(InitialReadCookie).Release()));
+        }
     }
 
     TInstant Now() {
@@ -236,6 +257,20 @@ struct TConsumerEnv {
 
     void SendWakeup(ui64 tag) {
         Runtime.Send(new IEventHandle(Consumer, Consumer, new TEvents::TEvWakeup(tag)), 0, true);
+    }
+
+    // The status that the consumer sends on the regular wakeup.
+    void AssertReportedLoad(ui64 ready, ui64 waiting) {
+        std::optional<NKikimrPQ::TEvMLPConsumerStatus> status;
+        auto observer = Runtime.AddObserver<TEvPQ::TEvMLPConsumerStatus>([&](TEvPQ::TEvMLPConsumerStatus::TPtr& ev) {
+            status = ev->Get()->Record;
+        });
+        RegularWakeupsAllowed = 1;
+        SendWakeup(kWakeupRegular);
+        Runtime.WaitFor("consumer status", [&] { return status.has_value(); }, TDuration::Seconds(5));
+        UNIT_ASSERT(status->HasReadyMessageCount());
+        UNIT_ASSERT_VALUES_EQUAL_C(status->GetReadyMessageCount(), ready, status->ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(status->GetWaitingReadRequestCount(), waiting, status->ShortDebugString());
     }
 
     void DeliverProcessing() {
@@ -410,43 +445,43 @@ Y_UNIT_TEST(RegularPersistDoesNotStickProcessingScheduled) {
 Y_UNIT_TEST(StatusReportsReadyMessagesAndWaitingRequests) {
     TConsumerEnv env;
 
-    std::optional<NKikimrPQ::TEvMLPConsumerStatus> status;
-    auto observer = env.Runtime.AddObserver<TEvPQ::TEvMLPConsumerStatus>([&](TEvPQ::TEvMLPConsumerStatus::TPtr& ev) {
-        status = ev->Get()->Record;
-    });
-
-    auto assertStatus = [&](ui64 ready, ui64 waiting) {
-        status.reset();
-        env.RegularWakeupsAllowed = 1;
-        env.SendWakeup(kWakeupRegular);
-        env.Runtime.WaitFor("consumer status", [&] { return status.has_value(); }, TDuration::Seconds(5));
-        const auto& record = *status;
-        UNIT_ASSERT(record.HasReadyMessageCount());
-        UNIT_ASSERT_VALUES_EQUAL_C(record.GetReadyMessageCount(), ready, record.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL_C(record.GetWaitingReadRequestCount(), waiting, record.ShortDebugString());
-    };
-
     env.Pump();
-    assertStatus(0, 0);
+    env.AssertReportedLoad(0, 0);
 
     env.SendRead(TDuration::Hours(1), TDuration::Hours(1));
     env.SendRead(TDuration::Hours(1), TDuration::Hours(1));
     env.Pump();
-    assertStatus(0, 2);
+    env.AssertReportedLoad(0, 2);
 
     // The third request is queued, but the consumer has not tried to serve it yet.
     env.DropProcessingWakeups = true;
     env.SendRead(TDuration::Hours(1), TDuration::Hours(1));
     env.Pump();
-    assertStatus(0, 2);
+    env.AssertReportedLoad(0, 2);
     env.DropProcessingWakeups = false;
     env.DeliverProcessing();
-    assertStatus(0, 3);
+    env.AssertReportedLoad(0, 3);
 
     // The waiting requests take three messages, the other two stay ready.
     env.FetchMessages(5);
     env.Pump();
-    assertStatus(2, 0);
+    env.AssertReportedLoad(2, 0);
+}
+
+Y_UNIT_TEST(StatusReportsNoReadyMessagesUntilStorageIsRecovered) {
+    constexpr ui64 endOffset = 1000000;
+    TConsumerEnv env(endOffset, false);
+
+    // The committed offset is not known yet.
+    env.AssertReportedLoad(0, 0);
+    env.SendRead(TDuration::Hours(1), TDuration::Hours(1));
+    env.Pump();
+    env.AssertReportedLoad(0, 1);
+
+    env.Runtime.Send(new IEventHandle(env.Consumer, env.Tablet,
+        MakeDrainedSnapshotResponse(env.InitialReadCookie, endOffset).Release()));
+    env.Pump();
+    env.AssertReportedLoad(0, 1);
 }
 
 Y_UNIT_TEST(RegularServesQueuedReadAfterVisibilityTimeout) {

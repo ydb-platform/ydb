@@ -3,6 +3,7 @@
 #include <library/cpp/containers/absl/btree_set.h>
 #include <library/cpp/containers/absl/flat_hash_map.h>
 
+#include <util/datetime/base.h>
 #include <util/system/types.h>
 
 #include <optional>
@@ -31,16 +32,20 @@ struct TMLPReadLoad {
 //   Among equal ones, the partition with more delayed messages is preferred.
 // * While there are uncovered messages, every IdlePartitionPeriod-th request goes to a partition
 //   that has neither uncovered messages nor waiting requests, so that it is not left without readers.
+// * If a partition has not reported its load for LoadTtl (its tablet is down, for example), its messages
+//   are not taken into account until the next report.
 class TMLPPartitionSelector {
 public:
     static constexpr ui64 IdlePartitionPeriod = 10;
+    // Partitions report their load every second.
+    static constexpr TDuration LoadTtl = TDuration::Seconds(5);
 
     // Replaces the set of partitions to choose from. The known load of the partitions is kept.
     void SetPartitions(const std::vector<ui32>& partitionIds);
     // Replaces the estimate for the partition with the reported load.
-    void UpdateLoad(ui32 partitionId, const TMLPReadLoad& load);
+    void UpdateLoad(ui32 partitionId, const TMLPReadLoad& load, TInstant now);
     // Returns nullopt if there are no partitions to choose from.
-    std::optional<ui32> Select(ui64 maxNumberOfMessages);
+    std::optional<ui32> Select(ui64 maxNumberOfMessages, TInstant now);
 
 private:
     struct TPartition {
@@ -48,6 +53,7 @@ private:
         ui64 UncoveredMessages = 0;
         ui64 WaitingRequests = 0;
         ui64 DelayedMessages = 0;
+        TInstant ReportedAt;
         // Number of the last request routed to the partition.
         ui64 LastSelection = 0;
         // Position in PartitionIds. Empty if the partition does not take part in balancing.
@@ -63,6 +69,7 @@ private:
     void Include(ui32 partitionId, const TPartition& partition);
     void Exclude(ui32 partitionId, const TPartition& partition);
 
+    ui32 SelectCandidate();
     bool ShouldSelectCovered();
     ui32 SelectUncovered() const;
 

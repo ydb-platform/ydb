@@ -1,10 +1,14 @@
 #pragma once
 #include "ticket_parser_settings.h"
 
+#include <ydb/core/audit/audit_config/audit_config.h>
+#include <ydb/core/audit/audit_log.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/auth.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/base/domain.h>
 #include <ydb/core/base/ticket_parser.h>
+#include <ydb/core/mon/audit/audit.h>
 #include <ydb/core/mon/mon.h>
 #include <ydb/core/security/certificate_check/cert_check.h>
 #include <ydb/core/security/external_idp/external_idp_provider.h>
@@ -27,7 +31,10 @@
 
 #include <library/cpp/digest/md5/md5.h>
 #include <library/cpp/html/pcdata/pcdata.h>
+#include <library/cpp/monlib/service/pages/mon_page.h>
 
+#include <util/generic/algorithm.h>
+#include <util/generic/guid.h>
 #include <util/generic/queue.h>
 #include <util/generic/strbuf.h>
 #include <util/stream/file.h>
@@ -149,6 +156,7 @@ protected:
         TString Database;
         TStackVec<TString> AdditionalSIDs;
         bool RefreshRetryableErrorImmediately = false;
+        bool PendingDelete = false;
         TExternalAuthInfo ExternalAuthInfo;
         bool IsLowRequestPriority = false;
 
@@ -248,6 +256,10 @@ protected:
 
         bool IsTokenReady() const {
             return Token != nullptr;
+        }
+
+        bool CanDiscardCachedError() const {
+            return Error && !IsTokenReady() && AuthorizeRequests.empty();
         }
 
         bool IsExternalAuthEnabled() const {
@@ -1000,6 +1012,19 @@ private:
         }
     }
 
+    template <typename TIterator>
+    bool BeginResponse(TIterator it) {
+        auto& record = it->second;
+        --record.ResponsesLeft;
+        if (!record.PendingDelete) {
+            return true;
+        }
+        if (record.ResponsesLeft == 0) {
+            GetDerived()->GetUserTokens().erase(it);
+        }
+        return false;
+    }
+
     void Handle(TEvLdapAuthProvider::TEvEnrichGroupsResponse::TPtr& ev) {
         TEvLdapAuthProvider::TEvEnrichGroupsResponse* response = ev->Get();
         auto& userTokens = GetDerived()->GetUserTokens();
@@ -1009,10 +1034,9 @@ private:
             YDB_LOG_ERROR_COMP(NKikimrServices::TICKET_PARSER, "Ticket has expired during build",
                 {"ticket", MaskTicket(response->Key)}
             );
-        } else {
+        } else if (BeginResponse(it)) {
             const auto& key = it->first;
             auto& record = it->second;
-            record.ResponsesLeft--;
             if (response->Status == TEvLdapAuthProvider::EStatus::SUCCESS) {
                 const TString domain {"@" + Config.GetLdapAuthenticationDomain()};
                 TVector<NACLib::TSID> groups(response->Groups.cbegin(), response->Groups.cend());
@@ -1157,6 +1181,12 @@ private:
             auto& record = it->second;
             record.TraceContext = ev->Get()->TraceContext;
             TInstant now = TlsActivationContext->Now();
+            if (record.PendingDelete) {
+                // Reuse the in-flight refresh and wait for its result below.
+                record.PendingDelete = false;
+                record.Error.clear();
+                record.AccessTime = now;
+            }
             // we know about token
             if (record.IsTokenReady()) {
                 // token already have built
@@ -1279,10 +1309,9 @@ private:
             YDB_LOG_ERROR_COMP(NKikimrServices::TICKET_PARSER, "Ticket has expired during build",
                 {"token", MaskTicket(request->Request.iam_token())}
             );
-        } else {
+        } else if (BeginResponse(it)) {
             const auto& key = it->first;
             auto& record = it->second;
-            record.ResponsesLeft--;
             if (response->Status.Ok()) {
                 record.TokenType = GetTokenType(request);
                 TString errorMessage;
@@ -1321,10 +1350,6 @@ private:
 
     void Handle(TEvExternalIdpProvider::TEvAuthenticateResponse::TPtr& ev) {
         TEvExternalIdpProvider::TEvAuthenticateResponse* response = ev->Get();
-        YDB_LOG_DEBUG_COMP(NKikimrServices::TICKET_PARSER, "Received TEvAuthenticateResponse from ExternalIdp",
-            {"ticket", MaskTicket(response->Key)},
-            {"status", response->Status}
-        );
         auto& userTokens = GetDerived()->GetUserTokens();
         auto it = userTokens.find(response->Key);
         if (it == userTokens.end()) {
@@ -1334,9 +1359,15 @@ private:
             return;
         }
 
+        if (!BeginResponse(it)) {
+            return;
+        }
+        YDB_LOG_DEBUG_COMP(NKikimrServices::TICKET_PARSER, "Received TEvAuthenticateResponse from ExternalIdp",
+            {"ticket", MaskTicket(response->Key)},
+            {"status", response->Status}
+        );
         const auto& key = it->first;
         auto& record = it->second;
-        --record.ResponsesLeft;
         if (response->Status == TEvExternalIdpProvider::EStatus::SUCCESS) {
             const TString domain {"@" + Config.GetExternalIdpAuthenticationDomain()};
             TVector<NACLib::TSID> groups(::NDetail::TReserveTag(response->Groups.size()));
@@ -1380,10 +1411,9 @@ private:
         if (it == userTokens.end()) {
             // wtf? it should be there
             YDB_LOG_ERROR_COMP(NKikimrServices::TICKET_PARSER, "Ticket has expired during build (TEvGetUserAccountResponse)");
-        } else {
+        } else if (BeginResponse(it)) {
             const auto& key = it->first;
             auto& record = it->second;
-            record.ResponsesLeft--;
             if (!ev->Get()->Status.Ok()) {
                 SetError(key, record, {.Message = TString{ev->Get()->Status.Msg}});
             } else {
@@ -1402,10 +1432,9 @@ private:
         if (it == userTokens.end()) {
             // wtf? it should be there
             YDB_LOG_ERROR_COMP(NKikimrServices::TICKET_PARSER, "Ticket has expired during build (TEvGetServiceAccountResponse)");
-        } else {
+        } else if (BeginResponse(it)) {
             const auto& key = it->first;
             auto& record = it->second;
-            record.ResponsesLeft--;
             if (!ev->Get()->Status.Ok()) {
                 SetError(key, record, {.Message = TString{ev->Get()->Status.Msg}});
             } else {
@@ -1471,9 +1500,8 @@ private:
             YDB_LOG_ERROR_COMP(NKikimrServices::TICKET_PARSER, "Ticket(key) has expired during permission check",
                 {"ticket", MaskTicket(key)}
             );
-        } else {
+        } else if (BeginResponse(itToken)) {
             auto& record = itToken->second;
-            --record.ResponsesLeft;
             auto& examinedPermissions = record.Permissions;
             if (response->Status.Ok()) {
                 if (response->Response.results_size() == 0) {
@@ -1619,9 +1647,8 @@ private:
             YDB_LOG_ERROR_COMP(NKikimrServices::TICKET_PARSER, "Ticket(key) has expired during permission check",
                 {"ticket", MaskTicket(key)}
             );
-        } else {
+        } else if (BeginResponse(itToken)) {
             auto& record = itToken->second;
-            --record.ResponsesLeft;
             auto& examinedPermissions = record.Permissions;
             if (response->Status.Ok()) {
                 if (response->Response.has_unauthenticated_error()) {
@@ -1703,7 +1730,7 @@ private:
         const TString& ticket(ev->Get()->Ticket);
         auto& userTokens = GetDerived()->GetUserTokens();
         auto it = userTokens.find(ticket);
-        if (it != userTokens.end()) {
+        if (it != userTokens.end() && !it->second.PendingDelete) {
             RefreshTicket(ticket, it->second);
         }
     }
@@ -1753,7 +1780,7 @@ private:
             RefreshQueue.pop();
             auto& userTokens = GetDerived()->GetUserTokens();
             auto it = userTokens.find(key);
-            if (it == userTokens.end()) {
+            if (it == userTokens.end() || it->second.PendingDelete) {
                 continue;
             }
             auto& record = it->second;
@@ -1783,8 +1810,117 @@ private:
         Schedule(RefreshPeriod, new NActors::TEvents::TEvWakeup());
     }
 
+    bool CanClearTicketCache(const TString& userToken) const {
+        return IsAdministrator(AppData(), userToken);
+    }
+
+    struct TClearCachedErrorsResult {
+        size_t Removed = 0;
+        size_t Marked = 0;
+    };
+
+    TClearCachedErrorsResult ClearCachedErrors(const TString& subject, const TString& remoteAddress,
+            const TString& clearId) {
+        auto& userTokens = GetDerived()->GetUserTokens();
+        TClearCachedErrorsResult result;
+        EraseNodesIf(userTokens, [&](auto& entry) {
+            auto& record = entry.second;
+            if (!record.CanDiscardCachedError() || record.PendingDelete) {
+                return false;
+            }
+            if (record.ResponsesLeft == 0) {
+                ++result.Removed;
+            } else {
+                record.PendingDelete = true;
+                ++result.Marked;
+            }
+            if (clearId) {
+                AuditLogClearCachedError(record, subject, remoteAddress, clearId);
+            }
+            return !record.PendingDelete;
+        });
+
+        auto& queue = RefreshQueue.Container();
+        EraseIf(queue, [&userTokens](const TTokenRefreshRecord& record) {
+            auto it = userTokens.find(record.Key);
+            return it == userTokens.end() || it->second.PendingDelete;
+        });
+        MakeHeap(queue.begin(), queue.end());
+
+        return result;
+    }
+
+private:
+    void AuditLogClearCachedError(const TTokenRecordBase& record, const TString& subject,
+            const TString& remoteAddress, const TString& clearId) const {
+        AUDIT_LOG(
+            const auto ticket = record.GetMaskedTicket();
+            AUDIT_PART("component", "ticket-parser")
+            AUDIT_PART("operation", "CLEAR CACHED TICKET ERROR")
+            AUDIT_PART("clear_id", clearId)
+            AUDIT_PART("subject", subject)
+            AUDIT_PART("remote_address", remoteAddress)
+            AUDIT_PART("node_id", ToString(this->SelfId().NodeId()))
+            AUDIT_PART("status", "SUCCESS")
+            AUDIT_PART("action", record.PendingDelete ? "MARKED_FOR_DELETION" : "REMOVED")
+            AUDIT_PART("ticket", ticket)
+            AUDIT_PART("auth_type", record.GetAuthType())
+            AUDIT_PART("database", record.Database.empty() ? "{none}" : record.Database)
+            AUDIT_PART("error_retryable", record.Error.Retryable ? "true" : "false")
+            AUDIT_PART("responses_left", ToString(record.ResponsesLeft))
+        );
+    }
+
+    void AuditLogClearCachedErrorsSummary(const TClearCachedErrorsResult& result, const TString& subject,
+            const TString& remoteAddress, const TString& clearId, const TString& reason = {}) const {
+        if (!clearId) {
+            return;
+        }
+
+        AUDIT_LOG(
+            AUDIT_PART("component", "ticket-parser")
+            AUDIT_PART("operation", "CLEAR CACHED TICKET ERRORS SUMMARY")
+            AUDIT_PART("clear_id", clearId)
+            AUDIT_PART("subject", subject)
+            AUDIT_PART("remote_address", remoteAddress)
+            AUDIT_PART("node_id", ToString(this->SelfId().NodeId()))
+            AUDIT_PART("status", reason.empty() ? "SUCCESS" : "ERROR")
+            AUDIT_PART("reason", reason)
+            AUDIT_PART("removed", ToString(result.Removed))
+            AUDIT_PART("marked", ToString(result.Marked))
+        );
+    }
+
     void Handle(NMon::TEvHttpInfo::TPtr& ev) {
-        const auto& params = ev->Get()->Request.GetParams();
+        const auto& request = ev->Get()->Request;
+        const bool canClearTicketCache = CanClearTicketCache(ev->Get()->UserToken);
+        if (request.GetMethod() == HTTP_METHOD_POST && request.GetPostParams().Get("action") == "clear_cache") {
+            using TLogClassConfig = NKikimrConfig::TAuditConfig::TLogClassConfig;
+            NACLibProto::TUserToken token;
+            const bool hasSubject = token.ParseFromString(ev->Get()->UserToken) && !token.GetUserSID().empty();
+            const auto subjectType = hasSubject ? token.GetSubjectType() : NACLibProto::SUBJECT_TYPE_ANONYMOUS;
+            const TString subject = hasSubject ? token.GetUserSID() : "{none}";
+            const TString remoteAddress = NMonitoring::NAudit::ExtractRemoteAddress(request);
+            const TString clearId = AppData()->AuditConfig.EnableLogging(TLogClassConfig::ClusterAdmin, TLogClassConfig::Completed, subjectType)
+                ? CreateGuidAsString() : TString();
+            if (!canClearTicketCache) {
+                AuditLogClearCachedErrorsSummary({}, subject, remoteAddress, clearId, "Access denied");
+                Send(ev->Sender, new NMon::TEvHttpInfoRes(NMonitoring::HTTPFORBIDDEN, 0, NMon::TEvHttpInfoRes::Custom));
+                return;
+            }
+
+            const auto result = ClearCachedErrors(subject, remoteAddress, clearId);
+            AuditLogClearCachedErrorsSummary(result, subject, remoteAddress, clearId);
+            YDB_LOG_INFO_COMP(NKikimrServices::TICKET_PARSER, "Ticket cache clear requested",
+                {"remoteAddress", remoteAddress},
+                {"removed", result.Removed},
+                {"marked", result.Marked});
+            Send(ev->Sender, new NMon::TEvHttpInfoRes("HTTP/1.1 303 See Other\r\nLocation: /actors/ticket_parser\r\n\r\n",
+                0, NMon::TEvHttpInfoRes::Custom));
+            return;
+        }
+
+        const auto& params = request.GetParams();
         TStringBuilder html;
         if (params.Has("token")) {
             TString token = params.Get("token");
@@ -1853,6 +1989,11 @@ private:
             }
             GetDerived()->WriteAuthorizeMethods(html);
             html << "</table>";
+            if (canClearTicketCache) {
+                html << R"html(<form method="post">
+                    <button type="submit" name="action" value="clear_cache" class="btn btn-warning">Clear cached ticket errors on this node</button>
+                </form>)html";
+            }
             html << "</div>";
 
             html << "<div>";

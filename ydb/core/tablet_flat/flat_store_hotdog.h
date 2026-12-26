@@ -47,9 +47,9 @@ namespace NTabletFlatExecutor {
     private:
         void Bundle(NKikimrExecutorFlat::TPageCollection *pageCollectionProto, const TPrivatePageCache::TPageCollection &pageCollection);
         void Bundle(
-                NKikimrExecutorFlat::TPageCollection *pageCollectionProto,
-                const TLargeGlobId &largeGlobId,
-                const NPageCollection::TPageCollection *pack);
+            NKikimrExecutorFlat::TPageCollection* pageCollectionProto,
+            const TLargeGlobId& largeGlobId,
+            const TSharedData& rawMeta);
 
     private:
         const bool PutMeta = false;     /* Save page collection metablob in bundle  */

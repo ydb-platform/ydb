@@ -80,7 +80,8 @@ private:
     TAutoPtr<NBoot::TRoot> Steps;
     TActorId LeaseWaiter;
 
-    const ui64 BootAttempt;
+    ui64& LastPartLoadCookie;
+    THashSet<TLogoBlobID>& PendingMetadataCollections;
     TMonotonic BootTimestamp;
 
     const TIntrusiveConstPtr<TTabletStorageInfo> Info;
@@ -88,7 +89,7 @@ private:
     TLoadBlobQueue LoadBlobQueue;
 
     THashMap<TLogoBlobID, TIntrusivePtr<NBoot::TLoadBlobs>> EntriesToLoad;
-    THashMap<const NPageCollection::IPageCollection*, TIntrusivePtr<NBoot::IStep>> Loads;
+    THashMap<ui64, TIntrusivePtr<NBoot::IStep>> Loads;
 
     ui32 GroupResolveCachedChannel;
     ui32 GroupResolveCachedGeneration;
@@ -110,7 +111,13 @@ private:
     inline NBoot::TBack& State() const noexcept { return *State_; }
 
 public:
-    TExecutorBootLogic(IOps*, const TActorId&, ui64 bootAttempt, TTabletStorageInfo *info, ui64 maxBytesInFly);
+    TExecutorBootLogic(
+        IOps* ops,
+        const TActorId& self,
+        ui64& lastPartLoadCookie,
+        THashSet<TLogoBlobID>& pendingMetadataCollections,
+        TTabletStorageInfo* info,
+        ui64 maxBytesInFly);
     ~TExecutorBootLogic();
 
     void Describe(IOutputStream&) const;

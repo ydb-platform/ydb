@@ -138,14 +138,15 @@ namespace NOps {
 
             void Bootstrap() {
                 PageCollectionLoaders.reserve(Part->LargeGlobIds.size());
+                Metadata.resize(Part->LargeGlobIds.size());
                 for (ui64 slot = 0; slot < Part->LargeGlobIds.size(); ++slot) {
                     const ui32 group = Part->LargeGlobIds[slot].Group;
+                    Metadata[slot].LargeGlobId = Part->LargeGlobIds[slot];
                     auto& loader = PageCollectionLoaders.emplace_back(Part->LargeGlobIds[slot]);
                     for (const auto& blobId : loader.GetBlobs()) {
                         Send(Owner, new TEvPrivate::TEvLoadBlob(blobId, group), 0, slot);
                     }
                 }
-                PageCollections.resize(PageCollectionLoaders.size());
                 PageCollectionsLeft = PageCollectionLoaders.size();
                 Become(&TThis::StateLoadPageCollections);
             }
@@ -159,14 +160,12 @@ namespace NOps {
             void Handle(TEvPrivate::TEvBlobLoaded::TPtr& ev) {
                 auto* msg = ev->Get();
                 ui64 slot = ev->Cookie;
-                Y_ENSURE(slot < PageCollections.size());
+                Y_ENSURE(slot < Metadata.size());
                 Y_ENSURE(slot < PageCollectionLoaders.size());
-                Y_ENSURE(!PageCollections[slot]);
+                Y_ENSURE(!Metadata[slot].RawMeta);
                 auto& loader = PageCollectionLoaders[slot];
                 if (loader.Apply(msg->BlobId, std::move(msg->Body))) {
-                    TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection =
-                        new NPageCollection::TPageCollection(Part->LargeGlobIds[slot], loader.ExtractSharedData());
-                    PageCollections[slot] = new TPrivatePageCache::TPageCollection(std::move(pageCollection));
+                    Metadata[slot].RawMeta = loader.ExtractSharedData();
                     Y_ENSURE(PageCollectionsLeft > 0);
                     if (0 == --PageCollectionsLeft) {
                         PageCollectionLoaders.clear();
@@ -179,31 +178,35 @@ namespace NOps {
             void StartLoader() {
                 Y_ENSURE(!Loader);
                 Loader.emplace(
-                    std::move(PageCollections),
-                    Part->Legacy,
-                    Part->Opaque,
-                    TVector<TString>{ },
-                    Part->Epoch);
+                    NTable::TPartComponents{
+                        .PageCollectionComponents = std::move(Metadata),
+                        .Legacy = Part->Legacy,
+                        .Opaque = Part->Opaque,
+                        .Epoch = Part->Epoch,
+                    });
                 Become(&TThis::StateLoadPart);
 
                 RunLoader();
             }
 
             void RunLoader() {
-                if (auto fetch = Loader->Run({.PreloadIndex = false, .PreloadData = false})) {
-                    Send(MakeSharedPageCacheId(), new NSharedCache::TEvRequest(ReadPriority, std::move(fetch.PageCollection), std::move(fetch.Pages)));
+                if (auto fetch = Loader->Run(
+                        { .PreloadIndex = false, .PreloadData = false, .ShareMetadata = true })) {
+                    Send(MakeSharedPageCacheId(), std::move(fetch).MakeRequest(ReadPriority, 0));
                     ++ReadsLeft;
                 }
 
                 if (!ReadsLeft) {
                     TPartView partView = Loader->Result();
+                    Loader.reset();
                     Send(Owner, new TEvPrivate::TEvPartLoaded(std::move(partView)));
-                    return PassAway();
+                    // The parent releases this loader after acquiring collection ownership
                 }
             }
 
             STRICT_STFUNC(StateLoadPart, {
                 sFunc(TEvents::TEvPoison, PassAway);
+                IgnoreFunc(NSharedCache::TEvUpdated);
                 hFunc(NSharedCache::TEvResult, Handle);
                 hFunc(NBlockIO::TEvStat, Handle);
             });
@@ -220,7 +223,7 @@ namespace NOps {
 
                 Y_ENSURE(Loader);
                 Y_ENSURE(msg->Cookie == 0);
-                Loader->Save(std::move(msg->Pages));
+                Loader->Save(*msg);
 
                 if (ReadsLeft == 0) {
                     RunLoader();
@@ -241,7 +244,7 @@ namespace NOps {
             TActorId Owner;
             TIntrusiveConstPtr<TColdPartStore> Part;
             EPriority ReadPriority;
-            TVector<TIntrusivePtr<TPrivatePageCache::TPageCollection>> PageCollections;
+            TVector<NTable::TPageCollectionComponents> Metadata;
             TVector<NPageCollection::TLargeGlobIdRestoreState> PageCollectionLoaders;
             size_t PageCollectionsLeft = 0;
             std::optional<NTable::TLoader> Loader;
@@ -586,7 +589,6 @@ namespace NOps {
             auto* msg = ev->Get();
 
             const auto label = msg->Part->Label;
-            ColdPartLoaders.erase(label);
 
             auto& partView = ColdPartLoaded[label];
             partView = std::move(msg->Part);
@@ -595,6 +597,21 @@ namespace NOps {
             Y_ENSURE(partStore);
 
             Cache->AddCold(partView);
+
+            TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> collections(
+                Reserve(partStore->PageCollections.size() + bool(partStore->Pseudo)));
+            for (const auto& collection : partStore->PageCollections) {
+                collections.push_back(collection->PageCollection);
+            }
+            if (const auto& pseudo = partStore->Pseudo) {
+                collections.push_back(pseudo->PageCollection);
+            }
+            Send(
+                MakeSharedPageCacheId(),
+                new NSharedCache::TEvRequest(Args.ReadPrio, std::move(collections), 0));
+            // Register the scan's ownership before the loader unregisters from the shared cache
+            Send(ev->Sender, new TEvents::TEvPoison);
+            ColdPartLoaders.erase(label);
 
             if (MayProgress()) {
                 Spent->Alter(true /* resource available again */);
@@ -615,6 +632,10 @@ namespace NOps {
         void Handle(NSharedCache::TEvResult::TPtr& ev)
         {
             auto& msg = *ev->Get();
+            if (msg.SharedCollections) {
+                Y_ENSURE(msg.Pages.empty());
+                return;
+            }
 
             auto lvl = msg.Status ? ELnLev::Error : ELnLev::Debug;
 

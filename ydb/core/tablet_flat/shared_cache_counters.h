@@ -39,6 +39,11 @@ struct TSharedPageCacheCounters final : public TAtomicRefCount<TSharedPageCacheC
     const TCounterPtr PageCollections;
     const TCounterPtr Owners;
     const TCounterPtr PageCollectionOwners;
+    const TCounterPtr MetadataBytes;
+    const TCounterPtr UsedBytes;
+    const TCounterPtr CollectionMetadataBytes;
+    const TCounterPtr DetachedCollectionMetadataBytes;
+    const TCounterPtr DetachedPageCollections;
 
     // request counters:
     const TCounterPtr PendingRequests;

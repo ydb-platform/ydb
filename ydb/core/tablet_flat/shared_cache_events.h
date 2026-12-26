@@ -102,12 +102,23 @@ namespace NKikimr::NSharedCache {
             , Cookie(cookie)
         { }
 
+        TEvRequest(
+            EPriority priority,
+            TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> metadataCollections,
+            ui64 cookie)
+            : Priority(priority)
+            , PageCollection(metadataCollections.at(0))
+            , Cookie(cookie)
+            , MetadataCollections(std::move(metadataCollections))
+        {}
+
         const EPriority Priority;
         TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         TVector<TPageId> Pages;
         TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad;
         NWilson::TTraceId TraceId;
         const ui64 Cookie;
+        TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> MetadataCollections;
     };
 
     struct TEvResult : public TEventLocal<TEvResult, EvResult> {
@@ -118,6 +129,16 @@ namespace NKikimr::NSharedCache {
             , PageCollection(std::move(pageCollection))
             , Cookie(cookie)
         { }
+
+        TEvResult(
+            TIntrusiveConstPtr<NPageCollection::IPageCollection> pageCollection,
+            TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> sharedCollections,
+            ui64 cookie)
+            : Status(NKikimrProto::OK)
+            , PageCollection(std::move(pageCollection))
+            , SharedCollections(std::move(sharedCollections))
+            , Cookie(cookie)
+        {}
 
         void Describe(IOutputStream &out) const
         {
@@ -149,6 +170,8 @@ namespace NKikimr::NSharedCache {
         const EStatus Status;
         const TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
         TVector<TLoaded> Pages;
+        // Metadata results in request order. PageCollection echoes the first candidate
+        TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> SharedCollections;
         TIntrusivePtr<NPageCollection::TPagesWaitPad> WaitPad;
         const ui64 Cookie;
     };

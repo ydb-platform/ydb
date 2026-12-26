@@ -73,6 +73,20 @@ inline ui64 GetHardLimitBytes(const NKikimrConfig::TMemoryControllerConfig& conf
     return 2_GB; // fallback
 }
 
+struct TResidentBudget {
+    ui64 ExternalConsumption = 0;
+    ui64 GrowthHeadroom = Max<ui64>();
+    ui64 MemTableGrowthHeadroom = Max<ui64>();
+};
+
+TResidentBudget GetResidentBudget(
+    const TProcessMemoryInfo& info,
+    ui64 consumersConsumption,
+    ui64 inFlightReadBytes,
+    ui64 hardLimitBytes,
+    bool hasMemTotalHardLimit,
+    bool hasAllocatorRetentionStats);
+
 GET_LIMIT(SoftLimit)
 GET_LIMIT(TargetUtilization)
 GET_LIMIT(ActivitiesLimit)
@@ -85,6 +99,17 @@ GET_MAX_LIMIT(SharedCache)
 
 GET_LIMIT(QueryExecutionLimit)
 GET_LIMIT(CompactionLimit)
+
+// Subtract a registered query execution consumer's share from the computed broker limit. Keep the
+// full activities limit when the query limit would exhaust it.
+inline ui64 GetResourceBrokerLimitBytes(const NKikimrConfig::TMemoryControllerConfig& config, ui64 hardLimitBytes, bool hasQueryExecutionConsumer) {
+    const ui64 activitiesLimitBytes = GetActivitiesLimitBytes(config, hardLimitBytes);
+    const ui64 queryExecutionLimitBytes = GetQueryExecutionLimitBytes(config, hardLimitBytes);
+    if (!hasQueryExecutionConsumer || queryExecutionLimitBytes >= activitiesLimitBytes) {
+        return activitiesLimitBytes;
+    }
+    return activitiesLimitBytes - queryExecutionLimitBytes;
+}
 
 // ColumnTablesReadExecution memory is split into:
 // - ColumnTablesScanGroupedMemory

@@ -9,27 +9,56 @@
 namespace NKikimr {
 namespace NTable {
 
-TLoader::TLoader(TVector<TIntrusivePtr<TPageCollection>> pageCollections,
-        TString legacy,
-        TString opaque,
-        TVector<TString> deltas,
-        TEpoch epoch)
-    : PageCollections(std::move(pageCollections))
-    , Legacy(std::move(legacy))
-    , Opaque(std::move(opaque))
-    , Deltas(std::move(deltas))
-    , Epoch(epoch)
-{
-    if (PageCollections.size() < 1) {
-        Y_TABLET_ERROR("Cannot load TPart from " << PageCollections.size() << " page collections");
-    }
-    LoaderEnv = MakeHolder<TLoaderEnv>(PageCollections[0]);
+TLoader::TLoader(TPartComponents components, TVector<TIntrusivePtr<TPageCollection>> prebuilt)
+    : PageCollections(std::move(prebuilt))
+    , Metadata(std::move(components.PageCollectionComponents))
+    , Legacy(std::move(components.Legacy))
+    , Opaque(std::move(components.Opaque))
+    , Deltas(std::move(components.Deltas))
+    , Epoch(components.Epoch) {
+    PageCollections.resize(Max(PageCollections.size(), Metadata.size()));
+    Y_ENSURE(PageCollections, "Cannot load a part without page collections");
 }
+
+TLoader::TLoader(
+    TVector<TIntrusivePtr<TPageCollection>> pageCollections,
+    TString legacy,
+    TString opaque,
+    TVector<TString> deltas,
+    TEpoch epoch)
+    : TLoader(
+          {
+              .Legacy = std::move(legacy),
+              .Opaque = std::move(opaque),
+              .Deltas = std::move(deltas),
+              .Epoch = epoch,
+          },
+          std::move(pageCollections)) {}
 
 TLoader::~TLoader() { }
 
+TLoader::TFetch TLoader::PrepareMetadata(size_t begin, size_t end, bool share) {
+    TFetch fetch;
+    for (size_t slot = begin; slot < end; ++slot) {
+        if (PageCollections[slot]) {
+            continue;
+        }
+        auto& component = Metadata.at(slot);
+        Y_ENSURE(component.RawMeta, "Missing page collection metadata for slot " << slot);
+        auto descriptor = MakeIntrusiveConst<NPageCollection::TPageCollection>(
+            component.LargeGlobId, std::move(component.RawMeta));
+        if (share) {
+            fetch.MetadataCollections.push_back(std::move(descriptor));
+        } else {
+            PageCollections[slot] = MakeIntrusive<TPageCollection>(std::move(descriptor));
+        }
+    }
+    return fetch;
+}
+
 void TLoader::StageParseMeta()
 {
+    LoaderEnv = MakeHolder<TLoaderEnv>(PageCollections[0]);
     auto* metaPacket = dynamic_cast<const NPageCollection::TPageCollection*>(PageCollections.at(0)->PageCollection.Get());
     if (!metaPacket) {
         Y_TABLET_ERROR("Unexpected IPageCollection type " << TypeName(*PageCollections.at(0)->PageCollection));
@@ -153,8 +182,7 @@ void TLoader::StageParseMeta()
     }
 }
 
-TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
-{
+TLoader::TFetch TLoader::StageCreatePartView(const TRunOptions& options) {
     Y_ENSURE(!PartView, "PartView already initialized in CreatePartView stage");
     Y_ENSURE(PageCollections && PageCollections.front());
 
@@ -165,7 +193,7 @@ TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
     };
 
     if (BTreeGroupIndexes) {
-        if (preloadIndex) {
+        if (options.PreloadIndex) {
             // Note: preload root nodes only because we don't want to have multiple restarts here
             for (const auto& meta : BTreeGroupIndexes) {
                 if (meta.LevelCount) getPage(meta.GetPageId());
@@ -212,7 +240,15 @@ TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
         Y_TABLET_ERROR("TPart has small blobs, " << PageCollections.size() << " page collections");
     }
 
-    const auto extra = BlobsLabelFor(PageCollections[0]->PageCollection->Label());
+    if (blobs && !Blobs) {
+        const auto& source = PageCollections[0]->Id;
+        Blobs = MakeIntrusiveConst<NPage::TExtBlobs>(
+            *blobs, NPage::TExtBlobs::CollectionLabel(source),
+            NPage::TExtBlobs::TOrigin{ source, GlobsId });
+        if (options.ShareMetadata) {
+            return { .MetadataCollections = { Blobs } };
+        }
+    }
 
     auto *stat = Root.HasStat() ? &Root.GetStat() : nullptr;
 
@@ -267,7 +303,7 @@ TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
             epoch,
             std::move(partScheme),
             { FlatGroupIndexes, FlatHistoricIndexes, BTreeGroupIndexes, BTreeHistoricIndexes },
-            blobs ? new NPage::TExtBlobs(*blobs, extra) : nullptr,
+            std::move(Blobs),
             std::move(byKeyPrefixes),
             large ? new NPage::TFrames(*large) : nullptr,
             small ? new NPage::TFrames(*small) : nullptr,
@@ -295,6 +331,7 @@ TLoader::TFetch TLoader::StageCreatePartView(bool preloadIndex)
         Y_ENSURE(partStore->Large, "Cannot use blobs without frames");
 
         partStore->Pseudo = new TPageCollection(partStore->Blobs);
+        LoaderEnv->ReleaseGlobs(GlobsId);
     }
 
     auto overlay = TOverlay::Decode(Legacy, Opaque);
@@ -354,9 +391,10 @@ TLoader::TFetch TLoader::StagePreloadData()
     // Note: preload works only for main group pages
     auto total = partStore->PageCollections[0]->PageCollection->Total();
 
-    TVector<TPageId> toLoad(::Reserve(total));
     for (TPageId pageId : xrange(total)) {
-        LoaderEnv->TryGetPage(PartView.Part.Get(), pageId, {});
+        if (pageId != GlobsId) {
+            LoaderEnv->TryGetPage(PartView.Part.Get(), pageId, {});
+        }
     }
 
     return LoaderEnv->GetFetch();
@@ -371,6 +409,39 @@ void TLoader::Save(TVector<NSharedCache::TEvResult::TLoaded>&& pages)
     } else {
         Y_TABLET_ERROR("Unexpected pages save on stage " << int(Stage));
     }
+}
+
+void TLoader::Save(NSharedCache::TEvResult& result) {
+    if (result.SharedCollections.empty()) {
+        Save(std::move(result.Pages));
+        return;
+    }
+
+    Y_ENSURE(result.Pages.empty());
+    if (Stage == EStage::Root || Stage == EStage::Collections) {
+        const size_t begin = Stage == EStage::Root ? 0 : 1;
+        const size_t end = Stage == EStage::Root ? 1 : PageCollections.size();
+        size_t index = 0;
+        for (size_t slot = begin; slot < end; ++slot) {
+            if (PageCollections[slot]) {
+                continue;
+            }
+            auto& descriptor = result.SharedCollections.at(index++);
+            const auto* packet =
+                dynamic_cast<const NPageCollection::TPageCollection*>(descriptor.Get());
+            Y_ENSURE(packet && packet->LargeGlobId == Metadata.at(slot).LargeGlobId);
+            PageCollections[slot] = MakeIntrusive<TPageCollection>(std::move(descriptor));
+        }
+        Y_ENSURE(index == result.SharedCollections.size());
+        return;
+    }
+
+    Y_ENSURE(Stage == EStage::PartView && Blobs && result.PageCollection == Blobs);
+    Y_ENSURE(result.SharedCollections.size() == 1);
+    const auto* canonical =
+        dynamic_cast<const NPage::TExtBlobs*>(result.SharedCollections.front().Get());
+    Y_ENSURE(canonical && canonical->Label() == Blobs->Label());
+    Blobs.Reset(const_cast<NPage::TExtBlobs*>(canonical));
 }
 
 }

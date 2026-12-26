@@ -94,11 +94,12 @@ The shared writer helper propagates failures and stops and joins its thread
 before final fresh reads. Only the fault-mode writer may retry an uncertain
 acknowledgement of its idempotent generation replacement.
 
-The split/merge load profile disables `EnableDataShardUncommittedWriteSeqNum`:
-the default protocol exposed a separate writer failure, `Ancestor shard ... not
-found in lock`, during rerouting after a split. The normal and restart profiles
-keep that protocol enabled. No `BadRequest` is suppressed or retried, and the
-snapshot-retention flags and checked read policy stay the same in all profiles.
+The split/merge load profile explicitly disables
+`EnableDataShardUncommittedWriteSeqNum`. Older servers supplied through
+`YDB_DRIVER_BINARY_PREBUILT` can default to enabling it and reject rerouted
+writes with `Ancestor shard ... not found in lock`. The normal and restart
+profiles use the server default. Any `BadRequest` fails the workload. All
+profiles use the same snapshot-retention flags and checked read policy.
 
 Compatibility tests exercise default flags through mixed clusters, restart to
 another binary, and rolling upgrade/downgrade. Mixed clusters additionally split

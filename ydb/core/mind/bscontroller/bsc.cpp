@@ -1019,6 +1019,26 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
             return;
         }
 
+        case NKikimrBlobStorage::TEvControllerDistconfRequest::ValidateBridgeConversion:
+            for (const auto& [groupId, group] : GroupMap) {
+                if (group->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING) {
+                    // A restore started from DONE has a generation-bound destination and can finish.
+                    // Older controllers also persisted RECOMMISSIONING for interrupted forward copies.
+                    NKikimrBlobDepot::TBlobDepotConfig config;
+                    if (group->BlobDepotConfig && config.ParseFromString(*group->BlobDepotConfig) &&
+                            config.GetRecommissionGeneration() && !config.GetPrepareRecommission() &&
+                            !config.GetCancelRecommission()) {
+                        continue;
+                    }
+                    rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
+                    rr.SetErrorReason(TStringBuilder()
+                        << "GroupId# " << groupId
+                        << " is in unsupported RECOMMISSIONING state and blocks bridge conversion");
+                    break;
+                }
+            }
+            break;
+
         case NKikimrBlobStorage::TEvControllerDistconfRequest::ValidateConfig: {
             if (!mainYaml) {
                 rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);

@@ -1770,7 +1770,7 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT(SimUntil(runtime, [&] { return FindConvergedRoot(runtime, keepers) == 1; }));
 
         std::vector<NKikimrBlobStorage::TEvNodeWardenDynamicConfigPush> olderPushes, pushes;
-        SubscribeDynamicNode(runtime, keepers.front(), 5, NStorage::BridgeFeatureLevelPileList, olderPushes);
+        SubscribeDynamicNode(runtime, keepers.front(), 5, NStorage::BridgeFeatureLevelCombined, olderPushes);
         SubscribeDynamicNode(runtime, keepers.front(), 6, NStorage::BridgeFeatureLevel, pushes);
 
         auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
@@ -3175,8 +3175,9 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         UNIT_ASSERT_VALUES_EQUAL(registry.GetPiles(0).GetName(), "pile0");
         UNIT_ASSERT_EQUAL(TBridgePileId::FromProto(&registry, &NKikimrBridge::TPileRegistry::GetImplicitPileId),
             TBridgePileId::FromPileIndex(0));
-        // nodes of older versions, which don't handle inline piles, neither get the config nor connect
-        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config), ui32(NStorage::BridgeFeatureLevelHotStandby));
+        // Full conversion requires nodes to support the BSC conversion preflight.
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config),
+            ui32(NStorage::BridgeFeatureLevelConversionPreflight));
 
         // static group becomes an inline pile with bumped generation
         const auto& ss = config.GetBlobStorageConfig().GetServiceSet();
@@ -3266,7 +3267,9 @@ Y_UNIT_TEST_SUITE(TDistconfNodeRoleTest) {
         const auto& details = config.GetClusterStateDetails();
         UNIT_ASSERT(!details.GetBscConversionPending());
         UNIT_ASSERT(details.GetNonUniformStorageEnabled());
-        UNIT_ASSERT_GE(NStorage::GetRequiredBridgeFeatureLevel(config), NStorage::BridgeFeatureLevelNonUniformStorage);
+        // Skipping storage pools preserves the feature level required for inline piles.
+        UNIT_ASSERT_VALUES_EQUAL(NStorage::GetRequiredBridgeFeatureLevel(config),
+            ui32(NStorage::BridgeFeatureLevelHotStandby));
         const auto& group = config.GetBlobStorageConfig().GetServiceSet().GetGroups(0);
         UNIT_ASSERT_VALUES_EQUAL(group.GetBridgeProxyGroupId(), group.GetGroupID());
         UNIT_ASSERT_EQUAL(group.GetBridgeGroupState().GetPile(0).GetStage(), NKikimrBridge::TGroupState::SYNCED);
@@ -6701,7 +6704,8 @@ selector_config: []
         }
     }
 
-    void StartDataCenterFixture(TCommitConfirmationFixture& fixture, const NKikimrBlobStorage::TDataCenterStates& initial = {}) {
+    void StartDataCenterFixture(TCommitConfirmationFixture& fixture, const NKikimrBlobStorage::TDataCenterStates& initial = {},
+            const NKikimrConfig::TBridgeConfig *bridgeConfig = nullptr) {
         fixture.UseMirror3dcGroup();
         fixture.AddDataCenterStateStorage();
         if (initial.DataCenterSize()) {
@@ -6711,7 +6715,7 @@ selector_config: []
         for (ui32 node : {1, 2, 3}) {
             *fixture.Metadata(node).MutableCommittedStorageConfig() = fixture.Config;
         }
-        fixture.Start();
+        fixture.Start(false, bridgeConfig);
     }
 
     std::unique_ptr<NStorage::TEvNodeConfigInvokeOnRoot> MakeDataCenterRequest(const char *name, bool failed) {
@@ -7406,6 +7410,60 @@ selector_config: []
         NKikimrBlobStorage::TStorageConfig config = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
         UNIT_ASSERT_VALUES_EQUAL(config.GetGeneration(), fixture.Config.GetGeneration() + 4);
         UNIT_ASSERT(!NStorage::HasExcludedDataCenters(config));
+    }
+
+    Y_UNIT_TEST_TWIN(DataCenterFailoverDuringBridgeConversion, replyImmediately) {
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        TCommitConfirmationFixture fixture;
+        auto& runtime = fixture.Runtime;
+        auto& bridge = runtime.GetAppDataBridgeConfig();
+        bridge.AddPiles()->SetName("pile0");
+        StartDataCenterFixture(fixture, {}, &bridge);
+        RegisterStaticTestVDisks(runtime, fixture.Config);
+        const auto root = fixture.Root();
+        const auto convert = runtime.AllocateEdgeActor(root.NodeId());
+        const auto failover = runtime.AllocateEdgeActor(root.NodeId());
+        std::optional<TResult> convertResult, failoverResult;
+        TActorId validator;
+        runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            SetMetadataDiskGuid(node, *ev);
+            if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
+                if (ev->Type == TEvBlobStorage::TEvControllerConfigRequest::EventType) {
+                    auto result = std::make_unique<TEvBlobStorage::TEvControllerConfigResponse>();
+                    result->Record.MutableResponse()->AddStatus()->SetInterfaceVersion(BSC_INTERFACE_BRIDGE_CONVERSION);
+                    runtime.Send(IEventHandle::Create(ev->Sender, convert, result.release()), node);
+                    return false;
+                }
+                if (ev->Type == TEvBlobStorage::TEvControllerDistconfRequest::EventType) {
+                    validator = ev->Sender;
+                    return false;
+                }
+            }
+            return !CaptureInvokeResult(*ev, convert, convertResult) && !CaptureInvokeResult(*ev, failover, failoverResult);
+        };
+        Y_DEFER { runtime.FilterFunction = nullptr; };
+
+        auto request = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
+        request->Record.MutableConvertToBridge();
+        runtime.Send(IEventHandle::Create(root, convert, request.release()), root.NodeId());
+        UNIT_ASSERT(SimUntil(runtime, [&] { return validator || convertResult; }));
+        UNIT_ASSERT_C(!convertResult, convertResult->DebugString());
+
+        runtime.Send(IEventHandle::Create(root, failover, MakeDataCenterRequest("dc-3", true).release()), root.NodeId());
+        if (replyImmediately) {
+            // Queue the reply behind the failover request but ahead of its notification to the validator.
+            auto result = std::make_unique<TEvBlobStorage::TEvControllerDistconfResponse>();
+            result->Record.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::OK);
+            runtime.Send(IEventHandle::Create(validator, convert, result.release()), root.NodeId());
+        }
+        UNIT_ASSERT(SimUntil(runtime, [&] { return convertResult && failoverResult; }, TDuration::Seconds(5)));
+        UNIT_ASSERT_C(convertResult->GetStatus() == TResult::RACE, convertResult->DebugString());
+        UNIT_ASSERT_C(failoverResult->GetStatus() == TResult::OK, failoverResult->DebugString());
+        const auto committed = fixture.Metadata(root.NodeId()).GetCommittedStorageConfig();
+        UNIT_ASSERT_VALUES_EQUAL(committed.GetGeneration(), fixture.Config.GetGeneration() + 1);
+        UNIT_ASSERT(!committed.HasClusterState());
+        UNIT_ASSERT(NStorage::HasExcludedDataCenters(committed));
+        CheckDurableConfigConverges(fixture, committed);
     }
 
     Y_UNIT_TEST_TWIN(DataCenterFailoverDuringReplace, proposalStarted) {

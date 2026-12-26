@@ -607,14 +607,20 @@ namespace NKikimr::NStorage {
         // compatible settings catch up through the config exchange, while the connectivity checker refuses the ones
         // running without BridgeConfig or of older versions until the admin restarts them properly
         const bool skipStoragePoolConversion = cmd.GetSkipStoragePoolConversion();
-        RequireBridgeCapability(GetConversionBridgeFeatureLevel(*Self->Cfg->BridgeConfig), {}, {},
+        RequireBridgeCapability(GetConversionBridgeFeatureLevel(*Self->Cfg->BridgeConfig, skipStoragePoolConversion), {}, {},
                 [this, skipStoragePoolConversion] {
-            NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
-            if (auto error = ConvertStorageConfigToBridge(&config, *Self->Cfg->BridgeConfig,
+            ProposedStorageConfig = *Self->StorageConfig;
+            if (auto error = ConvertStorageConfigToBridge(&ProposedStorageConfig, *Self->Cfg->BridgeConfig,
                     skipStoragePoolConversion)) {
                 throw TExError() << *error;
             }
-            StartProposition(&config);
+            if (skipStoragePoolConversion) {
+                StartProposition(&ProposedStorageConfig);
+            } else {
+                // BSC refuses legacy states which would keep BscConversionPending set forever.
+                ControllerOp = EControllerOp::BRIDGE_CONVERSION;
+                ConnectToController();
+            }
         });
     }
 

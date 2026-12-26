@@ -8,6 +8,7 @@
 #include "executor_pool_base.h"
 #include "executor_pool_basic.h"
 #include "executor_thread_ctx.h"
+#include "united_jail_controller.h"
 #include "probes.h"
 #include "debug.h"
 #include <atomic>
@@ -25,6 +26,7 @@
 #include <unistd.h>
 #endif
 
+#include <util/generic/scope.h>
 #include <util/system/type_name.h>
 #include <util/system/datetime.h>
 
@@ -325,7 +327,7 @@ namespace NActors {
                         TlsThreadContext->ActivityContext.ElapsingActorActivity.store(activityType, std::memory_order_release);
                     }
 
-                    actor->Receive(ev);
+                    ReceiveWithUnitedJail(actor, ev);
 
                     const ui64 systemFlags = actor->GetSystemFlags();
                     if (Y_UNLIKELY(systemFlags != 0)) {
@@ -464,7 +466,7 @@ namespace NActors {
                 CurrentRecipient = recipient;
                 CurrentActorScheduledEventsCounter = 0;
 
-                actor->Receive(ev);
+                ReceiveWithUnitedJail(actor, ev);
 
                 finishActorEvent(
                     actor,
@@ -502,12 +504,41 @@ namespace NActors {
         return ThreadCtx.WorkerId();
     }
 
+    void TExecutorThread::SetUnitedJailController(TUnitedJailController* controller) {
+        Y_ABORT_UNLESS(ThreadCtx.IsShared() && !UnitedJailReserve);
+        UnitedJailController = controller;
+    }
+
+    void TExecutorThread::SetUnitedJailReserve() {
+        Y_ABORT_UNLESS(ThreadCtx.IsShared() && !UnitedJailController);
+        UnitedJailReserve = true;
+    }
+
+    inline void TExecutorThread::ReceiveWithUnitedJail(IActor* actor, TAutoPtr<IEventHandle>& ev) {
+        if (Y_LIKELY(!UnitedJailController)) {
+            actor->Receive(ev);
+            return;
+        }
+        TWorkerId worker = ThreadCtx.WorkerId();
+        UnitedJailController->EnterReceive(worker, static_cast<i16>(ThreadCtx.PoolId()));
+        Y_DEFER { UnitedJailController->LeaveReceive(worker); };
+        actor->Receive(ev);
+    }
+
     void TExecutorThread::ProcessExecutorPool() {
         EXECUTOR_THREAD_DEBUG(EDebugLevel::Executor, "start");
         IExecutorPool* initPool = ThreadCtx.IsShared() ? ThreadCtx.SharedPool() : ThreadCtx.Pool();
         initPool->Initialize();
         initPool->SetRealTimeMode();
         TAffinityGuard affinity(initPool->Affinity());
+        if (UnitedJailController && !UnitedJailController->RegisterWorker(ThreadCtx.WorkerId(), GetThreadId())) {
+            UnitedJailController = nullptr;
+        }
+        Y_DEFER {
+            if (UnitedJailController) {
+                UnitedJailController->UnregisterWorker(ThreadCtx.WorkerId());
+            }
+        };
 
         NHPTimer::STime hpnow = GetCycleCountFast();
         NHPTimer::STime hpprev = hpnow;
@@ -579,6 +610,13 @@ namespace NActors {
                 break;
             }
             executeActivation(mailbox, false, mailbox->ScheduleMoment);
+            if (Y_UNLIKELY(UnitedJailReserve)) {
+                // A captured Tail/Lazy activation must return through the
+                // regular ready queue; never bypass the next reserve permit.
+                if (TMailbox* captured = ThreadCtx.CaptureMailbox(nullptr)) {
+                    ThreadCtx.Pool()->ScheduleActivation(captured);
+                }
+            }
         }
     }
 

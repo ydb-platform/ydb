@@ -9,6 +9,7 @@
 #include "debug.h"
 #include "thread_context.h"
 #include <atomic>
+#include <mutex>
 #include <memory>
 #include <ydb/library/actors/util/affinity.h>
 #include <ydb/library/actors/util/datetime.h>
@@ -106,10 +107,42 @@ namespace NActors {
 
     LWTRACE_USING(ACTORLIB_PROVIDER);
 
+    // PoolThreads is normal capacity. Reserve workers have separate admissions,
+    // sleep accounting and storage, but share the same Waker owner word.
+    struct TSharedExecutorPool::TJailReserve {
+        struct TOriginal {
+            ui64 Generation = 0;
+            i16 Pool = -1;
+        };
+        struct TReplacement {
+            std::unique_ptr<TExecutorThread> Thread;
+            i16 Original = -1; // revocable admission to this original's pool
+            bool Busy = false; // a mailbox already dequeued; not revocable
+        };
+        std::vector<TOriginal> Originals;
+        std::vector<TReplacement> Replacements;
+        std::vector<bool> Allowed;
+        struct alignas(PLATFORM_CACHE_LINE) TPoolGate {
+            std::atomic<ui32> Active = 0;
+        };
+        std::unique_ptr<TPoolGate[]> Gates;
+        std::mutex Lock;
+        std::atomic<ui64> WakeSequence = 0;
+        std::atomic<bool> PassNeeded = false;
+        bool Closing = false;
+        ui32 Compensable = 0;
+
+        void WakeWaiters() {
+            WakeSequence.fetch_add(1, std::memory_order_release);
+            WakeSequence.notify_all();
+        }
+    };
+
     TSharedExecutorPool::TSharedExecutorPool(
         const TSharedExecutorPoolConfig& cfg,
         const std::vector<TPoolShortInfo> &poolInfos
     )   : TExecutorPoolBaseMailboxed(0)
+        , JailConfig(cfg.Jail)
         , PoolThreads(SumThreads(poolInfos))
         , PoolManager(poolInfos)
         , DefaultSpinThresholdCycles(cfg.SpinThreshold * NHPTimer::GetCyclesPerSecond() * 0.000001) // convert microseconds to cycles
@@ -217,6 +250,9 @@ namespace NActors {
     }
 
     TMailbox* TSharedExecutorPool::GetReadyActivation(ui64 revolvingCounter) {
+        if (TlsThreadContext->WorkerId() >= PoolThreads) {
+            return GetReserveActivation(TlsThreadContext->WorkerId(), revolvingCounter);
+        }
         if (HasWakerPools) {
             return GetReadyActivationWaker(revolvingCounter);
         }
@@ -467,6 +503,226 @@ namespace NActors {
         poolState.MinLimit = GetDefaultThreadCount();
     }
 
+    void TSharedExecutorPool::PrepareJail() {
+#ifdef _linux_
+        if (!United || !JailConfig || !PoolThreads || !HasWakerPools) {
+            return;
+        }
+        for (i16 poolId : PoolManager.PriorityOrder) {
+            TBasicExecutorPool* pool = Pools[poolId];
+            if (!pool || !pool->EnableWaker || pool->GetMaxFullThreadCount() != 0) {
+                return; // not pure United
+            }
+        }
+        Reserve = std::make_unique<TJailReserve>();
+        Reserve->Originals.resize(PoolThreads);
+        Reserve->Allowed.resize(Pools.size());
+        for (i16 poolId : JailConfig->CompensationPools) {
+            Y_ABORT_UNLESS(poolId >= 0 && static_cast<size_t>(poolId) < Pools.size() && Pools[poolId],
+                    "invalid United jail compensation pool %d", poolId);
+            Reserve->Allowed[poolId] = true;
+        }
+        ui32 count = JailConfig->CompensationPools.empty() ? 0 : JailConfig->ReserveThreads;
+        Y_ABORT_UNLESS(count + PoolThreads <= MaxWorkers, "too many United workers");
+        Reserve->Replacements.resize(count);
+        if (count) {
+            Reserve->Gates = std::make_unique<TJailReserve::TPoolGate[]>(Pools.size());
+        }
+        IUnitedJailObserver& observer = *this;
+        JailController = std::make_unique<TUnitedJailController>(*JailConfig, PoolThreads, observer);
+#endif
+    }
+
+    i16 TSharedExecutorPool::PhysicalThreads() const {
+        return Reserve ? static_cast<i16>(PoolThreads + Reserve->Replacements.size()) : PoolThreads;
+    }
+
+    void TSharedExecutorPool::SignalReserveLocked() {
+        if (!Reserve->Closing && Reserve->Compensable && !Reserve->Replacements.empty()) {
+            // Notify a candidate even if every ordinary worker is in Receive
+            // (SharedSleepingCount == 0). This does not issue an admission.
+            RequestReservePass();
+        }
+    }
+
+    void TSharedExecutorPool::RequestReservePass() {
+        RequestWaker();
+        if (!Reserve->PassNeeded.exchange(true, std::memory_order_acq_rel)) {
+            Reserve->WakeWaiters();
+        }
+    }
+
+    void TSharedExecutorPool::NotifyReserveEnqueue(i16 poolId) {
+        if (!Reserve->Allowed[poolId] || Reserve->Replacements.empty()) {
+            return;
+        }
+        // Pair this post-Push RMW with the jail-side increment on the SAME
+        // pool. If Push wins, jail acquires the published credit and Push;
+        // otherwise the producer observes the active jail and requests a pass.
+        if (Reserve->Gates[poolId].Active.fetch_add(0, std::memory_order_acq_rel)) {
+            RequestReservePass();
+        }
+    }
+
+    void TSharedExecutorPool::OnWorkerJailed(TWorkerId worker, i16 logicalPool, ui64 generation) noexcept {
+        if (!Reserve || static_cast<size_t>(worker) >= Reserve->Originals.size() || logicalPool < 0 ||
+                static_cast<size_t>(logicalPool) >= Pools.size() || !Pools[logicalPool]) {
+            return;
+        }
+        std::lock_guard<std::mutex> guard(Reserve->Lock);
+        TJailReserve::TOriginal& original = Reserve->Originals[worker];
+        if (Reserve->Closing || generation <= original.Generation || original.Pool != -1) {
+            return;
+        }
+        original.Generation = generation;
+        original.Pool = logicalPool;
+        if (Reserve->Allowed[logicalPool] && Reserve->Gates) {
+            Reserve->Gates[logicalPool].Active.fetch_add(1, std::memory_order_acq_rel);
+            ++Reserve->Compensable;
+            if (Pools[logicalPool]->ActivationCredits.load(std::memory_order_acquire) > 0) {
+                SignalReserveLocked();
+            }
+        }
+    }
+
+    void TSharedExecutorPool::OnWorkerReleased(TWorkerId worker, ui64 generation) noexcept {
+        if (!Reserve || static_cast<size_t>(worker) >= Reserve->Originals.size()) {
+            return;
+        }
+        std::lock_guard<std::mutex> guard(Reserve->Lock);
+        TJailReserve::TOriginal& original = Reserve->Originals[worker];
+        if (generation != original.Generation || original.Pool == -1) {
+            return;
+        }
+        if (Reserve->Allowed[original.Pool] && Reserve->Gates) {
+            if (!Reserve->Closing) {
+                Reserve->Gates[original.Pool].Active.fetch_sub(1, std::memory_order_acq_rel);
+            }
+            --Reserve->Compensable;
+        }
+        original.Pool = -1;
+        for (TJailReserve::TReplacement& replacement : Reserve->Replacements) {
+            if (replacement.Original == static_cast<i16>(worker)) {
+                replacement.Original = -1; // do not interrupt a mailbox already taken
+            }
+        }
+        SignalReserveLocked();
+    }
+
+    void TSharedExecutorPool::AssignReserve(i16 poolId, i64 budget) {
+        if (!Reserve->Gates || !Reserve->Gates[poolId].Active.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::lock_guard<std::mutex> guard(Reserve->Lock);
+        if (Reserve->Closing || !Reserve->Compensable) {
+            return;
+        }
+        // Ordinary workers have been considered first. A pending admission
+        // competes for the queued mailbox; Busy has already debited its credit.
+        for (const TJailReserve::TReplacement& replacement : Reserve->Replacements) {
+            if (!replacement.Busy && replacement.Original >= 0 &&
+                    Reserve->Originals[replacement.Original].Pool == poolId) {
+                --budget;
+            }
+        }
+        for (i16 i = 0; budget > 0 && i < PoolThreads; ++i) {
+            if (Reserve->Originals[i].Pool != poolId) {
+                continue;
+            }
+            TJailReserve::TReplacement* free = nullptr;
+            bool covered = false;
+            for (TJailReserve::TReplacement& replacement : Reserve->Replacements) {
+                if (replacement.Original == i) {
+                    covered = true;
+                    break;
+                }
+                if (!free && !replacement.Busy && replacement.Original < 0) {
+                    free = &replacement;
+                }
+            }
+            if (free && !covered) {
+                free->Original = i;
+                --budget;
+                Reserve->WakeWaiters();
+            }
+        }
+    }
+
+    TMailbox* TSharedExecutorPool::GetReserveActivation(TWorkerId worker, ui64 revolvingCounter) {
+        TJailReserve::TReplacement& self = Reserve->Replacements[worker - PoolThreads];
+        std::unique_lock<std::mutex> lock(Reserve->Lock);
+        if (self.Busy) {
+            self.Busy = false;
+            self.Original = -1;
+            SignalReserveLocked();
+        }
+        for (;;) {
+            // Sample before checking predicates: a lock-free enqueue may
+            // change PassNeeded between this check and parking.
+            ui64 sequence = Reserve->WakeSequence.load(std::memory_order_acquire);
+            if (Reserve->Closing) {
+                return nullptr;
+            }
+            // A mailbox admission is not a handoff of the Waker role. Service
+            // a pending pass first, or observe another owner who will do so.
+            if (Reserve->PassNeeded.exchange(false, std::memory_order_acq_rel)) {
+                i16 expected = InvalidWakerWorkerId;
+                if (WakerWorkerId.compare_exchange_strong(expected, static_cast<i16>(worker), std::memory_order_acq_rel)) {
+                    do {
+                        lock.unlock();
+                        // This executor is outside the ordinary worker range;
+                        // its resume state is not part of sleep accounting.
+                        EThreadState unused = EThreadState::None;
+                        WakerLoop(worker, &unused);
+                        lock.lock();
+                    } while (!Reserve->Closing && WakerPending.load(std::memory_order_acquire));
+                    WakerWorkerId.exchange(InvalidWakerWorkerId, std::memory_order_acq_rel);
+                    // A requester may have seen us as owner after the last
+                    // pending check. Re-enter election before attempting Pop.
+                    if (WakerPending.load(std::memory_order_acquire)) {
+                        Reserve->PassNeeded.store(true, std::memory_order_release);
+                    }
+                    continue;
+                }
+            }
+            if (self.Original >= 0) {
+                TBasicExecutorPool* pool = Pools[Reserve->Originals[self.Original].Pool];
+                // Serialize validation and Pop against release. Never take a
+                // second foreign lease or return the blocked original's lease.
+                if (ui32 hint = pool->Activations.Pop(revolvingCounter++)) {
+                    i64 before = pool->ActivationCredits.fetch_sub(1, std::memory_order_acq_rel);
+                    Y_DEBUG_ABORT_UNLESS(before > 0);
+                    self.Busy = true;
+                    self.Thread->SwitchPool(pool);
+                    return pool->ResolveMailbox(hint);
+                }
+                self.Original = -1; // stolen or not yet pushed; Push notifies us
+            }
+            lock.unlock();
+            Reserve->WakeSequence.wait(sequence, std::memory_order_acquire);
+            lock.lock();
+        }
+    }
+
+    std::mutex& TSharedExecutorPool::JailAdmissionLockForTests() {
+        return Reserve->Lock;
+    }
+
+    std::array<ui32, 3> TSharedExecutorPool::GetJailStateForTests() const {
+        std::array<ui32, 3> result{};
+        if (Reserve) {
+            std::lock_guard<std::mutex> guard(Reserve->Lock);
+            for (const TJailReserve::TOriginal& original : Reserve->Originals) {
+                result[0] += original.Pool >= 0;
+            }
+            for (const TJailReserve::TReplacement& replacement : Reserve->Replacements) {
+                result[1] += replacement.Original >= 0;
+                result[2] += replacement.Busy;
+            }
+        }
+        return result;
+    }
+
     void TSharedExecutorPool::Prepare(TActorSystem* actorSystem, NSchedulerQueue::TReader** scheduleReaders, ui32* scheduleSz) {
         TAffinityGuard affinityGuard(Affinity());
 
@@ -474,8 +730,10 @@ namespace NActors {
 
         ActorSystem = actorSystem;
 
-        ScheduleReaders.Reset(new NSchedulerQueue::TReader[PoolThreads]);
-        ScheduleWriters.Reset(new NSchedulerQueue::TWriter[PoolThreads]);
+        PrepareJail();
+        i16 physicalThreads = PhysicalThreads();
+        ScheduleReaders.Reset(new NSchedulerQueue::TReader[physicalThreads]);
+        ScheduleWriters.Reset(new NSchedulerQueue::TWriter[physicalThreads]);
 
 
         for (i16 i = 0; i != PoolThreads; ++i) {
@@ -493,12 +751,24 @@ namespace NActors {
                     PoolName,
                     SoftProcessingDurationTs
                     ));
+            if (JailController) {
+                Threads[i].Thread->SetUnitedJailController(JailController.get());
+            }
             Threads[i].Thread->Prepare();
             ScheduleWriters[i].Init(ScheduleReaders[i]);
         }
 
+        for (i16 i = PoolThreads; i < physicalThreads; ++i) {
+            TJailReserve::TReplacement& replacement = Reserve->Replacements[i - PoolThreads];
+            replacement.Thread = std::make_unique<TExecutorThread>(i, actorSystem, this,
+                    Pools[JailConfig->CompensationPools.front()], static_cast<i16>(Pools.size()),
+                    "UnitedJailReserve", SoftProcessingDurationTs);
+            replacement.Thread->SetUnitedJailReserve();
+            replacement.Thread->Prepare();
+            ScheduleWriters[i].Init(ScheduleReaders[i]);
+        }
         *scheduleReaders = ScheduleReaders.Get();
-        *scheduleSz = PoolThreads;
+        *scheduleSz = physicalThreads;
 
         EXECUTOR_POOL_SHARED_DEBUG(EDebugLevel::ExecutorPool, "end");
     }
@@ -508,6 +778,12 @@ namespace NActors {
 
         EXECUTOR_POOL_SHARED_DEBUG(EDebugLevel::ExecutorPool, "start");
 
+        if (JailController) {
+            JailController->Start();
+            for (TJailReserve::TReplacement& replacement : Reserve->Replacements) {
+                replacement.Thread->Start();
+            }
+        }
         for (i16 i = 0; i != PoolThreads; ++i) {
             Y_ABORT_UNLESS(Threads[i].Thread != nullptr, "Thread is nullptr i %" PRIu16, i);
             Threads[i].Thread->Start();
@@ -516,10 +792,29 @@ namespace NActors {
 
     void TSharedExecutorPool::PrepareStop() {
         EXECUTOR_POOL_SHARED_DEBUG(EDebugLevel::ExecutorPool, "prepare stop");
+        if (Reserve) {
+            {
+                std::lock_guard<std::mutex> guard(Reserve->Lock);
+                Reserve->Closing = true;
+                if (Reserve->Gates) {
+                    for (size_t i = 0; i < Pools.size(); ++i) {
+                        Reserve->Gates[i].Active.store(0, std::memory_order_release);
+                    }
+                }
+                for (TJailReserve::TReplacement& replacement : Reserve->Replacements) {
+                    replacement.Original = -1;
+                    replacement.Thread->StopFlag.store(true, std::memory_order_release);
+                }
+            }
+            Reserve->WakeWaiters();
+        }
         StopFlag.store(true, std::memory_order_release);
         for (i16 i = 0; i != PoolThreads; ++i) {
             Threads[i].Thread->StopFlag.store(true, std::memory_order_release);
             Threads[i].Interrupt();
+        }
+        if (JailController) {
+            JailController->Stop();
         }
     }
 
@@ -528,16 +823,25 @@ namespace NActors {
         for (i16 i = 0; i != PoolThreads; ++i) {
             Threads[i].Thread->Join();
         }
+        if (Reserve) {
+            for (TJailReserve::TReplacement& replacement : Reserve->Replacements) {
+                replacement.Thread->Join();
+            }
+            std::lock_guard<std::mutex> guard(Reserve->Lock);
+            for (TJailReserve::TReplacement& replacement : Reserve->Replacements) {
+                replacement.Busy = false;
+            }
+        }
     }
 
     void TSharedExecutorPool::Schedule(TInstant deadline, TAutoPtr<IEventHandle> ev, ISchedulerCookie* cookie, TWorkerId workerId) {
-        Y_DEBUG_ABORT_UNLESS(workerId < PoolThreads);
+        Y_DEBUG_ABORT_UNLESS(workerId < PhysicalThreads());
 
         Schedule(deadline - ActorSystem->Timestamp(), ev, cookie, workerId);
     }
 
     void TSharedExecutorPool::Schedule(TMonotonic deadline, TAutoPtr<IEventHandle> ev, ISchedulerCookie* cookie, TWorkerId workerId) {
-        Y_DEBUG_ABORT_UNLESS(workerId < PoolThreads);
+        Y_DEBUG_ABORT_UNLESS(workerId < PhysicalThreads());
 
         const auto current = ActorSystem->Monotonic();
         if (deadline < current)
@@ -547,7 +851,7 @@ namespace NActors {
     }
 
     void TSharedExecutorPool::Schedule(TDuration delta, TAutoPtr<IEventHandle> ev, ISchedulerCookie* cookie, TWorkerId workerId) {
-        Y_DEBUG_ABORT_UNLESS(workerId < PoolThreads);
+        Y_DEBUG_ABORT_UNLESS(workerId < PhysicalThreads());
 
         const auto deadline = ActorSystem->Monotonic() + delta;
         ScheduleWriters[workerId].Push(deadline.MicroSeconds(), ev.Release(), cookie);
@@ -584,7 +888,9 @@ namespace NActors {
     void TSharedExecutorPool::Initialize() {
         EXECUTOR_POOL_SHARED_DEBUG(EDebugLevel::Executor, "start");
         TWorkerId workerId = TlsThreadContext->WorkerId();
-        Threads[workerId].Thread->SwitchPool(Pools[Threads[workerId].OwnerPoolId]);
+        if (workerId < PoolThreads) {
+            Threads[workerId].Thread->SwitchPool(Pools[Threads[workerId].OwnerPoolId]);
+        }
         EXECUTOR_POOL_SHARED_DEBUG(EDebugLevel::Executor, "end");
     }
 
@@ -921,6 +1227,9 @@ namespace NActors {
                         --foreignSlots;
                     }
                 }
+            }
+            if (Reserve && budget > 0) {
+                AssignReserve(poolId, budget);
             }
         }
         for (i16 workerId = 0; workerId < PoolThreads; ++workerId) {

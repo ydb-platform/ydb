@@ -9,6 +9,8 @@
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
+#include <optional>
+
 namespace NActors {
 
     struct TBasicExecutorPoolConfig {
@@ -39,6 +41,14 @@ namespace NActors {
         i16 ForcedForeignSlotCount = 0;
     };
 
+    struct TUnitedExecutorJailConfig {
+        TDuration ReceiveTimeout = TDuration::Seconds(1);
+        TDuration ScanPeriod = TDuration::MilliSeconds(20);
+        TCpuMask Affinity;
+        ui16 ReserveThreads = 0;
+        TVector<i16> CompensationPools;
+    };
+
     struct TSharedExecutorPoolConfig {
         ui32 Threads = 1;
         ui64 SpinThreshold = 100;
@@ -47,6 +57,7 @@ namespace NActors {
         ui32 EventsPerMailbox = TBasicExecutorPoolConfig::DEFAULT_EVENTS_PER_MAILBOX;
         i16 SoftProcessingDurationTs = Us2Ts(10'000);
         bool United = false;
+        std::optional<TUnitedExecutorJailConfig> Jail;
     };
 
     struct TIOExecutorPoolConfig {

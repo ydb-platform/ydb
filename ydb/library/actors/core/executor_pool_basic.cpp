@@ -903,6 +903,9 @@ namespace NActors {
     void TBasicExecutorPool::ScheduleActivationExWaker(TMailbox* mailbox, ui64 revolvingCounter) {
         ActivationCredits.fetch_add(1, std::memory_order_acq_rel);
         Activations.Push(mailbox->Hint, revolvingCounter);
+        if (SharedPool && SharedPool->Reserve) {
+            SharedPool->NotifyReserveEnqueue(PoolId);
+        }
         if (SleepingCount.load(std::memory_order_acquire) > 0 ||
                 (SharedPool && SharedPool->SharedSleepingCount.load(std::memory_order_acquire) > 0)) {
             RequestWaker(false);

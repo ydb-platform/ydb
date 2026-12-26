@@ -137,7 +137,12 @@ are listed as unreported. Inventory-only hosts are excluded.
 The nodes serve `GetClusterState` (plain and with pile connectivity),
 `UpdateClusterState` with `expected_generation`, `SelfCheck` with
 `BRIDGE_GROUP` RED issues for blamed piles (and the BSC-unavailable fallback),
-plus the lifecycle RPCs the mock needs internally. Piles commit snapshots with
+plus the lifecycle RPCs the mock needs internally. For an unbridged single-pile configuration,
+`ConvertToBridge` requires `skip_storage_pool_conversion` to match
+`policies.enable_non_uniform_storage` (default `false`). When both are true,
+the cluster enters bridge mode without a pending storage pool conversion.
+
+Piles commit snapshots with
 a simplified protocol, apply YDB's follow-ups (promotion completion,
 stage-2 synchronization, suspension to disconnection) and keep a per-node
 request log. The HTTP control API injects faults (down, silence, partitions,

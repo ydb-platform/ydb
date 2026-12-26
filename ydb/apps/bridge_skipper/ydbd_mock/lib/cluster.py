@@ -313,12 +313,15 @@ class PileInstance:
         # or cancel must not abandon the pipeline halfway, with prepared slots on the peers.
         return await asyncio.shield(self._spawn(run()))
 
-    async def admin_lifecycle(self, kind: str, name: str = "", accepted=None, committed=None) -> Outcome:
+    async def admin_lifecycle(self, kind: str, name: str = "", accepted=None, committed=None, *,
+                              skip_storage_pool_conversion: bool = False) -> Outcome:
         epoch = self._reset_epoch
 
         # A deadline must not interrupt the proposal, but only the caller waits for followups.
         proposal = self._commit_loop(
-            lambda cur: lifecycle.start(cur, kind, name, self.names), kind,
+            lambda cur: lifecycle.start(
+                cur, kind, name, self.names, skip_storage_pool_conversion=skip_storage_pool_conversion,
+                enable_non_uniform_storage=self.policies.enable_non_uniform_storage), kind,
             self.timings.quorum_fail_delay, reset_epoch=epoch, accepted=accepted)
         outcome = await asyncio.shield(self._spawn(proposal))
         if not outcome.ok:

@@ -455,7 +455,7 @@ namespace {
         while (!PendingPersistentBufferEvents.empty()) {
             auto ev = PendingPersistentBufferEvents.front().Release();
             PendingPersistentBufferEvents.pop();
-            RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR, GetBrokenReason());
+            RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::BROKEN, GetBrokenReason());
         }
         // An unfinished restore never resumes, and its candidates can take gigabytes.
         PersistentBufferRestoreRecords.clear();
@@ -605,7 +605,7 @@ namespace {
             case TEvListPersistentBuffer::EventType:
             case TEvWritePersistentBuffers::EventType:
             case TEvReadThenWritePersistentBuffers::EventType:
-                RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR, GetBrokenReason());
+                RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::BROKEN, GetBrokenReason());
                 return;
             }
         }
@@ -713,14 +713,26 @@ namespace {
             case TEv::EvWritePersistentBuffers:
             case TEv::EvReadThenWritePersistentBuffers: {
                 auto result = std::make_unique<TEvWritePersistentBuffersResult>();
-                const auto& ids = ev.GetTypeRewrite() == TEv::EvWritePersistentBuffers
+                using TStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
+                const bool write = ev.GetTypeRewrite() == TEv::EvWritePersistentBuffers;
+                const auto& ids = write
                     ? ev.Get<TEvWritePersistentBuffers>()->Record.GetPersistentBufferIds()
                     : ev.Get<TEvReadThenWritePersistentBuffers>()->Record.GetPersistentBufferIds();
                 for (const auto& id : ids) {
+                    const bool isLocal = id.GetNodeId() == BaseInfo.PDiskActorID.NodeId()
+                        && id.GetPDiskId() == BaseInfo.PDiskId
+                        && id.GetDDiskSlotId() == BaseInfo.VDiskSlotId;
+                    const bool unattempted = status == TStatus::BROKEN && !isLocal;
                     auto* item = result->Record.AddResult();
                     item->MutablePersistentBufferId()->CopyFrom(id);
-                    item->MutableResult()->SetStatus(status);
-                    item->MutableResult()->SetErrorReason(reason);
+                    item->MutableResult()->SetStatus(unattempted ? TStatus::ERROR : status);
+                    // Complete each outstanding indirect write. NBS recognizes this
+                    // ERROR reason as a coordinator failure and can retry the peer directly.
+                    if (write && unattempted) {
+                        item->MutableResult()->SetErrorReason("Indirect write coordinator failed");
+                    } else {
+                        item->MutableResult()->SetErrorReason(reason);
+                    }
                 }
                 reply = std::move(result);
                 break;

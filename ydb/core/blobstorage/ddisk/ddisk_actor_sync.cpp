@@ -158,14 +158,15 @@ namespace NKikimr::NDDisk {
     void TDDiskActor::FinishSync(TDataWrite& write) {
         auto& sync = *write.Sync;
         const bool committed = IsChunkCommitted(write.ResolvedCredentials.TabletId, sync.VChunkIndex);
+        const bool broken = IsBroken();
         TStringBuilder errors;
         bool hasErrors = false;
         for (size_t index = 0; index < sync.Requests.size(); ++index) {
             auto& input = sync.Requests[index];
-            if (IsBroken() || (Stopping && (!committed
+            if (broken || (Stopping && (!committed
                     || (input.Status == TStatus::OK && input.Retired != input.Selector.Size)))) {
-                input.Status = IsBroken() ? TStatus::ERROR : TStatus::SESSION_MISMATCH;
-                input.ErrorReason = IsBroken() ? GetBrokenReason() : TString(StoppingReason);
+                input.Status = broken ? TStatus::BROKEN : TStatus::SESSION_MISMATCH;
+                input.ErrorReason = broken ? GetBrokenReason() : TString(StoppingReason);
             }
             if (input.Status != TStatus::OK) {
                 hasErrors = true;
@@ -177,8 +178,9 @@ namespace NKikimr::NDDisk {
                 errors << "; ";
             }
         }
-        auto reply = std::make_unique<TEvSyncResult>(hasErrors
-            ? (Stopping && !IsBroken() ? TStatus::SESSION_MISMATCH : TStatus::ERROR) : TStatus::OK, errors);
+        const auto status = broken ? TStatus::BROKEN
+            : hasErrors ? (Stopping ? TStatus::SESSION_MISMATCH : TStatus::ERROR) : TStatus::OK;
+        auto reply = std::make_unique<TEvSyncResult>(status, errors);
         for (const auto& input : sync.Requests) {
             reply->AddSegmentResult(input.Status, input.ErrorReason);
         }

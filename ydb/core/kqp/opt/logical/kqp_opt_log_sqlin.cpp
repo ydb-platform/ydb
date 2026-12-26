@@ -160,6 +160,9 @@ TExprBase KqpRewriteSqlInToEquiJoin(const TExprBase& node, TExprContext& ctx, co
 
     const bool prefixOnly = true;
     if (auto ret = TryConvertSqlInPredicatesToJoins(flatMap, shouldConvertSqlInToJoin, ctx, prefixOnly)) {
+        // TEMP product compile failure for Query Replay GenA. Do not merge.
+        YQL_ENSURE(false, "KqpRewriteSqlInToEquiJoin: failed to rewrite SqlIn to key prefix lookup, table "
+            << pointSelection->LookupTableName);
         return TExprBase(ret);
     }
 

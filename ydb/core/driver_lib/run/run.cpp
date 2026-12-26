@@ -2377,20 +2377,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         sil->AddServiceInitializer(new TMetadataProviderInitializer(runConfig));
     }
 
-    if (serviceMask.EnableCompDiskLimiter) {
-        sil->AddServiceInitializer(new TCompDiskLimiterInitializer(runConfig));
-    }
-
-    if (serviceMask.EnableGroupedMemoryLimiter) {
-        sil->AddServiceInitializer(new TScanGroupedMemoryLimiterInitializer(runConfig));
-        sil->AddServiceInitializer(new TCompGroupedMemoryLimiterInitializer(runConfig));
-        sil->AddServiceInitializer(new TDeduplicationGroupedMemoryLimiterInitializer(runConfig));
-    }
-
-    if (serviceMask.EnableCompPriorities) {
-        sil->AddServiceInitializer(new TCompPrioritiesInitializer(runConfig));
-    }
-
     if (serviceMask.EnableCms) {
         sil->AddServiceInitializer(new TCmsServiceInitializer(runConfig));
     }

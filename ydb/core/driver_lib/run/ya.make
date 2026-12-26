@@ -127,11 +127,8 @@ PEERDIR(
     ydb/core/tx
     ydb/core/tx/coordinator
     ydb/core/tx/datashard
-    ydb/core/tx/limiter/grouped_memory/usage
     ydb/core/tx/long_tx_service/public
     ydb/core/tx/mediator
-    ydb/core/tx/priorities/service
-    ydb/core/tx/priorities/usage
     ydb/core/tx/replication/controller
     ydb/core/tx/replication/service
     ydb/core/tx/scheme_board
@@ -163,8 +160,6 @@ PEERDIR(
     ydb/library/grpc/server/actors
     ydb/library/pdisk_io
     ydb/library/security
-    ydb/library/slide_limiter/service
-    ydb/library/slide_limiter/usage
     ydb/library/yql/providers/pq/cm_client
     ydb/public/lib/base
     ydb/public/lib/deprecated/client

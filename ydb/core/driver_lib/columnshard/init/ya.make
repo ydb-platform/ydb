@@ -21,7 +21,12 @@ PEERDIR(
     ydb/core/tx/conveyor_composite/usage
     ydb/core/tx/general_cache/service
     ydb/core/tx/general_cache/usage
+    ydb/core/tx/limiter/grouped_memory/usage
+    ydb/core/tx/priorities/service
+    ydb/core/tx/priorities/usage
     ydb/library/actors/core
+    ydb/library/slide_limiter/service
+    ydb/library/slide_limiter/usage
 )
 
 YQL_LAST_ABI_VERSION()

@@ -17,7 +17,10 @@ PEERDIR(
     ydb/core/tx/columnshard/overload_manager
     ydb/core/tx/conveyor_composite/usage
     ydb/core/tx/general_cache/usage
+    ydb/core/tx/limiter/grouped_memory/usage
+    ydb/core/tx/priorities/usage
     ydb/library/actors/core
+    ydb/library/slide_limiter/usage
     yql/essentials/public/udf/service/exception_policy
     yql/essentials/sql/pg_dummy
 )

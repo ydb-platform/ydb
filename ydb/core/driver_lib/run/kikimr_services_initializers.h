@@ -407,36 +407,6 @@ public:
     void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
 };
 
-class TCompDiskLimiterInitializer: public IKikimrServicesInitializer {
-public:
-    TCompDiskLimiterInitializer(const TKikimrRunConfig& runConfig);
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
-class TScanGroupedMemoryLimiterInitializer: public IKikimrServicesInitializer {
-public:
-    TScanGroupedMemoryLimiterInitializer(const TKikimrRunConfig& runConfig);
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
-class TCompGroupedMemoryLimiterInitializer: public IKikimrServicesInitializer {
-public:
-    TCompGroupedMemoryLimiterInitializer(const TKikimrRunConfig& runConfig);
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
-class TDeduplicationGroupedMemoryLimiterInitializer: public IKikimrServicesInitializer {
-public:
-    TDeduplicationGroupedMemoryLimiterInitializer(const TKikimrRunConfig& runConfig);
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
-class TCompPrioritiesInitializer: public IKikimrServicesInitializer {
-public:
-    TCompPrioritiesInitializer(const TKikimrRunConfig& runConfig);
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-};
-
 class TMetadataProviderInitializer: public IKikimrServicesInitializer {
 public:
     TMetadataProviderInitializer(const TKikimrRunConfig& runConfig);

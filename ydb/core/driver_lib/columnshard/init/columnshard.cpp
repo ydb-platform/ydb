@@ -17,9 +17,17 @@
 #include <ydb/core/tx/conveyor_composite/usage/service.h>
 #include <ydb/core/tx/general_cache/service/service.h>
 #include <ydb/core/tx/general_cache/usage/service.h>
+#include <ydb/core/tx/limiter/grouped_memory/usage/config.h>
+#include <ydb/core/tx/limiter/grouped_memory/usage/service.h>
+#include <ydb/core/tx/priorities/service/service.h>
+#include <ydb/core/tx/priorities/usage/config.h>
+#include <ydb/core/tx/priorities/usage/service.h>
 
 #include <ydb/library/actors/core/actorsystem.h>
 #include <ydb/library/actors/core/log.h>
+#include <ydb/library/slide_limiter/service/service.h>
+#include <ydb/library/slide_limiter/usage/config.h>
+#include <ydb/library/slide_limiter/usage/service.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
@@ -39,6 +47,11 @@ class TColumnShardServiceInitializer final: public IServiceInitializer {
     void InitializeOverloadManager(TActorSystemSetup* setup, const TAppData* appData);
     void InitializeFlowControlManager(TActorSystemSetup* setup, const TAppData* appData);
     void InitializeCompositeConveyor(TActorSystemSetup* setup, const TAppData* appData);
+    void InitializeScanGroupedMemoryLimiter(TActorSystemSetup* setup, const TAppData* appData);
+    void InitializeCompGroupedMemoryLimiter(TActorSystemSetup* setup, const TAppData* appData);
+    void InitializeDeduplicationGroupedMemoryLimiter(TActorSystemSetup* setup, const TAppData* appData);
+    void InitializeCompDiskLimiter(TActorSystemSetup* setup, const TAppData* appData);
+    void InitializeCompPriorities(TActorSystemSetup* setup, const TAppData* appData);
 
 public:
     explicit TColumnShardServiceInitializer(const TServiceInitializerContext& context)
@@ -72,6 +85,17 @@ public:
         }
         if (ServicesMask.EnableCompConveyor || ServicesMask.EnableInsertConveyor || ServicesMask.EnableScanConveyor) {
             InitializeCompositeConveyor(setup, appData);
+        }
+        if (ServicesMask.EnableCompDiskLimiter) {
+            InitializeCompDiskLimiter(setup, appData);
+        }
+        if (ServicesMask.EnableGroupedMemoryLimiter) {
+            InitializeScanGroupedMemoryLimiter(setup, appData);
+            InitializeCompGroupedMemoryLimiter(setup, appData);
+            InitializeDeduplicationGroupedMemoryLimiter(setup, appData);
+        }
+        if (ServicesMask.EnableCompPriorities) {
+            InitializeCompPriorities(setup, appData);
         }
     }
 };
@@ -277,6 +301,98 @@ void TColumnShardServiceInitializer::InitializeCompositeConveyor(TActorSystemSet
 
         registerService(appData->UserPoolId, false);
         registerService(appData->BatchPoolId, true);
+    }
+}
+
+void TColumnShardServiceInitializer::InitializeScanGroupedMemoryLimiter(TActorSystemSetup* setup, const TAppData* appData) {
+    NOlap::NGroupedMemoryManager::TConfig serviceConfig;
+    auto protoConfig = Config.GetScanGroupedMemoryLimiterConfig();
+    if (protoConfig.GetCountBuckets() == 0) {
+        protoConfig.SetCountBuckets(10);
+    }
+    Y_ABORT_UNLESS(
+        serviceConfig.DeserializeFromProto(protoConfig), "invalid ScanGroupedMemoryLimiterConfig: %s", protoConfig.ShortDebugString().c_str());
+
+    if (serviceConfig.IsEnabled()) {
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> countersGroup = tabletGroup->GetSubgroup("type", "TX_SCAN_GROUPED_MEMORY_LIMITER");
+
+        auto service = NOlap::NGroupedMemoryManager::TScanMemoryLimiterOperator::CreateService(serviceConfig, countersGroup);
+
+        setup->LocalServices.push_back(std::make_pair(NOlap::NGroupedMemoryManager::TScanMemoryLimiterOperator::MakeServiceId(NodeId),
+            TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
+    }
+}
+
+void TColumnShardServiceInitializer::InitializeCompGroupedMemoryLimiter(TActorSystemSetup* setup, const TAppData* appData) {
+    NOlap::NGroupedMemoryManager::TConfig serviceConfig;
+    auto protoConfig = Config.GetCompGroupedMemoryLimiterConfig();
+    if (protoConfig.GetCountBuckets() == 0) {
+        protoConfig.SetCountBuckets(1);
+    }
+    Y_ABORT_UNLESS(
+        serviceConfig.DeserializeFromProto(protoConfig), "invalid CompGroupedMemoryLimiterConfig: %s", protoConfig.ShortDebugString().c_str());
+
+    if (serviceConfig.IsEnabled()) {
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> countersGroup = tabletGroup->GetSubgroup("type", "TX_COMP_GROUPED_MEMORY_LIMITER");
+
+        auto service = NOlap::NGroupedMemoryManager::TCompMemoryLimiterOperator::CreateService(serviceConfig, countersGroup);
+
+        setup->LocalServices.push_back(std::make_pair(NOlap::NGroupedMemoryManager::TCompMemoryLimiterOperator::MakeServiceId(NodeId),
+            TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
+    }
+}
+
+void TColumnShardServiceInitializer::InitializeDeduplicationGroupedMemoryLimiter(TActorSystemSetup* setup, const TAppData* appData) {
+    NOlap::NGroupedMemoryManager::TConfig serviceConfig;
+    auto protoConfig = Config.GetDeduplicationGroupedMemoryLimiterConfig();
+    if (protoConfig.GetCountBuckets() == 0) {
+        protoConfig.SetCountBuckets(1);
+    }
+    Y_ABORT_UNLESS(serviceConfig.DeserializeFromProto(protoConfig), "invalid DeduplicationGroupedMemoryLimiterConfig: %s",
+        protoConfig.ShortDebugString().c_str());
+
+    if (serviceConfig.IsEnabled()) {
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> countersGroup = tabletGroup->GetSubgroup("type", "TX_DEDU_GROUPED_MEMORY_LIMITER");
+
+        auto service = NOlap::NGroupedMemoryManager::TDeduplicationMemoryLimiterOperator::CreateService(serviceConfig, countersGroup);
+
+        setup->LocalServices.push_back(std::make_pair(NOlap::NGroupedMemoryManager::TDeduplicationMemoryLimiterOperator::MakeServiceId(NodeId),
+            TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
+    }
+}
+
+void TColumnShardServiceInitializer::InitializeCompDiskLimiter(TActorSystemSetup* setup, const TAppData* appData) {
+    NLimiter::TConfig serviceConfig;
+    Y_ABORT_UNLESS(serviceConfig.DeserializeFromProto<NLimiter::TCompDiskLimiterPolicy>(Config.GetCompDiskLimiterConfig()));
+
+    if (serviceConfig.IsEnabled()) {
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> countersGroup = tabletGroup->GetSubgroup("type", "TX_COMP_DISK_LIMITER");
+
+        auto service = NLimiter::CreateService<NLimiter::TCompDiskLimiterPolicy>(serviceConfig, countersGroup);
+
+        setup->LocalServices.push_back(std::make_pair(
+            NLimiter::TCompDiskOperator::MakeServiceId(NodeId), TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
+    }
+}
+
+void TColumnShardServiceInitializer::InitializeCompPriorities(TActorSystemSetup* setup, const TAppData* appData) {
+    NPrioritiesQueue::TConfig serviceConfig;
+    if (Config.HasCompPrioritiesConfig()) {
+        Y_ABORT_UNLESS(serviceConfig.DeserializeFromProto(Config.GetCompPrioritiesConfig()));
+    }
+
+    if (serviceConfig.IsEnabled()) {
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> tabletGroup = GetServiceCounters(appData->Counters, "tablets");
+        TIntrusivePtr<::NMonitoring::TDynamicCounters> conveyorGroup = tabletGroup->GetSubgroup("type", "TX_COMP_PRIORITIES");
+
+        auto service = NPrioritiesQueue::CreateService<NPrioritiesQueue::TCompConveyorPolicy>(serviceConfig, conveyorGroup);
+
+        setup->LocalServices.push_back(std::make_pair(
+            NPrioritiesQueue::TCompServiceOperator::MakeServiceId(NodeId), TActorSetupCmd(service, TMailboxType::HTSwap, appData->UserPoolId)));
     }
 }
 

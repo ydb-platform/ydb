@@ -95,27 +95,21 @@ public:
         TFDSet FDs;
         bool Reversed;
         bool AllowBothSides;
-        bool Alternative = false;
+        size_t Edge = 0;
 
         TStackVec<TJoinActions, 2> Choices(const TState& left, const TState& right, TJoinActions actions) const {
-            actions.Alternative |= Alternative;
+            actions.Alternative |= Edge != 0;
             TStackVec<TJoinActions, 2> result;
             if (Left.Partitioned) {
-                actions.HasShuffleDecision = true;
-                if (!Left.Compatible(left)) {
-                    actions.ShuffleLeft = Left.Key;
-                }
-                if (!Right.Compatible(right)) {
-                    actions.ShuffleRight = Right.Key;
-                }
+                actions.Exchange = TJoinExchange{Edge, !Left.Compatible(left), !Right.Compatible(right)};
                 // If A and B are both partitioned on id, A.id = B.id needs
                 // no exchange when AllowBothSides is set. Otherwise price
                 // both placements since the provider may charge by row.
                 // Offer the smaller input by bytes first to break ties.
-                if (!AllowBothSides && !actions.ShuffleLeft && !actions.ShuffleRight) {
+                if (!AllowBothSides && !actions.ShuffleLeft() && !actions.ShuffleRight()) {
                     auto other = actions;
-                    actions.ShuffleLeft = Left.Key;
-                    other.ShuffleRight = Right.Key;
+                    actions.Exchange->Left = true;
+                    other.Exchange->Right = true;
                     if (left.ByteSize < right.ByteSize) {
                         std::swap(actions, other);
                     }
@@ -132,9 +126,9 @@ public:
             // the join equality. For an inner join, prefer the physical left
             // input if both are reused. After two exchanges prefer a registered
             // key, breaking ties in favor of the original edge's left key.
-            if (Left.Preserve && !actions.ShuffleLeft) {
+            if (Left.Preserve && !actions.ShuffleLeft()) {
                 state = left.Orderings;
-            } else if (Right.Preserve && !actions.ShuffleRight) {
+            } else if (Right.Preserve && !actions.ShuffleRight()) {
                 state = right.Orderings;
             } else if (Left.Preserve && Right.Preserve) {
                 const bool useLeft = Right.Key < 0 || (Left.Key >= 0 && !Reversed);
@@ -160,8 +154,7 @@ public:
     template <class TEdge>
     TRule Bind(const TEdge& edge, EJoinAlgoType algo) const {
         const auto kind = edge.JoinKind;
-        // A cross join broadcasts the right side even when implemented by a hash join.
-        const bool partitioned = kind != Cross && (algo == EJoinAlgoType::GraceJoin || algo == EJoinAlgoType::ReverseBlockJoin);
+        const bool partitioned = TJoinExchange::IsPartitioned(kind, algo);
         const bool right = kind == RightJoin || kind == RightOnly || kind == RightSemi;
         const bool full = kind == OuterJoin || kind == Exclusion;
         const bool both = kind == InnerJoin || kind == Cross;
@@ -188,14 +181,14 @@ public:
     // join choice inherits the FDs from all those edges, even on a cycle.
     template <class TCut, class F>
     void Bind(const TCut& cut, EJoinAlgoType algo, F visit) const {
-        auto rule = Bind(cut.Edge(), algo);
-        if (cut.Size() == 1) {
+        auto rule = Bind(cut.PrimaryEdge(), algo);
+        if (cut.EdgeCount() == 1) {
             visit(rule);
             return;
         }
 
-        if (cut.Edge().JoinKind == InnerJoin) {
-            for (size_t i = 1; i < cut.Size(); ++i) {
+        if (cut.PrimaryEdge().JoinKind == InnerJoin) {
+            for (size_t i = 1; i < cut.EdgeCount(); ++i) {
                 rule.FDs |= cut.Edge(i).FDs;
             }
         }
@@ -204,7 +197,7 @@ public:
             return;
         }
 
-        for (size_t i = 1; i < cut.Size(); ++i) {
+        for (size_t i = 1; i < cut.EdgeCount(); ++i) {
             const auto& edge = cut.Edge(i);
             // Without a registered ordering the executor falls back to
             // the operator's own keys, which we already considered.
@@ -222,7 +215,7 @@ public:
             if (j == i) {
                 auto alternate = Bind(edge, algo);
                 alternate.FDs = rule.FDs;
-                alternate.Alternative = true;
+                alternate.Edge = i;
                 visit(alternate);
             }
         }
@@ -239,8 +232,8 @@ public:
         double best = std::numeric_limits<double>::infinity();
         Bind(cut, join.JoinAlgo, [&](const auto& rule) {
             for (const auto& actions : rule.Choices(lhs, rhs, {})) {
-                const double bytes = (actions.ShuffleLeft ? left.ByteSize : 0.) +
-                                     (actions.ShuffleRight ? right.ByteSize : 0.);
+                const double bytes = (actions.ShuffleLeft() ? left.ByteSize : 0.) +
+                                     (actions.ShuffleRight() ? right.ByteSize : 0.);
                 if (bytes < best) {
                     best = bytes;
                     rule.Deliver(join.Stats, lhs, rhs, actions);

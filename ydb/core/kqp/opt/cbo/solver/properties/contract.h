@@ -7,22 +7,18 @@
 
 namespace NKikimr::NKqp {
 
-// The provider prices these actions and Apply records them on the plan.
-// A present key requests an exchange, even when its value is NoOrdering
-// (use the join keys). An absent key costs no exchange on that side.
+// An absent Exchange defers the decision to materialization. An exchange
+// with both flags clear explicitly reuses both inputs.
 struct TJoinActions {
-    std::optional<i64> ShuffleLeft;
-    std::optional<i64> ShuffleRight;
-    // Distinguish an explicit decision to reuse both inputs from classical
-    // search, which leaves the node's default shuffle keys in place.
-    bool HasShuffleDecision = false;
+    std::optional<TJoinExchange> Exchange;
+    // On cost ties prefer plans that use the primary edge throughout.
     bool Alternative = false;
 
+    bool ShuffleLeft() const { return Exchange && Exchange->Left; }
+    bool ShuffleRight() const { return Exchange && Exchange->Right; }
+
     void Apply(TJoinOptimizerNodeInternal& node) const {
-        if (HasShuffleDecision) {
-            node.ShuffleLeftSideByOrderingIdx = ShuffleLeft.value_or(TJoinOptimizerNodeInternal::DontShuffle);
-            node.ShuffleRightSideByOrderingIdx = ShuffleRight.value_or(TJoinOptimizerNodeInternal::DontShuffle);
-        }
+        node.Exchange = Exchange;
     }
 };
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kqp_opt_join_hypergraph.h"
+#include "kqp_opt_join_keys.h"
 #include "kqp_opt_predicate_selectivity.h"
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
@@ -11,15 +12,6 @@
 
 namespace NKikimr::NKqp {
 
-inline bool ContainsCondition(const auto& conditions, const TJoinColumn& left, const TJoinColumn& right) {
-    for (const auto& [a, b] : conditions) {
-        if (a == left && b == right && IsEqualNullsKey(a, b) == IsEqualNullsKey(left, right)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // Resolve all predicates at a cut, including those on cycles. An edge is
 // due at the lowest join containing its whole eligibility set. It bridges
 // the cut only if its two endpoints fit on opposite sides.
@@ -29,24 +21,19 @@ inline bool ContainsCondition(const auto& conditions, const TJoinColumn& left, c
 // Another edge must supply the join, and B.x = C.x filters its output.
 // Reject the cut if the predicate cannot be placed without changing semantics.
 template <class TNodeSet>
-struct TJoinCut {
+class TJoinCut {
     using TGraph = TJoinHypergraph<TNodeSet>;
     using TEdge = typename TGraph::TEdge;
 
-    const TNodeSet Left;
-    const TNodeSet Right;
-    const TGraph& Graph;
-    TStackVec<const TEdge*, 8> Edges;
-    TVector<std::pair<TJoinColumn, TJoinColumn>> Filters;
-    bool Forward = true;
-    bool Reverse = true;
-
+public:
     // The winning tree needs just one cut per join. Scan the edges without
     // keeping the search memo alive.
     TJoinCut(const TGraph& graph, const TNodeSet& left, const TNodeSet& right)
-        : Left(left), Right(right), Graph(graph)
+        : Left_(left)
+        , Right_(right)
+        , Graph_(graph)
     {
-        for (const auto& edge : Graph.GetEdges()) {
+        for (const auto& edge : Graph_.GetEdges()) {
             const auto used = edge.Left | edge.Right;
             if (!edge.IsReversed && Overlaps(used, left) && Overlaps(used, right)) {
                 Add(edge);
@@ -55,18 +42,31 @@ struct TJoinCut {
         Resolve();
     }
 
+    // Every legal plan for a relation set has enforced all predicates
+    // whose eligibility sets it contains. Cache this once for the group.
+    struct TIndex {
+        TDynBitMap Incident;
+        TVector<ui32> Equalities;
+
+        static TIndex Combine(const TIndex& lhs, const TIndex& rhs, const TJoinKeys& keys) {
+            return {lhs.Incident | rhs.Incident, keys.SaveEqualities()};
+        }
+    };
+
     TJoinCut(const TGraph& graph, const TNodeSet& left, const TNodeSet& right,
-             const TDynBitMap& lhs, const TDynBitMap& rhs)
-        : Left(left), Right(right), Graph(graph)
+             const TIndex& lhs, const TIndex& rhs)
+        : Left_(left)
+        , Right_(right)
+        , Graph_(graph)
     {
         // During search, intersect the incident edge sets without allocating
         // a bitmap. Add still checks for relations outside the union.
         constexpr size_t ChunkBits = std::numeric_limits<TDynBitMap::TChunk>::digits;
-        const size_t count = std::min(lhs.GetChunkCount(), rhs.GetChunkCount());
+        const size_t count = std::min(lhs.Incident.GetChunkCount(), rhs.Incident.GetChunkCount());
         for (size_t i = 0; i < count; ++i) {
-            auto bits = lhs.GetChunks()[i] & rhs.GetChunks()[i];
+            auto bits = lhs.Incident.GetChunks()[i] & rhs.Incident.GetChunks()[i];
             while (bits) {
-                Add(Graph.GetEdges()[i * ChunkBits + std::countr_zero(bits)]);
+                Add(Graph_.GetEdges()[i * ChunkBits + std::countr_zero(bits)]);
                 bits &= bits - 1;
             }
         }
@@ -76,78 +76,98 @@ struct TJoinCut {
     // Use the source columns' statistics. Multiplying selectivities assumes
     // the remaining residual equalities are independent.
     std::optional<double> FilterSelectivity() const {
-        if (Filters.empty()) {
+        if (Filters_.empty()) {
             return std::nullopt;
         }
         auto stats = [&](const TJoinColumn& key) -> const TOptimizerStatistics& {
-            return Graph.GetNodes()[Graph.GetNodeId(key.RelName)].RelationOptimizerNode->Stats;
+            return Graph_.GetNodes()[Graph_.GetNodeId(key.RelName)].RelationOptimizerNode->Stats;
         };
         double selectivity = 1.;
-        for (const auto& [left, right] : Filters) {
+        for (const auto& [left, right] : Filters_) {
             selectivity *= EstimateColumnEquality(stats(left), left.AttributeName, stats(right), right.AttributeName);
         }
         return selectivity;
     }
 
-    // Reverse the view for costing without rebuilding the cut or copying keys.
+    bool IsValid() const { return Forward_ || Reverse_; }
+    bool CanSwap() const { return Forward_ && Reverse_; }
+
+    // One resolution per unordered pair. Keep every edge available for
+    // physical choices, even when some ON comparisons are redundant.
     struct TOrientation {
         const TJoinCut& Cut;
         bool Flipped;
 
-        const TNodeSet& Left() const { return Flipped ? Cut.Right : Cut.Left; }
-        const TNodeSet& Right() const { return Flipped ? Cut.Left : Cut.Right; }
-        size_t Size() const { return Cut.Edges.size(); }
-        const TEdge& Edge(size_t i = 0) const {
-            const auto& e = *Cut.Edges[i];
-            return Flipped ? Cut.Graph.GetEdges()[e.ReversedEdgeId] : e;
+        const TNodeSet& Left() const { return Flipped ? Cut.Right_ : Cut.Left_; }
+        const TNodeSet& Right() const { return Flipped ? Cut.Left_ : Cut.Right_; }
+
+        const TEdge& PrimaryEdge() const { return Edge(0); }
+        size_t EdgeCount() const { return Cut.Edges_.size(); }
+        const TEdge& Edge(size_t i) const {
+            const auto& edge = *Cut.Edges_[i];
+            return Flipped ? Cut.Graph_.GetEdges()[edge.ReversedEdgeId] : edge;
         }
+
+        TOrientation Swapped() const { return {Cut, !Flipped}; }
     };
 
-    TOrientation Orient(bool flip) const { return {*this, flip}; }
-
-    template <class F>
-    void ForEachKey(F visit) const {
-        for (const auto* edge : Edges) {
-            for (const auto& [l, r] : Zip(edge->LeftJoinKeys, edge->RightJoinKeys)) {
-                visit(l, r);
-            }
-        }
+    // DPHyp orders the pair by vertex ID. Prefer the original edge direction
+    // when both orders are legal so cost ties stay stable.
+    TOrientation Preferred() const {
+        Y_ASSERT(IsValid());
+        return {*this, !Forward_ || (Reverse_ && Edges_.front()->IsReversed)};
     }
 
-    // Execution must enforce every distinct ON pair, including equalities
-    // counted only once for estimation. Keep the primary key order and
-    // the chosen shuffle keys. A join can test x and y but shuffle on x.
-    void AddMissingConditions(TJoinOptimizerNode& join) {
-        Y_ENSURE(Forward && Edges.front()->JoinKind == join.JoinType &&
-            Edges.front()->LeftAny == join.LeftAny && Edges.front()->RightAny == join.RightAny,
+    TOrientation AsGiven() const {
+        Y_ASSERT(Forward_);
+        return {*this, false};
+    }
+
+    // The provider sees only independent comparisons. A post-join filter
+    // becomes a guarantee for the parent after we have selected the ON keys.
+    TJoinKeys SearchKeys(const TIndex& lhs, const TIndex& rhs) const {
+        TJoinKeys keys(lhs.Equalities, rhs.Equalities);
+        CollectKeys(keys);
+        keys.RecordEqualities(Filters_);
+        return keys;
+    }
+
+    void ApplyConditions(TJoinOptimizerNode& join, const TEdge* required = nullptr) {
+        Y_ENSURE(Forward_ && Edges_.front()->JoinKind == join.JoinType &&
+            Edges_.front()->LeftAny == join.LeftAny && Edges_.front()->RightAny == join.RightAny,
             "Cannot place join conditions in the selected tree");
 
-        ForEachKey([&](const auto& l, const auto& r) {
-            if (!ContainsCondition(Zip(join.LeftJoinKeys, join.RightJoinKeys), l, r)) {
-                join.LeftJoinKeys.push_back(l);
-                join.RightJoinKeys.push_back(r);
+        // Recreate the children's guarantees after releasing the search memo.
+        TJoinKeys keys;
+        for (const auto& edge : Graph_.GetEdges()) {
+            const auto used = edge.Left | edge.Right;
+            if (!edge.IsReversed && (IsSubset(used, Left_) || IsSubset(used, Right_))) {
+                keys.RecordEqualities(Zip(edge.LeftJoinKeys, edge.RightJoinKeys));
             }
-        });
-        join.PostJoinConditions = std::move(Filters);
+        }
+        CollectKeys(keys, required);
+        join.LeftJoinKeys.assign(keys.Left.begin(), keys.Left.end());
+        join.RightJoinKeys.assign(keys.Right.begin(), keys.Right.end());
+        join.PostJoinConditions = std::move(Filters_);
     }
 
 private:
     void Add(const TEdge& edge) {
-        if (!IsSubset(edge.Left | edge.Right, Left | Right)) {
+        if (!IsSubset(edge.Left | edge.Right, Left_ | Right_)) {
             return;
         }
         const TEdge* e = &edge;
-        if (IsSubset(edge.Left, Right) && IsSubset(edge.Right, Left)) {
-            e = &Graph.GetEdges()[edge.ReversedEdgeId];
-        } else if (!IsSubset(edge.Left, Left) || !IsSubset(edge.Right, Right)) {
+        if (IsSubset(edge.Left, Right_) && IsSubset(edge.Right, Left_)) {
+            e = &Graph_.GetEdges()[edge.ReversedEdgeId];
+        } else if (!IsSubset(edge.Left, Left_) || !IsSubset(edge.Right, Right_)) {
             AddFilter(edge);
             return;
         }
 
-        Edges.push_back(e);
+        Edges_.push_back(e);
         if (!e->IsCommutative) {
-            Forward &= !e->IsReversed;
-            Reverse &= e->IsReversed;
+            Forward_ &= !e->IsReversed;
+            Reverse_ &= e->IsReversed;
         }
     }
 
@@ -156,38 +176,49 @@ private:
         // product. An equality crossing a LEFT JOIN may have to reject
         // null-extended rows. Adding it to ON would keep them.
         const TEdge* op = nullptr;
-        for (auto* e : Edges) {
+        for (auto* e : Edges_) {
             if (!op || RemovableCross(*op) || (CanFilter(*op) && !CanFilter(*e) && !RemovableCross(*e))) {
                 op = e;
             }
         }
         if (!op) {
-            Forward = Reverse = false;
+            Forward_ = Reverse_ = false;
             return;
         }
-        if (Edges.size() > 1) {
+        if (Edges_.size() > 1) {
             auto residual = [&](const TEdge* e) {
                 if (e->JoinKind == op->JoinKind && e->LeftAny == op->LeftAny && e->RightAny == op->RightAny) {
                     return false;
                 }
-                AddFilter(e->IsReversed ? Graph.GetEdges()[e->ReversedEdgeId] : *e);
+                AddFilter(e->IsReversed ? Graph_.GetEdges()[e->ReversedEdgeId] : *e);
                 return true;
             };
-            Edges.erase(std::remove_if(Edges.begin(), Edges.end(), residual), Edges.end());
+            Edges_.erase(std::remove_if(Edges_.begin(), Edges_.end(), residual), Edges_.end());
         }
         // An inner join already guarantees its ON equalities. On an outer
         // join the same predicate can still reject null-extended rows.
-        if (!Filters.empty() && op->JoinKind == InnerJoin && !op->LeftAny && !op->RightAny) {
-            EraseIf(Filters, [&](const auto& filter) {
+        if (!Filters_.empty() && op->JoinKind == InnerJoin && !op->LeftAny && !op->RightAny) {
+            EraseIf(Filters_, [&](const auto& filter) {
                 const auto& [a, b] = filter;
-                return AnyOf(Edges, [&](const TEdge* edge) {
+                return AnyOf(Edges_, [&](const TEdge* edge) {
                     const auto keys = Zip(edge->LeftJoinKeys, edge->RightJoinKeys);
                     return ContainsCondition(keys, a, b) || ContainsCondition(keys, b, a);
                 });
             });
         }
-        if (!Filters.empty() && !CanApplyFilters(*op)) {
-            Forward = Reverse = false;
+        if (!Filters_.empty() && !CanApplyFilters(*op)) {
+            Forward_ = Reverse_ = false;
+        }
+    }
+
+    void CollectKeys(TJoinKeys& keys, const TEdge* required = nullptr) const {
+        if (required) {
+            keys.Require(*required);
+        }
+        for (const auto* edge : Edges_) {
+            if (edge != required) {
+                keys.Add(*edge);
+            }
         }
     }
 
@@ -206,12 +237,12 @@ private:
             return;
         }
         if (!CanFilter(e)) {
-            Forward = Reverse = false;
+            Forward_ = Reverse_ = false;
             return;
         }
         for (const auto& [l, r] : Zip(e.LeftJoinKeys, e.RightJoinKeys)) {
-            if (!ContainsCondition(Filters, l, r) && !ContainsCondition(Filters, r, l)) {
-                Filters.emplace_back(l, r);
+            if (!ContainsCondition(Filters_, l, r) && !ContainsCondition(Filters_, r, l)) {
+                Filters_.emplace_back(l, r);
             }
         }
     }
@@ -221,52 +252,24 @@ private:
         const bool left = op.JoinKind == LeftSemi || op.JoinKind == LeftOnly;
         const bool right = op.JoinKind == RightSemi || op.JoinKind == RightOnly;
         if (left || right) {
-            const auto inputs = Orient(op.IsReversed);
+            const TOrientation inputs{*this, op.IsReversed};
             const auto& output = left ? inputs.Left() : inputs.Right();
-            for (const auto& [a, b] : Filters) {
-                if (!output[Graph.GetNodeId(a.RelName)] || !output[Graph.GetNodeId(b.RelName)]) {
+            for (const auto& [a, b] : Filters_) {
+                if (!output[Graph_.GetNodeId(a.RelName)] || !output[Graph_.GetNodeId(b.RelName)]) {
                     return false;
                 }
             }
         }
         return true;
     }
-};
 
-// Transitive closure can add redundant keys. If AB enforces A.x = B.x,
-// then A.x = C.x and B.x = C.x constrain the same value at AB | C. Count
-// it once for estimation. Keep both edges for shuffles and completion.
-struct TJoinKeys {
-    TJoinKeyList Left;
-    TJoinKeyList Right;
-
-    template <class TNodeSet>
-    explicit TJoinKeys(const TJoinCut<TNodeSet>& cut) {
-        cut.ForEachKey([&](const auto& l, const auto& r) {
-            if (Left.empty() || !Contains(l, r)) {
-                Left.Add(l);
-                Right.Add(r);
-            }
-        });
-    }
-
-private:
-    bool Contains(const TJoinColumn& l, const TJoinColumn& r) const {
-        const auto pairs = Zip(Left, Right);
-        if (!IsEqualNullsKey(l, r) && l.EquivalenceClass && l.EquivalenceClass == r.EquivalenceClass) {
-            for (const auto& [a, b] : pairs) {
-                // Distinct columns of one relation can be equated by
-                // this very join. Both are needed for a composite key.
-                if (a.EquivalenceClass == l.EquivalenceClass && b.EquivalenceClass == r.EquivalenceClass &&
-                    !IsEqualNullsKey(a, b) && (a.RelName != l.RelName || a.AttributeName == l.AttributeName) &&
-                    (b.RelName != r.RelName || b.AttributeName == r.AttributeName)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        return ContainsCondition(pairs, l, r);
-    }
+    const TNodeSet Left_;
+    const TNodeSet Right_;
+    const TGraph& Graph_;
+    TStackVec<const TEdge*, 8> Edges_;
+    TVector<std::pair<TJoinColumn, TJoinColumn>> Filters_;
+    bool Forward_ = true;
+    bool Reverse_ = true;
 };
 
 } // namespace NKikimr::NKqp

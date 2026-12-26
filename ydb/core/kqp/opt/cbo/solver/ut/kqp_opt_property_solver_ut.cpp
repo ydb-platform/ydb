@@ -166,8 +166,8 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         auto root = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
         UNIT_ASSERT_VALUES_EQUAL(root->LeftArg->Stats.Cost, 180);
         UNIT_ASSERT_VALUES_EQUAL(root->Stats.Cost, 4060);
-        UNIT_ASSERT(root->ShuffleLeftSideByOrderingIdx == TJoinOptimizerNodeInternal::DontShuffle);
-        UNIT_ASSERT_VALUES_EQUAL(root->ShuffleRightSideByOrderingIdx, graph.GetEdge(2).RightJoinKeysShuffleOrderingIdx);
+        UNIT_ASSERT(root->Exchange && !root->Exchange->Left && root->Exchange->Right);
+        UNIT_ASSERT(MaterializeJoinTree(graph, root)->ShuffleRightSideBy == graph.GetEdge(2).RightJoinKeys);
     }
 
     Y_UNIT_TEST(ShuffleChoicesRespectExecutionModeAndHashArity) {
@@ -186,24 +186,24 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         };
         auto choices = choicesFor(false);
         UNIT_ASSERT_VALUES_EQUAL(choices.size(), 2);
-        UNIT_ASSERT(choices[0].ShuffleLeft && !choices[0].ShuffleRight);
-        UNIT_ASSERT(choices[1].ShuffleRight && !choices[1].ShuffleLeft);
+        UNIT_ASSERT(choices[0].ShuffleLeft() && !choices[0].ShuffleRight());
+        UNIT_ASSERT(choices[1].ShuffleRight() && !choices[1].ShuffleLeft());
 
         choices = choicesFor(true);
         UNIT_ASSERT_VALUES_EQUAL(choices.size(), 1);
-        UNIT_ASSERT(!choices[0].ShuffleLeft && !choices[0].ShuffleRight);
+        UNIT_ASSERT(!choices[0].ShuffleLeft() && !choices[0].ShuffleRight());
 
         // A two-argument hash cannot satisfy this single-key join.
         lhs.LogicalOrderings.SetShuffleHashFuncArgsCount(2);
         choices = choicesFor(true);
         UNIT_ASSERT_VALUES_EQUAL(choices.size(), 1);
-        UNIT_ASSERT(choices[0].ShuffleLeft && !choices[0].ShuffleRight);
+        UNIT_ASSERT(choices[0].ShuffleLeft() && !choices[0].ShuffleRight());
 
         rhs.LogicalOrderings.SetShuffleHashFuncArgsCount(2);
         for (bool allowBothSides : {false, true}) {
             choices = choicesFor(allowBothSides);
             UNIT_ASSERT_VALUES_EQUAL(choices.size(), 1);
-            UNIT_ASSERT(choices[0].ShuffleLeft && choices[0].ShuffleRight);
+            UNIT_ASSERT(choices[0].ShuffleLeft() && choices[0].ShuffleRight());
         }
     }
 
@@ -226,8 +226,8 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         provider.MapSurcharge = 50;
         auto plan = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
         UNIT_ASSERT_VALUES_EQUAL(plan->Stats.Cost, 160);
-        UNIT_ASSERT(plan->ShuffleLeftSideByOrderingIdx == TJoinOptimizerNodeInternal::DontShuffle);
-        UNIT_ASSERT_VALUES_EQUAL(plan->ShuffleRightSideByOrderingIdx, graph.GetEdge(2).RightJoinKeysShuffleOrderingIdx);
+        UNIT_ASSERT(plan->Exchange && !plan->Exchange->Left && plan->Exchange->Right);
+        UNIT_ASSERT(MaterializeJoinTree(graph, plan)->ShuffleRightSideBy == graph.GetEdge(2).RightJoinKeys);
     }
 
     Y_UNIT_TEST(ChooseExchangeByCostWhenBothInputsMatch) {
@@ -245,8 +245,8 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         provider.MapSurcharge = 10;
         auto root = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
         UNIT_ASSERT_VALUES_EQUAL(root->Stats.Cost, 220);
-        UNIT_ASSERT_VALUES_EQUAL(root->ShuffleLeftSideByOrderingIdx, edge.LeftJoinKeysShuffleOrderingIdx);
-        UNIT_ASSERT(root->ShuffleRightSideByOrderingIdx == TJoinOptimizerNodeInternal::DontShuffle);
+        UNIT_ASSERT(root->Exchange && root->Exchange->Left && !root->Exchange->Right);
+        UNIT_ASSERT(MaterializeJoinTree(graph, root)->ShuffleLeftSideBy == edge.LeftJoinKeys);
     }
 
     Y_UNIT_TEST(RejectedIntermediateDoesNotBlockOtherCuts) {
@@ -407,12 +407,13 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             const TJoinCut cut(graph, a, b);
             if (kind == InnerJoin) {
                 // ANY selects on x. The independent equality on y filters that row.
-                UNIT_ASSERT(cut.Forward && !cut.Reverse);
-                UNIT_ASSERT_VALUES_EQUAL(cut.Edges.size(), 1);
-                UNIT_ASSERT(cut.Edges.front()->LeftAny);
-                UNIT_ASSERT_VALUES_EQUAL(cut.Filters.size(), 1);
+                UNIT_ASSERT(cut.IsValid() && !cut.CanSwap());
+                const auto inputs = cut.Preferred();
+                UNIT_ASSERT(!inputs.Flipped && inputs.PrimaryEdge().LeftAny);
+                UNIT_ASSERT_VALUES_EQUAL(inputs.EdgeCount(), 1);
+                UNIT_ASSERT(cut.FilterSelectivity().has_value());
             } else {
-                UNIT_ASSERT(!cut.Forward && !cut.Reverse);
+                UNIT_ASSERT(!cut.IsValid());
             }
         }
     }
@@ -447,7 +448,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             const TDistributionProperty distribution(fsm);
             const auto classical = TPropertyJoinSolver(graph, provider, Timeout).Solve();
             const auto cost = classical->Stats.Cost;
-            auto fixed = MaterializeJoinTree(graph, classical, &fsm.FDStorage, &distribution);
+            auto fixed = MaterializeJoinTree(graph, classical, &distribution);
             UNIT_ASSERT_VALUES_EQUAL(fixed->Stats.Cost, cost);
             UNIT_ASSERT_VALUES_EQUAL(fixed->LeftArg->Labels().front(), "c");
             UNIT_ASSERT_VALUES_EQUAL(fixed->LeftJoinKeys.size(), 2);
@@ -458,13 +459,71 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             const auto root = TPropertyJoinSolver(graph, provider, Timeout, distribution).Solve();
             UNIT_ASSERT_VALUES_EQUAL(root->Stats.Cost, 10045);
             UNIT_ASSERT_VALUES_EQUAL(Order(root->LeftArg), "c");
-            UNIT_ASSERT(root->ShuffleLeftSideByOrderingIdx == TJoinOptimizerNodeInternal::DontShuffle);
-            UNIT_ASSERT_VALUES_EQUAL(root->ShuffleRightSideByOrderingIdx, key.LeftJoinKeysShuffleOrderingIdx);
-            auto tree = MaterializeJoinTree(graph, root, &fsm.FDStorage);
+            UNIT_ASSERT(root->Exchange && !root->Exchange->Left && root->Exchange->Right);
+            auto tree = MaterializeJoinTree(graph, root);
             UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 2);
             UNIT_ASSERT_VALUES_EQUAL(tree->ShuffleRightSideBy.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(tree->ShuffleRightSideBy.front().AttributeName, "x");
         }
+    }
+
+    Y_UNIT_TEST(RedundantComparisonCanStillSupplyTheShuffle) {
+        TGraph graph;
+        for (const auto& [name, rows] : {std::pair{"a", 5}, {"b", 5}, {"c", 5000}}) {
+            graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, rows, 2, rows * 8)));
+        }
+        graph.AddEdge({TSet(1), TSet(2), InnerJoin, false, false, true, {{"a", "x"}}, {{"b", "x"}}});
+        graph.AddEdge({TSet(1), TSet(4), InnerJoin, false, false, true,
+                       {{"a", "x"}, {"a", "y"}}, {{"c", "x"}, {"c", "y"}}});
+        TTransitiveClosureConstructor(graph).Construct();
+        auto hints = TOptimizerHints::Parse("JoinOrder((a b) c) JoinType(a b Shuffle) JoinType(a b c Shuffle)");
+        TJoinOrderHintsApplier(graph).Apply(*hints.JoinOrderHints);
+        auto fsm = AssignShuffleOrderings(graph);
+        const auto& cx = graph.GetEdge(4);
+        UNIT_ASSERT_VALUES_EQUAL(cx.LeftJoinKeys.front().RelName, "c");
+        graph.GetNodes()[2].RelationOptimizerNode->Stats.LogicalOrderings = fsm.CreateState(cx.LeftJoinKeysShuffleOrderingIdx);
+
+        // C is partitioned on x alone. The inferred b.x=c.x edge offers
+        // this partition even though a.x=c.x already tests the same value.
+        const TDistributionProperty distribution(fsm);
+        TProvider provider;
+        for (bool deferred : {false, true}) {
+            auto plan = deferred ? TPropertyJoinSolver(graph, provider, Timeout).Solve(hints)
+                                 : TPropertyJoinSolver(graph, provider, Timeout, distribution).Solve(hints);
+            auto tree = MaterializeJoinTree(graph, plan, deferred ? &distribution : nullptr);
+            UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 2);
+            UNIT_ASSERT(tree->LeftJoinKeys[0] == TJoinColumn("b", "x"));
+            UNIT_ASSERT(tree->LeftJoinKeys[1] == TJoinColumn("a", "y"));
+            UNIT_ASSERT(tree->ShuffleRightSideBy.empty());
+            UNIT_ASSERT_VALUES_EQUAL(tree->ShuffleLeftSideBy.size(), 1);
+            UNIT_ASSERT(tree->ShuffleLeftSideBy.front() == TJoinColumn("b", "x"));
+        }
+    }
+
+    Y_UNIT_TEST(CompositeExchangeKeepsItsHashArity) {
+        TGraph graph;
+        for (auto name : {"a", "b", "c"}) {
+            graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, 5)));
+        }
+        const TSet a(1), b(2), c(4);
+        graph.AddEdge({a, b, InnerJoin, false, false, true, {{"a", "x"}, {"a", "y"}}, {{"b", "x"}, {"b", "x"}}});
+        graph.AddEdge({a, c, InnerJoin, false, false, true, {{"a", "x"}, {"a", "y"}}, {{"c", "x"}, {"c", "x"}}});
+        TTransitiveClosureConstructor(graph).Construct();
+
+        // After AB, a.x and a.y agree. Only one comparison with c.x is
+        // selective, but hash(c.x, c.x) still takes two arguments.
+        const auto child = TJoinCut(graph, a, b).SearchKeys({}, {});
+        const TJoinCut root(graph, a | b, c);
+        UNIT_ASSERT_VALUES_EQUAL(root.SearchKeys(TJoinCut<TSet>::TIndex::Combine({}, {}, child), {}).Left.size(), 1);
+        auto hints = TOptimizerHints::Parse("JoinOrder((a b) c) JoinType(a b Shuffle) JoinType(a b c Shuffle)");
+        TJoinOrderHintsApplier(graph).Apply(*hints.JoinOrderHints);
+        TProvider provider;
+        const auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve(hints);
+        auto tree = MaterializeJoinTree(graph, plan);
+        UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 2);
+        UNIT_ASSERT(tree->LeftJoinKeys == tree->ShuffleLeftSideBy);
+        UNIT_ASSERT(tree->RightJoinKeys == tree->ShuffleRightSideBy);
+        UNIT_ASSERT(tree->RightJoinKeys[0] == tree->RightJoinKeys[1]);
     }
 
     Y_UNIT_TEST(CostTransitiveEqualitiesOnceAndKeepNullSafePredicates) {
@@ -480,15 +539,38 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         keys.LeftJoinKeys.front().EqualNulls = true;
         keys.RightJoinKeys.front().EqualNulls = true;
         graph.AddEdge(keys);
-        auto composite = graph.GetEdge(2);
-        composite.RightJoinKeys.front().AttributeName = "y";
-        graph.AddEdge(composite);
+        graph.AddEdge({TSet(2), c, InnerJoin, false, false, true, {{"b", "x"}}, {{"c", "y"}}});
         const TJoinCut cut(graph, ab, c);
-        UNIT_ASSERT_VALUES_EQUAL(cut.Edges.size(), 4);
-        const TJoinKeys conditions(cut);
-        UNIT_ASSERT_VALUES_EQUAL(conditions.Left.size(), 3);
-        UNIT_ASSERT(!conditions.Left[0].EqualNulls && conditions.Left[1].EqualNulls);
-        UNIT_ASSERT_VALUES_EQUAL(conditions.Right[2].AttributeName, "y");
+        UNIT_ASSERT_VALUES_EQUAL(cut.AsGiven().EdgeCount(), 4);
+        const auto child = TJoinCut(graph, TSet(1), TSet(2)).SearchKeys({}, {});
+        const auto selected = cut.SearchKeys(TJoinCut<TSet>::TIndex::Combine({}, {}, child), {});
+        UNIT_ASSERT_VALUES_EQUAL(selected.Left.size(), 3);
+        UNIT_ASSERT(!selected.Left[0].EqualNulls && selected.Left[1].EqualNulls);
+        UNIT_ASSERT_VALUES_EQUAL(selected.Right[2].AttributeName, "y");
+    }
+
+    Y_UNIT_TEST(PostJoinEqualityCanReduceParentKeys) {
+        // An unmatched a can have NULL b.x. The parent must test both
+        // columns against c.x unless a post-join filter has rejected it.
+        for (bool filter : {false, true}) {
+            TGraph graph;
+            for (auto name : {"a", "b", "c"}) {
+                graph.AddNode(std::make_shared<TRelOptimizerNode>(name, TOptimizerStatistics(BaseTable, 5)));
+            }
+            const TSet a(1), b(2), c(4);
+            graph.AddEdge({a, b, LeftJoin, false, false, false, {{"a", "x"}}, {{"b", "x"}}});
+            if (filter) {
+                graph.AddEdge({a, b, InnerJoin, false, false, true, {{"a", "x"}}, {{"b", "x"}}});
+            }
+            graph.AddEdge({a, c, InnerJoin, false, false, true, {{"a", "x"}}, {{"c", "x"}}});
+            graph.AddEdge({b, c, InnerJoin, false, false, true, {{"b", "x"}}, {{"c", "x"}}});
+            TTransitiveClosureConstructor(graph).Construct();
+            const TJoinCut child(graph, a, b);
+            UNIT_ASSERT_VALUES_EQUAL(child.FilterSelectivity().has_value(), filter);
+            const auto ab = TJoinCut<TSet>::TIndex::Combine({}, {}, child.SearchKeys({}, {}));
+            const TJoinCut root(graph, a | b, c);
+            UNIT_ASSERT_VALUES_EQUAL(root.SearchKeys(ab, {}).Left.size(), filter ? 1 : 2);
+        }
     }
 
     Y_UNIT_TEST(MandatoryOperatorWinsOverResidualEquality) {
@@ -504,7 +586,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         UNIT_ASSERT_VALUES_EQUAL(Order(plan), "(b,a)");
         UNIT_ASSERT(plan->JoinType == LeftJoin);
         UNIT_ASSERT_DOUBLES_EQUAL(plan->Stats.Nrows, 6., 1e-10); // 20 rows, then the default column equality.
-        auto tree = MaterializeJoinTree(graph, plan, &fsm.FDStorage);
+        auto tree = MaterializeJoinTree(graph, plan);
         UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.front().AttributeName, "y");
         UNIT_ASSERT_VALUES_EQUAL(tree->PostJoinConditions.size(), 1);
@@ -526,7 +608,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             auto plan = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
             UNIT_ASSERT_VALUES_EQUAL(Order(plan), "(a,(b,c))");
             UNIT_ASSERT_DOUBLES_EQUAL(plan->Stats.Nrows, kind == InnerJoin ? 40. : 12., 1e-10);
-            auto tree = MaterializeJoinTree(graph, plan, &fsm.FDStorage);
+            auto tree = MaterializeJoinTree(graph, plan);
             UNIT_ASSERT_VALUES_EQUAL(tree->PostJoinConditions.empty(), kind == InnerJoin);
         }
     }
@@ -564,7 +646,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
             UNIT_ASSERT_VALUES_EQUAL(plan->Stats.Nrows, 8);
             UNIT_ASSERT_VALUES_EQUAL(plan->Stats.Cost, 162);
 
-            auto tree = MaterializeJoinTree(graph, plan, distribution ? &fsm.FDStorage : nullptr);
+            auto tree = MaterializeJoinTree(graph, plan);
             const auto& join = static_cast<const TJoinOptimizerNode&>(*tree->LeftArg);
             UNIT_ASSERT_VALUES_EQUAL(join.LeftJoinKeys.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(join.PostJoinConditions.size(), 1);
@@ -619,7 +701,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         TProvider provider;
         const auto hints = TOptimizerHints::Parse("JoinType(a c Shuffle) JoinType(a b c Shuffle) JoinType(a b c d Shuffle)");
         auto plan = TPropertyJoinSolver(graph, provider, Timeout).Solve(hints);
-        auto tree = MaterializeJoinTree(graph, plan, &fsm.FDStorage, &distribution);
+        auto tree = MaterializeJoinTree(graph, plan, &distribution);
         auto& child = static_cast<TJoinOptimizerNode&>(*tree->LeftArg);
         const auto id = graph.GetEdge(2).LeftJoinKeysShuffleOrderingIdx;
         UNIT_ASSERT_VALUES_EQUAL(child.PostJoinConditions.size(), 1);
@@ -658,7 +740,7 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         auto fsm = AssignShuffleOrderings(graph);
         const auto plan = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
         UNIT_ASSERT_VALUES_EQUAL(Order(plan), "(c,(a,b))");
-        auto tree = MaterializeJoinTree(graph, plan, &fsm.FDStorage);
+        auto tree = MaterializeJoinTree(graph, plan);
         UNIT_ASSERT_VALUES_EQUAL(tree->LeftJoinKeys.size(), 80);
     }
 

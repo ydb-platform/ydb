@@ -5,14 +5,13 @@
 
 namespace NKikimr::NKqp {
 
-// Search prices the whole cut but saves only the primary edge on each
-// candidate. Rebuild the winning cuts once, bottom-up, after releasing the
-// memo. Choose any deferred exchanges before adding the remaining ON keys.
+// Rebuild the winning cuts bottom-up after releasing the search memo.
+// Exchange arguments must be literal ON keys. Prefer the selected edge
+// when choosing among equivalent comparisons on the winning plan.
 template <class TNodeSet>
 std::shared_ptr<TJoinOptimizerNode> MaterializeJoinTree(
     const TJoinHypergraph<TNodeSet>& graph,
     const std::shared_ptr<TJoinOptimizerNodeInternal>& root,
-    const TFDStorage* orderings = nullptr,
     const TDistributionProperty* deferredDistribution = nullptr
 ) {
     struct TSubtree {
@@ -34,11 +33,23 @@ std::shared_ptr<TJoinOptimizerNode> MaterializeJoinTree(
         auto right = self(self, join->RightArg);
         TJoinCut cut(graph, left.Relations, right.Relations);
         if (deferredDistribution) {
-            Y_ASSERT(cut.Forward);
-            deferredDistribution->ChooseForFixedJoin(cut.Orient(false), *join, left.Plan->Stats, right.Plan->Stats);
+            deferredDistribution->ChooseForFixedJoin(cut.AsGiven(), *join, left.Plan->Stats, right.Plan->Stats);
         }
-        auto result = join->Materialize(left.Plan, right.Plan, orderings);
-        cut.AddMissingConditions(*result);
+        auto result = std::make_shared<TJoinOptimizerNode>(left.Plan, right.Plan, TVector<TJoinColumn>{}, TVector<TJoinColumn>{},
+            join->JoinType, join->JoinAlgo, join->LeftAny, join->RightAny);
+        result->Stats = std::move(join->Stats);
+        result->StatsBeforeFilter = std::move(join->StatsBeforeFilter);
+
+        const bool partitioned = TJoinExchange::IsPartitioned(join->JoinType, join->JoinAlgo);
+        const auto exchange = join->Exchange.value_or(TJoinExchange{0, partitioned, partitioned});
+        const auto& edge = cut.AsGiven().Edge(exchange.Edge);
+        if (exchange.Left) {
+            result->ShuffleLeftSideBy = edge.LeftJoinKeys;
+        }
+        if (exchange.Right) {
+            result->ShuffleRightSideBy = edge.RightJoinKeys;
+        }
+        cut.ApplyConditions(*result, partitioned ? &edge : nullptr);
         return {std::move(result), left.Relations | right.Relations};
     };
     return std::static_pointer_cast<TJoinOptimizerNode>(build(build, root).Plan);

@@ -484,9 +484,8 @@ private:
             ComputeStatistics(joinTree, this->Pctx);
             return joinTree;
         }
-        const auto* orderings = distribution ? &OrderingsFSM->FDStorage : nullptr;
         const auto* deferred = distribution && !trackDistribution ? &*distribution : nullptr;
-        auto result = MaterializeJoinTree(hypergraph, bestJoinOrder, orderings, deferred);
+        auto result = MaterializeJoinTree(hypergraph, bestJoinOrder, deferred);
         if (stats) {
             ++stats->TreesOptimized;
         }

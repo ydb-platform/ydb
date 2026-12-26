@@ -2096,6 +2096,17 @@ Y_UNIT_TEST_SUITE(KqpRboLookupJoin) {
                 ORDER BY a;
             )", 2},
 
+            // The first join makes t1.b and t5.b interchangeable. Probing
+            // t2.a with both would turn a single key into a repeated key.
+            {"one lookup key after transitive closure", R"(
+                PRAGMA ydb.OptimizerHints = 'JoinOrder((t1 t5) t2) Rows(t1 # 7) Bytes(t1 # 252) Rows(t5 # 3) Bytes(t5 # 108) Rows(t2 # 10000000) Bytes(t2 # 360000000)';
+                SELECT t1.a AS first_id, t5.a AS second_id, t2.b AS t2b
+                FROM `/Root/t1` AS t1
+                    INNER JOIN `/Root/t5` AS t5 ON t1.b = t5.b
+                    INNER JOIN `/Root/t2` AS t2 ON t5.b = t2.a
+                ORDER BY first_id, second_id;
+            )", 1},
+
             {"lookup probed by a column of a previous lookup", R"(
                 PRAGMA ydb.OptimizerHints = 'Rows(t1 # 100) Bytes(t1 # 1000000) Rows(t2 # 100) Bytes(t2 # 1000000) Rows(t3 # 100) Bytes(t3 # 1000000) Rows(t4 # 100) Bytes(t4 # 1000000) Rows(t5 # 100) Bytes(t5 # 1000000)';
                 SELECT t1.a AS a, t3.c AS t3c, t4.b AS t4b

@@ -621,8 +621,14 @@ void TPlan::PrintStageOperators(const std::shared_ptr<TStage>& s) {
             << SvgRect(Config.HeaderLeft + s->IndentX, yt, INTERNAL_WIDTH * 2, h, "blocks");
         }
 
-        s->Svg
-            << SvgText(Config.HeaderLeft + s->IndentX + INTERNAL_GAP_X + INTERNAL_WIDTH * 2 + 2, yt + INTERNAL_TEXT_HEIGHT, "texts clipped", op.Name + ": " + op.Info);
+        auto textX = Config.HeaderLeft + s->IndentX + INTERNAL_GAP_X + INTERNAL_WIDTH * 2 + 2;
+        if (index == 0 && s->CsScanStats.IsDefined()) {
+            s->Svg << "<g class='cs-toggle' role='button' tabindex='0' aria-expanded='false' aria-label='ColumnShard statistics' transform='translate("
+                   << textX << " " << INTERNAL_GAP_Y << ")'><title>ColumnShard statistics</title>"
+                   << "<rect width='14' height='14' fill='transparent'/><path d='M4 2L11 7L4 12Z'/></g>" << Endl;
+            textX += INTERNAL_WIDTH;
+        }
+        s->Svg << SvgText(textX, yt + INTERNAL_TEXT_HEIGHT, "texts clipped", op.Name + ": " + op.Info);
         if (op.OutputRows) {
             TStringBuilder tooltip;
             auto textSum = FormatTooltip(tooltip, "Output Rows", op.OutputRows.get(), FormatInteger);
@@ -1227,6 +1233,9 @@ void TPlan::PrintStage(TStringBuilder& builder, const std::shared_ptr<TStage>& s
     builder << "</svg>" << Endl;
 
     auto y = stage->Height + GAP_Y;
+    if (stage->CsScanStats.IsDefined()) {
+        PrintCsScanPanel(builder, *stage, y);
+    }
     for (const auto& c : stage->Connections) {
         if (c->CteConnection) {
             builder << "<svg data-stage='outer cte' data-height='" << GAP_Y + INTERNAL_HEIGHT + INTERNAL_GAP_Y * 2 << "' width='" << Config.Width << "' height='" << GAP_Y + INTERNAL_HEIGHT + INTERNAL_GAP_Y * 2 << "' x='0' y='" << y << "'>" << Endl;
@@ -1568,6 +1577,11 @@ TString TVisualizer::PrintSvg() {
         << "  svg.folded > g > g.button .icon_minus { opacity:0; }" << Endl
         << "</style>" << Endl;
     svg << Endl << NResource::Find(TStringBuf("plan2svg/plan2svg.js"));
+    if (std::ranges::any_of(Plans, [](const auto& plan) {
+            return std::ranges::any_of(plan->Stages, [](const auto& stage) { return stage->CsScanStats.IsDefined(); });
+        })) {
+        svg << NResource::Find(TStringBuf("plan2svg/cs_scan.svg"));
+    }
     if (timelineDelta) {
         ui32 summary3 = (Config.SummaryWidth - INTERNAL_GAP_X * 2) / 3;
         svg

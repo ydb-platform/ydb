@@ -779,9 +779,12 @@ private:
                 ctx);
         }
 
-        ResolveNamesResult.reset(ev->Get()->Request.Release());
-
         TString errorMessage;
+        ResolveNamesResult.reset(ev->Get()->Request.Release());
+        if (!CheckAccess(errorMessage)) {
+            return ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, errorMessage, ctx);
+        }
+
         if (!ValidateTable(errorMessage)) {
             return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, errorMessage, ctx);
         }
@@ -890,10 +893,6 @@ private:
 
     void WriteToColumnTable(const NActors::TActorContext& ctx) {
         UploadCountersGuard.OnWritingStarted();
-        TString accessCheckError;
-        if (!CheckAccess(accessCheckError)) {
-            return ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, accessCheckError, ctx);
-        }
         if (IsIndexImplTable && !AllowWriteToIndexImplTable) {
             return ReplyWithError(
                 Ydb::StatusIds::BAD_REQUEST,
@@ -1166,10 +1165,6 @@ private:
             return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "unknown table", ctx);
         }
 
-        TString accessCheckError;
-        if (!CheckAccess(accessCheckError)) {
-            return ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, accessCheckError, ctx);
-        }
         if (IsIndexImplTable && !AllowWriteToIndexImplTable) {
             return ReplyWithError(
                 Ydb::StatusIds::BAD_REQUEST,

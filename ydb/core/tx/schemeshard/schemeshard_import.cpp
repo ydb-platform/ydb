@@ -395,6 +395,10 @@ void TSchemeShard::PersistImportItemScheme(NIceDb::TNiceDb& db, const TImportInf
         );
     }
 
+    if (item.ValidatedColumns) {
+        record.Update(NIceDb::TUpdate<Schema::ImportItems::ValidatedColumns>(*item.ValidatedColumns));
+    }
+
     if (item.Topic) {
         record.Update(
             NIceDb::TUpdate<Schema::ImportItems::Topic>(item.Topic->SerializeAsString())

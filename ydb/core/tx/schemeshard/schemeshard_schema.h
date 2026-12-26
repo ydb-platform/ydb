@@ -1834,6 +1834,7 @@ struct Schema : NIceDb::Schema {
         struct SrcPath : Column<19, NScheme::NTypeIds::Utf8> {};
         struct ParentIndex : Column<21, NScheme::NTypeIds::Uint32> {};
         struct IndexIVs : Column<25, NScheme::NTypeIds::String> { using Type = NKikimrSchemeOp::TExportIndexIVs; };
+        struct ValidatedColumns : Column<26, NScheme::NTypeIds::String> { using Type = NKikimrSchemeOp::TTableDescription; };
 
         using TKey = TableKey<ImportId, Index>;
         using TColumns = TableColumns<
@@ -1861,7 +1862,8 @@ struct Schema : NIceDb::Schema {
             SysView,
             ReplicationConfig,
             Kesus,
-            IndexIVs
+            IndexIVs,
+            ValidatedColumns
         >;
     };
 

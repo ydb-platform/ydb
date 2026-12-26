@@ -1113,6 +1113,37 @@ TOperation::TSplitTransactionsResult TOperation::SplitIntoTransactions(const TTx
             return result;
         }
 
+        if (tx.GetInternal() && tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateIndexedTable
+                && tx.GetCreateIndexedTable().GetTableDescription().GetIsRestore() && tx.ApplyIfSize()) {
+            // Validated row imports pin the database identity. Check the full destination
+            // before generating directories or returning an existing table to the import.
+            auto resolved = TPath::Resolve(JoinPath(tx.GetWorkingDir(), targetName), context.SS);
+            resolved.RiseUntilExisted();
+            if (!resolved.IsResolved()) {
+                result.Status = NKikimrScheme::StatusPreconditionFailed;
+                result.Reason = "Import destination database no longer exists";
+                return result;
+            }
+            if (!context.SS->CheckApplyIf(tx, result.Reason)) {
+                result.Status = NKikimrScheme::StatusPreconditionFailed;
+                return result;
+            }
+            const auto actualDomain = resolved.GetPathIdForDomain();
+            if (TPath::Init(actualDomain, context.SS).IsUnderDeleting()) {
+                result.Status = NKikimrScheme::StatusPreconditionFailed;
+                result.Reason = "Import destination database is being deleted";
+                return result;
+            }
+            for (const auto& condition : tx.GetApplyIf()) {
+                if (condition.HasPathOwnerId() && condition.HasPathId()
+                        && TPathId(condition.GetPathOwnerId(), condition.GetPathId()) != actualDomain) {
+                    result.Status = NKikimrScheme::StatusPreconditionFailed;
+                    result.Reason = "Import destination no longer belongs to the validated database";
+                    return result;
+                }
+            }
+        }
+
         const TPath parentPath = TPath::Resolve(tx.GetWorkingDir(), context.SS);
         {
             TPath::TChecker checks = parentPath.Check();

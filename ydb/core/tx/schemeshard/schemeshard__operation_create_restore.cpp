@@ -1,5 +1,6 @@
 #include "schemeshard__operation_backup_restore_common.h"
 #include "schemeshard_billing_helpers.h"
+#include "schemeshard_import_flow_proposals.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -8,7 +9,7 @@ namespace NSchemeShard {
 
 namespace {
 
-TMaybe<std::pair<TImportInfo::TPtr, ui32>> FindChecksumImportItem(
+TMaybe<std::pair<TImportInfo::TPtr, ui32>> FindRestoreImportItem(
     TSchemeShard* ss,
     TTxId restoreTxId,
     const TPathId& pathId)
@@ -20,12 +21,7 @@ TMaybe<std::pair<TImportInfo::TPtr, ui32>> FindChecksumImportItem(
 
     const auto [importId, itemIdx] = route->second;
     auto info = ss->Imports.Value(importId, nullptr);
-    if (!info || !info->ShouldValidateTableChecksum()) {
-        return Nothing();
-    }
-
-    const auto& item = info->Items.at(itemIdx);
-    if (item.DstPathId != pathId || !item.Metadata.GetTableChecksum()) {
+    if (!info || info->Items.at(itemIdx).DstPathId != pathId) {
         return Nothing();
     }
     return std::pair(std::move(info), itemIdx);
@@ -113,14 +109,14 @@ struct TRestore {
         if (!ss->Tables.contains(txState.TargetPathId)) {
             return Nothing();
         }
-        const auto importItem = FindChecksumImportItem(ss, opId.GetTxId(), txState.TargetPathId);
+        const auto importItem = FindRestoreImportItem(ss, opId.GetTxId(), txState.TargetPathId);
         if (!importItem) {
             return Nothing();
         }
         const auto& [info, itemIdx] = *importItem;
         const auto& item = info->Items.at(itemIdx);
         const auto& checksum = item.Metadata.GetTableChecksum();
-        if (!checksum->Error) {
+        if (info->ShouldValidateTableChecksum() && checksum && !checksum->Error) {
             return TStringBuf(checksum->Algorithm);
         }
         return Nothing();
@@ -187,12 +183,16 @@ struct TRestore {
 
         NIceDb::TNiceDb db(context.GetDB());
 
-        // Save WaitTxId with the restore task in case SchemeShard reboots before OnModifyResult.
         const auto restoreTxId = context.SS->PathsById.at(pathId)->LastTxId;
-        if (const auto importItem = FindChecksumImportItem(context.SS, restoreTxId, pathId)) {
+        if (const auto importItem = FindRestoreImportItem(context.SS, restoreTxId, pathId)) {
             const auto& [info, itemIdx] = *importItem;
-            info->Items.at(itemIdx).WaitTxId = restoreTxId;
-            context.SS->PersistImportItemState(db, *info, itemIdx);
+            auto& item = info->Items.at(itemIdx);
+            if (item.ValidatedColumns || FindValidatedRestoreParent(*info, item)
+                    || (info->ShouldValidateTableChecksum() && item.Metadata.GetTableChecksum())) {
+                // Save ownership with the accepted operation in case its reply is lost on reboot.
+                item.WaitTxId = restoreTxId;
+                context.SS->PersistImportItemState(db, *info, itemIdx);
+            }
         }
 
         db.Table<Schema::RestoreTasks>()

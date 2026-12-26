@@ -126,7 +126,10 @@ class TestAsyncReplicationBase(MulticlusterTestBase):
             "--use-virtual-addressing", "false",
             "--item", f"Source={source},Destination={destination}",
             "--format", "proto-json-base64", *extra_args))
-        operation_id = result["id"]
+        self.wait_for_operation(cluster, result["id"])
+
+    def wait_for_operation(self, cluster, operation_id):
+        result = {}
 
         def completed():
             nonlocal result
@@ -137,7 +140,7 @@ class TestAsyncReplicationBase(MulticlusterTestBase):
             assert result.get("status") == "SUCCESS", result
             return True
 
-        assert wait_for(completed, timeout_seconds=100), f"{operation} did not finish: {result}"
+        assert wait_for(completed, timeout_seconds=100), f"Operation {operation_id} did not finish: {result}"
         self.run_cli(cluster, "operation", "forget", operation_id)
 
     # The destination of a replication created with INITIAL_SCAN = FALSE is seeded with a dump of
@@ -403,6 +406,97 @@ class TestAsyncReplicationSerial(TestAsyncReplicationBase):
         assert len(new_ids) == 1, f"Unexpected number of inserted rows: {new_ids}"
         assert new_ids[0] > max(source_ids()), \
             f"The destination sequence was not advanced: {new_ids[0]} <= {max(source_ids())}"
+
+
+class TestColumnExpressionBackups(TestColumnExpressionsBase):
+    @classmethod
+    def get_extra_feature_flags(cls):
+        return super().get_extra_feature_flags() + [
+            "enable_fs_backups",
+            "enable_add_column_generated_virtual",
+        ]
+
+    def round_trip_s3_backup(self, cluster, source_path, restored_path):
+        bucket = f"expression-backup-{self.hash_short}"
+        s3 = boto3.client(
+            "s3", endpoint_url=os.environ["S3_ENDPOINT"],
+            aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1",
+        )
+        s3.create_bucket(Bucket=bucket)
+
+        self.run_s3_operation(cluster, "export", bucket, source_path, "table")
+        data = s3.get_object(Bucket=bucket, Key="table/data_00.csv")["Body"].read().decode()
+        self.run_s3_operation(cluster, "import", bucket, "table", restored_path)
+        return data
+
+    def round_trip_nfs_backup(self, cluster, source_path, restored_path, tmp_path):
+        for operation, item in [
+            ("export", f"source={source_path},destination=table"),
+            ("import", f"source=table,destination={restored_path}"),
+        ]:
+            result = json.loads(self.run_cli(
+                cluster, operation, "nfs", "--fs-path", str(tmp_path),
+                "--item", item, "--format", "proto-json-base64",
+            ))
+            self.wait_for_operation(cluster, result["id"])
+
+        return (tmp_path / "table" / "data_00.csv").read_text()
+
+    @pytest.mark.parametrize("expressions", ["d", "s", "v", "dvs"])
+    @pytest.mark.parametrize("backend", ["s3", "nfs"])
+    def test_backup_column_expressions(self, expressions, backend, tmp_path):
+        cluster = self.clusters[0]
+        database = self.get_database()
+        query = Query.create(database, self.get_endpoint(cluster))
+        table = f"expressions_{self.hash_short}"
+        restored = f"{table}_restored"
+        self.create_table_with_expressions(query, table, expressions)
+
+        logical = list(expressions)
+        virtual = {"v"}
+        if expressions == "dvs":
+            query.query(f"ALTER TABLE `{table}` ADD COLUMN v2 Uint64 GENERATED ALWAYS AS (d + 31ul) VIRTUAL")
+            query.query(f"ALTER TABLE `{table}` ADD COLUMN unused Uint64")
+            query.query(f"ALTER TABLE `{table}` DROP COLUMN unused")
+            query.query(f"ALTER TABLE `{table}` ADD COLUMN tail Uint64 DEFAULT 1000ul")
+            query.query(f"UPDATE `{table}` SET tail = key + 100ul")
+            logical.extend(["v2", "tail"])
+            virtual.add("v2")
+
+        source_path = f"{database}/{table}"
+        restored_path = f"{database}/{restored}"
+        if backend == "s3":
+            data = self.round_trip_s3_backup(cluster, source_path, restored_path)
+        else:
+            data = self.round_trip_nfs_backup(cluster, source_path, restored_path, tmp_path)
+
+        physical = [name for name in logical if name not in virtual]
+        assert [tuple(map(int, row.split(","))) for row in data.splitlines()] == self.select_rows(query, table, physical)
+        assert self.select_rows(query, restored, logical) == self.select_rows(query, table, logical)
+
+        query.query(f"INSERT INTO `{restored}` (key, value) VALUES (3, 9)")
+        self.check_new_row(query, restored, expressions)
+        if "v2" in virtual:
+            assert self.select_rows(query, restored, ["v2", "tail"])[-1] == (3, 9, 73, 1000)
+            with pytest.raises(ydb.issues.Error, match="(?i)used by generated column"):
+                query.query(f"ALTER TABLE `{restored}` DROP COLUMN d")
+
+        def expected_row(key, value, **columns):
+            return (key, value, *(columns[name] for name in logical))
+
+        query.query(f"UPDATE `{restored}` SET value = 10ul WHERE key = 1")
+        assert self.select_rows(query, restored, logical)[0] == expected_row(
+            1, 10, d=77, v=30, s=20, v2=108, tail=101)
+
+        query.query(f"UPSERT INTO `{restored}` (key, value) VALUES (1, 11), (4, 12)")
+        rows = self.select_rows(query, restored, logical)
+        assert rows[0] == expected_row(1, 11, d=77, v=31, s=21, v2=108, tail=101)
+        assert rows[-1] == expected_row(4, 12, d=42, v=32, s=22, v2=73, tail=1000)
+
+        if "d" in expressions:
+            query.query(f"UPSERT INTO `{restored}` (key, d) VALUES (1, 88)")
+            assert self.select_rows(query, restored, logical)[0] == expected_row(
+                1, 11, d=88, v=31, s=21, v2=119, tail=101)
 
 
 class TestAsyncReplicationFulltextRowId(TestAsyncReplicationBase):

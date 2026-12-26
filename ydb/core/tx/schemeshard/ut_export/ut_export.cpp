@@ -3398,30 +3398,35 @@ partitioning_settings {
 )");
     }
 
-    Y_UNIT_TEST(ShouldRejectExportOfTableWithGeneratedColumn) {
+    Y_UNIT_TEST(ExportTableWithColumnExpressions) {
         Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
-        Runtime().GetAppData().FeatureFlags.SetEnableGeneratedVirtual(true);
+        auto& flags = Runtime().GetAppData().FeatureFlags;
+        flags.SetEnableDefaultFromExpression(true);
+        flags.SetEnableGeneratedStored(true);
+        flags.SetEnableGeneratedVirtual(true);
 
-        const TVector<TString> tables = { R"(
+        const TVector<TString> tables = { R"pb(
             Name: "Table"
-            Columns { Name: "key" Type: "Uint32" }
-            Columns { Name: "a"   Type: "Int32"  }
-            Columns { Name: "b"   Type: "Int32"  }
+            Columns { Name: "key" Type: "Uint64" }
             Columns {
-              Name: "sum"
-              Type: "Int32"
-              DefaultFromExpression {
-                ExprText: "a + b"
-                Stored: true
-                DependencyColumnNames: ["a", "b"]
-              }
+                Name: "d"
+                Type: "Uint64"
+                DefaultFromExpression { ExprText: "RandomNumber(1)" Stored: true Writable: true }
+            }
+            Columns {
+                Name: "v"
+                Type: "Uint64"
+                DefaultFromExpression { ExprText: "key + 1ul" DependencyColumnNames: ["key"] }
+            }
+            Columns {
+                Name: "s"
+                Type: "Uint64"
+                DefaultFromExpression { ExprText: "key + 2ul" Stored: true DependencyColumnNames: ["key"] }
             }
             KeyColumnNames: ["key"]
-        )" };
+        )pb" };
 
-        Run(Runtime(), Env(), tables,
-            Sprintf(R"(
+        RunS3(tables, R"pb(
             ExportToS3Settings {
               endpoint: "localhost:%d"
               scheme: HTTP
@@ -3430,54 +3435,107 @@ partitioning_settings {
                 destination_prefix: ""
               }
             }
-        )",
-                S3Port()),
-            Ydb::StatusIds::CANCELLED);
+        )pb");
+
+        Ydb::Table::CreateTableRequest scheme;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(GetS3FileContent("/scheme.pb"), &scheme));
+        UNIT_ASSERT_VALUES_EQUAL(scheme.columns_size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(scheme.columns(1).default_from_expression().expression(), "RandomNumber(1)");
+        UNIT_ASSERT(scheme.columns(2).generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+        UNIT_ASSERT(scheme.columns(3).generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_STORED);
     }
 
-    Y_UNIT_TEST(ShouldRejectExportOfTableWithDefaultExpression) {
+    Y_UNIT_TEST_TWIN(ExportSnapshotColumnExpressions, ChangePhysicalLayout) {
         Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-        ui64 txId = 100;
+        auto& flags = Runtime().GetAppData().FeatureFlags;
+        flags.SetEnableGeneratedVirtual(true);
+        flags.SetEnableAddColumnGeneratedVirtual(true);
+        flags.SetEnableColumnStatistics(true);
 
+        ui64 txId = 100;
         TestCreateTable(Runtime(), ++txId, "/MyRoot", R"pb(
             Name: "Table"
-            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Uint64" }
             Columns {
-              Name: "ts"
-              Type: "Timestamp"
-              DefaultFromExpression {
-                ExprText: "CurrentUtcTimestamp()"
-                Stored: true Writable: true
-              }
+                Name: "v"
+                Type: "Uint64"
+                DefaultFromExpression { ExprText: "value + 1ul" DependencyColumnNames: ["value"] }
             }
             KeyColumnNames: ["key"]
+            MultiColumnStatistics { Name: "value_stat" ColumnNames: "value" Types: COUNT_MIN_SKETCH }
         )pb");
         Env().TestWaitNotification(Runtime(), txId);
 
-        TestExport(Runtime(), ++txId, "/MyRoot",
-            Sprintf(R"pb(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              items {
-                source_path: "/MyRoot/Table"
-                destination_prefix: ""
-              }
+        bool copied = false;
+        auto copies = Runtime().template AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.TransactionSize()
+                && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables)
+            {
+                copied = true;
             }
-        )pb",
-                S3Port()));
-        const ui64 exportId = txId;
-        Env().TestWaitNotification(Runtime(), exportId);
-        const auto response = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
-        const auto& entry = response.GetResponse().GetEntry();
-        UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 1);
-        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(),
-            "Cannot backup table with DEFAULT expression column 'ts'");
+        });
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> transfers(Runtime(), [&](const auto&) {
+            return copied;
+        });
 
-        TestForgetExport(Runtime(), ++txId, "/MyRoot", exportId);
+        const ui64 exportId = ++txId;
+        TestExport(Runtime(), exportId, "/MyRoot", Sprintf(R"pb(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { source_path: "/MyRoot/Table" destination_prefix: "" }
+            }
+        )pb", S3Port()));
+        Runtime().WaitFor("transfer txId after the copy", [&] { return !transfers.empty(); });
+
+        TStringBuilder alter;
+        alter << R"pb(
+            Name: "Table"
+            DropColumns { Name: "v" }
+            Columns {
+                Name: "late_v"
+                Type: "Uint64"
+                DefaultFromExpression { ExprText: "value + 2ul" DependencyColumnNames: ["value"] }
+            }
+        )pb";
+        if constexpr (ChangePhysicalLayout) {
+            alter << R"pb(Columns { Name: "added" Type: "Uint64" })pb";
+        } else {
+            alter << R"pb(
+                DropMultiColumnStatistics: "value_stat"
+                MultiColumnStatistics { Name: "late_stat" ColumnNames: "late_v" Types: COUNT_MIN_SKETCH }
+            )pb";
+        }
+        TestAlterTable(Runtime(), ++txId, "/MyRoot", alter);
+        Env().TestWaitNotification(Runtime(), txId);
+
+        transfers.Stop().Unblock();
         Env().TestWaitNotification(Runtime(), exportId);
-        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+        if constexpr (ChangePhysicalLayout) {
+            const auto response = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(response.GetResponse().GetEntry().DebugString(),
+                "Physical columns changed after the export snapshot");
+            UNIT_ASSERT(!HasS3File("/scheme.pb"));
+            return;
+        }
+
+        TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        Ydb::Table::CreateTableRequest scheme;
+        UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(GetS3FileContent("/scheme.pb"), &scheme));
+        UNIT_ASSERT_VALUES_EQUAL(scheme.columns_size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(scheme.columns(2).name(), "v");
+        UNIT_ASSERT_VALUES_EQUAL(scheme.columns(2).generated_from_expression().expression(), "value + 1ul");
+        UNIT_ASSERT(scheme.columns(2).generated_from_expression().mode() == Ydb::Table::GeneratedExpression::MODE_VIRTUAL);
+
+        UNIT_ASSERT_VALUES_EQUAL(scheme.statistics_size(), 1);
+        const auto& statistics = scheme.statistics(0);
+        UNIT_ASSERT_VALUES_EQUAL(statistics.name(), "value_stat");
+        UNIT_ASSERT_VALUES_EQUAL(statistics.columns_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(statistics.columns(0), "value");
+        UNIT_ASSERT_VALUES_EQUAL(statistics.types_size(), 1);
+        UNIT_ASSERT(statistics.types(0) == Ydb::Table::TableMultiColumnStatistics::COUNT_MIN_SKETCH);
     }
 
     Y_UNIT_TEST(ShouldPreserveIncrBackupFlag) {

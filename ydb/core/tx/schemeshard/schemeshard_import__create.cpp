@@ -682,13 +682,17 @@ private:
     void GetScheme(TImportInfo::TPtr importInfo, ui32 itemIdx, const TActorContext& ctx) {
         Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
         auto& item = importInfo->Items.at(itemIdx);
+        if (item.SchemeGetter) {
+            return;
+        }
 
         YDB_LOG_INFO("TImport::TTxProgress: Get scheme",
             {"info", importInfo->ToString()},
             {"item", item.ToString(itemIdx)},
         );
 
-        item.SchemeGetter = ctx.RegisterWithSameMailbox(CreateSchemeGetter(Self->SelfId(), importInfo, itemIdx, item.ExportItemIV));
+        item.SchemeGetter = ctx.RegisterWithSameMailbox(CreateSchemeGetter(
+            Self->SelfId(), importInfo, itemIdx, item.ExportItemIV, GetLiveImportDatabase(Self, *importInfo)));
         Self->RunningImportSchemeGetters.emplace(item.SchemeGetter);
     }
 
@@ -1291,10 +1295,15 @@ private:
         }
     }
 
-    void TransferData(TImportInfo& importInfo, ui32 itemIdx, TTxId txId) {
+    bool TransferData(TImportInfo& importInfo, ui32 itemIdx, TTxId txId, TString& error) {
         Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
         auto& item = importInfo.Items.at(itemIdx);
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
 
+        auto propose = RestoreTableDataPropose(Self, txId, importInfo, itemIdx, error);
+        if (!propose) {
+            return false;
+        }
         item.SubState = ESubState::Proposed;
 
         YDB_LOG_INFO("TImport::TTxProgress: Restore propose",
@@ -1303,8 +1312,8 @@ private:
             {"txId", txId},
         );
 
-        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
-        Send(Self->SelfId(), RestoreTableDataPropose(Self, txId, importInfo, itemIdx));
+        Send(Self->SelfId(), std::move(propose));
+        return true;
     }
 
     bool CancelTransferring(TImportInfo& importInfo, ui32 itemIdx) {
@@ -1437,23 +1446,28 @@ private:
         Send(Self->SelfId(), new TEvSchemeShard::TEvNotifyTxCompletion(ui64(item.WaitTxId)));
     }
 
-    TTxId GetActiveRestoreTxId(const TImportInfo& importInfo, ui32 itemIdx) {
+    TTxId GetActiveRestoreTxId(const TImportInfo& importInfo, ui32 itemIdx, TString& error) {
         Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
         const auto& item = importInfo.Items.at(itemIdx);
 
         Y_ABORT_UNLESS(item.State == EState::Transferring);
         Y_ABORT_UNLESS(item.DstPathId);
 
-        if (!Self->PathsById.contains(item.DstPathId)) {
+        const auto* path = Self->PathsById.FindPtr(item.DstPathId);
+        if (!path || (*path)->PathState != NKikimrSchemeOp::EPathStateRestore) {
             return InvalidTxId;
         }
 
-        auto path = Self->PathsById.at(item.DstPathId);
-        if (path->PathState != NKikimrSchemeOp::EPathStateRestore) {
+        if (!CheckValidatedRestoreDestination(Self, importInfo, item, error)) {
             return InvalidTxId;
         }
 
-        return path->LastTxId;
+        const auto txId = (*path)->LastTxId;
+        if ((item.ValidatedColumns || FindValidatedRestoreParent(importInfo, item)) && item.WaitTxId != txId) {
+            error = "Import destination has a RESTORE started outside this import item";
+            return InvalidTxId;
+        }
+        return txId;
     }
 
     // The finalize alter may have been accepted before WaitTxId was persisted (or before a
@@ -1917,7 +1931,8 @@ private:
                 switch (item.State) {
                 case EState::Transferring:
                     if (!CancelTransferring(*importInfo, itemIdx)) {
-                        txId = GetActiveRestoreTxId(*importInfo, itemIdx);
+                        TString ignoredError;
+                        txId = GetActiveRestoreTxId(*importInfo, itemIdx, ignoredError);
                     }
                     break;
 
@@ -1973,7 +1988,7 @@ private:
     void OnSchemeResult(TTransactionContext& txc, const TActorContext& ctx) {
         Y_ABORT_UNLESS(SchemeResult);
 
-        const auto& msg = *SchemeResult->Get();
+        auto& msg = *SchemeResult->Get();
 
         YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeResult",
             {"id", msg.ImportId},
@@ -1981,40 +1996,36 @@ private:
             {"success", msg.Success},
         );
 
-        if (!Self->Imports.contains(msg.ImportId)) {
-            YDB_LOG_ERROR("TImport::TTxProgress: OnSchemeResult received unknown id",
-                {"id", msg.ImportId},
-            );
-            Self->RunningImportSchemeGetters.erase(SchemeResult->Sender);
+        auto it = Self->Imports.find(msg.ImportId);
+        if (it == Self->Imports.end() || it->second->State != EState::Waiting
+                || msg.ItemIdx >= it->second->Items.size()) {
             return;
         }
 
-        TImportInfo::TPtr importInfo = Self->Imports.at(msg.ImportId);
-        if (msg.ItemIdx >= importInfo->Items.size()) {
-            YDB_LOG_ERROR("TImport::TTxProgress: OnSchemeResult received unknown item",
-                {"id", msg.ImportId},
-                {"item", msg.ItemIdx},
-            );
-            Self->RunningImportSchemeGetters.erase(SchemeResult->Sender);
-            return;
-        }
-
-        NIceDb::TNiceDb db(txc.DB);
-
+        TImportInfo::TPtr importInfo = it->second;
         auto& item = importInfo->Items.at(msg.ItemIdx);
+        if (item.State != EState::GetScheme || !item.SchemeGetter || item.SchemeGetter != SchemeResult->Sender) {
+            return;
+        }
+
         Self->RunningImportSchemeGetters.erase(std::exchange(item.SchemeGetter, {}));
 
-        if (importInfo->State == EState::Cancelled || importInfo->State == EState::Done) {
-            // A late getter reply must not resurrect a finished import
-            YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeResult dropped, import is finished",
-                {"id", msg.ImportId},
-                {"item", msg.ItemIdx},
-            );
-            return;
-        }
-
+        NIceDb::TNiceDb db(txc.DB);
         if (!msg.Success) {
             return CancelAndPersist(db, importInfo, msg.ItemIdx, msg.Error, "cannot get scheme");
+        }
+
+        const bool checkCommitRedoSize = msg.ValidatedColumns && item.Table && !IsColumnTable(item);
+        if (msg.ValidatedColumns) {
+            if (ctx.Monotonic() >= msg.ValidationDeadline) {
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                    "KQP column expression validation timed out", "cannot get scheme");
+            }
+            if (!IsInLiveImportDatabase(Self, *importInfo, item.DstPathName)) {
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                    "Import destination no longer belongs to the validated database", "cannot get scheme");
+            }
+            item.ValidatedColumns = std::move(*msg.ValidatedColumns);
         }
 
         if (IsCreatedByQuery(item)) {
@@ -2144,7 +2155,7 @@ private:
         if (!IsCreatedByQuery(item)) {
             if (item.SysView) {
                 ProcessSysViewRestore(txc, importInfo, msg.ItemIdx, ctx);
-            } else {
+            } else if (!checkCommitRedoSize) {
                 AllocateTxId(*importInfo, msg.ItemIdx);
             }
         }
@@ -2167,8 +2178,10 @@ private:
             // duplicate impl-table items (and their persisted schemes) on re-runs
             materializedIndexes.clear();
         }
-        item.ChildItems.reserve(item.ChildItems.size() + materializedIndexes.size());
-        importInfo->Items.reserve(importInfo->Items.size() + materializedIndexes.size());
+        const size_t childCount = item.ChildItems.size();
+        const size_t itemCount = importInfo->Items.size();
+        item.ChildItems.reserve(childCount + materializedIndexes.size());
+        importInfo->Items.reserve(itemCount + materializedIndexes.size());
 
         for (auto& [indexMetadata, scheme, metadata, checksumIssue] : materializedIndexes) {
             auto src = TStringBuilder() << parentSrc << "/" << indexMetadata.ExportPrefix;
@@ -2197,6 +2210,31 @@ private:
         }
 
         Self->PersistImportState(db, *importInfo);
+
+        if (checkCommitRedoSize) {
+            // Check the whole scheme-ready commit, including the materialized index items.
+            const ui64 limitBytes = (ui64(Self->MaxCommitRedoMB) - 1) << 20;
+            const ui64 redoBytes = txc.DB.GetCommitRedoBytes();
+            if (redoBytes >= limitBytes) {
+                txc.DB.RollbackChanges();
+                importInfo->Items.resize(itemCount);
+                auto& rejected = importInfo->Items.at(msg.ItemIdx);
+                rejected.ChildItems.resize(childCount);
+                rejected.State = EState::GetScheme;
+                rejected.DstPathId = {};
+                rejected.ReplicationConfig.Clear();
+                rejected.Table.Clear();
+                rejected.ValidatedColumns.Clear();
+                rejected.Permissions.Clear();
+                rejected.Metadata = {};
+                rejected.Changefeeds.Clear();
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                    TStringBuilder() << "Table backup with column expressions exceeds the SchemeShard commit redo budget: "
+                        << redoBytes << " bytes, limit " << limitBytes << " bytes",
+                    "table backup is too large");
+            }
+            AllocateTxId(*importInfo, msg.ItemIdx);
+        }
 
         SendNotificationsIfFinished(importInfo);
 
@@ -2461,10 +2499,16 @@ private:
                 break;
             }
 
-            case EState::Transferring:
-                TransferData(*importInfo, i, txId);
+            case EState::Transferring: {
+                TString error;
+                if (!TransferData(*importInfo, i, txId, error)) {
+                    NIceDb::TNiceDb db(txc.DB);
+                    item.State = EState::Cancelled;
+                    return CancelAndPersist(db, importInfo, i, error, "restore destination failed");
+                }
                 itemIdx = i;
                 break;
+            }
 
             case EState::BuildIndexes:
                 BuildIndex(*importInfo, i, txId);
@@ -2555,6 +2599,13 @@ private:
         Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
         auto& item = importInfo->Items.at(itemIdx);
 
+        if (item.State == EState::CreateSchemeObject && item.ValidatedColumns
+                && !IsInLiveImportDatabase(Self, *importInfo, item.DstPathName)) {
+            Self->TxIdToImport.erase(txId);
+            return CancelAndPersist(db, importInfo, itemIdx,
+                "Import destination no longer belongs to the validated database", "create destination failed");
+        }
+
         if (IsCreatedByQuery(item)) {
             // As for created by query objects query must be compiled to execute
             Y_ABORT_UNLESS(item.PreparedCreationQuery);
@@ -2627,12 +2678,22 @@ private:
                 } else if (item.State == EState::DropPlaceholder && record.GetPathDropTxId()) {
                     txId = TTxId(record.GetPathDropTxId());
                 } else if (record.GetPathCreateTxId()) {
+                    if (item.State == EState::CreateSchemeObject && item.ValidatedColumns) {
+                        TString error;
+                        if (!CheckValidatedImportTableSchema(Self, item, TPath::Resolve(item.DstPathName, Self), error)) {
+                            return CancelAndPersist(db, importInfo, itemIdx, error, "create destination failed");
+                        }
+                    }
                     txId = TTxId(record.GetPathCreateTxId());
                 } else if (item.State == EState::CreateSchemeObject) {
                     // In case dependency object is being created
                     return DelayObjectCreation(importInfo, itemIdx, db, record.GetReason(), ctx);
                 } else if (item.State == EState::Transferring) {
-                    txId = GetActiveRestoreTxId(*importInfo, itemIdx);
+                    TString error;
+                    txId = GetActiveRestoreTxId(*importInfo, itemIdx, error);
+                    if (error) {
+                        return CancelAndPersist(db, importInfo, itemIdx, error, "restore destination failed");
+                    }
                 } else if (item.State == EState::CreateChangefeed) {
                     if (item.ChangefeedState == TImportInfo::TItem::EChangefeedState::CreateChangefeed) {
                         txId = GetActiveCreateChangefeedTxId(*importInfo, itemIdx);

@@ -2718,7 +2718,35 @@ message TImmediateControlsConfig {
 
         }
 
+        // All timings are captured when a new import validation starts.
+        message TImportColumnExpressionValidationControls {
+            optional uint64 TotalTimeoutMs = 1 [(ControlOptions) = {
+                Description: "Total column expression validation timeout for an import item, including retries, in milliseconds",
+                MinValue: 1,
+                MaxValue: 4294967295,
+                DefaultValue: 180000 }];
+
+            optional uint64 AttemptTimeoutMs = 2 [(ControlOptions) = {
+                Description: "Column expression validation attempt timeout during import in milliseconds",
+                MinValue: 1,
+                MaxValue: 4294967295,
+                DefaultValue: 60000 }];
+
+            optional uint64 InitialBackoffMs = 3 [(ControlOptions) = {
+                Description: "Initial column expression validation retry delay during import in milliseconds before jitter, capped at MaxBackoffMs",
+                MinValue: 1,
+                MaxValue: 4294967295,
+                DefaultValue: 1000 }];
+
+            optional uint64 MaxBackoffMs = 4 [(ControlOptions) = {
+                Description: "Maximum column expression validation retry delay during import in milliseconds before jitter",
+                MinValue: 1,
+                MaxValue: 4294967295,
+                DefaultValue: 10000 }];
+        }
+
         optional TBackupToS3Controls S3Controls = 1;
+        optional TImportColumnExpressionValidationControls ImportColumnExpressionValidation = 2;
     }
 
     optional TDataShardControls DataShardControls = 1;

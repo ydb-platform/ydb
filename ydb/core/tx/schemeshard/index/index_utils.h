@@ -280,6 +280,29 @@ TFulltextRowIdClassification ClassifyFulltextRowIdForCreate(
     const NKikimrSchemeOp::TIndexCreationConfig& indexDesc,
     TString& error);
 
+template <typename TTableDesc, typename TColumns>
+bool CheckIndexColumnExpressions(const TTableDesc& tableDesc, const TColumns& keyColumns,
+        const TColumns& dataColumns, TString& error)
+{
+    for (const auto& columnName : keyColumns) {
+        if (IsVirtualGeneratedIndexColumn(tableDesc, columnName)) {
+            error = TStringBuilder() << "VIRTUAL generated column '" << columnName
+                                     << "' cannot be used as an index key";
+            return false;
+        }
+    }
+
+    for (const auto& columnName : dataColumns) {
+        if (IsVirtualGeneratedIndexColumn(tableDesc, columnName)) {
+            error = TStringBuilder() << "VIRTUAL generated column '" << columnName
+                                     << "' cannot be used as an index data column";
+            return false;
+        }
+    }
+
+    return true;
+}
+
 template <typename TTableDesc>
 bool CommonCheck(const TTableDesc& tableDesc, const NKikimrSchemeOp::TIndexCreationConfig& indexDesc,
         const NSchemeShard::TSchemeLimits& schemeLimits, bool uniformTable,
@@ -300,22 +323,9 @@ bool CommonCheck(const TTableDesc& tableDesc, const NKikimrSchemeOp::TIndexCreat
         return false;
     }
 
-    for (const auto& columnName : indexKeys.KeyColumns) {
-        if (IsVirtualGeneratedIndexColumn(tableDesc, columnName)) {
-            status = NKikimrScheme::EStatus::StatusInvalidParameter;
-            error = TStringBuilder() << "VIRTUAL generated column '" << columnName
-                                     << "' cannot be used as an index key";
-            return false;
-        }
-    }
-
-    for (const auto& columnName : indexKeys.DataColumns) {
-        if (IsVirtualGeneratedIndexColumn(tableDesc, columnName)) {
-            status = NKikimrScheme::EStatus::StatusInvalidParameter;
-            error = TStringBuilder() << "VIRTUAL generated column '" << columnName
-                                     << "' cannot be used as an index data column";
-            return false;
-        }
+    if (!CheckIndexColumnExpressions(tableDesc, indexKeys.KeyColumns, indexKeys.DataColumns, error)) {
+        status = NKikimrScheme::EStatus::StatusInvalidParameter;
+        return false;
     }
 
     if (!IsCompatibleIndex(GetIndexType(indexDesc), baseTableColumns, indexKeys, error)) {

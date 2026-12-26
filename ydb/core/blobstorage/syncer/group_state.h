@@ -10,6 +10,10 @@
 #include <array>
 #include <optional>
 
+namespace NKikimrBlobStorage {
+    class TEvVStatusResult;
+}
+
 namespace NKikimr::NGroupSyncer {
 
 using TFailRealmStates = std::array<EMirror3dcFailRealmState, 3>;
@@ -19,7 +23,7 @@ struct TGroupReplicationInfo {
     std::shared_ptr<TBlobStorageGroupInfo::TTopology> Topology;
     TFailRealmStates States;
     std::optional<EMirror3dcGroupState> GroupState;
-    // Immediate transition selected by the controller. Otherwise confirm recovery before advancing.
+    // A policy step needs a fresh durability quorum. Recovery steps also run repair first.
     std::optional<TMirror3dcGroupConfiguration> PolicyStep;
     struct TVDisk {
         TVDiskID Id;
@@ -56,6 +60,12 @@ struct TEvGroupState {
     // Acknowledge the proposal cookie after processing. A committed generation arrives in TEvUpdate.
     struct TEvProposalResult : TEventLocal<TEvProposalResult, EvProposalResult> {};
 };
+
+bool ConfirmsTransition(const NKikimrBlobStorage::TEvVStatusResult& status, const TVDiskID& expected);
+
+// Leaving remains readable. A Recovering realm contributes to the target
+// write quorum only when active SoloRecovery requires copies in both realms.
+bool IsTransitionVoter(EMirror3dcGroupState target, EMirror3dcFailRealmState role);
 
 IActor* CreateGroupStateActor(const TActorId& ownerId);
 

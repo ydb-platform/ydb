@@ -149,8 +149,8 @@ public:
         const auto it = Self->TargetGroupToSyncerState.find(TargetGroupId);
         Y_ABORT_UNLESS(it != Self->TargetGroupToSyncerState.end());
         TSyncerState& syncerState = it->second;
-        Y_ABORT_UNLESS(syncerState.InCommit);
-        syncerState.InCommit = false;
+        Y_ABORT_UNLESS(syncerState.CommitId);
+        syncerState.CommitId = 0;
         if (!syncerState.NodeIds) {
             Self->SyncersRequiringAction.PushBack(&syncerState);
         }
@@ -391,7 +391,7 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
             Y_ABORT_UNLESS(numErased == 1);
             numErased = syncerState.NodeIds.erase(nodeId);
             Y_ABORT_UNLESS(numErased == 1);
-            if (!syncerState.NodeIds && !syncerState.InCommit) {
+            if (!syncerState.NodeIds && !syncerState.CommitId) {
                 SyncersRequiringAction.PushBack(&syncerState);
             }
             updateNodeWarden = true;
@@ -410,7 +410,7 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
                 });
                 continue;
             }
-            if (syncerState.InCommit) {
+            if (syncerState.CommitId) {
                 // this is just a repeat
                 continue;
             }
@@ -440,13 +440,14 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
             }
             Y_DEBUG_ABORT_UNLESS(found);
 
-            syncerState.InCommit = true; // we are committing syncer state right now
+            syncerState.CommitId = NextSyncerCommitId++;
             syncerState.Unlink();
 
             updates.emplace_back(targetGroupId, TTxUpdateBridgeSyncState::TChangeStage{});
 
             if (staticGroup) {
-                UpdateStaticGroupBridgeGroupInfo(groupId, generation, std::move(bridgeGroupInfo), targetGroupId);
+                UpdateStaticGroupBridgeGroupInfo(groupId, generation, std::move(bridgeGroupInfo), targetGroupId,
+                    syncerState.CommitId);
             } else {
                 Execute(std::make_unique<TTxUpdateBridgeGroupInfo>(this, groupId, generation,
                     std::move(bridgeGroupInfo), targetGroupId));
@@ -460,7 +461,7 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
         Y_ABORT_UNLESS(numErased == 1);
         numErased = NodeToSyncerState.erase({nodeId, syncerState});
         Y_ABORT_UNLESS(numErased == 1);
-        if (!syncerState->NodeIds && !syncerState->InCommit) {
+        if (!syncerState->NodeIds && !syncerState->CommitId) {
             SyncersRequiringAction.PushBack(syncerState);
         }
     }
@@ -477,26 +478,30 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
 }
 
 void TBlobStorageController::UpdateStaticGroupBridgeGroupInfo(TGroupId groupId, ui32 generation,
-        NKikimrBlobStorage::TGroupInfo bridgeGroupInfo, TGroupId targetGroupId) {
+        NKikimrBlobStorage::TGroupInfo bridgeGroupInfo, TGroupId targetGroupId, ui64 commitId) {
     NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot request;
     auto *cmd = request.MutableUpdateBridgeGroupInfo();
     groupId.CopyToProto(cmd, &std::decay_t<decltype(*cmd)>::SetGroupId);
     cmd->SetGroupGeneration(generation);
     cmd->MutableBridgeGroupInfo()->CopyFrom(bridgeGroupInfo);
-    InvokeOnRoot(std::move(request), [=](NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult& result) {
+    InvokeOnRoot(std::move(request), [this, targetGroupId, commitId](
+            NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult& result) {
+        // A retry can outlive the syncer if the root applied the update but its reply was lost.
+        const auto it = TargetGroupToSyncerState.find(targetGroupId);
+        if (it == TargetGroupToSyncerState.end() || it->second.CommitId != commitId) {
+            return;
+        }
+        TSyncerState& syncerState = it->second;
+        syncerState.CommitId = 0;
+        if (!syncerState.NodeIds) {
+            SyncersRequiringAction.PushBack(&syncerState);
+        }
         if (result.GetStatus() != NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK) {
             YDB_LOG_ERROR("UpdateBridgeGroupInfo has unexpectedly failed",
                 {"marker", "BSCBR08"},
                 {"result", result});
-            return UpdateStaticGroupBridgeGroupInfo(groupId, generation, std::move(bridgeGroupInfo), targetGroupId);
-        }
-        if (const auto it = TargetGroupToSyncerState.find(targetGroupId); it != TargetGroupToSyncerState.end()) {
-            TSyncerState& syncerState = it->second;
-            Y_ABORT_UNLESS(syncerState.InCommit);
-            syncerState.InCommit = false;
-            if (!syncerState.NodeIds) {
-                SyncersRequiringAction.PushBack(&syncerState);
-            }
+            // Another pile may have advanced the group generation. Retry with the current configuration.
+            ProcessSyncers();
         }
     });
 }
@@ -520,7 +525,7 @@ void TBlobStorageController::CheckSyncerDisconnectedNodes() {
                 const auto& [nodeId, syncerState] = *jt;
                 const size_t numErased = syncerState->NodeIds.erase(nodeId);
                 Y_ABORT_UNLESS(numErased == 1);
-                if (!syncerState->NodeIds && !syncerState->InCommit) {
+                if (!syncerState->NodeIds && !syncerState->CommitId) {
                     SyncersRequiringAction.PushBack(syncerState);
                 }
             }
@@ -540,8 +545,8 @@ void TBlobStorageController::ProcessSyncers(THashSet<TNodeId> nodesToUpdate) {
     for (auto it = SyncersRequiringAction.begin(); it != SyncersRequiringAction.end(); ) {
         TSyncerState& syncerState = *it++;
 
-        if (syncerState.InCommit || syncerState.NodeIds) { // can't happen
-            Y_FAIL_S("InCommit# " << syncerState.InCommit
+        if (syncerState.CommitId || syncerState.NodeIds) { // can't happen
+            Y_FAIL_S("CommitId# " << syncerState.CommitId
                 << " NodeIds# " << FormatList(syncerState.NodeIds | std::views::keys));
         }
 

@@ -2,6 +2,9 @@
 
 #include <ydb/core/base/events.h>
 
+#include <util/generic/ylimits.h>
+#include <util/generic/utility.h>
+
 namespace NKikimr::NMemory {
 
 enum class EMemoryConsumerKind {
@@ -23,7 +26,24 @@ struct TConsumerReport {
     ui64 Used = 0;
     ui64 Demand = 0; // total desired footprint, invariant: Demand >= Used
     ui64 Reclaimable = 0; // releasable asynchronously on request, invariant: Reclaimable <= Used
+    ui64 MetadataBytes = 0; // part of Used that occupies the active-pages reservation
+    // This share of the effective limit is reserved for MetadataBytes first, then Reclaimable.
+    ui32 ActivePagesReservationPercent = 0;
+    ui64 LimitCap = Max<ui64>(); // configured upper bound the consumer applies to a delivered limit
+    ui64 InFlightReadBytes = 0; // pending page bodies included in Used
 };
+
+inline ui64 GetActivePagesReservationBytes(ui64 limit, ui32 percent) noexcept {
+    if (limit == Max<ui64>()) {
+        return limit;
+    }
+    const ui64 head = limit / 100;
+    const ui64 tail = (limit % 100) * percent / 100;
+    if (percent > 100 && head > (Max<ui64>() - tail) / percent) {
+        return Max<ui64>();
+    }
+    return head * percent + tail;
+}
 
 struct IMemoryConsumer : public TThrRefBase {
     virtual void SetReport(TConsumerReport report) = 0;
@@ -53,9 +73,11 @@ static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_MEMORY), "expected EvEnd <
 
 struct TEvConsumerRegister : public TEventLocal<TEvConsumerRegister, EvConsumerRegister> {
     const EMemoryConsumerKind Kind;
+    const bool DemandOnly;
 
-    TEvConsumerRegister(EMemoryConsumerKind kind)
+    TEvConsumerRegister(EMemoryConsumerKind kind, bool demandOnly = false)
         : Kind(kind)
+        , DemandOnly(demandOnly)
     {}
 };
 
@@ -63,8 +85,11 @@ struct TEvConsumerRegister : public TEventLocal<TEvConsumerRegister, EvConsumerR
 struct TEvConsumerUnregister : public TEventLocal<TEvConsumerUnregister, EvConsumerUnregister> {
     const EMemoryConsumerKind Kind;
 
-    TEvConsumerUnregister(EMemoryConsumerKind kind)
+    const bool RetainUntilUnused;
+
+    TEvConsumerUnregister(EMemoryConsumerKind kind, bool retainUntilUnused = false)
         : Kind(kind)
+        , RetainUntilUnused(retainUntilUnused)
     {}
 };
 

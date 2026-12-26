@@ -5,18 +5,25 @@
 #include <util/system/types.h>
 #include <util/system/compiler.h>
 #include <util/generic/array_ref.h>
+#include <util/generic/ptr.h>
 
 #include <atomic>
+
+class TBackTracingOwner;
 
 namespace NActors {
 
     class TSharedData {
+        friend class ::TBackTracingOwner;
+
     public:
         class IOwner {
         public:
             virtual ~IOwner() = default;
 
             virtual void Deallocate(char*) noexcept = 0;
+            // Requested allocation size, including the owner's headers
+            virtual size_t GetAllocationSize(const char* data) const noexcept = 0;
         };
 
         struct TPrivateHeader {
@@ -28,7 +35,7 @@ namespace NActors {
 
         struct THeader {
             std::atomic<size_t> RefCount;
-            IOwner* Owner;
+            std::atomic<IOwner*> Owner;
 
             explicit THeader(IOwner* owner)
                 : RefCount{ 1 }
@@ -102,6 +109,10 @@ namespace NActors {
         Y_FORCE_INLINE const char* end() const { return Data_ + Size_; }
 
         Y_FORCE_INLINE size_t size() const { return Size_; }
+
+        size_t GetAllocationSize() const noexcept {
+            return AllocationSize(Data_);
+        }
 
         /**
          * Trims data to the specified size
@@ -213,7 +224,7 @@ namespace NActors {
             if (Data_) {
                 auto* header = Header();
                 if (1 == header->RefCount.fetch_sub(1, std::memory_order_acq_rel)) {
-                    if (auto* owner = header->Owner) {
+                    if (auto* owner = header->Owner.load(std::memory_order_acquire)) {
                         owner->Deallocate(Data_);
                     } else {
                         Deallocate(Data_);
@@ -225,6 +236,7 @@ namespace NActors {
     private:
         static char* Allocate(size_t size);
         static void Deallocate(char* data) noexcept;
+        static size_t AllocationSize(const char* data) noexcept;
 
     private:
         char* Data_;

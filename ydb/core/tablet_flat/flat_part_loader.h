@@ -17,6 +17,7 @@ namespace NTable {
     class TLoader {
     public:
         enum class EStage : ui8 {
+            Root,
             Meta,
             PartView,
             Slice,
@@ -30,9 +31,10 @@ namespace NTable {
         struct TFetch : TMoveOnly {
             TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
             TVector<TPageLocation> Pages;
+            TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>> MetadataCollections;
 
             explicit operator bool() const {
-                return bool(Pages);
+                return !Pages.empty() || !MetadataCollections.empty();
             }
         };
 
@@ -69,7 +71,7 @@ namespace NTable {
                     if (auto cachedPage = PageCollection->FindPage(location.Offset); cachedPage) {
                         if (auto sharedPageRef = cachedPage->SharedBody; sharedPageRef && sharedPageRef.Use()) {
                             // Save page in case it's evicted on the next iteration
-                            AddSavedPage(location.Offset, std::move(sharedPageRef));
+                            SavePage(location.Offset, location.Type, std::move(sharedPageRef));
                             savedPage = SavedPages.find(location.Offset);
                         }
                     }
@@ -82,6 +84,11 @@ namespace NTable {
                     Y_DEBUG_ABORT_UNLESS(inserted || *it == location);
                     return nullptr;
                 }
+            }
+
+            void ReleaseGlobs(TPageOffset offset) {
+                SavedPages.erase(offset);
+                GlobsPageRef.Drop();
             }
 
             void EnsureNoNeedPages() const
@@ -110,8 +117,12 @@ namespace NTable {
                 EPage pageType = it->Type;
                 NeedPages.erase(it);
 
-                bool sticky = NeedIn(pageType) || pageType == EPage::FlatIndex;
-                AddSavedPage(loaded.Offset, loaded.Page);
+                if (pageType == EPage::Globs) {
+                    SavePage(loaded.Offset, pageType, std::move(loaded.Page));
+                    return;
+                }
+                const bool sticky = NeedIn(pageType) || pageType == EPage::FlatIndex;
+                SavePage(loaded.Offset, pageType, loaded.Page);
                 if (sticky) {
                     PageCollection->AddStickyPage(loaded.Offset, loaded.Size, std::move(loaded.Page));
                 } else {
@@ -120,10 +131,13 @@ namespace NTable {
             }
 
         private:
-            void AddSavedPage(TPageOffset offset, NSharedCache::TSharedPageRef page)
-            {
+            void SavePage(TPageOffset offset, EPage type, NSharedCache::TSharedPageRef page) {
                 SavedPages[offset] = NSharedCache::TPinnedPageRef(page).GetData();
-                SavedPagesRefs.emplace_back(std::move(page));
+                if (type == EPage::Globs) {
+                    GlobsPageRef = std::move(page);
+                } else {
+                    SavedPagesRefs.emplace_back(std::move(page));
+                }
             }
 
             struct TPageLocationByOffsetEq {
@@ -136,6 +150,7 @@ namespace NTable {
             TIntrusivePtr<TPageCollection> PageCollection;
             THashMap<TPageOffset, TSharedData> SavedPages;
             TVector<NSharedCache::TSharedPageRef> SavedPagesRefs;
+            NSharedCache::TSharedPageRef GlobsPageRef;
             // Dedup by offset — keep Size/Type for the fetch request
             THashSet<TPageLocation, NPage::TPageLocationByOffsetHash, TPageLocationByOffsetEq> NeedPages;
         };
@@ -150,7 +165,10 @@ namespace NTable {
             bool PreloadData = false;
         };
 
-        TLoader(TPartComponents components, TVector<TIntrusivePtr<TPageCollection>> prebuiltPageCollections = {});
+        TLoader(
+            TPartComponents components,
+            TVector<TIntrusivePtr<TPageCollection>> prebuiltPageCollections = {},
+            bool shareMetadata = false);
         ~TLoader();
 
         TFetch Run(TRunOptions options)
@@ -159,7 +177,16 @@ namespace NTable {
                 TFetch fetch;
 
                 switch (Stage) {
+                    case EStage::Root:
+                        if (auto metadata = ShareMetadata(0, 1)) {
+                            return metadata;
+                        }
+                        StageParseRoot();
+                        break;
                     case EStage::Meta:
+                        if (auto metadata = ShareMetadata(1, PageCollections.size())) {
+                            return metadata;
+                        }
                         StageParseMeta();
                         break;
                     case EStage::PartView:
@@ -190,6 +217,7 @@ namespace NTable {
             return { };
         }
 
+        void Save(NSharedCache::TEvResult& result);
         void Save(TVector<NSharedCache::TEvResult::TLoaded>&& pages);
 
         constexpr static bool NeedIn(EPage page) noexcept
@@ -214,10 +242,12 @@ namespace NTable {
         static TEpoch GrabEpoch(const TPartComponents &pc)
         {
             Y_ENSURE(pc.PageCollectionComponents, "PartComponents should have at least one pageCollectionComponent");
-            Y_ENSURE(pc.PageCollectionComponents[0].RawMeta, "PartComponents should have raw meta data");
+            Y_ENSURE(
+                pc.PageCollectionComponents[0].GetRawMeta(),
+                "PartComponents should have raw meta data");
 
             const auto &comp = pc.PageCollectionComponents[0];
-            NPageCollection::TMeta meta(TSharedData(comp.RawMeta), comp.LargeGlobId.Group);
+            NPageCollection::TMeta meta(comp.GetRawMeta(), comp.LargeGlobId.Group);
 
             for (ui32 page = meta.TotalPages(); page--;) {
                 if (meta.GetPageType(page) == ui32(EPage::Schem2)
@@ -263,6 +293,9 @@ namespace NTable {
             Y_ENSURE(Root.HasEpoch(), "TPart meta has no epoch info");
         }
 
+        void PrepareCollection(ui32 slot, bool outer);
+        TFetch ShareMetadata(ui32 begin, ui32 end);
+        void StageParseRoot();
         void StageParseMeta();
         TFetch StageCreatePartView(bool preloadIndex);
         TFetch StageSliceBounds();
@@ -276,7 +309,17 @@ namespace NTable {
         const TString Opaque;
         const TVector<TString> Deltas;
         const TEpoch Epoch;
-        EStage Stage = EStage::Meta;
+        const bool ShareMetadataEnabled;
+        EStage Stage = EStage::Root;
+
+        struct TMetadataLookup {
+            ui32 Slot;
+            TIntrusiveConstPtr<NPageCollection::IPageCollection> Candidate;
+        };
+
+        TVector<TMetadataLookup> MetadataLookups;
+        TIntrusiveConstPtr<NPage::TExtBlobs> Blobs;
+        TIntrusiveConstPtr<NPage::TExtBlobs> BlobsRequest;
         bool Rooted = false; /* Has full topology metablob */
         TPageId SchemeId = Max<TPageId>();
         TPageId GlobsId = Max<TPageId>();

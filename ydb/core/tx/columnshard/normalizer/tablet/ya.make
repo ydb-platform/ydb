@@ -5,6 +5,7 @@ SRCS(
     GLOBAL broken_txs.cpp
     GLOBAL clean_orphaned_operations.cpp
     GLOBAL clean_stale_backup_transactions.cpp
+    GLOBAL reset_subdomain_space_reasons.cpp
 )
 
 PEERDIR(

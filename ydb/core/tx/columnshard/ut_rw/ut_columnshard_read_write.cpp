@@ -11,6 +11,7 @@
 #include <ydb/core/tx/columnshard/blobs_action/transaction/tx_write_index.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
+#include <ydb/core/tx/columnshard/columnshard_schema.h>
 #include <ydb/core/tx/columnshard/data_accessor/abstract/collector.h>
 #include <ydb/core/tx/columnshard/engines/changes/cleanup_portions.h>
 #include <ydb/core/tx/columnshard/engines/changes/compaction.h>
@@ -3129,6 +3130,101 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
     Y_UNIT_TEST(ShutdownWithWriteInFlightWhileOverloaded) {
         TestTableDescription table;
         TestShutdownWithWriteInFlightWhileOverloaded(table);
+    }
+
+    Y_UNIT_TEST(DatabaseSpaceErrors) {
+        using TResult = NKikimrDataEvents::TEvWriteResult;
+        using TModification = NEvWrite::EModificationType;
+        constexpr ui32 quotaCode = NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED;
+        constexpr ui32 storageCode = NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED;
+
+        TTestBasicRuntime runtime;
+        TTester::Setup(runtime);
+        auto controller = NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>();
+        auto sender = runtime.AllocateEdgeActor();
+        constexpr ui64 tableId = 1;
+        const std::vector<NArrow::NTest::TTestColumn> schema = { NArrow::NTest::TTestColumn("key", TTypeInfo(NTypeIds::Uint64)) };
+        Y_UNUSED(PrepareTablet(runtime, tableId, schema));
+        const auto data = MakeTestBlob({ 0, 10 }, schema);
+        ui64 writeId = 0;
+        const auto write = [&](TModification type = TModification::Upsert) {
+            UNIT_ASSERT(WriteData(runtime, sender, ++writeId, tableId, data, schema, false, nullptr, type, 0));
+            const auto response = runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(sender, TDuration::Seconds(5));
+            UNIT_ASSERT(response);
+            return response->Get()->Record;
+        };
+        const auto notify = [&](bool quota, bool storage, bool separate) {
+            auto description = MakeIntrusive<NSchemeCache::TDescribeResult>();
+            auto* state = description->MutablePathDescription()->MutableDomainDescription()->MutableDomainState();
+            if (quota) {
+                state->SetDiskQuotaExceeded(true);
+            }
+            if (storage) {
+                state->SetStorageSpaceExhausted(true);
+            }
+            if (separate) {
+                state->SetSeparateStorageSpaceErrors(true);
+            }
+            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender,
+                new TEvTxProxySchemeCache::TEvWatchNotifyUpdated(0, "/dc-1", TPathId(TTester::FAKE_SCHEMESHARD_TABLET_ID, 1), description));
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        };
+        const auto checkGenericBlock = [&] {
+            const auto result = write();
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), TResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
+            UNIT_ASSERT_VALUES_EQUAL(result.IssuesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(result.GetIssues(0).issue_code(), quotaCode);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues(0).message(), "Database is out of disk space");
+        };
+        const auto rebootAfterRollback = [&] {
+            // An older binary can keep the write block set while the causes change.
+            const auto key = static_cast<ui32>(NColumnShard::Schema::EValueIds::LastNormalizerSequentialId);
+            const auto previous = static_cast<ui64>(NOlap::ENormalizerSequentialId::PrepareDeferredPortionLoading);
+            UpdateLocalDbTableRow(runtime, TTestTxConfig::TxTablet0, "Value", TStringBuilder() << "'('('Id (Uint32 '" << key << ")))",
+                TStringBuilder() << "'('('Digit (Uint64 '" << previous << ")))");
+            RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
+        };
+
+        notify(true, true, false);
+        RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
+        checkGenericBlock();
+
+        notify(false, true, true);
+        RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
+        const auto storage = write();
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetStatus(), TResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED);
+        UNIT_ASSERT_VALUES_EQUAL(storage.IssuesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetIssues(0).issue_code(), storageCode);
+        UNIT_ASSERT_STRING_CONTAINS(storage.GetIssues(0).message(), "Database storage space exhausted");
+
+        notify(true, true, true);
+        RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
+        const auto both = write();
+        UNIT_ASSERT_VALUES_EQUAL(both.GetStatus(), TResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
+        UNIT_ASSERT_VALUES_EQUAL(both.IssuesSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(both.GetIssues(0).issue_code(), quotaCode);
+        UNIT_ASSERT_VALUES_EQUAL(both.GetIssues(1).issue_code(), storageCode);
+        UNIT_ASSERT_VALUES_EQUAL(write(TModification::Delete).GetStatus(), TResult::STATUS_COMPLETED);
+
+        notify(true, false, false);
+        RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
+        const auto quota = write();
+        UNIT_ASSERT_VALUES_EQUAL(quota.GetStatus(), TResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
+        UNIT_ASSERT_VALUES_EQUAL(quota.IssuesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(quota.GetIssues(0).issue_code(), quotaCode);
+        UNIT_ASSERT_STRING_CONTAINS(quota.GetIssues(0).message(), "Database disk space quota exceeded");
+
+        rebootAfterRollback();
+        checkGenericBlock();
+
+        notify(false, true, true);
+        UNIT_ASSERT_VALUES_EQUAL(write().GetStatus(), TResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED);
+
+        rebootAfterRollback();
+        checkGenericBlock();
+
+        notify(false, false, false);
+        UNIT_ASSERT_VALUES_EQUAL(write().GetStatus(), TResult::STATUS_COMPLETED);
     }
 
     // A shard with one standalone table on the given planner; the test sends the schemeshard's TEvCompactTable requests

@@ -15,7 +15,10 @@ class TSpaceWatcher: public TActorBootstrapped<TSpaceWatcher> {
     NActors::TActorId FindSubDomainPathIdActor;
     std::optional<NKikimr::TLocalPathId> SubDomainPathId;
     std::optional<NKikimr::TLocalPathId> WatchingSubDomainPathId;
+    // A combined report blocks writes without confirming either cause.
     bool SubDomainOutOfSpace = false;
+    bool SubDomainDiskQuotaExceeded = false;
+    bool SubDomainStorageSpaceExhausted = false;
     bool SubDomainSmallBlobsQuotaExceeded = false;
 
 public:
@@ -34,6 +37,14 @@ public:
 
     bool IsSubDomainOutOfSpace() const {
         return SubDomainOutOfSpace;
+    }
+
+    bool IsSubDomainDiskQuotaExceeded() const {
+        return SubDomainDiskQuotaExceeded;
+    }
+
+    bool IsSubDomainStorageSpaceExhausted() const {
+        return SubDomainStorageSpaceExhausted;
     }
 
     bool IsSubDomainSmallBlobsQuotaExceeded() const {

@@ -795,7 +795,12 @@ TString TTxMonitoring::RenderMainPage() {
     html << "<b>LastCompletedTxId :</b> " << lastCompletedTx.GetTxId() << "<br />";
     html << "<b>LastNormalizerSequentialId :</b> " << Self->NormalizerController.GetLastSavedNormalizerId() << "<br />";
     html << "<b>SubDomainLocalPathId :</b> " << Self->SpaceWatcher->SubDomainPathId.value_or(0) << "<br />";
-    html << "<b>SubDomainOutOfSpace :</b> " << Self->SpaceWatcher->SubDomainOutOfSpace << "<br />";
+    html << "<b>SubDomainOutOfSpace :</b> " << Self->SpaceWatcher->IsSubDomainOutOfSpace() << "<br />";
+    if (!Self->SpaceWatcher->IsSubDomainOutOfSpace() || Self->SpaceWatcher->IsSubDomainDiskQuotaExceeded() ||
+        Self->SpaceWatcher->IsSubDomainStorageSpaceExhausted()) {
+        html << "<b>SubDomainDiskQuotaExceeded :</b> " << Self->SpaceWatcher->IsSubDomainDiskQuotaExceeded() << "<br />";
+        html << "<b>SubDomainStorageSpaceExhausted :</b> " << Self->SpaceWatcher->IsSubDomainStorageSpaceExhausted() << "<br />";
+    }
     html << "<b>SubDomainSmallBlobsQuotaExceeded :</b> " << Self->SpaceWatcher->SubDomainSmallBlobsQuotaExceeded << "<br />";
     html << "<h3>Tables Manager</h3>";
     html << "<h4>Status</h4>";

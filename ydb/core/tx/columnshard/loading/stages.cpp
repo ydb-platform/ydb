@@ -137,17 +137,21 @@ bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
         return false;
     }
 
-    ui64 outOfSpace = 0;
-    if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::SubDomainOutOfSpace, outOfSpace)) {
+    const auto loadFlag = [&db](Schema::EValueIds key, bool& flag) {
+        ui64 value = 0;
+        if (!Schema::GetSpecialValueOpt(db, key, value)) {
+            return false;
+        }
+        flag = value != 0;
+        return true;
+    };
+    auto& watcher = *Self->SpaceWatcher;
+    if (!loadFlag(Schema::EValueIds::SubDomainOutOfSpace, watcher.SubDomainOutOfSpace) ||
+        !loadFlag(Schema::EValueIds::SubDomainDiskQuotaExceeded, watcher.SubDomainDiskQuotaExceeded) ||
+        !loadFlag(Schema::EValueIds::SubDomainStorageSpaceExhausted, watcher.SubDomainStorageSpaceExhausted) ||
+        !loadFlag(Schema::EValueIds::SubDomainSmallBlobsQuotaExceeded, watcher.SubDomainSmallBlobsQuotaExceeded)) {
         return false;
     }
-    Self->SpaceWatcher->SubDomainOutOfSpace = outOfSpace;
-
-    ui64 smallBlobsQuotaExceeded = 0;
-    if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::SubDomainSmallBlobsQuotaExceeded, smallBlobsQuotaExceeded)) {
-        return false;
-    }
-    Self->SpaceWatcher->SubDomainSmallBlobsQuotaExceeded = smallBlobsQuotaExceeded;
 
     {
         ui64 lastCompletedStep = 0;

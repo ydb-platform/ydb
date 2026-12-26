@@ -416,6 +416,7 @@ class FollowupTest(ReplicationCase):
         active, disconnected, _ = h.instances
         self.assertTrue((await active.admin_update([("pile3", PROMOTED)])).ok)
         await wait_until(lambda: h.gens() == [2, 2, 2])
+        self.assertEqual([(f["kind"], f["pile"]) for f in disconnected.pending_followups()], [("promote", "pile3")])
         self.assertTrue((await active.admin_update([("pile2", DISC)])).ok)
         await wait_until(lambda: h.gens() == [3, 3, 3])
         self.assertEqual(disconnected.state.stored(1), D)

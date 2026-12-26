@@ -1,6 +1,7 @@
-#include <ydb/core/kqp/common/compilation/events.h>
-#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/cms/console/events/console.h>
+#include <ydb/core/kqp/common/compilation/events.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/tracing/test_util/kqp_trace_test_helpers.h>
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
 #include <ydb/core/kqp/tracing/kqp_execution_rendering.h>
@@ -15,6 +16,7 @@
 #include <ydb/core/grpc_services/cancelation/cancelation_event.h>
 #include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/core/testlib/test_client.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -976,7 +978,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         const auto responses = runtime.AddObserver<NKqp::TEvKqp::TEvCompileResponse>([&](auto& ev) {
             if (ev->Get()->Stats.GenericPlanHit) {
                 UNIT_ASSERT(!ev->Get()->Stats.FromCache);
-                UNIT_ASSERT(!ev->Get()->CheckTableVersions);
+                UNIT_ASSERT(!ev->Get()->Reuse.CheckDependencies);
                 cacheRecipients.insert(ev->Recipient);
             }
         });
@@ -1547,6 +1549,55 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                 }
             }
         }
+    }
+
+    Y_UNIT_TEST(RetriedPrepareDoesNotJoinCompilationTrace) {
+        using namespace NKqp;
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableCompileCacheV2(true);
+        auto [runtime, server, sender] = CreateServer(1, config);
+        auto* uploader = RegisterUploader(runtime);
+        const auto service = runtime.GetLocalServiceId(MakeKqpCompileServiceID(runtime.GetNodeId()));
+        const auto waiter = runtime.AllocateEdgeActor();
+        const TString sql = "SELECT 42 AS retried_prepare;";
+        auto send = [&](TActorId client, bool prepare) {
+            TIntrusiveConstPtr<NACLib::TUserToken> token = new NACLib::TUserToken("root@builtin", {});
+            auto guc = std::make_shared<TGUCSettings>();
+            TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
+                sql, TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_DML), nullptr, *guc);
+            auto* request = NActors::NewEvent<TEvKqp::TEvCompileRequest>(token, "", Nothing(), std::move(query), true, prepare,
+                TInstant::Max(), nullptr, guc, Nothing(), std::make_shared<std::atomic<bool>>(true),
+                MakeIntrusive<TUserRequestContext>("trace", "/Root", "trace"));
+            runtime.Send(IEventHandle::Create(service, client, request, 0, 0, nullptr, NWilson::TTraceId::NewTraceId(15, 4095)));
+        };
+        NActors::TBlockEvents<TEvKqp::TEvCompileResponse> blocked(runtime, [&](const auto& ev) {
+            return ev->Recipient == service && ev->Get()->CompileResult->Query && ev->Get()->CompileResult->Query->Text() == sql;
+        });
+        send(sender, false);
+        runtime.WaitFor("first compilation", [&] { return !blocked.empty(); }, TDuration::Seconds(30));
+        send(waiter, true);
+
+        // The first result cannot be published, so the waiting PREPARE needs its own compiler.
+        auto notification = NActors::MakeEventUnique<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        auto* settings = notification->Record.MutableConfig()->MutableTableServiceConfig();
+        auto* rm = settings->MutableResourceManager();
+        rm->SetMkqlHeavyProgramMemoryLimit(rm->GetMkqlHeavyProgramMemoryLimit() + 1);
+        runtime.Send(IEventHandle::Create(service, sender, notification.release()));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(sender, TDuration::Seconds(30)));
+        blocked.Stop().Unblock();
+        auto response = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(waiter, TDuration::Seconds(30));
+        UNIT_ASSERT(response && response->Get()->Reuse.Revision);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->CompileResult->Status, Ydb::StatusIds::SUCCESS);
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        size_t requests = 0;
+        for (const auto& span : uploader->Spans) {
+            if (span.name() == "Get query plan") {
+                ++requests;
+                UNIT_ASSERT(!FindAttribute(span, "ydb.trace.coverage"));
+                UNIT_ASSERT_VALUES_EQUAL(span.links_size(), 0);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(requests, 2);
     }
 
     Y_UNIT_TEST(ForwardingAndEarlyRejection) {

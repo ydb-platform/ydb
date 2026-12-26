@@ -46,11 +46,16 @@ inline TString GetQueryTextForLog(const TString& queryText) {
     return EscapeC(NKikimr::ProtectQueryForLoggingIfSensitive(queryText));
 }
 
-// Picks the optimizer for one compilation. NewRBORolloutRatio applies only when EnableNewRBO is set.
-bool ShouldUseNewRBO(const NKikimrConfig::TTableServiceConfig& config, const TKqpQueryId& queryId) {
+// Picks the optimizer for one compilation. NewRBORolloutRatio applies only when EnableNewRBO is set,
+// and not to a restore of a pre-CBO graph: only the new RBO produces one, and the YQL optimizer would
+// replace it with a plan for good.
+bool ShouldUseNewRBO(const NKikimrConfig::TTableServiceConfig& config, const TKqpQueryId& queryId, bool resumesGraph) {
     // ANALYZE scans use UDAF factories unsupported by new RBO.
     if (!config.GetEnableNewRBO() || queryId.Settings().IsAnalyze) {
         return false;
+    }
+    if (resumesGraph) {
+        return true;
     }
 
     const double ratio = config.GetNewRBORolloutRatio();
@@ -119,8 +124,9 @@ public:
         , TempTablesState(std::move(tempTablesState))
         , CollectFullDiagnostics(collectFullDiagnostics)
         , CompileAction(compileAction)
-        // Drawn once per actor: fallback retries rebuild the config from this value.
-        , EnableNewRBO(ShouldUseNewRBO(tableServiceConfig, queryId))
+        // Drawn once per actor: fallback retries rebuild the config from this value. Reads the input before
+        // OptimizerInput takes it.
+        , EnableNewRBO(ShouldUseNewRBO(tableServiceConfig, queryId, bool(optimizerInput.PreCboGraph)))
         // Detailed fallback policies require a retry with the legacy optimizer.
         , EnableFallbackToYqlOptimizer(tableServiceConfig.GetEnableFallbackToYqlOptimizer()
             || tableServiceConfig.GetEnableFallbackOnDML()
@@ -589,9 +595,11 @@ private:
             KqpCompileResult->ReplayMessageUserView = std::move(*ReplayMessageUserView);
         }
         auto responseEv = NActors::MakeEventUnique<TEvKqp::TEvCompileResponse>(KqpCompileResult);
-        responseEv->PreCboSnapshot = std::move(preCboSnapshot);
-
         responseEv->CacheOutput = std::move(cacheOutput);
+        if (preCboSnapshot) {
+            // A graph this compilation built wins over the one the optimizer resumed from.
+            responseEv->CacheOutput.PreCboGraph = std::make_shared<TPreCboGraph>(std::move(*preCboSnapshot));
+        }
         responseEv->CacheOutput.ShouldInvalidateInputGraph |= InputGraphRejectedOnFailure;
         if (GenericPlan && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS) {
             responseEv->CapturedGenericPlan = std::move(GenericPlanResult.Captured);

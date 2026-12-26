@@ -550,7 +550,9 @@ Y_UNIT_TEST_SUITE(KqpRboSnapshot) {
             if (ev->Recipient == compileService && result.Query && result.Query->Text() == query) {
                 receivedPreparedQuery = bool(result.PreparedQuery);
                 usedNewRbo = result.UsedNewRbo;
-                snapshotBytes = response.PreCboSnapshot;
+                if (response.CacheOutput.PreCboGraph) {
+                    snapshotBytes = response.CacheOutput.PreCboGraph->Serialized;
+                }
             }
         });
 

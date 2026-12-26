@@ -240,7 +240,7 @@ public:
             TIntrusivePtr<NACLib::TUserContext> userCtx)
         : Owner(owner)
         , QueryCache(std::move(queryCache))
-        , CountPlanUsageInSession(!QueryCache->CountsAccesses())
+        , CompileCacheV2(QueryCache->CountsAccesses())
         , SessionId(sessionId)
         , ResourceManager_(std::move(resourceManager))
         , CaFactory_(std::move(caFactory))
@@ -944,23 +944,9 @@ public:
 
         auto query = BuildQueryId(txCtx);
 
-        // quick path
-        if (QueryState->TryGetFromCache(*QueryCache, query, Counters, SelfId(), QuickPathWarmupAttribution()) && !QueryState->CompileResult->NeedToSplit) {
-            LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << QueryState->CompileResult->Status);
-
-            if (CountPlanUsageInSession) {
-                QueryState->CompileResult->IncUsage();
-            }
-            // even if we have successfully compilation result, it doesn't mean anything
-            // in terms of current schema version of the table if response of compilation is from the cache.
-            // because of that, we are forcing to run schema version check
-            if (QueryState->NeedCheckTableVersions()) {
-                auto ev = QueryState->BuildNavigateKeySet();
-                Send(MakeSchemeCacheID(), ev.release(), 0, 0, QueryState->KqpSessionSpan.GetTraceId());
-                return;
-            }
-
-            OnSuccessCompileRequest();
+        if (QueryState->TryGetFromCache(*QueryCache, query, Counters, SelfId(), QuickPathWarmupAttribution())
+            && !QueryState->CompileResult->NeedToSplit) {
+            AcceptCompiledPlan();
             return;
         }
 
@@ -1016,7 +1002,8 @@ public:
             if (QueryState->PreparedQuery->HasUnsafeTruncate()) {
                 // Recompiling under the old UID could let a prepared truncate wipe a replacement
                 // table. Retire that UID and perform a fresh lookup by text or prepared ID.
-                QueryCache->EraseIfCurrent(QueryState->CompileResult->Uid, QueryState->PublishedEntry);
+                QueryCache->EraseIfCurrent(QueryState->CompileResult->Uid,
+                    QueryState->Reuse.InvalidationToken(QueryState->CompileResult));
                 QueryState->TableVersions.clear();
                 CompileQuery();
                 return;
@@ -1066,12 +1053,17 @@ public:
             return;
         }
 
-        if (CountPlanUsageInSession) {
+        AcceptCompiledPlan();
+    }
+
+    // Both the session fast path and the compile service can return a plan whose metadata
+    // was loaded before this request. Validate its table and view dependencies once here.
+    void AcceptCompiledPlan() {
+        if (!CompileCacheV2) {
             QueryState->CompileResult->IncUsage();
         }
         LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << QueryState->CompileResult->Status);
-        if (ev->Get()->CheckTableVersions || QueryState->NeedCheckTableVersions()) {
-            auto ev = QueryState->BuildNavigateKeySet();
+        if (auto ev = QueryState->BuildNavigateKeySet(CompileCacheV2)) {
             Send(MakeSchemeCacheID(), ev.release(), 0, 0, QueryState->KqpSessionSpan.GetTraceId());
             return;
         }
@@ -2786,7 +2778,7 @@ public:
     void InvalidateQuery() {
         if (QueryState->CompileResult) {
             auto invalidateEv = NActors::MakeEventUnique<TEvKqp::TEvCompileInvalidateRequest>(
-                QueryState->CompileResult->Uid, QueryState->PublishedEntry, Settings.DbCounters);
+                QueryState->CompileResult->Uid, QueryState->Reuse.InvalidationToken(QueryState->CompileResult), Settings.DbCounters);
             invalidateEv->GenericPlan = QueryState->CompileResult->GenericPlan;
 
             Send(MakeKqpCompileServiceID(SelfId().NodeId()), invalidateEv.release());
@@ -3629,7 +3621,9 @@ public:
                 break;
 
             case NKikimrKqp::QUERY_ACTION_EXECUTE:
-                replyQueryParameters = replyQueryId = QueryState->GetQueryKeepInCache();
+                // V2 returns only the UID it actually obtained at lookup or publication.
+                replyQueryParameters = replyQueryId = QueryState->GetQueryKeepInCache()
+                    && (!CompileCacheV2 || QueryState->Reuse.Revision);
                 break;
 
             case NKikimrKqp::QUERY_ACTION_PARSE:
@@ -4704,7 +4698,7 @@ private:
 private:
     TActorId Owner;
     TKqpQueryCachePtr QueryCache;
-    const bool CountPlanUsageInSession;
+    const bool CompileCacheV2;
     TString SessionId;
 
     std::shared_ptr<NKikimr::NKqp::NRm::IKqpResourceManager> ResourceManager_;

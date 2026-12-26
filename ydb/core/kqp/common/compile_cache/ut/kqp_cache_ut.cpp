@@ -114,6 +114,16 @@ Y_UNIT_TEST_SUITE(KqpCache) {
         cache.Clear();
         UNIT_ASSERT_VALUES_EQUAL(cache.EraseExpired(), 1); // Only key 4 expired before the clear.
         UNIT_ASSERT_VALUES_EQUAL(cache.EraseExpired(), 0);
+
+        // New limits apply at once: the capacity retires the least recent entries, the TTL every stored one.
+        TCache limited(3, TDuration::Zero());
+        for (int key : {1, 2, 3}) {
+            limited.Insert(key, Sized(1));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(limited.SetLimits(1, TDuration::Seconds(10)), 2);
+        UNIT_ASSERT(!limited.Has(1) && !limited.Has(2) && limited.Has(3));
+        TCache::Clock += TDuration::Seconds(10);
+        UNIT_ASSERT(!limited.Has(3));
     }
 
     Y_UNIT_TEST(ExpiryWithOutOfOrderTimestamps) {

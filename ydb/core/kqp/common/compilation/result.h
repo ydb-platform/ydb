@@ -1,5 +1,6 @@
 #pragma once
 #include <memory>
+#include <variant>
 #include <library/cpp/json/json_value.h>
 #include <util/datetime/base.h>
 #include <util/digest/multi.h>
@@ -45,6 +46,9 @@ struct TKqpCompileResult {
 
     void SerializeTo(NKikimrKqp::TCompileCacheQueryInfo* to, std::optional<ui64> lastAccessedAt = std::nullopt) const;
 
+    // Store a typed compilation under the canonical query without changing its UID.
+    std::shared_ptr<TKqpCompileResult> CopyWithQuery(TKqpQueryId query) const;
+
     Ydb::StatusIds::StatusCode Status;
     NYql::TIssues Issues;
 
@@ -68,6 +72,39 @@ struct TKqpCompileResult {
     TMaybe<NJson::TJsonValue> CompileMeta; // consist of parameters of query
 };
 
+// Assigned under the V2 cache lock on each publication. Zero means no publication.
+struct TQueryCacheRevision {
+    ui64 Value = 0;
+
+    explicit operator bool() const { return Value != 0; }
+    bool operator==(const TQueryCacheRevision&) const = default;
+};
+
+// V1 invalidates by plan identity. V2 can also invalidate a graph without owning its plan.
+using TQueryCacheEntryToken = std::variant<TQueryCacheRevision, std::weak_ptr<const TKqpCompileResult>>;
+
+// A UID can resolve to query text even when the plan itself is private.
+struct TPlanReuse {
+    TQueryCacheRevision Revision;
+    bool IsPlanOrigin = false;
+    bool CheckDependencies = false;
+
+    TQueryCacheRevision PlanOrigin() const {
+        return IsPlanOrigin ? Revision : TQueryCacheRevision{};
+    }
+
+    TQueryCacheEntryToken InvalidationToken(const TKqpCompileResult::TConstPtr& plan) const {
+        if (IsPlanOrigin && !Revision) {
+            return std::weak_ptr<const TKqpCompileResult>(plan);
+        }
+        return PlanOrigin();
+    }
+
+    static TPlanReuse Cached(TQueryCacheRevision revision) {
+        return {.Revision = revision, .IsPlanOrigin = true, .CheckDependencies = true};
+    }
+};
+
 void SerializeCompileCacheQuery(NKikimrKqp::TCompileCacheQueryInfo* to, const TString& uid,
     const TKqpQueryId* query, TInstant compiledAt, TDuration duration, const NYql::TIssues& issues,
     const TMaybe<NJson::TJsonValue>& meta, ui64 accesses, std::optional<ui64> lastAccessedAt);
@@ -82,6 +119,12 @@ struct TKqpStatsCompile {
 
     bool IsCacheHit() const {
         return FromCache || GenericPlanHit;
+    }
+
+    // Cache and optimizer flags describe the final plan. Time covers all attempts.
+    void AddPreviousTime(const TKqpStatsCompile& previous) {
+        DurationUs += previous.DurationUs;
+        CpuTimeUs += previous.CpuTimeUs;
     }
 };
 } // namespace NKikimr::NKqp

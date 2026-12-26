@@ -117,7 +117,8 @@ struct TEvRecompileRequest: public TEventLocal<TEvRecompileRequest, TKqpEvents::
     TString Uid;
     TMaybe<TKqpQueryId> Query;
     bool IsQueryActionPrepare = false;
-    TQueryCacheEntryToken StaleEntry; // Entry rejected by the session's schema check.
+    bool IsWarmupCompilation = false;
+    TPlanReuse PreviousPlan; // The session may reject only the origin of the plan it checked.
 
     TInstant Deadline;
     TKqpDbCountersPtr DbCounters;
@@ -142,20 +143,15 @@ struct TEvRecompileRequest: public TEventLocal<TEvRecompileRequest, TKqpEvents::
 struct TEvCompileResponse: public TEventLocal<TEvCompileResponse, TKqpEvents::EvCompileResponse> {
     TEvCompileResponse(const TKqpCompileResult::TConstPtr& compileResult, NLWTrace::TOrbit orbit = {})
         : CompileResult(compileResult)
-        , PublishedEntry(compileResult)
         , Orbit(std::move(orbit)) {
     }
 
     TKqpCompileResult::TConstPtr CompileResult;
-    // Serialized pre-CBO operator IR sent from the compile actor to the compile service.
-    std::optional<TString> PreCboSnapshot;
     TKqpStatsCompile Stats;
     std::shared_ptr<const TGenericPlan> CapturedGenericPlan;
     // The query declared table bindings, so its plan names the tables of this request.
     bool TableBindings = false;
-    // A joined PREPARE can receive metadata loaded before its request arrived.
-    bool CheckTableVersions = false;
-    TQueryCacheEntryToken PublishedEntry;
+    TPlanReuse Reuse;
     TOptimizerCacheOutput CacheOutput; // compile actor to compile service only
     std::optional<TString> ReplayMessage;
 
@@ -188,13 +184,13 @@ struct TEvSplitResponse: public TEventLocal<TEvSplitResponse, TKqpEvents::EvSpli
 
 struct TEvCompileInvalidateRequest: public TEventLocal<TEvCompileInvalidateRequest,
     TKqpEvents::EvCompileInvalidateRequest> {
-    TEvCompileInvalidateRequest(const TString& uid, TQueryCacheEntryToken entry, TKqpDbCountersPtr dbCounters)
+    TEvCompileInvalidateRequest(const TString& uid, TQueryCacheEntryToken origin, TKqpDbCountersPtr dbCounters)
         : Uid(uid)
-        , PublishedEntry(std::move(entry))
+        , PlanOrigin(std::move(origin))
         , DbCounters(dbCounters) {}
 
     TString Uid;
-    TQueryCacheEntryToken PublishedEntry;
+    TQueryCacheEntryToken PlanOrigin;
     std::weak_ptr<const TGenericPlan> GenericPlan;
     TKqpDbCountersPtr DbCounters;
 };

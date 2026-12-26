@@ -302,8 +302,9 @@ public:
             TInstant::Max(), nullptr, GucSettings, Nothing(), std::make_shared<std::atomic<bool>>(true), Context));
     }
 
-    void Invalidate(const TKqpCompileResult::TConstPtr& plan) {
-        Send(Edge, NActors::NewEvent<TEvKqp::TEvCompileInvalidateRequest>(plan->Uid, plan, nullptr));
+    void Invalidate(const TEvKqp::TEvCompileResponse& response) {
+        Send(Edge, NActors::NewEvent<TEvKqp::TEvCompileInvalidateRequest>(
+            response.CompileResult->Uid, response.Reuse.InvalidationToken(response.CompileResult), nullptr));
     }
 
     TEvKqp::TEvCompileResponse::TPtr Receive(const TActorId& recipient, Ydb::StatusIds::StatusCode expected = Ydb::StatusIds::SUCCESS) {
@@ -403,21 +404,23 @@ Y_UNIT_TEST_TWIN(ConcurrentRecompilesPreservePreparedUids, CompileCacheV2) {
 Y_UNIT_TEST_TWIN(LateInvalidationPreservesReplacementPreparedPlan, CompileCacheV2) {
     TPreparedCompileCacheTest cache(1, CompileCacheV2);
     cache.Prepare(cache.Edge, "SELECT 42 AS prepared_cache;");
-    const auto oldPlan = cache.Receive(cache.Edge)->Get()->CompileResult;
+    const auto original = cache.Receive(cache.Edge);
+    const auto oldPlan = original->Get()->CompileResult;
 
     cache.DisablePgCompatibility();
     cache.CompileByUid(oldPlan->Uid);
-    const auto replacement = cache.Receive(cache.Edge)->Get()->CompileResult;
+    const auto fresh = cache.Receive(cache.Edge);
+    const auto replacement = fresh->Get()->CompileResult;
     UNIT_ASSERT_VALUES_EQUAL(replacement->Uid, oldPlan->Uid);
     UNIT_ASSERT(replacement != oldPlan);
 
-    cache.Invalidate(oldPlan);
+    cache.Invalidate(*original->Get());
     cache.CompileByUid(replacement->Uid);
     const auto hit = cache.Receive(cache.Edge);
     UNIT_ASSERT(hit->Get()->Stats.FromCache);
     UNIT_ASSERT(hit->Get()->CompileResult == replacement);
 
-    cache.Invalidate(replacement);
+    cache.Invalidate(*fresh->Get());
     cache.CompileByUid(replacement->Uid);
     cache.Receive(cache.Edge, Ydb::StatusIds::NOT_FOUND);
 }

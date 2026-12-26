@@ -123,7 +123,17 @@ public:
             ? request->GetBlockSize()
             : NYdb::NBS::NBlockStore::DefaultBlockSize;
         const ui64 blocksCount = request->GetBlocksCount() ? request->GetBlocksCount() : 32768;
-        const ui32 storageMedia = request->GetStorageMedia();
+
+        const auto storageMedia = request->GetStorageMedia();
+        if (storageMedia != Ydb::Nbs::STORAGE_MEDIA_DEFAULT)
+        {
+            YDB_LOG_ERROR_CTX(
+                ctx,
+                "CreatePartition: unsupported storage media, using Direct",
+                {"diskId", DiskId},
+                {"storageMedia", static_cast<int>(storageMedia)});
+        }
+
         if (!NYdb::NBS::NBlockStore::IsSupportedBlockSize(blockSize)) {
             auto issue = NYql::TIssue(TStringBuilder()
                 << "Unsupported block size: " << blockSize
@@ -137,9 +147,6 @@ public:
 
         NKikimrBlockStore::TVolumeConfig volumeConfig;
         volumeConfig.SetBlockSize(blockSize);
-        if (storageMedia == Ydb::Nbs::StorageMediaKind::STORAGE_MEDIA_MEMORY) {
-            volumeConfig.SetStorageMediaKind(NYdb::NBS::NProto::EStorageMediaKind::STORAGE_MEDIA_MEMORY);
-        }
 
         auto* partition = volumeConfig.AddPartitions();
         partition->SetBlockCount(blocksCount);
@@ -154,7 +161,10 @@ public:
         volumeConfig.SetProjectId("testProjectId");
         // cloud Id, used for billing
         volumeConfig.SetCloudId("testCloudId");
-        volumeConfig.SetStorageMediaKind(NYdb::NBS::NProto::STORAGE_MEDIA_SSD);
+
+        // TODO: Support other disk types in CreatePartition.
+        volumeConfig.SetStorageMediaKind(
+            NYdb::NBS::NProto::STORAGE_MEDIA_SSD_DIRECT_MIRROR3OF5_GROUP);
         volumeConfig.SetTabletVersion(3);
         volumeConfig.SetStoragePoolName(storagePoolName);
 

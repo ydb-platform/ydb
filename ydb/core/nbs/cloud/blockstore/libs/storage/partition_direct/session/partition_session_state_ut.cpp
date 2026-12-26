@@ -22,7 +22,8 @@ NKikimrBlockStore::TVolumeConfig MakeMetadata(ui32 blockSize = DefaultBlockSize)
     config.SetDiskId("disk1");
     config.SetBlockSize(blockSize);
     config.AddPartitions()->SetBlockCount(33554432);
-    config.SetStorageMediaKind(NProto::STORAGE_MEDIA_SSD);
+    config.SetStorageMediaKind(
+        NProto::STORAGE_MEDIA_SSD_DIRECT_MIRROR3OF5_GROUP);
     return config;
 }
 
@@ -54,16 +55,22 @@ Y_UNIT_TEST_SUITE(TPartitionSessionStateTest)
 {
     Y_UNIT_TEST(ShouldRejectUnsupportedMediaKind)
     {
-        auto config = MakeMetadata();
-        config.SetStorageMediaKind(NProto::STORAGE_MEDIA_HDD);
-        UNIT_ASSERT_VALUES_EQUAL(
-            TPartitionSession::Create(
+        const auto unsupportedKinds = {
+            NProto::STORAGE_MEDIA_SSD,
+            NProto::STORAGE_MEDIA_HDD,
+            NProto::STORAGE_MEDIA_MEMORY,
+        };
+
+        for (const auto kind: unsupportedKinds) {
+            auto config = MakeMetadata();
+            config.SetStorageMediaKind(kind);
+
+            const auto session = TPartitionSession::Create(
                 config,
                 std::make_shared<TTestStorage>(),
-                MakeGeometry(config))
-                .GetError()
-                .GetCode(),
-            E_ARGUMENT);
+                MakeGeometry(config));
+            UNIT_ASSERT_VALUES_EQUAL(session.GetError().GetCode(), E_ARGUMENT);
+        }
     }
 
     Y_UNIT_TEST(ShouldPublishSessionVersionsAndReuseBackend)

@@ -34,7 +34,7 @@ public:
     ~TPartitionSession();
 
     // Creates an unmounted session for validated partition metadata and a
-    // matching backend. Only SSD partitions are supported in MVP.
+    // matching backend. The frontend supports only Direct mirror3of5 disks.
     static TResultOrError<TPartitionSessionPtr> Create(
         const NKikimrBlockStore::TVolumeConfig& volumeMetadata,
         IStoragePtr storage,

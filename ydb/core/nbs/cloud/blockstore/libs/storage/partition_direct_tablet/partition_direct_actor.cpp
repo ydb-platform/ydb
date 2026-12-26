@@ -48,6 +48,31 @@ namespace {
 using TEvStatVolumeResponse =
     NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeResponse;
 
+// With an unknown pool the BSC can return OK with only the other pool's
+// devices. Never persist such a group as a completed allocation.
+bool IsCompleteAllocation(
+    const NKikimrBlobStorage::TEvControllerAllocateDDiskBlockGroupResult&
+        result)
+{
+    if (result.ResponsesSize() != DefaultVolumeDirectBlockGroupCount) {
+        return false;
+    }
+
+    for (const auto& group: result.GetResponses()) {
+        if (group.NodesSize() < DirectBlockGroupHostCount) {
+            return false;
+        }
+
+        for (const auto& node: group.GetNodes()) {
+            if (!node.HasDDiskId() || !node.HasPersistentBufferDDiskId()) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 }   // namespace
 
 TPartitionActor::TPartitionActor(
@@ -207,6 +232,51 @@ void TPartitionActor::CleanupResources(const TActorContext& ctx)
     }
 }
 
+void TPartitionActor::RegisterFrontendVolume(const TActorContext& ctx)
+{
+    const auto blockStoreFacade = GetNbsService()->BlockStoreFacade;
+    if (!blockStoreFacade || FrontendRegistrationClosed) {
+        return;
+    }
+
+    auto session = TPartitionSession::Create(
+        VolumeConfig,
+        FastPathService,
+        FastPathService->GetVolumeConfig());
+    if (HasError(session)) {
+        LOG_ERROR(
+            ctx,
+            NKikimrServices::NBS_PARTITION,
+            "%s Skipping frontend registration for disk %s, media kind %u: %s",
+            LogTitle.GetWithTime().c_str(),
+            VolumeConfig.GetDiskId().c_str(),
+            VolumeConfig.GetStorageMediaKind(),
+            FormatError(session.GetError()).c_str());
+        return;
+    }
+
+    Session = session.ExtractResult();
+    auto registration = blockStoreFacade->RegisterVolume(
+        Session,
+        CreatePartitionSessionControl(ctx.ActorSystem(), SelfId()));
+    Y_ABORT_UNLESS(
+        !HasError(registration),
+        "%s Could not publish volume: %s",
+        LogTitle.GetWithTime().c_str(),
+        FormatError(registration.GetError()).c_str());
+
+    LOG_INFO(
+        ctx,
+        NKikimrServices::NBS_PARTITION,
+        "%s Frontend backend published: registrationId=%s "
+        "blockSize=%u blocksCount=%llu",
+        LogTitle.GetWithTime().c_str(),
+        registration.GetResult().c_str(),
+        VolumeConfig.GetBlockSize(),
+        static_cast<unsigned long long>(
+            VolumeConfig.GetPartitions(0).GetBlockCount()));
+}
+
 void TPartitionActor::UnregisterFrontendVolume(const TActorContext& ctx)
 {
     if (FrontendRegistrationClosed) {
@@ -339,6 +409,12 @@ void TPartitionActor::StateInit(TAutoPtr<NActors::IEventHandle>& ev)
     StateInitImpl(ev, SelfId());
 }
 
+TString TPartitionActor::GetDDiskPoolName() const
+{
+    const auto& poolName = VolumeConfig.GetStoragePoolName();
+    return poolName.empty() ? StorageConfig->GetDDiskPoolName() : poolName;
+}
+
 TFastPathServicePtr TPartitionActor::CreateFastPathService(
     const TVChunkConfigs& vChunkConfigs,
     const TDirtyMapStateProtos& dirtyMapStates)
@@ -356,14 +432,13 @@ TFastPathServicePtr TPartitionActor::CreateFastPathService(
     chaosInjectorControls.reserve(volumeDbgCount);
 
     auto executors = nbsService->ExecutorPool.GetExecutors(volumeDbgCount);
+    const auto ddiskPoolName = GetDDiskPoolName();
 
     // Session counters are aggregated at the disk level: all direct block
     // groups of this tablet share the same counters chain, so per-group
     // increments naturally sum up into disk-level counters.
-    NMonitoring::TDynamicCounterPtr dbgCountersRoot = MakeCountersChain(
-        AppData()->Counters,
-        StorageConfig->GetDDiskPoolName(),
-        DiskDescription);
+    NMonitoring::TDynamicCounterPtr dbgCountersRoot =
+        MakeCountersChain(AppData()->Counters, ddiskPoolName, DiskDescription);
 
     for (ui32 dbgIndex = 0; dbgIndex < volumeDbgCount; dbgIndex++) {
         const auto& conn =
@@ -421,6 +496,7 @@ TFastPathServicePtr TPartitionActor::CreateFastPathService(
         TActivationContext::ActorSystem(),
         SelfId(),
         DiskDescription,
+        ddiskPoolName,
         blockCount,
         VolumeConfig.GetBlockSize(),
         std::move(directBlockGroups),
@@ -465,7 +541,7 @@ TPartitionActor::MakeAllocateDDiskBlockGroupRequest() const
 {
     auto request = std::make_unique<
         TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>();
-    request->Record.SetDDiskPoolName(StorageConfig->GetDDiskPoolName());
+    request->Record.SetDDiskPoolName(GetDDiskPoolName());
     request->Record.SetPersistentBufferDDiskPoolName(
         StorageConfig->GetPersistentBufferDDiskPoolName());
     request->Record.SetTabletId(TabletID());
@@ -555,38 +631,7 @@ void TPartitionActor::HandleFastPathServiceReady(
 
     // MVP: use either classic gRPC or the local NBS2 vhost endpoint for a disk,
     // never both concurrently.
-    if (auto& blockStoreFacade = GetNbsService()->BlockStoreFacade;
-        blockStoreFacade && !FrontendRegistrationClosed)
-    {
-        auto sessionState = TPartitionSession::Create(
-            VolumeConfig,
-            FastPathService,
-            FastPathService->GetVolumeConfig());
-        Y_ABORT_UNLESS(
-            !HasError(sessionState),
-            "%s",
-            FormatError(sessionState.GetError()).c_str());
-        Session = sessionState.ExtractResult();
-        auto registration = blockStoreFacade->RegisterVolume(
-            Session,
-            CreatePartitionSessionControl(ctx.ActorSystem(), SelfId()));
-        Y_ABORT_UNLESS(
-            !HasError(registration),
-            "%s Could not publish volume: %s",
-            LogTitle.GetWithTime().c_str(),
-            FormatError(registration.GetError()).c_str());
-
-        LOG_INFO(
-            ctx,
-            NKikimrServices::NBS_PARTITION,
-            "%s Frontend backend published: registrationId=%s "
-            "blockSize=%u blocksCount=%llu",
-            LogTitle.GetWithTime().c_str(),
-            registration.GetResult().c_str(),
-            VolumeConfig.GetBlockSize(),
-            static_cast<unsigned long long>(
-                VolumeConfig.GetPartitions(0).GetBlockCount()));
-    }
+    RegisterFrontendVolume(ctx);
 
     {
         auto service = GetNbsService();
@@ -761,11 +806,23 @@ void TPartitionActor::HandleInitialAllocationResult(
     const auto* msg = ev->Get();
 
     if (msg->Record.GetStatus() == NKikimrProto::EReplyStatus::OK) {
+        if (!IsCompleteAllocation(msg->Record)) {
+            LOG_ERROR(
+                ctx,
+                NKikimrServices::NBS_PARTITION,
+                "%s Incomplete allocation for disk %s, DDisk pool %s, "
+                "persistent buffer pool %s",
+                LogTitle.GetWithTime().c_str(),
+                VolumeConfig.GetDiskId().c_str(),
+                GetDDiskPoolName().c_str(),
+                StorageConfig->GetPersistentBufferDDiskPoolName().c_str());
+            return;
+        }
+
         TDirectBlockGroupsConnections ids;
-        for (size_t i = 0; i < VChunkPerRegionCount; i++) {
+        for (const auto& response: msg->Record.GetResponses()) {
             auto* directBlockGroupConnections =
                 ids.AddDirectBlockGroupConnections();
-            const auto& response = msg->Record.GetResponses()[i];
             for (const auto& node: response.GetNodes()) {
                 auto* connection =
                     directBlockGroupConnections->AddConnections();

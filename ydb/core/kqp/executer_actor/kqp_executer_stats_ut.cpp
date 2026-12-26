@@ -13,7 +13,7 @@ NYql::NDqProto::TDqTaskStats TaskStats(ui64 taskId) {
 }
 
 void Report(TStageExecutionStats& stage, ui32 nodeId, ui64 taskId, NYql::NDqProto::EComputeState state) {
-    stage.UpdateStats(nodeId, TaskStats(taskId), state, std::nullopt, 0);
+    stage.UpdateStats(nodeId, TaskStats(taskId), state, 0, 0);
 }
 
 TStageExecutionStats PreparedStage(ui32 taskCount) {
@@ -33,7 +33,7 @@ Y_UNIT_TEST_SUITE(KqpExecuterStats) {
     Y_UNIT_TEST(CurrentMemoryUsage) {
         TQueryExecutionStats query(Ydb::Table::QueryStatsCollection::STATS_COLLECTION_PROFILE, nullptr, nullptr, 0);
         auto& stage = query.StageStats[1];
-        stage = PreparedStage(3);
+        stage = PreparedStage(2);
         TNodeExecutionStats node;
         stage.SetHistorySampleCount(32);
         node.SetHistorySampleCount(32);
@@ -59,8 +59,6 @@ Y_UNIT_TEST_SUITE(KqpExecuterStats) {
             }
         };
 
-        Report(stage, 0, 3, NYql::NDqProto::COMPUTE_STATE_FINISHED);
-        UNIT_ASSERT(stage.MemoryUsage.History.empty());
         report(1, 2_MB);
         report(2, 4_MB);
         check(6_MB, 2, 4);
@@ -68,10 +66,8 @@ Y_UNIT_TEST_SUITE(KqpExecuterStats) {
         check(12_MB, 4, 8);
         report(1, 1_MB + 512_KB);
         check(5_MB + 512_KB, 1, 4);
-        report(2, 0);
-        check(1_MB + 512_KB, 0, 1);
-        report(1, 0);
-        check(0, 0, 0);
+        report(1, 0); // Missing measurements leave the last reading intact.
+        check(5_MB + 512_KB, 1, 4);
     }
 
     Y_UNIT_TEST(StageNodeCountedOnFirstReport) {

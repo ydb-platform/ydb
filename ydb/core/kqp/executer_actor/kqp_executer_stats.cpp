@@ -59,16 +59,12 @@ void TSumStats::Resize(ui32 count) {
     Values.resize(count);
 }
 
-void TSumStats::Set(ui32 index, ui64 value) {
-    YDB_LOG_ENSURE(index < Values.size());
-    Sum -= Values[index];
-    Sum += value;
-    Values[index] = value;
-}
-
 void TSumStats::SetNonZero(ui32 index, ui64 value) {
     if (value) {
-        Set(index, value);
+        YDB_LOG_ENSURE(index < Values.size());
+        Sum += value;
+        Sum -= Values[index];
+        Values[index] = value;
     }
 }
 
@@ -95,7 +91,7 @@ void TTimeSeriesStats::ExportHistory(ui64 baseTimeMs, NYql::NDqProto::TDqStatsAg
 
 void TTimeSeriesStats::SetNonZero(ui32 index, ui64 value) {
     if (value) {
-        TSumStats::Set(index, value);
+        TSumStats::SetNonZero(index, value);
         AppendHistory();
     }
 }
@@ -158,30 +154,6 @@ void TTimeSeriesStats::Pack() {
             count--;
         }
         History.swap(history);
-    }
-}
-
-void TMemoryUsageStats::Resize(ui32 count) {
-    TSumStats::Resize(count);
-    Reported.resize(count);
-}
-
-void TMemoryUsageStats::Set(ui32 index, ui64 bytes) {
-    TSumStats::Set(index, bytes);
-    if (!Reported[index]) {
-        Reported[index] = true;
-        ++ReportedCount;
-    }
-    AppendHistory();
-}
-
-void TMemoryUsageStats::ExportAggStats(ui64 baseTimeMs, NYql::NDqProto::TDqStatsAggr& stats) {
-    stats.Clear();
-    TTimeSeriesStats::ExportAggStats(baseTimeMs, stats);
-    // The common aggregation skips zero values.
-    if (stats.GetCnt() < ReportedCount) {
-        stats.SetMin(0);
-        stats.SetCnt(ReportedCount);
     }
 }
 
@@ -580,7 +552,7 @@ void TStageExecutionStats::SetTaskNode(ui32 index, ui32 nodeId) {
     }
 }
 
-ui64 TStageExecutionStats::UpdateStats(ui32 nodeId, const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, std::optional<ui64> memoryUsage, ui64 durationUs) {
+ui64 TStageExecutionStats::UpdateStats(ui32 nodeId, const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, ui64 memoryUsage, ui64 durationUs) {
     auto taskId = taskStats.GetTaskId();
     auto it = Task2Index.find(taskId);
     ui64 baseTimeMs = 0;
@@ -783,9 +755,7 @@ ui64 TStageExecutionStats::UpdateStats(ui32 nodeId, const NYql::NDqProto::TDqTas
         }
     }
 
-    if (memoryUsage) {
-        MemoryUsage.Set(index, *memoryUsage);
-    }
+    MemoryUsage.SetNonZero(index, memoryUsage);
 
     return baseTimeMs;
 }
@@ -903,7 +873,7 @@ void TNodeExecutionStats::UpdateStats(const NYql::NDqProto::TDqTaskStats& taskSt
     }
 
     CpuTimeUs.SetNonZero(index, taskStats.GetCpuTimeUs());
-    MemoryUsage.Set(index, memoryUsage);
+    MemoryUsage.SetNonZero(index, memoryUsage);
     InputBytes.SetNonZero(index, taskStats.GetInputBytes());
     OutputBytes.SetNonZero(index, taskStats.GetOutputBytes());
     ResultBytes.SetNonZero(index, taskStats.GetResultBytes());
@@ -1266,10 +1236,7 @@ void TQueryExecutionStats::UpdateStorageTables(const NYql::NDqProto::TDqTaskStat
 void TQueryExecutionStats::UpdateTaskStats(ui32 nodeId, ui64 taskId, const NYql::NDqProto::TDqComputeActorStats& stats, NKikimrQueryStats::TTxStats* txStats,
     NYql::NDqProto::EComputeState state, TDuration collectLongTaskStatsTimeout) {
 
-    // Literal and datashard reports have no compute actor memory measurement.
-    std::optional<ui64> memoryUsage;
     if (taskId) {
-        memoryUsage = stats.GetMemoryUsage();
         if (CollectCurrentQueryStats) {
             YDB_LOG_ENSURE(taskId <= TaskCount);
             CurrentTaskStats.resize(TaskCount);
@@ -1360,7 +1327,7 @@ void TQueryExecutionStats::UpdateTaskStats(ui32 nodeId, ui64 taskId, const NYql:
                     stageStats.TaskCount = 4;
                     stageStats.Resize(4);
                 }
-                BaseTimeMs = NonZeroMin(BaseTimeMs, stageStats.UpdateStats(nodeId, taskStats, state, memoryUsage, stats.GetDurationUs()));
+                BaseTimeMs = NonZeroMin(BaseTimeMs, stageStats.UpdateStats(nodeId, taskStats, state, stats.GetMemoryUsage(), stats.GetDurationUs()));
 
                 if (DeadlockTimeoutUs) {
                     if (stageStats.CurrentWaitOutputTimeUs.MinValue > DeadlockTimeoutUs) {

@@ -205,6 +205,29 @@ namespace {
 
 } // namespace <anonymous>
 
+TEST(TableTest, FulltextSnowballAnalyzerRoundTrip) {
+    NTable::TFulltextIndexSettings settings;
+    NTable::TFulltextIndexSettings::TColumnAnalyzers column;
+    column.Column = "Text";
+    column.Analyzers = NTable::TFulltextIndexSettings::TAnalyzers::Snowball("russian");
+    settings.Columns.push_back(column);
+
+    Ydb::Table::FulltextIndexSettings proto;
+    settings.SerializeTo(proto);
+    ASSERT_EQ(proto.columns_size(), 1);
+    ASSERT_TRUE(proto.columns(0).has_analyzers());
+    ASSERT_TRUE(proto.columns(0).analyzers().use_filter_snowball());
+
+    const auto restored = NTable::TFulltextIndexSettings::FromProto(proto);
+    ASSERT_EQ(restored.Columns.size(), 1);
+    ASSERT_TRUE(restored.Columns[0].Analyzers.has_value());
+    const auto& analyzers = *restored.Columns[0].Analyzers;
+    ASSERT_EQ(analyzers.Language.value_or(""), "russian");
+    ASSERT_TRUE(analyzers.UseFilterLowercase.value_or(false));
+    ASSERT_TRUE(analyzers.UseFilterSnowball.value_or(false));
+    ASSERT_NE(ToString(restored).find("use_filter_snowball: true"), TString::npos);
+}
+
 TEST(TableTest, FulltextSuperLemmerAnalyzerRoundTrip) {
     NTable::TFulltextIndexSettings settings;
     NTable::TFulltextIndexSettings::TColumnAnalyzers column;

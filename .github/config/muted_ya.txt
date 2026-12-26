@@ -51,7 +51,6 @@ ydb/tests/fq/yds test_watermarks.py.TestWatermarks.test_idle_watermarks[1-no_sha
 ydb/tests/fq/yds test_watermarks.py.TestWatermarks.test_idle_watermarks[2-no_shared]
 ydb/tests/fq/yds test_watermarks.py.TestWatermarks.test_watermarks[no_shared]
 ydb/tests/functional/bridge test_skipper.py.TestSkipperLiveStorageFailure.test_storage_error_candidate_is_not_promoted
-ydb/tests/functional/bridge test_state_storage_selfheal_piles.py.TestBridgeStateStorageSelfHealPileTransitions.test_disconnected_pile_waits_for_rejoin[full-reconfiguration]
 ydb/tests/functional/bridge test_state_storage_selfheal_piles.py.TestBridgeStateStorageSelfHealPileTransitions.test_disconnected_pile_waits_for_rejoin[reassign]
 ydb/tests/functional/bridge test_three_piles.py.TestBridgeThreePiles.test_switch_with_third_pile_disconnected[switchover]
 ydb/tests/functional/bridge test_three_piles.py.TestBridgeThreePiles.test_takedown_and_rejoin[r2]

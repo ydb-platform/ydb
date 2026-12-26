@@ -8,6 +8,7 @@
 #include <ydb/core/driver_lib/federated_query/init/initializers.h>
 #include <ydb/core/driver_lib/http_proxy/init/initializers.h>
 #include <ydb/core/driver_lib/kqp/init/initializers.h>
+#include <ydb/core/driver_lib/long_tx_service/init/initializers.h>
 #include <ydb/core/driver_lib/workload_manager/init/initializers.h>
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
@@ -2356,6 +2357,7 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
             CreateFederatedQueryServiceInitializerFactory(std::move(fqDependencies)),
             CreateKqpServiceInitializer,
             CreateHttpProxyServiceInitializer,
+            CreateLongTxServiceInitializer,
         };
     }
 
@@ -2438,10 +2440,6 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
 
     if (serviceMask.EnableAuditWriter) {
         sil->AddServiceInitializer(new TAuditWriterInitializer(runConfig));
-    }
-
-    if (serviceMask.EnableLongTxService) {
-        sil->AddServiceInitializer(new TLongTxServiceInitializer(runConfig));
     }
 
     if (serviceMask.EnableSequenceProxyService) {

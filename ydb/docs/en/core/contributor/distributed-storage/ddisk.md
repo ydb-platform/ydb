@@ -113,6 +113,13 @@ Every source request receives a fresh cookie identifying the owning Sync and exp
 
 The reply contains one result per original segment in input order. A piece failure skips the rest of that segment, preserves completed writes, drains accepted local branches, and continues later segments while the actor remains healthy. Data, metadata, and session outcomes retain their error precedence, including metadata corruption overriding a session mismatch for the failed piece. Broken or Stopping abandons pending source replies, prevents new destination work, and drains accepted local work. An already accepted native piece may succeed during Stopping after both branches retire and its mapping is committed. Before replying, Sync also waits for the final mapping-commit gate, including an error behind an unrelated allocation already in progress.
 
+A destination DDisk in the Broken state rejects new Sync requests with top-level `BROKEN`. Once it enters Stopping, it rejects new requests with `SESSION_MISMATCH`. If the destination is Broken when an in-flight Sync completes, both the top-level status and all segment statuses are `BROKEN`, even during shutdown.
+
+If a source read returns `BROKEN` and the destination is still running when Sync completes, Sync returns `ERROR` overall and `BROKEN` for the affected segment. For the same source error, if the destination is stopping but is not Broken, Sync returns `SESSION_MISMATCH` overall. When Sync prepares the reply, it checks whether a chunk allocation is still in progress for the destination pair (`TabletId`, `VChunkIndex`).
+
+- If an allocation is in progress, all segments receive `SESSION_MISMATCH`, even if another write started the allocation.
+- If no allocation is in progress, the affected segment retains `BROKEN`. This applies both before allocation starts and after the mapping is committed. For example, suppose the first source returns `BROKEN` for a new virtual chunk and shutdown interrupts the second source read before allocation starts. The first segment returns `BROKEN` and the second returns `SESSION_MISMATCH`.
+
 The operation reports `TEvSyncResult` after processing its destination work. It does not erase source PB records. The client decides when enough replicas have been flushed, whether repair is required, and when [PB erase](persistent-buffer.md#erase) is safe. A PB source can be remote even when it occupies the same logical DBG index as the destination DDisk.
 
 ## Failure and Recovery
@@ -223,10 +230,7 @@ operation to an actor-owned map; timers contain only IDs. Broken/Stopping cancel
 parked operations and stale timers do nothing. Exhaustion returns `ERROR` with
 attempt count and last errno; ordinary-I/O error mapping is unchanged.
 
-PB restore consumes payloads only after successful reads. The first failed read
-enters Broken and fails queued requests with `ERROR`; late completions only
-retire accounting and cannot parse data, resume recovery or publish readiness.
-The restore set continues to mean chunks already scheduled.
+During PB restore, the actor processes data only after a successful read. If PDisk returns `INVALID_OWNER` or `INVALID_ROUND`, the actor has lost its PDisk session. It enters Stopping and rejects queued requests with `SESSION_MISMATCH`. Other read failures put the actor in the Broken state and fail queued requests with `BROKEN`. Late completions only update accounting. They cannot parse data, resume recovery or publish readiness. The restore set continues to mean chunks already scheduled.
 
 For a NodeWarden-requested PDisk restart, NodeWarden first requests shutdown of
 all affected DDisk actor incarnations. Each DDisk requests shutdown of its PB

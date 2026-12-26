@@ -1,11 +1,22 @@
 #include <ydb/core/formats/arrow/accessor/abstract/minmax_utils.h>
+#include <ydb/core/formats/arrow/accessor/composite/accessor.h>
+#include <ydb/core/formats/arrow/accessor/dictionary/accessor.h>
+#include <ydb/core/formats/arrow/accessor/plain/accessor.h>
+#include <ydb/core/formats/arrow/accessor/sparsed/accessor.h>
+#include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/data.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/meta.h>
 
+#include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_binary.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
+#include <contrib/libs/apache/arrow/cpp/src/arrow/memory_pool.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/scalar.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/generic/ylimits.h>
+
+#include <cmath>
+#include <limits>
+#include <tuple>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -27,6 +38,45 @@ void CheckRoundTrip(const TMinMax& original) {
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TMinMaxSerializationTests) {
+    Y_UNIT_TEST(ComparableBoundsAndNullPresence) {
+        using NOlap::NIndexes::NMinMax::TIndexData;
+        const auto type = arrow::int32();
+        const TMinMax bounds(
+            *arrow::StructScalar::Make({ std::make_shared<arrow::Int32Scalar>(-10), std::make_shared<arrow::Int32Scalar>(20) }, { "min", "max" })
+                 .ValueOrDie());
+
+        for (const bool hasNulls : { false, true }) {
+            const TString data = TIndexData(bounds, hasNulls, false).ToBinaryString();
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui8>(data[0]), hasNulls ? 0x81 : 0x80);
+            const auto restored = TIndexData::FromBinaryString(data, type);
+            UNIT_ASSERT(restored.HasNulls() == hasNulls);
+            UNIT_ASSERT(restored.HasNaNs() == false);
+            UNIT_ASSERT(restored.MinComparableValue()->Equals(bounds.Min()));
+            UNIT_ASSERT(restored.MaxComparableValue()->Equals(bounds.Max()));
+            UNIT_ASSERT_VALUES_EQUAL(restored.ToBinaryString(), data);
+
+            // Older readers still get the exact non-null bounds, including negative minima.
+            const auto legacyRead = TMinMax::FromBinaryString(data, type);
+            UNIT_ASSERT(legacyRead.Min()->Equals(bounds.Min()));
+            UNIT_ASSERT(legacyRead.Max()->Equals(bounds.Max()));
+        }
+
+        const auto legacy = TIndexData::FromBinaryString(bounds.ToBinaryString(), type);
+        UNIT_ASSERT(legacy.MinComparableValue()->Equals(bounds.Min()));
+        UNIT_ASSERT(legacy.MaxComparableValue()->Equals(bounds.Max()));
+        UNIT_ASSERT(!legacy.HasNulls().has_value());
+        UNIT_ASSERT(legacy.HasNaNs() == false);
+        auto legacyWithNulls = bounds.ToBinaryString();
+        legacyWithNulls[0] = '2';
+        UNIT_ASSERT(TIndexData::FromBinaryString(legacyWithNulls, type).HasNulls() == true);
+        for (const TString& data : { TString("0"), TString(1, '\0') }) {
+            const auto allNull = TIndexData::FromBinaryString(data, type);
+            UNIT_ASSERT(!allNull.HasComparableValues());
+            UNIT_ASSERT(allNull.HasNulls() == true);
+            UNIT_ASSERT(allNull.HasNaNs() == false);
+        }
+    }
+
     Y_UNIT_TEST(NullRoundTrip) {
         auto type = arrow::int32();
         TMinMax minmax = TMinMax::MakeNull(type);
@@ -56,7 +106,16 @@ Y_UNIT_TEST_SUITE(TMinMaxSerializationTests) {
 namespace {
 
 using EOp = NArrow::NSSA::TIndexCheckOperation::EOperation;
+using NOlap::NIndexes::NMinMax::TIndexData;
 using NOlap::NIndexes::NMinMax::TIndexMeta;
+
+std::shared_ptr<TTrivialArray> MakeDoubleArray(const std::vector<std::optional<double>>& values) {
+    arrow::DoubleBuilder builder;
+    for (const auto& value : values) {
+        UNIT_ASSERT((value ? builder.Append(*value) : builder.AppendNull()).ok());
+    }
+    return std::make_shared<TTrivialArray>(builder.Finish().ValueOrDie());
+}
 
 TMinMax MakeChunkFromScalars(const std::shared_ptr<arrow::Scalar>& min, const std::shared_ptr<arrow::Scalar>& max) {
     return *arrow::StructScalar::Make({ min, max }, { "min", "max" }).ValueOrDie();
@@ -71,6 +130,257 @@ bool Skip(TMinMax indexValues, i32 request, EOp op) {
 }
 
 }   // namespace
+
+Y_UNIT_TEST_SUITE(TMinMaxIndexData) {
+    Y_UNIT_TEST(SpecialValueCombinations) {
+        const auto check = []<class TArrowType>() {
+            using TBuilder = typename arrow::TypeTraits<TArrowType>::BuilderType;
+            using TScalar = typename arrow::TypeTraits<TArrowType>::ScalarType;
+            using TValue = typename TArrowType::c_type;
+            const auto type = arrow::TypeTraits<TArrowType>::type_singleton();
+            // Every nonempty combination of comparable values, NULL and NaN.
+            for (ui8 flags = 1; flags < 8; ++flags) {
+                const bool hasNulls = flags & 1;
+                const bool hasNaNs = flags & 2;
+                const bool hasComparableValues = flags & 4;
+                TBuilder builder;
+                if (hasNulls) {
+                    UNIT_ASSERT(builder.AppendNull().ok());
+                }
+                if (hasNaNs) {
+                    UNIT_ASSERT(builder.Append(std::numeric_limits<TValue>::quiet_NaN()).ok());
+                }
+                if (hasComparableValues) {
+                    UNIT_ASSERT(builder.AppendValues({ -10, 20 }).ok());
+                }
+                const auto array = builder.Finish().ValueOrDie();
+                const auto original = TIndexData::Build(std::make_shared<TTrivialArray>(array));
+                const TString wire = original.ToBinaryString();
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<ui8>(wire[0]), flags == 1 ? ui8('0') : ui8(0x80 | (flags & 3)));
+                const auto restored = TIndexData::FromBinaryString(wire, type);
+                for (const auto* data : { &original, &restored }) {
+                    UNIT_ASSERT(data->HasNulls() == hasNulls);
+                    UNIT_ASSERT(data->HasNaNs() == hasNaNs);
+                    UNIT_ASSERT_VALUES_EQUAL(data->HasComparableValues(), hasComparableValues);
+                    if (hasComparableValues) {
+                        UNIT_ASSERT(data->MinComparableValue()->Equals(TScalar(-10)));
+                        UNIT_ASSERT(data->MaxComparableValue()->Equals(TScalar(20)));
+                    } else {
+                        UNIT_ASSERT(!data->MinComparableValue()->is_valid);
+                        UNIT_ASSERT(!data->MaxComparableValue()->is_valid);
+                    }
+                }
+                UNIT_ASSERT_VALUES_EQUAL(restored.ToBinaryString(), wire);
+                // Downgraded readers get exactly the bounds that Arrow used to write.
+                const auto legacy = TMinMax::FromBinaryString(wire, type);
+                const auto oldBounds = TMinMax::Compute(array);
+                UNIT_ASSERT(legacy.Min()->Equals(oldBounds.Min()));
+                UNIT_ASSERT(legacy.Max()->Equals(oldBounds.Max()));
+                for (const auto op : { EOp::Equals, EOp::Less, EOp::LessOrEqual, EOp::Greater, EOp::GreaterOrEqual }) {
+                    UNIT_ASSERT_VALUES_EQUAL(
+                        TIndexMeta::Skip(restored.GetComparableBounds(), std::make_shared<TScalar>(0), { op, true }), !hasComparableValues);
+                }
+            }
+        };
+        check.template operator()<arrow::FloatType>();
+        check.template operator()<arrow::DoubleType>();
+    }
+
+    Y_UNIT_TEST(InfinitiesAndSignedZerosAreComparable) {
+        const double inf = std::numeric_limits<double>::infinity();
+        for (const auto& values : { std::vector<std::optional<double>>{ -inf, 1, inf }, std::vector<std::optional<double>>{ inf },
+                 std::vector<std::optional<double>>{ -inf }, std::vector<std::optional<double>>{ -0.0, 0.0 },
+                 std::vector<std::optional<double>>{ std::numeric_limits<double>::denorm_min() } }) {
+            const auto array = MakeDoubleArray(values);
+            const auto index = TIndexData::Build(array);
+            const auto restored = TIndexData::FromBinaryString(index.ToBinaryString(), arrow::float64());
+            UNIT_ASSERT(restored.HasComparableValues());
+            UNIT_ASSERT(restored.HasNulls() == false);
+            UNIT_ASSERT(restored.HasNaNs() == false);
+            const auto expected = array->GetMinMaxScalars();
+            UNIT_ASSERT(restored.MinComparableValue()->Equals(expected.Min()));
+            UNIT_ASSERT(restored.MaxComparableValue()->Equals(expected.Max()));
+        }
+    }
+
+    Y_UNIT_TEST(LegacyNaNPresenceIsUnknown) {
+        const auto array = MakeDoubleArray({ 5, 10 });
+        const auto oldBounds = array->GetMinMaxScalars();
+        for (const char marker : { '1', '2' }) {
+            auto wire = oldBounds.ToBinaryString();
+            wire[0] = marker;
+            const auto data = TIndexData::FromBinaryString(wire, arrow::float64());
+            UNIT_ASSERT(!data.HasNaNs().has_value());
+            UNIT_ASSERT_VALUES_EQUAL(data.HasNulls().has_value(), marker == '2');
+            auto merged = TIndexData::Build(array);
+            merged.UniteWith(data);
+            UNIT_ASSERT(!merged.HasNaNs().has_value());
+            merged.UniteWith(TIndexData::Build(MakeDoubleArray({ std::nullopt, std::numeric_limits<double>::quiet_NaN() })));
+            UNIT_ASSERT(merged.HasNaNs() == true);
+            UNIT_ASSERT(merged.HasNulls() == true);
+            // Once both flags are known, the merged index can be serialized.
+            const auto restored = TIndexData::FromBinaryString(merged.ToBinaryString(), arrow::float64());
+            UNIT_ASSERT(restored.HasNaNs() == true);
+            UNIT_ASSERT(restored.HasNulls() == true);
+            UNIT_ASSERT(restored.MinComparableValue()->Equals(arrow::DoubleScalar(5)));
+            UNIT_ASSERT(restored.MaxComparableValue()->Equals(arrow::DoubleScalar(10)));
+        }
+
+        const auto allNaNs = MakeDoubleArray({ std::numeric_limits<double>::quiet_NaN() });
+        const auto wire = allNaNs->GetMinMaxScalars().ToBinaryString();
+        const auto data = TIndexData::FromBinaryString(wire, arrow::float64());
+        UNIT_ASSERT(!data.HasComparableValues());
+        UNIT_ASSERT(data.HasNaNs() == true);
+        UNIT_ASSERT(!data.HasNulls().has_value());
+
+        auto mixed = TIndexData::FromBinaryString(oldBounds.ToBinaryString(), arrow::float64());
+        mixed.UniteWith(TIndexData::Build(allNaNs));
+        UNIT_ASSERT(mixed.HasNaNs() == true);
+        UNIT_ASSERT(!mixed.HasNulls().has_value());
+        UNIT_ASSERT(mixed.MinComparableValue()->Equals(arrow::DoubleScalar(5)));
+        UNIT_ASSERT(mixed.MaxComparableValue()->Equals(arrow::DoubleScalar(10)));
+    }
+
+    Y_UNIT_TEST(MergeChunksWithNoComparableValues) {
+        const auto values = MakeDoubleArray({ -10, 20 });
+        const auto nulls = MakeDoubleArray({ std::nullopt });
+        const auto nans = MakeDoubleArray({ std::numeric_limits<double>::quiet_NaN() });
+        for (const bool reverse : { false, true }) {
+            std::vector<std::shared_ptr<IChunkedArray>> chunks = reverse ? std::vector<std::shared_ptr<IChunkedArray>>{ nans, nulls, values }
+                                                                         : std::vector<std::shared_ptr<IChunkedArray>>{ values, nulls, nans };
+            TIndexData merged(TMinMax::MakeNull(arrow::float64()), false, false);
+            for (const auto& chunk : chunks) {
+                const auto index = TIndexData::Build(chunk);
+                merged.UniteWith(TIndexData::FromBinaryString(index.ToBinaryString(), arrow::float64()));
+            }
+            const auto composite = TIndexData::Build(std::make_shared<TCompositeChunkedArray>(std::move(chunks), 4, arrow::float64()));
+            UNIT_ASSERT_VALUES_EQUAL(merged.ToBinaryString(), composite.ToBinaryString());
+            UNIT_ASSERT(merged.HasNulls() == true);
+            UNIT_ASSERT(merged.HasNaNs() == true);
+            UNIT_ASSERT(merged.MinComparableValue()->Equals(arrow::DoubleScalar(-10)));
+            UNIT_ASSERT(merged.MaxComparableValue()->Equals(arrow::DoubleScalar(20)));
+        }
+    }
+
+    Y_UNIT_TEST(LegacyNaNBoundsDoNotHideComparableValues) {
+        const auto nan = std::make_shared<arrow::DoubleScalar>(std::numeric_limits<double>::quiet_NaN());
+        auto legacy = TMinMax::MakeNull(arrow::float64());
+        legacy.Min() = nan;
+        legacy.Max() = nan;
+        // The old UniteWith cannot recover finite bounds after a sparse NaN default.
+        legacy.UniteWith(MakeDoubleArray({ -10, 20 })->GetMinMaxScalars());
+        const auto data = TIndexData::FromBinaryString(legacy.ToBinaryString(), arrow::float64());
+        UNIT_ASSERT(data.HasNaNs() == true);
+        UNIT_ASSERT(data.HasComparableValues());
+        for (const auto op : { EOp::Equals, EOp::Less, EOp::LessOrEqual, EOp::Greater, EOp::GreaterOrEqual }) {
+            UNIT_ASSERT(!TIndexMeta::Skip(data.GetComparableBounds(), std::make_shared<arrow::DoubleScalar>(0), { op, true }));
+        }
+    }
+
+    Y_UNIT_TEST(DictionarySlicesOnlyCountReferencedValues) {
+        const auto values = MakeDoubleArray({ 5, std::numeric_limits<double>::quiet_NaN(), std::nullopt, -100 });
+        const auto dictionary = values->GetChunkedArray()->chunk(0);
+        const auto check = [&]<class TPositionType>() {
+            typename arrow::TypeTraits<TPositionType>::BuilderType builder;
+            UNIT_ASSERT(builder.AppendValues({ 3, 0, 1, 2 }).ok());
+            UNIT_ASSERT(builder.AppendNull().ok());
+            const auto positions = builder.Finish().ValueOrDie();
+            const auto accessor = std::make_shared<TDictionaryArray>(dictionary, positions);
+            for (const auto& [offset, count, hasNulls, hasNaNs, hasValues] : { std::tuple{ 1, 0, false, false, false },
+                     std::tuple{ 1, 1, false, false, true }, std::tuple{ 1, 2, false, true, true }, std::tuple{ 1, 3, true, true, true },
+                     std::tuple{ 2, 1, false, true, false }, std::tuple{ 3, 1, true, false, false }, std::tuple{ 4, 1, true, false, false } }) {
+                const auto data = TIndexData::Build(accessor->ISlice(offset, count));
+                UNIT_ASSERT(data.HasNulls() == hasNulls);
+                UNIT_ASSERT(data.HasNaNs() == hasNaNs);
+                UNIT_ASSERT_VALUES_EQUAL(data.HasComparableValues(), hasValues);
+                if (hasValues) {
+                    UNIT_ASSERT(data.MinComparableValue()->Equals(arrow::DoubleScalar(5)));
+                    UNIT_ASSERT(data.MaxComparableValue()->Equals(arrow::DoubleScalar(5)));
+                }
+            }
+        };
+        check.template operator()<arrow::UInt8Type>();
+        check.template operator()<arrow::UInt16Type>();
+        check.template operator()<arrow::UInt32Type>();
+    }
+
+    Y_UNIT_TEST(DictionaryNullPositionsWithoutNullEntry) {
+        const auto dictionary = MakeDoubleArray({ 5 })->GetChunkedArray()->chunk(0);
+        arrow::UInt8Builder builder;
+        UNIT_ASSERT(builder.AppendNull().ok());
+        UNIT_ASSERT(builder.Append(0).ok());
+        const auto positions = builder.Finish().ValueOrDie();
+        const auto data = TIndexData::Build(std::make_shared<TDictionaryArray>(dictionary, positions));
+        UNIT_ASSERT(data.HasNulls() == true);
+        UNIT_ASSERT(data.HasNaNs() == false);
+        UNIT_ASSERT(data.HasComparableValues());
+        UNIT_ASSERT(data.MinComparableValue()->Equals(arrow::DoubleScalar(5)));
+        UNIT_ASSERT(data.MaxComparableValue()->Equals(arrow::DoubleScalar(5)));
+    }
+
+    SIMPLE_UNIT_FORKED_TEST(DictionaryRepeatedStringsUseBoundedMemory) {
+        constexpr ui32 RecordsCount = 15000;
+        constexpr i64 MaxPeak = 8 * 1024 * 1024;
+        const std::string value(16 * 1024, 'x');
+        auto* pool = arrow::default_memory_pool();
+        for (const bool composite : { false, true }) {
+            arrow::StringBuilder dictionaryBuilder;
+            UNIT_ASSERT(dictionaryBuilder.Append(value).ok());
+            arrow::UInt8Builder positionsBuilder;
+            UNIT_ASSERT(positionsBuilder.AppendValues(std::vector<ui8>(RecordsCount, 0)).ok());
+            std::shared_ptr<IChunkedArray> accessor =
+                std::make_shared<TDictionaryArray>(dictionaryBuilder.Finish().ValueOrDie(), positionsBuilder.Finish().ValueOrDie());
+            if (composite) {
+                accessor = std::make_shared<TCompositeChunkedArray>(
+                    std::vector<std::shared_ptr<IChunkedArray>>{ accessor }, RecordsCount, arrow::utf8());
+            }
+            // Run in a fresh process so earlier Arrow allocations cannot hide a temporary expansion.
+            UNIT_ASSERT_C(pool->max_memory() < MaxPeak, "Unexpected Arrow memory baseline: " << pool->max_memory());
+            const auto data = TIndexData::Build(accessor);
+            UNIT_ASSERT_C(pool->max_memory() < MaxPeak, "Dictionary min/max expanded repeated strings: " << pool->max_memory());
+            UNIT_ASSERT(data.HasNulls() == false);
+            UNIT_ASSERT(data.HasNaNs() == false);
+            UNIT_ASSERT(data.MinComparableValue()->Equals(arrow::StringScalar(value)));
+            UNIT_ASSERT(data.MaxComparableValue()->Equals(arrow::StringScalar(value)));
+        }
+    }
+
+    Y_UNIT_TEST(SparseNullDefaultMatchesDenseStatistics) {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const std::vector<std::vector<std::optional<double>>> cases = { { std::nullopt, -10, std::nullopt, 20, std::nullopt },
+            { std::nullopt, nan, std::nullopt, -10, 20 }, { std::nullopt, nan, std::nullopt }, { std::nullopt, std::nullopt }, { -10, 20 }, {} };
+        for (const auto& values : cases) {
+            const auto dense = MakeDoubleArray(values);
+            const auto expected = TIndexData::Build(dense);
+            const auto actual = TIndexData::Build(TSparsedArray::Make(*dense, nullptr));
+            UNIT_ASSERT(actual.HasNulls() == expected.HasNulls());
+            UNIT_ASSERT(actual.HasNaNs() == expected.HasNaNs());
+            UNIT_ASSERT(actual.MinComparableValue()->Equals(expected.MinComparableValue()));
+            UNIT_ASSERT(actual.MaxComparableValue()->Equals(expected.MaxComparableValue()));
+        }
+    }
+
+    Y_UNIT_TEST(SparseNaNDefaultOnlyCountsWhenPresent) {
+        const auto nan = std::make_shared<arrow::DoubleScalar>(std::numeric_limits<double>::quiet_NaN());
+        for (const bool useDefault : { false, true }) {
+            arrow::UInt32Builder indices;
+            UNIT_ASSERT(indices.Append(0).ok());
+            arrow::DoubleBuilder values;
+            UNIT_ASSERT(values.Append(5).ok());
+            TSparsedArray::TBuilder builder(nan, arrow::float64());
+            builder.AddChunk(useDefault ? 2 : 1, indices.Finish().ValueOrDie(), values.Finish().ValueOrDie());
+            const auto data = TIndexData::Build(builder.Finish());
+            UNIT_ASSERT(data.HasNulls() == false);
+            UNIT_ASSERT(data.HasNaNs() == useDefault);
+            UNIT_ASSERT(data.MinComparableValue()->Equals(arrow::DoubleScalar(5)));
+            UNIT_ASSERT(data.MaxComparableValue()->Equals(arrow::DoubleScalar(5)));
+        }
+        const auto data = TIndexData::Build(std::make_shared<TSparsedArray>(nan, arrow::float64(), 10));
+        UNIT_ASSERT(data.HasNaNs() == true);
+        UNIT_ASSERT(data.HasNulls() == false);
+        UNIT_ASSERT(!data.HasComparableValues());
+    }
+}
 
 Y_UNIT_TEST_SUITE(TMinMaxIndexSkipCorrectness) {
     // indexValues = [10, 20]; request values: 9 (below min), 10 (at min), 15 (inside), 20 (at max), 21 (above max)

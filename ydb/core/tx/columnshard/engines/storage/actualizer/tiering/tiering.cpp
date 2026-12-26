@@ -6,6 +6,7 @@
 #include <ydb/core/tx/columnshard/engines/column_engine.h>
 #include <ydb/core/tx/columnshard/engines/scheme/index_info.h>
 #include <ydb/core/tx/columnshard/engines/scheme/versions/versioned_index.h>
+#include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/data.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/meta.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 
@@ -66,8 +67,11 @@ std::optional<TTieringActualizer::TFullActualizationInfo> TTieringActualizer::Bu
             }
         }
         const bool skipEviction = !NYDBTest::TControllers::GetColumnShardController()->CheckPortionForEvict(portion);
-        auto tieringInfo = Tiering->GetTierToMove(
-            max, now, skipEviction, portionSchema->GetIndexInfo().GetColumnFeaturesVerified(*TieringColumnId).GetTypeInfo().GetTypeId());
+        // A non-expiring portion belongs to the default tier, without a future transition.
+        const auto tieringInfo = max->is_valid
+                                     ? Tiering->GetTierToMove(max, now, skipEviction,
+                                           portionSchema->GetIndexInfo().GetColumnFeaturesVerified(*TieringColumnId).GetTypeInfo().GetTypeId())
+                                     : TTiering::TTieringContext(IStoragesManager::DefaultStorageId, TDuration::Zero());
         YDB_LOG_TRACE_COMP(NKikimrServices::TX_COLUMNSHARD, "",
             {"tieringInfo", tieringInfo.DebugString()});
         std::optional<i64> d;
@@ -161,8 +165,9 @@ void TTieringActualizer::DoAddPortion(const TPortionInfo& portion, const TAddExt
         auto schema = portion.GetSchema(VersionedIndex);
         if (*TValidator::CheckNotNull(TieringColumnId) == schema->GetIndexInfo().GetPKColumnIds().front()) {
             NYDBTest::TControllers::GetColumnShardController()->OnMaxValueUsage();
-            const auto lastPk = portion.IndexKeyEnd();
-            const auto max = lastPk.GetScalar(0);
+            // NULLs sort first. The last key alone loses them in a mixed portion.
+            const auto first = portion.IndexKeyStart().GetScalar(0);
+            const auto max = first->is_valid /* is not null */ ? portion.IndexKeyEnd().GetScalar(0) : first;
             YDB_LOG_VERIFY(MaxByPortionId.emplace(portion.GetPortionId(), max).second);
             AddPortionImpl(portion, addContext.GetNow());
         } else {
@@ -183,16 +188,23 @@ void TTieringActualizer::ActualizePortionInfo(const TPortionDataAccessor& access
         std::shared_ptr<ISnapshotSchema> portionSchema = portion.GetSchema(VersionedIndex);
         std::shared_ptr<arrow::Scalar> max;
         YDB_LOG_VERIFY(*TieringColumnId != portionSchema->GetIndexInfo().GetPKColumnIds().front());
-        if (auto indexMeta = portionSchema->GetIndexInfo().GetIndexMetaMinMax(*TieringColumnId)) {
-            NYDBTest::TControllers::GetColumnShardController()->OnStatisticsUsage(NIndexes::TIndexMetaContainer(indexMeta));
-            const std::vector<TString> data = accessor.GetIndexInplaceDataOptional(indexMeta->GetIndexId());
-            if (!data.empty()) {
-                auto type = portionSchema->GetIndexInfo().GetColumnFieldVerified(*TieringColumnId)->type();
+        if (auto indexMetaMinMax = portionSchema->GetIndexInfo().GetIndexMetaMinMax(*TieringColumnId)) {
+            NYDBTest::TControllers::GetColumnShardController()->OnStatisticsUsage(NIndexes::TIndexMetaContainer(indexMetaMinMax));
+            const std::vector<TString> indexChunks = accessor.GetIndexInplaceDataOptional(indexMetaMinMax->GetIndexId());
+            if (!indexChunks.empty()) {
+                const auto type = portionSchema->GetIndexInfo().GetColumnFieldVerified(*TieringColumnId)->type();
                 auto minmax = NArrow::NAccessor::TMinMax::MakeNull(type);
-                for (auto&& d : data) {
-                    minmax.UniteWith(NArrow::NAccessor::TMinMax::FromBinaryString(d, type));
+                for (auto&& chunk : indexChunks) {
+                    const auto chunkIndexData = NIndexes::NMinMax::TIndexData::FromBinaryString(chunk, type);
+                    if (chunkIndexData.HasNulls() == true || chunkIndexData.HasNaNs() == true) {
+                        // Special values cannot expire with the comparable maximum.
+                        // Unknown flags retain the legacy TTL behavior.
+                        max = arrow::MakeNullScalar(type);
+                        break;
+                    }
+                    minmax.UniteWith(chunkIndexData.GetComparableBounds());
+                    max = minmax.Max();
                 }
-                max = minmax.Max();
             }
         }
         YDB_LOG_VERIFY(MaxByPortionId.emplace(portion.GetPortionId(), max).second);

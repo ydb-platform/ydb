@@ -2,6 +2,7 @@ LIBRARY()
 
 SRCS(
     GLOBAL constructor.cpp
+    data.cpp
     GLOBAL meta.cpp
 )
 

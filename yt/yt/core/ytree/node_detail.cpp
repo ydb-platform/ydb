@@ -478,7 +478,7 @@ IYPathService::TResolveResult TListNodeMixin::ResolveRecursive(
     const TYPath& path,
     const IYPathServiceContextPtr& context)
 {
-    NYPath::TTokenizer tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     switch (tokenizer.Advance()) {
         case NYPath::ETokenType::Asterisk: {
             tokenizer.Advance();
@@ -549,7 +549,7 @@ void TListNodeMixin::SetChildOrChildValue(
 
     int beforeIndex = -1;
 
-    NYPath::TTokenizer tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
 
     tokenizer.Advance();
     tokenizer.Skip(NYPath::ETokenType::Ampersand);

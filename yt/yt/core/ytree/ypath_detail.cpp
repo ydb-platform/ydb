@@ -67,7 +67,7 @@ IYPathService::TResolveResult TYPathServiceBase::Resolve(
     const TYPath& path,
     const IYPathServiceContextPtr& context)
 {
-    NYPath::TTokenizer tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     tokenizer.Advance();
     tokenizer.Skip(NYPath::ETokenType::Ampersand);
     if (tokenizer.GetType() == NYPath::ETokenType::EndOfStream) {
@@ -227,7 +227,7 @@ void TSupportsMultisetAttributes::DoSetAttributes(
     TRspMultisetAttributes* response,
     const TCtxMultisetAttributesPtr& context)
 {
-    NYPath::TTokenizer tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
 
     tokenizer.Advance();
     tokenizer.Skip(NYPath::ETokenType::Ampersand);
@@ -1775,7 +1775,7 @@ public:
         const TYPath& path,
         const IYPathServiceContextPtr& /*context*/) override
     {
-        NYPath::TTokenizer tokenizer(path);
+        TTokenizerWithoutDecoding tokenizer(path);
         if (tokenizer.Advance() != NYPath::ETokenType::Slash) {
             THROW_ERROR_EXCEPTION("YPath must start with \"/\"");
         }

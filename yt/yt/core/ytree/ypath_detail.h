@@ -142,7 +142,8 @@ protected:
 #define IMPLEMENT_SUPPORTS_METHOD_RESOLVE(method, onPathError) \
     DEFINE_RPC_SERVICE_METHOD(TSupports##method, method) \
     { \
-        NYPath::TTokenizer tokenizer(GetRequestTargetYPath(context->RequestHeader())); \
+        const auto& targetPath = GetRequestTargetYPath(context->RequestHeader()); \
+        NYPath::TTokenizerWithoutDecoding tokenizer(targetPath); \
         tokenizer.Advance(); \
         tokenizer.Skip(NYPath::ETokenType::Ampersand); \
         if (tokenizer.GetType() == NYPath::ETokenType::EndOfStream) { \

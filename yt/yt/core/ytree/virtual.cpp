@@ -465,7 +465,7 @@ IYPathService::TResolveResult TVirtualListBase::ResolveRecursive(
     const TYPath& path,
     const IYPathServiceContextPtr& context)
 {
-    NYPath::TTokenizer tokenizer(path);
+    TTokenizerWithoutDecoding tokenizer(path);
     tokenizer.Advance();
     tokenizer.Expect(NYPath::ETokenType::Literal);
     int index = ParseListIndex(tokenizer.GetToken());

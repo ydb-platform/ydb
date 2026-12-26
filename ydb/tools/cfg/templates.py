@@ -121,6 +121,25 @@ kikimr_arg="${kikimr_arg}${kikimr_ca:+ --ca=${kikimr_ca}}${kikimr_cert:+ --cert=
 
 """
 
+# There is no --config-dir: a stale local config.yaml would override the config received from the cluster
+DYNAMIC_NODE_CONFIG_V2 = """
+kikimr_config="${kikimr_home}/cfg"
+kikimr_key_file="${kikimr_config}/key.txt"
+
+kikimr_arg="${kikimr_arg} server --tenant ${kikimr_tenant}"
+kikimr_arg="${kikimr_arg}${kikimr_mon_port:+ --mon-port ${kikimr_mon_port}}"
+kikimr_arg="${kikimr_arg}${kikimr_mon_threads:+ --mon-threads ${kikimr_mon_threads}}"
+kikimr_arg="${kikimr_arg}${kikimr_mon_address:+ --mon-address ${kikimr_mon_address}}"
+kikimr_arg="${kikimr_arg}${kikimr_grpc_port:+ --grpc-port ${kikimr_grpc_port}}"
+kikimr_arg="${kikimr_arg}${kikimr_grpcs_port:+ --grpcs-port ${kikimr_grpcs_port}}"
+kikimr_arg="${kikimr_arg}${kikimr_ic_port:+ --ic-port ${kikimr_ic_port}}"
+kikimr_arg="${kikimr_arg}${kikimr_auth_token_file:+ --auth-token-file ${kikimr_auth_token_file}}"
+if [ -f "${kikimr_key_file}" ]; then
+    kikimr_arg="${kikimr_arg} --key-file ${kikimr_key_file}"
+fi
+kikimr_arg="${kikimr_arg}${kikimr_ca:+ --ca=${kikimr_ca}}${kikimr_cert:+ --cert=${kikimr_cert}}${kikimr_key:+ --key=${kikimr_key}}"
+"""
+
 NEW_STYLE_DYNAMIC_CFG = """kikimr_grpc_port="${kikimr_grpc_port:? expected not empty var}"
 kikimr_home="${kikimr_home:? expected not empty var}"
 kikimr_ic_port="${kikimr_ic_port:? expected not empty var}"
@@ -411,6 +430,12 @@ def local_vars(
     return '\n'.join(['%s="%s"' % (cur_var[0], cur_var[1]) for cur_var in cur_vars])
 
 
+def node_broker_arguments(addresses, grpc_client_cert_params=None):
+    args = ["--node-broker %s" % address for address in addresses]
+    args += ["--grpc-%s %s" % (name, path) for name, path in zip(('ca', 'cert', 'key'), grpc_client_cert_params or []) if path]
+    return 'kikimr_arg="${kikimr_arg} %s"\n' % " ".join(args)
+
+
 def tenant_argument(tenant=None):
     return '' if tenant is None else 'kikimr_arg="${kikimr_arg}${kikimr_tenant:+ --tenant ${kikimr_tenant}}"'
 
@@ -529,6 +554,45 @@ def dynamic_cfg_new_style_v2(
             DYNAMIC_CFG_V2,
         ]
         + ydbd_extra_args(extra_args)
+    )
+
+
+def kikimr_cfg_for_dynamic_node_v2(
+    node_broker_addresses,
+    tenant,
+    ic_port=19001,
+    grpc_port=2135,
+    mon_port=8765,
+    kikimr_home='/Berkanavt/kikimr',
+    enable_cores=False,
+    mon_address="",
+    cert_params=None,
+    use_auth_token_file=False,
+    dynamic_node=None,
+    grpcs_port=None,
+    grpc_client_cert_params=None,
+):
+    dynamic_node = dynamic_node or {}
+    return "\n".join(
+        [
+            local_vars(
+                tenant,
+                ic_port=dynamic_node.get("ic_port", ic_port),
+                grpc_port=dynamic_node.get("grpc_port", grpc_port),
+                grpcs_port=dynamic_node.get("grpcs_port") if grpcs_port is None else grpcs_port,
+                mon_port=dynamic_node.get("mon_port", mon_port),
+                kikimr_home=kikimr_home,
+                enable_cores=enable_cores,
+                default_log_level=0,
+                mon_address=mon_address,
+                cert_params=cert_params,
+                new_style_kikimr_cfg=True,
+                use_auth_token_file=use_auth_token_file,
+            ),
+            CUSTOM_CONFIG_INJECTOR,
+            DYNAMIC_NODE_CONFIG_V2,
+            node_broker_arguments(node_broker_addresses, grpc_client_cert_params),
+        ]
     )
 
 

@@ -14,7 +14,7 @@ This page describes shared placement and allocation contracts. NBS partition pol
 
 There is no one-to-one correspondence between a pool's BSC groups and a tablet's logical DBGs. The allocator collects eligible VSlots across the selected pool's groups. One slot can contribute to several logical DBGs, and its data and PB roles are accounted separately.
 
-The protocol's `DirectBlockGroupIndex` is another distinction: it selects a client's session and PB record namespace. PB stores that index in one byte, so it must be in `0..255`. It is not a BSC group ID, and the controller's `DirectBlockGroupId` is not automatically serialized as this index.
+The client assigns each logical DBG a `DirectBlockGroupIndex` for its sessions. This index is independent of the BSC pool group ID and the controller's `DirectBlockGroupId`. A data DDisk persists the 32-bit index with each virtual chunk mapping to identify the owning DBG. Keep the index stable and unique within the tablet while those mappings exist. PB uses the index to select a record namespace and stores it in one byte, limiting it to `0..255`.
 
 ## Pool Definition and Allocation
 
@@ -60,7 +60,9 @@ A request must not mix `Queries` with `DirectBlockGroupOperations`. Clients must
 
 Repeating a definition with unchanged claims reuses the persisted allocation. Changing topology updates `DirectBlockGroupClaims` and the affected VSlot counters in the controller transaction. The controller also maintains a per-tablet topology revision in `DirectBlockGroupTabletState` for topology-information consumers.
 
-The tablet should persist the successful layout before constructing its data path, then reconnect to that layout after restart. Controller operations change resource claims; they do not copy user data or prove it is safe to discard a replica. The client must coordinate migration, session retirement, PB cleanup, and `TEvDeleteTabletChunks` with the corresponding topology change.
+The tablet should persist the successful layout before constructing its data path, then reconnect to that layout after restart. Controller operations change resource claims. They do not copy user data or establish that a replica can be discarded safely. The client must coordinate migration, session retirement, PB cleanup and [local chunk deletion](ddisk.md#chunk-deletion) with the topology change.
+
+On a shared DDisk, use `TEvDeleteDirectBlockGroupChunks` with the group's data session token to remove only that group's chunks. Use `TEvDeleteTabletChunks` to remove the chunks of all the tablet's groups on that DDisk.
 
 ## Bring-Up
 

@@ -1,3 +1,4 @@
+#include <ydb/core/formats/arrow/accessor/dictionary/accessor.h>
 #include <ydb/core/formats/arrow/accessor/plain/constructor.h>
 #include <ydb/core/formats/arrow/accessor/sparsed/constructor.h>
 #include <ydb/core/formats/arrow/accessor/sub_columns/constructor.h>
@@ -57,7 +58,7 @@ struct TReaderFixture {
             Rows, nullptr, arrow::binary(), NSerialization::TSerializerContainer::GetDefaultSerializer(), std::nullopt, std::move(metadata));
     }
 
-    void AddKey(const TString& name, EValueType type, TEncoding encoding, ui32 dense, const TValues& values) {
+    void AddKey(const TString& name, EValueType type, TEncoding encoding, ui32 dense, const TValues& values, bool omitDictionaryNull = false) {
         TColumnElements column(name);
         for (const auto& [row, json] : values) {
             column.AddData(BinaryJson(json), row);
@@ -82,8 +83,17 @@ struct TReaderFixture {
                 serializer = std::make_shared<NDictionary::TConstructor>();
             }
         }
-        const TChunkConstructionData context(Rows, nullptr, column.GetAccessorVerified()->GetDataType(), Context().GetDefaultSerializer());
-        const auto body = serializer->SerializeToBlobAndMeta(column.GetAccessorVerified(), context);
+        auto accessor = column.GetAccessorVerified();
+        if (omitDictionaryNull) {
+            const auto dictionary = std::dynamic_pointer_cast<TDictionaryArray>(accessor);
+            UNIT_ASSERT(dictionary);
+            const auto& variants = dictionary->GetDictionary();
+            UNIT_ASSERT_VALUES_EQUAL(variants->null_count(), 1);
+            UNIT_ASSERT(variants->IsNull(variants->length() - 1));
+            accessor = std::make_shared<TDictionaryArray>(variants->Slice(0, variants->length() - 1), dictionary->GetPositions());
+        }
+        const TChunkConstructionData context(Rows, nullptr, accessor->GetDataType(), Context().GetDefaultSerializer());
+        const auto body = serializer->SerializeToBlobAndMeta(accessor, context);
         NKikimrArrowAccessorProto::TSubColumnPayloadHeader header;
         header.SetValueType(static_cast<ui32>(type));
         header.SetDenseEncodingVersion(dense);
@@ -382,6 +392,87 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Reader) {
         UNIT_ASSERT(partial->HasOthers());
         UNIT_ASSERT(!partial->NeedFetch(R"("z")"));
         CheckPartialValues(*partial, "$.z", { "1", std::nullopt, "2" });
+    }
+
+    Y_UNIT_TEST(DictionaryOnlyPreservesValuesAndOriginalContext) {
+        struct TCase {
+            EValueType Type;
+            ui32 Dense;
+            TString Json;
+            TString Value;
+        };
+
+        for (const auto& test : { TCase{ EValueType::String, 0, R"("x")", "x" }, TCase{ EValueType::String, 1, R"("x")", "x" },
+                 TCase{ EValueType::Double, 0, "1.5", "1.5" } }) {
+            for (const ui32 nullMode : { 0, 1, 2 }) {
+                TReaderFixture fixture;
+                TValues values{ { 0, test.Json }, { 1, test.Json }, { 2, test.Json } };
+                if (nullMode) {
+                    values.erase(values.begin() + 1);
+                }
+                fixture.AddKey(R"("selected")", test.Type, TEncoding::Dictionary, test.Dense, values, nullMode == 2);
+                fixture.AddKey(R"("other")", EValueType::String, TEncoding::Array, 0, { { 1, R"("y")" } });
+                fixture.AddOthers({ R"("z")" }, { { 1, 0, "7" } });
+                const auto source = fixture.BuildPartial();
+                const auto body = fixture.LoadColumnHeader(*source, 0);
+                UNIT_ASSERT(source->InitColumnBody(1, fixture.LoadColumnHeader(*source, 1), fixture.Context()).IsSuccess());
+                UNIT_ASSERT(source->InitOthersBody(fixture.LoadOthersHeader(*source), fixture.Context()).IsSuccess());
+                const auto* header = source->GetColumnPayloadHeader(0);
+                const auto dictionaryBody = body.substr(0, header->GetProto().GetDictionary().GetDictionaryBlobSize());
+                auto result = source->BuildDictionaryOnly(0, dictionaryBody, fixture.Context());
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
+                const auto partial = result.DetachResult();
+                UNIT_ASSERT_VALUES_EQUAL(partial->GetRecordsCount(), nullMode ? 2 : 1);
+                UNIT_ASSERT(&partial->GetReadLayout() == &source->GetReadLayout());
+                UNIT_ASSERT_VALUES_EQUAL(partial->GetColumnPayloadHeader(0)->GetProto().GetRecordsCount(), values.size());
+                UNIT_ASSERT(partial->GetColumnPayloadHeader(1));
+                UNIT_ASSERT(partial->GetOthersPayloadHeader());
+                UNIT_ASSERT(!partial->NeedFetch(R"("selected")"));
+                UNIT_ASSERT(partial->NeedFetch(R"("other")"));
+                UNIT_ASSERT(partial->NeedFetch(R"("z")"));
+                UNIT_ASSERT(!partial->HasOthers());
+                if (nullMode) {
+                    CheckPartialValues(*partial, "$.selected", { test.Value, std::nullopt });
+                    CheckPartialValues(*partial, "$.selected.child", { std::nullopt, std::nullopt });
+                } else {
+                    CheckPartialValues(*partial, "$.selected", { test.Value });
+                    CheckPartialValues(*partial, "$.selected.child", { std::nullopt });
+                }
+                const auto parsed = ParseJsonPath("$.selected");
+                const auto path = partial->GetPathAccessor(parsed.GetResult(), partial->GetRecordsCount());
+                UNIT_ASSERT(path.IsSuccess());
+                UNIT_ASSERT(path.GetResult()->GetValueType() == test.Type);
+                UNIT_ASSERT(path.GetResult()->GetChunkedArrayAccessor()->GetDataType()->Equals(GetArrowTypeForValueType(test.Type)));
+                UNIT_ASSERT(partial->BuildDictionaryOnly(0, dictionaryBody, fixture.Context()).IsSuccess());
+                UNIT_ASSERT(partial->BuildDictionaryOnly(0, dictionaryBody, fixture.Context().GetSubset(partial->GetRecordsCount())).IsFail());
+                UNIT_ASSERT_VALUES_EQUAL(source->GetRecordsCount(), fixture.Rows);
+                UNIT_ASSERT(source->NeedFetch(R"("selected")"));
+                CheckPartialValues(*source, "$.other", { std::nullopt, "y", std::nullopt });
+                CheckPartialValues(*source, "$.z", { std::nullopt, "7", std::nullopt });
+            }
+        }
+    }
+
+    Y_UNIT_TEST(DictionaryOnlyRejectsWrongPrefixContextAndEncoding) {
+        for (const ui32 dense : { 0, 1 }) {
+            TReaderFixture fixture;
+            fixture.AddKey(R"("s")", EValueType::String, TEncoding::Dictionary, dense, { { 0, R"("x")" }, { 2, R"("x")" } });
+            fixture.AddKey(R"("plain")", EValueType::String, TEncoding::Array, dense, { { 0, R"("x")" } });
+            const auto partial = fixture.BuildPartial();
+            UNIT_ASSERT(partial->BuildDictionaryOnly(0, {}, fixture.Context()).IsFail());
+            const auto body = fixture.LoadColumnHeader(*partial, 0);
+            const auto dictionaryBody = body.substr(0, partial->GetColumnPayloadHeader(0)->GetProto().GetDictionary().GetDictionaryBlobSize());
+            UNIT_ASSERT(partial->BuildDictionaryOnly(0, dictionaryBody.substr(0, dictionaryBody.size() - 1), fixture.Context()).IsFail());
+            UNIT_ASSERT(partial->BuildDictionaryOnly(0, body, fixture.Context()).IsFail());
+            const auto range = partial->GetReadLayout().GetColumnReadRange(0);
+            UNIT_ASSERT(partial->BuildDictionaryOnly(0, fixture.Blob.substr(range.Offset, range.Size), fixture.Context()).IsFail());
+            UNIT_ASSERT(partial->BuildDictionaryOnly(0, dictionaryBody, fixture.Context().GetSubset(2)).IsFail());
+            const auto plainBody = fixture.LoadColumnHeader(*partial, 1);
+            UNIT_ASSERT(partial->BuildDictionaryOnly(1, plainBody, fixture.Context()).IsFail());
+            UNIT_ASSERT(partial->NeedFetch(R"("s")"));
+            UNIT_ASSERT(partial->NeedFetch(R"("plain")"));
+            UNIT_ASSERT(partial->BuildDictionaryOnly(0, dictionaryBody, fixture.Context()).IsSuccess());
+        }
     }
 }
 

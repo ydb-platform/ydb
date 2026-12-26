@@ -281,7 +281,9 @@ std::shared_ptr<arrow::Array> TSourceData::BuildArrayAccessor(const ui64 columnI
                                                                     : TString();
             }
             YDB_LOG_VERIFY(chunk->GetType() == NArrow::NAccessor::IChunkedArray::EType::SubColumnsPartialArray);
-            return static_cast<const NArrow::NAccessor::TSubColumnsPartialArray*>(chunk.get())->GetHeader().DebugJson().GetStringRobust();
+            const auto* partial = static_cast<const NArrow::NAccessor::TSubColumnsPartialArray*>(chunk.get());
+            return partial->IsSubColumnsV2() ? record.GetMeta().GetAdditionalAccessorData()->DebugJson().GetStringRobust()
+                                             : partial->GetHeader().DebugJson().GetStringRobust();
         };
         const auto indexDetail = [&](const TIndexChunk& index) -> TString {
             const auto indexMeta = PortionSchema->GetIndexInfo().GetIndexVerified(index.GetEntityId());

@@ -133,6 +133,8 @@ public:
         const std::shared_ptr<TColumnFilter>& applyFilter = nullptr);
     TConclusionStatus InitOthersBody(
         const TString& body, const TChunkConstructionData& externalInfo, const std::shared_ptr<TColumnFilter>& applyFilter = nullptr);
+    TConclusion<std::shared_ptr<TSubColumnsPartialArray>> BuildDictionaryOnly(
+        ui32 index, const TString& dictionaryBody, const TChunkConstructionData& sourceInfo) const;
     std::optional<NSubColumns::NV2::TReadLayout::TResolvedPath> ResolveV2Path(const NSubColumns::TParsedJsonPath& path) const;
     TConclusion<std::optional<NSubColumns::TResolvedPathMatch>> ResolveLegacyPath(const NSubColumns::TParsedJsonPath& path) const;
 

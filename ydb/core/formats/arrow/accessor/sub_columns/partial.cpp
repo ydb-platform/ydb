@@ -2,7 +2,13 @@
 #include "partial.h"
 #include "reader.h"
 
+#include <ydb/core/formats/arrow/accessor/plain/accessor.h>
+#include <ydb/core/formats/arrow/accessor/sub_columns/dense_encoding/constructors.h>
+
 #include <ydb/library/conclusion/verify/verify.h>
+
+#include <contrib/libs/apache/arrow/cpp/src/arrow/array/concatenate.h>
+#include <contrib/libs/apache/arrow/cpp/src/arrow/array/util.h>
 
 namespace NKikimr::NArrow::NAccessor {
 
@@ -174,6 +180,46 @@ TConclusionStatus TSubColumnsPartialArray::InitOthersBody(
     }
     AddOthers(std::move(others));
     return TConclusionStatus::Success();
+}
+
+TConclusion<std::shared_ptr<TSubColumnsPartialArray>> TSubColumnsPartialArray::BuildDictionaryOnly(
+    const ui32 index, const TString& dictionaryBody, const TChunkConstructionData& sourceInfo) const {
+    if (!IsSubColumnsV2()) {
+        return TConclusionStatus::Fail("SubColumns V2 dictionary-only reader requires V2 metadata");
+    }
+    const auto* header = GetColumnPayloadHeader(index);
+    if (!header || !header->GetProto().HasDictionary()) {
+        return TConclusionStatus::Fail("SubColumns V2 dictionary header is not loaded");
+    }
+    const ui32 sourceRecordsCount = std::get<TV2State>(ReadState).SourceRecordsCount;
+    if (sourceInfo.GetRecordsCount() != sourceRecordsCount) {
+        return TConclusionStatus::Fail("SubColumns V2 dictionary context does not match source rows count");
+    }
+    if (dictionaryBody.size() != header->GetProto().GetDictionary().GetDictionaryBlobSize()) {
+        return TConclusionStatus::Fail("SubColumns V2 dictionary body size does not match header");
+    }
+    const TChunkConstructionData context(sourceRecordsCount, nullptr,
+        NSubColumns::GetArrowTypeForValueType(static_cast<NSubColumns::EValueType>(header->GetProto().GetValueType())),
+        sourceInfo.GetDefaultSerializer(), std::nullopt, header->BuildAdditionalAccessorData());
+    auto result = NSubColumns::BuildDictionaryOnlyValues(header->BuildAccessorConstructor(), dictionaryBody, context);
+    if (result.IsFail()) {
+        return result;
+    }
+    auto values = result.DetachResult();
+    if (!values) {
+        return TConclusionStatus::Fail("SubColumns V2 key is not dictionary encoded");
+    }
+    if (header->GetProto().GetRecordsCount() < sourceRecordsCount && !values->null_count()) {
+        auto nullValue = NArrow::TStatusValidator::GetValid(arrow::MakeArrayOfNull(values->type(), 1));
+        values = NArrow::TStatusValidator::GetValid(arrow::Concatenate({ values, nullValue }));
+    }
+    if (values->length() > Max<ui32>()) {
+        return TConclusionStatus::Fail("SubColumns V2 dictionary values count exceeds uint32");
+    }
+    TPartialColumnsData columns;
+    columns.AddColumn(index, std::make_shared<TTrivialArray>(values));
+    return std::shared_ptr<TSubColumnsPartialArray>(
+        new TSubColumnsPartialArray(ReadState, std::move(columns), std::nullopt, GetDataType(), values->length(), Settings));
 }
 
 bool TSubColumnsPartialArray::HasV2PathValues(const NSubColumns::NV2::TReadLayout::TPathAddress& address) const {

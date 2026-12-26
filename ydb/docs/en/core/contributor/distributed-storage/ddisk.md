@@ -115,10 +115,10 @@ The reply contains one result per original segment in input order. A piece failu
 
 A destination DDisk in the Broken state rejects new Sync requests with top-level `BROKEN`. Once it enters Stopping, it rejects new requests with `SESSION_MISMATCH`. If the destination is Broken when an in-flight Sync completes, both the top-level status and all segment statuses are `BROKEN`, even during shutdown.
 
-If a source read returns `BROKEN` and the destination is still running when Sync completes, Sync returns `ERROR` overall and `BROKEN` for the affected segment. For the same source error, if the destination is stopping but is not Broken, Sync returns `SESSION_MISMATCH` overall. The segment statuses depend on whether the destination has committed the chunk mapping:
+If a source read returns `BROKEN` and the destination is still running when Sync completes, Sync returns `ERROR` overall and `BROKEN` for the affected segment. For the same source error, if the destination is stopping but is not Broken, Sync returns `SESSION_MISMATCH` overall. When Sync prepares the reply, it checks whether a chunk allocation is still in progress for the destination pair (`TabletId`, `VChunkIndex`).
 
-- Before the commit, all segments return `SESSION_MISMATCH`.
-- After the commit, the affected segment retains `BROKEN`. For example, if the first source returned `BROKEN` and shutdown interrupts the read from the second source, the two segment statuses are `BROKEN` and `SESSION_MISMATCH`, respectively.
+- If an allocation is in progress, all segments receive `SESSION_MISMATCH`, even if another write started the allocation.
+- If no allocation is in progress, the affected segment retains `BROKEN`. This applies both before allocation starts and after the mapping is committed. For example, suppose the first source returns `BROKEN` for a new virtual chunk and shutdown interrupts the second source read before allocation starts. The first segment returns `BROKEN` and the second returns `SESSION_MISMATCH`.
 
 The operation reports `TEvSyncResult` after processing its destination work. It does not erase source PB records. The client decides when enough replicas have been flushed, whether repair is required, and when [PB erase](persistent-buffer.md#erase) is safe. A PB source can be remote even when it occupies the same logical DBG index as the destination DDisk.
 

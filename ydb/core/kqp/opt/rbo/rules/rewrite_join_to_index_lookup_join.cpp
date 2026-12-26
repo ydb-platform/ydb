@@ -101,14 +101,13 @@ struct TLookupKey {
     TInfoUnitId LeftIU;
     TInfoUnitId RightIU;
     TString Column;
+    TVector<TInfoUnitId> EqualLeftKeys = {};
 };
 
 struct TKeyMatch {
-    // Represents a constant prefix keys.
+    // One entry per storage column, including all the equalities on it.
     TVector<TLookupKey> PrefixKeys;
-    // Represents a lookup keys.
     TVector<TLookupKey> LookupKeys;
-    // Represents a join keys which are not present in the right side index.
     TVector<TLookupKey> ResidualKeys;
 };
 
@@ -116,42 +115,32 @@ std::optional<TKeyMatch> MatchKeyPrefix(const TOpJoin& join, const TOpRead& read
                                         size_t pointPrefixLen, const TInfoUnitRegistry& registry) {
     Y_ENSURE(pointPrefixLen < keyColumnNames.size());
 
+    TKeyMatch match;
     THashMap<TString, TLookupKey> keyByColumn;
     for (const auto& [leftIU, rightIU, equalNulls] : join.JoinKeys.Items()) {
         Y_ENSURE(read.GetColumns().Contains(rightIU), "Cannot find a join key in input columns.");
         const auto column = registry.Get(rightIU).GetColumnName();
-        if (!keyByColumn.emplace(column, TLookupKey{leftIU, rightIU, column}).second) {
-            return std::nullopt;
+        auto [it, inserted] = keyByColumn.emplace(column, TLookupKey{leftIU, rightIU, column});
+        if (!inserted) {
+            it->second.EqualLeftKeys.push_back(leftIU);
         }
     }
 
-    TKeyMatch match;
-    THashSet<TString> takenKeys;
-    const auto end = keyByColumn.end();
     for (size_t i = 0; i < keyColumnNames.size(); ++i) {
         const auto it = keyByColumn.find(keyColumnNames[i]);
-        if (i < pointPrefixLen) {
-            if (it != end) {
-                const auto key = it->second;
-                match.PrefixKeys.push_back(key);
-                takenKeys.insert(key.Column);
+        if (it == keyByColumn.end()) {
+            if (i >= pointPrefixLen) {
+                break;
             }
             continue;
         }
-
-        if (it == end) {
-            break;
-        }
-
-        const auto key = it->second;
-        match.LookupKeys.push_back(key);
-        takenKeys.insert(key.Column);
+        auto& keys = i < pointPrefixLen ? match.PrefixKeys : match.LookupKeys;
+        keys.push_back(std::move(it->second));
+        keyByColumn.erase(it);
     }
 
-    for (const auto& [column, key] : keyByColumn) {
-        if (!takenKeys.contains(column)) {
-            match.ResidualKeys.push_back(key);
-        }
+    for (auto& [column, key] : keyByColumn) {
+        match.ResidualKeys.push_back(std::move(key));
     }
 
     if (match.LookupKeys.empty()) {
@@ -169,6 +158,11 @@ bool KeyTypesMatch(const IOperator& leftInput, const IOperator& rightInput, cons
         if (!leftType || !rightType || leftType != rightType) {
             return false;
         }
+        for (const auto other : key.EqualLeftKeys) {
+            if (StripOptional(leftInput.GetIUType(other, ctx)) != rightType) {
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -176,6 +170,44 @@ bool KeyTypesMatch(const IOperator& leftInput, const IOperator& rightInput, cons
 bool KeyTypesMatch(const IOperator& leftInput, const IOperator& rightInput, const TKeyMatch& keys, TExprContext& ctx) {
     return KeyTypesMatch(leftInput, rightInput, keys.LookupKeys, ctx) && KeyTypesMatch(leftInput, rightInput, keys.PrefixKeys, ctx)
         && KeyTypesMatch(leftInput, rightInput, keys.ResidualKeys, ctx);
+}
+
+// A null lookup component skips the probe but preserves the left row for Left and LeftOnly.
+TIntrusivePtr<IOperator> PrepareLookupKeys(TIntrusivePtr<IOperator> leftInput, TKeyMatch& keys, TPositionHandle pos,
+                                           TExprContext& ctx, TPlanProps& props) {
+    const auto column = [&](TInfoUnitId iu) { return MakeColumnAccess(iu, pos, &ctx, &props); };
+    TVector<TExpression> equalities;
+    const auto addEqualities = [&](const TLookupKey& key) {
+        for (const auto other : key.EqualLeftKeys) {
+            equalities.push_back(MakeBinaryPredicate("==", column(key.LeftIU), column(other)));
+        }
+    };
+
+    // A residual still needs one comparison with the fetched row. If its left values disagree,
+    // suppress the lookup by making the first probe component null.
+    for (const auto& key : keys.ResidualKeys) {
+        addEqualities(key);
+    }
+
+    TMapIUs expressions;
+    for (auto& key : keys.LookupKeys) {
+        addEqualities(key);
+        if (equalities.empty()) {
+            continue;
+        }
+        const auto matches = MakeBinaryPredicate("Coalesce", MakeConjunction(equalities), MakeConstant("Bool", "false", pos, &ctx));
+        // If also handles optional keys when physical-stage peephole lowering is disabled.
+        auto guarded = ctx.NewCallable(pos, "If", {
+            matches.GetExpressionBody(), column(key.LeftIU).GetExpressionBody(), ctx.NewCallable(pos, "Null", {})});
+        const auto id = props.InfoUnitRegistry.AddGenerated("conditional_lookup_key");
+        expressions.Add(id, TExpression(guarded, &ctx, &props));
+        key.LeftIU = id;
+        equalities.clear();
+    }
+    if (expressions.Keys().Empty()) {
+        return leftInput;
+    }
+    return MakeIntrusive<TOpMap>(std::move(leftInput), pos, std::move(expressions));
 }
 
 bool IsUsablePointPrefix(const TOpRead::TRangeInfo& ranges, const TVector<TString>& keyColumnNames, const TString& joinKind,
@@ -340,6 +372,7 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
         return input;
     }
 
+    auto leftInput = PrepareLookupKeys(join->GetLeftInput(), *keys, join->Pos, ctx.ExprCtx, props);
     TOpTableLookup::TLookupKeys lookupKeys;
     for (const auto& key : keys->LookupKeys) {
         lookupKeys.Append(key.LeftIU, key.Column);
@@ -354,6 +387,9 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
         keyPrefix.Columns = ranges.PointColumns;
         for (const auto& key : keys->PrefixKeys) {
             keyPrefix.Equalities.Append(key.LeftIU, key.Column);
+            for (const auto other : key.EqualLeftKeys) {
+                keyPrefix.Equalities.Append(other, key.Column);
+            }
         }
         prefix = std::move(keyPrefix);
     }
@@ -366,7 +402,7 @@ TIntrusivePtr<IOperator> TRewriteJoinToIndexLookupJoinRule::SimpleMatchAndApply(
     YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Rewriting a " << joinKind << " join into an index lookup join of "
                                  << table.Path().StringValue();
 
-    auto lookup = MakeIntrusive<TOpTableLookup>(join->GetLeftInput(), join->Pos, read->GetTable(), read->GetColumns(),
+    auto lookup = MakeIntrusive<TOpTableLookup>(std::move(leftInput), join->Pos, read->GetTable(), read->GetColumns(),
                                                 std::move(lookupKeys), joinKind, fetchedRowFilter, prefix, std::move(residualJoinKeys));
     return MakeIntrusive<TOpIndexLookupJoin>(std::move(lookup), join->Pos, joinKind, join->JoinKeys);
 }

@@ -34,7 +34,12 @@ void TMoveDataCoordinator::OnChangesFinished(const NOlap::TColumnEngineChanges& 
         if (ttl->IsAborted()) {
             if (ownRewrite) {
                 for (const auto& portion : ttl->GetPortionsToAccess()) {
-                    State->Portions.OnRewriteAborted(portion->GetPortionId());
+                    if (Self->TablesManager.HasTable(portion->GetPathId())) {
+                        State->Portions.OnRewriteAborted(portion->GetPortionId());
+                        State->RetryOnWakeup = true;
+                    } else {
+                        State->Portions.OnPortionRetired(portion->GetPortionId());
+                    }
                 }
             }
         } else {
@@ -216,6 +221,9 @@ void TMoveDataCoordinator::OnBatch(TEvMoveData::TEvBatch::TPtr& ev, const TActor
         const auto portion = granule ? granule->GetPortionOptional(item.PortionId, false) : nullptr;
         if (portion) {
             State->Portions.Add(portion, granule->HasInsertedPortion(item.PortionId));
+            if (granule->IsDropped()) {
+                State->Portions.OnPortionRetired(item.PortionId);
+            }
         }
     }
     Self->Counters.GetCSCounters().OnMoveDataUnmatchedPortions(batch.NoMatchedGroups);
@@ -232,10 +240,14 @@ void TMoveDataCoordinator::OnShardWakeup() {
     if (!State || State->Phase != EPhase::ProcessingPortions) {
         return;
     }
-    if (State->ScanActor || !State->InFlightRewrites.empty()) {
+    if (!State->InFlightRewrites.empty()) {
+        return;
+    }
+    if (State->ScanActor && !State->RetryOnWakeup) {
         return;
     }
     if (State->Portions.HasRewriteCandidates()) {
+        State->RetryOnWakeup = false;
         TryStartPortionRewrites();
     }
 }
@@ -312,11 +324,22 @@ void TMoveDataCoordinator::ReplyAndFinish(NKikimrTabletBase::TEvMoveDataResponse
 }
 
 void TMoveDataCoordinator::TryStartPortionRewrites() {
+    // A failed task must not be resubmitted by another completion or scan batch in the same round.
+    if (State->RetryOnWakeup) {
+        return;
+    }
     if (!NYDBTest::TControllers::GetColumnShardController()->IsBackgroundEnabled(NYDBTest::ICSController::EBackground::MoveData)) {
         return;
     }
     auto& index = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
     auto portions = State->Portions.NextBatch(MaxMoveDataPortionsPerBatch);
+    EraseIf(portions, [this](const auto& portion) {
+        if (Self->TablesManager.HasTable(portion->GetPathId())) {
+            return false;
+        }
+        State->Portions.OnPortionRetired(portion->GetPortionId());
+        return true;
+    });
     if (portions.empty()) {
         return;
     }

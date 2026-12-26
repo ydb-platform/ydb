@@ -38,6 +38,7 @@ constexpr ui32 NewGroup = 2181038081;
 constexpr ui32 MidGroup = 2181038082;
 constexpr ui64 TabletId = TTestTxConfig::TxTablet0;
 constexpr ui64 TableId = 1;
+constexpr ui64 SecondTableId = 2;
 
 TActorId BootTablet(TTestBasicRuntime& runtime, const TIntrusivePtr<TTabletStorageInfo>& info, const TActorId& launcher = {}) {
     auto setupInfo = MakeIntrusive<TTabletSetupInfo>(&CreateColumnShard, TMailboxType::Simple, ui32(0), TMailboxType::Simple, ui32(0));
@@ -68,6 +69,13 @@ const TEvPrivate::TEvWriteIndex* AsWriteIndex(const IEventHandle::TPtr& ev) {
     }
     return dynamic_cast<const TEvPrivate::TEvWriteIndex*>(ev->GetBase());
 }
+
+// The standard test controller forces one portion per metadata batch.
+class TMixedRewriteController: public NYDBTest::NColumnShard::TController {
+    ui64 DoGetMetadataRequestSoftMemoryLimit(ui64 defaultValue) const override {
+        return defaultValue;
+    }
+};
 
 class TGCTrackingController: public NYDBTest::NColumnShard::TController {
 public:
@@ -106,10 +114,10 @@ public:
     }
 
     // The write id doubles as the tx id.
-    void Write(const ui64 txId, const ui64 fromRow, const ui64 toRow) {
+    void Write(const ui64 txId, const ui64 fromRow, const ui64 toRow, const ui64 tableId = TableId) {
         std::vector<ui64> writeIds;
         UNIT_ASSERT(
-            WriteData(Runtime, Sender, TabletId, txId, TableId, MakeTestBlob({ fromRow, toRow }, Table.Schema), Table.Schema, &writeIds));
+            WriteData(Runtime, Sender, TabletId, txId, tableId, MakeTestBlob({ fromRow, toRow }, Table.Schema), Table.Schema, &writeIds));
         ReadStep = ProposeCommit(Runtime, Sender, TabletId, txId, writeIds);
         PlanCommit(Runtime, Sender, TabletId, ReadStep, TSet<ui64>{ txId });
     }
@@ -194,6 +202,43 @@ public:
 
     auto DropTable() {
         return SetupSchema(Runtime, Sender, TTestSchema::DropTableTxBody(TableId, 2), 1001);
+    }
+
+    void WriteAndReassignTwoTables() {
+        const auto create = TTestSchema::CreateTableTxBody(SecondTableId, false, Table.Schema, Table.Pk, {}, /*generation=*/1);
+        Y_UNUSED(SetupSchema(Runtime, Sender, create, SchemaTxId + 1));
+        Write(1, 0, 1000);
+        Write(2, 0, 1000, SecondTableId);
+        Controller->WaitCompactions(TDuration::Seconds(10));
+        ReassignPastWrittenData();
+    }
+
+    size_t DropTableDuringRewrite() {
+        TBlockEvents<IEventHandle> rewrites(Runtime, [](const auto& ev) {
+            const auto* writeIndex = AsWriteIndex(ev);
+            return writeIndex && writeIndex->GetPutStatus() == NKikimrProto::OK &&
+                   std::dynamic_pointer_cast<NOlap::TTTLColumnEngineChanges>(writeIndex->IndexChanges);
+        });
+        StartMove();
+        UNIT_ASSERT(!DriveGate(150, {}, [&] {
+            return !rewrites.empty();
+        }));
+        UNIT_ASSERT(!rewrites.empty());
+        UNIT_ASSERT(!LivePortionBlobs(*NewGroupProxy, TabletId).empty());
+        auto changes = AsWriteIndex(rewrites.front())->IndexChanges;
+        DropTable();
+        rewrites.Stop().Unblock();
+
+        Runtime.WaitFor("rewrite cancelled before publication", [&] {
+            return changes->IsAborted();
+        }, TDuration::Seconds(10));
+        THashSet<TInternalPathId> paths;
+        for (const auto& portion : changes->GetPortionsToAccess()) {
+            paths.insert(portion->GetPathId());
+        }
+        changes.reset();
+        AssertSuccess(WaitForCleanupAndResponse(150));
+        return paths.size();
     }
 
     void DropTableWithPendingDeletes() {
@@ -310,8 +355,8 @@ public:
     }
 
     // Reads at (ReadStep, 1), which skips a write committed in the latest plan step.
-    ui64 ReadRows() {
-        return ReadAllAsBatch(Runtime, TableId, NOlap::TSnapshot(ReadStep.Val(), 1), Table.Schema)->num_rows();
+    ui64 ReadRows(ui64 tableId = TableId) {
+        return ReadAllAsBatch(Runtime, tableId, NOlap::TSnapshot(ReadStep.Val(), 1), Table.Schema)->num_rows();
     }
 
 private:
@@ -615,27 +660,24 @@ Y_UNIT_TEST_SUITE(TColumnShardMoveDataE2E) {
         TMoveDataFixture f;
         f.Controller->DisableBackground(EBackground::TTL);
         f.WriteAndReassignPastData();
-        TBlockEvents<IEventHandle> rewrites(f.Runtime, [](const auto& ev) {
-            const auto* writeIndex = AsWriteIndex(ev);
-            return writeIndex && writeIndex->GetPutStatus() == NKikimrProto::OK &&
-                   std::dynamic_pointer_cast<NOlap::TTTLColumnEngineChanges>(writeIndex->IndexChanges);
-        });
-        f.StartMove();
-        UNIT_ASSERT(!f.DriveGate(150, {}, [&] {
-            return !rewrites.empty();
-        }));
-        UNIT_ASSERT(!rewrites.empty());
-        UNIT_ASSERT(!LivePortionBlobs(*f.NewGroupProxy, TabletId).empty());
-        f.DropTable();
-        rewrites.Stop().Unblock();
-
-        f.AssertSuccess(f.WaitForCleanupAndResponse(150));
+        f.DropTableDuringRewrite();
         // A same-generation delete can cancel Keep. First GC advances the barrier even on a quiet group.
         f.Restart();
         f.DriveGate(150, {}, [&] {
             return LivePortionBlobs(*f.NewGroupProxy, TabletId).empty();
         });
         UNIT_ASSERT_C(LivePortionBlobs(*f.NewGroupProxy, TabletId).empty(), "replacement blobs survived DROP TABLE");
+    }
+
+    Y_UNIT_TEST(DropCancelsMixedRewriteAndRetriesSurvivingTable) {
+        auto controller = NYDBTest::TControllers::RegisterCSControllerGuard<TMixedRewriteController>();
+        TMoveDataFixture f(true, TTestSchema::CreateInitShardTxBody(TableId, false, TTestSchema::YdbSchema(), TTestSchema::YdbPkSchema()));
+        f.Controller->DisableBackground(EBackground::TTL);
+        f.WriteAndReassignTwoTables();
+        UNIT_ASSERT_VALUES_EQUAL(f.DropTableDuringRewrite(), 2u);
+        UNIT_ASSERT(LivePortionBlobs(*f.OldGroupProxy, TabletId).empty());
+        f.Write(3, 1000, 1001, SecondTableId);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReadRows(SecondTableId), 1000u);
     }
 
     Y_UNIT_TEST(SuccessAfterTargetDeletesAreCollectedSurvivesRestart) {

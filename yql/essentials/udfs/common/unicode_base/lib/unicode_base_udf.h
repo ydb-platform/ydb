@@ -5,6 +5,13 @@
 #include <yql/essentials/utils/utf8.h>
 #include <yql/essentials/public/udf/arrow/udf_arrow_helpers.h>
 
+#include <util/system/compiler.h>
+
+Y_PRAGMA_DIAGNOSTIC_PUSH
+Y_PRAGMA_NO_UNUSED_PARAMETER
+#include <arrow/util/utf8.h>
+Y_PRAGMA_DIAGNOSTIC_POP
+
 #include <library/cpp/string_utils/levenshtein_diff/levenshtein_diff.h>
 #include <library/cpp/unicode/normalization/normalization.h>
 #include <library/cpp/unicode/set/unicode_set.h>
@@ -16,11 +23,14 @@
 #include <util/string/subst.h>
 #include <util/charset/wide.h>
 #include <util/charset/utf8.h>
+#include <util/generic/noncopyable.h>
 #include <util/generic/scope.h>
 #include <util/string/strip.h>
 #include <util/string/ascii.h>
 #include <util/charset/unidata.h>
 #include <util/generic/ylimits.h>
+
+#include <vector>
 
 using namespace NYql;
 using namespace NUdf;
@@ -308,10 +318,69 @@ struct TReverser: public TOperationMixin<TReverser> {
 };
 
 struct TStripper: public TOperationMixin<TStripper> {
-    static TString Execute(TStringRef inputRef) {
-        const TUtf32String input = UTF8ToUTF32<true>(inputRef);
-        const auto& result = StripString(input, IsUnicodeSpaceAdapter(input.begin()));
-        return WideToUTF8(result);
+    // The view may refer to Scratch_; the mixins consume it while TResult is alive.
+    class TResult: private TNonCopyable {
+    public:
+        explicit TResult(TStringBuf input)
+            : View_(StripString(input))
+        {
+            if (View_.empty()) {
+                return;
+            }
+
+            // Arrow's searches require valid UTF-8.
+            arrow::util::InitializeUTF8();
+            const auto* begin = reinterpret_cast<const ui8*>(View_.data());
+            const auto* end = begin + View_.size();
+            auto* trimmedBegin = begin;
+            auto* trimmedEnd = end;
+            const auto nonSpace = [](ui32 rune) { return !IsSpace(rune); };
+            if (!arrow::util::ValidateUTF8(begin, View_.size()) ||
+                !arrow::util::UTF8FindIf(begin, end, nonSpace, &trimmedBegin)) {
+                View_ = StripMalformed(input);
+                return;
+            }
+
+            if (trimmedBegin != end) {
+                // Exclude the first retained rune: the reverse scan can step one byte
+                // before its range and returns the position just after a match.
+                const auto* afterFirst = trimmedBegin + UTF8RuneLen(*trimmedBegin);
+                if (!arrow::util::UTF8FindIfReverse(afterFirst, end, nonSpace, &trimmedEnd)) {
+                    View_ = StripMalformed(input);
+                    return;
+                }
+            }
+            View_ = TStringBuf(reinterpret_cast<const char*>(trimmedBegin), trimmedEnd - trimmedBegin);
+        }
+
+        operator TStringBuf() const noexcept {
+            return View_;
+        }
+
+    private:
+        TStringBuf StripMalformed(TStringBuf input) {
+            Scratch_.resize(input.size());
+            size_t count = 0;
+            UTF8ToWideImpl<true>(input.data(), input.size(), Scratch_.data(), count);
+            const TUtf32StringBuf wide(Scratch_.data(), count);
+            const auto trimmed = StripString(wide, IsUnicodeSpaceAdapter(wide.begin()));
+
+            // Encode in place: each UTF-32 element is read before emitting at
+            // most four bytes, so the write cursor cannot overtake the reader.
+            static_assert(WideToUTF8BufferSize(1) <= sizeof(wchar32));
+            auto* bytes = reinterpret_cast<char*>(Scratch_.data());
+            size_t written = 0;
+            WideToUTF8(trimmed.data(), trimmed.size(), bytes, written);
+            Y_ENSURE(written <= Max<ui32>(), "Unicode::Strip: UTF-8 string is too long");
+            return TStringBuf(bytes, written);
+        }
+
+        std::vector<wchar32, TStdAllocatorForUdf<wchar32>> Scratch_;
+        TStringBuf View_;
+    };
+
+    static TResult Execute(TStringRef input) {
+        return TResult(input);
     }
     DISABLE_IMPICT_ARGUMENT_CAST;
 };

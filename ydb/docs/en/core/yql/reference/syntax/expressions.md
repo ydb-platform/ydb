@@ -248,6 +248,20 @@ The `COMPACT` modifier must be used with care. Since the hash table is built in-
 Since YQL imposes a limit on the query size in bytes (it's about 1Mb), add large lists of values to your query by URLs and use the [ParseFile](../builtins/basic.md#parsefile) function.
 {% endif %}
 
+### Comparisons with NULL {#in-null}
+
+Query Service uses ANSI semantics by default. When the left operand of `IN` is a non-null scalar and the right operand is a list, the result is:
+
+| Condition | Result |
+| --- | --- |
+| The list contains an equal value, whether or not it also contains `NULL` | `TRUE` |
+| No value matches and the list contains `NULL` | `NULL` |
+| No value matches and the list contains no `NULL` | `FALSE` |
+
+A `WHERE` clause keeps only rows for which its condition is `TRUE`. To distinguish `FALSE` from `NULL`, return the result of `IN` in the `SELECT` list.
+
+To explicitly select ANSI or legacy behavior, use the [pragmas for `IN`](pragma.md#ansiinforemptyornullableitemscollections).
+
 ### Examples
 
 ```yql

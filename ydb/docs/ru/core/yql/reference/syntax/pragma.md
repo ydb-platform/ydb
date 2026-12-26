@@ -189,19 +189,14 @@ StrictJoinKeyTypes является [scoped](#pragmascope) настройкой.
 
 {% endif %}
 
-### AnsiInForEmptyOrNullableItemsCollections
+### AnsiInForEmptyOrNullableItemsCollections {#ansiinforemptyornullableitemscollections}
 
-| Тип значения | По умолчанию |
-| --- | --- |
-| Флаг | false |
+Прагма включает [семантику ANSI для `IN`](expressions.md#in-null) при сравнении с `NULL` и обработке пустого набора. В Query Service эта семантика действует по умолчанию. Чтобы явно включить её, укажите `PRAGMA AnsiInForEmptyOrNullableItemsCollections;`. Чтобы явно выбрать прежнее поведение, укажите `PRAGMA DisableAnsiInForEmptyOrNullableItemsCollections;`.
 
-Наличие этой прагмы приводит поведение оператора `IN` в соответствие со стандартом в случае наличия `NULL` в левой или правой части оператора `IN`. Также изменено поведение `IN` в случае, когда справа был Tuple с элементами разных типов. Примеры:
+Прагма также влияет на сравнение с кортежем, элементы которого имеют разные типы. Примеры различий с прежним режимом:
 
-`1 IN (2, 3, NULL) = NULL (было Just(False))`
-`NULL IN () = Just(False) (было NULL)`
-`(1, null) IN ((2, 2), (3, 3)) = Just(False) (было NULL)`
-
-Подробнее про поведение `IN` при наличии `NULL`ов в операндах можно почитать [здесь](expressions.md#in). Явным образом выбрать старое поведение можно указав прагму `DisableAnsiInForEmptyOrNullableItemsCollections`. Если никакой прагмы не задано, то выдается предупреждение и работает старый вариант.
+- `NULL IN ()` возвращает `FALSE`; в прежнем режиме результатом был `NULL`.
+- `(1, NULL) IN ((2, 2), (3, 3))` возвращает `FALSE`; в прежнем режиме результатом был `NULL`.
 
 ### AnsiRankForNullableKeys
 

@@ -1,1 +1,1 @@
-Added `ydb admin cluster maintenance` to request and manage maintenance permissions for hosts, nodes, and physical disks. Use `ydb admin node list`, `get`, `drain`, and `cordon` to inspect nodes and control tablet placement.
+**_(Experimental)_** Added `ydb admin cluster maintenance` to request and manage maintenance permissions for hosts, nodes, and physical disks. Use `ydb admin node list`, `get`, `drain`, and `cordon` to inspect nodes and control tablet placement.

@@ -673,6 +673,7 @@ namespace NYdb::NConsoleClient {
         : TYdbReadOnlyCommand("list", {}, "List bridge state, storage synchronization and rollback progress.")
         , AllowEmptyDatabase(allowEmptyDatabase)
     {
+        Experimental = true;
     }
 
     void TCommandBridgeList::Config(TConfig& config) {

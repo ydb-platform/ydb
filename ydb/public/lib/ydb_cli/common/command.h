@@ -53,6 +53,7 @@ public:
     bool Visible = true;
     bool Hidden = false;
     bool Dangerous = false;
+    bool Experimental = false;
     bool Local = false;
     bool OnlyExplicitProfile = false;
     const TClientCommand* Parent;
@@ -408,6 +409,8 @@ public:
         bool shortForm = false
     );
 
+    virtual bool IsExperimental() const { return Experimental; }
+
     void Hide();
     void MarkDangerous();
     void UseOnlyExplicitProfile();
@@ -422,6 +425,10 @@ protected:
     virtual void Parse(TConfig& config);
     virtual void Validate(TConfig& config);
     virtual int Run(TConfig& config);
+
+    // A scoped warning for commands where only some options or object types use a draft API.
+    TString ExperimentalNote;
+    void PrintHelpDescription(TStringStream& stream, const NColorizer::TColors& colors, bool isTree) const;
 
     void SetFreeArgTitle(size_t pos, const TString& title, const TString& help);
     virtual void SetCustomUsage(TConfig& config);
@@ -455,6 +462,7 @@ public:
         TString prefix = {},
         bool shortForm = false
     ) override;
+    bool IsExperimental() const override;
     virtual void SetFreeArgs(TConfig& config);
     bool HasSelectedCommand() const { return SelectedCommand; }
 

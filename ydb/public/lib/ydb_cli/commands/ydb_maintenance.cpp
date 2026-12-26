@@ -316,7 +316,9 @@ public:
     TMaintenanceCommand(const TString& name, const TString& description, bool readOnly = false)
         : TYdbSimpleCommand(name, {}, description)
         , ReadOnly(readOnly)
-    {}
+    {
+        Experimental = true;
+    }
 
     void Config(TConfig& config) override {
         TYdbSimpleCommand::Config(config);

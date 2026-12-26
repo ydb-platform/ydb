@@ -411,6 +411,7 @@ int TCommandCopySchemeObject::Run(TConfig& config) {
 TCommandDescribe::TCommandDescribe()
     : TYdbOperationCommand("describe", std::initializer_list<TString>(), "Show information about object at given object")
 {
+    ExperimentalNote = "Describing asynchronous replications and transfers uses a draft YDB API. The output for these objects may change.";
     OutputStream = &Cout;
 }
 

@@ -66,6 +66,7 @@ TCommandBridgeSetDatabaseMode::TCommandBridgeSetDatabaseMode()
         "Requires bridge_config.enable_non_uniform_storage=true. For serverless databases, select their shared database; "
         "the change affects all its serverless databases. Existing data is preserved.")
 {
+    Experimental = true;
     CompletionDescription = "Change bridge mode of the database";
 }
 
@@ -114,6 +115,7 @@ TCommandBridgeUpdate::TCommandBridgeUpdate(bool allowEmptyDatabase)
     : TYdbCommand("update", {}, "Update cluster state in bridge mode")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
+    Experimental = true;
 }
 
 void TCommandBridgeUpdate::Config(TConfig& config) {
@@ -204,6 +206,7 @@ TCommandBridgeRollback::TCommandBridgeRollback(bool allowEmptyDatabase)
         "The report covers static and connected dynamic nodes.")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
+    Experimental = true;
     CompletionDescription = "Roll a converted cluster back to non-bridged mode";
 }
 
@@ -249,6 +252,7 @@ TCommandBridgeSwitchover::TCommandBridgeSwitchover(bool allowEmptyDatabase)
     : TYdbCommand("switchover", {}, "Perform a planned, graceful switchover to a new primary pile")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
+    Experimental = true;
 }
 
 void TCommandBridgeSwitchover::Config(TConfig& config) {
@@ -282,6 +286,7 @@ TCommandBridgeFailover::TCommandBridgeFailover(bool allowEmptyDatabase)
     : TYdbCommand("failover", {}, "Perform an emergency failover when one or more piles become unresponsive")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
+    Experimental = true;
 }
 
 void TCommandBridgeFailover::Config(TConfig& config) {
@@ -322,6 +327,7 @@ TCommandBridgeTakedown::TCommandBridgeTakedown(bool allowEmptyDatabase)
     : TYdbCommand("takedown", {}, "Gracefully take a pile down for maintenance")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
+    Experimental = true;
 }
 
 void TCommandBridgeTakedown::Config(TConfig& config) {
@@ -361,6 +367,7 @@ TCommandBridgeJoinPile::TCommandBridgeJoinPile(bool allowEmptyDatabase)
         "Requests background synchronization. Use bridge list to check when the pile becomes SYNCHRONIZED.")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
+    Experimental = true;
     CompletionDescription = "Join or rejoin a pile and request synchronization";
 }
 
@@ -397,6 +404,7 @@ TCommandBridgeConvert::TCommandBridgeConvert(bool allowEmptyDatabase)
         "converted in the background.")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
+    Experimental = true;
     CompletionDescription = "Convert a non-bridged cluster into a bridged one with a single pile";
 }
 
@@ -432,7 +440,9 @@ TCommandBridgeSetS3Keys::TCommandBridgeSetS3Keys(bool allowEmptyDatabase)
     : TYdbCommand("set-s3-keys", {}, "Install or rotate the S3 credentials for a backup pile. "
         "After acceptance, follow member revisions with admin cluster bridge list groups --pile <pile> --detailed.")
     , AllowEmptyDatabase(allowEmptyDatabase)
-{}
+{
+    Experimental = true;
+}
 
 void TCommandBridgeSetS3Keys::Config(TConfig& config) {
     TYdbCommand::Config(config);
@@ -477,6 +487,7 @@ TCommandBridgeProvisionPile::TCommandBridgeProvisionPile(bool allowEmptyDatabase
         "then set it to DISCONNECTED. Run join-pile to start synchronization.")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
+    Experimental = true;
 }
 
 void TCommandBridgeProvisionPile::Config(TConfig& config) {
@@ -508,6 +519,7 @@ TCommandBridgeDestroyPile::TCommandBridgeDestroyPile(bool allowEmptyDatabase)
         "This cannot be undone. Waits for removal to complete; afterwards, the pile and its hosts can be removed from the bridge config.")
     , AllowEmptyDatabase(allowEmptyDatabase)
 {
+    Experimental = true;
     CompletionDescription = "Destroy a DISCONNECTED pile along with ALL ITS DATA";
 }
 

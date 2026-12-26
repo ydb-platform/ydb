@@ -61,6 +61,13 @@ public:
     // Returns true when requests to nodeId are configured to fail.
     [[nodiscard]] virtual bool IsNodeDisabled(ui32 nodeId) const = 0;
 
+    // Makes subsequent PBuffer writes to nodeId reach the node, while the
+    // caller gets an undelivery error instead of the reply.
+    virtual void LoseWriteRepliesFromNode(ui32 nodeId) = 0;
+
+    // Returns true when the replies to PBuffer writes to nodeId are lost.
+    [[nodiscard]] virtual bool AreWriteRepliesLost(ui32 nodeId) const = 0;
+
     // Arms a fault rule; armed rules are listed by GetFaultRules.
     // Appends the rule. Safe to call concurrently with requests.
     virtual void ArmFaultRule(TFaultRule rule) = 0;

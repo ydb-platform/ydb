@@ -53,17 +53,30 @@ class TChaosInjectorControlMock final: public NTransport::IChaosInjectorControl
 public:
     void DisableNode(ui32 nodeId) override
     {
+        NodesWithLostWriteReplies.erase(nodeId);
         DisabledNodes.insert(nodeId);
     }
 
     void EnableNode(ui32 nodeId) override
     {
         DisabledNodes.erase(nodeId);
+        NodesWithLostWriteReplies.erase(nodeId);
     }
 
     [[nodiscard]] bool IsNodeDisabled(ui32 nodeId) const override
     {
         return DisabledNodes.contains(nodeId);
+    }
+
+    void LoseWriteRepliesFromNode(ui32 nodeId) override
+    {
+        DisabledNodes.erase(nodeId);
+        NodesWithLostWriteReplies.insert(nodeId);
+    }
+
+    [[nodiscard]] bool AreWriteRepliesLost(ui32 nodeId) const override
+    {
+        return NodesWithLostWriteReplies.contains(nodeId);
     }
 
     void ArmFaultRule(NTransport::TFaultRule rule) override
@@ -83,6 +96,7 @@ public:
 
 private:
     TSet<ui32> DisabledNodes;
+    TSet<ui32> NodesWithLostWriteReplies;
     TVector<NTransport::TFaultRule> Rules;
 };
 
@@ -223,6 +237,21 @@ Y_UNIT_TEST_SUITE(TFastPathServiceTest)
         // The maximum accumulated budget remains one second of bandwidth.
         Runtime->AdvanceCurrentTime(TDuration::Seconds(10));
         checkBudget();
+    }
+
+    Y_UNIT_TEST_F(ShouldApplyWriteRepliesLostChaosMode, TFixture)
+    {
+        auto service = MakeService(0);
+
+        service->SetNodeChaosMode(42, 0, EChaosMode::WriteRepliesLost);
+        AssertChaosMode(*service, 42, 0, EChaosMode::WriteRepliesLost);
+        UNIT_ASSERT(ChaosInjectorControls[0]->AreWriteRepliesLost(42));
+        UNIT_ASSERT(!ChaosInjectorControls[0]->IsNodeDisabled(42));
+        UNIT_ASSERT(!ChaosInjectorControls[1]->AreWriteRepliesLost(42));
+
+        service->SetNodeChaosMode(42, 0, EChaosMode::Enabled);
+        AssertChaosMode(*service, 42, 0, EChaosMode::Enabled);
+        UNIT_ASSERT(!ChaosInjectorControls[0]->AreWriteRepliesLost(42));
     }
 
     Y_UNIT_TEST_F(ShouldUpdateChaosNodeConfig, TFixture)

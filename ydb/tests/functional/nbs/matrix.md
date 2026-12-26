@@ -70,6 +70,7 @@ Update this file when a case lands. Legend:
 | F2.17 | Torn write / power loss | P0 | — | — | blocked | precise-point kill; checksums unimplemented |
 | F2.18 | Interconnect partition | P0 | — | — | blocked | netem/iptables (not in sandbox) |
 | F2.19 | On-disk block corruption | P0 | — | disk_pdisks | blocked | corruption tool; checksums unimplemented |
+| F2.20 | Write replies lost, then tablet restart | P0 | chaos `lose_write_replies` + `tablet_kill` | IndirectWrite | yes | `F2_fault_injection_indirect_write/F2_20_lost_write_replies_then_restart.py` |
 
 ---
 
@@ -137,9 +138,9 @@ Update this file when a case lands. Legend:
 
 | Now | Count | Meaning |
 | --- | --- | --- |
-| yes | 61 | automated in `ydb/tests/functional/nbs/` (parent suite + F1–F5 group suites) plus the F5.7 inventory note |
+| yes | 62 | automated in `ydb/tests/functional/nbs/` (parent suite + F1–F5 group suites) plus the F5.7 inventory note |
 | ready | 0 | first slice landed |
 | prereq | 15 | need `nbs_config` override and/or on-disk PDisks |
 | blocked | 7 | need a new hook (F2.15–F2.19, F3.14, F4.13) |
 
-Total: 83. The first implementation slice (F5 parsers, F1 leftovers, F2.1–F2.11/F2.14, F3 ready, F4 ready) has landed as one-file-per-case suites under `ydb/tests/functional/nbs/F{1..5}_*/`. Next: `nbs_config` override + `use_in_memory_pdisks=False` to unlock the 15 prereq rows.
+Total: 84. The first implementation slice (F5 parsers, F1 leftovers, F2.1–F2.11/F2.14, F3 ready, F4 ready) has landed as one-file-per-case suites under `ydb/tests/functional/nbs/F{1..5}_*/`. Next: `nbs_config` override + `use_in_memory_pdisks=False` to unlock the 15 prereq rows.

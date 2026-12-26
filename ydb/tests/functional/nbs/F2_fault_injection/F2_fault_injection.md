@@ -94,6 +94,19 @@ on local-db mon).
 
 ---
 
+## Lost replies
+
+Runs in `F2_fault_injection_indirect_write`: a cluster where every write goes
+through a coordinator PBuffer. The fault is the tablet-side chaos mode
+`lose_write_replies`: a PBuffer write reaches the node, the reply does not
+reach the tablet. It is not a network partition, so F2.18 stays blocked.
+
+| # | Case | Fault | Assertion |
+| --- | --- | --- | --- |
+| F2.20 | Replies to a write are lost, the write is retried and overwritten, then the tablet restarts | `lose_write_replies` on every PBuffer node of the DBG for 50 ms while the write is in flight; later `tablet_kill` | the write is retried and acked; after the restart every block returns its last acked data, not the data of the attempt whose replies were lost |
+
+---
+
 ## Blocked — harness hook required
 
 Keep these in the matrix. Do not implement a weak substitute that pretends

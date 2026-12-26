@@ -31,6 +31,12 @@ public:
     // Returns true when nodeId is disabled.
     [[nodiscard]] bool IsNodeDisabled(ui32 nodeId) const override;
 
+    // Delivers subsequent PBuffer writes to nodeId and loses their replies.
+    void LoseWriteRepliesFromNode(ui32 nodeId) override;
+
+    // Returns true when the replies to PBuffer writes to nodeId are lost.
+    [[nodiscard]] bool AreWriteRepliesLost(ui32 nodeId) const override;
+
     // Arms a fault rule; armed rules are listed by GetFaultRules.
     void ArmFaultRule(TFaultRule rule) override;
 
@@ -60,7 +66,8 @@ public:
         const TGuardedSgList& data,
         NWilson::TSpan* span) override;
 
-    // Writes to a persistent buffer or returns an undelivery error.
+    // Writes to a persistent buffer or returns an undelivery error. A node
+    // that loses write replies gets the write, the caller gets the error.
     NThreading::TFuture<TEvWritePersistentBufferResult> WriteToPBuffer(
         const THostConnection& connection,
         const NKikimr::NDDisk::TBlockSelector& selector,
@@ -71,7 +78,9 @@ public:
         NWilson::TSpan* span) override;
 
     // Sends the request unless the coordinator is disabled. Replies from
-    // target nodes disabled at dispatch time are reported as undelivered.
+    // target nodes that are disabled or lose write replies at dispatch time
+    // are reported as undelivered. A coordinator that loses write replies
+    // gets the request, and the caller gets one undelivery for every disk.
     void WriteToManyPBuffers(
         const THostConnection& connection,
         const NKikimr::NDDisk::TBlockSelector& selector,
@@ -123,7 +132,7 @@ public:
         const THostConnection& connection) override;
 
 private:
-    struct TDisabledNodes: public TAtomicRefCount<TDisabledNodes>
+    struct TNodeSet: public TAtomicRefCount<TNodeSet>
     {
         THashSet<ui32> NodeIds;
     };
@@ -133,9 +142,13 @@ private:
         TVector<TFaultRule> Items;
     };
 
+    static void AddNode(THotSwap<TNodeSet>& nodes, ui32 nodeId);
+    static void RemoveNode(THotSwap<TNodeSet>& nodes, ui32 nodeId);
+
     const TStorageTransportPtr UnderlyingTransport;
 
-    THotSwap<TDisabledNodes> DisabledNodes{MakeIntrusive<TDisabledNodes>()};
+    THotSwap<TNodeSet> DisabledNodes{MakeIntrusive<TNodeSet>()};
+    THotSwap<TNodeSet> NodesWithLostWriteReplies{MakeIntrusive<TNodeSet>()};
 
     // Serializes writers of FaultRules. THotSwap replaces the pointer
     // without compare-and-swap, so concurrent stores lose updates.

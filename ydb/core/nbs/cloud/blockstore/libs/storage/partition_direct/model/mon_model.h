@@ -57,9 +57,10 @@ struct TChaosConfig
     {
         enum class EChaosMode
         {
-            Disabled,   // Requests to the node are disabled.
-            Enabled,    // Requests to the node are enabled.
-            Partial,    // Only some requests to the node are disabled.
+            Disabled,           // Requests to the node are disabled.
+            Enabled,            // Requests to the node are enabled.
+            Partial,            // Only some requests to the node are disabled.
+            WriteRepliesLost,   // Writes are delivered, replies are lost.
         };
 
         EChaosMode Mode = EChaosMode::Enabled;

@@ -927,6 +927,11 @@ public:
     // A trivial DISTINCT: DISTINCT or a grouping-only aggregate, which just
     // removes duplicate rows.
     bool IsTrivialDistinct() const { return IsDistinctAll() || Aggregations.Keys().Empty(); }
+
+    // Statistics of the distinct keys priced by the join optimizer. After
+    // splitting into stages this estimate applies only to the final one.
+    std::optional<TRBOStatistics> DistinctJoinKeyStats;
+
     // An intermediate aggregate pushed down to column shards. It is computed by
     // the program of the column table read under it, see MatchOlapAggregate.
     bool IsPushedToOlap() const { return PushedToOlap; }

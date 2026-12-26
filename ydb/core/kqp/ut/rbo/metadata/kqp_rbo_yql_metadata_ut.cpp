@@ -808,9 +808,10 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(!op->Props.Metadata->ShuffledByColumns);
     }
 
-    Y_UNIT_TEST(DistinctMetadataFollowsStageConnection) {
+    Y_UNIT_TEST_TWIN(DistinctMetadataFollowsStageConnection, ShuffleElimination) {
         NTests::TIdTestContext f;
-        f.Config->OptShuffleElimination = false;
+        // The assigned connection determines the layout even with elimination disabled.
+        f.Config->OptShuffleElimination = ShuffleElimination;
         const auto a = f.Id(), b = f.Id(), x = f.Id(), y = f.Id();
         auto read = f.Read({a, b});
         read->Props.Metadata.emplace().ShuffledByColumns = TOrderedIUs<>{a};

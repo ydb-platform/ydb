@@ -22,6 +22,8 @@ inline TInfoUnitId GetCBOColumnId(const TJoinColumn& column) {
 
 namespace NKikimr::NKqp::NOpt {
 
+std::optional<TRBOStatistics> EstimateDistinctJoinKeys(const TOptimizerStatistics& input, const TString& key);
+
 struct TRBORelOptimizerNode : public TRelOptimizerNode {
 
     TRBORelOptimizerNode(TVector<TString> labels, TOptimizerStatistics stats, TIntrusivePtr<IOperator> op) :
@@ -67,19 +69,23 @@ struct TRBOProviderContext : public TKqpProviderContext {
     virtual bool IsJoinApplicable(
         const std::shared_ptr<IBaseOptimizerNode>& left,
         const std::shared_ptr<IBaseOptimizerNode>& right,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         NKqp::EJoinAlgoType joinAlgo,
         EJoinKind joinKind
     ) override;
+
+    TConstArrayRef<TJoinImplementation> AdditionalJoinImplementations(EJoinKind kind) const override;
+    void WithPreparedInputs(TJoinImplementation impl, EJoinKind kind, TJoinInput left, TJoinInput right,
+                            TVisitInputs visit) const override;
 
     // With cost-based lookup join, a lookup join costs the lookups of its left rows in the 
     //  target IsJoinApplicable chose, instead of the right side
     virtual TOptimizerStatistics ComputeJoinStats(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint = nullptr) const override;

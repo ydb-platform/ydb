@@ -32,8 +32,8 @@ struct TKqpProviderContext : public TBaseProviderContext {
     virtual bool IsJoinApplicable(
         const std::shared_ptr<IBaseOptimizerNode>& left,
         const std::shared_ptr<IBaseOptimizerNode>& right,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind
     ) override;
@@ -54,11 +54,18 @@ struct TKqpProviderContext : public TBaseProviderContext {
         EJoinAlgoType joinAlgo
     ) const;
 
+    bool CanBroadcast(EJoinKind kind, double rightBytes) const {
+        return kind != EJoinKind::OuterJoin && kind != EJoinKind::Exclusion && rightBytes < CONSTS_MAPJOIN_MAX_RIGHT_BYTES;
+    }
+
+    double ComputeRightShuffleCost(double rows, double bytes) const;
+    double ComputeDistinctRightKeysCost(double rows, double bytes) const;
+
     virtual TOptimizerStatistics ComputeJoinStats(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint = nullptr) const override;
@@ -66,8 +73,8 @@ struct TKqpProviderContext : public TBaseProviderContext {
     virtual TOptimizerStatistics ComputeJoinStatsV1(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint,
@@ -78,8 +85,8 @@ struct TKqpProviderContext : public TBaseProviderContext {
     virtual TOptimizerStatistics ComputeJoinStatsV2(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint,

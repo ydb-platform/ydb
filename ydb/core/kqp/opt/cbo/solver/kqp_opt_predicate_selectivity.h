@@ -6,6 +6,11 @@ namespace NKikimr::NKqp {
 
 bool IsEqWidthHistogramPointEstimateType(const TString& columnType);
 
+// Estimate a column equality even when the join result no longer carries
+// column statistics. The two columns can come from different inputs.
+double EstimateColumnEquality(const TOptimizerStatistics& left, const TString& leftName,
+                              const TOptimizerStatistics& right, const TString& rightName, bool negated = false);
+
 // Estimates predicate selectivity on the predicate tree built by TPredicateTreeBuilder.
 class TPredicateSelectivityComputer {
 public:

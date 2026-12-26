@@ -294,7 +294,92 @@ using namespace NYqlTests;
 
 Y_UNIT_TEST_SUITE(KqpRboYql) {
 
-    
+    Y_UNIT_TEST(BroadcastDistinctSemiJoinKeys) {
+        NStat::TTestEnv env(1, 1, true, [](Tests::TServerSettings& settings) {
+            auto* config = settings.AppConfig->MutableTableServiceConfig();
+            config->SetEnableNewRBO(true);
+            config->SetEnableNewYqlParser(true);
+            config->SetDefaultLangVer(NYql::GetMaxLangVersion());
+            config->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+            config->SetEnableFallbackToYqlOptimizer(false);
+            config->SetEnableFallbackOnRowTables(false);
+            config->SetDefaultCostBasedOptimizationLevel(4);
+        });
+        const auto database = NStat::CreateDatabase(env, "Database");
+        TDriver driver(TDriverConfig().SetEndpoint(env.GetEndpoint()).SetDatabase(database)
+            .SetDiscoveryMode(EDiscoveryMode::Off));
+        TTableClient tables(driver);
+        auto created = tables.CreateSession().GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        auto session = created.GetSession();
+        const auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE a (id Int32 NOT NULL, k Int32, s String, PRIMARY KEY (id));
+            CREATE TABLE b (id Int32 NOT NULL, k Int32, s String, PRIMARY KEY (id)) WITH (PARTITION_AT_KEYS = (2));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+        const auto data = session.ExecuteDataQuery(R"(
+            UPSERT INTO a (id, k, s) VALUES (1, 7, 'red'), (2, 7, 'red'), (3, 8, 'blue'), (4, NULL, NULL);
+            UPSERT INTO b (id, k, s) VALUES (1, 7, 'red'), (2, 7, 'red'), (3, NULL, NULL);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(data.IsSuccess(), data.GetIssues().ToString());
+        NQuery::TQueryClient client(driver);
+        auto opened = client.GetSession().GetValueSync();
+        UNIT_ASSERT_C(opened.IsSuccess(), opened.GetIssues().ToString());
+        auto query = opened.GetSession();
+        // Vary the size seen by the cost model. The distinct count always comes from ANALYZE.
+        auto check = [&](TStringBuf clause, const TString& expected, bool distinct, TStringBuf settings = {},
+                         TStringBuf hints = "Rows(b # 1000000) Bytes(b # 8000000)") {
+            const TString sql = TStringBuilder() << settings << R"(
+                PRAGMA ydb.UseBlockHashJoin = 'false';
+                PRAGMA ydb.OptimizerHints = ')" << hints << R"(';
+                SELECT a.id FROM a AS a )" << clause << " ORDER BY a.id;";
+            const auto result = query.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)), sql);
+            const TString plan{*result.GetStats()->GetPlan()};
+            const auto simplified = GetSimplifiedPlan(plan);
+            // Some residual predicates use an unrelated aggregate for a lookup.
+            const auto* broadcast = FindConnectionNode(simplified, "Broadcast");
+            const auto* aggregate = broadcast ? FindOperatorByStringField(*broadcast, "Name", "Aggregate") : nullptr;
+            UNIT_ASSERT_VALUES_EQUAL_C(aggregate != nullptr, distinct, sql << "\n" << plan);
+            if (distinct) {
+                UNIT_ASSERT_C(FindOperatorByStringField(simplified, "JoinAlgo", "Map"), plan);
+                UNIT_ASSERT_VALUES_EQUAL_C((*aggregate)["E-Rows"].GetDoubleSafe(), 2., plan);
+                UNIT_ASSERT_VALUES_EQUAL_C((*aggregate)["E-Size"].GetDoubleSafe(), 8., plan);
+                UNIT_ASSERT_C((*aggregate)["E-Cost"].GetDoubleSafe() > 0., plan);
+            }
+        };
+        check("LEFT SEMI JOIN b AS b ON b.k = a.k", "[[1];[2]]", false);
+        const auto analyzed = session.ExecuteSchemeQuery(TStringBuilder() << "ANALYZE `" << database << "/b`").GetValueSync();
+        UNIT_ASSERT_C(analyzed.IsSuccess(), analyzed.GetIssues().ToString());
+
+        constexpr TStringBuf semi = "LEFT SEMI JOIN b AS b ON a.k = b.k";
+        check(semi, "[[1];[2]]", true);
+        check(semi, "[[1];[2]]", true, "PRAGMA ydb.OptShuffleElimination = 'false';");
+        check(semi, "[[1];[2]]", true, "PRAGMA ydb.ShuffleEliminationJoinNumCutoff = '0';");
+        check("LEFT ONLY JOIN b AS b ON a.k = b.k", "[[3];[4]]", true);
+        check("WHERE EXISTS (SELECT 1 FROM b AS b WHERE a.k = b.k)", "[[1];[2]]", true);
+        check("WHERE NOT EXISTS (SELECT 1 FROM b AS b WHERE b.k = a.k)", "[[3];[4]]", true);
+
+        // Grouping can cost more than it saves. Two Int32 keys need eight
+        // bytes, and the broadcast limit is exclusive.
+        check(semi, "[[1];[2]]", false, {}, "Rows(b # 3) Bytes(b # 12)");
+        check(semi, "[[1];[2]]", false, "PRAGMA ydb.OptCBOConstsMapJoinMaxRightBytes = '8';");
+        check(semi, "[[1];[2]]", true, "PRAGMA ydb.OptCBOConstsMapJoinMaxRightBytes = '9';");
+        // Variable-width keys use the input's average width (four or eight bytes here).
+        constexpr TStringBuf byString = "LEFT SEMI JOIN b AS b ON a.s = b.s";
+        check(byString, "[[1];[2]]", true, {}, "Rows(b # 1000000) Bytes(b # 4000000)");
+        check(byString, "[[1];[2]]", false, "PRAGMA ydb.OptCBOConstsMapJoinMaxRightBytes = '9';");
+
+        check("LEFT SEMI JOIN b AS b ON a.k = b.k AND a.id = b.id", "[[1];[2]]", false);
+        check("LEFT SEMI JOIN b AS b ON a.id = b.id", "[[1];[2];[3]]", false);
+        // The SQL frontend represents this NULL-safe comparison as a filter.
+        check("LEFT SEMI JOIN b AS b ON a.k IS NOT DISTINCT FROM b.k", "[[1];[2];[4]]", false);
+        check("LEFT SEMI JOIN b AS b ON a.k = b.k AND a.id > b.id", "[[2]]", false);
+        check("INNER JOIN b AS b ON a.k = b.k", "[[1];[1];[2];[2]]", false);
+    }
+
     Y_UNIT_TEST(PushConstantConditionOnJoinKeyBothSides) {
         TExplainPlanTestContext testContext;
         auto& session = testContext.GetSession();
@@ -654,7 +739,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         )", R"([[0;1];[0;2];[1;2]])", 1);
     }
 
-    Y_UNIT_TEST(InlineJoinFiltersAfterCBOChangesJoinTree) {
+    Y_UNIT_TEST(JoinOrderAcrossFilteredJoin) {
         for (const bool inlineJoinFiltersAfterCBO : {false, true}) {
             TExplainPlanTestContext testContext(inlineJoinFiltersAfterCBO);
             const auto plan = ExecuteExplain(testContext.GetSession(), R"(
@@ -671,12 +756,121 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             )");
 
             const auto joinOrder = GetJoinOrder(plan).GetStringRobust();
-            // Early inlining lets CBO apply the hinted order to all three
-            // inputs. Late inlining keeps the first join as a boundary.
-            const TString expectedJoinOrder = inlineJoinFiltersAfterCBO
-                ? R"([["t1","t2"],"t1"])"
-                : R"([["t1","t2"],"t1"])";
-            UNIT_ASSERT_VALUES_EQUAL_C(joinOrder, expectedJoinOrder, plan);
+            // CBO sees all three inputs before native vs inlined execution
+            // is decided. The original order was ((l m) r).
+            UNIT_ASSERT_VALUES_EQUAL_C(joinOrder, R"(["t1",["t2","t1"]])", plan);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(JoinPredicatePlacement, InlineFilters) {
+        TExplainPlanTestContext test(InlineFilters);
+        auto db = test.GetKikimr().GetTableClient();
+        auto fill = [&](const TString& table, i64 count) {
+            NYdb::TValueBuilder rows;
+            rows.BeginList();
+            for (i64 i = 1; i <= count; ++i) {
+                rows.AddListItem().BeginStruct()
+                    .AddMember("a").Int64(i)
+                    .AddMember("b").OptionalInt64(2 * i)
+                    .AddMember("c").OptionalInt64(i == 3 ? std::nullopt : std::optional(i))
+                    .EndStruct();
+            }
+            auto result = db.BulkUpsert(table, rows.EndList().Build()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        fill("/Root/t1", 4);
+        fill("/Root/t2", 3);
+
+        for (bool shuffle : {false, true}) {
+            auto run = [&](TStringBuf from, ui64 expected, TStringBuf hints = {}, ui32 level = 4) {
+                const TString sql = TStringBuilder()
+                    << "PRAGMA YqlSelect = 'force';\n"
+                    << "PRAGMA ydb.CostBasedOptimizationLevel = '" << level << "';\n"
+                    << "PRAGMA ydb.UseBlockHashJoin = 'true';\n"
+                    << "PRAGMA ydb.OptShuffleElimination = '" << (shuffle ? "true" : "false") << "';\n"
+                    << "PRAGMA ydb.OptimizerHints = '" << hints << "';\n"
+                    << "SELECT COUNT(*) FROM `/Root/t1` AS l " << from << ";";
+                const auto result = test.GetSession().ExecuteQuery(sql, NQuery::TTxControl::NoTx(),
+                    NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), sql << "\n" << result.GetIssues().ToString());
+                UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)),
+                    TStringBuilder() << "[[" << expected << "u]]", sql);
+                return TString(*result.GetStats()->GetPlan());
+            };
+            const auto keyed = [&](TStringBuf from, ui64 count) {
+                const auto plan = run(from, count);
+                const auto simplified = GetSimplifiedPlan(plan);
+                UNIT_ASSERT_C(FindOperatorByStringField(simplified, "JoinKind", "Inner"), plan);
+                UNIT_ASSERT_C(!FindOperatorByStringField(simplified, "JoinKind", "Cross"), plan);
+            };
+            keyed("JOIN `/Root/t2` AS r ON r.a = l.a + 1", 2);
+            keyed("JOIN `/Root/t2` AS r ON l.a + 1 = r.a + 2", 3);
+            keyed("JOIN `/Root/t2` AS r ON l.c + 1 = r.c", 1);
+            keyed("JOIN `/Root/t2` AS m ON l.a = m.a JOIN `/Root/t1` AS r ON l.a + m.a = r.a", 2);
+            // The column key finds three pairs. Only one passes the second equality.
+            keyed("JOIN `/Root/t2` AS r ON l.a = r.a AND l.a + 1 = r.b", 1);
+
+            // No equality or pre-existing partitioning on either side.
+            run("JOIN `/Root/t2` AS r ON l.a < r.c", 1);
+
+            // The first join has no equality. The sum spans both sides of
+            // the final join and must be evaluated as an ordinary predicate.
+            const auto split = run(R"(
+                JOIN `/Root/t2` AS m ON l.a = m.a
+                JOIN `/Root/t1` AS r ON l.a + m.a = r.a AND l.a < r.a
+            )", 2, "JoinOrder((l r) m)");
+            UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(split).GetStringRobust(), R"([["t1","t1"],"t2"])", split);
+
+            // l.a = 4 is unmatched. Moving m.b > r.a into LEFT JOIN's
+            // ON clause would incorrectly retain that row.
+            const auto outer = run(R"(
+                LEFT JOIN `/Root/t2` AS m ON l.a = m.a
+                JOIN `/Root/t1` AS r ON l.a = r.a AND m.b > r.a
+            )", 3, "JoinOrder((l r) m)");
+            UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(outer).GetStringRobust(), R"([["t1","t1"],"t2"])", outer);
+
+            // Only the WHERE clause connects m and r. The second conjunct
+            // needs all three inputs. Without CBO the original tree survives.
+            constexpr TStringBuf where = R"(
+                JOIN `/Root/t2` AS m ON l.a = m.a
+                JOIN `/Root/t1` AS r ON l.b = r.b
+                WHERE m.c < r.b AND l.a + m.a > r.a
+            )";
+            const auto reordered = run(where, 2, "JoinOrder(l (m r))");
+            UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(reordered).GetStringRobust(), R"(["t1",["t2","t1"]])", reordered);
+            const auto original = run(where, 2, {}, 1);
+            UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(original).GetStringRobust(), R"([["t1","t2"],"t1"])", original);
+
+            // The OR connects m and r as a single predicate. One row
+            // satisfies each branch, including a NULL in the second.
+            const auto disjunction = run(R"(
+                JOIN `/Root/t2` AS m ON l.a = m.a
+                JOIN `/Root/t1` AS r ON l.b = r.b
+                WHERE (m.a = 1 AND r.a = 1) OR (m.c IS NULL AND r.a = 3)
+            )", 2, "JoinOrder(l (m r))");
+            UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(disjunction).GetStringRobust(), R"(["t1",["t2","t1"]])", disjunction);
+
+            run(R"(
+                LEFT JOIN `/Root/t2` AS m ON l.a = m.a
+                WHERE m.c IS NULL OR l.a < m.c
+            )", 2);
+
+            const auto lifted = run(R"(
+                LEFT JOIN `/Root/t2` AS m ON l.a = m.a
+                JOIN `/Root/t1` AS r ON l.a = r.a
+                WHERE m.c IS NULL
+            )", 2, "JoinOrder((l r) m)");
+            UNIT_ASSERT_VALUES_EQUAL_C(GetJoinOrder(lifted).GetStringRobust(), R"([["t1","t1"],"t2"])", lifted);
+
+            // A predicate at the root of two packed trees must survive
+            // concatenating their postorders.
+            run(R"(
+                JOIN `/Root/t2` AS m ON l.a = m.a
+                JOIN (
+                    SELECT r.a AS k, s.b AS v
+                    FROM `/Root/t1` AS r JOIN `/Root/t2` AS s ON r.a = s.a
+                ) AS p ON l.a = p.k AND m.a + 1 < p.v
+            )", 2);
         }
     }
 

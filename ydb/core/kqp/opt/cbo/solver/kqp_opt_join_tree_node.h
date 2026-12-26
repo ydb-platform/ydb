@@ -4,40 +4,35 @@
 
 const TString& ToString(NKikimr::NKqp::EJoinKind);
 const TString& ToString(NKikimr::NKqp::EJoinAlgoType);
+const TString& ToString(NKikimr::NKqp::EJoinPreparation);
 
 namespace NKikimr::NKqp {
 
 bool HaveSameKeyType(const TRelOptimizerNode& left, const TJoinColumn& lhs,
                      const TRelOptimizerNode& right, const TJoinColumn& rhs);
 
-/**
- * Internal Join nodes are used inside the CBO. They don't own join condition data structures
- * and therefore avoid copying them during generation of candidate plans.
- *
- * These datastructures are owned by the query graph, so it is important to keep the graph around
- * while internal nodes are being used.
- *
- * After join enumeration, internal nodes need to be converted to regular nodes, that own the data
- * structures
-*/
+// Candidate joins borrow key vectors from the hypergraph to avoid copying
+// column names for every plan. The graph must outlive the internal nodes.
+// Materialize copies the winner's keys before predicate completion.
 struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
     TJoinOptimizerNodeInternal(
+        TOptimizerStatistics&& stats,
         const std::shared_ptr<IBaseOptimizerNode>& left,
         const std::shared_ptr<IBaseOptimizerNode>& right,
         const TVector<TJoinColumn>& leftJoinKeys,
         const TVector<TJoinColumn>& rightJoinKeys,
         const EJoinKind joinType,
-        const EJoinAlgoType joinAlgo,
+        TJoinImplementation implementation,
         const bool leftAny,
         const bool rightAny
     )
-        : IBaseOptimizerNode(JoinNodeType)
+        : IBaseOptimizerNode(JoinNodeType, std::move(stats))
         , LeftArg(left)
         , RightArg(right)
         , LeftJoinKeys(leftJoinKeys)
         , RightJoinKeys(rightJoinKeys)
         , JoinType(joinType)
-        , JoinAlgo(joinAlgo)
+        , Implementation(implementation)
         , LeftAny(leftAny)
         , RightAny(rightAny)
     {
@@ -57,7 +52,11 @@ struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
             stream << "   ";
         }
 
-        stream << ToString(JoinType) << "," << ToString(JoinAlgo) << " ";
+        stream << ToString(JoinType) << "," << ToString(Implementation.Algo);
+        if (Implementation.Preparation != EJoinPreparation::None) {
+            stream << "," << ToString(Implementation.Preparation);
+        }
+        stream << " ";
 
         for (size_t i = 0; i < LeftJoinKeys.size(); ++i){
             stream
@@ -94,50 +93,29 @@ struct TJoinOptimizerNodeInternal : public IBaseOptimizerNode {
 
     std::shared_ptr<IBaseOptimizerNode> LeftArg;
     std::shared_ptr<IBaseOptimizerNode> RightArg;
+    std::shared_ptr<TOptimizerStatistics> StatsBeforeFilter;
     const TVector<TJoinColumn>& LeftJoinKeys;
     const TVector<TJoinColumn>& RightJoinKeys;
     EJoinKind JoinType;
-    EJoinAlgoType JoinAlgo;
+    TJoinImplementation Implementation;
     const bool LeftAny;
     const bool RightAny;
 
+    // For partitioned joins, NoOrdering requests the join's own keys.
+    // DontShuffle reuses the input as is. Nonnegative IDs name registered keys.
     enum {
         NoOrdering = -1,
         DontShuffle = -2
     };
 
-    // for interesting orderings framework
     std::int64_t ShuffleLeftSideByOrderingIdx  = NoOrdering;
     std::int64_t ShuffleRightSideByOrderingIdx = NoOrdering;
+
+    std::shared_ptr<TJoinOptimizerNode> Materialize(
+        const std::shared_ptr<IBaseOptimizerNode>& left,
+        const std::shared_ptr<IBaseOptimizerNode>& right,
+        const TFDStorage* orderings
+    );
 };
-
-/**
- * Create a new internal join node and compute its statistics and cost
-*/
-std::shared_ptr<TJoinOptimizerNodeInternal> MakeJoinInternal(
-    TOptimizerStatistics&& stats,
-    std::shared_ptr<IBaseOptimizerNode> left,
-    std::shared_ptr<IBaseOptimizerNode> right,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
-    EJoinKind joinKind,
-    EJoinAlgoType joinAlgo,
-    bool leftAny,
-    bool rightAny,
-    const std::optional<TOrderingsStateMachine::TLogicalOrderings>& logicalOrderings
-);
-
-/**
- * Convert a tree of internal optimizer nodes to external nodes that own the data structures.
- *
- * The internal node tree can have references to external nodes (since some subtrees are optimized
- * separately if the plan contains non-orderable joins). So we check the instances and if we encounter
- * an external node, we return the whole subtree unchanged.
-*/
-std::shared_ptr<TJoinOptimizerNode> ConvertFromInternal(
-    const std::shared_ptr<IBaseOptimizerNode>& internal,
-    bool enableShuffleElimination,
-    const TFDStorage* fdStorage
-);
 
 } // namespace NKikimr::NKqp

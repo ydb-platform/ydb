@@ -1920,7 +1920,7 @@ async function time(browser) {
       cached_time_formatting: cachedTimeFormatting, stable_expanded_history: stableExpandedHistory,
       fresh_evidence_expiry: freshEvidenceExpiresOnClock, stage1_exclusion_expiry: stage1ExclusionExpiresOnClock,
       manual_actions_state_expiry: manualActionsExpireWithStateProof };
-    assert.ok(scenarios[process.env.SKIPPER_SCENARIO], 'known test scenario');
+    assert.ok(Object.hasOwn(scenarios, process.env.SKIPPER_SCENARIO), 'known test scenario');
     await scenarios[process.env.SKIPPER_SCENARIO](browser);
   } catch (error) {
     let index = 0;

@@ -1261,6 +1261,98 @@ std::string KafkaBatch(int records) {
     return std::string(bytes.data(), bytes.size());
 }
 
+// A Kafka `batch` that the reader counts as `records` messages and fails to decompress, followed by a RAW message:
+// only the message that carries the error and the RAW message stay buffered, and the error event takes one of them.
+void CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(const std::string& batch, int records) {
+    const auto decompression = CreateSyncManagedExecutor();
+    TMockedTopicReader reader({}, [&](TReadSessionSettings& settings) { settings.DecompressionExecutor(decompression); });
+    reader.StartPartition(1, "TestTopic", 0);
+    reader.Respond(MakeBlobsResponse({
+        {Ydb::Topic::CODEC_BATCH_KAFKA, 0, records, batch}, {Ydb::Topic::CODEC_RAW, records, 1, "message"},
+    }));
+    UNIT_ASSERT(WaitBuffered(reader, records + 1));
+    decompression->RunAllTasks();
+    UNIT_ASSERT(WaitBuffered(reader, 2));
+
+    const auto error = reader.Events->GetEvent(false, 1);
+    UNIT_ASSERT(error);
+    const auto& messages = std::get<TReadSessionEvent::TDataReceivedEvent>(*error).GetMessages();
+    UNIT_ASSERT_VALUES_EQUAL(messages.size(), 1u);
+    UNIT_ASSERT(messages.front().HasException());
+    UNIT_ASSERT(WaitBuffered(reader, 1));
+    UNIT_ASSERT(reader.Registry->Observe(LocalBufferMessageAgeMaxMetric, {}) > 0.0);
+    UNIT_ASSERT(reader.Events->GetEvent(false));
+    UNIT_ASSERT(WaitBuffered(reader, 0));
+}
+
+// An empty encoded batch can be delivered on its own, but it must not commit an offset.
+void CheckEmptyKafkaBatchCommit(bool commitMessage) {
+    TMockedTopicReader reader({}, [](TReadSessionSettings& settings) { settings.Decompress(false); });
+    reader.StartPartition(1, "TestTopic", 0);
+    reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_BATCH_KAFKA, 0, 0, KafkaBatch(0)}}));
+
+    auto emptyEvent = reader.Events->GetEvent(false);
+    UNIT_ASSERT(emptyEvent);
+    auto& emptyData = std::get<TReadSessionEvent::TDataReceivedEvent>(*emptyEvent);
+    auto& emptyMessages = emptyData.GetCompressedMessages();
+    UNIT_ASSERT_VALUES_EQUAL(emptyMessages.size(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(emptyMessages.front().GetOffset(), 0u);
+    UNIT_ASSERT_VALUES_EQUAL(emptyMessages.front().GetLogicalMessageCount(), 0u);
+    if (commitMessage) {
+        emptyMessages.front().Commit();
+    } else {
+        emptyData.Commit();
+    }
+
+    const auto& requests = reader.Processor->Requests;
+    const auto countCommits = [&] {
+        return std::count_if(requests.begin(), requests.end(), [](const auto& request) {
+            return request.has_commit_offset_request();
+        });
+    };
+    TDeferredCommit deferredCommit;
+    deferredCommit.Add(emptyData);
+    deferredCommit.Commit();
+    UNIT_ASSERT_VALUES_EQUAL(countCommits(), 0);
+
+    TOffsetsCollector offsets;
+    offsets.CollectOffsets(*emptyEvent);
+    UNIT_ASSERT(offsets.GetOffsets().empty());
+
+    reader.Respond(MakeBlobsResponse({{Ydb::Topic::CODEC_RAW, 0, 1, "message"}}));
+    auto rawEvent = reader.Events->GetEvent(false);
+    UNIT_ASSERT(rawEvent);
+    auto& rawData = std::get<TReadSessionEvent::TDataReceivedEvent>(*rawEvent);
+    auto& rawMessages = rawData.GetCompressedMessages();
+    UNIT_ASSERT_VALUES_EQUAL(rawMessages.size(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(rawMessages.front().GetOffset(), 0u);
+    UNIT_ASSERT_VALUES_EQUAL(rawMessages.front().GetData(), "message");
+    if (commitMessage) {
+        rawMessages.front().Commit();
+    } else {
+        rawData.Commit();
+    }
+
+    UNIT_ASSERT_VALUES_EQUAL(countCommits(), 1);
+    UNIT_ASSERT(requests.back().has_commit_offset_request());
+    const auto& commit = requests.back().commit_offset_request();
+    UNIT_ASSERT_VALUES_EQUAL(commit.commit_offsets_size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(commit.commit_offsets(0).partition_session_id(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(commit.commit_offsets(0).offsets_size(), 1);
+    const auto& range = commit.commit_offsets(0).offsets(0);
+    UNIT_ASSERT_VALUES_EQUAL(range.start(), 0u);
+    UNIT_ASSERT_VALUES_EQUAL(range.end(), 1u);
+
+    Ydb::Topic::StreamReadMessage::FromServer response;
+    auto* acknowledged = response.mutable_commit_offset_response()->add_partitions_committed_offsets();
+    acknowledged->set_partition_session_id(1);
+    acknowledged->set_committed_offset(1);
+    reader.Respond(std::move(response));
+    auto ackEvent = reader.Events->GetEvent(false);
+    UNIT_ASSERT(ackEvent);
+    UNIT_ASSERT_VALUES_EQUAL(std::get<TReadSessionEvent::TCommitOffsetAcknowledgementEvent>(*ackEvent).GetCommittedOffset(), 1u);
+}
+
 // One response holds a compressed Kafka batch of 10 records and a RAW message, and each goes to a handler of its own.
 // Whichever handler runs first releases the weight of its own blob.
 void CheckCompressedBlobsLeaveTheBufferByTheirOwnWeight(bool rawFirst) {
@@ -1746,6 +1838,62 @@ Y_UNIT_TEST_SUITE(ReadSessionImplTest) {
         UNIT_ASSERT(event);
         UNIT_ASSERT_VALUES_EQUAL(std::get<NTopic::TReadSessionEvent::TDataReceivedEvent>(*event).GetCompressedMessages().size(), 1u);
         UNIT_ASSERT(WaitBuffered(reader, 1));
+    }
+
+    Y_UNIT_TEST(CorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered) {
+        using namespace NTopic::NTests;
+        // The batch is truncated despite the one record advertised by the response's envelope.
+        auto corrupt = KafkaBatch(10).substr(0, 65);
+        CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(corrupt, 1);
+        // Also cover a response advertising ten records with a valid batch length and truncated bodies.
+        corrupt[8] = corrupt[9] = corrupt[10] = 0;
+        corrupt[11] = 65 - 12; // BatchLength
+        CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(corrupt, 10);
+    }
+
+    Y_UNIT_TEST(LegacyKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered) {
+        // The envelope advertises two records. Its legacy payload uses magic 1, which the batch codec rejects.
+        const unsigned char legacy[] = {
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x22, 0x54, 0x45, 0x73, 0x90,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xEF, 0x00, 0x00, 0x00, 0x05, 0x6B, 0x65,
+            0x79, 0x2D, 0x30, 0x00, 0x00, 0x00, 0x07, 0x76, 0x61, 0x6C, 0x75, 0x65, 0x2D, 0x30, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x2B, 0x00, 0x00, 0x00, 0x22, 0x5B, 0xD2, 0x93, 0xD6, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xF2, 0x00, 0x00, 0x00, 0x05, 0x6B, 0x65, 0x79, 0x2D,
+            0x31, 0x00, 0x00, 0x00, 0x07, 0x76, 0x61, 0x6C, 0x75, 0x65, 0x2D, 0x31,
+        };
+        NTopic::NTests::CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(
+            std::string(std::begin(legacy), std::end(legacy)), 2);
+    }
+
+    Y_UNIT_TEST(ZeroRecordKafkaBatchKeepsTheFollowingRawMessageBuffered) {
+        // The envelope advertises zero records, so the error message does not replace a buffered record.
+        auto batch = NTopic::NTests::KafkaBatch(0);
+        batch[16] = 3; // Magic
+        NTopic::NTests::CheckCorruptKafkaBatchLeavesOnlyTheFollowingRawMessageBuffered(batch, 0);
+    }
+
+    Y_UNIT_TEST(CompressedKafkaBatchOfNoRecordsKeepsTheFollowingRawMessageBuffered) {
+        using namespace NTopic::NTests;
+        TMockedTopicReader reader({}, [](NTopic::TReadSessionSettings& settings) { settings.Decompress(false); });
+        reader.StartPartition(1, "TestTopic", 0);
+        reader.Respond(MakeBlobsResponse({
+            {Ydb::Topic::CODEC_BATCH_KAFKA, 0, 0, KafkaBatch(0)}, {Ydb::Topic::CODEC_RAW, 0, 1, "message"},
+        }));
+        UNIT_ASSERT(WaitBuffered(reader, 1));
+        // A byte budget of 1 takes the Kafka blob alone. The age reads the oldest receipt at once, so a release of the
+        // RAW message would show here without a pass.
+        UNIT_ASSERT(reader.Events->GetEvent(false, 1));
+        UNIT_ASSERT(reader.Registry->Observe(LocalBufferMessageAgeMaxMetric, {}) > 0.0);
+        UNIT_ASSERT(reader.Events->GetEvent(false));
+        UNIT_ASSERT(WaitBuffered(reader, 0));
+    }
+
+    Y_UNIT_TEST(StandaloneEmptyKafkaBatchEventCommitDoesNotAdvanceOffset) {
+        NTopic::NTests::CheckEmptyKafkaBatchCommit(false);
+    }
+
+    Y_UNIT_TEST(StandaloneEmptyKafkaBatchMessageCommitDoesNotAdvanceOffset) {
+        NTopic::NTests::CheckEmptyKafkaBatchCommit(true);
     }
 
     Y_UNIT_TEST(CompressedBlobsLeaveTheBufferByTheirOwnWeightInEitherOrder) {

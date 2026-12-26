@@ -44,6 +44,8 @@ public:
     void ReleaseDelivered(const TAccumulator& accumulator, const TForEachEvent& forEachEvent) noexcept;
     // Decompression thread: a blob of `codec` failed to decompress and is delivered as one message.
     void DropUndecoded(const void* response, int codec, const std::string& blob) noexcept;
+    // Encoded batches are admitted using the count from the wire envelope.
+    void DropUndecoded(const void* response, std::uint64_t announced) noexcept;
     // Any thread: the response object is destroyed.
     void Release(const void* response) noexcept;
     void Clear() noexcept;

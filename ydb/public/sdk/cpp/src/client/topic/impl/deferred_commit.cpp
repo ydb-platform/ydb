@@ -76,6 +76,9 @@ void TDeferredCommit::TImpl::Add(const TReadSessionEvent::TDataReceivedEvent::TM
 }
 
 void TDeferredCommit::TImpl::Add(const TPartitionSession::TPtr& partitionStream, TDisjointIntervalTree<ui64>& offsetSet, ui64 startOffset, ui64 endOffset) {
+    if (startOffset == endOffset) {
+        return;
+    }
     if (offsetSet.Intersects(startOffset, endOffset)) {
         ThrowFatalError(TStringBuilder() << "Commit set already has some offsets from half-interval ["
                                          << startOffset << "; " << endOffset

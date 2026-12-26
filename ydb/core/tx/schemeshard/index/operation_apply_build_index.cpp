@@ -3,7 +3,6 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path_element.h>
-#include <ydb/core/tx/schemeshard/index/index_build_info.h>
 
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
@@ -121,6 +120,11 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
             "Replication index finalization requires an internal operation on a replica")};
     }
 
+    const auto* build = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
+    const bool publishOnMove = tx.GetInternal() && build && (*build)->IsGlobalSyncRebuild()
+        && (*build)->TablePathId == table.Base()->PathId && (*build)->RebuildIndexName == indexName
+        && (*build)->ApplyTxId == nextId.GetTxId();
+
     TVector<ISubOperation::TPtr> result;
     {
         auto finalize = TransactionTemplate(table.Parent().PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpFinalizeBuildIndexMainTable);
@@ -145,14 +149,17 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
             }
         }
         if (!indexName.empty()) {
-            TPath index = table.Child(indexName);
-            index.Base()->PathId.ToProto(op->MutableOutcome()->MutableApply()->MutableIndexPathId());
+            auto* apply = op->MutableOutcome()->MutableApply();
+            // For a GLOBAL SYNC rebuild, Apply releases the snapshot and leaves the replacement WriteOnly.
+            // MoveIndex publishes the replacement as Ready together with the path remap.
+            if (!publishOnMove) {
+                table.Child(indexName).Base()->PathId.ToProto(apply->MutableIndexPathId());
+            }
         }
 
         result.push_back(CreateFinalizeBuildIndexMainTable(NextPartId(nextId, result), finalize));
     }
 
-    // IsBuildIndex()
     if (!indexName.empty()) {
         TPath index = table.Child(indexName);
         auto tableIndexAltering = TransactionTemplate(table.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterTableIndex);
@@ -160,7 +167,8 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
         tableIndexAltering.SetInternal(tx.GetInternal());
         auto alterIndex = tableIndexAltering.MutableAlterTableIndex();
         alterIndex->SetName(index.LeafName());
-        alterIndex->SetState(NKikimrSchemeOp::EIndexState::EIndexStateReady);
+        // Keep the index schema version in step with its implementation table during finalization.
+        alterIndex->SetState(publishOnMove ? NKikimrSchemeOp::EIndexStateWriteOnly : NKikimrSchemeOp::EIndexStateReady);
 
         if (config.HasVectorIndexKmeansTreeDescription()) {
             if (context.SS->Indexes.at(index.Base()->PathId)->Type == NKikimrSchemeOp::EIndexTypeGlobalHnsw) {
@@ -241,6 +249,7 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
             "Replication index cancellation requires an internal operation on a replica")};
     }
 
+    const auto* buildInfoPtr = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
     TVector<ISubOperation::TPtr> result;
 
     {
@@ -253,7 +262,6 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
         op->SetSnapshotTxId(config.GetSnapshotTxId());
         op->SetBuildIndexId(config.GetBuildIndexId());
 
-        const auto* buildInfoPtr = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
         if (buildInfoPtr && *buildInfoPtr && (*buildInfoPtr)->IsBuildVectorIndex()) {
             // Drop the delta scan snapshot if the build already took it.
             const auto tablePathId = table.Base()->PathId;
@@ -298,6 +306,18 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
         }
     }
 
+    const bool rebuildCleanup = tx.GetInternal() && buildInfoPtr && *buildInfoPtr && (*buildInfoPtr)->IsGlobalSyncRebuild()
+        && (*buildInfoPtr)->TablePathId == table.Base()->PathId && (*buildInfoPtr)->ApplyTxId == nextId.GetTxId()
+        && (indexName.empty() || (*buildInfoPtr)->RebuildIndexName == indexName);
+    if (rebuildCleanup) {
+        // Finalization writes directly during Propose. Check the cleanup parts before finalizing.
+        TString error;
+        for (const auto& part : result) {
+            if (!context.SS->CheckInFlightLimit(part->GetModifyScheme().GetOperationType(), error)) {
+                return {CreateReject(nextId, NKikimrScheme::StatusResourceExhausted, error)};
+            }
+        }
+    }
     return result;
 }
 

@@ -237,6 +237,10 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
     // Empty for builds started before online rebuilds were supported.
     TString RebuildIndexName;
 
+    bool IsGlobalSyncRebuild() const {
+        return IsRebuild && !RebuildIndexName.empty() && IndexType == NKikimrSchemeOp::EIndexTypeGlobal;
+    }
+
     const TString& GetBuildIndexName() const {
         return RebuildIndexName.empty() ? IndexName : RebuildIndexName;
     }
@@ -429,6 +433,10 @@ public:
     bool DropColumnsTxDone = false;
     bool CreateBuildSequenceTxDone = false;
     bool TxIdAllocationRequested = false;
+
+    // Cleanup resumes from its persisted state after a reboot, without its previous backoff.
+    TDuration CleanupRetryDelay;
+    bool CleanupRetryScheduled = false;
 
     bool BillingEventIsScheduled = false;
 

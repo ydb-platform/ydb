@@ -777,7 +777,7 @@ size_t BuildTableDescribe(
     return zeroFilledStatsElements;
 }
 
-void TPathDescriber::DescribeTable(const TActorContext& ctx, TPathId pathId, TPathElement::TPtr pathEl) {
+void TPathDescriber::DescribeTable(const TActorContext& ctx, TPathId pathId, TPathElement::TPtr pathEl, EPathDescribeMode mode) {
     const NScheme::TTypeRegistry* typeRegistry = AppData(ctx)->TypeRegistry;
     const auto* tableInfoPtr = Self->Tables.FindPtr(pathId);
     Y_ASSERT(tableInfoPtr);
@@ -891,6 +891,9 @@ void TPathDescriber::DescribeTable(const TActorContext& ctx, TPathId pathId, TPa
 
         switch (childPath->PathType) {
         case NKikimrSchemeOp::EPathTypeTableIndex:
+            if (mode != EPathDescribeMode::SchemeBoard && Self->IsActiveIndexRebuildReplacement(*childPath)) {
+                break;
+            }
             Self->DescribeTableIndex(
                 childPathId, childName, returnConfig, returnIndexTableBoundaries, *entry->AddTableIndexes()
             );
@@ -1677,7 +1680,7 @@ static bool ConsiderAsDropped(const TPath& path) {
     return true;
 }
 
-THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe(const TActorContext& ctx) {
+THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe(const TActorContext& ctx, EPathDescribeMode mode) {
     TPathId pathId = Params.HasPathId() ? TPathId(Params.GetSchemeshardId(), Params.GetPathId()) : InvalidPathId;
     TString pathStr = Params.GetPath();
 
@@ -1763,7 +1766,7 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
             DescribeRevertedMigrations(base);
             break;
         case NKikimrSchemeOp::EPathTypeTable:
-            DescribeTable(ctx, base->PathId, base);
+            DescribeTable(ctx, base->PathId, base, mode);
             break;
         case NKikimrSchemeOp::EPathTypeColumnStore:
             DescribeDir(path);
@@ -1852,28 +1855,35 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
     return std::move(Result);
 }
 
+static NKikimrSchemeOp::TDescribePath DescribePathById(TPathId pathId) {
+    NKikimrSchemeOp::TDescribePath params;
+    params.SetSchemeshardId(pathId.OwnerId);
+    params.SetPathId(pathId.LocalPathId);
+    return params;
+}
+
 THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> DescribePath(
     TSchemeShard* self,
     const TActorContext& ctx,
     TPathId pathId,
     const NKikimrSchemeOp::TDescribeOptions& opts
 ) {
-    NKikimrSchemeOp::TDescribePath params;
-    params.SetSchemeshardId(pathId.OwnerId); // ????
-    params.SetPathId(pathId.LocalPathId);
+    auto params = DescribePathById(pathId);
     params.MutableOptions()->CopyFrom(opts);
 
     return TPathDescriber(self, std::move(params)).Describe(ctx);
 }
 
-THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> DescribePath(
+THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> DescribePathForSchemeBoard(
     TSchemeShard* self,
     const TActorContext& ctx,
     TPathId pathId
 ) {
-    NKikimrSchemeOp::TDescribeOptions options;
-    options.SetShowPrivateTable(true);
-    return DescribePath(self, ctx, pathId, options);
+    auto params = DescribePathById(pathId);
+    params.MutableOptions()->SetShowPrivateTable(true);
+
+    // Writers use the published schema to maintain the replacement during a rebuild.
+    return TPathDescriber(self, std::move(params)).Describe(ctx, EPathDescribeMode::SchemeBoard);
 }
 
 THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> DescribePath(

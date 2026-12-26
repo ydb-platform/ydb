@@ -113,6 +113,17 @@ void TSchemeShard::Handle(TEvPrivate::TEvProgressHnswIndexBuild::TPtr& ev, const
     }
 }
 
+void TSchemeShard::Handle(TEvPrivate::TEvRetryIndexBuildCleanup::TPtr& ev, const TActorContext& ctx) {
+    const auto buildId = ev->Get()->BuildId;
+    const auto* build = IndexBuilds.FindPtr(buildId);
+    if (!build || !(*build)->CleanupRetryScheduled) {
+        return;
+    }
+
+    (*build)->CleanupRetryScheduled = false;
+    Execute(CreateTxProgress(buildId), ctx);
+}
+
 void TSchemeShard::Handle(TEvPrivate::TEvIndexBuildingMakeABill::TPtr& ev, const TActorContext& ctx) {
     Execute(CreateTxBilling(ev), ctx);
 }
@@ -614,6 +625,17 @@ void TSchemeShard::Resume(const TDeque<TIndexBuildId>& indexIds, const TActorCon
             Execute(CreateTxProgress(id), ctx);
         }
     }
+}
+
+bool TSchemeShard::IsActiveIndexRebuildReplacement(const TPathElement& indexPath) const {
+    const auto* buildId = TxIdToIndexBuilds.FindPtr(indexPath.CreateTxId);
+    if (!buildId) {
+        return false;
+    }
+
+    const auto* build = IndexBuilds.FindPtr(*buildId);
+    return build && (*build)->IsGlobalSyncRebuild() && (*build)->InitiateTxId == indexPath.CreateTxId
+        && (*build)->TablePathId == indexPath.ParentPathId && (*build)->RebuildIndexName == indexPath.Name;
 }
 
 void TSchemeShard::SetupRouting(const TDeque<TIndexBuildId>& indexIds, const TActorContext &) {

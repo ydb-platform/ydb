@@ -755,9 +755,11 @@ public:
             }
 
             if (checks) {
-                checks
-                    .DepthLimit()
-                    .IsValidLeafName(context.UserToken.Get());
+                // Index implementation tables are also exempt from the depth limit at creation.
+                if (!Transaction.GetInternal() || !dstParent->IsTableIndex()) {
+                    checks.DepthLimit();
+                }
+                checks.IsValidLeafName(context.UserToken.Get());
             }
 
             if (!checks) {

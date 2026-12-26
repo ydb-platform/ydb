@@ -41,7 +41,7 @@ struct TSchemeShard::TTxPublishToSchemeBoard: public TSchemeShard::TRwTxBase {
                 {"pathId", paths.front()},
             );
 
-            Descriptions[txId].emplace_back(DescribePath(Self, ctx, paths.front()));
+            Descriptions[txId].emplace_back(DescribePathForSchemeBoard(Self, ctx, paths.front()));
             paths.pop_front();
 
             if (paths.empty()) {

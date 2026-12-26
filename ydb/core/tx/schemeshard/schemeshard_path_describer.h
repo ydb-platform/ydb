@@ -50,6 +50,11 @@ void FillTableBoundaries(
     const TTableInfo& tableInfo
 );
 
+enum class EPathDescribeMode {
+    Default,
+    SchemeBoard,
+};
+
 class TPathDescriber {
     void FillPathDescr(NKikimrSchemeOp::TDirEntry* descr, TPathElement::TPtr pathEl,
         TPathElement::EPathSubType subType = TPathElement::EPathSubType::EPathSubTypeEmpty);
@@ -62,7 +67,7 @@ class TPathDescriber {
 
     void DescribeChildren(const TPath& path);
     void DescribeDir(const TPath& path);
-    void DescribeTable(const TActorContext& ctx, TPathId pathId, TPathElement::TPtr pathEl);
+    void DescribeTable(const TActorContext& ctx, TPathId pathId, TPathElement::TPtr pathEl, EPathDescribeMode mode);
     void DescribeOlapStore(TPathId pathId, TPathElement::TPtr pathEl);
     void DescribeColumnTable(TPathId pathId, TPathElement::TPtr pathEl);
     void DescribePersQueueGroup(TPathId pathId, TPathElement::TPtr pathEl);
@@ -105,7 +110,8 @@ public:
         return Params;
     }
 
-    THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> Describe(const TActorContext& ctx);
+    THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> Describe(const TActorContext& ctx,
+        EPathDescribeMode mode = EPathDescribeMode::Default);
 
 private:
     TSchemeShard* Self;
@@ -122,7 +128,7 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> DescribePath(
     const NKikimrSchemeOp::TDescribeOptions& opts
 );
 
-THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> DescribePath(
+THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> DescribePathForSchemeBoard(
     TSchemeShard* self,
     const TActorContext& ctx,
     TPathId pathId

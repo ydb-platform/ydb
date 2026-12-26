@@ -1614,7 +1614,7 @@ message TBuildIndexOutcome {
     }
 
     message TApply {
-        // Path id of the index whose creation was done
+        // Index to make ready. Absent when a rebuild is finalized before publication.
         optional NKikimrProto.TPathID IndexPathId = 1;
     }
 

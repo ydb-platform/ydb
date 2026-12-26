@@ -2200,6 +2200,10 @@ TUserTable::TPtr TDataShard::MoveUserIndex(TOperation::TPtr op, const NKikimrTxD
         auto it = newTableInfo->Indexes.insert(std::move(node)).position;
 
         it->second.Rename(indexDesc, dstIndexName);
+        if (move.HasDstState()) {
+            indexDesc.SetState(move.GetDstState());
+            it->second.State = move.GetDstState();
+        }
     }
 
     newTableInfo->SetSchema(schema);

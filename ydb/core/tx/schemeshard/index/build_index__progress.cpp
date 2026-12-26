@@ -440,6 +440,12 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateIndexPropose(
     if (buildInfo.IsBuildIndex()) {
         auto path = TPath::Init(buildInfo.TablePathId, ss);
         const auto& tableInfo = ss->Tables.at(path->PathId);
+        if (buildInfo.IsGlobalSyncRebuild()) {
+            const auto source = path.Child(buildInfo.IndexName);
+            if (source.IsResolved() && !source.IsDeleted()) {
+                propose->Record.SetOwner(source->Owner);
+            }
+        }
         // For TIndexBuildInfo::FillIndexPresharding()
         buildInfo.IndexPartitions = tableInfo->GetPartitionStore().size();
         modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateIndexBuild);
@@ -1121,6 +1127,45 @@ static bool RebuiltIndexHasCdcStream(TSchemeShard* ss, const TIndexBuildInfo& bu
     return indexPath.IsResolved() && !indexPath.IsDeleted() && NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath);
 }
 
+static void ResetApplyTx(TSchemeShard* ss, NIceDb::TNiceDb& db, TIndexBuildInfo& buildInfo) {
+    ss->TxIdToIndexBuilds.erase(buildInfo.ApplyTxId);
+    buildInfo.ApplyTxId = InvalidTxId;
+    buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
+    buildInfo.ApplyTxDone = false;
+    ss->PersistBuildIndexApplyTx(db, buildInfo);
+}
+
+static bool HasOwnedRebuildReplacement(TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
+    const auto replacement = TPath::Init(buildInfo.TablePathId, ss).Child(buildInfo.RebuildIndexName);
+    return replacement.IsResolved() && !replacement.IsDeleted() && replacement.Base()->IsTableIndex()
+        && buildInfo.InitiateTxId && replacement.Base()->CreateTxId == buildInfo.InitiateTxId;
+}
+
+static bool OwnsRebuildLock(const TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
+    const auto* lockOwner = ss->LockedPaths.FindPtr(buildInfo.TablePathId);
+    return lockOwner && *lockOwner == buildInfo.LockTxId;
+}
+
+static bool HasRebuildCleanupResources(TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
+    return ss->HasTableSnapshot(buildInfo.TablePathId, buildInfo.InitiateTxId) || HasOwnedRebuildReplacement(ss, buildInfo);
+}
+
+static bool HasCompletedRebuildApply(TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
+    if (buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildReplacing) {
+        const auto published = TPath::Init(buildInfo.TablePathId, ss).Child(buildInfo.IndexName);
+        return published.IsResolved() && !published.IsDeleted() && published.Base()->CreateTxId == buildInfo.ApplyTxId;
+    }
+
+    return !ss->HasTableSnapshot(buildInfo.TablePathId, buildInfo.InitiateTxId) && HasOwnedRebuildReplacement(ss, buildInfo);
+}
+
+static bool IsCompletedRebuildTransaction(const TIndexBuildInfo& buildInfo, TTxId txId) {
+    return buildInfo.IsGlobalSyncRebuild() && ((txId == buildInfo.LockTxId && buildInfo.LockTxDone)
+        || (txId == buildInfo.InitiateTxId && buildInfo.InitiateTxDone)
+        || (txId == buildInfo.ApplyTxId && buildInfo.ApplyTxDone)
+        || (txId == buildInfo.UnlockTxId && buildInfo.UnlockTxDone));
+}
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> ApplyPropose(
     TSchemeShard* ss, const TIndexBuildInfo& buildInfo)
 {
@@ -1178,8 +1223,13 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CancelPropose(
     auto propose = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(ui64(buildInfo.ApplyTxId), ss->TabletID());
     propose->Record.SetFailOnExist(true);
 
-    if (buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildReplacing) {
-        // The build snapshot has already been finalized. Only the replacement index remains.
+    const bool globalSyncRebuild = buildInfo.IsGlobalSyncRebuild();
+    const bool hasReplacement = !globalSyncRebuild || HasOwnedRebuildReplacement(ss, buildInfo);
+    const bool dropOnly = globalSyncRebuild
+        ? !ss->HasTableSnapshot(buildInfo.TablePathId, buildInfo.InitiateTxId) && hasReplacement
+        : buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildReplacing;
+    if (dropOnly) {
+        // The build snapshot is gone. Only the replacement index needs to be removed.
         auto table = TPath::Init(buildInfo.TablePathId, ss);
         auto& modifyScheme = *propose->Record.AddTransaction();
         modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpDropIndex);
@@ -1200,7 +1250,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CancelPropose(
 
     auto& indexBuild = *modifyScheme.MutableCancelIndexBuild();
     indexBuild.SetTablePath(TPath::Init(buildInfo.TablePathId, ss).PathString());
-    indexBuild.SetIndexName(buildInfo.GetBuildIndexName());
+    if (hasReplacement) {
+        indexBuild.SetIndexName(buildInfo.GetBuildIndexName());
+    }
     indexBuild.SetSnapshotTxId(ui64(buildInfo.InitiateTxId));
     indexBuild.SetBuildIndexId(ui64(buildInfo.Id));
 
@@ -3680,7 +3732,7 @@ public:
             {"buildInfo", buildInfo},
         );
 
-        if (buildInfo.IsBroken) {
+        if (buildInfo.IsBroken || buildInfo.CleanupRetryScheduled) {
             return true;
         }
 
@@ -4142,15 +4194,16 @@ public:
                     // Finalize the replacement before atomically moving it over the live index.
                     // Persist the phase and transaction reset together so a restart resumes the move.
                     buildInfo.SubState = TIndexBuildInfo::ESubState::RebuildReplacing;
-                    buildInfo.ApplyTxId = {};
-                    buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
-                    buildInfo.ApplyTxDone = false;
                     NIceDb::TNiceDb db(txc.DB);
                     Self->PersistBuildIndexState(db, buildInfo);
-                    Self->PersistBuildIndexApplyTx(db, buildInfo);
+                    ResetApplyTx(Self, db, buildInfo);
                 } else {
                     if (WaitForHnswBuilds(buildInfo, txc, ctx)) {
                         break;
+                    }
+                    if (buildInfo.IsGlobalSyncRebuild()) {
+                        NIceDb::TNiceDb db(txc.DB);
+                        ResetApplyTx(Self, db, buildInfo);
                     }
                     ChangeState(BuildId, TIndexBuildInfo::EState::Unlocking);
                 }
@@ -4193,17 +4246,31 @@ public:
             }
             break;
         case TIndexBuildInfo::EState::Cancellation_Applying:
-            if (buildInfo.ApplyTxId == InvalidTxId) {
-                AllocateTxId(BuildId);
-            } else if (buildInfo.ApplyTxStatus == NKikimrScheme::StatusSuccess) {
-                Send(Self->SelfId(), CancelPropose(Self, buildInfo), 0, ui64(BuildId));
-            } else if (!buildInfo.ApplyTxDone) {
-                Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.ApplyTxId)));
-            } else {
-                ChangeState(BuildId, TIndexBuildInfo::EState::Cancellation_Unlocking);
+        case TIndexBuildInfo::EState::Rejection_Applying: {
+            const bool globalSyncRebuild = buildInfo.IsGlobalSyncRebuild();
+            const bool cleanupTxInFlight = globalSyncRebuild && Self->Operations.contains(buildInfo.ApplyTxId);
+            // An operation may have finished before its proposal result was recorded.
+            const bool resourcesAlreadyGone = globalSyncRebuild && !cleanupTxInFlight
+                && buildInfo.ApplyTxStatus == NKikimrScheme::StatusSuccess && !HasRebuildCleanupResources(Self, buildInfo);
+            const bool applyTxDone = buildInfo.ApplyTxDone && (globalSyncRebuild
+                || (buildInfo.ApplyTxId != InvalidTxId && buildInfo.ApplyTxStatus != NKikimrScheme::StatusSuccess));
+            if (resourcesAlreadyGone || applyTxDone) {
+                if (globalSyncRebuild) {
+                    NIceDb::TNiceDb db(txc.DB);
+                    ResetApplyTx(Self, db, buildInfo);
+                }
+                ChangeState(BuildId, buildInfo.State == TIndexBuildInfo::EState::Cancellation_Applying
+                    ? TIndexBuildInfo::EState::Cancellation_Unlocking : TIndexBuildInfo::EState::Rejection_Unlocking);
                 Progress(BuildId);
+            } else if (buildInfo.ApplyTxId == InvalidTxId) {
+                AllocateTxId(BuildId);
+            } else if (buildInfo.ApplyTxStatus == NKikimrScheme::StatusSuccess && !cleanupTxInFlight) {
+                Send(Self->SelfId(), CancelPropose(Self, buildInfo), 0, ui64(BuildId));
+            } else {
+                Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.ApplyTxId)));
             }
             break;
+        }
         case TIndexBuildInfo::EState::Cancellation_Unlocking:
             if (buildInfo.UnlockTxId == InvalidTxId) {
                 AllocateTxId(BuildId);
@@ -4238,18 +4305,6 @@ public:
                 } else {
                     ChangeState(BuildId, TIndexBuildInfo::EState::Rejection_Unlocking);
                 }
-                Progress(BuildId);
-            }
-            break;
-        case TIndexBuildInfo::EState::Rejection_Applying:
-            if (buildInfo.ApplyTxId == InvalidTxId) {
-                AllocateTxId(BuildId);
-            } else if (buildInfo.ApplyTxStatus == NKikimrScheme::StatusSuccess) {
-                Send(Self->SelfId(), CancelPropose(Self, buildInfo), 0, ui64(BuildId));
-            } else if (!buildInfo.ApplyTxDone) {
-                Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.ApplyTxId)));
-            } else {
-                ChangeState(BuildId, TIndexBuildInfo::EState::Rejection_Unlocking);
                 Progress(BuildId);
             }
             break;
@@ -5233,6 +5288,9 @@ public:
 
         BuildId = *buildIdPtr;
         auto& buildInfo = *Self->IndexBuilds.at(BuildId);
+        if (IsCompletedRebuildTransaction(buildInfo, txId)) {
+            return true;
+        }
         YDB_LOG_INFO(LogPrefix << "TTxReply : TEvNotifyTxCompletionResult",
             {"buildId", BuildId},
             {"txId", txId},
@@ -5335,6 +5393,7 @@ public:
 struct TSchemeShard::TIndexBuilder::TTxReplyModify: public TSchemeShard::TIndexBuilder::TTxReply {
 private:
     TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr ModifyResult;
+    TDuration RetryCleanupAfter;
 public:
     explicit TTxReplyModify(TSelf* self, TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& modifyResult)
         : TTxReply(self, InvalidIndexBuildId)
@@ -5383,6 +5442,9 @@ public:
         // We need this because we use buildInfo after EraseBuildInfo
         auto buildInfoPin = Self->IndexBuilds.at(BuildId);
         auto& buildInfo = *buildInfoPin;
+        if (IsCompletedRebuildTransaction(buildInfo, txId)) {
+            return true;
+        }
         YDB_LOG_INFO(LogPrefix << "TTxReply : TEvModifySchemeTransactionResult",
             {"buildId", BuildId},
             {"cookie", ModifyResult->Cookie},
@@ -5399,8 +5461,8 @@ public:
         const auto state = buildInfo.State;
         NIceDb::TNiceDb db(txc.DB);
 
-        auto replyOnCreation = [&] {
-            auto statusCode = TranslateStatusCode(record.GetStatus());
+        auto replyOnCreation = [&](NKikimrScheme::EStatus status) {
+            auto statusCode = TranslateStatusCode(status);
 
             if (statusCode != Ydb::StatusIds::SUCCESS) {
                 Self->PersistBuildIndexAddIssue(db, buildInfo, TStringBuilder()
@@ -5441,6 +5503,16 @@ public:
             return false;
         };
 
+        auto resetUnlockTx = [&] {
+            if (buildInfo.IsGlobalSyncRebuild()) {
+                Self->TxIdToIndexBuilds.erase(buildInfo.UnlockTxId);
+            }
+            buildInfo.UnlockTxId = InvalidTxId;
+            buildInfo.UnlockTxStatus = NKikimrScheme::StatusSuccess;
+            buildInfo.UnlockTxDone = false;
+            Self->PersistBuildIndexUnlockTx(db, buildInfo);
+        };
+
         auto ifErrorMoveTo = [&] (TIndexBuildInfo::EState to) {
             if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
                 // no op
@@ -5458,10 +5530,16 @@ public:
         {
             Y_ENSURE(txId == buildInfo.LockTxId);
 
-            buildInfo.LockTxStatus = record.GetStatus();
+            // A replay can be rejected by capacity checks even though the original lock committed.
+            const bool recovered = buildInfo.IsGlobalSyncRebuild() && record.GetStatus() != NKikimrScheme::StatusAccepted
+                && !Self->Operations.contains(txId) && OwnsRebuildLock(Self, buildInfo);
+            buildInfo.LockTxStatus = recovered ? NKikimrScheme::StatusAccepted : record.GetStatus();
+            if (recovered) {
+                buildInfo.LockTxDone = true;
+            }
             Self->PersistBuildIndexLockTx(db, buildInfo);
 
-            if (!replyOnCreation()) {
+            if (!replyOnCreation(buildInfo.LockTxStatus)) {
                 return false;
             }
             break;
@@ -5502,8 +5580,18 @@ public:
         {
             Y_ENSURE(txId == buildInfo.InitiateTxId);
 
-            buildInfo.InitiateTxStatus = record.GetStatus();
+            // A resumed proposal may find the replacement and its snapshot already committed.
+            const bool recovered = buildInfo.IsGlobalSyncRebuild() && record.GetStatus() != NKikimrScheme::StatusAccepted
+                && !Self->Operations.contains(txId) && Self->HasTableSnapshot(buildInfo.TablePathId, buildInfo.InitiateTxId)
+                && HasOwnedRebuildReplacement(Self, buildInfo);
+            buildInfo.InitiateTxStatus = recovered ? NKikimrScheme::StatusAccepted : record.GetStatus();
+            if (recovered) {
+                buildInfo.InitiateTxDone = true;
+            }
             Self->PersistBuildIndexInitiateTx(db, buildInfo);
+            if (recovered) {
+                break;
+            }
 
             if (buildInfo.IsBuildColumns()) {
                 ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_DroppingColumns);
@@ -5563,53 +5651,90 @@ public:
         {
             Y_ENSURE(txId == buildInfo.ApplyTxId);
 
-            if (shouldRetry()) {
-                buildInfo.ApplyTxId = InvalidTxId;
-                buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
-                buildInfo.ApplyTxDone = false;
+            if (buildInfo.IsGlobalSyncRebuild() && buildInfo.ApplyTxStatus == NKikimrScheme::StatusAccepted) {
+                return true;
+            }
+
+            // Resubmitting a completed Apply or Move can fail after its effects are durable.
+            if (buildInfo.IsGlobalSyncRebuild() && record.GetStatus() != NKikimrScheme::StatusAccepted
+                && !Self->Operations.contains(txId) && HasCompletedRebuildApply(Self, buildInfo)) {
+                buildInfo.ApplyTxStatus = NKikimrScheme::StatusAccepted;
+                buildInfo.ApplyTxDone = true;
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
+            } else if (shouldRetry()) {
+                ResetApplyTx(Self, db, buildInfo);
+            } else if (!buildInfo.IsBuildColumns() && !buildInfo.RebuildIndexName.empty() &&
+                       record.GetStatus() != NKikimrScheme::StatusAccepted) {
+                ResetApplyTx(Self, db, buildInfo);
+                ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_Applying);
             } else {
                 buildInfo.ApplyTxStatus = record.GetStatus();
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
-                if (buildInfo.IsBuildColumns()) {
-                    ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_DroppingColumns);
-                } else if (!buildInfo.RebuildIndexName.empty() && record.GetStatus() != NKikimrScheme::StatusAccepted) {
-                    buildInfo.ApplyTxId = {};
-                    buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
-                    buildInfo.ApplyTxDone = false;
-                    Self->PersistBuildIndexApplyTx(db, buildInfo);
-                    ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_Applying);
-                } else {
-                    ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_Unlocking);
-                }
+                ifErrorMoveTo(buildInfo.IsBuildColumns()
+                    ? TIndexBuildInfo::EState::Rejection_DroppingColumns
+                    : TIndexBuildInfo::EState::Rejection_Unlocking);
             }
             break;
         }
+        case TIndexBuildInfo::EState::Cancellation_Applying:
         case TIndexBuildInfo::EState::Rejection_Applying:
         {
             Y_ENSURE(txId == buildInfo.ApplyTxId);
 
-            if (shouldRetry()) {
-                buildInfo.ApplyTxId = InvalidTxId;
-                buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
-                buildInfo.ApplyTxDone = false;
-                Self->PersistBuildIndexApplyTx(db, buildInfo);
-            } else {
-                buildInfo.ApplyTxStatus = record.GetStatus();
-                Self->PersistBuildIndexApplyTx(db, buildInfo);
-                ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_Unlocking);
+            const auto status = record.GetStatus();
+            const bool globalSyncRebuild = buildInfo.IsGlobalSyncRebuild();
+            if (globalSyncRebuild && buildInfo.ApplyTxStatus == NKikimrScheme::StatusAccepted) {
+                return true;
             }
-            break;
+
+            if (shouldRetry()) {
+                ResetApplyTx(Self, db, buildInfo);
+                break;
+            }
+
+            const auto unlocking = state == TIndexBuildInfo::EState::Cancellation_Applying
+                ? TIndexBuildInfo::EState::Cancellation_Unlocking : TIndexBuildInfo::EState::Rejection_Unlocking;
+            if (status == NKikimrScheme::StatusAccepted || !globalSyncRebuild) {
+                buildInfo.ApplyTxStatus = status;
+                Self->PersistBuildIndexApplyTx(db, buildInfo);
+                ifErrorMoveTo(unlocking);
+                break;
+            }
+
+            ResetApplyTx(Self, db, buildInfo);
+            if (!HasRebuildCleanupResources(Self, buildInfo)) {
+                ifErrorMoveTo(unlocking);
+                break;
+            }
+
+            constexpr auto minDelay = TDuration::Seconds(1);
+            constexpr auto maxDelay = TDuration::Seconds(30);
+            const bool transient = status == NKikimrScheme::StatusResourceExhausted || status == NKikimrScheme::StatusMultipleModifications;
+            RetryCleanupAfter = transient ? Min(Max(buildInfo.CleanupRetryDelay * 2, minDelay), maxDelay) : maxDelay;
+            buildInfo.CleanupRetryDelay = RetryCleanupAfter;
+            buildInfo.CleanupRetryScheduled = true;
+
+            // Report persistent failures while the build still holds the table lock.
+            constexpr TStringBuf issuePrefix = "Index rebuild cleanup failed";
+            if (RetryCleanupAfter == maxDelay && !buildInfo.GetIssue().Contains(issuePrefix)) {
+                Self->PersistBuildIndexAddIssue(db, buildInfo, TStringBuilder()
+                    << issuePrefix << " with " << NKikimrScheme::EStatus_Name(status) << ": " << record.GetReason());
+            }
+            return true;
         }
         case TIndexBuildInfo::EState::Unlocking:
         {
             Y_ENSURE(txId == buildInfo.UnlockTxId);
 
-            if (shouldRetry()) {
-                buildInfo.UnlockTxId = InvalidTxId;
-                buildInfo.UnlockTxStatus = NKikimrScheme::StatusSuccess;
-                buildInfo.UnlockTxDone = false;
+            // The unlock can commit before its proposal result is recorded.
+            const bool recovered = buildInfo.IsGlobalSyncRebuild() && record.GetStatus() != NKikimrScheme::StatusAccepted
+                && !Self->Operations.contains(txId) && !OwnsRebuildLock(Self, buildInfo);
+            if (recovered) {
+                buildInfo.UnlockTxStatus = NKikimrScheme::StatusAccepted;
+                buildInfo.UnlockTxDone = true;
                 Self->PersistBuildIndexUnlockTx(db, buildInfo);
+            } else if (shouldRetry()) {
+                resetUnlockTx();
             } else {
                 buildInfo.UnlockTxStatus = record.GetStatus();
                 Self->PersistBuildIndexUnlockTx(db, buildInfo);
@@ -5658,31 +5783,12 @@ public:
             }
             break;
         }
-        case TIndexBuildInfo::EState::Cancellation_Applying:
-        {
-            Y_ENSURE(txId == buildInfo.ApplyTxId);
-
-            if (shouldRetry()) {
-                buildInfo.ApplyTxId = InvalidTxId;
-                buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
-                buildInfo.ApplyTxDone = false;
-                Self->PersistBuildIndexApplyTx(db, buildInfo);
-            } else {
-                buildInfo.ApplyTxStatus = record.GetStatus();
-                Self->PersistBuildIndexApplyTx(db, buildInfo);
-                ifErrorMoveTo(TIndexBuildInfo::EState::Cancellation_Unlocking);
-            }
-            break;
-        }
         case TIndexBuildInfo::EState::Cancellation_Unlocking:
         {
             Y_ENSURE(txId == buildInfo.UnlockTxId);
 
             if (shouldRetry()) {
-                buildInfo.UnlockTxId = InvalidTxId;
-                buildInfo.UnlockTxStatus = NKikimrScheme::StatusSuccess;
-                buildInfo.UnlockTxDone = false;
-                Self->PersistBuildIndexUnlockTx(db, buildInfo);
+                resetUnlockTx();
             } else {
                 buildInfo.UnlockTxStatus = record.GetStatus();
                 Self->PersistBuildIndexUnlockTx(db, buildInfo);
@@ -5695,10 +5801,7 @@ public:
             Y_ENSURE(txId == buildInfo.UnlockTxId);
 
             if (shouldRetry()) {
-                buildInfo.UnlockTxId = InvalidTxId;
-                buildInfo.UnlockTxStatus = NKikimrScheme::StatusSuccess;
-                buildInfo.UnlockTxDone = false;
-                Self->PersistBuildIndexUnlockTx(db, buildInfo);
+                resetUnlockTx();
             } else {
                 buildInfo.UnlockTxStatus = record.GetStatus();
                 Self->PersistBuildIndexUnlockTx(db, buildInfo);
@@ -5721,6 +5824,12 @@ public:
         Progress(BuildId);
 
         return true;
+    }
+
+    void DoComplete(const TActorContext& ctx) override {
+        if (RetryCleanupAfter) {
+            ctx.Schedule(RetryCleanupAfter, new TEvPrivate::TEvRetryIndexBuildCleanup(BuildId));
+        }
     }
 };
 

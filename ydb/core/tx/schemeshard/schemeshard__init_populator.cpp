@@ -66,7 +66,7 @@ struct TSchemeShard::TTxInitPopulator : public TTransactionBase<TSchemeShard> {
                 continue;
             }
 
-            auto result = DescribePath(Self, ctx, pathId);
+            auto result = DescribePathForSchemeBoard(Self, ctx, pathId);
             TDescription description(std::move(result->PreSerializedData), std::move(result->Record));
             Descriptions.emplace_back(pathId, std::move(description));
         }

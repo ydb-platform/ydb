@@ -104,6 +104,13 @@ public:
                     if (pathId == parent.Base()->PathId) {
                         txState->SourcePathId.ToProto(remap->MutableSrcPathId());
                         txState->TargetPathId.ToProto(remap->MutableDstPathId());
+                        // Recover the destination state from the persisted move, including after a restart.
+                        const auto& targetIndex = *context.SS->Indexes.at(txState->TargetPathId);
+                        const auto targetState = targetIndex.AlterData ? targetIndex.AlterData->State : targetIndex.State;
+                        if (targetState != context.SS->Indexes.at(txState->SourcePathId)->State) {
+                            notice->SetDstState(targetState);
+                        }
+
                         auto targetIndexName = context.SS->PathsById.at(txState->TargetPathId);
 
                         for (const auto& [_, childPathId] : path->GetChildren()) {
@@ -506,6 +513,7 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
         result.push_back(new TUpdateMainTableOnIndexMove(NextPartId(nextId, result), mainTableAlter));
     }
 
+    bool replacingGlobalSyncIndex = false;
     {
         TPath::TChecker checks = dstIndexPath.Check();
         checks
@@ -527,11 +535,15 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
             if (NCdcStreamAtTable::HasCdcStreamOnImplTables(dstIndexPath)) {
                 return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, "Cannot replace index with cdc streams")};
             }
+
+            replacingGlobalSyncIndex = tx.GetInternal() && context.SS->IsActiveIndexRebuildReplacement(*srcIndexPath.Base());
             AddDropIndex(result, nextId, dstIndexPath);
         }
     }
 
-    result.push_back(CreateMoveTableIndex(NextPartId(nextId, result), MoveTableIndexTask(srcIndexPath, dstIndexPath)));
+    auto moveIndex = MoveTableIndexTask(srcIndexPath, dstIndexPath);
+    moveIndex.SetInternal(replacingGlobalSyncIndex);
+    result.push_back(CreateMoveTableIndex(NextPartId(nextId, result), moveIndex));
 
     for(const auto& implTable : srcIndexPath.Base()->GetChildren()) {
         TString srcImplTableName = implTable.first;
@@ -544,7 +556,9 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
 
         TPath dstImplTable = dstIndexPath.Child(srcImplTableName);
 
-        result.push_back(CreateMoveTable(NextPartId(nextId, result), MoveTableTask(srcImplTable, dstImplTable)));
+        auto moveTable = MoveTableTask(srcImplTable, dstImplTable);
+        moveTable.SetInternal(replacingGlobalSyncIndex);
+        result.push_back(CreateMoveTable(NextPartId(nextId, result), moveTable));
         AddMoveSequences(nextId, result, srcImplTable, dstImplTable.PathString(), GetLocalSequences(context, srcImplTable));
     }
 

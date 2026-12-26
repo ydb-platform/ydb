@@ -8,6 +8,7 @@
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/library/persqueue/counter_time_keeper/counter_time_keeper.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/serialized_enum.h>
 #include <util/stream/format.h>
 
@@ -1335,6 +1336,11 @@ void TConsumerActor::NotifyPQRB(bool force) {
         ev->Record.SetLockedMessageCount(metrics.LockedMessageCount);
         ev->Record.SetDelayedMessageCount(metrics.DelayedMessageCount);
         ev->Record.SetMessageCount(GetMessageCountInQueue(*Storage, PartitionEndOffset));
+        ev->Record.SetReadyMessageCount(Storage->GetReadyMessageCount(PartitionEndOffset));
+        // The requests that have not been processed yet may get messages, so they are not waiting.
+        ev->Record.SetWaitingReadRequestCount(CountIf(ReadRequestsQueue, [](const TReadRequest& request) {
+            return request.WaitForMessagesStartedAt != TInstant::Max();
+        }));
 
         Send(PartitionActorId, std::move(ev));
         LastUseForReading = useForReading;

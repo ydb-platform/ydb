@@ -407,6 +407,48 @@ Y_UNIT_TEST(RegularPersistDoesNotStickProcessingScheduled) {
         "queue must still lock a later message after the stuck ProcessingScheduled race");
 }
 
+Y_UNIT_TEST(StatusReportsReadyMessagesAndWaitingRequests) {
+    TConsumerEnv env;
+
+    std::optional<NKikimrPQ::TEvMLPConsumerStatus> status;
+    auto observer = env.Runtime.AddObserver<TEvPQ::TEvMLPConsumerStatus>([&](TEvPQ::TEvMLPConsumerStatus::TPtr& ev) {
+        status = ev->Get()->Record;
+    });
+
+    auto assertStatus = [&](ui64 ready, ui64 waiting) {
+        status.reset();
+        env.RegularWakeupsAllowed = 1;
+        env.SendWakeup(kWakeupRegular);
+        env.Runtime.WaitFor("consumer status", [&] { return status.has_value(); }, TDuration::Seconds(5));
+        const auto& record = *status;
+        UNIT_ASSERT(record.HasReadyMessageCount());
+        UNIT_ASSERT_VALUES_EQUAL_C(record.GetReadyMessageCount(), ready, record.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(record.GetWaitingReadRequestCount(), waiting, record.ShortDebugString());
+    };
+
+    env.Pump();
+    assertStatus(0, 0);
+
+    env.SendRead(TDuration::Hours(1), TDuration::Hours(1));
+    env.SendRead(TDuration::Hours(1), TDuration::Hours(1));
+    env.Pump();
+    assertStatus(0, 2);
+
+    // The third request is queued, but the consumer has not tried to serve it yet.
+    env.DropProcessingWakeups = true;
+    env.SendRead(TDuration::Hours(1), TDuration::Hours(1));
+    env.Pump();
+    assertStatus(0, 2);
+    env.DropProcessingWakeups = false;
+    env.DeliverProcessing();
+    assertStatus(0, 3);
+
+    // The waiting requests take three messages, the other two stay ready.
+    env.FetchMessages(5);
+    env.Pump();
+    assertStatus(2, 0);
+}
+
 Y_UNIT_TEST(RegularServesQueuedReadAfterVisibilityTimeout) {
     TConsumerEnv env;
     env.FetchOneMessage();

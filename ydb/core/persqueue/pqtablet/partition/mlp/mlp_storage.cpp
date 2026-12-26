@@ -6,6 +6,7 @@
 #include <util/generic/algorithm.h>
 #include <util/string/join.h>
 
+#include <cmath>
 #include <vector>
 
 #include <ranges>
@@ -1853,6 +1854,31 @@ ui64 GetMessageCountInQueue(const TStorage& storage, ui64 partitionEndOffset) {
     ui64 uncommited = SaturatedDiff(metrics.InflightMessageCount, metrics.CommittedMessageCount);
     ui64 unreaded = SaturatedDiff(partitionEndOffset, storage.GetLastOffset());
     return uncommited + unreaded;
+}
+
+ui64 TStorage::GetReadyMessageCount(ui64 partitionEndOffset) const {
+    if (KeepMessageOrder) {
+        if (ReadWithKeepOrder() == NKikimrPQ::EReadWithKeepOrder::READ_WITH_KEEP_ORDER_BLOCK_ALL) {
+            return 0;
+        }
+        return MessageGroups.UnlockedMessageGroupsIdSize() + MessageGroups.UnorderedOffsets.size();
+    }
+
+    const ui64 ready = Metrics.UnprocessedMessageCount;
+    const ui64 notFetched = SaturatedDiff(partitionEndOffset, GetLastOffset());
+    if (notFetched == 0 || Metrics.InflightMessageCount >= MaxMessages) {
+        // There is nothing to fetch or no room for it.
+        return ready;
+    }
+
+    const ui64 uncommitted = SaturatedDiff(Metrics.InflightMessageCount, Metrics.CommittedMessageCount);
+    if (uncommitted == 0) {
+        return ready + notFetched;
+    }
+
+    // Locked messages are taken into account: when readers keep up with fetching, all inflight messages are locked.
+    const ui64 notDelayed = SaturatedDiff(uncommitted, Metrics.DelayedMessageCount);
+    return ready + static_cast<ui64>(std::ceil(static_cast<double>(notFetched) * notDelayed / uncommitted));
 }
 
 ui64 TStorage::GetFirstUncommittedOffset() const {

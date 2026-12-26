@@ -1049,6 +1049,7 @@ void TPersQueueReadBalancer::ProcessMLPGetPartitionRequests(const TActorContext&
         const auto prepared = MLPBalancer->PrepareGetPartitionResponse(
             ev->Get()->GetConsumer(),
             ev->Get()->GetReceiveAttemptId(),
+            ev->Get()->GetMaxNumberOfMessages(),
             now
         );
         if (prepared.IsError || !prepared.Node) {

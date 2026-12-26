@@ -11,6 +11,7 @@ SRCS(
     read_balancer__sqs_metrics.cpp
     read_balancer__ymq_quotas.cpp
     read_balancer__mlp_balancing.cpp
+    read_balancer__mlp_partition_selector.cpp
     read_balancer_app.cpp
     read_balancer.cpp
     read_balancer_partition_location.cpp

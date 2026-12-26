@@ -597,6 +597,8 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
         if (Self->Operations.contains(txId)) {
             Y_ABORT_UNLESS(Response->IsDone() || Response->IsAccepted() || Response->IsConditionalAccepted());
 
+            PersistAcceptedExportCopy(txc, txId);
+
             // Check local tx commit redo size
             TString reason;
             if (IsCommitRedoSizeOverLimit(&reason, context)) {
@@ -647,6 +649,27 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
         OnComplete.ApplyOnComplete(Self, ctx);
     }
 
+private:
+    void PersistAcceptedExportCopy(NTabletFlatExecutor::TTransactionContext& txc, TTxId txId) {
+        const auto& record = Request->Get()->Record;
+        if (!Response->IsAccepted() || record.TransactionSize() != 1) {
+            return;
+        }
+        const auto& tx = record.GetTransaction(0);
+        if (!tx.GetInternal() || tx.GetOperationType() != NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables) {
+            return;
+        }
+
+        const auto* route = Self->TxIdToExport.FindPtr(txId);
+        const auto info = route ? Self->Exports.Value(route->first, nullptr) : nullptr;
+        if (!info || info->State != TExportInfo::EState::CopyTables || info->WaitTxId != InvalidTxId) {
+            return;
+        }
+
+        // Recover this exact copy if SchemeShard restarts before processing the acceptance reply.
+        NIceDb::TNiceDb db(txc.DB);
+        db.Table<Schema::Exports>().Key(info->Id).Update(NIceDb::TUpdate<Schema::Exports::WaitTxId>(txId));
+    }
 };
 
 struct TSchemeShard::TTxOperationProgress: public NTabletFlatExecutor::TTransactionBase<TSchemeShard> {

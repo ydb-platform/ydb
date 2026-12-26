@@ -35,7 +35,13 @@ protected:
         return Send(recipient, static_cast<IEventBase*>(ev.Release()), flags, cookie);
     }
 
+    static bool IsPathTypeTransferrable(const TExportInfo::TItem& item);
+
     void CancelExportItemPublication(NIceDb::TNiceDb& db, TExportInfo& exportInfo, ui32 itemIdx);
+    void CancelExportItems(NIceDb::TNiceDb& db, TExportInfo& exportInfo);
+    void SendCancelBackup(const TExportInfo& exportInfo, ui32 itemIdx);
+    void MarkExportItemCancelled(NIceDb::TNiceDb& db, TExportInfo& exportInfo, ui32 itemIdx);
+    static bool HasPendingExportCancellation(const TExportInfo& exportInfo);
 
     TPathId DomainPathId(const TString& dbName) const {
         const TPath domainPath = TPath::Resolve(dbName, Self);

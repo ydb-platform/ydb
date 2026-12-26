@@ -1,4 +1,5 @@
 #include "schemeshard_impl.h"
+#include "schemeshard_table_scheme_snapshot.h"
 #include "index/index_build_info.h"
 #include "schemeshard_generated_column_utils.h"
 #include "schemeshard__local_index_migration.h"
@@ -766,6 +767,7 @@ void TSchemeShard::Clear() {
     }
 
     TTLEnabledTables.clear();
+    TableSchemeSnapshots.clear();
     TablesWithSnapshots.clear();
     SnapshotTables.clear();
     SnapshotsStepIds.clear();
@@ -4587,6 +4589,37 @@ NKikimrSchemeOp::TChangefeedUnderlyingTopics ConvertChangefeedUnderlyingTopics(
     return result;
 }
 
+NKikimrSchemeOp::TBackupTask* FindTableBackupSettings(TSchemeShard* ss, const TPathId& pathId) {
+    if (const auto* table = ss->Tables.FindPtr(pathId)) {
+        return &(*table)->BackupSettings;
+    }
+    if (ss->ColumnTables.contains(pathId)) {
+        return &ss->ColumnTables.GetVerified(pathId).GetPtr()->BackupSettings;
+    }
+    return nullptr;
+}
+
+NKikimrSchemeOp::TBackupTask& GetTableBackupSettings(TSchemeShard* ss, const TPathId& pathId) {
+    auto* settings = FindTableBackupSettings(ss, pathId);
+    Y_VERIFY_S(settings, "Cannot find backup settings for table " << pathId);
+    return *settings;
+}
+
+void TSchemeShard::PersistTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId) {
+    const auto& snapshot = TableSchemeSnapshots.at(pathId);
+    Y_ABORT_UNLESS(snapshot.HasTable());
+
+    const auto topics = ConvertChangefeedUnderlyingTopics(snapshot.GetChangefeedUnderlyingTopics());
+    db.Table<Schema::TableSchemeSnapshots>().Key(pathId.OwnerId, pathId.LocalPathId).Update(
+        NIceDb::TUpdate<Schema::TableSchemeSnapshots::TableDescription>(snapshot.GetTable().SerializeAsString()),
+        NIceDb::TUpdate<Schema::TableSchemeSnapshots::ChangefeedUnderlyingTopics>(topics.SerializeAsString()));
+}
+
+void TSchemeShard::RemoveTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId) {
+    db.Table<Schema::TableSchemeSnapshots>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
+    TableSchemeSnapshots.erase(pathId);
+}
+
 static TString SerializeIfPresent(bool present, const google::protobuf::Message& message) {
     return present ? message.SerializeAsString() : TString();
 }
@@ -4994,6 +5027,7 @@ void TSchemeShard::PersistColumnTableRemove(NIceDb::TNiceDb& db, TPathId pathId,
         db.Table<Schema::BackupSettings>().Key(pathId.LocalPathId).Delete();
     }
     db.Table<Schema::MigratedBackupSettings>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
+    RemoveTableSchemeSnapshot(db, pathId);
 
     db.Table<Schema::RestoreTasks>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
 
@@ -5268,6 +5302,7 @@ void TSchemeShard::PersistRemoveTable(NIceDb::TNiceDb& db, TPathId pathId, const
         db.Table<Schema::BackupSettings>().Key(pathId.LocalPathId).Delete();
     }
     db.Table<Schema::MigratedBackupSettings>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
+    RemoveTableSchemeSnapshot(db, pathId);
 
     db.Table<Schema::RestoreTasks>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
 

@@ -15294,17 +15294,27 @@ void CheckIncompleteVectorIndexExport(bool isFs, bool prefixed, EIncompleteIndex
         mkdir.Stop().Unblock();
         copyComplete.Stop().Unblock();
         env.TestWaitNotification(runtime, exportTxId);
-        if (!isYt && !includeIndexData) {
+        if (!isYt && stage == EIncompleteIndexStage::BeforeBackup) {
             TestGetExport(runtime, exportTxId, "/MyRoot", Ydb::StatusIds::SUCCESS);
             Ydb::Table::CreateTableRequest scheme;
             UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(storage.ReadBackupFile("backup/scheme.pb"), &scheme));
             UNIT_ASSERT_VALUES_EQUAL(scheme.indexes_size(), 1);
+
             const auto& index = scheme.indexes(0);
             UNIT_ASSERT_VALUES_EQUAL(index.name(), "vector_idx");
             const auto& vector = index.global_vector_kmeans_tree_index();
             UNIT_ASSERT_VALUES_EQUAL(vector.vector_settings().settings().vector_dimension(), 2);
-            UNIT_ASSERT(!vector.has_level_table_settings());
-            UNIT_ASSERT(!vector.has_posting_table_settings());
+            UNIT_ASSERT(vector.has_level_table_settings());
+            UNIT_ASSERT(vector.has_posting_table_settings());
+
+            if (includeIndexData) {
+                const auto metadata = NBackup::TMetadata::Deserialize(storage.ReadBackupFile("backup/metadata.json"));
+                UNIT_ASSERT(metadata.GetIndexes());
+                UNIT_ASSERT_VALUES_EQUAL(metadata.GetIndexes()->size(), prefixed ? 3 : 2);
+                for (const auto& entry : *metadata.GetIndexes()) {
+                    UNIT_ASSERT(!storage.ReadBackupFile("backup/" + entry.ExportPrefix + "/scheme.pb").empty());
+                }
+            }
             return;
         }
         const auto result = TestGetExport(runtime, exportTxId, "/MyRoot", Ydb::StatusIds::CANCELLED);
@@ -16315,7 +16325,7 @@ Y_UNIT_TEST_SUITE(TEncryptedMaterializedIndexTests) {
         CheckIncompleteVectorIndexExport(IsFs, false, EIncompleteIndexStage::BeforeMetadata);
     }
 
-    Y_UNIT_TEST_FLAG(RejectIncompleteIndexBeforeBackup, IsFs) {
+    Y_UNIT_TEST_FLAG(EncryptedIndexBackupUsesCopyDuringVectorIndexRebuild, IsFs) {
         CheckIncompleteVectorIndexExport(IsFs, false, EIncompleteIndexStage::BeforeBackup);
     }
 

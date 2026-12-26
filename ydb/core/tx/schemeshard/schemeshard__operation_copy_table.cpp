@@ -2,6 +2,7 @@
 #include "schemeshard__operation_part.h"
 #include "schemeshard__operation_states.h"
 #include "schemeshard__operation_copy_table.h"  // for TShardProposal and TShardProposalInputs
+#include "schemeshard_table_scheme_snapshot.h"
 #include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_tx_infly.h"
@@ -896,6 +897,7 @@ public:
 
         auto schema = Transaction.GetCreateTable();
         const bool isBackup = schema.GetIsBackup();
+        const bool captureTableSchemeSnapshot = Transaction.GetCaptureTableSchemeSnapshot();
         const EPathCategory pathCategory = isBackup ? EPathCategory::Backup : EPathCategory::Regular;
 
         TPath dstPath = parent.Child(name);
@@ -977,6 +979,13 @@ public:
                 result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot copy tables with enabled ShadowData");
                 return result;
             }
+        }
+
+        NKikimrSchemeOp::TBackupTask tableSchemeSnapshot;
+        if (captureTableSchemeSnapshot && !MakeTableSchemeSnapshot(context.SS, context.Ctx, srcPath.Base()->PathId,
+                !schema.GetOmitIndexes(), tableSchemeSnapshot, errStr)) {
+            result->SetError(NKikimrScheme::StatusSchemeError, errStr);
+            return result;
         }
 
         const bool omitFollowers = schema.GetOmitFollowers();
@@ -1164,6 +1173,10 @@ public:
         Y_ABORT_UNLESS(tableInfo->GetPartitions().back()->EndOfRange.empty(), "End of last range must be +INF");
 
         context.SS->Tables.Set(newTable->PathId, tableInfo);
+        if (captureTableSchemeSnapshot) {
+            context.SS->TableSchemeSnapshots.emplace(newTable->PathId, std::move(tableSchemeSnapshot));
+            context.DbChanges.PersistTableSchemeSnapshot(newTable->PathId);
+        }
 
         if (parent.Base()->HasActiveChanges()) {
             TTxId parentTxId = parent.Base()->PlannedToCreate() ? parent.Base()->CreateTxId : parent.Base()->LastTxId;
@@ -1294,6 +1307,7 @@ TVector<ISubOperation::TPtr> CreateCopyTable(TOperationId nextId, const TTxTrans
     {
         auto schema = TransactionTemplate(tx.GetWorkingDir(), NKikimrSchemeOp::EOperationType::ESchemeOpCreateTable);
         schema.SetFailOnExist(tx.GetFailOnExist());
+        schema.SetCaptureTableSchemeSnapshot(tx.GetCaptureTableSchemeSnapshot());
 
         auto operation = schema.MutableCreateTable();
         operation->SetName(copying.GetName());
@@ -1432,6 +1446,7 @@ TVector<ISubOperation::TPtr> CreateCopyTable(TOperationId nextId, const TTxTrans
 
             NKikimrSchemeOp::TModifyScheme schema;
             schema.SetFailOnExist(tx.GetFailOnExist());
+            schema.SetCaptureTableSchemeSnapshot(tx.GetCaptureTableSchemeSnapshot());
             schema.SetWorkingDir(JoinPath({dstPath.PathString(), name}));
             schema.SetOperationType(NKikimrSchemeOp::EOperationType::ESchemeOpCreateTable);
 

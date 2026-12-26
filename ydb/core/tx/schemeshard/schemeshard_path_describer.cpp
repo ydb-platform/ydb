@@ -1,4 +1,7 @@
 #include "schemeshard_path_describer.h"
+#include "schemeshard_table_scheme_snapshot.h"
+
+#include "index/index_build_info.h"
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/public/api/protos/annotations/sensitive.pb.h>
@@ -10,7 +13,11 @@
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 
+#include <util/generic/hash_set.h>
 #include <util/stream/format.h>
+#include <util/string/cast.h>
+
+#include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::SCHEMESHARD_DESCRIBE
 
@@ -1897,6 +1904,151 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> DescribePath(
     NKikimrSchemeOp::TDescribeOptions options;
     options.SetShowPrivateTable(true);
     return DescribePath(self, ctx, path, options);
+}
+
+static bool IsTemporaryRebuildIndex(const TSchemeShard* ss, const TPathId& tablePathId, const TPathId& indexPathId, TStringBuf indexName) {
+    const auto name = indexName;
+    ui64 buildId;
+    if (!indexName.SkipPrefix("__ydb_rebuild_") || !TryFromString(indexName, buildId) || indexName != ToString(buildId)) {
+        return false;
+    }
+
+    // A replacement may be Ready while it still has its temporary name.
+    const auto* build = ss->IndexBuilds.FindPtr(TIndexBuildId(buildId));
+    return build && (*build)->TablePathId == tablePathId && (*build)->RebuildIndexName == name
+        && ss->PathsById.at(indexPathId)->CreateTxId == (*build)->InitiateTxId;
+}
+
+bool IsIndexReadyForExport(const TSchemeShard* ss, const TPathId& tablePathId, const TPathId& indexPathId, TStringBuf indexName) {
+    return ss->Indexes.at(indexPathId)->State == NKikimrSchemeOp::EIndexStateReady
+        && !IsTemporaryRebuildIndex(ss, tablePathId, indexPathId, indexName);
+}
+
+void FilterExportIndexes(const TSchemeShard* ss, const TPathId& tablePathId, NKikimrSchemeOp::TTableDescription& table, bool includeIndexData) {
+    auto& indexes = *table.MutableTableIndexes();
+    indexes.erase(std::remove_if(indexes.begin(), indexes.end(), [&](const auto& index) {
+        const TPathId indexPathId(index.GetPathOwnerId(), index.GetLocalPathId());
+        // A definition-only export can rebuild an index whose data is unavailable.
+        return (includeIndexData && index.GetState() != NKikimrSchemeOp::EIndexStateReady)
+            || IsTemporaryRebuildIndex(ss, tablePathId, indexPathId, index.GetName());
+    }), indexes.end());
+}
+
+static void CompactIndexImplTableDescriptions(NKikimrSchemeOp::TTableDescription& table) {
+    for (auto& index : *table.MutableTableIndexes()) {
+        for (auto& implTable : *index.MutableIndexImplTableDescriptions()) {
+            // Nested descriptions need only the key columns for converting split boundaries.
+            auto& columns = *implTable.MutableColumns();
+            if (!implTable.SplitBoundarySize()) {
+                columns.erase(columns.begin(), columns.end());
+                continue;
+            }
+
+            const THashSet<ui32> keyIds(implTable.GetKeyColumnIds().begin(), implTable.GetKeyColumnIds().end());
+            columns.erase(std::remove_if(columns.begin(), columns.end(), [&](const auto& column) {
+                return !keyIds.contains(column.GetId());
+            }), columns.end());
+        }
+    }
+}
+
+static bool DescribeSnapshotObject(TSchemeShard* self, const TActorContext& ctx, const TPathId& pathId, TStringBuf object,
+        NKikimrSchemeOp::TPathDescription& description, TString& error) {
+    NKikimrSchemeOp::TDescribeOptions options;
+    options.SetReturnPartitioningInfo(false);
+    options.SetReturnPartitionConfig(true);
+    options.SetReturnBoundaries(true);
+    options.SetReturnIndexTableBoundaries(true);
+    options.SetShowPrivateTable(true);
+
+    auto result = DescribePath(self, ctx, pathId, options);
+    const auto& record = result->GetRecord();
+    if (record.GetStatus() != NKikimrScheme::StatusSuccess) {
+        error = TStringBuilder() << "Cannot capture table scheme snapshot: failed to describe " << object << ", pathId: " << pathId
+            << ", status: " << NKikimrScheme::EStatus_Name(record.GetStatus()) << ", reason: " << record.GetReason();
+        return false;
+    }
+
+    description.CopyFrom(record.GetPathDescription());
+    return true;
+}
+
+static bool CaptureChangefeedTopics(TSchemeShard* self, const TActorContext& ctx, const NKikimrSchemeOp::TTableDescription& table,
+        NKikimrSchemeOp::TBackupTask& snapshot, TString& error) {
+    for (const auto& stream : table.GetCdcStreams()) {
+        NKikimrSchemeOp::TPathDescription streamDescription;
+        if (!DescribeSnapshotObject(self, ctx, TPathId::FromProto(stream.GetPathId()), "changefeed", streamDescription, error)) {
+            return false;
+        }
+
+        const int topicCount = snapshot.GetChangefeedUnderlyingTopics().size();
+        for (const auto& child : streamDescription.GetChildren()) {
+            if (child.GetPathType() != NKikimrSchemeOp::EPathTypePersQueueGroup) {
+                continue;
+            }
+
+            const TPathId topicPathId(child.GetSchemeshardId(), child.GetPathId());
+            NKikimrSchemeOp::TPathDescription topicDescription;
+            if (!DescribeSnapshotObject(self, ctx, topicPathId, "changefeed topic", topicDescription, error)) {
+                return false;
+            }
+            if (!topicDescription.HasPersQueueGroup()) {
+                error = "Cannot capture table scheme snapshot: changefeed topic description is missing";
+                return false;
+            }
+
+            snapshot.AddChangefeedUnderlyingTopics()->Swap(&topicDescription);
+        }
+
+        if (snapshot.GetChangefeedUnderlyingTopics().size() != topicCount + 1) {
+            error = TStringBuilder() << "Cannot capture table scheme snapshot: expected one topic for changefeed " << stream.GetName();
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool MakeTableSchemeSnapshot(TSchemeShard* self, const TActorContext& ctx, const TPathId& sourcePathId, bool includeIndexData,
+        NKikimrSchemeOp::TBackupTask& snapshot, TString& error) {
+    snapshot.Clear();
+    error.clear();
+
+    const TPath sourcePath = TPath::Init(sourcePathId, self);
+    if (!sourcePath.IsResolved() || sourcePath.IsDeleted()) {
+        error = TStringBuilder() << "Cannot capture table scheme snapshot: source path is not resolved, pathId: " << sourcePathId;
+        return false;
+    }
+
+    NKikimrSchemeOp::TPathDescription sourceDescription;
+    if (!DescribeSnapshotObject(self, ctx, sourcePathId, "source table", sourceDescription, error)) {
+        return false;
+    }
+    if (!sourceDescription.HasTable() && !sourceDescription.HasColumnTableDescription()) {
+        error = "Cannot capture table scheme snapshot: source description does not contain a table";
+        return false;
+    }
+
+    if (sourceDescription.HasTable()) {
+        auto& table = *sourceDescription.MutableTable();
+        FilterExportIndexes(self, sourcePathId, table, includeIndexData);
+        CompactIndexImplTableDescriptions(table);
+
+        if (!CaptureChangefeedTopics(self, ctx, table, snapshot, error)) {
+            return false;
+        }
+    }
+
+    auto& table = *snapshot.MutableTable();
+    table.MutableSelf()->Swap(sourceDescription.MutableSelf());
+    table.MutableUserAttributes()->Swap(sourceDescription.MutableUserAttributes());
+    if (sourceDescription.HasTable()) {
+        table.MutableTable()->Swap(sourceDescription.MutableTable());
+    } else {
+        table.MutableColumnTableDescription()->Swap(sourceDescription.MutableColumnTableDescription());
+    }
+
+    return true;
 }
 
 void TSchemeShard::DescribeTable(

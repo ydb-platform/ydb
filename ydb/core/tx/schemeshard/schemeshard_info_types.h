@@ -4027,6 +4027,8 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
         EState State = EState::Waiting;
         ESubState SubState = ESubState::AllocateTxId;
+        TTxId ProposedBackupTxId = InvalidTxId; // Volatile backup proposal awaiting a response.
+        TPathId BackupRetryPathId = InvalidPathId; // Copy seen while waiting for a legacy backup.
         TTxId WaitTxId = InvalidTxId;
         TActorId SchemeUploader;
         TString Issue;
@@ -4065,8 +4067,10 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
     TPathId ExportPathId = InvalidPathId;
     EState State = EState::Invalid;
     TTxId WaitTxId = InvalidTxId;
+    TTxId CopyTxId = InvalidTxId;
     THashSet<TTxId> DependencyTxIds; // volatile set of concurrent tx(s)
     TString Issue;
+    TString RecoveryError; // volatile diagnostic from loading persisted state
 
     TDeque<ui32> PendingItems;
     TDeque<ui32> PendingDropItems;

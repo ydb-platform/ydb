@@ -40,6 +40,11 @@ namespace {
         Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
         const auto& item = exportInfo.Items.at(itemIdx);
 
+        // The completed backup on a pinned copy may belong to the dependency.
+        if (item.WaitTxId == InvalidTxId && item.State == TExportInfo::EState::Transferring && item.BackupRetryPathId) {
+            return;
+        }
+
         const auto opId = TOperationId(item.WaitTxId, FirstSubTxId);
         if (item.WaitTxId != InvalidTxId && ss->TxInFlight.contains(opId)) {
             const auto& txState = ss->TxInFlight.at(opId);
@@ -222,6 +227,7 @@ void TSchemeShard::PersistExportState(NIceDb::TNiceDb& db, const TExportInfo& ex
     db.Table<Schema::Exports>().Key(exportInfo.Id).Update(
         NIceDb::TUpdate<Schema::Exports::State>(static_cast<ui8>(exportInfo.State)),
         NIceDb::TUpdate<Schema::Exports::WaitTxId>(exportInfo.WaitTxId),
+        NIceDb::TUpdate<Schema::Exports::CopyTxId>(exportInfo.CopyTxId),
         NIceDb::TUpdate<Schema::Exports::Issue>(exportInfo.Issue),
         NIceDb::TUpdate<Schema::Exports::StartTime>(exportInfo.StartTime.Seconds()),
         NIceDb::TUpdate<Schema::Exports::EndTime>(exportInfo.EndTime.Seconds())
@@ -245,11 +251,18 @@ void TSchemeShard::PersistExportItemState(NIceDb::TNiceDb& db, const TExportInfo
     Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
     const auto& item = exportInfo.Items.at(itemIdx);
 
-    db.Table<Schema::ExportItems>().Key(exportInfo.Id, itemIdx).Update(
+    auto row = db.Table<Schema::ExportItems>().Key(exportInfo.Id, itemIdx);
+    row.Update(
         NIceDb::TUpdate<Schema::ExportItems::State>(static_cast<ui8>(item.State)),
         NIceDb::TUpdate<Schema::ExportItems::BackupTxId>(item.WaitTxId),
         NIceDb::TUpdate<Schema::ExportItems::Issue>(item.Issue)
     );
+    if (item.BackupRetryPathId) {
+        row.Update(
+            NIceDb::TUpdate<Schema::ExportItems::BackupRetryOwnerPathId>(item.BackupRetryPathId.OwnerId),
+            NIceDb::TUpdate<Schema::ExportItems::BackupRetryPathId>(item.BackupRetryPathId.LocalPathId)
+        );
+    }
 }
 
 void TSchemeShard::Handle(TEvExport::TEvCreateExportRequest::TPtr& ev, const TActorContext& ctx) {

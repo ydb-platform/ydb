@@ -1,6 +1,7 @@
 #include "schemeshard__operation_db_changes.h"
 
 #include "schemeshard_impl.h"
+#include "schemeshard_table_scheme_snapshot.h"
 
 namespace NKikimr::NSchemeShard {
 
@@ -110,6 +111,13 @@ void TStorageChanges::Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionC
         ss->PersistTxState(db, opId);
     }
 
+    for (const auto& pathId : BackupSettings) {
+        ss->PersistBackupSettings(db, pathId, GetTableBackupSettings(ss, pathId));
+    }
+
+    for (const auto& [exportId, itemIdx] : ExportItems) {
+        ss->PersistExportItemState(db, *ss->Exports.at(exportId), itemIdx);
+    }
 
     for (const auto& pId : AlterSubDomains) {
         auto subdomainInfo = ss->SubDomains.at(pId);
@@ -173,6 +181,10 @@ void TStorageChanges::Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionC
 
     for (const auto& pId : TestShardSets) {
         ss->PersistTestShardSet(db, pId);
+    }
+
+    for (const auto& pathId : TableSchemeSnapshots) {
+        ss->PersistTableSchemeSnapshot(db, pathId);
     }
 }
 

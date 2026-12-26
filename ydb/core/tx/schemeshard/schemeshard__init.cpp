@@ -17,6 +17,8 @@
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/util/pb.h>
 
+#include <ydb/library/aclib/protos/acl/acl.pb.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr {
@@ -925,6 +927,192 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         }
 
         return true;
+    }
+
+    using TTableSchemeSnapshotRec = std::tuple<TPathId, TString, TString>;
+    using TTableSchemeSnapshotRows = TDeque<TTableSchemeSnapshotRec>;
+
+    bool LoadTableSchemeSnapshots(NIceDb::TNiceDb& db, TTableSchemeSnapshotRows& snapshots) const {
+        auto rowSet = db.Table<Schema::TableSchemeSnapshots>().Range().Select();
+        if (!rowSet.IsReady()) {
+            return false;
+        }
+
+        while (!rowSet.EndOfSet()) {
+            const TPathId pathId(
+                rowSet.GetValue<Schema::TableSchemeSnapshots::OwnerPathId>(),
+                rowSet.GetValue<Schema::TableSchemeSnapshots::LocalPathId>());
+
+            snapshots.emplace_back(
+                pathId,
+                rowSet.GetValue<Schema::TableSchemeSnapshots::TableDescription>(),
+                rowSet.GetValueOrDefault<Schema::TableSchemeSnapshots::ChangefeedUnderlyingTopics>(""));
+
+            if (!rowSet.Next()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    static bool HasValidSnapshotKeyColumns(const NKikimrSchemeOp::TTableDescription& table, bool skipBuildInProgress = false) {
+        if (!table.KeyColumnNamesSize() || table.KeyColumnNamesSize() != table.KeyColumnIdsSize()) {
+            return false;
+        }
+
+        THashMap<ui32, TStringBuf> keys;
+        for (size_t i = 0; i < table.KeyColumnIdsSize(); ++i) {
+            if (!keys.emplace(table.GetKeyColumnIds(i), table.GetKeyColumnNames(i)).second) {
+                return false;
+            }
+        }
+
+        for (const auto& column : table.GetColumns()) {
+            const auto it = keys.find(column.GetId());
+            if (it != keys.end()) {
+                if (it->second != column.GetName() || (skipBuildInProgress && column.GetIsBuildInProgress())) {
+                    return false;
+                }
+                keys.erase(it);
+            }
+        }
+        return keys.empty();
+    }
+
+    static bool HasValidSnapshotAcl(const NKikimrSchemeOp::TDirEntry& entry) {
+        NACLibProto::TACL acl;
+        return acl.ParseFromString(entry.GetACL()) && acl.ParseFromString(entry.GetEffectiveACL());
+    }
+
+    static TString ValidateSnapshotRowTable(const NKikimrSchemeOp::TTableDescription& table) {
+        // Split key conversion requires a type for every key column ID.
+        if (!HasValidSnapshotKeyColumns(table)) {
+            return "invalid primary key column IDs in row table description";
+        }
+
+        for (const auto& index : table.GetTableIndexes()) {
+            if (index.GetType() == NKikimrSchemeOp::EIndexTypeInvalid) {
+                return TStringBuilder() << "invalid type of index '" << index.GetName() << "'";
+            }
+
+            for (const auto& implTable : index.GetIndexImplTableDescriptions()) {
+                // Global index settings convert split keys using DescribeTableResult, which skips building columns.
+                if (implTable.SplitBoundarySize() && !HasValidSnapshotKeyColumns(implTable, /*skipBuildInProgress*/ true)) {
+                    return TStringBuilder() << "invalid primary key column IDs in implementation table for index '" << index.GetName() << "'";
+                }
+            }
+        }
+
+        THashSet<TStringBuf> sequences;
+        for (const auto& sequence : table.GetSequences()) {
+            sequences.insert(sequence.GetName());
+        }
+        for (const auto& column : table.GetColumns()) {
+            if (column.HasDefaultFromSequence() && !sequences.contains(column.GetDefaultFromSequence())) {
+                return TStringBuilder() << "missing sequence '" << column.GetDefaultFromSequence()
+                    << "' referenced by column '" << column.GetName() << "'";
+            }
+        }
+        return {};
+    }
+
+    static TString ValidateTableSchemeSnapshot(const NKikimrSchemeOp::TPathDescription& description,
+            const NKikimrSchemeOp::TChangefeedUnderlyingTopics& topics) {
+        if (description.HasTable() && description.HasColumnTableDescription()) {
+            return "contains both row and column table descriptions";
+        }
+        // ACL conversion constructs TACL with a fatal check on protobuf parsing.
+        if (!HasValidSnapshotAcl(description.GetSelf())) {
+            return "malformed table ACL";
+        }
+        for (const auto& topic : topics.GetChangefeedUnderlyingTopics()) {
+            if (!HasValidSnapshotAcl(topic.GetSelf())) {
+                return "malformed changefeed topic ACL";
+            }
+        }
+
+        return description.HasTable() ? ValidateSnapshotRowTable(description.GetTable()) : TString{};
+    }
+
+    static TString ParseTableSchemeSnapshot(const TString& tableDesc, const TString& changefeedUnderlyingTopics,
+            NKikimrSchemeOp::TPathDescription& description, NKikimrSchemeOp::TChangefeedUnderlyingTopics& topics) {
+        if (!ParseFromStringNoSizeLimit(description, tableDesc)) {
+            return "Cannot parse persisted table scheme snapshot";
+        }
+        if (changefeedUnderlyingTopics && !ParseFromStringNoSizeLimit(topics, changefeedUnderlyingTopics)) {
+            return "Cannot parse changefeed topics in persisted table scheme snapshot";
+        }
+        if (auto error = ValidateTableSchemeSnapshot(description, topics)) {
+            return TStringBuilder() << "Invalid persisted table scheme snapshot: " << error;
+        }
+        return {};
+    }
+
+    bool RestoreTableSchemeSnapshots(NIceDb::TNiceDb& db, const TActorContext& ctx, THashMap<TPathId, TString>& errors) {
+        TTableSchemeSnapshotRows snapshots;
+        if (!LoadTableSchemeSnapshots(db, snapshots)) {
+            return false;
+        }
+
+        YDB_LOG_NOTICE_CTX(ctx, "TTxInit for TableSchemeSnapshots",
+            {"read_records", snapshots.size()},
+            {"schemeshard", Self->TabletID()},
+        );
+
+        for (const auto& [pathId, tableDesc, changefeedUnderlyingTopics] : snapshots) {
+            if (!Self->Tables.contains(pathId) && !Self->ColumnTables.contains(pathId)) {
+                // Old binaries may remove the private copy and leave its snapshot behind.
+                Self->RemoveTableSchemeSnapshot(db, pathId);
+                YDB_LOG_WARN_CTX(ctx, "Removed obsolete table scheme snapshot", {"pathId", pathId});
+                continue;
+            }
+
+            NKikimrSchemeOp::TBackupTask snapshot;
+            NKikimrSchemeOp::TChangefeedUnderlyingTopics topics;
+            if (auto error = ParseTableSchemeSnapshot(tableDesc, changefeedUnderlyingTopics, *snapshot.MutableTable(), topics)) {
+                errors.emplace(pathId, error);
+                YDB_LOG_ERROR_CTX(ctx, "Cannot restore table scheme snapshot", {"pathId", pathId}, {"error", error});
+                continue;
+            }
+
+            snapshot.MutableChangefeedUnderlyingTopics()->Swap(topics.MutableChangefeedUnderlyingTopics());
+            Self->TableSchemeSnapshots.emplace(pathId, std::move(snapshot));
+
+            YDB_LOG_DEBUG_CTX(ctx, "Loaded table scheme snapshot", {"pathId", pathId});
+        }
+
+        return true;
+    }
+
+    void MarkExportsWithSnapshotErrors(const THashMap<TPathId, TString>& errors) {
+        if (errors.empty()) {
+            return;
+        }
+
+        THashMap<TPathId, TExportInfo::TPtr> exportsByPath;
+        for (const auto& [id, exportInfo] : Self->Exports) {
+            if (exportInfo->IsPreparing() || (exportInfo->IsWorking() && !AllOf(exportInfo->Items, &TExportInfo::TItem::IsDone))) {
+                exportsByPath.emplace(exportInfo->ExportPathId, exportInfo);
+            }
+        }
+
+        for (const auto& [pathId, error] : errors) {
+            auto currentPathId = pathId;
+            while (currentPathId) {
+                if (auto* exportInfo = exportsByPath.FindPtr(currentPathId)) {
+                    (*exportInfo)->RecoveryError = TStringBuilder() << error << ": " << pathId;
+                    break;
+                }
+
+                const auto* path = Self->PathsById.FindPtr(currentPathId);
+                if (!path || (*path)->ParentPathId == currentPathId) {
+                    break;
+                }
+
+                currentPathId = (*path)->ParentPathId;
+            }
+        }
     }
 
     typedef std::tuple<TPathId, TTxId, ui64, ui32, ui32, ui64, ui64, ui8, TString>
@@ -4644,6 +4832,11 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
         }
 
+        THashMap<TPathId, TString> tableSchemeSnapshotErrors;
+        if (!RestoreTableSchemeSnapshots(db, ctx, tableSchemeSnapshotErrors)) {
+            return false;
+        }
+
         // Read restore tasks
         {
             auto rowSet = db.Table<Schema::RestoreTasks>().Range().Select();
@@ -5149,6 +5342,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     }
                     exportInfo->State = static_cast<TExportInfo::EState>(rowset.GetValue<Schema::Exports::State>());
                     exportInfo->WaitTxId = rowset.GetValueOrDefault<Schema::Exports::WaitTxId>(InvalidTxId);
+                    exportInfo->CopyTxId = rowset.GetValueOrDefault<Schema::Exports::CopyTxId>(InvalidTxId);
                     exportInfo->Issue = rowset.GetValueOrDefault<Schema::Exports::Issue>(TString());
 
                     exportInfo->StartTime = TInstant::Seconds(rowset.GetValueOrDefault<Schema::Exports::StartTime>());
@@ -5212,6 +5406,10 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     item.State = static_cast<TExportInfo::EState>(rowset.GetValue<Schema::ExportItems::State>());
                     item.WaitTxId = rowset.GetValueOrDefault<Schema::ExportItems::BackupTxId>(InvalidTxId);
                     item.Issue = rowset.GetValueOrDefault<Schema::ExportItems::Issue>(TString());
+                    item.BackupRetryPathId = TPathId(
+                        rowset.GetValueOrDefault<Schema::ExportItems::BackupRetryOwnerPathId>(InvalidOwnerId),
+                        rowset.GetValueOrDefault<Schema::ExportItems::BackupRetryPathId>(InvalidLocalPathId)
+                    );
 
                     if (item.State <= TExportInfo::EState::Transferring && item.WaitTxId == InvalidTxId) {
                         exportInfo->PendingItems.push_back(itemIdx);
@@ -5225,6 +5423,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 }
             }
         }
+
+        MarkExportsWithSnapshotErrors(tableSchemeSnapshotErrors);
 
         // Read imports
         {

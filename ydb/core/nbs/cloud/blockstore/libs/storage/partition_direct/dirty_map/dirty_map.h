@@ -77,6 +77,9 @@ public:
     // Takes a write response that came after the client reply. A forgotten
     // record is under the restore barrier, so its responses are ignored.
     void OnBelatedWrite(TPBufferKey pBufferKey, TWriteHostsState hosts);
+    // Stops waiting for writes still in flight at the request timeout. The
+    // restore barrier finishes those hosts.
+    void AbandonWrites(TPBufferKey pBufferKey, THostMask hosts);
 
     // Sets the readable prefix of one DDisk for tests.
     void SetReadablePrefixDebugOnly(THostIndex host, ui64 bytesOffset);

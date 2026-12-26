@@ -1240,6 +1240,45 @@ Y_UNIT_TEST_SUITE(BridgeSyncerLimit) {
         UNIT_ASSERT_VALUES_EQUAL(targets.size(), numGroups);
     }
 
+    Y_UNIT_TEST(GetGroupDoesNotRetryBlockedSyncers) {
+        TStringStream log;
+        TLimitedSyncersEnv test(1);
+        auto& env = test.Env;
+        // Hold registrations of the returning pile until the new controller has tried to place its syncers.
+        std::unique_ptr<IEventHandle> registration;
+        ui32 registrationNodeId = 0;
+        bool holdRegistration = true;
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (holdRegistration && ev->GetTypeRewrite() == TEvBlobStorage::EvControllerRegisterNode) {
+                const auto& record = ev->Get<TEvBlobStorage::TEvControllerRegisterNode>()->Record;
+                if (record.GetNodeID() > 8) {
+                    if (!record.GetSyncerState().SyncersSize()) {
+                        registration = std::move(ev);
+                        registrationNodeId = nodeId;
+                    }
+                    return false;
+                }
+            }
+            return test.Tracker.OnEvent(nodeId, ev);
+        };
+        env.Runtime->LogStream = &log;
+        env.Runtime->SetLogPriority(NKikimrServices::BS_CONTROLLER, NLog::PRI_DEBUG);
+        env.RebootTablet(env.TabletId);
+        auto triedPlacement = [&] { return log.Str().Contains("ProcessSyncers: no nodes to start syncer"); };
+        NBridgeTest::WaitUntil(env, triedPlacement, "no registered target nodes", TDuration::Seconds(1), 60);
+        UNIT_ASSERT(registration);
+
+        log.Clear();
+        NBridgeTest::GetGroupInfo(env, test.Tracker.Started.front().second);
+        UNIT_ASSERT(!triedPlacement());
+
+        const size_t numStarted = test.Tracker.Started.size();
+        holdRegistration = false;
+        env.Runtime->Send(registration.release(), registrationNodeId);
+        NBridgeTest::WaitUntil(env, [&] { return test.Tracker.Started.size() > numStarted; },
+            "syncer started on registration", TDuration::Seconds(1), 10);
+    }
+
     Y_UNIT_TEST(RaisedLimitStartsWaitingSyncers) {
         TLimitedSyncersEnv test(2);
         NBridgeTest::SetBridgeSyncMaxSyncers(test.Env, 5);

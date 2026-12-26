@@ -1,6 +1,7 @@
 #include "run.h"
 #include "config_helpers.h"
 
+#include <ydb/core/cms/console/validators/registry.h>
 #include <ydb/core/driver_lib/columnshard/init/initializers.h>
 #include <ydb/core/kqp/runtime/kqp_arrow_memory_pool.h>
 #include <ydb/core/mind/local.h>
@@ -11,6 +12,7 @@
 
 #include <library/cpp/testing/common/scope.h>
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/generic/scope.h>
 
 Y_UNIT_TEST_SUITE(TStartupArrowAllocator) {
     class TRunner : public NKikimr::TKikimrRunner {
@@ -417,7 +419,7 @@ Y_UNIT_TEST_SUITE(ServiceInitializerFactories) {
         }
     };
 
-    SIMPLE_UNIT_FORKED_TEST(TabletAvailabilityAppliesAfterColumnShardRegistration) {
+    Y_UNIT_TEST(TabletAvailabilityAppliesAfterColumnShardRegistration) {
         class TCaptureLocalConfig : public IServiceInitializer {
         public:
             TLocalConfig::TPtr Config;
@@ -429,35 +431,46 @@ Y_UNIT_TEST_SUITE(ServiceInitializerFactories) {
             void InitializeServices(NActors::TActorSystemSetup*, const TAppData*) override {}
         };
 
-        NKikimrConfig::TAppConfig config;
-        auto* availability = config.MutableDynamicNodeConfig()->AddTabletAvailability();
-        availability->SetType(TTabletTypes::ColumnShard);
-        availability->SetMaxCount(0);
-        availability->SetPriority(-5);
-        TKikimrRunConfig runConfig(config);
-        runConfig.ServicesMask.DisableAll();
-        runConfig.ServicesMask.EnableLocalService = true;
+        for (bool withAvailability : {false, true}) {
+            NConsole::TValidatorsRegistry::DropInstance();
+            Y_DEFER {
+                NConsole::TValidatorsRegistry::DropInstance();
+            };
 
-        auto capture = MakeIntrusive<TCaptureLocalConfig>();
-        auto factories = std::make_shared<TModuleFactories>();
-        factories->ServiceInitializerFactories = {
-            CreateColumnShardServiceInitializer,
-            [capture](const TServiceInitializerContext&) -> TIntrusivePtr<IServiceInitializer> {
-                return capture;
-            },
-        };
-        TRunner runner(factories);
-        auto initializers = runner.CreateServiceInitializersList(runConfig, runConfig.ServicesMask);
-        NActors::TActorSystemSetup setup;
-        initializers->InitializeServices(&setup, &runner.GetAppData());
+            NKikimrConfig::TAppConfig config;
+            if (withAvailability) {
+                auto* availability = config.MutableDynamicNodeConfig()->AddTabletAvailability();
+                availability->SetType(TTabletTypes::ColumnShard);
+                availability->SetMaxCount(0);
+                availability->SetPriority(-5);
+            }
+            TKikimrRunConfig runConfig(config);
+            runConfig.ServicesMask.DisableAll();
+            runConfig.ServicesMask.EnableLocalService = true;
 
-        // Inspect the same config passed to the tenant pool, after the runner applies availability.
-        UNIT_ASSERT(capture->Config);
-        const auto& columnShard = capture->Config->TabletClassInfo.at(TTabletTypes::ColumnShard);
-        UNIT_ASSERT(columnShard.SetupInfo);
-        UNIT_ASSERT(columnShard.MaxCount.has_value());
-        UNIT_ASSERT_VALUES_EQUAL(*columnShard.MaxCount, 0);
-        UNIT_ASSERT_VALUES_EQUAL(columnShard.Priority, -5);
+            auto capture = MakeIntrusive<TCaptureLocalConfig>();
+            auto factories = std::make_shared<TModuleFactories>();
+            factories->ServiceInitializerFactories = {
+                CreateColumnShardServiceInitializer,
+                [capture](const TServiceInitializerContext&) -> TIntrusivePtr<IServiceInitializer> {
+                    return capture;
+                },
+            };
+            TRunner runner(factories);
+            auto initializers = runner.CreateServiceInitializersList(runConfig, runConfig.ServicesMask);
+            NActors::TActorSystemSetup setup;
+            initializers->InitializeServices(&setup, &runner.GetAppData());
+
+            // Inspect the same config passed to the tenant pool, after the runner applies availability.
+            UNIT_ASSERT(capture->Config);
+            const auto& columnShard = capture->Config->TabletClassInfo.at(TTabletTypes::ColumnShard);
+            UNIT_ASSERT(columnShard.SetupInfo);
+            UNIT_ASSERT_VALUES_EQUAL(columnShard.MaxCount.has_value(), withAvailability);
+            if (withAvailability) {
+                UNIT_ASSERT_VALUES_EQUAL(*columnShard.MaxCount, 0);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(columnShard.Priority, withAvailability ? -5 : 0);
+        }
     }
 
     Y_UNIT_TEST(LegacyDefaultsPrepareWorkloadManagerGateway) {

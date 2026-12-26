@@ -63,14 +63,8 @@
                 ]
             },
             {
-              "op_name":"HashShuffle",
-              "args":
-                [
-                  {
-                    "op_name":"TableFullScan",
-                    "table":"catalog_returns"
-                  }
-                ]
+              "op_name":"TableFullScan",
+              "table":"catalog_returns"
             }
           ]
       },
@@ -135,14 +129,8 @@
                 ]
             },
             {
-              "op_name":"HashShuffle",
-              "args":
-                [
-                  {
-                    "op_name":"TableFullScan",
-                    "table":"catalog_returns"
-                  }
-                ]
+              "op_name":"TableFullScan",
+              "table":"catalog_returns"
             }
           ]
       }

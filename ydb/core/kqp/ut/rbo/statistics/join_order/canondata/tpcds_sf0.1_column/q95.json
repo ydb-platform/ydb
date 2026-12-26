@@ -15,11 +15,11 @@
                     "args":
                       [
                         {
-                          "op_name":"InnerJoin (BlockHash)",
+                          "op_name":"LeftSemiJoin (BlockHash)",
                           "args":
                             [
                               {
-                                "op_name":"LeftSemiJoin (BlockHash)",
+                                "op_name":"InnerJoin (BlockHash)",
                                 "args":
                                   [
                                     {
@@ -37,6 +37,16 @@
                                         ]
                                     },
                                     {
+                                      "op_name":"TableFullScan",
+                                      "table":"date_dim"
+                                    }
+                                  ]
+                              },
+                              {
+                                "op_name":"InnerJoin (BlockHash)",
+                                "args":
+                                  [
+                                    {
                                       "op_name":"InnerJoin (BlockHash)",
                                       "args":
                                         [
@@ -49,12 +59,12 @@
                                             "table":"web_sales"
                                           }
                                         ]
+                                    },
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"web_returns"
                                     }
                                   ]
-                              },
-                              {
-                                "op_name":"TableFullScan",
-                                "table":"date_dim"
                               }
                             ]
                         },
@@ -65,7 +75,7 @@
                       ]
                   },
                   {
-                    "op_name":"InnerJoin (BlockHash)",
+                    "op_name":"HashShuffle",
                     "args":
                       [
                         {
@@ -81,10 +91,6 @@
                                 "table":"web_sales"
                               }
                             ]
-                        },
-                        {
-                          "op_name":"TableFullScan",
-                          "table":"web_returns"
                         }
                       ]
                   }
@@ -101,11 +107,11 @@
               "args":
                 [
                   {
-                    "op_name":"InnerJoin (BlockHash)",
+                    "op_name":"LeftSemiJoin (BlockHash)",
                     "args":
                       [
                         {
-                          "op_name":"LeftSemiJoin (BlockHash)",
+                          "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
                               {
@@ -123,6 +129,16 @@
                                   ]
                               },
                               {
+                                "op_name":"TableFullScan",
+                                "table":"date_dim"
+                              }
+                            ]
+                        },
+                        {
+                          "op_name":"InnerJoin (BlockHash)",
+                          "args":
+                            [
+                              {
                                 "op_name":"InnerJoin (BlockHash)",
                                 "args":
                                   [
@@ -135,12 +151,12 @@
                                       "table":"web_sales"
                                     }
                                   ]
+                              },
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"web_returns"
                               }
                             ]
-                        },
-                        {
-                          "op_name":"TableFullScan",
-                          "table":"date_dim"
                         }
                       ]
                   },
@@ -151,7 +167,7 @@
                 ]
             },
             {
-              "op_name":"InnerJoin (BlockHash)",
+              "op_name":"HashShuffle",
               "args":
                 [
                   {
@@ -167,10 +183,6 @@
                           "table":"web_sales"
                         }
                       ]
-                  },
-                  {
-                    "op_name":"TableFullScan",
-                    "table":"web_returns"
                   }
                 ]
             }

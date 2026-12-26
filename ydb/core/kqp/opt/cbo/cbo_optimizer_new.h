@@ -1,8 +1,13 @@
 #pragma once
 
-#include <util/generic/vector.h>
+#include <util/generic/array_ref.h>
+#include <util/generic/function_ref.h>
 #include <util/generic/string.h>
+#include <util/generic/vector.h>
 #include "kqp_statistics.h"
+
+#include <library/cpp/containers/stack_vector/stack_vec.h>
+#include <library/cpp/iterator/mapped.h>
 
 #include <unordered_map>
 #include <memory>
@@ -40,6 +45,18 @@ static constexpr auto AllJoinAlgos = {
     EJoinAlgoType::GraceJoin,
     EJoinAlgoType::ReverseBlockJoin,
     EJoinAlgoType::MergeJoin
+};
+
+// Extra work scoped to a single join. For A LEFT SEMI JOIN B, a provider
+// can broadcast the distinct keys of B. Other uses of B still see all rows.
+enum class EJoinPreparation : ui8 {
+    None,
+    DistinctRightKeys
+};
+
+struct TJoinImplementation {
+    EJoinAlgoType Algo;
+    EJoinPreparation Preparation = EJoinPreparation::None;
 };
 
 /**
@@ -93,6 +110,19 @@ enum EJoinKind: ui32 {
 
 EJoinKind ConvertToJoinKind(const TString& joinString);
 TString ConvertToJoinString(const EJoinKind kind);
+
+// A theta join connects the inputs like an inner join, but without an
+// equality key it tests the Cartesian product. Price those pairs before
+// applying residual predicates, including when search falls back.
+inline EJoinKind JoinExecutionKind(EJoinKind kind, size_t keyCount) {
+    return kind == InnerJoin && keyCount == 0 ? Cross : kind;
+}
+
+inline void ApplyJoinFilterSelectivity(TOptimizerStatistics& stats, double selectivity) {
+    stats.Nrows *= selectivity;
+    stats.ByteSize *= selectivity;
+    stats.Selectivity *= selectivity;
+}
 
 struct TCardinalityHints {
     enum ECardOperation: ui32 {
@@ -224,13 +254,50 @@ struct TOptimizerHints {
     static TOptimizerHints Parse(const TString&);
 };
 
-/**
- * This is a temporary structure for KQP provider
- * We will soon be supporting multiple providers and we will need to design
- * some interfaces to pass provider-specific context to the optimizer
- */
+// A provider reads the keys of a cut synchronously. They may belong to
+// several graph edges, so gather references without copying column names.
+class TJoinKeyList {
+    static constexpr auto Dereference = [](const TJoinColumn* key) -> const TJoinColumn& { return *key; };
+
+public:
+    TJoinKeyList() = default;
+
+    TJoinKeyList(const TVector<TJoinColumn>& keys Y_LIFETIME_BOUND) {
+        for (const auto& key : keys) {
+            Add(key);
+        }
+    }
+
+    void Add(const TJoinColumn& key) { Keys_.push_back(&key); }
+    bool empty() const { return Keys_.empty(); }
+    size_t size() const { return Keys_.size(); }
+    const TJoinColumn& operator[](size_t i) const { return *Keys_[i]; }
+    auto begin() const { return TMappedIterator(Keys_.begin(), Dereference); }
+    auto end() const { return TMappedIterator(Keys_.end(), Dereference); }
+
+private:
+    TStackVec<const TJoinColumn*, 8> Keys_;
+};
+
+struct TJoinInput {
+    const IBaseOptimizerNode& Plan;
+    const TJoinKeyList& Keys;
+};
+
 struct IProviderContext {
     virtual ~IProviderContext() = default;
+
+    // Offer extra implementations after the direct algorithms. Each must
+    // preserve the logical join and have a corresponding plan reconstruction.
+    virtual TConstArrayRef<TJoinImplementation> AdditionalJoinImplementations(EJoinKind) const {
+        return {};
+    }
+
+    // For a feasible implementation, visit the effective inputs including
+    // preparation costs. Check feasibility here: B may be too large for a
+    // map join even when DISTINCT(B.keys) fits. Never modify a memo entry.
+    using TVisitInputs = TFunctionRef<void(const TOptimizerStatistics&, const TOptimizerStatistics&)>;
+    virtual void WithPreparedInputs(TJoinImplementation, EJoinKind, TJoinInput, TJoinInput, TVisitInputs) const {}
 
     virtual double ComputeJoinCost(
         const TOptimizerStatistics& leftStats,
@@ -242,8 +309,8 @@ struct IProviderContext {
     virtual TOptimizerStatistics ComputeJoinStats(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint = nullptr) const = 0;
@@ -251,8 +318,8 @@ struct IProviderContext {
     virtual TOptimizerStatistics ComputeJoinStatsV1(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint,
@@ -262,8 +329,8 @@ struct IProviderContext {
     virtual TOptimizerStatistics ComputeJoinStatsV2(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint,
@@ -274,8 +341,8 @@ struct IProviderContext {
     virtual bool IsJoinApplicable(
         const std::shared_ptr<IBaseOptimizerNode>& left,
         const std::shared_ptr<IBaseOptimizerNode>& right,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind) = 0;
 };
@@ -296,16 +363,16 @@ struct TBaseProviderContext: public IProviderContext {
     bool IsJoinApplicable(
         const std::shared_ptr<IBaseOptimizerNode>& leftStats,
         const std::shared_ptr<IBaseOptimizerNode>& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind) override;
 
     TOptimizerStatistics ComputeJoinStats(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint = nullptr) const override;
@@ -313,8 +380,8 @@ struct TBaseProviderContext: public IProviderContext {
     TOptimizerStatistics ComputeJoinStatsV1(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint,
@@ -324,8 +391,8 @@ struct TBaseProviderContext: public IProviderContext {
     TOptimizerStatistics ComputeJoinStatsV2(
         const TOptimizerStatistics& leftStats,
         const TOptimizerStatistics& rightStats,
-        const TVector<TJoinColumn>& leftJoinKeys,
-        const TVector<TJoinColumn>& rightJoinKeys,
+        const TJoinKeyList& leftJoinKeys,
+        const TJoinKeyList& rightJoinKeys,
         EJoinAlgoType joinAlgo,
         EJoinKind joinKind,
         TCardinalityHints::TCardinalityHint* maybeHint,
@@ -357,6 +424,24 @@ struct TRelOptimizerNode: public IBaseOptimizerNode {
     void Print(std::stringstream& stream, int ntabs = 0) override;
 };
 
+// The caller owns the expression. Its ID is stable across orientations
+// and implementations. Selectivity estimates the fraction of pairs accepted
+// when the expression runs as a scalar filter.
+struct TJoinPredicate {
+    ui32 Id;
+    TVector<TString> Relations;
+    double Selectivity;
+
+    // An optional equality implementation, oriented like the original join.
+    // For A.x + B.y = C.z the left column names the computed sum. The
+    // dependencies still include A, B and C, so A alone cannot supply it.
+    struct TKey {
+        TJoinColumn Left;
+        TJoinColumn Right;
+    };
+    std::optional<TKey> Key = std::nullopt;
+};
+
 /**
  * JoinOptimizerNode records the left and right arguments of the join
  * as well as the set of join conditions.
@@ -368,10 +453,15 @@ struct TJoinOptimizerNode: public IBaseOptimizerNode {
     std::shared_ptr<IBaseOptimizerNode> RightArg;
     TVector<TJoinColumn> LeftJoinKeys;
     TVector<TJoinColumn> RightJoinKeys;
+    TVector<TJoinPredicate> JoinFilters;
     // Predicates evaluated on the join's output, after any null extension.
     TVector<std::pair<TJoinColumn, TJoinColumn>> PostJoinConditions;
+    TVector<TJoinPredicate> PostJoinFilters;
+    // Stats describes the filtered result consumed by the parent.
+    std::shared_ptr<TOptimizerStatistics> StatsBeforeFilter;
     EJoinKind JoinType;
     EJoinAlgoType JoinAlgo;
+    EJoinPreparation Preparation = EJoinPreparation::None;
     /////////////////// 'ANY' flag means leaving only one row from the join side.
     bool LeftAny;
     bool RightAny;
@@ -393,6 +483,13 @@ struct TJoinOptimizerNode: public IBaseOptimizerNode {
                        bool rightAny,
                        bool nonReorderable = false);
     virtual ~TJoinOptimizerNode() {}
+
+    // Both INNER ... ON p and a filtered CROSS JOIN must enforce p.
+    // Only a bare Cartesian product can be omitted from a cycle.
+    EJoinKind LogicalJoinKind() const {
+        return JoinType == Cross && !JoinFilters.empty() ? InnerJoin : JoinType;
+    }
+
     TVector<TString> Labels() override;
     void Print(std::stringstream& stream, int ntabs = 0) override;
 };

@@ -912,7 +912,6 @@ void TOpGroupingSets::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
  * TODO: Estimate grouped cardinality and aggregation cost.
  */
 void TOpAggregate::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
-    Y_UNUSED(ctx);
     Y_UNUSED(planProps);
     if (!GetInput()->Props.Statistics.has_value()) {
         return;
@@ -936,6 +935,14 @@ void TOpAggregate::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     }
 
     const auto& inputStats = *GetInput()->Props.Statistics;
+    if (DistinctJoinKeyStats) {
+        const auto& keys = *DistinctJoinKeyStats;
+        Props.Statistics->ERows = Min(Props.Statistics->ERows, keys.ERows);
+        Props.Statistics->EBytes = keys.EBytes * (Props.Statistics->ERows / keys.ERows);
+        Props.Cost = Props.Cost.value_or(0.) + ctx.CBOCtx.ComputeDistinctRightKeysCost(inputStats.ERows, inputStats.EBytes);
+        return;
+    }
+
     const auto inputColumnsCount = GetInput()->Props.Metadata->ColumnsCount;
     // Estimate output width from the input, as before. Empty or zero-column
     // inputs have no usable average width, but a global aggregate still emits
@@ -1035,6 +1042,12 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     Props.Metadata->ShuffledByColumns = std::move(rightSided ? right : left);
 }
 
+double EstimateJoinFilterSelectivity(const TExprNode::TPtr& predicate) {
+    // Columns on opposite sides have no single base-table distribution.
+    // Use the predicate estimator's defaults for comparisons across inputs.
+    return TPredicateSelectivityComputer(nullptr).Compute(TExprBase(predicate));
+}
+
 void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
     if (!GetLeftInput()->Props.Statistics.has_value() || !GetRightInput()->Props.Statistics.has_value()) {
         return;
@@ -1076,16 +1089,33 @@ void TOpJoin::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) {
         leftJoinKeys.back().EqualNulls = rightJoinKeys.back().EqualNulls = equalNulls;
     }
 
-    auto CBOStats = ctx.CBOCtx.ComputeJoinStatsV2(*leftStats, 
-        *rightStats, 
-        leftJoinKeys, 
+    const bool filtered = !JoinFilters.empty() && (JoinKind == "Inner" || JoinKind == "Cross");
+    auto* rowsHint = FindCardHint(unionOfAliases, *hints.CardinalityHints);
+    auto* bytesHint = FindCardHint(unionOfAliases, *hints.BytesHints);
+    auto CBOStats = ctx.CBOCtx.ComputeJoinStatsV2(*leftStats,
+        *rightStats,
+        leftJoinKeys,
         rightJoinKeys,
         Props.JoinAlgo.has_value() ? *Props.JoinAlgo : NKqp::EJoinAlgoType::Undefined,
-        ConvertToJoinKind(JoinKind),
-        FindCardHint(unionOfAliases, *hints.CardinalityHints),
+        JoinExecutionKind(ConvertToJoinKind(JoinKind), leftJoinKeys.size()),
+        filtered ? nullptr : rowsHint,
         false,
         false,
-        FindCardHint(unionOfAliases, *hints.BytesHints));
+        filtered ? nullptr : bytesHint);
+
+    // As in the search, charge for candidate pairs and expose accepted
+    // rows to the parent. A cardinality hint describes the final result.
+    if (filtered) {
+        for (const auto& predicate : JoinFilters) {
+            ApplyJoinFilterSelectivity(CBOStats, EstimateJoinFilterSelectivity(predicate.GetExpressionBody()));
+        }
+        if (rowsHint) {
+            CBOStats.Nrows = rowsHint->ApplyHint(CBOStats.Nrows);
+        }
+        if (bytesHint) {
+            CBOStats.ByteSize = bytesHint->ApplyHint(CBOStats.ByteSize);
+        }
+    }
 
     Props.Statistics.emplace();
     Props.Statistics->EBytes = CBOStats.ByteSize;

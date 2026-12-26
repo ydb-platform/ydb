@@ -3,10 +3,12 @@
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/cbo/solver/kqp_opt_make_join_hypergraph.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_cbo.h>
+#include <ydb/core/kqp/opt/rbo/kqp_rbo_utils.h>
 
 #include <library/cpp/iterator/zip.h>
 
 #include <yql/essentials/utils/log/log.h>
+#include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 
 #include <util/generic/hash_set.h>
@@ -215,6 +217,113 @@ TOrderedIUs<> ConvertCBOColumnsToRBO(const TVector<TJoinColumn>& columns) {
     return result;
 }
 
+// Translate scalar predicates once, at the boundary between the two
+// optimizers. CBO sees relation names, key columns and predicate IDs.
+// RBO retains the executable lambdas in the plan's original IU namespace.
+class TJoinPredicateBuilder {
+public:
+    TJoinPredicateBuilder(const TVector<TCBOLeaf>& leaves, TPlanProps& props, TCBOExpressions& expressions)
+        : Props_(props)
+        , Expressions_(expressions)
+    {
+        // Leaf outputs are disjoint, even for two reads of the same table.
+        for (const auto& leaf : leaves) {
+            for (const auto id : leaf.Op->GetOutputIUs()) {
+                Source_.Add(id, &leaf);
+            }
+        }
+    }
+
+    TJoinColumn Column(TInfoUnitId id, bool equalNulls) const {
+        auto column = MakeCBOColumn(Source_.At(id)->RelationName, id);
+        column.EqualNulls = equalNulls;
+        return column;
+    }
+
+    void Add(TJoinOptimizerNode& result, const TOpJoin& join, const TExpression& condition) {
+        // Read typed operands before rebinding terms to fresh row lambdas.
+        TExprNode::TListType terms;
+        NYql::GetAndTerms(condition.GetExpressionBody(), terms);
+        for (const auto& term : terms) {
+            const ui32 id = Expressions_.Predicates.size();
+            const auto& predicate = Expressions_.Predicates.emplace_back(
+                terms.size() == 1 ? condition : TExpression(term, condition.Ctx, &Props_));
+            TVector<TString> relations;
+            for (const auto column : predicate.GetRawInputIUs()) {
+                const auto& name = Source_.At(column)->RelationName;
+                if (!IsIn(relations, name)) {
+                    relations.push_back(name);
+                }
+            }
+            result.JoinFilters.push_back({id, std::move(relations), EstimateJoinFilterSelectivity(term),
+                TryKey(join, term, *condition.Ctx)});
+        }
+    }
+
+private:
+    // Reserve a name now, but build a Map only for a chosen key. For
+    // A.x + B.y = C.z, an early Map over AB would prevent joining AC first.
+    TJoinColumn KeyColumn(TExpression operand) {
+        const auto first = *operand.GetRawInputIUs().begin();
+        if (operand.IsColumnAccess()) {
+            return Column(first, false);
+        }
+        const auto id = Props_.InfoUnitRegistry.AddGenerated("join_key");
+        Expressions_.KeyDefinitions.Add(id, std::move(operand));
+        // The qualifier names one input. Eligibility uses every reference.
+        return MakeCBOColumn(Source_.At(first)->RelationName, id);
+    }
+
+    std::optional<TJoinPredicate::TKey> TryKey(const TOpJoin& join, const TExprNode::TPtr& body, TExprContext& ctx) {
+        if (!body->IsCallable("==")) {
+            return std::nullopt;
+        }
+        // Keep comparisons needing coercion or composite NULL handling scalar.
+        const auto& lhs = NYql::RemoveOptionality(*body->Head().GetTypeAnn());
+        const auto& rhs = NYql::RemoveOptionality(*body->Tail().GetTypeAnn());
+        if (lhs.GetKind() != NYql::ETypeAnnotationKind::Data || !lhs.IsHashable() || !IsSameAnnotation(lhs, rhs)) {
+            return std::nullopt;
+        }
+
+        TExpression left(body->ChildPtr(0), &ctx, &Props_);
+        TExpression right(body->ChildPtr(1), &ctx, &Props_);
+        const auto& leftInput = join.GetLeftInput()->GetOutputIUs();
+        const auto& rightInput = join.GetRightInput()->GetOutputIUs();
+        auto fits = [](const TExpression& operand, const TUnorderedIUs& input) {
+            const auto& ids = operand.GetRawInputIUs();
+            return !ids.Empty() && ids.IsSubsetOf(input);
+        };
+        if (fits(left, rightInput) && fits(right, leftInput)) {
+            std::swap(left, right);
+        } else if (!fits(left, leftInput) || !fits(right, rightInput)) {
+            return std::nullopt;
+        }
+        return TJoinPredicate::TKey{KeyColumn(std::move(left)), KeyColumn(std::move(right))};
+    }
+
+    TMappedIUs<const TCBOLeaf*> Source_;
+    TPlanProps& Props_;
+    TCBOExpressions& Expressions_;
+};
+
+TIntrusivePtr<IOperator> MaterializeExpressionKeys(TIntrusivePtr<IOperator> input, const TVector<TJoinColumn>& keys,
+                                                 const TMapIUs& definitions, TPositionHandle pos) {
+    if (definitions.Keys().Empty()) {
+        return input;
+    }
+    TMapIUs computed;
+    for (const auto& key : keys) {
+        const auto id = GetCBOColumnId(key);
+        if (const auto* definition = definitions.Find(id)) {
+            computed.Add(id, *definition);
+        }
+    }
+    if (computed.Keys().Empty()) {
+        return input;
+    }
+    return MakeIntrusive<TOpMap>(std::move(input), pos, std::move(computed));
+}
+
 } // anonymous namespace
 
 TVector<TCBOLeaf> BuildCBOLeaves(const TOpCBOTree& cboTree) {
@@ -260,6 +369,9 @@ TShuffleEliminationContext BuildShuffleEliminationContext(
     // built from that same shape.
     auto hypergraph = MakeJoinHypergraph<std::bitset<256>>(joinTree, {}, false);
     for (const auto& edge : hypergraph.GetEdges()) {
+        if (edge.LeftJoinKeys.empty()) {
+            continue;
+        }
         for (const auto& [lhs, rhs] : Zip(edge.LeftJoinKeys, edge.RightJoinKeys)) {
             if (IsEqualNullsKey(lhs, rhs)) {
                 continue;
@@ -341,35 +453,25 @@ TShuffleEliminationContext BuildShuffleEliminationContext(
 std::shared_ptr<TJoinOptimizerNode> ConvertJoinTree(
     TIntrusivePtr<TOpCBOTree>& cboTree,
     NYql::TTypeAnnotationContext& typeCtx,
-    const TColumnLineage& lineage,
+    TPlanProps& props,
     TVector<std::shared_ptr<TRelOptimizerNode>>& rels,
-    const TVector<TCBOLeaf>& leaves)
+    const TVector<TCBOLeaf>& leaves,
+    TCBOExpressions& expressions)
 {
-    std::shared_ptr<TJoinOptimizerNode> result;
-
     THashMap<TCBOBoundaryEdge, std::shared_ptr<IBaseOptimizerNode>, TCBOBoundaryEdge::THashFunction> leafNodeMap;
-    THashMap<IOperator*, std::shared_ptr<IBaseOptimizerNode>> nodeMap;
+    THashMap<IOperator*, std::shared_ptr<TJoinOptimizerNode>> nodeMap;
 
-    // Build one CBO relation per boundary input. Leaf outputs are disjoint,
-    // so every ID names a column of exactly one relation.
-    TMappedIUs<ui32> leafOf;
-    for (ui32 index = 0; index < leaves.size(); ++index) {
-        const auto& leaf = leaves[index];
-        for (const auto id : leaf.Op->GetOutputIUs()) {
-            leafOf.Add(id, index);
-        }
-        auto stats = BuildLeafOptimizerStatistics(leaf, lineage, typeCtx);
+    // Build one CBO relation per boundary input.
+    for (const auto& leaf : leaves) {
+        auto stats = BuildLeafOptimizerStatistics(leaf, props.ColumnLineage, typeCtx);
         auto relNode = std::make_shared<NOpt::TRBORelOptimizerNode>(
             TVector<TString>{leaf.RelationName}, stats, leaf.Op);
         relNode->InputType = leaf.Op->GetTypeAnn();
         rels.push_back(relNode);
         leafNodeMap.insert({leaf.Edge, relNode});
     }
-    const auto toCBO = [&](TInfoUnitId id) {
-        return MakeCBOColumn(leaves[leafOf.At(id)].RelationName, id);
-    };
 
-    auto resolveChildNode = [&nodeMap, &leafNodeMap](TOpJoin* join, ui32 childIndex) {
+    auto resolveChildNode = [&](TOpJoin* join, ui32 childIndex) -> std::shared_ptr<IBaseOptimizerNode> {
         auto* child = join->GetChild(childIndex).Get();
         if (const auto it = nodeMap.find(child); it != nodeMap.end()) {
             return it->second;
@@ -377,7 +479,16 @@ std::shared_ptr<TJoinOptimizerNode> ConvertJoinTree(
         return leafNodeMap.at(TCBOBoundaryEdge{join, childIndex});
     };
 
-    for (auto node : cboTree->TreeNodes) {
+    TJoinPredicateBuilder predicates(leaves, props, expressions);
+    for (const auto& node : cboTree->TreeNodes) {
+        if (node->Kind == EOperator::Filter) {
+            const auto& filter = CastOperator<TOpFilter>(*node);
+            auto& input = CastOperator<TOpJoin>(*filter.GetInput());
+            auto result = nodeMap.at(&input);
+            predicates.Add(*result, input, filter.GetFilterExpression());
+            nodeMap.emplace(node.Get(), std::move(result));
+            continue;
+        }
         auto join = CastOperator<TOpJoin>(node);
         auto leftNode = resolveChildNode(join.Get(), 0);
         auto rightNode = resolveChildNode(join.Get(), 1);
@@ -385,13 +496,11 @@ std::shared_ptr<TJoinOptimizerNode> ConvertJoinTree(
         TVector<TJoinColumn> rightKeys;
 
         for (const auto& [leftKey, rightKey, equalNulls] : join->JoinKeys.Items()) {
-            leftKeys.push_back(toCBO(leftKey));
-            rightKeys.push_back(toCBO(rightKey));
-            leftKeys.back().EqualNulls = equalNulls;
-            rightKeys.back().EqualNulls = equalNulls;
+            leftKeys.push_back(predicates.Column(leftKey, equalNulls));
+            rightKeys.push_back(predicates.Column(rightKey, equalNulls));
         }
 
-        result = std::make_shared<TJoinOptimizerNode>(leftNode,
+        auto result = std::make_shared<TJoinOptimizerNode>(leftNode,
             rightNode,
             leftKeys,
             rightKeys,
@@ -401,15 +510,18 @@ std::shared_ptr<TJoinOptimizerNode> ConvertJoinTree(
             false,
             false);
 
-        nodeMap.insert({join.Get(), result});
+        for (const auto& filter : join->JoinFilters) {
+            predicates.Add(*result, *join, filter);
+        }
+        nodeMap.emplace(join.Get(), std::move(result));
     }
 
-    return result;
+    return nodeMap.at(cboTree->TreeRoot.Get());
 }
 
 TIntrusivePtr<IOperator> ConvertOptimizedTree(
     std::shared_ptr<IBaseOptimizerNode> tree,
-    const TVector<TCBOLeaf>& leaves,
+    const TCBOExpressions& expressions,
     TPositionHandle pos,
     TExprContext& ctx,
     TPlanProps& props)
@@ -419,8 +531,11 @@ TIntrusivePtr<IOperator> ConvertOptimizedTree(
         return rel->Op;
     } else {
         auto join = std::static_pointer_cast<TJoinOptimizerNode>(tree);
-        auto leftArg = ConvertOptimizedTree(join->LeftArg, leaves, pos, ctx, props);
-        auto rightArg = ConvertOptimizedTree(join->RightArg, leaves, pos, ctx, props);
+        auto leftArg = ConvertOptimizedTree(join->LeftArg, expressions, pos, ctx, props);
+        auto rightArg = ConvertOptimizedTree(join->RightArg, expressions, pos, ctx, props);
+
+        leftArg = MaterializeExpressionKeys(std::move(leftArg), join->LeftJoinKeys, expressions.KeyDefinitions, pos);
+        rightArg = MaterializeExpressionKeys(std::move(rightArg), join->RightJoinKeys, expressions.KeyDefinitions, pos);
 
         Y_ENSURE(join->LeftJoinKeys.size() == join->RightJoinKeys.size());
 
@@ -432,9 +547,22 @@ TIntrusivePtr<IOperator> ConvertOptimizedTree(
             joinKeys.Add({leftKey, rightKey, join->LeftJoinKeys[i].EqualNulls});
         }
 
+        // Build the selected preparation only on the winner. Group by the
+        // complete ON key, including keys restored by AddMissingConditions.
+        if (join->Preparation == EJoinPreparation::DistinctRightKeys) {
+            TOrderedIUs<> keys(joinKeys.Right().begin(), joinKeys.Right().end());
+            auto distinct = MakeIntrusive<TOpAggregate>(std::move(rightArg), TAggregationIUs{}, std::move(keys),
+                                                       EOpPhase::Undefined, /*distinctAll=*/false, pos);
+            distinct->DistinctJoinKeyStats = NOpt::EstimateDistinctJoinKeys(
+                join->RightArg->Stats, join->RightJoinKeys.front().AttributeName);
+            rightArg = std::move(distinct);
+        }
         auto joinKind = ConvertToJoinString(join->JoinType);
 
         auto res = MakeIntrusive<TOpJoin>(leftArg, rightArg, pos, joinKind, joinKeys);
+        for (const auto& filter : join->JoinFilters) {
+            res->JoinFilters.push_back(expressions.Predicates.at(filter.Id));
+        }
 
         // JoinAlgo is optional, set it only if CBO ran and decided on an algo.
         // Otherwise MaybeSetJoinAlgo can see that it's std::nullopt and set it to the default.
@@ -446,15 +574,18 @@ TIntrusivePtr<IOperator> ConvertOptimizedTree(
             res->LeftShuffleBy = ConvertCBOColumnsToRBO(join->ShuffleLeftSideBy);
             res->RightShuffleBy = ConvertCBOColumnsToRBO(join->ShuffleRightSideBy);
         }
-        if (!join->PostJoinConditions.empty()) {
+        if (!join->PostJoinConditions.empty() || !join->PostJoinFilters.empty()) {
             TVector<TExpression> predicates;
+            for (const auto& filter : join->PostJoinFilters) {
+                predicates.push_back(expressions.Predicates.at(filter.Id));
+            }
             for (const auto& [left, right] : join->PostJoinConditions) {
                 Y_ENSURE(left.EqualNulls == right.EqualNulls);
                 predicates.push_back(MakeBinaryPredicate(left.EqualNulls ? "IsNotDistinctFrom" : "==",
                     MakeColumnAccess(GetCBOColumnId(left), pos, &ctx, &props),
                     MakeColumnAccess(GetCBOColumnId(right), pos, &ctx, &props)));
             }
-            return MakeIntrusive<TOpFilter>(res, pos, MakeConjunction(predicates));
+            return MakeIntrusive<TOpFilter>(res, pos, MakeConjunction(predicates, props.PgSyntax));
         }
         return res;
     }

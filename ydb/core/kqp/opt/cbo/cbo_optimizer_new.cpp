@@ -12,6 +12,7 @@
 
 const TString& ToString(NKikimr::NKqp::EJoinKind);
 const TString& ToString(NKikimr::NKqp::EJoinAlgoType);
+const TString& ToString(NKikimr::NKqp::EJoinPreparation);
 
 namespace NKikimr::NKqp {
 
@@ -111,6 +112,9 @@ void TJoinOptimizerNode::Print(std::stringstream& stream, int ntabs) {
     }
 
     stream << "Join: (" << ToString(JoinType) << "," << ToString(JoinAlgo);
+    if (Preparation != EJoinPreparation::None) {
+        stream << "," << ToString(Preparation);
+    }
     if (LeftAny) {
         stream << ",LeftAny";
     }
@@ -123,6 +127,12 @@ void TJoinOptimizerNode::Print(std::stringstream& stream, int ntabs) {
         stream << LeftJoinKeys[i].RelName << "." << LeftJoinKeys[i].AttributeName
                << "=" << RightJoinKeys[i].RelName << "."
                << RightJoinKeys[i].AttributeName << ",";
+    }
+    for (const auto& predicate : JoinFilters) {
+        stream << " ON #" << predicate.Id;
+    }
+    for (const auto& predicate : PostJoinFilters) {
+        stream << " Filter #" << predicate.Id;
     }
     for (const auto& [left, right] : PostJoinConditions) {
         stream << " Filter: " << left.RelName << "." << left.AttributeName
@@ -140,7 +150,7 @@ void TJoinOptimizerNode::Print(std::stringstream& stream, int ntabs) {
     RightArg->Print(stream, ntabs + 1);
 }
 
-bool IsPKJoin(const TOptimizerStatistics& stats, const TVector<TJoinColumn>& joinKeys) {
+bool IsPKJoin(const TOptimizerStatistics& stats, const TJoinKeyList& joinKeys) {
     if (!stats.KeyColumns) {
         return false;
     }
@@ -156,8 +166,8 @@ bool IsPKJoin(const TOptimizerStatistics& stats, const TVector<TJoinColumn>& joi
 
 bool TBaseProviderContext::IsJoinApplicable(const std::shared_ptr<IBaseOptimizerNode>& left,
                                             const std::shared_ptr<IBaseOptimizerNode>& right,
-                                            const TVector<TJoinColumn>& leftJoinKeys,
-                                            const TVector<TJoinColumn>& rightJoinKeys,
+                                            const TJoinKeyList& leftJoinKeys,
+                                            const TJoinKeyList& rightJoinKeys,
                                             EJoinAlgoType joinAlgo,
                                             EJoinKind joinKind) {
     Y_UNUSED(left);
@@ -178,8 +188,8 @@ double TBaseProviderContext::ComputeJoinCost(const TOptimizerStatistics& leftSta
 TOptimizerStatistics TBaseProviderContext::ComputeJoinStatsV1(
     const TOptimizerStatistics& leftStats,
     const TOptimizerStatistics& rightStats,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
+    const TJoinKeyList& leftJoinKeys,
+    const TJoinKeyList& rightJoinKeys,
     EJoinAlgoType joinAlgo,
     EJoinKind joinKind,
     TCardinalityHints::TCardinalityHint* maybeHint,
@@ -199,8 +209,8 @@ TOptimizerStatistics TBaseProviderContext::ComputeJoinStatsV1(
 TOptimizerStatistics TBaseProviderContext::ComputeJoinStatsV2(
     const TOptimizerStatistics& leftStats,
     const TOptimizerStatistics& rightStats,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
+    const TJoinKeyList& leftJoinKeys,
+    const TJoinKeyList& rightJoinKeys,
     EJoinAlgoType joinAlgo,
     EJoinKind joinKind,
     TCardinalityHints::TCardinalityHint* maybeHint,
@@ -227,8 +237,8 @@ TOptimizerStatistics TBaseProviderContext::ComputeJoinStatsV2(
 TOptimizerStatistics TBaseProviderContext::ComputeJoinStats(
     const TOptimizerStatistics& leftStats,
     const TOptimizerStatistics& rightStats,
-    const TVector<TJoinColumn>& leftJoinKeys,
-    const TVector<TJoinColumn>& rightJoinKeys,
+    const TJoinKeyList& leftJoinKeys,
+    const TJoinKeyList& rightJoinKeys,
     EJoinAlgoType joinAlgo,
     EJoinKind joinKind,
     TCardinalityHints::TCardinalityHint* maybeHint) const {

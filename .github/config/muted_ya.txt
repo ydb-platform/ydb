@@ -7,13 +7,13 @@ ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataCanc
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataReservesCreditBeforeWakingTheCopy
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.MoveDataWaitsForHotWriteCapacity
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.OldAndNewBlob
-ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.OneBlob
-ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.TrashNotEmptyDuringCheckTrash
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionDrainsAndReopens
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionLosesTargetNode+sealed
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionLosesTargetNode-sealed
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionPrivateRoutingAndLateCleanup
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionQueuesUntilPublication
+ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionRetriesLegacyConfigReply-cancel
+ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotRecommission.RecommissionTargetReassignment
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot unittest.[*/*] chunk
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot unittest.sole chunk
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeMixedStorage.SharedDisconnectionPreservesOrdinaryQuorum
@@ -22,6 +22,8 @@ ydb/core/blobstorage/ut_blobstorage/ut_cluster_balancing ClusterBalancing.PDiskL
 ydb/core/blobstorage/ut_blobstorage/ut_cluster_balancing unittest.sole chunk
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.PartiallyWrittenWithOfflineDataCenter_mirror3dc
 ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.PhantomWithOfflineDataCenter_mirror3dc
+ydb/core/blobstorage/ut_blobstorage/ut_replication Replication.Phantoms_mirror3of4
+ydb/core/blobstorage/ut_blobstorage/ut_replication unittest.[*/*] chunk
 ydb/core/blobstorage/ut_blobstorage/ut_vdisk_leader VDiskLeaderIntegration.PersistedVoteRejectsConflictingSameTermRequestAfterRestart
 ydb/core/blobstorage/ut_vdisk/ut_selector_coro SelectorEquivalence.DeleteHugeBlobsAfterYield
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.LocalSyncDataUnsuccessfulFullRecoveryDoesNotExhaustLogChunks
@@ -39,6 +41,14 @@ ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataS
 ydb/core/kqp/ut/federated_query/scheme KqpSchemeExternalTable.ExternalTableDataSourceUsesLogicalDatabase-enableRelativePaths
 ydb/core/kqp/ut/indexes/fulltext KqpFulltextSearch.ScanQueryRetainsFulltextIndexSnapshot
 ydb/core/kqp/ut/indexes/fulltext KqpFulltextSearch.SubstringSuggestRefs
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.AccountDefaultPool+SchedulerMemory
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.CosineMatchesGenericAndFallsBack+SimilarityIndex+SimilarityOrder
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.CosineMatchesGenericAndFallsBack+SimilarityIndex-SimilarityOrder
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.CosineMatchesGenericAndFallsBack-SimilarityIndex+SimilarityOrder
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.CosineMatchesGenericAndFallsBack-SimilarityIndex-SimilarityOrder
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.InnerProductMatchesGenericAndFallsBack
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.ManhattanMatchesGenericAndFallsBack
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.MatchesGenericAndFallsBack
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.NativeCatalogAndResultContract+CompilerOptimizations
 ydb/core/kqp/ut/new_parser/fallback KqpNewYqlParserFallback.NativeCatalogAndResultContract-CompilerOptimizations
 ydb/core/kqp/ut/olap KqpOlapColumnDefaults.SparsedDefaultChangeViaPlainKeepsValues
@@ -64,6 +74,7 @@ ydb/core/kqp/ut/rbo/statistics/join_order KqpJoinOrderAnalyzedStatistics.TPCH-Co
 ydb/core/kqp/ut/scheme KqpScheme.CreateDropTableMultipleTime
 ydb/core/kqp/ut/scheme KqpScheme.CreateDropTableViaApiMultipleTime
 ydb/core/kqp/ut/service KqpService.PatternCache
+ydb/core/mind/address_classification/ut TNetClassifierTest.TestInitFromFile
 ydb/core/mind/hive/ut THiveTest.TestShrinkStoragePoolObservability
 ydb/core/mind/hive/ut THiveTest.TestShrinkStoragePoolWithReboots
 ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct_tablet/partition_ut TPartitionDirectTest.ShouldReplayAddHostAfterCompaction
@@ -89,6 +100,8 @@ ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedI
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSetAfterRestart-GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedIndexStreamDropBacksOffAfterTableDropped
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootWithoutSourceConnectionCancelsDstCreate
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.ParkedTableTargetSurvivesRestart
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.PauseCompletesWhenTheLastJoinFails
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncTopics.DropAndRecreateKeepsOnlyNewMessages
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithLaterMessageReportsDataLoss
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithoutLaterMessageReportsDataLoss
@@ -111,6 +124,7 @@ ydb/public/sdk/cpp/tests/integration/topic/with_direct_read TxUsageTable.DirectR
 ydb/services/datastreams/ut DataStreams.TestReservedStorageMetering
 ydb/services/persqueue_v1/actors/schema/topic/ut SchemaOps_TopicAPI.AlterCdcAddsReplicationConsumer
 ydb/services/persqueue_v1/ut TPersQueueTest.DirectReadNotCached
+ydb/services/persqueue_v1/ut TPersQueueTest.MultiTopicMaxOffsetEndsCorrectPartition
 ydb/services/persqueue_v1/ut TPersQueueTest.PreferredCluster_DisabledRemoteClusterAndWriteSessionsWithDifferentPreferredClusterAndLaterRemoteClusterEnabled_SessionWithMismatchedClusterDiesAfterPreferredClusterEnabledAndOtherSessionsAlive
 ydb/services/persqueue_v1/ut/direct_read_restore_ut TDirectReadRestoreRaceTest.StopDirectReadOnGenerationBumpWhileRestoreStuck
 ydb/services/persqueue_v1/ut/tablet_restart_session_ut TTabletRestartReadSessionTest.RebootBalancerOnlyCombinedStress
@@ -135,7 +149,6 @@ ydb/tests/compatibility/indexes test_vector_index.py.TestVectorIndex.test_vector
 ydb/tests/compatibility/streaming test_streaming.py.TestExactlyOnceRestart.test_exactly_once_pending_write_across_restart[restart_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/streaming test_streaming.py.TestExactlyOnceRolling.test_exactly_once_rolling_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/streaming test_streaming.py.TestReadFromRolling.test_read_from_during_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1-local-no-consumer]
-ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_join[mixed_prestable-27-1-1_and_stable-26-4-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster_join[mixed_prestable-27-1-1_and_stable-26-4-1-True]
@@ -168,10 +181,14 @@ ydb/tests/compatibility/topics test_topic.py.TestTopicMessagesBatchingDisabledRe
 ydb/tests/compatibility/topics test_topic.py.TestTopicRollingDowngrade.test_write_and_read_with_availability_period[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/workloads test_snapshot_retention.py.TestSnapshotRetentionLegacyMixedCluster.test_snapshot_and_copy_with_default_flags[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/workloads test_snapshot_retention.py.TestSnapshotRetentionLegacyRolling.test_snapshot_and_copy_during_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1]
-ydb/tests/compatibility/workloads test_workload_manager.py.TestWorkloadManagerMixedCluster.test_workload_manager_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/fq/streaming py3test.[*/*] chunk
 ydb/tests/fq/streaming test_streaming.py.TestStreamingInYdb.test_csv_with_names_projection_column_order[True]
 ydb/tests/fq/yds test_row_dispatcher.py.TestPqRowDispatcher.test_big_text_query_size
+ydb/tests/functional/bridge test_skipper.py.TestSkipperSecondaryLoss.test_secondary_freeze_restores_loaded_writes_within_20_seconds[r3]
+ydb/tests/functional/bridge/chaos test_bridge_chaos.py.TestBridgeChaos.test_bridge_chaos
+ydb/tests/functional/dstool test_canonical_requests.py.Test.test_cluster_balance_group_slots[balanced]
+ydb/tests/functional/dstool test_canonical_requests.py.Test.test_cluster_balance_group_slots[retry]
+ydb/tests/functional/dstool test_canonical_requests.py.Test.test_cluster_balance_group_slots[unhealthy]
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_list_fallback_to_legacy_api
 ydb/tests/functional/dstool test_canonical_requests.py.Test.test_group_take_snapshot
 ydb/tests/functional/hive py3test.[*/*] chunk
@@ -181,6 +198,8 @@ ydb/tests/functional/hive test_drain.py.TestHiveBlock82.test_drain_on_stop
 ydb/tests/functional/hive test_drain.py.TestHiveBlock82.test_drain_tablets
 ydb/tests/functional/mvp/oidc_proxy test_streaming.py.test_full_authorization_flow_multipart_counter
 ydb/tests/functional/mvp/oidc_proxy test_streaming.py.test_full_authorization_flow_multipart_counter_client_abort
+ydb/tests/functional/query_cache/warmup test_warmup.py.TestWarmupCounters.test_warmup_counters_attribution[table]
+ydb/tests/functional/query_cache/warmup test_warmup.py.TestWarmupRestart.test_warmup_basic
 ydb/tests/functional/secrets py3test.[*/*] chunk
 ydb/tests/functional/secrets test_read_secret.py.test_admin_read_rejects_missing_secret_and_directory
 ydb/tests/functional/secrets test_read_secret.py.test_cluster_administrator_cannot_read_unowned_secret_with_drop_only
@@ -216,6 +235,10 @@ ydb/tests/functional/snapshot_retention_with_load test_workload.py.TestSnapshotR
 ydb/tests/functional/snapshot_retention_with_load test_workload.py.TestSnapshotRetentionWorkload.test_tablet_restarts_and_retained_reads
 ydb/tests/functional/sqs/cloud test_yandex_cloud_mode.py.TestSqsYandexCloudMode.test_dlq_message_counters_in_cloud[tables_format_v1-std]
 ydb/tests/functional/sqs/cloud test_yandex_cloud_mode.py.TestSqsYandexCloudMode.test_fifo_groups_with_dlq_in_cloud[tables_format_v0]
+ydb/tests/functional/sqs/common test_queues_managing.py.TestQueuesManagingWithPathTestQueuesManagingWithPath.test_delete_and_create_queue[fifo]
+ydb/tests/functional/sqs/common test_queues_managing.py.TestQueuesManagingWithPathTestQueuesManagingWithPath.test_delete_and_create_queue[std]
+ydb/tests/functional/sqs/common test_queues_managing.py.TestQueuesManagingWithTenant.test_delete_and_create_queue[fifo]
+ydb/tests/functional/sqs/common test_queues_managing.py.TestQueuesManagingWithTenant.test_delete_and_create_queue[std]
 ydb/tests/functional/sqs/common test_throttling.py.TestSqsThrottlingOnNonexistentQueue.test_throttling_on_nonexistent_queue
 ydb/tests/functional/tenants test_system_views.py.TestQueryMetricsOneHourRestart.test_case
 ydb/tests/functional/tpc/large test_tpch_spilling.py.TestTpchSpillingS10.test_tpch[10]
@@ -247,4 +270,10 @@ ydb/tests/stability/nemesis/ut test_local_process.py.test_suspend_and_restore_sa
 ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_board_workload.py] chunk
 ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_scheme_board_workload.py] chunk
 ydb/tests/stress/reconfig_state_storage_workload/tests/large py3test.[test_state_storage_workload.py] chunk
+ydb/tests/stress/streaming/tests py3test.sole chunk
+ydb/tests/stress/streaming/tests test_exactly_once.py.TestExactlyOnce.test_exactly_once_under_load
+ydb/tests/stress/streaming/tests test_read_from.py.TestReadFrom.test_read_from_under_load
+ydb/tests/stress/streaming/tests test_text_change.py.TestTextChange.test_text_change_under_load
+ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPartitioningPreferredWorkload.test_commit_reread[old_sdk]
+ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPartitioningWorkload.test_commit_reread[scale_aware_sdk]
 ydb/tests/tools/kqprun/tests/cli test_services.py.TestServices.test_storage_restart_replaces_config_and_preserves_data

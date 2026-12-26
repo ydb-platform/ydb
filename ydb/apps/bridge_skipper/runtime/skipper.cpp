@@ -339,7 +339,7 @@ private:
                 HealthRotation.erase(pile);
                 ConnectivityRotation.erase(pile);
             }
-            HealthState.EndpointModes.erase(uri);
+            HealthState.EndpointSelfChecks.erase(uri);
             WarnedAbsent.erase(uri);
             it = Endpoints.erase(it);
         }
@@ -927,11 +927,10 @@ private:
 
     void ResetContinuity() {
         ActiveGeneration.reset();
-        // A missing view breaks evidence continuity, but not knowledge of the
-        // last roles or their reset boundary. Recovery must still detect a BSC
-        // move and exclude cached replies sent before an observed role change.
+        // Keep the last roles and their reset boundary to detect a BSC move
+        // on recovery. Endpoint replies also survive a missing view, so keep
+        // their modes and send times to distinguish returns from cached fallback.
         HealthState.CleanSince.clear();
-        HealthState.EndpointModes.clear();
         Confirmations = {};
     }
 

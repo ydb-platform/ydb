@@ -111,8 +111,7 @@ class DueTest(unittest.TestCase):
 
     def test_several_at_once(self):
         s = st([S, N1, X, S], primary=0, promoted=3, sync={1: 2, 2: 2})
-        got = {d.key for d in due(s)}
-        self.assertEqual(got, {("promote", 3, None), ("connect", 1, None), ("suspend", 2, None)})
+        self.assertCountEqual(due(s), [Due("promote", 3), Due("connect", 1), Due("suspend", 2)])
 
     def test_commit_flag(self):
         self.assertTrue(Due("promote", 0).commits)
@@ -141,11 +140,11 @@ class BuildCommitTest(unittest.TestCase):
         self.assertEqual(new.generation, 7)
         self.assertEqual(new.sync, {1: 3})
 
-    def test_synchronized_drops_the_sync_record(self):
-        s = st([S, N2], generation=8, sync={1: 3})
+    def test_synchronized_drops_only_its_own_sync_record(self):
+        s = st([S, N2, N2], generation=8, sync={1: 3, 2: 5})
         new = followups.build_commit(s, Due("synchronized", 1))
-        self.assertEqual(new.per_pile, [S, S])
-        self.assertEqual(new.sync, {})
+        self.assertEqual(new.per_pile, [S, S, N2])
+        self.assertEqual(new.sync, {2: 5})
 
     def test_stale_conditions_give_none(self):
         self.assertIsNone(followups.build_commit(st([S, S]), Due("promote", 1)))

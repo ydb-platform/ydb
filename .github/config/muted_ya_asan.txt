@@ -1715,6 +1715,7 @@ ydb/tests/stress/sqs_topic/tests test_boto_stress.py.TestSqsTopicBotoStress.test
 ydb/tests/stress/sqs_topic/tests test_workload.py.TestYdbTopicSqsWorkload.test
 ydb/tests/stress/statistics_workload/tests test_workload.py.TestStatisticsWorkload.test
 ydb/tests/stress/statistics_workload/tests test_workload.py.TestStatisticsWorkload.test_statistics_count_excludes_traversal_fence
+ydb/tests/stress/streaming/tests py3test.sole chunk
 ydb/tests/stress/streaming/tests test_workload.py.TestYdbWorkload.test
 ydb/tests/stress/streaming/tests test_workload.py.TestYdbWorkload.test_partition_growth_under_load
 ydb/tests/stress/system_tablet_backup/tests test_workload.py.TestSystemTabletBackup.test_workload

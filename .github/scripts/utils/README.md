@@ -22,5 +22,5 @@
 Unit-тесты лежат отдельно в `tests/` (не рядом с продуктовым кодом):
 
 ```bash
-python3 -m unittest discover -s .github/scripts/utils/tests -p 'test_*.py'
+./ya make -t .github/scripts/utils/tests
 ```

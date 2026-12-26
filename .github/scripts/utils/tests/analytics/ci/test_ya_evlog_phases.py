@@ -1,14 +1,8 @@
-#!/usr/bin/env python3
-
 from __future__ import annotations
 
-import sys
 import unittest
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "analytics" / "github_actions"))
-
-from ya_evlog_phases import phases_from_events  # noqa: E402
+from github_actions.ya_evlog_phases import phases_from_events
 
 
 def _node(name: str, start: float, end: float) -> dict:
@@ -106,7 +100,3 @@ class EvlogPhasesTest(unittest.TestCase):
                 ("ya_tests", 20, 40),
             ],
         )
-
-
-if __name__ == "__main__":
-    unittest.main()

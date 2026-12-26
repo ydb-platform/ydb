@@ -165,7 +165,7 @@ class ClusterState:
     def num_piles(self) -> int:
         return len(self.per_pile)
 
-    def validate(self, num_piles: int) -> None:
+    def validate(self, num_piles: int, inventory: typing.Optional[typing.Sequence[str]] = None) -> None:
         """Reject a snapshot that does not fit a cluster of `num_piles` piles (a peer is never trusted blindly)."""
         n = len(self.per_pile)
         if n != num_piles:
@@ -186,11 +186,20 @@ class ClusterState:
                 raise ValueError("registry does not match configured piles")
         if self.pending_pile_operation is not None:
             op = self.pending_pile_operation
-            if op.get("kind") not in ("ADD", "REMOVE") or not isinstance(op.get("pile_name"), str):
+            if not isinstance(op, dict) or op.get("kind") not in ("ADD", "REMOVE"):
                 raise ValueError("invalid pending pile operation")
             operation_id = op.get("operation_id")
             if type(operation_id) is not int or not 0 < operation_id <= self.revision:
                 raise ValueError("invalid pending pile operation ID")
+            name = op.get("pile_name")
+            index = op.get("pile_index")
+            if not isinstance(name, str) or (self.registry is not None and name not in self.registry):
+                raise ValueError("invalid pending pile operation name")
+            if type(index) is not int or not 0 <= index < n:
+                raise ValueError("invalid pending pile operation index")
+            # Registry slots can be reused. Follow-ups index the physical inventory.
+            if inventory is not None and (index >= len(inventory) or inventory[index] != name):
+                raise ValueError("pending pile operation index does not match pile name")
         for index in self.sync:
             if not 0 <= index < n:
                 raise ValueError("sync record for pile %d is out of range" % index)

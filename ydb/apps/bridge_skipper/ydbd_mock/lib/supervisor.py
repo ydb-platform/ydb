@@ -13,6 +13,8 @@ Run directory (YDBD_MOCK_RUN_DIR, default ~/ydbd_mock_work/run):
 """
 import argparse
 import asyncio
+import fcntl
+import functools
 import hashlib
 import heapq
 import ipaddress
@@ -21,6 +23,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import typing
 import urllib.error
@@ -281,13 +284,50 @@ class Cluster:
     def _macros(self) -> typing.List[dict]:
         try:
             with open(self.path("macros.json")) as f:
-                return json.load(f)
-        except (OSError, ValueError):
+                macros = json.load(f)
+        except FileNotFoundError:
             return []
+        except (OSError, ValueError) as e:
+            raise SupervisorError("cannot read macros.json: %s" % e) from e
+
+        # Validate the entire undo log before heal changes any links or faults.
+        if not isinstance(macros, list):
+            raise SupervisorError("invalid macros.json: expected a list")
+        for index, macro in enumerate(macros):
+            try:
+                self._validate_macro(macro)
+            except SupervisorError as e:
+                raise SupervisorError("invalid macros.json entry %d: %s" % (index, e)) from e
+        return macros
+
+    def _validate_macro(self, macro: dict) -> None:
+        if not isinstance(macro, dict):
+            raise SupervisorError("expected an object")
+        if macro.get("kind") == "partition" and isinstance(macro.get("spec"), str):
+            _groups(macro["spec"], self.piles())
+        elif macro.get("kind") == "keeper_split":
+            pile = self.pile(macro.get("pile"))
+            labels = {node.label for node in self.topology.pile(pile).nodes}
+            already = macro.get("already")
+            if not isinstance(already, list) or not all(isinstance(label, str) and label in labels for label in already):
+                raise SupervisorError("invalid keeper_split snapshot")
+        else:
+            raise SupervisorError("invalid macro kind or partition spec")
 
     def _save_macros(self, macros: typing.List[dict]) -> None:
-        with open(self.path("macros.json"), "w") as f:
-            json.dump(macros, f)
+        fd, tmp = tempfile.mkstemp(prefix=".macros.", dir=self.run)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(macros, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path("macros.json"))
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def record_macro(self, entry: dict) -> None:
         macros = self._macros()
@@ -311,6 +351,29 @@ def _print(obj) -> None:
     sys.stdout.flush()
 
 
+def _serialize_macros(command):
+    """Keep journal changes and their effects together across CLI and HTTP invocations."""
+    @functools.wraps(command)
+    def locked(cluster, *args, **kwargs):
+        # Lock the stable run directory, since each save replaces the journal inode.
+        try:
+            fd = os.open(cluster.run, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as e:
+            raise SupervisorError("cannot open run directory: %s" % e) from e
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as e:
+                raise SupervisorError("another fault journal operation is in progress; retry later") from e
+            except OSError as e:
+                raise SupervisorError("cannot lock run directory: %s" % e) from e
+            return command(cluster, *args, **kwargs)
+        finally:
+            os.close(fd)
+
+    return locked
+
+
 def cmd_up(cluster: Cluster, args) -> int:
     """Start a cluster, rolling back only this invocation's children on any startup failure."""
     run = cluster.run
@@ -327,6 +390,14 @@ def cmd_up(cluster: Cluster, args) -> int:
             control_base_port=args.control_base_port, grpc_base_port=args.grpc_base_port)
     from ydb.apps.bridge_skipper.ydbd_mock.lib import instance
     instance.apply_overrides(topology, args.set or [])
+    if not os.path.exists(run):
+        _check_stopped(cluster, topology)
+        os.makedirs(run, exist_ok=True)
+    return _start_cluster(cluster, args, topology)
+
+
+def _check_stopped(cluster: Cluster, topology: Topology) -> None:
+    cluster._topo = None
     if os.path.exists(cluster.path("topology.yaml")):
         piles_to_check = cluster.piles()
     else:
@@ -336,7 +407,11 @@ def cmd_up(cluster: Cluster, args) -> int:
         if cluster.alive(name):
             raise SupervisorError("pile %s is already running (pid %s); run `cluster down` first" % (
                 name, cluster.pid(name)))
-    os.makedirs(run, exist_ok=True)
+
+
+@_serialize_macros
+def _start_cluster(cluster: Cluster, args, topology: Topology) -> int:
+    _check_stopped(cluster, topology)
     for sub in ("pids", "logs", "state"):
         os.makedirs(cluster.path(sub), exist_ok=True)
     if args.fresh:
@@ -533,19 +608,26 @@ def _scenario(cluster: Cluster, name: str, pile: str, **detail) -> None:
             continue
 
 
+@_serialize_macros
 def revive_pile(cluster: Cluster, pile: str) -> None:
+    _revive_locked(cluster, pile)
+
+
+def _revive_locked(cluster: Cluster, pile: str) -> None:
     if cluster.alive(pile):
         pid = cluster.pid(pile)
         _signal(pid, signal.SIGCONT)
         return
+    # A failed journal read must not leave a live process that a retry would only resume.
+    macros = cluster._macros()
     proc = cluster.spawn(pile)
     cluster.wait_responsive([pile], {pile: proc})
-    _reapply_macros(cluster, pile)
+    _reapply_macros(cluster, pile, macros)
 
 
-def _reapply_macros(cluster: Cluster, pile: str) -> None:
+def _reapply_macros(cluster: Cluster, pile: str, macros: typing.List[dict]) -> None:
     """A new process starts clean: put it back on its side of a partition and under a keeper split."""
-    for macro in cluster._macros():
+    for macro in macros:
         if macro["kind"] == "partition":
             groups = _groups(macro["spec"], cluster.piles())
             for group in groups:
@@ -655,6 +737,7 @@ def _groups(spec: str, piles: typing.Sequence[str]) -> typing.List[typing.List[s
     return groups
 
 
+@_serialize_macros
 def cmd_partition(cluster: Cluster, args) -> int:
     groups = _groups(args.spec, cluster.piles())
     progress = _MutationReport("partition", cluster.piles())
@@ -677,6 +760,7 @@ def cmd_partition(cluster: Cluster, args) -> int:
     return 0
 
 
+@_serialize_macros
 def cmd_heal(cluster: Cluster, args) -> int:
     macros = cluster._macros()
     progress = _MutationReport("heal", cluster.piles())
@@ -704,6 +788,7 @@ def cmd_heal(cluster: Cluster, args) -> int:
     return 0
 
 
+@_serialize_macros
 def cmd_keeper_split(cluster: Cluster, args) -> int:
     pile = cluster.pile(args.pile)
     # what was already unavailable before the macro is not the macro's to undo
@@ -764,6 +849,7 @@ def cmd_settings(cluster: Cluster, args, path: str) -> int:
     return 0
 
 
+@_serialize_macros
 def reset_cluster(cluster: Cluster) -> dict:
     piles = cluster.piles()
     progress = _MutationReport("reset", piles)
@@ -772,7 +858,7 @@ def reset_cluster(cluster: Cluster) -> dict:
     try:
         for pile in piles:
             if not cluster.alive(pile):
-                progress.step("revive", pile, lambda: revive_pile(cluster, pile))
+                progress.step("revive", pile, lambda: _revive_locked(cluster, pile))
             else:
                 progress.step("revive", pile, lambda: _signal(cluster.pid(pile), signal.SIGCONT))
         # Freeze every source of new decisions before sampling. Previously committed traffic can still

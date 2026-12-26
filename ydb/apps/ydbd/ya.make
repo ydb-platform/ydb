@@ -19,7 +19,12 @@ ENDIF()
 
 IF (OS_LINUX)
     ALLOCATOR(TCMALLOC_256K)
-    LINKER_SCRIPT(strip_debug.ld)
+    # Discard .debug_aranges to avoid DWARF32 relocation overflow.
+    # mold cannot parse SECTIONS-based scripts; builds with USE_MOLD_LINKER rely on
+    # -gdwarf-5 -fdebug-types-section keeping .debug_info under the 4 GB DWARF32 limit.
+    IF (NOT USE_MOLD_LINKER)
+        LINKER_SCRIPT(strip_debug.ld)
+    ENDIF()
 ENDIF()
 
 IF (OS_DARWIN)

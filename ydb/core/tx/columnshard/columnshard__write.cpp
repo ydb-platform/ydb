@@ -635,8 +635,9 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
     if (isBulk && behaviour == EOperationBehaviour::NoTxWrite && !record.GetDatabaseId().empty() && !record.GetPoolId().empty()) {
         schedulerPool.emplace(record.GetDatabaseId(), record.GetPoolId());
     }
-    GetWriteGate().AddToWriteQueue(TWriteTask(arrowData, schema, source, granuleShardingVersionId, pathId, cookie, mvccSnapshot, lockId,
-        lockNodeId, lockMode, *mType, behaviour, writeTimeout, record.GetTxId(), isBulk, std::move(orbit), receivedAt, std::move(schedulerPool)));
+    GetWriteGate().AddToWriteQueue(
+        TWriteTask(arrowData, schema, source, granuleShardingVersionId, pathId, cookie, mvccSnapshot, lockId, lockNodeId, lockMode, *mType,
+            behaviour, writeTimeout, record.GetTxId(), isBulk, std::move(orbit), receivedAt, std::move(schedulerPool)));
     DrainWriteQueue(ctx);
 }
 

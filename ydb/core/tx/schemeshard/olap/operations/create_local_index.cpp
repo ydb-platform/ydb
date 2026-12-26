@@ -1,3 +1,4 @@
+#include <ydb/core/tx/schemeshard/olap/operations/local_index_helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
@@ -267,5 +268,17 @@ ISubOperation::TPtr CreateNewColumnTableLocalIndex(TOperationId id, TTxState::ET
 }
 
 } // namespace NKikimr::NSchemeShard
+
+namespace NKikimr::NSchemeShard::NOlap {
+
+ISubOperation::TPtr CreateLocalIndexSchemeObject(
+    TOperationId id, const TString& tablePath, NKikimrSchemeOp::TIndexCreationConfig config) {
+    auto tx = TransactionTemplate(tablePath, NKikimrSchemeOp::ESchemeOpCreateTableIndex);
+    tx.SetInternal(true);
+    *tx.MutableCreateTableIndex() = std::move(config);
+    return CreateNewColumnTableLocalIndex(id, tx);
+}
+
+} // namespace NKikimr::NSchemeShard::NOlap
 
 #undef YDB_LOG_THIS_FILE_COMPONENT

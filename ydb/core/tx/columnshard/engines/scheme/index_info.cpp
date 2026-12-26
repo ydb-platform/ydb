@@ -22,6 +22,17 @@
 
 namespace NKikimr::NOlap {
 
+namespace {
+
+// Legacy broken schemas may retain single-column indexes on dropped columns.
+// Retain the metadata to locate stored chunks and skip index construction and reuse for such indexes.
+bool HasIndexColumn(const TIndexInfo& schema, const NIndexes::IIndexMeta& index) {
+    const auto columnId = index.GetSingleColumnId();
+    return !columnId || schema.HasColumnId(*columnId);
+}
+
+}   // namespace
+
 std::optional<ui32> TIndexInfo::GetBloomNgramSize(const ui32 columnId, const bool caseSensitive) const {
     std::optional<ui32> minSize;
     for (const auto& [_, container] : Indexes) {
@@ -522,7 +533,7 @@ std::shared_ptr<arrow::Scalar> TIndexInfo::GetColumnExternalDefaultValueVerified
 
 NKikimr::TConclusionStatus TIndexInfo::ReuseIndexChunks(std::vector<std::shared_ptr<IPortionDataChunk>> chunks, const ui32 indexId,
     const std::shared_ptr<IStoragesManager>& operators, const ui32 recordsCount, const TString& specialTier, TSecondaryData& result) const {
-    if (chunks.empty()) {
+    if (chunks.empty() || !HasIndexColumn(*this, GetIndexVerified(indexId).GetObjectVerified())) {
         return TConclusionStatus::Success();
     }
     ui32 checkRecordsCount = 0;
@@ -557,6 +568,9 @@ NKikimr::TConclusionStatus TIndexInfo::AppendIndex(const THashMap<ui32, std::vec
     auto it = Indexes.find(indexId);
     YDB_LOG_VERIFY(it != Indexes.end());
     auto& index = it->second;
+    if (!HasIndexColumn(*this, index.GetObjectVerified())) {
+        return TConclusionStatus::Success();
+    }
     TMemoryProfileGuard mpg("IndexConstruction::" + index->GetIndexName());
     TConclusion<std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>>> indexChunkConclusion =
         index->BuildIndexOptional(originalData, recordsCount, *this);
@@ -581,6 +595,10 @@ NKikimr::TConclusionStatus TIndexInfo::AppendIndex(const THashMap<ui32, std::vec
 }
 
 std::shared_ptr<NIndexes::NMinMax::TIndexMeta> TIndexInfo::GetIndexMetaMinMax(const ui32 columnId) const {
+    // Legacy min/max chunks cannot be decoded if their column is missing from the schema.
+    if (!HasColumnId(columnId)) {
+        return nullptr;
+    }
     for (auto&& i : Indexes) {
         if (i.second->GetClassName() != NIndexes::NMinMax::TIndexMeta::GetClassNameStatic()) {
             continue;
@@ -834,6 +852,10 @@ ui32 TIndexInfo::GetColumnIndexVerified(const ui32 id) const {
 std::vector<std::shared_ptr<NIndexes::TSkipIndex>> TIndexInfo::FindSkipIndexes(
     const NIndexes::NRequest::TOriginalDataAddress& originalDataAddress, const NArrow::NSSA::TIndexCheckOperation& op) const {
     std::vector<std::shared_ptr<NIndexes::TSkipIndex>> result;
+    // Legacy indexes on dropped columns cannot be used to prune rows.
+    if (!HasColumnId(originalDataAddress.GetColumnId())) {
+        return result;
+    }
     for (auto&& [_, i] : Indexes) {
         if (!i->IsSkipIndex()) {
             continue;

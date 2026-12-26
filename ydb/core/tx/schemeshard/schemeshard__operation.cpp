@@ -441,7 +441,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
     // For all initial transactions parts are constructed and proposed
 
     for (const auto& transaction : transactions) {
-        auto parts = operation->ConstructParts(transaction, context);
+        auto parts = context.LocalIndexRegistration
+            ? RegisterColumnTableLocalIndex(operation->NextPartId(), transaction, *context.LocalIndexRegistration, context)
+            : operation->ConstructParts(transaction, context);
         operation->PreparedParts += parts.size();
 
         if (!ProcessOperationParts(parts, txId, record, prevProposeUndoSafe, operation, response, context)) {
@@ -527,6 +529,7 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
     using TBase = NTabletFlatExecutor::TTransactionBase<TSchemeShard>;
 
     TEvSchemeShard::TEvModifySchemeTransaction::TPtr Request;
+    const std::optional<TProposeContext::TColumnTableLocalIndexRegistration> LocalIndexRegistration;
     THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> Response = nullptr;
 
     TString PeerName;
@@ -535,9 +538,11 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
 
     TSideEffects OnComplete;
 
-    TTxOperationPropose(TSchemeShard* self, TEvSchemeShard::TEvModifySchemeTransaction::TPtr request)
+    TTxOperationPropose(TSchemeShard* self, TEvSchemeShard::TEvModifySchemeTransaction::TPtr request,
+            std::optional<TProposeContext::TColumnTableLocalIndexRegistration> registration)
         : TBase(self)
         , Request(request)
+        , LocalIndexRegistration(std::move(registration))
     {}
 
     TTxType GetTxType() const override { return TXTYPE_PROPOSE; }
@@ -572,6 +577,7 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
         TStorageChanges dbChanges;
         TProposeContext context{Self, txc, ctx, OnComplete, memChanges, dbChanges, std::move(userToken)};
         context.PeerName = PeerName;
+        context.LocalIndexRegistration = LocalIndexRegistration;
 
         //NOTE: Successful IgniteOperation will leave created operation in Self->Operations and accumulated changes in the context.
         // Unsuccessful IgniteOperation will leave no operation and context will also be clean.
@@ -936,8 +942,10 @@ NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxOperationPropose(TEvSch
     return new TTxOperationProposeCancelTx(this, ev);
 }
 
-NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxOperationPropose(TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev) {
-    return new TTxOperationPropose(this, ev);
+NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxOperationPropose(TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev,
+    std::optional<TProposeContext::TColumnTableLocalIndexRegistration> registration)
+{
+    return new TTxOperationPropose(this, ev, std::move(registration));
 }
 
 NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxOperationPlanStep(TEvTxProcessing::TEvPlanStep::TPtr& ev) {

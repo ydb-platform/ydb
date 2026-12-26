@@ -2,7 +2,6 @@
 
 #include "schemeshard_impl.h"
 #include "schemeshard_path.h"
-#include <ydb/core/tx/schemeshard/olap/operations/local_index_helpers.h>
 
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
@@ -11,8 +10,15 @@
 
 namespace NKikimr::NSchemeShard {
 
+const TString& TLocalIndexMigrationItem::GetIndexName() const {
+    if (const auto* columnIndex = std::get_if<TColumnTableIndex>(&Index)) {
+        return columnIndex->Name;
+    }
+    return std::get<NKikimrSchemeOp::TIndexCreationConfig>(Index).GetName();
+}
+
 TString TLocalIndexMigrationItem::DebugString() const {
-    return TStringBuilder() << "create local index '" << JoinPath({WorkingDir, IndexConfig.GetName()}) << "'";
+    return TStringBuilder() << "create local index '" << JoinPath({WorkingDir, GetIndexName()}) << "'";
 }
 
 namespace {
@@ -105,15 +111,10 @@ private:
         auto& item = PendingItems.back();
 
         YDB_LOG_NOTICE_CTX(ctx, "LocalIndexMigrator: Processing index",
-            {"index", JoinPath({item.WorkingDir, item.IndexConfig.GetName()})},
+            {"index", JoinPath({item.WorkingDir, item.GetIndexName()})},
             {"txId", txId},
             {"remaining", PendingItems.size() - 1},
         );
-
-        // Create and send ModifySchemeTransaction
-        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
-        auto& record = request->Record;
-        record.SetTxId(static_cast<ui64>(txId));
 
         // Extract table name from working directory
         auto pathParts = SplitPath(item.WorkingDir);
@@ -141,46 +142,25 @@ private:
         pathParts.pop_back();
         TString parentDir = JoinPath(pathParts);
 
-        auto& modifyScheme = *record.AddTransaction();
-        modifyScheme.SetWorkingDir(parentDir);
-        modifyScheme.SetInternal(true);
-        modifyScheme.SetFailOnExist(false);
-
-        if (item.IsColumnTable) {
-            modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterColumnTable);
-
-            auto& alterColumnTable = *modifyScheme.MutableAlterColumnTable();
-            alterColumnTable.SetName(tableName);
-
-            auto& alterSchema = *alterColumnTable.MutableAlterSchema();
-            auto& upsertIndex = *alterSchema.AddUpsertIndexes();
-
-            // Convert TIndexCreationConfig to TOlapIndexRequested
-            if (!NOlap::ConvertCreationConfigToRequested(item.IndexConfig, upsertIndex)) {
-                SchemeShard->ReturnTxIdToCache(txId);
-                if (item.Backoff.HasMore()) {
-                    auto delay = item.Backoff.Next();
-                    YDB_LOG_ERROR_CTX(ctx, "LocalIndexMigrator: failed to convert index config, will retry",
-                        {"schemeshard", SelfTabletId},
-                        {"path", item.WorkingDir},
-                        {"retryDelay", delay},
-                    );
-                    ctx.Schedule(delay, new TEvents::TEvWakeup());
-                } else {
-                    YDB_LOG_CRIT_CTX(ctx, "LocalIndexMigrator: failed to convert index config after max retries, dying",
-                        {"schemeshard", SelfTabletId},
-                        {"path", item.WorkingDir},
-                    );
-                    PassAway();
-                }
-                return;
-            }
+        THolder<IEventBase> request;
+        if (const auto* columnIndex = std::get_if<TLocalIndexMigrationItem::TColumnTableIndex>(&item.Index)) {
+            request.Reset(new TEvPrivate::TEvRegisterColumnTableLocalIndex(
+                txId, columnIndex->TablePathId, columnIndex->Id, std::move(parentDir), std::move(tableName)));
         } else {
+            auto modifyRequest = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
+            auto& record = modifyRequest->Record;
+            record.SetTxId(static_cast<ui64>(txId));
+
+            auto& modifyScheme = *record.AddTransaction();
+            modifyScheme.SetWorkingDir(parentDir);
+            modifyScheme.SetInternal(true);
+            modifyScheme.SetFailOnExist(false);
+
             // Row table: register the scheme object only; ByKeyFilterPrefixes already exists.
             modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
             auto& alterTable = *modifyScheme.MutableAlterTable();
             alterTable.SetName(tableName);
-            const auto& cfg = item.IndexConfig;
+            const auto& cfg = std::get<NKikimrSchemeOp::TIndexCreationConfig>(item.Index);
             auto& indexDesc = *alterTable.AddTableIndexes();
             indexDesc.SetName(cfg.GetName());
             indexDesc.SetType(cfg.GetType());
@@ -191,6 +171,7 @@ private:
             if (cfg.HasBloomFilterDescription()) {
                 *indexDesc.MutableBloomFilterDescription() = cfg.GetBloomFilterDescription();
             }
+            request.Reset(modifyRequest.Release());
         }
 
         AwaitingRequests.emplace(txId, std::move(item));
@@ -276,6 +257,27 @@ private:
 };
 
 } // anonymous namespace
+
+void TSchemeShard::Handle(TEvPrivate::TEvRegisterColumnTableLocalIndex::TPtr& ev, const TActorContext& ctx) {
+    const auto& registration = *ev->Get();
+    auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
+    auto& record = request->Record;
+    record.SetTxId(static_cast<ui64>(registration.TxId));
+
+    auto& transaction = *record.AddTransaction();
+    transaction.SetWorkingDir(registration.WorkingDir);
+    transaction.SetInternal(true);
+    transaction.SetFailOnExist(false);
+    transaction.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterColumnTable);
+    auto& alter = *transaction.MutableAlterColumnTable();
+    alter.SetName(registration.TableName);
+    alter.MutableAlterSchema();
+
+    auto proposal = IEventHandle::Downcast<TEvSchemeShard::TEvModifySchemeTransaction>(
+        TAutoPtr<IEventHandle>(new IEventHandle(SelfId(), ev->Sender, request.Release(), 0, ev->Cookie)));
+    HandleModifySchemeTransaction(proposal, ctx, TProposeContext::TColumnTableLocalIndexRegistration{
+        registration.TablePathId, registration.IndexId});
+}
 
 THolder<IActor> CreateLocalIndexMigrator(TTabletId selfTabletId, TActorId selfActorId,
                                          TSchemeShard* schemeshard,

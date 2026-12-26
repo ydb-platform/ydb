@@ -10,6 +10,9 @@
 
 namespace NKikimr::NSchemeShard::NOlap {
 
+ISubOperation::TPtr CreateLocalIndexSchemeObject(
+    TOperationId id, const TString& tablePath, NKikimrSchemeOp::TIndexCreationConfig config);
+
 inline THashMap<ui32, TString> BuildColumnIdToNameMap(const NKikimrSchemeOp::TColumnTableSchema& schema) {
     THashMap<ui32, TString> result;
     for (const auto& col : schema.GetColumns()) {
@@ -371,97 +374,6 @@ inline bool ConvertAlteringConfigToCreationConfig(
     }
 
     return true;
-}
-
-inline bool ConvertCreationConfigToRequested(
-    const NKikimrSchemeOp::TIndexCreationConfig& config,
-    NKikimrSchemeOp::TOlapIndexRequested& requested)
-{
-    requested.SetName(config.GetName());
-
-    switch (config.GetType()) {
-        case NKikimrSchemeOp::EIndexTypeLocalBloomFilter: {
-            requested.SetClassName("BLOOM_FILTER");
-            auto* bf = requested.MutableBloomFilter();
-            if (config.HasBloomFilterDescription()) {
-                const auto& desc = config.GetBloomFilterDescription();
-                if (desc.HasFalsePositiveProbability()) {
-                    bf->SetFalsePositiveProbability(desc.GetFalsePositiveProbability());
-                }
-                if (desc.HasDataExtractor()) {
-                    *bf->MutableDataExtractor() = desc.GetDataExtractor();
-                }
-                if (desc.HasBitsStorage()) {
-                    *bf->MutableBitsStorage() = desc.GetBitsStorage();
-                }
-            }
-            for (const auto& colName : config.GetKeyColumnNames()) {
-                bf->AddColumnNames(colName);
-            }
-            return true;
-        }
-        case NKikimrSchemeOp::EIndexTypeLocalBloomNgramFilter: {
-            requested.SetClassName("BLOOM_NGRAMM_FILTER");
-            auto* ng = requested.MutableBloomNGrammFilter();
-            if (config.HasBloomNGrammFilterDescription()) {
-                const auto& desc = config.GetBloomNGrammFilterDescription();
-                if (desc.HasNGrammSize()) {
-                    ng->SetNGrammSize(desc.GetNGrammSize());
-                }
-                if (desc.HasFilterSizeBytes()) {
-                    ng->SetFilterSizeBytes(desc.GetFilterSizeBytes());
-                }
-                if (desc.HasHashesCount()) {
-                    ng->SetHashesCount(desc.GetHashesCount());
-                }
-                if (desc.HasRecordsCount()) {
-                    ng->SetRecordsCount(desc.GetRecordsCount());
-                }
-                if (desc.HasCaseSensitive()) {
-                    ng->SetCaseSensitive(desc.GetCaseSensitive());
-                }
-                if (desc.HasFalsePositiveProbability()) {
-                    ng->SetFalsePositiveProbability(desc.GetFalsePositiveProbability());
-                }
-                if (desc.HasDataExtractor()) {
-                    *ng->MutableDataExtractor() = desc.GetDataExtractor();
-                }
-                if (desc.HasBitsStorage()) {
-                    *ng->MutableBitsStorage() = desc.GetBitsStorage();
-                }
-            }
-            for (const auto& colName : config.GetKeyColumnNames()) {
-                ng->SetColumnName(colName);
-                break; // Only one column for ngram filter
-            }
-            return true;
-        }
-        case NKikimrSchemeOp::EIndexTypeLocalMinMax: {
-            requested.SetClassName(NKikimr::NOlap::NIndexes::NMinMax::kMinMaxClassName);
-            auto* min_max = requested.MutableMinMaxIndex();
-            for (const auto& colName : config.GetKeyColumnNames()) {
-                min_max->SetColumnName(colName);
-                break; // Only one column for min_max index
-            }
-            return true;
-        }
-        case NKikimrSchemeOp::EIndexTypeLocalCountMinSketch: {
-            // Class name must match NOlap::NIndexes::NCountMinSketch::TIndexMeta::GetClassNameStatic()
-            requested.SetClassName("COUNT_MIN_SKETCH");
-            auto* sketch = requested.MutableCountMinSketch();
-            for (const auto& colName : config.GetKeyColumnNames()) {
-                sketch->AddColumnNames(colName);
-            }
-            return true;
-        }
-        default:
-            YDB_LOG_ERROR("ConvertCreationConfigToRequested: unimplemented index type",
-                {"type", EIndexType_Name(config.GetType())},
-            );
-            return false;
-    }
-
-    return false;
 }
 
 } // namespace NKikimr::NSchemeShard::NOlap

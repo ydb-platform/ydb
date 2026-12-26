@@ -67,10 +67,27 @@ namespace TEvPrivate {
         EvKesusSemaphoresDescribeResult,
         EvImportKesusResult,
         EvProgressHnswIndexBuild,
+        EvRegisterColumnTableLocalIndex,
         EvEnd
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_PRIVATE), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_PRIVATE)");
+
+    struct TEvRegisterColumnTableLocalIndex: public TEventLocal<TEvRegisterColumnTableLocalIndex, EvRegisterColumnTableLocalIndex> {
+        const TTxId TxId;
+        const TPathId TablePathId;
+        const ui32 IndexId;
+        const TString WorkingDir;
+        const TString TableName;
+
+        TEvRegisterColumnTableLocalIndex(TTxId txId, TPathId tablePathId, ui32 indexId, TString workingDir, TString tableName)
+            : TxId(txId)
+            , TablePathId(tablePathId)
+            , IndexId(indexId)
+            , WorkingDir(std::move(workingDir))
+            , TableName(std::move(tableName))
+        {}
+    };
 
     // This event is sent by a schemeshard to itself to signal that some tx state has changed
     // and it should run all the actions associated with this state

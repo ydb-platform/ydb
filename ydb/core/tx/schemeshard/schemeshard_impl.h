@@ -1344,7 +1344,8 @@ public:
     NTabletFlatExecutor::ITransaction* CreateTxAckPublishToSchemeBoard(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck::TPtr& ev);
 
     struct TTxOperationPropose;
-    NTabletFlatExecutor::ITransaction* CreateTxOperationPropose(TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev);
+    NTabletFlatExecutor::ITransaction* CreateTxOperationPropose(TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev,
+        std::optional<TProposeContext::TColumnTableLocalIndexRegistration> registration);
 
     struct TTxOperationProposeCancelTx;
     NTabletFlatExecutor::ITransaction* CreateTxOperationPropose(TEvSchemeShard::TEvCancelTx::TPtr& ev);
@@ -1482,6 +1483,9 @@ public:
     void Handle(TEvSchemeShard::TEvInitTenantSchemeShard::TPtr &ev, const TActorContext &ctx);
 
     void Handle(TEvSchemeShard::TEvModifySchemeTransaction::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvPrivate::TEvRegisterColumnTableLocalIndex::TPtr& ev, const TActorContext& ctx);
+    void HandleModifySchemeTransaction(TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev, const TActorContext& ctx,
+        std::optional<TProposeContext::TColumnTableLocalIndexRegistration> registration);
     void Handle(TEvSchemeShard::TEvDescribeScheme::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvSchemeShard::TEvNotifyTxCompletion::TPtr &ev, const TActorContext &ctx);
 

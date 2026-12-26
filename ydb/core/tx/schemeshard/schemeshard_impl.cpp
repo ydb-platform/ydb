@@ -7,7 +7,6 @@
 
 #include "olap/bg_tasks/adapter/adapter.h"
 #include "olap/bg_tasks/events/global.h"
-#include "olap/operations/local_index_helpers.h"
 #include "schemeshard.h"
 #include "schemeshard__root_shred_manager.h"
 #include "schemeshard__tenant_shred_manager.h"
@@ -216,7 +215,6 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
         }
 
         const TPathElement::TPtr tablePath = PathsById.at(tablePathId);
-        const auto columnIdToName = NOlap::BuildColumnIdToNameMap(schema);
         const TString workingDir = TPath::Init(tablePathId, this).PathString();
 
         YDB_LOG_INFO_CTX(ctx, "LocalIndexMigrator: processing table",
@@ -237,24 +235,13 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
                     continue;
                 }
             }
-
-
-            NKikimrSchemeOp::TIndexCreationConfig indexConfig;
-            if (!NOlap::ConvertOlapIndexToCreationConfig(indexProto, columnIdToName, indexConfig)) {
-                YDB_LOG_ERROR_CTX(ctx, "LocalIndexMigrator skip index: failed to build creation config",
-                    {"table", workingDir},
-                    {"index", indexName},
-                );
-                continue;
-            }
-
             YDB_LOG_INFO_CTX(ctx, "LocalIndexMigrator: adding index",
                 {"table", workingDir},
                 {"index", indexName},
             );
             items.emplace_back(TLocalIndexMigrationItem{
                 .WorkingDir = workingDir,
-                .IndexConfig = std::move(indexConfig),
+                .Index = TLocalIndexMigrationItem::TColumnTableIndex{tablePathId, indexProto.GetId(), indexName},
             });
         }
     }
@@ -348,8 +335,7 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
             );
             items.emplace_back(TLocalIndexMigrationItem{
                 .WorkingDir = workingDir,
-                .IndexConfig = std::move(indexConfig),
-                .IsColumnTable = false,
+                .Index = std::move(indexConfig),
             });
         }
     }
@@ -6155,6 +6141,7 @@ void TSchemeShard::StateConfigure(STFUNC_SIG) {
 
         //operation initiate msg, must return error
         HFuncTraced(TEvSchemeShard::TEvModifySchemeTransaction, Handle);
+        HFuncTraced(TEvPrivate::TEvRegisterColumnTableLocalIndex, Handle);
         HFuncTraced(TEvSchemeShard::TEvDescribeScheme, Handle);
         HFuncTraced(TEvSchemeShard::TEvNotifyTxCompletion, Handle);
         HFuncTraced(TEvSchemeShard::TEvCancelTx, Handle);
@@ -6195,6 +6182,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
 
         //operation initiate msg
         HFuncTraced(TEvSchemeShard::TEvModifySchemeTransaction, Handle);
+        HFuncTraced(TEvPrivate::TEvRegisterColumnTableLocalIndex, Handle);
         HFuncTraced(TEvSchemeShard::TEvDescribeScheme, Handle);
         HFuncTraced(TEvSchemeShard::TEvNotifyTxCompletion, Handle);
         HFuncTraced(TEvSchemeShard::TEvCancelTx, Handle);
@@ -7073,6 +7061,12 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvInitTenantSchemeShard::TPtr &ev, co
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvModifySchemeTransaction::TPtr &ev, const TActorContext &ctx) {
+    HandleModifySchemeTransaction(ev, ctx, std::nullopt);
+}
+
+void TSchemeShard::HandleModifySchemeTransaction(TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev, const TActorContext& ctx,
+    std::optional<TProposeContext::TColumnTableLocalIndexRegistration> registration)
+{
     if (IsReadOnlyMode) {
         ui64 txId = ev->Get()->Record.GetTxId();
         ui64 selfId = TabletID();
@@ -7088,7 +7082,7 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvModifySchemeTransaction::TPtr &ev, 
         return;
     }
 
-    Execute(CreateTxOperationPropose(ev), ctx);
+    Execute(CreateTxOperationPropose(ev, std::move(registration)), ctx);
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvProcessingRequest::TPtr& ev, const TActorContext& ctx) {

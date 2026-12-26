@@ -18,6 +18,7 @@
 #include <util/generic/set.h>
 #include <util/generic/string.h>
 
+#include <optional>
 
 #define SCHEMESHARD_INCOMING_EVENTS(action) \
     action(TEvHive, TEvCreateTabletReply,        NSchemeShard::TXTYPE_CREATE_TABLET_REPLY)               \
@@ -186,7 +187,13 @@ public:
 // where UnDo is never invoked, so a Grab* there is inert. Keeping MemChanges out
 // of the base context makes such improper uses a compilation error.
 struct TProposeContext : TOperationContext {
+    struct TColumnTableLocalIndexRegistration {
+        TPathId TablePathId;
+        ui32 IndexId;
+    };
+
     TMemoryChanges& MemChanges;
+    std::optional<TColumnTableLocalIndexRegistration> LocalIndexRegistration;
 
     TProposeContext(
             TSchemeShard* ss,
@@ -604,6 +611,8 @@ ISubOperation::TPtr CreateMoveColumnTableLocalIndex(TOperationId id, TTxState::E
 
 TVector<ISubOperation::TPtr> CreateColumnTableWithLocalIndexes(TOperationId nextId, const TTxTransaction& tx, TOperationContext& context);
 TVector<ISubOperation::TPtr> AlterColumnTableWithLocalIndexes(TOperationId nextId, const TTxTransaction& tx, TOperationContext& context);
+TVector<ISubOperation::TPtr> RegisterColumnTableLocalIndex(TOperationId nextId, const TTxTransaction& tx,
+    const TProposeContext::TColumnTableLocalIndexRegistration& registration, TOperationContext& context);
 TVector<ISubOperation::TPtr> DropColumnTableWithLocalIndexes(TOperationId nextId, const TTxTransaction& tx, TOperationContext& context);
 TVector<ISubOperation::TPtr> CreateConsistentMoveLocalIndex(TOperationId nextId, const TTxTransaction& tx, TOperationContext& context);
 

@@ -1,5 +1,5 @@
 # YDB configuration options and their values
-# are described in documentation: https://ydb.tech/en/docs/deploy/configuration/config
+# are described in documentation: https://ydb.tech/docs/en/reference/configuration/
 
 metadata:
   kind: MainConfig
@@ -9,10 +9,24 @@ config:
   yaml_config_enabled: true
   erasure: block-4-2 # erasure is the parameter that describes
                      # the fault tolerance mode of the cluster.
-                     # See docs for more details https://ydb.tech/en/docs/deploy/configuration/config#domains-blob
-  fail_domain_type: disk_scope
+                     # See docs for more details https://ydb.tech/docs/en/reference/configuration/domains_config#domains-blob
   self_management_config: # automatic management of static resources (static group, state storage, etc)
     enabled: true
+    # Each server contributes two failure domains. Use the same geometry for the SSD pool.
+    geometry:
+      realm_level_begin: 10
+      realm_level_end: 20
+      domain_level_begin: 10
+      domain_level_end: 60
+  storage_pool_types:
+  - kind: ssd
+    pool_config:
+      box_id: 1
+      geometry:
+        realm_level_begin: 10
+        realm_level_end: 20
+        domain_level_begin: 10
+        domain_level_end: 60
   default_disk_type: SSD # default disk type used for group creation of both kinds
   host_configs: # the list of available host configurations in the cluster.
   - host_config_id: 1
@@ -38,8 +52,7 @@ config:
                                       # if cluster is deployed using mirror-3-dc fault tolerance mode, all hosts must be distributed
                                       # across 3 datacenters.
       rack: '1'                       # string representing a rack identifier where the host is located.
-                                      # if cluster is deployed using block-4-2 erasure, all hosts should be distributed
-                                      # across at least 8 racks.
+                                      # This four-node layout tolerates the loss of one server.
   - host: ydb-node-zone-a-2.local
     host_config_id: 1
     location:

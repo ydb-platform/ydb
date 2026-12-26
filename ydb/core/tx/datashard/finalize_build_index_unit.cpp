@@ -60,15 +60,14 @@ public:
 
         const auto columnId = params.GetBuildColumnId();
         const auto& outcome = params.GetOutcome();
-        NIceDb::TNiceDb db(txc.DB);
         TUserTable::TPtr tableInfo;
-        bool publishSchemaForCdc = false;
+        bool schemaChanged = false;
         if (!columnId && outcome.HasApply()) {
             const auto indexPathId = TPathId::FromProto(outcome.GetApply().GetIndexPathId());
 
             const auto oldTable = DataShard.FindUserTable(pathId);
             if (const auto it = oldTable->Indexes.find(indexPathId); it != oldTable->Indexes.end()) {
-                publishSchemaForCdc = it->second.State != NKikimrSchemeOp::EIndexStateReady;
+                schemaChanged = it->second.State != NKikimrSchemeOp::EIndexStateReady;
             }
 
             tableInfo = DataShard.AlterTableSwitchIndexState(ctx, txc, pathId, version, indexPathId, NKikimrSchemeOp::EIndexStateReady);
@@ -85,10 +84,11 @@ public:
         } else {
             tableInfo = DataShard.AlterTableSchemaVersion(ctx, txc, pathId, version, false);
             if (!columnId) {
-                publishSchemaForCdc = tableInfo->FinishColumnBuilding();
+                schemaChanged = tableInfo->FinishColumnBuilding();
             } else if (outcome.HasApply()) {
-                publishSchemaForCdc = tableInfo->PublishGeneratedColumn(columnId, params.GetBuildIndexId());
+                schemaChanged = tableInfo->PublishGeneratedColumn(columnId, params.GetBuildIndexId());
             }
+            NIceDb::TNiceDb db(txc.DB);
             DataShard.PersistUserTable(db, pathId.LocalPathId, *tableInfo);
         }
 
@@ -100,7 +100,7 @@ public:
             DataShard.AddSchemaSnapshot(pathId, version, op->GetStep(), op->GetTxId(), txc, ctx);
         }
 
-        if (publishSchemaForCdc) {
+        if (schemaChanged) {
             PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo);
         }
 

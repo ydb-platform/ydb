@@ -31,7 +31,7 @@ public:
         auto& shard = FirstShard();
         const auto& active = *shard.GetUserTables().at(TableId.PathId.LocalPathId);
         const auto& columnInfo = active.Columns.at(ValueColumn);
-        UNIT_ASSERT(columnInfo.IsBuildInProgress);
+        UNIT_ASSERT(columnInfo.MatchesActiveBuild(BuildId));
 
         NKikimrSchemeOp::TTableDescription schema;
         active.GetSchema(schema);

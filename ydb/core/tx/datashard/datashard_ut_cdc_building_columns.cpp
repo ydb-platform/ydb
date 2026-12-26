@@ -286,9 +286,13 @@ Y_UNIT_TEST_SUITE(CdcBuildingColumns) {
         UNIT_ASSERT(!table->PublishGeneratedColumn(10, 100));
 
         table->GetSchema(description);
+        for (const auto& column : description.GetColumns()) {
+            if (column.GetId() == 6 || column.GetId() == 10) {
+                UNIT_ASSERT(!column.HasBuildIndexId());
+            }
+        }
         const auto restored = MakeIntrusive<TUserTable>(1u, description, 0u);
         UNIT_ASSERT(!restored->Columns.at(10).IsBuildInProgress);
-        UNIT_ASSERT_VALUES_EQUAL(restored->Columns.at(10).BuildIndexId, 0u);
         UNIT_ASSERT(restored->Columns.at(16).IsBuildInProgress);
 
         auto expected = ExpectedSchemaChange();

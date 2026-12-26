@@ -64,8 +64,6 @@ public:
     }
 
     void PlanSchemeTx(ui64 txId, const NKikimrTxDataShard::TEvProposeTransactionResult& prepared, const TActorId& sender) {
-        UNIT_ASSERT_VALUES_EQUAL_C(prepared.GetStatus(), NKikimrTxDataShard::TEvProposeTransactionResult::PREPARED,
-            prepared.DebugString());
         UNIT_ASSERT(prepared.DomainCoordinatorsSize());
         SendProposeToCoordinator(Runtime, sender, {GetShardId()}, {
             .TxId = txId,
@@ -183,6 +181,22 @@ public:
         return request;
     }
 
+    NKikimrTxDataShard::TEvBuildIndexProgressResponse RunScanAndWaitForTerminalReport() {
+        const auto schemeShard = ResolveTablet(Runtime, GetTableId().PathId.OwnerId);
+        std::optional<NKikimrTxDataShard::TEvBuildIndexProgressResponse> terminal;
+        auto forwarded = Runtime.AddObserver<TScanProgress>([&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            if (event->GetRecipientRewrite() == schemeShard && record.GetId() == BuildId
+                && record.GetStatus() != NKikimrIndexBuilder::IN_PROGRESS)
+            {
+                terminal = record;
+            }
+        });
+        SendScan(MakeScan(), Runtime.AllocateEdgeActor());
+        Runtime.WaitFor("committed terminal report sent to SchemeShard", [&] { return terminal.has_value(); }, TDuration::Seconds(10));
+        return *terminal;
+    }
+
 private:
     static NKikimrSchemeOp::TDefaultExpressionColumnDescription MakeExpression(const TVector<TString>& dependencies) {
         NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
@@ -193,6 +207,58 @@ private:
         }
         return expression;
     }
+};
+
+class TQueuedColumnValidation {
+    using TEvResourceBroker = NResourceBroker::TEvResourceBroker;
+    static constexpr ui64 ValidationId = TColumnBuildTest::BuildId + 1;
+
+public:
+    explicit TQueuedColumnValidation(TColumnBuildScanTest& test)
+        : Test(test)
+        , Sender(test.Runtime.AllocateEdgeActor())
+        , Allocations(test.Runtime, [this](const auto& event) {
+            return Executor && event->GetRecipientRewrite() == Executor && event->Get()->TaskId == TaskId;
+        })
+    {
+        auto submit = Test.Runtime.AddObserver<TEvResourceBroker::TEvSubmitTask>([&](const auto& event) {
+            if (event->Get()->Task.Type == "build_index" && event->Get()->Task.TabletId == Test.GetShardId()) {
+                Executor = event->Sender;
+                TaskId = event->Get()->Task.TaskId;
+            }
+        });
+        const auto pathId = Test.GetTableId().PathId;
+        auto validation = MakeHolder<TEvDataShard::TEvValidateRowConditionRequest>();
+        validation->Record.SetId(ValidationId);
+        validation->Record.SetTabletId(Test.GetShardId());
+        validation->Record.SetOwnerId(pathId.OwnerId);
+        validation->Record.SetPathId(pathId.LocalPathId);
+        validation->Record.AddNotNullColumns("a");
+        Test.Runtime.SendToPipe(Test.GetShardId(), Sender, validation.Release(), 0, GetPipeConfigWithRetries());
+        Test.Runtime.WaitFor("constraint validation waiting for CPU", [&] { return !Allocations.empty(); }, TDuration::Seconds(10));
+        const auto* scan = Test.FirstShard().GetScanManager().Find(ValidationId);
+        UNIT_ASSERT(scan);
+        ScanIds = scan->ScanIds;
+    }
+
+    void ExpectDone() {
+        const auto* scan = Test.FirstShard().GetScanManager().Find(ValidationId);
+        UNIT_ASSERT(scan);
+        UNIT_ASSERT_VALUES_EQUAL(scan->ScanIds, ScanIds);
+        Allocations.Stop().Unblock();
+        const auto validated = Test.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvValidateRowConditionResponse>(Sender);
+        UNIT_ASSERT_VALUES_EQUAL(validated->Get()->Record.GetStatus(), NKikimrSetColumnConstraint::EValidateStatus::DONE);
+        UNIT_ASSERT(validated->Get()->Record.GetIsValid());
+        UNIT_ASSERT(!Test.FirstShard().GetScanManager().Find(ValidationId));
+    }
+
+private:
+    TColumnBuildScanTest& Test;
+    TActorId Sender;
+    TActorId Executor;
+    ui64 TaskId = 0;
+    TBlockEvents<TEvResourceBroker::TEvResourceAllocated> Allocations;
+    NDataShard::TScanRecord::TScanIds ScanIds;
 };
 
 TString MakeIncrementProgram(TTestActorRuntime& runtime) {
@@ -675,7 +741,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
     Y_UNIT_TEST_TWIN(PreparedGeneratedBuildRetryKeepsPayload, Finalize) {
         TGeneratedColumnScanTest test(/*seedRow=*/Finalize, /*preassignBuildId=*/Finalize);
         if (Finalize) {
-            const auto response = test.SendAndWait(test.MakeScan());
+            const auto response = test.RunScanAndWaitForTerminalReport();
             UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::DONE, response.DebugString());
         }
         auto& runtime = test.Runtime;
@@ -709,6 +775,11 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         const auto prepared = test.ProposeSchemeTx(txId, tx, sender);
         UNIT_ASSERT_C(prepared->Get()->IsPrepared(), prepared->Get()->Record.DebugString());
         test.RestartShard();
+        std::optional<TQueuedColumnValidation> validation;
+        if (Finalize) {
+            UNIT_ASSERT(test.FirstShard().GetBuildIndexScanManager().GetScans().contains(buildId));
+            validation.emplace(test);
+        }
 
         tx.MutableSeqNo()->SetRound(seqNo.Round + 2);
         const auto acceptedSeqNo = NDataShard::TSchemeOpSeqNo(tx.GetSeqNo());
@@ -768,11 +839,22 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         UNIT_ASSERT_C(completed->Get()->IsComplete(), completed->Get()->Record.DebugString());
         UNIT_ASSERT(test.FirstShard().GetLastSchemeOpSeqNo() == plannedSeqNo);
 
+        const auto checkCompleted = [&] {
+            const auto& shard = test.FirstShard();
+            const auto& updated = *shard.GetUserTables().at(pathId.LocalPathId);
+            UNIT_ASSERT_VALUES_EQUAL(updated.GetTableSchemaVersion(), version);
+            UNIT_ASSERT_VALUES_EQUAL(updated.Columns.at(columnId).IsBuildInProgress, !Finalize);
+            UNIT_ASSERT_VALUES_EQUAL(updated.Columns.at(columnId).BuildIndexId, Finalize ? 0u : buildId);
+            if (Finalize) {
+                UNIT_ASSERT(!shard.GetBuildIndexScanManager().GetScans().contains(buildId));
+            }
+        };
+        checkCompleted();
+        if (validation) {
+            validation->ExpectDone();
+        }
         test.RestartShard();
-        const auto& updated = *test.FirstShard().GetUserTables().at(pathId.LocalPathId);
-        UNIT_ASSERT_VALUES_EQUAL(updated.GetTableSchemaVersion(), version);
-        UNIT_ASSERT_VALUES_EQUAL(updated.Columns.at(columnId).IsBuildInProgress, !Finalize);
-        UNIT_ASSERT_VALUES_EQUAL(updated.Columns.at(columnId).BuildIndexId, Finalize ? 0u : buildId);
+        checkCompleted();
         if (Finalize) {
             test.ExpectRows({{100, 93}});
         } else {
@@ -788,36 +870,22 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         TGeneratedColumnScanTest test(/*seedRow=*/false);
         auto& runtime = test.Runtime;
         const auto pathId = test.GetTableId().PathId;
-        // Simulate SchemeShard adding a second hidden column before its Initiate.
-        auto configure = runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](auto& event) {
-            auto& record = event->Get()->Record;
-            if (record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
-                return;
-            }
-            NKikimrTxDataShard::TFlatSchemeTransaction tx;
-            UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
-            if (!tx.HasAlterTable()) {
-                return;
-            }
-            for (auto& column : *tx.MutableAlterTable()->MutableColumns()) {
-                if (column.GetName() == "second") {
-                    column.SetIsBuildInProgress(true);
-                    column.MutableDefaultFromExpression()->SetStored(true);
-                    record.SetTxBody(tx.SerializeAsString());
-                    break;
-                }
-            }
-        });
-        UNIT_ASSERT_VALUES_EQUAL(NDataShard::NKqpHelpers::KqpSchemeExec(runtime,
-            "ALTER TABLE `/Root/Table` ADD COLUMN second Uint32;"), "SUCCESS");
-        configure.Remove();
-
         auto& shard = test.FirstShard();
-        const auto& table = *shard.GetUserTables().at(pathId.LocalPathId);
-        const auto columnId = NDataShard::GetAllTags(table).at("second");
-        const auto& column = table.Columns.at(columnId);
-        UNIT_ASSERT(column.IsStoredGenerated && column.IsBuildInProgress);
-        UNIT_ASSERT_VALUES_EQUAL(column.BuildIndexId, 0u);
+        const auto original = shard.GetUserTables().at(pathId.LocalPathId);
+        const auto tags = NDataShard::GetAllTags(*original);
+        const auto columnId = tags.at("b");
+        UNIT_ASSERT(original->Columns.at(tags.at("value")).MatchesActiveBuild(test.BuildId));
+        NKikimrSchemeOp::TTableDescription schema;
+        original->GetSchema(schema);
+        for (auto& column : *schema.MutableColumns()) {
+            if (column.GetId() == columnId) {
+                column.SetIsBuildInProgress(true);
+                column.MutableDefaultFromExpression()->SetStored(true);
+                break;
+            }
+        }
+        shard.SetUserTable(pathId, MakeIntrusive<NDataShard::TUserTable>(*original, schema));
+        const auto version = shard.GetUserTables().at(pathId.LocalPathId)->GetTableSchemaVersion();
         const auto seqNo = shard.GetLastSchemeOpSeqNo();
 
         NKikimrTxDataShard::TFlatSchemeTransaction tx;
@@ -825,7 +893,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         tx.MutableSeqNo()->SetRound(seqNo.Round + 1);
         auto& initiate = *tx.MutableInitiateBuildIndex();
         pathId.ToProto(initiate.MutablePathId());
-        initiate.SetTableSchemaVersion(table.GetTableSchemaVersion() + 1);
+        initiate.SetTableSchemaVersion(version + 1);
         initiate.SetBuildColumnId(columnId);
         initiate.SetBuildIndexId(TGeneratedColumnScanTest::BuildId);
         test.ExpectSchemeChanged(TGeneratedColumnScanTest::BuildId + 1, tx, runtime.AllocateEdgeActor());
@@ -882,44 +950,22 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
     }
 
     Y_UNIT_TEST(DropGeneratedColumnCleansUpOnlyItsBuild) {
-        using NResourceBroker::TEvResourceBroker;
         TGeneratedColumnScanTest test;
         auto& runtime = test.Runtime;
         const auto pathId = test.GetTableId().PathId;
         const auto columnId = NDataShard::GetAllTags(*test.FirstShard().GetUserTables().at(pathId.LocalPathId)).at("value");
 
-        test.SendScan(test.MakeScan(), runtime.AllocateEdgeActor());
-        const auto terminal = test.WaitTerminalResponse();
+        const auto terminal = test.RunScanAndWaitForTerminalReport();
         UNIT_ASSERT_VALUES_EQUAL_C(terminal.GetStatus(), NKikimrIndexBuilder::DONE, terminal.DebugString());
 
         // Reboot restores the progress row, with the scan slot available to validation.
         test.RestartShard();
         auto& shard = test.FirstShard();
-        const auto validator = runtime.AllocateEdgeActor();
-        constexpr ui64 validationId = TGeneratedColumnScanTest::BuildId + 1;
-
-        TActorId executor;
-        ui64 taskId = 0;
-        auto submit = runtime.AddObserver<TEvResourceBroker::TEvSubmitTask>([&](const auto& event) {
-            if (event->Get()->Task.Type == "build_index" && event->Get()->Task.TabletId == test.GetShardId()) {
-                executor = event->Sender;
-                taskId = event->Get()->Task.TaskId;
-            }
-        });
-        TBlockEvents<TEvResourceBroker::TEvResourceAllocated> allocations(runtime, [&](const auto& event) {
-            return executor && event->GetRecipientRewrite() == executor && event->Get()->TaskId == taskId;
-        });
-        auto validation = MakeHolder<TEvDataShard::TEvValidateRowConditionRequest>();
-        validation->Record.SetId(validationId);
-        validation->Record.SetTabletId(test.GetShardId());
-        validation->Record.SetOwnerId(pathId.OwnerId);
-        validation->Record.SetPathId(pathId.LocalPathId);
-        validation->Record.AddNotNullColumns("a");
-        runtime.SendToPipe(test.GetShardId(), validator, validation.Release(), 0, GetPipeConfigWithRetries());
-        runtime.WaitFor("constraint validation waiting for CPU", [&] { return !allocations.empty(); }, TDuration::Seconds(10));
-        const auto* scan = shard.GetScanManager().Get(validationId);
-        UNIT_ASSERT(scan);
-        const auto scanIds = scan->ScanIds;
+        const auto& scans = shard.GetBuildIndexScanManager().GetScans();
+        const auto* restored = scans.FindPtr(terminal.GetId());
+        UNIT_ASSERT(restored);
+        UNIT_ASSERT_VALUES_EQUAL(restored->FinalProgressRecordSerialized, terminal.SerializeAsString());
+        TQueuedColumnValidation validation(test);
 
         const auto shardActor = ResolveTablet(runtime, test.GetShardId());
         const auto executorId = shard.ExecutorID();
@@ -941,13 +987,24 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
                 ++reportsSent;
             }
         });
-        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, [&](const auto& event) {
-            return event->GetRecipientRewrite() == executorId;
-        });
         auto lateReport = MakeHolder<TScanProgress>();
         lateReport->Record = terminal;
+        lateReport->Record.AddIssues()->set_message("late terminal for DROP");
+        const auto lateRecord = lateReport->Record.SerializeAsString();
+        // Match the commit containing the injected response, not an earlier tablet commit.
+        ui32 terminalStep = 0;
+        auto commit = runtime.AddObserver<TEvTablet::TEvCommit>([&](const auto& event) {
+            const auto* scan = scans.FindPtr(terminal.GetId());
+            if (!terminalStep && event->Sender == executorId && scan && scan->FinalProgressRecordSerialized == lateRecord) {
+                terminalStep = event->Get()->Step;
+            }
+        });
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, [&](const auto& event) {
+            return terminalStep && event->GetRecipientRewrite() == executorId && event->Get()->Step == terminalStep;
+        });
         runtime.Send(new IEventHandle(shardActor, sender, lateReport.Release()), 0, true);
         runtime.WaitFor("terminal report waiting for commit", [&] { return !commits.empty(); }, TDuration::Seconds(10));
+        commit.Remove();
 
         dropPlan.Stop().Unblock();
         runtime.WaitFor("cancellation executed before the report committed", [&] {
@@ -964,15 +1021,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
         });
         runtime.Send(new IEventHandle(reportPipe, sender, new TEvTabletPipe::TEvShutdown()), 0, true);
         runtime.WaitFor("build report pipe closed", [&] { return pipeClosed; }, TDuration::Seconds(10));
-        const auto* remaining = shard.GetScanManager().Get(validationId);
-        UNIT_ASSERT(remaining);
-        UNIT_ASSERT_VALUES_EQUAL(remaining->ScanIds, scanIds);
-
-        allocations.Stop().Unblock();
-        const auto validated = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvValidateRowConditionResponse>(validator);
-        UNIT_ASSERT_VALUES_EQUAL(validated->Get()->Record.GetStatus(), NKikimrSetColumnConstraint::EValidateStatus::DONE);
-        UNIT_ASSERT(validated->Get()->Record.GetIsValid());
-        UNIT_ASSERT(!shard.GetScanManager().Get(validationId));
+        validation.ExpectDone();
         UNIT_ASSERT_VALUES_EQUAL(reportsSent, beforeReconnect);
 
         test.RestartShard();

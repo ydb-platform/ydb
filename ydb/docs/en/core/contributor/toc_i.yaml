@@ -46,6 +46,8 @@ items:
       href: distributed-storage/ddisk.md
     - name: PersistentBuffer
       href: distributed-storage/persistent-buffer.md
+    - name: VDisk Fresh space projection
+      href: distributed-storage/vdisk-fresh-space-projection.md
     - name: VDisk space usage report
       href: vdisk-space-report.md
   - name: Metadata Distribution Subsystems

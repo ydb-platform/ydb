@@ -17,7 +17,7 @@ The blob interface stores *blobs* (binary fragments ranging from 1 byte to 10 me
 
 The conventional blob path is `tablet → DS proxy → VDisk → PDisk`. In the direct block path, a client such as an NBS partition sends requests directly to DDisk and PersistentBuffer services. That client chooses replication, quorum, retry, and flush policy. A DDisk does not implement the VDisk blob protocol or its group recovery algorithm.
 
-[{#T}](distributed-storage/direct-block-groups.md) describes direct block placement and allocation. The rest of this page describes the conventional blob interface and VDisk groups.
+[{#T}](distributed-storage/direct-block-groups.md) describes direct block placement and allocation. [{#T}](distributed-storage/vdisk-fresh-space-projection.md) describes VDisk write admission and advance chunk reservation for Fresh compaction. The rest of this page describes the conventional blob interface and VDisk groups.
 
 ### Shared Contracts
 

@@ -2285,6 +2285,73 @@ Y_UNIT_TEST_SUITE(KqpStreamingAggregationOutputState) {
         DropTopics();
     }
 
+    Y_UNIT_TEST_TWIN_F(TextChangeRequiresForceToChangeAggregationSources, AddSource, TOutputTableAggregationTestFixture) {
+        AggregationAppConfig.MutableFeatureFlags()->SetEnableStreamingQueryStateRecompute(true);
+        const auto pqGateway = SetupMockPqGateway();
+        PrepareOutputTable(R"(
+            CREATE TABLE aggregateResult (key String NOT NULL, total Int64, PRIMARY KEY (key));
+            CREATE TABLE aggregateCount (key String NOT NULL, total Uint64, PRIMARY KEY (key));
+        )");
+        const TString secondTopic = InputTopic + "_second";
+        CreateScopedTopic(secondTopic);
+
+        // Both queries read both topics. Only the inputs to aggregateResult change.
+        const auto body = [&](bool includeSecond) {
+            return fmt::format(R"(
+                $first = SELECT * FROM `source`.`{first}` WITH (FORMAT = "json_each_row",
+                    SCHEMA (key String NOT NULL, value Int64 NOT NULL));
+                $second = SELECT * FROM `source`.`{second}` WITH (FORMAT = "json_each_row",
+                    SCHEMA (key String NOT NULL, value Int64 NOT NULL));
+                $input = SELECT * FROM $first {union_all};
+                UPSERT INTO aggregateResult SELECT key, SUM(value) AS total FROM $input GROUP BY key;
+                UPSERT INTO aggregateCount SELECT key, COUNT(*) AS total FROM $second GROUP BY key;
+            )", "first"_a = InputTopic, "second"_a = secondTopic, "union_all"_a = includeSecond ? "UNION ALL SELECT * FROM $second" : "");
+        };
+        const TString countQuery = "SELECT Unwrap(CAST(total AS String)) AS Data FROM aggregateCount;";
+        const auto reads = std::make_shared<std::atomic<ui32>>();
+        TScopedStateTableQueryProxy proxy(GetRuntime(), [reads](const auto&, auto&) {
+            ++*reads;
+            return false;
+        }, "/Root/aggregateResult", /* holdRequests */ true);
+        StartOutputAggregation(body(!AddSource));
+        auto first = pqGateway->WaitReadSession(InputTopic);
+        auto second = pqGateway->WaitReadSession(secondTopic);
+        first->AddDataReceivedEvent(/* offset */ 0, R"({"key":"a","value":5})");
+        second->AddDataReceivedEvent(/* offset */ 0, R"({"key":"a","value":7})");
+        WaitOutputRows(countQuery, { "1" });
+        NTestUtils::WaitFor(TEST_OPERATION_TIMEOUT, "pending aggregation lookup", [&](TString&) {
+            return reads->load() > 0;
+        });
+        WaitAggregationCheckpoint();
+
+        const auto alter = [&](bool force) {
+            return fmt::format(R"(
+                ALTER STREAMING QUERY aggregation SET (FORCE = {force}) AS DO BEGIN
+                    PRAGMA ydb.MaxTasksPerStage = "1";
+                    {body}
+                END DO;
+            )", "force"_a = force ? "TRUE" : "FALSE", "body"_a = body(AddSource));
+        };
+        ExecQuery(
+            alter(/* force */ false), EStatus::BAD_REQUEST, "Streaming aggregation sources changed for output table /Root/aggregateResult");
+        ExecQuery(alter(/* force */ true));
+        first->ExpectSessionClosed();
+        second->ExpectSessionClosed();
+        first = pqGateway->WaitReadSession(InputTopic);
+        second = pqGateway->WaitReadSession(secondTopic);
+        proxy.Resume();
+
+        // The pending sum must be discarded, while the independent count continues.
+        first->AddDataReceivedEvent(/* offset */ 1, R"({"key":"a","value":3})");
+        second->AddDataReceivedEvent(/* offset */ 1, R"({"key":"a","value":11})");
+        WaitOutputRows(countQuery, { "2" });
+        WaitOutputRows("SELECT Unwrap(CAST(total AS String)) AS Data FROM aggregateResult;", { AddSource ? "14" : "3" });
+        FinishOutputAggregation();
+        first->ExpectSessionClosed();
+        second->ExpectSessionClosed();
+        DropTopics();
+    }
+
     Y_UNIT_TEST_TWIN_F(TextChangePreservesOffsetsAndOutputAggregation, MultipleTasks, TOutputTableAggregationTestFixture) {
         AggregationAppConfig.MutableFeatureFlags()->SetEnableStreamingQueryStateRecompute(true);
         const auto pqGateway = SetupMockPqGateway();

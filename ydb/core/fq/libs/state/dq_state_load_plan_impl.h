@@ -18,8 +18,8 @@ using TSourceRecoverySet = THashSet<std::pair<ui64, ui64>>;   // Target task ID,
 
 /*
     Validates operator and output state preservation, maps source offsets and compatible
-    tied aggregation checkpoints, checks full key/state types, task counts and compiled
-    shuffle routing, and identifies changed consumers requiring source preparation.
+    tied aggregation checkpoints, checks upstream topic partitions, full key/state types,
+    task counts and compiled shuffle routing, and identifies changed consumers requiring source preparation.
     FORCE permits unsupported state loss but never transfers an incompatible program checkpoint.
 */
 bool MakeContinueFromStreamingOffsetsPlan(const TGraphStateInfo& src, const TGraphStateInfo& dst, bool force, TStateLoadPlan& plan,

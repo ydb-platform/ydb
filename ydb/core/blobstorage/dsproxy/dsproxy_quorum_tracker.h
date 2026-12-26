@@ -22,9 +22,15 @@ namespace NKikimr {
         struct TVDiskInfo {
             TMonotonic ExpireTimestamp; // when the disk successful response expires
             std::optional<ui64> IncarnationGuid;
+            ui32 NumMismatches; // received by DS proxy before sending the request that the disk replied to
         };
         std::map<TVDiskID, TVDiskInfo> VDiskMap;
-        std::vector<TMonotonic> SendTimestamps; // when the last request was sent to each VDisk, by order number
+
+        struct TSentRequest {
+            TMonotonic Timestamp;
+            ui32 NumMismatches = 0;
+        };
+        std::vector<TSentRequest> SentRequests; // the last one for each VDisk, by order number
         ui32 NumResendsRemain;
         ui32 NumStatusRemain;
 
@@ -34,7 +40,7 @@ namespace NKikimr {
             , Quorum(quorum)
             , SuccessfulDisks(&Info->GetTopology())
             , ErroneousDisks(&Info->GetTopology())
-            , SendTimestamps(Info->GetTotalVDisksNum())
+            , SentRequests(Info->GetTotalVDisksNum())
             , NumResendsRemain(Info->GetTotalVDisksNum())
             , NumStatusRemain(2 * Info->GetTotalVDisksNum())
         {}
@@ -90,18 +96,25 @@ namespace NKikimr {
 
         // Has to be called right before sending any request answered through ProcessReplyWithCooldown. The successful response
         // expires in VDiskCooldownTimeoutOnProxy since this moment, no matter how long it takes to arrive.
-        void RequestSent(const TVDiskID& to, TMonotonic now) {
-            SendTimestamps[Info->GetOrderNumber(to)] = now;
+        // numMismatches is the number of recovery epoch mismatches received so far, here and in ProcessReplyWithCooldown. The
+        // response counts only if the request was sent after the last of them, so that the disk still had its data by then.
+        // A VDisk of an older version doesn't send its GUID when it has already executed the command. The status can't confirm
+        // such a response, so the command is sent again instead.
+        void RequestSent(const TVDiskID& to, TMonotonic now, ui32 numMismatches = 0) {
+            SentRequests[Info->GetOrderNumber(to)] = {now, numMismatches};
         }
 
         NKikimrProto::EReplyStatus ProcessReplyWithCooldown(const TVDiskID& from, NKikimrProto::EReplyStatus status,
-                TMonotonic now, ui64 incarnationGuid, std::vector<TVDiskID>& queryStatus, std::vector<TVDiskID>& resend) {
+                TMonotonic now, std::optional<ui64> incarnationGuid, std::vector<TVDiskID>& queryStatus,
+                std::vector<TVDiskID>& resend, ui32 numMismatches = 0) {
             if (status == NKikimrProto::OK) {
                 auto& info = VDiskMap[from];
-                info.ExpireTimestamp = SendTimestamps[Info->GetOrderNumber(from)] + VDiskCooldownTimeoutOnProxy;
+                const auto& request = SentRequests[Info->GetOrderNumber(from)];
+                info.ExpireTimestamp = request.Timestamp + VDiskCooldownTimeoutOnProxy;
+                info.NumMismatches = request.NumMismatches;
                 if (!info.IncarnationGuid) {
                     info.IncarnationGuid = incarnationGuid;
-                } else if (*info.IncarnationGuid != incarnationGuid) {
+                } else if (info.IncarnationGuid != incarnationGuid) {
                     if (NumResendsRemain) {
                         --NumResendsRemain;
                         resend.push_back(from);
@@ -116,14 +129,22 @@ namespace NKikimr {
             status = ProcessReply(from, status);
             if (status == NKikimrProto::OK) {
                 for (auto& [vdiskId, info] : VDiskMap) {
-                    if (info.ExpireTimestamp <= now) {
+                    if (info.ExpireTimestamp == TMonotonic::Max()) {
+                        continue; // the confirmation is already requested
+                    }
+                    const bool mismatch = info.NumMismatches != numMismatches;
+                    if (info.ExpireTimestamp <= now || mismatch) {
                         const auto& mask = TBlobStorageGroupInfo::TGroupVDisks(&Info->GetTopology(), vdiskId);
                         SuccessfulDisks -= mask;
                         info.ExpireTimestamp = TMonotonic::Max();
                         status = NKikimrProto::UNKNOWN;
-                        if (NumStatusRemain) {
-                            --NumStatusRemain;
-                            queryStatus.push_back(vdiskId);
+                        auto& requests = info.IncarnationGuid ? queryStatus : resend;
+                        ui32& numRequestsRemain = info.IncarnationGuid ? NumStatusRemain : NumResendsRemain;
+                        if (mismatch) { // these requests are limited by the number of epoch changes
+                            requests.push_back(vdiskId);
+                        } else if (numRequestsRemain) {
+                            --numRequestsRemain;
+                            requests.push_back(vdiskId);
                         } else {
                             ErroneousDisks += mask;
                         }

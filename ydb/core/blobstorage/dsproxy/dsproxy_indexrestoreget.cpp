@@ -76,6 +76,7 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
     };
     TVector<TKeepFlagVotes> FlagVotes;
     ui32 VGetsInFlight;
+    ui32 NumMismatchesBeforeQuery = 0;
 
     NKikimrBlobStorage::EGetHandleClass GetHandleClass;
 
@@ -189,7 +190,12 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
             doNotKeep |= result.GetDoNotKeep();
         }
 
-        if (!VGetsInFlight) {
+        if (VGetsInFlight) {
+            return;
+        }
+        if (NumMismatchesBeforeQuery != NumRecoveryEpochMismatches) { // the replies can't be combined, get the new ones
+            SendVGets();
+        } else {
             OnEnoughVGetResults();
         }
     }
@@ -358,10 +364,6 @@ public:
             FlagVotes.resize(QuerySize);
         } else {
             TrackRecoveryEpochs = true;
-            BlobStatus.reserve(QuerySize);
-            for (ui32 idx = 0; idx < QuerySize; ++idx) {
-                BlobStatus.emplace_back(Queries[idx].Id, Info.Get());
-            }
         }
 
         // phantom checks are for non-index queries only
@@ -388,6 +390,21 @@ public:
             << " RestartCounter# " << RestartCounter
             << " ForceBlockTabletId# " << (ForceBlockTabletData ? ToString(ForceBlockTabletData->Id) : "")
             << " ForceBlockTabletGeneration# " << (ForceBlockTabletData ? ToString(ForceBlockTabletData->Generation) : ""));
+
+        SendVGets();
+        Become(&TBlobStorageGroupIndexRestoreGetRequest::StateWait);
+    }
+
+    void SendVGets() {
+        NumMismatchesBeforeQuery = NumRecoveryEpochMismatches;
+        QuorumTracker.clear();
+        BlobStatus.clear();
+        if (FlagVotes.empty()) {
+            BlobStatus.reserve(QuerySize);
+            for (ui32 idx = 0; idx < QuerySize; ++idx) {
+                BlobStatus.emplace_back(Queries[idx].Id, Info.Get());
+            }
+        }
 
         using EQuorum = TBlobStorageGroupInfo::EQuorum;
         const EQuorum quorum = ForceBlockTabletData && ForceBlockTabletData->Generation
@@ -449,7 +466,6 @@ public:
             sendQuery();
         }
         Y_ABORT_UNLESS(VGetsInFlight);
-        Become(&TBlobStorageGroupIndexRestoreGetRequest::StateWait);
     }
 
     STATEFN(StateWait) {

@@ -74,9 +74,8 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
             ErrorReason = TStringBuilder() << "Unexpected VDisk status " << status << " from " << vdisk;
             return ReplyAndDie(NKikimrProto::ERROR);
         }
-        switch (NKikimrProto::EReplyStatus newStatus = incarnationGuid
-                ? QuorumTracker.ProcessReplyWithCooldown(vdisk, status, TActivationContext::Monotonic(), *incarnationGuid, queryStatus, resend)
-                : QuorumTracker.ProcessReply(vdisk, status)) {
+        switch (NKikimrProto::EReplyStatus newStatus = QuorumTracker.ProcessReplyWithCooldown(vdisk, status,
+                TActivationContext::Monotonic(), incarnationGuid, queryStatus, resend, NumRecoveryEpochMismatches)) {
             case NKikimrProto::OK:
                 return ReplyAndDie(newStatus);
 
@@ -103,7 +102,7 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
                 Y_ABORT("unexpected newStatus# %s", NKikimrProto::EReplyStatus_Name(newStatus).data());
         }
         for (const TVDiskID& vdiskId : queryStatus) {
-            QuorumTracker.RequestSent(vdiskId, TActivationContext::Monotonic());
+            QuorumTracker.RequestSent(vdiskId, TActivationContext::Monotonic(), NumRecoveryEpochMismatches);
             SendToQueue(std::make_unique<TEvBlobStorage::TEvVStatus>(vdiskId), TVDiskIdShort(vdiskId).GetRaw());
             RequestsSent++;
         }
@@ -134,7 +133,7 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
         if (IgnoreBlock) {
             msg->Record.SetIgnoreBlock(true);
         }
-        QuorumTracker.RequestSent(vdiskId, TActivationContext::Monotonic());
+        QuorumTracker.RequestSent(vdiskId, TActivationContext::Monotonic(), NumRecoveryEpochMismatches);
         SendToQueue(std::move(msg), cookie);
         RequestsSent++;
     }

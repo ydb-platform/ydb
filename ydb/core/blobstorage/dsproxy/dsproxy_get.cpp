@@ -72,13 +72,19 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         ui64 IncarnationGuid = 0;
         TMonotonic ExpirationTimestamp = TMonotonic::Max();
         TMonotonic StatusIssueTimestamp = TMonotonic::Zero(); // zero means no message in flight
+        ui32 StatusIssueMismatches = 0; // the number of recovery epoch mismatches received before sending the message
+        ui32 ConfirmedMismatches = 0; // the same for the latest request whose reply has confirmed this incarnation
+
+        bool IsConfirmed(ui32 numMismatches) const { // there is nothing to confirm in an empty record
+            return ExpirationTimestamp == TMonotonic::Max() || ConfirmedMismatches == numMismatches;
+        }
     };
     std::vector<TIncarnationRecord> IncarnationRecords; // empty unless the blobs have to be restored
 
     // A VDisk may lose its data and get back to work within the same group generation. Its replies can be relied on for
     // VDiskCooldownTimeoutOnProxy since the request was sent (this is the timestamp passed here), then it has to confirm that
     // the incarnation is still the same, as TEvPut does.
-    void HandleIncarnation(TMonotonic timestamp, ui32 orderNumber, ui64 incarnationGuid) {
+    void HandleIncarnation(TMonotonic timestamp, ui32 orderNumber, ui64 incarnationGuid, ui32 confirmedMismatches) {
         if (IncarnationRecords.empty()) {
             return;
         }
@@ -91,17 +97,20 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         } else if (record.IncarnationGuid != incarnationGuid) {
             GetImpl.InvalidatePartStates(orderNumber, TBlobState::ESituation::Lost);
             ++*Mon->NodeMon->IncarnationChanges;
+            record.ConfirmedMismatches = 0;
         }
 
         record.IncarnationGuid = incarnationGuid;
         record.ExpirationTimestamp = Max(timestamp + VDiskCooldownTimeoutOnProxy, record.ExpirationTimestamp);
+        record.ConfirmedMismatches = Max(confirmedMismatches, record.ConfirmedMismatches);
     }
 
     void UpdateExpiredVDiskSet() {
         const TMonotonic now = TActivationContext::Monotonic();
         TBlobStorageGroupInfo::TGroupVDisks expired(&Info->GetTopology());
         for (ui32 i = 0; i < IncarnationRecords.size(); ++i) {
-            if (IncarnationRecords[i].ExpirationTimestamp < now) {
+            const auto& record = IncarnationRecords[i];
+            if (record.ExpirationTimestamp < now || !record.IsConfirmed(NumRecoveryEpochMismatches)) {
                 expired |= {&Info->GetTopology(), Info->GetVDiskId(i)};
             }
         }
@@ -112,7 +121,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         const TMonotonic now = TActivationContext::Monotonic();
         for (ui32 i = 0; i < IncarnationRecords.size(); ++i) {
             auto& record = IncarnationRecords[i];
-            if (now + TDuration::Seconds(5) < record.ExpirationTimestamp) {
+            if (now + TDuration::Seconds(5) < record.ExpirationTimestamp && record.IsConfirmed(NumRecoveryEpochMismatches)) {
                 continue; // not expired yet
             }
             if (record.StatusIssueTimestamp != TMonotonic::Zero()) {
@@ -124,6 +133,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
             SendToQueue(std::make_unique<TEvBlobStorage::TEvVStatus>(vdiskId), i);
             ++StatusMsgsSent;
             record.StatusIssueTimestamp = now;
+            record.StatusIssueMismatches = NumRecoveryEpochMismatches;
 
             ++*Mon->NodeMon->PutStatusQueries;
         }
@@ -138,13 +148,14 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         const auto& record = ev->Get()->Record;
         Y_ABORT_UNLESS(ev->Cookie < IncarnationRecords.size());
         const ui32 orderNumber = static_cast<ui32>(ev->Cookie);
-        const TMonotonic issue = std::exchange(IncarnationRecords[orderNumber].StatusIssueTimestamp, TMonotonic::Zero());
+        auto& incarnationRecord = IncarnationRecords[orderNumber];
+        const TMonotonic issue = std::exchange(incarnationRecord.StatusIssueTimestamp, TMonotonic::Zero());
         Y_ABORT_UNLESS(issue != TMonotonic::Zero());
 
         if (record.HasIncarnationGuid()) {
-            HandleIncarnation(issue, orderNumber, record.GetIncarnationGuid());
+            HandleIncarnation(issue, orderNumber, record.GetIncarnationGuid(), incarnationRecord.StatusIssueMismatches);
         } else if (record.GetStatus() != NKikimrProto::OK) { // the VDisk can't confirm its parts, but it may still have them
-            IncarnationRecords[orderNumber] = {};
+            incarnationRecord = {};
             GetImpl.InvalidatePartStates(orderNumber, TBlobState::ESituation::Error);
             ++*Mon->NodeMon->IncarnationChanges;
         }
@@ -276,7 +287,7 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
                 true
             );
         }
-        auto cookie = GetImpl.History.AddAllWaiting(TActivationContext::Monotonic());
+        auto cookie = GetImpl.History.AddAllWaiting(TActivationContext::Monotonic(), NumRecoveryEpochMismatches);
         for (auto& ev : vGets) {
             SendToQueue(std::move(ev), cookie++, false, GetImpl.ReplicationQueues.get());
         }
@@ -366,7 +377,8 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         ResponsesReceived++;
         TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> vPuts;
         if (record.HasIncarnationGuid()) {
-            HandleIncarnation(request->SendTimestamp, orderNumber, record.GetIncarnationGuid());
+            HandleIncarnation(request->SendTimestamp, orderNumber, record.GetIncarnationGuid(),
+                request->NumRecoveryEpochMismatches);
         }
         UpdateExpiredVDiskSet();
         GetImpl.OnVGetResult(LogCtx, *ev->Get(), vGets, vPuts, getResult, request);
@@ -459,7 +471,8 @@ class TBlobStorageGroupGetRequest : public TBlobStorageGroupRequestActor {
         ResponsesReceived++;
 
         if (record.HasIncarnationGuid()) {
-            HandleIncarnation(request->SendTimestamp, orderNumber, record.GetIncarnationGuid());
+            HandleIncarnation(request->SendTimestamp, orderNumber, record.GetIncarnationGuid(),
+                request->NumRecoveryEpochMismatches);
         }
         UpdateExpiredVDiskSet();
         GetImpl.OnVPutResult(LogCtx, *ev->Get(), vGets, vPuts, getResult, request);

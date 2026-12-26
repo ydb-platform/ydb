@@ -358,26 +358,20 @@ class PileInstance:
         finally:
             result.cancel()
 
-    def _lifecycle_result(self, kind: str, name: str, operation_id: int) -> typing.Optional[Outcome]:
+    def _lifecycle_result(self, kind: str, name: str, operation_id: str) -> typing.Optional[Outcome]:
         state = self.state
-        pending = state.pending_pile_operation
-        if pending and pending["pile_name"] == name:
-            if pending.get("operation_id") != operation_id or pending["kind"] != kind.upper():
-                return Outcome(error=MockError(model.INTERNAL_ERROR, "mock: pile operation superseded"))
-            if not pending.get("error_reason"):
-                return None
-            what = ("Pile is added to the cluster, but its parts of storage groups can't be created"
-                    if kind == "add" else "Pile is being removed from the cluster, but its parts of storage groups can't be deleted")
-            return Outcome(error=MockError(
-                model.GENERIC_ERROR, "%s (this is retried until it succeeds): %s" % (
-                    what, pending["error_reason"])))
-        registered = name in state.registered_names(self.names)
-        stored = state.stored(self.names.index(name))
-        finished = (registered and stored != Stored.INACTIVE if kind == "add"
-                    else not registered or stored == Stored.INACTIVE)
-        if finished:
+        if state.completed_pile_operations.get(name) == operation_id:
             return Outcome(state=state.copy())
-        return None
+        pending = state.pending_pile_operation
+        if not pending or pending.get("operation_id") != operation_id:
+            return Outcome(error=MockError(model.INTERNAL_ERROR, "mock: pile operation superseded"))
+        if not pending.get("error_reason"):
+            return None
+        what = ("Pile is added to the cluster, but its parts of storage groups can't be created"
+                if kind == "add" else "Pile is being removed from the cluster, but its parts of storage groups can't be deleted")
+        return Outcome(error=MockError(
+            model.GENERIC_ERROR, "%s (this is retried until it succeeds): %s" % (
+                what, pending["error_reason"])))
 
     async def configure_topology(self, values: dict) -> Outcome:
         # Validate before enqueueing the proposal and repeat against the eventual snapshot.

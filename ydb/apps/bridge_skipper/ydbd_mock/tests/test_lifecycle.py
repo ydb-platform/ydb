@@ -62,6 +62,7 @@ class RegistryTest(unittest.TestCase):
         names = ["a"]
         legacy = model.initial_state(1).to_json()
         del legacy["conversion_id"]
+        del legacy["completed_pile_operations"]
         old = model.ClusterState.from_json(legacy)
         unbridged = lifecycle.configure(old, {"bridged": False}, names)
         converted = lifecycle.start(unbridged, "convert", "", names)
@@ -76,6 +77,7 @@ class RegistryTest(unittest.TestCase):
             detail = model.derive_metadata(replica.state)
             detail.pending_pile_operation = {"kind": "REMOVE", "pile_name": "pile2", "pile_index": 1,
                                              "operation_id": 1, "error_reason": "retrying"}
+            detail.completed_pile_operations["pile1"] = "earlier"
             self.assertTrue(replica.install(detail))
             loaded = Replica(2, path)
             self.assertTrue(loaded.load())
@@ -344,6 +346,41 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(add_error, result.issues[0].message)
                 else:
                     self.assertEqual(result.status, model.SUCCESS, result.issues)
+
+    async def test_isolated_replica_does_not_credit_replacement_add(self):
+        cluster = await self.make(piles=3, initial={"configured_piles": ["pile1", "pile2"]})
+        await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2", "pile3"]})
+        await self.gates(cluster, hold=["add"])
+        label = cluster.label("pile2")
+        gate = {"label": label, "method": "/Ydb.Bridge.V1.BridgeService/AddPile", "stage": "after_commit"}
+        await self.control(cluster, "/failpoints", gate, "pile2")
+        add = bridge.AddPileRequest(pile_name="pile3")
+        first = cluster.bridge(label).AddPile(add, timeout=10)
+        origin = cluster.inst("pile2")
+        try:
+            await wait_until(lambda: cluster.procs["pile2"].runtimes[0].failpoints_json()[0]["hits"] == 1)
+            await wait_until(lambda: cluster.inst("pile1").state.pending_pile_operation is not None)
+            origin.set_blocked([0, 2])
+            stub = cluster.bridge(cluster.label("pile1"))
+            req = bridge.UpdateClusterStateRequest()
+            req.updates.add(pile_name="pile2", state=model.PUB_DISCONNECTED)
+            self.assertEqual((await stub.UpdateClusterState(req, timeout=3)).operation.status, model.SUCCESS)
+            removed = await stub.RemovePile(bridge.RemovePileRequest(pile_name="pile3"), timeout=3)
+            self.assertEqual(removed.operation.status, model.SUCCESS, removed.operation.issues)
+            await self.control(cluster, "/followups", {"release": ["add"]})
+            second = await stub.AddPile(add, timeout=3)
+            self.assertEqual(second.operation.status, model.SUCCESS, second.operation.issues)
+            req.updates[0].state = model.PUB_NOT_SYNCHRONIZED
+            self.assertEqual((await stub.UpdateClusterState(req, timeout=3)).operation.status, model.SUCCESS)
+            # The origin skips the cancellation and sees only the replacement's final state.
+            self.assertEqual(origin.state.pending_pile_operation["kind"], "ADD")
+            origin.set_blocked([])
+            await origin._pull(0, why="reconnect")
+            await wait_until(lambda: origin.state.pending_pile_operation is None)
+            self.assertEqual(origin.state.stored(2), model.Stored.DISCONNECTED)
+        finally:
+            await self.control(cluster, "/failpoints", dict(gate, action="release"), "pile2")
+        self.assertEqual((await first).operation.status, model.INTERNAL_ERROR)
 
     async def test_remove_supersedes_unfinished_add(self):
         cluster = await self.make(initial={"configured_piles": ["pile1"]})

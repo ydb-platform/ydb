@@ -111,6 +111,8 @@ class ClusterState:
     pending_pile_operation: typing.Optional[dict] = None
     # A replica can miss the unbridged snapshot and pull only the next conversion.
     conversion_id: str = ""
+    # A lagging replica may miss both a cancellation and the start of a replacement.
+    completed_pile_operations: typing.Dict[str, str] = dataclasses.field(default_factory=dict)
 
     def copy(self) -> "ClusterState":
         return ClusterState(
@@ -128,6 +130,7 @@ class ClusterState:
             conversion_in_progress=self.conversion_in_progress,
             pending_pile_operation=copy.deepcopy(self.pending_pile_operation),
             conversion_id=self.conversion_id,
+            completed_pile_operations=dict(self.completed_pile_operations),
         )
 
     def to_json(self) -> dict:
@@ -146,6 +149,7 @@ class ClusterState:
             "conversion_in_progress": self.conversion_in_progress,
             "pending_pile_operation": copy.deepcopy(self.pending_pile_operation),
             "conversion_id": self.conversion_id,
+            "completed_pile_operations": dict(self.completed_pile_operations),
         }
 
     @staticmethod
@@ -165,6 +169,7 @@ class ClusterState:
             conversion_in_progress=bool(data.get("conversion_in_progress", False)),
             pending_pile_operation=copy.deepcopy(data.get("pending_pile_operation")),
             conversion_id=data.get("conversion_id", ""),
+            completed_pile_operations=dict(data.get("completed_pile_operations", {})),
         )
 
     def num_piles(self) -> int:

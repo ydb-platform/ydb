@@ -43,6 +43,7 @@ def configure(current, values, names, initial=False):
         new.sync = {}
         new.conversion_in_progress = False
         new.pending_pile_operation = None
+        new.completed_pile_operations.clear()
     else:
         registry = list(current.registry) if current.registry is not None else list(names)
         registry = [name if name in wanted else None for name in registry]
@@ -106,6 +107,6 @@ def start(current, kind, name, names):
            else model.derive_metadata(current))
     new.pending_pile_operation = {
         "pile_name": name, "pile_index": index, "kind": kind.upper(), "error_reason": "",
-        "operation_id": new.revision,
+        "operation_id": uuid.uuid4().hex,
     }
     return new

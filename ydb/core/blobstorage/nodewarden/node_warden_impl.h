@@ -766,9 +766,15 @@ namespace NKikimr::NStorage {
         // get encryption key for the group
         TEncryptionKey& GetGroupMainKey(ui32 groupId);
 
+<<<<<<< HEAD
         // process group information structure
         void ApplyGroupInfo(ui32 groupId, ui32 generation, const NKikimrBlobStorage::TGroupInfo *newGroup, bool fromController,
             bool fromResolver);
+=======
+        // Returns whether local syncers changed and their gauges need to be refreshed after the batch.
+        [[nodiscard]] bool ApplyGroupInfo(ui32 groupId, ui32 generation, const NKikimrBlobStorage::TGroupInfo *newGroup,
+            bool fromController, bool fromResolver, THashMap<TGroupId, bool> *pendingLayouts = nullptr);
+>>>>>>> 75ba3e1b942 (Avoid redundant group lookups when refreshing bridge read layouts (#63464))
 
         // issue GetGroup request to BSC/GroupResolver actor
         void RequestGroupConfig(ui32 groupId, TGroupRecord& group);

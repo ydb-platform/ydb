@@ -5,6 +5,7 @@
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/library/actors/core/actorsystem.h>
 #include <ydb/services/workload_manager/actors/workload_manager_state_actor.h>
+#include <ydb/services/workload_manager/common/service_id.h>
 #include <ydb/services/workload_manager/service/service.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -42,7 +43,7 @@ namespace NKikimr {
             UNIT_ASSERT(gateway.expired());
         }
 
-        Y_UNIT_TEST(RegistersBothServicesWithNodeIdAndUserPool) {
+        Y_UNIT_TEST(RegistersAllServicesWithNodeIdAndUserPool) {
             TFixture fixture;
             constexpr ui32 nodeId = 42;
             TAppData appData{1, 2, 7, 3, TMap<TString, ui32>{}, nullptr, nullptr, nullptr, nullptr};
@@ -51,7 +52,7 @@ namespace NKikimr {
             services.AddServiceInitializer(fixture.CreateInitializer(nodeId, &appData));
             NActors::TActorSystemSetup setup;
             services.InitializeServices(&setup, &appData);
-            UNIT_ASSERT_VALUES_EQUAL(setup.LocalServices.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(setup.LocalServices.size(), 3);
             THashSet<NActors::TActorId> ids;
             for (const auto& [id, command] : setup.LocalServices) {
                 UNIT_ASSERT(command.Actor);
@@ -60,6 +61,7 @@ namespace NKikimr {
                 UNIT_ASSERT(ids.insert(id).second);
             }
             UNIT_ASSERT(ids.contains(NWorkloadManager::MakeWorkloadManagerStateActorId(nodeId)));
+            UNIT_ASSERT(ids.contains(NWorkloadManager::MakeResourcePoolRegistryId(nodeId)));
             UNIT_ASSERT(ids.contains(NWorkloadManager::MakeServiceId(nodeId)));
         }
 

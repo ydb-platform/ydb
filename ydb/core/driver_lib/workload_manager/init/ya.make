@@ -11,6 +11,7 @@ PEERDIR(
     ydb/library/actors/core
     ydb/services/workload_manager
     ydb/services/workload_manager/actors
+    ydb/services/workload_manager/registry
     ydb/services/workload_manager/service
 )
 

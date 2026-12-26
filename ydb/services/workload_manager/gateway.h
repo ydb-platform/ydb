@@ -23,6 +23,24 @@ class IGateway {
 public:
     virtual ~IGateway() = default;
 
+    /// Track a resource pool by name in the local resource pool registry.
+    ///
+    /// Currently, WLM discovers resource pools lazily through user queries
+    /// and classifiers. Until automatic pool discovery is implemented,
+    /// background consumers must explicitly call TrackPool to ensure
+    /// their pools are registered with the local CPU scheduler.
+    ///
+    /// Call once per (databaseId, poolId) on each node. Repeated calls
+    /// are idempotent. The registry tracks the pool across deletion
+    /// and recreation, including recreation of a dedicated database at
+    /// the same path. A new serverless database requires its own TrackPool.
+    ///
+    /// Registration is asynchronous. GetReadQuery may return an empty
+    /// result until registration completes.
+    ///
+    /// TODO: Remove this method once automatic pool discovery is implemented.
+    virtual void TrackPool(const TString& databaseId, const TString& poolId) = 0;
+
     /// Creates a classifier for queries.
     /// Returns nullptr when:
     ///  - the workload manager has not published its state yet (still initializing),

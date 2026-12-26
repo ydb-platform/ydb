@@ -64,7 +64,7 @@ struct TCpuLimitFixture {
         Scheduler = std::make_shared<NScheduler::TComputeScheduler>(
             MakeIntrusive<NMonitoring::TDynamicCounters>(),
             NScheduler::TOptions{.MemoryEnabled = true});
-        Runtime.RegisterService(NWorkloadManager::MakeServiceId(Runtime.GetNodeId()), Runtime.AllocateEdgeActor());
+        Runtime.RegisterService(NWorkloadManager::MakeResourcePoolRegistryId(Runtime.GetNodeId()), Runtime.AllocateEdgeActor());
         Runtime.GetAppData().KqpComputeScheduler = Scheduler;
         const auto memoryController = Runtime.AllocateEdgeActor();
         Runtime.RegisterService(NMemory::MakeMemoryControllerId(), memoryController);
@@ -258,7 +258,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         runtime.GetAppData().KqpComputeScheduler = scheduler;
         const auto memory = runtime.AllocateEdgeActor();
         runtime.RegisterService(NMemory::MakeMemoryControllerId(), memory);
-        runtime.RegisterService(NWorkloadManager::MakeServiceId(runtime.GetNodeId()), runtime.AllocateEdgeActor());
+        runtime.RegisterService(NWorkloadManager::MakeResourcePoolRegistryId(runtime.GetNodeId()), runtime.AllocateEdgeActor());
         const auto service = runtime.Register(CreateKqpComputeSchedulerService(TDuration::Hours(1)));
         runtime.GrabEdgeEvent<NMemory::TEvConsumerRegister>(memory);
         const auto sender = runtime.AllocateEdgeActor();
@@ -317,6 +317,42 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         UNIT_ASSERT(add(2) == changed);
     }
 
+    Y_UNIT_TEST_TWIN(SchemeObservationDuringRemoval, ObservedBeforeConfirmation) {
+        TCpuLimitFixture f;
+        const auto wm = f.Runtime.GetLocalServiceId(NWorkloadManager::MakeResourcePoolRegistryId(f.Runtime.GetNodeId()));
+        auto expectSubscription = [&] {
+            auto ev = f.Runtime.GrabEdgeEvent<NWorkloadManager::TEvSubscribeOnPoolChanges>(wm, TDuration::Seconds(1));
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->PoolId, "pool");
+        };
+        auto remove = [&] {
+            f.Runtime.Send(new IEventHandle(f.Service, wm, new TEvUpdatePoolInfo("db", "pool", std::nullopt, std::nullopt)));
+        };
+        auto pool = [&] { return f.Scheduler->GetStaticTree()->GetDatabase("db")->GetPool("pool"); };
+
+        f.AddPool("pool", 50, -1);
+        expectSubscription();
+        remove();
+        expectSubscription();
+        if (!ObservedBeforeConfirmation) {
+            // An ordinary duplicate must not cancel a pending removal.
+            f.Runtime.Send(new IEventHandle(f.Service, f.Sender, new NScheduler::TEvAddPool("db", "pool")));
+            remove();
+            UNIT_ASSERT(!pool());
+        }
+
+        f.Runtime.Send(new IEventHandle(f.Service, f.Sender, new NScheduler::TEvAddPool("db", "pool")));
+        if (ObservedBeforeConfirmation) {
+            UNIT_ASSERT_VALUES_EQUAL(pool()->GetCpuLimit(), 4);
+        } else {
+            expectSubscription();
+        }
+        NResourcePool::TPoolSettings settings;
+        settings.TotalCpuLimitPercentPerNode = 25;
+        f.Runtime.Send(new IEventHandle(f.Service, wm, new TEvUpdatePoolInfo("db", "pool", settings, std::nullopt)));
+        UNIT_ASSERT_VALUES_EQUAL(pool()->GetCpuLimit(), 2);
+    }
+
     Y_UNIT_TEST_TWIN(QueryRegistersPoolAfterRemoval, DefaultPool) {
         TTestBasicRuntime runtime;
         runtime.Initialize(TAppPrepare().Unwrap());
@@ -325,7 +361,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
             NScheduler::TOptions{.MemoryEnabled = false});
         runtime.GetAppData().KqpComputeScheduler = scheduler;
         const auto wm = runtime.AllocateEdgeActor();
-        runtime.RegisterService(NWorkloadManager::MakeServiceId(runtime.GetNodeId()), wm);
+        runtime.RegisterService(NWorkloadManager::MakeResourcePoolRegistryId(runtime.GetNodeId()), wm);
         const auto service = runtime.Register(CreateKqpComputeSchedulerService(TDuration::Hours(1)));
         const auto sender = runtime.AllocateEdgeActor();
         const TString poolId = DefaultPool ? NResourcePool::DEFAULT_POOL_ID : "pool";
@@ -386,7 +422,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
             runtime.GetAppData().KqpComputeScheduler = scheduler;
             runtime.RegisterService(NMemory::MakeMemoryControllerId(), runtime.AllocateEdgeActor());
             runtime.RegisterService(MakeKqpRmServiceID(runtime.GetNodeId()), runtime.AllocateEdgeActor());
-            runtime.RegisterService(NWorkloadManager::MakeServiceId(runtime.GetNodeId()), runtime.AllocateEdgeActor());
+            runtime.RegisterService(NWorkloadManager::MakeResourcePoolRegistryId(runtime.GetNodeId()), runtime.AllocateEdgeActor());
             const auto service = runtime.Register(CreateKqpComputeSchedulerService(TDuration::Hours(1)));
             const auto sender = runtime.AllocateEdgeActor();
             NResourcePool::TPoolSettings settings;

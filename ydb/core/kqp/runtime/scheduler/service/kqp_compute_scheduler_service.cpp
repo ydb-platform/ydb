@@ -193,7 +193,7 @@ public:
             {"attrs", attrs});
 
         ApplyPoolConfig(databaseId, poolId, attrs);
-        Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
+        Send(NWorkloadManager::MakeResourcePoolRegistryId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
     }
 
     void Handle(TEvRemovePool::TPtr&) {
@@ -224,9 +224,9 @@ public:
                 {"attrs", attrs});
         } else if (poolIt != PoolSubscriptions.end()) {
             if (!poolIt->second.IsFirstRemoval) {
-                // The first removal - try to re-subscribe in case it's just the pool removal from cache.
+                // Re-subscribe to check whether the pool was recreated.
                 poolIt->second.IsFirstRemoval = true;
-                Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
+                Send(NWorkloadManager::MakeResourcePoolRegistryId(SelfId().NodeId()), new NWorkloadManager::TEvSubscribeOnPoolChanges(databaseId, poolId));
             } else {
                 // The second removal - the pool was really removed.
                 PoolSubscriptions.erase(poolIt);

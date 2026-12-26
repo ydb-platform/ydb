@@ -591,8 +591,14 @@ public:
         } else {
             AFL_ENSURE(record.HasContinuationToken());
             NKikimrTxDataShard::TReadContinuationToken continuationToken;
+<<<<<<< HEAD
             AFL_ENSURE(continuationToken.ParseFromString(record.GetContinuationToken()));
             AFL_ENSURE(!continuationToken.HasLastProcessedKey()); // can't read more than 1 row per range
+=======
+            YDB_LOG_ENSURE(continuationToken.ParseFromString(record.GetContinuationToken()));
+            // Before online UNIQUE index validation, a single key prefix can span multiple pages.
+            YDB_LOG_ENSURE(read.IsUniqueCheck || !continuationToken.HasLastProcessedKey());
+>>>>>>> 6c260bb0e9b (Fix INTERNAL_ERROR in Unique index (#64546))
 
             Settings.Counters->SentIteratorAcks->Inc();
             THolder<TEvDataShard::TEvReadAck> request(new TEvDataShard::TEvReadAck());

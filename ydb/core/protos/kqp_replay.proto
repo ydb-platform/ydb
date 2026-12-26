@@ -39,6 +39,16 @@ message TQueryReplay {
     }
     // Successful applications in execution order, including repeated firings.
     repeated TRuleFiring NewRboRuleFirings = 16;
+
+    // These optimizer inputs are separate from the table service configuration
+    // and the measured row counts and sizes in TableMetadata.
+    optional bool KqpEnableSpilling = 17;
+    message TTableOptimizerInputs {
+        repeated string PartitionedByColumns = 1;
+        optional double OverrideRows = 2;
+        optional double OverrideBytes = 3;
+    }
+    map<string, TTableOptimizerInputs> NewRboTableInputs = 18; // Full table path.
 }
 
 // New RBO only. Version the statistics encodings independently of the query.

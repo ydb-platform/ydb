@@ -1,11 +1,12 @@
 #include "replay.h"
 
-#include <ydb/core/protos/table_service_config.pb.h>
-
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/protobuf/json/json2proto.h>
 #include <library/cpp/string_utils/base64/base64.h>
+
+#include <google/protobuf/messagext.h>
+#include <google/protobuf/text_format.h>
 
 #include <util/string/escape.h>
 #include <util/string/strip.h>
@@ -24,7 +25,35 @@ NJson::TJsonValue ReadNested(const NJson::TJsonValue& value) {
     return value.IsString() ? ReadJson(value.GetStringSafe()) : value;
 }
 
-TQueryReplay FromLegacyJson(const NJson::TJsonValue& json) {
+void SetFlag(NProtoBuf::Message& config, TStringBuf assignment, TStringBuf option) {
+    TStringBuf path, value;
+    Y_ENSURE(assignment.TrySplit('=', path, value) && !path.empty(),
+        option << " expects Name=Value, got '" << assignment << "'");
+    auto* message = &config;
+    while (true) {
+        TStringBuf name, rest;
+        const bool nested = path.TrySplit('.', name, rest);
+        const auto* field = message->GetDescriptor()->FindFieldByName(TString(nested ? name : path));
+        Y_ENSURE(field, option << ": unknown field '" << assignment.Before('=') << "'");
+        Y_ENSURE(!field->is_repeated(), option << ": cannot override repeated field " << field->full_name());
+        if (nested) {
+            Y_ENSURE(field->message_type(), option << ": expected a message at " << field->full_name());
+            message = message->GetReflection()->MutableMessage(message, field);
+            path = rest;
+            continue;
+        }
+        Y_ENSURE(!field->message_type(), option << ": specify a scalar field under " << field->full_name());
+        if (field->cpp_type() == NProtoBuf::FieldDescriptor::CPPTYPE_STRING) {
+            message->GetReflection()->SetString(message, field, TString(value));
+        } else {
+            Y_ENSURE(NProtoBuf::TextFormat::ParseFieldValueFromString(TString(value), field, message),
+                option << ": invalid value for " << field->full_name() << ": '" << value << "'");
+        }
+        return;
+    }
+}
+
+TQueryReplay FromLegacyJson(const NJson::TJsonValue& json, const TReplayOverrides& overrides) {
     TQueryReplay replay;
     replay.SetFormatVersion(TQueryReplay::V2);
     replay.SetQueryId(json["query_id"].GetStringSafe());
@@ -70,6 +99,7 @@ TQueryReplay FromLegacyJson(const NJson::TJsonValue& json) {
             NProtobufJson::Json2Proto(table.GetStringRobust(), *proto);
         }
     }
+    overrides.ApplyTo(replay);
     return replay;
 }
 
@@ -79,9 +109,42 @@ bool HasMessage(const NYT::TNode& row) {
 
 } // namespace
 
-TQueryReplay DecodeMessage(TStringBuf data) {
+void TReplayOverrides::SetFeatureFlag(TStringBuf assignment) {
+    SetFlag(FeatureFlags, assignment, "--feature-flag");
+}
+
+void TReplayOverrides::SetTableServiceFlag(TStringBuf assignment) {
+    SetFlag(TableServiceConfig, assignment, "--table-service-flag");
+}
+
+void TReplayOverrides::ApplyTo(TQueryReplay& replay) const {
+    if (FeatureFlags.ByteSizeLong()) {
+        replay.MutableFeatureFlags()->MergeFrom(FeatureFlags);
+    }
+    if (TableServiceConfig.ByteSizeLong()) {
+        replay.MutableTableServiceConfig()->MergeFrom(TableServiceConfig);
+        // The test runner derives the KQP setting from the local spilling service.
+        // Only an explicit override of this field supersedes a captured per-query value.
+        const auto& local = TableServiceConfig.GetSpillingServiceConfig().GetLocalFileConfig();
+        if (local.HasEnable()) {
+            replay.SetKqpEnableSpilling(local.GetEnable());
+        }
+    }
+}
+
+void TReplayOverrides::Save(IOutputStream* out) const {
+    NProtoBuf::io::TProtoSerializer::Save(out, FeatureFlags);
+    NProtoBuf::io::TProtoSerializer::Save(out, TableServiceConfig);
+}
+
+void TReplayOverrides::Load(IInputStream* in) {
+    NProtoBuf::io::TProtoSerializer::Load(in, FeatureFlags);
+    NProtoBuf::io::TProtoSerializer::Load(in, TableServiceConfig);
+}
+
+TQueryReplay DecodeMessage(TStringBuf data, const TReplayOverrides& overrides) {
     if (StripString(data).StartsWith('{')) {
-        return FromLegacyJson(ReadJson(data));
+        return FromLegacyJson(ReadJson(data), overrides);
     }
 
     TQueryReplay replay;
@@ -92,6 +155,7 @@ TQueryReplay DecodeMessage(TStringBuf data) {
             Y_ENSURE(replay.HasQueryId() && replay.HasQueryText() && replay.HasQueryType()
                 && replay.HasQueryDatabase() && replay.HasQueryCluster() && replay.HasQueryPlan(),
                 "Incomplete v2 replay message");
+            overrides.ApplyTo(replay);
             if (replay.HasColumnStatistics() && replay.GetTableServiceConfig().GetEnableNewRBO()) {
                 const auto version = replay.GetColumnStatistics().GetFormatVersion();
                 Y_ENSURE(version == NKikimrKqp::TReplayColumnStatistics::V1,
@@ -103,9 +167,9 @@ TQueryReplay DecodeMessage(TStringBuf data) {
     }
 }
 
-TQueryReplay DecodeRow(const NYT::TNode& row) {
+TQueryReplay DecodeRow(const NYT::TNode& row, const TReplayOverrides& overrides) {
     if (HasMessage(row)) {
-        return DecodeMessage(row["replay_message"].AsString());
+        return DecodeMessage(row["replay_message"].AsString(), overrides);
     }
     NJson::TJsonValue json(NJson::JSON_MAP);
     for (const auto& [name, value] : row.AsMap()) {
@@ -113,7 +177,7 @@ TQueryReplay DecodeRow(const NYT::TNode& row) {
             json[name] = value.ConvertTo<TString>();
         }
     }
-    return FromLegacyJson(json);
+    return FromLegacyJson(json, overrides);
 }
 
 NYT::TNode MakeOutputRow(const NYT::TNode& source, const TQueryReplay& replay) {

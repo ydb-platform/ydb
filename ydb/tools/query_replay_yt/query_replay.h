@@ -1,5 +1,7 @@
 #pragma once
 
+#include "format/replay.h"
+
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/scheme/scheme_type_registry.h>
 #include <ydb/library/actors/core/actorsystem.h>
@@ -8,8 +10,6 @@
 #include <yql/essentials/core/services/mounts/yql_mounts.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
-
-#include <ydb/core/protos/kqp_replay.pb.h>
 
 using TReplayPtr = std::shared_ptr<const NKikimrKqp::TQueryReplay>;
 
@@ -21,6 +21,7 @@ struct TQueryReplayConfig {
     ui32 ActorSystemThreadsCount = 5;
     TVector<TString> UdfFiles;
     TString QueryFile;
+    NQueryReplay::TReplayOverrides Overrides;
     NActors::NLog::EPriority YqlLogLevel = NActors::NLog::EPriority::PRI_ERROR;
     bool Antlr4ParserIsAmbiguityError = false;
 

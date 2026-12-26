@@ -88,6 +88,7 @@ class TQueryReplayMapper
     ui32 ActorSystemThreadsCount = 5;
     NActors::NLog::EPriority YqlLogPriority = NActors::NLog::EPriority::PRI_ERROR;
     bool Antlr4ParserIsAmbiguityError = false;
+    NQueryReplay::TReplayOverrides Overrides;
     bool UdfLoadFailed = false;
 
 public:
@@ -128,14 +129,14 @@ public:
 
     TQueryReplayMapper() = default;
 
-    Y_SAVELOAD_JOB(UdfFiles, ActorSystemThreadsCount, YqlLogPriority, Antlr4ParserIsAmbiguityError);
+    Y_SAVELOAD_JOB(UdfFiles, ActorSystemThreadsCount, YqlLogPriority, Antlr4ParserIsAmbiguityError, Overrides);
 
-    TQueryReplayMapper(TVector<TString> udfFiles, ui32 actorSystemThreadsCount, bool antlr4ParserIsAmbiguityError,
-        NActors::NLog::EPriority yqlLogPriority = NActors::NLog::EPriority::PRI_ERROR)
-        : UdfFiles(udfFiles)
-        , ActorSystemThreadsCount(actorSystemThreadsCount)
-        , YqlLogPriority(yqlLogPriority)
-        , Antlr4ParserIsAmbiguityError(antlr4ParserIsAmbiguityError)
+    explicit TQueryReplayMapper(const TQueryReplayConfig& config)
+        : UdfFiles(config.UdfFiles)
+        , ActorSystemThreadsCount(config.ActorSystemThreadsCount)
+        , YqlLogPriority(config.YqlLogLevel)
+        , Antlr4ParserIsAmbiguityError(config.Antlr4ParserIsAmbiguityError)
+        , Overrides(config.Overrides)
     {}
 
     void Start(NYT::TTableWriter<NYT::TNode>*) override {
@@ -202,6 +203,7 @@ public:
         // The mapper compiles one row at a time. Reset even for legacy captures
         // so providers reading AppData cannot inherit flags from a previous row.
         AppData->InitFeatureFlags(replay->GetFeatureFlags());
+        AppData->EnableKqpSpilling = replay->GetKqpEnableSpilling();
         auto compileActorId = ActorSystem->Register(CreateQueryCompiler(ModuleResolverState, FunctionRegistry.Get(),
             HttpGateway, Antlr4ParserIsAmbiguityError));
         auto future = ActorSystem->Ask<TQueryReplayEvents::TEvCompileResponse>(
@@ -214,7 +216,7 @@ public:
             const auto& row = in->GetRow();
             TReplayPtr replay;
             try {
-                replay = std::make_shared<NKikimrKqp::TQueryReplay>(NQueryReplay::DecodeRow(row));
+                replay = std::make_shared<NKikimrKqp::TQueryReplay>(NQueryReplay::DecodeRow(row, Overrides));
             } catch (const std::exception& e) {
                 // A damaged record or an unsupported version must not fail the entire YT job.
                 NYT::TNode error;
@@ -298,13 +300,13 @@ int main(int argc, const char** argv) {
         TReplayPtr replay;
         try {
             replay = std::make_shared<NKikimrKqp::TQueryReplay>(
-                NQueryReplay::DecodeMessage(TFileInput(config.QueryFile).ReadAll()));
+                NQueryReplay::DecodeMessage(TFileInput(config.QueryFile).ReadAll(), config.Overrides));
         } catch (const std::exception& e) {
             Cerr << "Cannot read replay message: " << e.what() << Endl;
             return EXIT_FAILURE;
         }
 
-        auto fakeMapper = TQueryReplayMapper(config.UdfFiles, config.ActorSystemThreadsCount, config.Antlr4ParserIsAmbiguityError, config.YqlLogLevel);
+        TQueryReplayMapper fakeMapper(config);
         fakeMapper.Start(nullptr);
         Y_DEFER {
             fakeMapper.Finish(nullptr);
@@ -372,7 +374,7 @@ int main(int argc, const char** argv) {
         << ", dst-path=" << config.DstPath << Endl;
     const auto mapStart = TInstant::Now();
     try {
-        client->Map(spec, new TQueryReplayMapper(config.UdfFiles, config.ActorSystemThreadsCount, config.Antlr4ParserIsAmbiguityError, config.YqlLogLevel));
+        client->Map(spec, new TQueryReplayMapper(config));
     } catch (const std::exception& e) {
         Cerr << "Map operation failed after " << (TInstant::Now() - mapStart) << ": " << e.what() << Endl;
         return EXIT_FAILURE;

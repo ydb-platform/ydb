@@ -610,6 +610,7 @@ private:
         // Capture the effective optimizer choice after rollout and any fallback.
         *replay.MutableFeatureFlags() = Config->FeatureFlags;
         replay.MutableTableServiceConfig()->CopyFrom(*Config);
+        replay.SetKqpEnableSpilling(Config->SpillingEnabled());
         if (QueryId.QueryParameterTypes()) {
             for (const auto& [name, type] : *QueryId.QueryParameterTypes()) {
                 (*replay.MutableQueryParameterTypes())[name] = type;

@@ -63,6 +63,32 @@ THashMap<TString, THashMap<TString, TVector<TString>>> TakeNotRequested(
     return notRequested;
 }
 
+void SaveTableInputs(NOpt::TKqpOptimizeContext& ctx, NKikimrKqp::TQueryReplay& replay) {
+    // Only include overrides for tables used by this compilation. The cluster
+    // setting can contain statistics for unrelated databases.
+    const auto overrides = ctx.GetOverrideStatistics();
+    for (const auto& [key, table] : ctx.Tables->GetTables()) {
+        if (!table.Metadata) {
+            continue;
+        }
+        const auto& path = key.second;
+        const auto& columns = table.Metadata->PartitionedByColumns;
+        if (!columns.empty()) {
+            auto& out = (*replay.MutableNewRboTableInputs())[path];
+            out.MutablePartitionedByColumns()->Assign(columns.begin(), columns.end());
+        }
+        if (overrides && overrides->Has(path)) {
+            const auto& stats = (*overrides)[path];
+            if (stats.Has("n_rows")) {
+                (*replay.MutableNewRboTableInputs())[path].SetOverrideRows(stats["n_rows"].GetDoubleSafe());
+            }
+            if (stats.Has("byte_size")) {
+                (*replay.MutableNewRboTableInputs())[path].SetOverrideBytes(stats["byte_size"].GetDoubleSafe());
+            }
+        }
+    }
+}
+
 NJson::TJsonValue MakeNewRBOOptimizerStats(const NOpt::TKqpOptimizeContext& kqpCtx) {
     const auto& cboStats = kqpCtx.CBOStats;
 
@@ -403,6 +429,12 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::RequestStatisticsAndContinue(T
                                                                                TExprContext& ctx) {
     if (const auto& replay = KqpCtx.Config->ReplayInput) {
         if (replay->HasColumnStatistics() && IsSuitableToRequestStatistics()) {
+            if (KqpCtx.Config->ReplayOutput) {
+                CollectTablesAndColumnsNames(ctx);
+                TakeNotRequested(CMColumnsByTableName, RequestedCMColumns);
+                TakeNotRequested(HistColumnsByTableName, RequestedHistColumns);
+                TakeNotRequested(SimpleColumnsByTableName, RequestedSimpleColumns);
+            }
             RestoreReplayStatistics(replay->GetColumnStatistics(), TypeCtx);
         }
     } else if (IsSuitableToRequestStatistics()) {
@@ -853,6 +885,9 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     Y_ENSURE(!Roots.empty(), "NEW RBO OpRoot is not initialized.");
     TRBOContext rboCtx(KqpCtx, ctx, TypeCtx, *RBOTypeAnnTransformer.Get(), FuncRegistry);
     TRBOTraceOutput traceOutput(rboCtx);
+    if (const auto& replay = KqpCtx.Config->ReplayOutput) {
+        SaveTableInputs(KqpCtx, *replay);
+    }
     if (const auto& replay = KqpCtx.Config->ReplayOutput; replay && IsSuitableToRequestStatistics()) {
         auto* stats = replay->MutableColumnStatistics();
         stats->Clear();

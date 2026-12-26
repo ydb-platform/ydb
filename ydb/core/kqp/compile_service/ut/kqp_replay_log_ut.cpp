@@ -168,6 +168,12 @@ Y_UNIT_TEST_SUITE(KqpReplayLog) {
         service.SetQueryReplayVersion(NKikimrConfig::TTableServiceConfig::V2);
         service.SetEnableNewRBO(NewRbo);
         DisableRowTableDmlFallbacks(service);
+        auto& spilling = settings.KqpSettings.emplace_back();
+        spilling.SetName("_KqpEnableSpilling");
+        spilling.SetValue("true");
+        auto& overrides = settings.KqpSettings.emplace_back();
+        overrides.SetName("OptOverrideStatistics");
+        overrides.SetValue(R"({"/Root/t":{"n_rows":123,"byte_size":4567},"/Root/unrelated":{"n_rows":9}})");
 
         const TString sql = "SELECT id FROM t WHERE a = 1 AND b = 2 ORDER BY id LIMIT 2";
         {
@@ -192,8 +198,13 @@ Y_UNIT_TEST_SUITE(KqpReplayLog) {
             UNIT_ASSERT(replay.HasTableServiceConfig());
             UNIT_ASSERT_VALUES_EQUAL(replay.GetTableServiceConfig().GetEnableNewRBO(), NewRbo);
             UNIT_ASSERT(!replay.GetTableServiceConfig().GetEnableFallbackOnRowTables());
+            UNIT_ASSERT(replay.GetKqpEnableSpilling());
             UNIT_ASSERT_VALUES_EQUAL(replay.HasColumnStatistics(), NewRbo);
             if (NewRbo) {
+                UNIT_ASSERT_VALUES_EQUAL(replay.GetNewRboTableInputs().size(), 1);
+                const auto& inputs = replay.GetNewRboTableInputs().at("/Root/t");
+                UNIT_ASSERT_VALUES_EQUAL(inputs.GetOverrideRows(), 123);
+                UNIT_ASSERT_VALUES_EQUAL(inputs.GetOverrideBytes(), 4567);
                 UNIT_ASSERT(AnyOf(replay.GetNewRboRuleFirings(), [](const auto& firing) {
                     return firing.GetStageName() == "Logical rewrites II"
                         && firing.GetRuleName() == "Push limit into sort operator";

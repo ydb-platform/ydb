@@ -56,6 +56,9 @@ Parameters:
   statistics guard. Baselines are separated by scale and storage type.
 - `JOIN_ORDER_QUERIES`: comma-separated query IDs; explicit selection also allows
   running the otherwise excluded queries.
+- `CAPTURE_TPCH_REPLAY=true` enables V2 captures for the TPC-H join-order tests.
+  Each `testing_out_stuff/<query_id>.pb` can be passed to `query_replay_yt --query`.
+  The first SQL comment identifies the storage type, scale and query number.
 - `CANONIZE_JOIN_ORDER_TESTS=true`: write baselines for successfully explained
   queries. Normal runs compare against existing baselines and fail if one is missing.
 

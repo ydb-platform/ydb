@@ -225,11 +225,37 @@ private:
             Config->_KqpTablePathPrefix = ReplayDetails->GetQueryDatabase();
         }
         Config->ReplayInput = ReplayDetails;
+        if (GetEnv("QR_VERIFY")) {
+            Config->ReplayOutput = std::make_shared<NKikimrKqp::TQueryReplay>();
+        }
         if (ReplayDetails->HasFeatureFlags()) {
             Config->FeatureFlags = ReplayDetails->GetFeatureFlags();
+            if (Query->Settings().QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY
+                || Query->Settings().QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY) {
+                Config->_KqpYqlConstraintsTransformerEnabled = Config->FeatureFlags.GetEnableKqpConstraintsTransformer();
+            }
         }
         if (ReplayDetails->HasTableServiceConfig()) {
             Config->ApplyServiceConfig(ReplayDetails->GetTableServiceConfig());
+        }
+        if (ReplayDetails->HasKqpEnableSpilling()) {
+            Config->_KqpEnableSpilling = ReplayDetails->GetKqpEnableSpilling();
+        }
+        NJson::TJsonValue overrides;
+        for (const auto& [path, inputs] : ReplayDetails->GetNewRboTableInputs()) {
+            if (const auto* table = TableMetadata->FindPtr(path)) {
+                const auto& columns = inputs.GetPartitionedByColumns();
+                (*table)->PartitionedByColumns.assign(columns.begin(), columns.end());
+            }
+            if (inputs.HasOverrideRows()) {
+                overrides[path]["n_rows"] = inputs.GetOverrideRows();
+            }
+            if (inputs.HasOverrideBytes()) {
+                overrides[path]["byte_size"] = inputs.GetOverrideBytes();
+            }
+        }
+        if (overrides.IsMap()) {
+            Config->OptOverrideStatistics = NJson::WriteJson(overrides);
         }
         if (Antlr4ParserIsAmbiguityError) {
             Config->SetAntlr4ParserIsAmbiguityError(true);
@@ -593,6 +619,15 @@ private:
         } else {
             Y_ENSURE(queryPlan);
             ev->Plan = *queryPlan;
+            if (Config->ReplayOutput) {
+                Config->ReplayOutput->SetQueryPlan(*queryPlan);
+                *Config->ReplayOutput->MutableFeatureFlags() = Config->FeatureFlags;
+                Config->ReplayOutput->MutableTableServiceConfig()->CopyFrom(*Config);
+                Config->ReplayOutput->SetKqpEnableSpilling(Config->SpillingEnabled());
+                TFileOutput out(GetEnv("QR_VERIFY"));
+                out.Write(Config->ReplayOutput->SerializeAsString());
+                out.Finish();
+            }
             std::tie(ev->Status, ev->Message) = CheckQueryPlan(ev, ExtractQueryPlan(*queryPlan), query);
         }
 

@@ -391,6 +391,7 @@ static TOperatorDescription DescribeOperator(const NJson::TJsonValue& subNode, c
 
         if (name == "TablePointLookup" || name == "TableRangeScan") {
             builder << ": ";
+            description.ReadRangesOffset = builder.size();
             auto* readRangesNode = subNode.GetValueByPath("ReadRanges");
             if (!readRangesNode) {
                 readRangesNode = subNode.GetValueByPath("ReadRange");
@@ -576,6 +577,9 @@ void TPlan::LoadOperators(const std::shared_ptr<TStage>& stage, const NJson::TJs
             prevFilter = "";
 
             auto description = DescribeOperator(subNode, name, prevFilter);
+            if (stage->CsScanStats.IsDefined() && description.ReadRangesOffset) {
+                stage->ReadRanges = description.Info.substr(description.ReadRangesOffset);
+            }
 
             auto inputs = LoadOperatorInputs(subNode, operatorsArray);
 
@@ -1018,6 +1022,9 @@ void TPlan::LoadStage(std::shared_ptr<TStage> stage, const NJson::TJsonValue& no
 
     if (!stage->StatsNode) {
         stage->StatsNode = node.GetValueByPath("Stats");
+        if (const auto* stats = node.GetValueByPath("Stats.CsScanStats"); stats && !(*stats)["Metasteps"].GetArray().empty()) {
+            stage->CsScanStats = *stats;
+        }
     }
 
     std::vector<TOperatorInfo> externalOperators;

@@ -56,6 +56,7 @@ public:
 struct TOperatorDescription {
     TString Info;
     TString OperatorType;
+    size_t ReadRangesOffset = 0;
     bool External = false;
 };
 
@@ -141,6 +142,8 @@ public:
     ui32 FinishedTasks = 0;
     std::vector<TStageNodeTasks> Nodes; // sorted by NodeId; empty for plans without per-node stats
     const NJson::TJsonValue* StatsNode = nullptr;
+    NJson::TJsonValue CsScanStats;
+    TString ReadRanges;
     ui64 MinTime = 0;
     ui64 MaxTime = 0;
     ui64 UpdateTime = 0;

@@ -41,6 +41,7 @@ PEERDIR(
     ydb/core/kqp/gateway/local_rpc
     ydb/core/kqp/predictor
     ydb/core/kqp/query_compiler
+    ydb/core/kqp/query_plan
     ydb/core/kqp/rm_service
     ydb/core/kqp/runtime/scheduler
     ydb/core/kqp/topics
@@ -48,6 +49,7 @@ PEERDIR(
     ydb/core/protos
     ydb/core/scheme/mkql
     ydb/core/sys_view/common
+    ydb/core/tx/columnshard/common
     ydb/core/tx/long_tx_service/public
     ydb/core/tx/replication/checksum
     ydb/core/ydb_convert

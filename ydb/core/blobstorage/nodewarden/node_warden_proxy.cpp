@@ -50,6 +50,7 @@ TActorId TNodeWarden::StartLocalProxy(ui32 groupId, bool privateOnly) {
                 ADD_CONTROLS_FOR_DEVICE_TYPES(SlowDiskThreshold),
                 ADD_CONTROLS_FOR_DEVICE_TYPES(PredictedDelayMultiplier),
                 ADD_CONTROLS_FOR_DEVICE_TYPES(MaxNumOfSlowDisks),
+                .EnableStickyGetAcceleration = EnableStickyGetAcceleration,
             }
         };
     };

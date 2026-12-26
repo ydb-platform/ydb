@@ -11,6 +11,9 @@ TControlWrapper PredictedDelayMultiplierDefaultControl =
 TControlWrapper MaxNumOfSlowDisksDefaultControl =
         TControlWrapper(DefaultMaxNumOfSlowDisks, 1, 2);
 
+TControlWrapper EnableStickyGetAccelerationDefaultControl =
+        TControlWrapper(DefaultEnableStickyGetAcceleration, false, true);
+
 TControlWrapper LongRequestThresholdDefaultControl =
         TControlWrapper(DefaultLongRequestThreshold.MilliSeconds(), 1, 1'000'000);
 

@@ -11,7 +11,6 @@ SRCS(
     create_queue.cpp
     create_topic_tx.cpp
     create_user.cpp
-    deferred_create_topic.cpp
     delete_message.cpp
     delete_queue.cpp
     delete_user.cpp
@@ -34,7 +33,6 @@ SRCS(
     node_tracker.cpp
     proxy_actor.cpp
     purge_queue.cpp
-    queue_leader.cpp
     receive_message.cpp
     schema.cpp
     sha256.cpp

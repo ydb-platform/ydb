@@ -98,10 +98,11 @@ def validate_update(
 
     requested = {name_to_index[name]: state for name, state in updates}
 
-    # 6. Updates to a suspended pile are prohibited, whatever the requested state is.
-    for name, _ in updates:
+    # 6. Suspended piles may only be failed over or rejoined.
+    for name, state in updates:
         index = name_to_index[name]
-        if current.stored(index) == Stored.SUSPENDED:
+        if current.stored(index) == Stored.SUSPENDED and state not in (
+                model.PUB_DISCONNECTED, model.PUB_NOT_SYNCHRONIZED):
             return _fail(model.BAD_REQUEST, "cannot update suspended pile: %d" % display_id(index))
         if current.stored(index) == Stored.INACTIVE:
             return _fail(model.BAD_REQUEST, "pile is not added to the cluster: %s" % name)
@@ -164,9 +165,10 @@ def validate_update(
     if new_per_pile[final_promoted] != Stored.SYNCHRONIZED:
         return _fail(model.INTERNAL_ERROR, "Incorrect promoted pile state")
 
-    # 14. Distconf: each changed transition, in pile order. The first bad one wins.
+    # 14. Distconf reports the first invalid transition in registry order.
     num_different = 0
-    for i in range(current.num_piles()):
+    for name in configured:
+        i = name_to_index[name]
         cur = current.stored(i)
         new = new_per_pile[i]
         if cur == new:
@@ -177,11 +179,13 @@ def validate_update(
             return _fail(model.INTERNAL_ERROR,
                          "Pile '%s' is being %s the cluster, its state can't be changed until BSC finishes" % (
                              pile_names[i], "added to" if pending["kind"] == "ADD" else "removed from"))
-        if cur == Stored.HOT_STANDBY and new == Stored.SUSPENDED:
-            return _fail(model.INTERNAL_ERROR,
-                         "Pile '%s' is HOT_STANDBY, only SYNCHRONIZED pile can be suspended; "
-                         "switch it to DISCONNECTED instead" % pile_names[i])
-        if new in (Stored.DISCONNECTED, Stored.SUSPENDED, Stored.HOT_STANDBY):
+        if new in (Stored.DISCONNECTED, Stored.HOT_STANDBY):
+            continue
+        if new == Stored.SUSPENDED:
+            if cur != Stored.SYNCHRONIZED:
+                return _fail(model.INTERNAL_ERROR,
+                             "Pile '%s' is %s, only SYNCHRONIZED pile can be suspended; "
+                             "switch it to DISCONNECTED instead" % (pile_names[i], cur.name))
             continue
         if new == Stored.SYNCHRONIZED:
             return _fail(model.INTERNAL_ERROR, "Can't switch to SYNCHRONIZED directly")
@@ -207,4 +211,14 @@ def validate_update(
         promoted=final_promoted,
         quorum_piles=list(quorum_piles),
     )
+    # An explicit disconnect marks the pile unsynced again, unlike NotifyBridgeSuspended.
+    for index, state in requested.items():
+        if current.stored(index) == Stored.SUSPENDED and state == model.PUB_DISCONNECTED:
+            new_state.sync[index] = new_state.generation
+    # BSC may still report progress from a source that no longer receives writes.
+    if any(current.stored(i) == Stored.SYNCHRONIZED and new_per_pile[i] in (Stored.DISCONNECTED, Stored.SUSPENDED)
+           for i in range(current.num_piles())):
+        for i, state in enumerate(new_per_pile):
+            if state in (Stored.NOT_SYNCHRONIZED_1, Stored.NOT_SYNCHRONIZED_2):
+                new_state.sync[i] = new_state.generation
     return Validation(state=new_state)

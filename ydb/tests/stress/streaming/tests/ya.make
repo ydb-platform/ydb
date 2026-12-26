@@ -16,6 +16,7 @@ TEST_SRCS(
     test_exactly_once.py
     test_read_from.py
     test_streamlookup.py
+    test_text_change.py
     test_workload.py
 )
 

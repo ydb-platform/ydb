@@ -1,16 +1,11 @@
-#!/usr/bin/env python3
 """Unit tests for the runner-capacity snapshot. No Cloud or YDB calls."""
 
 from __future__ import annotations
 
 import os
-import sys
 import unittest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from unittest import mock
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "analytics"))
 
 from collector.schema import TTL_MINUTES
 from github_actions.export_runner_capacity import (
@@ -290,11 +285,13 @@ class SnapshotRowsTest(unittest.TestCase):
         pairs = [
             (
                 {"id": 1, "name": "PR-check", "html_url": "https://github.com/ydb-platform/ydb/actions/runs/1"},
-                {"id": 11, "status": "queued", "name": "Build and test release-asan", "labels": ["build-preset-release-asan"], "created_at": old, "html_url": "https://github.com/ydb-platform/ydb/actions/runs/1/job/11"},
+                {"id": 11, "status": "queued", "name": "Build and test release-asan", "labels": ["build-preset-release-asan"],
+                 "created_at": old, "html_url": "https://github.com/ydb-platform/ydb/actions/runs/1/job/11"},
             ),
             (
                 {"id": 2, "name": "PR-check", "html_url": "https://github.com/ydb-platform/ydb/actions/runs/2"},
-                {"id": 22, "status": "queued", "name": "Build and test relwithdebinfo", "labels": ["build-preset-relwithdebinfo"], "created_at": old, "html_url": "https://github.com/ydb-platform/ydb/actions/runs/2/job/22"},
+                {"id": 22, "status": "queued", "name": "Build and test relwithdebinfo", "labels": ["build-preset-relwithdebinfo"],
+                 "created_at": old, "html_url": "https://github.com/ydb-platform/ydb/actions/runs/2/job/22"},
             ),
         ]
         label_specs = {
@@ -574,7 +571,3 @@ class CloudApiTest(unittest.TestCase):
         }, True)
         runner = next(row for row in rows if row["kind"] == "runner")
         self.assertEqual(runner["created_at"], datetime(2026, 10, 2, 14, 23, 23, tzinfo=timezone.utc))
-
-
-if __name__ == "__main__":
-    unittest.main()

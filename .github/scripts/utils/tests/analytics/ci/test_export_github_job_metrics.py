@@ -1,18 +1,11 @@
-#!/usr/bin/env python3
 """Unit tests for GitHub job-metrics collector helpers."""
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "analytics"))
-
 import os
 import unittest
-from unittest.mock import MagicMock, patch
-
 from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock, patch
 
 from github_actions import ci_metrics
 from github_actions import export_github_job_metrics
@@ -1098,7 +1091,3 @@ class MergedStateWriteTest(unittest.TestCase):
         ) as save:
             self.assertTrue(state.save_open_runs_merged(pending, baseline))
         self.assertEqual(save.call_args[0][0], [(2, 1), (3, 1)])
-
-
-if __name__ == "__main__":
-    unittest.main()

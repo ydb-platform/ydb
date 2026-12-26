@@ -39,7 +39,7 @@ class Replica:
 
     # ----- persistence -----
 
-    def load(self) -> bool:
+    def load(self, inventory: typing.Optional[typing.Sequence[str]] = None) -> bool:
         """Load the persisted replica. Returns False and keeps the initial snapshot when there is no file.
 
         A file that exists but cannot be used raises ReplicaError: bootstrapping over it would make the
@@ -51,16 +51,19 @@ class Replica:
             with open(self.path) as f:
                 data = json.load(f)
             state = ClusterState.from_json(data["state"])
-            state.validate(self.num_piles)
+            state.validate(self.num_piles, inventory)
             max_generation = int(data.get("max_generation", state.generation))
             if max_generation < state.generation:
                 raise ValueError("maximum generation is below the replica generation")
+            detached = data.get("detached", False)
+            if not isinstance(detached, bool):
+                raise ValueError("detached must be a boolean")
         except (OSError, ValueError, KeyError, TypeError) as e:
             raise ReplicaError("cannot use the replica file %s (%s: %s); fix or remove it" % (
                 self.path, type(e).__name__, e))
         self.state = state
         self.max_generation = max_generation
-        self.detached = bool(data.get("detached", False))
+        self.detached = detached
         return True
 
     def save(

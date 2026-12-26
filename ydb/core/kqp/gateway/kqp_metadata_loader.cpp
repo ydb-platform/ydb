@@ -917,6 +917,13 @@ NThreading::TFuture<TTableMetadataResult> TKqpTableMetadataLoader::LoadIndexMeta
                 for (const auto& _ : result.Metadata->Indexes[i].GetImplTables()) {
                     YQL_ENSURE(it != children.end());
                     auto value = it++->ExtractValue();
+                    // The index can disappear after loading the base table metadata.
+                    if (value.Success() && !value.Metadata->DoesExist) {
+                        value.AddIssue(YqlIssue({}, TIssuesIds::KIKIMR_SCHEME_MISMATCH,
+                            TStringBuilder() << "Index implementation table disappeared during metadata loading: "
+                                << value.Metadata->Name));
+                        value.SetStatus(TIssuesIds::KIKIMR_SCHEME_MISMATCH);
+                    }
                     result.AddIssues(value.Issues());
                     if (loadOk && (loadOk = value.Success())) {
                         UpdateMetadataIfSuccess(&result.Metadata->ImplTables[i], value);

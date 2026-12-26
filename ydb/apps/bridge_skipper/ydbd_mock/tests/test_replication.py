@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest import mock
 
-from ydb.apps.bridge_skipper.ydbd_mock.lib import model
+from ydb.apps.bridge_skipper.ydbd_mock.lib import model, peers
 from ydb.apps.bridge_skipper.ydbd_mock.lib.cluster import PileInstance
 from ydb.apps.bridge_skipper.ydbd_mock.lib.model import Stored
 from ydb.apps.bridge_skipper.ydbd_mock.lib.peers import InMemoryNetwork, PeerError
@@ -106,36 +106,76 @@ class ReplicationCase(unittest.IsolatedAsyncioTestCase):
         await h.start()
         return h
 
+    def assertPublicState(self, by_generation, generation, vector):
+        """Metadata revisions may differ, but public pile roles belong to the generation."""
+        expected = by_generation.setdefault(generation, vector)
+        self.assertEqual(vector, expected, "conflicting public states at generation %d" % generation)
+
     def assertCommitsAreConsistent(self, h):
-        """Every install at one generation, by any route (commit, push, pull), has the same content."""
+        """Every install at one version, by any route (commit, push, pull), has the same content."""
         by_generation = {}
+        by_version = {}
         for inst in h.instances:
             seen = []
             for e in inst.events.query(kind="commit"):
                 if e["kind"] != "commit":
                     continue
-                seen.append(e["generation"])
-                by_generation.setdefault(e["generation"], set()).add(
+                self.assertPublicState(by_generation, e["generation"], e["after"])
+                version = (e["generation"], e["revision"])
+                seen.append(version)
+                by_version.setdefault(version, set()).add(
                     (tuple(sorted(e["after"].items())), tuple(e["stored"])))
-            self.assertEqual(seen, sorted(seen), "generations on %s went backwards: %s" % (inst.name, seen))
+            self.assertEqual(seen, sorted(seen), "versions on %s went backwards: %s" % (inst.name, seen))
             self.assertEqual(len(seen), len(set(seen)), "duplicate commit on %s: %s" % (inst.name, seen))
-        for generation, variants in by_generation.items():
-            self.assertEqual(len(variants), 1, "two different commits at generation %d: %s" % (generation, variants))
+        for version, variants in by_version.items():
+            self.assertEqual(len(variants), 1, "two different commits at version %s: %s" % (version, variants))
         self.assertReplicasAgree(h)
 
     def assertReplicasAgree(self, h):
-        """Two live replicas at the same generation hold the same snapshot (no split brain)."""
+        """Two live replicas at the same version hold the same snapshot (no split brain)."""
         by_generation = {}
+        by_version = {}
         for inst in h.live():
-            by_generation.setdefault(inst.state.generation, []).append(inst)
-        for generation, group in by_generation.items():
+            self.assertPublicState(by_generation, inst.state.generation, inst.vector())
+            by_version.setdefault(inst.state.version, []).append(inst)
+        for version, group in by_version.items():
             first = group[0].state.to_json()
             for inst in group[1:]:
                 self.assertEqual(
                     inst.state.to_json(), first,
-                    "split brain at generation %d: %s has %s, %s has %s" % (
-                        generation, group[0].name, group[0].state.describe(group[0].names),
+                    "split brain at version %s: %s has %s, %s has %s" % (
+                        version, group[0].name, group[0].state.describe(group[0].names),
                         inst.name, inst.state.describe(inst.names)))
+
+
+class ReplicationConsistencyTest(ReplicationCase):
+    async def test_metadata_commits_at_the_same_generation(self):
+        h = await self.make(2)
+        first, second = h.instances
+        for _ in range(2):
+            snapshot = model.derive_metadata(first.state)
+            self.assertTrue(first._install(snapshot, cause="metadata", origin=first.name, via="commit"))
+            self.assertReplicasAgree(h)
+            self.assertTrue(second._install(snapshot, cause="metadata", origin=first.name, via="push"))
+        self.assertCommitsAreConsistent(h)
+
+    async def test_conflicting_primaries_at_different_revisions(self):
+        h = await self.make(2)
+        first, second = h.instances
+        metadata = model.derive_metadata(first.state)
+        self.assertTrue(first._install(metadata, cause="metadata", origin=first.name, via="commit"))
+        left = model.derive(first.state, updates={1: D})
+        right = model.derive(second.state, updates={0: D}, primary=1)
+        self.assertTrue(first._install(left, cause="admin", origin=first.name, via="commit"))
+        self.assertTrue(second._install(right, cause="admin", origin=second.name, via="commit"))
+        with self.assertRaisesRegex(AssertionError, "conflicting public states at generation 2"):
+            self.assertReplicasAgree(h)
+
+        # Convergence must not hide the conflict in the commit history.
+        self.assertTrue(second._install(left, cause="admin", origin=first.name, via="push"))
+        self.assertReplicasAgree(h)
+        with self.assertRaisesRegex(AssertionError, "conflicting public states at generation 2"):
+            self.assertCommitsAreConsistent(h)
 
 
 class AdminCommitTest(ReplicationCase):
@@ -534,7 +574,107 @@ class PrepareSlotTest(ReplicationCase):
         self.assertFalse(outcome.ok)
 
 
+class HeartbeatOrderTest(unittest.IsolatedAsyncioTestCase):
+    async def test_pre_reset_ping_cannot_repopulate_peer_state(self):
+        inst = PileInstance(Topology(["a", "b"], 3), 0, InMemoryNetwork())
+
+        async def ping(peer, op, payload):
+            inst.reset_local(2)
+            return {"generation": 1, "ready": False}
+
+        with mock.patch.object(inst, "_call", ping):
+            await inst.heartbeat_once()
+        self.assertNotIn(1, inst.reach.last_ok)
+        self.assertNotIn(1, inst._peer_versions)
+
+    async def test_older_heartbeat_reply_cannot_overwrite_a_newer_observation(self):
+        inst = PileInstance(Topology(["a", "b"], 3), 0, InMemoryNetwork())
+
+        async def delayed_ping(peer, op, payload):
+            # Finish another round while the first reply is still in flight.
+            with mock.patch.object(inst, "_call", return_value={"generation": 2, "ready": True}):
+                await inst.heartbeat_once()
+            return {"generation": 1, "ready": False}
+
+        with mock.patch.object(inst, "_call", delayed_ping):
+            await inst.heartbeat_once()
+        self.assertTrue(inst.connected(1))
+        self.assertEqual(inst._peer_versions[1], (2, 0))
+
+    async def test_newer_round_supersedes_only_peers_that_replied(self):
+        inst = PileInstance(Topology(["a", "b", "c"], 3), 0, InMemoryNetwork())
+
+        async def newer_ping(peer, op, payload):
+            if peer == 2:
+                raise PeerError("unreachable")
+            return {"generation": 2, "ready": True}
+
+        async def older_ping(peer, op, payload):
+            if peer == 2:
+                with mock.patch.object(inst, "_call", newer_ping):
+                    await inst.heartbeat_once()
+            return {"generation": 1, "ready": True}
+
+        with mock.patch.object(inst, "_call", older_ping):
+            await inst.heartbeat_once()
+        self.assertEqual(inst._peer_versions, {1: (2, 0), 2: (1, 0)})
+        self.assertTrue(inst.connected(2))
+
+
 class LinkTest(ReplicationCase):
+    def during_delay(self, callback):
+        # Interleave the fault with delivery without changing the heartbeat timers.
+        return mock.patch.object(peers, "asyncio", wraps=asyncio, sleep=callback, TimeoutError=asyncio.TimeoutError)
+
+    async def test_delayed_ping_rechecks_destination_and_link(self):
+        for fault in ("kill", "replace", "cut"):
+            with self.subTest(fault=fault):
+                net = InMemoryNetwork()
+                target = mock.AsyncMock()
+                target.handle_peer.return_value = {"generation": 1}
+                replacement = mock.AsyncMock()
+                replacement.handle_peer.return_value = {"generation": 2}
+                net.delays[0, 1] = 1.0
+                net.register(1, target)
+
+                async def disrupt_link(delay, fault=fault):
+                    if fault == "cut":
+                        net.cut_both(0, 1)
+                    else:
+                        net.kill(1)
+                        if fault == "replace":
+                            net.register(1, replacement)
+
+                with self.during_delay(disrupt_link):
+                    with self.assertRaisesRegex(PeerError, "unreachable"):
+                        await net.call(0, 1, "ping", {}, timeout=5)
+                target.handle_peer.assert_not_awaited()
+                replacement.handle_peer.assert_not_awaited()
+                if fault == "replace":
+                    net.heal()
+                    reply = await net.call(0, 1, "ping", {}, timeout=5)
+                    self.assertEqual(reply["generation"], 2)
+
+    async def test_delayed_push_cannot_overwrite_a_restarted_replica(self):
+        h = await self.make(2, persist=True)
+        await h.kill(0)  # Keep background heartbeats off the delayed link.
+        stale = model.derive(h.instances[1].state)
+        current = model.derive(stale)
+        h.net.delays[0, 1] = 1.0
+
+        async def restart_during_delay(delay):
+            await h.kill(1)
+            receiver = await h.restart(1)
+            reply = await receiver.handle_peer("push", 0, {"snapshot": current.to_json()})
+            self.assertTrue(reply["installed"])
+
+        with self.during_delay(restart_during_delay):
+            with self.assertRaisesRegex(PeerError, "unreachable"):
+                await h.net.call(0, 1, "push", {"snapshot": stale.to_json()}, timeout=5)
+        self.assertEqual(h.instances[1].state.generation, current.generation)
+        reloaded = await h.restart(1)
+        self.assertEqual(reloaded.state.generation, current.generation)
+
     async def test_partition_makes_both_sides_see_each_other_down(self):
         h = await self.make(2)
         h.net.cut_both(0, 1)
@@ -590,6 +730,32 @@ class ResetTest(ReplicationCase):
             self.assertEqual(inst.state.sync, {})
         await asyncio.sleep(0.1)
         self.assertEqual(h.gens(), [9, 9])
+
+    async def test_reset_local_persists_the_configured_snapshot_once(self):
+        topo = Topology(["pile1", "pile2"], 3, initial={"bridged": False})
+        inst = PileInstance(topo, 0, InMemoryNetwork(), state_dir=self._tmp.name)
+        inst.replica.force(model.initial_state(2), detached=True)
+        before = inst.state.copy()
+
+        def reload_replica():
+            other = PileInstance(topo, 0, InMemoryNetwork(), state_dir=self._tmp.name)
+            self.assertTrue(other.replica.load(inst.names))
+            return other.replica
+
+        with mock.patch("ydb.apps.bridge_skipper.ydbd_mock.lib.replica.os.replace", side_effect=OSError):
+            with self.assertRaises(OSError):
+                inst.reset_local(9)
+        for replica in (inst.replica, reload_replica()):
+            self.assertEqual(replica.state, before)
+            self.assertTrue(replica.detached)
+
+        with mock.patch.object(inst.replica, "save", wraps=inst.replica.save) as save:
+            inst.reset_local(9)
+        save.assert_called_once()
+        for replica in (inst.replica, reload_replica()):
+            self.assertEqual(replica.state.generation, 9)
+            self.assertFalse(replica.state.bridged)
+            self.assertFalse(replica.detached)
 
     async def test_reset_fences_a_proposal_waiting_for_config_quorum(self):
         h = await self.make(3, timings=tiny_timings(quorum_fail_delay=2.0))
@@ -848,11 +1014,22 @@ class CommitWithoutPrepareTest(ReplicationCase):
         self.assertEqual(inst.state.per_pile[0], D)
 
     async def test_a_commit_after_the_slot_expired_is_still_installed_when_nothing_conflicts(self):
-        h = await self.make(2)
+        h = await self.make(2, timings=tiny_timings(prepare_ttl=0.2))
         inst = h.instances[1]
-        snap = model.derive(inst.state, updates={0: Stored.SUSPENDED}).to_json()
-        reply = await inst.handle_peer("commit", 0, {"proposal_id": "p", "snapshot": snap, "cause": "admin"})
+        before = inst.state.to_json()
+        snap = model.derive(inst.state, updates={1: Stored.SUSPENDED}).to_json()
+        proposal = {"proposal_id": "p", "snapshot": snap}
+        prepared = await inst.handle_peer("prepare", 0, proposal)
+        self.assertTrue(prepared["ok"])
+        self.assertIsNotNone(inst.replica.prepared)
+        self.assertEqual(inst.replica.prepared.proposal_id, "p")
+        await wait_until(lambda: inst.replica.prepared is None, message="prepare ttl")
+        self.assertIn("prepare.expired", inst.events.kinds())
+        self.assertEqual(inst.state.to_json(), before)
+
+        reply = await inst.handle_peer("commit", 0, {**proposal, "cause": "admin"})
         self.assertTrue(reply["installed"])
+        self.assertEqual(inst.state.to_json(), snap)
 
 
 class ReplicaFileTest(ReplicationCase):

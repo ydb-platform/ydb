@@ -54,14 +54,6 @@ NYdb::TParams TExecutorBuilder::BuildParams() {
 }
 
 void TExecutorBuilder::Start() {
-    if (!CreateExecutorActor_ && HasQueryId() && QueueName_) {
-        SendToQueueLeader();
-    } else {
-        StartExecutorActor();
-    }
-}
-
-void TExecutorBuilder::StartExecutorActor() {
     TQueuePath path(Cfg().GetRoot(), UserName_, QueueName_, QueueVersion_);
     const TString query = ResolveQueryText();
     if (HasQueryId()) {
@@ -83,20 +75,6 @@ void TExecutorBuilder::StartExecutorActor() {
             HasQueryId() ? TMaybe<EQueryId>(QueryId_) : Nothing());
 
     TActivationContext::Register(actor.Release());
-}
-
-void TExecutorBuilder::SendToQueueLeader() {
-    Y_ABORT_UNLESS(QueueLeaderActor_);
-
-    auto ev = NActors::MakeEventUnique<TSqsEvents::TEvExecute>(
-        Parent_, RequestId_, TQueuePath(Cfg().GetRoot(), UserName_, QueueName_, QueueVersion_), QueryId_, 0);
-    ev->RetryOnTimeout = RetryOnTimeout_;
-    ev->Cb = std::move(Callback_);
-    ev->Params = BuildParams();
-
-    RLOG_SQS_DEBUG("Sending execute request for query(idx=" << QueryId_ << ") to queue leader");
-
-    TActivationContext::Send(IEventHandle::Create(QueueLeaderActor_, Parent_, ev.release()));
 }
 
 TYqlExecutionActor::TYqlExecutionActor(

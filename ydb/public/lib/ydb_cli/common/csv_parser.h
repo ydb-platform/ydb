@@ -78,8 +78,7 @@ private:
         const TString& line,
         google::protobuf::RepeatedPtrField<Ydb::Value>* listItems,
         const std::vector<std::unique_ptr<TTypeParser>>& columnTypeParsers,
-        std::optional<ui64> currentRow,
-        const TString& filename
+        const TParseMetadata& meta
     ) const;
 };
 

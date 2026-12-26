@@ -35,6 +35,18 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual(expanded.registry, ["a", "d", "b"])
         self.assertEqual(expanded.generation, trimmed.generation + 1)
 
+    def test_remove_cannot_cancel_add_on_another_pile(self):
+        names = ["a", "b", "c"]
+        state = model.initial_state(3)
+        state.per_pile[1] = model.Stored.INACTIVE
+        state.per_pile[2] = model.Stored.DISCONNECTED
+        adding = lifecycle.start(state, "add", "b", names)
+        rejected = lifecycle.start(adding, "remove", "c", names)
+        self.assertIsInstance(rejected, model.MockError)
+        self.assertEqual(rejected.status, model.INTERNAL_ERROR)
+        self.assertEqual(adding.pending_pile_operation["pile_name"], "b")
+        self.assertEqual(adding.pending_pile_operation["kind"], "ADD")
+
     def test_stale_admin_proposal_cannot_overwrite_metadata(self):
         replica = Replica(2)
         stale = model.derive(replica.state, updates={1: model.Stored.DISCONNECTED})
@@ -48,15 +60,21 @@ class RegistryTest(unittest.TestCase):
 
     def test_metadata_persists_and_older_details_are_ignored(self):
         with tempfile.TemporaryDirectory() as root:
-            replica = Replica(2, root + "/replica.json")
+            path = root + "/replica.json"
+            replica = Replica(2, path)
             detail = model.derive_metadata(replica.state)
             detail.pending_pile_operation = {"kind": "REMOVE", "pile_name": "pile2", "pile_index": 1,
                                              "operation_id": 1, "error_reason": "retrying"}
             self.assertTrue(replica.install(detail))
-            loaded = Replica(2, root + "/replica.json")
+            loaded = Replica(2, path)
             self.assertTrue(loaded.load())
             self.assertEqual(loaded.state, detail)
             self.assertFalse(loaded.install(model.initial_state(2)))
+            self.assertEqual(loaded.state, detail)
+
+            reloaded = Replica(2, path)
+            self.assertTrue(reloaded.load())
+            self.assertEqual(reloaded.state, detail)
 
 
 class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
@@ -131,6 +149,61 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.operation.status, model.SUCCESS, response.operation.issues)
         self.assertEqual((await self.state(cluster)).pile_states[1].state, model.PUB_HOT_STANDBY)
 
+    async def test_unbridged_report_requires_admin_and_excludes_inventory_only_nodes(self):
+        cluster = await self.make(initial={"configured_piles": ["pile1"], "bridged": False},
+                                  policies=Policies(admin_token="admin", read_token="reader"))
+        stub = cluster.bridge(cluster.label("pile1"))
+        reader = (("x-ydb-auth-ticket", "reader"),)
+        admin = (("x-ydb-auth-ticket", "admin"),)
+        request = bridge.GetClusterStateRequest(include_unbridged_status=True, include_pile_connectivity=True)
+        plain = await stub.GetClusterState(bridge.GetClusterStateRequest(), metadata=reader, timeout=2)
+        self.assertEqual(plain.operation.status, model.NOT_FOUND)
+        denied = await stub.GetClusterState(request, metadata=reader, timeout=2)
+        self.assertEqual(denied.operation.status, model.UNAUTHORIZED)
+        cluster.inst("pile1").node_faults[1].down = True
+        response = await stub.GetClusterState(request, metadata=admin, timeout=2)
+        self.assertEqual(response.operation.status, model.SUCCESS)
+        result = operations.unpack(response.operation, bridge.GetClusterStateResult)
+        self.assertEqual(result, bridge.GetClusterStateResult(unbridged_status=bridge.UnbridgedStatus(
+            bridge_config_node_ids=[1, 3], unreported_static_node_ids=[2])))
+
+    async def test_unbridged_report_uses_reachable_peer_observations(self):
+        cluster = await self.make(initial={"bridged": False})
+        inst = cluster.inst("pile1")
+        cluster.inst("pile2").node_faults[0].down = True
+        await inst.heartbeat_once()
+        stub = cluster.bridge(cluster.label("pile1"))
+        request = bridge.GetClusterStateRequest(include_unbridged_status=True)
+
+        async def report():
+            response = await stub.GetClusterState(request, timeout=2)
+            self.assertEqual(response.operation.status, model.SUCCESS)
+            return operations.unpack(response.operation, bridge.GetClusterStateResult).unbridged_status
+
+        self.assertEqual(await report(), bridge.UnbridgedStatus(
+            bridge_config_node_ids=[1, 2, 3, 5, 6], unreported_static_node_ids=[4]))
+        inst.set_blocked([1])
+        self.assertEqual(await report(), bridge.UnbridgedStatus(
+            bridge_config_node_ids=[1, 2, 3], unreported_static_node_ids=[4, 5, 6]))
+
+    async def test_unbridged_report_preserves_read_policy_and_self_management_check(self):
+        cluster = await self.make(initial={"bridged": False}, policies=Policies(read_token="reader"))
+        stub = cluster.bridge(cluster.label("pile1"))
+        request = bridge.GetClusterStateRequest(include_unbridged_status=True)
+        self.assertEqual((await stub.GetClusterState(request, timeout=2)).operation.status, model.UNAUTHORIZED)
+        await self.control(cluster, "/topology", {"self_management": False})
+        response = await stub.GetClusterState(request, metadata=(("x-ydb-auth-ticket", "reader"),), timeout=2)
+        self.assertEqual(response.operation.status, model.UNSUPPORTED)
+
+    async def test_unbridged_flag_does_not_require_admin_for_bridge_snapshot(self):
+        cluster = await self.make(policies=Policies(admin_token="admin"))
+        stub = cluster.bridge(cluster.label("pile1"))
+        response = await stub.GetClusterState(bridge.GetClusterStateRequest(include_unbridged_status=True), timeout=2)
+        self.assertEqual(response.operation.status, model.SUCCESS)
+        result = operations.unpack(response.operation, bridge.GetClusterStateResult)
+        self.assertFalse(result.HasField("unbridged_status"))
+        self.assertTrue(result.pile_states)
+
     async def test_preconversion_and_same_generation_completion(self):
         cluster = await self.make(piles=3, initial={"configured_piles": ["pile1"], "bridged": False})
         stub = cluster.bridge(cluster.label("pile1"))
@@ -198,6 +271,26 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         response = await cluster.bridge(label).GetClusterState(bridge.GetClusterStateRequest())
         self.assertEqual(response.operation.result.type_url, "type.googleapis.com/unknown.Result")
 
+    async def test_pending_add_blocks_another_inactive_pile(self):
+        cluster = await self.make(piles=3, initial={"configured_piles": ["pile1"]})
+        await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2", "pile3"]})
+        await self.gates(cluster, error_reason="disk allocation unavailable")
+        stub = cluster.bridge(cluster.label("pile1"))
+        first = await stub.AddPile(bridge.AddPileRequest(pile_name="pile2"), timeout=3)
+        self.assertEqual(first.operation.status, model.GENERIC_ERROR)
+        before = await self.state(cluster)
+        self.assertEqual(before.pending_pile_operation.kind, bridge.PendingPileOperation.ADD)
+        self.assertEqual(before.pending_pile_operation.pile_name, "pile2")
+        self.assertEqual({p.pile_name: p.state for p in before.pile_states}["pile3"], model.PUB_INACTIVE)
+
+        # Retrying pile2 would also fail because it is already DISCONNECTED.
+        second = await stub.AddPile(bridge.AddPileRequest(pile_name="pile3"), timeout=3)
+        self.assertEqual(second.operation.status, model.INTERNAL_ERROR)
+        after = await self.state(cluster)
+        self.assertEqual(after.generation, before.generation)
+        self.assertEqual(after.pending_pile_operation, before.pending_pile_operation)
+        self.assertEqual({p.pile_name: p.state for p in after.pile_states}["pile3"], model.PUB_INACTIVE)
+
     async def test_add_error_retry_rejoin_remove_and_registry_reorder(self):
         cluster = await self.make(piles=3, initial={"configured_piles": ["pile1"]})
         stub = cluster.bridge(cluster.label("pile1"))
@@ -228,6 +321,42 @@ class LifecycleGrpcTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.state(cluster)).pile_states[1].state, model.PUB_INACTIVE)
         await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile3"]})
         self.assertEqual(cluster.inst("pile1").state.registry, ["pile1", "pile3"])
+
+    async def test_remove_cancels_stuck_add_on_same_pile(self):
+        cluster = await self.make(initial={"configured_piles": ["pile1"]})
+        await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2"]})
+        stub = cluster.bridge(cluster.label("pile1"))
+        await self.gates(cluster, error_reason="disk allocation unavailable")
+        added = await stub.AddPile(bridge.AddPileRequest(pile_name="pile2"), timeout=3)
+        self.assertEqual(added.operation.status, model.GENERIC_ERROR)
+        pending = await self.state(cluster)
+        self.assertEqual(pending.pending_pile_operation.kind, bridge.PendingPileOperation.ADD)
+        self.assertEqual(pending.pending_pile_operation.error_reason, "disk allocation unavailable")
+        self.assertEqual(pending.pile_states[1].state, model.PUB_DISCONNECTED)
+
+        # Keep AddPile from finishing on retry while allowing RemovePile to complete.
+        await self.gates(cluster, hold=["add"], error_reason=None)
+        removed = await stub.RemovePile(bridge.RemovePileRequest(pile_name="pile2"), timeout=3)
+        self.assertEqual(removed.operation.status, model.SUCCESS, removed.operation.issues)
+        after = await self.state(cluster)
+        self.assertFalse(after.HasField("pending_pile_operation"))
+        self.assertEqual(after.pile_states[1].state, model.PUB_INACTIVE)
+
+    async def test_remove_after_add_timeout_drains_background_work(self):
+        cluster = await self.make(initial={"configured_piles": ["pile1"]})
+        await self.control(cluster, "/topology", {"configured_piles": ["pile1", "pile2"]})
+        await self.gates(cluster, hold=["add"])
+        stub = cluster.bridge(cluster.label("pile1"))
+        request = bridge.AddPileRequest(pile_name="pile2")
+        request.operation_params.operation_timeout.FromMilliseconds(100)
+        added = await stub.AddPile(request, timeout=3)
+        self.assertEqual(added.operation.status, model.TIMEOUT)
+        self.assertEqual((await self.state(cluster)).pending_pile_operation.kind, bridge.PendingPileOperation.ADD)
+
+        removed = await stub.RemovePile(bridge.RemovePileRequest(pile_name="pile2"), timeout=3)
+        self.assertEqual(removed.operation.status, model.SUCCESS, removed.operation.issues)
+        self.assertEqual((await self.state(cluster)).pile_states[1].state, model.PUB_INACTIVE)
+        await wait_until(lambda: not cluster.inst("pile1")._bg, message="background work drained after RemovePile")
 
     async def test_add_rpc_timeout_does_not_cancel_bsc_work(self):
         cluster = await self.make(initial={"configured_piles": ["pile1"]})

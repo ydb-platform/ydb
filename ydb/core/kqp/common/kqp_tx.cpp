@@ -26,7 +26,9 @@ void ForEachWrittenTable(const TKqpPhyTxHolder& tx, TFunc&& visit) {
             visitSink(sink.GetInternalSink());
         }
         for (const auto& transform : stage.GetOutputTransforms()) {
-            visitSink(transform.GetInternalSink());
+            if (transform.HasInternalSink()) {
+                visitSink(transform.GetInternalSink());
+            }
         }
     }
 }
@@ -347,6 +349,9 @@ bool HasUncommittedChangesRead(THashSet<NKikimr::TTableId>& modifiedTables, cons
             }
 
             for (const auto& transform : stage.GetOutputTransforms()) {
+                if (transform.HasExternalTransform()) {
+                    return true;
+                }
                 YDB_LOG_ENSURE(transform.GetTypeCase() == NKqpProto::TKqpOutputTransform::kInternalSink);
                 const auto& internalSink = transform.GetInternalSink();
                 YDB_LOG_ENSURE(internalSink.HasTableSinkSettings());

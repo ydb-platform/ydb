@@ -18,6 +18,7 @@ SRCS(
 )
 
 PEERDIR(
+    ydb/core/kqp/wasm_services
     ydb/core/actorlib_impl
     ydb/core/base
     ydb/core/kqp/common/events

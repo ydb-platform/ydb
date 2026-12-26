@@ -384,6 +384,22 @@ public:
             return TStatus::Ok;
         }
 
+        if (Types.DataSinkMap.contains(TString(FunctionProviderName))) {
+            VisitExpr(input, [&](const TExprNode::TPtr& node) {
+                if (auto function = TMaybeNode<TDqSqlExternalFunction>(node)) {
+                    for (const auto& setting : function.Cast().Settings().Ref().Children()) {
+                        if (setting->Head().Content() == "connection") {
+                            const TString path(setting->Tail().Tail().Content());
+                            auto& table =
+                                SessionCtx->Tables().GetOrAddTable(SessionCtx->GetCluster(), SessionCtx->GetDatabase(), path, ETableType::Table);
+                            table.DisableAuthInfo();
+                        }
+                    }
+                }
+                return true;
+            });
+        }
+
         size_t tablesCount = SessionCtx->Tables().GetTables().size();
         TVector<NThreading::TFuture<void>> futures;
         futures.reserve(tablesCount);

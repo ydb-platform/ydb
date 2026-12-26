@@ -21,7 +21,7 @@ enum class EProtocol {
 };
 
 // Trusted, already resolved binding supplied by the owner, never by guest code.
-// Metadata/ACL resolution belongs to FQ.
+// Metadata and ACL checks belong to the query engine.
 struct TBinding {
     EProtocol Protocol = EProtocol::Http;
     TString Endpoint;

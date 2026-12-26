@@ -165,6 +165,61 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalDataSource) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(ExternalServiceTokenReference, UseSchemaSecrets) {
+        TKikimrSettings settings;
+        settings.FeatureFlags.SetDisableOldSecretCreation(false);
+        settings.FeatureFlags.SetDisableOldSecrets(false);
+        settings.FeatureFlags.SetEnableSchemaSecrets(UseSchemaSecrets);
+        settings.FeatureFlags.SetEnableExternalDataSources(true);
+        settings.AppConfig.MutableQueryServiceConfig()->AddAvailableExternalDataSources("ExternalService");
+        TKikimrRunner kikimr{ settings };
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        CreateSecret<UseSchemaSecrets>("service_token", "credential-value", session);
+        const auto query = Sprintf(R"(
+            CREATE EXTERNAL DATA SOURCE profiles WITH (
+                SOURCE_TYPE="ExternalService", LOCATION="profiles.example.org:443",
+                PROTOCOL="GRPC", CA_CERTIFICATE="test roots",
+                AUTH_METHOD="TOKEN", %s="service_token"
+            );
+        )", UseSchemaSecrets ? "TOKEN_SECRET_PATH" : "TOKEN_SECRET_NAME");
+        const auto result = session.ExecuteSchemeQuery(query).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto entry = Navigate(runtime, runtime.AllocateEdgeActor(), "/Root/profiles", NSchemeCache::TSchemeCacheNavigate::EOp::OpUnknown);
+        const auto& info = entry->ResultSet.at(0).ExternalDataSourceInfo;
+        UNIT_ASSERT(info);
+        const auto& description = info->Description;
+        UNIT_ASSERT_VALUES_EQUAL(
+            description.GetAuth().GetToken().GetTokenSecretName(), UseSchemaSecrets ? "/Root/service_token" : "service_token");
+        UNIT_ASSERT_VALUES_EQUAL(description.GetProperties().GetProperties().at("protocol"), "GRPC");
+        UNIT_ASSERT_VALUES_EQUAL(description.GetProperties().GetProperties().at("ca_certificate"), "test roots");
+        UNIT_ASSERT(description.SerializeAsString().find("credential-value") == TString::npos);
+    }
+
+    Y_UNIT_TEST(ExternalServiceHttpOrigin) {
+        TKikimrSettings settings;
+        settings.FeatureFlags.SetEnableExternalDataSources(true);
+        settings.AppConfig.MutableQueryServiceConfig()->AddAvailableExternalDataSources("ExternalService");
+        TKikimrRunner kikimr{ settings };
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto create = [&](const char* location) {
+            return session
+                .ExecuteSchemeQuery(Sprintf(R"(
+                CREATE EXTERNAL DATA SOURCE profiles WITH (
+                    SOURCE_TYPE="ExternalService", LOCATION="%s", PROTOCOL="HTTP",
+                    USE_TLS="false", AUTH_METHOD="NONE"
+                );
+            )", location))
+                .GetValueSync();
+        };
+        const auto invalid = create("http://profiles.example.org/path");
+        UNIT_ASSERT(!invalid.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "origin");
+        const auto result = create("http://profiles.example.org");
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
+    }
+
     Y_UNIT_TEST_TWIN(CreateExternalDataSourceWithSa, UseSchemaSecrets) {
         NKqp::TKikimrSettings settings;
         settings.FeatureFlags.SetDisableOldSecretCreation(false);

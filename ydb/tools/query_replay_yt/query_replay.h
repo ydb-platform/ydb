@@ -1,5 +1,6 @@
 #pragma once
 
+#include "analysis.h"
 #include "format/replay.h"
 
 #include <ydb/core/base/appdata.h>
@@ -21,6 +22,9 @@ struct TQueryReplayConfig {
     ui32 ActorSystemThreadsCount = 5;
     TVector<TString> UdfFiles;
     TString QueryFile;
+    NQueryReplay::TAnalysisConfig Analysis;
+    TString AnalysisDst;
+    TString AnalysisImage;
     NQueryReplay::TReplayOverrides Overrides;
     NActors::NLog::EPriority YqlLogLevel = NActors::NLog::EPriority::PRI_ERROR;
     bool Antlr4ParserIsAmbiguityError = false;

@@ -2158,6 +2158,15 @@ void TSchemeShard::DescribeReplication(const TPathId& pathId, const TString& nam
 
     desc = info->Description;
     ClearSensitiveFields(&desc);
+    // Only the controller needs the pin, and it must not reveal a storage the caller cannot describe.
+    if (desc.GetConfig().GetBootstrapStorage().HasExternalDataSource()) {
+        auto& pin = *desc.MutableConfig()->MutableBootstrapStorage()->MutableExternalDataSource();
+        pin.ClearPathId();
+        pin.ClearEndpoint();
+        pin.ClearBucket();
+        pin.ClearUseHttps();
+        pin.ClearUseVirtualAddressing();
+    }
 
     desc.SetName(name);
     pathId.ToProto(desc.MutablePathId());

@@ -48,7 +48,10 @@ bool RetryPausedBootstrap(
         const bool creating = target->GetDstState() == TReplication::EDstState::Creating
             && !target->GetDstPathId();
         const bool waitingImport = target->GetDstState() == TReplication::EDstState::WaitingImport;
-        if ((!creating && !waitingImport) || !target->GetWorkers().empty())
+        // An AUTO_IMPORT topic is attached at hand-over and does not wait for an import.
+        const bool bootstrapTopic = replication.IsAutoImport()
+            && target->GetKind() == TReplication::ETargetKind::Topic;
+        if ((!creating && !waitingImport && !bootstrapTopic) || !target->GetWorkers().empty())
         {
             return false;
         }
@@ -58,6 +61,30 @@ bool RetryPausedBootstrap(
     // reference is unchanged (its secret or source ACL may be fixed).
     // Persist the reset before Progress can start a replacement creator.
     replication.SetState(TReplication::EState::Paused);
+    if (auto& bootstrap = replication.MutableBootstrap(); replication.IsAutoImport()
+        && bootstrap.Phase != TReplication::EBootstrapPhase::None
+        && bootstrap.Phase < TReplication::EBootstrapPhase::HandingOver
+        && !bootstrap.ResumesOnRetry())
+    {
+        // A fresh attempt; a failure at hand-over, or with a create of unknown id, keeps its phase instead.
+        bootstrap.Phase = TReplication::EBootstrapPhase::Preparing;
+        ++bootstrap.Attempt;
+        bootstrap.Prefix.clear();
+        bootstrap.ImportOwner.reset();
+        if (bootstrap.Released) {
+            bootstrap.ExportId = 0;
+            bootstrap.ImportId = 0;
+            bootstrap.Released = false;
+        }
+        db.Table<TControllerSchema::Replications>().Key(replication.GetId()).Update(
+            NIceDb::TUpdate<TControllerSchema::Replications::BootstrapPhase>(bootstrap.Phase),
+            NIceDb::TUpdate<TControllerSchema::Replications::BootstrapAttempt>(bootstrap.Attempt),
+            NIceDb::TUpdate<TControllerSchema::Replications::BootstrapPrefix>(bootstrap.Prefix),
+            NIceDb::TUpdate<TControllerSchema::Replications::BootstrapExportId>(bootstrap.ExportId),
+            NIceDb::TUpdate<TControllerSchema::Replications::BootstrapImportId>(bootstrap.ImportId),
+            NIceDb::TUpdate<TControllerSchema::Replications::BootstrapReleased>(bootstrap.Released),
+            NIceDb::TNull<TControllerSchema::Replications::BootstrapImportOwner>());
+    }
     for (auto* target : replication.GetTargets()) {
         if (target->GetStreamState() != TReplication::EStreamState::Error) {
             continue;
@@ -73,6 +100,22 @@ bool RetryPausedBootstrap(
     }
 
     return true;
+}
+
+// The bootstrap's own hand-over; SchemeShard refuses a user STANDBY or DONE before it, unless the replication predates that check.
+void EndBootstrap(TReplication& replication, NIceDb::TNiceDb& db, const TActorContext& ctx) {
+    auto& bootstrap = replication.MutableBootstrap();
+    if (!replication.IsAutoImport()
+        || bootstrap.Phase == TReplication::EBootstrapPhase::None
+        || bootstrap.Phase == TReplication::EBootstrapPhase::Completed)
+    {
+        return;
+    }
+    bootstrap.Complete();
+    db.Table<TControllerSchema::Replications>().Key(replication.GetId()).Update(
+        NIceDb::TUpdate<TControllerSchema::Replications::BootstrapPhase>(bootstrap.Phase),
+        NIceDb::TUpdate<TControllerSchema::Replications::BootstrapCreatePending>(bootstrap.CreatePending));
+    replication.EndBootstrap(ctx);
 }
 
 } // anonymous namespace
@@ -374,6 +417,9 @@ public:
         }
         if (ResetFailedSchemaBarriers) {
             RecoverFailedSchemaBarriers(db);
+        }
+        if (alter && desiredState != TReplication::EState::Paused) {
+            EndBootstrap(*Replication, db, ctx);
         }
 
         if (alter && desiredState == TReplication::EState::Done) {

@@ -588,4 +588,5 @@ message TFeatureFlags {
     // Route reads of shared (MLP) consumers by the number of ready messages and waiting read requests
     // in partitions instead of plain round-robin.
     optional bool EnableMLPLoadAwareReadBalancing = 447 [default = false];
+    optional bool EnableAsyncReplicationBootstrap = 448 [default = false];
 }

@@ -3,6 +3,8 @@
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
 
+#include <ydb/core/backup/common/metadata.h>
+#include <ydb/core/util/s3_uri/s3_uri.h>
 #include <ydb/core/base/auth.h>
 #include <ydb/core/mind/hive/hive.h>
 #include <ydb/core/tx/replication/controller/public_events.h>
@@ -426,6 +428,78 @@ public:
     {
     }
 
+    // Normalizes the prefix as the export does, so the controller finds what the export wrote.
+    static bool ValidateBootstrapStorage(NKikimrReplication::TBootstrapStorageSettings& storage,
+            TProposeResponse& result, const TOperationContext& context)
+    {
+        if (storage.HasPrefix()) {
+            TString normalized, error;
+            if (!NBackup::TryNormalizeObjectPrefix(storage.GetPrefix(), normalized, error)) {
+                result.SetError(NKikimrScheme::StatusInvalidParameter,
+                    TStringBuilder() << "BOOTSTRAP_PREFIX " << error);
+                return false;
+            }
+            storage.SetPrefix(normalized);
+        }
+
+        const auto& path = storage.GetExternalDataSource().GetPath();
+        const auto eds = TPath::Resolve(path, context.SS);
+        {
+            const auto checks = eds.Check();
+            checks
+                .NotEmpty(NKikimrScheme::StatusInvalidParameter)
+                .IsAtLocalSchemeShard()
+                .IsResolved()
+                .NotDeleted()
+                .NotUnderDeleting()
+                .IsCommonSensePath()
+                .IsExternalDataSource()
+                .NotUnderOperation();
+            if (!checks) {
+                result.SetError(checks.GetStatus(), TStringBuilder() << "BOOTSTRAP_STORAGE: " << checks.GetError());
+                return false;
+            }
+        }
+
+        const auto info = context.SS->ExternalDataSources.Value(eds->PathId, nullptr);
+        if (!info || info->SourceType != "ObjectStorage") {
+            result.SetError(NKikimrScheme::StatusInvalidParameter, TStringBuilder()
+                << "BOOTSTRAP_STORAGE '" << path << "' must be an external data source of type ObjectStorage");
+            return false;
+        }
+        if (!info->Auth.HasAws()) {
+            result.SetError(NKikimrScheme::StatusInvalidParameter, TStringBuilder()
+                << "BOOTSTRAP_STORAGE '" << path << "' must use AUTH_METHOD = 'AWS'");
+            return false;
+        }
+
+        // The location is pinned, not the credentials: those may be rotated.
+        auto uri = NS3::TS3Uri::ParseUri(info->Location);
+        if (uri.IsFail()) {
+            result.SetError(NKikimrScheme::StatusInvalidParameter, TStringBuilder()
+                << "BOOTSTRAP_STORAGE '" << path << "': " << uri.GetErrorMessage());
+            return false;
+        }
+        if (const auto& folder = uri->GetFolder(); folder && *folder) {
+            result.SetError(NKikimrScheme::StatusInvalidParameter, TStringBuilder()
+                << "BOOTSTRAP_STORAGE '" << path << "' LOCATION must be scheme://host[:port]/bucket with no further path");
+            return false;
+        }
+        auto& pin = *storage.MutableExternalDataSource();
+        eds->PathId.ToProto(pin.MutablePathId());
+        TString endpoint = uri->GetHost();
+        if (const auto port = uri->GetPort()) {
+            endpoint += TStringBuilder() << ':' << *port;
+        }
+        pin.SetEndpoint(endpoint);
+        pin.SetBucket(uri->GetBucket());
+        pin.SetUseHttps(uri->GetScheme() != NKikimrSchemeOp::TS3Settings::HTTP);
+        NKikimrSchemeOp::TS3Settings addressing;
+        uri->FillSettings(addressing);
+        pin.SetUseVirtualAddressing(addressing.GetUseVirtualAddressing());
+        return true;
+    }
+
     THolder<TProposeResponse> Propose(const TString& owner, TProposeContext& context) override {
         const auto& workingDir = Transaction.GetWorkingDir();
         auto desc = Transaction.GetReplication();
@@ -535,8 +609,17 @@ public:
             return result;
         }
 
+        const bool autoImport = desc.GetConfig().HasBootstrap()
+            && desc.GetConfig().GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_AUTO_IMPORT;
+        if (!autoImport && desc.GetConfig().HasBootstrapStorage()) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter,
+                "BOOTSTRAP_STORAGE is only supported with BOOTSTRAP = 'AUTO_IMPORT'");
+            return result;
+        }
+
         // Validated before MaterializeLeaf, which would leave a refused path behind.
         if (desc.GetConfig().HasBootstrap()) {
+            // Before the storage is resolved, so a transfer cannot probe an external data source.
             if (desc.GetConfig().HasTransferSpecific()) {
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
                     "BOOTSTRAP is not supported for a transfer");
@@ -545,6 +628,34 @@ public:
             const auto bootstrap = desc.GetConfig().GetBootstrap();
             const bool scans = bootstrap == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SCAN;
             const bool switchover = bootstrap == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER;
+
+            if (autoImport) {
+                if (!AppData()->FeatureFlags.GetEnableAsyncReplicationBootstrap()) {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "BOOTSTRAP = 'AUTO_IMPORT' is not supported: EnableAsyncReplicationBootstrap is off");
+                    return result;
+                }
+                if (!desc.GetConfig().HasBootstrapStorage()) {
+                    result->SetError(NKikimrScheme::StatusInvalidParameter,
+                        "BOOTSTRAP = 'AUTO_IMPORT' requires BOOTSTRAP_STORAGE");
+                    return result;
+                }
+                // A local source cannot export.
+                if (connectionParams.GetEndpoint().empty()) {
+                    result->SetError(NKikimrScheme::StatusInvalidParameter,
+                        "BOOTSTRAP = 'AUTO_IMPORT' requires a remote source endpoint");
+                    return result;
+                }
+                if (!ValidateBootstrapStorage(*desc.MutableConfig()->MutableBootstrapStorage(), *result, context)) {
+                    return result;
+                }
+                // Unread feed records past a finite period would expire before a long bootstrap hands over.
+                if (desc.GetConfig().GetAvailabilityPeriod().HasDuration()) {
+                    result->SetError(NKikimrScheme::StatusInvalidParameter,
+                        "BOOTSTRAP = 'AUTO_IMPORT' requires AVAILABILITY_PERIOD = 'UNLIMITED'");
+                    return result;
+                }
+            }
 
             // BOOTSTRAP names what INITIAL_SCAN only implied. Both may be given, but not with
             // contradictory meanings.
@@ -615,6 +726,11 @@ public:
         } else {
             desc.MutableState()->MutablePaused();
         }
+        if (autoImport) {
+            desc.SetBootstrapPending(true);
+        }
+        const auto& storagePin = desc.GetConfig().GetBootstrapStorage().GetExternalDataSource();
+        const auto storagePathId = storagePin.HasPathId() ? TPathId::FromProto(storagePin.GetPathId()) : TPathId();
         auto replication = TReplicationInfo::Create(std::move(desc));
         context.SS->Replications.Set(path->PathId, replication);
         context.SS->TabletCounters->Simple()[COUNTER_REPLICATION_COUNT].Add(1);
@@ -653,6 +769,11 @@ public:
 
         context.SS->PersistReplication(db, path->PathId, *replication);
         context.SS->PersistReplicationAlter(db, path->PathId, *replication->AlterData);
+        if (storagePathId) {
+            // Referenced like an external table's source, so it cannot be dropped while the replication exists.
+            context.SS->PersistReplicationStorageReference(db, storagePathId, path);
+            context.OnComplete.PublishToSchemeBoard(OperationId, storagePathId);
+        }
 
         Y_ABORT_UNLESS(txState.Shards.size() == 1);
         for (const auto& shard : txState.Shards) {

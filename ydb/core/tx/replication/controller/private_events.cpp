@@ -184,6 +184,119 @@ TString TEvPrivate::TEvResolveSecretsResult::ToString() const {
     << " }";
 }
 
+TEvPrivate::TEvResolveBootstrapStorageResult::TEvResolveBootstrapStorageResult(ui64 rid,
+        TBootstrapStorage&& storage, const TString& accessKeyIdSecretName,
+        const TString& secretAccessKeySecretName)
+    : ReplicationId(rid)
+    , Storage(std::move(storage))
+    , AccessKeyIdSecretName(accessKeyIdSecretName)
+    , SecretAccessKeySecretName(secretAccessKeySecretName)
+    , Success(true)
+{
+}
+
+TEvPrivate::TEvResolveBootstrapStorageResult::TEvResolveBootstrapStorageResult(ui64 rid,
+        const TString& error)
+    : ReplicationId(rid)
+    , Success(false)
+    , Error(error)
+{
+}
+
+bool TEvPrivate::TEvResolveBootstrapStorageResult::IsSuccess() const {
+    return Success;
+}
+
+TString TEvPrivate::TEvResolveBootstrapStorageResult::ToString() const {
+    return TStringBuilder() << ToStringHeader() << " {"
+        << " ReplicationId: " << ReplicationId
+        << " Bucket: " << Storage.Bucket
+        << " Success: " << Success
+        << " Error: " << Error
+    << " }";
+}
+
+TEvPrivate::TEvBootstrapMarkerVerified::TEvBootstrapMarkerVerified(ui64 rid, const TString& error)
+    : ReplicationId(rid)
+    , Error(error)
+{
+}
+
+bool TEvPrivate::TEvBootstrapMarkerVerified::IsSuccess() const {
+    return !Error;
+}
+
+TString TEvPrivate::TEvBootstrapMarkerVerified::ToString() const {
+    return TStringBuilder() << ToStringHeader() << " {"
+        << " ReplicationId: " << ReplicationId
+        << " Error: " << Error
+    << " }";
+}
+
+TEvPrivate::TEvBootstrapProgress::TEvBootstrapProgress(ui64 rid,
+        TReplication::EBootstrapPhase phase, const TString& prefix, ui64 exportId, ui64 importId, bool released,
+        const std::optional<TString>& importOwner)
+    : ReplicationId(rid)
+    , Phase(phase)
+    , Prefix(prefix)
+    , ExportId(exportId)
+    , ImportId(importId)
+    , Released(released)
+    , ImportOwner(importOwner)
+{
+}
+
+TEvPrivate::TEvBootstrapProgress::TEvBootstrapProgress(ui64 rid, const TString& error, bool released,
+        TVector<std::pair<ui64, TPathId>>&& destinations)
+    : ReplicationId(rid)
+    , Phase(TReplication::EBootstrapPhase::None)
+    , ExportId(0)
+    , ImportId(0)
+    , Error(error)
+    , Released(released)
+    , Destinations(std::move(destinations))
+{
+}
+
+TEvPrivate::TEvBootstrapProgress* TEvPrivate::TEvBootstrapProgress::Failure(ui64 rid,
+        const TString& error, bool released, TVector<std::pair<ui64, TPathId>>&& destinations)
+{
+    return new TEvBootstrapProgress(rid, error, released, std::move(destinations));
+}
+
+TString TEvPrivate::TEvBootstrapProgress::ToString() const {
+    return TStringBuilder() << ToStringHeader() << " {"
+        << " ReplicationId: " << ReplicationId
+        << " Phase: " << static_cast<ui32>(Phase)
+        << " Prefix: " << Prefix
+        << " ExportId: " << ExportId
+        << " ImportId: " << ImportId
+        << " Error: " << Error
+        << " Released: " << Released
+        << " ImportOwner: " << ImportOwner.value_or("<unknown>")
+    << " }";
+}
+
+TEvPrivate::TEvBootstrapReleased::TEvBootstrapReleased(ui64 rid, ui64 exportId, ui64 importId,
+        const TString& error, TVector<std::pair<ui64, TPathId>>&& destinations)
+    : ReplicationId(rid)
+    , ExportId(exportId)
+    , ImportId(importId)
+    , Error(error)
+    , Destinations(std::move(destinations))
+{
+}
+
+TString TEvPrivate::TEvBootstrapReleased::ToString() const {
+    return TStringBuilder() << ToStringHeader() << " {"
+        << " ReplicationId: " << ReplicationId
+        << " ExportId: " << ExportId
+        << " ImportId: " << ImportId
+        << " Error: " << Error
+        << " Destinations: " << Destinations.size()
+    << " }";
+}
+
 TString TEvPrivate::TEvResolveResourceIdResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << TResolveValueResult::ToString();
 }

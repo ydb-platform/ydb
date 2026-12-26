@@ -193,6 +193,9 @@ public:
         Y_ABORT_UNLESS(!path->Dropped());
         path->SetDropped(step, OperationId.GetTxId());
         context.SS->PersistDropStep(db, pathId, step, OperationId);
+        if (const auto storagePathId = context.SS->PersistRemoveReplicationStorageReference(db, pathId)) {
+            context.OnComplete.PublishToSchemeBoard(OperationId, storagePathId);
+        }
         context.SS->PersistReplicationRemove(db, pathId);
 
         context.SS->TabletCounters->Simple()[COUNTER_USER_ATTRIBUTES_COUNT].Add(-path->UserAttrs->Size());

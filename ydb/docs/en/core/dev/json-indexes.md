@@ -1,5 +1,15 @@
 # JSON indexes
 
+{% if feature_flags.enable_json_index == false %}
+{% note warning "Experimental feature" %}
+
+JSON indexing is under development and is disabled by default by the [`enable_json_index`](../reference/configuration/feature_flags.md) flag.
+
+{% include [experimental-feature-warning-body](../_includes/experimental-feature-warning-body.md) %}
+
+{% endnote %}
+{% endif %}
+
 JSON indexes are a type of secondary index implemented on top of an [inverted index](https://en.wikipedia.org/wiki/Inverted_index) that speeds up filtering table rows by conditions imposed on the contents of columns of type `Json` and `JsonDocument`. The index is used if the `WHERE` predicate uses the functions [JSON_EXISTS](../yql/reference/builtins/json.md) and [JSON_VALUE](../yql/reference/builtins/json.md) with [JsonPath](../yql/reference/builtins/json.md#jsonpath) expressions. Unlike traditional secondary indexes optimized for equality or range searches on individual table columns, a JSON index works with arbitrary paths within a JSON document.
 
 For a general description of JSON search and the structure of an inverted index on JSON document paths, see the [{#T}](../concepts/query_execution/json_search.md) section.
@@ -18,6 +28,16 @@ When executing a query, a JSON index can be applied:
 
 - explicitly — via the `<table_name> VIEW <index_name>` operator;
 - automatically by the [optimizer](../concepts/glossary.md#optimizer), if the predicate matches the formal rules.
+
+{% if feature_flags.enable_json_index_auto_select == false %}
+{% note warning "Experimental feature" %}
+
+Automatic selection of JSON indexes is under development and is disabled by default by the [`enable_json_index_auto_select`](../reference/configuration/feature_flags.md) flag.
+
+{% include [experimental-feature-warning-body](../_includes/experimental-feature-warning-body.md) %}
+
+{% endnote %}
+{% endif %}
 
 ## Syntax of JSON indexes {#syntax}
 
@@ -61,10 +81,9 @@ JSON indexes are automatically maintained when data is modified and are updated 
 
 Batch operations (`BATCH UPDATE` and `BATCH DELETE`) are not supported for tables with JSON indexes. When attempting to execute such a query on a table for which a JSON index has been created, the query will be rejected, a corresponding error will be returned to the application, and the data will remain unchanged.
 
-Additionally, tables with JSON indexes do not support:
+Bulk data loading via `BulkUpsert` fails for tables with JSON indexes.
 
-* bulk data loading via a `BulkUpsert` call — the requested operation will be rejected with a corresponding error message;
-* automatic deletion of rows by [TTL](../concepts/ttl.md) — errors are returned when attempting to create a table with both a TTL policy and a JSON index, as well as when trying to retrieve such a combination of properties using the `ALTER TABLE` commands.
+Automatic row deletion by TTL is supported only for [JSON indexes in the compact format](fulltext-indexes.md#ttl).
 
 ## Supported predicates {#predicates}
 

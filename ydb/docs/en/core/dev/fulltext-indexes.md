@@ -222,6 +222,20 @@ Fulltext indexes are maintained automatically on data modifications. A query thr
 * `UPDATE`
 * `DELETE`
 
+### Automatic row deletion by TTL {#ttl}
+
+{% if feature_flags.enable_fulltext_index_ttl == false %}
+{% note warning "Experimental feature" %}
+
+TTL support for tables with fulltext or JSON indexes is under development and is disabled by default by the [`enable_fulltext_index_ttl`](../reference/configuration/feature_flags.md) flag.
+
+{% include [experimental-feature-warning-body](../_includes/experimental-feature-warning-body.md) %}
+
+{% endnote %}
+{% endif %}
+
+For [automatic row deletion by TTL](../concepts/ttl.md), the table's fulltext and JSON indexes must use the compact format. {{ ydb-short-name }} creates new indexes in this format when the [`enable_compact_fulltext_index` flag](../reference/configuration/feature_flags.md) is enabled.
+
 ## Dropping Fulltext Indexes {#drop}
 
 ```yql

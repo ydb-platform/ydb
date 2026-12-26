@@ -223,6 +223,20 @@ LIMIT 20;
 * `UPDATE`
 * `DELETE`
 
+### Автоматическое удаление строк по TTL {#ttl}
+
+{% if feature_flags.enable_fulltext_index_ttl == false %}
+{% note warning "Экспериментальная функциональность" %}
+
+Поддержка TTL для таблиц с полнотекстовыми и JSON-индексами находится в разработке и по умолчанию выключена флагом [`enable_fulltext_index_ttl`](../reference/configuration/feature_flags.md).
+
+{% include [experimental-feature-warning-body](../_includes/experimental-feature-warning-body.md) %}
+
+{% endnote %}
+{% endif %}
+
+Для [автоматического удаления строк по TTL](../concepts/ttl.md) полнотекстовые и JSON-индексы таблицы должны быть в компактном формате. {{ ydb-short-name }} создаёт новые индексы в этом формате, когда включён [флаг `enable_compact_fulltext_index`](../reference/configuration/feature_flags.md).
+
 ## Удаление полнотекстовых индексов {#drop}
 
 ```yql

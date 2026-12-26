@@ -1,5 +1,7 @@
 #include "additional_data.h"
 
+#include <ydb/library/actors/core/log.h>
+
 namespace NKikimr::NArrow::NAccessor {
 
 NJson::TJsonValue TDictionaryAccessorData::DebugJson() const {
@@ -17,13 +19,32 @@ std::optional<NKikimrArrowAccessorProto::TAdditionalAccessorData> TDictionaryAcc
     return result;
 }
 
-TSubColumnsAccessorData::TSubColumnsAccessorData(NKikimrArrowAccessorProto::TSubColumnsAccessorData proto)
+TSubColumnsAccessorData::TSubColumnsAccessorData(NKikimrArrowAccessorProto::TSubColumnsAccessorData proto, std::optional<TPathNames> pathNames)
     : Proto(std::move(proto))
+    , PathNames(std::move(pathNames))
 {
+    if (PathNames) {
+        YDB_LOG_VERIFY(PathNames->KeyPaths.size() == static_cast<size_t>(Proto.GetKeySubColumns().size()));
+        YDB_LOG_VERIFY(PathNames->OtherPaths.size() == static_cast<size_t>(Proto.GetOtherSubColumns().size()));
+        for (const auto& path : PathNames->KeyPaths) {
+            YDB_LOG_VERIFY(path);
+        }
+        for (const auto& path : PathNames->OtherPaths) {
+            YDB_LOG_VERIFY(path);
+        }
+    }
 }
 
 const NKikimrArrowAccessorProto::TSubColumnsAccessorData& TSubColumnsAccessorData::GetProto() const {
     return Proto;
+}
+
+const std::optional<TSubColumnsAccessorData::TPathNames>& TSubColumnsAccessorData::GetPathNames() const {
+    return PathNames;
+}
+
+std::shared_ptr<TSubColumnsAccessorData> TSubColumnsAccessorData::WithPathNames(TPathNames pathNames) const {
+    return std::make_shared<TSubColumnsAccessorData>(Proto, std::move(pathNames));
 }
 
 std::optional<NKikimrArrowAccessorProto::TAdditionalAccessorData> TSubColumnsAccessorData::SerializeToProto() const {

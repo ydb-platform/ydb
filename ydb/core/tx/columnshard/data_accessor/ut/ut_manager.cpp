@@ -148,9 +148,228 @@ TPortionInfo::TConstPtr MakeTestPortion(TInternalPathId pathId, ui64 portionId) 
     return NTest::MakeTestCompactedPortion(pathId, portionId, 0, 0, 1, TSnapshot(0, 0), std::nullopt);
 }
 
+class TSubColumnsAccessorsTest {
+public:
+    using TMetadata = NArrow::NAccessor::TSubColumnsAccessorData;
+    using TAddress = TDictionaryCache::TAddress;
+    using TValues = THashMap<TAddress, TString>;
+    using TEvDictionaryRequest = NColumnShard::TEvPrivate::TEvAskTabletDictionaryEntries;
+
+    TTestBasicRuntime Runtime;
+    NActors::TActorId Owner;
+    std::shared_ptr<TActorAccessorsManager> Manager;
+
+    TSubColumnsAccessorsTest() {
+        TTester::Setup(Runtime);
+        Owner = Runtime.AllocateEdgeActor();
+        Manager = std::make_shared<TActorAccessorsManager>(Owner);
+    }
+
+    static TColumnRecord MakeRecord(
+        ui32 columnId, ui16 chunkId, ui64 dictionaryId, const std::vector<ui64>& keyIds, const std::vector<ui64>& otherIds = {}) {
+        NKikimrArrowAccessorProto::TSubColumnsAccessorData proto;
+        proto.SetDictionaryId(dictionaryId);
+        for (const auto id : keyIds) {
+            auto* key = proto.AddKeySubColumns();
+            key->SetGlobalPathId(id);
+            key->SetSize(100);
+        }
+        for (const auto id : otherIds) {
+            proto.AddOtherSubColumns()->SetGlobalPathId(id);
+        }
+        auto record = TColumnRecord::TTestInstanceBuilder::Build(columnId, chunkId, 0, 100, 1, 100);
+        record.MutableMeta().SetAdditionalAccessorData(std::make_shared<TMetadata>(std::move(proto)));
+        return record;
+    }
+
+    static std::shared_ptr<TPortionDataAccessor> MakeAccessor(ui64 pathId, ui64 portionId, const std::vector<TColumnRecord>& records) {
+        const std::vector<TUnifiedBlobId> blobIds;
+        const std::vector<TIndexChunk> indexes;
+        return std::make_shared<TPortionDataAccessor>(
+            MakeTestPortion(TInternalPathId::FromRawValue(pathId), portionId), blobIds, records, indexes, false);
+    }
+
+    static const TMetadata& GetMetadata(const TPortionDataAccessor& accessor, size_t recordIdx) {
+        const auto* metadata =
+            dynamic_cast<const TMetadata*>(accessor.GetRecordsVerified().at(recordIdx).GetMeta().GetAdditionalAccessorData().get());
+        UNIT_ASSERT(metadata);
+        return *metadata;
+    }
+
+    TAddress Address(ui64 pathId, ui32 columnId, ui64 dictionaryId, ui64 entityId) const {
+        return TAddress(Owner, { TInternalPathId::FromRawValue(pathId), columnId, dictionaryId }, entityId);
+    }
+
+    std::shared_ptr<TTestSubscriber> Ask(const std::vector<std::shared_ptr<TPortionDataAccessor>>& accessors) {
+        auto subscriber = std::make_shared<TTestSubscriber>();
+        auto request = std::make_shared<TDataAccessorsRequest>(TPortionsMetadataCachePolicy::DefaultConsumer());
+        request->RegisterSubscriber(subscriber);
+        for (const auto& accessor : accessors) {
+            request->AddPortion(accessor->GetPortionInfoPtr());
+        }
+        Runtime.RunCall([&] {
+            Manager->AskData(request);
+            return true;
+        });
+        return subscriber;
+    }
+
+    void ReplyPortions(std::vector<std::shared_ptr<TPortionDataAccessor>> accessors) {
+        auto event = Runtime.GrabEdgeEvent<NColumnShard::TEvPrivate::TEvAskTabletDataAccessors>(Owner, TDuration::Seconds(1));
+        UNIT_ASSERT(event);
+        Runtime.RunCall([&] {
+            event->Get()->GetCallback()->OnAccessorsFetched(std::move(accessors));
+            event.Reset();
+            return true;
+        });
+    }
+
+    void ReplyDictionary(const THashSet<TAddress>& addresses, TValues values, TValues errors = {}) {
+        auto event = Runtime.GrabEdgeEvent<TEvDictionaryRequest>(Owner, TDuration::Seconds(1));
+        UNIT_ASSERT(event);
+        UNIT_ASSERT_VALUES_EQUAL(event->Get()->GetAddresses().size(), addresses.size());
+        for (const auto& address : addresses) {
+            UNIT_ASSERT(event->Get()->GetAddresses().contains(address));
+        }
+        Runtime.RunCall([&] {
+            event->Get()->GetCallback()->OnFetched(std::move(values), std::move(errors));
+            event.Reset();
+            return true;
+        });
+    }
+
+    void Wait(const std::shared_ptr<TTestSubscriber>& subscriber) {
+        Runtime.WaitFor("resolved accessor response", [&] {
+            return subscriber->IsFinished();
+        }, TDuration::Seconds(1));
+    }
+};
+
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TActorAccessorsManagerTests) {
+    Y_UNIT_TEST(ResolvesSubColumnsPathsBeforeDelivery) {
+        TSubColumnsAccessorsTest test;
+        using TFixture = TSubColumnsAccessorsTest;
+        size_t dictionaryRequests = 0;
+        auto observer = test.Runtime.AddObserver<TFixture::TEvDictionaryRequest>([&](auto&) {
+            ++dictionaryRequests;
+        });
+        const auto first = test.MakeAccessor(10, 1, { test.MakeRecord(3, 0, 7, { 2, 1 }, { 3 }), test.MakeRecord(3, 1, 7, { 1 }, { 3 }),
+                                                        test.MakeRecord(3, 2, 8, { 1 }), test.MakeRecord(4, 0, 7, { 1 }) });
+        const auto second = test.MakeAccessor(10, 2, { test.MakeRecord(3, 0, 7, { 1 }, { 2 }) });
+        const auto third = test.MakeAccessor(11, 3, { test.MakeRecord(3, 0, 7, { 1 }) });
+        const std::vector originals{ first, second, third };
+        const auto fetched = test.Ask(originals);
+        test.ReplyPortions(originals);
+        UNIT_ASSERT(!fetched->IsFinished());
+        const auto a = test.Address(10, 3, 7, 1);
+        const auto z = test.Address(10, 3, 7, 2);
+        const auto other = test.Address(10, 3, 7, 3);
+        const auto otherDictionary = test.Address(10, 3, 8, 1);
+        const auto otherColumn = test.Address(10, 4, 7, 1);
+        const auto otherPath = test.Address(11, 3, 7, 1);
+        test.ReplyDictionary({ a, z, other, otherDictionary, otherColumn, otherPath },
+            { { a, "a" }, { z, "z" }, { other, "other" }, { otherDictionary, "dictionary" }, { otherColumn, "column" }, { otherPath, "path" } });
+        test.Wait(fetched);
+        UNIT_ASSERT(!fetched->GetResult().HasErrors());
+        UNIT_ASSERT_VALUES_EQUAL(fetched->GetResult().GetPortions().size(), originals.size());
+        const auto& portions = fetched->GetResult().GetPortions();
+        for (const auto& [id, accessor] : portions) {
+            for (size_t i = 0; i < accessor->GetRecordsVerified().size(); ++i) {
+                UNIT_ASSERT(test.GetMetadata(*accessor, i).GetPathNames());
+            }
+        }
+        const auto& paths = *test.GetMetadata(*portions.at(1), 0).GetPathNames();
+        UNIT_ASSERT_VALUES_EQUAL(paths.KeyPaths.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(paths.OtherPaths.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(*paths.KeyPaths.at(0), "z");
+        UNIT_ASSERT_VALUES_EQUAL(*paths.KeyPaths.at(1), "a");
+        UNIT_ASSERT_VALUES_EQUAL(*paths.OtherPaths.at(0), "other");
+        const auto& secondChunk = *test.GetMetadata(*portions.at(1), 1).GetPathNames();
+        UNIT_ASSERT(secondChunk.KeyPaths.at(0) == paths.KeyPaths.at(1));
+        UNIT_ASSERT(secondChunk.OtherPaths.at(0) == paths.OtherPaths.at(0));
+        UNIT_ASSERT_VALUES_EQUAL(*test.GetMetadata(*portions.at(1), 2).GetPathNames()->KeyPaths.at(0), "dictionary");
+        UNIT_ASSERT_VALUES_EQUAL(*test.GetMetadata(*portions.at(1), 3).GetPathNames()->KeyPaths.at(0), "column");
+        UNIT_ASSERT(test.GetMetadata(*portions.at(2), 0).GetPathNames()->KeyPaths.at(0) == paths.KeyPaths.at(1));
+        UNIT_ASSERT(test.GetMetadata(*portions.at(2), 0).GetPathNames()->OtherPaths.at(0) == paths.KeyPaths.at(0));
+        UNIT_ASSERT_VALUES_EQUAL(*test.GetMetadata(*portions.at(3), 0).GetPathNames()->KeyPaths.at(0), "path");
+        for (const auto& original : originals) {
+            const auto& enriched = portions.at(original->GetPortionInfo().GetPortionId());
+            UNIT_ASSERT(enriched != original);
+            for (size_t i = 0; i < original->GetRecordsVerified().size(); ++i) {
+                const auto& originalMeta = test.GetMetadata(*original, i);
+                const auto& enrichedMeta = test.GetMetadata(*enriched, i);
+                UNIT_ASSERT(!originalMeta.GetPathNames());
+                UNIT_ASSERT_VALUES_EQUAL(originalMeta.GetProto().SerializeAsString(), enrichedMeta.GetProto().SerializeAsString());
+            }
+        }
+        const auto cached = test.Ask(originals);
+        test.Wait(cached);
+        UNIT_ASSERT(!cached->GetResult().HasErrors());
+        UNIT_ASSERT_VALUES_EQUAL(dictionaryRequests, 1);
+        for (const auto& [id, accessor] : portions) {
+            const auto& hit = cached->GetResult().GetPortions().at(id);
+            for (size_t i = 0; i < accessor->GetRecordsVerified().size(); ++i) {
+                const auto& originalPaths = *test.GetMetadata(*accessor, i).GetPathNames();
+                UNIT_ASSERT(test.GetMetadata(*hit, i).GetPathNames());
+                const auto& cachedPaths = *test.GetMetadata(*hit, i).GetPathNames();
+                UNIT_ASSERT(originalPaths.KeyPaths == cachedPaths.KeyPaths);
+                UNIT_ASSERT(originalPaths.OtherPaths == cachedPaths.OtherPaths);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(MissingSubColumnsPathPreventsPartialDelivery) {
+        TSubColumnsAccessorsTest test;
+        const auto original = test.MakeAccessor(10, 1, { test.MakeRecord(3, 0, 7, { 1 }, { 2 }) });
+        const auto fetched = test.Ask({ original });
+        test.ReplyPortions({ original });
+        UNIT_ASSERT(!fetched->IsFinished());
+        const auto found = test.Address(10, 3, 7, 1);
+        const auto missing = test.Address(10, 3, 7, 2);
+        test.ReplyDictionary({ found, missing }, { { found, "a" } }, { { missing, "entry-not-found" } });
+        test.Wait(fetched);
+        UNIT_ASSERT(fetched->GetResult().HasErrors());
+        UNIT_ASSERT(fetched->GetResult().GetErrorMessage().Contains("entry-not-found"));
+        UNIT_ASSERT(fetched->GetResult().GetPortions().empty());
+        UNIT_ASSERT(!fetched->GetResult().HasRemovedData());
+        UNIT_ASSERT(!test.GetMetadata(*original, 0).GetPathNames());
+    }
+
+    Y_UNIT_TEST(EmptyAndInvalidSubColumnsReferencesCompleteWithoutDictionaryRequests) {
+        TSubColumnsAccessorsTest test;
+        size_t dictionaryRequests = 0;
+        auto observer = test.Runtime.AddObserver<TSubColumnsAccessorsTest::TEvDictionaryRequest>([&](auto&) {
+            ++dictionaryRequests;
+        });
+        const auto emptyWithoutDictionary = test.MakeAccessor(10, 1, { test.MakeRecord(3, 0, 0, {}) });
+        const auto emptyWithDictionary = test.MakeAccessor(10, 2, { test.MakeRecord(3, 0, 7, {}) });
+        const auto invalidDictionary = test.MakeAccessor(10, 3, { test.MakeRecord(3, 0, 0, { 1 }) });
+        const auto invalidKey = test.MakeAccessor(10, 4, { test.MakeRecord(3, 0, 7, { 0 }) });
+        const auto invalidOther = test.MakeAccessor(10, 5, { test.MakeRecord(3, 0, 7, {}, { 0 }) });
+        const auto legacy = test.MakeAccessor(10, 6, { TColumnRecord::TTestInstanceBuilder::Build(3, 0, 0, 100, 1, 100) });
+        const std::vector originals{ emptyWithoutDictionary, emptyWithDictionary, invalidDictionary, invalidKey, invalidOther, legacy };
+        const auto fetched = test.Ask(originals);
+        test.ReplyPortions(originals);
+        test.Wait(fetched);
+        UNIT_ASSERT_VALUES_EQUAL(dictionaryRequests, 0);
+        UNIT_ASSERT(fetched->GetResult().HasErrors());
+        UNIT_ASSERT(fetched->GetResult().GetErrorMessage().Contains("Invalid SubColumns V2 dictionary reference"));
+        const auto& portions = fetched->GetResult().GetPortions();
+        UNIT_ASSERT_VALUES_EQUAL(portions.size(), 3);
+        UNIT_ASSERT(portions.at(6) == legacy);
+        for (const auto& original : { emptyWithoutDictionary, emptyWithDictionary }) {
+            const auto& enriched = portions.at(original->GetPortionInfo().GetPortionId());
+            const auto& metadata = test.GetMetadata(*enriched, 0);
+            UNIT_ASSERT(metadata.GetPathNames());
+            UNIT_ASSERT(metadata.GetPathNames()->KeyPaths.empty());
+            UNIT_ASSERT(metadata.GetPathNames()->OtherPaths.empty());
+            UNIT_ASSERT(!test.GetMetadata(*original, 0).GetPathNames());
+            UNIT_ASSERT_VALUES_EQUAL(metadata.GetProto().SerializeAsString(), test.GetMetadata(*original, 0).GetProto().SerializeAsString());
+        }
+    }
+
     Y_UNIT_TEST(RealCachePreservesPortionFlow) {
         TTestBasicRuntime runtime;
         TTester::Setup(runtime);

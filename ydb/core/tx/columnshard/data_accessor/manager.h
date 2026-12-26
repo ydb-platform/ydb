@@ -57,51 +57,7 @@ class TActorAccessorsManager: public IDataAccessorsManager {
 private:
     using TBase = IDataAccessorsManager;
 
-    virtual void DoAskData(const std::shared_ptr<TDataAccessorsRequest>& request) override {
-        class TAdapterCallback: public TGeneralCache::ICallback {
-        private:
-            std::shared_ptr<IDataAccessorRequestsSubscriber> AccessorsCallback;
-            const ui64 RequestId;
-
-            virtual bool DoIsAborted() const override {
-                return AccessorsCallback->GetAbortionFlag() && AccessorsCallback->GetAbortionFlag()->Val();
-            }
-
-            virtual void DoOnResultReady(THashMap<NGeneralCache::TAccessorCacheAddress, NGeneralCache::TAccessorCacheObject>&& objectAddresses,
-                THashSet<NGeneralCache::TAccessorCacheAddress>&& removedAddresses,
-                ::NKikimr::NGeneralCache::NPublic::TErrorAddresses<NGeneralCache::TPortionsMetadataCachePolicy>&& errorAddresses) override {
-                THashMap<ui64, std::shared_ptr<TPortionDataAccessor>> objects;
-                for (auto&& i : objectAddresses) {
-                    objects.emplace(i.first.GetPortionAddressVerified().GetPortionId(), i.second.GetPortionAccessorVerified());
-                }
-                THashSet<NGeneralCache::TGlobalPortionAddress> removedPortions;
-                for (const auto& address : removedAddresses) {
-                    removedPortions.emplace(address.GetPortionAddressVerified());
-                }
-                TDataAccessorsResult result;
-                result.AddData(std::move(objects));
-                result.AddRemovedData(std::move(removedPortions));
-                for (auto&& i : errorAddresses.GetErrors()) {
-                    result.AddError(i.first.GetPortionAddressVerified().GetPathId(), i.second);
-                }
-                AccessorsCallback->OnResult(RequestId, std::move(result));
-            }
-
-        public:
-            TAdapterCallback(const std::shared_ptr<IDataAccessorRequestsSubscriber>& accCallback, const ui64 requestId)
-                : AccessorsCallback(accCallback)
-                , RequestId(requestId)
-            {
-            }
-        };
-
-        THashSet<NGeneralCache::TAccessorCacheAddress> addresses;
-        for (auto&& address : request->BuildAddresses(GetTabletActorId())) {
-            addresses.emplace(NGeneralCache::TAccessorCacheAddress(address));
-        }
-        NKikimr::NGeneralCache::TServiceOperator<NGeneralCache::TPortionsMetadataCachePolicy>::AskObjects(request->GetConsumer(),
-            std::move(addresses), std::make_shared<TAdapterCallback>(request->ExtractSubscriber(), request->GetRequestId()));
-    }
+    void DoAskData(const std::shared_ptr<TDataAccessorsRequest>& request) override;
 
     virtual void DoAddPortion(const std::shared_ptr<TPortionDataAccessor>& accessor) override {
         THashMap<NGeneralCache::TAccessorCacheAddress, NGeneralCache::TAccessorCacheObject> add;

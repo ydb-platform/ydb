@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include <library/cpp/json/writer/json_value.h>
 
@@ -47,13 +48,23 @@ struct TDictionaryAccessorData : IAdditionalAccessorData {
 };
 
 class TSubColumnsAccessorData: public IAdditionalAccessorData {
+public:
+    struct TPathNames {
+        std::vector<std::shared_ptr<const TString>> KeyPaths;
+        std::vector<std::shared_ptr<const TString>> OtherPaths;
+    };
+
 private:
     const NKikimrArrowAccessorProto::TSubColumnsAccessorData Proto;
+    const std::optional<TPathNames> PathNames;
 
 public:
-    explicit TSubColumnsAccessorData(NKikimrArrowAccessorProto::TSubColumnsAccessorData proto);
+    explicit TSubColumnsAccessorData(
+        NKikimrArrowAccessorProto::TSubColumnsAccessorData proto, std::optional<TPathNames> pathNames = std::nullopt);
 
     const NKikimrArrowAccessorProto::TSubColumnsAccessorData& GetProto() const;
+    const std::optional<TPathNames>& GetPathNames() const;
+    std::shared_ptr<TSubColumnsAccessorData> WithPathNames(TPathNames pathNames) const;
     std::optional<NKikimrArrowAccessorProto::TAdditionalAccessorData> SerializeToProto() const override;
     NJson::TJsonValue DebugJson() const override;
 };

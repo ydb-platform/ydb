@@ -24,7 +24,7 @@ std::shared_ptr<NKikimr::NOlap::IBlobsReadingAction> TOperator::DoStartReadingAc
     return std::make_shared<TReadingAction>(GetStorageId(), BlobCacheActorId);
 }
 
-void TOperator::DoStartGCAction(const std::shared_ptr<IBlobsGCAction>& action) const {
+void TOperator::DoStartGCAction(const std::shared_ptr<IBlobsGCAction>& action) {
     auto gcTask = dynamic_pointer_cast<TGCTask>(action);
     YDB_LOG_VERIFY(!!gcTask);
     YDB_LOG_DEBUG("",

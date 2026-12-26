@@ -32,7 +32,7 @@ protected:
         return nullptr;
     }
 
-    virtual void DoStartGCAction(const std::shared_ptr<IBlobsGCAction>& /*action*/) const override {
+    virtual void DoStartGCAction(const std::shared_ptr<IBlobsGCAction>& /*action*/) override {
         YDB_LOG_VERIFY(false,
             {"problem", "unimplemented method"});
     };

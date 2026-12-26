@@ -43,8 +43,9 @@ protected:
     virtual std::shared_ptr<IBlobsWritingAction> DoStartWritingAction() override;
     virtual std::shared_ptr<IBlobsReadingAction> DoStartReadingAction() override;
     virtual std::shared_ptr<IBlobsGCAction> DoCreateGCAction(const std::shared_ptr<TRemoveGCCounters>& counters) const override;
-    virtual void DoStartGCAction(const std::shared_ptr<IBlobsGCAction>& action) const override;
+    virtual void DoStartGCAction(const std::shared_ptr<IBlobsGCAction>& action) override;
     virtual bool DoLoad(IBlobManagerDb& dbBlobs) override;
+    virtual bool DoStop() override;
     virtual void DoOnTieringModified(const std::shared_ptr<NColumnShard::ITiersManager>& tiers) override;
 
 public:

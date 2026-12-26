@@ -51,6 +51,7 @@ SRCS(
     ut_normalizer.cpp
     ut_leaked_operations_normalizer.cpp
     ut_stale_backup_transactions_normalizer.cpp
+    ut_columnshard_tier_recovery.cpp
     ut_backup.cpp
     ut_flow_control_manager.cpp
     ut_blob_cache.cpp

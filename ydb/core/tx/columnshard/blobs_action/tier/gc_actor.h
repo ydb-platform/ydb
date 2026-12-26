@@ -46,6 +46,7 @@ public:
         switch (ev->GetTypeRewrite()) {
             hFunc(NWrappers::NExternalStorage::TEvDeleteObjectResponse, Handle);
             hFunc(NWrappers::NExternalStorage::TEvDeleteObjectRequest, Handle);
+            cFunc(NActors::TEvents::TEvPoisonPill::EventType, PassAway);
             default:
                 TBase::StateWork(ev);
         }

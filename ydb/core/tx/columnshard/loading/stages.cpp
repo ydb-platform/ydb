@@ -287,25 +287,36 @@ bool TTiersManagerInitializer::DoExecute(NTabletFlatExecutor::TTransactionContex
         return false;
     }
 
+    THashSet<NTiers::TExternalStorageId> usedTiers;
     while (!rowset.EndOfSet()) {
         NKikimrTxColumnShard::TTableVersionInfo versionInfo;
         YDB_LOG_VERIFY(versionInfo.ParseFromString(rowset.GetValue<Schema::TableVersionInfo::InfoProto>()));
         if (versionInfo.GetTtlSettings().HasEnabled()) {
             NOlap::TTiering tiering;
             tiering.DeserializeFromProto(versionInfo.GetTtlSettings().GetEnabled()).Validate();
-            Self->Tiers->ActivateTiers(tiering.GetUsedTiers(), false);
+            const auto versionTiers = tiering.GetUsedTiers();
+            usedTiers.insert(versionTiers.begin(), versionTiers.end());
         }
 
         if (!rowset.Next()) {
             return false;
         }
     }
+    Self->Tiers->ActivateTiers(usedTiers, false);
+
+    // Construct all tier operators before the storage initialization stage loads their queues.
+    for (const auto& tierId : usedTiers) {
+        Self->StoragesManager->GetOperator(tierId.ToString());
+    }
     return true;
 }
 
 bool TTiersManagerInitializer::DoPrecharge(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& /*ctx*/) {
     NIceDb::TNiceDb db(txc.DB);
-    return Schema::Precharge<Schema::TableVersionInfo>(db, txc.DB.GetScheme());
+    return (int)Schema::Precharge<Schema::TableVersionInfo>(db, txc.DB.GetScheme()) &
+           (int)Schema::Precharge<Schema::TierBlobsToDelete>(db, txc.DB.GetScheme()) &
+           (int)Schema::Precharge<Schema::TierBlobsToDeleteWT>(db, txc.DB.GetScheme()) &
+           (int)Schema::Precharge<Schema::TierBlobsDraft>(db, txc.DB.GetScheme());
 }
 
 }   // namespace NKikimr::NColumnShard::NLoading

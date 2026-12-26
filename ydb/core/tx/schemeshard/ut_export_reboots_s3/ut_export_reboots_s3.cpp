@@ -1207,7 +1207,9 @@ Y_UNIT_TEST_SUITE(TExportToS3WithRebootsTests) {
     }
 
     Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(ShouldSucceedOnParquetWithComplexTypesColumnTable, 2, 1, false) {
-        RunExport<false>(t, {
+        TExportEnv<false> env(TTestData::Items(EPathTypeColumnTable), MakeParquetSettings());
+
+        Run({
             TTypedScheme{
                 EPathTypeColumnTable,
                 R"(
@@ -1227,7 +1229,13 @@ Y_UNIT_TEST_SUITE(TExportToS3WithRebootsTests) {
                     }
                 )"
             },
-        }, {{"/MyRoot/ColumnTable", ""}}, TTestWithReboots::GetDefaultTestEnvOptions(), MakeParquetSettings());
+        }, env.Request, t, [&env](TTestActorRuntime& runtime) {
+            env.SetupRuntime(runtime);
+            auto& flags = runtime.GetAppData().FeatureFlags;
+            flags.SetEnableColumnshardInterval(true);
+            flags.SetEnableColumnshardUuid(true);
+            flags.SetEnableColumnshardDyNumber(true);
+        });
     }
 
     Y_UNIT_TEST_WITH_REBOOTS_BUCKETS(CancelShouldSucceedOnSingleShardTableWithParquet, 2, 1, false) {

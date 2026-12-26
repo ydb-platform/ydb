@@ -392,7 +392,7 @@ public:
                     {"/viewer/commit_offset", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/hotkeys", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/put_record", {EViewerEndpointAccessType::Database, true}},
-                    {"/viewer/tenantinfo", {EViewerEndpointAccessType::Database, true}},
+                    {"/viewer/tenantinfo", {EViewerEndpointAccessType::Database, false}},
                     {"/viewer/whoami", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/query", {EViewerEndpointAccessType::Database, true}},
                     {"/viewer/acl", {EViewerEndpointAccessType::Database, true}},

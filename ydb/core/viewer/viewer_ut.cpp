@@ -2,6 +2,7 @@
 #include <ydb/core/mon/ut_utils/ut_utils.h>
 #include <ydb/core/path_aliasing/path_normalizer.h>
 #include <ydb/library/testlib/helpers.h>
+#include <ydb/library/testlib/service_mocks/access_service_mock.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
@@ -10,11 +11,13 @@
 #include <library/cpp/http/misc/httpcodes.h>
 #include <library/cpp/json/json_value.h>
 #include <library/cpp/json/json_reader.h>
+#include <library/cpp/json/json_writer.h>
 #include <util/generic/set.h>
 #include <util/stream/null.h>
 #include <util/string/join.h>
 #include <ydb/core/viewer/protos/viewer.pb.h>
 #include <ydb/core/base/bridge.h>
+#include <ydb/core/base/ticket_parser.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/blobstorage/base/bridge_events.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
@@ -1090,7 +1093,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             UNIT_ASSERT_VALUES_EQUAL(httpClient.DoGet("/viewer/capabilities?database=/alias&direct=true", &caps,
                 authenticated ? headers : TKeepAliveHttpClient::THeaders{}), HTTP_OK);
             const auto result = NJson::ReadJsonTree(&caps, true);
-            UNIT_ASSERT(result["Capabilities"].Has("/viewer/tenantinfo"));
+            UNIT_ASSERT_VALUES_EQUAL(result["Capabilities"]["/viewer/tenantinfo"].GetUInteger(), 10);
             UNIT_ASSERT_VALUES_EQUAL(result["Settings"]["Database"].Has("BridgeModeEnabled"), authenticated);
         }
 
@@ -9610,3 +9613,262 @@ Y_UNIT_TEST_SUITE(Viewer) {
     }
 
 }
+
+namespace NKikimr::NViewerTests {
+namespace {
+
+namespace NIam = yandex::cloud::priv::accessservice::v2;
+
+constexpr TStringBuf Batch = R"({"databases":[
+    {"database_id":"db-1","folder_id":"folder-1"},
+    {"database_id":"db-2","folder_id":"folder-1"},
+    {"database_id":"db-3","folder_id":"folder-2"}
+]})";
+
+struct TSetup {
+    TPortManager Ports;
+    TTicketParserAccessServiceMock AccessService;
+    std::unique_ptr<grpc::Server> AccessServer;
+    std::unique_ptr<Tests::TServer> Server;
+    const ui16 MonPort = Ports.GetPort();
+    TKeepAliveHttpClient Http{"localhost", MonPort};
+    NJson::TJsonValue Result;
+
+    explicit TSetup(bool enableExtraSidsControl = true, bool configureMonitoring = true) {
+        AccessService.AllowedServiceTokens = {{"viewer", "folder"}};
+        AccessService.AllowedUserTokens = {"database", "monitoring", "admin"};
+        AccessService.AllowedServicePermissions = {{"viewer-ydb.developerApi.get", "folder"}};
+        AccessService.AllowedUserPermissions = {"database-ydb.developerApi.get", "monitoring-ydb.developerApi.get",
+            "admin-ydb.developerApi.get", "subject-ydb.schemas.getMetadata"};
+        AccessService.AllowedResourceIds = {"gizmo", "db-2"};
+        // Exclude the monitoring service's authorization of the caller.
+        AccessService.CaptureBulkAuthorizePermission = "ydb.schemas.getMetadata";
+
+        auto& responses = AccessService.BulkAuthorizeData;
+        responses["anonymous"].Response.mutable_subject()->mutable_anonymous_account();
+        responses["timeout"].Status = grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED, "Timeout");
+        responses["Bearer subject"].Response.mutable_unauthenticated_error()->set_message("Invalid token");
+
+        const TString endpoint = "localhost:" + ToString(Ports.GetPort());
+        grpc::ServerBuilder builder;
+        builder.AddListeningPort(endpoint, grpc::InsecureServerCredentials());
+        builder.RegisterService(&AccessService);
+        AccessServer = builder.BuildAndStart();
+        UNIT_ASSERT(AccessServer);
+
+        Tests::TServerSettings settings(Ports.GetPort());
+        settings.InitKikimrRunConfig().SetUseRealThreads(true).SetDomainName("Root")
+            .SetUseSectorMap(true).SetMonitoringPortOffset(MonPort, true);
+        settings.AuthConfig.SetUseAccessService(true);
+        settings.AuthConfig.SetAccessServiceType("Yandex_v2");
+        settings.AuthConfig.SetAccessServiceEndpoint(endpoint);
+        settings.AuthConfig.SetUseAccessServiceTLS(false);
+        settings.FeatureFlags.SetEnableExtraSidsControlForHttpViewer(enableExtraSidsControl);
+        auto* security = settings.AppConfig->MutableDomainsConfig()->MutableSecurityConfig();
+        security->SetEnforceUserTokenCheckRequirement(true);
+        security->ClearDefaultUserSIDs();
+        security->AddAdministrationAllowedSIDs("root@builtin");
+        security->AddAdministrationAllowedSIDs("admin@as");
+        if (configureMonitoring) {
+            security->AddMonitoringAllowedSIDs("monitoring@as");
+        }
+        security->AddViewerAllowedSIDs("viewer@as");
+        security->AddViewerAllowedSIDs("viewer@builtin");
+        security->AddViewerAllowedSIDs("anonymous@as");
+        security->AddDatabaseAllowedSIDs("database@as");
+
+        Server = std::make_unique<Tests::TServer>(settings);
+        Server->EnableGRpc(Ports.GetPort());
+        Tests::TClient client(settings);
+        client.SetSecurityToken("root@builtin");
+        client.InitRootScheme();
+        WaitForHttpReady(Http);
+    }
+
+    unsigned Post(TStringBuf body, const char* subject = "subject", const char* authorization = "Bearer viewer",
+                  TStringBuf url = "/viewer/tenantinfo") {
+        TKeepAliveHttpClient::THeaders headers{{"Content-Type", "application/json"}};
+        if (authorization) {
+            headers["Authorization"] = authorization;
+        }
+        if (subject) {
+            headers["X-YaCloud-SubjectToken"] = subject;
+        }
+        TStringStream response;
+        const auto status = Http.DoPost(url, body, &response, headers);
+        if (status == HTTP_OK) {
+            Result = NJson::ReadJsonTree(&response, true);
+        }
+        return status;
+    }
+};
+
+} // namespace
+
+Y_UNIT_TEST_SUITE(ViewerTenantInfo) {
+    Y_UNIT_TEST(PostPreflight) {
+        TSetup setup;
+        const TKeepAliveHttpClient::THeaders headers{
+            {"Origin", "https://example.org"},
+            {"Access-Control-Request-Method", "POST"},
+            {"Access-Control-Request-Headers", "Authorization,X-YaCloud-SubjectToken"},
+        };
+        for (TStringBuf url : {"/viewer/tenantinfo", "/viewer/json/tenantinfo"}) {
+            THttpHeaders response;
+            const auto status = setup.Http.DoRequest("OPTIONS", url, "", nullptr, headers, &response);
+            UNIT_ASSERT_VALUES_EQUAL_C(status, HTTP_NO_CONTENT, url);
+            const auto* allowed = response.FindHeader("Access-Control-Allow-Headers");
+            UNIT_ASSERT_C(allowed, url);
+            UNIT_ASSERT_STRING_CONTAINS(allowed->Value(), "Authorization");
+            UNIT_ASSERT_STRING_CONTAINS(allowed->Value(), "X-YaCloud-SubjectToken");
+        }
+    }
+
+    Y_UNIT_TEST(CallerAccess) {
+        TSetup setup;
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", nullptr), HTTP_UNAUTHORIZED);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer invalid"), HTTP_FORBIDDEN);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer database"), HTTP_FORBIDDEN);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer database", "/viewer/tenantinfo?database=/Root"), HTTP_FORBIDDEN);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer database", "/viewer/json/tenantinfo"), HTTP_FORBIDDEN);
+        for (const auto* url : {"/viewer/tenantinfo?database=", "/viewer/tenantinfo?tenant=/Root",
+                                "/viewer/json/tenantinfo?path=/Root"}) {
+            TStringStream response;
+            UNIT_ASSERT_VALUES_EQUAL_C(setup.Http.DoGet(url, &response, {{"Authorization", "Bearer database"}}), HTTP_BAD_REQUEST, url);
+        }
+        with_lock (setup.AccessService.MetadataMutex) {
+            UNIT_ASSERT(setup.AccessService.Batches.empty());
+        }
+        for (const auto* caller : {"viewer@builtin", "Bearer anonymous", "root@builtin", "Bearer monitoring", "Bearer admin"}) {
+            UNIT_ASSERT_VALUES_EQUAL_C(setup.Post(Batch, "subject", caller), HTTP_OK, caller);
+        }
+    }
+
+    Y_UNIT_TEST(CallerAccessWithoutExtraSidsControl) {
+        TSetup setup(/* enableExtraSidsControl */ false);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer database"), HTTP_FORBIDDEN);
+        with_lock (setup.AccessService.MetadataMutex) {
+            UNIT_ASSERT(setup.AccessService.Batches.empty());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer viewer", "/viewer/json/tenantinfo"), HTTP_OK);
+    }
+
+    Y_UNIT_TEST(EmptyMonitoringSIDsAllowGetAndPost) {
+        TSetup setup(/* enableExtraSidsControl */ true, /* configureMonitoring */ false);
+        TStringStream response;
+        UNIT_ASSERT_VALUES_EQUAL(setup.Http.DoGet("/viewer/tenantinfo?direct=true", &response,
+            {{"Authorization", "Bearer database"}}), HTTP_OK);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer database"), HTTP_OK);
+        with_lock (setup.AccessService.MetadataMutex) {
+            UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.size(), 1);
+        }
+    }
+
+    Y_UNIT_TEST(DatabasePermissions) {
+        TSetup setup;
+        const TString url = "/viewer/tenantinfo?direct=true";
+        TStringStream response;
+        UNIT_ASSERT_VALUES_EQUAL(setup.Http.DoGet(url, &response, {
+            {"Authorization", "Bearer viewer"}, {"X-YaCloud-SubjectToken", "subject"}}), HTTP_OK);
+        const auto info = NJson::ReadJsonTree(&response, true);
+        UNIT_ASSERT(info.Has("Version"));
+        UNIT_ASSERT(!info.Has("allowed_database_ids"));
+        with_lock (setup.AccessService.MetadataMutex) {
+            UNIT_ASSERT(setup.AccessService.Batches.empty());
+        }
+
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer viewer", url), HTTP_OK);
+        UNIT_ASSERT(setup.Result["allowed_database_ids"] == NJson::TJsonArray{"db-2"});
+        UNIT_ASSERT(!setup.Result.Has("TenantInfo"));
+        UNIT_ASSERT(!setup.Result.Has("Version"));
+        with_lock (setup.AccessService.MetadataMutex) {
+            UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.size(), 1);
+            const auto& request = setup.AccessService.Batches.front();
+            UNIT_ASSERT_VALUES_EQUAL(request.iam_token(), "subject");
+            UNIT_ASSERT(request.result_filter() == NIam::BulkAuthorizeRequest::ALL_FAILED);
+            UNIT_ASSERT_VALUES_EQUAL(request.actions().items_size(), 3);
+            for (int i = 0; i < 3; ++i) {
+                const auto& action = request.actions().items(i);
+                UNIT_ASSERT_VALUES_EQUAL(action.permission(), "ydb.schemas.getMetadata");
+                UNIT_ASSERT_VALUES_EQUAL(action.resource_path_size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(action.resource_path(0).type(), "ydb.database");
+                UNIT_ASSERT_VALUES_EQUAL(action.resource_path(0).id(), "db-" + ToString(i + 1));
+                UNIT_ASSERT_VALUES_EQUAL(action.resource_path(1).type(), "resource-manager.folder");
+                UNIT_ASSERT_VALUES_EQUAL(action.resource_path(1).id(), i == 2 ? "folder-2" : "folder-1");
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "denied"), HTTP_OK);
+        UNIT_ASSERT(setup.Result["allowed_database_ids"] == NJson::TJsonArray{});
+
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(R"({"databases":[
+            {"database_id":"db-2","folder_id":"folder-1"},
+            {"database_id":"db-2","folder_id":"folder-1"},
+            {"database_id":"db-2","folder_id":"folder-2"}
+        ]})"), HTTP_OK);
+        UNIT_ASSERT(setup.Result["allowed_database_ids"] == NJson::TJsonArray{"db-2"});
+        with_lock (setup.AccessService.MetadataMutex) {
+            UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.back().actions().items_size(), 2);
+        }
+    }
+
+    Y_UNIT_TEST(BatchValidation) {
+        TSetup setup;
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, nullptr), HTTP_BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, ""), HTTP_BAD_REQUEST);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, " \t "), HTTP_BAD_REQUEST);
+        for (const auto* body : {"{", "{}", R"({"databases":{}})", R"({"databases":[]})",
+                R"({"databases":[null]})", R"({"databases":[{"folder_id":"folder"}]})",
+                R"({"databases":[{"database_id":"db"}]})", R"({"databases":[{"database_id":"db","folder_id":""}]})",
+                R"({"databases":[{"database_id":1,"folder_id":"folder"}]})"}) {
+            UNIT_ASSERT_VALUES_EQUAL_C(setup.Post(body), HTTP_BAD_REQUEST, body);
+        }
+        NJson::TJsonValue batch;
+        for (size_t i = 0; i < 1001; ++i) {
+            batch["databases"].AppendValue(NJson::TJsonMap{{"database_id", "db-" + ToString(i)}, {"folder_id", "folder"}});
+        }
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(NJson::WriteJson(batch, false)), HTTP_BAD_REQUEST);
+        batch["databases"].GetArraySafe().pop_back();
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(NJson::WriteJson(batch, false)), HTTP_OK);
+        with_lock (setup.AccessService.MetadataMutex) {
+            UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.front().actions().items_size(), 1000);
+        }
+    }
+
+    Y_UNIT_TEST(BatchErrors) {
+        TSetup setup;
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "Bearer subject"), HTTP_BAD_GATEWAY);
+        with_lock (setup.AccessService.MetadataMutex) {
+            UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.front().iam_token(), "Bearer subject");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "timeout"), HTTP_BAD_GATEWAY);
+    }
+
+    Y_UNIT_TEST(BatchTimeoutWithoutTicketParserReply) {
+        TPortManager ports;
+        Tests::TServerSettings settings(ports.GetPort());
+        settings.SetNodeCount(1).SetUseRealThreads(false).SetDomainName("Root").SetUseSectorMap(true).InitKikimrRunConfig();
+        Tests::TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        TBlockEvents<TEvTicketParser::TEvBulkAuthorizeTicket> pending(runtime);
+
+        const auto sender = runtime.AllocateEdgeActor();
+        auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
+        NHttp::THttpIncomingRequestPtr request = new NHttp::THttpIncomingRequest(
+            TStringBuilder() << "POST /viewer/tenantinfo HTTP/1.1\r\n"
+                "Content-Type: application/json\r\n"
+                "X-Forwarded-For: 127.0.0.1\r\n"
+                "X-YaCloud-SubjectToken: subject\r\n"
+                "Content-Length: " << Batch.size() << "\r\n\r\n" << Batch,
+            endpoint, {});
+        runtime.Send(new IEventHandle(MakeViewerID(0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+        auto reply = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(
+            sender, TEvTicketParser::TEvBulkAuthorizeTicket::Timeout + TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(pending.size(), 1);
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Response->Status, "504");
+    }
+}
+
+} // namespace NKikimr::NViewerTests

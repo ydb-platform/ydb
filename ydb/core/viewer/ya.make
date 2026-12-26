@@ -868,6 +868,7 @@ PEERDIR(
     ydb/core/kqp/common/simple
     ydb/core/kqp/script_executions/common
     ydb/core/mon
+    ydb/core/mon/audit
     ydb/core/node_whiteboard
     ydb/core/path_aliasing
     ydb/core/protos

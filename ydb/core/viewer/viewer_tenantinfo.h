@@ -9,8 +9,15 @@
 #include "wb_aggregate.h"
 #include "wb_merge.h"
 #include <ydb/core/base/memory_stats.h>
+#include <ydb/core/base/ticket_parser.h>
 #include <ydb/core/blobstorage/base/bridge_events.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_config.h>
+#include <ydb/core/mon/audit/audit.h>
+#include <library/cpp/json/json_value.h>
+#include <util/generic/guid.h>
+#include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
+#include <util/string/strip.h>
 
 namespace NKikimr::NViewer {
 
@@ -72,6 +79,8 @@ class TJsonTenantInfo : public TViewerPipeClient {
     TString RootId; // id of root domain (tenant)
     NKikimrViewer::TTenantInfo Result;
 
+    static constexpr auto MetadataPermission = "ydb.schemas.getMetadata";
+
     struct TStorageQuota {
         uint64 SoftQuota = 0;
         uint64 HardQuota = 0;
@@ -125,7 +134,111 @@ public:
         return TBase::MakeRequestSchemeShardDescribe(schemeShardId, path, options);
     }
 
+private:
+    bool FillAccessEntries(TEvTicketParser::TEvBulkAuthorizeTicket& request) const {
+        const auto& databases = PostData["databases"].GetArray();
+        if (databases.empty() || databases.size() > TEvTicketParser::TEvBulkAuthorizeTicket::MaxPermissions) {
+            return false;
+        }
+
+        request.Entries.reserve(databases.size());
+        for (const auto& database : databases) {
+            const auto& databaseId = database["database_id"].GetString();
+            const auto& folderId = database["folder_id"].GetString();
+            if (StripString(databaseId).empty() || StripString(folderId).empty()) {
+                return false;
+            }
+            request.Entries.push_back({
+                {TEvTicketParser::TEvAuthorizeTicket::Required(MetadataPermission)},
+                {{"database_id", databaseId}, {"folder_id", folderId}},
+            });
+        }
+        return true;
+    }
+
+    void ReplyAccessError() {
+        Error = "Bad Gateway";
+        auto response = HttpEvent->Get()->Request->CreateResponse("502", "Bad Gateway", "text/plain", "IAM authorization failed");
+        Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(std::move(response)));
+        PassAway();
+    }
+
+    void HandlePost(const NHttp::THttpIncomingRequest& http) {
+        if (!Viewer->CheckAccessViewer(GetRequest())) {
+            return ReplyAndPassAway(GETHTTPACCESSDENIED("text/plain"), "Access denied");
+        }
+
+        const NHttp::THeaders headers(http.Headers);
+        const auto subjectToken = StripString(headers.Get("X-YaCloud-SubjectToken"));
+        if (subjectToken.empty()) {
+            return ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "X-YaCloud-SubjectToken is required"));
+        }
+
+        TString requestId(headers.Get("X-Request-Id"));
+        if (requestId.empty()) {
+            requestId = CreateGuidAsString();
+        }
+        auto request = MakeHolder<TEvTicketParser::TEvBulkAuthorizeTicket>(TString(subjectToken),
+            TEvTicketParser::TEvAuthorizeTicket::TTraceContext{NMonitoring::NAudit::ExtractRemoteAddress(&http), std::move(requestId)});
+        if (!FillAccessEntries(*request)) {
+            return ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Expected 1 to 1000 databases with database_id and folder_id"));
+        }
+        Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(), IEventHandle::FlagTrackDelivery);
+        Send(MakeTicketParserID(), request.Release(), IEventHandle::FlagTrackDelivery);
+        Become(&TThis::StateCheckingAccess, TEvTicketParser::TEvBulkAuthorizeTicket::Timeout, new TEvents::TEvWakeup());
+    }
+
+    STATEFN(StateCheckingAccess) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvTicketParser::TEvBulkAuthorizeTicketResult, Handle);
+            hFunc(TEvents::TEvUndelivered, Handle);
+            cFunc(TEvents::TSystem::Wakeup, HandleAccessTimeout);
+            default:
+                return TBase::StateWork(ev);
+        }
+    }
+
+    void Handle(TEvTicketParser::TEvBulkAuthorizeTicketResult::TPtr& ev) {
+        const auto& result = *ev->Get();
+        if (result.HasError()) {
+            return ReplyAccessError();
+        }
+        NJson::TJsonValue json;
+        auto& allowed = json["allowed_database_ids"];
+        allowed.SetType(NJson::JSON_ARRAY);
+        THashSet<TString> emitted;
+        for (const auto& entry : result.GrantedEntries) {
+            for (const auto& [name, value] : entry.Attributes) {
+                if (name == "database_id" && emitted.insert(value).second) {
+                    allowed.AppendValue(value);
+                }
+            }
+        }
+        ReplyAndPassAway(GetHTTPOKJSON(json));
+    }
+
+    void Handle(TEvents::TEvUndelivered::TPtr& ev) {
+        if (ev->Get()->SourceType == TEvTicketParser::EvBulkAuthorizeTicket) {
+            return ReplyAccessError();
+        }
+        TBase::Undelivered(ev);
+    }
+
+    void HandleAccessTimeout() {
+        ReplyAndPassAway(GetHTTPGATEWAYTIMEOUT("text/plain", "IAM authorization timed out"));
+    }
+
+public:
     void Bootstrap() override {
+        const auto& http = *HttpEvent->Get()->Request;
+        if (http.Method == "POST") {
+            return HandlePost(http);
+        }
+
+        if (AppData()->FeatureFlags.GetEnableExtraSidsControlForHttpViewer() && HttpEvent->Get()->Database.empty() && IsStrictDatabaseOnlyRequest()) {
+            return ReplyAndPassAway(GetHTTPBADREQUEST("text/plain",
+                TStringBuilder() << "`database` is required for " << http.GetURI()));
+        }
         if (NeedToRedirect()) {
             return;
         }
@@ -1497,6 +1610,53 @@ public:
             .Type = "integer",
         });
         yaml.SetResponseSchema(TProtoToYaml::ProtoToYamlSchema<NKikimrViewer::TTenantInfo>());
+        yaml.Root["post"] = YAML::Load(R"(
+            tags: [viewer]
+            summary: Check access to database metadata
+            description: Requires viewer access or higher. Checks ydb.schemas.getMetadata for the subject.
+            parameters:
+              - name: X-YaCloud-SubjectToken
+                in: header
+                required: true
+                description: User IAM token without the Bearer prefix
+                schema: {type: string}
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            type: object
+                            required: [databases]
+                            properties:
+                                databases:
+                                    type: array
+                                    minItems: 1
+                                    maxItems: 1000
+                                    items:
+                                        type: object
+                                        required: [database_id, folder_id]
+                                        properties:
+                                            database_id: {type: string, minLength: 1}
+                                            folder_id: {type: string, minLength: 1}
+            responses:
+                200:
+                    description: Databases accessible to the subject
+                    content:
+                        application/json:
+                            schema:
+                                type: object
+                                required: [allowed_database_ids]
+                                properties:
+                                    allowed_database_ids:
+                                        type: array
+                                        uniqueItems: true
+                                        items: {type: string}
+                400: {description: Invalid batch or missing X-YaCloud-SubjectToken}
+                401: {description: Authentication required}
+                403: {description: Caller lacks viewer access or supplied invalid credentials}
+                502: {description: Authorization failed or the authorization service reported a timeout}
+                504: {description: Viewer did not receive an authorization result within 10 seconds}
+        )");
         return yaml;
     }
 };

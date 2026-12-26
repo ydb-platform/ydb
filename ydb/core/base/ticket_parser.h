@@ -6,6 +6,8 @@
 #include <ydb/library/login/login.h>
 #include <util/string/builder.h>
 
+#include <vector>
+
 namespace NKikimr {
     struct TEvTicketParser {
         enum EEv {
@@ -14,9 +16,11 @@ namespace NKikimr {
             EvRefreshTicket,
             EvDiscardTicket,
             EvUpdateLoginSecurityState,
+            EvBulkAuthorizeTicket,
 
             // replies
             EvAuthorizeTicketResult = EvAuthorizeTicket + 512,
+            EvBulkAuthorizeTicketResult,
 
             EvEnd
         };
@@ -24,6 +28,7 @@ namespace NKikimr {
         static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_TICKET_PARSER), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_TICKET_PARSER)");
 
         struct TEvAuthorizeTicket : TEventLocal<TEvAuthorizeTicket, EvAuthorizeTicket> {
+            // TODO(vlad-serikov): Move TTraceContext to TEvTicketParser and migrate its callers.
             struct TTraceContext {
                 TString PeerName;
                 TString RequestId;
@@ -31,9 +36,11 @@ namespace NKikimr {
                 TTraceContext(TString peerName, TString requestId)
                     : PeerName(std::move(peerName))
                     , RequestId(std::move(requestId))
-                {}
+                {
+                }
             };
 
+            // TODO(vlad-serikov): Move TPermission, TEntry and the permission helpers to TEvTicketParser together.
             struct TPermission {
                 TString Permission;
                 bool Required = false;
@@ -67,12 +74,14 @@ namespace NKikimr {
                 TEntry(const TVector<TString>& permissions, const TVector<std::pair<TString, TString>>& attributes)
                     : Permissions(ToPermissions(permissions))
                     , Attributes(attributes)
-                {}
+                {
+                }
 
                 TEntry(const TVector<TPermission>& permissions, const TVector<std::pair<TString, TString>>& attributes)
                     : Permissions(permissions)
                     , Attributes(attributes)
-                {}
+                {
+                }
             };
 
             const TString Database;
@@ -83,8 +92,8 @@ namespace NKikimr {
             const bool TicketIsClientCertificate = false;
             const TTraceContext TraceContext;
 
-            // if two identical permissions with different attributies are specified,
-            // only one of them will be processed. Which one is not guaranteed
+            // Only one set of attributes is checked for each permission name.
+            // Use TEvBulkAuthorizeTicket for independent checks on multiple resources.
             const std::vector<TEntry> Entries;
 
             struct TAccessKeySignature {
@@ -131,6 +140,21 @@ namespace NKikimr {
             }
         };
 
+        struct TEvBulkAuthorizeTicket : TEventLocal<TEvBulkAuthorizeTicket, EvBulkAuthorizeTicket> {
+            static constexpr size_t MaxPermissions = 1000;
+            static constexpr TDuration Timeout = TDuration::Seconds(10);
+
+            TString Ticket;
+            TEvAuthorizeTicket::TTraceContext TraceContext;
+            std::vector<TEvAuthorizeTicket::TEntry> Entries;
+
+            TEvBulkAuthorizeTicket(TString ticket, TEvAuthorizeTicket::TTraceContext traceContext)
+                : Ticket(std::move(ticket))
+                , TraceContext(std::move(traceContext))
+            {
+            }
+        };
+
         struct TError {
             TString Message;
             TString LogMessage;
@@ -164,26 +188,10 @@ namespace NKikimr {
             }
         };
 
-        struct TEvAuthorizeTicketResult : TEventLocal<TEvAuthorizeTicketResult, EvAuthorizeTicketResult> {
+        struct TAuthorizeTicketResultBase {
             TString Ticket;
             TError Error;
-            TIntrusiveConstPtr<NACLib::TUserToken> Token;
-            const TString SerializedToken;
-            bool IsSuccess = false;
-
-            TEvAuthorizeTicketResult(const TString& ticket, const TIntrusiveConstPtr<NACLib::TUserToken>& token)
-                : Ticket(ticket)
-                , Token(token)
-                , SerializedToken(token ? token->GetSerializedToken() : "")
-                , IsSuccess(true)
-            {
-            }
-
-            TEvAuthorizeTicketResult(const TString& ticket, const TError& error)
-                : Ticket(ticket)
-                , Error(error)
-                , IsSuccess(false)
-            {}
+            bool IsSuccess = true;
 
             void SetError(const TError& error) {
                 Error = error;
@@ -193,6 +201,59 @@ namespace NKikimr {
             bool HasError() const {
                 return !IsSuccess;
             }
+
+        protected:
+            explicit TAuthorizeTicketResultBase(const TString& ticket)
+                : Ticket(ticket)
+            {
+            }
+
+            TAuthorizeTicketResultBase(const TString& ticket, const TError& error)
+                : Ticket(ticket)
+                , Error(error)
+                , IsSuccess(false)
+            {
+            }
+        };
+
+        struct TEvAuthorizeTicketResult
+            : TEventLocal<TEvAuthorizeTicketResult, EvAuthorizeTicketResult>
+            , TAuthorizeTicketResultBase
+        {
+            TIntrusiveConstPtr<NACLib::TUserToken> Token;
+            const TString SerializedToken;
+
+            TEvAuthorizeTicketResult(const TString& ticket, const TIntrusiveConstPtr<NACLib::TUserToken>& token)
+                : TAuthorizeTicketResultBase(ticket)
+                , Token(token)
+                , SerializedToken(token ? token->GetSerializedToken() : "")
+            {
+            }
+
+            TEvAuthorizeTicketResult(const TString& ticket, const TError& error)
+                : TAuthorizeTicketResultBase(ticket, error)
+            {
+            }
+        };
+
+        struct TEvBulkAuthorizeTicketResult
+            : TEventLocal<TEvBulkAuthorizeTicketResult, EvBulkAuthorizeTicketResult>
+            , TAuthorizeTicketResultBase
+        {
+            // Return only granted permissions. Entry and permission order is unspecified.
+            // Omit entries with no grants or any denied required permission.
+            std::vector<TEvAuthorizeTicket::TEntry> GrantedEntries;
+
+            TEvBulkAuthorizeTicketResult(const TString& ticket, std::vector<TEvAuthorizeTicket::TEntry> grantedEntries)
+                : TAuthorizeTicketResultBase(ticket)
+                , GrantedEntries(std::move(grantedEntries))
+            {
+            }
+
+            TEvBulkAuthorizeTicketResult(const TString& ticket, const TError& error)
+                : TAuthorizeTicketResultBase(ticket, error)
+            {
+            }
         };
 
         struct TEvRefreshTicket : TEventLocal<TEvRefreshTicket, EvRefreshTicket> {
@@ -200,7 +261,8 @@ namespace NKikimr {
 
             TEvRefreshTicket(const TString& ticket)
                 : Ticket(ticket)
-            {}
+            {
+            }
         };
 
         struct TEvDiscardTicket : TEventLocal<TEvDiscardTicket, EvDiscardTicket> {
@@ -208,7 +270,8 @@ namespace NKikimr {
 
             TEvDiscardTicket(const TString& ticket)
                 : Ticket(ticket)
-            {}
+            {
+            }
         };
 
         struct TEvUpdateLoginSecurityState : TEventLocal<TEvUpdateLoginSecurityState, EvUpdateLoginSecurityState> {

@@ -20,6 +20,7 @@ SRCS(
     ut_dictionary.cpp
     ut_sparsed.cpp
     ut_key_ownership.cpp
+    ut_payload.cpp
 )
 
 YQL_LAST_ABI_VERSION()

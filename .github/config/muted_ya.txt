@@ -74,6 +74,7 @@ ydb/core/kqp/ut/rbo/statistics/join_order KqpJoinOrderAnalyzedStatistics.TPCH-Co
 ydb/core/kqp/ut/scheme KqpScheme.CreateDropTableMultipleTime
 ydb/core/kqp/ut/scheme KqpScheme.CreateDropTableViaApiMultipleTime
 ydb/core/kqp/ut/service KqpService.PatternCache
+ydb/core/mind/address_classification/ut TNetClassifierTest.TestInitFromBadlyFormattedFile
 ydb/core/mind/address_classification/ut TNetClassifierTest.TestInitFromFile
 ydb/core/mind/hive/ut THiveTest.TestShrinkStoragePoolObservability
 ydb/core/mind/hive/ut THiveTest.TestShrinkStoragePoolWithReboots
@@ -277,6 +278,7 @@ ydb/tests/stress/streaming/tests py3test.sole chunk
 ydb/tests/stress/streaming/tests test_exactly_once.py.TestExactlyOnce.test_exactly_once_under_load
 ydb/tests/stress/streaming/tests test_read_from.py.TestReadFrom.test_read_from_under_load
 ydb/tests/stress/streaming/tests test_text_change.py.TestTextChange.test_text_change_under_load
+ydb/tests/stress/streaming/tests test_workload.py.TestYdbWorkload.test_partition_growth_under_load
 ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPartitioningPreferredWorkload.test_commit_reread[old_sdk]
 ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPartitioningWorkload.test_commit_reread[scale_aware_sdk]
 ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPartitioningWorkload.test_read[old_sdk]

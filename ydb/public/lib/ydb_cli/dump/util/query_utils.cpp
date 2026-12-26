@@ -257,7 +257,11 @@ TString GetDatabase(const TString& query) {
     return GetToken(query, R"(-- database: ")");
 }
 
-TVector<TSecretSetting> GetSecretSettings(const TString& query) {
+TString GetExternalDataSourceName(const TString& query) {
+    return GetToken(query, "CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `");
+}
+
+TVector<TSecretSetting> GetSecretSettings(const TString& query, TStringBuf extraSetting) {
     static const TVector<TString> SECRET_SETTING_NAMES = [] {
         static const TVector<TString> settings = {
             "TOKEN_SECRET",
@@ -276,10 +280,10 @@ TVector<TSecretSetting> GetSecretSettings(const TString& query) {
     }();
 
     TVector<TSecretSetting> result;
-    for (const auto& settingName : SECRET_SETTING_NAMES) {
+    auto readSetting = [&](const TString& settingName) {
         auto secretSettingValue = GetToken(query, settingName + " = '");
         if (!secretSettingValue) {
-            continue;
+            return;
         }
         if (secretSettingValue.EndsWith("'")) {
             secretSettingValue.resize(secretSettingValue.size() - 1);
@@ -288,6 +292,12 @@ TVector<TSecretSetting> GetSecretSettings(const TString& query) {
             .Name = settingName,
             .Value = secretSettingValue,
         });
+    };
+    for (const auto& name : SECRET_SETTING_NAMES) {
+        readSetting(name);
+    }
+    if (extraSetting) {
+        readSetting(TString(extraSetting));
     }
 
     return result;
@@ -394,19 +404,26 @@ bool IsSchemaSecret(TStringBuf secretName) {
 void RewriteSecretSettings(
     TVector<TSecretSetting>& secretSettings,
     const TString& database,
-    const TString& dbRestoreRoot)
+    const TString& dbRestoreRoot,
+    TStringBuf sourceDir,
+    TStringBuf destinationDir)
 {
-    for (auto& secretSetting : secretSettings) {
-        if (IsSchemaSecret(secretSetting.Value)) {
-            secretSetting.Value = RewriteAbsolutePath(secretSetting.Value, database, dbRestoreRoot);
+    const TString prefix = TString(sourceDir) + "/";
+    for (auto& setting : secretSettings) {
+        if (!IsSchemaSecret(setting.Value)) {
+            continue;
         }
+        const bool local = sourceDir.StartsWith('/') && destinationDir && setting.Value.StartsWith(prefix);
+        setting.Value = local
+            ? RewriteAbsolutePath(setting.Value, sourceDir, destinationDir)
+            : RewriteAbsolutePath(setting.Value, database, dbRestoreRoot);
     }
 }
 
 bool RewriteQuerySecrets(
     TString& query,
     TVector<TSecretSetting>& secretSettings,
-    NYql::TIssues issues)
+    NYql::TIssues& issues)
 {
     for (auto& secretSetting : secretSettings) {
         if (!RewriteCreateQuery(query, secretSetting.Name + " = '{}'", secretSetting.Value, issues)) {

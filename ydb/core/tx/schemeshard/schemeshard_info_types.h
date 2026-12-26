@@ -4290,6 +4290,10 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
     TVector<TItem> Items;
     int WaitingSchemeObjects = 0;
 
+    // Full source paths for new exports, bare names for legacy exports.
+    TMaybe<THashMap<TString, TString>> ExternalDataSourceDestinations;
+    bool RewriteExternalTableSource(const TString& originalPath, NKikimrSchemeOp::TExternalTableDescription& table, TString& error);
+
     TSet<TActorId> Subscribers;
 
     TInstant StartTime = TInstant::Zero();

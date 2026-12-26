@@ -28,6 +28,7 @@ public:
         TString& query,
         const TString& dbRestoreRoot,
         const TString& dbPath,
+        TString& externalDataSourcePath,
         NYql::TIssues& issues) const = 0;
 };
 

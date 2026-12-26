@@ -1768,6 +1768,40 @@ ColumnFamilies {
 
     }
 
+    Y_UNIT_TEST(ImportExternalTableSourcePaths) {
+        TImportInfo info(42, "uid", TImportInfo::EKind::S3, Ydb::Import::ImportFromS3Settings{}, TPathId{}, "localhost");
+        auto addSource = [&](const TString& src, const TString& dst) {
+            auto& item = info.Items.emplace_back(dst);
+            item.Metadata.SetExternalDataSourcePath(src);
+            item.PreparedCreationQuery.ConstructInPlace();
+            item.PreparedCreationQuery->MutableCreateExternalDataSource();
+        };
+        addSource("/origin/dir/source", "/target/renamed");
+        addSource("/other/dir/source", "/target/other");
+        addSource("/origin/duplicate", "/target/a");
+        addSource("/origin/duplicate", "/target/b");
+        addSource("legacy", "/target/legacy");
+
+        NKikimrSchemeOp::TExternalTableDescription table;
+        TString error;
+        table.SetDataSourcePath("/target/dir/source");
+        UNIT_ASSERT_C(info.RewriteExternalTableSource("/origin/dir/source", table, error), error);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetDataSourcePath(), "/target/renamed");
+
+        table.SetDataSourcePath("/target/shared/source");
+        UNIT_ASSERT_C(info.RewriteExternalTableSource("/origin/shared/source", table, error), error);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetDataSourcePath(), "/target/shared/source");
+
+        table.SetDataSourcePath("/target/legacy");
+        UNIT_ASSERT_C(info.RewriteExternalTableSource("/origin/legacy", table, error), error);
+        table.SetDataSourcePath("/target/original/legacy");
+        UNIT_ASSERT(!info.RewriteExternalTableSource("/origin/original/legacy", table, error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "backup lacks the original source path");
+
+        UNIT_ASSERT(!info.RewriteExternalTableSource("/origin/duplicate", table, error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "/origin/duplicate");
+    }
+
     Y_UNIT_TEST(FillItemsFromSchemaMappingTest) {
         TSchemeShard* schemeshard;
         auto ssFactory = [&schemeshard](const TActorId& tablet, TTabletStorageInfo* info) {

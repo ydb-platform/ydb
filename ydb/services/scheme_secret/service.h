@@ -10,10 +10,13 @@
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 
+#include <library/cpp/containers/ordered_map/ordered_map.h>
+
 #include <util/generic/hash_multi_map.h>
 #include <util/generic/strbuf.h>
 
 #include <memory>
+#include <tuple>
 
 namespace NKikimr::NSecret {
 
@@ -77,14 +80,12 @@ public:
     struct TEvResolveSecretSchemeShardRetry :
         public NActors::TEventLocal<TEvResolveSecretSchemeShardRetry, EvResolveSecretSchemeShardRetry>
     {
-        TEvResolveSecretSchemeShardRetry(ui64 initialRequestId, TString secretPath)
-            : InitialRequestId(initialRequestId)
-            , SecretPath(std::move(secretPath))
+        explicit TEvResolveSecretSchemeShardRetry(ui64 groupId)
+            : GroupId(groupId)
         {
         }
 
-        const ui64 InitialRequestId = 0;
-        const TString SecretPath;
+        const ui64 GroupId;
     };
 
 private:
@@ -116,6 +117,13 @@ private:
         }
     };
 
+    using TReadKey = std::tuple<TString, TString, ERetryPolicy>; // database, canonical path, retry policy
+    struct TReadGroup {
+        TReadKey Key;
+        // Request id -> number of cache misses in its batch, in order of joining.
+        NOrderedMap::TOrderedMap<ui64, size_t> Waiters;
+    };
+
 private:
     STRICT_STFUNC(StateWait,
         hFunc(TEvResolveSecret, HandleIncomingRequest);
@@ -139,14 +147,14 @@ private:
     void FillResponse(const ui64& requestId, const NKqp::TEvDescribeSecretsResponse::TDescription& response);
     void SaveIncomingRequestInfo(const TEvResolveSecret& ev);
     void SendSchemeCacheRequests(const TEvResolveSecret& ev, const ui64 requestId);
-    void SendSchemeShardRequest(const TEvResolveSecret& ev, const ui64 requestId, const TString& secretPath);
+    void SendSchemeShardRequest(ui64 groupId, const TReadKey& key);
     bool LocalCacheHasActualVersion(const TVersionedSecret& secret, const ui64& cacheSecretVersion);
     bool LocalCacheHasActualObject(const TVersionedSecret& secret, const ui64& cacheSecretPathId);
     bool HandleSchemeCacheErrorsIfAny(const ui64& requestId, NSchemeCache::TSchemeCacheNavigate& result);
-    bool HandleSchemeShardErrorsIfAny(const ui64& requestId, const NKikimrScheme::TEvDescribeSchemeResult& record);
+    bool HandleSchemeShardErrorsIfAny(ui64 groupId, const TReadGroup& group, const NKikimrScheme::TEvDescribeSchemeResult& record);
     void FillResponseIfFinished(const ui64& requestId, const TResponseContext& responseCtx);
     bool ScheduleSchemeCacheRetry(const ui64& requestId, const TString& unresolvedSecretPath);
-    bool ScheduleSchemeShardRetry(const ui64& requestId, const TString& secretPath);
+    TMaybe<TDuration> GetSchemeShardRetryDelay(ui64 requestId, const TString& secretPath);
 
 public:
     TDescribeSchemaSecretsService() = default;
@@ -191,6 +199,9 @@ public:
 
 private:
     ui64 LastRequestId = 0;
+    ui64 NextGroupId = 1;
+    THashMap<TReadKey, ui64> ReadGroupIds;
+    THashMap<ui64, TReadGroup> ReadGroups;
     THashMap<ui64, TRequestContext> RequestsInFlight;
     THashMap<ui64, TResponseContext> ResolveInFlight;
     THashMap<TString, TVersionedSecret> VersionedSecrets;

@@ -279,22 +279,15 @@ void TDescribeSchemaSecretsService::HandleIncomingSchemeCacheRetryRequest(TEvRes
 }
 
 void TDescribeSchemaSecretsService::HandleIncomingSchemeShardRetryRequest(TEvResolveSecretSchemeShardRetry::TPtr& ev) {
+    const auto groupId = ev->Get()->GroupId;
     YDB_LOG_NOTICE("HandleIncomingRequest",
         {"event", "TEvResolveSecretSchemeShardRetry"},
-        {"requestId", ev->Get()->InitialRequestId},
-        {"secret", ev->Get()->SecretPath}
+        {"groupId", groupId}
     );
 
-    const auto it = RequestsInFlight.find(ev->Get()->InitialRequestId);
-    if (it == RequestsInFlight.end()) {
-        YDB_LOG_NOTICE("Retry handling was skipped due to previous errors",
-            {"event", "TEvResolveSecretSchemeShardRetry"},
-            {"requestId", ev->Get()->InitialRequestId}
-        );
-        return;
+    if (const auto it = ReadGroups.find(groupId); it != ReadGroups.end()) {
+        SendSchemeShardRequest(groupId, it->second.Key);
     }
-    Y_ENSURE(it->second.Request.Get(), "Initial request was not saved");
-    SendSchemeShardRequest(*it->second.Request.Get(), ev->Get()->InitialRequestId, ev->Get()->SecretPath);
 }
 
 void TDescribeSchemaSecretsService::HandleSchemeCacheResponse(
@@ -314,6 +307,7 @@ void TDescribeSchemaSecretsService::HandleSchemeCacheResponse(
         return;
     }
 
+    const auto& client = *RequestsInFlight.at(requestId).Request;
     for (const auto& entry: request->ResultSet) {
         const auto& secretDescription = entry.SecretInfo->Description;
         Y_ENSURE(!secretDescription.HasValue(), "SchemeCache must never contain secret values");
@@ -328,49 +322,53 @@ void TDescribeSchemaSecretsService::HandleSchemeCacheResponse(
             // some secret version is in cache
             ++respIt->second.FilledSecretsCnt;
         } else {
-            const auto requestIt = RequestsInFlight.find(requestId);
-            Y_ENSURE(requestIt != RequestsInFlight.end(), "Unregistered requestId: " << ToString(requestId));
-            SendSchemeShardRequest(*requestIt->second.Request.Get(), requestId, secretPath);
+            // A later waiter may have navigated to a newer revision than the shared Describe will return.
+            const auto [it, created] = ReadGroupIds.try_emplace(
+                TReadKey{client.Database, secretPath, client.Settings.RetryPolicy}, NextGroupId);
+            auto& group = ReadGroups[it->second];
+            ++group.Waiters[requestId];
+            if (created) {
+                ++NextGroupId;
+                group.Key = it->first;
+                SendSchemeShardRequest(it->second, group.Key);
+            }
         }
     }
 
     FillResponseIfFinished(requestId, respIt->second);
 }
 
-void TDescribeSchemaSecretsService::SendSchemeShardRequest(
-    const TEvResolveSecret& ev,
-    const ui64 requestId,
-    const TString& secretPath)
-{
+void TDescribeSchemaSecretsService::SendSchemeShardRequest(ui64 groupId, const TReadKey& key) {
+    const auto& [database, secretPath, retryPolicy] = key;
     TAutoPtr<TEvTxUserProxy::TEvNavigate> navigateRequest(new TEvTxUserProxy::TEvNavigate());
-    Y_ENSURE(!ev.Database.empty(), "Database name must be set in TxProxy requests");
-    navigateRequest->Record.SetDatabaseName(ev.Database);
+    Y_ENSURE(!database.empty(), "Database name must be set in TxProxy requests");
+    navigateRequest->Record.SetDatabaseName(database);
     NKikimrSchemeOp::TDescribePath* record = navigateRequest->Record.MutableDescribePath();
     record->SetPath(secretPath);
     record->MutableOptions()->SetReturnSecretValue(true);
-    Send(MakeTxProxyID(), navigateRequest.Release(), 0, requestId);
+    Send(MakeTxProxyID(), navigateRequest.Release(), 0, groupId);
 }
 
 void TDescribeSchemaSecretsService::HandleSchemeShardResponse(
     NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev
 ) {
-    const auto requestId = ev->Cookie;
+    const auto groupId = ev->Cookie;
     YDB_LOG_DEBUG("HandleSchemeShardResponse",
         {"event", "TEvDescribeSchemeResult"},
-        {"requestId", requestId}
+        {"groupId", groupId}
     );
 
-    const auto respIt = ResolveInFlight.find(requestId);
-    if (respIt == ResolveInFlight.end()) {
+    const auto groupIt = ReadGroups.find(groupId);
+    if (groupIt == ReadGroups.end()) {
         YDB_LOG_NOTICE("Response handling was skipped due to previous errors",
             {"event", "TEvDescribeSchemeResult"},
-            {"requestId", requestId}
+            {"groupId", groupId}
         );
         return;
     }
 
     const auto& rec = ev->Get()->GetRecord();
-    if (HandleSchemeShardErrorsIfAny(requestId, rec)) {
+    if (HandleSchemeShardErrorsIfAny(groupId, groupIt->second, rec)) {
         return;
     }
 
@@ -390,9 +388,14 @@ void TDescribeSchemaSecretsService::HandleSchemeShardResponse(
         .Value = secretValue,
     };
 
-    ++respIt->second.FilledSecretsCnt;
-
-    FillResponseIfFinished(requestId, respIt->second);
+    auto waiters = std::move(groupIt->second.Waiters);
+    ReadGroupIds.erase(groupIt->second.Key);
+    ReadGroups.erase(groupIt);
+    for (const auto& [requestId, count] : waiters) {
+        auto& responseCtx = ResolveInFlight.at(requestId);
+        responseCtx.FilledSecretsCnt += count;
+        FillResponseIfFinished(requestId, responseCtx);
+    }
 }
 
 void TDescribeSchemaSecretsService::FillResponse(const ui64& requestId,
@@ -400,6 +403,20 @@ void TDescribeSchemaSecretsService::FillResponse(const ui64& requestId,
 ) {
     auto respIt = ResolveInFlight.find(requestId);
     Y_ENSURE(respIt != ResolveInFlight.end(), "Unregistered requestId: " << ToString(requestId));
+    const auto& client = *RequestsInFlight.at(requestId).Request;
+    const auto& secrets = respIt->second.Secrets;
+    for (auto it = secrets.begin(); it != secrets.end(); it = secrets.equal_range(it->first).second) {
+        const auto keyIt = ReadGroupIds.find(TReadKey{client.Database, it->first, client.Settings.RetryPolicy});
+        if (keyIt == ReadGroupIds.end()) {
+            continue;
+        }
+        const auto groupIt = ReadGroups.find(keyIt->second);
+        groupIt->second.Waiters.erase(requestId);
+        if (groupIt->second.Waiters.empty()) {
+            ReadGroups.erase(groupIt);
+            ReadGroupIds.erase(keyIt);
+        }
+    }
     respIt->second.Result.SetValue(response);
     ResolveInFlight.erase(respIt);
     RequestsInFlight.erase(requestId);
@@ -413,7 +430,7 @@ void TDescribeSchemaSecretsService::Bootstrap() {
 void TDescribeSchemaSecretsService::SaveIncomingRequestInfo(const TEvResolveSecret& ev) {
     TResponseContext ctx;
     for (size_t i = 0; i < ev.SecretNames.size(); ++i) {
-        ctx.Secrets.emplace(ev.SecretNames[i], i);
+        ctx.Secrets.emplace(CanonizePath(ev.SecretNames[i]), i);
         ctx.Result = ev.Promise;
     }
     ResolveInFlight[LastRequestId] = std::move(ctx);
@@ -550,7 +567,8 @@ bool TDescribeSchemaSecretsService::HandleSchemeCacheErrorsIfAny(const ui64& req
 }
 
 bool TDescribeSchemaSecretsService::HandleSchemeShardErrorsIfAny(
-    const ui64& requestId,
+    ui64 groupId,
+    const TReadGroup& group,
     const NKikimrScheme::TEvDescribeSchemeResult& record)
 {
     const auto status = GetSchemeShardPathStatus(SchemeShardStatusGetter, record);
@@ -558,45 +576,45 @@ bool TDescribeSchemaSecretsService::HandleSchemeShardErrorsIfAny(
         return false;
     }
 
-    const auto secretName = CanonizePath(record.GetPath());
-
+    const auto& [database, secretName, retryPolicy] = group.Key;
     YDB_LOG_NOTICE("SchemeShard error",
         {"event", "TEvDescribeSchemeResult"},
-        {"requestId", requestId},
+        {"groupId", groupId},
         {"error", EStatus_Name(status)}
     );
-    const auto requestIt = RequestsInFlight.find(requestId);
-    Y_ENSURE(
-        requestIt != RequestsInFlight.end(),
-        "Unregistered requestId: " << ToString(requestId));
 
-    const auto retryPolicy = requestIt->second.Request->Settings.RetryPolicy;
-    if (IsRetryableSchemeShardStatus(status) && retryPolicy != ERetryPolicy::NoRetries) {
-        if (ScheduleSchemeShardRetry(requestId, secretName)) {
-            return true;
+    const bool retryable = IsRetryableSchemeShardStatus(status) && retryPolicy != ERetryPolicy::NoRetries;
+    TMaybe<TDuration> retryDelay;
+    TVector<ui64> failedRequests;
+    for (const auto& [requestId, count] : group.Waiters) {
+        const auto delay = retryable ? GetSchemeShardRetryDelay(requestId, secretName) : Nothing();
+        if (!delay) {
+            failedRequests.push_back(requestId);
+        } else if (!retryDelay) {
+            retryDelay = delay;
         }
-
-        YDB_LOG_NOTICE("Retry limit exceeded for secret",
-            {"event", "TEvDescribeSchemeResult"},
-            {"requestId", requestId},
-            {"secret", secretName}
-        );
-        FillResponse(
-            requestId,
-            NKqp::TEvDescribeSecretsResponse::TDescription(
-                Ydb::StatusIds::UNAVAILABLE,
-                { NYql::TIssue(TStringBuilder() << "Retry limit exceeded for secret `" << secretName << "`") }
-            )
-        );
-        return true;
     }
 
-    const auto errorStatus = MapSchemeShardStatus(status);
-    FillResponse(
-        requestId,
-        NKqp::TEvDescribeSecretsResponse::TDescription(
-            errorStatus,
-            { NYql::TIssue(MakeSchemeShardErrorMessage(status, secretName)) }));
+    // FillResponse may erase the group when its last waiter completes.
+    if (!failedRequests.empty()) {
+        const auto errorPath = CanonizePath(record.GetPath());
+        const TString message = retryable
+            ? TStringBuilder() << "Retry limit exceeded for secret `" << errorPath << "`"
+            : MakeSchemeShardErrorMessage(status, errorPath);
+        const NKqp::TEvDescribeSecretsResponse::TDescription error(MapSchemeShardStatus(status), {NYql::TIssue(message)});
+        for (ui64 requestId : failedRequests) {
+            FillResponse(requestId, error);
+        }
+    }
+    if (retryDelay) {
+        YDB_LOG_NOTICE("Secret is unavailable. Request will be retried",
+            {"event", "TEvDescribeSchemeResult"},
+            {"groupId", groupId},
+            {"secret", record.GetPath()},
+            {"retryDelay", *retryDelay}
+        );
+        Schedule(*retryDelay, new TEvResolveSecretSchemeShardRetry(groupId));
+    }
     return true;
 }
 
@@ -625,7 +643,7 @@ bool TDescribeSchemaSecretsService::ScheduleSchemeCacheRetry(const ui64& request
     return false;
 }
 
-bool TDescribeSchemaSecretsService::ScheduleSchemeShardRetry(const ui64& requestId, const TString& secretPath) {
+TMaybe<TDuration> TDescribeSchemaSecretsService::GetSchemeShardRetryDelay(ui64 requestId, const TString& secretPath) {
     const auto requestIt = RequestsInFlight.find(requestId);
     Y_ENSURE(requestIt != RequestsInFlight.end(), "Unregistered requestId: " << ToString(requestId));
 
@@ -635,18 +653,7 @@ bool TDescribeSchemaSecretsService::ScheduleSchemeShardRetry(const ui64& request
         retryState = retryPolicy->CreateRetryState();
     }
 
-    if (const auto delay = retryState->GetNextRetryDelay()) {
-        YDB_LOG_NOTICE("Secret is unavailable. Request will be retried",
-            {"event", "TEvDescribeSchemeResult"},
-            {"requestId", requestId},
-            {"secret", secretPath},
-            {"retryDelay", *delay}
-        );
-        this->Schedule(*delay, new TEvResolveSecretSchemeShardRetry(requestId, secretPath));
-        return true;
-    }
-
-    return false;
+    return retryState->GetNextRetryDelay();
 }
 
 

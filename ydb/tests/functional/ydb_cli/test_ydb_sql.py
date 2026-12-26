@@ -8,6 +8,7 @@ import json
 import os
 import logging
 import pytest
+import xml.etree.ElementTree as ET
 
 import yatest
 
@@ -124,8 +125,19 @@ class TestExecuteSqlWithParams(BaseTestSqlWithDatabase):
         assert self.table_path in preview
         assert read_value() == [b"two"]
 
+        # Analyze the affected rows without executing the update.
+        plan = ET.fromstring(self.execute_ydb_cli_command_with_db([
+            "sql", "-s", f"SELECT * FROM `{self.table_path}` WHERE key = 2u", "--explain-analyze", "--format", "svg",
+        ]))
+        assert plan.tag == "{http://www.w3.org/2000/svg}svg"
+        labels = [node.text for node in plan.iter("{http://www.w3.org/2000/svg}text") if node.text]
+        table_name = os.path.basename(self.table_path)
+        assert any(f"{table_name}(" in label for label in labels), labels
+        assert read_value() == [b"two"]
+
         # Mixing preview flags with options for execution must never run the UPDATE.
         for flags, message in (
+            (["--format", "svg"], "SVG output format is only available"),
             (["--explain", "--explain-analyze"], 'mutually exclusive options "Explain mode"'),
             (["--explain-ast", "--explain-analyze"], "mutually exclusive options"),
             (["--explain", "--stats", "full"], "has no effect in explain mode"),
@@ -868,6 +880,14 @@ class TestExecuteSqlWithStdinDetection(BaseTestSqlWithDatabase):
         with path.open() as stdin:
             missing = self.execute_ydb_cli_command(args, stdin=stdin, check_exit_code=False)
         assert missing.exit_code != 0 and "--input-param-name" in missing.stderr
+
+        # A full batch can only be bound to one list parameter.
+        with path.open() as stdin:
+            ambiguous = self.execute_ydb_cli_command(
+                args + ["--input-batch", "full", "--input-param-name", "skus", "--input-param-name", "prices"],
+                stdin=stdin, check_exit_code=False,
+            )
+        assert ambiguous.exit_code != 0 and "Only one input parameter" in ambiguous.stderr
 
         args += ["--input-param-name", "skus"]
         with path.open() as stdin:

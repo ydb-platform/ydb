@@ -386,6 +386,16 @@ class TestImpex(BaseImportTest):
         rows = [(int(row["key"]), int(row["id"]), row["value"]) for row in json.loads(result.stdout)]
         assert rows == list(zip(*(column.to_pylist() for column in ARRAYS)))
 
+        # Read the exported file with an independent reader, including the unsigned column types.
+        if table_type == "row":
+            exported = tmp_path / "export.parquet"
+            with exported.open("wb") as output:
+                self.execute_ydb_cli_command(["sql", "-s", query, "--format", "parquet"], stdout=output)
+            result = pq.read_table(exported)
+            assert result.schema.types == DATA_PARQUET.schema.types
+            assert not result.schema.field("key").nullable
+            assert result.to_pydict() == DATA_PARQUET.to_pydict()
+
     @pytest.mark.parametrize("arrow_type,ydb_type,value", [
         (pa.large_string(), "Utf8", "abc"),
         (pa.large_binary(), "String", b"abc"),
@@ -658,6 +668,32 @@ class TestImpex(BaseImportTest):
 
 
 class TestCsvImport(BaseImportTest):
+    def test_headerless_inventory_feed(self, tmp_path):
+        table = f"{self.root_dir}/{tmp_path.name}"
+        self.driver.table_client.session().create().execute_scheme(
+            f"CREATE TABLE `{table}` (id Uint64 NOT NULL, sku Utf8, quantity Int32, PRIMARY KEY (id))"
+        )
+        args = ["import", "file", "csv", "-p", table, "--delimiter", "|", "--null-value", "N/A"]
+        # Skip the service record and use the declared column order, which differs from alphabetical order.
+        delivery = tmp_path / "inventory.csv"
+        delivery.write_text("Warehouse 17\n1|ABC|0\n2|DEF|N/A\n")
+        self.execute_ydb_cli_command([*args, "--skip-rows", "1", "--newline-delimited", str(delivery)])
+
+        # A truncated correction in the supplier's alternate layout must not overwrite stock.
+        correction = tmp_path / "correction.csv"
+        correction.write_text("sku|id|quantity|\nXYZ|1|42\n")
+        rejected = self.execute_ydb_cli_command([*args, "--header", str(correction)], check_exit_code=False)
+        assert rejected.exit_code != 0
+        assert "lines should end with a delimiter" in rejected.stderr
+
+        rows = self.execute_ydb_cli_command([
+            "sql", "-s", f"SELECT id, quantity, sku FROM `{table}` ORDER BY id", "--format", "json-unicode-array",
+        ])
+        assert json.loads(rows.stdout) == [
+            {"id": 1, "quantity": 0, "sku": "ABC"},
+            {"id": 2, "quantity": None, "sku": "DEF"},
+        ]
+
     def test_import_resumes_after_csv_conversion_error(self, tmp_path):
         self.table_path = f"{self.root_dir}/{tmp_path.name}"
         create_table(self.driver.table_client.session().create(), self.table_path, "row")

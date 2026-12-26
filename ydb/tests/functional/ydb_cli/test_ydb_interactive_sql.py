@@ -404,16 +404,23 @@ class TestInteractivePexpect(BaseSqlInteractiveTest):
         finally:
             self.close_interactive(child)
 
-    def test_sql_query_produces_output(self):
+    def test_sql_query_produces_output(self, tmp_path, monkeypatch):
+        """Looking up the previous query must preserve the draft and its auto-closed parenthesis."""
+        monkeypatch.setenv("HOME", str(tmp_path))
         child = self.spawn_interactive()
         try:
             child.expect("Welcome to YDB CLI", timeout=15)
             self._wait_for_prompt(child)
-            self._send_query(child, "SELECT 10;")
-            child.expect("10", timeout=15)
+            self._send_query(child, "SELECT 1200 + 34 AS previous_result;")
+            child.expect_exact("1234", timeout=15)
             self._wait_for_prompt(child)
-            self._send_query(child, "SELECT 20;")
-            child.expect("20", timeout=15)
+
+            child.send("SELECT (432 * 10")
+            child.sendcontrol("p")
+            child.expect_exact("previous_result", timeout=5)
+            child.sendcontrol("n")
+            child.send("\r")
+            child.expect_exact("4320", timeout=15)
             self._wait_for_prompt(child)
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
@@ -464,6 +471,9 @@ class TestInteractivePexpect(BaseSqlInteractiveTest):
         child = self.spawn_interactive()
         try:
             child.expect("Welcome to YDB CLI", timeout=15)
+            self._wait_for_prompt(child)
+            self._send_query(child, "EXPLAIN SELECT FROM;")
+            child.expect_exact("Failed to handle command:", timeout=15)
             self._wait_for_prompt(child)
             self._send_query(child, "EXPLAIN SELECT 1;")
             child.expect("Query Plan", timeout=15)
@@ -637,6 +647,8 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
             child.expect("Interactive Mode Settings", timeout=10)
             self._send_escape(child)
             child.expect_exact("YQL> ", timeout=10)
+            # Disabling completion hints should leave the empty prompt's usage hint intact.
+            child.expect_exact("Enter to execute", timeout=5)
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
@@ -774,6 +786,8 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
             "number": [9, 0, 0],
         }
         (themes / "atlas.yaml").write_text(yaml.safe_dump({"name": "Atlas", "variant": "dark", "schema": palette}))
+        previous = themes / "atlas_copy.yaml"
+        previous.write_text("name: Old copy\n")
         child = self.spawn_interactive()
         try:
             child.expect("Welcome to YDB CLI", timeout=15)
@@ -790,6 +804,11 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
             self._send_enter(child)
             child.expect("Enter file name", timeout=5)
             self._send_enter(child)
+            child.expect_exact("Overwrite existing file?", timeout=5)
+            self._send_enter(child)  # Keep the existing theme (default is No).
+            child.expect("Enter file name", timeout=5)
+            child.send("_2")
+            self._send_enter(child)
             child.expect("Switch to the cloned theme", timeout=5)
             self._send_enter(child)
             child.expect_exact("Switched to theme: Atlas (copy)", timeout=5)
@@ -801,7 +820,8 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
         finally:
             self.close_interactive(child)
 
-        cloned = yaml.safe_load((themes / "atlas_copy.yaml").read_text())
+        assert previous.read_text() == "name: Old copy\n"
+        cloned = yaml.safe_load((themes / "atlas_copy_2.yaml").read_text())
         assert cloned["name"] == "Atlas (copy)"
         assert cloned["variant"] == "dark"
         assert cloned["schema"]["keyword"] == {"fg": [3, 2, 4], "bg": "black"}
@@ -810,7 +830,7 @@ class TestInteractiveConfigCommand(BaseSqlInteractiveTest):
         assert cloned["schema"]["identifier"]["type"] == [1, 2, 4]
         assert cloned["schema"]["comment"] == 244
         assert cloned["schema"]["string"] == cloned["schema"]["number"] == "default"
-        assert yaml.safe_load((config / "config.yaml").read_text())["colors"]["theme"] == "atlas_copy"
+        assert yaml.safe_load((config / "config.yaml").read_text())["colors"]["theme"] == "atlas_copy_2"
 
 
 # =============================================================================

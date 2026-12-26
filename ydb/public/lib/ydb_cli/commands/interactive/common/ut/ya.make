@@ -6,6 +6,7 @@ PEERDIR(
 
 SRCS(
     api_utils_ut.cpp
+    interactive_config_ut.cpp
     json_utils_ut.cpp
 )
 

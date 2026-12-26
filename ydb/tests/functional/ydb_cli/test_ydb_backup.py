@@ -1161,6 +1161,15 @@ class TestIncompleteBackup(BaseTestBackupInFiles):
         assert are_tables_descriptions_the_same(session, "/Root/folder/table", "/Root/restored/table")
         assert self.scheme_listdir("/Root/folder") == ["table"]
 
+        # Bad keys fail while sorting the dump locally. Report the exact row, not the whole batch.
+        with open(data_file, "wb") as data:
+            data.write(b"bad-id," + contents.split(b",", 1)[1])
+        result = self.execute_ydb_cli_command(restore + ["--replace", "--save-partial-result"], check_exit_code=False)
+        assert result.exit_code != 0
+        assert "bad-id" in result.stderr and f"{data_file}:1" in result.stderr, result.stderr
+        assert f"{data_file}:1-" not in result.stderr, result.stderr
+        assert not any(part.rows for part in session.read_table("/Root/restored/table"))
+
         # A corrupt non-key value passes local key parsing, but the server rejects the batch.
         with open(data_file, "wb") as data:
             data.write(contents.replace(b",6,", b",bad-number,"))
@@ -2488,6 +2497,16 @@ class TestRestoreReplaceOption(BaseTestBackupInFiles):
             pool.execute_with_retries(f"DELETE FROM `{destination}/orders` WHERE id = 2;")
             self.execute_ydb_cli_command(restore + ["--replace", "--dry-run"])
             assert read_alice_orders(destination) == expected_orders[1:]
+
+            # An old empty-directory marker mixed into a table dump makes replacement ambiguous.
+            # Detect it before dropping the live table or any of its dependent views.
+            marker = os.path.join(backup_dir, "orders", "empty_dir")
+            open(marker, "w").close()
+            rejected = self.execute_ydb_cli_command(restore + ["--replace"], check_exit_code=False)
+            assert rejected.exit_code != 0
+            assert "multiple scheme object definitions" in rejected.stderr, rejected.stderr
+            assert read_alice_orders(destination) == expected_orders[1:]
+            os.remove(marker)
 
             self.execute_ydb_cli_command(["scheme", "rmdir", "--force", "--recursive", destination])
             for flags in (["--verify-existence", "--dry-run"], ["--verify-existence"], ["--dry-run"]):

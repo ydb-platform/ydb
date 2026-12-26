@@ -56,7 +56,7 @@ public:
 
 
 template <class TRequest, class TResult>
-struct TDiagnosticReply {
+struct TBridgeReply {
     std::optional<TRequest> ExpectedRequest;
     TResult Result;
     Ydb::StatusIds::StatusCode Status = Ydb::StatusIds::SUCCESS;
@@ -84,12 +84,13 @@ public:
     bool ClusterStateNotFound = false;
     std::atomic<size_t> ClusterCalls{0};
     std::atomic<size_t> UnbridgedStatusRequests{0};
-    TDiagnosticReply<Ydb::Bridge::GetRollbackStatusRequest, Ydb::Bridge::GetRollbackStatusResult> LegacyRollbackStatus;
-    TDiagnosticReply<Ydb::Bridge::ListPileSynchronizationRequest, Ydb::Bridge::ListPileSynchronizationResult> Summary;
-    TDiagnosticReply<Ydb::Bridge::ListDatabaseSynchronizationRequest, Ydb::Bridge::ListDatabaseSynchronizationResult> Databases;
-    TDiagnosticReply<Ydb::Bridge::ListGroupSynchronizationRequest, Ydb::Bridge::ListGroupSynchronizationResult> Groups;
+    TBridgeReply<Ydb::Bridge::GetRollbackStatusRequest, Ydb::Bridge::GetRollbackStatusResult> LegacyRollbackStatus;
+    TBridgeReply<Ydb::Bridge::ListPileSynchronizationRequest, Ydb::Bridge::ListPileSynchronizationResult> Summary;
+    TBridgeReply<Ydb::Bridge::ListDatabaseSynchronizationRequest, Ydb::Bridge::ListDatabaseSynchronizationResult> Databases;
+    TBridgeReply<Ydb::Bridge::ListGroupSynchronizationRequest, Ydb::Bridge::ListGroupSynchronizationResult> Groups;
     std::atomic<size_t> ModeCalls{0};
-    std::atomic<size_t> JoinCalls{0};
+    TBridgeReply<Ydb::Bridge::UpdateClusterStateRequest, Ydb::Bridge::UpdateClusterStateResult> Update;
+    TBridgeReply<Ydb::Bridge::ConvertToBridgeRequest, Ydb::Bridge::ConvertToBridgeResult> Conversion;
     std::atomic<size_t> ProvisionCalls{0};
     std::atomic<size_t> BackupCredentialsCalls{0};
     std::atomic<size_t> DestroyCalls{0};
@@ -115,22 +116,22 @@ public:
 
     grpc::Status GetRollbackStatus(grpc::ServerContext* context, const Ydb::Bridge::GetRollbackStatusRequest* request,
             Ydb::Bridge::GetRollbackStatusResponse* response) override {
-        return ReplyDiagnostic(context, *request, *response, LegacyRollbackStatus);
+        return Reply(context, *request, *response, LegacyRollbackStatus);
     }
 
     grpc::Status ListPileSynchronization(grpc::ServerContext* context, const Ydb::Bridge::ListPileSynchronizationRequest* request,
             Ydb::Bridge::ListPileSynchronizationResponse* response) override {
-        return ReplyDiagnostic(context, *request, *response, Summary);
+        return Reply(context, *request, *response, Summary);
     }
 
     grpc::Status ListDatabaseSynchronization(grpc::ServerContext* context, const Ydb::Bridge::ListDatabaseSynchronizationRequest* request,
             Ydb::Bridge::ListDatabaseSynchronizationResponse* response) override {
-        return ReplyDiagnostic(context, *request, *response, Databases);
+        return Reply(context, *request, *response, Databases);
     }
 
     grpc::Status ListGroupSynchronization(grpc::ServerContext* context, const Ydb::Bridge::ListGroupSynchronizationRequest* request,
             Ydb::Bridge::ListGroupSynchronizationResponse* response) override {
-        return ReplyDiagnostic(context, *request, *response, Groups);
+        return Reply(context, *request, *response, Groups);
     }
 
     grpc::Status SetDatabaseBridgeMode(grpc::ServerContext* context,
@@ -146,12 +147,13 @@ public:
     grpc::Status UpdateClusterState(grpc::ServerContext* context,
                                     const Ydb::Bridge::UpdateClusterStateRequest* request,
                                     Ydb::Bridge::UpdateClusterStateResponse* response) override {
-        ++JoinCalls;
-        CHECK_EXP(request->updates_size() == 1 &&
-                  request->updates(0).pile_name() == "secondary" &&
-                  request->updates(0).state() == Ydb::Bridge::PileState::NOT_SYNCHRONIZED,
-                  "Joining must mark the requested pile as not synchronized");
-        return ReplySuccess(context, response);
+        return Reply(context, *request, *response, Update);
+    }
+
+    grpc::Status ConvertToBridge(grpc::ServerContext* context,
+                                 const Ydb::Bridge::ConvertToBridgeRequest* request,
+                                 Ydb::Bridge::ConvertToBridgeResponse* response) override {
+        return Reply(context, *request, *response, Conversion);
     }
 
     grpc::Status SetBackupCredentials(grpc::ServerContext* context, const Ydb::Bridge::SetBackupCredentialsRequest* request,
@@ -189,11 +191,11 @@ public:
 
 private:
     template <class TRequest, class TResult, class TResponse>
-    grpc::Status ReplyDiagnostic(grpc::ServerContext* context, const TRequest& request, TResponse& response,
-            TDiagnosticReply<TRequest, TResult>& reply) {
+    grpc::Status Reply(grpc::ServerContext* context, const TRequest& request, TResponse& response,
+            TBridgeReply<TRequest, TResult>& reply) {
         ++reply.Calls;
         const auto* expected = reply.ExpectedRequest ? &*reply.ExpectedRequest : nullptr;
-        CHECK_EXP(expected, "Unexpected diagnostics RPC");
+        CHECK_EXP(expected, "Unexpected bridge RPC");
         if (expected) {
             auto actual = request;
             actual.clear_operation_params();
@@ -242,6 +244,26 @@ public:
         TList<TString> args = {"-e", GetEndpoint(), "-d", GetDatabase(), "admin", "cluster", "bridge", "list"};
         args.insert(args.end(), options.begin(), options.end());
         return RunCli(std::move(args), {{"YDB_TOKEN", "bridge-admin-token"}}, {}, stderrOutput);
+    }
+
+    void CheckStateChange(TList<TString> options,
+            std::initializer_list<std::pair<const char*, Ydb::Bridge::PileState::State>> changes,
+            std::optional<ui64> generation = std::nullopt) {
+        auto& reply = Service<TBridgeService>().Update;
+        auto& expected = reply.ExpectedRequest.emplace();
+        for (auto [name, state] : changes) {
+            auto* update = expected.add_updates();
+            update->set_pile_name(name);
+            update->set_state(state);
+        }
+        if (generation) {
+            expected.set_expected_generation(*generation);
+        }
+        const auto calls = reply.Calls.load();
+        TList<TString> args = {"-e", GetEndpoint(), "-d", GetDatabase(), "-y", "admin", "cluster", "bridge"};
+        args.insert(args.end(), options.begin(), options.end());
+        RunCli(std::move(args), {{"YDB_TOKEN", "bridge-admin-token"}});
+        UNIT_ASSERT_VALUES_EQUAL(reply.Calls.load(), calls + 1);
     }
 
     template <class TResult>
@@ -969,10 +991,50 @@ Y_UNIT_TEST_SUITE(BridgeCli) {
 
     Y_UNIT_TEST_F(JoinPileSupportsLegacyRejoinAlias, TBridgeCliFixture) {
         for (const auto& command : {"join-pile", "rejoin"}) {
-            RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "-y", "admin", "cluster", "bridge", command, "--pile", "secondary"},
-                   {{"YDB_TOKEN", "bridge-admin-token"}});
+            CheckStateChange({command, "--pile", "secondary"}, {{"secondary", Ydb::Bridge::PileState::NOT_SYNCHRONIZED}});
         }
-        UNIT_ASSERT_VALUES_EQUAL(Service<TBridgeService>().JoinCalls.load(), 2);
+    }
+
+    Y_UNIT_TEST_F(PlannedAndEmergencyPrimaryChanges, TBridgeCliFixture) {
+        using TPile = Ydb::Bridge::PileState;
+        // A planned transfer requests promotion. Only failover assigns PRIMARY immediately.
+        CheckStateChange({"switchover", "--new-primary", "east"}, {{"east", TPile::PROMOTED}});
+        CheckStateChange({"takedown", "--pile", "east", "--new-primary", "west"},
+                         {{"east", TPile::SUSPENDED}, {"west", TPile::PROMOTED}});
+        CheckStateChange({"failover", "--pile", "west", "--pile", "east", "--new-primary", "north"},
+                         {{"west", TPile::DISCONNECTED}, {"east", TPile::DISCONNECTED}, {"north", TPile::PRIMARY}});
+    }
+
+    Y_UNIT_TEST_F(ApplyStateFileAtomically, TBridgeCliFixture) {
+        using TPile = Ydb::Bridge::PileState;
+        const auto invalid = EnvFile(R"([
+            {"pile_name":"west","state":"primary"},
+            {"pile_name":"east","state":"online"}
+        ])");
+        TString error;
+        ExpectFail();
+        RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "-y", "admin", "cluster", "bridge", "update", "--file", invalid},
+               {{"YDB_TOKEN", "bridge-admin-token"}}, {}, &error);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Invalid pile state: \"online\"");
+        UNIT_ASSERT_VALUES_EQUAL(Service<TBridgeService>().Update.Calls.load(), 0);
+
+        const auto file = EnvFile(R"([
+            {"pile_name":"west","state":"primary"},
+            {"pile_name":"east","state":"synchronized"},
+            {"pile_name":"north","state":"hot_standby"}
+        ])");
+        CheckStateChange({"update", "--file", file, "--expected-generation", "42"},
+                         {{"west", TPile::PRIMARY}, {"east", TPile::SYNCHRONIZED}, {"north", TPile::HOT_STANDBY}}, 42);
+    }
+
+    Y_UNIT_TEST_F(ConvertLeavesExistingPoolsNonBridgedOnRequest, TBridgeCliFixture) {
+        auto& conversion = Service<TBridgeService>().Conversion;
+        conversion.ExpectedRequest.emplace().set_skip_storage_pool_conversion(true);
+        const auto output = RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "-y", "admin", "cluster", "bridge",
+                                    "convert", "--skip-storage-pool-conversion"},
+                                   {{"YDB_TOKEN", "bridge-admin-token"}});
+        UNIT_ASSERT_VALUES_EQUAL(conversion.Calls.load(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(output, "admin cluster bridge list piles");
     }
 
     Y_UNIT_TEST_F(ProvisionPileUsesAddPileRpc, TBridgeCliFixture) {

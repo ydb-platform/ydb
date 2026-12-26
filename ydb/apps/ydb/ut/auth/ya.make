@@ -15,6 +15,7 @@ SRCDIR(ydb/apps/ydb/ut)
 SRCS(
     bridge.cpp
     discovery.cpp
+    dynamic_config.cpp
     mock_env.cpp
     oidc.cpp
     oidc_interactive.cpp

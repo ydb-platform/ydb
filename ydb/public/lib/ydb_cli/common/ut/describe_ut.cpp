@@ -12,9 +12,9 @@ using namespace NYdb::NConsoleClient;
 
 namespace {
 
-TString PrintPretty(Ydb::Replication::DescribeReplicationResult proto) {
+TString PrintPretty(Ydb::Replication::DescribeReplicationResult proto, bool showStats = false) {
     proto.mutable_connection_params()->set_database("/src_db");
-    if (!proto.has_running()) {
+    if (proto.state_case() == Ydb::Replication::DescribeReplicationResult::STATE_NOT_SET) {
         proto.mutable_running();
     }
     TDriver driver(TDriverConfig().SetEndpoint("localhost:2135"));
@@ -22,6 +22,7 @@ TString PrintPretty(Ydb::Replication::DescribeReplicationResult proto) {
     TDescribeLogic logic(driver, out);
     TDescribeOptions options;
     options.Database = "/dst_db";
+    options.ShowStats = showStats;
     NReplication::TDescribeReplicationResult result(TStatus(EStatus::SUCCESS, {}), std::move(proto));
     UNIT_ASSERT_VALUES_EQUAL(logic.PrintReplicationResponsePretty(result, options), EXIT_SUCCESS);
     driver.Stop(true);
@@ -147,12 +148,45 @@ Y_UNIT_TEST_SUITE(DescribeReplication) {
         UNIT_ASSERT_C(!out.Contains("Schema sync"), out);
     }
 
-    Y_UNIT_TEST(RunningWarnings) {
-        UNIT_ASSERT_C(!PrintPretty({}).Contains("Warnings"), PrintPretty({}));
+    SIMPLE_UNIT_FORKED_TEST(RunningWarnings) {
+        const auto healthy = PrintPretty({});
+        UNIT_ASSERT_C(!healthy.Contains("Warnings"), healthy);
+
         Ydb::Replication::DescribeReplicationResult proto;
         proto.mutable_running()->add_issues()->set_message("Schema sync degraded: 1 target(s) failed");
-        const auto out = PrintPretty(std::move(proto));
+        const auto plain = PrintPretty(proto);
+        UNIT_ASSERT_C(plain.Contains("Warnings: ") && plain.Contains("Schema sync degraded: 1 target(s) failed"), plain);
+
+        proto.mutable_running()->mutable_stats()->set_initial_scan_progress(25);
+        proto.mutable_availability_period()->mutable_duration()->set_seconds(3600);
+        auto* item = proto.add_items();
+        item->set_source_path("/src_db/orders");
+        item->set_destination_path("/dst_db/replica");
+        item->add_issues()->set_message("Target occupied");
+
+        const auto out = PrintPretty(std::move(proto), /*showStats=*/true);
+        UNIT_ASSERT_C(out.Contains("State: Initial scan (25.00%)"), out);
+        UNIT_ASSERT_C(out.Contains("Availability period: 3600.000000s"), out);
         UNIT_ASSERT_C(out.Contains("Warnings: ") && out.Contains("Schema sync degraded: 1 target(s) failed"), out);
+        UNIT_ASSERT_C(out.Contains("Progress") && out.Contains("Issues"), out);
+        const auto row = out.find("│ orders ");
+        UNIT_ASSERT_C(row != TString::npos, out);
+        const auto cells = out.substr(row, out.find('\n', row) - row);
+        UNIT_ASSERT_C(cells.Contains("replica") && cells.Contains("n/a") && cells.Contains("Target occupied"), cells);
+    }
+
+    Y_UNIT_TEST(FailedReplicationShowsSourceCredentialsAndCause) {
+        Ydb::Replication::DescribeReplicationResult proto;
+        auto& connection = *proto.mutable_connection_params();
+        connection.set_endpoint("source.example.test:2135");
+        connection.mutable_static_credentials()->set_user("reader");
+        connection.mutable_static_credentials()->set_password_secret_name("replication-password");
+        proto.mutable_error()->add_issues()->set_message("Source access denied");
+
+        const auto out = PrintPretty(std::move(proto));
+        UNIT_ASSERT_C(out.Contains("State: Error: ") && out.Contains("Source access denied"), out);
+        UNIT_ASSERT_C(out.Contains("User: reader") && out.Contains("Password (SECRET): replication-password"), out);
+        UNIT_ASSERT_C(!out.Contains("Warnings:"), out);
     }
 
     Y_UNIT_TEST(SchemaSync) {

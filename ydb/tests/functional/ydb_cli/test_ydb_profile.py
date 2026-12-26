@@ -218,6 +218,19 @@ class TestProfileCreateNonInteractive(ProfileTestBase):
         assert config['profiles']['token_profile']['authentication']['method'] == 'token-file'
         assert config['profiles']['token_profile']['authentication']['data'] == token_file
 
+        get_token = ["--profile", "token_profile", "--no-discovery", "auth", "get-token"]
+        declined = self.run_ydb_cli(get_token, stdin="\n")
+        assert declined.returncode != 0
+        assert "Your auth token will be printed" in declined.stdout
+        assert "test_token" not in declined.stdout + declined.stderr
+
+        # Rotation must take effect without recreating the profile. Scripts need just the token.
+        with open(token_file, 'w') as f:
+            f.write("rotated_token\n")
+        forced = self.execute_ydb_cli(get_token + ["--force"])
+        assert forced['stdout'] == "rotated_token\n"
+        assert "rotated_token" not in forced['stderr']
+
     def test_create_profile_with_anonymous_auth(self):
         """Create profile with anonymous authentication"""
         result = self.execute_ydb_cli([
@@ -229,6 +242,10 @@ class TestProfileCreateNonInteractive(ProfileTestBase):
 
         config = self.read_profile_file()
         assert config['profiles']['anon_profile']['authentication']['method'] == 'anonymous-auth'
+
+        result = self.run_ydb_cli(["-p", "anon_profile", "-d", "/Root", "--no-discovery", "auth", "get-token", "--force"])
+        assert result.returncode != 0 and not result.stdout
+        assert "No authentication provided" in result.stderr
 
     def test_create_profile_with_static_credentials(self):
         """Create profile with static credentials (user + password file)"""
@@ -606,17 +623,20 @@ class TestProfileUpdateNonInteractive(ProfileTestBase):
         assert "No existing profile" in result['stderr']
 
     def test_update_mutually_exclusive_options_fail(self):
-        """Using --endpoint and --no-endpoint together should fail"""
-        self.create_test_profile("update_test", endpoint="grpc://localhost:2136")
-
-        result = self.execute_ydb_cli([
+        """Report all conflicting settings without partially updating the profile."""
+        self.create_test_profile("update_test", endpoint="grpc://localhost:2136", database="/Root")
+        before = self.read_profile_file()
+        result = self.run_ydb_cli([
             "config", "profile", "update", "update_test",
-            "--endpoint", "grpc://new:2136",
-            "--no-endpoint"
-        ], check_exit_code=False)
+            "--endpoint", "grpc://new:2136", "--no-endpoint",
+            "--database", "/NewDb", "--no-database",
+        ])
 
-        assert result['exit_code'] != 0
-        assert "mutually exclusive" in result['stderr']
+        assert result.returncode != 0
+        assert "mutually exclusive" in result.stderr
+        assert '"--endpoint" and "--no-endpoint"' in result.stderr
+        assert '"--database" and "--no-database"' in result.stderr
+        assert self.read_profile_file() == before
 
     def test_update_auth_and_no_auth_fail(self):
         """Using authentication option and --no-auth together should fail"""
@@ -1904,21 +1924,13 @@ password-file: {password_file}
         assert auth['data']['user'] == 'admin'
 
     def test_create_profile_from_stdin_duplicate_option_fails(self):
-        """Duplicate options in stdin should fail"""
-        stdin_content = """endpoint: grpc://host1:2136
-endpoint: grpc://host2:2136
-"""
-        stdin_file = str(self.tmp_path / "stdin.txt")
-        with open(stdin_file, 'w') as f:
-            f.write(stdin_content)
-
-        with open(stdin_file, 'r') as f:
-            result = self.execute_ydb_cli([
-                "config", "profile", "create", "dup_profile"
-            ], stdin=f, check_exit_code=False)
-
-        assert result['exit_code'] != 0
-        assert "too many" in result['stderr'].lower()
+        """A database in the endpoint URL must not override an earlier database line."""
+        result = self.run_ydb_cli(
+            ["config", "profile", "create", "dup_profile"],
+            stdin="database: /First\nendpoint: grpc://host:2136?database=/Second\n",
+        )
+        assert result.returncode != 0
+        assert 'too many "database" options' in result.stderr
 
     def test_create_profile_with_sa_key_file(self):
         """Create profile with service account key file auth"""
@@ -2152,11 +2164,13 @@ class TestProfileMenuNavigation(ProfileTestBase):
         child.expect(pexpect.EOF, timeout=5)
 
     def test_use_current_value_option(self):
-        """Test 'Use current value' option when modifying existing profile"""
+        """Keep the original endpoint and database when replacing a token file."""
+        token_file = self.create_temp_file("old-token", "token.txt")
         self.create_test_profile(
             "existing",
             endpoint="grpc://original:2136",
-            database="/OriginalDb"
+            database="/OriginalDb",
+            token_file=token_file,
         )
 
         child = self.spawn_ydb_cli(["init"])
@@ -2180,11 +2194,16 @@ class TestProfileMenuNavigation(ProfileTestBase):
         child.send('\x1b[B')
         child.send('\r')
 
-        # Auth menu - select "Don't save authentication data" (index 8)
-        child.expect("authentication", timeout=5)
-        for _ in range(8):
+        # Replace the token-file method with an inline access token.
+        child.expect("Set new access token", timeout=5)
+        for _ in range(6):
             child.send('\x1b[B')
         child.send('\r')
+        child.expect("Please enter YDB token", timeout=5)
+        time.sleep(self.FTXUI_INPUT_DELAY)
+        child.send("replacement-token\r")
+        child.expect("Saved YDB token", timeout=5)
+        assert "replacement-token" not in child.before
 
         # Activate - No
         child.expect("Activate", timeout=5)
@@ -2198,6 +2217,9 @@ class TestProfileMenuNavigation(ProfileTestBase):
         config = self.read_profile_file()
         assert config['profiles']['existing']['endpoint'] == 'grpc://original:2136'
         assert config['profiles']['existing']['database'] == '/OriginalDb'
+        assert config['profiles']['existing']['authentication'] == {
+            'method': 'ydb-token', 'data': 'replacement-token',
+        }
 
 
 class TestProfileStdinInputAdditional(ProfileTestBase):
@@ -2252,7 +2274,7 @@ class TestProfileStdinInputAdditional(ProfileTestBase):
             stdin=stdin_data
         )
         assert result.returncode != 0
-        assert "too many" in result.stderr.lower()
+        assert 'too many "endpoint" options' in result.stderr
 
     def test_stdin_duplicate_database_fails(self):
         """Test that duplicate database in stdin fails"""

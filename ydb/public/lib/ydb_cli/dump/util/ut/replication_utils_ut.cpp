@@ -4,6 +4,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <yql/essentials/public/issue/yql_issue.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
 
 #include <util/string/builder.h>
@@ -13,6 +14,30 @@ namespace NYdb::NDump {
 Y_UNIT_TEST_SUITE(ReplicationDump) {
     TString Query(const Ydb::Replication::DescribeReplicationResult& proto) {
         return BuildCreateReplicationQuery("/Root", "/backup", "replication", NReplication::TReplicationDescription(proto));
+    }
+
+    Y_UNIT_TEST(RestoreMovesLocalDestinationAndPasswordSecretButKeepsRemoteSource) {
+        Ydb::Replication::DescribeReplicationResult proto;
+        auto& connection = *proto.mutable_connection_params();
+        connection.set_endpoint("source.example:2135");
+        connection.set_enable_ssl(true);
+        connection.set_database("/Source");
+        connection.mutable_static_credentials()->set_user("reader");
+        connection.mutable_static_credentials()->set_password_secret_name("/Root/password");
+        proto.mutable_row_consistency();
+        auto& item = *proto.add_items();
+        item.set_source_path("/Source/orders");
+        item.set_destination_path("/Root/orders");
+
+        auto query = BuildCreateReplicationQuery("/Root", "/Root", "mirror", NReplication::TReplicationDescription(proto));
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateAsyncReplicationQuery(query, "/Recovery", "/Recovery/mirror", issues),
+            issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(query, "`/Recovery/mirror`");
+        UNIT_ASSERT_STRING_CONTAINS(query, "`/Source/orders`");
+        UNIT_ASSERT_STRING_CONTAINS(query, "`/Recovery/orders`");
+        UNIT_ASSERT_STRING_CONTAINS(query, "PASSWORD_SECRET_PATH = '/Recovery/password'");
+        UNIT_ASSERT_STRING_CONTAINS(query, "grpcs://source.example:2135/?database=/Source");
     }
 
     Y_UNIT_TEST(AvailabilityPeriodUnlimited) {

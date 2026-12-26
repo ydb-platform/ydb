@@ -1,4 +1,4 @@
-#include "erasure.h"
+#include "erasure_impl.h"
 #include <util/string/printf.h>
 
 #include <bit>
@@ -408,6 +408,13 @@ namespace NKikimr {
             }
         }
 
+        if (!fullSize) {
+            Y_ABORT_UNLESS(!size);
+            if (whole) {
+                whole->clear();
+            }
+            return;
+        }
         Y_ABORT_UNLESS(std::popcount(availableMask) >= 4);
         Y_ABORT_UNLESS(size % 32 == 0);
 
@@ -559,16 +566,25 @@ namespace NKikimr {
         }
     }
 
-    void ErasureRestore(TErasureType::ECrcMode crcMode, TErasureType erasure, ui32 fullSize, TRope *whole,
-            std::span<TRope> parts, ui32 restoreMask, ui32 offset, bool isFragment) {
-        if (crcMode == TErasureType::CrcModeNone && erasure.GetErasure() == TErasureType::Erasure4Plus2Block) {
-            Y_ABORT_UNLESS(parts.size() == erasure.TotalPartCount());
-            Y_ABORT_UNLESS(!isFragment || !whole);
-            Y_ABORT_UNLESS(offset % 32 == 0);
-            ErasureRestoreBlock42(fullSize, whole, parts, restoreMask);
-        } else {
-            ErasureRestoreFallback(crcMode, erasure, fullSize, whole, parts, restoreMask, offset, isFragment);
+    void ErasureRestore(TErasureType::ECrcMode crcMode, TErasureType erasure, ui32 fullSize, TRope* whole,
+            std::span<TRope> parts, ui32 restoreMask, ui32 offset, bool isFragment, EErasureBackend backend) {
+        backend = ResolveErasureBackend(crcMode, erasure, backend);
+        switch (backend) {
+            case EErasureBackend::Block42Optimized:
+                Y_ABORT_UNLESS(parts.size() == erasure.TotalPartCount());
+                Y_ABORT_UNLESS(!isFragment || !whole);
+                Y_ABORT_UNLESS(offset % 32 == 0);
+                ErasureRestoreBlock42(fullSize, whole, parts, restoreMask);
+                return;
+            case EErasureBackend::Scalar:
+            case EErasureBackend::Avx2:
+                ErasureRestoreBlock(erasure, fullSize, whole, parts, restoreMask, offset, isFragment, backend);
+                return;
+            case EErasureBackend::Default:
+            case EErasureBackend::Fallback:
+                break;
         }
+        ErasureRestoreFallback(crcMode, erasure, fullSize, whole, parts, restoreMask, offset, isFragment);
     }
 
 } // NKikimr

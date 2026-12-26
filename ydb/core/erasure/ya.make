@@ -2,6 +2,10 @@ LIBRARY()
 
 SRCS(
     erasure.cpp
+    erasure_block.cpp
+    kernels/kernels.cpp
+    kernels/scalar.cpp
+    kernels/avx2.cpp
     erasure.h
     erasure_perf_test.cpp
     erasure_split.cpp

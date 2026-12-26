@@ -1,4 +1,5 @@
 #include "yql_generic_match_predicate.h"
+#include "yql_uuid_byte_order.h"
 
 #include <util/system/byteorder.h>
 #include <util/system/unaligned_mem.h>
@@ -135,7 +136,7 @@ Triple BetweenTimestamp(const TColumnStatistics& statistics, const Ydb::TypedVal
     });
 }
 
-TMaybe<TString> TypedValueToUuidBytes(const Ydb::TypedValue& value) {
+TMaybe<TString> TypedValueToRfc4122Bytes(const Ydb::TypedValue& value) {
     if (!value.type().has_type_id() || value.type().type_id() != Ydb::Type::UUID) {
         return {};
     }
@@ -143,6 +144,7 @@ TMaybe<TString> TypedValueToUuidBytes(const Ydb::TypedValue& value) {
     bytes.resize(16);
     WriteUnaligned<ui64>(bytes.begin(), HostToLittle(value.value().low_128()));
     WriteUnaligned<ui64>(bytes.begin() + sizeof(ui64), HostToLittle(value.value().high_128()));
+    SwapUuidByteOrder(bytes.begin());
     return bytes;
 }
 
@@ -218,20 +220,27 @@ Triple CompareTimestampStats(const TColumnStatistics& statistics, ::NYql::NConne
 
 Triple CompareUuidStats(const TColumnStatistics& statistics, ::NYql::NConnector::NApi::TPredicate::TComparison::EOperation operation,
     const Ydb::TypedValue& typedValue) {
+    using TComparison = ::NYql::NConnector::NApi::TPredicate::TComparison;
+    // The RFC 4122 byte order does not preserve YQL UUID ordering.
+    if (operation != TComparison::EQ && operation != TComparison::NE) {
+        return Triple::Unknown;
+    }
     if (!statistics.UuidStats || !statistics.UuidStats->lowValue || !statistics.UuidStats->highValue) {
         return Triple::Unknown;
     }
 
-    if (statistics.UuidStats->lowValue->size() != 16 || statistics.UuidStats->highValue->size() != 16) {
+    const auto& lo = *statistics.UuidStats->lowValue;
+    const auto& hi = *statistics.UuidStats->highValue;
+    if (lo.size() != 16 || hi.size() != 16 || hi < lo) {
         return Triple::Unknown;
     }
 
-    const auto constant = TypedValueToUuidBytes(typedValue);
-    if (!constant || constant->size() != 16) {
+    const auto constant = TypedValueToRfc4122Bytes(typedValue);
+    if (!constant) {
         return Triple::Unknown;
     }
 
-    return CompareMinMax(*statistics.UuidStats->lowValue, *statistics.UuidStats->highValue, operation, *constant);
+    return CompareMinMax(lo, hi, operation, *constant);
 }
 
 Triple MatchBetween(const TMap<TString, TColumnStatistics>& columns, const NYql::NConnector::NApi::TPredicate::TBetween& between) {
@@ -281,15 +290,9 @@ Triple MatchBetween(const TMap<TString, TColumnStatistics>& columns, const NYql:
             return BetweenTimestamp(statistics, least, greatest, 1000000);
         case Ydb::Type::DATE:
             return BetweenTimestamp(statistics, least, greatest, 24 * 3600 * 1000000LL);
-        case Ydb::Type::UUID: {
-            if (!statistics.UuidStats || !statistics.UuidStats->lowValue || !statistics.UuidStats->highValue) {
-                return Triple::Unknown;
-            }
-            if (statistics.UuidStats->lowValue->size() != 16 || statistics.UuidStats->highValue->size() != 16) {
-                return Triple::Unknown;
-            }
-            return BetweenStats(statistics, statistics.UuidStats, least, greatest, TypedValueToUuidBytes);
-        }
+        case Ydb::Type::UUID:
+            // RFC 4122 min/max cannot bound a range in YQL byte order.
+            return Triple::Unknown;
         // TODO: other types
         default:
             return Triple::Unknown;

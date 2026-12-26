@@ -265,8 +265,11 @@ Y_UNIT_TEST_SUITE(MatchPredicate) {
         *conjunction->add_operands() = BuildPredicate(ComparisonPredicate("id1", "EQ", "UUID", "low_128: 1 high_128: 0"));
         *conjunction->add_operands() = BuildPredicate(ComparisonPredicate("id2", "EQ", "UUID", "low_128: 2 high_128: 0"));
 
-        const auto a = UuidBytesFromHalves(/* low */ 1, /* high */ 0);
-        const auto b = UuidBytesFromHalves(/* low */ 2, /* high */ 0);
+        // In RFC 4122 order the low byte of the first UUID field is at offset 3.
+        TString a(16, '\0');
+        TString b(16, '\0');
+        a.begin()[3] = '\x01';
+        b.begin()[3] = '\x02';
         TMap<TString, NYql::NGenericPushDown::TColumnStatistics> columns;
         columns["id1"] = BuildUuidStats(a, a);
         UNIT_ASSERT(MatchPredicate(columns, predicate));
@@ -322,15 +325,14 @@ Y_UNIT_TEST_SUITE(MatchPredicate) {
         UNIT_ASSERT(!MatchUuid(lo, hi, "EQ", above));
         UNIT_ASSERT(MatchUuid(lo, hi, "EQ", lo));
         UNIT_ASSERT(MatchUuid(lo, hi, "EQ", hi));
-        UNIT_ASSERT(!MatchUuid(lo, hi, "L", lo));
-        UNIT_ASSERT(!MatchUuid(lo, hi, "G", hi));
         UNIT_ASSERT(!MatchUuid(point, point, "NE", point));
         UNIT_ASSERT(MatchUuid(lo, hi, "NE", inside));
+        UNIT_ASSERT(MatchUuid(hi, lo, "EQ", inside));
 
         const auto belowH = UuidHalves(below);
         const auto missHiH = UuidHalves(TString(16, '\x05'));
         const auto aboveH = UuidHalves(above);
-        UNIT_ASSERT(!MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { { "col1", BuildUuidStats(lo, hi) } } },
+        UNIT_ASSERT(MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { { "col1", BuildUuidStats(lo, hi) } } },
             BuildPredicate(TStringBuilder() << "between {\n"
                                             << "    value { column: \"col1\" }\n"
                                             << "    least { typed_value { type { type_id: UUID } value { low_128: " << belowH.first
@@ -351,14 +353,21 @@ Y_UNIT_TEST_SUITE(MatchPredicate) {
             BuildPredicate(ComparisonPredicate("col1", "EQ", "INT64", "int64_value: 1"))));
     }
 
-    Y_UNIT_TEST(UuidBetweenInvalidStatsKeepsGroup) {
+    Y_UNIT_TEST(UuidRangesKeepGroups) {
+        const TString lo(16, '\x10');
+        const TString hi(16, '\x20');
+        const TString below(16, '\x00');
+        const TString above(16, '\x30');
+        UNIT_ASSERT(MatchUuid(lo, hi, "L", lo));
+        UNIT_ASSERT(MatchUuid(lo, hi, "LE", below));
+        UNIT_ASSERT(MatchUuid(lo, hi, "G", hi));
+        UNIT_ASSERT(MatchUuid(lo, hi, "GE", above));
+    }
+
+    Y_UNIT_TEST(UuidEqualityInvalidStatsKeepsGroup) {
         const auto bound = UuidHalves(TString(16, '\x30'));
-        const auto predicate =
-            BuildPredicate(TStringBuilder() << "between { value { column: \"col1\" }"
-                                            << " least { typed_value { type { type_id: UUID } value { low_128: " << bound.first
-                                            << " high_128: " << bound.second << " } } }"
-                                            << " greatest { typed_value { type { type_id: UUID } value { low_128: " << bound.first
-                                            << " high_128: " << bound.second << " } } } }");
+        const auto predicate = BuildPredicate(
+            ComparisonPredicate("col1", "EQ", "UUID", TStringBuilder() << "low_128: " << bound.first << " high_128: " << bound.second));
         for (const size_t lowSize : { 0, 8, 16, 32 }) {
             for (const size_t highSize : { 0, 8, 16, 32 }) {
                 const auto stats = BuildUuidStats(TString(lowSize, '\x10'), TString(highSize, '\x20'));

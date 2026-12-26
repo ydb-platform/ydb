@@ -1813,6 +1813,9 @@ TAsyncBulkUpsertResult TTableClient::BulkUpsert(const std::string& table, TValue
                                              return impl->BulkUpsert(table, std::move(rows), opSettings);
                                          }
                                          opSettings.RetryRowsState_.reset();
+                                         // Release each retry's copy with its request instead of accumulating
+                                         // all attempts in the caller's arena.
+                                         opSettings.Arena(nullptr);
                                          return impl->BulkUpsert(table, state->GetBackupCopy(), opSettings);
                                      });
 }

@@ -2,7 +2,7 @@
 
 PY3_LIBRARY()
 
-VERSION(3.38.1)
+VERSION(3.40.1)
 
 LICENSE(Apache-2.0)
 
@@ -105,6 +105,7 @@ PY_SRCS(
     ydb/import_client.py
     ydb/interceptor.py
     ydb/issues.py
+    ydb/models.py
     ydb/oauth2_token_exchange/__init__.py
     ydb/oauth2_token_exchange/token_exchange.py
     ydb/oauth2_token_exchange/token_source.py

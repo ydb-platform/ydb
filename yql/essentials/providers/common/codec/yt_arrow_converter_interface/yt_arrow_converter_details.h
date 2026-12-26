@@ -7,6 +7,8 @@
 #include <library/cpp/yson/detail.h>
 #include <library/cpp/yson/varint.h>
 
+#include <cstring>
+
 namespace NYql {
 
 using namespace NYson::NDetail;
@@ -19,12 +21,12 @@ public:
     {
     }
 
-    constexpr char Next() {
-        YQL_ENSURE(Available_-- > 0);
-        return *(++Data_);
+    constexpr void Next() {
+        Skip(1);
     }
 
-    constexpr char Current() {
+    constexpr char Current() const {
+        YQL_ENSURE(Available_ > 0);
         return *Data_;
     }
 
@@ -56,17 +58,19 @@ public:
         return NYson::ZigZagDecode64(ReadVarUI64());
     }
 
-    double NextDouble() {
-        double val = *reinterpret_cast<const double*>(Data_);
-        Data_ += sizeof(double);
-        return val;
+    void ReadMany(void* buffer, size_t count) {
+        const char* data = Data_;
+        Skip(count);
+        std::memcpy(buffer, data, count);
     }
 
-    void Skip(i32 cnt) {
-        Data_ += cnt;
+    constexpr void Skip(size_t count) {
+        YQL_ENSURE(count <= Available_);
+        Data_ += count;
+        Available_ -= count;
     }
 
-    const char* Data() {
+    const char* Data() const {
         return Data_;
     }
 
@@ -81,8 +85,11 @@ private:
         T value = Current() & 0x7f;
         for (;;) {
             shift += 7;
-            value |= T(Next() & 0x7f) << shift;
-            if (!(Current() & 0x80)) {
+            YQL_ENSURE(shift < sizeof(T) * 8);
+            Next();
+            const char byte = Current();
+            value |= T(byte & 0x7f) << shift;
+            if (!(byte & 0x80)) {
                 break;
             }
         }

@@ -21,8 +21,7 @@ def enable_tracing(tracer=None):
         from ydb.opentelemetry.plugin import _enable_tracing
     except ImportError:
         raise ImportError(
-            "OpenTelemetry packages are required for tracing support. "
-            "Install them with: pip install ydb[opentelemetry]"
+            "OpenTelemetry packages are required for tracing support. Install them with: pip install ydb[opentelemetry]"
         ) from None
 
     _enable_tracing(tracer)
@@ -53,8 +52,7 @@ def enable_metrics(meter_provider=None):
         from ydb.opentelemetry.metrics_plugin import _enable_metrics
     except ImportError:
         raise ImportError(
-            "OpenTelemetry packages are required for metrics support. "
-            "Install them with: pip install ydb[opentelemetry]"
+            "OpenTelemetry packages are required for metrics support. Install them with: pip install ydb[opentelemetry]"
         ) from None
 
     _enable_metrics(meter_provider)
@@ -90,7 +88,7 @@ def __getattr__(name):
             module = __import__(module_name, fromlist=[attr])
         except ImportError:
             raise AttributeError(
-                f"{name} requires the OpenTelemetry packages. " "Install them with: pip install ydb[opentelemetry]"
+                f"{name} requires the OpenTelemetry packages. Install them with: pip install ydb[opentelemetry]"
             ) from None
         return getattr(module, attr)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

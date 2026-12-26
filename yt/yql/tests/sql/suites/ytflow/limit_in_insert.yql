@@ -1,0 +1,10 @@
+/* custom error: LIMIT is supported only for query results in ytflow engine */
+
+USE plato;
+
+PRAGMA Engine = "ytflow";
+PRAGMA Ytflow.Cluster = "plato";
+PRAGMA Ytflow.PipelinePath = "pipelines/test";
+
+$limited = SELECT int64_field + 1 AS value FROM Input WHERE int64_field > 0 LIMIT 1;
+INSERT INTO Output SELECT value FROM $limited;

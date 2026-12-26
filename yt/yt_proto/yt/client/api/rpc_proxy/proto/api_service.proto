@@ -3752,12 +3752,15 @@ message TQuery
     optional EQueryState state = 10;
     optional int64 result_count = 11;
     optional bytes progress = 12; // YSON
+    // Deprecated: use issues. Does not contain all warnings.
     optional NYT.NProto.TError error = 13;
     optional bytes annotations = 14; // YSON
     optional NYT.NYTree.NProto.TAttributeDictionary other_attributes = 15;
     optional bytes access_control_objects = 16; // YSON
     optional bytes secrets = 17; // YSON
     optional bool is_indexed = 18;
+    // All issues reported for the query, including all warnings.
+    optional NYT.NProto.TError issues = 19;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

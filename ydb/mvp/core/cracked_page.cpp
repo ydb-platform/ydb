@@ -7,8 +7,6 @@
 
 #include <util/string/ascii.h>
 
-#include <algorithm>
-
 namespace NMVP {
 
 TCrackedPage::ESchemeKind TCrackedPage::ParseScheme(TStringBuf scheme) {
@@ -85,10 +83,17 @@ bool TCrackedPage::IsRequestedHostAllowed(const std::vector<TString>& allowedPro
     if (!IsParsed()) {
         return false;
     }
-    return std::any_of(allowedProxyHosts.begin(), allowedProxyHosts.end(),
-        [this](const TString& pattern) {
-            return NKikimr::IsMatchesWildcard(Host, pattern);
-        });
+    // Check the hostname parsed by the same function as in the HTTP resolver.
+    TString hostname;
+    ui16 port = 0;
+    NHttp::CrackAddress(Host, hostname, port);
+
+    for (const TString& pattern : allowedProxyHosts) {
+        if (NKikimr::IsMatchesWildcard(hostname, pattern, /*fullMatch*/ true)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool TCrackedPage::TryGetHostAndPort(TStringBuf& scheme, TStringBuf& host, ui16& port) const {

@@ -178,7 +178,6 @@ Y_UNIT_TEST_SUITE(Mvp) {
         runtime.Initialize();
 
         auto settings = BuildBaseSettings(tp, NMvp::yandex_v2);
-        settings.AllowedProxyHosts = {ALLOWED_PROXY_HOST, ALLOWED_PROXY_HOST + ":1234"};
 
         const NActors::TActorId edge = runtime.AllocateEdgeActor();
         const NActors::TActorId target = runtime.Register(new TProtectedPageHandler(edge, settings));
@@ -889,12 +888,17 @@ Y_UNIT_TEST_SUITE(Mvp) {
         std::vector<TString> allowedProxyHosts {
             "first.ydb.viewer.page",
             "second.ydb.viewer.page",
-            "https://some.monitoring.page"
+            "https://some.monitoring.page",
+            "first.ydb.viewer.page:8765",
+            "https://some.monitoring.page:443",
+            "first.viewer.page.second.viewer.page:8765"
         };
 
         std::vector<TString> forbiddenProxyHosts {
             "first.ydb.viewer.forbidden.page",
-            "second.ydb.viewer.forbidden.page"
+            "second.ydb.viewer.forbidden.page",
+            "first.ydb.viewer.page.other.net",
+            "some.monitoring.page.other.net:443"
         };
 
         auto settings = BuildBaseSettings(tp);

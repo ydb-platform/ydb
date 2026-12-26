@@ -67,18 +67,22 @@ private:
                 return AccessorsCallback->GetAbortionFlag() && AccessorsCallback->GetAbortionFlag()->Val();
             }
 
-            virtual void DoOnResultReady(THashMap<NGeneralCache::TGlobalPortionAddress, std::shared_ptr<TPortionDataAccessor>>&& objectAddresses,
-                THashSet<NGeneralCache::TGlobalPortionAddress>&& removedAddresses,
+            virtual void DoOnResultReady(THashMap<NGeneralCache::TAccessorCacheAddress, NGeneralCache::TAccessorCacheObject>&& objectAddresses,
+                THashSet<NGeneralCache::TAccessorCacheAddress>&& removedAddresses,
                 ::NKikimr::NGeneralCache::NPublic::TErrorAddresses<NGeneralCache::TPortionsMetadataCachePolicy>&& errorAddresses) override {
                 THashMap<ui64, std::shared_ptr<TPortionDataAccessor>> objects;
                 for (auto&& i : objectAddresses) {
-                    objects.emplace(i.first.GetPortionId(), std::move(i.second));
+                    objects.emplace(i.first.GetPortionAddressVerified().GetPortionId(), i.second.GetPortionAccessorVerified());
+                }
+                THashSet<NGeneralCache::TGlobalPortionAddress> removedPortions;
+                for (const auto& address : removedAddresses) {
+                    removedPortions.emplace(address.GetPortionAddressVerified());
                 }
                 TDataAccessorsResult result;
                 result.AddData(std::move(objects));
-                result.AddRemovedData(std::move(removedAddresses));
+                result.AddRemovedData(std::move(removedPortions));
                 for (auto&& i : errorAddresses.GetErrors()) {
-                    result.AddError(i.first.GetPathId(), i.second);
+                    result.AddError(i.first.GetPortionAddressVerified().GetPathId(), i.second);
                 }
                 AccessorsCallback->OnResult(RequestId, std::move(result));
             }
@@ -91,24 +95,28 @@ private:
             }
         };
 
+        THashSet<NGeneralCache::TAccessorCacheAddress> addresses;
+        for (auto&& address : request->BuildAddresses(GetTabletActorId())) {
+            addresses.emplace(NGeneralCache::TAccessorCacheAddress(address));
+        }
         NKikimr::NGeneralCache::TServiceOperator<NGeneralCache::TPortionsMetadataCachePolicy>::AskObjects(request->GetConsumer(),
-            request->BuildAddresses(GetTabletActorId()),
-            std::make_shared<TAdapterCallback>(request->ExtractSubscriber(), request->GetRequestId()));
+            std::move(addresses), std::make_shared<TAdapterCallback>(request->ExtractSubscriber(), request->GetRequestId()));
     }
 
     virtual void DoAddPortion(const std::shared_ptr<TPortionDataAccessor>& accessor) override {
-        THashMap<NGeneralCache::TGlobalPortionAddress, std::shared_ptr<TPortionDataAccessor>> add;
-        THashSet<NGeneralCache::TGlobalPortionAddress> remove;
-        NGeneralCache::TGlobalPortionAddress address(GetTabletActorId(), accessor->GetPortionInfo().GetAddress());
-        add.emplace(address, std::move(accessor));
+        THashMap<NGeneralCache::TAccessorCacheAddress, NGeneralCache::TAccessorCacheObject> add;
+        THashSet<NGeneralCache::TAccessorCacheAddress> remove;
+        NGeneralCache::TAccessorCacheAddress address(
+            NGeneralCache::TGlobalPortionAddress(GetTabletActorId(), accessor->GetPortionInfo().GetAddress()));
+        add.emplace(std::move(address), NGeneralCache::TAccessorCacheObject(accessor));
         NKikimr::NGeneralCache::TServiceOperator<NGeneralCache::TPortionsMetadataCachePolicy>::ModifyObjects(
             GetTabletActorId(), std::move(add), std::move(remove));
     }
 
     virtual void DoRemovePortion(const TPortionInfo::TConstPtr& portion) override {
-        THashMap<NGeneralCache::TGlobalPortionAddress, std::shared_ptr<TPortionDataAccessor>> add;
-        THashSet<NGeneralCache::TGlobalPortionAddress> remove;
-        remove.emplace(NGeneralCache::TGlobalPortionAddress(GetTabletActorId(), portion->GetAddress()));
+        THashMap<NGeneralCache::TAccessorCacheAddress, NGeneralCache::TAccessorCacheObject> add;
+        THashSet<NGeneralCache::TAccessorCacheAddress> remove;
+        remove.emplace(NGeneralCache::TAccessorCacheAddress(NGeneralCache::TGlobalPortionAddress(GetTabletActorId(), portion->GetAddress())));
         NKikimr::NGeneralCache::TServiceOperator<NGeneralCache::TPortionsMetadataCachePolicy>::ModifyObjects(
             GetTabletActorId(), std::move(add), std::move(remove));
     }

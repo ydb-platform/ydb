@@ -18,9 +18,9 @@ TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& ser
         virtual void OnAccessorsFetched(std::vector<std::shared_ptr<TPortionDataAccessor>>&& accessors) override {
             THashMap<TAddress, TObject> objects;
             for (auto&& i : accessors) {
-                const TAddress address(OwnerActorId, i->GetPortionInfo().GetAddress());
+                const TAddress address(TGlobalPortionAddress(OwnerActorId, i->GetPortionInfo().GetAddress()));
                 YDB_LOG_VERIFY(RequestedAddresses.erase(address));
-                objects.emplace(address, std::move(i));
+                objects.emplace(address, TObject(std::move(i)));
             }
             Callback->OnReceiveData(OwnerActorId, std::move(objects), std::move(RequestedAddresses), {});
         }
@@ -49,8 +49,8 @@ TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& ser
 
     class TObjectsProcessor: public NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPortionsMetadataCachePolicy> {
     private:
-        using TAddress = TGlobalPortionAddress;
-        using TObject = std::shared_ptr<TPortionDataAccessor>;
+        using TAddress = TPortionsMetadataCachePolicy::TAddress;
+        using TObject = TPortionsMetadataCachePolicy::TObject;
         using TSourceId = NActors::TActorId;
         using EConsumer = TPortionsMetadataCachePolicy::EConsumer;
         using TSelf = NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPortionsMetadataCachePolicy>;
@@ -64,7 +64,8 @@ TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& ser
 
         public:
             void Add(const EConsumer consumer, const TAddress& addr) {
-                Data[addr.GetPathId()].UpsertConsumer(consumer).AddPortion(addr.GetPortionId());
+                const auto& portionAddress = addr.GetPortionAddressVerified();
+                Data[portionAddress.GetPathId()].UpsertConsumer(consumer).AddPortion(portionAddress.GetPortionId());
                 YDB_LOG_VERIFY(Requested.emplace(addr).second);
             }
 
@@ -279,8 +280,7 @@ TPortionsMetadataCachePolicy::EConsumer TPortionsMetadataCachePolicy::DefaultCon
 }
 
 size_t TPortionsMetadataCachePolicy::TSizeCalcer::operator()(const TObject& data) {
-    YDB_LOG_VERIFY(data);
-    return sizeof(TAddress) + data->GetMetadataSize();
+    return data.GetMemorySize();
 }
 
 TString TPortionsMetadataCachePolicy::GetCacheName() {

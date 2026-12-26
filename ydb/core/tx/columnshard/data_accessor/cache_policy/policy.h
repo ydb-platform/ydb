@@ -93,8 +93,8 @@ public:
 
 class TPortionsMetadataCachePolicy {
 public:
-    using TAddress = TGlobalPortionAddress;
-    using TObject = std::shared_ptr<TPortionDataAccessor>;
+    using TAddress = TAccessorCacheAddress;
+    using TObject = TAccessorCacheObject;
     using TSourceId = NActors::TActorId;
     using EConsumer = NOlap::NBlobOperations::EConsumer;
 

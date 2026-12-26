@@ -1,5 +1,6 @@
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/formats/arrow/special_keys.h>
+#include <ydb/core/tx/columnshard/columnshard_private_events.h>
 #include <ydb/core/tx/columnshard/common/blob.h>
 #include <ydb/core/tx/columnshard/data_accessor/cache_policy/policy.h>
 #include <ydb/core/tx/columnshard/data_accessor/manager.h>
@@ -82,8 +83,8 @@ public:
         auto callback = ev->Get()->ExtractCallback();
         auto addresses = ev->Get()->ExtractAddresses();
 
-        THashMap<TGlobalPortionAddress, std::shared_ptr<TPortionDataAccessor>> objectAddresses;
-        THashSet<TGlobalPortionAddress> removedAddresses;
+        THashMap<TPortionsMetadataCachePolicy::TAddress, TPortionsMetadataCachePolicy::TObject> objectAddresses;
+        THashSet<TPortionsMetadataCachePolicy::TAddress> removedAddresses;
 
         if (WithRemovedAddresses) {
             // Move all requested addresses to removedAddresses to simulate removed portions
@@ -92,7 +93,7 @@ public:
             }
         }
 
-        THashMap<TGlobalPortionAddress, TString> errors;
+        THashMap<TPortionsMetadataCachePolicy::TAddress, TString> errors;
         ::NKikimr::NGeneralCache::NPublic::TErrorAddresses<TPortionsMetadataCachePolicy> errorAddresses(std::move(errors));
 
         // This calls TActorAccessorsManager::TAdapterCallback::DoOnResultReady
@@ -127,6 +128,78 @@ TPortionInfo::TConstPtr MakeTestPortion(TInternalPathId pathId, ui64 portionId) 
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TActorAccessorsManagerTests) {
+    Y_UNIT_TEST(RealCachePreservesPortionFlow) {
+        TTestBasicRuntime runtime;
+        TTester::Setup(runtime);
+        const auto tabletActorId = runtime.AllocateEdgeActor();
+        auto manager = std::make_shared<TActorAccessorsManager>(tabletActorId);
+        const auto portion = MakeTestPortion(TInternalPathId::FromRawValue(1), 1);
+        const std::vector<TUnifiedBlobId> blobIds;
+        const std::vector<TColumnRecord> records;
+        const std::vector<TIndexChunk> indexes;
+        const auto accessor = std::make_shared<TPortionDataAccessor>(portion, blobIds, records, indexes, false);
+
+        const auto ask = [&] {
+            auto subscriber = std::make_shared<TTestSubscriber>();
+            auto request = std::make_shared<TDataAccessorsRequest>(TPortionsMetadataCachePolicy::DefaultConsumer());
+            request->RegisterSubscriber(subscriber);
+            request->AddPortion(portion);
+            runtime.RunCall([&] {
+                manager->AskData(request);
+                return true;
+            });
+            return subscriber;
+        };
+        const auto wait = [&](const std::shared_ptr<TTestSubscriber>& subscriber) {
+            runtime.WaitFor("accessor cache response", [&] {
+                return subscriber->IsFinished();
+            }, TDuration::Seconds(1));
+            UNIT_ASSERT(!subscriber->GetResult().HasErrors());
+        };
+        const auto reply = [&](std::vector<std::shared_ptr<TPortionDataAccessor>> accessors) {
+            auto event = runtime.GrabEdgeEvent<NColumnShard::TEvPrivate::TEvAskTabletDataAccessors>(tabletActorId, TDuration::Seconds(1));
+            UNIT_ASSERT(event);
+            const auto& portions = event->Get()->GetPortions();
+            UNIT_ASSERT_VALUES_EQUAL(portions.size(), 1);
+            const auto& requested = portions.at(portion->GetPathId()).GetConsumers().at(TPortionsMetadataCachePolicy::DefaultConsumer());
+            UNIT_ASSERT_VALUES_EQUAL(requested.GetPortionsCount(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(requested.GetPortionIds().front(), portion->GetPortionId());
+            runtime.RunCall([&] {
+                event->Get()->GetCallback()->OnAccessorsFetched(std::move(accessors));
+                event.Reset();
+                return true;
+            });
+        };
+
+        runtime.RunCall([&] {
+            manager->AddPortion(accessor);
+            return true;
+        });
+        const auto cached = ask();
+        wait(cached);
+        UNIT_ASSERT_VALUES_EQUAL(cached->GetResult().GetPortions().size(), 1);
+        UNIT_ASSERT(cached->GetResult().GetPortions().at(portion->GetPortionId()) == accessor);
+        UNIT_ASSERT(!cached->GetResult().HasRemovedData());
+
+        runtime.RunCall([&] {
+            manager->RemovePortion(portion);
+            return true;
+        });
+        const auto removed = ask();
+        reply({});
+        wait(removed);
+        UNIT_ASSERT(removed->GetResult().GetPortions().empty());
+        UNIT_ASSERT_VALUES_EQUAL(removed->GetResult().GetRemovedData().size(), 1);
+        UNIT_ASSERT(removed->GetResult().GetRemovedData().contains(TGlobalPortionAddress(tabletActorId, portion->GetAddress())));
+
+        const auto fetched = ask();
+        reply({ accessor });
+        wait(fetched);
+        UNIT_ASSERT_VALUES_EQUAL(fetched->GetResult().GetPortions().size(), 1);
+        UNIT_ASSERT(fetched->GetResult().GetPortions().at(portion->GetPortionId()) == accessor);
+        UNIT_ASSERT(!fetched->GetResult().HasRemovedData());
+    }
+
     Y_UNIT_TEST(AskDataHandlesNonEmptyRemovedAddresses) {
         // Test that TActorAccessorsManager handles non-empty removedAddresses without crashing
         // This verifies the fix where YDB_LOG_VERIFY(removedAddresses.empty()) was removed

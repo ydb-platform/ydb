@@ -59,6 +59,7 @@ Available parameters:
 
 * `RUN = (TRUE|FALSE)` — start or stop the query.
 * `RESOURCE_POOL = <resource_pool_name>` — name of the [resource pool](../../../concepts/glossary.md#resource-pool) where the query runs.
+* `CHECKPOINT_INTERVAL = "<interval>"` — [checkpoint interval](../../../dev/streaming-query/checkpoints.md#checkpoint-interval). Specify a non-negative ISO 8601 duration.
 
 {% if alter_streaming_query == true %}
 
@@ -145,6 +146,16 @@ ALTER STREAMING QUERY my_streaming_query SET (
 )
 ```
 
+
+Change the checkpoint interval for `my_streaming_query` to 10 seconds. If the query is running, it restarts from the last checkpoint.
+
+```yql
+ALTER STREAMING QUERY my_streaming_query SET (
+    CHECKPOINT_INTERVAL = "PT10S"
+)
+```
+
+If you omit `CHECKPOINT_INTERVAL` from the `SET` block, the checkpoint interval remains unchanged.
 
 {% if alter_streaming_query == true %}
 

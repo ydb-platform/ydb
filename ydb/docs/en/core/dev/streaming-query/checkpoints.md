@@ -11,6 +11,16 @@ A checkpoint contains:
 
 {{ ydb-short-name }} stores read offsets in its own checkpoints and does not rely on external [consumer](../../concepts/datamodel/topic.md#consumer) offsets. When a query is removed ([DROP STREAMING QUERY](../../yql/reference/syntax/drop-streaming-query.md)), offsets are removed with the checkpoint — external systems are not aware how far the query read in the topic.
 
+## Checkpoint interval {#checkpoint-interval}
+
+By default, {{ ydb-short-name }} saves checkpoints every 30 seconds. You can set the checkpoint interval for each streaming query using the `CHECKPOINT_INTERVAL` parameter in the `WITH` block of [CREATE STREAMING QUERY](../../yql/reference/syntax/create-streaming-query.md#example-checkpoint-interval) or the `SET` block of [ALTER STREAMING QUERY](../../yql/reference/syntax/alter-streaming-query.md#parameters-changing-examples).
+
+Specify the interval as a non-negative ISO 8601 duration, for example, `"PT0.5S"` (half a second) or `"PT1M"` (one minute).
+
+The interval is measured from the start of a checkpoint. If saving a checkpoint takes longer than the specified interval, {{ ydb-short-name }} starts the next checkpoint as soon as the previous one completes. With `"PT0S"`, there is no pause between checkpoints.
+
+A shorter interval reduces the number of events reprocessed during [recovery after a failure](#recovery) but increases checkpointing overhead.
+
 ## Recovery after failure {#recovery}
 
 When processing fails (compute node restart, network interruption, timeout), the query restarts automatically and restores state from the latest checkpoint: it resumes reading from saved offsets and restores aggregation state.

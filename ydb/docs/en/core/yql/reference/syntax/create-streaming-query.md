@@ -33,6 +33,7 @@ Available parameters of the `WITH` block:
 
 * `RUN = (TRUE|FALSE)` — start the query after creation, default `TRUE`.
 * `RESOURCE_POOL = <resource_pool_name>` — the name of the [resource pool](../../../concepts/glossary.md#resource-pool) in which the query will run.
+* `CHECKPOINT_INTERVAL = "<interval>"` — the [checkpoint interval](../../../dev/streaming-query/checkpoints.md#checkpoint-interval). Specify a non-negative ISO 8601 duration. The default is `"PT30S"` (30 seconds).
 
 See [below](#examples) for examples of creating a streaming query.
 
@@ -154,6 +155,27 @@ WITH (
 END DO
 ```
 
+
+### Setting the Checkpoint Interval {#example-checkpoint-interval}
+
+The query reads messages from `input_topic` and writes them to `output_topic`. The [checkpoint interval](../../../dev/streaming-query/checkpoints.md#checkpoint-interval) for this query is 5 seconds.
+
+```yql
+CREATE STREAMING QUERY my_streaming_query WITH (
+    CHECKPOINT_INTERVAL = "PT5S"
+) AS
+DO BEGIN
+
+    INSERT INTO output_topic
+    SELECT
+        Data
+    FROM
+        input_topic;
+
+END DO
+```
+
+If you omit `CHECKPOINT_INTERVAL` when replacing the query with `CREATE OR REPLACE STREAMING QUERY`, the interval is reset to its default value.
 
 ### Running in a Resource Pool {#example-resource-pool}
 

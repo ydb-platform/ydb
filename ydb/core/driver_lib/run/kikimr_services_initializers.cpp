@@ -599,6 +599,7 @@ static TInterconnectSettings GetInterconnectSettings(const NKikimrConfig::TInter
     result.RdmaInterface = config.GetRdmaInterface();
     Y_ABORT_UNLESS(config.GetRdmaTrafficClass() <= 255, "RdmaTrafficClass must be in range [0, 255]");
     result.RdmaTrafficClass = static_cast<ui8>(config.GetRdmaTrafficClass());
+    result.EnableRdmaEce = config.GetEnableRdmaEce();
 
     if (config.HasCollectSubscriptionStackTrace()) {
         result.CollectSubscriptionStackTrace = config.GetCollectSubscriptionStackTrace();

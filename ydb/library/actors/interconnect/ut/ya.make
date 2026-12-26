@@ -24,6 +24,7 @@ SRCS(
     large.cpp
     outgoing_stream_ut.cpp
     poller_actor_ut.cpp
+    rdma_handshake_ut.cpp
     dynamic_proxy_ut.cpp
     sticking_ut.cpp
     xdc_shuffle_ut.cpp

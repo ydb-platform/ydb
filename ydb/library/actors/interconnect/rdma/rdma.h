@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <variant>
 
 struct ibv_qp;
 struct ibv_cq;
@@ -131,6 +132,12 @@ struct THandshakeData {
     ui8 TrafficClass = 0;
 };
 
+struct TEce {
+    ui32 VendorId;
+    ui32 Options;
+    ui32 CompMask;
+};
+
 // Wrapper for ibv Queue Pair
 // https://www.rdmamojo.com/2012/12/21/ibv_create_qp/
 class TQueuePair: public NNonCopyable::TMoveOnly {
@@ -149,9 +156,16 @@ public:
     int Init(TRdmaCtx* ctx, ICq* cq, int maxWr) noexcept;
     int ToErrorState() noexcept;
     int ToResetState() noexcept;
+    int QueryEce(TEce& ece) const noexcept;
+    int SetEce(const TEce& ece) noexcept;
+    int ToInitState() noexcept;
+    int InitToRtsState(const THandshakeData& hd) noexcept;
     // IBV_QPS_RTS - Ready To Send state
     // https://www.rdmamojo.com/2013/01/12/ibv_modify_qp/
-    int ToRtsState(const THandshakeData& hd) noexcept;
+    int ToRtsState(const THandshakeData& hd) noexcept {
+        const int err = ToInitState();
+        return err ? err : InitToRtsState(hd);
+    }
     int PostSend(struct ::ibv_send_wr *wr, struct ::ibv_send_wr **bad_wr) noexcept;
     ui32 GetQpNum() const noexcept;
     THandshakeData GetHandshakeData() const noexcept;

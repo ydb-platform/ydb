@@ -2,6 +2,7 @@
 #include "restore_impl.h"
 #include "restore_import_data.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/discovery/discovery.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
@@ -1519,11 +1520,13 @@ TRestoreResult TRestoreClient::CheckSecretExistence(const TString& secretName, c
     TString createAccessQuery;
     TString dropAccessQuery;
     if (IsSchemaSecret(secretName)) {
-        createAccessQuery = std::format("GRANT describe schema ON `{}` TO `{}`;", secretName.c_str(), tmpUser.c_str());
-        dropAccessQuery = std::format("REVOKE describe schema ON `{}` FROM `{}`;", secretName.c_str(), tmpUser.c_str());
+        const auto path = NKikimr::QuoteYqlIdentifier(secretName);
+        createAccessQuery = TStringBuilder() << "GRANT describe schema ON " << path << " TO `" << tmpUser << "`;";
+        dropAccessQuery = TStringBuilder() << "REVOKE describe schema ON " << path << " FROM `" << tmpUser << "`;";
     } else {
-        createAccessQuery = std::format("CREATE OBJECT `{}:{}` (TYPE SECRET_ACCESS);", secretName.c_str(), tmpUser.c_str());
-        dropAccessQuery = std::format("DROP OBJECT `{}:{}` (TYPE SECRET_ACCESS);", secretName.c_str(), tmpUser.c_str());
+        const auto access = NKikimr::QuoteYqlIdentifier(secretName + ":" + tmpUser);
+        createAccessQuery = TStringBuilder() << "CREATE OBJECT " << access << " (TYPE SECRET_ACCESS);";
+        dropAccessQuery = TStringBuilder() << "DROP OBJECT " << access << " (TYPE SECRET_ACCESS);";
     }
 
     auto result = queryClient.RetryQuerySync([&](NQuery::TSession session) {
@@ -1739,13 +1742,15 @@ TRestoreResult TRestoreClient::RestoreExternalDataSource(
     }
 
     TString query = ReadExternalDataSourceQuery(fsPath, Log.get());
-    if (const auto result = CheckSecretsAndRewriteTheirPathsIfNeeded(query, dbRestoreRoot, fsPath,  Log.get(), QueryClient); !result.IsSuccess()) {
-        return result;
-    }
-
     NYql::TIssues issues;
-    if (!RewriteCreateExternalDataSourceQueryNoSecrets(query, dbPath, issues)) {
+    TVector<TString> secrets;
+    if (!RewriteCreateExternalDataSourceQuery(query, dbRestoreRoot, dbPath, issues, &secrets)) {
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
+    }
+    for (const auto& secret : secrets) {
+        if (auto result = CheckSecretExistence(secret, Log.get(), QueryClient); !result.IsSuccess()) {
+            return Result<TRestoreResult>(fsPath.GetPath(), std::move(result));
+        }
     }
 
     auto result = QueryClient.RetryQuerySync([&](NQuery::TSession session) {

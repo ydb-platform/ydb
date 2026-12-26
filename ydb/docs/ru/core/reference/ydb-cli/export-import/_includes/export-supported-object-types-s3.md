@@ -8,6 +8,9 @@
 - [полнотекстовый индекс](../../../../concepts/glossary.md#fulltext-index);
 - [топик](../../../../concepts/datamodel/topic.md) (только схема);
 - [представление (view)](../../../../concepts/datamodel/view.md);
+{% if feature_federated_queries %}
+- [потоковый запрос](../../../../concepts/streaming-query/streaming-query.md);
+{% endif %}
 - [асинхронная репликация](../../../../concepts/async-replication.md);
 - [трансфер](../../../../concepts/transfer.md);
 - [внешний источник данных](../../../../concepts/datamodel/external_data_source.md);

@@ -84,6 +84,19 @@
 - Файл `create_view.sql`, содержащий YQL-запрос создания представления
 - Файл `permissions.pb`, содержащий информацию об ACL представления и его владельце в формате [text protobuf](https://developers.google.com/protocol-buffers/docs/reference/cpp/google.protobuf.text_format)
 
+{% if feature_federated_queries %}
+
+## Потоковые запросы {#streaming-queries}
+
+При выгрузке с помощью `ydb tools dump` каждому выгруженному потоковому запросу соответствует одноимённая директория со следующими файлами. Если сервер не поддерживает `SHOW CREATE STREAMING QUERY`, команда выдаёт предупреждение и пропускает запрос.
+
+- Файл `create_streaming_query.sql`, содержащий YQL-запрос создания потокового запроса
+- Файл `permissions.pb`, содержащий информацию об ACL потокового запроса и его владельце в формате [text protobuf](https://developers.google.com/protocol-buffers/docs/reference/cpp/google.protobuf.text_format)
+
+Резервная копия не содержит чекпоинты, смещения чтения и состояние обработки. Восстановленный запрос создаётся в состоянии `CREATED` (`RUN = FALSE`). Чтобы запустить его, выполните [`ALTER STREAMING QUERY … SET (RUN = TRUE)`](../../../../yql/reference/syntax/alter-streaming-query.md). Без чекпоинта запрос начинает чтение с конца топика.
+
+{% endif %}
+
 ## Асинхронные репликации {#async-replications}
 
 Каждой асинхронной репликации в базе данных соответствует одноименная директория в иерархии директорий файловой структуры, в которой находятся:

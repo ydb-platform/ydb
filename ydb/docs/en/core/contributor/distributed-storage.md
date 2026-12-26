@@ -82,6 +82,8 @@ Each VDisk runs on top of a specific PDisk and has a *slot ID* comprising three 
 
 To diagnose how chunks allocated to a VDisk are distributed, use the internal API described in [{#T}](vdisk-space-report.md).
 
+For PDisk-coordinated level compaction under space pressure, see [{#T}](distributed-storage/vdisk-planned-compaction.md).
+
 The composition of each group is not constant and may change while the system is running. Hence the concept of group generation. Each "GroupId:GroupGeneration" pair corresponds to a fixed set of slots (a vector consisting of N slot IDs, where N is equal to group size) that stores the data of an entire group. *Group generation is not to be confused with tablet generation, as they are not related in any way*.
 
 As a rule, groups of two adjacent generations differ by no more than one slot.

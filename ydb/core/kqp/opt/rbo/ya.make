@@ -26,6 +26,7 @@ SRCS(
     analysis/logical_liveness.cpp
     explain/kqp_connection_explain.cpp
     explain/kqp_explain_context.cpp
+    explain/kqp_explain_format.cpp
     explain/kqp_expression_explain.cpp
     explain/kqp_operator_explain.cpp
     explain/kqp_plan_to_json.cpp
@@ -65,6 +66,7 @@ PEERDIR(
     ydb/library/yql/utils/plan
     yql/essentials/ast/serialize
     yql/essentials/core/extract_predicate
+    yql/essentials/minikql
     yql/essentials/public/decimal
     yql/essentials/types/uuid
     yql/essentials/utils

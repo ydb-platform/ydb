@@ -351,6 +351,9 @@ Y_UNIT_TEST_SUITE(KqpReadRangeDescriptions) {
 
     Y_UNIT_TEST(LiteralRangeShowsParametersAndQuotesStrings) {
         UNIT_ASSERT_VALUES_EQUAL(DescribeLiteral(R"(
+            '( (KqlKeyInc (Parameter '"$low key" (DataType 'Int64))) (KqlKeyExc (Parameter '$limit (DataType 'Int64))))
+        )", {"a"}), "[{a: $`low key`}, {a: $limit})");
+        UNIT_ASSERT_VALUES_EQUAL(DescribeLiteral(R"(
             '(
                 (KqlKeyInc (Int64 '1) (Int64 '10))
                 (KqlKeyExc (Int64 '1) (Parameter '$hi (DataType 'Int64))))
@@ -607,10 +610,10 @@ Y_UNIT_TEST_SUITE(KqpReadRangeDescriptions) {
         )", 10000), {"a"}, "in_ranges(a, $list, limit=10000)");
         AssertExpression(SqlIn(R"(
             (Just (Take (Parameter '$list (ListType (DataType 'Int64))) (Uint64 '1)))
-        )", 10000), {"a"}, "in_ranges(a, f1($list), limit=10000)");
+        )", 10000), {"a"}, "in_ranges(a, Take($list, 1), limit=10000)");
         AssertExpression(SqlIn(R"(
             (Just (Map (Parameter '$list (ListType (DataType 'Int64))) (lambda '(x) (+ x (Int64 '1)))))
-        )", 10000), {"a"}, "in_ranges(a, f1($list), limit=10000)");
+        )", 10000), {"a"}, "in_ranges(a, Map($list, ($x) -> ($x + 1)), limit=10000)");
     }
 
     Y_UNIT_TEST(TupleSqlInIsEvaluatedInKeyOrder) {
@@ -639,7 +642,7 @@ Y_UNIT_TEST_SUITE(KqpReadRangeDescriptions) {
 
     Y_UNIT_TEST(OpaqueExpressionsKeepDependenciesAndKnownStructure) {
         AssertExpression(R"((RangeFor '> (+ (Parameter '$p (DataType 'Int64)) (Int64 '1)) (DataType 'Int64)))",
-            {"a"}, "a ∈ (f1($p), +∞)");
+            {"a"}, "a ∈ ($p + 1, +∞)");
         AssertExpression(R"((RangeUnion (RangeFor '== (Int64 '1) (DataType 'Int64))
             (UnknownRange (Parameter '$p (DataType 'Int64)))))", {"a"}, "a ∈ {1} ∪ f1($p)");
         AssertExpression(R"((RangeMultiply (Uint64 '100) (UnknownRange (Parameter '$p (DataType 'Int64)))
@@ -660,6 +663,8 @@ Y_UNIT_TEST_SUITE(KqpReadRangeDescriptions) {
         UNIT_ASSERT_VALUES_EQUAL(*DescribeReadRanges(nullptr, first, {"a"}, {}, &explain).Expression, "f1($a, $b)");
         UNIT_ASSERT_VALUES_EQUAL(*DescribeReadRanges(nullptr, second, {"b"}, {}, &explain).Expression, "f2($a)");
         UNIT_ASSERT_VALUES_EQUAL(*DescribeReadRanges(nullptr, second, {"b"}).Expression, "f1($a)");
+        const auto quoted = Compile(R"((Unknown (Parameter '"$a,b" (DataType 'Int64))))", firstCtx);
+        UNIT_ASSERT_VALUES_EQUAL(explain.DescribeUnknownExpression(quoted), "f3($`a,b`)");
     }
 
     Y_UNIT_TEST(UnknownDependencyCollectionIsBoundedAndRepeatable) {

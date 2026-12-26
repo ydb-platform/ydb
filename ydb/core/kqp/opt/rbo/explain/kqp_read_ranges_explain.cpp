@@ -1,4 +1,5 @@
 #include "kqp_read_ranges_explain.h"
+#include "kqp_explain_format.h"
 
 #include "../kqp_info_unit.h"
 #include "../eval/kqp_eval.h"
@@ -11,7 +12,6 @@
 #include <yql/essentials/types/uuid/uuid.h>
 #include <yql/essentials/utils/utf8.h>
 
-#include <util/charset/utf8.h>
 #include <util/datetime/base.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/array_ref.h>
@@ -22,7 +22,6 @@
 #include <util/generic/yexception.h>
 #include <util/string/builder.h>
 #include <util/string/cast.h>
-#include <util/string/escape.h>
 
 #include <cmath>
 #include <limits>
@@ -252,31 +251,9 @@ bool IsPgNumeric(TStringBuf pgType) {
 }
 
 TString QuoteText(TStringBuf text) {
-    if (!IsUtf(text)) {
-        return TStringBuilder() << '"' << EscapeC(text) << '"';
-    }
-    // Keep valid UTF-8 readable, escaping only what breaks the quoted form.
-    TStringBuilder result;
-    result << '"';
-    size_t begin = 0;
-    for (size_t i = 0; i < text.size(); ++i) {
-        const char c = text[i];
-        if (c != '"' && c != '\\' && static_cast<unsigned char>(c) >= 0x20 && c != 0x7f) {
-            continue;
-        }
-
-        result << text.SubStr(begin, i - begin);
-        if (c == '"' || c == '\\') {
-            result << '\\' << c;
-        } else {
-            result << EscapeC(TStringBuf(&c, 1));
-        }
-
-        RequireRange(result.size() <= MaxRangeEvaluationBytes);
-        begin = i + 1;
-    }
-    result << text.SubStr(begin);
-    result << '"';
+    RequireRange(text.size() <= MaxRangeEvaluationBytes);
+    auto result = NExplain::QuoteText(text);
+    RequireRange(result.size() <= MaxRangeEvaluationBytes);
     return result;
 }
 
@@ -379,7 +356,7 @@ TString FormatKeyValue(const TKeyValue& value) {
         case TKeyValue::EKind::Null:
             return "NULL";
         case TKeyValue::EKind::Parameter:
-            return value.Bytes;
+            return NExplain::FormatParameter(value.Bytes);
         case TKeyValue::EKind::Pg:
             return IsPgNumeric(value.PgType) ? value.Bytes : QuoteText(value.Bytes);
         case TKeyValue::EKind::Data:
@@ -727,7 +704,7 @@ bool TupleCastPreservesItems(const TSqlInRanges& in) {
 }
 
 TString DescribeExprValue(const TExprNode::TPtr& node, TExplainContext& explain) {
-    if (const auto param = ParameterName(*node)) return TString(*param);
+    if (const auto param = ParameterName(*node)) return NExplain::FormatParameter(*param);
     if (const auto value = ParseKeyValue(node)) {
         return FormatKeyValue(*value);
     }
@@ -739,10 +716,12 @@ TString DescribeExprValue(const TExprNode::TPtr& node, TExplainContext& explain)
         // The extractor wraps an optional list in an identity Map.
         return DescribeExprValue(node->HeadPtr(), explain);
     }
-    if (node->IsCallable({"SafeCast", "StrictCast", "Convert", "ToString"}) && node->ChildrenSize() > 0) {
-        return TStringBuilder() << node->Content() << '(' << DescribeExprValue(node->HeadPtr(), explain) << ')';
+    // Keep refused key literals opaque, even when the scalar printer could
+    // decode their bytes. Runtime expressions can be described without evaluation.
+    if (!node->IsCallable() || NUdf::FindDataSlot(node->Content())) {
+        return explain.DescribeUnknownExpression(node);
     }
-    return explain.DescribeUnknownExpression(node);
+    return explain.FormatScalar(node);
 }
 
 // The values one key column takes: a set of points, an interval, or another set described as text.

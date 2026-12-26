@@ -1,7 +1,7 @@
 #include "service_table.h"
 #include <ydb/core/grpc_services/base/base.h>
 #include "rpc_calls.h"
-#include "rpc_scheme_base.h"
+#include "rpc_table_expression_preparation.h"
 #include "rpc_common/rpc_common.h"
 #include "table_settings.h"
 
@@ -32,8 +32,8 @@ using namespace Ydb::Table;
 using TEvCreateTableRequest = TGrpcRequestOperationCall<Ydb::Table::CreateTableRequest,
     Ydb::Table::CreateTableResponse>;
 
-class TCreateTableRPC : public TRpcSchemeRequestActor<TCreateTableRPC, TEvCreateTableRequest> {
-    using TBase = TRpcSchemeRequestActor<TCreateTableRPC, TEvCreateTableRequest>;
+class TCreateTableRPC : public TRpcTableSchemeRequestActor<TCreateTableRPC, TEvCreateTableRequest> {
+    using TBase = TRpcTableSchemeRequestActor<TCreateTableRPC, TEvCreateTableRequest>;
 
 public:
     TCreateTableRPC(IRequestOpCtx* msg)
@@ -432,7 +432,7 @@ private:
 
         tableDesc->SetName(name);
 
-        if (!FillColumnDescription(*tableDesc, req->columns(), code, error)) {
+        if (!FillColumnsForExpressionValidation(*tableDesc, req->columns(), code, error)) {
             NYql::TIssues issues;
             issues.AddIssue(NYql::TIssue(error));
             return Reply(code, issues, ctx);
@@ -515,7 +515,7 @@ private:
             );
         }
 
-        ctx.Send(MakeTxProxyID(), proposeRequest.release());
+        ProposeTableTransaction(std::move(proposeRequest), ctx);
     }
 
 private:

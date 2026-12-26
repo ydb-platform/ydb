@@ -11,6 +11,7 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>  // for IsAllowedKeyType
+#include <ydb/core/ydb_convert/table_description.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/is_in.h>
@@ -32,24 +33,12 @@ void PrepareScheme(NKikimrSchemeOp::TTableDescription& schema) {
 
 bool CheckColumnConstraints(const NKikimrSchemeOp::TTableDescription& desc, TString& errMsg) {
     THashSet<TString> keyColumns(desc.GetKeyColumnNames().begin(), desc.GetKeyColumnNames().end());
-    THashSet<TString> sequenceColumns;
-    for (const auto& column : desc.GetColumns()) {
-        if (column.HasDefaultFromSequence()) {
-            sequenceColumns.insert(column.GetName());
-        }
-    }
+    const auto sequenceColumns = GetSequenceBackedColumns(desc);
 
     for (const auto& column : desc.GetColumns()) {
-        if (const auto& expression = column.GetDefaultFromExpression();
-            column.HasDefaultFromExpression() && expression.GetStored() && !expression.GetWritable())
-        {
-            for (const auto& dependency : expression.GetDependencyColumnNames()) {
-                if (sequenceColumns.contains(dependency)) {
-                    errMsg = TStringBuilder() << "STORED generated column '" << column.GetName()
-                        << "' cannot depend on Serial column '" << dependency << "'";
-                    return false;
-                }
-            }
+        if (auto error = CheckStoredGeneratedSequenceDependency(column, sequenceColumns)) {
+            errMsg = std::move(error);
+            return false;
         }
 
         const auto& type = column.GetType();

@@ -1,0 +1,395 @@
+#include "rpc_table_expression_preparation.h"
+
+#include "alter_expression_validation/schema.h"
+#include "base/base.h"
+
+#include <ydb/core/base/appdata.h>
+#include <ydb/core/base/path.h>
+#include <ydb/core/kqp/common/column_expression_validation/client.h>
+#include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/ydb_convert/table_description.h>
+
+#include <util/generic/algorithm.h>
+
+namespace NKikimr::NGRpcService {
+namespace {
+
+using TValidationClient = NKqp::TColumnExpressionValidationClient;
+using Ydb::StatusIds;
+using NKikimrSchemeOp::TColumnDescription;
+using NKikimrSchemeOp::TModifyScheme;
+using NKikimrSchemeOp::TTableDescription;
+using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+
+const TTableDescription* FindRowTable(const TModifyScheme& operation) {
+    switch (operation.GetOperationType()) {
+        case NKikimrSchemeOp::ESchemeOpCreateTable:
+            return &operation.GetCreateTable();
+        case NKikimrSchemeOp::ESchemeOpCreateIndexedTable:
+            return &operation.GetCreateIndexedTable().GetTableDescription();
+        case NKikimrSchemeOp::ESchemeOpAlterTable:
+            return &operation.GetAlterTable();
+        default:
+            return nullptr;
+    }
+}
+
+TTableDescription* MutableRowTable(TModifyScheme& operation) {
+    switch (operation.GetOperationType()) {
+        case NKikimrSchemeOp::ESchemeOpCreateTable:
+            return operation.MutableCreateTable();
+        case NKikimrSchemeOp::ESchemeOpCreateIndexedTable:
+            return operation.MutableCreateIndexedTable()->MutableTableDescription();
+        case NKikimrSchemeOp::ESchemeOpAlterTable:
+            return operation.MutableAlterTable();
+        default:
+            return nullptr;
+    }
+}
+
+TString FindSequenceDependencyError(const TTableDescription& table) {
+    const auto sequenceColumns = GetSequenceBackedColumns(table);
+    for (const auto& column : table.GetColumns()) {
+        if (auto error = CheckStoredGeneratedSequenceDependency(column, sequenceColumns)) {
+            return error;
+        }
+    }
+    return {};
+}
+
+class TTableExpressionPreparation : public TActorBootstrapped<TTableExpressionPreparation> {
+public:
+    TTableExpressionPreparation(const TActorId& replyTo, std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal,
+        TString tablePath, TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline)
+        : ReplyTo(replyTo)
+        , Proposal(std::move(proposal))
+        , TablePath(std::move(tablePath))
+        , UserToken(std::move(userToken))
+        , Deadline(deadline)
+    {}
+
+    void Bootstrap() {
+        const auto now = TActivationContext::Now();
+        if (now >= Deadline) {
+            return HandleTimeout();
+        }
+
+        if (const auto& database = Proposal->Record.GetDatabaseName(); !database.empty()) {
+            Database = NKikimr::CanonizePath(database);
+        }
+        Become(&TThis::StateWork);
+        Schedule(Deadline - now, new TEvents::TEvWakeup());
+
+        if (IsAlterTable()) {
+            return RequestAlterTableSchema();
+        }
+        // A nested path below the root database can cross into a tenant.
+        if (Database.empty() || (Database == DatabaseFromDomain(AppData())
+                && FindRowTable(ModifyScheme())->GetName().find('/') != TString::npos)) {
+            return StartCreateDirectoryLookup();
+        }
+        StartValidation();
+    }
+
+    void PassAway() override {
+        Validation.Stop(TActivationContext::AsActorContext());
+        TActorBootstrapped<TTableExpressionPreparation>::PassAway();
+    }
+
+private:
+    enum class ESchemaLookup : ui64 {
+        AlterTable,
+        CreateDirectory,
+        ValidationDatabase,
+    };
+
+    STFUNC(StateWork) {
+        const auto& ctx = TActivationContext::AsActorContext();
+        auto step = Validation.Handle(ctx, *ev);
+        if (!std::holds_alternative<TValidationClient::TNotHandled>(step)) {
+            return HandleValidationStep(ctx, std::move(step));
+        }
+
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, HandleSchemaLookup);
+            hFunc(TEvents::TEvUndelivered, HandleUndelivered);
+            cFunc(TEvents::TSystem::Wakeup, HandleDeadline);
+            cFunc(TEvents::TSystem::Poison, PassAway);
+        }
+    }
+
+    const TModifyScheme& ModifyScheme() const {
+        return Proposal->Record.GetTransaction().GetModifyScheme();
+    }
+
+    TModifyScheme& MutableModifyScheme() {
+        return *Proposal->Record.MutableTransaction()->MutableModifyScheme();
+    }
+
+    bool IsAlterTable() const {
+        return ModifyScheme().GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable;
+    }
+
+    void SendSchemaLookup(THolder<TNavigate> navigate, ESchemaLookup purpose) {
+        navigate->DatabaseName = Proposal->Record.GetDatabaseName();
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.Release()),
+            IEventHandle::FlagTrackDelivery, static_cast<ui64>(purpose));
+    }
+
+    void RequestAlterTableSchema() {
+        auto navigate = MakeHolder<TNavigate>();
+        navigate->UserToken = UserToken;
+
+        auto& entry = navigate->ResultSet.emplace_back();
+        entry.Path = NKikimr::SplitPath(TablePath);
+        entry.Operation = TNavigate::OpTable;
+        entry.SyncVersion = true;
+        entry.Access = NACLib::AlterSchema;
+        SendSchemaLookup(std::move(navigate), ESchemaLookup::AlterTable);
+    }
+
+    void StartCreateDirectoryLookup() {
+        const auto& scheme = ModifyScheme();
+        // The proposal stores the table name relative to the working directory.
+        CreateDirectoryPath = NKikimr::SplitPath(JoinPath({scheme.GetWorkingDir(), FindRowTable(scheme)->GetName()}));
+        if (!CreateDirectoryPath.empty()) {
+            CreateDirectoryPath.pop_back();
+        }
+        RequestCreateDirectoryBatch();
+    }
+
+    void RequestCreateDirectoryBatch() {
+        if (TActivationContext::Now() >= Deadline) {
+            return HandleTimeout();
+        }
+        if (CreateDirectoryPath.empty()) {
+            return Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
+        }
+
+        constexpr size_t BatchSize = 8;
+        const size_t count = Min(BatchSize, CreateDirectoryPath.size());
+        auto navigate = MakeHolder<TNavigate>();
+        navigate->ResultSet.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            auto& entry = navigate->ResultSet.emplace_back();
+            entry.Path = CreateDirectoryPath;
+            entry.Operation = TNavigate::OpPath;
+            entry.RedirectRequired = false;
+            entry.SyncVersion = true;
+            CreateDirectoryPath.pop_back();
+        }
+
+        SendSchemaLookup(std::move(navigate), ESchemaLookup::CreateDirectory);
+    }
+
+    void RequestValidationDatabase(const TNavigate::TEntry& source) {
+        if (!source.DomainInfo) {
+            return Finish(StatusIds::UNAVAILABLE, "Database information is unavailable for column expression validation");
+        }
+
+        auto navigate = MakeHolder<TNavigate>();
+        auto& entry = navigate->ResultSet.emplace_back();
+        entry.TableId = source.DomainInfo->DomainKey;
+        entry.RequestType = TNavigate::TEntry::ERequestType::ByTableId;
+        entry.Operation = TNavigate::OpPath;
+        entry.RedirectRequired = false;
+        SendSchemaLookup(std::move(navigate), ESchemaLookup::ValidationDatabase);
+    }
+
+    void HandleSchemaLookup(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        const auto& entries = ev->Get()->Request->ResultSet;
+        const auto purpose = static_cast<ESchemaLookup>(ev->Cookie);
+        if (purpose == ESchemaLookup::CreateDirectory) {
+            return HandleCreateDirectory(entries);
+        }
+
+        Y_ENSURE(entries.size() == 1);
+        if (purpose == ESchemaLookup::AlterTable) {
+            return HandleAlterTableSchema(entries.front());
+        }
+        HandleValidationDatabase(entries.front());
+    }
+
+    void HandleCreateDirectory(const TVector<TNavigate::TEntry>& entries) {
+        // TxProxy can create missing directories along the requested table path.
+        for (const auto& entry : entries) {
+            switch (entry.Status) {
+                case TNavigate::EStatus::Ok:
+                    return RequestValidationDatabase(entry);
+                case TNavigate::EStatus::PathErrorUnknown:
+                    continue;
+                case TNavigate::EStatus::LookupError:
+                case TNavigate::EStatus::RedirectLookupError:
+                    return Finish(StatusIds::UNAVAILABLE, "Cannot load the table directory for validation");
+                default:
+                    return Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table directory for column expression validation");
+            }
+        }
+        RequestCreateDirectoryBatch();
+    }
+
+    void HandleValidationDatabase(const TNavigate::TEntry& entry) {
+        if (entry.Status != TNavigate::EStatus::Ok || entry.Path.empty()) {
+            return Finish(StatusIds::UNAVAILABLE, "Cannot resolve the database for column expression validation");
+        }
+        Database = NKikimr::CanonizePath(entry.Path);
+        StartValidation();
+    }
+
+    void HandleAlterTableSchema(const TNavigate::TEntry& entry) {
+        switch (entry.Status) {
+            case TNavigate::EStatus::Ok:
+                break;
+            case TNavigate::EStatus::AccessDenied:
+                return Finish(StatusIds::UNAUTHORIZED, "Access denied to table schema");
+            case TNavigate::EStatus::LookupError:
+            case TNavigate::EStatus::RedirectLookupError:
+                return Finish(StatusIds::UNAVAILABLE, "Cannot load the table schema for validation");
+            default:
+                return Finish(StatusIds::SCHEME_ERROR, "Cannot resolve the table for column expression validation");
+        }
+
+        const auto& tableId = entry.TableId;
+        if (entry.Kind != TNavigate::KindTable || !tableId.SysViewInfo.empty()) {
+            return Finish(StatusIds::UNSUPPORTED, "Column expressions are supported only in row tables");
+        }
+        if (!tableId.SchemaVersion) {
+            return Finish(StatusIds::UNAVAILABLE, "Table schema version is unavailable");
+        }
+
+        auto projected = BuildAlterValidationInput(entry, ModifyScheme().GetAlterTable());
+        if (auto* error = std::get_if<TAlterValidationError>(&projected)) {
+            return Finish(error->Status, std::move(error->Issues));
+        }
+
+        AlterValidation = std::get<TAlterValidationInput>(std::move(projected));
+        if (AlterValidation->ColumnsToValidate.empty()) {
+            return Finish(StatusIds::SUCCESS);
+        }
+
+        NKqp::NSchemeHelpers::SetAlterTableVersionGuard(MutableModifyScheme(), tableId.PathId, tableId.SchemaVersion);
+        if (Database.empty()) {
+            return RequestValidationDatabase(entry);
+        }
+        StartValidation();
+    }
+
+    void StartValidation(TValidationClient::ERouteMode mode = TValidationClient::ERouteMode::PreferLocal) {
+        const auto& ctx = TActivationContext::AsActorContext();
+        const auto& schema = AlterValidation ? AlterValidation->Schema : *FindRowTable(ModifyScheme());
+        const auto* targets = AlterValidation ? &AlterValidation->ColumnsToValidate : nullptr;
+        HandleValidationStep(ctx, Validation.Begin(ctx, {Database, Deadline, ++ValidationCookie, mode}, schema, targets));
+    }
+
+    void HandleValidationStep(const TActorContext& ctx, TValidationClient::TStep step) {
+        if (std::holds_alternative<TValidationClient::TReadyToSend>(step)) {
+            step = Validation.Dispatch(ctx);
+        }
+
+        if (auto* success = std::get_if<TValidationClient::TSuccess>(&step)) {
+            return ApplyValidationResult(success->Columns);
+        }
+
+        if (auto* failure = std::get_if<TValidationClient::TFailure>(&step)) {
+            HandleValidationFailure(std::move(*failure));
+        }
+    }
+
+    void HandleValidationFailure(TValidationClient::TFailure failure) {
+        using EFailure = TValidationClient::EFailure;
+        if (failure.Kind == EFailure::Expired || failure.Kind == EFailure::LateSuccess
+            || (failure.Kind == EFailure::KqpError && failure.DeadlineExpired)) {
+            return HandleTimeout();
+        }
+
+        if (!RetriedViaBoard && failure.IsLocalKqpUnavailable() && failure.Route->Origin != TValidationClient::ERouteOrigin::Board) {
+            RetriedViaBoard = true;
+            return StartValidation(TValidationClient::ERouteMode::BoardOnly);
+        }
+
+        switch (failure.Kind) {
+            case EFailure::KqpError:
+                return Finish(failure.Status, std::move(failure.Issues));
+            case EFailure::MissingResult:
+                return Finish(StatusIds::INTERNAL_ERROR, "Missing column expression validation result");
+            case EFailure::EmptyBoard:
+                return Finish(StatusIds::UNAVAILABLE, "No KQP node found for column expression validation");
+            default:
+                return Finish(failure.Status, std::move(failure.Message));
+        }
+    }
+
+    void ApplyValidationResult(const TTableDescription& validatedColumns) {
+        auto& table = *MutableRowTable(MutableModifyScheme());
+        TString error;
+        if (!ApplyColumnExpressionValidationResult(table, validatedColumns, error)) {
+            return Finish(StatusIds::INTERNAL_ERROR, std::move(error));
+        }
+
+        if (!IsAlterTable()) {
+            if (auto error = FindSequenceDependencyError(table)) {
+                return Finish(StatusIds::BAD_REQUEST, std::move(error));
+            }
+        }
+        Finish(StatusIds::SUCCESS);
+    }
+
+    void HandleUndelivered(TEvents::TEvUndelivered::TPtr& ev) {
+        if (ev->Get()->SourceType == TEvTxProxySchemeCache::TEvNavigateKeySet::EventType) {
+            Finish(StatusIds::UNAVAILABLE, "Cannot request the table schema for validation");
+        }
+    }
+
+    void HandleDeadline() {
+        if (!Validation.IsActive()) {
+            return HandleTimeout();
+        }
+        const auto& ctx = TActivationContext::AsActorContext();
+        HandleValidationStep(ctx, Validation.OnTimeout(ctx, ValidationCookie));
+    }
+
+    void HandleTimeout() {
+        Finish(StatusIds::TIMEOUT, "Column expression validation timed out");
+    }
+
+    void Finish(StatusIds::StatusCode status, TString error) {
+        Finish(status, NYql::TIssues{MakeIssue(NKikimrIssues::TIssuesIds::DEFAULT_ERROR, std::move(error))});
+    }
+
+    void Finish(StatusIds::StatusCode status, NYql::TIssues issues = {}) {
+        Send(ReplyTo, new TEvTableExpressionsPrepared(std::move(Proposal), status, std::move(issues)));
+        PassAway();
+    }
+
+    const TActorId ReplyTo;
+    std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> Proposal;
+    const TString TablePath;
+    const TIntrusiveConstPtr<NACLib::TUserToken> UserToken;
+    const TInstant Deadline;
+    TString Database;
+    TVector<TString> CreateDirectoryPath;
+    TValidationClient Validation;
+    ui64 ValidationCookie = 0;
+    bool RetriedViaBoard = false;
+    std::optional<TAlterValidationInput> AlterValidation;
+};
+
+} // namespace
+
+bool TableProposalHasExpressions(const TEvTxUserProxy::TEvProposeTransaction& proposal) {
+    const auto* table = FindRowTable(proposal.Record.GetTransaction().GetModifyScheme());
+    return table && AnyOf(table->GetColumns(), [](const auto& column) {
+        return column.HasDefaultFromExpression();
+    });
+}
+
+IActor* CreateTableExpressionPreparation(const TActorId& replyTo,
+    std::unique_ptr<TEvTxUserProxy::TEvProposeTransaction> proposal, TString tablePath,
+    TIntrusiveConstPtr<NACLib::TUserToken> userToken, TInstant deadline)
+{
+    return new TTableExpressionPreparation(replyTo, std::move(proposal), std::move(tablePath), std::move(userToken), deadline);
+}
+
+} // namespace NKikimr::NGRpcService

@@ -1,6 +1,18 @@
 #include "base.h"
 
+#include <ydb/core/base/appdata.h>
+
 namespace NKikimr::NGRpcService {
+
+TString DatabaseFromDomain(const TAppData* appdata) {
+    auto dinfo = appdata->DomainsInfo;
+    if (!dinfo)
+        ythrow yexception() << "Invalid DomainsInfo ptr";
+    if (!dinfo->Domain)
+        ythrow yexception() << "No Domain defined";
+
+    return TString("/") + dinfo->GetDomain()->Name;
+}
 
 void IRequestProxyCtx::CountRequestPaths() const {
     if (const auto database = GetPeerMetaValues(NYdb::YDB_DATABASE_HEADER)) {

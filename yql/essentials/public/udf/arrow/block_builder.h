@@ -384,9 +384,28 @@ public:
             }
         }
 
-        const TLayout* src = array.GetValues<TLayout>(1);
         TLayout* dst = DataPtr_ + GetCurrLen();
-        CompressArray(src, sparseBitmap, dst, array.length);
+        const TLayout* src = GetValuesOrNull(array);
+        if constexpr (!Nullable) {
+            Y_ABORT_UNLESS(src || array.length == 0);
+            CompressArray(src, sparseBitmap, dst, array.length);
+            return;
+        }
+
+        // Arrow may omit the values buffer of an all-null column, and a sliced
+        // view then yields a dangling GetValues() pointer. Null and filtered-out
+        // rows must not touch that buffer.
+        for (size_t i = 0; i < size_t(array.length); ++i) {
+            if (!sparseBitmap[i]) {
+                continue;
+            }
+            if (IsNull(array, i)) {
+                *dst++ = TLayout{};
+            } else {
+                Y_ABORT_UNLESS(src);
+                *dst++ = src[i];
+            }
+        }
     }
 
     void DoAddMany(const arrow::ArrayData& array, ui64 beginIndex, size_t count) final {
@@ -397,9 +416,17 @@ public:
             }
         }
 
-        const TLayout* values = array.GetValues<TLayout>(1);
+        const TLayout* values = GetValuesOrNull(array);
         for (size_t i = beginIndex; i < beginIndex + count; ++i) {
-            ::new (DataPtr_ + GetCurrLen() + i - beginIndex) TLayout(values[i]);
+            TLayout* dst = DataPtr_ + GetCurrLen() + i - beginIndex;
+            if constexpr (Nullable) {
+                if (IsNull(array, i)) {
+                    ::new (dst) TLayout();
+                    continue;
+                }
+            }
+            Y_ABORT_UNLESS(values);
+            ::new (dst) TLayout(values[i]);
         }
     }
 
@@ -411,9 +438,17 @@ public:
             }
         }
 
-        const TLayout* values = array.GetValues<TLayout>(1);
+        const TLayout* values = GetValuesOrNull(array);
         for (size_t i = 0; i < count; ++i) {
-            ::new (DataPtr_ + GetCurrLen() + i) TLayout(values[indexes[i]]);
+            TLayout* dst = DataPtr_ + GetCurrLen() + i;
+            if constexpr (Nullable) {
+                if (IsNull(array, indexes[i])) {
+                    ::new (dst) TLayout();
+                    continue;
+                }
+            }
+            Y_ABORT_UNLESS(values);
+            ::new (dst) TLayout(values[indexes[i]]);
         }
     }
 
@@ -447,6 +482,13 @@ protected:
     TLayout* DataPtr_ = nullptr;
 
 private:
+    static const TLayout* GetValuesOrNull(const arrow::ArrayData& array) {
+        if (array.buffers.size() <= 1 || !array.buffers[1] || !array.buffers[1]->data()) {
+            return nullptr;
+        }
+        return array.GetValues<TLayout>(1);
+    }
+
     size_t DoReserve() final {
         DataBuilder_ = std::make_unique<TTypedBufferBuilder<TLayout>>(Pool_, MinFillPercentage_);
         DataBuilder_->Reserve(MaxLen_ + 1);

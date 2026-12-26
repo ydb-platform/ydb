@@ -264,7 +264,7 @@ NKikimrBlockStore::TUpdateVolumeConfigResponse SendUpdateVolumeConfig(
     return response->Get()->Record;
 }
 
-auto MountFrontendVolume(TEnvironmentSetup& env, const TString& diskId)
+auto MountVolumeViaFrontend(TEnvironmentSetup& env, const TString& diskId)
 {
     auto request = std::make_shared<
         NNbs1CompatApi::NBlockStore::NProto::TMountVolumeRequest>();
@@ -1199,7 +1199,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
 
         auto mount = [&]
         {
-            return MountFrontendVolume(env, volumeConfig.GetDiskId());
+            return MountVolumeViaFrontend(env, volumeConfig.GetDiskId());
         };
 
         UNIT_ASSERT_VALUES_EQUAL(mount().GetError().GetCode(), E_NOT_FOUND);
@@ -1265,7 +1265,8 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             static_cast<ui32>(stat.Volume.GetStorageMediaKind()),
             static_cast<ui32>(NNbs1CompatApi::NProto::STORAGE_MEDIA_SSD));
 
-        const auto mount = MountFrontendVolume(env, volumeConfig.GetDiskId());
+        const auto mount =
+            MountVolumeViaFrontend(env, volumeConfig.GetDiskId());
         UNIT_ASSERT_VALUES_EQUAL(mount.GetError().GetCode(), E_NOT_FOUND);
 
         StopFastPathService(env, PartitionTabletId, edge);

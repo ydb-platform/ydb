@@ -50,7 +50,7 @@ void TPartitionActor::HandleDeletePartition(
 // Start partition teardown, stop FastPathService first
 void TPartitionActor::StartPartitionTeardown(const NActors::TActorContext& ctx)
 {
-    UnregisterFrontendVolume(ctx);
+    UnregisterVolumeFromFrontend(ctx);
     Become(&TThis::StateDelete);
 
     LOG_INFO(

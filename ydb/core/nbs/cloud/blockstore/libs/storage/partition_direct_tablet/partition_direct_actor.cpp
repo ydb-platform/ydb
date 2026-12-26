@@ -32,6 +32,7 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/mon.h>
 
+#include <util/string/builder.h>
 #include <util/system/fs.h>
 
 #include <unistd.h>
@@ -50,27 +51,45 @@ using TEvStatVolumeResponse =
 
 // With an unknown pool the BSC can return OK with only the other pool's
 // devices. Never persist such a group as a completed allocation.
-bool IsCompleteAllocation(
+NProto::TError ValidateInitialAllocationResult(
     const NKikimrBlobStorage::TEvControllerAllocateDDiskBlockGroupResult&
         result)
 {
     if (result.ResponsesSize() != DefaultVolumeDirectBlockGroupCount) {
-        return false;
+        return MakeError(
+            E_REJECTED,
+            TStringBuilder()
+                << "BSController returned " << result.ResponsesSize()
+                << " DirectBlockGroups, expected "
+                << DefaultVolumeDirectBlockGroupCount);
     }
 
     for (const auto& group: result.GetResponses()) {
         if (group.NodesSize() < DirectBlockGroupHostCount) {
-            return false;
+            return MakeError(
+                E_REJECTED,
+                TStringBuilder()
+                    << "DirectBlockGroup " << group.GetDirectBlockGroupId()
+                    << " has " << group.NodesSize()
+                    << " nodes, expected at least "
+                    << DirectBlockGroupHostCount);
         }
 
-        for (const auto& node: group.GetNodes()) {
+        for (size_t i = 0; i < group.NodesSize(); ++i) {
+            const auto& node = group.GetNodes(i);
             if (!node.HasDDiskId() || !node.HasPersistentBufferDDiskId()) {
-                return false;
+                const auto* missing =
+                    node.HasDDiskId() ? "PersistentBufferDDiskId" : "DDiskId";
+                return MakeError(
+                    E_REJECTED,
+                    TStringBuilder()
+                        << "DirectBlockGroup " << group.GetDirectBlockGroupId()
+                        << ", node " << i << " is missing " << missing);
             }
         }
     }
 
-    return true;
+    return {};
 }
 
 }   // namespace
@@ -182,7 +201,7 @@ void TPartitionActor::DefaultSignalTabletActive(const TActorContext& ctx)
 
 void TPartitionActor::CleanupResources(const TActorContext& ctx)
 {
-    UnregisterFrontendVolume(ctx);
+    UnregisterVolumeFromFrontend(ctx);
     if (LoadActorAdapter) {
         ctx.Send(LoadActorAdapter, new TEvents::TEvPoisonPill());
         LoadActorAdapter = {};
@@ -232,7 +251,7 @@ void TPartitionActor::CleanupResources(const TActorContext& ctx)
     }
 }
 
-void TPartitionActor::RegisterFrontendVolume(const TActorContext& ctx)
+void TPartitionActor::RegisterVolumeInFrontend(const TActorContext& ctx)
 {
     const auto blockStoreFacade = GetNbsService()->BlockStoreFacade;
     if (!blockStoreFacade || FrontendRegistrationClosed) {
@@ -277,7 +296,7 @@ void TPartitionActor::RegisterFrontendVolume(const TActorContext& ctx)
             VolumeConfig.GetPartitions(0).GetBlockCount()));
 }
 
-void TPartitionActor::UnregisterFrontendVolume(const TActorContext& ctx)
+void TPartitionActor::UnregisterVolumeFromFrontend(const TActorContext& ctx)
 {
     if (FrontendRegistrationClosed) {
         return;
@@ -631,7 +650,7 @@ void TPartitionActor::HandleFastPathServiceReady(
 
     // MVP: use either classic gRPC or the local NBS2 vhost endpoint for a disk,
     // never both concurrently.
-    RegisterFrontendVolume(ctx);
+    RegisterVolumeInFrontend(ctx);
 
     {
         auto service = GetNbsService();
@@ -667,7 +686,7 @@ void TPartitionActor::HandleFastPathServiceShutdown(
 {
     Y_UNUSED(ev);
 
-    UnregisterFrontendVolume(ctx);
+    UnregisterVolumeFromFrontend(ctx);
 
     if (!FastPathService) {
         LOG_INFO(
@@ -806,16 +825,18 @@ void TPartitionActor::HandleInitialAllocationResult(
     const auto* msg = ev->Get();
 
     if (msg->Record.GetStatus() == NKikimrProto::EReplyStatus::OK) {
-        if (!IsCompleteAllocation(msg->Record)) {
+        const auto error = ValidateInitialAllocationResult(msg->Record);
+        if (HasError(error)) {
             LOG_ERROR(
                 ctx,
                 NKikimrServices::NBS_PARTITION,
                 "%s Incomplete allocation for disk %s, DDisk pool %s, "
-                "persistent buffer pool %s",
+                "persistent buffer pool %s: %s",
                 LogTitle.GetWithTime().c_str(),
                 VolumeConfig.GetDiskId().c_str(),
                 GetDDiskPoolName().c_str(),
-                StorageConfig->GetPersistentBufferDDiskPoolName().c_str());
+                StorageConfig->GetPersistentBufferDDiskPoolName().c_str(),
+                FormatError(error).c_str());
             return;
         }
 

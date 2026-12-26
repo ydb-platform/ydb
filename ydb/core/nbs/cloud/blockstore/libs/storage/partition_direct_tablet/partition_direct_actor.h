@@ -184,8 +184,8 @@ private:
     void DefaultSignalTabletActive(const NActors::TActorContext& ctx) override;
 
     void CleanupResources(const NActors::TActorContext& ctx);
-    void RegisterFrontendVolume(const NActors::TActorContext& ctx);
-    void UnregisterFrontendVolume(const NActors::TActorContext& ctx);
+    void RegisterVolumeInFrontend(const NActors::TActorContext& ctx);
+    void UnregisterVolumeFromFrontend(const NActors::TActorContext& ctx);
     void DetachEndpointAddDie(const NActors::TActorContext& ctx);
 
     void HandleConnect(

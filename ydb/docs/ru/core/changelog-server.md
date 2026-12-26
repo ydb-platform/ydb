@@ -370,6 +370,12 @@
   * [`enable_strict_user_management`](./reference/configuration/feature_flags.md) — включает строгие правила администрирования локальных пользователей (т.е. администрировать локальных пользователей может только администратор кластера или базы данных);
   * [`enable_database_admin`](./reference/configuration/feature_flags.md) — добавляет роль администратора базы данных.
 
+#### Отключенная функциональность
+
+Перечисленная ниже функциональность не включена по умолчанию.
+
+* Добавлена поддержка значений по умолчанию (`DEFAULT`) при [ADD COLUMN](./yql/reference/syntax/alter_table/columns.md?version=v25.1) в `ALTER TABLE`. Включается установкой флага `enable_add_colums_with_defaults` в конфигурации кластера.
+
 #### Изменения с потерей обратной совместимости
 
 * Если вы используете запросы, в которых происходит обращение к именованным выражениям как к таблицам с помощью [AS_TABLE](./yql/reference/syntax/select/from_as_table?version=v25.1), обновите [temporal over YDB](https://github.com/yandex/temporal-over-ydb) на версию [v1.23.0-ydb-compat](https://github.com/yandex/temporal-over-ydb/releases/tag/v1.23.0-ydb-compat) перед обновление YDB на текущую версию, чтобы избежать ошибок в выполнении таких запросов.

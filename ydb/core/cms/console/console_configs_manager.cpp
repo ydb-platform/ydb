@@ -63,6 +63,9 @@ void TConfigsManager::ReplaceMainConfigMetadata(const TString &config, bool forc
     try {
         if (!force) {
             auto metadata = NYamlConfig::GetMainMetadata(config);
+            if (metadata.Version && *metadata.Version >= Max<ui32>()) {
+                ythrow yexception() << "Main YAML version is too large";
+            }
             opCtx.Cluster = metadata.Cluster.value_or(ClusterName);
             opCtx.Version = metadata.Version.value_or(0);
         } else {
@@ -102,6 +105,9 @@ void BuildYamlConfigUnknownFields(
 }
 
 void TConfigsManager::ValidateMainConfig(TUpdateConfigOpContext& opCtx) {
+    if (opCtx.Error) {
+        return;
+    }
     try {
         // Re-applying an unchanged body with the same version is silently accepted
         // (idempotent fast path)

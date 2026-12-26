@@ -449,6 +449,7 @@ public:
     bool ClearProposed = false;
     bool ValidateCfg = false;
     bool AutoPrev = false;
+    bool DryRun = false;
 
     void Config(TConfig& config) override {
         TClientCommand::Config(config);
@@ -458,7 +459,8 @@ public:
             .Optional().RequiredArgument("PATH").StoreResult(&ProtoFile);
         config.Opts->AddLongOption("from-json", "Read TPDiskMetadataRecord from JSON file")
             .Optional().RequiredArgument("PATH").StoreResult(&JsonFile);
-        config.Opts->AddLongOption("committed-yaml", "YAML file for CommittedStorageConfig.ConfigComposite")
+        config.Opts->AddLongOption("committed-yaml",
+            "Write committed YAML. With voting enabled, keep all voters stopped. Acknowledged changes may be lost.")
             .Optional().RequiredArgument("PATH").StoreResult(&CommittedYamlPath);
         config.Opts->AddLongOption("proposed-yaml", "YAML file for ProposedStorageConfig.ConfigComposite")
             .Optional().RequiredArgument("PATH").StoreResult(&ProposedYamlPath);
@@ -466,6 +468,8 @@ public:
             .Optional().StoreTrue(&ClearProposed);
         config.Opts->AddLongOption("validate-config", "Validate storage configs before writing")
             .Optional().StoreTrue(&ValidateCfg);
+        config.Opts->AddLongOption("dry-run", "Check voting metadata recovery without writing")
+            .Optional().StoreTrue(&DryRun);
         config.Opts->AddLongOption("auto-prev", "Record the current committed configuration as the parent when applying new committed-yaml")
             .Optional().StoreTrue(&AutoPrev);
         config.Opts->AddLongOption('k', "main-key", "Encryption main-key to use for metadata operations").RequiredArgument("NUM")
@@ -507,6 +511,25 @@ public:
         }
         if (!parsed) {
             Cerr << "Failed to parse TPDiskMetadataRecord from '" << inputPath << "'" << Endl;
+            return EXIT_FAILURE;
+        }
+
+        if (NStorage::IsVotingConfig(rec.GetCommittedStorageConfig()) && !CommittedYamlPath.empty()) {
+            if (!ProposedYamlPath.empty() || ClearProposed || AutoPrev) {
+                Cerr << "Voting recovery requires --committed-yaml without other metadata edits" << Endl;
+                return EXIT_FAILURE;
+            }
+            try {
+                const auto yaml = TUnbufferedFileInput(CommittedYamlPath).ReadAll();
+                Cout << NPDisk::RecoverPDiskMetadata(Path, rec, MainKey, yaml, DryRun) << Endl;
+                return EXIT_SUCCESS;
+            } catch (const std::exception& ex) {
+                Cerr << ex.what() << Endl;
+                return EXIT_FAILURE;
+            }
+        }
+        if (DryRun) {
+            Cerr << "--dry-run requires a voting metadata dump and --committed-yaml" << Endl;
             return EXIT_FAILURE;
         }
 
@@ -609,8 +632,7 @@ public:
 
     int Run(TConfig& /*config*/) override {
         try {
-            const NKikimrBlobStorage::TPDiskMetadataRecord emptyRecord;
-            WritePDiskMetadata(Path, emptyRecord, MainKey);
+            CleanPDiskMetadata(Path, MainKey);
             Cout << "PDisk metadata cleaned: " << Path << Endl;
             return EXIT_SUCCESS;
         } catch (const yexception& ex) {

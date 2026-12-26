@@ -230,6 +230,14 @@ private:
 
     bool IsCurrentConfigSession(const TActorId& senderId, const TActorId& pipeServerId) const;
 
+    struct TDistconfProposal {
+        ui32 ConsoleVersion;
+        ui64 Version;
+        ui64 Hash;
+    };
+    std::optional<TDistconfProposal> DistconfProposal;
+    const TDistconfProposal* GetDistconfProposal(const TActorId& senderId, const TActorId& pipeServerId) const;
+
     template <class T>
     void HandleWithRights(T &ev, const TActorContext &ctx) {
         constexpr bool HasHandleUnauthorized = requires(T &ev) {

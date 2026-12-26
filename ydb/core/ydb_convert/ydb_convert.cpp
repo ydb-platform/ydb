@@ -20,6 +20,9 @@
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/utils/utf8.h>
 
+#include <type_traits>
+#include <utility>
+
 namespace NKikimr {
 
 namespace {
@@ -1191,6 +1194,14 @@ bool CheckValueData(NScheme::TTypeInfo type, const TCell& cell, TString& err) {
     return ok;
 }
 
+template <typename TTo, typename TFrom>
+static bool FitsCellType(const TFrom& value) {
+    if constexpr (std::is_integral_v<TFrom> && !std::is_same_v<TFrom, bool>) {
+        return std::in_range<TTo>(value);
+    }
+    return true;
+}
+
 bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Value* vp, bool allowCastFromString,
                                 TCell& c, TString& err, TMemoryPool& valueDataPool, bool allowInfDouble)
 {
@@ -1210,7 +1221,12 @@ bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Val
     case NScheme::NTypeIds::cellType : { \
         bool valuePresent = val.Has##protoType##_value(); \
         if (valuePresent) { \
-            cppType v = val.Get##protoType##_value(); \
+            const auto& value = val.Get##protoType##_value(); \
+            if (!FitsCellType<cppType>(value)) { \
+                err = TStringBuilder() << #cellType " value " << value << " is outside the valid range"; \
+                return false; \
+            } \
+            const cppType v = value; \
             c = TCell((const char*)&v, sizeof(v)); \
         } else if (allowCastFromString && val.Hastext_value()) { \
             const auto slot = NUdf::GetDataSlot(typeId); \

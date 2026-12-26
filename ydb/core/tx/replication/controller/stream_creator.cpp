@@ -157,6 +157,10 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             || Kind == TReplication::ETargetKind::IndexTable;
     }
 
+    bool UsesReplicationAvailability() const {
+        return IsOwnedChangefeed() || Kind == TReplication::ETargetKind::CdcTopic;
+    }
+
     enum class ETopicOperation {
         CreateConsumer,
         ConfigureConsumer,
@@ -170,10 +174,12 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         case ETopicOperation::CreateConsumer: {
             auto& consumer = settings.BeginAddConsumer(SrcConsumerName);
             if (IsTopicTarget(Kind)) {
-                consumer.Important(true);
                 settings.BeginAlterAttributes().Add("_ydb_replication_consumer", SrcConsumerName);
             }
-            if (IsOwnedChangefeed()) {
+
+            if (Kind == TReplication::ETargetKind::Topic) {
+                consumer.Important(true);
+            } else if (UsesReplicationAvailability()) {
                 consumer.Important(ConsumerImportant).AvailabilityPeriod(ConsumerAvailabilityPeriod);
             }
             break;
@@ -472,9 +478,9 @@ public:
 
     void Bootstrap() {
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
-        if (!DescribeOnly && IsOwnedChangefeed()
-            && (StreamRetentionPeriod < TDuration::Seconds(1) || (!ConsumerImportant && !ConsumerAvailabilityPeriod)))
-        {
+        const bool invalidRetention = IsOwnedChangefeed() && StreamRetentionPeriod < TDuration::Seconds(1);
+        const bool invalidAvailability = UsesReplicationAvailability() && !ConsumerImportant && !ConsumerAvailabilityPeriod;
+        if (!DescribeOnly && (invalidRetention || invalidAvailability)) {
             NYdb::NIssue::TIssues issues;
             issues.AddIssue("Replication stream retention must be at least one second and finite consumer availability must be positive");
             return Finish(NYdb::TStatus(NYdb::EStatus::BAD_REQUEST, std::move(issues)));

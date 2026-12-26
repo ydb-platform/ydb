@@ -27,6 +27,12 @@ namespace NKikimrReplicationController {
 
 namespace NKikimr::NReplication::NController {
 
+enum class ECdcCreateFailure {
+    Other,
+    StreamAbsent,
+    UnsupportedPartitions,
+};
+
 struct TEvPrivate {
     enum EEv {
         EvDiscoveryTargetsResult = EventSpaceBegin(TKikimrEvents::ES_PRIVATE),
@@ -179,6 +185,7 @@ struct TEvPrivate {
         TVector<TNotReplicatedObject> NotReplicatedIndexes; // source indexes left out of the destination
 
         bool PreparingCdc = false;
+        ECdcCreateFailure CdcFailure = ECdcCreateFailure::Other;
         const std::unique_ptr<NKikimrReplicationController::TCdcTarget> CdcPrepared;
         const TPathId CdcStreamPathId;
 

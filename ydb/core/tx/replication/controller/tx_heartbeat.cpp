@@ -17,7 +17,7 @@ bool AllTablesHaveCompleteWorkerSets(const TReplication& replication,
         if (target->GetDstState() == TReplication::EDstState::Removing) {
             continue;
         }
-        if (target->IsIndexBuild()) {
+        if (target->IsIndexBuild() || IsTopicTarget(target->GetKind())) {
             continue;
         }
         if (!completeWorkerSets.contains(std::make_pair(replication.GetId(), target->GetId()))) {

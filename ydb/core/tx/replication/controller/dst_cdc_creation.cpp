@@ -52,17 +52,10 @@ void CopyTopicSetup(const NKikimrPQ::TPQTabletConfig& source, NKikimrPQ::TPQTabl
     }
 }
 
-bool CanMirrorChangefeed(const Ydb::Table::ChangefeedDescription& source) {
-    if (!EqualToOneOf(source.state(), Ydb::Table::ChangefeedDescription::STATE_ENABLED,
-            Ydb::Table::ChangefeedDescription::STATE_DISABLED)) {
-        return false;
-    }
-
-    if (source.name().empty() || source.name().find('/') != TString::npos || !TTargetCdcTopic::IsUserStream(source)) {
-        return false;
-    }
-
-    return !source.schema_changes() && !source.virtual_timestamps() && !source.has_resolved_timestamps_interval();
+void AddPathVersionCondition(NKikimrSchemeOp::TModifyScheme& tx, const TPathId& pathId, ui64 version) {
+    auto& condition = *tx.AddApplyIf();
+    condition.SetPathId(pathId.LocalPathId);
+    condition.SetPathVersion(version);
 }
 
 } // anonymous namespace
@@ -81,10 +74,31 @@ bool TCdcCreation::MatchesSource(const NYdb::NTable::TTableDescription& table,
     return google::protobuf::util::MessageDifferencer::Equivalent(expected, actual);
 }
 
+bool TCdcCreation::SupportsPartitions(const NYdb::NTopic::TTopicDescription& topic) {
+    const auto& partitions = topic.GetPartitions();
+    if (partitions.empty()
+        || topic.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
+            != NYdb::NTopic::EAutoPartitioningStrategy::Disabled)
+    {
+        return false;
+    }
+
+    THashSet<ui64> ids;
+    for (const auto& partition : partitions) {
+        const bool activeUnsplit = partition.GetActive()
+            && partition.GetParentPartitionIds().empty() && partition.GetChildPartitionIds().empty();
+        const auto id = partition.GetPartitionId();
+        if (!activeUnsplit || id >= partitions.size() || !ids.insert(id).second) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool TCdcCreation::Prepare(const NYdb::NTopic::TTopicDescription& topic,
         const Ydb::Table::ChangefeedDescription& source, TString& error)
 {
-    if (!CanMirrorChangefeed(source)) {
+    if (!TTargetCdcTopic::CanMirror(source) || source.state() == Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN) {
         error = "CDC mirroring requires a user Enabled/Disabled stream without schema changes or timestamps";
         return false;
     }
@@ -104,33 +118,15 @@ bool TCdcCreation::Prepare(const NYdb::NTopic::TTopicDescription& topic,
     }
 
     const bool registered = AnyOf(topic.GetConsumers(), [&](const auto& value) {
-        return value.GetConsumerName() == marker->second && value.GetImportant();
+        return value.GetConsumerName() == marker->second
+            && (value.GetImportant() || value.GetAvailabilityPeriod() > TDuration::Zero());
     });
     if (!registered) {
         error = "CDC source consumer must be registered before destination creation";
         return false;
     }
 
-    const auto& partitions = topic.GetPartitions();
-    THashSet<ui64> ids;
-    if (partitions.empty()
-        || topic.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
-            != NYdb::NTopic::EAutoPartitioningStrategy::Disabled)
-    {
-        error = "CDC mirroring requires fixed nonempty source partitions";
-        return false;
-    }
-    for (const auto& partition : partitions) {
-        const bool activeUnsplit = partition.GetActive()
-            && partition.GetParentPartitionIds().empty() && partition.GetChildPartitionIds().empty();
-        const auto id = partition.GetPartitionId();
-        if (!activeUnsplit || id >= partitions.size() || !ids.insert(id).second) {
-            error = "CDC mirroring requires unsplit contiguous source partitions";
-            return false;
-        }
-    }
-
-    Definition.SetTopicPartitions(partitions.size());
+    Definition.SetTopicPartitions(topic.GetPartitions().size());
     ActivateOnDetach = source.state() == Ydb::Table::ChangefeedDescription::STATE_ENABLED;
     return true;
 }
@@ -149,7 +145,7 @@ bool TCdcCreation::SetTopicSetup(const NKikimrPQ::TPQTabletConfig& config, TStri
 }
 
 bool TCdcCreation::CheckTable(const NKikimrScheme::TEvDescribeSchemeResult& record,
-        const TPathId& replicationPathId, ui64 schemeShardId, TString& owner, TString& error)
+        const TPathId& replicationPathId, ui64 schemeShardId, EConsistencyLevel consistency, TString& owner, TString& error)
 {
     const auto& desc = record.GetPathDescription();
     const auto& self = desc.GetSelf();
@@ -160,16 +156,17 @@ bool TCdcCreation::CheckTable(const NKikimrScheme::TEvDescribeSchemeResult& reco
     const bool ownedReplica = replicationPathId && config.HasOwnerPathId()
         && TPathId::FromProto(config.GetOwnerPathId()) == replicationPathId;
     if (!expectedTable || id.OwnerId != schemeShardId || !ownedReplica) {
-        error = "CDC destination must be the final owned ROW replica";
+        error = "CDC destination must be the owned replica table";
         return false;
     }
 
-    if (config.GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::WAITING_IMPORT) {
-        error = "CDC destination table is waiting for import";
+    using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+    if (EqualToOneOf(config.GetImportState(), TConfig::WAITING_IMPORT, TConfig::IMPORTING)) {
+        error = "CDC destination table import is not complete";
         return false;
     }
 
-    if (!CheckReplicationConfig(config, EReplicationMode::ReadOnly, EConsistencyLevel::Row, error)) {
+    if (!CheckReplicationConfig(config, EReplicationMode::ReadOnly, consistency, error)) {
         return false;
     }
 
@@ -310,12 +307,8 @@ void TCdcCreation::FillTopicSetup(NKikimrSchemeOp::TModifyScheme& tx,
     config.SetReplicationSourceConsumer(Settings.Consumer);
     CopyTopicSetup(Topic, config);
 
-    auto& topic = *tx.AddApplyIf();
-    topic.SetPathId(Settings.TopicPathId.LocalPathId);
-    topic.SetPathVersion(record.GetPathDescription().GetSelf().GetPathVersion());
-    auto& table = *tx.AddApplyIf();
-    table.SetPathId(Settings.TablePathId.LocalPathId);
-    table.SetPathVersion(TableVersion);
+    AddPathVersionCondition(tx, Settings.TopicPathId, record.GetPathDescription().GetSelf().GetPathVersion());
+    AddPathVersionCondition(tx, Settings.TablePathId, TableVersion);
 }
 
 void TCdcCreation::FillCreate(NKikimrSchemeOp::TModifyScheme& tx) const {
@@ -326,9 +319,8 @@ void TCdcCreation::FillCreate(NKikimrSchemeOp::TModifyScheme& tx) const {
     stream = Definition;
     // Inherit the table's split boundaries, including for non-numeric keys.
     stream.ClearTopicPartitions();
-    auto& condition = *tx.AddApplyIf();
-    condition.SetPathId(Settings.TablePathId.LocalPathId);
-    condition.SetPathVersion(TableVersion);
+
+    AddPathVersionCondition(tx, Settings.TablePathId, TableVersion);
 }
 
 }

@@ -1,7 +1,7 @@
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
 #include <ydb/core/tx/columnshard/data_accessor/cache_policy/dictionary.h>
-#include <ydb/core/tx/columnshard/data_accessor/cache_policy/dictionary_events.h>
 #include <ydb/core/tx/general_cache/source/events.h>
+#include <ydb/core/tx/general_cache/usage/events.h>
 
 #include <ydb/library/actors/testlib/test_runtime.h>
 
@@ -13,30 +13,44 @@ namespace NKikimr::NOlap::NGeneralCache {
 namespace {
 
 using TPolicy = TDictionaryEntriesCachePolicy;
+using TCachePolicy = TPortionsMetadataCachePolicy;
+using TCacheAddress = TCachePolicy::TAddress;
+using TCacheObject = TCachePolicy::TObject;
 using TAddress = TPolicy::TAddress;
 using TValues = THashMap<TAddress, TString>;
 using TRequests = THashMap<TPolicy::EConsumer, THashSet<TAddress>>;
 using TEvRequest = NColumnShard::TEvPrivate::TEvAskTabletDictionaryEntries;
-using TEvResponse = TDictionaryCacheEvents::TEvEntriesFetched;
-using TProcessor = NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPolicy>;
+using TEvResponse = NKikimr::NGeneralCache::NSource::TEvents<TCachePolicy>::TEvObjectsInfo;
+using TProcessor = NKikimr::NGeneralCache::NSource::IObjectsProcessor<TCachePolicy>;
 
 class TRequestCallback: public NKikimr::NGeneralCache::NPublic::ICallback<TPolicy> {
     using TAddress = TPolicy::TAddress;
 
-    void DoOnResultReady(
-        THashMap<TAddress, TPolicy::TObject>&&, THashSet<TAddress>&&, NKikimr::NGeneralCache::NPublic::TErrorAddresses<TPolicy>&&) override {
+    void DoOnResultReady(THashMap<TAddress, TPolicy::TObject>&& values, THashSet<TAddress>&& removed,
+        NKikimr::NGeneralCache::NPublic::TErrorAddresses<TPolicy>&& errors) override {
+        Values = std::move(values);
+        Removed = std::move(removed);
+        Errors = errors.GetErrors();
+        ++Calls;
     }
 
     bool DoIsAborted() const override {
-        return false;
+        return Aborted;
     }
+
+public:
+    bool Aborted = false;
+    ui32 Calls = 0;
+    THashMap<TAddress, TPolicy::TObject> Values;
+    THashSet<TAddress> Removed;
+    TValues Errors;
 };
 
 struct TResponse {
     NActors::TActorId Owner;
-    TValues Values;
-    THashSet<TAddress> Removed;
-    TValues Errors;
+    THashMap<TCacheAddress, TCacheObject> Values;
+    THashSet<TCacheAddress> Removed;
+    THashMap<TCacheAddress, TString> Errors;
 };
 
 class TCacheSink: public NActors::TActor<TCacheSink> {
@@ -100,7 +114,7 @@ struct THarness {
         Runtime.Initialize();
         Edge = Runtime.AllocateEdgeActor();
         Cache = Runtime.Register(new TCacheSink(Responses));
-        Processor = TPolicy::BuildObjectsProcessor(Cache);
+        Processor = TCachePolicy::BuildObjectsProcessor(Cache);
     }
 
     void Run(std::function<void()> action) {
@@ -109,7 +123,13 @@ struct THarness {
     }
 
     void Ask(TRequests requests, const ui64 cookie) {
-        Run([processor = Processor, requests = std::move(requests), cookie] {
+        THashMap<TCachePolicy::EConsumer, THashSet<TCacheAddress>> commonRequests;
+        for (auto&& [consumer, addresses] : requests) {
+            for (const auto& address : addresses) {
+                commonRequests[consumer].emplace(address);
+            }
+        }
+        Run([processor = Processor, requests = std::move(commonRequests), cookie] {
             processor->AskData(requests, processor, cookie);
         });
     }
@@ -135,39 +155,59 @@ TAddress MakeAddress(const NActors::TActorId owner, const ui64 entityId) {
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TDictionaryEntriesCacheProtocol) {
-    Y_UNIT_TEST(LocalRequestUsesPortionsCacheServiceAndPreservesFields) {
+    Y_UNIT_TEST(RequestUsesPortionsCacheProtocolAndPreservesTypedCallback) {
         THarness harness;
         const auto serviceEdge = harness.Runtime.AllocateEdgeActor();
         harness.Runtime.RegisterService(NDataAccessorControl::TGeneralCache::MakeServiceId(harness.Runtime.GetNodeId()), serviceEdge);
-        const auto first = MakeAddress(harness.Runtime.AllocateEdgeActor(), 1);
-        const auto second = MakeAddress(first.GetTabletActorId(), 2);
+        const auto binary = MakeAddress(harness.Runtime.AllocateEdgeActor(), 1);
+        const auto empty = MakeAddress(binary.GetTabletActorId(), 2);
+        const auto removed = MakeAddress(binary.GetTabletActorId(), 3);
+        const auto failed = MakeAddress(binary.GetTabletActorId(), 4);
         const auto callback = std::make_shared<TRequestCallback>();
         TMonotonic before;
         TMonotonic after;
         harness.Run([&] {
             std::shared_ptr<NKikimr::NGeneralCache::NPublic::ICallback<TPolicy>> forwarded = callback;
             before = TMonotonic::Now();
-            NDataAccessorControl::TDictionaryCache::AskObjects(TPolicy::EConsumer::SCAN, { first, second }, std::move(forwarded));
+            NDataAccessorControl::TDictionaryCache::AskObjects(
+                TPolicy::EConsumer::SCAN, { binary, empty, removed, failed }, std::move(forwarded));
             after = TMonotonic::Now();
         });
-        auto request = harness.Runtime.GrabEdgeEventRethrow<TDictionaryCacheEvents::TEvAskEntries>(serviceEdge);
+        using TEvAskData = NKikimr::NGeneralCache::NPublic::TEvents<TCachePolicy>::TEvAskData;
+        auto request = harness.Runtime.GrabEdgeEventRethrow<TEvAskData>(serviceEdge);
         UNIT_ASSERT(request->Get()->GetConsumer() == TPolicy::EConsumer::SCAN);
         const auto addresses = request->Get()->ExtractAddresses();
-        UNIT_ASSERT_VALUES_EQUAL(addresses.size(), 2);
-        UNIT_ASSERT(addresses.contains(first));
-        UNIT_ASSERT(addresses.contains(second));
-        UNIT_ASSERT(request->Get()->ExtractCallback() == callback);
+        UNIT_ASSERT_VALUES_EQUAL(addresses.size(), 4);
+        for (const auto& address : { binary, empty, removed, failed }) {
+            UNIT_ASSERT(addresses.contains(TCacheAddress(address)));
+        }
         UNIT_ASSERT(request->Get()->GetStartRequestInstant() >= before);
         UNIT_ASSERT(request->Get()->GetStartRequestInstant() <= after);
-        using TPortionRequests = NKikimr::NGeneralCache::NPublic::TEvents<TPortionsMetadataCachePolicy>;
-        using TPortionResponses = NKikimr::NGeneralCache::NSource::TEvents<TPortionsMetadataCachePolicy>;
-        for (const ui32 event : { ui32(TDictionaryCacheEvents::TEvAskEntries::EventType), ui32(TEvResponse::EventType) }) {
-            UNIT_ASSERT(event != ui32(TPortionRequests::EvAskData));
-            UNIT_ASSERT(event != ui32(TPortionRequests::EvKillSource));
-            UNIT_ASSERT(event != ui32(TPortionResponses::EvObjectsInfo));
-            UNIT_ASSERT(event != ui32(TPortionResponses::EvAdditionalObjectsInfo));
-        }
-        UNIT_ASSERT(ui32(TDictionaryCacheEvents::TEvAskEntries::EventType) != ui32(TEvResponse::EventType));
+        const auto forwarded = request->Get()->ExtractCallback();
+        UNIT_ASSERT(!forwarded->IsAborted());
+        callback->Aborted = true;
+        UNIT_ASSERT(forwarded->IsAborted());
+        callback->Aborted = false;
+        UNIT_ASSERT(!forwarded->IsAborted());
+
+        const auto bytes = std::make_shared<const TString>("\0a\xff", 3);
+        const auto emptyValue = std::make_shared<const TString>();
+        harness.Run([&] {
+            THashMap<TCacheAddress, TCacheObject> objects;
+            objects.emplace(TCacheAddress(binary), TCacheObject(bytes));
+            objects.emplace(TCacheAddress(empty), TCacheObject(emptyValue));
+            forwarded->OnResultReady(std::move(objects), { TCacheAddress(removed) }, { { { TCacheAddress(failed), "lookup-failed" } } });
+        });
+        UNIT_ASSERT_VALUES_EQUAL(callback->Calls, 1);
+        UNIT_ASSERT_VALUES_EQUAL(callback->Values.size(), 2);
+        UNIT_ASSERT(callback->Values.at(binary) == bytes);
+        UNIT_ASSERT_VALUES_EQUAL(*callback->Values.at(binary), TString("\0a\xff", 3));
+        UNIT_ASSERT(callback->Values.at(empty) == emptyValue);
+        UNIT_ASSERT(callback->Values.at(empty)->empty());
+        UNIT_ASSERT_VALUES_EQUAL(callback->Removed.size(), 1);
+        UNIT_ASSERT(callback->Removed.contains(removed));
+        UNIT_ASSERT_VALUES_EQUAL(callback->Errors.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(callback->Errors.at(failed), "lookup-failed");
     }
 
     Y_UNIT_TEST(GenericProcessorResponsePreservesBytesRemovedAndErrors) {
@@ -178,22 +218,25 @@ Y_UNIT_TEST_SUITE(TDictionaryEntriesCacheProtocol) {
         const auto removed = MakeAddress(owner, 3);
         const auto failed = MakeAddress(owner, 4);
         const TString bytes("\0a\xff", 3);
-        THashMap<TAddress, TPolicy::TObject> objects;
-        objects.emplace(binary, std::make_shared<const TString>(bytes));
-        objects.emplace(empty, std::make_shared<const TString>());
+        const auto value = std::make_shared<const TString>(bytes);
+        THashMap<TCacheAddress, TCacheObject> objects;
+        objects.emplace(TCacheAddress(binary), TCacheObject(value));
+        objects.emplace(TCacheAddress(empty), TCacheObject(std::make_shared<const TString>()));
         harness.Run([&, objects = std::move(objects)]() mutable {
-            harness.Processor->OnReceiveData(owner, std::move(objects), { removed }, { { failed, "source-error" } });
+            harness.Processor->OnReceiveData(
+                owner, std::move(objects), { TCacheAddress(removed) }, { { TCacheAddress(failed), "source-error" } });
         });
         UNIT_ASSERT_VALUES_EQUAL(harness.Responses->size(), 1);
         const auto& response = harness.Responses->front();
         UNIT_ASSERT(response.Owner == owner);
         UNIT_ASSERT_VALUES_EQUAL(response.Values.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(response.Values.at(binary), bytes);
-        UNIT_ASSERT(response.Values.at(empty).empty());
+        UNIT_ASSERT_VALUES_EQUAL(*response.Values.at(TCacheAddress(binary)).GetDictionaryValueVerified(), bytes);
+        UNIT_ASSERT(response.Values.at(TCacheAddress(binary)).GetDictionaryValueVerified() == value);
+        UNIT_ASSERT(response.Values.at(TCacheAddress(empty)).GetDictionaryValueVerified()->empty());
         UNIT_ASSERT_VALUES_EQUAL(response.Removed.size(), 1);
-        UNIT_ASSERT(response.Removed.contains(removed));
+        UNIT_ASSERT(response.Removed.contains(TCacheAddress(removed)));
         UNIT_ASSERT_VALUES_EQUAL(response.Errors.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(response.Errors.at(failed), "source-error");
+        UNIT_ASSERT_VALUES_EQUAL(response.Errors.at(TCacheAddress(failed)), "source-error");
     }
 
     Y_UNIT_TEST(RequestsAreGroupedByOwnerAndDeduplicatedAcrossConsumers) {
@@ -227,6 +270,53 @@ Y_UNIT_TEST_SUITE(TDictionaryEntriesCacheProtocol) {
         UNIT_ASSERT(harness.Responses->at(1).Owner == secondOwner);
     }
 
+    Y_UNIT_TEST(MixedRequestsKeepTypedTabletCallbacksIndependent) {
+        THarness harness;
+        const auto owner = harness.Runtime.AllocateEdgeActor();
+        const auto dictionary = MakeAddress(owner, 20);
+        const TGlobalPortionAddress portion(owner, TPortionAddress(TInternalPathId::FromRawValue(10), 20));
+        harness.Run([&] {
+            harness.Processor->AskData(
+                { { TPolicy::EConsumer::SCAN, { TCacheAddress(portion), TCacheAddress(dictionary) } } }, harness.Processor, 25);
+        });
+        using TEvPortionRequest = NColumnShard::TEvPrivate::TEvAskTabletDataAccessors;
+        auto portionRequest = harness.Runtime.GrabEdgeEventRethrow<TEvPortionRequest>(owner);
+        auto dictionaryRequest = harness.TakeRequest(owner);
+        UNIT_ASSERT_VALUES_EQUAL(portionRequest->Cookie, 25);
+        UNIT_ASSERT_VALUES_EQUAL(dictionaryRequest->Cookie, 25);
+        UNIT_ASSERT_VALUES_EQUAL(portionRequest->Get()->GetPortions().size(), 1);
+        const auto& consumers = portionRequest->Get()->GetPortions().at(portion.GetPathId()).GetConsumers();
+        UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 1);
+        const auto& portionIds = consumers.at(TPolicy::EConsumer::SCAN).GetPortionIds();
+        UNIT_ASSERT_VALUES_EQUAL(portionIds.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(portionIds.front(), portion.GetPortionId());
+        UNIT_ASSERT_VALUES_EQUAL(dictionaryRequest->Get()->GetAddresses().size(), 1);
+        UNIT_ASSERT(dictionaryRequest->Get()->GetAddresses().contains(dictionary));
+
+        auto portionCallback = portionRequest->Get()->GetCallback();
+        auto dictionaryCallback = dictionaryRequest->Get()->GetCallback();
+        portionRequest.Reset();
+        dictionaryRequest.Reset();
+        harness.Run([portionCallback = std::move(portionCallback), dictionaryCallback = std::move(dictionaryCallback)]() mutable {
+            portionCallback->OnAccessorsFetched({});
+            portionCallback.reset();
+            dictionaryCallback.reset();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(harness.Responses->size(), 2);
+        const auto& portionResponse = harness.Responses->at(0);
+        UNIT_ASSERT(portionResponse.Owner == owner);
+        UNIT_ASSERT(portionResponse.Values.empty());
+        UNIT_ASSERT(portionResponse.Errors.empty());
+        UNIT_ASSERT_VALUES_EQUAL(portionResponse.Removed.size(), 1);
+        UNIT_ASSERT(portionResponse.Removed.contains(TCacheAddress(portion)));
+        const auto& dictionaryResponse = harness.Responses->at(1);
+        UNIT_ASSERT(dictionaryResponse.Owner == owner);
+        UNIT_ASSERT(dictionaryResponse.Values.empty());
+        UNIT_ASSERT(dictionaryResponse.Removed.empty());
+        UNIT_ASSERT_VALUES_EQUAL(dictionaryResponse.Errors.size(), 1);
+        UNIT_ASSERT(!dictionaryResponse.Errors.at(TCacheAddress(dictionary)).empty());
+    }
+
     Y_UNIT_TEST(RawBytesEmptyValuesAndErrorsSurviveFullCallback) {
         THarness harness;
         const auto owner = harness.Runtime.AllocateEdgeActor();
@@ -241,11 +331,11 @@ Y_UNIT_TEST_SUITE(TDictionaryEntriesCacheProtocol) {
         const auto& response = harness.Responses->front();
         UNIT_ASSERT(response.Owner == owner);
         UNIT_ASSERT_VALUES_EQUAL(response.Values.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(response.Values.at(binary), bytes);
-        UNIT_ASSERT(response.Values.at(empty).empty());
+        UNIT_ASSERT_VALUES_EQUAL(*response.Values.at(TCacheAddress(binary)).GetDictionaryValueVerified(), bytes);
+        UNIT_ASSERT(response.Values.at(TCacheAddress(empty)).GetDictionaryValueVerified()->empty());
         UNIT_ASSERT(response.Removed.empty());
         UNIT_ASSERT_VALUES_EQUAL(response.Errors.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(response.Errors.at(failed), "entry-not-found");
+        UNIT_ASSERT_VALUES_EQUAL(response.Errors.at(TCacheAddress(failed)), "entry-not-found");
     }
 
     Y_UNIT_TEST(PartialCallbackDestructionFailsOnlyUnresolvedAddresses) {
@@ -261,18 +351,18 @@ Y_UNIT_TEST_SUITE(TDictionaryEntriesCacheProtocol) {
         const auto& partial = harness.Responses->at(0);
         UNIT_ASSERT(partial.Owner == owner);
         UNIT_ASSERT_VALUES_EQUAL(partial.Values.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(partial.Values.at(loaded), "value");
+        UNIT_ASSERT_VALUES_EQUAL(*partial.Values.at(TCacheAddress(loaded)).GetDictionaryValueVerified(), "value");
         UNIT_ASSERT_VALUES_EQUAL(partial.Errors.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(partial.Errors.at(failed), "lookup-failed");
+        UNIT_ASSERT_VALUES_EQUAL(partial.Errors.at(TCacheAddress(failed)), "lookup-failed");
         UNIT_ASSERT(partial.Removed.empty());
         const auto& interrupted = harness.Responses->at(1);
         UNIT_ASSERT(interrupted.Owner == owner);
         UNIT_ASSERT(interrupted.Values.empty());
         UNIT_ASSERT(interrupted.Removed.empty());
         UNIT_ASSERT_VALUES_EQUAL(interrupted.Errors.size(), 1);
-        UNIT_ASSERT(!interrupted.Errors.at(unresolved).empty());
-        UNIT_ASSERT(!interrupted.Errors.contains(loaded));
-        UNIT_ASSERT(!interrupted.Errors.contains(failed));
+        UNIT_ASSERT(!interrupted.Errors.at(TCacheAddress(unresolved)).empty());
+        UNIT_ASSERT(!interrupted.Errors.contains(TCacheAddress(loaded)));
+        UNIT_ASSERT(!interrupted.Errors.contains(TCacheAddress(failed)));
     }
 
     Y_UNIT_TEST(EmptyRequestDoesNotProduceResponses) {

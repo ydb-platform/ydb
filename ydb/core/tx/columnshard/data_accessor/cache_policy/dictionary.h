@@ -10,24 +10,6 @@ public:
     using TObject = std::shared_ptr<const TString>;
     using TSourceId = NActors::TActorId;
     using EConsumer = TPortionsMetadataCachePolicy::EConsumer;
-
-    static TSourceId GetSourceId(const TAddress& address);
-
-    static EConsumer DefaultConsumer();
-
-    class TSizeCalcer {
-    public:
-        size_t operator()(const TObject& data);
-    };
-
-    static TString GetCacheName();
-
-    static TString GetServiceCode();
-
-    static std::shared_ptr<NKikimr::NGeneralCache::NSource::IObjectsProcessor<TDictionaryEntriesCachePolicy>> BuildObjectsProcessor(
-        const NActors::TActorId& serviceActorId);
-
-    static NMemory::EMemoryConsumerKind GetConsumerKind();
 };
 
 }   // namespace NKikimr::NOlap::NGeneralCache

@@ -47,6 +47,49 @@ TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& ser
         }
     };
 
+    class TDictionaryEntriesCallback: public NDataAccessorControl::IDictionaryEntriesCallback {
+    private:
+        const NActors::TActorId OwnerActorId;
+        const std::shared_ptr<NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPortionsMetadataCachePolicy>> Callback;
+        THashSet<TGlobalDictionaryEntryAddress> RequestedAddresses;
+
+        void OnFetched(
+            THashMap<TGlobalDictionaryEntryAddress, TString>&& values, THashMap<TGlobalDictionaryEntryAddress, TString>&& errors) override {
+            THashMap<TAddress, TObject> objects;
+            for (auto& [address, value] : values) {
+                YDB_LOG_VERIFY(RequestedAddresses.erase(address));
+                objects.emplace(TAddress(address), TObject(std::make_shared<const TString>(std::move(value))));
+            }
+            THashMap<TAddress, TString> errorAddresses;
+            for (auto& [address, error] : errors) {
+                YDB_LOG_VERIFY(RequestedAddresses.erase(address));
+                errorAddresses.emplace(TAddress(address), std::move(error));
+            }
+            Callback->OnReceiveData(OwnerActorId, std::move(objects), {}, std::move(errorAddresses));
+        }
+
+    public:
+        TDictionaryEntriesCallback(const NActors::TActorId& ownerActorId,
+            const std::shared_ptr<NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPortionsMetadataCachePolicy>>& callback,
+            THashSet<TGlobalDictionaryEntryAddress> requestedAddresses)
+            : OwnerActorId(ownerActorId)
+            , Callback(callback)
+            , RequestedAddresses(std::move(requestedAddresses))
+        {
+        }
+
+        ~TDictionaryEntriesCallback() override {
+            if (RequestedAddresses) {
+                THashMap<TAddress, TString> errors;
+                for (const auto& address : RequestedAddresses) {
+                    errors.emplace(TAddress(address),
+                        TStringBuilder() << "Unprocessed address " << address.Debug() << ". The main reason is the relocation of the tablet.");
+                }
+                Callback->OnReceiveData(OwnerActorId, {}, {}, std::move(errors));
+            }
+        }
+    };
+
     class TObjectsProcessor: public NKikimr::NGeneralCache::NSource::IObjectsProcessor<TPortionsMetadataCachePolicy> {
     private:
         using TAddress = TPortionsMetadataCachePolicy::TAddress;
@@ -81,15 +124,27 @@ TPortionsMetadataCachePolicy::BuildObjectsProcessor(const NActors::TActorId& ser
         virtual void DoAskData(const THashMap<EConsumer, THashSet<TAddress>>& objectAddressesByConsumer, const std::shared_ptr<TSelf>& selfPtr,
             const ui64 cookie) const override {
             THashMap<NActors::TActorId, TActorRequestData> requests;
+            THashMap<TSourceId, THashSet<TGlobalDictionaryEntryAddress>> dictionaryRequests;
             for (auto&& [c, addresses] : objectAddressesByConsumer) {
                 for (auto&& a : addresses) {
-                    requests[a.GetTabletActorId()].Add(c, a);
+                    if (a.IsPortion()) {
+                        requests[a.GetTabletActorId()].Add(c, a);
+                    } else {
+                        const auto& address = a.GetDictionaryEntryAddressVerified();
+                        dictionaryRequests[address.GetTabletActorId()].emplace(address);
+                    }
                 }
             }
             for (auto&& i : requests) {
                 NActors::TActivationContext::Send(
                     i.first, std::make_unique<NColumnShard::TEvPrivate::TEvAskTabletDataAccessors>(i.second.ExtractRequest(),
                                  std::make_shared<TAccessorsCallback>(i.first, selfPtr, i.second.ExtractRequestedAddresses())), 0, cookie);
+            }
+            for (auto& [owner, addresses] : dictionaryRequests) {
+                auto callback = std::make_shared<TDictionaryEntriesCallback>(owner, selfPtr, addresses);
+                NActors::TActivationContext::Send(owner,
+                    std::make_unique<NColumnShard::TEvPrivate::TEvAskTabletDictionaryEntries>(std::move(addresses), std::move(callback)), 0,
+                    cookie);
             }
         }
 

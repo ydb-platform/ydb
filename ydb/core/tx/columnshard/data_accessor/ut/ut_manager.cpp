@@ -2,6 +2,7 @@
 #include <ydb/core/formats/arrow/special_keys.h>
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
 #include <ydb/core/tx/columnshard/common/blob.h>
+#include <ydb/core/tx/columnshard/data_accessor/cache_policy/dictionary.h>
 #include <ydb/core/tx/columnshard/data_accessor/cache_policy/policy.h>
 #include <ydb/core/tx/columnshard/data_accessor/manager.h>
 #include <ydb/core/tx/columnshard/data_accessor/request.h>
@@ -56,6 +57,28 @@ public:
     const TDataAccessorsResult& GetResult() const {
         return Result;
     }
+};
+
+class TTestDictionaryCallback: public TDictionaryCache::ICallback {
+private:
+    void DoOnResultReady(THashMap<TDictionaryCache::TAddress, TDictionaryCache::TObject>&& objects,
+        THashSet<TDictionaryCache::TAddress>&& removed,
+        NKikimr::NGeneralCache::NPublic::TErrorAddresses<TDictionaryCache::TPolicy>&& errors) override {
+        Objects = std::move(objects);
+        Removed = std::move(removed);
+        Errors = errors.GetErrors();
+        Finished = true;
+    }
+
+    bool DoIsAborted() const override {
+        return false;
+    }
+
+public:
+    THashMap<TDictionaryCache::TAddress, TDictionaryCache::TObject> Objects;
+    THashSet<TDictionaryCache::TAddress> Removed;
+    THashMap<TDictionaryCache::TAddress, TString> Errors;
+    bool Finished = false;
 };
 
 // Mock cache service that intercepts TEvAskData and responds with test data
@@ -198,6 +221,93 @@ Y_UNIT_TEST_SUITE(TActorAccessorsManagerTests) {
         UNIT_ASSERT_VALUES_EQUAL(fetched->GetResult().GetPortions().size(), 1);
         UNIT_ASSERT(fetched->GetResult().GetPortions().at(portion->GetPortionId()) == accessor);
         UNIT_ASSERT(!fetched->GetResult().HasRemovedData());
+    }
+
+    Y_UNIT_TEST(RealCacheFetchesAndCachesDictionaryEntries) {
+        TTestBasicRuntime runtime;
+        TTester::Setup(runtime);
+        using TEvRequest = NColumnShard::TEvPrivate::TEvAskTabletDictionaryEntries;
+        using TAddress = TDictionaryCache::TAddress;
+        using TValues = THashMap<TAddress, TString>;
+        const auto firstOwner = runtime.AllocateEdgeActor();
+        const auto secondOwner = runtime.AllocateEdgeActor();
+        const NGlobalDictionary::TDictionaryAddress dictionary{ TInternalPathId::FromRawValue(10), 3, 7 };
+        const TAddress binary(firstOwner, dictionary, 1);
+        const TAddress empty(secondOwner, dictionary, 1);
+        const TAddress failed(firstOwner, dictionary, 2);
+        const TString bytes("\0a\xff", 3);
+        std::vector<TEvRequest::TPtr> tabletRequests;
+        auto observer = runtime.AddObserver<TEvRequest>([&](auto& event) {
+            tabletRequests.emplace_back(std::move(event));
+        });
+        const auto ask = [&](THashSet<TAddress> addresses) {
+            auto callback = std::make_shared<TTestDictionaryCallback>();
+            runtime.RunCall([&] {
+                TDictionaryCache::AskObjects(TPortionsMetadataCachePolicy::DefaultConsumer(), std::move(addresses), callback);
+                return true;
+            });
+            return callback;
+        };
+        const auto wait = [&](const std::shared_ptr<TTestDictionaryCallback>& callback) {
+            runtime.WaitFor("dictionary cache response", [&] {
+                return callback->Finished;
+            }, TDuration::Seconds(1));
+        };
+        const auto reply = [&](const NActors::TActorId owner, const THashSet<TAddress>& addresses, TValues values, TValues errors) {
+            TEvRequest::TPtr event;
+            runtime.WaitFor("dictionary tablet request", [&] {
+                if (event) {
+                    return true;
+                }
+                for (auto& pending : tabletRequests) {
+                    if (pending && pending->Recipient == owner) {
+                        event = std::move(pending);
+                        return true;
+                    }
+                }
+                return false;
+            }, TDuration::Seconds(1));
+            UNIT_ASSERT(event);
+            UNIT_ASSERT_VALUES_EQUAL(event->Get()->GetAddresses().size(), addresses.size());
+            for (const auto& address : addresses) {
+                UNIT_ASSERT(event->Get()->GetAddresses().contains(address));
+            }
+            runtime.RunCall([&] {
+                event->Get()->GetCallback()->OnFetched(std::move(values), std::move(errors));
+                event.Reset();
+                return true;
+            });
+        };
+
+        const auto fetched = ask({ binary, empty, failed });
+        reply(firstOwner, { binary, failed }, { { binary, bytes } }, { { failed, "entry-not-found" } });
+        reply(secondOwner, { empty }, { { empty, TString() } }, {});
+        wait(fetched);
+        UNIT_ASSERT_VALUES_EQUAL(tabletRequests.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(fetched->Objects.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(*fetched->Objects.at(binary), bytes);
+        UNIT_ASSERT(fetched->Objects.at(empty)->empty());
+        UNIT_ASSERT(fetched->Removed.empty());
+        UNIT_ASSERT_VALUES_EQUAL(fetched->Errors.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(fetched->Errors.at(failed), "entry-not-found");
+
+        const auto cached = ask({ binary, empty });
+        wait(cached);
+        UNIT_ASSERT_VALUES_EQUAL(tabletRequests.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(cached->Objects.size(), 2);
+        UNIT_ASSERT(cached->Objects.at(binary) == fetched->Objects.at(binary));
+        UNIT_ASSERT(cached->Objects.at(empty) == fetched->Objects.at(empty));
+        UNIT_ASSERT(cached->Removed.empty());
+        UNIT_ASSERT(cached->Errors.empty());
+
+        const auto retried = ask({ failed });
+        reply(firstOwner, { failed }, { { failed, "registered" } }, {});
+        wait(retried);
+        UNIT_ASSERT_VALUES_EQUAL(tabletRequests.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(retried->Objects.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(*retried->Objects.at(failed), "registered");
+        UNIT_ASSERT(retried->Removed.empty());
+        UNIT_ASSERT(retried->Errors.empty());
     }
 
     Y_UNIT_TEST(AskDataHandlesNonEmptyRemovedAddresses) {

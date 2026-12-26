@@ -23,7 +23,7 @@ namespace NActors {
         void HandleMissedNodeId(TEvInterconnect::TEvResolveNode::TPtr& ev,
                                 const TActorContext& ctx,
                                 const TMonotonic&) {
-            auto reply = new TEvLocalNodeInfo;
+            auto reply = NActors::NewEvent<TEvLocalNodeInfo>();
             reply->NodeId = ev->Get()->NodeId;
             ctx.Send(ev->Sender, reply);
         }
@@ -60,21 +60,20 @@ namespace NActors {
                                     pr.second.Address, pr.second.Host, pr.second.ResolveHost,
                                     pr.second.Port, pr.second.Location);
             }
-            ctx.Send(ev->Sender, new TEvInterconnect::TEvNodesInfo(nodes));
+            ctx.Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes));
         }
 
         void Handle(TEvInterconnect::TEvGetNode::TPtr& ev,
                     const TActorContext& ctx) {
             ui32 nodeId = ev->Get()->NodeId;
-            THolder<TEvInterconnect::TEvNodeInfo>
-                reply(new TEvInterconnect::TEvNodeInfo(nodeId));
+            auto reply = NActors::MakeEventUnique<TEvInterconnect::TEvNodeInfo>(nodeId);
             auto it = NodeTable.find(nodeId);
             if (it != NodeTable.end()) {
                 reply->Node = MakeHolder<TEvInterconnect::TNodeInfo>(it->first, it->second.Address,
                                                                      it->second.Host, it->second.ResolveHost,
                                                                      it->second.Port, it->second.Location);
             }
-            ctx.Send(ev->Sender, reply.Release());
+            ctx.Send(ev->Sender, reply.release());
         }
     };
 }

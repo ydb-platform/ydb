@@ -72,7 +72,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
                     msg->Record.SetSupportsReadAfter(true);
                 }
             }
-            Env.Runtime->Send(IEventHandle::Create(to, Edge, msg.release()), Edge.NodeId());
+            Env.Runtime->Send(IEventHandle::New(to, Edge, msg.release()), Edge.NodeId());
         }
 
         auto Request(const TActorId& to, const TSyncState& state, ui64 cookie,
@@ -109,7 +109,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
 
         env.WithQueueId(target, NKikimrBlobStorage::EVDiskQueueId::PutTabletLog, [&](TActorId queueId) {
             auto writeBlock = [&](ui64 tabletId) {
-                env.Runtime->Send(IEventHandle::Create(queueId, edge, new TEvBlobStorage::TEvVBlock(
+                env.Runtime->Send(IEventHandle::New(queueId, edge, new TEvBlobStorage::TEvVBlock(
                     tabletId, 1, target, TInstant::Max(), TWriteSource::Unknown, 0)), edge.NodeId());
                 auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVBlockResult>(edge, false);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);
@@ -183,7 +183,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
                     }
                     return true;
                 };
-                env.Runtime->Send(IEventHandle::Create(targetActor, edge, read.release()), edge.NodeId());
+                env.Runtime->Send(IEventHandle::New(targetActor, edge, read.release()), edge.NodeId());
                 const auto tail = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVSyncResult>(edge, false);
                 env.Runtime->FilterFunction = {};
                 UNIT_ASSERT(!acked);
@@ -330,7 +330,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             UNIT_ASSERT_VALUES_EQUAL(freshData->Val(), emptyFreshBytes + (initialBlobs + 1) * bytes.size());
 
             const TActorId compactor = env.Runtime->AllocateEdgeActor(targetActor.NodeId());
-            env.Runtime->Send(IEventHandle::Create(targetActor, compactor,
+            env.Runtime->Send(IEventHandle::New(targetActor, compactor,
                 TEvCompactVDisk::Create(EHullDbType::LogoBlobs, TEvCompactVDisk::EMode::FRESH_ONLY)), compactor.NodeId());
             UNIT_ASSERT_C(env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(compactor, true,
                 env.Now() + TDuration::Minutes(1)), "Fresh compaction did not finish");
@@ -520,7 +520,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
                 }
                 const TActorId edge = Env->Runtime->AllocateEdgeActor(actorId.NodeId());
                 Env->Runtime->WrapInActorContext(edge, [&]{
-                    TActivationContext::Send(IEventHandle::Create(
+                    TActivationContext::Send(IEventHandle::New(
                             actorId, edge, new TEvBlobStorage::TEvVBaldSyncLog(vdiskId, true)));
                 });
                 Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvVBaldSyncLogResult>(edge, false);
@@ -547,7 +547,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
                             auto ev = TEvBlobStorage::TEvVGet::CreateExtremeIndexQuery(vdiskId, TInstant::Max(),
                                     NKikimrBlobStorage::EGetHandleClass::FastRead);
                             ev->AddExtremeQuery(blob, 0, 0);
-                            Env->Runtime->Send(IEventHandle::Create(queueId, Edge, ev.release()), Edge.NodeId());
+                            Env->Runtime->Send(IEventHandle::New(queueId, Edge, ev.release()), Edge.NodeId());
                             auto res = Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(Edge, false, TInstant::Max());
                             auto record = res->Get()->Record;
                             UNIT_ASSERT_VALUES_EQUAL_C(record.GetStatus(), NKikimrProto::OK, record.GetErrorReason());
@@ -1001,14 +1001,14 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         };
         ui64 initialBoundary = generationStartLsn(*info);
         // Leave a partially assembled response waiting for the phantom-flag snapshot.
-        env.Runtime->Send(IEventHandle::Create(target, edge,
+        env.Runtime->Send(IEventHandle::New(target, edge,
             new TEvBlobStorage::TEvVBlock(1, 1, targetVDisk, TInstant::Max())), edge.NodeId());
         auto blockResult = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVBlockResult>(edge, false);
         UNIT_ASSERT_VALUES_EQUAL(blockResult->Get()->Record.GetStatus(), NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(generationStartLsn(*info), initialBoundary);
         constexpr ui64 requestCookie = 42;
         auto sendFullSync = [&](const TSyncState& syncState) {
-            env.Runtime->Send(IEventHandle::Create(target, edge, new TEvBlobStorage::TEvVSyncFull(syncState,
+            env.Runtime->Send(IEventHandle::New(target, edge, new TEvBlobStorage::TEvVSyncFull(syncState,
                 info->GetVDiskId(0), targetVDisk, 0, NKikimrBlobStorage::LogoBlobs, {}, 0, TKeyBarrier::First(),
                 NKikimrBlobStorage::EFullSyncProtocol::UnorderedData), 0, requestCookie), edge.NodeId());
         };
@@ -1046,7 +1046,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         dynamic.ServiceIdForOrderNumber = info->GetDynamicInfo().ServiceIdForOrderNumber;
         const auto updated = MakeIntrusive<TBlobStorageGroupInfo>(info->PickTopology(), std::move(dynamic),
             TString(), Nothing(), info->GetDeviceType());
-        env.Runtime->Send(IEventHandle::Create(target, {},
+        env.Runtime->Send(IEventHandle::New(target, {},
             NActors::NewEvent<TEvVGenerationChange>(updated->GetVDiskId(1), updated)), target.NodeId());
         env.Sim(TDuration::Seconds(30));
         UNIT_ASSERT(!env.Runtime->GetActor(session));
@@ -1102,7 +1102,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         ctx.Env->StopNode(returningNode);
         writeBlobs(1000);
         const TActorId edge = ctx.Env->Runtime->AllocateEdgeActor(source.NodeId());
-        ctx.Env->Runtime->Send(IEventHandle::Create(source, edge,
+        ctx.Env->Runtime->Send(IEventHandle::New(source, edge,
             new TEvBlobStorage::TEvVBaldSyncLog(sourceVDisk, false)), source.NodeId());
         ctx.Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvVBaldSyncLogResult>(edge);
 
@@ -1370,7 +1370,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         }
 
         void StopJob() {
-            Env.Runtime->Send(IEventHandle::Create(Job, {}, new TEvents::TEvPoisonPill), Job.NodeId());
+            Env.Runtime->Send(IEventHandle::New(Job, {}, new TEvents::TEvPoisonPill), Job.NodeId());
         }
 
         void CheckReleased(TActorId worker, ERequesterStop stop) {
@@ -1821,7 +1821,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         UNIT_ASSERT_VALUES_EQUAL(submitted.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(submitted.front(), expected.front());
         // Reject the first write. The remaining records in this fragment must never reach Hull.
-        t.Env.Runtime->Send(IEventHandle::Create(cutter, firstWrite->Recipient,
+        t.Env.Runtime->Send(IEventHandle::New(cutter, firstWrite->Recipient,
                 NActors::NewEvent<TEvLocalSyncDataResult>(NKikimrProto::OUT_OF_SPACE, t.Env.Runtime->GetClock(), nullptr, nullptr)),
                 t.Job.NodeId());
         t.Env.Sim(TDuration::Seconds(1));
@@ -1896,7 +1896,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
 
         // Cutting older LocalSyncData cannot lose the cursor recorded in this subsequent entry point.
         auto edge = t.Env.Runtime->AllocateEdgeActor(t.Job.NodeId());
-        t.Env.Runtime->Send(IEventHandle::Create(committer, edge, NActors::NewEvent<TEvSyncerCommit>()), t.Job.NodeId());
+        t.Env.Runtime->Send(IEventHandle::New(committer, edge, NActors::NewEvent<TEvSyncerCommit>()), t.Job.NodeId());
         auto log = t.Take(t.Job.NodeId(), "Syncer starting point", [&](IEventHandle& ev) {
             return ev.GetTypeRewrite() == NPDisk::TEvLog::EventType && ev.Sender == committer &&
                     ev.Get<NPDisk::TEvLog>()->Signature.GetUnmasked() == TLogSignature::SignatureSyncerState;
@@ -2153,7 +2153,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
             req->Record.ClearSupportsReadAfter();
             req->Record.SetSessionAction(action);
             req->Record.SetCookie(cookie);
-            t.Env.Runtime->Send(IEventHandle::Create(to, replacement, req.release()), replacement.NodeId());
+            t.Env.Runtime->Send(IEventHandle::New(to, replacement, req.release()), replacement.NodeId());
         };
         auto reply = [&] {
             auto res = t.Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVSyncFullResult>(replacement, false,
@@ -2815,7 +2815,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
                 const TVDiskID vdiskId = GroupInfo->GetVDiskId(orderNumber);
                 const TActorId sender = Env->Runtime->AllocateEdgeActor(actorId.NodeId(), __FILE__, __LINE__);
                 Env->Runtime->WrapInActorContext(sender, [&] {
-                    TActivationContext::Send(IEventHandle::Create(
+                    TActivationContext::Send(IEventHandle::New(
                         actorId, sender, new TEvBlobStorage::TEvVBaldSyncLog(vdiskId, true)));
                 });
                 auto result = Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvVBaldSyncLogResult>(
@@ -2908,7 +2908,7 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
                         for (const TLogoBlobID& id : deleted) {
                             query->AddExtremeQuery(id, 0, 0);
                         }
-                        Env->Runtime->Send(IEventHandle::Create(queueId, sender, query.release()), sender.NodeId());
+                        Env->Runtime->Send(IEventHandle::New(queueId, sender, query.release()), sender.NodeId());
                         auto result = Env->WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(
                             sender, false, TInstant::Max());
                         UNIT_ASSERT_C(result, Context("no VGet response"));

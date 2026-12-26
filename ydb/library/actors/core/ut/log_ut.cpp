@@ -1,11 +1,13 @@
 #include "log.h"
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <util/string/cast.h>
 
 #include <ydb/library/actors/struct_log/create_message.h>
 #include <ydb/library/actors/struct_log/log_sink.h>
 #include <ydb/library/actors/struct_log/structured_message.h>
 
+#include <ydb/library/actors/core/event_bundle.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 
@@ -138,32 +140,32 @@ namespace {
             if (logEvent->StructuredMessage.Defined()) {
                 structuredMessage = logEvent->StructuredMessage.GetRef();
             }
-            Runtime.Send(new IEventHandle{LoggerActor, {},
-                new TEvLog(
+            Runtime.Send(IEventHandle::New(LoggerActor, {},
+                NActors::NewEvent<TEvLog>(
                     static_cast<EPriority>(logEvent->Level.ToPrio()),
                     logEvent->Component,
                     logEvent->FileName,
                     logEvent->LineNumber,
                     logEvent->Line,
                     std::move(structuredMessage),
-                    ts)},
+                    ts)),
                 senderNodeIndex, viaActorSystem);
         }
 
         void WriteLog() {
-            Runtime.Send(new IEventHandle{LoggerActor, {}, new TEvLog(TInstant::Zero(), TLevel{EPrio::Emerg}, 0, "foo")});
+            Runtime.Send(IEventHandle::New(LoggerActor, {}, NActors::NewEvent<TEvLog>(TInstant::Zero(), TLevel{EPrio::Emerg}, 0, "foo")));
         }
 
         void WriteLog(TInstant ts, EPrio prio = EPrio::Emerg, TString msg = "foo") {
-            Runtime.Send(new IEventHandle{LoggerActor, {}, new TEvLog(ts, TLevel{prio}, 0, msg)});
+            Runtime.Send(IEventHandle::New(LoggerActor, {}, NActors::NewEvent<TEvLog>(ts, TLevel{prio}, 0, msg)));
         }
 
         void FlushLogBuffer() {
-            Runtime.Send(new IEventHandle{LoggerActor, {}, new TFlushLogBuffer()});
+            Runtime.Send(IEventHandle::New(LoggerActor, {}, NActors::NewEvent<TFlushLogBuffer>()));
         }
 
         void Wakeup() {
-            Runtime.Send(IEventHandle::Create(LoggerActor, {}, NActors::NewEvent<TEvents::TEvWakeup>()));
+            Runtime.Send(IEventHandle::New(LoggerActor, {}, NActors::NewEvent<TEvents::TEvWakeup>()));
         }
 
         void StartAccumulateMessages(TSettings::ELogFormat format, bool emulateBackendError = false) {
@@ -349,6 +351,33 @@ Y_UNIT_TEST_SUITE(TLoggerActorTest) {
         return messages.size();
     }
 
+    Y_UNIT_TEST(LogBufferChargesDetachedEnvelopeUntilPop) {
+        TLoggerCounters counters(MakeIntrusive<TDynamicCounters>());
+        const TString line = "short";
+        const size_t plain = sizeof(TEvLog) + line.size();
+        const size_t bundled = plain + NEventBundle::PayloadOffset(alignof(TEvLog));
+        auto settings = BufferSettings(bundled - 1);
+        TLogBuffer buffer(counters, *settings);
+        auto enqueue = [&] {
+            auto event = MakeBundled<TEvLog>({.Recipient = {}}, EPriority::PRI_DEBUG, 0, line);
+            auto payload = event->Release<TEvLog>();
+            event.reset();
+            buffer.AddLog(payload.Release());
+        };
+        enqueue();
+        UNIT_ASSERT(buffer.IsEmpty());
+        UNIT_ASSERT_VALUES_EQUAL(buffer.GetIgnoredCount(), 1);
+        settings->BufferSizeLimitBytes = bundled;
+        enqueue();
+        UNIT_ASSERT(!buffer.IsEmpty());
+        delete buffer.Pop();
+        settings->BufferSizeLimitBytes = plain;
+        buffer.AddLog(new TEvLog(EPriority::PRI_DEBUG, 0, line));
+        UNIT_ASSERT(!buffer.IsEmpty());
+        delete buffer.Pop();
+        UNIT_ASSERT_VALUES_EQUAL(buffer.GetIgnoredCount(), 1);
+    }
+
     Y_UNIT_TEST(ShouldUseLogBufferWhenOverloaded) {
         TFixture test{BufferSettings(1024 * 1024 * 300)};
         const auto LOG_COUNT = 100;
@@ -365,6 +394,13 @@ Y_UNIT_TEST_SUITE(TLoggerActorTest) {
         UNIT_ASSERT(outputLogSize < LOG_COUNT);
     }
 }
+
+// Record the expansion line of each logging macro alongside the call.
+#define LOG_AND_GET_LINE(...)        \
+    [&] {                            \
+        __VA_ARGS__;                 \
+        return ToString(__LINE__);   \
+    }()
 
 Y_UNIT_TEST_SUITE(TWriteJsonValuesInMessageLogTest) {
 
@@ -394,76 +430,76 @@ Y_UNIT_TEST_SUITE(TWriteJsonValuesInMessageLogTest) {
         TFixture env{NoBufferSettings()};
         env.StartAccumulateMessages(TSettings::ELogFormat::JSON_FORMAT);
 
-        YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message");
-        YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message with data", {"value", 1});
+        const auto simpleLine = LOG_AND_GET_LINE(YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message"));
+        const auto dataLine = LOG_AND_GET_LINE(YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message with data", {"value", 1}));
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"DEBUG","npriority":7,"component":"FAKE","tag":"KIKIMR",)"
-                         R"-("revision":-1,"location":"log_ut.cpp:397","message":"Test message ()"})-");
+                         R"-("revision":-1,"location":"log_ut.cpp:)-" + simpleLine + R"-(","message":"Test message ()"})-");
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"DEBUG","npriority":7,"component":"FAKE","tag":"KIKIMR",)"
-                         R"-("revision":-1,"location":"log_ut.cpp:398","message":"Test message with data (value=1)"})-");
+                         R"-("revision":-1,"location":"log_ut.cpp:)-" + dataLine + R"-(","message":"Test message with data (value=1)"})-");
     }
 
     Y_UNIT_TEST(WritePriority) {
         TFixture env{NoBufferSettings()};
         env.StartAccumulateMessages(TSettings::ELogFormat::JSON_FORMAT);
 
-        YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message");
-        YDB_LOG_ALERT_CTX_COMP(env, 1, "Test message");
-        YDB_LOG_CRIT_CTX_COMP(env, 1, "Test message");
-        YDB_LOG_ERROR_CTX_COMP(env, 1, "Test message");
-        YDB_LOG_WARN_CTX_COMP(env, 1, "Test message");
-        YDB_LOG_NOTICE_CTX_COMP(env, 1, "Test message");
-        YDB_LOG_INFO_CTX_COMP(env, 1, "Test message");
-        YDB_LOG_DEBUG_CTX_COMP(env, 1, "Test message");
-        YDB_LOG_TRACE_CTX_COMP(env, 1, "Test message");
+        const auto emergLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message"));
+        const auto alertLine = LOG_AND_GET_LINE(YDB_LOG_ALERT_CTX_COMP(env, 1, "Test message"));
+        const auto critLine = LOG_AND_GET_LINE(YDB_LOG_CRIT_CTX_COMP(env, 1, "Test message"));
+        const auto errorLine = LOG_AND_GET_LINE(YDB_LOG_ERROR_CTX_COMP(env, 1, "Test message"));
+        const auto warnLine = LOG_AND_GET_LINE(YDB_LOG_WARN_CTX_COMP(env, 1, "Test message"));
+        const auto noticeLine = LOG_AND_GET_LINE(YDB_LOG_NOTICE_CTX_COMP(env, 1, "Test message"));
+        const auto infoLine = LOG_AND_GET_LINE(YDB_LOG_INFO_CTX_COMP(env, 1, "Test message"));
+        const auto debugLine = LOG_AND_GET_LINE(YDB_LOG_DEBUG_CTX_COMP(env, 1, "Test message"));
+        const auto traceLine = LOG_AND_GET_LINE(YDB_LOG_TRACE_CTX_COMP(env, 1, "Test message"));
 
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR",)"
-                         R"-("revision":-1,"location":"log_ut.cpp:411","message":"Test message ()"})-");
+                         R"-("revision":-1,"location":"log_ut.cpp:)-" + emergLine + R"-(","message":"Test message ()"})-");
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"ALERT","npriority":1,"component":"FAKE","tag":"KIKIMR",)"
-                         R"-("revision":-1,"location":"log_ut.cpp:412","message":"Test message ()"})-");
+                         R"-("revision":-1,"location":"log_ut.cpp:)-" + alertLine + R"-(","message":"Test message ()"})-");
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"CRIT","npriority":2,"component":"FAKE","tag":"KIKIMR",)"
-                         R"-("revision":-1,"location":"log_ut.cpp:413","message":"Test message ()"})-");
+                         R"-("revision":-1,"location":"log_ut.cpp:)-" + critLine + R"-(","message":"Test message ()"})-");
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"ERROR","npriority":3,"component":"FAKE","tag":"KIKIMR",)"
-                         R"-("revision":-1,"location":"log_ut.cpp:414","message":"Test message ()"})-");
+                         R"-("revision":-1,"location":"log_ut.cpp:)-" + errorLine + R"-(","message":"Test message ()"})-");
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"WARN","npriority":4,"component":"FAKE","tag":"KIKIMR",)"
-                         R"-("revision":-1,"location":"log_ut.cpp:415","message":"Test message ()"})-");
+                         R"-("revision":-1,"location":"log_ut.cpp:)-" + warnLine + R"-(","message":"Test message ()"})-");
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"NOTICE","npriority":5,"component":"FAKE","tag":"KIKIMR",)"
-                         R"-("revision":-1,"location":"log_ut.cpp:416","message":"Test message ()"})-");
+                         R"-("revision":-1,"location":"log_ut.cpp:)-" + noticeLine + R"-(","message":"Test message ()"})-");
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"INFO","npriority":6,"component":"FAKE","tag":"KIKIMR",)"
-                         R"-("revision":-1,"location":"log_ut.cpp:417","message":"Test message ()"})-");
+                         R"-("revision":-1,"location":"log_ut.cpp:)-" + infoLine + R"-(","message":"Test message ()"})-");
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"DEBUG","npriority":7,"component":"FAKE","tag":"KIKIMR",)"
-                         R"-("revision":-1,"location":"log_ut.cpp:418","message":"Test message ()"})-");
+                         R"-("revision":-1,"location":"log_ut.cpp:)-" + debugLine + R"-(","message":"Test message ()"})-");
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"TRACE","npriority":8,"component":"FAKE","tag":"KIKIMR",)"
-                         R"-("revision":-1,"location":"log_ut.cpp:419","message":"Test message ()"})-");
+                         R"-("revision":-1,"location":"log_ut.cpp:)-" + traceLine + R"-(","message":"Test message ()"})-");
     }
 
     Y_UNIT_TEST(WriteComponent) {
         TFixture env{NoBufferSettings()};
         env.StartAccumulateMessages(TSettings::ELogFormat::JSON_FORMAT);
 
-        YDB_LOG_EMERG_CTX_COMP(env, 1000, "Test message");
-        YDB_LOG_EMERG_CTX_COMP(env, 1001, "Test message");
-        YDB_LOG_EMERG_CTX_COMP(env, 1002, "Test message");
+        const auto firstLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1000, "Test message"));
+        const auto secondLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1001, "Test message"));
+        const auto thirdLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1002, "Test message"));
 
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"","cluster":"",)"
                          R"("database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"A","tag":"KIKIMR","revision":-1,)"
-                         R"-("location":"log_ut.cpp:454","message":"Test message ()"})-");
+                         R"-("location":"log_ut.cpp:)-" + firstLine + R"-(","message":"Test message ()"})-");
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"","cluster":"",)"
                          R"("database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"B","tag":"KIKIMR","revision":-1,)"
-                         R"-("location":"log_ut.cpp:455","message":"Test message ()"})-");
+                         R"-("location":"log_ut.cpp:)-" + secondLine + R"-(","message":"Test message ()"})-");
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"","cluster":"",)"
                          R"("database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"C","tag":"KIKIMR","revision":-1,)"
-                         R"-("location":"log_ut.cpp:456","message":"Test message ()"})-");
+                         R"-("location":"log_ut.cpp:)-" + thirdLine + R"-(","message":"Test message ()"})-");
     }
 
     Y_UNIT_TEST(WriteWithoutComponent) {
@@ -471,26 +507,26 @@ Y_UNIT_TEST_SUITE(TWriteJsonValuesInMessageLogTest) {
         env.StartAccumulateMessages(TSettings::ELogFormat::JSON_FORMAT);
 
 #define YDB_LOG_THIS_FILE_COMPONENT 1000
-        YDB_LOG_EMERG_CTX(env, "Test message");
+        const auto firstLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX(env, "Test message"));
 #undef YDB_LOG_THIS_FILE_COMPONENT
 
 #define YDB_LOG_THIS_FILE_COMPONENT 1001
-        YDB_LOG_EMERG_CTX(env, "Test message");
+        const auto secondLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX(env, "Test message"));
 #undef YDB_LOG_THIS_FILE_COMPONENT
 
 #define YDB_LOG_THIS_FILE_COMPONENT 1002
-        YDB_LOG_EMERG_CTX(env, "Test message");
+        const auto thirdLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX(env, "Test message"));
 #undef YDB_LOG_THIS_FILE_COMPONENT
 
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"A","tag":"KIKIMR","revision":-1,)"
-                         R"-("location":"log_ut.cpp:474","message":"Test message ()"})-");
+                         R"-("location":"log_ut.cpp:)-" + firstLine + R"-(","message":"Test message ()"})-");
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"B","tag":"KIKIMR","revision":-1,)"
-                         R"-("location":"log_ut.cpp:478","message":"Test message ()"})-");
+                         R"-("location":"log_ut.cpp:)-" + secondLine + R"-(","message":"Test message ()"})-");
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"C","tag":"KIKIMR","revision":-1,)"
-                         R"-("location":"log_ut.cpp:482","message":"Test message ()"})-");
+                         R"-("location":"log_ut.cpp:)-" + thirdLine + R"-(","message":"Test message ()"})-");
     }
 
     Y_UNIT_TEST(WriteWithContext) {
@@ -502,94 +538,94 @@ Y_UNIT_TEST_SUITE(TWriteJsonValuesInMessageLogTest) {
         {
             TLogStack::TLogGuard g;
             YDB_LOG_UPDATE_CONTEXT({"context", 1});
-            YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message");
-            YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message", {"value", 100});
+            const auto contextLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message"));
+            const auto contextDataLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message", {"value", 100}));
 
             env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                              R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR","revision":-1,)"
-                             R"-("location":"log_ut.cpp:505","message":"Test message (context=1)"})-");
+                             R"-("location":"log_ut.cpp:)-" + contextLine + R"-(","message":"Test message (context=1)"})-");
             env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                              R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR","revision":-1,)"
-                             R"-("location":"log_ut.cpp:506","message":"Test message (context=1 value=100)"})-");
+                             R"-("location":"log_ut.cpp:)-" + contextDataLine + R"-(","message":"Test message (context=1 value=100)"})-");
         }
 
         {
             TLogStack::TLogGuard g;
             YDB_LOG_UPDATE_CONTEXT({"context", 2});
-            YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message");
-            YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message", {"value", 100});
+            const auto contextLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message"));
+            const auto contextDataLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message", {"value", 100}));
 
             env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                              R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR","revision":-1,)"
-                             R"-("location":"log_ut.cpp:519","message":"Test message (context=2)"})-");
+                             R"-("location":"log_ut.cpp:)-" + contextLine + R"-(","message":"Test message (context=2)"})-");
             env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                              R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR","revision":-1,)"
-                             R"-("location":"log_ut.cpp:520","message":"Test message (context=2 value=100)"})-");
+                             R"-("location":"log_ut.cpp:)-" + contextDataLine + R"-(","message":"Test message (context=2 value=100)"})-");
             {
                 TLogStack::TLogGuard g2;
                 YDB_LOG_UPDATE_CONTEXT({"context", 3}, {"subcontext", 4});
-                YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message");
-                YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message", {"value", 100});
+                const auto nestedLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message"));
+                const auto nestedDataLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message", {"value", 100}));
 
                 env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                                  R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR","revision":-1,)"
-                                 R"-("location":"log_ut.cpp:531","message":"Test message (context=3 subcontext=4)"})-");
+                                 R"-("location":"log_ut.cpp:)-" + nestedLine + R"-(","message":"Test message (context=3 subcontext=4)"})-");
                 env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                                  R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR","revision":-1,)"
-                                 R"-("location":"log_ut.cpp:532","message":"Test message (context=3 subcontext=4 value=100)"})-");
+                                 R"-("location":"log_ut.cpp:)-" + nestedDataLine + R"-(","message":"Test message (context=3 subcontext=4 value=100)"})-");
             }
 
-            YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message");
-            YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message", {"value", 100});
+            const auto restoredLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message"));
+            const auto restoredDataLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message", {"value", 100}));
 
             env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                              R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR","revision":-1,)"
-                             R"-("location":"log_ut.cpp:542","message":"Test message (context=2)"})-");
+                             R"-("location":"log_ut.cpp:)-" + restoredLine + R"-(","message":"Test message (context=2)"})-");
             env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                              R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR","revision":-1,)"
-                             R"-("location":"log_ut.cpp:543","message":"Test message (context=2 value=100)"})-");
+                             R"-("location":"log_ut.cpp:)-" + restoredDataLine + R"-(","message":"Test message (context=2 value=100)"})-");
         }
 
-        YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message");
-        YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message", {"value", 100});
+        const auto plainLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message"));
+        const auto plainDataLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message", {"value", 100}));
 
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR","revision":-1,)"
-                         R"-("location":"log_ut.cpp:553","message":"Test message ()"})-");
+                         R"-("location":"log_ut.cpp:)-" + plainLine + R"-(","message":"Test message ()"})-");
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR","revision":-1,)"
-                         R"-("location":"log_ut.cpp:554","message":"Test message (value=100)"})-");
+                         R"-("location":"log_ut.cpp:)-" + plainDataLine + R"-(","message":"Test message (value=100)"})-");
     }
 
     Y_UNIT_TEST(WriteJson) {
         TFixture env{NoBufferSettings()};
         env.StartAccumulateMessages(TSettings::ELogFormat::JSON_FORMAT);
 
-        YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message with json");
-        YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message with json", {"value1", 1});
-        YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message with json", {"value1", 1}, {"value2", 2});
-        YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message with json", {"value1", 1}, {"value2", 2}, {"value3", 3});
-        YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message with json", {"component", "MY"});
+        const auto emptyLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message with json"));
+        const auto oneLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message with json", {"value1", 1}));
+        const auto twoLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message with json", {"value1", 1}, {"value2", 2}));
+        const auto threeLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message with json", {"value1", 1}, {"value2", 2}, {"value3", 3}));
+        const auto componentLine = LOG_AND_GET_LINE(YDB_LOG_EMERG_CTX_COMP(env, 1, "Test message with json", {"component", "MY"}));
 
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
             R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR","revision":-1,)"
-            R"-("location":"log_ut.cpp:568","message":"Test message with json ()"})-");
+            R"-("location":"log_ut.cpp:)-" + emptyLine + R"-(","message":"Test message with json ()"})-");
 
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
             R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR","revision":-1,)"
-            R"-("location":"log_ut.cpp:569","message":"Test message with json (value1=1)"})-");
+            R"-("location":"log_ut.cpp:)-" + oneLine + R"-(","message":"Test message with json (value1=1)"})-");
 
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
             R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR","revision":-1,)"
-            R"-("location":"log_ut.cpp:570","message":"Test message with json (value1=1 value2=2)"})-");
+            R"-("location":"log_ut.cpp:)-" + twoLine + R"-(","message":"Test message with json (value1=1 value2=2)"})-");
 
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
             R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR","revision":-1,)"
-            R"-("location":"log_ut.cpp:571","message":"Test message with json (value1=1 value2=2 value3=3)"})-");
+            R"-("location":"log_ut.cpp:)-" + threeLine + R"-(","message":"Test message with json (value1=1 value2=2 value3=3)"})-");
 
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
             R"("cluster":"","database":"static","node_id":0,"priority":"EMERG","npriority":0,"component":"FAKE","tag":"KIKIMR","revision":-1,)"
-            R"-("location":"log_ut.cpp:572","message":"Test message with json (component=MY)"})-");
+            R"-("location":"log_ut.cpp:)-" + componentLine + R"-(","message":"Test message with json (component=MY)"})-");
     }
 }
 
@@ -697,17 +733,17 @@ Y_UNIT_TEST_SUITE(TWriteTextLogTest) {
         TFixture env{NoBufferSettings()};
         env.StartAccumulateMessages(TSettings::ELogFormat::PLAIN_FULL_FORMAT);
 
-        YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message");
-        YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message with data", {"value", 1});
-        YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message with data", {"value", 1}, {"value2", 2});
-        YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message with data", {"value", "text"});
-        YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message with data", {"value", "text\nnew\nline"}, {"value2", 2});
+        const auto simpleLine = LOG_AND_GET_LINE(YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message"));
+        const auto oneLine = LOG_AND_GET_LINE(YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message with data", {"value", 1}));
+        const auto twoLine = LOG_AND_GET_LINE(YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message with data", {"value", 1}, {"value2", 2}));
+        const auto textLine = LOG_AND_GET_LINE(YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message with data", {"value", "text"}));
+        const auto multilineLine = LOG_AND_GET_LINE(YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message with data", {"value", "text\nnew\nline"}, {"value2", 2}));
 
-        env.FetchMessage("1970-01-01T23:59:50.000000Z :FAKE DEBUG: log_ut.cpp:700: Test message ");
-        env.FetchMessage("1970-01-01T23:59:50.000000Z :FAKE DEBUG: log_ut.cpp:701: Test message with data value=1");
-        env.FetchMessage("1970-01-01T23:59:50.000000Z :FAKE DEBUG: log_ut.cpp:702: Test message with data value=1 value2=2");
-        env.FetchMessage("1970-01-01T23:59:50.000000Z :FAKE DEBUG: log_ut.cpp:703: Test message with data value=text");
-        env.FetchMessage("1970-01-01T23:59:50.000000Z :FAKE DEBUG: log_ut.cpp:704: Test message with data value=\"text\\nnew\\nline\" value2=2");
+        env.FetchMessage("1970-01-01T23:59:50.000000Z :FAKE DEBUG: log_ut.cpp:" + simpleLine + ": Test message ");
+        env.FetchMessage("1970-01-01T23:59:50.000000Z :FAKE DEBUG: log_ut.cpp:" + oneLine + ": Test message with data value=1");
+        env.FetchMessage("1970-01-01T23:59:50.000000Z :FAKE DEBUG: log_ut.cpp:" + twoLine + ": Test message with data value=1 value2=2");
+        env.FetchMessage("1970-01-01T23:59:50.000000Z :FAKE DEBUG: log_ut.cpp:" + textLine + ": Test message with data value=text");
+        env.FetchMessage("1970-01-01T23:59:50.000000Z :FAKE DEBUG: log_ut.cpp:" + multilineLine + ": Test message with data value=\"text\\nnew\\nline\" value2=2");
     }
 }
 
@@ -829,14 +865,14 @@ Y_UNIT_TEST_SUITE(TWriteJsonValuesInJsonLogTest) {
         env.Settings->EnableStructuredLogInJson = true;
         env.StartAccumulateMessages(TSettings::ELogFormat::JSON_FORMAT);
 
-        YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message");
-        YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message with data", {"value", "1"});
+        const auto simpleLine = LOG_AND_GET_LINE(YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message"));
+        const auto dataLine = LOG_AND_GET_LINE(YDB_LOG_CTX_COMP(env, PRI_DEBUG, 1, "Test message with data", {"value", "1"}));
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"DEBUG","npriority":7,"component":"FAKE","tag":"KIKIMR",)"
-                         R"("revision":-1,"location":"log_ut.cpp:832","message":"Test message"})");
+                         R"("revision":-1,"location":"log_ut.cpp:)" + simpleLine + R"(","message":"Test message"})");
         env.FetchMessage(R"({"@timestamp":"1970-01-01T23:59:50.000000Z","@log_type":"debug","microseconds":86390000000,"host":"",)"
                          R"("cluster":"","database":"static","node_id":0,"priority":"DEBUG","npriority":7,"component":"FAKE","tag":"KIKIMR",)"
-                         R"("revision":-1,"location":"log_ut.cpp:833","message":"Test message with data","value":"1"})");
+                         R"("revision":-1,"location":"log_ut.cpp:)" + dataLine + R"(","message":"Test message with data","value":"1"})");
     }
 
     Y_UNIT_TEST(WriteMeta) {
@@ -852,6 +888,8 @@ Y_UNIT_TEST_SUITE(TWriteJsonValuesInJsonLogTest) {
         env.FetchMeta({{"meta.value","1"}, {"meta.value2","2"}});
     }
 }
+
+#undef LOG_AND_GET_LINE
 
 Y_UNIT_TEST_SUITE(TWriteLogSink) {
     class TTestLogSink : public NStructuredLog::ILogSink {
@@ -1024,8 +1062,8 @@ Y_UNIT_TEST_SUITE(TLoggingRuntimeSettingsTest) {
         env.StartAccumulateMessages(TSettings::PLAIN_SHORT_FORMAT);
         const auto edge = env.Runtime.AllocateEdgeActor();
         auto change = [&](EPriority priority, EComponent component, int code, const TString& explanation) {
-            env.Runtime.Send(new IEventHandle(env.LoggerActor, edge,
-                new TLogComponentLevelRequest(priority, component)));
+            env.Runtime.Send(IEventHandle::New(env.LoggerActor, edge,
+                NActors::NewEvent<TLogComponentLevelRequest>(priority, component)));
             auto response = env.Runtime.GrabEdgeEvent<TLogComponentLevelResponse>(edge, TDuration::Seconds(5));
             UNIT_ASSERT(response);
             UNIT_ASSERT_VALUES_EQUAL(response->Get()->GetCode(), code);

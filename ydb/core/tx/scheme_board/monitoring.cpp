@@ -1535,7 +1535,7 @@ class TMonitoring: public TActorBootstrapped<TMonitoring> {
 
         void Bootstrap() {
             this->Send(RequestFrom, MakeRequest(), IEventHandle::FlagTrackDelivery);
-            this->Become(&TDerived::StateWork, TDuration::Seconds(10), new TEvents::TEvWakeup());
+            this->Become(&TDerived::StateWork, TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         STATEFN(StateWork) {

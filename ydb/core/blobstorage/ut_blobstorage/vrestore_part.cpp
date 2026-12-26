@@ -67,7 +67,7 @@ namespace {
                 } else {
                     reply->AddResult(response.Status, FullId);
                 }
-                Env.Runtime->Schedule(response.ReplyDelay, IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(),
+                Env.Runtime->Schedule(response.ReplyDelay, IEventHandle::New(ev->Sender, ev->GetRecipientRewrite(),
                     reply.release(), 0, ev->Cookie), nullptr, ev->Sender.NodeId());
                 return false;
             };
@@ -120,7 +120,7 @@ namespace {
             LogoBlobIDFromLogoBlobID(TLogoBlobID(FullId, partId), request->Record.MutableBlobID());
             request->Record.SetDeadline(deadline.GetValue());
             request->Record.SetIssueKeepFlag(issueKeepFlag);
-            Env.Runtime->Send(IEventHandle::Create(target, edge, request.release()), target.NodeId());
+            Env.Runtime->Send(IEventHandle::New(target, edge, request.release()), target.NodeId());
             const auto result = Env.WaitForEdgeActorEvent<TEvVRestorePartResult>(edge, true,
                 deadline + TDuration::Seconds(1));
             UNIT_ASSERT(result);
@@ -136,9 +136,9 @@ namespace {
                 NKikimrBlobStorage::FastRead, TEvBlobStorage::TEvVGet::EFlags::ShowInternals, {},
                 {TLogoBlobID(FullId, partId)});
             query->SuppressCorruptedBlobRestoration = true;
-            Env.Runtime->Send(IEventHandle::Create(queue, edge, query.release()), edge.NodeId());
+            Env.Runtime->Send(IEventHandle::New(queue, edge, query.release()), edge.NodeId());
             const auto result = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge);
-            Env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, queue, {}, nullptr, 0), queue.NodeId());
+            Env.Runtime->Send(IEventHandle::New(TEvents::TSystem::Poison, 0, queue, {}, nullptr, 0), queue.NodeId());
             const auto& record = result->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(record.ResultSize(), 1);
@@ -233,7 +233,7 @@ Y_UNIT_TEST_SUITE(VRestorePart) {
         auto request = std::make_unique<NGroupSyncer::TEvRunMirror3dcRepair>();
         request->Record.SetGroupId(groupId);
         request->Record.SetGeneration(f.Info->GroupGeneration);
-        f.Env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), edge, request.release()), 1);
+        f.Env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), edge, request.release()), 1);
         auto result = f.Env.WaitForEdgeActorEvent<NGroupSyncer::TEvRunMirror3dcRepairResult>(
             edge, false, f.Env.Runtime->GetClock() + TDuration::Minutes(1));
         UNIT_ASSERT(result);
@@ -296,7 +296,7 @@ Y_UNIT_TEST_SUITE(VRestorePart) {
         for (ui32 nodeId = 7; nodeId <= 9; ++nodeId) {
             env.Runtime->WrapInActorContext(env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__), [&] {
                 for (ui32 peer = 1; peer <= 6; ++peer) {
-                    TActivationContext::Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0,
+                    TActivationContext::Send(IEventHandle::New(TEvInterconnect::EvDisconnect, 0,
                         TActivationContext::InterconnectProxy(peer), {}, nullptr, 0));
                 }
             });
@@ -381,7 +381,7 @@ Y_UNIT_TEST_SUITE(VRestorePart) {
         std::unique_ptr<NGroupSyncer::TEvRunMirror3dcRepair> request = std::make_unique<NGroupSyncer::TEvRunMirror3dcRepair>();
         request->Record.SetGroupId(fixture.Info->GroupID.GetRawId());
         request->Record.SetGeneration(fixture.Info->GroupGeneration);
-        fixture.Env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(node), edge, request.release(), 0, 17), node);
+        fixture.Env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(node), edge, request.release(), 0, 17), node);
         NGroupSyncer::TEvRunMirror3dcRepairResult::TPtr result =
             fixture.Env.WaitForEdgeActorEvent<NGroupSyncer::TEvRunMirror3dcRepairResult>(
                 edge, true, fixture.Env.Runtime->GetClock() + TDuration::Minutes(1));
@@ -398,7 +398,7 @@ Y_UNIT_TEST_SUITE(VRestorePart) {
         std::unique_ptr<NGroupSyncer::TEvRunMirror3dcRepair> request = std::make_unique<NGroupSyncer::TEvRunMirror3dcRepair>();
         request->Record.SetGroupId(fixture.Info->GroupID.GetRawId());
         request->Record.SetGeneration(fixture.Info->GroupGeneration - 1);
-        fixture.Env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), edge, request.release(), 0, 18), 1);
+        fixture.Env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(1), edge, request.release(), 0, 18), 1);
         NGroupSyncer::TEvRunMirror3dcRepairResult::TPtr result =
             fixture.Env.WaitForEdgeActorEvent<NGroupSyncer::TEvRunMirror3dcRepairResult>(edge);
         UNIT_ASSERT_VALUES_EQUAL(result->Cookie, 18);

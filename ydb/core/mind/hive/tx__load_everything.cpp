@@ -1060,10 +1060,10 @@ public:
         Self->UpdateCounterTabletChannelHistorySize();
         Self->MigrationState = NKikimrHive::EMigrationState::MIGRATION_READY;
         SideEffects.Complete(ctx, Self->Requests);
-        ctx.Send(Self->SelfId(), new TEvPrivate::TEvBootTablets());
+        ctx.Send(Self->SelfId(), NActors::NewEvent<TEvPrivate::TEvBootTablets>());
 
         if (!Self->PendingFollowerUpdates.Empty()) {
-            ctx.Send(Self->SelfId(), new TEvPrivate::TEvUpdateFollowers);
+            ctx.Send(Self->SelfId(), NActors::NewEvent<TEvPrivate::TEvUpdateFollowers>());
             Self->ProcessFollowerUpdatesScheduled = true;
         }
 

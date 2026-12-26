@@ -225,7 +225,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
 
                 NYdb::NIssue::TIssues issues;
                 issues.AddIssue("GRpc error: (14): DNS resolution failed: Domain name not found");
-                runtime.Send(IEventHandle::Create(ev->Sender, env.GetYdbProxy(),
+                runtime.Send(IEventHandle::New(ev->Sender, env.GetYdbProxy(),
                     NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(
                         NYdb::TStatus(NYdb::EStatus::TRANSPORT_UNAVAILABLE, std::move(issues)),
                         NYdb::NScheme::TSchemeEntry()),
@@ -409,7 +409,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
 
                 NYdb::NIssue::TIssues issues;
                 issues.AddIssue("GRpc error: (14): DNS resolution failed: C-ares status is not ARES_SUCCESS qtype=AAAA: Domain name not found");
-                runtime.Send(IEventHandle::Create(ev->Sender, env.GetYdbProxy(),
+                runtime.Send(IEventHandle::New(ev->Sender, env.GetYdbProxy(),
                     NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(
                         NYdb::TStatus(NYdb::EStatus::TRANSPORT_UNAVAILABLE, std::move(issues)),
                         NYdb::NScheme::TSchemeEntry()),
@@ -466,7 +466,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
                 runtime.EnableScheduleForActor(ev->Sender);
                 NYdb::NIssue::TIssues issues;
                 issues.AddIssue("Domain name not found");
-                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                runtime.Send(IEventHandle::New(ev->Sender, ev->Recipient,
                     NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(
                         NYdb::TStatus(NYdb::EStatus::TRANSPORT_UNAVAILABLE, std::move(issues)),
                         NYdb::NScheme::TSchemeEntry()), 0, ev->Cookie));
@@ -488,7 +488,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT_C(dropped.IsSuccess(), dropped.GetIssues().ToString());
         const auto requestsAfterDrop = requests;
         const auto edge = runtime.AllocateEdgeActor();
-        runtime.Schedule(IEventHandle::Create(edge, env.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>()), TDuration::Minutes(3));
+        runtime.Schedule(IEventHandle::New(edge, env.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>()), TDuration::Minutes(3));
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Minutes(4)));
         UNIT_ASSERT_VALUES_EQUAL(requests, requestsAfterDrop);
 
@@ -511,7 +511,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
                 ++attempts;
                 NYdb::NIssue::TIssues issues;
                 issues.AddIssue(message);
-                runtime.Send(IEventHandle::Create(ev->Sender, env.GetYdbProxy(),
+                runtime.Send(IEventHandle::New(ev->Sender, env.GetYdbProxy(),
                     NActors::NewEvent<TEvYdbProxy::TEvDescribePathResponse>(
                         NYdb::TStatus(statusCode, std::move(issues)), NYdb::NScheme::TSchemeEntry()),
                     0, ev->Cookie));
@@ -735,7 +735,7 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         const auto actor = runtime.Register(CreateTargetDiscoverer(env.GetSender(), 1, proxy, config));
         const auto success = [] { return NYdb::TStatus(NYdb::EStatus::SUCCESS, NYdb::NIssue::TIssues()); };
         const auto reply = [&](const auto& request, auto* response) {
-            runtime.Send(IEventHandle::Create(actor, proxy, response, 0, request->Cookie));
+            runtime.Send(IEventHandle::New(actor, proxy, response, 0, request->Cookie));
         };
 
         TSchemeEntry root;

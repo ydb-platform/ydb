@@ -732,7 +732,7 @@ namespace {
                             return TTestActorRuntime::EEventAction::PROCESS;
                         }
 
-                        injectResult = THolder(IEventHandle::Create(ev->Recipient, ev->Sender,
+                        injectResult = THolder(IEventHandle::New(ev->Recipient, ev->Sender,
                             NActors::NewEvent<NWrappers::NExternalStorage::TEvUploadPartResponse>(
                                 std::nullopt,
                                 Aws::Utils::Outcome<Aws::S3::Model::UploadPartResult, Aws::S3::S3Error>(
@@ -1572,13 +1572,13 @@ namespace {
             UNIT_ASSERT(Runtime().FindActor(pipe));
 
             if (waitingToRetry) {
-                Runtime().Send(IEventHandle::Create(describer, pipe,
+                Runtime().Send(IEventHandle::New(describer, pipe,
                     NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(tabletId, pipe, NActors::TActorId{})), 0, true);
                 Runtime().WaitFor("failed Kesus pipe closed before retry", [&] { return !Runtime().FindActor(pipe); });
             }
 
             if (timeout) {
-                Runtime().Send(IEventHandle::Create(describer, Runtime().AllocateEdgeActor(),
+                Runtime().Send(IEventHandle::New(describer, Runtime().AllocateEdgeActor(),
                     NActors::NewEvent<TEvPrivate::TEvExportKesusTimeout>()), 0, true);
             } else {
                 TestCancelExport(Runtime(), 102, "/MyRoot", 101);
@@ -1637,7 +1637,7 @@ namespace {
             if (rebootTablet) {
                 RebootTablet(Runtime(), tabletId, Runtime().AllocateEdgeActor());
             } else {
-                Runtime().Send(IEventHandle::Create(describer, oldPipe,
+                Runtime().Send(IEventHandle::New(describer, oldPipe,
                     NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(tabletId, NKikimrProto::ERROR,
                         oldPipe, NActors::TActorId{}, true, false, 0)), 0, true);
             }
@@ -1651,7 +1651,7 @@ namespace {
 
             // A late error from the old attempt must not cancel the current one.
             responses.front()->Get()->Record.MutableError()->SetStatus(Ydb::StatusIds::INTERNAL_ERROR);
-            Runtime().Send(IEventHandle::Create(describer, oldPipe,
+            Runtime().Send(IEventHandle::New(describer, oldPipe,
                 NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(tabletId, oldPipe, NActors::TActorId{})), 0, true);
             responses.Stop().Unblock();
             Env().TestWaitNotification(Runtime(), 101);
@@ -3913,7 +3913,7 @@ partitioning_settings {
                 auto result = NActors::MakeEventUnique<NSharedCache::TEvResult>(msg->PageCollection, NKikimrProto::ERROR, msg->Cookie);
                 std::move(msg->Pages.begin(), msg->Pages.end(), std::back_inserter(result->Pages));
 
-                injectResult = THolder(IEventHandle::Create(ev->Recipient, ev->Sender, result.release(), ev->Flags, ev->Cookie));
+                injectResult = THolder(IEventHandle::New(ev->Recipient, ev->Sender, result.release(), ev->Flags, ev->Cookie));
                 return TTestActorRuntime::EEventAction::DROP;
             }
 
@@ -4412,7 +4412,7 @@ partitioning_settings {
                 }
 
                 case NWrappers::NExternalStorage::EvCompleteMultipartUploadResponse: {
-                    injectResult = THolder(IEventHandle::Create(ev->Recipient, ev->Sender,
+                    injectResult = THolder(IEventHandle::New(ev->Recipient, ev->Sender,
                         NActors::NewEvent<NWrappers::NExternalStorage::TEvCompleteMultipartUploadResponse>(
                             std::nullopt,
                             Aws::Utils::Outcome<Aws::S3::Model::CompleteMultipartUploadResult, Aws::S3::S3Error>(
@@ -4711,7 +4711,7 @@ partitioning_settings {
 
                     Aws::Client::AWSError<Aws::S3::S3Errors> error(Aws::S3::S3Errors::ACCESS_DENIED, false);
                     error.SetResponseCode(Aws::Http::HttpResponseCode::FORBIDDEN);
-                    runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                    runtime.Send(IEventHandle::New(ev->Sender, ev->Recipient,
                         NActors::NewEvent<NWrappers::NExternalStorage::TEvAbortMultipartUploadResponse>(
                             std::nullopt,
                             Aws::Utils::Outcome<Aws::S3::Model::AbortMultipartUploadResult, Aws::S3::S3Error>(std::move(error)))), 0, true);
@@ -4753,7 +4753,7 @@ partitioning_settings {
             .WithUploadId(complete.GetUploadId())
             .WithPartNumber(complete.GetMultipartUpload().GetParts().size() + 1);
         const auto sender = runtime.AllocateEdgeActor();
-        runtime.Send(IEventHandle::Create(delayedComplete->Recipient, sender,
+        runtime.Send(IEventHandle::New(delayedComplete->Recipient, sender,
             NActors::NewEvent<NWrappers::NExternalStorage::TEvUploadPartRequest>(stalePart, "stale-tail")), 0, true);
         auto response = runtime.GrabEdgeEventRethrow<NWrappers::NExternalStorage::TEvUploadPartResponse>(sender);
         UNIT_ASSERT_C(response->Get()->Result.IsSuccess(), response->Get()->Result);
@@ -4853,7 +4853,7 @@ partitioning_settings {
                         Aws::Utils::Outcome<Aws::S3::Model::CompleteMultipartUploadResult, Aws::S3::S3Error>(error)
                     );
                     // Reply to the uploader (the request's sender) on behalf of the storage wrapper.
-                    injectResult = THolder(IEventHandle::Create(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie));
+                    injectResult = THolder(IEventHandle::New(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
 
@@ -6982,7 +6982,7 @@ state: STATE_ENABLED
                     Runtime().EnableScheduleForActor(describer);
                 }
                 lastPipe = ev->Get()->ClientId;
-                Runtime().Send(IEventHandle::Create(describer, ev->Sender,
+                Runtime().Send(IEventHandle::New(describer, ev->Sender,
                     NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(tabletId, NKikimrProto::ERROR,
                         lastPipe, NActors::TActorId{}, true, false, 0)), 0, true);
                 ev.Reset();
@@ -7118,7 +7118,7 @@ state: STATE_ENABLED
             UNIT_ASSERT_VALUES_EQUAL(ev->GetRecipientRewrite(), describer);
             timeoutDelivered = true;
         });
-        Runtime().Send(IEventHandle::Create(describer, Runtime().AllocateEdgeActor(),
+        Runtime().Send(IEventHandle::New(describer, Runtime().AllocateEdgeActor(),
             NActors::NewEvent<TEvPrivate::TEvExportKesusTimeout>()), 0, true);
         Runtime().WaitFor("late timeout addressed to the finished Kesus describer", [&] { return timeoutDelivered; });
         UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
@@ -7170,7 +7170,7 @@ state: STATE_ENABLED
         const auto uploader = results.front()->GetRecipientRewrite();
 
         results.Stop();
-        Runtime().Send(IEventHandle::Create(uploader, Runtime().AllocateEdgeActor(),
+        Runtime().Send(IEventHandle::New(uploader, Runtime().AllocateEdgeActor(),
             NActors::NewEvent<TEvPrivate::TEvKesusResourcesDescribeResult>(false, TVector<Ydb::RateLimiter::Resource>{}, "Unexpected sender")), 0, true);
         results.Unblock();
 

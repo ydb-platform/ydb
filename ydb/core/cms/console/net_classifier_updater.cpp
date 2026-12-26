@@ -71,7 +71,7 @@ public:
 
     void Bootstrap() {
         Become(&TThis::Initing);
-        Send(SelfId(), new TEvents::TEvWakeup);
+        Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
 private:
@@ -156,7 +156,7 @@ private:
         YDB_LOG_DEBUG("NetClassifierUpdater has been initialized");
 
         Become(&TThis::Working);
-        Send(SelfId(), new TEvents::TEvWakeup);
+        Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     STATEFN(Working) {
@@ -233,7 +233,7 @@ private:
 
     void ScheduleNextUpdate() {
         const TDuration interval = TDuration::Seconds(UpdaterConfig().GetNetDataUpdateIntervalSeconds());
-        Schedule(interval, new TEvents::TEvWakeup);
+        Schedule(interval, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void InitializeAgain() {
@@ -244,7 +244,7 @@ private:
         Become(&TThis::Initing);
 
         const TDuration interval = TDuration::Seconds(UpdaterConfig().GetRetryIntervalSeconds());
-        Schedule(interval, new TEvents::TEvWakeup);
+        Schedule(interval, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void HandleWhileWorking(NHttp::TEvHttpProxy::TEvHttpIncomingResponse::TPtr& ev) {

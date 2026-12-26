@@ -41,7 +41,7 @@ class TResourceIdResolver: public TActorBootstrapped<TResourceIdResolver> {
                 {"iteration", Backoff.GetIteration()});
 
             if (IsRetryableError(result, Backoff)) {
-                Schedule(Backoff.Next(), new TEvents::TEvWakeup);
+                Schedule(Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 Reply(false, result.GetIssues().ToOneLineString());
             }
@@ -50,7 +50,7 @@ class TResourceIdResolver: public TActorBootstrapped<TResourceIdResolver> {
 
     template <typename... Args>
     void Reply(Args&&... args) {
-        Send(Parent, new TEvPrivate::TEvResolveResourceIdResult(ReplicationId, std::forward<Args>(args)...));
+        Send(Parent, NActors::NewEvent<TEvPrivate::TEvResolveResourceIdResult>(ReplicationId, std::forward<Args>(args)...));
         PassAway();
     }
 

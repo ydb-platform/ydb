@@ -179,7 +179,7 @@ struct TSchemeShard::TTxDeleteTabletReply : public TSchemeShard::TRwTxBase {
             auto itSubscribers = Self->ShardDeletionSubscribers.find(ShardIdx);
             if (itSubscribers != Self->ShardDeletionSubscribers.end()) {
                 for (const auto& subscriber : itSubscribers->second) {
-                    ctx.Send(subscriber, new TEvPrivate::TEvNotifyShardDeleted(ShardIdx));
+                    ctx.Send(subscriber, NActors::NewEvent<TEvPrivate::TEvNotifyShardDeleted>(ShardIdx));
                 }
                 Self->ShardDeletionSubscribers.erase(itSubscribers);
             }
@@ -225,7 +225,7 @@ void TSchemeShard::Handle(TEvPrivate::TEvSubscribeToShardDeletion::TPtr& ev, con
     }
 
     // This is for tests, so it's kinda ok to reply from handler
-    ctx.Send(ev->Sender, new TEvPrivate::TEvNotifyShardDeleted(shardIdx));
+    ctx.Send(ev->Sender, NActors::NewEvent<TEvPrivate::TEvNotifyShardDeleted>(shardIdx));
 }
 
 }}

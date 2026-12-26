@@ -21,7 +21,7 @@ namespace NKikimr::NReplication::NController {
 
 class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
     void RequestPermission() {
-        Send(Parent, new TEvPrivate::TEvRequestDropStream());
+        Send(Parent, NActors::NewEvent<TEvPrivate::TEvRequestDropStream>());
         Become(&TThis::StateRequestPermission);
     }
 
@@ -286,9 +286,9 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
 
     void Retry() {
         // Give the slot to other removers while the source is unavailable.
-        Send(Parent, new TEvPrivate::TEvCancelDropStream());
+        Send(Parent, NActors::NewEvent<TEvPrivate::TEvCancelDropStream>());
         Become(&TThis::StateRetry);
-        Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
+        Schedule(RetryInterval, NActors::NewEvent<TEvents::TEvWakeup>(ProxyGeneration));
     }
 
     STATEFN(StateRetry) {
@@ -323,7 +323,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
 
     void Cancel() {
         if (CurrentStateFunc() != &TThis::StateRetry) {
-            Send(Parent, new TEvPrivate::TEvCancelDropStream());
+            Send(Parent, NActors::NewEvent<TEvPrivate::TEvCancelDropStream>());
         }
         PassAway();
     }

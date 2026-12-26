@@ -189,7 +189,7 @@ public:
 private:
     void SchedulePing(const TActorContext &ctx, double hpNow) const
     {
-        ctx.Schedule(SendInterval, new TEvPing(hpNow));
+        ctx.Schedule(SendInterval, NActors::NewEvent<TEvPing>(hpNow));
     }
 };
 

@@ -1058,7 +1058,7 @@ value {
                 Aws::Utils::Outcome<Aws::S3::Model::GetObjectResult, Aws::S3::S3Error> outcome(
                     Aws::S3::S3Error(Aws::Client::AWSError<Aws::S3::S3Errors>(
                         Aws::S3::S3Errors::INTERNAL_FAILURE, "InternalError", "injected failure", /*isRetryable=*/true)));
-                ev.Reset(IEventHandle::Create(ev->Recipient, ev->Sender,
+                ev.Reset(IEventHandle::New(ev->Recipient, ev->Sender,
                     NActors::NewEvent<NWrappers::NExternalStorage::TEvGetObjectResponse>(response->Key, interval, outcome),
                     ev->Flags, ev->Cookie));
                 break;
@@ -5094,7 +5094,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             Aws::Utils::Outcome<Aws::S3::Model::GetObjectResult, Aws::S3::S3Error> outcome(
                 Aws::S3::S3Error(Aws::Client::AWSError<Aws::S3::S3Errors>(
                     Aws::S3::S3Errors::INTERNAL_FAILURE, "InternalError", "injected failure", /*isRetryable=*/true)));
-            ev.Reset(IEventHandle::Create(ev->Recipient, ev->Sender,
+            ev.Reset(IEventHandle::New(ev->Recipient, ev->Sender,
                 NActors::NewEvent<NWrappers::NExternalStorage::TEvGetObjectResponse>(response->Key, interval, outcome),
                 ev->Flags, ev->Cookie));
             return TTestActorRuntime::EEventAction::PROCESS;
@@ -5125,7 +5125,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             failed = true;
             runtime.EnableScheduleForActor(ev->Recipient);
             const ui64 tabletId = ev->Get<TEvDataShard::TEvS3UploadRowsResponse>()->Record.GetTabletID();
-            ev.Reset(IEventHandle::Create(ev->Recipient, ev->Sender,
+            ev.Reset(IEventHandle::New(ev->Recipient, ev->Sender,
                 NActors::NewEvent<TEvDataShard::TEvS3UploadRowsResponse>(tabletId, NKikimrTxDataShard::TError::WRONG_SHARD_STATE),
                 ev->Flags, ev->Cookie));
             return TTestActorRuntime::EEventAction::PROCESS;

@@ -164,7 +164,7 @@ namespace NKikimr::NBlobDepot {
                             {"blobId", id},
                             {"key", key},
                             {"groupId", groupId});
-                        SendToBSProxy(Self->SelfId(), groupId, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
+                        SendToBSProxy(Self->SelfId(), groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                             NKikimrBlobStorage::EGetHandleClass::FastRead, true, true));
                         ++NumGetsIssued;
                     }

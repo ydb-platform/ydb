@@ -39,7 +39,7 @@ public:
         event->TaskId = id;
         ctx.Send(Cms, event.Release());
 
-        Become(&TThis::StateWork, ctx, TDuration::Seconds(10), new TEvents::TEvWakeup());
+        Become(&TThis::StateWork, ctx, TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
 private:

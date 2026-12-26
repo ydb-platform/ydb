@@ -237,7 +237,7 @@ namespace NKikimr {
 
         // implemented in blobstorage_hull.h
         ~TDelayedCompactionDeleterNotifier() {
-            ActorSystem->Send(IEventHandle::Create(Info->GetActorId(), TActorId(), NActors::NewEvent<TEvHullReleaseSnapshot>(Cookie)));
+            ActorSystem->Send(IEventHandle::New(Info->GetActorId(), TActorId(), NActors::NewEvent<TEvHullReleaseSnapshot>(Cookie)));
         }
     };
 

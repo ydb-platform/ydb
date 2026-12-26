@@ -192,7 +192,7 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
 
             const auto lookupEdge = runtime.AllocateEdgeActor();
             auto generation = [&]() {
-                runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), lookupEdge,
+                runtime.Send(IEventHandle::New(MakeStateStorageProxyID(), lookupEdge,
                     NActors::NewEvent<TEvStateStorage::TEvLookup>(controllerId, 0)));
                 auto info = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(lookupEdge);
                 return info && info->Get()->Status == NKikimrProto::OK ? info->Get()->CurrentGeneration : 0;
@@ -317,7 +317,7 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
 
         ui32 Generation() {
             auto& runtime = Env.GetRuntime();
-            runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), LookupEdge, NActors::NewEvent<TEvStateStorage::TEvLookup>(ControllerId, 0)));
+            runtime.Send(IEventHandle::New(MakeStateStorageProxyID(), LookupEdge, NActors::NewEvent<TEvStateStorage::TEvLookup>(ControllerId, 0)));
             const auto ev = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(LookupEdge);
             return ev && ev->Get()->Status == NKikimrProto::OK ? ev->Get()->CurrentGeneration : 0;
         }

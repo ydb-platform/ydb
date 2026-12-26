@@ -97,7 +97,7 @@ private:
             YDB_LOG_INFO_CTX(ctx, "LocalIndexMigrator: TxId cache exhausted, waiting",
                 {"pendingItems", PendingItems.size()},
             );
-            ctx.Schedule(RetryDelay, new TEvents::TEvWakeup());
+            ctx.Schedule(RetryDelay, NActors::NewEvent<TEvents::TEvWakeup>());
             return;
         }
 
@@ -126,7 +126,7 @@ private:
                     {"path", item.WorkingDir},
                     {"retryDelay", delay},
                 );
-                ctx.Schedule(delay, new TEvents::TEvWakeup());
+                ctx.Schedule(delay, NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 YDB_LOG_CRIT_CTX(ctx, "LocalIndexMigrator: failed to split path after max retries, dying",
                     {"schemeshard", SelfTabletId},
@@ -165,7 +165,7 @@ private:
                         {"path", item.WorkingDir},
                         {"retryDelay", delay},
                     );
-                    ctx.Schedule(delay, new TEvents::TEvWakeup());
+                    ctx.Schedule(delay, NActors::NewEvent<TEvents::TEvWakeup>());
                 } else {
                     YDB_LOG_CRIT_CTX(ctx, "LocalIndexMigrator: failed to convert index config after max retries, dying",
                         {"schemeshard", SelfTabletId},
@@ -211,7 +211,7 @@ private:
             PassAway();
         } else {
             // Process next item after current one completes
-            ctx.Schedule(RetryDelay, new TEvents::TEvWakeup());
+            ctx.Schedule(RetryDelay, NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 
@@ -239,7 +239,7 @@ private:
                 );
                 PendingItems.push_back(std::move(AwaitingRequests.at(txId)));
                 AwaitingRequests.erase(txId);
-                ctx.Schedule(delay, new TEvents::TEvWakeup());
+                ctx.Schedule(delay, NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 YDB_LOG_CRIT_CTX(ctx, "LocalIndexMigrator: failed to process item after max retries, dying",
                     {"schemeshard", SelfTabletId},

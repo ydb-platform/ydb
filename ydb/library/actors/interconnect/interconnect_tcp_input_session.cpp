@@ -107,7 +107,7 @@ namespace NActors {
         TMonotonic curTime = TMonotonic::Now();
         auto reply = [notify, channel, curTime](NActors::TActorSystem* as, TEvRdmaIoDone* ioDone) {
             TEvRdmaReadDone* rdmaReadDone = NActors::NewEvent<TEvRdmaReadDone>(std::unique_ptr<TEvRdmaIoDone>(ioDone), curTime, channel);
-                as->Send(IEventHandle::Create(notify, TActorId(), rdmaReadDone));
+                as->Send(IEventHandle::New(notify, TActorId(), rdmaReadDone));
         };
 
         if (!creds.CredsSize()) {
@@ -1732,7 +1732,7 @@ namespace NActors {
             }
         }
 
-        TActivationContext::Send(IEventHandle::Create(ev->Recipient, ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str())));
+        TActivationContext::Send(IEventHandle::New(ev->Recipient, ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str())));
     }
 
 }

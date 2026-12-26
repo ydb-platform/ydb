@@ -92,7 +92,7 @@ class TS3Writer
     void Retry() {
         Delay = Min(Delay * ++Attempt, MaxDelay);
         const TDuration random = TDuration::FromValue(TAppData::RandomProvider->GenRand64() % Delay.MicroSeconds());
-        this->Schedule(Delay + random, new TEvents::TEvWakeup());
+        this->Schedule(Delay + random, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void RetryOrLeave(const Aws::S3::S3Error& error) {

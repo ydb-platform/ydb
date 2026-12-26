@@ -34,7 +34,7 @@ namespace NActors {
             void OnDead(const TActorLivenessCheckTarget& target) override {
                 ++LeakedSubscribersByActivity[static_cast<ui32>(target.Cookie)];
                 // The IC session identifies the subscription by event sender.
-                TActivationContext::Send(IEventHandle::Create(
+                TActivationContext::Send(IEventHandle::New(
                     SubscriptionOwner,
                     target.ActorId,
                     NActors::NewEvent<TEvents::TEvUnsubscribe>()));

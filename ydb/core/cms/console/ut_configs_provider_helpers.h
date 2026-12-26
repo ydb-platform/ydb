@@ -115,12 +115,12 @@ public:
     }
 
     void Send(IEventBase* event) {
-        Runtime.Send(IEventHandle::Create(Provider, Sender, event), 0, true);
+        Runtime.Send(IEventHandle::New(Provider, Sender, event), 0, true);
     }
 
     void Sync() {
         Send(NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateConfigs>(NKikimr::NConsole::TConfigModifications{},
-            TAutoPtr<IEventHandle>(IEventHandle::Create(Sender, Provider, NActors::NewEvent<TEvents::TEvWakeup>()))));
+            TAutoPtr<IEventHandle>(IEventHandle::New(Sender, Provider, NActors::NewEvent<TEvents::TEvWakeup>()))));
         Runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(Sender);
     }
 

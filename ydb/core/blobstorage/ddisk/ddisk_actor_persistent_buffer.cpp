@@ -2104,7 +2104,7 @@ namespace NKikimr::NDDisk {
             return;
         }
         auto creds = TQueryCredentials::ForInternal(key.TabletId, Max<ui32>(), std::nullopt, key.DirectBlockGroupIndex);
-        auto synthetic = IEventHandle::CreateUnique(SelfId(), SelfId(), new TEvUnregisterPersistentBuffer(creds));
+        auto synthetic = IEventHandle::MakeUnique(SelfId(), SelfId(), new TEvUnregisterPersistentBuffer(creds));
         IEventHandle& request = removal.Request ? *removal.Request : *synthetic;
         if (removal.Stage == EStage::Wait) {
             removal.Stage = EStage::Remove;

@@ -498,7 +498,7 @@ Y_UNIT_TEST_SUITE(TMaintenanceApiTest) {
                     if (Alive) {
                         Runtime.Send(new IEventHandle(ev->Sender, Runtime.GetSender(), new TEvHive::TEvSetDownReply(), 0, ev->Cookie), 0);
                     } else {
-                        Runtime.Send(IEventHandle::Create(ev->Sender, Runtime.GetSender(), NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(0, NActors::TActorId{}, NActors::TActorId{}), 0, ev->Cookie), 0);
+                        Runtime.Send(IEventHandle::New(ev->Sender, Runtime.GetSender(), NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(0, NActors::TActorId{}, NActors::TActorId{}), 0, ev->Cookie), 0);
                     }
                 }
             }

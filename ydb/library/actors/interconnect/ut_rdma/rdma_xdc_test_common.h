@@ -465,7 +465,7 @@ private:
             return Finish(false);
         }
         --AttemptsLeft;
-        Send(TActivationContext::InterconnectProxy(PeerNodeId), new TEvInterconnect::TEvConnectNode);
+        Send(TActivationContext::InterconnectProxy(PeerNodeId), NActors::NewEvent<TEvInterconnect::TEvConnectNode>());
     }
 
     void Finish(bool connected) {
@@ -474,12 +474,12 @@ private:
     }
 
     void Handle(TEvInterconnect::TEvNodeConnected::TPtr&) {
-        Send(TActivationContext::InterconnectProxy(PeerNodeId), new TEvents::TEvUnsubscribe);
+        Send(TActivationContext::InterconnectProxy(PeerNodeId), NActors::NewEvent<TEvents::TEvUnsubscribe>());
         Finish(true);
     }
 
     void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr&) {
-        Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
+        Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(TEvents::TEvWakeup::TPtr&) {

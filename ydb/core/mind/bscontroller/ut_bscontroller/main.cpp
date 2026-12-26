@@ -178,7 +178,7 @@ struct TEnvironmentSetup {
 
     TVector<std::tuple<TString, i32, ui32>> GetNodes() {
         const TActorId edge = Runtime->AllocateEdgeActor();
-        Runtime->Send(IEventHandle::Create(GetNameserviceActorId(), edge, NActors::NewEvent<TEvInterconnect::TEvListNodes>()));
+        Runtime->Send(IEventHandle::New(GetNameserviceActorId(), edge, NActors::NewEvent<TEvInterconnect::TEvListNodes>()));
         auto response = Runtime->GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(edge);
         TVector<std::tuple<TString, i32, ui32>> res;
         for (const auto& nodeInfo : response->Get()->Nodes) {

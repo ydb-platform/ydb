@@ -30,14 +30,14 @@ namespace NInterconnect {
             {}
 
             void Bootstrap(const TActorContext& ctx) {
-                Become(&TThis::StateFunc, ctx, TDuration::Seconds(5), new TEvents::TEvWakeup);
-                Send(GetNameserviceActorId(), new TEvInterconnect::TEvListNodes);
+                Become(&TThis::StateFunc, ctx, TDuration::Seconds(5), NActors::NewEvent<TEvents::TEvWakeup>());
+                Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvListNodes>());
             }
 
             void Handle(TEvInterconnect::TEvNodesInfo::TPtr ev, const TActorContext& ctx) {
                 TActorSystem* const as = ctx.ActorSystem();
                 for (const auto& node : ev->Get()->Nodes) {
-                    Send(as->InterconnectProxy(node.NodeId), new TInterconnectProxyTCP::TEvQueryStats, IEventHandle::FlagTrackDelivery);
+                    Send(as->InterconnectProxy(node.NodeId), NActors::NewEvent<TInterconnectProxyTCP::TEvQueryStats>(), IEventHandle::FlagTrackDelivery);
                     ++PendingReplies;
                 }
                 GenerateResultWhenReady(ctx);
@@ -70,9 +70,9 @@ namespace NInterconnect {
             void GenerateResultWhenReady(const TActorContext& ctx) {
                 if (!PendingReplies) {
                     if (Json) {
-                        ctx.Send(Sender, new NMon::TEvHttpInfoRes(GenerateJson(), 0, NMon::IEvHttpInfoRes::EContentType::Custom));
+                        ctx.Send(Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(GenerateJson(), 0, NMon::IEvHttpInfoRes::EContentType::Custom));
                     } else {
-                        ctx.Send(Sender, new NMon::TEvHttpInfoRes(GenerateHtml()));
+                        ctx.Send(Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(GenerateHtml()));
                     }
                     Die(ctx);
                 }
@@ -260,7 +260,7 @@ namespace NInterconnect {
             const auto& params = ev->Get()->Request.GetParams();
             int certinfo = 0;
             if (TryFromString(params.Get("certinfo"), certinfo) && certinfo) {
-                ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(GetCertInfoJson(), ev->Get()->SubRequestId,
+                ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(GetCertInfoJson(), ev->Get()->SubRequestId,
                     NMon::TEvHttpInfoRes::Custom));
             } else {
                 const bool json = params.Has("fmt") && params.Get("fmt") == "json";

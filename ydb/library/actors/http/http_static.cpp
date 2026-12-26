@@ -38,13 +38,13 @@ public:
         THttpOutgoingResponsePtr response;
         if (event->Get()->Request->Method != "GET") {
             response = event->Get()->Request->CreateResponseBadRequest("Wrong request");
-            Send(event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response));
+            Send(event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(response));
             return;
         }
         TFsPath url(event->Get()->Request->URL.Before('?'));
         if (!url.IsAbsolute()) {
             response = event->Get()->Request->CreateResponseBadRequest("Completely wrong URL");
-            Send(event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response));
+            Send(event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(response));
             return;
         }
         if (UrlAdapter) {
@@ -64,7 +64,7 @@ public:
                 TFsPath filename(FilePath / url);
                 if (!filename.IsSubpathOf(FilePath) && filename != FilePath) {
                     response = event->Get()->Request->CreateResponseBadRequest("Wrong URL");
-                    Send(event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response));
+                    Send(event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(response));
                     return;
                 }
                 if (filename.Stat(filestat) && filestat.IsFile()) {
@@ -80,7 +80,7 @@ public:
         catch (const yexception&) {
             response = event->Get()->Request->CreateResponseServiceUnavailable("Not available");
         }
-        Send(event->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(response));
+        Send(event->Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(response));
     }
 
     STATEFN(StateWork) {

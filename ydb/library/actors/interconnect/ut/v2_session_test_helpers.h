@@ -58,7 +58,7 @@ namespace NActors::NV2SessionTest {
         )
 
         void Subscribe() {
-            Send(TActivationContext::ActorSystem()->InterconnectProxy(PeerNodeId), new TEvInterconnect::TEvConnectNode);
+            Send(TActivationContext::ActorSystem()->InterconnectProxy(PeerNodeId), NActors::NewEvent<TEvInterconnect::TEvConnectNode>());
         }
 
         void HandleConnected() {

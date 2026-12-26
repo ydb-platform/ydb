@@ -61,7 +61,7 @@ namespace NActors {
                     {"oldAddress", it->second.Address},
                     {"oldPort", it->second.Port});
                 printInfo = true;
-                Send(TActivationContext::InterconnectProxy(nodeId), new TEvInterconnect::TEvDisconnect);
+                Send(TActivationContext::InterconnectProxy(nodeId), NActors::NewEvent<TEvInterconnect::TEvDisconnect>());
             }
             return printInfo;
         }
@@ -76,7 +76,7 @@ namespace NActors {
                         {"logPrefix", LogPrefix},
                         {"marker", "ICN06"},
                         {"nodeId", pending.Request->Get()->NodeId});
-                    auto reply = new TEvLocalNodeInfo;
+                    auto reply = NActors::NewEvent<TEvLocalNodeInfo>();
                     reply->NodeId = pending.Request->Get()->NodeId;
                     ctx.Send(pending.Request->Sender, reply);
                     pending.Request.Reset();
@@ -99,7 +99,7 @@ namespace NActors {
         }
 
         void SchedulePeriodic() {
-            Schedule(TDuration::MilliSeconds(200), new TEvents::TEvWakeup());
+            Schedule(TDuration::MilliSeconds(200), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
     public:

@@ -156,7 +156,7 @@ class TTablePartitionWriter: public TActorBootstrapped<TTablePartitionWriter> {
 
     void DelayedLeave() {
         static constexpr TDuration delay = TDuration::MilliSeconds(50);
-        Schedule(delay, new TEvents::TEvWakeup());
+        Schedule(delay, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Leave(bool hardError = false) {
@@ -876,7 +876,7 @@ class TLocalTableWriter
     }
 
     void Retry() {
-        Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+        Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     template <typename... Args>

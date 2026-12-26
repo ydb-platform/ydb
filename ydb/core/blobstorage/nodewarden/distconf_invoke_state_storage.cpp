@@ -198,7 +198,7 @@ namespace NKikimr::NStorage {
         GetCurrentStateStorageConfig(&currentConfig, false);
 
         if (Self->StateStorageSelfHealActor) {
-            Self->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, Self->StateStorageSelfHealActor.value(), Self->SelfId(), nullptr, 0));
+            Self->Send(IEventHandle::New(TEvents::TSystem::Poison, 0, Self->StateStorageSelfHealActor.value(), Self->SelfId(), nullptr, 0));
             Self->StateStorageSelfHealActor.reset();
         }
         Self->StateStorageSelfHealPermissions = {};

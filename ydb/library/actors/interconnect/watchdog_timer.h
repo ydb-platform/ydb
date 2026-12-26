@@ -60,7 +60,7 @@ namespace NActors {
         void Schedule(const TActorIdentity& actor) {
             Y_DEBUG_ABORT_UNLESS(Armed());
             if (!EventScheduled) {
-                actor.Schedule(TriggerTimestamp, new TEvent);
+                actor.Schedule(TriggerTimestamp, NActors::NewEvent<TEvent>());
                 EventScheduled = true;
             }
         }

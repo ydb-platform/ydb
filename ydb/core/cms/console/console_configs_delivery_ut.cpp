@@ -230,13 +230,13 @@ Y_UNIT_TEST_SUITE(TConsoleConfigDeliveryTests) {
             node.SetAddress(TStringBuilder() << "2001:db8::" << node.GetNodeId());
             node.MutableWalleLocation()->SetDataCenter("dc1");
         }
-        runtime.Send(IEventHandle::Create(provider, edge,
+        runtime.Send(IEventHandle::New(provider, edge,
             NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvSetConfigs>(THashMap<ui64, NKikimr::NConsole::TConfigItem::TPtr>{{1, item}})), 0, true);
         const TString yaml = NTests::MainYaml(87) + "#" + TString(34600, 'x') + "\n";
-        runtime.Send(IEventHandle::Create(provider, edge,
+        runtime.Send(IEventHandle::New(provider, edge,
             NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateYamlConfig>(yaml)), 0, true);
-        runtime.Send(IEventHandle::Create(provider, edge, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateConfigs>(NKikimr::NConsole::TConfigModifications{},
-            TAutoPtr<IEventHandle>(IEventHandle::Create(edge, provider, NActors::NewEvent<TEvents::TEvWakeup>())))), 0, true);
+        runtime.Send(IEventHandle::New(provider, edge, NActors::NewEvent<TConfigsProvider::TEvPrivate::TEvUpdateConfigs>(NKikimr::NConsole::TConfigModifications{},
+            TAutoPtr<IEventHandle>(IEventHandle::New(edge, provider, NActors::NewEvent<TEvents::TEvWakeup>())))), 0, true);
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge, TDuration::Seconds(30));
         runtime.Register(new TProgress(state, counters, recipients), 0, 0);
         for (ui32 id = 1; id <= ClientCount; ++id) {

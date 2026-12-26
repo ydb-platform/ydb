@@ -2130,7 +2130,7 @@ namespace NKikimr {
         }
 
         void HandleCommenceRepl(const TActorContext& /*ctx*/) {
-            TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvCommenceRepl, 0, SkeletonId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::New(TEvBlobStorage::EvCommenceRepl, 0, SkeletonId, SelfId(), nullptr, 0));
         }
 
         void Handle(TEvReportScrubStatus::TPtr ev, const TActorContext& ctx) {
@@ -2668,7 +2668,7 @@ namespace NKikimr {
             VDiskCountersBase.Regular->RemoveSubgroupChain(CountersChain);
             VDiskCountersBase.Extended->RemoveSubgroupChain(CountersChain);
             VDiskSpaceReportCountersBase->RemoveSubgroupChain(CountersChain);
-            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Gone, 0,
+            TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Gone, 0,
                 MakeBlobStorageNodeWardenID(SelfId().NodeId()), SelfId(), nullptr, 0));
             TActorBootstrapped::PassAway();
         }

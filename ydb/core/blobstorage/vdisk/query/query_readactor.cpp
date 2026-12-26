@@ -56,7 +56,7 @@ namespace NKikimr {
                 YDB_LOG_DEBUG_CTX(ctx, VDISKP(Ctx->VCtx->VDiskLogPrefix, "GLUEREAD(%p): %s", this, msg->ToString().data()));
 
                 // send request
-                TReplQuoter::QuoteMessage(quoter, IEventHandle::CreateUnique(Ctx->PDiskCtx->PDiskId, SelfId(),
+                TReplQuoter::QuoteMessage(quoter, IEventHandle::MakeUnique(Ctx->PDiskCtx->PDiskId, SelfId(),
                     msg.release(), 0, 0, nullptr, Span.GetTraceId()), it->Part.Size, 0, quoterThrottledCounter);
 
                 Counter++;

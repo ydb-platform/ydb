@@ -621,7 +621,7 @@ namespace NKikimr::NStorage {
 
         if (!PathsToRetry.empty() && !PersistRetryScheduled) {
             PersistRetryScheduled = true;
-            TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::Create(TEvPrivate::EvRetryPersistConfig,
+            TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::New(TEvPrivate::EvRetryPersistConfig,
                 0, SelfId(), {}, nullptr, 0));
         }
 

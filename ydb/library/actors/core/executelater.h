@@ -45,14 +45,14 @@ namespace NActors {
 
                 if (ReportCompletionTo) {
                     ctx.Send(ReportCompletionTo,
-                             new TEvents::TEvCallbackCompletion(ctx.SelfID),
+                             NActors::NewEvent<TEvents::TEvCallbackCompletion>(ctx.SelfID),
                              Channel, Cookie);
                 }
             } catch (...) {
                 if (ReportExceptionTo) {
                     const TString msg = CurrentExceptionMessage();
                     ctx.Send(ReportExceptionTo,
-                             new TEvents::TEvCallbackException(ctx.SelfID, msg),
+                             NActors::NewEvent<TEvents::TEvCallbackException>(ctx.SelfID, msg),
                              Channel, Cookie);
                 }
             }

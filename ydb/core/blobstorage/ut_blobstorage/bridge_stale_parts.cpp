@@ -48,7 +48,7 @@ namespace {
             Holding = false;
             UNIT_ASSERT(Held);
             const TActorId recipient = Held->GetRecipientRewrite();
-            Env.Runtime->Send(IEventHandle::Create(recipient, Held->Sender, Held->ReleaseBase().Release()), HeldNodeId);
+            Env.Runtime->Send(IEventHandle::New(recipient, Held->Sender, Held->ReleaseBase().Release()), HeldNodeId);
             Held.reset();
         }
     };
@@ -93,7 +93,7 @@ namespace {
             UNIT_ASSERT(!Held.empty());
             Holding = false;
             for (auto& [ev, nodeId] : std::exchange(Held, {})) {
-                Env.Runtime->Send(IEventHandle::Create(ev->GetRecipientRewrite(), ev->Sender, ev->ReleaseBase().Release(), 0,
+                Env.Runtime->Send(IEventHandle::New(ev->GetRecipientRewrite(), ev->Sender, ev->ReleaseBase().Release(), 0,
                     ev->Cookie), nodeId);
             }
         }

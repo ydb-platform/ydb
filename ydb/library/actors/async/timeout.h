@@ -44,7 +44,7 @@ namespace NActors::NDetail {
             Bridge->Ref(); // extra reference used by the event
             TActivationContext::Schedule(
                 When,
-                IEventHandle::Create(
+                IEventHandle::New(
                     selfId,
                     {},
                     NActors::NewEvent<TEvents::TEvResumeRunnable>(Bridge.Get()),

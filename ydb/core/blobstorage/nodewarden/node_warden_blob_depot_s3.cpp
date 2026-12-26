@@ -122,7 +122,7 @@ namespace NKikimr::NStorage {
                 {"router", rec.Router});
             TActorSystem* const as = TActivationContext::ActorSystem();
             as->RegisterLocalService(MakeBlobDepotS3RouterID(tabletId), TActorId());
-            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, rec.Router,
+            TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Poison, 0, rec.Router,
                 SelfId(), nullptr, 0));
             BlobDepotS3Routers.erase(it);
         }
@@ -132,7 +132,7 @@ namespace NKikimr::NStorage {
         TActorSystem* const as = TActivationContext::ActorSystem();
         for (auto& [tabletId, rec] : BlobDepotS3Routers) {
             as->RegisterLocalService(MakeBlobDepotS3RouterID(tabletId), TActorId());
-            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, rec.Router,
+            TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Poison, 0, rec.Router,
                 SelfId(), nullptr, 0));
         }
         BlobDepotS3Routers.clear();

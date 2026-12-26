@@ -336,8 +336,12 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
                 const auto& scheduler = runtime->GetAppData().KqpComputeScheduler;
                 UNIT_ASSERT(scheduler && scheduler->IsMemoryEnabled());
                 NScheduler::TSchedulableMemory memory(scheduler->GetOrCreateMemoryPool("/Root", NResourcePool::DEFAULT_POOL_ID));
-                const auto available = memory.GetAvailability();
-                UNIT_ASSERT_GT(available, 0);
+                // GetAvailability() excludes the mandatory reserve. Exhaust the full
+                // node budget published to the resource manager, including that reserve.
+                const ui64 limit = scheduler->GetTotalMemoryLimit();
+                const ui64 usage = scheduler->GetTotalMemoryUsage();
+                UNIT_ASSERT_GT(limit, usage);
+                const ui64 available = limit - usage;
                 {
                     UNIT_ASSERT(memory.TryIncreaseUsage(available, /*optional=*/false));
                     Y_DEFER { memory.DecreaseUsage(available); };
@@ -347,7 +351,7 @@ Y_UNIT_TEST_SUITE(KqpSpecializedVectorExecution) {
                     checkFallback();
                 }
                 runtime->WaitFor("scheduler memory recovery published", [&] {
-                    return resourceManager->GetLocalResources().Memory >= static_cast<ui64>(available);
+                    return resourceManager->GetLocalResources().Memory >= available;
                 }, TDuration::Seconds(10));
             } else {
                 auto allocations = group->GetCounter("RM/ExtraMemAllocs", true);

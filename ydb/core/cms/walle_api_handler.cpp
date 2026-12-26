@@ -101,7 +101,7 @@ private:
         } else {
             NTabletPipe::SendData(ctx, CmsPipe, request.Release());
         }
-        Become(&TThis::StateCreateTask, ctx, TDuration::Seconds(60), new TEvents::TEvWakeup());
+        Become(&TThis::StateCreateTask, ctx, TDuration::Seconds(60), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     STFUNC(StateCreateTask) {
@@ -146,7 +146,7 @@ private:
 
         CreateCmsPipe(ctx);
         NTabletPipe::SendData(ctx, CmsPipe, request.Release());
-        Become(&TThis::StateListTasks, ctx, TDuration::Seconds(60), new TEvents::TEvWakeup());
+        Become(&TThis::StateListTasks, ctx, TDuration::Seconds(60), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     STFUNC(StateListTasks) {
@@ -195,7 +195,7 @@ private:
 
         CreateCmsPipe(ctx);
         NTabletPipe::SendData(ctx, CmsPipe, request.Release());
-        Become(&TThis::StateCheckTask, ctx, TDuration::Seconds(60), new TEvents::TEvWakeup());
+        Become(&TThis::StateCheckTask, ctx, TDuration::Seconds(60), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     STFUNC(StateCheckTask) {
@@ -241,7 +241,7 @@ private:
 
         CreateCmsPipe(ctx);
         NTabletPipe::SendData(ctx, CmsPipe, request.Release());
-        Become(&TThis::StateRemoveTask, ctx, TDuration::Seconds(60), new TEvents::TEvWakeup());
+        Become(&TThis::StateRemoveTask, ctx, TDuration::Seconds(60), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     STFUNC(StateRemoveTask) {

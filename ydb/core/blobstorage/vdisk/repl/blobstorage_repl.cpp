@@ -720,7 +720,7 @@ namespace NKikimr {
             Y_VERIFY_S(ev->Sender == ReplJobActorId &&
                 ev->Cookie == static_cast<ui64>(EReplDone::NonPhantomsRemain), ReplCtx->VCtx->VDiskLogPrefix);
             if (!std::exchange(UnrecoveredNonphantomBlobs, true)) {
-                TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
+                TActivationContext::Send(IEventHandle::New(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
                     SelfId(), nullptr, static_cast<ui64>(EReplDone::NonPhantomsRemain)));
             }
         }
@@ -847,7 +847,7 @@ namespace NKikimr {
                     const EReplDone outcome = UnrecoveredNonphantomBlobs
                         ? EReplDone::NonPhantomsRemain
                         : EReplDone::OnlyPhantomsRemain; // semi-finished replication
-                    TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
+                    TActivationContext::Send(IEventHandle::New(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
                         SelfId(), nullptr, static_cast<ui64>(outcome)));
                 } else {
                     // no more blobs to replicate; replication will not resume
@@ -860,7 +860,7 @@ namespace NKikimr {
                     ReplCtx->MonGroup.ReplItemsRemaining() = 0;
                     ReplCtx->MonGroup.ReplItemsDone() = 0;
                     ReplCtx->MonGroup.ReplIsHoldingToken() = false;
-                    TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
+                    TActivationContext::Send(IEventHandle::New(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
                         SelfId(), nullptr, static_cast<ui64>(EReplDone::Finished)));
                 }
             } else {
@@ -1054,7 +1054,7 @@ namespace NKikimr {
         void Handle(TEvReplInvoke::TPtr ev) {
             if (ReplJobActorId) {
                 const TActorId selfId = SelfId();
-                TActivationContext::Send(IEventHandle::Create(ReplJobActorId, ev->Sender, ev->Release().Release(), 0, ev->Cookie,
+                TActivationContext::Send(IEventHandle::New(ReplJobActorId, ev->Sender, ev->Release().Release(), 0, ev->Cookie,
                     &selfId));
             } else {
                 ev->Get()->Callback(UnreplicatedBlobRecords, TString());

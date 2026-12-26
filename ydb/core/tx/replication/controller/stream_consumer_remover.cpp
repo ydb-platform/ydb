@@ -15,7 +15,7 @@ namespace NKikimr::NReplication::NController {
 
 class TStreamConsumerRemover: public TActorBootstrapped<TStreamConsumerRemover> {
     void RequestPermission() {
-        Send(Parent, new TEvPrivate::TEvRequestDropStream());
+        Send(Parent, NActors::NewEvent<TEvPrivate::TEvRequestDropStream>());
         Become(&TThis::StateRequestPermission);
     }
 
@@ -61,7 +61,7 @@ class TStreamConsumerRemover: public TActorBootstrapped<TStreamConsumerRemover> 
         if (!result.IsSuccess()) {
             if (IsRetryableError(result)) {
                 YDB_LOG_DEBUG("Retry");
-                return Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup);
+                return Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
             }
 
             YDB_LOG_ERROR("Error",

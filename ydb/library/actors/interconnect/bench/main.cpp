@@ -642,7 +642,7 @@ namespace {
 
         void HandlePoison() {
             if (Connected) {
-                Send(TActivationContext::ActorSystem()->InterconnectProxy(Sink.NodeId()), new TEvents::TEvUnsubscribe);
+                Send(TActivationContext::ActorSystem()->InterconnectProxy(Sink.NodeId()), NActors::NewEvent<TEvents::TEvUnsubscribe>());
             }
             PassAway();
         }
@@ -662,7 +662,7 @@ namespace {
         }
 
         void Retry() {
-            Schedule(Max(Interval, TDuration::MilliSeconds(10)), new TEvents::TEvWakeup);
+            Schedule(Max(Interval, TDuration::MilliSeconds(10)), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(TEvTestResponse::TPtr& ev) {
@@ -672,7 +672,7 @@ namespace {
             Latency->Add(SentAt);
             Replies->fetch_add(1, std::memory_order_release);
             if (Interval) {
-                Schedule(Interval, new TEvents::TEvWakeup);
+                Schedule(Interval, NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 SendNext();
             }

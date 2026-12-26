@@ -95,7 +95,7 @@ struct TTestState {
         std::unique_ptr<TEvBlobStorage::TEvPut> put = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(blob.Id, blob.Data, TInstant::Max(),
                 handleClass, tactic);
         return static_cast<TEventHandle<TEvBlobStorage::TEvPut>*>(
-                IEventHandle::Create(EdgeActor, EdgeActor, put.release()));
+                IEventHandle::New(EdgeActor, EdgeActor, put.release()));
     }
 
     template <typename TIter, typename TPutIter>
@@ -126,7 +126,7 @@ struct TTestState {
         std::unique_ptr<TEvBlobStorage::TEvGet> get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(queries, blobs.size(), TInstant::Max(),
                 NKikimrBlobStorage::EGetHandleClass::FastRead, mustRestore, false);
         return static_cast<TEventHandle<TEvBlobStorage::TEvGet>*>(
-                IEventHandle::Create(EdgeActor, EdgeActor, get.release()));
+                IEventHandle::New(EdgeActor, EdgeActor, get.release()));
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -134,7 +134,7 @@ struct TTestState {
     ////////////////////////////////////////////////////////////////////////////
     template <typename TEvent>
     typename TEvent::TPtr CreateEventPtr(TActorId recipient, TActorId sender, TEvent *ev, ui64 cookie) {
-        return static_cast<TEventHandle<TEvent>*>(IEventHandle::Create(recipient, sender, ev, 0, cookie));
+        return static_cast<TEventHandle<TEvent>*>(IEventHandle::New(recipient, sender, ev, 0, cookie));
     }
 
     template <typename TEvent>

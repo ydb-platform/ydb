@@ -216,7 +216,7 @@ namespace NKikimr::NStorage {
         CancelStateStorageSelfHealRefresh();
         StateStorageSelfHealRefreshStarted = false;
         if (StateStorageSelfHealActor) {
-            Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, StateStorageSelfHealActor.value(), SelfId(), nullptr, 0));
+            Send(IEventHandle::New(TEvents::TSystem::Poison, 0, StateStorageSelfHealActor.value(), SelfId(), nullptr, 0));
             StateStorageSelfHealActor.reset();
         }
         DisconnectFromConsole();
@@ -232,7 +232,7 @@ namespace NKikimr::NStorage {
         RootState = ERootState::ERROR_TIMEOUT;
         ErrorReason = reason;
         const TDuration timeout = TDuration::FromValue(ErrorTimeout.GetValue() * (25 + RandomNumber(51u)) / 50);
-        TActivationContext::Schedule(timeout, IEventHandle::Create(TEvPrivate::EvErrorTimeout, 0, SelfId(), {}, nullptr, 0));
+        TActivationContext::Schedule(timeout, IEventHandle::New(TEvPrivate::EvErrorTimeout, 0, SelfId(), {}, nullptr, 0));
     }
 
     void TDistributedConfigKeeper::StopRootActivities(const TString& reason) {
@@ -268,7 +268,7 @@ namespace NKikimr::NStorage {
         ErrorReason = {};
         InvokeQ = std::exchange(InvokePending, {});
         if (!InvokeQ.empty()) {
-            TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvExecuteQuery, 0, InvokeQ.front().ActorId, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::New(TEvPrivate::EvExecuteQuery, 0, InvokeQ.front().ActorId, {}, nullptr, 0));
         }
     }
 
@@ -1096,7 +1096,7 @@ namespace NKikimr::NStorage {
                     {"generation", proposition.StorageConfig.GetGeneration()},
                     {"wait", gate - now});
                 proposition.GatedGather.emplace(std::move(*res));
-                TActivationContext::Schedule(gate, IEventHandle::Create(TEvPrivate::EvPileLeaseGate, 0, SelfId(), {},
+                TActivationContext::Schedule(gate, IEventHandle::New(TEvPrivate::EvPileLeaseGate, 0, SelfId(), {},
                     nullptr, proposition.ScatterCookie));
                 CurrentProposition.emplace(std::move(proposition));
                 return;
@@ -1154,7 +1154,7 @@ namespace NKikimr::NStorage {
             DeadActorWaitingForProposition = false;
 
             if (!InvokeQ.empty()) {
-                TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvExecuteQuery, 0, InvokeQ.front().ActorId,
+                TActivationContext::Send(IEventHandle::New(TEvPrivate::EvExecuteQuery, 0, InvokeQ.front().ActorId,
                     SelfId(), nullptr, 0));
             }
         }
@@ -1238,7 +1238,7 @@ namespace NKikimr::NStorage {
             validation->MutableConfig()->CopyFrom(Meta);
             validation->SetScatterCookie(ScatterCookie);
             validation->SetTaskId(TaskId);
-            auto handle = IEventHandle::CreateUnique(Origin.Sender, SelfId(), request.release(), 0, 1);
+            auto handle = IEventHandle::MakeUnique(Origin.Sender, SelfId(), request.release(), 0, 1);
             Y_ABORT_UNLESS(Origin.InterconnectSessionId);
             handle->Rewrite(TEvInterconnect::EvForward, Origin.InterconnectSessionId);
             TActivationContext::Send(std::move(handle));
@@ -1875,7 +1875,7 @@ namespace NKikimr::NStorage {
     void TDistributedConfigKeeper::ScheduleConfigPropagationRetry() {
         if (!ConfigPropagationRetryScheduled) {
             ConfigPropagationRetryScheduled = true;
-            TActivationContext::Schedule(ConfigPropagationRetryDelay, IEventHandle::Create(TEvPrivate::EvRetryConfigPropagation, 0,
+            TActivationContext::Schedule(ConfigPropagationRetryDelay, IEventHandle::New(TEvPrivate::EvRetryConfigPropagation, 0,
                                                                                      SelfId(), {}, nullptr, ScepterCounter));
             ConfigPropagationRetryDelay = Min(ConfigPropagationRetryDelay * 2, TDuration::Seconds(30));
         }

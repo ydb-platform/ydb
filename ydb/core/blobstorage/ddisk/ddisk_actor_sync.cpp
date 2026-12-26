@@ -183,7 +183,7 @@ namespace NKikimr::NDDisk {
             reply->AddSegmentResult(input.Status, input.ErrorReason);
         }
         Counters.Interface.Sync.Reply(!hasErrors);
-        auto h = IEventHandle::CreateUnique(write.Reply.OriginalRequester, SelfId(), reply.release(),
+        auto h = IEventHandle::MakeUnique(write.Reply.OriginalRequester, SelfId(), reply.release(),
             0, write.Reply.Cookie, nullptr, write.Span.GetTraceId());
         if (write.Reply.InterconnectSession) {
             h->Rewrite(TEvInterconnect::EvForward, write.Reply.InterconnectSession);

@@ -159,7 +159,7 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
             env.Runtime->WrapInActorContext(edge, [&] {
                 for (ui32 peer = 1; peer <= env.ConfiguredNodeCount; ++peer) {
                     if (peer != node) {
-                        TActivationContext::Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0,
+                        TActivationContext::Send(IEventHandle::New(TEvInterconnect::EvDisconnect, 0,
                             TActivationContext::InterconnectProxy(peer), {}, nullptr, 0));
                     }
                 }
@@ -534,7 +534,7 @@ Y_UNIT_TEST_SUITE(BridgeLocalLeases) {
         reads.Clear();
         if (stopProxy) {
             const auto proxy = env.Runtime->GetNode(node)->ActorSystem->LookupLocalService(MakeBlobStorageProxyID(group));
-            env.Runtime->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, proxy, {}, nullptr, 0), node);
+            env.Runtime->Send(IEventHandle::New(TEvents::TSystem::Poison, 0, proxy, {}, nullptr, 0), node);
         } else {
             // The proxy can reply while the test is still waiting for Distconf.
             auto& reply = chain.AddHold([&](IEventHandle& ev) { return ev.Recipient == edge; });

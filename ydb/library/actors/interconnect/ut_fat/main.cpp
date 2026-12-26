@@ -137,7 +137,7 @@ namespace {
                 return;
             }
 
-            testCluster.GetNode(senderNode)->Send(sender, new TEvents::TEvWakeup);
+            testCluster.GetNode(senderNode)->Send(sender, NActors::NewEvent<TEvents::TEvWakeup>());
             Sleep(TDuration::MilliSeconds(100));
         }
 
@@ -216,7 +216,7 @@ Y_UNIT_TEST_SUITE(InterconnectUnstableConnection) {
         while (TInstant::Now() < deadline && receiverActor->GetReceivedCount() == 0) {
             // Re-arm connection request in case the initial TLS/XDC handshake attempt
             // fails before sender receives TEvNodeConnected.
-            testCluster.GetNode(1)->Send(senderActorId, new TEvents::TEvWakeup);
+            testCluster.GetNode(1)->Send(senderActorId, NActors::NewEvent<TEvents::TEvWakeup>());
             Sleep(TDuration::MilliSeconds(100));
         }
 

@@ -1586,7 +1586,7 @@ Y_UNIT_TEST_SUITE(Interconnect) {
         };
 
         auto send = [&](IEventBase* event) {
-            runtime.Send(IEventHandle::Create(aggregator, sender, event), 0, true);
+            runtime.Send(IEventHandle::New(aggregator, sender, event), 0, true);
         };
 
         auto waitForPendingSessions = [&](ui64 expected) {
@@ -1599,14 +1599,16 @@ Y_UNIT_TEST_SUITE(Interconnect) {
                 "last RDMA retry watchdog pending sessions: " << getPendingSessions());
         };
 
-        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>("rack-a", "peer-1"));
-        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending>("rack-a", "peer-1", 1));
+        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>("rack-a", "peer-1",
+            NInterconnectMetricsAggregator::TPeerState{.Connected = 1, .RdmaRetryWatchdogPending = 1, .ClockSkew = 7}));
         waitForPendingSessions(1);
         UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "rack-a", "RdmaRetryWatchdogPendingSessions"), 1);
 
-        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>("rack-a", "peer-2"));
-        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending>("rack-a", "peer-2", 1));
+        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>("rack-a", "peer-2",
+            NInterconnectMetricsAggregator::TPeerState{.Connected = 1, .RdmaRetryWatchdogPending = 1, .ClockSkew = 14}));
         waitForPendingSessions(2);
+        UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "rack-a", "Connected"), 2);
+        UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "rack-a", "ClockSkewMicrosec"), 14);
         UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "rack-a", "RdmaRetryWatchdogPendingSessions"), 2);
 
         send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending>("rack-a", "peer-1", 0));

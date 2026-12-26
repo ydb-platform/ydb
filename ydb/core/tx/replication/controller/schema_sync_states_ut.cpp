@@ -315,7 +315,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncStates) {
         const auto gate = runtime.Register(new TTopicAlterGate(runtime.GetLocalServiceId(MakeTxProxyID()), closed, held));
         runtime.RegisterService(MakeTxProxyID(), gate);
         auto releaseOne = [&] {
-            runtime.Send(new IEventHandle(gate, env.Source.GetSender(), new TEvents::TEvWakeup(TTopicAlterGate::ReleaseOneTag)));
+            runtime.Send(IEventHandle::New(gate, env.Source.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>(TTopicAlterGate::ReleaseOneTag)));
         };
 
         env.Exec(env.Source, CreateT);

@@ -277,7 +277,7 @@ void HoldSchemaRounds(TSchemaSyncEnv& env) {
     }, installed));
     auto request = NActors::MakeEventUnique<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TGateInstaller(std::move(installer));
-    runtime.Send(IEventHandle::Create(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(IEventHandle::New(controller, installed, request.release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)));
     // A round timer or result is pending whenever no round applies: once one is held, none applies.
     UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(held, TDuration::Seconds(30)));

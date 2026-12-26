@@ -25,7 +25,7 @@ void CheckRangePagination(bool reverse, ui32 crcMode) {
             group.PutPartAtSlot(id, slot, slot % 3 + 1, data);
         }
     }
-    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+    runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
         NActors::NewEvent<TEvBlobStorage::TEvRange>(tabletId,
             reverse ? ids.back() : ids.front(), reverse ? ids.front() : ids.back(),
             false, TInstant::Max(), true)), 0, true);
@@ -80,7 +80,7 @@ Y_UNIT_TEST_SUITE(TDSProxyReadValidation) {
                 bad.Id = badId;
                 bad.Shift = shift;
                 bad.Size = size;
-                runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, NActors::NewEvent<TGet>(
+                runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor, NActors::NewEvent<TGet>(
                     queries, count, TInstant::Max(), NKikimrBlobStorage::FastRead, false, indexOnly)), 0);
                 TAutoPtr<IEventHandle> handle;
                 auto [get, result] = runtime.GrabEdgeEventsRethrow<TEvBlobStorage::TEvVGet, TEvBlobStorage::TEvGetResult>(handle);
@@ -105,7 +105,7 @@ Y_UNIT_TEST_SUITE(TDSProxyReadValidation) {
         check(TLogoBlobID(), 0, 0);
 
         for (ui32 size : {0u, 2u}) {
-            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, NActors::NewEvent<TEvBlobStorage::TEvGet>(
+            runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor, NActors::NewEvent<TEvBlobStorage::TEvGet>(
                 id, id.BlobSize() - 1, size, TInstant::Max(), NKikimrBlobStorage::FastRead)), 0);
             state.HandleVGetsWithMock(1);
             auto result = state.GrabEventPtr<TEvBlobStorage::TEvGetResult>();
@@ -125,7 +125,7 @@ Y_UNIT_TEST_SUITE(TDSProxyReadValidation) {
         for (bool reverse : {false, true}) {
             const auto from = reverse ? other : id;
             const auto to = reverse ? id : other;
-            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, NActors::NewEvent<TEvBlobStorage::TEvRange>(
+            runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor, NActors::NewEvent<TEvBlobStorage::TEvRange>(
                 id.TabletID(), from, to, false, TInstant::Max())), 0);
             TAutoPtr<IEventHandle> handle;
             auto [get, result] = runtime.GrabEdgeEventsRethrow<TEvBlobStorage::TEvVGet, TEvBlobStorage::TEvRangeResult>(handle);
@@ -151,7 +151,7 @@ Y_UNIT_TEST_SUITE(TDSProxyRangePagination) {
         TTestState state(runtime, env.Info);
         const TLogoBlobID id(123456, 1, 1, 0, state.BlobSize, 0);
         for (ui32 forceBlockedGeneration : {0u, 1u}) {
-            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+            runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
                 NActors::NewEvent<TEvBlobStorage::TEvRange>(id.TabletID(), id, id,
                     false, TInstant::Max(), true, forceBlockedGeneration)), 0);
             for (ui32 i = 0; i < 6; ++i) {
@@ -189,7 +189,7 @@ Y_UNIT_TEST_SUITE(TDSProxyRangePagination) {
             }
         }
         for (bool leavingUnavailable : {false, true}) {
-            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+            runtime.Send(IEventHandle::New(env.RealProxyActorId, state.EdgeActor,
                 NActors::NewEvent<TEvBlobStorage::TEvRange>(id.TabletID(), id, id, false, TInstant::Max(), true)), 0);
             for (ui32 i = 0; i < 9; ++i) {
                 auto request = state.GrabEventPtr<TEvBlobStorage::TEvVGet>();

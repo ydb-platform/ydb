@@ -287,7 +287,7 @@ namespace NKikimr::NStorage {
         if (!errorReason.empty()) {
             record->SetErrorReason(errorReason);
         }
-        TActivationContext::Send(IEventHandle::Create(Sender, SelfId(), ev.release(), 0, Cookie));
+        TActivationContext::Send(IEventHandle::New(Sender, SelfId(), ev.release(), 0, Cookie));
         PassAway();
     }
 
@@ -394,7 +394,7 @@ namespace NKikimr::NStorage {
         if (!errorReason.empty()) {
             record->SetErrorReason(errorReason);
         }
-        TActivationContext::Send(IEventHandle::Create(Sender, SelfId(), ev.release(), 0, Cookie));
+        TActivationContext::Send(IEventHandle::New(Sender, SelfId(), ev.release(), 0, Cookie));
         PassAway();
     }
 

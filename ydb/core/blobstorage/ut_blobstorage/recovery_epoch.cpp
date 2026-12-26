@@ -53,7 +53,7 @@ struct TRecoveryEpochTest {
     ui64 GetEpoch(ui32 order) {
         const TActorId service = Info->GetActorId(order);
         const TActorId edge = Env.Runtime->AllocateEdgeActor(service.NodeId(), __FILE__, __LINE__);
-        Env.Runtime->Send(IEventHandle::Create(service, edge, new TEvBlobStorage::TEvVStatus(Info->GetVDiskId(order))),
+        Env.Runtime->Send(IEventHandle::New(service, edge, new TEvBlobStorage::TEvVStatus(Info->GetVDiskId(order))),
             service.NodeId());
         const auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge);
         UNIT_ASSERT_VALUES_EQUAL(res->Get()->Record.GetStatus(), NKikimrProto::OK);
@@ -74,7 +74,7 @@ struct TRecoveryEpochTest {
             if (lostDataRecovery) {
                 request->Record.SetLostDataRecovery(*lostDataRecovery);
             }
-            Env.Runtime->Send(IEventHandle::Create(service, edge, request.release()), service.NodeId());
+            Env.Runtime->Send(IEventHandle::New(service, edge, request.release()), service.NodeId());
             const auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVSyncFullResult>(edge, false);
             const auto& record = res->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), status);
@@ -112,7 +112,7 @@ void TestBaseline(std::optional<bool> lostDataRecovery) {
     const TActorId queue = t.Env.CreateQueueActor(disk, NKikimrBlobStorage::PutTabletLog, 1000);
     const TActorId edge = t.Env.Runtime->AllocateEdgeActor(queue.NodeId(), __FILE__, __LINE__);
     auto sendBlock = [&](ui64 tabletId) {
-        t.Env.Runtime->Send(IEventHandle::Create(queue, edge, new TEvBlobStorage::TEvVBlock(tabletId, 1, disk,
+        t.Env.Runtime->Send(IEventHandle::New(queue, edge, new TEvBlobStorage::TEvVBlock(tabletId, 1, disk,
             TInstant::Max())), queue.NodeId());
     };
     auto getBlockEpoch = [&] {
@@ -219,7 +219,7 @@ void TestPhantomCheck(EUnfencedPeer scenario) {
     const ui64 epoch = t.GetEpoch(unfenced);
     auto commenceReplication = [&](ui32 order) {
         const TActorId service = t.Info->GetActorId(order);
-        runtime.Send(IEventHandle::Create(TEvBlobStorage::EvCommenceRepl, 0, service, {}, nullptr, 0), service.NodeId());
+        runtime.Send(IEventHandle::New(TEvBlobStorage::EvCommenceRepl, 0, service, {}, nullptr, 0), service.NodeId());
     };
     t.Wipe(wiped[0]);
     t.Wipe(wiped[1]);

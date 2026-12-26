@@ -49,7 +49,7 @@ bool TKesusTablet::ScheduleSelfCheck(const TActorContext& ctx) {
     TDuration sessionGraceTimeout = Max(Min(SessionGracePeriod, MAX_SESSION_GRACE_PERIOD), selfCheckPeriod + MIN_SESSION_GRACE_PERIOD);
     TInstant deadline = ctx.Now() + sessionGraceTimeout;
     CreateLongTimer(ctx, selfCheckPeriod,
-        IEventHandle::Create(SelfId(), SelfId(),
+        IEventHandle::New(SelfId(), SelfId(),
             NActors::NewEvent<TEvPrivate::TEvSelfCheckStart>(deadline)),
         AppData(ctx)->SystemPoolId);
     return true;
@@ -63,7 +63,7 @@ void TKesusTablet::Handle(TEvPrivate::TEvSelfCheckStart::TPtr& ev) {
     TInstant now = ctx.Now();
     TDuration timeout = msg->Deadline > now ? msg->Deadline - now : TDuration::Zero();
     CreateLongTimer(ctx, timeout,
-        IEventHandle::Create(SelfId(), SelfId(),
+        IEventHandle::New(SelfId(), SelfId(),
             NActors::NewEvent<TEvPrivate::TEvSelfCheckTimeout>(cookie.Get())),
         AppData(ctx)->SystemPoolId,
         cookie.Get());

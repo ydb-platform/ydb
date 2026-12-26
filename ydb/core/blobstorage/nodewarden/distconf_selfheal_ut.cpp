@@ -25,7 +25,7 @@ void CheckReassignCancellation(ui32 phase) {
     auto acknowledge = [&] {
         auto reply = std::make_unique<TEvNodeConfigInvokeOnRootResult>();
         reply->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK);
-        runtime.Send(IEventHandle::Create(actor, edge, reply.release(), 0, stepCookie), 1);
+        runtime.Send(IEventHandle::New(actor, edge, reply.release(), 0, stepCookie), 1);
     };
     if (phase >= 1) {
         acknowledge();
@@ -42,8 +42,8 @@ void CheckReassignCancellation(ui32 phase) {
     // UnbecomeRoot and a superseding selfheal request cancel this actor with
     // Poison. It must die quietly, including after applying the replacement
     // while its final timer is still pending.
-    runtime.Send(IEventHandle::Create(actor, edge, new TEvents::TEvPoison), 1);
-    runtime.Send(IEventHandle::Create(actor, edge, new TEvents::TEvPing,
+    runtime.Send(IEventHandle::New(actor, edge, new TEvents::TEvPoison), 1);
+    runtime.Send(IEventHandle::New(actor, edge, new TEvents::TEvPing,
         IEventHandle::FlagTrackDelivery), 1);
     auto undelivered = runtime.WaitForEdgeActorEvent<TEvents::TEvUndelivered>(edge);
     UNIT_ASSERT_VALUES_EQUAL(undelivered->Get()->SourceType, TEvents::TEvPing::EventType);
@@ -197,7 +197,7 @@ Y_UNIT_TEST_SUITE(TStateStorageSelfhealRecovery) {
 
         auto reply = std::make_unique<TEvNodeConfigInvokeOnRootResult>();
         reply->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK);
-        runtime.Send(IEventHandle::Create(actor, edge, reply.release(), 0, request->Cookie), 1);
+        runtime.Send(IEventHandle::New(actor, edge, reply.release(), 0, request->Cookie), 1);
         request = runtime.WaitForEdgeActorEvent<TEvNodeConfigInvokeOnRoot>(edge, false);
         const auto& introduced = request->Get()->Record.GetReconfigStateStorage().GetStateStorageBoardConfig();
         UNIT_ASSERT_VALUES_EQUAL(introduced.RingGroupsSize(), 2);
@@ -205,7 +205,7 @@ Y_UNIT_TEST_SUITE(TStateStorageSelfhealRecovery) {
         UNIT_ASSERT(!introduced.GetRingGroups(0).GetWriteOnly());
         UNIT_ASSERT_VALUES_EQUAL(introduced.GetRingGroups(1).GetRingGroupActorIdOffset(), 13);
         UNIT_ASSERT(introduced.GetRingGroups(1).GetWriteOnly());
-        runtime.Send(IEventHandle::Create(actor, edge, new TEvents::TEvPoison), 1);
+        runtime.Send(IEventHandle::New(actor, edge, new TEvents::TEvPoison), 1);
     }
 }
 
@@ -265,7 +265,7 @@ Y_UNIT_TEST_SUITE(TDistconfStateStorageSelfhealTest) {
         void ReplyOK() {
             auto result = std::make_unique<TEvNodeConfigInvokeOnRootResult>();
             result->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK);
-            Runtime.Send(IEventHandle::Create(Selfheal, NodeWarden, result.release(), 0, StepCookie), 1);
+            Runtime.Send(IEventHandle::New(Selfheal, NodeWarden, result.release(), 0, StepCookie), 1);
             Runtime.Sim([&] { return Runtime.HasImmediateEvents(); });
         }
     };
@@ -286,7 +286,7 @@ Y_UNIT_TEST_SUITE(TDistconfStateStorageSelfhealTest) {
         TSetup setup;
         setup.ExpectRequest(true);
         const TActorId timer = setup.Runtime.AllocateEdgeActor(1);
-        setup.Runtime.Schedule(TDuration::Seconds(3), IEventHandle::Create(timer, {}, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, 1);
+        setup.Runtime.Schedule(TDuration::Seconds(3), IEventHandle::New(timer, {}, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, 1);
         setup.Runtime.WaitForEdgeActorEvent<TEvents::TEvWakeup>(timer);
         UNIT_ASSERT(setup.Runtime.GetActor(setup.Selfheal));
         const TInstant committed = setup.Runtime.GetClock();
@@ -299,11 +299,11 @@ Y_UNIT_TEST_SUITE(TDistconfStateStorageSelfhealTest) {
         TSetup setup;
         setup.ExpectRequest(true);
         setup.ReplyOK();
-        setup.Runtime.Send(IEventHandle::Create(setup.Selfheal, setup.Client, new TEvents::TEvPoison), 1);
+        setup.Runtime.Send(IEventHandle::New(setup.Selfheal, setup.Client, new TEvents::TEvPoison), 1);
         setup.Runtime.Schedule(TDuration::Seconds(3),
-            IEventHandle::Create(setup.NodeWarden, setup.Client, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, 1);
+            IEventHandle::New(setup.NodeWarden, setup.Client, NActors::NewEvent<TEvents::TEvWakeup>()), nullptr, 1);
         setup.Runtime.WaitForEdgeActorEvent<TEvents::TEvWakeup>(setup.NodeWarden);
-        setup.Runtime.Send(IEventHandle::Create(setup.Client, {}, NActors::NewEvent<TEvents::TEvWakeup>()), 1);
+        setup.Runtime.Send(IEventHandle::New(setup.Client, {}, NActors::NewEvent<TEvents::TEvWakeup>()), 1);
         setup.Runtime.WaitForEdgeActorEvent<TEvents::TEvWakeup>(setup.Client);
     }
 }

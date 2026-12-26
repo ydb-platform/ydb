@@ -259,7 +259,7 @@ namespace {
 
         void HandleUndelivered() {
             Sent.fetch_sub(1, std::memory_order_release);
-            Schedule(Interval, new TEvents::TEvWakeup);
+            Schedule(Interval, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(TEvTestResponse::TPtr& ev) {
@@ -271,7 +271,7 @@ namespace {
                 MaxRttUs.store(rttUs, std::memory_order_release);
             }
             Received.fetch_add(1, std::memory_order_release);
-            Schedule(Interval, new TEvents::TEvWakeup);
+            Schedule(Interval, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         const TActorId Responder;
@@ -712,7 +712,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2Compression) {
         const auto before = sample();
         WaitFor(TDuration::Seconds(20), [&] { return monitor->Connects() > 0; }, "connected");
         const size_t disconnects = monitor->Disconnects();
-        cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), new TEvInterconnect::TEvClosePeerSocket);
+        cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvClosePeerSocket>());
         WaitFor(TDuration::Seconds(20), [&] { return monitor->Disconnects() > disconnects; }, "disconnected");
         UNIT_ASSERT(!WireDelta(sample(), before));
     }

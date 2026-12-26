@@ -31,15 +31,15 @@ namespace NAsyncTest {
             ASYNC_ASSERT_SEQUENCE(sequence, "started");
 
             // Wrong cookie doesn't cause ActorWaitForEvent to resume
-            actor.Receive(new TEvents::TEvWakeup, 120);
+            actor.Receive(NActors::NewEvent<TEvents::TEvWakeup>(), 120);
             ASYNC_ASSERT_SEQUENCE(sequence, "received event 0x00010002");
 
             // Correct cookie but wrong event type doesn't cause ActorWaitForEvent to resume
-            actor.Receive(new TEvents::TEvGone, 123);
+            actor.Receive(NActors::NewEvent<TEvents::TEvGone>(), 123);
             ASYNC_ASSERT_SEQUENCE(sequence, "received event 0x0001000D");
 
             // Correct cookie and event type cause ActorWaitForEvent to resume
-            actor.Receive(new TEvents::TEvWakeup, 123);
+            actor.Receive(NActors::NewEvent<TEvents::TEvWakeup>(), 123);
             ASYNC_ASSERT_SEQUENCE(sequence, "returning", "finished");
         }
 
@@ -112,7 +112,7 @@ namespace NAsyncTest {
             actor.RunSync([&]{ scope.Cancel(); });
             ASYNC_ASSERT_SEQUENCE(sequence, "callback finished", "callback was cancelled", "finished");
 
-            actor.Receive(new TEvents::TEvWakeup, 123);
+            actor.Receive(NActors::NewEvent<TEvents::TEvWakeup>(), 123);
             ASYNC_ASSERT_SEQUENCE(sequence, "received event 0x00010002");
         }
 
@@ -145,7 +145,7 @@ namespace NAsyncTest {
             });
 
             UNIT_ASSERT(cookie != 0);
-            actor.Receive(new TEvents::TEvWakeup, cookie);
+            actor.Receive(NActors::NewEvent<TEvents::TEvWakeup>(), cookie);
             ASYNC_ASSERT_SEQUENCE(sequence, "returning", "finished");
         }
 
@@ -171,7 +171,7 @@ namespace NAsyncTest {
                 Recorded.Cookie = ev->Cookie;
                 Recorded.Sender = ev->Sender;
                 if (Reply) {
-                    Send(ev->Sender, new TEvents::TEvWakeup, 0, ev->Cookie);
+                    Send(ev->Sender, NActors::NewEvent<TEvents::TEvWakeup>(), 0, ev->Cookie);
                 }
             }
 
@@ -198,7 +198,7 @@ namespace NAsyncTest {
                 sequence.push_back("started");
                 Y_DEFER { sequence.push_back("finished"); };
 
-                auto reply = co_await ActorRequest<TEvents::TEvWakeup>(peer, new TEvents::TEvGone);
+                auto reply = co_await ActorRequest<TEvents::TEvWakeup>(peer, NActors::NewEvent<TEvents::TEvGone>());
 
                 UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, recorded.Cookie);
                 UNIT_ASSERT_VALUES_EQUAL(reply->Sender, peer);
@@ -237,7 +237,7 @@ namespace NAsyncTest {
 
                 // the documented way to bound an ActorRequest
                 auto reply = co_await WithTimeout(TDuration::MilliSeconds(10), [&]() -> async<TEvents::TEvWakeup::TPtr> {
-                    co_return co_await ActorRequest<TEvents::TEvWakeup>(peer, new TEvents::TEvGone);
+                    co_return co_await ActorRequest<TEvents::TEvWakeup>(peer, NActors::NewEvent<TEvents::TEvGone>());
                 });
 
                 if (!reply) {
@@ -255,7 +255,7 @@ namespace NAsyncTest {
             UNIT_ASSERT(!state.Destroyed);
 
             // a reply after the timeout is no longer intercepted and reaches the state function
-            actor.Receive(new TEvents::TEvWakeup, recorded.Cookie);
+            actor.Receive(NActors::NewEvent<TEvents::TEvWakeup>(), recorded.Cookie);
             ASYNC_ASSERT_SEQUENCE(sequence, "received event 0x00010002");
         }
 
@@ -275,7 +275,7 @@ namespace NAsyncTest {
                 Y_DEFER { sequence.push_back("finished"); };
 
                 auto reply = co_await ActorRequest<TEvents::TEvUndelivered>(
-                    TActorId(0, "nobody"), new TEvents::TEvWakeup, IEventHandle::FlagTrackDelivery);
+                    TActorId(0, "nobody"), NActors::NewEvent<TEvents::TEvWakeup>(), IEventHandle::FlagTrackDelivery);
 
                 UNIT_ASSERT_VALUES_EQUAL(reply->Get()->SourceType, ui32(TEvents::TEvWakeup::EventType));
                 sequence.push_back("returning");

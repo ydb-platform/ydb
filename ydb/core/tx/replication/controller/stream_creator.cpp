@@ -73,7 +73,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     }
 
     void RequestPermission() {
-        Send(Parent, new TEvPrivate::TEvRequestCreateStream());
+        Send(Parent, NActors::NewEvent<TEvPrivate::TEvRequestCreateStream>());
         Become(&TThis::StateRequestPermission);
     }
 
@@ -381,10 +381,10 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     void Retry() {
         if (std::exchange(Permitted, false)) {
             // Give the slot to other creators while the source is unavailable.
-            Send(Parent, new TEvPrivate::TEvCancelCreateStream());
+            Send(Parent, NActors::NewEvent<TEvPrivate::TEvCancelCreateStream>());
             Released = true;
         }
-        Schedule(RetryDelay, new TEvents::TEvWakeup(RequestCookie));
+        Schedule(RetryDelay, NActors::NewEvent<TEvents::TEvWakeup>(RequestCookie));
     }
 
     void Resume() {
@@ -434,7 +434,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         // Cancellation only releases the limiter; it must not change the
         // persisted stream state as a successful or failed creation would.
         if (!Released) {
-            Send(Parent, new TEvPrivate::TEvCancelCreateStream());
+            Send(Parent, NActors::NewEvent<TEvPrivate::TEvCancelCreateStream>());
         }
         PassAway();
     }

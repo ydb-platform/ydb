@@ -399,7 +399,7 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::SendReply(const TActorId& recipient, ui64 cookie, const TActorId& session,
             std::unique_ptr<IEventBase> replyEv) const {
-        auto handle = IEventHandle::CreateUnique(recipient, SelfId(), replyEv.release(), 0, cookie);
+        auto handle = IEventHandle::MakeUnique(recipient, SelfId(), replyEv.release(), 0, cookie);
         if (session) {
             handle->Rewrite(TEvInterconnect::EvForward, session);
         }

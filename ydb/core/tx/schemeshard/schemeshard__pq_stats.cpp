@@ -149,7 +149,7 @@ void TSchemeShard::ScheduleTopicStatsBatch(const TActorContext& ctx) {
             {"queueSize", TopicStatsQueue.Size()},
         );
 
-        ctx.Schedule(delay, new TEvPrivate::TEvPersistTopicStats());
+        ctx.Schedule(delay, NActors::NewEvent<TEvPrivate::TEvPersistTopicStats>());
         TopicStatsBatchScheduled = true;
     }
 }

@@ -64,7 +64,7 @@ namespace NKikimr::NBsController {
 
         void Bootstrap(const TActorId& parentActorId) {
             ParentActorId = parentActorId;
-            Become(&TThis::StateFunc, UpdatePeriod, new TEvents::TEvWakeup);
+            Become(&TThis::StateFunc, UpdatePeriod, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         STRICT_STFUNC(StateFunc,
@@ -149,7 +149,7 @@ namespace NKikimr::NBsController {
                 UpdatedGroupIds.clear();
             }
 
-            Schedule(UpdatePeriod, new TEvents::TEvWakeup);
+            Schedule(UpdatePeriod, NActors::NewEvent<TEvents::TEvWakeup>());
         }
     };
 

@@ -84,7 +84,7 @@ private:
     void WakeupAfter(TDuration delay, const TActorContext& ctx) {
         if (!WakeupScheduled) {
             WakeupScheduled = true;
-            ctx.Schedule(delay, new TEvents::TEvWakeup());
+            ctx.Schedule(delay, NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 

@@ -50,7 +50,7 @@ Y_UNIT_TEST_SUITE(NodeWardenLatency) {
         UNIT_ASSERT_VALUES_EQUAL(reports, 0);
 
         // A late success from the previous client must not enable the replacement pipe.
-        env.Runtime->Send(IEventHandle::Create(warden, oldPipe,
+        env.Runtime->Send(IEventHandle::New(warden, oldPipe,
             NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(env.TabletId, NKikimrProto::OK, oldPipe, TActorId{}, true, false, 1)), 1);
         env.Sim(TDuration::Seconds(15));
         UNIT_ASSERT_VALUES_EQUAL(reports, 0);
@@ -66,7 +66,7 @@ Y_UNIT_TEST_SUITE(NodeWardenLatency) {
         UNIT_ASSERT_VALUES_EQUAL(receivedSample, sample);
 
         const auto newPipe = pipe;
-        env.Runtime->Send(IEventHandle::Create(warden, oldPipe,
+        env.Runtime->Send(IEventHandle::New(warden, oldPipe,
             NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(env.TabletId, oldPipe, TActorId{})), 1);
         env.Sim(TDuration::Seconds(15));
         UNIT_ASSERT(reports > 1);

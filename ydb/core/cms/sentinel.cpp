@@ -597,12 +597,12 @@ class TConfigUpdater: public TUpdaterBase<TEvSentinel::TEvConfigUpdated, TConfig
 
     void RetryBSC() {
         ++SentinelState->ConfigUpdaterState.BSCAttempt;
-        Schedule(Config.RetryUpdateConfig, new TEvents::TEvWakeup(static_cast<ui64>(RetryCookie::BSC)));
+        Schedule(Config.RetryUpdateConfig, NActors::NewEvent<TEvents::TEvWakeup>(static_cast<ui64>(RetryCookie::BSC)));
     }
 
     void RetryCMS() {
         ++SentinelState->ConfigUpdaterState.CMSAttempt;
-        Schedule(Config.RetryUpdateConfig, new TEvents::TEvWakeup(static_cast<ui64>(RetryCookie::CMS)));
+        Schedule(Config.RetryUpdateConfig, NActors::NewEvent<TEvents::TEvWakeup>(static_cast<ui64>(RetryCookie::CMS)));
     }
 
     void OnRetry(TEvents::TEvWakeup::TPtr& ev) {
@@ -1660,7 +1660,7 @@ class TSentinel: public TActorBootstrapped<TSentinel> {
 
     void MaybeRetry() {
         if (SentinelState->StatusChangeAttempt++ < Config.ChangeStatusRetries && !SentinelState->ChangeRequests.empty()) {
-            Schedule(Config.RetryChangeStatus, new TEvents::TEvWakeup());
+            Schedule(Config.RetryChangeStatus, NActors::NewEvent<TEvents::TEvWakeup>());
         } else {
             SentinelState->StatusChangeAttempt = 0;
 

@@ -620,7 +620,7 @@ public:
 
         // Hive acked; hand the sender and serialized reply to the schemeshard to persist the
         // bindings. That tx answers the HTTP request, so success is reported only once durable.
-        Send(SchemeShard, new TEvPrivate::TEvMoveShardToStoragePool(ShardIdx, std::move(NewBindings), Ev->Sender, std::move(text)));
+        Send(SchemeShard, NActors::NewEvent<TEvPrivate::TEvMoveShardToStoragePool>(ShardIdx, std::move(NewBindings), Ev->Sender, std::move(text)));
         PassAway();
     }
 

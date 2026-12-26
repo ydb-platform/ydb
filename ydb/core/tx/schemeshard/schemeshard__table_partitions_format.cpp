@@ -187,7 +187,7 @@ struct TSchemeShard::TTxTablePartitionsFormatSweepStep : public TTransactionBase
         auto& sweep = Self->TablePartitionsFormatSweep;
 
         if (sweep.Status == TTablePartitionsFormatSweepState::EStatus::Running) {
-            ctx.Schedule(DelayNext, new TEvPrivate::TEvProgressTablePartitionsFormatSweep);
+            ctx.Schedule(DelayNext, NActors::NewEvent<TEvPrivate::TEvProgressTablePartitionsFormatSweep>());
         }
     }
 };
@@ -248,7 +248,7 @@ void TSchemeShard::StartTablePartitionsFormatSweep(NIceDb::TNiceDb& db, bool tar
         .Update(NIceDb::TUpdate<Schema::SysParams::Value>(targetIsShardIdx ? "1" : "0"))
     ;
 
-    Send(SelfId(), new TEvPrivate::TEvProgressTablePartitionsFormatSweep);
+    Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvProgressTablePartitionsFormatSweep>());
 }
 
 void TSchemeShard::PauseTablePartitionsFormatSweep(NIceDb::TNiceDb& db) {
@@ -284,7 +284,7 @@ void TSchemeShard::ResumeTablePartitionsFormatSweep(NIceDb::TNiceDb& db) {
         .Update(NIceDb::TUpdate<Schema::SysParams::Value>("1"))
     ;
 
-    Send(SelfId(), new TEvPrivate::TEvProgressTablePartitionsFormatSweep);
+    Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvProgressTablePartitionsFormatSweep>());
 }
 
 void TSchemeShard::CancelTablePartitionsFormatSweep(NIceDb::TNiceDb& db) {
@@ -356,7 +356,7 @@ void TSchemeShard::ContinueTablePartitionsFormatSweep() {
         {"schemeshard", TabletID()},
     );
 
-    Send(SelfId(), new TEvPrivate::TEvProgressTablePartitionsFormatSweep);
+    Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvProgressTablePartitionsFormatSweep>());
 }
 
 // TablePartitionsFormatSweepAutoStart -- auto start on reboot.

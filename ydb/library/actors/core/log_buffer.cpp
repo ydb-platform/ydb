@@ -1,4 +1,5 @@
 #include "log_buffer.h"
+#include "event_bundle.h"
 
 #include <util/system/yassert.h>
 #include <algorithm>
@@ -12,7 +13,9 @@ TLogBuffer::TLogBuffer(ILoggerMetrics &metrics, const NLog::TSettings &settings)
 {}
 
 size_t TLogBuffer::GetLogCostInBytes(NLog::TEvLog *log) const {
-    return LOG_STRUCTURE_BYTES + log->Line.length();
+    // A detached log keeps its entire allocation until it leaves the buffer.
+    constexpr size_t prefix = NEventBundle::PayloadOffset(alignof(NLog::TEvLog));
+    return sizeof(NLog::TEvLog) + log->Line.length() + (log->HasBundledStorage() ? prefix : 0);
 }
 
 ui16 TLogBuffer::GetPrioIndex(NLog::EPrio prio) {

@@ -112,7 +112,7 @@ public:
     }
 
     TAutoPtr<IEventHandle> AfterRegister(const TActorId& self, const TActorId& parent) override {
-        return IEventHandle::Create(self, parent, NActors::NewEvent<TEvents::TEvBootstrap>());
+        return IEventHandle::New(self, parent, NActors::NewEvent<TEvents::TEvBootstrap>());
     }
 
     void PassAway() override {

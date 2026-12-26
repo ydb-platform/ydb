@@ -39,7 +39,7 @@ namespace NActors {
                 Become(&TAskActor::Waiting);
 
                 if (Timeout_ != TDuration::Max()) {
-                    Schedule(Timeout_, new TTimeout);
+                    Schedule(Timeout_, NActors::NewEvent<TTimeout>());
                 }
             }
 

@@ -57,7 +57,7 @@ namespace NKikimr::NStorage {
         for (const auto& [sessionId, actorId] : DynamicConfigSubscribers) {
             auto ev = std::make_unique<TEvNodeWardenDynamicConfigPush>();
             ev->Record.MutableCacheUpdate()->CopyFrom(updates);
-            auto handle = IEventHandle::CreateUnique(actorId, SelfId(), ev.release());
+            auto handle = IEventHandle::MakeUnique(actorId, SelfId(), ev.release());
             handle->Rewrite(TEvInterconnect::EvForward, sessionId);
             TActivationContext::Send(std::move(handle));
         }

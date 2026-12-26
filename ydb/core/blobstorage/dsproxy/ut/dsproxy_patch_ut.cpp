@@ -338,7 +338,7 @@ NKikimrProto::EReplyStatus GetVMovedPatchResultStatus(EMovedPatchCase movedCase)
 
 template <typename THandle, typename TEventHolder>
 void SendByHandle(TTestBasicRuntime &runtime, const THandle &oldHandle, TEventHolder &&ev) {
-    runtime.Send(IEventHandle::Create(oldHandle->Sender, oldHandle->Recipient, ev.release(), oldHandle->Flags, oldHandle->Cookie));
+    runtime.Send(IEventHandle::New(oldHandle->Sender, oldHandle->Recipient, ev.release(), oldHandle->Flags, oldHandle->Cookie));
 }
 
 void ReceivePatchResult(TTestBasicRuntime &runtime, const TTestArgs &args, NKikimrProto::EReplyStatus status) {
@@ -537,7 +537,7 @@ void ConductVMovedPatch(TTestBasicRuntime &runtime, const TTestArgs &args, EMove
     if (movedCase == EMovedPatchCase::MissingStatus) {
         // BS_QUEUE rejects a reply without status, so it goes straight to the request actor
         vPatchResult->Record.ClearStatus();
-        runtime.Send(IEventHandle::Create(patchActorId, handle->Recipient, vPatchResult.release(), 0, expectedCookie));
+        runtime.Send(IEventHandle::New(patchActorId, handle->Recipient, vPatchResult.release(), 0, expectedCookie));
     } else {
         SendByHandle(runtime, handle, std::move(vPatchResult));
     }
@@ -611,7 +611,7 @@ TEvBlobStorage::TEvPatch::TPtr CreatePatch(TTestBasicRuntime &runtime, const TDS
             args.OriginalGroupId, args.OriginalId, args.PatchedId, args.MaskForCookieBruteForcing, std::move(diffs),
             args.Diffs.size(), deadline);
     TEvBlobStorage::TEvPatch::TPtr ev(static_cast<TEventHandle<TEvBlobStorage::TEvPatch>*>(
-            IEventHandle::Create(env.FakeProxyActorId, env.FakeProxyActorId, patch.release())));
+            IEventHandle::New(env.FakeProxyActorId, env.FakeProxyActorId, patch.release())));
     return ev;
 }
 
@@ -678,7 +678,7 @@ class TMirror3dcVPatchActorTest {
     // BS_QUEUE rejects replies without status and drops duplicates, so malformed replies go straight to the request actor
     template <typename TRequest, typename TReply>
     void SendToPatchActor(const TRequest& request, std::unique_ptr<TReply> reply) {
-        Runtime.Send(IEventHandle::Create(PatchActorId, request->Recipient, reply.release(), 0,
+        Runtime.Send(IEventHandle::New(PatchActorId, request->Recipient, reply.release(), 0,
             request->Get()->Record.GetCookie()));
     }
 

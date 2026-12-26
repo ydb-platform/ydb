@@ -78,7 +78,7 @@ Y_UNIT_TEST_SUITE(ActorException) {
         bool OnUnhandledException(const std::exception& e) override {
             Y_ABORT_UNLESS(TypeName(e) == "std::runtime_error");
             ++ExceptionsHandled;
-            Send(SelfId(), new TEvents::TEvWakeup);
+            Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
             return true;
         }
 
@@ -131,7 +131,7 @@ Y_UNIT_TEST_SUITE(ActorException) {
 
         TManualEvent doneEvent;
         const TActorId actorId = actorSystem.Register(new TActorHandlerExceptionActor(doneEvent));
-        actorSystem.Send(actorId, new TEvents::TEvWakeup);
+        actorSystem.Send(actorId, NActors::NewEvent<TEvents::TEvWakeup>());
         doneEvent.WaitI();
 
         actorSystem.Stop();
@@ -207,7 +207,7 @@ Y_UNIT_TEST_SUITE(ActorException) {
                 Y_UNUSED(ev);
                 if (WarmupEvents) {
                     --WarmupEvents;
-                    Send(SelfId(), new TEvents::TEvWakeup);
+                    Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
                     return;
                 }
                 TUnwindProbe probe;
@@ -381,7 +381,7 @@ Y_UNIT_TEST_SUITE(ActorException) {
                 actorSystem.Start();
                 IActor* actor = new TActorType(warmupEvents);
                 const TActorId actorId = actorSystem.Register(actor);
-                actorSystem.Send(actorId, new TEvents::TEvWakeup);
+                actorSystem.Send(actorId, NActors::NewEvent<TEvents::TEvWakeup>());
 
                 TManualEvent neverSignaled;
                 neverSignaled.WaitI();

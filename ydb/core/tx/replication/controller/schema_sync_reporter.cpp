@@ -137,7 +137,7 @@ class TSchemaSyncFallbackReporter: public TActorBootstrapped<TSchemaSyncFallback
 
     void Retry() {
         YDB_LOG_DEBUG("Retry");
-        Schedule(RetryInterval, new TEvents::TEvWakeup);
+        Schedule(RetryInterval, NActors::NewEvent<TEvents::TEvWakeup>());
         Become(&TThis::StateRetry);
     }
 

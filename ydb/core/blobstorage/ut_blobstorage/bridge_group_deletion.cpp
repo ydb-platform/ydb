@@ -349,7 +349,7 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
 
         UNIT_ASSERT_VALUES_EQUAL(findDonorActor(), originalActor);
         restartedSize.reset();
-        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), {},
+        env.Runtime->Send(IEventHandle::New(MakeBlobStorageNodeWardenID(nodeId), {},
             NActors::NewEvent<TEvBlobStorage::TEvAskRestartVDisk>(pdiskId, donorId)), nodeId);
         env.Sim(TDuration::Seconds(10));
         checkDonor();
@@ -549,7 +549,7 @@ Y_UNIT_TEST_SUITE(BridgeGroupDeletion) {
         env.WithQueueId(movedVDiskId, NKikimrBlobStorage::EVDiskQueueId::PutTabletLog, [&](TActorId queueId) {
             const TActorId edge = env.Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
             const TString data = "data";
-            env.Runtime->Send(IEventHandle::Create(queueId, edge, new TEvBlobStorage::TEvVPut(TLogoBlobID(1, 1, 1, 0,
+            env.Runtime->Send(IEventHandle::New(queueId, edge, new TEvBlobStorage::TEvVPut(TLogoBlobID(1, 1, 1, 0,
                 data.size(), 0, 1), TRope(data), movedVDiskId, false, nullptr, TInstant::Max(),
                 NKikimrBlobStorage::EPutHandleClass::TabletLog, false)), queueId.NodeId());
             const auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVPutResult>(edge);

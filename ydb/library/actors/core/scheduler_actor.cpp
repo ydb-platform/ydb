@@ -94,7 +94,7 @@ namespace NActors {
             new_time.it_interval.tv_nsec = Cfg.ResolutionMicroseconds * 1000;
             int ret = timerfd_settime(TimerDescriptor->GetDescriptor(), 0, &new_time, NULL);
             Y_ABORT_UNLESS(ret != -1, "timerfd_settime() failed with %s", strerror(errno));
-            const bool success = ctx.Send(PollerActor, new TEvPollerRegister(TimerDescriptor, SelfId(), {}));
+            const bool success = ctx.Send(PollerActor, NActors::NewEvent<TEvPollerRegister>(TimerDescriptor, SelfId(), TActorId()));
             Y_ABORT_UNLESS(success);
 
             RealTime = RelaxedLoad(CurrentTimestamp);

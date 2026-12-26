@@ -293,7 +293,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         auto event = NActors::MakeEventUnique<TEvCommitVDiskMetadata>(MakeElectionState(pending.Term, pending.Vote));
         const ui64 cookie = pending.Cookie;
         PendingMetadata = std::move(pending);
-        ctx.Send(IEventHandle::Create(MetadataActor, SelfId(), event.release(), 0, cookie));
+        ctx.Send(IEventHandle::New(MetadataActor, SelfId(), event.release(), 0, cookie));
     }
 
     void StartGenerationReset(const TActorContext& ctx) {

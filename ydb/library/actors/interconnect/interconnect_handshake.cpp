@@ -218,7 +218,7 @@ namespace NActors {
 
             void RegisterInPoller() {
                 Y_ABORT_UNLESS(!PollerToken);
-                const bool success = Actor->Send(MakePollerActorId(), new TEvPollerRegister(Socket, Actor->SelfActorId, Actor->SelfActorId));
+                const bool success = Actor->Send(MakePollerActorId(), NActors::NewEvent<TEvPollerRegister>(Socket, Actor->SelfActorId, Actor->SelfActorId));
                 Y_ABORT_UNLESS(success);
                 auto result = Actor->WaitForSpecificEvent<TEvPollerRegisterResult>("RegisterPoller");
                 PollerToken = std::move(result->Get()->PollerToken);
@@ -472,7 +472,7 @@ namespace NActors {
             }
             StopRdmaSyncActor();
             if (SubscribedForConnection) {
-                SendToProxy(MakeHolder<TEvSubscribeForConnection>(*HandshakeId, false));
+                SendToProxy(NActors::MakeEventUnique<TEvSubscribeForConnection>(*HandshakeId, false));
             }
         }
 
@@ -507,7 +507,7 @@ namespace NActors {
             }
 
             Deadline = TActivationContext::Monotonic() + timeout;
-            Schedule(Deadline, new TEvents::TEvWakeup);
+            Schedule(Deadline, NActors::NewEvent<TEvents::TEvWakeup>());
             TRdmaPreinitedSessionPtr rdmaPreinitSession;
             try {
                 std::optional<NActorsInterconnect::TRdmaCred> rdmaIncomingRead;
@@ -587,7 +587,7 @@ namespace NActors {
                 TEvHandshakeDone::TRdmaResult rdmaResult = (Rdma.Qp && Rdma.Cq)
                     ? TEvHandshakeDone::TRdmaResult(std::move(Rdma.Qp), std::move(Rdma.Cq), std::move(rdmaPreinitSession))
                     : TEvHandshakeDone::TRdmaResult(TEvHandshakeDone::TRdmaResult::TDisabled(RunDelayedRdmaHandshake));
-                SendToProxy(MakeHolder<TEvHandshakeDone>(std::move(MainChannel.GetSocketRef()), PeerVirtualId, SelfVirtualId,
+                SendToProxy(NActors::MakeEventUnique<TEvHandshakeDone>(std::move(MainChannel.GetSocketRef()), PeerVirtualId, SelfVirtualId,
                     *NextPacketFromPeer, ProgramInfo->Release(), std::move(Params), std::move(ExternalDataChannel.GetSocketRef()),
                     std::move(rdmaResult)));
             }
@@ -601,7 +601,7 @@ namespace NActors {
             // wrap current socket with secure one
             connection.ResetPollerToken();
             TIntrusivePtr<NInterconnect::TStreamSocket>& socketRef = connection.GetSocketRef();
-            auto ev = AskProxy<TEvSecureSocket>(MakeHolder<TEvGetSecureSocket>(socketRef), "AskProxy(TEvSecureContext)");
+            auto ev = AskProxy<TEvSecureSocket>(NActors::MakeEventUnique<TEvGetSecureSocket>(socketRef), "AskProxy(TEvSecureContext)");
             TIntrusivePtr<NInterconnect::TSecureSocket> secure = std::move(ev->Get()->Socket); // remember for further use
             socketRef = secure; // replace the socket within the connection
             connection.RegisterInPoller(); // re-register in poller
@@ -1119,7 +1119,7 @@ namespace NActors {
 
                 ui32 pending = 0;
                 for (TActorId actorId : Common->ConnectionCheckerActorIds) {
-                    Send(actorId, new TEvInterconnect::TEvPrepareOutgoingConnection(PeerNodeId));
+                    Send(actorId, NActors::NewEvent<TEvInterconnect::TEvPrepareOutgoingConnection>(PeerNodeId));
                     ++pending;
                 }
                 while (pending--) {
@@ -1167,7 +1167,7 @@ namespace NActors {
                     }
                     auto& actors = Common->ConnectionCheckerActorIds;
                     for (size_t i = 0; i < actors.size(); ++i) {
-                        Send(actors[i], new TEvInterconnect::TEvNotifyOutgoingConnectionEstablished(PeerNodeId, success,
+                        Send(actors[i], NActors::NewEvent<TEvInterconnect::TEvNotifyOutgoingConnectionEstablished>(PeerNodeId, success,
                             i + 1 != actors.size()
                                 ? THashMap(params)
                                 : std::move(params)));
@@ -1277,7 +1277,7 @@ namespace NActors {
         std::vector<NInterconnect::TAddress> ResolvePeer() {
             // issue request to a nameservice to resolve peer node address
             const auto mono = TActivationContext::Monotonic();
-            Send(Common->NameserviceId, new TEvInterconnect::TEvResolveNode(PeerNodeId, Deadline));
+            Send(Common->NameserviceId, NActors::NewEvent<TEvInterconnect::TEvResolveNode>(PeerNodeId, Deadline));
 
             // wait for the result
             auto ev = WaitForSpecificEvent<TEvResolveError, TEvLocalNodeInfo, TEvInterconnect::TEvNodeAddress>(
@@ -1378,7 +1378,7 @@ namespace NActors {
                         Fail(TEvHandshakeFail::HANDSHAKE_FAIL_PERMANENT, "Incorrect packet from peer");
                     }
                     HandshakeId = params.GetHandshakeId();
-                    SendToProxy(MakeHolder<TEvSubscribeForConnection>(*HandshakeId, true));
+                    SendToProxy(NActors::MakeEventUnique<TEvSubscribeForConnection>(*HandshakeId, true));
                     SubscribedForConnection = true;
                     break;
                 }
@@ -1388,14 +1388,14 @@ namespace NActors {
                         Fail(TEvHandshakeFail::HANDSHAKE_FAIL_PERMANENT, "Incorrect packet from peer");
                     }
                     MainChannel.ResetPollerToken();
-                    SendToProxy(MakeHolder<TEvReportConnection>(params.GetHandshakeId(), std::move(MainChannel.GetSocketRef())));
+                    SendToProxy(NActors::MakeEventUnique<TEvReportConnection>(params.GetHandshakeId(), std::move(MainChannel.GetSocketRef())));
                     throw TExHandshakeFailed();
                 }
             }
 
             if (request.Header.PeerVirtualId) {
                 // issue request to the proxy and wait for the response
-                auto reply = AskProxy<TEvHandshakeAck, TEvHandshakeNak>(MakeHolder<TEvHandshakeAsk>(
+                auto reply = AskProxy<TEvHandshakeAck, TEvHandshakeNak>(NActors::MakeEventUnique<TEvHandshakeAsk>(
                     request.Header.SelfVirtualId, request.Header.PeerVirtualId, request.Header.NextPacket),
                     "TEvHandshakeAsk");
                 if (auto *ack = reply->CastAsLocal<TEvHandshakeAck>()) {
@@ -1430,7 +1430,7 @@ namespace NActors {
                 SendInitialPacket(MainChannel);
 
                 // wait for extended request
-                auto ev = MakeHolder<TEvHandshakeRequest>();
+                auto ev = NActors::MakeEventUnique<TEvHandshakeRequest>();
                 auto& request = ev->Record;
                 if (!request.ParseFromString(ReceiveExBlock(MainChannel, "ExRequest"))) {
                     Fail(TEvHandshakeFail::HANDSHAKE_FAIL_PERMANENT, "Incorrect THandshakeRequest");
@@ -1546,7 +1546,7 @@ namespace NActors {
                 if (Params.UseExternalDataChannel) {
                     if (request.HasHandshakeId()) {
                         HandshakeId = request.GetHandshakeId();
-                        SendToProxy(MakeHolder<TEvSubscribeForConnection>(*HandshakeId, true));
+                        SendToProxy(NActors::MakeEventUnique<TEvSubscribeForConnection>(*HandshakeId, true));
                         SubscribedForConnection = true;
                     } else {
                         generateError("Peer has requested ExternalDataChannel feature, but did not provide HandshakeId");
@@ -1636,7 +1636,7 @@ namespace NActors {
                     ui32 pending = 0;
                     auto& actors = Common->ConnectionCheckerActorIds;
                     for (size_t i = 0; i < actors.size(); ++i) {
-                        Send(actors[i], new TEvInterconnect::TEvCheckIncomingConnection(PeerNodeId, i + 1 != actors.size()
+                        Send(actors[i], NActors::NewEvent<TEvInterconnect::TEvCheckIncomingConnection>(PeerNodeId, i + 1 != actors.size()
                             ? THashMap(params)
                             : std::move(params)));
                         ++pending;
@@ -1865,7 +1865,7 @@ namespace NActors {
         }
 
         NInterconnect::NRdma::ICq::TPtr CreateRdmaCq(NInterconnect::NRdma::TRdmaCtx* rdmaCtx) {
-            const bool success = Send(NInterconnect::NRdma::MakeCqActorId(), new NInterconnect::NRdma::TEvGetCqHandle(rdmaCtx));
+            const bool success = Send(NInterconnect::NRdma::MakeCqActorId(), NActors::NewEvent<NInterconnect::NRdma::TEvGetCqHandle>(rdmaCtx));
             if (!success) {
                 YDB_LOG_CRIT_COMP(::NActorsServices::INTERCONNECT, "Cq service is not configured. This is a bug",
                     {"logPrefix", LogPrefix},
@@ -2004,9 +2004,9 @@ namespace NActors {
             return rdmaReadAck;
         }
 
-        void SendToProxy(THolder<IEventBase> ev) {
+        void SendToProxy(std::unique_ptr<IEventBase> ev) {
             Y_ABORT_UNLESS(PeerNodeId);
-            Send(GetActorSystem()->InterconnectProxy(PeerNodeId), ev.Release());
+            Send(GetActorSystem()->InterconnectProxy(PeerNodeId), ev.release());
         }
 
         template <typename TEvent>
@@ -2022,13 +2022,13 @@ namespace NActors {
         }
 
         template <typename TEvent>
-        THolder<typename TEvent::THandle> AskProxy(THolder<IEventBase> ev, TString state) {
+        THolder<typename TEvent::THandle> AskProxy(std::unique_ptr<IEventBase> ev, TString state) {
             SendToProxy(std::move(ev));
             return WaitForSpecificEvent<TEvent>(std::move(state));
         }
 
         template <typename T1, typename T2, typename... TOther>
-        THolder<IEventHandle> AskProxy(THolder<IEventBase> ev, TString state) {
+        THolder<IEventHandle> AskProxy(std::unique_ptr<IEventBase> ev, TString state) {
             SendToProxy(std::move(ev));
             return WaitForSpecificEvent<T1, T2, TOther...>(std::move(state));
         }
@@ -2075,7 +2075,7 @@ namespace NActors {
             }
 
             if (PeerNodeId) {
-                SendToProxy(MakeHolder<TEvHandshakeFail>(failType, std::move(msg), PeerHostName, std::move(peerError), detailedReason));
+                SendToProxy(NActors::MakeEventUnique<TEvHandshakeFail>(failType, std::move(msg), PeerHostName, std::move(peerError), detailedReason));
             }
 
             throw TExHandshakeFailed() << explanation;
@@ -2093,7 +2093,7 @@ namespace NActors {
 
         THolder<TEvInterconnect::TNodeInfo> GetPeerNodeInfo() {
             Y_ABORT_UNLESS(PeerNodeId);
-            Send(Common->NameserviceId, new TEvInterconnect::TEvGetNode(PeerNodeId, Deadline));
+            Send(Common->NameserviceId, NActors::NewEvent<TEvInterconnect::TEvGetNode>(PeerNodeId, Deadline));
             auto response = WaitForSpecificEvent<TEvInterconnect::TEvNodeInfo>("GetPeerNodeInfo");
             return std::move(response->Get()->Node);
         }

@@ -69,7 +69,7 @@ protected:
         Stats.LastRunMovements = Reassigns;
         Stats.IsRunningNow = false;
         Hive->RemoveSubActor(this);
-        Send(Hive->SelfId(), new TEvPrivate::TEvStorageBalancerOut());
+        Send(Hive->SelfId(), NActors::NewEvent<TEvPrivate::TEvStorageBalancerOut>());
         return IActor::PassAway();
     }
 

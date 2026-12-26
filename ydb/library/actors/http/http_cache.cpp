@@ -209,7 +209,7 @@ public:
 
     void Bootstrap() {
         //
-        Become(&THttpOutgoingCacheActor::StateWork, RefreshTimeout, new NActors::TEvents::TEvWakeup());
+        Become(&THttpOutgoingCacheActor::StateWork, RefreshTimeout, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
     }
 
     static TString GetCacheHeadersKey(const THttpOutgoingRequest* request, const TCachePolicy& policy) {
@@ -322,7 +322,7 @@ public:
                     waiter.Span.EndError(error2);
                 }
             }
-            Send(waiter.Request->Sender, new TEvHttpProxy::TEvHttpIncomingResponse(waiter.Request->Get()->Request, response2, error2), 0, waiter.Request->Cookie);
+            Send(waiter.Request->Sender, NActors::NewEvent<TEvHttpProxy::TEvHttpIncomingResponse>(waiter.Request->Get()->Request, response2, error2), 0, waiter.Request->Cookie);
         }
         cacheRecord.Waiters.clear();
         TString error;
@@ -405,7 +405,7 @@ public:
                         span.EndError(it->second.Error);
                     }
                 }
-                Send(event->Sender, new TEvHttpProxy::TEvHttpIncomingResponse(event->Get()->Request, response, it->second.Error), 0, event->Cookie);
+                Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvHttpIncomingResponse>(event->Get()->Request, response, it->second.Error), 0, event->Cookie);
                 it->second.DeathTime = NActors::TActivationContext::Now() + it->second.CachePolicy.TimeToExpire; // prolong active cache items
                 return;
             }
@@ -427,7 +427,7 @@ public:
             YDB_LOG_DEBUG("OutgoingInitiate",
                 {"cacheRecordName", it->second.GetName()});
             it->second.FetchStartedAt = NActors::TActivationContext::Now();
-            Send(HttpProxyId, new TEvHttpProxy::TEvHttpOutgoingRequest(it->second.OutgoingRequest, it->second.Timeout));
+            Send(HttpProxyId, NActors::NewEvent<TEvHttpProxy::TEvHttpOutgoingRequest>(it->second.OutgoingRequest, it->second.Timeout));
         }
         it->second.DeathTime = NActors::TActivationContext::Now() + it->second.CachePolicy.TimeToExpire;
         it->second.Waiters.emplace_back(std::move(event), std::move(span));
@@ -485,7 +485,7 @@ public:
             requestJson["CacheRecordId"] = key.GetId();
         }
 
-        Send(event->Sender, new TEvHttpProxy::TEvHttpDumpStateResponse(NJson::WriteJson(result, false, true)), 0, event->Cookie);
+        Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvHttpDumpStateResponse>(NJson::WriteJson(result, false, true)), 0, event->Cookie);
     }
 
     void HandleRefresh() {
@@ -503,7 +503,7 @@ public:
                     it->second.OutgoingRequest = it->second.Request->Duplicate(extraHeaders);
                     OutgoingRequests[it->second.OutgoingRequest.Get()] = it->first;
                     it->second.FetchStartedAt = NActors::TActivationContext::Now();
-                    Send(HttpProxyId, new TEvHttpProxy::TEvHttpOutgoingRequest(it->second.OutgoingRequest, it->second.Timeout));
+                    Send(HttpProxyId, NActors::NewEvent<TEvHttpProxy::TEvHttpOutgoingRequest>(it->second.OutgoingRequest, it->second.Timeout));
                 } else {
                     YDB_LOG_DEBUG("OutgoingForget",
                         {"cacheRecordName", it->second.GetName()});
@@ -515,7 +515,7 @@ public:
                 }
             }
         }
-        Schedule(RefreshTimeout, new NActors::TEvents::TEvWakeup());
+        Schedule(RefreshTimeout, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
     }
 
     STATEFN(StateWork) {
@@ -648,7 +648,7 @@ public:
 
     void Bootstrap() {
         //
-        Become(&THttpIncomingCacheActor::StateWork, RefreshTimeout, new NActors::TEvents::TEvWakeup());
+        Become(&THttpIncomingCacheActor::StateWork, RefreshTimeout, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
     }
 
     static TString GetCacheHeadersKey(const THttpIncomingRequest* request, const TCachePolicy& policy) {
@@ -766,7 +766,7 @@ public:
             cacheRecord.Request = cacheRecord.Request->Duplicate(extraHeaders);
             cacheRecord.Request->AcceptEncoding.Clear(); // disable compression
             IncomingRequests[cacheRecord.Request.Get()] = cacheKey;
-            Send(handler, new TEvHttpProxy::TEvHttpIncomingRequest(cacheRecord.Request));
+            Send(handler, NActors::NewEvent<TEvHttpProxy::TEvHttpIncomingRequest>(cacheRecord.Request));
         } else {
             YDB_LOG_ERROR("Can't find cache handler",
                 {"cacheRecordName", cacheRecord.GetName()});
@@ -783,7 +783,7 @@ public:
             if (waiter.Span) {
                 waiter.Span.EndError("Timeout");
             }
-            Send(waiter.Request->Sender, new TEvHttpProxy::TEvHttpOutgoingResponse(response));
+            Send(waiter.Request->Sender, NActors::NewEvent<TEvHttpProxy::TEvHttpOutgoingResponse>(response));
         }
         CacheStats.erase(GetCacheStatsKey(it->first));
         Cache.erase(it);
@@ -803,7 +803,7 @@ public:
 
     void Handle(TEvHttpProxy::TEvRegisterHandler::TPtr& event) {
         Handlers[event->Get()->Path] = event->Get()->Handler;
-        Send(HttpProxyId, new TEvHttpProxy::TEvRegisterHandler(event->Get()->Path, SelfId()));
+        Send(HttpProxyId, NActors::NewEvent<TEvHttpProxy::TEvRegisterHandler>(event->Get()->Path, SelfId()));
     }
 
     void Handle(TEvHttpProxy::TEvHttpOutgoingResponse::TPtr& event) {
@@ -866,7 +866,7 @@ public:
             }
             THttpOutgoingResponsePtr response2;
             response2 = response->Duplicate(waiter.Request->Get()->Request, extraHeaders);
-            Send(waiter.Request->Sender, new TEvHttpProxy::TEvHttpOutgoingResponse(response2));
+            Send(waiter.Request->Sender, NActors::NewEvent<TEvHttpProxy::TEvHttpOutgoingResponse>(response2));
         }
         cacheRecord.Waiters.clear();
         if (cacheRecord.FetchStartedAt && now >= cacheRecord.FetchStartedAt) {
@@ -984,7 +984,7 @@ public:
                         span.EndError("No cached response");
                     }
                 }
-                Send(event->Sender, new TEvHttpProxy::TEvHttpOutgoingResponse(response));
+                Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvHttpOutgoingResponse>(response));
                 return;
             }
             RecordCacheMiss(key);
@@ -1073,7 +1073,7 @@ public:
             requestJson["CacheRecordId"] = key.GetId();
         }
 
-        Send(event->Sender, new TEvHttpProxy::TEvHttpDumpStateResponse(NJson::WriteJson(result, false, true)), 0, event->Cookie);
+        Send(event->Sender, NActors::NewEvent<TEvHttpProxy::TEvHttpDumpStateResponse>(NJson::WriteJson(result, false, true)), 0, event->Cookie);
     }
 
     void HandleRefresh() {
@@ -1094,7 +1094,7 @@ public:
                 }
             }
         }
-        Schedule(RefreshTimeout, new NActors::TEvents::TEvWakeup());
+        Schedule(RefreshTimeout, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
     }
 
     STATEFN(StateWork) {

@@ -896,8 +896,8 @@ public:
         ++Requests;
 
         Become(&TThis::StateWait);
-        Schedule(TDuration::MilliSeconds(Timeout.MilliSeconds() / 2), new TEvents::TEvWakeup(TimeoutBSC)); // 50% timeout (for bsc)
-        Schedule(Timeout, new TEvents::TEvWakeup(TimeoutFinal)); // timeout for the rest
+        Schedule(TDuration::MilliSeconds(Timeout.MilliSeconds() / 2), NActors::NewEvent<TEvents::TEvWakeup>(TimeoutBSC)); // 50% timeout (for bsc)
+        Schedule(Timeout, NActors::NewEvent<TEvents::TEvWakeup>(TimeoutFinal)); // timeout for the rest
     }
 
     bool HaveAllBSControllerInfo() {
@@ -4415,7 +4415,7 @@ void TNodeCheckRequest<NMon::TEvHttpInfo>::Bootstrap() {
     TBase::Send(whiteboardServiceId, new TEvWhiteboard::TEvSystemStateRequest());
     const auto& params(Request->Request.GetParams());
     Timeout = TDuration::MilliSeconds(FromStringWithDefault<ui32>(params.Get("timeout"), Timeout.MilliSeconds()));
-    TBase::Become(&TThis::StateWork, Timeout, new TEvents::TEvWakeup());
+    TBase::Become(&TThis::StateWork, Timeout, NActors::NewEvent<TEvents::TEvWakeup>());
 }
 
 class THealthCheckService : public TActorBootstrapped<THealthCheckService> {

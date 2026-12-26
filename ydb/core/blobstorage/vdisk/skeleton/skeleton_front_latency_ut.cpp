@@ -110,7 +110,7 @@ namespace NKikimr {
             IEventBase* event,
             ui32 eventType) {
             const ui64 before = runtime.GetCounter(eventType);
-            runtime.Send(IEventHandle::Create(skeletonFrontId, edgeActor, event));
+            runtime.Send(IEventHandle::New(skeletonFrontId, edgeActor, event));
             if (runtime.GetCounter(eventType) == before) {
                 DispatchUntil(runtime, skeletonFrontId, eventType);
             }
@@ -321,7 +321,7 @@ namespace NKikimr {
                 put->GetBufferBytes(),
                 1,
                 status == NKikimrProto::OK ? TString() : TString("test error"));
-            std::unique_ptr<IEventHandle> resultHandle = IEventHandle::CreateUnique(
+            std::unique_ptr<IEventHandle> resultHandle = IEventHandle::MakeUnique(
                 putHandle->Sender,
                 env.SkeletonId,
                 result.release());

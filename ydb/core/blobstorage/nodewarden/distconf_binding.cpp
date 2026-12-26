@@ -34,7 +34,7 @@ namespace NKikimr::NStorage {
         void ScheduleProbe() {
             const auto jitter = TDuration::MilliSeconds(RandomNumber<ui32>(5000));
             TActivationContext::Schedule(ProbeInterval + jitter,
-                IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
+                IEventHandle::New(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
         }
 
         bool NeedsBridgeDiscovery() const {
@@ -72,13 +72,13 @@ namespace NKikimr::NStorage {
         void Request() {
             auto request = std::make_unique<TEvNodeConfigInvokeOnRoot>();
             request->Record.MutableQueryWorkingRoot();
-            auto handle = IEventHandle::CreateUnique(MakeBlobStorageNodeWardenID(Binding.NodeId), SelfId(),
+            auto handle = IEventHandle::MakeUnique(MakeBlobStorageNodeWardenID(Binding.NodeId), SelfId(),
                 request.release(), 0, ++RequestCookie);
             handle->Rewrite(TEvInterconnect::EvForward, Binding.SessionId);
             TActivationContext::Send(std::move(handle));
             Waiting = true;
             TActivationContext::Schedule(ProbeTimeout,
-                IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
+                IEventHandle::New(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
         }
 
         void HandleWakeup(STATEFN_SIG) {
@@ -211,13 +211,13 @@ namespace NKikimr::NStorage {
             Waiting = true;
             Send(Keeper->SelfId(), request.release(), 0, ++RequestCookie);
             TActivationContext::Schedule(TDuration::Seconds(30),
-                                         IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
+                                         IEventHandle::New(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
         }
 
         void Retry() {
             Waiting = false;
             TActivationContext::Schedule(TDuration::Seconds(1),
-                                         IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
+                                         IEventHandle::New(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, RequestCookie));
         }
 
         void Handle(TEvNodeConfigInvokeOnRootResult::TPtr ev) {
@@ -570,7 +570,7 @@ namespace NKikimr::NStorage {
         if (closest != TMonotonic::Max() && !Scheduled) {
             YDB_LOG_DEBUG("Delaying bind",
                 {"marker", "NWDC30"});
-            TActivationContext::Schedule(closest, IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, 0));
+            TActivationContext::Schedule(closest, IEventHandle::New(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, 0));
             Scheduled = true;
         }
     }
@@ -580,7 +580,7 @@ namespace NKikimr::NStorage {
 
         Y_ABORT_UNLESS(nodeId != SelfId().NodeId());
         Binding.emplace(nodeId, ++BindingCookie);
-        TActivationContext::Schedule(BindRequestTimeout, IEventHandle::Create(TEvPrivate::EvBindingTimeout, 0,
+        TActivationContext::Schedule(BindRequestTimeout, IEventHandle::New(TEvPrivate::EvBindingTimeout, 0,
                                                                           SelfId(), {}, nullptr, Binding->Cookie));
 
         const TActorId sessionId = SubscribeToPeerNode(Binding->NodeId, TActorId());
@@ -652,7 +652,7 @@ namespace NKikimr::NStorage {
         if (const TActorId sessionId = SubscribeToPeerNode(nodeId, {})) {
             SendRootProbe(sessionId);
         }
-        TActivationContext::Schedule(BindRequestTimeout, IEventHandle::Create(TEvPrivate::EvRootProbeTimeout, 0,
+        TActivationContext::Schedule(BindRequestTimeout, IEventHandle::New(TEvPrivate::EvRootProbeTimeout, 0,
                                                                           SelfId(), {}, nullptr, RootProbe->Cookie));
     }
 
@@ -733,7 +733,7 @@ namespace NKikimr::NStorage {
             // we are not going to subscribe with this subscription; check if we have any other pending subscriptions
             // for this node, and unsubscribe if not
             if (!SubscribedSessions.contains(nodeId)) {
-                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, ev->Sender, SelfId(), nullptr, 0));
+                TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Unsubscribe, 0, ev->Sender, SelfId(), nullptr, 0));
             }
             return;
         }
@@ -889,7 +889,7 @@ namespace NKikimr::NStorage {
                 Y_ABORT_UNLESS(jt->second == nodeId);
                 SubscriptionCookieMap.erase(jt);
                 if (isRemovedStaticNode) {
-                    TActivationContext::Send(IEventHandle::Create(TEvInterconnect::EvDisconnect, 0,
+                    TActivationContext::Send(IEventHandle::New(TEvInterconnect::EvDisconnect, 0,
                         TActivationContext::InterconnectProxy(nodeId), {}, nullptr, 0));
                 }
             } else {
@@ -898,7 +898,7 @@ namespace NKikimr::NStorage {
                 const ui32 event = isRemovedStaticNode
                     ? TEvents::TSystem::Poison
                     : TEvents::TSystem::Unsubscribe;
-                TActivationContext::Send(IEventHandle::Create(event, 0, subs.SessionId, SelfId(), nullptr, 0));
+                TActivationContext::Send(IEventHandle::New(event, 0, subs.SessionId, SelfId(), nullptr, 0));
             }
             SubscribedSessions.erase(it);
         }
@@ -918,7 +918,7 @@ namespace NKikimr::NStorage {
             // start subscription; always subscribe to the proxy to get the latest working session actor
             subs.SubscriptionCookie = NextSubscribeCookie++;
             SubscriptionCookieMap.emplace(subs.SubscriptionCookie, nodeId);
-            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Subscribe, 0,
+            TActivationContext::Send(IEventHandle::New(TEvents::TSystem::Subscribe, 0,
                 TActivationContext::InterconnectProxy(nodeId), SelfId(), nullptr, subs.SubscriptionCookie));
         } else if (!sessionId) {
             // we don't have the actual session and and only want to establish new connection; however, we have already

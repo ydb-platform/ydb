@@ -751,7 +751,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
     }
 
     void ScheduleProxyCleanup() {
-        Schedule(TDuration::Seconds(30), new TEvents::TEvWakeup());
+        Schedule(TDuration::Seconds(30), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void CleanupYdbProxies() {

@@ -703,7 +703,7 @@ namespace NKikimr {
         }
 
         void SendYardInit(const TActorContext &ctx, TDuration yardInitDelay) {
-            auto handle = IEventHandle::CreateUnique(Config->BaseInfo.PDiskActorID, SelfId(),
+            auto handle = IEventHandle::MakeUnique(Config->BaseInfo.PDiskActorID, SelfId(),
                 NActors::NewEvent<NPDisk::TEvYardInit>(Config->BaseInfo.InitOwnerRound, SelfVDiskId,
                     Config->BaseInfo.PDiskGuid, SkeletonId, SkeletonFrontId,
                     Config->BaseInfo.VDiskSlotId, Config->GroupSizeInUnits),

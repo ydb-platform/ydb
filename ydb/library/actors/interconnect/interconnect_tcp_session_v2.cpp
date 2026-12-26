@@ -63,7 +63,7 @@ namespace NActors {
             {"nodeId", Proxy->PeerNodeId}));
         if (const TDuration interval = Proxy->Common->Settings.SubscriberLivenessCheckInterval;
                 interval != TDuration::Zero()) {
-            Schedule(interval, new TEvPrivate::TEvCheckSubscriberLiveness);
+            Schedule(interval, NActors::NewEvent<TEvPrivate::TEvCheckSubscriberLiveness>());
         }
         YDB_LOG_INFO("V2 session created",
             {"logPrefix", LogPrefix},
@@ -91,7 +91,7 @@ namespace NActors {
         // Register the socket with the shared io_uring engine and start driving traffic.
         Y_ABORT_UNLESS(Proxy->Common->UringEngineV2);
         auto onDisconnectCallback = [selfId = SelfId(), as = TActivationContext::ActorSystem()](TDisconnectReason reason) {
-            as->Send(selfId, new TEvPrivate::TEvTerminate(reason));
+            as->Send(selfId, NActors::NewEvent<TEvPrivate::TEvTerminate>(reason));
         };
         // OpenSSL performs nonblocking socket operations on encrypted sessions; plain sessions use io_uring
         // data operations and can leave the descriptor in blocking mode.
@@ -146,7 +146,7 @@ namespace NActors {
         }
 
         for (const auto& [actorId, info] : Subscribers) {
-            Send(actorId, new TEvInterconnect::TEvNodeDisconnected(Proxy->PeerNodeId), 0, info.Cookie);
+            Send(actorId, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Proxy->PeerNodeId), 0, info.Cookie);
         }
         Subscribers.clear();
 
@@ -192,7 +192,7 @@ namespace NActors {
     }
 
     IEventBase* TInterconnectSessionTCPv2::MakeNodeConnectedEvent() const {
-        return new TEvInterconnect::TEvNodeConnected(Proxy->PeerNodeId, DirectSession);
+        return NActors::NewEvent<TEvInterconnect::TEvNodeConnected>(Proxy->PeerNodeId, DirectSession);
     }
 
     void TInterconnectSessionTCPv2::EnqueueOutgoing(TAutoPtr<IEventHandle> ev) {
@@ -244,7 +244,7 @@ namespace NActors {
         }
 
         RegisterSubscriberLivenessChecker(SelfId(), Subscribers);
-        Schedule(interval, new TEvPrivate::TEvCheckSubscriberLiveness);
+        Schedule(interval, NActors::NewEvent<TEvPrivate::TEvCheckSubscriberLiveness>());
     }
 
     void TInterconnectSessionTCPv2::HandlePoison() {

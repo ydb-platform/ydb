@@ -21,8 +21,8 @@ Y_UNIT_TEST_SUITE(TestRuntimeEventCollision) {
         TTestActorRuntimeBase runtime;
         runtime.Initialize();
         const auto edge = runtime.AllocateEdgeActor();
-        runtime.Send(IEventHandle::Create(edge, edge, NActors::NewEvent<TEvSmall>()));
-        runtime.Send(IEventHandle::Create(edge, edge, NActors::NewEvent<TEvLarge>(42)));
+        runtime.Send(IEventHandle::New(edge, edge, NActors::NewEvent<TEvSmall>()));
+        runtime.Send(IEventHandle::New(edge, edge, NActors::NewEvent<TEvLarge>(42)));
 
         TAutoPtr<IEventHandle> handle;
         ui32 calls = 0;
@@ -39,8 +39,8 @@ Y_UNIT_TEST_SUITE(TestRuntimeEventCollision) {
         TTestActorRuntimeBase runtime;
         runtime.Initialize();
         const auto edge = runtime.AllocateEdgeActor();
-        runtime.Send(IEventHandle::Create(edge, edge, NActors::NewEvent<TEvSmall>()));
-        runtime.Send(IEventHandle::Create(edge, edge, NActors::NewEvent<TEvLarge>(42)));
+        runtime.Send(IEventHandle::New(edge, edge, NActors::NewEvent<TEvSmall>()));
+        runtime.Send(IEventHandle::New(edge, edge, NActors::NewEvent<TEvLarge>(42)));
 
         ui32 calls = 0;
         auto ev = runtime.GrabEdgeEventIf<TEvLarge>(edge, [&](const TEvLarge::TPtr& ev) {

@@ -11,7 +11,7 @@ namespace NActors {
                 (IEventHandle::FlagTrackDelivery |
                     IEventHandle::FlagSystemMessage));
 
-            return IEventHandle::CreateUnique(
+            return IEventHandle::MakeUnique(
                 responseType,
                 0,
                 ev->Sender,
@@ -65,10 +65,10 @@ namespace NActors {
             const TActorId recp = ev->OnNondeliveryHolder ? ev->OnNondeliveryHolder->Recipient : TActorId();
 
             if (ev->Event) {
-                return CreateUnique(recp, ev->Sender, ev->Event.release(), updatedFlags, ev->Cookie,
+                return MakeUnique(recp, ev->Sender, ev->Event.release(), updatedFlags, ev->Cookie,
                     &ev->Recipient, std::move(ev->TraceId));
             }
-            return CreateUnique(ev->Type, updatedFlags, recp, ev->Sender, ev->Buffer, ev->Cookie,
+            return MakeUnique(ev->Type, updatedFlags, recp, ev->Sender, ev->Buffer, ev->Cookie,
                 &ev->Recipient, std::move(ev->TraceId));
         }
 
@@ -85,7 +85,7 @@ namespace NActors {
                 FlagSubscribeOnSession |
                 FlagGenerateUnsureUndelivered |
                 FlagSystemMessage);
-            return CreateUnique(ev->Sender, ev->Recipient, NewEvent<TEvents::TEvUndelivered>(ev->Type, reason, unsure),
+            return MakeUnique(ev->Sender, ev->Recipient, NewEvent<TEvents::TEvUndelivered>(ev->Type, reason, unsure),
                 updatedFlags, ev->Cookie, nullptr, std::move(ev->TraceId));
         }
         return {};

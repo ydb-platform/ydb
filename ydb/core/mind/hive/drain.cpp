@@ -262,14 +262,14 @@ public:
                     if (domainInfo->HiveId != 0 && domainInfo->HiveId != Hive->TabletID()) {
                         DomainHiveId = domainInfo->HiveId;
                         RequestDrainFromDomainHive(nodeId);
-                        Become(&THiveDrain::StateWork, TDuration::MilliSeconds(TIMEOUT), new TEvents::TEvWakeup());
+                        Become(&THiveDrain::StateWork, TDuration::MilliSeconds(TIMEOUT), NActors::NewEvent<TEvents::TEvWakeup>());
                         return;
                     }
                 }
             }
         }
 
-        Become(&THiveDrain::StateWork, TDuration::MilliSeconds(TIMEOUT), new TEvents::TEvWakeup());
+        Become(&THiveDrain::StateWork, TDuration::MilliSeconds(TIMEOUT), NActors::NewEvent<TEvents::TEvWakeup>());
         YDB_LOG_INFO("Drain started",
             {"logPrefix", GetLogPrefix()},
             {"selfId", SelfId()},
@@ -363,7 +363,7 @@ void THive::ProcessPileDrains() {
         return;
     }
     ProcessPileDrainsScheduled = true;
-    Send(SelfId(), new TEvPrivate::TEvProcessPileDrains());
+    Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvProcessPileDrains>());
 }
 
 void THive::HandleInit(TEvPrivate::TEvProcessPileDrains::TPtr&) {

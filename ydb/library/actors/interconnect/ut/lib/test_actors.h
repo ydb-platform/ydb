@@ -20,7 +20,7 @@ namespace NActors {
 
         virtual void Bootstrap(const TActorContext& ctx) {
             Become(&TSenderBaseActor::StateFunc);
-            ctx.Send(ctx.ActorSystem()->InterconnectProxy(RecipientActorId.NodeId()), new TEvInterconnect::TEvConnectNode);
+            ctx.Send(ctx.ActorSystem()->InterconnectProxy(RecipientActorId.NodeId()), NActors::NewEvent<TEvInterconnect::TEvConnectNode>());
         }
 
         virtual void SendMessagesIfPossible(const TActorContext& ctx) {
@@ -52,7 +52,7 @@ namespace NActors {
         // if another actor issues TEvConnectNode, this sender may never start sending traffic.
         virtual void Handle(TEvents::TEvWakeup::TPtr& /*ev*/, const TActorContext& ctx) {
             ctx.Send(ctx.ActorSystem()->InterconnectProxy(RecipientActorId.NodeId()),
-                new TEvInterconnect::TEvConnectNode);
+                NActors::NewEvent<TEvInterconnect::TEvConnectNode>());
         }
 
         virtual void Handle(TEvents::TEvPoisonPill::TPtr& /*ev*/, const TActorContext& ctx) {

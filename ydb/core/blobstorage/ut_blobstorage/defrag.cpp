@@ -66,7 +66,7 @@ static TIntrusivePtr<TBlobStorageGroupInfo> PrepareEnv(TEnvironmentSetup& env, T
         // trigger compaction
         {
             const auto& sender = env.Runtime->AllocateEdgeActor(actorId.NodeId());
-            auto ev = IEventHandle::CreateUnique(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+            auto ev = IEventHandle::MakeUnique(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
             env.Runtime->Send(std::move(ev), sender.NodeId());
             auto res = env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(sender);
@@ -254,7 +254,7 @@ Y_UNIT_TEST_SUITE(Defragmentation) {
 
                             readMsg = ev->Release<NPDisk::TEvChunkReadResult>();
                             env.Runtime->Send(
-                                IEventHandle::Create(
+                                IEventHandle::New(
                                     *rewriterActorId,
                                     ev->Sender,
                                     messChunkReadResult(readMsg.Get())),

@@ -365,7 +365,7 @@ namespace NActors {
                 const TString stackTrace = collectTrace
                     ? ExtractCurrentStackTrace()
                     : TString();
-                auto wrapped = IEventHandle::CreateUnique(originalRecipient, sender,
+                auto wrapped = IEventHandle::MakeUnique(originalRecipient, sender,
                     NActors::NewEvent<TEvForwardSubscribeSession>(
                         TAutoPtr<IEventHandle>(ev.release()), activityIndex, eventTypeName, stackTrace),
                     flags, cookie, forwardOnNondelivery, std::move(traceId));
@@ -416,7 +416,7 @@ namespace NActors {
     bool TActorSystem::GenericSend<&IExecutorPool::SpecificSend>(std::unique_ptr<IEventHandle>&& ev) const;
 
     bool TActorSystem::Send(const TActorId& recipient, IEventBase* ev, ui32 flags, ui64 cookie) const {
-        return this->Send(IEventHandle::Create(recipient, DefSelfID, ev, flags, cookie));
+        return this->Send(IEventHandle::New(recipient, DefSelfID, ev, flags, cookie));
     }
 
     bool TActorSystem::SpecificSend(std::unique_ptr<IEventHandle>&& ev) const {

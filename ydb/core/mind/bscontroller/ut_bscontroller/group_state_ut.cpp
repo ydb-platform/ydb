@@ -62,7 +62,7 @@ public:
         }
         std::unique_ptr<TEvGroupState::TEvUpdate> event = NActors::MakeEventUnique<TEvGroupState::TEvUpdate>(groupId);
         event->Info = Info;
-        Runtime.Send(IEventHandle::Create(Actor, Controller, event.release()), 0, true);
+        Runtime.Send(IEventHandle::New(Actor, Controller, event.release()), 0, true);
     }
 
     void ReplyRound(ui32 requests, const TVDiskReplicationStatus& status = {}) {
@@ -347,7 +347,7 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
             ui64 cookie = 0;
             UNIT_ASSERT(fixture.GetProposal(42, &cookie).State == ready);
             // The controller finishes the attempt without committing a new generation.
-            fixture.Runtime.Send(IEventHandle::Create(fixture.Actor, fixture.Controller,
+            fixture.Runtime.Send(IEventHandle::New(fixture.Actor, fixture.Controller,
                 NActors::NewEvent<TEvGroupState::TEvProposalResult>(), 0, cookie), 0, true);
 
             fixture.Runtime.SimulateSleep(TDuration::Seconds(6));
@@ -458,7 +458,7 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
         fixture.Update(8, NKikimrBlobStorage::TGroupState::DC_SOLO_INV2_PENDING, {TFailRealm::INCLUDED, TFailRealm::EXCLUDED, TFailRealm::EXCLUDED});
         fixture.ReplyRound(3);
         NGroupSyncer::TEvRunMirror3dcRepair::TPtr repair = fixture.GetRepair();
-        fixture.Runtime.Send(IEventHandle::Create(fixture.Actor, {},
+        fixture.Runtime.Send(IEventHandle::New(fixture.Actor, {},
             NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(fixture.Warden.NodeId()), 0, repair->Cookie), 0, true);
         NGroupSyncer::TEvRunMirror3dcRepair::TPtr cancel =
             fixture.Runtime.GrabEdgeEventRethrow<NGroupSyncer::TEvRunMirror3dcRepair>(fixture.Warden);

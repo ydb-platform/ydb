@@ -5,6 +5,7 @@
 
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 
+#include <yql/essentials/minikql/computation/mkql_computation_node_pack.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
 
 #include <atomic>
@@ -199,6 +200,86 @@ protected:
     }
 
 public:
+    // Compare packed values and full diagnostics, rather than reproducing the
+    // optimized decoder's implementation in expected-value builders.
+    void CompareProjectionModes(const TVector<TSchemaColumn>& columns, const TVector<TString>& inputs, bool noReplay) {
+        class TConsumer: public IParsedDataConsumer {
+        public:
+            TVector<TSchemaColumn> Columns;
+            std::function<void()> Data;
+            std::function<void(TStatus)> Error;
+
+            const TVector<TSchemaColumn>& GetColumns() const override {
+                return Columns;
+            }
+
+            void OnParsedData(ui64) override {
+                Data();
+            }
+
+            void OnParsingError(TStatus status) override {
+                Error(std::move(status));
+            }
+        };
+
+        TVector<TString> snapshots[3];
+        for (size_t mode = 0; mode < 3; ++mode) {
+            Config.UseSharedProjections = mode != 0;
+            Config.UseMixedProjections = mode == 2;
+            TCountersDesc counters;
+            auto consumer = MakeIntrusive<TConsumer>();
+            consumer->Columns = columns;
+            auto parser = CheckSuccess(CreateJsonParser(consumer, Config, counters));
+            consumer->Error = [&](TStatus status) {
+                UNIT_ASSERT_C(!noReplay, status.GetErrorMessage());
+                snapshots[mode].push_back(
+                    TStringBuilder() << "error:" << static_cast<ui32>(status.GetStatus()) << ':' << status.GetErrorMessage());
+            };
+            consumer->Data = [&] {
+                TStringBuilder offsets;
+                offsets << "offsets:";
+                for (auto offset : parser->GetOffsets()) {
+                    offsets << offset << ',';
+                }
+                snapshots[mode].push_back(offsets);
+                for (size_t id = 0; id < columns.size(); ++id) {
+                    auto values = parser->GetParsedColumn(id);
+                    if (values.IsFail()) {
+                        UNIT_ASSERT_C(!noReplay, values.GetErrorMessage());
+                        snapshots[mode].push_back(TStringBuilder() << "column:" << id << ':' << static_cast<ui32>(values.GetStatus()) << ':'
+                                                                   << values.GetErrorMessage());
+                    } else {
+                        const auto type = CheckSuccess(ParseTypeYson(columns[id].TypeYson));
+                        with_lock(Alloc) {
+                            NKikimr::NMiniKQL::TValuePackerGeneric<false> packer(true, type);
+                            for (const auto& value : values.DetachResult()) {
+                                snapshots[mode].push_back(TString(packer.Pack(value)));
+                            }
+                        }
+                    }
+                }
+            };
+            std::vector<TMessageStreamRecord> records;
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                records.push_back(GetRecord(FIRST_OFFSET + i, inputs[i]));
+            }
+            parser->ParseRecords(records);
+            if (mode == 2 && noReplay) {
+                const auto memory = counters.ReadGroupSubgroup->GetSubgroup("component", "MemoryQuota");
+                UNIT_ASSERT_VALUES_EQUAL(memory->GetCounter("JsonReplayParserMemory")->Val(), 0);
+            }
+            const auto errors = counters.ReadGroupSubgroup->GetCounter("JsonParsingErrors", true)->Val();
+            snapshots[mode].push_back(ToString(errors));
+            parser.Reset();
+        }
+        for (size_t mode = 1; mode < 3; ++mode) {
+            UNIT_ASSERT_VALUES_EQUAL(snapshots[0].size(), snapshots[mode].size());
+            for (size_t i = 0; i < snapshots[0].size(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL_C(snapshots[0][i], snapshots[mode][i], "mode " << mode << ", snapshot " << i);
+            }
+        }
+    }
+
     void CheckStringMessages(const std::vector<TMessageStreamRecord>& records, const TVector<TString>& values, const TVector<ui64>& offsets) {
         // MakeParser replaces the consumer, whose batch counter starts at zero.
         ExpectedBatches = 1;
@@ -347,6 +428,446 @@ protected:
 }   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TestJsonParser) {
+    Y_UNIT_TEST_F(ColumnFailureViewsAndQuotaRecovery, TJsonParserFixture) {
+        class TConsumer: public IParsedDataConsumer {
+        public:
+            TVector<TSchemaColumn> Columns = { { "v", "[DataType; Int32]" }, { "v", "[DataType; Int64]" }, { "r", "[DataType; String]" },
+                { "o", "[OptionalType; [DataType; String]]" } };
+            std::function<void()> Data;
+            std::function<void(TStatus)> Error;
+
+            bool SupportsColumnErrors() const override {
+                return true;
+            }
+
+            const TVector<TSchemaColumn>& GetColumns() const override {
+                return Columns;
+            }
+
+            void OnParsedData(ui64) override {
+                Data();
+            }
+
+            void OnParsingError(TStatus status) override {
+                Error(std::move(status));
+            }
+        };
+
+        for (bool skip : { false, true }) {
+            auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(32_MB, 32_MB);
+            Config.MemoryQuotaManager = manager;
+            Config.SkipErrors = skip;
+            TCountersDesc counters;
+            auto consumer = MakeIntrusive<TConsumer>();
+            auto parser = CheckSuccess(CreateJsonParser(consumer, Config, counters));
+            bool badBatch = true;
+            bool expectOverload = false;
+            size_t callbacks = 0;
+            consumer->Error = [&](TStatus status) {
+                UNIT_ASSERT(expectOverload);
+                CheckError(status, EStatusId::OVERLOADED, "Row dispatcher memory limit exceeded");
+                ++callbacks;
+            };
+            consumer->Data = [&] {
+                ++callbacks;
+                auto narrow = CheckSuccess(parser->GetParsedColumnView(0));
+                auto wide = CheckSuccess(parser->GetParsedColumnView(1));
+                auto required = CheckSuccess(parser->GetParsedColumnView(2));
+                auto optional = CheckSuccess(parser->GetParsedColumnView(3));
+                UNIT_ASSERT(wide.Failures.empty());
+                UNIT_ASSERT(optional.Failures.empty());
+                for (const auto& value : optional.Values) {
+                    UNIT_ASSERT(!value);
+                }
+                if (badBatch) {
+                    UNIT_ASSERT_VALUES_EQUAL(narrow.Values.size(), 3);
+                    UNIT_ASSERT_VALUES_EQUAL(narrow.Failures.size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(narrow.Failures[0].Row, 0);
+                    UNIT_ASSERT(narrow.Failures[0].Status.GetErrorMessage().Contains("offset 42"));
+                    UNIT_ASSERT(!narrow.Values[0]);
+                    UNIT_ASSERT_VALUES_EQUAL(narrow.Values[1].Get<i32>(), 2);
+                    UNIT_ASSERT_VALUES_EQUAL(wide.Values[0].Get<i64>(), 2147483648LL);
+                    UNIT_ASSERT_VALUES_EQUAL(required.Failures.size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(required.Failures[0].Row, 1);
+                    UNIT_ASSERT(required.Failures[0].Status.GetErrorMessage().Contains("offset 43"));
+                    UNIT_ASSERT(!required.Values[1]);
+                    UNIT_ASSERT_VALUES_EQUAL(parser->GetOffsets()[2], 44);
+                    if (!skip) {
+                        UNIT_ASSERT(parser->GetParsedColumn(0).IsFail());
+                    }
+                } else {
+                    UNIT_ASSERT(narrow.Failures.empty());
+                    UNIT_ASSERT(required.Failures.empty());
+                    UNIT_ASSERT_VALUES_EQUAL(narrow.Values.size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(narrow.Values[0].Get<i32>(), 4);
+                }
+            };
+            const std::vector<TMessageStreamRecord> bad{ GetRecord(42, R"({"v":2147483648,"r":"ok"})"), GetRecord(43, R"({"v":2})"),
+                GetRecord(44, R"({"v":3,"r":"ok"})") };
+            parser->ParseRecords(bad);
+            badBatch = false;
+            parser->ParseRecords({ GetRecord(45, R"({"v":4,"r":"ok"})") });
+            {
+                TMemoryQuota competing(manager);
+                competing.Reserve(32_MB - manager->GetCurrentQuota());
+                expectOverload = true;
+                parser->ParseRecords(bad);
+                expectOverload = false;
+            }
+            badBatch = true;
+            parser->ParseRecords(bad);
+            UNIT_ASSERT_VALUES_EQUAL(callbacks, 4);
+            UNIT_ASSERT_VALUES_EQUAL(
+                counters.ReadGroupSubgroup->GetSubgroup("component", "MemoryQuota")->GetCounter("JsonColumnFailureMemory")->Val(), 0);
+            parser.Reset();
+            UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 0);
+        }
+    }
+
+    Y_UNIT_TEST_F(SharedProjectionJsonPairs, TJsonParserFixture) {
+        for (const auto& type :
+            TVector<TString>{ "[OptionalType; [StructType; [[a; [DataType; String]]; [b; [OptionalType; [DataType; Int64]]]]]]",
+                "[OptionalType; [ListType; [DataType; String]]]",
+                "[OptionalType; [TupleType; [[DataType; String]; [OptionalType; [DataType; Int64]]]]]",
+                "[OptionalType; [DictType; [DataType; String]; [DataType; String]]]", "[OptionalType; [DataType; String]]" }) {
+            TVector<TString> inputs;
+            if (type.Contains("StructType")) {
+                inputs = { R"({"v":{"a":"long escaped \"text\"","extra":[1,2]},"tail":7})" };
+            } else if (type.Contains("TupleType")) {
+                inputs = { R"({"v":["long escaped \"text\"",8,{"ignored":true}],"tail":7})" };
+            } else if (type.Contains("ListType")) {
+                inputs = { R"({"v":["long escaped \"text\"","second"],"tail":7})" };
+            } else if (type.Contains("DictType")) {
+                inputs = { R"({"v":{"a":"long escaped \"text\"","b":"second"},"tail":7})" };
+            } else {
+                inputs = { R"({"v":"long escaped \"text\"","tail":7})" };
+            }
+            if (type.Contains("ListType")) {
+                inputs.push_back(R"({"v":[],"tail":7})");
+            }
+            if (type.Contains("DictType")) {
+                inputs.push_back(R"({"v":{},"tail":7})");
+            }
+            inputs.push_back(R"({"v":null,"tail":8})");
+            inputs.push_back(R"({"tail":9})");
+            for (bool reverse : { false, true }) {
+                TVector<TSchemaColumn> columns{ { "v", type }, { "v", "[OptionalType; [DataType; Json]]" }, { "tail", "[DataType; Int64]" } };
+                if (reverse) {
+                    std::swap(columns[0], columns[1]);
+                }
+                CompareProjectionModes(columns, inputs, true);
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(SharedProjectionNarrowSchemas, TJsonParserFixture) {
+        TVector<TSchemaColumn> columns;
+        for (size_t i = 0; i < 32; ++i) {
+            columns.push_back({ "v", TStringBuilder() << "[StructType; [[items; [ListType; [StructType; [[common; [DataType; String]]; [f" << i
+                                                      << "; [OptionalType; [DataType; Int64]]]]]]]]]" });
+        }
+        columns.push_back({ "v", "[DataType; Json]" });
+        columns.push_back({ "tail", "[DataType; Int64]" });
+        TStringBuilder item;
+        item << R"({"common":"long escaped \"shared\" text")";
+        for (size_t i = 0; i < 32; ++i) {
+            item << ",\"f" << i << "\":" << i;
+        }
+        item << '}';
+        const TString input = TStringBuilder() << R"({"v":{"items":[)" << item << ',' << item << R"(],"ignored":{"deep":[1,2,3]}},"tail":9})";
+        CompareProjectionModes(columns, { input, input }, true);
+    }
+
+    Y_UNIT_TEST_F(SharedProjectionMixedContainers, TJsonParserFixture) {
+        CompareProjectionModes({ { "o", "[StructType; [[a; [DataType; Int64]]]]" }, { "o", "[DictType; [DataType; String]; [DataType; Int64]]" },
+                                   { "a", "[TupleType; [[DataType; Int64]; [OptionalType; [DataType; Int64]]]]" },
+                                   { "a", "[ListType; [DataType; Int64]]" }, { "a", "[DataType; Json]" }, { "tail", "[DataType; Int64]" } },
+            { R"({"o":{"a":1,"b":2,"a":3},"a":[4,5,6],"tail":7})", R"({"o":{"a":3},"a":[4],"tail":7})" }, true);
+    }
+
+    Y_UNIT_TEST_F(SharedProjectionNestedNullAndDuplicates, TJsonParserFixture) {
+        const TString base = "[StructType; [[j; [OptionalType; [DataType; Json]]]; [s; [DataType; String]]]]";
+        const TString wide =
+            "[StructType; [[j; [OptionalType; [DataType; Json]]]; [s; [DataType; String]]; [x; [OptionalType; [DataType; Int64]]]]]";
+        CompareProjectionModes({ { "v", base }, { "v", wide }, { "v", "[DataType; Json]" } },
+            { R"({"v":{"j":null,"s":"long escaped \"string\"","s":"replacement"},"v":{"ignored":true}})",
+                R"({"v":{"j":{"a":[1,2]},"s":"long escaped \"string\""}})" }, true);
+    }
+
+    Y_UNIT_TEST_F(SharedProjectionLegacyFallback, TJsonParserFixture) {
+        CompareProjectionModes({ { "v", "[StructType; [[a; [DataType; Int32]]; [j; [DataType; Json]]]]" },
+                                   { "v", "[StructType; [[a; [DataType; Int64]]; [b; [DataType; String]]]]" }, { "v", "[DataType; Json]" },
+                                   { "tail", "[DataType; Int64]" } },
+            { R"({"v":{"a":1,"j":{},"b":"ok"},"tail":1})", R"({"v":{"a":2147483648,"j":null,"b":"ok"},"tail":2})",
+                R"({"v":{"a":"bad","b":"ok"},"tail":3})", R"({"v":{"a":1,"j":{},"b":"ok"},"tail":4})" }, false);
+        CompareProjectionModes({ { "v", "[ListType; [DataType; Int64]]" }, { "v", "[DataType; Json]" } },
+            { R"({"v":[1,2]})", R"({"v":[1,})", R"({"v":[3,4]})" }, false);
+        CompareProjectionModes({ { "v", "[StructType; [[a; [DataType; Int64]]]]" }, { "v", "[DataType; Json]" } },
+            { R"({"v":{"a":1,"ignored":truue}})", R"({"v":{"a":2}})" }, false);
+    }
+
+    Y_UNIT_TEST_F(SharedProjectionValidatesParsedValues, TJsonParserFixture) {
+        const TVector<TSchemaColumn> columns{ { "v", "[StructType; [[a; [StructType; [[x; [DataType; Int32]]]]]]]" },
+            { "v", "[StructType; [[b; [DataType; Int32]]]]" } };
+        // Duplicate-key selection is unspecified, but an attempted conversion
+        // must not hide its error behind a previously populated value slot.
+        const TString overflow = R"({"v":{"a":{"x":1,"x":2147483648},"b":2}})";
+        CompareProjectionModes(columns, { overflow }, false);
+        CheckSuccess(MakeParser(columns));
+        CheckColumnError(overflow, 0, EStatusId::BAD_REQUEST, "Number is out of range");
+
+        // Each case gets a fresh parser: a prior column error must not mask
+        // validation of the next selected scalar.
+        for (const auto& [slot, token] : TVector<std::pair<TString, TString>>{
+                 { "Int32", "2147483648" }, { "Int32", "01" }, { "Double", "1e9999" }, { "Bool", "truue" }, { "String", R"("\q")" } }) {
+            const TString narrow = TStringBuilder() << "[StructType; [[a; [DataType; " << slot << "]]]]";
+            const TString wide = TStringBuilder() << "[StructType; [[a; [DataType; " << slot << "]]; [b; [OptionalType; [DataType; Int32]]]]]";
+            const TString input = TStringBuilder() << R"({"v":{"a":)" << token << ",\"b\":2}}";
+            // Same primitive through shared traversal, and through an unshared
+            // typed subtree. Skipped values deliberately retain legacy behavior.
+            CompareProjectionModes({ { "v", narrow }, { "v", wide } }, { input }, false);
+            CompareProjectionModes({ { "v", narrow }, { "v", "[StructType; [[b; [DataType; Int32]]]]" } }, { input }, false);
+        }
+    }
+
+    Y_UNIT_TEST_F(SharedProjectionLegacyFallbackSkipErrors, TJsonParserFixtureSkipErrors) {
+        CompareProjectionModes({ { "v", "[StructType; [[a; [DataType; Int32]]]]" }, { "v", "[StructType; [[b; [DataType; String]]]]" },
+                                   { "v", "[DataType; Json]" } },
+            { R"({"v":{"a":1,"b":"ok"}})", R"({"v":{"a":2147483648,"b":"ok"}})", R"({"v":{"b":"missing"}})", R"({"v":{"a":2,"b":"ok"}})" },
+            false);
+    }
+
+    Y_UNIT_TEST_F(AlternativeValuesReplay, TJsonParserFixture) {
+        const TString tupleType = "[OptionalType; [TupleType; [[DataType; String]; [OptionalType; [DataType; Int32]]]]]";
+        CheckSuccess(MakeParser({ { "val", tupleType }, { "val", "[OptionalType; [DataType; Json]]" }, { "tail", "[DataType; Int64]" } },
+            [&](ui64 numberRows, auto result) {
+                UNIT_ASSERT_VALUES_EQUAL(numberRows, 3);
+                const auto tuple = result[0][0];
+                UNIT_ASSERT(tuple);
+                const auto text = tuple.GetElement(0);
+                UNIT_ASSERT_VALUES_EQUAL(TString(text.AsStringRef()), "long escaped \"string\" that survives replay");
+                UNIT_ASSERT_VALUES_EQUAL(tuple.GetElement(1).template Get<i32>(), 7);
+                UNIT_ASSERT_VALUES_EQUAL(TString(result[1][0].AsStringRef()), R"(["long escaped \"string\" that survives replay",7])");
+                UNIT_ASSERT(!result[0][1]);
+                UNIT_ASSERT_VALUES_EQUAL(TString(result[1][1].AsStringRef()), "null");
+                UNIT_ASSERT(!result[0][2]);
+                UNIT_ASSERT(!result[1][2]);
+                for (size_t i = 0; i < numberRows; ++i) {
+                    UNIT_ASSERT_VALUES_EQUAL(result[2][i].template Get<i64>(), 9 + i);
+                    UNIT_ASSERT_VALUES_EQUAL(Parser->GetOffsets()[i], FIRST_OFFSET + i);
+                }
+            }));
+        ExpectedBatches = 1;
+        Parser->ParseRecords({
+            GetRecord(FIRST_OFFSET, R"({"v\u0061l":["long escaped \"string\" that survives replay",7],"val":["ignored",8],"tail":9})"),
+            GetRecord(FIRST_OFFSET + 1, R"({"val":null,"tail":10})"), GetRecord(FIRST_OFFSET + 2, R"({"tail":11})"),
+        });
+    }
+
+    Y_UNIT_TEST_F(AlternativeScalarValuesReplay, TJsonParserFixture) {
+        CheckSuccess(MakeParser({ { "n", "[DataType; Int32]" }, { "n", "[DataType; Int64]" }, { "n", "[DataType; Json]" },
+                                    { "b", "[DataType; Bool]" }, { "b", "[DataType; Json]" }, { "s", "[DataType; String]" },
+                                    { "s", "[DataType; Json]" }, { "tail", "[DataType; Int64]" } }, [](ui64 numberRows, auto result) {
+            UNIT_ASSERT_VALUES_EQUAL(numberRows, 1);
+            UNIT_ASSERT_VALUES_EQUAL(result[0][0].template Get<i32>(), 123);
+            UNIT_ASSERT_VALUES_EQUAL(result[1][0].template Get<i64>(), 123);
+            UNIT_ASSERT_VALUES_EQUAL(TString(result[2][0].AsStringRef()), "123");
+            UNIT_ASSERT(result[3][0].template Get<bool>());
+            UNIT_ASSERT_VALUES_EQUAL(TString(result[4][0].AsStringRef()), "true");
+            UNIT_ASSERT_VALUES_EQUAL(TString(result[5][0].AsStringRef()), "long escaped \"string\" that survives replay");
+            UNIT_ASSERT_VALUES_EQUAL(TString(result[6][0].AsStringRef()), R"("long escaped \"string\" that survives replay")");
+            UNIT_ASSERT_VALUES_EQUAL(result[7][0].template Get<i64>(), 99);
+        }));
+        PushToParser(FIRST_OFFSET, R"({"n":123,"b":true,"s":"long escaped \"string\" that survives replay","tail":99})");
+    }
+
+    Y_UNIT_TEST_F(AlternativeDuplicateDoesNotGrowReplay, TJsonParserFixture) {
+        Config.UseSharedProjections = false;
+        auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(16_MB, 16_MB);
+        Config.MemoryQuotaManager = manager;
+        CheckSuccess(MakeParser({ { "a", "[OptionalType; [DataType; String]]" }, { "a", "[DataType; Json]" }, { "tail", "[DataType; Int64]" } },
+            [](ui64 rows, auto result) {
+                UNIT_ASSERT_VALUES_EQUAL(rows, 1);
+                UNIT_ASSERT(!result[0][0]);
+                UNIT_ASSERT_VALUES_EQUAL(TString(result[1][0].AsStringRef()), "null");
+                UNIT_ASSERT_VALUES_EQUAL(result[2][0].template Get<i64>(), 7);
+            }));
+        const auto replayMemory = Counters.ReadGroupSubgroup->GetSubgroup("component", "MemoryQuota")->GetCounter("JsonReplayParserMemory");
+        PushToParser(FIRST_OFFSET, R"({"a":null,"tail":7})");
+        const auto reserved = replayMemory->Val();
+        UNIT_ASSERT_GT(reserved, 0);
+        const TString duplicate(256_KB, 'x');
+        PushToParser(FIRST_OFFSET + 1, TStringBuilder() << R"({"a":null,"a":")" << duplicate << R"(","tail":7})");
+        UNIT_ASSERT_VALUES_EQUAL(replayMemory->Val(), reserved);
+    }
+
+    Y_UNIT_TEST_F(SharedProjectionBoundsMixedPlanExpansion, TJsonParserFixture) {
+        auto manager = std::make_shared<TCountingQuotaManager>(32_MB, 32_MB);
+        Config.MemoryQuotaManager = manager;
+        for (bool object : { false, true }) {
+            TString type = object ? "[StructType; [" : "[TupleType; [";
+            for (size_t i = 0; i < 8; ++i) {
+                if (i) {
+                    type += ';';
+                }
+                if (object) {
+                    type += TStringBuilder() << "[f" << i << ';';
+                }
+                type += "[OptionalType; [DataType; Json]]";
+                if (object) {
+                    type += ']';
+                }
+            }
+            type += "]]";
+            TVector<TSchemaColumn> columns;
+            for (size_t depth = 0; depth <= 6; ++depth) {
+                columns.push_back({ "v", type });
+                type = object ? TString(TStringBuilder() << "[DictType; [DataType; String]; " << type << ']')
+                              : TString(TStringBuilder() << "[ListType; " << type << ']');
+            }
+            TString value = object ? "{}" : "[]";
+            const TString empty = TStringBuilder() << R"({"v":)" << value << '}';
+            for (size_t depth = 0; depth < 6; ++depth) {
+                value = object ? TString(TStringBuilder() << R"({"f0":)" << value << '}') : TString(TStringBuilder() << '[' << value << ']');
+            }
+            const TString nested = TStringBuilder() << R"({"v":)" << value << '}';
+            CompareProjectionModes(columns, { empty, nested }, false);
+            UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 0);
+            UNIT_ASSERT_LE(manager->PeakQuota, 16_MB);
+        }
+    }
+
+    Y_UNIT_TEST_F(SharedProjectionSharesReplayAcrossFields, TJsonParserFixture) {
+        auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(16_MB, 16_MB);
+        Config.MemoryQuotaManager = manager;
+        TVector<TSchemaColumn> columns;
+        TStringBuilder input;
+        input << '{';
+        for (size_t i = 0; i < 128; ++i) {
+            const TString name = TStringBuilder() << 'f' << i;
+            columns.push_back({ name, "[DataType; Int32]" });
+            columns.push_back({ name, "[DataType; Int64]" });
+            if (i) {
+                input << ',';
+            }
+            input << '"' << name << "\":1";
+        }
+        input << '}';
+        CheckSuccess(MakeParser(columns, [](ui64 rows, auto result) {
+            UNIT_ASSERT_VALUES_EQUAL(rows, 1);
+            for (size_t i = 0; i < result.size(); i += 2) {
+                UNIT_ASSERT_VALUES_EQUAL(result[i][0].template Get<i32>(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(result[i + 1][0].template Get<i64>(), 1);
+            }
+        }));
+        PushToParser(FIRST_OFFSET, input);
+        const auto memory = Counters.ReadGroupSubgroup->GetSubgroup("component", "MemoryQuota");
+        UNIT_ASSERT_VALUES_EQUAL(memory->GetCounter("JsonReplayParserMemory")->Val(), 1_MB);
+        const auto retained = manager->GetCurrentQuota();
+        PushToParser(FIRST_OFFSET + 1, input);
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), retained);
+        Parser.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 0);
+    }
+
+    Y_UNIT_TEST_F(SharedProjectionQuotaFailureRecovery, TJsonParserFixture) {
+        auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(128_MB, 128_MB);
+        Config.MemoryQuotaManager = manager;
+        bool large = false;
+        CheckSuccess(MakeParser({ { "v", "[ListType; [StructType; [[s; [DataType; String]]]]]" },
+                                    { "v", "[ListType; [StructType; [[s; [DataType; String]]; [x; [OptionalType; [DataType; Int64]]]]]]" } },
+            [&](ui64 rows, auto result) {
+                UNIT_ASSERT_VALUES_EQUAL(rows, 1);
+                UNIT_ASSERT_VALUES_EQUAL(result[0][0].GetListLength(), large ? 10000 : 0);
+                UNIT_ASSERT_VALUES_EQUAL(result[1][0].GetListLength(), large ? 10000 : 0);
+            }));
+        TStringBuilder input;
+        input << R"({"v":[)";
+        const TString text(128, 'x');
+        for (size_t i = 0; i < 10000; ++i) {
+            if (i) {
+                input << ',';
+            }
+            input << R"({"s":")" << text << R"("})";
+        }
+        input << "]}";
+        // Warm input and simdjson capacities without allocating projected lists.
+        PushToParser(FIRST_OFFSET, TStringBuilder() << R"({"v":[],"padding":")" << TString(input.size(), 'x') << R"("})");
+        {
+            TMemoryQuota competing(manager);
+            competing.Reserve(128_MB - manager->GetCurrentQuota());
+            ParserHandler->ExpectCommonError(EStatusId::OVERLOADED, "Row dispatcher memory limit exceeded");
+            PushToParser(FIRST_OFFSET + 1, input);
+        }
+        large = true;
+        PushToParser(FIRST_OFFSET + 2, input);
+        Parser.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 0);
+    }
+
+    Y_UNIT_TEST_F(SharedProjectionMemoryLifetime, TJsonParserFixture) {
+        auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(8_MB, 8_MB);
+        Config.MemoryQuotaManager = manager;
+        const TString value(32_KB, 'x');
+        CheckSuccess(MakeParser({ { "a", "[DataType; String]" }, { "a", "[DataType; Json]" } }, [&](ui64 numberRows, auto result) {
+            UNIT_ASSERT_VALUES_EQUAL(numberRows, 1);
+            UNIT_ASSERT_VALUES_EQUAL(TString(result[0][0].AsStringRef()), value);
+            UNIT_ASSERT_VALUES_EQUAL(TString(result[1][0].AsStringRef()), TStringBuilder() << '\"' << value << '\"');
+        }));
+        const auto initialQuota = manager->GetCurrentQuota();
+        const TString input = TStringBuilder() << R"({"a":")" << value << R"("})";
+        PushToParser(FIRST_OFFSET, input);
+        const auto replayQuota = manager->GetCurrentQuota();
+        UNIT_ASSERT_GT(replayQuota, initialQuota);
+        PushToParser(FIRST_OFFSET + 1, input);
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), replayQuota);
+        const auto replayMemory = Counters.ReadGroupSubgroup->GetSubgroup("component", "MemoryQuota")->GetCounter("JsonProjectionPlanMemory");
+        UNIT_ASSERT_GT(replayMemory->Val(), 0);
+        CheckSuccess(Parser->ChangeConsumer(
+            MakeIntrusive<TParsedDataConsumer>(*this, TVector<TSchemaColumn>{ { "a", "[DataType; String]" } }, [](auto, auto) {
+            })));
+        UNIT_ASSERT_VALUES_EQUAL(replayMemory->Val(), 0);
+        UNIT_ASSERT_LT(manager->GetCurrentQuota(), replayQuota);
+        CheckSuccess(Parser->ChangeConsumer(ParserHandler));
+        UNIT_ASSERT_GT(replayMemory->Val(), 0);
+        PushToParser(FIRST_OFFSET + 2, input);
+        UNIT_ASSERT_GT(replayMemory->Val(), 0);
+        Parser.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 0);
+    }
+
+    Y_UNIT_TEST_F(AlternativeValuesReplayMemory, TJsonParserFixture) {
+        Config.UseSharedProjections = false;
+        auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(8_MB, 8_MB);
+        Config.MemoryQuotaManager = manager;
+        const TString value(32_KB, 'x');
+        CheckSuccess(MakeParser({ { "a", "[DataType; String]" }, { "a", "[DataType; Json]" } }, [&](ui64 numberRows, auto result) {
+            UNIT_ASSERT_VALUES_EQUAL(numberRows, 1);
+            UNIT_ASSERT_VALUES_EQUAL(TString(result[0][0].AsStringRef()), value);
+            UNIT_ASSERT_VALUES_EQUAL(TString(result[1][0].AsStringRef()), TStringBuilder() << '\"' << value << '\"');
+        }));
+        const auto initialQuota = manager->GetCurrentQuota();
+        const TString input = TStringBuilder() << R"({"a":")" << value << R"("})";
+        PushToParser(FIRST_OFFSET, input);
+        const auto replayQuota = manager->GetCurrentQuota();
+        UNIT_ASSERT_GT(replayQuota, initialQuota);
+        PushToParser(FIRST_OFFSET + 1, input);
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), replayQuota);
+        const auto replayMemory = Counters.ReadGroupSubgroup->GetSubgroup("component", "MemoryQuota")->GetCounter("JsonReplayParserMemory");
+        UNIT_ASSERT_GT(replayMemory->Val(), 0);
+        CheckSuccess(Parser->ChangeConsumer(
+            MakeIntrusive<TParsedDataConsumer>(*this, TVector<TSchemaColumn>{ { "a", "[DataType; String]" } }, [](auto, auto) {
+            })));
+        UNIT_ASSERT_VALUES_EQUAL(replayMemory->Val(), 0);
+        UNIT_ASSERT_LT(manager->GetCurrentQuota(), replayQuota);
+        CheckSuccess(Parser->ChangeConsumer(ParserHandler));
+        UNIT_ASSERT_VALUES_EQUAL(replayMemory->Val(), 0);
+        PushToParser(FIRST_OFFSET + 2, input);
+        UNIT_ASSERT_GT(replayMemory->Val(), 0);
+        Parser.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 0);
+    }
+
     Y_UNIT_TEST_F(MemoryQuotaForBuffers, TJsonParserFixture) {
         auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(8_MB, 8_MB);
         Config.MemoryQuotaManager = manager;

@@ -50,6 +50,8 @@ struct TSettings {
         AnyExpressionExceptMember = ui64{ 1 } << 32,
         StructOperators = ui64{ 1 } << 33,   // Struct operators can be used
         LikeOperatorComplex = ui64{ 1 } << 34,   // Complete LIKE/ILIKE supported
+        ListOperators = ui64{ 1 } << 35,   // List operators can be used
+        JsonPassthrough = ui64{ 1 } << 36,   // JSON_VALUE and related operator passthrough
     };
 
     explicit TSettings(NLog::EComponent logComponent)

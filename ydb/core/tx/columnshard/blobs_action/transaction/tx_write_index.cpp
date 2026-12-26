@@ -26,32 +26,15 @@ bool TTxWriteIndex::Execute(TTransactionContext& txc, const TActorContext& ctx) 
         {"event", "TTxWriteIndex::Execute"},
         {"changeType", changes->TypeString()},
         {"details", changes->DebugString()});
-    if (Ev->Get()->GetPutStatus() == NKikimrProto::OK) {
-        TBlobGroupSelector dsGroupSelector(Self->Info());
-        NOlap::TDbWrapper dbWrap(txc.DB, &dsGroupSelector);
-        CommitSnapshot = Self->SnapshotOrdering.GetSnapshotForInternalModification(Self->GetProgressTxController());
-        AFL_VERIFY(Self->TablesManager.MutablePrimaryIndex().ApplyChangesOnExecute(
-            dbWrap, changes, CommitSnapshot, Self->SnapshotOrdering.GetLastPlannedSnapshot()));
-        YDB_LOG_DEBUG("apply",
-            {"step", "write"},
-            {"tabletTxNo", TabletTxNo},
-            {"changes", changes->TypeString()},
-            {"tabletId", Self->TabletID()});
-        NOlap::TWriteIndexContext context(&txc.DB, dbWrap, Self->MutableIndexAs<NOlap::TColumnEngineForLogs>(), CommitSnapshot);
-        changes->WriteIndexOnExecute(Self, context);
-        if (Self->SnapshotOrdering.AdvanceInternalCommitSnapshot(CommitSnapshot)) {
-            NIceDb::TNiceDb db(txc.DB);
-            Schema::SaveMaxInternalCommitSnapshot(db, CommitSnapshot);
-        }
+    TryApplyChanges(txc);
+    Self->EnqueueProgressTx(ctx);
+    return true;
+}
 
-        NOlap::TBlobManagerDb blobManagerDb(txc.DB);
-        changes->MutableBlobsAction().OnExecuteTxAfterAction(*Self, blobManagerDb, true);
-
-        Self->PublishShardCounters();
-    } else {
-        TBlobGroupSelector dsGroupSelector(Self->Info());
-        NOlap::TBlobManagerDb blobsDb(txc.DB);
-        changes->MutableBlobsAction().OnExecuteTxAfterAction(*Self, blobsDb, false);
+void TTxWriteIndex::TryApplyChanges(TTransactionContext& txc) {
+    const auto& changes = Ev->Get()->IndexChanges;
+    const auto putStatus = Ev->Get()->GetPutStatus();
+    if (putStatus != NKikimrProto::OK) {
         for (ui32 i = 0; i < changes->GetWritePortionsCount(); ++i) {
             const auto* portion = changes->GetWritePortionInfo(i);
             YDB_LOG_WARN("blob cannot apply",
@@ -61,18 +44,49 @@ bool TTxWriteIndex::Execute(TTransactionContext& txc, const TActorContext& ctx) 
                 {"portion", portion->DebugString()},
                 {"tabletId", Self->TabletID()});
         }
-        NOlap::TChangesFinishContext context(
-            "cannot write index blobs: " + ::ToString(Ev->Get()->GetPutStatus()) + ", error: " + Ev->Get()->ErrorMessage);
-        changes->Abort(*Self, context);
         YDB_LOG_ERROR("cannot write index blobs",
             {"step", "write"},
             {"tabletTxNo", TabletTxNo},
             {"changes", changes->TypeString()},
             {"tabletId", Self->TabletID()});
+        AbortChanges(txc, "cannot write index blobs: " + ::ToString(putStatus) + ", error: " + Ev->Get()->ErrorMessage);
+        return;
     }
 
-    Self->EnqueueProgressTx(ctx);
-    return true;
+    auto& engine = Self->MutableIndexAs<NOlap::TColumnEngineForLogs>();
+    if (changes->ShouldCancel(engine)) {
+        AbortChanges(txc, "index changes cancelled before publication");
+        return;
+    }
+
+    TBlobGroupSelector dsGroupSelector(Self->Info());
+    NOlap::TDbWrapper dbWrap(txc.DB, &dsGroupSelector);
+    CommitSnapshot = Self->SnapshotOrdering.GetSnapshotForInternalModification(Self->GetProgressTxController());
+    AFL_VERIFY(engine.ApplyChangesOnExecute(dbWrap, changes, CommitSnapshot, Self->SnapshotOrdering.GetLastPlannedSnapshot()));
+    YDB_LOG_DEBUG("apply",
+        {"step", "write"},
+        {"tabletTxNo", TabletTxNo},
+        {"changes", changes->TypeString()},
+        {"tabletId", Self->TabletID()});
+    NOlap::TWriteIndexContext context(&txc.DB, dbWrap, engine, CommitSnapshot);
+    changes->WriteIndexOnExecute(Self, context);
+    if (Self->SnapshotOrdering.AdvanceInternalCommitSnapshot(CommitSnapshot)) {
+        NIceDb::TNiceDb db(txc.DB);
+        Schema::SaveMaxInternalCommitSnapshot(db, CommitSnapshot);
+    }
+
+    NOlap::TBlobManagerDb blobManagerDb(txc.DB);
+    changes->MutableBlobsAction().OnExecuteTxAfterAction(*Self, blobManagerDb, true);
+
+    Self->PublishShardCounters();
+}
+
+void TTxWriteIndex::AbortChanges(TTransactionContext& txc, const TString& reason) {
+    const auto& changes = Ev->Get()->IndexChanges;
+    NOlap::TBlobManagerDb blobsDb(txc.DB);
+    changes->MutableBlobsAction().OnExecuteTxAfterAction(*Self, blobsDb, false);
+    NOlap::TChangesFinishContext context(reason);
+    changes->Abort(*Self, context);
 }
 
 void TTxWriteIndex::Complete(const TActorContext& ctx) {
@@ -90,14 +104,15 @@ void TTxWriteIndex::Complete(const TActorContext& ctx) {
     const ui64 blobsWritten = changes->GetBlobsAction().GetWritingBlobsCount();
     const ui64 bytesWritten = changes->GetBlobsAction().GetWritingTotalSize();
 
-    if (!Ev->Get()->IndexChanges->IsAborted()) {
+    const bool success = !changes->IsAborted();
+    if (success) {
         NOlap::TWriteIndexCompleteContext context(
             ctx, blobsWritten, bytesWritten, Ev->Get()->Duration, Self->MutableIndexAs<NOlap::TColumnEngineForLogs>(), CommitSnapshot);
-        Ev->Get()->IndexChanges->WriteIndexOnComplete(Self, context);
+        changes->WriteIndexOnComplete(Self, context);
     }
 
     Self->EnqueueBackgroundActivities();
-    changes->MutableBlobsAction().OnCompleteTxAfterAction(*Self, Ev->Get()->GetPutStatus() == NKikimrProto::OK);
+    changes->MutableBlobsAction().OnCompleteTxAfterAction(*Self, success);
     NYDBTest::TControllers::GetColumnShardController()->OnWriteIndexComplete(*changes, *Self);
 }
 

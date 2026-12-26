@@ -50,6 +50,8 @@ public:
     {
     }
 
+    bool ShouldCancel(const TColumnEngineForLogs& engine) const override;
+
     const TRemovePortionsChange& GetPortionsToRemove() const {
         return PortionsToRemove;
     }

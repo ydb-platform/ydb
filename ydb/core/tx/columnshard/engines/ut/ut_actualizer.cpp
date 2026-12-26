@@ -192,6 +192,45 @@ public:
 
 }   // namespace
 
+Y_UNIT_TEST_SUITE(TActualizationTruncate) {
+    bool ShouldCancelEviction(const std::optional<TSnapshot>& secondTableTruncate) {
+        TTestBasicRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto tabletActor = runtime.AllocateEdgeActor();
+        return runtime.RunCall([&] {
+            const auto cache = std::make_shared<TSchemaObjectsCache>();
+            const auto storages = TTestStoragesManager::GetInstance();
+            TColumnEngineForLogs engine(1, cache, std::make_shared<NDataAccessorControl::TActorAccessorsManager>(tabletActor), storages,
+                TSnapshot(1, 1), MakeTestIndexInfo(cache, 1, false), std::make_shared<NColumnShard::TShardDataStats>(storages, 1));
+            const auto secondPathId = TInternalPathId::FromRawValue(2);
+            engine.RegisterTable(TestPathId);
+            engine.RegisterTable(secondPathId);
+
+            TTestEnv env;
+            TTTLColumnEngineChanges task(env.MakeAddress(Tier2), TSaverContext(storages));
+            task.AddPortionToEvict(NTest::MakeTestWrittenPortion(TestPathId, 1, 10, TSnapshot(10, 1)), env.MakeEvictionFeatures(Tier2));
+            task.AddPortionToEvict(
+                NTest::MakeTestCompactedPortion(secondPathId, 2, 1, 10, 10, TSnapshot(10, 3), std::nullopt), env.MakeEvictionFeatures(Tier2));
+            if (secondTableTruncate) {
+                engine.MutableGranuleVerified(secondPathId).AddTruncate(*secondTableTruncate);
+            }
+            return task.ShouldCancel(engine);
+        });
+    }
+
+    Y_UNIT_TEST(NoTruncateAllowsEviction) {
+        UNIT_ASSERT(!ShouldCancelEviction(std::nullopt));
+    }
+
+    Y_UNIT_TEST(OlderInputFromAnotherTableDoesNotCancelEviction) {
+        UNIT_ASSERT(!ShouldCancelEviction(TSnapshot(10, 2)));
+    }
+
+    Y_UNIT_TEST(InputAtTruncateCancelsWholeEviction) {
+        UNIT_ASSERT(ShouldCancelEviction(TSnapshot(10, 3)));
+    }
+}
+
 Y_UNIT_TEST_SUITE(TTieringProcessContextTests) {
     Y_UNIT_TEST(FirstTaskIsBuiltForFreeAddress) {
         TTestEnv env;
@@ -200,6 +239,19 @@ Y_UNIT_TEST_SUITE(TTieringProcessContextTests) {
             TTieringProcessContext::EAddPortionResult::SUCCESS);
         UNIT_ASSERT_VALUES_EQUAL(context.GetTasks().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(context.GetTasks().begin()->first, env.MakeAddress(Tier2));
+    }
+
+    Y_UNIT_TEST(EvictionCanRecordAnInputRemovedAfterSelection) {
+        TTestEnv env;
+        auto portion = env.MakePortion(TDuration::Zero());
+        auto context = env.MakeProcessContext();
+        UNIT_ASSERT_EQUAL(
+            context.AddPortion(portion, env.MakeEvictionFeatures(Tier2), TDuration::Zero()), TTieringProcessContext::EAddPortionResult::SUCCESS);
+        const auto& task = context.GetTasks().begin()->second.front().GetTask();
+
+        portion->SetRemoveSnapshot(TSnapshot(2, 1));
+        task->AddPortionToRemove(portion, /*addIntoDataAccessRequest=*/false);
+        UNIT_ASSERT(task->GetPortionsToRemove().GetPortions().contains(portion->GetAddress()));
     }
 
     Y_UNIT_TEST(FirstTaskIsNotBuiltForAddressAtLimit) {

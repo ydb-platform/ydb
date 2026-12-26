@@ -536,14 +536,19 @@ namespace NKikimr::NDDisk {
         struct TPendingEvent {
             std::unique_ptr<IEventHandle> Ev;
             NWilson::TSpan QueueSpan;
+            NPrivate::TMessageWait MessageWait;
 
             template<typename TEvent>
-            TPendingEvent(TAutoPtr<TEventHandle<TEvent>> ev, const char *name)
+            TPendingEvent(TAutoPtr<TEventHandle<TEvent>> ev, const char *name,
+                    const NPrivate::TMessageWait* saved = nullptr)
                 : Ev(ev.Release())
                 , QueueSpan(TWilson::DDiskTopLevel, NWilson::TTraceId(Ev->TraceId), name, NWilson::EFlags::AUTO_END,
                     TActivationContext::ActorSystem())
             {
-                NPrivate::AddMessageWaitAttributes(QueueSpan);
+                if (QueueSpan) {
+                    MessageWait = saved ? *saved : NPrivate::TMessageWait::Current();
+                    NPrivate::AddMessageWaitAttributes(QueueSpan, &MessageWait);
+                }
             }
 
             TAutoPtr<IEventHandle> Release() {
@@ -1554,6 +1559,13 @@ namespace NKikimr::NDDisk {
 
         ui64 PersistentBufferChunkMapSnapshotLsn = Max<ui64>();
         std::queue<TPendingEvent> PendingPersistentBufferEvents;
+        const NPrivate::TMessageWait* ReplayedMessageWait = nullptr;
+
+        template<typename TEvent>
+        void EnqueuePersistentBufferEvent(TAutoPtr<TEventHandle<TEvent>> ev, const char* name) {
+            PendingPersistentBufferEvents.emplace(ev, name, ReplayedMessageWait);
+            Counters.PersistentBuffer.PendingEventsQueueSize->Inc();
+        }
         bool PersistentBufferReady = false;
 
         struct TPersistentBufferRestoreChunk {

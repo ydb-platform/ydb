@@ -1,5 +1,6 @@
 #include "accessor.h"
 #include "constructor.h"
+#include "reader.h"
 
 #include <ydb/core/formats/arrow/accessor/common/additional_data.h>
 #include <ydb/core/formats/arrow/accessor/composite_serial/accessor.h>
@@ -29,6 +30,9 @@ TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoConstructDefault(con
 
 TConclusion<std::shared_ptr<IChunkedArray>> TConstructor::DoDeserializeFromString(
     const TString& originalData, const TChunkConstructionData& externalInfo) const {
+    if (const auto* metadata = dynamic_cast<const TSubColumnsAccessorData*>(externalInfo.GetAdditionalAccessorData().get())) {
+        return NV2::Deserialize(originalData, externalInfo, *metadata, Settings);
+    }
     if (auto conclusion = ValidateSettings(Settings); conclusion.IsFail()) {
         return conclusion;
     }

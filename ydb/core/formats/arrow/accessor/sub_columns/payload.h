@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ydb/core/formats/arrow/accessor/abstract/constructor.h>
+
 #include <ydb/library/conclusion/result.h>
 #include <ydb/library/formats/arrow/protos/accessor.pb.h>
 
@@ -22,6 +24,9 @@ private:
 
 public:
     static TConclusion<TSubColumnPayloadHeader> ReadHeader(TStringBuf prefix, ui32 payloadSize, ui32 recordsCount);
+
+    TConstructorContainer BuildAccessorConstructor() const;
+    std::shared_ptr<IAdditionalAccessorData> BuildAdditionalAccessorData() const;
 
     const NKikimrArrowAccessorProto::TSubColumnPayloadHeader& GetProto() const {
         return Proto;

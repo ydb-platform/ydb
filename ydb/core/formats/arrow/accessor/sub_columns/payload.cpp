@@ -1,6 +1,9 @@
 #include "payload.h"
 
+#include "dense_encoding/constructors.h"
+
 #include <ydb/core/formats/arrow/accessor/common/value_type.h>
+#include <ydb/core/formats/arrow/accessor/sparsed/constructor.h>
 
 #include <util/system/byteorder.h>
 #include <util/system/unaligned_mem.h>
@@ -76,6 +79,30 @@ TConclusion<TSubColumnPayloadHeader> TSubColumnPayloadHeader::ReadHeader(
         return TConclusionStatus::Fail("Unknown SubColumns V2 payload encoding");
     }
     return result;
+}
+
+TConstructorContainer TSubColumnPayloadHeader::BuildAccessorConstructor() const {
+    if (Proto.HasSparsed()) {
+        return std::make_shared<NSparsed::TConstructor>();
+    }
+    if (Proto.HasDictionary()) {
+        if (Proto.GetDenseEncodingVersion()) {
+            return std::make_shared<TDictionaryDenseConstructor>();
+        }
+        return std::make_shared<NDictionary::TConstructor>();
+    }
+    if (Proto.GetDenseEncodingVersion()) {
+        return std::make_shared<TBinaryDenseConstructor>();
+    }
+    return std::make_shared<NPlain::TConstructor>();
+}
+
+std::shared_ptr<IAdditionalAccessorData> TSubColumnPayloadHeader::BuildAdditionalAccessorData() const {
+    if (Proto.HasDictionary()) {
+        return std::make_shared<TDictionaryAccessorData>(
+            Proto.GetDictionary().GetDictionaryBlobSize(), Proto.GetDictionary().GetPositionsBlobSize());
+    }
+    return std::make_shared<TEmptyAdditionalData>();
 }
 
 TConclusion<TOthersPayloadHeader> TOthersPayloadHeader::ReadHeader(

@@ -21,6 +21,7 @@ SRCS(
     ut_sparsed.cpp
     ut_key_ownership.cpp
     ut_payload.cpp
+    ut_reader.cpp
 )
 
 YQL_LAST_ABI_VERSION()

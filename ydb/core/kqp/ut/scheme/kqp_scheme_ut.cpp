@@ -16077,20 +16077,21 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
                 const TString query = TStringBuilder()
                     << "$timestamp = Timestamp(\"2025-05-04T11:30:34.336938Z\"); "
                     << (alter ? "ALTER STREAMING QUERY MyQuery SET (" : "CREATE OR REPLACE STREAMING QUERY MyQuery WITH (")
-                    << "RUN = NOT TRUE, RESOURCE_POOL = \"my_\" || \"pool\", READ_FROM = " << value << ")"
+                    << (alter ? "RUN = NOT FALSE" : "RUN = NOT TRUE")
+                    << ", RESOURCE_POOL = \"def\" || \"ault\", READ_FROM = " << value << ")"
                     << (alter ? ";" : " AS DO BEGIN INSERT INTO MySource.MyTopic SELECT * FROM MySource.MyTopic END DO;");
                 const auto result = db.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
                 UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, query << "\n" << result.GetIssues().ToString());
                 CheckObjectProperties(runtime, "/Root/MyQuery", {
                     {"streaming_disposition", disposition.SerializeAsString()},
-                    {"run", "false"},
-                    {"resource_pool", "my_pool"},
+                    {"run", alter ? "true" : "false"},
+                    {"resource_pool", "default"},
                 });
             }
         }
 
         const auto before = TInstant::Now() - TDuration::Seconds(1);
-        const auto result = db.ExecuteQuery("ALTER STREAMING QUERY MyQuery SET (READ_FROM = CurrentUtcTimestamp() - Interval(\"PT1S\"));",
+        const auto result = db.ExecuteQuery("ALTER STREAMING QUERY MyQuery SET (READ_FROM = CurrentUtcTimestamp() - Interval(\"PT1S\"), FORCE = FALSE);",
             NQuery::TTxControl::NoTx()).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToString());
         const auto after = TInstant::Now() - TDuration::Seconds(1);
@@ -16117,8 +16118,15 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             for (const TString& disposition : {"", ", STREAMING_DISPOSITION = from_checkpoint", ", STREAMING_DISPOSITION = from_checkpoint_force"}) {
                 const TString query = TString(Replace
                     ? "CREATE OR REPLACE STREAMING QUERY MyQuery WITH (RUN = FALSE"
-                    : "ALTER STREAMING QUERY MyQuery SET (RUN = FALSE") + force + disposition + ")" + body;
+                    : "ALTER STREAMING QUERY MyQuery SET (RUN = TRUE") + force + disposition + ")" + body;
                 const auto result = db.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
+
+                if (!Replace && force == ", FORCE = FALSE" && disposition == ", STREAMING_DISPOSITION = from_checkpoint_force") {
+                    UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::PRECONDITION_FAILED, query << "\n" << result.GetIssues().ToString());
+                    UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "FORCE = FALSE is incompatible");
+                    continue;
+                }
+
                 UNIT_ASSERT_C(result.IsSuccess(), query << "\n" << result.GetIssues().ToString());
                 NYql::NPq::NProto::StreamingDisposition expected;
                 expected.mutable_from_last_checkpoint()->set_force(disposition.empty()
@@ -16127,6 +16135,124 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
                 CheckObjectProperties(runtime, "/Root/MyQuery", {{"streaming_disposition", expected.SerializeAsString()}});
             }
         }
+    }
+
+    Y_UNIT_TEST_TWIN(StreamingQueryResumeForce, EnableStateRecompute) {
+        auto kikimr = SetupStreamingSource(/* enableStreamingQueries */ true, EnableStateRecompute);
+        auto& runtime = *kikimr->GetTestServer().GetRuntime();
+        auto db = kikimr->GetQueryClient();
+        const auto execute = [&](const TString& sql, EStatus status = EStatus::SUCCESS) {
+            const auto result = db.ExecuteQuery(sql, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), status, sql << "\n" << result.GetIssues().ToString());
+        };
+        const auto check = [&](bool run, bool force) {
+            NYql::NPq::NProto::StreamingDisposition expected;
+            expected.mutable_from_last_checkpoint()->set_force(force);
+            CheckObjectProperties(
+                runtime, "/Root/MyQuery", { { "run", run ? "true" : "false" }, { "streaming_disposition", expected.SerializeAsString() } });
+        };
+        execute("CREATE STREAMING QUERY MyQuery AS DO BEGIN INSERT INTO MySource.MyTopic SELECT * FROM MySource.MyTopic END DO");
+
+        for (const TString& stop : { "RUN = FALSE, WATERMARK_LATE_EVENTS_POLICY = ADJUST, FORCE = TRUE", "RUN = FALSE" }) {
+            execute("ALTER STREAMING QUERY MyQuery SET (" + stop + ")");
+            execute("ALTER STREAMING QUERY MyQuery SET (CHECKPOINT_INTERVAL = 'PT3S')");
+            check(/* run */ false, /* force */ true);
+
+            const TString resume = "ALTER STREAMING QUERY MyQuery SET (RUN = TRUE, FORCE = FALSE)";
+            if constexpr (EnableStateRecompute) {
+                execute(resume);
+                check(/* run */ true, /* force */ false);
+            } else {
+                execute(resume, EStatus::PRECONDITION_FAILED);
+                check(/* run */ false, /* force */ true);
+                execute("ALTER STREAMING QUERY MyQuery SET (RUN = TRUE)");
+                check(/* run */ true, /* force */ true);
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(StreamingQueryWatermarkPolicyRecovery, EnableStateRecompute) {
+        auto kikimr = SetupStreamingSource(/* enableStreamingQueries */ true, EnableStateRecompute);
+        auto& runtime = *kikimr->GetTestServer().GetRuntime();
+        auto db = kikimr->GetQueryClient();
+        const auto execute = [&](const TString& sql, EStatus status = EStatus::SUCCESS) {
+            const auto result = db.ExecuteQuery(sql, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), status, sql << "\n" << result.GetIssues().ToString());
+
+            if (status == EStatus::PRECONDITION_FAILED) {
+                const TString issues = result.GetIssues().ToString();
+                UNIT_ASSERT_STRING_CONTAINS(issues, "Changing WATERMARK_LATE_EVENTS_POLICY");
+                UNIT_ASSERT(!issues.Contains("FORCE"));
+            }
+        };
+        const auto check = [&](const TString& policy, const TString& revision, bool force) {
+            NYql::NPq::NProto::StreamingDisposition expected;
+            expected.mutable_from_last_checkpoint()->set_force(force);
+            CheckObjectProperties(runtime, "/Root/MyQuery", { { "watermark_late_events_policy", policy }, { "__query_text_revision", revision },
+                                                                { "streaming_disposition", expected.SerializeAsString() } });
+        };
+        const TString body = " AS DO BEGIN INSERT INTO MySource.MyTopic SELECT * FROM MySource.MyTopic END DO";
+        execute("CREATE STREAMING QUERY MyQuery WITH (RUN = FALSE)" + body);
+        execute("ALTER STREAMING QUERY MyQuery SET (WATERMARK_LATE_EVENTS_POLICY = 'DROP')");
+        check("drop", "1", /* force */ true);
+
+        const TString change = "ALTER STREAMING QUERY MyQuery SET (WATERMARK_LATE_EVENTS_POLICY = ADJUST)";
+
+        if constexpr (EnableStateRecompute) {
+            execute(change);
+            check("adjust", "2", /* force */ false);
+            execute(change);
+        } else {
+            execute(change, EStatus::PRECONDITION_FAILED);
+            check("drop", "1", /* force */ true);
+            execute("ALTER STREAMING QUERY MyQuery SET (WATERMARK_LATE_EVENTS_POLICY = ADJUST, FORCE = TRUE)");
+        }
+
+        check("adjust", "2", !EnableStateRecompute);
+        execute("ALTER STREAMING QUERY MyQuery SET (WATERMARK_LATE_EVENTS_POLICY = 'DROP', FORCE = TRUE)" + body);
+        check("drop", "3", /* force */ true);
+
+        if constexpr (EnableStateRecompute) {
+            execute(
+                "ALTER STREAMING QUERY MyQuery SET (RUN = TRUE, WATERMARK_LATE_EVENTS_POLICY = ADJUST, STREAMING_DISPOSITION = "
+                "from_checkpoint)");
+            check("adjust", "4", /* force */ false);
+        }
+    }
+
+    Y_UNIT_TEST(StreamingQueryStartupSettingsRequireStart) {
+        auto kikimr = SetupStreamingSource(/* enableStreamingQueries */ true, /* enableStateRecompute */ true);
+        auto& runtime = *kikimr->GetTestServer().GetRuntime();
+        auto db = kikimr->GetQueryClient();
+        const auto execute = [&](const TString& sql, EStatus status = EStatus::SUCCESS) {
+            const auto result = db.ExecuteQuery(sql, NQuery::TTxControl::NoTx()).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), status, sql << "\n" << result.GetIssues().ToString());
+
+            if (status == EStatus::PRECONDITION_FAILED) {
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "RUN = TRUE");
+            }
+        };
+        const TString body = " AS DO BEGIN INSERT INTO MySource.MyTopic SELECT * FROM MySource.MyTopic END DO";
+        execute("CREATE STREAMING QUERY MyQuery WITH (RUN = FALSE)" + body);
+
+        for (const TString& setting : { "READ_FROM = EARLIEST", "OUTPUT_FROM = Timestamp('2025-05-04T11:30:34Z')",
+                 "STREAMING_DISPOSITION = from_checkpoint", "FORCE = TRUE", "FORCE = FALSE" }) {
+            execute("ALTER STREAMING QUERY MyQuery SET (CHECKPOINT_INTERVAL = 'PT3S', " + setting + ")", EStatus::PRECONDITION_FAILED);
+        }
+
+        execute("ALTER STREAMING QUERY MyQuery SET (READ_FROM = LATEST, FORCE = TRUE)" + body, EStatus::PRECONDITION_FAILED);
+        CheckObjectProperties(runtime, "/Root/MyQuery", { { "run", "false" }, { "checkpoint_interval", "" }, { "__query_text_revision", "1" } });
+        execute("ALTER STREAMING QUERY MyQuery SET (CHECKPOINT_INTERVAL = 'PT3S', WATERMARK_LATE_EVENTS_POLICY = ADJUST)");
+        execute("ALTER STREAMING QUERY MyQuery SET (RUN = TRUE, READ_FROM = EARLIEST, OUTPUT_FROM = Timestamp('2025-05-04T11:30:34Z'))" + body);
+        NYql::NPq::NProto::StreamingDisposition expected;
+        expected.mutable_oldest();
+        *expected.mutable_output_start_time() = NProtoInterop::CastToProto(TInstant::ParseIso8601("2025-05-04T11:30:34Z"));
+        CheckObjectProperties(runtime, "/Root/MyQuery", { { "run", "true" }, { "checkpoint_interval", "PT3S" }, { "__query_text_revision", "3" },
+                                                            { "streaming_disposition", expected.SerializeAsString() } });
+
+        execute("ALTER STREAMING QUERY MyQuery SET (RUN = FALSE, READ_FROM = LATEST)", EStatus::PRECONDITION_FAILED);
+        CheckObjectProperties(runtime, "/Root/MyQuery",
+            { { "run", "true" }, { "__query_text_revision", "3" }, { "streaming_disposition", expected.SerializeAsString() } });
     }
 
     Y_UNIT_TEST_TWIN(StreamingQueryOutputFromFeatureFlag, Enabled) {
@@ -16138,11 +16264,11 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
 
         for (const TString& prefix : {
-            "CREATE STREAMING QUERY NewQuery WITH (",
-            "CREATE OR REPLACE STREAMING QUERY MyQuery WITH (",
-            "ALTER STREAMING QUERY MyQuery SET (",
+            "CREATE STREAMING QUERY NewQuery WITH (RUN = FALSE",
+            "CREATE OR REPLACE STREAMING QUERY MyQuery WITH (RUN = FALSE",
+            "ALTER STREAMING QUERY MyQuery SET (RUN = TRUE",
         }) {
-            const TString query = prefix + "RUN = FALSE, OUTPUT_FROM = Timestamp(\"2025-05-04T11:30:34Z\"))" + body;
+            const TString query = prefix + ", OUTPUT_FROM = Timestamp(\"2025-05-04T11:30:34Z\"))" + body;
             const auto result = db.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Enabled ? EStatus::SUCCESS : EStatus::GENERIC_ERROR,
                 query << "\n" << result.GetIssues().ToString());
@@ -16178,14 +16304,14 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
                     const TString query = TStringBuilder()
                         << "$timestamp = Timestamp(\"2025-05-04T11:30:34.336938Z\"); "
                         << (alter ? "ALTER STREAMING QUERY MyQuery SET (" : "CREATE OR REPLACE STREAMING QUERY MyQuery WITH (")
-                        << "RUN = FALSE, OUTPUT_FROM = " << output
+                        << (alter ? "RUN = TRUE" : "RUN = FALSE") << ", OUTPUT_FROM = " << output
                         << (readFrom ? TString(", READ_FROM = ") + readFrom : TString()) << ")"
                         << (alter ? ";" : " AS DO BEGIN INSERT INTO MySource.MyTopic SELECT * FROM MySource.MyTopic END DO;");
                     const auto result = db.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
                     UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, query << "\n" << result.GetIssues().ToString());
                     CheckObjectProperties(runtime, "/Root/MyQuery", {
                         {"streaming_disposition", expected.SerializeAsString()},
-                        {"run", "false"},
+                        {"run", alter ? "true" : "false"},
                     });
                 }
             }
@@ -16285,14 +16411,15 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 
         for (const bool alter : {false, true}) {
             const TString settings = TStringBuilder()
-                << "RUN = CAST(\"false\" AS Bool), RESOURCE_POOL = Just(\"my_pool\"" << (alter ? "u" : "") << "), "
+                << "RUN = CAST(\"" << (alter ? "true" : "false")
+                << "\" AS Bool), RESOURCE_POOL = Just(\"default\"" << (alter ? "u" : "") << "), "
                 << "STREAMING_DISPOSITION = (TIME_AGO = Just(\"PT1S\"))";
             const auto query = StreamingQueryWithSetting(alter, settings);
             const auto result = db.ExecuteQuery(query, NQuery::TTxControl::NoTx()).ExtractValueSync();
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, query << "\n" << result.GetIssues().ToString());
             CheckObjectProperties(*kikimr->GetTestServer().GetRuntime(), "/Root/MyQuery", {
-                {"run", "false"},
-                {"resource_pool", "my_pool"},
+                {"run", alter ? "true" : "false"},
+                {"resource_pool", "default"},
                 {"streaming_disposition", disposition.SerializeAsString()},
             });
         }
@@ -16884,7 +17011,8 @@ END DO)",
             const auto now = TInstant::Now();
             const auto result = db.ExecuteQuery(TStringBuilder() << R"(
                 ALTER STREAMING QUERY `MyFolder/MyStreamingQuery` SET (
-                    RESOURCE_POOL = "other_pool",
+                    RUN = TRUE,
+                    RESOURCE_POOL = "default",
                     STREAMING_DISPOSITION = (
                         FROM_TIME = ")" << now.ToString() << R"("
                     ),
@@ -16895,8 +17023,8 @@ END DO)",
             NYql::NPq::NProto::StreamingDisposition disposition;
             *disposition.mutable_from_time()->mutable_timestamp() = NProtoInterop::CastToProto(now);
             CheckObjectProperties(runtime, "/Root/MyFolder/MyStreamingQuery", {
-                {"run", "false"},
-                {"resource_pool", "other_pool"},
+                {"run", "true"},
+                {"resource_pool", "default"},
                 {"streaming_disposition", disposition.SerializeAsString()},
                 {"__query_text", " INSERT INTO MySource.MyTopic SELECT * FROM MySource.MyTopic "}
             });
@@ -16913,8 +17041,8 @@ END DO)",
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SUCCESS, result.GetIssues().ToOneLineString());
 
             CheckObjectProperties(runtime, "/Root/MyFolder/MyStreamingQuery", {
-                {"run", "false"},
-                {"resource_pool", "other_pool"},
+                {"run", "true"},
+                {"resource_pool", "default"},
                 {"__query_text", " INSERT INTO MySource.MyTopic SELECT * FROM MySource.MyTopic "}
             });
         }

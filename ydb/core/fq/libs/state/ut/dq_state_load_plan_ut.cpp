@@ -1093,7 +1093,7 @@ Y_UNIT_TEST_SUITE(TStreamingOffsetRecoveryPlan) {
             UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), TStringBuilder()
                 << "Streaming aggregation output table is missing in the new query: /Root/output"
                 << ", available output tables: /Root/alpha, /Root/middle, /Root/zeta"
-                << (force ? ", FORCE=true discards this state" : ""));
+                << (force ? ". The query will continue without this state" : ""));
         }
     }
 
@@ -2920,7 +2920,7 @@ void CheckResolver(bool force, bool expired, bool enabled = true, TMaybe<ui64> f
         if (force) {
             UNIT_ASSERT(result->Get()->Plan.at(1).GetSources(0).GetForeignTasksSources().size());
             UNIT_ASSERT(result->Get()->Plan.at(2).GetStateType() == STATE_TYPE_EMPTY);
-            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Issues.ToString(), "FORCE=true");
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Issues.ToString(), "The query will continue without this state");
 
             for (const auto& issue : result->Get()->Issues) {
                 UNIT_ASSERT(issue.GetSeverity() == NYql::TSeverityIds::S_WARNING);
@@ -2947,7 +2947,7 @@ void CheckResolver(bool force, bool expired, bool enabled = true, TMaybe<ui64> f
         if (force && !explicitOutputStartTime) {
             UNIT_ASSERT(result->Get()->Plan.at(1).GetSources(0).GetForeignTasksSources().size());
             UNIT_ASSERT(result->Get()->Plan.at(2).GetStateType() == STATE_TYPE_EMPTY);
-            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Issues.ToString(), "FORCE=true");
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Issues.ToString(), "History replay is unavailable");
         } else {
             UNIT_ASSERT(result->Get()->Plan.empty());
         }
@@ -3051,7 +3051,7 @@ void CheckFederatedResolver(TStateLoadPlanResolverSettings settings = {}, bool e
         if (fallback) {
             UNIT_ASSERT(result->Get()->Plan.at(1).GetSources(0).GetForeignTasksSources().size());
             UNIT_ASSERT(result->Get()->Plan.at(2).GetStateType() == STATE_TYPE_EMPTY);
-            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Issues.ToString(), "FORCE=true");
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Issues.ToString(), "History replay is unavailable");
         } else {
             UNIT_ASSERT(result->Get()->Plan.empty());
         }
@@ -3207,7 +3207,7 @@ void CheckOffsetPreparationWithPqProvider(bool force, ui32 failure, bool fallbac
     }
 
     if (force && (failure || fallback)) {
-        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Issues.ToString(), "FORCE=true");
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Issues.ToString(), "from streaming offsets");
 
         for (const auto& issue : result->Get()->Issues) {
             UNIT_ASSERT(issue.GetSeverity() == NYql::TSeverityIds::S_WARNING);
@@ -3321,6 +3321,11 @@ void CheckOffsetResolver(const TString& previousConsumer, const TString& targetC
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Plan.at(10).GetSources(0).GetForeignTasksSources(0).GetTaskId(), 1);
     } else {
         UNIT_ASSERT(result->Get()->Plan.empty());
+        UNIT_ASSERT(!result->Get()->Issues.ToString().Contains("FORCE"));
+
+        if (fallback) {
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Issues.ToString(), "History replay is unavailable");
+        }
     }
 
     if (changed && !corrupt) {
@@ -3428,6 +3433,8 @@ Y_UNIT_TEST_SUITE(TStreamingOffsetRecoveryResolver) {
         }
     }
     Y_UNIT_TEST(CheckpointReadErrorsRemainFatalWithForce) {
+        CheckOffsetResolver("old", "new", /* force */ true, /* failure */ 0, /* fallback */ true, /* cancel */ false, /* corrupt */ 1);
+
         for (bool force : {false, true}) {
             for (ui32 failure : {1, 8, 9, 10, 11}) {
                 CheckOffsetResolver("old", "new", force, 0, false, false, failure);

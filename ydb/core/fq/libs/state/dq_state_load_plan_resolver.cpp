@@ -99,7 +99,7 @@ public:
                 co_return;
             }
 
-            WarnAndContinue("History replay is unavailable, FORCE=true resumes from streaming offsets");
+            WarnAndContinue("History replay is unavailable. Trying to resume from streaming offsets");
         }
 
         // Directly transfer state and offsets from old graph to new one

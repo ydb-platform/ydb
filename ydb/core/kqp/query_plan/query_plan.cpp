@@ -988,11 +988,8 @@ TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TD
                 if ((*stat)->HasSourceCpuTimeUs()) {
                     FillAggrStat(stats, (*stat)->GetSourceCpuTimeUs(), "SourceCpuTimeUs");
                 }
-                if ((*stat)->HasMemoryUsageMB()) {
-                    FillAggrStat(stats, (*stat)->GetMemoryUsageMB(), "MemoryUsageMB");
-                }
-                if ((*stat)->HasMaxMemoryUsage()) {
-                    FillAggrStat(stats, (*stat)->GetMaxMemoryUsage(), "MaxMemoryUsage");
+                if ((*stat)->GetMemoryUsageMB().GetCnt()) {
+                    FillAggrStat(stats, (*stat)->GetMemoryUsageMB(), "MemoryUsageMB", /* keepZero */ true);
                 }
                 if ((*stat)->HasSpillingComputeBytes()) {
                     FillAggrStat(stats, (*stat)->GetSpillingComputeBytes(), "SpillingComputeBytes");
@@ -1232,8 +1229,9 @@ TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TD
                         nodeInfo["BaseTimeMs"] = node.GetBaseTimeMs();
                     }
                     FillAggrStat(nodeInfo, node.GetCpuTimeUs(), "CpuTimeUs");
-                    FillAggrStat(nodeInfo, node.GetMemoryUsageMB(), "MemoryUsageMB");
-                    FillAggrStat(nodeInfo, node.GetMaxMemoryUsage(), "MaxMemoryUsage");
+                    if (node.GetMemoryUsageMB().GetCnt()) {
+                        FillAggrStat(nodeInfo, node.GetMemoryUsageMB(), "MemoryUsageMB", /* keepZero */ true);
+                    }
                     FillAggrStat(nodeInfo, node.GetInputBytes(), "InputBytes");
                     FillAggrStat(nodeInfo, node.GetOutputBytes(), "OutputBytes");
                     FillAggrStat(nodeInfo, node.GetResultBytes(), "ResultBytes");

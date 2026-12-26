@@ -1498,6 +1498,8 @@ Y_UNIT_TEST(StageNodesFull) {
         if (node.IsMap()) {
             if (auto* stats = node.GetMapSafe().FindPtr("Stats"); stats && stats->IsMap() && stats->Has("Nodes")) {
                 ++stagesWithNodes;
+                UNIT_ASSERT_C(stats->Has("MemoryUsageMB"), plan);
+                UNIT_ASSERT_C(!stats->Has("MaxMemoryUsage"), plan);
                 ui64 tasks = 0;
                 ui64 finished = 0;
                 ui64 lastNodeId = 0;
@@ -1548,7 +1550,12 @@ Y_UNIT_TEST(StatsProfile) {
     NJson::ReadJsonTree(result.GetQueryPlan(), &plan, true);
 
     auto node1 = FindPlanNodeByKv(plan, "Node Type", "ResultSet");
-    UNIT_ASSERT_GE(node1.GetMap().at("Nodes").GetArraySafe().size(), 1);
+    const auto& nodes = node1.GetMap().at("Nodes").GetArraySafe();
+    UNIT_ASSERT_GE(nodes.size(), 1);
+    for (const auto& node : nodes) {
+        UNIT_ASSERT_C(node.Has("MemoryUsageMB"), plan);
+        UNIT_ASSERT_C(!node.Has("MaxMemoryUsage"), plan);
+    }
 }
 
 // The per node memory history of a profiled query carries what the query holds on the node (Memory + ExternalMemory

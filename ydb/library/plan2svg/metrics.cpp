@@ -8,7 +8,7 @@
 
 namespace NPlan2Svg {
 
-bool TAggregation::Load(const NJson::TJsonValue& node) {
+bool TAggregation::Load(const NJson::TJsonValue& node, ui64 scale) {
     if (auto* countNode = node.GetValueByPath("Count")) {
         Count = countNode->GetIntegerSafe();
 
@@ -17,17 +17,17 @@ bool TAggregation::Load(const NJson::TJsonValue& node) {
         }
 
         if (auto* sumNode = node.GetValueByPath("Sum")) {
-            Sum = sumNode->GetIntegerSafe();
+            Sum = sumNode->GetIntegerSafe() * scale;
         }
         Avg = Sum / Count;
         if (auto* minNode = node.GetValueByPath("Min")) {
-            Min = minNode->GetIntegerSafe();
+            Min = minNode->GetIntegerSafe() * scale;
             Avg = std::max(Avg, Min);
         } else {
             Min = Avg;
         }
         if (auto* maxNode = node.GetValueByPath("Max")) {
-            Max = maxNode->GetIntegerSafe();
+            Max = maxNode->GetIntegerSafe() * scale;
             Avg = std::min(Avg, Max);
         } else {
             Max = Avg;
@@ -38,7 +38,7 @@ bool TAggregation::Load(const NJson::TJsonValue& node) {
     return false;
 }
 
-void TMetricHistory::Load(const NJson::TJsonValue& node, ui64 explicitMinTime, ui64 explicitMaxTime) {
+void TMetricHistory::Load(const NJson::TJsonValue& node, ui64 explicitMinTime, ui64 explicitMaxTime, ui64 scale) {
     std::vector<ui64> times;
     std::vector<ui64> values;
 
@@ -61,7 +61,7 @@ void TMetricHistory::Load(const NJson::TJsonValue& node, ui64 explicitMinTime, u
             times.push_back(i);
             last_time = i;
         } else {
-            values.push_back(i);
+            values.push_back(i * scale);
         }
         even = !even;
     }
@@ -238,10 +238,10 @@ TSingleMetric::TSingleMetric(TSummaryMetric* summary, const NJson::TJsonValue& n
         UpdateMax(MaxTime, WaitTime.MaxTime);
     }
 
-    if (Details.Load(node)) {
+    if (Details.Load(node, Summary->InputScale)) {
         Summary->Add(Details.Sum);
         if (auto* historyNode = node.GetValueByPath("History")) {
-            History.Load(*historyNode, MinTime, MaxTime);
+            History.Load(*historyNode, MinTime, MaxTime, Summary->InputScale);
             UpdateMin(MinTime, History.MinTime);
             UpdateMax(MaxTime, History.MaxTime);
         }

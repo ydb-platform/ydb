@@ -51,9 +51,10 @@ def check_finished_plan(io, query, input_bytes):
                 yield from stages(value)
 
     stats = list(stages(plan))
+    assert all('MaxMemoryUsage' not in stage for stage in stats), plan
     for name, minimum in (
         ('CpuTimeUs', 1),
-        ('MaxMemoryUsage', 1),
+        ('MemoryUsageMB', 1),
         ('IngressBytes', input_bytes),
         ('EgressBytes', input_bytes),
     ):

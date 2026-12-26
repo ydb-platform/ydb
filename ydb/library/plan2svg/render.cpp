@@ -567,14 +567,15 @@ void TPlan::PrintPlanSummary(ui64 maxTime, ui32 timelineDelta, ui32& offsetY) {
         << "' y='" << titleHeight + INTERNAL_GAP_Y + INTERNAL_TEXT_HEIGHT << "'>" << FormatUsage(p->CpuTime.Value) << "</text>" << Endl
         << "</g>" << Endl;
 
+    const auto memory = FormatBytes(p->MemoryUsage.Value);
     SummaryBuilder
-        << "<g><title>Memory " << FormatBytes(p->MaxMemoryUsage.Value) << "</title>" << Endl
+        << "<g><title>Memory " << memory << "</title>" << Endl
         << "  <rect x='" << Config.SummaryLeft + Config.SummaryWidth - summary3 << "' y='" << titleHeight + INTERNAL_GAP_Y
         << "' width='" << summary3 << "' height='" << TIME_HEIGHT
         << "' stroke-width='0' fill='" << Config.Palette.Mem.Medium << "'/>" << Endl
         << "  <text font-family='Verdana' font-size='" << INTERNAL_TEXT_HEIGHT << "px' fill='" << Config.Palette.TextLight
         << "' x='" << Config.SummaryLeft + Config.SummaryWidth - summary3 + 2
-        << "' y='" << titleHeight + INTERNAL_GAP_Y + INTERNAL_TEXT_HEIGHT << "'>" << FormatBytes(p->MaxMemoryUsage.Value) << "</text>" << Endl
+        << "' y='" << titleHeight + INTERNAL_GAP_Y + INTERNAL_TEXT_HEIGHT << "'>" << memory << "</text>" << Endl
         << "</g>" << Endl;
 
     auto timeGroups = GetCriticalTimeGroups();
@@ -778,14 +779,14 @@ void TPlan::PrintOutputStrip(const std::shared_ptr<TStage>& s, ui32& y0, ui64 px
     }
 }
 
-// Memory: the peak as a bar, the usage over time as a curve, and whatever the
+// Memory: current usage as a bar, usage over time as a curve, and whatever the
 // stage had to spill because the memory was not enough.
 void TPlan::PrintMemoryStrip(const std::shared_ptr<TStage>& s, ui32& y0, ui64 px, ui64 pw) {
-    if (s->MaxMemoryUsage) {
+    if (s->MemoryUsage) {
         TString tooltip;
-        auto textSum = FormatTooltip(tooltip, "Memory", s->MaxMemoryUsage.get(), FormatBytes);
+        auto textSum = FormatTooltip(tooltip, "Memory", s->MemoryUsage.get(), FormatBytes);
         PrintStageSummary(s->Svg, {Config.SummaryLeft, Config.SummaryWidth, y0, INTERNAL_HEIGHT}, {
-            .Metric = s->MaxMemoryUsage.get(),
+            .Metric = s->MemoryUsage.get(),
             .Colors = Config.Palette.Mem,
             .Text = textSum,
             .Tooltip = tooltip,
@@ -794,12 +795,10 @@ void TPlan::PrintMemoryStrip(const std::shared_ptr<TStage>& s, ui32& y0, ui64 px
         });
 
         PrintSpillingBadge(s->Svg, y0, "Compute Spilling", s->SpillingComputeBytes.get());
-    }
-
-    if (s->MemoryUsage && !s->MemoryUsage->History.Values.empty()) {
-        PrintValues(s->Svg, s->MemoryUsage->History, px, y0, pw, INTERNAL_HEIGHT, "Max MEM " + FormatBytes(s->MemoryUsage->History.MaxValue * 1_MB), Config.Palette.Mem.Medium, Config.Palette.Mem.Medium);
-    } else if (s->MaxMemoryUsage && !s->MaxMemoryUsage->History.Values.empty()) {
-        PrintValues(s->Svg, s->MaxMemoryUsage->History, px, y0, pw, INTERNAL_HEIGHT, "Max MEM " + FormatBytes(s->MaxMemoryUsage->History.MaxValue), Config.Palette.Mem.Medium, Config.Palette.Mem.Medium);
+        auto& history = s->MemoryUsage->History;
+        if (!history.Values.empty()) {
+            PrintValues(s->Svg, history, px, y0, pw, INTERNAL_HEIGHT, "Max MEM " + FormatBytes(history.MaxValue), Config.Palette.Mem.Medium, Config.Palette.Mem.Medium);
+        }
     }
 
     if (s->SpillingComputeBytes && !s->SpillingComputeBytes->History.Deriv.empty()) {

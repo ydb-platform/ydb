@@ -6,6 +6,7 @@
 
 #include <library/cpp/json/json_reader.h>
 
+#include <util/generic/size_literals.h>
 #include <util/generic/string.h>
 #include <util/string/builder.h>
 
@@ -126,8 +127,7 @@ public:
     TSummaryMetric ExternalCpuTime;
     TSummaryMetric WaitInputTime;
     TSummaryMetric WaitOutputTime;
-    TSummaryMetric MemoryUsage;
-    TSummaryMetric MaxMemoryUsage;
+    TSummaryMetric MemoryUsage{.InputScale = 1_MB};
     TSummaryMetric EgressBytes;
     TSummaryMetric EgressRows;
     TSummaryMetric OutputBytes;
@@ -147,8 +147,7 @@ public:
     TSummaryMetric OperatorInputRows;
     TSummaryMetric OperatorOutputRows;
     TSummaryMetric StageInputThroughput;
-    TSummaryMetric NodeMemoryUsage;
-    TSummaryMetric NodeMaxMemoryUsage;
+    TSummaryMetric NodeMemoryUsage{.InputScale = 1_MB};
     TSummaryMetric NodeCpuTime;
     std::vector<ui64> TotalCpuTimes;
     std::vector<ui64> TotalCpuValues;

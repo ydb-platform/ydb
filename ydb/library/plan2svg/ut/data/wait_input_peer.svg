@@ -324,9 +324,9 @@
   <rect class='cpupath' data-groups='g2,g3,g4,g5,g6,g11,g12,g13,g14,g15,g16' x='468' y='15' width='66' height='10' stroke-width='0' fill='var(--cpu-medium, #A36D7B)'/>
   <text class='cpupath' data-groups='g2,g3,g4,g5,g6,g11,g12,g13,g14,g15,g16' font-family='Verdana' font-size='8px' fill='var(--text-light, #FFFFFF)' x='470' y='23'>4h 24m</text>
 </g>
-<g><title>Memory 72.93GB</title>
+<g><title>Memory 58.46GB</title>
   <rect x='536' y='15' width='65' height='10' stroke-width='0' fill='var(--mem-medium, #7E4E5B)'/>
-  <text font-family='Verdana' font-size='8px' fill='var(--text-light, #FFFFFF)' x='538' y='23'>72.93GB</text>
+  <text font-family='Verdana' font-size='8px' fill='var(--text-light, #FFFFFF)' x='538' y='23'>58.46GB</text>
 </g>
 <g><title>Duration: 1:16, Total 1:16</title>
   <rect class='timepath' data-groups='g2,g3,g4,g5,g6,g11,g12,g13,g14,g15,g16' x='1215' y='5' width='65' height='10' stroke-width='0' fill='var(--stage-grid, #B2B2B2)'/>
@@ -475,11 +475,11 @@
   <line x1='1279' y1='9' x2='1279' y2='16' stroke-width='3' stroke='var(--minmax-line, #FFDB4D)' />
 <path d='M1279,15c0,0,0,-4,0,-4c0,0,0,-4,0,-4c0,0,0,-5,0,-5c0,0,0,10,0,10c0,0,0,3,0,3c0,0,0,0,1,0c0,0,0,0,0,0z' stroke-width='1' stroke='var(--output-dark, #41689C)' fill='none' />
 </g>
-<g><title>Memory 20%, ∑14.69GB, 66.00MB | 66.00MB | 66.00MB</title>
+<g><title>Memory 0%, ∑228.00MB, 1.00MB | 1.00MB | 1.00MB</title>
 <use href='#icon_memory' transform='translate(401 18) scale(0.6 0.6)' fill='var(--mem-medium, #7E4E5B)'/>
-  <rect x='419' y='18' width='55' height='14' stroke-width='0' fill='var(--mem-light, #AA7785)'/>  <polygon points='419,18 446,18 474,18 474,32 419,32' stroke='none' fill='var(--mem-medium, #7E4E5B)'/>
-<rect x='419' y='21' width='39' height='9' stroke-width='0' opacity='0.5' fill='var(--stage-main, #F2F2F2)'/>
-<text font-family='Verdana' font-size='8px' fill='var(--text-summary, #262626)' x='419' y='29'>14.69GB</text>
+  <rect x='419' y='18' width='1' height='14' stroke-width='0' fill='var(--mem-light, #AA7785)'/>  <polygon points='419,18 419,18 420,18 420,32 419,32' stroke='none' fill='var(--mem-medium, #7E4E5B)'/>
+<rect x='419' y='21' width='44' height='9' stroke-width='0' opacity='0.5' fill='var(--stage-main, #F2F2F2)'/>
+<text font-family='Verdana' font-size='8px' fill='var(--text-summary, #262626)' x='419' y='29'>228.00MB</text>
 </g>
 <g><title>Max MEM 14.47GB</title>
 <path d='M1013,31c0,0,0,-1,0,-1c16,0,33,0,50,0c5,0,11,-3,17,-3c19,0,38,0,57,0c1,0,2,0,4,0c20,0,40,-8,60,-8c1,0,2,0,3,0c3,0,6,-1,10,-1c21,0,42,0,64,0c0,0,0,1,1,1c0,0,0,12,1,12c0,0,0,0,0,0z' stroke-width='1' stroke='var(--mem-medium, #7E4E5B)' fill='var(--mem-medium, #7E4E5B)' />
@@ -596,7 +596,7 @@
   <line x1='1210' y1='9' x2='1210' y2='16' stroke-width='3' stroke='var(--minmax-line, #FFDB4D)' />
 <path d='M1013,15c2,0,5,0,8,0c2,0,5,-9,8,-9c2,0,5,9,8,9c3,0,6,0,9,0c2,0,5,0,8,0c2,0,5,-5,8,-5c3,0,6,-5,9,-5c2,0,5,-3,8,-3c2,0,5,10,8,10c3,0,6,2,9,2c2,0,5,1,8,1c2,0,5,0,8,0c2,0,5,-5,8,-5c3,0,6,3,9,3c2,0,5,0,8,0c2,0,5,-1,8,-1c3,0,6,3,9,3c2,0,5,-6,8,-6c2,0,5,2,8,2c3,0,6,1,9,1c2,0,5,1,8,1c2,0,5,2,8,2c2,0,5,-9,8,-9c3,0,6,7,9,7c2,0,5,0,8,0c2,0,5,1,8,1c3,0,6,-4,9,-4c2,0,5,2,8,2c2,0,5,1,8,1c3,0,6,2,9,2c2,0,5,0,8,0c2,0,5,0,8,0c0,0,0,0,0,0z' stroke-width='1' stroke='var(--output-dark, #41689C)' fill='none' />
 </g>
-<g><title>Memory 65%, ∑47.51GB, 190.00MB | 190.04MB | 191.00MB</title>
+<g><title>Memory 81%, ∑47.51GB, 190.00MB | 190.04MB | 191.00MB</title>
 <use href='#icon_memory' transform='translate(401 18) scale(0.6 0.6)' fill='var(--mem-medium, #7E4E5B)'/>
   <rect x='419' y='18' width='180' height='14' stroke-width='0' fill='var(--mem-light, #AA7785)'/>  <polygon points='419,18 427,19 599,19 599,32 419,32' stroke='none' fill='var(--mem-medium, #7E4E5B)'/>
 <rect x='419' y='21' width='39' height='9' stroke-width='0' opacity='0.5' fill='var(--stage-main, #F2F2F2)'/>
@@ -911,7 +911,7 @@
   <line x1='964' y1='9' x2='964' y2='16' stroke-width='3' stroke='var(--minmax-line, #FFDB4D)' />
 <path d='M618,15c3,0,7,0,11,0c3,0,7,-6,11,-6c3,0,7,4,11,4c3,0,7,2,11,2c3,0,6,0,10,0c3,0,7,0,11,0c3,0,7,-13,11,-13c3,0,7,11,11,11c3,0,7,0,11,0c3,0,6,0,10,0c3,0,7,0,11,0c3,0,7,0,11,0c3,0,7,0,11,0c3,0,7,1,11,1c3,0,6,-2,10,-2c3,0,7,3,11,3c3,0,7,0,11,0c3,0,7,-8,11,-8c3,0,7,6,11,6c3,0,6,0,10,0c3,0,7,0,11,0c3,0,7,0,11,0c3,0,7,0,11,0c3,0,7,0,11,0c3,0,6,1,10,1c3,0,7,1,11,1c3,0,7,0,11,0c3,0,7,0,11,0c3,0,7,0,11,0c3,0,6,0,10,0c3,0,7,0,11,0c3,0,7,0,11,0c0,0,0,0,0,0z' stroke-width='1' stroke='var(--output-dark, #41689C)' fill='none' />
 </g>
-<g><title>Memory 13%, ∑9.92GB, 39.00MB | 39.71MB | 40.00MB</title>
+<g><title>Memory 16%, ∑9.92GB, 39.00MB | 39.71MB | 40.00MB</title>
 <use href='#icon_memory' transform='translate(401 18) scale(0.6 0.6)' fill='var(--mem-medium, #7E4E5B)'/>
   <rect x='419' y='18' width='37' height='14' stroke-width='0' fill='var(--mem-light, #AA7785)'/>  <polygon points='419,18 445,19 456,19 456,32 419,32' stroke='none' fill='var(--mem-medium, #7E4E5B)'/>
 <rect x='419' y='21' width='33' height='9' stroke-width='0' opacity='0.5' fill='var(--stage-main, #F2F2F2)'/>

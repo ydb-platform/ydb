@@ -471,7 +471,6 @@ void TStageExecutionStats::Resize(ui32 taskCount) {
     for (auto& [_, m] : Mkql) m.resize(taskCount);
 
     MemoryUsage.Resize(taskCount);
-    MaxMemoryUsage.Resize(taskCount);
     Finished.resize(taskCount);
     TaskNodeId.resize(taskCount);
 }
@@ -553,7 +552,7 @@ void TStageExecutionStats::SetTaskNode(ui32 index, ui32 nodeId) {
     }
 }
 
-ui64 TStageExecutionStats::UpdateStats(ui32 nodeId, const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, ui64 memoryUsage, ui64 maxMemoryUsage, ui64 durationUs) {
+ui64 TStageExecutionStats::UpdateStats(ui32 nodeId, const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, ui64 memoryUsage, ui64 durationUs) {
     auto taskId = taskStats.GetTaskId();
     auto it = Task2Index.find(taskId);
     ui64 baseTimeMs = 0;
@@ -757,7 +756,6 @@ ui64 TStageExecutionStats::UpdateStats(ui32 nodeId, const NYql::NDqProto::TDqTas
     }
 
     MemoryUsage.SetNonZero(index, memoryUsage);
-    MaxMemoryUsage.SetNonZero(index, maxMemoryUsage);
 
     return baseTimeMs;
 }
@@ -830,7 +828,6 @@ void TNodeExecutionStats::Resize(ui32 taskCount) {
     Finished.resize(taskCount);
     CpuTimeUs.Resize(taskCount);
     MemoryUsage.Resize(taskCount);
-    MaxMemoryUsage.Resize(taskCount);
     InputBytes.Resize(taskCount);
     OutputBytes.Resize(taskCount);
     ResultBytes.Resize(taskCount);
@@ -857,7 +854,7 @@ void TNodeExecutionStats::SetHistorySampleCount(ui32 historySampleCount) {
     GlobalMemoryUsage.HistorySampleCount = historySampleCount;
 }
 
-void TNodeExecutionStats::UpdateStats(const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, ui64 memoryUsage, ui64 maxMemoryUsage) {
+void TNodeExecutionStats::UpdateStats(const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, ui64 memoryUsage) {
     auto taskId = taskStats.GetTaskId();
     auto [it, inserted] = Task2Index.try_emplace(taskId, Task2Index.size());
     if (inserted) {
@@ -877,7 +874,6 @@ void TNodeExecutionStats::UpdateStats(const NYql::NDqProto::TDqTaskStats& taskSt
 
     CpuTimeUs.SetNonZero(index, taskStats.GetCpuTimeUs());
     MemoryUsage.SetNonZero(index, memoryUsage);
-    MaxMemoryUsage.SetNonZero(index, maxMemoryUsage);
     InputBytes.SetNonZero(index, taskStats.GetInputBytes());
     OutputBytes.SetNonZero(index, taskStats.GetOutputBytes());
     ResultBytes.SetNonZero(index, taskStats.GetResultBytes());
@@ -1331,7 +1327,7 @@ void TQueryExecutionStats::UpdateTaskStats(ui32 nodeId, ui64 taskId, const NYql:
                     stageStats.TaskCount = 4;
                     stageStats.Resize(4);
                 }
-                BaseTimeMs = NonZeroMin(BaseTimeMs, stageStats.UpdateStats(nodeId, taskStats, state, stats.GetMemoryUsage(), stats.GetMaxMemoryUsage(), stats.GetDurationUs()));
+                BaseTimeMs = NonZeroMin(BaseTimeMs, stageStats.UpdateStats(nodeId, taskStats, state, stats.GetMemoryUsage(), stats.GetDurationUs()));
 
                 if (DeadlockTimeoutUs) {
                     if (stageStats.CurrentWaitOutputTimeUs.MinValue > DeadlockTimeoutUs) {
@@ -1354,7 +1350,7 @@ void TQueryExecutionStats::UpdateTaskStats(ui32 nodeId, ui64 taskId, const NYql:
                         nodeStats.NodeId = nodeId;
                         nodeStats.SetHistorySampleCount(HistorySampleCount);
                     }
-                    nodeStats.UpdateStats(taskStats, state, stats.GetMemoryUsage(), stats.GetMaxMemoryUsage());
+                    nodeStats.UpdateStats(taskStats, state, stats.GetMemoryUsage());
                 }
 
                 {
@@ -1635,7 +1631,7 @@ void TQueryExecutionStats::ExportAggExecStats(TAggExecStat* metrics) {
     ui64 hopLateEventsCount = 0;
 
     for (const auto& [stageId, stageStat] : StageStats) {
-        memoryUsageBytes += stageStat.MaxMemoryUsage.Sum;
+        memoryUsageBytes += stageStat.MemoryUsage.Sum;
         tasksCount += stageStat.Task2Index.size();
         for (auto b : stageStat.IngressBytes) {
             inputBytes += b;
@@ -1698,7 +1694,6 @@ void TQueryExecutionStats::ExportExecStats(NYql::NDqProto::TDqExecutionStats& st
                 stageStats.SetBaseTimeMs(BaseTimeMs);
                 stageStat.CpuTimeUs.ExportAggStats(BaseTimeMs, *stageStats.MutableCpuTimeUs());
                 ExportAggStats(stageStat.SourceCpuTimeUs, *stageStats.MutableSourceCpuTimeUs());
-                stageStat.MaxMemoryUsage.ExportAggStats(*stageStats.MutableMaxMemoryUsage());
                 stageStat.MemoryUsage.ExportAggStats(BaseTimeMs, *stageStats.MutableMemoryUsageMB());
 
                 ExportAggStats(stageStat.InputRows, *stageStats.MutableInputRows());
@@ -1775,6 +1770,7 @@ void TQueryExecutionStats::ExportExecStats(NYql::NDqProto::TDqExecutionStats& st
                     ExportAggStats(m, (*stageStats.MutableMkql())[id]);
                 }
                 for (auto& [id, caStats] : stageStat.ComputeActors) {
+                    caStats.ClearMaxMemoryUsage();
                     stageStats.AddComputeActors()->Swap(&caStats);
                 }
 
@@ -1805,7 +1801,6 @@ void TQueryExecutionStats::ExportExecStats(NYql::NDqProto::TDqExecutionStats& st
                     nodeStats.SetFinishedTasksCount(nodeStat.FinishedCount);
                     nodeStats.SetBaseTimeMs(BaseTimeMs);
                     nodeStat.CpuTimeUs.ExportAggStats(BaseTimeMs, *nodeStats.MutableCpuTimeUs());
-                    nodeStat.MaxMemoryUsage.ExportAggStats(*nodeStats.MutableMaxMemoryUsage());
                     nodeStat.MemoryUsage.ExportAggStats(BaseTimeMs, *nodeStats.MutableMemoryUsageMB());
                     nodeStat.InputBytes.ExportAggStats(BaseTimeMs, *nodeStats.MutableInputBytes());
                     nodeStat.OutputBytes.ExportAggStats(BaseTimeMs, *nodeStats.MutableOutputBytes());

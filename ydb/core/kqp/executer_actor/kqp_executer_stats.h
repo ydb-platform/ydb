@@ -274,7 +274,6 @@ struct TStageExecutionStats {
 
     std::unordered_map<TString, std::vector<ui64>> Mkql;
 
-    TSumStats MaxMemoryUsage;
     TTimeSeriesStats MemoryUsage;
 
     ui32 HistorySampleCount = 0;
@@ -303,7 +302,7 @@ struct TStageExecutionStats {
     // First non-zero node wins, later calls for the same task are no-ops.
     void SetTaskNode(ui32 index, ui32 nodeId);
     ui64 UpdateAsyncStats(ui32 index, TAsyncStats& aggrAsyncStats, const NYql::NDqProto::TDqAsyncBufferStats& asyncStats);
-    ui64 UpdateStats(ui32 nodeId, const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, ui64 memoryUsage, ui64 maxMemoryUsage, ui64 durationUs);
+    ui64 UpdateStats(ui32 nodeId, const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, ui64 memoryUsage, ui64 durationUs);
     bool IsDeadlocked(ui64 deadline) const;
     bool IsFinished() const;
 };
@@ -332,7 +331,6 @@ struct TNodeExecutionStats {
     ui32 HistorySampleCount = 0;
 
     TTimeSeriesStats CpuTimeUs;
-    TSumStats MaxMemoryUsage;
     TTimeSeriesStats MemoryUsage;
 
     TTimeSeriesStats InputBytes;
@@ -349,9 +347,12 @@ struct TNodeExecutionStats {
 
     THistoryStats<TGlobalMemoryUsage> GlobalMemoryUsage;
 
+    TNodeExecutionStats() {
+        MemoryUsage.Scale = 1_MB;
+    }
     void Resize(ui32 taskCount);
     void SetHistorySampleCount(ui32 historySampleCount);
-    void UpdateStats(const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, ui64 memoryUsage, ui64 maxMemoryUsage);
+    void UpdateStats(const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, ui64 memoryUsage);
     void UpdateStats(const NYql::NDqProto::TEvNodeState& state);
 };
 

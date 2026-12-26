@@ -114,7 +114,6 @@ public:
     std::shared_ptr<TSingleMetric> WaitInputTime;
     std::shared_ptr<TSingleMetric> WaitOutputTime;
     std::shared_ptr<TSingleMetric> MemoryUsage;
-    std::shared_ptr<TSingleMetric> MaxMemoryUsage;
     std::shared_ptr<TSingleMetric> OutputBytes;
     std::shared_ptr<TSingleMetric> OutputRows;
     ui64 OutputChunks = 0;
@@ -172,7 +171,6 @@ public:
     ui32 OffsetY = 0;
     ui32 Height = 0;
     std::shared_ptr<TSingleMetric> MemoryUsage;
-    std::shared_ptr<TSingleMetric> MaxMemoryUsage;
     std::shared_ptr<TSingleMetric> CpuTime;
 
     TMutableMetric MemPhysicalUsage;

@@ -61,6 +61,18 @@ Y_UNIT_TEST_SUITE(StatsFormat) {
         UNIT_ASSERT_VALUES_EQUAL(stats, NResource::Find("stat.json"));
     }
 
+    Y_UNIT_TEST(CurrentMemoryUsage) {
+        const auto stats = NFq::GetV1StatFromV2Plan(R"({
+            "Plan": {"Plans": [{"Node Type": "Query", "Plans": [
+                {"Stats": {"MemoryUsageMB": {"Sum": 3}, "MaxMemoryUsage": {"Sum": 8388608}}},
+                {"Stats": {"MemoryUsageMB": {"Sum": 2}}}
+            ]}]}
+        })");
+        const auto memory = NFq::GetPublicStat(stats).MemoryUsageBytes;
+        UNIT_ASSERT(memory);
+        UNIT_ASSERT_VALUES_EQUAL(*memory, 5 * 1024 * 1024);
+    }
+
     Y_UNIT_TEST(AggregateStat) {
         auto res = NFq::AggregateStats(NResource::Find("plan.json"));
         UNIT_ASSERT_VALUES_EQUAL(res.size(), 18);

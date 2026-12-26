@@ -12,6 +12,8 @@ items:
   href: update-executable.md
 - name: Управление кластером в режиме bridge
   href: bridge-management.md
+- name: Управление кластером с помощью YDB Bridge Skipper
+  href: bridge-skipper.md
 - name: Управление дисковой подсистемой кластера
   include:
     mode: link

@@ -9,6 +9,7 @@ from google.protobuf import json_format
 from aiohttp import web
 
 from ydb.apps.bridge_skipper.ydbd_mock.lib import model
+from ydb.apps.bridge_skipper.ydbd_mock.lib.cluster import ResetConflict
 from ydb.apps.bridge_skipper.ydbd_mock.lib.peers import PEER_OPS, PeerBlocked
 from ydb.apps.bridge_skipper.ydbd_mock.lib.topology import TopologyError
 
@@ -28,6 +29,8 @@ class ApiError(Exception):
 async def _errors(request, handler):
     try:
         return await handler(request)
+    except ResetConflict as e:
+        return web.json_response({"error": str(e)}, status=409)
     except ApiError as e:
         return web.json_response({"error": str(e)}, status=e.status)
     except (TopologyError, ValueError, KeyError, TypeError) as e:
@@ -312,12 +315,18 @@ def build_app(process) -> web.Application:
             process.runtimes[i].set_rpc_override(method, response, once=once)
         return web.json_response(inst.state_json())
 
+    def reset_id(body: dict) -> str:
+        value = body.get("reset_id")
+        if not isinstance(value, str) or not value.strip():
+            raise ApiError('"reset_id" must be a non-empty string')
+        return value
+
     async def post_reset_prepare(request):
-        inst.prepare_reset()
+        inst.prepare_reset(reset_id(await _body(request)))
         return web.json_response(inst.state_json())
 
     async def post_reset_cancel(request):
-        inst.cancel_reset()
+        inst.cancel_reset(reset_id(await _body(request)))
         return web.json_response(inst.state_json())
 
     async def post_reset_local(request):
@@ -326,9 +335,9 @@ def build_app(process) -> web.Application:
         if not isinstance(generation, int) or generation < 1:
             raise ApiError('"generation" must be a positive integer')
         # nodes that were down come back up
-        inst.reset_local(generation)
-        for runtime in process.runtimes:
-            runtime.clear()
+        if inst.reset_local(generation, reset_id(body) if "reset_id" in body else None):
+            for runtime in process.runtimes:
+                runtime.clear()
         await process.reconcile_listeners(grace=0.0)
         return web.json_response(inst.state_json())
 

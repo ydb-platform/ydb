@@ -444,6 +444,7 @@ KILL SESSION `ydb://session/3?node_id=52910&id=MWFmNGYwYTAtYzJkN2RhOWEtZmFkMDhlM
 | `IsTruncated` | Флаг, указывающий, был ли текст запроса обрезан из-за превышения лимита в 10 КБ.<br/>Тип: `Bool`. |
 | `QueryType` | Тип запроса, значение одно из:<br/>`QUERY_TYPE_SQL_DML` — Table Service<br/>`QUERY_TYPE_SQL_GENERIC_QUERY` — Query Service<br/>`QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY` — Query Service в конкурентном режиме<br/>Для старых записей может быть пустым.<br/>Тип: `Utf8`. |
 | `Syntax` | Синтаксис запроса, значение одно из:<br/>`SYNTAX_YQL_V1` — YQL<br/>`SYNTAX_UNSPECIFIED` — для старых записей без информации о синтаксисе<br/>`SYNTAX_PG` — устаревшее значение для записей, скомпилированных до удаления экспериментальной PostgreSQL-совместимости; новые запросы с этим синтаксисом не принимаются<br/>Тип: `Utf8`. |
+| `Kind` | Вид записи, значение одно из:<br/>`PLAN` — скомпилированный план запроса<br/>`PRE_CBO_GRAPH` — граф запроса, сохранённый до стоимостной оптимизации (cost-based optimization). План строится из него заново без этапов, которые предшествуют стоимостной оптимизации<br/>Узлы предыдущих версий возвращают `NULL`.<br/>Тип: `Utf8`. |
 
 ### Примеры запросов {#compile-cache-queries-examples}
 
@@ -490,6 +491,18 @@ SELECT
 FROM `.sys/compile_cache_queries`
 WHERE CompilationDurationMs > 1000
 ORDER BY CompilationDurationMs DESC
+```
+
+Количество записей каждого вида на каждом узле:
+
+```yql
+SELECT
+    NodeId,
+    Kind,
+    COUNT(*) AS Entries
+FROM `.sys/compile_cache_queries`
+GROUP BY NodeId, Kind
+ORDER BY NodeId, Kind
 ```
 
 ## История перегруженных партиций {#top-overload-partitions}

@@ -148,6 +148,23 @@ bool TOperationsManager::HasWriteOperations(const TInternalPathId pathId) const 
     return false;
 }
 
+void TOperationsManager::NotifyWhenWritesBeforeSchemaFinish(
+    const TColumnShard& owner, TActorId subscriber, TInternalPathId pathId, ui64 schemaVersion) {
+    THashSet<TOperationWriteId> pending;
+    for (const auto& [writeId, operation] : Operations) {
+        if (operation->GetPathId().InternalPathId == pathId && operation->GetSchemaVersion() < schemaVersion) {
+            pending.insert(writeId);
+        }
+    }
+
+    if (pending.empty()) {
+        TActivationContext::AsActorContext().Send(
+            subscriber, new TEvPrivate::TEvColumnConstraintWritesDrained(owner.GetSnapshotOrdering().GetMaxCommittedNoTxSnapshot()));
+    } else {
+        Y_ABORT_UNLESS(WriteCompletionSubscribers.emplace(subscriber, std::move(pending)).second);
+    }
+}
+
 void TOperationsManager::BreakConflictingTxs(const TLockFeatures& lock) {
     for (auto&& lockIdToBreak : lock.GetBreakOnCommit()) {
         if (auto lockToBreak = GetLockOptional(lockIdToBreak)) {
@@ -236,7 +253,7 @@ void TOperationsManager::CommitTransactionOnComplete(TColumnShard& owner, const 
         opPtr->CommitOnComplete(owner);
         commited.emplace_back(opPtr);
     }
-    OnTransactionFinishOnComplete(commited, lock, txId);
+    OnTransactionFinishOnComplete(owner, commited, lock, txId);
 }
 
 void TOperationsManager::AbortTransactionOnExecute(
@@ -281,7 +298,7 @@ void TOperationsManager::AbortTransactionOnComplete(TColumnShard& owner, const u
         aborted.emplace_back(opPtr);
     }
 
-    OnTransactionFinishOnComplete(aborted, lock, txId);
+    OnTransactionFinishOnComplete(owner, aborted, lock, txId);
 }
 
 void TOperationsManager::OnTransactionFinishOnExecute(const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock,
@@ -296,7 +313,7 @@ void TOperationsManager::OnTransactionFinishOnExecute(const TVector<TWriteOperat
 }
 
 void TOperationsManager::OnTransactionFinishOnComplete(
-    const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock, const ui64 txId) {
+    const TColumnShard& owner, const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock, const ui64 txId) {
     {
         lock.RemoveInteractions(InteractionsContext);
         LockFeatures.erase(lock.GetLockId());
@@ -305,7 +322,7 @@ void TOperationsManager::OnTransactionFinishOnComplete(
         Tx2Lock.erase(txId);
     }
     for (auto&& op : operations) {
-        RemoveOperationOnComplete(op);
+        RemoveOperationOnComplete(owner, op);
     }
 }
 
@@ -314,7 +331,7 @@ void TOperationsManager::RemoveOperationOnExecute(const TWriteOperation::TPtr& o
     db.Table<Schema::Operations>().Key((ui64)op->GetWriteId()).Delete();
 }
 
-void TOperationsManager::RemoveOperationOnComplete(const TWriteOperation::TPtr& op) {
+void TOperationsManager::RemoveOperationOnComplete(const TColumnShard& owner, const TWriteOperation::TPtr& op) {
     for (auto&& i : op->GetInsertWriteIds()) {
         YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
             {"event", "remove_write_id_to_operation_id"},
@@ -326,6 +343,16 @@ void TOperationsManager::RemoveOperationOnComplete(const TWriteOperation::TPtr& 
         {"event", "remove_operation"},
         {"operationId", op->GetWriteId()});
     Operations.erase(op->GetWriteId());
+
+    for (auto it = WriteCompletionSubscribers.begin(); it != WriteCompletionSubscribers.end();) {
+        if (it->second.erase(op->GetWriteId()) && it->second.empty()) {
+            TActivationContext::AsActorContext().Send(
+                it->first, new TEvPrivate::TEvColumnConstraintWritesDrained(owner.GetSnapshotOrdering().GetMaxCommittedNoTxSnapshot()));
+            WriteCompletionSubscribers.erase(it++);
+        } else {
+            ++it;
+        }
+    }
 }
 
 ui64 TOperationsManager::AllocateNoTxLockId() {

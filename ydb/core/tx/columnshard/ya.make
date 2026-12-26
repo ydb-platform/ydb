@@ -18,6 +18,7 @@ SRCS(
     columnshard__propose_cancel.cpp
     columnshard__propose_transaction.cpp
     columnshard__scan.cpp
+    columnshard__validate_column_constraint.cpp
     columnshard__tx_abort.cpp
     columnshard__write.cpp
     columnshard__write_index.cpp
@@ -94,6 +95,7 @@ PEERDIR(
     ydb/core/util
     ydb/library/actors/core
     ydb/library/chunks_limiter
+    ydb/library/formats/arrow/protos
     ydb/library/slide_limiter/usage
     ydb/library/yql/dq/actors/compute
     ydb/public/api/protos

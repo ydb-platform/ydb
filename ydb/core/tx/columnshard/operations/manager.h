@@ -216,6 +216,7 @@ class TOperationsManager {
     THashMap<TInsertWriteId, TOperationWriteId> InsertWriteIdToOpWriteId;
     THashMap<ui64, TLockFeatures> LockFeatures;
     THashMap<TOperationWriteId, TWriteOperation::TPtr> Operations;
+    THashMap<TActorId, THashSet<TOperationWriteId>> WriteCompletionSubscribers;
     TOperationWriteId LastWriteId = TOperationWriteId(0);
     ui64 LastNoTxLockId = ui64{ 1 } << 47;
 
@@ -242,6 +243,11 @@ public:
 
     std::vector<ui64> GetLockIdsOfNotProposedTransactions() const;
     bool HasWriteOperations(const TInternalPathId pathId) const;
+    void NotifyWhenWritesBeforeSchemaFinish(const TColumnShard& owner, TActorId subscriber, TInternalPathId pathId, ui64 schemaVersion);
+
+    void UnsubscribeFromWriteCompletion(TActorId subscriber) {
+        WriteCompletionSubscribers.erase(subscriber);
+    }
 
     void AddEventForLock(ui64 lockId, const std::shared_ptr<NOlap::NTxInteractions::ITxEventWriter>& writer);
     void SetOperationFinished(const TOperationWriteId writeId);
@@ -343,9 +349,10 @@ private:
     TOperationWriteId BuildNextOperationWriteId();
     void RegisterInsertWriteIds(const TWriteOperation& owner);
     void RemoveOperationOnExecute(const TWriteOperation::TPtr& op, NTabletFlatExecutor::TTransactionContext& txc);
-    void RemoveOperationOnComplete(const TWriteOperation::TPtr& op);
+    void RemoveOperationOnComplete(const TColumnShard& owner, const TWriteOperation::TPtr& op);
     void OnTransactionFinishOnExecute(const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock, const ui64 txId,
         NTabletFlatExecutor::TTransactionContext& txc);
-    void OnTransactionFinishOnComplete(const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock, const ui64 txId);
+    void OnTransactionFinishOnComplete(
+        const TColumnShard& owner, const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock, ui64 txId);
 };
 }   // namespace NKikimr::NColumnShard

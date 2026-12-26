@@ -11,6 +11,20 @@ TConclusionStatus TStandaloneSchemaUpdate::DoRestoreImpl(
     UpdateSchema = alterData->AlterBody->HasAlterSchema();
     UpdateTTL = alterData->AlterBody->HasAlterTtlSettings();
     TargetStandalone = std::make_shared<TStandaloneTable>(context.GetOriginalEntity().GetPathId(), alterData);
+    if (UpdateSchema) {
+        const auto& originalColumns = context.GetOriginalEntityAsVerified<TStandaloneTable>().GetTableSchemaVerified().GetColumns();
+        const auto& targetColumns = TargetStandalone->GetTableSchemaVerified().GetColumns();
+        auto& notNullSince = *alterData->Description.MutableNotNullSince();
+        for (const auto& [id, original] : originalColumns.GetColumns()) {
+            const auto* target = targetColumns.GetById(id);
+            if (!target || !target->IsNotNull()) {
+                notNullSince.erase(id);
+            } else if (!original.IsNotNull()) {
+                NewlyNotNullColumns.push_back(id);
+            }
+        }
+    }
+
     return TConclusionStatus::Success();
 }
 
@@ -22,15 +36,15 @@ NKikimr::TConclusionStatus TStandaloneSchemaUpdate::DoInitializeImpl(const TUpda
         return alter;
     }
     auto alterCS = alter.DetachResult();
-    UpdateSchema = alterCS.HasAlterSchema();
-    UpdateTTL = alterCS.HasAlterTtlSettings();
     std::optional<TOlapSchemaUpdate> alterSchema;
     std::optional<TOlapTTLUpdate> alterTTL;
     std::optional<TOlapMultiColumnStatisticsUpdate> alterMultiColumnStatistics;
     if (alterCS.HasAlterSchema()) {
         TSimpleErrorCollector collector;
         TOlapSchemaUpdate schemaUpdate;
-        if (!schemaUpdate.Parse(alterCS.GetAlterSchema(), collector)) {
+        const auto& modification = *context.GetModification();
+        const bool allowConstraintChanges = modification.GetInternal() && modification.GetLockGuard().GetOwnerTxId();
+        if (!schemaUpdate.Parse(alterCS.GetAlterSchema(), collector, allowConstraintChanges)) {
             return TConclusionStatus::Fail("update parse error: " + collector->GetErrorMessage() + ". in alter constructor STANDALONE_UPDATE");
         }
         alterSchema = std::move(schemaUpdate);
@@ -111,7 +125,16 @@ NKikimr::TConclusionStatus TStandaloneSchemaUpdate::DoInitializeImpl(const TUpda
     auto saSharding = originalTable.GetTableInfoVerified().GetStandaloneShardingVerified();
 
     auto targetInfo = std::make_shared<TColumnTableInfo>(originalTable.GetTableInfoVerified().AlterVersion + 1, std::move(description), std::move(saSharding), alterCS);
-    TargetStandalone = std::make_shared<TStandaloneTable>(context.GetOriginalEntity().GetPathId(), targetInfo);
+    return DoRestoreImpl(context, targetInfo);
+}
+
+TConclusionStatus TStandaloneSchemaUpdate::DoFinishImpl(const TUpdateFinishContext& context) {
+    for (const ui32 id : NewlyNotNullColumns) {
+        const auto& snapshot = context.GetSnapshotVerified();
+        auto& since = (*GetTargetTableInfo()->Description.MutableNotNullSince())[id];
+        since.SetStep(snapshot.GetPlanStep());
+        since.SetTxId(snapshot.GetTxId());
+    }
 
     return TConclusionStatus::Success();
 }

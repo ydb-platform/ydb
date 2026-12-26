@@ -417,10 +417,18 @@ public:
                     const auto* collector = userDb.GetChangeCollector(fullTableId);
                     TSmallVec<TRawTypeValue> key;
                     key.reserve(userTable.KeyColumnTypes.size());
+                    NTable::TTagsRef tags;
+                    // Probing can pin cached values before the executor checks the
+                    // transaction memory limit. Keep the existing retry path under a cap.
+                    if (operationIndex == operationIndexToPrecharge && !txc.HasTxMemoryLimit() &&
+                        operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT)
+                    {
+                        tags = userDb.GetPageFaultTags();
+                    }
                     for (ui32 rowIdx = 0; rowIdx < matrix.GetRowCount(); ++rowIdx) {
                         FillKey(userTable, matrix, rowIdx, key);
                         const bool needsMvccRead = collector && collector->NeedHistoricalPrecharge(fullTableId, key);
-                        userDb.PrechargeRow(fullTableId, key, needsMvccRead);
+                        userDb.PrechargeRow(fullTableId, key, needsMvccRead, tags);
                     }
                 }
             }

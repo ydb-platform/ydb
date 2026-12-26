@@ -65,6 +65,17 @@ NTable::EReady TDataShardUserDb::SelectRow(
         GetReadTxMap(tableId),
         GetReadTxObserver(tableId));
 
+    if (IsWriteTx && ready == NTable::EReady::Page && !tags.empty()) {
+        const auto& table = *Self.GetUserTables().at(tableId.PathId.LocalPathId);
+        // Lock limits, snapshot conflicts and async index checks may reject a row
+        // before CDC runs. Avoid pinning later values ahead of those checks.
+        if (!LockTxId && LockMode != ELockMode::OptimisticSnapshotIsolation &&
+            table.HasCdcStreams() && !table.HasAsyncIndexes())
+        {
+            PageFaultTags.assign(tags.begin(), tags.end());
+        }
+    }
+
     if (LockMode != ELockMode::OptimisticSnapshotIsolation && stats.InvisibleRowSkips > 0) {
         // In PessimisticNone lock mode this shouldn't happen, but we still
         // break the lock to avoid data corruption.
@@ -360,16 +371,27 @@ void TDataShardUserDb::EraseRow(
 bool TDataShardUserDb::PrechargeRow(
     const TTableId& tableId,
     const TArrayRef<const TRawTypeValue> key,
-    bool needsMvccRead)
+    bool needsMvccRead,
+    NTable::TTagsRef tags)
 {
     auto localTableId = Self.GetLocalTableId(tableId);
     Y_ENSURE(localTableId != 0, "Unexpected PrechargeRow for an unknown table");
 
-    // Finite version enables precharging history pages that we may need for
-    // reading from a snapshot.
-    const auto version = needsMvccRead ? MvccVersion : TRowVersion::Max();
-    return Db.Precharge(localTableId, key, key, {}, 0, Max<ui64>(), Max<ui64>(),
-        NTable::EDirection::Forward, version).Ready;
+    bool ready = true;
+    if (tags.empty() || needsMvccRead) {
+        // A finite version also precharges history for initial scan snapshots.
+        const auto version = needsMvccRead ? MvccVersion : TRowVersion::Max();
+        ready = Db.Precharge(localTableId, key, key, {}, 0, Max<ui64>(), Max<ui64>(),
+            NTable::EDirection::Forward, version).Ready;
+    }
+
+    if (!tags.empty()) {
+        // Probe the same visible row without observing conflicts. Precharging all
+        // parts would pin obsolete column families even for rows replaced in memory.
+        NTable::TRowState row;
+        ready &= Db.Select(localTableId, key, tags, row, 0, MvccVersion, GetReadTxMap(tableId)) != NTable::EReady::Page;
+    }
+    return ready;
 }
 
 void TDataShardUserDb::IncreaseUpdateCounters(

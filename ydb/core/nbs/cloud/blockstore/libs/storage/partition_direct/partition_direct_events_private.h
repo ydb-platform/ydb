@@ -47,6 +47,7 @@ struct TEvPartitionDirectPrivate
         EvPartitionCleanupCompleted,
 
         EvPersistHostHealth,
+        EvPBufferRetired,
 
         EvEnd,
     };
@@ -184,6 +185,10 @@ struct TEvPartitionDirectPrivate
             : Error(std::move(error))
         {}
     };
+
+    struct TEvPBufferRetired
+        : public NActors::TEventLocal<TEvPBufferRetired, EvPBufferRetired>
+    {};
 
     struct TEvPersistHostHealth
         : public NActors::TEventLocal<TEvPersistHostHealth, EvPersistHostHealth>

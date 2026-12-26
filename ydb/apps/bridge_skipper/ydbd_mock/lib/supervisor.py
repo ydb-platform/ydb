@@ -849,11 +849,22 @@ def cmd_settings(cluster: Cluster, args, path: str) -> int:
     return 0
 
 
+def _record_reset(cluster: Cluster, reset_id: str, piles: typing.Sequence[str]) -> str:
+    # Concurrent resets must never overwrite each other's recovery instructions.
+    path = cluster.path("reset-%s.json" % reset_id)
+    with open(path, "x") as f:
+        json.dump({"reset_id": reset_id, "piles": list(piles)}, f)
+    return path
+
+
 @_serialize_macros
 def reset_cluster(cluster: Cluster) -> dict:
     piles = cluster.piles()
     progress = _MutationReport("reset", piles)
+    owner = {"reset_id": uuid.uuid4().hex}
+    progress.data.update(owner)
     prepared = []
+    recovery = None
     failure = None
     try:
         for pile in piles:
@@ -861,34 +872,43 @@ def reset_cluster(cluster: Cluster) -> dict:
                 progress.step("revive", pile, lambda: _revive_locked(cluster, pile))
             else:
                 progress.step("revive", pile, lambda: _signal(cluster.pid(pile), signal.SIGCONT))
+        # An interrupt during resume can bypass both the remaining cancels and the CLI error message.
+        recovery = progress.step("record_reset", "supervisor", lambda: _record_reset(cluster, owner["reset_id"], piles))
         # Freeze every source of new decisions before sampling. Previously committed traffic can still
         # arrive, but its generation is bounded by the originating replica's persisted watermark.
         for pile in piles:
             prepared.append(pile)   # a lost reply may still mean that the barrier was entered
-            progress.step("prepare", pile, lambda: cluster.request(pile, "POST", "/reset-prepare", {}))
+            progress.step("prepare", pile, lambda: cluster.request(pile, "POST", "/reset-prepare", owner))
         generations = []
         for pile in piles:
             generation = progress.step("sample", pile, lambda: _reset_generation(cluster, pile))
             generations.append(generation)
         new_generation = max(generations) + 1
         progress.data["generation"] = new_generation
+        install = dict(owner, generation=new_generation)
         for pile in piles:
-            progress.step("install", pile, lambda: cluster.request(pile, "POST", "/reset-local", {"generation": new_generation}))
+            progress.step("install", pile, lambda: cluster.request(pile, "POST", "/reset-local", install))
     except PartialMutationError as e:
         failure = e
     finally:
         errors = []
         for pile in prepared:
             try:
-                progress.step("resume", pile, lambda: cluster.request(pile, "POST", "/reset-cancel", {}))
+                progress.step("resume", pile, lambda: cluster.request(pile, "POST", "/reset-cancel", owner))
             except PartialMutationError as e:
-                errors.append(str(e))
+                errors.append("%r: %s" % (pile, e))
         if errors:
-            message = "could not resume piles after reset: %s" % "; ".join(errors)
+            message = "could not resume piles after reset: %s (reset_id=%s)" % (
+                "; ".join(errors), owner["reset_id"])
             if failure is not None:
                 sys.stderr.write("warning: %s\n" % message)
             else:
                 failure = PartialMutationError(message, progress.data)
+        elif recovery is not None:
+            try:
+                os.unlink(recovery)
+            except OSError as e:
+                sys.stderr.write("warning: could not remove reset record: %s\n" % e)
     if failure is not None:
         raise failure
     progress.step("record", "supervisor", lambda: cluster._save_macros([]))
@@ -906,6 +926,14 @@ def _reset_generation(cluster: Cluster, pile: str) -> int:
 
 def cmd_reset(cluster: Cluster, args) -> int:
     _print(reset_cluster(cluster))
+    return 0
+
+
+@_serialize_macros
+def cmd_reset_cancel(cluster: Cluster, args) -> int:
+    pile = cluster.pile(args.pile)
+    state = cluster.request(pile, "POST", "/reset-cancel", {"reset_id": args.reset_id})
+    _print(state)
     return 0
 
 
@@ -1227,6 +1255,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("reset", help="revive everything and install a fresh snapshot at max generation + 1"
                    ).set_defaults(fn=cmd_reset)
+    cancel = sub.add_parser("reset-cancel", help="retry failed reset cleanup on one pile")
+    cancel.add_argument("pile")
+    cancel.add_argument("reset_id")
+    cancel.set_defaults(fn=cmd_reset_cancel)
     sub.add_parser("endpoints", help="print the label -> endpoint map").set_defaults(fn=cmd_endpoints)
     sub.add_parser("manifest", help="print versioned logical identities and dial endpoints").set_defaults(fn=cmd_manifest)
     skipper = sub.add_parser("skipper", help="launch the C++ bridge_skipper against this mock cluster")

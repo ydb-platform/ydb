@@ -1,5 +1,6 @@
 """Supervisor process bookkeeping that needs no running cluster."""
 import argparse
+import io
 import json
 import os
 import subprocess
@@ -575,6 +576,54 @@ class SupervisorRegressionTest(unittest.TestCase):
                     supervisor.cmd_keeper_split(cluster, argparse.Namespace(pile="pile1"))
             request.assert_called_once_with("pile1", "GET", "/state")
 
+    def test_manual_cancel_cannot_release_a_running_reset(self):
+        with tempfile.TemporaryDirectory() as run:
+            cluster = supervisor.Cluster(run)
+            args = argparse.Namespace(pile="pile1", reset_id="active")
+
+            @supervisor._serialize_macros
+            def while_locked(cluster):
+                with self.assertRaisesRegex(supervisor.SupervisorError, "operation is in progress"):
+                    supervisor.cmd_reset_cancel(cluster, args)
+
+            with mock.patch.object(cluster, "request") as request:
+                while_locked(cluster)
+                request.assert_not_called()
+
+    def test_reset_interrupted_during_first_resume_keeps_recovery_record(self):
+        with tempfile.TemporaryDirectory() as run:
+            piles = ["pile1", "pile2"]
+            Topology(piles, 1).save(os.path.join(run, "topology.yaml"))
+            cluster = supervisor.Cluster(run)
+            pending = {}
+            records = []
+
+            def request(pile, method, path, body=None):
+                if path == "/reset-prepare":
+                    with open(cluster.path("reset-%s.json" % body["reset_id"])) as f:
+                        records.append(json.load(f))
+                    pending[pile] = body["reset_id"]
+                if path == "/reset-cancel":
+                    if pending.get(pile) == body["reset_id"]:
+                        del pending[pile]
+                    if pile == "pile1":
+                        raise KeyboardInterrupt
+                return {"generation": 1}
+
+            with mock.patch.object(cluster, "alive", return_value=True), mock.patch.object(
+                    cluster, "pid", return_value=123), mock.patch.object(supervisor, "_signal"), mock.patch.object(
+                    cluster, "request", side_effect=request), mock.patch.object(supervisor, "Cluster", return_value=cluster):
+                with self.assertRaises(KeyboardInterrupt):
+                    supervisor.main(["reset"])
+                self.assertEqual(list(pending), ["pile2"])
+                with open(cluster.path("reset-%s.json" % pending["pile2"])) as f:
+                    record = json.load(f)
+                self.assertEqual(record, {"reset_id": pending["pile2"], "piles": piles})
+                self.assertEqual(records, [record, record])
+                with mock.patch.object(supervisor, "_print"):
+                    self.assertEqual(supervisor.main(["reset-cancel", "pile2", record["reset_id"]]), 0)
+                self.assertFalse(pending)
+
     def test_reset_cancels_every_attempted_barrier_and_preserves_prepare_error(self):
         class FakeCluster:
             def piles(self):
@@ -599,10 +648,30 @@ class SupervisorRegressionTest(unittest.TestCase):
         run = tempfile.TemporaryDirectory()
         self.addCleanup(run.cleanup)
         cluster.run = run.name
+        cluster.path = supervisor.Cluster(cluster.run).path
         with mock.patch.object(supervisor, "_signal"), mock.patch.object(supervisor, "_scenario"):
             with self.assertRaisesRegex(supervisor.SupervisorError, "lost prepare reply"):
                 supervisor.cmd_reset(cluster, argparse.Namespace())
         self.assertEqual([pile for pile, path in calls if path == "/reset-cancel"], ["pile1", "pile2"])
+
+    def test_cli_can_retry_cleanup_after_lost_cancel(self):
+        cluster = mock.Mock()
+        cluster.run = self.enterContext(tempfile.TemporaryDirectory())
+        cluster.path = supervisor.Cluster(cluster.run).path
+        cluster.piles.return_value = ["pile1"]
+        cluster.pile.return_value = "pile1"
+        cluster.request.side_effect = [{}, {"generation": 1}, {}, supervisor.SupervisorError("timeout")]
+        stderr = io.StringIO()
+        with mock.patch.object(supervisor, "Cluster", return_value=cluster), mock.patch.object(
+                supervisor, "_signal"), mock.patch.object(sys, "stderr", stderr), mock.patch.object(supervisor, "_print"):
+            self.assertEqual(supervisor.main(["reset"]), 1)
+            owner = cluster.request.call_args.args[3]
+            self.assertIn("reset_id=" + owner["reset_id"], stderr.getvalue())
+            self.assertIn("pile1", stderr.getvalue())
+            cluster.request.side_effect = None
+            cluster.request.return_value = {"reset_pending": False}
+            self.assertEqual(supervisor.main(["reset-cancel", "pile1", owner["reset_id"]]), 0)
+            cluster.request.assert_called_with("pile1", "POST", "/reset-cancel", owner)
 
     def test_reset_surfaces_resume_failure_after_successful_local_resets(self):
         class FakeCluster:
@@ -631,12 +700,18 @@ class SupervisorRegressionTest(unittest.TestCase):
         run = tempfile.TemporaryDirectory()
         self.addCleanup(run.cleanup)
         cluster.run = run.name
+        cluster.path = supervisor.Cluster(cluster.run).path
         with mock.patch.object(supervisor, "_signal"), mock.patch.object(supervisor, "_scenario"), mock.patch.object(
                 supervisor, "_print"):
             with self.assertRaisesRegex(supervisor.SupervisorError, "could not resume piles"):
                 supervisor.cmd_reset(cluster, argparse.Namespace())
         resets = [(pile, body) for pile, path, body in calls if path == "/reset-local"]
-        self.assertCountEqual(resets, [("pile1", {"generation": 10}), ("pile2", {"generation": 10})])
+        owner = next(body for _, path, body in calls if path == "/reset-prepare")
+        self.assertTrue(owner["reset_id"])
+        self.assertEqual([body for _, path, body in calls if path in ("/reset-prepare", "/reset-cancel")],
+                         [owner] * 4)
+        expected = dict(owner, generation=10)
+        self.assertCountEqual(resets, [("pile1", expected), ("pile2", expected)])
         self.assertEqual([pile for pile, path, _ in calls if path == "/reset-cancel"], ["pile1", "pile2"])
 
 

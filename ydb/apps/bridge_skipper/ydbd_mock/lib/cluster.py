@@ -48,6 +48,10 @@ class _Timer:
     started: bool = False
 
 
+class ResetConflict(Exception):
+    """A reset request does not own the current barrier."""
+
+
 class PileInstance:
     def __init__(
         self,
@@ -83,7 +87,9 @@ class PileInstance:
 
         self._running = False
         self._reset_epoch = 0
-        self._reset_pending = False
+        self._reset_id: typing.Optional[str] = None
+        self._closed_resets: typing.Set[str] = set()
+        self._reset_generation: typing.Optional[int] = None
         self._timers: typing.Dict[typing.Tuple[str, int], _Timer] = {}
         self._retry_not_before: typing.Dict[typing.Tuple[str, int], float] = {}
         self._refused_pull: typing.Dict[int, typing.Tuple[int, int]] = {}
@@ -882,11 +888,19 @@ class PileInstance:
         self._connectivity_changed()
         self._rearm()
 
-    def prepare_reset(self) -> None:
+    @property
+    def _reset_pending(self) -> bool:
+        return self._reset_id is not None
+
+    def prepare_reset(self, reset_id: str) -> None:
         """Stop new decisions before the caller chooses a generation above all committed snapshots."""
         if self._reset_pending:
+            if self._reset_id != reset_id:
+                raise ResetConflict("another reset is in progress")
             return
-        self._reset_pending = True
+        if reset_id in self._closed_resets:
+            raise ResetConflict("reset already finished")
+        self._reset_id = reset_id
         self._reset_epoch += 1
         self._signal_state()
         for timer in self._timers.values():
@@ -894,15 +908,27 @@ class PileInstance:
         self._timers.clear()
         self.events.append("reset.prepare", generation=self.replica.state.generation)
 
-    def cancel_reset(self) -> None:
+    def cancel_reset(self, reset_id: str) -> None:
         """Leave the reset barrier without undoing any snapshot already installed by reset_local."""
-        if not self._reset_pending:
+        # A cancellation can arrive before a timed-out prepare. Retire the ID for
+        # this process lifetime even when a different reset owns the barrier.
+        self._closed_resets.add(reset_id)
+        if self._reset_id != reset_id:
             return
-        self._reset_pending = False
+        self._reset_id = None
+        self._reset_generation = None
         self.events.append("reset.cancel", generation=self.replica.state.generation)
         self._rearm()
 
-    def reset_local(self, generation: int) -> None:
+    def reset_local(self, generation: int, reset_id: typing.Optional[str] = None) -> bool:
+        """Return whether this call installed a new baseline."""
+        # An uncoordinated local reset is only allowed outside a cluster reset.
+        if self._reset_id != reset_id:
+            raise ResetConflict("reset does not own the barrier")
+        if self._reset_generation is not None:
+            if self._reset_generation != generation:
+                raise ResetConflict("reset already installed a different generation")
+            return False
         # Do not clear faults or invalidate work unless the new baseline was persisted successfully.
         if self.topo.initial:
             state = model.initial_state(len(self.names))
@@ -911,6 +937,8 @@ class PileInstance:
             self.replica.force(configured, detached=False)
         else:
             self.replica.reset(generation)
+        if reset_id is not None:
+            self._reset_generation = generation
         self._reset_epoch += 1
         for timer in self._timers.values():
             timer.task.cancel()
@@ -931,6 +959,7 @@ class PileInstance:
         self._rearm()
         self._notify_listeners()
         self._signal_state()
+        return True
 
     def override_replica(
         self,

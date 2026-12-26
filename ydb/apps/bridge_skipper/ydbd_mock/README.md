@@ -82,6 +82,18 @@ a new mock session uses a new directory. `--state-dir DIR` overrides this.
 The launcher supports plaintext mock topologies; TLS topologies require a
 custom controller config with the appropriate credentials.
 
+If `cluster reset` cannot resume a pile, retry cleanup for each reported
+pile with `$S/mock.sh cluster reset-cancel PILE RESET_ID` using the printed
+`reset_id`. This releases only that reset's barrier. It does not undo an
+installed snapshot. Check the returned `reset_pending` flag before starting
+another reset. Each reset needs a fresh ID, even after cancellation.
+
+Before preparing any pile, the supervisor writes the ID and pile list to
+`reset-<reset_id>.json` in the run directory. If the command was interrupted,
+first make sure that reset is no longer running, then use its record to retry
+cleanup on each listed pile. A normal reset removes its own record after
+all cancellations succeed. After manual recovery, remove that record yourself.
+
 Exercise the cluster from another terminal:
 
 ```bash

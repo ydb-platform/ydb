@@ -233,6 +233,8 @@ You cannot resume completed asynchronous replication.
 
 {% endnote %}
 
+Completion does not delete changefeeds in the source tables or consumers in the source topics. They remain, and keep [storing changes](#availability-period) in the source, until the asynchronous replication instance is [dropped](#drop).
+
 To complete asynchronous replication, use the [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md) YQL expression.
 
 ## Dropping an Asynchronous Replication Instance {#drop}

@@ -61,6 +61,5 @@
     "ydb/services/workload_manager",
     "ydb/tests/fq",
     "ydb/tests/functional/udf_store",
-    "ydb/tests/tools/fqrun",
     "ydb/tests/tools/kqprun"
 ]

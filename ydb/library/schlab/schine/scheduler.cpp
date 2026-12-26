@@ -309,13 +309,37 @@ TJob* TScheduler::SelectJob(ui64 timeNs) {
     return bestJob;
 }
 
-void TScheduler::UpdateTotalWeight() {
+static ui64 CalculateDeadline(ui64 start, const TCbs& cbs, ui64 totalWeight) {
+    // Keep the common case on the native division path. Clamp only the final deadline.
+    using TWide = unsigned __int128;
+    const TWide scaledCost = static_cast<TWide>(cbs.DeadlineCost) * totalWeight;
+    const TWide jobPeriod = scaledCost <= Max<ui64>()
+        ? static_cast<ui64>(scaledCost) / cbs.Weight
+        : scaledCost / cbs.Weight;
+    return static_cast<ui64>(Min<TWide>(start + jobPeriod, Max<ui64>()));
+}
+
+void TScheduler::UpdateTotalWeight(ui64 timeNs) {
     ui64 prevTotalWeight = TotalWeight;
     TotalWeight = 0;
     for (ui32 idx = 0; idx < Cbs.size(); ++idx) {
         TCbs &cbs = Cbs[idx];
         if (cbs.IsPresent()) {
             TotalWeight += cbs.Weight;
+        }
+    }
+    // A weight change can shorten the period of any gate, even an idle one.
+    // Limit the remaining wait to one new period without postponing earlier deadlines.
+    for (TCbs& cbs : Cbs) {
+        if (!cbs.IsPresent() || cbs.CbsDeadline <= timeNs || !cbs.DeadlineCost) {
+            continue;
+        }
+        const ui64 deadline = CalculateDeadline(timeNs, cbs, TotalWeight);
+        if (deadline < cbs.CbsDeadline) {
+            cbs.CbsDeadline = deadline;
+            if (!cbs.IsEmpty()) {
+                cbs.PeekJobBorrowed()->Deadline = deadline;
+            }
         }
     }
     double prevUact = Uact;
@@ -355,12 +379,8 @@ void TScheduler::EvaluateNextJob(ui64 cbsIdx, ui64 timeNs, bool doLogCbsUpdate) 
             // Uact has be updated by the rule Uact = Uact + Qi/Ti to take into account the additional fraction
             // of Disk Time used by the task.
             // The condition to check if a new deadilne has to be generated is qi > (di - t)*Ui
-            // Keep the common case on the native division path. Clamp only the final deadline.
-            const TWide scaledCost = static_cast<TWide>(jobCost) * TotalWeight;
-            const TWide jobPeriod = scaledCost <= Max<ui64>()
-                ? static_cast<ui64>(scaledCost) / cbs.Weight
-                : scaledCost / cbs.Weight;
-            cbs.CbsDeadline = static_cast<ui64>(Min<TWide>(cbs.CbsDeadline + jobPeriod, Max<ui64>()));
+            cbs.DeadlineCost = jobCost;
+            cbs.CbsDeadline = CalculateDeadline(cbs.CbsDeadline, cbs, TotalWeight);
             double prevUact = Uact;
             if (timeNs >= static_cast<TWide>(cbs.CbsDeadline) + MaxDelay) {
                 cbs.CbsDeadline = timeNs - MaxDelay;

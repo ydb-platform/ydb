@@ -35,6 +35,7 @@ void TCbs::Swap(TCbs& other) noexcept {
     std::swap(CbsName, other.CbsName);
     std::swap(MaxBudget, other.MaxBudget);
     std::swap(CbsDeadline, other.CbsDeadline);
+    std::swap(DeadlineCost, other.DeadlineCost);
     std::swap(State, other.State);
     std::swap(CurBudget, other.CurBudget);
     std::swap(Period, other.Period);
@@ -54,6 +55,7 @@ void TCbs::Reset(ui64 cbsIdx, ui8 ownerIdx, ui8 gateIdx) {
     CbsName.clear();
     MaxBudget = 0;
     CbsDeadline = 0;
+    DeadlineCost = 0;
     State = CbsStateIdle;
     CurBudget = 0;
     Period = 0;

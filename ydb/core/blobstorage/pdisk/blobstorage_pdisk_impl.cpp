@@ -2936,7 +2936,7 @@ std::optional<TString> TPDisk::SchedulerConfigure(const TPDiskSchedulerConfig& c
     ConfigureCbs(ownerId, GateHugeUser, cfg.HugeWeight * bytesTotalWeight);
     ConfigureCbs(ownerId, GateSyncLog, cfg.SyncLogWeight * bytesTotalWeight);
     ConfigureCbs(ownerId, GateLow, cfg.LowReadWeight);
-    ForsetiScheduler.UpdateTotalWeight();
+    ForsetiScheduler.UpdateTotalWeight(ForsetiTimeNs);
     return {};
 }
 

@@ -130,10 +130,37 @@ bool RewriteCreateQuery(
     TString& query,
     const TString& dbRestoreRoot,
     const TString& dbPath,
+    const TImportInfo& importInfo,
     NYql::TIssues& issues)
 {
     if (const auto* provider = AppData()->SqlBackupProvider) {
-        return provider->RewriteCreateQuery(query, dbRestoreRoot, dbPath, issues);
+        if (!importInfo.ImportSecrets) {
+            return provider->RewriteCreateQuery(query, dbRestoreRoot, dbPath, issues);
+        }
+        const auto secretPathResolver = [&importInfo, &dbPath](
+            TStringBuf sourcePath,
+            const TString& defaultDestinationPath,
+            NYql::TIssues& resolverIssues
+        ) -> std::optional<TString> {
+            const TString canonicalSourcePath = CanonizePath(TString(sourcePath));
+            const TItem* match = nullptr;
+            for (const auto& candidate : importInfo.Items) {
+                if (candidate.SrcPath != canonicalSourcePath) {
+                    continue;
+                }
+                if (match && match->DstPathName != candidate.DstPathName) {
+                    resolverIssues.AddIssue(TStringBuilder()
+                        << "Multiple import destinations for secret " << canonicalSourcePath.Quote()
+                        << " while restoring object " << dbPath.Quote()
+                        << ". Conflicting destinations are " << match->DstPathName.Quote()
+                        << " and " << candidate.DstPathName.Quote());
+                    return std::nullopt;
+                }
+                match = &candidate;
+            }
+            return match ? match->DstPathName : defaultDestinationPath;
+        };
+        return provider->RewriteCreateQuery(query, dbRestoreRoot, dbPath, secretPathResolver, issues);
     }
     issues.AddIssue("SQL object import/export is not supported by this SchemeShard build");
     return false;
@@ -2134,7 +2161,7 @@ private:
             const TString source = TStringBuilder() << item.SrcPath;
 
             NYql::TIssues issues;
-            if (!RewriteCreateQuery(item.CreationQuery, dbRestoreRoot, item.DstPathName, issues)) {
+            if (!RewriteCreateQuery(item.CreationQuery, dbRestoreRoot, item.DstPathName, *importInfo, issues)) {
                 issues.AddIssue(TStringBuilder() << "path: " << source);
                 return CancelAndPersist(db, importInfo, msg.ItemIdx, issues.ToString(), "invalid creation query");
             }

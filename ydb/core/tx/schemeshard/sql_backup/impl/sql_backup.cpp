@@ -12,6 +12,7 @@
 #include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/public/lib/ydb_cli/dump/util/external_data_source_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/external_table_utils.h>
+#include <ydb/public/lib/ydb_cli/dump/util/query_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/replication_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/view_utils.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_replication.h>
@@ -19,6 +20,8 @@
 #include <yql/essentials/public/issue/yql_issue.h>
 
 #include <util/string/builder.h>
+
+#include <utility>
 
 namespace NKikimr::NSchemeShard::NSqlBackup {
 namespace {
@@ -184,16 +187,38 @@ bool RewriteSqlQuery(
     TString& query,
     const TString& dbRestoreRoot,
     const TString& dbPath,
+    const std::optional<TSecretPathResolver> secretPathResolver,
     NYql::TIssues& issues)
 {
+    const auto rewriteSecrets = [&] {
+        const auto original = NYdb::NDump::GetSecretSettings(query);
+        auto rewritten = original;
+        // Use the database-root rewrite as the default. Match against the original
+        // paths to find the resolved destinations of secrets selected for this import.
+        NYdb::NDump::RewriteSecretSettings(rewritten, NYdb::NDump::GetDatabase(query), dbRestoreRoot);
+        if (secretPathResolver) {
+            for (size_t idx = 0; idx < original.size(); ++idx) {
+                if (!NYdb::NDump::IsSchemaSecret(original[idx].Value)) {
+                    continue;
+                }
+                auto destinationPath = (*secretPathResolver)(original[idx].Value, rewritten[idx].Value, issues);
+                if (!destinationPath) {
+                    return false;
+                }
+                rewritten[idx].Value = std::move(*destinationPath);
+            }
+        }
+        return NYdb::NDump::RewriteQuerySecrets(query, rewritten, issues);
+    };
+
     if (IsCreateViewQuery(query)) {
-        return NYdb::NDump::RewriteCreateViewQuery(query, dbRestoreRoot, true, dbPath, issues);
+        return NYdb::NDump::RewriteCreateViewQuery(query, dbRestoreRoot, /* restoreRootIsDatabase */ true, dbPath, issues);
     } else if (IsCreateReplicationQuery(query)) {
-        return NYdb::NDump::RewriteCreateAsyncReplicationQuery(query, dbRestoreRoot, dbPath, issues);
+        return rewriteSecrets() && NYdb::NDump::RewriteCreateAsyncReplicationQueryNoSecrets(query, dbRestoreRoot, dbPath, issues);
     } else if (IsCreateTransferQuery(query)) {
-        return NYdb::NDump::RewriteCreateTransferQuery(query, dbRestoreRoot, dbPath, issues);
+        return rewriteSecrets() && NYdb::NDump::RewriteCreateTransferQueryNoSecrets(query, dbRestoreRoot, dbPath, issues);
     } else if (IsCreateExternalDataSourceQuery(query)) {
-        return NYdb::NDump::RewriteCreateExternalDataSourceQuery(query, dbRestoreRoot, dbPath, issues);
+        return rewriteSecrets() && NYdb::NDump::RewriteCreateExternalDataSourceQueryNoSecrets(query, dbPath, issues);
     } else if (IsCreateExternalTableQuery(query)) {
         return NYdb::NDump::RewriteCreateExternalTableQuery(query, dbRestoreRoot, dbPath, issues);
     }
@@ -234,7 +259,17 @@ public:
         const TString& dbPath,
         NYql::TIssues& issues) const override
     {
-        return RewriteSqlQuery(query, dbRestoreRoot, dbPath, issues);
+        return RewriteSqlQuery(query, dbRestoreRoot, dbPath, /* secretPathResolver */ std::nullopt, issues);
+    }
+
+    bool RewriteCreateQuery(
+        TString& query,
+        const TString& dbRestoreRoot,
+        const TString& dbPath,
+        const TSecretPathResolver secretPathResolver,
+        NYql::TIssues& issues) const override
+    {
+        return RewriteSqlQuery(query, dbRestoreRoot, dbPath, secretPathResolver, issues);
     }
 };
 

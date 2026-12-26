@@ -844,6 +844,10 @@ public:
         , EnableChecksums(enableChecksums)
         , ExportMetadata(exportMetadata)
     {
+        SourcePaths.reserve(settings.items_size());
+        for (const auto& item : settings.items()) {
+            SourcePaths.push_back(CanonizePath(item.source_path()));
+        }
     }
 
     void Bootstrap() {
@@ -902,11 +906,13 @@ private:
 
     bool AddSchemaMappingJson() {
         NBackup::TSchemaMapping schemaMapping;
-        for (const auto& item : ExportMetadata.GetSchemaMapping()) {
+        for (size_t itemIdx = 0; itemIdx < ExportMetadata.SchemaMappingSize(); ++itemIdx) {
+            const auto& item = ExportMetadata.GetSchemaMapping(itemIdx);
             schemaMapping.Items.emplace_back(NBackup::TSchemaMapping::TItem{
                 .ExportPrefix = item.GetDestinationPrefix(),
                 .ObjectPath = item.GetSourcePath(),
-                .IV = item.HasIV() ? TMaybe<NBackup::TEncryptionIV>(NBackup::TEncryptionIV::FromBinaryString(item.GetIV())) : Nothing()
+                .IV = item.HasIV() ? TMaybe<NBackup::TEncryptionIV>(NBackup::TEncryptionIV::FromBinaryString(item.GetIV())) : Nothing(),
+                .SourcePath = SourcePaths.at(itemIdx),
             });
             for (const auto& [path, indexIV] : item.GetIndexIVs().GetIVs()) {
                 schemaMapping.Items.back().IndexIVs.emplace(path, NBackup::TEncryptionIV::FromBinaryString(indexIV));
@@ -943,6 +949,7 @@ private:
     bool EnableChecksums = false;
 
     NKikimrSchemeOp::TExportMetadata ExportMetadata;
+    TVector<TString> SourcePaths;
 
     TMaybe<NBackup::TEncryptionIV> IV;
 };

@@ -4326,7 +4326,9 @@ TImportInfo::TResolveItemsFromSchemaMappingResult TImportInfo::ResolveItemsFromS
 
     auto init = [&](const NBackup::TSchemaMapping::TItem& schemaMappingItem, NSchemeShard::TImportInfo::TItem& item) {
         item.SrcPrefix = TStringBuilder() << sourcePrefix << NBackup::NormalizeItemPrefix(schemaMappingItem.ExportPrefix);
-        item.SrcPath = schemaMappingItem.ObjectPath;
+        // Remapping secret references needs the absolute source path. Older mappings
+        // only have the path within the backup, which is still useful in diagnostics.
+        item.SrcPath = schemaMappingItem.SourcePath ? schemaMappingItem.SourcePath : schemaMappingItem.ObjectPath;
         item.ExportItemIV = schemaMappingItem.IV;
         item.ExportIndexIVs.Clear();
         for (const auto& [path, indexIV] : schemaMappingItem.IndexIVs) {

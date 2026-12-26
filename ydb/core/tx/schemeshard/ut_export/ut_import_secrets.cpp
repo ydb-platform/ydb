@@ -349,6 +349,65 @@ Y_UNIT_TEST_SUITE_F(TSchemaSecretsImport, TSecretBackupFixture) {
         CheckRoundTrip(*Backup, /* isFs */ IsFs, /* encrypted */ true, InheritPermissions);
     }
 
+    Y_UNIT_TEST_TWIN(ExternalSourceRestoredToAnotherDirectory, ExcludeSecrets) {
+        TSecretBackupEnv t(/* setupKqp */ true);
+        TestMkDir(t.Runtime, ++t.TxId, "/MyRoot", "subtree");
+        t.Env->TestWaitNotification(t.Runtime, t.TxId);
+        t.CreateSecret("token", OWNER_SID, /* inherit */ false, "/MyRoot/subtree");
+        CreateExternalSourceWithSecret(t);
+        BackupExternalSourceAndSecret(t);
+
+        const auto imported = t.Call(
+            t.BuildImportRequest<false>(ExcludeSecrets, /* encrypted */ false, "/MyRoot/copy"),
+            OWNER_SID, /* groups */ {}, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL_C(imported.status(), Ydb::StatusIds::SUCCESS, imported.ShortDebugString());
+        t.WaitImport(Ydb::StatusIds::SUCCESS);
+
+        const auto restored = DescribePath(t.Runtime, "/MyRoot/copy/source");
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetStatus(), NKikimrScheme::StatusSuccess);
+        const auto& aws = restored.GetPathDescription().GetExternalDataSourceDescription().GetAuth().GetAws();
+        const TString expected = ExcludeSecrets ? "/MyRoot/subtree/token" : "/MyRoot/copy/token";
+        UNIT_ASSERT_VALUES_EQUAL(aws.GetAwsAccessKeyIdSecretName(), expected);
+        UNIT_ASSERT_VALUES_EQUAL(aws.GetAwsSecretAccessKeySecretName(), expected);
+        const auto secret = DescribeSecret(t, "/MyRoot/copy/token");
+        UNIT_ASSERT_VALUES_EQUAL(secret.GetStatus(),
+            ExcludeSecrets ? NKikimrScheme::StatusPathDoesNotExist : NKikimrScheme::StatusSuccess);
+    }
+
+    Y_UNIT_TEST(ExternalSourceRejectsAmbiguousSecretDestination) {
+        TSecretBackupEnv t(/* setupKqp */ true);
+        TestMkDir(t.Runtime, ++t.TxId, "/MyRoot", "subtree");
+        t.Env->TestWaitNotification(t.Runtime, t.TxId);
+        t.CreateSecret("token", OWNER_SID, /* inherit */ false, "/MyRoot/subtree");
+        CreateExternalSourceWithSecret(t);
+        BackupExternalSourceAndSecret(t);
+
+        auto request = t.BuildImportRequest<false>(/* excludeSecrets */ false, /* encrypted */ false, "/MyRoot/copy");
+        auto& settings = *request.mutable_settings();
+        auto& source = *settings.add_items();
+        source.set_source_path("source");
+        source.set_destination_path("/MyRoot/copy/source");
+        // The same backup secret is restored to two different paths, so the
+        // external data source's reference has no unique destination.
+        for (const auto* destination : {"/MyRoot/copy/token1", "/MyRoot/copy/token2"}) {
+            auto& secret = *settings.add_items();
+            secret.set_source_path("token");
+            secret.set_destination_path(destination);
+        }
+
+        const auto imported = t.Call(std::move(request), OWNER_SID, /* groups */ {}, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL_C(imported.status(), Ydb::StatusIds::SUCCESS, imported.ShortDebugString());
+        t.Env->TestWaitNotification(t.Runtime, t.ImportId);
+        const auto result = TestGetImport(t.Runtime, t.ImportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        const auto& issues = result.GetResponse().GetEntry().GetIssues();
+        UNIT_ASSERT_VALUES_EQUAL(issues.size(), 1);
+        const auto& issue = issues.Get(0).message();
+        UNIT_ASSERT_STRING_CONTAINS(issue,
+            "Multiple import destinations for secret \"/MyRoot/subtree/token\" while restoring object \"/MyRoot/copy/source\"");
+        UNIT_ASSERT_STRING_CONTAINS(issue, "\"/MyRoot/copy/token1\"");
+        UNIT_ASSERT_STRING_CONTAINS(issue, "\"/MyRoot/copy/token2\"");
+    }
+
     Y_UNIT_TEST(AuditsSecretImportInDirectoryWithDatabaseRoot) {
         auto& t = *Backup;
         const TString target = "/MyRoot/restored";

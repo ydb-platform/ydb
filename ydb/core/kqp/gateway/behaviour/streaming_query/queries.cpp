@@ -1029,8 +1029,9 @@ private:
         Tracking->SetObjectGeneration(path.GetVersion().GetStreamingQueryVersion());
         Tracking->SetRequestGeneration(Generation);
         Tracking->SetOperationOwner(owner);
-        for (const auto& [key, value] : entry.StreamingQueryInfo->Description.GetProperties().GetProperties()) {
-            Tracking->MutableProperties().emplace(key, value);
+
+        if (UserToken) {
+            Tracking->SetUserToken(NACLib::TUserToken(UserToken->GetUserSID(), UserToken->GetGroupSIDs()).SerializeAsString());
         }
 
         Navigation = ENavigation::Database;
@@ -1361,13 +1362,13 @@ protected:
             schemeTx.MutableCreateStreamingQuery()->ClearOperationOwnerActorId();
         }
 
+        const bool startOperation = schemeTx.GetCreateStreamingQuery().HasOperationOwnerActorId();
+
         if (UserToken) {
-            event->Record.SetUserToken(UserToken->GetSerializedToken());
+            event->Record.SetUserToken(startOperation ? UserToken->SerializeAsString() : UserToken->GetSerializedToken());
         }
 
-        const auto recipient = schemeTx.GetCreateStreamingQuery().HasOperationOwnerActorId()
-                                   ? NMetadata::NProvider::MakeServiceId(SelfId().NodeId())
-                                   : MakeTxProxyID();
+        const auto recipient = startOperation ? NMetadata::NProvider::MakeServiceId(SelfId().NodeId()) : MakeTxProxyID();
         Send(recipient, std::move(event), IEventHandle::FlagTrackDelivery);
     }
 
@@ -3115,6 +3116,12 @@ private:
 
         if (!SchemeInfo || !ValidateSchemeVersion(*SchemeInfo, previousInfo)) {
             SchemeOperationStarted = false;
+
+            if (LockGeneration) {
+                // The owner finished or a newer operation superseded this tracker.
+                return TBase::Finish(FinalStatus);
+            }
+
             return TBase::FatalError(
                 Ydb::StatusIds::PRECONDITION_FAILED, "Streaming query info was changed due to multiple modifications inflight");
         }
@@ -3194,7 +3201,6 @@ private:
 
                 auto& properties = *create.MutableProperties()->MutableProperties();
                 properties.erase(TStreamingQueryConfig::TProperties::InflightOperation);
-                properties.erase(TStreamingQueryConfig::TProperties::OperationOwnerUserToken);
 
                 // RUN remains true even when the requested execution failed to start.
                 if (QuerySettings.InflightOperation != TStreamingQueryConfig::TOperations::Drop) {
@@ -3207,22 +3213,18 @@ private:
                 }
             } else {
                 ActorIdToProto(TBase::SelfId(), create.MutableOperationOwnerActorId());
-                auto& properties = *create.MutableProperties()->MutableProperties();
-                properties.erase(TStreamingQueryConfig::TProperties::OperationOwnerUserToken);
-                if (const auto& token = Context.GetUserToken()) {
-                    properties[TStreamingQueryConfig::TProperties::OperationOwnerUserToken] =
-                        NACLib::TUserToken(token->GetUserSID(), token->GetGroupSIDs()).SerializeAsString();
-                }
             }
         }
 
         auto token = Context.GetUserToken();
+
         if ((SchemeOperationStarted && AppData()->FeatureFlags.GetEnableStreamingQuerySchemeOperations()) || (Access & NACLib::RemoveSchema)) {
             // Registered scheme operations must finish even if the user's permissions have changed.
             // DROP registers its operation with an internal ALTER after checking the user's RemoveSchema permission.
             token = NACLib::TSystemUsers::Metadata();
             token->SaveSerializationInfo();
         }
+
         const auto& executerId = TBase::Register(new TExecuteTransactionSchemeActor(Context.GetDatabase(), TBase::QueryPath, *schemeTx, token));
         YDB_LOG_DEBUG("[StreamingQueries] Start TExecuteTransactionSchemeActor",
             {"logPrefix", LogPrefix()},
@@ -3761,13 +3763,7 @@ void DoDropStreamingQuery(
 
 void DoTrackStreamingQueryOperation(const TString& queryName, IStreamingQueryOperationController::TPtr controller,
     const NMetadata::NModifications::IOperationsManager::TOperationTrackContext& context) {
-    auto externalContext = context.GetExternalData();
-
-    if (const auto it = context.GetProperties().find(TStreamingQueryConfig::TProperties::OperationOwnerUserToken);
-        it != context.GetProperties().end()) {
-        externalContext.SetUserToken(NACLib::TUserToken(it->second));
-    }
-
+    const auto& externalContext = context.GetExternalData();
     externalContext.GetActorSystem()->Register(new TStreamingOperationTrackerActor(queryName, externalContext, std::move(controller),
         {
             .SchemeShardGeneration = context.GetRequestGeneration(),

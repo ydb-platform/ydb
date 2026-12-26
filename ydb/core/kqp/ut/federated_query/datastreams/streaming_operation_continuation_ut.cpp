@@ -50,7 +50,7 @@ THolder<TEvTrackOperationCompletion> CopyTracking(const TEvTrackOperationComplet
     result->SetRequestGeneration(request.GetRequestGeneration());
     result->SetObjectGeneration(request.GetObjectGeneration());
     result->SetOperationOwner(request.GetOperationOwner());
-    result->SetProperties(request.GetProperties());
+    result->SetUserToken(request.GetUserToken());
     result->SetSchemeTxId(request.GetSchemeTxId());
     return result;
 }
@@ -92,12 +92,15 @@ struct TContinuationTest {
     TQueryClient MetadataClient = Runner->GetQueryClient(TClientSettings().AuthToken(BUILTIN_ACL_METADATA));
     TVector<THolder<TEvTrackOperationCompletion>> Tracking;
     ui64 Finished = 0;
+    TString LastTrackingError;
     TTestActorRuntime::TEventObserverHolder TrackingObserver;
     TTestActorRuntime::TEventObserverHolder FinishedObserver;
 
     explicit TContinuationTest(bool initializeMetadata = true, ui32 nodeCount = 1)
         : Runner(CreateRunner(Gateway, nodeCount))
     {
+        // Give the SDK and compiler time to reply before simulated deadlines, including during warmup.
+        Runtime.SetFastSimulatedTime(false);
         Runtime.SetRegistrationObserverFunc([](auto& runtime, const TActorId&, const TActorId& actor) {
             runtime.EnableScheduleForActor(actor);
         });
@@ -114,6 +117,7 @@ struct TContinuationTest {
         });
         FinishedObserver = Runtime.AddObserver<TEvTrackOperationFinished>([this](auto& ev) {
             if (ev->Get()->GetObjectId() == QueryName) {
+                LastTrackingError = ev->Get()->GetErrorMessage();
                 ++Finished;
             }
         });
@@ -222,7 +226,6 @@ struct TContinuationTest {
         const auto& info = entry.StreamingQueryInfo->Description;
         UNIT_ASSERT(!ActorIdFromProto(info.GetOperationOwnerActorId()));
         UNIT_ASSERT(!info.GetProperties().GetProperties().contains(TStreamingQueryMeta::TProperties::InflightOperation));
-        UNIT_ASSERT(!info.GetProperties().GetProperties().contains(TStreamingQueryMeta::TProperties::OperationOwnerUserToken));
     }
 
     void CheckSettled() {
@@ -505,6 +508,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
     Y_UNIT_TEST(CreateAlterDropAndValidationErrorsFinish) {
         TContinuationTest f;
         f.Exec(f.CreateQuery());
+        f.WaitFinished(1);
+        UNIT_ASSERT_C(f.LastTrackingError.empty(), f.LastTrackingError);
         f.CheckSettled();
         f.Exec("ALTER STREAMING QUERY ContinuedQuery SET (RUN = FALSE);");
         f.CheckSettled();
@@ -974,10 +979,12 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         context.SetDatabaseId(f.Tracking.back()->GetDatabaseId());
         context.SetActorSystem(f.Runtime.GetActorSystem(0));
         const TString group(256, 'g');
-        NACLib::TUserToken token(BUILTIN_ACL_ROOT, TVector<NACLib::TSID>{ group });
+        NACLib::TUserToken token("original-credential", BUILTIN_ACL_ROOT, TVector<NACLib::TSID>{ group });
+
         if constexpr (Serialized) {
             token.SaveSerializationInfo();
         }
+
         UNIT_ASSERT_VALUES_EQUAL(!token.GetSerializedToken().empty(), Serialized);
         context.SetUserToken(token);
 
@@ -988,13 +995,11 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
             if (query.GetName() != TContinuationTest::QueryName) {
                 return;
             }
+
             if (query.HasOperationOwnerActorId()) {
                 ++begins;
-                UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetUserToken(), token.GetSerializedToken());
-                const NACLib::TUserToken persisted(
-                    query.GetProperties().GetProperties().at(TStreamingQueryMeta::TProperties::OperationOwnerUserToken));
-                UNIT_ASSERT_VALUES_EQUAL(persisted.GetUserSID(), token.GetUserSID());
-                UNIT_ASSERT(persisted.IsExist(group));
+                UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetUserToken(), token.SerializeAsString());
+                UNIT_ASSERT(!query.GetProperties().SerializeAsString().Contains(group));
             } else {
                 ++finalizations;
                 UNIT_ASSERT_VALUES_EQUAL(NACLib::TUserToken(ev->Get()->Record.GetUserToken()).GetUserSID(), BUILTIN_ACL_METADATA);
@@ -1012,6 +1017,11 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
         UNIT_ASSERT_VALUES_EQUAL(begins, 1);
         UNIT_ASSERT_VALUES_EQUAL(finalizations, 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Tracking.size(), 2);
+        const NACLib::TUserToken identity(f.Tracking.back()->GetUserToken());
+        UNIT_ASSERT_VALUES_EQUAL(identity.GetUserSID(), token.GetUserSID());
+        UNIT_ASSERT(identity.IsExist(group));
+        UNIT_ASSERT(identity.GetOriginalUserToken().empty());
         f.CheckSettled();
     }
 
@@ -1075,7 +1085,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
 
         auto expectedProperties = f.Describe()->ResultSet.at(0).StreamingQueryInfo->Description.GetProperties().GetProperties();
         expectedProperties.erase(TStreamingQueryMeta::TProperties::InflightOperation);
-        expectedProperties.erase(TStreamingQueryMeta::TProperties::OperationOwnerUserToken);
+        UNIT_ASSERT(!expectedProperties.contains("__operation_owner_user_token"));
         // Finalization by the metadata service must preserve the original user attribution.
         UNIT_ASSERT_VALUES_EQUAL(expectedProperties.at(TStreamingQueryMeta::TProperties::ModifiedBy), BUILTIN_ACL_ROOT);
         bool failDescribe = !RepeatDescribe;
@@ -2042,10 +2052,12 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         });
         auto request = std::move(starting.front());
         starting.pop_front();
+        UNIT_ASSERT_VALUES_EQUAL(NACLib::TUserToken(request->Get()->Record.GetUserToken()).GetUserSID(), BUILTIN_ACL_ROOT);
         f.Runtime.Send(IEventHandle::Create(request->Sender, request->Recipient,
             NActors::NewEvent<TEvKqp::TEvScriptResponse>(
                 Ydb::StatusIds::UNAVAILABLE, NYql::TIssues{ NYql::TIssue("Injected transient script creation failure") }), 0, request->Cookie));
         f.WaitFinished(1);
+        UNIT_ASSERT_C(f.LastTrackingError.Contains("Injected transient script creation failure"), f.LastTrackingError);
         UNIT_ASSERT(starting.empty());
         starting.Stop();
         UNIT_ASSERT_VALUES_EQUAL(f.Tracking.size(), trackingRequests);
@@ -2061,7 +2073,6 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
 
     Y_UNIT_TEST(RecoversAfterLosingAccessToStreamingScriptExecution) {
         TContinuationTest f(/* initializeMetadata */ false);
-        f.Runtime.SetFastSimulatedTime(false);
         f.Exec(f.CreateQuery());
         auto denied = f.Runtime.AddObserver<TEvGetScriptExecutionOperation>([&](auto& ev) {
             f.Runtime.Send(IEventHandle::Create(
@@ -2088,7 +2099,6 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
 
     Y_UNIT_TEST(ClearsMissingStreamingScriptExecution) {
         TContinuationTest f(/* initializeMetadata */ false);
-        f.Runtime.SetFastSimulatedTime(false);
         f.Exec(f.CreateQuery());
         auto acknowledgeWithoutCreating = f.Runtime.AddObserver<TEvKqp::TEvScriptRequest>([&](auto& ev) {
             const auto& id = ev->Get()->ExecutionId.value();
@@ -2111,7 +2121,6 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
 
     Y_UNIT_TEST(AlterDuringRetryableScriptFinalization) {
         TContinuationTest f(/* initializeMetadata */ false);
-        f.Runtime.SetFastSimulatedTime(false);
         f.Exec(f.CreateQuery());
 
         TActorId session;
@@ -2180,7 +2189,6 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
 
     Y_UNIT_TEST(StopsExistingStreamingQueryDuringSecureScriptMigration) {
         TContinuationTest f(/* initializeMetadata */ false);
-        f.Runtime.SetFastSimulatedTime(false);
         const auto setSecure = [&](bool secure) {
             f.Runtime.GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(secure);
             f.Runtime.Send(MakeKqpProxyID(f.Runtime.GetNodeId()), f.Runtime.AllocateEdgeActor(), new TEvFeatureFlags::TEvChanged());

@@ -154,6 +154,9 @@ class TAlterStreamingQuery : public TSubOperation {
             .AlterVersion = oldStreamingQueryInfo->AlterVersion + 1,
             .Properties = info.GetProperties(),
             .OperationOwnerActorId = info.HasOperationOwnerActorId() ? ActorIdFromProto(info.GetOperationOwnerActorId()) : TActorId(),
+            .OperationOwnerUserToken = info.HasOperationOwnerActorId() && context.UserToken
+                ? NACLib::TUserToken(context.UserToken->GetUserSID(), context.UserToken->GetGroupSIDs()).SerializeAsString()
+                : TString(),
         });
 
         auto& properties = *streamingQueryInfo->Properties.MutableProperties();

@@ -21,7 +21,7 @@ host_configs:
 - `path` : Путь к смонтированному блочному устройству, например `/dev/disk/by-partlabel/ydb_disk_ssd_01`
 - `type` : Тип физического носителя устройства: `ssd`, `nvme` или `rot` (rotational - HDD)
 
-Дополнительно может быть указан необязательный атрибут `disk_scope` — метка для вычисления домена отказа для некоторых упрощенных конфигураций, см. [Конфигурирование disk_scope](#disk-scope).
+Необязательный атрибут `disk_scope` позволяет [разделить диски одного сервера на домены отказа](#disk-scope).
 
 ## Примеры
 
@@ -57,51 +57,59 @@ host_configs:
 
 ## Конфигурирование disk_scope {#disk-scope}
 
-`disk_scope` — необязательный строковый атрибут диска, задающий более детальную зону отказа внутри одного узла. Он учитывается при вычислении [доменов отказа](../../concepts/glossary.md#fail-domain) во время выбора дисков для размещения [VDisk'ов](../../concepts/glossary.md#vdisk) [групп хранения](../../concepts/glossary.md#storage-group).
+Строковая метка `disk_scope` объединяет диски одного сервера в [домены отказа](../../concepts/glossary.md#fail-domain). На разных серверах можно использовать одинаковые метки. Если при размещении учитываются эти метки, в каждом домене будет не более одного [VDisk](../../concepts/glossary.md#vdisk) из каждой [группы хранения](../../concepts/glossary.md#storage-group).
 
-Домен отказа определяется физическим расположением диска (дата-центр, стойка, сервер, физическое устройство), поэтому либо никакие два VDisk'а одной группы не могут быть размещены на одном узле (если домен отказа соответствует серверу или серверной стойке), либо несколько VDisk'ов одной группы может быть размещено на одном узле на разных дисках (если домен отказа соответствует отдельному физическому устройству). В первом случае невозможно создать конфигурацию в режиме `block-4-2` менее чем с 8 узлами хранения, а во втором случае конфигурация может не переживать отказ 1 узла. Чтобы ограничить количество VDisk'ов одной группы, размещаемых на одном узле, физические устройства можно пометить атрибутом `disk_scope` и включить расчёт доменов отказа по уровню `disk_scope`. Это позволит собирать некоторые отказоустойчивые конфигурации в инсталляциях, в которых серверов меньше, чем требуется доменов отказа для выбранного [режима отказоустойчивости](../../concepts/topology.md).
+### Пример для режима block-4-2 на четырёх узлах {#disk-scope-example}
 
-### Пример {#disk-scope-example}
+Для [конфигурации `block-4-2` на четырёх узлах](../../concepts/topology.md#reduced) нужно по два домена отказа на сервер. Если считать каждый диск отдельным доменом, на сервере с тремя и более дисками могут оказаться больше двух VDisk одной группы. Такая группа не выдержит отказа этого сервера.
 
-Кластер из 4 серверов, на каждом сервере 4 диска в режиме отказоустойчивости `block-4-2`:
+В [шаблоне `ydbd_slice`](https://github.com/ydb-platform/ydb/blob/main/ydb/tools/ydbd_slice/baremetal/templates/block-4-2-4-nodes-fault-tolerant.yaml) параметр `fail_domain_type: disk_scope` указан на верхнем уровне и в `domains[].storage_pool_kinds[]`. Старые версии `ydbd` отклоняют это значение в `config.yaml`. Для совместимости с ними задайте параметры размещения `geometry` явно для статической группы и пулов хранения.
 
-``` yaml
-host_configs:
-- host_config_id: 1
-  drive:
-  - path: /dev/disk/by-partlabel/ydb_disk_ssd_01
-    type: SSD
-    disk_scope: fail-domain-1
-  - path: /dev/disk/by-partlabel/ydb_disk_ssd_02
-    type: SSD
-    disk_scope: fail-domain-1
-  - path: /dev/disk/by-partlabel/ydb_disk_ssd_03
-    type: SSD
-    disk_scope: fail-domain-2
-  - path: /dev/disk/by-partlabel/ydb_disk_ssd_04
-    type: SSD
-    disk_scope: fail-domain-2
-```
+- Для [статической группы](../../concepts/glossary.md#static-group) укажите `geometry` в разделе [`self_management_config`](self_management_config.md#parameters).
+- Для каждого [типа пула хранения](domains_config.md#domains-blob) укажите `geometry` в `storage_pool_types[].pool_config`. Динамические группы не наследуют параметры размещения статической группы.
 
-Чтобы домены отказа рассчитывались по уровню `disk_scope` для статической группы и других групп хранения, укажите соответствующий тип домена отказа в yaml-конфиге (верхнеуровневый ключ):
+В этом фрагменте [конфигурации V2](../../devops/configuration-management/configuration-v2/config-overview.md) область отказа соответствует дата-центру. При `domain_level_end: 60` домен отказа определяется местоположением сервера и меткой `disk_scope`. Идентификатор отдельного диска не учитывается.
 
-``` yaml
-fail_domain_type: disk_scope
-```
-
-И в конфигурации домена:
+На каждом сервере четыре SSD поровну распределены между `fail-domain-1` и `fail-domain-2`. В разделе [`hosts`](hosts.md) укажите `host_config_id: 1` для всех четырёх серверов и задайте каждому серверу уникальное местоположение.
 
 ```yaml
-domains:
-- domain_name: <имя домена>
-  ...
-  storage_pool_kinds:
-  - kind: <тип используемых физических устройств>
-    fail_domain_type: disk_scope
-    ...
+config:
+  erasure: block-4-2
+  default_disk_type: SSD
+  self_management_config:
+    enabled: true
+    geometry:
+      realm_level_begin: 10
+      realm_level_end: 20
+      domain_level_begin: 10
+      domain_level_end: 60
+  storage_pool_types:
+  - kind: ssd
+    pool_config:
+      box_id: 1
+      geometry:
+        realm_level_begin: 10
+        realm_level_end: 20
+        domain_level_begin: 10
+        domain_level_end: 60
+  host_configs:
+  - host_config_id: 1
+    drive:
+    - path: /dev/disk/by-partlabel/ydb_disk_ssd_01
+      type: SSD
+      disk_scope: fail-domain-1
+    - path: /dev/disk/by-partlabel/ydb_disk_ssd_02
+      type: SSD
+      disk_scope: fail-domain-1
+    - path: /dev/disk/by-partlabel/ydb_disk_ssd_03
+      type: SSD
+      disk_scope: fail-domain-2
+    - path: /dev/disk/by-partlabel/ydb_disk_ssd_04
+      type: SSD
+      disk_scope: fail-domain-2
 ```
 
-При такой конфигурации на каждом сервере будут размещены по два VDisk'а каждой группы хранения, и максимальным отказом в такой конфигурации будет отказ одного сервера.
+Каждая группа хранения занимает восемь доменов отказа, по два на сервер. При отказе одного сервера каждая группа теряет доступ к двум VDisk. Это максимально допустимое число отказов для `block-4-2`.
 
 ## Особенности Kubernetes {#host-configs-k8s}
 

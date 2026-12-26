@@ -914,6 +914,6 @@ Below are code examples of using the built-in retry mechanisms in the {{ ydb-sho
 
 On each retry, `db.Query().Do` runs the entire callback again. If you stream the results of `s.Query`, the callback may receive rows it has already processed.
 
-Suppose the callback sends the first 100 of 1,000 rows to an external system and returns `Unavailable` when reading the next batch. With `query.WithIdempotent()`, the SDK may retry the operation. If the callback sends all 1,000 rows on the second attempt, `Do` returns `nil` and the external system receives 1,100 rows.
+Suppose the callback sends the first 100 of 1,000 rows to an external system and returns `Unavailable` when reading the next batch. The `query.WithIdempotent()` option allows the SDK to run the callback again. If the callback sends all 1,000 rows on the second attempt, `Do` returns `nil` and the external system receives 1,100 rows.
 
-If you collect rows in a list, create a new list for each attempt. If you send them to an external system, make the writes idempotent.
+If you collect rows in a list, create a new list for each attempt. If you send them to an external system, make the writes idempotent. For example, the recipient can use the export ID and the row's primary key together to detect and discard duplicates. Use the same export ID for every attempt.

@@ -57,9 +57,9 @@ Shorter intervals generate more traffic. If the PING timeout is too short, a tem
 
 If the first query after an idle period fails, check whether a proxy closes idle connections and whether it counts PING frames as activity. If the logs show a `GOAWAY` frame with `too_many_pings`, identify the peer that sent it. Check how often it allows clients to send PINGs and whether it allows them without active calls.
 
-{% cut "How to comply with a proxy's keepalive policy in the Go SDK" %}
-
 If the proxy terminates the client's HTTP/2 connection, a PING acknowledgment confirms only that the client can reach the proxy. The connection between the proxy and {{ ydb-short-name }} may still be broken.
+
+{% cut "How to comply with a proxy's keepalive policy in the Go SDK" %}
 
 Suppose your proxy allows keepalive PINGs at most once a minute and only during active gRPC calls. Pass the following option to `ydb.Open` to meet these requirements and keep the 10-second timeout.
 

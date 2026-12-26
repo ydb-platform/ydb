@@ -460,6 +460,96 @@ Y_UNIT_TEST_SUITE(TPlan2SvgLoad) {
         UNIT_ASSERT_C(svg.Contains("<title>Max MEM 8.00MB</title>"), svg);
     }
 
+    Y_UNIT_TEST(QueryMemoryStackAboveCpu) {
+        TVisualizer viz;
+        viz.LoadPlans(TString(R"({"Plan":{"Plans":[
+            {"Node Type":"ResultSet","Plans":[{"Node Type":"Stage","Stats":{"BaseTimeMs":1000}}]},
+            {"Node Type":"ResultSet","QueryMemoryUsageMB":{
+                "TimeMs":[0,50,100],"TaskMemoryMB":[4,1,1],"ExtraMemoryMB":[1,3,1],
+                "ChannelMemoryMB":[1,1,2],"ArrowMemoryMB":[1,5,0]},
+             "Plans":[{"Node Type":"Stage","Stats":{"Tasks":1,"BaseTimeMs":1100,
+                "CpuTimeUs":{"Count":1,"Sum":100000,"History":[0,0,50,10000,100,100000]},
+                "MaxMemoryUsage":{"Count":1,"Sum":12582912}}}]}
+        ]}})"));
+        const auto svg = viz.PrintSvg();
+        AssertWellFormed(svg, "query memory stack");
+        // The peak of the stack is 10 MB, although the four peaks sum to 14 MB.
+        UNIT_ASSERT_C(svg.Contains("<title>Sampled peak query memory 10.00MB, Task peak 4.00MB, Extra peak 3.00MB, Channel peak 2.00MB, Arrow peak 5.00MB</title>"), svg);
+        UNIT_ASSERT_C(svg.Contains("<title>Memory 12.00MB</title>"), svg);
+        UNIT_ASSERT_C(svg.Contains("<title>Duration: 0:00.10, Total 0:00.20</title>"), svg);
+        UNIT_ASSERT_C(svg.Contains("<title>Max CPU "), svg);
+
+        // The second phase occupies the right half of the timeline. Check all
+        // four boundaries on one scale, including the drop in the last sample.
+        const auto& config = viz.Config;
+        const auto left = config.TimelineLeft + config.TimelineWidth / 2;
+        const auto middle = config.TimelineLeft + config.TimelineWidth * 3 / 4;
+        const auto right = config.TimelineLeft + config.TimelineWidth;
+        auto area = [&](ui32 y0, ui32 y1, ui32 y2, TStringBuf color) {
+            return TStringBuilder() << "<polygon points='" << left << ",35 " << left << ',' << y0 << ' '
+                << middle << ',' << y1 << ' ' << right << ',' << y2 << ' ' << right << ",35' stroke='none' fill='" << color << "'/>";
+        };
+        const auto arrow = svg.find(area(21, 15, 27, config.Palette.BlockMedium));
+        const auto channel = svg.find(area(23, 25, 27, config.Palette.Input.Medium));
+        const auto extra = svg.find(area(25, 27, 31, config.Palette.Mem.Light));
+        const auto task = svg.find(area(27, 33, 33, config.Palette.Mem.Medium));
+        UNIT_ASSERT_C(arrow < channel && channel < extra && extra < task && task < svg.find("<title>Max CPU "), svg);
+    }
+
+    Y_UNIT_TEST(QueryMemoryForEachPhase) {
+        TVisualizer viz;
+        viz.LoadPlans(TString(R"({"Plan":{"Plans":[
+            {"Node Type":"ResultSet","QueryMemoryUsageMB":{
+                "TimeMs":[0,1],"TaskMemoryMB":[4,8],"ExtraMemoryMB":[0,0],
+                "ChannelMemoryMB":[0,0],"ArrowMemoryMB":[0,0]},
+             "Plans":[{"Node Type":"Stage","Stats":{"Tasks":1,"BaseTimeMs":1000,
+                "CpuTimeUs":{"Count":1,"Sum":1000,"History":[0,0,100,1000]}}}]},
+            {"Node Type":"ResultSet","QueryMemoryUsageMB":{
+                "TimeMs":[0,100],"TaskMemoryMB":[16,0],"ExtraMemoryMB":[0,0],
+                "ChannelMemoryMB":[0,0],"ArrowMemoryMB":[0,0]},
+             "Plans":[{"Node Type":"Stage","Stats":{"BaseTimeMs":1100}}]}
+        ]}})"));
+        const auto svg = viz.PrintSvg();
+        const auto middle = viz.Config.TimelineLeft + viz.Config.TimelineWidth / 2;
+        UNIT_ASSERT_C(svg.Contains("<title>Sampled peak query memory 8.00MB,"), svg);
+        UNIT_ASSERT_C(svg.Contains("<title>Sampled peak query memory 16.00MB,"), svg);
+        UNIT_ASSERT_C(svg.Contains(TStringBuilder() << " " << middle << ",15 " << middle << ",35'"), svg);
+    }
+
+    Y_UNIT_TEST(QueryMemorySingleSample) {
+        for (ui32 t : {50, 100}) {
+            TVisualizer viz;
+            viz.LoadPlans(TStringBuilder() << R"({"Plan":{"Plans":[{"Node Type":"ResultSet",
+                "QueryMemoryUsageMB":{"TimeMs":[)" << t << R"(],"TaskMemoryMB":[8],"ExtraMemoryMB":[0],
+                "ChannelMemoryMB":[0],"ArrowMemoryMB":[0]},
+                "Plans":[{"Node Type":"Stage","Stats":{"Tasks":1,
+                    "CpuTimeUs":{"Count":1,"Sum":1000,"History":[0,0,100,1000]}}}]}]}})");
+            const auto svg = viz.PrintSvg();
+            const auto right = viz.Config.TimelineLeft + viz.Config.TimelineWidth;
+            const auto left = t == 100 ? right - 1 : viz.Config.TimelineLeft + viz.Config.TimelineWidth / 2;
+            UNIT_ASSERT_C(svg.Contains(TStringBuilder()
+                << "<polygon points='" << left << ",35 " << left << ",15 " << right << ",15 " << right << ",35'"), svg);
+        }
+    }
+
+    Y_UNIT_TEST(UnusableQueryMemoryPreservesLegacyOutput) {
+        auto render = [](TStringBuf memory) {
+            TVisualizer viz;
+            viz.LoadPlans(TStringBuilder() << R"({"Plan":{"Plans":[{"Node Type":"ResultSet","QueryMemoryUsageMB":)" << memory << "}]}}");
+            return viz.PrintSvg();
+        };
+        const auto legacy = render("null");
+        for (const auto* history : {
+            R"({})",
+            R"({"TimeMs":[0,1],"TaskMemoryMB":[1,2],"ExtraMemoryMB":[1],"ChannelMemoryMB":[0,0],"ArrowMemoryMB":[0,0]})",
+            R"({"TimeMs":[2,1],"TaskMemoryMB":[1,2],"ExtraMemoryMB":[1,1],"ChannelMemoryMB":[0,0],"ArrowMemoryMB":[0,0]})",
+            R"({"TimeMs":[1],"TaskMemoryMB":[-1],"ExtraMemoryMB":[0],"ChannelMemoryMB":[0],"ArrowMemoryMB":[0]})",
+            R"({"TimeMs":[1],"TaskMemoryMB":[0],"ExtraMemoryMB":[0],"ChannelMemoryMB":[0],"ArrowMemoryMB":[0]})"
+        }) {
+            UNIT_ASSERT_VALUES_EQUAL(render(history), legacy);
+        }
+    }
+
     Y_UNIT_TEST(LegacyPeakHistoryDoesNotDrawCurrentUsage) {
         TVisualizer viz;
         viz.LoadPlans(TString(R"({"Plan":{"Plans":[

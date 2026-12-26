@@ -9,6 +9,7 @@
 #include <util/generic/string.h>
 #include <util/string/builder.h>
 
+#include <array>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -52,6 +53,18 @@ struct TStageSummary {
     TStringBuf PeerId;
     ui64 Split = 0;
     TScalarMetric* Scalar = nullptr;
+};
+
+struct TQueryMemoryHistory {
+    // Bottom to top: task, extra, channel, Arrow.
+    using TValues = std::array<ui64, 4>;
+    struct TSample {
+        ui64 TimeMs;
+        TValues CumulativeMB;
+    };
+    std::vector<TSample> Samples;
+    TValues PeaksMB{};
+    ui64 PeakMB = 0;
 };
 
 class TPlan {
@@ -103,6 +116,8 @@ public:
     void PrintSpillingBadge(TStringBuilder& builder, ui32 top, const TString& label, TSingleMetric* bytes);
     void PrepareSvg(ui64 maxTime, ui32 timelineDelta, ui32& offsetY);
     void PrintPlanSummary(ui64 maxTime, ui32 timelineDelta, ui32& offsetY);
+    ui32 QueryMemoryHeight() const;
+    void PrintQueryMemory(ui64 maxTime, ui32 timelineDelta, ui32 y);
     void PrepareStageSvg(const std::shared_ptr<TStage>& s, ui64 maxTime, ui32 timelineDelta);
     void PrintStageOperators(const std::shared_ptr<TStage>& s);
     void PrintStageBackground(const std::shared_ptr<TStage>& s);
@@ -153,6 +168,7 @@ public:
     std::vector<ui64> TotalCpuTimes;
     std::vector<ui64> TotalCpuValues;
     TMetricHistory TotalCpuTime;
+    TQueryMemoryHistory QueryMemory;
     ui64 MaxTime = 1;
     ui64 BaseTime = 0;
     ui64 TimeOffset = 0;

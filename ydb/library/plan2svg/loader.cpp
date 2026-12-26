@@ -10,7 +10,47 @@
 #include <util/stream/output.h>
 #include <util/string/cast.h>
 
+#include <limits>
+
 namespace NPlan2Svg {
+
+static TQueryMemoryHistory LoadQueryMemory(const NJson::TJsonValue& node) {
+    const auto& times = node["TimeMs"].GetArray();
+    const std::array columns = {
+        &node["TaskMemoryMB"].GetArray(),
+        &node["ExtraMemoryMB"].GetArray(),
+        &node["ChannelMemoryMB"].GetArray(),
+        &node["ArrowMemoryMB"].GetArray(),
+    };
+    for (const auto* column : columns) {
+        if (column->size() != times.size()) {
+            return {};
+        }
+    }
+
+    TQueryMemoryHistory history;
+    for (size_t i = 0; i < times.size(); ++i) {
+        if (!times[i].IsUInteger() || (i && times[i].GetUInteger() < history.Samples.back().TimeMs)) {
+            return {};
+        }
+        auto& sample = history.Samples.emplace_back();
+        sample.TimeMs = times[i].GetUInteger();
+        ui64 total = 0;
+        for (size_t j = 0; j < columns.size(); ++j) {
+            const auto& value = (*columns[j])[i];
+            if (!value.IsUInteger() || value.GetUInteger() > std::numeric_limits<ui64>::max() / 1_MB - total) {
+                return {};
+            }
+            const ui64 mb = value.GetUInteger();
+            history.PeaksMB[j] = std::max(history.PeaksMB[j], mb);
+            total += mb;
+            sample.CumulativeMB[j] = total;
+        }
+        // The individual peaks may be sampled at different times.
+        history.PeakMB = std::max(history.PeakMB, total);
+    }
+    return history;
+}
 
 void TPlan::Load(const NJson::TJsonValue& node) {
     if (auto* subplanNameNode = node.GetValueByPath("Subplan Name")) {
@@ -38,6 +78,14 @@ void TPlan::Load(const NJson::TJsonValue& node) {
 
     if (!TotalCpuTimes.empty()) {
         TotalCpuTime.Load(TotalCpuTimes, TotalCpuValues, TotalCpuTimes.front(), TotalCpuTimes.back());
+    }
+
+    if (auto* memory = node.GetValueByPath("QueryMemoryUsageMB")) {
+        QueryMemory = LoadQueryMemory(*memory);
+        if (QueryMemory.PeakMB) {
+            UpdateMax(MaxTime, QueryMemory.Samples.back().TimeMs);
+            UpdateMax(MaxTime, TotalCpuTime.MaxTime);
+        }
     }
 
     if (auto* subNode = node.GetValueByPath("Nodes")) {

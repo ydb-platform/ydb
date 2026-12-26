@@ -389,6 +389,14 @@ TString SerializeRBOAnalyzePlan(const TVector<const TString>& txPlans, const NKq
     };
     applyStats(applyStats, txPlanJson);
 
+    // RBO has a single ResultSet for all transactions. Read each execution
+    // once, as several identical transaction plans can belong to one execution.
+    if (txPlans.size() > 1 && txPlanJson["Plans"].GetArraySafe().size() == 1) {
+        if (auto history = BuildQueryMemoryHistory(queryStats); history.IsDefined()) {
+            txPlanJson["Plans"][0]["QueryMemoryUsageMB"] = std::move(history);
+        }
+    }
+
     AddStatsToSimplifiedPlan(txPlanJson);
     return SerializeRBOExplainPlan(enableCompilerOptimizations ? std::move(txPlanJson) : txPlanJson, BuildQueryStats(queryStats, poolId), enableCompilerOptimizations);
 }

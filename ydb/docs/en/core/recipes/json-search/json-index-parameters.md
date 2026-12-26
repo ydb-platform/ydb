@@ -82,9 +82,9 @@ WHERE JSON_VALUE(payload, '$.tag' RETURNING Utf8) IN $tags;
 The behavior of the index differs depending on whether it is a literal or a parameter:
 
 * `IN ("active"u, "pending"u)` — a list of literals is converted into `OR` of several «path + value» tokens, one for each value in the list.
-* `IN $tags` — for each parameter value during query execution, a «path + value» token is formed (`$.tag` + value from the list). At the compilation stage, the parameter values are not yet known, so in the query plan (`EXPLAIN`) such a condition is displayed as a «path + parameter» pair (`{"path": "$.tag", "param": "$tags"}`).
+* `IN $tags` — for each parameter value during query execution, a «path + value» token is formed (`$.tag` + value from the list). At the compilation stage, the parameter values are not yet known, so in the query plan (`EXPLAIN`) such a condition is displayed as a «path + parameter» pair (`{"path": "tag", "param": "$tags"}`).
 
-Any collection of scalar values can serve as a parameter for `IN`: `List<T>`, `Tuple<T, ...>`, `Dict<K, V>`, or `Set<T>`.
+For `IN`, you can pass a `List<T>`, `Tuple<T, ...>`, `Dict<K, V>`, or `Set<T>` parameter. A dictionary is checked by its keys. Collection elements or dictionary keys must have supported types. An `IN` predicate with `RETURNING Bool` or a `NULL` in the list cannot be used for JSON index lookup.
 
 Running with `$tags = ["active"u, "pending"u]` returns rows `1`, `3`, and `4`.
 
@@ -115,13 +115,15 @@ SELECT id
 FROM documents VIEW json_idx
 WHERE JSON_VALUE(
     payload,
-    '$.content ? (@.y == $val)'
+    '$.content ? (@.y == $val).x'
     PASSING $v AS val
     RETURNING Int64
-) = 10;
+) = 1;
 ```
 
-Indexed predicates do not support `ERROR ON ERROR` in `JSON_EXISTS`, or `ERROR ON EMPTY` and `ERROR ON ERROR` in `JSON_VALUE`. See [Error handling](../../yql/reference/syntax/select/json_index.md#error-handling).
+The filter selects `content` objects with `y = $v`, and `.x` extracts the scalar value to compare. With `$v = 1`, the query returns row `1`.
+
+Indexed predicates do not support `ERROR ON ERROR` in `JSON_EXISTS`, or `ERROR ON EMPTY` and `ERROR ON ERROR` in `JSON_VALUE`. See [error handling](../../yql/reference/syntax/select/json_index.md#error-handling).
 
 ## Intersecting JSON arrays
 
@@ -144,7 +146,9 @@ With `$values = ["red", "large"]`, the equality comparison `@ == $values` in the
 
 ## Supported parameter types
 
-Supported scalar parameter types are `Int8` … `Int64`, `Uint8` … `Uint64`, `Float`, `Double`, `Bytes` (`String`), `Text` (`Utf8`), and `Bool`. `IN` accepts collections of these values. `PASSING` also accepts `Json` parameters for equality comparisons, including arrays of values. Optional types (`Optional<T>`) are not supported in parameters.
+For comparison with the `JSON_VALUE` result and for `IN`, use types compatible with `RETURNING`. For example, `RETURNING Int64` supports comparison with an `Int64` parameter, and `RETURNING Utf8` supports `IN` with a `List<Utf8>`. Comparing `JSON_VALUE` with `RETURNING Bool` to a `Bool` parameter cannot be used for index lookup.
+
+Index lookup supports the integer types `Int8` … `Int64` and `Uint8` … `Uint64`, `Float`, `Double`, `Utf8`, and `Bool` for `PASSING` variables. An equality condition inside JsonPath can also take a `Json` parameter, including an array of values. Index lookup does not support optional parameters.
 
 For more details about types, see [{#T}](../../dev/json-indexes.md#json-value).
 

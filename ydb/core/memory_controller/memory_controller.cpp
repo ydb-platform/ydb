@@ -424,9 +424,6 @@ private:
             SetLimitBounds(consumer, hardLimitBytes);
         }
 
-        // allocatedMemory = otherConsumption + consumersConsumption
-        ui64 otherConsumption = SafeDiff(processMemoryInfo.AllocatedMemory, consumersConsumption);
-
         ui64 pageCacheTargetBytes = DefaultTcMallocPageCacheTargetBytes;
         if (const auto& icb = AppData(ctx)->Icb; HasAllocatorRetentionStats && icb) {
             if (const auto target = icb->TCMallocControls.PageCacheTargetSize.AtomicLoad()) {
@@ -437,6 +434,7 @@ private:
             processMemoryInfo, consumersConsumption, intentBytes, hardLimitBytes,
             hasMemTotalHardLimit, HasAllocatorRetentionStats, pageCacheTargetBytes);
 
+        const ui64 otherConsumption = residentBudget.OtherConsumption;
         // targetConsumersConsumption + otherConsumption + residentBudget.ExternalConsumption = targetUtilizationBytes
         const ui64 targetConsumersConsumption = SafeDiff(
             SafeDiff(targetUtilizationBytes, otherConsumption), residentBudget.ExternalConsumption);
@@ -993,6 +991,9 @@ TResidentBudget GetResidentBudget(
     // Pending buffers can still increase RSS after allocation.
     // Charge their full size against growth headroom even if it overlaps the allocator footprint.
     const ui64 accountedBytes = emptyAllocatorSample ? observedRss : info.AllocatedMemory;
+    // Host accounting excludes the process from external usage, including its non-consumer bytes.
+    const ui64 processBytes = hasMemTotalHardLimit ? accountedBytes : info.AllocatedMemory;
+    budget.OtherConsumption = SafeDiff(processBytes, consumersConsumption);
     const ui64 outstandingBytes =
         Max(intentBytes, SafeDiff(consumersConsumption, accountedBytes));
     const auto getGrowthHeadroom = [&](ui64 limitBytes, ui64 residentBytes) {

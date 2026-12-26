@@ -1381,6 +1381,41 @@ Y_UNIT_TEST(HostBudgetUsesRssWhenAnonRssAndAllocatorStatsAreMissing) {
     UNIT_ASSERT_VALUES_EQUAL(budget(32_MB).MemTableGrowthHeadroom, 318_MB);
 }
 
+Y_UNIT_TEST(HostBudgetChargesProcessRssOutsideConsumers) {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetTargetUtilizationBytes(500_MB);
+    config.SetSharedCacheMinBytes(0);
+    config.SetSharedCacheMaxBytes(512_MB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(0);
+    TControllerFixture fixture(config, false);
+    const auto actor = fixture.Runtime.AllocateEdgeActor();
+    auto cache = fixture.Register(actor, EMemoryConsumerKind::SharedCache);
+    cache->SetReport({ .Used = 300_MB, .Demand = 500_MB, .Reclaimable = 300_MB });
+    auto& memory = fixture.Provider->ProcessMemoryInfo;
+    memory.MemTotal = 1000_MB;
+    memory.MemAvailable = 200_MB;
+    memory.Rss = 700_MB;
+    const auto tick = [&] {
+        fixture.Runtime.Send(
+            new IEventHandle(fixture.MemoryController, actor, new TEvents::TEvWakeup()));
+        return fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(actor)->Get()->LimitBytes;
+    };
+    UNIT_ASSERT_VALUES_EQUAL(tick(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/AllocatedMemory"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ExternalConsumption"), 100_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/OtherConsumption"), 400_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/TargetConsumersConsumption"), 0);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 0);
+
+    memory.MemAvailable = 600_MB;
+    memory.AnonRss = 350_MB;
+    UNIT_ASSERT_VALUES_EQUAL(tick(), 400_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ExternalConsumption"), 50_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/OtherConsumption"), 50_MB);
+    UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), 100_MB);
+}
+
 Y_UNIT_TEST(AllocatorPressureHostBudgetUsesAllocatorFootprintWhenRssIsMissing) {
     TProcessMemoryInfo memory{};
     memory.AllocatedMemory = 7_GB;

@@ -513,6 +513,7 @@ public:
     bool LocalIndexMigrationStarted = false;
     TActorId LocalIndexMigratorId;
     TActorId IndexShadowDataRepairerId;
+    TActorId OrphanedIndexesDropperId;
 
     TSet<TPathId> CleanDroppedPathsCandidates;
     TSet<TPathId> CleanDroppedSubDomainsCandidates;
@@ -1162,6 +1163,7 @@ public:
         TVector<TPathId> CdcStreamScans;
         TVector<TPathId> TablesToClean;
         TVector<TPathId> TablesWithShadowData;
+        TVector<TPathId> TablesWithOrphanedIndexes;
         TDeque<TPathId> BlockStoreVolumesToClean;
         TVector<TPathId> RestoreTablesToUnmark;
         TVector<ui64> IncrementalBackupIds;
@@ -1174,8 +1176,13 @@ public:
     void CollectSysViewUpdates(const TActorContext& ctx);
 
     void CollectLocalIndexMigrations(const TActorContext& ctx);
+    // Invalid index without impl tables: a prefix Bloom index whose prefix cannot be identified
+    bool IsUnresolvedLocalIndex(const TPathId& pathId) const;
 
     void StartIndexShadowDataRepair(const TActorContext& ctx, TVector<TPathId>&& paths);
+
+    void StartOrphanedIndexesDrop(const TActorContext& ctx, TVector<TPathId>&& tables);
+    void CleanDroppedTable(const TPathId& tableId, const TActorContext& ctx);
 
     void ActivateAfterInitialization(const TActorContext& ctx, TActivationOpts&& opts);
 

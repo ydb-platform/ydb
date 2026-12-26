@@ -561,6 +561,10 @@ TVector<ISubOperation::TPtr> CreateDropBackupCollectionCascade(TOperationId next
             if (!CreateDropTable(nextId, tableDropTx, context, result)) {
                 return result;
             }
+            // PersistRemoveTable erases index metadata of children, so drop them in the same operation
+            if (auto reject = CascadeDropTableChildren(result, nextId, tablePath)) {
+                return {reject};
+            }
         }
     }
 

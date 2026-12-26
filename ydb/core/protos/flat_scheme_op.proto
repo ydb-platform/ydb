@@ -54,6 +54,7 @@ message TDrop {
     optional EDropWaitPolicy WaitPolicy = 2;
     optional uint64 Id = 3;
     optional NKikimrReplication.ESourceCleanupPolicy ReplicationSourceCleanup = 4 [default = SOURCE_CLEANUP_POLICY_DROP];
+    optional NKikimrProto.TPathID PathId = 5; // full path id, internal operations only
 }
 
 enum EColumnCodec {

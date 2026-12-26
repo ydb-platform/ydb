@@ -19,7 +19,7 @@
 #include <ydb/library/actors/http/http.h>
 #include <ydb/library/services/services.pb.h>
 #include <ydb/library/yql/dq/actors/compute/dq_checkpoints_states.h>
-#include <ydb/library/yql/providers/common/http_gateway/yql_http_default_retry_policy.h>
+#include <ydb/library/yql/providers/s3/actors_factory/yql_s3_actors_factory.h>
 #include <ydb/library/yql/providers/s3/common/util.h>
 #include <ydb/library/yql/providers/s3/compressors/factory.h>
 #include <ydb/library/yql/providers/s3/credentials/credentials.h>
@@ -138,6 +138,7 @@ class TS3FileWriteActor : public TActorBootstrapped<TS3FileWriteActor> {
     friend class TS3WriteActor;
 
 public:
+<<<<<<< HEAD
     TS3FileWriteActor(
         const TTxId& txId,
         IHTTPGateway::TPtr gateway,
@@ -148,10 +149,14 @@ public:
         const IHTTPGateway::TRetryPolicy::TPtr& retryPolicy,
         bool dirtyWrite,
         const TString& token)
+=======
+    TS3FileWriteActor(const TTxId& txId, IHTTPGateway::TPtr gateway, TS3Credentials crdentials, const TString& key, const TString& url,
+        const std::string_view& compression, const TS3WriteRetryPolicies& retryPolicies, bool dirtyWrite, const TString& token)
+>>>>>>> 5494db258b3 (Fix S3 upload retries after connection resets (#60550))
         : TxId(txId)
         , Gateway(std::move(gateway))
         , Credentials(std::move(crdentials))
-        , RetryPolicy(retryPolicy)
+        , RetryPolicies(retryPolicies)
         , ActorSystem(TActivationContext::ActorSystem())
         , Key(key)
         , Url(url)
@@ -184,6 +189,7 @@ public:
                 IHTTPGateway::MakeYcHeaders(RequestId, authInfo.GetToken(), {}, authInfo.GetAwsUserPwd(), authInfo.GetAwsSigV4()),
                 Parts->Pop(),
                 std::bind(&TS3FileWriteActor::OnUploadFinish, ActorSystem, SelfId(), ParentId, Key, Url, RequestId, size, std::placeholders::_1),
+<<<<<<< HEAD
                 true,
                 RetryPolicy);
         } else {
@@ -194,6 +200,15 @@ public:
                 std::bind(&TS3FileWriteActor::OnUploadsCreated, ActorSystem, SelfId(), ParentId, Url, RequestId, std::placeholders::_1),
                 false,
                 RetryPolicy);
+=======
+                true, RetryPolicies.DataUpload);
+        } else {
+            Become(&TS3FileWriteActor::StateFuncWrapper<&TS3FileWriteActor::MultipartInitialStateFunc>);
+            Gateway->Upload(Url + "?uploads",
+                IHTTPGateway::MakeYcHeaders(RequestId, authInfo.GetToken(), {}, authInfo.GetAwsUserPwd(), authInfo.GetAwsSigV4()), "",
+                std::bind(&TS3FileWriteActor::OnUploadsCreated, ActorSystem, SelfId(), ParentId, Url, RequestId, std::placeholders::_1), false,
+                RetryPolicies.Default);
+>>>>>>> 5494db258b3 (Fix S3 upload retries after connection resets (#60550))
         }
     }
 
@@ -398,10 +413,15 @@ private:
             auto authInfo = Credentials.GetAuthInfo();
             Gateway->Upload(Url + "?partNumber=" + std::to_string(index + 1) + "&uploadId=" + UploadId,
                 IHTTPGateway::MakeYcHeaders(RequestId, authInfo.GetToken(), {}, authInfo.GetAwsUserPwd(), authInfo.GetAwsSigV4()),
+<<<<<<< HEAD
                 std::move(part),
                 std::bind(&TS3FileWriteActor::OnPartUploadFinish, ActorSystem, SelfId(), ParentId, size, index, Url, RequestId, std::placeholders::_1),
                 true,
                 RetryPolicy);
+=======
+                std::move(part), std::bind(&TS3FileWriteActor::OnPartUploadFinish, ActorSystem, SelfId(), ParentId, size, index, Url, RequestId,
+                                     std::placeholders::_1), true, RetryPolicies.DataUpload);
+>>>>>>> 5494db258b3 (Fix S3 upload retries after connection resets (#60550))
         }
     }
 
@@ -424,12 +444,19 @@ private:
             xml << "<Part><PartNumber>" << ++i << "</PartNumber><ETag>" << tag << "</ETag></Part>" << Endl;
         xml << "</CompleteMultipartUpload>" << Endl;
         auto authInfo = Credentials.GetAuthInfo();
+        // A lost completion response is ambiguous; NoSuchUpload on replay does
+        // not distinguish a completed upload from an aborted one.
         Gateway->Upload(Url + "?uploadId=" + UploadId,
             IHTTPGateway::MakeYcHeaders(RequestId, authInfo.GetToken(), "application/xml", authInfo.GetAwsUserPwd(), authInfo.GetAwsSigV4()),
+<<<<<<< HEAD
             xml,
             std::bind(&TS3FileWriteActor::OnMultipartUploadFinish, ActorSystem, SelfId(), ParentId, Key, Url, RequestId, SentSize, std::placeholders::_1),
             false,
             RetryPolicy);
+=======
+            xml, std::bind(&TS3FileWriteActor::OnMultipartUploadFinish, ActorSystem, SelfId(), ParentId, Key, Url, RequestId, SentSize,
+                     std::placeholders::_1), false, RetryPolicies.Default);
+>>>>>>> 5494db258b3 (Fix S3 upload retries after connection resets (#60550))
     }
 
     void SafeAbortMultipartUpload() {
@@ -451,7 +478,11 @@ private:
         Gateway->Delete(Url + "?uploadId=" + UploadId,
             IHTTPGateway::MakeYcHeaders(RequestId, authInfo.GetToken(), "application/xml", authInfo.GetAwsUserPwd(), authInfo.GetAwsSigV4()),
             std::bind(&TS3FileWriteActor::OnMultipartUploadAbort, ActorSystem, SelfId(), TxId, RequestId, std::placeholders::_1),
+<<<<<<< HEAD
             RetryPolicy);
+=======
+            RetryPolicies.Default);
+>>>>>>> 5494db258b3 (Fix S3 upload retries after connection resets (#60550))
         UploadId.clear();
     }
 
@@ -467,7 +498,7 @@ private:
     const TTxId TxId;
     const IHTTPGateway::TPtr Gateway;
     const TS3Credentials Credentials;
-    const IHTTPGateway::TRetryPolicy::TPtr RetryPolicy;
+    const TS3WriteRetryPolicies RetryPolicies;
 
     TActorSystem* const ActorSystem;
     TActorId ParentId;
@@ -502,7 +533,7 @@ public:
         TString Token;
         IRandomProvider* RandomProvider;
         IDqComputeActorAsyncOutput::ICallbacks* Callbacks;
-        IHTTPGateway::TRetryPolicy::TPtr RetryPolicy;
+        TS3WriteRetryPolicies RetryPolicies;
 
         TCollectStatsLevel StatsLevel;
         size_t MemoryLimit;
@@ -522,7 +553,7 @@ public:
         , Credentials(params.Credentials)
         , Token(params.Token)
         , Callbacks(params.Callbacks)
-        , RetryPolicy(params.RetryPolicy)
+        , RetryPolicies(params.RetryPolicies)
         , MemoryLimit(params.MemoryLimit)
         , Compression(params.Compression)
         , Multipart(params.Multipart)
@@ -552,11 +583,16 @@ protected:
     void AddData(const TString& key, TString&& data) {
         const auto [keyIt, insertedNew] = FileWriteActors.emplace(key, std::vector<TS3FileWriteActor*>());
         if (insertedNew || keyIt->second.empty() || keyIt->second.back()->IsFinishing()) {
+<<<<<<< HEAD
             auto fileWriteActor = std::make_unique<TS3FileWriteActor>(
                 TxId, Gateway, Credentials, key,
                 NS3Util::UrlEscapeRet(Url + Path + key + MakeOutputName() + Extension),
                 Compression, RetryPolicy, DirtyWrite, Token
             );
+=======
+            auto fileWriteActor = std::make_unique<TS3FileWriteActor>(TxId, Gateway, Credentials, key,
+                NS3Util::UrlEscapeRet(Url + Path + key + MakeOutputName() + Extension), Compression, RetryPolicies, DirtyWrite, Token);
+>>>>>>> 5494db258b3 (Fix S3 upload retries after connection resets (#60550))
             keyIt->second.emplace_back(fileWriteActor.get());
             RegisterWithSameMailbox(fileWriteActor.release());
         }
@@ -777,7 +813,7 @@ protected:
     const TS3Credentials Credentials;
     const TString Token;
     IDqComputeActorAsyncOutput::ICallbacks* const Callbacks;
-    const IHTTPGateway::TRetryPolicy::TPtr RetryPolicy;
+    const TS3WriteRetryPolicies RetryPolicies;
 
     const size_t MemoryLimit;
     const TString Compression;
@@ -987,6 +1023,7 @@ private:
 
 } // anonymous namespace
 
+<<<<<<< HEAD
 std::pair<IDqComputeActorAsyncOutput*, IActor*> CreateS3WriteActor(
     const NKikimr::NMiniKQL::TTypeEnvironment& typeEnv,
     const NKikimr::NMiniKQL::IFunctionRegistry& functionRegistry,
@@ -1001,6 +1038,13 @@ std::pair<IDqComputeActorAsyncOutput*, IActor*> CreateS3WriteActor(
     IDqComputeActorAsyncOutput::ICallbacks* callbacks,
     IStructuredTokenCredentialsFactory::TPtr credentialsFactory,
     const IHTTPGateway::TRetryPolicy::TPtr& retryPolicy)
+=======
+std::pair<IDqComputeActorAsyncOutput*, IActor*> CreateS3WriteActor(const NKikimr::NMiniKQL::TTypeEnvironment& typeEnv,
+    const NKikimr::NMiniKQL::IFunctionRegistry& functionRegistry, IRandomProvider* randomProvider, IHTTPGateway::TPtr gateway,
+    NS3::TSink&& params, ui64 outputIndex, TCollectStatsLevel statsLevel, const TTxId& txId, const TString& prefix,
+    const THashMap<TString, TString>& secureParams, IDqComputeActorAsyncOutput::ICallbacks* callbacks,
+    IStructuredTokenCredentialsFactory::TPtr credentialsFactory, const TS3WriteRetryPolicies& retryPolicies)
+>>>>>>> 5494db258b3 (Fix S3 upload retries after connection resets (#60550))
 {
     const auto token = secureParams.Value(params.GetToken(), TString{});
     const TS3WriteActorBase::TParams s3Params = {
@@ -1015,7 +1059,7 @@ std::pair<IDqComputeActorAsyncOutput*, IActor*> CreateS3WriteActor(
         .Token = token,
         .RandomProvider = randomProvider,
         .Callbacks = callbacks,
-        .RetryPolicy = retryPolicy,
+        .RetryPolicies = retryPolicies,
         .StatsLevel = statsLevel,
         .MemoryLimit = params.HasMemoryLimit() ? params.GetMemoryLimit() : 1_GB,
         .Compression = params.GetCompression(),

@@ -16,6 +16,7 @@ class TS3GatewayConfig;
 
 namespace NDq {
 
+<<<<<<< HEAD
     struct TS3ReadActorFactoryConfig {
         ui64 RowsInBatch = 1000;
         ui64 MaxInflight = 20;
@@ -27,6 +28,26 @@ namespace NDq {
         bool BatchedRowGroupDecode = true;
         ui64 BatchDecodeTargetBytes = 16_MB;
     };
+=======
+struct TS3WriteRetryPolicies {
+    // Used for multipart initiation, completion and abort. Completion must not retry rewind failures.
+    IHTTPGateway::TRetryPolicy::TPtr Default;
+    // Used for PutObject and UploadPart, whose saved body can be replayed.
+    IHTTPGateway::TRetryPolicy::TPtr DataUpload;
+};
+
+struct TS3ReadActorFactoryConfig {
+    ui64 RowsInBatch = 1000;
+    ui64 MaxInflight = 20;
+    ui64 DataInflight = 200_MB;
+    ui64 FileSizeLimit = 100_GB;
+    ui64 BlockFileSizeLimit = 50_GB;
+    std::unordered_map<std::string, ui64> FormatSizeLimits;
+    bool EnableScheduling = false;
+    bool BatchedRowGroupDecode = true;
+    ui64 BatchDecodeTargetBytes = 16_MB;
+};
+>>>>>>> 5494db258b3 (Fix S3 upload retries after connection resets (#60550))
 
     class IS3ActorsFactory {
     public:
@@ -49,6 +70,7 @@ namespace NDq {
             IHTTPGateway::TPtr gateway,
             const IHTTPGateway::TRetryPolicy::TPtr& retryPolicy) = 0;
 
+<<<<<<< HEAD
         virtual void RegisterS3ReadActorFactory(
             TDqAsyncIoFactory& factory,
             IStructuredTokenCredentialsFactory::TPtr credentialsFactory,
@@ -59,6 +81,10 @@ namespace NDq {
             bool allowLocalFiles = false,
             ::NMonitoring::TDynamicCounterPtr cpuCounters = nullptr) = 0;
     };
+=======
+    virtual void RegisterS3WriteActorFactory(TDqAsyncIoFactory& factory, IStructuredTokenCredentialsFactory::TPtr credentialsFactory,
+        IHTTPGateway::TPtr gateway, const TS3WriteRetryPolicies& retryPolicies) = 0;
+>>>>>>> 5494db258b3 (Fix S3 upload retries after connection resets (#60550))
 
     std::shared_ptr<IS3ActorsFactory> CreateDefaultS3ActorsFactory();
 

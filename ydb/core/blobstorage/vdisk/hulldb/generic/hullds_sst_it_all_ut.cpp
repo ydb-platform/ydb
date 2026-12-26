@@ -221,7 +221,7 @@ namespace NKikimr {
             TLogoBlobSstPtr ptr(new TLogoBlobSst(ctxs.GetVCtx()));
             ptr->LoadLinearIndex(index);
 
-            const auto& indexHigh = ptr->IndexHigh;
+            const auto& indexHigh = ptr->GetSplit()->IndexHigh;
             auto high = indexHigh.begin();
 
             using TLogoBlobIdHigh = TRecIndex<TKeyLogoBlob, TMemRecLogoBlob>::TLogoBlobIdHigh;
@@ -237,7 +237,7 @@ namespace NKikimr {
             ++high;
             UNIT_ASSERT(high == indexHigh.end());
 
-            const auto& indexLow = ptr->IndexLow;
+            const auto& indexLow = ptr->GetSplit()->IndexLow;
             auto low = indexLow.begin();
 
             using TLogoBlobIdLow = TRecIndex<TKeyLogoBlob, TMemRecLogoBlob>::TLogoBlobIdLow;
@@ -259,6 +259,84 @@ namespace NKikimr {
 
             for (auto i = index.begin(), c = checkIndex.begin(); i != index.end(); ++i, ++c) {
                 UNIT_ASSERT(i->GetKey() == c->GetKey());
+            }
+        }
+
+        // The same records through the split index and through the packed form, as SstIndexFormPolicy selects them
+        Y_UNIT_TEST(TestSstIndexFormPolicy) {
+            const TVector<TLogoBlobID> ids = {
+                TLogoBlobID(10, 0, 0, 0, 1, 0),
+                TLogoBlobID(10, 0, 10, 0, 2, 0),
+                TLogoBlobID(20, 0, 0, 0, 3, 0),
+                TLogoBlobID(20, 0, 10, 0, 4, 0),
+                TLogoBlobID(20, 0, 300, 0, 5, 0, 1),
+                TLogoBlobID(20, 0, 300, 0, 5, 0, 2),
+                TLogoBlobID(20, 1, 0, 0, 6, 0),
+                TLogoBlobID(20, 0xFFFFFFFF, 0xFFFFFFFF, 0, 7, 0xFFFFFF, 3),
+                TLogoBlobID(20, 0, 0, 1, 8, 0),
+                TLogoBlobID(Max<ui64>(), Max<ui32>(), Max<ui32>(), TLogoBlobID::MaxChannel,
+                        TLogoBlobID::MaxBlobSize, TLogoBlobID::MaxCookie, TLogoBlobID::MaxPartId),
+            };
+
+            for (const auto policy : {ESstIndexFormPolicy::Split, ESstIndexFormPolicy::Packed}) {
+                TTestContexts ctxs;
+                ctxs.GetVCtx()->SstIndexFormPolicy = policy;
+                TTrackableVector<TLogoBlobSst::TRec> index(TMemoryConsumer(ctxs.GetVCtx()->SstIndex));
+                for (ui32 i = 0; i < ids.size(); ++i) {
+                    TMemRecLogoBlob memRec(TIngress(0x0123456789ABCDEFull + i));
+                    memRec.SetDiskBlob(TDiskPart(i + 1, i * 10, i * 100));
+                    index.emplace_back(TKeyLogoBlob(ids[i]), memRec);
+                }
+
+                TLogoBlobSstPtr ptr(new TLogoBlobSst(ctxs.GetVCtx()));
+                ptr->LoadLinearIndex(index);
+
+                const bool packed = policy == ESstIndexFormPolicy::Packed;
+                UNIT_ASSERT_VALUES_EQUAL(ptr->GetPacked() != nullptr, packed);
+                UNIT_ASSERT_VALUES_EQUAL(ptr->GetSplit() == nullptr, packed);
+                UNIT_ASSERT(ptr->IsLoaded());
+                UNIT_ASSERT_VALUES_EQUAL(ptr->Elements(), ids.size());
+                UNIT_ASSERT_VALUES_EQUAL(ptr->FirstKey().LogoBlobID(), ids.front());
+                UNIT_ASSERT_VALUES_EQUAL(ptr->LastKey().LogoBlobID(), ids.back());
+
+                TMemIterator it(ptr.Get());
+                it.SeekToFirst();
+                for (ui32 i = 0; i < ids.size(); ++i) {
+                    UNIT_ASSERT(it.Valid());
+                    UNIT_ASSERT_VALUES_EQUAL(it.GetCurKey().LogoBlobID(), ids[i]);
+                    UNIT_ASSERT_VALUES_EQUAL(it.GetMemRec().GetIngress().Raw(), index[i].GetMemRec().GetIngress().Raw());
+                    UNIT_ASSERT_EQUAL(it.GetSstPtr(), ptr.Get());
+                    it.Next();
+                }
+                UNIT_ASSERT(!it.Valid());
+
+                it.SeekToLast();
+                for (auto id = ids.rbegin(); id != ids.rend(); ++id) {
+                    UNIT_ASSERT(it.Valid());
+                    UNIT_ASSERT_VALUES_EQUAL(it.GetCurKey().LogoBlobID(), *id);
+                    it.Prev();
+                }
+
+                for (const TLogoBlobID& id : ids) {
+                    it.Seek(TKeyLogoBlob(id));
+                    UNIT_ASSERT(it.Valid());
+                    UNIT_ASSERT_VALUES_EQUAL(it.GetCurKey().LogoBlobID(), id);
+                }
+
+                // a seek between keys lands on the next key
+                it.Seek(TKeyLogoBlob(TLogoBlobID(20, 0, 301, 0, 0, 0)));
+                UNIT_ASSERT_VALUES_EQUAL(it.GetCurKey().LogoBlobID(), ids[6]);
+                it.Seek(TKeyLogoBlob(TLogoBlobID(15, 0, 0, 0, 0, 0)));
+                UNIT_ASSERT_VALUES_EQUAL(it.GetCurKey().LogoBlobID(), ids[2]);
+                it.Seek(TKeyLogoBlob(TLogoBlobID(5, 0, 0, 0, 0, 0)));
+                UNIT_ASSERT_VALUES_EQUAL(it.GetCurKey().LogoBlobID(), ids[0]);
+
+                TTrackableVector<TLogoBlobSst::TRec> checkIndex(TMemoryConsumer(ctxs.GetVCtx()->SstIndex));
+                ptr->SaveLinearIndex(&checkIndex);
+                UNIT_ASSERT_VALUES_EQUAL(checkIndex.size(), index.size());
+                for (size_t i = 0; i < index.size(); ++i) {
+                    UNIT_ASSERT_EQUAL(memcmp(&index[i], &checkIndex[i], sizeof(TLogoBlobSst::TRec)), 0);
+                }
             }
         }
     } // TBlobStorageHullSstIt

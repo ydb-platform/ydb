@@ -312,6 +312,44 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         }
     }
 
+    Y_UNIT_TEST(InvalidHeaderConsumesEverySelectedKeyResponse) {
+        for (const ui32 badIndex : { 0, 1 }) {
+            for (const ui32 failure : { 0, 1, 2, 3 }) {
+                TFixture fixture;
+                const std::vector payloads{ fixture.AddKey(R"("x")", 3), fixture.AddKey(R"("y")", 3) };
+                auto restore = fixture.Restore();
+                UNIT_ASSERT(restore.InitMetadataReader().IsSuccess());
+                auto action = std::make_shared<TTestReadingAction>();
+                restore.InitHeaderReading(action, { Parse("$.x"), Parse("$.y") });
+                CheckRanges(action, { fixture.Range(payloads[0].Offset, 4), fixture.Range(payloads[1].Offset, 4) });
+                const bool protoStage = failure >= 2;
+                if (protoStage) {
+                    auto prefixes = fixture.Reply(action);
+                    action = std::make_shared<TTestReadingAction>();
+                    UNIT_ASSERT(restore.ReadPayloadHeaders(action, "test", prefixes).IsSuccess());
+                    UNIT_ASSERT(prefixes.IsEmpty());
+                    CheckRanges(action, { fixture.Range(payloads[0].Offset + 4, payloads[0].HeaderSize),
+                                            fixture.Range(payloads[1].Offset + 4, payloads[1].HeaderSize) });
+                }
+                auto response = fixture.Reply(action);
+                const auto& badPayload = payloads[badIndex];
+                const auto badRange = fixture.Range(badPayload.Offset + (protoStage ? 4 : 0), protoStage ? badPayload.HeaderSize : 4);
+                auto damaged = response.ExtractVerified("test", badRange);
+                if (failure % 2) {
+                    damaged.resize(damaged.size() - 1);
+                } else {
+                    damaged = TString(damaged.size(), '\xff');
+                }
+                response.Add("test", badRange, std::move(damaged));
+                auto next = std::make_shared<TTestReadingAction>();
+                UNIT_ASSERT(restore.ReadPayloadHeaders(next, "test", response).IsFail());
+                UNIT_ASSERT(response.IsEmpty());
+                UNIT_ASSERT(restore.GetChunks().empty());
+                UNIT_ASSERT(!restore.GetOthersReadData());
+            }
+        }
+    }
+
     Y_UNIT_TEST(PlanningFilterReplansWithoutChangingOriginalRows) {
         TFixture fixture;
         const auto ancestor = fixture.AddKey(R"("a")", 3);

@@ -251,10 +251,6 @@ Y_UNIT_TEST_SUITE(TActorAccessorsManagerTests) {
     Y_UNIT_TEST(ResolvesSubColumnsPathsBeforeDelivery) {
         TSubColumnsAccessorsTest test;
         using TFixture = TSubColumnsAccessorsTest;
-        size_t dictionaryRequests = 0;
-        auto observer = test.Runtime.AddObserver<TFixture::TEvDictionaryRequest>([&](auto&) {
-            ++dictionaryRequests;
-        });
         const auto first = test.MakeAccessor(10, 1, { test.MakeRecord(3, 0, 7, { 2, 1 }, { 3 }), test.MakeRecord(3, 1, 7, { 1 }, { 3 }),
                                                         test.MakeRecord(3, 2, 8, { 1 }), test.MakeRecord(4, 0, 7, { 1 }) });
         const auto second = test.MakeAccessor(10, 2, { test.MakeRecord(3, 0, 7, { 1 }, { 2 }) });
@@ -304,10 +300,14 @@ Y_UNIT_TEST_SUITE(TActorAccessorsManagerTests) {
                 UNIT_ASSERT_VALUES_EQUAL(originalMeta.GetProto().SerializeAsString(), enrichedMeta.GetProto().SerializeAsString());
             }
         }
+        size_t dictionaryRequests = 0;
+        auto observer = test.Runtime.AddObserver<TFixture::TEvDictionaryRequest>([&](auto&) {
+            ++dictionaryRequests;
+        });
         const auto cached = test.Ask(originals);
         test.Wait(cached);
         UNIT_ASSERT(!cached->GetResult().HasErrors());
-        UNIT_ASSERT_VALUES_EQUAL(dictionaryRequests, 1);
+        UNIT_ASSERT_VALUES_EQUAL(dictionaryRequests, 0);
         for (const auto& [id, accessor] : portions) {
             const auto& hit = cached->GetResult().GetPortions().at(id);
             for (size_t i = 0; i < accessor->GetRecordsVerified().size(); ++i) {

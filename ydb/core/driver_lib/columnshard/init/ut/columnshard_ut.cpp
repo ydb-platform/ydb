@@ -49,8 +49,10 @@ Y_UNIT_TEST_SUITE(TColumnShardInitializerTest) {
         initializers.RegisterTablets(&local, &fixture.AppData);
 
         UNIT_ASSERT_VALUES_EQUAL(local.TabletClassInfo.size(), 2);
-        const auto& columnShard = local.TabletClassInfo.at(TTabletTypes::ColumnShard).SetupInfo;
-        UNIT_ASSERT(columnShard);
+        const auto& columnShard = local.TabletClassInfo.at(TTabletTypes::ColumnShard);
+        UNIT_ASSERT(columnShard.SetupInfo);
+        UNIT_ASSERT(!columnShard.MaxCount.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(columnShard.Priority, 0);
         UNIT_ASSERT_VALUES_EQUAL(local.TabletClassInfo.at(TTabletTypes::DataShard).Priority, 42);
     }
 

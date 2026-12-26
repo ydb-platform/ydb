@@ -355,14 +355,18 @@ private:
                 conf.GetSrcConnectionParams().GetStaticCredentials().HasUser();
         };
 
-        if (desc.GetConfig().GetSchemaSync().GetEnabled() && newConf.HasSrcConnectionParams()) {
+        const bool schemaSync = desc.GetConfig().GetSchemaSync().GetEnabled();
+        // The phase is unknown here, and an export id from the old source must never reach a new one.
+        const bool autoImport = desc.GetConfig().GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_AUTO_IMPORT;
+        if ((schemaSync || autoImport) && newConf.HasSrcConnectionParams()) {
             const auto& oldParams = desc.GetConfig().GetSrcConnectionParams();
             const auto& newParams = newConf.GetSrcConnectionParams();
             if ((newParams.HasEndpoint() && newParams.GetEndpoint() != oldParams.GetEndpoint())
                 || (newParams.HasDatabase() && newParams.GetDatabase() != oldParams.GetDatabase()))
             {
-                result.SetError(NKikimrScheme::StatusInvalidParameter,
-                    "Cannot change the source endpoint or database of a replication with schema sync");
+                result.SetError(NKikimrScheme::StatusInvalidParameter, schemaSync
+                    ? "Cannot change the source endpoint or database of a replication with schema sync"
+                    : "Cannot change the source endpoint or database of a replication with BOOTSTRAP = 'AUTO_IMPORT'");
                 return false;
             }
         }
@@ -472,6 +476,15 @@ public:
             return result;
         }
 
+        // Only the controller's hand-over ends the bootstrap: a user STANDBY or DONE would skip the import.
+        const bool handOver = op.HasState() && replication->Description.GetBootstrapPending();
+        if (handOver && (!Transaction.GetInternal() || !op.GetState().HasStandBy())) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "Cannot change the state of a replication with BOOTSTRAP = 'AUTO_IMPORT' until its snapshot is imported:"
+                " it switches to STANDBY by itself");
+            return result;
+        }
+
         // Only the controller reports its fallback to the fixed set of targets, in any state.
         const bool schemaSyncFallback = op.HasConfig() && op.GetConfig().HasSchemaSync();
         if (schemaSyncFallback && !IsSchemaSyncFallback(op)) {
@@ -491,6 +504,9 @@ public:
 
         if (op.HasState()) {
             alterData->Description.MutableState()->CopyFrom(op.GetState());
+        }
+        if (handOver) {
+            alterData->Description.ClearBootstrapPending();
         }
 
         if (schemaSyncFallback && alterData->Description.GetConfig().HasSchemaSync()) {

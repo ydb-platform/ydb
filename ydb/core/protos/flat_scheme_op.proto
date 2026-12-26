@@ -2088,6 +2088,8 @@ message TReplicationDescription {
     }
 
     optional TAlterTransfer AlterTransfer = 10;
+    // AUTO_IMPORT: set at CREATE, cleared by the controller's own hand-over to STANDBY.
+    optional bool BootstrapPending = 11;
 }
 
 message TBlobDepotDescription {

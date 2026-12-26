@@ -113,6 +113,9 @@ def build_commit(state: ClusterState, due: Due) -> typing.Optional[ClusterState]
         new = (model.derive(state, updates={due.pile: Stored.INACTIVE}) if due.kind == REMOVE
                else model.derive_metadata(state))
         new.pending_pile_operation = None
+        # Snapshots persisted before operation tracking have no ID to acknowledge.
+        if "operation_id" in op:
+            new.completed_pile_operations[op["pile_name"]] = str(op["operation_id"])
         if due.kind == REMOVE:
             new.sync.pop(due.pile, None)
         return new

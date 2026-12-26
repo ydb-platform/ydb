@@ -428,7 +428,11 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
         bool hasChanges = insIt.second;
 
         if (insIt.second == false) { // already known
-            Y_ABORT_UNLESS(insIt.first->second.FollowerSys == follower);
+            if (followerInfo.FollowerSys != follower) {
+                // A guardian is bound to one follower. Keep the original registration
+                // and its node index intact, and do not acknowledge the conflict.
+                return;
+            }
 
             hasChanges =
                 (followerInfo.FollowerId != followerId)

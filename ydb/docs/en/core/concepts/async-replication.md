@@ -70,7 +70,7 @@ The user account that is used to connect to the source database must have the fo
 
 Replica objects are created or attached using the account that created the asynchronous replication instance.
 
-When replica objects are created automatically (`INITIAL_SCAN = TRUE`), access rights are not copied from the source to the target. When initial synchronization uses backup and restore, access rights and table ownership may be restored from the backup, depending on its contents and the import settings. For more information about access rights, see the [reference](../security/short-access-control-notation.md#access-rights).
+When replica objects are created automatically (`INITIAL_SCAN = TRUE`), access rights are not copied from the source to the target. When initial synchronization uses backup and restore, access rights may be restored from the backup, depending on its contents and the import settings. For more information about access rights, see the [reference](../security/short-access-control-notation.md#access-rights).
 
 {% endnote %}
 
@@ -90,9 +90,9 @@ You can get the progress of the initial table scan from the [description](../ref
 
 With `INITIAL_SCAN = FALSE`, the initial data is transferred using server-side [backup to S3](../database-management/export-import/export-s3.md) and [restore from S3](../database-management/export-import/import-s3.md) operations. This method uses the backup mechanism to transfer large datasets.
 
-Replication is created in the `PAUSED` state and prepares changefeeds without an initial scan. After all changefeeds are ready, the user creates a backup of the source tables and restores them on the target. Changes on the source accumulate in the changefeeds during the transfer. Replication creates empty target tables in the `WAITING_IMPORT` state for the import. The target starts applying changes only after the import and the switch to `STANDBY`.
+Replication is created in the `PAUSED` state and prepares changefeeds without an initial scan. After all changefeeds are ready, the user creates a backup of the source tables and restores them on the target. Changes on the source accumulate in the changefeeds during the transfer. The target tables are not attached to replication at this stage.
 
-After the restore is complete, the user switches replication to `STANDBY` using [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md). The target checks the restored table schemas, attaches the tables as replica objects, and starts applying accumulated changes. Attached tables remain read-only.
+After the restore is complete, the user switches replication to `STANDBY` using [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md). The target checks the restored table schemas, attaches the tables as replica objects, and starts applying accumulated changes. Attached tables become read-only.
 
 To ensure data completeness, changefeeds must be ready before the backup is created, and accumulated records must remain available until their processing is acknowledged. The availability period is set with the [AVAILABILITY_PERIOD](#availability-period) parameter. For the procedure and checks, see the [guide to initial synchronization using backup and restore](../database-management/async-replication/initial-sync.md).
 
@@ -107,7 +107,7 @@ Both methods require reading the source data and writing it to the target. Their
 | Network transfer | Initial data is transferred from the source changefeeds to the target | Data is transferred from the source to S3 and then from S3 to the target; export compression can reduce the transfer volume |
 | Setup and operation | Synchronization starts automatically when replication is created | Requires S3 storage, separate backup and restore operations, checking their completion, and starting replication |
 
-For recommendations based on data volume, see [Choosing an initial synchronization method](../recipes/async-replication/index.md#initial-sync).
+Learn more about [choosing an initial synchronization method](../recipes/async-replication/index.md#initial-sync).
 
 ### Change Data Replication {#replication-of-changes}
 
@@ -146,35 +146,33 @@ With `'UNLIMITED'`, replication uses an [important consumer](datamodel/topic.md#
 
 <!-- restrictions is linked from the initial synchronization guide.
 replication-scope preserves the original section address and is linked from the migration recipe prerequisites. -->
-## Restrictions {#restrictions} {#replication-scope} {#scope}
+## Restrictions {#restrictions} {#replication-scope}
 
-The set of replicated objects is immutable and is generated when {{ ydb-short-name }} creates an asynchronous replication instance.
+* The set of replicated objects is immutable and is generated when {{ ydb-short-name }} creates an asynchronous replication instance. {#scope}
+* {{ ydb-short-name }} supports the following types of replicated objects:
 
-| Object | What is replicated |
-| --- | --- |
-| [Row-oriented table](datamodel/table.md#row-oriented-tables) | The rows and subsequent changes to them. Each source table has a corresponding replica table at the destination. |
-| Indexes on a row-oriented table | Synchronous secondary indexes (including unique indexes), asynchronous secondary indexes, vector, full-text, and JSON indexes, and local Bloom filters on a primary key prefix. See [index replication details](#replicated-indexes). |
-| [Directory](datamodel/dir.md) | Selecting a directory includes the row-oriented tables already present in it and its subdirectories when the replication instance is created. Tables added later are not included automatically. |
-| [User topic](datamodel/topic.md) | Supported with [row-level consistency](#consistency-levels) (`ROW`). If replication creates the destination topic, all source partitions must be active, have consecutive IDs starting at zero, and have no parent or child partitions. |
-| [Changefeed (CDC)](cdc.md) | A changefeed cannot be selected as an independent source. Changefeed definitions are not created automatically with the destination table. If changefeed definitions have been restored from a backup along with the destination tables, these tables can be connected to replication. Messages from the source changefeeds are not copied in this case. |
-| Column-oriented tables and their stores, empty directories | Row-oriented table replication does not include these objects. Plan their migration separately. |
-| Coordination nodes, secrets, views, external data sources and external tables, transfers, streaming queries, backup collections, resource pools and their classifiers | Row-oriented table replication does not include these objects either. Plan their migration separately. |
+  * [Row-oriented tables](datamodel/table.md#row-oriented-tables), including tables with the following types of indexes:
 
-{% if feature_flags.enable_topic_replication == false %}
-{% include [topic-replication-experimental-warning](../_includes/topic-replication-experimental-warning.md) %}
-{% endif %}
+    * [Synchronous secondary indexes](query_execution/secondary_indexes.md) (`GLOBAL SYNC`), including unique indexes (`GLOBAL UNIQUE`). {#replicated-indexes}
+    * [Asynchronous secondary indexes](query_execution/secondary_indexes.md) (`GLOBAL ASYNC`). By default, the destination creates the index and updates it from changes to the replica rows. If the destination omits the index, the replication instance description reports a warning for the table.
+    * [Vector indexes](../dev/vector-indexes.md) (`vector_kmeans_tree` and `hnsw`).
+    * [Full-text indexes](../dev/fulltext-indexes.md) (`fulltext_plain` and `fulltext_relevance`) and [JSON indexes](../dev/json-indexes.md) (`json`).
+    * [Local Bloom filters](../dev/bloom-skip-indexes.md) (`LOCAL USING bloom_filter`) on a primary key prefix.
 
-Replicas are read-only while replication is running. You cannot change the set of columns in a source table. Changes to the schema, permissions, and ownership after replication starts do not propagate automatically. See [migration prerequisites](../recipes/async-replication/migration.md#prepare).
+    For [initial synchronization through S3](../database-management/async-replication/initial-sync.md), transfer vector, full-text, and JSON indexes together with their data. Replication cannot attach an index of these types if it was rebuilt during import.
 
-### Indexes on replicated tables {#replicated-indexes}
+  * [User topics](datamodel/topic.md) under the following conditions:
 
-- [Synchronous secondary indexes](query_execution/secondary_indexes.md) (`GLOBAL SYNC`), including unique indexes (`GLOBAL UNIQUE`).
-- [Asynchronous secondary indexes](query_execution/secondary_indexes.md) (`GLOBAL ASYNC`). By default, the destination creates the index and updates it from changes to the replica rows. If the destination omits the index, the replication instance description reports a warning for the table.
-- [Vector indexes](../dev/vector-indexes.md) (`vector_kmeans_tree` and `hnsw`).
-- [Full-text indexes](../dev/fulltext-indexes.md) (`fulltext_plain` and `fulltext_relevance`) and [JSON indexes](../dev/json-indexes.md) (`json`).
-- [Local Bloom filters](../dev/bloom-skip-indexes.md) (`LOCAL USING bloom_filter`) on a primary key prefix.
+    * The [consistency level](#consistency-levels) is `ROW`.
+    * When replication creates a new destination topic, all source partitions must be active, have consecutive IDs starting at zero, and have no parent or child partitions.
 
-For [initial synchronization through S3](../database-management/async-replication/initial-sync.md), transfer vector, full-text, and JSON indexes together with their data. Replication cannot attach an index of these types if it was rebuilt during import.
+  * [Directories](datamodel/dir.md). Replication includes all row-oriented tables in the specified directories and their subdirectories at the time the replication instance is created.
+
+* During asynchronous replication, you cannot [add or delete columns](../yql/reference/syntax/alter_table/columns.md) in the source tables.
+* During asynchronous replication, replicas are available only for reading.
+
+* [Changefeeds](cdc.md) are not supported as independent replication source objects and are not created automatically along with tables in the destination. If changefeed definitions have been restored from a backup along with the destination tables, these tables can be connected to replication. Messages from the source changefeeds are not copied in this case.
+* Schema, permission, and owner changes made after replication starts are not transferred automatically. For permissions and owners, see [Initialization](#init).
 
 ## Error Handling During Asynchronous Replication {#error-handling}
 
@@ -185,7 +183,9 @@ Possible errors during asynchronous replication can be grouped into the followin
 
 {% note warning %}
 
-After fixing the cause of a critical error, [resume asynchronous replication](../database-management/async-replication/management.md#replication-overload).
+After fixing the cause of a critical error, you can resume asynchronous replication.
+
+[Error handling](../recipes/async-replication/migration.md#replication-overload).
 
 {% endnote %}
 
@@ -219,7 +219,7 @@ The change commit interval directly affects the barrier emission interval in the
 
 After the replication process is completed, replicas become available both for reading and writing.
 
-Before completing replication, [verify readiness for cutover](../recipes/async-replication/migration.md#readiness).
+[Verifying readiness for cutover](../recipes/async-replication/migration.md#readiness).
 
 {% note info %}
 
@@ -268,6 +268,4 @@ To drop an asynchronous replication instance, use the [DROP ASYNC REPLICATION](.
 
 - [Choosing a migration method](../recipes/async-replication/index.md).
 - [Migration using asynchronous replication](../recipes/async-replication/migration.md).
-- [Start replication with an initial scan](../database-management/async-replication/initial-scan.md).
 - [Initial synchronization using a backup](../database-management/async-replication/initial-sync.md).
-- [Managing replication](../database-management/async-replication/management.md).

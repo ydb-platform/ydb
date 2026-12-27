@@ -2,8 +2,6 @@
 
 {{ ydb-short-name }} ensures data safety during hardware failures through [replication and fault tolerance](topology.md#cluster-config). However, replication does not protect against **logical errors**: an accidental `DROP TABLE`, an erroneous mass `UPDATE`, or `DELETE` will be replicated to all replicas. To protect against such scenarios, **backup** is required — a separate copy of data that can be restored from.
 
-See [Data import and export](../database-management/export-import/index.md) for instructions on exporting and importing data.
-
 ## Full backup {#full-backup}
 
 A full backup is a snapshot of table data at a specific point in time. {{ ydb-short-name }} provides several ways to create full backups, from simple to more functional.

@@ -544,6 +544,8 @@ common:
     to: /concepts/query_execution/federated_query/$1
 
 ru:
+  - from: /concepts/data-import-export(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/index
   - from: /integrations/data-migration/import-jdbc(?:[.]html|[.]md)?/?$
     to: /database-management/data-migration/import-jdbc
   - from: /integrations/data-migration/import-mysql(?:[.]html|[.]md)?/?$
@@ -680,6 +682,8 @@ ru:
     to: /devops/concepts/node-authorization.md
 
 en:
+  - from: /concepts/data-import-export(?:[.]html|[.]md)?/?$
+    to: /database-management/export-import/index
   - from: /integrations/data-migration/import-jdbc(?:[.]html|[.]md)?/?$
     to: /database-management/data-migration/import-jdbc
   - from: /integrations/data-migration/import-mysql(?:[.]html|[.]md)?/?$

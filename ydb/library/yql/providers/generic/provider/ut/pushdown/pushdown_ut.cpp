@@ -1,6 +1,7 @@
 #include <ydb/library/yql/dq/expr_nodes/dq_expr_nodes.h>
 #include <ydb/library/yql/providers/common/db_id_async_resolver/db_async_resolver.h>
 #include <ydb/library/yql/providers/common/pushdown/collection.h>
+#include <ydb/library/yql/providers/common/pushdown/physical_opt.h>
 #include <ydb/library/yql/providers/dq/common/yql_dq_settings.h>
 #include <ydb/library/yql/providers/dq/expr_nodes/dqs_expr_nodes.h>
 #include <ydb/library/yql/providers/generic/expr_nodes/yql_generic_expr_nodes.h>
@@ -555,6 +556,67 @@ Y_UNIT_TEST_SUITE_F(PushdownTest, TPushdownFixture) {
         UNIT_ASSERT_STRINGS_EQUAL(list.collection().column(), "flags");
         UNIT_ASSERT_STRINGS_EQUAL(list.index().column(), "idx");
         UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "(`flags`)[`idx`]");
+    }
+
+    Y_UNIT_TEST(ListHeadPushdown) {
+        const TPosition pos;
+        const TCoArgument row(Ctx.NewArgument(pos, "row"));
+        const auto* listType = Ctx.MakeType<TListExprType>(Ctx.MakeType<TDataExprType>(NUdf::EDataSlot::Bool));
+        const auto flags = Ctx.NewCallable(pos, "Member", { row.Ptr(), Ctx.NewAtom(pos, "flags") });
+        flags->SetTypeAnn(listType);
+        const auto optionalFlags = Ctx.NewCallable(pos, "Member", { row.Ptr(), Ctx.NewAtom(pos, "optional_flags") });
+        optionalFlags->SetTypeAnn(Ctx.MakeType<TOptionalExprType>(listType));
+        const auto arg = Ctx.NewArgument(pos, "x");
+        const auto lambda = Ctx.NewLambda(pos, Ctx.NewArguments(pos, { arg }), Ctx.NewCallable(pos, "Head", { arg }));
+
+        const auto check = [&](const TExprBase& expr, const TString& column) {
+            NPq::TCommonPushdownSettings settings;
+            NPushdown::TPredicateNode predicate(expr);
+            NPushdown::CollectPredicates(Ctx, expr, predicate, row, expr, settings);
+            UNIT_ASSERT(predicate.CanBePushed);
+            NConnector::NApi::TPredicate proto;
+            TStringBuilder error;
+            UNIT_ASSERT_C(SerializeFilterPredicate(Ctx, expr, row, &proto, error), error);
+            const auto& lookup = proto.bool_expression().value().list_lookup();
+            UNIT_ASSERT_STRINGS_EQUAL(lookup.collection().column(), column);
+            const auto& index = lookup.index().typed_value();
+            UNIT_ASSERT(index.type().type_id() == Ydb::Type::UINT64);
+            UNIT_ASSERT(index.value().has_uint64_value());
+            UNIT_ASSERT_VALUES_EQUAL(index.value().uint64_value(), 0);
+            UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "(`" + column + "`)[0]");
+
+            settings.Enable(NPushdown::TSettings::EFeatureFlag::ListOperators, false);
+            UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, row, expr, settings));
+        };
+        check(TExprBase(Ctx.NewCallable(pos, "Head", { flags })), "flags");
+        check(TExprBase(Ctx.NewCallable(pos, "FlatMap", { optionalFlags, lambda })), "optional_flags");
+
+        const NPq::TCommonPushdownSettings settings;
+        const auto lists = Ctx.NewCallable(pos, "Member", { row.Ptr(), Ctx.NewAtom(pos, "lists") });
+        lists->SetTypeAnn(Ctx.MakeType<TListExprType>(listType));
+        const TExprBase flatten(Ctx.NewCallable(pos, "FlatMap", { lists, lambda }));
+        UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, row, flatten, settings));
+        const auto reversed = Ctx.NewCallable(pos, "Reverse", { flags });
+        const TExprBase unsupported(Ctx.NewCallable(pos, "Head", { reversed }));
+        UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, row, unsupported, settings));
+    }
+
+    Y_UNIT_TEST(ListHeadPartialAndPushdown) {
+        const TPosition pos;
+        const TCoArgument row(Ctx.NewArgument(pos, "row"));
+        const auto flags = Ctx.NewCallable(pos, "Member", { row.Ptr(), Ctx.NewAtom(pos, "flags") });
+        const auto head = Ctx.NewCallable(pos, "Head", { flags });
+        const auto enabled = Ctx.NewCallable(pos, "Member", { row.Ptr(), Ctx.NewAtom(pos, "enabled") });
+        const auto unsupported = Ctx.NewCallable(pos, "HasItems", { flags });
+        const auto condition = Ctx.NewCallable(pos, "And", { head, unsupported, enabled });
+        auto body = Ctx.NewCallable(pos, "OptionalIf", { condition, row.Ptr() });
+        const TCoLambda lambda(Ctx.NewLambda(pos, Ctx.NewArguments(pos, { row.Ptr() }), std::move(body)));
+        const auto pushed = NPushdown::MakePushdownNode(lambda, Ctx, lambda.Pos(), NPq::TCommonPushdownSettings{});
+        UNIT_ASSERT(!pushed.IsEmpty());
+        NConnector::NApi::TPredicate proto;
+        TStringBuilder error;
+        UNIT_ASSERT_C(SerializeFilterPredicate(Ctx, pushed.ExprNode.Cast(), row, &proto, error), error);
+        UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "((`flags`)[0] AND `enabled`)");
     }
 
     Y_UNIT_TEST(UnsupportedLookupsStayLocal) {

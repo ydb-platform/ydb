@@ -407,6 +407,22 @@ message TExpression {
         TExpression index = 2;
     }
 
+    message TJsonValue {
+        TExpression json = 1;
+        TExpression json_path = 2;
+        optional Ydb.Type returning_type = 3;
+    }
+
+    message TJsonQuery {
+        TExpression json = 1;
+        TExpression json_path = 2;
+    }
+
+    message TJsonExists {
+        TExpression json = 1;
+        TExpression json_path = 2;
+    }
+
     oneof payload {
         // A scalar value
         Ydb.TypedValue typed_value = 1;
@@ -440,6 +456,12 @@ message TExpression {
         TListLookup list_lookup = 15;
 
         TDictLookup dict_lookup = 16;
+
+        TJsonExists json_exists = 17;
+
+        TJsonQuery json_query = 18;
+
+        TJsonValue json_value = 19;
     }
 }
 

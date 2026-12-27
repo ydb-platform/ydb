@@ -201,21 +201,33 @@ struct TFixture {
         UNIT_ASSERT(action->InspectRanges().contains(Range(offset, size)));
     }
 
-    void ReadHeader(TColumnChunkRestoreInfo& restore, const std::shared_ptr<TTestReadingAction>& prefixRead, const TPayload& payload) const {
-        CheckRange(prefixRead, payload.Offset, 4);
+    void ReadHeaders(TColumnChunkRestoreInfo& restore, const std::shared_ptr<TTestReadingAction>& prefixRead,
+        const std::initializer_list<TPayload>& payloads) const {
+        UNIT_ASSERT_VALUES_EQUAL(prefixRead->GetExpectedBlobsCount(), payloads.size());
+        for (const auto& payload : payloads) {
+            UNIT_ASSERT(prefixRead->InspectRanges().contains(Range(payload.Offset, 4)));
+        }
         auto prefix = Reply(prefixRead);
         auto protoRead = std::make_shared<TTestReadingAction>();
         auto result = restore.ReadPayloadHeaders(protoRead, "test", prefix);
         UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
-        UNIT_ASSERT_VALUES_EQUAL(result.GetResult(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResult(), payloads.size() * 4);
+        UNIT_ASSERT(prefix.IsEmpty());
         UNIT_ASSERT(restore.HasPendingHeaders());
-        CheckRange(protoRead, payload.Offset + 4, payload.HeaderSize);
+        UNIT_ASSERT_VALUES_EQUAL(protoRead->GetExpectedBlobsCount(), payloads.size());
+        ui32 protoBytes = 0;
+        for (const auto& payload : payloads) {
+            UNIT_ASSERT(protoRead->InspectRanges().contains(Range(payload.Offset + 4, payload.HeaderSize)));
+            protoBytes += payload.HeaderSize;
+        }
         auto proto = Reply(protoRead);
         auto bodyRead = std::make_shared<TTestReadingAction>();
         result = restore.ReadPayloadHeaders(bodyRead, "test", proto);
         UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
-        UNIT_ASSERT_VALUES_EQUAL(result.GetResult(), payload.HeaderSize);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetResult(), protoBytes);
+        UNIT_ASSERT(proto.IsEmpty());
         UNIT_ASSERT(!restore.HasPendingHeaders());
+        UNIT_ASSERT(restore.HasPartialArray());
         UNIT_ASSERT_VALUES_EQUAL(bodyRead->GetExpectedBlobsCount(), 0);
         UNIT_ASSERT(restore.GetChunks().empty());
         UNIT_ASSERT(!restore.GetOthersReadData());
@@ -227,7 +239,7 @@ struct TFixture {
             chunk.SetBlobData(blobs.ExtractVerified("test", *chunk.GetBlobRangeOptional()));
         }
         const NColumnShard::TSubColumnCounters counters{ NColumnShard::TCommonCountersOwner("sub_columns_fetching") };
-        const auto status = restore.RestoreV2Bodies(counters);
+        const auto status = restore.RestoreBodies(restore.GetBodyFilter(), counters, true);
         UNIT_ASSERT_C(status.IsSuccess(), status.GetErrorMessage());
         UNIT_ASSERT(blobs.IsEmpty());
         UNIT_ASSERT(restore.GetChunks().empty());
@@ -251,53 +263,48 @@ void CheckRanges(const std::shared_ptr<TTestReadingAction>& action, const std::i
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
-    Y_UNIT_TEST(ReadsOnlySelectedHeadersBeforeDictionaryBody) {
+    Y_UNIT_TEST(ReadsAllHeadersBeforeSelectedDictionaryBody) {
         TFixture fixture;
-        fixture.AddKey(R"("unused")", 3);
         const auto selected = fixture.AddKey(R"("x")", 3, true);
-        fixture.AddOthers(R"("a")");
+        const auto unused = fixture.AddKey(R"("unused")", 3);
+        const auto others = fixture.AddOthers(R"("a")");
         auto restore = fixture.Restore();
         UNIT_ASSERT(restore.InitMetadataReader().IsSuccess());
-        UNIT_ASSERT(restore.GetPartialArray()->IsSubColumnsV2());
-        auto noPaths = std::make_shared<TTestReadingAction>();
-        restore.InitHeaderReading(noPaths, restore.ResolvePaths({}));
-        UNIT_ASSERT_VALUES_EQUAL(noPaths->GetExpectedBlobsCount(), 0);
-        const auto path = Parse("$.x");
+        UNIT_ASSERT(!restore.HasPartialArray());
         auto action = std::make_shared<TTestReadingAction>();
-        restore.InitHeaderReading(action, restore.ResolvePaths({ path, path }));
-        UNIT_ASSERT(restore.HasPendingHeaders());
-        fixture.ReadHeader(restore, action, selected);
-        UNIT_ASSERT(!restore.GetPartialArray()->GetColumnPayloadHeader(0));
-        UNIT_ASSERT(!restore.GetPartialArray()->GetOthersPayloadHeader());
-        UNIT_ASSERT(restore.CanRestoreDictionaryOnly(R"("x")", path, restore.ResolvePaths({ path })));
+        restore.InitHeaderReading(action);
+        fixture.ReadHeaders(restore, action, { unused, selected, others });
+        const auto& header = restore.GetPartialArray()->GetHeader();
+        UNIT_ASSERT_VALUES_EQUAL(header.GetColumnStats().GetColumnsCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(header.GetOtherStats().GetColumnsCount(), 1);
+        const auto path = Parse("$.x");
+        UNIT_ASSERT(restore.CanRestoreDictionaryOnly(R"("x")", path));
         auto body = std::make_shared<TTestReadingAction>();
-        restore.InitReading(body, { R"("x")" }, { path }, restore.ResolvePaths({ path }), true);
+        restore.InitReading(body, { R"("x")" }, { path }, true);
         fixture.CheckRange(body, selected.Offset + 4 + selected.HeaderSize, 11);
         UNIT_ASSERT_VALUES_EQUAL(restore.GetChunks().size(), 1);
         UNIT_ASSERT(restore.GetChunks().at(1).GetDictionaryOnly());
+        UNIT_ASSERT(!restore.GetOthersReadData());
     }
 
-    Y_UNIT_TEST(EmptyKeyReplansAncestorInOthers) {
+    Y_UNIT_TEST(EmptyKeyUsesAncestorInOthers) {
         TFixture fixture;
         const auto empty = fixture.AddKey(R"("a"."b")", 0);
         const auto others = fixture.AddOthers(R"("a")");
         auto restore = fixture.Restore();
         UNIT_ASSERT(restore.InitMetadataReader().IsSuccess());
+        auto headers = std::make_shared<TTestReadingAction>();
+        restore.InitHeaderReading(headers);
+        fixture.ReadHeaders(restore, headers, { empty, others });
         const auto path = Parse("$.a.b");
-        auto selected = std::make_shared<TTestReadingAction>();
-        restore.InitHeaderReading(selected, restore.ResolvePaths({ path }));
-        fixture.ReadHeader(restore, selected, empty);
-        auto ancestor = std::make_shared<TTestReadingAction>();
-        restore.InitHeaderReading(ancestor, restore.ResolvePaths({ path }));
-        fixture.ReadHeader(restore, ancestor, others);
-        UNIT_ASSERT(!restore.CanRestoreDictionaryOnly(R"("a"."b")", path, restore.ResolvePaths({ path })));
+        UNIT_ASSERT_VALUES_EQUAL(restore.GetPartialArray()->GetHeader().GetColumnStats().GetColumnsCount(), 0);
+        UNIT_ASSERT(!restore.CanRestoreDictionaryOnly(R"("a"."b")", path));
         auto body = std::make_shared<TTestReadingAction>();
-        restore.InitReading(body, { R"("a"."b")" }, { path }, restore.ResolvePaths({ path }), false);
+        restore.InitReading(body, { R"("a"."b")" }, { path }, false);
         fixture.CheckRange(body, others.Offset + 4 + others.HeaderSize, others.BodySize);
         UNIT_ASSERT(restore.GetChunks().empty());
         UNIT_ASSERT(restore.GetOthersReadData());
     }
-
     Y_UNIT_TEST(InvalidHeaderResponsesDoNotScheduleOutOfBoundsReads) {
         for (const ui32 failure : { 0, 1, 2 }) {
             TFixture fixture;
@@ -305,7 +312,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
             auto restore = fixture.Restore();
             UNIT_ASSERT(restore.InitMetadataReader().IsSuccess());
             auto action = std::make_shared<TTestReadingAction>();
-            restore.InitHeaderReading(action, restore.ResolvePaths({ Parse("$.x") }));
+            restore.InitHeaderReading(action);
             fixture.CheckRange(action, payload.Offset, 4);
             TReadBlobs response;
             if (failure == 2) {
@@ -332,7 +339,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
                 auto restore = fixture.Restore();
                 UNIT_ASSERT(restore.InitMetadataReader().IsSuccess());
                 auto action = std::make_shared<TTestReadingAction>();
-                restore.InitHeaderReading(action, restore.ResolvePaths({ Parse("$.x"), Parse("$.y") }));
+                restore.InitHeaderReading(action);
                 CheckRanges(action, { fixture.Range(payloads[0].Offset, 4), fixture.Range(payloads[1].Offset, 4) });
                 const bool protoStage = failure >= 2;
                 if (protoStage) {
@@ -362,6 +369,37 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         }
     }
 
+    Y_UNIT_TEST(RejectsBodyLengthAndRecordCountMismatch) {
+        for (const bool truncate : { false, true }) {
+            TFixture source;
+            const auto payload = source.AddPlainJsonKey(R"("x")", { { 0, "1" } });
+            NKikimrArrowAccessorProto::TSubColumnPayloadHeader header;
+            UNIT_ASSERT(header.ParseFromString(source.Blob.substr(payload.Offset + 4, payload.HeaderSize)));
+            if (!truncate) {
+                header.SetRecordsCount(3);
+            }
+            TFixture fixture;
+            const auto stored = fixture.AddKey(R"("x")", header, source.Blob.substr(payload.Offset + 4 + payload.HeaderSize, payload.BodySize));
+            auto restore = fixture.Restore();
+            UNIT_ASSERT(restore.InitMetadataReader().IsSuccess());
+            auto headers = std::make_shared<TTestReadingAction>();
+            restore.InitHeaderReading(headers);
+            fixture.ReadHeaders(restore, headers, { stored });
+            auto action = std::make_shared<TTestReadingAction>();
+            restore.InitReading(action, { R"("x")" }, { Parse("$.x") }, false);
+            auto blobs = fixture.Reply(action);
+            auto& chunk = restore.MutableChunks().at(0);
+            auto body = blobs.ExtractVerified("test", *chunk.GetBlobRangeOptional());
+            if (truncate) {
+                body.resize(body.size() - 1);
+            }
+            chunk.SetBlobData(body);
+            const NColumnShard::TSubColumnCounters counters{ NColumnShard::TCommonCountersOwner("sub_columns_fetching") };
+            UNIT_ASSERT(restore.RestoreBodies(nullptr, counters, true).IsFail());
+            UNIT_ASSERT(!restore.GetPartialArray()->HasSubColumnData(R"("x")"));
+        }
+    }
+
     Y_UNIT_TEST(PlanningFilterReplansWithoutChangingOriginalRows) {
         TFixture fixture;
         const auto ancestor = fixture.AddPlainJsonKey(R"("a")", { { 0, R"({"b":10})" }, { 1, R"({"b":20})" }, { 2, R"({"b":30})" } });
@@ -369,8 +407,10 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         std::vector<TColumnChunkRestoreInfo> chunks{ fixture.Restore() };
         auto& restore = chunks[0];
         UNIT_ASSERT(restore.InitMetadataReader().IsSuccess());
+        auto headers = std::make_shared<TTestReadingAction>();
+        restore.InitHeaderReading(headers);
+        fixture.ReadHeaders(restore, headers, { ancestor, descendant });
         const auto partial = restore.GetPartialArray();
-        UNIT_ASSERT(partial->InitColumnHeader(1, TStringBuf(fixture.Blob.data() + descendant.Offset, 4 + descendant.HeaderSize)).IsSuccess());
         auto json = NBinaryJson::SerializeToBinaryJson("1");
         const auto* value = std::get_if<NBinaryJson::TBinaryJson>(&json);
         UNIT_ASSERT(value);
@@ -384,7 +424,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
 
         restore.SetPlanningFilter(std::make_shared<NArrow::TColumnFilter>(NArrow::TColumnFilter::BuildDenyFilter()));
         auto denied = std::make_shared<TTestReadingAction>();
-        restore.InitHeaderReading(denied, restore.ResolvePaths({ path }));
+        restore.InitReading(denied, names, { path }, false);
         UNIT_ASSERT_VALUES_EQUAL(denied->GetExpectedBlobsCount(), 0);
         UNIT_ASSERT_VALUES_EQUAL(original->FilterCalls, 0);
 
@@ -392,11 +432,10 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         filter->Add(false, 1);
         filter->Add(true, 2);
         restore.SetPlanningFilter(filter);
-        TSubColumnsReadPlanner planner(false);
-        auto action = std::make_shared<TTestReadingAction>();
-        planner.InitNextReading(chunks, action, names, { path });
-        UNIT_ASSERT_VALUES_EQUAL(original->FilterCalls, 1);
-        fixture.CheckRange(action, ancestor.Offset, 4);
+        auto body = std::make_shared<TTestReadingAction>();
+        restore.InitReading(body, names, { path }, false);
+        fixture.CheckRange(body, ancestor.Offset + 4 + ancestor.HeaderSize, ancestor.BodySize);
+        UNIT_ASSERT(original->FilterCalls);
         UNIT_ASSERT(restore.GetPartialArray() == partial);
         UNIT_ASSERT_VALUES_EQUAL(partial->GetRecordsCount(), 3);
         const auto accessor = partial->GetPathAccessor(path, 3);
@@ -404,22 +443,14 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         UNIT_ASSERT(accessor.GetResult()->GetChunkedArrayAccessor() == original);
         UNIT_ASSERT_VALUES_EQUAL(original->GetRecordsCount(), 3);
         UNIT_ASSERT_VALUES_EQUAL(original->GetNullsCount(), 2);
-        UNIT_ASSERT(partial->HasSubColumnData(R"("a"."b")"));
-
-        fixture.ReadHeader(restore, action, ancestor);
-        auto body = std::make_shared<TTestReadingAction>();
-        planner.InitNextReading(chunks, body, names, { path });
-        UNIT_ASSERT_VALUES_EQUAL(original->FilterCalls, 2);
-        fixture.CheckRange(body, ancestor.Offset + 4 + ancestor.HeaderSize, ancestor.BodySize);
         fixture.ReadBody(restore, body);
+        TSubColumnsReadPlanner planner(false);
         auto complete = std::make_shared<TTestReadingAction>();
         planner.InitNextReading(chunks, complete, names, { path });
-        UNIT_ASSERT_VALUES_EQUAL(original->FilterCalls, 3);
         UNIT_ASSERT_VALUES_EQUAL(complete->GetExpectedBlobsCount(), 0);
         UNIT_ASSERT_VALUES_EQUAL(partial->GetRecordsCount(), 3);
 
         const auto filtered = std::static_pointer_cast<NArrow::NAccessor::TSubColumnsPartialArray>(filter->Apply(partial));
-        UNIT_ASSERT_VALUES_EQUAL(original->FilterCalls, 4);
         UNIT_ASSERT_VALUES_EQUAL(filtered->GetRecordsCount(), 2);
         const auto result = filtered->GetPathAccessor(path, 2);
         UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
@@ -431,7 +462,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         UNIT_ASSERT_VALUES_EQUAL(values, (std::vector<TString>{ "20", "30" }));
     }
 
-    Y_UNIT_TEST(PlannerWaitsForEveryHeaderAndLateAncestorBeforeChoosingRowMode) {
+    Y_UNIT_TEST(PlannerWaitsForEveryHeaderBeforeChoosingRowMode) {
         TFixture first(1);
         TFixture second(2);
         const auto dictionary = first.AddKey(R"("a"."b")", 3, true);
@@ -446,13 +477,12 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         const std::vector paths{ Parse("$.a.b") };
         auto prefixes = std::make_shared<TTestReadingAction>();
         planner.InitNextReading(chunks, prefixes, names, paths);
-        CheckRanges(prefixes, { first.Range(dictionary.Offset, 4), second.Range(empty.Offset, 4) });
+        CheckRanges(prefixes, { first.Range(dictionary.Offset, 4), second.Range(empty.Offset, 4), second.Range(others.Offset, 4) });
         auto protos = std::make_shared<TTestReadingAction>();
         auto firstPrefix = first.Reply(prefixes);
         auto secondPrefix = second.Reply(prefixes);
         UNIT_ASSERT(chunks[0].ReadPayloadHeaders(protos, "test", firstPrefix).IsSuccess());
         UNIT_ASSERT(chunks[1].ReadPayloadHeaders(protos, "test", secondPrefix).IsSuccess());
-        CheckRanges(protos, { first.Range(dictionary.Offset + 4, dictionary.HeaderSize), second.Range(empty.Offset + 4, empty.HeaderSize) });
         auto firstProto = first.Reply(protos);
         auto next = std::make_shared<TTestReadingAction>();
         UNIT_ASSERT(chunks[0].ReadPayloadHeaders(next, "test", firstProto).IsSuccess());
@@ -462,12 +492,9 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         auto secondProto = second.Reply(protos);
         UNIT_ASSERT(chunks[1].ReadPayloadHeaders(next, "test", secondProto).IsSuccess());
         planner.InitNextReading(chunks, next, names, paths);
-        second.ReadHeader(chunks[1], next, others);
-        auto bodies = std::make_shared<TTestReadingAction>();
-        planner.InitNextReading(chunks, bodies, names, paths);
         UNIT_ASSERT(!planner.IsDictionaryOnly());
-        CheckRanges(bodies, { first.Range(dictionary.Offset + 4 + dictionary.HeaderSize, dictionary.BodySize),
-                                second.Range(others.Offset + 4 + others.HeaderSize, others.BodySize) });
+        CheckRanges(next, { first.Range(dictionary.Offset + 4 + dictionary.HeaderSize, dictionary.BodySize),
+                              second.Range(others.Offset + 4 + others.HeaderSize, others.BodySize) });
         UNIT_ASSERT(!chunks[0].GetChunks().at(0).GetDictionaryOnly());
         UNIT_ASSERT(chunks[1].GetOthersReadData());
         auto repeated = std::make_shared<TTestReadingAction>();
@@ -487,7 +514,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
             const std::vector paths{ Parse("$.x") };
             auto headers = std::make_shared<TTestReadingAction>();
             planner.InitNextReading(chunks, headers, names, paths);
-            v2.ReadHeader(chunks[0], headers, payload);
+            v2.ReadHeaders(chunks[0], headers, { payload });
             UNIT_ASSERT(chunks[1].GetChunks().empty());
             auto bodies = std::make_shared<TTestReadingAction>();
             planner.InitNextReading(chunks, bodies, names, paths);
@@ -500,13 +527,16 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         }
     }
 
-    Y_UNIT_TEST(PlannerCompletesMissingAndSkippedChunksWithoutRequests) {
+    Y_UNIT_TEST(PlannerCompletesMissingAndSkippedChunksWithoutBodyRequests) {
         TFixture fixture(21);
-        fixture.AddKey(R"("other")", 3);
+        const auto unused = fixture.AddKey(R"("other")", 3);
         std::vector<TColumnChunkRestoreInfo> chunks{ fixture.Restore(),
             TColumnChunkRestoreInfo::BuildEmpty(fixture.Context(), NSubColumns::TSettings()) };
         UNIT_ASSERT(chunks[0].InitMetadataReader().IsSuccess());
         TSubColumnsReadPlanner planner(true);
+        auto headers = std::make_shared<TTestReadingAction>();
+        planner.InitNextReading(chunks, headers, { R"("missing")" }, { Parse("$.missing") });
+        fixture.ReadHeaders(chunks[0], headers, { unused });
         for (ui32 i = 0; i < 2; ++i) {
             auto action = std::make_shared<TTestReadingAction>();
             planner.InitNextReading(chunks, action, { R"("missing")" }, { Parse("$.missing") });
@@ -529,10 +559,11 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         auto initial = fixture.Restore();
         UNIT_ASSERT(initial.InitMetadataReader().IsSuccess());
         auto headers = std::make_shared<TTestReadingAction>();
-        initial.InitHeaderReading(headers, initial.ResolvePaths(paths));
-        fixture.ReadHeader(initial, headers, descendant);
+        initial.InitHeaderReading(headers);
+        fixture.ReadHeaders(initial, headers, { ancestor, descendant });
         auto firstBody = std::make_shared<TTestReadingAction>();
-        initial.InitReading(firstBody, names, paths, initial.ResolvePaths(paths), false);
+        initial.InitReading(firstBody, names, paths, false);
+        fixture.CheckRange(firstBody, descendant.Offset + 4 + descendant.HeaderSize, descendant.BodySize);
         fixture.ReadBody(initial, firstBody);
 
         auto filter = std::make_shared<NArrow::TColumnFilter>(NArrow::TColumnFilter::BuildAllowFilter());
@@ -544,9 +575,6 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         chunks[0].SetBodyFilter(filter);
         TSubColumnsReadPlanner planner(true);
         planner.DisableDictionaryOnly();
-        auto nextHeader = std::make_shared<TTestReadingAction>();
-        planner.InitNextReading(chunks, nextHeader, names, paths);
-        fixture.ReadHeader(chunks[0], nextHeader, ancestor);
         auto nextBody = std::make_shared<TTestReadingAction>();
         planner.InitNextReading(chunks, nextBody, names, paths);
         fixture.CheckRange(nextBody, ancestor.Offset + 4 + ancestor.HeaderSize, ancestor.BodySize);

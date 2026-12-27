@@ -1,4 +1,7 @@
+#include "constructor.h"
 #include "header.h"
+#include "read_layout.h"
+#include "reader.h"
 #include "settings.h"
 
 #include <ydb/core/formats/arrow/serializer/abstract.h>
@@ -9,6 +12,7 @@
 
 #include <initializer_list>
 #include <limits>
+#include <map>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -174,6 +178,119 @@ TConclusion<TBlobWithAdditionalAccessorData> BuildSubColumnsBlob(const TDictStat
     }
     return TBlobWithAdditionalAccessorData{ std::move(result),
         std::make_shared<TSubColumnsAccessorData>(std::move(metadata), std::move(paths), true) };
+}
+
+TConstructorContainer TSubColumnsHeader::GetAccessorConstructor(const ui32 colIndex, const TEncodingParams& encodingParams) const {
+    if (!ColumnConstructors.empty()) {
+        YDB_LOG_ENSURE(colIndex < ColumnConstructors.size());
+        return ColumnConstructors[colIndex];
+    }
+    return ColumnStats.GetAccessorConstructor(colIndex, encodingParams);
+}
+
+TReadRange TSubColumnsHeader::GetColumnReadRange(const ui32 idx) const {
+    YDB_LOG_ENSURE(idx < static_cast<ui32>(AddressesProto.GetKeyColumns().size()));
+    if (!ColumnRanges.empty()) {
+        return ColumnRanges[idx];
+    }
+    ui32 offset = HeaderSize;
+    for (ui32 i = 0; i < idx; ++i) {
+        offset += AddressesProto.GetKeyColumns(i).GetSize();
+    }
+    return TReadRange(offset, AddressesProto.GetKeyColumns(idx).GetSize());
+}
+
+TReadRange TSubColumnsHeader::GetOthersReadRange() const {
+    return OthersRange.value_or(TReadRange(HeaderSize + ColumnsSize, OthersSize));
+}
+
+TConclusion<TOthersData> TSubColumnsHeader::ReadOthers(
+    const TString& body, const TChunkConstructionData& externalInfo, const bool deserialize) const {
+    if (OthersPayloadHeader) {
+        return NV2::DeserializeOthersBody(body, *OthersPayloadHeader, OtherPaths, externalInfo);
+    }
+    auto container = TConstructor::BuildOthersContainer(body, AddressesProto, externalInfo, deserialize);
+    if (container.IsFail()) {
+        return container;
+    }
+    return TOthersData(OtherStats, container.DetachResult());
+}
+
+TConclusion<TSubColumnsHeader> TSubColumnsHeader::BuildFromV2(const NV2::TReadLayout& layout,
+    const std::vector<std::optional<NV2::TSubColumnPayloadHeader>>& columnHeaders,
+    const std::optional<NV2::TOthersPayloadHeader>& othersHeader) {
+    const auto& paths = layout.GetPathNames();
+    if (columnHeaders.size() != paths.KeyPaths.size() || othersHeader.has_value() != layout.GetOthersReadRange().has_value()) {
+        return TConclusionStatus::Fail("SubColumns V2 payload headers do not match metadata");
+    }
+    ui32 headersSize = 0;
+    std::map<TStringBuf, ui32> columns;
+    for (ui32 i = 0; i < columnHeaders.size(); ++i) {
+        if (!columnHeaders[i]) {
+            return TConclusionStatus::Fail("SubColumns V2 key payload header is not loaded");
+        }
+        const auto& header = *columnHeaders[i];
+        const auto& body = header.GetBodyRange();
+        if (ui64(body.Offset) + body.Size != layout.GetColumnReadRange(i).Size) {
+            return TConclusionStatus::Fail("SubColumns V2 key payload header does not match its range");
+        }
+        headersSize += body.Offset;
+        if (header.GetProto().GetRecordsCount()) {
+            columns.emplace(*paths.KeyPaths[i], i);
+        }
+    }
+    NKikimrArrowAccessorProto::TSubColumnsAccessor proto;
+    TDictStats::TBuilder columnStats;
+    std::vector<TReadRange> columnRanges;
+    std::vector<TConstructorContainer> columnConstructors;
+    for (const auto& [name, sourceIndex] : columns) {
+        const auto& header = *columnHeaders[sourceIndex];
+        const auto& body = header.GetBodyRange();
+        auto constructor = header.BuildAccessorConstructor();
+        columnStats.Add(std::string_view(name.data(), name.size()), header.GetProto().GetRecordsCount(), header.GetProto().GetRawBytes(),
+            constructor->GetType(), static_cast<EValueType>(header.GetProto().GetValueType()));
+        auto* column = proto.AddKeyColumns();
+        column->SetSize(body.Size);
+        if (auto additional = header.BuildAdditionalAccessorData()->SerializeToProto()) {
+            *column->MutableAdditionalAccessorData() = std::move(*additional);
+        }
+        columnRanges.emplace_back(layout.GetColumnReadRange(sourceIndex).Offset + body.Offset, body.Size);
+        columnConstructors.emplace_back(std::move(constructor));
+    }
+    TDictStats::TBuilder otherStats;
+    std::optional<TReadRange> othersRange;
+    if (othersHeader) {
+        const auto& body = othersHeader->GetBodyRange();
+        const auto& header = othersHeader->GetProto();
+        if (ui64(body.Offset) + body.Size != layout.GetOthersReadRange()->Size ||
+            static_cast<size_t>(header.GetPathStats().size()) != paths.OtherPaths.size()) {
+            return TConclusionStatus::Fail("SubColumns V2 others payload header does not match metadata");
+        }
+        headersSize += body.Offset;
+        proto.SetOtherRecordsCount(header.GetRecordsCount());
+        proto.AddOtherColumns()->SetSize(header.GetRecordIndicesSize());
+        proto.AddOtherColumns()->SetSize(header.GetKeysSize());
+        proto.AddOtherColumns()->SetSize(header.GetValuesSize());
+        othersRange.emplace(layout.GetOthersReadRange()->Offset + body.Offset, body.Size);
+        std::map<TStringBuf, ui32> others;
+        for (ui32 i = 0; i < paths.OtherPaths.size(); ++i) {
+            if (header.GetPathStats(i).GetRecordsCount()) {
+                others.emplace(*paths.OtherPaths[i], i);
+            }
+        }
+        for (const auto& [name, sourceIndex] : others) {
+            const auto& stats = header.GetPathStats(sourceIndex);
+            otherStats.Add(std::string_view(name.data(), name.size()), stats.GetRecordsCount(), stats.GetRawBytes(), IChunkedArray::EType::Array,
+                EValueType::BinaryJson);
+        }
+    }
+    TSubColumnsHeader result(columnStats.Finish(), otherStats.Finish(), std::move(proto), headersSize);
+    result.ColumnRanges = std::move(columnRanges);
+    result.OthersRange = std::move(othersRange);
+    result.ColumnConstructors = std::move(columnConstructors);
+    result.OthersPayloadHeader = othersHeader;
+    result.OtherPaths = paths.OtherPaths;
+    return result;
 }
 
 TConclusion<TSubColumnsHeader> TSubColumnsHeader::ReadHeader(const TString& originalData, const TChunkConstructionData& /*externalInfo*/) {

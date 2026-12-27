@@ -6,6 +6,24 @@
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns::NV2 {
 
+TReadLayout::TReadLayout(std::shared_ptr<const TSubColumnsAccessorData> metadata)
+    : Metadata(std::move(metadata))
+{
+}
+
+const TSubColumnsAccessorData::TPathNames& TReadLayout::GetPathNames() const {
+    return *Metadata->GetPathNames();
+}
+
+const TPayloadRange& TReadLayout::GetColumnReadRange(const ui32 index) const {
+    YDB_LOG_ENSURE(index < KeyRanges.size());
+    return KeyRanges[index];
+}
+
+const std::optional<TPayloadRange>& TReadLayout::GetOthersReadRange() const {
+    return OthersRange;
+}
+
 TConclusion<TReadLayout> TReadLayout::Build(std::shared_ptr<const TSubColumnsAccessorData> metadata, const ui64 payloadSize) {
     if (!metadata || !metadata->GetPathNames()) {
         return TConclusionStatus::Fail("SubColumns V2 path names must be loaded before planning reads");
@@ -24,13 +42,13 @@ TConclusion<TReadLayout> TReadLayout::Build(std::shared_ptr<const TSubColumnsAcc
     TReadLayout result(std::move(metadata));
     const auto& paths = result.GetPathNames();
     const size_t pathsCount = paths.KeyPaths.size() + paths.OtherPaths.size();
-    result.PathIndexes.reserve(pathsCount);
     result.KeyRanges.reserve(paths.KeyPaths.size());
     THashSet<ui64> ids;
     ids.reserve(pathsCount);
+    THashSet<TStringBuf> names;
+    names.reserve(pathsCount);
     auto addPath = [&](const ui64 id, const TString& name) {
-        return (pending ? !id : proto.GetDictionaryId() && id && ids.emplace(id).second) &&
-               result.PathIndexes.emplace(std::string_view(name.data(), name.size()), result.PathIndexes.size()).second;
+        return (pending ? !id : proto.GetDictionaryId() && id && ids.emplace(id).second) && names.emplace(name).second;
     };
     ui64 offset = 0;
     for (ui32 i = 0; i < paths.KeyPaths.size(); ++i) {

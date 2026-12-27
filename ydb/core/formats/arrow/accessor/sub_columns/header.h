@@ -1,7 +1,9 @@
 #pragma once
+#include "payload.h"
 #include "stats.h"
 
 #include <ydb/core/formats/arrow/accessor/common/chunk_data.h>
+
 #include <ydb/library/conclusion/verify/verify.h>
 
 #include <array>
@@ -9,6 +11,11 @@
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
 class TSettings;
+class TOthersData;
+
+namespace NV2 {
+class TReadLayout;
+}
 
 TConclusion<TBlobWithAdditionalAccessorData> BuildSubColumnsBlob(const TDictStats& columnStats, const TDictStats& otherStats,
     ui32 otherRecordsCount, const TSettings& settings, const std::vector<TBlobWithAdditionalAccessorData>& keyBodies,
@@ -34,6 +41,11 @@ private:
     const ui32 HeaderSize;
     ui32 ColumnsSize = 0;
     ui32 OthersSize = 0;
+    std::vector<TReadRange> ColumnRanges;
+    std::optional<TReadRange> OthersRange;
+    std::vector<TConstructorContainer> ColumnConstructors;
+    std::optional<NV2::TOthersPayloadHeader> OthersPayloadHeader;
+    std::vector<std::shared_ptr<const TString>> OtherPaths;
 
 public:
 
@@ -62,34 +74,17 @@ public:
                OtherStats.GetKeyOrPrefixIndexOptional(std::string_view(subColumnName.data(), subColumnName.size()));
     }
 
-    TConstructorContainer GetAccessorConstructor(const ui32 colIndex, const TEncodingParams& encodingParams) const {
-        return ColumnStats.GetAccessorConstructor(colIndex, encodingParams);
-    }
+    TConstructorContainer GetAccessorConstructor(ui32 colIndex, const TEncodingParams& encodingParams) const;
 
     std::shared_ptr<arrow::Field> GetField(const ui32 colIndex) const {
         return ColumnStats.GetField(colIndex);
     }
 
-    TReadRange GetColumnReadRange(const ui32 idx) const {
-        YDB_LOG_VERIFY_OR_THROW(idx < (ui32)AddressesProto.GetKeyColumns().size(),
-            {"count", AddressesProto.GetKeyColumns().size()},
-            {"idx", idx});
-        ui32 idxLocal = 0;
-        ui32 predShift = 0;
-        for (auto&& i : AddressesProto.GetKeyColumns()) {
-            if (idxLocal == idx) {
-                return TReadRange(HeaderSize + predShift, i.GetSize());
-            }
-            ++idxLocal;
-            predShift += i.GetSize();
-        }
-        YDB_LOG_VERIFY_OR_THROW(false);
-        return TReadRange(0, 0);
-    }
+    TReadRange GetColumnReadRange(ui32 idx) const;
 
-    TReadRange GetOthersReadRange() const {
-        return TReadRange(HeaderSize + ColumnsSize, OthersSize);
-    }
+    TReadRange GetOthersReadRange() const;
+
+    TConclusion<TOthersData> ReadOthers(const TString& body, const TChunkConstructionData& externalInfo, bool deserialize) const;
 
     const TDictStats& GetColumnStats() const {
         return ColumnStats;
@@ -138,6 +133,10 @@ public:
     }
 
     static TConclusion<TSubColumnsHeader> ReadHeader(const TString& originalData, const TChunkConstructionData& externalInfo);
+
+    static TConclusion<TSubColumnsHeader> BuildFromV2(const NV2::TReadLayout& layout,
+        const std::vector<std::optional<NV2::TSubColumnPayloadHeader>>& columnHeaders,
+        const std::optional<NV2::TOthersPayloadHeader>& othersHeader);
 };
 
 }   // namespace NKikimr::NArrow::NAccessor::NSubColumns

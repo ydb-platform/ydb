@@ -1,4 +1,3 @@
-ydb/core/blobstorage/nodewarden/ut TDistconfNodeRoleTest.RecoveredLayoutChangeNeedsPileLeaseQuorum
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeLocalLeases.RecoveredTakedownWaitsOutPileLease
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.ConvertedGroupCreatedWhileOriginalPileOut
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.ConvertedNewGroupsStayInline
@@ -79,7 +78,6 @@ ydb/core/kqp/ut/scheme KqpScheme.ChangefeedWriteBurst-UseQueryService
 ydb/core/kqp/ut/scheme KqpScheme.ParallelDropStreamingQuery
 ydb/core/kqp/ut/scheme unittest.[*/*] chunk
 ydb/core/kqp/ut/tli KqpTli.BasicWithWilsonTracing
-ydb/core/kqp/ut/tli KqpTli.ConcurrentUpsertSelect
 ydb/core/kqp/ut/tli KqpTli.ConcurrentUpsertSelect2Node
 ydb/core/kqp/ut/tli KqpTli.DifferentKeys
 ydb/core/kqp/ut/tli KqpTli.IgnoredTableRegexes
@@ -272,7 +270,6 @@ ydb/core/tx/sequenceproxy/ut unittest.sole chunk
 ydb/core/tx/sequenceshard/ut unittest.sole chunk
 ydb/core/tx/tiering/ut ColumnShardTiers.DSConfigsStub
 ydb/core/viewer/tests test.py.TestViewer.test_transfer_describe
-ydb/core/viewer/tests test.py.TestViewer.test_viewer_acl_write
 ydb/core/ymq/actor/cloud_events/cloud_events_ut unittest.sole chunk
 ydb/library/yql/providers/generic/actors/ut unittest.sole chunk
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut BasicUsage.ReadWithRestartsAndLargeData
@@ -343,8 +340,6 @@ ydb/tests/stress/oltp_workload/tests/soak py3test.sole chunk
 ydb/tests/stress/oltp_workload/tests/soak test_feature_index_soak.py.TestFeatureIndexSoak.test_feature_index_soak
 ydb/tests/stress/topic/tests test_workload_topic.py.TestYdbTopicWorkload.test_1
 ydb/tests/stress/topic/tests test_workload_topic.py.TestYdbTopicWorkload.test_2
-ydb/tests/stress/topic_balancing/tests py3test.sole chunk
-ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingAutoPartitioningWorkload.test_commit_reread[scale_aware_sdk]
 ydb/tests/stress/topic_balancing/tests test_workload.py.TestTopicBalancingWorkload.test
 ydb/tests/stress/vector_workload/tests py3test.sole chunk
 ydb/tests/stress/vector_workload/tests test_workload.py.TestYdbVectorWorkload.test

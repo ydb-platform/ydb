@@ -2414,14 +2414,21 @@ FROM `{table_name}`"""
 
     @pytest.mark.parametrize("local_topics", [True, False])
     @pytest.mark.parametrize(
-        "predicate, pushed_index, expected",
+        "predicate, pushed_fragments, expected",
         [
-            pytest.param("foo.baz[1] = 42", "[1]", ["offset", "second"], id="indexed"),
-            pytest.param("foo.baz[1] = 42 OR ListLength(foo.baz) > 2", None, ["long", "offset", "second"], id="fallback"),
+            pytest.param("foo.baz[1] = 42", ["`baz`)[1]"], ["offset", "second"], id="indexed"),
+            pytest.param("foo.baz[1] = 42 OR ListLength(foo.baz) > 2", [], ["long", "offset", "second"], id="fallback"),
             # A single use of ToIndexDict with index zero can be rewritten to ListHead.
-            pytest.param("foo.baz[0] = 42", None, ["first", "short"], id="zero"),
-            pytest.param("foo.baz[idx] = 42", "[`idx`]", ["first", "second"], id="variable"),
-            pytest.param("foo.baz[idx + 1ul] = 42", "[(`idx` + 1)]", ["long", "offset"], id="expression"),
+            pytest.param("foo.baz[0] = 42", ["`baz`)[0]"], ["first", "short"], id="zero"),
+            pytest.param(
+                "COALESCE(foo.baz[0] = 42, false) AND COALESCE(ListLength(foo.baz) = 1, false) "
+                "AND COALESCE(idx < 2ul, false)",
+                ["`baz`)[0]", "`idx` < 2"],
+                ["short"],
+                id="partial_and",
+            ),
+            pytest.param("foo.baz[idx] = 42", ["`baz`)[`idx`]"], ["first", "second"], id="variable"),
+            pytest.param("foo.baz[idx + 1ul] = 42", ["`baz`)[(`idx` + 1)]"], ["long", "offset"], id="expression"),
         ],
     )
     @pytest.mark.parametrize("kikimr", [{"enable_shared_reading_structured_json_parsing": True}], indirect=["kikimr"])
@@ -2431,7 +2438,7 @@ FROM `{table_name}`"""
         entity_name: Callable[[str], str],
         local_topics: bool,
         predicate: str,
-        pushed_index: str | None,
+        pushed_fragments: list[str],
         expected: list[str],
     ) -> None:
         name = entity_name("list_lookup_query")
@@ -2450,8 +2457,11 @@ FROM `{table_name}`"""
             self.wait_completed_checkpoints(kikimr, name)
             path = f"{kikimr.get_database_name()}/{name}"
             for operator in self._pq_source_operators(kikimr, path):
-                if pushed_index is not None:
-                    assert f"`baz`){pushed_index}" in operator["Filter (shared reading)"]
+                if pushed_fragments:
+                    pushed = operator["Filter (shared reading)"]
+                    for fragment in pushed_fragments:
+                        assert fragment in pushed
+                    assert "ListLength" not in pushed
                 else:
                     assert "Filter (shared reading)" not in operator
 

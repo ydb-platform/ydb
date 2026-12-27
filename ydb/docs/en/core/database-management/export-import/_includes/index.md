@@ -7,6 +7,7 @@ Export saves table data and schema object definitions to files. You can use thes
 - **Create a backup.** Keep an export for later recovery. Check which object types the export method supports and what it saves for each type. For example, an S3 export saves only the schema of a topic.
 - **Move data to another database.** For a one-time transfer, export the objects you need and import them into the target database. Changes written after the export require a separate transfer. If the application continues to write and you need to minimize downtime during cutover, see the [comparison of migration methods](../../../recipes/async-replication/index.md#approach-to-downtime).
 - **Load rows into an existing table.** If the data is already in CSV, TSV, JSON, or Parquet files, use [file import](../import-file.md). When a primary key matches an existing row, the import updates that row.
+- **Export rows to a file.** To share a selection of rows and columns with another application, [save the query results to a file](../export-file.md) in a format such as Parquet.
 
 ## Choosing where to store and restore an export
 

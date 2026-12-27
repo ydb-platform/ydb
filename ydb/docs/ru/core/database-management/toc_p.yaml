@@ -27,6 +27,8 @@ items:
       href: export-import/import-nfs.md
   - name: Импорт данных из файла в существующую таблицу
     href: export-import/import-file.md
+  - name: Экспорт результата запроса в файл
+    href: export-import/export-file.md
 - name: Асинхронная репликация
   items:
   - name: "Обзор: назначение и сценарии применения"

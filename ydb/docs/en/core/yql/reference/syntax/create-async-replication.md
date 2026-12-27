@@ -1,6 +1,6 @@
 # CREATE ASYNC REPLICATION
 
-The `CREATE ASYNC REPLICATION` statement creates an [asynchronous replication instance](../../../concepts/async-replication.md).
+The `CREATE ASYNC REPLICATION` statement creates an [asynchronous replication instance](../../../database-management/async-replication/principles.md).
 
 ## Syntax {#syntax}
 
@@ -20,14 +20,14 @@ WITH (option = value [, ...])
 
     * `CONNECTION_STRING` — a [connection string](../../../concepts/connect.md#connection_string) for the source database (mandatory).
     * `CA_CERT` — a [root certificate for TLS](../../../concepts/connect.md#tls-cert). Optional parameter. Can be specified if the source database supports an encrypted data interchange protocol (`CONNECTION_STRING` starts with `grpcs://`).
-    * `INITIAL_SCAN`: whether to perform an [initial scan](../../../concepts/async-replication.md#initial-scan). An optional `Bool` parameter. If omitted, the server setting is used; the default is `TRUE`.
+    * `INITIAL_SCAN`: whether to perform an [initial scan](../../../database-management/async-replication/principles.md#initial-scan). An optional `Bool` parameter. If omitted, the server setting is used; the default is `TRUE`.
         * `TRUE`: source data is transferred through changefeeds, and replica objects are created automatically.
-        * `FALSE`: replication is created in the `PAUSED` state and prepares changefeeds without an initial scan. Replication creates empty target tables in the `WAITING_IMPORT` state. [Wait until all changefeeds are ready](../../../devops/async-replication-initial-sync.md#wait-for-changefeeds). Then back up the source and import the data into those tables. Then use [ALTER ASYNC REPLICATION](alter-async-replication.md) to switch replication to `STANDBY` and start applying changes. When replication starts, target tables must exist and match the source schemas, subject to the [restrictions](../../../concepts/async-replication.md#restrictions). For the procedure, see the [initial synchronization guide](../../../devops/async-replication-initial-sync.md).
-    * `AVAILABILITY_PERIOD`: the [availability period for unacknowledged changes](../../../concepts/async-replication.md#availability-period). An optional parameter: a positive value of type `Interval` or the string `'UNLIMITED'`. The default is `'UNLIMITED'`.
+        * `FALSE`: replication is created in the `PAUSED` state and prepares changefeeds without an initial scan. Replication creates empty target tables in the `WAITING_IMPORT` state. [Wait until all changefeeds are ready](../../../database-management/async-replication/initial-sync.md#wait-for-changefeeds). Then back up the source and import the data into those tables. Then use [ALTER ASYNC REPLICATION](alter-async-replication.md) to switch replication to `STANDBY` and start applying changes. When replication starts, target tables must exist and match the source schemas, subject to the [restrictions](../../../database-management/async-replication/principles.md#restrictions). For the procedure, see the [initial synchronization guide](../../../database-management/async-replication/initial-sync.md).
+    * `AVAILABILITY_PERIOD`: the [availability period for unacknowledged changes](../../../database-management/async-replication/principles.md#availability-period). An optional parameter: a positive value of type `Interval` or the string `'UNLIMITED'`. The default is `'UNLIMITED'`.
         * `'UNLIMITED'`: changes are retained until replication acknowledges their processing.
         * `Interval`, for example, `Interval('PT48H')`: unacknowledged changes are protected from deletion for the specified period. After it expires, they may be deleted.
 
-        This parameter can only be set when replication is created. For help choosing a value, see the [comparison of retention options](../../../concepts/async-replication.md#availability-period).
+        This parameter can only be set when replication is created. For help choosing a value, see the [comparison of retention options](../../../database-management/async-replication/principles.md#availability-period).
 
     * Authentication details for the source database (mandatory) depending on the authentication method:
 
@@ -46,10 +46,10 @@ WITH (option = value [, ...])
             * `INITIAL_TOKEN_SECRET_PATH` — the [secret](../../../concepts/datamodel/secrets.md) that contains the token for the service account. Used for initialization.
 
 
-* `CONSISTENCY_LEVEL` — [consistency level of replicated data](../../../concepts/async-replication.md#consistency-levels):
-  * `ROW` — [row-level data consistency](../../../concepts/async-replication.md#consistency-level-row). Default mode.
-  * `GLOBAL` — [global data consistency](../../../concepts/async-replication.md#consistency-level-global). Additionally can be specified:
-    * `COMMIT_INTERVAL` — [change commit interval](../../../concepts/async-replication.md#commit-interval) in [ISO 8601](https://en.wikipedia.org/wiki/ISO_8601) format. The default value is 10 seconds.
+* `CONSISTENCY_LEVEL` — [consistency level of replicated data](../../../database-management/async-replication/principles.md#consistency-levels):
+  * `ROW` — [row-level data consistency](../../../database-management/async-replication/principles.md#consistency-level-row). Default mode.
+  * `GLOBAL` — [global data consistency](../../../database-management/async-replication/principles.md#consistency-level-global). Additionally can be specified:
+    * `COMMIT_INTERVAL` — [change commit interval](../../../database-management/async-replication/principles.md#commit-interval) in [ISO 8601](https://en.wikipedia.org/wiki/ISO_8601) format. The default value is 10 seconds.
 
 ## Examples {#examples}
 
@@ -154,7 +154,7 @@ WITH (
 );
 ```
 
-The following statement creates replication for [initial synchronization using backup and restore](../../../devops/async-replication-initial-sync.md), retaining unacknowledged changes without an age limit:
+The following statement creates replication for [initial synchronization using backup and restore](../../../database-management/async-replication/initial-sync.md), retaining unacknowledged changes without an age limit:
 
 ```yql
 CREATE ASYNC REPLICATION my_replication_without_initial_scan
@@ -171,6 +171,6 @@ Replication prepares changefeeds in the `PAUSED` state. Wait until they are read
 
 ## See also
 
-* [Initial synchronization using backup and restore](../../../devops/async-replication-initial-sync.md)
+* [Initial synchronization using backup and restore](../../../database-management/async-replication/initial-sync.md)
 * [ALTER ASYNC REPLICATION](alter-async-replication.md)
 * [DROP ASYNC REPLICATION](drop-async-replication.md)

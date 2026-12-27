@@ -17,7 +17,9 @@ The following topics provide comprehensive coverage of the core functionality of
 - [Time to Live (TTL) and data eviction to external storage](ttl.md)
 - [Table data compression](compression.md)
 - [Database limitations](limits-ydb.md)
-- [Asynchronous replication](async-replication.md)
+- [Synchronous replication](synchronous-replication.md)
+- [Asynchronous replication](asynchronous-replication.md)
+- [Data import and export](data-import-export.md)
 - [Bridge mode](./bridge.md)
 - [Data transfer](./transfer.md)
 

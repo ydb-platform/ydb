@@ -1,39 +1,35 @@
 items:
 - name: Импорт и экспорт данных
-  href: ../reference/ydb-cli/export-import/index.md
+  href: export-import/index.md
   items:
   - name: Файловая структура выгрузки
-    href: ../reference/ydb-cli/export-import/file-structure.md
+    href: export-import/file-structure.md
   - name: Выгрузка в файловую систему
-    href: ../reference/ydb-cli/export-import/tools-dump.md
+    href: export-import/tools-dump.md
   - name: Загрузка из файловой системы
-    href: ../reference/ydb-cli/export-import/tools-restore.md
+    href: export-import/tools-restore.md
   - name: Соединение и аутентификация с S3
-    href: ../reference/ydb-cli/export-import/auth-s3.md
+    href: export-import/auth-s3.md
   - name: Выгрузка в S3
-    href: ../reference/ydb-cli/export-import/export-s3.md
+    href: export-import/export-s3.md
   - name: Загрузка из S3
-    href: ../reference/ydb-cli/export-import/import-s3.md
+    href: export-import/import-s3.md
   - name: Выгрузка в NFS
-    href: ../reference/ydb-cli/export-import/export-nfs.md
+    href: export-import/export-nfs.md
   - name: Загрузка из NFS
-    href: ../reference/ydb-cli/export-import/import-nfs.md
+    href: export-import/import-nfs.md
   - name: Импорт данных из файла в существующую таблицу
-    href: ../reference/ydb-cli/export-import/import-file.md
+    href: export-import/import-file.md
 - name: Асинхронная репликация
   items:
   - name: "Обзор: назначение и сценарии применения"
-    href: ../concepts/async-replication-overview.md
+    href: async-replication/index.md
   - name: Принцип работы, согласованность и ограничения
-    href: ../concepts/async-replication.md
-  - name: Подготовка и настройка
-    items:
-    - name: Первоначальная синхронизация с помощью резервного копирования и восстановления
-      href: ../devops/async-replication-initial-sync.md
-  - name: Управление репликацией
-    items:
-    - name: "Приостановка, возобновление, завершение и удаление"
-      href: ../concepts/async-replication-management.md
+    href: async-replication/principles.md
+  - name: Первоначальная синхронизация с помощью резервного копирования и восстановления
+    href: async-replication/initial-sync.md
+  - name: "Приостановка, возобновление, завершение и удаление"
+    href: async-replication/management.md
   - name: Связанные сценарии и справочники
     items:
     - name: CREATE ASYNC REPLICATION
@@ -44,12 +40,11 @@ items:
       href: ../yql/reference/syntax/drop-async-replication.md
 - name: Резервное копирование и восстановление
   href: ../devops/backup-and-recovery/index.md
-  items:
-  - name: Рецепты резервного копирования
-    href: ../recipes/backup/index.md
-    include:
-      mode: link
-      path: ../recipes/backup/toc_p.yaml
+- name: Рецепты резервного копирования
+  href: ../recipes/backup/index.md
+  include:
+    mode: link
+    path: ../recipes/backup/toc_p.yaml
 - name: Миграция
   items:
   - name: Выбор способа миграции

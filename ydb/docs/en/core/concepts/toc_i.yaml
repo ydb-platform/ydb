@@ -26,6 +26,13 @@ items:
     mode: link
 - name: Transactions
   href: transactions.md
+- name: Synchronous replication
+  href: synchronous-replication.md
+- name: Asynchronous replication
+  href: asynchronous-replication.md
+  when: feature_async_replication
+- name: Data import and export
+  href: data-import-export.md
 - name: Change Data Capture (CDC)
   href: cdc.md
   when: feature_changefeed

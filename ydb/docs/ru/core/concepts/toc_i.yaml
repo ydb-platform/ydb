@@ -33,6 +33,12 @@ items:
   href: transactions.md
 - name: Вторичные индексы
   href: secondary_indexes.md
+- name: Синхронная репликация
+  href: synchronous-replication.md
+- name: Асинхронная репликация
+  href: asynchronous-replication.md
+- name: Импорт и экспорт данных
+  href: data-import-export.md
 - name: Change Data Capture (CDC)
   href: cdc.md
   when: feature_changefeed

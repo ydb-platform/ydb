@@ -37,15 +37,15 @@ Any command can be run from the command line with the `--help` option to get hel
 | [admin cluster config replace](../commands/configuration/cluster/replace.md) | Replacing the [cluster](../../../concepts/glossary.md#cluster) dynamic configuration |
 | admin cluster config resolve | Computing the final [cluster](../../../concepts/glossary.md#cluster) dynamic configuration based on the base configuration and override selectors |
 | admin cluster config version | Displaying the [cluster](../../../concepts/glossary.md#cluster) configuration version on nodes |
-| [admin cluster dump](../export-import/tools-dump.md#cluster) | Dumping cluster' metadata to the file system |
-| [admin cluster restore](../export-import/tools-restore.md#cluster) | Restoring cluster' metadata from the file system |
+| [admin cluster dump](../../../database-management/export-import/tools-dump.md#cluster) | Dumping cluster' metadata to the file system |
+| [admin cluster restore](../../../database-management/export-import/tools-restore.md#cluster) | Restoring cluster' metadata from the file system |
 | admin database config fetch | Getting the current dynamic configuration of the [database](../../../concepts/glossary.md#database) |
 | admin database config generate | Generating a [database](../../../concepts/glossary.md#database) dynamic configuration from a static startup configuration |
 | admin database config replace | Replacing the [database](../../../concepts/glossary.md#database) dynamic configuration |
 | admin database config resolve | Computing the final [database](../../../concepts/glossary.md#database) dynamic configuration based on the base configuration and override selectors |
 | admin database config version | Displaying the [database](../../../concepts/glossary.md#database) configuration version |
-| [admin database dump](../export-import/tools-dump.md#db) | Dumping database' data and metadata to the file system |
-| [admin database restore](../export-import/tools-restore.md#db) | Restoring database' data and metadata from the file system |
+| [admin database dump](../../../database-management/export-import/tools-dump.md#db) | Dumping database' data and metadata to the file system |
+| [admin database restore](../../../database-management/export-import/tools-restore.md#db) | Restoring database' data and metadata from the file system |
 | [admin node config init](../commands/configuration/node/init.md) | Initializing [node](../../../concepts/glossary.md#node) configuration |
 | auth get-token | Getting an [authentication token](../../../concepts/glossary.md#auth-token) from authentication parameters |
 | [config info](../commands/config-info.md) | Viewing [connection parameters](../connect.md) |
@@ -62,12 +62,12 @@ Any command can be run from the command line with the `--help` option to get hel
 | debug ping | Checking {{ ydb-short-name }} availability |
 | [discovery list](../commands/discovery-list.md) | List of endpoints |
 | [discovery whoami](../commands/discovery-whoami.md) | Authentication check |
-| [export s3](../export-import/export-s3.md) | Exporting data to S3 storage |
-| [import file csv](../export-import/import-file.md) | Importing data from a CSV file |
-| [import file json](../export-import/import-file.md) | Importing data from a JSON file |
-| [import file parquet](../export-import/import-file.md) | Importing data from a Parquet file |
-| [import file tsv](../export-import/import-file.md) | Importing data from a TSV file |
-| [import s3](../export-import/import-s3.md) | Importing data from S3 storage |
+| [export s3](../../../database-management/export-import/export-s3.md) | Exporting data to S3 storage |
+| [import file csv](../../../database-management/export-import/import-file.md) | Importing data from a CSV file |
+| [import file json](../../../database-management/export-import/import-file.md) | Importing data from a JSON file |
+| [import file parquet](../../../database-management/export-import/import-file.md) | Importing data from a Parquet file |
+| [import file tsv](../../../database-management/export-import/import-file.md) | Importing data from a TSV file |
+| [import s3](../../../database-management/export-import/import-s3.md) | Importing data from S3 storage |
 | [init](../profile/create.md) | Initializing the CLI, creating a [profile](../profile/index.md) |
 | [monitoring healthcheck](../commands/monitoring-healthcheck.md) | Health check |
 | [operation cancel](../operation-cancel.md) | Aborting long-running operations |
@@ -101,10 +101,10 @@ Any command can be run from the command line with the `--help` option to get hel
 | [table ttl set](../table-ttl-set.md) | Setting [TTL](../../../concepts/glossary.md#ttl) parameters for row-oriented and column-oriented [tables](../../../concepts/glossary.md#table) |
 | [table ttl reset](../table-ttl-reset.md) | Resetting [TTL](../../../concepts/glossary.md#ttl) parameters for row-oriented and column-oriented [tables](../../../concepts/glossary.md#table) |
 | [tools copy](../tools-copy.md) | Copying [tables](../../../concepts/glossary.md#table) |
-| [tools dump](../export-import/tools-dump.md#schema-objects) | Dumping individual schema objects to the file system |
+| [tools dump](../../../database-management/export-import/tools-dump.md#schema-objects) | Dumping individual schema objects to the file system |
 | [tools infer csv](../tools-infer.md) | Generate a `CREATE TABLE` SQL query from a CSV file |
 | [tools rename](../commands/tools/rename.md) | Renaming row-oriented [tables](../../../concepts/glossary.md#row-oriented-table) |
-| [tools restore](../export-import/tools-restore.md#schema-objects) | Restoring individual schema objects from the file system |
+| [tools restore](../../../database-management/export-import/tools-restore.md#schema-objects) | Restoring individual schema objects from the file system |
 | [topic create](../topic-create.md) | Creating a [topic](../../../concepts/glossary.md#topic) |
 | [topic alter](../topic-alter.md) | Updating [topic](../../../concepts/glossary.md#topic) parameters and [consumers](../../../concepts/glossary.md#consumer) |
 | [topic drop](../topic-drop.md) | Deleting a [topic](../../../concepts/glossary.md#topic) |

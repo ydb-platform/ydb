@@ -1,6 +1,6 @@
 # Backup and restore via NFS
 
-This recipe describes preparing NFS for the server commands **`export nfs`** and **`import nfs`**: cluster requirements, access rights, step-by-step configuration of the NFS server and clients, feature flags, performance, and diagnostics. See the reference for command syntax: [export to NFS](../../../reference/ydb-cli/export-import/export-nfs.md), [import from NFS](../../../reference/ydb-cli/export-import/import-nfs.md).
+This recipe describes preparing NFS for the server commands **`export nfs`** and **`import nfs`**: cluster requirements, access rights, step-by-step configuration of the NFS server and clients, feature flags, performance, and diagnostics. See the reference for command syntax: [export to NFS](../../../database-management/export-import/export-nfs.md), [import from NFS](../../../database-management/export-import/import-nfs.md).
 
 ## Prerequisites {#nfs-prerequisites}
 
@@ -394,7 +394,7 @@ When diagnosing issues, it is recommended to:
 
 ## Limitations {#nfs-limitations}
 
-- Export and import via NFS support the same object types as export to S3. A detailed list of supported objects is provided in the [export command](../../../reference/ydb-cli/export-import/export-nfs.md) documentation.
+- Export and import via NFS support the same object types as export to S3. A detailed list of supported objects is provided in the [export command](../../../database-management/export-import/export-nfs.md) documentation.
 - Import always creates objects from scratch — you cannot import into existing tables.
 - The `--list` parameter for listing export objects is available only for import from S3 in the current version.
 - The operation is not supported on the Windows platform.

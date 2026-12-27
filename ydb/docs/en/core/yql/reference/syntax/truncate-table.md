@@ -16,7 +16,7 @@ TRUNCATE TABLE <table_name>;
 * The operation cannot be performed if the table has:
     - an [asynchronous secondary index](../../../concepts/query_execution/secondary_indexes.md#async),
     - a [changefeed](alter_table/changefeed.md),
-    - [asynchronous replication](../../../concepts/async-replication.md).
+    - [asynchronous replication](../../../database-management/async-replication/principles.md).
 
 ## Examples
 

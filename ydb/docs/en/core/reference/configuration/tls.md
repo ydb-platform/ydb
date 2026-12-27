@@ -134,7 +134,7 @@ tracing_config:
 
 ## Asynchronous replication
 
-[Asynchronous replication](../../concepts/async-replication.md) synchronizes data between two {{ ydb-short-name }} databases, one of which acts as a client to the other. The use of TLS in such communication is controlled by the `CONNECTION_STRING` parameter in [CREATE ASYNC REPLICATION](../../yql/reference/syntax/create-async-replication.md) queries. For TLS connections, use the `grpcs://` protocol. No changes to the server configuration are required.
+[Asynchronous replication](../../database-management/async-replication/principles.md) synchronizes data between two {{ ydb-short-name }} databases, one of which acts as a client to the other. The use of TLS in such communication is controlled by the `CONNECTION_STRING` parameter in [CREATE ASYNC REPLICATION](../../yql/reference/syntax/create-async-replication.md) queries. For TLS connections, use the `grpcs://` protocol. No changes to the server configuration are required.
 
 When using a custom Certificate Authority (CA), pass its certificate in the `CA_CERT` parameter when creating an asynchronous replication instance.
 

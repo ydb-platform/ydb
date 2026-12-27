@@ -2,6 +2,8 @@
 
 {{ ydb-short-name }} обеспечивает сохранность данных при аппаратных сбоях за счёт [репликации и отказоустойчивости](topology.md#cluster-config). Однако репликация не защищает от **логических ошибок**: случайный `DROP TABLE`, ошибочный массовый `UPDATE` или `DELETE` будут воспроизведены на все реплики. Для защиты от таких сценариев необходимо **резервное копирование** — отдельная копия данных, из которой можно восстановиться.
 
+Способы выгрузки и загрузки данных описаны в разделе [«Импорт и экспорт данных»](../database-management/export-import/index.md).
+
 ## Полное резервное копирование {#full-backup}
 
 Полная резервная копия — это снимок данных таблиц на определённый момент времени. {{ ydb-short-name }} предоставляет несколько способов создания полных резервных копий, от простых к более функциональным.
@@ -23,7 +25,7 @@
 
 ### Дамп в файловую систему {#dump}
 
-Команды [`{{ ydb-cli }} tools dump`](../reference/ydb-cli/export-import/tools-dump.md) и [`{{ ydb-cli }} tools restore`](../reference/ydb-cli/export-import/tools-restore.md) позволяют выгрузить данные в локальную файловую систему и восстановить их обратно.
+Команды [`{{ ydb-cli }} tools dump`](../database-management/export-import/tools-dump.md) и [`{{ ydb-cli }} tools restore`](../database-management/export-import/tools-restore.md) позволяют выгрузить данные в локальную файловую систему и восстановить их обратно.
 
 Подходит для:
 
@@ -33,7 +35,7 @@
 
 ### Экспорт в S3-совместимое хранилище {#s3}
 
-Команды [`{{ ydb-cli }} export s3`](../reference/ydb-cli/export-import/export-s3.md) и [`{{ ydb-cli }} import s3`](../reference/ydb-cli/export-import/import-s3.md) позволяют выгружать и загружать данные во внешнее S3-совместимое хранилище.
+Команды [`{{ ydb-cli }} export s3`](../database-management/export-import/export-s3.md) и [`{{ ydb-cli }} import s3`](../database-management/export-import/import-s3.md) позволяют выгружать и загружать данные во внешнее S3-совместимое хранилище.
 
 Подходит для:
 
@@ -43,7 +45,7 @@
 
 ### Экспорт в NFS {#nfs}
 
-Команды [`{{ ydb-cli }} export nfs`](../reference/ydb-cli/export-import/export-nfs.md) и [`{{ ydb-cli }} import nfs`](../reference/ydb-cli/export-import/import-nfs.md) позволяют выгружать и загружать данные в сетевую файловую систему (NFS), смонтированную на всех хостах кластера {{ ydb-short-name }}. В отличие от [дампа в файловую систему](#dump), выгрузка выполняется на стороне сервера и не требует передачи данных через CLI.
+Команды [`{{ ydb-cli }} export nfs`](../database-management/export-import/export-nfs.md) и [`{{ ydb-cli }} import nfs`](../database-management/export-import/import-nfs.md) позволяют выгружать и загружать данные в сетевую файловую систему (NFS), смонтированную на всех хостах кластера {{ ydb-short-name }}. В отличие от [дампа в файловую систему](#dump), выгрузка выполняется на стороне сервера и не требует передачи данных через CLI.
 
 Подходит для:
 
@@ -134,7 +136,7 @@
 - [Коллекции резервных копий](datamodel/backup-collection.md) — архитектура и ограничения
 - [Рецепты для резервного копирования системных таблеток](../recipes/backup/system-tablet-backup/index.md) — включение и восстановление
 - [Резервное копирование и восстановление](../devops/backup-and-recovery/index.md) — практическое руководство
-- [Справочник export/import](../reference/ydb-cli/export-import/index.md) — команды CLI
+- [Справочник export/import](../database-management/export-import/index.md) — команды CLI
 - Справочник YQL:
   - [`CREATE BACKUP COLLECTION`](../yql/reference/syntax/create-backup-collection.md)
   - [`BACKUP`](../yql/reference/syntax/backup.md)

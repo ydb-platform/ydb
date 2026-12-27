@@ -138,13 +138,13 @@ block-beta
 
 #### Внешнее хранилище {#external-storage}
 
-Для **аварийного восстановления** и защиты от отказов всего кластера регулярно экспортируйте коллекции резервных копий во внешнее хранилище (S3-совместимое хранилище или файловую систему) с помощью [операций export/import](../../reference/ydb-cli/export-import/index.md).
+Для **аварийного восстановления** и защиты от отказов всего кластера регулярно экспортируйте коллекции резервных копий во внешнее хранилище (S3-совместимое хранилище или файловую систему) с помощью [операций export/import](../../database-management/export-import/index.md).
 
 Для экспорта резервных копий во внешнее хранилище используйте {{ ydb-short-name }} CLI:
 
-- [`ydb export s3`](../../reference/ydb-cli/export-import/export-s3.md) для S3-совместимого хранилища.
-- [`ydb export nfs`](../../reference/ydb-cli/export-import/export-nfs.md) для NFS на хостах кластера.
-- [`ydb tools dump`](../../reference/ydb-cli/export-import/tools-dump.md) для файловой системы на локальном компьютере.
+- [`ydb export s3`](../../database-management/export-import/export-s3.md) для S3-совместимого хранилища.
+- [`ydb export nfs`](../../database-management/export-import/export-nfs.md) для NFS на хостах кластера.
+- [`ydb tools dump`](../../database-management/export-import/tools-dump.md) для файловой системы на локальном компьютере.
 
 Каждую резервную копию в цепочке необходимо экспортировать отдельно. Сохраняйте порядок цепочки при экспорте/импорте для успешного восстановления.
 

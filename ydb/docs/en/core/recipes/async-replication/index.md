@@ -68,7 +68,7 @@ Migration stages:
 
 ## Migration Through Asynchronous Replication {#async-replication}
 
-[Asynchronous replication](../../concepts/async-replication.md) transfers data from the source database to the target and applies subsequent changes. During replication:
+[Asynchronous replication](../../database-management/async-replication/principles.md) transfers data from the source database to the target and applies subsequent changes. During replication:
 
 * Target replica tables are read-only until replication completes.
 * Changing the source tables' column set is blocked.
@@ -95,7 +95,7 @@ An initial scan is simpler to set up and suits small datasets. For large dataset
 
 ## Choosing Tables for Replication {#replication-scope}
 
-First determine the application's read consistency requirements. If changes to multiple rows or tables must become visible atomically, include them in one replication instance with `CONSISTENCY_LEVEL = 'GLOBAL'`. The `ROW` mode preserves the order of changes to one key but does not provide atomic visibility of changes to multiple rows. For details, see [consistency levels](../../concepts/async-replication.md#consistency-levels).
+First determine the application's read consistency requirements. If changes to multiple rows or tables must become visible atomically, include them in one replication instance with `CONSISTENCY_LEVEL = 'GLOBAL'`. The `ROW` mode preserves the order of changes to one key but does not provide atomic visibility of changes to multiple rows. For details, see [consistency levels](../../database-management/async-replication/principles.md#consistency-levels).
 
 When choosing replication contents:
 

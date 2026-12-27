@@ -45,10 +45,6 @@ items:
       href: commands/explain-plan.md
     - name: Потоковое чтение таблицы
       href: commands/readtable.md
-  - name: Выгрузка и загрузка данных
-    include:
-      mode: link
-      path: export-import/toc_p.yaml
   - name: Работа с топиками
     items:
     - name: Команды для работы с топиком

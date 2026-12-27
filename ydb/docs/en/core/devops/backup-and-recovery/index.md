@@ -20,7 +20,7 @@ The following commands are used for backup to files:
 - `{{ ydb-cli }} admin database dump` — for backing up the database
 - `{{ ydb-cli }} tools dump` — for backing up individual schema objects or directories
 
-Learn more about these commands in [{#T}](../../reference/ydb-cli/export-import/tools-dump.md).
+Learn more about these commands in [{#T}](../../database-management/export-import/tools-dump.md).
 
 The following commands are used for restoration from a file backup:
 
@@ -28,19 +28,19 @@ The following commands are used for restoration from a file backup:
 - `{{ ydb-cli }} admin database restore` — for restoring the database from a backup
 - `{{ ydb-cli }} tools restore` — for restoring individual schema objects or directories from a backup
 
-Learn more about these commands in [{#T}](../../reference/ydb-cli/export-import/tools-restore.md).
+Learn more about these commands in [{#T}](../../database-management/export-import/tools-restore.md).
 
 ### S3-compatible storage {#s3}
 
-To perform backup to an S3-compatible storage (for example, [AWS S3](https://docs.aws.amazon.com/AmazonS3/latest/dev/Introduction.html)), the `{{ ydb-cli }} export s3` command is used. Follow [the link](../../reference/ydb-cli/export-import/export-s3.md) to the {{ ydb-short-name }} CLI reference for information about this command.
+To perform backup to an S3-compatible storage (for example, [AWS S3](https://docs.aws.amazon.com/AmazonS3/latest/dev/Introduction.html)), the `{{ ydb-cli }} export s3` command is used. Follow [the link](../../database-management/export-import/export-s3.md) to the {{ ydb-short-name }} CLI reference for information about this command.
 
-To perform restoration from a backup created in an S3-compatible storage, the `{{ ydb-cli }} import s3` command is used. Follow [the link](../../reference/ydb-cli/export-import/import-s3.md) to the {{ ydb-short-name }} CLI reference for information about this command.
+To perform restoration from a backup created in an S3-compatible storage, the `{{ ydb-cli }} import s3` command is used. Follow [the link](../../database-management/export-import/import-s3.md) to the {{ ydb-short-name }} CLI reference for information about this command.
 
 ### NFS {#nfs}
 
-To perform backup to [NFS](https://en.wikipedia.org/wiki/Network_File_System) on hosts where {{ ydb-short-name }} is running, the `{{ ydb-cli }} export nfs` command is used. Follow [the link](../../reference/ydb-cli/export-import/export-nfs.md) to the {{ ydb-short-name }} CLI reference for information about this command.
+To perform backup to [NFS](https://en.wikipedia.org/wiki/Network_File_System) on hosts where {{ ydb-short-name }} is running, the `{{ ydb-cli }} export nfs` command is used. Follow [the link](../../database-management/export-import/export-nfs.md) to the {{ ydb-short-name }} CLI reference for information about this command.
 
-To perform restoration from a backup created in [NFS](https://en.wikipedia.org/wiki/Network_File_System) on hosts where {{ ydb-short-name }} is running, the `{{ ydb-cli }} import nfs` command is used. Follow [the link](../../reference/ydb-cli/export-import/import-nfs.md) to the {{ ydb-short-name }} CLI reference for information about this command.
+To perform restoration from a backup created in [NFS](https://en.wikipedia.org/wiki/Network_File_System) on hosts where {{ ydb-short-name }} is running, the `{{ ydb-cli }} import nfs` command is used. Follow [the link](../../database-management/export-import/import-nfs.md) to the {{ ydb-short-name }} CLI reference for information about this command.
 
 For more details on configuring NFS for backup and recovery, see the recipe [Backup and recovery via NFS](../../recipes/backup/nfs-backup/nfs-backup.md).
 

@@ -13,7 +13,7 @@
 - [**YQL**](../../yql/reference/index.md): a SQL dialect optimized for large-scale data and complex processing scenarios.
 - **Relational data model**: supports both [row-oriented](../datamodel/table.md#row-oriented-tables) and [column-oriented](../datamodel/table.md#column-oriented-tables) tables, enabling efficient handling of both transactional (OLTP) and analytical (OLAP) workloads within a single system.
 - **Hierarchical namespace**: tables, topics, and other [objects](../datamodel/index.md) are organized in a hierarchical namespace, similar to a filesystem.
-- [**Asynchronous replication**](../async-replication.md): near real-time data synchronization between {{ ydb-short-name }} databases — both within a single cluster and across different clusters.
+- [**Asynchronous replication**](../../database-management/async-replication/principles.md): near real-time data synchronization between {{ ydb-short-name }} databases — both within a single cluster and across different clusters.
 - **Streaming data processing and distribution**:
   - **Topics**: storage and streaming delivery of unstructured messages to multiple subscribers. Supports the [Kafka protocol](../../reference/kafka-api/index.md).
   - [**Change Data Capture (CDC)**](../cdc.md): built-in stream of table data changes published as a topic.

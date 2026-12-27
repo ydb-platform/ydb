@@ -142,13 +142,13 @@ Backups in the cluster are in the same failure zone as the protected data. If th
 
 #### External storage {#external-storage}
 
-For **disaster recovery** and protection against failures of the entire cluster, regularly export backup collections to external storage (S3-compatible storage or file system) using [export/import operations](../../reference/ydb-cli/export-import/index.md).
+For **disaster recovery** and protection against failures of the entire cluster, regularly export backup collections to external storage (S3-compatible storage or file system) using [export/import operations](../../database-management/export-import/index.md).
 
 To export backups to external storage, use the {{ ydb-short-name }} CLI:
 
-- [`ydb export s3`](../../reference/ydb-cli/export-import/export-s3.md) for S3-compatible storage.
-- [`ydb export nfs`](../../reference/ydb-cli/export-import/export-nfs.md) for NFS on cluster hosts.
-- [`ydb tools dump`](../../reference/ydb-cli/export-import/tools-dump.md) for file system on a local computer.
+- [`ydb export s3`](../../database-management/export-import/export-s3.md) for S3-compatible storage.
+- [`ydb export nfs`](../../database-management/export-import/export-nfs.md) for NFS on cluster hosts.
+- [`ydb tools dump`](../../database-management/export-import/tools-dump.md) for file system on a local computer.
 
 Each backup in the chain must be exported separately. Preserve the chain order during export/import for successful recovery.
 

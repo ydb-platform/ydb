@@ -2480,6 +2480,65 @@ FROM `{table_name}`"""
             kikimr.ydb_client.query(f"DROP STREAMING QUERY `{name}`;")
 
     @pytest.mark.parametrize("local_topics", [True, False])
+    @pytest.mark.parametrize(
+        "predicate, pushed_fragment, expected",
+        [
+            pytest.param('attrs.scores["foo"] = 42', '`scores`)["foo"]', ["foo", "both"], id="literal"),
+            pytest.param("attrs.scores[k] = 42", "`scores`)[`k`]", ["bar", "both"], id="variable"),
+            pytest.param('flags["обед"u]', '`flags`)["обед"]', ["bar", "both"], id="utf8_bool"),
+            pytest.param(
+                'COALESCE(attrs.scores["foo"] = 42, false) AND doc["foo"] IS NOT NULL',
+                '`scores`)["foo"]',
+                ["both"],
+                id="json_partial_and",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("kikimr", [{"enable_shared_reading_structured_json_parsing": True}], indirect=["kikimr"])
+    def test_read_topic_shared_reading_dict_lookup(
+        self,
+        kikimr: Kikimr,
+        entity_name: Callable[[str], str],
+        local_topics: bool,
+        predicate: str,
+        pushed_fragment: str,
+        expected: list[str],
+    ) -> None:
+        name = entity_name("dict_lookup_query")
+        inp, out, endpoint = self.get_io_names(kikimr, "dict_lookup", local_topics, entity_name, shared=True)
+        kikimr.ydb_client.query(f"""
+            CREATE STREAMING QUERY `{name}` AS
+            DO BEGIN
+                INSERT INTO {out}
+                SELECT UNWRAP(label) AS label FROM {inp}
+                WITH (FORMAT="json_each_row", SCHEMA=(
+                    attrs Struct<scores: Dict<String, Int>?>, flags Dict<Utf8, Bool>, k String, doc Json, label String
+                ))
+                WHERE {predicate}
+            END DO;
+        """)
+        try:
+            self.wait_completed_checkpoints(kikimr, name)
+            path = f"{kikimr.get_database_name()}/{name}"
+            for operator in self._pq_source_operators(kikimr, path):
+                pushed = operator["Filter (shared reading)"]
+                assert pushed_fragment in pushed
+                # JSON bracket access uses a Yson lookup UDF and must stay local.
+                assert "`doc`" not in pushed
+
+            data = [
+                '{"attrs":{},"flags":{},"k":"foo","doc":{},"label":"missing"}',
+                '{"attrs":{"scores":{}},"flags":{"other":true},"k":"foo","doc":{"foo":1},"label":"empty"}',
+                '{"attrs":{"scores":{"foo":42,"bar":0}},"flags":{"обед":false},"k":"bar","doc":{},"label":"foo"}',
+                '{"attrs":{"scores":{"bar":42}},"flags":{"обед":true},"k":"bar","doc":{"foo":1},"label":"bar"}',
+                '{"attrs":{"scores":{"foo":42}},"flags":{"обед":true},"k":"foo","doc":{"foo":1},"label":"both"}',
+            ]
+            self.write_stream(data, endpoint=endpoint)
+            assert self.read_stream(len(expected), topic_path=self.output_topic, endpoint=endpoint) == expected
+        finally:
+            kikimr.ydb_client.query(f"DROP STREAMING QUERY `{name}`;")
+
+    @pytest.mark.parametrize("local_topics", [True, False])
     @pytest.mark.parametrize("kikimr", [{"enable_shared_reading_structured_json_parsing": True}], indirect=["kikimr"])
     def test_read_topic_shared_reading_structured_parsing(
         self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool

@@ -262,7 +262,7 @@ Y_UNIT_TEST_SUITE(StreamingHistoryReplay) {
             END DO
         )", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic));
         ExecQuery(R"(ALTER STREAMING QUERY historyQuery SET (RUN = TRUE, RESOURCE_POOL = "unknown_pool"))", NYdb::EStatus::NOT_FOUND,
-            R"(Resource pool "unknown_pool" does not exist)");
+            "Resource pool unknown_pool not found or you don't have access permissions");
         ExecQuery(ExplicitForceFalse ? R"(ALTER STREAMING QUERY historyQuery SET (RESOURCE_POOL = "default", FORCE = FALSE))"
                                      : R"(ALTER STREAMING QUERY historyQuery SET (RESOURCE_POOL = "default"))");
         ReadTopicMessages(OutputTopic, { "backlog" });

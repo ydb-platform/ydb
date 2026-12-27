@@ -544,10 +544,12 @@ common:
     to: /concepts/query_execution/federated_query/$1
 
 ru:
+  - from: /database-management/backup-and-recovery/recipes(?:[.]html|[.]md)?/?$
+    to: /devops/backup-and-recovery/index
   - from: /recipes/backup/index(?:[.]html|[.]md)?/?$
-    to: /database-management/backup-and-recovery/recipes
+    to: /devops/backup-and-recovery/index
   - from: /recipes/backup/?$
-    to: /database-management/backup-and-recovery/recipes
+    to: /devops/backup-and-recovery/index
   - from: /recipes/backup/backup-collections/exporting-to-external-storage(?:[.]html|[.]md)?/?$
     to: /database-management/backup-and-recovery/backup-collections/exporting-to-external-storage
   - from: /recipes/backup/backup-collections/getting-started(?:[.]html|[.]md)?/?$
@@ -668,10 +670,12 @@ ru:
     to: /devops/concepts/node-authorization.md
 
 en:
+  - from: /database-management/backup-and-recovery/recipes(?:[.]html|[.]md)?/?$
+    to: /devops/backup-and-recovery/index
   - from: /recipes/backup/index(?:[.]html|[.]md)?/?$
-    to: /database-management/backup-and-recovery/recipes
+    to: /devops/backup-and-recovery/index
   - from: /recipes/backup/?$
-    to: /database-management/backup-and-recovery/recipes
+    to: /devops/backup-and-recovery/index
   - from: /recipes/backup/backup-collections/exporting-to-external-storage(?:[.]html|[.]md)?/?$
     to: /database-management/backup-and-recovery/backup-collections/exporting-to-external-storage
   - from: /recipes/backup/backup-collections/getting-started(?:[.]html|[.]md)?/?$

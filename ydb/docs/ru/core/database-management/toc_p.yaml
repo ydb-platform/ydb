@@ -52,8 +52,6 @@ items:
     include:
       mode: link
       path: backup-and-recovery/backup-collections/toc_p.yaml
-  - name: Рецепты резервного копирования
-    href: backup-and-recovery/recipes.md
 - name: Миграция
   items:
   - name: Выбор способа миграции

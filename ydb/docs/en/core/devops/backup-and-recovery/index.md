@@ -8,6 +8,12 @@ Backup is used to protect against such scenarios and allows restoring data from 
 
 {{ ydb-short-name }} provides several solutions for performing backup and recovery. For conceptual information and comparison of backup methods, see [backup concepts](../../concepts/backup.md).
 
+## Practical guides {#recipes}
+
+- [Create, validate, and restore backup collections](../../database-management/backup-and-recovery/backup-collections/index.md)
+- [Configure NFS for backup and restore](../../database-management/export-import/nfs-backup.md)
+- [Configure system tablet backups and recover system tablets](../system-tablet-backup/index.md)
+
 {% include [_includes/backup_and_recovery/options_overlay.md](../_includes/backup_and_recovery/options_overlay.md) %}
 
 ## {{ ydb-short-name }} CLI {#cli}

@@ -59,8 +59,6 @@ items:
     include:
       mode: link
       path: backup-and-recovery/backup-collections/toc_p.yaml
-  - name: Backup recipes
-    href: backup-and-recovery/recipes.md
 - name: Migration
   items:
   - name: Choosing a migration method

@@ -8,6 +8,12 @@
 
 {{ ydb-short-name }} предоставляет несколько решений для выполнения резервного копирования и восстановления. Концептуальную информацию и сравнение методов резервного копирования см. в [концепциях резервного копирования](../../concepts/backup.md).
 
+## Практические руководства {#recipes}
+
+- [Создание, проверка и восстановление коллекций резервных копий](../../database-management/backup-and-recovery/backup-collections/index.md)
+- [Настройка NFS для резервного копирования и восстановления](../../database-management/export-import/nfs-backup.md)
+- [Настройка резервного копирования и восстановление системных таблеток](../system-tablet-backup/index.md)
+
 {% include [_includes/backup_and_recovery/options_overlay.md](../_includes/backup_and_recovery/options_overlay.md) %}
 
 ## {{ ydb-short-name }} CLI {#cli}

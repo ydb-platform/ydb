@@ -46,7 +46,8 @@ bool TTxWriteIndex::Execute(TTransactionContext& txc, const TActorContext& ctx) 
         {"tabletId", Self->TabletID()},
         {"externalTaskId", changes->GetTaskIdentifier()});
     Y_ABORT_UNLESS(Self->TablesManager.HasPrimaryIndex());
-    if (!PrepareAccessorData(txc.DB, *Ev->Get(), *Self->ColumnShardConfig, Self->TablesManager.GetDictionaryIds())) {
+    if (Ev->Get()->GetPutStatus() == NKikimrProto::OK && !changes->ShouldCancel(Self->MutableIndexAs<NOlap::TColumnEngineForLogs>()) &&
+        !PrepareAccessorData(txc.DB, *Ev->Get(), *Self->ColumnShardConfig, Self->TablesManager.GetDictionaryIds())) {
         return false;
     }
     txc.DB.NoMoreReadsForTx();

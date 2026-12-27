@@ -278,7 +278,7 @@ struct TFixture {
 };
 
 NSubColumns::TParsedJsonPath Parse(TStringBuf path) {
-    auto parsed = NSubColumns::ParseJsonPath(path);
+    auto parsed = NSubColumns::ParseJsonPathAsSubcolumn(path);
     UNIT_ASSERT_C(parsed.IsSuccess(), parsed.GetErrorMessage());
     return parsed.DetachResult();
 }

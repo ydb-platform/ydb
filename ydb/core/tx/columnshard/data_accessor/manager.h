@@ -57,13 +57,73 @@ class TActorAccessorsManager: public IDataAccessorsManager {
 private:
     using TBase = IDataAccessorsManager;
 
-    void DoAskData(const std::shared_ptr<TDataAccessorsRequest>& request) override;
+    virtual void DoAskData(const std::shared_ptr<TDataAccessorsRequest>& request) override {
+        class TAdapterCallback: public TGeneralCache::ICallback {
+        private:
+            std::shared_ptr<IDataAccessorRequestsSubscriber> AccessorsCallback;
+            const ui64 RequestId;
 
-    void DoAddPortion(const std::shared_ptr<TPortionDataAccessor>& accessor) override;
-    void DoRemovePortion(const TPortionInfo::TConstPtr& portion) override;
+            virtual bool DoIsAborted() const override {
+                return AccessorsCallback->GetAbortionFlag() && AccessorsCallback->GetAbortionFlag()->Val();
+            }
+
+            virtual void DoOnResultReady(THashMap<NGeneralCache::TGlobalPortionAddress, TGeneralCache::TObject>&& objectAddresses,
+                THashSet<NGeneralCache::TGlobalPortionAddress>&& removedAddresses,
+                ::NKikimr::NGeneralCache::NPublic::TErrorAddresses<NGeneralCache::TPortionsMetadataCachePolicy>&& errorAddresses) override {
+                THashMap<ui64, std::shared_ptr<TPortionDataAccessor>> objects;
+                for (auto&& i : objectAddresses) {
+                    objects.emplace(i.first.GetPortionId(), i.second.GetPortionAccessorVerified());
+                }
+                TDataAccessorsResult result;
+                result.AddData(std::move(objects));
+                result.AddRemovedData(std::move(removedAddresses));
+                for (auto&& i : errorAddresses.GetErrors()) {
+                    result.AddError(i.first.GetPathId(), i.second);
+                }
+                AccessorsCallback->OnResult(RequestId, std::move(result));
+            }
+
+        public:
+            TAdapterCallback(const std::shared_ptr<IDataAccessorRequestsSubscriber>& accCallback, const ui64 requestId)
+                : AccessorsCallback(accCallback)
+                , RequestId(requestId)
+            {
+            }
+        };
+
+        NKikimr::NGeneralCache::TServiceOperator<NGeneralCache::TPortionsMetadataCachePolicy>::AskObjects(request->GetConsumer(),
+            request->BuildAddresses(GetTabletActorId()),
+            std::make_shared<TAdapterCallback>(request->ExtractSubscriber(), request->GetRequestId()));
+    }
+
+    virtual void DoAddPortion(const std::shared_ptr<TPortionDataAccessor>& accessor) override {
+        for (const auto& record : accessor->GetRecordsVerified()) {
+            if (std::dynamic_pointer_cast<NArrow::NAccessor::TSubColumnsAccessorData>(record.GetMeta().GetAdditionalAccessorData())) {
+                return;
+            }
+        }
+        THashMap<NGeneralCache::TGlobalPortionAddress, TGeneralCache::TObject> add;
+        THashSet<NGeneralCache::TGlobalPortionAddress> remove;
+        NGeneralCache::TGlobalPortionAddress address(GetTabletActorId(), accessor->GetPortionInfo().GetAddress());
+        add.emplace(address, TGeneralCache::TObject(accessor));
+        NKikimr::NGeneralCache::TServiceOperator<NGeneralCache::TPortionsMetadataCachePolicy>::ModifyObjects(
+            GetTabletActorId(), std::move(add), std::move(remove));
+    }
+
+    virtual void DoRemovePortion(const TPortionInfo::TConstPtr& portion) override {
+        THashMap<NGeneralCache::TGlobalPortionAddress, TGeneralCache::TObject> add;
+        THashSet<NGeneralCache::TGlobalPortionAddress> remove;
+        remove.emplace(NGeneralCache::TGlobalPortionAddress(GetTabletActorId(), portion->GetAddress()));
+        NKikimr::NGeneralCache::TServiceOperator<NGeneralCache::TPortionsMetadataCachePolicy>::ModifyObjects(
+            GetTabletActorId(), std::move(add), std::move(remove));
+    }
 
 public:
-    explicit TActorAccessorsManager(const NActors::TActorId& tabletActorId);
+    explicit TActorAccessorsManager(const NActors::TActorId& tabletActorId)
+        : TBase(tabletActorId)
+    {
+        YDB_LOG_ENSURE(!!tabletActorId);
+    }
 };
 
 }   // namespace NKikimr::NOlap::NDataAccessorControl

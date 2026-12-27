@@ -1,7 +1,8 @@
 items:
 - name: Data import and export
-  href: export-import/index.md
   items:
+  - name: "Overview: purpose and use cases"
+    href: export-import/index.md
   - name: File structure of data export
     href: export-import/file-structure.md
   - name: Exporting data to the file system

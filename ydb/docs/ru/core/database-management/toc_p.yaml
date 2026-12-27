@@ -1,7 +1,8 @@
 items:
 - name: Импорт и экспорт данных
-  href: export-import/index.md
   items:
+  - name: "Обзор: назначение и сценарии применения"
+    href: export-import/index.md
   - name: Файловая структура выгрузки
     href: export-import/file-structure.md
   - name: Выгрузка в файловую систему

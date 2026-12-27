@@ -1,19 +1,27 @@
 # Data import and export
 
-{{ ydb-short-name }} CLI contains a set of commands for exporting and importing data and descriptions of data schema objects. Data export can be used both for creating backups for subsequent recovery and for other purposes.
+Export saves table data and schema object definitions to files. You can use these files to restore objects in the original {{ ydb-short-name }} database or move them to another database.
 
-- [Export file structure](../file-structure.md), used both when exporting to a file system and when exporting to an S3-compatible object storage.
-- [Exporting cluster metadata to a file system using `admin cluster dump`](../tools-dump.md#cluster)
-- [Importing cluster metadata from a file system using `admin cluster restore`](../tools-restore.md#cluster)
-- [Exporting database data and metadata to a file system using `admin database dump`](../tools-dump.md#db)
-- [Importing database data and metadata from a file system using `admin database restore`](../tools-restore.md#db)
-- [Exporting individual schema objects to a file system using `tools dump`](../tools-dump.md#schema-objects)
-- [Importing individual schema objects from a file system using `tools restore`](../tools-restore.md#schema-objects)
-- [Connection and authentication when working with an S3-compatible object storage](../auth-s3.md)
-- [Exporting to an S3-compatible object storage `export s3`](../export-s3.md)
-- [Importing from an S3-compatible object storage `import s3`](../import-s3.md)
-- [Configuring NFS for backup](../../../recipes/backup/nfs-backup/nfs-backup.md)
-- [Exporting to NFS `export nfs`](../export-nfs.md)
-- [Importing from NFS `import nfs`](../import-nfs.md)
+## Use cases
+
+- **Create a backup.** Keep an export for later recovery. Check which object types the export method supports and what it saves for each type. For example, an S3 export saves only the schema of a topic.
+- **Move data to another database.** For a one-time transfer, export the objects you need and import them into the target database. Changes written after the export require a separate transfer. If the application continues to write and you need to minimize downtime during cutover, see the [comparison of migration methods](../../../recipes/async-replication/index.md#approach-to-downtime).
+- **Load rows into an existing table.** If the data is already in CSV, TSV, JSON, or Parquet files, use [file import](../import-file.md). When a primary key matches an existing row, the import updates that row.
+
+## Choosing where to store and restore an export
+
+**Client file system.** To keep the files on the machine running the {{ ydb-short-name }} CLI, choose the commands that match what you want to copy.
+
+| What to copy | Export | Restore |
+| --- | --- | --- |
+| Individual schema objects | [`tools dump`](../tools-dump.md#schema-objects) | [`tools restore`](../tools-restore.md#schema-objects) |
+| Database data and metadata | [`admin database dump`](../tools-dump.md#db) | [`admin database restore`](../tools-restore.md#db) |
+| Cluster metadata | [`admin cluster dump`](../tools-dump.md#cluster) | [`admin cluster restore`](../tools-restore.md#cluster) |
+
+**S3-compatible object storage.** To keep the copy in a bucket, [configure access to S3](../auth-s3.md). The {{ ydb-short-name }} server [exports objects to the bucket](../export-s3.md) and [imports them from the bucket](../import-s3.md).
+
+**Network File System (NFS).** If the cluster has access to a shared file system, [configure NFS for backups](../../../recipes/backup/nfs-backup/nfs-backup.md). The server can then [export objects to NFS](../export-nfs.md) and [restore them from NFS](../import-nfs.md).
+
+For the layout of schema and data files, see [Export file structure](../file-structure.md).
 
 {% include [_includes/options_overlay.md](options_overlay.md) %}

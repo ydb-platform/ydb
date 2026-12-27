@@ -473,18 +473,18 @@ Y_UNIT_TEST_SUITE(ServiceInitializerFactories) {
         }
     }
 
-    Y_UNIT_TEST(LegacyDefaultsPrepareWorkloadManagerGateway) {
+    Y_UNIT_TEST(EmptyServiceFactoriesDoNotPrepareWorkloadManagerGateway) {
         for (bool withFactories : {false, true}) {
             TRunner runner(withFactories ? std::make_shared<TModuleFactories>() : nullptr);
             NKikimrConfig::TAppConfig config;
             TKikimrRunConfig runConfig(config);
             runConfig.ServicesMask.DisableAll();
             auto initializers = runner.CreateServiceInitializersList(runConfig, runConfig.ServicesMask);
-            UNIT_ASSERT(runner.GetAppData().WorkloadManagerGateway);
+            UNIT_ASSERT(!runner.GetAppData().WorkloadManagerGateway);
         }
     }
 
-    Y_UNIT_TEST(ExplicitFactoriesReplaceDefaultsAndKeepOrder) {
+    Y_UNIT_TEST(ExplicitFactoriesKeepOrder) {
         auto factories = std::make_shared<TModuleFactories>();
         TVector<ui32> calls;
         auto makeFactory = [&](ui32 id) {
@@ -506,18 +506,18 @@ Y_UNIT_TEST_SUITE(ServiceInitializerFactories) {
         UNIT_ASSERT(!runner.GetAppData().WorkloadManagerGateway);
     }
 
-    Y_UNIT_TEST(LegacyAppDataDefaultsPrepareKqpScheduler) {
+    Y_UNIT_TEST(EmptyAppDataFactoriesDoNotPrepareKqpScheduler) {
         for (bool withFactories : {false, true}) {
             TRunner runner(withFactories ? std::make_shared<TModuleFactories>() : nullptr);
             NKikimrConfig::TAppConfig config;
             TKikimrRunConfig runConfig(config);
             runConfig.ServicesMask.DisableAll();
             runner.InitializeAppData(runConfig);
-            UNIT_ASSERT(runner.GetAppData().KqpComputeScheduler);
+            UNIT_ASSERT(!runner.GetAppData().KqpComputeScheduler);
         }
     }
 
-    Y_UNIT_TEST(ExplicitAppDataFactoriesReplaceDefaultsAndKeepOrder) {
+    Y_UNIT_TEST(ExplicitAppDataFactoriesKeepOrder) {
         class TInitializer : public IAppDataInitializer {
             TVector<ui32>& Calls;
             const ui32 Id;

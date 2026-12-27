@@ -4,13 +4,7 @@
 #include "service_initializer.h"
 #include "kikimr_services_initializers.h"
 
-#include <ydb/core/driver_lib/columnshard/init/initializers.h>
 #include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
-#include <ydb/core/driver_lib/federated_query/init/initializers.h>
-#include <ydb/core/driver_lib/http_proxy/init/initializers.h>
-#include <ydb/core/driver_lib/kqp/init/initializers.h>
-#include <ydb/core/driver_lib/long_tx_service/init/initializers.h>
-#include <ydb/core/driver_lib/workload_manager/init/initializers.h>
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
 #include <ydb/core/kqp/common/simple/services.h>
@@ -1870,16 +1864,11 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
         AppData->UdfStoreConfig.CopyFrom(runConfig.AppConfig.GetUdfStoreConfig());
     }
 
-    auto initializerFactories = ModuleFactories
-        ? ModuleFactories->AppDataInitializerFactories
-        : TVector<TAppDataInitializersFactory>{};
-    // TODO: Remove the compatibility default after all server entry points supply their app-data initializers.
-    if (initializerFactories.empty()) {
-        initializerFactories = {CreateKqpAppDataInitializer};
-    }
-    for (const auto& factory : initializerFactories) {
-        if (auto initializer = factory({runConfig.AppConfig, this})) {
-            initializer->Initialize(AppData.Get());
+    if (ModuleFactories) {
+        for (const auto& factory : ModuleFactories->AppDataInitializerFactories) {
+            if (auto initializer = factory({runConfig.AppConfig, this})) {
+                initializer->Initialize(AppData.Get());
+            }
         }
     }
 
@@ -2340,34 +2329,14 @@ TIntrusivePtr<TServiceInitializersList> TKikimrRunner::CreateServiceInitializers
         sil->AddServiceInitializer(new TYqlLogsInitializer(runConfig));
     }
 
-    auto initializerFactories = ModuleFactories
-        ? ModuleFactories->ServiceInitializerFactories
-        : TVector<TServiceInitializersFactory>{};
-    // TODO: Remove the compatibility defaults after all server entry points supply their initializers.
-    if (initializerFactories.empty()) {
-        TFederatedQueryDependencies fqDependencies;
-        if (ModuleFactories) {
-            fqDependencies.PqCmConnections = ModuleFactories->PqCmConnections;
-            fqDependencies.FolderServiceFactory = ModuleFactories->FolderServiceFactory;
-            fqDependencies.AdditionalComputationNodeFactories = ModuleFactories->AdditionalComputationNodeFactories;
-        }
-        initializerFactories = {
-            CreateWorkloadManagerServiceInitializer,
-            CreateFederatedQueryServiceInitializerFactory(std::move(fqDependencies)),
-            CreateKqpServiceInitializer,
-            CreateHttpProxyServiceInitializer,
-            CreateLongTxServiceInitializer,
-            CreateColumnShardServiceInitializer,
-        };
-    }
-
-    const TServiceInitializerContext context{
-        runConfig.AppConfig, serviceMask, runConfig.NodeId, AppData.Get(), actorSystemInfo, this,
-        ModuleFactories ? ModuleFactories->QueryReplayBackendFactory : nullptr,
-        MakeGRpcServersManagerId(runConfig.NodeId)};
-    for (const auto& factory : initializerFactories) {
-        if (auto initializer = factory(context)) {
-            moduleInitializers->AddServiceInitializer(std::move(initializer));
+    if (ModuleFactories) {
+        const TServiceInitializerContext context{
+            runConfig.AppConfig, serviceMask, runConfig.NodeId, AppData.Get(), actorSystemInfo, this,
+            ModuleFactories->QueryReplayBackendFactory, MakeGRpcServersManagerId(runConfig.NodeId)};
+        for (const auto& factory : ModuleFactories->ServiceInitializerFactories) {
+            if (auto initializer = factory(context)) {
+                moduleInitializers->AddServiceInitializer(std::move(initializer));
+            }
         }
     }
     ModuleServiceInitializers = moduleInitializers;

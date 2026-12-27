@@ -19,7 +19,8 @@ public:
     bool TryOnWrite();
 
     // Returns WriteCount and AckCount after applying this ack.
-    std::pair<ui64, ui64> OnAck();
+    // If supplied, completion is signalled by the caller after releasing the session lock.
+    std::pair<ui64, ui64> OnAck(NThreading::TPromise<TStatus>* completion = nullptr);
 
     // Drop unacked writes from an aborted write session; fails WaitAllAcks if already waiting.
     // Clears seal on wait failure so the client may write and finalize again.

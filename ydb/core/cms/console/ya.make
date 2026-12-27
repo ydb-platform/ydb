@@ -98,6 +98,7 @@ PEERDIR(
     ydb/core/config/init
     ydb/core/control/lib
     ydb/core/engine/minikql
+    ydb/core/kqp/event_log
     ydb/core/mind
     ydb/core/node_whiteboard
     ydb/core/path_aliasing

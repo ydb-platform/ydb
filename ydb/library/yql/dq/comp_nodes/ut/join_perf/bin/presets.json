@@ -108,6 +108,9 @@
     ,"TpchPartsuppSupplier": [
         [524288, 128]
     ]
+    ,"TpchQ22SingletonCross": [
+        [262144, 1]
+    ]
     ,"TpcdsFactItem": [
         [1048576, 16384]
     ]

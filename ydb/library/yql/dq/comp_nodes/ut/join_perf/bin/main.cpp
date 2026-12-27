@@ -205,8 +205,8 @@ int main(int argc, char** argv) {
             joinKinds.push_back(NKikimr::NMiniKQL::ParseJoinKind(TString(option->CurVal())));
         });
     opts.AddLongOption("filter")
-        .Help("join filter pushed into the hash joins: none, left, right, common "
-              "or all. "
+        .Help("join filter pushed into the hash joins: none, left, right, common, "
+              "all, greater, not-equal or scaled-greater. "
               "May be repeated. Map and grace skip anything but none")
         .Handler1([&](const NLastGetopt::TOptsParser* option) {
             filters.push_back(NKikimr::NMiniKQL::ParseFilter(TString(option->CurVal())));

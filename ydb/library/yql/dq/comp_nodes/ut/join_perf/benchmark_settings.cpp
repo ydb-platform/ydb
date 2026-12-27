@@ -194,6 +194,12 @@ TString FilterOptionName(ETestedFilter filter) {
         return "common";
     case ETestedFilter::kAll:
         return "all";
+    case ETestedFilter::kGreater:
+        return "greater";
+    case ETestedFilter::kNotEqual:
+        return "not-equal";
+    case ETestedFilter::kScaledGreater:
+        return "scaled-greater";
     }
     Y_ABORT("unreachable");
 }
@@ -259,7 +265,17 @@ ETestedFilter ParseFilter(const TString& spec) {
     if (spec == "all") {
         return ETestedFilter::kAll;
     }
-    throw std::runtime_error{"unknown filter '" + spec + "', expected none, left, right, common or all"};
+    if (spec == "greater") {
+        return ETestedFilter::kGreater;
+    }
+    if (spec == "not-equal") {
+        return ETestedFilter::kNotEqual;
+    }
+    if (spec == "scaled-greater") {
+        return ETestedFilter::kScaledGreater;
+    }
+    throw std::runtime_error{"unknown filter '" + spec +
+                             "', expected none, left, right, common, all, greater, not-equal or scaled-greater"};
 }
 
 EJoinKind ParseJoinKind(const TString& spec) {

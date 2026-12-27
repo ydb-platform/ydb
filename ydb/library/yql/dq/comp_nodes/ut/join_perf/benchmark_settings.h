@@ -16,7 +16,7 @@ enum class ETestedInputFlavour { kSameSizeTable, kLittleRightTable };
 enum class ETestedPayload { kNarrow, kWide, kTpc };
 // Hash-join predicates pushed into DqBlockHashJoin / DqScalarHashJoin. Map and
 // grace ignore them.
-enum class ETestedFilter { kNone, kLeft, kRight, kCommon, kAll };
+enum class ETestedFilter { kNone, kLeft, kRight, kCommon, kAll, kGreater, kNotEqual, kScaledGreater };
 
 inline constexpr int DefaultStringBytes = 27;
 inline constexpr int DefaultWidePayloadColumns = 16;

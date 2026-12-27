@@ -3148,6 +3148,45 @@ PRAGMA ydb.OptimizerHints = '
                              << plan << "\n" << ast);
     }
 
+    Y_UNIT_TEST_TWIN(PipelineKeepsPartitionedBuildScanSeparate, ServiceEnabled) {
+        const TVector<TString> tables = {"a", "b"};
+        auto settings = MakeHashCompatibilitySettings(tables);
+        if (ServiceEnabled) {
+            settings.AppConfig.MutableTableServiceConfig()->SetEnablePartialQueryExecution(NKqpProto::TPartialQueryExecution::PIPELINED);
+        }
+        TKikimrRunner kikimr(settings);
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        CreateHashCompatibilityTables(session, tables);
+
+        const auto check = [&](TStringBuf pragma, bool pipelined) {
+            const auto prepared = CompilePreparedQuery(kikimr, TStringBuilder() << pragma << R"(
+                PRAGMA ydb.UseBlockHashJoin = 'true';
+                PRAGMA ydb.OptShuffleElimination = 'true';
+                PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';
+                SELECT a.id, b.payload FROM `/Root/a` AS a JOIN `/Root/b` AS b ON a.k = b.id;
+            )");
+            const auto& query = prepared->GetPhysicalQuery();
+            UNIT_ASSERT_VALUES_EQUAL(query.TransactionsSize(), 1);
+            const auto& stages = query.GetTransactions(0).GetStages();
+            const auto join = std::find_if(stages.begin(), stages.end(), [](const auto& stage) {
+                return TStringBuf(stage.GetProgramAst()).Contains("BlockHashJoinCore");
+            });
+            UNIT_ASSERT_C(join != stages.end(), query.GetQueryAst());
+            UNIT_ASSERT_VALUES_EQUAL_C(join->InputsSize(), pipelined ? 2 : 1, query.GetQueryAst());
+            UNIT_ASSERT(join->GetInputs(0).GetHashShuffle().HasColumnShardHashV1());
+            if (pipelined) {
+                UNIT_ASSERT(join->GetInputs(1).HasMap());
+                UNIT_ASSERT(join->GetPipelineBreaker() == NKqpProto::TKqpPhyStage::JOIN_BUILD);
+                UNIT_ASSERT_VALUES_EQUAL(join->BuildInputIndicesSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(join->GetBuildInputIndices(0), 1);
+            }
+        };
+        check("PRAGMA ydb.EnablePartialQueryExecution = 'default';", false);
+        check("", ServiceEnabled);
+        check("PRAGMA ydb.EnablePartialQueryExecution = 'pipelined';", true);
+        check("PRAGMA ydb.EnablePartialQueryExecution = 'lookahead';", true);
+    }
+
     Y_UNIT_TEST(LegacyRboKeepsOneShuffleWithBothSidesEnabled) {
         const TVector<TString> tables = {"a", "b"};
         auto settings = MakeHashCompatibilitySettings(tables);

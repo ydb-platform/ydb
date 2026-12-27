@@ -71,7 +71,6 @@ struct TModuleFactories {
     std::shared_ptr<const IFederatedQueryGrpcServicesFactory> FederatedQueryGrpcServicesFactory;
 
     // Initializers are created after the runner configuration is available.
-    // Only explicitly supplied initializers are invoked.
     TVector<TAppDataInitializersFactory> AppDataInitializerFactories;
     TVector<TServiceInitializersFactory> ServiceInitializerFactories;
 

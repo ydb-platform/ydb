@@ -1,4 +1,6 @@
-# Recovering system tablets {#recovery-guide}
+# Recovering system tablets
+
+<a id="recovery-guide"></a>
 
 {% note info %}
 

@@ -1,4 +1,6 @@
-# Enabling and configuring backup of system tablets {#enabling-backup}
+# Enabling and configuring backup of system tablets
+
+<a id="enabling-backup"></a>
 
 {% note info %}
 

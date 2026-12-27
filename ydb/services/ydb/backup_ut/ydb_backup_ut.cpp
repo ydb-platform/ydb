@@ -3594,6 +3594,41 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         );
     }
 
+    Y_UNIT_TEST_TWIN(DumpExternalDataSourceWithImplicitDatabase, VirtualRoot) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableQueryServiceConfig()->AddAvailableExternalDataSources("Ydb");
+        TKikimrWithGrpcAndRootSchema server(config);
+        server.GetRuntime()->GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
+        server.GetRuntime()->GetAppData().FeatureFlags.SetEnableSchemaSecrets(true);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        NQuery::TQueryClient queryClient(driver);
+        auto session = queryClient.GetSession().ExtractValueSync().GetSession();
+        ExecuteQuery(session, "CREATE SECRET `token` WITH (value = 'secret');", true);
+        ExecuteQuery(session, R"(
+            CREATE EXTERNAL DATA SOURCE `/Root/source` WITH (
+                SOURCE_TYPE = 'Ydb',
+                LOCATION = 'localhost:2135',
+                DATABASE_NAME = '/Remote',
+                AUTH_METHOD = 'TOKEN',
+                TOKEN_SECRET_PATH = '/Root/token'
+            );
+        )", true);
+
+        TTempDir dump;
+        NDump::TClient client(driver);
+        NDump::TDumpSettings settings;
+        if (VirtualRoot) {
+            settings.Database("/");
+        }
+        const auto saved = client.Dump("/Root", dump.Path(), settings.SchemaOnly(true));
+        UNIT_ASSERT_C(saved.IsSuccess(), saved.GetIssues().ToString());
+
+        const auto sql = TFileInput(dump.Path().Child("source").Child(
+            NDump::NFiles::CreateExternalDataSource().FileName)).ReadAll();
+        UNIT_ASSERT_STRING_CONTAINS(sql, R"(-- database: "/Root")");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "TOKEN_SECRET_PATH = '/Root/token'");
+    }
+
     Y_UNIT_TEST_TWIN(RestoreExternalDataSourceWithoutSecret, UseSchemeSecret) {
         NKikimrConfig::TAppConfig config;
         config.MutableFeatureFlags()->SetDisableOldSecretCreation(false);

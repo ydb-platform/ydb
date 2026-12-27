@@ -1123,6 +1123,8 @@ void CanonizeForBackup(Ydb::Table::DescribeExternalDataSourceResult& desc) {
     desc.mutable_properties()->erase("REFERENCES");
 }
 
+TString FindClusterRootPath(TDriver driver);
+
 }
 
 void BackupExternalDataSource(TDriver driver, const TString& db, const TString& dbPath, const TFsPath& fsBackupFolder) {
@@ -1133,7 +1135,19 @@ void BackupExternalDataSource(TDriver driver, const TString& db, const TString& 
     NTable::TTableClient client(driver);
     VerifyStatusOrSkip(NDump::DescribeExternalDataSource(client, dbPath, description), "error describing external data source");
     CanonizeForBackup(description);
-    const auto creationQuery = NDump::BuildCreateExternalDataSourceQuery(description, db);
+    // Dump sources can omit the database or use the virtual root. Preserve
+    // the source database in SQL without changing traversal or exclusions.
+    TString database = db;
+    if (database.empty() || database == "/") {
+        auto driverDatabase = NConsoleClient::NormalizePath(TString(driver.GetConfig().GetDatabase()));
+        if (!driverDatabase.StartsWith('/') && description.properties().contains("INITIAL_TOKEN_SECRET_PATH")) {
+            driverDatabase = NConsoleClient::NormalizePath(JoinDatabasePath(FindClusterRootPath(driver), driverDatabase));
+        }
+        if (driverDatabase.StartsWith('/') && (!dbPath.StartsWith('/') || dbPath.StartsWith(driverDatabase + "/"))) {
+            database = driverDatabase;
+        }
+    }
+    const auto creationQuery = NDump::BuildCreateExternalDataSourceQuery(description, database);
 
     WriteCreationQueryToFile(creationQuery, fsBackupFolder, NDump::NFiles::CreateExternalDataSource());
     BackupPermissions(driver, dbPath, fsBackupFolder);

@@ -13,6 +13,7 @@
 
 #include <library/cpp/protobuf/util/simple_reflection.h>
 
+#include <util/charset/utf8.h>
 #include <util/folder/pathsplit.h>
 #include <util/stream/str.h>
 #include <util/string/builder.h>
@@ -257,7 +258,47 @@ TString GetDatabase(const TString& query) {
     return GetToken(query, R"(-- database: ")");
 }
 
-TVector<TSecretSetting> GetSecretSettings(const TString& query) {
+namespace {
+
+void ReadInitialTokenPath(const NProtoBuf::Message& entry, const TString& query,
+    TVector<TSecretSetting>& settings, NYql::TIssues& issues)
+{
+    TVector<const TToken*> tokens;
+    VisitAllFields(entry, [&](const NProtoBuf::Message& field) {
+        if (const auto* token = dynamic_cast<const TToken*>(&field)) {
+            tokens.push_back(token);
+        }
+        return true;
+    });
+
+    if (tokens.empty() || tokens.front()->GetValue() != "INITIAL_TOKEN_SECRET_PATH") {
+        return;
+    }
+    const auto& name = tokens.front()->GetValue();
+    const auto& token = *tokens.back();
+    const TStringBuf literal = token.GetValue();
+    if (tokens.size() != 3 || (!literal.StartsWith('\'') && !literal.StartsWith('"'))) {
+        issues.AddIssue(TStringBuilder() << "Expected a string literal for " << name);
+        return;
+    }
+
+    // ANTLR counts Unicode code points within a line. TString::replace takes byte offsets.
+    TStringBuf line = query;
+    line.SkipPrefix("\xEF\xBB\xBF");
+    for (size_t i = 1; i < token.GetLine(); ++i) {
+        line.NextTok('\n');
+    }
+    const size_t offset = query.size() - line.size() + SubstrUTF8(line, 0, token.GetColumn()).size();
+    if (TStringBuf(query).SubStr(offset, literal.size()) != literal) {
+        issues.AddIssue(TStringBuilder() << "Cannot locate the string literal for " << name);
+        return;
+    }
+    settings.push_back({name, TString(literal.SubStr(1, literal.size() - 2)), offset + 1, literal.size() - 2});
+}
+
+} // namespace
+
+TVector<TSecretSetting> GetSecretSettings(const TString& query, NYql::TIssues& issues) {
     static const TVector<TString> SECRET_SETTING_NAMES = [] {
         static const TVector<TString> settings = {
             "TOKEN_SECRET",
@@ -276,6 +317,28 @@ TVector<TSecretSetting> GetSecretSettings(const TString& query) {
     }();
 
     TVector<TSecretSetting> result;
+    // The same text can occur inside a transfer lambda or a multiline property.
+    // Only collect actual WITH entries of an external data source.
+    if (query.Contains("INITIAL_TOKEN_SECRET_PATH")) {
+        TRule_sql_query ast;
+        if (!SqlToProtoAst(query, ast, issues)) {
+            return {};
+        }
+        VisitAllFields(ast, [&](const NProtoBuf::Message& stmt) {
+            if (!dynamic_cast<const TRule_create_external_data_source_stmt*>(&stmt)) {
+                return true;
+            }
+            VisitAllFields(stmt, [&](const NProtoBuf::Message& entry) {
+                if (dynamic_cast<const TRule_table_settings_entry*>(&entry)) {
+                    ReadInitialTokenPath(entry, query, result, issues);
+                    return false;
+                }
+                return true;
+            });
+            return false;
+        });
+    }
+
     for (const auto& settingName : SECRET_SETTING_NAMES) {
         auto secretSettingValue = GetToken(query, settingName + " = '");
         if (!secretSettingValue) {
@@ -394,10 +457,25 @@ bool IsSchemaSecret(TStringBuf secretName) {
 void RewriteSecretSettings(
     TVector<TSecretSetting>& secretSettings,
     const TString& database,
-    const TString& dbRestoreRoot)
+    const TString& dbRestoreRoot,
+    const TString& restoreDatabase)
 {
     for (auto& secretSetting : secretSettings) {
-        if (IsSchemaSecret(secretSetting.Value)) {
+        if (!IsSchemaSecret(secretSetting.Value)) {
+            continue;
+        }
+        if (secretSetting.Name == "INITIAL_TOKEN_SECRET_PATH") {
+            // Secrets are not part of the dump. Keep the database-relative path
+            // even when a subdirectory is restored under a different name.
+            const auto source = TPathSplitUnix(database).Reconstruct();
+            if (!source.StartsWith('/') || source == "/" || !secretSetting.Value.StartsWith(source + "/")) {
+                continue;
+            }
+            const bool insideDatabase = restoreDatabase.StartsWith('/') && restoreDatabase != "/"
+                && (dbRestoreRoot == restoreDatabase || dbRestoreRoot.StartsWith(restoreDatabase + "/"));
+            secretSetting.Value = RewriteAbsolutePath(secretSetting.Value, source,
+                insideDatabase ? restoreDatabase : dbRestoreRoot);
+        } else {
             secretSetting.Value = RewriteAbsolutePath(secretSetting.Value, database, dbRestoreRoot);
         }
     }
@@ -405,11 +483,17 @@ void RewriteSecretSettings(
 
 bool RewriteQuerySecrets(
     TString& query,
-    TVector<TSecretSetting>& secretSettings,
-    NYql::TIssues issues)
+    const TVector<TSecretSetting>& secretSettings,
+    NYql::TIssues& issues)
 {
+    // Replace from right to left before legacy replacements can shift token offsets.
+    for (auto it = secretSettings.rbegin(); it != secretSettings.rend(); ++it) {
+        if (it->Offset) {
+            query.replace(it->Offset, it->Length, it->Value);
+        }
+    }
     for (auto& secretSetting : secretSettings) {
-        if (!RewriteCreateQuery(query, secretSetting.Name + " = '{}'", secretSetting.Value, issues)) {
+        if (!secretSetting.Offset && !RewriteCreateQuery(query, secretSetting.Name + " = '{}'", secretSetting.Value, issues)) {
            return false;
         }
     }
@@ -422,7 +506,10 @@ bool RewriteQuerySecretsNoCheck(
     const TString& dbRestoreRoot,
     NYql::TIssues& issues)
 {
-    auto secretSettings = GetSecretSettings(query);
+    auto secretSettings = GetSecretSettings(query, issues);
+    if (!issues.Empty()) {
+        return false;
+    }
     RewriteSecretSettings(secretSettings, GetDatabase(query), dbRestoreRoot);
     if (!RewriteQuerySecrets(query, secretSettings, issues)) {
         return false;

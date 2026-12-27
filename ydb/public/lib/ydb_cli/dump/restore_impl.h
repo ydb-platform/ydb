@@ -243,7 +243,7 @@ class TRestoreClient {
         ui32 dataFilesCount);
 
     static TRestoreResult CheckSecretExistence(const TString& secretName, const TLog* log, NQuery::TQueryClient& queryClient);
-    static TRestoreResult CheckSecretsAndRewriteTheirPathsIfNeeded(TString& query, const TString& dbRestoreRoot, const TFsPath& fsPath,
+    TRestoreResult CheckSecretsAndRewriteTheirPathsIfNeeded(TString& query, const TString& dbRestoreRoot, const TFsPath& fsPath,
         const TLog* log, NQuery::TQueryClient& queryClient);
     TRestoreResult Drop(NScheme::ESchemeEntryType type, const TString& path, const TRestoreSettings& settings);
     TRestoreResult Restore(NScheme::ESchemeEntryType type, const TFsPath& fsPath, const TString& dbRestoreRoot, const TString& dbPathRelativeToRestoreRoot, const TRestoreSettings& settings, bool delay);

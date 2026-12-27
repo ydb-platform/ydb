@@ -18,6 +18,8 @@ namespace NYdb::NDump {
 struct TSecretSetting {
     TString Name;
     TString Value;
+    size_t Offset = 0;
+    size_t Length = 0;
 };
 
 bool SqlToProtoAst(const TString& queryStr, NSQLv1Generated::TRule_sql_query& queryProto, NYql::TIssues& issues);
@@ -32,7 +34,7 @@ bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::str
 
 TString GetBackupRoot(const TString& query);
 TString GetDatabase(const TString& query);
-TVector<TSecretSetting> GetSecretSettings(const TString& query);
+TVector<TSecretSetting> GetSecretSettings(const TString& query, NYql::TIssues& issues);
 
 std::string KeyValueToString(std::string_view key, std::string_view value);
 
@@ -41,12 +43,13 @@ bool IsSchemaSecret(TStringBuf secretName);
 void RewriteSecretSettings(
     TVector<TSecretSetting>& secretSettings,
     const TString& database,
-    const TString& dbRestoreRoot);
+    const TString& dbRestoreRoot,
+    const TString& restoreDatabase = {});
 
 bool RewriteQuerySecrets(
     TString& query,
-    TVector<TSecretSetting>& secretSettings,
-    NYql::TIssues issues);
+    const TVector<TSecretSetting>& secretSettings,
+    NYql::TIssues& issues);
 
 bool RewriteQuerySecretsNoCheck(
     TString& query,

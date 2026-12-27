@@ -765,6 +765,7 @@ Y_UNIT_TEST(Mirror3dcErrorWhenTheOnlyCopyIsUnreadable) {
     CheckMirror3dcLostCopy({.State = TState::DC_SOLO_INV2, .FailedIdxs = {3}, .Unreadable = true});
 }
 
+// One copy is all that is guaranteed for a confirmed blob here, so the blob can't be skipped even if this copy is lost.
 Y_UNIT_TEST(Mirror3dcErrorWhenSingleCopyIsEnough) {
     CheckMirror3dcLostCopy({.State = NKikimrBlobStorage::TGroupState::DC_SOLO_INV1});
 }

@@ -376,10 +376,10 @@ private:
             const TBlobStorageGroupInfo::TSubgroupVDisks none(&Info->GetTopology());
             const bool mustExist = quorum->CheckEnsuredLayout(layout, none);
 
-            // Any write quorum has at least two copies. A VDisk that has lost its data answers only after it has synced with
-            // a quorum of the others, and thus it knows about another copy of any confirmed blob. So, if the only copy ever
-            // known belongs to such a VDisk, the blob wasn't confirmed. Ingress is compared as a whole, because the layout
-            // doesn't show deleted handoff copies.
+            // Any write quorum has at least two copies. A VDisk that has lost its data doesn't answer until the VDisks it hasn't
+            // synced with, including itself, can't hold all the copies of a confirmed blob (TSyncerRecoverLostDataActor), so it
+            // knows about another copy of any such blob. If the only copy ever known belongs to this VDisk, the blob wasn't
+            // confirmed. Ingress is compared as a whole, because the layout doesn't show deleted handoff copies.
             const ui64 knownCopies = mergedIngress.CopyWithoutLocal(Info->Type).Raw();
             const bool onlyCopyLost = AnyOf(lostCopies, [&](const TIngress& copy) { return copy.Raw() == knownCopies; });
 

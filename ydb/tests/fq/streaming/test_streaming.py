@@ -2413,6 +2413,50 @@ FROM `{table_name}`"""
         return operators
 
     @pytest.mark.parametrize("local_topics", [True, False])
+    @pytest.mark.parametrize("pushdown", [True, False], ids=["indexed", "fallback"])
+    @pytest.mark.parametrize("kikimr", [{"enable_shared_reading_structured_json_parsing": True}], indirect=["kikimr"])
+    def test_read_topic_shared_reading_list_lookup(
+        self, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool, pushdown: bool
+    ) -> None:
+        name = f"list_lookup_{local_topics}_{pushdown}"
+        inp, out, endpoint = self.get_io_names(kikimr, name, local_topics, entity_name, partitions_count=1, shared=True)
+        predicate = "foo.baz[1] = 42"
+        if not pushdown:
+            predicate += " OR ListLength(foo.baz) > 2"
+
+        kikimr.ydb_client.query(f"""
+            CREATE STREAMING QUERY `{name}` AS
+            DO BEGIN
+                INSERT INTO {out}
+                SELECT UNWRAP(label) AS label FROM {inp}
+                WITH (FORMAT="json_each_row", SCHEMA=(foo Struct<baz: List<Int>?>, label String))
+                WHERE {predicate}
+            END DO;
+        """)
+        try:
+            self.wait_completed_checkpoints(kikimr, name)
+            path = f"{kikimr.get_database_name()}/{name}"
+            for operator in self._pq_source_operators(kikimr, path):
+                if pushdown:
+                    assert "`baz`)[1]" in operator["Filter (shared reading)"]
+                else:
+                    assert "Filter (shared reading)" not in operator
+
+            data = [
+                '{"foo":{"baz":[42,0]},"label":"wrong_index"}',
+                '{"foo":{"baz":[]},"label":"empty"}',
+                '{"foo":{},"label":"missing"}',
+                '{"foo":{"baz":[42]},"label":"short"}',
+                '{"foo":{"baz":[0,1,2]},"label":"long"}',
+                '{"foo":{"baz":[0,42]},"label":"match"}',
+            ]
+            self.write_stream(data, endpoint=endpoint)
+            expected = ["match"] if pushdown else ["long", "match"]
+            assert self.read_stream(len(expected), topic_path=self.output_topic, endpoint=endpoint) == expected
+        finally:
+            kikimr.ydb_client.query(f"DROP STREAMING QUERY `{name}`;")
+
+    @pytest.mark.parametrize("local_topics", [True, False])
     @pytest.mark.parametrize("kikimr", [{"enable_shared_reading_structured_json_parsing": True}], indirect=["kikimr"])
     def test_read_topic_shared_reading_structured_parsing(
         self: StreamingTestBase, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool

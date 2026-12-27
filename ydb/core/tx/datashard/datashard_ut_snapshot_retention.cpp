@@ -40,13 +40,17 @@ public:
             config->SetPrefillTimeoutSeconds(1);
         }
 
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split/merge proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         Tests::TServerSettings settings(PortManager_.GetPort(2134));
         settings.SetDomainName("Root")
             .SetUseRealThreads(false)
             .SetNodeCount(nodeCount)
             .SetDomainPlanResolution(100)
             .SetKeepSnapshotTimeout(TDuration::Seconds(2))
-            .SetAppConfig(app);
+            .SetAppConfig(app)
+            .SetControls(controls);
         Server = new Tests::TServer(settings);
         auto& runtime = GetRuntime();
         for (ui32 node = 0; node < nodeCount; ++node) {
@@ -849,7 +853,6 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionTransfer) {
             UNIT_ASSERT_VALUES_EQUAL(rows, "1, 10\n3, 30\n5, 50\n");
         };
 
-        SetSplitMergePartCountLimit(test.Server->GetRuntime(), -1);
         if (MissingRegistry) {
             runtime.GetAppData(0).SnapshotRegistryHolder->Set(nullptr);
         }
@@ -893,7 +896,6 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionTransfer) {
             ev->Get()->Record.ClearAllowedNodeIDs();
             ev->Get()->Record.AddAllowedNodeIDs(runtime.GetNodeId(destinationNode++ % 2));
         });
-        SetSplitMergePartCountLimit(test.Server->GetRuntime(), -1);
         const auto splitTx = AsyncSplitTable(test.Server, test.Sender, "/Root/table-a", test.ShardA, 4);
         WaitTxNotification(test.Server, test.Sender, splitTx);
         pinDestinations.Remove();
@@ -937,7 +939,6 @@ Y_UNIT_TEST_SUITE(DataShardSnapshotRetentionTransfer) {
         if (MissingRegistry) {
             runtime.GetAppData(0).SnapshotRegistryHolder->Set(nullptr);
         }
-        SetSplitMergePartCountLimit(test.Server->GetRuntime(), -1);
         const auto txId = AsyncSplitTable(test.Server, test.Sender, "/Root/table-a", test.ShardA, 4);
         WaitTxNotification(test.Server, test.Sender, txId);
         legacySender.Remove();

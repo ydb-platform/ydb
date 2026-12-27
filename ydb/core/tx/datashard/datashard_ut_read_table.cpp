@@ -66,9 +66,13 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
 
     Y_UNIT_TEST(ReadTableSplitAfter) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -89,9 +93,6 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
         // Read the first row
         UNIT_ASSERT(table1state.Next());
         UNIT_ASSERT_VALUES_EQUAL(table1state.LastResult, "key = 1, value = 11\n");
-
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         // Split the first shard on key 3 boundary
         TInstant splitStart = TInstant::Now();
@@ -115,9 +116,13 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
 
     Y_UNIT_TEST(ReadTableSplitBefore) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -141,9 +146,6 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
         UNIT_ASSERT(table1state.Next());
         UNIT_ASSERT_VALUES_EQUAL(table1state.LastResult, "key = 2, value = 22\n");
 
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
-
         // Split the first shard on key 2 boundary (that we have seen already)
         TInstant splitStart = TInstant::Now();
         auto senderSplit = runtime.AllocateEdgeActor();
@@ -166,9 +168,13 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
 
     Y_UNIT_TEST(ReadTableSplitFinished) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -178,9 +184,6 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
         runtime.SetLogPriority(NKikimrServices::TX_PROXY, NLog::PRI_TRACE);
 
         InitRoot(server, sender);
-
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         CreateShardedTable(server, sender, "/Root", "table-1", 1);
         auto shards = GetTableShards(server, sender, "/Root/table-1");
@@ -247,9 +250,13 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
 
     Y_UNIT_TEST(ReadTableDropColumn) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -259,9 +266,6 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
         runtime.SetLogPriority(NKikimrServices::TX_PROXY, NLog::PRI_TRACE);
 
         InitRoot(server, sender);
-
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         CreateShardedTable(server, sender, "/Root", "table-1", 1);
         auto shards = GetTableShards(server, sender, "/Root/table-1");
@@ -299,9 +303,13 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
 
     Y_UNIT_TEST(ReadTableDropColumnLatePropose) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -311,9 +319,6 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
         runtime.SetLogPriority(NKikimrServices::TX_PROXY, NLog::PRI_TRACE);
 
         InitRoot(server, sender);
-
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         CreateShardedTable(server, sender, "/Root", "table-1", 1);
         auto shards = GetTableShards(server, sender, "/Root/table-1");
@@ -390,9 +395,13 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
 
     Y_UNIT_TEST(ReadTableMaxRows) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -402,9 +411,6 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
         runtime.SetLogPriority(NKikimrServices::TX_PROXY, NLog::PRI_TRACE);
 
         InitRoot(server, sender);
-
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         CreateShardedTable(server, sender, "/Root", "table-1", 1);
         auto shards = GetTableShards(server, sender, "/Root/table-1");
@@ -460,9 +466,13 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
 
     Y_UNIT_TEST(ReadTableSplitNewTxIdResolveResultReorder) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -472,9 +482,6 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
         runtime.SetLogPriority(NKikimrServices::TX_PROXY, NLog::PRI_TRACE);
 
         InitRoot(server, sender);
-
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         CreateShardedTable(server, sender, "/Root", "table-1", 1);
         auto shards = GetTableShards(server, sender, "/Root/table-1");
@@ -647,9 +654,13 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
 
     Y_UNIT_TEST(ReadTableSnapshotAfterMerge) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so merge proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto& runtime = *server->GetRuntime();
@@ -659,8 +670,6 @@ Y_UNIT_TEST_SUITE(DataShardReadTableSnapshots) {
         runtime.SetLogPriority(NKikimrServices::TX_PROXY, NLog::PRI_TRACE);
 
         InitRoot(server, sender);
-
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         CreateShardedTable(server, sender, "/Root", "table-1", 1);
         auto shards = GetTableShards(server, sender, "/Root/table-1");
@@ -827,6 +836,10 @@ public:
     explicit TBuildingColumnFixture(bool keyOnly = false) {
         Tests::TServerSettings settings(PortManager.GetPort(2134));
         settings.SetDomainName("Root").SetUseRealThreads(false);
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+        settings.SetControls(controls);
         settings.FeatureFlags.SetEnableAddColumsWithDefaults(true);
         settings.Formats = new TFormatFactory;
         Server = new Tests::TServer(settings);
@@ -1490,7 +1503,6 @@ public:
     void RestartSchemeShard() { RebootTablet(Runtime(), TableId.PathId.OwnerId, Sender); }
 
     void CheckSplitLocked(ui64 shard, ui32 key, ui64 lockOwner) {
-        SetSplitMergePartCountLimit(&Runtime(), -1);
         const auto before = Shards();
         const auto sender = Runtime().AllocateEdgeActor();
         const auto txId = ++ReadId;
@@ -1514,7 +1526,6 @@ public:
     }
 
     void Split(ui64 shard, ui32 key) {
-        SetSplitMergePartCountLimit(&Runtime(), -1);
         const auto before = Shards();
         WaitTxNotification(Server, Sender, AsyncSplitTable(Server, Sender, "/Root/Table", shard, key));
         const auto after = Shards();

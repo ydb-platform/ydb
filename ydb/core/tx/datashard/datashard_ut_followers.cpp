@@ -811,10 +811,14 @@ Y_UNIT_TEST_SUITE(DataShardFollowers) {
 
     Y_UNIT_TEST(FollowerReadDuringSplit) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetEnableForceFollowers(true);
+            .SetEnableForceFollowers(true)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -854,7 +858,6 @@ Y_UNIT_TEST_SUITE(DataShardFollowers) {
         runtime.WaitFor("the first TEvReadContinue", [&]{ return blockedContinue.size() >= 1; });
 
         Cerr << "... splitting table at key 3" << Endl;
-        SetSplitMergePartCountLimit(&runtime, -1);
         ui64 txId = AsyncSplitTable(server, sender, "/Root/table", shards.at(0), 3);
         WaitTxNotification(server, sender, txId);
 

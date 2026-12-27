@@ -220,6 +220,13 @@ public:
             GetSettings().AddStoragePoolType("storage-pool-number-" + ToString(poolNum));
         }
 
+        // Table split/merge tests would fail otherwise: the part-count gate
+        // reads the schemeshard's resolved snapshot, which is baked at boot,
+        // so the control must be set before the server starts, not mid-test.
+        Tests::TServerSettings::TControls controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+        GetSettings().SetControls(controls);
+
         Server = new Tests::TServer(Settings);
 
         Client = MakeHolder<Tests::TClient>(GetSettings());

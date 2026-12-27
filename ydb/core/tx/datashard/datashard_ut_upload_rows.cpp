@@ -336,9 +336,13 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
 
     Y_UNIT_TEST(TestUploadShadowRowsShadowDataSplitThenPublish) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -397,7 +401,6 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
                 "key = 10, value = (empty maybe)\n");
 
         // Split shard at key 6
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
         {
             auto senderSplit = runtime.AllocateEdgeActor();
             auto tablets = GetTableShards(server, senderSplit, "/Root/table-1");
@@ -435,9 +438,13 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
 
     Y_UNIT_TEST(TestUploadShadowRowsShadowDataPublishThenSplit) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -512,7 +519,6 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
                 "key = 10, value = (empty maybe)\n");
 
         // Split shard at key 6
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
         {
             auto senderSplit = runtime.AllocateEdgeActor();
             auto tablets = GetTableShards(server, senderSplit, "/Root/table-1");
@@ -537,9 +543,13 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
 
     Y_UNIT_TEST(TestUploadShadowRowsShadowDataAlterSplitThenPublish) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -602,7 +612,6 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
             AsyncAlterAddExtraColumn(server, "/Root", "table-1"));
 
         // Split shard at key 6
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
         {
             auto senderSplit = runtime.AllocateEdgeActor();
             auto tablets = GetTableShards(server, senderSplit, "/Root/table-1");
@@ -733,9 +742,13 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
 
     Y_UNIT_TEST(RetryUploadRowsToShard) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();
@@ -762,8 +775,6 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
 
             return TTestActorRuntime::EEventAction::PROCESS;
         });
-
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         auto splitShard = [&](size_t shardId, size_t splitKey) {
             auto senderSplit = runtime.AllocateEdgeActor();

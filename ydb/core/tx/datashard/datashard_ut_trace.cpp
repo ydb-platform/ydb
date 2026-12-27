@@ -39,7 +39,6 @@ Y_UNIT_TEST_SUITE(TDataShardTrace) {
     }
 
     void SplitTable(TTestActorRuntime &runtime, Tests::TServer::TPtr server, ui64 splitKey) {
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
         auto senderSplit = runtime.AllocateEdgeActor();
         auto tablets = GetTableShards(server, senderSplit, "/Root/table-1");
         UNIT_ASSERT(tablets.size() == 1);
@@ -52,10 +51,14 @@ Y_UNIT_TEST_SUITE(TDataShardTrace) {
     std::tuple<TTestActorRuntime&, Tests::TServer::TPtr, TActorId> TestCreateServer() {
         TPortManager pm;
         NKikimrConfig::TAppConfig appConfig;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false)
-            .SetAppConfig(appConfig);
+            .SetAppConfig(appConfig)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto &runtime = *server->GetRuntime();

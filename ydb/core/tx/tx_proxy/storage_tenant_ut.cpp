@@ -1,7 +1,5 @@
 #include "proxy_ut_helpers.h"
 
-#include <ydb/core/testlib/tablet_helpers.h>
-
 #include <ydb/library/actors/interconnect/interconnect.h>
 
 #include <ydb/core/base/path.h>
@@ -501,8 +499,6 @@ Y_UNIT_TEST_SUITE(TStorageTenantTest) {
 
     Y_UNIT_TEST(CopyTableAndConcurrentSplit) {
         TTestEnvWithPoolsSupport env(1, 2);
-
-        SetSplitMergePartCountLimit(env.GetServer().GetRuntime(), -1);
 
         UNIT_ASSERT_VALUES_EQUAL("/dc-1", env.GetRoot());
 

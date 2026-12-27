@@ -204,9 +204,13 @@ Y_UNIT_TEST_SUITE(DataShardDiskQuotas) {
 
     Y_UNIT_TEST(ShardRestartOnSplitDst) {
         TPortManager pm;
+        // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+        NKikimrConfig::TImmediateControlsConfig controls;
+        controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
-            .SetUseRealThreads(false);
+            .SetUseRealThreads(false)
+            .SetControls(controls);
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto& runtime = *server->GetRuntime();
@@ -273,7 +277,6 @@ Y_UNIT_TEST_SUITE(DataShardDiskQuotas) {
         TBlockEvents<TEvDataShard::TEvSplitTransferSnapshot> blockedSnapshots(runtime);
 
         Cerr << "... Splitting the 2nd table" << Endl;
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
         auto shards2before = GetTableShards(server, sender, "/Root/table2");
         ui64 txId2 = AsyncSplitTable(server, sender, "/Root/table2", shards2before.at(0), 10);
         runtime.WaitFor("blocked snapshots", [&]{ return blockedSnapshots.size() >= 2; });

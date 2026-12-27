@@ -23,15 +23,20 @@ Y_UNIT_TEST_SUITE(KqpStreamLookup) {
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false);
+        // Split would fail otherwise: the part-count gate reads the
+        // schemeshard's resolved snapshot, which is baked at boot, so the
+        // control must be set before the server starts, not mid-test.
+        {
+            NKikimrConfig::TImmediateControlsConfig controls;
+            controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+            serverSettings.SetControls(controls);
+        }
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto runtime = server->GetRuntime();
         auto sender = runtime->AllocateEdgeActor();
 
         InitRoot(server, sender);
-
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         CreateShardedTable(server, sender, "/Root", "TestTable", 1);
         auto shards = GetTableShards(server, sender, "/Root/TestTable");
@@ -79,15 +84,20 @@ Y_UNIT_TEST_SUITE(KqpStreamLookup) {
         TServerSettings serverSettings(pm.GetPort(2134));
         serverSettings.SetDomainName("Root")
             .SetUseRealThreads(false);
+        // Split would fail otherwise: the part-count gate reads the
+        // schemeshard's resolved snapshot, which is baked at boot, so the
+        // control must be set before the server starts, not mid-test.
+        {
+            NKikimrConfig::TImmediateControlsConfig controls;
+            controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+            serverSettings.SetControls(controls);
+        }
 
         Tests::TServer::TPtr server = new TServer(serverSettings);
         auto runtime = server->GetRuntime();
         auto sender = runtime->AllocateEdgeActor();
 
         InitRoot(server, sender);
-
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
 
         CreateShardedTable(server, sender, "/Root", "TestTable",
             TShardedTableOptions()

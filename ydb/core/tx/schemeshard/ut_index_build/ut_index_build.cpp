@@ -5,7 +5,6 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/actors/wait_events.h>
-#include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/scheme_board/events.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
@@ -541,8 +540,6 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
 
         runtime.SetLogPriority(NKikimrServices::TX_DATASHARD, NLog::PRI_TRACE);
         runtime.SetLogPriority(NKikimrServices::BUILD_INDEX, NLog::PRI_TRACE);
-
-        SetSplitMergePartCountLimit(&runtime, -1);
 
         // Just create main table
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(

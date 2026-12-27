@@ -11,7 +11,6 @@
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
-#include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/replication/checksum/checksum.h>
 #include <ydb/core/tx/replication/controller/private_events.h>
@@ -609,7 +608,6 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
         runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
-        SetSplitMergePartCountLimit(&runtime, -1);
         auto [client, session] = CreateChecksumSource(env, 2);
         const auto allowMerge =
             runtime.WaitFuture(session.ExecuteSchemeQuery("ALTER TABLE source SET (AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1)"));
@@ -660,8 +658,6 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     void CheckResultRetryAfterLostReply(bool merge) {
         TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
-        // Allow the explicit split before the first periodic shard stats report.
-        SetSplitMergePartCountLimit(&runtime, -1);
         auto [client, session] = CreateChecksumSource(env);
         CreateSourceFeed(env, session);
 
@@ -1030,7 +1026,6 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
     Y_UNIT_TEST_TWIN(KeyRangeResultDeliveryAcrossTopicSplit, ParentCommitted) {
         TEnv env(ChecksumFlags(), true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
-        SetSplitMergePartCountLimit(&runtime, -1);
         runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
         auto [client, session] = CreateChecksumSource(env);
         CreateKeyRangeChecksumFeed(env, session);

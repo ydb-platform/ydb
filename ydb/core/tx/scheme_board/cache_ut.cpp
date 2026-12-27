@@ -582,11 +582,6 @@ void TCacheTest::TablePartitioningVersion() {
 
     // Split into two partitions: TablePartitionVersion must bump and the
     // resolved partitioning must carry the new version
-    // Disable the split/merge part count limit check, it requires the source
-    // datashard to report its stats (ShardState == Ready) first, which is not
-    // guaranteed in this environment
-    SetSplitMergePartCountLimit(Context.Get(), -1);
-
     const auto describe1 = DescribePath(*Context, "/Root/Table1", true);
     UNIT_ASSERT_VALUES_EQUAL(describe1.GetPathDescription().TablePartitionsSize(), 1);
     const auto shardId = describe1.GetPathDescription().GetTablePartitions(0).GetDatashardId();

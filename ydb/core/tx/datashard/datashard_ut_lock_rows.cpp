@@ -54,6 +54,10 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         if (!serverSettings) {
             serverSettings.emplace(pm.GetPort(2134));
             serverSettings->SetDomainName("Root").SetUseRealThreads(false);
+            // The part-count gate reads the boot-baked snapshot: bake -1 so split proposals are not rejected
+            NKikimrConfig::TImmediateControlsConfig controls;
+            controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+            serverSettings->SetControls(controls);
         }
 
         Tests::TServer::TPtr server = new TServer(serverSettings.value());
@@ -506,9 +510,6 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         // Try locking key 1 by lock 2
         auto req2 = lockRows.SendRequest(lock2, tableId, TKeysBuilder().Add(1).Build());
         lockRows.ExpectNoResult();
-
-        // Split would fail otherwise :(
-        SetSplitMergePartCountLimit(&runtime, -1);
 
         auto makeSplitKey = [](i32 value) {
             NKikimrMiniKQL::TValue proto;

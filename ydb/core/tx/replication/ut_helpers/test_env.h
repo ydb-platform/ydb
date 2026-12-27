@@ -165,6 +165,15 @@ public:
             .SetDomainName(DomainName)
             .SetFeatureFlags(featureFlags.FeatureFlags)
             .SetUseRealThreads(runtimeMode == ERuntimeMode::RealThreads)
+            // Table split/merge tests would fail otherwise: the part-count
+            // gate reads the schemeshard's resolved snapshot, which is baked
+            // at boot, so the control must be set before the server starts,
+            // not mid-test.
+            .SetControls([] {
+                Tests::TServerSettings::TControls controls;
+                controls.MutableSchemeShardControls()->SetSplitMergePartCountLimit(-1);
+                return controls;
+            }())
         )
         , Server(Settings)
         , Client(Settings)

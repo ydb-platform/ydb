@@ -22,7 +22,7 @@ items:
     href: export-import/import-file.md
 - name: Initial synchronization using backup and restore
   href: async-replication/initial-sync.md
-  when: not feature_async_replication
+  when: feature_async_replication == false
 - name: Asynchronous replication
   when: feature_async_replication
   items:

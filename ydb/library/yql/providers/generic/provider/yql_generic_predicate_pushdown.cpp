@@ -934,8 +934,14 @@ TString FormatPrimitiveType(const Ydb::Type::PrimitiveTypeId& typeId) {
             return "Float";
         case Ydb::Type::DOUBLE:
             return "Double";
+        case Ydb::Type::DATETIME:
+            return "Datetime";
+        case Ydb::Type::DATETIME64:
+            return "Datetime64";
         case Ydb::Type::TIMESTAMP:
             return "Timestamp";
+        case Ydb::Type::TIMESTAMP64:
+            return "Timestamp64";
         case Ydb::Type::INTERVAL:
             return "Interval";
         case Ydb::Type::STRING:
@@ -946,6 +952,8 @@ TString FormatPrimitiveType(const Ydb::Type::PrimitiveTypeId& typeId) {
             return "Json";
         case Ydb::Type::DATE:
             return "Date";
+        case Ydb::Type::DATE32:
+            return "Date32";
         default:
             throw yexception() << "Failed to format primitive type, type case " << static_cast<ui64>(typeId) << " is not supported";
     }

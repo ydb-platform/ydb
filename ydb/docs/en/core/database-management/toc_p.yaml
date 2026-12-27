@@ -61,9 +61,9 @@ items:
       path: backup-and-recovery/backup-collections/toc_p.yaml
 - name: Migration
   items:
-  - name: Choosing a migration method
+  - name: Choosing a migration method between YDB clusters
     href: ../recipes/async-replication/index.md
-  - name: Between YDB databases and clusters
+  - name: Migration using asynchronous replication
     href: ../recipes/async-replication/migration.md
   - name: From other database management systems
     href: data-migration/index.md

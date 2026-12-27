@@ -54,9 +54,9 @@ items:
       path: backup-and-recovery/backup-collections/toc_p.yaml
 - name: Миграция
   items:
-  - name: Выбор способа миграции
+  - name: Выбор способа миграции между кластерами YDB
     href: ../recipes/async-replication/index.md
-  - name: Между базами и кластерами YDB
+  - name: Миграция с помощью асинхронной репликации
     href: ../recipes/async-replication/migration.md
   - name: Из других СУБД
     href: data-migration/index.md

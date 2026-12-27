@@ -13,6 +13,8 @@ The following topics provide comprehensive coverage of the core functionality of
 - [Cluster topology](topology.md)
 - [Query execution](query_execution/index.md)
 - [Transactions](transactions.md)
+- [Data import and export](data-import-export.md)
+- [Database migration](data-import-export.md#migration)
 - [Change Data Capture (CDC)](cdc.md)
 - [Time to Live (TTL) and data eviction to external storage](ttl.md)
 - [Table data compression](compression.md)
@@ -20,7 +22,7 @@ The following topics provide comprehensive coverage of the core functionality of
 {% if feature_async_replication %}
 - [Asynchronous replication](asynchronous-replication.md)
 {% endif %}
-- [Data import and export](data-import-export.md)
+- [Backup and restore](backup.md)
 - [Bridge mode](./bridge.md)
 - [Data transfer](./transfer.md)
 

@@ -1,20 +1,24 @@
 #include "lag_provider.h"
 #include "private_events.h"
 #include "replication.h"
+#include "schema_sync.h"
+#include "schema_sync_reporter.h"
+#include "schema_poller.h"
 #include "resource_id_resolver.h"
-#include "schema.h"
 #include "secret_resolver.h"
 #include "target_discoverer.h"
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_cdc.h"
 #include "target_transfer.h"
-#include "tenant_resolver.h"
+#include "topic_mirror.h"
 #include "util.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/library/actors/core/events.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
@@ -28,6 +32,10 @@ namespace NKikimr::NReplication::NController {
 
 class TReplication::TImpl: public TLagProvider {
     friend class TReplication;
+
+    static TString BaseTablePath(const ITarget& indexTarget) {
+        return CanonizePath(TString(ExtractParent(indexTarget.GetSrcIndexPath())));
+    }
 
     struct TTarget: public TItemWithLag {
         THolder<ITarget> Ptr;
@@ -44,23 +52,19 @@ class TReplication::TImpl: public TLagProvider {
     };
 
     void ResolveSecret(const TString& secretName, const TActorContext& ctx) {
+        const bool forRemove = State == EState::Removing;
         if (SecretResolver) {
-            if (SecretResolverRevision == CredentialsRevision) {
+            if (SecretResolverRevision == CredentialsRevision && SecretResolverForRemove == forRemove) {
                 return;
             }
             ctx.Send(std::exchange(SecretResolver, {}), new TEvents::TEvPoison());
         }
 
         SecretResolverRevision = CredentialsRevision;
-        SecretResolver = ctx.Register(CreateSecretResolver(ctx.SelfID, ReplicationId, PathId, secretName, ++SecretResolverCookie, Database));
-    }
-
-    void ResolveDatabase(const TActorContext& ctx) {
-        if (TenantResolver) {
-            return;
-        }
-
-        TenantResolver = ctx.Register(CreateTenantResolver(ctx.SelfID, ReplicationId, PathId));
+        SecretResolverForRemove = forRemove;
+        SecretResolver = ctx.Register(
+            CreateSecretResolver(ctx.SelfID, ReplicationId, PathId, secretName, ++SecretResolverCookie, Database, forRemove)
+        );
     }
 
     bool HasSourceStreams() const {
@@ -70,6 +74,47 @@ class TReplication::TImpl: public TLagProvider {
             }
         }
         return false;
+    }
+
+    // A stream create in flight may belong to a removal that waits for its result.
+    bool HasSchemaSyncStreamWork() const {
+        return IsSchemaSync(Config) && AnyOf(Targets, [](const auto& item) {
+            const auto state = item.second->GetStreamState();
+            return state == EStreamState::Removing || state == EStreamState::Creating;
+        });
+    }
+
+    THolder<IActor> MakeYdbProxyWithoutResolving() const {
+        const auto& params = Config.GetSrcConnectionParams();
+        const auto& endpoint = params.GetEndpoint();
+        const auto& database = params.GetDatabase();
+        const bool ssl = params.GetEnableSsl();
+        const auto& caCert = params.GetCaCert();
+        if (endpoint.empty()) {
+            return THolder<IActor>(CreateLocalYdbProxy(Database));
+        }
+        if (database.empty()) {
+            return nullptr;
+        }
+        switch (params.GetCredentialsCase()) {
+        case NKikimrReplication::TConnectionParams::kStaticCredentials:
+            if (params.GetStaticCredentials().HasPassword()) {
+                return THolder<IActor>(CreateYdbProxy(endpoint, database, ssl, caCert, params.GetStaticCredentials()));
+            }
+            return nullptr;
+        case NKikimrReplication::TConnectionParams::kOAuthToken:
+            if (params.GetOAuthToken().HasToken()) {
+                return THolder<IActor>(CreateYdbProxy(endpoint, database, ssl, caCert, params.GetOAuthToken().GetToken()));
+            }
+            return nullptr;
+        case NKikimrReplication::TConnectionParams::kIamCredentials:
+            if (params.GetIamCredentials().HasResourceId()) {
+                return THolder<IActor>(CreateYdbProxy(endpoint, database, ssl, caCert, params.GetIamCredentials()));
+            }
+            return nullptr;
+        default:
+            return nullptr;
+        }
     }
 
     bool CanApplyResolvedCredentials() const {
@@ -101,7 +146,7 @@ class TReplication::TImpl: public TLagProvider {
         case ETargetKind::Transfer:
             return new TTargetTransfer(self, id, std::forward<Args>(args)...);
         case ETargetKind::CdcTopic:
-            return new TTargetCdc(self, id, std::forward<Args>(args)...);
+            return new TTargetCdcTopic(self, id, std::forward<Args>(args)...);
         case ETargetKind::Topic:
             return new TTargetTopic(self, id, std::forward<Args>(args)...);
         }
@@ -129,6 +174,173 @@ class TReplication::TImpl: public TLagProvider {
         }
     }
 
+    TDuration SchemaPollInterval() const {
+        return TDuration::Seconds(Max<ui32>(1, AppData()->ReplicationConfig.GetSchemaSyncPollIntervalSeconds()));
+    }
+
+    const ITarget* FindBaseTableTarget(const ITarget& indexTarget) const {
+        if (indexTarget.GetKind() != ETargetKind::IndexTable) {
+            return nullptr;
+        }
+
+        const auto path = CanonizePath(TString(ExtractParent(indexTarget.GetSrcIndexPath())));
+        for (const auto& [_, target] : Targets) {
+            if (target->GetKind() == ETargetKind::Table && CanonizePath(target->GetSrcPath()) == path) {
+                return target.Ptr.Get();
+            }
+        }
+
+        return nullptr;
+    }
+
+    THashSet<ui64> CollectFailedRemovalTables() const {
+        THashSet<ui64> tables;
+        TVector<const ITarget*> failedIndexes;
+        for (const auto& [id, target] : Targets) {
+            if (!IsFailedTargetRemoval(*target.Ptr)) {
+                continue;
+            }
+            if (target->GetKind() != ETargetKind::IndexTable) {
+                tables.insert(id);
+            } else {
+                failedIndexes.push_back(target.Ptr.Get());
+            }
+        }
+        if (failedIndexes.empty()) {
+            return tables;
+        }
+        THashMap<TString, ui64> tableByPath;
+        for (const auto& [id, target] : Targets) {
+            if (target->GetKind() == ETargetKind::Table) {
+                tableByPath.emplace(CanonizePath(target->GetSrcPath()), id);
+            }
+        }
+        for (const auto* index : failedIndexes) {
+            if (const auto* id = tableByPath.FindPtr(CanonizePath(TString(ExtractParent(index->GetSrcIndexPath()))))) {
+                tables.insert(*id);
+            }
+        }
+        return tables;
+    }
+
+    // The version alone may skip the walk only when nothing waits for a round's decision.
+    bool IsWalkDue(TInstant now) const {
+        if (!SchemaSync.InitialRoundDone || !SchemaSync.Version || SchemaRoundRequested || !HeldTargets.empty()
+            || VersionCoversScope != true || SchemaWalkAgain || SourceVerifiedRevision != CredentialsRevision)
+        {
+            return true;
+        }
+        const auto walkInterval = TDuration::Seconds(AppData()->ReplicationConfig.GetSchemaSyncWalkIntervalSeconds());
+        if (IsIntervalDue(SchemaSync.LastWalkTime, now, walkInterval)) {
+            return true;
+        }
+        const auto failedRemovals = CollectFailedRemovalTables();
+        for (const auto& [_, object] : SchemaSync.Objects) {
+            if (object.State == ESchemaObjectState::Blocked && !object.TargetId && !object.MissingCount
+                && !IsBlockedRetryDue(object, now))
+            {
+                continue; // a blocked join waits out its backoff; its cleanup is done
+            }
+            if ((object.State == ESchemaObjectState::Dropping || object.State == ESchemaObjectState::Blocked)
+                && IsRemovalBackingOff(object, now, failedRemovals))
+            {
+                continue; // a failed removal waits out its backoff
+            }
+            if (object.State != ESchemaObjectState::Active || object.MissingCount) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void ProgressSchemaSync(const TActorContext& ctx) {
+        if (SchemaPoller || !YdbProxy) {
+            return;
+        }
+        bool verifyOnly = false;
+        const bool done = DesiredState == EState::Done;
+        if (done || (SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused))) {
+            // PAUSED and DONE run no walks, but a stream create or drop still needs its source checked.
+            const bool streamWaits = AnyOf(Targets, [](const auto& target) {
+                const auto state = target.second->GetStreamState();
+                return state == EStreamState::Creating || state == EStreamState::Removing;
+            });
+            if (SourceVerifiedRevision == CredentialsRevision || !streamWaits
+                || (done && SourceCheckFailedRevision == CredentialsRevision))
+            {
+                return;
+            }
+            verifyOnly = true;
+        }
+
+        const auto monotonic = ctx.Monotonic();
+        if (!SchemaRoundRequested && monotonic < NextSchemaRound) {
+            if (!SchemaRoundScheduled) {
+                SchemaRoundScheduled = true;
+                ctx.Schedule(NextSchemaRound - monotonic, new TEvPrivate::TEvRunSchemaSyncRound(ReplicationId));
+            }
+            return;
+        }
+
+        const auto now = ctx.Now();
+
+        TSchemaRoundRequest request;
+        for (const auto& target : Config.GetSpecific().GetTargets()) {
+            request.Roots.emplace_back(target.GetSrcPath(), target.GetDstPath());
+        }
+        THashSet<ui64> linked;
+        for (const auto& [_, object] : SchemaSync.Objects) {
+            linked.insert(object.TargetId);
+            if (object.State == ESchemaObjectState::Active) {
+                request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind});
+            }
+        }
+        for (const auto& [tid, target] : Targets) {
+            if (linked.contains(tid) || target->GetKind() == ETargetKind::IndexTable) {
+                continue;
+            }
+            if (target->GetKind() == ETargetKind::Table) {
+                request.LegacyDstPaths.push_back(CanonizePath(target->GetDstPath()));
+            } else if (target->GetKind() == ETargetKind::Topic) {
+                request.LegacyTopics.insert(CanonizePath(target->GetSrcPath()));
+            }
+            if (target->GetStreamState() == EStreamState::Ready) {
+                request.LegacyReadyStreams.insert(tid);
+            }
+        }
+        request.Database = Database;
+        request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
+        request.SourceDatabaseIdentity = SchemaSync.SourceDatabaseIdentity;
+        request.SourceRootIdentities = SchemaSync.SourceRootIdentities;
+        request.KnownVersion = SchemaSync.Version;
+        request.WalkDue = IsWalkDue(now);
+        request.VersionWalkAllowed = IsIntervalDue(SchemaSync.LastWalkTime, now,
+            TDuration::Seconds(AppData()->ReplicationConfig.GetSchemaSyncMinVersionWalkIntervalSeconds()));
+        request.VerifyOnly = verifyOnly;
+        request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
+        request.JoinNewTopics = AppData()->FeatureFlags.GetEnableTopicReplication();
+        for (const auto& [tid, target] : Targets) {
+            if (EqualToOneOf(target->GetKind(), ETargetKind::Table, ETargetKind::IndexTable)
+                && target->GetStreamState() == EStreamState::Ready && !SyncDoneTargets.contains(tid))
+            {
+                // The stream's parent is the table that carries it, the impl table for an index.
+                request.ScanChecks.push_back({tid, TString(ExtractParent(target->GetStreamPath())), target->GetStreamName()});
+            }
+        }
+        request.ScanCheckAfter = ScanCheckCursor;
+        request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
+            == NKikimrReplication::TConsistencySettings::kRow;
+        if (request.FollowTopics) {
+            request.ConsumerName = Config.GetConsumerName();
+            // The consumer name does not affect the check.
+            request.TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
+        }
+
+        SchemaRoundRequested = false;
+        SchemaPollerRevision = CredentialsRevision;
+        SchemaPoller = ctx.Register(CreateSchemaPoller(ctx.SelfID, ReplicationId, ++SchemaRoundId, YdbProxy, std::move(request)));
+    }
+
     void ProgressTargets(const TActorContext& ctx) {
         for (auto& [_, target] : Targets) {
             target->Progress(ctx);
@@ -140,12 +352,13 @@ class TReplication::TImpl: public TLagProvider {
     }
 
 public:
-    template <typename T, typename D>
-    explicit TImpl(ui64 id, const TPathId& pathId, T&& config, D&& database)
+    explicit TImpl(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config,
+        TString&& database, ui32 controllerGeneration)
         : ReplicationId(id)
         , PathId(pathId)
-        , Config(std::forward<T>(config))
-        , Database(std::forward<D>(database))
+        , Config(std::move(config))
+        , Database(std::move(database))
+        , DiscoveryRevision(static_cast<ui64>(controllerGeneration) << 32)
     {
     }
 
@@ -154,6 +367,13 @@ public:
         const auto previousLag = GetLag();
         const auto res = Targets.emplace(id, CreateTarget(self, id, kind, std::forward<Args>(args)...));
         Y_VERIFY_S(res.second, "Duplicate target: " << id);
+        if (kind == ETargetKind::IndexTable) {
+            IndexTargetsByTable[BaseTablePath(*res.first->second.Ptr)].insert(id);
+        }
+        if (auto* child = TTargetCdcTopic::Cast(res.first->second.Ptr.Get())) {
+            CdcChildren[child->GetCdc().GetParentTargetId()].push_back(child);
+        }
+
         if (!IsTopicTarget(kind)) {
             TLagProvider::AddPendingLag(id);
         }
@@ -179,17 +399,28 @@ public:
             return;
         }
 
+        if (it->second->GetKind() == ETargetKind::IndexTable) {
+            const auto table = IndexTargetsByTable.find(BaseTablePath(*it->second.Ptr));
+            if (table != IndexTargetsByTable.end() && table->second.erase(id) && table->second.empty()) {
+                IndexTargetsByTable.erase(table);
+            }
+        }
+
         const auto previousLag = GetLag();
-        if (auto* cdc = TTargetCdc::Cast(it->second.Ptr.Get())) {
+        if (auto* cdc = TTargetCdcTopic::Cast(it->second.Ptr.Get())) {
             const auto parent = CdcChildren.find(cdc->GetCdc().GetParentTargetId());
             Y_ABORT_UNLESS(parent != CdcChildren.end());
             Erase(parent->second, cdc);
             if (parent->second.empty()) {
                 CdcChildren.erase(parent);
+                CheckChangefeedRegistration = CdcChildren.empty();
             }
         }
 
         TLagProvider::RemoveLag(it->second, id);
+        LateTargets.erase(id);
+        HeldTargets.erase(id);
+        SyncDoneTargets.erase(id);
         Targets.erase(it);
         NotifyLagChanged(previousLag);
     }
@@ -199,6 +430,17 @@ public:
         result.reserve(Targets.size());
         for (const auto& [_, target] : Targets) {
             result.push_back(target.Ptr.Get());
+        }
+        return result;
+    }
+
+    TVector<ITarget*> GetIndexTargets(const TString& tableSrcPath) const {
+        TVector<ITarget*> result;
+        if (const auto* ids = IndexTargetsByTable.FindPtr(CanonizePath(tableSrcPath))) {
+            result.reserve(ids->size());
+            for (const auto id : *ids) {
+                result.push_back(Targets.at(id).Ptr.Get());
+            }
         }
         return result;
     }
@@ -223,8 +465,14 @@ public:
         if (DesiredState == EState::Done && (State == EState::Ready || State == EState::Paused)) {
             // Forced DONE only needs local destination cleanup. In particular,
             // unresolved source credentials must not prevent it after restart.
-            if (!Database) {
-                ResolveDatabase(ctx);
+            if (!YdbProxy && HasSchemaSyncStreamWork()) {
+                // A schema-sync removal still reaches the source when no secret must be resolved.
+                if (auto ydbProxy = MakeYdbProxyWithoutResolving()) {
+                    YdbProxy = ctx.Register(ydbProxy.Release());
+                }
+            }
+            if (IsSchemaSync(Config)) {
+                ProgressSchemaSync(ctx); // a check-only round for a pending stream create or drop
             }
             return ProgressTargets(ctx);
         }
@@ -276,18 +524,24 @@ public:
             }
         }
 
-        if (!Database) {
-            ResolveDatabase(ctx);
-        }
-
         switch (State) {
         case EState::Ready:
         case EState::Paused:
-            if (!Targets) {
-                return DiscoverTargets(ctx);
-            } else {
+            if (IsSchemaSync(Config)) {
+                // The catalog is the only source of targets: the discoverer never runs.
+                ProgressSchemaSync(ctx);
                 return ProgressTargets(ctx);
             }
+            if (!Targets) {
+                return DiscoverTargets(ctx);
+            }
+
+            // Reconcile after the last skipped feed is removed, also on recovery after that commit.
+            if (CheckChangefeedRegistration && Config.GetReplicateChangefeeds() && CdcChildren.empty()) {
+                CheckChangefeedRegistration = false;
+                ChangefeedReporter = ctx.Register(CreateChangefeedCleanupReporter(ReplicationId, PathId, ++DiscoveryRevision));
+            }
+            return ProgressTargets(ctx);
         case EState::Removing:
             if (!Targets) {
                 return (void)ctx.Send(ctx.SelfID, new TEvPrivate::TEvDropReplication(ReplicationId));
@@ -306,7 +560,7 @@ public:
             target->Shutdown(ctx);
         }
 
-        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &TenantResolver, &YdbProxy}) {
+        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &SchemaPoller, &SchemaSyncReporter, &ChangefeedReporter, &YdbProxy}) {
             if (auto actorId = std::exchange(*x, {})) {
                 ctx.Send(actorId, new TEvents::TEvPoison());
             }
@@ -323,26 +577,33 @@ public:
             NKikimrReplication::TReplicationConfig& newConfig)
     {
         const auto& oldParams = oldConfig.GetSrcConnectionParams();
-        if (!oldParams.HasIamCredentials()) {
+        if (!oldParams.HasIamCredentials() || !newConfig.GetSrcConnectionParams().HasIamCredentials()) {
             return;
         }
 
         const auto& oldIam = oldParams.GetIamCredentials();
-        if (!oldIam.HasResourceId()) {
-            return;
-        }
-
-        if (!newConfig.HasSrcConnectionParams()) {
-            return;
-        }
-
         auto& newParams = *newConfig.MutableSrcConnectionParams();
-        if (!newParams.HasIamCredentials()) {
-            return;
-        }
-
         auto& newIam = *newParams.MutableIamCredentials();
-        newIam.SetResourceId(oldIam.GetResourceId());
+        const auto& oldToken = oldIam.GetInitialToken();
+        const auto& newToken = newIam.GetInitialToken();
+
+        // The initial credential authorizes discovery of the source database's cloud_id.
+        // UpdateSecret adds a runtime value alongside a secret reference. Compare the
+        // reference in that case so a state-only ALTER does not require the token again.
+        // While discovery is pending, SchemeShard can still send the previous source's ID.
+        if (!oldIam.HasResourceId()
+            || oldParams.GetEndpoint() != newParams.GetEndpoint()
+            || oldParams.GetDatabase() != newParams.GetDatabase()
+            || oldParams.GetEnableSsl() != newParams.GetEnableSsl()
+            || oldParams.GetCaCert() != newParams.GetCaCert()
+            || oldIam.GetServiceAccountId() != newIam.GetServiceAccountId()
+            || oldToken.GetTokenSecretName() != newToken.GetTokenSecretName()
+            || (!oldToken.HasTokenSecretName() && oldToken.GetToken() != newToken.GetToken()))
+        {
+            newIam.ClearResourceId();
+        } else {
+            newIam.SetResourceId(oldIam.GetResourceId());
+        }
     }
 
     void SetConfig(NKikimrReplication::TReplicationConfig&& config) {
@@ -350,6 +611,16 @@ public:
         config.SetInitialScan(Config.GetInitialScan());
         config.SetReplicateChangefeeds(Config.GetReplicateChangefeeds());
         config.SetAllowRowForTopicsInGlobal(Config.GetAllowRowForTopicsInGlobal());
+        if (Config.HasSchemaSync()) {
+            config.MutableSchemaSync()->CopyFrom(Config.GetSchemaSync());
+        } else {
+            config.ClearSchemaSync();
+        }
+        if (Config.HasConsumerName()) {
+            config.SetConsumerName(Config.GetConsumerName());
+        } else {
+            config.ClearConsumerName();
+        }
         if (Config.GetSrcConnectionParams().SerializeAsString() != config.GetSrcConnectionParams().SerializeAsString()) {
             // A deferred ALTER installs the config before ResetCredentials.
             // Invalidate the old callbacks immediately, including A -> B -> A.
@@ -371,7 +642,7 @@ public:
         ++CredentialsRevision;
         TargetDiscoveryComplete = false;
         StopTargetDescribers(ctx);
-        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &YdbProxy}) {
+        for (auto* x : TVector<TActorId*>{&SecretResolver, &ResourceIdResolver, &TargetDiscoverer, &SchemaPoller, &YdbProxy}) {
             if (auto actorId = std::exchange(*x, {})) {
                 ctx.Send(actorId, new TEvents::TEvPoison());
             }
@@ -382,11 +653,28 @@ public:
         SetState(EState::Error, issue);
     }
 
+    void MarkLateTarget(ui64 targetId) {
+        auto it = Targets.find(targetId);
+        if (it == Targets.end()) {
+            return;
+        }
+
+        const auto previousLag = GetLag();
+        TLagProvider::RemoveLag(it->second, targetId);
+        LateTargets.insert(targetId);
+        NotifyLagChanged(previousLag);
+    }
+
     void UpdateLag(ui64 targetId, std::optional<TDuration> lag) {
         auto it = Targets.find(targetId);
         if (it == Targets.end()) {
             return;
         }
+
+        if (!lag && LateTargets.contains(targetId)) {
+            return;
+        }
+        LateTargets.erase(targetId);
 
         const auto previousLag = GetLag();
         if (lag) {
@@ -406,41 +694,64 @@ public:
 
 private:
     std::function<void()> LagChangedCallback;
+    std::function<void()> ProgressCallback;
     const ui64 ReplicationId;
     const TPathId PathId;
 
     NKikimrReplication::TReplicationConfig Config;
-    TString Database;
+    const TString Database;
     EState State = EState::Ready;
     TString Issue;
     EState DesiredState = EState::Ready;
     ui64 NextTargetId = 1;
     THashMap<ui64, TTarget> Targets;
-    THashMap<ui64, TVector<TTargetCdc*>> CdcChildren;
+    THashMap<ui64, TVector<TTargetCdcTopic*>> CdcChildren;
+    THashMap<TString, THashSet<ui64>> IndexTargetsByTable; // canonical base table src path
     THashSet<ui64> PendingAlterTargets;
+    THashSet<ui64> LateTargets;
+    THashSet<ui64> SyncDoneTargets;
+    ui64 ScanCheckCursor = 0;
+    std::optional<bool> VersionCoversScope; // known after a walk
+    bool SchemaWalkAgain = false;
+
+    struct THold {
+        TString Error;
+        ui64 RoundId = 0;
+    };
+    THashMap<ui64, THold> HeldTargets;
+    bool HeldRecheckScheduled = false;
     TActorId SecretResolver;
     ui64 SecretResolverCookie = 0;
-    ui64 DiscoveryRevision = 0;
+    ui64 DiscoveryRevision;
     ui64 CredentialsRevision = 0;
     ui64 SecretResolverRevision = 0;
+    bool SecretResolverForRemove = false;
     TActorId ResourceIdResolver;
     ui64 ResourceIdResolverRevision = 0;
     TActorId YdbProxy;
     THashSet<TActorId> TargetDescribers;
-    TActorId TenantResolver; // TODO: Remove in next major release
+    ui64 TargetDescriberCursor = 0;
     TActorId TargetDiscoverer;
     ui64 TargetDiscovererRevision = 0;
     bool TargetDiscoveryComplete = false;
+    TSchemaSyncState SchemaSync;
+    TActorId SchemaPoller;
+    ui64 SchemaPollerRevision = 0;
+    std::optional<ui64> SourceVerifiedRevision;
+    std::optional<ui64> SourceCheckFailedRevision;
+    ui64 SchemaRoundId = 0;
+    TMonotonic NextSchemaRound;
+    bool SchemaRoundScheduled = false;
+    bool SchemaRoundRequested = false;
+    TActorId SchemaSyncReporter;
+    TActorId ChangefeedReporter;
+    bool CheckChangefeedRegistration = true;
 
 }; // TImpl
 
-TReplication::TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database)
-    : Impl(std::make_shared<TImpl>(id, pathId, config, database))
-{
-}
-
-TReplication::TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config, TString&& database)
-    : Impl(std::make_shared<TImpl>(id, pathId, std::move(config), std::move(database)))
+TReplication::TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig config,
+    TString database, ui32 controllerGeneration)
+    : Impl(std::make_shared<TImpl>(id, pathId, std::move(config), std::move(database), controllerGeneration))
 {
 }
 
@@ -450,8 +761,9 @@ static auto ParseConfig(const TString& config) {
     return cfg;
 }
 
-TReplication::TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database)
-    : Impl(std::make_shared<TImpl>(id, pathId, ParseConfig(config), database))
+TReplication::TReplication(ui64 id, const TPathId& pathId, const TString& config,
+    const TString& database, ui32 controllerGeneration)
+    : TReplication(id, pathId, ParseConfig(config), database, controllerGeneration)
 {
 }
 
@@ -477,64 +789,30 @@ void TReplication::RemoveTarget(ui64 id) {
 }
 
 const TReplication::ITarget* TReplication::FindBaseTableTarget(const ITarget& indexTarget) const {
-    if (indexTarget.GetKind() != TReplication::ETargetKind::IndexTable) {
-        return nullptr;
-    }
-
-    const auto path = CanonizePath(TString(ExtractParent(indexTarget.GetSrcIndexPath())));
-    for (const auto* target : GetTargets()) {
-        if (target->GetKind() == TReplication::ETargetKind::Table && CanonizePath(target->GetSrcPath()) == path) {
-            return target;
-        }
-    }
-
-    return nullptr;
+    return Impl->FindBaseTableTarget(indexTarget);
 }
 
 TVector<TReplication::ITarget*> TReplication::GetTargets() const {
     return Impl->GetTargets();
 }
 
-TVector<TString> TReplication::GetTargetTablePaths() const {
-    return Impl->GetTargetTablePaths();
-}
-
-void TReplication::RegisterCdcChild(ui64 parentId, TTargetCdc& child) {
-    Impl->CdcChildren[parentId].push_back(&child);
-}
-
-TConstArrayRef<TTargetCdc*> TReplication::GetCdcChildren(ui64 parentId) const {
+TConstArrayRef<TTargetCdcTopic*> TReplication::GetCdcChildren(ui64 parentId) const {
     if (const auto* children = Impl->CdcChildren.FindPtr(parentId)) {
         return *children;
     }
     return {};
 }
 
-bool TReplication::AreCdcChildrenPrepared(ui64 parentId) const {
-    for (const auto* child : GetCdcChildren(parentId)) {
-        switch (child->GetCdc().GetPhase()) {
-        case NKikimrReplicationController::TCdcTarget::PREPARED:
-        case NKikimrReplicationController::TCdcTarget::FINISHED:
-            break;
-        default:
-            return false;
-        }
-    }
-    return true;
+bool TReplication::HasIndexTableTargets() const {
+    return !Impl->IndexTargetsByTable.empty();
 }
 
-void TReplication::FinishCdcChildren(ui64 parentId, NIceDb::TNiceDb& db) {
-    for (auto* child : GetCdcChildren(parentId)) {
-        if (child->GetCdc().GetPhase() == NKikimrReplicationController::TCdcTarget::FINISHED) {
-            continue;
-        }
-        Y_ABORT_UNLESS(child->GetCdc().GetPhase() == NKikimrReplicationController::TCdcTarget::PREPARED);
-        child->GetCdc().SetPhase(NKikimrReplicationController::TCdcTarget::FINISHED);
-        child->SetDstState(TReplication::EDstState::Done);
-        db.Table<TControllerSchema::Targets>().Key(GetId(), child->GetId()).Update(
-            NIceDb::TUpdate<TControllerSchema::Targets::DstState>(child->GetDstState()),
-            NIceDb::TUpdate<TControllerSchema::Targets::Cdc>(child->GetCdc().SerializeAsString()));
-    }
+TVector<TReplication::ITarget*> TReplication::GetIndexTargets(const TString& tableSrcPath) const {
+    return Impl->GetIndexTargets(tableSrcPath);
+}
+
+TVector<TString> TReplication::GetTargetTablePaths() const {
+    return Impl->GetTargetTablePaths();
 }
 
 bool IsTopicTarget(TReplication::ETargetKind kind) {
@@ -543,6 +821,9 @@ bool IsTopicTarget(TReplication::ETargetKind kind) {
 
 void TReplication::Progress(const TActorContext& ctx) {
     Impl->Progress(ctx);
+    if (Impl->ProgressCallback) {
+        Impl->ProgressCallback();
+    }
 }
 
 bool TReplication::IsExpectedTargetDiscoverer(const TActorId& actorId) const {
@@ -562,6 +843,7 @@ void TReplication::FinishTargetDiscovery() {
     // An empty successful discovery must also be consumed: Progress must not
     // immediately launch another discoverer after retiring the replying actor.
     Impl->TargetDiscoveryComplete = true;
+    Impl->CheckChangefeedRegistration = false;
 }
 
 void TReplication::Shutdown(const TActorContext& ctx) {
@@ -588,6 +870,22 @@ void TReplication::RemoveTargetDescriber(const TActorId& actorId) {
     Impl->TargetDescribers.erase(actorId);
 }
 
+const THashSet<TActorId>& TReplication::GetTargetDescribers() const {
+    return Impl->TargetDescribers;
+}
+
+ui64 TReplication::GetTargetDescriberCursor() const {
+    return Impl->TargetDescriberCursor;
+}
+
+void TReplication::SetTargetDescriberCursor(ui64 value) {
+    Impl->TargetDescriberCursor = value;
+}
+
+ui64 TReplication::GetCredentialsRevision() const {
+    return Impl->CredentialsRevision;
+}
+
 ui64 TReplication::GetSchemeShardId() const {
     return GetPathId().OwnerId;
 }
@@ -604,17 +902,8 @@ const NKikimrReplication::TReplicationConfig& TReplication::GetConfig() const {
     return Impl->Config;
 }
 
-void TReplication::SetDatabase(const TString& value) {
-    Impl->Database = value;
-    Impl->TenantResolver = {};
-}
-
 const TString& TReplication::GetDatabase() const {
     return Impl->Database;
-}
-
-void TReplication::ResolveDatabase(const TActorContext& ctx) {
-    Impl->ResolveDatabase(ctx);
 }
 
 void TReplication::SetState(EState state, TString issue) {
@@ -642,16 +931,20 @@ void TReplication::SetDesiredState(EState state) {
     Impl->DesiredState = state;
 }
 
-void TReplication::InitDiscoveryRevision(ui32 controllerGeneration) {
-    Impl->DiscoveryRevision = ui64(controllerGeneration) << 32;
-}
-
 void TReplication::SetNextTargetId(ui64 value) {
     Impl->NextTargetId = value;
 }
 
 ui64 TReplication::GetNextTargetId() const {
     return Impl->NextTargetId;
+}
+
+TSchemaSyncState& TReplication::GetSchemaSync() {
+    return Impl->SchemaSync;
+}
+
+const TSchemaSyncState& TReplication::GetSchemaSync() const {
+    return Impl->SchemaSync;
 }
 
 bool TReplication::IsCredentialsReady() const {
@@ -702,6 +995,11 @@ bool TReplication::IsExpectedSecretResolver(const TActorId& actorId, ui64 cookie
         return false;
     }
 
+    // Ignore a normal resolver's reply after DROP has switched the replication to Removing.
+    if (Impl->SecretResolverForRemove != (Impl->State == EState::Removing)) {
+        return false;
+    }
+
     if (!Impl->CanApplyResolvedCredentials()) {
         return false;
     }
@@ -747,6 +1045,136 @@ void TReplication::UpdateResourceId(const TString& value) {
     }
 }
 
+bool TReplication::IsExpectedSchemaPoller(const TActorId& actorId, ui64 roundId) const {
+    return actorId && actorId == Impl->SchemaPoller && roundId == Impl->SchemaRoundId
+        && Impl->SchemaPollerRevision == Impl->CredentialsRevision;
+}
+
+bool TReplication::DropStaleSchemaPoller(const TActorId& actorId, ui64 roundId) {
+    if (!actorId || actorId != Impl->SchemaPoller || roundId != Impl->SchemaRoundId
+        || Impl->SchemaPollerRevision == Impl->CredentialsRevision)
+    {
+        return false;
+    }
+    Impl->SchemaPoller = {};
+    Impl->SchemaRoundRequested = true;
+    return true;
+}
+
+void TReplication::FinishSchemaRound(TMonotonic now, bool success) {
+    Impl->SchemaPoller = {};
+    const auto interval = Impl->SchemaPollInterval();
+    Impl->NextSchemaRound = now + (success ? interval : Min(interval, TDuration::Seconds(10)));
+}
+
+void TReplication::SetSourceVerified() {
+    Impl->SourceVerifiedRevision = Impl->SchemaPollerRevision;
+}
+
+void TReplication::RevokeSourceVerified() {
+    Impl->SourceVerifiedRevision.reset();
+}
+
+bool TReplication::IsSourceVerified() const {
+    return Impl->SourceVerifiedRevision == Impl->CredentialsRevision;
+}
+
+void TReplication::SetSourceCheckFailed() {
+    Impl->SourceCheckFailedRevision = Impl->SchemaPollerRevision;
+}
+
+bool TReplication::IsSourceCheckFailed() const {
+    return Impl->SourceCheckFailedRevision == Impl->CredentialsRevision;
+}
+
+void TReplication::RequestSchemaRound() {
+    Impl->SchemaRoundRequested = true;
+}
+
+void TReplication::OnSchemaRoundTimer() {
+    Impl->SchemaRoundScheduled = false;
+}
+
+void TReplication::SetVersionCoversScope(bool value) {
+    Impl->VersionCoversScope = value;
+}
+
+void TReplication::SetSchemaWalkAgain(bool value) {
+    Impl->SchemaWalkAgain = value;
+}
+
+THashSet<ui64> TReplication::CollectFailedRemovalTables() const {
+    return Impl->CollectFailedRemovalTables();
+}
+
+void TReplication::MarkLateTarget(ui64 id) {
+    Impl->MarkLateTarget(id);
+}
+
+void TReplication::HoldTarget(ui64 id, const TString& error) {
+    Impl->HeldTargets.emplace(id, TImpl::THold{error, Impl->SchemaRoundId});
+}
+
+bool TReplication::CanConfirmHold(ui64 id, ui64 roundId) const {
+    const auto* hold = Impl->HeldTargets.FindPtr(id);
+    return hold && roundId > hold->RoundId;
+}
+
+void TReplication::MarkInitialSyncDone(ui64 id) {
+    Impl->SyncDoneTargets.insert(id);
+}
+
+bool TReplication::IsInitialSyncDone(ui64 id) const {
+    return Impl->SyncDoneTargets.contains(id);
+}
+
+void TReplication::SetScanCheckCursor(ui64 id) {
+    Impl->ScanCheckCursor = id;
+}
+
+bool TReplication::IsTargetHeld(ui64 id) const {
+    return Impl->HeldTargets.contains(id);
+}
+
+const TString* TReplication::GetHeldError(ui64 id) const {
+    const auto* hold = Impl->HeldTargets.FindPtr(id);
+    return hold ? &hold->Error : nullptr;
+}
+
+bool TReplication::HasHeldTargets() const {
+    return !Impl->HeldTargets.empty();
+}
+
+bool TReplication::ScheduleHeldRecheck() {
+    return !std::exchange(Impl->HeldRecheckScheduled, true);
+}
+
+void TReplication::OnHeldRecheck() {
+    Impl->HeldRecheckScheduled = false;
+}
+
+std::optional<TString> TReplication::ReleaseHeldTarget(ui64 id) {
+    auto it = Impl->HeldTargets.find(id);
+    if (it == Impl->HeldTargets.end()) {
+        return std::nullopt;
+    }
+    auto error = std::move(it->second.Error);
+    Impl->HeldTargets.erase(it);
+    return error;
+}
+
+void TReplication::DisableSchemaSync() {
+    Impl->Config.MutableSchemaSync()->SetEnabled(false);
+    Impl->Config.MutableSchemaSync()->ClearFollowTopics();
+}
+
+void TReplication::ReportSchemaSyncFallback(const TActorContext& ctx) {
+    if (auto actorId = std::exchange(Impl->SchemaSyncReporter, {})) {
+        ctx.Send(actorId, new TEvents::TEvPoison());
+    }
+    Impl->SchemaSyncReporter = ctx.Register(CreateSchemaSyncFallbackReporter(GetId(), GetSchemeShardId(), GetPathId()));
+}
+
 void TReplication::SetDropOp(const TActorId& sender, const std::pair<ui64, ui32>& opId) {
     DropOp = {sender, opId};
 }
@@ -779,6 +1207,10 @@ void TReplication::SetLagChangedCallback(std::function<void()> callback) {
     Impl->LagChangedCallback = std::move(callback);
 }
 
+void TReplication::SetProgressCallback(std::function<void()> callback) {
+    Impl->ProgressCallback = std::move(callback);
+}
+
 void TReplication::SetLocation(const NKikimrReplication::TReplicationLocationConfig& location) {
     Impl->SetLocation(location);
 }
@@ -789,6 +1221,15 @@ const NKikimrReplication::TReplicationLocationConfig& TReplication::GetLocation(
 
 bool IsSwitchover(const NKikimrReplication::TReplicationConfig& config) {
     return config.GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER;
+}
+
+bool IsSchemaSync(const NKikimrReplication::TReplicationConfig& config) {
+    return config.GetSchemaSync().GetEnabled();
+}
+
+bool FailsReplicationOnObjectError() {
+    return AppData()->ReplicationConfig.GetSchemaSyncErrorPolicy()
+        == NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION;
 }
 
 TReplication::EState InitialReplicationState(const NKikimrReplication::TReplicationConfig& config) {

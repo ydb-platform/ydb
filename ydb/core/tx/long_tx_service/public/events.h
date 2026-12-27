@@ -203,8 +203,13 @@ namespace NLongTxService {
                 Snapshot = snapshot;
             }
 
+            void SetOptionalArg(TString sessionId) {
+                SessionId = std::move(sessionId);
+            }
+
             TString DatabaseName;
             TVector<NKikimr::TTableId> TableIds;
+            TString SessionId;
             // Register this exact version within the local promotion window; locking must be enabled.
             // Readers must still check that its history exists.
             TMaybe<TRowVersion> Snapshot;

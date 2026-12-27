@@ -1,6 +1,8 @@
 #include "controller_impl.h"
 #include "target_cdc.h"
 
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -65,56 +67,44 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
-        auto* cdc = TTargetCdc::Cast(target);
+        const auto streamState = target->GetStreamState();
+        auto* cdc = TTargetCdcTopic::Cast(target);
         if (Ev->Get()->IsSuccess() && cdc) {
             if (dstState != TReplication::EDstState::Creating) {
                 Replication.Reset();
                 return true;
             }
 
-            Y_ABORT_UNLESS(Ev->Get()->CdcState);
-            const auto& created = *Ev->Get()->CdcState;
-            auto& state = cdc->GetCdc();
-            if (Ev->Get()->DstPathId) {
-                target->SetDstPathId(Ev->Get()->DstPathId);
-                target->SetDstState(TReplication::EDstState::Alter);
-                *state.MutableStreamPathId() = created.GetStreamPathId();
-                state.ClearInitialCreateTxId();
-                state.ClearSourceStream();
-                state.ClearDefinition();
-                state.ClearTopicSetup();
-
-                if (Replication->GetState() == TReplication::EState::Removing) {
-                    // Initial setup leaves the disabled stream without a mirrorer.
-                    state.SetPhase(NKikimrReplicationController::TCdcTarget::FINISHED);
-                    target->SetDstState(TReplication::EDstState::Done);
-                } else if (Replication->GetDesiredState() == TReplication::EState::Done
-                    && state.GetPhase() == NKikimrReplicationController::TCdcTarget::STOPPING)
-                {
-                    // This Disabled topic has never mirrored any data.
-                    state.SetPhase(NKikimrReplicationController::TCdcTarget::PREPARED);
-                }
+            const auto& result = *Ev->Get();
+            if (result.CdcPrepared) {
+                cdc->SaveCreateIntent(*result.CdcPrepared);
             } else {
-                // Persist the reserved CREATE before starting destination DDL.
-                *state.MutableTablePathId() = created.GetTablePathId();
-                state.SetActivateOnDetach(created.GetActivateOnDetach());
-                state.SetInitialCreateTxId(created.GetInitialCreateTxId());
-                *state.MutableDefinition() = created.GetDefinition();
-                *state.MutableTopicSetup() = created.GetTopicSetup();
+                Y_ABORT_UNLESS(result.DstPathId && result.CdcStreamPathId);
+                cdc->CompleteCreate(result.DstPathId, result.CdcStreamPathId);
             }
 
             cdc->Shutdown(ctx);
             db.Table<Schema::Targets>().Key(rid, tid).Update(
-                NIceDb::TUpdate<Schema::Targets::Cdc>(state.SerializeAsString()));
+                NIceDb::TUpdate<Schema::Targets::CdcState>(cdc->GetCdc().SerializeAsString()));
         } else if (Ev->Get()->IsSuccess()) {
             const bool wasAltering = dstState == TReplication::EDstState::Alter;
             target->SetDstPathId(Ev->Get()->DstPathId);
-            if (target->GetKind() == TReplication::ETargetKind::Topic) {
+            if (target->GetKind() == TReplication::ETargetKind::Table) {
+                if (auto* object = Self->FindSchemaObject(*Replication, *target);
+                    object && SetNotReplicatedIndexes(*object, Ev->Get()->NotReplicatedIndexes))
+                {
+                    PersistSchemaObject(db, rid, *object);
+                }
+                Self->SaveNotReplicatedIndexes(db, rid, *target, SrcPaths(Ev->Get()->NotReplicatedIndexes), ctx);
+            }
+            if (Self->ShouldPauseTargetsUntilDone(*Replication)) {
+                target->SetDstState(TReplication::EDstState::Paused);
+            } else if (target->GetKind() == TReplication::ETargetKind::Topic) {
                 // Topics always go through ALTER after creation.
                 target->SetDstState(TReplication::EDstState::Alter);
             } else if (Replication->GetDesiredState() == TReplication::EState::Done) {
                 target->SetDstState(TReplication::EDstState::Alter);
-            } else if (Ev->Get()->PreparingCdc) {
+            } else if (Ev->Get()->PreparingCdc && Replication->GetDesiredState() != TReplication::EState::Paused) {
                 target->SetDstState(TReplication::EDstState::PreparingCdc);
             } else if (Ev->Get()->WaitingImport) {
                 if (Replication->GetDesiredState() == TReplication::EState::Paused) {
@@ -130,7 +120,8 @@ public:
                 target->SetDstState(Replication->GetDesiredState() == TReplication::EState::Paused
                     ? TReplication::EDstState::Paused
                     : TReplication::EDstState::Ready);
-                if (wasAltering && Replication->CheckAlterDone()) {
+                const bool deferred = IsSchemaSync(Replication->GetConfig()) && Self->DeferredAlters.contains(rid);
+                if (wasAltering && !deferred && Replication->CheckAlterDone()) {
                     Replication->SetState(Replication->GetDesiredState());
                 }
             }
@@ -139,23 +130,45 @@ public:
                 {"rid", rid},
                 {"tid", tid},
                 {"pathId", Ev->Get()->DstPathId});
-        } else if (cdc && Ev->Get()->CdcStreamAbsent
-            && (Replication->GetState() == TReplication::EState::Removing
-                || (Replication->GetDesiredState() == TReplication::EState::Done
-                    && cdc->GetCdc().GetPhase() == NKikimrReplicationController::TCdcTarget::STOPPING)))
-        {
-            auto& state = cdc->GetCdc();
-            state.ClearInitialCreateTxId();
-            state.SetPhase(NKikimrReplicationController::TCdcTarget::FINISHED);
-            target->SetDstState(TReplication::EDstState::Done);
-            cdc->Shutdown(ctx);
+        } else if (cdc && cdc->HandleCreateFailure(Ev->Get()->CdcFailure, ctx)) {
+            if (target->GetStreamState() != streamState) {
+                db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(target->GetStreamState());
+            }
             db.Table<Schema::Targets>().Key(rid, tid).Update(
-                NIceDb::TUpdate<Schema::Targets::Cdc>(state.SerializeAsString()));
+                NIceDb::TUpdate<Schema::Targets::CdcState>(cdc->GetCdc().SerializeAsString()));
         } else {
             target->SetDstState(TReplication::EDstState::Error);
             target->SetIssue(TStringBuilder() << "Create dst error"
                 << ": " << NKikimrScheme::EStatus_Name(Ev->Get()->Status)
                 << ", " << Ev->Get()->Error);
+
+            if (auto* object = Self->FindSchemaObject(*Replication, *target)) {
+                // A failed join stays with its row; the next round tries again.
+                if (const auto& own = Ev->Get()->DstPathId; own && !target->GetDstPathId()) {
+                    // Ours by its mark (a create committed before a restart): dropped with the target, never left behind.
+                    target->SetDstPathId(own);
+                    db.Table<Schema::Targets>().Key(rid, tid).Update(
+                        NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(own.OwnerId),
+                        NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(own.LocalPathId));
+                }
+                db.Table<Schema::Targets>().Key(rid, tid).Update(
+                    NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                    NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+                Self->BlockSchemaObject(db, *Replication, object->Id, target->GetIssue(), ctx.Now());
+                YDB_LOG_ERROR_CTX(ctx, "Create dst error, schema object blocked",
+                    {"rid", rid}, {"tid", tid}, {"srcPath", object->SrcPath}, {"error", Ev->Get()->Error});
+                // This target may have been the last one a PAUSE or resume waited for.
+                const auto desired = Replication->GetDesiredState();
+                if (dstState == TReplication::EDstState::Alter && Replication->GetState() != desired
+                    && (desired == TReplication::EState::Ready || desired == TReplication::EState::Paused)
+                    && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())
+                {
+                    Replication->SetState(desired);
+                    db.Table<Schema::Replications>().Key(rid).Update(
+                        NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()));
+                }
+                return true;
+            }
 
             Self->SetReplicationError(*Replication, *target);
 
@@ -184,6 +197,7 @@ public:
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())
         );
+        Self->ResumeSchemaObjectRemoval(db, *Replication, *target, ctx.Now());
 
         return true;
     }

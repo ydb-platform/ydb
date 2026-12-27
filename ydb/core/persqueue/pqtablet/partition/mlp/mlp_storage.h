@@ -254,6 +254,13 @@ public:
 
     ui64 GetFirstOffset() const;
     size_t GetMessageCount() const;
+    // The number of messages that can be returned to readers. Locked, delayed and expired by retention
+    // messages are not ready.
+    // * With KeepMessageOrder, an available group counts as one message, since only its head can be returned.
+    //   Messages that are not fetched yet are not counted: they often belong to the groups that are already locked.
+    // * Otherwise the number of inflight messages follows the number of reads, so messages that are not fetched yet
+    //   are counted too. Their delays are unknown and are estimated by the inflight messages.
+    ui64 GetReadyMessageCount(ui64 partitionEndOffset) const;
     ui64 GetLastOffset() const;
     ui64 GetFirstUncommittedOffset() const;
     ui64 GetFirstUnlockedOffset() const;
@@ -288,9 +295,14 @@ public:
     // When no inflight message belongs to a group, the oldest available offset is returned.
     // Otherwise a group that has waited longest is chosen
     std::optional<TReadMessage> Next(TInstant deadline, TPosition& position, const absl::flat_hash_set<ui32>& skipMessageGroups = {});
+    struct TReadResult {
+        std::deque<TReadMessage> Messages;
+        // A receive-attempt replay named a message behind the head of its ordered group.
+        bool Rejected = false;
+    };
     // Read up to maxCount messages. When receiveAttemptId is set, repeated reads with the same
     // attempt id within ReceiveAttemptIdPeriod replay the same message set (SQS FIFO semantics).
-    std::deque<TReadMessage> Read(
+    TReadResult Read(
         TInstant now,
         TInstant visibilityDeadline,
         TPosition& position,
@@ -380,6 +392,9 @@ private:
 
     TReadMessage ConvertToReadMessage(ui64 offset, const TMessage& message) const;
     bool IsMessageGroupLocked(const TMessage& message, const absl::flat_hash_set<ui32>& skipMessageGroups) const;
+    bool IsBehindHeadOfOrderedGroup(ui64 offset, const TMessage& message) const;
+    // Messages that could be returned to readers if they were not expired by retention.
+    ui64 GetExpiredReadyMessageCount() const;
 
     std::optional<TReadMessage> ReadForReplay(ui64 offset, TInstant deadline);
     void MarkReceiveAttemptOffsetInvalid(ui64 offset);
@@ -523,5 +538,7 @@ inline void TStorage::IterateAllMessagesInOrder(Fn&& fn) {
         fn(FirstOffset + i, Messages[i]);
     }
 }
+
+ui64 GetMessageCountInQueue(const TStorage& storage, ui64 partitionEndOffset);
 
 }

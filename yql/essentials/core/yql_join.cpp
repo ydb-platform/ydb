@@ -2170,9 +2170,14 @@ bool IsAggrEqualsJoinKeysEnabled(const TTypeAnnotationContext& types) {
 
 bool IsMemberEquality(const TExprNode::TPtr& predicate, const TExprNode& row, TExprNode::TPtr& leftMember, TExprNode::TPtr& rightMember,
                       bool allowAggrEquals) {
-    if (predicate->IsCallable("OptAggrEquals")) {
-        leftMember = predicate->ChildPtr(0);
-        rightMember = predicate->ChildPtr(1);
+    // WHERE treats an unknown comparison as false, just like a join on nullable keys.
+    const auto& comparison = predicate->IsCallable("Coalesce") && predicate->ChildrenSize() == 2 &&
+                                     predicate->Tail().IsCallable("Bool") && IsFalse(predicate->Tail().Head().Content())
+                                 ? predicate->Head()
+                                 : *predicate;
+    if (comparison.IsCallable("OptAggrEquals")) {
+        leftMember = comparison.ChildPtr(0);
+        rightMember = comparison.ChildPtr(1);
         const TTypeAnnotationNode* type = leftMember->GetTypeAnn();
         if (type->GetKind() == ETypeAnnotationKind::Optional) {
             type = type->Cast<TOptionalExprType>()->GetItemType();

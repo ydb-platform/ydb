@@ -38,12 +38,14 @@ SRCS(
     heap_allocator.cpp
     incorrect_queries.cpp
     index_restore_get.cpp
+    late_reply.cpp
     main.cpp
     mirror3dc.cpp
     mirror3of4.cpp
     monitoring.cpp
     multiget.cpp
     node_warden_cache.cpp
+    node_warden_latency.cpp
     patch.cpp
     recovery.cpp
     sanitize_groups.cpp
@@ -80,6 +82,7 @@ PEERDIR(
 END()
 
 RECURSE_FOR_TESTS(
+    bench_fresh_logo_blob
     ut_balancing
     ut_blob_depot
     ut_blob_depot_fat
@@ -106,6 +109,7 @@ RECURSE_FOR_TESTS(
     ut_cluster_balancing
     ut_move_pdisk
     ut_vdisk_internals
+    ut_vdisk_leader
     ut_checksumming
     ut_oos
 )

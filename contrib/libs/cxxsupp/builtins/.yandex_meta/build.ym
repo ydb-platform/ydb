@@ -164,10 +164,14 @@ IF (ARCH_ARM64 OR ARCH_X86_64)
         )
     ENDIF()
 ENDIF()
-EOF
 
-echo 'IF (ARCH_ARM6 OR ARCH_ARM7)'
-echo 'SRCS('
+IF (ARCH_ARM6 OR ARCH_ARM7)
+    # Yocto passes -mfloat-abi=hard even though ARM7_FLOAT_ABI is softfp.
+    IF (ARM6_FLOAT_ABI == "hard" OR ARM7_FLOAT_ABI == "hard" OR OS_YOCTO)
+        CFLAGS(-DCOMPILER_RT_ARMHF_TARGET=1)
+    ENDIF()
+    SRCS(
+EOF
 ls arm/*.S arm/*.c > special
 python3 join.py common special arm
 echo ')'

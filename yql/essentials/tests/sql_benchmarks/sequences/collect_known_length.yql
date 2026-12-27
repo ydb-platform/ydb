@@ -1,0 +1,5 @@
+SELECT
+    ListCollect(ListMap(ListFromRange(first, after_last), ($item) -> ($item + 1L))) AS value
+FROM
+    Input
+;

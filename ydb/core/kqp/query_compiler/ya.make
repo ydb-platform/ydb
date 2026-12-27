@@ -4,6 +4,7 @@ SRCS(
     kqp_mkql_compiler.cpp
     kqp_olap_compiler.cpp
     kqp_query_compiler.cpp
+    vector_execution/kqp_vector_execution.cpp
 )
 
 PEERDIR(
@@ -29,6 +30,7 @@ PEERDIR(
     yql/essentials/core/dq_integration
     yql/essentials/minikql
     yql/essentials/providers/common/mkql
+    yql/essentials/utils
 )
 
 YQL_LAST_ABI_VERSION()

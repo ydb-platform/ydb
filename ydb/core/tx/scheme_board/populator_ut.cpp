@@ -5,6 +5,8 @@
 #include "ut_helpers.h"
 
 #include <ydb/core/base/statestorage_impl.h>
+#include <ydb/core/blobstorage/nodewarden/distconf_selfheal.h>
+#include <ydb/core/config/validation/validators.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/actors/wait_events.h>
@@ -102,7 +104,7 @@ public:
                 auto it = ReplicaPopulators.find(ev->Recipient);
                 if (DropFirstAcks && it != ReplicaPopulators.end() && !it->second) {
                     it->second = true;
-                    Context->Send(ev->Recipient, ev->Sender, new TEvInterconnect::TEvNodeDisconnected(ev->Sender.NodeId()));
+                    Context->Send(ev->Recipient, ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(ev->Sender.NodeId()));
 
                     return TTestContext::EEventAction::DROP;
                 }
@@ -280,7 +282,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
             auto updated = MakeIntrusive<TStateStorageInfo>();
             updated->RingGroups = stateStorageInfo->RingGroups;
             Reverse(updated->RingGroups.begin(), updated->RingGroups.end());
-            runtime.Send(new IEventHandle(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(updated)));
+            runtime.Send(IEventHandle::Create(populator, edge, NActors::NewEvent<TEvStateStorage::TEvListSchemeBoardResult>(updated)));
             UNIT_ASSERT_VALUES_EQUAL(CountEvents<TUpdateAck>(runtime, false, edge), 0);
         }
         ackBlocker.Stop();
@@ -488,7 +490,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         if (!offline) {
             holdHandshake = true;
             runtime.EnableScheduleForActor(child, true);
-            runtime.Send(new IEventHandle(child, replica, new TEvInterconnect::TEvNodeDisconnected(replica.NodeId())));
+            runtime.Send(IEventHandle::Create(child, replica, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(replica.NodeId())));
             runtime.WaitFor("reconnect handshake", [&] { return reconnect.size() == 1; }, TDuration::Seconds(10));
         }
         replicaAcks.clear();
@@ -607,7 +609,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
                 UNIT_ASSERT_VALUES_EQUAL(NSchemeBoard::GetPathVersion(ev->Get()->GetRecord()), 3);
             }
         });
-        runtime.Send(new IEventHandle(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(current)));
+        runtime.Send(IEventHandle::Create(populator, edge, NActors::NewEvent<TEvStateStorage::TEvListSchemeBoardResult>(current)));
         runtime.WaitFor("both pending cookies replayed to the new selection", [&] {
             return replayed == 2 * newSelection.size();
         }, TDuration::Seconds(10));
@@ -679,7 +681,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         TBlockEvents<NInternalEvents::TEvHandshakeResponse> reconnect(runtime, [&](const auto& ev) {
             return ev->Sender == replica && ev->Recipient == child;
         });
-        runtime.Send(new IEventHandle(child, replica, new TEvInterconnect::TEvNodeDisconnected(replica.NodeId())));
+        runtime.Send(IEventHandle::Create(child, replica, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(replica.NodeId())));
         runtime.WaitFor("reconnect handshake", [&] { return reconnect.size() == 1; }, TDuration::Seconds(10));
 
         bool secondQueued = false;
@@ -761,7 +763,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         TBlockEvents<NInternalEvents::TEvHandshakeResponse> newHandshakes(runtime, [&](const auto& ev) {
             return newReplicaActors.contains(ev->Sender);
         });
-        runtime.Send(new IEventHandle(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(replacement)));
+        runtime.Send(IEventHandle::Create(populator, edge, NActors::NewEvent<TEvStateStorage::TEvListSchemeBoardResult>(replacement)));
         runtime.WaitFor("replacement replica handshakes", [&] { return newHandshakes.size() == 3; }, TDuration::Seconds(10));
         oldAcks.Stop().Unblock();
         UNIT_ASSERT_VALUES_EQUAL_C(CountEvents<TUpdateAck>(runtime, false, edge), 0,
@@ -913,7 +915,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
         });
         publish(newPath, 2, oldCookie + 1);
         runtime.WaitFor("new publication", [&] { return updates.size() == originalNewSelection.size(); }, TDuration::Seconds(10));
-        runtime.Send(new IEventHandle(populator, edge, new TEvStateStorage::TEvListSchemeBoardResult(current)));
+        runtime.Send(IEventHandle::Create(populator, edge, NActors::NewEvent<TEvStateStorage::TEvListSchemeBoardResult>(current)));
         const auto expectedCommits = replaceReplicas ? 2 * replicaCount : replicaCount;
         runtime.WaitFor("replay to the current replica children", [&] {
             return committed == expectedCommits && updates.size() == originalNewSelection.size() + 2 * newSelection.size();
@@ -1191,6 +1193,140 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
 
     Y_UNIT_TEST(ColdDeletionWithPathAfterSubscriptionWaitsForReplicaQuorum) {
         TestColdDeletionWithPathWaitsForReplicaQuorum(true);
+    }
+
+    Y_UNIT_TEST(PublishAndLookupAcrossRingIndexMigrationAndRollback) {
+        TTestBasicRuntime runtime(2, false);
+        SetupMinimalRuntime(runtime);
+        const auto writer = runtime.AllocateEdgeActor();
+        const auto reader = runtime.AllocateEdgeActor(1);
+        const auto warden = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakeBlobStorageNodeWardenID(runtime.GetNodeId(0)), warden);
+        const auto timeout = TDuration::Seconds(10);
+
+        const auto makeLayout = [&](bool ringIndex, ui32 offset) {
+            NKikimrConfig::TStateStorageConfig layout;
+            auto* group = layout.AddRingGroups();
+            group->SetNToSelect(3);
+            group->SetRingGroupActorIdOffset(offset);
+            group->SetUseRingIndexForNodeSelection(ringIndex);
+            for (ui32 i = 0; i < 3; ++i) {
+                auto* ring = group->AddRing();
+                ring->AddNode(runtime.GetNodeId(0));
+                ring->AddNode(runtime.GetNodeId(1));
+            }
+            return layout;
+        };
+        auto current = makeLayout(false, 0);
+        const auto legacy = BuildSchemeBoardInfo(current);
+        const auto indexed = BuildSchemeBoardInfo(makeLayout(true, 4));
+        TString path;
+        for (ui32 i = 0; i < 100; ++i) {
+            TString candidate = TStringBuilder() << "/Root/RingMigration" << i;
+            TStateStorageInfo::TSelection oldRoute, newRoute;
+            legacy->SelectReplicas(GetSchemeBoardSelectionKey(candidate), &oldRoute, 0);
+            indexed->SelectReplicas(GetSchemeBoardSelectionKey(candidate), &newRoute, 0);
+            // Require a change of physical node in a majority of the rings.
+            ui32 changedNodes = 0;
+            for (ui32 ring : xrange(oldRoute.Sz)) {
+                changedNodes += oldRoute.SelectedReplicas[ring].NodeId() != newRoute.SelectedReplicas[ring].NodeId();
+            }
+            if (changedNodes >= 2) {
+                path = candidate;
+                break;
+            }
+        }
+        UNIT_ASSERT(!path.empty());
+
+        THashSet<TActorId> active;
+        auto apply = [&](const NKikimrConfig::TStateStorageConfig& layout) {
+            auto info = BuildSchemeBoardInfo(layout);
+            THashSet<TActorId> next;
+            ui32 index = 0;
+            for (const auto& replica : info->SelectAllReplicas()) {
+                const ui32 node = replica.NodeId() - runtime.GetNodeId(0);
+                if (active.contains(replica)) {
+                    runtime.Send(replica, node ? reader : writer,
+                        new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info), node);
+                } else {
+                    const auto actor = runtime.Register(CreateSchemeBoardReplica(info, index), node);
+                    runtime.RegisterService(replica, actor, node);
+                }
+                next.insert(replica);
+                ++index;
+            }
+            for (ui32 node : xrange(runtime.GetNodeCount())) {
+                runtime.Send(MakeStateStorageProxyID(), node ? reader : writer,
+                    new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info), node);
+            }
+            for (const auto& replica : active) {
+                if (!next.contains(replica)) {
+                    const ui32 node = replica.NodeId() - runtime.GetNodeId(0);
+                    const auto retired = runtime.GetActorSystem(node)->RegisterLocalService(replica, {});
+                    UNIT_ASSERT(retired);
+                    runtime.Send(retired, node ? reader : writer, new TEvents::TEvPoison, node);
+                }
+            }
+            active = std::move(next);
+        };
+        apply(current);
+        constexpr ui64 owner = TTestTxConfig::SchemeShard;
+        const TPathId pathId(owner, 100);
+        const auto populator = runtime.Register(CreateSchemeBoardPopulator(owner, 1, {}, 0));
+        ui64 version = 0;
+        auto publish = [&] {
+            auto desc = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+            desc->Record = GenerateDescribe(path, pathId, ++version);
+            desc->Record.SetStatus(NKikimrScheme::StatusSuccess);
+            runtime.Send(new IEventHandle(populator, writer, desc.Release(), 0, version), 0, true);
+            auto ack = runtime.GrabEdgeEvent<TUpdateAck>(writer, timeout);
+            UNIT_ASSERT(ack);
+            UNIT_ASSERT_VALUES_EQUAL(ack->Cookie, version);
+            UNIT_ASSERT_VALUES_EQUAL(ack->Get()->Record.GetVersion(), version);
+        };
+        auto lookup = [&] {
+            const auto subscriber = runtime.Register(CreateSchemeBoardSubscriber(reader, path, owner), 1);
+            auto update = runtime.GrabEdgeEvent<TSchemeBoardEvents::TEvNotifyUpdate>(reader, timeout);
+            UNIT_ASSERT(update);
+            UNIT_ASSERT_VALUES_EQUAL(update->Sender, subscriber);
+            UNIT_ASSERT_VALUES_EQUAL(update->Get()->PathId, pathId);
+            UNIT_ASSERT_VALUES_EQUAL(update->Get()->DescribeSchemeResult.GetPathDescription().GetSelf().GetPathVersion(), version);
+            runtime.Send(subscriber, reader, new TEvents::TEvPoison, 1);
+        };
+        publish();
+        lookup();
+
+        auto migrate = [&](const NKikimrConfig::TStateStorageConfig& destination) {
+            NKikimrBlobStorage::TStateStorageConfig from, to;
+            *from.MutableSchemeBoardConfig() = current;
+            *to.MutableSchemeBoardConfig() = destination;
+            const auto heal = runtime.Register(new NStorage::TStateStorageSelfhealActor(warden, 1, TDuration::Seconds(1),
+                std::move(from), std::move(to)));
+            runtime.EnableScheduleForActor(heal, true);
+            for (ui32 phase = 0; phase < 4; ++phase) {
+                auto step = runtime.GrabEdgeEvent<NStorage::TEvNodeConfigInvokeOnRoot>(warden, timeout);
+                UNIT_ASSERT(step);
+                const auto& next = step->Get()->Record.GetReconfigStateStorage().GetSchemeBoardConfig();
+                UNIT_ASSERT_VALUES_EQUAL(NConfig::ValidateStateStorageConfig("SchemeBoard", current, next), "");
+                current = next;
+                apply(current);
+                lookup(); // The last acknowledged publication must already be readable in this phase.
+                publish();
+                lookup();
+                auto reply = MakeHolder<NStorage::TEvNodeConfigInvokeOnRootResult>();
+                reply->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK);
+                runtime.Send(new IEventHandle(heal, warden, reply.Release(), 0, step->Cookie));
+            }
+            auto completed = runtime.GrabEdgeEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(warden, timeout);
+            UNIT_ASSERT(completed);
+            const auto& result = completed->Get()->Record;
+            UNIT_ASSERT_C(result.GetStatus() == result.OK, result.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(current.RingGroupsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(current.GetRingGroups(0).GetUseRingIndexForNodeSelection(),
+                destination.GetRingGroups(0).GetUseRingIndexForNodeSelection());
+        };
+        migrate(makeLayout(true, 4));
+        migrate(makeLayout(false, 8));
     }
 
     Y_UNIT_TEST(OneRingGroup) {

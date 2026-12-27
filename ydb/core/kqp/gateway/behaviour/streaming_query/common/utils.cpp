@@ -28,6 +28,8 @@ TStreamingQuerySettings& TStreamingQuerySettings::FromProto(const NKikimrSchemeO
             WatermarkLateEventsPolicy = value;
         } else if (name == TStreamingQueryMeta::TProperties::QueryTextRevision) {
             QueryTextRevision = TryFromString<ui64>(value).GetOrElse(0);
+        } else if (name == TStreamingQueryMeta::TProperties::StartPending) {
+            StartPending = value == "true";
         } else if (name == TStreamingQueryMeta::TProperties::StreamingDisposition) {
             StreamingDisposition = std::make_shared<NYql::NPq::NProto::StreamingDisposition>();
             Y_VALIDATE(StreamingDisposition->ParseFromString(value), "Failed to parse StreamingDisposition");

@@ -50,12 +50,17 @@ public:
 
         auto& config = *record.MutableConfig();
         const auto& flags = AppData(ctx)->FeatureFlags;
-        const bool replicateChangefeeds = config.HasSpecific()
-            && config.GetInitialScan()
-            && flags.GetEnableCdcReplication()
+        const bool fixedTargets = config.HasSpecific() && !IsSchemaSync(config);
+        const bool cdcEnabled = flags.GetEnableCdcReplication()
             && flags.GetEnableTopicReplication()
             && flags.GetEnableAsyncReplicationTableOwnership();
-        config.SetReplicateChangefeeds(replicateChangefeeds);
+
+        const auto& source = config.GetSrcConnectionParams();
+        const bool supportsMirroring = !source.HasStaticCredentials() && !source.HasIamCredentials() && !source.HasCaCert();
+        config.SetReplicateChangefeeds(fixedTargets
+            && cdcEnabled
+            && supportsMirroring
+            && config.GetInitialScan());
 
         const auto initialState = InitialReplicationState(config);
 
@@ -65,8 +70,12 @@ public:
             NIceDb::TUpdate<Schema::Replications::Config>(config.SerializeAsString()),
             NIceDb::TUpdate<Schema::Replications::Database>(record.GetDatabase()),
             NIceDb::TUpdate<Schema::Replications::State>(initialState),
-            NIceDb::TUpdate<Schema::Replications::DesiredState>(initialState)
+            NIceDb::TUpdate<Schema::Replications::DesiredState>(initialState),
+            NIceDb::TUpdate<Schema::Replications::FirstCommitProposed>(false)
         );
+        if (IsSchemaSync(record.GetConfig())) {
+            PersistSchemaSyncState(db, rid, TSchemaSyncState());
+        }
         if (record.HasLocation()) {
             config.MutableLocation()->CopyFrom(record.GetLocation());
         }

@@ -19,6 +19,7 @@ public:
     TTxType GetTxType() const override {
         return TXTYPE_CHANGE_EXCHANGE_HANDSHAKE;
     }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Precharge(NIceDb::TNiceDb& db) {
         bool ok = true;
@@ -61,7 +62,7 @@ public:
     }
 
     bool ExecuteHandshake(NIceDb::TNiceDb& db, const NKikimrChangeExchange::TEvHandshake& req, NKikimrChangeExchange::TEvStatus& resp) {
-        if (!Self->CanReceiveChangeRecords()) {
+        if (Self->State != TShardState::Ready) {
             resp.SetStatus(NKikimrChangeExchange::TEvStatus::STATUS_REJECT);
             resp.SetReason(NKikimrChangeExchange::TEvStatus::REASON_WRONG_STATE);
             return true;
@@ -309,6 +310,7 @@ class TDataShard::TTxApplyChangeRecords: public TTransactionBase<TDataShard> {
                 return false;
         }
 
+        KeyedOperation = true;
         if (!UseStepTxId(record) && !MvccVersion) {
             MvccVersion = Self->GetMvccVersion();
             Pipeline.AddCommittingOp(*MvccVersion);
@@ -338,15 +340,16 @@ public:
         , Ev(std::move(ev))
         , Status(new TEvChangeExchange::TEvStatus)
     {
-        ++Self->DatabaseFreezeLocalWrites;
     }
 
     TTxType GetTxType() const override {
         return TXTYPE_APPLY_CHANGE_RECORDS;
     }
 
+    bool IsKeyedOperation() const override { return KeyedOperation; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
-        if (!Self->CanReceiveChangeRecords()) {
+        if (Self->State != TShardState::Ready) {
             Status->Record.SetStatus(NKikimrChangeExchange::TEvStatus::STATUS_REJECT);
             Status->Record.SetReason(NKikimrChangeExchange::TEvStatus::REASON_WRONG_STATE);
             return true;
@@ -412,8 +415,6 @@ public:
     void Complete(const TActorContext& ctx) override {
         Y_ENSURE(Status);
 
-        --Self->DatabaseFreezeLocalWrites;
-
         if (MvccVersion) {
             Pipeline.RemoveCommittingOp(*MvccVersion);
         }
@@ -432,6 +433,7 @@ private:
     TEvChangeExchange::TEvApplyRecords::TPtr Ev;
     THolder<TEvChangeExchange::TEvStatus> Status;
     std::optional<TRowVersion> MvccVersion;
+    bool KeyedOperation = false;
 
     TSerializedCellVec KeyCells;
     TSerializedCellVec ValueCells;

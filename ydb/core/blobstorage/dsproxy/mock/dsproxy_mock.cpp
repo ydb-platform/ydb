@@ -69,7 +69,7 @@ namespace NKikimr {
                     {"marker", "BSPM07"},
                     {"msg", ev->Get()->ToString()},
                     {"group_id", Model->GetGroupId()});
-                Send(ev->Sender, CopyExecutionRelay(ev->Get(), new TEvBlobStorage::TEvStatusResult(NKikimrProto::OK,
+                Send(ev->Sender, CopyExecutionRelay(ev->Get(), NActors::NewEvent<TEvBlobStorage::TEvStatusResult>(NKikimrProto::OK,
                     Model->GetStorageStatusFlags())), 0, ev->Cookie);
             }
 
@@ -78,7 +78,7 @@ namespace NKikimr {
                     {"marker", "BSPM09"},
                     {"msg", ev->Get()->ToString()},
                     {"group_id", Model->GetGroupId()});
-                Send(ev->Sender, CopyExecutionRelay(ev->Get(), new TEvBlobStorage::TEvAssimilateResult(NKikimrProto::ERROR,
+                Send(ev->Sender, CopyExecutionRelay(ev->Get(), NActors::NewEvent<TEvBlobStorage::TEvAssimilateResult>(NKikimrProto::ERROR,
                     "not implemented")), 0, ev->Cookie);
             }
 
@@ -115,7 +115,7 @@ namespace NKikimr {
             void HandlePoison(TEvents::TEvPoisonPill::TPtr& ev) {
                 YDB_LOG_DEBUG("TEvPoisonPill",
                     {"marker", "BSPM08"});
-                Send(ev->Sender, new TEvents::TEvPoisonTaken);
+                Send(ev->Sender, NActors::NewEvent<TEvents::TEvPoisonTaken>());
                 PassAway();
             }
 

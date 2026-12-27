@@ -27,6 +27,21 @@ namespace NKikimr::NReplication::NController {
 Y_UNIT_TEST_SUITE(WorkerLifecycle) {
     using namespace NTestHelpers;
 
+    template <typename TLookupGeneration>
+    ui32 WaitForGenerationAbove(TLookupGeneration&& lookupGeneration, ui32 baseline) {
+        ui32 generation = 0;
+        const auto deadline = TInstant::Now() + TDuration::Seconds(30);
+        while (TInstant::Now() < deadline) {
+            generation = lookupGeneration();
+            if (generation > baseline) {
+                return generation;
+            }
+            Sleep(TDuration::MilliSeconds(100));
+        }
+        UNIT_ASSERT_GT(generation, baseline);
+        return generation;
+    }
+
     struct TTransferErrorCounters {
         std::atomic<ui32> Starts{0};
         std::atomic<ui32> DataErrors{0};
@@ -177,18 +192,14 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
 
             const auto lookupEdge = runtime.AllocateEdgeActor();
             auto generation = [&]() {
-                runtime.Send(new IEventHandle(MakeStateStorageProxyID(), lookupEdge,
-                    new TEvStateStorage::TEvLookup(controllerId, 0)));
+                runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), lookupEdge,
+                    NActors::NewEvent<TEvStateStorage::TEvLookup>(controllerId, 0)));
                 auto info = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(lookupEdge);
                 return info && info->Get()->Status == NKikimrProto::OK ? info->Get()->CurrentGeneration : 0;
             };
-            const auto beforeRestart = generation();
+            const auto beforeRestart = WaitForGenerationAbove(generation, 0);
             ForwardToTablet(runtime, controllerId, env.GetSender(), new TEvents::TEvPoisonPill());
-            const auto rebootDeadline = TInstant::Now() + TDuration::Seconds(30);
-            while (TInstant::Now() < rebootDeadline && generation() <= beforeRestart) {
-                Sleep(TDuration::MilliSeconds(100));
-            }
-            UNIT_ASSERT_GT(generation(), beforeRestart);
+            WaitForGenerationAbove(generation, beforeRestart);
             InvalidateTabletResolverCache(runtime, controllerId);
             Sleep(TDuration::Seconds(2));
             checkError();
@@ -306,7 +317,7 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
 
         ui32 Generation() {
             auto& runtime = Env.GetRuntime();
-            runtime.Send(new IEventHandle(MakeStateStorageProxyID(), LookupEdge, new TEvStateStorage::TEvLookup(ControllerId, 0)));
+            runtime.Send(IEventHandle::Create(MakeStateStorageProxyID(), LookupEdge, NActors::NewEvent<TEvStateStorage::TEvLookup>(ControllerId, 0)));
             const auto ev = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(LookupEdge);
             return ev && ev->Get()->Status == NKikimrProto::OK ? ev->Get()->CurrentGeneration : 0;
         }
@@ -314,12 +325,10 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
         // RebootTablet() waits for TEvBoot via the test dispatcher, which does not work with real threads
         void RebootController() {
             auto& runtime = Env.GetRuntime();
-            const auto generation = Generation();
+            const auto lookupGeneration = [this] { return Generation(); };
+            const auto generation = WaitForGenerationAbove(lookupGeneration, 0);
             ForwardToTablet(runtime, ControllerId, Env.GetSender(), new TEvents::TEvPoisonPill());
-            for (int i = 0; i < 300 && Generation() <= generation; ++i) {
-                Sleep(TDuration::MilliSeconds(100));
-            }
-            UNIT_ASSERT_GT(Generation(), generation);
+            WaitForGenerationAbove(lookupGeneration, generation);
             InvalidateTabletResolverCache(runtime, ControllerId);
         }
 
@@ -500,7 +509,7 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
         TSetup s;
         auto& runtime = s.Env.GetRuntime();
 
-        s.Env.SendAsync(s.ControllerId, new TEvInterconnect::TEvNodeDisconnected(runtime.GetNodeId(0)));
+        s.Env.SendAsync(s.ControllerId, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(runtime.GetNodeId(0)));
 
         auto ev = runtime.GrabEdgeEvent<TEvService::TEvHandshake>(s.Service, TDuration::Seconds(60));
         UNIT_ASSERT_C(ev, "no new session with the node after a transient disconnect");
@@ -519,7 +528,7 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
         s.SplitRoot();
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvWorkerDataEnd>(edge));
 
-        s.Env.SendAsync(s.ControllerId, new TEvInterconnect::TEvNodeDisconnected(runtime.GetNodeId(0)));
+        s.Env.SendAsync(s.ControllerId, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(runtime.GetNodeId(0)));
 
         s.Upsert(101, 200);
         UNIT_ASSERT_VALUES_EQUAL_C(s.WaitReplicated(200, TDuration::Seconds(60)), 200,

@@ -285,6 +285,10 @@ protected:
     //! Can be |nullptr|.
     virtual ISystemAttributeProvider* GetBuiltinAttributeProvider();
 
+    virtual void ValidateBuiltinAttributeUpdate(
+        TInternedAttributeKey key,
+        const NYson::TYsonString& value);
+
     TResolveResult ResolveAttributes(
         const NYPath::TYPath& path,
         const IYPathServiceContextPtr& context) override;

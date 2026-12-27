@@ -11,6 +11,7 @@
 #include <yt/yt/library/profiling/sensor.h>
 
 #include <yt/yt/library/tvm/service/tvm_service.h>
+#include <yt/yt/library/tvm/service/tvm_manager.h>
 
 #include <yt/yt/core/rpc/grpc/channel.h>
 
@@ -215,7 +216,7 @@ TJaegerChannelManager::TJaegerChannelManager(
     const TJaegerTracerConfigPtr& config,
     const std::string& endpoint,
     const ITvmServicePtr& tvmService)
-    : TvmService_(tvmService)
+    : TvmService_(tvmService ? tvmService : TTvmManager::Get()->TryGetTvmService())
     , Endpoint_(endpoint)
     , CollectorHeaders_(config->CollectorHeaders)
     , ReopenTime_(TInstant::Now() + config->ReconnectPeriod + RandomDuration(config->ReconnectPeriod))

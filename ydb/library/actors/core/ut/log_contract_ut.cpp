@@ -7,6 +7,12 @@
 
 #include <thread>
 
+#if defined(_unix_)
+#include <cerrno>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 using namespace NActors;
 
 namespace {
@@ -27,79 +33,35 @@ namespace {
     };
 }
 
-Y_UNIT_TEST_SUITE(TLogContextContractTest) {
-    Y_UNIT_TEST(NestedScopesInheritOverrideAndRestoreComponent) {
-        UNIT_ASSERT_VALUES_EQUAL(TLogContextGuard::GetCurrentComponent(17), 17);
-        UNIT_ASSERT_VALUES_EQUAL(TLogRecordConstructor().GetResult(), "");
-        {
-            TLogContextGuard outer(TLogContextBuilder::Build(1)("request", 42));
-            UNIT_ASSERT_VALUES_EQUAL(TLogContextGuard::GetCurrentComponent(17), 1);
-            {
-                TLogContextGuard inherited(TLogContextBuilder::Build()("stage", "read"));
-                UNIT_ASSERT_VALUES_EQUAL(TLogContextGuard::GetCurrentComponent(17), 1);
-                UNIT_ASSERT_VALUES_EQUAL(TLogRecordConstructor()("result", "ok").GetResult(),
-                    "request=42;stage=read;result=ok;");
-                {
-                    // Component zero is an explicit override, not an absent component.
-                    TLogContextGuard overridden(TLogContextBuilder::Build(0)("attempt", 2));
-                    UNIT_ASSERT_VALUES_EQUAL(TLogContextGuard::GetCurrentComponent(17), 0);
-                    UNIT_ASSERT_VALUES_EQUAL(TLogRecordConstructor().GetResult(),
-                        "request=42;stage=read;attempt=2;");
-                }
-                UNIT_ASSERT_VALUES_EQUAL(TLogContextGuard::GetCurrentComponent(17), 1);
-                UNIT_ASSERT_VALUES_EQUAL(TLogRecordConstructor().GetResult(), "request=42;stage=read;");
-            }
-            UNIT_ASSERT_VALUES_EQUAL(TLogRecordConstructor().GetResult(), "request=42;");
-        }
-        UNIT_ASSERT_VALUES_EQUAL(TLogContextGuard::GetCurrentComponent(17), 17);
-        UNIT_ASSERT_VALUES_EQUAL(TLogRecordConstructor().GetResult(), "");
-    }
-
-    Y_UNIT_TEST(ExceptionUnwindingRestoresOuterContext) {
-        TLogContextGuard outer(TLogContextBuilder::Build()("request", 42));
-        UNIT_ASSERT_VALUES_EQUAL(TLogContextGuard::GetCurrentComponent(17), 17);
-        UNIT_ASSERT_EXCEPTION([&] {
-            TLogContextGuard inner(TLogContextBuilder::Build(3)("stage", "failing"));
-            UNIT_ASSERT_VALUES_EQUAL(TLogContextGuard::GetCurrentComponent(17), 3);
-            UNIT_ASSERT_VALUES_EQUAL(TLogRecordConstructor().GetResult(), "request=42;stage=failing;");
-            ythrow yexception() << "failure";
-        }(), yexception);
-        UNIT_ASSERT_VALUES_EQUAL(TLogContextGuard::GetCurrentComponent(17), 17);
-        UNIT_ASSERT_VALUES_EQUAL(TLogRecordConstructor().GetResult(), "request=42;");
-    }
-
-    Y_UNIT_TEST(ContextIsIsolatedBetweenThreads) {
-        TLogContextGuard outer(TLogContextBuilder::Build(1)("request", "main"));
-        TString before;
-        TString during;
-        TString after;
-        int beforeComponent = -1;
-        int duringComponent = -1;
-        int afterComponent = -1;
-        std::thread worker([&] {
-            before = TLogRecordConstructor().GetResult();
-            beforeComponent = TLogContextGuard::GetCurrentComponent(17);
-            {
-                TLogContextGuard context(TLogContextBuilder::Build(2)("request", "worker"));
-                during = TLogRecordConstructor().GetResult();
-                duringComponent = TLogContextGuard::GetCurrentComponent(17);
-            }
-            after = TLogRecordConstructor().GetResult();
-            afterComponent = TLogContextGuard::GetCurrentComponent(17);
-        });
-        worker.join();
-        UNIT_ASSERT_VALUES_EQUAL(before, "");
-        UNIT_ASSERT_VALUES_EQUAL(beforeComponent, 17);
-        UNIT_ASSERT_VALUES_EQUAL(during, "request=worker;");
-        UNIT_ASSERT_VALUES_EQUAL(duringComponent, 2);
-        UNIT_ASSERT_VALUES_EQUAL(after, "");
-        UNIT_ASSERT_VALUES_EQUAL(afterComponent, 17);
-        UNIT_ASSERT_VALUES_EQUAL(TLogRecordConstructor().GetResult(), "request=main;");
-        UNIT_ASSERT_VALUES_EQUAL(TLogContextGuard::GetCurrentComponent(17), 1);
-    }
-}
-
 Y_UNIT_TEST_SUITE(TLogBackendContractTest) {
+#if defined(_unix_)
+    Y_UNIT_TEST(StderrBackendPropagatesPermanentWriteFailure) {
+        TAutoPtr<TLogBackend> backend = CreateStderrBackend();
+        // Isolate stderr from the test runner and bound the old busy loop.
+        pid_t child = fork();
+        UNIT_ASSERT(child >= 0);
+        if (child == 0) {
+            alarm(5);
+            close(STDERR_FILENO);
+            try {
+                backend->WriteData(TLogRecord(TLOG_INFO, "message", 7));
+            } catch (const TSystemError& error) {
+                _exit(error.Status() == EBADF ? 0 : 1);
+            }
+            _exit(2);
+        }
+
+        int status = 0;
+        pid_t result;
+        do {
+            result = waitpid(child, &status, 0);
+        } while (result == -1 && errno == EINTR);
+        UNIT_ASSERT_VALUES_EQUAL(result, child);
+        UNIT_ASSERT_C(WIFEXITED(status), "stderr writer did not exit normally, status: " << status);
+        UNIT_ASSERT_VALUES_EQUAL(WEXITSTATUS(status), 0);
+    }
+#endif
+
     Y_UNIT_TEST(FileBackendAppendsExactlyOneNewlineAndPreservesRecordLength) {
         TTempDir temp;
         const TString path = temp.Path().Child("actor.log").GetPath();

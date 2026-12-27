@@ -19,6 +19,8 @@
 
 #include <yt/yt_proto/yt/core/ytree/proto/ypath.pb.h>
 
+#include <any>
+
 namespace NYT::NYTree {
 
 using namespace NYPath;

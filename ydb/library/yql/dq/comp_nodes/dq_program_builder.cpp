@@ -9,6 +9,22 @@ namespace NMiniKQL {
 
 namespace {
 
+TRuntimeNode SerializeNativeAggregations(TDqProgramBuilder& pb, const TDqNativeAggregationParams& native) {
+    TRuntimeNode::TList descriptors;
+    for (const auto& descriptor : native.Descriptors) {
+        descriptors.push_back(pb.NewTuple({
+            pb.NewDataLiteral<NUdf::EDataSlot::String>(descriptor.Aggregation),
+            pb.NewDataLiteral<NUdf::EDataSlot::String>(descriptor.Finalizer),
+            pb.AsTuple(descriptor.Inputs), pb.AsTuple(descriptor.Outputs), pb.AsTuple(descriptor.States)}));
+    }
+    return pb.NewTuple(descriptors);
+}
+
+void ValidateNativeParams(const TDqNativeAggregationParams& native) {
+    MKQL_ENSURE(native.Version <= DqNativeAggregationVersion, "Unsupported native aggregation version");
+    MKQL_ENSURE(bool(native.Version) == !native.Descriptors.empty(), "Native version and descriptors must be enabled together");
+}
+
 void ValidateHashJoinKeyColumns(EJoinKind joinKind, const TArrayRef<const ui32>& leftKeyColumns,
                                 const TArrayRef<const ui32>& rightKeyColumns) {
     MKQL_ENSURE(leftKeyColumns.size() == rightKeyColumns.size(), "Key column count mismatch");
@@ -105,29 +121,43 @@ TCallableBuilder TDqProgramBuilder::BuildCommonCombinerParams(
 
 TRuntimeNode TDqProgramBuilder::DqHashCombine(TRuntimeNode flow, ui64 memLimit, const TWideLambda& keyExtractor,
                                               const TBinaryWideLambda& init, const TTernaryWideLambda& update,
-                                              const TBinaryWideLambda& finish)
+                                              const TBinaryWideLambda& finish, const TDqNativeAggregationParams& native)
 {
+    ValidateNativeParams(native);
     TRuntimeNode::TList operatorParamsList;
     operatorParamsList.push_back(NewDataLiteral<ui64>(memLimit));
+    if (native.Version) {
+        operatorParamsList.push_back(NewDataLiteral<ui32>(native.Version));
+    }
     TRuntimeNode operatorParams = NewTuple(operatorParamsList);
 
     TCallableBuilder callableBuilder =
         BuildCommonCombinerParams("DqHashCombine"sv, operatorParams, flow, keyExtractor, init, update, finish);
 
+    if (native.Version) {
+        callableBuilder.Add(SerializeNativeAggregations(*this, native));
+    }
     return TRuntimeNode(callableBuilder.Build(), false);
 }
 
 TRuntimeNode TDqProgramBuilder::DqHashAggregate(TRuntimeNode flow, const bool spilling, const TWideLambda& keyExtractor,
                                                 const TBinaryWideLambda& init, const TTernaryWideLambda& update,
-                                                const TBinaryWideLambda& finish)
+                                                const TBinaryWideLambda& finish, const TDqNativeAggregationParams& native)
 {
+    ValidateNativeParams(native);
     TRuntimeNode::TList operatorParamsList;
     operatorParamsList.push_back(NewDataLiteral<bool>(spilling));
+    if (native.Version) {
+        operatorParamsList.push_back(NewDataLiteral<ui32>(native.Version));
+    }
     TRuntimeNode operatorParams = NewTuple(operatorParamsList);
 
     TCallableBuilder callableBuilder =
         BuildCommonCombinerParams("DqHashAggregate"sv, operatorParams, flow, keyExtractor, init, update, finish);
 
+    if (native.Version) {
+        callableBuilder.Add(SerializeNativeAggregations(*this, native));
+    }
     return TRuntimeNode(callableBuilder.Build(), false);
 }
 
@@ -156,12 +186,16 @@ TRuntimeNode::TList TDqProgramBuilder::MakeRowArgs(TRuntimeNode input, bool forc
 
 TRuntimeNode TDqProgramBuilder::MakeHashJoinSettings(const TBlockHashJoinSettings& settings) {
     TRuntimeNode::TList settingsNodes = {NewDataLiteral(static_cast<ui32>(settings.BuildSide))};
-    if (!settings.EqualNullsKeys.empty() || settings.Mark) {
+    const bool hasAny = settings.Any != EAnyJoinSettings::None;
+    if (!settings.EqualNullsKeys.empty() || settings.Mark || hasAny) {
         settingsNodes.push_back(AsTuple(settings.EqualNullsKeys));
     }
-    if (settings.Mark) {
-        settingsNodes.push_back(NewDataLiteral<bool>(true));
+    if (settings.Mark || hasAny) {
+        settingsNodes.push_back(NewDataLiteral<bool>(settings.Mark));
         settingsNodes.push_back(AsTuple(settings.MarkKeys));
+    }
+    if (hasAny) {
+        settingsNodes.push_back(NewDataLiteral(static_cast<ui32>(settings.Any)));
     }
     return NewTuple(settingsNodes);
 }
@@ -176,7 +210,7 @@ void TDqProgramBuilder::AddJoinFilters(TCallableBuilder& callableBuilder, TRunti
 
     TRuntimeNode::TList leftArgs;
     if (leftFilter || commonFilter) {
-        leftArgs = MakeRowArgs(leftInput, /*forceOptional=*/false);
+        leftArgs = MakeRowArgs(leftInput, ForceLeftOptional(joinKind));
     }
     TRuntimeNode::TList rightArgs;
     if (rightFilter || commonFilter) {

@@ -3,7 +3,6 @@ import mimetypes
 import json
 import os
 import pathlib
-import pkgutil
 import sys
 import typing as t
 from collections import defaultdict
@@ -903,10 +902,14 @@ def _find_package_path(import_name):
             return os.path.dirname(root_spec.origin)
 
     # we were unable to find the `package_path` using PEP 451 loaders
-    loader = pkgutil.get_loader(root_mod_name)
+    if root_mod_name == "__main__":
+        return os.getcwd()
 
-    if loader is None or root_mod_name == "__main__":
-        # import name is not found, or interactive/main module
+    spec = importlib.util.find_spec(root_mod_name)
+    loader = spec.loader if spec is not None else None
+
+    if loader is None:
+        # import name is not found
         return os.getcwd()
 
     if hasattr(loader, "get_filename"):

@@ -173,11 +173,23 @@ public:
 
         context.OnComplete.UnbindMsgFromPipe(OperationId, tabletId, txState->TargetPathId);
 
+        NIceDb::TNiceDb db(context.GetDB());
+        const auto& record = ev->Get()->Record;
+        auto alterData = context.SS->Replications.at(txState->TargetPathId)->AlterData;
+        Y_ABORT_UNLESS(alterData);
+        if (record.HasSchemaSyncEnabled() && !record.GetSchemaSyncEnabled()
+            && alterData->Description.GetConfig().GetSchemaSync().GetEnabled())
+        {
+            // The controller fell back to the fixed set of targets.
+            alterData->Description.MutableConfig()->MutableSchemaSync()->SetEnabled(false);
+            alterData->Description.MutableConfig()->MutableSchemaSync()->ClearFollowTopics();
+            context.SS->PersistReplicationAlter(db, txState->TargetPathId, *alterData);
+        }
+
         if (!txState->ShardsInProgress.empty()) {
             return false;
         }
 
-        NIceDb::TNiceDb db(context.GetDB());
         context.SS->ChangeTxState(db, OperationId, TTxState::Propose);
         context.OnComplete.ActivateTx(OperationId);
 
@@ -291,6 +303,20 @@ private:
 
     bool ValidateAlterState(TProposeResponse& result, const NKikimrSchemeOp::TReplicationDescription& desc, const NKikimrReplication::TReplicationState& newState) {
         using TState = NKikimrReplication::TReplicationState;
+        if (newState.HasDone() && desc.GetManagesChangefeeds()) {
+            if (newState.GetDone().GetFailoverMode() != NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE) {
+                result.SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "Changefeed mirroring requires FAILOVER_MODE = 'FORCE' to finish replication");
+                return false;
+            }
+
+            if (!AppData()->FeatureFlags.GetEnableCdcHandoff()) {
+                result.SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "Finishing replication with managed changefeeds requires EnableCdcHandoff on the destination SchemeShard");
+                return false;
+            }
+        }
+
         switch (desc.GetState().GetStateCase()) {
         case TState::kStandBy:
             if (!THashSet<TState::StateCase>{TState::kPaused, TState::kDone}.contains(newState.GetStateCase())) {
@@ -315,6 +341,10 @@ private:
     }
 
     bool ValidateAlterConfig(TProposeResponse& result, const NKikimrSchemeOp::TReplicationDescription& desc, const NKikimrReplication::TReplicationConfig& newConf) {
+        if (newConf.HasConsumerName()) {
+            result.SetError(NKikimrScheme::StatusInvalidParameter, "CONSUMER can only be set when creating replication");
+            return false;
+        }
         if (newConf.HasAvailabilityPeriod()) {
             result.SetError(NKikimrScheme::StatusInvalidParameter, "Availability period can only be set when creating replication");
             return false;
@@ -339,6 +369,18 @@ private:
                 conf.GetSrcConnectionParams().GetStaticCredentials().HasUser();
         };
 
+        if (desc.GetConfig().GetSchemaSync().GetEnabled() && newConf.HasSrcConnectionParams()) {
+            const auto& oldParams = desc.GetConfig().GetSrcConnectionParams();
+            const auto& newParams = newConf.GetSrcConnectionParams();
+            if ((newParams.HasEndpoint() && newParams.GetEndpoint() != oldParams.GetEndpoint())
+                || (newParams.HasDatabase() && newParams.GetDatabase() != oldParams.GetDatabase()))
+            {
+                result.SetError(NKikimrScheme::StatusInvalidParameter,
+                    "Cannot change the source endpoint or database of a replication with schema sync");
+                return false;
+            }
+        }
+
         if (newConf.HasSrcConnectionParams() && newConf.GetSrcConnectionParams().HasStaticCredentials()) {
             if (!isUserSet(newConf) && !(desc.HasConfig() && isUserSet(desc.GetConfig()))) {
                 result.SetError(NKikimrScheme::StatusInvalidParameter, "User is not set");
@@ -346,6 +388,13 @@ private:
             }
         }
         return true;
+    }
+
+    bool IsSchemaSyncFallback(const NKikimrSchemeOp::TReplicationDescription& op) const {
+        auto rest = op.GetConfig();
+        rest.ClearSchemaSync();
+        return Transaction.GetInternal() && !op.GetConfig().GetSchemaSync().GetEnabled()
+            && !rest.ByteSizeLong() && !op.HasAlterTransfer();
     }
 
 public:
@@ -423,10 +472,10 @@ public:
         }
 
         const bool registerChangefeeds = op.HasManagesChangefeeds();
+        const bool hasAlter = op.HasConfig() || op.HasState() || op.HasAlterTransfer();
         if (registerChangefeeds) {
-            if (!Transaction.GetInternal() || !path.Base()->IsReplication() || !op.HasChangefeedDiscoveryRevision()
-                || op.HasConfig() || op.HasState() || op.HasAlterTransfer())
-            {
+            const bool internalReplication = Transaction.GetInternal() && path.Base()->IsReplication();
+            if (!internalReplication || !op.HasChangefeedDiscoveryRevision() || hasAlter) {
                 result->SetError(NKikimrScheme::StatusInvalidParameter, "Invalid changefeed registration");
                 return result;
             }
@@ -445,9 +494,7 @@ public:
                 result->SetStatus(NKikimrScheme::StatusSuccess);
                 return result;
             }
-        }
-
-        if (!registerChangefeeds && !op.HasConfig() && !op.HasState() && !op.HasAlterTransfer()) {
+        } else if (!hasAlter) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, "Empty alter");
             return result;
         }
@@ -458,25 +505,18 @@ public:
             return result;
         }
 
-        if (op.GetState().HasDone() && replication->Description.GetManagesChangefeeds()) {
-            if (op.GetState().GetDone().GetFailoverMode() != NKikimrReplication::TReplicationState::TDone::FAILOVER_MODE_FORCE) {
-                result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                    "Changefeed mirroring requires FAILOVER_MODE = 'FORCE' to finish replication");
-                return result;
-            }
-
-            if (!AppData()->FeatureFlags.GetEnableCdcHandoff()) {
-                result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                    "Finishing replication with managed changefeeds requires EnableCdcHandoff on the destination SchemeShard");
-                return result;
-            }
-        }
-
         if (op.HasState() && !ValidateAlterState(*result, replication->Description, op.GetState())) {
             return result;
         }
 
-        if (op.HasConfig() && !ValidateAlterConfig(*result, replication->Description, op.GetConfig())) {
+        // Only the controller reports its fallback to the fixed set of targets, in any state.
+        const bool schemaSyncFallback = op.HasConfig() && op.GetConfig().HasSchemaSync();
+        if (schemaSyncFallback && !IsSchemaSyncFallback(op)) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, "Schema sync can only be set when creating replication");
+            return result;
+        }
+
+        if (op.HasConfig() && !schemaSyncFallback && !ValidateAlterConfig(*result, replication->Description, op.GetConfig())) {
             return result;
         }
 
@@ -492,6 +532,12 @@ public:
 
         if (op.HasState()) {
             alterData->Description.MutableState()->CopyFrom(op.GetState());
+        }
+
+        if (schemaSyncFallback && alterData->Description.GetConfig().HasSchemaSync()) {
+            auto& schemaSync = *alterData->Description.MutableConfig()->MutableSchemaSync();
+            schemaSync.SetEnabled(false);
+            schemaSync.ClearFollowTopics();
         }
 
         if (op.HasConfig()) {

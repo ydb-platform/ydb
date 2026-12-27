@@ -1,5 +1,6 @@
 #include "datashard_txs.h"
 #include "datashard_locks_db.h"
+#include "datashard_locks_schema.h"
 #include "memory_state_migration.h"
 #include "build_index/build_index_scan_manager.h"
 #include "build_index/common_helper.h"
@@ -25,6 +26,8 @@ public:
 
     TTxType GetTxType() const override { return TXTYPE_INIT; }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override;
     void Complete(const TActorContext &ctx) override;
 
@@ -42,6 +45,8 @@ public:
 
     TTxType GetTxType() const override { return TXTYPE_INIT_RESTORED; }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override;
     void Complete(const TActorContext& ctx) override;
 
@@ -56,10 +61,6 @@ bool TDataShard::TTxInit::Execute(TTransactionContext& txc, const TActorContext&
 
     try {
         Self->State = TShardState::Unknown;
-        Self->DatabaseFreeze.Clear();
-        Self->DatabaseFreeze.SetStage(NKikimrTxDataShard::TDatabaseFreezeState::OPEN);
-        Self->DatabaseFreezeAcceptedTxIds.clear();
-        Self->DatabaseFreezeLocalWrites = 0;
         Self->LastLocalTid = Schema::MinLocalTid;
         Self->LastLoanTableTid = 0;
         Self->NextSeqno = 1;
@@ -191,6 +192,12 @@ void TDataShard::TTxInitRestored::Complete(const TActorContext& ctx) {
         if (!Self->SplitSrcSnapshotSender.AllAcked()) {
             Self->SplitSrcSnapshotSender.DoSend(ctx);
         }
+    } else if (Self->State == TShardState::SplitDstReceivingSnapshot && Self->ReceiveSnapshotsFrom.empty()) {
+        // ReceiveSnapshotsFrom contains sources whose snapshots are still missing;
+        // init subtracts durable SplitDstReceivedSnapshots from all source ids.
+        // An empty set means reception finished before reboot. Finish activation,
+        // since no further snapshot will arrive to trigger the transition to Ready.
+        Self->Execute(Self->CreateTxSplitLastSnapshotReceived(), ctx);
     } else if (Self->State == TShardState::Offline) {
         // Remind the schemeshard that this shard is in Offline state and can be deleted
         Self->ReportState(ctx, Self->State);
@@ -200,6 +207,10 @@ void TDataShard::TTxInitRestored::Complete(const TActorContext& ctx) {
     }
 
     Self->SwitchToWork(ctx);
+    if (Self->State != TShardState::SplitDstReceivingSnapshot) {
+        // In-memory migration adds subscriptions after ReadEverything has run.
+        Self->SubscribeNewLocks(ctx);
+    }
     Self->SendRegistrationRequestTimeCast(ctx);
 
     // Notify SchemeShard about any index build scans that were in progress before reboot.
@@ -325,6 +336,7 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         PRECHARGE_SYS_TABLE(Schema::ReplicationSources);
         PRECHARGE_SYS_TABLE(Schema::ReplicationSourceOffsets);
         PRECHARGE_SYS_TABLE(Schema::DstReplicationSourceOffsetsReceived);
+        PRECHARGE_SYS_TABLE(Schema::LockChangeRecordsTransfers);
         PRECHARGE_SYS_TABLE(Schema::UserTablesStats);
         PRECHARGE_SYS_TABLE(Schema::SchemaSnapshots);
         PRECHARGE_SYS_TABLE(Schema::Locks);
@@ -334,6 +346,7 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         PRECHARGE_SYS_TABLE(Schema::LockWriteSeqNums);
         PRECHARGE_SYS_TABLE(Schema::AncestorShardsLocks);
         PRECHARGE_SYS_TABLE(Schema::AncestorLockWriteSeqNums);
+        PRECHARGE_SYS_TABLE(Schema::AncestorLockBranches);
         PRECHARGE_SYS_TABLE(Schema::LockChangeRecords);
         PRECHARGE_SYS_TABLE(Schema::ChangeRecordCommits);
         PRECHARGE_SYS_TABLE(Schema::TxVolatileDetails);
@@ -354,19 +367,6 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
 
     // Reads from Sys table
     LOAD_SYS_UI64(db, Schema::Sys_State, Self->State);
-    {
-        TString data;
-        LOAD_SYS_BYTES(db, Schema::Sys_DatabaseFreeze, data);
-        if (data) {
-            Y_ENSURE(Self->DatabaseFreeze.ParseFromString(data),
-                "Cannot parse Sys_DatabaseFreeze"
-                << ": tabletId# " << Self->TabletID()
-                << " bytes# " << data.size());
-            for (const auto txId : Self->DatabaseFreeze.GetAcceptedTxIds()) {
-                Self->DatabaseFreezeAcceptedTxIds.insert(txId);
-            }
-        }
-    }
     LOAD_SYS_UI64(db, Schema::Sys_LastLocalTid, Self->LastLocalTid);
     LOAD_SYS_UI64(db, Schema::Sys_LastLoanTableTid, Self->LastLoanTableTid);
     LOAD_SYS_UI64(db, Schema::Sys_NextSeqno, Self->NextSeqno);
@@ -683,6 +683,10 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
     }
 
     Self->ReceiveReplicationSourceOffsetsFrom.clear();
+    if (!Self->LoadLockChangeRecordsTransfers(db)) {
+        return false;
+    }
+
     if (Self->State == TShardState::SplitDstReceivingSnapshot && txc.DB.GetScheme().GetTableInfo(Schema::DstReplicationSourceOffsetsReceived::TableId)) {
         auto rowset = db.Table<Schema::DstReplicationSourceOffsetsReceived>().Select();
         if (!rowset.IsReady()) {
@@ -739,9 +743,13 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         }
     }
 
-    Self->SubscribeNewLocks();
+    // Owner notifications may remove data before asynchronous LoanTable finishes.
+    // Start subscriptions when the destination transitions to Ready.
+    if (Self->State != TShardState::SplitDstReceivingSnapshot) {
+        Self->SubscribeNewLocks();
+    }
 
-    Self->ScheduleRemoveAbandonedLockChanges();
+    Self->ScheduleRemoveAbandonedLockChanges(txc.DB);
     Self->ScheduleRemoveAbandonedSchemaSnapshots();
 
     return true;
@@ -755,6 +763,8 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_INIT_SCHEMA; }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext &txc, const TActorContext &ctx) override {
         Y_UNUSED(txc);
@@ -778,6 +788,10 @@ public:
             Schema::SchemaTables<Schema::ScanProgress>::Materialize(txc.DB, NIceDb::EMaterializationMode::NonExisting);
         } else {
             db.Materialize<Schema>();
+        }
+
+        if (!UpdateLocksSchema(txc.DB)) {
+            return false;
         }
 
         if (isCreate) {
@@ -837,6 +851,8 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_INIT_SCHEMA_DEFAULTS; }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext &txc, const TActorContext &ctx) override {
         YDB_LOG_DEBUG_CTX(ctx, "TxInitSchemaDefaults.Execute");
@@ -1055,6 +1071,7 @@ public:
     { }
 
     TTxType GetTxType() const override { return TXTYPE_SYNC_SCHEME_ON_FOLLOWER; }
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         // The follower might have been promoted to the leader meanwhile

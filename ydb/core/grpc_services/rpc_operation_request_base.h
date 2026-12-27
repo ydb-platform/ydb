@@ -19,6 +19,15 @@ protected:
         return NACLib::GenericRead | NACLib::GenericWrite;
     }
 
+    bool CheckScriptExecutionApi() {
+        if (AppData()->FeatureFlags.GetDisableScriptExecutionApi()) {
+            this->Reply(Ydb::StatusIds::UNSUPPORTED, "Script execution API is disabled");
+            return false;
+        }
+
+        return true;
+    }
+
     STATEFN(StateBase) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTxUserProxy::TEvAllocateTxIdResult, Handle);

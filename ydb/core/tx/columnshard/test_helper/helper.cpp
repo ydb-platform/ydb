@@ -1,5 +1,6 @@
 #include "helper.h"
 
+#include <ydb/core/formats/arrow/accessor/plain/accessor.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
@@ -122,3 +123,21 @@ std::shared_ptr<NKikimr::NOlap::IBlobsStorageOperator> TTestStoragesManager::DoB
 }
 
 }   // namespace NKikimr::NOlap
+
+namespace NKikimr::NOlap::NTest {
+
+std::shared_ptr<NChunks::TChunkPreparation> BuildColumnChunkFromArray(
+    const ISnapshotSchema& schema, const ui32 columnId, const std::shared_ptr<arrow::Array>& column) {
+    auto loader = schema.GetIndexInfo().GetColumnLoaderVerified(columnId);
+    const auto& columnFeatures = schema.GetIndexInfo().GetColumnFeaturesVerified(columnId);
+    const auto& accessorConstructor = loader->GetAccessorConstructor();
+    auto accessor = std::make_shared<NArrow::NAccessor::TTrivialArray>(column);
+    const auto loadContext = loader->BuildAccessorContext(accessor->GetRecordsCount());
+    auto arrToWrite = accessorConstructor->Construct(accessor, loadContext);
+    UNIT_ASSERT(arrToWrite.IsSuccess());
+    auto blobAndMeta = accessorConstructor->SerializeToBlobAndMeta(*arrToWrite, loadContext);
+    return std::make_shared<NChunks::TChunkPreparation>(
+        std::move(blobAndMeta.Blob), *arrToWrite, TChunkAddress(columnId, 0), columnFeatures, std::move(blobAndMeta.Meta));
+}
+
+}   // namespace NKikimr::NOlap::NTest

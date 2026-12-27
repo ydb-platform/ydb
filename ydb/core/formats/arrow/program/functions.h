@@ -11,6 +11,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/function.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/api_scalar.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/compute/api_vector.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSSA {
 
@@ -39,7 +40,7 @@ public:
         if (const auto* accessor = std::get_if<std::shared_ptr<NAccessor::IChunkedArray>>(&Data)) {
             return *accessor;
         }
-        YDB_LOG_VERIFY(false);
+        YDB_LOG_VERIFY_OR_THROW(false);
         return Default<std::shared_ptr<NAccessor::IChunkedArray>>();
     }
 
@@ -47,7 +48,7 @@ public:
         if (const auto* scalar = std::get_if<std::shared_ptr<arrow::Scalar>>(&Data)) {
             return *scalar;
         }
-        YDB_LOG_VERIFY(false);
+        YDB_LOG_VERIFY_OR_THROW(false);
         return Default<std::shared_ptr<arrow::Scalar>>();
     }
 
@@ -432,7 +433,7 @@ private:
 
     TConclusion<std::shared_ptr<arrow::Scalar>> GetKernelOutputForNullInput(
         const TAccessorsCollection::TChunkedArguments::TBatch& batch) const {
-        YDB_LOG_VERIFY(batch.Dictionary);
+        YDB_LOG_VERIFY_OR_THROW(batch.Dictionary);
         std::vector<arrow::Datum> nullArguments = batch.Arguments;
         const auto nullInputType = GetKernelType(batch.Dictionary->GetDictionary()->type());
         auto nullArgument = arrow::MakeArrayFromScalar(*arrow::MakeNullScalar(nullInputType), 1);
@@ -451,7 +452,7 @@ private:
         if (nullValue->length() != 1) {
             return TConclusionStatus::Fail("dictionary null kernel result has incorrect length");
         }
-        return TStatusValidator::GetValid(nullValue->GetScalar(0));
+        return TStatusValidator::GetValidOrThrow(nullValue->GetScalar(0));
     }
 
 public:
@@ -460,7 +461,7 @@ public:
         : TBase(needConcatenation)
         , Function(kernelsFunction)
         , FunctionOptions(functionOptions) {
-        YDB_LOG_VERIFY(Function);
+        YDB_LOG_VERIFY_OR_THROW(Function);
     }
 
     TConclusion<TFunctionResult> Call(const TExecFunctionContext& context, const TAccessorsCollection& resources) const override {

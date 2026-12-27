@@ -436,7 +436,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         const auto acksBeforeWait = acks;
         // The first wakeup may have been scheduled before enabling the actor's
         // timers. Trigger it explicitly and verify the following periodic pings.
-        runtime.Send(new IEventHandle(exportActor, sender, new TEvents::TEvWakeup()), 0, true);
+        runtime.Send(IEventHandle::Create(exportActor, sender, NActors::NewEvent<TEvents::TEvWakeup>()), 0, true);
         runtime.SimulateSleep(TDuration::Seconds(45));
         UNIT_ASSERT_VALUES_EQUAL(acks, acksBeforeWait);
         if (allowPings) {
@@ -447,7 +447,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
 
         if (failDuringSave) {
             const TString error = "injected uploader scan reset";
-            runtime.Send(new IEventHandle(exportActor, sender, new TEvPrivate::TEvBackupExportError(error)), 0, true);
+            runtime.Send(IEventHandle::Create(exportActor, sender, NActors::NewEvent<TEvPrivate::TEvBackupExportError>(error)), 0, true);
             runtime.SimulateSleep(TDuration::Seconds(1));
             blockSave.Stop().Unblock();
             TestWaitCondition(runtime, "export failed after cursor save", [&]() {
@@ -790,7 +790,15 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
 
         runtime.SimulateSleep(TDuration::Seconds(1));
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvDataShard::TEvCancelBackup(backupTxId, tableId));
+        const TActorId cancelSender = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, cancelSender, new TEvDataShard::TEvCancelBackup(backupTxId, tableId));
+        auto cancelled = runtime.GrabEdgeEvent<TEvColumnShard::TEvNotifyTxCompletionResult>(cancelSender, TDuration::Seconds(5));
+        UNIT_ASSERT_C(cancelled, "Active backup must reply to TEvCancelBackup without a completion subscription");
+        UNIT_ASSERT_VALUES_EQUAL(cancelled->Get()->Record.GetOrigin(), TTestTxConfig::TxTablet0);
+        UNIT_ASSERT_VALUES_EQUAL(cancelled->Get()->Record.GetTxId(), backupTxId);
+        UNIT_ASSERT(cancelled->Get()->Record.HasOpResult());
+        UNIT_ASSERT(!cancelled->Get()->Record.GetOpResult().GetSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(cancelled->Get()->Record.GetOpResult().GetExplain(), "Cancelled");
 
         TestWaitCondition(runtime, "export_cancel_slow_s3", [&]() {
             return csControllerGuard->GetFinishedExportsCount() >= 1;
@@ -1077,9 +1085,14 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvColumnShard::TEvProposeTransactionResult>(sender, TDuration::Seconds(1)));
         VerifyNoBackupOrRestoreArtifacts(runtime, csControllerGuard.operator->());
 
-        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvDataShard::TEvCancelBackup(backupTxId, tableId));
-
-        runtime.SimulateSleep(TDuration::Seconds(1));
+        const TActorId cancelSender = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, TTestTxConfig::TxTablet0, cancelSender, new TEvDataShard::TEvCancelBackup(backupTxId, tableId));
+        auto cancelled = runtime.GrabEdgeEvent<TEvColumnShard::TEvNotifyTxCompletionResult>(cancelSender, TDuration::Seconds(5));
+        UNIT_ASSERT_C(cancelled, "Completed backup must reply to cancel after a duplicate propose");
+        UNIT_ASSERT_VALUES_EQUAL(cancelled->Get()->Record.GetOrigin(), TTestTxConfig::TxTablet0);
+        UNIT_ASSERT_VALUES_EQUAL(cancelled->Get()->Record.GetTxId(), backupTxId);
+        UNIT_ASSERT(cancelled->Get()->Record.HasOpResult());
+        UNIT_ASSERT(cancelled->Get()->Record.GetOpResult().GetSuccess());
 
         UNIT_ASSERT_VALUES_EQUAL(GetExportActorsAliveCounter(runtime), 0);
         ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvColumnShard::TEvNotifyTxCompletion(backupTxId));
@@ -1218,8 +1231,8 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         {
             auto& batchEv = blockExportBatch.front();
             const TActorId exportActorId = batchEv->GetRecipientRewrite();
-            runtime.Send(
-                new IEventHandle(exportActorId, sender, new TEvPrivate::TEvBackupExportError("injected export error for scan-abort repro")));
+            runtime.Send(IEventHandle::Create(
+                exportActorId, sender, NActors::NewEvent<TEvPrivate::TEvBackupExportError>("injected export error for scan-abort repro")));
         }
 
         TestWaitCondition(runtime, "export_finished_after_error", [&]() {

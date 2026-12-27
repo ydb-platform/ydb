@@ -25,6 +25,7 @@ PEERDIR(
     ydb/core/tx/sequenceproxy
     ydb/core/ydb_convert
     ydb/library/formats/arrow/protos
+    ydb/library/sql_identifier
     ydb/library/yql/providers/pq/proto
     ydb/public/api/protos
     ydb/public/lib/json_value
@@ -32,6 +33,7 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/types
     yql/essentials/ast
     yql/essentials/minikql
+    yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4
     yql/essentials/public/issue
     yql/essentials/public/udf
     yql/essentials/sql/settings

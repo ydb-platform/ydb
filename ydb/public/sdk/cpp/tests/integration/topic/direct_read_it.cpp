@@ -845,7 +845,8 @@ TDirectReadSession* TDirectReadSessionImplTestSetup::GetDirectReadSession(IDirec
             controlCallbacks,
             FakeContext,
             MockDirectReadProcessorFactory,
-            Log);
+            Log,
+            nullptr);
         DirectReadSessionPtr = DirectReadSessionContextPtr->TryGet();
     }
     return DirectReadSessionPtr.get();

@@ -6,6 +6,7 @@ from threading import Event
 from collections import defaultdict
 
 import grpc
+import requests
 
 from .ch import Clickhouse
 from .cloud_config import create_userdata
@@ -69,7 +70,9 @@ class VMQuotaError(Exception):
 class ScaleController:
     prefix = "ghrun"
 
-    resource_exhausted_pause = 300
+    resource_exhausted_pause = 30
+    ignored_presets_log_interval = 60
+    runner_delete_retry_seconds = 60
 
     # 10 minute limit for start VM and register github runner
     stale_runner_threshold = datetime.timedelta(seconds=600)
@@ -82,9 +85,18 @@ class ScaleController:
         self.yc = yc
         self.maximum_vms = DynamicValue(40)
         self.resource_exhausted = TimeoutFlag(self.resource_exhausted_pause)
-        self.fresh_runners = defaultdict(lambda: ExpireItemsSet(60, "fresh_runners"))
         self.wait_for_runners = defaultdict(lambda: ExpireItemsSet(600, "wait_for_runners"))
+        self.idle_since = {}
+        self.queue_nonempty_since = {}
+        self.runner_delete_retry_after = {}
+        self.last_ignored_presets_log = 0
         self.exit_event = exit_event
+
+    def get_preset_config(self, preset_name):
+        preset = self.cfg.vm_presets["default"].copy()
+        if preset_name in self.cfg.vm_presets:
+            preset.update(self.cfg.vm_presets[preset_name])
+        return preset
 
     def tick(self):
         queues = get_jobs_summary(self.ch)
@@ -92,25 +104,87 @@ class ScaleController:
         runner_vms, vm_count, vm_provisioning = self.yc.get_vm_list(self.prefix)
         self.logger.info("vms: %s/%s (total/provisioning)", vm_count, vm_provisioning)
 
-        do_check_idle_runners = True
+        runner_list = self.gh.get_runners()
+        managed_runners = [runner for runner in runner_list if runner.has_tag(self.prefix)]
+        registered_runner_names = {runner.name for runner in managed_runners}
 
+        queued_by_preset = defaultdict(int)
+        in_progress_by_preset = defaultdict(int)
         for queue in queues:
-            wait_for_runners = self.wait_for_runners[queue.preset]
-            fresh_runners = self.fresh_runners[queue.preset]
-            self.logger.info("preset %s: jobs %s/%s, wait_runners: %s, fresh_runners: %s",
-                             queue.preset, queue.in_queue, queue.in_progress, len(wait_for_runners), len(fresh_runners))
-            cnt = queue.in_queue - len(wait_for_runners) - len(fresh_runners)
+            queued_by_preset[queue.preset] += queue.in_queue
+            in_progress_by_preset[queue.preset] += queue.in_progress
 
-            if queue.in_queue != 0:
-                do_check_idle_runners = True
+        online_by_preset = defaultdict(int)
+        available_by_preset = defaultdict(int)
+        for runner in managed_runners:
+            if runner.preset is None or not runner.online:
+                continue
+            online_by_preset[runner.preset] += 1
+            if not runner.busy:
+                available_by_preset[runner.preset] += 1
 
-            if cnt > 0:
-                if self.resource_exhausted:
-                    self.logger.info("resource_exhausted: skip preset %s", queue.preset)
+        presets = set(self.cfg.vm_presets)
+        ignored_presets = (set(queued_by_preset) | set(self.wait_for_runners)) - presets
+        now_ts = time.time()
+        if ignored_presets and now_ts - self.last_ignored_presets_log >= self.ignored_presets_log_interval:
+            ignored_summary = ", ".join(
+                f"{preset_name}={queued_by_preset[preset_name]}/{in_progress_by_preset[preset_name]}"
+                for preset_name in sorted(ignored_presets)
+            )
+            self.logger.warning("ignore unconfigured presets (jobs queued/in_progress): %s", ignored_summary)
+            self.last_ignored_presets_log = now_ts
+
+        resource_exhausted = bool(self.resource_exhausted)
+        for preset_name in sorted(presets):
+            wait_for_runners = self.wait_for_runners[preset_name]
+            wait_for_runners.evict_expired()
+            pending_runners = sum(name not in registered_runner_names for name in wait_for_runners.items)
+            preset = self.get_preset_config(preset_name)
+            minimum_workers = int(preset.get("minimum_workers", 0))
+            queue_scale_up_delay_seconds = int(preset.get("queue_scale_up_delay_seconds", 30))
+
+            queued_jobs = queued_by_preset[preset_name]
+            if queued_jobs > 0:
+                self.queue_nonempty_since.setdefault(preset_name, now_ts)
+                queue_age_seconds = now_ts - self.queue_nonempty_since[preset_name]
+            else:
+                self.queue_nonempty_since.pop(preset_name, None)
+                queue_age_seconds = 0
+
+            runners_needed_for_queue = 0
+            if queue_age_seconds >= queue_scale_up_delay_seconds:
+                runners_needed_for_queue = max(
+                    0, queued_jobs - available_by_preset[preset_name] - pending_runners
+                )
+
+            effective_workers = max(online_by_preset[preset_name], in_progress_by_preset[preset_name])
+            runners_needed_for_minimum = max(0, minimum_workers - effective_workers - pending_runners)
+            runner_deficit = max(runners_needed_for_queue, runners_needed_for_minimum)
+
+            exhausted_suffix = " RESOURCE EXHAUSTED" if resource_exhausted and runner_deficit > 0 else ""
+            self.logger.info(
+                "preset %s: jobs %s/%s, online: %s, effective: %s, available: %s, wait_runners: %s, "
+                "minimum: %s, queue_age: %.0f/%ss, runners_needed_for_queue: %s%s",
+                preset_name,
+                queued_by_preset[preset_name],
+                in_progress_by_preset[preset_name],
+                online_by_preset[preset_name],
+                effective_workers,
+                available_by_preset[preset_name],
+                pending_runners,
+                minimum_workers,
+                queue_age_seconds,
+                queue_scale_up_delay_seconds,
+                runners_needed_for_queue,
+                exhausted_suffix,
+            )
+
+            if runner_deficit > 0:
+                if resource_exhausted:
                     continue
 
                 try:
-                    runner_name = self.start_runner(queue.preset)
+                    runner_name = self.start_runner(preset_name)
                 except VMQuotaError:
                     self.logger.info("QUOTA_ERROR, update maximum_vm=%s for %s seconds",
                                      vm_count, self.resource_exhausted_pause)
@@ -120,29 +194,40 @@ class ScaleController:
                     wait_for_runners.add(runner_name)
 
         # remove idle github runners one per tick
-        if do_check_idle_runners:
-            self.check_idle_runners(runner_vms)
+        self.check_idle_runners(runner_vms, runner_list)
 
-    def check_idle_runners(self, runner_vms):
+    def check_idle_runners(self, runner_vms, runner_list):
         # FIXME: too complex
         self.logger.info("check for idle and new runners")
 
         wait_list = {}
-        fresh_list = {}
 
         for preset, wait_for_runners in self.wait_for_runners.items():
             wait_for_runners.evict_expired()
             for runner_id in wait_for_runners.items:
                 wait_list[runner_id] = preset
 
-        for preset, fresh_runners in self.fresh_runners.items():
-            fresh_runners.evict_expired()
-            for runner_id in fresh_runners.items:
-                fresh_list[runner_id] = preset
-
-        runner_list = self.gh.get_runners()
-
         runner_names = {r.name for r in runner_list}
+        managed_runner_names = {r.name for r in runner_list if r.has_tag(self.prefix)}
+        for runner_name in set(self.idle_since) - managed_runner_names:
+            del self.idle_since[runner_name]
+        for runner_name in set(self.runner_delete_retry_after) - managed_runner_names:
+            del self.runner_delete_retry_after[runner_name]
+
+        now_ts = time.time()
+        online_by_preset = defaultdict(int)
+        for runner in runner_list:
+            if not runner.has_tag(self.prefix):
+                continue
+            if runner.online and not runner.busy:
+                # Runner objects are recreated on every GitHub API request, so idle state
+                # belongs to the controller. After a controller restart every idle runner
+                # gets a new grace period, which prevents immediate deletion.
+                self.idle_since.setdefault(runner.name, now_ts)
+            else:
+                self.idle_since.pop(runner.name, None)
+            if runner.online and runner.preset is not None:
+                online_by_preset[runner.preset] += 1
 
         for runner in runner_list:
             if not runner.has_tag(self.prefix):
@@ -150,25 +235,62 @@ class ScaleController:
 
             runner_names.add(runner.name)
 
+            if self.runner_delete_retry_after.get(runner.name, 0) > now_ts:
+                continue
+
             if runner.name in wait_list:
                 preset = wait_list[runner.name]
                 self.logger.info("runner %s is ready", runner.full_name)
                 self.wait_for_runners[preset].remove(runner.name)
-                self.fresh_runners[preset].add(runner.name)
-            elif runner.online and not runner.busy and runner.name not in fresh_list:
-                self.logger.info("remove GH runner: #%s %s (%s)", runner.id, runner.name, ", ".join(runner.tags))
-                self.delete_runner(runner)
+            elif runner.online and not runner.busy and runner.preset is not None:
+                preset = self.get_preset_config(runner.preset)
+                minimum_workers = (
+                    int(preset.get("minimum_workers", 0)) if runner.preset in self.cfg.vm_presets else 0
+                )
+                runner_recycle_after_seconds = int(preset.get("runner_recycle_after_seconds", 86400))
+                idle_grace_period_seconds = int(preset.get("idle_grace_period_seconds", 0))
+                vm = runner_vms.get(runner.name)
+                runner_age = None
+                if vm is not None:
+                    _, created_at = vm
+                    now = datetime.datetime.now(tz=created_at.tzinfo)
+                    runner_age = (now - created_at).total_seconds()
+
+                needs_recycle = runner_age is not None and runner_age >= runner_recycle_after_seconds
+                idle_duration = now_ts - self.idle_since[runner.name]
+
+                if needs_recycle:
+                    reason = f"recycle after {runner_age:.0f} seconds"
+                else:
+                    if online_by_preset[runner.preset] <= minimum_workers:
+                        continue
+                    if idle_duration < idle_grace_period_seconds:
+                        continue
+                    reason = f"idle for {idle_duration:.0f} seconds"
+
+                self.logger.info(
+                    "remove GH runner (%s): #%s %s (%s)",
+                    reason,
+                    runner.id,
+                    runner.name,
+                    ", ".join(runner.tags),
+                )
+                if self.delete_runner(runner):
+                    self.idle_since.pop(runner.name, None)
+                    self.runner_delete_retry_after.pop(runner.name, None)
+                    online_by_preset[runner.preset] -= 1
+                else:
+                    self.runner_delete_retry_after[runner.name] = now_ts + self.runner_delete_retry_seconds
                 break
-            elif runner.busy:
-                if runner.name in fresh_list:
-                    preset = fresh_list[runner.name]
-                    self.fresh_runners[preset].remove(runner.name)
-                    self.logger.info("remove runner %s from fresh runners", runner.full_name)
             elif runner.offline:
                 self.logger.info(
                     "remove offline GH runner: #%s %s (%s)", runner.id, runner.name, ", ".join(runner.tags)
                 )
-                self.delete_runner(runner)
+                if self.delete_runner(runner):
+                    self.runner_delete_retry_after.pop(runner.name, None)
+                else:
+                    self.runner_delete_retry_after[runner.name] = now_ts + self.runner_delete_retry_seconds
+                break
 
         stale_runners = set(runner_vms.keys()) - runner_names
 
@@ -179,12 +301,15 @@ class ScaleController:
                 self.delete_vm(instance_id)
 
     def start_runner(self, preset_name: str):
+        if preset_name not in self.cfg.vm_presets:
+            raise ValueError(f"Unconfigured runner preset: {preset_name!r}")
+        preset = self.cfg.vm_presets[preset_name]
+
         runner_name = f"{self.prefix}-{generate_short_id()}"
         new_runner_token = self.gh.get_new_runner_token()
         # FIXME: auto-provisioned defined twice
         labels = [self.prefix, "auto-provisioned", f"build-preset-{preset_name}"]
 
-        preset = self.cfg.vm_presets.get(preset_name, {})
         if 'additional_labels' in preset:
             labels.extend(preset['additional_labels'])
 
@@ -212,9 +337,28 @@ class ScaleController:
 
     def delete_runner(self, runner):
         self.logger.info("remove runner %s from github", runner.full_name)
-        self.gh.delete_runner(runner.id)
+        try:
+            self.gh.delete_runner(runner.id)
+        except requests.RequestException as error:
+            response = error.response
+            status_code = response.status_code if response is not None else None
+            response_body = response.text if response is not None else str(error)
+
+            if status_code == 404:
+                self.logger.info("runner %s has been already removed from github", runner.full_name)
+            else:
+                self.logger.warning(
+                    "unable to remove runner %s from github, status=%s, response=%s; retry in %s seconds",
+                    runner.full_name,
+                    status_code,
+                    response_body,
+                    self.runner_delete_retry_seconds,
+                )
+                return False
+
         self.logger.info("stop runner %s VM %s", runner.full_name, runner.instance_id)
         self.delete_vm(runner.instance_id)
+        return True
 
     def delete_vm(self, instance_id):
         try:
@@ -236,5 +380,8 @@ class ScaleController:
         )
         sleep_seconds = 15
         while not self.exit_event.is_set():
-            self.tick()
-            time.sleep(sleep_seconds)
+            try:
+                self.tick()
+            except Exception:
+                self.logger.exception("controller tick failed")
+            self.exit_event.wait(sleep_seconds)

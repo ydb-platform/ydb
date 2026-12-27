@@ -2,6 +2,7 @@ YQL_LIBRARY()
 
 SRCS(
     column_families.cpp
+    tiers.cpp
     compression.cpp
     kesus_description.cpp
     table_settings.cpp
@@ -16,6 +17,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/zstd
     ydb/core/base
     ydb/core/engine
     ydb/core/external_sources

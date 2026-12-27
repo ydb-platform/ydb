@@ -8,12 +8,15 @@ import grpc
 import pytest
 from hamcrest import assert_that, is_, not_
 
+from ydb.public.api.grpc.draft.ydb_database_management_v1_pb2_grpc import DatabaseManagementServiceStub
 from ydb.public.api.grpc.ydb_discovery_v1_pb2_grpc import DiscoveryServiceStub
 from ydb.public.api.protos import ydb_discovery_pb2 as discovery
+from ydb.public.api.protos.draft.ydb_database_management_pb2 import TriggerRediscoveryRequest, TriggerRediscoveryResult
+from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.common import types
-from ydb.tests.library.common.wait_for import retry_assertions, wait_for
+from ydb.tests.library.common.wait_for import retry_assertions, wait_for, wait_for_and_assert
 from ydb.tests.oss.ydb_sdk_import import ydb
 
 
@@ -322,9 +325,11 @@ class TestMirror3DCDiscovery(object):
         driver = ydb.Driver(driver_config)
         driver.wait(timeout=10)
 
-        while driver._store.size < 9:
-            driver._discovery_thread.execute_discovery()
-            time.sleep(1)
+        def wait_for_all_connections(stage):
+            # Periodic discovery in older SDKs can take up to 120 seconds between rounds.
+            wait_for_and_assert(lambda: driver._store.size, is_(9), message=stage, timeout_seconds=180)
+
+        wait_for_all_connections("Initial discovery")
 
         def ensure_locality(step_name):
             self_location_ports = [self.cluster.nodes[idx].grpc_port for idx in range(1, 10, 3)]
@@ -373,9 +378,7 @@ class TestMirror3DCDiscovery(object):
         for idx in range(1, 10, 3):
             self.cluster.nodes[idx].start()
 
-        while driver._store.size < 9:
-            driver._discovery_thread.execute_discovery()
-            time.sleep(1)
+        wait_for_all_connections("Discovery after local nodes restart")
 
         ensure_locality("Test finish")
 
@@ -410,3 +413,91 @@ class TestMirror3DCDiscovery(object):
             nodes[3].stop()
             changed = snapshot(pending.result(), ports - {nodes[3].grpc_port})
             assert changed.snapshot_hash != first.snapshot_hash
+
+
+def test_trigger_rediscovery_is_local_to_node_and_database(request):
+    admin = "root@builtin"
+    owner = "owner@builtin"
+    cluster = KiKiMR(KikimrConfigGenerator(
+        nodes=1, erasure=types.Erasure.NONE,
+        extra_feature_flags=["enable_discovery_long_polling"],
+        extra_grpc_services=["database_management"], default_clusteradmin=admin,
+        default_user_sid=admin,
+    ))
+    request.addfinalizer(cluster.stop)
+    cluster.start()
+    shared = "/Root/shared"
+    cluster.create_hostel_database(shared, {"hdd": 1}, token=admin)
+    slot, = cluster.register_and_start_slots(shared, count=1)
+    cluster.wait_tenant_up(shared, token=admin)
+    target = cluster.create_serverless_database("/Root/first", shared, token=admin)
+    other = cluster.create_serverless_database("/Root/second", shared, token=admin)
+    with ydb.Driver(ydb.DriverConfig(cluster.nodes[1].endpoint, "/Root", auth_token=admin)) as driver:
+        driver.wait(timeout=10)
+        driver.scheme_client.modify_permissions(other, ydb.ModifyPermissionsSettings().change_owner(owner))
+
+    def snapshot(stub, database, expected_port=slot.grpc_port):
+        result = discovery.ListEndpointsResult()
+        reply = stub.ListEndpoints(discovery.ListEndpointsRequest(database=database), timeout=5)
+        assert reply.operation.result.Unpack(result), reply.operation
+        assert {ep.port for ep in result.endpoints} == {expected_port}
+        assert result.snapshot_hash
+        return result
+
+    def poll(stub, database, expected_port=slot.grpc_port, metadata=()):
+        current = retry_assertions(lambda: snapshot(stub, database, expected_port))
+        query = discovery.ListEndpointsRequest(database=database, snapshot_hash=current.snapshot_hash)
+        return stub.ListEndpoints.future(query, timeout=30, metadata=metadata)
+
+    def trigger(channel, database, user=admin):
+        metadata = [("x-ydb-database", database)]
+        if user is not None:
+            metadata.append(("x-ydb-auth-ticket", user))
+        return DatabaseManagementServiceStub(channel).TriggerRediscovery(
+            TriggerRediscoveryRequest(), timeout=10, metadata=metadata,
+        ).operation
+
+    def trigger_polls(channel, database, polls, user=admin):
+        assert all(not pending.done() for pending in polls)
+
+        def attempt():
+            operation = trigger(channel, database, user)
+            assert operation.status == StatusIds.SUCCESS, operation
+            assert all(pending.done() for pending in polls)
+            return operation
+
+        operation = retry_assertions(attempt, timeout_seconds=10, step_seconds=0.1)
+        for pending in polls:
+            assert pending.result().operation.status == StatusIds.ABORTED
+        return operation
+
+    with grpc.insecure_channel(cluster.nodes[1].endpoint) as static, grpc.insecure_channel(slot.endpoint) as dynamic:
+        local = DiscoveryServiceStub(static)
+        remote = DiscoveryServiceStub(dynamic)
+        local_polls = [
+            poll(local, target),
+            poll(local, target, metadata=(("x-ydb-database", target), ("x-ydb-auth-ticket", admin))),
+        ]
+        other_db = poll(local, other)
+        other_node = poll(remote, target)
+        root_on_slot = poll(remote, "/Root", cluster.nodes[1].grpc_port)
+        assert trigger(static, target, None).status == StatusIds.UNAUTHORIZED
+        assert trigger(static, target, owner).status == StatusIds.UNAUTHORIZED
+        assert trigger(dynamic, "/Root", "reader@builtin").status == StatusIds.UNAUTHORIZED
+        for pending in [*local_polls, other_db, other_node, root_on_slot]:
+            with pytest.raises(grpc.FutureTimeoutError):
+                pending.result(timeout=0.25)
+
+        completed = trigger_polls(static, target, local_polls)
+        result = TriggerRediscoveryResult()
+        assert completed.result.Unpack(result)
+        assert result.node_id == 1
+        assert trigger(static, target).status == StatusIds.SUCCESS
+        snapshot(local, target)
+        for pending in [other_db, other_node]:
+            with pytest.raises(grpc.FutureTimeoutError):
+                pending.result(timeout=0.25)
+
+        trigger_polls(dynamic, target, [other_node])
+        trigger_polls(dynamic, "/Root", [root_on_slot])
+        trigger_polls(static, other, [other_db], owner)

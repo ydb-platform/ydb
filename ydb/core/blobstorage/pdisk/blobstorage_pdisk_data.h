@@ -77,6 +77,7 @@ constexpr i64 TinyDiskCommonStaticLogChunks = 5;
 #define PDISK_SYS_LOG_RECORD_VERSION_6 6
 #define PDISK_SYS_LOG_RECORD_VERSION_7 7
 #define PDISK_SYS_LOG_RECORD_VERSION_8 8
+#define PDISK_SYS_LOG_RECORD_VERSION_9 9
 #define PDISK_SYS_LOG_RECORD_INCOMPATIBLE_VERSION_1000 1000
 #define FORMAT_TEXT_SIZE 1024
 
@@ -426,6 +427,16 @@ struct TSysLogRecord {
         }
     }
 
+    ui32 GetGroupSizeInUnits(TOwner owner, ui8 v8Size) const {
+        if (Version < PDISK_SYS_LOG_RECORD_VERSION_9) {
+            return v8Size;
+        }
+        // PDisk identifies VDisks without their generation. Version 9 reuses that
+        // field for full-width sizes without growing the cyclic log record.
+        const auto& id = OwnerVDisks[owner];
+        return id.SameExceptGeneration(TVDiskID::InvalidId) ? 0 : id.GroupGeneration;
+    }
+
     TString ToString() const {
         return ToString(false);
     }
@@ -440,7 +451,8 @@ struct TSysLogRecord {
         str << " LogHeadChunkPreviousNonce# " << LogHeadChunkPreviousNonce << x;
         for (ui32 i = 0; i < 256; ++i) {
             if (OwnerVDisks[i] != TVDiskID::InvalidId) {
-                str << " Owner[" << i << "]# " << OwnerVDisks[i].ToString() << x;
+                str << " Owner[" << i << "]# " << (Version >= PDISK_SYS_LOG_RECORD_VERSION_9
+                    ? OwnerVDisks[i].ToStringWOGeneration() : OwnerVDisks[i].ToString()) << x;
             }
         }
         str << "}";
@@ -610,7 +622,7 @@ struct TChunkTrimInfo {
         TrimMask &= ~(1 << idx);
     }
 
-    bool IsChunkTrimmed(ui8 idx) {
+    bool IsChunkTrimmed(ui8 idx) const {
         Y_VERIFY(idx < ChunksPerRecord);
         return TrimMask & (1 << idx);
     }

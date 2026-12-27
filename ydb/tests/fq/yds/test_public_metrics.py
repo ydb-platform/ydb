@@ -54,6 +54,7 @@ def check_finished_plan(io, query, input_bytes):
     for name, minimum in (
         ('CpuTimeUs', 1),
         ('MaxMemoryUsage', 1),
+        ('MemoryUsageMB', 1),
         ('IngressBytes', input_bytes),
         ('EgressBytes', input_bytes),
     ):

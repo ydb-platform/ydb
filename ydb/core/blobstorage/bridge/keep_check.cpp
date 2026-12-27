@@ -37,7 +37,7 @@ namespace {
                 for (size_t j = 0; j < pending.size(); ++j) {
                     queries[j].Set(pending[j]);
                 }
-                auto get = std::make_unique<TEvBlobStorage::TEvGet>(queries, pending.size(), TActivationContext::Now() + Timeout,
+                auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(queries, pending.size(), TActivationContext::Now() + Timeout,
                     NKikimrBlobStorage::FastRead, false, true);
                 get->VerifyKeepFlags = true;
                 auto reply = co_await Query<TEvBlobStorage::TEvGetResult>(source, std::move(get));
@@ -84,7 +84,7 @@ namespace {
             }
             for (const auto& [channel, ids] : byChannel) {
                 for (ui32 i = 0; i < MaxAttempts; ++i) {
-                    auto gc = std::make_unique<TEvBlobStorage::TEvCollectGarbage>(ids.front().TabletID(), Max<ui32>(), 0,
+                    auto gc = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(ids.front().TabletID(), Max<ui32>(), 0,
                         channel, false, 0, 0, nullptr, new TVector<TLogoBlobID>(ids), TActivationContext::Now() + Timeout,
                         true, TWriteSource::BridgeProxyRestorePut, false, true);
                     auto ack = co_await Query<TEvBlobStorage::TEvCollectGarbageResult>(Target, std::move(gc));

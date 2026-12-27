@@ -11,10 +11,12 @@ import re
 import sys
 import threading
 import time
+import pytest
 import yaml
 
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from ydb.tests.functional.ydb_cli.ydb_cli_interactive_helpers import BaseInteractiveTest
+from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +57,10 @@ class _MockAIHandler(BaseHTTPRequestHandler):
         if self.path.endswith("/chat/completions"):
             handler = self.server.openai_handler
             resp = handler(request) if handler else self.server.default_openai_response
-            self._send_json(200, resp)
+            if isinstance(resp, tuple):
+                self._send_json(*resp)
+            else:
+                self._send_json(200, resp)
         elif self.path.endswith("/messages"):
             handler = self.server.anthropic_handler
             resp = handler(request) if handler else self.server.default_anthropic_response
@@ -160,6 +165,10 @@ class MockAIServer:
 class BaseAiInteractiveTest(BaseInteractiveTest):
     FTXUI_SETTLE = 0.3
     mock_server = None
+
+    @pytest.fixture(autouse=True)
+    def _isolate_ai_history(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("YDB_STATE_DIR", str(tmp_path))
 
     @classmethod
     def setup_class(cls):
@@ -1092,6 +1101,39 @@ class TestAiCommonPexpect(BaseAiInteractiveTest):
         assert not cfg.get("ai_profiles"), \
             "in-memory default preset must not be persisted to ai_profiles"
 
+    def test_recover_stale_profile_after_config_migration(self):
+        path = self._create_ai_profile("anthropic")
+        profile = self._read_profile_yaml()
+        # A profile referencing a removed preset should no longer be active.
+        profile["current_profile"] = "old"
+        profile["ai_profiles"].update({
+            "old": {"name": "Legacy", "endpoint": "http://localhost", "api_type": 0, "preset_id": "removed"},
+            "partial": {"name": "New model"},
+            "invalid": {"name": "Local", "endpoint": "http://localhost", "api_type": 99},
+            "empty": {},
+            "obsolete": "v1",
+        })
+        with open(path, "w") as stream:
+            yaml.safe_dump(profile, stream)
+        self.mock_server.set_openai_response("Fallback model ready")
+        child = self.spawn_interactive(profile_path=path)
+        try:
+            self._wait_for_ai_prompt(child)
+            self._send_query(child, "which model?")
+            child.expect_exact("Fallback model ready", timeout=15)
+            self._wait_for_ai_prompt(child)
+            request = self.mock_server.last_request
+            assert request["path"] == "/openai/v1/chat/completions"
+            assert request["body"]["model"] == "sample-openai-model"
+            self._send_query(child, "exit")
+            child.expect("Bye!", timeout=10)
+        finally:
+            self.close_interactive(child)
+
+        saved = self._read_profile_yaml()
+        assert not saved.get("current_profile")
+        assert saved["ai_profiles"] == profile["ai_profiles"]
+
     def test_model_switch_updates_profile_file(self):
         """Switching model via ``/model`` persists the new profile and
         ``current_profile`` to the YAML file."""
@@ -1401,14 +1443,14 @@ class TestAiCommonPexpect(BaseAiInteractiveTest):
         finally:
             self.close_interactive(child)
 
-    def test_setup_custom_shows_custom_endpoint_option(self):
-        """The endpoint selection menu includes a "Setup custom endpoint"
-        fallback option."""
+    def test_setup_and_use_custom_endpoint(self, monkeypatch):
+        monkeypatch.delenv("YDB_CLI_AI_TOKEN", raising=False)
+        endpoint = f"http://127.0.0.1:{self.mock_server.port}/custom/v1"
+        self.mock_server.set_openai_response("custom endpoint response")
         child = self.spawn_ai_interactive("openai")
         try:
             child.expect("Welcome to YDB CLI", timeout=15)
             self._wait_for_ai_prompt(child)
-
             self._send_query(child, "/model")
             child.expect("Setup custom model", timeout=10)
             for _ in range(2):
@@ -1416,13 +1458,46 @@ class TestAiCommonPexpect(BaseAiInteractiveTest):
             self._send_enter(child)
 
             child.expect("Setup custom endpoint", timeout=10)
-            self._send_escape(child)
+            for _ in range(2):
+                self._send_down(child)
+            self._send_enter(child)
+            child.expect("Please enter API endpoint", timeout=10)
+            self._send_enter(child)
+            child.expect("Endpoint can not be empty", timeout=5)
+            child.send(endpoint)
+            self._send_enter(child)
+            child.expect("Pick desired API type", timeout=10)
+            self._send_enter(child)  # OpenAI
+            child.expect("Setup custom token", timeout=10)
+            self._send_down(child)
+            self._send_enter(child)
+            child.expect("Please enter API token", timeout=10)
+            child.send("local-test-token")
+            self._send_enter(child)
+            child.expect("Please choose model name", timeout=10)
+            child.expect("sample-model", timeout=5)
+            self._send_enter(child)
+            child.expect("Please enter profile name", timeout=10)
+            self._send_enter(child)  # use the model name
+            child.expect("profile is changed|Switching AI profile", timeout=15)
             self._wait_for_ai_prompt(child)
 
+            self._send_query(child, "hello custom model")
+            child.expect_exact("custom endpoint response", timeout=15)
+            self._wait_for_ai_prompt(child)
+            request = self.mock_server.last_request
+            assert request["path"] == "/custom/v1/chat/completions"
+            assert request["body"]["model"] == "sample-model"
+            assert request["headers"]["Authorization"] == "Bearer local-test-token"
             self._send_query(child, "exit")
             child.expect("Bye!", timeout=10)
         finally:
             self.close_interactive(child)
+
+        cfg = self._read_profile_yaml()
+        profile = cfg["ai_profiles"][cfg["current_profile"]]
+        assert profile["endpoint"] == endpoint
+        assert profile["name"] == profile["model"] == "sample-model"
 
     def test_setup_from_endpoint_preset_creates_profile(self):
         """Selecting a preset endpoint in the custom-model flow auto-fills
@@ -1926,6 +2001,36 @@ class TestAiCommonPexpect(BaseAiInteractiveTest):
 
     # -- multiple queries in a single session --------------------------------
 
+    def test_recover_from_model_errors_in_same_session(self):
+        def handler(request):
+            question = request["messages"][-1]["content"]
+            if question == "show sales":
+                return 429, {"error": {"message": "Please slow down"}}
+            if question == "retry":
+                return {"choices": [{"message": {"role": "assistant", "content": " "}}]}
+            return {"response": {"choices": [{"message": {"role": "assistant", "content": "Sales report ready"}}]}}
+
+        self.mock_server.set_openai_handler(handler)
+        child = self._spawn_with_audit_env(audit_enabled=True)
+        output = self._tee_output(child)
+        try:
+            self._wait_for_ai_prompt(child)
+            self._send_query(child, "show sales")
+            child.expect_exact("Please slow down", timeout=15)
+            self._wait_for_ai_prompt(child)
+            self._send_query(child, "retry")
+            child.expect_exact("Model answer is empty", timeout=15)
+            self._wait_for_ai_prompt(child)
+            self._send_query(child, "show sales for yesterday")
+            child.expect_exact("Sales report ready", timeout=15)
+            self._wait_for_ai_prompt(child)
+            assert len(self.mock_server.requests) == 3
+            self._send_query(child, "exit")
+            child.expect("Bye!", timeout=10)
+        finally:
+            self.close_interactive(child)
+        assert output.getvalue().count("[AUDIT] fatal_error") == 2
+
     def test_multiple_queries_in_session(self):
         """Several successive queries all produce responses and the session
         stays in AI mode throughout."""
@@ -1966,6 +2071,20 @@ class _ToolTestBase(BaseAiInteractiveTest):
     """
 
     API_TYPE = None  # Override in subclasses
+
+    @classmethod
+    def get_cluster_configurator(cls) -> KikimrConfigGenerator:
+        return KikimrConfigGenerator(extra_feature_flags=["enable_relative_paths"])
+
+    @classmethod
+    def setup_class(cls) -> None:
+        super().setup_class()
+        cls.driver.stop()
+        cls.root_dir = "/Root/relative_cli_tests"
+        cls.cluster.create_database(cls.root_dir, storage_pool_units_count={"hdd": 1})
+        cls.cluster.register_and_start_slots(cls.root_dir, count=1)
+        cls.cluster.wait_tenant_up(cls.root_dir)
+        cls.driver = cls._start_driver(cls.root_dir)
 
     # -- handler factories ---------------------------------------------------
 
@@ -2073,31 +2192,48 @@ class _ToolTestBase(BaseAiInteractiveTest):
     # -----------------------------------------------------------------------
 
     def test_request_interrupting(self):
-        def handler(request):
-            time.sleep(5)
-            return {"choices": [{"message": {"role": "assistant", "content": "Ping response."}}]}
+        release_response = threading.Event()
 
-        self.mock_server.set_openai_handler(handler)
-        child = self.spawn_ai_interactive("openai")
+        def handler(request):
+            release_response.wait(timeout=60)
+            if self.API_TYPE == "openai":
+                return self.mock_server.DEFAULT_OPENAI_RESPONSE
+            return self.mock_server.DEFAULT_ANTHROPIC_RESPONSE
+
+        self._set_handler(handler)
+        child = self._spawn()
         try:
             child.expect("Welcome to YDB CLI", timeout=15)
             self._wait_for_ai_prompt(child)
-            self._send_query(child, "ping")
-            child.expect("Agent is thinking...", timeout=15)
-            child.sendintr()
-            child.expect("<INTERRUPTED>", timeout=10)
-            child.expect("Request to model API was interrupted", timeout=10)
-            self._wait_for_ai_prompt(child)
-            self._send_query(child, "exit")
+            try:
+                self._send_query(child, "ping")
+                # The first turn initializes the driver and tools before showing progress.
+                child.expect_exact("Agent is thinking...", timeout=30)
+                child.sendintr()
+                child.expect("<INTERRUPTED>", timeout=10)
+                child.expect("Request to model API was interrupted", timeout=10)
+                self._wait_for_ai_prompt(child)
+            finally:
+                release_response.set()
+                child.sendcontrol("d")
             child.expect("Bye!", timeout=10)
         finally:
             self.close_interactive(child)
 
-    def test_list_directory_tool(self):
+    @pytest.mark.parametrize("relative_database", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_list_directory_tool(self, relative_database: bool, nested: bool, monkeypatch: pytest.MonkeyPatch) -> None:
         """list_directory tool: lists database root directory, returns JSON
         with the test table, and sends correct parameters to the API."""
+        directory = self.tmp_path.name + "_dir" if nested else ""
+        table = self.tmp_path.name + "_nested" if nested else self.tmp_path.name
+        if nested:
+            self.driver.scheme_client.make_directory(self.root_dir + "/" + directory)
+            self.create_table(self.root_dir + "/" + directory + "/" + table)
+        if relative_database:
+            monkeypatch.setattr(type(self), "root_dir", self.root_dir.rsplit("/", 1)[1])
         handler, call_count = self._make_tool_handler(
-            "list_directory", {"directory": ""}, "Directory listed successfully."
+            "list_directory", {"directory": directory}, "Directory listed successfully."
         )
         self._set_handler(handler)
         child = self._spawn()
@@ -2109,15 +2245,15 @@ class _ToolTestBase(BaseAiInteractiveTest):
             self._wait_for_ai_prompt(child)
 
             assert call_count[0] >= 2, "Tool round-trip requires at least 2 API calls"
-            self._validate_tool_call_in_first_request("list_directory", {"directory": ""})
+            self._validate_tool_call_in_first_request("list_directory", {"directory": directory})
 
             tool_result = self._get_tool_result_content()
             parsed = json.loads(tool_result)
             assert isinstance(parsed, list), "list_directory must return a JSON array"
             names = [entry["name"] for entry in parsed]
-            assert self.tmp_path.name in names, (
+            assert table in names, (
                 "Expected test table '{}' in directory listing, got: {}".format(
-                    self.tmp_path.name, names
+                    table, names
                 )
             )
 
@@ -3178,6 +3314,70 @@ class _ToolTestBase(BaseAiInteractiveTest):
 
 class TestToolsOpenAI(_ToolTestBase):
     API_TYPE = "openai"
+
+    def test_edit_proposed_query_before_execution(self):
+        handler, calls = self._make_tool_handler("exec_query", {"query": "SELECT 20"}, "Updated total received")
+        self._set_handler(handler)
+        child = self._spawn()
+        try:
+            self._wait_for_ai_prompt(child)
+            self._send_query(child, "compute the total")
+            child.expect("Edit query", timeout=15)
+            self._send_down(child)
+            self._send_enter(child)
+            self._wait_for_yql_prompt(child)
+            self._send_query(child, " + 22 AS total;")
+            child.expect_exact("Updated total received", timeout=30)
+            self._wait_for_ai_prompt(child)
+            assert calls[0] == 2
+            result, = json.loads(self._get_tool_result_content())
+            assert result["rows"] == [{"total": 42}]
+            notification = self.mock_server.last_request["body"]["messages"][-1]
+            assert notification["role"] == "user"
+            assert "SELECT 20 + 22 AS total" in notification["content"]
+            self._send_query(child, "exit")
+            child.expect("Bye!", timeout=10)
+        finally:
+            self.close_interactive(child)
+
+    def test_tool_restrictions_apply_to_parallel_requests(self):
+        path = self._create_ai_profile()
+        with open(path) as stream:
+            profile = yaml.safe_load(stream)
+        profile["system_prompt_enabled"] = False
+        profile["tool_auto_action"] = {"exec_query": 2, "list_directory": 3}  # reject, hide
+        with open(path, "w") as stream:
+            yaml.safe_dump(profile, stream)
+
+        def handler(request):
+            if request["messages"][-1]["role"] == "tool":
+                return {"choices": [{"message": {"role": "assistant", "content": "No access to data"}}]}
+            calls = [
+                {"id": "read_rows", "type": "function",
+                 "function": {"name": "exec_query", "arguments": json.dumps({"query": "SELECT 1"})}},
+                {"id": "list_tables", "type": "function",
+                 "function": {"name": "list_directory", "arguments": json.dumps({"directory": "/"})}},
+            ]
+            return {"choices": [{"message": {"role": "assistant", "tool_calls": calls}}]}
+
+        self._set_handler(handler)
+        child = self.spawn_interactive(profile_path=path)
+        try:
+            self._wait_for_ai_prompt(child)
+            self._send_query(child, "list tables and sample rows")
+            child.expect_exact("No access to data", timeout=15)
+            self._wait_for_ai_prompt(child)
+            first, second = [item["body"] for item in self.mock_server.requests]
+            names = {tool["function"]["name"] for tool in first["tools"]}
+            assert "list_directory" not in names and "exec_query" in names
+            assert [m["role"] for m in first["messages"]] == ["user"]
+            results = {m["tool_call_id"]: m["content"] for m in second["messages"] if m["role"] == "tool"}
+            assert "Tool execution is not allowed" in results["read_rows"]
+            assert "Call to unknown tool: list_directory" in results["list_tables"]
+            self._send_query(child, "exit")
+            child.expect("Bye!", timeout=10)
+        finally:
+            self.close_interactive(child)
 
 
 # ---------------------------------------------------------------------------

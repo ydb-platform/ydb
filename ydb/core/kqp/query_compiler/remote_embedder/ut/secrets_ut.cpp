@@ -58,7 +58,7 @@ namespace NKikimr::NKqp {
                                                                          ctx.NewCallable(pos, "AsStruct", {ctx.NewList(pos, {ctx.NewAtom(pos, "MaxRetries"), ctx.NewCallable(pos, "Uint32", {ctx.NewAtom(pos, "0")})})})});
             args.pop_back();
             const auto namedSecret = ctx.NewCallable(pos, "NamedApply", {apply->HeadPtr(), ctx.NewList(pos, std::move(args)),
-                                                                         ctx.NewCallable(pos, "AsStruct", {ctx.NewList(pos, {ctx.NewAtom(pos, "AuthSecretName"), secret})})});
+                                                                         ctx.NewCallable(pos, "AsStruct", {ctx.NewList(pos, {ctx.NewAtom(pos, "SecretPath"), secret})})});
             for (const auto& call : {namedOption, namedSecret}) {
                 THashMap<TString, TString> params;
                 UNIT_ASSERT(ValidateRemoteEmbedderSecretNames(call, ctx));
@@ -79,7 +79,7 @@ namespace NKikimr::NKqp {
             const auto stream = Apply(ctx, "Knn.ApplyRemoteEmbedder", empty, /*stream=*/true);
             const auto relativeCall = Apply(ctx, "Knn.ApplyRemoteEmbedder", relative);
             UNIT_ASSERT(!ValidateRemoteEmbedderSecretNames(ctx.NewList(pos, {scalar, stream, relativeCall}), ctx));
-            UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), "AuthSecretName must be a non-empty String literal");
+            UNIT_ASSERT_STRING_CONTAINS(ctx.IssueManager.GetIssues().ToString(), "SecretPath must be a non-empty String literal");
             FillRemoteEmbedderSecureParams(ctx.NewList(pos, {scalar, stream, relativeCall}), params);
             UNIT_ASSERT(params.empty());
         }

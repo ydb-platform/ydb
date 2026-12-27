@@ -96,6 +96,7 @@ SET(ORIG_SOURCES
     mkql_wide_nodes_ut.cpp
     mkql_wide_stream_ut.cpp
     mkql_wide_top_sort_ut.cpp
+    mkql_withcontext_ut.cpp
     mkql_listfromrange_ut.cpp
     mkql_mapnext_ut.cpp
     mkql_rh_hash_ut.cpp

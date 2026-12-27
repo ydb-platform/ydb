@@ -324,7 +324,7 @@ class TCdcWorker
             return;
         }
 
-        HeartbeatMode = entry.CdcStreamInfo->Description.GetHeartbeatMode();
+        PartitioningMode = entry.CdcStreamInfo->Description.GetPartitioningMode();
 
         Y_ENSURE(entry.ListNodeEntry->Children.size() == 1);
         const auto& topic = entry.ListNodeEntry->Children.at(0);
@@ -354,7 +354,7 @@ class TCdcWorker
     }
 
     std::shared_ptr<const TKeyRangeSplit> GetKeyRangeSplit(TConstArrayRef<NScheme::TTypeInfo> topicKeySchema) const {
-        if (ShouldUseKeyRangeHeartbeats(HeartbeatMode, topicKeySchema)) {
+        if (ShouldUseKeyRangePartitioning(PartitioningMode, topicKeySchema)) {
             return KeyRangeSplit;
         }
         return nullptr;
@@ -400,8 +400,8 @@ class TCdcWorker
             return;
         }
 
-        if (HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange && !entry.PQGroupInfo->Schema) {
-            return LogCritAndRetry("Empty schema for key range heartbeats");
+        if (PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange && !entry.PQGroupInfo->Schema) {
+            return LogCritAndRetry("Empty schema for key range partitioning");
         }
 
         THashMap<ui32, TActorId> workers;
@@ -560,7 +560,7 @@ private:
     const TVector<ui64> DstTabletIds;
     const std::shared_ptr<const TKeyRangeSplit> KeyRangeSplit;
 
-    NKikimrSchemeOp::ECdcStreamHeartbeatMode HeartbeatMode = NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect;
+    NKikimrSchemeOp::ECdcStreamPartitioningMode PartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningModeDirect;
     THashMap<ui32, TActorId> Workers;
     THashMap<TActorId, ui32> Pending;
 

@@ -64,7 +64,7 @@ public:
 
     void Barrier(ui32 nodeIndex = 0) {
         const auto sender = Runtime->AllocateEdgeActor(nodeIndex);
-        Runtime->Send(new IEventHandle(Proxy(nodeIndex), sender, new TEvKqp::TEvProxyPingRequest()), nodeIndex);
+        Runtime->Send(IEventHandle::Create(Proxy(nodeIndex), sender, NActors::NewEvent<TEvKqp::TEvProxyPingRequest>()), nodeIndex);
         Runtime->GrabEdgeEventRethrow<TEvKqp::TEvProxyPingResponse>(sender);
     }
 
@@ -77,7 +77,7 @@ public:
     }
 
     void ExpectClosingQueryCancelled(const TString& sessionId) {
-        auto request = MakeHolder<TEvKqp::TEvQueryRequest>();
+        auto request = NActors::MakeEventUnique<TEvKqp::TEvQueryRequest>();
         auto* query = request->Record.MutableRequest();
         query->SetSessionId(sessionId);
         query->SetDatabase("/Root");
@@ -85,7 +85,7 @@ public:
         query->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
         query->SetQuery("SELECT 1;");
         query->SetKeepSession(true);
-        Runtime->Send(new IEventHandle(Proxy(), Sender, request.Release()));
+        Runtime->Send(IEventHandle::Create(Proxy(), Sender, request.release()));
         auto response = Runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(Sender);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetYdbStatus(), Ydb::StatusIds::CANCELLED);
         UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.ShortDebugString(), "KILL SESSION");
@@ -275,8 +275,8 @@ Y_UNIT_TEST_SUITE(KqpKillSessionProxy) {
         UNIT_ASSERT(relay != fixture.Runtime->GetLocalServiceId(fixture.Proxy()));
 
         // A real disconnect must still reach the proxy subscribed by AttachSession.
-        fixture.Runtime->Send(new IEventHandle(fixture.Runtime->GetInterconnectProxy(0, 1), fixture.Sender,
-            new TEvInterconnect::TEvDisconnect()), 0, true);
+        fixture.Runtime->Send(IEventHandle::Create(fixture.Runtime->GetInterconnectProxy(0, 1), fixture.Sender,
+            NActors::NewEvent<TEvInterconnect::TEvDisconnect>()), 0, true);
         fixture.Runtime->WaitFor("attached session disconnect", [&] { return proxyDisconnected; }, TDuration::Seconds(5));
     }
 
@@ -292,8 +292,8 @@ Y_UNIT_TEST_SUITE(KqpKillSessionProxy) {
             });
         fixture.Kill(sessionId, 42);
         fixture.Runtime->WaitFor("remote close", [&] { return bool(close); }, TDuration::Seconds(5));
-        fixture.Runtime->Send(new IEventHandle(fixture.Runtime->GetInterconnectProxy(0, 1), fixture.Sender,
-            new TEvInterconnect::TEvDisconnect()), 0, true);
+        fixture.Runtime->Send(IEventHandle::Create(fixture.Runtime->GetInterconnectProxy(0, 1), fixture.Sender,
+            NActors::NewEvent<TEvInterconnect::TEvDisconnect>()), 0, true);
         const auto result = fixture.ExpectKill(42, Ydb::StatusIds::UNAVAILABLE);
         UNIT_ASSERT_STRING_CONTAINS(result.ShortDebugString(), "Session owner node is unavailable");
 

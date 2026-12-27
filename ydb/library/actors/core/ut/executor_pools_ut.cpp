@@ -1,6 +1,7 @@
 #include "actorsystem.h"
 #include "debug.h"
 #include "executor_pool_basic.h"
+#include "executor_pool_jail.h"
 #include "executor_pool_shared.h"
 #include "harmonizer/harmonizer.h"
 #include "hfunc.h"
@@ -221,6 +222,16 @@ void TieBasicPoolsAndSharedPool(const std::vector<std::unique_ptr<TBasicExecutor
 
 Y_UNIT_TEST_SUITE(ExecutorPoolsTests) {
 
+    Y_UNIT_TEST(JailRegistersLastValidPool) {
+        // An empty CPU mask avoids changing the current thread's affinity.
+        TExecutorPoolJail jail(2, {});
+        jail.AddPool(1, {0});
+        jail.Arrest(1, 0);
+        UNIT_ASSERT(!jail.ReevaluateJailCpuMask());
+        jail.Free(1, 0);
+        UNIT_ASSERT(jail.ReevaluateJailCpuMask());
+    }
+
     Y_UNIT_TEST(UnitedPoolSlotLimitIncludesOwnedAndForeignSlots) {
         auto harmonizer = MakeHarmonizer(0);
         auto sharedPool = std::make_unique<TSharedExecutorPool>(TSharedExecutorPoolConfig{
@@ -274,6 +285,17 @@ Y_UNIT_TEST_SUITE(ExecutorPoolsTests) {
         UNIT_ASSERT_LE(state.PossibleMaxLimit, state.MaxLimit);
     }
 
+    Y_UNIT_TEST(JailReturnsUnassignedCpuCount) {
+        TExecutorPoolJailConfig config;
+        config.JailAffinity.Set(1);
+        config.JailAffinity.Set(4);
+        TExecutorPoolJail jail(1, config);
+
+        UNIT_ASSERT_VALUES_EQUAL(jail.SetJailCpuMask(0), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(jail.SetJailCpuMask(2), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(jail.SetJailCpuMask(3), 1u);
+    }
+
     Y_UNIT_TEST(SharedPoolReportsUnitedMode) {
         for (const bool united : {false, true}) {
             TSharedExecutorPoolConfig config;
@@ -283,6 +305,14 @@ Y_UNIT_TEST_SUITE(ExecutorPoolsTests) {
 
             UNIT_ASSERT_VALUES_EQUAL(sharedPool.IsUnited(), united);
         }
+    }
+
+    Y_UNIT_TEST(CpuAllocationMaskIncludesAllowedPools) {
+        TCpuAllocation allocation{};
+        UNIT_ASSERT_VALUES_EQUAL(allocation.GetPoolsMask(), 0ull);
+
+        allocation.AllowedPools = {{1}, {3}, {3}, {MaxPools}};
+        UNIT_ASSERT_VALUES_EQUAL(allocation.GetPoolsMask(), (1ull << 1) | (1ull << 3));
     }
 
     Y_UNIT_TEST(ReceiveActivationForEachRevolvingCounter) {

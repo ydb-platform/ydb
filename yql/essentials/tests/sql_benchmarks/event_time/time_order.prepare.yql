@@ -1,0 +1,5 @@
+SELECT
+    CAST((CAST(index AS Uint64) ^ 1UL) AS Timestamp) AS time
+FROM
+    Input
+;

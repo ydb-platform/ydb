@@ -658,17 +658,29 @@ Y_UNIT_TEST(DeprecatedSettingCustomMessage) {
 
 Y_UNIT_TEST(EnumerateSkipsDeprecatedAndUnderscoreNames) {
     TDispatcherAndSettings<TTestSettings> dispatcher;
-    dispatcher.AddSetting("Normal", &TTestSettings::MySetting);
+    size_t validations = 0;
+    dispatcher.AddSetting("Normal", &TTestSettings::MySetting).Validator([&](const TTestSettings&, const TString&, const TString&) {
+        ++validations;
+    });
     dispatcher.AddSetting("DeprecatedOne", &TTestSettings::OtherString).Deprecated();
     dispatcher.AddSetting("_HiddenInternal", &TTestSettings::ThirdString);
 
+    dispatcher.AddSetting("Required", &TTestSettings::OtherString).NonEmpty();
     TVector<TString> names;
-    dispatcher.Enumerate([&](std::string_view name) { names.emplace_back(name); });
+    const auto& constDispatcher = dispatcher;
+    constDispatcher.Enumerate([&](std::string_view name) { names.emplace_back(name); });
+    UNIT_ASSERT_VALUES_EQUAL(names, (TVector<TString>{"Normal", "Required"}));
+    UNIT_ASSERT_VALUES_EQUAL(validations, 0U);
 
-    UNIT_ASSERT(Find(names, "Normal") != names.end());
-    UNIT_ASSERT(Find(names, "DeprecatedOne") == names.end());
-    UNIT_ASSERT(Find(names, "_HiddenInternal") == names.end());
-    UNIT_ASSERT_VALUES_EQUAL(1U, names.size());
+    TMap<TString, bool> settings;
+    dispatcher.Enumerate([&](std::string_view name, bool acceptsOmittedValue) {
+        settings.emplace(TString(name), acceptsOmittedValue);
+    });
+
+    UNIT_ASSERT_VALUES_EQUAL(2U, settings.size());
+    UNIT_ASSERT(settings.at("Normal"));
+    UNIT_ASSERT(!settings.at("Required"));
+    UNIT_ASSERT_VALUES_EQUAL(validations, 1U);
 }
 
 Y_UNIT_TEST(ValidClustersManagement) {

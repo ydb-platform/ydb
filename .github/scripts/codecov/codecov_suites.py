@@ -20,7 +20,7 @@ SHARED_PATH_PREFIXES = [
     ".github/scripts/codecov/",
 ]
 
-# Helper tests have their own workflow. The experimental CLI is a separate application.
+# Helper tests do not need a product coverage run. The experimental CLI is separate.
 SKIP_PATH_PREFIXES = [".github/scripts/codecov/tests/", EXPERIMENTAL_CLI + "/"]
 
 SHARED_PATHS = {

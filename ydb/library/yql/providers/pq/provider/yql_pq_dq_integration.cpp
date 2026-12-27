@@ -23,6 +23,7 @@
 #include <util/string/builder.h>
 #include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/providers/common/dq/yql_dq_integration_impl.h>
 #include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
@@ -434,17 +435,10 @@ public:
                 const auto* clusterDesc = State_->Configuration->ClustersConfigurationSettings.FindPtr(cluster);
                 YQL_ENSURE(clusterDesc, "Unknown cluster " << cluster);
                 srcDesc.SetClusterType(ToClusterType(clusterDesc->ClusterType));
-                auto topicPath = topic.Path().Value();
-                auto topicDatabase = topic.Database().Value();
-                if (clusterDesc->ClusterType == NYql::TPqClusterConfig::CT_PERS_QUEUE && topicDatabase == "/Root") {
-                    auto pos = topicPath.find('/');
-                    Y_ENSURE(pos != TStringBuf::npos);
-                    srcDesc.SetTopicPath(TString(topicPath.substr(pos + 1)));
-                    srcDesc.SetDatabase("/logbroker-federation/" + TString(topicPath.substr(0, pos)));
-                } else {
-                    srcDesc.SetTopicPath(TString(topicPath));
-                    srcDesc.SetDatabase(TString(topicDatabase));
-                }
+                auto [databasePath, topicPath] =
+                    AdjustDatabaseAndTopicPaths(topic.Database().StringValue(), topic.Path().StringValue(), State_->DatabasePathsToAdjust);
+                srcDesc.SetTopicPath(topicPath);
+                srcDesc.SetDatabase(databasePath);
                 srcDesc.SetDatabaseId(clusterDesc->DatabaseId);
 
                 const TStructExprType* fullRowType =
@@ -671,10 +665,14 @@ public:
                     if (filterPredicateSql.size() > 4000) {
                         filterPredicateSql = filterPredicateSql.substr(0, 4000) + "...";
                     }
-                    ctx.AddWarning(TIssue(ctx.GetPosition(node.Pos()), "Row dispatcher will use the predicate: " + filterPredicateSql));
+                    TIssue predicateWarning(ctx.GetPosition(node.Pos()), "Row dispatcher will use the predicate: " + filterPredicateSql);
+                    predicateWarning.Severity = TSeverityIds::S_WARNING;
+                    ctx.AddWarning(predicateWarning);
                 }
                 if (sharedReading && !watermarkExprSql.empty()) {
-                    ctx.AddWarning(TIssue(ctx.GetPosition(node.Pos()), "Row dispatcher will use watermark expr: " + watermarkExprSql));
+                    TIssue watermarkWarning(ctx.GetPosition(node.Pos()), "Row dispatcher will use watermark expr: " + watermarkExprSql);
+                    watermarkWarning.Severity = TSeverityIds::S_WARNING;
+                    ctx.AddWarning(watermarkWarning);
                 }
                 sourceType = PqSource;
             }
@@ -693,17 +691,10 @@ public:
                 const auto* clusterDesc = State_->Configuration->ClustersConfigurationSettings.FindPtr(cluster);
                 YQL_ENSURE(clusterDesc, "Unknown cluster " << cluster);
                 sinkDesc.SetClusterType(ToClusterType(clusterDesc->ClusterType));
-                auto topicPath = topic.Path().Value();
-                auto topicDatabase = topic.Database().Value();
-                if (clusterDesc->ClusterType == NYql::TPqClusterConfig::CT_PERS_QUEUE && topicDatabase == "/Root") {
-                    auto pos = topicPath.find('/');
-                    Y_ENSURE(pos != TStringBuf::npos);
-                    sinkDesc.SetTopicPath(TString(topicPath.substr(pos + 1)));
-                    sinkDesc.SetDatabase("/logbroker-federation/" + TString(topicPath.substr(0, pos)));
-                } else {
-                    sinkDesc.SetTopicPath(TString(topicPath));
-                    sinkDesc.SetDatabase(TString(topicDatabase));
-                }
+                auto [databasePath, topicPath] =
+                    AdjustDatabaseAndTopicPaths(topic.Database().StringValue(), topic.Path().StringValue(), State_->DatabasePathsToAdjust);
+                sinkDesc.SetTopicPath(topicPath);
+                sinkDesc.SetDatabase(databasePath);
 
                 sinkDesc.SetUseActorSystemThreadsInTopicClient(State_->UseActorSystemThreadsInTopicClient);
 
@@ -768,7 +759,15 @@ public:
 
         TVector<TCoNameValueTuple> props;
 
-        if (auto consumer = State_->Configuration->Consumer.Get()) {
+        auto consumer = State_->Configuration->Consumer.Get();
+        if (auto hint = GetSetting(settings.Ref(), "consumer")) {
+            if (!State_->StreamingTopicsReadByDefault) {
+                ctx.AddError(TIssue(ctx.GetPosition(hint->Pos()), "CONSUMER hint is only supported in streaming queries"));
+                return {};
+            }
+            consumer = TString(hint->Tail().Content());
+        }
+        if (consumer) {
             Add(props, ConsumerSetting, *consumer, pos, ctx);
         }
 
@@ -779,7 +778,9 @@ public:
         Add(props, SharedReading, ToString(useSharedReading), pos, ctx);
         Add(props, ReconnectPeriod, ToString(clusterConfiguration->ReconnectPeriod), pos, ctx);
         Add(props, Format, format, pos, ctx);
-        Add(props, ReadGroup, clusterConfiguration->ReadGroup, pos, ctx);
+        const bool groupByConsumer = State_->EnableConsumerHint && State_->StreamingTopicsReadByDefault && useSharedReading &&
+                                     clusterConfiguration->ReadGroup.empty() && consumer;
+        Add(props, ReadGroup, groupByConsumer ? *consumer : clusterConfiguration->ReadGroup, pos, ctx);
 
         if (clusterConfiguration->UseSsl) {
             Add(props, UseSslSetting, "1", pos, ctx);
@@ -996,7 +997,7 @@ public:
             Build<TCoNameValueTuple>(ctx, pos).Name().Build("metadataColumns") .Value(ctx.NewList(pos, std::move(metadataFieldsList))).Done());
 
         // Like S3: UserSchemaColumns in formatSettings — immutable userschema/file column order for csv CH parser (not projection Columns).
-        TExprNode::TPtr formatSettingsNode = pqReadTopic.Settings().Ptr();
+        TExprNode::TPtr formatSettingsNode = RemoveSetting(pqReadTopic.Settings().Ref(), "consumer", ctx);
         if (pqReadTopic.Format().Ref().Content() == TStringBuf("csv")) {
             const auto maybeUserSchema = pqReadTopic.UserSchemaColumns();
             YQL_ENSURE(maybeUserSchema, "PqReadTopic csv: UserSchemaColumns is required");

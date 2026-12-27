@@ -47,6 +47,8 @@ struct TLimits {
     ui64 MaxPayloadBytes = 1 << 20;
     ui64 MaxBufferedBytes = 8 << 20;
     TDuration CpuBudget = TDuration::MilliSeconds(100);
+    // Optional fixed argument slot for serial callers using a non-reclaiming guest heap.
+    ui64 ArgumentBufferBytes = 0;
 };
 
 struct TStats {
@@ -100,6 +102,7 @@ private:
     std::shared_ptr<ITransport> Transport_;
     std::shared_ptr<TState> State_;
     std::mutex EntryMutex_;
+    ui64 ArgumentBuffer_ = 0;   // Guest offset, owned by this runtime's compartment.
 };
 
 struct TInvocation {

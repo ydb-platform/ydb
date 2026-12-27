@@ -10,6 +10,8 @@
 #include <ydb/public/api/grpc/ydb_table_v1.grpc.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 
+#include <google/protobuf/arena.h>
+
 #include <grpcpp/server.h>
 #include <grpcpp/server_builder.h>
 #include <grpcpp/server_context.h>
@@ -18,8 +20,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <future>
 #include <limits>
+#include <new>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -278,6 +282,71 @@ TEST(TableTest, ColumnFamilyCompressionLevelRoundTrip) {
     }
 }
 
+TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {
+    using namespace NTable;
+
+    Ydb::Table::Changefeed proto;
+    proto.mutable_compression()->mutable_zstd()->set_level(22);
+
+    TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{7})
+        .SerializeTo(proto);
+    ASSERT_TRUE(proto.has_compression());
+    ASSERT_TRUE(proto.compression().has_zstd());
+    ASSERT_TRUE(proto.compression().zstd().has_level());
+    EXPECT_EQ(proto.compression().zstd().level(), 7);
+
+    auto roundTrip = TProtoAccessor::FromProto(proto);
+    const auto* roundTripZstd = std::get_if<TChangefeedCompressionZstd>(&roundTrip.GetCompression());
+    ASSERT_NE(roundTripZstd, nullptr);
+    ASSERT_TRUE(roundTripZstd->Level);
+    EXPECT_EQ(*roundTripZstd->Level, 7);
+    EXPECT_NE(ToString(roundTrip).find("compression: zstd, compression_level: 7"), std::string::npos);
+
+    const auto sameCompression = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{7});
+    const auto differentCompression = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{8});
+    EXPECT_EQ(roundTrip, sameCompression);
+    EXPECT_NE(roundTrip, differentCompression);
+
+    TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionZstd{})
+        .SerializeTo(proto);
+    ASSERT_TRUE(proto.compression().has_zstd());
+    EXPECT_FALSE(proto.compression().zstd().has_level());
+    roundTrip = TProtoAccessor::FromProto(proto);
+    roundTripZstd = std::get_if<TChangefeedCompressionZstd>(&roundTrip.GetCompression());
+    ASSERT_NE(roundTripZstd, nullptr);
+    EXPECT_FALSE(roundTripZstd->Level);
+    EXPECT_NE(ToString(roundTrip).find("compression: zstd"), std::string::npos);
+    EXPECT_EQ(ToString(roundTrip).find("compression_level"), std::string::npos);
+
+    TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json)
+        .WithCompression(TChangefeedCompressionNone{})
+        .SerializeTo(proto);
+    EXPECT_FALSE(proto.has_compression());
+
+    proto.mutable_compression()->mutable_none();
+    roundTrip = TProtoAccessor::FromProto(proto);
+    EXPECT_TRUE(std::holds_alternative<TChangefeedCompressionNone>(roundTrip.GetCompression()));
+    Ydb::Table::Changefeed uncompressedProto;
+    roundTrip.SerializeTo(uncompressedProto);
+    EXPECT_FALSE(uncompressedProto.has_compression());
+
+    proto.mutable_compression()->clear_codec();
+    roundTrip = TProtoAccessor::FromProto(proto);
+    Ydb::Table::Changefeed invalidProto;
+    roundTrip.SerializeTo(invalidProto);
+    ASSERT_TRUE(invalidProto.has_compression());
+    EXPECT_EQ(invalidProto.compression().codec_case(), Ydb::Table::ChangefeedCompression::CODEC_NOT_SET);
+
+    proto.clear_compression();
+    const auto uncompressed = TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Json);
+    EXPECT_NE(roundTrip, uncompressed);
+    EXPECT_EQ(TProtoAccessor::FromProto(proto), uncompressed);
+}
+
 TEST(TableTest, ZstdColumnFamilyRequests) {
     TMockTableService tableService;
     std::unique_ptr<grpc::Server> grpcServer;
@@ -350,6 +419,125 @@ TEST(TableTest, FulltextSuperLemmerAnalyzerRoundTrip) {
     ASSERT_TRUE(analyzers.UseFilterStopwords.value_or(false));
     ASSERT_TRUE(analyzers.UseFilterSuperLemmer.value_or(false));
     ASSERT_NE(ToString(restored).find("use_filter_superlemmer: true"), TString::npos);
+}
+
+namespace {
+    class TBulkUpsertService final : public TMockTableService {
+    public:
+        grpc::Status BulkUpsert(
+            grpc::ServerContext*,
+            const Ydb::Table::BulkUpsertRequest* request,
+            Ydb::Table::BulkUpsertResponse* response
+        ) override {
+            const auto attempt = ++Attempts;
+            auto* operation = response->mutable_operation();
+            operation->set_ready(true);
+            if (request->rows().SerializeAsString() != Expected.SerializeAsString()) {
+                operation->set_status(Ydb::StatusIds::BAD_REQUEST);
+            } else {
+                operation->set_status(attempt <= Failures.load() ? FailureStatus.load() : Ydb::StatusIds::SUCCESS);
+            }
+            return grpc::Status::OK;
+        }
+
+        Ydb::TypedValue Expected;
+        std::atomic_uint Attempts = 0;
+        std::atomic_uint Failures = 0;
+        std::atomic<Ydb::StatusIds::StatusCode> FailureStatus{Ydb::StatusIds::ABORTED};
+    };
+} // namespace
+
+TEST(TableTest, BulkUpsertWithArenaAndRetries) {
+    TBulkUpsertService service;
+
+    const auto type = TTypeBuilder().BeginList().BeginStruct()
+        .AddMember("Key").Primitive(EPrimitiveType::Uint64)
+        .EndStruct().EndList().Build();
+    *service.Expected.mutable_type() = type.GetProto();
+    for (unsigned i = 0; i < 64; ++i) {
+        service.Expected.mutable_value()->add_items()->add_items()->set_uint64_value(i);
+    }
+
+    NTesting::InitPortManagerFromEnv();
+    const auto port = NTesting::GetFreePort();
+    const auto endpoint = TStringBuilder() << "127.0.0.1:" << port;
+    auto server = StartGrpcServer(endpoint, service);
+    ASSERT_TRUE(server);
+    TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDiscoveryMode(EDiscoveryMode::Off).SetDatabase("/Root/My/DB"));
+    NTable::TTableClient client(driver);
+
+    // Small blocks make request allocations visible. Compare identical inputs
+    // against the single-attempt path without assuming a protobuf object size.
+    static std::atomic_size_t allocated = 0;
+    google::protobuf::ArenaOptions options;
+    options.start_block_size = options.max_block_size = 128;
+    options.block_alloc = [](std::size_t size) {
+        allocated += size;
+        return ::operator new(size);
+    };
+    options.block_dealloc = [](void* block, std::size_t) { ::operator delete(block); };
+
+    const auto send = [&](unsigned maxRetries, unsigned failures) {
+        service.Attempts = 0;
+        service.Failures = failures;
+        google::protobuf::Arena arena(options);
+        auto* rows = google::protobuf::Arena::CreateMessage<Ydb::Value>(&arena);
+        rows->CopyFrom(service.Expected.value());
+        const auto settings = NTable::TBulkUpsertSettings()
+            .Arena(&arena)
+            .ClientTimeout(TDuration::Seconds(10))
+            .OperationTimeout(TDuration::Seconds(5))
+            .RetrySettings(NTable::TRetryOperationSettings().MaxRetries(maxRetries));
+        const auto before = allocated.load();
+        const auto result = client.BulkUpsert("/Root/My/DB/items", TValue(type, rows), settings).ExtractValueSync();
+        EXPECT_EQ(result.GetStatus(), EStatus::SUCCESS);
+        EXPECT_EQ(service.Attempts.load(), failures + 1);
+        return allocated.load() - before;
+    };
+    const auto direct = send(0, 0);
+    EXPECT_GT(direct, 0u);
+    EXPECT_EQ(send(2, 0), direct);
+    EXPECT_EQ(send(2, 2), direct);
+}
+
+TEST(TableTest, BulkUpsertRetriesWithoutArena) {
+    TBulkUpsertService service;
+    const auto rows = TValueBuilder().BeginList()
+        .AddListItem().BeginStruct()
+            .AddMember("Key").Uint64(42)
+            .AddMember("Payload").Utf8("The same payload must reach the server on every attempt")
+        .EndStruct()
+        .EndList().Build();
+    *service.Expected.mutable_type() = rows.GetType().GetProto();
+    *service.Expected.mutable_value() = rows.GetProto();
+
+    NTesting::InitPortManagerFromEnv();
+    const auto port = NTesting::GetFreePort();
+    const auto endpoint = TStringBuilder() << "127.0.0.1:" << port;
+    auto server = StartGrpcServer(endpoint, service);
+    ASSERT_TRUE(server);
+    TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDiscoveryMode(EDiscoveryMode::Off).SetDatabase("/Root/My/DB"));
+    NTable::TTableClient client(driver);
+
+    const auto settings = NTable::TBulkUpsertSettings()
+        .ClientTimeout(TDuration::Seconds(10))
+        .RetrySettings(NTable::TRetryOperationSettings().MaxRetries(2));
+    const auto send = [&](Ydb::StatusIds::StatusCode status, unsigned failures) {
+        service.Attempts = 0;
+        service.Failures = failures;
+        service.FailureStatus = status;
+        // Transfer unique ownership of the rows and their type to the SDK.
+        TValue input(TType(service.Expected.type()), service.Expected.value());
+        auto result = client.BulkUpsert("/Root/My/DB/items", std::move(input), settings);
+        return result.ExtractValueSync().GetStatus();
+    };
+
+    EXPECT_EQ(send(Ydb::StatusIds::ABORTED, 2), EStatus::SUCCESS);
+    EXPECT_EQ(service.Attempts.load(), 3u);
+    EXPECT_EQ(send(Ydb::StatusIds::ABORTED, 3), EStatus::ABORTED);
+    EXPECT_EQ(service.Attempts.load(), 3u);
+    EXPECT_EQ(send(Ydb::StatusIds::SCHEME_ERROR, 1), EStatus::SCHEME_ERROR);
+    EXPECT_EQ(service.Attempts.load(), 1u);
 }
 
 TEST(TableTest, TransactionSessionStatus) {
@@ -1448,6 +1636,58 @@ TEST(VectorIndexSettings, HnswDiagnosticOutputIncludesSettings) {
 
     const NTable::TIndexDescription unconfigured("vidx", NTable::EIndexType::GlobalHnsw, {"emb"});
     EXPECT_EQ(unconfigured.ToString().find("vector_settings:"), std::string::npos);
+}
+
+TEST(TTableDescription, LiteralDefaultRoundTrip) {
+    using namespace NYdb::NTable;
+
+    Ydb::Table::DescribeTableResult desc;
+
+    auto* literalColumn = desc.add_columns();
+    literalColumn->set_name("v");
+    literalColumn->mutable_type()->set_type_id(Ydb::Type::UINT64);
+    literalColumn->mutable_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT64);
+    literalColumn->mutable_from_literal()->mutable_value()->set_uint64_value(7);
+
+    auto* plainColumn = desc.add_columns();
+    plainColumn->set_name("without_default");
+    plainColumn->mutable_type()->set_type_id(Ydb::Type::UINT64);
+
+    TTableDescription table(std::move(desc), TDescribeTableSettings());
+
+    Ydb::Table::CreateTableRequest create;
+    table.SerializeTo(create);
+
+    ASSERT_EQ(create.columns_size(), 2);
+    EXPECT_EQ(create.columns(0).default_value_case(), Ydb::Table::ColumnMeta::kFromLiteral);
+    EXPECT_EQ(create.columns(0).from_literal().type().type_id(), Ydb::Type::UINT64);
+    EXPECT_EQ(create.columns(0).from_literal().value().uint64_value(), 7u);
+    EXPECT_EQ(create.columns(1).default_value_case(), Ydb::Table::ColumnMeta::DEFAULT_VALUE_NOT_SET);
+}
+
+TEST(TTableDescription, LiteralDefaultCreateRequestRoundTrip) {
+    Ydb::Table::CreateTableRequest original;
+
+    auto* literalColumn = original.add_columns();
+    literalColumn->set_name("v");
+    literalColumn->mutable_type()->set_type_id(Ydb::Type::UINT64);
+    literalColumn->mutable_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT64);
+    literalColumn->mutable_from_literal()->mutable_value()->set_uint64_value(7);
+
+    auto* plainColumn = original.add_columns();
+    plainColumn->set_name("without_default");
+    plainColumn->mutable_type()->set_type_id(Ydb::Type::UINT64);
+
+    auto table = TProtoAccessor::FromProto(original);
+
+    Ydb::Table::CreateTableRequest copy;
+    table.SerializeTo(copy);
+
+    ASSERT_EQ(copy.columns_size(), 2);
+    EXPECT_EQ(copy.columns(0).default_value_case(), Ydb::Table::ColumnMeta::kFromLiteral);
+    EXPECT_EQ(copy.columns(0).from_literal().type().type_id(), Ydb::Type::UINT64);
+    EXPECT_EQ(copy.columns(0).from_literal().value().uint64_value(), 7u);
+    EXPECT_EQ(copy.columns(1).default_value_case(), Ydb::Table::ColumnMeta::DEFAULT_VALUE_NOT_SET);
 }
 
 TEST(TTableDescription, SequenceDescriptionRoundTrip) {

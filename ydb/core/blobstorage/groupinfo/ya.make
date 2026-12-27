@@ -19,9 +19,12 @@ SRCS(
     blobstorage_groupinfo_data_check.h
     blobstorage_groupinfo_iter.h
     blobstorage_groupinfo_mirror3dc_state.h
-    blobstorage_groupinfo_mirror3dc_write_quorum.h
     blobstorage_groupinfo_partlayout.cpp
     blobstorage_groupinfo_partlayout.h
+    blobstorage_groupinfo_quorum.h
+    blobstorage_groupinfo_quorum_mirror3dc.cpp
+    blobstorage_groupinfo_quorum_mirror3of4.cpp
+    blobstorage_groupinfo_quorum_ordinary.cpp
     blobstorage_groupinfo_sets.h
     defs.h
 )

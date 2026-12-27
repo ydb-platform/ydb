@@ -174,6 +174,11 @@ namespace NKikimr::NBlobDepot {
                 items.push_back(TReadItem{groupId, blobId, partOffset, ui32(partLen), outputOffset});
             } else {
                 TString key = value.S3Locator->MakeObjectName(Agent.S3BasePath);
+                // A single range or multi-GET can queue many independent S3 requests.
+                if (!TryCharge(sizeof(TS3Read) + sizeof(TRequestInFlight) + key.size())) {
+                    error = "S3 read exceeds agent request size limit";
+                    return false;
+                }
                 s3items.push_back(TS3ReadItem{std::move(key), partOffset, ui32(partLen), outputOffset});
             }
 
@@ -430,7 +435,7 @@ namespace NKikimr::NBlobDepot {
 
         auto checkContext = std::make_shared<TCheckContext>(std::move(arg));
 
-        // count every part before issuing any of them, so the check does not end before all of them are issued
+        // Keep the check pending until all parts have been issued.
         checkContext->NumPartsPending = 1;
 
         for (const auto& value : checkContext->ReadArg.Value.Chain) {
@@ -447,8 +452,8 @@ namespace NKikimr::NBlobDepot {
                     {"groupId", groupId},
                     {"msg", *event});
 
-                Agent.SendToProxy(groupId, std::move(event), this, checkContext);
                 ++checkContext->NumPartsPending;
+                Agent.SendToProxy(groupId, std::move(event), this, checkContext);
             } else if (const auto& locator = value.S3Locator) {
 #ifndef KIKIMR_DISABLE_S3_OPS
                 // the object is checked by reading the range the value refers to: this is all the agent can tell about
@@ -458,6 +463,9 @@ namespace NKikimr::NBlobDepot {
                     checkContext->Result->Status = NKikimrProto::ERROR;
                     checkContext->AddErrorReason(key, "invalid S3 value chain range");
                     continue;
+                }
+                if (!TryCharge(sizeof(TS3Read) + sizeof(TRequestInFlight) + key.size())) {
+                    return EndWithError(NKikimrProto::ERROR, "S3 read exceeds agent request size limit");
                 }
                 const ui32 len = value.SubrangeEnd - value.SubrangeBegin;
 
@@ -473,8 +481,8 @@ namespace NKikimr::NBlobDepot {
                 auto finish = [checkContext, key, this](NKikimrProto::EReplyStatus status, TString, const char *error) {
                     HandleCheckIntegrityS3Result(*checkContext, key, status, error);
                 };
-                IssueReadS3(key, value.SubrangeBegin, len, finish, 0);
                 ++checkContext->NumPartsPending;
+                IssueReadS3(key, value.SubrangeBegin, len, finish, 0);
 #else
                 Y_ABORT("S3 is not supported");
 #endif

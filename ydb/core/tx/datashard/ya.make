@@ -47,7 +47,6 @@ SRCS(
     build_index/recompute_kmeans.cpp
     build_index/reshuffle_kmeans.cpp
     build_index/secondary_index.cpp
-    cdc_aggregated_heartbeats.cpp
     cdc_stream_heartbeat.cpp
     cdc_stream_key_range.cpp
     cdc_stream_scan.cpp
@@ -62,7 +61,6 @@ SRCS(
     datashard__init.cpp
     datashard_active_transaction.cpp
     datashard_change_sending.cpp
-    datashard_database_freeze.cpp
     datashard_outreadset.cpp
     datashard_s3_uploads.cpp
     datashard_snapshots.cpp
@@ -133,6 +131,7 @@ JOIN_SRCS(
     create_cdc_stream_unit.cpp
     create_persistent_snapshot_unit.cpp
     create_table_unit.cpp
+    publish_checksum_result.cpp
     create_volatile_snapshot_unit.cpp
 )
 
@@ -203,7 +202,9 @@ JOIN_SRCS(
 JOIN_SRCS(
     all_datashard_split.cpp
     datashard_split_dst.cpp
+    datashard_split_dst_lock_change_records.cpp
     datashard_split_src.cpp
+    datashard_split_src_lock_change_records.cpp
 )
 
 JOIN_SRCS(
@@ -249,6 +250,7 @@ JOIN_SRCS(
 JOIN_SRCS(
     all_datashard_rest_3_m1.cpp
     datashard_locks_db.cpp
+    datashard_locks_schema.cpp
     datashard__migrate_schemeshard.cpp
     datashard__mon_reset_schema_version.cpp
     datashard__monitoring.cpp
@@ -457,6 +459,7 @@ RESOURCE(
 )
 
 PEERDIR(
+    ydb/core/tx/datashard/hnsw/cache
     contrib/libs/zstd
     library/cpp/containers/absl
     library/cpp/containers/stack_vector
@@ -487,16 +490,18 @@ PEERDIR(
     ydb/core/persqueue/writer
     ydb/core/protos
     ydb/core/scheme
+    ydb/core/scheme/table_digest
+    ydb/library/yql/providers/pq/common
     ydb/core/split
     ydb/core/tablet
     ydb/core/tablet_flat
     ydb/core/tablet_flat/base
-    ydb/core/tx/cdc_aggregator/public
     ydb/core/tx/datashard/hnsw_index
     ydb/core/tx/datashard/snapshot_retention
     ydb/core/tx/locks
     ydb/core/tx/long_tx_service/public
     ydb/core/tx/sequenceproxy/public
+    ydb/core/tx/time_cast
     ydb/core/util
     ydb/core/wrappers
     ydb/core/ydb_convert
@@ -508,7 +513,9 @@ PEERDIR(
     ydb/library/chunks_limiter
     ydb/library/json_index
     ydb/library/protobuf_printer
+    ydb/library/table_digest
     ydb/library/yql/dq/actors
+    ydb/library/generated_columns
     ydb/public/api/protos
     ydb/services/lib/sharding
     yql/essentials/core/minsketch
@@ -537,7 +544,6 @@ ELSE()
     PEERDIR(
         contrib/libs/apache/arrow
         ydb/core/formats/arrow
-        ydb/library/table_digest
     )
 ENDIF()
 
@@ -556,7 +562,6 @@ RECURSE_FOR_TESTS(
     ut_change_collector
     ut_change_exchange
     ut_compaction
-    ut_database_freeze
     ut_disk_quotas
     ut_direct_restore
     ut_erase_rows

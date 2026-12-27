@@ -26,6 +26,8 @@ struct TJsonFormatConfig
     EJsonAttributesMode AttributesMode;
     bool Plain;
     bool EncodeUtf8;
+    //! Replace malformed UTF-8 bytes with U+FFFD when encoding is disabled.
+    bool ReplaceInvalidUtf8;
 
     i64 MemoryLimit;
     int NestingLevelLimit;

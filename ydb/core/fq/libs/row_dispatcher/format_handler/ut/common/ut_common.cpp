@@ -11,7 +11,7 @@
 #include <util/system/datetime.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_pack.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
-#include <yql/essentials/public/purecalc/common/interface.h>
+#include <yql/essentials/public/purecalc/purecalc.h>
 
 namespace NFq::NRowDispatcher::NTests {
 
@@ -46,11 +46,11 @@ public:
             UNIT_FAIL("Failed to compile purecalc filter: sql: " << e.GetYql() << ", error: " << e.GetIssues());
         }
 
-        auto event = new TEvRowDispatcher::TEvPurecalcCompileResponse(std::move(programHolder));
+        auto event = NActors::NewEvent<TEvRowDispatcher::TEvPurecalcCompileResponse>(std::move(programHolder));
         if (!ResponseDelay) {
             Send(ev->Sender, event, 0, ev->Cookie);
         } else {
-            NActors::TActivationContext::Schedule(ResponseDelay, new NActors::IEventHandle(ev->Sender, ev->Sender, event, 0, ev->Cookie));
+            NActors::TActivationContext::Schedule(ResponseDelay, NActors::IEventHandle::Create(ev->Sender, ev->Sender, event, 0, ev->Cookie));
         }
         Send(Owner, new NActors::TEvents::TEvPing());
     }

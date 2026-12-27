@@ -22,10 +22,20 @@ namespace NKikimr {
     {
         const NKikimrProto::EReplyStatus Status;
         const ui64 DbBirthLsn;
+        bool IntactRestart;
 
-        TEvSyncGuidRecoveryDone(NKikimrProto::EReplyStatus status, ui64 dbBirthLsn)
+        TEvSyncGuidRecoveryDone(NKikimrProto::EReplyStatus status, ui64 dbBirthLsn, bool intactRestart)
             : Status(status)
             , DbBirthLsn(dbBirthLsn)
+            , IntactRestart(intactRestart)
+        {}
+    };
+
+    struct TEvPeerSyncedForGeneration : TEventLocal<TEvPeerSyncedForGeneration, TEvBlobStorage::EvPeerSyncedForGeneration> {
+        TVDiskID Peer;
+
+        explicit TEvPeerSyncedForGeneration(TVDiskID peer)
+            : Peer(peer)
         {}
     };
 
@@ -45,8 +55,11 @@ namespace NKikimr {
             ESyncStatus LastSyncStatus = TSyncStatusVal::Unknown;
             TSyncState SyncState = {};
             TInstant SchTime = {};
+            TMonotonic SchTimeMonotonic = {};
             TInstant LastTry = {};
             TInstant LastGood = {};
+            // Local to this Skeleton lifetime. A restart must collect fresh evidence.
+            std::optional<ui32> ReportedGeneration;
 
             TPeerSyncState();
             void Serialize(IOutputStream &s) const;
@@ -69,6 +82,9 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////
         struct TPeerGuidInfo {
             NKikimrBlobStorage::TSyncGuidInfo Info;
+            // load the Final GUID from the recovery log at startup
+            // update it when queuing a peer GUID commit on a writable VDisk
+            ui64 FinalGuidForReply = 0;
 
             void Serialize(NKikimrVDiskData::TSyncerVDiskEntry &pb) const;
             void Parse(const NKikimrVDiskData::TSyncerVDiskEntry &pb);
@@ -184,9 +200,9 @@ namespace NKikimr {
         void ApplyChanges(
             const TVDiskID& vDiskId,
             const NSyncer::TPeerSyncState& peerSyncState,
+            TInstant now,
+            TMonotonic monotonicNow,
             TDuration syncTimeInterval);
-
-        void RecoverLocally(const TVDiskIdShort &vdisk, const TSyncState &syncState);
     };
 
     using TSyncNeighborsPtr = TIntrusivePtr<TSyncNeighbors>;
@@ -231,9 +247,7 @@ namespace NKikimr {
                     TContiguousSpan entryPoint);
 
 
-        // we call this func during local recovery to apply last changes from recovery log
-        // FIXME: looks like we MUST NOT call this function!!!!!!!!!!!!!!!!!!!!!!!!
-        void PutFromRecoveryLog(const TVDiskIdShort &vdisk, const TSyncState &syncState);
+        void PutFromRecoveryLog(const TVDiskIdShort& vdisk, const TSyncState& syncState, bool afterEntryPoint);
         TString Serialize(const TBlobStorageGroupInfo *info) const;
         void Serialize(TSyncerDataSerializer &s, const TBlobStorageGroupInfo *info) const;
         bool CheckCompatibility(TString& errorReason);

@@ -5,6 +5,8 @@
 #include <ydb/library/wasm/api/compartment.h>
 #include <ydb/library/wasm/engine/builtins.h>
 
+#include <WAVM/IR/Operators.h>
+#include <WAVM/Inline/Serialization.h>
 #include <contrib/restricted/wavm_llvm16/Lib/Runtime/RuntimePrivate.h>
 #include <library/cpp/resource/resource.h>
 #include <library/cpp/yt/assert/assert.h>
@@ -16,6 +18,7 @@
 #include <library/cpp/yt/misc/tls.h>
 #include <library/cpp/yt/string/format.h>
 #include <util/datetime/base.h>
+#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/scope.h>
 #include <util/system/event.h>
@@ -356,6 +359,53 @@ auto SaveAndRestoreCompartment(IWebAssemblyCompartment* compartment, const TFunc
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// WAVM's Intrinsics::instantiateModule compiles its thunks on every call.
+// Build the function-only equivalent once, before publishing a generation.
+// Only the instance and its imported addresses need binding per compartment.
+struct TNativeHostModule::TImpl {
+    explicit TImpl(std::span<const TNativeHostFunction> exports) {
+        IR::Module ir(IR::FeatureLevel::wavm);
+        ir.featureSpec.nonWASMFunctionTypes = true;
+        THashSet<TString> names;
+        for (const auto& fn : exports) {
+            THROW_ERROR_EXCEPTION_IF(!fn.Address || fn.Name.empty() || fn.Name.find('\0') != TString::npos || !names.insert(fn.Name).second,
+                "Invalid native host export %v", fn.Name);
+            const auto signature = GetTypeId(true, fn.Result, TRange(fn.Params));
+            const IR::FunctionType intrinsic(IR::FunctionType::Encoding{ std::bit_cast<Uptr>(signature) });
+            const Uptr index = Bindings.size();
+            Bindings.emplace_back(fn.Address);
+            ir.functions.imports.push_back({ { ir.types.size() }, "", std::string(fn.Name) });
+            ir.imports.push_back({ IR::ExternKind::function, index });
+            ir.types.push_back(intrinsic);
+
+            Serialization::ArrayOutputStream code;
+            IR::OperatorEncoderStream encoder(code);
+            for (Uptr param = 0; param < intrinsic.params().size(); ++param) {
+                encoder.local_get({ param });
+            }
+            encoder.call({ index });
+            encoder.end();
+            ir.functions.defs.push_back({ { ir.types.size() }, {}, code.getBytes(), {}, {} });
+            ir.types.emplace_back(intrinsic.results(), intrinsic.params(), IR::CallingConvention::wasm);
+            // The function index space puts all imports before all definitions.
+            ir.exports.push_back({ std::string(fn.Name), IR::ExternKind::function, exports.size() + index });
+        }
+        Compiled = Runtime::compileModule(ir);
+    }
+
+    Runtime::ModuleConstRef Compiled;
+    std::vector<Runtime::FunctionImportBinding> Bindings;
+};
+
+TNativeHostModule::TNativeHostModule(TString name, std::span<const TNativeHostFunction> exports, std::shared_ptr<TDynamicLibrary> library)
+    : Name(std::move(name))
+    , Library_(std::move(library))
+    , Impl_(std::make_unique<TImpl>(exports))
+{
+}
+
+TNativeHostModule::~TNativeHostModule() = default;
+
 class TWebAssemblyCompartment: public IWebAssemblyCompartment {
 public:
     TWebAssemblyCompartment() = default;
@@ -393,7 +443,8 @@ public:
         InstantiateModule(wavmModule, linkResult, name);
     }
 
-    void AddPrecompiledModule(const TModuleBytecode& bytecode, TStringBuf name = "") override {
+    void AddPrecompiledModule(
+        const TModuleBytecode& bytecode, TStringBuf name = "", std::span<const TNativeHostModulePtr> nativeModules = {}) override {
         if (!bytecode.ObjectCode) {
             THROW_ERROR_EXCEPTION("Precompiled module object code is required");
         }
@@ -437,7 +488,7 @@ public:
         } else {
             wavmModule = Runtime::loadPrecompiledModule(irModule, objectCode);
         }
-        auto linkResult = LinkModule(wavmModule->ir);
+        auto linkResult = LinkModule(wavmModule->ir, nativeModules);
         InstantiateModule(wavmModule, linkResult, name);
     }
 
@@ -524,6 +575,11 @@ public:
             }
         }
         return nullptr;
+    }
+
+    void* GetFunctionInLastModule(const std::string& name) override {
+        auto* object = Runtime::getInstanceExport(Instances_.back(), name);
+        return object && object->kind == Runtime::ObjectKind::function ? Runtime::asFunction(object) : nullptr;
     }
 
     void* GetFunctionInSameModule(void* exportedFunction, const std::string& name) override {
@@ -712,7 +768,7 @@ public:
     }
 
     // This function is only declared here, because TLinker has not yet been defined.
-    Runtime::LinkResult LinkModule(const IR::Module& irModule);
+    Runtime::LinkResult LinkModule(const IR::Module& irModule, std::span<const TNativeHostModulePtr> nativeModules = {});
 
 private:
     friend class TLinker;
@@ -732,6 +788,30 @@ private:
     Runtime::GCPointer<Runtime::Instance> IntrinsicsInstance_;
     Runtime::GCPointer<Runtime::Instance> RuntimeLibraryInstance_;
     TCompactVector<Runtime::GCPointer<Runtime::Instance>, 5> Instances_;
+
+    // Never put these in Instances_: ordinary exports, GOT and the fallback
+    // resolver must not see a different guest's native imports.
+    struct TNativeInstance {
+        TNativeHostModulePtr Module;
+        Uptr Id;
+    };
+
+    THashMap<TString, TNativeInstance> NativeInstances_;
+
+    Runtime::Instance* GetNativeInstance(const TNativeHostModulePtr& module) {
+        if (auto* existing = NativeInstances_.FindPtr(module->Name)) {
+            THROW_ERROR_EXCEPTION_IF(existing->Module != module, "Conflicting native host generations for %v", module->Name);
+            return *Compartment_->instances.get(existing->Id);
+        }
+
+        const auto& impl = *module->Impl_;
+        auto bindings = impl.Bindings;
+        auto* instance =
+            Runtime::instantiateModuleInternal(Compartment_, impl.Compiled, std::move(bindings), {}, {}, {}, {}, {}, std::string(module->Name));
+        THROW_ERROR_EXCEPTION_IF(!instance, "Failed to instantiate native host module %v", module->Name);
+        NativeInstances_.emplace(module->Name, TNativeInstance{ module, instance->id });
+        return instance;
+    }
 
     TCompactVector<Runtime::ModuleRef, TypicalModuleCount> Modules_;
 
@@ -755,15 +835,50 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// Decode WAVM IR, where immediates have varying widths. A direct call has
+// FunctionImm, while producing a first-class reference uses FunctionRefImm.
+struct TFunctionReferenceVisitor {
+    using Result = std::optional<Uptr>;
+
+    static Result Visit(const IR::FunctionRefImm& imm) {
+        return imm.functionIndex;
+    }
+
+    static Result Visit(const auto&) {
+        return std::nullopt;
+    }
+
+#define VISIT_REFERENCE(opcode, name, ...) \
+    static Result name(const auto& imm) {  \
+        return Visit(imm);                 \
+    }
+    WAVM_ENUM_OPERATORS(VISIT_REFERENCE)
+#undef VISIT_REFERENCE
+};
+
 class TLinker: public Runtime::Resolver {
 public:
-    TLinker(TWebAssemblyCompartment* compartment, const IR::Module* incomingModule)
+    TLinker(TWebAssemblyCompartment* compartment, const IR::Module* incomingModule, std::span<const TNativeHostModulePtr> nativeModules)
         : Compartment_(compartment)
         , IncomingModule_(incomingModule)
     {
+        for (const auto& module : nativeModules) {
+            THROW_ERROR_EXCEPTION_IF(!module || module->Name.empty(), "Invalid native host module");
+            NativeImports_.emplace(std::string(module->Name), compartment->GetNativeInstance(module));
+        }
+        if (!NativeImports_.empty()) {
+            ValidateNativeImports(*incomingModule);
+        }
     }
 
     bool resolve(const std::string& moduleName, const std::string& objectName, IR::ExternType type, Runtime::Object*& outObject) override {
+        if (const auto* instance = NativeImports_.FindPtr(moduleName)) {
+            // A missing or mistyped native symbol must not fall through to
+            // an unrelated WASM export with the same name.
+            outObject = Runtime::getInstanceExport(*instance, objectName);
+            return outObject && Runtime::isA(outObject, type);
+        }
+
         if (auto result = ResolveMemoryLayoutGlobals(moduleName, objectName, type); result.has_value()) {
             outObject = *result;
             return true;
@@ -818,8 +933,59 @@ public:
     }
 
 private:
+    THashMap<std::string, Runtime::Instance*> NativeImports_;
     TWebAssemblyCompartment* const Compartment_;
     const IR::Module* const IncomingModule_;
+
+    void ValidateNativeImports(const IR::Module& module) const {
+        // Guests share the function table. Keep native imports callable only
+        // by direct calls so no table, global or guest code can publish a reference.
+        const auto check = [&](Uptr index, bool exported = false) {
+            if (index >= module.functions.imports.size()) {
+                return;
+            }
+            const auto& fn = module.functions.imports[index];
+            if (NativeImports_.contains(fn.moduleName)) {
+                if (exported) {
+                    THROW_ERROR_EXCEPTION("Cannot re-export native import %v.%v", fn.moduleName, fn.exportName);
+                }
+                THROW_ERROR_EXCEPTION("Cannot take a reference to native import %v.%v", fn.moduleName, fn.exportName);
+            }
+        };
+        for (const auto& item : module.exports) {
+            if (item.kind == IR::ExternKind::function) {
+                check(item.index, true);
+            }
+        }
+        for (const auto& global : module.globals.defs) {
+            if (global.initializer.type == IR::InitializerExpression::Type::ref_func) {
+                check(global.initializer.ref);
+            }
+        }
+        for (const auto& segment : module.elemSegments) {
+            const auto& contents = *segment.contents;
+            if (contents.encoding == IR::ElemSegment::Encoding::expr) {
+                for (const auto& elem : contents.elemExprs) {
+                    if (elem.type == IR::ElemExpr::Type::ref_func) {
+                        check(elem.index);
+                    }
+                }
+            } else if (contents.externKind == IR::ExternKind::function) {
+                for (const auto index : contents.elemIndices) {
+                    check(index);
+                }
+            }
+        }
+        TFunctionReferenceVisitor visitor;
+        for (const auto& function : module.functions.defs) {
+            IR::OperatorDecoderStream ops(function.code);
+            while (ops) {
+                if (const auto index = ops.decodeOp(visitor)) {
+                    check(*index);
+                }
+            }
+        }
+    }
 
     std::optional<Runtime::Object*> ResolveMemoryLayoutGlobals(
         const std::string& /*moduleName*/, const std::string& objectName, IR::ExternType type)
@@ -1099,7 +1265,7 @@ void EnsureFunctionDebugNamesFromExports(IR::Module& irModule)
     }
 }
 
-Runtime::LinkResult TWebAssemblyCompartment::LinkModule(const IR::Module& irModule)
+Runtime::LinkResult TWebAssemblyCompartment::LinkModule(const IR::Module& irModule, std::span<const TNativeHostModulePtr> nativeModules)
 {
     Uptr requiredSize = MemoryLayoutData_.TableBases.back();
     for (const auto& tableImport : irModule.tables.imports) {
@@ -1117,7 +1283,7 @@ Runtime::LinkResult TWebAssemblyCompartment::LinkModule(const IR::Module& irModu
     }
     EnsureGlobalOffsetTableCapacity(GetGlobalOffsetTable(), requiredSize);
 
-    auto linker = TLinker(this, &irModule);
+    auto linker = TLinker(this, &irModule, nativeModules);
     // Invalidate slots before resolving imports: this incoming module may both
     // overwrite an old slot and import the function that used to occupy it.
     // Fallback allocations are above the active segments reserved above.
@@ -1344,8 +1510,11 @@ void TWebAssemblyCompartment::Clone(const TWebAssemblyCompartment& source, TWebA
 
     // Without a runtime library, user modules start at index 1 (index 0 is intrinsics).
     const int startIndex = source.RuntimeLibraryInstance_ ? 2 : 1;
-    for (int index = startIndex; index < std::ssize(destination->Compartment_->instances); ++index) {
-        destination->Instances_.push_back(*destination->Compartment_->instances.get(index));
+    destination->NativeInstances_ = source.NativeInstances_;
+    for (const auto& instance : source.Instances_) {
+        if (instance->id >= static_cast<Uptr>(startIndex)) {
+            destination->Instances_.push_back(*destination->Compartment_->instances.get(instance->id));
+        }
     }
 
     destination->MemoryLayoutData_.LinearMemory = *destination->Compartment_->memories.get(0);

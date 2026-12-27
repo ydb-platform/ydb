@@ -4,7 +4,6 @@
 #include "root_cause.h"
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_state.h>
 
 #include <bit>
 
@@ -20,17 +19,16 @@ namespace NKikimr {
 
 namespace NVPatch {
 
-bool HasMirror3dcQuorum(const TBlobStorageGroupInfo& info, ui32 successfulSubgroupMask) {
-    Y_ABORT_UNLESS(info.Type.GetErasure() == TErasureType::ErasureMirror3dc);
+bool HasQuorum(const TBlobStorageGroupInfo& info, ui32 blobHash, ui32 successfulSubgroupMask) {
     const auto successful = TBlobStorageGroupInfo::TSubgroupVDisks::CreateFromMask(
         &info.GetTopology(), successfulSubgroupMask);
-    return info.GetQuorumChecker().CheckQuorumForSubgroup(successful);
+    return info.CheckQuorumForSubgroup(blobHash, successful);
 }
 
-ui32 SelectMirror3dcQuorum(const TBlobStorageGroupInfo& info, ui32 availableSubgroupMask) {
+ui32 SelectMirror3dcQuorum(const TBlobStorageGroupInfo& info, ui32 blobHash, ui32 availableSubgroupMask) {
     for (ui32 diskCount = 3; diskCount <= 4; ++diskCount) {
         for (ui32 candidate = availableSubgroupMask; candidate; candidate = (candidate - 1) & availableSubgroupMask) {
-            if (static_cast<ui32>(std::popcount(candidate)) == diskCount && HasMirror3dcQuorum(info, candidate)) {
+            if (static_cast<ui32>(std::popcount(candidate)) == diskCount && HasQuorum(info, blobHash, candidate)) {
                 return candidate;
             }
         }
@@ -145,7 +143,7 @@ public:
 
     void ScheduleWakeUp(TInstant startTime, EWakeUpTag tag) {
         TDuration duration = TActivationContext::Now() - startTime;
-        Schedule(duration, new TEvents::TEvWakeup(tag));
+        Schedule(duration, NActors::NewEvent<TEvents::TEvWakeup>(tag));
     }
 
     void ScheduleWakeUp(EWakeUpTag tag) {
@@ -180,7 +178,7 @@ public:
             {"Status", status},
             {"ErrorReason", ErrorReason});
 
-        std::unique_ptr<TEvBlobStorage::TEvPatchResult> result = std::make_unique<TEvBlobStorage::TEvPatchResult>(status, PatchedId,
+        std::unique_ptr<TEvBlobStorage::TEvPatchResult> result = NActors::MakeEventUnique<TEvBlobStorage::TEvPatchResult>(status, PatchedId,
                 StatusFlags, Info->GroupID, ApproximateFreeSpaceShare);
         result->ErrorReason = ErrorReason;
         result->Orbit = std::move(Orbit);
@@ -192,7 +190,7 @@ public:
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartPatch;
         TEvBlobStorage::TEvPatch *patch;
-        std::unique_ptr<IEventBase> ev(patch = new TEvBlobStorage::TEvPatch(OriginalGroupId.GetRawId(), OriginalId, PatchedId,
+        std::unique_ptr<IEventBase> ev(patch = NActors::NewEvent<TEvBlobStorage::TEvPatch>(OriginalGroupId.GetRawId(), OriginalId, PatchedId,
                 MaskForCookieBruteForcing, std::move(Diffs), DiffCount, Deadline));
         patch->RestartCounter = counter;
         patch->Orbit = std::move(Orbit);
@@ -244,7 +242,7 @@ public:
         Buffer = result->Responses[0].Buffer.ConvertToString();
         ApplyDiffs();
 
-        std::unique_ptr<TEvBlobStorage::TEvPut> put = std::make_unique<TEvBlobStorage::TEvPut>(
+        std::unique_ptr<TEvBlobStorage::TEvPut> put = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(
                 TEvBlobStorage::TEvPut::TParameters{
                     .BlobId = PatchedId,
                     .Buffer = TRope(Buffer),
@@ -309,16 +307,19 @@ public:
             {"Status", record.GetStatus()},
             {"ErrorReason", record.GetErrorReason()},
             {"VDiskId", VDiskIDFromVDiskID(record.GetVDiskID())});
-        PullOutStatusFlagsAndFressSpace(record);
         Orbit = std::move(result->Orbit);
 
         ui64 expectedCookie = ((ui64)OriginalId.Hash() << 32) | PatchedId.Hash();
         bool incorrectCookie = ev->Cookie != expectedCookie;
-        Y_ABORT_UNLESS(record.HasStatus());
-        bool fail = incorrectCookie
+        if (!incorrectCookie && record.HasStatus()) {
+            PullOutStatusFlagsAndFressSpace(record);
+        }
+        bool fail = incorrectCookie || !record.HasStatus()
             || record.GetStatus() != NKikimrProto::OK;
         if (fail) {
-            if (incorrectCookie) {
+            if (!record.HasStatus()) {
+                ErrorReason = "Missing TEvVMovedPatchResult status";
+            } else if (incorrectCookie) {
                 ErrorReason = "Couldn't put the patched blob; Received TEvVMovedPatchResult with wrong cookie";
             } else {
                 TString subErrorReason;
@@ -341,6 +342,19 @@ public:
     }
 
     void Handle(TEvBlobStorage::TEvVPatchFoundParts::TPtr &ev) {
+        const auto& record = ev->Get()->Record;
+        const auto cookie = record.GetCookie();
+        if (!record.HasCookie() || cookie >= VDisks.size() || cookie != ev->Cookie || !record.HasStatus() ||
+                IsContinuedVPatch || ReceivedResponseFlags[cookie] ||
+                AnyOf(record.GetOriginalParts(), [&](ui32 part) { return !part || part > Info->Type.TotalPartCount(); })) {
+            ErrorReason = "Invalid TEvVPatchFoundParts";
+            if (!IsContinuedVPatch) {
+                StopVPatch();
+            }
+            return StartFallback();
+        }
+        const ui8 subgroupIdx = cookie;
+        ReceivedResponseFlags[subgroupIdx] = true;
         ReceivedFoundParts++;
 
         if (Info->Type.ErasureFamily() != TErasureType::ErasureMirror) {
@@ -349,21 +363,12 @@ public:
             }
         }
 
-        NKikimrBlobStorage::TEvVPatchFoundParts &record = ev->Get()->Record;
-
-        Y_ABORT_UNLESS(record.HasCookie());
-        ui8 subgroupIdx = record.GetCookie();
-
-        Y_ABORT_UNLESS(record.HasStatus());
         NKikimrProto::EReplyStatus status = record.GetStatus();
 
         TString errorReason;
         if (record.HasErrorReason()) {
             errorReason = record.GetErrorReason();
         }
-
-        bool wasReceived = std::exchange(ReceivedResponseFlags[subgroupIdx], true);
-        Y_ABORT_UNLESS(!wasReceived);
 
         if (status == NKikimrProto::ERROR) {
             ErrorResponses++;
@@ -408,13 +413,22 @@ public:
     void Handle(TEvBlobStorage::TEvVPatchResult::TPtr &ev) {
         NKikimrBlobStorage::TEvVPatchResult &record = ev->Get()->Record;
 
-        Y_ABORT_UNLESS(record.HasCookie());
-        ui8 subgroupIdx = record.GetCookie();
+        const auto cookie = record.GetCookie();
+        if (!record.HasCookie() || cookie >= VDisks.size() || cookie != ev->Cookie) {
+            ErrorReason = "Invalid TEvVPatchResult cookie";
+            return StartFallback();
+        }
+        const ui8 subgroupIdx = cookie;
         if (ForceStopFlags[subgroupIdx]) {
             return; // ignore force stop response
         }
+        if (!record.HasStatus() || !IsContinuedVPatch || ReceivedResponseFlags[subgroupIdx] ||
+                EmptyResponseFlags[subgroupIdx] || ErrorResponseFlags[subgroupIdx]) {
+            ErrorReason = "Invalid TEvVPatchResult";
+            return StartFallback();
+        }
+        ReceivedResponseFlags[subgroupIdx] = true;
         ReceivedResults++;
-
 
         if (Info->Type.ErasureFamily() != TErasureType::ErasureMirror) {
             if (ReceivedResults == SentVPatchDiff / 2 + SentVPatchDiff % 2) {
@@ -423,7 +437,6 @@ public:
         }
 
         PullOutStatusFlagsAndFressSpace(record);
-        Y_ABORT_UNLESS(record.HasStatus());
         NKikimrProto::EReplyStatus status = record.GetStatus();
         TString errorReason;
         if (record.HasErrorReason()) {
@@ -438,9 +451,6 @@ public:
             {"ReceivedResults", static_cast<TString>(TStringBuilder() << ReceivedResults << '/' << Info->Type.TotalPartCount())},
             {"ErrorReason", errorReason});
 
-        bool wasReceived = std::exchange(ReceivedResponseFlags[subgroupIdx], true);
-        Y_ABORT_UNLESS(!wasReceived);
-
         if (status != NKikimrProto::OK) {
             YDB_LOG_PATCH_LOG(PRI_DEBUG, "Start Fallback strategy from handling VPatchResult",
                 {"marker", "BPPA24"},
@@ -449,53 +459,28 @@ public:
             return;
         }
 
-        bool hasQuorum;
-        if (Info->Type.GetErasure() == TErasureType::ErasureMirror3dc) {
-            Y_ABORT_UNLESS(subgroupIdx < 32);
-            SuccessfulVPatchResultsMask |= ui32{1} << subgroupIdx;
-            hasQuorum = NVPatch::HasMirror3dcQuorum(*Info, SuccessfulVPatchResultsMask);
-        } else {
-            hasQuorum = ReceivedResults == Info->Type.TotalPartCount();
-        }
-        if (hasQuorum) {
+        Y_ABORT_UNLESS(subgroupIdx < 32);
+        SuccessfulVPatchResultsMask |= ui32{1} << subgroupIdx;
+        if (NVPatch::HasQuorum(*Info, PatchedId.Hash(), SuccessfulVPatchResultsMask)) {
             YDB_LOG_PATCH_LOG(PRI_DEBUG, "Got successful quorum, make own success response",
                 {"marker", "BPPA25"});
             ReplyAndDie(NKikimrProto::OK);
         }
     }
 
-    bool VerifyPartPlacementForMirror3dc() const {
-        ui32 subgroupMask = 0;
-        for (const TPartPlacement& placement : FoundParts) {
-            Y_ABORT_UNLESS(placement.VDiskIdxInSubgroup < 32);
-            subgroupMask |= ui32{1} << placement.VDiskIdxInSubgroup;
-        }
-        const bool hasQuorum = NVPatch::HasMirror3dcQuorum(*Info, subgroupMask);
-        YDB_LOG_PATCH_LOG(PRI_DEBUG, "VerifyPartPlacement {mirror-3-dc}",
-            {"marker", "BPPA00"},
-            {"SubgroupMask", subgroupMask},
-            {"HasQuorum", hasQuorum});
-        return hasQuorum;
-    }
-
     bool VerifyPartPlacement() const {
-        if (Info->Type.GetErasure() == TErasureType::ErasureMirror3dc) {
-            return VerifyPartPlacementForMirror3dc();
-        } else {
-            TSubgroupPartLayout layout;
-            for (auto &placement : FoundParts) {
-                YDB_LOG_PATCH_LOG(PRI_TRACE, "Get part",
-                    {"marker", "BPPA31"},
-                    {"SubgroupIdx", (ui32)placement.VDiskIdxInSubgroup},
-                    {"PartId", (ui32)placement.PartId});
-                layout.AddItem(placement.VDiskIdxInSubgroup, placement.PartId - 1, Info->Type);
-            }
-            YDB_LOG_PATCH_LOG(PRI_DEBUG, "VerifyPartPlacement",
-                {"marker", "BPPA21"},
-                {"EffectiveReplicas", layout.CountEffectiveReplicas(Info->Type)},
-                {"TotalPartount", Info->Type.TotalPartCount()});
-            return layout.CountEffectiveReplicas(Info->Type) == Info->Type.TotalPartCount();
+        TSubgroupPartLayout layout;
+        for (const auto& placement : FoundParts) {
+            YDB_LOG_PATCH_LOG(PRI_TRACE, "Get part",
+                {"marker", "BPPA31"},
+                {"SubgroupIdx", (ui32)placement.VDiskIdxInSubgroup},
+                {"PartId", (ui32)placement.PartId});
+            layout.AddItem(placement.VDiskIdxInSubgroup, placement.PartId - 1, Info->Type);
         }
+        const bool hasQuorum = TBlobStorageGroupInfo::GetGeometryBlobState(layout, {&Info->GetTopology()})
+            == TBlobStorageGroupInfo::EBS_FULL;
+        YDB_LOG_PATCH_LOG(PRI_DEBUG, "VerifyPartPlacement", {"marker", "BPPA21"}, {"HasQuorum", hasQuorum});
+        return hasQuorum;
     }
 
     void SendStopDiffs() {
@@ -692,10 +677,12 @@ public:
         YDB_LOG_PATCH_LOG(PRI_DEBUG, "Start Naive strategy",
             {"marker", "BPPA07"});
         Become(&TBlobStorageGroupPatchRequest::NaiveState);
-        auto get = std::make_unique<TEvBlobStorage::TEvGet>(OriginalId, 0, OriginalId.BlobSize(), Deadline,
+        auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(OriginalId, 0, OriginalId.BlobSize(), Deadline,
             NKikimrBlobStorage::AsyncRead);
         get->Orbit = std::move(Orbit);
-        if (OriginalGroupId == Info->GroupID) {
+        // the inline pile shares its id with the bridged group; its own part may lack the original blob while being synced,
+        // so the blob is read through the bridge proxy, the same way as DS proxies of other piles do
+        if (OriginalGroupId == Info->GroupID && !Info->IsInlinePileView()) {
             SendToProxy(std::move(get), PatchedId.Hash(), Span.GetTraceId());
         } else {
             get->IsProxySubrequest = true;
@@ -805,7 +792,7 @@ public:
             availableSubgroupMask |= ui32{1} << placement.VDiskIdxInSubgroup;
         }
 
-        const ui32 selectedSubgroupMask = NVPatch::SelectMirror3dcQuorum(*Info, availableSubgroupMask);
+        const ui32 selectedSubgroupMask = NVPatch::SelectMirror3dcQuorum(*Info, OriginalId.Hash(), availableSubgroupMask);
         ui32 pendingSubgroupMask = selectedSubgroupMask;
         for (const TPartPlacement& placement : FoundParts) {
             const ui32 bit = ui32{1} << placement.VDiskIdxInSubgroup;
@@ -934,7 +921,7 @@ public:
     void Bootstrap() override {
         YDB_LOG_PATCH_LOG(PRI_DEBUG, "Actor bootstrapped",
             {"marker", "BPPA01"});
-        Schedule(TDuration::MicroSeconds(60'000'000), new TEvents::TEvWakeup(NeverTag));
+        Schedule(TDuration::MicroSeconds(60'000'000), NActors::NewEvent<TEvents::TEvWakeup>(NeverTag));
 
         TLogoBlobID truePatchedBlobId = PatchedId;
         bool result = true;
@@ -960,10 +947,8 @@ public:
         Info->PickSubgroup(OriginalId.Hash(), &VDisks, nullptr);
         IsSecured = (Info->GetEncryptionMode() != TBlobStorageGroupInfo::EEM_NONE);
 
-        if (Info->Type.GetErasure() == TErasureType::ErasureMirror3dc) {
-            // Both VPatch and VMovedPatch require NORMAL; otherwise use ordinary Get/Put.
-            UseVPatch &= Info->GetMirror3dcState().State == NKikimrBlobStorage::TGroupState::NORMAL;
-        }
+        // A group with restricted realm participation uses ordinary Get/Put for patching.
+        UseVPatch &= Info->IsInNormalState();
 
         IsGoodPatchedBlobId = result;
         IsAllowedErasure = (Info->Type.ErasureFamily() == TErasureType::ErasureParityBlock

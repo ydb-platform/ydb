@@ -172,8 +172,13 @@ TConstrainedRichYPath<TValidator...>::TConstrainedRichYPath(TYPath path)
 
 template <class... TValidator>
 TConstrainedRichYPath<TValidator...>::TConstrainedRichYPath(TYPath path, const NYTree::IAttributeDictionary& attributes)
+    : TConstrainedRichYPath(std::move(path), attributes.Clone())
+{ }
+
+template <class... TValidator>
+TConstrainedRichYPath<TValidator...>::TConstrainedRichYPath(TYPath path, NYTree::IAttributeDictionaryPtr attributes)
     : Path_(std::move(path))
-    , Attributes_(attributes.Clone())
+    , Attributes_(std::move(attributes))
 {
     Validate();
 }
@@ -182,18 +187,15 @@ template <class... TValidator>
 TConstrainedRichYPath<TValidator...> TConstrainedRichYPath<TValidator...>::Parse(TStringBuf str)
 {
     auto [path, attributes] = ParseRichYPathImpl(str);
-    return TConstrainedRichYPath<TValidator...>(std::move(path), *attributes);
+    return TConstrainedRichYPath(std::move(path), std::move(attributes));
 }
 
 template <class... TValidator>
 TConstrainedRichYPath<TValidator...> TConstrainedRichYPath<TValidator...>::Normalize() const
 {
     auto [path, attributes] = ParseRichYPathImpl(Path_);
-    if (!attributes) {
-        attributes = NYTree::CreateEphemeralAttributes();
-    }
     attributes->MergeFrom(Attributes());
-    return TConstrainedRichYPath<TValidator...>(std::move(path), *attributes);
+    return TConstrainedRichYPath(std::move(path), std::move(attributes));
 }
 
 template <class... TValidator>

@@ -66,7 +66,7 @@ class TChangeSender: public TActor<TChangeSender> {
                 return Register(CreateAsyncIndexChangeSender(DataShard, sender.UserTableId, pathId));
             },
             [&](const TCdcStreamSender& cdcStream) {
-                return Register(CreateCdcStreamChangeSender(DataShard, pathId, cdcStream.Stream, cdcStream.ShardKeyRange));
+                return Register(CreateCdcStreamChangeSender(DataShard, pathId, cdcStream.ShardKeyRange));
             },
         }, sender.Params);
     }
@@ -287,8 +287,8 @@ public:
                 AddChangeSender(indexPathId, fullTableId, TAsyncIndexSender{});
             });
 
-            for (const auto& [streamPathId, stream] : tableInfo->CdcStreams) {
-                AddChangeSender(streamPathId, fullTableId, TCdcStreamSender{stream, tableInfo->Range});
+            for (const auto& [streamPathId, _] : tableInfo->CdcStreams) {
+                AddChangeSender(streamPathId, fullTableId, TCdcStreamSender{tableInfo->Range});
             }
         }
     }

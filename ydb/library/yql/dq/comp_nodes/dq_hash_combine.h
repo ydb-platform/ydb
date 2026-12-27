@@ -15,6 +15,7 @@ struct TComputationNodeFactoryContext;
 struct TDqHashCombineTestState {
     bool BypassActivated = false;
     bool FastFinalizeEnabled = false;
+    size_t NativeStringKeyCount = 0;
     size_t SpillingBucketsRead = 0;
     std::optional<double> InputRowMemoryUsageMultiplier;
 };

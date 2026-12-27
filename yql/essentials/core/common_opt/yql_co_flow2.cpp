@@ -33,7 +33,7 @@ bool AllowPullUpExtendOverEquiJoin(const TOptimizeContext& optCtx) {
 bool AllowPushdownStructSubsetFieldsOverAggregate(const TOptimizeContext& optCtx) {
     YQL_ENSURE(optCtx.Types);
     static const char OptName[] = "PushdownStructSubsetFieldsOverAggregate";
-    return IsOptimizerEnabled<OptName>(*optCtx.Types) && !IsOptimizerDisabled<OptName>(*optCtx.Types);
+    return !IsOptimizerDisabled<OptName>(*optCtx.Types);
 }
 
 THashSet<TStringBuf> GetAggregationInputKeys(const TCoAggregate& node) {

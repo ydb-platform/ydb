@@ -93,7 +93,7 @@ TWritePortionInfoWithBlobsResult BuildPortionWithoutIndexes(const ISnapshotSchem
 
     const NSplitter::TEntityGroups groups(NSplitter::TSplitSettings(), NBlobOperations::TGlobal::DefaultStorageId);
     std::vector<TSplittedBlob> blobs;
-    UNIT_ASSERT(slice.GroupBlobs(blobs, groups));
+    UNIT_ASSERT(slice.GroupBlobs(blobs, groups).IsSuccess());
 
     auto constructor = TWritePortionInfoWithBlobsConstructor::BuildByBlobs(std::move(blobs), {}, TInternalPathId::FromRawValue(1),
         schema->GetVersion(), schema->GetSnapshot(), TTestStoragesManager::GetInstance(), EPortionType::Written, schema->GetIndexInfo());

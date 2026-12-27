@@ -56,6 +56,7 @@ TRuntimeSettingsConfiguration::TRuntimeSettingsConfiguration()
         .Parser(MakeDatumValidationModeParser())
         .Serializer(MakeDatumValidationModeSerializer());
     REGISTER_RUNTIME_SETTING(TestHostSetting);
+    REGISTER_RUNTIME_SETTING(FixedSwitchBehavior);
     REGISTER_RUNTIME_SETTING(UdfProfileEnable);
     REGISTER_RUNTIME_SETTING(UdfProfileMinTimeUs);
     REGISTER_RUNTIME_SETTING(UdfProfileGraceCount);

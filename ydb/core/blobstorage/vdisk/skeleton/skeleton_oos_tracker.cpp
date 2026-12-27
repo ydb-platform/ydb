@@ -68,7 +68,7 @@ namespace NKikimr {
             Become(&TThis::AskFunc);
             SpaceObservationGeneration = VCtx->OutOfSpaceState.StartSpacePoll();
             ctx.Send(PDiskCtx->PDiskId,
-                    new NPDisk::TEvCheckSpace(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound));
+                    NActors::NewEvent<NPDisk::TEvCheckSpace>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound));
         }
 
         void Bootstrap(const TActorContext &ctx) {
@@ -114,7 +114,7 @@ namespace NKikimr {
             }
 
             Become(&TThis::WaitFunc);
-            ctx.Schedule(DskTrackerInterval, new TEvents::TEvWakeup());
+            ctx.Schedule(DskTrackerInterval, NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         void Handle(NMon::TEvHttpInfo::TPtr &ev, const TActorContext &ctx) {
@@ -194,7 +194,7 @@ namespace NKikimr {
                 }
             }
 
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::DskSpaceTrackerId));
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::DskSpaceTrackerId));
         }
 
         void HandlePoison(TEvents::TEvPoisonPill::TPtr &ev, const TActorContext &ctx) {

@@ -41,7 +41,7 @@ TString ParseUnversionedValue(TUnversionedValue value)
     TString result;
 
     TStringOutput out(result);
-    TYsonWriter writer(&out, EYsonFormat::Text, EYsonType::Node);
+    TBufferedYsonWriter writer(&out, EYsonFormat::Text, EYsonType::Node);
     UnversionedValueToYson(value, &writer);
     writer.Flush();
 

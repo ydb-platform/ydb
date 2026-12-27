@@ -35,6 +35,11 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
             std::atomic<ui8> SnapshotIdx = 0;      // protected by mutex
     };
 
+    struct TMemoryDemandLeaf {
+        std::atomic<ui64> MemoryDemand = 0;
+        std::atomic<ui64> PendingOptionalDemand = 0;
+    };
+
     struct TTreeElement : public virtual NHdrf::TTreeElementBase<ETreeType::DYNAMIC> {
         std::atomic<ui64> CpuUsage = 0;
         std::atomic<ui64> CpuMaxDemand = 0;
@@ -48,7 +53,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         std::atomic<ui64> ReadBurstUsage = 0;
 
         std::atomic<ui64> MemoryUsage = 0;
-        std::atomic<ui64> MemoryDemand = 0;
+        std::atomic<ui64> MemoryFairShare = Infinity();
 
         // TODO: implement Read resource - for now it's only per datashard.
 
@@ -59,10 +64,10 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         virtual NSnapshot::TTreeElement* TakeSnapshot() = 0;
     };
 
-    class TQuery : public TTreeElement, public NHdrf::TQuery<ETreeType::DYNAMIC>, public TSnapshotSwitch<NSnapshot::TQueryPtr>, public std::enable_shared_from_this<TQuery> {
+    class TQuery : public TTreeElement, public TMemoryDemandLeaf, public NHdrf::TQuery<ETreeType::DYNAMIC>, public TSnapshotSwitch<NSnapshot::TQueryPtr>, public std::enable_shared_from_this<TQuery> {
     public:
         // TODO: pass delay params directly to actors from table_service_config
-        TQuery(const TQueryId& id, const TDelayParams* delayParams, bool initializeCpuDemand);
+        TQuery(const TQueryId& id, const TDelayParams* delayParams, bool initializeCpuDemand, bool readOnly = false);
 
         NSnapshot::TQuery* TakeSnapshot() override;
 
@@ -70,12 +75,21 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
 
         // Gives the new query the fair-share of its pool right away - not to wait for its first snapshot.
         // The initial snapshot is not attached to the snapshot tree, so it has no parent.
-        void InitSnapshot(const NSnapshot::TPool& pool);
+        void CreateSnapshot(const NSnapshot::TPool& pool);
 
         TFullPoolId GetFullPoolId() const;
 
         TSchedulableTaskList::iterator AddTask(const TSchedulableTaskPtr& task);
         ui32 ResumeTasks(ui32 count);
+        void ResumeAfterCpuRelease();
+
+        bool IsClosing() const {
+            return Closing;
+        }
+
+        void MarkClosing() {
+            Closing = true;
+        }
 
     public:
         std::atomic<ui64> CurrentTasksTime = 0; // sum of average execution time for all active tasks
@@ -88,6 +102,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         ui64 TakeCpuMaxDemand();
 
         bool InitializeCpuDemand; // consumed by the first full or detached snapshot
+        const bool ReadOnly;
+        std::atomic<bool> Closing = false;
 
         // used to calculate adjusted satisfaction and actual demand between snapshots
         ui64 PrevCpuBurstUsage = 0;
@@ -108,6 +124,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         NStatic::TPoolPtr GetStaticPool() const;
         TStaticAttributes GetConfiguredAttributes() const;
 
+        std::atomic<size_t> NextWakeChild = 0; // starting offset, shared across snapshots
+
         void CollectDelay(ui64 microseconds) const {
             if (Counters) {
                 Counters->Delay->Collect(microseconds);
@@ -116,10 +134,11 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
 
     protected:
         virtual NSnapshot::TPool* CreateSnapshot(const NStatic::TPoolPtr& pool);
+
     };
 
     // The memory of the default pool is accounted, but not limited by the pool itself
-    class TDefaultPool : public TPool {
+    class TDefaultPool : public TPool, public TMemoryDemandLeaf {
     public:
         TDefaultPool(const TPoolId& id, const NMonitoring::TDynamicCounterPtr& counters);
 
@@ -148,13 +167,20 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
             return std::atomic_load(&StaticTree);
         }
 
+        double GetMandatoryMemoryReservePercent() const {
+            return MandatoryMemoryReservePercent;
+        }
+
         void SetStaticTree(NStatic::TRootPtr tree) {
+            MemoryFairShare = Min<ui64>(tree->TotalMemoryLimit, tree->GetMemoryLimit());
+            MandatoryMemoryReservePercent = tree->MandatoryMemoryReservePercent;
             std::atomic_store(&StaticTree, std::move(tree));
         }
 
     private:
         const TTimeProviderPtr TimeProvider;
         NStatic::TRootPtr StaticTree = std::make_shared<const NStatic::TRoot>();
+        std::atomic<double> MandatoryMemoryReservePercent = 0.0;
         struct {
             NMonitoring::TDynamicCounters::TCounterPtr TotalCpuLimit;
             NMonitoring::TDynamicCounters::TCounterPtr TotalMemoryLimit;

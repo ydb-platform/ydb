@@ -2,6 +2,9 @@
 
 #include <ydb/core/blobstorage/base/blobstorage_database_space_events.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
+
+#include <util/generic/algorithm.h>
 
 namespace NKikimr {
 
@@ -359,7 +362,17 @@ Y_UNIT_TEST_SUITE(DataShardDiskQuotas) {
         };
 
         auto upsert = [&](int key) {
-            return KqpSimpleExec(runtime, Sprintf("UPSERT INTO `/Root/table` (key, value) VALUES (%d, %d);", key, key));
+            const auto query = Sprintf("UPSERT INTO `/Root/table` (key, value) VALUES (%d, %d);", key, key);
+            const auto response = AwaitResponse(runtime, KqpSimpleSend(runtime, query));
+            const auto& result = response.operation();
+            if (result.status() == Ydb::StatusIds::UNAVAILABLE) {
+                const auto issue = FindIf(result.issues(), [](const auto& item) {
+                    return item.issue_code() == static_cast<ui32>(NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
+                });
+                UNIT_ASSERT_C(issue != result.issues().end(), result.ShortDebugString());
+                UNIT_ASSERT_STRING_CONTAINS(issue->message(), "Disk space exhausted.");
+            }
+            return FormatResult(response);
         };
 
         auto waitUpsertResult = [&](int key, const TString& expected) {

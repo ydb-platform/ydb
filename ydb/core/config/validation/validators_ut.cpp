@@ -461,6 +461,61 @@ Y_UNIT_TEST_SUITE(StateStorageConfigValidation) {
         UNIT_ASSERT(res.empty());
     }
 
+    Y_UNIT_TEST(RejectNestedRingIndexPolicyBeforeBootstrapAndAllowItsRemoval) {
+        NKikimrConfig::TAppConfig app;
+        app.MutableSelfManagementConfig()->SetEnabled(true);
+        auto* domains = app.MutableDomainsConfig();
+        auto* legacy = domains->AddStateStorage();
+        auto* explicitBoard = domains->MutableExplicitStateStorageBoardConfig();
+        for (auto* config : {legacy, explicitBoard}) {
+            FillRing(config == legacy ? config->MutableRing() : config->AddRingGroups());
+            auto valid = *config;
+            auto* group = config->HasRing() ? config->MutableRing() : config->MutableRingGroups(0);
+            group->MutableRing(0)->SetUseRingIndexForNodeSelection(true);
+
+            std::vector<TString> errors;
+            UNIT_ASSERT_EQUAL(ValidateStateStorageConfig(app, errors), EValidationResult::Error);
+            UNIT_ASSERT_STRING_CONTAINS(errors.at(0), "must be set on the ring group");
+            UNIT_ASSERT(!ValidateStateStorageConfig("Board", valid, *config).empty());
+            UNIT_ASSERT(ValidateStateStorageConfig("Board", *config, valid).empty());
+            config->Swap(&valid);
+        }
+    }
+
+    Y_UNIT_TEST(BootstrapLayoutAcceptsPersistedRingIndexMigration) {
+        NKikimrConfig::TStateStorageConfig config;
+        auto* group = config.AddRingGroups();
+        FillRing(group, 3, 3);
+        group->SetUseRingIndexForNodeSelection(true);
+        group->MutableRing(0)->SetIsDisabled(true);
+        UNIT_ASSERT(ValidateStateStorageConfigLayout("SchemeBoard", config).empty());
+        group->SetNToSelect(4);
+        UNIT_ASSERT_STRING_CONTAINS(ValidateStateStorageConfigLayout("SchemeBoard", config), "SchemeBoard RingGroups[0].NToSelect");
+        group->SetNToSelect(3);
+        group->SetWriteOnly(true);
+        UNIT_ASSERT_STRING_CONTAINS(ValidateStateStorageConfigLayout("SchemeBoard", config), "WriteOnly");
+    }
+
+    Y_UNIT_TEST(RingIndexSelectionRequiresNewGroup) {
+        NKikimrConfig::TStateStorageConfig current;
+        FillRing(current.MutableRing());
+        auto changed = current;
+        changed.MutableRing()->SetUseRingIndexForNodeSelection(true);
+        UNIT_ASSERT(!ValidateStateStorageConfig("SchemeBoard", current, changed).empty());
+
+        current.ClearRing();
+        FillRing(current.AddRingGroups());
+        auto* other = current.AddRingGroups();
+        FillRing(other);
+        other->SetRingGroupActorIdOffset(32);
+        changed = current;
+        changed.MutableRingGroups(1)->SetUseRingIndexForNodeSelection(true);
+        for (bool reassign : {false, true}) {
+            UNIT_ASSERT(ValidateStateStorageConfig("SchemeBoard", current, current, reassign).empty());
+            UNIT_ASSERT(!ValidateStateStorageConfig("SchemeBoard", current, changed, reassign).empty());
+        }
+    }
+
     Y_UNIT_TEST(SelectionBoundsForSuppliedSections) {
         for (bool selfManagement : {false, true}) {
             for (ui32 section : xrange<ui32>(4)) {
@@ -788,6 +843,68 @@ Y_UNIT_TEST_SUITE(StateStorageConfigValidation) {
         UNIT_ASSERT_VALUES_EQUAL(err.size(), 1);
         UNIT_ASSERT_C(err[0].Contains("SlotSize is mutually exclusive with UnitSize"), err[0]);
         UNIT_ASSERT_EQUAL(res, EValidationResult::Error);
+    }
+
+    Y_UNIT_TEST(ValidateConfigPDiskSchedulerWeights) {
+        NKikimrConfig::TAppConfig proposed;
+        auto* cfg = proposed.MutableBlobStorageConfig()
+            ->AddDefineHostConfig()
+            ->AddDrive()
+            ->MutablePDiskConfig();
+        auto checkError = [&](TStringBuf field) {
+            std::vector<TString> err;
+            UNIT_ASSERT_EQUAL(ValidateConfig(proposed, err), EValidationResult::Error);
+            UNIT_ASSERT_VALUES_EQUAL(err.size(), 1);
+            UNIT_ASSERT_C(err[0].Contains(field), err[0]);
+            cfg->Clear();
+        };
+
+        for (const char* name : {"BytesSchedulerWeight", "LogWeight", "FreshWeight", "CompWeight",
+                "SyncLogWeight", "HugeWeight", "FastReadWeight", "OtherReadWeight", "LoadWeight", "LowReadWeight"}) {
+            const auto* field = cfg->GetDescriptor()->FindFieldByName(name);
+            UNIT_ASSERT(field);
+            cfg->GetReflection()->SetUInt64(cfg, field, 0);
+            checkError(name);
+        }
+
+        cfg->SetLogWeight(Max<ui64>());
+        checkError("overflow");
+        cfg->SetLogWeight(2);
+        cfg->SetBytesSchedulerWeight(Max<ui64>());
+        checkError("overflow");
+        cfg->SetFastReadWeight(Max<ui64>());
+        checkError("overflow");
+        cfg->SetLowReadWeight(Max<ui64>());
+        checkError("overflow");
+        // Both huge gates fit individually, but their sum exceeds the per-owner limit.
+        cfg->SetHugeWeight((Max<ui64>() / 256) / 15);
+        checkError("overflow");
+
+        cfg->SetBytesSchedulerWeight(2);
+        cfg->SetLowReadWeight(42);
+        std::vector<TString> err;
+        UNIT_ASSERT_EQUAL(ValidateConfig(proposed, err), EValidationResult::Ok);
+        UNIT_ASSERT(err.empty());
+    }
+
+    Y_UNIT_TEST(StartupPDiskSchedulerWarningsPreserveErrors) {
+        NKikimrConfig::TAppConfig config;
+        auto* bs = config.MutableBlobStorageConfig();
+        auto* host = bs->AddDefineHostConfig();
+        host->MutableDefaultHostPDiskConfig()->SetLogWeight(Max<ui64>());
+        auto* pdisk = bs->MutableServiceSet()->AddPDisks()->MutablePDiskConfig();
+        pdisk->SetLowReadWeight(0);
+
+        std::vector<TString> messages;
+        UNIT_ASSERT_EQUAL(ValidateConfig(config, messages, EConfigValidationMode::Startup), EValidationResult::Warn);
+        UNIT_ASSERT_VALUES_EQUAL(messages.size(), 2);
+        UNIT_ASSERT_STRING_CONTAINS(messages[0], "overflow");
+        UNIT_ASSERT_STRING_CONTAINS(messages[1], "LowReadWeight");
+
+        pdisk->SetMaxSlots(2);
+        messages.clear();
+        UNIT_ASSERT_EQUAL(ValidateConfig(config, messages, EConfigValidationMode::Startup), EValidationResult::Error);
+        UNIT_ASSERT_STRING_CONTAINS(messages.front(), "MaxSlots requires ExpectedSlotSize");
     }
 
     Y_UNIT_TEST(ValidateConfigExpectedSlotSizeRequiresMaxSlots) {

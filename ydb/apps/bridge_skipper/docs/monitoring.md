@@ -26,6 +26,7 @@ the browser's IANA zone with date-specific DST offsets.
 | --- | --- |
 | `cluster_id`, `mode`, `now`, `loop_age_ms` | Cluster, acknowledged Observe/Manual/Auto, current UTC and controller progress. |
 | `controller_boot_id`, `controller_ready`, `mode_revision`, `snapshot_revision` | Current-boot concurrency/eligibility tokens. A semantic revision changes for relevant state or availability changes. |
+| `database_status`, `database_revision`, `database_expires_in_ms` | Per-database storage owners, modes, per-pile synchronization, completeness and report time. The summary counts databases with known ordinary pools in `without_full_bridge_protection` and databases with incomplete owner or pool information and no known ordinary pools in `unknown_bridge_protection`. A client polling with its last `X-Skipper-Database-Revision` receives the rest of the state without `database_status` while that revision is current. The revision changes when evidence expires. Each response includes the milliseconds until the next evidence expiry, or null when no expiry is pending. The dashboard uses this interval to mark the displayed report stale if polling stops. |
 | `view`, `last_observed_view` | Fresh selected view, and last observed roles retained through gaps. Each includes decimal generation, exact pile names/states, lifecycle pending, conversion, source and send age. |
 | `generation_high_water` | Effective generation floor; can exceed acknowledged persistence during a failed save. |
 | `cards[]` | Canonical JSON/HTML projection in exact-name alphabetical order: state, compact current/last-known assessments, incident, evidence TTL/expiry, endpoint URI references and per-action availability/reasons. |
@@ -180,8 +181,11 @@ metric labels.
 | `skipper_mutation_total` | `outcome`: SUCCESS, GENERATION_MOVED, NOT_APPLIED_HERE, REJECTED, AMBIGUOUS |
 | `skipper_unexplained_state_change_total` | Observed transitions not explained by the controller's own update or by YDB follow-ups; investigate external changes |
 
-The four `method` labels are `get_cluster_state`,
-`get_cluster_state_connectivity`, `self_check`, `update_cluster_state`.
+The `method` labels are `get_cluster_state`, `get_cluster_state_connectivity`,
+`self_check`, `update_cluster_state`, `endpoint_inventory`,
+`list_database_synchronization`, `list_databases` and `get_database_status`.
+Manual rechecks and periodic storage reads both count as
+`list_database_synchronization`.
 `status` is the SDK's own status name, `SDK_START_ERROR`, `SDK_RESULT_ERROR`,
 `INVALID_RPC_REQUEST` or `OTHER` for a value the SDK does not name; JSON and
 logs use the same names.
@@ -199,6 +203,14 @@ SUSPENDED_PILE_LOST NO_MUTATION_ENDPOINT STATE_WRITE_FAILED
 named `bridge_skipper`. Adapt the job selector and time thresholds to the
 deployed timing configuration and measured workload. The examples use the
 8 s evidence TTL and do not establish production timing qualification.
+`SkipperLoopStalled` fires after its condition persists for 30 s: the last
+controller tick is more than 5 s old, or a successful scrape has no loop-age
+series for that target. The latter covers stalls before the first tick.
+The rule matches on `job` and `instance`. Preserve both labels on `up` and
+`skipper_loop_age_seconds`, and assign each target a unique pair in the rule's
+query scope. Keep instance values distinct across clusters if the rule
+evaluates their metrics together. Run the rule tests with
+`promtool test rules alerts_test.yaml` from this directory.
 The stale-view rule warns above 4 s before the selected-view series disappears
 at expiry. Use 1 s scrape and rule-evaluation intervals for that short window;
 slower monitoring requires coordinated threshold and TTL adjustments.
@@ -235,6 +247,7 @@ plans and updates are native JSON objects and an absent plan is JSON null.
 | `mutation_sent` | `invocation_id`, `expected_generation`, `endpoint`, `update` |
 | `mutation_outcome` | Info on success, Error otherwise. `invocation_id`, `expected_generation`, `endpoint`, exact `status`, `outcome`, redacted `issues` |
 | `pending_mutation` | `action` (set/cleared), `expected_generation`, `update` |
+| `database_availability_risk` | Warn on dispatch with incomplete coverage or affected databases. Includes `invocation_id`, `origin`, `affected_databases` and `coverage_issue`. Take the `operation_id` from the history entry and read `database_impact` at `GET /api/operations/{id}`. If the 32 MiB budget for retained reports was full or the report exceeded it, the operation returns `database_impact_omitted: true` and retains the affected count and coverage summary. |
 | `rpc_result` | Debug only: `category=sdk`, `method`, `endpoint`, `sequence`, exact `status`, redacted `issues` |
 | `state_write_failed`, `mutation_rejected` | Errors with `category` `state_write` and `sdk` |
 | `runtime_failed` | Error with `category` `startup`, `listen` (HTTP bind failure, before any YDB call) or `runtime` |

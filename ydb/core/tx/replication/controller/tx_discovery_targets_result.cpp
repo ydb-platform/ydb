@@ -2,6 +2,8 @@
 #include "target_cdc.h"
 #include "target_transfer.h"
 
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
+
 #include <util/string/join.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -22,7 +24,7 @@ class TController::TTxDiscoveryTargetsResult: public TTxBase {
             cdc.SetParentTargetId(parentId);
             stream.SerializeTo(*cdc.MutableSourceStream());
 
-            const auto config = std::make_shared<TTargetCdc::TConfig>(
+            const auto config = TTargetCdcTopic::MakeConfig(
                 childPath(table.Config->GetSrcPath()), childPath(table.Config->GetDstPath()), cdc);
             const auto id = Replication->AddTarget(TReplication::ETargetKind::CdcTopic, config);
 
@@ -30,7 +32,7 @@ class TController::TTxDiscoveryTargetsResult: public TTxBase {
                 NIceDb::TUpdate<Schema::Targets::Kind>(TReplication::ETargetKind::CdcTopic),
                 NIceDb::TUpdate<Schema::Targets::SrcPath>(config->GetSrcPath()),
                 NIceDb::TUpdate<Schema::Targets::DstPath>(config->GetDstPath()),
-                NIceDb::TUpdate<Schema::Targets::Cdc>(cdc.SerializeAsString()));
+                NIceDb::TUpdate<Schema::Targets::CdcState>(cdc.SerializeAsString()));
         }
     }
 
@@ -82,30 +84,8 @@ public:
 
         if (Ev->Get()->IsSuccess()) {
             for (const auto& target : Ev->Get()->ToAdd) {
-                const auto tid = Replication->AddTarget(target.Kind, target.Config);
-
-                TString transformLambda;
-                TString runAsUser;
-                TString directoryPath;
-                if (auto p = std::dynamic_pointer_cast<const TTargetTransfer::TTransferConfig>(target.Config)) {
-                    transformLambda = p->GetTransformLambda();
-                    runAsUser = p->GetRunAsUser();
-                    directoryPath = p->GetDirectoryPath();
-                }
-
-                db.Table<Schema::Targets>().Key(rid, tid).Update(
-                    NIceDb::TUpdate<Schema::Targets::Kind>(target.Kind),
-                    NIceDb::TUpdate<Schema::Targets::SrcPath>(target.Config->GetSrcPath()),
-                    NIceDb::TUpdate<Schema::Targets::SrcIsImpl>(target.Config->GetSrcIsImpl()),
-                    NIceDb::TUpdate<Schema::Targets::DstPath>(target.Config->GetDstPath()),
-                    NIceDb::TUpdate<Schema::Targets::TransformLambda>(transformLambda),
-                    NIceDb::TUpdate<Schema::Targets::RunAsUser>(runAsUser),
-                    NIceDb::TUpdate<Schema::Targets::DirectoryPath>(directoryPath)
-                );
-
-                if (!target.CdcStreams.empty()) {
-                    AddCdcTargets(target, tid, db);
-                }
+                const auto tid = Self->PersistNewTarget(db, *Replication, target);
+                AddCdcTargets(target, tid, db);
 
                 YDB_LOG_NOTICE_CTX(ctx, "Add target",
                     {"rid", rid},
@@ -143,6 +123,33 @@ public:
     }
 
 }; // TTxDiscoveryTargetsResult
+
+ui64 TController::PersistNewTarget(NIceDb::TNiceDb& db, TReplication& replication,
+        const TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& target)
+{
+    const auto rid = replication.GetId();
+    const auto tid = replication.AddTarget(target.Kind, target.Config);
+
+    TString transformLambda;
+    TString runAsUser;
+    TString directoryPath;
+    if (auto p = std::dynamic_pointer_cast<const TTargetTransfer::TTransferConfig>(target.Config)) {
+        transformLambda = p->GetTransformLambda();
+        runAsUser = p->GetRunAsUser();
+        directoryPath = p->GetDirectoryPath();
+    }
+
+    db.Table<Schema::Targets>().Key(rid, tid).Update(
+        NIceDb::TUpdate<Schema::Targets::Kind>(target.Kind),
+        NIceDb::TUpdate<Schema::Targets::SrcPath>(target.Config->GetSrcPath()),
+        NIceDb::TUpdate<Schema::Targets::SrcIsImpl>(target.Config->GetSrcIsImpl()),
+        NIceDb::TUpdate<Schema::Targets::DstPath>(target.Config->GetDstPath()),
+        NIceDb::TUpdate<Schema::Targets::TransformLambda>(transformLambda),
+        NIceDb::TUpdate<Schema::Targets::RunAsUser>(runAsUser),
+        NIceDb::TUpdate<Schema::Targets::DirectoryPath>(directoryPath)
+    );
+    return tid;
+}
 
 void TController::RunTxDiscoveryTargetsResult(TEvPrivate::TEvDiscoveryTargetsResult::TPtr& ev, const TActorContext& ctx) {
     Execute(new TTxDiscoveryTargetsResult(this, ev), ctx);

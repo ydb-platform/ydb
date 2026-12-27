@@ -100,6 +100,41 @@ void CheckPlan(TQueryClient& client, const TString& query, bool expectScalarHash
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
+    Y_UNIT_TEST_TWIN(AnyJoinLegacyOptimizer, Broadcast) {
+        TKikimrSettings settings;
+        settings.SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        CreateSampleTables(client);
+
+        for (const bool enabled : {false, true}) {
+            for (const bool leftAny : {false, true}) {
+                const TString query = TStringBuilder()
+                    << "PRAGMA TablePathPrefix='/Root';\n"
+                    << "PRAGMA ydb.CostBasedOptimizationLevel='0';\n"
+                    << "PRAGMA ydb.OptimizerHints='JoinType(L R " << (Broadcast ? "Broadcast" : "Shuffle") << ")';\n"
+                    << "PRAGMA ydb.UseBlockHashJoin='true';\n"
+                    << "PRAGMA ydb.UseScalarHashJoinForMap='true';\n"
+                    << (enabled ? "" : "PRAGMA ydb.EnableHashJoinAny='false';\n")
+                    << "SELECT COUNT(*), COUNT(DISTINCT R.id) FROM " << (leftAny ? "ANY " : "")
+                    << "L INNER JOIN ANY R ON L.k = R.k;";
+
+                auto explain = client.ExecuteQuery(query, TTxControl::NoTx(),
+                    TExecuteQuerySettings().ExecMode(EExecMode::Explain)).GetValueSync();
+                UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+                const TString ast(*explain.GetStats()->GetAst());
+                const auto* core = Broadcast ? "ScalarHashJoinCore" : (enabled ? "BlockHashJoinCore" : "GraceJoinCore");
+                UNIT_ASSERT_C(ast.Contains(core), ast);
+                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("RightAny"), !Broadcast || (enabled && !leftAny), ast);
+                UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("LeftAny"), !Broadcast && leftAny, ast);
+
+                // Key 2 occurs twice on each side. Both left rows must see the same right row.
+                CompareYson(leftAny ? "[[3u;3u]]" : "[[4u;3u]]", RunQuery(client, query));
+            }
+        }
+    }
+
     Y_UNIT_TEST_TWIN(SelectImplementationByInputLayout, ForceBlockChannels) {
         TKikimrSettings settings = TKikimrSettings().SetWithSampleTables(false);
         auto* tableService = settings.AppConfig.MutableTableServiceConfig();
@@ -120,7 +155,7 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
             ) WITH (STORE = COLUMN);
             CREATE TABLE `/Root/CR` (
                 id Int32 NOT NULL,
-                k Int64,
+                k Int32,
                 PRIMARY KEY (id)
             ) WITH (STORE = COLUMN);
         )", TTxControl::NoTx()).GetValueSync();

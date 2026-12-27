@@ -161,6 +161,11 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         UNIT_ASSERT_VALUES_EQUAL(selected->GetRecordsCount(), 1);
         auto next = fixture.Restore();
         next.InitPartialReader(selected);
+        UNIT_ASSERT(next.InitMetadataReader().IsSuccess());
+        auto bodyFilter = std::make_shared<NArrow::TColumnFilter>(NArrow::TColumnFilter::BuildAllowFilter());
+        bodyFilter->Add(false, 2);
+        bodyFilter->Add(true, 1);
+        next.SetBodyFilter(bodyFilter);
         action = std::make_shared<TTestReadingAction>();
         next.InitReading(action, { R"("a")" }, { Parse("$.a") }, false);
         fixture.ReadBody(next, action, secondPayload);
@@ -171,6 +176,69 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         CheckValues(result, "$.z", { "3" });
         UNIT_ASSERT(!original->HasSubColumnData(R"("a")"));
         UNIT_ASSERT_VALUES_EQUAL(next.GetRecordsCount(), 3);
+    }
+
+    Y_UNIT_TEST(PendingSpecificPathAfterLoadedAncestor) {
+        TFixture fixture;
+        const auto ancestor = fixture.AddKey(R"("a")", { R"({"b":1})", R"({"b":2})", R"({"b":3})" });
+        const auto specific = fixture.AddKey(R"("a"."b")", { "4", "5", "6" });
+        auto restore = fixture.Restore();
+        UNIT_ASSERT(restore.InitMetadataReader().IsSuccess());
+        auto action = std::make_shared<TTestReadingAction>();
+        restore.InitReading(action, { R"("a")" }, { Parse("$.a") }, false);
+        fixture.ReadBody(restore, action, ancestor);
+        UNIT_ASSERT(!restore.GetPartialArray()->HasSubColumnData(R"("a"."b")"));
+        action = std::make_shared<TTestReadingAction>();
+        restore.InitReading(action, { R"("a"."b")" }, { Parse("$.a.b") }, false);
+        fixture.ReadBody(restore, action, specific);
+        CheckValues(restore.GetPartialArray(), "$.a.b", { "4", "5", "6" });
+    }
+
+    Y_UNIT_TEST(EmptySpecificPathFallsBackToAncestor) {
+        TFixture fixture;
+        const auto ancestor = fixture.AddKey(R"("a")", { R"({"b":1})", R"({"b":2})", R"({"b":3})" });
+        const auto empty = fixture.AddKey(R"("a"."b")", {});
+        auto restore = fixture.Restore();
+        UNIT_ASSERT(restore.InitMetadataReader().IsSuccess());
+        auto action = std::make_shared<TTestReadingAction>();
+        restore.InitReading(action, { R"("a"."b")" }, { Parse("$.a.b") }, false);
+        fixture.ReadBody(restore, action, empty);
+        UNIT_ASSERT(!restore.GetPartialArray()->HasSubColumnData(R"("a"."b")"));
+        action = std::make_shared<TTestReadingAction>();
+        restore.InitReading(action, { R"("a"."b")" }, { Parse("$.a.b") }, false);
+        fixture.ReadBody(restore, action, ancestor);
+        CheckValues(restore.GetPartialArray(), "$.a.b", { "1", "2", "3" });
+    }
+
+    Y_UNIT_TEST(FilteredOthersUsesRemappedKeys) {
+        NSubColumns::TOthersData::TBuilderWithStats others;
+        auto statsBuilder = NSubColumns::TDictStats::MakeBuilder();
+        for (ui32 i = 0; i < 2; ++i) {
+            auto encoded = NBinaryJson::SerializeToBinaryJson(i ? "7" : "1");
+            const auto* value = std::get_if<NBinaryJson::TBinaryJson>(&encoded);
+            UNIT_ASSERT(value);
+            others.Add(i * 2, i, std::string_view(value->data(), value->size()));
+            statsBuilder.Add(TString(i ? R"("z")" : R"("a")"), 1, value->size(), NArrow::NAccessor::IChunkedArray::EType::Array,
+                NSubColumns::EValueType::BinaryJson);
+        }
+        const auto stats = statsBuilder.Finish();
+        auto partial = std::make_shared<NArrow::NAccessor::TSubColumnsPartialArray>(
+            NSubColumns::TSubColumnsHeader(NSubColumns::TDictStats::BuildEmpty(), stats, NKikimrArrowAccessorProto::TSubColumnsAccessor(), 0), 3,
+            arrow::binary(), NSubColumns::TSettings());
+        partial->SetOthers(others.Finish(NSubColumns::TOthersData::TFinishContext(stats)));
+        auto filter = NArrow::TColumnFilter::BuildAllowFilter();
+        filter.Add(false, 2);
+        filter.Add(true, 1);
+        const auto selected = std::static_pointer_cast<NArrow::NAccessor::TSubColumnsPartialArray>(filter.Apply(partial));
+        CheckValues(selected, "$.z", { "7" });
+        auto missing = selected->GetPathAccessor(Parse("$.a"), 1);
+        UNIT_ASSERT_C(missing.IsSuccess(), missing.GetErrorMessage());
+        ui32 count = 0;
+        missing.GetResult()->VisitValues([&](const std::optional<TStringBuf>& value) {
+            UNIT_ASSERT(!value);
+            ++count;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(count, 1);
     }
 }
 

@@ -80,12 +80,17 @@ private:
     YDB_ACCESSOR_DEF(TString, SavedBlob);
     YDB_READONLY(bool, ReadingInitialized, false);
     std::map<std::pair<bool, ui32>, TPayloadHeaderRead> PayloadHeaders;
+    std::optional<NArrow::NAccessor::NSubColumns::NV2::TReadLayout> Layout;
+    std::map<ui32, NArrow::NAccessor::NSubColumns::NV2::TSubColumnPayloadHeader> ColumnHeaders;
+    std::optional<NArrow::NAccessor::NSubColumns::NV2::TOthersPayloadHeader> OthersHeader;
     YDB_READONLY_DEF(std::shared_ptr<NArrow::TColumnFilter>, BodyFilter);
     std::shared_ptr<NArrow::TColumnFilter> PlanningFilter;
 
     static ui32 GetHeaderPrefetchBytes();
-    static std::optional<TPathAddress> ResolvePath(
-        const std::shared_ptr<NArrow::NAccessor::TSubColumnsPartialArray>& array, const NArrow::NAccessor::NSubColumns::TParsedJsonPath& path);
+    std::optional<TPathAddress> ResolvePath(const std::shared_ptr<NArrow::NAccessor::TSubColumnsPartialArray>& array,
+        const NArrow::NAccessor::NSubColumns::TParsedJsonPath& path) const;
+    TConclusionStatus ReadPayloadHeader(bool isColumn, ui32 index, TStringBuf prefix);
+    void UpdateHeader();
     std::optional<NArrow::NAccessor::NSubColumns::NV2::TPayloadRange> GetReadRange(ui32 index, bool isColumn, bool bodyOnly) const;
     std::shared_ptr<NArrow::NAccessor::IAdditionalAccessorData> GetDictionaryAdditionalData(ui32 columnIndex) const;
     std::shared_ptr<NArrow::NAccessor::TSubColumnsPartialArray> GetPlanningArray() const;
@@ -516,15 +521,15 @@ private:
                     }
                     ++resChunkIdx;
                 } else {
-                    const auto result = ColumnChunks.back().InitMetadataReader();
-                    if (result.IsFail()) {
-                        ReadError = result.GetErrorMessage();
-                        return;
-                    }
                     if (const auto& appliedFilter = context.GetAccessors().GetAppliedFilter()) {
                         ColumnChunks.back().SetPlanningFilter(
                             std::make_shared<NArrow::TColumnFilter>(appliedFilter->Slice(recordOffset, meta.GetRecordsCount())));
                     }
+                }
+                const auto result = ColumnChunks.back().InitMetadataReader();
+                if (result.IsFail()) {
+                    ReadError = result.GetErrorMessage();
+                    return;
                 }
             } else {
                 ColumnChunks.emplace_back(TColumnChunkRestoreInfo::BuildEmpty(ChunkExternalInfo.GetSubset(meta.GetRecordsCount()), Settings));

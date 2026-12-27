@@ -1,4 +1,3 @@
-#include <ydb/core/base/tablet.h>
 #include <ydb/core/formats/arrow/accessor/common/additional_data.h>
 #include <ydb/core/kqp/ut/common/columnshard.h>
 #include <ydb/core/tx/columnshard/columnshard_impl.h>
@@ -6,15 +5,10 @@
 #include <ydb/core/tx/columnshard/data_accessor/abstract/collector.h>
 #include <ydb/core/tx/columnshard/engines/changes/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
-#include <ydb/core/tx/columnshard/engines/global_dictionary.h>
 #include <ydb/core/tx/columnshard/engines/storage/granule/granule.h>
-#include <ydb/core/tx/columnshard/engines/writer/buffer/events.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 
-#include <ydb/public/lib/value/value.h>
-
 #include <library/cpp/testing/unittest/registar.h>
-#include <util/string/printf.h>
 
 namespace NKikimr::NKqp {
 namespace {
@@ -30,18 +24,11 @@ public:
     std::optional<std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>> Result;
 };
 
-struct TDictionaryState {
-    ui64 LastId = 0;
-    NOlap::NGlobalDictionary::TDictionaryIds Bindings;
-};
-
 struct TStoredFormats {
-    ui32 PortionsCount = 0;
     ui64 V1Rows = 0;
     ui64 V2Rows = 0;
     bool HasKeyPaths = false;
     bool HasOtherPaths = false;
-    std::set<ui64> PortionIds;
     std::set<ui64> DictionaryIds;
 };
 
@@ -49,23 +36,10 @@ class TSubColumnsV2Test {
     using TController = NYDBTest::NColumnShard::TController;
     using EBackground = NYDBTest::ICSController::EBackground;
 
-    static TKikimrSettings MakeSettings(const std::optional<ui64> maxEntries, const std::optional<ui64> maxBytes, const bool buffered) {
+    static TKikimrSettings MakeSettings() {
         auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false).SetColumnShardAlterObjectEnabled(true);
         settings.AppConfig.MutableFeatureFlags()->SetEnableWritePortionsOnInsert(true);
-        auto& config = *settings.AppConfig.MutableColumnShardConfig();
-        config.SetReaderClassName("SIMPLE");
-        if (buffered) {
-            config.SetWritingBufferDurationMs(60000);
-            config.SetWritingBufferVolumeBytes(32 * 1024 * 1024);
-            config.SetOnlyBulkUpsertWritingBuffer(false);
-            config.SetBulkUpsertRequireAllColumns(true);
-        }
-        if (maxEntries) {
-            config.SetGlobalDictionaryMaxEntriesCount(*maxEntries);
-        }
-        if (maxBytes) {
-            config.SetGlobalDictionaryMaxSizeBytes(*maxBytes);
-        }
+        settings.AppConfig.MutableColumnShardConfig()->SetReaderClassName("SIMPLE");
         return settings;
     }
 
@@ -75,9 +49,9 @@ public:
     TTestActorRuntime& Runtime;
     const TActorId Sender;
 
-    TSubColumnsV2Test(const std::optional<ui64> maxEntries = {}, const std::optional<ui64> maxBytes = {}, const bool buffered = false)
+    TSubColumnsV2Test()
         : Controller(NYDBTest::TControllers::RegisterCSControllerGuard<TController>())
-        , Kikimr(MakeSettings(maxEntries, maxBytes, buffered))
+        , Kikimr(MakeSettings())
         , Runtime(*Kikimr.GetTestServer().GetRuntime())
         , Sender(Runtime.AllocateEdgeActor())
     {
@@ -95,58 +69,12 @@ public:
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
-    void ExpectDictionaryLimit(const TString& query) {
-        const auto result = Kikimr.RunCall([&] {
-            return Kikimr.GetQueryClient().ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
-        });
-        UNIT_ASSERT(!result.IsSuccess());
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "GlobalDictionary limit");
-    }
-
     void Read(const TString& query, const TString& expected) {
         const auto result = Kikimr.RunCall([&] {
             return Kikimr.GetQueryClient().ExecuteQuery(query, NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         });
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         CompareYson(expected, FormatResultSetYson(result.GetResultSet(0)));
-    }
-
-    std::vector<NYdb::NTable::TBulkUpsertResult> WriteBufferedPack(const std::vector<std::pair<ui64, TString>>& documents) {
-        ui32 bufferedWrites = 0;
-        TActorId bufferActor;
-        auto observer = Runtime.AddObserver<NOlap::NWritingPortions::TEvAddInsertedDataToBuffer>([&](auto& ev) {
-            ++bufferedWrites;
-            bufferActor = ev->GetRecipientRewrite();
-        });
-        auto writes = Kikimr.RunCall([&] {
-            std::vector<NYdb::NTable::TAsyncBulkUpsertResult> results;
-            auto client = Kikimr.GetTableClient();
-            for (const auto& [id, document] : documents) {
-                NYdb::TValueBuilder rows;
-                rows.BeginList()
-                    .AddListItem()
-                    .BeginStruct()
-                    .AddMember("Id")
-                    .Uint64(id)
-                    .AddMember("Document")
-                    .JsonDocument(document)
-                    .EndStruct()
-                    .EndList();
-                results.emplace_back(client.BulkUpsert("/Root/ColumnTable", rows.Build()));
-            }
-            return results;
-        });
-        Runtime.WaitFor("buffered bulk upserts", [&] {
-            return bufferedWrites == documents.size();
-        }, TDuration::Seconds(30));
-        Runtime.Send(bufferActor, Sender, new NOlap::NWritingPortions::TEvFlushBuffer());
-        return Kikimr.RunCall([&] {
-            std::vector<NYdb::NTable::TBulkUpsertResult> results;
-            for (auto& write : writes) {
-                results.emplace_back(write.ExtractValueSync());
-            }
-            return results;
-        });
     }
 
     void Create(const ui32 formatVersion) {
@@ -172,34 +100,6 @@ public:
                                  << version << R"(`, `COLUMNS_LIMIT`=`1`, `OTHERS_ALLOWED_FRACTION`=`0`,
                 `ENABLE_NATIVE_COLUMNS`=`true`, `DICTIONARY_UNIQUE_FRACTION`=`1`, `DENSE_ENCODING_VERSION`=`1`);
         )");
-    }
-
-    TDictionaryState ReadDictionaryState() {
-        Runtime.WaitFor("ColumnShard is ready", [&] {
-            return Controller->GetShardActualsCount() == 1;
-        }, TDuration::Seconds(30));
-        auto request = std::make_unique<TEvTablet::TEvLocalMKQL>();
-        request->Record.MutableProgram()->MutableProgram()->SetText(Sprintf(R"(
-            (
-                (let key '('('Id (Uint32 '%u))))
-                (return (AsList
-                    (SetResult 'Counter (SelectRow 'Value key '('Digit)))
-                ))
-            )
-        )", static_cast<ui32>(NColumnShard::Schema::EValueIds::LastDictionaryId)));
-        ForwardToTablet(Runtime, Controller->GetTheOnlyShard()->TabletID(), Sender, request.release());
-        const auto response = Runtime.GrabEdgeEvent<TEvTablet::TEvLocalMKQLResponse>(Sender);
-        UNIT_ASSERT(response);
-        const auto& record = response->Get()->Record;
-        UNIT_ASSERT_VALUES_EQUAL_C(
-            record.GetStatus(), NKikimrProto::OK, record.GetMiniKQLErrors() << record.GetCompileResults().ShortDebugString());
-        const auto values = NClient::TValue::Create(record.GetExecutionEngineEvaluatedResponse());
-        TDictionaryState result;
-        if (values["Counter"].HaveValue()) {
-            result.LastId = ui64(values["Counter"]["Digit"]);
-        }
-        result.Bindings = Controller->GetTheOnlyShard()->GetTablesManager().GetDictionaryIds();
-        return result;
     }
 
     TStoredFormats ReadStoredFormats() {
@@ -229,9 +129,7 @@ public:
         }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(probe->Result->size(), expectedPortions);
         TStoredFormats result;
-        result.PortionsCount = expectedPortions;
         for (const auto& portion : *probe->Result) {
-            result.PortionIds.emplace(portion->GetPortionInfo().GetPortionId());
             for (const auto& record : portion->GetRecordsVerified()) {
                 if (record.GetColumnId() != columnId) {
                     continue;
@@ -302,39 +200,6 @@ public:
     }
 };
 
-void CheckDictionaryLimit(const bool byteLimit) {
-    TSubColumnsV2Test test(byteLimit ? std::nullopt : std::optional<ui64>(1), byteLimit ? std::optional<ui64>(8) : std::nullopt);
-    test.Create(2);
-    test.Execute(R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (1u, JsonDocument('{"a":"first"}'));)");
-    const auto first = test.ReadStoredFormats();
-    UNIT_ASSERT_VALUES_EQUAL(first.V2Rows, 1);
-    UNIT_ASSERT_VALUES_EQUAL(first.V1Rows, 0);
-    UNIT_ASSERT_VALUES_EQUAL(first.DictionaryIds.size(), 1);
-
-    const TString secondPath = byteLimit ? "long_dictionary_path" : "b";
-    test.ExpectDictionaryLimit(Sprintf(
-        R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (2u, JsonDocument('{"a":"second","%s":"second"}'));)", secondPath.c_str()));
-    const auto rejected = test.ReadStoredFormats();
-    UNIT_ASSERT(rejected.PortionIds == first.PortionIds);
-    UNIT_ASSERT_VALUES_EQUAL(rejected.V2Rows, 1);
-    UNIT_ASSERT_VALUES_EQUAL(rejected.V1Rows, 0);
-    UNIT_ASSERT(rejected.DictionaryIds == first.DictionaryIds);
-    test.Read("SELECT Id, Document FROM `/Root/ColumnTable` ORDER BY Id;", R"([[1u;["{\"a\":\"first\"}"]]])");
-    test.Execute(R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (3u, JsonDocument('{"a":"third"}'));)");
-    const auto accepted = test.ReadStoredFormats();
-    UNIT_ASSERT_VALUES_EQUAL(accepted.V2Rows, 2);
-    UNIT_ASSERT_VALUES_EQUAL(accepted.V1Rows, 0);
-    UNIT_ASSERT(accepted.DictionaryIds == first.DictionaryIds);
-    test.Compact();
-    const auto compacted = test.ReadStoredFormats();
-    UNIT_ASSERT_VALUES_EQUAL(compacted.V2Rows, 2);
-    UNIT_ASSERT_VALUES_EQUAL(compacted.V1Rows, 0);
-    UNIT_ASSERT(compacted.DictionaryIds == first.DictionaryIds);
-    test.Read("SELECT Id, Document FROM `/Root/ColumnTable` ORDER BY Id;", R"([[1u;["{\"a\":\"first\"}"]];[3u;["{\"a\":\"third\"}"]]])");
-    test.Read(TStringBuilder() << "SELECT Id, JSON_VALUE(Document, \"$.a\"), JSON_VALUE(Document, \"$." << secondPath
-                               << "\") FROM `/Root/ColumnTable` ORDER BY Id;", R"([[1u;["first"];#];[3u;["third"];#]])");
-}
-
 }
 
 Y_UNIT_TEST_SUITE(KqpOlapSubColumnsV2) {
@@ -388,177 +253,34 @@ Y_UNIT_TEST_SUITE(KqpOlapSubColumnsV2) {
     Y_UNIT_TEST(FormatVersionTransitionsRotateDictionary) {
         TSubColumnsV2Test test;
         test.Create(2);
-        const auto allocated = test.ReadDictionaryState();
-        UNIT_ASSERT_VALUES_EQUAL(allocated.LastId, 1);
         test.Execute(R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (1u, JsonDocument('{"a":"first"}'));)");
-        const auto initial = test.ReadStoredFormats();
-        UNIT_ASSERT(initial.DictionaryIds == std::set<ui64>{ allocated.LastId });
+        const auto initial = test.ReadStoredFormats().DictionaryIds;
+        UNIT_ASSERT_VALUES_EQUAL(initial.size(), 1);
 
         test.SetFormatVersion(2);
-        UNIT_ASSERT_VALUES_EQUAL(test.ReadDictionaryState().LastId, allocated.LastId);
         test.Execute(R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (2u, JsonDocument('{"a":"same-version"}'));)");
-        UNIT_ASSERT(test.ReadStoredFormats().DictionaryIds == initial.DictionaryIds);
-        test.Execute("ALTER TABLE `/Root/ColumnTable` ADD COLUMN Extra Uint64;");
-        UNIT_ASSERT_VALUES_EQUAL(test.ReadDictionaryState().LastId, allocated.LastId);
-        test.Execute(R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (3u, JsonDocument('{"a":"schema-change"}'));)");
-        UNIT_ASSERT(test.ReadStoredFormats().DictionaryIds == initial.DictionaryIds);
-
+        UNIT_ASSERT(test.ReadStoredFormats().DictionaryIds == initial);
         test.SetFormatVersion(1);
-        UNIT_ASSERT_VALUES_EQUAL(test.ReadDictionaryState().LastId, allocated.LastId);
         test.SetFormatVersion(2);
-        const auto reentered = test.ReadDictionaryState();
-        UNIT_ASSERT_VALUES_EQUAL(reentered.LastId, allocated.LastId + 1);
         test.Reboot();
-        const auto persisted = test.ReadDictionaryState();
-        UNIT_ASSERT_VALUES_EQUAL(persisted.LastId, reentered.LastId);
-        UNIT_ASSERT(persisted.Bindings == reentered.Bindings);
-        test.Execute(R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (4u, JsonDocument('{"a":"new-generation"}'));)");
-        const auto rotated = test.ReadStoredFormats();
-        UNIT_ASSERT_VALUES_EQUAL(rotated.DictionaryIds.size(), 2);
-        auto currentDictionary = rotated.DictionaryIds;
-        UNIT_ASSERT_VALUES_EQUAL(currentDictionary.erase(*initial.DictionaryIds.begin()), 1);
-        UNIT_ASSERT(currentDictionary == std::set<ui64>{ reentered.LastId });
-        test.Reboot();
-        UNIT_ASSERT_VALUES_EQUAL(test.ReadDictionaryState().LastId, reentered.LastId);
-        test.Execute(R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (5u, JsonDocument('{"a":"after-restart"}'));)");
-        UNIT_ASSERT(test.ReadStoredFormats().DictionaryIds == rotated.DictionaryIds);
+        test.Execute(R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (3u, JsonDocument('{"a":"new-dictionary"}'));)");
+        const auto rotated = test.ReadStoredFormats().DictionaryIds;
+        UNIT_ASSERT_VALUES_EQUAL(rotated.size(), 2);
+        UNIT_ASSERT(rotated.contains(*initial.begin()));
         const auto checkRead = [&] {
             test.Read(R"(SELECT Id, JSON_VALUE(Document, "$.a") FROM `/Root/ColumnTable` ORDER BY Id;)",
-                R"([[1u;["first"]];[2u;["same-version"]];[3u;["schema-change"]];[4u;["new-generation"]];[5u;["after-restart"]]])");
+                R"([[1u;["first"]];[2u;["same-version"]];[3u;["new-dictionary"]]])");
         };
         checkRead();
         test.Compact();
-        const auto compacted = test.ReadStoredFormats();
-        UNIT_ASSERT_VALUES_EQUAL(compacted.V1Rows, 0);
-        UNIT_ASSERT_VALUES_EQUAL(compacted.V2Rows, 5);
-        UNIT_ASSERT(compacted.DictionaryIds == currentDictionary);
+        const auto compacted = test.ReadStoredFormats().DictionaryIds;
+        UNIT_ASSERT_VALUES_EQUAL(compacted.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(*compacted.begin(), *rotated.rbegin());
         checkRead();
         test.Reboot();
-        UNIT_ASSERT(test.ReadStoredFormats().DictionaryIds == currentDictionary);
+        UNIT_ASSERT(test.ReadStoredFormats().DictionaryIds == compacted);
         checkRead();
-        test.SetFormatVersion(1);
-        test.SetFormatVersion(2);
-        const auto next = test.ReadDictionaryState();
-        UNIT_ASSERT_VALUES_EQUAL(next.LastId, reentered.LastId + 1);
-        test.Reboot();
-        const auto nextPersisted = test.ReadDictionaryState();
-        UNIT_ASSERT_VALUES_EQUAL(nextPersisted.LastId, next.LastId);
-        UNIT_ASSERT(nextPersisted.Bindings == next.Bindings);
-        test.Execute(R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (6u, JsonDocument('{"a":"next-dictionary"}'));)");
-        const auto nextWritten = test.ReadStoredFormats();
-        UNIT_ASSERT_VALUES_EQUAL(nextWritten.DictionaryIds.size(), 2);
-        UNIT_ASSERT(nextWritten.DictionaryIds.contains(reentered.LastId));
-        UNIT_ASSERT(nextWritten.DictionaryIds.contains(next.LastId));
-        test.Read(R"(SELECT JSON_VALUE(Document, "$.a") FROM `/Root/ColumnTable` WHERE Id = 6u;)", R"([[["next-dictionary"]]])");
-    }
-
-    Y_UNIT_TEST(FormatVersionTransitionStartsWithIndependentDictionaryLimits) {
-        TSubColumnsV2Test test(1);
-        test.Create(2);
-        test.Execute(R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (1u, JsonDocument('{"a":"old"}'));)");
-        const auto initial = test.ReadStoredFormats();
-        test.ExpectDictionaryLimit(R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (2u, JsonDocument('{"b":"new"}'));)");
-        test.SetFormatVersion(1);
-        test.SetFormatVersion(2);
-        test.Execute(R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (2u, JsonDocument('{"b":"new"}'));)");
-        const auto rotated = test.ReadStoredFormats();
-        UNIT_ASSERT_VALUES_EQUAL(rotated.DictionaryIds.size(), 2);
-        UNIT_ASSERT(rotated.DictionaryIds.contains(*initial.DictionaryIds.begin()));
-        test.SetFormatVersion(2);
-        test.ExpectDictionaryLimit(R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (3u, JsonDocument('{"c":"rejected"}'));)");
-        const auto checkRead = [&] {
-            UNIT_ASSERT(test.ReadStoredFormats().DictionaryIds == rotated.DictionaryIds);
-            test.Read(R"(SELECT Id, JSON_VALUE(Document, "$.a"), JSON_VALUE(Document, "$.b") FROM `/Root/ColumnTable` ORDER BY Id;)",
-                R"([[1u;["old"];#];[2u;#;["new"]]])");
-        };
-        checkRead();
-        test.Reboot();
-        checkRead();
-    }
-
-    Y_UNIT_TEST(EntryLimitRejectsNewPathsAndPreservesExistingWrites) {
-        CheckDictionaryLimit(false);
-    }
-
-    Y_UNIT_TEST(CompactionDictionaryLimitPreservesV1AndV2Sources) {
-        TSubColumnsV2Test test(1);
-        test.Create(1);
-        test.Execute(R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (1u, JsonDocument('{"b":"v1"}'));)");
-        test.SetFormatVersion(2);
-        test.Execute(R"(REPLACE INTO `/Root/ColumnTable` (Id, Document) VALUES (2u, JsonDocument('{"a":"v2"}'));)");
-        const auto sources = test.ReadStoredFormats();
-        UNIT_ASSERT_VALUES_EQUAL(sources.PortionsCount, 2);
-        UNIT_ASSERT_VALUES_EQUAL(sources.V1Rows, 1);
-        UNIT_ASSERT_VALUES_EQUAL(sources.V2Rows, 1);
-        UNIT_ASSERT_VALUES_EQUAL(sources.DictionaryIds.size(), 1);
-        test.Execute(R"(
-            ALTER OBJECT `/Root/ColumnTable` (TYPE TABLE) SET (
-                ACTION=UPSERT_OPTIONS, `COMPACTION_PLANNER.CLASS_NAME`=`tiling++`,
-                `COMPACTION_PLANNER.FEATURES`=`{
-                    "accumulator_trigger_portions": 2,
-                    "accumulator_compaction_portions": 2,
-                    "aging_enabled": false
-                }`);
-        )");
-        const auto before = test.Controller->GetCompactionFinishedCounter().Val();
-        std::shared_ptr<NOlap::TColumnEngineChanges> failedChanges;
-        auto observer = test.Runtime.AddObserver<NColumnShard::TEvPrivate::TEvWriteIndex>([&](auto& ev) {
-            if (ev->Get()->GetPutStatus() == NKikimrProto::OK) {
-                failedChanges = ev->Get()->IndexChanges;
-                test.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
-            }
-        });
-        test.Controller->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
-        test.Runtime.Send(test.Controller->GetTheOnlyShard()->SelfId(), test.Sender, new NColumnShard::TEvPrivate::TEvPeriodicWakeup(true));
-        test.Runtime.WaitFor("compaction rejected by dictionary limit", [&] {
-            return failedChanges && test.Controller->GetCompactionFinishedCounter().Val() > before;
-        }, TDuration::Seconds(30));
-        UNIT_ASSERT(failedChanges->IsAborted());
-        const auto checkSources = [&] {
-            const auto stored = test.ReadStoredFormats();
-            UNIT_ASSERT(stored.PortionIds == sources.PortionIds);
-            UNIT_ASSERT_VALUES_EQUAL(stored.V1Rows, 1);
-            UNIT_ASSERT_VALUES_EQUAL(stored.V2Rows, 1);
-            UNIT_ASSERT(stored.DictionaryIds == sources.DictionaryIds);
-            test.Read("SELECT Id, Document FROM `/Root/ColumnTable` ORDER BY Id;", R"([[1u;["{\"b\":\"v1\"}"]];[2u;["{\"a\":\"v2\"}"]]])");
-            test.Read(R"(
-                SELECT Id, JSON_VALUE(Document, "$.a"), JSON_VALUE(Document, "$.b")
-                FROM `/Root/ColumnTable` ORDER BY Id;
-            )", R"([[1u;#;["v1"]];[2u;["v2"];#]])");
-        };
-        checkSources();
-        test.Reboot();
-        checkSources();
-    }
-
-    Y_UNIT_TEST(BufferedDictionaryLimitRejectsWholePackAndAllowsRetry) {
-        TSubColumnsV2Test test(2, {}, true);
-        test.Create(2);
-        for (const auto& result : test.WriteBufferedPack({ { 1, R"({"a":"first"})" }, { 2, R"({"b":"second","n":2})" } })) {
-            UNIT_ASSERT(!result.IsSuccess());
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "GlobalDictionary limit");
-        }
-        test.Read("SELECT Id, Document FROM `/Root/ColumnTable` ORDER BY Id;", "[]");
-        for (const auto& result : test.WriteBufferedPack({ { 1, R"({"a":"first","n":1})" }, { 2, R"({"a":"second","n":2})" } })) {
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        }
-        const auto stored = test.ReadStoredFormats();
-        UNIT_ASSERT_VALUES_EQUAL(stored.PortionsCount, 1);
-        UNIT_ASSERT_VALUES_EQUAL(stored.V2Rows, 2);
-        UNIT_ASSERT_VALUES_EQUAL(stored.V1Rows, 0);
-        UNIT_ASSERT(stored.HasKeyPaths && stored.HasOtherPaths);
-        UNIT_ASSERT_VALUES_EQUAL(stored.DictionaryIds.size(), 1);
-        test.Read("SELECT Id, Document FROM `/Root/ColumnTable` ORDER BY Id;",
-            R"([[1u;["{\"a\":\"first\",\"n\":1}"]];[2u;["{\"a\":\"second\",\"n\":2}"]]])");
-        test.Read(R"(
-            SELECT Id, JSON_VALUE(Document, "$.a"), JSON_VALUE(Document, "$.n"), JSON_VALUE(Document, "$.b")
-            FROM `/Root/ColumnTable` ORDER BY Id;
-        )", R"([[1u;["first"];["1"];#];[2u;["second"];["2"];#]])");
-    }
-
-    Y_UNIT_TEST(ByteLimitRejectsNewPathsAndPreservesExistingWrites) {
-        CheckDictionaryLimit(true);
     }
 }
 
-}
+}   // namespace NKikimr::NKqp

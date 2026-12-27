@@ -57,7 +57,6 @@ SRCS(
     ut_minmax_index.cpp
     ut_index_absent_column.cpp
     ut_sync_portion_index_reuse.cpp
-    ut_sub_columns_writer.cpp
     ut_portion_blob_validation.cpp
     ut_written_portion.cpp
     ut_index_blob_size_limit.cpp

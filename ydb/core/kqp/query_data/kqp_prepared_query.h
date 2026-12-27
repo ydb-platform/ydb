@@ -165,6 +165,10 @@ public:
     TKqpPhyTxHolder(const std::shared_ptr<const NKikimrKqp::TPreparedQuery>& pq, const NKqpProto::TKqpPhyTx* proto,
         const std::shared_ptr<TPreparedQueryAllocHolder>& alloc, TIntrusivePtr<TTableConstInfoMap> tableConstInfoById);
 
+    const NKqpProto::TKqpPhyVectorExecution* GetVectorExecution() const {
+        return Proto->HasVectorExecution() ? &Proto->GetVectorExecution() : nullptr;
+    }
+
     bool IsLiteralTx() const;
 
     std::optional<std::pair<bool, std::pair<TString, TString>>>
@@ -205,6 +209,7 @@ private:
         EBatchMode BatchMode = EBatchMode::None;
         bool UnexpectedReadOp = false;
         bool UnexpectedWriteOp = false;
+        bool HasUnsafeTruncate = false;
     };
     std::optional<TProperties> Properties;
 
@@ -228,6 +233,10 @@ public:
 
     const TQueryTableAccess& GetTableAccess() const;
     bool IsBatchQuery() const;
+
+    bool HasUnsafeTruncate() const {
+        return Properties && Properties->HasUnsafeTruncate;
+    }
 
     const TKqpPhyTxHolder::TConstPtr& GetPhyTx(ui32 idx) const;
     TKqpPhyTxHolder::TConstPtr GetPhyTxOrEmpty(ui32 idx) const;

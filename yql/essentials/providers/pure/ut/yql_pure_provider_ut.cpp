@@ -23,7 +23,6 @@
 #include <util/string/printf.h>
 #include <util/string/strip.h>
 #include <util/string/builder.h>
-#include <util/string/printf.h>
 
 namespace NYql {
 
@@ -92,6 +91,7 @@ TExprNode::TPtr ParseAndAnnotate(const TStringBuf program, TExprContext& exprCtx
 struct TSettings {
     bool SExpr = false;
     TVector<TString> EnabledFlags;
+    TVector<TString> EnabledHostSettings;
     bool Pretty = false;
     TQContext QContext;
     TUserDataTable UserData;
@@ -110,6 +110,11 @@ TString Run(const TString& query, TSettings settings = {}, TString* statistics =
         auto* flag = config.MutableYqlCore()->AddFlags();
         flag->SetName(name);
         flag->AddArgs("true");
+    }
+    for (const auto& name : settings.EnabledHostSettings) {
+        auto* setting = config.MutableRuntimeSettings()->AddHostSettings();
+        setting->SetName(name);
+        setting->SetValue("true");
     }
     factory.SetGatewaysConfig(&config);
     TProgramPtr program = factory.Create("-stdin-", query, {}, EHiddenMode::Disable, settings.QContext);
@@ -152,6 +157,76 @@ TString Run(const TString& query, TSettings settings = {}, TString* statistics =
 } // namespace
 
 Y_UNIT_TEST_SUITE(TPureProviderTests) {
+Y_UNIT_TEST(SwitchEmptyInputWithConstantHandler) {
+    const TString query = R"((
+        (let type (ListType (DataType 'String)))
+        (let input (Iterator (Unpickle type (Pickle (List type)))))
+        (let handler (lambda '(unused) (Iterator (AsList (String 'marker)))))
+        (let result (Switch input '0 '('0) handler))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) (Collect result) '()))
+        (return (Commit! world sink))
+    ))";
+    const auto legacy = NYT::NodeFromYsonString(Run(query, {.SExpr = true}))[0]["Write"][0]["Data"];
+    UNIT_ASSERT_VALUES_EQUAL(legacy.AsList().size(), 1U);
+    UNIT_ASSERT_VALUES_EQUAL(legacy[0].AsString(), "marker");
+
+    const auto optimizerOnly = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedSwitchBehavior"}}))[0]["Write"][0]["Data"];
+    UNIT_ASSERT_C(optimizerOnly == legacy, NYT::NodeToYsonString(optimizerOnly));
+
+    const auto fixed = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedSwitchBehavior"}, .EnabledHostSettings = {"FixedSwitchBehavior"}}))[0]["Write"][0]["Data"];
+    UNIT_ASSERT(fixed.AsList().empty());
+}
+
+Y_UNIT_TEST(SwitchEmptyAlternativesWithIndependentHandlers) {
+    for (const bool fixed : {false, true}) {
+        TSettings settings{.SExpr = true};
+        if (fixed) {
+            settings.EnabledFlags = {"FixedSwitchBehavior"};
+            settings.EnabledHostSettings = {"FixedSwitchBehavior"};
+        }
+        for (const bool liveHandlerEmits : {false, true}) {
+            const auto query = Sprintf(R"((
+                (let empty (List (ListType (DataType 'String))))
+                (let live (AsList (String 'input)))
+                (let data (Iterator (Mux '(empty live empty))))
+                (let result (Switch data '0
+                    '('0 '2) (lambda '(unused) (Iterator (AsList (String 'absent))))
+                    '('1) (lambda '(unused) (Iterator %s))))
+                (let sink (DataSink 'result))
+                (let world (Write! world sink (Key) (Collect result) '()))
+                (return (Commit! world sink))
+            ))", liveHandlerEmits ? "(AsList (String 'present))" : "empty");
+            const auto data = NYT::NodeFromYsonString(Run(query, settings))[0]["Write"][0]["Data"];
+            UNIT_ASSERT_VALUES_EQUAL(data.AsList().size(), size_t(!fixed) + size_t(liveHandlerEmits));
+            if (!fixed) {
+                UNIT_ASSERT_VALUES_EQUAL(data[0][0].AsString(), "0");
+                UNIT_ASSERT_VALUES_EQUAL(data[0][1].AsString(), "absent");
+            }
+            if (liveHandlerEmits) {
+                UNIT_ASSERT_VALUES_EQUAL(data.AsList().back()[0].AsString(), "1");
+                UNIT_ASSERT_VALUES_EQUAL(data.AsList().back()[1].AsString(), "present");
+            }
+        }
+    }
+}
+
+Y_UNIT_TEST(SwitchEmptyInputSkipsIndependentFlatMapSource) {
+    const TString query = R"((
+        (let type (ListType (DataType 'String)))
+        (let input (Iterator (Unpickle type (Pickle (List type)))))
+        (let condition (Unpickle (DataType 'Bool) (Pickle (Bool 'false))))
+        (let source (Iterator (Ensure (AsList (String 'value)) condition (String 'unexpected_fetch))))
+        (let handler (lambda '(items) (FlatMap source (lambda '(prefix)
+            (Map items (lambda '(item) (Concat prefix item)))))))
+        (let sink (DataSink 'result))
+        (let world (Write! world sink (Key) (Collect (Switch input '0 '('0) handler)) '()))
+        (return (Commit! world sink))
+    ))";
+    const auto fixed = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedSwitchBehavior"}, .EnabledHostSettings = {"FixedSwitchBehavior"}}))[0]["Write"][0]["Data"];
+    UNIT_ASSERT(fixed.AsList().empty());
+}
+
 Y_UNIT_TEST(ToFlowScopeDependenciesDoNotRestartInput) {
     // A third row detects a restarted flow without letting the regression loop forever.
     for (const ui64 count : {0ULL, 1ULL, 2ULL}) {
@@ -215,9 +290,9 @@ Y_UNIT_TEST(LMapEmptyInput) {
                     (return (Commit! world sink))
                 ))", empty ? "(List (ListType (DataType 'Int32)))" : "(AsList (Int32 '1) (Int32 '2))", callable, handler);
                 const auto data = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
-                UNIT_ASSERT_VALUES_EQUAL(data.AsList().size(), 2u);
+                UNIT_ASSERT_VALUES_EQUAL(data.AsList().size(), 2U);
                 for (const auto& result : data.AsList()) {
-                    UNIT_ASSERT_VALUES_EQUAL_C(result.AsList().size(), empty ? 0u : 1u, query << NYT::NodeToYsonString(data));
+                    UNIT_ASSERT_VALUES_EQUAL_C(result.AsList().size(), empty ? 0U : 1U, query << NYT::NodeToYsonString(data));
                     if (!empty) {
                         UNIT_ASSERT_VALUES_EQUAL(result[0].AsString(), "2");
                     }
@@ -253,7 +328,7 @@ Y_UNIT_TEST(LMapDoesNotDrainInputAfterHandlerFinishes) {
         (return (Commit! world sink))
     ))";
     const auto data = NYT::NodeFromYsonString(Run(query, {.SExpr = true, .EnabledFlags = {"FixedPartitionsByKeysAndLMapBehavior"}}))[0]["Write"][0]["Data"];
-    UNIT_ASSERT_VALUES_EQUAL(data.AsList().size(), 1u);
+    UNIT_ASSERT_VALUES_EQUAL(data.AsList().size(), 1U);
     UNIT_ASSERT_VALUES_EQUAL(data[0].AsString(), "1");
 }
 
@@ -647,7 +722,7 @@ Y_UNIT_TEST(PartitionByKeyEmptyInput) {
                 ))", empty ? 2 : 0, input, handlerResult);
                 const auto result = Run(query, {.SExpr = true});
                 const auto rows = NYT::NodeFromYsonString(result)[0]["Write"][0]["Data"].AsList();
-                UNIT_ASSERT_VALUES_EQUAL_C(rows.size(), empty ? 0u : 1u, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(rows.size(), empty ? 0U : 1U, query);
                 if (!empty) {
                     UNIT_ASSERT_VALUES_EQUAL(rows.front().AsString(), "42");
                 }

@@ -36,26 +36,6 @@
 
 namespace NYdb::inline Dev::NTopic {
 
-namespace {
-
-using NKafka::ReadKafkaBatchHeader;
-
-size_t GetReadMessageCount(const Ydb::Topic::StreamReadMessage_ReadResponse_MessageData& messageData, int32_t codec) {
-    const auto& dataBytes = messageData.data();
-
-    switch (codec) {
-        case Ydb::Topic::CODEC_KAFKA_BATCH:
-            if (const auto header = NKafka::ReadKafkaBatchHeader(dataBytes)) {
-                return static_cast<size_t>(header->RecordsCount);
-            }
-            return 1;
-        default:
-            return 1;
-    }
-}
-
-} // namespace
-
 inline void CountDeliveredMessages(const TReadSessionEvent::TDataReceivedEvent& event) {
     const auto& partitionStream = static_cast<const TPartitionStreamImpl<false>&>(*event.GetPartitionSession());
     if (const auto& metricsTopic = partitionStream.GetMetricsTopic()) {
@@ -675,7 +655,13 @@ inline void TSingleClusterReadSessionImpl<false>::InitImpl(TDeferredActions<fals
         init.set_partition_max_in_flight_bytes(*Settings.PartitionMaxInFlightBytes_);
     }
 
-    init.set_is_batching_supported(true);
+    auto* clientCodecs = init.mutable_client_codecs();
+    clientCodecs->add_codecs(Ydb::Topic::CODEC_RAW);
+    for (const auto codecId : TCodecMap::GetTheCodecMap().GetRegisteredCodecIds()) {
+        if (codecId != Ydb::Topic::CODEC_RAW) {
+            clientCodecs->add_codecs(codecId);
+        }
+    }
 
     for (const TTopicReadSettings& topic : Settings.Topics_) {
         auto* topicSettings = init.add_topics_read_settings();
@@ -1495,12 +1481,11 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
                 if (firstOffset == std::numeric_limits<i64>::max()) {
                     firstOffset = messageData.offset();
                 }
-                const ui64 logicalMessageCount = GetReadMessageCount(messageData, batch.codec());
                 const i64 messageSize = static_cast<i64>(messageData.data().size());
                 CompressedDataSize += messageSize;
                 *Settings.Counters_->BytesInflightTotal += messageSize;
                 *Settings.Counters_->BytesInflightCompressed += messageSize;
-                *Settings.Counters_->MessagesInflight += logicalMessageCount;
+                ++*Settings.Counters_->MessagesInflight;
 
                 // Deliver control payloads to the client without making their dummy
                 // offset part of the read position or the ranges awaiting a commit.
@@ -1511,16 +1496,34 @@ inline void TSingleClusterReadSessionImpl<false>::OnReadDoneImpl(
                 }
 
                 // Check offsets continuity.
-                // A message may start below the desired offset when a multi-message batch
-                // is redelivered as a whole blob after restarting from an offset inside it.
                 if (messageData.offset() > desiredOffset) {
                     bool res = partitionStream->AddToCommitRanges(desiredOffset, messageData.offset(), GetRangesMode());
                     Y_ABORT_UNLESS(res);
                 }
 
                 currentOffset = messageData.offset();
-                desiredOffset = Max(desiredOffset, currentOffset + static_cast<i64>(logicalMessageCount));
-                partitionStream->UpdateMaxReadOffset(currentOffset + static_cast<i64>(logicalMessageCount) - 1);
+                desiredOffset = Max(desiredOffset, currentOffset + 1);
+                partitionStream->UpdateMaxReadOffset(currentOffset);
+            }
+            for (const auto& encodedBatch : batch.encoded_batch()) {
+                const i64 startOffset = encodedBatch.offsets().start();
+                const i64 endOffset = encodedBatch.offsets().end();
+                if (firstOffset == std::numeric_limits<i64>::max()) {
+                    firstOffset = startOffset;
+                }
+                const i64 messageSize = static_cast<i64>(encodedBatch.data().size());
+                CompressedDataSize += messageSize;
+                *Settings.Counters_->BytesInflightTotal += messageSize;
+                *Settings.Counters_->BytesInflightCompressed += messageSize;
+                *Settings.Counters_->MessagesInflight += encodedBatch.messages_count();
+
+                if (startOffset > desiredOffset) {
+                    bool res = partitionStream->AddToCommitRanges(desiredOffset, startOffset, GetRangesMode());
+                    Y_ABORT_UNLESS(res);
+                }
+
+                desiredOffset = Max(desiredOffset, endOffset);
+                partitionStream->UpdateMaxReadOffset(endOffset - 1);
             }
         }
         if (firstOffset == std::numeric_limits<i64>::max()) {
@@ -3208,16 +3211,19 @@ TDataDecompressionInfo<UseMigrationProtocol>::TDataDecompressionInfo(
     i64 messagesCount = 0;
 
     for (const auto& batch : ServerMessage.batches()) {
-        DecompressedData.emplace_back();
-        DecompressedData.back().resize(static_cast<size_t>(batch.message_data_size()));
+        size_t batchSize = batch.message_data_size();
         for (const auto& messageData : batch.message_data()) {
             compressedSize += messageData.data().size();
-            if constexpr (UseMigrationProtocol) {
-                ++messagesCount;
-            } else {
-                messagesCount += static_cast<i64>(GetReadMessageCount(messageData, batch.codec()));
+            ++messagesCount;
+        }
+        if constexpr (!UseMigrationProtocol) {
+            batchSize += batch.encoded_batch_size();
+            for (const auto& encodedBatch : batch.encoded_batch()) {
+                compressedSize += encodedBatch.data().size();
+                messagesCount += encodedBatch.messages_count();
             }
         }
+        DecompressedData.emplace_back(batchSize);
     }
 
     MessagesInflight = messagesCount;
@@ -3300,7 +3306,7 @@ void TDataDecompressionInfo<UseMigrationProtocol>::PutDecompressionError(std::ex
         std::lock_guard guard(DecompressionErrorsStructLock);
         DecompressionErrors.resize(ServerMessage.batches_size());
         for (size_t batch = 0; batch < static_cast<size_t>(ServerMessage.batches_size()); ++batch) {
-            DecompressionErrors[batch].resize(static_cast<size_t>(ServerMessage.batches(batch).message_data_size()));
+            DecompressionErrors[batch].resize(DecompressedData[batch].size());
         }
 
         // Set barrier.
@@ -3362,16 +3368,31 @@ bool TDataDecompressionInfo<UseMigrationProtocol>::PlanDecompressionTasks(double
 
     while (CurrentDecompressingMessage.first < static_cast<size_t>(ServerMessage.batches_size())) {
         const auto& batch = ServerMessage.batches(CurrentDecompressingMessage.first);
+        size_t batchSize = batch.message_data_size();
+        if constexpr (!UseMigrationProtocol) {
+            batchSize += batch.encoded_batch_size();
+        }
 
-        if (CurrentDecompressingMessage.second < static_cast<size_t>(batch.message_data_size())) {
-            const auto& messageData = batch.message_data(CurrentDecompressingMessage.second);
-            const i64 size = static_cast<i64>(messageData.data().size());
-            const i64 estimatedDecompressedSize = messageData.uncompressed_size()
-                                                      ? static_cast<i64>(messageData.uncompressed_size())
+        if (CurrentDecompressingMessage.second < batchSize) {
+            i64 size = 0;
+            i64 uncompressedSize = 0;
+            size_t logicalMessagesCount = 1;
+            if (batch.message_data_size()) {
+                const auto& messageData = batch.message_data(CurrentDecompressingMessage.second);
+                size = static_cast<i64>(messageData.data().size());
+                uncompressedSize = messageData.uncompressed_size();
+            } else if constexpr (!UseMigrationProtocol) {
+                const auto& encodedBatch = batch.encoded_batch(CurrentDecompressingMessage.second);
+                size = static_cast<i64>(encodedBatch.data().size());
+                uncompressedSize = encodedBatch.uncompressed_size();
+                logicalMessagesCount = encodedBatch.messages_count();
+            }
+            const i64 estimatedDecompressedSize = uncompressedSize
+                                                      ? uncompressedSize
                                                       : static_cast<i64>(size * averageCompressionRatio);
             Y_ABORT_UNLESS(estimatedDecompressedSize >= 0);
 
-            task.Add(CurrentDecompressingMessage.first, CurrentDecompressingMessage.second, size, estimatedDecompressedSize);
+            task.Add(CurrentDecompressingMessage.first, CurrentDecompressingMessage.second, size, estimatedDecompressedSize, logicalMessagesCount);
 
             bool pushRes = session->GetEventsQueue()->PushDataEvent(partitionStream,
                                                      CurrentDecompressingMessage.first,
@@ -3387,7 +3408,7 @@ bool TDataDecompressionInfo<UseMigrationProtocol>::PlanDecompressionTasks(double
 
         ++CurrentDecompressingMessage.second;
 
-        if (CurrentDecompressingMessage.second >= static_cast<size_t>(batch.message_data_size())) { // next batch
+        if (CurrentDecompressingMessage.second >= batchSize) { // next batch
             ++CurrentDecompressingMessage.first;
             CurrentDecompressingMessage.second = 0;
         }
@@ -3424,6 +3445,93 @@ TDataDecompressionInfo<UseMigrationProtocol>::BuildDecompressedData(TIntrusivePt
                                                                     size_t messageIndex,
                                                                     const TDecompressionResult& codecResult)
 {
+    if constexpr (!UseMigrationProtocol) {
+        if (ServerMessage.batches(batchIndex).encoded_batch_size() > 0) {
+            return BuildDecompressedBatchData(std::move(partitionStream), batchIndex, messageIndex, codecResult);
+        }
+    }
+    return BuildDecompressedMessageData(std::move(partitionStream), batchIndex, messageIndex, codecResult);
+}
+
+template<bool UseMigrationProtocol>
+typename TDataDecompressionInfo<UseMigrationProtocol>::TDecompressedData
+TDataDecompressionInfo<UseMigrationProtocol>::BuildDecompressedBatchData(TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>> partitionStream,
+                                                                    size_t batchIndex,
+                                                                    size_t messageIndex,
+                                                                    const TDecompressionResult& codecResult)
+requires (!UseMigrationProtocol)
+{
+    TDecompressedData result;
+    auto& batch = *ServerMessage.mutable_batches(batchIndex);
+    const auto& meta = GetBatchMeta(batchIndex);
+    const TInstant batchWriteTimestamp = TInstant::MilliSeconds(
+        ::google::protobuf::util::TimeUtil::TimestampToMilliseconds(batch.written_at()));
+    auto& encodedBatch = *batch.mutable_encoded_batch(messageIndex);
+    const ui64 startOffset = encodedBatch.offsets().start();
+    const i64 createdAtMs = ::google::protobuf::util::TimeUtil::TimestampToMilliseconds(encodedBatch.created_at());
+    const auto createTime = TInstant::MilliSeconds(createdAtMs);
+    const auto error = GetDecompressionError(batchIndex, messageIndex);
+    result.MessagesTaken = encodedBatch.messages_count();
+
+    if (GetDoDecompress() && !error) {
+        for (size_t i = 0; i < codecResult.Messages.size(); ++i) {
+            const auto& decompressedMsg = codecResult.Messages[i];
+            ui64 offset = startOffset + i;
+            ui64 seqNo = codecResult.BatchBaseSequence ? *codecResult.BatchBaseSequence + i : 0;
+            TInstant recordCreateTime = createTime;
+            if (decompressedMsg.Meta) {
+                const auto& recordMeta = *decompressedMsg.Meta;
+                offset = startOffset + recordMeta.OffsetDelta;
+                seqNo = codecResult.BatchBaseSequence.value_or(0) + recordMeta.SequenceDelta;
+                recordCreateTime = TInstant::MilliSeconds(NKafka::GetRecordTimestamp(
+                    codecResult.BatchBaseTimestampMs.value_or(createdAtMs), recordMeta.TimestampDelta));
+            }
+            if (offset < CommittedOffset) {
+                continue;
+            }
+
+            const auto messageMeta = MakeIntrusive<TMessageMeta>();
+            messageMeta->Fields = decompressedMsg.MessageMeta;
+            TReadSessionEvent::TDataReceivedEvent::TMessageInformation messageInfo(
+                offset, batch.producer_id(), seqNo, recordCreateTime, batchWriteTimestamp,
+                meta, messageMeta, decompressedMsg.Data.size(), batch.producer_id());
+            result.DataSize += decompressedMsg.Data.size();
+            result.Messages.emplace_back(decompressedMsg.Data, nullptr, std::move(messageInfo), partitionStream);
+        }
+    } else {
+        ui64 seqNo = 0;
+        if (batch.codec() == Ydb::Topic::CODEC_BATCH_KAFKA) {
+            if (const auto header = NKafka::ReadKafkaBatchHeader(encodedBatch.data())) {
+                const auto [status, baseSeqNo] = NKafka::GetBatchBaseSeqNo(*header);
+                if (status == NKafka::EKafkaErrors::NONE_ERROR) {
+                    seqNo = baseSeqNo;
+                }
+            }
+        }
+
+        TReadSessionEvent::TDataReceivedEvent::TMessageInformation messageInfo(
+            startOffset, batch.producer_id(), seqNo, createTime, batchWriteTimestamp,
+            meta, MakeIntrusive<TMessageMeta>(), encodedBatch.uncompressed_size(), batch.producer_id(), encodedBatch.messages_count());
+        messageInfo.CommitOffset = Max(startOffset, CommittedOffset);
+        if (GetDoDecompress()) {
+            result.Messages.emplace_back(encodedBatch.data(), error, std::move(messageInfo), partitionStream);
+        } else {
+            result.CompressedMessages.emplace_back(static_cast<ECodec>(batch.codec()), encodedBatch.data(),
+                                                    std::move(messageInfo), partitionStream);
+        }
+        result.DataSize = encodedBatch.data().size();
+    }
+    encodedBatch.clear_data();
+    return result;
+}
+
+template<bool UseMigrationProtocol>
+typename TDataDecompressionInfo<UseMigrationProtocol>::TDecompressedData
+TDataDecompressionInfo<UseMigrationProtocol>::BuildDecompressedMessageData(TIntrusivePtr<TPartitionStreamImpl<UseMigrationProtocol>> partitionStream,
+                                                                    size_t batchIndex,
+                                                                    size_t messageIndex,
+                                                                    const TDecompressionResult& codecResult)
+{
     TDecompressedData result;
     auto& msg = GetServerMessage();
     i64 minOffset = Max<i64>();
@@ -3437,6 +3545,7 @@ TDataDecompressionInfo<UseMigrationProtocol>::BuildDecompressedData(TIntrusivePt
             return TInstant::MilliSeconds(::google::protobuf::util::TimeUtil::TimestampToMilliseconds(batch.written_at()));
         }
     }();
+
     auto& messageData = *batch.mutable_message_data(messageIndex);
 
     result.MessagesTaken = 1;
@@ -3518,8 +3627,7 @@ TDataDecompressionInfo<UseMigrationProtocol>::BuildDecompressedData(TIntrusivePt
                 meta,
                 messageMeta,
                 messageData.uncompressed_size(),
-                messageData.message_group_id(),
-                GetReadMessageCount(messageData, batch.codec())
+                messageData.message_group_id()
         );
 
         minOffset = Min(minOffset, static_cast<i64>(messageData.offset()));
@@ -3597,7 +3705,19 @@ size_t TDataDecompressionInfo<UseMigrationProtocol>::GetPreparedDataSize(size_t 
     if (data.MessagesTaken > 0) {
         return data.DataSize;
     }
-    return GetServerMessage().batches(batch).message_data(message).data().size();
+    return GetSourceDataSize(batch, message);
+}
+
+template<bool UseMigrationProtocol>
+size_t TDataDecompressionInfo<UseMigrationProtocol>::GetSourceDataSize(size_t batch, size_t message) const
+{
+    const auto& serverBatch = GetServerMessage().batches(batch);
+    if constexpr (!UseMigrationProtocol) {
+        if (serverBatch.encoded_batch_size() > 0) {
+            return serverBatch.encoded_batch(message).data().size();
+        }
+    }
+    return serverBatch.message_data(message).data().size();
 }
 
 template<bool UseMigrationProtocol>
@@ -3609,12 +3729,13 @@ size_t TDataDecompressionInfo<UseMigrationProtocol>::GetPreparedMessageCount(siz
     if (data.MessagesTaken > 0) {
         return data.MessagesTaken;
     }
-    if constexpr (UseMigrationProtocol) {
-        return 1;
-    } else {
+    if constexpr (!UseMigrationProtocol) {
         const auto& serverBatch = GetServerMessage().batches(batch);
-        return GetReadMessageCount(serverBatch.message_data(message), serverBatch.codec());
+        if (serverBatch.encoded_batch_size() > 0) {
+            return serverBatch.encoded_batch(message).messages_count();
+        }
     }
+    return 1;
 }
 
 template<bool UseMigrationProtocol>
@@ -3702,13 +3823,15 @@ void TDataDecompressionInfo<UseMigrationProtocol>::OnTaskCanceled(i64 sourceSize
 template <bool UseMigrationProtocol>
 void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::Add(size_t batch, size_t message,
                                                                            size_t sourceDataSize,
-                                                                           size_t estimatedDecompressedSize) {
+                                                                           size_t estimatedDecompressedSize,
+                                                                           size_t logicalMessagesCount) {
     if (Messages.empty() || Messages.back().Batch != batch) {
         Messages.push_back({ batch, { message, message + 1 } });
     }
     Messages.back().MessageRange.second = message + 1;
     SourceDataSize += sourceDataSize;
     EstimatedDecompressedSize += estimatedDecompressedSize;
+    LogicalMessagesCount += logicalMessagesCount;
     Ready->Batch = batch;
     Ready->Message = message;
 }
@@ -3737,16 +3860,26 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
     for (const TMessageRange& messages : Messages) {
         auto& batch = *parent->ServerMessage.mutable_batches(messages.Batch);
         for (size_t i = messages.MessageRange.first; i < messages.MessageRange.second; ++i) {
-            auto& data = *batch.mutable_message_data(i);
-
-            dataProcessed += static_cast<i64>(data.data().size());
-            minOffset = Min(minOffset, static_cast<i64>(data.offset()));
-            maxOffset = Max(maxOffset, static_cast<i64>(data.offset()));
+            const TStringType* payload = nullptr;
+            if (batch.message_data_size()) {
+                const auto& messageData = batch.message_data(i);
+                payload = &messageData.data();
+                minOffset = Min(minOffset, static_cast<i64>(messageData.offset()));
+                maxOffset = Max(maxOffset, static_cast<i64>(messageData.offset()));
+            } else if constexpr (!UseMigrationProtocol) {
+                const auto& encodedBatch = batch.encoded_batch(i);
+                payload = &encodedBatch.data();
+                minOffset = Min(minOffset, static_cast<i64>(encodedBatch.offsets().start()));
+                maxOffset = Max(maxOffset, static_cast<i64>(encodedBatch.offsets().end()) - 1);
+            }
+            Y_ABORT_UNLESS(payload);
+            dataProcessed += static_cast<i64>(payload->size());
 
             TDecompressionResult codecResult;
             try {
                 if (parent->DoDecompress) {
                     if constexpr (UseMigrationProtocol) {
+                        auto& data = *batch.mutable_message_data(i);
                         if (data.codec() != Ydb::PersQueue::V1::CODEC_RAW
                             && data.codec() != Ydb::PersQueue::V1::CODEC_UNSPECIFIED
                         ) {
@@ -3767,10 +3900,10 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
                             TReaderDecompressionMetrics::TTask::Start(timings, PartitionStream->GetMetricsTopic(), parent->ReceivedAt);
                             const ICodec* codecImpl = TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(batch.codec()));
                             auto timer = TReaderDecompressionMetrics::TTask::TimeCodec(timings, batch.codec());
-                            codecResult = codecImpl->DecompressData(data.data());
+                            codecResult = codecImpl->DecompressData(*payload);
                         } else {
                             codecResult.Messages.push_back(TDecompressedMessage{
-                                .Data = std::string(data.data()),
+                                .Data = std::string(*payload),
                                 .Meta = std::nullopt,
                             });
                         }
@@ -3783,14 +3916,14 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
                     session->GetLog() << TLOG_INFO << "Error decompressing data: " << CurrentExceptionMessage();
                     if constexpr (!UseMigrationProtocol) {
                         if (session->ReaderMetrics) {
-                            session->ReaderMetrics->GetBufferMetrics().DropUndecoded(parent.get(), batch.codec(), data.data());
+                            session->ReaderMetrics->GetBufferMetrics().DropUndecoded(parent.get(), batch.codec(), *payload);
                         }
                     }
                 }
 
                 if (codecResult.Messages.empty()) {
                     codecResult.Messages.push_back(TDecompressedMessage{
-                        .Data = std::string(data.data()),
+                        .Data = std::string(*payload),
                         .Meta = std::nullopt,
                     });
                 }

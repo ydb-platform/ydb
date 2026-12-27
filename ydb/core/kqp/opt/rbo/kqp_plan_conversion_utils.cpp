@@ -344,9 +344,9 @@ TIntrusivePtr<IOperator> PlanConverter::ExprNodeToOperator(TExprNode::TPtr node)
     Y_DEFER { BindingContext = parentContext; };
     const TImportKey key{node.Get(), BindingContext};
     if (const auto it = Converted.find(key); it != Converted.end()) {
-        auto port = it->second.Hub->AddOutput();
+        auto replicateOutput = it->second.Hub->AddOutput();
         auto bindings = std::make_shared<TExpression::TBindings>(*it->second.Bindings);
-        const auto& rebindings = port->GetRebindings();
+        const auto& rebindings = replicateOutput->GetRebindings();
         for (auto& [name, id] : *bindings) {
             id = *rebindings.Find(id);
         }
@@ -354,7 +354,7 @@ TIntrusivePtr<IOperator> PlanConverter::ExprNodeToOperator(TExprNode::TPtr node)
             Projections[key] = RebindProjection(*it->second.Projection, rebindings);
         }
         OutputBindings[key] = std::move(bindings);
-        return port;
+        return replicateOutput;
     }
     Y_ENSURE(Imported.insert(key).second, "Repeated import without a shared source edge");
 
@@ -607,7 +607,7 @@ TIntrusivePtr<IOperator> PlanConverter::ConvertTKqpOpJoin(TExprNode::TPtr node) 
     auto right = ExprNodeToOperator(source.RightInput().Ptr());
     const auto rightBindings = *GetBindings(source.RightInput().Ptr());
     Y_ENSURE(!left->GetOutputIUs().HasAny(right->GetOutputIUs()),
-        "Shared Join inputs must already use distinct Replicate ports");
+        "Shared Join inputs must already use distinct Replicate outputs");
 
     TPairedIUs keys;
     for (const auto& key : source.JoinKeys()) {

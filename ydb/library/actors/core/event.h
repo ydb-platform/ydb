@@ -12,6 +12,11 @@
 #include <util/system/hp_timer.h>
 #include <util/generic/maybe.h>
 
+#include <memory>
+#include <new>
+#include <type_traits>
+#include <utility>
+
 namespace NInterconnect::NRdma {
     class IMemPool;
 }
@@ -22,9 +27,11 @@ namespace NActors {
 
     class IEventBase
         : TNonCopyable {
-    public:
-        // actual typing is performed by IEventHandle
+        // Non-null only for an explicitly reserved local payload.
+        virtual void* LocalPayloadStorage() noexcept { return nullptr; }
+        friend class IEventHandle;
 
+    public:
         virtual ~IEventBase() {
         }
 
@@ -46,6 +53,41 @@ namespace NActors {
         }
         virtual TEventSerializationInfo CreateSerializationInfo(bool /*allowExternalDataChannel*/) const { return {}; }
     };
+
+    namespace NEventBundle {
+        void* AllocatePayload(size_t size, size_t alignment);
+        void ReleasePayload(void* payload) noexcept;
+
+        template <class TEv, class... TArgs>
+        inline TEv* ConstructPayload(void* storage, TArgs&&... args) {
+            try {
+                auto* event = ::new (storage) TEv(std::forward<TArgs>(args)...);
+                using TLocal = typename TEv::TLocalEventBase;
+                static_cast<TLocal*>(event)->PayloadStorage = storage;
+                return event;
+            } catch (...) {
+                ReleasePayload(storage);
+                throw;
+            }
+        }
+    }
+
+    // Local events reserve their first handle. Generic senders can use the
+    // same factory for wire events, which retain their ordinary allocation.
+    template <class TEv, class... TArgs>
+    [[nodiscard]] inline TEv* NewEvent(TArgs&&... args) {
+        if constexpr (requires { typename TEv::TLocalEventBase; }) {
+            void* storage = NEventBundle::AllocatePayload(sizeof(TEv), alignof(TEv));
+            return NEventBundle::ConstructPayload<TEv>(storage, std::forward<TArgs>(args)...);
+        } else {
+            return new TEv(std::forward<TArgs>(args)...);
+        }
+    }
+
+    template <class TEv, class... TArgs>
+    [[nodiscard]] inline std::unique_ptr<TEv> MakeEventUnique(TArgs&&... args) {
+        return std::unique_ptr<TEv>(NewEvent<TEv>(std::forward<TArgs>(args)...));
+    }
 
     template <typename TEventType>
     class TEventHandle;
@@ -80,12 +122,12 @@ namespace NActors {
         inline TEv* CastAsLocal() const noexcept {
             auto fits = GetTypeRewrite() == TEv::EventType;
 
-            return fits ? static_cast<TEv*>(Event.Get()) : nullptr;
+            return fits ? static_cast<TEv*>(Event.get()) : nullptr;
         }
 
         template <typename TEv>
         inline TEv* StaticCastAsLocal() const noexcept {  // blind cast
-            return static_cast<TEv*>(Event.Get());
+            return static_cast<TEv*>(Event.get());
         }
 
         template <typename TEv>
@@ -111,7 +153,7 @@ namespace NActors {
                     // Note: we require Load to return the correct derived type
                     // This makes sure static_cast below is always type-safe
                     TEventType* loaded = TEventType::Load(Buffer ? Buffer.Get() : &EmptyBuffer);
-                    Event.Reset(loaded);
+                    Event.reset(loaded);
                     Buffer.Reset();
                 } else {
                     Y_ENSURE(false, "Event type " << Type << " cannot be loaded by class " << TypeName<TEventType>());
@@ -119,7 +161,7 @@ namespace NActors {
             }
 
             if (Event) {
-                return static_cast<TEventType*>(Event.Get());
+                return static_cast<TEventType*>(Event.get());
             }
 
             Y_ENSURE(false, "Failed to Load() event type " << Type << " class " << TypeName<TEventType>());
@@ -128,7 +170,7 @@ namespace NActors {
         template <typename T>
         TAutoPtr<T> Release() {
             TAutoPtr<T> x = Get<T>();
-            Y_UNUSED(Event.Release());
+            Y_UNUSED(Event.release());
             Buffer.Reset();
             return x;
         }
@@ -188,13 +230,16 @@ namespace NActors {
         }
 
     private:
-        THolder<IEventBase> Event;
+        std::unique_ptr<IEventBase> Event;
         TIntrusivePtr<TEventSerializedData> Buffer;
 
         TActorId RewriteRecipient;
         ui32 RewriteType;
+        bool Bundled = false;
 
-        THolder<TOnNondelivery> OnNondeliveryHolder; // only for local events
+        std::unique_ptr<TOnNondelivery> OnNondeliveryHolder; // only for local events
+
+        static void DestroyBundled(IEventHandle* event) noexcept;
 
     public:
         void Rewrite(ui32 typeRewrite, TActorId recipientRewrite) {
@@ -216,7 +261,7 @@ namespace NActors {
         }
 
         TActorId GetForwardOnNondeliveryRecipient() const {
-            return OnNondeliveryHolder.Get() ? OnNondeliveryHolder->Recipient : TActorId();
+            return OnNondeliveryHolder ? OnNondeliveryHolder->Recipient : TActorId();
         }
 
 #ifndef NDEBUG
@@ -243,8 +288,31 @@ namespace NActors {
         }
 #endif
 
-        IEventHandle(const TActorId& recipient, const TActorId& sender, IEventBase* ev, TEventFlags flags = 0, ui64 cookie = 0,
-                     const TActorId* forwardOnNondelivery = nullptr, NWilson::TTraceId traceId = {})
+        static void operator delete(IEventHandle* event, std::destroying_delete_t, size_t size) noexcept {
+            if (event->Bundled) {
+                DestroyBundled(event);
+            } else {
+                event->~IEventHandle();
+                ::operator delete(event, size);
+            }
+        }
+
+        static void operator delete(void* event) noexcept {
+            ::operator delete(event);
+        }
+
+        static void operator delete(IEventHandle* event, std::destroying_delete_t, size_t size, std::align_val_t alignment) noexcept {
+            event->~IEventHandle();
+            ::operator delete(event, size, alignment);
+        }
+
+        static void operator delete(void* event, std::align_val_t alignment) noexcept {
+            ::operator delete(event, alignment);
+        }
+
+    private:
+        IEventHandle(const TActorId& recipient, const TActorId& sender, std::unique_ptr<IEventBase>&& ev, TEventFlags flags,
+                     ui64 cookie, const TActorId* forwardOnNondelivery, NWilson::TTraceId&& traceId, bool bundled)
             : Type(ev->Type())
             , Flags(ApplyGlobals(flags))
             , Recipient(recipient)
@@ -254,12 +322,47 @@ namespace NActors {
 #ifdef ACTORSLIB_COLLECT_EXEC_STATS
             , SendTime(0)
 #endif
-            , Event(ev)
             , RewriteRecipient(Recipient)
             , RewriteType(Type)
+            , Bundled(bundled)
         {
             if (forwardOnNondelivery)
-                OnNondeliveryHolder.Reset(new TOnNondelivery(*forwardOnNondelivery));
+                OnNondeliveryHolder = std::make_unique<TOnNondelivery>(*forwardOnNondelivery);
+            Event = std::move(ev);
+        }
+
+    public:
+        // Existing callers can still construct a separate envelope until they
+        // migrate to Create. Only Create can use a payload's reserved storage.
+        IEventHandle(const TActorId& recipient, const TActorId& sender, IEventBase* ev, TEventFlags flags = 0, ui64 cookie = 0,
+                     const TActorId* forwardOnNondelivery = nullptr, NWilson::TTraceId traceId = {})
+            : IEventHandle(recipient, sender, std::unique_ptr<IEventBase>(ev), flags, cookie, forwardOnNondelivery, std::move(traceId), false)
+        {}
+
+        // Takes ownership of ev. Forwarding a detached payload may require another
+        // envelope because the original handle can still be in use.
+        [[nodiscard]] static IEventHandle* Create(const TActorId& recipient, const TActorId& sender, IEventBase* ev,
+                                    TEventFlags flags = 0, ui64 cookie = 0,
+                                    const TActorId* forwardOnNondelivery = nullptr, NWilson::TTraceId traceId = {});
+
+        [[nodiscard]] static IEventHandle* Create(ui32 type, TEventFlags flags, const TActorId& recipient, const TActorId& sender,
+                                    TIntrusivePtr<TEventSerializedData> buffer, ui64 cookie,
+                                    const TActorId* forwardOnNondelivery = nullptr, NWilson::TTraceId traceId = {}) {
+            return new IEventHandle(type, flags, recipient, sender, std::move(buffer), cookie,
+                forwardOnNondelivery, std::move(traceId));
+        }
+
+        [[nodiscard]] static IEventHandle* Create(const TActorId& session, ui32 type, TEventFlags flags,
+                                    const TActorId& recipient, const TActorId& sender,
+                                    TIntrusivePtr<TEventSerializedData> buffer, ui64 cookie,
+                                    TScopeId originScopeId, NWilson::TTraceId traceId) {
+            return new IEventHandle(session, type, flags, recipient, sender, std::move(buffer), cookie,
+                originScopeId, std::move(traceId));
+        }
+
+        template <class... TArgs>
+        static std::unique_ptr<IEventHandle> CreateUnique(TArgs&&... args) {
+            return std::unique_ptr<IEventHandle>(Create(std::forward<TArgs>(args)...));
         }
 
         IEventHandle(ui32 type,
@@ -284,7 +387,7 @@ namespace NActors {
             , RewriteType(Type)
         {
             if (forwardOnNondelivery)
-                OnNondeliveryHolder.Reset(new TOnNondelivery(*forwardOnNondelivery));
+                OnNondeliveryHolder = std::make_unique<TOnNondelivery>(*forwardOnNondelivery);
         }
 
         // Special ctor for events from interconnect.
@@ -348,21 +451,21 @@ namespace NActors {
                     ythrow TWithBackTrace<yexception>() << "don't know how to load the event from buffer";
             }
 
-            return Event.Get();
+            return Event.get();
         }
 
         TAutoPtr<IEventBase> ReleaseBase() {
             TAutoPtr<IEventBase> x = GetBase();
-            Y_UNUSED(Event.Release());
+            Y_UNUSED(Event.release());
             Buffer.Reset();
             return x;
         }
 
         TAutoPtr<IEventHandle> Forward(const TActorId& dest) {
             if (Event)
-                return new IEventHandle(dest, Sender, Event.Release(), Flags, Cookie, nullptr, std::move(TraceId));
+                return Create(dest, Sender, Event.release(), Flags, Cookie, nullptr, std::move(TraceId));
             else
-                return new IEventHandle(Type, Flags, dest, Sender, Buffer, Cookie, nullptr, std::move(TraceId));
+                return Create(Type, Flags, dest, Sender, Buffer, Cookie, nullptr, std::move(TraceId));
         }
 
         TString GetTypeName() const;

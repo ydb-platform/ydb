@@ -86,6 +86,12 @@ Y_FORCE_INLINE bool EqualNativeLogical(EDataSlot slot, const void* packed, size_
 
 } // namespace NDqHashCombineLayoutPrivate
 
+inline NUdf::TUnboxedValuePod TDqHashCombineTupleLayout::TItem::ReadAvgSum(const void* storage) const {
+    const auto* payload = static_cast<const char*>(storage) + Offset;
+    return DataSlot == NUdf::EDataSlot::Decimal ? ReadUnaligned<NUdf::TUnboxedValuePod>(payload) :
+        NUdf::TUnboxedValuePod(ReadUnaligned<double>(payload));
+}
+
 Y_FORCE_INLINE bool TDqHashCombineTupleLayout::IsPresent(const void* storage, const TItem& item) const {
     return ReadUnaligned<ui32>(static_cast<const char*>(storage) + item.ValidityOffset) & item.ValidityMask;
 }
@@ -151,9 +157,13 @@ Y_FORCE_INLINE void TDqHashCombineTupleLayout::PackBorrowed(
         const auto& item = Items[i];
         PackNativeItem<ui32>(item, values[item.LogicalIndex], storage);
     }
-    for (size_t i = native32End; i < Items.size(); ++i) {
+    for (size_t i = native32End; i < Items.size() - AvgCount; ++i) {
         const auto& item = Items[i];
         PackNativeItem<ui16>(item, values[item.LogicalIndex], storage);
+    }
+    for (size_t i = Items.size() - AvgCount; i < Items.size(); ++i) {
+        const auto& item = Items[i];
+        PackAvg(item, values[item.LogicalIndex], storage);
     }
 }
 
@@ -202,42 +212,21 @@ Y_FORCE_INLINE void TDqHashCombineTupleLayout::PackMoveFrom(void* storage, TGetV
             PackNativeItem<ui64>(item, value, storage);
         } else if (item.Storage == EStorage::Native32) {
             PackNativeItem<ui32>(item, value, storage);
+        } else if (item.Storage == EStorage::Avg) {
+            PackAvg(item, value, storage);
         } else {
             PackNativeItem<ui16>(item, value, storage);
         }
-        pod = NUdf::TUnboxedValuePod{};
+        if (item.Storage != EStorage::Avg) {
+            pod = NUdf::TUnboxedValuePod{};
+        }
     }
 }
 
 template <typename TGetValue>
 Y_FORCE_INLINE void TDqHashCombineTupleLayout::PackMoveReplacingFrom(void* storage, TGetValue&& getValue) const {
     for (const auto& item : LogicalItems) {
-        auto value = getValue(item.LogicalIndex);
-        auto& pod = static_cast<NUdf::TUnboxedValuePod&>(value);
-        if (item.Storage == EStorage::Unboxed) {
-            auto* old = reinterpret_cast<NUdf::TUnboxedValuePod*>(static_cast<char*>(storage) + item.Offset);
-            old->UnRef();
-            *old = pod;
-        } else if (item.Storage == EStorage::String) {
-            auto replacement = TDqHashCombineString::Borrow(value).Copy();
-            auto* old = reinterpret_cast<TDqHashCombineString*>(static_cast<char*>(storage) + item.Offset);
-            old->Destroy();
-            *old = replacement;
-            pod.UnRef();
-        } else {
-            if (item.ValidityMask && !value.HasValue()) {
-                char* wordPtr = static_cast<char*>(storage) + item.ValidityOffset;
-                WriteUnaligned<ui32>(wordPtr, ReadUnaligned<ui32>(wordPtr) & ~item.ValidityMask);
-            }
-            if (item.Storage == EStorage::Native64) {
-                PackNativeItem<ui64>(item, value, storage);
-            } else if (item.Storage == EStorage::Native32) {
-                PackNativeItem<ui32>(item, value, storage);
-            } else {
-                PackNativeItem<ui16>(item, value, storage);
-            }
-        }
-        pod = NUdf::TUnboxedValuePod{};
+        ReplaceItem(storage, item, getValue(item.LogicalIndex));
     }
 }
 
@@ -271,11 +260,15 @@ Y_FORCE_INLINE void TDqHashCombineTupleLayout::UnpackCopyTo(
         destination.UnRef();
         static_cast<NUdf::TUnboxedValuePod&>(destination) = UnpackNativeItem<ui32>(item, storage);
     }
-    for (size_t i = native32End; i < Items.size(); ++i) {
+    for (size_t i = native32End; i < Items.size() - AvgCount; ++i) {
         const auto& item = Items[i];
         auto& destination = getDestination(item.LogicalIndex);
         destination.UnRef();
         static_cast<NUdf::TUnboxedValuePod&>(destination) = UnpackNativeItem<ui16>(item, storage);
+    }
+    for (size_t i = Items.size() - AvgCount; i < Items.size(); ++i) {
+        const auto& item = Items[i];
+        getDestination(item.LogicalIndex) = UnpackAvg(item, storage);
     }
 }
 
@@ -317,9 +310,52 @@ Y_FORCE_INLINE void TDqHashCombineTupleLayout::UnpackMoveTo(void* storage, TSetV
         const auto& item = Items[i];
         setValue(item.LogicalIndex, NUdf::TUnboxedValue(UnpackNativeItem<ui32>(item, storage)));
     }
-    for (size_t i = native32End; i < Items.size(); ++i) {
+    for (size_t i = native32End; i < Items.size() - AvgCount; ++i) {
         const auto& item = Items[i];
         setValue(item.LogicalIndex, NUdf::TUnboxedValue(UnpackNativeItem<ui16>(item, storage)));
+    }
+    for (size_t i = Items.size() - AvgCount; i < Items.size(); ++i) {
+        const auto& item = Items[i];
+        setValue(item.LogicalIndex, UnpackAvg(item, storage));
+    }
+}
+
+Y_FORCE_INLINE NUdf::TUnboxedValue TDqHashCombineTupleLayout::CopyItem(const void* storage, const TItem& item) const {
+    switch (item.Storage) {
+        case EStorage::Unboxed: return NUdf::TUnboxedValue(*reinterpret_cast<const NUdf::TUnboxedValuePod*>(static_cast<const char*>(storage) + item.Offset));
+        case EStorage::String: return GetString(storage, item.LogicalIndex).ToValue();
+        case EStorage::Native64: return NUdf::TUnboxedValue(UnpackNativeItem<ui64>(item, storage));
+        case EStorage::Native32: return NUdf::TUnboxedValue(UnpackNativeItem<ui32>(item, storage));
+        case EStorage::Native16: return NUdf::TUnboxedValue(UnpackNativeItem<ui16>(item, storage));
+        case EStorage::Avg: return UnpackAvg(item, storage);
+    }
+}
+
+Y_FORCE_INLINE void TDqHashCombineTupleLayout::ReplaceItem(void* storage, const TItem& item, NUdf::TUnboxedValue value) const {
+    if (item.Storage == EStorage::Unboxed) {
+        auto* old = reinterpret_cast<NUdf::TUnboxedValuePod*>(static_cast<char*>(storage) + item.Offset);
+        old->UnRef();
+        *old = value;
+        static_cast<NUdf::TUnboxedValuePod&>(value) = NUdf::TUnboxedValuePod{};
+        return;
+    }
+    if (item.ValidityMask && !value.HasValue()) {
+        auto* word = static_cast<char*>(storage) + item.ValidityOffset;
+        WriteUnaligned<ui32>(word, ReadUnaligned<ui32>(word) & ~item.ValidityMask);
+    }
+    switch (item.Storage) {
+        case EStorage::String: {
+            auto replacement = TDqHashCombineString::Borrow(value).Copy();
+            auto* old = reinterpret_cast<TDqHashCombineString*>(static_cast<char*>(storage) + item.Offset);
+            old->Destroy();
+            *old = replacement;
+            break;
+        }
+        case EStorage::Native64: PackNativeItem<ui64>(item, value, storage); break;
+        case EStorage::Native32: PackNativeItem<ui32>(item, value, storage); break;
+        case EStorage::Native16: PackNativeItem<ui16>(item, value, storage); break;
+        case EStorage::Avg: PackAvg(item, value, storage); break;
+        case EStorage::Unboxed: Y_ABORT("Unexpected unboxed item");
     }
 }
 
@@ -358,6 +394,13 @@ Y_FORCE_INLINE bool TDqHashCombineTupleLayout::Equals(const void* left, const vo
             if (!lhsPresent) {
                 continue;
             }
+        }
+        if (item.Storage == EStorage::Avg) {
+            if (NUdf::CompareValues(*item.DataSlot, item.ReadAvgSum(left), item.ReadAvgSum(right)) ||
+                !NDqHashCombineLayoutPrivate::EqualNative<ui64>(left, right, item.AvgCountOffset())) {
+                return false;
+            }
+            continue;
         }
         if (!NDqHashCombineLayoutPrivate::EqualNative(*item.DataSlot, left, right, item.Offset)) {
             return false;
@@ -405,6 +448,13 @@ inline bool TDqHashCombineTupleLayout::EqualsLogical(
             if (!storedPresent) {
                 continue;
             }
+        }
+        if (item.Storage == EStorage::Avg) {
+            if (NUdf::CompareValues(*item.DataSlot, item.ReadAvgSum(packed), value.GetElement(0)) ||
+                !NDqHashCombineLayoutPrivate::EqualNativeLogical<ui64>(packed, item.AvgCountOffset(), value.GetElement(1))) {
+                return false;
+            }
+            continue;
         }
         if (!NDqHashCombineLayoutPrivate::EqualNativeLogical(*item.DataSlot, packed, item.Offset, value)) {
             return false;

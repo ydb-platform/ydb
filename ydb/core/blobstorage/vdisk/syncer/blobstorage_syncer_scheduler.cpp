@@ -76,7 +76,7 @@ namespace NKikimr {
         };
 
         void Bootstrap(const TActorContext &ctx) {
-            ctx.Send(GetNameserviceActorId(), new TEvInterconnect::TEvListNodes());
+            ctx.Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvListNodes>());
             Become(&TThis::StateFunc);
         }
 
@@ -84,8 +84,8 @@ namespace NKikimr {
             TStringStream str;
             TPrinter printer(*GInfo, ev);
             SyncerData->Neighbors->OutputHtmlTable(str, printer);
-            ctx.Send(Ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::SyncerInfoId));
-            ctx.Send(NotifyId, new TEvents::TEvGone());
+            ctx.Send(Ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::SyncerInfoId));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             Die(ctx);
         }
 
@@ -161,7 +161,7 @@ namespace NKikimr {
 
         void Handle(TEvSyncerCommitDone::TPtr &ev, const TActorContext &ctx) {
             Y_UNUSED(ev);
-            ctx.Send(NotifyId, new TEvSyncerCommitProxyDone(VDiskId, PeerSyncState, FullRecovery));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvSyncerCommitProxyDone>(VDiskId, PeerSyncState, FullRecovery));
             Die(ctx);
         }
 
@@ -252,7 +252,7 @@ namespace NKikimr {
         void ReportStartupDataSyncDone(const TActorContext& ctx) {
             if (!StartupDataSyncDoneReported) {
                 StartupDataSyncDoneReported = true;
-                ctx.Send(NotifyId, new TEvStartupDataSyncDone);
+                ctx.Send(NotifyId, NActors::NewEvent<TEvStartupDataSyncDone>());
             }
         }
 
@@ -296,6 +296,9 @@ namespace NKikimr {
             const TMonotonic monotonicNow = ctx.Monotonic();
             for (auto &x : *SyncerData->Neighbors) {
                 if (!x.Myself) {
+                    if (x.Get().PeerSyncState.SyncState != TSyncState()) {
+                        SyncerContext->VCtx->SetPeerFenced(x.OrderNumber); // may have been committed by the lost data recovery
+                    }
                     x.Get().PeerSyncState.SchTimeMonotonic = monotonicNow;
                     Y_DEBUG_ABORT_UNLESS(x.Get().PeerSyncState.LastSyncStatus != TSyncStatusVal::Running);
                     if (auto it = RecoveredPeers.find(x.OrderNumber); it != RecoveredPeers.end()) {
@@ -303,7 +306,7 @@ namespace NKikimr {
                         FullSyncRequested.erase(x.OrderNumber);
                         if (it->second) {
                             ActiveActors.Insert(it->second, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
-                            ctx.Send(it->second, new TEvAdoptFullSyncTail);
+                            ctx.Send(it->second, NActors::NewEvent<TEvAdoptFullSyncTail>());
                             continue;
                         }
                         RecoveredPeers.erase(it);
@@ -353,6 +356,9 @@ namespace NKikimr {
             const bool good = NSyncer::TPeerSyncState::Good(peerSyncState.LastSyncStatus);
             if (fullRecovery && !good) {
                 FullSyncRequested.insert(peerOrderNumber);
+            }
+            if (good && peerSyncState.SyncState != TSyncState()) {
+                SyncerContext->VCtx->SetPeerFenced(peerOrderNumber);
             }
             TDuration interval;
             if (fullRecovery && good) {
@@ -485,7 +491,7 @@ namespace NKikimr {
                 StartSyncJob(ctx, info);
             }
             FullSyncGatherMode = true;
-            ctx.Schedule(SyncTimeInterval, new TEvPrivate::TEvFullSyncGatherTimeout);
+            ctx.Schedule(SyncTimeInterval, NActors::NewEvent<TEvPrivate::TEvFullSyncGatherTimeout>());
         }
 
         void Schedule(const TActorContext &ctx) {
@@ -506,7 +512,7 @@ namespace NKikimr {
             if (!SchedulerQueue.empty() && !Scheduled) {
                 TDuration waitTime = SchedulerQueue.top()->Get().PeerSyncState.SchTimeMonotonic - now;
                 Scheduled = true;
-                ctx.Schedule(waitTime, new TEvents::TEvWakeup());
+                ctx.Schedule(waitTime, NActors::NewEvent<TEvents::TEvWakeup>());
             }
         }
 
@@ -549,7 +555,7 @@ namespace NKikimr {
             bool localRealmReturned = GInfo->IsFailRealmExcluded(localRealm)
                 && msg->NewInfo->IsFailRealmRecovering(localRealm);
             for (const auto& [_, proxy] : RecoveredPeers) {
-                ctx.Send(proxy, new TEvCancelFullSyncJob);
+                ctx.Send(proxy, NActors::NewEvent<TEvCancelFullSyncJob>());
             }
             GInfo = msg->NewInfo;
             if (localRealmReturned) {

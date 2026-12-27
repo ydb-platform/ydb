@@ -552,7 +552,14 @@ class TController::TTxIndexReady: public TTxBase {
         }
 
         auto* object = Self->FindSchemaObject(*Replication, *base);
-        if (object && SetNotReplicatedIndexes(*object, indexes)) {
+        if (!object || AnyOf(object->NotReplicatedIndexes, [&](const auto& entry) { return entry.SrcPath == name; })) {
+            return;
+        }
+
+        auto entries = object->NotReplicatedIndexes;
+        entries.push_back({name, TString(IndexBuildCancelledReason)});
+        SortBy(entries, [](const auto& entry) { return entry.SrcPath; });
+        if (SetNotReplicatedIndexes(*object, entries)) {
             PersistSchemaObject(db, Replication->GetId(), *object);
         }
     }

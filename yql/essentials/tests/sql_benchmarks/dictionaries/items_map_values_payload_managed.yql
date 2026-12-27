@@ -1,0 +1,5 @@
+SELECT
+    ListLast(DictItems(dictionary)) AS value
+FROM
+    Input
+;

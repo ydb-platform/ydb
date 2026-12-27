@@ -31,7 +31,7 @@ Y_UNIT_TEST_SUITE(OutOfSpace) {
             TString buffer = FastGenDataForLZ4(size);
             TLogoBlobID id(1, 1, 1, 0, size, 0);
             runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(id, buffer, TInstant::Max()));
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, buffer, TInstant::Max()));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
             // Fresh reservations change how many huge blobs fit before space runs out.
@@ -49,7 +49,7 @@ Y_UNIT_TEST_SUITE(OutOfSpace) {
         auto checkReadable = [&] {
             for (const TLogoBlobID& id : success) {
                 runtime->WrapInActorContext(edge, [&] {
-                    SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead));
+                    SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead));
                 });
                 auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);
                 UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
@@ -62,7 +62,7 @@ Y_UNIT_TEST_SUITE(OutOfSpace) {
         checkReadable();
 
         const TActorId vdiskActorId = info->GetActorId(0);
-        runtime->Send(new IEventHandle(vdiskActorId, edge, new TEvBlobStorage::TEvVCompact(info->GetVDiskId(0),
+        runtime->Send(IEventHandle::Create(vdiskActorId, edge, new TEvBlobStorage::TEvVCompact(info->GetVDiskId(0),
             NKikimrBlobStorage::TEvVCompact::ASYNC)), edge.NodeId());
         env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVCompactResult>(edge, false);
         env.Sim(TDuration::MilliSeconds(1));

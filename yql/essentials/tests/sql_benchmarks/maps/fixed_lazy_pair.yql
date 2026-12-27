@@ -1,0 +1,5 @@
+SELECT
+    ListLast(ListFlatMap(ListFromRange(first, after_last), ($item) -> (AsList($item, $item)))) AS value
+FROM
+    Input
+;

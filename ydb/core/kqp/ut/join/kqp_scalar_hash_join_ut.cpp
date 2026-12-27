@@ -104,7 +104,6 @@ Y_UNIT_TEST_SUITE(KqpScalarHashJoin) {
         TKikimrSettings settings;
         settings.SetWithSampleTables(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
-        settings.AppConfig.MutableTableServiceConfig()->SetEnableHashJoinAny(true);
         TKikimrRunner kikimr(settings);
         auto client = kikimr.GetQueryClient();
         CreateSampleTables(client);

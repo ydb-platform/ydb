@@ -61,10 +61,6 @@ bool TDataShard::TTxInit::Execute(TTransactionContext& txc, const TActorContext&
 
     try {
         Self->State = TShardState::Unknown;
-        Self->DatabaseFreeze.Clear();
-        Self->DatabaseFreeze.SetStage(NKikimrTxDataShard::TDatabaseFreezeState::OPEN);
-        Self->DatabaseFreezeAcceptedTxIds.clear();
-        Self->DatabaseFreezeLocalWrites = 0;
         Self->LastLocalTid = Schema::MinLocalTid;
         Self->LastLoanTableTid = 0;
         Self->NextSeqno = 1;
@@ -340,6 +336,7 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
         PRECHARGE_SYS_TABLE(Schema::ReplicationSources);
         PRECHARGE_SYS_TABLE(Schema::ReplicationSourceOffsets);
         PRECHARGE_SYS_TABLE(Schema::DstReplicationSourceOffsetsReceived);
+        PRECHARGE_SYS_TABLE(Schema::LockChangeRecordsTransfers);
         PRECHARGE_SYS_TABLE(Schema::UserTablesStats);
         PRECHARGE_SYS_TABLE(Schema::SchemaSnapshots);
         PRECHARGE_SYS_TABLE(Schema::Locks);
@@ -370,19 +367,6 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
 
     // Reads from Sys table
     LOAD_SYS_UI64(db, Schema::Sys_State, Self->State);
-    {
-        TString data;
-        LOAD_SYS_BYTES(db, Schema::Sys_DatabaseFreeze, data);
-        if (data) {
-            Y_ENSURE(Self->DatabaseFreeze.ParseFromString(data),
-                "Cannot parse Sys_DatabaseFreeze"
-                << ": tabletId# " << Self->TabletID()
-                << " bytes# " << data.size());
-            for (const auto txId : Self->DatabaseFreeze.GetAcceptedTxIds()) {
-                Self->DatabaseFreezeAcceptedTxIds.insert(txId);
-            }
-        }
-    }
     LOAD_SYS_UI64(db, Schema::Sys_LastLocalTid, Self->LastLocalTid);
     LOAD_SYS_UI64(db, Schema::Sys_LastLoanTableTid, Self->LastLoanTableTid);
     LOAD_SYS_UI64(db, Schema::Sys_NextSeqno, Self->NextSeqno);
@@ -699,6 +683,10 @@ bool TDataShard::TTxInit::ReadEverything(TTransactionContext &txc) {
     }
 
     Self->ReceiveReplicationSourceOffsetsFrom.clear();
+    if (!Self->LoadLockChangeRecordsTransfers(db)) {
+        return false;
+    }
+
     if (Self->State == TShardState::SplitDstReceivingSnapshot && txc.DB.GetScheme().GetTableInfo(Schema::DstReplicationSourceOffsetsReceived::TableId)) {
         auto rowset = db.Table<Schema::DstReplicationSourceOffsetsReceived>().Select();
         if (!rowset.IsReady()) {

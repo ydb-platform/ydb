@@ -299,13 +299,13 @@ namespace NKikimr {
                 SendVDiskResponse(TActivationContext::AsActorContext(), CurrentEvent->Sender,
                         Result.release(), 0, HullCtx->VCtx, {});
                 // notify parent about death
-                Send(ParentId, new TEvents::TEvGone);
+                Send(ParentId, NActors::NewEvent<TEvents::TEvGone>());
                 PassAway();
                 return;
             case ERunStagesResult::WaitForEvent:
                 break;
             case ERunStagesResult::Yield:
-                Schedule(TDuration::Zero(), new TEvents::TEvWakeup);
+                Schedule(TDuration::Zero(), NActors::NewEvent<TEvents::TEvWakeup>());
                 break;
             default:
                 Y_ABORT();
@@ -445,7 +445,7 @@ namespace NKikimr {
                 if (!finished && (FullSnap || !CurrentEvent->Get()->Record.HasSessionAttempt())) {
                     const auto deadline = TActivationContext::Monotonic() + IdleTimeout;
                     if (!IdleDeadline) {
-                        Schedule(deadline, new TEvCheckFullSyncIdle);
+                        Schedule(deadline, NActors::NewEvent<TEvCheckFullSyncIdle>());
                     }
                     IdleDeadline = deadline;
                     LastPageCookie = CurrentEvent->Get()->Record.GetCookie();
@@ -461,7 +461,7 @@ namespace NKikimr {
                 break;
             }
             case ERunStagesResult::Yield:
-                Schedule(TDuration::Zero(), new TEvents::TEvWakeup);
+                Schedule(TDuration::Zero(), NActors::NewEvent<TEvents::TEvWakeup>());
                 break;
             case ERunStagesResult::WaitForEvent:
                 break;
@@ -474,10 +474,10 @@ namespace NKikimr {
             if (!IdleDeadline || CurrentEvent) {
                 IdleDeadline = {};
             } else if (TActivationContext::Monotonic() < IdleDeadline) {
-                Schedule(IdleDeadline, new TEvCheckFullSyncIdle);
+                Schedule(IdleDeadline, NActors::NewEvent<TEvCheckFullSyncIdle>());
             } else {
                 IdleDeadline = {};
-                Send(ParentId, new TEvCheckFullSyncIdle, 0, LastPageCookie);
+                Send(ParentId, NActors::NewEvent<TEvCheckFullSyncIdle>(), 0, LastPageCookie);
             }
         }
 
@@ -492,7 +492,7 @@ namespace NKikimr {
         }
 
         void PassAway() override {
-            Send(ParentId, new TEvents::TEvGone);
+            Send(ParentId, NActors::NewEvent<TEvents::TEvGone>());
             ++FullSyncGroup->UnorderedDataProtocolActorsTerminated();
             TActorBootstrapped::PassAway();
         }
@@ -515,7 +515,7 @@ namespace NKikimr {
 
     private:
         void RequestNextSnapshotBatch() {
-            auto req = std::make_unique<NSyncLog::TEvPhantomFlagStorageGetSnapshot>();
+            auto req = NActors::MakeEventUnique<NSyncLog::TEvPhantomFlagStorageGetSnapshot>();
             req->ProcessedChunks = ProcessedChunks;
             Send(SyncLogActorId, req.release());
         }

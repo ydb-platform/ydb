@@ -180,6 +180,7 @@ namespace NKikimr::NStorage {
         std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> Record;
         ECheckpointRetry CheckpointRetry = ECheckpointRetry::Uncertain;
         TString VotePath;
+        bool EmptyVoter = false;
         ui64 HigherRound = 0;
 
         TEvNodeWardenWriteMetadataResult(std::optional<ui64> guid, NPDisk::EPDiskMetadataOutcome outcome,

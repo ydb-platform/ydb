@@ -46,7 +46,6 @@ public:
         ConfigKeyNextSubscriptionId,
         ConfigKeyNextLogItemId,
         ConfigKeyMinLogItemId,
-        ConfigKeyNextDatabaseReadOnlyEpoch,
     };
 
 private:

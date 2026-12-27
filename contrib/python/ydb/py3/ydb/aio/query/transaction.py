@@ -233,17 +233,12 @@ class QueryTxContext(BaseQueryTxContext["AsyncDriver"]):
                 settings=settings,
                 pool_id=pool_id,
             )
+        wrap_response, on_complete = self._query_stream_callbacks(commit_tx)
         self._prev_stream = AsyncResponseContextIterator(
             it=stream_it,
-            wrapper=lambda resp: base.wrap_execute_query_response(
-                rpc_state=None,
-                response_pb=resp,
-                session=self.session,
-                tx=self,
-                commit_tx=commit_tx,
-                settings=self.session._settings,
-            ),
+            wrapper=wrap_response,
             on_error=self.session._on_execute_stream_error,
             on_finish=span_finish_callback(span),
+            on_complete=on_complete,
         )
         return self._prev_stream

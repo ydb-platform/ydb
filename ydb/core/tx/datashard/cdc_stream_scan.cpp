@@ -248,9 +248,6 @@ public:
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         auto& ev = *Request->Get();
-        if (Self->DatabaseFreeze.GetStage() >= NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC) {
-            return true;
-        }
         const auto& tablePathId = ev.TablePathId;
         const auto& streamPathId = ev.StreamPathId;
         const auto& readVersion = ev.ReadVersion;
@@ -397,7 +394,7 @@ public:
             KeyedOperation = true;
         }
 
-        Response = MakeHolder<TDataShard::TEvPrivate::TEvCdcStreamScanContinue>();
+        Response = THolder(NActors::NewEvent<TDataShard::TEvPrivate::TEvCdcStreamScanContinue>());
         return true;
     }
 
@@ -438,7 +435,7 @@ class TCdcStreamScan: public NActors::TActorWithExceptionHandler<IActorCallback>
         Stats.RowsProcessed += Buffer.Rows();
         Stats.BytesProcessed += Buffer.Bytes();
 
-        Send(DataShardActorId, new TDataShard::TEvPrivate::TEvCdcStreamScanProgress(
+        Send(DataShardActorId, NActors::NewEvent<TDataShard::TEvPrivate::TEvCdcStreamScanProgress>(
             TablePathId, StreamPathId, ReadVersion, ValueTags, std::move(Buffer.Flush()), Stats
         ));
     }
@@ -483,7 +480,7 @@ public:
     }
 
     void Registered(TActorSystem* sys, const TActorId&) override {
-        sys->Send(DataShardActorId, new TDataShard::TEvPrivate::TEvCdcStreamScanRegistered(TxId, SelfId()));
+        sys->Send(DataShardActorId, NActors::NewEvent<TDataShard::TEvPrivate::TEvCdcStreamScanRegistered>(TxId, SelfId()));
     }
 
     EScan Seek(TLead& lead, ui64) override {
@@ -580,11 +577,6 @@ public:
 
     bool Execute(TTransactionContext&, const TActorContext& ctx) override {
         const auto& record = Request->Get()->Record;
-        if (Self->DatabaseFreeze.GetStage() >= NKikimrTxDataShard::TDatabaseFreezeState::DRAIN_CDC) {
-            Response = MakeResponse(ctx, NKikimrTxDataShard::TEvCdcStreamScanResponse::BAD_REQUEST,
-                "Database is frozen for CDC scan generation");
-            return true;
-        }
 
         YDB_LOG_DEBUG_CTX(ctx, "[CdcStreamScan] Handling CDC stream scan request",
             {"tabletId", TabletID()},

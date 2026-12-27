@@ -1,8 +1,11 @@
+import time
+
 import grpc
 import pytest
 
 from ydb.public.api.grpc import ydb_secret_v1_pb2_grpc
 from ydb.public.api.protos import ydb_secret_pb2, ydb_status_codes_pb2
+from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.oss.ydb_sdk_import import ydb
 
 ADMIN = "root@builtin"
@@ -26,11 +29,37 @@ def ydb_cluster_configuration(request):
     return getattr(request, "param", CLUSTER_CONFIG)
 
 
-def read_secret(stub, database, path, token):
+@pytest.fixture(scope="module")
+def ydb_configurator(ydb_cluster_configuration):
+    config = KikimrConfigGenerator(**ydb_cluster_configuration)
+    if ydb_cluster_configuration["enforce_user_token_requirement"]:
+        # Dynamic nodes need a token to fetch their configuration from CMS.
+        config.yaml_config.setdefault("auth_config", {})["staff_api_user_token"] = config.default_clusteradmin
+    return config
+
+
+def read_secret(stub, database, path, token, timeout=10):
     metadata = [("x-ydb-database", database)]
     if token:
         metadata.append(("x-ydb-auth-ticket", token))
-    return stub.ReadSecret(ydb_secret_pb2.ReadSecretRequest(path=path), metadata=metadata, timeout=10).operation
+    return stub.ReadSecret(ydb_secret_pb2.ReadSecretRequest(path=path), metadata=metadata, timeout=timeout).operation
+
+
+def read_secret_after_grant(stub, database, path, token):
+    # ModifyPermissions can return before the serving node sees the grant.
+    deadline = time.monotonic() + 10
+    operation = read_secret(stub, database, path, token)
+    while (
+        operation.ready
+        and operation.status == ydb_status_codes_pb2.StatusIds.UNAUTHORIZED
+        and not operation.HasField("result")
+    ):
+        time.sleep(0.1)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        operation = read_secret(stub, database, path, token, timeout=remaining)
+    return operation
 
 
 @pytest.fixture
@@ -204,7 +233,7 @@ def test_database_create_and_drop_read_secret_without_describe_schema(stub, ydb_
     driver.scheme_client.modify_permissions(
         ydb_database, ydb.ModifyPermissionsSettings().grant_permissions(USER, [DATABASE_CREATE, DATABASE_DROP])
     )
-    operation = read_secret(stub, ydb_database, path, USER)
+    operation = read_secret_after_grant(stub, ydb_database, path, USER)
     assert operation.ready and operation.status == ydb_status_codes_pb2.StatusIds.SUCCESS, operation.issues
     result = ydb_secret_pb2.ReadSecretResult()
     assert operation.result.Unpack(result)
@@ -216,21 +245,31 @@ def test_database_create_and_drop_are_scoped_to_one_database(stub, ydb_database,
     other_database = ydb_database_module_scope
     other_driver = ydb_client(other_database, credentials=ydb.AuthTokenCredentials(ADMIN))
     other_driver.wait(timeout=10)
-    path = f"{other_database}/secret"
-    create_secret_with_private_acl(other_driver, path, "other-database-value", USER)
+    other_path = f"{other_database}/secret"
+    create_secret_with_private_acl(other_driver, other_path, "other-database-value", USER)
+    local_path = f"{ydb_database}/secret"
+    create_secret_with_private_acl(driver, local_path, "local-value", ADMIN)
     driver.scheme_client.modify_permissions(
         ydb_database, ydb.ModifyPermissionsSettings().grant_permissions(USER, [DATABASE_CONNECT])
     )
-    denied = read_secret(stub, ydb_database, path, USER)
-    assert denied.ready and denied.status == ydb_status_codes_pb2.StatusIds.UNAUTHORIZED, denied.issues
-    assert not denied.HasField("result")
+    for path in (local_path, other_path):
+        denied = read_secret(stub, ydb_database, path, USER)
+        assert denied.ready and denied.status == ydb_status_codes_pb2.StatusIds.UNAUTHORIZED, denied.issues
+        assert not denied.HasField("result")
 
     driver.scheme_client.modify_permissions(
         ydb_database,
         ydb.ModifyPermissionsSettings().grant_permissions(USER, [DATABASE_CONNECT, DATABASE_CREATE, DATABASE_DROP]),
     )
 
-    denied = read_secret(stub, ydb_database, path, USER)
+    # Only the database permissions can grant USER access to the local secret owned by ADMIN.
+    allowed = read_secret_after_grant(stub, ydb_database, local_path, USER)
+    assert allowed.ready and allowed.status == ydb_status_codes_pb2.StatusIds.SUCCESS, allowed.issues
+    result = ydb_secret_pb2.ReadSecretResult()
+    assert allowed.result.Unpack(result)
+    assert result.value == b"local-value"
+
+    denied = read_secret(stub, ydb_database, other_path, USER)
     assert denied.ready and denied.status == ydb_status_codes_pb2.StatusIds.SCHEME_ERROR, denied.issues
     assert not denied.HasField("result")
 
@@ -247,7 +286,7 @@ def test_read_requires_both_database_permissions_after_revoke(stub, ydb_database
         path, ydb.ModifyPermissionsSettings().grant_permissions(USER, [DESCRIBE_SCHEMA, DATABASE_CREATE, DATABASE_DROP])
     )
 
-    allowed = read_secret(stub, ydb_database, path, USER)
+    allowed = read_secret_after_grant(stub, ydb_database, path, USER)
     assert allowed.ready and allowed.status == ydb_status_codes_pb2.StatusIds.SUCCESS, allowed.issues
     driver.scheme_client.modify_permissions(
         ydb_database, ydb.ModifyPermissionsSettings().revoke_permissions(USER, [revoked])

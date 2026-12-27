@@ -3,25 +3,6 @@
 #include <library/cpp/lwtrace/all.h>
 
 #define SQS_PROVIDER(PROBE, EVENT, GROUPS, TYPES, NAMES)                \
-    PROBE(CreateLeader, GROUPS("SqsLeadersLifeTime"),                   \
-          TYPES(TString, TString, TString),                             \
-          NAMES("user", "queue", "reason"))                             \
-    PROBE(DestroyLeader, GROUPS("SqsLeadersLifeTime"),                  \
-          TYPES(TString, TString, TString),                             \
-          NAMES("user", "queue", "reason"))                             \
-    PROBE(IncLeaderRef, GROUPS("SqsLeadersLifeTime"),                   \
-          TYPES(TString, TString, TString),                             \
-          NAMES("user", "queue", "referer"))                            \
-    PROBE(DecLeaderRef, GROUPS("SqsLeadersLifeTime"),                   \
-          TYPES(TString),                                               \
-          NAMES("rerefer"))                                             \
-    PROBE(IncLeaderRefAlreadyHasRef, GROUPS("SqsLeadersLifeTime"),      \
-          TYPES(TString, TString, TString),                             \
-          NAMES("user", "queue", "referer"))                            \
-    PROBE(DecLeaderRefNotInRefSet, GROUPS("SqsLeadersLifeTime"),        \
-          TYPES(TString),                                               \
-          NAMES("rerefer"))                                             \
-                                                                        \
     PROBE(QueueAttributesCacheMiss, GROUPS("SqsPerformance"),           \
           TYPES(TString, TString, TString),                             \
           NAMES("user", "queue", "requestId"))                          \

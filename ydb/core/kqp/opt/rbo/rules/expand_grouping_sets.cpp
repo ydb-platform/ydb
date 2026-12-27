@@ -102,8 +102,8 @@ TIntrusivePtr<IOperator> TExpandGroupingSetsRule::SimpleMatchAndApply(const TInt
         ? TReplicate::Create(sourceInput, aggregate->Pos, registry)
         : TIntrusivePtr<TReplicate>{};
     for (const auto& groupKeys : groupingSets) {
-        auto port = hub ? hub->AddOutput() : nullptr;
-        const auto* rebindings = port && !port->IsPrimary() ? &port->GetRebindings() : nullptr;
+        auto replicateOutput = hub ? hub->AddOutput() : nullptr;
+        const auto* rebindings = replicateOutput && !replicateOutput->IsPrimary() ? &replicateOutput->GetRebindings() : nullptr;
         const auto rebind = [&](TInfoUnitId id) {
             return rebindings ? *rebindings->Find(id) : id;
         };
@@ -128,7 +128,7 @@ TIntrusivePtr<IOperator> TExpandGroupingSetsRule::SimpleMatchAndApply(const TInt
                 }
             }
         }
-        TIntrusivePtr<IOperator> branchInput = port ? port : sourceInput;
+        TIntrusivePtr<IOperator> branchInput = replicateOutput ? replicateOutput : sourceInput;
         TIntrusivePtr<IOperator> branch = MakeIntrusive<TOpAggregate>(std::move(branchInput),
             std::move(aggregations), std::move(keys), aggregate->GetAggregationPhase(), aggregate->IsDistinctAll(), aggregate->Pos);
 

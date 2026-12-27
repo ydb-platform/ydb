@@ -4,9 +4,6 @@
 namespace NKikimr {
 namespace NDriverClient {
 
-std::unique_ptr<TClientCommand> CreateClientCommandGenConfig();
-std::unique_ptr<TClientCommand> CreateClientCommandBsConfig();
-
 TClientCommandBlobStorage::TClientCommandBlobStorage()
     : TClientCommandTree("blobstorage", { "bs" }, "Blob Storage management")
 {

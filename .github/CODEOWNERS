@@ -46,6 +46,8 @@
 /build/internal/conf/autoincludes.json @ydb-platform/cs @ydb-platform/fq @ydb-platform/nbs_yandex
 
 /ydb/core/kqp/ @ydb-platform/qp
+/ydb/core/kqp/executer_actor/vector_execution/ @ydb-platform/datashard
+/ydb/core/kqp/query_compiler/vector_execution/ @ydb-platform/datashard
 /ydb/core/kqp/ut/olap/ @ydb-platform/cs
 /ydb/core/kqp/ut/indexes/ @ydb-platform/qp
 /ydb/core/kqp/ut/indexes/vector @ydb-platform/datashard
@@ -122,7 +124,6 @@
 /ydb/core/grpc_services/service_fq.h @ydb-platform/fq
 /ydb/core/grpc_services/service_fq_internal.h @ydb-platform/fq
 /ydb/core/grpc_services/service_udf.h @ydb-platform/fq
-/ydb/core/grpc_services/ydb_over_fq/ @ydb-platform/fq
 /ydb/core/kqp/common/dynamic_function_registry.* @ydb-platform/fq
 /ydb/core/kqp/common/events/script_executions.h @ydb-platform/fq
 /ydb/core/kqp/common/kqp_streaming_query_controller.h @ydb-platform/fq
@@ -177,6 +178,7 @@
 /ydb/library/yql/dq/actors/compute/dq_compute_actor_checkpoints.* @ydb-platform/fq
 /ydb/library/yql/dq/actors/compute/ut/dq_async_compute_actor_ut.cpp @ydb-platform/fq
 /ydb/library/yql/dq/actors/compute/ut/dq_compute_actor_checkpoints_ut.cpp @ydb-platform/fq
+/ydb/library/yql/dq/actors/compute/ut/dq_stream_lookup_ut.cpp @ydb-platform/fq
 /ydb/library/yql/dq/actors/compute/ut/dq_sync_compute_actor_ut.cpp @ydb-platform/fq
 /ydb/library/yql/dq/actors/compute/ut/mock_lookup_factory.* @ydb-platform/fq
 /ydb/library/yql/dq/actors/input_transforms/ @ydb-platform/fq

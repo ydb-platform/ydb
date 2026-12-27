@@ -13,6 +13,7 @@ import "ydb/core/protos/kqp_tablemetadata.proto";
 import "ydb/core/protos/kqp_physical.proto";
 import "ydb/core/protos/kqp_physical_types.proto";
 import "ydb/core/protos/kqp_stats.proto";
+import "ydb/core/protos/cs_scan_stats.proto";
 import "ydb/core/protos/data_events.proto";
 import "ydb/public/api/protos/ydb_common.proto";
 import "ydb/public/api/protos/ydb_formats.proto";
@@ -778,6 +779,10 @@ message TEvStartKqpTasksRequest {
     optional bool EnableWatermarks = 22 [default = false];
     optional bool UseBatchPool = 23 [default = false];
 
+    // Keyed by graph-wide StageId. Each entry contains only the shared TDqTask fields
+    // (Program, Parameters and the WASM modules in TaskParams), omitted from Tasks.
+    map<uint32, NYql.NDqProto.TDqTask> StagePrograms = 24;
+
     reserved 15;
     reserved 16;
     reserved 18;
@@ -934,12 +939,19 @@ message TEvRemoteScanData {
     optional bool RequestedBytesLimitReached = 11 [default = false];
     optional uint32 AvailablePacks = 12;
     optional TEvKqpScanCursor LastCursor = 13;
+    optional NKikimr.NColumnShard.TScanStats CsScanStats = 14;
 }
 
 message TEvRemoteScanDataAck {
     optional uint64 FreeSpace = 1;
     optional uint32 Generation = 2;
     optional uint32 MaxChunksCount = 3;
+}
+
+message TEvSendCsScanStats {
+    optional uint32 StageId = 1;
+    // Delta accumulated by one scan fetcher since its previous report.
+    optional NKikimr.NColumnShard.TScanStats Stats = 3;
 }
 
 message TEvRemoteCostData {
@@ -978,6 +990,13 @@ message TReadVectorTopK {
     // Logical HNSW index identity on the local table. Omitted by legacy callers.
     optional NKikimrProto.TPathID HnswIndexId = 6;
     optional uint32 HnswEfSearch = 7 [default = 15];
+    // Internal CellVec reads can request a separate canonical ranking score.
+    optional bool ReturnScores = 8 [default = false];
+    // The embedding cell may be NULL when the response contains VectorScores.
+    optional bool OmitVectorPayload = 9 [default = false];
+    // Request both canonical ranking distances and SQL cosine similarities.
+    // Use this in place of ReturnScores so older shards return the embedding.
+    optional bool ReturnCosineSimilarity = 10 [default = false];
 }
 
 message TKqpStreamLookupSettings {
@@ -1008,6 +1027,8 @@ message TKqpStreamLookupSettings {
     // is only emitted once every node in the cluster understands it.
     optional uint32 CookieFormatVersion = 23 [default = 0];
     optional bool LookupJoinUniqueKeys = 24;
+    // Input rows per fetch for this lookup; unset means the node-wide MaxRowsProcessingStreamLookup.
+    optional uint64 MaxRowsProcessing = 25;
 }
 
 message TKqpFullTextSourceSettings {

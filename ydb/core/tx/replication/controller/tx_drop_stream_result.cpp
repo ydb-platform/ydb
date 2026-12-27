@@ -70,7 +70,7 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         // A catalog-driven removal may join the same source table again: keep a stream that failed to drop
-        // for a later round, unless DROP or a DONE without a source connection gives up on the source.
+        // for a later round, unless DROP or a DONE without a verified source connection gives up on the source.
         const bool abandoned = Replication->GetDesiredState() == TReplication::EState::Done
             && Ev->Get()->Status.GetStatus() == NYdb::EStatus::CLIENT_CANCELLED;
         auto* object = Self->FindSchemaObject(*Replication, *target);

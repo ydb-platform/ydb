@@ -1,21 +1,19 @@
 # -*- coding: utf-8 -*-
-import os
 import pytest
-import yatest
 
 from ydb.tests.fq.streaming_common.common import get_completed_checkpoints, wait_completed_checkpoints
 from ydb.tests.library.common.types import Erasure
 from ydb.tests.library.common.wait_for import wait_for
-from ydb.tests.library.stress.fixtures import StressFixture
 from ydb.tests.library.harness.util import LogLevels
 from ydb.tests.oss.ydb_sdk_import import ydb
+from ydb.tests.stress.streaming.tests.fixtures import StreamingStressFixture
 from ydb.tests.stress.streaming.workload.partition_growth import PartitionGrowthTraffic
 import logging
 
 logger = logging.getLogger(__name__)
 
 
-class TestYdbWorkload(StressFixture):
+class TestYdbWorkload(StreamingStressFixture):
     @pytest.fixture(autouse=True, scope="function")
     def setup(self):
         yield from self.setup_cluster(
@@ -47,24 +45,7 @@ class TestYdbWorkload(StressFixture):
 
     def test(self):
         logger.info("TestYdbWorkload::start test")
-        cmd = [
-            yatest.common.binary_path(os.getenv("YDB_TEST_PATH")),
-            "--streamlookup",
-            "--endpoint",
-            f"localhost:{self.cluster.nodes[1].port}",
-            "--database",
-            self.database,
-            "--duration",
-            self.base_duration,
-            "--partitions-count",
-            "10",
-            "--path",
-            "streaming_stress",
-        ]
-        nodes = self.cluster.slots or self.cluster.nodes
-        for node in nodes.values():
-            cmd.extend(["--mon-endpoint", f"http://localhost:{node.mon_port}"])
-        yatest.common.execute(cmd, wait=True)
+        self.run_workload(mode="--streamlookup", path="streaming_stress", partitions=10)
 
     def test_partition_growth_under_load(self):
         input_topic = "partition_growth/input"

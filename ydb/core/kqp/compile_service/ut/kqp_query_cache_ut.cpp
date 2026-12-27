@@ -1,3 +1,4 @@
+#include <ydb/core/base/counters.h>
 #include <ydb/core/kqp/ut/common/kqp_compile_cache_helpers.h>
 #include <ydb/core/kqp/compile_service/kqp_compile_service.h>
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
@@ -66,6 +67,17 @@ TKqpCompileResult::TConstPtr MakeResult(const TString& uid, const TString& text,
 
 ui64 PlanBytes(const TKqpCompileResult::TConstPtr& result) {
     return result->PreparedQuery->ByteSize();
+}
+
+TGenericPlanPtr MakeGenericPlan(const TString& text, TVector<TGenericPlanTableStats> sizes = {}, ui64 generation = 0) {
+    return std::make_shared<TGenericPlan>(TGenericPlan{
+        .Key = TGenericPlanKey("context", false, generation, text),
+        .Sizes = std::move(sizes),
+        .PreparedQuery = {},
+        .FixedTables = {},
+        .AllowCache = false,
+        .CommandTagName = {},
+    });
 }
 
 TVector<TString> ListedUids(const TKqpQueryCache& cache) {
@@ -161,12 +173,31 @@ struct TLookupFixture {
     }
 
     TKqpLogRuntime Runtime;
-    TIntrusivePtr<TKqpCounters> Counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>());
+    ::NMonitoring::TDynamicCounterPtr Root = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+    TIntrusivePtr<TKqpCounters> Counters = MakeIntrusive<TKqpCounters>(Root);
 };
 
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpQueryCache) {
+
+    Y_UNIT_TEST_TWIN(LookupCountersHaveOneOwner, V2) {
+        TClockFixture clock;
+        TLookupFixture lookup;
+        // Give the caller and cache different counters so a hit attributed to the wrong one is visible.
+        auto root = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        auto counters = MakeIntrusive<TKqpCounters>(root);
+        auto cache = CreateKqpQueryCache(V2, 1, TDuration::Zero(), counters);
+        cache->Publish(MakeResult("p", "SELECT 1"), {.OnMiss = ECacheMissPolicy::Insert});
+        UNIT_ASSERT(lookup.ByText(*cache, "SELECT 1", "user@builtin").GetPlan());
+        const auto hits = [](const auto& group) {
+            return GetServiceCounters(group, "ydb")->GetNamedCounter("name", "table.query.compilation.cache_hits", true)->Val();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(hits(root), V2 ? 1 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(hits(lookup.Root), V2 ? 0 : 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheSize->Val(), V2 ? 1 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(lookup.Counters->CompileQueryCacheSize->Val(), V2 ? 0 : 1);
+    }
 
     Y_UNIT_TEST_TWIN(EntriesAndIndexes, V2) {
         TClockFixture clock;
@@ -248,6 +279,110 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
         UNIT_ASSERT_EQUAL(cache.FindByQuery(MakeQueryId("SELECT 5"), false), moved);
         UNIT_ASSERT_EQUAL(cache.FindByUid("u2", false), moved);
         UNIT_ASSERT_VALUES_EQUAL(cache.Bytes(), PlanBytes(moved));
+    }
+
+    Y_UNIT_TEST_TWIN(GenericPlansShareQueryLru, V2) {
+        TClockFixture clock;
+        auto cache = CreateKqpQueryCache(V2, 2, TDuration::Minutes(1));
+        const auto first = MakeResult("a", "SELECT 1");
+        const auto second = MakeResult("b", "SELECT 2");
+        const auto plan = MakeGenericPlan("a", {{4, 100}});
+        UNIT_ASSERT(!cache->PublishGenericPlan(plan));
+        cache->Publish(first, {.OnMiss = ECacheMissPolicy::Insert});
+        UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), PlanBytes(first) + plan->ByteSize());
+        if (V2) {
+            // V1 does not deduct replay bytes on LRU eviction.
+            cache->AttachReplayMessage("a", "replay");
+        }
+        UNIT_ASSERT_EQUAL(ListedUids(*cache), TVector<TString>{"a"});
+
+        // A hit on the generic plan makes the UID the victim, including its replay and text index.
+        TGenericPlanBuild build;
+        UNIT_ASSERT_EQUAL(cache->FindOrStartGenericPlanBuild(plan->Key, {{6, 150}}, build).GetValue(), plan);
+        UNIT_ASSERT(cache->Publish(second, {.OnMiss = ECacheMissPolicy::Insert}).Evicted);
+        UNIT_ASSERT(!cache->LookupByUid("a", false));
+        UNIT_ASSERT(!cache->LookupByQuery(*first->Query, false));
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), PlanBytes(second) + plan->ByteSize());
+
+        // An incompatible lookup must leave the generic plan at the eviction end.
+        UNIT_ASSERT(!cache->FindOrStartGenericPlanBuild(plan->Key, {{64, 1600}}, build).Initialized());
+        UNIT_ASSERT(cache->Publish(first, {.OnMiss = ECacheMissPolicy::Insert}).Evicted);
+        UNIT_ASSERT(!cache->FindOrStartGenericPlanBuild(plan->Key, plan->Sizes, build).Initialized());
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), PlanBytes(first) + PlanBytes(second));
+        UNIT_ASSERT(cache->PublishGenericPlan(plan));
+        UNIT_ASSERT(!cache->LookupByQuery(*second->Query, false));
+        UNIT_ASSERT_EQUAL(ListedUids(*cache), TVector<TString>{"a"});
+    }
+
+    Y_UNIT_TEST_TWIN(GenericPlanReplacementExpiryAndClear, V2) {
+        TClockFixture clock;
+        auto cache = CreateKqpQueryCache(V2, 2, TDuration::Seconds(10));
+        const auto old = MakeGenericPlan("SELECT 1");
+        const auto plan = MakeGenericPlan("SELECT 1", {{4, 100}});
+        cache->PublishGenericPlan(old);
+        UNIT_ASSERT(!cache->PublishGenericPlan(plan));
+        cache->EraseIfCurrent(*old);
+        UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), plan->ByteSize());
+        TGenericPlanBuild build;
+        clock.Clock->Advance(TDuration::Seconds(5));
+        UNIT_ASSERT_EQUAL(cache->FindOrStartGenericPlanBuild(plan->Key, plan->Sizes, build).GetValue(), plan);
+        clock.Clock->Advance(TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(cache->EraseExpiredQueries(), 0);
+        clock.Clock->Advance(TDuration::Seconds(5));
+        if (V2) {
+            UNIT_ASSERT(!cache->FindOrStartGenericPlanBuild(plan->Key, plan->Sizes, build).Initialized());
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(cache->EraseExpiredQueries(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), 0);
+
+        cache->PublishGenericPlan(plan);
+        cache->EraseIfCurrent(*plan);
+        UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0);
+        cache->PublishGenericPlan(plan);
+        cache->Clear();
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), 0);
+        UNIT_ASSERT(!cache->FindOrStartGenericPlanBuild(plan->Key, plan->Sizes, build).Initialized());
+    }
+
+    Y_UNIT_TEST_TWIN(GenericPlanWaitersShareCompatibleBuild, V2) {
+        TClockFixture clock;
+        auto cache = CreateKqpQueryCache(V2, 2, TDuration::Minutes(1));
+        const auto plan = MakeGenericPlan("SELECT 1", {{4, 100}});
+        TGenericPlanBuild owner, waiter, other;
+        UNIT_ASSERT(!cache->FindOrStartGenericPlanBuild(plan->Key, plan->Sizes, owner).Initialized());
+        const auto waiting = cache->FindOrStartGenericPlanBuild(plan->Key, {{6, 150}}, waiter);
+        UNIT_ASSERT(waiting.Initialized() && !waiting.HasValue());
+        const TVector<TGenericPlanTableStats> large{{64, 1600}};
+        UNIT_ASSERT(!cache->FindOrStartGenericPlanBuild(plan->Key, large, other).Initialized());
+        const auto failed = cache->FindOrStartGenericPlanBuild(plan->Key, large, waiter);
+        UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0);
+        cache->PublishGenericPlan(plan);
+        owner.Finish(plan);
+        UNIT_ASSERT(waiting.HasValue() && waiting.GetValue() == plan);
+
+        // A config change isolates the next generation while the previous build still has waiters.
+        cache->Clear();
+        const auto next = MakeGenericPlan("SELECT 1", large, 1);
+        UNIT_ASSERT(!cache->FindOrStartGenericPlanBuild(next->Key, large, owner).Initialized());
+        other.Finish({});
+        UNIT_ASSERT(failed.HasValue() && !failed.GetValue());
+    }
+
+    Y_UNIT_TEST_TWIN(GenericPlanDoesNotEvictPrepareAtZeroCapacity, V2) {
+        TClockFixture clock;
+        auto cache = CreateKqpQueryCache(V2, 0, TDuration::Minutes(1));
+        const auto prepared = MakeResult("a", "SELECT 1");
+        cache->Publish(prepared, {.OnMiss = ECacheMissPolicy::InsertPrepared});
+        const auto plan = MakeGenericPlan("SELECT 1");
+        TGenericPlanBuild owner, waiter;
+        UNIT_ASSERT(!cache->FindOrStartGenericPlanBuild(plan->Key, {}, owner).Initialized());
+        UNIT_ASSERT(!cache->FindOrStartGenericPlanBuild(plan->Key, {}, waiter).Initialized());
+        UNIT_ASSERT(!cache->PublishGenericPlan(plan));
+        UNIT_ASSERT_EQUAL(cache->FindByUid("a", false), prepared);
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), PlanBytes(prepared));
     }
 
     Y_UNIT_TEST_TWIN(ZeroSize, V2) {
@@ -384,6 +519,28 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
 }
 
 Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
+
+    Y_UNIT_TEST(GenericPlanAndPreCboShareCapacity) {
+        TClockFixture clock;
+        auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>());
+        auto cache = CreateKqpQueryCache(true, 1, TDuration::Zero(), counters);
+        const auto result = MakeResult("a", "SELECT 1");
+        const auto plan = MakeGenericPlan("SELECT 1");
+        const TQueryCacheWrite write{.PreCboGraph = MakePreCboGraph(100), .OnMiss = ECacheMissPolicy::Insert};
+        cache->Publish(result, write);
+        UNIT_ASSERT(cache->PublishGenericPlan(plan));
+        UNIT_ASSERT(!cache->LookupByQuery(*result->Query, false));
+        UNIT_ASSERT(cache->ListEntries().empty());
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), plan->ByteSize());
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheBytes->Val(), plan->ByteSize());
+        UNIT_ASSERT_VALUES_EQUAL(counters->PreCboGraphs->Val(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters->PreCboGraphBytes->Val(), 0);
+        UNIT_ASSERT(cache->Publish(result, write).Evicted);
+        UNIT_ASSERT(cache->LookupByUid("a", false).GetPreCboEntry());
+        UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheBytes->Val(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(counters->PreCboGraphs->Val(), 1);
+    }
 
     // A graph record keeps the query and the sys view fields, never a plan; plan lookups skip it.
     Y_UNIT_TEST(SnapshotRecord) {
@@ -561,6 +718,44 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(lookup.Counters->WarmupMissesInWindow->Val(), 1);
     }
 
+    Y_UNIT_TEST(GraphGaugesFollowCacheMutations) {
+        TClockFixture clock;
+        auto counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>());
+        auto cache = CreateKqpQueryCache(true, 2, TDuration::Seconds(10), counters);
+        auto check = [&](size_t count, ui64 bytes) {
+            UNIT_ASSERT_VALUES_EQUAL(counters->PreCboGraphs->Val(), count);
+            UNIT_ASSERT_VALUES_EQUAL(counters->PreCboGraphBytes->Val(), bytes);
+            UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheSize->Val(), cache->Size());
+            UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheBytes->Val(), cache->Bytes());
+        };
+
+        auto a = MakeResult("a", "SELECT 1");
+        auto b = MakeResult("b", "SELECT 2");
+        cache->Publish(a, {.PreCboGraph = MakePreCboGraph(40), .OnMiss = ECacheMissPolicy::Insert});
+        cache->AttachReplayMessage("a", "replay");
+        check(1, 40);
+        cache->Publish(a, {.PreCboGraph = MakePreCboGraph(20)});
+        cache->Publish(b, {.PreCboGraph = MakePreCboGraph(10), .OnMiss = ECacheMissPolicy::Insert});
+        check(2, 30);
+        cache->Publish(a, {});
+        check(1, 10);
+        clock.Clock->Advance(TDuration::Seconds(10));
+        UNIT_ASSERT(!cache->LookupByUid("b", false)); // lazy expiry
+        check(0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(cache->EraseExpiredQueries(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheEvicted->Val(), 2);
+        check(0, 0);
+        cache->Publish(a, {.OnMiss = ECacheMissPolicy::Insert});
+        cache->Publish(MakeResult("c", "SELECT 3"), {.OnMiss = ECacheMissPolicy::Insert});
+        cache->Publish(b, {.PreCboGraph = MakePreCboGraph(10), .OnMiss = ECacheMissPolicy::Insert});
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheEvicted->Val(), 3);
+        UNIT_ASSERT(cache->EraseByUid("c"));
+        check(1, 10);
+        cache->Clear();
+        check(0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheEvicted->Val(), 3);
+    }
+
     // Snapshots have their own byte budget: one that does not fit is stored as its plan.
     Y_UNIT_TEST(SnapshotBudget) {
         TClockFixture clock;
@@ -571,6 +766,7 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         UNIT_ASSERT(cache.LookupByUid("a", false).GetPreCboEntry());
         auto fallback = cache.Publish(MakeResult("b", "SELECT 2"), {.PreCboGraph = MakePreCboGraph(8_MB), .OnMiss = ECacheMissPolicy::Insert});
         UNIT_ASSERT(fallback.Inserted);
+        UNIT_ASSERT(fallback.BudgetRejected);
         UNIT_ASSERT(fallback.Record.GetPlan());
         UNIT_ASSERT_EQUAL(fallback.Record.GetPlan(), cache.LookupByUid("b", false).GetPlan());
 
@@ -585,7 +781,9 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
 
         auto one = CreateKqpQueryCache(true, 1, TDuration::Zero());
         one->Publish(MakeResult("a", "SELECT 1"), {.PreCboGraph = MakePreCboGraph(60_MB), .OnMiss = ECacheMissPolicy::Insert});
-        UNIT_ASSERT(one->Publish(MakeResult("b", "SELECT 2"), {.PreCboGraph = MakePreCboGraph(8_MB), .OnMiss = ECacheMissPolicy::Insert}).Evicted);
+        auto published = one->Publish(MakeResult("b", "SELECT 2"), {.PreCboGraph = MakePreCboGraph(8_MB), .OnMiss = ECacheMissPolicy::Insert});
+        UNIT_ASSERT_VALUES_EQUAL(published.Evicted, 1);
+        UNIT_ASSERT(!published.BudgetRejected);
         UNIT_ASSERT(one->LookupByUid("b", false).GetPreCboEntry());
         UNIT_ASSERT_VALUES_EQUAL(one->Bytes(), 8_MB);
     }

@@ -1015,11 +1015,11 @@ Y_UNIT_TEST_SUITE(TestProgram) {
         return { column->Value(0), column->Value(1) };
     }
 
-    // A projected match gets the same checks as a filtered one, and the projected values stay those of the kernel.
+    // A projected match keeps the kernel result without index checks (must distinguish between null and false).
     Y_UNIT_TEST(PatternHintProjection) {
         TPatternSetup setup(3);
         const auto projected = ApplyPatternProgram(setup.Resolver, MakePatternProgram(setup.Resolver, "%aaa%bbb%", true, 0, false), true);
-        UNIT_ASSERT_VALUES_EQUAL_C(CountIndexChecks(projected.first), 2, projected.first);
+        UNIT_ASSERT_VALUES_EQUAL_C(CountIndexChecks(projected.first), 0, projected.first);
         UNIT_ASSERT_VALUES_EQUAL(Uint8Pair(projected.second), (std::pair<ui8, ui8>(1, 0)));
     }
 

@@ -1,6 +1,8 @@
 #include "kqp_rbo_physical_aggregation_builder.h"
 #include "kqp_rbo_physical_convertion_utils.h"
 
+#include <ydb/library/yql/dq/type_ann/dq_native_aggregation.h>
+
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 
 using namespace NYql::NNodes;
@@ -1483,7 +1485,90 @@ THashMap<TString, const TTypeAnnotationNode*> TPhysicalAggregationBuilder::GetIn
     return colTypeMap;
 }
 
+TExprNode::TPtr TPhysicalAggregationBuilder::BuildNativeMetadata(const TVector<TString>& keyFields, const TVector<TString>& inputFields,
+    const TVector<TPhysicalAggregationTraits>& traits, const TExprNode& finish) {
+    using namespace NKikimr::NMiniKQL;
+    if (!NativeVersion) {
+        return {};
+    }
+    if (NativeVersion != DqNativeAggregationVersion) {
+        YQL_CLOG(TRACE, CoreDq) << "[NEW RBO Physical aggregation] Unsupported DqHashAggregationDescriptorVersion "
+            << NativeVersion << " (supported version " << DqNativeAggregationVersion << "), skipping native descriptors";
+        return {};
+    }
+    TDqNativeAggregationParams native;
+    native.Version = NativeVersion;
+    ui32 state = 0;
+    for (const auto& trait : traits) {
+        if (trait.AggFunc == "distinct") {
+            continue;
+        }
+        const ui32 stateIndex = state++;
+        if (trait.AggFunc != "sum" && trait.AggFunc != "count" && trait.AggFunc != "min" &&
+            trait.AggFunc != "max" && trait.AggFunc != "some" && trait.AggFunc != "avg") {
+            continue;
+        }
+        const auto* type = trait.InputItemType;
+        const bool optional = type->GetKind() == ETypeAnnotationKind::Optional;
+        if (optional) {
+            type = type->Cast<TOptionalExprType>()->GetItemType();
+        }
+        bool supported = false;
+        bool merge = trait.AggFunc == "avg" && Aggregate.GetAggregationPhase() == EOpPhase::Final;
+        if (type->GetKind() == ETypeAnnotationKind::Data) {
+            switch (type->Cast<TDataExprType>()->GetSlot()) {
+                case NUdf::EDataSlot::Int8: case NUdf::EDataSlot::Int16: case NUdf::EDataSlot::Int32: case NUdf::EDataSlot::Int64:
+                case NUdf::EDataSlot::Uint8: case NUdf::EDataSlot::Uint16: case NUdf::EDataSlot::Uint32: case NUdf::EDataSlot::Uint64:
+                case NUdf::EDataSlot::Decimal:
+                    supported = true;
+                    break;
+                case NUdf::EDataSlot::Float: case NUdf::EDataSlot::Double:
+                    supported = trait.AggFunc != "sum";
+                    break;
+                default:
+                    break;
+            }
+        } else if (trait.AggFunc == "avg" && type->GetKind() == ETypeAnnotationKind::Tuple) {
+            const auto& items = type->Cast<TTupleExprType>()->GetItems();
+            merge = items.size() == 2 && items[0]->GetKind() == ETypeAnnotationKind::Data &&
+                items[1]->GetKind() == ETypeAnnotationKind::Data &&
+                (items[0]->Cast<TDataExprType>()->GetSlot() == EDataSlot::Double || items[0]->Cast<TDataExprType>()->GetSlot() == EDataSlot::Decimal) &&
+                items[1]->Cast<TDataExprType>()->GetSlot() == EDataSlot::Uint64;
+            supported = merge;
+        } else {
+            supported = trait.AggFunc == "count" && type->GetKind() == ETypeAnnotationKind::Void && !optional;
+        }
+        if (!supported) {
+            continue;
+        }
+        TDqNativeAggregationDescriptor descriptor;
+        descriptor.Aggregation = trait.AggFunc == "count" ? (optional ? "count_present" : "count_rows") :
+            merge ? "avg_merge" : trait.AggFunc;
+        descriptor.Finalizer = "identity";
+        descriptor.States = {stateIndex};
+        if (descriptor.Aggregation != "count_rows") {
+            const auto it = std::find(inputFields.begin(), inputFields.end(), trait.AggFieldName);
+            Y_ENSURE(it != inputFields.end());
+            descriptor.Inputs = {ui32(it - inputFields.begin())};
+        }
+        const auto* stateArg = finish.Head().Child(keyFields.size() + stateIndex);
+        const bool stateOptional = optional && trait.AggFunc != "count";
+        for (ui32 i = 1; i < finish.ChildrenSize(); ++i) {
+            auto finalizer = NYql::NDq::MatchNativeAggregationFinalizer(*finish.Child(i), *stateArg, trait.AggFunc == "avg", stateOptional);
+            if (!finalizer.empty()) {
+                descriptor.Finalizer = std::move(finalizer);
+                descriptor.Outputs.push_back(i - 1);
+            }
+        }
+        if (descriptor.Outputs.size() <= 1) {
+            native.Descriptors.push_back(std::move(descriptor));
+        }
+    }
+    return native.Descriptors.empty() ? TExprNode::TPtr{} : NYql::NDq::BuildNativeAggregationMetadata(native, Pos, Ctx);
+}
+
 NPhysicalConvertionUtils::TStageBody TPhysicalAggregationBuilder::BuildPhysicalOp(const NPhysicalConvertionUtils::TStageBody& input, std::optional<i64> memLimit) {
+
     Y_ENSURE(Aggregate.IsDistinctAll() || !Aggregate.GetKeyColumns().Items().empty()
         || !Aggregate.GetAggregationTraits().Keys().Empty(),
         "Scalar aggregation without aggregation traits is not supported");
@@ -1495,6 +1580,7 @@ NPhysicalConvertionUtils::TStageBody TPhysicalAggregationBuilder::BuildPhysicalO
     const auto aggregationPhase = Aggregate.GetAggregationPhase();
     TExprNode::TPtr memoryLimit =
         (memLimit.has_value() && aggregationPhase == EOpPhase::Intermediate) ? Ctx.NewAtom(Pos, ToString(*memLimit)) : Ctx.NewAtom(Pos, "");
+
 
     // The difference from the input column is that the agg columns are renamed to columns that do not have the same names for the key column and the input
     // columns.
@@ -1510,11 +1596,9 @@ NPhysicalConvertionUtils::TStageBody TPhysicalAggregationBuilder::BuildPhysicalO
 
     // clang-format off
     if (UseBlocks) {
-        wideInput = Build<TCoToFlow>(Ctx, Pos)
-            .Input<TCoWideToBlocks>()
-                .Input<TCoFromFlow>()
-                    .Input(wideInput)
-                .Build()
+        wideInput = Build<TCoWideToBlocks>(Ctx, Pos)
+            .Input<TCoFromFlow>()
+                .Input(wideInput)
             .Build()
         .Done().Ptr();
     }
@@ -1531,12 +1615,17 @@ NPhysicalConvertionUtils::TStageBody TPhysicalAggregationBuilder::BuildPhysicalO
     .Build();
     // clang-format on
 
+    if (auto metadata = BuildNativeMetadata(keyFields, inputFields, phyAggregationTraitsList, *wideCombiner->Child(5))) {
+        auto children = wideCombiner->ChildrenList();
+        children.push_back(Ctx.NewList(Pos, {}));
+        children.push_back(std::move(metadata));
+        wideCombiner = Ctx.ChangeChildren(*wideCombiner, std::move(children));
+    }
+
     if (UseBlocks) {
         wideCombiner = Build<TCoToFlow>(Ctx, Pos)
             .Input<TCoWideFromBlocks>()
-                .Input<TCoFromFlow>()
-                    .Input(wideCombiner)
-                .Build()
+                .Input(wideCombiner)
             .Build()
         .Done().Ptr();
     }

@@ -152,8 +152,8 @@ TString SendCmsHttpRequest(TCmsTestEnv& env, HTTP_METHOD method, const TString& 
         auto createHandler) {
     TFakeMonHttpRequest httpRequest(method, uri, {}, body);
     const auto edge = env.AllocateEdgeActor();
-    NMon::TEvHttpInfo::TPtr event = static_cast<NMon::TEvHttpInfo::THandle*>(new IEventHandle(
-        TActorId(), edge, new NMon::TEvHttpInfo(httpRequest)));
+    auto event = IEventHandle::Downcast<NMon::TEvHttpInfo>(IEventHandle::Create(
+        TActorId(), edge, NActors::NewEvent<NMon::TEvHttpInfo>(httpRequest)));
     env.Register(createHandler(event));
     TAutoPtr<IEventHandle> handle;
     const auto* response = env.GrabEdgeEventRethrow<NMon::TEvHttpInfoRes>(handle);
@@ -3541,7 +3541,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         env.RestartCms();
 
         // TODO:: перенести внутрь TCmsTestEnv
-        TAutoPtr<TEvCms::TEvStoreWalleTask> event_store = new TEvCms::TEvStoreWalleTask;
+        TAutoPtr<TEvCms::TEvStoreWalleTask> event_store = NActors::NewEvent<TEvCms::TEvStoreWalleTask>();
         event_store->Task.TaskId = "walle-test-task-1";
         event_store->Task.RequestId = res.GetRequestId();
 
@@ -4491,8 +4491,8 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         TFakeMonHttpRequest httpRequest(HTTP_METHOD_POST, "/api/walle/v11/tasks", {},
             MakeWalleDrainDataJson(nodeId));
         const auto edge = env.AllocateEdgeActor();
-        NMon::TEvHttpInfo::TPtr event = static_cast<NMon::TEvHttpInfo::THandle*>(new IEventHandle(
-            TActorId(), edge, new NMon::TEvHttpInfo(httpRequest)));
+        auto event = IEventHandle::Downcast<NMon::TEvHttpInfo>(IEventHandle::Create(
+            TActorId(), edge, NActors::NewEvent<NMon::TEvHttpInfo>(httpRequest)));
         env.Register(CreateWalleApiHandler(event));
 
         TDispatchOptions dispatchOpts;
@@ -5015,7 +5015,7 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         }
 
         auto newEv = IEventHandle::Downcast<TEvInterconnect::TEvNodesInfo>(
-            new IEventHandle((*ev)->Recipient, (*ev)->Sender, new TEvInterconnect::TEvNodesInfo(nodes, pileMap))
+            IEventHandle::Create((*ev)->Recipient, (*ev)->Sender, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes, pileMap))
         );
         ev->Swap(newEv);
     }

@@ -181,9 +181,7 @@ public:
             return TStatus::Ok;
         }
 
-        if (State_->Configuration->TmpSecurity.Get().GetOrElse(DEFAULT_TMP_FOLDER_SECURITY) == ETmpSecurityMode::Force
-            && !State_->Types->OperationOptions.ProjectSlug)
-        {
+        if (State_->Configuration->TmpSecurity.Get().GetOrElse(DEFAULT_TMP_FOLDER_SECURITY) == ETmpSecurityMode::Force) {
             State_->UseSecureTmp->store(true);
         }
 
@@ -332,7 +330,7 @@ public:
                     const TString tmpFolder = GetUserTablesTmpFolder(*State_->Configuration, cluster);
                     if (!securityTagsSet.empty() && tmpFolder.empty()) {
                         const auto tmpSecurity = State_->Configuration->TmpSecurity.Get().GetOrElse(DEFAULT_TMP_FOLDER_SECURITY);
-                        if (tmpSecurity != ETmpSecurityMode::Disable && !State_->Types->OperationOptions.ProjectSlug) {
+                        if (tmpSecurity != ETmpSecurityMode::Disable) {
                             State_->UseSecureTmp->store(true);
                         }
 

@@ -2,6 +2,8 @@
 #include <yql/essentials/minikql/mkql_string_util.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <array>
+
 namespace NKikimr::NMiniKQL {
 
 Y_UNIT_TEST_SUITE(TKeyTypeContanerHelper) {
@@ -164,8 +166,8 @@ Y_UNIT_TEST(WideRowIterationAccountsForWidthAfterPop) {
     TScopedAlloc alloc(__LOCATION__);
     TTypeEnvironment env(alloc);
     auto* itemType = TDataType::Create(NUdf::TDataType<ui64>::Id, env);
-    TType* types[] = {itemType, itemType, itemType};
-    auto* rowType = TMultiType::Create(3, types, env);
+    const std::array<TType*, 3> types = {itemType, itemType, itemType};
+    auto* rowType = TMultiType::Create(types.size(), types.data(), env);
     TUnboxedValueBatch batch(rowType);
     // Three columns per row give 342 rows per page; keep rows on both pages after Pop().
     const ui64 rowCount = 345;

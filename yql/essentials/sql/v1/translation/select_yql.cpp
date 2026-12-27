@@ -4,6 +4,7 @@
 #include "source.h"
 
 #include <util/generic/algorithm.h>
+#include <util/generic/array_ref.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/overloaded.h>
 #include <util/generic/scope.h>
@@ -414,9 +415,10 @@ public:
 
             TNodePtr joinOps = Y();
             joinOps->Add(Q(Y(Q("push"))));
+            const bool emitCrossJoin = ctx.Settings.Flags.contains("YqlSelectEmitCrossJoin");
             for (const auto& constraint : Source->Constraints) {
                 joinOps->Add(Q(Y(Q("push"))));
-                joinOps->Add(BuildJoinConstraint(constraint));
+                joinOps->Add(BuildJoinConstraint(constraint, emitCrossJoin));
             }
 
             item->Add(Q(Y(Q("from"), Q(std::move(from)))));
@@ -434,6 +436,9 @@ public:
 
         if (GroupBy) {
             item->Add(Q(Y(Q("group_by"), Q(BuildGroupBy(*GroupBy)))));
+            if (Where && !ctx.GroupByExprAfterWhere) {
+                item->Add(Q(Y(Q("group_by_expr_before_where"))));
+            }
             if (GroupBy->IsCompact) {
                 item->Add(Q(Y(Q("group_by_compact"))));
             }
@@ -537,7 +542,13 @@ private:
         }
 
         for (const auto& constraint : Source->Constraints) {
-            if (constraint.Condition && !constraint.Condition->Init(ctx, src)) {
+            if (!std::visit(TOverloaded{
+                                [](std::monostate) { return true; },
+                                [&](const TNonNull<TNodePtr>& condition) { return condition->Init(ctx, src); },
+                                [&](const TYqlJoinConstraint::TUsingColumns& columns) {
+                                    return NSQLTranslationV1::Init(ctx, src, columns, &TDeferredAtom::Build);
+                                },
+                            }, constraint.Condition)) {
                 return false;
             }
         }
@@ -742,26 +753,29 @@ private:
         return build(source.Node, source.Alias->Name, /*columns=*/{});
     }
 
-    TNodePtr BuildJoinConstraint(const TYqlJoinConstraint& constraint) const {
-        // YQL has no IMPLICIT CROSS JOIN (COMMA) over JOIN precedence.
-        // Consider the following query:
-        // FROM       (VALUES (01)      ) AS a(a)
-        // CROSS JOIN (VALUES (10)      ) AS b(b) -- 'CROSS JOIN' <-> ','
-        // RIGHT JOIN (VALUES (10), (00)) AS c(c) ON b.b = c.c;
+    TNodePtr BuildJoinConstraint(const TYqlJoinConstraint::TUsingColumns& constraint) const {
+        auto columns = Y();
+        for (const auto& column : constraint) {
+            columns->Add(column.GetLiteral() ? column.Build() : Y("EvaluateAtom", column.Build()));
+        }
+        return Q(std::move(columns));
+    }
 
-        EYqlJoinKind kind = constraint.Kind;
-        if (constraint.Kind == EYqlJoinKind::Cross) {
-            kind = EYqlJoinKind::Inner;
+    TNodePtr BuildJoinConstraint(const TYqlJoinConstraint& constraint, bool emitCrossJoin) const {
+        if (const auto* usingColumns = std::get_if<TYqlJoinConstraint::TUsingColumns>(&constraint.Condition)) {
+            return Q(Y(Q(ToString(constraint.Kind)), Q("using"), BuildJoinConstraint(*usingColumns)));
         }
 
-        TNodePtr condition = constraint.Condition;
         if (constraint.Kind == EYqlJoinKind::Cross) {
-            condition = Y("Bool", Q("true"));
+            YQL_ENSURE(std::holds_alternative<std::monostate>(constraint.Condition));
+            if (!emitCrossJoin) {
+                // Preserve v1 join precedence for comma-separated inputs mixed with explicit joins.
+                return Q(Y(Q(ToString(EYqlJoinKind::Inner)), BuildYqlWhere(Y("Bool", Q("true")))));
+            }
+            return Q(Y(Q(ToString(constraint.Kind))));
         }
 
-        return Q(Y(
-            Q(ToString(kind)),
-            Y("YqlWhere", Y("Void"), Y("lambda", Q(Y()), std::move(condition)))));
+        return Q(Y(Q(ToString(constraint.Kind)), BuildYqlWhere(std::get<TNonNull<TNodePtr>>(constraint.Condition))));
     }
 
     TNodePtr BuildGroupBy(const TGroupBy& groupBy) const {
@@ -776,43 +790,61 @@ private:
         return std::visit(
             TOverloaded{
                 [&](const TNodePtr& key) {
-                    return BuildYqlGroup(key);
+                    TNodePtr alias;
+                    if (const TString& label = key->GetLabel(); !label.empty()) {
+                        TPosition pos = key->GetLabelPos().GetOrElse(key->GetPos());
+                        alias = BuildQuotedAtom(std::move(pos), label);
+                    }
+
+                    return BuildYqlGroup(key, std::move(alias));
                 },
                 [&](const TGroupingSets::TRollup& rollup) {
-                    return BuildGroupingSet("rollup", rollup.Expressions);
+                    return BuildGroupingSet("rollup", {&rollup.Expressions, 1});
                 },
                 [&](const TGroupingSets::TCube& cube) {
-                    return BuildGroupingSet("cube", cube.Expressions);
+                    return BuildGroupingSet("cube", {&cube.Expressions, 1});
                 },
                 [&](const TGroupingSets& groupingSets) {
-                    return BuildGroupingSet(groupingSets);
+                    return BuildGroupingSet("sets", groupingSets.Sets);
                 },
             },
             element);
     }
 
-    TNodePtr BuildGroupingSet(const TGroupingSets& groupingSet) const {
-        TNodePtr node = Y("YqlGroupingSet", Q("sets"));
-        for (const TVector<TNodePtr>& set : groupingSet.Sets) {
-            node = L(std::move(node), Q(BuildList(set)));
+    TNodePtr BuildGroupingSet(const TString& kind, TArrayRef<const TVector<TNodePtr>> sets) const {
+        const bool hasAlias = AnyOf(sets, [](const auto& set) {
+            return AnyOf(set, [](const TNodePtr& key) { return !key->GetLabel().empty(); });
+        });
+
+        TNodePtr node = Y("YqlGroupingSet", Q(kind));
+        TNodePtr aliases = hasAlias ? Y(Q(kind)) : nullptr;
+        for (const auto& set : sets) {
+            TNodePtr keys = Y();
+            TNodePtr names = hasAlias ? Y() : nullptr;
+            for (const TNodePtr& key : set) {
+                keys = L(std::move(keys), key);
+                if (hasAlias) {
+                    TPosition pos = key->GetLabelPos().GetOrElse(key->GetPos());
+                    names = L(std::move(names), BuildQuotedAtom(std::move(pos), key->GetLabel()));
+                }
+            }
+
+            node = L(std::move(node), Q(std::move(keys)));
+            if (hasAlias) {
+                aliases = L(std::move(aliases), Q(std::move(names)));
+            }
         }
-        return BuildYqlGroup(std::move(node));
+
+        return BuildYqlGroup(std::move(node), hasAlias ? Q(std::move(aliases)) : nullptr);
     }
 
-    TNodePtr BuildGroupingSet(TString kind, const TVector<TNodePtr>& exprs) const {
-        return BuildYqlGroup(Y("YqlGroupingSet", Q(std::move(kind)), Q(BuildList(exprs))));
-    }
-
-    TNodePtr BuildList(const TVector<TNodePtr>& exprs) const {
-        TNodePtr list = Y();
-        for (TNodePtr e : exprs) {
-            list = L(std::move(list), std::move(e));
+    TNodePtr BuildYqlGroup(TNodePtr node, TNodePtr aliases = {}) const {
+        TNodePtr group = Y("YqlGroup", Y("Void"), Y("lambda", Q(Y()), std::move(node)));
+        if (aliases) {
+            group = L(std::move(group), std::move(aliases));
         }
-        return list;
-    }
 
-    TNodePtr BuildYqlGroup(TNodePtr node) const {
-        return Y("YqlGroup", Y("Void"), Y("lambda", Q(Y()), std::move(node)));
+        return group;
     }
 
     TNodePtr BuildWindows(const TMap<TString, TWindow>& windows) const {

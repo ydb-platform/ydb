@@ -51,6 +51,9 @@ void TNodeWarden::EstablishPipe() {
 
 void TNodeWarden::Handle(TEvTabletPipe::TEvClientConnected::TPtr ev) {
     TEvTabletPipe::TEvClientConnected *msg = ev->Get();
+    if (msg->ClientId != PipeClientId) {
+        return;
+    }
     if (msg->Status != NKikimrProto::OK) {
         YDB_LOG_ERROR("TEvTabletPipe::TEvClientConnected",
             {"marker", "NW71"},
@@ -72,6 +75,9 @@ void TNodeWarden::Handle(TEvTabletPipe::TEvClientConnected::TPtr ev) {
 
 void TNodeWarden::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr ev) {
     TEvTabletPipe::TEvClientDestroyed *msg = ev->Get();
+    if (msg->ClientId && msg->ClientId != PipeClientId) {
+        return;
+    }
     YDB_LOG_ERROR("Handle(TEvTabletPipe::TEvClientDestroyed)",
         {"marker", "NW42"},
         {"clientId", msg->ClientId},
@@ -99,8 +105,8 @@ void TNodeWarden::SendRegisterNode() {
         // A virtual bridge member has no local VSlots from which BSC could recover its subscription.
         // An outstanding lookup may also have lost its reply when the pipe disconnected.
         const bool virtualMember = type == EGroupConfigurationType::Virtual && (!group.Info || group.Info->GetBridgePileId());
-        if ((group.ProxyId || group.MustSubscribe) && (type == EGroupConfigurationType::Dynamic || virtualMember) &&
-                (!group.Info || group.Info->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::DONE)) {
+        // A dynamic group can become physical again after decommission.
+        if ((group.ProxyId || group.MustSubscribe) && (type == EGroupConfigurationType::Dynamic || virtualMember)) {
             subscribedGroups.push_back(groupId);
             generations.push_back(group.Info ? group.Info->GroupGeneration : 0);
         }
@@ -138,7 +144,7 @@ void TNodeWarden::SendRegisterNode() {
         FillInWorkingSyncer(ev->Record.MutableSyncerState(), const_cast<TWorkingSyncer&>(syncer), true);
     }
 
-    SendToController(std::move(ev));
+    SendToController(std::move(ev), ++RegisterNodeCookie);
 }
 
 void TNodeWarden::SendInitialGroupRequests() {

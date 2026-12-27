@@ -6,6 +6,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 
@@ -1371,13 +1372,19 @@ void TPathDescriber::DescribeDomainRoot(TPathElement::TPtr pathEl) {
         entry->MutableDatabaseQuotas()->CopyFrom(*databaseQuotas);
     }
 
-    // exhausted storage blocks user writes through the same flag as the exceeded disk quota
-    if (subDomainInfo->GetDiskQuotaExceeded() || subDomainInfo->GetStorageSpaceExhausted()) {
+    const bool exhausted = subDomainInfo->GetStorageSpaceExhausted();
+    const bool separate = subDomainInfo->GetSeparateStorageSpaceErrors();
+    // Enable separate reporting on the controller only after DataShard, ColumnShard,
+    // Topics and the gRPC proxy all enforce StorageSpaceExhausted independently.
+    if (subDomainInfo->GetDiskQuotaExceeded() || (exhausted && !separate)) {
         entry->MutableDomainState()->SetDiskQuotaExceeded(true);
     }
 
-    if (subDomainInfo->GetStorageSpaceExhausted()) {
+    if (exhausted) {
         entry->MutableDomainState()->SetStorageSpaceExhausted(true);
+        if (separate) {
+            entry->MutableDomainState()->SetSeparateStorageSpaceErrors(true);
+        }
     }
 
     if (subDomainInfo->GetSmallBlobsQuotaExceeded()) {
@@ -1607,6 +1614,7 @@ void TPathDescriber::DescribeSecret(const TActorContext&, TPathId pathId, TPathE
         entry->SetValue(secretInfo->Description.GetValue());
     }
     entry->SetVersion(secretInfo->Description.GetVersion());
+    entry->SetMode(secretInfo->GetMode());
 }
 
 void TPathDescriber::DescribeStreamingQuery(TPathId pathId, TPathElement::TPtr pathEl) {

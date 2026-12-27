@@ -110,6 +110,8 @@ message TEvApplyConfig {
     optional uint64 TxId = 1;
     optional NKikimrBlobDepot.TBlobDepotConfig Config = 2;
     optional bool CheckS3Empty = 3;
+    // Zero asks for a seal request. Echo a nonzero token only while all target slots are ready.
+    optional uint64 RecommissionSealToken = 4;
 }
 
 message TEvApplyConfigResult {
@@ -117,6 +119,9 @@ message TEvApplyConfigResult {
     optional uint64 TxId = 2;
     // Only a fully loaded tablet running without an S3 backend can release the previous destination.
     optional bool S3Empty = 3;
+    optional uint32 RecommissionedGeneration = 4;
+    optional uint64 RecommissionBytes = 5;
+    optional uint64 RecommissionSealToken = 6;
 }
 
 message TEvRegisterAgent {
@@ -126,6 +131,12 @@ message TEvRegisterAgent {
     // ranges of a long-gone agent only when this is set, so an older agent is simply never expired and the two
     // sides may be updated in any order.
     optional bool SupportsIdRangeExpiry = 3;
+}
+
+enum ERecommissionAdmission {
+    RECOMMISSION_OPEN = 0;
+    RECOMMISSION_DRAINING = 1;
+    RECOMMISSION_SEALED = 2;
 }
 
 message TEvRegisterAgentResult {
@@ -152,6 +163,8 @@ message TEvRegisterAgentResult {
     optional uint32 BridgeGroupGeneration = 11;
     // The tablet recalls unused grants on demand, so the agent can keep them between writes.
     optional bool SupportsHotWriteCreditRefill = 12;
+    optional bool Recommissioning = 13;
+    optional ERecommissionAdmission RecommissionAdmission = 14;
 }
 
 message TEvAllocateIds {
@@ -201,11 +214,14 @@ message TEvPushNotify {
     optional NKikimrBlobStorage.TPDiskSpaceColor.E SpaceColor = 3;
     optional float ApproximateFreeSpaceShare = 4;
     optional bool RecallHotWriteCredits = 5;
+    optional ERecommissionAdmission RecommissionAdmission = 6;
+    optional bool RevokeBlockLeases = 7;
 }
 
 message TEvPushNotifyResult {
     repeated TBlobSeqId WritesInFlight = 1;
     optional uint64 Id = 2; // original request cookie
+    optional bool BlockLeasesRevoked = 3;
 }
 
 message TEvQueryBlocks {

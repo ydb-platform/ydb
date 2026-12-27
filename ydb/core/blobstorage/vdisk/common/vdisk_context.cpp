@@ -2,6 +2,8 @@
 
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 
+#include <util/random/random.h>
+
 namespace NKikimr {
 
     static TLogger ActorSystemLogger(TActorSystem *as) {
@@ -19,6 +21,14 @@ namespace NKikimr {
             Y_UNUSED(s);
         };
         return logger;
+    }
+
+    static ui64 GenerateRecoveryEpoch(ui64 current) {
+        ui64 epoch;
+        do {
+            epoch = RandomNumber<ui64>();
+        } while (!epoch || epoch == current);
+        return epoch;
     }
 
     TVDiskContext::TVDiskContext(
@@ -66,9 +76,14 @@ namespace NKikimr {
         , OOSMonGroup(std::make_shared<NMonGroup::TOutOfSpaceGroup>(VDiskCounters.Regular, "subsystem", "oos"))
         , ResponseStatusMonGroup(std::make_shared<NMonGroup::TResponseStatusGroup>(VDiskCounters))
         , OutOfSpaceState(Top->GetTotalVDisksNum(), Top->GetOrderNumber(ShortSelfVDisk))
+        , RecoveryEpoch(GenerateRecoveryEpoch(0))
         , Logger(as ? ActorSystemLogger(as) : DevNullLogger())
     {
         Y_ABORT_UNLESS(!VDiskLogPrefix.empty());
+    }
+
+    void TVDiskContext::ChangeRecoveryEpoch() {
+        RecoveryEpoch.store(GenerateRecoveryEpoch(GetRecoveryEpoch()), std::memory_order_release);
     }
 
     TString TVDiskContext::FormatMessage(

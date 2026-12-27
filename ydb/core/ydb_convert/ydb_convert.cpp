@@ -20,6 +20,9 @@
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
 #include <yql/essentials/utils/utf8.h>
 
+#include <type_traits>
+#include <utility>
+
 namespace NKikimr {
 
 namespace {
@@ -1229,6 +1232,14 @@ bool CheckValueData(NScheme::TTypeInfo type, const TCell& cell, TString& err) {
     return ok;
 }
 
+template <typename TTo, typename TFrom>
+static bool FitsCellType(const TFrom& value) {
+    if constexpr (std::is_integral_v<TFrom> && !std::is_same_v<TFrom, bool>) {
+        return std::in_range<TTo>(value);
+    }
+    return true;
+}
+
 bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Value* vp, bool allowCastFromString,
                                 TCell& c, TString& err, TMemoryPool& valueDataPool, bool allowInfDouble)
 {
@@ -1248,7 +1259,12 @@ bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Val
     case NScheme::NTypeIds::cellType : { \
         bool valuePresent = val.Has##protoType##_value(); \
         if (valuePresent) { \
-            cppType v = val.Get##protoType##_value(); \
+            const auto& value = val.Get##protoType##_value(); \
+            if (!FitsCellType<cppType>(value)) { \
+                err = TStringBuilder() << #cellType " value " << value << " is outside the valid range"; \
+                return false; \
+            } \
+            const cppType v = value; \
             c = TCell((const char*)&v, sizeof(v)); \
         } else if (allowCastFromString && val.Hastext_value()) { \
             const auto slot = NUdf::GetDataSlot(typeId); \
@@ -1354,23 +1370,20 @@ bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Val
         break;
     }
     case NScheme::NTypeIds::Pg : {
+        const auto* desc = type.GetPgTypeDesc();
         TString binary;
-        bool isText = false;
-        TString text = val.Gettext_value();
+        const auto& text = val.Gettext_value();
         if (!text.empty()) {
-            isText = true;
-            auto desc = type.GetPgTypeDesc();
             auto res = NPg::PgNativeBinaryFromNativeText(text, desc);
             if (res.Error) {
                 err = TStringBuilder() << "Invalid text value for "
                     << NPg::PgTypeNameFromTypeDesc(desc) << ": " << *res.Error;
                 return false;
             }
-            binary = res.Str;
+            binary = std::move(res.Str);
         } else {
             binary = val.Getbytes_value();
         }
-        auto* desc = type.GetPgTypeDesc();
         if (typmod != -1 && NPg::TypeDescNeedsCoercion(desc)) {
             auto res = NPg::PgNativeBinaryCoerce(TStringBuf(binary), desc, typmod);
             if (res.Error) {
@@ -1379,13 +1392,7 @@ bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Val
                 return false;
             }
             if (res.NewValue) {
-                const auto valueInPool = valueDataPool.AppendString(TStringBuf(*res.NewValue));
-                c = TCell(valueInPool.data(), valueInPool.size());
-            } else if (isText) {
-                const auto valueInPool = valueDataPool.AppendString(TStringBuf(binary));
-                c = TCell(valueInPool.data(), valueInPool.size());
-            } else {
-                c = TCell(binary.data(), binary.size());
+                binary = std::move(*res.NewValue);
             }
         } else {
             auto error = NPg::PgNativeBinaryValidate(TStringBuf(binary), desc);
@@ -1394,13 +1401,12 @@ bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Val
                     << NPg::PgTypeNameFromTypeDesc(desc) << ": " << *error;
                 return false;
             }
-            if (isText) {
-                const auto valueInPool = valueDataPool.AppendString(TStringBuf(binary));
-                c = TCell(valueInPool.data(), valueInPool.size());
-            } else {
-                c = TCell(binary.data(), binary.size());
-            }
         }
+        TStringBuf value(binary);
+        if (!TCell::CanInline(value.size())) {
+            value = valueDataPool.AppendString(value);
+        }
+        c = TCell(value.data(), value.size());
         break;
     }
     default:

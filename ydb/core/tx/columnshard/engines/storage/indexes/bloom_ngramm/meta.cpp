@@ -73,7 +73,7 @@ private:
                 fakeString.Fill('\0', CharsCount - 1);
                 fakeString.Append((const char*)data, std::min(CharsCount - 1, dataSize));
                 for (ui32 c = 0; c + CharsCount <= fakeString.Size(); ++c) {
-                    THashesCountSelector<HashesCount, CharsCount>::BuildHashes((const ui8*)fakeString.data(), actor);
+                    THashesCountSelector<HashesCount, CharsCount>::BuildHashes((const ui8*)fakeString.data() + c, actor);
                 }
             }
             for (ui32 c = 0; c + CharsCount <= dataSize; ++c) {
@@ -88,7 +88,7 @@ private:
                 }
                 fakeString.Fill('\0', CharsCount - 1);
                 for (ui32 c = 0; c + CharsCount <= fakeString.Size(); ++c) {
-                    THashesCountSelector<HashesCount, CharsCount>::BuildHashes((const ui8*)fakeString.data(), actor);
+                    THashesCountSelector<HashesCount, CharsCount>::BuildHashes((const ui8*)fakeString.data() + c, actor);
                 }
             }
         }

@@ -163,12 +163,12 @@ struct TCompleteNotifications {
 
     void Send(const TActorId& recipient, IEventBase* ev, ui32 flags = 0, ui64 cookie = 0) {
         Y_ABORT_UNLESS(!!SelfID);
-        Notifications.emplace_back(new IEventHandle(recipient, SelfID, ev, flags, cookie));
+        Notifications.emplace_back(IEventHandle::Create(recipient, SelfID, ev, flags, cookie));
     }
 
     void Schedule(TDuration duration, IEventBase* ev, ui32 flags = 0, ui64 cookie = 0) {
         Y_ABORT_UNLESS(!!SelfID);
-        Notifications.emplace_back(new IEventHandle(SelfID, {}, ev, flags, cookie), duration);
+        Notifications.emplace_back(IEventHandle::Create(SelfID, {}, ev, flags, cookie), duration);
     }
 
     size_t size() const {
@@ -271,11 +271,17 @@ struct TSideEffects : TCompleteNotifications, TCompleteActions {
 struct IReassignCallback {
     virtual IEventBase* MakeEvent(ui64 tabletsDone) = 0;
 
+    // Cancellation is opt-in: internal callers must not receive a completion event.
+    virtual IEventBase* MakeCancelledEvent(ui64) { return nullptr; }
+
     virtual ~IReassignCallback() = default;
 };
 
 struct IMoveDataCallback {
     virtual IEventBase* MakeEvent(bool success, ui64 tabletsDone) = 0;
+
+    // Cancellation is opt-in: internal callers must not receive a completion event.
+    virtual IEventBase* MakeCancelledEvent(ui64) { return nullptr; }
 
     virtual ~IMoveDataCallback() = default;
 };
@@ -573,6 +579,11 @@ struct TReassignOperation {
     TVector<ui32> TabletChannels;
     TVector<ui32> ForcedGroups;
     bool Async;
+    ui32 SourceGroupId = 0;
+    TString SourceStoragePool;
+
+    // Returns false when no queued channel still matches the source selector.
+    bool FilterChannels(const TTabletStorageInfo& storage);
 
     TReassignOperation(TTabletId tablet,
                        const TVector<ui32>& channels = {},

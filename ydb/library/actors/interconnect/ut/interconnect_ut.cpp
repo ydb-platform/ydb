@@ -1,5 +1,6 @@
 #include <ydb/library/actors/core/event_pb.h>
 #include <ydb/library/actors/interconnect/ut/lib/ic_test_cluster.h>
+#include <ydb/library/actors/interconnect/interconnect_channel.h>
 #include <ydb/library/actors/interconnect/interconnect_counters.h>
 #include <ydb/library/actors/interconnect/interconnect_metrics_aggregator.h>
 #include <ydb/library/actors/interconnect/uring_context.h>
@@ -187,14 +188,14 @@ public:
     {}
 
     void Bootstrap() {
-        Send(Proxy, new TEvents::TEvSubscribe);
+        Send(Proxy, NActors::NewEvent<TEvents::TEvSubscribe>());
         Become(&TThis::StateFunc);
     }
 
 private:
     void Handle(TEvInterconnect::TEvNodeConnected::TPtr& ev) {
         Promise.SetValue(ev->Sender.PoolID());
-        Send(Proxy, new TEvents::TEvUnsubscribe);
+        Send(Proxy, NActors::NewEvent<TEvents::TEvUnsubscribe>());
         PassAway();
     }
 
@@ -249,7 +250,7 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateFunc);
-        Send(TActivationContext::InterconnectProxy(PeerNodeId), new TEvents::TEvSubscribe);
+        Send(TActivationContext::InterconnectProxy(PeerNodeId), NActors::NewEvent<TEvents::TEvSubscribe>());
     }
 
     bool IsConnected() const {
@@ -521,7 +522,7 @@ void CloseXdcCatchReplayInputSession(
     Sleep(TDuration::MilliSeconds(100));
     UNIT_ASSERT_VALUES_EQUAL(receiver->GetReceived(), 0u);
 
-    cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), new TEvInterconnect::TEvCloseInputSession);
+    cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvCloseInputSession>());
     Sleep(TDuration::MilliSeconds(100));
     cluster.StopBlackhole(1);
 }
@@ -549,7 +550,7 @@ void CloseXdcCatchReplayPeerSocket(
         TTestICCluster& cluster,
         TXdcCatchReplayReceiverActor* receiver) {
     UNIT_ASSERT_VALUES_EQUAL(receiver->GetReceived(), 0u);
-    cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), new TEvInterconnect::TEvClosePeerSocket);
+    cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), NActors::NewEvent<TEvInterconnect::TEvClosePeerSocket>());
 }
 
 bool XdcCatchReplaySessionChangedOrGone(
@@ -774,7 +775,7 @@ public:
         Cerr << (TStringBuilder() << "Subscribe" << Endl);
         Y_ABORT_UNLESS(!SubscribeInFlight);
         SubscribeInFlight = true;
-        Send(TActivationContext::InterconnectProxy(Recipient.NodeId()), new TEvents::TEvSubscribe);
+        Send(TActivationContext::InterconnectProxy(Recipient.NodeId()), NActors::NewEvent<TEvents::TEvSubscribe>());
     }
 
     void IssueQueries() {
@@ -838,7 +839,7 @@ public:
             SessionToCookie.erase(r.first, r.second);
             SessionId = TActorId();
         }
-        Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
+        Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr ev) {
@@ -1252,7 +1253,7 @@ void RunKernelLivenessReconnectLocalFallbackNotApplied(bool withRdma) {
         cluster.StartBlackhole(1);
         cluster.StartBlackhole(2);
         sendPendingTraffic();
-        cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), new TEvInterconnect::TEvClosePeerSocket);
+        cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), NActors::NewEvent<TEvInterconnect::TEvClosePeerSocket>());
         cluster.StopBlackhole(1);
         cluster.StopBlackhole(2);
         WaitForCondition(TDuration::Seconds(20), [&] {
@@ -1302,7 +1303,7 @@ void RunKernelLivenessReconnectLocalFallbackNotApplied(bool withRdma) {
         // continuation within the stale template.
         cluster.GetNode(2)->MutableInterconnectSettings().EnableKernelLiveness = true;
         const TString restoreCreatedBefore = GetSessionTextMetric(cluster, 2, 1, "Created");
-        cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), new TEvInterconnect::TEvPoisonSession);
+        cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), NActors::NewEvent<TEvInterconnect::TEvPoisonSession>());
         WaitForCondition(TDuration::Seconds(20), [&] {
             try {
                 return GetSessionTextMetric(cluster, 2, 1, "Created") != restoreCreatedBefore &&
@@ -1398,9 +1399,84 @@ void RunSubscriberLivenessCheck(bool useSessionV2, TDuration checkInterval) {
     }
 }
 
+void ExpectPacketFormatError(TTestICCluster& cluster, const TTcpPacketOutTask& packet) {
+    auto errors = cluster.GetCounters()->GetSubgroup("nodeId", "1")
+        ->GetSubgroup("subsystem", "disconnectReason")->GetCounter("FormatError", true);
+    const auto before = errors->Val();
+
+    // Send a complete checksummed frame on the idle peer socket.
+    TString bytes;
+    packet.OutgoingStream.ScanLastBytes(packet.GetPacketSize(), [&](TContiguousSpan span) {
+        bytes.append(span.data(), span.size());
+    });
+    const auto fd = GetSessionSocketFd(cluster, 2, 1);
+    UNIT_ASSERT_VALUES_EQUAL(send(fd, bytes.data(), bytes.size(), 0), bytes.size());
+    WaitForCondition(TDuration::Seconds(10), [&] {
+        return errors->Val() == before + 1;
+    }, "session disconnected with FormatError");
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(Interconnect) {
+
+    Y_UNIT_TEST(RejectsMalformedRdmaCredentials) {
+        if (SkipIfRdmaUnavailable(true, "RejectsMalformedRdmaCredentials")) {
+            return;
+        }
+
+        auto check = [](EXdcCommand command, TStringBuf credentials) {
+            TTestICCluster cluster(2);
+            GetSessionPoolId(cluster, 2, 1);
+            WaitForRdmaQpRts(cluster, 1, 2, "RDMA receiver ready");
+
+            TSessionParams params;
+            params.UseXxhash = true;
+            NInterconnect::TOutgoingStream main, xdc;
+            TTcpPacketOutTask packet(params, main, xdc);
+            const ui16 size = credentials.size();
+            const ui32 checksum = 0;
+            const TChannelPart part{TChannelPart::XdcFlag,
+                static_cast<ui16>(sizeof(command) + sizeof(size) + size + sizeof(checksum))};
+            packet.Write<false>(&part, sizeof(part));
+            packet.Write<false>(&command, sizeof(command));
+            packet.Write<false>(&size, sizeof(size));
+            packet.Write<false>(credentials.data(), size);
+            packet.Write<false>(&checksum, sizeof(checksum));
+            packet.Finish(1, 0);
+            ExpectPacketFormatError(cluster, packet);
+        };
+
+        check(EXdcCommand::RDMA_READ, TStringBuf("\x0a\x01\x00", 3)); // invalid nested tag
+        check(EXdcCommand::RDMA_READ_NO_CHECKSUMS, TStringBuf("\x0a\x00", 2)); // missing required fields
+    }
+
+    Y_UNIT_TEST(RejectsConfirmBeyondOutputCounter) {
+        TTestICCluster cluster(2, TChannelsConfig(), nullptr, nullptr, TTestICCluster::DISABLE_RDMA);
+        auto* receiver = new TDropRecipientActor;
+        const auto recipient = cluster.RegisterActor(receiver, 2);
+        cluster.RegisterActor(new TBurstSenderActor(recipient, 1, 16), 1);
+        WaitForCondition(TDuration::Seconds(10), [&] {
+            return receiver->GetReceived() == 1;
+        }, "initial delivery");
+        const ui64 sent = GetSessionCounter(cluster, 1, 2, "OutputCounter");
+        UNIT_ASSERT(sent);
+        WaitForCondition(TDuration::Seconds(10), [&] {
+            return GetSessionCounter(cluster, 1, 2, "LastConfirmed") == sent;
+        }, "confirmation of the last sent packet");
+
+        TSessionParams params;
+        params.UseXxhash = true;
+        NInterconnect::TOutgoingStream main, xdc;
+        TTcpPacketOutTask packet(params, main, xdc);
+        packet.Finish(0, sent + 1);
+        ExpectPacketFormatError(cluster, packet);
+
+        cluster.RegisterActor(new TBurstSenderActor(recipient, 1, 16), 1);
+        WaitForCondition(TDuration::Seconds(10), [&] {
+            return receiver->GetReceived() == 2;
+        }, "delivery after session replacement");
+    }
 
     Y_UNIT_TEST(ProcessUndeliveredAfterOversizedTcpEvent) {
         TTestICCluster cluster(2, TChannelsConfig(), nullptr, nullptr, TTestICCluster::DISABLE_RDMA);
@@ -1510,7 +1586,7 @@ Y_UNIT_TEST_SUITE(Interconnect) {
         };
 
         auto send = [&](IEventBase* event) {
-            runtime.Send(new IEventHandle(aggregator, sender, event), 0, true);
+            runtime.Send(IEventHandle::Create(aggregator, sender, event), 0, true);
         };
 
         auto waitForPendingSessions = [&](ui64 expected) {
@@ -1523,21 +1599,21 @@ Y_UNIT_TEST_SUITE(Interconnect) {
                 "last RDMA retry watchdog pending sessions: " << getPendingSessions());
         };
 
-        send(new NInterconnectMetricsAggregator::TEvRegisterPeer("rack-a", "peer-1"));
-        send(new NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending("rack-a", "peer-1", 1));
+        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>("rack-a", "peer-1"));
+        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending>("rack-a", "peer-1", 1));
         waitForPendingSessions(1);
         UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "rack-a", "RdmaRetryWatchdogPendingSessions"), 1);
 
-        send(new NInterconnectMetricsAggregator::TEvRegisterPeer("rack-a", "peer-2"));
-        send(new NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending("rack-a", "peer-2", 1));
+        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvRegisterPeer>("rack-a", "peer-2"));
+        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending>("rack-a", "peer-2", 1));
         waitForPendingSessions(2);
         UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "rack-a", "RdmaRetryWatchdogPendingSessions"), 2);
 
-        send(new NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending("rack-a", "peer-1", 0));
+        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvUpdateRdmaRetryWatchdogPending>("rack-a", "peer-1", 0));
         waitForPendingSessions(1);
         UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "rack-a", "RdmaRetryWatchdogPendingSessions"), 1);
 
-        send(new NInterconnectMetricsAggregator::TEvUnregisterPeer("rack-a", "peer-2"));
+        send(NActors::NewEvent<NInterconnectMetricsAggregator::TEvUnregisterPeer>("rack-a", "peer-2"));
         waitForPendingSessions(0);
         UNIT_ASSERT_VALUES_EQUAL(GetPeerCounterValue(common->MonCounters, "rack-a", "RdmaRetryWatchdogPendingSessions"), 0);
     }
@@ -1566,7 +1642,7 @@ Y_UNIT_TEST_SUITE(Interconnect) {
 
         const TString handshakeBefore = GetSessionTextMetric(cluster, 1, 2, "LastHandshakeDone");
         const size_t receivedBefore = recipientPtr->GetReceived();
-        cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), new TEvInterconnect::TEvCloseInputSession);
+        cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvCloseInputSession>());
 
         WaitForCondition(TDuration::Seconds(20), [&] {
             try {
@@ -1600,19 +1676,19 @@ Y_UNIT_TEST_SUITE(Interconnect) {
 
             switch (action) {
                 case 0:
-                    node->Send(proxyId, new TEvInterconnect::TEvClosePeerSocket);
+                    node->Send(proxyId, NActors::NewEvent<TEvInterconnect::TEvClosePeerSocket>());
                     Cerr << (TStringBuilder() << "nodeId# " << nodeId << " peerNodeId# " << peerNodeId
                         << " TEvClosePeerSocket" << Endl);
                     break;
 
                 case 1:
-                    node->Send(proxyId, new TEvInterconnect::TEvCloseInputSession);
+                    node->Send(proxyId, NActors::NewEvent<TEvInterconnect::TEvCloseInputSession>());
                     Cerr << (TStringBuilder() << "nodeId# " << nodeId << " peerNodeId# " << peerNodeId
                         << " TEvCloseInputSession" << Endl);
                     break;
 
                 case 2:
-                    node->Send(proxyId, new TEvInterconnect::TEvPoisonSession);
+                    node->Send(proxyId, NActors::NewEvent<TEvInterconnect::TEvPoisonSession>());
                     Cerr << (TStringBuilder() << "nodeId# " << nodeId << " peerNodeId# " << peerNodeId
                         << " TEvPoisonSession" << Endl);
                     break;
@@ -1737,8 +1813,8 @@ Y_UNIT_TEST_SUITE(Interconnect) {
             }
         }, "both RDMA sessions have pending traffic while proxy forwarding is frozen");
 
-        cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), new TEvInterconnect::TEvClosePeerSocket);
-        cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), new TEvInterconnect::TEvClosePeerSocket);
+        cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvClosePeerSocket>());
+        cluster.GetNode(2)->Send(cluster.InterconnectProxy(1, 2), NActors::NewEvent<TEvInterconnect::TEvClosePeerSocket>());
 
         Sleep(TDuration::MilliSeconds(100));
         cluster.StopBlackhole(1);

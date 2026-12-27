@@ -170,6 +170,11 @@
                 "ColumnId": 35,
                 "ColumnName": "AppliedPileOverrides",
                 "ColumnType": "String"
+            },
+            {
+                "ColumnId": 36,
+                "ColumnName": "BridgeSyncVerticalSlots",
+                "ColumnType": "Uint32"
             }
         ],
         "ColumnsDropped": [],
@@ -208,7 +213,8 @@
                     32,
                     33,
                     34,
-                    35
+                    35,
+                    36
                 ],
                 "RoomID": 0,
                 "Codec": 0,

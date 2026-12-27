@@ -353,6 +353,20 @@ private:
     }
 };
 
+static ui32 CalcRowIdUniformPartitions(TSchemeShard* ss, const TPathId& tablePathId, ui32 maxInProgressShards) {
+    auto path = TPath::Init(tablePathId, ss);
+    const auto& tableInfo = ss->Tables.at(tablePathId);
+    const auto maxShardsInPath = path.DomainInfo()->GetSchemeLimits().MaxShardsInPath;
+    ui32 shards = tableInfo->GetPartitionStore().size();
+    if (shards < maxInProgressShards) {
+        shards = maxInProgressShards;
+    }
+    if (shards > maxShardsInPath) {
+        shards = maxShardsInPath;
+    }
+    return shards;
+}
+
 // Fulltext rowid auto-provisioning: build a child TIndexBuildInfo that the parent fulltext build runs,
 // sequentially and before acquiring its own lock, to provision the rowid infrastructure. Each child is
 // a fully normal build (it takes and releases its own lock + snapshot via the standard pipeline) and
@@ -367,7 +381,11 @@ std::shared_ptr<TIndexBuildInfo> CreateRowIdProvisioningChild(
     child->Id = childId;
     child->DomainPathId = parent.DomainPathId;
     child->TablePathId = parent.TablePathId;
-    child->ScanSettings = parent.ScanSettings;
+    child->ScanSettings = ss->ResolveIndexBuildScanSettings(parent.ScanSettings, buildColumn);
+    if (buildColumn) {
+        child->ScanSettings.SetMaxBatchRows(Min(child->ScanSettings.GetMaxBatchRows(), ss->BuildColumnsMaxBatchRows));
+        child->ScanSettings.SetMaxBatchBytes(Min(child->ScanSettings.GetMaxBatchBytes(), ss->BuildColumnsMaxBatchBytes));
+    }
     child->MaxInProgressShards = parent.MaxInProgressShards;
     child->StartTime = TAppData::TimeProvider->Now();
     child->ParentBuildId = parent.Id;
@@ -390,7 +408,11 @@ std::shared_ptr<TIndexBuildInfo> CreateRowIdProvisioningChild(
         child->IndexType = NKikimrSchemeOp::EIndexTypeGlobalUnique;
         child->IndexName = parent.AutoUniqueIndexName;
         child->IndexColumns = { NTableIndex::NFulltext::RowIdColumn };
-        // Empty ImplTableDescriptions -> the create-build-index composer uses defaults.
+        NKikimrSchemeOp::TTableDescription implTableDesc;
+        // rowid is bitreverse-sequential, so it uses the whole uint64 range, so we can use uniform partitioning
+        implTableDesc.SetUniformPartitionsCount(
+            CalcRowIdUniformPartitions(ss, parent.TablePathId, child->MaxInProgressShards));
+        child->ImplTableDescriptions.push_back(std::move(implTableDesc));
     }
 
     // Run the full standard pipeline starting from Locking (own lock + snapshot, cleanly released).
@@ -915,14 +937,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateBuildFulltextRowIdSrcP
     op = CalcFulltextRowIdSrcImplTableDesc(tableInfo, tableInfo->PartitionConfig(),
         dataColumns, buildInfo.IndexColumns, NKikimrSchemeOp::TTableDescription(),
         std::get<NKikimrSchemeOp::TFulltextIndexDescription>(buildInfo.SpecializedIndexDescription));
-    const auto maxShardsInPath = path.DomainInfo()->GetSchemeLimits().MaxShardsInPath;
-    ui32 fulltextShards = tableInfo->GetPartitionStore().size();
-    if (fulltextShards < buildInfo.MaxInProgressShards) {
-        fulltextShards = buildInfo.MaxInProgressShards;
-    }
-    if (fulltextShards > maxShardsInPath) {
-        fulltextShards = maxShardsInPath;
-    }
+    ui32 fulltextShards = CalcRowIdUniformPartitions(ss, buildInfo.TablePathId, buildInfo.MaxInProgressShards);
     // rowid is bitreverse-sequential, so it uses the whole uint64 range, so we can use uniform partitioning
     op.SetUniformPartitionsCount(fulltextShards);
     auto& policy = *op.MutablePartitionConfig()->MutablePartitioningPolicy();

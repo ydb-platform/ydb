@@ -639,7 +639,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             return ev->Recipient == proxy && ev->Get()->Tag == 1;
         });
         runtime.Send(
-            new IEventHandle(proxy, ack->Sender, new TEvPipeCache::TEvDeliveryProblem(merge.GetSourceTabletId(0), false), 0, ack->Cookie));
+            IEventHandle::Create(proxy, ack->Sender, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(merge.GetSourceTabletId(0), false), 0, ack->Cookie));
         runtime.WaitFor("retry after lost first acknowledgement", [&] {
             return !retry.empty();
         }, TDuration::Seconds(30));
@@ -719,8 +719,8 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                     UNIT_ASSERT_UNEQUAL(attempts.front(), attempts.back());
                     // The child committed, but its pipe disconnected before the acknowledgement.
                     holdRetry = true;
-                    runtime.Send(new IEventHandle(
-                        ev->Recipient, ev->Sender, new TEvPipeCache::TEvDeliveryProblem(attempts.back(), false), 0, ev->Cookie));
+                    runtime.Send(IEventHandle::Create(
+                        ev->Recipient, ev->Sender, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(attempts.back(), false), 0, ev->Cookie));
                     ev.Reset();
                 }
             });
@@ -988,13 +988,13 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             }, TDuration::Seconds(5));
             UNIT_ASSERT(retainUntil > deadline);
             runtime.AdvanceCurrentTime(deadline - runtime.GetCurrentTime() + TDuration::MilliSeconds(1));
-            runtime.Send(new IEventHandle(scanTimesOutFirst ? scan : publisher, env.GetSender(), new TEvents::TEvWakeup()));
+            runtime.Send(IEventHandle::Create(scanTimesOutFirst ? scan : publisher, env.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>()));
             runtime.WaitFor("timeout record routed to DataShard", [&] {
                 return bool(pending);
             }, TDuration::Seconds(5));
             if (scanTimesOutFirst) {
                 // The query deadline fires while the scan failure is being enqueued.
-                runtime.Send(new IEventHandle(publisher, env.GetSender(), new TEvents::TEvWakeup()));
+                runtime.Send(IEventHandle::Create(publisher, env.GetSender(), NActors::NewEvent<TEvents::TEvWakeup>()));
             }
             const auto reply = runtime.GrabEdgeEvent<NChecksum::TEvResult>(env.GetSender());
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, Ydb::StatusIds::TIMEOUT);
@@ -1779,7 +1779,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         config.SetChecksumHistoryLimit(0);
         RestartController(env, info.ControllerId);
         UNIT_ASSERT_VALUES_EQUAL(readStatus().SerializeAsString(), trimmedStatus);
-        env.SendAsync(info.ControllerId, new TEvents::TEvWakeup());
+        env.SendAsync(info.ControllerId, NActors::NewEvent<TEvents::TEvWakeup>());
         UNIT_ASSERT(WaitFor([&] {
             const auto remaining = readCheckpoints();
             return remaining.size() == static_cast<size_t>(trimmed.last_results_size()) + 1 &&
@@ -1799,7 +1799,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
         failure.MutableVersion()->SetTxId(count + 2);
         failure.MutableChecksumResult()->MutableMeta()->SetSnapshotTxId(count + 2);
         report(failure);
-        env.SendAsync(info.ControllerId, new TEvents::TEvWakeup());
+        env.SendAsync(info.ControllerId, NActors::NewEvent<TEvents::TEvWakeup>());
         UNIT_ASSERT(WaitFor([&] {
             const auto remaining = readCheckpoints();
             return remaining.size() == static_cast<size_t>(trimmed.last_results_size()) + 1 && !remaining.back().ReplicaChecksumTable.HasCheckpoint() &&

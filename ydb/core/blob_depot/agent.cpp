@@ -55,6 +55,9 @@ namespace NKikimr::NBlobDepot {
         S3Manager->DropPendingPrepareWrites(agent.Connection->PipeServerId);
         DropHotWriteCredits(agent);
 
+        if (!agent.Connection->GuardedReads) {
+            UntrackedBlockLeaseUntil = Max(UntrackedBlockLeaseUntil, agent.Connection->BlockLeaseUntil);
+        }
         agent.InvalidateStepRequests.clear();
         agent.PushCallbacks.clear();
 
@@ -140,6 +143,12 @@ namespace NKikimr::NBlobDepot {
 
         if (Config.GetIsDecommittingGroup()) {
             record->SetDecommitGroupId(Config.GetVirtualGroupId());
+            if (Config.HasRecommissionGeneration() && !Config.GetCancelRecommission()) {
+                agent.Connection->GuardedReads = true;
+                record->SetRecommissioning(true);
+                record->SetRecommissionAdmission(RecommissionSealed ? NKikimrBlobDepot::RECOMMISSION_SEALED :
+                    RecommissionAdmission);
+            }
         }
 
         if (Config.HasS3BackendSettings()) {

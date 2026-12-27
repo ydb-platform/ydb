@@ -86,7 +86,51 @@ namespace NKikimr::NSqsTopic {
 
     std::expected<TRichQueueUrl, TString> ParseQueueUrl(const TStringBuf queueUrl) {
         const auto [host, path] = NUrl::SplitUrlToHostAndPath(queueUrl);
-        return ParseQueueUrlPath(path);
+        auto parsed = ParseQueueUrlPath(path);
+        if (parsed.has_value()) {
+            return parsed;
+        }
+        if (auto restored = ParseQueueUrlPath(RestoreCollapsedSlashes(path)); restored.has_value()) {
+            return restored;
+        }
+        return parsed;
+    }
+
+    // Copies "/nnn/value" from part to out and puts back the leading slash the value has lost.
+    // The value must be followed by '/', which tells an intact value from a collapsed one.
+    static bool RestoreLeadingSlash(TStringBuf& part, TStringBuilder& out) {
+        size_t length = 0;
+        if (!part.SkipPrefix("/") || !TryFromString(part.NextTok('/'), length) || length == 0) {
+            return false;
+        }
+        const auto endsAt = [&part](size_t pos) {
+            return pos < part.size() && part[pos] == '/';
+        };
+        TString value;
+        if (endsAt(length)) {
+            value = part.NextTokAt(length);
+        } else if (!part.StartsWith('/') && endsAt(length - 1)) {
+            value = TString::Join("/", part.NextTokAt(length - 1));
+        } else {
+            return false;
+        }
+        WriteLengthDelimitedString(out.Out, value);
+        return true;
+    }
+
+    TString RestoreCollapsedSlashes(TStringBuf path) {
+        TStringBuf part = path;
+        TStringBuilder restored;
+        restored << QUEUE_URL_VERSION1_PREFIX;
+        if (!part.SkipPrefix(QUEUE_URL_VERSION1_PREFIX)
+            || !RestoreLeadingSlash(part, restored)   // database
+            || !RestoreLeadingSlash(part, restored))  // topic
+        {
+            return TString{path};
+        }
+        // A consumer name has no leading slash to lose.
+        restored << part;
+        return restored;
     }
 
     TString UndoJavaSdkDoubleSlash(TStringBuf path) {
@@ -113,11 +157,25 @@ namespace NKikimr::NSqsTopic {
         os << '/' << value.size() << '/' << value;
     }
 
+    static TString DropRedundantSlashes(TStringBuf topicPath) {
+        TString result;
+        result.reserve(topicPath.size());
+        for (const char c : topicPath) {
+            if (c != '/' || !result.EndsWith('/')) {
+                result.push_back(c);
+            }
+        }
+        if (result.size() > 1 && result.EndsWith('/')) {
+            result.pop_back();
+        }
+        return result;
+    }
+
     TString PackQueueUrlPath(const TRichQueueUrl& queueUrl) {
         TStringBuilder result;
         result << QUEUE_URL_VERSION1_PREFIX;
         WriteLengthDelimitedString(result.Out, queueUrl.Database);
-        WriteLengthDelimitedString(result.Out, queueUrl.TopicPath);
+        WriteLengthDelimitedString(result.Out, DropRedundantSlashes(queueUrl.TopicPath));
         WriteLengthDelimitedString(result.Out, queueUrl.Consumer);
         if (queueUrl.Fifo) {
             result << ".fifo";

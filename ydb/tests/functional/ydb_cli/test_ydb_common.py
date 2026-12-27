@@ -87,6 +87,46 @@ def test_shell_completion_for_cli_commands(tmp_path):
         yatest.common.execute([zsh_binary, "-f", "-n", str(zsh_completion)])
 
 
+def test_s3_item_mapping_and_encryption_errors():
+    # Validate a selective transfer locally. Invalid options must fail before contacting either service.
+    def rejected(command, args, expected, key=None):
+        env = dict(os.environ, AWS_ACCESS_KEY_ID="test-id", AWS_SECRET_ACCESS_KEY="test-secret")
+        env.pop("YDB_ENCRYPTION_KEY_FILE", None)
+        env.pop("YDB_ENCRYPTION_KEY", None)
+        if key:
+            env["YDB_ENCRYPTION_KEY"] = key
+        result = yatest.common.execute([
+            ydb_bin(), "-e", "grpc://localhost:1", "-d", "/Root", command, "s3",
+            "--s3-endpoint", "localhost:1", "--bucket", "backups", *args,
+        ], env=env, check_exit_code=False)
+        error = result.std_err.decode("utf-8")
+        assert result.exit_code != 0 and expected in error, error
+        if key:
+            assert key not in error and key.encode() not in result.std_out
+
+    # Both commands advertise the same mapping aliases, but the S3 prefix changes sides.
+    for command in ("export", "import"):
+        help_text = yatest.common.execute([ydb_bin(), command, "s3", "-hh"]).std_out.decode("utf-8")
+        help_text = " ".join(help_text.split())
+        source = "Source (aliases: source, src, s)"
+        destination = "Destination (aliases: destination, dst, d)"
+        prefix, table = (destination, source) if command == "export" else (source, destination)
+        assert f"{prefix} [Required] S3 object key prefix" in help_text
+        assert f"{table} [Required] Database path" in help_text
+
+    rejected("export", ["--item", "src=orders"], 'Missing required property "Destination"')
+    rejected("export", ["--item", "src=orders,dst=latest,destination=archive"], 'Duplicate value for "Destination"')
+    mapping = ["--item", "src=latest,dst=orders_copy"]
+    rejected("import", mapping + ["--list"], "Cannot use --item parameter with --list")
+    rejected("import", mapping + ["--include", "orders"], "Both --item and --include")
+
+    # The same malformed environment variable must be diagnosed without exposing its contents.
+    invalid_key = "not-a-hexadecimal-key"
+    rejected("export", ["--destination-prefix", "latest", "--encryption-algorithm", "AES-128-GCM"],
+             "Failed to decode encryption key from hex", invalid_key)
+    rejected("import", ["--source-prefix", "latest"], "Failed to decode encryption key from hex", invalid_key)
+
+
 class TestConnectionDiagnostics(BaseCliTestWithDatabase):
     def test_collect_cluster_health_report(self, tmp_path):
         execute = self.execute_ydb_cli_command
@@ -96,6 +136,13 @@ class TestConnectionDiagnostics(BaseCliTestWithDatabase):
         identity = execute(["discovery", "whoami", "--all"], env=dict(os.environ, YDB_TOKEN="root@builtin")).stdout
         assert "User SID: root@builtin" in identity
         assert "Administration" in identity.split("Access levels:")[1].splitlines()
+
+        summary = execute(["monitoring", "healthcheck", "--no-merge"])
+        assert summary.stdout.startswith("Healthcheck status: ")
+        status = summary.stdout.split(": ", 1)[1].strip()
+        assert status in ("GOOD", "DEGRADED", "MAINTENANCE_REQUIRED", "EMERGENCY")
+        if status != "GOOD":
+            assert "--format json" in summary.stderr
 
         health = json.loads(execute(["monitoring", "healthcheck", "--verbose", "--no-cache", "--format", "json"]).stdout)
         assert health["self_check_result"] in ("GOOD", "DEGRADED", "MAINTENANCE_REQUIRED", "EMERGENCY")
@@ -112,6 +159,28 @@ class TestConnectionDiagnostics(BaseCliTestWithDatabase):
             assert settings["DurationSeconds"] == 5 and settings["PeriodSeconds"] == 0
             # The operator can hand off a compressed cluster snapshot without unpacking the whole archive.
             assert diagnostics.extractfile("cluster_state.json.zst").read(4) == bytes.fromhex("28 b5 2f fd")
+
+    def test_compare_transport_latency_under_load(self):
+        # Establish that the transport works before measuring it at two concurrency levels.
+        ping = self.execute_ydb_cli_command(["debug", "ping", "--kind", "PlainGrpc", "--count", "3", "--interval", "0"])
+        assert "Total: 3, failed: 0" in ping.stdout
+        assert "From GRPC callback to this client:" in ping.stdout
+
+        result = self.execute_ydb_cli_command([
+            "debug", "latency", "--kind", "PlainGrpc", "--interval", "2",
+            "--min-inflight", "1", "--max-inflight", "2", "--format", "CSV",
+        ])
+        samples = {}
+        for section in result.stdout.strip().split("\n\n"):
+            metric, header, values = section.splitlines()
+            assert header == "Kind,1,2"
+            kind, single, concurrent = values.split(",")
+            assert kind == "PlainGrpc"
+            assert metric not in samples, section
+            samples[metric] = (int(single), int(concurrent))
+        for i in range(2):
+            assert 0 <= samples["Latencies, p50"][i] <= samples["Latencies, p90"][i] <= samples["Latencies, p99"][i]
+            assert samples["Throughputs"][i] > 0
 
     def test_check_query_path_and_record_latency(self):
         result = self.execute_ydb_cli_command([

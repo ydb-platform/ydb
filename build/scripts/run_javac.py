@@ -19,7 +19,7 @@ def parse_args(args=None):
     parser.add_option('--cold-c1-max-files', type='int')
     parser.add_option('--cold-c1-force', default=False, action='store_true')
     parser.add_option('--error-prone')
-    parser.add_option('--error-prone-plugin-cplst', action='append', default=[])
+    parser.add_option('--error-prone-plugin', action='append', default=[])
     parser.add_option('--verbose', default=False, action='store_true')
     parser.add_option('--remove-notes', default=False, action='store_true')
     parser.add_option('--ignore-errors', default=False, action='store_true')
@@ -66,23 +66,6 @@ def _insert_kotlin_subprocess_jvm_opts(cmd, subprocess_jvm_opts):
     # so explicit module flags (e.g. -Xss128m, -Xmx...) stay later and win.
     jar_idx = cmd.index('-jar')
     return [cmd[0]] + list(subprocess_jvm_opts) + cmd[1:jar_idx] + cmd[jar_idx:]
-
-
-def read_cplst_files(paths):
-    # A .cplst holds one already os.pathsep-joined classpath line (make_java_classpath_file.py).
-    # It only exists for a JAVA_CONTRIB_ANNOTATION_PROCESSOR module: a plain JAVA_CONTRIB still
-    # resolves as a tool, but yields the bare jar, so a missing file means the wrong module type.
-    classpaths = []
-    for p in paths:
-        if not os.path.isfile(p):
-            sys.stderr.write(
-                'error: Error Prone plugin classpath file not found: {}\n'
-                'The plugin contrib must be declared as JAVA_CONTRIB_ANNOTATION_PROCESSOR.\n'.format(p)
-            )
-            sys.exit(1)
-        with open(p) as f:
-            classpaths.append(f.read().strip())
-    return classpaths
 
 
 def cold_jvm_args(cmd, source_count, max_files, force=False):
@@ -146,7 +129,7 @@ def main():
         if opts.error_prone:
             from build_java_with_error_prone2 import add_error_prone_to_cmd
 
-            cmd = add_error_prone_to_cmd(opts.error_prone, cmd, read_cplst_files(opts.error_prone_plugin_cplst))
+            cmd = add_error_prone_to_cmd(opts.error_prone, cmd, opts.error_prone_plugin)
 
         fallback_jvm_args = (
             []

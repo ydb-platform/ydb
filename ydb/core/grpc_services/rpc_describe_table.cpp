@@ -1,6 +1,7 @@
 #include "rpc_scheme_base.h"
 #include "service_table.h"
 
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/grpc_services/base/base.h>

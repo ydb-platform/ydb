@@ -9,4 +9,6 @@ PEERDIR(
     ydb/public/lib/ydb_cli/commands/sqs_workload
 )
 
+ENV(AWS_EC2_METADATA_DISABLED="true")
+
 END()

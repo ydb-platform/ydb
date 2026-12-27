@@ -47,13 +47,14 @@ public:
     }
 
     void CacheRange(const TBlobRange& range, const TString& data, const bool sticky = true) {
-        Runtime.Send(new IEventHandle(ActorId, Sender, new TEvBlobCache::TEvCacheBlobRange(range, data, sticky)), 0, true);
+        Runtime.Send(IEventHandle::Create(ActorId, Sender, NActors::NewEvent<TEvBlobCache::TEvCacheBlobRange>(range, data, sticky)), 0, true);
         Runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(50));
     }
 
     TEvBlobCache::TEvReadBlobRangeResult::TPtr ReadRange(const TBlobRange& range, const bool cacheAfterRead = true) {
-        auto ev = new TEvBlobCache::TEvReadBlobRange(range, TReadBlobRangeOptions{ .CacheAfterRead = cacheAfterRead, .IsBackgroud = false });
-        Runtime.Send(new IEventHandle(ActorId, Sender, ev), 0, true);
+        auto ev = NActors::NewEvent<TEvBlobCache::TEvReadBlobRange>(
+            range, TReadBlobRangeOptions{ .CacheAfterRead = cacheAfterRead, .IsBackgroud = false });
+        Runtime.Send(IEventHandle::Create(ActorId, Sender, ev), 0, true);
         return Runtime.GrabEdgeEvent<TEvBlobCache::TEvReadBlobRangeResult>(Sender, TDuration::Seconds(5));
     }
 
@@ -62,8 +63,9 @@ public:
     void ExpectMiss(const TBlobRange& range) {
         const i64 missesBefore = Counter("Misses", true);
         const i64 hitsBefore = Counter("Hits", true);
-        auto ev = new TEvBlobCache::TEvReadBlobRange(range, TReadBlobRangeOptions{ .CacheAfterRead = false, .IsBackgroud = false });
-        Runtime.Send(new IEventHandle(ActorId, Sender, ev), 0, true);
+        auto ev =
+            NActors::NewEvent<TEvBlobCache::TEvReadBlobRange>(range, TReadBlobRangeOptions{ .CacheAfterRead = false, .IsBackgroud = false });
+        Runtime.Send(IEventHandle::Create(ActorId, Sender, ev), 0, true);
         Runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(50));
         UNIT_ASSERT_VALUES_EQUAL_C(Counter("Misses", true), missesBefore + 1, range.ToString());
         UNIT_ASSERT_VALUES_EQUAL_C(Counter("Hits", true), hitsBefore, range.ToString());
@@ -78,12 +80,12 @@ public:
     }
 
     void Forget(const TUnifiedBlobId& blobId) {
-        Runtime.Send(new IEventHandle(ActorId, Sender, new TEvBlobCache::TEvForgetBlob(blobId)), 0, true);
+        Runtime.Send(IEventHandle::Create(ActorId, Sender, NActors::NewEvent<TEvBlobCache::TEvForgetBlob>(blobId)), 0, true);
         Runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(50));
     }
 
     void Wakeup() {
-        Runtime.Send(new IEventHandle(ActorId, Sender, new TEvents::TEvWakeup()), 0, true);
+        Runtime.Send(IEventHandle::Create(ActorId, Sender, NActors::NewEvent<TEvents::TEvWakeup>()), 0, true);
         Runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(50));
     }
 
@@ -396,10 +398,10 @@ Y_UNIT_TEST_SUITE(TBlobCache) {
         UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("StickyBlobs"), 0);
 
         // ReadCookie starts at 1 and the first DS get uses the pre-incremented value.
-        auto* getResult = new TEvBlobStorage::TEvGetResult(NKikimrProto::OK, 1, 0u);
+        auto* getResult = NActors::NewEvent<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, 1, 0u);
         getResult->Responses[0].Status = NKikimrProto::OK;
         getResult->Responses[0].Buffer = TRope(data);
-        fixture.Runtime.Send(new IEventHandle(fixture.ActorId, fixture.Sender, getResult, 0, 2), 0, true);
+        fixture.Runtime.Send(IEventHandle::Create(fixture.ActorId, fixture.Sender, getResult, 0, 2), 0, true);
         auto readResult = fixture.Runtime.GrabEdgeEvent<TEvBlobCache::TEvReadBlobRangeResult>(fixture.Sender, TDuration::Seconds(5));
         UNIT_ASSERT(readResult);
         UNIT_ASSERT_VALUES_EQUAL(readResult->Get()->Status, NKikimrProto::OK);

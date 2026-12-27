@@ -1,4 +1,5 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/embedding.h>
 
 #define INCLUDE_YDB_INTERNAL_H
 #include <ydb/public/sdk/cpp/src/client/impl/internal/value_helpers/helpers.h>
@@ -18,6 +19,9 @@
 #include <util/generic/mapfindptr.h>
 #include <util/generic/bitmap.h>
 #include <util/string/builder.h>
+
+#include <bit>
+#include <cstdint>
 
 namespace NYdb::inline Dev {
 
@@ -3527,6 +3531,49 @@ TValueBuilder::TValueBuilder(const TType& type)
 TValue TValueBuilder::Build() {
     return Impl_->BuildValue();
 }
+
+namespace NValueHelpers::NPrivate {
+
+// Match the unscaled FP8 conversion in ydb/library/vector_distance/float8.h.
+template <unsigned MantissaBits, int ExponentBias, std::uint8_t MaxFiniteBits, std::uint8_t NaNBits>
+static constexpr std::uint8_t EncodeFloat8(float value) noexcept {
+    const auto bits = std::bit_cast<std::uint32_t>(value);
+    const std::uint8_t sign = (bits >> 24) & 0x80u;
+    const std::uint32_t exponent = (bits >> 23) & 0xffu;
+    std::uint32_t mantissa = bits & 0x007fffffu;
+
+    if (exponent == 0xff) {
+        return sign | (mantissa != 0 ? NaNBits : MaxFiniteBits);
+    }
+
+    const int targetExponent = static_cast<int>(exponent) - 127 + ExponentBias;
+    if (targetExponent <= 0) {
+        if (targetExponent < -static_cast<int>(MantissaBits)) {
+            return sign;
+        }
+        mantissa |= 0x00800000u;
+        const unsigned shift = 24 - static_cast<int>(MantissaBits) - targetExponent;
+        const std::uint32_t rounded = (mantissa + ((1u << (shift - 1)) - 1u)
+            + ((mantissa >> shift) & 1u)) >> shift;
+        return sign | static_cast<std::uint8_t>(rounded);
+    }
+
+    constexpr unsigned shift = 23 - MantissaBits;
+    const std::uint32_t rounded = (mantissa + ((1u << (shift - 1)) - 1u)
+        + ((mantissa >> shift) & 1u)) >> shift;
+    const std::uint32_t magnitude = (static_cast<std::uint32_t>(targetExponent) << MantissaBits) + rounded;
+    return sign | static_cast<std::uint8_t>(magnitude > MaxFiniteBits ? MaxFiniteBits : magnitude);
+}
+
+std::uint8_t EncodeFloat8E4M3(float value) noexcept {
+    return EncodeFloat8<3, 7, 0x7e, 0x7f>(value);
+}
+
+std::uint8_t EncodeFloat8E5M2(float value) noexcept {
+    return EncodeFloat8<2, 15, 0x7b, 0x7e>(value);
+}
+
+} // namespace NValueHelpers::NPrivate
 
 } // namespace NYdb
 

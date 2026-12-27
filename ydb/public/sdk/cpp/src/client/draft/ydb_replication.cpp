@@ -225,7 +225,9 @@ TReplicationDescription::TReplicationDescription(const Ydb::Replication::Describ
                 .Kind = kind,
             });
         }
-        schemaSync.NotReplicated.assign(from.not_replicated().begin(), from.not_replicated().end());
+        for (const auto& skipped : from.not_replicated_objects()) {
+            schemaSync.NotReplicatedObjects.push_back({skipped.source_path(), skipped.reason()});
+        }
     }
 
     Items_.reserve(desc.items_size());

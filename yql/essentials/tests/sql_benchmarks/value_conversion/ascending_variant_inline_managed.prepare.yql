@@ -1,0 +1,5 @@
+SELECT
+    Variant(EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u)))), '0', Variant<String, String>) AS operand
+FROM
+    Input
+;

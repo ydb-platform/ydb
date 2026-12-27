@@ -216,6 +216,8 @@ struct TYqlOperationOptions {
     TMaybe<TString> AttrsYson;
     TMaybe<NYT::TNode> ParametersYson;
     TMaybe<TString> ProjectSlug;
+    bool IsAgent = false;
+    TMaybe<TString> AgentOwner;
 };
 
 class TColumnOrder {
@@ -373,6 +375,18 @@ enum class EBlockEngineMode {
     Force /* "force" */,
 };
 
+enum class EEmptyStructDistinctMode {
+    Legacy /* "legacy" */,
+    Fail /* "fail" */,
+    New /* "new" */,
+};
+
+enum class EStructMergeMode {
+    Legacy /* "legacy" */,
+    Fail /* "fail" */,
+    New /* "new" */,
+};
+
 enum class EDecimalConversionMode {
     WithoutCommonTypeFixup /* "without_common_type_fixup" */,
     WithCommonTypeFixup /* "with_common_type_fixup" */,
@@ -398,6 +412,7 @@ struct TUdfCachedInfo {
 struct TLineageStats {
     TMaybe<bool> Correct;
     TMaybe<bool> CorrectStandalone;
+    ui64 ReplaySkipped = 0;
     ui64 Size = 0;
     ui64 Memory = 0;
     ui64 Duration = 0;
@@ -414,6 +429,10 @@ struct TEvaluationStats {
 struct TLineageSettings {
     bool DistinctReadSchemas() const {
         return Flags.contains("distinctreadschemas");
+    }
+
+    bool FixFlattenColumns() const {
+        return Flags.contains("fixflattencolumns");
     }
 
     THashSet<TString> Flags;
@@ -518,10 +537,13 @@ struct TTypeAnnotationContext: public TThrRefBase {
     THashMap<std::tuple<TString, TString, const TTypeAnnotationNode*>, TUdfCachedInfo> UdfTypeCache; // (name,typecfg,type)->info
     bool UseTableMetaFromGraph = false;
     bool FixedPartitionsByKeysAndLMapBehavior = false;
+    bool FixedSwitchBehavior = false;
     bool DiscoveryMode = false;
     bool WindowNewPipeline = true;
     bool ForceDq = false;
     bool DqCaptured = false; // TODO: Add before/after recapture transformers
+    // The current run or the recorded capture encountered DQ fallback.
+    bool IsDqFallback = false;
     bool EnableEvaluateExprCache = false;
     EFallbackPolicy DqFallbackPolicy = EFallbackPolicy::Default;
     bool StrictTableProps = true;
@@ -530,9 +552,10 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool CaseInsensitiveNamedArgs = false;
     ui32 FolderSubDirsLimit = 1000;
     bool UseBlocks = false;
+    bool SimulateUseBlocks = false;
     EBlockEngineMode BlockEngineMode = EBlockEngineMode::Disable;
-    THashMap<TString, size_t> NoBlockRewriteCallableStats;
-    THashMap<TString, size_t> NoBlockRewriteTypeStats;
+    TMaybe<EEmptyStructDistinctMode> EmptyStructDistinctMode;
+    TMaybe<EStructMergeMode> StructMergeMode;
     TMaybe<bool> PgEmitAggApply;
     IArrowResolver::TPtr ArrowResolver;
     TFileStoragePtr FileStorage;
@@ -565,6 +588,10 @@ struct TTypeAnnotationContext: public TThrRefBase {
     NYT::TNode FlexibleStats = NYT::TNode::CreateMap();
     TLineageStats LineageStats;
     TLineageSettings LineageSettings;
+    // Set by rewrites that can change conservative field dependencies.
+    bool MayChangeLineage = false;
+    // Report comparison failures after stages that can trigger DQ fallback.
+    bool HasLineageReplayMismatch = false;
     bool FuzzUntypedLambda = false;
     bool FuzzUniversal = false;
     TRuntimeSettings::TConstPtr RuntimeSettings;
@@ -716,9 +743,6 @@ struct TTypeAnnotationContext: public TThrRefBase {
     void IncNoBlockType(const TTypeAnnotationNode& type);
     void IncNoBlockType(ETypeAnnotationKind kind);
     void IncNoBlockType(NUdf::EDataSlot slot);
-
-    TVector<TString> GetTopNoBlocksCallables(size_t maxCount) const;
-    TVector<TString> GetTopNoBlocksTypes(size_t maxCount) const;
 
 private:
     EDecimalConversionMode DecimalConversionMode_ = EDecimalConversionMode::WithCommonTypeFixup;

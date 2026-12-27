@@ -134,7 +134,7 @@ struct TFreshProjectionOosEnv {
         for (ui32 i = 0; i < 120; ++i) {
             const TActorId edge = Env.Runtime->AllocateEdgeActor(Env.Settings.ControllerNodeId, __FILE__, __LINE__);
             Env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, GroupId, new TEvBlobStorage::TEvStatus(TInstant::Max()));
+                SendToBSProxy(edge, GroupId, NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max()));
             });
             auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvStatusResult>(
                 edge, /*termOnCapture=*/true, Deadline(TDuration::Seconds(5)));
@@ -152,7 +152,7 @@ struct TFreshProjectionOosEnv {
         ui32 flags = 0;
         Env.WithQueueId(vdiskId, NKikimrBlobStorage::EVDiskQueueId::PutTabletLog, [&](TActorId queueId) {
             const TActorId edge = Env.Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-            Env.Runtime->Send(new IEventHandle(queueId, edge, new TEvBlobStorage::TEvVStatus(vdiskId)), queueId.NodeId());
+            Env.Runtime->Send(IEventHandle::Create(queueId, edge, new TEvBlobStorage::TEvVStatus(vdiskId)), queueId.NodeId());
             auto r = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge);
             flags = r->Get()->Record.GetStatusFlags();
         });
@@ -540,7 +540,7 @@ struct TFreshProjectionOosEnv {
             const TLogoBlobID id(DatasetTabletId, 1, step, 0, blobSize, 0);
             const TActorId edge = Env.Runtime->AllocateEdgeActor(Env.Settings.ControllerNodeId, __FILE__, __LINE__);
             Env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, GroupId, new TEvBlobStorage::TEvPut(
+                SendToBSProxy(edge, GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(
                     TEvBlobStorage::TEvPut::TParameters{
                         .BlobId = id,
                         .Buffer = TRope(data),
@@ -567,7 +567,7 @@ struct TFreshProjectionOosEnv {
         const TLogoBlobID id(tabletId, 1, step, 0, blobSize, 0);
         const TActorId edge = Env.Runtime->AllocateEdgeActor(Env.Settings.ControllerNodeId, __FILE__, __LINE__);
         Env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, GroupId, new TEvBlobStorage::TEvPut(
+            SendToBSProxy(edge, GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(
                 TEvBlobStorage::TEvPut::TParameters{
                     .BlobId = id,
                     .Buffer = TRope(data),
@@ -611,7 +611,7 @@ struct TFreshProjectionOosEnv {
             while (sent < inFlight && step < Oos.MaxFillBlobs) {
                 const TLogoBlobID id(DatasetTabletId + 1, 1, step++, 0, Oos.BlobSize, 0);
                 Env.Runtime->WrapInActorContext(edge, [&] {
-                    SendToBSProxy(edge, GroupId, new TEvBlobStorage::TEvPut(
+                    SendToBSProxy(edge, GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(
                         TEvBlobStorage::TEvPut::TParameters{
                             .BlobId = id,
                             .Buffer = TRope(data),
@@ -772,10 +772,10 @@ namespace {
                     // after an SST has been written, followed by a successful attempt.
                     if (failures < 4 && (!failures || requestNo == 2)) {
                         ++failures;
-                        auto* result = new NPDisk::TEvChunkReserveResult(NKikimrProto::OUT_OF_SPACE,
+                        auto* result = NActors::NewEvent<NPDisk::TEvChunkReserveResult>(NKikimrProto::OUT_OF_SPACE,
                             ui32(NKikimrBlobStorage::StatusNotEnoughDiskSpaceForOperation));
                         result->ErrorReason = "injected compaction reservation failure";
-                        env.Runtime->Send(new IEventHandle(ev->Sender, ev->Recipient, result, 0, ev->Cookie), nodeId);
+                        env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->Recipient, result, 0, ev->Cookie), nodeId);
                         return false;
                     }
                     break;
@@ -812,7 +812,7 @@ namespace {
             env.PutBlob(groups.front(), TLogoBlobID(1000, 1, step, 0, data.size(), 0), data);
         }
         const TActorId edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
-        env.Runtime->Send(new IEventHandle(info->GetActorId(0), edge,
+        env.Runtime->Send(IEventHandle::Create(info->GetActorId(0), edge,
             TEvCompactVDisk::Create(EHullDbType::LogoBlobs, TEvCompactVDisk::EMode::FRESH_ONLY)), 1);
         const TInstant compactDeadline = env.Runtime->GetClock() + TDuration::Minutes(1);
         if (restartBeforeRetry) {
@@ -841,7 +841,7 @@ namespace {
             const TActorId reader = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             const TInstant deadline = env.Runtime->GetClock() + TDuration::Minutes(1);
             env.Runtime->WrapInActorContext(reader, [&] {
-                SendToBSProxy(reader, groups.front(), new TEvBlobStorage::TEvGet(id, 0, 0, deadline,
+                SendToBSProxy(reader, groups.front(), NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, deadline,
                     NKikimrBlobStorage::EGetHandleClass::FastRead));
             });
             auto get = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(reader, true, deadline);
@@ -909,7 +909,7 @@ namespace {
         UNIT_ASSERT_VALUES_EQUAL(housekeepingReserves, 0);
 
         const TActorId edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
-        env.Runtime->Send(new IEventHandle(info->GetActorId(0), edge,
+        env.Runtime->Send(IEventHandle::Create(info->GetActorId(0), edge,
             TEvCompactVDisk::Create(EHullDbType::LogoBlobs, TEvCompactVDisk::EMode::FRESH_ONLY)), 1);
         auto result = env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(edge, true,
             env.Runtime->GetClock() + TDuration::Minutes(1));
@@ -933,7 +933,7 @@ namespace {
             const TActorId reader = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             const TInstant deadline = env.Runtime->GetClock() + TDuration::Minutes(1);
             env.Runtime->WrapInActorContext(reader, [&] {
-                SendToBSProxy(reader, groups.front(), new TEvBlobStorage::TEvGet(id, 0, 0, deadline,
+                SendToBSProxy(reader, groups.front(), NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, deadline,
                     NKikimrBlobStorage::EGetHandleClass::FastRead));
             });
             auto get = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(reader, true, deadline);
@@ -1005,7 +1005,7 @@ namespace {
             multiPut->AddVPut(TLogoBlobID(1000, 1, step, 0, data.size(), 0, 1), TRcBuf(data), nullptr, false, false,
                 false, nullptr, {}, false);
         }
-        env.Runtime->Send(new IEventHandle(info->GetActorId(0), edge, multiPut.release()), 1);
+        env.Runtime->Send(IEventHandle::Create(info->GetActorId(0), edge, multiPut.release()), 1);
         auto putResult = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVMultiPutResult>(edge, false,
             env.Runtime->GetClock() + TDuration::Minutes(1));
         UNIT_ASSERT(putResult);
@@ -1015,7 +1015,7 @@ namespace {
             UNIT_ASSERT_VALUES_EQUAL(item.GetStatus(), NKikimrProto::OK);
         }
 
-        env.Runtime->Send(new IEventHandle(info->GetActorId(0), edge,
+        env.Runtime->Send(IEventHandle::Create(info->GetActorId(0), edge,
             TEvCompactVDisk::Create(EHullDbType::LogoBlobs, TEvCompactVDisk::EMode::FRESH_ONLY)), 1);
         auto result = env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(edge, true,
             env.Runtime->GetClock() + TDuration::Minutes(1));

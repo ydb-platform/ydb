@@ -119,7 +119,7 @@ namespace NTxMediator {
                     {"mediatorId", MediatorId},
                     {"to", bucket.ActiveActor},
                     {"step", step->To});
-                ctx.Send(bucket.ActiveActor, new TEvTxMediator::TEvStepPlanComplete(step->To));
+                ctx.Send(bucket.ActiveActor, NActors::NewEvent<TEvTxMediator::TEvStepPlanComplete>(step->To));
             }
         }
 
@@ -168,7 +168,7 @@ namespace NTxMediator {
                     {"actor", ctx.SelfID},
                     {"mediatorId", MediatorId},
                     {"to", Buckets[bucketIdx].ActiveActor});
-                ctx.Send(Buckets[bucketIdx].ActiveActor, new TEvTxMediator::TEvWatchBucket(sender, server));
+                ctx.Send(Buckets[bucketIdx].ActiveActor, NActors::NewEvent<TEvTxMediator::TEvWatchBucket>(sender, server));
             }
         }
 
@@ -214,7 +214,7 @@ namespace NTxMediator {
 
             // Broadcast to buckets
             for (const TBucket &bucket : Buckets) {
-                ctx.Send(bucket.ActiveActor, new TEvTxMediator::TEvServerDisconnected(msg->ServerId));
+                ctx.Send(bucket.ActiveActor, NActors::NewEvent<TEvTxMediator::TEvServerDisconnected>(msg->ServerId));
             }
         }
 
@@ -241,7 +241,7 @@ namespace NTxMediator {
 
         TAutoPtr<IEventHandle> AfterRegister(const TActorId &self, const TActorId& parentId) override {
             Y_UNUSED(parentId);
-            return new IEventHandle(self, self, new TEvents::TEvBootstrap());
+            return IEventHandle::Create(self, self, NActors::NewEvent<TEvents::TEvBootstrap>());
         }
 
         STFUNC(StateWork) {

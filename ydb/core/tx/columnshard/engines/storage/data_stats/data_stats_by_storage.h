@@ -35,6 +35,7 @@ private:
 public:
     void AddPortion(const NOlap::TPortionInfo& portion, const EPortionGroup group);
     void RemovePortion(const NOlap::TPortionInfo& portion, const EPortionGroup group);
+    void MoveActiveToRemoved(TStorageStats& total);
     void AddSmallBlob(ui64 bytes);
     void RemoveSmallBlob(ui64 bytes);
     bool IsEmpty() const;
@@ -75,6 +76,7 @@ public:
     // blobStorageSmallBlobBytes: the portion's bytes in the blob storage if they are a small blob, otherwise 0
     void AddPortion(const NOlap::TPortionInfo& portion, const EPortionGroup group, const ui64 blobStorageSmallBlobBytes);
     void RemovePortion(const NOlap::TPortionInfo& portion, const EPortionGroup group, const ui64 blobStorageSmallBlobBytes);
+    void MoveActiveToRemoved(TDataStatsByStorage& total);
 
     bool IsEmpty() const {
         return Storages.empty();

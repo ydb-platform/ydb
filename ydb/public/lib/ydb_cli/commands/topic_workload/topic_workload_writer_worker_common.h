@@ -2,9 +2,12 @@
 
 #include "topic_workload_writer.h"
 
+#include <util/generic/function_ref.h>
+#include <util/generic/utility.h>
 #include <util/system/datetime.h>
 #include <util/system/yassert.h>
 
+#include <optional>
 #include <vector>
 
 namespace NYdb::NConsoleClient::NTopicWorkloadWriterInternal {
@@ -109,6 +112,40 @@ inline TStringBuilder LogPrefix(const std::string& sessionId) {
     return TStringBuilder() << " SessionId: " << sessionId << " ";
 }
 
+struct TWriterDeadlines {
+    TInstant EndTime;
+    TInstant CommitTime;
+    const std::optional<TTransactionSupport>& TxSupport;
+    const bool& WaitForCommitTx;
+
+    TInstant NextWakeup(TInstant now) const {
+        if (WaitForCommitTx) {
+            // Keyed writes must be acknowledged before we can retry the commit.
+            return Min(EndTime, now + TDuration::MilliSeconds(1));
+        }
+        return TxSupport && !TxSupport->Rows.empty() ? Min(EndTime, CommitTime) : EndTime;
+    }
+
+    // Return the time to use for rate limiting, or no value if the writer must stop.
+    std::optional<TInstant> WaitForToken(TInstant nextMessage, bool hasToken, const std::atomic_bool& errorFlag,
+                                         TFunctionRef<void(TDuration)> wait, TFunctionRef<TInstant()> clock = &Now) const {
+        auto now = clock();
+        if (now >= EndTime) {
+            return std::nullopt;
+        }
+        const auto timeout = Min(nextMessage, NextWakeup(now)) - now;
+        if (timeout > TDuration::Zero() || !hasToken) {
+            wait(timeout);
+            // Time spent waiting for a token also counts towards the rate limit.
+            now = clock();
+            if (now >= EndTime || errorFlag) {
+                return std::nullopt;
+            }
+        }
+        return now;
+    }
+};
+
 template <
     class TProducer,
     class THasContinuationToken,
@@ -138,9 +175,11 @@ inline void ProcessWriterLoopCommon(
 ) {
     Y_ABORT_UNLESS(!producers.empty());
 
-    Sleep(TDuration::Seconds((float)params.WarmupSec * params.WriterIdx / params.ProducerThreadCount));
+    const auto warmupDelay = TDuration::Seconds((double)params.WarmupSec * params.WriterIdx / params.ProducerThreadCount);
+    SleepUntil(Min(endTime, Now() + warmupDelay));
 
-    TInstant commitTime = TInstant::Now() + TDuration::MilliSeconds(params.CommitIntervalMs);
+    TWriterDeadlines deadlines{endTime, Now() + TDuration::MilliSeconds(params.CommitIntervalMs),
+                               txSupport, waitForCommitTx};
 
     startTimestamp = Now();
     onStart(startTimestamp);
@@ -159,28 +198,23 @@ inline void ProcessWriterLoopCommon(
 
     TInstant lastWaitTime = TInstant::Zero();
     while (!*params.ErrorFlag) {
-        const auto now = Now();
-        if (now > endTime) {
-            break;
-        }
-
         auto producer = producers[partitionToWriteId % producers.size()];
 
-        TDuration timeToNextMessage = TDuration::Zero();
+        TInstant expectedTsInWindow = TInstant::Zero();
         if (params.BytesPerSec != 0) {
             // Локальное ожидаемое время следующего сообщения в рамках текущего окна.
-            const auto expectedTsInWindow = rateWindowStart + TDuration::Seconds(
+            expectedTsInWindow = rateWindowStart + TDuration::Seconds(
                 (double)bytesWrittenInWindow / params.BytesPerSec * params.ProducerThreadCount);
-            timeToNextMessage = expectedTsInWindow - now;
         }
 
         const bool hasTokenBeforeWait = hasContinuationToken(producer);
-        if (timeToNextMessage > TDuration::Zero() || !hasTokenBeforeWait) {
-            if (!hasTokenBeforeWait) {
-                ++windowTokenLimitedIterations;
-            }
-            producer->WaitForContinuationToken(timeToNextMessage);
+        windowTokenLimitedIterations += !hasTokenBeforeWait;
+        const auto readyTime = deadlines.WaitForToken(expectedTsInWindow, hasTokenBeforeWait, *params.ErrorFlag,
+            [&producer](TDuration timeout) { producer->WaitForContinuationToken(timeout); });
+        if (!readyTime) {
+            break;
         }
+        const auto now = *readyTime;
 
         bool writingAllowed = hasContinuationToken(producer);
         if (!writingAllowed) {
@@ -234,7 +268,7 @@ inline void ProcessWriterLoopCommon(
 
             if (txSupport) {
                 txSupport->AppendRow("");
-                tryCommitTx(commitTime);
+                tryCommitTx(deadlines.CommitTime);
             }
 
             onAfterSend(producer, createTimestamp, now);
@@ -242,15 +276,17 @@ inline void ProcessWriterLoopCommon(
             ++partitionToWriteId;
         } else {
             if (txSupport) {
-                tryCommitTx(commitTime);
+                tryCommitTx(deadlines.CommitTime);
             }
             // When toWait is 0 (e.g. waiting for token), sleep briefly to avoid busy loop.
-            Sleep(toWait > TDuration::Zero() ? toWait : TDuration::MilliSeconds(1));
+            const auto delay = toWait > TDuration::Zero() ? toWait : TDuration::MilliSeconds(1);
+            SleepUntil(Min(deadlines.NextWakeup(now), now + delay));
         }
 
         // Переодически «перезапускаем» окно лимита скорости, чтобы не накапливать
         // историю overshoot/undershoot на весь срок работы ворклоада.
-        if (now - rateWindowStart >= TDuration::Seconds(1)) {
+        // Waking up for a commit must not grant an early write in a new rate window.
+        if (toWait == TDuration::Zero() && now - rateWindowStart >= TDuration::Seconds(1)) {
             // Для диагностики выводим статистику по оконному лимиту и токенам.
             if (params.BytesPerSec != 0) {
                 const double windowSeconds = (now - rateWindowStart).SecondsFloat();

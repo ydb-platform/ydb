@@ -152,7 +152,7 @@ namespace {
             const TActorId sender = Env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             const ui32 perGenerationCounter = PerGenerationCounter[round]++;
             Env.Runtime->WrapInActorContext(sender, [&] {
-                SendToBSProxy(sender, Info->GroupID, new TEvBlobStorage::TEvCollectGarbage(BaseTabletId + round, 1,
+                SendToBSProxy(sender, Info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(BaseTabletId + round, 1,
                     perGenerationCounter, 0, collect, collect ? 1 : 0, collect ? Max<ui32>() : 0, keep, doNotKeep,
                     TInstant::Max(), true));
             });
@@ -180,7 +180,7 @@ namespace {
             for (const TBlobInfo& blob : Blobs) {
                 const TActorId sender = Env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
                 Env.Runtime->WrapInActorContext(sender, [&] {
-                    SendToBSProxy(sender, Info->GroupID, new TEvBlobStorage::TEvGet(blob.Id, 0, 0, TInstant::Max(),
+                    SendToBSProxy(sender, Info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvGet>(blob.Id, 0, 0, TInstant::Max(),
                         NKikimrBlobStorage::EGetHandleClass::FastRead));
                 });
                 auto res = Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(sender);
@@ -256,8 +256,8 @@ namespace {
         for (ui32 orderNumber : orderNumbers) {
             ui32 nodeId, pdiskId;
             std::tie(nodeId, pdiskId, std::ignore) = DecomposeVDiskServiceId(info->GetActorId(orderNumber));
-            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), {},
-                new TEvBlobStorage::TEvAskRestartVDisk(pdiskId, info->GetVDiskId(orderNumber))), nodeId);
+            env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), {},
+                NActors::NewEvent<TEvBlobStorage::TEvAskRestartVDisk>(pdiskId, info->GetVDiskId(orderNumber))), nodeId);
         }
         env.Sim(TDuration::Seconds(30));
     }
@@ -305,7 +305,7 @@ namespace {
         const TActorId edge = env.Runtime->AllocateEdgeActor(vdiskActorId.NodeId(), __FILE__, __LINE__);
         auto request = std::make_unique<TEvGetVDiskSpaceReportRequest>();
         request->Record.SetForceRecalculation(true);
-        env.Runtime->Send(new IEventHandle(vdiskActorId, edge, request.release()), edge.NodeId());
+        env.Runtime->Send(IEventHandle::Create(vdiskActorId, edge, request.release()), edge.NodeId());
         const auto res = env.WaitForEdgeActorEvent<TEvGetVDiskSpaceReportResponse>(edge);
         const auto& record = res->Get()->Record;
         UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::EReplyStatus_Name(NKikimrProto::OK));
@@ -333,7 +333,7 @@ namespace {
                 TDataPartSet parts;
                 info->Type.SplitData(static_cast<TBlobStorageGroupType::ECrcMode>(id.CrcMode()), data, parts);
                 const TActorId edge = env.Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-                env.Runtime->Send(new IEventHandle(queueId, edge, TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(
+                env.Runtime->Send(IEventHandle::Create(queueId, edge, TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(
                     vdiskId, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead,
                     TEvBlobStorage::TEvVGet::EFlags::None, Nothing(), {{id, 0, 0}}).release()), queueId.NodeId());
                 const auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge);
@@ -419,7 +419,7 @@ Y_UNIT_TEST_SUITE(VDiskHeapAllocator) {
 
             TActorId edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvBlock(blockedTabletId,
+                SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvBlock>(blockedTabletId,
                     blockedGeneration, deadline()));
             });
             auto block = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvBlockResult>(edge, false, deadline());
@@ -427,7 +427,7 @@ Y_UNIT_TEST_SUITE(VDiskHeapAllocator) {
             UNIT_ASSERT_VALUES_EQUAL(block->Get()->Status, NKikimrProto::OK);
 
             env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvCollectGarbage(collectedTabletId, 1,
+                SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(collectedTabletId, 1,
                     1, 0, true, 1, 2, nullptr, nullptr, deadline(), true));
             });
             auto gc = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(edge, false, deadline());
@@ -440,7 +440,7 @@ Y_UNIT_TEST_SUITE(VDiskHeapAllocator) {
             // CompactVDisk() covers LogoBlobs only. Both metadata databases need a HugeKeeper destination
             // to allocate their SST stripes, even when Fresh space projection is disabled.
             for (EHullDbType db : {EHullDbType::Blocks, EHullDbType::Barriers}) {
-                env.Runtime->Send(new IEventHandle(vdiskActorId, edge,
+                env.Runtime->Send(IEventHandle::Create(vdiskActorId, edge,
                     TEvCompactVDisk::Create(db, TEvCompactVDisk::EMode::FRESH_ONLY)), vdiskActorId.NodeId());
                 auto compact = env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(edge, false, deadline());
                 UNIT_ASSERT_C(compact, "metadata Fresh compaction timed out; db# "
@@ -458,7 +458,7 @@ Y_UNIT_TEST_SUITE(VDiskHeapAllocator) {
             env.Sim(TDuration::Seconds(30));
             edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvGetBlock(blockedTabletId, deadline()));
+                SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvGetBlock>(blockedTabletId, deadline()));
             });
             auto getBlock = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetBlockResult>(edge, false, deadline());
             UNIT_ASSERT(getBlock);
@@ -466,7 +466,7 @@ Y_UNIT_TEST_SUITE(VDiskHeapAllocator) {
             UNIT_ASSERT_VALUES_EQUAL(getBlock->Get()->BlockedGeneration, blockedGeneration);
 
             env.WithQueueId(info->GetVDiskId(0), NKikimrBlobStorage::EVDiskQueueId::GetFastRead, [&](TActorId queueId) {
-                env.Runtime->Send(new IEventHandle(queueId, edge, new TEvBlobStorage::TEvVGetBarrier(
+                env.Runtime->Send(IEventHandle::Create(queueId, edge, new TEvBlobStorage::TEvVGetBarrier(
                     info->GetVDiskId(0), TKeyBarrier::First(), TKeyBarrier::Inf(), nullptr, true)), queueId.NodeId());
                 auto getBarrier = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetBarrierResult>(edge, true, deadline());
                 UNIT_ASSERT(getBarrier);
@@ -566,9 +566,9 @@ Y_UNIT_TEST_SUITE(VDiskHeapAllocator) {
             TActorId edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             env.Runtime->WrapInActorContext(edge, [&] {
                 if (db == EHullDbType::Blocks) {
-                    SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvBlock(tabletId, generation, deadline()));
+                    SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvBlock>(tabletId, generation, deadline()));
                 } else {
-                    SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvCollectGarbage(tabletId, generation,
+                    SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(tabletId, generation,
                         1, 0, true, generation, 2, nullptr, nullptr, deadline(), true));
                 }
             });
@@ -583,7 +583,7 @@ Y_UNIT_TEST_SUITE(VDiskHeapAllocator) {
             }
 
             auto compact = [&](TEvCompactVDisk::EMode mode) {
-                env.Runtime->Send(new IEventHandle(vdiskActorId, edge, TEvCompactVDisk::Create(db, mode)),
+                env.Runtime->Send(IEventHandle::Create(vdiskActorId, edge, TEvCompactVDisk::Create(db, mode)),
                     vdiskActorId.NodeId());
                 UNIT_ASSERT_C(env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(edge, false, deadline()),
                     "metadata compaction timed out; db# " << static_cast<ui32>(db));
@@ -615,7 +615,7 @@ Y_UNIT_TEST_SUITE(VDiskHeapAllocator) {
             edge = env.Runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
             if (db == EHullDbType::Blocks) {
                 env.Runtime->WrapInActorContext(edge, [&] {
-                    SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvGetBlock(tabletId, deadline()));
+                    SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvGetBlock>(tabletId, deadline()));
                 });
                 auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetBlockResult>(edge, true, deadline());
                 UNIT_ASSERT(res);
@@ -623,7 +623,7 @@ Y_UNIT_TEST_SUITE(VDiskHeapAllocator) {
                 UNIT_ASSERT_VALUES_EQUAL(res->Get()->BlockedGeneration, generation);
             } else {
                 env.WithQueueId(info->GetVDiskId(0), NKikimrBlobStorage::EVDiskQueueId::GetFastRead, [&](TActorId queueId) {
-                    env.Runtime->Send(new IEventHandle(queueId, edge, new TEvBlobStorage::TEvVGetBarrier(
+                    env.Runtime->Send(IEventHandle::Create(queueId, edge, new TEvBlobStorage::TEvVGetBarrier(
                         info->GetVDiskId(0), TKeyBarrier::First(), TKeyBarrier::Inf(), nullptr, true)), queueId.NodeId());
                     auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetBarrierResult>(edge, true, deadline());
                     UNIT_ASSERT(res);

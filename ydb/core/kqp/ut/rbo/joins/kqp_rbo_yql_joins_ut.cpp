@@ -259,6 +259,33 @@ void BasicHashJoinTest(bool useBlockHashJoin) {
     }
 }
 
+void CheckBlockJoinQuery(const TString& query, const TString& expected) {
+    auto config = CreateExplainPlanTestAppConfig();
+    config.MutableTableServiceConfig()->SetUseBlockHashJoin(true);
+    TKikimrRunner kikimr(TKikimrSettings(config).SetWithSampleTables(false));
+    auto session = CreateQuerySession(kikimr);
+    auto schema = session.ExecuteQuery(R"(
+        CREATE TABLE `/Root/t` (id Int32 NOT NULL, k Int32, v Int32, PRIMARY KEY (id));
+    )", NQuery::TTxControl::NoTx()).GetValueSync();
+    UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+    // Positive and negative ids form the two inputs. Only key 10 matches.
+    auto write = session.ExecuteQuery(R"(
+        UPSERT INTO `/Root/t` (id, k, v) VALUES
+            (1, 10, 11), (2, NULL, 12), (3, 30, 13),
+            (-1, 10, 21), (-2, NULL, 22), (-4, 40, 24);
+    )", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+    UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+
+    const TString sql = TStringBuilder() << R"(
+        PRAGMA YqlSelect = 'force';
+        PRAGMA ydb.OptimizerHints = 'JoinType(L R Broadcast)';
+    )" << query;
+    auto result = session.ExecuteQuery(sql, NQuery::TTxControl::NoTx()).GetValueSync();
+    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    CompareYsonUnordered(expected, FormatResultSetYson(result.GetResultSet(0)), query);
+}
+
 } // namespace
 
 using namespace NYdb;
@@ -478,6 +505,41 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
     Y_UNIT_TEST_TWIN(BasicHashJoin, UseBlockHashJoin) {
         BasicHashJoinTest(UseBlockHashJoin);
+    }
+
+    Y_UNIT_TEST(BlockJoinNullableTupleKey) {
+        // A tuple containing NULL must not match another such tuple under ordinary equality.
+        CheckBlockJoinQuery(R"(
+            $l = SELECT id, SOME(AsTuple(k, v - 10)) AS key FROM `/Root/t` WHERE id > 0 GROUP BY id;
+            $r = SELECT id, SOME(AsTuple(k, v - 20)) AS key FROM `/Root/t` WHERE id < 0 GROUP BY id;
+            SELECT L.id AS lid, R.id AS rid FROM $l AS L LEFT JOIN $r AS R ON L.key = R.key;
+        )", "[[1;[-1]];[2;#];[3;#]]");
+    }
+
+    Y_UNIT_TEST(BlockJoinOptionalTupleOutput) {
+        // Materialize the tuple below the join so the join must preserve its outer NULL.
+        CheckBlockJoinQuery(R"(
+            $l = SELECT k FROM `/Root/t` WHERE id > 0;
+            $r = SELECT k, SOME(AsTuple(v, id)) AS p FROM `/Root/t` WHERE id < 0 GROUP BY k;
+            SELECT L.k, R.p FROM $l AS L LEFT JOIN $r AS R ON L.k = R.k;
+        )", "[[[10];[[[21];-1]]];[#;#];[[30];#]]");
+    }
+
+    Y_UNIT_TEST(BlockJoinNestedOptionalOutput) {
+        CheckBlockJoinQuery(R"(
+            $l = SELECT k, SOME(Just(v)) AS p FROM `/Root/t` WHERE id > 0 GROUP BY k;
+            $r = SELECT k, SOME(Just(v)) AS p FROM `/Root/t` WHERE id < 0 GROUP BY k;
+            SELECT L.k, L.p AS lp, R.p AS rp FROM $l AS L INNER JOIN $r AS R ON L.k = R.k;
+        )", "[[[10];[[11]];[[21]]]]");
+    }
+
+    Y_UNIT_TEST(BlockJoinVariantKey) {
+        CheckBlockJoinQuery(R"(
+            $key = ($k) -> { RETURN Variant($k, 'key', Variant<key: Int32?, other: String>); };
+            $l = SELECT id, SOME($key(k)) AS key FROM `/Root/t` WHERE id > 0 GROUP BY id;
+            $r = SELECT id, SOME($key(k)) AS key FROM `/Root/t` WHERE id < 0 GROUP BY id;
+            SELECT L.id AS lid, R.id AS rid FROM $l AS L INNER JOIN $r AS R ON L.key = R.key;
+        )", "[[1;-1]]");
     }
 
     Y_UNIT_TEST_QUAD(BlockHashJoinCrossWithJoinFilters, UseBlockHashJoin, UseBlockHashJoinForCross) {
@@ -934,7 +996,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 UNIT_ASSERT(result != join);
                 UNIT_ASSERT_VALUES_EQUAL(result->JoinKind, kind);
                 const auto restoreLeft = kind == "Full" ? CastOperator<TOpJoin>(result->GetLeftInput()) : result;
-                const auto leftPort = CastOperator<TOpReplicate>(restoreLeft->GetLeftInput());
+                const auto leftReplicateOutput = CastOperator<TOpReplicate>(restoreLeft->GetLeftInput());
                 const auto filter = CastOperator<TOpFilter>(restoreLeft->GetRightInput());
                 const auto inner = CastOperator<TOpJoin>(filter->GetInput());
                 const auto innerLeft = CastOperator<TOpReplicate>(inner->GetLeftInput());
@@ -965,11 +1027,11 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                     UNIT_ASSERT(value.GetExpression().GetExpressionBody()->IsCallable("StablePickle"));
                     UNIT_ASSERT(value.GetExpression().GetInputIUs() == TUnorderedIUs{source});
                 };
-                checkEncoding(leftPort->GetInput(), left, a, leftKey, nullable & 1);
+                checkEncoding(leftReplicateOutput->GetInput(), left, a, leftKey, nullable & 1);
                 auto innerRightKey = b;
                 auto innerRightPart = bPart;
                 if (kind == "Full") {
-                    const auto rightPort = CastOperator<TOpReplicate>(result->GetRightInput());
+                    const auto rightReplicateOutput = CastOperator<TOpReplicate>(result->GetRightInput());
                     const auto innerRight = CastOperator<TOpReplicate>(inner->GetRightInput());
                     UNIT_ASSERT_VALUES_EQUAL(result->JoinKeys.Items().size(), 2);
                     const auto& rightKeys = result->JoinKeys.Items();
@@ -980,7 +1042,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                     UNIT_ASSERT(!rightEqualNulls);
                     UNIT_ASSERT_VALUES_EQUAL(rightCopy, innerRight->GetRebindings().At(rightKey));
                     UNIT_ASSERT(result->JoinKeys.Contains(innerRight->GetRebindings().At(bPart), bPart));
-                    checkEncoding(rightPort->GetInput(), right, b, rightKey, nullable & 2);
+                    checkEncoding(rightReplicateOutput->GetInput(), right, b, rightKey, nullable & 2);
                     innerRightKey = innerRight->GetRebindings().At(b);
                     innerRightPart = innerRight->GetRebindings().At(bPart);
                 } else {
@@ -1041,6 +1103,10 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {R"(SELECT l.name, r.name FROM `/Root/l` AS l FULL JOIN `/Root/r` AS r
                 ON l.k = r.k AND l.v > r.v ORDER BY l.name, l.id, l.part, r.name;)",
                 R"([[#;["r0"]];[#;["r1"]];[#;["r2"]];[#;["r3"]];[["l0"];#];[["l1"];#];[["l2"];#];[["l3"];#];[["ln1"];["rn1"]];[["ln1"];["rn2"]];[["ln2"];#]])"},
+            {R"(SELECT l.name FROM `/Root/l` AS l LEFT SEMI JOIN `/Root/r` AS r
+                ON l.v > r.v ORDER BY l.name, l.id, l.part;)", R"([["l0"];["l2"];["l3"];["ln1"];["ln2"]])"},
+            {R"(SELECT l.name FROM `/Root/l` AS l LEFT ONLY JOIN `/Root/r` AS r
+                ON l.v > r.v ORDER BY l.name, l.id, l.part;)", R"([["l1"]])"},
             // Encoding the restoration keys must not make NULL = NULL in the ON clause.
             {R"(SELECT l.name, r.name FROM `/Root/l` AS l LEFT JOIN `/Root/r` AS r
                 ON l.id = r.id AND l.part = r.part AND l.v > r.v ORDER BY l.name, l.id, l.part, r.name;)",
@@ -1105,7 +1171,12 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         )", TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
 
-        const TVector<std::pair<TString, TString>> cases = {
+        struct TCase {
+            TString Query;
+            TString Expected;
+            bool Keyless = false;
+        };
+        const TVector<TCase> cases = {
             // Rejected pairs must preserve both rows. Duplicate join keys can
             // have both accepted and rejected pairs, and NULL is not a match.
             {R"(
@@ -1133,12 +1204,24 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 FULL JOIN (SELECT * FROM `/Root/r` WHERE id < 0) AS r
                 ON l.k = r.k AND l.v > r.v ORDER BY l.id, r.id;
             )", R"([[[1];#];[[2];#];[[3];#];[[4];#];[[5];#];[[6];#];[[7];#]])"},
+            // Non-null columns from both sides appear in the side and pair filters.
+            {R"(
+                SELECT l.id, r.id FROM `/Root/l` AS l FULL JOIN `/Root/r` AS r
+                ON l.id < 3 AND r.id < 3 AND l.id > r.id ORDER BY l.id, r.id;
+            )", R"([[#;[2]];[#;[3]];[#;[4]];[#;[5]];[#;[6]];[#;[8]];[[1];#];[[2];[1]];[[3];#];[[4];#];[[5];#];[[6];#];[[7];#]])", true},
             // The filter can also be the entire ON clause.
             {R"(
                 SELECT l.id, r.id FROM (SELECT * FROM `/Root/l` WHERE id = 1) AS l
                 FULL JOIN (SELECT * FROM `/Root/r` WHERE id = 1) AS r
                 ON l.v > r.v ORDER BY l.id, r.id;
-            )", R"([[#;[1]];[[1];#]])"},
+            )", R"([[#;[1]];[[1];#]])", true},
+            // A full join cannot broadcast even in map mode. Cast before shuffling.
+            {R"(
+                PRAGMA ydb.HashJoinMode = 'map';
+                SELECT COUNT(*) FROM `/Root/l` AS l FULL JOIN
+                    (SELECT id, CAST(k AS Int32) AS k, v FROM `/Root/r`) AS r
+                ON l.k = r.k AND l.v > r.v;
+            )", R"([[13u]])"},
             // Keys needed to restore unmatched rows must survive pruning even
             // when the query does not return any input columns.
             {R"(
@@ -1148,8 +1231,20 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         };
 
         auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
-        for (const auto& [query, expected] : cases) {
+        for (const auto& [query, expected, keyless] : cases) {
             const TString sql = "PRAGMA YqlSelect = 'force';\n" + query;
+            if (UseBlockHashJoin && !InlineJoinFilters) {
+                const auto explain = querySession.ExecuteQuery(sql, NQuery::TTxControl::NoTx(),
+                    NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
+                UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
+                const auto plan = TString{*explain.GetStats()->GetPlan()};
+                const auto simplified = GetSimplifiedPlan(plan);
+                const auto* join = FindOperatorByStringField(simplified, "JoinKind", "Full");
+                UNIT_ASSERT_C(join, plan);
+                UNIT_ASSERT_VALUES_EQUAL_C(GetStringField(*join, "JoinAlgo"), "BlockHash", plan);
+                UNIT_ASSERT_C(join->Has("Filters"), plan);
+                UNIT_ASSERT_VALUES_EQUAL_C(join->Has("Condition"), !keyless, plan);
+            }
             auto result = querySession.ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), expected, query);
@@ -1158,6 +1253,55 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             auto dataResult = tableSession.ExecuteDataQuery(sql, TTxControl::BeginTx().CommitTx()).GetValueSync();
             UNIT_ASSERT_C(dataResult.IsSuccess(), query << ": " << dataResult.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(dataResult.GetResultSet(0)), expected, query);
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(FullJoinConstantFilters, UseBlockHashJoin, InlineJoinFilters) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
+        appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+        appConfig.MutableTableServiceConfig()->SetUseBlockHashJoin(UseBlockHashJoin);
+        appConfig.MutableTableServiceConfig()->SetEnableInlineJoinFiltersAfterCBO(InlineJoinFilters);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto schemeResult = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/l` (id Int64 NOT NULL, PRIMARY KEY(id));
+            CREATE TABLE `/Root/r` (id Int64 NOT NULL, PRIMARY KEY(id));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schemeResult.IsSuccess(), schemeResult.GetIssues().ToString());
+        auto upsert = tableSession.ExecuteDataQuery(R"(
+            UPSERT INTO `/Root/l` (id) VALUES (1), (2);
+            UPSERT INTO `/Root/r` (id) VALUES (1), (2), (3);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(upsert.IsSuccess(), upsert.GetIssues().ToString());
+
+        TVector<std::pair<TString, TString>> cases = {
+            {R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON TRUE;)", R"([[6u]])"},
+            {R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON FALSE;)", R"([[5u]])"},
+            {R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON 1 = 1;)", R"([[6u]])"},
+            {R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON 1 = 0;)", R"([[5u]])"},
+            {R"(SELECT b.id AS b_id FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON TRUE ORDER BY b_id;)",
+                R"([[[1]];[[1]];[[2]];[[2]];[[3]];[[3]]])"},
+            {R"(SELECT 1 AS one FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON FALSE;)",
+                R"([[1];[1];[1];[1];[1]])"},
+        };
+        if (UseBlockHashJoin && !InlineJoinFilters) {
+            cases.emplace_back(
+                R"(SELECT COUNT(*) AS cnt FROM `/Root/l` AS a FULL JOIN `/Root/r` AS b ON NULL;)",
+                R"([[5u]])");
+        }
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        for (const auto& [query, expected] : cases) {
+            const TString sql = "PRAGMA YqlSelect = 'force';\n" + query;
+            auto result = querySession.ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), expected, query);
         }
     }
 
@@ -1228,9 +1372,10 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
         const auto plan = TString{*explain.GetStats()->GetPlan()};
         const auto simplifiedPlan = GetSimplifiedPlan(plan);
-        // FIXME: Expect a synthetic-key LEFT JOIN until physical joins support keyless LEFT JOINs directly.
         const auto* leftJoin = FindOperatorByStringField(simplifiedPlan, "JoinKind", "Left");
         UNIT_ASSERT_C(leftJoin, plan);
+        UNIT_ASSERT_VALUES_EQUAL_C(GetStringField(*leftJoin, "JoinAlgo"), "BlockHash", plan);
+        UNIT_ASSERT_C(!leftJoin->Has("Condition"), plan);
         const auto filters = leftJoin->GetMapSafe().find("Filters");
         UNIT_ASSERT_C(filters != leftJoin->GetMapSafe().end() && filters->second.IsArray(), plan);
         UNIT_ASSERT_VALUES_EQUAL_C(filters->second.GetArraySafe().size(), 1, plan);

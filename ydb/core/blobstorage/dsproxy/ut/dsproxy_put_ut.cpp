@@ -373,10 +373,10 @@ struct TTestPutAllOk {
             Group.Wipe();
             TBatchedVec<TEvBlobStorage::TEvPut::TPtr> events;
             for (auto &blobId : BlobIds) {
-                std::unique_ptr<TEvBlobStorage::TEvPut> vPut(new TEvBlobStorage::TEvPut(blobId, Data, TInstant::Max(),
-                        NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticDefault));
+                auto vPut = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(blobId, Data, TInstant::Max(),
+                        NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticDefault);
                 events.emplace_back(static_cast<TEventHandle<TEvBlobStorage::TEvPut> *>(
-                        new IEventHandle(TActorId(), TActorId(), vPut.release())));
+                        IEventHandle::Create(TActorId(), TActorId(), vPut.release())));
             }
 
             TMaybe<TPutImpl> putImpl;
@@ -514,6 +514,70 @@ void TestPutResultWithVDiskResults(TBlobStorageGroupType type, TMap<TVDiskID, NK
     testState.ReceivePutResults(1, expectedStatus);
 }
 
+Y_UNIT_TEST(MalformedPutReplies) {
+    auto check = [](auto change) {
+        for (bool multi : {false, true}) {
+            TTestBasicRuntime runtime;
+            SetupRuntime(runtime);
+            TDSProxyEnv env;
+            env.Configure(runtime, TErasureType::ErasureNone, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+            TTestState state(runtime, env.Info);
+            const auto tactic = TEvBlobStorage::TEvPut::TacticDefault;
+            const auto cls = NKikimrBlobStorage::TabletLog;
+            const TLogoBlobID first(123456, 1, 1, 0, state.BlobSize, 1);
+            const TLogoBlobID second(123456, 1, 1, 0, state.BlobSize, 2);
+            auto put = state.CreatePutRequest({first, state.BlobData}, tactic, cls);
+            if (multi) {
+                TBatchedVec<TEvBlobStorage::TEvPut::TPtr> batch;
+                batch.push_back(put);
+                batch.push_back(state.CreatePutRequest({second, state.BlobData}, tactic, cls));
+                runtime.Register(env.CreatePutRequestActor(batch, tactic, cls).release());
+                auto req = state.GrabEventPtr<TEvBlobStorage::TEvVMultiPut>();
+                auto reply = state.CreateEventResultPtr(req, NKikimrProto::OK,
+                    TVector<NKikimrProto::EReplyStatus>(2, NKikimrProto::OK), env.Info->GetVDiskId(0));
+                auto* item = reply->Get()->Record.MutableItems(0);
+                const auto bad = LogoBlobIDFromLogoBlobID(item->GetBlobID()).FullID();
+                change(*item);
+                runtime.Send(reply.Release());
+                state.ReceivePutResults(2, {{bad, NKikimrProto::ERROR}, {bad == first ? second : first, NKikimrProto::OK}});
+            } else {
+                runtime.Register(env.CreatePutRequestActor(put).release());
+                auto req = state.GrabEventPtr<TEvBlobStorage::TEvVPut>();
+                auto reply = state.CreateEventResultPtr(req, NKikimrProto::OK, env.Info->GetVDiskId(0));
+                change(reply->Get()->Record);
+                runtime.Send(reply.Release());
+                state.ReceivePutResults(1, {{first, NKikimrProto::ERROR}});
+            }
+        }
+    };
+    check([](auto& r) { r.ClearBlobID(); });
+    check([](auto& r) { r.SetStatus(NKikimrProto::NODATA); });
+    check([](auto& r) { LogoBlobIDFromLogoBlobID(TLogoBlobID(123456, 2, 1, 0, 1, 0), r.MutableBlobID()); });
+    check([](auto& r) { LogoBlobIDFromLogoBlobID(LogoBlobIDFromLogoBlobID(r.GetBlobID()).FullID(), r.MutableBlobID()); });
+}
+
+Y_UNIT_TEST(FailedMultiPutHasNoSuccessfulItems) {
+    for (auto itemStatus : {NKikimrProto::OK, NKikimrProto::ALREADY}) {
+        TTestBasicRuntime runtime;
+        SetupRuntime(runtime);
+        TDSProxyEnv env;
+        env.Configure(runtime, TErasureType::ErasureNone, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+        TTestState state(runtime, env.Info);
+        const auto tactic = TEvBlobStorage::TEvPut::TacticDefault;
+        const auto cls = NKikimrBlobStorage::TabletLog;
+        const TLogoBlobID first(123456, 1, 1, 0, state.BlobSize, 1);
+        const TLogoBlobID second(123456, 1, 1, 0, state.BlobSize, 2);
+        TBatchedVec<TEvBlobStorage::TEvPut::TPtr> batch;
+        batch.push_back(state.CreatePutRequest({first, state.BlobData}, tactic, cls));
+        batch.push_back(state.CreatePutRequest({second, state.BlobData}, tactic, cls));
+        runtime.Register(env.CreatePutRequestActor(batch, tactic, cls).release());
+        auto req = state.GrabEventPtr<TEvBlobStorage::TEvVMultiPut>();
+        runtime.Send(state.CreateEventResultPtr(req, NKikimrProto::ERROR,
+            TVector<NKikimrProto::EReplyStatus>{itemStatus, NKikimrProto::ERROR}, env.Info->GetVDiskId(0)).Release());
+        state.ReceivePutResults(2, {{first, NKikimrProto::ERROR}, {second, NKikimrProto::ERROR}});
+    }
+}
+
 Y_UNIT_TEST(TestBlock42PutStatusOkWith_0_0_VdiskErrors) {
     TestPutResultWithVDiskResults({TErasureType::Erasure4Plus2Block}, {}, 6, NKikimrProto::OK);
 }
@@ -619,6 +683,94 @@ Y_UNIT_TEST(WrittenBeyondBarrierAllReplies) {
 
 Y_UNIT_TEST(WrittenBeyondBarrierNoReplies) {
     TestWrittenBeyondBarrier(0);
+}
+
+Y_UNIT_TEST(RestartPreservesExtraBlockChecks) {
+    TTestBasicRuntime runtime(1, false);
+    runtime.SetDispatchTimeout(TDuration::Seconds(1));
+    SetupRuntime(runtime);
+    TDSProxyEnv env;
+    env.Configure(runtime, TErasureType::ErasureNone, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+    TTestState testState(runtime, env.Info);
+    const TActorId warden = runtime.AllocateEdgeActor();
+    runtime.RegisterService(MakeBlobStorageNodeWardenID(runtime.GetNodeId()), warden);
+
+    const TLogoBlobID blobId(72075186224047637, 1, 863, 1, 786, 24576);
+    const TBlobTestSet::TBlob blob(blobId, AlphaData(blobId.BlobSize()));
+    auto request = testState.CreatePutRequest(blob, TEvBlobStorage::TEvPut::TacticDefault,
+        NKikimrBlobStorage::TabletLog);
+    const std::pair<ui64, ui32> check(blobId.TabletID() + 1, 10);
+    request->Get()->ExtraBlockChecks.push_back(check);
+    runtime.Register(env.CreatePutRequestActor(request).release());
+
+    auto put = testState.GrabEventPtr<TEvBlobStorage::TEvVPut>();
+    UNIT_ASSERT_VALUES_EQUAL(put->Get()->Record.ExtraBlockChecksSize(), 1);
+    const auto disk = VDiskIDFromVDiskID(put->Get()->Record.GetVDiskID());
+    auto race = testState.CreateEventResultPtr(put, NKikimrProto::RACE, disk);
+    race->Get()->Record.MutableVDiskID()->SetGroupGeneration(disk.GroupGeneration + 1);
+    runtime.Send(race.Release());
+
+    const auto retry = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvBunchOfEvents>(warden);
+    UNIT_ASSERT(retry);
+    UNIT_ASSERT_VALUES_EQUAL(retry->Get()->Bunch.size(), 1);
+    const auto& handle = retry->Get()->Bunch.front();
+    UNIT_ASSERT(handle->GetTypeRewrite() == TEvBlobStorage::EvPut);
+    const auto *restarted = handle->Get<TEvBlobStorage::TEvPut>();
+    UNIT_ASSERT_VALUES_EQUAL(restarted->RestartCounter, 1);
+    UNIT_ASSERT_VALUES_EQUAL(restarted->ExtraBlockChecks.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(restarted->ExtraBlockChecks.front(), check);
+}
+
+Y_UNIT_TEST(RestartPreservesWrittenBeyondBarrier) {
+    TTestBasicRuntime runtime(1, false);
+    runtime.SetDispatchTimeout(TDuration::Seconds(1));
+    SetupRuntime(runtime);
+    TDSProxyEnv env;
+    env.Configure(runtime, TErasureType::ErasureMirror3dc, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+    TTestState testState(runtime, env.Info);
+    const TActorId warden = runtime.AllocateEdgeActor();
+    runtime.RegisterService(MakeBlobStorageNodeWardenID(runtime.GetNodeId()), warden);
+    runtime.Register(CreateRequestReportingThrottler(1, 60000, 1));
+
+    const TLogoBlobID blobId(72075186224047637, 1, 863, 1, 786, 24576);
+    const TBlobTestSet::TBlob blob(blobId, AlphaData(blobId.BlobSize()));
+    auto request = testState.CreatePutRequest(blob, TEvBlobStorage::TEvPut::TacticDefault,
+        NKikimrBlobStorage::TabletLog);
+    runtime.Register(env.CreatePutRequestActor(request).release());
+
+    TVector<TEvBlobStorage::TEvVPut::TPtr> puts;
+    for (ui32 i = 0; i < 3; ++i) {
+        puts.emplace_back(testState.GrabEventPtr<TEvBlobStorage::TEvVPut>());
+    }
+    const auto firstDisk = VDiskIDFromVDiskID(puts[0]->Get()->Record.GetVDiskID());
+    auto first = testState.CreateEventResultPtr(puts[0], NKikimrProto::OK, firstDisk);
+    first->Get()->Record.SetWrittenBeyondBarrier(true);
+    runtime.Send(first.Release());
+
+    const auto racingDisk = VDiskIDFromVDiskID(puts[1]->Get()->Record.GetVDiskID());
+    auto race = testState.CreateEventResultPtr(puts[1], NKikimrProto::RACE, racingDisk);
+    race->Get()->Record.MutableVDiskID()->SetGroupGeneration(racingDisk.GroupGeneration + 1);
+    runtime.Send(race.Release());
+
+    const auto retry = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvBunchOfEvents>(warden);
+    UNIT_ASSERT(retry);
+    UNIT_ASSERT_VALUES_EQUAL(retry->Get()->Bunch.size(), 1);
+    auto& handle = retry->Get()->Bunch.front();
+    UNIT_ASSERT(handle->GetTypeRewrite() == TEvBlobStorage::EvPut);
+    TEvBlobStorage::TEvPut::TPtr restarted(
+        static_cast<TEventHandle<TEvBlobStorage::TEvPut>*>(handle.release()));
+    runtime.Register(env.CreatePutRequestActor(restarted).release());
+
+    for (ui32 i = 0; i < 3; ++i) {
+        auto put = testState.GrabEventPtr<TEvBlobStorage::TEvVPut>();
+        const auto disk = VDiskIDFromVDiskID(put->Get()->Record.GetVDiskID());
+        auto response = testState.CreateEventResultPtr(put, NKikimrProto::OK, disk);
+        runtime.Send(response.Release());
+    }
+    const auto result = testState.GrabEventPtr<TEvBlobStorage::TEvPutResult>();
+    UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ErrorReason);
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Id, blobId);
+    UNIT_ASSERT(result->Get()->WrittenBeyondBarrier);
 }
 
 Y_UNIT_TEST(WrittenBeyondBarrierAllReplyMasks) {

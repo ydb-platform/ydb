@@ -1,13 +1,14 @@
 #include "web_json_writer.h"
 
-#include <yt/yt/client/formats/public.h>
-#include <yt/yt/client/formats/config.h>
-
 #include "format.h"
 #include "schemaless_writer_adapter.h"
 #include "yql_yson_converter.h"
 
 #include <yt/yt/client/complex_types/yson_format_conversion.h>
+
+#include <yt/yt/client/formats/config.h>
+#include <yt/yt/client/formats/format_encoder.h>
+#include <yt/yt/client/formats/public.h>
 
 #include <yt/yt/client/table_client/logical_type.h>
 #include <yt/yt/client/table_client/name_table.h>
@@ -509,36 +510,40 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template <typename TValueWriter>
-class TWriterForWebJson
-    : public ISchemalessFormatWriter
+template <class TValueWriter>
+class TWebJsonEncoder
 {
 public:
-    TWriterForWebJson(
+    TWebJsonEncoder(
+        TWebJsonFormatConfigPtr config,
         TNameTablePtr nameTable,
-        IAsyncOutputStreamPtr output,
-        TWebJsonColumnFilter columnFilter,
         const std::vector<TTableSchemaPtr>& schemas,
-        TWebJsonFormatConfigPtr config);
+        IOutputStream* output)
+        : Config_(std::move(config))
+        , NameTable_(std::move(nameTable))
+        , NameTableReader_(NameTable_)
+        , ResponseBuilder_(CreateJsonWriter(output))
+        , ColumnFilter_(CreateWebJsonColumnFilter(Config_))
+        , ValueWriter_(Config_, NameTable_, schemas, ResponseBuilder_.get())
+    {
+        ResponseBuilder_->OnBeginMap();
+        ResponseBuilder_->OnKeyedItem("rows");
+        ResponseBuilder_->OnBeginList();
+        TableIndexId_ = NameTable_->GetIdOrRegisterName(TableIndexColumnName);
+    }
 
-    bool Write(TRange<TUnversionedRow> rows) override;
-    bool WriteBatch(NTableClient::IUnversionedRowBatchPtr rowBatch) override;
-    TFuture<void> GetReadyEvent() override;
-    TBlob GetContext() const override;
-    i64 GetWrittenSize() const override;
-    i64 GetEncodedRowBatchCount() const override;
-    i64 GetEncodedColumnarBatchCount() const override;
-    TFuture<void> Close() override;
-    TFuture<void> Flush() override;
-    std::optional<TRowsDigest> GetDigest() const override;
+    void ConsumeRow(TUnversionedRow row);
+    void Finish();
+
+    void Flush()
+    {
+        ResponseBuilder_->Flush();
+    }
 
 private:
     const TWebJsonFormatConfigPtr Config_;
     const TNameTablePtr NameTable_;
     const TNameTableReader NameTableReader_;
-
-    const std::unique_ptr<IOutputStream> UnderlyingOutput_;
-    TCountingOutput Output_;
 
     const std::unique_ptr<IJsonWriter> ResponseBuilder_;
 
@@ -552,120 +557,14 @@ private:
     bool IncompleteAllColumnNames_ = false;
     bool IncompleteColumns_ = false;
 
-    TError Error_;
     int TableIndexId_ = -1;
 
-private:
     bool TryRegisterColumn(ui16 columnId, TStringBuf columnName);
     bool SkipSystemColumn(TStringBuf columnName) const;
-
-    void DoFlush(bool force);
-    void DoWrite(TRange<TUnversionedRow> rows);
-    void DoClose();
 };
 
-template <typename TValueWriter>
-TWriterForWebJson<TValueWriter>::TWriterForWebJson(
-    TNameTablePtr nameTable,
-    IAsyncOutputStreamPtr output,
-    TWebJsonColumnFilter columnFilter,
-    const std::vector<TTableSchemaPtr>& schemas,
-    TWebJsonFormatConfigPtr config)
-    : Config_(std::move(config))
-    , NameTable_(std::move(nameTable))
-    , NameTableReader_(NameTable_)
-    // XXX(babenko): this leads to unexpected context switches and must be
-    // completely reworked.
-    , UnderlyingOutput_(CreateBufferedSyncAdapter(
-        std::move(output),
-        EWaitForStrategy::SuspendFiber,
-        ContextBufferCapacity))
-    , Output_(UnderlyingOutput_.get())
-    , ResponseBuilder_(CreateJsonWriter(&Output_))
-    , ColumnFilter_(std::move(columnFilter))
-    , ValueWriter_(Config_, NameTable_, schemas, ResponseBuilder_.get())
-{
-    ResponseBuilder_->OnBeginMap();
-    ResponseBuilder_->OnKeyedItem("rows");
-    ResponseBuilder_->OnBeginList();
-    TableIndexId_ = NameTable_->GetIdOrRegisterName(TableIndexColumnName);
-}
-
-template <typename TValueWriter>
-bool TWriterForWebJson<TValueWriter>::Write(TRange<TUnversionedRow> rows)
-{
-    if (!Error_.IsOK()) {
-        return false;
-    }
-
-    try {
-        DoWrite(rows);
-    } catch (const std::exception& ex) {
-        Error_ = TError(ex);
-        return false;
-    }
-
-    return true;
-}
-
-template <typename TValueWriter>
-bool TWriterForWebJson<TValueWriter>::WriteBatch(NTableClient::IUnversionedRowBatchPtr rowBatch)
-{
-    return Write(rowBatch->MaterializeRows());
-}
-
-template <typename TValueWriter>
-TFuture<void> TWriterForWebJson<TValueWriter>::GetReadyEvent()
-{
-    return MakeFuture(Error_);
-}
-
-template <typename TValueWriter>
-TBlob TWriterForWebJson<TValueWriter>::GetContext() const
-{
-    return TBlob();
-}
-
-template <typename TValueWriter>
-i64 TWriterForWebJson<TValueWriter>::GetWrittenSize() const
-{
-    return static_cast<i64>(Output_.Counter());
-}
-
-template <typename TValueWriter>
-i64 TWriterForWebJson<TValueWriter>::GetEncodedRowBatchCount() const
-{
-    return 0;
-}
-
-template <typename TValueWriter>
-i64 TWriterForWebJson<TValueWriter>::GetEncodedColumnarBatchCount() const
-{
-    return 0;
-}
-
-template <typename TValueWriter>
-TFuture<void> TWriterForWebJson<TValueWriter>::Close()
-{
-    try {
-        DoClose();
-    } catch (const std::exception& exception) {
-        Error_ = TError(exception);
-    }
-
-    return GetReadyEvent();
-}
-
-template <typename TValueWriter>
-TFuture<void> TWriterForWebJson<TValueWriter>::Flush()
-{
-    DoFlush(/*force*/ true);
-
-    return GetReadyEvent();
-}
-
-template <typename TValueWriter>
-bool TWriterForWebJson<TValueWriter>::TryRegisterColumn(ui16 columnId, TStringBuf columnName)
+template <class TValueWriter>
+bool TWebJsonEncoder<TValueWriter>::TryRegisterColumn(ui16 columnId, TStringBuf columnName)
 {
     // Don't skip system column if it was requested.
     if (SkipSystemColumn(columnName) && !ColumnFilter_.IsRequestedColumnName(columnName)) {
@@ -686,8 +585,8 @@ bool TWriterForWebJson<TValueWriter>::TryRegisterColumn(ui16 columnId, TStringBu
     return result;
 }
 
-template <typename TValueWriter>
-bool TWriterForWebJson<TValueWriter>::SkipSystemColumn(TStringBuf columnName) const
+template <class TValueWriter>
+bool TWebJsonEncoder<TValueWriter>::SkipSystemColumn(TStringBuf columnName) const
 {
     if (!columnName.StartsWith(SystemColumnNamePrefix)) {
         return false;
@@ -695,106 +594,250 @@ bool TWriterForWebJson<TValueWriter>::SkipSystemColumn(TStringBuf columnName) co
     return Config_->SkipSystemColumns;
 }
 
-template <typename TValueWriter>
-void TWriterForWebJson<TValueWriter>::DoFlush(bool force)
+template <class TValueWriter>
+void TWebJsonEncoder<TValueWriter>::ConsumeRow(TUnversionedRow row)
 {
-    ResponseBuilder_->Flush();
-    if (force) {
-        UnderlyingOutput_->Flush();
+    if (!row) {
+        return;
     }
-}
 
-template <typename TValueWriter>
-void TWriterForWebJson<TValueWriter>::DoWrite(TRange<TUnversionedRow> rows)
-{
-    for (auto row : rows) {
-        if (!row) {
+    int tableIndex = 0;
+    for (const auto& value : row) {
+        if (value.Id == TableIndexId_) {
+            tableIndex = value.Data.Int64;
+            break;
+        }
+    }
+
+    ResponseBuilder_->OnListItem();
+    ResponseBuilder_->OnBeginMap();
+
+    for (const auto& value : row) {
+        auto columnName = NameTableReader_.FindName(value.Id);
+        if (!columnName) {
             continue;
         }
 
+        if (!TryRegisterColumn(value.Id, columnName)) {
+            continue;
+        }
+
+        if (IsSpecialJsonKey(columnName)) {
+            ResponseBuilder_->OnKeyedItem(Utf8Transcoder_.Encode(TString("$") + columnName));
+        } else {
+            ResponseBuilder_->OnKeyedItem(Utf8Transcoder_.Encode(columnName));
+        }
+        ValueWriter_.WriteValue(tableIndex, columnName, value);
+    }
+
+    ResponseBuilder_->OnEndMap();
+    Flush();
+}
+
+template <class TValueWriter>
+void TWebJsonEncoder<TValueWriter>::Finish()
+{
+    ResponseBuilder_->OnEndList();
+
+    ResponseBuilder_->OnKeyedItem("incomplete_columns");
+    // TODO(levysotsky): Maybe we don't need stringification here?
+    ResponseBuilder_->OnStringScalar(IncompleteColumns_ ? "true" : "false");
+
+    ResponseBuilder_->OnKeyedItem("incomplete_all_column_names");
+    // TODO(levysotsky): Maybe we don't need stringification here?
+    ResponseBuilder_->OnStringScalar(IncompleteAllColumnNames_ ? "true" : "false");
+
+    ResponseBuilder_->OnKeyedItem("all_column_names");
+    ResponseBuilder_->OnBeginList();
+
+    std::vector<TStringBuf> allColumnNamesSorted;
+    allColumnNamesSorted.reserve(AllColumnIdToName_.size());
+    for (const auto& columnIdToName : AllColumnIdToName_) {
+        allColumnNamesSorted.push_back(columnIdToName.second);
+    }
+    std::sort(allColumnNamesSorted.begin(), allColumnNamesSorted.end());
+
+    for (const auto& columnName : allColumnNamesSorted) {
         ResponseBuilder_->OnListItem();
-        ResponseBuilder_->OnBeginMap();
-
-        for (auto value : row) {
-            auto columnName = NameTableReader_.FindName(value.Id);
-            if (!columnName) {
-                continue;
-            }
-
-            if (!TryRegisterColumn(value.Id, columnName)) {
-                continue;
-            }
-
-            int tableIndex = 0;
-            for (auto val : row) {
-                if (val.Id == TableIndexId_) {
-                    tableIndex = val.Data.Int64;
-                    break;
-                }
-            }
-
-            if (IsSpecialJsonKey(columnName)) {
-                ResponseBuilder_->OnKeyedItem(Utf8Transcoder_.Encode(TString("$") + columnName));
-            } else {
-                ResponseBuilder_->OnKeyedItem(Utf8Transcoder_.Encode(columnName));
-            }
-            ValueWriter_.WriteValue(tableIndex, columnName, value);
-        }
-
-        ResponseBuilder_->OnEndMap();
-
-        DoFlush(false);
+        ResponseBuilder_->OnStringScalar(Utf8Transcoder_.Encode(columnName));
     }
 
-    DoFlush(true);
-}
+    ResponseBuilder_->OnEndList();
 
-template <typename TValueWriter>
-void TWriterForWebJson<TValueWriter>::DoClose()
-{
-    if (Error_.IsOK()) {
-        ResponseBuilder_->OnEndList();
+    ValueWriter_.WriteMetaInfo();
 
-        ResponseBuilder_->OnKeyedItem("incomplete_columns");
-        // TODO(levysotsky): Maybe we don't need stringification here?
-        ResponseBuilder_->OnStringScalar(IncompleteColumns_ ? "true" : "false");
-
-        ResponseBuilder_->OnKeyedItem("incomplete_all_column_names");
-        // TODO(levysotsky): Maybe we don't need stringification here?
-        ResponseBuilder_->OnStringScalar(IncompleteAllColumnNames_ ? "true" : "false");
-
-        ResponseBuilder_->OnKeyedItem("all_column_names");
-        ResponseBuilder_->OnBeginList();
-
-        std::vector<TStringBuf> allColumnNamesSorted;
-        allColumnNamesSorted.reserve(AllColumnIdToName_.size());
-        for (const auto& columnIdToName : AllColumnIdToName_) {
-            allColumnNamesSorted.push_back(columnIdToName.second);
-        }
-        std::sort(allColumnNamesSorted.begin(), allColumnNamesSorted.end());
-
-        for (const auto columnName : allColumnNamesSorted) {
-            ResponseBuilder_->OnListItem();
-            ResponseBuilder_->OnStringScalar(Utf8Transcoder_.Encode(columnName));
-        }
-
-        ResponseBuilder_->OnEndList();
-
-        ValueWriter_.WriteMetaInfo();
-
-        ResponseBuilder_->OnEndMap();
-
-        DoFlush(true);
-    }
-}
-
-template <typename TValueWriter>
-std::optional<TRowsDigest> TWriterForWebJson<TValueWriter>::GetDigest() const
-{
-    return std::nullopt;
+    ResponseBuilder_->OnEndMap();
+    Flush();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+
+template <class TValueWriter>
+class TSchemafulWebJsonEncoder
+    : public IFormatEncoder<TUnversionedRow>
+{
+public:
+    TSchemafulWebJsonEncoder(
+        TBlobOutput* output,
+        TWebJsonFormatConfigPtr config,
+        TNameTablePtr nameTable,
+        const std::vector<TTableSchemaPtr>& schemas)
+        : Output_(output)
+        , Encoder_(std::move(config), std::move(nameTable), schemas, output)
+    { }
+
+    ssize_t Write(TRange<TUnversionedRow> rows, ssize_t startIndex, i64 byteLimit) override
+    {
+        return EncodeRows(rows, startIndex, byteLimit, *Output_, [&] (TUnversionedRow row) {
+            Encoder_.ConsumeRow(row);
+        });
+    }
+
+    void Finish() override
+    {
+        Encoder_.Finish();
+    }
+
+private:
+    TBlobOutput* const Output_;
+    TWebJsonEncoder<TValueWriter> Encoder_;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+// The schemaless API accepts borrowed rows and must consume them before Write returns.
+template <class TValueWriter>
+class TSchemalessWriterForWebJson
+    : public ISchemalessFormatWriter
+{
+public:
+    TSchemalessWriterForWebJson(
+        TWebJsonFormatConfigPtr config,
+        TNameTablePtr nameTable,
+        const std::vector<TTableSchemaPtr>& schemas,
+        IAsyncOutputStreamPtr output)
+        : UnderlyingOutput_(CreateBufferedSyncAdapter(
+            std::move(output),
+            EWaitForStrategy::SuspendFiber,
+            ContextBufferCapacity))
+        , Output_(UnderlyingOutput_.get())
+        , Encoder_(std::move(config), std::move(nameTable), schemas, &Output_)
+    { }
+
+    bool Write(TRange<TUnversionedRow> rows) override
+    {
+        if (!Error_.IsOK()) {
+            return false;
+        }
+
+        try {
+            for (const auto& row : rows) {
+                Encoder_.ConsumeRow(row);
+            }
+            DoFlush();
+        } catch (const std::exception& ex) {
+            Error_ = TError(ex);
+            return false;
+        }
+
+        return true;
+    }
+
+    bool WriteBatch(IUnversionedRowBatchPtr rowBatch) override
+    {
+        return Write(rowBatch->MaterializeRows());
+    }
+
+    TFuture<void> GetReadyEvent() override
+    {
+        return MakeFuture(Error_);
+    }
+
+    TBlob GetContext() const override
+    {
+        return TBlob();
+    }
+
+    i64 GetWrittenSize() const override
+    {
+        return static_cast<i64>(Output_.Counter());
+    }
+
+    i64 GetEncodedRowBatchCount() const override
+    {
+        return 0;
+    }
+
+    i64 GetEncodedColumnarBatchCount() const override
+    {
+        return 0;
+    }
+
+    TFuture<void> Close() override
+    {
+        if (Error_.IsOK()) {
+            try {
+                Encoder_.Finish();
+                UnderlyingOutput_->Flush();
+            } catch (const std::exception& ex) {
+                Error_ = TError(ex);
+            }
+        }
+        return GetReadyEvent();
+    }
+
+    TFuture<void> Flush() override
+    {
+        DoFlush();
+        return GetReadyEvent();
+    }
+
+    std::optional<TRowsDigest> GetDigest() const override
+    {
+        return std::nullopt;
+    }
+
+private:
+    const std::unique_ptr<IOutputStream> UnderlyingOutput_;
+    TCountingOutput Output_;
+    TWebJsonEncoder<TValueWriter> Encoder_;
+    TError Error_;
+
+    void DoFlush()
+    {
+        Encoder_.Flush();
+        UnderlyingOutput_->Flush();
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+
+ISchemafulFormatWriterPtr CreateSchemafulWriterForWebJson(
+    TWebJsonFormatConfigPtr config,
+    TNameTablePtr nameTable,
+    const std::vector<TTableSchemaPtr>& schemas,
+    IAsyncOutputStreamPtr output)
+{
+    auto createEncoder = [&] (TBlobOutput* buffer) -> std::unique_ptr<IFormatEncoder<TUnversionedRow>> {
+        switch (config->ValueFormat) {
+            case EWebJsonValueFormat::Schemaless:
+                return std::make_unique<TSchemafulWebJsonEncoder<TSchemalessValueWriter>>(
+                    buffer,
+                    std::move(config),
+                    std::move(nameTable),
+                    schemas);
+            case EWebJsonValueFormat::Yql:
+                return std::make_unique<TSchemafulWebJsonEncoder<TYqlValueWriter>>(
+                    buffer,
+                    std::move(config),
+                    std::move(nameTable),
+                    schemas);
+            default:
+                YT_ABORT();
+        }
+    };
+    return CreateAsyncFormatWriter<TUnversionedRow>(std::move(output), createEncoder);
+}
 
 ISchemalessFormatWriterPtr CreateWriterForWebJson(
     TWebJsonFormatConfigPtr config,
@@ -804,21 +847,17 @@ ISchemalessFormatWriterPtr CreateWriterForWebJson(
 {
     switch (config->ValueFormat) {
         case EWebJsonValueFormat::Schemaless:
-            return New<TWriterForWebJson<TSchemalessValueWriter>>(
+            return New<TSchemalessWriterForWebJson<TSchemalessValueWriter>>(
+                std::move(config),
                 std::move(nameTable),
-                std::move(output),
-                CreateWebJsonColumnFilter(config),
                 schemas,
-                std::move(config));
-
+                std::move(output));
         case EWebJsonValueFormat::Yql:
-            return New<TWriterForWebJson<TYqlValueWriter>>(
+            return New<TSchemalessWriterForWebJson<TYqlValueWriter>>(
+                std::move(config),
                 std::move(nameTable),
-                std::move(output),
-                CreateWebJsonColumnFilter(config),
                 schemas,
-                std::move(config));
-
+                std::move(output));
         default:
             YT_ABORT();
     }

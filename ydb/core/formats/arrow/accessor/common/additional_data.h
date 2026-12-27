@@ -74,7 +74,6 @@ public:
     const NKikimrArrowAccessorProto::TSubColumnsAccessorData& GetProto() const;
     const std::optional<TPathNames>& GetPathNames() const;
     std::shared_ptr<TSubColumnsAccessorData> WithPathNames(TPathNames pathNames) const;
-    std::vector<TString> GetPaths() const;
 
     bool IsDictionaryPending() const;
 

@@ -26,7 +26,6 @@ PEERDIR(
     ydb/core/tx/columnshard/hooks/abstract
     ydb/core/tx/columnshard/hooks/testing
     ydb/core/formats/arrow/accessor/abstract
-    ydb/core/formats/arrow/accessor/sub_columns/ut_common
     ydb/core/formats/arrow/program
     ydb/core/tx/columnshard/engines/storage/indexes/min_max
     ydb/core/tx/columnshard/engines/storage/indexes/bits_storage

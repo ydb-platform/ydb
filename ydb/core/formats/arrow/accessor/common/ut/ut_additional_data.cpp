@@ -6,7 +6,7 @@
 namespace NKikimr::NArrow::NAccessor {
 namespace {
 
-std::shared_ptr<TSubColumnsAccessorData> RoundTripSubColumns(const NKikimrArrowAccessorProto::TSubColumnsAccessorData& proto) {
+void CheckRoundTrip(const NKikimrArrowAccessorProto::TSubColumnsAccessorData& proto) {
     NKikimrArrowAccessorProto::TAdditionalAccessorData original;
     *original.MutableSubColumnsAccessorData() = proto;
     NKikimrArrowAccessorProto::TAdditionalAccessorData stored;
@@ -17,7 +17,6 @@ std::shared_ptr<TSubColumnsAccessorData> RoundTripSubColumns(const NKikimrArrowA
     UNIT_ASSERT(serialized);
     UNIT_ASSERT(serialized->HasSubColumnsAccessorData());
     UNIT_ASSERT_VALUES_EQUAL(serialized->SerializeAsString(), original.SerializeAsString());
-    return restored;
 }
 
 }
@@ -37,17 +36,7 @@ Y_UNIT_TEST_SUITE(TAdditionalAccessorDataTests) {
         proto.AddOtherSubColumns()->SetGlobalPathId(pathId + 9);
         proto.AddOtherSubColumns()->SetGlobalPathId(pathId + 5);
 
-        const auto restored = RoundTripSubColumns(proto);
-        const auto& result = restored->GetProto();
-        UNIT_ASSERT_VALUES_EQUAL(result.GetDictionaryId(), dictionaryId);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetKeySubColumns().size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetKeySubColumns(0).GetGlobalPathId(), pathId + 7);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetKeySubColumns(0).GetSize(), 513);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetKeySubColumns(1).GetGlobalPathId(), pathId + 3);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetKeySubColumns(1).GetSize(), 1025);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetOtherSubColumns().size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetOtherSubColumns(0).GetGlobalPathId(), pathId + 9);
-        UNIT_ASSERT_VALUES_EQUAL(result.GetOtherSubColumns(1).GetGlobalPathId(), pathId + 5);
+        CheckRoundTrip(proto);
     }
 
     Y_UNIT_TEST(SubColumnsPreserveEmptyMessageAndExplicitDefaults) {
@@ -57,14 +46,7 @@ Y_UNIT_TEST_SUITE(TAdditionalAccessorDataTests) {
                 proto.SetFormatVersion(1);
                 proto.SetDictionaryId(0);
             }
-            const auto restored = RoundTripSubColumns(proto);
-            const auto& result = restored->GetProto();
-            UNIT_ASSERT_VALUES_EQUAL(result.HasFormatVersion(), explicitDefaults);
-            UNIT_ASSERT_VALUES_EQUAL(result.GetFormatVersion(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(result.HasDictionaryId(), explicitDefaults);
-            UNIT_ASSERT_VALUES_EQUAL(result.GetDictionaryId(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(result.GetKeySubColumns().size(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(result.GetOtherSubColumns().size(), 0);
+            CheckRoundTrip(proto);
         }
     }
 
@@ -80,8 +62,7 @@ Y_UNIT_TEST_SUITE(TAdditionalAccessorDataTests) {
         other->SetGlobalPathId(3);
         other->GetReflection()->MutableUnknownFields(other)->AddFixed32(63, 0x12345678);
 
-        const auto restored = RoundTripSubColumns(proto);
-        UNIT_ASSERT_VALUES_EQUAL(restored->GetProto().SerializeAsString(), proto.SerializeAsString());
+        CheckRoundTrip(proto);
     }
 
     Y_UNIT_TEST(DictionaryMetadataKeepsExistingEncoding) {

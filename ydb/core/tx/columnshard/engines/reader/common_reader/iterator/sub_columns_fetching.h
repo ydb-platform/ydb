@@ -84,7 +84,7 @@ public:
     ui32 GetRecordsCount() const;
     TConclusionStatus RestoreBodies(
         const std::shared_ptr<NArrow::TColumnFilter>& applyFilter, const NColumnShard::TSubColumnCounters& counters, bool deserialize);
-    TConclusion<bool> Finish(const std::shared_ptr<NArrow::TColumnFilter>& applyFilter, const IDataSource& source);
+    TConclusion<bool> Finish(const IDataSource& source);
     std::optional<ui32> GetDictionaryPrefixSize(ui32 colIndex) const;
     bool HasPartialArray() const;
     std::optional<bool> CanRestoreDictionaryOnly(

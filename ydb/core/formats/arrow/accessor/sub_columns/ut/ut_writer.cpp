@@ -353,18 +353,17 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Writer) {
         const auto pending = std::dynamic_pointer_cast<TSubColumnsAccessorData>(serialized.Meta);
         UNIT_ASSERT(pending && pending->IsDictionaryPending());
         UNIT_ASSERT(pending->GetPathNames());
+        const auto request = serialized.Meta->GetDictionaryRequest();
+        UNIT_ASSERT(request);
         const auto withNames = pending->WithPathNames(*pending->GetPathNames());
         UNIT_ASSERT(withNames->IsDictionaryPending() == pending->IsDictionaryPending());
-        UNIT_ASSERT(withNames->GetPaths() == pending->GetPaths());
+        UNIT_ASSERT(withNames->GetDictionaryRequest()->Values == request->Values);
 #ifdef NDEBUG
         UNIT_ASSERT_EXCEPTION(pending->SerializeToProto(), NConclusion::TVerifyFailedException);
 #endif
-        UNIT_ASSERT(pending->GetPaths() == std::vector<TString>({ ColumnPath, R"("a")", R"("z")" }));
-        const auto request = serialized.Meta->GetDictionaryRequest();
-        UNIT_ASSERT(request);
-        UNIT_ASSERT(request->Values == pending->GetPaths());
+        UNIT_ASSERT(request->Values == std::vector<TString>({ ColumnPath, R"("a")", R"("z")" }));
         UNIT_ASSERT(!pending->GetProto().HasDictionaryId());
-        for (const auto& path : pending->GetPaths()) {
+        for (const auto& path : request->Values) {
             UNIT_ASSERT_VALUES_EQUAL(serialized.Blob.find(path), TString::npos);
         }
         auto local = constructor.DeserializeFromString(serialized.Blob, Context().WithAdditionalAccessorData(pending));
@@ -409,7 +408,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Writer) {
         const auto pendingAgain =
             std::dynamic_pointer_cast<TSubColumnsAccessorData>(constructor.SerializeToBlobAndMeta(*restored, Context()).Meta);
         UNIT_ASSERT(pendingAgain && pendingAgain->IsDictionaryPending());
-        UNIT_ASSERT(pendingAgain->GetPaths() == pending->GetPaths());
+        UNIT_ASSERT(pendingAgain->GetDictionaryRequest()->Values == request->Values);
     }
 
     Y_UNIT_TEST(FormatVersionConversionMaterializesLazyColumns) {
@@ -473,7 +472,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Writer) {
         const auto sliced = constructor.SerializeToBlobAndMeta(slice, Context(3));
         const auto slicedPending = std::dynamic_pointer_cast<TSubColumnsAccessorData>(sliced.Meta);
         UNIT_ASSERT(slicedPending && slicedPending->IsDictionaryPending());
-        UNIT_ASSERT(slicedPending->GetPaths() == std::vector<TString>({ ColumnPath, R"("z")" }));
+        UNIT_ASSERT(slicedPending->GetDictionaryRequest()->Values == std::vector<TString>({ ColumnPath, R"("z")" }));
         const auto localSlice = constructor.DeserializeFromString(sliced.Blob, Context(3).WithAdditionalAccessorData(slicedPending));
         UNIT_ASSERT_C(localSlice.IsSuccess(), localSlice.GetErrorMessage());
         UNIT_ASSERT_VALUES_EQUAL(
@@ -502,7 +501,6 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Writer) {
         UNIT_ASSERT(!serialized.Blob.empty());
         const auto pending = std::dynamic_pointer_cast<TSubColumnsAccessorData>(serialized.Meta);
         UNIT_ASSERT(pending && pending->IsDictionaryPending());
-        UNIT_ASSERT(pending->GetPaths().empty());
         const auto request = serialized.Meta->GetDictionaryRequest();
         UNIT_ASSERT(request);
         UNIT_ASSERT(request->Values.empty());

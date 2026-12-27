@@ -32,16 +32,16 @@ namespace NKikimr::NOlap {
 TPortionDataAccessor TPortionDataAccessor::WithAdditionalAccessorData(
     THashMap<TChunkAddress, std::shared_ptr<NArrow::NAccessor::IAdditionalAccessorData>> additionalData) const {
     TPortionDataAccessor result = *this;
-    YDB_LOG_VERIFY(result.Records);
+    YDB_LOG_ENSURE(result.Records);
     for (auto& record : *result.Records) {
         auto it = additionalData.find(record.GetAddress());
         if (it != additionalData.end()) {
-            YDB_LOG_VERIFY(it->second);
+            YDB_LOG_ENSURE(it->second);
             record.MutableMeta().SetAdditionalAccessorData(std::move(it->second));
             additionalData.erase(it);
         }
     }
-    YDB_LOG_VERIFY(additionalData.empty());
+    YDB_LOG_ENSURE(additionalData.empty());
     return result;
 }
 

@@ -88,20 +88,6 @@ NJson::TJsonValue TSubColumnsAccessorData::DebugJson() const {
     return result;
 }
 
-std::vector<TString> TSubColumnsAccessorData::GetPaths() const {
-    YDB_LOG_ENSURE(PathNames);
-    const auto& names = *PathNames;
-    std::vector<TString> result;
-    result.reserve(names.KeyPaths.size() + names.OtherPaths.size());
-    for (const auto& path : names.KeyPaths) {
-        result.emplace_back(*path);
-    }
-    for (const auto& path : names.OtherPaths) {
-        result.emplace_back(*path);
-    }
-    return result;
-}
-
 TConclusion<std::shared_ptr<IAdditionalAccessorData>> TSubColumnsAccessorData::BindDictionary(
     const ui64 dictionaryId, const std::vector<ui64>& entityIds) const {
     if (!DictionaryPending) {
@@ -136,7 +122,15 @@ std::optional<TDictionaryRequest> TSubColumnsAccessorData::GetDictionaryRequest(
     if (!DictionaryPending) {
         return std::nullopt;
     }
-    return TDictionaryRequest{ GetPaths() };
+    TDictionaryRequest request;
+    request.Values.reserve(PathNames->KeyPaths.size() + PathNames->OtherPaths.size());
+    for (const auto& path : PathNames->KeyPaths) {
+        request.Values.emplace_back(*path);
+    }
+    for (const auto& path : PathNames->OtherPaths) {
+        request.Values.emplace_back(*path);
+    }
+    return request;
 }
 
 std::shared_ptr<IAdditionalAccessorData> BuildAdditionalAccessorData(const NKikimrArrowAccessorProto::TAdditionalAccessorData& proto) {

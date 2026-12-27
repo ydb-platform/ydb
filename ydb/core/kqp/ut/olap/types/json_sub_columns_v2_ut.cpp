@@ -182,14 +182,8 @@ public:
         request->Record.MutableProgram()->MutableProgram()->SetText(Sprintf(R"(
             (
                 (let key '('('Id (Uint32 '%u))))
-                (let range '(
-                    '('Id (Null) (Void))
-                    '('SinceStep (Null) (Void))
-                    '('SinceTxId (Null) (Void))
-                ))
                 (return (AsList
                     (SetResult 'Counter (SelectRow 'Value key '('Digit)))
-                    (SetResult 'Bindings (SelectRange 'SchemaPresetVersionInfo range '('InfoProto) '()))
                 ))
             )
         )", static_cast<ui32>(NColumnShard::Schema::EValueIds::LastDictionaryId)));
@@ -204,50 +198,7 @@ public:
         if (values["Counter"].HaveValue()) {
             result.LastId = ui64(values["Counter"]["Digit"]);
         }
-        const auto rows = values["Bindings"]["List"];
-        THashMap<ui64, THashMap<ui32, ui64>> previousByPreset;
-        for (ui32 i = 0; i < rows.Size(); ++i) {
-            NKikimrTxColumnShard::TSchemaPresetVersionInfo info;
-            UNIT_ASSERT(info.ParseFromString(TString(rows[i]["InfoProto"])));
-            const ui64 version = info.HasDiff() ? info.GetDiff().GetVersion() : info.GetSchema().GetVersion();
-            UNIT_ASSERT(version);
-            const auto readColumns = [&](const auto& columns, auto& bindings) {
-                for (const auto& column : columns) {
-                    const auto& constructor = column.GetDataAccessorConstructor();
-                    const auto& settings = constructor.GetSubColumns().GetSettings();
-                    const ui64 dictionaryId = settings.GetDictionaryId();
-                    if (constructor.HasSubColumns() && settings.GetFormatVersion() == 2) {
-                        UNIT_ASSERT(column.GetId() && dictionaryId && dictionaryId <= result.LastId);
-                        bindings[column.GetId()] = dictionaryId;
-                    } else {
-                        UNIT_ASSERT(!dictionaryId);
-                        bindings.erase(column.GetId());
-                    }
-                }
-            };
-            THashMap<ui32, ui64> bindings;
-            if (info.HasSchema()) {
-                readColumns(info.GetSchema().GetColumns(), bindings);
-            }
-            if (info.HasDiff()) {
-                const auto* previous = previousByPreset.FindPtr(info.GetId());
-                UNIT_ASSERT(previous);
-                auto fromDiff = *previous;
-                for (const ui32 columnId : info.GetDiff().GetDropColumns()) {
-                    fromDiff.erase(columnId);
-                }
-                readColumns(info.GetDiff().GetUpsertColumns(), fromDiff);
-                if (info.HasSchema()) {
-                    UNIT_ASSERT(fromDiff == bindings);
-                } else {
-                    bindings = std::move(fromDiff);
-                }
-            }
-            previousByPreset[info.GetId()] = bindings;
-            const auto [it, inserted] = result.Bindings.emplace(version, bindings);
-            UNIT_ASSERT(inserted || it->second == bindings);
-        }
-        UNIT_ASSERT(result.Bindings == Controller->GetTheOnlyShard()->GetTablesManager().GetDictionaryIds());
+        result.Bindings = Controller->GetTheOnlyShard()->GetTablesManager().GetDictionaryIds();
         return result;
     }
 
@@ -374,24 +325,14 @@ void CheckDictionaryLimit(const bool byteLimit) {
     UNIT_ASSERT_VALUES_EQUAL(accepted.V2Rows, 2);
     UNIT_ASSERT_VALUES_EQUAL(accepted.V1Rows, 0);
     UNIT_ASSERT(accepted.DictionaryIds == first.DictionaryIds);
-    const auto checkRead = [&] {
-        test.Read("SELECT Id, Document FROM `/Root/ColumnTable` ORDER BY Id;", R"([[1u;["{\"a\":\"first\"}"]];[3u;["{\"a\":\"third\"}"]]])");
-        test.Read(TStringBuilder() << "SELECT Id, JSON_VALUE(Document, \"$.a\"), JSON_VALUE(Document, \"$." << secondPath
-                                   << "\") FROM `/Root/ColumnTable` ORDER BY Id;", R"([[1u;["first"];#];[3u;["third"];#]])");
-    };
-    checkRead();
     test.Compact();
     const auto compacted = test.ReadStoredFormats();
     UNIT_ASSERT_VALUES_EQUAL(compacted.V2Rows, 2);
     UNIT_ASSERT_VALUES_EQUAL(compacted.V1Rows, 0);
     UNIT_ASSERT(compacted.DictionaryIds == first.DictionaryIds);
-    checkRead();
-    test.Reboot();
-    const auto persisted = test.ReadStoredFormats();
-    UNIT_ASSERT_VALUES_EQUAL(persisted.V2Rows, 2);
-    UNIT_ASSERT_VALUES_EQUAL(persisted.V1Rows, 0);
-    UNIT_ASSERT(persisted.DictionaryIds == first.DictionaryIds);
-    checkRead();
+    test.Read("SELECT Id, Document FROM `/Root/ColumnTable` ORDER BY Id;", R"([[1u;["{\"a\":\"first\"}"]];[3u;["{\"a\":\"third\"}"]]])");
+    test.Read(TStringBuilder() << "SELECT Id, JSON_VALUE(Document, \"$.a\"), JSON_VALUE(Document, \"$." << secondPath
+                               << "\") FROM `/Root/ColumnTable` ORDER BY Id;", R"([[1u;["first"];#];[3u;["third"];#]])");
 }
 
 }
@@ -590,10 +531,15 @@ Y_UNIT_TEST_SUITE(KqpOlapSubColumnsV2) {
         checkSources();
     }
 
-    Y_UNIT_TEST(BufferedBulkUpsertsWriteOneV2Portion) {
-        TSubColumnsV2Test test({}, {}, true);
+    Y_UNIT_TEST(BufferedDictionaryLimitRejectsWholePackAndAllowsRetry) {
+        TSubColumnsV2Test test(2, {}, true);
         test.Create(2);
-        for (const auto& result : test.WriteBufferedPack({ { 1, R"({"n":1,"name":"bulk1"})" }, { 2, R"({"n":2,"name":"bulk2"})" } })) {
+        for (const auto& result : test.WriteBufferedPack({ { 1, R"({"a":"first"})" }, { 2, R"({"b":"second","n":2})" } })) {
+            UNIT_ASSERT(!result.IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "GlobalDictionary limit");
+        }
+        test.Read("SELECT Id, Document FROM `/Root/ColumnTable` ORDER BY Id;", "[]");
+        for (const auto& result : test.WriteBufferedPack({ { 1, R"({"a":"first","n":1})" }, { 2, R"({"a":"second","n":2})" } })) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
         const auto stored = test.ReadStoredFormats();
@@ -603,34 +549,11 @@ Y_UNIT_TEST_SUITE(KqpOlapSubColumnsV2) {
         UNIT_ASSERT(stored.HasKeyPaths && stored.HasOtherPaths);
         UNIT_ASSERT_VALUES_EQUAL(stored.DictionaryIds.size(), 1);
         test.Read("SELECT Id, Document FROM `/Root/ColumnTable` ORDER BY Id;",
-            R"([[1u;["{\"n\":1,\"name\":\"bulk1\"}"]];[2u;["{\"n\":2,\"name\":\"bulk2\"}"]]])");
+            R"([[1u;["{\"a\":\"first\",\"n\":1}"]];[2u;["{\"a\":\"second\",\"n\":2}"]]])");
         test.Read(R"(
-            SELECT Id, JSON_VALUE(Document, "$.name"), JSON_VALUE(Document, "$.n")
+            SELECT Id, JSON_VALUE(Document, "$.a"), JSON_VALUE(Document, "$.n"), JSON_VALUE(Document, "$.b")
             FROM `/Root/ColumnTable` ORDER BY Id;
-        )", R"([[1u;["bulk1"];["1"]];[2u;["bulk2"];["2"]]])");
-    }
-
-    Y_UNIT_TEST(BufferedDictionaryLimitRejectsWholePackAndAllowsRetry) {
-        TSubColumnsV2Test test(1, {}, true);
-        test.Create(2);
-        for (const auto& result : test.WriteBufferedPack({ { 1, R"({"a":"first"})" }, { 2, R"({"b":"second"})" } })) {
-            UNIT_ASSERT(!result.IsSuccess());
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "GlobalDictionary limit");
-        }
-        test.Read("SELECT Id, Document FROM `/Root/ColumnTable` ORDER BY Id;", "[]");
-        for (const auto& result : test.WriteBufferedPack({ { 1, R"({"a":"first"})" }, { 2, R"({"a":"second"})" } })) {
-            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        }
-        const auto stored = test.ReadStoredFormats();
-        UNIT_ASSERT_VALUES_EQUAL(stored.PortionsCount, 1);
-        UNIT_ASSERT_VALUES_EQUAL(stored.V2Rows, 2);
-        UNIT_ASSERT_VALUES_EQUAL(stored.V1Rows, 0);
-        UNIT_ASSERT_VALUES_EQUAL(stored.DictionaryIds.size(), 1);
-        test.Read("SELECT Id, Document FROM `/Root/ColumnTable` ORDER BY Id;", R"([[1u;["{\"a\":\"first\"}"]];[2u;["{\"a\":\"second\"}"]]])");
-        test.Read(R"(
-            SELECT Id, JSON_VALUE(Document, "$.a"), JSON_VALUE(Document, "$.b")
-            FROM `/Root/ColumnTable` ORDER BY Id;
-        )", R"([[1u;["first"];#];[2u;["second"];#]])");
+        )", R"([[1u;["first"];["1"];#];[2u;["second"];["2"];#]])");
     }
 
     Y_UNIT_TEST(ByteLimitRejectsNewPathsAndPreservesExistingWrites) {

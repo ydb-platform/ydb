@@ -2420,6 +2420,85 @@ FROM `{table_name}`"""
         assert operators, plan
         return operators
 
+    @pytest.mark.parametrize(
+        "predicate, pushed_fragments, expected",
+        [
+            pytest.param(
+                'JSON_VALUE(JSON_QUERY(data, "$.item"), "$.score" RETURNING Int32) > 10',
+                ['JSON_VALUE(JSON_QUERY(`data`,"$.item"),"$.score" RETURNING Int32)'],
+                ["inactive", "high"],
+                id="nested",
+            ),
+            pytest.param(
+                'JSON_EXISTS(data, "$.item")',
+                ['JSON_EXISTS(`data`,"$.item")'],
+                ["low", "invalid", "inactive", "high"],
+                id="bare_exists",
+            ),
+            pytest.param(
+                'JSON_EXISTS(data, "$.item") = JSON_VALUE(data, "$.active" RETURNING Bool)',
+                ['JSON_EXISTS(`data`,"$.item")', 'JSON_VALUE(`data`,"$.active" RETURNING Bool)'],
+                ["low", "high"],
+                id="exists",
+            ),
+            pytest.param(
+                'JSON_VALUE(data, "$.item.score" RETURNING Int32 DEFAULT 42 ON EMPTY) > 10',
+                [],
+                ["missing", "inactive", "high"],
+                id="default_on_empty",
+            ),
+            pytest.param(
+                'COALESCE(JSON_VALUE(data, "$.active" RETURNING Bool), false) AND '
+                'COALESCE(JSON_VALUE(data, "$.item.score" RETURNING Int32 DEFAULT 42 ON EMPTY) > 10, false)',
+                ['JSON_VALUE(`data`,"$.active" RETURNING Bool)'],
+                ["missing", "high"],
+                id="partial_and",
+            ),
+        ],
+    )
+    def test_read_topic_shared_reading_json_pushdown(
+        self,
+        kikimr: Kikimr,
+        entity_name: Callable[[str], str],
+        predicate: str,
+        pushed_fragments: list[str],
+        expected: list[str],
+    ) -> None:
+        name = entity_name("json_pushdown_query")
+        inp, out, endpoint = self.get_io_names(kikimr, "json_pushdown", False, entity_name, shared=True)
+        kikimr.ydb_client.query(f"""
+            CREATE STREAMING QUERY `{name}` AS
+            DO BEGIN
+                INSERT INTO {out}
+                SELECT UNWRAP(JSON_VALUE(data, "$.id" RETURNING String)) AS label
+                FROM {inp} WITH (FORMAT="raw", SCHEMA=(data Json))
+                WHERE {predicate}
+            END DO;
+        """)
+        try:
+            self.wait_completed_checkpoints(kikimr, name)
+            path = f"{kikimr.get_database_name()}/{name}"
+            for operator in self._pq_source_operators(kikimr, path):
+                if pushed_fragments:
+                    pushed = operator["Filter (shared reading)"]
+                    for fragment in pushed_fragments:
+                        assert fragment in pushed
+                    assert "$.item.score" not in pushed
+                else:
+                    assert "Filter (shared reading)" not in operator
+
+            data = [
+                '{"id":"missing","active":true}',
+                '{"id":"low","active":true,"item":{"score":5}}',
+                '{"id":"invalid","active":false,"item":{"score":"bad"}}',
+                '{"id":"inactive","active":false,"item":{"score":20}}',
+                '{"id":"high","active":true,"item":{"score":20}}',
+            ]
+            self.write_stream(data, endpoint=endpoint)
+            assert self.read_stream(len(expected), topic_path=self.output_topic, endpoint=endpoint) == expected
+        finally:
+            kikimr.ydb_client.query(f"DROP STREAMING QUERY `{name}`;")
+
     @pytest.mark.parametrize("local_topics", [True, False])
     @pytest.mark.parametrize(
         "predicate, pushed_fragments, expected",

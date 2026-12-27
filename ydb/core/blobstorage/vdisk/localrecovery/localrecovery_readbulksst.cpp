@@ -46,7 +46,7 @@ namespace NKikimr {
 
         void Finish(const TActorContext &ctx) {
             Y_VERIFY_S(Index == Addition.size(), VCtx->VDiskLogPrefix);
-            auto msg = std::make_unique<TEvBulkSstEssenceLoaded>(RecoveryLogRecLsn);
+            auto msg = NActors::MakeEventUnique<TEvBulkSstEssenceLoaded>(RecoveryLogRecLsn);
             msg->Essence.Replace(std::move(Addition));
             ctx.Send(Recipient, msg.release());
             TThis::Die(ctx);
@@ -166,8 +166,7 @@ namespace NKikimr {
         }
 
         void Finish(const TActorContext &ctx) {
-            auto msg = std::make_unique<TEvBulkSstEssenceLoaded>(std::move(Essence), RecoveryLogRecLsn);
-            ctx.Send(Recipient, msg.release());
+            ctx.Send(Recipient, NActors::NewEvent<TEvBulkSstEssenceLoaded>(std::move(Essence), RecoveryLogRecLsn));
             TThis::Die(ctx);
         }
 

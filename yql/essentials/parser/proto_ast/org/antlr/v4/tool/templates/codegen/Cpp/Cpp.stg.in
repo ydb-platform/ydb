@@ -384,6 +384,12 @@ private:
   const int64_t& LastConsumedTokenIndex;
 };
 
+} // namespace
+
+// MULTIPARSER_COMMON_END
+
+namespace {
+
 struct <parser.name; format = "cap">StaticData final {
   <parser.name; format = "cap">StaticData(std::vector\<std::string> ruleNames,
                         std::vector\<std::string> literalNames,
@@ -541,6 +547,7 @@ RuleReturnType <currentRule.escapedName>(<args; separator=",">);
 >>
 
 RuleFunction(currentRule, args, code, locals, ruleCtx, altLabelCtxs, namedActions, finallyAction, postamble, exceptions, elemId) ::= <<
+// MULTIPARSER_RULE_BEGIN <currentRule.name>
 <ruleCtx>
 <! TODO: untested !><altLabelCtxs: {l | <altLabelCtxs.(l)>}; separator = "\n">
 <parser.name>::RuleReturnType <parser.name>::<currentRule.escapedName>(<args; separator=",">) {
@@ -600,6 +607,7 @@ RuleFunction(currentRule, args, code, locals, ruleCtx, altLabelCtxs, namedAction
 
   return retval;
 }
+// MULTIPARSER_RULE_END <currentRule.name>
 >>
 
 LeftRecursiveRuleFunctionHeader(currentRule, args, code, locals, ruleCtx, altLabelCtxs, namedActions, finallyAction, postamble) ::= <<
@@ -610,6 +618,7 @@ LeftRecursiveRuleFunctionHeader(currentRule, args, code, locals, ruleCtx, altLab
 >>
 
 LeftRecursiveRuleFunction(currentRule, args, code, locals, ruleCtx, altLabelCtxs, namedActions, finallyAction, postamble) ::= <<
+// MULTIPARSER_RULE_BEGIN <currentRule.name>
 <ruleCtx>
 <altLabelCtxs: {l | <altLabelCtxs.(l)>}; separator="\n">
 
@@ -690,6 +699,7 @@ LeftRecursiveRuleFunction(currentRule, args, code, locals, ruleCtx, altLabelCtxs
   <endif>
   return retval;
 }
+// MULTIPARSER_RULE_END <currentRule.name>
 >>
 
 StructDeclHeader(struct, ctorAttrs, attrs, getters, dispatchMethods, interfaces, extensionMembers) ::= <<

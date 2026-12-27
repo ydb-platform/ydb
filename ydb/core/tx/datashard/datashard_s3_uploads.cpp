@@ -1,6 +1,8 @@
 #include "datashard_s3_uploads.h"
 #include "datashard_impl.h"
 
+#include <ydb/core/protos/datashard_backup.pb.h>
+
 namespace NKikimr {
 namespace NDataShard {
 
@@ -27,6 +29,17 @@ bool TS3UploadsManager::Load(NIceDb::TNiceDb& db) {
             upload.Status = rowset.GetValue<Schema::S3Uploads::Status>();
             if (rowset.HaveValue<Schema::S3Uploads::Error>()) {
                 upload.Error = rowset.GetValue<Schema::S3Uploads::Error>();
+            }
+            if (upload.Status == TS3Upload::EStatus::Complete
+                && rowset.HaveValue<Schema::S3Uploads::PendingDataDigest>())
+            {
+                NKikimrBackup::TDataDigestState::TPending pending;
+                // An older worker can replace the upload and leave this column intact
+                if (pending.ParseFromString(rowset.GetValue<Schema::S3Uploads::PendingDataDigest>())
+                    && pending.GetUploadId() == upload.Id)
+                {
+                    upload.DataDigest = std::move(*pending.MutableDigest());
+                }
             }
 
             if (!rowset.Next()) {
@@ -90,8 +103,13 @@ const TS3Upload& TS3UploadsManager::Store(NIceDb::TNiceDb& db, ui64 txId, const 
     return ChangeStatus(db, txId, TS3Upload::EStatus::UploadParts, Nothing(), {});
 }
 
-const TS3Upload& TS3UploadsManager::ChangeStatus(NIceDb::TNiceDb& db, ui64 txId, TS3Upload::EStatus status,
-        TMaybe<TString>&& error, TVector<TString>&& parts)
+const TS3Upload& TS3UploadsManager::ChangeStatus(
+    NIceDb::TNiceDb& db,
+    ui64 txId,
+    TS3Upload::EStatus status,
+    TMaybe<TString>&& error,
+    TVector<TString>&& parts,
+    TString&& pendingDataDigest)
 {
     using Schema = TDataShard::Schema;
 
@@ -107,12 +125,24 @@ const TS3Upload& TS3UploadsManager::ChangeStatus(NIceDb::TNiceDb& db, ui64 txId,
     upload.Error = std::move(error);
     upload.Parts = std::move(parts);
 
-    db.Table<Schema::S3Uploads>().Key(txId).Update<Schema::S3Uploads::Status>(upload.Status);
+    auto row = db.Table<Schema::S3Uploads>().Key(txId);
+    row.Update<Schema::S3Uploads::Status>(upload.Status);
 
     if (upload.Error) {
-        db.Table<Schema::S3Uploads>().Key(txId).Update<Schema::S3Uploads::Error>(*upload.Error);
+        row.Update<Schema::S3Uploads::Error>(*upload.Error);
     } else {
-        db.Table<Schema::S3Uploads>().Key(txId).UpdateToNull<Schema::S3Uploads::Error>();
+        row.UpdateToNull<Schema::S3Uploads::Error>();
+    }
+
+    if (status == TS3Upload::EStatus::Complete && !pendingDataDigest.empty()) {
+        NKikimrBackup::TDataDigestState::TPending pending;
+        pending.SetUploadId(upload.Id);
+        pending.SetDigest(std::move(pendingDataDigest));
+        row.Update<Schema::S3Uploads::PendingDataDigest>(pending.SerializeAsString());
+        upload.DataDigest = std::move(*pending.MutableDigest());
+    } else {
+        upload.DataDigest.clear();
+        row.UpdateToNull<Schema::S3Uploads::PendingDataDigest>();
     }
 
     for (ui32 partIndex = 0; partIndex < upload.Parts.size(); ++partIndex) {
@@ -125,6 +155,17 @@ const TS3Upload& TS3UploadsManager::ChangeStatus(NIceDb::TNiceDb& db, ui64 txId,
     }
 
     return upload;
+}
+
+void TS3UploadsManager::ClearDataDigest(NIceDb::TNiceDb& db, ui64 txId) {
+    using Schema = TDataShard::Schema;
+
+    if (const auto it = Uploads.find(txId); it != Uploads.end()) {
+        it->second.DataDigest.clear();
+        db.Table<Schema::S3Uploads>()
+            .Key(txId)
+            .UpdateToNull<Schema::S3Uploads::PendingDataDigest>();
+    }
 }
 
 }   // namespace NDataShard

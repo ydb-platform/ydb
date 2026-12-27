@@ -1,7 +1,9 @@
 #include "controller_impl.h"
 #include "target_cdc.h"
 
-#include <util/generic/hash_set.h>
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
+
+#include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -64,8 +66,9 @@ public:
             return true;
         }
 
+        const bool abandonSource = record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON;
         if (Replication->GetState() == TReplication::EState::Removing) {
-            if (record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON) {
+            if (abandonSource) {
                 NIceDb::TNiceDb db(txc.DB);
                 // An older controller may have admitted this FORCE as ordinary DROP.
                 for (auto* target : Replication->GetTargets()) {
@@ -83,6 +86,9 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         Self->DeferredAlters.erase(Replication->GetId());
+        EraseNodesIf(Self->TargetsWithDeferredSchemaReport, [rid = Replication->GetId()](const auto& key) {
+            return key.first == rid;
+        });
         for (auto it = Self->SchemaBarriers.begin(); it != Self->SchemaBarriers.end();) {
             if (it->first.first != Replication->GetId()) {
                 ++it;
@@ -93,7 +99,6 @@ public:
                 db.Table<Schema::SchemaBarrierWorkers>()
                     .Key(workerId.ReplicationId(), workerId.TargetId(), workerId.WorkerId()).Delete();
             }
-            Self->StopSchemaChangeTargetFlush(key);
             if (Self->SchemaChangeDstAlterers.contains(key)) {
                 AlterersToStop.push_back(key);
             }
@@ -102,6 +107,7 @@ public:
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
                     NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+                    NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(TString()),
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
             }
             it = Self->SchemaBarriers.erase(it);
@@ -113,15 +119,7 @@ public:
             NIceDb::TUpdate<Schema::Replications::DeferredAlter>(false)
         );
 
-        THashSet<ui64> cdcParents;
-        if (!record.GetCascade()) {
-            for (const auto* target : Replication->GetTargets()) {
-                if (const auto* child = TTargetCdc::Cast(target)) {
-                    cdcParents.insert(child->GetCdc().GetParentTargetId());
-                }
-            }
-        }
-
+        const bool cascade = record.GetCascade();
         for (ui64 tid = 0; tid < Replication->GetNextTargetId(); ++tid) {
             auto* target = Replication->FindTarget(tid);
             if (!target) {
@@ -132,55 +130,43 @@ public:
             db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
                 NIceDb::TUpdate<Schema::Targets::WorkerSetComplete>(false));
 
-            auto* child = TTargetCdc::Cast(target);
-            const bool initializingCdc = child && child->GetCdc().HasSourceStream() && !target->GetDstPathId();
-            const bool admittedBirth = initializingCdc && child->GetCdc().HasInitialCreateTxId();
-            const bool finishBirth = admittedBirth && !record.GetCascade();
-            const bool abandonSource = record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON;
-            const bool finishSourceCreate = initializingCdc && !admittedBirth && !abandonSource
-                && !target->GetStreamName().empty() && target->GetStreamState() == TReplication::EStreamState::Creating;
-            if (!finishSourceCreate && !(finishBirth && target->GetDstState() == TReplication::EDstState::Creating)) {
+            auto* child = TTargetCdcTopic::Cast(target);
+            const bool initializingCdc = child && child->PrepareDropDuringCreation(cascade, abandonSource, ctx);
+            if (!initializingCdc) {
                 target->Shutdown(ctx);
-            }
-
-            if (abandonSource || (initializingCdc && target->GetStreamName().empty())) {
-                target->SetStreamState(TReplication::EStreamState::Removed);
-            } else if (!finishSourceCreate) {
-                target->SetStreamState(TReplication::EStreamState::Removing);
+                target->SetStreamState(abandonSource ? TReplication::EStreamState::Removed : TReplication::EStreamState::Removing);
             }
             db.Table<Schema::SrcStreams>().Key(Replication->GetId(), tid).Update(
                 NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState())
             );
 
             if (initializingCdc) {
-                // Direct DROP reconciles any admitted CREATE before releasing the child.
-                // CASCADE removes the owned table, which fences later child creation.
-                target->SetDstState(finishBirth ? TReplication::EDstState::Creating : TReplication::EDstState::Done);
-            } else if (!record.GetCascade() && child) {
-                using TCdc = NKikimrReplicationController::TCdcTarget;
-                auto& state = child->GetCdc();
-                if (state.GetPhase() == TCdc::FINISHED) {
+                db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
+                    NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
+                continue;
+            }
+
+            if (child && !cascade) {
+                if (!child->PrepareDirectDrop()) {
                     continue;
                 }
-                if (state.GetPhase() == TCdc::PREPARED) {
-                    state.SetPhase(TCdc::FINISHED);
-                    target->SetDstState(TReplication::EDstState::Done);
-                } else {
-                    state.SetPhase(TCdc::STOPPING);
-                    target->SetDstState(TReplication::EDstState::Alter);
-                }
                 db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
-                    NIceDb::TUpdate<Schema::Targets::Cdc>(state.SerializeAsString()));
-            } else if (cdcParents.contains(tid) || (record.GetCascade() && child)) {
-                // Direct DROP keeps the parent read-only. CASCADE drops its CDC children with the parent.
+                    NIceDb::TUpdate<Schema::Targets::CdcState>(child->GetCdc().SerializeAsString()));
+            } else if (child) {
+                // CASCADE drops the feed with the parent table.
                 target->SetDstState(TReplication::EDstState::Done);
-            } else if (record.GetCascade()) {
-                target->SetDstState(TReplication::EDstState::Removing);
             } else if (target->GetKind() == TReplication::ETargetKind::Topic) {
-                target->SetDstState(TReplication::EDstState::Alter);
+                const bool removeTopic = cascade && !IsSwitchover(Replication->GetConfig());
+                target->SetDstState(removeTopic ? TReplication::EDstState::Removing : TReplication::EDstState::Alter);
+            } else if (cascade) {
+                target->SetDstState(TReplication::EDstState::Removing);
+            } else if (!Replication->GetCdcChildren(tid).empty()) {
+                // Direct DROP keeps the parent read-only.
+                target->SetDstState(TReplication::EDstState::Done);
             } else {
                 continue;
             }
+
             db.Table<Schema::Targets>().Key(Replication->GetId(), tid).Update(
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()));
         }
@@ -215,6 +201,7 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         db.Table<Schema::Replications>().Key(rid).Delete();
+        EraseSchemaSync(db, rid, Replication->GetSchemaSync());
 
         if (const auto& op = Replication->GetDropOp()) {
             auto ev = MakeHolder<TEvController::TEvDropReplicationResult>();

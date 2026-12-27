@@ -16,7 +16,6 @@
 namespace NKikimr::NKqp::NScanPrivate {
 
 struct TEvScanExchange {
-
     enum EEvents {
         EvSendData = EventSpaceBegin(TKikimrEvents::ES_KQP_SCAN_EXCHANGE),
         EvAckData,
@@ -34,7 +33,6 @@ struct TEvScanExchange {
     };
 
     class TEvFetcherFinished: public NActors::TEventLocal<TEvFetcherFinished, EvFetcherFinished> {
-    public:
     };
 
     class TEvSendData: public NActors::TEventLocal<TEvSendData, EvSendData> {

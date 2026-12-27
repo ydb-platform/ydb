@@ -1,28 +1,23 @@
 #include "schemaful_writer.h"
-#include "config.h"
 
 #include <yt/yt/client/table_client/logical_type.h>
 #include <yt/yt/client/table_client/name_table.h>
 
-#include <yt/yt/core/concurrency/async_stream.h>
-
 namespace NYT::NFormats {
 
 using namespace NComplexTypes;
-using namespace NConcurrency;
-using namespace NCrypto;
 using namespace NTableClient;
 using namespace NYson;
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TSchemafulWriter::TSchemafulWriter(
-    NConcurrency::IAsyncOutputStreamPtr stream,
-    NTableClient::TTableSchemaPtr schema,
-    const std::function<std::unique_ptr<IFlushableYsonConsumer>(IZeroCopyOutput*)>& consumerBuilder)
-    : Stream_(std::move(stream))
+TSchemafulEncoder::TSchemafulEncoder(
+    TBlobOutput* output,
+    TTableSchemaPtr schema,
+    std::unique_ptr<IFlushableYsonConsumer> consumer)
+    : Output_(output)
     , Schema_(std::move(schema))
-    , Consumer_(consumerBuilder(&Buffer_))
+    , Consumer_(std::move(consumer))
 {
     auto nameTable = TNameTable::FromSchema(*Schema_);
 
@@ -38,22 +33,22 @@ TSchemafulWriter::TSchemafulWriter(
     }
 }
 
-TFuture<void> TSchemafulWriter::Close()
+ssize_t TSchemafulEncoder::Write(TRange<TUnversionedRow> rows, ssize_t startIndex, i64 byteLimit)
 {
-    return Result_;
+    return EncodeRows(rows, startIndex, byteLimit, *Output_, [&] (TUnversionedRow row) {
+        ConsumeRow(row);
+    });
 }
 
-bool TSchemafulWriter::Write(TRange<TUnversionedRow> rows)
+void TSchemafulEncoder::Finish()
+{ }
+
+void TSchemafulEncoder::ConsumeRow(TUnversionedRow row)
 {
-    Buffer_.Clear();
-
-    int columnCount = Schema_->GetColumnCount();
-    for (auto row : rows) {
-        if (!row) {
-            Consumer_->OnEntity();
-            continue;
-        }
-
+    if (!row) {
+        Consumer_->OnEntity();
+    } else {
+        int columnCount = Schema_->GetColumnCount();
         YT_ASSERT(static_cast<int>(row.GetCount()) >= columnCount);
         Consumer_->OnBeginMap();
         for (int index = 0; index < columnCount; ++index) {
@@ -102,24 +97,9 @@ bool TSchemafulWriter::Write(TRange<TUnversionedRow> rows)
         }
         Consumer_->OnEndMap();
     }
-
     Consumer_->Flush();
-    auto buffer = Buffer_.Flush();
-    Result_ = Stream_->Write(buffer);
-    return Result_.IsSet() && Result_.GetOrCrash().IsOK();
-}
-
-TFuture<void> TSchemafulWriter::GetReadyEvent()
-{
-    return Result_;
-}
-
-std::optional<TRowsDigest> TSchemafulWriter::GetDigest() const
-{
-    return std::nullopt;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-
 
 } // namespace NYT::NFormats

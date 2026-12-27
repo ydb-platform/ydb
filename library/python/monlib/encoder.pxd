@@ -1,6 +1,7 @@
 from util.generic.string cimport TStringBuf, TString
 from util.generic.ptr cimport THolder
 from util.stream.output cimport IOutputStream
+from util.system.types cimport ui32
 
 from library.python.monlib.metric_consumer cimport IMetricConsumer
 
@@ -21,7 +22,8 @@ cdef extern from "util/system/file.h" nogil:
 
 cdef extern from "library/cpp/monlib/encode/encoder.h" namespace "NMonitoring" nogil:
     cdef cppclass IMetricEncoder:
-        void Close()
+        void Close() except +
+        void OnCommonStartTimeSeconds(ui32 startTimeSeconds) except +
 
     cdef cppclass ECompression:
         pass
@@ -30,14 +32,15 @@ cdef extern from "library/cpp/monlib/encode/encoder.h" namespace "NMonitoring" n
 
 
 cdef extern from "library/cpp/monlib/encode/unistat/unistat.h" namespace "NMonitoring" nogil:
-    cdef void DecodeUnistat(TStringBuf data, IMetricConsumer* c)
+    cdef void DecodeUnistat(TStringBuf data, IMetricConsumer* c) except +
+    cdef void DecodeUnistat(TStringBuf data, IMetricConsumer* c, TStringBuf metricNameLabel) except +
 
 
 cdef extern from "library/cpp/monlib/encode/json/json.h" namespace "NMonitoring" nogil:
     cdef IMetricEncoderPtr EncoderJson(IOutputStream* out, int indentation)
     cdef IMetricEncoderPtr BufferedEncoderJson(IOutputStream* out, int indentation)
 
-    cdef void DecodeJson(TStringBuf data, IMetricConsumer* c)
+    cdef void DecodeJson(TStringBuf data, IMetricConsumer* c) except +
 
 
 cdef extern from "library/cpp/monlib/encode/prometheus/prometheus.h" namespace "NMonitoring" nogil:
@@ -46,6 +49,9 @@ cdef extern from "library/cpp/monlib/encode/prometheus/prometheus.h" namespace "
 
 cdef extern from "library/cpp/monlib/encode/spack/spack_v1.h" namespace "NMonitoring" nogil:
     cdef IMetricEncoderPtr EncoderSpackV1(IOutputStream* out, ETimePrecision, ECompression)
+    cdef IMetricEncoderPtr EncoderSpackV12(IOutputStream* out, ETimePrecision, ECompression)
+    cdef IMetricEncoderPtr EncoderSpackV13(IOutputStream* out, ETimePrecision, ECompression)
+    cdef IMetricEncoderPtr EncoderSpackV14(IOutputStream* out, ETimePrecision, ECompression)
 
     cdef void DecodeSpackV1(IInputStream* input, IMetricConsumer* c) except +
     cdef cppclass ETimePrecision:
@@ -78,7 +84,8 @@ cdef class Encoder:
     cdef _make_stream(self, py_stream)
 
     @staticmethod
-    cdef Encoder create_spack(object stream, ETimePrecision timePrecision, ECompression compression)
+    cdef Encoder create_spack(object stream, ETimePrecision timePrecision, ECompression compression,
+                              object spack_version=*)
     @staticmethod
     cdef Encoder create_json(object stream, int indent)
     @staticmethod

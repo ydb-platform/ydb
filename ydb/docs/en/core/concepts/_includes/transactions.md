@@ -93,7 +93,7 @@ In this mode, {{ ydb-short-name }} determines based on the query whether to exec
 #### Behavior for different types of statements
 
 - **[Data Definition Language](https://en.wikipedia.org/wiki/Data_definition_language) (DDL) statements**
-  DDL statements (such as [`CREATE TABLE`](../../yql/reference/syntax/create_table/index.md), [`DROP TABLE`](../../yql/reference/syntax/drop_table.md), etc.) are executed outside a transaction. A query can consist only of DDL statements. If an error occurs, changes made by previous statements in the query are not rolled back.
+  DDL statements (such as [`CREATE TABLE`](../../yql/reference/syntax/create_table/index.md), [`DROP TABLE`](../../yql/reference/syntax/drop_table.md), etc.) are executed outside a transaction. A query can consist only of DDL statements. If an error occurs after execution has started, changes from statements that already ran persist. If the script is rejected before execution starts, the schema remains unchanged. For an example of a table name conflict, see [Running a DDL script from a file](../../reference/ydb-cli/sql.md#schema-scripts).
 
 - **[Data Manipulation Language](https://en.wikipedia.org/wiki/Data_manipulation_language) (DML) statements**
   DML statements (such as [`UPSERT`](../../yql/reference/syntax/upsert_into.md), [`SELECT`](../../yql/reference/syntax/select/index.md), [`UPDATE`](../../yql/reference/syntax/update.md), etc.) are wrapped in a transaction with *Serializable* mode. A query can consist only of DML statements. On successful execution, changes are committed, and if an error occurs, they are rolled back.
@@ -105,7 +105,7 @@ In this mode, {{ ydb-short-name }} determines based on the query whether to exec
 
 | Statement type | Implicit transaction handling                      | Support for multiple statements | Rollback on error      |
 |----------------|---------------------------------------------------|---------------------------------|-----------------------|
-| DDL            | Outside a transaction                             | Yes (DDL only)                  | No                    |
+| DDL            | Outside a transaction                             | Yes (DDL only)                  | Statements that already ran are not rolled back |
 | DML            | Automatic transaction (Serializable)              | Yes (DML only)                  | Yes                   |
 | Batch modification statements | Outside a transaction             | No                              | No                    |
 

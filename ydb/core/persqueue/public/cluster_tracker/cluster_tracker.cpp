@@ -189,6 +189,7 @@ private:
 
     void SendDml(const TString& query, TMaybe<TString> fromAccount = {}) {
         auto req = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+        req->Record.MutableRequest()->SetIsInternalCall(true);
         req->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         req->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
         req->Record.MutableRequest()->SetKeepSession(false);
@@ -389,14 +390,14 @@ private:
     }
 
     void FinishClustersList(TIntrusivePtr<TClustersList> clustersList) {
-        AFL_ENSURE(clustersList);
-        AFL_ENSURE(clustersList->Clusters.size());
+        YDB_LOG_ENSURE(clustersList);
+        YDB_LOG_ENSURE(clustersList->Clusters.size());
         AccountPageFrom.clear();
         clustersList->Version = clustersList->ClusterVersion + clustersList->BalancerVersion + clustersList->SumAccountVersions();
         clustersList->BuildVisibleClusters();
         ClustersList = std::move(clustersList);
         ClustersListUpdateTimestamp = Ctx().Now();
-        AFL_ENSURE(ClustersListUpdateTimestamp && *ClustersListUpdateTimestamp);
+        YDB_LOG_ENSURE(ClustersListUpdateTimestamp && *ClustersListUpdateTimestamp);
 
         BroadcastClustersUpdate();
         ReplyAllGetClustersListRequests();
@@ -498,8 +499,10 @@ private:
             account.Write = parseNames(parser.ColumnParser("writeClusters").GetOptionalUtf8().value_or(""));
             account.Version = parser.ColumnParser("version").GetOptionalInt64().value_or(0);
             if (hasWriteWeights) {
-                account.WriteWeights = ParseClusterWeightsCsv(
+                auto [writeWeights, clusterClientWriteOverrides] = ParseClusterWeightsCsv(
                     parser.ColumnParser("writeWeights").GetOptionalUtf8().value_or(""));
+                account.WriteWeights = std::move(writeWeights);
+                account.ClusterClientWriteOverrides = std::move(clusterClientWriteOverrides);
             }
         }
 

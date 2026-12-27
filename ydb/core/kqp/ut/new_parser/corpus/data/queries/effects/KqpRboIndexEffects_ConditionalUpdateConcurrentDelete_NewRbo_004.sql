@@ -1,0 +1,1 @@
+SELECT * FROM `/Root/T` ORDER BY pk;

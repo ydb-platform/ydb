@@ -9,10 +9,12 @@ RECURSE(
 
 RECURSE_FOR_TESTS(
     mem_alloc
+    parser_ut
     plans
     restarts
     s3
     streaming
     yds
     streaming_common
+    wasm_services
 )

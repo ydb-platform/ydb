@@ -635,9 +635,6 @@
 <rect x='419' y='21' width='44' height='9' stroke-width='0' opacity='0.5' fill='var(--stage-main, #F2F2F2)'/>
 <text font-family='Verdana' font-size='8px' fill='var(--text-summary, #262626)' x='419' y='29'>512.00KB</text>
 </g>
-<g><title>Max MEM 512.00KB</title>
-<path d='M1273,31c0,0,0,-13,0,-13c0,0,0,13,0,13z' stroke-width='1' stroke='var(--mem-medium, #7E4E5B)' fill='var(--mem-medium, #7E4E5B)' />
-</g>
 <g><title>CPU Usage 100%, 3ms</title>
 <use href='#icon_cpu' transform='translate(401 34) scale(0.6 0.6)' fill='var(--cpu-medium, #A36D7B)'/>
   <rect x='419' y='34' width='180' height='14' stroke-width='0' fill='var(--cpu-light, #B78C98)'/>  <polygon points='419,34 509,34 599,34 599,48 419,48' stroke='none' fill='var(--cpu-medium, #A36D7B)'/>
@@ -786,9 +783,6 @@
 <rect x='419' y='21' width='44' height='9' stroke-width='0' opacity='0.5' fill='var(--stage-main, #F2F2F2)'/>
 <text font-family='Verdana' font-size='8px' fill='var(--text-summary, #262626)' x='419' y='29'>512.00KB</text>
 </g>
-<g><title>Max MEM 512.00KB</title>
-<path d='M1272,31c0,0,0,-13,0,-13c0,0,0,0,1,0c0,0,0,13,0,13z' stroke-width='1' stroke='var(--mem-medium, #7E4E5B)' fill='var(--mem-medium, #7E4E5B)' />
-</g>
 <g><title>CPU Usage 0%, 4ms</title>
 <use href='#icon_cpu' transform='translate(401 34) scale(0.6 0.6)' fill='var(--cpu-medium, #A36D7B)'/>
   <rect x='419' y='34' width='1' height='14' stroke-width='0' fill='var(--cpu-light, #B78C98)'/>  <polygon points='419,34 419,34 420,34 420,48 419,48' stroke='none' fill='var(--cpu-medium, #A36D7B)'/>
@@ -879,7 +873,7 @@
 <rect x='419' y='21' width='44' height='9' stroke-width='0' opacity='0.5' fill='var(--stage-main, #F2F2F2)'/>
 <text font-family='Verdana' font-size='8px' fill='var(--text-summary, #262626)' x='419' y='29'>230.50MB</text>
 </g>
-<g><title>Max MEM 230.50MB</title>
+<g><title>Max MEM 230.00MB</title>
 <path d='M665,31c0,0,0,-13,0,-13c202,0,404,0,607,0c0,0,0,13,0,13z' stroke-width='1' stroke='var(--mem-medium, #7E4E5B)' fill='var(--mem-medium, #7E4E5B)' />
 </g>
 <g><title>CPU Usage 99%, 1.70s</title>
@@ -998,7 +992,7 @@
 <rect x='419' y='21' width='39' height='9' stroke-width='0' opacity='0.5' fill='var(--stage-main, #F2F2F2)'/>
 <text font-family='Verdana' font-size='8px' fill='var(--text-summary, #262626)' x='419' y='29'>30.50MB</text>
 </g>
-<g><title>Max MEM 30.50MB</title>
+<g><title>Max MEM 30.00MB</title>
 <path d='M1273,31c0,0,0,-13,0,-13c0,0,0,13,0,13z' stroke-width='1' stroke='var(--mem-medium, #7E4E5B)' fill='var(--mem-medium, #7E4E5B)' />
 </g>
 <g><title>CPU Usage 100%, 1ms</title>

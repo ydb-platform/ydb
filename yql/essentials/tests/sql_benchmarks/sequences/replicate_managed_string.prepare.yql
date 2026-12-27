@@ -1,0 +1,5 @@
+SELECT
+    CAST(index AS String) || EvaluateExpr(Unwrap(ListConcat(ListReplicate('s', 70u)))) AS payload
+FROM
+    Input
+;

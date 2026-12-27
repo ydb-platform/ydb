@@ -22,8 +22,8 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
         UNIT_ASSERT(sequencer->GetUsedIUs(root->PlanProps) == TUnorderedIUs{source});
         NTests::AssertIdInvariants(*root, root->PlanProps);
 
-        UNIT_ASSERT(!CanDuplicateOperator(*sequencer));
-        UNIT_ASSERT(!CanDuplicateSubtree(*map, root->PlanProps.Subplans));
+        UNIT_ASSERT(!CanDuplicateOperator(*sequencer, f.RboCtx.UdfDeterminism));
+        UNIT_ASSERT(!CanDuplicateSubtree(*map, root->PlanProps.Subplans, f.RboCtx.UdfDeterminism));
         TSubstitutions copyRenames;
         UNIT_ASSERT(!map->Copy(root->PlanProps.InfoUnitRegistry, copyRenames));
         TPushMapElementsThroughInputRule push;
@@ -43,6 +43,25 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
         UNIT_ASSERT_VALUES_EQUAL(sequencer->GetInputColumns().Items()[0].first, replacement);
         UNIT_ASSERT_VALUES_EQUAL(sequencer->GetInputColumns().Items()[0].second, "value");
         UNIT_ASSERT_VALUES_EQUAL(sequencer->GetGeneratedColumns().Items()[0].first, generated);
+    }
+
+    Y_UNIT_TEST(SequencerForwardsReboundInputColumns) {
+        TIdTestContext f;
+        const auto source = f.Id("input"), replacement = f.Id("replacement"), generated = f.Id("id");
+        auto read = f.Read({source});
+        auto sequencer = MakeIntrusive<TOpSequencer>(read, f.Pos, read->TableCallable,
+            TOrderedIUs<TString>{{source, "value"}}, TOrderedIUs<TString>{{generated, "id"}});
+        auto root = f.Root(sequencer, {{generated, "id"}, {source, "payload"}});
+
+        RebindConsumers(*read, {{source, replacement}}, root->PlanProps.Subplans);
+        sequencer->SetInput(f.Read({replacement}));
+
+        UNIT_ASSERT(sequencer->GetOutputIUs() == (TUnorderedIUs{replacement, generated}));
+        UNIT_ASSERT_VALUES_EQUAL(sequencer->GetInputColumns().Items()[0].second, "value");
+        UNIT_ASSERT_VALUES_EQUAL(root->GetColumns().Items()[0].first, generated);
+        UNIT_ASSERT_VALUES_EQUAL(root->GetColumns().Items()[1].first, replacement);
+        UNIT_ASSERT_VALUES_EQUAL(root->GetColumns().Items()[1].second, "payload");
+        NTests::AssertIdInvariants(*root, root->PlanProps);
     }
 
     Y_UNIT_TEST(CopiesEffectBindingsWithoutChangingStorageNames) {

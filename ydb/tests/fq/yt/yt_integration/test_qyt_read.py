@@ -128,14 +128,12 @@ def test_read_queue_via_federated_sql(
 
         # --- 5. Create EDS in YDB pointing to YT (no PATH_PREFIX) ---
         logger.info(f"STEP 5: Creating EDS `{eds_name}` in YDB...")
-        # Use the RPC proxy address (host:port). The HTTP proxy URL (http://host:PORT)
-        # would cause discovery to return internal Docker RPC addresses (unreachable from host).
-        # Setting LOCATION = 'host:port' lets CreateYtClient use ProxyAddresses
-        # directly (bypassing HTTP discovery).
+        # QYT connects directly to the RPC proxy. The native table provider uses HTTP.
+        location = yt.rpc_proxy_address if kikimr.qyt_enabled else yt.proxy_url
         kikimr.ydb_client.query(f"""
             CREATE EXTERNAL DATA SOURCE `{eds_name}` WITH (
                 SOURCE_TYPE = 'YT',
-                LOCATION = '{yt.rpc_proxy_address}',
+                LOCATION = '{location}',
                 AUTH_METHOD = 'NONE'
             );
         """)
@@ -147,7 +145,7 @@ def test_read_queue_via_federated_sql(
         # No LIMIT: completion must come from MessageStream snapshot bounds.
         if not kikimr.qyt_enabled:
             # With QYT disabled, the native table provider rejects queue-specific settings.
-            with pytest.raises(ydb.issues.GenericError, match=r'Unknown setting.*consumer'):
+            with pytest.raises(ydb.issues.GenericError, match=r'Setting consumer is not accepted here'):
                 kikimr.ydb_client.query(f"""
                     SELECT * FROM `{eds_name}`.`{queue_path}`
                     WITH (CONSUMER='{consumer_path}')

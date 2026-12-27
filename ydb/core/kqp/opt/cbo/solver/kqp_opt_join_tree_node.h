@@ -7,6 +7,9 @@ const TString& ToString(NKikimr::NKqp::EJoinAlgoType);
 
 namespace NKikimr::NKqp {
 
+bool HaveSameKeyType(const TRelOptimizerNode& left, const TJoinColumn& lhs,
+                     const TRelOptimizerNode& right, const TJoinColumn& rhs);
+
 /**
  * Internal Join nodes are used inside the CBO. They don't own join condition data structures
  * and therefore avoid copying them during generation of candidate plans.

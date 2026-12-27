@@ -26,7 +26,9 @@ THandle* Execute(TFunction&& function) noexcept {
             result->Output = function(*result);
             result->Exception = false;
         } catch (...) {
-            result->Error = CurrentExceptionMessage();
+            if (result->Error.empty()) {
+                result->Error = CurrentExceptionMessage();
+            }
         }
         return result.Release();
     } catch (...) {

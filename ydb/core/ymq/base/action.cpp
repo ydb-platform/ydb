@@ -131,12 +131,12 @@ bool IsPrivateAction(EAction action) {
     return GetProps(action).Flags & PRIVATE;
 }
 
-bool IsProxyAction(EAction action) {
+bool IsActionWithExistingQueue(EAction action) {
 #define ACTION_CASE(a) case EAction::a: \
     return true;
 
     switch (action) {
-        ENUMERATE_PROXY_ACTIONS(ACTION_CASE)
+        ENUMERATE_ACTIONS_WITH_EXISTING_QUEUE(ACTION_CASE)
     default:
         return false;
     }

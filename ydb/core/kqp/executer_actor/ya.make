@@ -10,6 +10,7 @@ SRCS(
     kqp_partitioned_executer.cpp
     kqp_planner.cpp
     kqp_planner_strategy.cpp
+    kqp_publish_checksum_executer.cpp
     kqp_scan_executer.cpp
     kqp_scheme_executer.cpp
     kqp_streaming_helper.cpp
@@ -19,6 +20,7 @@ SRCS(
     kqp_unsafe_truncate_executer.cpp
     max_tasks_graph.cpp
     shard_key_ranges.cpp
+    vector_execution/kqp_vector_executer.cpp
 )
 
 PEERDIR(
@@ -39,6 +41,7 @@ PEERDIR(
     ydb/core/kqp/gateway/local_rpc
     ydb/core/kqp/predictor
     ydb/core/kqp/query_compiler
+    ydb/core/kqp/query_plan
     ydb/core/kqp/rm_service
     ydb/core/kqp/runtime/scheduler
     ydb/core/kqp/topics
@@ -46,7 +49,9 @@ PEERDIR(
     ydb/core/protos
     ydb/core/scheme/mkql
     ydb/core/sys_view/common
+    ydb/core/tx/columnshard/common
     ydb/core/tx/long_tx_service/public
+    ydb/core/tx/replication/checksum
     ydb/core/ydb_convert
     ydb/library/actors/core
     ydb/library/json_index

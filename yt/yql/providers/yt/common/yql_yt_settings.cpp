@@ -83,6 +83,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, TmpFolder).IgnoreInFullReplay();
     REGISTER_SETTING(*this, TablesTmpFolder).IgnoreInFullReplay();
     REGISTER_SETTING(*this, TempTablesTtl).IgnoreInFullReplay();
+    REGISTER_SETTING(*this, _DefaultTempTablesTtl).IgnoreInFullReplay();
     REGISTER_SETTING(*this, KeepTempTables)
         .ValueSetter([](TYtSettings& settings, const TString& cluster, bool value) {
             Y_UNUSED(cluster);
@@ -123,6 +124,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, QueryCacheIgnoreTableRevision);
     REGISTER_SETTING(*this, QueryCacheSalt);
     REGISTER_SETTING(*this, QueryCacheTtl);
+    REGISTER_SETTING(*this, _DefaultQueryCacheTtl);
     REGISTER_SETTING(*this, QueryCacheUseForCalc);
     REGISTER_SETTING(*this, QueryCacheUseExpirationTimeout);
     REGISTER_SETTING(*this, QueryCacheReportProgress);
@@ -252,6 +254,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, UseDefaultTentativePoolTrees);
     REGISTER_SETTING(*this, IntermediateAccount).NonEmpty().IgnoreInFullReplay();
     REGISTER_SETTING(*this, IntermediateReplicationFactor).Lower(1).Upper(10);
+    REGISTER_SETTING(*this, _IntermediateOutputRecalculation);
     REGISTER_SETTING(*this, PublishedReplicationFactor).Lower(1).Upper(10);
     REGISTER_SETTING(*this, TemporaryReplicationFactor).Lower(1).Upper(10);
     REGISTER_SETTING(*this, AutoMerge).Enum({"relaxed", "economy", "disabled"})
@@ -379,6 +382,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, BypassMergeWithInputSettings);
     REGISTER_SETTING(*this, BypassIdentityMapWithSysColumns);
     REGISTER_SETTING(*this, DisableOptimizers);
+    REGISTER_SETTING(*this, EnableHasItemsOverRead);
     REGISTER_SETTING(*this, MaxInputTables).Lower(2).Upper(3000); // 3000 - default max limit on YT clusters
     REGISTER_SETTING(*this, MaxOutputTables).Lower(1).Upper(100); // https://ml.yandex-team.ru/thread/yt/166633186212752141/
     REGISTER_SETTING(*this, MaxInputTablesForSortedMerge).Lower(2).Upper(1000); // https://st.yandex-team.ru/YTADMINREQ-16742
@@ -507,6 +511,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, QueryCacheChunkLimit);
     REGISTER_SETTING(*this, IgnoreTypeV3);
     REGISTER_SETTING(*this, HybridDqExecution);
+    REGISTER_SETTING(*this, EnableHybridSortWithAuxColumns);
     REGISTER_SETTING(*this, HybridDqDataSizeLimitForOrdered);
     REGISTER_SETTING(*this, HybridDqDataSizeLimitForUnordered);
     REGISTER_SETTING(*this, HybridDqExecutionFallback);
@@ -539,6 +544,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, NetworkProject).IgnoreInFullReplay();
     REGISTER_SETTING(*this, StaticNetworkProject).IgnoreInFullReplay();
     REGISTER_SETTING(*this, FileCacheTtl).IgnoreInFullReplay();
+    REGISTER_SETTING(*this, _DefaultFileCacheTtl).IgnoreInFullReplay();
     REGISTER_SETTING(*this, _EnableFileCacheLock);
     REGISTER_SETTING(*this, _ImpersonationUser);
     REGISTER_SETTING(*this, InferSchemaMode).Parser([](const TString& v) { return FromString<EInferSchemaMode>(v); });
@@ -558,9 +564,11 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, EnforceJobUtc);
     REGISTER_SETTING(*this, _EnforceRegexpProbabilityFail);
     REGISTER_SETTING(*this, UseRPCReaderInDQ);
+    REGISTER_SETTING(*this, UseRPCWriterInDQ);
     REGISTER_SETTING(*this, PassOptLLVMToDqCodecs);
     REGISTER_SETTING(*this, DQRPCReaderInflight).Lower(1);
     REGISTER_SETTING(*this, DQRPCReaderTimeout);
+    REGISTER_SETTING(*this, DQRPCWriterTimeout);
     REGISTER_SETTING(*this, BlockReaderSupportedTypes);
     REGISTER_SETTING(*this, BlockReaderSupportedDataTypes)
         .Parser([](const TString& v) {
@@ -664,7 +672,7 @@ TYtConfiguration::TYtConfiguration(TTypeAnnotationContext& typeCtx, const TQCont
     REGISTER_SETTING(*this, _SecureTmpAttributes).Parser([](const TString& v) { return NYT::NodeFromYsonString(v, ::NYson::EYsonType::Node); });
     REGISTER_SETTING(*this, TmpSecurity).Parser([](const TString& v) { return FromString<ETmpSecurityMode>(v); });
     REGISTER_SETTING(*this, _ParseExpressionColumns);
-    REGISTER_SETTING(*this, _SecureTmpTokenUsersAccessPeriod);
+    REGISTER_SETTING(*this, _SecureTmpAccessPeriod);
     REGISTER_SETTING(*this, _FixEndlessLoopInDropIfExists);
     REGISTER_SETTING(*this, _ForbidReservedColumns);
     REGISTER_SETTING(*this, _ReplaceEmptyOpWithTouch);
@@ -688,6 +696,54 @@ TString GetUserTablesTmpFolder(const TYtSettings& settings, const TString& clust
     return settings.TablesTmpFolder.Get(cluster).GetOrElse(settings.TmpFolder.Get(cluster).GetOrElse({}));
 }
 
+namespace {
+
+bool UsesTmpRoot(TStringBuf folder) {
+    TStringBuf path(folder);
+    path.SkipPrefix("//");
+    return folder.empty() || path == "tmp" || path.StartsWith("tmp/");
+}
+
+TDuration CapExpirationTimeout(TDuration ttl, TDuration limit) {
+    return ttl && limit ? Min(ttl, limit) : Max(ttl, limit);
+}
+
+} // namespace
+
+TDuration GetTempTablesTtl(const TYtSettings& settings, const TString& cluster) {
+    const auto ttl = settings.TempTablesTtl.Get().GetOrElse(DEFAULT_TEMP_TABLES_TTL);
+    if (const auto& limit = settings._DefaultTempTablesTtl.Get(); limit && UsesTmpRoot(GetUserTablesTmpFolder(settings, cluster))) {
+        return CapExpirationTimeout(ttl, *limit);
+    }
+    return ttl;
+}
+
+TDuration GetQueryCacheTtl(const TYtSettings& settings, const TString& cluster) {
+    const auto ttl = settings.QueryCacheTtl.Get().GetOrElse(DEFAULT_QUERY_CACHE_TTL);
+    // Both query cache TTL settings treat zero as immediate expiration.
+    if (const auto& limit = settings._DefaultQueryCacheTtl.Get(); limit && UsesTmpRoot(GetUserTablesTmpFolder(settings, cluster))) {
+        return Min(ttl, *limit);
+    }
+    return ttl;
+}
+
+TDuration GetFileCacheTtl(const TYtSettings& settings, TStringBuf fileStorage) {
+    const auto ttl = settings.FileCacheTtl.Get().GetOrElse(DEFAULT_FILE_CACHE_TTL);
+    if (const auto& limit = settings._DefaultFileCacheTtl.Get(); limit && UsesTmpRoot(fileStorage)) {
+        return CapExpirationTimeout(ttl, *limit);
+    }
+    return ttl;
+}
+
+TString GetSecureTmpOwner(const TYqlOperationOptions& operationOptions) {
+    if (operationOptions.AgentOwner) {
+        return *operationOptions.AgentOwner;
+    }
+
+    YQL_ENSURE(operationOptions.AuthenticatedUser);
+    return *operationOptions.AuthenticatedUser;
+}
+
 TString GetTablesTmpFolder(const TYtSettings& settings, const TString& cluster, const TSecureTmpStatePtr& useSecureTmp, const TYqlOperationOptions& operationOptions) {
     YQL_ENSURE(useSecureTmp);
 
@@ -700,8 +756,7 @@ TString GetTablesTmpFolder(const TYtSettings& settings, const TString& cluster, 
     if (operationOptions.ProjectSlug) {
         return TStringBuilder() << *secureTmpRoot << "/project/" << *operationOptions.ProjectSlug;
     } else {
-        YQL_ENSURE(operationOptions.AuthenticatedUser);
-        return TStringBuilder() << *secureTmpRoot << "/personal/" << *operationOptions.AuthenticatedUser;
+        return TStringBuilder() << *secureTmpRoot << "/personal/" << GetSecureTmpOwner(operationOptions);
     }
 }
 

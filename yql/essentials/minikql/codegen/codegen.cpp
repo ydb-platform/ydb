@@ -12,6 +12,7 @@ Y_PRAGMA_DIAGNOSTIC_POP
 #include <util/generic/yexception.h>
 #include <util/generic/strbuf.h>
 #include <util/generic/string.h>
+#include <util/generic/vector.h>
 #include <util/stream/format.h>
 #include <util/system/defaults.h>
 #include <util/system/platform.h>
@@ -331,7 +332,25 @@ public:
 #endif
     }
 
+    void AddUnwindFrameCallback(TUnwindFrameCallback callback, void* context) override {
+        Y_ENSURE(!TotalObjectSize_, "Add unwind frame callbacks before compilation");
+        Y_ENSURE(callback, "Unwind frame callback must not be null");
+#if defined(_linux_) && defined(_x86_64_)
+        Y_ENSURE(EffectiveTarget_ == ETarget::Linux, "Unwind frame callbacks require a Linux amd64 target");
+#else
+        Y_ENSURE(false, "Unwind frame callbacks are only supported on Linux amd64");
+#endif
+        UnwindFrameCallbacks_.emplace_back(callback, context);
+    }
+
     ~TCodegen() override {
+        if (!UnwindFrameCallbacks_.empty()) {
+            for (size_t index = 0; index < RegisteredUnwindSections_; ++index) {
+                for (const auto& [callback, context] : UnwindFrameCallbacks_) {
+                    callback(context, UnwindSections_[index], false);
+                }
+            }
+        }
 #ifdef __linux__
         if (PerfListener_) {
             Engine_->UnregisterJITEventListener(PerfListener_);
@@ -511,6 +530,15 @@ public:
         if (Engine_->hasError()) {
             ythrow yexception() << "LLVM JIT finalization error: " << Engine_->getErrorMessage();
         }
+        if (!UnwindFrameCallbacks_.empty()) {
+            // Loaded-object notifications precede relocation. Register only finalized sections.
+            while (RegisteredUnwindSections_ < UnwindSections_.size()) {
+                for (const auto& [callback, context] : UnwindFrameCallbacks_) {
+                    callback(context, UnwindSections_[RegisteredUnwindSections_], true);
+                }
+                ++RegisteredUnwindSections_;
+            }
+        }
         if (compileStats) {
             compileStats->FinalizeTime = (Now() - finalizeStart).MilliSeconds();
         }
@@ -682,6 +710,19 @@ public:
                 CodeSections_.emplace_back(section, loi.getSectionLoadAddress(section));
             }
         }
+#if defined(_linux_) && defined(_x86_64_)
+        if (!UnwindFrameCallbacks_.empty()) {
+            for (const auto& section : obj.sections()) {
+                auto name = section.getName();
+                Y_ENSURE(name, "Cannot read JIT section name: " << llvm::toString(name.takeError()));
+                if (*name == ".eh_frame" && section.getSize()) {
+                    const auto address = loi.getSectionLoadAddress(section);
+                    Y_ENSURE(address, "JIT unwind section has no load address");
+                    UnwindSections_.push_back(reinterpret_cast<const void*>(address));
+                }
+            }
+        }
+#endif
     }
 
 private:
@@ -724,6 +765,9 @@ private:
     llvm::JITEventListener* PerfListener_ = nullptr;
 #endif
     std::unique_ptr<llvm::ExecutionEngine> Engine_;
+    TVector<std::pair<TUnwindFrameCallback, void*>> UnwindFrameCallbacks_;
+    TVector<const void*> UnwindSections_;
+    size_t RegisteredUnwindSections_ = 0;
     std::vector<std::pair<llvm::object::SectionRef, ui64>> CodeSections_;
     ui64 TotalObjectSize_ = 0;
     std::vector<std::pair<ui64, llvm::Function*>> SortedFuncs_;

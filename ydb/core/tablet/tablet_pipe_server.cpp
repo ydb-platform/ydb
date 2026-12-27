@@ -196,9 +196,9 @@ namespace NTabletPipe {
 
         void Reset(const TActorContext& ctx) {
             if (Connected) {
-                ctx.Send(RecipientId, new TEvTabletPipe::TEvServerDisconnected(TabletId, ClientId, ctx.SelfID));
+                ctx.Send(RecipientId, NActors::NewEvent<TEvTabletPipe::TEvServerDisconnected>(TabletId, ClientId, ctx.SelfID));
             }
-            ctx.Send(OwnerId, new TEvTabletPipe::TEvServerDestroyed(TabletId, ClientId, ctx.SelfID));
+            ctx.Send(OwnerId, NActors::NewEvent<TEvTabletPipe::TEvServerDestroyed>(TabletId, ClientId, ctx.SelfID));
             UnsubscribeAndDie(ctx);
         }
 
@@ -212,7 +212,7 @@ namespace NTabletPipe {
             Y_ABORT_UNLESS(RecipientId);
             if (InterconnectSession) {
                 NeedUnsubscribe = true;
-                ctx.Send(InterconnectSession, new TEvents::TEvSubscribe(), IEventHandle::FlagTrackDelivery);
+                ctx.Send(InterconnectSession, NActors::NewEvent<TEvents::TEvSubscribe>(), IEventHandle::FlagTrackDelivery);
                 Become(&TThis::StateWaitingSubscribe);
             } else {
                 OnConnected(ctx);
@@ -225,7 +225,7 @@ namespace NTabletPipe {
                 new TEvTabletPipe::TEvConnectResult(NKikimrProto::OK, TabletId, ClientId, ctx.SelfID,
                     Leader, Generation, std::move(VersionInfo)),
                 IEventHandle::FlagTrackDelivery, ConnectCookie);
-            ctx.Send(RecipientId, new TEvTabletPipe::TEvServerConnected(TabletId, ClientId, ctx.SelfID, InterconnectSession));
+            ctx.Send(RecipientId, NActors::NewEvent<TEvTabletPipe::TEvServerConnected>(TabletId, ClientId, ctx.SelfID, InterconnectSession));
             Connected = true;
         }
 
@@ -254,7 +254,7 @@ namespace NTabletPipe {
 
         void UnsubscribeAndDie(const TActorContext& ctx) {
             if (NeedUnsubscribe)
-                ctx.Send(InterconnectSession, new TEvents::TEvUnsubscribe());
+                ctx.Send(InterconnectSession, NActors::NewEvent<TEvents::TEvUnsubscribe>());
 
             Die(ctx);
         }
@@ -323,7 +323,7 @@ namespace NTabletPipe {
             YDB_LOG_DEBUG("Stopping pipe server",
                 {"tabletId", TabletId});
             for (const auto& serverId : ServerIds) {
-                owner.Send(serverId, new TEvTabletPipe::TEvShutdown);
+                owner.Send(serverId, NActors::NewEvent<TEvTabletPipe::TEvShutdown>());
             }
             ActivatePending.clear();
             Stopped = true;
@@ -399,7 +399,7 @@ namespace NTabletPipe {
     void ActivateServer(ui64 tabletId, TActorId serverId, TActorIdentity owner, TActorId recipientId,
             bool leader, ui64 generation, const TString& versionInfo)
     {
-        owner.Send(serverId, new TEvTabletPipe::TEvActivate(tabletId, owner, recipientId, leader, generation, versionInfo));
+        owner.Send(serverId, NActors::NewEvent<TEvTabletPipe::TEvActivate>(tabletId, owner, recipientId, leader, generation, versionInfo));
     }
 
     void CloseServer(TActorIdentity owner, TActorId serverId) {

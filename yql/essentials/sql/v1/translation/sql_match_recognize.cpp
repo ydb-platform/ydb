@@ -201,38 +201,35 @@ TNodePtr TSqlMatchRecognizeClause::ParseAfterMatchSkipTo(TPosition pos, const TR
             case TRule_row_pattern_skip_to::kAltRowPatternSkipTo3: {
                 const auto& skipTo = node->GetAlt_row_pattern_skip_to3();
                 skipToPos = GetPos(skipTo.GetToken1());
-                const auto& identifier = skipTo.GetRule_row_pattern_skip_to_variable_name4().GetRule_row_pattern_variable_name1().GetRule_identifier1();
-                auto var = identifier.GetToken1().GetValue();
-                varPos = GetPos(identifier.GetToken1());
-                if (!PatternVarNames_.contains(var)) {
+                auto var = IdEx(skipTo.GetRule_row_pattern_skip_to_variable_name4().GetRule_row_pattern_variable_name1().GetRule_id1(), *this);
+                varPos = var.Pos;
+                if (!PatternVarNames_.contains(var.Name)) {
                     Ctx_.Error(varPos) << "Unknown pattern variable in AFTER MATCH SKIP TO FIRST";
                     return {};
                 }
-                return NYql::NMatchRecognize::TAfterMatchSkipTo{.To = NYql::NMatchRecognize::EAfterMatchSkipTo::ToFirst, .Var = std::move(var)};
+                return NYql::NMatchRecognize::TAfterMatchSkipTo{.To = NYql::NMatchRecognize::EAfterMatchSkipTo::ToFirst, .Var = std::move(var.Name)};
             }
             case TRule_row_pattern_skip_to::kAltRowPatternSkipTo4: {
                 const auto& skipTo = node->GetAlt_row_pattern_skip_to4();
                 skipToPos = GetPos(skipTo.GetToken1());
-                const auto& identifier = skipTo.GetRule_row_pattern_skip_to_variable_name4().GetRule_row_pattern_variable_name1().GetRule_identifier1();
-                auto var = identifier.GetToken1().GetValue();
-                varPos = GetPos(identifier.GetToken1());
-                if (!PatternVarNames_.contains(var)) {
+                auto var = IdEx(skipTo.GetRule_row_pattern_skip_to_variable_name4().GetRule_row_pattern_variable_name1().GetRule_id1(), *this);
+                varPos = var.Pos;
+                if (!PatternVarNames_.contains(var.Name)) {
                     Ctx_.Error(varPos) << "Unknown pattern variable in AFTER MATCH SKIP TO LAST";
                     return {};
                 }
-                return NYql::NMatchRecognize::TAfterMatchSkipTo{.To = NYql::NMatchRecognize::EAfterMatchSkipTo::ToLast, .Var = std::move(var)};
+                return NYql::NMatchRecognize::TAfterMatchSkipTo{.To = NYql::NMatchRecognize::EAfterMatchSkipTo::ToLast, .Var = std::move(var.Name)};
             }
             case TRule_row_pattern_skip_to::kAltRowPatternSkipTo5: {
                 const auto& skipTo = node->GetAlt_row_pattern_skip_to5();
                 skipToPos = GetPos(skipTo.GetToken1());
-                const auto& identifier = skipTo.GetRule_row_pattern_skip_to_variable_name3().GetRule_row_pattern_variable_name1().GetRule_identifier1();
-                auto var = identifier.GetToken1().GetValue();
-                varPos = GetPos(identifier.GetToken1());
-                if (!PatternVarNames_.contains(var)) {
+                auto var = IdEx(skipTo.GetRule_id_skip3(), *this);
+                varPos = var.Pos;
+                if (!PatternVarNames_.contains(var.Name)) {
                     Ctx_.Error(varPos) << "Unknown pattern variable in AFTER MATCH SKIP TO";
                     return {};
                 }
-                return NYql::NMatchRecognize::TAfterMatchSkipTo{.To = NYql::NMatchRecognize::EAfterMatchSkipTo::To, .Var = std::move(var)};
+                return NYql::NMatchRecognize::TAfterMatchSkipTo{.To = NYql::NMatchRecognize::EAfterMatchSkipTo::To, .Var = std::move(var.Name)};
             }
             case TRule_row_pattern_skip_to::ALT_NOT_SET:
                 YQL_ENSURE(false, "Unreachable");
@@ -261,10 +258,9 @@ TNodePtr TSqlMatchRecognizeClause::ParsePatternFactor(TPosition pos, const TRule
         switch (primaryAlt.GetAltCase()) {
             case TRule_row_pattern_primary::kAltRowPatternPrimary1: {
                 const auto& primary = primaryAlt.GetAlt_row_pattern_primary1();
-                const auto& identifier = primary.GetRule_row_pattern_primary_variable_name1().GetRule_row_pattern_variable_name1().GetRule_identifier1();
-                const auto varName = Id(identifier, *this);
-                const auto var = BuildQuotedAtom(GetPos(identifier.GetToken1()), varName);
-                if (PatternVarNames_.insert(varName).second) {
+                const auto varName = IdEx(primary.GetRule_row_pattern_primary_variable_name1().GetRule_id_pattern1(), *this);
+                const auto var = BuildQuotedAtom(varName.Pos, varName.Name);
+                if (PatternVarNames_.insert(varName.Name).second) {
                     PatternVars_->Add(var);
                 }
                 return var;
@@ -431,7 +427,7 @@ TMaybe<TNodePtr> TSqlMatchRecognizeClause::ParseSubset(TPosition pos, const TRul
 }
 
 TNamedFunction TSqlMatchRecognizeClause::ParseOneDefinition(const TRule_row_pattern_definition& node) {
-    const auto& identifier = node.GetRule_row_pattern_definition_variable_name1().GetRule_row_pattern_variable_name1().GetRule_identifier1();
+    const auto& identifier = node.GetRule_row_pattern_definition_variable_name1().GetRule_row_pattern_variable_name1().GetRule_id1();
     auto defineName = Id(identifier, *this);
     TColumnRefScope scope(Ctx_, EColumnRefState::MatchRecognizeDefine, /*isTopLevelExpr=*/true, defineName);
     const auto& searchCondition = node.GetRule_row_pattern_definition_search_condition3().GetRule_search_condition1().GetRule_expr1();

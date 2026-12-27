@@ -11,6 +11,7 @@
 
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/library/actors/core/actorsystem.h>
 #include <ydb/library/actors/core/hfunc.h>
 
 #include <library/cpp/digest/md5/md5.h>
@@ -22,6 +23,17 @@
 namespace NKikimr {
 
 namespace NDiscovery {
+    Ydb::StatusIds::StatusCode ErrorToStatusCode(TEvDiscovery::TEvError::EStatus status) {
+        switch (status) {
+            case TEvDiscovery::TEvError::KEY_PARSE_ERROR: return Ydb::StatusIds::BAD_REQUEST;
+            case TEvDiscovery::TEvError::RESOLVE_ERROR: return Ydb::StatusIds::UNAVAILABLE;
+            case TEvDiscovery::TEvError::DATABASE_NOT_EXIST: return Ydb::StatusIds::NOT_FOUND;
+            case TEvDiscovery::TEvError::ACCESS_DENIED: return Ydb::StatusIds::NOT_FOUND;
+            case TEvDiscovery::TEvError::REDISCOVERY_REQUESTED: return Ydb::StatusIds::ABORTED;
+            default: return Ydb::StatusIds::BAD_REQUEST;
+        }
+    }
+
     using TEndpointKey = std::pair<TString, ui32>;
     struct TEndpointState {
         int Index = -1;
@@ -335,6 +347,7 @@ namespace NDiscoveryPrivate {
             ui64 Cookie;
             bool ReturnSerializedMessage;
             TPendingPoll Poll;
+            bool Parked = false;
 
             bool Cancelled() const { return Poll && Poll->expired(); }
         };
@@ -402,10 +415,28 @@ namespace NDiscoveryPrivate {
         void NotifyWaiters(const TString& path, const NDiscovery::TCachedMessageData& data) {
             if (auto it = Requested.find(path); it != Requested.end()) {
                 EraseIf(it->second, [&](const TWaiter& waiter) { return ReplyIfChanged(waiter, data); });
+                for (auto& waiter : it->second) {
+                    waiter.Parked = true;
+                }
                 if (it->second.empty()) {
                     Requested.erase(it);
                 }
             }
+        }
+
+        void Handle(TEvDiscovery::TEvTriggerRediscovery::TPtr& ev) {
+            for (auto& [path, waiters] : Requested) {
+                EraseIf(waiters, [&](const TWaiter& waiter) {
+                    const auto poll = waiter.Parked ? waiter.Poll->lock() : nullptr;
+                    if (!poll || poll->DatabaseId != ev->Get()->DatabaseId) {
+                        return false;
+                    }
+                    Send(waiter.ActorId, new TEvDiscovery::TEvError(TEvDiscovery::TEvError::REDISCOVERY_REQUESTED,
+                        "Repeat ListEndpoints at the configured discovery address without a snapshot hash."), 0, waiter.Cookie);
+                    return true;
+                });
+            }
+            Send(ev->Sender, new TEvDiscovery::TEvRediscoveryComplete(), 0, ev->Cookie);
         }
 
         void Handle(TEvInterconnect::TEvNodeInfo::TPtr &ev) {
@@ -562,6 +593,7 @@ namespace NDiscoveryPrivate {
                 }
             }
             if (!ReplyIfChanged(waiter, **cachedData)) {
+                waiter.Parked = true;
                 Requested[msg->Database].push_back(std::move(waiter));
             }
         }
@@ -632,6 +664,7 @@ namespace NDiscoveryPrivate {
             switch (ev->GetTypeRewrite()) {
                 sFunc(TEvents::TEvWakeup, WakeupOnInitialization);
                 hFunc(TEvPrivate::TEvRequest, HandleOnInitialization);
+                hFunc(TEvDiscovery::TEvTriggerRediscovery, Handle);
                 hFunc(TEvInterconnect::TEvNodeInfo, Handle);
                 hFunc(TEvNodeWardenStorageConfig, HandleOnInitialization);
                 sFunc(TEvents::TEvPoison, PassAway);
@@ -641,6 +674,7 @@ namespace NDiscoveryPrivate {
         STATEFN(StateWork) {
             switch (ev->GetTypeRewrite()) {
                 hFunc(TEvPrivate::TEvRequest, HandleOnWork);
+                hFunc(TEvDiscovery::TEvTriggerRediscovery, Handle);
                 hFunc(TEvStateStorage::TEvBoardInfo, Handle);
                 hFunc(TEvStateStorage::TEvBoardInfoUpdate, Handle);
                 hFunc(TEvNodeWardenStorageConfig, HandleOnWork);
@@ -652,19 +686,32 @@ namespace NDiscoveryPrivate {
 }
 
 class TDiscoverer: public TActorBootstrapped<TDiscoverer> {
+    using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+
     TLookupPathFunc MakeLookupPath;
     const TString Database;
     const bool ReturnSerializedMessage;
     const TActorId ReplyTo;
     const TActorId CacheId;
-    const NDiscovery::TDiscoveryPoll Poll;
+    const TActorId PreferredLocalService;
+    NDiscovery::TDiscoveryPoll Poll;
     std::shared_ptr<const NDiscovery::TDiscoveryPoll> ActivePoll;
 
     THolder<TEvDiscovery::TEvDiscoveryData> LookupResponse;
     THolder<TEvTxProxySchemeCache::TEvNavigateKeySetResult> SchemeCacheResponse;
 
+    TString LookupDatabase;
+    TActorId BoardLookup;
     bool ResolveResources = false;
     ui64 LookupCookie = 0;
+
+    bool IsLongPoll() const {
+        return ReturnSerializedMessage && !Poll.SnapshotHash.empty();
+    }
+
+    static bool IsDatabase(const TNavigate::TEntry& entry) {
+        return entry.Path.size() == 1 || entry.Kind == TNavigate::KindSubdomain || entry.Kind == TNavigate::KindExtSubdomain;
+    }
 
     void Reply(IEventBase* ev) {
         Send(ReplyTo, ev);
@@ -679,19 +726,28 @@ public:
     explicit TDiscoverer(
             TLookupPathFunc f, const TString& database,
             bool returnSerializedMessage,
-            const TActorId& replyTo, const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll)
+            const TActorId& replyTo, const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll,
+            const TActorId& preferredLocalService = {})
         : MakeLookupPath(f)
         , Database(database)
         , ReturnSerializedMessage(returnSerializedMessage)
         , ReplyTo(replyTo)
         , CacheId(cacheId)
+        , PreferredLocalService(preferredLocalService)
         , Poll(std::move(poll))
     {
     }
 
     void Bootstrap() {
-        Lookup(Database);
-        Navigate(Database);
+        if (CacheId && !IsLongPoll()) {
+            Lookup(Database);
+        }
+        TString localDatabase;
+        if (PreferredLocalService && TActivationContext::ActorSystem()->LookupLocalService(PreferredLocalService)) {
+            const auto& tenant = AppData()->TenantName;
+            localDatabase = tenant.empty() ? AppData()->DomainsInfo->GetDomain()->Name : tenant;
+        }
+        Navigate(Database, localDatabase);
 
         Become(&TThis::StateWork);
     }
@@ -699,8 +755,35 @@ public:
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvDiscovery::TEvDiscoveryData, Handle);
+            hFunc(TEvDiscovery::TEvError, Handle);
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+            hFunc(TEvStateStorage::TEvBoardInfo, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
+        }
+    }
+
+    void PassAway() override {
+        if (BoardLookup) {
+            Send(BoardLookup, new TEvents::TEvPoisonPill());
+        }
+        TActorBootstrapped<TDiscoverer>::PassAway();
+    }
+
+    void Handle(TEvStateStorage::TEvBoardInfo::TPtr& ev) {
+        if (ev->Sender != BoardLookup) {
+            return;
+        }
+
+        BoardLookup = {};
+        LookupResponse = MakeHolder<TEvDiscovery::TEvDiscoveryData>();
+        LookupResponse->Status = ev->Get()->Status;
+        LookupResponse->InfoEntries = std::move(ev->Get()->InfoEntries);
+        MaybeReply();
+    }
+
+    void Handle(TEvDiscovery::TEvError::TPtr& ev) {
+        if (ev->Cookie == LookupCookie) {
+            Reply(ev->Release().Release());
         }
     }
 
@@ -727,14 +810,15 @@ public:
 
         const auto* response = SchemeCacheResponse.Get()->Request.Get();
 
-        Y_ABORT_UNLESS(response->ResultSet.size() == 1);
+        const bool hasLocalDatabase = response->ResultSet.size() == 2;
+        Y_ABORT_UNLESS(response->ResultSet.size() == 1 || hasLocalDatabase);
         const auto& entry = response->ResultSet.front();
 
         YDB_LOG_TRACE_COMP(NKikimrServices::DISCOVERY, "Handle",
             {"ev", SchemeCacheResponse->ToString()},
             {"entry", entry.ToString()});
 
-        if (response->ErrorCount > 0) {
+        if (hasLocalDatabase ? entry.Status != TNavigate::EStatus::Ok : response->ErrorCount > 0) {
             switch (entry.Status) {
             case NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown:
             case NSchemeCache::TSchemeCacheNavigate::EStatus::RootUnknown:
@@ -755,49 +839,41 @@ public:
                 "Database resolve failed with no certain result"));
         }
 
-        const auto isDomain = entry.Path.size() == 1;
-        const auto isSubDomain = entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindSubdomain
-            || entry.Kind == NSchemeCache::TSchemeCacheNavigate::KindExtSubdomain;
-
-        if (!isDomain && !isSubDomain) {
+        if (!IsDatabase(entry)) {
             YDB_LOG_WARN_COMP(NKikimrServices::DISCOVERY, "Path is not database",
                 {"path", CanonizePath(Database)});
             return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::ACCESS_DENIED,
                 "Requested path is not database name"));
         }
 
-        auto info = entry.DomainInfo;
-        if (NeedResolveResources(info)) {
+        const auto& info = *entry.DomainInfo;
+        if (IsLongPoll() && !ResolveResources) {
+            Poll.DatabaseId = info.DomainKey;
+        }
+        const auto& computeDomain = info.GetComputeDomainKey();
+        if (hasLocalDatabase && info.IsServerless()) {
+            const auto& local = response->ResultSet.back();
+            if (local.Status == TNavigate::EStatus::Ok && local.DomainInfo
+                && local.DomainInfo->DomainKey == computeDomain && IsDatabase(local)) {
+                auto result = MakeHolder<TEvDiscovery::TEvDiscoveryData>();
+                result->Status = TEvStateStorage::TEvBoardInfo::EStatus::Ok;
+                result->Database = CanonizePath(local.Path);
+                result->LocalNodeId = SelfId().NodeId();
+                return Reply(result.Release());
+            }
+        }
+        if (computeDomain != info.DomainKey) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Resolve resources domain",
-                {"domainKey", info->DomainKey},
-                {"resourcesDomainKey", info->ResourcesDomainKey});
+                {"domainKey", info.DomainKey},
+                {"resourcesDomainKey", computeDomain});
 
-            Navigate(info->ResourcesDomainKey);
+            Navigate(computeDomain);
             ResolveResources = true;
-        } else if (ResolveResources) {
+        } else if (!CacheId || ResolveResources || IsLongPoll()) {
             Lookup(CanonizePath(entry.Path));
         }
 
         MaybeReply();
-    }
-
-    static bool NeedResolveResources(TIntrusivePtr<NSchemeCache::TDomainInfo> domainInfo) {
-        if (!domainInfo->IsServerless()) {
-            return false;
-        }
-
-        if (domainInfo->ServerlessComputeResourcesMode.Empty()) {
-            return true;
-        }
-
-        switch (*domainInfo->ServerlessComputeResourcesMode) {
-            case NKikimrSubDomains::EServerlessComputeResourcesModeExclusive:
-                return false;
-            case NKikimrSubDomains::EServerlessComputeResourcesModeShared:
-                return true;
-            default:
-                return true;
-        }
     }
 
     void MaybeReply() {
@@ -808,10 +884,15 @@ public:
         if (LookupResponse->Status != TEvStateStorage::TEvBoardInfo::EStatus::Ok) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::DISCOVERY, "Lookup error",
                 {"status", ui64(LookupResponse->Status)});
+            if (!CacheId) {
+                return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
+                    TStringBuilder() << "Compute nodes are unavailable for database '" << LookupDatabase << "'"));
+            }
             return Reply(new TEvDiscovery::TEvError(TEvDiscovery::TEvError::RESOLVE_ERROR,
                 "Database nodes resolve failed with no certain result"));
         }
 
+        LookupResponse->Database = LookupDatabase;
         Reply(LookupResponse.Release());
     }
 
@@ -838,6 +919,13 @@ public:
         }
 
         const auto reqPath = MakeLookupPath(database);
+        LookupDatabase = std::move(database);
+        LookupResponse.Reset();
+
+        if (!CacheId) {
+            BoardLookup = Register(CreateBoardLookupActor(reqPath, SelfId(), EBoardLookupMode::Second));
+            return;
+        }
 
         NDiscoveryPrivate::TPendingPoll pending;
         if (!Poll.SnapshotHash.empty()) {
@@ -845,7 +933,6 @@ public:
             pending = ActivePoll;
         }
         Send(CacheId, new NDiscoveryPrivate::TEvPrivate::TEvRequest(reqPath, ReturnSerializedMessage, std::move(pending)), 0, ++LookupCookie);
-        LookupResponse.Reset();
     }
 
     static void FillNavigateKey(const TString& path, NSchemeCache::TSchemeCacheNavigate::TEntry& entry) {
@@ -859,17 +946,23 @@ public:
     }
 
     template <typename T>
-    void Navigate(const T& id) {
+    void Navigate(const T& id, const TString& localDatabase = {}) {
         YDB_LOG_TRACE_COMP(NKikimrServices::DISCOVERY, "Navigate",
             {"path", id});
 
         auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
         request->DatabaseName = AppData()->DomainsInfo->GetDomain()->Name;
 
-        auto& entry = request->ResultSet.emplace_back();
-        entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
-        entry.RedirectRequired = false;
-        FillNavigateKey(id, entry);
+        const auto addEntry = [&](const auto& key) {
+            auto& entry = request->ResultSet.emplace_back();
+            entry.Operation = TNavigate::OpPath;
+            entry.RedirectRequired = false;
+            FillNavigateKey(key, entry);
+        };
+        addEntry(id);
+        if (localDatabase) {
+            addEntry(localDatabase);
+        }
 
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
         SchemeCacheResponse.Reset();
@@ -883,6 +976,16 @@ IActor* CreateDiscoverer(
         const TActorId& replyTo,
         const TActorId& cacheId, NDiscovery::TDiscoveryPoll poll) {
     return new TDiscoverer(f, database, returnSerializedMessage, replyTo, cacheId, std::move(poll));
+}
+
+IActor* CreateDiscoverer(TLookupPathFunc f, const TString& database, const TActorId& replyTo) {
+    return CreateDiscoverer(std::move(f), database, false, replyTo, {});
+}
+
+IActor* CreateDiscoverer(TLookupPathFunc f, const TString& database, const TActorId& replyTo,
+    const TActorId& preferredLocalService)
+{
+    return new TDiscoverer(std::move(f), database, false, replyTo, {}, {}, preferredLocalService);
 }
 
 IActor* CreateDiscoveryCache(const TString& endpointId, const TMaybe<TActorId>& nameserviceActorId) {

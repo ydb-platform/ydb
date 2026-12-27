@@ -15,6 +15,7 @@ IUdfResolver::TPtr CreateSimpleUdfResolver(
 bool LoadFunctionsMetadata(const TVector<IUdfResolver::TFunction*>& functions,
                            const NKikimr::NMiniKQL::IFunctionRegistry& functionRegistry,
                            NUdf::ITypeInfoHelper::TPtr typeInfoHelper,
-                           TExprContext& ctx, NUdf::ELogLevel logLevel);
+                           TExprContext& ctx, NUdf::ELogLevel logLevel,
+                           const NUdf::ISecureParamsProvider* secureParamsProvider);
 
 } // namespace NYql::NCommon

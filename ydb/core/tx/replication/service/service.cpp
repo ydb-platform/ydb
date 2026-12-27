@@ -36,6 +36,7 @@ namespace NKikimr::NReplication::NService {
 
 class TSessionInfo {
     using TMetricsConfig = NKikimrProto::NMetricsConfig::TMetricsConfig;
+    using TVersionTxId = NKikimrReplication::TEvTxIdResult::TVersionTxId;
 
     class TWorkerInfo {
         friend class TSessionInfo;
@@ -185,6 +186,7 @@ public:
         auto status = MakeHolder<TEvService::TEvStatus>();
         auto& record = status->Record;
         record.SetSupportsSourceOffsets(true);
+        record.SetSupportsRowIndexHeartbeats(true);
 
         for (const auto& [id, _] : Workers) {
             id.Serialize(*record.AddWorkers());
@@ -415,12 +417,16 @@ public:
             return;
         }
 
-        TMap<TRowVersion, ui64> result;
+        TMap<TRowVersion, TVersionTxId> result;
         TVector<TRowVersion> versionsWithoutTxId;
 
         for (const auto& v : ev->Get()->Record.GetVersions()) {
             const auto version = TRowVersion::FromProto(v);
-            if (auto it = TxIds.upper_bound(version); it != TxIds.end()) {
+            if (auto it = TxIds.upper_bound(version);
+                it != TxIds.end()
+                && it->second.HasBegin()
+                && TRowVersion::FromProto(it->second.GetBegin()) <= version)
+            {
                 result[it->first] = it->second;
             } else {
                 versionsWithoutTxId.push_back(version);
@@ -456,23 +462,28 @@ public:
             return;
         }
 
-        THashMap<TActorId, TMap<TRowVersion, ui64>> results;
+        THashMap<TActorId, TMap<TRowVersion, TVersionTxId>> results;
 
         for (const auto& kv : ev->Get()->Record.GetVersionTxIds()) {
+            const auto begin = TRowVersion::FromProto(kv.GetBegin());
             const auto version = TRowVersion::FromProto(kv.GetVersion());
-            TxIds.emplace(version, kv.GetTxId());
+            TxIds.emplace(version, kv);
 
-            for (auto it = PendingTxId.begin(); it != PendingTxId.end();) {
+            for (auto it = PendingTxId.lower_bound(begin); it != PendingTxId.end();) {
                 if (it->first >= version) {
                     break;
                 }
 
                 for (const auto& actorId : it->second) {
-                    results[actorId].emplace(version, kv.GetTxId());
+                    results[actorId].emplace(version, kv);
                 }
 
                 PendingTxId.erase(it++);
             }
+        }
+
+        while (TxIds.size() > MaxCachedTxIdsPerSession) {
+            TxIds.erase(TxIds.begin());
         }
 
         for (const auto& [actorId, result] : results) {
@@ -509,7 +520,7 @@ public:
         WorkersByHeartbeat[version].insert(id);
 
         if (Workers.size() - IndexBuildWorkers.size() == WorkersWithHeartbeat.size()) {
-            while (!TxIds.empty() && WorkersByHeartbeat.begin()->first < TxIds.begin()->first) {
+            while (!TxIds.empty() && TxIds.begin()->first <= WorkersByHeartbeat.begin()->first) {
                 TxIds.erase(TxIds.begin());
             }
         }
@@ -551,13 +562,15 @@ private:
         }
     }
 
-    static void SendTxIdResult(IActorOps* ops, const TActorId& recipient, const TMap<TRowVersion, ui64>& result) {
+    static void SendTxIdResult(
+        IActorOps* ops,
+        const TActorId& recipient,
+        const TMap<TRowVersion, TVersionTxId>& result)
+    {
         auto ev = MakeHolder<TEvService::TEvTxIdResult>();
 
-        for (const auto& [version, txId] : result) {
-            auto& item = *ev->Record.AddVersionTxIds();
-            version.ToProto(item.MutableVersion());
-            item.SetTxId(txId);
+        for (const auto& [_, item] : result) {
+            ev->Record.AddVersionTxIds()->CopyFrom(item);
         }
 
         ops->Send(recipient, ev.Release());
@@ -576,7 +589,7 @@ private:
     THashSet<TWorkerId> IndexBuildWorkers;
     THashMap<TWorkerId, TSet<TRowVersion>> PendingIndexTxIds;
     THashMap<TWorkerId, NKikimrReplication::TEvWorkerDataEnd> DataEnded;
-    TMap<TRowVersion, ui64> TxIds;
+    TMap<TRowVersion, TVersionTxId> TxIds;
     TMap<TRowVersion, THashSet<TActorId>> PendingTxId;
     THashSet<TWorkerId> WorkersWithHeartbeat;
     TMap<TRowVersion, THashSet<TWorkerId>> WorkersByHeartbeat;
@@ -737,18 +750,42 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         session.Handle(this, ev);
     }
 
+    void ScheduleProxyCleanup() {
+        Schedule(TDuration::Seconds(30), new TEvents::TEvWakeup());
+    }
+
+    void CleanupYdbProxies() {
+        for (auto it = YdbProxies.begin(); it != YdbProxies.end();) {
+            // A pending reader can outlive its worker. Retire a remote proxy
+            // only once the cache holds the last reference.
+            if (std::holds_alternative<TConnectionParams>(it->first) && it->second.use_count() == 1) {
+                Send(*it->second, new TEvents::TEvPoison());
+                YdbProxies.erase(it++);
+                --RemoteProxyCount;
+            } else {
+                ++it;
+            }
+        }
+        if (RemoteProxyCount) {
+            ScheduleProxyCleanup();
+        }
+    }
+
     template <typename... Args>
-    const TActorId& GetOrCreateYdbProxy(const TString& database, TConnectionParams&& params, Args&&... args) {
+    std::shared_ptr<const TActorId> GetOrCreateYdbProxy(const TString& database, TConnectionParams&& params, Args&&... args) {
         auto key = params.Endpoint().empty() ? TYdbProxyKey{database} : TYdbProxyKey{params};
         auto it = YdbProxies.find(key);
         if (it == YdbProxies.end()) {
             auto* actor = params.Endpoint().empty()
                 ? CreateLocalYdbProxy(database)
                 : CreateYdbProxy(params.Endpoint(), params.Database(), params.EnableSsl(), params.CaCert(), std::forward<Args>(args)...);
-            auto ydbProxy = Register(actor);
+            auto ydbProxy = std::make_shared<const TActorId>(Register(actor));
             auto res = YdbProxies.emplace(std::move(key), std::move(ydbProxy));
             Y_ABORT_UNLESS(res.second);
             it = res.first;
+            if (!params.Endpoint().empty() && ++RemoteProxyCount == 1) {
+                ScheduleProxyCleanup();
+            }
         }
 
         return it->second;
@@ -757,7 +794,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
     std::function<IActor*(void)> ReaderFn(const TString& database, const NKikimrReplication::TRemoteTopicReaderSettings& settings,
         bool autoCommit, bool reportStats, bool failOnDataLoss
     ) {
-        TActorId ydbProxy;
+        std::shared_ptr<const TActorId> ydbProxy;
         const auto& params = settings.GetConnectionParams();
         switch (params.GetCredentialsCase()) {
         case NKikimrReplication::TConnectionParams::kStaticCredentials:
@@ -1200,7 +1237,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         }
 
         for (const auto& [_, actorId] : YdbProxies) {
-            Send(actorId, new TEvents::TEvPoison());
+            Send(*actorId, new TEvents::TEvPoison());
         }
 
         if (CompilationService) {
@@ -1240,6 +1277,7 @@ public:
             hFunc(TEvWorker::TEvStatsWakeup, Handle)
             hFunc(TEvWorker::TEvGone, Handle);
             hFunc(TEvWorker::TEvStatus, Handle);
+            sFunc(TEvents::TEvWakeup, CleanupYdbProxies);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }
@@ -1263,7 +1301,8 @@ private:
         }
     };
 
-    THashMap<TYdbProxyKey, TActorId, TYdbProxyKeyHash> YdbProxies;
+    THashMap<TYdbProxyKey, std::shared_ptr<const TActorId>, TYdbProxyKeyHash> YdbProxies;
+    size_t RemoteProxyCount = 0;
     THashMap<TActorId, ui64> WorkerActorIdToSession;
 
     mutable TMaybe<TActorId> CompilationService;

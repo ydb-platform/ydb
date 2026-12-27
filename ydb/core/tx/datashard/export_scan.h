@@ -33,6 +33,7 @@ struct TEvExportScan {
         TBuffer Buffer;
         bool Last;
         TString Checksum;
+        TString DataDigest;
 
         TEvBuffer() = default;
 
@@ -54,6 +55,7 @@ struct TEvExportScan {
     struct TEvFinish: public TEventLocal<TEvFinish, EvFinish> {
         bool Success;
         TString Error;
+        TString DataDigest;
 
         TEvFinish() = default;
 
@@ -84,12 +86,19 @@ struct TExportScanProduct: public IDestructable {
     TString Error;
     ui64 BytesRead;
     ui64 RowsRead;
+    TString DataDigest;
 
-    explicit TExportScanProduct(EExportOutcome outcome, TString error, ui64 bytes, ui64 rows)
+    explicit TExportScanProduct(
+            EExportOutcome outcome,
+            TString error,
+            ui64 bytes,
+            ui64 rows,
+            TString dataDigest = {})
         : Outcome(outcome)
         , Error(std::move(error))
         , BytesRead(bytes)
         , RowsRead(rows)
+        , DataDigest(std::move(dataDigest))
     {
     }
 

@@ -143,6 +143,63 @@ FROM (
             R"([[["TYPE"];["REF"];["aliased"]];[["TYPE"];["REF"];["limited"]];[["TYPE"];["REF"];["target"]];[["TYPE"];["REF"];["union"]]])");
     }
 
+    Y_UNIT_TEST_TWIN(InsertSelectSortBeforeLimit, Distinct) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnDML(false);
+
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto schema = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE src (k Int64 NOT NULL, v Int64 NOT NULL, PRIMARY KEY(k));
+            CREATE TABLE dst (k Int64 NOT NULL, v Int64 NOT NULL, PRIMARY KEY(k));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto seed = session.ExecuteQuery("UPSERT INTO src (k, v) VALUES (1, 30), (2, 10), (3, 20), (4, 40);",
+            NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+
+        const TString select = Distinct ? "SELECT DISTINCT " : "SELECT ";
+        const TVector<std::pair<TString, TString>> cases = {
+            {select + "k, v FROM src ORDER BY v LIMIT 1", "[[2;10]]"},
+            {select + "k, v FROM src ORDER BY v DESC LIMIT 1", "[[4;40]]"},
+            {select + "k, v FROM src ORDER BY v LIMIT 1 OFFSET 1", "[[3;20]]"},
+            // A real subquery's limit must stay below the outer ORDER BY,
+            // including when the outer SELECT has a separate limit and offset.
+            {select + "k, v FROM (SELECT k, v FROM src ORDER BY k DESC LIMIT 2) AS s ORDER BY v",
+                "[[3;20];[4;40]]"},
+            {select + "k, v FROM (SELECT k, v FROM src ORDER BY k DESC LIMIT 2) AS s ORDER BY v LIMIT 1",
+                "[[3;20]]"},
+            {select + "k, v FROM (SELECT k, v FROM src ORDER BY k DESC LIMIT 2) AS s ORDER BY v LIMIT 1 OFFSET 1",
+                "[[4;40]]"},
+            // UNION already carries the limit on the generated wrapper.
+            {select + "k, v FROM src WHERE k <= 2 UNION ALL SELECT k, v FROM src WHERE k > 2 ORDER BY v LIMIT 1 OFFSET 1",
+                "[[3;20]]"},
+        };
+        for (const auto& [source, expected] : cases) {
+            auto clear = session.ExecuteQuery("DELETE FROM dst;",
+                NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(clear.IsSuccess(), clear.GetIssues().ToString());
+            const TString query = "INSERT INTO dst (k, v) " + source + ";";
+            const auto before = GetNewRBOCompileCounters(kikimr);
+            auto insert = session.ExecuteQuery(query,
+                NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(insert.IsSuccess(), query << ": " << insert.GetIssues().ToString());
+            const auto after = GetNewRBOCompileCounters(kikimr);
+            UNIT_ASSERT_C(after.first > before.first, "INSERT must use the new RBO");
+            UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
+
+            auto result = session.ExecuteQuery("SELECT k, v FROM dst ORDER BY k;",
+                NYdb::NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), expected, query);
+        }
+    }
+
     Y_UNIT_TEST(InsertUpdate) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

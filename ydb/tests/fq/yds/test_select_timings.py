@@ -39,7 +39,15 @@ class TestSelectTimings(StreamingTestBase):
 
         if with_restart:
             retries = meta['RetryCount']
-            io.restart_compute_node(timeout=timeout)
+            # Restarting the coordinator guarantees a new script execution.
+            io.restart_compute_node(timeout=timeout, with_coordinator=True)
+
+            def restarted():
+                nonlocal meta
+                meta = timings()
+                return meta['Status'] == 'RUNNING' and meta['RetryCount'] > retries
+
+            assert wait_for(restarted, timeout_seconds=timeout, step_seconds=0.5), meta
             io.checkpoint(query, count=3, timeout=timeout)
             meta = timings()
             assert meta['Status'] == 'RUNNING', meta

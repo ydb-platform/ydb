@@ -83,6 +83,7 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/topic
     ydb/public/sdk/cpp/src/client/topic/ut/ut_utils
     ydb/public/sdk/cpp/src/client/types
+    ydb/public/sdk/cpp/src/library/kafka
     ydb/public/sdk/cpp/src/library/persqueue/obfuscate
     ydb/services/persqueue_v1/actors
 )

@@ -182,11 +182,6 @@ private:
     ::NMonitoring::TDynamicCounterPtr Counters;
 };
 
-TActorId MakeYqPrivateProxyId() {
-    constexpr TStringBuf name = "YQPRIVPROXY";
-    return NActors::TActorId(0, name);
-}
-
 IActor* CreateYqlAnalyticsPrivateProxy(const NConfig::TPrivateProxyConfig& privateProxyConfig, TIntrusivePtr<ITimeProvider> timeProvider,
     TIntrusivePtr<IRandomProvider> randomProvider, ::NMonitoring::TDynamicCounterPtr counters, const ::NFq::TSigner::TPtr& signer) {
     return new TYqlAnalyticsPrivateProxy(privateProxyConfig, timeProvider, randomProvider, counters, signer);

@@ -1,12 +1,13 @@
 #include "abstract.h"
 #include "native.h"
+#include <ydb/library/conclusion/verify/verify.h>
 namespace NKikimr::NArrow::NSerialization {
 
 NKikimr::TConclusionStatus TSerializerContainer::DeserializeFromProto(const NKikimrSchemeOp::TCompressionOptions& proto) {
     NKikimrSchemeOp::TOlapColumn::TSerializer serializerProto;
     serializerProto.SetClassName(NArrow::NSerialization::TNativeSerializer::GetClassNameStatic());
     *serializerProto.MutableArrowCompression() = proto;
-    YDB_LOG_VERIFY(Initialize(NArrow::NSerialization::TNativeSerializer::GetClassNameStatic(), true));
+    YDB_LOG_VERIFY_OR_THROW(Initialize(NArrow::NSerialization::TNativeSerializer::GetClassNameStatic(), true));
     return GetObjectPtr()->DeserializeFromProto(serializerProto);
 }
 

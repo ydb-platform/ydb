@@ -7,6 +7,7 @@
 #include <ydb/core/sys_view/auth/owners.h>
 #include <ydb/core/sys_view/auth/permissions.h>
 #include <ydb/core/sys_view/auth/users.h>
+#include <ydb/core/sys_view/common/common.h>
 #include <ydb/core/sys_view/common/registry.h>
 #include <ydb/core/sys_view/compile_cache/compile_cache.h>
 #include <ydb/core/sys_view/nodes/nodes.h>
@@ -202,6 +203,16 @@ THolder<NActors::IActor> CreateSystemViewScanImpl(
     TIntrusiveConstPtr<NACLib::TUserToken> userToken,
     bool reverse
 ) {
+    if (ranges.empty()) {
+        auto scan = CreateSystemViewScanImpl(ownerId, scanId, database, sysViewInfo, tableId, tablePath,
+            TTableRange({}, false, {}, false), columns, std::move(userToken), reverse);
+        if (auto* mode = dynamic_cast<TSystemViewScanMode*>(scan.Get())) {
+            mode->SetEmptyScan();
+            return scan;
+        }
+        return {};
+    }
+
     if (ranges.size() == 1) {
         return CreateSystemViewScanImpl(ownerId, scanId, database, sysViewInfo, tableId, tablePath, ranges[0].ToTableRange(),
                                     columns, std::move(userToken), reverse);

@@ -9,7 +9,7 @@ namespace NKikimr::NDataShard::NTxHelpers {
 ui64 AllocateTxId(TTestActorRuntime& runtime, const TActorId& sender) {
     ui32 nodeId = sender.NodeId();
     ui32 nodeIndex = nodeId - runtime.GetNodeId(0);
-    runtime.Send(new IEventHandle(MakeTxProxyID(), sender, new TEvTxUserProxy::TEvAllocateTxId), nodeIndex, true);
+    runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>()), nodeIndex, true);
     auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvAllocateTxIdResult>(sender);
     auto* msg = ev->Get();
     return msg->TxId;
@@ -18,8 +18,8 @@ ui64 AllocateTxId(TTestActorRuntime& runtime, const TActorId& sender) {
 TRowVersion AcquireSnapshot(TTestActorRuntime& runtime, const TActorId& sender, const TString& databaseName) {
     ui32 nodeId = sender.NodeId();
     ui32 nodeIndex = nodeId - runtime.GetNodeId(0);
-    auto* req = new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(databaseName);
-    runtime.Send(new IEventHandle(NLongTxService::MakeLongTxServiceID(nodeId), sender, req), nodeIndex, true);
+    auto* req = NActors::NewEvent<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(databaseName);
+    runtime.Send(IEventHandle::Create(NLongTxService::MakeLongTxServiceID(nodeId), sender, req), nodeIndex, true);
     auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
     auto* msg = ev->Get();
     UNIT_ASSERT_VALUES_EQUAL(msg->Status, Ydb::StatusIds::SUCCESS);
@@ -33,6 +33,7 @@ NLongTxService::TLockHandle MakeLockHandle(TTestActorRuntime& runtime, ui64 lock
 void TWriteOperation::ApplyTo(const TTableId& tableId, NEvents::TDataEvents::TEvWrite* req) {
     switch (Type) {
     case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INSERT:
+    case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_INCREMENT:
     case NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT: {
         TVector<TCell> cells;
         cells.reserve(Rows.size() * 2);
@@ -359,13 +360,13 @@ void TTransactionState::MapAncestorShard(ui64 descendantShard, ui64 ancestorShar
 }
 
 TVector<NKikimrDataEvents::TLock> TTransactionState::GetLocksForShard(ui64 shardId) const {
-    THashSet<std::tuple<ui64, ui64>> seen; // (LockId, DataShard)
+    THashSet<std::tuple<ui64, ui64, ui64>> seen; // (LockId, DataShard, CreatedOn)
     TVector<NKikimrDataEvents::TLock> result;
     const auto* ancestorSet = AncestorMappings.FindPtr(shardId);
 
     for (auto it = Locks.rbegin(); it != Locks.rend(); ++it) {
         const auto& lock = *it;
-        auto lockKey = std::make_tuple(lock.GetLockId(), lock.GetDataShard());
+        auto lockKey = std::make_tuple(lock.GetLockId(), lock.GetDataShard(), lock.GetCreatedOn());
         if (seen.contains(lockKey)) {
             continue;
         }

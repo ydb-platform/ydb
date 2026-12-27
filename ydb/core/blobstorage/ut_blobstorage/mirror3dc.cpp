@@ -29,7 +29,7 @@ Y_UNIT_TEST_SUITE(Mirror3dcRestore) {
 
             const TActorId& edge = env.Runtime->AllocateEdgeActor(1);
             env.Runtime->WrapInActorContext(edge, [&] {
-                auto ev = std::make_unique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
+                auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                     NKikimrBlobStorage::EGetHandleClass::FastRead, true /*mustRestoreFirst*/, true /*isIndexOnly*/);
                 SendToBSProxy(edge, groupId, ev.release());
             });
@@ -43,7 +43,7 @@ Y_UNIT_TEST_SUITE(Mirror3dcRestore) {
             for (ui32 i = 0; i < vdiskIds.size(); ++i) {
                 env.WithQueueId(vdiskIds[i], NKikimrBlobStorage::EVDiskQueueId::GetFastRead, [&](TActorId queueId) {
                     const TActorId& edge = env.Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-                    env.Runtime->Send(new IEventHandle(queueId, edge, TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(vdiskIds[i],
+                    env.Runtime->Send(IEventHandle::Create(queueId, edge, TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(vdiskIds[i],
                         TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead, TEvBlobStorage::TEvVGet::EFlags::None,
                         Nothing(), {{id, 0u, ui32(data.size())}}).release()), queueId.NodeId());
                     auto r = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge, false);

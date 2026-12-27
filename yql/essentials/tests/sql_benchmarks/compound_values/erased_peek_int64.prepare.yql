@@ -1,0 +1,5 @@
+SELECT
+    index - 500000 AS value
+FROM
+    Input
+;

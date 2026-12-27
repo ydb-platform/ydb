@@ -27,9 +27,27 @@ struct TEvVMultiPutItemResult : TEventLocal<TEvVMultiPutItemResult, TEvBlobStora
     {}
 };
 
-IActor* CreateSkeletonVMultiPutActor(TActorId leaderId, const TBatchedVec<NKikimrProto::EReplyStatus> &statuses,
-        TOutOfSpaceStatus oosStatus, TEvBlobStorage::TEvVMultiPut::TPtr &ev,
-        TActorIDPtr skeletonFrontIDPtr, ::NMonitoring::TDynamicCounters::TCounterPtr multiPutResMsgsPtr,
-        ui64 incarnationGuid, TIntrusivePtr<TVDiskContext>& vCtx);
+// Owns the request until all writes needed for its reply are durable.
+struct TMultiPutReply {
+    struct TItem {
+        NKikimrProto::EReplyStatus Status = NKikimrProto::OK;
+        TString ErrorReason;
+        bool WrittenBeyondBarrier = false;
+        bool Received = false;
+    };
+
+    TBatchedVec<TItem> Items;
+    TEvBlobStorage::TEvVMultiPut::TPtr Event;
+    TOutOfSpaceStatus OOSStatus;
+    TActorIDPtr SkeletonFrontIDPtr;
+    ::NMonitoring::TDynamicCounters::TCounterPtr Counter;
+    ui64 IncarnationGuid;
+
+    TMultiPutReply(TEvBlobStorage::TEvVMultiPut::TPtr& ev, TOutOfSpaceStatus oosStatus,
+        TActorIDPtr skeletonFrontIDPtr, ::NMonitoring::TDynamicCounters::TCounterPtr counter, ui64 incarnationGuid);
+    void Send(const TActorContext& ctx, const TVDiskContextPtr& vCtx);
+};
+
+IActor* CreateSkeletonVMultiPutActor(TActorId leaderId, std::unique_ptr<TMultiPutReply> reply, TVDiskContextPtr vCtx);
 
 } // NKikimr

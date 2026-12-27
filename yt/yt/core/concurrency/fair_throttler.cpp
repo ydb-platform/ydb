@@ -521,9 +521,11 @@ public:
     TFairThrottler(
         TFairThrottlerConfigPtr config,
         NLogging::TLogger logger,
-        NProfiling::TProfiler profiler)
+        NProfiling::TProfiler profiler,
+        IInvokerPtr updateInvoker)
         : Logger(std::move(logger))
         , Profiler_(std::move(profiler))
+        , UpdateInvoker_(std::move(updateInvoker))
         , Config_(std::move(config))
         , Ipc_(Config_->IpcPath
             ? CreateFairThrottlerFileIpc(*Config_->IpcPath, Config_->UseShmem, Logger)
@@ -594,6 +596,7 @@ public:
 private:
     const NLogging::TLogger Logger;
     const NProfiling::TProfiler Profiler_;
+    const IInvokerPtr UpdateInvoker_;
 
     std::atomic<bool> IsLeader_ = false;
 
@@ -874,7 +877,8 @@ private:
     {
         TDelayedExecutor::Submit(
             BIND(&TFairThrottler::UpdateLimits, MakeWeak(this), at),
-            at);
+            at,
+            UpdateInvoker_);
     }
 };
 
@@ -885,12 +889,14 @@ private:
 IFairThrottlerPtr CreateFairThrottler(
     TFairThrottlerConfigPtr config,
     NLogging::TLogger logger,
-    NProfiling::TProfiler profiler)
+    NProfiling::TProfiler profiler,
+    IInvokerPtr updateInvoker)
 {
     return New<TFairThrottler>(
         std::move(config),
         std::move(logger),
-        std::move(profiler));
+        std::move(profiler),
+        std::move(updateInvoker));
 }
 
 ////////////////////////////////////////////////////////////////////////////////

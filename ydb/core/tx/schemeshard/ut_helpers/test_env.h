@@ -44,6 +44,7 @@ namespace NSchemeShardUT_Private {
         OPTION(bool, EnableFulltextIndexPrefix, true);
         OPTION(bool, EnableFulltextIndexRowId, true);
         OPTION(std::optional<bool>, EnableCompactFulltextIndex, std::nullopt);
+        OPTION(std::optional<bool>, EnableFulltextIndexTtl, std::nullopt);
         OPTION(bool, EnableSuperLemmer, false);
         OPTION(std::optional<bool>, EnablePersistentQueryStats, std::nullopt);
         OPTION(std::optional<bool>, EnablePersistentPartitionStats, std::nullopt);
@@ -59,7 +60,7 @@ namespace NSchemeShardUT_Private {
         OPTION(std::optional<bool>, EnableMoveIndex, std::nullopt);
         OPTION(std::optional<bool>, EnableRebuildIndex, std::nullopt);
         OPTION(std::optional<bool>, EnableChangefeedInitialScan, std::nullopt);
-        OPTION(std::optional<bool>, EnableCdcKeyRangeHeartbeats, std::nullopt);
+        OPTION(std::optional<bool>, EnableCdcKeyRangePartitioning, std::nullopt);
         OPTION(std::optional<bool>, EnableNotNullDataColumns, std::nullopt);
         OPTION(std::optional<bool>, EnableAlterDatabaseCreateHiveFirst, std::nullopt);
         OPTION(std::optional<bool>, EnableTopicDiskSubDomainQuota, std::nullopt);
@@ -98,6 +99,10 @@ namespace NSchemeShardUT_Private {
         OPTION(std::optional<ui32>, CondEraseResponseBatchMaxTimeMs, std::nullopt);
         OPTION(std::optional<ui32>, MaxBuildIndexShardsInFlight, std::nullopt);
         OPTION(std::optional<ui32>, MaxStoredIndexBuilds, std::nullopt);
+        OPTION(std::optional<ui32>, BuildIndexMaxBatchRows, std::nullopt);
+        OPTION(std::optional<ui64>, BuildIndexMaxBatchBytes, std::nullopt);
+        OPTION(std::optional<ui32>, BuildColumnsMaxBatchRows, std::nullopt);
+        OPTION(std::optional<ui64>, BuildColumnsMaxBatchBytes, std::nullopt);
         OPTION(bool, EnableDataShardSplitHistogramSorting, false);
         OPTION(bool, EnableDataShardSplitKeySelection, false);
         OPTION(bool, EnableDataShardSplitHistogramOmission, false);

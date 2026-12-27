@@ -2,45 +2,62 @@
 
 #include "target_topic.h"
 
-#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
-#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/fwd.h>
+#include <memory>
 
-namespace NKikimr::NIceDb {
-class TNiceDb;
+namespace NKikimrReplicationController {
+    class TCdcTarget;
+}
+
+namespace Ydb::Table {
+    class ChangefeedDescription;
 }
 
 namespace NKikimr::NReplication::NController {
 
-class TTargetCdc: public TTargetTopic {
+enum class ECdcCreateFailure;
+
+class TTargetCdcTopic: public TTargetTopic {
     using TBase = TTargetTopic;
 
 public:
-    struct TConfig: public TConfigBase {
-        TConfig(const TString& srcPath, const TString& dstPath, const NKikimrReplicationController::TCdcTarget& cdc)
-            : TConfigBase(ETargetKind::CdcTopic, srcPath, dstPath)
-            , Cdc(cdc)
-        {}
+    static IConfig::TPtr MakeConfig(const TString& srcPath, const TString& dstPath,
+        const NKikimrReplicationController::TCdcTarget& cdc);
 
-        NKikimrReplicationController::TCdcTarget Cdc;
-    };
+    bool IsPrepared() const;
+    void SaveCreateIntent(const NKikimrReplicationController::TCdcTarget& prepared);
+    void CompleteCreate(const TPathId& topicPathId, const TPathId& streamPathId);
 
-    static TTargetCdc* Cast(TReplication::ITarget* target);
-    static const TTargetCdc* Cast(const TReplication::ITarget* target);
-    static bool IsUserStream(const NYdb::NTable::TChangefeedDescription& stream);
+    static TTargetCdcTopic* Cast(TReplication::ITarget* target);
+    static const TTargetCdcTopic* Cast(const TReplication::ITarget* target);
     static bool IsUserStream(const Ydb::Table::ChangefeedDescription& stream);
+    static bool CanMirror(const Ydb::Table::ChangefeedDescription& stream);
 
-    TTargetCdc(TReplication* replication, ui64 id, const IConfig::TPtr& config);
+    TTargetCdcTopic(TReplication* replication, ui64 id, const IConfig::TPtr& config);
+    ~TTargetCdcTopic() override;
 
     NKikimrReplicationController::TCdcTarget& GetCdc();
     const NKikimrReplicationController::TCdcTarget& GetCdc() const;
+    bool FinishPrepared();
     bool ActivateOnDetach() const;
-    bool OnDstAltered(NIceDb::TNiceDb& db, const TActorContext& ctx);
+    bool PrepareForceDone(const TActorContext& ctx);
+    bool PrepareDropDuringCreation(bool cascade, bool abandonSource, const TActorContext& ctx);
+    bool PrepareDirectDrop();
+    bool KeepCreateDuringAlter(const TActorContext& ctx);
+    bool HandleCreateFailure(ECdcCreateFailure failure, const TActorContext& ctx);
+    bool OnDstAltered(const TActorContext& ctx);
     bool IsExpectedDstCreator(const TActorId& actor) const override;
     void Progress(const TActorContext& ctx) override;
     void Shutdown(const TActorContext& ctx) override;
 
 private:
-    NKikimrReplicationController::TCdcTarget Cdc;
+    struct TConfig;
+
+    void Finish();
+    bool CanDetachWithoutStream() const override;
+    IActor* MakeDstCreator(const TActorContext& ctx, bool probeOnly) const override;
+    IActor* MakeStreamRemover(const TActorContext& ctx) const override;
+
+    std::unique_ptr<NKikimrReplicationController::TCdcTarget> Cdc;
     TActorId HandoffActor;
 };
 

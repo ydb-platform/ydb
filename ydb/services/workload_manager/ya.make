@@ -1,6 +1,8 @@
 LIBRARY()
 
 SRCS(
+    bulk_upsert_classifier.cpp
+    classifier_base.cpp
     has_full_scan_matcher.cpp
     has_path_matcher.cpp
     has_shared_reading_matcher.cpp

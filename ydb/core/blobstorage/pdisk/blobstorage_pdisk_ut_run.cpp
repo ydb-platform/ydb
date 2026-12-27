@@ -161,7 +161,7 @@ void Run(TVector<IActor*> tests, TTestRunConfig runCfg) {
 
         VERBOSE_COUT("Sending TEvBoot to test");
         for (ui32 i = 0; i < runCfg.Instances; ++i) {
-            actorSystem1->Send(testIds[i], new TEvTablet::TEvBoot(
+            actorSystem1->Send(testIds[i], NActors::NewEvent<TEvTablet::TEvBoot>(
                         MakeTabletID(false, 1), 0, nullptr, TActorId(), nullptr));
         }
 

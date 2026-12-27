@@ -192,7 +192,7 @@ namespace NKikimr {
             rope.EraseBack(rope.size() - rawSize);
             NPDisk::TEvChunkWrite::TPartsPtr parts(new NPDisk::TEvChunkWrite::TRopeAlignedParts(std::move(rope), rawSize));
             std::unique_ptr<NPDisk::TEvChunkWrite> ev =
-                std::make_unique<NPDisk::TEvChunkWrite>(Owner, OwnerRound, ChunkIdx, offsetInChunk, parts,
+                NActors::MakeEventUnique<NPDisk::TEvChunkWrite>(Owner, OwnerRound, ChunkIdx, offsetInChunk, parts,
                 nullptr, true, Priority, TWriteSource::HullWriteSst, true);
             ev->PreformattedSectors = true;
             ev->FirstSectorNonce = ChunkNonce + firstSectorIdx;
@@ -211,7 +211,7 @@ namespace NKikimr {
                 Y_ABORT_UNLESS(offsetInChunk % AppendBlockSize == 0);
                 Y_ABORT_UNLESS(ChunkIdx);
                 NPDisk::TEvChunkWrite::TPartsPtr parts(new NPDisk::TEvChunkWrite::TBufBackedUpParts(std::move(Buffer)));
-                auto ev = std::make_unique<NPDisk::TEvChunkWrite>(Owner, OwnerRound, ChunkIdx, offsetInChunk, parts,
+                auto ev = NActors::MakeEventUnique<NPDisk::TEvChunkWrite>(Owner, OwnerRound, ChunkIdx, offsetInChunk, parts,
                     nullptr, true, Priority, TWriteSource::HullWriteSst, true);
                 MsgQueue.push(std::move(ev));
                 HasBuffer = false;
@@ -850,13 +850,7 @@ namespace NKikimr {
             // set up SST id
             LevelSegment->AssignedSstId = SstId;
 
-            // fill in storage ratio
-            auto ratio = MakeIntrusive<NHullComp::TSstRatio>();
-            ratio->IndexItemsTotal = ratio->IndexItemsKeep = info.Items;
-            ratio->IndexBytesTotal = ratio->IndexBytesKeep = info.IdxTotalSize;
-            ratio->InplacedDataTotal = ratio->InplacedDataKeep = info.InplaceDataTotalSize;
-            ratio->HugeDataTotal = ratio->HugeDataKeep = info.HugeDataTotalSize;
-            LevelSegment->StorageRatio.Set(ratio, TInstant::Zero());
+            LevelSegment->ResetStorageRatio();
 
             // write out place holder
             TIdxDiskPlaceHolder placeHolder(SstId);

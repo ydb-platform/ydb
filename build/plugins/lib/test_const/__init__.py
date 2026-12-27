@@ -182,6 +182,7 @@ NYC_RESOURCE = 'NYC_RESOURCE_GLOBAL'
 # test_tool and `tools/` have different release cycles. Beware when modifying.
 FLAKE8_PY3_RESOURCE = 'FLAKE8_PY3_RESOURCE_GLOBAL'
 RUFF_RESOURCE = 'RUFF_RESOURCE_GLOBAL'
+STRICTFMT_RESOURCE = 'STRICTFMT_RESOURCE_GLOBAL'
 CLANG_FORMAT_RESOURCE = 'CLANG_FORMAT_RESOURCE_GLOBAL'
 DETEKT_RESOURCE = 'DETEKT_RESOURCE_GLOBAL'
 YAMLFMT_FORMAT_RESOURCE = 'YAMLFMT_RESOURCE_GLOBAL'
@@ -464,6 +465,7 @@ class CppLinterName(Enum):
     ClangFormat18Vanilla = "clang_format_18_vanilla"
     ClangFormat18UserSessions = "clang_format_18_user_sessions"
     RussianStrings = "russian_strings"
+    StrictFmt = "strictfmt"
 
 
 class CustomExplicitLinterName(Enum):
@@ -490,6 +492,7 @@ LINTER_TO_GLOBAL_RESOURCES = {
     PythonLinterName.Ruff: (('build/external_resources/ruff', RUFF_RESOURCE),),
     PythonLinterName.Flake8: (('build/external_resources/flake8_py3', FLAKE8_PY3_RESOURCE),),
     CppLinterName.ClangFormat: (('build/platform/clang/clang-format', CLANG_FORMAT_RESOURCE),),
+    CppLinterName.StrictFmt: (('build/external_resources/strictfmt', STRICTFMT_RESOURCE),),
     CustomExplicitLinterName.ClangFormatJson: (('build/platform/clang/clang-format', CLANG_FORMAT_RESOURCE),),
     CustomExplicitLinterName.Yamlfmt: (('build/external_resources/yamlfmt', YAMLFMT_FORMAT_RESOURCE),),
     CustomExplicitLinterName.Yqlfmt: (('build/external_resources/yql-lint', YQLLINT_RESOURCE),),
@@ -511,6 +514,7 @@ LINTER_CONFIG_TYPES = {
     CppLinterName.ClangFormat18Vanilla: ((".clang-format",),),
     CppLinterName.ClangFormat18UserSessions: ((".clang-format",),),
     CppLinterName.ClangFormatYT: ((".clang-format",),),
+    CppLinterName.StrictFmt: ((".cpp-format",),),
     PythonLinterName.Black: (("pyproject.toml",),),
     PythonLinterName.Ruff: (("pyproject.toml",), ("ruff.toml",)),
     CustomExplicitLinterName.ClangFormatJson: ((".clang-format",),),

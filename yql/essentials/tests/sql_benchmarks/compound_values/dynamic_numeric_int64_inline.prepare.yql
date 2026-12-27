@@ -1,0 +1,6 @@
+SELECT
+    index - 500000 AS payload,
+    0u AS selector
+FROM
+    Input
+;

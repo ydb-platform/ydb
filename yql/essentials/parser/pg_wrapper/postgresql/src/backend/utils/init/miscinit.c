@@ -134,7 +134,7 @@ InitPostmasterChild(void)
 #endif
 
 	/* Initialize process-local latch support */
-	InitializeLatchSupport();
+	InitializeLatchSupport(true);
 	InitProcessLocalLatch();
 	InitializeLatchWaitSet();
 
@@ -195,7 +195,7 @@ InitStandaloneProcess(const char *argv0)
 	InitProcessGlobals();
 
 	/* Initialize process-local latch support */
-	InitializeLatchSupport();
+	InitializeLatchSupport(true);
 	InitProcessLocalLatch();
 	InitializeLatchWaitSet();
 

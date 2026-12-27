@@ -23,6 +23,7 @@ using namespace NActors;
 namespace NKikimr::NKqp {
 
 static std::atomic<ui64> MaxTaskSize = 48_MB;
+static std::atomic<ui64> MaxStartKqpTasksRequestSize = 128_MB;
 
 void SetMaxTaskSize(ui64 size) {
     MaxTaskSize.store(size, std::memory_order_relaxed);
@@ -32,14 +33,31 @@ ui64 GetMaxTaskSize() {
     return MaxTaskSize.load(std::memory_order_relaxed);
 }
 
+void SetMaxStartKqpTasksRequestSize(ui64 size) {
+    MaxStartKqpTasksRequestSize.store(size, std::memory_order_relaxed);
+}
+
+ui64 GetMaxStartKqpTasksRequestSize() {
+    return MaxStartKqpTasksRequestSize.load(std::memory_order_relaxed);
+}
+
 using namespace NYql;
 
 namespace {
 
-template <class TCollection>
-std::unique_ptr<TEvKqp::TEvAbortExecution> CheckTaskSize(ui64 TxId, const TIntrusivePtr<TUserRequestContext>& UserRequestContext, const TCollection& tasks) {
-    for (const auto& task : tasks) {
-        if (ui32 size = task.ByteSize(); size > GetMaxTaskSize()) {
+std::unique_ptr<TEvKqp::TEvAbortExecution> CheckRequestSize(ui64 TxId, const TIntrusivePtr<TUserRequestContext>& UserRequestContext,
+        ui64 nodeId, const TEvKqpNode::TEvStartKqpTasksRequest& request) {
+    // Count the shared program for each logical task, but only once in the wire size below.
+    THashMap<ui32, size_t> programSizes;
+    for (const auto& [stageId, program] : request.Record.GetStagePrograms()) {
+        programSizes.emplace(stageId, program.ByteSizeLong());
+    }
+    for (const auto& task : request.Record.GetTasks()) {
+        size_t size = task.ByteSizeLong();
+        if (auto it = programSizes.find(task.GetStageId()); it != programSizes.end()) {
+            size += it->second;
+        }
+        if (size > GetMaxTaskSize()) {
             YDB_LOG_ERROR("Abort execution: task size exceeds limit",
                 {"txId", TxId},
                 {"ctx", *UserRequestContext},
@@ -49,6 +67,21 @@ std::unique_ptr<TEvKqp::TEvAbortExecution> CheckTaskSize(ui64 TxId, const TIntru
             return std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::LIMIT_EXCEEDED,
                 TStringBuilder() << "Datashard program size limit exceeded (" << size << " > " << GetMaxTaskSize() << ")");
         }
+    }
+
+    // This event has no external payload, so ByteSizeLong() covers the entire request.
+    const auto limit = GetMaxStartKqpTasksRequestSize();
+    const auto size = request.Record.ByteSizeLong();
+    if (size > limit) {
+        YDB_LOG_ERROR("Abort execution: TEvStartKqpTasksRequest size exceeds limit",
+            {"txId", TxId},
+            {"traceId", UserRequestContext->TraceId},
+            {"nodeId", nodeId},
+            {"tasksCount", request.Record.TasksSize()},
+            {"requestSize", size},
+            {"maxRequestSize", limit});
+        return std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::LIMIT_EXCEEDED,
+            TStringBuilder() << "TEvStartKqpTasksRequest size limit exceeded (" << size << " > " << limit << ")");
     }
     return nullptr;
 }
@@ -73,13 +106,7 @@ void BuildInitialTaskResources(const TKqpTasksGraph& graph, ui64 taskId, TTaskRe
 bool NeedToRunLocally(const TTask& task) {
     for (const auto& output : task.Outputs) {
         if (output.Type == TTaskOutputType::Sink && output.SinkType == KqpTableSinkName) {
-            YQL_ENSURE(output.SinkSettings);
-            const google::protobuf::Any& settingsAny = *output.SinkSettings;
-            YQL_ENSURE(settingsAny.Is<NKikimrKqp::TKqpTableSinkSettings>());
-            NKikimrKqp::TKqpTableSinkSettings settings;
-            YQL_ENSURE(settingsAny.UnpackTo(&settings));
-            if (ActorIdFromProto(settings.GetBufferActorId())) {
-                // We need to run compute actor locally if it uses buffer actor.
+            if (output.Meta.SinkUsesBufferActor) {
                 return true;
             }
         } else if (output.Transform && output.Transform->Type == NYql::KqpTableSinkName) {
@@ -109,7 +136,7 @@ TKqpStatsReportingSettings MakeStatsReportingSettings(const TUserRequestContext&
         const auto interval = context.CurrentQueryStatsInterval;
         // Remote tasks already send periodic stats. Only local tasks need an extra timer.
         const auto minInterval = progressStatsPeriod ? Min(progressStatsPeriod, interval) : interval;
-        settings.LocalReportStatsSettings = NYql::NDq::TReportStatsSettings{minInterval, interval};
+        settings.LocalReportStatsSettings = NYql::NDq::TReportStatsSettings{minInterval, interval, /* DelayFirstReport */ true};
     }
     return settings;
 }
@@ -182,13 +209,14 @@ void TKqpPlanner::LogMemoryStatistics(const TLogFunc& logFunc) {
     logFunc(TStringBuilder() << "Total tasks: " << ResourceEstimations.size() << ", total memory: " << totalMemory);
 }
 
-bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& target, bool isShutdown) {
+std::pair<bool, std::unique_ptr<TEvKqp::TEvAbortExecution>> TKqpPlanner::SendStartKqpTasksRequest(
+        ui32 requestId, const TActorId& target, bool isShutdown) {
     YQL_ENSURE(requestId < Requests.size());
 
     auto& requestData = Requests[requestId];
 
     if (requestData.RetryNumber == ExecuterRetriesConfig.GetMaxRetryNumber() + 1) {
-        return false;
+        return {false, nullptr};
     }
 
     std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> ev;
@@ -196,6 +224,11 @@ bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& targe
         ev.reset(requestData.SerializedRequest.release());
     } else {
         ev = SerializeRequest(requestData);
+        if (auto error = CheckRequestSize(TxId, UserRequestContext, target.NodeId(), *ev)) {
+            // Once these tasks leave the pending set, the executer must abort before processing another FINISHED.
+            RequestNotStarted(requestId);
+            return {false, std::move(error)};
+        }
     }
 
     if (isShutdown) {
@@ -208,10 +241,18 @@ bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& targe
         requestData.NodeId = target.NodeId();
         TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(target, ExecuterId, ev.release(),
             CalcSendMessageFlagsForNode(target.NodeId()), requestId, nullptr, ExecuterSpan.GetTraceId()));
-        return true;
+        return {true, nullptr};
     }
 
-    if (requestData.RetryNumber == ExecuterRetriesConfig.GetMaxRetryNumber()) {
+    // Keep sorted reads on the executor. An older worker can ignore their ordering requirement.
+    const auto canRelocate = [&] {
+        return !AnyOf(requestData.TaskIds, [&](ui64 taskId) {
+            return AnyOf(TasksGraph.GetTask(taskId).Inputs, [](const auto& input) {
+                return input.Meta.FullTextSourceSettings && input.Meta.FullTextSourceSettings->GetSorted();
+            });
+        });
+    };
+    if (requestData.RetryNumber == ExecuterRetriesConfig.GetMaxRetryNumber() && canRelocate()) {
         YDB_LOG_ERROR("Retry failed by retries limit",
             {"txId", TxId},
             {"ctx", *UserRequestContext},
@@ -234,13 +275,13 @@ bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& targe
             TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(anotherTarget, ExecuterId, ev.release(),
                 CalcSendMessageFlagsForNode(*targetNode), requestId,  nullptr, ExecuterSpan.GetTraceId()));
             requestData.RetryNumber++;
-            return true;
+            return {true, nullptr};
         }
         YDB_LOG_ERROR("Retry failed because all nodes are busy",
             {"txId", TxId},
             {"ctx", *UserRequestContext},
             {"requestId", requestId});
-        return false;
+        return {false, nullptr};
     }
 
     if (requestData.RetryNumber >= 1) {
@@ -255,7 +296,7 @@ bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& targe
 
     TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(target, ExecuterId, ev.release(),
         requestData.Flag, requestId,  nullptr, ExecuterSpan.GetTraceId()));
-    return true;
+    return {true, nullptr};
 }
 
 std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> TKqpPlanner::SerializeRequest(const TRequestData& requestData) {
@@ -280,9 +321,23 @@ std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> TKqpPlanner::SerializeReque
         request.MutableRuntimeSettings()->SetTimeoutMs(timeout.MilliSeconds());
     }
 
+    // Only share within this request: a stage can have a single task on one node
+    // and many on another. Retries build their own self-contained dictionary.
+    // TODO(KIKIMR-27292): After rollout, drop the flag check. Singletons still use inline programs.
+    if (requestData.TaskIds.size() > 1 && AppData()->FeatureFlags.GetEnableKqpStageProgramSharing()) {
+        THashSet<ui32> seen;
+        for (ui64 taskId : requestData.TaskIds) {
+            const ui32 stageId = TasksGraph.GetTask(taskId).StageId.StageId;
+            if (!seen.insert(stageId).second) {
+                (*request.MutableStagePrograms())[stageId];
+            }
+        }
+    }
+    auto& programs = *request.MutableStagePrograms();
     for (ui64 taskId : requestData.TaskIds) {
         const auto& task = TasksGraph.GetTask(taskId);
-        auto* serializedTask = SerializeTaskForExecution(task);
+        auto it = programs.find(task.StageId.StageId);
+        auto* serializedTask = SerializeTaskForExecution(task, it == programs.end() ? nullptr : &it->second);
         if (ArrayBufferMinFillPercentage) {
             serializedTask->SetArrayBufferMinFillPercentage(*ArrayBufferMinFillPercentage);
         }
@@ -351,7 +406,8 @@ void TKqpPlanner::Submit() {
     for (size_t reqId = 0; reqId < Requests.size(); ++reqId) {
         ui64 nodeId = Requests[reqId].NodeId;
         auto target = MakeKqpNodeServiceID(nodeId);
-        SendStartKqpTasksRequest(reqId, target);
+        auto [_, error] = SendStartKqpTasksRequest(reqId, target);
+        YQL_ENSURE(!error); // PlanExecution has already checked the initial request.
     }
 
     if (ExecuterSpan) {
@@ -581,8 +637,8 @@ const IKqpGateway::TKqpSnapshot& TKqpPlanner::GetSnapshot() const {
     return TasksGraph.GetMeta().Snapshot;
 }
 
-NYql::NDqProto::TDqTask* TKqpPlanner::SerializeTaskForExecution(const TTask& task) {
-    auto* result = TasksGraph.ArenaSerializeTaskToProto(task, true);
+NYql::NDqProto::TDqTask* TKqpPlanner::SerializeTaskForExecution(const TTask& task, NYql::NDqProto::TDqTask* sharedProgram) {
+    auto* result = TasksGraph.ArenaSerializeTaskToProto(task, true, sharedProgram);
     if (Trace) {
         Trace->AnnotateTask({task.StageId.TxId, task.StageId.StageId}, *result);
     }
@@ -591,9 +647,13 @@ NYql::NDqProto::TDqTask* TKqpPlanner::SerializeTaskForExecution(const TTask& tas
 
 // optimizeProtoForLocalExecution - if we want to execute compute actor locally and don't want to serialize & then deserialize proto message
 // instead we just give ptr to proto message and after that we swap/copy it
-std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize) {
+std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize,
+    NYql::NDqProto::TDqTask* taskDesc, NScheduler::TSchedulableMemory* initialMemory)
+{
     auto& task = TasksGraph.GetTask(taskId);
-    auto* taskDesc = SerializeTaskForExecution(task);
+    if (!taskDesc) {
+        taskDesc = SerializeTaskForExecution(task);
+    }
 
     if (!QueryQuotaManager && NScheduler::IsMemoryScheduled()) {
         // the pool limits the memory in the scheduler, not in the resource manager
@@ -602,10 +662,8 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
             CaFactory_->GetVerboseMemoryLimitException()),
             NScheduler::CreateSchedulableMemory(
                 Query,
-                UserRequestContext->DatabaseId,
-                UserRequestContext->PoolId,
-                CaFactory_->ElasticMemoryPercent),
-            CaFactory_->TaskMemory.load());
+                UserRequestContext->DatabaseId),
+            CaFactory_->EnableTaskAwareMemoryAvailability.load());
     }
 
     if (!QueryQuotaManager) {
@@ -616,7 +674,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
 
         QueryQuotaManager = CreateQueryQuotaManager(MakeIntrusive<NRm::TTxState>(
             ResourceManager_, TxId, TInstant::Now(), UserRequestContext->PoolId, memoryPoolPercent, Database,
-            CaFactory_->GetVerboseMemoryLimitException()));
+            CaFactory_->GetVerboseMemoryLimitException()), CaFactory_->EnableTaskAwareMemoryAvailability.load());
     }
 
     if (ArrayBufferMinFillPercentage) {
@@ -634,7 +692,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
         CaFactory_->MkqlLightProgramMemoryLimit.load(), CaFactory_->MkqlHeavyProgramMemoryLimit.load());
 
     // the task starts with it and returns it when its compute actor terminates
-    auto rmResult = QueryQuotaManager->AllocateTasks(1, initialMemoryLimit, elasticMemory);
+    auto rmResult = QueryQuotaManager->AllocateTasks(1, initialMemoryLimit, elasticMemory, initialMemory);
 
     if (!rmResult) {
         return MakeActorStartFailureError(ExecuterId, rmResult.GetFailReason(), NYql::NDqProto::StatusIds::OVERLOADED);
@@ -642,19 +700,22 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
 
     TActorId actorId;
     try {
+        if (!ArrowQuotaManager) {
+            ArrowQuotaManager = CreateArrowQuotaManager(QueryQuotaManager);
+        }
         actorId = CaFactory_->CreateKqpComputeActor({
             .ExecuterId = ExecuterId,
             .TxId = TxId,
             .LockTxId = TasksGraph.GetMeta().LockTxId,
             .LockNodeId = TasksGraph.GetMeta().LockNodeId,
             .LockMode = TasksGraph.GetMeta().LockMode,
-            .Task = taskDesc,
+            .Task = NDq::TDqTaskSettings(taskDesc, TasksGraph.GetMeta().GetArenaIntrusivePtr()),
             .TxInfo = QueryQuotaManager->GetTx(),
-            .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, initialMemoryLimit),
+            .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, taskId, initialMemoryLimit),
             .ChannelQuotaManager = nullptr,
+            .ArrowQuotaManager = ArrowQuotaManager,
             .ReportStatsSettings = StatsReportingSettings.LocalReportStatsSettings,
             .TraceId = NWilson::TTraceId(ExecuterSpan.GetTraceId()),
-            .Arena = TasksGraph.GetMeta().GetArenaIntrusivePtr(),
             .SerializedGUCSettings = SerializedGUCSettings,
             .NumberOfTasks = computeTasksSize,
             .OutputChunkMaxSize = OutputChunkMaxSize,
@@ -726,14 +787,50 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
 
     PrepareCheckpoints();
 
+    auto executeLocalTasks = [this](const TVector<ui64>& tasks) -> std::unique_ptr<IEventHandle> {
+        if (!Query || tasks.size() <= 1 || !NScheduler::IsMemoryScheduled()) {
+            for (ui64 taskId : tasks) {
+                if (auto error = ExecuteDataComputeTask(taskId, tasks.size())) {
+                    return error;
+                }
+            }
+            return nullptr;
+        }
+
+        ui64 lightLimit = 0;
+        ui64 heavyLimit = 0;
+        if (CaFactory_) {
+            lightLimit = CaFactory_->MkqlLightProgramMemoryLimit;
+            heavyLimit = CaFactory_->MkqlHeavyProgramMemoryLimit;
+        }
+        TVector<std::pair<ui64, NYql::NDqProto::TDqTask*>> prepared;
+        prepared.reserve(tasks.size());
+        ui64 totalInitialDemand = 0;
+        for (ui64 taskId : tasks) {
+            auto* desc = SerializeTaskForExecution(TasksGraph.GetTask(taskId));
+            totalInitialDemand += lightLimit + EstimateTaskElasticMemory(*desc, lightLimit, lightLimit, heavyLimit);
+            prepared.emplace_back(taskId, desc);
+        }
+
+        NScheduler::TSchedulableMemoryPtr initialMemory;
+        if (totalInitialDemand > 0) {
+            initialMemory = std::make_shared<NScheduler::TSchedulableMemory>(Query);
+            initialMemory->IncreaseDemand(totalInitialDemand);
+        }
+        for (const auto& [taskId, desc] : prepared) {
+            if (auto error = ExecuteDataComputeTask(taskId, tasks.size(), desc, initialMemory.get())) {
+                return error;
+            }
+        }
+        return nullptr;
+    };
+
     if (UnassignedTasks.empty() && TasksPerNode.size() == 1 && (AsyncIoFactory != nullptr) && TasksGraph.GetMeta().SinglePartitionOptAllowed) {
         // query affects a single key or shard, so it might be more effective
         // to execute this task locally so we can avoid useless overhead for remote task launching.
         for (auto& [shardId, tasks]: TasksPerNode) {
-            for (ui64 taskId: tasks) {
-                if (auto error = ExecuteDataComputeTask(taskId, tasks.size())) {
-                    return error;
-                }
+            if (auto error = executeLocalTasks(tasks)) {
+                return error;
             }
         }
 
@@ -752,11 +849,8 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
             // temporary flag until common ca factory is implemented.
             auto tasksOnNodeIt = TasksPerNode.find(ExecuterId.NodeId());
             if (tasksOnNodeIt != TasksPerNode.end()) {
-                auto& tasks = tasksOnNodeIt->second;
-                for (ui64 taskId: tasks) {
-                    if (auto error = ExecuteDataComputeTask(taskId, tasks.size())) {
-                        return error;
-                    }
+                if (auto error = executeLocalTasks(tasksOnNodeIt->second)) {
+                    return error;
                 }
             }
         }
@@ -769,8 +863,10 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
             SortUnique(tasks);
             auto& request = Requests.emplace_back(std::move(tasks), CalcSendMessageFlagsForNode(nodeId), nodeId);
             request.SerializedRequest = SerializeRequest(request);
-            auto ev = CheckTaskSize(TxId, UserRequestContext, request.SerializedRequest->Record.GetTasks());
+            auto ev = CheckRequestSize(TxId, UserRequestContext, nodeId, *request.SerializedRequest);
             if (ev != nullptr) {
+                // Submit is skipped for all nodes. Started local actors are tracked in PendingComputeActors.
+                PendingComputeTasks.clear();
                 return std::make_unique<IEventHandle>(ExecuterId, ExecuterId, ev.release());
             }
         }
@@ -826,8 +922,8 @@ TString TKqpPlanner::GetEstimationsInfo() const {
 
 void TKqpPlanner::Unsubscribe() {
     for (ui64 nodeId: TrackingNodes) {
-        TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(
-            TActivationContext::InterconnectProxy(nodeId), ExecuterId, new TEvents::TEvUnsubscribe()));
+        TlsActivationContext->Send(NActors::IEventHandle::Create(
+            TActivationContext::InterconnectProxy(nodeId), ExecuterId, NActors::NewEvent<TEvents::TEvUnsubscribe>()));
     }
 }
 

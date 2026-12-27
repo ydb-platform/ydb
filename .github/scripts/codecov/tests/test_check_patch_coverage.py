@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 from __future__ import annotations
 
 import argparse
@@ -8,14 +6,14 @@ import hashlib
 import io
 import json
 import subprocess
-import sys
 import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from yaml import safe_load
+
 import check_patch_coverage as gate
 
 BASE = "a" * 40
@@ -126,13 +124,9 @@ class PatchPolicyTest(unittest.TestCase):
         yaml = source.read_text()
         self.assertEqual(yaml.count("target: 80%"), 1)
         for text, expected in ((yaml, Decimal(80)), (yaml.replace("target: 80%", "target: 90%"), Decimal(90))):
-            parsed = subprocess.run(
-                ["ruby", "-rjson", "-ryaml", "-e",
-                 "puts JSON.generate(YAML.safe_load(STDIN.read, aliases: true))"],
-                input=text, check=True, capture_output=True, text=True,
-            )
+            parsed = safe_load(text)
             for flag in gate.SUITES:
-                policy = self.read(json.loads(parsed.stdout), flag)
+                policy = self.read(parsed, flag)
                 self.assertEqual(policy.minimum, expected)
                 self.assertEqual(gate.Totals(8, 2, 0).passes(policy.minimum), expected == 80)
 
@@ -146,7 +140,21 @@ class PatchTotalsTest(unittest.TestCase):
         self.assertFalse(totals.passes(Decimal("80.00001")))
 
     def test_below_eighty_does_not_pass_after_rounding(self):
-        self.assertFalse(gate.Totals(7999999, 2000001, 0).passes(Decimal(80)))
+        totals = gate.Totals(7999999, 2000001, 0)
+        self.assertFalse(totals.passes(Decimal(80)))
+        result = totals.check_result(gate.PatchPolicy(Decimal(80), Decimal(0)))
+        self.assertEqual(result["conclusion"], "failure")
+        self.assertEqual(result["description"], "patch 79% (target 80%)")
+
+    def test_patch_does_not_display_full_coverage_when_a_line_is_missed(self):
+        result = gate.Totals(999, 1, 0).check_result(gate.PatchPolicy(Decimal(80), Decimal(0)))
+        self.assertEqual(result, {"conclusion": "success", "description": "patch 99% (target 80%)"})
+
+    def test_pass_at_fractional_target_explains_the_display_rounding(self):
+        result = gate.Totals(805, 195, 0).check_result(gate.PatchPolicy(Decimal("80.5"), Decimal(0)))
+        self.assertEqual(
+            result, {"conclusion": "success", "description": "patch 80% (target 80.5%; patch rounded down)"},
+        )
 
     def test_only_changed_lines_are_counted(self):
         totals = gate.Totals()
@@ -422,7 +430,9 @@ class CliTest(unittest.TestCase):
     def invoke(self, args):
         # Reproduce a completely unavailable remote service. A local verdict
         # must still work, including N/A and genuine below-threshold failures.
-        with mock.patch("socket.create_connection", side_effect=AssertionError("network is forbidden")) as network, mock.patch.dict(gate.os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary)}), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch("socket.create_connection", side_effect=AssertionError("network is forbidden")) as network, \
+                mock.patch.dict(gate.os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary)}), \
+                contextlib.redirect_stdout(io.StringIO()):
             result = gate.main(args)
         network.assert_not_called()
         return result
@@ -453,6 +463,46 @@ class CliTest(unittest.TestCase):
         self.policy.write_text(json.dumps(policy_config("85%", "5%")))
         self.assertEqual(self.invoke(args), 0)
         self.assertIn("target 85%, tolerance 5 percentage points; minimum 80%", self.summary.read_text())
+
+    def test_check_result_separates_valid_measurement_from_threshold_failure(self):
+        output = self.root / "check.json"
+        for kinds, expected, percent in (("HHHP", "failure", "75"),
+                                         ("HHHHM", "success", "80"),
+                                         ("H", "success", "100"),
+                                         ("HHM", "failure", "66")):
+            with self.subTest(kinds=kinds):
+                self.assertEqual(self.invoke(self.args(kinds) + ["--check-result", str(output)]), 0)
+                result = json.loads(output.read_text())
+                self.assertEqual(result["conclusion"], expected)
+                self.assertEqual(result["description"], f"patch {percent}% (target 80%)")
+                self.assertEqual(result["upload_name"], UPLOAD)
+                self.assertEqual(result["report_totals"], {"lines": len(kinds), "hits": kinds.count("H")})
+                self.assertIn(f"{kinds.count('H')}/{len(kinds)} covered", self.summary.read_text())
+
+    def test_check_result_reports_effective_minimum_when_tolerance_is_nonzero(self):
+        self.policy.write_text(json.dumps(policy_config("85.001%", "5.001%")))
+        output = self.root / "check.json"
+        self.assertEqual(self.invoke(self.args("HHHHM") + ["--check-result", str(output)]), 0)
+        result = json.loads(output.read_text())
+        self.assertEqual(result["conclusion"], "success")
+        self.assertEqual(result["description"], "patch 80% (target 85.001%, min 80%)")
+
+    def test_empty_patch_check_is_neutral_without_fictitious_percentage(self):
+        output = self.root / "check.json"
+        args = self.args("H", path=CLI.replace("main", "other"))
+        self.assertEqual(self.invoke(args + ["--check-result", str(output)]), 0)
+        result = json.loads(output.read_text())
+        self.assertEqual(result["conclusion"], "neutral")
+        self.assertEqual(result["description"], "patch n/a (no measured lines)")
+        self.assertEqual(result["report_totals"], {"lines": 1, "hits": 1})
+
+    def test_invalid_receipt_does_not_produce_a_check_result(self):
+        output = self.root / "check.json"
+        args = self.args("H")
+        Path(args[args.index("--upload-receipt") + 1]).write_text("{}")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.invoke(args + ["--check-result", str(output)]), 2)
+        self.assertFalse(output.exists())
 
     def test_missing_policy_is_error_even_with_no_measured_changes(self):
         args = self.args("H", path=CLI.replace("main", "other"))
@@ -507,7 +557,3 @@ class CliTest(unittest.TestCase):
         args[args.index("--head-sha") + 1] = "c" * 40
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(self.invoke(args), 2)
-
-
-if __name__ == "__main__":
-    unittest.main()

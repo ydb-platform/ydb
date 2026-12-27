@@ -242,7 +242,6 @@ void TBlobStorageGroupProxyMon::PrepareForDormancy() {
     for (size_t i = 0; i <= PercentileTrackerFrameCount; ++i) {
         Update();
     }
-    ResetThroughput();
 }
 
 void TBlobStorageGroupProxyMon::ResetThroughput() {

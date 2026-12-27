@@ -12,7 +12,7 @@ bool IsSimpleConstant(const TExprBase& input) {
                data.Maybe<TCoInt32>() || data.Maybe<TCoInt64>() || data.Maybe<TCoUint8>() || data.Maybe<TCoUint16>() || data.Maybe<TCoUint32>() ||
                data.Maybe<TCoUint64>() || data.Maybe<TCoUtf8>() || data.Maybe<TCoString>() || data.Maybe<TCoDate>() || data.Maybe<TCoDate32>() ||
                data.Maybe<TCoDatetime>() || data.Maybe<TCoDatetime64>() || data.Maybe<TCoTimestamp64>() || data.Maybe<TCoInterval64>() ||
-               data.Maybe<TCoInterval>() || data.Maybe<TCoTimestamp>();
+               data.Maybe<TCoInterval>() || data.Maybe<TCoTimestamp>() || data.Maybe<TCoDecimal>();
     }
     return false;
 }
@@ -77,7 +77,8 @@ TIntrusivePtr<IOperator> TPushFilterIntoJoinRule::SimpleMatchAndApply(const TInt
 
     auto join = CastOperator<TOpJoin>(filter->GetInput());
 
-    if (join->JoinKind != "Inner" && join->JoinKind != "Cross" && join->JoinKind != "Left" && join->JoinKind != "LeftSemi" && join->JoinKind != "LeftOnly") {
+    if (join->JoinKind != "Inner" && join->JoinKind != "Cross" && join->JoinKind != "Left" && join->JoinKind != "LeftSemi" &&
+        join->JoinKind != "LeftOnly" && join->JoinKind != "LeftMark") {
         YQL_CLOG(TRACE, CoreDq) << "Wrong join type " << join->JoinKind << Endl;
         return input;
     }
@@ -111,14 +112,15 @@ TIntrusivePtr<IOperator> TPushFilterIntoJoinRule::SimpleMatchAndApply(const TInt
     TVector<TExpression> pushRight;
     TJoinIUs joinConditions;
 
-    bool canPushRight = join->JoinKind != "LeftSemi" && join->JoinKind != "LeftOnly";
+    // A mark join reads every right row of a group, and the filter cannot read them.
+    bool canPushRight = join->JoinKind != "LeftSemi" && join->JoinKind != "LeftOnly" && join->JoinKind != "LeftMark";
 
     for (const auto& conj : conjuncts) {
         if (conj.MaybeEquiJoinCondition() && !ReferencesUnresolvedSubplan(conj, props)) {
             TEquiJoinCondition cond(conj);
 
             // We cannot push filter into join conditions of a LeftOnly join - will break semantics
-            if(join->JoinKind != "LeftOnly") {
+            if(join->JoinKind != "LeftOnly" && join->JoinKind != "LeftMark") {
                 if (leftIUs.Contains(cond.GetLeftIU()) && rightIUs.Contains(cond.GetRightIU())) {
                     joinConditions.Add(cond.GetLeftIU(), cond.GetRightIU());
                     continue;
@@ -162,7 +164,7 @@ TIntrusivePtr<IOperator> TPushFilterIntoJoinRule::SimpleMatchAndApply(const TInt
 
         // Check if left constant condition on the left key can be pushed to right side
         for (const auto& expr : pushLeft) {
-            if (expr.MaybeConstantCondition()) {
+            if (expr.MaybeConstantCondition(ctx.UdfDeterminism)) {
                 auto iu = *expr.GetInputIUs().begin();
                 if (auto it = std::find_if(join->JoinKeys.Items().begin(), join->JoinKeys.Items().end(), [&iu](const auto& cond)
                     {return iu == cond.first;}); it != join->JoinKeys.Items().end()) {
@@ -173,7 +175,7 @@ TIntrusivePtr<IOperator> TPushFilterIntoJoinRule::SimpleMatchAndApply(const TInt
         }
         // Check if right constant condition on the right key can be pushed to left side
         for (const auto& expr : pushRight) {
-            if (expr.MaybeConstantCondition()) {
+            if (expr.MaybeConstantCondition(ctx.UdfDeterminism)) {
                 auto iu = *expr.GetInputIUs().begin();
                 if (auto it = std::find_if(join->JoinKeys.Items().begin(), join->JoinKeys.Items().end(), [&iu](const auto& cond)
                     {return iu == cond.second;}); it != join->JoinKeys.Items().end()) {

@@ -1,0 +1,18 @@
+#pragma once
+
+#include <util/generic/yexception.h>
+
+namespace NYT {
+
+////////////////////////////////////////////////////////////////////////////////
+
+///
+/// @brief Error that is thrown when trying to read from aborted reader.
+///
+class TInputStreamAbortedError
+    : public yexception
+{ };
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace NYT

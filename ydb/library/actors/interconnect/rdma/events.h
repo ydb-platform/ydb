@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rdma.h"
+#include <ydb/library/actors/core/actorsystem.h>
 #include <ydb/library/actors/core/events.h>
 #include <ydb/library/actors/core/event_local.h>
 #include <ydb/library/actors/util/rc_buf.h>
@@ -196,6 +197,15 @@ namespace NInterconnect::NRdma {
         using TBase = TEvRdmaIoDoneCommon<TEvRdmaIoDone, TSuccess, ERdma::EvRdmaIoDone>;
         using TBase::TBase;
     };
+
+    // Both the QP and the buffers must survive until the SEND completes, even if the actor stops.
+    inline auto MakeSendCallback(NActors::TActorId recipient, TQueuePair::TPtr qp, auto buffers, ui64 cookie = 0) {
+        return [recipient, qp = std::move(qp), buffers = std::move(buffers), cookie](
+                NActors::TActorSystem* as, TEvRdmaIoDone* ev) {
+            as->Send(recipient, ev, 0, cookie);
+            Y_UNUSED(qp, buffers);
+        };
+    }
 
     struct TEvRdmaIoReceiveDone : public TEvRdmaIoDoneCommon<TEvRdmaIoReceiveDone, TSuccessReceive, ERdma::EvRdmaIoReceiveDone> {
         using TBase = TEvRdmaIoDoneCommon<TEvRdmaIoReceiveDone, TSuccessReceive, ERdma::EvRdmaIoReceiveDone>;

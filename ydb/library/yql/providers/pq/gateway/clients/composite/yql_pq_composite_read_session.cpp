@@ -51,7 +51,7 @@ public:
     virtual NThreading::TFuture<void> SubscribeOnUpdate() = 0;
 };
 
-class TDqPqReadBalancerActor final: public TActorBootstrapped<TDqPqReadBalancerActor>, public IActorExceptionHandler {
+class TDqPqReadBalancerActor final: public NActors::TActorWithExceptionHandler<TActorBootstrapped<TDqPqReadBalancerActor>> {
     static constexpr TDuration WAKEUP_PERIOD = TDuration::Seconds(1);
     static constexpr TDuration REPORT_MIN_DELTA = TDuration::Seconds(1);
     static constexpr TDuration HANGING_CHECK_PERIOD = TDuration::Minutes(1);
@@ -345,14 +345,14 @@ private:
     void ScheduleWakeup() {
         if (!WakeupScheduled) {
             WakeupScheduled = true;
-            Schedule(WAKEUP_PERIOD, new TEvents::TEvWakeup(static_cast<ui64>(EWakeup::Periodic)));
+            Schedule(WAKEUP_PERIOD, NActors::NewEvent<TEvents::TEvWakeup>(static_cast<ui64>(EWakeup::Periodic)));
         }
 
         if (const auto sharedController = Controller.lock(); sharedController && !SubscribedOnUpdate) {
             SubscribedOnUpdate = true;
             sharedController->SubscribeOnUpdate().Subscribe(
                 [self = SelfId(), actorSystem = ActorContext().ActorSystem()](const NThreading::TFuture<void>&) {
-                    actorSystem->Send(self, new TEvents::TEvWakeup(static_cast<ui64>(EWakeup::SubscribeOnUpdate)));
+                    actorSystem->Send(self, NActors::NewEvent<TEvents::TEvWakeup>(static_cast<ui64>(EWakeup::SubscribeOnUpdate)));
                 });
         }
     }

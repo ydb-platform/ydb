@@ -18,6 +18,10 @@ struct TArgs_binary_upgrade_set_next_array_pg_type_oid_Policy {
     static constexpr bool VarArgs = false;
     static constexpr std::array<bool, 1> IsFixedArg = {true};
 };
+struct TArgs_binary_upgrade_set_next_attribute_versions_Policy {
+    static constexpr bool VarArgs = false;
+    static constexpr std::array<bool, 1> IsFixedArg = {false};
+};
 struct TArgs_binary_upgrade_set_next_heap_pg_class_oid_Policy {
     static constexpr bool VarArgs = false;
     static constexpr std::array<bool, 1> IsFixedArg = {true};

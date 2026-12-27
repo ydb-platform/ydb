@@ -287,6 +287,7 @@ struct TCmsConfig {
     TDuration StateStorageRestartCooldown;
     NKikimrCms::TLimits TenantLimits;
     NKikimrCms::TLimits ClusterLimits;
+    bool HostDrainAllowStaticToRemain = false;
     TCmsSentinelConfig SentinelConfig;
     TCmsLogConfig LogConfig;
 
@@ -306,6 +307,7 @@ struct TCmsConfig {
         config.SetStateStorageRestartCooldown(StateStorageRestartCooldown.GetValue());
         config.MutableTenantLimits()->CopyFrom(TenantLimits);
         config.MutableClusterLimits()->CopyFrom(ClusterLimits);
+        config.SetHostDrainAllowStaticToRemain(HostDrainAllowStaticToRemain);
         SentinelConfig.Serialize(*config.MutableSentinelConfig());
         LogConfig.Serialize(*config.MutableLogConfig());
     }
@@ -318,6 +320,7 @@ struct TCmsConfig {
         StateStorageRestartCooldown = TDuration::MicroSeconds(config.GetStateStorageRestartCooldown());
         TenantLimits.CopyFrom(config.GetTenantLimits());
         ClusterLimits.CopyFrom(config.GetClusterLimits());
+        HostDrainAllowStaticToRemain = config.GetHostDrainAllowStaticToRemain();
         SentinelConfig.Deserialize(config.GetSentinelConfig());
         LogConfig.Deserialize(config.GetLogConfig());
     }

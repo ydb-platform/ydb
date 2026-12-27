@@ -1,0 +1,5 @@
+SELECT
+    item OR Nothing(Bool?) AS value
+FROM
+    Input
+;

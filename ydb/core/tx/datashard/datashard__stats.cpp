@@ -34,8 +34,69 @@ struct TTableStatsCoroBuilderArgs {
     TInstant StatsUpdateTime;
 };
 
+class TPrivateStatsPageCache {
+public:
+    using TResultEvent = NSharedCache::TEvResult;
+
+    template <class THost>
+    const TSharedData* TryGetIndexPage(
+        THost& host, const TPart* part, const TPageLocation& location, NPage::TGroupId groupId) {
+        auto partStore = CheckedCast<const TPrivatePartStore*>(part);
+        auto info = partStore->PageCollections.at(part->IndexSlot(groupId)).Get();
+        Y_ENSURE(NPage::IsIndexPage(location.Type));
+
+        auto& partPages = Pages[info];
+        auto page = partPages.FindPtr(location.Offset);
+        if (page != nullptr) {
+            return page;
+        }
+
+        PagesSize += location.Size;
+        host.Send(MakeSharedPageCacheId(),
+            NActors::NewEvent<NSharedCache::TEvRequest>(NSharedCache::EPriority::Bkgr, info->PageCollection, TVector<NKikimr::NTable::NPage::TPageLocation>{ location }));
+
+        host.Interrupt();
+        auto ev = host.WaitForPageResult();
+        if (auto status = ev->Get()->Status; status != NKikimrProto::OK) {
+            host.FailPageFetch(status);
+        }
+        host.Resume();
+
+        for (auto& loaded : ev->Get()->Pages) {
+            partPages.emplace(loaded.Offset, TPinnedPageRef(loaded.Page).GetData());
+            PageRefs.emplace_back(std::move(loaded.Page));
+        }
+
+        page = partPages.FindPtr(location.Offset);
+        Y_ENSURE(page != nullptr);
+
+        return page;
+    }
+
+    ui64 GetLoadedSize() const noexcept {
+        return PagesSize;
+    }
+
+    bool HandleEvent(const IEventHandle& ev) {
+        return ev.GetTypeRewrite() == ui32(NSharedCache::EEv::EvUpdated);
+    }
+
+    template <class THost>
+    void Unregister(THost& host) {
+        host.Send(MakeSharedPageCacheId(), NActors::NewEvent<NSharedCache::TEvUnregister>());
+    }
+
+private:
+    THashMap<const NTabletFlatExecutor::TPrivatePageCache::TPageCollection*, THashMap<TPageOffset, TSharedData>> Pages;
+    TVector<TSharedPageRef> PageRefs;
+    ui64 PagesSize = 0;
+};
+
+template <class TPageCache>
 class TTableStatsCoroBuilder : public TActorCoroImpl, private IPages, TTableStatsCoroBuilderArgs {
 private:
+    friend TPageCache;
+    using TPageResultEvent = typename TPageCache::TResultEvent;
     using ECode = TDataShard::TEvPrivate::TEvBuildTableStatsError::ECode;
 
     static constexpr TDuration MaxCoroutineExecutionTime = TDuration::MilliSeconds(5);
@@ -66,13 +127,13 @@ public:
         } catch (const TDtorException&) {
             return; // coroutine terminated
         } catch (const TExTableStatsError& ex) {
-            Send(ReplyTo, new TDataShard::TEvPrivate::TEvBuildTableStatsError(TableId, ex.Code, ex.Message));
+            Send(ReplyTo, NActors::NewEvent<TDataShard::TEvPrivate::TEvBuildTableStatsError>(TableId, ex.Code, ex.Message));
         } catch (const std::exception& exc) {
-            Send(ReplyTo, new TDataShard::TEvPrivate::TEvBuildTableStatsError(TableId, std::current_exception(), exc.what()));
+            Send(ReplyTo, NActors::NewEvent<TDataShard::TEvPrivate::TEvBuildTableStatsError>(TableId, std::current_exception(), exc.what()));
         }
 
-        Send(MakeResourceBrokerID(), new TEvResourceBroker::TEvNotifyActorDied);
-        Send(MakeSharedPageCacheId(), new NSharedCache::TEvUnregister);
+        Send(MakeResourceBrokerID(), NActors::NewEvent<TEvResourceBroker::TEvNotifyActorDied>());
+        PageCache.Unregister(*this);
     }
 
     TResult Locate(const TMemTable*, ui64, ui32) override {
@@ -88,46 +149,26 @@ public:
     }
 
     const TSharedData* TryGetIndexPage(const TPart* part, const TPageLocation& location, TGroupId groupId) override {
-        auto partStore = CheckedCast<const TPartStore*>(part);
-        auto info = partStore->PageCollections.at(part->IndexSlot(groupId)).Get();
-        Y_ENSURE(NPage::IsIndexPage(location.Type));
-
-        auto& partPages = Pages[info];
-        auto page = partPages.FindPtr(location.Offset);
-        if (page != nullptr) {
-            return page;
-        }
-
-        PagesSize += location.Size;
-        Send(MakeSharedPageCacheId(), new NSharedCache::TEvRequest(NSharedCache::EPriority::Bkgr, info->PageCollection, { location }));
-
-        Interrupt();
-        auto ev = WaitForSpecificEvent<NSharedCache::TEvResult>(&TTableStatsCoroBuilder::ProcessUnexpectedEvent);
-        if (auto status = ev->Get()->Status; status != NKikimrProto::OK) {
-            YDB_LOG_ERROR_CTX_COMP(GetActorContext(), NKikimrServices::TABLET_STATS_BUILDER, "Failed to build at datashard for table when requested pages",
-                {"tabletId", TabletId},
-                {"tableId", TableId},
-                {"status", status});
-            throw TExTableStatsError(ECode::FETCH_PAGE_FAILED, NKikimrProto::EReplyStatus_Name(status));
-        }
-        Resume();
-
-        for (auto& loaded : ev->Get()->Pages) {
-            partPages.emplace(loaded.Offset, TPinnedPageRef(loaded.Page).GetData());
-            PageRefs.emplace_back(std::move(loaded.Page));
-        }
-
-        page = partPages.FindPtr(location.Offset);
-        Y_ENSURE(page != nullptr);
-
-        return page;
+        return PageCache.TryGetIndexPage(*this, part, location, groupId);
     }
 
 private:
+    auto WaitForPageResult() {
+        return WaitForSpecificEvent<TPageResultEvent>(&TTableStatsCoroBuilder::ProcessUnexpectedEvent);
+    }
+
+    void FailPageFetch(NKikimrProto::EReplyStatus status) {
+        YDB_LOG_ERROR_CTX_COMP(GetActorContext(), NKikimrServices::TABLET_STATS_BUILDER, "Failed to build at datashard for table when requested pages",
+            {"tabletId", TabletId},
+            {"tableId", TableId},
+            {"status", status});
+        throw TExTableStatsError(ECode::FETCH_PAGE_FAILED, NKikimrProto::EReplyStatus_Name(status));
+    }
+
     void RunImpl() {
         ObtainResources();
 
-        auto ev = MakeHolder<TDataShard::TEvPrivate::TEvBuildTableStatsResult>();
+        auto ev = THolder(NActors::NewEvent<TDataShard::TEvPrivate::TEvBuildTableStatsResult>());
         ev->TableId = TableId;
         ev->StatsUpdateTime = StatsUpdateTime;
         ev->PartCount = Subset->Flatten.size() + Subset->ColdParts.size();
@@ -165,13 +206,16 @@ private:
             {"partCount", ev->PartCount},
             {"hasBorrowedParts", (ev->PartOwners.size() > 1 || (ev->PartOwners.size() == 1 && *ev->PartOwners.begin() != TabletId))},
             {"hasSchemaChanges", ev->HasSchemaChanges},
-            {"loadedSize", PagesSize},
+            {"loadedSize", PageCache.GetLoadedSize()},
             {"spent", NFmt::Do(*Spent)});
 
         Send(ReplyTo, ev.Release());
     }
 
     void ProcessUnexpectedEvent(TAutoPtr<IEventHandle> ev) {
+        if (PageCache.HandleEvent(*ev)) {
+            return;
+        }
         switch (ev->GetTypeRewrite()) {
             case TEvResourceBroker::EvTaskOperationError: {
                 const auto* msg = ev->CastAsLocal<TEvResourceBroker::TEvTaskOperationError>();
@@ -188,10 +232,6 @@ private:
                 break;
             }
 
-            case ui32(NKikimr::NSharedCache::EEv::EvUpdated):
-                // ignore shared cache Dropped events
-                break;
-
             case TEvents::TSystem::Poison:
                 throw TExTableStatsError(ECode::ACTOR_DIED, "Poisoned");
 
@@ -202,7 +242,7 @@ private:
     }
 
     void ObtainResources() {
-        auto submit = MakeHolder<TEvResourceBroker::TEvSubmitTask>(
+        auto submit = NActors::MakeEventUnique<TEvResourceBroker::TEvSubmitTask>(
             /* task id */ 1,
             /* task name */ TStringBuilder() << "build-stats-table-" << TableId << "-tablet-" << TabletId,
             /* cpu & memory */ TResourceValues{{ 1, 0 }},
@@ -210,7 +250,7 @@ private:
             /* priority */ 5,
             /* cookie */ nullptr);
         submit->SetOwner(TabletId);
-        Send(MakeResourceBrokerID(), submit.Release());
+        Send(MakeResourceBrokerID(), submit.release());
 
         auto ev = WaitForSpecificEvent<TEvResourceBroker::TEvResourceAllocated>(&TTableStatsCoroBuilder::ProcessUnexpectedEvent);
         auto msg = ev->Get();
@@ -227,12 +267,14 @@ private:
         CoroutineDeadline = GetCycleCountFast() + DurationToCycles(MaxCoroutineExecutionTime);
     }
 
-    THashMap<const NTabletFlatExecutor::TPrivatePageCache::TPageCollection*, THashMap<TPageOffset, TSharedData>> Pages;
-    TVector<TSharedPageRef> PageRefs;
-    ui64 PagesSize = 0;
+    TPageCache PageCache;
     ui64 CoroutineDeadline;
     TAutoPtr<TSpent> Spent;
 };
+
+THolder<TActorCoroImpl> MakeTableStatsBuilder(TTableStatsCoroBuilderArgs args) {
+    return MakeHolder<TTableStatsCoroBuilder<TPrivateStatsPageCache>>(std::move(args));
+}
 
 class TDataShard::TTxGetTableStats : public NTabletFlatExecutor::TTransactionBase<TDataShard> {
 private:
@@ -246,6 +288,8 @@ public:
     {}
 
     TTxType GetTxType() const override { return TXTYPE_GET_TABLE_STATS; }
+
+    bool IsKeyedOperation() const override { return false; }
 
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         Y_UNUSED(ctx);
@@ -462,7 +506,15 @@ public:
         auto* resourceMetrics = Self->Executor()->GetResourceMetrics();
 
         if (resourceMetrics != nullptr) {
+            const TInstant now = AppData(ctx)->TimeProvider->Now();
+            resourceMetrics->CPU.Increment(0, now);
             resourceMetrics->Fill(*(Result->Record.MutableTabletMetrics()));
+            // Report split CPU usage only together with the total one, so that
+            // schemeshard can tell "not measured yet" from "no keyed load"
+            if (resourceMetrics->CPU.IsValueReady()) {
+                Result->Record.MutableTableStats()->SetCPUWithKeys(resourceMetrics->CPU.GetValueWithKeys());
+                Result->Record.MutableTableStats()->SetCPUWithoutKeys(resourceMetrics->CPU.GetValueWithoutKeys());
+            }
         }
 
         return true;
@@ -675,6 +727,8 @@ public:
         }
     }
 
+    bool IsKeyedOperation() const override { return false; }
+
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         if (Self->State != TShardState::Ready)
             return true;
@@ -770,7 +824,7 @@ public:
                     shadowSubset->ColdParts.end());
             }
 
-            auto builder = new TActorCoro(MakeHolder<TTableStatsCoroBuilder>(
+            auto builder = new TActorCoro(MakeTableStatsBuilder(
                 TTableStatsCoroBuilderArgs{
                     .ReplyTo = ctx.SelfID,
                     .TabletId = Self->TabletID(),
@@ -858,7 +912,8 @@ void TDataShard::CollectCpuUsage(const TActorContext &ctx) {
     auto* metrics = Executor()->GetResourceMetrics();
     TInstant now = AppData(ctx)->TimeProvider->Now();
 
-    // advance CPU usage collector to the current time and report very-very small usage
+    // Advance CPU usage collectors to the current time and report very small
+    // keyless usage from this bookkeeping operation.
     metrics->CPU.Increment(10, now);
     metrics->TryUpdate(ctx);
 

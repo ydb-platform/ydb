@@ -447,6 +447,30 @@ Y_UNIT_TEST_SUITE(TPlan2SvgLoad) {
         UNIT_ASSERT_VALUES_EQUAL(viz.Plans[0]->NodeType, "ResultSet");
     }
 
+    Y_UNIT_TEST(PeakMemoryBarAndCurrentMemoryTimeline) {
+        TVisualizer viz;
+        viz.LoadPlans(TString(R"({"Plan":{"Plans":[
+            {"Node Type":"ResultSet","Plans":[{"Node Type":"Stage","PlanNodeId":1,"Stats":{"Tasks":2,
+                "MaxMemoryUsage":{"Count":2,"Sum":12582912,"Min":4194304,"Max":8388608},
+                "MemoryUsageMB":{"Count":2,"Sum":3,"Min":1,"Max":2,"History":[0,8,1,3]}}}]}
+        ]}})"));
+        const auto svg = viz.PrintSvg();
+        UNIT_ASSERT_C(svg.Contains("<title>Memory 12.00MB</title>"), svg);
+        UNIT_ASSERT_C(svg.Contains("<title>Memory 100%, ∑12.00MB, 4.00MB | 6.00MB | 8.00MB</title>"), svg);
+        UNIT_ASSERT_C(svg.Contains("<title>Max MEM 8.00MB</title>"), svg);
+    }
+
+    Y_UNIT_TEST(LegacyPeakHistoryDoesNotDrawCurrentUsage) {
+        TVisualizer viz;
+        viz.LoadPlans(TString(R"({"Plan":{"Plans":[
+            {"Node Type":"ResultSet","Plans":[{"Node Type":"Stage","PlanNodeId":1,"Stats":{"Tasks":1,
+                "MaxMemoryUsage":{"Count":1,"Sum":4194304,"History":[0,1048576,1,4194304]}}}]}
+        ]}})"));
+        const auto svg = viz.PrintSvg();
+        UNIT_ASSERT_C(svg.Contains("<title>Memory 100%, 4.00MB</title>"), svg);
+        UNIT_ASSERT_C(!svg.Contains("<title>Max MEM "), svg);
+    }
+
     Y_UNIT_TEST(SimplifiedSelectsSimplifiedPlan) {
         const TString plans = R"({
             "Plan": {"Node Type": "Query", "Plans": [{"Node Type": "Full"}]},

@@ -1,0 +1,12 @@
+{
+    "tool": {
+        "type": "simple",
+        "description": "Syntax-driven formatter for C and C++",
+        "definition": {
+            "executable": [
+                "bin",
+                "strictfmt"
+            ]
+        }
+    }
+}

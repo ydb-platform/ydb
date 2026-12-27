@@ -2515,7 +2515,7 @@ waitForNavCache:
             for (const auto& record : result.GetResult().records()) {
                 UNIT_ASSERT_C(readIndex < expectedFills.size(), LabeledOutput(readIndex));
                 UNIT_ASSERT_VALUES_EQUAL(record.sequence_number(), ToString(expectedBaseOffsets[readIndex]));
-                UNIT_ASSERT_VALUES_EQUAL(record.codec(), static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH));
+                UNIT_ASSERT_VALUES_EQUAL(record.codec(), static_cast<i32>(Ydb::Topic::CODEC_BATCH_KAFKA));
                 NKafka::NTest::AssertKafkaBatchPayload(record.data(), 3, expectedFills[readIndex], dataSize, expectedBaseOffsets[readIndex]);
                 ++readIndex;
             }
@@ -2572,7 +2572,7 @@ waitForNavCache:
 
             const auto& record = result.GetResult().records(0);
             UNIT_ASSERT_VALUES_EQUAL(record.sequence_number(), "0");
-            UNIT_ASSERT_VALUES_EQUAL(record.codec(), static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH));
+            UNIT_ASSERT_VALUES_EQUAL(record.codec(), static_cast<i32>(Ydb::Topic::CODEC_BATCH_KAFKA));
             NKafka::NTest::AssertKafkaBatchPayload(record.data(), 3, 'a', dataSize, 0);
 
             shardIterator = result.GetResult().next_shard_iterator();
@@ -2587,7 +2587,7 @@ waitForNavCache:
 
             const auto& record = result.GetResult().records(0);
             UNIT_ASSERT_VALUES_EQUAL(record.sequence_number(), "3");
-            UNIT_ASSERT_VALUES_EQUAL(record.codec(), static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH));
+            UNIT_ASSERT_VALUES_EQUAL(record.codec(), static_cast<i32>(Ydb::Topic::CODEC_BATCH_KAFKA));
             NKafka::NTest::AssertKafkaBatchPayload(record.data(), 3, 'b', dataSize, 3);
 
             shardIterator = result.GetResult().next_shard_iterator();
@@ -2619,7 +2619,7 @@ waitForNavCache:
 
             const auto& record = result.GetResult().records(0);
             UNIT_ASSERT_VALUES_EQUAL(record.sequence_number(), "3");
-            UNIT_ASSERT_VALUES_EQUAL(record.codec(), static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH));
+            UNIT_ASSERT_VALUES_EQUAL(record.codec(), static_cast<i32>(Ydb::Topic::CODEC_BATCH_KAFKA));
             NKafka::NTest::AssertKafkaBatchPayload(record.data(), 3, 'b', dataSize, 3);
         }
     }

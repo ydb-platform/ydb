@@ -1,0 +1,36 @@
+{% extends '//builtin/pypi.ym' %}
+
+{% block pypi_package %}
+configparser
+{% endblock %}
+
+{% block current_version %}4.0.2{% endblock %}
+
+{% block keep_if_exists %}
+{{super()}}
+tests/ya.make
+.dist-info/top_level.txt
+{% endblock %}
+
+{% block original_yaml %}
+{% include 'yamaker.yaml' %}
+{% endblock %}
+
+{% block peerdir_policy %}
+PEERDIR_FROM_POLICY(
+    ALLOW
+    infra/deploy/tools/yd_migrate/lib
+    market/mstat/cubes-web/lib
+    passport/backend/library/isort
+    yql/udfs/common/python/python_arc
+)
+{% endblock %}
+
+{% block patch_after_pypi %}
+ls patches/*.diff | while read patch_file; do
+  patch --input=${patch_file} --strip 1 --no-backup-if-mismatch
+done
+{% endblock %}
+
+{% block patch_source %}
+{% endblock %}

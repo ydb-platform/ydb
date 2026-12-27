@@ -1,0 +1,5 @@
+SELECT
+    YQL::Collect(YQL::Discard(YQL::Skip(YQL::Iterator(values), 16ul))) AS value
+FROM
+    Input
+;

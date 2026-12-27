@@ -57,6 +57,8 @@ public:
 
     TCompactMap(std::initializer_list<value_type> init);
 
+    bool operator==(const TCompactMap& other) const;
+
     [[nodiscard]] bool empty() const;
     size_type size() const;
 

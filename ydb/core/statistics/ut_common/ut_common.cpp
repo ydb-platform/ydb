@@ -834,7 +834,7 @@ std::vector<TResponse> GetStatistics(
         const std::vector<std::optional<ui32>>& columnTags, ui32 nodeIdx) {
     auto statServiceId = NStat::MakeStatServiceID(runtime.GetNodeId(nodeIdx));
 
-    auto evGet = std::make_unique<TEvStatistics::TEvGetStatistics>();
+    auto evGet = NActors::MakeEventUnique<TEvStatistics::TEvGetStatistics>();
     evGet->StatType = statType;
     for (auto tag : columnTags) {
         TRequest req{ .PathId = pathId };
@@ -858,7 +858,7 @@ std::vector<TResponse> GetStatisticsMultiColumn(
         const std::vector<ui32>& columnTags, ui32 nodeIdx) {
     auto statServiceId = NStat::MakeStatServiceID(runtime.GetNodeId(nodeIdx));
 
-    auto evGet = std::make_unique<TEvStatistics::TEvGetStatistics>();
+    auto evGet = NActors::MakeEventUnique<TEvStatistics::TEvGetStatistics>();
     evGet->StatType = statType;
     TRequest req{ .PathId = pathId, .ColumnTags = TColumnTags(columnTags) };
     evGet->StatRequests.push_back(std::move(req));
@@ -913,7 +913,7 @@ void CheckEqHeightHistogram(
         std::optional<ui64> maxTrueRankError) {
     auto statServiceId = NStat::MakeStatServiceID(runtime.GetNodeId(1));
 
-    auto evGet = std::make_unique<TEvStatistics::TEvGetStatistics>();
+    auto evGet = NActors::MakeEventUnique<TEvStatistics::TEvGetStatistics>();
     evGet->StatType = EStatType::EQ_HEIGHT_HISTOGRAM;
     evGet->StatRequests.push_back(TRequest{ .PathId = pathId, .ColumnTags = TColumnTags(columnTags) });
 
@@ -1032,7 +1032,7 @@ static void CheckMultiColumnCountMinSketch(
         const std::optional<std::vector<TCountMinSketchProbes::TProbe>>& probes) {
     auto statServiceId = NStat::MakeStatServiceID(runtime.GetNodeId(1));
 
-    auto evGet = std::make_unique<TEvStatistics::TEvGetStatistics>();
+    auto evGet = NActors::MakeEventUnique<TEvStatistics::TEvGetStatistics>();
     evGet->StatType = EStatType::COUNT_MIN_SKETCH;
     evGet->StatRequests.push_back(TRequest{ .PathId = pathId, .ColumnTags = columnTags });
 
@@ -1268,7 +1268,7 @@ ui64 GetRowCount(TTestActorRuntime& runtime, ui32 nodeIndex, TPathId pathId) {
     NStat::TRequest req;
     req.PathId = pathId;
 
-    auto evGet = std::make_unique<TEvStatistics::TEvGetStatistics>();
+    auto evGet = NActors::MakeEventUnique<TEvStatistics::TEvGetStatistics>();
     evGet->StatType = NStat::EStatType::SIMPLE;
     evGet->StatRequests.push_back(req);
 

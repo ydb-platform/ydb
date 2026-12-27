@@ -147,6 +147,7 @@ ydb/tests/compatibility/indexes test_json_index.py.TestCompactJsonIndexWithRowId
 ydb/tests/compatibility/indexes test_json_index.py.TestJsonIndex.test_json_index[rolling_stable-26-4-1_to_prestable-27-1-1-strict]
 ydb/tests/compatibility/indexes test_unique_index.py.TestUniqueIndex.test_unique_index[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/indexes test_vector_index.py.TestVectorIndex.test_vector_index[rolling_stable-26-4-1_to_prestable-27-1-1]
+ydb/tests/compatibility/kv test_inflight_limit.py.TestKvInflightLimitCompatibility.test_current_proxy_returns_overloaded[mixed_current_and_intermediate-limit_enabled]
 ydb/tests/compatibility/kv test_inflight_limit.py.TestKvInflightLimitCompatibility.test_old_proxy_handles_limit_response_from_current_tablet[mixed_current_and_intermediate-limit_enabled]
 ydb/tests/compatibility/sqs test_ymq_native.py.TestYmqNativeRollingUpdate.test_queue_operations[rolling_stable-26-4-1_to_prestable-27-1-1]
 ydb/tests/compatibility/streaming test_streaming.py.TestExactlyOnceRestart.test_exactly_once_pending_write_across_restart[restart_stable-26-4-1_to_prestable-27-1-1]

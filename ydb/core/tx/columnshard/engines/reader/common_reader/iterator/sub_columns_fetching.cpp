@@ -202,7 +202,7 @@ std::optional<TColumnChunkRestoreInfo::TPathAddress> TColumnChunkRestoreInfo::Re
     const std::shared_ptr<TPartialArray>& array, const NSubColumns::TParsedJsonPath& path) {
     if (const auto* v2 = AsV2(array)) {
         const auto result = v2->ResolvePath(path);
-        return result ? std::optional<TPathAddress>({ result->first, result->second }) : std::nullopt;
+        return result ? std::optional<TPathAddress>(TPathAddress{ result->first, result->second }) : std::nullopt;
     }
     auto result = NSubColumns::ResolveBestPath(array->GetHeader().GetColumnStats(), array->GetHeader().GetOtherStats(), path);
     YDB_LOG_ENSURE(result.IsSuccess(), { "error", result.GetErrorMessage() });

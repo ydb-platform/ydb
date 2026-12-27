@@ -33,7 +33,7 @@ private:
     YDB_READONLY(bool, DictionaryOnly, false);
 
 public:
-    TSubColumnChunkRestoreInfo(const TBlobRange& range, ui32 columnIdx, bool dictionaryOnly = false)
+    TSubColumnChunkRestoreInfo(const TBlobRange& range, const ui32 columnIdx, const bool dictionaryOnly = false)
         : BlobRange(range)
         , ColumnIdx(columnIdx)
         , DictionaryOnly(dictionaryOnly)
@@ -91,6 +91,32 @@ private:
     std::shared_ptr<NArrow::NAccessor::TSubColumnsPartialArray> GetPlanningArray() const;
     TConclusion<std::shared_ptr<arrow::Array>> BuildDictionaryOnlyValues(ui32 columnIndex, ui32 localIndex, const TString& blob) const;
 
+public:
+    TConclusionStatus InitMetadataReader();
+    void InitHeaderReading(const std::shared_ptr<IBlobsReadingAction>& reading, const std::vector<TString>& subColumns,
+        const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths, bool dictionaryOnly);
+    TConclusion<ui64> ReadPayloadHeaders(
+        const std::shared_ptr<IBlobsReadingAction>& reading, const TString& storageId, NBlobOperations::NRead::TCompositeReadBlobs& blobs);
+    bool HasPendingHeaders() const;
+    bool HasPendingPayloadHeaders() const;
+    void SetBodyFilter(std::shared_ptr<NArrow::TColumnFilter> filter);
+    void SetPlanningFilter(std::shared_ptr<NArrow::TColumnFilter> filter);
+
+    ui64 GetColumnRawBytes(ui32 index) const;
+    TString GetColumnName(ui32 index) const;
+    TConclusionStatus RestoreBodies(
+        const std::shared_ptr<NArrow::TColumnFilter>& applyFilter, const NColumnShard::TSubColumnCounters& counters, bool deserialize);
+
+    void SetOthersBlob(const TString& blob) {
+        YDB_LOG_ENSURE(OthersReadData);
+        OthersReadData.reset();
+        OthersBlobs = blob;
+    }
+
+    ui32 GetRecordsCount() const {
+        return ChunkExternalInfo.GetRecordsCount();
+    }
+
     TConclusionStatus FinishDictionaryOnly(const TSubColumnChunkRestoreInfo& chunk, const IDataSource& source) {
         const auto& header = PartialArray->GetHeader();
         const ui32 colIdx = chunk.GetColumnIdx();
@@ -103,22 +129,18 @@ private:
             return TConclusionStatus::Fail(TStringBuilder() << "sub column '" << subColumnName
                                                             << "' dictionary-only restore failed: " << valuesConclusion.GetErrorMessage());
         }
-
         if (!valuesConclusion.GetResult()) {
             return TConclusionStatus::Fail(TStringBuilder() << "sub column '" << subColumnName << "' is not dictionary encoded");
         }
-
         std::shared_ptr<arrow::Array> values = valuesConclusion.DetachResult();
         if (header.GetColumnStats().GetColumnRecordsCount(localIndex) < GetRecordsCount() && values->null_count() == 0) {
             // Some rows have no value for this key: the dictionary itself carries no null variant, add one.
             auto nullValue = NArrow::TStatusValidator::GetValid(arrow::MakeArrayOfNull(values->type(), 1));
             values = NArrow::TStatusValidator::GetValid(arrow::Concatenate({ values, nullValue }));
         }
-
         if (values->length() > Max<ui32>()) {
             return TConclusionStatus::Fail("SubColumns dictionary values count exceeds uint32");
         }
-
         const ui32 dictLen = values->length();
         NArrow::NAccessor::TPartialColumnsData columnsData;
         columnsData.AddColumn(localIndex, std::make_shared<NArrow::NAccessor::TTrivialArray>(values));
@@ -130,48 +152,6 @@ private:
         return TConclusionStatus::Success();
     }
 
-public:
-    TColumnChunkRestoreInfo(const TBlobRange& fullChunkRange, const NArrow::NAccessor::TChunkConstructionData& chunkExternalInfo,
-        const NArrow::NAccessor::NSubColumns::TSettings& settings)
-        : ChunkExternalInfo(chunkExternalInfo)
-        , Settings(settings)
-        , FullChunkRange(fullChunkRange)
-    {
-    }
-
-    static TColumnChunkRestoreInfo BuildEmpty(
-        const NArrow::NAccessor::TChunkConstructionData& chunkExternalInfo, const NArrow::NAccessor::NSubColumns::TSettings& settings) {
-        TColumnChunkRestoreInfo result(TBlobRange(), chunkExternalInfo, settings);
-        result.PartialArray = NArrow::NAccessor::TSubColumnsPartialArray::BuildEmpty(
-            chunkExternalInfo.GetColumnType(), chunkExternalInfo.GetRecordsCount(), settings);
-        return result;
-    }
-
-    TConclusionStatus InitMetadataReader();
-    void InitHeaderReading(const std::shared_ptr<IBlobsReadingAction>& reading, const std::vector<TString>& subColumns,
-        const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths, bool dictionaryOnly);
-    TConclusion<ui64> ReadPayloadHeaders(
-        const std::shared_ptr<IBlobsReadingAction>& reading, const TString& storageId, NBlobOperations::NRead::TCompositeReadBlobs& blobs);
-    bool HasPendingHeaders() const;
-    bool HasPendingPayloadHeaders() const;
-    void SetBodyFilter(std::shared_ptr<NArrow::TColumnFilter> filter);
-    void SetPlanningFilter(std::shared_ptr<NArrow::TColumnFilter> filter);
-
-    void SetOthersBlob(const TString& blob) {
-        YDB_LOG_ENSURE(OthersReadData);
-        OthersReadData.reset();
-        OthersBlobs = blob;
-    }
-
-    ui32 GetRecordsCount() const {
-        return ChunkExternalInfo.GetRecordsCount();
-    }
-
-    ui64 GetColumnRawBytes(ui32 index) const;
-    TString GetColumnName(ui32 index) const;
-    TConclusionStatus RestoreBodies(
-        const std::shared_ptr<NArrow::TColumnFilter>& applyFilter, const NColumnShard::TSubColumnCounters& counters, bool deserialize);
-
     TConclusion<bool> Finish(const IDataSource& source) {
         YDB_LOG_ENSURE(PartialArray && !HasPendingHeaders() && !OthersReadData && !OthersBlobs);
         if (Chunks.size() == 1 && Chunks.begin()->second.GetDictionaryOnly()) {
@@ -180,21 +160,18 @@ public:
             if (status.IsFail()) {
                 return status;
             }
-
             return true;
         }
-
         YDB_LOG_ENSURE(Chunks.empty());
         return false;
     }
 
-    std::optional<ui32> GetDictionaryPrefixSize(ui32 colIndex) const {
+    std::optional<ui32> GetDictionaryPrefixSize(const ui32 colIndex) const {
         const auto additionalData = GetDictionaryAdditionalData(colIndex);
         const auto* dictData = dynamic_cast<const NArrow::NAccessor::TDictionaryAccessorData*>(additionalData.get());
         if (!dictData || !dictData->DictionaryBlobSize) {
             return std::nullopt;
         }
-
         return dictData->DictionaryBlobSize;
     }
 
@@ -207,53 +184,45 @@ public:
         if (!PartialArray) {
             return std::nullopt;
         }
-
         if (PartialArray->HasSubColumnData(subColumnName)) {
             return false;
         }
-
         const auto path = ResolvePath(PartialArray, parsedPath);
         if (!path || !path->IsColumn) {
             return false;
         }
-
         const auto body = GetReadRange(path->Index, true, true);
         if (!body) {
             return std::nullopt;
         }
-
         const auto prefix = GetDictionaryPrefixSize(path->Index);
         return prefix && *prefix <= body->Size;
     }
 
     void InitReading(const std::shared_ptr<IBlobsReadingAction>& reading, const std::vector<TString>& subColumns,
-        const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths, bool dictionaryOnly) {
+        const std::vector<NArrow::NAccessor::NSubColumns::TParsedJsonPath>& parsedPaths, const bool dictionaryOnly) {
         YDB_LOG_ENSURE(PartialArray && !HasPendingHeaders());
         ReadingInitialized = true;
         if (PlanningFilter && PlanningFilter->IsTotalDenyFilter()) {
             return;
         }
-
         const auto planningArray = GetPlanningArray();
         for (ui32 i = 0; i < subColumns.size(); ++i) {
             if (planningArray->HasSubColumnData(subColumns[i])) {
                 continue;
             }
-
             const auto path = ResolvePath(planningArray, parsedPaths[i]);
             if (path && path->IsColumn) {
                 const ui32 index = path->Index;
                 if (Chunks.contains(index)) {
                     continue;
                 }
-
                 const auto body = GetReadRange(index, true, dictionaryOnly);
                 YDB_LOG_ENSURE(body);
                 auto prefix = dictionaryOnly ? GetDictionaryPrefixSize(index) : std::nullopt;
                 if (prefix && *prefix > body->Size) {
                     prefix.reset();
                 }
-
                 const auto range = FullChunkRange.BuildSubset(body->Offset, prefix.value_or(body->Size));
                 reading->AddRange(range);
                 AddFetchData(range, index, prefix.has_value());
@@ -278,7 +247,6 @@ public:
         if (result.IsFail()) {
             return result;
         }
-
         PartialArray = result.DetachResult();
         return TConclusionStatus::Success();
     }
@@ -289,6 +257,22 @@ public:
         PartialArray = std::static_pointer_cast<NArrow::NAccessor::TSubColumnsPartialArray>(accessor);
     }
 
+    TColumnChunkRestoreInfo(const TBlobRange& fullChunkRange, const NArrow::NAccessor::TChunkConstructionData& chunkExternalInfo,
+        const NArrow::NAccessor::NSubColumns::TSettings& settings)
+        : ChunkExternalInfo(chunkExternalInfo)
+        , Settings(settings)
+        , FullChunkRange(fullChunkRange)
+    {
+    }
+
+    static TColumnChunkRestoreInfo BuildEmpty(
+        const NArrow::NAccessor::TChunkConstructionData& chunkExternalInfo, const NArrow::NAccessor::NSubColumns::TSettings& settings) {
+        TColumnChunkRestoreInfo result(TBlobRange(), chunkExternalInfo, settings);
+        result.PartialArray = NArrow::NAccessor::TSubColumnsPartialArray::BuildEmpty(
+            chunkExternalInfo.GetColumnType(), chunkExternalInfo.GetRecordsCount(), settings);
+        return result;
+    }
+
     const THashMap<ui32, TSubColumnChunkRestoreInfo>& GetChunks() const {
         return Chunks;
     }
@@ -297,7 +281,7 @@ public:
         return Chunks;
     }
 
-    void AddFetchData(const TBlobRange& subRange, ui32 colIndex, bool dictionaryOnly = false) {
+    void AddFetchData(const TBlobRange& subRange, const ui32 colIndex, const bool dictionaryOnly = false) {
         YDB_LOG_ENSURE(Chunks.try_emplace(colIndex, subRange, colIndex, dictionaryOnly).second);
     }
 };
@@ -343,7 +327,6 @@ private:
         if (ReadError) {
             return TConclusionStatus::Fail(*ReadError);
         }
-
         const bool usedDictionaryOnly = ReadPlanner.IsDictionaryOnly();
         YDB_LOG_ENSURE(NeedToAddResource || !usedDictionaryOnly);
         NArrow::NAccessor::TCompositeChunkedArray::TBuilder compositeBuilder(ChunkExternalInfo.GetColumnType());
@@ -352,26 +335,22 @@ private:
             if (conclusion.IsFail()) {
                 return conclusion;
             }
-
             YDB_LOG_ENSURE(*conclusion == (usedDictionaryOnly && chunk.GetFullChunkRange().GetSize()), { "entity", GetEntityId() });
             if (NeedToAddResource || chunk.GetFullChunkRange().GetSize()) {
                 compositeBuilder.AddChunk(chunk.GetPartialArray());
             }
         }
-
         if (NeedToAddResource) {
             context.GetAccessors().AddVerified(GetEntityId(), compositeBuilder.Finish(), true);
         } else {
             context.GetAccessors().Upsert(GetEntityId(), compositeBuilder.Finish(), false);
         }
-
         if (usedDictionaryOnly) {
             const auto& filter = context.GetAccessors().GetFilter();
             YDB_LOG_ENSURE(NCommon::IsDictionaryOnlyFetchCompatible(filter), { "filter", filter.DebugString() });
             context.GetSource().MutableStageData().MarkDictionaryOnlyFetch(GetEntityId());
             context.GetSource().GetContext()->GetCommonContext()->GetCounters().OnDictionaryOnlyOptimization();
         }
-
         return TConclusionStatus::Success();
     }
 
@@ -379,7 +358,6 @@ private:
         if (ReadError) {
             return;
         }
-
         YDB_LOG_ENSURE(ColumnChunks.size());
         YDB_LOG_ENSURE(!!StorageId);
         TBlobsAction blobsAction(StoragesManager, NBlobOperations::EConsumer::SCAN);
@@ -394,7 +372,6 @@ private:
                     if (!ReadError) {
                         ReadError = result.GetErrorMessage();
                     }
-
                 } else {
                     const auto headerDuration = TInstant::Now() - headerStart;
                     const auto columnLoader = SourceSchema->GetColumnLoaderVerified(GetEntityId());
@@ -404,7 +381,6 @@ private:
                         Source.GetSourceId(), GetEntityId(), columnName, headerDuration, chunkIndex, blobBytes, blobBytes);
                     Source.AddBytesRead(blobBytes);
                 }
-
             } else if (!!i.GetHeaderRange()) {
                 const auto headerStart = TInstant::Now();
                 const TString readBlob = blobs.ExtractVerified(*StorageId, *i.GetHeaderRange());
@@ -417,11 +393,9 @@ private:
                         if (!ReadError) {
                             ReadError = conclusion.GetErrorMessage();
                         }
-
                         ++chunkIndex;
                         continue;
                     }
-
                     const auto headerDuration = TInstant::Now() - headerStart;
                     auto columnLoader = SourceSchema->GetColumnLoaderVerified(GetEntityId());
                     TString columnName = columnLoader->GetField() ? TString(columnLoader->GetField()->name()) : TString("unknown");
@@ -438,7 +412,6 @@ private:
                     } else {
                         size = *fullHeader;
                     }
-
                     YDB_LOG_ENSURE(blob.size() < size,
                         {"blob", blob.size()},
                         {"size", size});
@@ -446,7 +419,6 @@ private:
                     reading->AddRange(headerRange);
                     i.SetHeaderRange(headerRange);
                 }
-
             } else {
                 if (!!i.GetOthersReadData()) {
                     const auto dataStart = TInstant::Now();
@@ -460,7 +432,6 @@ private:
                         Source.GetSourceId(), GetEntityId(), columnName, dataDuration, "others", chunkIndex, blobBytes, rawBytes);
                     Source.AddBytesRead(blobBytes);
                 }
-
                 for (auto&& [columnIndex, chunkData] : i.MutableChunks()) {
                     if (!!chunkData.GetBlobRangeOptional()) {
                         const auto dataStart = TInstant::Now();
@@ -477,14 +448,11 @@ private:
                     }
                 }
             }
-
             ++chunkIndex;
         }
-
         if (ReadError) {
             return;
         }
-
         for (auto& chunk : ColumnChunks) {
             if (!ReadPlanner.IsDictionaryOnly() && chunk.HasPartialArray()) {
                 const auto result = chunk.RestoreBodies(
@@ -495,7 +463,6 @@ private:
                 }
             }
         }
-
         ReadPlanner.InitNextReading(ColumnChunks, reading, SubColumns, ParsedPaths);
         nextRead.Add(reading);
     }
@@ -519,7 +486,6 @@ private:
             // Existing (row-aligned) accessor or several keys of the column: dictionary values cannot replace rows.
             ReadPlanner.DisableDictionaryOnly();
         }
-
         std::vector<std::shared_ptr<NArrow::NAccessor::IChunkedArray>> chunks;
         if (!NeedToAddResource) {
             if (accessor->GetType() == NArrow::NAccessor::IChunkedArray::EType::CompositeChunkedArray) {
@@ -529,7 +495,6 @@ private:
                 chunks.emplace_back(accessor);
             }
         }
-
         ui32 resChunkIdx = 0;
         ui32 recordOffset = 0;
         for (ui32 chunkIdx = 0; chunkIdx < columnChunks.size(); ++chunkIdx) {
@@ -549,7 +514,6 @@ private:
                         ColumnChunks.back().SetBodyFilter(
                             std::make_shared<NArrow::TColumnFilter>(appliedFilter->Slice(recordOffset, meta.GetRecordsCount())));
                     }
-
                     ++resChunkIdx;
                 } else {
                     const auto result = ColumnChunks.back().InitMetadataReader();
@@ -557,21 +521,17 @@ private:
                         ReadError = result.GetErrorMessage();
                         return;
                     }
-
                     if (const auto& appliedFilter = context.GetAccessors().GetAppliedFilter()) {
                         ColumnChunks.back().SetPlanningFilter(
                             std::make_shared<NArrow::TColumnFilter>(appliedFilter->Slice(recordOffset, meta.GetRecordsCount())));
                     }
                 }
-
             } else {
                 ColumnChunks.emplace_back(TColumnChunkRestoreInfo::BuildEmpty(ChunkExternalInfo.GetSubset(meta.GetRecordsCount()), Settings));
             }
-
             recordOffset += meta.GetRecordsCount();
             itFinished = !itFilter.Next(meta.GetRecordsCount());
         }
-
         YDB_LOG_ENSURE(NeedToAddResource || (resChunkIdx == chunks.size()));
         YDB_LOG_ENSURE(itFinished,
             {"filter", itFilter.DebugString()},
@@ -598,7 +558,6 @@ public:
         for (const auto& subColumn : SubColumns) {
             JsonPaths.emplace_back(NArrow::NAccessor::NSubColumns::ToJsonPath(subColumn));
         }
-
         for (const auto& jsonPath : JsonPaths) {
             auto parsedPath = NArrow::NAccessor::NSubColumns::ParseJsonPathAsSubcolumn(jsonPath);
             YDB_LOG_ENSURE(parsedPath.IsSuccess(),
@@ -606,7 +565,6 @@ public:
                 {"error", parsedPath.GetErrorMessage()});
             ParsedPaths.emplace_back(parsedPath.DetachResult());
         }
-
         const auto loader = sourceSchema->GetColumnLoaderVerified(GetEntityId());
         YDB_LOG_ENSURE(loader->GetAccessorConstructor()->GetType() == NArrow::NAccessor::IChunkedArray::EType::SubColumnsArray,
             {"type", loader->GetAccessorConstructor()->GetType()});

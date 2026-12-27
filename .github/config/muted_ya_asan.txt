@@ -25,6 +25,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.TestOneDeadAct
 ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.TestOneDeadAllRestartMirror3dcMemoryLimit10_KB
 ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.TestOneDeadAllRestartMirror3of4MemoryLimit10_KB
 ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.TestOneDeadMirror3of4MemoryLimit10_KB
+ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.TestRandomizedPersistentMirror3dc
 ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.TestTwoDeadAllAliveInactiveMirror3dcMemoryLimit10_KB
 ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.TestTwoDeadInactiveMirror3dcMemoryLimit10_KB
 ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.TestTwoDeadSomeAliveInactiveMirror3dcMemoryLimit10_KB
@@ -68,6 +69,14 @@ ydb/core/kqp/ut/indexes/prefixed_vector unittest.[*/*] chunk
 ydb/core/kqp/ut/indexes/vector KqpHnswIndexes.HnswRankedCosineScoreTransportMatchesGenericReads+SimilarityIndex-SimilarityOrder
 ydb/core/kqp/ut/indexes/vector KqpHnswIndexes.HnswRankedCosineScoreTransportMatchesGenericReads-SimilarityIndex+SimilarityOrder
 ydb/core/kqp/ut/indexes/vector KqpHnswIndexes.HnswRankedCosineScoreTransportMatchesGenericReads-SimilarityIndex-SimilarityOrder
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.AccountDefaultPool+SchedulerMemory
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.CosineMatchesGenericAndFallsBack+SimilarityIndex+SimilarityOrder
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.CosineMatchesGenericAndFallsBack+SimilarityIndex-SimilarityOrder
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.CosineMatchesGenericAndFallsBack-SimilarityIndex+SimilarityOrder
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.CosineMatchesGenericAndFallsBack-SimilarityIndex-SimilarityOrder
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.InnerProductMatchesGenericAndFallsBack
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.ManhattanMatchesGenericAndFallsBack
+ydb/core/kqp/ut/indexes/vector KqpSpecializedVectorExecution.MatchesGenericAndFallsBack
 ydb/core/kqp/ut/indexes/vector KqpVectorIndexes.OrderByCosineDistanceNotNullableLevel3WithOverlap-EnableIndexStreamWrite
 ydb/core/kqp/ut/indexes/vector KqpVectorIndexes.OrderByCosineLevel2+Nullable+UseSimilarity
 ydb/core/kqp/ut/indexes/vector KqpVectorIndexes.OrderByCosineLevel2WithCover+Nullable+EnableIndexStreamWrite
@@ -121,6 +130,7 @@ ydb/core/kqp/ut/rbo/fallback KqpRboYql.SysViewNodes+NewRbo
 ydb/core/kqp/ut/rbo/fallback KqpRboYql.SysViewNodes-NewRbo
 ydb/core/kqp/ut/rbo/join_order KqpJoinOrderNewRbo.TPCDS
 ydb/core/kqp/ut/rbo/join_order unittest.[*/*] chunk
+ydb/core/kqp/ut/rbo/reads KqpRboYql.OrderedIndexLookupMergesShards
 ydb/core/kqp/ut/rbo/snapshot KqpRboSnapshot.TPCDS+ColumnStore
 ydb/core/kqp/ut/rbo/snapshot unittest.[*/*] chunk
 ydb/core/kqp/ut/rbo/workloads KqpRboYql.TPCDS_YQL
@@ -196,6 +206,7 @@ ydb/core/mind/hive/ut THiveTest.TestShrinkStoragePoolWithReboots
 ydb/core/mind/hive/ut THiveTestWithTenants.TestDrain
 ydb/core/mon/ut MessageBusHttp.RejectsInvalidJsonAndKeepsServingRequests
 ydb/core/mon/ut unittest.sole chunk
+ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/ut TWriteRequestWithPBufferReplicationTest.ShouldForwardChecksumsOnIndirectWrite
 ydb/core/persqueue/public/describer/ut TDescriberTests.NotTopicWithDescribeAccess
 ydb/core/persqueue/public/describer/ut TDescriberTests.TopicInDatabaseWithSlashInName
 ydb/core/persqueue/public/describer/ut TDescriberTests.TopicWithFederationRootMultipleAccounts
@@ -209,6 +220,7 @@ ydb/core/transfer/ut/column_table Transfer_ColumnTable.BigBatchSize_Remote
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranuleStrKey_PKString
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranuleStrKey_PKUtf8
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_PKInt32
+ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_PKInt64
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_PKUInt32
 ydb/core/tx/columnshard/ut_rw unittest.[*/*] chunk
 ydb/core/tx/datashard/ut_change_exchange Cdc.BuildingDefaultColumnThenCancel+Reboot
@@ -223,6 +235,7 @@ ydb/core/tx/datashard/ut_lock_rows unittest.[*/*] chunk
 ydb/core/tx/datashard/ut_locks_transfer DataShardLocksTransfer.InconsistentWsnBranchesBreakLock
 ydb/core/tx/datashard/ut_locks_transfer DataShardLocksTransfer.LegacySnapshotBreaksLock+CurrentFormat
 ydb/core/tx/datashard/ut_locks_transfer unittest.sole chunk
+ydb/core/tx/datashard/ut_replication DataShardReplication.ShouldRejectReplicationChangesWhenChangesQueueItemsLimitIsLoweredAtRuntime
 ydb/core/tx/datashard/ut_replication DataShardReplication.ShouldSendEachCompositeKeyRecordToOneShardWhenSplitBorderIsPrefix
 ydb/core/tx/datashard/ut_replication unittest.sole chunk
 ydb/core/tx/datashard/ut_truncate unittest.sole chunk
@@ -272,6 +285,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRe
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneWaitsForIndexStreamCreateOfParkedTable
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneWaitsForIndexStreamCreateOfParkedTableAcrossReboot
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneWaitsForStreamCleanupOfBlockedJoin
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneWithUnreachableSourceCancelsIndexStreamCreate
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneWithoutSourceConnectionCancelsIndexStreamCreate
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.FailedCleanupKeepsJoinBackoff
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.FailedStreamDropOfBlockedJoinIsRetriedByNewRemover
@@ -289,10 +303,13 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.ParkedTable
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.PauseCompletesWhenTheLastJoinFails
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.StoppedIndexCreatorIsNotAFailedTarget
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.StreamOnlyCleanupResetsRemovalBackoff
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.CatalogWithoutIdentityStoresItFromItsWalk
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ExternalDdlWalkIsThrottled
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.FallbackAfterPauseAllowsSourceChange
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.FallbackAllowsSourceChange
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.FallbackFailsHeldWorkerError
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ForeignSourceDatabaseKeepsReplica
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.ForeignTableDescribeDoesNotJoinItsIndexes
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.IdleRoundSkipsTheWalk
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.InitialRoundIsTheDiscovery
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncRounds.LegacyAdoptionShowsBuildingIndex+DoneWhileDeferred
@@ -373,12 +390,24 @@ ydb/core/tx/schemeshard/ut_index_build unittest.[*/*] chunk
 ydb/core/tx/schemeshard/ut_truncate_table_simple TruncateTable.TruncateReadOnlyTableFails
 ydb/core/tx/schemeshard/ut_truncate_table_simple TruncateTable.TruncateTableWithFulltextRelevance
 ydb/core/tx/schemeshard/ut_truncate_table_simple unittest.sole chunk
+ydb/public/sdk/cpp/src/client/persqueue_public/ut ReadSessionImplTest.DataReceivedCallback
+ydb/public/sdk/cpp/src/client/persqueue_public/ut ReadSessionImplTest.DecompressZstdEmptyMessage
+ydb/public/sdk/cpp/src/client/persqueue_public/ut ReadSessionImplTest.LOGBROKER_7702
+ydb/public/sdk/cpp/src/client/persqueue_public/ut ReadSessionImplTest.PartitionStreamCallbacks
+ydb/public/sdk/cpp/src/client/persqueue_public/ut ReadSessionImplTest.SimpleDataHandlersWithGracefulReleaseWithCommit
 ydb/public/sdk/cpp/src/client/persqueue_public/ut RetryPolicy.TWriteSession_SeqNoShift
+ydb/public/sdk/cpp/src/client/persqueue_public/ut unittest.[*/*] chunk
+ydb/public/sdk/cpp/src/client/persqueue_public/ut/with_offset_ranges_mode_ut ReadSessionImplTest.DataReceivedCallback
+ydb/public/sdk/cpp/src/client/persqueue_public/ut/with_offset_ranges_mode_ut ReadSessionImplTest.LOGBROKER_7702
+ydb/public/sdk/cpp/src/client/persqueue_public/ut/with_offset_ranges_mode_ut ReadSessionImplTest.PartitionStreamCallbacks
+ydb/public/sdk/cpp/src/client/persqueue_public/ut/with_offset_ranges_mode_ut ReadSessionImplTest.SimpleDataHandlersWithGracefulReleaseWithCommit
+ydb/public/sdk/cpp/src/client/persqueue_public/ut/with_offset_ranges_mode_ut unittest.[*/*] chunk
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut BasicUsage.Producer_BlockingWrite
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut BasicUsage.Producer_WriteAfterCloseAsyncMainWorker
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut BasicUsage.ReadWithRestartsAndLargeData
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut BasicUsage.ReadWithRestartsAndLargeDataAndShuffle
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut LocalPartition.WithoutPartitionWithRestart
+ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut ReaderMetrics.AbandonedTaskHandsOverOnlyCodecSamples
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut TxUsage.ReadRuleGeneration
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut TxUsage.Sinks_Oltp_WriteToTopics_3_Query
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut TxUsage.WriteToTopic_Demo_22_RestartAfterCommit_Query
@@ -1758,3 +1787,42 @@ ydb/tests/stress/transfer/tests test_workload.py.TestYdbWorkload.test[row-remote
 ydb/tests/stress/vector_workload/tests test_workload.py.TestYdbVectorWorkload.test
 ydb/tests/stress/viewer/tests test_workload.py.TestYdbWorkload.test
 ydb/tests/tools/kqprun/tests/replication test_replication.py.test_initial_scan_and_live_updates[root]
+ydb/tools/query_replay/ut test_query_replay_basic.py.TestQueryReplayBasic.test_compile_error_is_reported[local]
+ydb/tools/query_replay/ut test_query_replay_basic.py.TestQueryReplayBasic.test_compile_error_is_reported[yt]
+ydb/tools/query_replay/ut test_query_replay_basic.py.TestQueryReplayBasic.test_happy_path[local]
+ydb/tools/query_replay/ut test_query_replay_basic.py.TestQueryReplayBasic.test_happy_path[yt]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-datetime-local]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-datetime-yt]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-insert-returning-local]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-insert-returning-yt]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-replace-into-local]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-replace-into-yt]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-update-local]
+ydb/tools/query_replay/ut test_query_replay_compile.py.TestQueryReplayCompile.test_compile_queries[compile-update-yt]
+ydb/tools/query_replay/ut test_query_replay_fallback.py.TestQueryReplayFallback.test_guc_dump_off_by_default[local]
+ydb/tools/query_replay/ut test_query_replay_fallback.py.TestQueryReplayFallback.test_guc_dump_off_by_default[yt]
+ydb/tools/query_replay/ut test_query_replay_fallback.py.TestQueryReplayFallback.test_guc_survives_legacy_fallback_retry[local]
+ydb/tools/query_replay/ut test_query_replay_fallback.py.TestQueryReplayFallback.test_guc_survives_legacy_fallback_retry[yt]
+ydb/tools/query_replay/ut test_query_replay_fallback.py.TestQueryReplayFallback.test_replay_retries_with_legacy_optimizer[force-legacy-fallback-local]
+ydb/tools/query_replay/ut test_query_replay_fallback.py.TestQueryReplayFallback.test_replay_retries_with_legacy_optimizer[force-legacy-fallback-yt]
+ydb/tools/query_replay/ut test_query_replay_fallback.py.TestQueryReplayFallback.test_replay_retries_with_legacy_optimizer[row-table-fallback-local]
+ydb/tools/query_replay/ut test_query_replay_fallback.py.TestQueryReplayFallback.test_replay_retries_with_legacy_optimizer[row-table-fallback-yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_deliberate_plan_mismatch_is_detected[local]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_deliberate_plan_mismatch_is_detected[yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-delete-erase-local]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-delete-erase-yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-fullscan-encoded-proto-local]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-fullscan-encoded-proto-yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-fullscan-local]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-fullscan-yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-lookup-local]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-lookup-yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-upsert-write-local]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-upsert-write-yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans_known_false_positives[extra-writing-new-index-local]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans_known_false_positives[extra-writing-new-index-yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans_known_false_positives[extra-writing-old-index-local]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans_known_false_positives[extra-writing-old-index-yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans_known_false_positives[insert-returning-yt]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans_known_false_positives[update-indexes-local]
+ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans_known_false_positives[update-indexes-yt]

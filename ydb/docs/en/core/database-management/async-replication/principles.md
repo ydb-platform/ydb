@@ -231,4 +231,5 @@ By default, dropping a replication instance removes its changefeeds. With `FORCE
 
 - [Choosing a migration method](../../recipes/async-replication/index.md).
 - [Migration using asynchronous replication](../../recipes/async-replication/migration.md).
+- [Start replication with an initial scan](initial-scan.md).
 - [Initial synchronization using a backup](initial-sync.md).

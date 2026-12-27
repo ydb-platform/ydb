@@ -35,18 +35,12 @@ items:
     href: async-replication/index.md
   - name: Принцип работы, согласованность и ограничения
     href: async-replication/principles.md
+  - name: Запуск репликации с первоначальным сканированием
+    href: async-replication/initial-scan.md
   - name: Первоначальная синхронизация с помощью резервного копирования и восстановления
     href: async-replication/initial-sync.md
-  - name: "Приостановка, возобновление, завершение и удаление"
+  - name: Управление репликацией
     href: async-replication/management.md
-  - name: Связанные сценарии и справочники
-    items:
-    - name: CREATE ASYNC REPLICATION
-      href: ../yql/reference/syntax/create-async-replication.md
-    - name: ALTER ASYNC REPLICATION
-      href: ../yql/reference/syntax/alter-async-replication.md
-    - name: DROP ASYNC REPLICATION
-      href: ../yql/reference/syntax/drop-async-replication.md
 - name: Резервное копирование и восстановление
   href: ../devops/backup-and-recovery/index.md
 - name: Рецепты резервного копирования

@@ -41,20 +41,13 @@ items:
   - name: How it works, consistency, and restrictions
     href: async-replication/principles.md
     when: feature_async_replication
+  - name: Start replication with an initial scan
+    href: async-replication/initial-scan.md
   - name: Initial synchronization using backup and restore
     href: async-replication/initial-sync.md
-  - name: "Pausing, resuming, completing, and dropping replication"
+  - name: Managing replication
     href: async-replication/management.md
     when: feature_async_replication
-  - name: Related scenarios and references
-    when: feature_async_replication
-    items:
-    - name: CREATE ASYNC REPLICATION
-      href: ../yql/reference/syntax/create-async-replication.md
-    - name: ALTER ASYNC REPLICATION
-      href: ../yql/reference/syntax/alter-async-replication.md
-    - name: DROP ASYNC REPLICATION
-      href: ../yql/reference/syntax/drop-async-replication.md
 - name: Backup and restore
   href: ../devops/backup-and-recovery/index.md
 - name: Backup recipes

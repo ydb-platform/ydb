@@ -11,6 +11,8 @@
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
+#include <span>
+
 namespace NKikimr::NUdfStore::NWasm {
 
 struct TNamedModuleBytecode {
@@ -38,7 +40,7 @@ private:
 };
 
 void InvokeUdfExport(NYdb::NWasm::IWebAssemblyCompartment* compartment, void* runtimeFunction, const TString& functionNameForErrors,
-    uintptr_t context, uintptr_t result, const TVector<uintptr_t>& args);
+    uintptr_t context, uintptr_t result, std::span<const uintptr_t> args);
 
 void InvokeUdfExport(NYdb::NWasm::IWebAssemblyCompartment* compartment, const TString& functionName, uintptr_t context, uintptr_t result,
     const TVector<uintptr_t>& args);

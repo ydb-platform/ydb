@@ -81,6 +81,9 @@ private:
     TType* ResultType_ = nullptr;
     ITypeInfoHelper::TPtr TypeInfoHelper_;
     TDeclaredResultShape ResultShape_;
+    TVector<TBridgeKinds> ArgKinds_;
+    TString ExportName_;
+    TString ExportKey_;
 };
 
 class TWasmSoModule: public IUdfModule {

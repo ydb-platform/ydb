@@ -12,6 +12,7 @@
 #include <util/string/builder.h>
 #include <util/string/printf.h>
 
+#include <array>
 #include <bit>
 #include <limits>
 
@@ -197,30 +198,36 @@ std::string ReadGuestExceptionMessage(IWebAssemblyCompartment* compartment, void
 }   // namespace
 
 void InvokeUdfExport(IWebAssemblyCompartment* compartment, void* runtimeFunction, const TString& functionNameForErrors, uintptr_t context,
-    uintptr_t result, const TVector<uintptr_t>& args)
+    uintptr_t result, std::span<const uintptr_t> args)
 {
     if (runtimeFunction == nullptr) {
         ythrow yexception() << "Unknown wasm export: " << functionNameForErrors;
     }
 
     constexpr size_t kMaxArgs = 32;
-    const size_t totalArgs = 2 + args.size();
-    if (totalArgs > kMaxArgs) {
+    constexpr size_t kImplicitArgs = 2;   // context and result slot
+    if (args.size() > kMaxArgs - kImplicitArgs) {
         ythrow yexception() << "Too many wasm UDF arguments: " << args.size();
     }
 
-    std::array<EWebAssemblyValueType, kMaxArgs> argumentTypes;
-    for (size_t i = 0; i < totalArgs; ++i) {
-        argumentTypes[i] = EWebAssemblyValueType::UintPtr;
-    }
-    const auto runtimeType = GetTypeId(
-        /*intrinsic*/ false, EWebAssemblyValueType::Void, TRange(argumentTypes.data(), totalArgs));
+    const size_t totalArgs = kImplicitArgs + args.size();
+    // Every bridge export uses the same pointer-only ABI, keyed by its arity.
+    static const auto runtimeTypes = [] {
+        std::array<TWebAssemblyRuntimeType, kMaxArgs + 1> types{};
+        std::array<EWebAssemblyValueType, kMaxArgs> params;
+        params.fill(EWebAssemblyValueType::UintPtr);
+        for (size_t i = kImplicitArgs; i <= kMaxArgs; ++i) {
+            types[i] = GetTypeId(false, EWebAssemblyValueType::Void, TRange(params.data(), i));
+        }
+        return types;
+    }();
+    const auto runtimeType = runtimeTypes[totalArgs];
 
     std::array<TWavmPodValue, kMaxArgs> wavmArgs{};
     wavmArgs[0].Data = context;
     wavmArgs[1].Data = result;
     for (size_t i = 0; i < args.size(); ++i) {
-        wavmArgs[2 + i].Data = args[i];
+        wavmArgs[kImplicitArgs + i].Data = args[i];
     }
 
     try {

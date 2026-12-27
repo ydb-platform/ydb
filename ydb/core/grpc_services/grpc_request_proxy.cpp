@@ -140,7 +140,7 @@ private:
     }
 
     template<typename TEvent>
-    void HandleBootstrapClusterEvent(TAutoPtr<TEventHandle<TEvent>>& event);
+    void CheckRequestWithoutSchemeBoard(TAutoPtr<TEventHandle<TEvent>>& event, const TString& databaseName = {});
     template<typename TEvent>
     static NRuntimeEvents::EType GetRuntimeEventType(TAutoPtr<TEventHandle<TEvent>>& event);
 
@@ -196,8 +196,7 @@ private:
         if (state.State == NYdbGrpc::TAuthState::AS_NOT_PERFORMED) {
             const auto eventType = GetRuntimeEventType(event);
             if (eventType == NRuntimeEvents::EType::BOOTSTRAP_CLUSTER) {
-                // Allow handle bootstrap cluster event without database
-                HandleBootstrapClusterEvent(event);
+                CheckRequestWithoutSchemeBoard(event);
                 return;
             }
             const auto& maybeDatabaseName = requestBaseCtx->GetDatabaseName();
@@ -233,6 +232,11 @@ private:
             auto it = Databases.find(databaseName);
             if (it != Databases.end() && it->second.IsDatabaseReady()) {
                 database = &it->second;
+            } else if (eventType == NRuntimeEvents::EType::CLUSTER_MANAGEMENT &&
+                       !maybeDatabaseName && !requestBaseCtx->GetYdbToken() &&
+                       !requestBaseCtx->FindClientCertPropertyValues().empty()) {
+                CheckRequestWithoutSchemeBoard(event, databaseName);
+                return;
             } else {
                 // No given database found, start update if possible
                 if (!DeferAndStartUpdate(databaseName, event, requestBaseCtx)) {
@@ -485,18 +489,18 @@ bool TGRpcRequestProxyImpl::IsAuthStateOK(const IRequestProxyCtx& ctx) {
 }
 
 template<typename TEvent>
-void TGRpcRequestProxyImpl::HandleBootstrapClusterEvent(TAutoPtr<TEventHandle<TEvent>>& event) {
+void TGRpcRequestProxyImpl::CheckRequestWithoutSchemeBoard(TAutoPtr<TEventHandle<TEvent>>& event, const TString& databaseName) {
     IRequestProxyCtx* requestProxyCtx = event->Get();
     if (requestProxyCtx->IsClientLost()) {
-        // Any status here
         YDB_LOG_DEBUG_CTX(*TlsActivationContext, "Client was disconnected before processing request (grpc request proxy)");
         requestProxyCtx->ReplyWithYdbStatus(Ydb::StatusIds::UNAVAILABLE);
         return;
     }
 
     TSchemeBoardEvents::TDescribeSchemeResult schemeData;
-    TIntrusivePtr<TSecurityObject> securityObject = nullptr; // Do not have security object, cluster is not initialized. Check rights via list administration_allowed_sids or bootstrap_allowed_sids
-    static const bool skipCheckConnectRights = true; // Do not check connect rights for bootstrap cluster
+    schemeData.SetPath(databaseName);
+    TIntrusivePtr<TSecurityObject> securityObject = nullptr;
+    static const bool skipCheckConnectRights = true;
     static const TVector<std::pair<TString, TString>> rootAttributes = {}; // Empty rootAttributes
     Register(CreateGrpcRequestCheckActor<TEvent>(SelfId(),
         schemeData,
@@ -506,7 +510,6 @@ void TGRpcRequestProxyImpl::HandleBootstrapClusterEvent(TAutoPtr<TEventHandle<TE
         skipCheckConnectRights,
         rootAttributes,
         this));
-    return;
 }
 
 template<typename TEvent>

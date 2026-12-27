@@ -62,10 +62,10 @@ public:
         , Hive(hive)
     {}
 
-    TReassignTabletsActor(std::vector<TReassignOperation> operations, THive* hive)
+    TReassignTabletsActor(std::vector<TReassignOperation> operations, ui32 maxInFlight, THive* hive)
         : Operations(std::move(operations))
         , NextReassign(Operations.begin())
-        , MaxInFlight(1)
+        , MaxInFlight(maxInFlight)
         , Hive(hive)
         , ContinueInterrupted(true)
     {}
@@ -505,7 +505,8 @@ void THive::Handle(TEvReassignTablets::TEvGetRequest::TPtr& ev) {
 }
 
 void THive::ContinueInterruptedReassigns(std::vector<TReassignOperation> operations) {
-    auto* actor = new TReassignTabletsActor(std::move(operations), this);
+    const ui32 maxInFlight = std::max<ui32>(1, CurrentConfig.GetReassignRecoveryInflight());
+    auto* actor = new TReassignTabletsActor(std::move(operations), maxInFlight, this);
     SubActors.emplace_back(actor);
     RegisterWithSameMailbox(actor);
 }

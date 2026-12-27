@@ -1,7 +1,8 @@
 #pragma once
 
-#include <yt/yt/client/formats/public.h>
 #include <yt/yt/client/formats/format.h>
+#include <yt/yt/client/formats/format_writer.h>
+#include <yt/yt/client/formats/public.h>
 
 #include <yt/yt/client/table_client/public.h>
 #include <yt/yt/client/table_client/unversioned_writer.h>
@@ -40,15 +41,15 @@ DEFINE_REFCOUNTED_TYPE(ISchemalessFormatWriter)
 
 // This function historically creates format for reading dynamic tables.
 // It slightly differs from format for static tables. :(
-NTableClient::IUnversionedRowsetWriterPtr CreateSchemafulWriterForFormat(
-    const TFormat& Format,
+ISchemafulFormatWriterPtr CreateSchemafulWriterForFormat(
+    const TFormat& format,
     NTableClient::TTableSchemaPtr schema,
     NConcurrency::IAsyncOutputStreamPtr output);
 
 ////////////////////////////////////////////////////////////////////////////////
 
-NTableClient::IVersionedWriterPtr CreateVersionedWriterForFormat(
-    const TFormat& Format,
+IVersionedFormatWriterPtr CreateVersionedWriterForFormat(
+    const TFormat& format,
     NTableClient::TTableSchemaPtr schema,
     NConcurrency::IAsyncOutputStreamPtr output);
 

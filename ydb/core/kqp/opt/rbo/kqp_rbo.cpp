@@ -91,7 +91,7 @@ bool ISimplifiedRule::MatchAndApply(TIntrusivePtr<IOperator> &input, TRBOContext
     input = SimpleMatchAndApply(input, ctx, props);
     Y_ENSURE(input, "Rule returned a null plan");
     // A pushdown moves the physical boundary from the old operator's input
-    // to its parent's input. Preserve its exact edge, including parallel ports.
+    // to its parent's input. Preserve its exact edge, including parallel outputs.
     if (previousStage && input->Props.StageId && previousStage != input->Props.StageId) {
         for (const auto& [parent, childIndex] : parents) {
             if (!parent || parent->Props.StageId != previousStage) {
@@ -190,9 +190,8 @@ void TRuleBasedStage::RunStage(TOpRoot& root, TRBOContext& ctx) {
         fired = false;
 
         for (const auto& iter : root) {
-            // A Replicate port's child is the producer every port shares: rules
-            // must not rewrite through a port as if it were a pass-through
-            // operator. Producer rewrites use the shared slot.
+            // All Replicate outputs share a producer. Rewrite the producer through
+            // the shared slot so that every consumer sees the change.
             for (const auto& rule : Rules) {
                 if (!rule->QuickMatch(TIntrusivePtr<IOperator>(iter.Current), root.PlanProps)) {
                     continue;

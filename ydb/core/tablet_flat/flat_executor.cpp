@@ -86,20 +86,20 @@ public:
     {}
 
     void Register(ui32 table) override {
-        Send(new NMemory::TEvMemTableRegister(table));
+        Send(NActors::NewEvent<NMemory::TEvMemTableRegister>(table));
     }
 
     void Unregister(ui32 table) override {
-        Send(new NMemory::TEvMemTableUnregister(table));
+        Send(NActors::NewEvent<NMemory::TEvMemTableUnregister>(table));
     }
 
     void CompactionComplete(TIntrusivePtr<NMemory::IMemoryConsumer> consumer) override {
-        Send(new NMemory::TEvMemTableCompacted(std::move(consumer)));
+        Send(NActors::NewEvent<NMemory::TEvMemTableCompacted>(std::move(consumer)));
     }
 
 private:
     void Send(IEventBase* ev) {
-        ActorSystem->Send(new IEventHandle(MemoryControllerId, Owner, ev));
+        ActorSystem->Send(IEventHandle::Create(MemoryControllerId, Owner, ev));
     }
 
     TActorSystem* ActorSystem;
@@ -232,7 +232,7 @@ void TExecutor::PassAway() {
     }
 
     if (Broker || Scans || Memory) {
-        Send(NResourceBroker::MakeResourceBrokerID(), new NResourceBroker::TEvResourceBroker::TEvNotifyActorDied);
+        Send(NResourceBroker::MakeResourceBrokerID(), NActors::NewEvent<NResourceBroker::TEvResourceBroker::TEvNotifyActorDied>());
     }
 
     Scans->Drop();
@@ -382,7 +382,7 @@ void TExecutor::CheckYellow(TVector<ui32> &&yellowMoveChannels, TVector<ui32> &&
         return;
 
     HasYellowCheckInFly = true;
-    Schedule(TDuration::Seconds(15), new TEvPrivate::TEvCheckYellow());
+    Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvPrivate::TEvCheckYellow>());
 }
 
 void TExecutor::SendReassignYellowChannels(const TVector<ui32> &yellowChannels) {
@@ -408,7 +408,7 @@ void TExecutor::UpdateYellow() {
 
 void TExecutor::UpdateCompactions() {
     CompactionLogic->UpdateCompactions();
-    Schedule(TDuration::Minutes(1), new TEvPrivate::TEvUpdateCompactions);
+    Schedule(TDuration::Minutes(1), NActors::NewEvent<TEvPrivate::TEvUpdateCompactions>());
 }
 
 void TExecutor::Handle(TEvTablet::TEvCheckBlobstorageStatusResult::TPtr &ev) {
@@ -657,7 +657,7 @@ void TExecutor::EnqueueActivation(TSeat* seat, bool activate) {
         ActivationQueue.PushBack(seat);
         ActivateTransactionWaiting++;
         if (activate && ActivateTransactionInFlight < ActivateTransactionWaiting) {
-            Send(SelfId(), new TEvPrivate::TEvActivateExecution());
+            Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvActivateExecution>());
             ++ActivateTransactionInFlight;
         }
     } else {
@@ -665,7 +665,7 @@ void TExecutor::EnqueueActivation(TSeat* seat, bool activate) {
         ActivationLowQueue.PushBack(seat);
         ActivateLowTransactionWaiting++;
         if (activate && ActivateLowTransactionInFlight < 1) {
-            Send(SelfId(), new TEvPrivate::TEvActivateLowExecution());
+            Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvActivateLowExecution>());
             ++ActivateLowTransactionInFlight;
         }
     }
@@ -686,12 +686,12 @@ void TExecutor::PlanTransactionActivation() {
     }
 
     while (ActivateTransactionInFlight < ActivateTransactionWaiting) {
-        Send(SelfId(), new TEvPrivate::TEvActivateExecution());
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvActivateExecution>());
         ++ActivateTransactionInFlight;
     }
 
     while (ActivateLowTransactionWaiting > 0 && ActivateLowTransactionInFlight < 1) {
-        Send(SelfId(), new TEvPrivate::TEvActivateLowExecution());
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvActivateLowExecution>());
         ++ActivateLowTransactionInFlight;
     }
 }
@@ -1186,7 +1186,7 @@ void TExecutor::ScheduleVacuumProgress() {
         (VacuumLogic->NeedGC() || VacuumLogic->NeedLogSnaphot() || (VacuumLogic->NeedCompaction() && PendingPartSwitches.empty())))
     {
         VacuumProgressScheduled = true;
-        Send(SelfId(), new TEvPrivate::TEvVacuumProgress());
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvVacuumProgress>());
     }
 }
 
@@ -1379,7 +1379,7 @@ void TExecutor::ApplyFollowerUpdate(THolder<TEvTablet::TFUpdateBody> update) {
             ApplyReadyPartSwitches(); // safe to apply switches right now
         }
     } else if (update->NeedFollowerGcAck) {
-        Send(Owner->Tablet(), new TEvTablet::TEvFGcAck(Owner->TabletID(), Generation(), Step0));
+        Send(Owner->Tablet(), NActors::NewEvent<TEvTablet::TEvFGcAck>(Owner->TabletID(), Generation(), Step0));
     }
 }
 
@@ -2040,7 +2040,7 @@ void TExecutor::ApplyExternalPartSwitch(TPendingPartSwitch &partSwitch) {
         for (auto &gone : subset->Flatten)
             DropPartStorePageCollections(*gone);
 
-        Send(Owner->Tablet(), new TEvTablet::TEvFGcAck(Owner->TabletID(), Generation(), partSwitch.FollowerUpdateStep));
+        Send(Owner->Tablet(), NActors::NewEvent<TEvTablet::TEvFGcAck>(Owner->TabletID(), Generation(), partSwitch.FollowerUpdateStep));
     } else if (newParts || newColdParts || newTxStatus) {
         for (const auto& partView : newParts) {
             Database->Merge(partSwitch.TableId, partView);
@@ -2147,7 +2147,7 @@ void TExecutor::LeaseConfirmed(ui64 confirmedCookie) {
 
         // We want to schedule a new commit before the lease expires
         if (!LeaseExtendPending) {
-            Schedule(LeaseEnd - LeaseDuration / 3, new TEvPrivate::TEvLeaseExtend);
+            Schedule(LeaseEnd - LeaseDuration / 3, NActors::NewEvent<TEvPrivate::TEvLeaseExtend>());
             LeaseExtendPending = true;
         }
     }
@@ -2162,7 +2162,7 @@ TExecutor::TLeaseCommit* TExecutor::AddLeaseConfirm() {
     TLeaseCommit* lease = &LeaseCommits.emplace_back(0, ts, ts + LeaseDuration, ++LeaseCommitsCounter);
     lease->ByEndIterator = LeaseCommitsByEnd.emplace(lease->LeaseEnd, lease);
 
-    Send(Owner->Tablet(), new TEvTablet::TEvConfirmLeader(Owner->TabletID(), Generation(), LeaseDuration), 0,
+    Send(Owner->Tablet(), NActors::NewEvent<TEvTablet::TEvConfirmLeader>(Owner->TabletID(), Generation(), LeaseDuration), 0,
         lease->Cookie);
 
     return lease;
@@ -2531,7 +2531,7 @@ void TExecutor::ExecuteTransaction(TSeat* seat, ITransactionPages& pages, TTrans
         BrokenTransaction = true;
 
         // It may not be safe to call Broken right now, call it later
-        Send(SelfId(), new TEvPrivate::TEvBrokenTransaction());
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvBrokenTransaction>());
 
         // Make sure transaction is properly destroyed
         RemoveTransaction(seat->UniqID);
@@ -3344,11 +3344,11 @@ void TExecutor::CommitTransactionLog(std::unique_ptr<TSeat> seat, ITransactionPa
                 delay = TDuration::MicroSeconds(LogFlushDelayOverrideUsec);
             }
             if (delay.MicroSeconds() == 0) {
-                Send(SelfId(), new TEvents::TEvFlushLog());
+                Send(SelfId(), NActors::NewEvent<TEvents::TEvFlushLog>());
             } else {
                 Y_DEBUG_ABORT_UNLESS(delay < TDuration::Minutes(1));
                 delay = Min(delay, TDuration::Seconds(59));
-                Schedule(delay, new TEvents::TEvFlushLog());
+                Schedule(delay, NActors::NewEvent<TEvents::TEvFlushLog>());
             }
         }
 
@@ -3535,7 +3535,7 @@ void TExecutor::Handle(TEvPrivate::TEvActivateLowExecution::TPtr &ev, const TAct
 
         // Activate the next transaction
         if (ActivateLowTransactionWaiting > 0 && ActivateLowTransactionInFlight < 1) {
-            Send(SelfId(), new TEvPrivate::TEvActivateLowExecution());
+            Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvActivateLowExecution>());
             ++ActivateLowTransactionInFlight;
         }
 
@@ -3727,7 +3727,7 @@ void TExecutor::Handle(TEvPrivate::TEvLeaseExtend::TPtr &, const TActorContext &
     TMonotonic now = TActivationContext::Monotonic();
     TMonotonic deadline = LeaseEnd - LeaseDuration / 3;
     if (now < deadline) {
-        Schedule(deadline, new TEvPrivate::TEvLeaseExtend);
+        Schedule(deadline, NActors::NewEvent<TEvPrivate::TEvLeaseExtend>());
         LeaseExtendPending = true;
         return;
     }
@@ -3867,7 +3867,7 @@ void TExecutor::Handle(TEvTablet::TEvSnapshotConfirmed::TPtr &ev, const TActorCo
 
 void TExecutor::Handle(TEvBlobStorage::TEvCollectGarbageResult::TPtr &ev) {
     if (auto retryDelay = GcLogic->OnCollectGarbageResult(ev, OwnerCtx(), Launcher)) {
-        Schedule(retryDelay, new TEvPrivate::TEvRetryGcRequest(ev->Get()->Channel));
+        Schedule(retryDelay, NActors::NewEvent<TEvPrivate::TEvRetryGcRequest>(ev->Get()->Channel));
     }
     // An idle tablet sends no more collections by itself; failures keep their own backoff.
     if (ev->Get()->Status == NKikimrProto::OK) {
@@ -4635,7 +4635,7 @@ void TExecutor::UpdateCounters(const TActorContext &ctx) {
         auto tenantPathId = Owner->Info()->TenantPathId;
 
         TActorId countersAggregator = MakeTabletCountersAggregatorID(SelfId().NodeId(), Stats->IsFollower());
-        Send(countersAggregator, new TEvTabletCounters::TEvTabletAddCounters(
+        Send(countersAggregator, NActors::NewEvent<TEvTabletCounters::TEvTabletAddCounters>(
             CounterEventsInFlight, tabletId, tabletType, tenantPathId, executorCounters, externalTabletCounters,
             FollowerId));
 
@@ -4643,7 +4643,7 @@ void TExecutor::UpdateCounters(const TActorContext &ctx) {
             ResourceMetrics->TryUpdate(ctx);
         }
     }
-    Schedule(TDuration::Seconds(15), new TEvPrivate::TEvUpdateCounters());
+    Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvPrivate::TEvUpdateCounters>());
 }
 
 void TExecutor::ForceSendCounters() {
@@ -4665,7 +4665,7 @@ void TExecutor::ForceSendCounters() {
         auto tenantPathId = Owner->Info()->TenantPathId;
 
         TActorId countersAggregator = MakeTabletCountersAggregatorID(SelfId().NodeId(), Stats->IsFollower());
-        Send(countersAggregator, new TEvTabletCounters::TEvTabletAddCounters(
+        Send(countersAggregator, NActors::NewEvent<TEvTabletCounters::TEvTabletAddCounters>(
             CounterEventsInFlight, tabletId, tabletType, tenantPathId, executorCounters, externalTabletCounters,
             FollowerId));
     }
@@ -5305,7 +5305,7 @@ void TExecutor::SendUserAuxUpdateToFollowers(TString upd, const TActorContext &c
 
     auto coded = NPageCollection::TSlicer::Lz4()->Encode(proto.SerializeAsString());
 
-    ctx.Send(Owner->Tablet(), new TEvTablet::TEvAux(std::move(coded)));
+    ctx.Send(Owner->Tablet(), NActors::NewEvent<TEvTablet::TEvAux>(std::move(coded)));
 }
 
 NMetrics::TResourceMetrics* TExecutor::GetResourceMetrics() const {
@@ -5793,7 +5793,7 @@ void TExecutor::PlanCompactionChangesActivation()
 {
     if (!CompactionChangesActivating) {
         CompactionChangesActivating = true;
-        Send(SelfId(), new TEvPrivate::TEvActivateCompactionChanges());
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvActivateCompactionChanges>());
     }
 }
 
@@ -6031,7 +6031,7 @@ void TExecutor::ScheduleRetryBackup() {
         YDB_LOG_NOTICE("Scheduling backup retry",
             {"timeout", retryTimeout},
             {"attempt", BackupRetry->GetIteration()});
-        Schedule(retryTimeout, new NBackup::TEvStartNewBackup);
+        Schedule(retryTimeout, NActors::NewEvent<NBackup::TEvStartNewBackup>());
     }
 }
 

@@ -108,6 +108,7 @@ public:
                     state.GetValue<T::DatabaseSpaceUnblockColor>());
                 Self->BridgeSyncTotalRate = state.GetValue<T::BridgeSyncTotalRate>();
                 Self->BridgeSyncMaxSyncers = state.GetValue<T::BridgeSyncMaxSyncers>();
+                Self->BridgeSyncVerticalSlots = state.GetValue<T::BridgeSyncVerticalSlots>();
                 if (state.HaveValue<T::AppliedPileOverrides>()) {
                     Self->AppliedPileOverrides = state.GetValue<T::AppliedPileOverrides>();
                 }

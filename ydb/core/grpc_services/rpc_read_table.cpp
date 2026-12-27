@@ -448,7 +448,7 @@ private:
         auto actorId = SelfId();
         const TActorSystem* const as = ctx.ActorSystem();
         auto cb = [actorId, as](size_t left) {
-            as->Send(actorId, new TRpcServices::TEvGrpcNextReply{left});
+            as->Send(actorId, NActors::NewEvent<TRpcServices::TEvGrpcNextReply>(left));
         };
 
         Request_->SetStreamingNotify(cb);
@@ -574,7 +574,7 @@ private:
             timer = {};
         }
 
-        auto *ev = new IEventHandle(SelfId(), SelfId(), new TEvents::TEvWakeup(tag));
+        auto *ev = IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(tag));
         timer = CreateLongTimer(timeout, ev);
     }
 
@@ -667,11 +667,11 @@ private:
             auto as = TActivationContext::ActorSystem();
 
             auto onSendAllowed = [selfId, as]() mutable {
-                as->Send(selfId, new TEvents::TEvWakeup(EWakeupTag::RlSendAllowed));
+                as->Send(selfId, NActors::NewEvent<TEvents::TEvWakeup>(EWakeupTag::RlSendAllowed));
             };
 
             auto onSendTimeout = [selfId, as] {
-                as->Send(selfId, new TEvents::TEvWakeup(EWakeupTag::RlNoResource));
+                as->Send(selfId, NActors::NewEvent<TEvents::TEvWakeup>(EWakeupTag::RlNoResource));
             };
 
             SendBuffer_.emplace_back(TBuffEntry{std::move(out), shardId, txId, startTime});

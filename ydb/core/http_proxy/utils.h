@@ -27,8 +27,8 @@ TString MakeSqsRequestEndpoint(TStringBuf host, TStringBuf headers, bool tlsSecu
 TString MakeSqsRequestEndpoint(const THttpRequestContext& httpContext);
 
 // v1 QueueUrl path from the request target, or empty when the target is not one.
-// A literal path is kept. The Java SDK form, where "//" was sent as "/%2F", is
-// restored. The raw request target is not rewritten.
+// A literal path is kept. The Java SDK form, where "//" was sent as "/%2F", and the
+// form where "//" was collapsed to "/" are restored. The raw request target is not rewritten.
 TString QueueUrlPathFromRequestTarget(TStringBuf url);
 
 // HTTP request path used as the database endpoint.

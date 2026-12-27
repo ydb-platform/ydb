@@ -154,6 +154,29 @@ TString CheckTopicConsumer(const NYdb::NTopic::TTopicDescription& description, c
     return {};
 }
 
+bool CollectChangefeeds(TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& table,
+        const NYdb::NTable::TTableDescription& description)
+{
+    auto& streams = table.CdcStreams;
+    streams = description.GetChangefeedDescriptions();
+    EraseIf(streams, [&](const auto& stream) {
+        Ydb::Table::ChangefeedDescription feed;
+        stream.SerializeTo(feed);
+
+        const bool supported = TTargetCdcTopic::CanMirror(feed);
+        if (!supported && TTargetCdcTopic::IsUserStream(feed)) {
+            YDB_LOG_WARN("Skipping unsupported CDC settings",
+                {"table", table.Config->GetSrcPath()},
+                {"feed", feed.name()});
+        }
+        return !supported;
+    });
+
+    return !AnyOf(streams, [](const auto& stream) {
+        return stream.GetState() == NYdb::NTable::EChangefeedState::InitialScan;
+    });
+}
+
 class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
     friend class TDstSchemeTxActor<TTargetDiscoverer>;
 
@@ -257,19 +280,6 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
         MaybeReply();
     }
 
-    bool ShouldMirrorChangefeed(const TString& table, const NYdb::NTable::TChangefeedDescription& stream) const {
-        Ydb::Table::ChangefeedDescription feed;
-        stream.SerializeTo(feed);
-
-        const bool supported = TTargetCdcTopic::CanMirror(feed);
-        if (!supported && TTargetCdcTopic::IsUserStream(feed)) {
-            YDB_LOG_WARN("Skipping unsupported CDC settings",
-                {"table", table},
-                {"feed", feed.name()});
-        }
-        return supported;
-    }
-
     void DescribeTable(ui32 idx) {
         Y_ABORT_UNLESS(idx < Paths.size());
         Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(Paths.at(idx).first, {}), 0, idx);
@@ -297,15 +307,7 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
 
             auto targets = ExpandTableTargets(path.first, path.second, result.GetTableDescription());
             if (CanMirrorChangefeeds()) {
-                auto& streams = targets.front().CdcStreams;
-                streams = result.GetTableDescription().GetChangefeedDescriptions();
-                EraseIf(streams, [&](const auto& stream) {
-                    return !ShouldMirrorChangefeed(path.first, stream);
-                });
-
-                if (AnyOf(streams, [](const auto& stream) {
-                    return stream.GetState() == NYdb::NTable::EChangefeedState::InitialScan;
-                })) {
+                if (!CollectChangefeeds(targets.front(), result.GetTableDescription())) {
                     return RetryDescribe(*it, ScanBackoff);
                 }
             }

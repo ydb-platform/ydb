@@ -2286,6 +2286,74 @@ Y_UNIT_TEST_SUITE(KqpStreamIndexes) {
         CompareYson(R"([[[42];[1]]])", StreamResultToYson(index));
     }
 
+    void CheckInteractiveIndexWrites(bool enableIndexStreamWrite, bool unique,
+            const TVector<TString>& statements, const TString& expected) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(enableIndexStreamWrite);
+        TKikimrRunner kikimr(settings);
+        auto client = kikimr.GetQueryClient();
+        auto sessionResult = client.GetSession().ExtractValueSync();
+        AssertSuccessResult(sessionResult);
+        auto session = sessionResult.GetSession();
+
+        AssertSuccessResult(session.ExecuteQuery(TStringBuilder()
+            << "CREATE TABLE T (pk Int64, s Int64, v Int64, PRIMARY KEY (pk), INDEX idx GLOBAL "
+            << (unique ? "UNIQUE " : "") << "SYNC ON (s) COVER (v));",
+            TTxControl::NoTx()).ExtractValueSync());
+        AssertSuccessResult(session.ExecuteQuery(
+            "INSERT INTO T (pk, s, v) VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300);",
+            TTxControl::BeginTx().CommitTx()).ExtractValueSync());
+
+        // Keep writes in separate requests without an intervening SELECT that could flush pending writes.
+        auto begin = session.BeginTransaction(TTxSettings::SerializableRW()).ExtractValueSync();
+        AssertSuccessResult(begin);
+        auto tx = begin.GetTransaction();
+        for (const auto& statement : statements) {
+            auto result = session.ExecuteQuery(statement, TTxControl::Tx(tx)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), statement << " " << result.GetIssues().ToString());
+        }
+        AssertSuccessResult(tx.Commit().ExtractValueSync());
+
+        // Read the implementation table directly so a stale key or COVER value cannot be hidden by a lookup.
+        auto stored = session.ExecuteQuery(R"(
+            SELECT pk, s, v FROM T ORDER BY pk, s;
+            SELECT pk, s, v FROM `/Root/T/idx/indexImplTable` ORDER BY pk, s;
+        )", TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        AssertSuccessResult(stored);
+        CompareYson(expected, FormatResultSetYson(stored.GetResultSet(0)), "main table");
+        CompareYson(expected, FormatResultSetYson(stored.GetResultSet(1)), "index implementation table");
+    }
+
+    Y_UNIT_TEST_TWIN(InteractiveReuseUniqueKeysAfterUpdate, EnableIndexStreamWrite) {
+        CheckInteractiveIndexWrites(EnableIndexStreamWrite, /* unique */ true, {
+            "UPDATE T SET s = 40 WHERE pk = 1;",
+            "UPDATE T SET s = 10 WHERE pk = 2;",
+            "UPDATE T SET s = 20 WHERE pk = 3;",
+        }, R"([[[1];[40];[100]];[[2];[10];[200]];[[3];[20];[300]]])");
+    }
+
+    Y_UNIT_TEST_TWIN(InteractiveRestoreIndexKey, EnableIndexStreamWrite) {
+        // The restored entry must keep the new COVER value, and pk = 2 must keep its entry at s = 20.
+        CheckInteractiveIndexWrites(EnableIndexStreamWrite, /* unique */ false, {
+            "UPDATE T SET s = 20, v = 101 WHERE pk = 1;",
+            "UPDATE T SET s = s - 10 WHERE pk = 1;",
+        }, R"([[[1];[10];[101]];[[2];[20];[200]];[[3];[30];[300]]])");
+    }
+
+    Y_UNIT_TEST_TWIN(InteractiveRestoreIndexKeyFromNull, EnableIndexStreamWrite) {
+        CheckInteractiveIndexWrites(EnableIndexStreamWrite, /* unique */ false, {
+            "UPDATE T SET s = NULL, v = 101 WHERE pk = 1;",
+            "UPDATE T SET s = 10, v = v + 1 WHERE pk = 1 AND s IS NULL;",
+        }, R"([[[1];[10];[102]];[[2];[20];[200]];[[3];[30];[300]]])");
+    }
+
+    Y_UNIT_TEST_TWIN(InteractiveDeleteAndReinsertSamePk, EnableIndexStreamWrite) {
+        CheckInteractiveIndexWrites(EnableIndexStreamWrite, /* unique */ false, {
+            "DELETE FROM T WHERE pk = 1;",
+            "INSERT INTO T (pk, s, v) VALUES (1, 40, 103);",
+        }, R"([[[1];[40];[103]];[[2];[20];[200]];[[3];[30];[300]]])");
+    }
+
     Y_UNIT_TEST_TWIN(UpdateIndexedColumnToNullAndBack, EnableIndexStreamWrite) {
         auto settings = TKikimrSettings().SetWithSampleTables(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(EnableIndexStreamWrite);

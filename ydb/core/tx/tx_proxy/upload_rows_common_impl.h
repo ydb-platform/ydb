@@ -196,6 +196,7 @@ protected:
     THashMap<ui32, size_t> Id2Position; // columnId -> its position in YdbSchema
     THashMap<TString, NScheme::TTypeInfo> ColumnsToConvert;
     THashMap<TString, NScheme::TTypeInfo> ColumnsToConvertInplace;
+    THashSet<TString> ColumnsWithInternalConversion;
 
     bool WriteToTableShadow = false;
     std::optional<TColumnBuildTarget> ColumnBuild;
@@ -250,7 +251,7 @@ public:
         OnBeforeStart(ctx);
         AuditContextStart();
         TimeoutTimerActorId = CreateLongTimer(ctx, Timeout,
-            new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvents::TEvWakeup(static_cast<ui64>(EWakeupTags::Timeout))));
+            IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvents::TEvWakeup>(static_cast<ui64>(EWakeupTags::Timeout))));
         ResolveTable(GetTable(), ctx);
     }
 
@@ -259,10 +260,10 @@ public:
         for (auto& pr : ShardUploadRetryStates) {
             if (pr.second.SentOverloadSeqNo) {
                 auto* msg = new TEvDataShard::TEvOverloadUnsubscribe(pr.second.SentOverloadSeqNo);
-                ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvForward(msg, pr.first, false), 0, 0, Span.GetTraceId());
+                ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(msg, pr.first, false), 0, 0, Span.GetTraceId());
             }
         }
-        ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvUnlink(0), 0, 0, Span.GetTraceId());
+        ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0), 0, 0, Span.GetTraceId());
         if (TimeoutTimerActorId) {
             ctx.Send(TimeoutTimerActorId, new TEvents::TEvPoisonPill());
         }
@@ -431,7 +432,6 @@ private:
         THashSet<TString> defaultColumnsLeft;
         THashSet<TString> virtualGeneratedColumns;
         SrcColumns.reserve(entry.Columns.size());
-        THashSet<TString> HasInternalConversion;
 
         const bool disablePgCompatibility = DerivedActivityType == NKikimrServices::TActivity::GRPC_REQ
             && AppData(ctx)->FeatureFlags.GetDisablePgCompatibility();
@@ -487,7 +487,7 @@ private:
                         return TConclusionStatus::Fail("cannot parse accessor for column: " + name);
                     }
                     if (accessor->HasInternalConversion()) {
-                        HasInternalConversion.emplace(name);
+                        ColumnsWithInternalConversion.emplace(name);
                     }
                 }
                 if (colInfo.HasDefaultValue() && colInfo.GetDefaultValue().HasScalar()) {
@@ -689,7 +689,7 @@ private:
             }
 
             for (const auto& [colName, colType] : YdbSchema) {
-                if (HasInternalConversion.contains(colName)) {
+                if (ColumnsWithInternalConversion.contains(colName)) {
                     continue;
                 }
                 if (NArrow::TArrowToYdbConverter::NeedDataConversion(colType)) {
@@ -757,7 +757,7 @@ private:
         entry.SyncVersion = true;
         entry.ShowPrivatePath = AllowWriteToPrivateTable;
         request->ResultSet.emplace_back(entry);
-        ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySet(request), 0, 0, Span.GetTraceId());
+        ctx.Send(SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request), 0, 0, Span.GetTraceId());
 
         TBase::Become(&TThis::StateWaitResolveTable);
     }
@@ -1006,6 +1006,11 @@ private:
                 ctx);
         }
 
+        if (Batch && !Batch->num_rows()) {
+            // Empty batches still need validation, but there is no write to start a LongTx for.
+            return PrepareAndWriteColumnBatch(ctx);
+        }
+
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Starting LongTx");
 
         // Begin Long Tx for writing a batch into OLAP table
@@ -1040,6 +1045,10 @@ private:
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Started LongTx",
             {"txId", LongTxId});
 
+        PrepareAndWriteColumnBatch(ctx);
+    }
+
+    void PrepareAndWriteColumnBatch(const TActorContext& ctx) {
         auto outputColumns = GetOutputColumns(ctx);
         if (!outputColumns.empty()) {
             if (!Batch) {
@@ -1068,8 +1077,35 @@ private:
 #endif
 
             Batch = batch;
+        } else {
+            return; // GetOutputColumns has already replied with an error.
         }
 
+        if (!Batch->num_rows()) {
+            // Empty batches skip ISnapshotSchema::PrepareForModification. YdbSchema lists the keys first.
+            for (size_t i = 0; i < YdbSchema.size(); ++i) {
+                const auto& [name, columnType] = YdbSchema[i];
+                if (i >= KeyColumnPositions.size() && ColumnsWithInternalConversion.contains(name)) {
+                    continue;
+                }
+                const auto column = Batch->GetColumnByName(name);
+                if (!column) {
+                    return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "Missing column: " + name, ctx);
+                }
+                // ColumnShard stores Interval as int64 after in-place conversion.
+                const auto type = columnType.GetTypeId() == NScheme::NTypeIds::Interval
+                    ? NScheme::TTypeInfo(NScheme::NTypeIds::Int64) : columnType;
+                const auto expected = NArrow::GetArrowType(type);
+                if (!expected.ok()) {
+                    return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, expected.status().ToString(), ctx);
+                }
+                if (!(*expected)->Equals(column->type())) {
+                    return ReplyWithError(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "not equal type for column: "
+                        << name << ": " << (*expected)->ToString() << " vs " << column->type()->ToString(), ctx);
+                }
+            }
+            return ReplyIfDone(ctx);
+        }
         WriteBatchInLongTx(ctx);
     }
 
@@ -1243,7 +1279,7 @@ private:
         request->DatabaseName = GetDatabase();
         request->ResultSet.emplace_back(std::move(keyRange));
 
-        TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> resolveReq(new TEvTxProxySchemeCache::TEvResolveKeySet(request));
+        TAutoPtr<TEvTxProxySchemeCache::TEvResolveKeySet> resolveReq(NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request));
         ctx.Send(SchemeCache, resolveReq.Release(), 0, 0, Span.GetTraceId());
 
         TBase::Become(&TThis::StateWaitResolveShards);
@@ -1451,7 +1487,7 @@ private:
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr &ev, const TActorContext &ctx) {
-        ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(GetKeyRange()->TableId, TActorId()), 0, 0, Span.GetTraceId());
+        ctx.Send(SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvInvalidateTable>(GetKeyRange()->TableId, TActorId()), 0, 0, Span.GetTraceId());
 
         YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::RPC_REQUEST, "Failed to connect to shard",
             {"selfId", ctx.SelfID},
@@ -1527,11 +1563,11 @@ private:
                 return ReplyWithError(status, ctx);
             }
 
-            ctx.Send(SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(GetKeyRange()->TableId, TActorId()), 0, 0, Span.GetTraceId());
+            ctx.Send(SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvInvalidateTable>(GetKeyRange()->TableId, TActorId()), 0, 0, Span.GetTraceId());
         }
 
         // Notify the cache that we are done with the pipe
-        ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvUnlink(shardId), 0, 0, Span.GetTraceId());
+        ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(shardId), 0, 0, Span.GetTraceId());
 
         ShardRepliesLeft.erase(shardId);
 
@@ -1553,7 +1589,7 @@ private:
     }
 
     void DoRetry(const NActors::TActorContext& ctx) {
-        ctx.Schedule(Backoff.Next(), new TEvents::TEvWakeup(static_cast<ui64>(EWakeupTags::Retry)));
+        ctx.Schedule(Backoff.Next(), NActors::NewEvent<TEvents::TEvWakeup>(static_cast<ui64>(EWakeupTags::Retry)));
         TBase::Become(&TThis::StateDoRetry);
     }
 

@@ -819,6 +819,24 @@ Y_UNIT_TEST_SUITE(PDiskMockInterfaces) {
         }
     };
 
+    Y_UNIT_TEST(ActiveSlotsExcludeSlainOwners) {
+        TMockOwner mock(false);
+        auto init = [&](ui32 group, ui64 round, ui32 size) {
+            mock.Send(NActors::NewEvent<NPDisk::TEvYardInit>(round, TVDiskID(TGroupId::FromValue(group), 1, 0, 0, 0),
+                TMockOwner::Guid, mock.Edge, TActorId(), Max<ui32>(), size));
+            UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvYardInitResult>()->Get()->Status, NKikimrProto::OK);
+        };
+        init(1, 2, 2);
+        UNIT_ASSERT_VALUES_EQUAL(mock.State->GetNumActiveSlots(), 2);
+        mock.Send(NActors::NewEvent<NPDisk::TEvSlay>(TVDiskID(TGroupId::FromValue(1), 1, 0, 0, 0), 3, 1, 1));
+        UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvSlayResult>()->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(mock.State->GetNumActiveSlots(), 0);
+        init(2, 1, 3);
+        UNIT_ASSERT_VALUES_EQUAL(mock.State->GetNumActiveSlots(), 3);
+        init(1, 4, 4);
+        UNIT_ASSERT_VALUES_EQUAL(mock.State->GetNumActiveSlots(), 7);
+    }
+
     Y_UNIT_TEST(PlainMockHasNoFormatContext) {
         TMockOwner mock(false);
         UNIT_ASSERT(!mock.FormatContext);

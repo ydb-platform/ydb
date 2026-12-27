@@ -579,7 +579,6 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
     if (Loaded && BridgeInfo && (!prevStorageConfig || prevStorageConfig->GetClusterState().GetGeneration() <
             StorageConfig->GetClusterState().GetGeneration())) {
         // cluster state has changed -- we need to recheck groups
-        RecheckUnsyncedBridgePiles = true;
         CheckUnsyncedBridgePiles();
     }
 
@@ -1278,6 +1277,7 @@ STFUNC(TBlobStorageController::StateWork) {
         cFunc(TEvPrivate::EvRetryBridgeConversion, HandleRetryBridgeConversion);
         cFunc(TEvPrivate::EvRetryBridgePileOperation, HandleRetryBridgePileOperation);
         cFunc(TEvPrivate::EvRetryBridgeGroupModes, HandleRetryBridgeGroupModes);
+        cFunc(TEvPrivate::EvRetryUnsyncedBridgePiles, HandleRetryUnsyncedBridgePiles);
         cFunc(TEvPrivate::EvCheckBridgeGroupModes, HandleCheckBridgeGroupModes);
         cFunc(TEvPrivate::EvProcessSyncers, HandleProcessSyncers);
         cFunc(TEvPrivate::EvRetrySyncers, HandleRetrySyncers);

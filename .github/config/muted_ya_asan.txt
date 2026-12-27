@@ -14,6 +14,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.ConvertedClusterBac
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeSyncerGeneration.LateSyncersFromPreviousController
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeSyncerLimit.DefaultLimit
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeSyncerLimit.LostNodeGivesSlotsUp
+ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeSyncerLimit.PileGoingOutAndBackDuringSync
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeSyncerPlacement.SyncersSpreadOverNodes
 ydb/core/blobstorage/ut_blobstorage/ut_bridge unittest.[*/*] chunk
 ydb/core/blobstorage/ut_blobstorage/ut_phantom_blobs PhantomBlobs.PhantomFlagExtractionReadGap
@@ -52,6 +53,8 @@ ydb/core/kqp/executer_actor/ut unittest.[*/*] chunk
 ydb/core/kqp/runtime/scheduler/ut/simulator/ut py3test.sole chunk
 ydb/core/kqp/runtime/scheduler/ut/simulator/ut test_simulator.py.TestSimulator.test_api_handles_are_isolated
 ydb/core/kqp/script_executions/table_queries/ut ScriptExecutionsTest.GetOperationDuringAtomicUploadFinalization
+ydb/core/kqp/ut/arrow KqpResultSetFormats.ArrowFormat_BulkUpsert_Row+UseStreamIndex-UseChannelsV2
+ydb/core/kqp/ut/arrow KqpResultSetFormats.ArrowFormat_SchemaInclusionMode_FirstOnly_Multistatement-UseStreamIndex+UseChannelsV2
 ydb/core/kqp/ut/arrow KqpScanArrowInChanels.AggregateEmptySum
 ydb/core/kqp/ut/arrow unittest.[*/*] chunk
 ydb/core/kqp/ut/batch_operations KqpBatchDelete.ManyPartitions_2
@@ -63,6 +66,7 @@ ydb/core/kqp/ut/indexes/hybrid unittest.[*/*] chunk
 ydb/core/kqp/ut/indexes/prefixed_vector KqpPrefixedVectorIndexes.PrefixedVectorIndexInsertNewPrefixWithOverlap+Covered
 ydb/core/kqp/ut/indexes/prefixed_vector unittest.[*/*] chunk
 ydb/core/kqp/ut/indexes/vector KqpHnswIndexes.HnswRankedCosineScoreTransportMatchesGenericReads+SimilarityIndex-SimilarityOrder
+ydb/core/kqp/ut/indexes/vector KqpHnswIndexes.HnswRankedCosineScoreTransportMatchesGenericReads-SimilarityIndex+SimilarityOrder
 ydb/core/kqp/ut/indexes/vector KqpHnswIndexes.HnswRankedCosineScoreTransportMatchesGenericReads-SimilarityIndex-SimilarityOrder
 ydb/core/kqp/ut/indexes/vector KqpVectorIndexes.OrderByCosineDistanceNotNullableLevel3WithOverlap-EnableIndexStreamWrite
 ydb/core/kqp/ut/indexes/vector KqpVectorIndexes.OrderByCosineLevel2+Nullable+UseSimilarity
@@ -112,6 +116,7 @@ ydb/core/kqp/ut/rbo/fallback KqpRboGeneratedSourcesFallback.CompileTimeDefaultsP
 ydb/core/kqp/ut/rbo/fallback KqpRboGeneratedSourcesFallback.StoredSourceDuplicateKeysAndInsertConflictAreAtomic-NewRbo
 ydb/core/kqp/ut/rbo/fallback KqpRboYql.GroupedDistinctFallsBackForDiscardedStruct+ColumnStore
 ydb/core/kqp/ut/rbo/fallback KqpRboYql.GroupedDistinctFallsBackForDiscardedStruct-ColumnStore
+ydb/core/kqp/ut/rbo/fallback KqpRboYql.RowTableFallbackPreservesTempTables
 ydb/core/kqp/ut/rbo/fallback KqpRboYql.SysViewNodes+NewRbo
 ydb/core/kqp/ut/rbo/fallback KqpRboYql.SysViewNodes-NewRbo
 ydb/core/kqp/ut/rbo/join_order KqpJoinOrderNewRbo.TPCDS
@@ -187,6 +192,8 @@ ydb/core/kqp/ut/view TCreateAndDropViewTest.DropViewIfExists
 ydb/core/kqp/ut/view TSelectFromViewTest.LeftJoinViewsWithNoMatch
 ydb/core/load_test/ut GroupWriteTest.WriteHardRateDispatcher
 ydb/core/load_test/ut unittest.[*/*] chunk
+ydb/core/mind/hive/ut THiveTest.TestShrinkStoragePoolWithReboots
+ydb/core/mind/hive/ut THiveTestWithTenants.TestDrain
 ydb/core/mon/ut MessageBusHttp.RejectsInvalidJsonAndKeepsServingRequests
 ydb/core/mon/ut unittest.sole chunk
 ydb/core/persqueue/public/describer/ut TDescriberTests.NotTopicWithDescribeAccess
@@ -198,6 +205,7 @@ ydb/core/statistics/aggregator/ut AnalyzeStatistics.AnalyzeDroppedColumnFencesCa
 ydb/core/statistics/database/ut StatisticsSaveLoad.OlderTraversalCannotOverwriteOrDeleteNewStatistics
 ydb/core/statistics/service/ut ColumnStatistics.ManyColumns
 ydb/core/statistics/service/ut unittest.[*/*] chunk
+ydb/core/transfer/ut/column_table Transfer_ColumnTable.BigBatchSize_Remote
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranuleStrKey_PKString
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranuleStrKey_PKUtf8
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_PKInt32
@@ -253,6 +261,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.JoinBeforeTra
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.JoinDuringIndexBuild
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.BlockedJoinBackoffSurvivesReboot
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.BlockedJoinInBackoffDoesNotForceWalks
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.BlockedJoinIsForgottenWhenSourceIsDroppedDuringCleanup
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.BuildingIndexIssueNeverFailsTableTarget
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.CreateCompletionKeepsFailedSiblingBackoff
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootDropsOwnDstOfPathlessAlter
@@ -357,6 +366,7 @@ ydb/core/tx/replication/controller/ut_schema_sync unittest.[*/*] chunk
 ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.AlterAddVirtualColumnOnTtlDependency-DisableTtl-true
 ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.AlterCannotAddStoredGeneratedColumnWithoutBackfill
 ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.AlterDependencyNotNullAllowedAfterDropGenerated
+ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.VirtualGeneratedColumnFeatureFlags-0-0-0-1
 ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.VirtualGeneratedColumnFeatureFlags-1-0-0-0
 ydb/core/tx/schemeshard/ut_generated_columns unittest.sole chunk
 ydb/core/tx/schemeshard/ut_index_build unittest.[*/*] chunk
@@ -721,6 +731,12 @@ ydb/tests/compatibility/streaming test_scalar_topic_write.py.TestScalarTopicWrit
 ydb/tests/compatibility/streaming test_scalar_topic_write.py.TestScalarTopicWriteRestartToAnotherVersion.test_restart_to_another_version[restart_stable-26-4-1_to_prestable-27-1-1-True]
 ydb/tests/compatibility/streaming test_scalar_topic_write.py.TestScalarTopicWriteRollingUpgradeAndDowngrade.test_rolling_upgrade[rolling_stable-26-4-1_to_prestable-27-1-1-False]
 ydb/tests/compatibility/streaming test_scalar_topic_write.py.TestScalarTopicWriteRollingUpgradeAndDowngrade.test_rolling_upgrade[rolling_stable-26-4-1_to_prestable-27-1-1-True]
+ydb/tests/compatibility/streaming test_streaming.py.TestExactlyOnceRestart.test_exactly_once_pending_write_across_restart[restart_stable-26-4-1_to_prestable-27-1-1]
+ydb/tests/compatibility/streaming test_streaming.py.TestExactlyOnceRolling.test_exactly_once_rolling_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1]
+ydb/tests/compatibility/streaming test_streaming.py.TestReadFromMixedCluster.test_latest_then_rewind_past_consumer_commit[mixed_prestable-27-1-1_and_stable-26-4-1-external]
+ydb/tests/compatibility/streaming test_streaming.py.TestReadFromMixedCluster.test_latest_then_rewind_past_consumer_commit[mixed_prestable-27-1-1_and_stable-26-4-1-local]
+ydb/tests/compatibility/streaming test_streaming.py.TestReadFromRolling.test_read_from_during_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1-local-consumer]
+ydb/tests/compatibility/streaming test_streaming.py.TestReadFromRolling.test_read_from_during_upgrade_and_downgrade[rolling_stable-26-4-1_to_prestable-27-1-1-local-no-consumer]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1-False]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1-True]
 ydb/tests/compatibility/streaming test_streaming.py.TestStreamingMixedCluster.test_mixed_cluster[mixed_prestable-27-1-1_and_stable-26-4-1-False]
@@ -800,8 +816,10 @@ ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedClust
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_each_proxy_survives_tablet_move[mixed_prestable-27-1-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_each_proxy_survives_tablet_move[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_each_proxy_survives_tablet_move[mixed_stable-26-4-1]
+ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_each_proxy_survives_tablet_move[mixed_stable-26-4-1_and_stable-26-3-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_from_mid_blob_offset[mixed_prestable-27-1-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_from_mid_blob_offset[mixed_prestable-27-1-1_and_stable-26-4-1]
+ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_from_mid_blob_offset[mixed_stable-26-4-1_and_stable-26-3-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_gzip_mid_blob_survives_tablet_move[mixed_prestable-27-1-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_gzip_mid_blob_survives_tablet_move[mixed_prestable-27-1-1_and_stable-26-4-1]
 ydb/tests/compatibility/topics test_direct_read.py.TestTopicDirectReadMixedCluster.test_direct_read_max_offset[mixed_prestable-27-1-1]
@@ -940,6 +958,7 @@ ydb/tests/compatibility/workloads test_workload_manager.py.TestWorkloadManagerTa
 ydb/tests/datashard/async_replication py3test.[*/*] chunk
 ydb/tests/datashard/async_replication test_async_replication.py.TestAsyncReplication.test_async_replication[table_index_0__ASYNC-pk_types6-all_types6-index6---ASYNC]
 ydb/tests/datashard/async_replication test_async_replication.py.TestAsyncReplication.test_async_replication[table_index_0__SYNC-pk_types4-all_types4-index4---SYNC]
+ydb/tests/datashard/async_replication test_async_replication.py.TestAsyncReplication.test_async_replication[table_index_1__ASYNC-pk_types5-all_types5-index5---ASYNC]
 ydb/tests/datashard/async_replication test_async_replication.py.TestAsyncReplication.test_async_replication[table_index_4__SYNC-pk_types0-all_types0-index0---SYNC]
 ydb/tests/datashard/async_replication test_schema_sync.py.TestSchemaSync.test_restart_during_join
 ydb/tests/datashard/set_column_constraint/functional py3test.[test_set_not_null.py */*] chunk
@@ -1636,6 +1655,7 @@ ydb/tests/sql test_kv.py.TestYdbKvWorkload.test_minimal_maximal_values[Uint64-0-
 ydb/tests/sql test_kv.py.TestYdbKvWorkload.test_minimal_maximal_values[Uint64-0-True]
 ydb/tests/sql test_kv.py.TestYdbKvWorkload.test_minimal_maximal_values[Uint64-18446744073709551615-False]
 ydb/tests/sql test_kv.py.TestYdbKvWorkload.test_minimal_maximal_values[Uint64-18446744073709551615-True]
+ydb/tests/stability/nemesis/ut test_local_process.py.test_suspend_and_restore_same_process
 ydb/tests/stress/backup/tests test_workload.py.TestYdbBackupWorkload.test
 ydb/tests/stress/cdc/tests test_workload.py.TestYdbWorkload.test
 ydb/tests/stress/compare_index_performance/tests test_compare.py.TestCompareIndexPerformance.test_vector
@@ -1709,6 +1729,7 @@ ydb/tests/stress/sqs_topic/tests test_boto_stress.py.TestSqsTopicBotoStress.test
 ydb/tests/stress/sqs_topic/tests test_workload.py.TestYdbTopicSqsWorkload.test
 ydb/tests/stress/statistics_workload/tests test_workload.py.TestStatisticsWorkload.test
 ydb/tests/stress/statistics_workload/tests test_workload.py.TestStatisticsWorkload.test_statistics_count_excludes_traversal_fence
+ydb/tests/stress/streaming/tests py3test.sole chunk
 ydb/tests/stress/streaming/tests test_workload.py.TestYdbWorkload.test
 ydb/tests/stress/streaming/tests test_workload.py.TestYdbWorkload.test_partition_growth_under_load
 ydb/tests/stress/system_tablet_backup/tests test_workload.py.TestSystemTabletBackup.test_workload

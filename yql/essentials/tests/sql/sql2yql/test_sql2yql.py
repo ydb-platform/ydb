@@ -2,7 +2,7 @@ import os
 import pytest
 import yatest.common
 
-from test_utils import get_config, pytest_generate_sql_tests, SQLRUN_PATH, SQL_FLAGS, get_case_file
+from test_utils import get_config, pytest_generate_sql_tests, SQLRUN_PATH, get_sql2yql_gateway_args, get_case_file
 
 from yql_utils import get_langver, is_xsqlfail
 
@@ -22,18 +22,7 @@ def _get_cfg_path(suite, case, data_path):
         return "default.txt"
 
 
-def _get_langver(suite, case, data_path):
-    cfg_path = _get_cfg_path(suite, case, data_path)
-    config = get_config(suite, case, cfg_path, data_path=DATA_PATH)
-
-    langver = get_langver(config)
-    if langver is None:
-        langver = DEFAULT_LANG_VER
-
-    return langver
-
-
-def get_sql2yql_cmd(suite, case, case_file, out_dir, ansi_lexer, test_format, test_double_format):
+def get_sql2yql_cmd(suite, case, case_file, config, out_dir, ansi_lexer, test_format, test_double_format):
     cmd = [
         SQLRUN_PATH,
         case_file,
@@ -71,10 +60,8 @@ def get_sql2yql_cmd(suite, case, case_file, out_dir, ansi_lexer, test_format, te
     if suite == 'solomon':
         cmd.append('--cluster=local_solomon@solomon')
 
-    if SQL_FLAGS:
-        cmd.append('--flags=%s' % ','.join(SQL_FLAGS))
-
-    cmd.append('--langver=%s' % _get_langver(suite, case, data_path=DATA_PATH))
+    cmd.extend(get_sql2yql_gateway_args(config, suite, DATA_PATH, out_dir))
+    cmd.append('--langver=%s' % (get_langver(config) or DEFAULT_LANG_VER))
 
     return cmd
 
@@ -93,7 +80,9 @@ def test(suite, case, tmpdir):
     with open(case_file, 'r') as f:
         content = f.read()
         ansi_lexer = 'ansi_lexer' in content
-    cmd = get_sql2yql_cmd(suite, case, case_file, out_dir, ansi_lexer, test_format=False, test_double_format=False)
+    cmd = get_sql2yql_cmd(
+        suite, case, case_file, config, out_dir, ansi_lexer, test_format=False, test_double_format=False
+    )
     yatest.common.process.execute(cmd, env={'YQL_DETERMINISTIC_MODE': '1'})
     files.append(os.path.join(out_dir, 'sql.yql'))
 

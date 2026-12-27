@@ -73,6 +73,7 @@ SRCS(
     counters_tx_allocator.proto
     counters_tx_proxy.proto
     counters_wasm_compile_controller.proto
+    cs_scan_stats.proto
     data_events.proto
     data_format_settings.proto
     data_integrity_trails.proto

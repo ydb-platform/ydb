@@ -415,9 +415,10 @@ public:
 
             TNodePtr joinOps = Y();
             joinOps->Add(Q(Y(Q("push"))));
+            const bool emitCrossJoin = ctx.Settings.Flags.contains("YqlSelectEmitCrossJoin");
             for (const auto& constraint : Source->Constraints) {
                 joinOps->Add(Q(Y(Q("push"))));
-                joinOps->Add(BuildJoinConstraint(constraint));
+                joinOps->Add(BuildJoinConstraint(constraint, emitCrossJoin));
             }
 
             item->Add(Q(Y(Q("from"), Q(std::move(from)))));
@@ -760,33 +761,21 @@ private:
         return Q(std::move(columns));
     }
 
-    TNodePtr BuildJoinConstraint(const TYqlJoinConstraint& constraint) const {
+    TNodePtr BuildJoinConstraint(const TYqlJoinConstraint& constraint, bool emitCrossJoin) const {
         if (const auto* usingColumns = std::get_if<TYqlJoinConstraint::TUsingColumns>(&constraint.Condition)) {
             return Q(Y(Q(ToString(constraint.Kind)), Q("using"), BuildJoinConstraint(*usingColumns)));
         }
 
-        // YQL has no IMPLICIT CROSS JOIN (COMMA) over JOIN precedence.
-        // Consider the following query:
-        // FROM       (VALUES (01)      ) AS a(a)
-        // CROSS JOIN (VALUES (10)      ) AS b(b) -- 'CROSS JOIN' <-> ','
-        // RIGHT JOIN (VALUES (10), (00)) AS c(c) ON b.b = c.c;
-
-        EYqlJoinKind kind = constraint.Kind;
-        if (constraint.Kind == EYqlJoinKind::Cross) {
-            kind = EYqlJoinKind::Inner;
-        }
-
-        TNodePtr condition;
         if (constraint.Kind == EYqlJoinKind::Cross) {
             YQL_ENSURE(std::holds_alternative<std::monostate>(constraint.Condition));
-            condition = Y("Bool", Q("true"));
-        } else {
-            condition = std::get<TNonNull<TNodePtr>>(constraint.Condition);
+            if (!emitCrossJoin) {
+                // Preserve v1 join precedence for comma-separated inputs mixed with explicit joins.
+                return Q(Y(Q(ToString(EYqlJoinKind::Inner)), BuildYqlWhere(Y("Bool", Q("true")))));
+            }
+            return Q(Y(Q(ToString(constraint.Kind))));
         }
 
-        return Q(Y(
-            Q(ToString(kind)),
-            Y("YqlWhere", Y("Void"), Y("lambda", Q(Y()), std::move(condition)))));
+        return Q(Y(Q(ToString(constraint.Kind)), BuildYqlWhere(std::get<TNonNull<TNodePtr>>(constraint.Condition))));
     }
 
     TNodePtr BuildGroupBy(const TGroupBy& groupBy) const {

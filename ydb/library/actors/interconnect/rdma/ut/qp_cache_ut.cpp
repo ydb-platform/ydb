@@ -2,6 +2,7 @@
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/actors/interconnect/poller/poller_actor.h>
 #include <ydb/library/actors/interconnect/rdma/events.h>
 
 #include <library/cpp/monlib/dynamic_counters/counters.h>
@@ -148,6 +149,7 @@ struct TQpCacheTestEnvironment {
     TRdmaCtx* Ctx;
     TActorId CqActor;
     ICq::TPtr Cq;
+    TIntrusivePtr<TSharedDescriptor> AsyncEventDescriptor;
 };
 
 TQpCacheTestEnvironment CreateQpCacheTestEnvironment(ui16 cacheSize, bool useRealThreads = true) {
@@ -162,10 +164,17 @@ TQpCacheTestEnvironment CreateQpCacheTestEnvironment(ui16 cacheSize, bool useRea
         .MaxWrPerQp = 16,
     };
     const TActorId cqActor = actorSystem->Register(CreateCqActor(params, ECqMode::POLLING, counters.Get()));
+    TIntrusivePtr<TSharedDescriptor> descriptor;
+    TTestActorRuntimeBase::TEventObserverHolder observer;
     if (!useRealThreads) {
         TDispatchOptions opts;
         opts.FinalEvents.emplace_back(TEvents::TSystem::Bootstrap, 1);
         actorSystem->DispatchEvents(opts);
+        observer = actorSystem->AddObserver<TEvPollerRegisterResult>([&](TEvPollerRegisterResult::TPtr& ev) {
+            if (ev->Recipient == cqActor) {
+                descriptor = ev->Get()->Socket;
+            }
+        });
     }
     ICq::TPtr cq = GetCqHandle(actorSystem.Get(), ctx, cqActor);
     return {
@@ -174,6 +183,7 @@ TQpCacheTestEnvironment CreateQpCacheTestEnvironment(ui16 cacheSize, bool useRea
         .Ctx = ctx,
         .CqActor = cqActor,
         .Cq = std::move(cq),
+        .AsyncEventDescriptor = std::move(descriptor),
     };
 }
 
@@ -320,6 +330,30 @@ TEST_F(TQpCacheTest, ConcurrentConsumers) {
         uniqueQps.insert(qp.get());
     }
     EXPECT_EQ(uniqueQps.size(), qps.size());
+}
+
+TEST_F(TQpCacheTest, StalePollerReadyAfterCqInvalidation) {
+    auto env = CreateQpCacheTestEnvironment(1, false);
+    ASSERT_TRUE(env.AsyncEventDescriptor);
+    const TActorId edge = env.ActorSystem->AllocateEdgeActor();
+    auto sendStaleReady = [&] {
+        env.ActorSystem->Send(env.CqActor, {}, new TEvPollerReady(env.AsyncEventDescriptor, true, false));
+    };
+
+    env.ActorSystem->Send(env.CqActor, edge, new TEvPrivateInvalidateCq(env.Ctx, env.Cq, EIO));
+    sendStaleReady();
+
+    // Send invokes the CQ actor synchronously, but registration completes only during dispatch.
+    env.ActorSystem->Send(env.CqActor, edge, new TEvGetCqHandle(env.Ctx));
+    sendStaleReady();
+    auto reply = env.ActorSystem->GrabEdgeEvent<TEvGetCqHandle>(edge, TDuration::Seconds(10));
+    ASSERT_TRUE(reply);
+    const auto& replacement = reply->Get()->CqPtr;
+    ASSERT_TRUE(replacement);
+    ASSERT_NE(replacement, env.Cq);
+
+    sendStaleReady();
+    EXPECT_EQ(GetCqHandle(env.ActorSystem.Get(), env.Ctx, env.CqActor), replacement);
 }
 
 // A QP must not keep its ICq wrapper alive after a terminal error. It keeps only

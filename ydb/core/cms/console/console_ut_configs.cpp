@@ -4123,7 +4123,7 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
             [&](const auto& ev) { return ev->GetRecipientRewrite() == provider; });
 
         auto send = [&](TActorId sender, IEventBase* event) {
-            runtime.Send(new IEventHandle(provider, sender, event), 0, true);
+            runtime.Send(IEventHandle::Create(provider, sender, event), 0, true);
         };
         auto subscribe = [&](TActorId subscriber, ui64 generation) {
             auto request = MakeHolder<TEvConsole::TEvConfigSubscriptionRequest>();

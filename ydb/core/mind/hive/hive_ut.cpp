@@ -13841,6 +13841,85 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     }
 
+    Y_UNIT_TEST(TestReassignRecoveryInflight) {
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 2, [](TAppPrepare& app) {
+            app.HiveConfig.SetReassignRecoveryInflight(1);
+        });
+
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const ui64 owner = MakeTabletID(false, 1);
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive), &CreateDefaultHive);
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto sender = runtime.AllocateEdgeActor();
+
+        THashSet<ui64> tablets;
+        for (ui64 i = 0; i < 3; ++i) {
+            auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, i, TTabletTypes::Dummy, BINDED_CHANNELS);
+            const ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true);
+            MakeSureTabletIsUp(runtime, tabletId, 0);
+            tablets.insert(tabletId);
+        }
+
+        // Leave all three tablets in BlockStorage when Hive restarts.
+        THashSet<ui64> started;
+        TBlockEvents<TEvBlobStorage::TEvBlock> initialBlocks(runtime, [&](const auto& ev) {
+            const ui64 tabletId = ev->Get()->TabletId;
+            if (!tablets.contains(tabletId)) {
+                return false;
+            }
+            started.insert(tabletId);
+            return true;
+        });
+        for (const ui64 tabletId : tablets) {
+            runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvReassignTablet(tabletId), 0, GetPipeConfigWithRetries());
+        }
+        runtime.WaitFor("initial storage blocks", [&] { return started == tablets; }, TDuration::Seconds(10));
+
+        TActorId recoveryHive;
+        auto bootObserver = runtime.AddObserver<NHive::TEvPrivate::TEvBootTablets>([&](auto& ev) {
+            recoveryHive = ev->GetRecipientRewrite();
+            initialBlocks.Stop().clear();
+        });
+        TBlockEvents<TEvTabletBase::TEvBlockBlobStorageResult> blocked(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == recoveryHive && tablets.contains(ev->Get()->TabletId);
+        });
+
+        const auto dispatcher = runtime.AllocateEdgeActor();
+        runtime.RegisterService(NConsole::MakeConfigsDispatcherID(runtime.GetNodeId(0)), dispatcher, 0);
+        RebootTablet(runtime, hiveTablet, sender);
+        const auto request = runtime.GrabEdgeEventRethrow<NConsole::TEvConfigsDispatcher::TEvGetConfigRequest>(dispatcher);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(!recoveryHive);
+
+        auto config = std::make_shared<NKikimrConfig::TAppConfig>();
+        config->MutableHiveConfig()->CopyFrom(runtime.GetAppData().HiveConfig);
+        config->MutableHiveConfig()->SetReassignRecoveryInflight(2);
+        auto response = std::make_unique<NConsole::TEvConfigsDispatcher::TEvGetConfigResponse>();
+        response->Config = std::move(config);
+        runtime.Send(new IEventHandle(request->Sender, dispatcher, response.release(), 0, request->Cookie));
+
+        runtime.WaitFor("two storage blocks after restart", [&] { return blocked.size() >= 2; }, TDuration::Seconds(10));
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_VALUES_EQUAL(blocked.size(), 2);
+
+        auto pending = tablets;
+        for (const auto& ev : blocked) {
+            UNIT_ASSERT_VALUES_EQUAL(pending.erase(ev->Get()->TabletId), 1);
+        }
+        const ui64 lastTablet = *pending.begin();
+        blocked.Unblock(1);
+        runtime.WaitFor("remaining storage block after restart", [&] {
+            return blocked.size() >= 2;
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(blocked.back()->Get()->TabletId, lastTablet);
+
+        blocked.Stop().Unblock();
+        for (const ui64 tabletId : tablets) {
+            MakeSureTabletIsUp(runtime, tabletId, 0);
+        }
+    }
+
     Y_UNIT_TEST(TestReassignTabletsByPool) {
         TTestBasicRuntime runtime(1, false);
         Setup(runtime, true, 3);
@@ -14084,7 +14163,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
     void CheckExternalPartitionInitialAssignment(bool restartHive) {
         using NHive::ETabletState;
         TTestBasicRuntime runtime(1, false);
-        Setup(runtime);
+        Setup(runtime, true, 1, [](TAppPrepare& app) {
+            app.HiveConfig.SetReassignRecoveryInflight(1);
+        });
         const ui64 hiveTablet = MakeDefaultHiveID();
         const ui64 owner = MakeTabletID(false, 1);
         const auto sender = runtime.AllocateEdgeActor();
@@ -19844,7 +19925,13 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         const ui64 testerTablet = MakeTabletID(false, 1);
 
         bool done = false;
-        auto observer = runtime.AddObserver<TEvHive::TEvShrinkStoragePoolDone>([&](auto&&) { done = true; });
+        auto doneObserver = runtime.AddObserver<TEvHive::TEvShrinkStoragePoolDone>([&](auto&&) { done = true; });
+        TVector<ui32> moveDataGroups;
+        auto moveDataObserver = runtime.AddObserver<TEvTablet::TEvMoveData>([&](auto&& ev) {
+            const auto& groups = ev->Get()->Record.GetGroups();
+            UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
+            moveDataGroups.push_back(groups[0]);
+        });
 
         THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100500, TTabletTypes::Dummy, {3, GetChannelBind("def1")}));
         ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, true);
@@ -19874,17 +19961,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, false);
             activeZone = true;
         }
-        {
-            auto observer = runtime.AddObserver<TEvTablet::TEvMoveData>([group] (auto&& ev) {
-                const auto& groups = ev->Get()->Record.GetGroups();
-                UNIT_ASSERT_VALUES_EQUAL(groups.size(), 1);
-                UNIT_ASSERT_VALUES_EQUAL(groups[0], group);
-            });
-            TDispatchOptions options;
-            options.FinalEvents.emplace_back(TEvTablet::EvMoveData);
-            runtime.DispatchEvents(options);
-        }
-        for (int attempt = 0; attempt < 10; ++attempt) {
+        runtime.WaitFor("MoveData or ShrinkStoragePoolDone", [&] { return !moveDataGroups.empty() || done; },
+            TDuration::Seconds(30));
+        for (int attempt = 0; attempt < 10 && !done; ++attempt) {
             for (ui32 channel = 0; channel < 3; ++channel) {
                 auto ev = std::make_unique<TEvTablet::TEvCutTabletHistory>();
                 ev->Record.SetTabletID(tabletId);
@@ -19893,12 +19972,12 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 ev->Record.SetGroupID(group);
                 runtime.SendToPipe(hiveTablet, senderA, ev.release(), 0, GetPipeConfigWithRetries());
             }
-            if (done) {
-                break;
-            }
             runtime.DispatchEvents({}, TDuration::MilliSeconds(100));
         }
         UNIT_ASSERT(done);
+        for (ui32 moveDataGroup : moveDataGroups) {
+            UNIT_ASSERT_VALUES_EQUAL(moveDataGroup, group);
+        }
         activeZone = false;
     }
 

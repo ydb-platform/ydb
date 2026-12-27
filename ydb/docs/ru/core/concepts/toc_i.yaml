@@ -33,8 +33,6 @@ items:
   href: transactions.md
 - name: Вторичные индексы
   href: secondary_indexes.md
-- name: Асинхронная репликация
-  href: asynchronous-replication.md
 - name: Импорт и экспорт данных
   href: data-import-export.md
 - name: Change Data Capture (CDC)
@@ -46,6 +44,8 @@ items:
   href: compression.md
 - name: Ограничения базы данных
   href: limits-ydb.md
+- name: Асинхронная репликация
+  href: asynchronous-replication.md
 - name: Резервное копирование и восстановление
   href: backup.md
 - name: Режим bridge

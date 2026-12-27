@@ -14,7 +14,7 @@ namespace {
 
 void EnsureDataSharingSupported() {
     AFL_VERIFY(!HasAppData() || !AppDataVerified().FeatureFlags.GetEnableColumnshardMoveData())
-        ("reason", "data sharing is not supported with ColumnShard MoveData");
+    ("reason", "data sharing is not supported with ColumnShard MoveData");
 }
 
 }   // namespace

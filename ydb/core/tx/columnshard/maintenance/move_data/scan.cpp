@@ -116,10 +116,8 @@ public:
         RequestBatch();
     }
 
-    STRICT_STFUNC(StateWork,
-        hFunc(TEvAccessorsReady, Handle);
-        cFunc(TEvents::TEvWakeup::EventType, RequestBatch);
-        cFunc(TEvents::TEvPoisonPill::EventType, PassAway);)
+    STRICT_STFUNC(StateWork, hFunc(TEvAccessorsReady, Handle); cFunc(TEvents::TEvWakeup::EventType, RequestBatch);
+                  cFunc(TEvents::TEvPoisonPill::EventType, PassAway);)
 };
 }   // namespace
 

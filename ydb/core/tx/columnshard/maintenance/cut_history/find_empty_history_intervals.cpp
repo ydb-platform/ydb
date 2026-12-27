@@ -36,10 +36,10 @@ TDuration ComputeContinuationDelay(const NKikimrConfig::TColumnShardConfig::TCut
 }
 
 struct TEvAccessorsReady: NActors::TEventLocal<TEvAccessorsReady, TEvFindEmptyHistoryIntervals::EvAccessorsReady> {
-    THashMap<TAddress, TCachePolicy::TObject> Accessors;
+    THashMap<TAddress, std::shared_ptr<NOlap::TPortionDataAccessor>> Accessors;
     bool Failed;
 
-    TEvAccessorsReady(THashMap<TAddress, TCachePolicy::TObject>&& accessors, bool failed)
+    TEvAccessorsReady(THashMap<TAddress, std::shared_ptr<NOlap::TPortionDataAccessor>>&& accessors, bool failed)
         : Accessors(std::move(accessors))
         , Failed(failed)
     {
@@ -56,7 +56,11 @@ class TMetadataCallback: public TCache::ICallback {
 
     void DoOnResultReady(THashMap<TCachePolicy::TAddress, TCachePolicy::TObject>&& accessors, THashSet<TCachePolicy::TAddress>&& removed,
         NGeneralCache::NPublic::TErrorAddresses<TCachePolicy>&& errors) override {
-        TActivationContext::Send(Owner, std::make_unique<TEvAccessorsReady>(std::move(accessors), !removed.empty() || errors.HasErrors()));
+        THashMap<TAddress, std::shared_ptr<NOlap::TPortionDataAccessor>> portions;
+        for (const auto& [address, accessor] : accessors) {
+            portions.emplace(address, accessor.GetPortionAccessorVerified());
+        }
+        TActivationContext::Send(Owner, std::make_unique<TEvAccessorsReady>(std::move(portions), !removed.empty() || errors.HasErrors()));
     }
 
 public:
@@ -102,8 +106,8 @@ class TFindEmptyHistoryIntervalsActor: public TActorBootstrapped<TFindEmptyHisto
         while (Position < end && (BatchPortionSchemas.empty() || memory < Max<ui64>(1, Config.GetScanMemoryLimitBytes()))) {
             auto& portion = Portions[Position++];
             memory += portion.AccessorMemory;
-            const auto address = NOlap::NGeneralCache::TGlobalPortionAddress(Owner, NOlap::TPortionAddress(portion.PathId, portion.PortionId));
-            YDB_LOG_VERIFY(BatchPortionSchemas.emplace(TAddress(address), std::move(portion.Schema)).second);
+            YDB_LOG_ENSURE(BatchPortionSchemas.emplace(TAddress(Owner, NOlap::TPortionAddress(portion.PathId, portion.PortionId)),
+                std::move(portion.Schema)).second);
         }
         THashSet<TAddress> addresses;
         addresses.reserve(BatchPortionSchemas.size());
@@ -121,8 +125,7 @@ class TFindEmptyHistoryIntervalsActor: public TActorBootstrapped<TFindEmptyHisto
         for (const auto& [address, accessor] : ev->Get()->Accessors) {
             const auto* schema = BatchPortionSchemas.FindPtr(address);
             YDB_LOG_VERIFY(schema);
-            const auto& portionAccessor = accessor.GetPortionAccessorVerified();
-            NFindEmptyHistoryIntervals::ExcludePortionBlobs(*portionAccessor, (*schema)->GetIndexInfo(), [this](const auto& blob) {
+            NFindEmptyHistoryIntervals::ExcludePortionBlobs(*accessor, (*schema)->GetIndexInfo(), [this](const auto& blob) {
                 HistoryIntervals.Exclude(blob.GetLogoBlobId(), blob.GetDsGroup(), [this] {
                     Counters.OnCutHistoryBlobGroupMismatch();
                 });

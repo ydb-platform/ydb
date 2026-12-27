@@ -33,22 +33,6 @@ TDb::TDb(NTable::TDatabase& database)
 {
 }
 
-TConclusion<bool> TDb::CreateDictionary(const TDictionaryAddress& address, const TString& metadata) {
-    std::optional<TDictionaryInfo> info;
-    if (!LoadDictionary(address, info)) {
-        return false;
-    }
-    if (info) {
-        return TConclusionStatus::Fail("Global dictionary already exists");
-    }
-    NIceDb::TNiceDb db(Database);
-    db.Table<TMetadata>()
-        .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId)
-        .Update(NIceDb::TUpdate<TMetadata::Metadata>(metadata), NIceDb::TUpdate<TMetadata::LastEntityId>(ui64(0)),
-            NIceDb::TUpdate<TMetadata::TotalValueBytes>(ui64(0)));
-    return true;
-}
-
 bool TDb::LoadDictionary(const TDictionaryAddress& address, std::optional<TDictionaryInfo>& result) {
     YDB_LOG_ENSURE(address.IsValid());
     NIceDb::TNiceDb db(Database);
@@ -85,21 +69,6 @@ bool TDb::FindEntityId(const TDictionaryAddress& address, const TString& value, 
     return true;
 }
 
-bool TDb::FindEntityIds(const TDictionaryAddress& address, const std::vector<TString>& values, std::vector<std::optional<ui64>>& result) {
-    YDB_LOG_ENSURE(address.IsValid());
-    std::vector<std::optional<ui64>> ids(values.size());
-    bool ready = true;
-    for (size_t i = 0; i < values.size(); ++i) {
-        if (!FindEntityId(address, values[i], ids[i])) {
-            ready = false;
-        }
-    }
-    if (ready) {
-        result = std::move(ids);
-    }
-    return ready;
-}
-
 bool TDb::LoadValue(const TDictionaryAddress& address, const ui64 entityId, std::optional<TString>& result) {
     YDB_LOG_ENSURE(address.IsValid());
     YDB_LOG_ENSURE(entityId);
@@ -131,16 +100,6 @@ bool TDb::LoadValues(const TDictionaryAddress& address, const std::vector<ui64>&
         result = std::move(values);
     }
     return ready;
-}
-
-TConclusion<bool> TDb::RegisterValue(
-    const TDictionaryAddress& address, const TString& value, const NKikimrConfig::TColumnShardConfig& config, ui64& entityId) {
-    std::vector<ui64> ids;
-    auto result = RegisterValues(address, { value }, config, ids);
-    if (result.IsSuccess() && result.GetResult()) {
-        entityId = ids.front();
-    }
-    return result;
 }
 
 TConclusion<bool> TDb::RegisterValues(const TDictionaryAddress& address, const std::vector<TString>& values,

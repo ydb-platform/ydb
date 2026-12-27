@@ -32,20 +32,16 @@ class TDb {
 private:
     NTable::TDatabase& Database;
 
+    bool FindEntityId(const TDictionaryAddress& address, const TString& value, std::optional<ui64>& result);
+    bool LoadValue(const TDictionaryAddress& address, ui64 entityId, std::optional<TString>& result);
+
 public:
     explicit TDb(NTable::TDatabase& database);
 
-    TConclusion<bool> CreateDictionary(const TDictionaryAddress& address, const TString& metadata);
     bool LoadDictionary(const TDictionaryAddress& address, std::optional<TDictionaryInfo>& result);
 
-    bool FindEntityId(const TDictionaryAddress& address, const TString& value, std::optional<ui64>& result);
-    bool FindEntityIds(const TDictionaryAddress& address, const std::vector<TString>& values, std::vector<std::optional<ui64>>& result);
-
-    bool LoadValue(const TDictionaryAddress& address, ui64 entityId, std::optional<TString>& result);
     bool LoadValues(const TDictionaryAddress& address, const std::vector<ui64>& entityIds, std::vector<std::optional<TString>>& result);
 
-    TConclusion<bool> RegisterValue(
-        const TDictionaryAddress& address, const TString& value, const NKikimrConfig::TColumnShardConfig& config, ui64& entityId);
     TConclusion<bool> RegisterValues(const TDictionaryAddress& address, const std::vector<TString>& values,
         const NKikimrConfig::TColumnShardConfig& config, std::vector<ui64>& entityIds);
 };

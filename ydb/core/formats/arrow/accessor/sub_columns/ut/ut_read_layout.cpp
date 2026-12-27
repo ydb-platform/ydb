@@ -50,10 +50,16 @@ void CheckMatch(const TResolved& result, const ui32 index, const bool isColumn, 
     UNIT_ASSERT_VALUES_EQUAL(result->RemainingPath, remaining);
 }
 
+std::optional<TReadLayout::TResolvedPath> ResolvePath(const TReadLayout& layout, const TStringBuf path) {
+    auto parsed = ParseJsonPath(path);
+    UNIT_ASSERT_C(parsed.IsSuccess(), parsed.GetErrorMessage());
+    return layout.ResolvePath(parsed.GetResult(), [](const auto&) {
+        return true;
+    });
+}
+
 void CheckPath(const TReadLayout& layout, const TStringBuf path, const ui32 index, const bool isColumn, const TStringBuf remaining) {
-    auto result = layout.ResolvePath(path);
-    UNIT_ASSERT_C(result.IsSuccess(), result.GetErrorMessage());
-    CheckMatch(result.GetResult(), index, isColumn, remaining);
+    CheckMatch(ResolvePath(layout, path), index, isColumn, remaining);
 }
 
 }
@@ -94,9 +100,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2ReadLayout) {
         UNIT_ASSERT(!layout.ResolvePath(parsed.GetResult(), [](const auto&) {
             return false;
         }));
-        auto missing = layout.ResolvePath("$.missing");
-        UNIT_ASSERT(missing.IsSuccess());
-        UNIT_ASSERT(!missing.GetResult());
+        UNIT_ASSERT(!ResolvePath(layout, "$.missing"));
     }
 
     Y_UNIT_TEST(QuotedMembersRemainDistinctAndArraySuffixIsPreserved) {
@@ -113,10 +117,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2ReadLayout) {
         CheckPath(layout, R"($."a\"\\b".c)", 2, true, "strict $.c");
         CheckPath(layout, R"($."".tail)", 3, true, "strict $.tail");
         CheckPath(layout, "$.items[0,2].name", 4, true, "strict $[0,2].name");
-        auto arrayFirst = layout.ResolvePath("$[0].items");
-        UNIT_ASSERT(arrayFirst.IsSuccess());
-        UNIT_ASSERT(!arrayFirst.GetResult());
-        UNIT_ASSERT(layout.ResolvePath("$.items.").IsFail());
+        UNIT_ASSERT(!ResolvePath(layout, "$[0].items"));
     }
 
     Y_UNIT_TEST(CopyAndMoveKeepOriginalMetadataAndInternedNamesAlive) {

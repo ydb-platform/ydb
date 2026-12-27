@@ -11,7 +11,6 @@ PEERDIR(
 YQL_LAST_ABI_VERSION()
 
 SRCS(
-    cache_address_ut.cpp
     global_dictionary_ut.cpp
 )
 

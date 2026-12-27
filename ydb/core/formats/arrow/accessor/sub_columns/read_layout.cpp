@@ -61,12 +61,4 @@ TConclusion<TReadLayout> TReadLayout::Build(std::shared_ptr<const TSubColumnsAcc
     return result;
 }
 
-TConclusion<std::optional<TReadLayout::TResolvedPath>> TReadLayout::ResolvePath(const TJsonPathBuf path) const {
-    auto parsed = ParseJsonPath(path);
-    if (parsed.IsFail()) {
-        return parsed;
-    }
-    return ResolvePath(parsed.GetResult());
-}
-
 }

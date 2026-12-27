@@ -407,6 +407,7 @@ private:
 
     void RegisterReadOnlyTableSnapshot(const NOlap::TSnapshot& version);
     void RebuildReadOnlyTablesSnapshots();
+    ui64 AllocateDictionaryId(NIceDb::TNiceDb& db);
     void PrepareDictionaryIds(ui32 presetId, NKikimrSchemeOp::TColumnTableSchema& schema, NIceDb::TNiceDb& db);
     void LoadDictionaryIds(const NOlap::IColumnEngine::TSchemaVersionView& schema, ui64 previousVersion);
 
@@ -626,7 +627,6 @@ public:
     // adds the time of each step to durations, so that a caller can sum them over attempts
     bool InitFromDB(NIceDb::TNiceDb& db, const TTabletStorageInfo* info, TTablesLoadDurations* durations = nullptr);
     const NOlap::NGlobalDictionary::TDictionaryIds& GetDictionaryIds() const;
-    ui64 AllocateDictionaryId(NIceDb::TNiceDb& db);
 
     const TTableInfo& GetTable(const TInternalPathId pathId, const bool withDeleted = false) const;
 

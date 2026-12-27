@@ -4,8 +4,6 @@
 
 #include <util/generic/string.h>
 
-#include <compare>
-
 namespace NKikimr::NOlap::NGlobalDictionary {
 
 struct TDictionaryAddress {
@@ -14,9 +12,6 @@ struct TDictionaryAddress {
     ui64 DictionaryId = 0;
 
     bool IsValid() const;
-    bool operator==(const TDictionaryAddress& other) const;
-    std::strong_ordering operator<=>(const TDictionaryAddress& other) const;
-    ui64 Hash() const;
     TString DebugString() const;
 };
 

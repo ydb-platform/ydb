@@ -12,8 +12,6 @@ public:
     struct TPathAddress {
         ui32 Index;
         bool IsColumn;
-
-        bool operator==(const TPathAddress&) const = default;
     };
 
     struct TResolvedPath {
@@ -69,14 +67,6 @@ public:
         }
         return TResolvedPath{ GetAddress(match->ColumnIndex), std::move(match->RemainingPath) };
     }
-
-    std::optional<TResolvedPath> ResolvePath(const TParsedJsonPath& path) const {
-        return ResolvePath(path, [](const TPathAddress&) {
-            return true;
-        });
-    }
-
-    TConclusion<std::optional<TResolvedPath>> ResolvePath(TJsonPathBuf path) const;
 };
 
 }

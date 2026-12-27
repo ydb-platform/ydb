@@ -14,10 +14,11 @@ namespace {
 
 using TSchema = NColumnShard::Schema;
 using TEntries = TSchema::DictionaryEntries;
+using TLookup = TSchema::DictionaryLookup;
 using TMetadata = TSchema::DictionaryMetadata;
 
 struct TTestSchema: NIceDb::Schema {
-    using TTables = SchemaTables<TEntries, TSchema::DictionaryLookup, TMetadata>;
+    using TTables = SchemaTables<TEntries, TLookup, TMetadata>;
 };
 
 const TDictionaryAddress DefaultAddress{ TInternalPathId::FromRawValue(1), 1, 1 };
@@ -54,7 +55,11 @@ public:
 
     TDictionaryAddress Create(const TDictionaryAddress& address = DefaultAddress, const TString& metadata = "metadata") {
         Storage.Begin();
-        AssertReady(Access().CreateDictionary(address, metadata));
+        NIceDb::TNiceDb(Database())
+            .Table<TMetadata>()
+            .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId)
+            .Update(NIceDb::TUpdate<TMetadata::Metadata>(metadata), NIceDb::TUpdate<TMetadata::LastEntityId>(ui64(0)),
+                NIceDb::TUpdate<TMetadata::TotalValueBytes>(ui64(0)));
         Storage.Commit();
         return address;
     }
@@ -79,7 +84,14 @@ public:
     std::vector<std::optional<ui64>> Find(const TDictionaryAddress& address, const std::vector<TString>& values) {
         Storage.Begin();
         std::vector<std::optional<ui64>> result;
-        UNIT_ASSERT(Access().FindEntityIds(address, values, result));
+        NIceDb::TNiceDb db(Database());
+        for (const auto& value : values) {
+            auto row = db.Table<TLookup>()
+                           .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, value)
+                           .Select<TLookup::EntityId>();
+            UNIT_ASSERT(row.IsReady());
+            result.emplace_back(row.IsValid() ? std::optional<ui64>(row.GetValue<TLookup::EntityId>()) : std::nullopt);
+        }
         Storage.Commit();
         return result;
     }
@@ -188,9 +200,6 @@ Y_UNIT_TEST_SUITE(TGlobalDictionaryDb) {
         AssertReady(db.RegisterValues(address, { "b", "a", "b" }, {}, ids));
         UNIT_ASSERT(ids == std::vector<ui64>({ 2, 1, 2 }));
 
-        std::vector<std::optional<ui64>> found{ 100 };
-        UNIT_ASSERT(db.FindEntityIds(address, {}, found));
-        UNIT_ASSERT(found.empty());
         std::vector<std::optional<TString>> loaded{ "sentinel" };
         UNIT_ASSERT(db.LoadValues(address, {}, loaded));
         UNIT_ASSERT(loaded.empty());
@@ -204,20 +213,16 @@ Y_UNIT_TEST_SUITE(TGlobalDictionaryDb) {
         const TDictionaryAddress address{ TInternalPathId::FromRawValue(1), 1, 50 };
         env.Storage.Begin();
         auto db = env.Access();
-        std::optional<ui64> found = 100;
-        UNIT_ASSERT(db.FindEntityId(address, "a", found));
-        UNIT_ASSERT(!found);
-        std::optional<TString> loaded = "sentinel";
-        UNIT_ASSERT(db.LoadValue(address, 1, loaded));
-        UNIT_ASSERT(!loaded);
+        std::vector<std::optional<TString>> loaded{ "sentinel" };
+        UNIT_ASSERT(db.LoadValues(address, { 1 }, loaded));
+        UNIT_ASSERT(loaded == std::vector<std::optional<TString>>({ std::nullopt }));
         std::vector<ui64> ids{ 100, 200 };
         AssertReady(db.RegisterValues(address, {}, {}, ids));
         UNIT_ASSERT(ids.empty());
         UNIT_ASSERT(!env.Database().HasChanges());
 
-        ui64 id = 100;
-        AssertReady(db.RegisterValue(address, "a", {}, id));
-        UNIT_ASSERT_VALUES_EQUAL(id, 1);
+        AssertReady(db.RegisterValues(address, { "a" }, {}, ids));
+        UNIT_ASSERT(ids == std::vector<ui64>({ 1 }));
         AssertReady(db.RegisterValues(address, { "a", "b" }, {}, ids));
         UNIT_ASSERT(ids == std::vector<ui64>({ 1, 2 }));
         env.Storage.Commit();
@@ -232,25 +237,21 @@ Y_UNIT_TEST_SUITE(TGlobalDictionaryDb) {
         const auto pathId = TInternalPathId::FromRawValue(1);
         const TDictionaryAddress address{ pathId, 1, 7 };
         const TDictionaryAddress second{ pathId, 1, 9 };
-        AssertReady(db.CreateDictionary(address, "first"));
-        AssertReady(db.CreateDictionary(second, "second"));
-
-        ui64 a = 0;
-        ui64 b = 0;
-        ui64 sameA = 0;
-        AssertReady(db.RegisterValue(address, "a", {}, a));
-        AssertReady(db.RegisterValue(address, "b", {}, b));
-        AssertReady(db.RegisterValue(address, "a", {}, sameA));
-        UNIT_ASSERT_VALUES_EQUAL(a, 1);
-        UNIT_ASSERT_VALUES_EQUAL(b, 2);
-        UNIT_ASSERT_VALUES_EQUAL(sameA, a);
         std::vector<ui64> ids;
+        AssertReady(db.RegisterValues(second, { "second" }, {}, ids));
+        UNIT_ASSERT(ids == std::vector<ui64>({ 1 }));
+        AssertReady(db.RegisterValues(address, { "a" }, {}, ids));
+        UNIT_ASSERT(ids == std::vector<ui64>({ 1 }));
+        AssertReady(db.RegisterValues(address, { "b" }, {}, ids));
+        UNIT_ASSERT(ids == std::vector<ui64>({ 2 }));
+        AssertReady(db.RegisterValues(address, { "a" }, {}, ids));
+        UNIT_ASSERT(ids == std::vector<ui64>({ 1 }));
         AssertReady(db.RegisterValues(address, { "b", "c", "a" }, {}, ids));
         UNIT_ASSERT(ids == std::vector<ui64>({ 2, 3, 1 }));
         env.Storage.Commit();
 
         UNIT_ASSERT_VALUES_EQUAL(env.Info(address)->LastEntityId, 3);
-        UNIT_ASSERT_VALUES_EQUAL(env.Info(second)->Metadata, "second");
+        UNIT_ASSERT(env.Load(second, { 1 }) == std::vector<std::optional<TString>>({ "second" }));
     }
 
     Y_UNIT_TEST(RollbackIsAtomicAcrossIndexesAndMetadata) {
@@ -263,7 +264,7 @@ Y_UNIT_TEST_SUITE(TGlobalDictionaryDb) {
         AssertReady(env.Access().RegisterValues(address, { "new-a", "new-b" }, {}, ids));
         UNIT_ASSERT(ids == std::vector<ui64>({ 2, 3 }));
         const TDictionaryAddress rolledBack{ address.InternalPathId, address.ColumnId, 2 };
-        AssertReady(env.Access().CreateDictionary(rolledBack, "rolled back"));
+        AssertReady(env.Access().RegisterValues(rolledBack, { "rolled back" }, {}, ids));
         env.Storage.Reject();
 
         UNIT_ASSERT_VALUES_EQUAL(env.Info(address)->LastEntityId, 1);
@@ -272,7 +273,7 @@ Y_UNIT_TEST_SUITE(TGlobalDictionaryDb) {
         UNIT_ASSERT(env.Load(address, { 2, 3 }) == std::vector<std::optional<TString>>({ std::nullopt, std::nullopt }));
         UNIT_ASSERT(!env.Info(rolledBack));
         UNIT_ASSERT(env.Register(address, { "new-c" }) == std::vector<ui64>({ 2 }));
-        UNIT_ASSERT(env.Create(rolledBack, "retry") == rolledBack);
+        UNIT_ASSERT(env.Register(rolledBack, { "retry" }) == std::vector<ui64>({ 1 }));
     }
 
     Y_UNIT_TEST(MetadataAndValuesSurviveReplay) {
@@ -316,23 +317,25 @@ Y_UNIT_TEST_SUITE(TGlobalDictionaryDb) {
         UNIT_ASSERT(env.Register(address, { "last", "last" }, config) == std::vector<ui64>({ maxId, maxId }));
         UNIT_ASSERT(env.Load(address, { maxId }) == std::vector<std::optional<TString>>({ "last" }));
         env.Storage.Begin();
-        ui64 id = 100;
-        UNIT_ASSERT(env.Access().RegisterValue(address, "overflow", config, id).IsFail());
-        UNIT_ASSERT_VALUES_EQUAL(id, 100);
+        ids = { 100 };
+        UNIT_ASSERT(env.Access().RegisterValues(address, { "overflow" }, config, ids).IsFail());
+        UNIT_ASSERT(ids == std::vector<ui64>({ 100 }));
         AssertReady(env.Access().RegisterValues(address, { "last", "existing" }, config, ids));
         UNIT_ASSERT(ids == std::vector<ui64>({ maxId, 1 }));
         UNIT_ASSERT(!env.Database().HasChanges());
         env.Storage.Commit();
     }
 
-    Y_UNIT_TEST(ExplicitDictionaryIdsAcceptMaxAndRejectDuplicates) {
+    Y_UNIT_TEST(ExplicitDictionaryIdsAcceptMax) {
         TTestDb env;
         const ui64 maxId = std::numeric_limits<ui64>::max();
         const auto address = env.Create({ TInternalPathId::FromRawValue(1), 1, maxId }, "original");
         UNIT_ASSERT_VALUES_EQUAL(address.DictionaryId, maxId);
         env.Register(address, { "existing" });
         env.Storage.Begin();
-        UNIT_ASSERT(env.Access().CreateDictionary(address, "replacement").IsFail());
+        std::vector<ui64> ids;
+        AssertReady(env.Access().RegisterValues(address, { "existing" }, {}, ids));
+        UNIT_ASSERT(ids == std::vector<ui64>({ 1 }));
         UNIT_ASSERT(!env.Database().HasChanges());
         env.Storage.Commit();
         const auto info = env.Info(address);
@@ -360,12 +363,6 @@ Y_UNIT_TEST_SUITE(TGlobalDictionaryDb) {
         UNIT_ASSERT(registered.IsSuccess());
         UNIT_ASSERT(!registered.GetResult());
         UNIT_ASSERT(ids == std::vector<ui64>({ 100, 200 }));
-        std::vector<std::optional<ui64>> found{ 100 };
-        UNIT_ASSERT(!db.FindEntityIds(address, { "new", "existing" }, found));
-        UNIT_ASSERT(found == std::vector<std::optional<ui64>>({ std::optional<ui64>(100) }));
-        std::optional<ui64> id = 100;
-        UNIT_ASSERT(!db.FindEntityId(address, "existing", id));
-        UNIT_ASSERT_VALUES_EQUAL(*id, 100);
         UNIT_ASSERT(!env.Database().HasChanges());
         env.Database().Commit(stamp, false);
 
@@ -586,10 +583,6 @@ Y_UNIT_TEST_SUITE(TGlobalDictionaryDb) {
         const NTable::TTxStamp stamp(1, 100);
         env.Database().Begin(stamp, pages);
         auto db = env.Access();
-        const auto created = db.CreateDictionary(address, "duplicate");
-        UNIT_ASSERT(created.IsSuccess());
-        UNIT_ASSERT(!created.GetResult());
-
         std::optional<TDictionaryInfo> info = TDictionaryInfo{ "sentinel", 100, 200 };
         UNIT_ASSERT(!db.LoadDictionary(address, info));
         UNIT_ASSERT_VALUES_EQUAL(info->Metadata, "sentinel");
@@ -598,19 +591,16 @@ Y_UNIT_TEST_SUITE(TGlobalDictionaryDb) {
         std::vector<std::optional<TString>> values{ "sentinel" };
         UNIT_ASSERT(!db.LoadValues(address, { 1, 2 }, values));
         UNIT_ASSERT(values == std::vector<std::optional<TString>>({ "sentinel" }));
-        std::optional<TString> value = "sentinel";
-        UNIT_ASSERT(!db.LoadValue(address, 1, value));
-        UNIT_ASSERT_VALUES_EQUAL(*value, "sentinel");
-        ui64 entityId = 100;
-        const auto registered = db.RegisterValue(address, "existing", {}, entityId);
+        std::vector<ui64> entityIds{ 100 };
+        const auto registered = db.RegisterValues(address, { "existing" }, {}, entityIds);
         UNIT_ASSERT(registered.IsSuccess());
         UNIT_ASSERT(!registered.GetResult());
-        UNIT_ASSERT_VALUES_EQUAL(entityId, 100);
+        UNIT_ASSERT(entityIds == std::vector<ui64>({ 100 }));
         UNIT_ASSERT(!env.Database().HasChanges());
         env.Database().Commit(stamp, false);
 
         UNIT_ASSERT_VALUES_EQUAL(env.Info(address)->LastEntityId, 1);
-        UNIT_ASSERT_VALUES_EQUAL(env.Create({ TInternalPathId::FromRawValue(1), 1, 2 }, "new").DictionaryId, 2);
+        UNIT_ASSERT(env.Register({ TInternalPathId::FromRawValue(1), 1, 2 }, { "new" }) == std::vector<ui64>({ 1 }));
     }
 }
 

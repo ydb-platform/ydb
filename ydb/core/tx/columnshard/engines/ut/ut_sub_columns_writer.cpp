@@ -366,12 +366,13 @@ Y_UNIT_TEST_SUITE(TSubColumnsPortionWriter) {
         env.Storage.Begin();
         NGlobalDictionary::TDb dictionary(env.Database());
         const NGlobalDictionary::TDictionaryAddress address{ TInternalPathId::FromRawValue(17), JsonColumnId, 1 };
-        std::optional<ui64> id;
-        UNIT_ASSERT(dictionary.FindEntityId(address, fixture.Path, id));
-        UNIT_ASSERT(id && *id == 1);
-        std::optional<TString> value;
-        UNIT_ASSERT(dictionary.LoadValue(address, *id, value));
-        UNIT_ASSERT(value && *value == fixture.Path);
+        std::vector<ui64> ids;
+        AssertReady(dictionary.RegisterValues(address, { fixture.Path }, MakeConfig(0, 0), ids));
+        UNIT_ASSERT(ids == std::vector<ui64>({ 1 }));
+        std::vector<std::optional<TString>> values;
+        UNIT_ASSERT(dictionary.LoadValues(address, ids, values));
+        UNIT_ASSERT(values == std::vector<std::optional<TString>>({ fixture.Path }));
+        UNIT_ASSERT(!env.Database().HasChanges());
         std::optional<NGlobalDictionary::TDictionaryInfo> info;
         UNIT_ASSERT(dictionary.LoadDictionary(address, info));
         UNIT_ASSERT(info);
@@ -619,12 +620,14 @@ Y_UNIT_TEST_SUITE(TSubColumnsPortionWriter) {
         std::optional<NGlobalDictionary::TDictionaryInfo> info;
         UNIT_ASSERT(dictionary.LoadDictionary(address, info));
         UNIT_ASSERT(!info);
-        std::optional<ui64> entityId;
-        UNIT_ASSERT(dictionary.FindEntityId(address, first.Path, entityId));
-        UNIT_ASSERT(!entityId);
-        std::optional<TString> value;
-        UNIT_ASSERT(dictionary.LoadValue(address, 1, value));
-        UNIT_ASSERT(!value);
+        auto lookup = NIceDb::TNiceDb(env.Database())
+                          .Table<TSchema::DictionaryLookup>()
+                          .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, first.Path)
+                          .Select<TSchema::DictionaryLookup::EntityId>();
+        UNIT_ASSERT(lookup.IsReady() && !lookup.IsValid());
+        std::vector<std::optional<TString>> values;
+        UNIT_ASSERT(dictionary.LoadValues(address, { 1 }, values));
+        UNIT_ASSERT(values == std::vector<std::optional<TString>>({ std::nullopt }));
         UNIT_ASSERT(!env.Database().HasChanges());
         env.Storage.Commit();
 

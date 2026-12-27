@@ -2413,16 +2413,27 @@ FROM `{table_name}`"""
         return operators
 
     @pytest.mark.parametrize("local_topics", [True, False])
-    @pytest.mark.parametrize("pushdown", [True, False], ids=["indexed", "fallback"])
+    @pytest.mark.parametrize(
+        "predicate, pushed_index, expected",
+        [
+            pytest.param("foo.baz[1] = 42", "[1]", ["second"], id="indexed"),
+            pytest.param("foo.baz[1] = 42 OR ListLength(foo.baz) > 2", None, ["long", "second"], id="fallback"),
+            # A single use of ToIndexDict with index zero can be rewritten to ListHead.
+            pytest.param("foo.baz[0] = 42", None, ["first", "short"], id="zero"),
+        ],
+    )
     @pytest.mark.parametrize("kikimr", [{"enable_shared_reading_structured_json_parsing": True}], indirect=["kikimr"])
     def test_read_topic_shared_reading_list_lookup(
-        self, kikimr: Kikimr, entity_name: Callable[[str], str], local_topics: bool, pushdown: bool
+        self,
+        kikimr: Kikimr,
+        entity_name: Callable[[str], str],
+        local_topics: bool,
+        predicate: str,
+        pushed_index: str | None,
+        expected: list[str],
     ) -> None:
-        name = f"list_lookup_{local_topics}_{pushdown}"
-        inp, out, endpoint = self.get_io_names(kikimr, name, local_topics, entity_name, partitions_count=1, shared=True)
-        predicate = "foo.baz[1] = 42"
-        if not pushdown:
-            predicate += " OR ListLength(foo.baz) > 2"
+        name = entity_name("list_lookup_query")
+        inp, out, endpoint = self.get_io_names(kikimr, "list_lookup", local_topics, entity_name, shared=True)
 
         kikimr.ydb_client.query(f"""
             CREATE STREAMING QUERY `{name}` AS
@@ -2437,21 +2448,20 @@ FROM `{table_name}`"""
             self.wait_completed_checkpoints(kikimr, name)
             path = f"{kikimr.get_database_name()}/{name}"
             for operator in self._pq_source_operators(kikimr, path):
-                if pushdown:
-                    assert "`baz`)[1]" in operator["Filter (shared reading)"]
+                if pushed_index is not None:
+                    assert f"`baz`){pushed_index}" in operator["Filter (shared reading)"]
                 else:
                     assert "Filter (shared reading)" not in operator
 
             data = [
-                '{"foo":{"baz":[42,0]},"label":"wrong_index"}',
+                '{"foo":{"baz":[42,0]},"label":"first"}',
                 '{"foo":{"baz":[]},"label":"empty"}',
                 '{"foo":{},"label":"missing"}',
                 '{"foo":{"baz":[42]},"label":"short"}',
                 '{"foo":{"baz":[0,1,2]},"label":"long"}',
-                '{"foo":{"baz":[0,42]},"label":"match"}',
+                '{"foo":{"baz":[0,42]},"label":"second"}',
             ]
             self.write_stream(data, endpoint=endpoint)
-            expected = ["match"] if pushdown else ["long", "match"]
             assert self.read_stream(len(expected), topic_path=self.output_topic, endpoint=endpoint) == expected
         finally:
             kikimr.ydb_client.query(f"DROP STREAMING QUERY `{name}`;")

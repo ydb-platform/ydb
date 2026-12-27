@@ -1260,7 +1260,7 @@ public:
                 Failed = true;
                 target->SetDstState(TReplication::EDstState::Error);
                 target->SetIssue(TStringBuilder() << "Schema change error: " << Event->Get()->Error);
-                replication->SetState(TReplication::EState::Error,
+                replication->RegisterError(
                     TStringBuilder() << "Error in target #" << target->GetId() << ": " << target->GetIssue());
                 db.Table<Schema::Replications>().Key(key.first).Update(
                     NIceDb::TUpdate<Schema::Replications::State>(replication->GetState()),

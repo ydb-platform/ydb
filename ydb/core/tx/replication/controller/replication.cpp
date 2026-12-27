@@ -441,18 +441,6 @@ public:
         return result;
     }
 
-    TVector<TString> GetTargetTablePaths() const {
-        TVector<TString> paths;
-        paths.reserve(Targets.size());
-        for (const auto& [_, target] : Targets) {
-            // State changes must take effect in retries of an in-flight commit.
-            if (target->GetDstState() != EDstState::Removing) {
-                paths.push_back(target->GetDstPath());
-            }
-        }
-        return paths;
-    }
-
     void Progress(const TActorContext& ctx) {
         if (State == EState::Done) {
             return;
@@ -735,9 +723,12 @@ private:
 
 }; // TImpl
 
-TReplication::TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database)
+TReplication::TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database,
+        EState initialState)
     : Impl(std::make_shared<TImpl>(id, pathId, config, database))
 {
+    SetState(initialState);
+    SetDesiredState(initialState);
 }
 
 TReplication::TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config, TString&& database)
@@ -751,9 +742,13 @@ static auto ParseConfig(const TString& config) {
     return cfg;
 }
 
-TReplication::TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database)
+TReplication::TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database,
+        EState state, EState desiredState, const TString& issue)
     : Impl(std::make_shared<TImpl>(id, pathId, ParseConfig(config), database))
+    , Status(DetermineStatus(state, desiredState))
 {
+    SetState(state, issue);
+    SetDesiredState(desiredState);
 }
 
 ui64 TReplication::AddTarget(ETargetKind kind, const ITarget::IConfig::TPtr& config) {
@@ -800,16 +795,17 @@ TVector<TReplication::ITarget*> TReplication::GetIndexTargets(const TString& tab
     return Impl->GetIndexTargets(tableSrcPath);
 }
 
-TVector<TString> TReplication::GetTargetTablePaths() const {
-    return Impl->GetTargetTablePaths();
-}
-
 bool IsTopicTarget(TReplication::ETargetKind kind) {
     return kind == TReplication::ETargetKind::Topic || kind == TReplication::ETargetKind::CdcTopic;
 }
 
 void TReplication::Progress(const TActorContext& ctx) {
     Impl->Progress(ctx);
+    if (GetState() == EState::Error) {
+        RegisterError(GetIssue());
+    } else {
+        RegisterCreated();
+    }
     if (Impl->ProgressCallback) {
         Impl->ProgressCallback();
     }
@@ -1177,6 +1173,15 @@ void TReplication::AddPendingAlterTarget(ui64 id) {
 
 void TReplication::RemovePendingAlterTarget(ui64 id) {
     Impl->PendingAlterTargets.erase(id);
+}
+
+bool TReplication::HasTargetsToCreate() const {
+    const bool discovered = IsSchemaSync(Impl->Config)
+        ? Impl->SchemaSync.InitialRoundDone
+        : Impl->TargetDiscoveryComplete || !Impl->Targets.empty();
+    return !discovered || AnyOf(Impl->Targets, [](const auto& item) {
+        return item.second->GetDstState() == EDstState::Creating && item.second->GetStreamState() != EStreamState::Error;
+    });
 }
 
 bool TReplication::CheckAlterDone() const {

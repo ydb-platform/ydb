@@ -57,7 +57,7 @@ bool RetryPausedBootstrap(
     // A public config ALTER is an explicit retry even if the credential
     // reference is unchanged (its secret or source ACL may be fixed).
     // Persist the reset before Progress can start a replacement creator.
-    replication.SetState(TReplication::EState::Paused);
+    replication.RegisterRetryRequest();
     for (auto* target : replication.GetTargets()) {
         if (target->GetStreamState() != TReplication::EStreamState::Error) {
             continue;
@@ -307,37 +307,36 @@ public:
         auto newConfig = std::move(*record.MutableConfig());
         bool alter = HasRelevantTransferConfigChanges(oldConfig, newConfig);
 
-        auto desiredState = Replication->GetDesiredState();
-        const bool doneReleased = desiredState == TReplication::EState::Done
+        const bool failed = Replication->GetState() == TReplication::EState::Error;
+        const bool doneReleased = Replication->GetDesiredState() == TReplication::EState::Done
             && !Self->DeferredAlters.contains(Replication->GetId());
         if (record.HasSwitchState() && !Self->ReplicationsWithSourceOffsetMismatch.contains(Replication->GetId())) {
             switch (record.GetSwitchState().GetStateCase()) {
                 case NKikimrReplication::TReplicationState::kDone:
-                    desiredState = TReplication::EState::Done;
+                    Replication->RegisterDoneRequest();
                     alter = true;
                     break;
                 case NKikimrReplication::TReplicationState::kPaused:
-                    desiredState = TReplication::EState::Paused;
+                    Replication->RegisterPauseRequest();
                     alter = true;
                     break;
                 case NKikimrReplication::TReplicationState::kStandBy:
-                    desiredState = TReplication::EState::Ready;
+                    Replication->RegisterStandByRequest();
                     alter = true;
                     break;
                 default:
                     Y_ABORT("Invalid state");
             }
+        } else if (alter && failed) {
+            Replication->RegisterRetryRequest();
         }
+        const auto desiredState = Replication->GetDesiredState();
 
-        if (alter && Replication->GetState() == TReplication::EState::Error) {
-            Replication->SetState(TReplication::EState::Ready);
+        if (alter && failed) {
             ResetFailedSchemaBarriers = true;
             EraseNodesIf(Self->TargetsWithStoppedIndexedTable, [rid = Replication->GetId()](const auto& key) {
                 return key.first == rid;
             });
-            if (desiredState == TReplication::EState::Error) {
-                desiredState = TReplication::EState::Ready;
-            }
         }
 
         NIceDb::TNiceDb db(txc.DB);
@@ -347,11 +346,8 @@ public:
         }
 
         auto issue = Replication->GetIssue();
-        if (alter) {
-            Replication->SetDesiredState(desiredState);
-            if (desiredState == TReplication::EState::Ready) {
-                issue = "";
-            }
+        if (alter && desiredState == TReplication::EState::Ready) {
+            issue = "";
         }
 
         Replication->SetConfig(std::move(newConfig));
@@ -478,7 +474,7 @@ public:
         }
 
         if (Replication->CheckAlterDone()) {
-            Replication->SetState(desiredState);
+            Replication->RegisterAltered();
             db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
                 NIceDb::TUpdate<Schema::Replications::State>(desiredState)
             );
@@ -609,7 +605,7 @@ public:
         }
 
         if (Replication->CheckAlterDone()) {
-            Replication->SetState(Replication->GetDesiredState());
+            Replication->RegisterAltered();
             db.Table<Schema::Replications>().Key(replicationId).Update(
                 NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()));
             Self->EraseSchemaSyncOnDone(db, *Replication);

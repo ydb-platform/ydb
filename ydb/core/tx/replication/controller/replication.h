@@ -38,6 +38,17 @@ public:
         Error = Max<ui8>()
     };
 
+    enum class EStatus: ui8 {
+        Creating,
+        Running,
+        PauseInitiated,
+        Paused,
+        DoneInitiated,
+        Done,
+        Removing,
+        Error,
+    };
+
     enum class ETargetKind: ui8 {
         Table,
         IndexTable,
@@ -178,9 +189,11 @@ public:
     };
 
 public:
-    explicit TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database);
+    explicit TReplication(ui64 id, const TPathId& pathId, const NKikimrReplication::TReplicationConfig& config, const TString& database,
+        EState initialState = EState::Ready);
     explicit TReplication(ui64 id, const TPathId& pathId, NKikimrReplication::TReplicationConfig&& config, TString&& database);
-    explicit TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database);
+    explicit TReplication(ui64 id, const TPathId& pathId, const TString& config, const TString& database,
+        EState state, EState desiredState, const TString& issue);
 
     ui64 AddTarget(ETargetKind kind, const ITarget::IConfig::TPtr& config);
     ITarget* AddTarget(ui64 id, ETargetKind kind, const ITarget::IConfig::TPtr& config);
@@ -192,7 +205,6 @@ public:
     TConstArrayRef<TTargetCdcTopic*> GetCdcChildren(ui64 parentId) const;
     bool HasIndexTableTargets() const;
     TVector<ITarget*> GetIndexTargets(const TString& tableSrcPath) const; // IndexTable targets of the table
-    TVector<TString> GetTargetTablePaths() const;
 
     bool IsExpectedTargetDiscoverer(const TActorId& actorId) const;
     void FinishTargetDiscovery();
@@ -216,11 +228,20 @@ public:
     void SetLocation(const NKikimrReplication::TReplicationLocationConfig& location);
     void ResetCredentials(const TActorContext& ctx);
     const NKikimrReplication::TReplicationConfig& GetConfig() const;
-    void SetState(EState state, TString issue = {});
+
+    std::optional<TString> RegisterCreated();
+    std::optional<TString> RegisterPauseRequest();
+    std::optional<TString> RegisterStandByRequest();
+    std::optional<TString> RegisterDoneRequest();
+    std::optional<TString> RegisterRetryRequest();
+    std::optional<TString> RegisterAltered();
+    std::optional<TString> RegisterDropRequest();
+    std::optional<TString> RegisterError(const TString& issue);
+    EStatus GetStatus() const;
     EState GetState() const;
     EState GetDesiredState() const;
-    void SetDesiredState(EState state);
     const TString& GetIssue() const;
+
     const std::optional<TDuration> GetLag() const;
     void SetLagChangedCallback(std::function<void()> callback);
     void SetProgressCallback(std::function<void()> callback);
@@ -284,9 +305,18 @@ public:
     const std::optional<TDropOp>& GetDropOp() const;
 
 private:
+    void SetState(EState state, TString issue = {});
+    void SetDesiredState(EState state);
+    bool HasTargetsToCreate() const;
+    void LeaveError();
+    void EnterNextStatus();
+
+private:
     class TImpl;
     std::shared_ptr<TImpl> Impl;
     std::optional<TDropOp> DropOp;
+    EStatus Status = EStatus::Creating;
+    std::optional<EStatus> NextStatus;
 
 }; // TReplication
 
@@ -304,5 +334,7 @@ bool FailsReplicationOnObjectError();
 // destination tables have been filled and handed over; a switchover has nothing to wait for,
 // because its tables already hold the data, so it starts working once they are demoted.
 TReplication::EState InitialReplicationState(const NKikimrReplication::TReplicationConfig& config);
+
+TReplication::EStatus DetermineStatus(TReplication::EState state, TReplication::EState desiredState);
 
 }

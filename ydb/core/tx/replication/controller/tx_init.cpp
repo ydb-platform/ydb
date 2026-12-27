@@ -78,13 +78,11 @@ class TController::TTxInit: public TTxBase {
             const auto desiredState = rowset.GetValue<Schema::Replications::DesiredState>();
             const auto database = rowset.GetValue<Schema::Replications::Database>();
 
-            auto replication = Self->Add(rid, pathId, config, database);
-            replication->SetState(state, issue);
+            auto replication = Self->Add(rid, pathId, config, database, state, desiredState, issue);
             if (rowset.GetValueOrDefault<Schema::Replications::SourceOffsetMismatch>(false)) {
                 Self->ReplicationsWithSourceOffsetMismatch.insert(rid);
             }
             replication->SetNextTargetId(nextTid);
-            replication->SetDesiredState(desiredState);
             Self->CommittedVersions[rid] = TRowVersion(
                 rowset.GetValueOrDefault<Schema::Replications::CommittedStep>(0),
                 rowset.GetValueOrDefault<Schema::Replications::CommittedTxId>(0));

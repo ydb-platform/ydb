@@ -51,7 +51,7 @@ public:
             YDB_LOG_ERROR_CTX(ctx, "Resolve secret error",
                 {"rid", rid},
                 {"error", Ev->Get()->Error});
-            Replication->SetState(TReplication::EState::Error, Ev->Get()->Error);
+            Replication->RegisterError(Ev->Get()->Error);
 
             NIceDb::TNiceDb db(txc.DB);
             db.Table<Schema::Replications>().Key(Replication->GetId()).Update(

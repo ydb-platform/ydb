@@ -641,7 +641,7 @@ public:
             } else {
                 target->SetDstState(TReplication::EDstState::Error);
                 target->SetIssue(ResultEvent->Get()->Error);
-                Replication->SetState(TReplication::EState::Error, ResultEvent->Get()->Error);
+                Replication->RegisterError(ResultEvent->Get()->Error);
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                     NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
                     NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())

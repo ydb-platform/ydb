@@ -479,6 +479,8 @@ private:
     std::map<std::string, std::uint32_t> PartitionsIndex;
 
     TProducerSettings Settings;
+    struct THandlers;
+    std::shared_ptr<THandlers> Handlers;
     // The lease refers to the registry in Connections and the name in Settings.
     TWriterNameLease WriterNameLease;
     std::shared_ptr<TWriterMetrics> WriterMetrics;
@@ -494,9 +496,11 @@ private:
     NThreading::TFuture<void> ShutdownFuture;
 
     mutable std::mutex GlobalLock;
+    bool DispatchingEvents = false;
     std::atomic_bool Closed = false;
     std::atomic_bool Done = false;
-    TInstant CloseDeadline = TInstant::Now();
+    // The worker can observe Closed before Close acquires GlobalLock to set the deadline.
+    TInstant CloseDeadline = TInstant::Max();
 
     std::unique_ptr<IPartitionChooser> PartitionChooser;
 

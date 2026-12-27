@@ -6,12 +6,16 @@
 #include <util/digest/murmur.h>
 #include <util/string/hex.h>
 #include <util/generic/guid.h>
+#include <util/generic/scope.h>
 
+#include <algorithm>
 #include <format>
 
 namespace NYdb::inline Dev::NTopic {
 
 namespace {
+
+thread_local TProducer* BackgroundProducer = nullptr;
 
 static constexpr auto PARTITION_KEY_META_KEY = "__partition_key";
 static constexpr size_t DESCRIBE_TOPIC_ATTEMPTS = 3;
@@ -717,7 +721,7 @@ bool TProducer::TEventsWorker::AddSessionClosedIfNeeded() {
         CloseEvent = TSessionClosedEvent(EStatus::SUCCESS, {});
     }
 
-    if (EventsOutputQueue.empty() && (Producer->MessagesWorker->IsQueueEmpty() || Producer->Done.load())) {
+    if (EventsOutputQueue.empty() && ((Producer->MessagesWorker->IsQueueEmpty() && Producer->ClientRequests.IsEmpty()) || Producer->Done.load())) {
         EventsOutputQueue.push_back(*CloseEvent);
         return true;
     }
@@ -1626,6 +1630,39 @@ void TProducer::TMetrics::PrintMetrics() {
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // TProducer
 
+// Queued tasks must outlive the producer without keeping their own executor alive.
+struct TProducer::THandlers {
+    using TEvent = TWriteSessionEvent::TEvent;
+
+    // A handler can enter another producer inline before closing this one.
+    inline static thread_local std::vector<const THandlers*> Active;
+
+    bool IsActive() const {
+        return std::find(Active.begin(), Active.end(), this) != Active.end();
+    }
+
+    explicit THandlers(const TWriteSessionSettings::TEventHandlers& handlers)
+        : Callbacks(handlers)
+    {
+        Callbacks.HandlersExecutor_.reset();
+    }
+
+    void Deliver(TEvent& event) {
+        if (auto* acks = std::get_if<TWriteSessionEvent::TAcksEvent>(&event); acks && Callbacks.AcksHandler_) {
+            Callbacks.AcksHandler_(*acks);
+        } else if (auto* close = std::get_if<TSessionClosedEvent>(&event); close && Callbacks.SessionClosedHandler_) {
+            Callbacks.SessionClosedHandler_(*close);
+        } else if (Callbacks.CommonHandler_) {
+            Callbacks.CommonHandler_(event);
+        }
+    }
+
+    TWriteSessionSettings::TEventHandlers Callbacks;
+    std::mutex Lock;
+    size_t Pending = 0;
+    std::optional<TEvent> Close;
+};
+
 TProducer::TProducer(
     const TProducerSettings& settings,
     std::shared_ptr<TTopicClient::TImpl> client,
@@ -1636,7 +1673,8 @@ TProducer::TProducer(
     Client(client),
     DbDriverState(dbDriverState),
     Metrics(this),
-    Settings(settings)
+    Settings(settings),
+    Handlers(std::make_shared<THandlers>(settings.EventHandlers_))
 {
     if (settings.ProducerIdPrefix_.empty()) {
         ythrow TContractViolation("ProducerIdPrefix is required for Producer");
@@ -1807,6 +1845,7 @@ size_t TProducer::GetIdleSessionsCount() {
 }
 
 TCloseResult TProducer::Close(TDuration closeTimeout) {
+    auto self = weak_from_this().lock();
     if (Closed.exchange(true)) {
         auto sessionClosedEvent = EventsWorker->GetSessionClosedEvent();
         return TCloseResult{
@@ -1815,13 +1854,17 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
         };
     }
 
-    SetCloseDeadline(closeTimeout);
+    SetCloseDeadline(Handlers->IsActive() ? TDuration::Zero() : closeTimeout);
     ClosePromise.TrySetValue();
 
     Flush().Wait(CloseDeadline);
     ShutdownFuture.Wait(CloseDeadline);
-    RunUserEventLoop();
     Done.store(true);
+    if (!ShutdownFuture.HasValue()) {
+        // A timeout may leave the worker idle with outstanding flush promises.
+        RunMainWorker(-1);
+    }
+    RunUserEventLoop();
     WriterNameLease.Release();
     if (WriterMetrics) {
         WriterMetrics->OnClosed();
@@ -1865,7 +1908,7 @@ TProducer::~TProducer() {
     try {
         auto _ = Close(TDuration::Zero()); // Ignore the result, because we are destroying the producer
 
-        if (MainWorkerState.load() == Idle) {
+        if (!(MainWorkerState.load() & Running)) {
             ShutdownPromise.TrySetValue();
         }
 
@@ -1877,11 +1920,10 @@ TProducer::~TProducer() {
         Done.store(true);
         WakeMainWorkerThread();
         if (MainWorkerThread) {
-            MainWorkerThread->Join();
+            if (BackgroundProducer != this) {
+                MainWorkerThread->Join();
+            }
             MainWorkerThread.Reset();
-        }
-        if (auto handlersExecutor = Settings.EventHandlers_.HandlersExecutor_) {
-            handlersExecutor->Stop();
         }
     } catch (...) {
         // Destructors must not throw.
@@ -1955,67 +1997,42 @@ bool TProducer::RunSplittedPartitionWorkers() {
 }
 
 void TProducer::RunUserEventLoop() {
-    if (!Settings.EventHandlers_.AcksHandler_ &&
-        !Settings.EventHandlers_.ReadyToAcceptHandler_ &&
-        !Settings.EventHandlers_.SessionClosedHandler_ &&
-        !Settings.EventHandlers_.CommonHandler_) {
+    std::unique_lock lock(GlobalLock);
+    const auto& executor = Settings.EventHandlers_.HandlersExecutor_;
+    if (DispatchingEvents || EventTypesWithHandlers.empty() || !executor) {
         return;
     }
 
-    auto handlersExecutor = Settings.EventHandlers_.HandlersExecutor_;
-    if (!handlersExecutor) {
-        return;
-    }
-
-    while (true) {
-        auto event = EventsWorker->GetEvent(false, EventTypesWithHandlers);
-        if (!event) {
-            break;
-        }
-
-        if (auto* readyToAcceptEvent = std::get_if<TWriteSessionEvent::TReadyToAcceptEvent>(&*event)) {
-            if (Settings.EventHandlers_.ReadyToAcceptHandler_) {
-                handlersExecutor->Post(
-                    [this, ev = std::move(*readyToAcceptEvent)]() mutable {
-                        Settings.EventHandlers_.ReadyToAcceptHandler_(ev);
-                    });
-            } else if (Settings.EventHandlers_.CommonHandler_) {
-                handlersExecutor->Post(
-                    [this, ev = std::move(*event)]() mutable {
-                        Settings.EventHandlers_.CommonHandler_(ev);
-                    });
+    DispatchingEvents = true;
+    Y_DEFER { DispatchingEvents = false; };
+    while (auto event = EventsWorker->GetEvent(false, EventTypesWithHandlers)) {
+        const bool closed = std::holds_alternative<TSessionClosedEvent>(*event);
+        {
+            std::lock_guard guard(Handlers->Lock);
+            if (closed) {
+                EventTypesWithHandlers.clear();
+                // Only the terminal notification must wait for all outstanding ACKs.
+                if (Handlers->Pending) {
+                    Handlers->Close = std::move(event);
+                    return;
+                }
             }
-            continue;
+            ++Handlers->Pending;
         }
-
-        if (auto* acksEvent = std::get_if<TWriteSessionEvent::TAcksEvent>(&*event)) {
-            if (Settings.EventHandlers_.AcksHandler_) {
-                handlersExecutor->Post(
-                    [this, ev = std::move(*acksEvent)]() mutable {
-                        Settings.EventHandlers_.AcksHandler_(ev);
-                    });
-            } else if (Settings.EventHandlers_.CommonHandler_) {
-                handlersExecutor->Post(
-                    [this, ev = std::move(*event)]() mutable {
-                        Settings.EventHandlers_.CommonHandler_(ev);
-                    });
+        lock.unlock();
+        Y_DEFER { lock.lock(); };
+        executor->Post([handlers = Handlers, event = std::move(*event)]() mutable {
+            handlers->Deliver(event);
+            {
+                std::lock_guard guard(handlers->Lock);
+                if (--handlers->Pending || !handlers->Close) {
+                    return;
+                }
             }
-            continue;
-        }
-
-        if (auto* sessionClosedEvent = std::get_if<TSessionClosedEvent>(&*event)) {
-            if (Settings.EventHandlers_.SessionClosedHandler_) {
-                handlersExecutor->Post(
-                    [this, ev = std::move(*sessionClosedEvent)]() mutable {
-                        Settings.EventHandlers_.SessionClosedHandler_(ev);
-                    });
-            } else if (Settings.EventHandlers_.CommonHandler_) {
-                handlersExecutor->Post(
-                    [this, ev = std::move(*event)]() mutable {
-                        Settings.EventHandlers_.CommonHandler_(ev);
-                    });
-            }
-            break;
+            handlers->Deliver(*handlers->Close);
+        });
+        if (closed) {
+            return;
         }
     }
 }
@@ -2172,7 +2189,6 @@ TWriteResult TProducer::WriteToExplicitPartition(
         }
         Metrics.IncIncomingMessages();
         MessagesWorker->AddMessage(std::string{}, std::string{}, std::move(message), partition);
-        RunUserEventLoop();
     }
 
     RequestMainWorkerRun(-1);
@@ -2219,7 +2235,7 @@ void TProducer::HandleClientMessage(TMessageInfo&& message) {
 }
 
 void TProducer::HandleClientFlush(NThreading::TPromise<TFlushResult> promise) {
-    if (Closed.load() || MessagesWorker->InFlightMessages.empty()) {
+    if (MessagesWorker->InFlightMessages.empty()) {
         auto sessionClosedEvent = EventsWorker->GetSessionClosedEvent();
         bool isClosedDueToError = sessionClosedEvent &&
             sessionClosedEvent->GetStatus() != EStatus::SUCCESS;
@@ -2283,6 +2299,8 @@ void TProducer::WakeMainWorkerThread() {
 
 void TProducer::RunMainWorkerLoop() {
     TThread::SetCurrentThreadName("topic_producer");
+    BackgroundProducer = this;
+    Y_DEFER { BackgroundProducer = nullptr; };
 
     for (;;) {
         MainWorkerEvent.Await([this] {
@@ -2294,7 +2312,14 @@ void TProducer::RunMainWorkerLoop() {
             return;
         }
 
-        RunMainWorker(-1);
+        auto weak = weak_from_this();
+        if (auto self = weak.lock()) {
+            self->RunMainWorker(-1);
+        }
+        // The last owner may have gone away inside a client callback.
+        if (weak.expired()) {
+            return;
+        }
     }
 }
 
@@ -2314,7 +2339,6 @@ void TProducer::RunMainWorkerAcquired(std::int64_t owner) {
         {
             std::unique_lock lock(GlobalLock);
             eventsPromise = EventsWorker->DoWork();
-            RunUserEventLoop();
             needRerun = RunSplittedPartitionWorkers();
             DrainClientRequests();
             if (!Done.load()) {
@@ -2323,6 +2347,9 @@ void TProducer::RunMainWorkerAcquired(std::int64_t owner) {
             }
         }
 
+        THandlers::Active.push_back(Handlers.get());
+        Y_DEFER { THandlers::Active.pop_back(); };
+        RunUserEventLoop();
         if (eventsPromise) {
             eventsPromise->TrySetValue();
         }
@@ -2335,6 +2362,10 @@ void TProducer::RunMainWorkerAcquired(std::int64_t owner) {
 
         const auto isClosed = Closed.load();
         const auto closeTimeout = GetCloseTimeout();
+        if (isClosed && !ClientRequests.IsEmpty()) {
+            // Inline callbacks may enqueue a flush after DrainClientRequests.
+            continue;
+        }
         if (isClosed && (Done.load() || (MessagesWorker->IsQueueEmpty() && ClientRequests.IsEmpty()) || closeTimeout == TDuration::Zero())) {
             // Use the canonical wake path: rotate under EventsWorker's Lock and fire outside.
             auto closeWakeup = EventsWorker->WakeAndRotate();
@@ -2421,6 +2452,7 @@ TWriteResult TProducer::WriteInternal(TWriteMessage& message, bool checkMemory) 
 }
 
 TWriteResult TProducer::Write(TWriteMessage&& message) {
+    auto self = weak_from_this().lock();
     auto remainingTimeout = Settings.MaxBlockTimeout_;
     auto sleepTimeMs = DEFAULT_START_BLOCK_TIMEOUT;
     for (;;) {
@@ -2459,6 +2491,7 @@ TWriteStats TProducer::GetWriteStats() {
 }
 
 NThreading::TFuture<TFlushResult> TProducer::Flush() {
+    auto self = weak_from_this().lock();
     if (Closed.load()) {
         auto sessionClosedEvent = EventsWorker->GetSessionClosedEvent();
         bool isClosedDueToError = sessionClosedEvent &&
@@ -2468,6 +2501,16 @@ NThreading::TFuture<TFlushResult> TProducer::Flush() {
             .LastWrittenSeqNo = LastWrittenSeqNo.load(),
             .ClosedDescription = sessionClosedEvent ? std::make_optional(TCloseDescription(*sessionClosedEvent)) : std::nullopt,
         });
+    }
+
+    if (Handlers->IsActive()) {
+        std::lock_guard lock(GlobalLock);
+        if (MessagesWorker->IsQueueEmpty() && ClientRequests.IsEmpty()) {
+            return NThreading::MakeFuture(TFlushResult{
+                .Status = EFlushStatus::Success,
+                .LastWrittenSeqNo = LastWrittenSeqNo.load(),
+            });
+        }
     }
 
     auto promise = NThreading::NewPromise<TFlushResult>();

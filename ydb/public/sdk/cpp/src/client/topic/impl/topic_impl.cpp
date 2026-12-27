@@ -100,7 +100,7 @@ std::shared_ptr<IProducer> TTopicClient::TImpl::CreateProducer(const TProducerSe
         // As we don't support continuation tokens in IProducer interface
         alteredSettings.EventHandlers_.ReadyToAcceptHandler({});
 
-        if (!settings.EventHandlers_.AcksHandler_) {
+        if (!settings.EventHandlers_.AcksHandler_ && !settings.EventHandlers_.CommonHandler_) {
             alteredSettings.EventHandlers_.AcksHandler([&](TWriteSessionEvent::TAcksEvent&) {});
         }
     }

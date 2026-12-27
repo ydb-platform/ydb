@@ -2,10 +2,10 @@
 
 Чтобы сохранить данные таблицы на машине, где запущен {{ ydb-short-name }} CLI, выполните запрос `SELECT`, укажите формат результата в `--format` и перенаправьте стандартный вывод в файл. Запрос определяет, какие строки и столбцы попадут в файл.
 
-Например, для таблицы `orders` со столбцами `order_id` и `amount` следующая команда запишет эти два столбца в файл `orders.parquet` в текущем каталоге:
+Например, для таблицы `orders` со столбцами `order_id` типа `Uint64` и `quantity` типа `Int64` следующая команда запишет эти два столбца в файл `orders.parquet` в текущем каталоге:
 
 ```bash
-{{ ydb-cli }} sql -s 'SELECT order_id, amount FROM orders' --format parquet > orders.parquet
+{{ ydb-cli }} sql -s 'SELECT order_id, quantity FROM orders' --format parquet > orders.parquet
 ```
 
 Для текстового файла укажите `--format csv` или `--format tsv` и соответствующее расширение файла. Все форматы перечислены в [справочнике команды `sql`](../../reference/ydb-cli/sql.md#options).

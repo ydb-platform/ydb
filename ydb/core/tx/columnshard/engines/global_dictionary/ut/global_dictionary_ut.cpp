@@ -15,6 +15,11 @@ using TEntries = TSchema::DictionaryEntries;
 using TLookup = TSchema::DictionaryLookup;
 using TMetadata = TSchema::DictionaryMetadata;
 
+struct TDictionaryInfo {
+    ui64 LastEntityId;
+    ui64 TotalValueBytes;
+};
+
 struct TTestSchema: NIceDb::Schema {
     using TTables = SchemaTables<TEntries, TLookup, TMetadata>;
 };
@@ -62,8 +67,15 @@ public:
 
     std::optional<TDictionaryInfo> Info(const TDictionaryAddress& address) {
         Storage.Begin();
+        NIceDb::TNiceDb db(Database());
+        auto row = db.Table<TMetadata>()
+                       .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId)
+                       .Select<TMetadata::LastEntityId, TMetadata::TotalValueBytes>();
+        UNIT_ASSERT(row.IsReady());
         std::optional<TDictionaryInfo> result;
-        UNIT_ASSERT(Access().LoadDictionary(address, result));
+        if (row.IsValid()) {
+            result = TDictionaryInfo{ row.GetValue<TMetadata::LastEntityId>(), row.GetValue<TMetadata::TotalValueBytes>() };
+        }
         Storage.Commit();
         return result;
     }

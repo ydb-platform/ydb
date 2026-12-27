@@ -340,9 +340,6 @@ public:
         return TPortionDataAccessor(newPortion, BlobIds, GetRecordsVerified(), GetIndexesVerified(), true);
     }
 
-    TPortionDataAccessor WithAdditionalAccessorData(
-        THashMap<TChunkAddress, std::shared_ptr<NArrow::NAccessor::IAdditionalAccessorData>> additionalData) const;
-
     template <class TAggregator, class TChunkInfo>
     static void AggregateIndexChunksData(
         const TAggregator& aggr, const std::vector<TChunkInfo>& chunks, const std::set<ui32>* columnIds, const bool validation) {

@@ -98,7 +98,9 @@ private:
 
     virtual void DoAddPortion(const std::shared_ptr<TPortionDataAccessor>& accessor) override {
         for (const auto& record : accessor->GetRecordsVerified()) {
-            if (std::dynamic_pointer_cast<NArrow::NAccessor::TSubColumnsAccessorData>(record.GetMeta().GetAdditionalAccessorData())) {
+            const auto data =
+                std::dynamic_pointer_cast<NArrow::NAccessor::TSubColumnsAccessorData>(record.GetMeta().GetAdditionalAccessorData());
+            if (data && !data->GetPathNames()) {
                 return;
             }
         }

@@ -84,7 +84,7 @@ struct TFixture {
         auto* key = Metadata.AddKeySubColumns();
         key->SetGlobalPathId(Names.KeyPaths.size() + 1);
         key->SetSize(payload.Size);
-        Names.KeyPaths.emplace_back(std::make_shared<const TString>(name));
+        Names.KeyPaths.emplace_back(name);
         return payload;
     }
 
@@ -95,11 +95,13 @@ struct TFixture {
 
     TColumnChunkRestoreInfo Restore() {
         Metadata.SetDictionaryId(7);
-        auto metadata = std::make_shared<NArrow::NAccessor::TSubColumnsAccessorData>(Metadata)->WithPathNames(Names);
+        auto metadata = std::make_shared<NArrow::NAccessor::TSubColumnsAccessorData>(Metadata);
+        metadata->FillPathNames(Names);
         return TColumnChunkRestoreInfo(FullRange(), Context(metadata), NSubColumns::TSettings());
     }
 
-    void ReadBody(TColumnChunkRestoreInfo& restore, const std::shared_ptr<TTestReadingAction>& action, const TPayload& payload) const {
+    void ReadBody(TColumnChunkRestoreInfo& restore, const std::shared_ptr<TTestReadingAction>& action, const TPayload& payload,
+        const std::shared_ptr<NArrow::TColumnFilter>& filter = nullptr) const {
         UNIT_ASSERT_VALUES_EQUAL(action->GetExpectedBlobsCount(), 1);
         const auto range = FullRange().BuildSubset(payload.Offset, payload.Size);
         UNIT_ASSERT(action->InspectRanges().contains(range));
@@ -109,7 +111,7 @@ struct TFixture {
             chunk.SetBlobData(Blob.substr(payload.Offset, payload.Size));
         }
         const NColumnShard::TSubColumnCounters counters{ NColumnShard::TCommonCountersOwner("sub_columns_fetching") };
-        const auto status = restore.RestoreBodies(restore.GetBodyFilter(), counters, true);
+        const auto status = restore.RestoreBodies(filter, counters, true);
         UNIT_ASSERT_C(status.IsSuccess(), status.GetErrorMessage());
         UNIT_ASSERT(restore.GetChunks().empty());
     }
@@ -133,14 +135,25 @@ void CheckValues(
     UNIT_ASSERT_VALUES_EQUAL(values, expected);
 }
 
+void CheckNullValues(const std::shared_ptr<NArrow::NAccessor::TSubColumnsPartialArray>& partial, const TString& path) {
+    auto accessor = partial->GetPathAccessor(Parse(path), partial->GetRecordsCount());
+    UNIT_ASSERT_C(accessor.IsSuccess(), accessor.GetErrorMessage());
+    ui32 count = 0;
+    accessor.GetResult()->VisitValues([&](const std::optional<TStringBuf>& value) {
+        UNIT_ASSERT(!value);
+        ++count;
+    });
+    UNIT_ASSERT_VALUES_EQUAL(count, partial->GetRecordsCount());
+}
+
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
     Y_UNIT_TEST(SelectiveReadAndFilteredContinuation) {
         TFixture fixture;
-        const auto firstPayload = fixture.AddKey(R"("z")", { "1", "2", "3" });
         const auto secondPayload = fixture.AddKey(R"("a")", { "4", "5", "6" });
         const auto unused = fixture.AddKey(R"("unused")", { "7", "8", "9" });
+        const auto firstPayload = fixture.AddKey(R"("z")", { "1", "2", "3" });
         fixture.Blob.replace(unused.Offset, 4, TString(4, '\xff'));
         auto first = fixture.Restore();
         UNIT_ASSERT(first.InitMetadataReader().IsSuccess());
@@ -165,10 +178,9 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         auto bodyFilter = std::make_shared<NArrow::TColumnFilter>(NArrow::TColumnFilter::BuildAllowFilter());
         bodyFilter->Add(false, 2);
         bodyFilter->Add(true, 1);
-        next.SetBodyFilter(bodyFilter);
         action = std::make_shared<TTestReadingAction>();
         next.InitReading(action, { R"("a")" }, { Parse("$.a") }, false);
-        fixture.ReadBody(next, action, secondPayload);
+        fixture.ReadBody(next, action, secondPayload, bodyFilter);
         const auto result = next.GetPartialArray();
         UNIT_ASSERT_VALUES_EQUAL(result->GetHeader().GetColumnStats().GetColumnNameString(0), R"("a")");
         UNIT_ASSERT_VALUES_EQUAL(result->GetHeader().GetColumnStats().GetColumnNameString(1), R"("z")");
@@ -194,20 +206,26 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         CheckValues(restore.GetPartialArray(), "$.a.b", { "4", "5", "6" });
     }
 
-    Y_UNIT_TEST(EmptySpecificPathFallsBackToAncestor) {
+    Y_UNIT_TEST(FilteredSpecificPathDoesNotFetchAncestor) {
         TFixture fixture;
-        const auto ancestor = fixture.AddKey(R"("a")", { R"({"b":1})", R"({"b":2})", R"({"b":3})" });
-        const auto empty = fixture.AddKey(R"("a"."b")", {});
+        fixture.AddKey(R"("a")", { R"({"b":1})", R"({"b":2})", R"({"b":3})" });
+        const auto specific = fixture.AddKey(R"("a"."b")", { "4" });
         auto restore = fixture.Restore();
         UNIT_ASSERT(restore.InitMetadataReader().IsSuccess());
         auto action = std::make_shared<TTestReadingAction>();
         restore.InitReading(action, { R"("a"."b")" }, { Parse("$.a.b") }, false);
-        fixture.ReadBody(restore, action, empty);
-        UNIT_ASSERT(!restore.GetPartialArray()->HasSubColumnData(R"("a"."b")"));
+        fixture.ReadBody(restore, action, specific);
+        auto filter = NArrow::TColumnFilter::BuildAllowFilter();
+        filter.Add(false, 2);
+        filter.Add(true, 1);
+        auto next = fixture.Restore();
+        next.InitPartialReader(filter.Apply(restore.GetPartialArray()));
+        UNIT_ASSERT(next.InitMetadataReader().IsSuccess());
+        UNIT_ASSERT(next.GetPartialArray()->HasSubColumnData(R"("a"."b")"));
         action = std::make_shared<TTestReadingAction>();
-        restore.InitReading(action, { R"("a"."b")" }, { Parse("$.a.b") }, false);
-        fixture.ReadBody(restore, action, ancestor);
-        CheckValues(restore.GetPartialArray(), "$.a.b", { "1", "2", "3" });
+        next.InitReading(action, { R"("a"."b")" }, { Parse("$.a.b") }, false);
+        UNIT_ASSERT_VALUES_EQUAL(action->GetExpectedBlobsCount(), 0);
+        CheckNullValues(next.GetPartialArray(), "$.a.b");
     }
 
     Y_UNIT_TEST(FilteredOthersUsesRemappedKeys) {
@@ -231,14 +249,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Fetching) {
         filter.Add(true, 1);
         const auto selected = std::static_pointer_cast<NArrow::NAccessor::TSubColumnsPartialArray>(filter.Apply(partial));
         CheckValues(selected, "$.z", { "7" });
-        auto missing = selected->GetPathAccessor(Parse("$.a"), 1);
-        UNIT_ASSERT_C(missing.IsSuccess(), missing.GetErrorMessage());
-        ui32 count = 0;
-        missing.GetResult()->VisitValues([&](const std::optional<TStringBuf>& value) {
-            UNIT_ASSERT(!value);
-            ++count;
-        });
-        UNIT_ASSERT_VALUES_EQUAL(count, 1);
+        CheckNullValues(selected, "$.a");
     }
 }
 

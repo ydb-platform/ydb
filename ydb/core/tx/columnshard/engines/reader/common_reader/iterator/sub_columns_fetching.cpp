@@ -52,24 +52,21 @@ void TColumnChunkRestoreInfo::UpdateHeader() {
         sorted.emplace(path, *index);
     }
     for (const auto& [index, header] : ColumnHeaders) {
-        const auto& name = *Layout->GetPathNames().KeyPaths[index];
+        const auto& name = Layout->GetPathNames().KeyPaths[index];
         sorted[name] = index;
         if (pending->erase(name)) {
-            headerSize += header.GetBodyRange().Offset;
+            headerSize += header.BodyRange.Offset;
         }
     }
     auto stats = NSubColumns::TDictStats::MakeBuilder();
     for (const auto& [name, index] : sorted) {
         if (const auto it = ColumnHeaders.find(index); it != ColumnHeaders.end()) {
             const auto& header = it->second;
-            if (!header.GetProto().GetRecordsCount()) {
-                continue;
-            }
-            stats.Add(std::string_view(name.data(), name.size()), header.GetProto().GetRecordsCount(), header.GetProto().GetRawBytes(),
-                header.BuildAccessorConstructor()->GetType(), static_cast<NSubColumns::EValueType>(header.GetProto().GetValueType()));
+            stats.Add(std::string_view(name.data(), name.size()), header.Proto.GetRecordsCount(), header.Proto.GetRawBytes(),
+                header.Constructor->GetType(), static_cast<NSubColumns::EValueType>(header.Proto.GetValueType()));
             auto* key = proto.AddKeyColumns();
-            key->SetSize(header.GetBodyRange().Size);
-            if (const auto metadata = header.BuildAdditionalAccessorData()->SerializeToProto()) {
+            key->SetSize(header.BodyRange.Size);
+            if (const auto metadata = header.AdditionalData->SerializeToProto()) {
                 *key->MutableAdditionalAccessorData() = *metadata;
             }
         } else {
@@ -82,24 +79,17 @@ void TColumnChunkRestoreInfo::UpdateHeader() {
     auto others = current.GetOtherStats();
     if (OthersHeader) {
         if (!proto.OtherColumnsSize()) {
-            headerSize += OthersHeader->GetBodyRange().Offset;
+            headerSize += OthersHeader->BodyRange.Offset;
         }
-        std::map<TStringBuf, ui32> sortedOthers;
         const auto& paths = Layout->GetPathNames().OtherPaths;
-        for (ui32 index = 0; index < paths.size(); ++index) {
-            sortedOthers.emplace(*paths[index], index);
-            pending->erase(*paths[index]);
-        }
         auto builder = NSubColumns::TDictStats::MakeBuilder();
-        for (const auto& [name, index] : sortedOthers) {
-            const auto& item = OthersHeader->GetProto().GetPathStats(index);
-            if (item.GetRecordsCount()) {
-                builder.Add(std::string_view(name.data(), name.size()), item.GetRecordsCount(), item.GetRawBytes(), IArray::EType::Array,
-                    NSubColumns::EValueType::BinaryJson);
-            }
+        for (ui32 index = 0; index < paths.size(); ++index) {
+            pending->erase(paths[index]);
+            const auto& item = OthersHeader->Proto.GetPathStats(index);
+            builder.Add(paths[index], item.GetRecordsCount(), item.GetRawBytes(), IArray::EType::Array, NSubColumns::EValueType::BinaryJson);
         }
         others = builder.Finish();
-        const auto& header = OthersHeader->GetProto();
+        const auto& header = OthersHeader->Proto;
         proto.SetOtherRecordsCount(header.GetRecordsCount());
         proto.ClearOtherColumns();
         proto.AddOtherColumns()->SetSize(header.GetRecordIndicesSize());
@@ -125,7 +115,7 @@ std::optional<TColumnChunkRestoreInfo::TPathAddress> TColumnChunkRestoreInfo::Re
 }
 
 TString TColumnChunkRestoreInfo::GetColumnName(const ui32 index) const {
-    return Layout ? *Layout->GetPathNames().KeyPaths[index] : PartialArray->GetHeader().GetColumnStats().GetColumnNameString(index);
+    return Layout ? Layout->GetPathNames().KeyPaths[index] : PartialArray->GetHeader().GetColumnStats().GetColumnNameString(index);
 }
 
 ui64 TColumnChunkRestoreInfo::GetColumnRawBytes(const ui32 index) const {
@@ -145,7 +135,7 @@ std::optional<NV2::TPayloadRange> TColumnChunkRestoreInfo::GetReadRange(const ui
             if (header == ColumnHeaders.end()) {
                 return std::nullopt;
             }
-            const auto body = header->second.GetBodyRange();
+            const auto body = header->second.BodyRange;
             range = { range.Offset + body.Offset, body.Size };
         }
         return range;
@@ -167,10 +157,10 @@ TConclusionStatus TColumnChunkRestoreInfo::InitMetadataReader() {
     if (!PartialArray) {
         auto pending = std::make_shared<TPartialArray::TPendingPaths>();
         for (const auto& name : Layout->GetPathNames().KeyPaths) {
-            pending->emplace(*name, true);
+            pending->emplace(name, true);
         }
         for (const auto& name : Layout->GetPathNames().OtherPaths) {
-            pending->emplace(*name, false);
+            pending->emplace(name, false);
         }
         PartialArray = std::make_shared<TPartialArray>(NSubColumns::TSubColumnsHeader::BuildEmpty(), NArrow::NAccessor::TPartialColumnsData(),
             std::nullopt, ChunkExternalInfo.GetColumnType(), GetRecordsCount(), Settings, std::move(pending));
@@ -198,7 +188,7 @@ void TColumnChunkRestoreInfo::InitHeaderReading(const std::shared_ptr<IBlobsRead
     };
     if (subColumns.empty()) {
         for (ui32 i = 0; i < Layout->GetPathNames().KeyPaths.size(); ++i) {
-            if (PartialArray->GetPendingPaths()->contains(*Layout->GetPathNames().KeyPaths[i])) {
+            if (PartialArray->GetPendingPaths()->contains(Layout->GetPathNames().KeyPaths[i])) {
                 addHeader(true, i, Layout->GetColumnReadRange(i));
             }
         }
@@ -216,26 +206,19 @@ void TColumnChunkRestoreInfo::InitHeaderReading(const std::shared_ptr<IBlobsRead
 TConclusion<ui64> TColumnChunkRestoreInfo::ReadPayloadHeaders(
     const std::shared_ptr<IBlobsReadingAction>& reading, const TString& storageId, NBlobOperations::NRead::TCompositeReadBlobs& blobs) {
     ui64 bytesRead = 0;
-    std::optional<TString> error;
-    for (auto& [_, state] : PayloadHeaders) {
+    for (auto it = PayloadHeaders.begin(); it != PayloadHeaders.end();) {
+        auto& state = it->second;
         const auto data = blobs.ExtractVerified(storageId, state.ReadRange);
         bytesRead += data.size();
         state.Prefix += data;
         if (data.size() != state.ReadRange.GetSize() || state.Prefix.size() < sizeof(ui32)) {
-            error = "SubColumns V2 payload header read is truncated";
-            continue;
+            return TConclusionStatus::Fail("SubColumns V2 payload header read is truncated");
         }
         const ui32 protoSize = LittleToHost(ReadUnaligned<ui32>(state.Prefix.data()));
         if (protoSize > static_cast<ui32>(Max<int>()) || sizeof(ui32) + ui64(protoSize) >= state.PayloadRange.Size) {
-            error = "SubColumns V2 payload header exceeds its range";
+            return TConclusionStatus::Fail("SubColumns V2 payload header exceeds its range");
         }
-    }
-    if (error) {
-        return TConclusionStatus::Fail(*error);
-    }
-    for (auto it = PayloadHeaders.begin(); it != PayloadHeaders.end();) {
-        auto& state = it->second;
-        const ui32 headerSize = sizeof(ui32) + LittleToHost(ReadUnaligned<ui32>(state.Prefix.data()));
+        const ui32 headerSize = sizeof(ui32) + protoSize;
         if (state.Prefix.size() < headerSize) {
             state.ReadRange = FullChunkRange.BuildSubset(state.PayloadRange.Offset + state.Prefix.size(), headerSize - state.Prefix.size());
             reading->AddRange(state.ReadRange);
@@ -258,21 +241,6 @@ bool TColumnChunkRestoreInfo::HasPendingHeaders() const {
 
 bool TColumnChunkRestoreInfo::HasPendingPayloadHeaders() const {
     return !PayloadHeaders.empty();
-}
-
-void TColumnChunkRestoreInfo::SetBodyFilter(std::shared_ptr<NArrow::TColumnFilter> filter) {
-    BodyFilter = std::move(filter);
-}
-
-void TColumnChunkRestoreInfo::SetPlanningFilter(std::shared_ptr<NArrow::TColumnFilter> filter) {
-    PlanningFilter = std::move(filter);
-}
-
-std::shared_ptr<NArrow::NAccessor::TSubColumnsPartialArray> TColumnChunkRestoreInfo::GetPlanningArray() const {
-    if (PlanningFilter && !PlanningFilter->IsTotalAllowFilter()) {
-        return std::static_pointer_cast<NArrow::NAccessor::TSubColumnsPartialArray>(PlanningFilter->Apply(PartialArray));
-    }
-    return PartialArray;
 }
 
 TConclusionStatus TColumnChunkRestoreInfo::RestoreBodies(
@@ -317,57 +285,41 @@ TConclusionStatus TColumnChunkRestoreInfo::RestoreBodies(
     }
     if (OthersBlobs) {
         counters.GetOtherCounters().OnRead(OthersBlobs->size());
-        if (Layout) {
-            const auto range = OthersHeader->GetBodyRange();
-            auto others = NV2::DeserializeOthersBody(
-                TStringBuf(OthersBlobs->data() + range.Offset, range.Size), *OthersHeader, Layout->GetPathNames().OtherPaths, ChunkExternalInfo);
-            if (others.IsFail()) {
-                return others;
-            }
-            PartialArray->SetOthers(applyFilter ? others->ApplyFilter(*applyFilter, Settings) : others.DetachResult());
-        } else {
-            PartialArray->InitOthers(*OthersBlobs, ChunkExternalInfo, applyFilter, !!applyFilter || deserialize);
-        }
+        const auto body = Layout ? OthersHeader->BodyRange : NV2::TPayloadRange{ 0, static_cast<ui32>(OthersBlobs->size()) };
+        PartialArray->InitOthers(OthersBlobs->substr(body.Offset, body.Size), ChunkExternalInfo, applyFilter, !!applyFilter || deserialize);
         OthersBlobs.reset();
     }
     for (const auto& [index, chunk] : Chunks) {
         YDB_LOG_ENSURE(!chunk.GetDictionaryOnly());
-        const auto blob = chunk.GetBlobDataVerified();
+        auto blob = chunk.GetBlobDataVerified();
         counters.GetColumnCounters().OnRead(blob.size());
+        const auto& header = PartialArray->GetHeader();
+        const ui32 localIndex = header.GetColumnStats().GetExactKeyIndexVerified(GetColumnName(index));
+        const auto constructor =
+            Layout ? ColumnHeaders.at(index).Constructor : header.GetAccessorConstructor(index, Settings.GetEncodingParams());
+        auto metadata =
+            NArrow::NAccessor::BuildAdditionalAccessorData(header.GetAddressesProto().GetKeyColumns(localIndex).GetAdditionalAccessorData());
         if (Layout) {
-            const auto& header = ColumnHeaders.at(index);
-            const auto& range = header.GetBodyRange();
-            auto array = NV2::DeserializeColumnBody(TString(blob.data() + range.Offset, range.Size), header, ChunkExternalInfo);
-            if (array.IsFail()) {
-                return array;
-            }
-            if (header.GetProto().GetRecordsCount()) {
-                const ui32 localIndex = PartialArray->GetHeader().GetColumnStats().GetExactKeyIndexVerified(GetColumnName(index));
-                PartialArray->AddColumn(localIndex, applyFilter ? applyFilter->Apply(*array) : array.DetachResult());
-            }
-        } else {
-            const auto& header = PartialArray->GetHeader();
-            auto loader = std::make_shared<TColumnLoader>(ChunkExternalInfo.GetDefaultSerializer(),
-                header.GetAccessorConstructor(index, Settings.GetEncodingParams()), header.GetField(index), nullptr, 0);
-            auto metadata =
-                NArrow::NAccessor::BuildAdditionalAccessorData(header.GetAddressesProto().GetKeyColumns(index).GetAdditionalAccessorData());
-            const std::shared_ptr<IArray> array =
-                deserialize ? loader->ApplyVerified(blob, GetRecordsCount(), std::nullopt, metadata)
-                            : std::make_shared<NArrow::NAccessor::TDeserializeChunkedArray>(GetRecordsCount(), loader, blob, true, metadata);
-            PartialArray->AddColumn(index, applyFilter ? applyFilter->Apply(array) : array);
+            const auto& range = ColumnHeaders.at(index).BodyRange;
+            blob = blob.substr(range.Offset, range.Size);
         }
+        auto loader =
+            std::make_shared<TColumnLoader>(ChunkExternalInfo.GetDefaultSerializer(), constructor, header.GetField(localIndex), nullptr, 0);
+        const std::shared_ptr<IArray> array =
+            deserialize ? loader->ApplyVerified(blob, GetRecordsCount(), std::nullopt, metadata)
+                        : std::make_shared<NArrow::NAccessor::TDeserializeChunkedArray>(GetRecordsCount(), loader, blob, true, metadata);
+        PartialArray->AddColumn(localIndex, applyFilter ? applyFilter->Apply(array) : array);
     }
     Chunks.clear();
-    ReadingInitialized = false;
     return TConclusionStatus::Success();
 }
 
 TConclusion<std::shared_ptr<arrow::Array>> TColumnChunkRestoreInfo::BuildDictionaryOnlyValues(
     const ui32 columnIndex, const ui32 localIndex, const TString& blob) const {
     const auto& header = PartialArray->GetHeader();
-    const auto constructor = Layout ? ColumnHeaders.at(columnIndex).BuildAccessorConstructor()
-                                    : header.GetAccessorConstructor(localIndex, Settings.GetEncodingParams());
-    auto additionalData = Layout ? ColumnHeaders.at(columnIndex).BuildAdditionalAccessorData()
+    const auto constructor =
+        Layout ? ColumnHeaders.at(columnIndex).Constructor : header.GetAccessorConstructor(localIndex, Settings.GetEncodingParams());
+    auto additionalData = Layout ? ColumnHeaders.at(columnIndex).AdditionalData
                                  : NArrow::NAccessor::BuildAdditionalAccessorData(
                                        header.GetAddressesProto().GetKeyColumns(localIndex).GetAdditionalAccessorData());
     const auto info = NArrow::NAccessor::TChunkConstructionData(
@@ -380,10 +332,10 @@ std::shared_ptr<NArrow::NAccessor::IAdditionalAccessorData> TColumnChunkRestoreI
     std::shared_ptr<NArrow::NAccessor::IAdditionalAccessorData> additionalData;
     if (Layout) {
         const auto header = ColumnHeaders.find(colIndex);
-        if (header == ColumnHeaders.end() || header->second.BuildAccessorConstructor()->GetType() != IArray::EType::Dictionary) {
+        if (header == ColumnHeaders.end() || header->second.Constructor->GetType() != IArray::EType::Dictionary) {
             return nullptr;
         }
-        additionalData = header->second.BuildAdditionalAccessorData();
+        additionalData = header->second.AdditionalData;
     } else {
         const auto& header = PartialArray->GetHeader();
         if (header.GetColumnStats().GetAccessorType(colIndex) != IArray::EType::Dictionary) {
@@ -404,59 +356,34 @@ ui32 TColumnChunkRestoreInfo::GetHeaderPrefetchBytes() {
     return result;
 }
 
-TSubColumnsReadPlanner::TSubColumnsReadPlanner(const bool dictionaryOnly)
-    : DictionaryOnly(dictionaryOnly)
-{
-}
-
-void TSubColumnsReadPlanner::DisableDictionaryOnly() {
-    YDB_LOG_ENSURE(!BodyReadingStarted);
-    DictionaryOnly = false;
-}
-
-bool TSubColumnsReadPlanner::IsDictionaryOnly() const {
-    return DictionaryOnly;
-}
-
-void TSubColumnsReadPlanner::InitNextReading(std::vector<TColumnChunkRestoreInfo>& chunks, const std::shared_ptr<IBlobsReadingAction>& reading,
-    const std::vector<TString>& subColumns, const std::vector<NSubColumns::TParsedJsonPath>& parsedPaths) {
-    YDB_LOG_ENSURE(subColumns.size() == parsedPaths.size());
-    bool dictionaryReady = true;
-    if (!BodyReadingStarted && DictionaryOnly) {
+void TSubColumnsFetchLogic::InitNextReading(const std::shared_ptr<IBlobsReadingAction>& reading) {
+    bool headersPending = false;
+    for (auto& chunk : ColumnChunks) {
+        if (chunk.GetFullChunkRange().GetSize()) {
+            chunk.InitHeaderReading(reading, SubColumns, ParsedPaths, DictionaryOnly);
+            headersPending |= chunk.HasPendingHeaders();
+        }
+    }
+    if (headersPending) {
+        return;
+    }
+    if (DictionaryOnly) {
+        YDB_LOG_ENSURE(SubColumns.size() == 1);
         bool anyRealChunk = false;
-        if (subColumns.size() != 1) {
-            DictionaryOnly = false;
-        } else {
-            for (const auto& chunk : chunks) {
-                if (!chunk.GetFullChunkRange().GetSize()) {
-                    continue;
-                }
-                anyRealChunk = true;
-                const auto supported = chunk.CanRestoreDictionaryOnly(subColumns.front(), parsedPaths.front());
-                dictionaryReady &= supported.has_value();
-                if (supported && !*supported) {
-                    DictionaryOnly = false;
-                }
+        for (const auto& chunk : ColumnChunks) {
+            if (!chunk.GetFullChunkRange().GetSize()) {
+                continue;
             }
+            anyRealChunk = true;
+            const auto supported = chunk.CanRestoreDictionaryOnly(SubColumns.front(), ParsedPaths.front());
+            YDB_LOG_ENSURE(supported);
+            DictionaryOnly &= *supported;
         }
         DictionaryOnly &= anyRealChunk;
     }
-    bool headersPending = false;
-    bool payloadHeadersPending = false;
-    for (auto& chunk : chunks) {
-        if (chunk.GetFullChunkRange().GetSize()) {
-            chunk.InitHeaderReading(reading, subColumns, parsedPaths, DictionaryOnly);
-            headersPending |= chunk.HasPendingHeaders();
-            payloadHeadersPending |= chunk.HasPendingPayloadHeaders();
-        }
-    }
-    if (payloadHeadersPending || (DictionaryOnly && (!dictionaryReady || headersPending))) {
-        return;
-    }
-    BodyReadingStarted = true;
-    for (auto& chunk : chunks) {
-        if (!chunk.GetReadingInitialized() && chunk.GetFullChunkRange().GetSize() && !chunk.HasPendingHeaders()) {
-            chunk.InitReading(reading, subColumns, parsedPaths, DictionaryOnly);
+    for (auto& chunk : ColumnChunks) {
+        if (!chunk.GetReadingInitialized() && chunk.GetFullChunkRange().GetSize()) {
+            chunk.InitReading(reading, SubColumns, ParsedPaths, DictionaryOnly);
         }
     }
 }

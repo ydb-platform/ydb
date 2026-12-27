@@ -169,9 +169,9 @@ size_t TPortionsMetadataCachePolicy::TSizeCalcer::operator()(const TObject& data
         YDB_LOG_ENSURE(metadata->GetPathNames());
         size += sizeof(*metadata) + metadata->GetProto().ByteSizeLong();
         for (const auto* paths : { &metadata->GetPathNames()->KeyPaths, &metadata->GetPathNames()->OtherPaths }) {
-            size += paths->capacity() * sizeof(std::shared_ptr<const TString>);
+            size += paths->capacity() * sizeof(TString);
             for (const auto& path : *paths) {
-                size += sizeof(TString) + path->capacity();
+                size += path.capacity();
             }
         }
     }

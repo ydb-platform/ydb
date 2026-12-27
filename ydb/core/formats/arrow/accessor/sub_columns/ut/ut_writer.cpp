@@ -91,8 +91,8 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Writer) {
 
                 const ui64 dictionaryId = (ui64(1) << 40) + 1;
                 const auto bound = pending->BindDictionary(dictionaryId, { 103, 101, 102 });
-                UNIT_ASSERT_C(bound.IsSuccess(), bound.GetErrorMessage());
-                const auto proto = (*bound)->SerializeToProto();
+                UNIT_ASSERT(std::dynamic_pointer_cast<TSubColumnsAccessorData>(bound)->GetPathNames());
+                const auto proto = bound->SerializeToProto();
                 UNIT_ASSERT(proto && proto->HasSubColumnsAccessorData());
                 auto persisted = std::dynamic_pointer_cast<TSubColumnsAccessorData>(BuildAdditionalAccessorData(*proto));
                 UNIT_ASSERT(persisted && !persisted->GetPathNames() && !persisted->IsDictionaryPending());
@@ -100,7 +100,7 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Writer) {
                 UNIT_ASSERT_VALUES_EQUAL(persisted->GetProto().GetKeySubColumns(0).GetGlobalPathId(), 103);
                 UNIT_ASSERT_VALUES_EQUAL(persisted->GetProto().GetOtherSubColumns(0).GetGlobalPathId(), 101);
                 UNIT_ASSERT_VALUES_EQUAL(persisted->GetProto().GetOtherSubColumns(1).GetGlobalPathId(), 102);
-                persisted = persisted->WithPathNames(*pending->GetPathNames());
+                persisted->FillPathNames(*pending->GetPathNames());
                 const auto context = Context().WithAdditionalAccessorData(persisted);
                 const auto restored = constructor.DeserializeFromString(serialized.Blob, context);
                 UNIT_ASSERT_C(restored.IsSuccess(), restored.GetErrorMessage());
@@ -113,9 +113,9 @@ Y_UNIT_TEST_SUITE(TSubColumnsV2Writer) {
                 const auto header =
                     NV2::TSubColumnPayloadHeader::ReadHeader(TStringBuf(serialized.Blob.data() + range.Offset, range.Size), range.Size, Rows);
                 UNIT_ASSERT_C(header.IsSuccess(), header.GetErrorMessage());
-                UNIT_ASSERT_VALUES_EQUAL(header->GetProto().GetRecordsCount(), 3);
-                UNIT_ASSERT_VALUES_EQUAL(header->GetProto().GetValueType(), static_cast<ui32>(EValueType::String));
-                UNIT_ASSERT_VALUES_EQUAL(header->GetProto().GetDenseEncodingVersion(), encoding == TEncoding::SparsedArray ? 0 : dense);
+                UNIT_ASSERT_VALUES_EQUAL(header->Proto.GetRecordsCount(), 3);
+                UNIT_ASSERT_VALUES_EQUAL(header->Proto.GetValueType(), static_cast<ui32>(EValueType::String));
+                UNIT_ASSERT_VALUES_EQUAL(header->Proto.GetDenseEncodingVersion(), encoding == TEncoding::SparsedArray ? 0 : dense);
                 const auto& othersRange = layout->GetOthersReadRange();
                 UNIT_ASSERT(othersRange);
                 UNIT_ASSERT_VALUES_EQUAL(range.Offset + range.Size, othersRange->Offset);

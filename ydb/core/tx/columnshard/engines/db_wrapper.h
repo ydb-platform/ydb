@@ -95,7 +95,7 @@ public:
     TConclusion<bool> PrepareAccessorData(const std::vector<TPortionAccessorConstructor*>& portions,
         const NKikimrConfig::TColumnShardConfig& config, const NGlobalDictionary::TDictionaryIds& dictionaryIds);
 
-    TConclusion<bool> LoadAccessorData(std::shared_ptr<TPortionDataAccessor>& accessor);
+    TConclusion<bool> LoadAccessorData(const std::shared_ptr<TPortionDataAccessor>& accessor);
 
     void WritePortion(const std::vector<TUnifiedBlobId>& blobIds, const NOlap::TPortionInfo& portion) override;
     void CommitPortion(const NOlap::TPortionInfo& portion, const TSnapshot& commitSnapshot) override;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ydb/core/tx/columnshard/common/dictionary_address.h>
+#include <ydb/core/tx/columnshard/common/path_id.h>
 
 #include <ydb/library/conclusion/result.h>
 
@@ -22,23 +22,21 @@ namespace NKikimr::NOlap::NGlobalDictionary {
 
 using TDictionaryIds = THashMap<ui64, THashMap<ui32, ui64>>;
 
-struct TDictionaryInfo {
-    TString Metadata;
-    ui64 LastEntityId = 0;
-    ui64 TotalValueBytes = 0;
+struct TDictionaryAddress {
+    TInternalPathId InternalPathId;
+    ui32 ColumnId = 0;
+    ui64 DictionaryId = 0;
+
+    bool IsValid() const;
+    TString DebugString() const;
 };
 
 class TDb {
 private:
     NTable::TDatabase& Database;
 
-    bool FindEntityId(const TDictionaryAddress& address, const TString& value, std::optional<ui64>& result);
-    bool LoadValue(const TDictionaryAddress& address, ui64 entityId, std::optional<TString>& result);
-
 public:
     explicit TDb(NTable::TDatabase& database);
-
-    bool LoadDictionary(const TDictionaryAddress& address, std::optional<TDictionaryInfo>& result);
 
     bool LoadValues(const TDictionaryAddress& address, const std::vector<ui64>& entityIds, std::vector<std::optional<TString>>& result);
 

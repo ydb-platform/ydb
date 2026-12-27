@@ -25,6 +25,9 @@ TConclusion<std::shared_ptr<NSubColumns::TJsonPathAccessor>> TSubColumnsPartialA
     YDB_LOG_ENSURE(path->HasData, {"path", path->Name});
     const auto& stats = path->IsColumn ? Header.GetColumnStats() : OthersData->GetStats();
     const auto index = stats.GetExactKeyIndexOptional(path->Name);
+    if (!path->IsColumn && !index) {
+        return NSubColumns::TOthersData::BuildEmptyPathAccessor(recordsCount);
+    }
     YDB_LOG_ENSURE(index);
     auto resolved = stats.ResolvePath(parsedPath, [index](const ui32 columnIndex) {
         return columnIndex == *index;
@@ -46,7 +49,7 @@ std::optional<TSubColumnsPartialArray::TPath> TSubColumnsPartialArray::ResolvePa
     const auto& items = parsedPath.Items;
     YDB_LOG_ENSURE(items.PathItems.size() == items.PathTypes.size());
     const auto& columnStats = Header.GetColumnStats();
-    const auto& otherStats = OthersData ? OthersData->GetStats() : Header.GetOtherStats();
+    const auto& otherStats = Header.GetOtherStats();
     TString name;
     std::optional<TPath> result;
     for (ui32 i = 0; i < items.PathItems.size(); ++i) {
@@ -64,12 +67,6 @@ std::optional<TSubColumnsPartialArray::TPath> TSubColumnsPartialArray::ResolvePa
         }
         if (const auto index = columnStats.GetExactKeyIndexOptional(name)) {
             const bool hasData = PartialColumnsData.HasColumn(*index);
-            if (PendingPaths && hasData) {
-                const auto& array = PartialColumnsData.GetAccessorVerified(*index);
-                if (array->GetRecordsCount() == array->GetNullsCount()) {
-                    continue;
-                }
-            }
             if (!onlyLoaded || hasData) {
                 result = TPath{ name, true, hasData };
             }

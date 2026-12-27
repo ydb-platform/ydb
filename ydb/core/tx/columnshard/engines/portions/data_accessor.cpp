@@ -29,22 +29,6 @@
 
 namespace NKikimr::NOlap {
 
-TPortionDataAccessor TPortionDataAccessor::WithAdditionalAccessorData(
-    THashMap<TChunkAddress, std::shared_ptr<NArrow::NAccessor::IAdditionalAccessorData>> additionalData) const {
-    TPortionDataAccessor result = *this;
-    YDB_LOG_ENSURE(result.Records);
-    for (auto& record : *result.Records) {
-        auto it = additionalData.find(record.GetAddress());
-        if (it != additionalData.end()) {
-            YDB_LOG_ENSURE(it->second);
-            record.MutableMeta().SetAdditionalAccessorData(std::move(it->second));
-            additionalData.erase(it);
-        }
-    }
-    YDB_LOG_ENSURE(additionalData.empty());
-    return result;
-}
-
 namespace {
 
 using TColumnAssemblerInfo = NColumnShard::TAssembleDetails::TColumnAssemblerInfo;

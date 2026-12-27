@@ -106,17 +106,15 @@ TConclusion<bool> TDbWrapper::PrepareAccessorData(const std::vector<TPortionAcce
         }
     }
     for (const auto& binding : bindings) {
-        const auto bound = binding.Target->GetAdditionalAccessorData()->BindDictionary(binding.DictionaryId, binding.EntityIds);
-        YDB_LOG_ENSURE(bound.IsSuccess(), { "error", bound.GetErrorMessage() });
-        binding.Target->SetAdditionalAccessorData(*bound);
+        binding.Target->SetAdditionalAccessorData(
+            binding.Target->GetAdditionalAccessorData()->BindDictionary(binding.DictionaryId, binding.EntityIds));
     }
     return true;
 }
 
-TConclusion<bool> TDbWrapper::LoadAccessorData(std::shared_ptr<TPortionDataAccessor>& accessor) {
+TConclusion<bool> TDbWrapper::LoadAccessorData(const std::shared_ptr<TPortionDataAccessor>& accessor) {
     using TSubColumnsData = NArrow::NAccessor::TSubColumnsAccessorData;
     NGlobalDictionary::TDb dictionaryDb(Database);
-    THashMap<TChunkAddress, std::shared_ptr<NArrow::NAccessor::IAdditionalAccessorData>> additionalData;
     bool ready = true;
     for (const auto& record : accessor->GetRecordsVerified()) {
         const auto data = std::dynamic_pointer_cast<TSubColumnsData>(record.GetMeta().GetAdditionalAccessorData());
@@ -139,37 +137,25 @@ TConclusion<bool> TDbWrapper::LoadAccessorData(std::shared_ptr<TPortionDataAcces
             if (!address.IsValid() || std::find(ids.begin(), ids.end(), ui64(0)) != ids.end()) {
                 return TConclusionStatus::Fail(TStringBuilder() << "Invalid SubColumns V2 dictionary reference: " << address.DebugString());
             }
-            std::optional<NGlobalDictionary::TDictionaryInfo> info;
             std::vector<std::optional<TString>> values;
-            const bool infoReady = dictionaryDb.LoadDictionary(address, info);
-            const bool valuesReady = dictionaryDb.LoadValues(address, ids, values);
-            if (!infoReady || !valuesReady) {
+            if (!dictionaryDb.LoadValues(address, ids, values)) {
                 ready = false;
                 continue;
-            }
-            if (!info) {
-                return TConclusionStatus::Fail(TStringBuilder() << "Global dictionary is missing: " << address.DebugString());
             }
             names.KeyPaths.reserve(proto.GetKeySubColumns().size());
             names.OtherPaths.reserve(proto.GetOtherSubColumns().size());
             for (size_t i = 0; i < ids.size(); ++i) {
-                if (!values[i] || ids[i] > info->LastEntityId) {
+                if (!values[i]) {
                     return TConclusionStatus::Fail(
                         TStringBuilder() << "Global dictionary has no entity " << ids[i] << ": " << address.DebugString());
                 }
                 auto& paths = i < static_cast<size_t>(proto.GetKeySubColumns().size()) ? names.KeyPaths : names.OtherPaths;
-                paths.emplace_back(std::make_shared<const TString>(std::move(*values[i])));
+                paths.emplace_back(std::move(*values[i]));
             }
         }
-        additionalData.emplace(record.GetAddress(), data->WithPathNames(std::move(names)));
+        data->FillPathNames(std::move(names));
     }
-    if (!ready) {
-        return false;
-    }
-    if (!additionalData.empty()) {
-        accessor = std::make_shared<TPortionDataAccessor>(accessor->WithAdditionalAccessorData(std::move(additionalData)));
-    }
-    return true;
+    return ready;
 }
 
 void TDbWrapper::WriteColumn(

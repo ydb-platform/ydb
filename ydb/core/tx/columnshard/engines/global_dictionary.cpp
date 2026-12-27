@@ -28,72 +28,33 @@ TConclusionStatus CheckLimit(const TDictionaryAddress& address, TStringBuf name,
 
 }   // namespace
 
+bool TDictionaryAddress::IsValid() const {
+    return InternalPathId.IsValid() && ColumnId && DictionaryId;
+}
+
+TString TDictionaryAddress::DebugString() const {
+    return TStringBuilder() << "path: " << InternalPathId << ", column: " << ColumnId << ", dictionary: " << DictionaryId;
+}
+
 TDb::TDb(NTable::TDatabase& database)
     : Database(database)
 {
 }
 
-bool TDb::LoadDictionary(const TDictionaryAddress& address, std::optional<TDictionaryInfo>& result) {
-    YDB_LOG_ENSURE(address.IsValid());
-    NIceDb::TNiceDb db(Database);
-    auto row = db.Table<TMetadata>()
-                   .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId)
-                   .Select<TMetadata::Metadata, TMetadata::LastEntityId, TMetadata::TotalValueBytes>();
-    if (!row.IsReady()) {
-        return false;
-    }
-    if (row.IsValid()) {
-        result = TDictionaryInfo{ row.GetValue<TMetadata::Metadata>(), row.GetValue<TMetadata::LastEntityId>(),
-            row.GetValue<TMetadata::TotalValueBytes>() };
-    } else {
-        result.reset();
-    }
-    return true;
-}
-
-bool TDb::FindEntityId(const TDictionaryAddress& address, const TString& value, std::optional<ui64>& result) {
-    YDB_LOG_ENSURE(address.IsValid());
-    NIceDb::TNiceDb db(Database);
-    auto row =
-        db.Table<TLookup>().Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, value).Select<TLookup::EntityId>();
-    if (!row.IsReady()) {
-        return false;
-    }
-    if (row.IsValid()) {
-        const ui64 id = row.GetValue<TLookup::EntityId>();
-        YDB_LOG_ENSURE(id);
-        result = id;
-    } else {
-        result.reset();
-    }
-    return true;
-}
-
-bool TDb::LoadValue(const TDictionaryAddress& address, const ui64 entityId, std::optional<TString>& result) {
-    YDB_LOG_ENSURE(address.IsValid());
-    YDB_LOG_ENSURE(entityId);
-    NIceDb::TNiceDb db(Database);
-    auto row = db.Table<TEntries>()
-                   .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, entityId)
-                   .Select<TEntries::Data>();
-    if (!row.IsReady()) {
-        return false;
-    }
-    if (row.IsValid()) {
-        result = row.GetValue<TEntries::Data>();
-    } else {
-        result.reset();
-    }
-    return true;
-}
-
 bool TDb::LoadValues(const TDictionaryAddress& address, const std::vector<ui64>& entityIds, std::vector<std::optional<TString>>& result) {
     YDB_LOG_ENSURE(address.IsValid());
+    NIceDb::TNiceDb db(Database);
     std::vector<std::optional<TString>> values(entityIds.size());
     bool ready = true;
     for (size_t i = 0; i < entityIds.size(); ++i) {
-        if (!LoadValue(address, entityIds[i], values[i])) {
+        YDB_LOG_ENSURE(entityIds[i]);
+        auto row = db.Table<TEntries>()
+                       .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, entityIds[i])
+                       .Select<TEntries::Data>();
+        if (!row.IsReady()) {
             ready = false;
+        } else if (row.IsValid()) {
+            values[i] = row.GetValue<TEntries::Data>();
         }
     }
     if (ready) {
@@ -111,10 +72,15 @@ TConclusion<bool> TDb::RegisterValues(const TDictionaryAddress& address, const s
         entityIds.clear();
         return true;
     }
-    std::optional<TDictionaryInfo> info;
-    if (!LoadDictionary(address, info)) {
+    NIceDb::TNiceDb db(Database);
+    auto metadata = db.Table<TMetadata>()
+                        .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId)
+                        .Select<TMetadata::LastEntityId, TMetadata::TotalValueBytes>();
+    if (!metadata.IsReady()) {
         return false;
     }
+    ui64 lastEntityId = metadata.IsValid() ? metadata.GetValue<TMetadata::LastEntityId>() : 0;
+    ui64 totalValueBytes = metadata.IsValid() ? metadata.GetValue<TMetadata::TotalValueBytes>() : 0;
 
     THashMap<TString, ui64> ids;
     std::vector<TString> newValues;
@@ -124,17 +90,23 @@ TConclusion<bool> TDb::RegisterValues(const TDictionaryAddress& address, const s
         if (!inserted) {
             continue;
         }
-        std::optional<ui64> id;
-        if (info && !FindEntityId(address, value, id)) {
-            ready = false;
-            continue;
-        }
-        if (id) {
-            if (*id > info->LastEntityId) {
-                return TConclusionStatus::Fail("Global dictionary lookup exceeds its entity allocator");
+        if (metadata.IsValid()) {
+            auto row = db.Table<TLookup>()
+                           .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId, value)
+                           .Select<TLookup::EntityId>();
+            if (!row.IsReady()) {
+                ready = false;
+                continue;
             }
-            it->second = *id;
-        } else {
+            if (row.IsValid()) {
+                it->second = row.GetValue<TLookup::EntityId>();
+                YDB_LOG_ENSURE(it->second);
+                if (it->second > lastEntityId) {
+                    return TConclusionStatus::Fail("Global dictionary lookup exceeds its entity allocator");
+                }
+            }
+        }
+        if (!it->second) {
             newValues.emplace_back(value);
         }
     }
@@ -142,19 +114,17 @@ TConclusion<bool> TDb::RegisterValues(const TDictionaryAddress& address, const s
         return false;
     }
 
-    auto updated = info.value_or(TDictionaryInfo{});
     for (const auto& value : newValues) {
-        if (const auto status = CheckLimit(address, "entries count", updated.LastEntityId, 1, config.GetGlobalDictionaryMaxEntriesCount());
+        if (const auto status = CheckLimit(address, "entries count", lastEntityId, 1, config.GetGlobalDictionaryMaxEntriesCount());
             status.IsFail()) {
             return status;
         }
-        if (const auto status =
-                CheckLimit(address, "value bytes", updated.TotalValueBytes, value.size(), config.GetGlobalDictionaryMaxSizeBytes());
+        if (const auto status = CheckLimit(address, "value bytes", totalValueBytes, value.size(), config.GetGlobalDictionaryMaxSizeBytes());
             status.IsFail()) {
             return status;
         }
-        ids.at(value) = ++updated.LastEntityId;
-        updated.TotalValueBytes += value.size();
+        ids.at(value) = ++lastEntityId;
+        totalValueBytes += value.size();
     }
 
     std::vector<ui64> result;
@@ -162,7 +132,6 @@ TConclusion<bool> TDb::RegisterValues(const TDictionaryAddress& address, const s
     for (const auto& value : values) {
         result.emplace_back(ids.at(value));
     }
-    NIceDb::TNiceDb db(Database);
     for (const auto& value : newValues) {
         const ui64 id = ids.at(value);
         db.Table<TEntries>()
@@ -175,8 +144,7 @@ TConclusion<bool> TDb::RegisterValues(const TDictionaryAddress& address, const s
     if (!newValues.empty()) {
         db.Table<TMetadata>()
             .Key(address.InternalPathId.GetRawValue(), address.ColumnId, address.DictionaryId)
-            .Update(NIceDb::TUpdate<TMetadata::Metadata>(updated.Metadata), NIceDb::TUpdate<TMetadata::LastEntityId>(updated.LastEntityId),
-                NIceDb::TUpdate<TMetadata::TotalValueBytes>(updated.TotalValueBytes));
+            .Update(NIceDb::TUpdate<TMetadata::LastEntityId>(lastEntityId), NIceDb::TUpdate<TMetadata::TotalValueBytes>(totalValueBytes));
     }
     entityIds = std::move(result);
     return true;

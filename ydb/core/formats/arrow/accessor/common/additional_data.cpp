@@ -11,8 +11,9 @@ std::optional<TDictionaryRequest> IAdditionalAccessorData::GetDictionaryRequest(
     return std::nullopt;
 }
 
-TConclusion<std::shared_ptr<IAdditionalAccessorData>> IAdditionalAccessorData::BindDictionary(ui64, const std::vector<ui64>&) const {
-    return TConclusionStatus::Fail("Accessor metadata does not support dictionary binding");
+std::shared_ptr<IAdditionalAccessorData> IAdditionalAccessorData::BindDictionary(ui64, const std::vector<ui64>&) const {
+    YDB_LOG_ENSURE(false, { "error", "Accessor metadata does not support dictionary binding" });
+    return nullptr;
 }
 
 NJson::TJsonValue TDictionaryAccessorData::DebugJson() const {
@@ -33,22 +34,12 @@ std::optional<NKikimrArrowAccessorProto::TAdditionalAccessorData> TDictionaryAcc
 TSubColumnsAccessorData::TSubColumnsAccessorData(
     NKikimrArrowAccessorProto::TSubColumnsAccessorData proto, std::optional<TPathNames> pathNames, const bool dictionaryPending)
     : Proto(std::move(proto))
-    , PathNames(std::move(pathNames))
     , DictionaryPending(dictionaryPending)
 {
-    if (DictionaryPending) {
-        YDB_LOG_ENSURE(PathNames && !Proto.GetDictionaryId());
+    if (pathNames) {
+        FillPathNames(std::move(*pathNames));
     }
-    if (PathNames) {
-        YDB_LOG_ENSURE(PathNames->KeyPaths.size() == static_cast<size_t>(Proto.GetKeySubColumns().size()));
-        YDB_LOG_ENSURE(PathNames->OtherPaths.size() == static_cast<size_t>(Proto.GetOtherSubColumns().size()));
-        for (const auto& path : PathNames->KeyPaths) {
-            YDB_LOG_ENSURE(path);
-        }
-        for (const auto& path : PathNames->OtherPaths) {
-            YDB_LOG_ENSURE(path);
-        }
-    }
+    YDB_LOG_ENSURE(!DictionaryPending || (PathNames && !Proto.GetDictionaryId()));
 }
 
 const NKikimrArrowAccessorProto::TSubColumnsAccessorData& TSubColumnsAccessorData::GetProto() const {
@@ -63,8 +54,11 @@ bool TSubColumnsAccessorData::IsDictionaryPending() const {
     return DictionaryPending;
 }
 
-std::shared_ptr<TSubColumnsAccessorData> TSubColumnsAccessorData::WithPathNames(TPathNames pathNames) const {
-    return std::make_shared<TSubColumnsAccessorData>(Proto, std::move(pathNames), DictionaryPending);
+void TSubColumnsAccessorData::FillPathNames(TPathNames pathNames) {
+    YDB_LOG_ENSURE(!PathNames);
+    YDB_LOG_ENSURE(pathNames.KeyPaths.size() == static_cast<size_t>(Proto.GetKeySubColumns().size()));
+    YDB_LOG_ENSURE(pathNames.OtherPaths.size() == static_cast<size_t>(Proto.GetOtherSubColumns().size()));
+    PathNames = std::move(pathNames);
 }
 
 std::optional<NKikimrArrowAccessorProto::TAdditionalAccessorData> TSubColumnsAccessorData::SerializeToProto() const {
@@ -88,21 +82,15 @@ NJson::TJsonValue TSubColumnsAccessorData::DebugJson() const {
     return result;
 }
 
-TConclusion<std::shared_ptr<IAdditionalAccessorData>> TSubColumnsAccessorData::BindDictionary(
+std::shared_ptr<IAdditionalAccessorData> TSubColumnsAccessorData::BindDictionary(
     const ui64 dictionaryId, const std::vector<ui64>& entityIds) const {
-    if (!DictionaryPending) {
-        return TConclusionStatus::Fail("SubColumns V2 metadata does not require dictionary binding");
-    }
+    YDB_LOG_ENSURE(DictionaryPending);
     const auto& names = *PathNames;
     const size_t count = names.KeyPaths.size() + names.OtherPaths.size();
-    if (entityIds.size() != count || bool(dictionaryId) != bool(count)) {
-        return TConclusionStatus::Fail("SubColumns V2 dictionary binding does not match path count");
-    }
+    YDB_LOG_ENSURE(entityIds.size() == count && bool(dictionaryId) == bool(count));
     THashSet<ui64> uniqueIds;
     for (const ui64 id : entityIds) {
-        if (!id || !uniqueIds.emplace(id).second) {
-            return TConclusionStatus::Fail("SubColumns V2 dictionary binding contains missing or duplicate IDs");
-        }
+        YDB_LOG_ENSURE(id && uniqueIds.emplace(id).second);
     }
     auto proto = GetProto();
     if (dictionaryId) {
@@ -115,21 +103,15 @@ TConclusion<std::shared_ptr<IAdditionalAccessorData>> TSubColumnsAccessorData::B
     for (auto& other : *proto.MutableOtherSubColumns()) {
         other.SetGlobalPathId(entityIds[index++]);
     }
-    return std::make_shared<TSubColumnsAccessorData>(std::move(proto));
+    return std::make_shared<TSubColumnsAccessorData>(std::move(proto), PathNames);
 }
 
 std::optional<TDictionaryRequest> TSubColumnsAccessorData::GetDictionaryRequest() const {
     if (!DictionaryPending) {
         return std::nullopt;
     }
-    TDictionaryRequest request;
-    request.Values.reserve(PathNames->KeyPaths.size() + PathNames->OtherPaths.size());
-    for (const auto& path : PathNames->KeyPaths) {
-        request.Values.emplace_back(*path);
-    }
-    for (const auto& path : PathNames->OtherPaths) {
-        request.Values.emplace_back(*path);
-    }
+    TDictionaryRequest request{ PathNames->KeyPaths };
+    request.Values.insert(request.Values.end(), PathNames->OtherPaths.begin(), PathNames->OtherPaths.end());
     return request;
 }
 

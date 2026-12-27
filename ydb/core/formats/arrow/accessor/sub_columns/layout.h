@@ -30,45 +30,20 @@ struct TPayloadRange {
     ui32 Size = 0;
 };
 
-class TSubColumnPayloadHeader {
-private:
+struct TSubColumnPayloadHeader {
     NKikimrArrowAccessorProto::TSubColumnPayloadHeader Proto;
     TPayloadRange BodyRange;
+    TConstructorContainer Constructor;
+    std::shared_ptr<IAdditionalAccessorData> AdditionalData;
 
-    TSubColumnPayloadHeader();
-
-public:
     static TConclusion<TSubColumnPayloadHeader> ReadHeader(TStringBuf prefix, ui32 payloadSize, ui32 recordsCount);
-
-    TConstructorContainer BuildAccessorConstructor() const;
-    std::shared_ptr<IAdditionalAccessorData> BuildAdditionalAccessorData() const;
-
-    const NKikimrArrowAccessorProto::TSubColumnPayloadHeader& GetProto() const;
-
-    const TPayloadRange& GetBodyRange() const;
 };
 
-class TOthersPayloadHeader {
-private:
+struct TOthersPayloadHeader {
     NKikimrArrowAccessorProto::TOthersPayloadHeader Proto;
-    TPayloadRange RecordIndicesRange;
-    TPayloadRange KeysRange;
-    TPayloadRange ValuesRange;
+    TPayloadRange BodyRange;
 
-    TOthersPayloadHeader();
-
-public:
     static TConclusion<TOthersPayloadHeader> ReadHeader(TStringBuf prefix, ui32 payloadSize, ui32 recordsCount, ui32 pathsCount);
-
-    const NKikimrArrowAccessorProto::TOthersPayloadHeader& GetProto() const;
-
-    const TPayloadRange& GetRecordIndicesRange() const;
-
-    const TPayloadRange& GetKeysRange() const;
-
-    const TPayloadRange& GetValuesRange() const;
-
-    TPayloadRange GetBodyRange() const;
 };
 
 class TReadLayout {
@@ -88,12 +63,6 @@ public:
     std::optional<ui32> FindColumnIndex(TStringBuf name) const;
     std::optional<ui32> FindOtherIndex(TStringBuf name) const;
 };
-
-TConclusion<std::shared_ptr<IChunkedArray>> DeserializeColumnBody(
-    const TString& body, const TSubColumnPayloadHeader& header, const TChunkConstructionData& externalInfo);
-
-TConclusion<TOthersData> DeserializeOthersBody(const TStringBuf body, const TOthersPayloadHeader& header,
-    const std::vector<std::shared_ptr<const TString>>& paths, const TChunkConstructionData& externalInfo);
 
 TConclusion<std::shared_ptr<IChunkedArray>> Deserialize(const TString& data, const TChunkConstructionData& externalInfo,
     std::shared_ptr<const TSubColumnsAccessorData> metadata, const TSettings& settings);

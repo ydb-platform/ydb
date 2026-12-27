@@ -135,6 +135,7 @@ TFastPathService::TFastPathService(
     NActors::TActorSystem* actorSystem,
     NActors::TActorId partitionActorId,
     const TDiskDescription& diskDescription,
+    const TString& ddiskPoolName,
     ui64 blockCount,
     ui32 blockSize,
     TVector<IDirectBlockGroupPtr> directBlockGroups,
@@ -174,13 +175,10 @@ TFastPathService::TFastPathService(
               .TabletId = DiskDescription.TabletId,
               .Generation = DiskDescription.Generation})
     , TraceSamplePeriod(StorageConfig->GetTraceSamplePeriod())
-    , Counters(MakeCountersChain(
-          counters,
-          StorageConfig->GetDDiskPoolName(),
-          DiskDescription))
+    , Counters(MakeCountersChain(counters, ddiskPoolName, DiskDescription))
     , VChunkCounters(MakeCountersChain(
           std::move(counters),
-          StorageConfig->GetDDiskPoolName(),
+          ddiskPoolName,
           DiskDescription,
           "vchunk"))
     , VolumeConfig(std::make_shared<TVolumeConfig>(TVolumeConfig{

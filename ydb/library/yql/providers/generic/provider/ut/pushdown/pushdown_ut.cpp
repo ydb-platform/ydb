@@ -512,6 +512,66 @@ struct TPushdownFixture: public NUnitTest::TBaseFixture {
 };
 
 Y_UNIT_TEST_SUITE_F(PushdownTest, TPushdownFixture) {
+    Y_UNIT_TEST(ListLookupComparison) {
+        const TPosition pos;
+        const TCoArgument row(Ctx.NewArgument(pos, "row"));
+        const auto items = Ctx.NewCallable(pos, "Member", { row.Ptr(), Ctx.NewAtom(pos, "items") });
+        const auto collection = Ctx.NewCallable(pos, "ToIndexDict", { items });
+        const auto index = Ctx.NewCallable(pos, "Uint64", { Ctx.NewAtom(pos, "1") });
+        const TExprBase lookup(Ctx.NewCallable(pos, "Lookup", { collection, index }));
+        NPq::TCommonPushdownSettings settings;
+        UNIT_ASSERT(NPushdown::TestExprForPushdown(Ctx, row, lookup, settings));
+
+        const auto value = Ctx.NewCallable(pos, "Int32", { Ctx.NewAtom(pos, "42") });
+        const TExprBase comparison(Ctx.NewCallable(pos, "==", { lookup.Ptr(), value }));
+        NConnector::NApi::TPredicate proto;
+        TStringBuilder error;
+        UNIT_ASSERT_C(SerializeFilterPredicate(Ctx, comparison, row, &proto, error), error);
+        const auto& list = proto.comparison().left_value().list_lookup();
+        UNIT_ASSERT_STRINGS_EQUAL(list.collection().column(), "items");
+        UNIT_ASSERT(list.index().typed_value().type().type_id() == Ydb::Type::UINT64);
+        UNIT_ASSERT_VALUES_EQUAL(list.index().typed_value().value().uint64_value(), 1);
+        UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "((`items`)[1] = 42)");
+
+        settings.Enable(NPushdown::TSettings::EFeatureFlag::ListOperators, false);
+        UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, row, lookup, settings));
+    }
+
+    Y_UNIT_TEST(BooleanListLookupWithColumnIndex) {
+        const TPosition pos;
+        const TCoArgument row(Ctx.NewArgument(pos, "row"));
+        const auto flags = Ctx.NewCallable(pos, "Member", { row.Ptr(), Ctx.NewAtom(pos, "flags") });
+        const auto collection = Ctx.NewCallable(pos, "ToIndexDict", { flags });
+        const auto index = Ctx.NewCallable(pos, "Member", { row.Ptr(), Ctx.NewAtom(pos, "idx") });
+        const TExprBase lookup(Ctx.NewCallable(pos, "Lookup", { collection, index }));
+        NPushdown::TPredicateNode predicate(lookup);
+        NPushdown::CollectPredicates(Ctx, lookup, predicate, row, lookup, NPq::TCommonPushdownSettings{});
+        UNIT_ASSERT(predicate.CanBePushed);
+
+        NConnector::NApi::TPredicate proto;
+        TStringBuilder error;
+        UNIT_ASSERT_C(SerializeFilterPredicate(Ctx, lookup, row, &proto, error), error);
+        const auto& list = proto.bool_expression().value().list_lookup();
+        UNIT_ASSERT_STRINGS_EQUAL(list.collection().column(), "flags");
+        UNIT_ASSERT_STRINGS_EQUAL(list.index().column(), "idx");
+        UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "(`flags`)[`idx`]");
+    }
+
+    Y_UNIT_TEST(UnsupportedLookupsStayLocal) {
+        const TPosition pos;
+        const TCoArgument row(Ctx.NewArgument(pos, "row"));
+        const auto items = Ctx.NewCallable(pos, "Member", { row.Ptr(), Ctx.NewAtom(pos, "items") });
+        const auto collection = Ctx.NewCallable(pos, "ToIndexDict", { items });
+        const auto length = Ctx.NewCallable(pos, "Length", { items });
+        const TExprBase unsupportedIndex(Ctx.NewCallable(pos, "Lookup", { collection, length }));
+        const auto key = Ctx.NewCallable(pos, "Uint64", { Ctx.NewAtom(pos, "1") });
+        const auto dict = Ctx.NewCallable(pos, "Member", { row.Ptr(), Ctx.NewAtom(pos, "dict") });
+        const TExprBase dictLookup(Ctx.NewCallable(pos, "Lookup", { dict, key }));
+        const NPq::TCommonPushdownSettings settings;
+        UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, row, unsupportedIndex, settings));
+        UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, row, dictLookup, settings));
+    }
+
     Y_UNIT_TEST(LikePushdownPreservesNullForFoldedPattern) {
         AssertPushdownPreservesMatch(R"ast(
             (Not (Apply

@@ -4,7 +4,7 @@
 #include "service_initializer.h"
 #include "kikimr_services_initializers.h"
 
-#include <ydb/core/driver_lib/federated_query/grpc/grpc_factory.h>
+#include <ydb/core/driver_lib/federated_query/federated_query.h>
 #include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/common/dynamic_function_registry/dynamic_function_registry.h>
 #include <ydb/core/kqp/common/simple/services.h>
@@ -1664,11 +1664,6 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
         ModuleFactories->SqlBackupProvider.reset(NSchemeShard::NSqlBackup::CreateProvider());
     }
     AppData->SqlBackupProvider = ModuleFactories->SqlBackupProvider.get();
-    // TODO: Remove this backward-compatible initialization once all applications
-    // explicitly configure their Federated Query gRPC services factory.
-    if (!ModuleFactories->FederatedQueryGrpcServicesFactory) {
-        ModuleFactories->FederatedQueryGrpcServicesFactory.reset(CreateFederatedQueryGrpcServicesFactory());
-    }
     AppData->ConfigSwissKnife = ModuleFactories ? ModuleFactories->ConfigSwissKnife.get() : nullptr;
 
     AppData->TransferWriterFactory = ModuleFactories ? ModuleFactories->TransferWriterFactory : nullptr;

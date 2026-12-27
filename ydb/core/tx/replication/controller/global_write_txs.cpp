@@ -182,6 +182,16 @@ bool TGlobalWriteTxs::StartIndexJoin(const TRowVersion& joinVersion) {
     return OpenWriteTx(joinVersion).has_value();
 }
 
+void TGlobalWriteTxs::DropIndexJoin(const TRowVersion& joinVersion, ui64 committingWriteTxId) {
+    for (auto it = AssignedTxIds.lower_bound(joinVersion); it != AssignedTxIds.end();) {
+        if (it->first.From >= joinVersion && it->second != committingWriteTxId) {
+            EraseWriteTx(it++);
+        } else {
+            ++it;
+        }
+    }
+}
+
 std::optional<TAssignedWriteTx> TGlobalWriteTxs::GetWriteTxToCommit() const {
     if (AssignedTxIds.empty()) {
         return std::nullopt;

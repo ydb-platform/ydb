@@ -17,6 +17,7 @@ std::shared_ptr<NArrow::TColumnFilter> ISubsetToMerge::BuildPortionFilter(const 
     }
     NArrow::TColumnFilter filterDeleted = NArrow::TColumnFilter::BuildAllowFilter();
     if (pInfo.GetMeta().GetDeletionsCount() && useDeletionFilter) {
+        AFL_VERIFY(HasDeletions && PortionsIndexSnapshot);
         if (pInfo.GetPortionType() == EPortionType::Written) {
             AFL_VERIFY(pInfo.GetMeta().GetDeletionsCount() == pInfo.GetRecordsCount());
             filterDeleted = NArrow::TColumnFilter::BuildDenyFilter();
@@ -81,8 +82,9 @@ ui64 TWritePortionsToMerge::GetColumnMaxChunkMemory() const {
 }
 
 TWritePortionsToMerge::TWritePortionsToMerge(std::vector<TWritePortionInfoWithBlobsResult>&& portions,
-    const std::shared_ptr<TGranuleMeta>& granuleMeta, const NGranule::NPortionsIndex::TPortionsIndex::TPortionsSnapshot& portionsIndexSnapshot)
-    : TBase(granuleMeta, portionsIndexSnapshot)
+    const std::shared_ptr<TGranuleMeta>& granuleMeta, const bool hasDeletions,
+    const NGranule::NPortionsIndex::TPortionsIndex::TPortionsSnapshot& portionsIndexSnapshot)
+    : TBase(granuleMeta, hasDeletions, portionsIndexSnapshot)
     , WritePortions(std::move(portions))
 {
     ui32 idx = 0;

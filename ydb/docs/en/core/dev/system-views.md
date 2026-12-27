@@ -198,9 +198,16 @@ WHERE Rank = 1
 
 ## Detailed query information {#query-metrics}
 
-The following system view contains detailed query information:
+The following system views contain detailed query information:
 
 * `query_metrics_one_minute` — data is split into minute intervals, contains up to 256 queries for the last 6 hours.
+* `query_metrics_one_hour` — data is split into hourly intervals and kept for two weeks. Each interval contains up to 256 queries.
+
+The hourly view accumulates query statistics over the hour and updates as minute intervals are processed. A query can make the hourly top 256 even if it did not appear in any minute's top 256. Data for the current hour may be incomplete, and its `IntervalEnd` is the upcoming hour boundary.
+
+The [`collect_hour_metric`](../reference/configuration/feature_flags.md) flag controls the collection of new hourly metrics. The view remains available when collection is disabled.
+
+{% include [query-metrics-one-hour-experimental-warning](../_includes/query-metrics-one-hour-experimental-warning.md) %}
 
 Each row of the view contains information about multiple queries with the same text that occurred during the interval. The view fields contain the minimum, maximum, and total values for each tracked query characteristic. Within the interval, queries are sorted in descending order of total CPU time spent.
 
@@ -401,6 +408,16 @@ WHERE ApplicationName = 'my_analytics_app'
   AND WmPoolId = 'heavy_queries'
 ```
 
+
+### Terminating a session {#terminate-session}
+
+To terminate a selected session and its running query, copy its `SessionId` and submit a separate [`KILL SESSION`](../yql/reference/syntax/kill-session.md) query:
+
+```yql
+KILL SESSION `ydb://session/3?node_id=52910&id=MWFmNGYwYTAtYzJkN2RhOWEtZmFkMDhlMTUtZjU0ZDE0OTA%3D`;
+```
+
+Replace the example ID with a value from the query results. See the [statement reference](../yql/reference/syntax/kill-session.md#permissions) for the required permissions and operation result.
 
 ## Query compilation cache {#compile-cache-queries}
 

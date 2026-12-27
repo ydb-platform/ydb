@@ -83,7 +83,7 @@ ISnapshotSchema::TPtr MakeSchema(const TColumnSpec& spec) {
     proto.SetVersion(1);
     auto info = TIndexInfo::BuildFromProto(1, proto, storages, cache);
     UNIT_ASSERT(info);
-    return std::make_shared<TSnapshotSchema>(cache->UpsertIndexInfo(std::move(*info)), TSnapshot(1, 1));
+    return std::make_shared<TSnapshotSchema>(cache->GetOrInsertIndexInfo(std::move(*info)), TSnapshot(1, 1));
 }
 
 void CheckMerge(const std::vector<std::shared_ptr<IChunkedArray>>& inputs, const std::vector<std::pair<ui16, ui32>>& rows,

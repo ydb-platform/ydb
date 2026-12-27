@@ -193,7 +193,7 @@ WHERE Rank = 1
 * `query_metrics_one_minute` — данные разбиты по минутным интервалам, содержит до 256 запросов в каждом интервале за последние 6 часов.
 * `query_metrics_one_hour` — данные разбиты по часовым интервалам, содержит до 256 запросов в каждом интервале за последние 2 недели.
 
-Сбор статистики для `query_metrics_one_hour` управляется флагом `collect_hour_metric`.
+Флаг [`collect_hour_metric`](../reference/configuration/feature_flags.md) управляет сбором новых часовых метрик. Системное представление доступно и при выключенном сборе.
 
 {% include [query-metrics-one-hour-experimental-warning](../_includes/query-metrics-one-hour-experimental-warning.md) %}
 
@@ -402,6 +402,16 @@ FROM `.sys/query_sessions`
 WHERE ApplicationName = 'my_analytics_app'
   AND WmPoolId = 'heavy_queries'
 ```
+
+### Завершение сессии {#terminate-session}
+
+Чтобы завершить выбранную сессию вместе с выполняющимся запросом, скопируйте её `SessionId` и отправьте отдельный запрос [`KILL SESSION`](../yql/reference/syntax/kill-session.md):
+
+```yql
+KILL SESSION `ydb://session/3?node_id=52910&id=MWFmNGYwYTAtYzJkN2RhOWEtZmFkMDhlMTUtZjU0ZDE0OTA%3D`;
+```
+
+Замените ID в примере значением из результата выборки. Необходимые права и результат операции описаны в [справочнике команды](../yql/reference/syntax/kill-session.md#permissions).
 
 ## Кеш компиляции запросов {#compile-cache-queries}
 

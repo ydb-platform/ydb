@@ -21,6 +21,10 @@ public:
         return IndexInfo.GetColumnName(id, required);
     }
 
+    bool IsColumnNotNull(ui32 id) const override {
+        return IndexInfo.HasColumnId(id) && !IndexInfo.IsNullableVerified(id);
+    }
+
     NArrow::NSSA::TColumnInfo GetDefaultColumn() const override {
         return NArrow::NSSA::TColumnInfo::Original((ui32)NOlap::TIndexInfo::ESpecialColumn::PLAN_STEP, NOlap::TIndexInfo::SPEC_COL_PLAN_STEP);
     }

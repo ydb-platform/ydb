@@ -1,6 +1,7 @@
 #pragma once
 
 #include "replication.h"
+#include "schema_sync.h"
 
 #include <ydb/core/base/defs.h>
 #include <ydb/core/base/events.h>
@@ -12,6 +13,8 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
+#include <util/generic/map.h>
 
 #include <optional>
 #include <variant>
@@ -51,6 +54,9 @@ struct TEvPrivate {
         EvCancelDropStream,
         EvExpireWorkerLag,
         EvRetryCommit,
+        EvSchemaRoundResult,
+        EvRunSchemaSyncRound,
+        EvJoinTargetDescriber,
 
         EvEnd,
     };
@@ -163,10 +169,11 @@ struct TEvPrivate {
     struct TEvCreateDstResult: public TGenericSchemeResult<TEvCreateDstResult, EvCreateDstResult> {
         const TPathId DstPathId;
         const bool WaitingImport = false;
-        TVector<TString> NotReplicatedIndexes;
+        TVector<TNotReplicatedObject> NotReplicatedIndexes; // source indexes left out of the destination
 
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport);
-        explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error);
+        explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error,
+            const TPathId& dstPathId = {}); // on error: a destination of this replication found at the path
         TString ToString() const override;
     };
 
@@ -271,7 +278,7 @@ struct TEvPrivate {
     {
         const ui64 DstAlterTxId;
         bool StoppedBeforeTableChange = false;
-        TVector<TString> NotReplicatedIndexes;
+        TVector<TNotReplicatedObject> NotReplicatedIndexes; // source indexes of kinds that are not followed
 
         explicit TEvSchemaChangeDstAlterResult(ui64 rid, ui64 tid, ui64 dstAlterTxId,
             NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess, const TString& error = {});
@@ -284,6 +291,8 @@ struct TEvPrivate {
         const ui64 ReplicationId;
         const ui64 TargetId;
         const ui64 TxId;
+        ui64 ReplacedTxId = 0; // a recovered id this one supersedes
+        TString BuildIndex; // sync index this id builds
 
         TEvSchemaChangeDstAlterTxId(ui64 rid, ui64 tid, ui64 txId);
         TString ToString() const override;
@@ -302,6 +311,14 @@ struct TEvPrivate {
         const ui64 ReplicationId;
 
         explicit TEvResumeDeferredAlter(ui64 rid);
+        TString ToString() const override;
+    };
+
+    struct TEvRunSchemaSyncRound: public TEventLocal<TEvRunSchemaSyncRound, EvRunSchemaSyncRound> {
+        const ui64 ReplicationId;
+        const bool Request;
+
+        explicit TEvRunSchemaSyncRound(ui64 rid, bool request = false);
         TString ToString() const override;
     };
 
@@ -328,10 +345,25 @@ struct TEvPrivate {
 
         const TActorId Sender;
         const ui64 ReplicationId;
-        TResult Result;
+        // Source connection revision the describer started with.
+        const ui64 Revision;
+        // Target the next round starts from, if it should move.
+        const std::optional<ui64> Cursor;
+        // Shared: expiring waiters of one describer reuse a snapshot until new stats arrive.
+        const std::shared_ptr<const TResult> Result;
+        // Stats collected so far for a waiter out of time; the describer keeps running.
+        const bool Partial;
 
-        explicit TEvDescribeTargetsResult(const TActorId& sender, ui64 rid, TResult&& result);
+        explicit TEvDescribeTargetsResult(const TActorId& sender, ui64 rid, ui64 revision,
+            std::optional<ui64> cursor, std::shared_ptr<const TResult> result, bool partial = false);
         TString ToString() const override;
+    };
+
+    struct TEvJoinTargetDescriber: public TEventLocal<TEvJoinTargetDescriber, EvJoinTargetDescriber> {
+        const TActorId Waiter;
+        const TInstant Deadline;
+
+        explicit TEvJoinTargetDescriber(const TActorId& waiter, TInstant deadline);
     };
 
     struct TEvRequestCreateStream: public TEventLocal<TEvRequestCreateStream, EvRequestCreateStream> {
@@ -362,6 +394,56 @@ struct TEvPrivate {
             : NodeId(nodeId)
         {
         }
+    };
+
+    struct TEvSchemaRoundResult: public TEventLocal<TEvSchemaRoundResult, EvSchemaRoundResult> {
+        using TAddEntry = TEvDiscoveryTargetsResult::TAddEntry;
+
+        struct TSeenObject {
+            TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
+            TString SrcPath;
+            TString DstPath;
+            TString Identity;
+            bool Finished = false;
+            TVector<TAddEntry> Targets; // filled only when described
+            TVector<TString> Streams; // filled only when described: table changefeeds or topic consumers
+            TVector<TString> Indexes; // filled only when described
+            std::optional<TVector<TString>> DstIndexes; // a legacy target's destination, when described
+            ui32 PartitionCount = 0; // topics only
+            TString ReplicationConsumer; // topics only: the consumer marked by _ydb_replication_consumer
+            TString Issue; // a known topic that can no longer be followed, or why a new object waits
+            bool Undescribed = false; // Issue and PartitionCount were not checked this round
+        };
+
+        struct TGoneCheck {
+            TString SrcPath;
+            bool Gone = false;
+        };
+
+        const ui64 ReplicationId;
+        const ui64 RoundId;
+        bool Success = true;
+        TString Error;
+        TVector<TSeenObject> Objects;
+        THashSet<TString> ListedDirs;
+        TVector<TGoneCheck> Absent;
+        TVector<TNotReplicatedObject> NotReplicatedObjects;
+        std::optional<ui64> Version;
+        bool Walked = true;
+        bool RootNotDirectory = false;
+        bool SourceMismatch = false; // a failure that shows another source answers: verification is revoked
+        // Whether the source database's version moves for every change in the walked scope.
+        bool VersionCoversScope = false;
+        THashSet<ui64> LegacyReadyStreams; // unlinked targets whose stream was Ready before the round
+        THashSet<TString> Indeterminate; // listed but left out undescribed: the walk says nothing about them
+        TVector<ui64> ScanDone; // targets whose source changefeed finished its initial scan
+        ui64 LastScanCheck = 0; // the last target checked: the next round starts after it
+        TString SourceDatabaseIdentity; // empty: unknown
+        TMap<TString, TString> SourceRootIdentities; // by source root, known ones only
+
+        explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);
+        explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error);
+        TString ToString() const override;
     };
 
 }; // TEvPrivate

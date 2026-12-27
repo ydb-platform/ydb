@@ -5,7 +5,6 @@
 #include <ydb/core/tx/columnshard/engines/reader/simple_reader/constructor/constructor.h>
 #include <ydb/core/tx/columnshard/engines/reader/tracing/probes.h>
 #include <ydb/core/tx/columnshard/engines/reader/trivial_reader/constructor/constructor.h>
-#include <ydb/core/tx/columnshard/transactions/locks/read_start.h>
 
 #include <ydb/library/actors/struct_log/log_stack.h>
 
@@ -20,11 +19,6 @@ void TTxInternalScan::SendError(const TString& problem, const TString& details, 
     SendScanError(Self->TabletID(), InternalScanEvent->Sender, ScanGen, TStringBuilder() << request.GetPathId(), problem, details, ctx);
 }
 
-TSnapshot TTxInternalScan::GetSnapshot() const {
-    const auto& request = *InternalScanEvent->Get();
-    return Self->TablesManager.ResolveReadSnapshot(request.GetPathId().GetSchemeShardLocalPathId(), request.GetSnapshot());
-}
-
 ERequestSorting TTxInternalScan::GetRequestSorting() const {
     return InternalScanEvent->Get()->GetReverse() ? ERequestSorting::DESC : ERequestSorting::ASC;
 }
@@ -37,25 +31,19 @@ TReadDescription TTxInternalScan::MakeReadDescription(const TSnapshot& snapshot,
     // a cursor
     TReadDescription read(Self->TabletID(), snapshot, requestSorting, true, EReaderClass::Trivial, tableMetadataAccessor, std::nullopt);
     read.SetScanIdentifier(request.TaskIdentifier);
-    // the parent write has already subscribed to the lock, so no need to subscribe again
-    read.SetLock(request.GetLockId(), std::nullopt, NKikimrDataEvents::OPTIMISTIC,
-        request.GetLockId().has_value() ? Self->GetOperationsManager().GetLockOptional(request.GetLockId().value()) : nullptr,
-        request.GetReadOnlyConflicts());
+    if (request.ReadsConflicts()) {
+        read.SetLock(request.GetLockId(), NKikimrDataEvents::OPTIMISTIC, Self->GetOperationsManager().GetLockOptional(request.GetLockId()),
+            request.GetReadMode() == TEvColumnShard::TEvInternalScan::EReadMode::ConflictsOnly);
+    } else {
+        read.SetLock(std::nullopt, std::nullopt, nullptr, false);
+    }
     read.ColumnIds = request.GetColumnIds();
     read.SetScanCursor(nullptr);
-    if (request.RangesFilter) {
-        read.PKRangesFilter = request.RangesFilter;
-    }
+    read.PKRangesFilter = Target.PKRangesFilter;
     TProgramContainer program;
     program.OverrideProcessingColumns(read.ColumnIds);
     read.SetProgram(std::move(program));
     return read;
-}
-
-TConclusion<std::shared_ptr<ITableMetadataAccessor>> TTxInternalScan::MakeTableAccessor(const TSnapshot& snapshot) const {
-    const auto& request = *InternalScanEvent->Get();
-    return Self->TablesManager.BuildTableMetadataAccessor(
-        "internal_request", request.GetPathId().GetInternalPathId(), request.GetPathId().GetSchemeShardLocalPathId(), snapshot);
 }
 
 std::unique_ptr<TTxInternalScan::TDiagnosticsEvent> TTxInternalScan::MakeDiagnosticsEvent(const TReadDescription& read) const {
@@ -91,11 +79,11 @@ void TTxInternalScan::StartScanActor(
         ctx.Send(Self->ScanDiagnosticsActorId, std::move(diagnostics));
     }
     auto orbit = std::make_shared<NLWTrace::TOrbit>();
-    LWTRACK(StartScan, *orbit, request.GetPathId().GetInternalPathId().GetRawValue(), Self->TabletID(), request.GetLockId().value_or(0), ScanId);
+    LWTRACK(StartScan, *orbit, request.GetPathId().GetInternalPathId().GetRawValue(), Self->TabletID(), request.GetLockId(), ScanId);
     auto scanActorId = ctx.Register(new TColumnShardScan(Self->SelfId(), InternalScanEvent->Sender, Self->ScanDiagnosticsActorId,
         Self->GetStoragesManager(), Self->DataAccessorsManager.GetObjectPtrVerified(), Self->ColumnDataManager.GetObjectPtrVerified(),
-        TComputeShardingPolicy(), ScanId, request.GetLockId().value_or(0), ScanGen, requestCookie, Self->TabletID(), TDuration::Max(),
-        readMetadataRange, NKikimrDataEvents::FORMAT_ARROW, Self->Counters.GetScanCounters(), {}, std::move(orbit)));
+        TComputeShardingPolicy(), ScanId, request.GetLockId(), ScanGen, requestCookie, Self->TabletID(), TDuration::Max(), readMetadataRange,
+        NKikimrDataEvents::FORMAT_ARROW, Self->Counters.GetScanCounters(), {}, std::move(orbit)));
 
     Self->InFlightReadsTracker.AddScanActorId(requestCookie, scanActorId);
     YDB_LOG_DEBUG("",
@@ -105,13 +93,24 @@ void TTxInternalScan::StartScanActor(
 }
 
 bool TTxInternalScan::Execute(TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) {
+    const auto& request = *InternalScanEvent->Get();
+    const auto* lock = Self->GetOperationsManager().GetLockOptional(request.GetLockId());
+    if (lock && !lock->NeedsAborting()) {
+        ScanLock = lock->GetSharingInfo();
+        if (request.ReadsConflicts()) {
+            RegisterScanReadRange(*Self, request.GetLockId(), Target);
+        }
+    }
     return true;
 }
 
 void TTxInternalScan::Complete(const TActorContext& ctx) {
     TMemoryProfileGuard mpg("TTxInternalScan::Complete");
     const auto& request = *InternalScanEvent->Get();
-    const TSnapshot snapshot = GetSnapshot();
+    if (!IsScanLockActive(*Self, request.GetLockId(), ScanLock)) {
+        return SendScanLockInvalidated(Self->TabletID(), InternalScanEvent->Sender, ScanGen, ctx);
+    }
+    const TSnapshot snapshot = Target.Snapshot;
     YDB_LOG_CREATE_CONTEXT(
         {"tablet", Self->TabletID()},
         {"snapshot", snapshot.DebugString()},
@@ -119,12 +118,7 @@ void TTxInternalScan::Complete(const TActorContext& ctx) {
     const ERequestSorting requestSorting = GetRequestSorting();
     const TScannerConstructorContext context(snapshot, 0);
 
-    auto accessorConclusion = MakeTableAccessor(snapshot);
-    if (accessorConclusion.IsFail()) {
-        return SendError("cannot build table metadata accessor for request: " + accessorConclusion.GetErrorMessage(),
-            AppDataVerified().ColumnShardConfig.GetReaderClassName(), ctx);
-    }
-    TReadDescription read = MakeReadDescription(snapshot, requestSorting, accessorConclusion.DetachResult());
+    TReadDescription read = MakeReadDescription(snapshot, requestSorting, Target.TableMetadataAccessor);
 
     const NTrivial::TIndexScannerConstructor scannerConstructor(context);
     auto metadataConclusion = MakeReadMetadata(Self, Self->Counters.GetScanCounters(), scannerConstructor, read);

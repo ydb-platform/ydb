@@ -1,6 +1,7 @@
 #include "event_util.h"
 #include "logging.h"
 #include "private_events.h"
+#include "schema_sync.h"
 #include "stream_creator.h"
 #include "stream_remover.h"
 #include "target_with_stream.h"
@@ -240,8 +241,7 @@ bool TTargetWithStream::CanDetachWithoutStream() const {
 void TTargetWithStream::Progress(const TActorContext& ctx) {
     auto replication = GetReplication();
 
-    if (GetKind() == TReplication::ETargetKind::Topic
-        && replication->GetState() == TReplication::EState::Removing)
+    if (CleansDstBeforeStream() && replication->GetState() == TReplication::EState::Removing)
     {
         switch (GetDstState()) {
         case EDstState::Alter:
@@ -278,6 +278,19 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
         return;
     }
 
+    const bool sourceUnverified = IsSchemaSync(replication->GetConfig()) && !replication->IsSourceVerified();
+    if (GetStreamState() == EStreamState::Creating && sourceUnverified) {
+        // A queued or retrying create must not reach a source no round has checked on this connection.
+        Reset(StreamCreator);
+    }
+    // A drop, like a create, reaches only a source checked on this connection: stop it before the proxy refresh.
+    const bool holdDrop = GetStreamState() == EStreamState::Removing && IsSchemaSync(replication->GetConfig())
+        && replication->GetState() != TReplication::EState::Removing
+        && (!replication->GetYdbProxy() || sourceUnverified);
+    if (holdDrop) {
+        Reset(StreamRemover);
+    }
+
     // Source setup can return before destination progress, including while the
     // replication is initially PAUSED. Refresh retained source actors first.
     if (replication->GetYdbProxy()) {
@@ -290,22 +303,59 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
 
     switch (GetStreamState()) {
     case EStreamState::Creating:
-        if (GetStreamName().empty() && !NameAssignmentInProcess) {
-            ctx.Send(ctx.SelfID, new TEvPrivate::TEvAssignStreamName(replication->GetId(), GetId()));
-            NameAssignmentInProcess = true;
-        } else if (!StreamCreator) {
+        if (GetStreamName().empty()) {
+            if (!NameAssignmentInProcess) {
+                ctx.Send(ctx.SelfID, new TEvPrivate::TEvAssignStreamName(replication->GetId(), GetId()));
+                NameAssignmentInProcess = true;
+            }
+            // TTxAssignStreamName progresses again once the name is set.
+            return;
+        }
+
+        if (!StreamCreator && (!replication->GetYdbProxy() || (sourceUnverified && replication->IsSourceCheckFailed()))
+            && IsSchemaSync(replication->GetConfig())
+            && replication->GetDesiredState() == TReplication::EState::Done
+            && replication->GetState() != TReplication::EState::Removing)
+        {
+            // DONE waits for the source check; without a connection, or when the check fails, the create is cancelled.
+            if (!CreateCanceller) {
+                YDB_LOG_WARN_CTX(ctx, "Source stream create cancelled: DONE has no verified source connection",
+                    {"rid", replication->GetId()},
+                    {"tid", GetId()},
+                    {"srcPath", GetSrcPath()},
+                    {"stream", GetStreamName()});
+                CreateCanceller = ctx.SelfID;
+                ctx.Send(ctx.SelfID, new TEvPrivate::TEvCreateStreamResult(
+                    replication->GetId(), GetId(), NYdb::TStatus(NYdb::EStatus::CLIENT_CANCELLED, {})));
+            }
+        } else if (!StreamCreator && !sourceUnverified) {
+            // Schema sync creates source streams once a round has checked the source on this connection.
             StreamCreator = ctx.Register(CreateStreamCreator(replication, GetId(), ctx));
         }
         return;
     case EStreamState::Removing:
         if (HasWorkers()) {
             RemoveWorkers(ctx);
+        } else if (holdDrop) {
+            if (replication->GetDesiredState() == TReplication::EState::Done
+                && (!replication->GetYdbProxy() || replication->IsSourceCheckFailed()))
+            {
+                YDB_LOG_WARN_CTX(ctx, "Source stream left behind: DONE has no verified source connection",
+                    {"rid", replication->GetId()},
+                    {"tid", GetId()},
+                    {"srcPath", GetSrcPath()},
+                    {"stream", GetStreamName()});
+                ctx.Send(ctx.SelfID, new TEvPrivate::TEvDropStreamResult(
+                    replication->GetId(), GetId(), NYdb::TStatus(NYdb::EStatus::CLIENT_CANCELLED, {})));
+            }
         } else if (!StreamRemover) {
             StreamRemover = ctx.Register(CreateStreamRemover(replication, GetId(), ctx));
         }
         return;
     case EStreamState::Ready:
-        if (GetKind() == TReplication::ETargetKind::Table && !GetStreamSchemaChanges().has_value() && !StreamCreator) {
+        if (GetKind() == TReplication::ETargetKind::Table && !GetStreamSchemaChanges().has_value() && !StreamCreator
+            && !AwaitsCatalog(*replication))
+        {
             // Streams created before capability persistence need one read-only
             // description. Index workers wait until its result is durable.
             StreamCreator = ctx.Register(CreateStreamCreator(replication, GetId(), ctx, true));
@@ -320,18 +370,36 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
     TTargetBase::Progress(ctx);
 }
 
+// A legacy stream may be gone with a re-created source: its probe waits until the catalog has classified it.
+bool TTargetWithStream::AwaitsCatalog(TReplication& replication) const {
+    if (!IsSchemaSync(replication.GetConfig())) {
+        return false;
+    }
+    const auto& state = replication.GetSchemaSync();
+    return !state.Identified.contains(GetId()) && !state.Unadoptable.contains(GetId());
+}
+
 void TTargetWithStream::Shutdown(const TActorContext& ctx) {
     for (auto* x : TVector<TActorId*>{&StreamCreator, &StreamRemover}) {
         if (auto actorId = std::exchange(*x, {})) {
             ctx.Send(actorId, new TEvents::TEvPoison());
         }
     }
+    CreateCanceller = {};
 
     TTargetBase::Shutdown(ctx);
 }
 
+void TTargetWithStream::SetStreamState(EStreamState value) {
+    TTargetBase::SetStreamState(value);
+    if (value != EStreamState::Removing) {
+        // A drop that ended, even in a failure kept for a retry: the next Removing starts a new remover.
+        Reset(StreamRemover);
+    }
+}
+
 bool TTargetWithStream::IsExpectedStreamCreator(const TActorId& actorId) const {
-    return StreamCreator && StreamCreator == actorId;
+    return actorId && (actorId == StreamCreator || actorId == CreateCanceller);
 }
 
 TString TTargetWithStream::BuildStreamConsumerName() const {

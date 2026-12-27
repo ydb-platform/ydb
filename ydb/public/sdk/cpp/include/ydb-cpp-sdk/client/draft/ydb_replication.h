@@ -126,12 +126,15 @@ private:
 class TRunningState {
 public:
     TRunningState() = default;
-    explicit TRunningState(const TStats& stats);
+    explicit TRunningState(const TStats& stats, NYdb::NIssue::TIssues&& issues = {});
 
     const TStats& GetStats() const;
+    // Warnings: running, but degraded.
+    const NYdb::NIssue::TIssues& GetIssues() const;
 
 private:
     TStats Stats_;
+    NYdb::NIssue::TIssues Issues_;
 };
 
 struct TDoneState {};
@@ -166,12 +169,52 @@ public:
         std::vector<NScheme::TVirtualTimestamp> Pending;
     };
 
+    struct TSchemaSyncObject {
+        enum class EState {
+            Unspecified,
+            Pending,
+            Active,
+            Blocked,
+            Dropping,
+        };
+
+        enum class EKind {
+            Unspecified,
+            Table,
+            Topic,
+        };
+
+        std::string SrcPath;
+        std::string DstPath;
+        EState State = EState::Unspecified;
+        NYdb::NIssue::TIssues Issues;
+        EKind Kind = EKind::Unspecified;
+    };
+
+    struct TSchemaSync {
+        bool InitialRoundDone = false;
+        std::optional<TInstant> LastRoundTime;
+        std::optional<TInstant> LastWalkTime;
+        NYdb::NIssue::TIssues RoundIssues;
+        uint64_t ObjectCount = 0;
+        // Tracked objects that are not active, and active ones kept at DONE with not replicated indexes or an issue.
+        std::vector<TSchemaSyncObject> Objects;
+        struct TNotReplicatedObject {
+            std::string SourcePath;
+            std::string Reason;
+        };
+        // Objects in scope that are not replicated, identified by source path, with reasons.
+        std::vector<TNotReplicatedObject> NotReplicatedObjects;
+    };
+
     struct TItem {
         uint64_t Id;
         std::string SrcPath;
         std::string DstPath;
         TStats Stats;
         std::optional<std::string> SrcChangefeedName;
+        // Issues reported for this item.
+        NYdb::NIssue::TIssues Issues;
         std::optional<TChecksumStatus> ChecksumStatus;
     };
 
@@ -210,6 +253,9 @@ public:
     // Missing means unavailable; empty lists do not imply that replication caught up.
     const std::optional<TTransactions>& GetTransactions() const;
 
+    // Present only for a replication that follows the set of tables under its source paths.
+    const std::optional<TSchemaSync>& GetSchemaSync() const;
+
     EState GetState() const;
     const TRunningState& GetRunningState() const;
     const TErrorState& GetErrorState() const;
@@ -222,6 +268,7 @@ private:
     EAvailabilityPeriodKind AvailabilityPeriodKind_ = EAvailabilityPeriodKind::Unknown;
     std::optional<TDuration> AvailabilityPeriod_;
     std::optional<TTransactions> Transactions_;
+    std::optional<TSchemaSync> SchemaSync_;
 
     std::variant<
         TRowConsistency,

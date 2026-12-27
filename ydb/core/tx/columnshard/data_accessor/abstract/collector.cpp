@@ -19,7 +19,7 @@ std::vector<TPortionInfo::TConstPtr> TConsumerPortions::GetPortions(const TGranu
     std::vector<TPortionInfo::TConstPtr> result;
     result.reserve(PortionIds.size());
     for (auto&& i : PortionIds) {
-        auto portion = granule.GetPortionOptional(i, false);
+        auto portion = granule.GetPortionForAccessorLoad(i);
         if (portion) {
             result.emplace_back(portion);
         }

@@ -44,7 +44,7 @@ ISnapshotSchema::TPtr MakeSchema() {
     auto cache = std::make_shared<TSchemaObjectsCache>();
     auto indexInfo = TIndexInfo::BuildFromProto(1, proto, TTestStoragesManager::GetInstance(), cache);
     UNIT_ASSERT(indexInfo);
-    return std::make_shared<TSnapshotSchema>(cache->UpsertIndexInfo(std::move(*indexInfo)), TSnapshot(1, 1));
+    return std::make_shared<TSnapshotSchema>(cache->GetOrInsertIndexInfo(std::move(*indexInfo)), TSnapshot(1, 1));
 }
 
 std::shared_ptr<NChunks::TChunkPreparation> BuildColumnChunkFromArray(

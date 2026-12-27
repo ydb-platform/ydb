@@ -533,14 +533,15 @@ TSmallBlobsStat TBlobManager::CalcSmallBlobsToDelete(const ui64 sizeThreshold) c
             ++result.Count;
         }
     };
-    for (const auto& [blob, _] : BlobsAwaitingDeleteCompletion) {
-        account(blob);
+    // BlobsToDelete and BlobsToDeleteDelayed are disjoint sets
+    for (const auto& [blobId, _] : BlobsToDelete) {
+        account(blobId);
     }
-    for (auto&& i : BlobsToDelete) {
-        account(i.first);
+    for (const auto& [blobId, _] : BlobsToDeleteDelayed) {
+        account(blobId);
     }
-    for (auto&& i : BlobsToDeleteDelayed) {
-        account(i.first);
+    for (const auto& [blobId, _] : BlobsAwaitingDeleteCompletion) {
+        account(blobId);
     }
     return result;
 }
@@ -570,7 +571,6 @@ void TBlobManager::OnGCFinishedOnComplete(const std::optional<TGenStep>& genStep
     } else {
         AFL_VERIFY(!CollectGenStepInFlight);
     }
-    // The subscriber can unsubscribe while handling the last GC task.
     if (auto callback = OnGCTaskFinishedCallback) {
         callback();
     }

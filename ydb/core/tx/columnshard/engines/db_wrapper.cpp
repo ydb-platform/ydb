@@ -1,5 +1,6 @@
 #include "db_wrapper.h"
 #include "defs.h"
+#include "index_portions_by_last_key.h"
 
 #include "portions/constructor_portion.h"
 
@@ -91,6 +92,7 @@ void TDbWrapper::WriteColumn(
 void TDbWrapper::WritePortion(const std::vector<TUnifiedBlobId>& blobIds, const NOlap::TPortionInfo& portion) {
     NIceDb::TNiceDb db(Database);
     portion.SaveMetaToDatabase(blobIds, db);
+    TIndexPortionsByLastKey::Upsert(Database, portion);
 }
 
 void TDbWrapper::CommitPortion(const NOlap::TPortionInfo& portion, const TSnapshot& commitSnapshot) {
@@ -115,6 +117,7 @@ void TDbWrapper::ErasePortion(const NOlap::TPortionInfo& portion) {
     NIceDb::TNiceDb db(Database);
     db.Table<NColumnShard::Schema::IndexPortions>().Key(portion.GetPathId().GetRawValue(), portion.GetPortionId()).Delete();
     db.Table<NColumnShard::Schema::IndexColumnsV2>().Key(portion.GetPathId().GetRawValue(), portion.GetPortionId()).Delete();
+    TIndexPortionsByLastKey::Erase(Database, portion);
 }
 
 void TDbWrapper::EraseColumn(const NOlap::TPortionInfo& portion, const TColumnRecord& row) {
@@ -165,6 +168,19 @@ bool TDbWrapper::LoadColumns(const std::function<void(TColumnChunkLoadContextV2&
         auto rowset = db.Table<IndexColumnsV2>().Select();
         return pred(rowset);
     }
+}
+
+bool TDbWrapper::LoadPortionVerified(const TPortionAddress& address,
+    const std::function<void(std::unique_ptr<NOlap::TPortionInfoConstructor>&&, const NKikimrTxColumnShard::TIndexPortionMeta&)>& callback) {
+    NIceDb::TNiceDb db(Database);
+    auto rowset = db.Table<NColumnShard::Schema::IndexPortions>().Key(address.GetPathId().GetRawValue(), address.GetPortionId()).Select();
+    if (!rowset.IsReady()) {
+        return false;
+    }
+    AFL_VERIFY(!rowset.EndOfSet())("address", address.DebugString());
+    auto [portion, metaProto] = MakePortionInfoConstructor(rowset);
+    callback(std::move(portion), metaProto);
+    return true;
 }
 
 bool TDbWrapper::LoadPortions(
@@ -274,6 +290,38 @@ void TDbWrapper::WriteCounter(ui32 counterId, ui64 value) {
 bool TDbWrapper::LoadCounters(const std::function<void(ui32 id, ui64 value)>& callback) {
     NIceDb::TNiceDb db(Database);
     return NColumnShard::Schema::IndexCounters_Load(db, callback);
+}
+
+void TDbWrapper::WriteEssentialStats(
+    const TInternalPathId pathId, const TString& storageId, const NKikimrTxColumnShard::TEssentialStats& stats) {
+    using EssentialStats = NColumnShard::Schema::EssentialStats;
+    NIceDb::TNiceDb db(Database);
+    db.Table<EssentialStats>().Key(pathId.GetRawValue(), storageId).Update(NIceDb::TUpdate<EssentialStats::Stats>(stats.SerializeAsString()));
+}
+
+void TDbWrapper::EraseEssentialStats(const TInternalPathId pathId, const TString& storageId) {
+    NIceDb::TNiceDb db(Database);
+    db.Table<NColumnShard::Schema::EssentialStats>().Key(pathId.GetRawValue(), storageId).Delete();
+}
+
+bool TDbWrapper::LoadEssentialStats(
+    const std::function<void(const TInternalPathId pathId, const TString& storageId, NKikimrTxColumnShard::TEssentialStats&& stats)>& callback) {
+    using EssentialStats = NColumnShard::Schema::EssentialStats;
+    NIceDb::TNiceDb db(Database);
+    auto rowset = db.Table<EssentialStats>().Select();
+    if (!rowset.IsReady()) {
+        return false;
+    }
+    while (!rowset.EndOfSet()) {
+        NKikimrTxColumnShard::TEssentialStats stats;
+        AFL_VERIFY(stats.ParseFromString(rowset.GetValue<EssentialStats::Stats>()));
+        callback(TInternalPathId::FromRawValue(rowset.GetValue<EssentialStats::PathId>()), rowset.GetValue<EssentialStats::StorageId>(),
+            std::move(stats));
+        if (!rowset.Next()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 TConclusion<THashMap<TInternalPathId, std::map<NOlap::TSnapshot, TGranuleShardingInfo>>> TDbWrapper::LoadGranulesShardingInfo() {

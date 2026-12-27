@@ -81,6 +81,7 @@
 #include <ydb/services/workload_manager/service/service.h>
 #include <ydb/core/kqp/finalize_script_service/kqp_finalize_script_service.h>
 #include <ydb/core/metering/metering.h>
+#include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/stream.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -665,6 +666,17 @@ namespace Tests {
             &Settings->AppConfig->GetSharedCacheConfig(),
             Settings->EnableForceFollowers,
             Settings->ProxyDSMocks);
+
+        {
+            auto& appData = Runtime->GetAppData(0);
+            const auto& pqConfig = appData.PQConfig;
+            if (pqConfig.GetEnabled() && pqConfig.GetMirrorConfig().GetEnabled() && appData.PersQueueMirrorReaderFactory) {
+                appData.PersQueueMirrorReaderFactory->Initialize(
+                    Runtime->GetActorSystem(0),
+                    pqConfig.GetMirrorConfig().GetPQLibSettings()
+                );
+            }
+        }
 
         // WARNING: must be careful about modifying app data after actor system starts
 

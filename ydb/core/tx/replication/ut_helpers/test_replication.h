@@ -44,7 +44,8 @@ TReplicationTestInfo StartReplication(TTestEnv& env, int targetCount = 1, const 
     TMaybe<bool> initialScan = Nothing(), std::shared_ptr<std::atomic<ui32>> workerStarts = {}, TMaybe<ui32> sourcePartitions = Nothing(),
     TDuration commitInterval = TDuration::Seconds(10), bool twinDestinations = false);
 
-void AttachWorkers(TTestEnv& env, ui64 controllerId, std::initializer_list<TWorkerId> workers);
+void AttachWorkers(TTestEnv& env, ui64 controllerId, std::initializer_list<TWorkerId> workers,
+    bool rowIndexHeartbeats = true);
 
 ui32 ReadSchemaBarrierPhase(TTestEnv& env, ui64 controllerId, const TWorkerId& worker);
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "replication.h"
+#include "schema_sync.h"
 
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 
@@ -103,7 +104,12 @@ struct TControllerSchema: NIceDb::Schema {
         };
         struct IndexBuild: Column<20, NScheme::NTypeIds::String> {};
         struct SrcIsImpl: Column<21, NScheme::NTypeIds::Bool> {};
+        // Set while a schema-sync round has to decide on this worker error.
+        struct HeldError: Column<22, NScheme::NTypeIds::Utf8> {};
+        // A schema-sync round saw the source changefeed finish its initial scan.
+        struct InitialSyncDone: Column<25, NScheme::NTypeIds::Bool> {};
         struct NotReplicatedIndexes: Column<26, NScheme::NTypeIds::Utf8> {};
+        struct DstAlterBuildIndex: Column<27, NScheme::NTypeIds::Utf8> {}; // sync index DstAlterTxId was saved for
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<
@@ -128,7 +134,10 @@ struct TControllerSchema: NIceDb::Schema {
             PendingDstPathLocalId,
             IndexBuild,
             SrcIsImpl,
-            NotReplicatedIndexes
+            HeldError,
+            InitialSyncDone,
+            NotReplicatedIndexes,
+            DstAlterBuildIndex
         >;
     };
 
@@ -213,6 +222,61 @@ struct TControllerSchema: NIceDb::Schema {
         using TColumns = TableColumns<ReplicationId, TargetId, WorkerId>;
     };
 
+    struct SchemaObjects: Table<12> {
+        struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
+        struct Id: Column<2, NScheme::NTypeIds::Uint64> {};
+        struct SrcPath: Column<3, NScheme::NTypeIds::Utf8> {};
+        struct DstPath: Column<4, NScheme::NTypeIds::Utf8> {};
+        struct SrcIdentity: Column<5, NScheme::NTypeIds::String> {};
+        struct State: Column<6, NScheme::NTypeIds::Uint8> { using Type = ESchemaObjectState; };
+        struct TargetId: Column<7, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
+        struct MissingCount: Column<8, NScheme::NTypeIds::Uint32> { static constexpr ui32 Default = 0; };
+        struct Issue: Column<9, NScheme::NTypeIds::Utf8> {};
+        struct NotReplicatedIndexes: Column<10, NScheme::NTypeIds::Utf8> { // index names joined by '/'
+            using Type = TVector<TNotReplicatedObject>;
+            static TString Encode(const Type& entries);
+            static Type Decode(TStringBuf data); // reasons are left empty
+        };
+        struct Kind: Column<11, NScheme::NTypeIds::Uint8> {
+            using Type = TReplication::ETargetKind;
+            static constexpr Type Default = TReplication::ETargetKind::Table;
+        };
+        struct PartitionCount: Column<12, NScheme::NTypeIds::Uint32> { static constexpr ui32 Default = 0; };
+        struct RetryAfter: Column<13, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // wall clock, us
+        struct RetryDelay: Column<14, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // us
+        struct NotReplicatedReasons: Column<15, NScheme::NTypeIds::Utf8> { // joined by '\n', aligned with the names
+            using Type = TVector<TNotReplicatedObject>;
+            static TString Encode(const Type& entries);
+            static Type Decode(TStringBuf data); // names are left empty
+        };
+        struct RemovalRetryAfter: Column<16, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // wall clock, us
+        struct RemovalRetryDelay: Column<17, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // us
+        struct RemovalAttemptDelayed: Column<18, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
+
+        using TKey = TableKey<ReplicationId, Id>;
+        using TColumns = TableColumns<ReplicationId, Id, SrcPath, DstPath, SrcIdentity, State, TargetId, MissingCount, Issue,
+            NotReplicatedIndexes, Kind, PartitionCount, RetryAfter, RetryDelay, RemovalRetryAfter, RemovalRetryDelay,
+            RemovalAttemptDelayed, NotReplicatedReasons>;
+    };
+
+    struct SchemaSync: Table<13> {
+        struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
+        struct Version: Column<2, NScheme::NTypeIds::Uint64> {}; // absent = unknown
+        struct LastRoundTime: Column<3, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
+        struct LastWalkTime: Column<4, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
+        struct InitialRoundDone: Column<5, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
+        struct RoundIssue: Column<6, NScheme::NTypeIds::Utf8> {};
+        struct NextObjectId: Column<7, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 1; };
+        struct SourceDatabaseIdentity: Column<8, NScheme::NTypeIds::Utf8> {}; // absent = not seen yet
+        struct SourceRootIdentities: Column<9, NScheme::NTypeIds::Utf8> {}; // "<root>=<identity>" lines; absent = none
+        struct NotReplicated: Column<10, NScheme::NTypeIds::String> {}; // the last walk's, a serialized TSchemaSyncState
+        struct NotReplicatedCount: Column<11, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; }; // size of NotReplicated, kept for rollback
+
+        using TKey = TableKey<ReplicationId>;
+        using TColumns = TableColumns<ReplicationId, Version, LastRoundTime, LastWalkTime, InitialRoundDone, RoundIssue, NextObjectId,
+            SourceDatabaseIdentity, SourceRootIdentities, NotReplicated, NotReplicatedCount>;
+    };
+
     struct ChecksumResults: Table<14> {
         struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
         struct TargetId: Column<2, NScheme::NTypeIds::Uint64> {};
@@ -237,9 +301,47 @@ struct TControllerSchema: NIceDb::Schema {
         IndexBuildWorkers,
         ProcessedSourceOffsets,
         CompletedSplitMergeWorkers,
+        SchemaObjects,
+        SchemaSync,
         ChecksumResults
     >;
 
 }; // TControllerSchema
+
+// Fills the reasons of the decoded names from the aligned reasons column; an older row has none.
+TVector<TNotReplicatedObject> MergeNotReplicatedReasons(
+    TVector<TNotReplicatedObject> names, const TVector<TNotReplicatedObject>& reasons);
+
+}
+
+namespace NKikimr::NIceDb {
+
+template <typename TColumn>
+struct TConvertValue<TColumn, TRawTypeValue, TVector<NReplication::NController::TNotReplicatedObject>> {
+    TString Storage;
+    TTypeValue Value;
+
+    TConvertValue(const TVector<NReplication::NController::TNotReplicatedObject>& entries)
+        : Storage(TColumn::Encode(entries))
+        , Value(Storage, TColumn::ColumnType)
+    {}
+
+    operator const TRawTypeValue&() const {
+        return Value;
+    }
+};
+
+template <typename TColumn>
+struct TConvertValue<TColumn, TVector<NReplication::NController::TNotReplicatedObject>, TRawTypeValue> {
+    TVector<NReplication::NController::TNotReplicatedObject> Value;
+
+    TConvertValue(const TRawTypeValue& value)
+        : Value(TColumn::Decode(TStringBuf(static_cast<const char*>(value.Data()), value.Size())))
+    {}
+
+    operator const TVector<NReplication::NController::TNotReplicatedObject>&() const {
+        return Value;
+    }
+};
 
 }

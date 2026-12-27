@@ -271,6 +271,17 @@ class TController::TTxIndexBuild: public TTxBase {
             return barrier && barrier->IsInProgress() && !barrier->IsDestinationSchemaReady();
         };
 
+        // Without a GLOBAL replication nothing commits the write txs of a join left by an older controller.
+        const bool hasGlobal = AnyOf(Self->Replications, [](const auto& item) {
+            return item.second->GetConfig().GetConsistencySettings().HasGlobal();
+        });
+        const auto dropAbandonedJoin = [&](const auto& build) {
+            if (build.GetPhase() == TBuild::JOINING && !hasGlobal) {
+                Self->GlobalWriteTxs.DropIndexJoin(TRowVersion::FromProto(build.GetJoinVersion()), Self->CommittingTxId);
+                Self->SaveGlobalWriteTxs(db);
+            }
+        };
+
         for (auto& [key, build] : Self->IndexBuilds) {
             auto replication = Self->Find(key.first);
             auto* target = replication ? replication->FindTarget(key.second) : nullptr;
@@ -285,6 +296,7 @@ class TController::TTxIndexBuild: public TTxBase {
             if (unfinished && finishing && !isBaseTableAlterPending(*replication, *target)) {
                 // Stop every writer before dropping its table. Persist this
                 // phase and its paused destination before starting cancellation.
+                dropAbandonedJoin(build);
                 build.SetPhase(TBuild::CANCELLING);
                 target->SetDstState(TReplication::EDstState::Paused);
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
@@ -293,7 +305,8 @@ class TController::TTxIndexBuild: public TTxBase {
                 Self->SaveIndexBuild(db, key, build);
             }
 
-            if (IsCancelledIndexBuild(build)) {
+            if (IsCancelledIndexBuild(build) || build.GetPhase() == TBuild::READY) {
+                // Nothing left to do: skip before scanning all worker progress below.
                 continue;
             }
 
@@ -338,6 +351,19 @@ class TController::TTxIndexBuild: public TTxBase {
             }
 
             if (!complete) {
+                continue;
+            }
+
+            if (!replication->GetConfig().GetConsistencySettings().HasGlobal()) {
+                // ROW: every partition is past its first heartbeat, so the scan is applied.
+                // JOINING here was left by a controller that predates ROW index builds.
+                if (build.GetPhase() == TBuild::FILLING || build.GetPhase() == TBuild::JOINING) {
+                    dropAbandonedJoin(build);
+                    build.ClearJoinVersion();
+                    build.ClearAssignments();
+                    build.SetPhase(TBuild::MAKING_READY);
+                    Self->SaveIndexBuild(db, key, build);
+                }
                 continue;
             }
 
@@ -522,6 +548,21 @@ class TController::TTxIndexReady: public TTxBase {
         indexes.push_back(name);
         Sort(indexes);
         Self->SaveNotReplicatedIndexes(db, Replication->GetId(), *base, indexes, ctx);
+        if (!IsSchemaSync(Replication->GetConfig())) {
+            return;
+        }
+
+        auto* object = Self->FindSchemaObject(*Replication, *base);
+        if (!object || AnyOf(object->NotReplicatedIndexes, [&](const auto& entry) { return entry.SrcPath == name; })) {
+            return;
+        }
+
+        auto entries = object->NotReplicatedIndexes;
+        entries.push_back({name, TString(IndexBuildCancelledReason)});
+        SortBy(entries, [](const auto& entry) { return entry.SrcPath; });
+        if (SetNotReplicatedIndexes(*object, entries)) {
+            PersistSchemaObject(db, Replication->GetId(), *object);
+        }
     }
 
 public:

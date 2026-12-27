@@ -55,7 +55,9 @@ struct Schema: NIceDb::Schema {
         NormalizersTableId,
         NormalizerEventsTableId,
         ColumnsV1TableId,
-        ColumnsV2TableId
+        ColumnsV2TableId,
+        PortionsByLastKeyTableId,
+        EssentialStatsTableId
     };
 
     enum class ETierTables: ui32 {
@@ -91,6 +93,10 @@ struct Schema: NIceDb::Schema {
         LastCleanupSnapshotStep = 23,
         LastCleanupSnapshotTxId = 24,
         SubDomainSmallBlobsQuotaExceeded = 25,
+        LastCommittedNoTxStep = 26,
+        LastCommittedNoTxId = 27,
+        LastInternalCommitStep = 28,
+        LastInternalCommitTxId = 29,
     };
 
     enum class EInsertTableIds: ui8 {
@@ -785,12 +791,23 @@ struct Schema: NIceDb::Schema {
         using TColumns = TableColumns<PathId, PortionId, Metadata, BlobIds>;
     };
 
+    struct EssentialStats: Table<EssentialStatsTableId> {
+        struct PathId: Column<1, NScheme::NTypeIds::Uint64> {};
+
+        struct StorageId: Column<2, NScheme::NTypeIds::String> {};
+
+        struct Stats: Column<3, NScheme::NTypeIds::String> {};   // NKikimrTxColumnShard.TEssentialStats
+
+        using TKey = TableKey<PathId, StorageId>;
+        using TColumns = TableColumns<PathId, StorageId, Stats>;
+    };
+
     using TTables = SchemaTables<Value, TxInfo, SchemaPresetInfo, SchemaPresetVersionInfo, TtlSettingsPresetInfo, TtlSettingsPresetVersionInfo,
         TableInfo, TableVersionInfo, LongTxWrites, BlobsToKeep, BlobsToDelete, BlobsToDeleteWT, InsertTable, IndexGranules, IndexColumns,
         IndexCounters, SmallBlobs, OneToOneEvictedBlobs, Operations, TierBlobsDraft, TierBlobsToDelete, TierBlobsToDeleteWT, IndexIndexes,
         SharedBlobIds, BorrowedBlobIds, SourceSessions, DestinationSessions, OperationTxIds, IndexPortions, BackgroundSessions, ShardingInfo,
         Normalizers, NormalizerEvents, InFlightSnapshots, TxDependencies, TxStates, TxEvents, IndexColumnsV1, IndexColumnsV2, TableInfoV1,
-        CutHistoryRequests>;
+        CutHistoryRequests, EssentialStats>;
 
     //
 
@@ -888,6 +905,16 @@ struct Schema: NIceDb::Schema {
 
     static void SaveSpecialValue(NIceDb::TNiceDb& db, EValueIds key, ui64 value) {
         db.Table<Value>().Key((ui32)key).Update(NIceDb::TUpdate<Value::Digit>(value));
+    }
+
+    static void SaveMaxCommittedNoTxSnapshot(NIceDb::TNiceDb& db, const NOlap::TSnapshot& snapshot) {
+        SaveSpecialValue(db, EValueIds::LastCommittedNoTxStep, snapshot.GetPlanStep());
+        SaveSpecialValue(db, EValueIds::LastCommittedNoTxId, snapshot.GetTxId());
+    }
+
+    static void SaveMaxInternalCommitSnapshot(NIceDb::TNiceDb& db, const NOlap::TSnapshot& snapshot) {
+        SaveSpecialValue(db, EValueIds::LastInternalCommitStep, snapshot.GetPlanStep());
+        SaveSpecialValue(db, EValueIds::LastInternalCommitTxId, snapshot.GetTxId());
     }
 
     template <class TMessage>

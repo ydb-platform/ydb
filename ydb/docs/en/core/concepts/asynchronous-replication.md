@@ -6,9 +6,19 @@ This lets an application read from a separate copy or migrate data to another da
 
 ## Which data is replicated {#scope}
 
-The set of source objects is fixed when replication is created. You can select individual [row-oriented tables](datamodel/table.md#row-oriented-tables) or a directory. Selecting a directory includes the row-oriented tables that already exist in it and its subdirectories. A table created there later does not join the set automatically. Separate [replication requirements](../database-management/async-replication/principles.md#restrictions) apply to [user topics](datamodel/topic.md).
+The set of source objects is fixed when the replication instance is created.
 
-Each selected table has a corresponding replica table at the destination. While replication is active, the set of columns in a source table cannot change. Changes to object permissions and ownership do not propagate automatically.
+| Object | What is replicated |
+| --- | --- |
+| [Row-oriented table](datamodel/table.md#row-oriented-tables) | The rows and subsequent changes to them. Each source table has a corresponding replica table at the destination. |
+| Indexes on a row-oriented table | Supported types include synchronous secondary indexes (including unique indexes), asynchronous secondary indexes, vector, full-text, and JSON indexes, and local Bloom filters on a primary key prefix. When transferring data through S3, transfer vector, full-text, and JSON indexes together with their index data. |
+| [Directory](datamodel/dir.md) | Selecting a directory includes the row-oriented tables already present in it and its subdirectories when the replication instance is created. Tables added later are not included automatically. |
+| [User topic](datamodel/topic.md) | Supported with [row-level consistency](#consistency-levels) (`ROW`). If replication creates the destination topic, all source partitions must be active, have consecutive IDs starting at zero, and have no parent or child partitions. |
+| [Changefeed (CDC)](cdc.md) | A changefeed cannot be selected as an independent source. Changefeed definitions are not created automatically with the destination table. Restoring the definitions from a backup does not copy messages from the source changefeeds. |
+| Column-oriented tables and their stores, empty directories | Row-oriented table replication does not include these objects. Plan their migration separately. |
+| Coordination nodes, secrets, views, external data sources and external tables, transfers, streaming queries, backup collections, resource pools and their classifiers | Row-oriented table replication does not include these objects either. Plan their migration separately. |
+
+Replicas are read-only while replication is running. You cannot change the set of columns in a source table. Changes to the schema, permissions, and ownership after replication starts do not propagate automatically. See [replication restrictions](../database-management/async-replication/principles.md#restrictions) and [migration prerequisites](../recipes/async-replication/migration.md#prepare).
 
 ## How data reaches the destination {#initial-sync}
 

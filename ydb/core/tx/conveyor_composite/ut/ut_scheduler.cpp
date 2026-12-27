@@ -433,6 +433,47 @@ namespace NKikimr::NConveyorComposite {
             });
         }
 
+        Y_UNIT_TEST(ManagedCandidateSurvivesGrowthMigrationAndReregistration) {
+            TManagerFixture fixture;
+            TAtomicCounter executed;
+            const auto scan = ESpecialTaskCategory::Scan;
+            const auto identity = MakeIdentity(1);
+            auto first = MakeSchedulerQuery(identity, TDuration::Seconds(1), 0);
+            auto replacement = MakeSchedulerQuery(identity, TDuration::Seconds(2), 0);
+            auto config = BuildConfig({1}, {{{scan, 1}}});
+            config.MutableWorkerPools(0)->SetSchedulingMode(NConfig::TProtoWorkerPool::Schedulable);
+            fixture.Run(config, [&](TTasksManager& manager) {
+                auto& category = manager.MutableCategoryVerified(scan);
+                auto& pool = manager.MutableWorkersPool(NConfig::GetDefaultWorkersPoolTemplates().size());
+                const auto check = [&](ui64 delay) {
+                    TDrainContext context{.Now = TMonotonic::Now()};
+                    UNIT_ASSERT(!pool.DrainTasks(context));
+                    UNIT_ASSERT_VALUES_EQUAL(context.RetryQueries.size(), delay ? 1 : 0);
+                    if (delay) {
+                        UNIT_ASSERT_VALUES_EQUAL(context.RetryQueries.front()->GetWakeUpDeadline().value(),
+                            context.Now + TDuration::Seconds(delay));
+                    }
+                };
+                for (ui64 id = 0; id < 256; ++id) {
+                    manager.RegisterProcess(scan, "shared", id + 1, TCPULimitsConfig(1), MakeIdentity(id));
+                    if (id < 2) {
+                        category.RegisterTask(id + 1, std::make_shared<TCounterTask>(executed));
+                    }
+                }
+                manager.MovePendingQueryToService(MakeIdentity(0));
+                check(0);
+                UNIT_ASSERT(manager.SetQuery(identity, first.Query));
+                check(1);
+                manager.UnregisterProcess(scan, 2);
+                UNIT_ASSERT(manager.TryReleaseQuery(identity));
+                manager.RegisterProcess(scan, "shared", 257, TCPULimitsConfig(1), identity);
+                category.RegisterTask(257, std::make_shared<TCounterTask>(executed));
+                check(0);
+                UNIT_ASSERT(manager.SetQuery(identity, replacement.Query));
+                check(2);
+            });
+        }
+
         Y_UNIT_TEST_TWIN(ActiveQueryUsesMinimumAcrossCategories, BlockInsert) {
             TManagerFixture fixture;
             TAtomicCounter executed;

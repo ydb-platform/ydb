@@ -78,7 +78,7 @@ bool TTasksManager::RegisterProcess(const ESpecialTaskCategory category, const T
     const bool isNewIdentity = QueryRegistry.RegisterProcess(identity);
     auto& processCategory = MutableCategoryVerified(category);
     auto scope = processCategory.UpsertScope(scopeId, cpuLimits);
-    processCategory.RegisterProcess(internalProcessId, std::move(scope), identity);
+    processCategory.RegisterProcess(internalProcessId, std::move(scope), identity, &QueryRegistry.GetEntryVerified(identity));
     QueryRegistry.PrepareWorkCapacity(identity, CalculateParallelUpperBound(identity));
     ApplyPreparedQueryCapacity(identity);
     return isNewIdentity;

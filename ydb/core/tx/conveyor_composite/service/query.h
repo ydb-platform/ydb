@@ -124,11 +124,15 @@ namespace NKikimr::NConveyorComposite {
         TTryStartResult TryStart(TMonotonic now);
         void PrepareForRemoval();
 
-        bool IsReady() const;
+        bool IsReady() const {
+            return WorkFactory != nullptr;
+        }
         bool HasWorksCapacity() const;
         bool IsWaitRelease() const;
         bool IsReadyToRelease() const;
-        const std::optional<TMonotonic>& GetWakeUpDeadline() const;
+        const std::optional<TMonotonic>& GetWakeUpDeadline() const {
+            return Deadline.Value;
+        }
     };
 
     class TQueryRegistry: private TNonCopyable {
@@ -138,6 +142,8 @@ namespace NKikimr::NConveyorComposite {
         THashSet<TSchedulerQueryIdentity> PendingShrink;
 
     public:
+        using TEntry = decltype(Queries)::value_type;
+
         TQueryRegistry();
 
         bool RegisterProcess(const TSchedulerQueryIdentity& identity);
@@ -154,6 +160,7 @@ namespace NKikimr::NConveyorComposite {
 
         void ApplyPendingCapacity();
         TMonotonic GetAverageWakeUpDeadline(TMonotonic now) const;
+        TEntry& GetEntryVerified(const TSchedulerQueryIdentity& identity);
         TSchedulerQueryState& GetStateVerified(const TSchedulerQueryIdentity& identity);
         const TSchedulerQueryState& GetStateVerified(const TSchedulerQueryIdentity& identity) const;
     };

@@ -226,40 +226,34 @@ std::vector<TWorkersPool::TQueryCandidate> TWorkersPool::BuildQueryCandidates(TD
     }
     if (managedCategories.empty()) {
         if (serviceUsage) {
-            candidates.push_back({kServiceQueryIdentity, context.Now, *serviceUsage});
+            candidates.push_back({&QueryRegistry->GetEntryVerified(kServiceQueryIdentity), context.Now, *serviceUsage});
         }
         return candidates;
     }
 
-    const auto& queries = *QueryRegistry;
     // All pools in this drain use the same deadline snapshot, taken before the first managed attempt.
     if (!context.AverageWakeUpDeadline) {
-        context.AverageWakeUpDeadline = queries.GetAverageWakeUpDeadline(context.Now);
+        context.AverageWakeUpDeadline = QueryRegistry->GetAverageWakeUpDeadline(context.Now);
+    }
+    if (managedCategories.size() == 1) {
+        candidates.reserve(managedCategories.front()->GetActiveQueries().size() + serviceUsage.has_value());
     }
     if (serviceUsage) {
-        candidates.push_back({kServiceQueryIdentity, *context.AverageWakeUpDeadline, *serviceUsage});
+        candidates.push_back({&QueryRegistry->GetEntryVerified(kServiceQueryIdentity), *context.AverageWakeUpDeadline, *serviceUsage});
     }
     THashMap<TSchedulerQueryIdentity, size_t> candidateIndexes;
     for (const auto* category : managedCategories) {
-        for (const auto& identity : category->GetActiveQueries()) {
-            const auto& state = queries.GetStateVerified(identity);
-            if (!state.IsReady()) {
-                continue;
-            }
-            const auto usage = category->GetMinProcessUsage(identity, 0, HeavyLimits);
-            if (!usage) {
-                continue;
-            }
+        category->ForEachManagedQuery(HeavyLimits, [&](TQueryRegistry::TEntry& entry, TDuration usage) {
             if (managedCategories.size() > 1) {
-                auto [it, inserted] = candidateIndexes.try_emplace(identity, candidates.size());
+                auto [it, inserted] = candidateIndexes.try_emplace(entry.first, candidates.size());
                 if (!inserted) {
                     auto& minimum = candidates[it->second].MinProcessUsage;
-                    minimum = std::min(minimum, *usage);
-                    continue;
+                    minimum = std::min(minimum, usage);
+                    return;
                 }
             }
-            candidates.push_back({identity, state.GetWakeUpDeadline().value_or(*context.AverageWakeUpDeadline), *usage});
-        }
+            candidates.push_back({&entry, entry.second.GetWakeUpDeadline().value_or(*context.AverageWakeUpDeadline), usage});
+        });
     }
     if (HeavyLimits.empty() && ActiveWorkersIdx.size() == 1 && !candidates.empty()) {
         std::iter_swap(candidates.begin(), std::min_element(candidates.begin(), candidates.end()));
@@ -321,11 +315,10 @@ bool TWorkersPool::DrainOnWorkers(const std::vector<ui64>& workerIdxs, std::vect
         if (i == 1 && HeavyLimits.empty() && workerIdxs.size() == 1) {
             std::sort(candidates.begin() + 1, candidates.end());
         }
-        const auto& identity = candidates[i].Identity;
         if (candidates[i].Throttled) {
             continue;
         }
-        auto& query = QueryRegistry->GetStateVerified(identity);
+        auto& [identity, query] = *candidates[i].Query;
         while (nextWorker < workerIdxs.size()) {
             const ui64 workerIdx = workerIdxs[nextWorker];
             // Until the first dispatch, the candidate snapshot is valid for unrestricted workers.

@@ -4,17 +4,20 @@
 
 namespace NKikimr::NConveyorComposite {
 
-TWeightedProcess::TProcessGroup& TWeightedProcess::GetRegisteredGroup(const TProcess& process) {
-    const auto& identity = process.GetSchedulerQueryIdentity();
-    Y_ENSURE(ProcessesByIdentity.contains(identity), "unknown process group for " << process.GetProcessId());
-    auto& group = ProcessesByIdentity[identity];
-    Y_ENSURE(group.Positions.contains(process.GetProcessId()), "unregistered process " << process.GetProcessId());
-    return group;
+TWeightedProcess::TProcessGroups::value_type& TWeightedProcess::GetRegisteredGroup(const TProcess& process) {
+    auto it = ProcessesByIdentity.find(process.GetSchedulerQueryIdentity());
+    Y_ENSURE(it != ProcessesByIdentity.end(), "unknown process group for " << process.GetProcessId());
+    Y_ENSURE(it->second.Positions.contains(process.GetProcessId()), "unregistered process " << process.GetProcessId());
+    return *it;
 }
 
-void TWeightedProcess::Register(const ui64 processId, const TSchedulerQueryIdentity& identity) {
-    Y_ENSURE(ProcessesByIdentity[identity].Positions.emplace(processId, std::nullopt).second,
+void TWeightedProcess::Register(const ui64 processId, const TSchedulerQueryIdentity& identity, TQueryRegistry::TEntry* query) {
+    auto& group = ProcessesByIdentity[identity];
+    Y_ENSURE(group.Positions.emplace(processId, std::nullopt).second,
         "process already registered: " << processId);
+    if (!identity.IsServiceQuery) {
+        group.Query = query;
+    }
 }
 
 void TWeightedProcess::Unregister(const TProcess& process) {
@@ -50,7 +53,8 @@ ui64 TWeightedProcess::MoveProcessesToService(const TSchedulerQueryIdentity& ide
 }
 
 void TWeightedProcess::Add(const std::shared_ptr<TProcess>& process) {
-    auto& group = GetRegisteredGroup(*process);
+    auto& entry = GetRegisteredGroup(*process);
+    auto& group = entry.second;
     auto& position = group.Positions[process->GetProcessId()];
     Y_ENSURE(!position, "process already queued: " << process->GetProcessId());
     const auto usage = process->GetWeightedUsage();
@@ -68,7 +72,7 @@ void TWeightedProcess::Add(const std::shared_ptr<TProcess>& process) {
         }
         if (!group.ActiveIndex) {
             group.ActiveIndex = ActiveQueries.size();
-            ActiveQueries.push_back(identity);
+            ActiveQueries.push_back(&entry);
         }
     }
 }
@@ -78,12 +82,10 @@ void TWeightedProcess::RemoveActiveQuery(const TSchedulerQueryIdentity& identity
         return;
     }
     const size_t index = *group.ActiveIndex;
-    Y_ENSURE(index < ActiveQueries.size() && ActiveQueries[index] == identity, "invalid active query index");
+    Y_ENSURE(index < ActiveQueries.size() && ActiveQueries[index]->first == identity, "invalid active query index");
     if (index != ActiveQueries.size() - 1) {
-        auto last = ProcessesByIdentity.find(ActiveQueries.back());
-        Y_ENSURE(last != ProcessesByIdentity.end(), "missing active query group");
-        ActiveQueries[index] = last->first;
-        last->second.ActiveIndex = index;
+        ActiveQueries[index] = ActiveQueries.back();
+        ActiveQueries[index]->second.ActiveIndex = index;
     }
     ActiveQueries.pop_back();
     group.ActiveIndex.reset();
@@ -96,7 +98,7 @@ void TWeightedProcess::Remove(const TProcess& process) {
     if (!process.GetTasksCount()) {
         return;
     }
-    auto& group = GetRegisteredGroup(process);
+    auto& group = GetRegisteredGroup(process).second;
     auto& position = group.Positions[process.GetProcessId()];
     const auto usage = process.GetWeightedUsage();
     auto it = ByUsage.find(usage);
@@ -111,7 +113,7 @@ void TWeightedProcess::Remove(const TProcess& process) {
     if (*position != bucket.size() - 1) {
         auto last = bucket.back().lock();
         Y_ENSURE(last, "expired process in usage bucket");
-        auto& other = GetRegisteredGroup(*last);
+        auto& other = GetRegisteredGroup(*last).second;
         auto node = other.Queued.extract(TQueueKey{usage, bucket.size() - 1});
         Y_ENSURE(!node.empty(), "missing queue entry for process " << last->GetProcessId());
         node.key().second = *position;
@@ -175,11 +177,11 @@ TProcessCategory::~TProcessCategory() {
 }
 
 void TProcessCategory::RegisterProcess(const ui64 internalProcessId, std::shared_ptr<TProcessScope>&& scope,
-    const TSchedulerQueryIdentity& schedulerQueryIdentity) {
+    const TSchedulerQueryIdentity& schedulerQueryIdentity, TQueryRegistry::TEntry* query) {
     scope->IncProcesses();
     YDB_LOG_VERIFY(Processes.emplace(internalProcessId,
         std::make_shared<TProcess>(internalProcessId, std::move(scope), WaitingTasksCount, schedulerQueryIdentity)).second);
-    Queue.Register(internalProcessId, schedulerQueryIdentity);
+    Queue.Register(internalProcessId, schedulerQueryIdentity, query);
 }
 
 TSchedulerQueryIdentity TProcessCategory::UnregisterProcess(const ui64 processId) {

@@ -92,14 +92,14 @@ private:
     bool AcceptsIdentity(const TSchedulerQueryIdentity& identity) const;
 
     struct TQueryCandidate {
-        TSchedulerQueryIdentity Identity;
+        TQueryRegistry::TEntry* Query;
         TMonotonic EffectiveDeadline;
         TDuration MinProcessUsage;
         bool Throttled = false;
 
         bool operator<(const TQueryCandidate& rhs) const {
-            return std::tie(EffectiveDeadline, MinProcessUsage, Identity.QueryId, Identity.IsServiceQuery)
-                < std::tie(rhs.EffectiveDeadline, rhs.MinProcessUsage, rhs.Identity.QueryId, rhs.Identity.IsServiceQuery);
+            return std::tie(EffectiveDeadline, MinProcessUsage, Query->first.QueryId, Query->first.IsServiceQuery)
+                < std::tie(rhs.EffectiveDeadline, rhs.MinProcessUsage, rhs.Query->first.QueryId, rhs.Query->first.IsServiceQuery);
         }
     };
     std::vector<TQueryCandidate> BuildQueryCandidates(TDrainContext& context) const;

@@ -2,6 +2,7 @@
 #include "common.h"
 #include "counters.h"
 #include "process.h"
+#include "query.h"
 #include "scope.h"
 #include "worker.h"
 
@@ -10,9 +11,11 @@
 #include <util/generic/hash_set.h>
 #include <util/generic/yexception.h>
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <utility>
 #include <vector>
 
@@ -26,18 +29,20 @@ private:
         THashMap<ui64, std::optional<size_t>> Positions;
         std::map<TQueueKey, std::weak_ptr<TProcess>> Queued;
         std::optional<size_t> ActiveIndex;
+        TQueryRegistry::TEntry* Query = nullptr;
     };
+    using TProcessGroups = THashMap<TSchedulerQueryIdentity, TProcessGroup>;
 
-    THashMap<TSchedulerQueryIdentity, TProcessGroup> ProcessesByIdentity;
+    TProcessGroups ProcessesByIdentity;
     std::map<TDuration, std::vector<std::weak_ptr<TProcess>>> ByUsage;
-    std::vector<TSchedulerQueryIdentity> ActiveQueries;
+    std::vector<TProcessGroups::value_type*> ActiveQueries;
     std::shared_ptr<const TProcessScope> CommonManagedScope;
 
-    TProcessGroup& GetRegisteredGroup(const TProcess& process);
+    TProcessGroups::value_type& GetRegisteredGroup(const TProcess& process);
     void RemoveActiveQuery(const TSchedulerQueryIdentity& identity, TProcessGroup& group);
 
 public:
-    void Register(ui64 processId, const TSchedulerQueryIdentity& identity);
+    void Register(ui64 processId, const TSchedulerQueryIdentity& identity, TQueryRegistry::TEntry* query = nullptr);
     void Unregister(const TProcess& process);
     ui64 MoveProcessesToService(const TSchedulerQueryIdentity& identity,
         THashMap<ui64, std::shared_ptr<TProcess>>& processes);
@@ -53,8 +58,26 @@ public:
         return !ActiveQueries.empty() && (!CommonManagedScope || CommonManagedScope->CheckToRun());
     }
 
-    const auto& GetActiveQueries() const {
-        return ActiveQueries;
+    auto GetActiveQueries() const {
+        return ActiveQueries | std::views::transform([](const auto* entry) { return entry->first; });
+    }
+
+    template <class TCallback>
+    void ForEachManagedQuery(const std::vector<NConfig::THeavyLimit>& heavyLimits, TCallback&& visit) const {
+        const bool common = CommonManagedScope && heavyLimits.empty();
+        const auto* commonUsage = ByUsage.size() == 1 ? &ByUsage.begin()->first : nullptr;
+        for (const auto* entry : ActiveQueries) {
+            const auto& [identity, group] = *entry;
+            Y_ENSURE(group.Query, "missing scheduler query");
+            if (!group.Query->second.IsReady()) {
+                continue;
+            }
+            if (common) {
+                std::invoke(visit, *group.Query, commonUsage ? *commonUsage : group.Queued.begin()->first.first);
+            } else if (const auto usage = GetMinUsage(identity, 0, heavyLimits)) {
+                std::invoke(visit, *group.Query, *usage);
+            }
+        }
     }
 
     TDuration GetMinUsage() const {
@@ -105,7 +128,7 @@ public:
     void PutTaskResult(TWorkerTaskResult&& result, THashSet<TString>& scopeIds);
 
     void RegisterProcess(const ui64 internalProcessId, std::shared_ptr<TProcessScope>&& scope,
-        const TSchedulerQueryIdentity& schedulerQueryIdentity);
+        const TSchedulerQueryIdentity& schedulerQueryIdentity, TQueryRegistry::TEntry* query = nullptr);
     TSchedulerQueryIdentity UnregisterProcess(ui64 processId);
     ui64 MoveProcessesToService(const TSchedulerQueryIdentity& identity);
 
@@ -118,8 +141,13 @@ public:
         return Queue.HasManagedTasks();
     }
 
-    const auto& GetActiveQueries() const {
+    auto GetActiveQueries() const {
         return Queue.GetActiveQueries();
+    }
+
+    template <class TCallback>
+    void ForEachManagedQuery(const std::vector<NConfig::THeavyLimit>& heavyLimits, TCallback&& visit) const {
+        Queue.ForEachManagedQuery(heavyLimits, visit);
     }
 
     bool HasTasks(const TSchedulerQueryIdentity& identity, ui64 workerIdx = 0,

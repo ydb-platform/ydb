@@ -268,10 +268,6 @@ namespace NKikimr::NConveyorComposite {
         return true;
     }
 
-    bool TSchedulerQueryState::IsReady() const {
-        return WorkFactory != nullptr;
-    }
-
     bool TSchedulerQueryState::HasWorksCapacity() const {
         return Works.GetCount(ESchedulableWorkStatus::STARTED) < CpuCount;
     }
@@ -282,10 +278,6 @@ namespace NKikimr::NConveyorComposite {
 
     bool TSchedulerQueryState::IsReadyToRelease() const {
         return IsReady() && Works.GetCount(ESchedulableWorkStatus::STARTED) == 0;
-    }
-
-    const std::optional<TMonotonic>& TSchedulerQueryState::GetWakeUpDeadline() const {
-        return Deadline.Value;
     }
 
     void TSchedulerQueryState::PrepareWorkCapacity(const ui64 cpuCount) {
@@ -427,10 +419,14 @@ namespace NKikimr::NConveyorComposite {
         return Deadlines.Count ? TMonotonic::FromValue(static_cast<ui64>(Deadlines.Sum / Deadlines.Count)) : now;
     }
 
-    TSchedulerQueryState& TQueryRegistry::GetStateVerified(const TSchedulerQueryIdentity& identity) {
+    TQueryRegistry::TEntry& TQueryRegistry::GetEntryVerified(const TSchedulerQueryIdentity& identity) {
         auto it = Queries.find(identity);
         Y_ENSURE(it != Queries.end(), "scheduler query is not registered");
-        return it->second;
+        return *it;
+    }
+
+    TSchedulerQueryState& TQueryRegistry::GetStateVerified(const TSchedulerQueryIdentity& identity) {
+        return GetEntryVerified(identity).second;
     }
 
     const TSchedulerQueryState& TQueryRegistry::GetStateVerified(const TSchedulerQueryIdentity& identity) const {

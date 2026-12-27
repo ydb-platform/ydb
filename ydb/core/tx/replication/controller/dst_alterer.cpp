@@ -64,6 +64,7 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
     }
 
     void DescribeCdcTable() {
+        Pending.clear();
         DescribeDst(CdcTableId);
         Become(&TThis::StateDescribeCdcTable);
     }
@@ -71,6 +72,7 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
     STATEFN(StateDescribeCdcTable) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleCdcTable);
+            hFunc(TEvDataShard::TEvGetTableStatsResult, HandleDeliveryStatus);
         default:
             return StateBase(ev);
         }
@@ -137,7 +139,7 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
 
         DeliveryProgress = false;
         Shards.clear();
-        Pending.clear();
+        Undrained.clear();
         for (const auto& partition : desc.GetTablePartitions()) {
             Shards.push_back(partition.GetDatashardId());
         }
@@ -152,11 +154,19 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
         while (!Shards.empty() && Pending.size() < MaxInflight) {
             const auto shard = Shards.back();
             Shards.pop_back();
+            if (Drained.contains(shard)) {
+                continue;
+            }
+
             Pending.insert(shard);
 
             auto request = MakeHolder<TEvDataShard::TEvGetTableStats>(CdcTableId.LocalPathId);
             CdcStreams.front().PathId.ToProto(request->Record.MutableCdcStreamPathId());
             Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), shard, false), 0, TxId);
+        }
+
+        if (Pending.empty() && Undrained.empty()) {
+            DescribeTopic(false);
         }
     }
 
@@ -174,28 +184,39 @@ class TDstAlterer: public TDstSchemeTxActor<TDstAlterer> {
             return;
         }
 
-        // A full pass over a large table may take several intervals.
-        if (std::exchange(DeliveryProgress, false)) {
-            return Schedule(RetryInterval, new TEvents::TEvWakeup(TxId));
+        // A missing shard may have split. Keep the cookie valid for late replies.
+        if (!Pending.empty() && !DeliveryProgress) {
+            return DescribeCdcTable();
         }
-        AllocateTxId();
+
+        DeliveryProgress = false;
+        Schedule(RetryInterval, new TEvents::TEvWakeup(TxId));
+        if (Pending.empty()) {
+            Shards.swap(Undrained);
+            RequestDeliveryStatus();
+        }
     }
 
     void HandleDeliveryStatus(TEvDataShard::TEvGetTableStatsResult::TPtr& ev) {
         const auto& result = ev->Get()->Record;
-        if (ev->Cookie != TxId || !Pending.erase(result.GetDatashardId())) {
+        if (ev->Cookie != TxId || !result.HasCdcStreamDrained()) {
+            return;
+        }
+
+        // A disabled stream stays drained, even if the reply arrives during a partition refresh.
+        const auto shard = result.GetDatashardId();
+        if (result.GetCdcStreamDrained()) {
+            Drained.insert(shard);
+        }
+        if (!Pending.erase(shard)) {
             return;
         }
 
         if (!result.GetCdcStreamDrained()) {
-            return Retry();
+            Undrained.push_back(shard);
         }
-
         DeliveryProgress = true;
         RequestDeliveryStatus();
-        if (Pending.empty()) {
-            DescribeTopic(false);
-        }
     }
 
     bool CheckCdcStreams(const NKikimrSchemeOp::TTableDescription& table, bool detached) const {
@@ -671,7 +692,9 @@ private:
     ECdcOperation CdcOperation = ECdcOperation::None;
     TPathId CdcTableId = DstPathId;
     TVector<ui64> Shards;
+    TVector<ui64> Undrained;
     THashSet<ui64> Pending;
+    THashSet<ui64> Drained;
     bool DeliveryProgress = false;
     ui64 DescribeCookie = 0;
     bool CheckingTopicOwnership = false;

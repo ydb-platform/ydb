@@ -145,9 +145,10 @@ class TLiveCdcMirror {
         }, "destination data and consumer offsets");
     }
 
-    static void SeedTable(TEnv<>& env, const char* path) {
-        Scheme(env, Sprintf("CREATE TABLE `%s` (key Uint32, value Uint32, PRIMARY KEY (key));", path));
-        Scheme(env, Sprintf("ALTER TABLE `%s` ADD CHANGEFEED feed WITH (FORMAT = 'JSON', MODE = 'UPDATES');", path));
+    static void SeedTable(TEnv<>& env, const char* path, const char* options = "") {
+        Scheme(env, Sprintf("CREATE TABLE `%s` (key Uint32, value Uint32, PRIMARY KEY (key))%s;", path, options));
+        Scheme(env, Sprintf("ALTER TABLE `%s` ADD CHANGEFEED feed WITH "
+            "(FORMAT = 'JSON', MODE = 'UPDATES', TOPIC_MIN_ACTIVE_PARTITIONS = 1);", path));
         Execute(env, Sprintf("UPSERT INTO `%s` (key, value) VALUES (1u, 10u);", path));
     }
 
@@ -300,8 +301,12 @@ public:
 
     static void SwitchoverWaitsForCdcDelivery() {
         TEnv<> env(CdcReplicationFlags(true), true, ERuntimeMode::Simulated);
-        SetupSource(env);
-        env.RunCall([&] { SeedTable(env, "/Root/replica"); });
+        RegisterReplicationService(env);
+        env.RunCall([&] {
+            constexpr auto options = " WITH (UNIFORM_PARTITIONS = 2)";
+            SeedTable(env, "/Root/source", options);
+            SeedTable(env, "/Root/replica", options);
+        });
 
         const auto stream = env.GetPathId(DestinationFeed);
         auto& runtime = env.GetRuntime();
@@ -309,11 +314,23 @@ public:
             return AnyOf(ev->Get()->Records, [&](const auto& record) { return record.PathId == stream; });
         });
         ui32 pending = 0;
-        auto observer = runtime.AddObserver<TEvDataShard::TEvGetTableStatsResult>([&](const auto& ev) {
+        ui32 drained = 0;
+        ui64 pendingShard = 0;
+        TBlockEvents<TEvDataShard::TEvGetTableStatsResult> delayed(runtime, [&](const auto& ev) {
             const auto& result = ev->Get()->Record;
-            if (result.HasCdcStreamDrained() && !result.GetCdcStreamDrained()) {
-                ++pending;
+            if (!result.HasCdcStreamDrained()) {
+                return false;
             }
+            if (!result.GetCdcStreamDrained()) {
+                pendingShard = result.GetDatashardId();
+                ++pending;
+                return false;
+            }
+            if (result.GetDatashardId() == pendingShard) {
+                return true;
+            }
+            ++drained;
+            return false;
         });
 
         env.RunCall([&] {
@@ -326,7 +343,11 @@ public:
         UNIT_ASSERT(!topic.GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom());
 
         blocked.Stop().Unblock();
+        // Return only the first confirmation after the controller has retried the slow shard.
+        WaitForReplication(env, [&] { return delayed.size() >= 2; }, "CDC delivery retry");
+        delayed.Unblock(1);
         WaitForMirror(env, DestinationTopic);
+        UNIT_ASSERT_VALUES_EQUAL(drained, 1);
         env.RunCall([&] { Execute(env, "UPSERT INTO `/Root/source` (key, value) VALUES (3u, 30u);"); });
         const auto records = ReadTopic(env, DestinationFeed, 3);
         UNIT_ASSERT_VALUES_EQUAL(records[1].Data, R"({"update":{"value":20},"key":[2]})");

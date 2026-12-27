@@ -2396,6 +2396,22 @@ FROM `{table_name}`"""
             DROP STREAMING QUERY `{query_name}`;
         """)
 
+    @staticmethod
+    def _pq_source_operators(kikimr: Kikimr, path: str) -> list[dict]:
+        def sources(plan):
+            if plan.get("Node Type") == "Source":
+                yield from plan.get("Operators", [])
+            for child in plan.get("Plans", []):
+                yield from sources(child)
+
+        result = kikimr.ydb_client.query(f"""SELECT Plan FROM `.sys/streaming_queries` WHERE Path = "{path}";""")
+        assert len(result) == 1
+        assert len(result[0].rows) == 1
+        plan = json.loads(result[0].rows[0]["Plan"])["Plan"]
+        operators = [op for op in sources(plan) if op.get("SourceType") == "pq"]
+        assert operators, plan
+        return operators
+
     @pytest.mark.parametrize("local_topics", [True, False])
     @pytest.mark.parametrize("kikimr", [{"enable_shared_reading_structured_json_parsing": True}], indirect=["kikimr"])
     def test_read_topic_shared_reading_structured_parsing(
@@ -2465,41 +2481,12 @@ FROM `{table_name}`"""
             expected_data
         )
 
-        def collect_plan_nodes(plan, nodeType):
-            if plan.get("Node Type", None) == nodeType:
-                yield plan
-            for sub_plan in plan.get("Plans", []):
-                yield from collect_plan_nodes(sub_plan, nodeType)
-
-        # verify pushdown in query1
-        pushdown_key = "Filter (shared reading)"
-        result_sets = kikimr.ydb_client.query(f"""SELECT Plan FROM `.sys/streaming_queries` WHERE Path = "{path1}";""")
-        assert len(result_sets) == 1
-        assert len(result_sets[0].rows) == 1
-
-        sources = 0
-        for source in collect_plan_nodes(json.loads(result_sets[0].rows[0]["Plan"])["Plan"], "Source"):
-            for operator in source.get("Operators", []):
-                if operator.get("SourceType", None) == "pq":
-                    assert pushdown_key in operator
-                    filter = operator[pushdown_key]
-                    assert "`bar`" in filter
-                    assert "`bat`" in filter
-                    sources += 1
-        assert sources > 0
-
-        # verify no pushdown in query2
-        result_sets = kikimr.ydb_client.query(f"""SELECT Plan FROM `.sys/streaming_queries` WHERE Path = "{path2}";""")
-        assert len(result_sets) == 1
-        assert len(result_sets[0].rows) == 1
-
-        sources = 0
-        for source in collect_plan_nodes(json.loads(result_sets[0].rows[0]["Plan"])["Plan"], "Source"):
-            for operator in source.get("Operators", []):
-                if operator.get("SourceType", None) == "pq":
-                    assert pushdown_key not in operator
-                    sources += 1
-        assert sources > 0
+        for operator in self._pq_source_operators(kikimr, path1):
+            pushed = operator["Filter (shared reading)"]
+            assert "`bar`" in pushed
+            assert "`bat`" in pushed
+        for operator in self._pq_source_operators(kikimr, path2):
+            assert "Filter (shared reading)" not in operator
 
         sql = R'''DROP STREAMING QUERY `{query_name}`;'''
         kikimr.ydb_client.query(sql.format(query_name=query_name1))

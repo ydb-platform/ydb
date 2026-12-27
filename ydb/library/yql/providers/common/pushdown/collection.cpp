@@ -660,6 +660,9 @@ private:
     }
 
     bool JsonExistsCanBePushed(const TCoJsonExists& jsonExists) {
+        if (Settings.IsEnabled(EFlag::JsonPassthrough)) {
+            return CheckExpressionNodeForPushdown(jsonExists);
+        }
         if (!Settings.IsEnabled(EFlag::JsonExistsOperator)) {
             return false;
         }

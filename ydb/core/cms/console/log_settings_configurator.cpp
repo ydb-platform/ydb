@@ -48,14 +48,6 @@ public:
     void ApplyComponentSettings(const TVector<NLog::TComponentSettings> &settings,
                                 const TActorContext &ctx);
 
-    static NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
-    GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& sink,
-        const NKikimrConfig::TLogConfig_TSink* defaultSink);
-
-    std::shared_ptr<NActors::NStructuredLog::ILogSink> CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink,
-        const NKikimrConfig::TLogConfig_TSink* defaultSink);
-    void ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, const TActorContext &ctx);
-
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
             HFunc(TEvConsole::TEvConfigNotificationRequest, Handle);
@@ -155,8 +147,6 @@ void TLogSettingsConfigurator::ApplyLogConfig(const NKikimrConfig::TLogConfig &c
 
     // TODO: support update for AllowDrop, Format, ClusterName, UseLocalTimestamps.
     // Options should either become atomic or update should be done via log service.
-
-    ApplyLogSinkSettings(config, ctx);
 }
 
 TVector<NLog::TComponentSettings>
@@ -224,126 +214,6 @@ void TLogSettingsConfigurator::ApplyComponentSettings(const TVector<NLog::TCompo
             YDB_LOG_CTX(ctx, prio, "TLogSettingsConfigurator",
                 {"message", msg});
         }
-    }
-}
-
-NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings
-TLogSettingsConfigurator::GetBaseOtelSettings(const NKikimrConfig::TLogConfig_TSink& sink,
-    const NKikimrConfig::TLogConfig_TSink* defaultSink) {
-
-    NKikimrConfig::TLogConfig_TSink effective;
-    if (defaultSink != nullptr) {
-        effective.CopyFrom(*defaultSink);
-    }
-    effective.MergeFrom(sink);
-
-    NActors::NStructuredLog::TBaseOtelLogSink::TOtelSettings settings;
-    settings.CollectorUri = effective.GetCollectorUri();
-    settings.ScopeName = effective.GetScopeName();
-    settings.RpcTimeout = TDuration::MilliSeconds(effective.GetRpcTimeout());
-    settings.MaxFlushBatchSize = effective.GetMaxBatchSize();
-    settings.AutoFlushBatchSize = effective.GetFlushBatchSize();
-    settings.AutoFlushInterval = TDuration::MilliSeconds(effective.GetFlushBatchTimeout());
-    settings.MaxActiveRequests = effective.GetMaxActiveWrites();
-    settings.MaxQueuedMessages = effective.GetMaxQueueSize();
-    settings.FirstRetryBackoff = TDuration::MilliSeconds(effective.GetFirstRetryTimeout());
-    settings.LastRetryBackoff = TDuration::MilliSeconds(effective.GetMaxRetryTimeout());
-    settings.MaxRetryCount = effective.GetMaxWriteAttempts();
-
-    return settings;
-}
-
-std::shared_ptr<NActors::NStructuredLog::ILogSink> TLogSettingsConfigurator::CreateLogSink(const NKikimrConfig::TLogConfig_TSink& sink,
-    const NKikimrConfig::TLogConfig_TSink* defaultSink) {
-
-    auto eventSource = sink.GetSource();
-
-    TString destination;
-    if (sink.HasDestination()) {
-        destination = sink.GetDestination();
-    } else if (defaultSink != nullptr && defaultSink->HasDestination()) {
-        destination = defaultSink->GetDestination();
-    }
-
-#define TRY_CREATE_SINK(Class, GetSettings) if (eventSource == Class :: GetSinkSourceName()    \
-             && destination == Class :: GetSinkDestinationName()) {                            \
-        auto settings = GetSettings(sink, defaultSink);                                        \
-        return std::make_shared<Class>(settings);                                              \
-    }
-
-    // Common logs to otel
-    TRY_CREATE_SINK(NActors::NStructuredLog::TFullOtelLogSink, GetBaseOtelSettings);
-
-#undef TRY_CREATE_SINK
-    return nullptr;
-}
-
-void TLogSettingsConfigurator::ApplyLogSinkSettings(const NKikimrConfig::TLogConfig &config, const TActorContext &ctx) {
-    auto* logSettings = static_cast<NLog::TSettings*>(ctx.LoggerSettings());
-
-    NActors::NLog::TSettings::TLogSinkMap oldSinks, newSinks;
-
-    auto oldSinksPtr = logSettings->Sinks.atomic_load();
-    if (oldSinksPtr) {
-        oldSinks = *oldSinksPtr;
-    }
-
-    const NKikimrConfig::TLogConfig_TSink* defaultSinkPtr{nullptr};
-    TString defaultSinkConfig;
-    for(const auto& sink: config.GetSink()) {
-        if (sink.GetSource() == DefaultSinkName) {
-            defaultSinkConfig = sink.ShortDebugString();
-            YDB_LOG_INFO("LogSinksConfig: Found default sink settings",
-                {"sinkConfig", defaultSinkConfig});
-            defaultSinkPtr = & sink;
-            break;
-        }
-    }
-
-    std::set<TString> keys;
-    for(const auto& sink: config.GetSink()) {
-        if (&sink == defaultSinkPtr) {
-            continue;
-        }
-
-        auto sinkConfig = sink.ShortDebugString();
-        YDB_LOG_CREATE_CONTEXT({"sinkConfig", sinkConfig});
-
-        if (!sink.HasSource()) {
-            YDB_LOG_ERROR("LogSinksConfig: Source is not specified");
-            continue;
-        }
-
-        TStringBuilder key;
-        key << sinkConfig << " defaults: " << defaultSinkConfig;
-
-        if (keys.contains(key)) {
-            YDB_LOG_ERROR("LogSinksConfig: Configuration has duplicate sinks");
-            continue;
-        }
-        keys.insert(key);
-
-        auto it = oldSinks.find(key);
-        if (it != end(oldSinks)) {
-            YDB_LOG_INFO("LogSinksConfig: Don't reconfigure sink");
-
-            newSinks[key] = it->second;
-            oldSinks.erase(it);
-        } else {
-            auto sinkPtr = CreateLogSink(sink, defaultSinkPtr);
-            if (sinkPtr != nullptr) {
-                YDB_LOG_INFO("LogSinksConfig: Create sink");
-
-                newSinks[key] = sinkPtr;
-            } else {
-                YDB_LOG_ERROR("LogSinksConfig: Can't create sink");
-            }
-        }
-    }
-
-    logSettings->Sinks.atomic_store(MakeTrueAtomicShared<NLog::TSettings::TLogSinkMap>(std::move(newSinks)));
-    for(auto& oldSink: oldSinks) {
-        oldSink.second->Stop();
     }
 }
 

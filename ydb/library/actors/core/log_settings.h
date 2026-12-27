@@ -204,6 +204,8 @@ namespace NActors {
             // and from the backend; call ILogSink::Stop() from the code that owns the sink lifetime.
             TLogSinkMapSPtr Sinks;
 
+            void StopSinks();
+
             ~TSettings();
 
         private:

@@ -6,6 +6,8 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/protobuf/util
+    contrib/libs/googleapis-common-protos
     contrib/proto/opentelemetry
     library/cpp/svnversion
     util/charset

@@ -1,4 +1,5 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
+#include <ydb/core/blobstorage/vdisk/scrub/restore_corrupted_blob_actor.h>
 
 #include <util/random/random.h>
 
@@ -116,15 +117,8 @@ struct TCheckIntegrityEnvBlock42 : public TCheckIntegrityEnvBase {
         const TActorId actorId = Info->GetActorId(TVDiskIdShort(vdiskId));
         Env.CompactVDisk(actorId); // move the part from memory to the disk
 
-        TIntrusivePtr<TPDiskMockState> state;
-        for (const auto& [pdiskId, ptr] : Env.PDiskMockStates) {
-            if (std::get<0>(pdiskId) == actorId.NodeId()) {
-                UNIT_ASSERT(!state);
-                state = ptr;
-            }
-        }
-        UNIT_ASSERT(state);
-
+        const auto [nodeId, pdiskId, vslotId] = DecomposeVDiskServiceId(actorId);
+        const auto& state = Env.PDiskMockStates.at({nodeId, pdiskId});
         ui32 corruptedParts = 0;
         const auto layout = Env.SyncQuery<TEvBlobStorage::TEvCaptureVDiskLayoutResult,
             TEvBlobStorage::TEvCaptureVDiskLayout>(actorId);
@@ -540,6 +534,49 @@ Y_UNIT_TEST_SUITE(CheckIntegrityBlock42) {
         auto result = check.Request();
         UNIT_ASSERT_VALUES_EQUAL_C(result->Status, NKikimrProto::OK, result->ErrorReason);
         UNIT_ASSERT_C(result->PlacementStatus == TEvBlobStorage::TEvCheckIntegrityResult::PS_BLOB_IS_RECOVERABLE, result->ToString());
+    }
+
+    PARITY_BLOCK_TEST(PlacementBlobIsRecoverableRestoredPartNotWritten) {
+        TCheckIntegrityEnvBlock42 check(erasure, true);
+
+        check.PutCorruptedPart(check.VDisks[0], 1);
+        for (ui32 i = 1; i < erasure.TotalPartCount(); ++i) {
+            check.Env.PutBlob(check.VDisks[i], TLogoBlobID(check.Id, i + 1), check.Parts[i]);
+        }
+
+        // the restored part doesn't get to the disk, like on an overloaded VDisk that postpones writes and then fails them
+        bool dropRewrites = true;
+        ui32 droppedRewrites = 0;
+        ui32 passedRewrites = 0;
+        bool reportedToScrub = false;
+        check.Env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvVPut && ev->Get<TEvBlobStorage::TEvVPut>()->RewriteBlob) {
+                ++(dropRewrites ? droppedRewrites : passedRewrites);
+                return !dropRewrites;
+            }
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvNonrestoredCorruptedBlobNotify) {
+                for (const auto& item : ev->Get<TEvNonrestoredCorruptedBlobNotify>()->Items) {
+                    reportedToScrub |= item.BlobId == check.Id;
+                }
+            }
+            return true;
+        };
+
+        auto result = check.Request();
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Status, NKikimrProto::OK, result->ErrorReason);
+        UNIT_ASSERT_C(result->PlacementStatus == TEvBlobStorage::TEvCheckIntegrityResult::PS_BLOB_IS_RECOVERABLE, result->ToString());
+        UNIT_ASSERT(droppedRewrites);
+        UNIT_ASSERT(reportedToScrub);
+
+        // the first attempt of the scrub actor fails the same way, and the next one restores the part without any reads
+        check.Env.Sim(TDuration::Minutes(1));
+        dropRewrites = false;
+        check.Env.Sim(TDuration::Minutes(4));
+        UNIT_ASSERT(passedRewrites);
+
+        result = check.Request();
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Status, NKikimrProto::OK, result->ErrorReason);
+        UNIT_ASSERT_C(result->PlacementStatus == TEvBlobStorage::TEvCheckIntegrityResult::PS_OK, result->ToString());
     }
 }
 

@@ -343,7 +343,6 @@ private:
 
 public:
     bool CheckExpressionNodeForPushdown(const TExprBase& node) {
-        Cerr << node.Raw()->Dump() << Endl;
         if (auto maybeMember = node.Maybe<TCoMember>()) {
             return IsMemberColumn(maybeMember.Cast());
         }

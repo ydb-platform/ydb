@@ -97,7 +97,7 @@ bool SerializeLookup(const TCoLookup& lookup, TExpression* proto, TSerialization
                SerializeExpression(lookup.Lookup(), listLookup->mutable_index(), ctx, depth + 1);
     }
     auto dictLookup = proto->mutable_dict_lookup();
-    return SerializeExpression(TExprBase(collection->ChildPtr(0)), dictLookup->mutable_collection(), ctx, depth + 1) &&
+    return SerializeExpression(lookup.Collection(), dictLookup->mutable_collection(), ctx, depth + 1) &&
            SerializeExpression(lookup.Lookup(), dictLookup->mutable_index(), ctx, depth + 1);
 }
 

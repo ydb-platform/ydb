@@ -44,6 +44,8 @@ struct TClock {
 /// node share the compaction slots, and when the advance runs.
 /// The inputs of a task are handed out when it is taken: they leave the structures that tasks are composed from until
 /// the engine removes them, or until a task request finds them unlocked, which means that the task was aborted.
+/// A forced compaction (ALTER TABLE ... COMPACT) puts a marker at the snapshot of its request: until the request is
+/// answered the advance works up to the marker whatever the delay settings say.
 /// When the advance runs by itself depends on the two delay settings. With a delay overload it is a source like the
 /// others, its level rising from the trigger to the overload. With a trigger alone it is the last source of its shard,
 /// taken when nothing else is due, and the shards of the node share it by delay buckets: bucket 0 is a lag of S below
@@ -80,7 +82,8 @@ public:
     void Resync(TIsLocked isLocked);
 
     /// The next task of the most urgent source at its trigger: a tree level, the accumulator, or the advance once S lags
-    /// the clock by the delay trigger. The sources are tried in priority order until one composes a task.
+    /// the clock by the delay trigger or a forced compaction asks for it. The sources are tried in priority order until
+    /// one composes a task, which is handed out at once.
     std::optional<TTask> TakeNextTask(TIsLocked isLocked);
 
     /// The advance whatever the lag of S: the oldest settled, unlocked portion outside the line, composed into one task
@@ -108,6 +111,22 @@ public:
     /// Inputs of running tasks do not count: a level or the accumulator at its overload edge, or S lagging the clock by
     /// the delay overload when one is set.
     bool IsOverloaded() const;
+
+    /// A forced compaction (ALTER TABLE ... COMPACT) puts the marker at the snapshot of its request: while the marker is
+    /// there the advance is a source for the targets at or below it whatever the delay trigger, and the gap rule does not
+    /// hold it back. The same operation again is a retry and changes nothing, also after its end; another operation
+    /// moves the marker.
+    void StartForcedCompaction(const ui64 operationId, const TSnapshot& marker);
+
+    /// The request is answered: back to the settings. The requester ends the mode, not the planner, because the request
+    /// may wait for more than compaction and get new portions below the marker meanwhile, as a CASCADE rewrite does.
+    void FinishForcedCompaction();
+
+    /// Whether the forced compaction has work left: a portion outside the line at or below the marker, inputs of running
+    /// tasks included; a lone small portion has nothing to merge with and does not count. Not to be asked in the middle
+    /// of a batch of changes, where a task's inputs may be gone while its outputs are still to come.
+    bool NeedsForcedCompaction() const;
+    const std::optional<TSnapshot>& GetForcedMarker() const;
 
     /// S includes inputs of running tasks and is empty when the table is settled.
     std::optional<TSnapshot> GetCompactedSnapshot() const;
@@ -148,6 +167,9 @@ private:
     /// Set when the advance was asked and composed nothing; cleared by any portion change or restored input, and when
     /// the scan starts over.
     bool AdvanceStalled = false;
+    /// The marker of the forced compaction and the operation that put it, see StartForcedCompaction.
+    std::optional<TSnapshot> ForcedMarker;
+    std::optional<ui64> ForcedOperationId;
     /// The input of a metadata move that the engine has just removed: the same portion arriving next is the move
     /// landing.
     std::optional<ui64> CommittingMove;
@@ -195,14 +217,19 @@ private:
 
     /// Plan steps are milliseconds in the engine's snapshot; the tests use plain integers and read them as seconds.
     static ui64 SnapshotDistanceSeconds(const TSnapshot& from, const TSnapshot& to);
+    bool IsForcedTarget(const TConstPtr& p) const;
+
+    /// Whether S lags the clock by the delay trigger; never without one.
+    bool IsDelayTriggered() const;
 
     /// The advance as a source, while it is not stalled and has a settled target. With a delay overload: from the delay
     /// trigger on, rising linearly from level 1 to critical at the overload. With a trigger alone: from the trigger on,
     /// level 0, below every other source at its trigger, with the delay bucket as its weight, so that among the shards
-    /// that ask a slot for nothing else the one furthest behind goes first.
+    /// that ask a slot for nothing else the one furthest behind goes first. Under a forced compaction it is a source
+    /// without the trigger too, at level 1, while its target is at or below the marker.
     std::optional<TOptimizationPriority> AdvancePriority() const;
 
-    /// The advance uses delay buckets when a trigger is set without an overload.
+    /// Whether the advance, when not forced, goes by the delay buckets: a delay trigger without a delay overload.
     bool AdvancesByBuckets() const;
 
     /// The gap rule for the advance by buckets. The buckets continue the scale of the overload levels downwards, the
@@ -239,11 +266,15 @@ private:
 
     /// A task of a tree level or of the accumulator. A source below the node's gap is not composed.
     std::optional<TTask> TakeFromUnit(const TSource& source, TRequest& request);
+
+    /// The advance as a source. The gap rule does not hold back a forced compaction, so it is asked twice: about the
+    /// oldest target before the scan, and about the target the scan settled on, which may lie beyond the marker.
     std::optional<TTask> TakeFromAdvance(const TSource& source, TRequest& request);
 
     /// The advance task and its target, not yet handed out: the oldest settled, unlocked portion outside the line whose
-    /// composition succeeds. The scan resumes from AdvanceScanFrom.
-    std::optional<std::pair<TTask, TConstPtr>> BuildAdvanceTask(TIsLocked isLocked);
+    /// composition succeeds; with forcedOnly, at or below the marker of the forced compaction. The scan resumes from
+    /// AdvanceScanFrom.
+    std::optional<std::pair<TTask, TConstPtr>> BuildAdvanceTask(TIsLocked isLocked, const bool forcedOnly);
 
     /// The task leaves the planner: its inputs are handed out. An advance also raises the placement threshold to its
     /// target.

@@ -54,11 +54,13 @@ public:
     void ParseResponse(
         const TResponseInfo& requestResult,
         const IRequestRetryPolicyPtr& retryPolicy,
+        bool& hasRetriableErrors,
         TInstant now = TInstant::Now());
     void ParseResponse(
         TNode response,
         const TString& requestId,
         const IRequestRetryPolicyPtr& retryPolicy,
+        bool& hasRetriableErrors,
         TInstant now = TInstant::Now());
     void SetErrorResult(std::exception_ptr e) const;
 

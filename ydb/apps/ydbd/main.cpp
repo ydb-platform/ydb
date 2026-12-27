@@ -3,6 +3,7 @@
 #include <ydb/core/driver_lib/federated_query/init/initializers.h>
 #include <ydb/core/driver_lib/http_proxy/init/initializers.h>
 #include <ydb/core/driver_lib/kqp/init/initializers.h>
+#include <ydb/core/driver_lib/long_tx_service/init/initializers.h>
 #include <ydb/core/driver_lib/run/main.h>
 #include <ydb/core/driver_lib/workload_manager/init/initializers.h>
 #include <ydb/core/http_proxy/auth_factory.h>
@@ -51,6 +52,7 @@ int main(int argc, char **argv) {
         }),
         NKikimr::CreateKqpServiceInitializer,
         NKikimr::CreateHttpProxyServiceInitializer,
+        NKikimr::CreateLongTxServiceInitializer,
     };
 
     return ParameterizedMain(argc, argv, std::move(factories));

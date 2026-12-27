@@ -37,7 +37,7 @@ namespace NKikimr::NDataShard {
             }
             void Send(THnswIndexBuildResult&& result) {
                 std::lock_guard guard(Mutex);
-                if (Alive) { System->Send(new IEventHandle(Actor, TActorId(), new TEvBuildDone(std::move(result)))); }
+                if (Alive) { System->Send(IEventHandle::Create(Actor, TActorId(), NActors::NewEvent<TEvBuildDone>(std::move(result)))); }
             }
         };
     }
@@ -170,7 +170,7 @@ namespace NKikimr::NDataShard {
             return CreateHnswIndexBuildWorker(settings, std::move(keysAndVectors),
                                               std::move(memoryReservation), maxMemoryBytes,
                                               [replyTo, localTid, indexId, memoryOwner, vectorColumnTag, rowCountAtBuild, settings, baseVersion, buildToken](THnswIndexBuildResult&& buildResult, const TActorContext& ctx) mutable {
-                                                  auto result = MakeHolder<TDataShard::TEvPrivate::TEvHnswIndexBuildResult>();
+                                                  auto result = NActors::MakeEventUnique<TDataShard::TEvPrivate::TEvHnswIndexBuildResult>();
                                                   result->LocalTid = localTid;
                                                   result->IndexId = indexId;
                                                   result->VectorColumnTag = vectorColumnTag;
@@ -182,7 +182,7 @@ namespace NKikimr::NDataShard {
                                                   result->Index = std::move(buildResult.Index);
                                                   result->MemoryReservation = std::move(buildResult.MemoryReservation);
                                                   result->Error = std::move(buildResult.Error);
-                                                  ctx.Send(replyTo, result.Release());
+                                                  ctx.Send(replyTo, result.release());
                                               }, allowEmpty, std::move(cancelled), std::move(reduceReservation), std::move(byteL2Reservation));
         }
     };
@@ -217,14 +217,14 @@ namespace NKikimr::NDataShard {
         }
         if (!current || IsFollower() || IsStopping() || State != TShardState::Ready
                 || !AppData()->FeatureFlags.GetEnableHnswIndex() || !scanned.Result.Success) {
-            auto result = MakeHolder<TEvPrivate::TEvHnswIndexBuildResult>();
+            auto result = NActors::MakeEventUnique<TEvPrivate::TEvHnswIndexBuildResult>();
             result->LocalTid = scanned.LocalTid;
             result->IndexId = scanned.IndexId;
             result->BuildToken = scanned.BuildToken;
             result->MemoryOwner = scanned.MemoryOwner;
             result->BelowMinRows = scanned.Result.BelowMinRows;
             result->Error = "HNSW snapshot scan cancelled or exceeded its memory budget";
-            ctx.Send(SelfId(), result.Release());
+            ctx.Send(SelfId(), result.release());
             return;
         }
         auto& input = scanned.Result;

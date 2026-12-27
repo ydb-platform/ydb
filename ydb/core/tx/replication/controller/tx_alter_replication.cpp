@@ -83,9 +83,15 @@ bool KeepCdcStateDuringAlter(TReplication& replication, TReplication::ITarget& t
 {
     const auto desiredState = replication.GetDesiredState();
     const auto dstState = target.GetDstState();
+    const auto streamState = target.GetStreamState();
     auto* child = TTargetCdcTopic::Cast(&target);
-    if (desiredState == TReplication::EState::Done && dstState == TReplication::EDstState::Done) {
-        return child || !replication.GetCdcChildren(target.GetId()).empty();
+    if (dstState == TReplication::EDstState::Done) {
+        if (desiredState == TReplication::EState::Done) {
+            return child || !replication.GetCdcChildren(target.GetId()).empty();
+        }
+
+        // A skipped feed still has to remove its source consumer.
+        return child && streamState == TReplication::EStreamState::Removing;
     }
 
     if (dstState == TReplication::EDstState::PreparingCdc && desiredState != TReplication::EState::Done) {
@@ -93,7 +99,6 @@ bool KeepCdcStateDuringAlter(TReplication& replication, TReplication::ITarget& t
         return true;
     }
 
-    const auto streamState = target.GetStreamState();
     if (!child || !child->KeepCreateDuringAlter(ctx)) {
         return false;
     }
@@ -266,6 +271,22 @@ class TController::TTxAlterReplication: public TTxBase {
         }
     }
 
+    // A connection ALTER (allowed only while PAUSED or DONE) accepts the source as it is now: the next walk stores its identity.
+    void ForgetSourceIdentityWhilePaused(NIceDb::TNiceDb& db, const TActorContext& ctx) {
+        auto& state = Replication->GetSchemaSync();
+        if (!IsSchemaSync(Replication->GetConfig()) || Replication->GetDesiredState() != TReplication::EState::Paused
+            || (!state.SourceDatabaseIdentity && state.SourceRootIdentities.empty()))
+        {
+            return;
+        }
+        YDB_LOG_NOTICE_CTX(ctx, "Stored source identity cleared by a connection alter while paused",
+            {"rid", Replication->GetId()},
+            {"database", state.SourceDatabaseIdentity});
+        state.SourceDatabaseIdentity.clear();
+        state.SourceRootIdentities.clear();
+        PersistSchemaSyncState(db, Replication->GetId(), state);
+    }
+
     // Rounds stop once DONE is requested, so no round would ever confirm or release a hold.
     void FailHeldTargets(NIceDb::TNiceDb& db, const TActorContext& ctx) {
         const auto rid = Replication->GetId();
@@ -400,6 +421,9 @@ public:
         }
         if (!alter && RetryPausedBootstrap(*Replication, db, ctx)) {
             issue.clear();
+        }
+        if (!alter && !record.HasSwitchState()) {
+            ForgetSourceIdentityWhilePaused(db, ctx);
         }
         if (ResetFailedSchemaBarriers) {
             RecoverFailedSchemaBarriers(db);

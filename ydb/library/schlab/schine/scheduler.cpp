@@ -309,13 +309,37 @@ TJob* TScheduler::SelectJob(ui64 timeNs) {
     return bestJob;
 }
 
-void TScheduler::UpdateTotalWeight() {
+static ui64 CalculateDeadline(ui64 start, const TCbs& cbs, ui64 totalWeight) {
+    // Keep the common case on the native division path. Clamp only the final deadline.
+    using TWide = unsigned __int128;
+    const TWide scaledCost = static_cast<TWide>(cbs.DeadlineCost) * totalWeight;
+    const TWide jobPeriod = scaledCost <= Max<ui64>()
+        ? static_cast<ui64>(scaledCost) / cbs.Weight
+        : scaledCost / cbs.Weight;
+    return static_cast<ui64>(Min<TWide>(start + jobPeriod, Max<ui64>()));
+}
+
+void TScheduler::UpdateTotalWeight(ui64 timeNs) {
     ui64 prevTotalWeight = TotalWeight;
     TotalWeight = 0;
     for (ui32 idx = 0; idx < Cbs.size(); ++idx) {
         TCbs &cbs = Cbs[idx];
         if (cbs.IsPresent()) {
             TotalWeight += cbs.Weight;
+        }
+    }
+    // A weight change can shorten the period of any gate, even an idle one.
+    // Limit the remaining wait to one new period without postponing earlier deadlines.
+    for (TCbs& cbs : Cbs) {
+        if (!cbs.IsPresent() || cbs.CbsDeadline <= timeNs || !cbs.DeadlineCost) {
+            continue;
+        }
+        const ui64 deadline = CalculateDeadline(timeNs, cbs, TotalWeight);
+        if (deadline < cbs.CbsDeadline) {
+            cbs.CbsDeadline = deadline;
+            if (!cbs.IsEmpty()) {
+                cbs.PeekJobBorrowed()->Deadline = deadline;
+            }
         }
     }
     double prevUact = Uact;
@@ -326,7 +350,8 @@ void TScheduler::EvaluateNextJob(ui64 cbsIdx, ui64 timeNs, bool doLogCbsUpdate) 
     auto &log = SchLog.Bin;
     TCbs &cbs = Cbs[cbsIdx];
     TJob* job = cbs.PeekJobBorrowed();
-    i64 jobCost = job->Cost;
+    const i64 jobCost = job->Cost;
+    using TWide = unsigned __int128;
 
     // XXX - a reference to Resource Reservations for General Purpose Applications article (feb. 2009, IEEE)
     //       pages 15 and 16 (IV. HGRUB Algorithm)
@@ -337,7 +362,7 @@ void TScheduler::EvaluateNextJob(ui64 cbsIdx, ui64 timeNs, bool doLogCbsUpdate) 
     // and the budget is recharged to Qi (hard enforcement rule)
 
     if (cbs.CurBudget >= jobCost
-            && cbs.CbsDeadline > timeNs + jobCost
+            && cbs.CbsDeadline > static_cast<TWide>(timeNs) + jobCost
             && cbs.State != CbsStateDepleted
             && cbs.State != CbsStateDepletedGrub) {
         // XXX Ti task is activated (bullet 2)
@@ -354,10 +379,10 @@ void TScheduler::EvaluateNextJob(ui64 cbsIdx, ui64 timeNs, bool doLogCbsUpdate) 
             // Uact has be updated by the rule Uact = Uact + Qi/Ti to take into account the additional fraction
             // of Disk Time used by the task.
             // The condition to check if a new deadilne has to be generated is qi > (di - t)*Ui
-            ui64 jobPeriod = jobCost * TotalWeight / cbs.Weight;
-            cbs.CbsDeadline += jobPeriod;
+            cbs.DeadlineCost = jobCost;
+            cbs.CbsDeadline = CalculateDeadline(cbs.CbsDeadline, cbs, TotalWeight);
             double prevUact = Uact;
-            if (timeNs >= cbs.CbsDeadline + MaxDelay) {
+            if (timeNs >= static_cast<TWide>(cbs.CbsDeadline) + MaxDelay) {
                 cbs.CbsDeadline = timeNs - MaxDelay;
             }
             if (cbs.State == CbsStateDepleted || cbs.State == CbsStateDepletedGrub || cbs.State == CbsStateIdle) {
@@ -374,11 +399,6 @@ void TScheduler::EvaluateNextJob(ui64 cbsIdx, ui64 timeNs, bool doLogCbsUpdate) 
         } else {
             // When budget is exhausted (qi = 0), the server is said to be depleted and the served task is not scheduled
             // until time t = di.
-            ui64 jobPeriod = jobCost * TotalWeight / cbs.Weight;
-            if (timeNs >= cbs.CbsDeadline) {
-                cbs.CbsDeadline = timeNs;
-                cbs.CbsDeadline += jobPeriod;
-            }
             job->Deadline = cbs.CbsDeadline;
             const bool isTheLast = ActiveRunningCount == 0;
             ECbsState state;

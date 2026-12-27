@@ -35,6 +35,7 @@ public:
                                    NPersQueue::TTopicConverterPtr& fullConverter,
                                    const TString& sourceId,
                                    std::optional<ui32> preferedPartition,
+                                   bool isServerless,
                                    NWilson::TTraceId traceId,
                                    const NKikimrPQ::TPQTabletConfig::TTopicId* topicId = nullptr,
                                    const TString& database = {})
@@ -47,6 +48,7 @@ public:
         , TableHelper(fullConverter, topicId)
         , PartitionHelper(Span.GetTraceId())
         , LocalDatabase(database)
+        , IsServerless(isServerless)
     {
     }
 
@@ -67,8 +69,8 @@ public:
     }
 
     [[nodiscard]] bool Initialize(const NActors::TActorContext& ctx) {
-        if (TableHelper.Initialize(ctx, SourceId)) {
-            MigrationEnabled = SourceId && !AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()
+        if (TableHelper.Initialize(ctx, SourceId, IsServerless)) {
+            MigrationEnabled = IsServerless && NeedTable(ctx)
                 && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById()
                 && AppData(ctx)->FeatureFlags.GetEnablePartitionMappingTableMigrationPhase1();
             if (MigrationEnabled) {
@@ -636,6 +638,7 @@ protected:
     TPartitionHelper<TPipeCreator> PartitionHelper;
 
     const TString LocalDatabase;
+    const bool IsServerless;
     bool MigrationEnabled = false;
     bool LocalTableCreationAttempted = false;
     std::unique_ptr<TTableHelper> SharedTableHelper;

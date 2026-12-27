@@ -169,7 +169,7 @@ public:
     }
 
     void Pass(const NGRpcService::IFacilityProvider&) override {
-        TActivationContext::AsActorContext().Send(ReplyTo_, new TEvRuntimeRequestPassed(FinishSpanCalls_));
+        TActivationContext::AsActorContext().Send(ReplyTo_, NActors::NewEvent<TEvRuntimeRequestPassed>(FinishSpanCalls_));
         delete this;
     }
 
@@ -241,7 +241,7 @@ public:
 
 private:
     void ReplyWithYdbStatus(Ydb::StatusIds::StatusCode) override {
-        TActivationContext::AsActorContext().Send(ReplyTo_, new TEvRuntimeRequestPassed(FinishSpanCalls_));
+        TActivationContext::AsActorContext().Send(ReplyTo_, NActors::NewEvent<TEvRuntimeRequestPassed>(FinishSpanCalls_));
     }
 
 private:
@@ -626,7 +626,7 @@ Y_UNIT_TEST(FinishesGrpcRequestProxySpanForAuthAndCheckRequest) {
     TTestSetup setup("user1", "/Root/db");
     auto* uploader = SetupFakeWilsonUploader(*setup.GetRuntime());
 
-    std::unique_ptr<NGRpcService::TEvHttpRequestAuthAndCheck> ev = std::make_unique<NGRpcService::TEvHttpRequestAuthAndCheck>(
+    std::unique_ptr<NGRpcService::TEvHttpRequestAuthAndCheck> ev = NActors::MakeEventUnique<NGRpcService::TEvHttpRequestAuthAndCheck>(
         setup.DbPath,
         Nothing(),
         setup.FakeMonActor,
@@ -651,7 +651,7 @@ Y_UNIT_TEST(FinishesGrpcRequestProxySpanForAuthAndCheckErrorReply) {
     TTestSetup setup("user1", "/Root/db");
     auto* uploader = SetupFakeWilsonUploader(*setup.GetRuntime());
 
-    std::unique_ptr<NGRpcService::TEvHttpRequestAuthAndCheck> ev = std::make_unique<NGRpcService::TEvHttpRequestAuthAndCheck>(
+    std::unique_ptr<NGRpcService::TEvHttpRequestAuthAndCheck> ev = NActors::MakeEventUnique<NGRpcService::TEvHttpRequestAuthAndCheck>(
         setup.DbPath,
         Nothing(),
         setup.FakeMonActor,
@@ -707,7 +707,7 @@ Y_UNIT_TEST_TWIN(InternalDatabaseResolutionRespectsFlag, relativePathsEnabled) {
     TActorSystemStub actorSystem;
     InitializeDatabaseAppData(actorSystem.AppData, relativePathsEnabled);
     const auto replyTo = runtime.AllocateEdgeActor();
-    auto request = std::make_unique<NGRpcService::TEvHttpRequestAuthAndCheck>("mydb", Nothing(), replyTo,
+    auto request = NActors::MakeEventUnique<NGRpcService::TEvHttpRequestAuthAndCheck>("mydb", Nothing(), replyTo,
         NGRpcService::TAuditMode::NonModifying(), "", "");
     request->InitializePathNormalization(nullptr);
     NGRpcService::TRefreshTokenGenericRequest refresh("", "/Root/mydb", "", "", {});

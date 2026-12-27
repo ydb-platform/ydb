@@ -25,6 +25,7 @@ class TBlobStorageGroupMultiGetRequest : public TBlobStorageGroupRequestActor {
     const TInstant Deadline;
     const bool IsInternal;
     const bool PhantomCheck;
+    const ui64 PhantomCheckUnfencedDisks;
     const bool Decommission;
     TArrayHolder<TEvBlobStorage::TEvGetResult::TResponse> Responses;
 
@@ -100,6 +101,7 @@ public:
         , Deadline(params.Common.Event->Deadline)
         , IsInternal(params.Common.Event->IsInternal)
         , PhantomCheck(params.Common.Event->PhantomCheck)
+        , PhantomCheckUnfencedDisks(params.Common.Event->PhantomCheckUnfencedDisks)
         , Decommission(params.Common.Event->Decommission)
         , Responses(new TEvBlobStorage::TEvGetResult::TResponse[QuerySize])
         , MustRestoreFirst(params.Common.Event->MustRestoreFirst)
@@ -121,6 +123,7 @@ public:
         ev->IsInternal = IsInternal;
         ev->ReaderTabletData = ReaderTabletData;
         ev->PhantomCheck = PhantomCheck;
+        ev->PhantomCheckUnfencedDisks = PhantomCheckUnfencedDisks;
         ev->Decommission = Decommission;
         PendingGets.emplace_back(std::move(ev), cookie);
     }

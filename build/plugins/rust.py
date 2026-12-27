@@ -19,14 +19,21 @@ def _RUST_CONFIGURE(unit: ymake.Unit):
         unit.set(["_RUST_BUILD_INFO_OUTPUT", "${BINDIR}/${MODULE_PREFIX}${REALPRJNAME}" + suffix[:-5] + ".build.tar"])
         unit.set(["_RUST_BUILD_INFO_OUTPUT_FLAG", "--build-info-output"])
 
-    script = unit.get("_RUST_BUILD_SCRIPT")
-    if script:
-        unit.set(["_RUST_BUILD_SCRIPT_TOOL", '${tool:"' + script + '"}'])
-        unit.set(["_RUST_BUILD_SCRIPT_FLAG", "--build-script-program"])
-
     macros = values(unit, "_RUST_PROC_MACROS")
     unit.set(["_RUST_PROC_TOOLS", " ".join('${tool:"' + path + '"}' for path in macros)])
 
+    if unit.get("_RUST_BUILD_SCRIPT"):
+        unit.set(["_RUST_BUILD_SCRIPT_FLAG", "--build-script-archive"])
+    else:
+        unit.set(["_IGNORE_PEERDIRSELF", "RUST_BUILD_INFO RUST_HOST_BUILD_INFO"])
+
+
+@ymake.macro
+def _RUST_BUILD_OUTPUT_CONFIGURE(unit: ymake.Unit):
+    script = unit.get("_RUST_BUILD_SCRIPT")
+    if script:
+        unit.set(["_RUST_BUILD_SCRIPT_TOOL", '${tool:"' + script + '"}'])
+        unit.set(["_RUST_BUILD_SCRIPT_FLAG", "--program"])
     tools = []
     for value in values(unit, "_RUST_BUILD_TOOLS"):
         name, path = value.split("=", 1)

@@ -13,6 +13,9 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/stream/str.h>
+#include <util/string/split.h>
+
 TVector<NYdb::NTopic::ECodec> NYdb::NConsoleClient::InitAllowedCodecs() {
     return {
         NYdb::NTopic::ECodec::RAW,
@@ -92,6 +95,17 @@ namespace NYdb::NConsoleClient {
             UNIT_ASSERT(option->GetHasArg() == NLastGetopt::NO_ARGUMENT);
         }
 
+        TVector<TString> ReadTimestampedStatsRow(const TString& output, size_t columns) {
+            const auto lines = StringSplitter(output).Split('\n').SkipEmpty().ToList<TStringBuf>();
+            UNIT_ASSERT_VALUES_EQUAL(lines.size(), 3);
+            UNIT_ASSERT(lines.front().EndsWith("Timestamp"));
+            const auto row = StringSplitter(lines.back()).Split(' ').SkipEmpty().ToList<TString>();
+            UNIT_ASSERT_VALUES_EQUAL(row.size(), columns);
+            TInstant timestamp;
+            UNIT_ASSERT(TInstant::TryParseIso8601(row.back(), timestamp));
+            return row;
+        }
+
         TClientCommand::TConfig MakeEmptyConfig() {
             static char arg0[] = "command";
             static char* argv[] = {arg0};
@@ -164,6 +178,30 @@ namespace NYdb::NConsoleClient {
             UNIT_ASSERT_VALUES_EQUAL(clientConfiguration.region, defaultRegion);
         }
 
+        Y_UNIT_TEST(RequestSlotRechecksDeadlineAndErrorAfterWaiting) {
+            const auto check = [](ui32 elapsedMs, bool failed, bool shouldStart) {
+                auto now = TInstant::Seconds(10);
+                const auto endTime = now + TDuration::Seconds(1);
+                std::atomic_bool error = false;
+                size_t startedCount = 2;
+                const bool started = TryStartSqsRequestLocked(startedCount, /*workersCount=*/1, error, endTime,
+                    [&](TDuration timeout) {
+                        UNIT_ASSERT_VALUES_EQUAL(timeout, TDuration::Seconds(1));
+                        --startedCount;
+                        now += TDuration::MilliSeconds(elapsedMs);
+                        error = failed;
+                    }, [&] { return now; });
+
+                UNIT_ASSERT_VALUES_EQUAL(started, shouldStart);
+                UNIT_ASSERT_VALUES_EQUAL(startedCount, shouldStart ? 2 : 1);
+            };
+
+            check(1200, false, false);
+            check(1000, false, false);
+            check(500, true, false);
+            check(500, false, true);
+        }
+
         Y_UNIT_TEST(InitStatsCollectorCreatesCollector) {
             TSqsWorkloadScenario scenario;
             scenario.Quiet = true;
@@ -175,6 +213,122 @@ namespace NYdb::NConsoleClient {
             scenario.InitStatsCollector(/*writerCount=*/1, /*readerCount=*/1);
 
             UNIT_ASSERT(scenario.StatsCollector);
+        }
+
+        Y_UNIT_TEST(StatsIncludeRequestsCompletedAfterDeadline) {
+            for (ui32 seconds : {0u, 1u, 2u}) {
+                TStringStream output;
+                TSqsWorkloadStatsCollector collector(1, 0, false, false, /*windowDurationSec=*/2,
+                    seconds, /*warmupSec=*/0, 80.0, std::make_shared<std::atomic_bool>(false), output);
+                collector.AddPushAsyncRequestTaskToQueueEvent({});
+
+                const auto stop = TInstant::Seconds(10);
+                collector.PrintWindowStatsLoop(stop - TDuration::Seconds(seconds), stop, [&](TInstant deadline) {
+                    // Complete the request only when the collector waits for outstanding work.
+                    UNIT_ASSERT(deadline == TInstant::Max());
+                    collector.AddSentMessagesEvent({6 * 1024 * 1024, 6});
+                    return true;
+                });
+
+                UNIT_ASSERT_VALUES_EQUAL(collector.GetTotalWriteMessages(), 6);
+                const auto lines = StringSplitter(output.Str()).Split('\n').SkipEmpty().ToList<TStringBuf>();
+                if (seconds == 0) {
+                    UNIT_ASSERT_VALUES_EQUAL(lines.size(), 2);
+                    continue;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(lines.size(), 3); // Two header lines and exactly one window.
+                const auto row = StringSplitter(lines.back()).Split(' ').SkipEmpty().ToList<TStringBuf>();
+                UNIT_ASSERT_VALUES_EQUAL(row.size(), 7);
+                UNIT_ASSERT_VALUES_EQUAL(row[0], "1");
+                UNIT_ASSERT_VALUES_EQUAL(row[1], seconds == 1 ? "6" : "3");
+                UNIT_ASSERT_VALUES_EQUAL(row[2], seconds == 1 ? "6.000" : "3.000");
+                UNIT_ASSERT_VALUES_EQUAL(row[5], "6");
+                UNIT_ASSERT_VALUES_EQUAL(row[6], "0");
+            }
+        }
+
+        Y_UNIT_TEST(WriterReportsActualRateAcrossMissedWindows) {
+            TStringStream output;
+            TSqsWorkloadStatsCollector collector(1, 0, false, false, /*windowDurationSec=*/1,
+                /*totalDurationSec=*/6, /*warmupSec=*/0, 80.0, std::make_shared<std::atomic_bool>(false), output);
+            const auto start = TInstant::Seconds(10);
+            auto now = start;
+            // At 100 msg/s, sample at 1 s, 5.25 s and the end of the run.
+            const ui64 batches[] = {100, 425, 75};
+            const TStringBuf windows[] = {"1", "5", "6"};
+            size_t sample = 0;
+            collector.PrintWindowStatsLoop(start, start + TDuration::Seconds(6), [&](TInstant deadline) {
+                if (deadline == TInstant::Max()) {
+                    return true;
+                }
+                UNIT_ASSERT(sample < Y_ARRAY_SIZE(batches));
+                const auto messages = batches[sample++];
+                collector.AddPushAsyncRequestTaskToQueueEvent({});
+                collector.AddSentMessagesEvent({messages * 1024, messages});
+                now += TDuration::MilliSeconds(messages * 10);
+                return false;
+            }, [&] { return now; });
+
+            const auto lines = StringSplitter(output.Str()).Split('\n').SkipEmpty().ToList<TStringBuf>();
+            UNIT_ASSERT_VALUES_EQUAL(lines.size(), 2 + Y_ARRAY_SIZE(windows));
+            for (size_t i = 0; i < Y_ARRAY_SIZE(windows); ++i) {
+                const auto row = StringSplitter(lines[i + 2]).Split(' ').SkipEmpty().ToList<TStringBuf>();
+                UNIT_ASSERT_VALUES_EQUAL(row.size(), 7);
+                UNIT_ASSERT_VALUES_EQUAL(row[0], windows[i]);
+                UNIT_ASSERT_VALUES_EQUAL(row[1], "100");
+            }
+            UNIT_ASSERT_VALUES_EQUAL(collector.GetTotalWriteMessages(), 600);
+        }
+
+        Y_UNIT_TEST(QuietWriterReportsTotalsExcludingWarmup) {
+            TStringStream output;
+            TSqsWorkloadStatsCollector collector(1, 0, /*quiet=*/true, /*printTimestamp=*/true,
+                /*windowDurationSec=*/5, /*totalDurationSec=*/3, /*warmupSec=*/1,
+                80.0, std::make_shared<std::atomic_bool>(false), output);
+            collector.AddPushAsyncRequestTaskToQueueEvent({});
+            collector.AddSentMessagesEvent({6 * 1024 * 1024, 6});
+
+            collector.PrintWindowStatsLoop(TInstant::Seconds(10), TInstant::Seconds(13), [](TInstant) { return true; });
+            UNIT_ASSERT(output.Str().empty());
+            collector.PrintTotalStats();
+
+            const auto row = ReadTimestampedStatsRow(output.Str(), 8);
+            UNIT_ASSERT_VALUES_EQUAL(row[0], "Total");
+            UNIT_ASSERT_VALUES_EQUAL(row[1], "3");
+            UNIT_ASSERT_VALUES_EQUAL(row[2], "3.000");
+            UNIT_ASSERT_VALUES_EQUAL(row[5], "6");
+        }
+
+        Y_UNIT_TEST(ReaderReportsPartialWindowOnlyAfterSuccessfulCompletion) {
+            for (bool failed : {false, true}) {
+                TStringStream output;
+                auto error = std::make_shared<std::atomic_bool>(false);
+                TSqsWorkloadStatsCollector collector(0, 1, /*quiet=*/false, /*printTimestamp=*/true,
+                    /*windowDurationSec=*/5, /*totalDurationSec=*/2, /*warmupSec=*/0, 80.0, error, output);
+                TSqsWorkloadStats::GotMessageEvent batch{4 * 1024 * 1024, 10, 8};
+                collector.AddGotMessageEvent(batch);
+
+                collector.PrintWindowStatsLoop(TInstant::Seconds(10), TInstant::Seconds(12), [&](TInstant deadline) {
+                    UNIT_ASSERT(deadline == TInstant::Max());
+                    collector.AddDeletedMessagesEvent({6});
+                    error->store(failed);
+                    return true;
+                });
+
+                UNIT_ASSERT_VALUES_EQUAL(collector.GetTotalReadMessages(), 8);
+                if (failed) {
+                    // Drain previously received messages, but do not report a successful window.
+                    const auto lines = StringSplitter(output.Str()).Split('\n').SkipEmpty().ToList<TStringBuf>();
+                    UNIT_ASSERT_VALUES_EQUAL(lines.size(), 2);
+                    continue;
+                }
+                const auto row = ReadTimestampedStatsRow(output.Str(), 15);
+                UNIT_ASSERT_VALUES_EQUAL(row[0], "1");
+                UNIT_ASSERT_VALUES_EQUAL(row[1], "4");
+                UNIT_ASSERT_VALUES_EQUAL(row[2], "2.000");
+                UNIT_ASSERT_VALUES_EQUAL(row[9], "6");
+                UNIT_ASSERT_VALUES_EQUAL(row[10], "3");
+            }
         }
 
         Y_UNIT_TEST(InitStatsCollectorUsesDefaultPrintTimestampAndPercentile) {
@@ -341,7 +495,8 @@ namespace NYdb::NConsoleClient {
             const auto empty = scenario.SqsClient->ReceiveMessage(receive);
             UNIT_ASSERT(empty.IsSuccess() && empty.GetResult().GetMessages().empty());
             // Drain the collected events synchronously. An empty poll must not count as a delivery.
-            scenario.StatsCollector->PrintWindowStatsLoop(std::make_shared<std::atomic_bool>(true));
+            const auto start = Now();
+            scenario.StatsCollector->PrintWindowStatsLoop(start, start + scenario.TotalSec, [](TInstant) { return true; });
             UNIT_ASSERT_VALUES_EQUAL(scenario.StatsCollector->GetTotalReadMessages(), 1);
 
             http.Reply = R"({"Messages":[{"MessageId":"m0","ReceiptHandle":"receipt-0","Body":"1_old",

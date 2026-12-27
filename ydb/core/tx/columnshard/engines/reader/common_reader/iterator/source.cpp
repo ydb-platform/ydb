@@ -265,6 +265,7 @@ IDataSource::IDataSource(const EType type, const ui32 sourceIdx, const std::shar
     , RecordSnapshotMin(recordSnapshotMin)
     , RecordSnapshotMax(recordSnapshotMax)
     , Context(context)
+    , StepCounters(context->GetReadMetadata()->GetCollectStepStats() ? std::make_unique<NColumnShard::TMetastepCounters>() : nullptr)
     , RecordsCountImpl(recordsCount)
     , ShardingVersionOptional(shardingVersion)
     , HasDeletions(hasDeletions)
@@ -272,6 +273,42 @@ IDataSource::IDataSource(const EType type, const ui32 sourceIdx, const std::shar
 {
     FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, Events.emplace(NEvLog::TLogsThread()));
     FOR_DEBUG_LOG(NKikimrServices::COLUMNSHARD_SCAN_EVLOG, AddEvent("c"));
+}
+
+void IDataSource::StartStepWait(const IFetchingStep& step) {
+    YDB_LOG_VERIFY(!PendingStepWait);
+    // The continuation may advance the cursor or switch scripts before the wait ends.
+    PendingStepWait = TPendingStepWait{ TMonotonic::Now(), step.GetName(), step.GetMetastepKind() };
+}
+
+void IDataSource::FinishStepWait() {
+    if (!PendingStepWait) {
+        return;
+    }
+    const auto& wait = *PendingStepWait;
+    const auto duration = TMonotonic::Now() - wait.StartedAt;
+    Context->GetCommonContext()->GetCounters().CountersForStep(wait.Name).WaitDurationMicroSeconds->Add(duration.MicroSeconds());
+    if (StepCounters && wait.Kind != NColumnShard::UNSPECIFIED) {
+        StepCounters->AddStepWait(wait.Kind, wait.Name, duration);
+    }
+    PendingStepWait.reset();
+}
+
+void IDataSource::FlushStepStats() {
+    if (StepCounters) {
+        YDB_LOG_VERIFY(IsSyncSection());
+        if (auto delta = StepCounters->TakeStepStats()) {
+            Context->GetCommonContext()->AddPendingStats(std::move(*delta));
+        }
+    }
+}
+
+std::optional<NColumnShard::TScanStats> IDataSource::TakeResultStats() {
+    if (!StepCounters) {
+        return std::nullopt;
+    }
+    YDB_LOG_VERIFY(IsSyncSection());
+    return StepCounters->TakeStepStats(Context->GetCommonContext()->ExtractPendingStats());
 }
 
 std::vector<std::shared_ptr<NGroupedMemoryManager::TAllocationGuard>> IDataSource::ExtractResourceGuards() {
@@ -312,11 +349,12 @@ ui64 IDataSource::GetResourceGuardsMemory() const {
     return result;
 }
 
-void IDataSource::AssembleColumns(const std::shared_ptr<TColumnsSet>& columns, const bool sequential) {
+void IDataSource::AssembleColumns(
+    const std::shared_ptr<TColumnsSet>& columns, const bool sequential, NColumnShard::TAssembleDetails* assemblerStats) {
     if (columns->IsEmpty()) {
         return;
     }
-    DoAssembleColumns(columns, sequential);
+    DoAssembleColumns(columns, sequential, assemblerStats);
 }
 
 void IDataSource::ResetSourceFinishedFlag() {

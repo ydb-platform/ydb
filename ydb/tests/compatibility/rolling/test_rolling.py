@@ -112,6 +112,7 @@ class TestReplicationForceDropRolling(compatibility.RollingDowngradeAndUpgradeFi
             compatibility.current_binary_path,
             yatest.common.get_param("force_drop_previous_binary", compatibility.inter_stable_binary_path),
         ]
+        self.versions = [compatibility.path_to_version.get(path) for path in self.all_binary_paths]
 
     @pytest.fixture(autouse=True)
     def setup(self):

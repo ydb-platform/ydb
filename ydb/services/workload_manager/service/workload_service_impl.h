@@ -80,17 +80,19 @@ struct TDatabaseState {
 
         const auto& subscribers = it->second.Subscribers;
         if (ev->Get()->Status == Ydb::StatusIds::SUCCESS && poolHandler) {
-            TActivationContext::Send(poolHandler, std::make_unique<TEvPrivate::TEvUpdatePoolSubscription>(ev->Get()->PathId, subscribers));
+            TActivationContext::Send(
+                poolHandler, NActors::MakeEventUnique<TEvPrivate::TEvUpdatePoolSubscription>(ev->Get()->PathId, subscribers));
         } else if (ev->Get()->Status == Ydb::StatusIds::NOT_FOUND) {
             const TString& databaseId = ev->Get()->DatabaseId;
             for (const auto& subscriber : subscribers) {
-                TActivationContext::Send(subscriber, std::make_unique<TEvUpdatePoolInfo>(databaseId, poolId, std::nullopt, std::nullopt));
+                TActivationContext::Send(
+                    subscriber, NActors::MakeEventUnique<TEvUpdatePoolInfo>(databaseId, poolId, std::nullopt, std::nullopt));
             }
         } else {
             // A failed fetch does not confirm deletion. Keep subscribers until an authoritative result arrives.
-            TActivationContext::Schedule(
-                POOL_SUBSCRIPTION_RETRY_DELAY, std::make_unique<IEventHandle>(SelfId, SelfId,
-                                                   new TEvPrivate::TEvRetryPoolSubscription(ev->Get()->DatabaseId, poolId, ev->Sender)));
+            TActivationContext::Schedule(POOL_SUBSCRIPTION_RETRY_DELAY,
+                IEventHandle::Create(
+                    SelfId, SelfId, NActors::NewEvent<TEvPrivate::TEvRetryPoolSubscription>(ev->Get()->DatabaseId, poolId, ev->Sender)));
             return;
         }
         PendingSubscriptions.erase(it);
@@ -104,8 +106,9 @@ struct TDatabaseState {
         }
 
         if (Serverless != ev->Get()->Serverless) {
-            TActivationContext::Send(NKqp::MakeKqpProxyID(SelfId.NodeId()),
-                std::make_unique<NKqp::TEvKqp::TEvUpdateDatabaseInfo>(ev->Get()->Database, ev->Get()->DatabaseId, ev->Get()->Serverless));
+            TActivationContext::Send(
+                NKqp::MakeKqpProxyID(SelfId.NodeId()), NActors::MakeEventUnique<NKqp::TEvKqp::TEvUpdateDatabaseInfo>(
+                                                           ev->Get()->Database, ev->Get()->DatabaseId, ev->Get()->Serverless));
         }
 
         LastUpdateTime = TInstant::Now();
@@ -139,11 +142,11 @@ private:
         for (const auto& ev : PendingRequests) {
             RemovePendingSession(ev->Get()->SessionId, [actorSystem = TActivationContext::ActorSystem()](TEvCleanupRequest::TPtr event) {
                 actorSystem->Send(
-                    event->Sender, new TEvCleanupResponse(Ydb::StatusIds::NOT_FOUND,
+                    event->Sender, NActors::NewEvent<TEvCleanupResponse>(Ydb::StatusIds::NOT_FOUND,
                                        NYql::TIssues{ NYql::TIssue(TStringBuilder() << "Pool " << event->Get()->PoolId << " not found") }));
             });
-            TActivationContext::Send(
-                ev->Sender, std::make_unique<TEvContinueRequest>(ev->Get()->QueryId, status, TString{}, NResourcePool::TPoolSettings{}, issues));
+            TActivationContext::Send(ev->Sender,
+                NActors::MakeEventUnique<TEvContinueRequest>(ev->Get()->QueryId, status, TString{}, NResourcePool::TPoolSettings{}, issues));
         }
         PendingRequests.clear();
     }
@@ -166,7 +169,7 @@ struct TPoolState {
             return;
         }
 
-        TActivationContext::Send(PoolHandler, std::make_unique<TEvPrivate::TEvStopPoolHandler>(false));
+        TActivationContext::Send(PoolHandler, NActors::MakeEventUnique<TEvPrivate::TEvStopPoolHandler>(false));
         PreviousPoolHandlers.insert(PoolHandler);
         PoolHandler = *NewPoolHandler;
         NewPoolHandler = std::nullopt;
@@ -192,7 +195,7 @@ struct TPoolState {
 
     void DoCleanupRequest(TEvCleanupRequest::TPtr event) {
         for (const auto& poolHandler : PreviousPoolHandlers) {
-            TActivationContext::Send(poolHandler, std::make_unique<TEvCleanupRequest>(event->Get()->DatabaseId, event->Get()->SessionId,
+            TActivationContext::Send(poolHandler, NActors::MakeEventUnique<TEvCleanupRequest>(event->Get()->DatabaseId, event->Get()->SessionId,
                                                       event->Get()->PoolId, event->Get()->Duration, event->Get()->CpuConsumed));
         }
         TActivationContext::Send(event->Forward(PoolHandler));
@@ -214,7 +217,7 @@ struct TCpuQuotaManagerState {
 
         bool quotaAccepted = response.Status == NYdb::EStatus::SUCCESS;
         TActivationContext::Send(poolHandler,
-            std::make_unique<TEvPrivate::TEvCpuQuotaResponse>(quotaAccepted, maxClusterLoad, std::move(response.Issues)), 0, coockie);
+            NActors::MakeEventUnique<TEvPrivate::TEvCpuQuotaResponse>(quotaAccepted, maxClusterLoad, std::move(response.Issues)), 0, coockie);
 
         // Schedule notification
         if (!quotaAccepted) {

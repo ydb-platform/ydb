@@ -1759,14 +1759,14 @@ async function reviewRace(browser) {
     };
     const { context, page } = await fixturePage(browser, data, { viewport: { width: 1280, height: 800 } });
     const held = deferred();
-    const requested = deferred();
+    let requested = false;
     const executions = [];
     await page.route('**/api/plans', async route => {
       const request = route.request().postDataJSON();
       const target = request.target_pile;
       assert.ok(['pile-02', 'pile-03'].includes(target));
       if (target === 'pile-02') {
-        requested.resolve();
+        requested = true;
         await held.promise;
       }
       const before = Object.fromEntries(data.cards.map(card => [card.name, card.state]));
@@ -1782,19 +1782,23 @@ async function reviewRace(browser) {
       executions.push(route.request().postDataJSON().plan_id);
       return route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ operation_id: 'fixture-operation' }) });
     });
-    await page.locator('[data-action="switchover"][data-pile-name="pile-02"]').first().click();
-    await requested.promise;
-    await byId(page, 'review-cancel').click();
-    if (replacement === 'another-plan') {
-      await page.locator('[data-action="switchover"][data-pile-name="pile-03"]').first().click();
-      await until(async () => (await page.locator('#review-body').innerText()).includes('Fixture switchover pile-03'), 'replacement plan B displayed');
-    } else {
-      await byId(page, 'auto-mode').click();
-      await until(async () => await page.locator('#review-title').innerText() === 'Enable Auto mode', 'replacement Auto review');
+    let oldResponse;
+    try {
+      await page.locator('[data-action="switchover"][data-pile-name="pile-02"]').first().click();
+      await until(() => requested, 'review race ' + replacement + ': POST /api/plans for pile-02');
+      await byId(page, 'review-cancel').click();
+      if (replacement === 'another-plan') {
+        await page.locator('[data-action="switchover"][data-pile-name="pile-03"]').first().click();
+        await until(async () => (await page.locator('#review-body').innerText()).includes('Fixture switchover pile-03'), 'replacement plan B displayed');
+      } else {
+        await byId(page, 'auto-mode').click();
+        await until(async () => await page.locator('#review-title').innerText() === 'Enable Auto mode', 'replacement Auto review');
+      }
+      oldResponse = page.waitForResponse(response => response.url().endsWith('/api/plans') &&
+        response.request().postDataJSON().target_pile === 'pile-02');
+    } finally {
+      held.resolve();
     }
-    const oldResponse = page.waitForResponse(response => response.url().endsWith('/api/plans') &&
-      response.request().postDataJSON().target_pile === 'pile-02');
-    held.resolve();
     await (await oldResponse).finished();
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     if (replacement === 'another-plan') {

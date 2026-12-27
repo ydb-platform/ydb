@@ -3023,14 +3023,14 @@ Y_UNIT_TEST_SUITE(Cdc) {
         });
         if (removeWaitingRecord) {
             keepRecords.Stop().Unblock();
-            runtime.Send(new IEventHandle(shardActor, cdcSender,
-                new NChangeExchange::TEvChangeExchange::TEvRemoveRecords(TVector<ui64>{*waitingOrder})), 0, true);
+            runtime.Send(IEventHandle::Create(shardActor, cdcSender,
+                NActors::NewEvent<NChangeExchange::TEvChangeExchange::TEvRemoveRecords>(TVector<ui64>{*waitingOrder})), 0, true);
             runtime.WaitFor("forget removed body without waiting for visibility", [&] {
                 return forgotten;
             }, TDuration::Seconds(5));
         } else {
-            runtime.Send(new IEventHandle(shardActor, cdcSender,
-                new NChangeExchange::TEvChangeExchange::TEvRequestRecords(
+            runtime.Send(IEventHandle::Create(shardActor, cdcSender,
+                NActors::NewEvent<NChangeExchange::TEvChangeExchange::TEvRequestRecords>(
                     TVector<NChangeExchange::TEvChangeExchange::TEvRequestRecords::TRecordInfo>{*firstRecord})),
                 0, true);
             runtime.WaitFor("earlier body while later CDC is waiting", [&] {
@@ -4706,8 +4706,8 @@ Y_UNIT_TEST_SUITE(Cdc) {
                 // fail the first page load of the scan (e.g. NODATA from a degraded group)
                 if (scanStarted && !failedLoads && runtime.FindActorName(ev->GetRecipientRewrite()) == "TABLET_OPS_HOST_A") {
                     auto* msg = ev->Get<NSharedCache::TEvResult>();
-                    ev = new IEventHandle(ev->Recipient, ev->Sender,
-                        new NSharedCache::TEvResult(msg->PageCollection, NKikimrProto::NODATA, msg->Cookie),
+                    ev = IEventHandle::Create(ev->Recipient, ev->Sender,
+                        NActors::NewEvent<NSharedCache::TEvResult>(msg->PageCollection, NKikimrProto::NODATA, msg->Cookie),
                         0, ev->Cookie);
                     ++failedLoads;
                 }
@@ -4932,7 +4932,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         }
 
         TQuery PrepareQuery(const TString& sql) {
-            auto request = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+            auto request = THolder(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
             auto& query = *request->Record.MutableRequest();
             query.SetSessionId(Session);
             query.SetDatabase("/Root");
@@ -6165,8 +6165,8 @@ Y_UNIT_TEST_SUITE(Cdc) {
         void DisconnectStalledPartition() {
             UNIT_ASSERT(Stalled);
             using TWriter = NPQ::TEvPartitionWriter;
-            Runtime.Send(new IEventHandle(Stalled, Edge,
-                new TWriter::TEvDisconnected(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)), 0, true);
+            Runtime.Send(IEventHandle::Create(Stalled, Edge,
+                NActors::NewEvent<TWriter::TEvDisconnected>(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)), 0, true);
         }
 
         TTestActorRuntime& Runtime;
@@ -6204,7 +6204,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         heartbeat.mutable_unknown_fields()->AddLengthDelimited(1, TString(80_KB, 'x'));
         const auto body = heartbeat.SerializeAsString();
         auto enqueue = [&](ui64 order) {
-            runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvEnqueueRecords({ { order, streamId, body.size() } })), 0, true);
+            runtime.Send(IEventHandle::Create(sender, edge, NActors::NewEvent<TExchange::TEvEnqueueRecords>(TVector<TExchange::TEvEnqueueRecords::TRecordInfo>{ { order, streamId, body.size() } })), 0, true);
         };
         auto supplyBody = [&](ui64 order) {
             auto request = runtime.GrabEdgeEventRethrow<TExchange::TEvRequestRecords>(edge, TDuration::Seconds(5));
@@ -6212,7 +6212,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
             UNIT_ASSERT_VALUES_EQUAL(request->Get()->Records.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(request->Get()->Records.front().Order, order);
             auto record = TChangeRecordBuilder(TChangeRecord::EKind::CdcHeartbeat).WithOrder(order).WithStep(order).WithBody(body).Build();
-            runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvRecords({ record })), 0, true);
+            runtime.Send(IEventHandle::Create(sender, edge, NActors::NewEvent<TExchange::TEvRecords>(TVector<NKikimr::NChangeExchange::IChangeRecord::TPtr>{ record })), 0, true);
         };
 
         enqueue(1);
@@ -6263,7 +6263,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         for (ui64 order = 1; order <= heartbeatCount; ++order) {
             enqueued.emplace_back(order, streamId, 0);
         }
-        runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvEnqueueRecords(std::move(enqueued))), 0, true);
+        runtime.Send(IEventHandle::Create(sender, edge, NActors::NewEvent<TExchange::TEvEnqueueRecords>(std::move(enqueued))), 0, true);
 
         ui64 supplied = 0;
         auto supplyBodies = [&] {
@@ -6278,7 +6278,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
                 records.push_back(TChangeRecordBuilder(TChangeRecord::EKind::CdcHeartbeat)
                     .WithOrder(info.Order).WithStep(info.Order).Build());
             }
-            runtime.Send(new IEventHandle(sender, edge, new TExchange::TEvRecords(std::move(records))), 0, true);
+            runtime.Send(IEventHandle::Create(sender, edge, NActors::NewEvent<TExchange::TEvRecords>(std::move(records))), 0, true);
         };
 
         supplyBodies();
@@ -6788,8 +6788,8 @@ Y_UNIT_TEST_SUITE(Cdc) {
                 // Disconnect two consecutive writers before they can send the same record.
                 failures.push_back(runtime.GetCurrentMonotonicTime());
                 using TWriter = NPQ::TEvPartitionWriter;
-                runtime.Send(new IEventHandle(ev->Recipient, edge,
-                    new TWriter::TEvDisconnected(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)), 0, true);
+                runtime.Send(IEventHandle::Create(ev->Recipient, edge,
+                    NActors::NewEvent<TWriter::TEvDisconnected>(TWriter::TEvWriteResponse::EErrorCode::PartitionDisconnected)), 0, true);
                 ev.Reset();
             }
         });
@@ -7690,7 +7690,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
     {
         UNIT_ASSERT(!columns.column().empty());
         auto& runtime = *server->GetRuntime();
-        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, new TEvTxUserProxy::TEvAllocateTxId()));
+        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>()));
         const auto buildId = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvAllocateTxIdResult>(sender)->Get()->TxId;
         const auto& first = columns.column(0);
         auto request = CreateBuildColumnRequest(buildId, "/Root", "/Root/Table",

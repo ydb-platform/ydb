@@ -4,14 +4,11 @@
 #include "params.h"
 #include "serviceid.h"
 #include "executor.h"
-
-#include <ydb/public/lib/value/value.h>
+#include "yql_result.h"
 
 #include <util/string/ascii.h>
 #include <util/string/cast.h>
 #include <util/string/join.h>
-
-using NKikimr::NClient::TValue;
 
 namespace NKikimr::NSQS {
 
@@ -42,6 +39,7 @@ private:
             .Params()
                 .Utf8("FOLDERID", FolderId_)
                 .Utf8("USER_NAME", UserName_)
+                .Utf8("FROM_QUEUE", FromQueue_)
             .ParentBuilder().Start();
     }
 
@@ -67,22 +65,24 @@ private:
     STATEFN(StateFunc) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvWakeup,      HandleWakeup);
-            hFunc(TSqsEvents::TEvExecuted, HandleExecuted);
+            hFunc(TSqsEvents::TEvYqlExecuted, HandleExecuted);
         }
     }
 
-    void HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
-        const auto& record = ev->Get()->Record;
+    void HandleExecuted(TSqsEvents::TEvYqlExecuted::TPtr& ev) {
         auto* result = Response_.MutableListQueues();
 
         if (ev->Get()->IsOk()) {
-            const TValue val(TValue::Create(record.GetExecutionEngineEvaluatedResponse()));
-            const TValue queues(val["queues"]);
+            auto parser = YqlResultSet(ev->Get()->Record);
             const TString prefix = Request().GetQueueNamePrefix();
+            TString lastQueue;
+            size_t rows = 0;
 
-            for (size_t i = 0; i < queues.Size(); ++i) {
-                const TString name((TString(queues[i]["QueueName"])));
-                const TString customQueueName((TString(queues[i]["CustomQueueName"])));
+            while (parser.TryNextRow()) {
+                ++rows;
+                const TString name = parser.ColumnParser("QueueName").GetOptionalUtf8().value_or("");
+                const TString customQueueName = parser.ColumnParser("CustomQueueName").GetOptionalUtf8().value_or("");
+                lastQueue = name;
 
                 if (prefix.empty() || AsciiHasPrefix((IsCloud() ? customQueueName : name), prefix)) {
                     auto* item = result->AddQueues();
@@ -94,8 +94,19 @@ private:
                     }
                 }
             }
+
+            if (YqlResultTruncated(ev->Get()->Record)) {
+                if (rows == 0 || lastQueue == FromQueue_) {
+                    RLOG_SQS_WARN("List queues scan cursor did not advance");
+                    MakeError(result, NErrors::INTERNAL_FAILURE);
+                } else {
+                    FromQueue_ = lastQueue;
+                    DiscoverQueues();
+                    return;
+                }
+            }
         } else {
-            RLOG_SQS_WARN("Request failed: " << record);
+            RLOG_SQS_WARN("Request failed: " << ev->Get()->Record);
             MakeError(result, NErrors::INTERNAL_FAILURE);
         }
 
@@ -105,6 +116,8 @@ private:
     const TListQueuesRequest& Request() const {
         return SourceSqsRequest_.GetListQueues();
     }
+
+    TString FromQueue_;
 };
 
 IActor* CreateListQueuesActor(const NKikimrClient::TSqsRequest& sourceSqsRequest, THolder<IReplyCallback> cb) {

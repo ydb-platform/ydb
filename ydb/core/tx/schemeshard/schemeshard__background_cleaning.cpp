@@ -340,8 +340,8 @@ void TSchemeShard::RetryNodeSubscribe(ui32 nodeId) {
         }
         nodeStates.erase(it);
 
-        Send(new IEventHandle(TActivationContext::InterconnectProxy(nodeId), SelfId(),
-            new TEvents::TEvUnsubscribe, 0));
+        Send(IEventHandle::Create(TActivationContext::InterconnectProxy(nodeId), SelfId(),
+            NActors::NewEvent<TEvents::TEvUnsubscribe>(), 0));
         return;
     }
 
@@ -349,7 +349,7 @@ void TSchemeShard::RetryNodeSubscribe(ui32 nodeId) {
     if (now - retryState.LastRetryAt < GetCurrentDelay(BackgroundCleaningRetrySettings, retryState)) {
         auto at = retryState.LastRetryAt + GetDelay(BackgroundCleaningRetrySettings, retryState);
         retryState.IsScheduled = true;
-        Schedule(at - now, new TEvPrivate::TEvRetryNodeSubscribe(nodeId));
+        Schedule(at - now, NActors::NewEvent<TEvPrivate::TEvRetryNodeSubscribe>(nodeId));
         return;
     }
 
@@ -402,8 +402,8 @@ bool TSchemeShard::CheckOwnerUndelivered(TEvents::TEvUndelivered::TPtr& ev) {
     itNodeStates->second.Owners.erase(itOwner);
     if (itNodeStates->second.Owners.empty()) {
         nodeStates.erase(itNodeStates);
-        Send(new IEventHandle(TActivationContext::InterconnectProxy(ownerActorId.NodeId()), SelfId(),
-            new TEvents::TEvUnsubscribe, 0));
+        Send(IEventHandle::Create(TActivationContext::InterconnectProxy(ownerActorId.NodeId()), SelfId(),
+            NActors::NewEvent<TEvents::TEvUnsubscribe>(), 0));
     }
 
     return true;
@@ -473,8 +473,8 @@ void TSchemeShard::ClearTempDirsState() {
     if (BackgroundCleaningQueue) {
         auto& nodeStates = TempDirsState.NodeStates;
         for (const auto& [nodeId, nodeState] : nodeStates) {
-            Send(new IEventHandle(TActivationContext::InterconnectProxy(nodeId), SelfId(),
-                new TEvents::TEvUnsubscribe, 0));
+            Send(IEventHandle::Create(TActivationContext::InterconnectProxy(nodeId), SelfId(),
+                NActors::NewEvent<TEvents::TEvUnsubscribe>(), 0));
         }
         BackgroundCleaningQueue->Clear();
     }

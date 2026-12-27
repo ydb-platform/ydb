@@ -102,13 +102,13 @@ protected:
     {}
 
     void Gone() {
-        this->Send(Guard, new TEvents::TEvGone());
+        this->Send(Guard, NActors::NewEvent<TEvents::TEvGone>());
         PassAway();
     }
 
     void PassAway() override {
         if (Replica.NodeId() != this->SelfId().NodeId())
-            this->Send(TActivationContext::InterconnectProxy(Replica.NodeId()), new TEvents::TEvUnsubscribe);
+            this->Send(TActivationContext::InterconnectProxy(Replica.NodeId()), NActors::NewEvent<TEvents::TEvUnsubscribe>());
 
         TActorBootstrapped<TDerived>::PassAway();
     }
@@ -129,7 +129,7 @@ protected:
             LastReplicaMissing = TMonotonic::Max();
         }
         if (value != ReplicaMissingReported) {
-            this->Send(Guard, new TEvPrivate::TEvReplicaMissing(value));
+            this->Send(Guard, NActors::NewEvent<TEvPrivate::TEvReplicaMissing>(value));
             ReplicaMissingReported = value;
         }
     }
@@ -164,7 +164,7 @@ protected:
             return Gone();
         }
 
-        this->Become(&TDerived::StateSleep, TDuration::MilliSeconds(250), new TEvents::TEvWakeup());
+        this->Become(&TDerived::StateSleep, TDuration::MilliSeconds(250), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void HandleConfigVersion(TEvStateStorage::TEvConfigVersionInfo::TPtr &ev) {
@@ -183,7 +183,7 @@ protected:
                 {"clusterStateGuid", ClusterStateGuid},
                 {"msgGuid", msgGuid});
             this->Send(MakeBlobStorageNodeWardenID(selfId.NodeId()),
-                new NStorage::TEvNodeWardenNotifyConfigMismatch(sender.NodeId(), msgGeneration, msgGuid));
+                NActors::NewEvent<NStorage::TEvNodeWardenNotifyConfigMismatch>(sender.NodeId(), msgGeneration, msgGuid));
         }
     }
 };
@@ -234,7 +234,7 @@ class TReplicaGuardian : public TBaseGuardian<TReplicaGuardian> {
     }
 
     void Demoted() {
-        Send(Info->Leader, new TEvTablet::TEvDemoted(false));
+        Send(Info->Leader, NActors::NewEvent<TEvTablet::TEvDemoted>(false));
         return PassAway();
     }
 
@@ -473,7 +473,7 @@ class TTabletGuardian : public TActorBootstrapped<TTabletGuardian> {
                         followerTracker->Merge(idx, reported);
                     }
                     updatedReplicaGuardians.push_back(slot);
-                    Send(slot.Guardian, new TEvStateStorage::TEvConfigVersionInfo(clusterStateGeneration, clusterStateGuid));
+                    Send(slot.Guardian, NActors::NewEvent<TEvStateStorage::TEvConfigVersionInfo>(clusterStateGeneration, clusterStateGuid));
                     slot.Guardian = TActorId();
                     found = true;
                     break;
@@ -503,7 +503,7 @@ class TTabletGuardian : public TActorBootstrapped<TTabletGuardian> {
             for (const auto& xpair : FollowerTracker->GetMerged()) {
                 followers.emplace_back(xpair.first);
             }
-            Send(Launcher(), new TEvTablet::TEvFollowerListRefresh(std::move(followers)));
+            Send(Launcher(), NActors::NewEvent<TEvTablet::TEvFollowerListRefresh>(std::move(followers)));
         }
 
         Become(&TThis::StateCalm);
@@ -530,7 +530,7 @@ class TTabletGuardian : public TActorBootstrapped<TTabletGuardian> {
         ui32 replicasOnline = CountOnlineReplicas();
 
         if (replicasOnline <= ReplicasOnlineThreshold) {
-            Send(Launcher(), new TEvTablet::TEvDemoted(true));
+            Send(Launcher(), NActors::NewEvent<TEvTablet::TEvDemoted>(true));
             HandlePoison();
             return false;
         }
@@ -561,11 +561,11 @@ class TTabletGuardian : public TActorBootstrapped<TTabletGuardian> {
         const TActorId proxyActorID = MakeStateStorageProxyID();
 
         if (delay == TDuration::Zero()) {
-            Send(proxyActorID, new TEvStateStorage::TEvResolveReplicas(tabletId, initial), IEventHandle::FlagTrackDelivery);
+            Send(proxyActorID, NActors::NewEvent<TEvStateStorage::TEvResolveReplicas>(tabletId, initial), IEventHandle::FlagTrackDelivery);
         } else {
             TActivationContext::Schedule(
                 delay,
-                new IEventHandle(proxyActorID, SelfId(), new TEvStateStorage::TEvResolveReplicas(tabletId, initial), IEventHandle::FlagTrackDelivery)
+                IEventHandle::Create(proxyActorID, SelfId(), NActors::NewEvent<TEvStateStorage::TEvResolveReplicas>(tabletId, initial), IEventHandle::FlagTrackDelivery)
             );
         }
 
@@ -638,7 +638,7 @@ class TTabletGuardian : public TActorBootstrapped<TTabletGuardian> {
                     reported.emplace_back(xpair.first);
                 }
 
-                Send(Launcher(), new TEvTablet::TEvFollowerListRefresh(std::move(reported)));
+                Send(Launcher(), NActors::NewEvent<TEvTablet::TEvFollowerListRefresh>(std::move(reported)));
             }
 
             break;
@@ -670,7 +670,7 @@ class TTabletGuardian : public TActorBootstrapped<TTabletGuardian> {
             return;
 
         for (const auto& slot : ReplicaGuardians) {
-            Send(slot.Guardian, new TEvPrivate::TEvRefreshFollowerState(FollowerInfo));
+            Send(slot.Guardian, NActors::NewEvent<TEvPrivate::TEvRefreshFollowerState>(FollowerInfo));
         }
     }
 

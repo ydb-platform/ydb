@@ -109,9 +109,9 @@ private:
 
         const bool hasErrors = !msg->Result.Errors.Empty();
         if (!hasErrors || cptr->Retried || cptr->ForceRefresh) {
-            auto* compileStatusEv = new TMiniKQLCompileServiceEvents::TEvCompileStatus(cptr->Program, msg->Result);
+            auto* compileStatusEv = NActors::NewEvent<TMiniKQLCompileServiceEvents::TEvCompileStatus>(cptr->Program, msg->Result);
             compileStatusEv->CompileResolveCookies = std::move(msg->CompileResolveCookies);
-            ctx.Send(new IEventHandle(cptr->ResponseTo, ctx.SelfID, compileStatusEv,
+            ctx.Send(IEventHandle::Create(cptr->ResponseTo, ctx.SelfID, compileStatusEv,
                 0, cptr->Cookie));
             Compile(ctx);
         } else {

@@ -68,7 +68,7 @@ class TStructuralPlanComparison {
         if (key == "TOperator.Inputs" || key == "TPlanRoot.Input" || key == "TSubplan.Plan" || key == "TReplicateHub.Input") {
             return EReference::Operator;
         }
-        return key == "TReplicatePort.Hub" ? EReference::Hub : EReference::None;
+        return key == "TReplicateOutput.Hub" ? EReference::Hub : EReference::None;
     }
 
     void IU(ui32 l, ui32 r) {
@@ -220,7 +220,7 @@ class TStructuralPlanComparison {
             const TString key = TString(descriptor->name()) + "." + field->name();
             const bool outputMap = key == "TMap.Elements" || key == "TAggregate.Aggregations" || key == "TWindow.Functions"
                 || key == "TUnionAll.Columns";
-            const bool idMap = key == "TGroupingSets.Columns" || key == "TGroupingSets.Indicators" || key == "TReplicatePort.Rebindings";
+            const bool idMap = key == "TGroupingSets.Columns" || key == "TGroupingSets.Indicators" || key == "TReplicateOutput.Rebindings";
             if (outputMap || idMap) {
                 const auto* idField = field->message_type()->FindFieldByName(outputMap ? "Output" : "Key");
                 THashMap<ui32, int> rightEntries;

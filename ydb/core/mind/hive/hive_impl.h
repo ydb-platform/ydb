@@ -570,6 +570,7 @@ protected:
     TVector<ISubActor*> SubActors;
     TResourceProfilesPtr ResourceProfiles;
     NKikimrLocal::TLocalConfig LocalConfig;
+    bool WaitingForStartupConfig = true;
     bool ReadyForConnections = false; // is Hive ready for incoming connections?
     ui64 NextTabletUnlockSeqNo = 1; // sequence number for unlock events
     bool SpreadNeighbours = true; // spread tablets of the same object across cluster
@@ -683,6 +684,7 @@ protected:
     void BuildLocalConfig();
     void BuildCurrentConfig();
     void Cleanup();
+    void StartLoading();
     void MaybeLoadEverything();
 
     void Handle(TEvHive::TEvCreateTablet::TPtr&);
@@ -758,6 +760,7 @@ protected:
     void Handle(TEvPrivate::TEvProcessPendingOperations::TPtr&);
     void Handle(TEvPrivate::TEvBalancerOut::TPtr&);
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev);
+    void Handle(NConsole::TEvConfigsDispatcher::TEvGetConfigResponse::TPtr& ev);
     void Handle(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev);
     void Handle(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse::TPtr& ev);
     void Handle(NSysView::TEvSysView::TEvGetTabletIdsRequest::TPtr& ev);

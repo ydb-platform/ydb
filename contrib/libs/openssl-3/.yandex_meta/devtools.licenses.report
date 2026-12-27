@@ -33,6 +33,42 @@
 # FILE_INCLUDE - include all file data into licenses text file
 # =======================
 
+KEEP     OpenSSL AND BSD-3-Clause 02c01601bd015a99e19a4c2957056dde
+BELONGS ya.make
+    Note: matched license text is too long. Read it in the source files.
+    Scancode info:
+        Original SPDX id: OpenSSL
+        Score           : 100.00
+        Match type      : NOTICE
+        Links           : http://www.openssl.org/source/license.html, https://spdx.org/licenses/OpenSSL
+    Files with this license:
+        asm-kept/darwin-arm64/crypto/sha/sha256-armv8.S [10:14]
+        asm-kept/darwin-arm64/crypto/sha/sha512-armv8.S [10:14]
+    Scancode info:
+        Original SPDX id: BSD-3-Clause
+        Score           : 100.00
+        Match type      : NOTICE
+        Links           : http://www.opensource.org/licenses/BSD-3-Clause, https://spdx.org/licenses/BSD-3-Clause
+    Files with this license:
+        asm-kept/darwin-arm64/crypto/sha/sha256-armv8.S [10:14]
+        asm-kept/darwin-arm64/crypto/sha/sha512-armv8.S [10:14]
+    Scancode info:
+        Original SPDX id: GPL-1.0-or-later
+        Score           : 100.00
+        Match type      : NOTICE
+        Links           : http://www.gnu.org/licenses/old-licenses/gpl-1.0-standalone.html, https://spdx.org/licenses/GPL-1.0-or-later
+    Files with this license:
+        asm-kept/darwin-arm64/crypto/sha/sha256-armv8.S [10:14]
+        asm-kept/darwin-arm64/crypto/sha/sha512-armv8.S [10:14]
+    Scancode info:
+        Original SPDX id: GPL-2.0-only
+        Score           : 100.00
+        Match type      : NOTICE
+        Links           : http://www.gnu.org/licenses/gpl-2.0.html, http://www.gnu.org/licenses/gpl-2.0.txt, https://spdx.org/licenses/GPL-2.0-only
+    Files with this license:
+        asm-kept/darwin-arm64/crypto/sha/sha256-armv8.S [10:14]
+        asm-kept/darwin-arm64/crypto/sha/sha512-armv8.S [10:14]
+
 KEEP     OpenSSL              0ca0a71cc151f4dbc6bc866a63356a0e
 BELONGS ya.make
     License text:
@@ -44,7 +80,8 @@ BELONGS ya.make
         Match type      : NOTICE
         Links           : http://www.openssl.org/source/license.html, https://spdx.org/licenses/OpenSSL
     Files with this license:
-        asm/aarch64/crypto/aes/bsaes-armv8.S [10:11]
+        asm-kept/aarch64/crypto/aes/bsaes-armv8.S [10:11]
+        asm-kept/darwin-arm64/crypto/aes/bsaes-armv8.S [10:11]
 
 KEEP     Apache-2.0 AND LicenseRef-scancode-commons-clause 0f3a084411963617f06219e973c46202
 BELONGS crypto/ya.make
@@ -787,6 +824,8 @@ BELONGS apps/ya.make crypto/ya.make ya.make
         crypto/ec/ecp_nistputil.c [4:7]
         crypto/ec/ecp_nistz256.c [6:9]
         crypto/ec/ecp_oct.c [5:8]
+        crypto/ec/ecp_sm2p256.c [4:7]
+        crypto/ec/ecp_sm2p256_table.c [4:7]
         crypto/ec/ecp_smpl.c [5:8]
         crypto/ec/ecx_backend.c [4:7]
         crypto/ec/ecx_backend.h [4:7]
@@ -2030,6 +2069,7 @@ BELONGS apps/ya.make crypto/ya.make ya.make
         crypto/bn/bn_mpi.c [4:7]
         crypto/bsearch.c [4:7]
         crypto/buildinf-linux.h [7:10]
+        crypto/buildinf-osx-arm64.h [7:10]
         crypto/cast/c_cfb64.c [4:7]
         crypto/cast/c_ecb.c [4:7]
         crypto/cast/c_enc.c [4:7]
@@ -2195,7 +2235,8 @@ BELONGS ya.make
         Match type      : NOTICE
         Links           : http://www.openssl.org/source/license.html, https://spdx.org/licenses/OpenSSL
     Files with this license:
-        asm/aarch64/crypto/aes/bsaes-armv8.S [3:6]
+        asm-kept/aarch64/crypto/aes/bsaes-armv8.S [3:6]
+        asm-kept/darwin-arm64/crypto/aes/bsaes-armv8.S [3:6]
 
 KEEP     OpenSSL              ba267c38ae6f3b380ab6855874e31086
 BELONGS ya.make
@@ -2206,11 +2247,18 @@ BELONGS ya.make
         Match type      : NOTICE
         Links           : http://www.openssl.org/source/license.html, https://spdx.org/licenses/OpenSSL
     Files with this license:
-        asm/aarch64/crypto/chacha/chacha-armv8-sve.S [3:6]
-        asm/aarch64/crypto/sm3/sm3-armv8.S [3:6]
-        asm/aarch64/crypto/sm4/sm4-armv8.S [3:6]
-        asm/aarch64/crypto/sm4/vpsm4-armv8.S [3:6]
-        asm/aarch64/crypto/sm4/vpsm4_ex-armv8.S [3:6]
+        asm-kept/aarch64/crypto/chacha/chacha-armv8-sve.S [3:6]
+        asm-kept/aarch64/crypto/sm3/sm3-armv8.S [3:6]
+        asm-kept/aarch64/crypto/sm4/sm4-armv8.S [3:6]
+        asm-kept/aarch64/crypto/sm4/vpsm4-armv8.S [3:6]
+        asm-kept/aarch64/crypto/sm4/vpsm4_ex-armv8.S [3:6]
+        asm-kept/darwin-arm64/crypto/chacha/chacha-armv8-sve.S [3:6]
+        asm-kept/darwin-arm64/crypto/sha/sha256-armv8.S [3:6]
+        asm-kept/darwin-arm64/crypto/sha/sha512-armv8.S [3:6]
+        asm-kept/darwin-arm64/crypto/sm3/sm3-armv8.S [3:6]
+        asm-kept/darwin-arm64/crypto/sm4/sm4-armv8.S [3:6]
+        asm-kept/darwin-arm64/crypto/sm4/vpsm4-armv8.S [3:6]
+        asm-kept/darwin-arm64/crypto/sm4/vpsm4_ex-armv8.S [3:6]
 
 KEEP     OpenSSL              bb51ce2926795a26a083e52d4f2b8d3a
 BELONGS ya.make

@@ -1,3 +1,5 @@
+* Fixed a deadlock when a Topic producer shares a thread pool for ACK callbacks and compression. If closing would block the last available compression worker, pending writes return `Timeout` from `Close()`.
+
 * Fixed an unnecessary copy of typed rows in `TTableClient::BulkUpsert` when retries are enabled and the rows use the arena supplied in `TBulkUpsertSettings`.
 
 * Fixed a deadlock when a session wait timed out and its callback called `GetSession` on the same `TQueryClient`.

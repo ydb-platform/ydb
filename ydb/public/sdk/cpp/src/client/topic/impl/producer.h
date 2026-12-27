@@ -479,6 +479,7 @@ private:
     std::map<std::string, std::uint32_t> PartitionsIndex;
 
     TProducerSettings Settings;
+    std::shared_ptr<TWriteSessionSettings::TEventHandlers> Handlers;
     // The lease refers to the registry in Connections and the name in Settings.
     TWriterNameLease WriterNameLease;
     std::shared_ptr<TWriterMetrics> WriterMetrics;
@@ -495,6 +496,7 @@ private:
 
     mutable std::mutex GlobalLock;
     std::atomic_bool Closed = false;
+    std::atomic_bool CloseNotified = false;
     std::atomic_bool Done = false;
     TInstant CloseDeadline = TInstant::Now();
 

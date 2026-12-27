@@ -185,7 +185,7 @@ Possible errors during asynchronous replication can be grouped into the followin
 
 After fixing the cause of a critical error, you can resume asynchronous replication.
 
-[Error handling](../recipes/async-replication/migration.md#replication-overload).
+[Error handling](../database-management/async-replication/management.md#replication-overload).
 
 {% endnote %}
 
@@ -215,57 +215,10 @@ The change commit interval directly affects the barrier emission interval in the
 
 {% endnote %}
 
-## Asynchronous Replication Completion {#done}
-
-After the replication process is completed, replicas become available both for reading and writing.
-
-[Verifying readiness for cutover](../recipes/async-replication/migration.md#readiness).
-
-{% note info %}
-
-You cannot resume completed asynchronous replication.
-
-{% endnote %}
-
-{% note warning %}
-
-{{ ydb-short-name }} currently supports only **forced** completion of asynchronous replication, when no additional checks are performed for data consistency, replication lag, etc.
-
-{% endnote %}
-
-To complete asynchronous replication, use the [ALTER ASYNC REPLICATION](../yql/reference/syntax/alter-async-replication.md) YQL expression.
-
-## Dropping an Asynchronous Replication Instance {#drop}
-
-When you drop an asynchronous replication instance:
-
-* By default, the operation removes the changefeeds created for replication on the source tables. Once the changefeeds are removed, you can add and delete columns in the source tables again.
-* If you specify `FORCE`, the operation skips source cleanup. Manually remove any remaining changefeeds.
-* Optionally, all replicas are deleted.
-* Asynchronous replication instance is deleted.
-
-{% note warning %}
-
-If asynchronous replication is dropped without prior [completion](#done) and replica objects are not deleted, they will remain available only for reading. Do not use dropping as a substitute for completing replication. `DROP ASYNC REPLICATION ... CASCADE` also deletes the replica objects.
-
-{% endnote %}
-
-{% note warning %}
-
-Before running `DROP ASYNC REPLICATION` with `FORCE`, [describe the replication instance](../reference/ydb-cli/commands/scheme-describe.md) in the target database. For example, run the following command for an instance named `my_replication`.
-
-```bash
-{{ ydb-cli }} scheme describe my_replication
-```
-
-In the `Items` section, record the source object path from the `Source` column and the changefeed name from the `Changefeed` column for each changefeed. Use these values to remove the changefeeds manually when the source becomes available again. As long as a changefeed exists, restrictions on schema changes still apply to its source table.
-
-{% endnote %}
-
-To drop an asynchronous replication instance, use the [DROP ASYNC REPLICATION](../yql/reference/syntax/drop-async-replication.md) YQL expression.
-
 ## Practical Guides {#guides}
 
 - [Choosing a migration method](../recipes/async-replication/index.md).
 - [Migration using asynchronous replication](../recipes/async-replication/migration.md).
 - [Initial synchronization using a backup](../database-management/async-replication/initial-sync.md).
+- [Complete replication and enable writes to replicas](../database-management/async-replication/management.md#done). {#done}
+- [Drop a replication instance](../database-management/async-replication/management.md#drop). {#drop}

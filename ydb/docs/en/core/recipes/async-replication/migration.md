@@ -129,18 +129,7 @@ Stop writes from the application, background jobs, loaders, and redeliveries to 
 
 Before completing replication, get an up-to-date lag value using `scheme describe --stats`. If the value is unavailable, wait for reporting to resume: a missing value or a previously displayed zero does not confirm that all changes have been transferred.
 
-Get the replication state and statistics for its streams.
-
-For an ordinary synchronous secondary index, including a unique index, `source_path` points to the index. An example implementation table path is `source_path/indexImplTable`. Check the `changefeeds` array in that table description. This path example does not apply to other index types.
-
-The changefeed path depends on the object:
-
-| Object | Path |
-| --- | --- |
-| Table | `source_path/source_changefeed_name` |
-| Index implementation table | `source_path/indexImplTable/source_changefeed_name` |
-
-Use the field values from the replication description in these paths.
+Describe the replication instance. For each object, use its `source_path` and `source_changefeed_name` fields to build the topic path as shown in the [changefeed paths table](../../database-management/async-replication/initial-sync.md#changefeed-paths). Set `CDC_TOPIC` to that path and request partition statistics.
 
 ```bash
 {{ ydb-cli }} -p target scheme describe my_replication --stats --format proto-json-base64

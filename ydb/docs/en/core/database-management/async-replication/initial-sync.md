@@ -72,7 +72,9 @@ In the `changefeeds` array, find the changefeed with the name from `source_chang
 
 For an ordinary synchronous secondary index, including a unique index, `source_path` points to the index. An example implementation table path is `source_path/indexImplTable`. Check the `changefeeds` array in that table description. This path example does not apply to other index types.
 
-Also use [`scheme describe`](../../reference/ydb-cli/commands/scheme-describe.md) to check the changefeed topic settings: the presence of the `replicationConsumer` consumer, its availability policy, and the `RetentionPeriod` value. The changefeed path depends on the object:
+Also use [`scheme describe`](../../reference/ydb-cli/commands/scheme-describe.md) to check the changefeed topic settings: the presence of the `replicationConsumer` consumer, its availability policy, and the `RetentionPeriod` value.
+
+### Changefeed paths {#changefeed-paths}
 
 | Object | Changefeed path |
 | --- | --- |

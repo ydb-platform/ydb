@@ -78,7 +78,7 @@ Migration stages:
 Migration stages:
 
 1. [Create asynchronous replication](migration.md#create) on the target database.
-2. Wait for [initial synchronization to finish](migration.md#initial-sync) and [replication lag to decrease](../../database-management/async-replication/management.md#replication-lag). From creation onward, [check replication status and investigate errors](../../database-management/async-replication/management.md#replication-overload).
+2. For CDC, [wait for the initial scan to finish](../../database-management/async-replication/initial-scan.md#check-scan). For S3, after import, [start applying changes and wait for the `running` state](../../database-management/async-replication/initial-sync.md#start-replication). In both cases, wait for [replication lag to decrease](../../database-management/async-replication/management.md#replication-lag). From creation onward, [check replication status and investigate errors](../../database-management/async-replication/management.md#replication-overload).
 3. [Stop write traffic](#stopping-traffic). **Start of write downtime.** Wait for active write queries and transactions to finish.
 4. Wait for [the remaining changes to be applied](migration.md#check-replication) and [verify data readiness](migration.md#check-data).
 5. [Complete replication](migration.md#cutover) and verify that tables are writable.

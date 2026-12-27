@@ -38,15 +38,15 @@ Learn more about these commands in [{#T}](../../database-management/export-impor
 
 ### S3-compatible storage {#s3}
 
-To perform backup to an S3-compatible storage (for example, [AWS S3](https://docs.aws.amazon.com/AmazonS3/latest/dev/Introduction.html)), the `{{ ydb-cli }} export s3` command is used. Follow [the link](../../database-management/export-import/export-s3.md) to the {{ ydb-short-name }} CLI reference for information about this command.
+To perform backup to an S3-compatible storage (for example, [AWS S3](https://docs.aws.amazon.com/AmazonS3/latest/dev/Introduction.html)), the `{{ ydb-cli }} export s3` command is used. See [Export to S3](../../database-management/export-import/export-s3.md).
 
-To perform restoration from a backup created in an S3-compatible storage, the `{{ ydb-cli }} import s3` command is used. Follow [the link](../../database-management/export-import/import-s3.md) to the {{ ydb-short-name }} CLI reference for information about this command.
+To perform restoration from a backup created in an S3-compatible storage, the `{{ ydb-cli }} import s3` command is used. See [Import from S3](../../database-management/export-import/import-s3.md).
 
 ### NFS {#nfs}
 
-To perform backup to [NFS](https://en.wikipedia.org/wiki/Network_File_System) on hosts where {{ ydb-short-name }} is running, the `{{ ydb-cli }} export nfs` command is used. Follow [the link](../../database-management/export-import/export-nfs.md) to the {{ ydb-short-name }} CLI reference for information about this command.
+To perform backup to [NFS](https://en.wikipedia.org/wiki/Network_File_System) on hosts where {{ ydb-short-name }} is running, the `{{ ydb-cli }} export nfs` command is used. See [Export to NFS](../../database-management/export-import/export-nfs.md).
 
-To perform restoration from a backup created in [NFS](https://en.wikipedia.org/wiki/Network_File_System) on hosts where {{ ydb-short-name }} is running, the `{{ ydb-cli }} import nfs` command is used. Follow [the link](../../database-management/export-import/import-nfs.md) to the {{ ydb-short-name }} CLI reference for information about this command.
+To perform restoration from a backup created in [NFS](https://en.wikipedia.org/wiki/Network_File_System) on hosts where {{ ydb-short-name }} is running, the `{{ ydb-cli }} import nfs` command is used. See [Import from NFS](../../database-management/export-import/import-nfs.md).
 
 For more details on configuring NFS for backup and recovery, see the recipe [Backup and recovery via NFS](../../database-management/export-import/nfs-backup.md).
 

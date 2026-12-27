@@ -883,6 +883,11 @@ protected:
         bool ack = Planner->AcknowledgeCA(taskId, computeActor, &state);
 
         switch (state.GetState()) {
+            case NYql::NDqProto::COMPUTE_STATE_EXECUTING:
+                if (state.GetScanFinished()) {
+                    Planner->OnScanFinished(taskId);
+                }
+                break;
             case NYql::NDqProto::COMPUTE_STATE_FAILURE:
             case NYql::NDqProto::COMPUTE_STATE_FINISHED:
                 // Don't finalize stats twice.
@@ -1437,6 +1442,11 @@ protected:
                 {"traceId", TraceId()});
             YQL_ENSURE(Planner);
             bool ack = Planner->AcknowledgeCA(taskId, computeActorId, nullptr);
+            if (task.Meta.NotifyScanFinished && !record.GetSupportsScanFinished()) {
+                // Older workers never send scan notifications. Let the probe
+                // run even if the actor's initial state arrived before this reply.
+                Planner->OnScanFinished(taskId);
+            }
             if (ack) {
                 Planner->CollectTaskChannelsUpdates(task, channelsUpdates);
                 ReadResultFromTaskOutputs(task);

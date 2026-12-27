@@ -49,7 +49,7 @@ struct TGraph {
             const NYql::NDq::TStageId id(0, index);
             Graph.AddStageInfo(TStageInfo(id, Proto.GetStages(index).InputsSize(), 1, TStageInfoMeta(Transactions.front())));
             for (ui32 i = 0; i < count; ++i) {
-                Graph.AddTask(Graph.GetStageInfo(id));
+                Graph.AddTask(Graph.GetStageInfo(id)).Meta.ScanTask = Proto.GetStages(index).TableOpsSize() != 0;
             }
             ++index;
         }
@@ -302,6 +302,92 @@ Y_UNIT_TEST_SUITE(KqpPipelineScheduler) {
         UNIT_ASSERT(g.Scheduler.OnTaskFinished(1) == TVector<ui64>{4});
         UNIT_ASSERT(g.Scheduler.OnTaskFinished(2).empty());
         UNIT_ASSERT(g.Scheduler.OnTaskFinished(3) == TVector<ui64>{5});
+    }
+
+    Y_UNIT_TEST_TWIN(EmbeddedBuildScanReleasesOnlyItsProbe, Lookahead) {
+        TGraph g(Lookahead ? TMode::LOOKAHEAD : TMode::PIPELINED);
+        g.AddScan(); // probe, task 1
+        g.Add({0}, TStage::JOIN_SCAN_BUILD)->AddTableOps()->MutableReadOlapRange(); // tasks 2 and 3
+        g.Add({1}, TStage::FINAL_AGGREGATION); // task 4
+        g.Add({2}); // task 5
+        UNIT_ASSERT(g.Prepare({1, 2, 1, 1}));
+        for (const auto& task : g.Graph.GetTasks()) {
+            UNIT_ASSERT_VALUES_EQUAL(task.Meta.NotifyScanFinished, task.Id == 2 || task.Id == 3);
+        }
+        UNIT_ASSERT(g.Scheduler.OnScanFinished(1).empty());
+        if (Lookahead) {
+            g.CheckSuspended({4, 5});
+            UNIT_ASSERT(g.Scheduler.OnScanFinished(3) == TVector<ui64>{4});
+        } else {
+            g.CheckSuspended({1, 4, 5});
+            auto ready = g.Scheduler.OnScanFinished(3);
+            Sort(ready);
+            UNIT_ASSERT(ready == (TVector<ui64>{1, 4}));
+        }
+        UNIT_ASSERT(g.Scheduler.OnScanFinished(3).empty());
+        UNIT_ASSERT(g.Scheduler.OnScanFinished(2).empty());
+        UNIT_ASSERT(!g.Scheduler.IsReady(5));
+        UNIT_ASSERT(g.Scheduler.OnTaskFinished(2) == TVector<ui64>{5});
+        UNIT_ASSERT(g.Scheduler.OnTaskFinished(3).empty());
+    }
+
+    Y_UNIT_TEST_TWIN(EmbeddedBuildAndExternalBuildBothGateProbe, OrdersFirst) {
+        TGraph g;
+        g.AddScan(); // lineitem, task 1
+        g.AddScan(); // partsupp, task 2
+        g.Add({1}, TStage::JOIN_SCAN_BUILD)->AddTableOps()->MutableReadOlapRange(); // part, task 3
+        g.Add(); // supplier and nation, task 4
+        g.Add({2, 3}, TStage::JOIN_BUILD)->AddBuildInputIndices(1); // task 5
+        g.Add({0, 4}, TStage::JOIN_BUILD)->AddBuildInputIndices(1); // task 6
+        g.Add({5}, TStage::JOIN_SCAN_BUILD)->AddTableOps()->MutableReadOlapRange(); // orders, task 7
+        g.Add({6}); // task 8
+        UNIT_ASSERT(g.Prepare({1, 1, 1, 1, 1, 1, 1, 1}));
+        g.CheckSuspended({1, 2, 6, 8});
+        UNIT_ASSERT(g.Scheduler.OnScanFinished(3).empty());
+        auto ready = g.Scheduler.OnTaskFinished(4);
+        Sort(ready);
+        UNIT_ASSERT(ready == (TVector<ui64>{2, 6}));
+        UNIT_ASSERT(g.Scheduler.OnTaskFinished(3).empty());
+
+        ready = OrdersFirst ? g.Scheduler.OnScanFinished(7) : g.Scheduler.OnTaskFinished(5);
+        UNIT_ASSERT(ready.empty());
+        UNIT_ASSERT(!g.Scheduler.IsReady(1));
+        ready = OrdersFirst ? g.Scheduler.OnTaskFinished(5) : g.Scheduler.OnScanFinished(7);
+        Sort(ready);
+        UNIT_ASSERT(ready == (TVector<ui64>{1, 8}));
+    }
+
+    Y_UNIT_TEST(EmbeddedBuildFinishesWithoutScanNotification) {
+        TGraph g;
+        g.AddScan();
+        g.Add({0}, TStage::JOIN_SCAN_BUILD)->AddTableOps()->MutableReadOlapRange();
+        g.Add({1}, TStage::FINAL_AGGREGATION);
+        g.Add({2});
+        UNIT_ASSERT(g.Prepare({1, 1, 1, 1}));
+        g.CheckSuspended({1, 3, 4});
+        auto ready = g.Scheduler.OnTaskFinished(2);
+        Sort(ready);
+        UNIT_ASSERT(ready == (TVector<ui64>{1, 3, 4}));
+        UNIT_ASSERT(g.Scheduler.OnScanFinished(2).empty());
+    }
+
+    Y_UNIT_TEST(EmptyEmbeddedBuild) {
+        TGraph g;
+        g.AddScan();
+        g.Add({0}, TStage::JOIN_SCAN_BUILD)->AddTableOps()->MutableReadOlapRange();
+        g.Add({1});
+        UNIT_ASSERT(g.Prepare({1, 0, 1}));
+        g.CheckSuspended({});
+    }
+
+    Y_UNIT_TEST(InvalidEmbeddedBuildFallsBack) {
+        TGraph g;
+        g.AddScan();
+        g.Add({0}, TStage::JOIN_SCAN_BUILD); // Missing the local scan.
+        g.Add({1}, TStage::JOIN_SCAN_BUILD)->AddTableOps()->MutableReadOlapRange();
+        UNIT_ASSERT(!g.Prepare({1, 1, 1}));
+        g.CheckSuspended({});
+        UNIT_ASSERT(!g.Graph.GetTask(3).Meta.NotifyScanFinished);
     }
 
     Y_UNIT_TEST(InvalidJoinInputsFallBack) {

@@ -93,6 +93,8 @@ message TEvComputeActorState {
     optional TDqComputeActorStats Stats = 6;
     optional NYql.NDqProto.StatusIds.StatusCode StatusCode = 7;
     optional TComputeActorExtraData ExtraData = 8;
+    // The local scan has ended. The compute actor is still executing.
+    optional bool ScanFinished = 9;
 };
 
 message TEvComputeStateRequest {

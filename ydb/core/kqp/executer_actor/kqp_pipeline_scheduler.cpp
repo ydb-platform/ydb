@@ -74,11 +74,13 @@ bool TKqpPipelineScheduler::Prepare(TKqpTasksGraph& graph) {
         if (it == stages.end()) {
             return fallback("disconnected transactions");
         }
-        const auto addPrerequisite = [&](ui32 inputStage) {
+        const auto addPrerequisite = [&](std::optional<ui32> inputStage) {
             const size_t pipeline = Pipelines.size();
             Pipelines.emplace_back().Continuation = continuation;
             ++Pipelines[continuation].Dependencies;
-            stack.push_back({inputStage, pipeline, true});
+            if (inputStage) {
+                stack.push_back({*inputStage, pipeline, true});
+            }
             return pipeline;
         };
         const auto& stage = tx->GetStages(index);
@@ -93,6 +95,23 @@ bool TKqpPipelineScheduler::Prepare(TKqpTasksGraph& graph) {
                     stack.push_back({input.GetStageIndex(), continuation, false, probe});
                 }
                 break;
+            case TStage::JOIN_SCAN_BUILD: {
+                if (stage.InputsSize() != 1 || stage.BuildInputIndicesSize() || stage.SourcesSize() ||
+                    stage.SinksSize() || stage.TableOpsSize() != 1 || !stage.GetTableOps(0).HasReadOlapRange()) {
+                    return fallback("invalid embedded build scan");
+                }
+                // Run the join immediately to read its own build side. The
+                // external probe waits for scan completion, not task completion.
+                start = addPrerequisite(std::nullopt);
+                auto& build = Pipelines[*start];
+                build.WaitingForInputTask = !it->second.Tasks.empty();
+                if (mode == TMode::LOOKAHEAD) {
+                    build.Probe = ProbeScans.size();
+                    ProbeScans.emplace_back();
+                }
+                stack.push_back({stage.GetInputs(0).GetStageIndex(), continuation, false, build.Probe});
+                break;
+            }
             case TStage::JOIN_BUILD: {
                 THashMap<ui32, ui32> inputs;
                 for (const auto& input : stage.GetInputs()) {
@@ -148,6 +167,12 @@ bool TKqpPipelineScheduler::Prepare(TKqpTasksGraph& graph) {
             } else {
                 Tasks[taskId].Ready = true;
             }
+            if (stage.GetPipelineBreaker() == TStage::JOIN_SCAN_BUILD) {
+                if (!graph.GetTask(taskId).Meta.ScanTask) {
+                    return fallback("embedded build has no scan actor");
+                }
+                Tasks[taskId].ScanFinish = *start;
+            }
             if (feedsBreaker) {
                 Tasks[taskId].Finish = continuation;
                 Pipelines[continuation].WaitingForInputTask = true;
@@ -173,6 +198,7 @@ bool TKqpPipelineScheduler::Prepare(TKqpTasksGraph& graph) {
     }
     for (auto& task : graph.GetTasks()) {
         task.Meta.CreateSuspended = !IsReady(task.Id);
+        task.Meta.NotifyScanFinished = Tasks[task.Id].ScanFinish != 0;
     }
     YDB_LOG_DEBUG("Prepared query pipelines", {"pipelines", Pipelines.size()});
     return true;
@@ -202,11 +228,22 @@ void TKqpPipelineScheduler::Activate(size_t index, TVector<ui64>* newlyReady) {
     }
 }
 
-TVector<ui64> TKqpPipelineScheduler::OnTaskFinished(ui64 taskId) {
+TVector<ui64> TKqpPipelineScheduler::OnScanFinished(ui64 taskId) {
     TVector<ui64> ready;
-    size_t index = Tasks[taskId].Finish;
+    FinishInput(Tasks[taskId].ScanFinish, ready);
+    return ready;
+}
+
+TVector<ui64> TKqpPipelineScheduler::OnTaskFinished(ui64 taskId) {
+    // A successful task may have short-circuited before the scan finished.
+    auto ready = OnScanFinished(taskId);
+    FinishInput(Tasks[taskId].Finish, ready);
+    return ready;
+}
+
+void TKqpPipelineScheduler::FinishInput(size_t index, TVector<ui64>& ready) {
     if (!index || !Pipelines[index].WaitingForInputTask) {
-        return ready;
+        return;
     }
     Pipelines[index].WaitingForInputTask = false;
     while (index && !Pipelines[index].WaitingForInputTask && !Pipelines[index].Dependencies) {
@@ -218,7 +255,6 @@ TVector<ui64> TKqpPipelineScheduler::OnTaskFinished(ui64 taskId) {
             Activate(index, &ready);
         }
     }
-    return ready;
 }
 
 } // namespace NKikimr::NKqp

@@ -1103,6 +1103,7 @@ public:
 
         auto reply = MakeHolder<TEvKqpNode::TEvStartKqpTasksResponse>();
         reply->Record.SetTxId(txId);
+        reply->Record.SetSupportsScanFinished(true);
 
         NComputeActor::TComputeStagesWithScan computesByStage;
 

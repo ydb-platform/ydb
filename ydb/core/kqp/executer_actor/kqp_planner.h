@@ -95,6 +95,7 @@ public:
     std::unique_ptr<IEventHandle> PlanExecution();
     std::unique_ptr<IEventHandle> AssignTasksToNodes();
     bool AcknowledgeCA(ui64 taskId, TActorId computeActor, const NYql::NDqProto::TEvComputeActorState* state);
+    void OnScanFinished(ui64 taskId);
     bool CompletedCA(ui64 taskId, TActorId computeActor, bool success = false);
     void TaskNotStarted(ui64 taskId);
     void RequestNotStarted(ui64 requestId);

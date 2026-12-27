@@ -370,6 +370,7 @@ struct TTaskMeta {
     TActorId ResultChannelActorId;
     bool Completed = false;
     bool CreateSuspended = false;
+    bool NotifyScanFinished = false;
     THashMap<TString, TString> TaskParams; // Params for sources/sinks
     TVector<TString> ReadRanges;           // Partitioning for sources
     THashMap<TString, TString> SecureParams;

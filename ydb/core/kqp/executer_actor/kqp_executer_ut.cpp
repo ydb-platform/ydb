@@ -312,6 +312,67 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
         UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "Expected default, maxed, maxed-1 or maxed-2");
     }
 
+    Y_UNIT_TEST_TWIN(PartialQueryExecutionFusedBuildScan, LegacyWorker) {
+        using NYql::NDq::TEvDqCompute::TEvState;
+        auto settings = TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetAllowOlapDataQuery(true);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
+        for (const TString& table : {TString("ScanLeft"), TString("ScanRight")}) {
+            const auto create = kikimr.RunCall([&] {
+                return db.ExecuteQuery("CREATE TABLE " + table + " (k Int32 NOT NULL, v Int32 NOT NULL, PRIMARY KEY (k)) "
+                    "PARTITION BY HASH(k) WITH (STORE = COLUMN, PARTITION_COUNT = 2);",
+                    NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+            const auto insert = kikimr.RunCall([&] {
+                return db.ExecuteQuery("INSERT INTO " + table + " (k, v) VALUES (1, 2), (2, 1);",
+                    NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            });
+            UNIT_ASSERT_C(insert.IsSuccess(), insert.GetIssues().ToString());
+        }
+
+        const auto starts = runtime.AddObserver<TEvKqpNode::TEvStartKqpTasksResponse>([](auto& ev) {
+            if (LegacyWorker) {
+                ev->Get()->Record.ClearSupportsScanFinished();
+            }
+        });
+        TBlockEvents<TEvState> scans(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetScanFinished();
+        });
+        THashSet<TActorId> resumed;
+        const auto runs = runtime.AddObserver<NYql::NDq::TEvDqCompute::TEvRun>([&](auto& ev) {
+            UNIT_ASSERT(resumed.insert(ev->GetRecipientRewrite()).second);
+        });
+        auto query = kikimr.RunInThreadPool([&] {
+            return db.ExecuteQuery(R"(
+                PRAGMA ydb.EnablePartialQueryExecution = 'pipelined';
+                PRAGMA ydb.UseBlockHashJoin = 'true';
+                PRAGMA ydb.OptShuffleElimination = 'true';
+                PRAGMA ydb.CostBasedOptimizationLevel = '4';
+                PRAGMA ydb.OptimizerHints = 'JoinType(a b Shuffle) JoinOrder(a b)';
+                SELECT a.k, b.v FROM ScanLeft AS a JOIN ScanRight AS b ON a.v = b.k ORDER BY a.k;
+            )", NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        });
+        if (!LegacyWorker) {
+            runtime.WaitFor("fused build scan", [&] {
+                return !scans.empty() || query.HasValue() || query.HasException();
+            }, TDuration::Seconds(10));
+            UNIT_ASSERT(!scans.empty());
+            UNIT_ASSERT(resumed.empty());
+            // A single notification must suffice even if other scans are still running.
+            scans.Unblock(1);
+        }
+        const auto result = runtime.WaitFuture(query, TDuration::Seconds(30));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(!resumed.empty());
+        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(result.GetResultSet(0)), "[[1;1];[2;2]]");
+    }
+
     Y_UNIT_TEST_TWIN(PartialQueryExecutionColumnScan, Separated) {
         using NScanPrivate::TEvScanExchange;
         using TMode = NKqpProto::TPartialQueryExecution;

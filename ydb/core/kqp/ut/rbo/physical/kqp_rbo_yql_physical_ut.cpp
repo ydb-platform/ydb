@@ -3148,7 +3148,7 @@ PRAGMA ydb.OptimizerHints = '
                              << plan << "\n" << ast);
     }
 
-    Y_UNIT_TEST_TWIN(PipelineKeepsPartitionedBuildScanSeparate, ServiceEnabled) {
+    Y_UNIT_TEST_TWIN(PipelineRecognizesFusedBuildScan, ServiceEnabled) {
         const TVector<TString> tables = {"a", "b"};
         auto settings = MakeHashCompatibilitySettings(tables);
         if (ServiceEnabled) {
@@ -3172,14 +3172,13 @@ PRAGMA ydb.OptimizerHints = '
                 return TStringBuf(stage.GetProgramAst()).Contains("BlockHashJoinCore");
             });
             UNIT_ASSERT_C(join != stages.end(), query.GetQueryAst());
-            UNIT_ASSERT_VALUES_EQUAL_C(join->InputsSize(), pipelined ? 2 : 1, query.GetQueryAst());
+            UNIT_ASSERT_VALUES_EQUAL_C(join->InputsSize(), 1, query.GetQueryAst());
             UNIT_ASSERT(join->GetInputs(0).GetHashShuffle().HasColumnShardHashV1());
-            if (pipelined) {
-                UNIT_ASSERT(join->GetInputs(1).HasMap());
-                UNIT_ASSERT(join->GetPipelineBreaker() == NKqpProto::TKqpPhyStage::JOIN_BUILD);
-                UNIT_ASSERT_VALUES_EQUAL(join->BuildInputIndicesSize(), 1);
-                UNIT_ASSERT_VALUES_EQUAL(join->GetBuildInputIndices(0), 1);
-            }
+            UNIT_ASSERT_VALUES_EQUAL(join->TableOpsSize(), 1);
+            UNIT_ASSERT(join->GetTableOps(0).HasReadOlapRange());
+            UNIT_ASSERT_VALUES_EQUAL(join->BuildInputIndicesSize(), 0);
+            using TStage = NKqpProto::TKqpPhyStage;
+            UNIT_ASSERT(join->GetPipelineBreaker() == (pipelined ? TStage::JOIN_SCAN_BUILD : TStage::NONE));
         };
         check("PRAGMA ydb.EnablePartialQueryExecution = 'default';", false);
         check("", ServiceEnabled);

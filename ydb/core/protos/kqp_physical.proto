@@ -682,6 +682,8 @@ message TKqpPhyStage {
         FINAL_AGGREGATION = 1;
         JOIN_BUILD = 2;
         UNSUPPORTED = 3;
+        // The build scan is local to the join. Its only input is the probe.
+        JOIN_SCAN_BUILD = 4;
     }
     EPipelineBreaker PipelineBreaker = 21;
     // Independent build arguments, matching TKqpPhyConnection.InputIndex.

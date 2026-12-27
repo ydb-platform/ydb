@@ -71,6 +71,32 @@ ui32 GetJoinBuildSide(const TExprNode::TPtr& join) {
     return 1;
 }
 
+// A scan completion can release the probe only when the scan supplies
+// the build side exclusively and the build needs no data from the probe.
+bool HasEmbeddedScanBuild(const TDqPhyStage& stage, const NKqpProto::TKqpPhyStage& proto) {
+    const auto program = stage.Program();
+    if (proto.InputsSize() != 1 || program.Args().Size() != 1 ||
+        proto.TableOpsSize() != 1 || !proto.GetTableOps(0).HasReadOlapRange()) {
+        return false;
+    }
+
+    const auto join = FindNode(program.Body().Ptr(), IsPipelineJoin);
+    if (!join || !join->IsCallable("BlockHashJoinCore")) {
+        return false;
+    }
+    const auto isInput = [arg = program.Args().Arg(0).Raw()](const TExprNode::TPtr& node) {
+        return node.Get() == arg;
+    };
+    const auto isScan = [](const TExprNode::TPtr& node) {
+        return node->IsCallable({"KqpWideReadOlapTableRanges", "KqpBlockReadOlapTableRanges"});
+    };
+    const ui32 side = GetJoinBuildSide(join);
+    const auto build = join->ChildPtr(side);
+    const auto probe = join->ChildPtr(1 - side);
+    return FindNode(build, isScan) && !FindNode(build, isInput) &&
+        FindNode(probe, isInput) && !FindNode(probe, isScan);
+}
+
 // A fused stage can run independent builds together if all joins lie on one
 // probe path. Each build must consume exactly one distinct stage argument.
 bool CollectJoinBuildInputs(const TDqPhyStage& stage, const TNodeOnNodeOwnedMap& dictionaries,
@@ -163,9 +189,16 @@ void ClassifyPipelineStage(const TDqPhyStage& stage, NKqpProto::TKqpPhyStage& pr
     });
 
     if (joinCount && proto.GetPipelineBreaker() != TStage::UNSUPPORTED) {
+        if (proto.GetPipelineBreaker() != TStage::NONE || stage.Inputs().Size() != proto.InputsSize()) {
+            proto.SetPipelineBreaker(TStage::UNSUPPORTED);
+            return;
+        }
+        if (joinCount == 1 && HasEmbeddedScanBuild(stage, proto)) {
+            proto.SetPipelineBreaker(TStage::JOIN_SCAN_BUILD);
+            return;
+        }
         TVector<ui32> builds;
-        if (proto.GetPipelineBreaker() != TStage::NONE || stage.Inputs().Size() != proto.InputsSize() ||
-            !CollectJoinBuildInputs(stage, dictionaries, joinCount, builds)) {
+        if (!CollectJoinBuildInputs(stage, dictionaries, joinCount, builds)) {
             proto.SetPipelineBreaker(TStage::UNSUPPORTED);
             return;
         }

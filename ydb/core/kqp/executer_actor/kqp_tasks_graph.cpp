@@ -337,6 +337,9 @@ void FillTableMeta(const TStageInfo& stageInfo, NKikimrTxDataShard::TKqpTransact
 void FillTaskMeta(const TStageInfo& stageInfo, const TTask& task, NYql::NDqProto::TDqTask& taskDesc) {
     if (task.Meta.ScanTask || (stageInfo.Meta.IsSysView() && task.Meta.Reads.Defined())) {
         NKikimrTxDataShard::TKqpTransaction::TScanTaskMeta protoTaskMeta;
+        if (task.Meta.NotifyScanFinished) {
+            protoTaskMeta.SetNotifyScanFinished(true);
+        }
 
         FillTableMeta(stageInfo, protoTaskMeta.MutableTable());
         if (stageInfo.Meta.TableConstInfo->SysViewInfo) {

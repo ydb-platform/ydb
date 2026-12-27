@@ -250,6 +250,15 @@ void TKqpScanComputeActor::Handle(TEvScanExchange::TEvFetcherFinished::TPtr& ev)
     Y_ABORT_UNLESS(Fetchers.erase(ev->Sender) == 1);
     if (Fetchers.size() == 0) {
         ScanData->Finish();
+        if (Meta.GetNotifyScanFinished()) {
+            // Report the end of the build input even when the join is still
+            // draining buffered batches. Its probe may be suspended until now.
+            auto state = MakeHolder<TEvDqCompute::TEvState>();
+            state->Record.SetTaskId(GetTask().GetId());
+            state->Record.SetState(NDqProto::COMPUTE_STATE_EXECUTING);
+            state->Record.SetScanFinished(true);
+            Send(ExecuterId, state.Release(), IEventHandle::FlagTrackDelivery);
+        }
         DoExecute();
     }
 }

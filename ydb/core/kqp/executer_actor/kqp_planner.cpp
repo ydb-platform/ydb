@@ -978,6 +978,14 @@ void TKqpPlanner::RunSuspendedTask(const TTask& task) {
     }
 }
 
+void TKqpPlanner::OnScanFinished(ui64 taskId) {
+    if (PipelineScheduler && !ShuttingDown) {
+        for (ui64 ready : PipelineScheduler->OnScanFinished(taskId)) {
+            RunSuspendedTask(TasksGraph.GetTask(ready));
+        }
+    }
+}
+
 bool TKqpPlanner::CompletedCA(ui64 taskId, TActorId computeActor, bool success) {
     auto& task = TasksGraph.GetTask(taskId);
     if (task.Meta.Completed) {

@@ -350,7 +350,8 @@ THolder<IComputationGraph> ConstructJoinGraphStream(EJoinKind joinKind, ETestedJ
                                         descr.LeftSource.KeyColumnIndexes, descr.RightSource.KeyColumnIndexes,
                                         renames.Left, renames.Right,
                                         pb.NewStreamType(pb.NewMultiType(blockResultTypes)),
-                                        joinSettings, descr.LeftFilter, descr.RightFilter, descr.CommonFilter);
+                                        joinSettings, descr.LeftFilter, descr.RightFilter, descr.CommonFilter,
+                                        descr.BlockFilters);
         }
         case ETestedJoinAlgo::kScalarHash: {
             return pb.FromFlow(dqPb.DqScalarHashJoin(

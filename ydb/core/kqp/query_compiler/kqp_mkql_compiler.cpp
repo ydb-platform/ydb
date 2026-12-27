@@ -307,8 +307,9 @@ TRuntimeNode CompileHashJoinCore(const TExprNode& node, TMkqlBuildContext& build
     const auto returnType = NCommon::BuildType(*node.GetTypeAnn(), pgmBuilder, errorStream);
     YQL_ENSURE(returnType, "Failed to build return type: " << errorStream.Str());
 
-    const auto renames = MakeHashJoinRenames(GetWideComponentsCount(leftInput.GetStaticType()) - isBlock,
-        GetWideComponentsCount(rightInput.GetStaticType()) - isBlock, joinKind);
+    const auto leftCols = GetWideComponentsCount(leftInput.GetStaticType()) - isBlock;
+    const auto rightCols = GetWideComponentsCount(rightInput.GetStaticType()) - isBlock;
+    const auto renames = MakeHashJoinRenames(leftCols, rightCols, joinKind);
     auto settings = ParseHashJoinSettings(join.Settings().Ref(), leftKeyColumns.size());
     settings.Mark = joinKind.Mark;
 
@@ -318,29 +319,46 @@ TRuntimeNode CompileHashJoinCore(const TExprNode& node, TMkqlBuildContext& build
         }
         return node.Child(index);
     };
+    const auto* leftLambda = filterAt(TJoinCore::idx_LeftFilter);
+    const auto* rightLambda = filterAt(TJoinCore::idx_RightFilter);
+    const auto* commonLambda = filterAt(TJoinCore::idx_CommonFilter);
+
+    const auto isBlockLambda = [](const TExprNode* lambda, size_t scalarArgs) {
+        return isBlock && lambda && lambda->Head().ChildrenSize() == scalarArgs + 1;
+    };
+    const bool hasBlockFilter =
+        isBlockLambda(leftLambda, leftCols) ||
+        isBlockLambda(rightLambda, rightCols) ||
+        isBlockLambda(commonLambda, leftCols + rightCols);
+    if (hasBlockFilter) {
+        YQL_ENSURE(!leftLambda || isBlockLambda(leftLambda, leftCols), "Mixed scalar and block join filters");
+        YQL_ENSURE(!rightLambda || isBlockLambda(rightLambda, rightCols), "Mixed scalar and block join filters");
+        YQL_ENSURE(!commonLambda || isBlockLambda(commonLambda, leftCols + rightCols), "Mixed scalar and block join filters");
+    }
+
     NMiniKQL::TDqProgramBuilder::TJoinFilterLambda leftFilter;
-    if (const auto* lambda = filterAt(TJoinCore::idx_LeftFilter)) {
-        leftFilter = [lambda, &buildCtx](TRuntimeNode::TList leftInputs) {
-            return MkqlBuildLambda(*lambda, buildCtx, leftInputs);
+    if (leftLambda) {
+        leftFilter = [leftLambda, &buildCtx](TRuntimeNode::TList leftInputs) {
+            return MkqlBuildLambda(*leftLambda, buildCtx, leftInputs);
         };
     }
     NMiniKQL::TDqProgramBuilder::TJoinFilterLambda rightFilter;
-    if (const auto* lambda = filterAt(TJoinCore::idx_RightFilter)) {
-        rightFilter = [lambda, &buildCtx](TRuntimeNode::TList rightInputs) {
-            return MkqlBuildLambda(*lambda, buildCtx, rightInputs);
+    if (rightLambda) {
+        rightFilter = [rightLambda, &buildCtx](TRuntimeNode::TList rightInputs) {
+            return MkqlBuildLambda(*rightLambda, buildCtx, rightInputs);
         };
     }
     NMiniKQL::TDqProgramBuilder::TJoinCommonFilterLambda commonFilter;
-    if (const auto* lambda = filterAt(TJoinCore::idx_CommonFilter)) {
-        commonFilter = [lambda, &buildCtx](TRuntimeNode::TList leftInputs, TRuntimeNode::TList rightInputs) {
+    if (commonLambda) {
+        commonFilter = [commonLambda, &buildCtx](TRuntimeNode::TList leftInputs, TRuntimeNode::TList rightInputs) {
             leftInputs.insert(leftInputs.end(), rightInputs.begin(), rightInputs.end());
-            return MkqlBuildLambda(*lambda, buildCtx, leftInputs);
+            return MkqlBuildLambda(*commonLambda, buildCtx, leftInputs);
         };
     }
 
     if constexpr (isBlock) {
         return pgmBuilder.DqBlockHashJoin(leftInput, rightInput, joinKind.Kind, leftKeyColumns, rightKeyColumns,
-            renames.Left, renames.Right, returnType, settings, leftFilter, rightFilter, commonFilter);
+            renames.Left, renames.Right, returnType, settings, leftFilter, rightFilter, commonFilter, hasBlockFilter);
     } else {
         return pgmBuilder.DqScalarHashJoin(leftInput, rightInput, joinKind.Kind, leftKeyColumns, rightKeyColumns,
             renames.Left, renames.Right, returnType, settings, leftFilter, rightFilter, commonFilter);

@@ -663,8 +663,43 @@ void MakeHashJoinColumnsNullable(TTypeAnnotationNode::TListType& columns, TExprC
 }
 
 TStatus AnnotateHashJoinCoreFilter(TExprNode::TPtr& filter, const TTypeAnnotationNode::TListType& argTypes,
-    TExprContext& ctx)
+    TExprContext& ctx, bool allowBlock)
 {
+    if (allowBlock && filter->IsLambda() && filter->Head().ChildrenSize() == argTypes.size() + 1) {
+        TTypeAnnotationNode::TListType blockArgTypes;
+        blockArgTypes.reserve(argTypes.size() + 1);
+        for (const auto* argType : argTypes) {
+            blockArgTypes.push_back(ctx.MakeType<TBlockExprType>(argType));
+        }
+        blockArgTypes.push_back(ctx.MakeType<TScalarExprType>(ctx.MakeType<TDataExprType>(EDataSlot::Uint64)));
+        if (!UpdateLambdaAllArgumentsTypes(filter, blockArgTypes, ctx)) {
+            return TStatus::Error;
+        }
+        if (!filter->GetTypeAnn()) {
+            return TStatus::Repeat;
+        }
+        const auto& body = filter->Tail();
+        const TTypeAnnotationNode* itemType = nullptr;
+        if (body.GetTypeAnn()->GetKind() == ETypeAnnotationKind::Block) {
+            itemType = body.GetTypeAnn()->Cast<TBlockExprType>()->GetItemType();
+        } else if (body.GetTypeAnn()->GetKind() == ETypeAnnotationKind::Scalar) {
+            itemType = body.GetTypeAnn()->Cast<TScalarExprType>()->GetItemType();
+        } else {
+            ctx.AddError(TIssue(ctx.GetPosition(body.Pos()),
+                TStringBuilder() << "Expected Block or Scalar type for block join filter, got " << *body.GetTypeAnn()));
+            return TStatus::Error;
+        }
+        const auto* dataType = RemoveOptionalType(itemType);
+        if (dataType->GetKind() != ETypeAnnotationKind::Data ||
+            dataType->Cast<TDataExprType>()->GetSlot() != EDataSlot::Bool)
+        {
+            ctx.AddError(TIssue(ctx.GetPosition(body.Pos()),
+                TStringBuilder() << "Expected Bool or Optional<Bool> item type for block join filter, got " << *itemType));
+            return TStatus::Error;
+        }
+        return TStatus::Ok;
+    }
+
     auto status = ConvertToLambda(filter, ctx, argTypes.size());
     if (status.Level != TStatus::Ok) {
         return status;
@@ -688,7 +723,6 @@ template <typename TJoinCore>
 TStatus PrepareHashJoinCoreTypes(const TExprNode::TPtr& node, TTypeAnnotationNode::TListType& leftItemTypes,
     TTypeAnnotationNode::TListType& rightItemTypes, TStringBuf joinType, TExprContext& ctx)
 {
-    // Filters see the same packed column types as the output.
     if (joinType == "Full") {
         MakeHashJoinColumnsNullable(leftItemTypes, ctx);
     }
@@ -696,16 +730,17 @@ TStatus PrepareHashJoinCoreTypes(const TExprNode::TPtr& node, TTypeAnnotationNod
         MakeHashJoinColumnsNullable(rightItemTypes, ctx);
     }
 
+    constexpr bool allowBlock = std::is_same_v<TJoinCore, TDqBlockHashJoinCore>;
     const auto childrenSize = node->ChildrenSize();
     if (childrenSize > TJoinCore::idx_LeftFilter) {
-        auto status = AnnotateHashJoinCoreFilter(node->ChildRef(TJoinCore::idx_LeftFilter), leftItemTypes, ctx);
+        auto status = AnnotateHashJoinCoreFilter(node->ChildRef(TJoinCore::idx_LeftFilter), leftItemTypes, ctx, allowBlock);
         if (status.Level != TStatus::Ok) {
             return status;
         }
     }
 
     if (childrenSize > TJoinCore::idx_RightFilter) {
-        auto status = AnnotateHashJoinCoreFilter(node->ChildRef(TJoinCore::idx_RightFilter), rightItemTypes, ctx);
+        auto status = AnnotateHashJoinCoreFilter(node->ChildRef(TJoinCore::idx_RightFilter), rightItemTypes, ctx, allowBlock);
         if (status.Level != TStatus::Ok) {
             return status;
         }
@@ -714,7 +749,7 @@ TStatus PrepareHashJoinCoreTypes(const TExprNode::TPtr& node, TTypeAnnotationNod
     if (childrenSize > TJoinCore::idx_CommonFilter) {
         auto commonInputs = leftItemTypes;
         commonInputs.insert(commonInputs.end(), rightItemTypes.begin(), rightItemTypes.end());
-        auto status = AnnotateHashJoinCoreFilter(node->ChildRef(TJoinCore::idx_CommonFilter), commonInputs, ctx);
+        auto status = AnnotateHashJoinCoreFilter(node->ChildRef(TJoinCore::idx_CommonFilter), commonInputs, ctx, allowBlock);
         if (status.Level != TStatus::Ok) {
             return status;
         }

@@ -248,7 +248,8 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
 
         return ctx.HolderFactory.Create<TStreamValue>(
             ctx, Streams_, std::move(layouts), std::move(markConverter), std::move(markKeys), Meta_.get(),
-            TPackedTuplePairFilter::TryCreate(ctx, Filters_, userTypes, Meta_->KeyColumns, Meta_->ColumnPermutation));
+            TPackedTuplePairFilter::TryCreate(ctx, Filters_, userTypes, Meta_->KeyColumns, Meta_->ColumnPermutation),
+            Filters_);
     }
 
   private:
@@ -261,7 +262,8 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
                      TSides<std::unique_ptr<IBlockLayoutConverter>> converters,
                      std::unique_ptr<IBlockLayoutConverter> markConverter, std::optional<TMarkJoinKeys> markKeys,
                      const TDqBlockJoinContext* meta,
-                     std::optional<TPackedTuplePairFilter> pairFilter)
+                     std::optional<TPackedTuplePairFilter> pairFilter,
+                     const TJoinFilters& filters)
             : TBase(memInfo)
             , Meta_(meta)
             , Converters_(std::move(converters))
@@ -280,6 +282,9 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
                        .Probe = Converters_.Probe.get()},
                       ctx.ArrowMemoryPool)
             , PairFilter_(std::move(pairFilter))
+            , BlockPairFilter_(TBlockPairFilter::TryCreate(
+                  ctx, filters, {.Build = Converters_.Build.get(), .Probe = Converters_.Probe.get()},
+                  meta->ColumnPermutation))
             , OutputRows_(MakeJoinOutputRowsCounter(ctx))
         {}
 
@@ -299,7 +304,8 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
                         Sprintf("runtime(%i) vs compile-time(%i) tuple width mismatch", width, expectedSize));
             const auto flushSink = [&](auto flush) { WriteFlushToOutput(output, std::move(flush)); };
             switch (RunPackedHashJoinBatch(*Ctx_, Join_, Output_, flushSink,
-                                           PairFilter_ ? &*PairFilter_ : nullptr)) {
+                                           PairFilter_ ? &*PairFilter_ : nullptr,
+                                           BlockPairFilter_ ? &*BlockPairFilter_ : nullptr)) {
             case EFetchResult::One:
                 return NYql::NUdf::EFetchStatus::Ok;
             case EFetchResult::Yield:
@@ -320,6 +326,7 @@ template <TPhysicalJoin Join> class TBlockHashJoinWrapper : public TMutableCompu
         TComputationContext* Ctx_;
         TRenamesPackedTupleOutput<Join> Output_;
         std::optional<TPackedTuplePairFilter> PairFilter_;
+        std::optional<TBlockPairFilter> BlockPairFilter_;
         NYql::NUdf::TCounter OutputRows_;
     };
 

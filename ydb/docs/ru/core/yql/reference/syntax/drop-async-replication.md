@@ -1,6 +1,6 @@
 # DROP ASYNC REPLICATION
 
-Вызов `DROP ASYNC REPLICATION` удаляет экземпляр [асинхронной репликации](../../../database-management/async-replication/principles.md). Вместе с экземпляром асинхронной репликации [могут быть удалены](../../../database-management/async-replication/principles.md#drop):
+Вызов `DROP ASYNC REPLICATION` удаляет экземпляр [асинхронной репликации](../../../concepts/async-replication.md). Вместе с экземпляром асинхронной репликации [могут быть удалены](../../../concepts/async-replication.md#drop):
 
 * автоматически созданные [потоки изменений](../../../concepts/glossary.md#changefeed) (по умолчанию);
 * [объекты-реплики](../../../concepts/glossary.md#replica-object) (опционально).

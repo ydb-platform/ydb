@@ -52,7 +52,7 @@ To pause change application, set the replication state to `PAUSED`. The source c
 
 ## Recover from an error {#replication-overload}
 
-If the instance description contains `error`, read the message and resolve the cause. Error classes are described in the [conceptual article](principles.md#error-handling).
+If the instance description contains `error`, read the message and resolve the cause. Error classes are described in the [conceptual article](../../concepts/async-replication.md#error-handling).
 
 After fixing the cause of a critical error, you can resume asynchronous replication without dropping the instance. First pause it, then set its state to `STANDBY`:
 
@@ -61,7 +61,7 @@ ALTER ASYNC REPLICATION my_replication SET (STATE = 'PAUSED');
 ALTER ASYNC REPLICATION my_replication SET (STATE = 'STANDBY');
 ```
 
-Make sure the pause and processing of accumulated changes fit within the [change availability period](principles.md#availability-period). For details, see [ALTER ASYNC REPLICATION](../../yql/reference/syntax/alter-async-replication.md).
+Make sure the pause and processing of accumulated changes fit within the [change availability period](../../concepts/async-replication.md#availability-period). For details, see [ALTER ASYNC REPLICATION](../../yql/reference/syntax/alter-async-replication.md).
 
 ## Asynchronous Replication Completion {#done}
 

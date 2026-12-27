@@ -40,9 +40,6 @@ items:
   - name: "Overview: purpose and use cases"
     href: async-replication/index.md
     when: feature_async_replication
-  - name: How it works, consistency, and restrictions
-    href: async-replication/principles.md
-    when: feature_async_replication
   - name: Start replication with an initial scan
     href: async-replication/initial-scan.md
   - name: Initial synchronization using backup and restore

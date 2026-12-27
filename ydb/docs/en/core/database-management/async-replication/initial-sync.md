@@ -1,8 +1,8 @@
 # Initial Synchronization for Asynchronous Replication Using Backup and Restore
 
-With this initial synchronization method, the source data is transferred to the target from a backup in S3-compatible storage. [Asynchronous replication](principles.md) then applies accumulated changes and continues synchronizing the databases. Applications can keep writing to the source during the transfer.
+With this initial synchronization method, the source data is transferred to the target from a backup in S3-compatible storage. [Asynchronous replication](../../concepts/async-replication.md) then applies accumulated changes and continues synchronizing the databases. Applications can keep writing to the source during the transfer.
 
-This method uses server-side [backup](../export-import/export-s3.md) and [restore](../export-import/import-s3.md) operations to transfer large datasets. With an [initial CDC scan](principles.md#initial-scan), all source data passes through changefeeds, and a separate backup is not required. For differences in resource and operational costs, see the [comparison of initial synchronization methods](principles.md#initial-sync-comparison).
+This method uses server-side [backup](../export-import/export-s3.md) and [restore](../export-import/import-s3.md) operations to transfer large datasets. With an [initial CDC scan](../../concepts/async-replication.md#initial-scan), all source data passes through changefeeds, and a separate backup is not required. For differences in resource and operational costs, see the [comparison of initial synchronization methods](../../concepts/async-replication.md#initial-sync-comparison).
 
 ## Prerequisites {#prerequisites}
 
@@ -11,7 +11,7 @@ In this example, the `original_table` table in the `/Root/source` database is tr
 Before you begin:
 
 - Configure the profiles and check connectivity to both databases using the [`scheme ls` command](../../reference/ydb-cli/commands/scheme-ls.md).
-- Set up [permissions for asynchronous replication](principles.md#init), export on the source, and import on the target. The user creating the replication instance must be able to alter the restored tables to attach them as replicas.
+- Set up [permissions for asynchronous replication](../../concepts/async-replication.md#init), export on the source, and import on the target. The user creating the replication instance must be able to alter the restored tables to attach them as replicas.
 - On the target, [create a secret](../../yql/reference/syntax/create-secret.md) named `source_token` containing the token that replication will use to connect to the source.
 - Prepare the `mybucket` bucket and [S3 authentication](../export-import/auth-s3.md). The examples use the `storage.yandexcloud.net` endpoint and read access keys from environment variables or the `~/.aws/credentials` file. The endpoint must be accessible from the servers of both databases: the source writes the backup, and the target reads it.
 - Choose an unused prefix, `replication-bootstrap`, in the bucket. Do not modify the exported files until the import is complete.
@@ -21,7 +21,7 @@ Keep the set of replicated tables, their columns, and their indexes unchanged du
 
 {% note warning %}
 
-Before creating replication, choose the [availability period for unacknowledged changes](principles.md#availability-period). With `AVAILABILITY_PERIOD = 'UNLIMITED'`, changes are retained until their processing is acknowledged; provide enough space for them to accumulate in the source. With a finite period, plan the export, import, and processing of accumulated changes so that replication can acknowledge their processing before this period expires. The `PAUSED` state does not stop messages from aging.
+Before creating replication, choose the [availability period for unacknowledged changes](../../concepts/async-replication.md#availability-period). With `AVAILABILITY_PERIOD = 'UNLIMITED'`, changes are retained until their processing is acknowledged; provide enough space for them to accumulate in the source. With a finite period, plan the export, import, and processing of accumulated changes so that replication can acknowledge their processing before this period expires. The `PAUSED` state does not stop messages from aging.
 
 {% endnote %}
 
@@ -97,7 +97,7 @@ In the consumer table, check the following for `replicationConsumer`:
 - With `AVAILABILITY_PERIOD = 'UNLIMITED'`, the `Important` field must be `Yes`.
 - With a finite period, the `Important` field must be `No`, and `Availability period` must match the selected interval.
 
-Repeat the checks for every object in `items`. Unacknowledged messages are protected by the consumer policy, so `RetentionPeriod` alone does not determine the availability of accumulated changes. For more information, see [Storing Changes in the Source](principles.md#availability-period).
+Repeat the checks for every object in `items`. Unacknowledged messages are protected by the consumer policy, so `RetentionPeriod` alone does not determine the availability of accumulated changes. For more information, see [Storing Changes in the Source](../../concepts/async-replication.md#availability-period).
 
 {% note warning %}
 
@@ -180,7 +180,7 @@ ALTER ASYNC REPLICATION my_replication SET (STATE = 'STANDBY');
 
 The target checks that the restored table schemas match the source schemas and attaches the tables as replica objects. The check covers the primary key, columns, their types, column families, and indexes. Attached tables remain read-only, and replication starts applying accumulated changes.
 
-The target attaches vector, full-text, and JSON indexes if their data was restored from the backup. If the import rebuilt one of these indexes from the table rows, attachment fails. See [asynchronous replication restrictions](principles.md#restrictions) for the list of supported indexes.
+The target attaches vector, full-text, and JSON indexes if their data was restored from the backup. If the import rebuilt one of these indexes from the table rows, attachment fails. See [asynchronous replication restrictions](../../concepts/async-replication.md#restrictions) for the list of supported indexes.
 
 Records are read from the changefeeds created before the export. They may include changes already reflected in the backup. Until the accumulated records have been processed, the target data may change and does not yet match the current source state.
 
@@ -190,7 +190,7 @@ Check the state and lag:
 {{ ydb-cli }} -p target scheme describe my_replication --stats
 ```
 
-After replication starts, the `paused` field in the description is replaced by `running`. Statistics include lag for replication and individual objects. Wait until the accumulated changes have been processed; a missing lag value does not mean zero lag. The value may be unavailable if a consumer stops, loses its session, or does not report fresh statistics. For more information, see [Change Data Replication](principles.md#replication-of-changes).
+After replication starts, the `paused` field in the description is replaced by `running`. Statistics include lag for replication and individual objects. Wait until the accumulated changes have been processed; a missing lag value does not mean zero lag. The value may be unavailable if a consumer stops, loses its session, or does not report fresh statistics. For more information, see [Change Data Replication](../../concepts/async-replication.md#replication-of-changes).
 
 Replication then continues transferring new changes. If the transfer is part of an application migration, [assess lag before stopping writes](../../recipes/async-replication/migration.md#replication-lag).
 
@@ -201,4 +201,4 @@ Replication then continues transferring new changes. If the transfer is part of 
 - If required CDC records have been deleted because their retention period expired, continuing to read cannot ensure data completeness. Repeat initial synchronization with new changefeeds and a new backup.
 - Restarting the replication controller preserves the `PAUSED` state; it does not replace an explicit transition to `STANDBY`. If a CLI session is interrupted, check previously started server-side operations by their IDs before starting new ones.
 
-For more information about temporary and critical errors, see [Error Handling During Asynchronous Replication](principles.md#error-handling).
+For more information about temporary and critical errors, see [Error Handling During Asynchronous Replication](../../concepts/async-replication.md#error-handling).

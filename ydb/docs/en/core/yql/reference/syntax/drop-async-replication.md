@@ -1,6 +1,6 @@
 # DROP ASYNC REPLICATION
 
-The `DROP ASYNC REPLICATION` statement deletes an [asynchronous replication](../../../database-management/async-replication/principles.md) instance. When an asynchronous replication instance is [deleted](../../../database-management/async-replication/principles.md#drop), the following objects may also be deleted:
+The `DROP ASYNC REPLICATION` statement deletes an [asynchronous replication](../../../concepts/async-replication.md) instance. When an asynchronous replication instance is [deleted](../../../concepts/async-replication.md#drop), the following objects may also be deleted:
 
 * automatically created [changefeeds](../../../concepts/glossary.md#changefeed) (by default)
 * [replicas](../../../concepts/glossary.md#replica-object) (optionally)

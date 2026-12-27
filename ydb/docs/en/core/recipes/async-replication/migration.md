@@ -1,6 +1,6 @@
 # Migration Using Asynchronous Replication
 
-This recipe transfers a row-oriented table between {{ ydb-short-name }} databases using [asynchronous replication](../../database-management/async-replication/principles.md), then switches the application to the target. The application continues using the source during the initial transfer. Writes must stop for final verification and cutover.
+This recipe transfers a row-oriented table between {{ ydb-short-name }} databases using [asynchronous replication](../../concepts/async-replication.md), then switches the application to the target. The application continues using the source during the initial transfer. Writes must stop for final verification and cutover.
 
 ## Example Objects {#input-data}
 
@@ -25,9 +25,9 @@ Before following the recipe:
 * Record the tables to transfer: new tables are not added to an existing replication instance automatically. The future target table paths must be unused.
 * When migrating, separately plan the transfer of objects outside row-table replication. These include column tables and their stores, user topics outside this replication, coordination nodes, secrets, views, external data sources and tables, transfers, streaming queries, backup collections, resource pools and their classifiers, and other schema objects, including empty directories. Check support for index types and sequences in the versions used by both databases.
 
-  For replication capabilities, see [Restrictions](../../database-management/async-replication/principles.md#replication-scope).
+  For replication capabilities, see [Restrictions](../../concepts/async-replication.md#replication-scope).
 
-* Assess the additional load on both databases and space for [changefeeds on the source](../../database-management/async-replication/principles.md#changefeed-storage). Before migration, choose data checks and agree on write downtime.
+* Assess the additional load on both databases and space for [changefeeds on the source](../../concepts/async-replication.md#changefeed-storage). Before migration, choose data checks and agree on write downtime.
 
 {% note warning "Source Resources for Backup-Based Transfer" %}
 
@@ -203,5 +203,5 @@ The target state alone cannot prove that all latest source writes arrived. `DONE
 
 ## See Also {#see-also}
 
-- [Asynchronous replication](../../database-management/async-replication/principles.md).
+- [Asynchronous replication](../../concepts/async-replication.md).
 - [Choosing a migration method](index.md).

@@ -10,7 +10,7 @@ Migrating between {{ ydb-short-name }} clusters involves transferring the data t
 
 {% if feature_async_replication %}
 
-With [asynchronous replication](asynchronous-replication.md), the application can keep writing to the source during the initial transfer. If the initial data is transferred through S3, the changefeeds must be ready before export begins. Writes stop while the remaining changes are applied, the data is verified, and the application switches over.
+With [asynchronous replication](async-replication.md), the application can keep writing to the source during the initial transfer. If the initial data is transferred through S3, the changefeeds must be ready before export begins. Writes stop while the remaining changes are applied, the data is verified, and the application switches over.
 
 {% endif %}
 

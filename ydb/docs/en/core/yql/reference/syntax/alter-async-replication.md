@@ -1,6 +1,6 @@
 # ALTER ASYNC REPLICATION
 
-The `ALTER ASYNC REPLICATION` statement modifies the status and parameters of an [asynchronous replication instance](../../../database-management/async-replication/principles.md).
+The `ALTER ASYNC REPLICATION` statement modifies the status and parameters of an [asynchronous replication instance](../../../concepts/async-replication.md).
 
 ## Syntax {#syntax}
 
@@ -15,9 +15,9 @@ ALTER ASYNC REPLICATION <name> SET (option = value [, ...])
 
     * `STATE`: the state of asynchronous replication. Valid values are:
 
-        * `PAUSED`: pause the application of changes. Changefeeds in the source continue accumulating records according to the [availability policy](../../../database-management/async-replication/principles.md#availability-period) set by `AVAILABILITY_PERIOD`. Replica objects already attached remain read-only.
+        * `PAUSED`: pause the application of changes. Changefeeds in the source continue accumulating records according to the [availability policy](../../../concepts/async-replication.md#availability-period) set by `AVAILABILITY_PERIOD`. Replica objects already attached remain read-only.
         * `STANDBY`: start or resume change data replication. For replication created with `INITIAL_SCAN = FALSE`, attaches previously restored target tables. Before starting replication, finish importing all tables as described in the [initial synchronization guide](../../../database-management/async-replication/initial-sync.md).
-        * `DONE`: [complete the asynchronous replication process](../../../database-management/async-replication/principles.md#done). For forced completion, also specify `FAILOVER_MODE = 'FORCE'`.
+        * `DONE`: [complete the asynchronous replication process](../../../concepts/async-replication.md#done). For forced completion, also specify `FAILOVER_MODE = 'FORCE'`.
 
     * `FAILOVER_MODE`: the replication completion mode. Applies only with `STATE = 'DONE'`. This parameter is not required for `PAUSED` or `STANDBY`. Valid values are:
 

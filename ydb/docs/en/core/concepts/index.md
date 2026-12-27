@@ -20,7 +20,7 @@ The following topics provide comprehensive coverage of the core functionality of
 - [Table data compression](compression.md)
 - [Database limitations](limits-ydb.md)
 {% if feature_async_replication %}
-- [Asynchronous replication](asynchronous-replication.md)
+- [Asynchronous replication](async-replication.md)
 {% endif %}
 - [Backup and restore](backup.md)
 - [Bridge mode](./bridge.md)

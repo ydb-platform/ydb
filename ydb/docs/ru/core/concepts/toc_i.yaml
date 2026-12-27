@@ -45,7 +45,7 @@ items:
 - name: Ограничения базы данных
   href: limits-ydb.md
 - name: Асинхронная репликация
-  href: asynchronous-replication.md
+  href: async-replication.md
 - name: Резервное копирование и восстановление
   href: backup.md
 - name: Режим bridge

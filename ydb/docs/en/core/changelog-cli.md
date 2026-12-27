@@ -322,7 +322,7 @@ Released on May 22, 2025. To update to version **2.21.0**, select the [Downloads
   * Added date range parameters (`--date-to`, `--date-from`) to the `{{ ydb-cli }} workload log run` command to support uniform primary key distribution.
 * Enhanced backup and restore functionality:
   * Added the `--replace` and `--verify-existence` options to the `{{ ydb-cli }} tools restore` [command](database-management/export-import/tools-restore.md#schema-objects) to control the removal of existing objects that match those in the backup before restoration.
-  * Improved the `{{ ydb-cli }} tools dump` [command](database-management/export-import/tools-dump.md#schema-objects) by not saving [replica tables](database-management/async-replication/principles.md) with ASYNC REPLICATION and their [changefeeds](./concepts/glossary.md#changefeed) to local backups. It prevents duplication of changefeeds and reduces the amount of space the backup takes on disk.
+  * Improved the `{{ ydb-cli }} tools dump` [command](database-management/export-import/tools-dump.md#schema-objects) by not saving [replica tables](concepts/async-replication.md) with ASYNC REPLICATION and their [changefeeds](./concepts/glossary.md#changefeed) to local backups. It prevents duplication of changefeeds and reduces the amount of space the backup takes on disk.
 * Enhanced CLI usability:
   * Detailed help message (`-hh`) now shows the whole subcommand tree.
   * Added automatic pair insertion for brackets in `{{ ydb-cli }}` interactive mode.

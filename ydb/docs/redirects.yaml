@@ -592,8 +592,10 @@ ru:
     to: /database-management/async-replication/management
   - from: /concepts/async-replication-overview(?:[.]html|[.]md)?/?$
     to: /database-management/async-replication/index
-  - from: /concepts/async-replication(?:[.]html|[.]md)?/?$
-    to: /database-management/async-replication/principles
+  - from: /concepts/asynchronous-replication(?:[.]html|[.]md)?/?$
+    to: /concepts/async-replication
+  - from: /database-management/async-replication/principles(?:[.]html|[.]md)?/?$
+    to: /concepts/async-replication
   - from: /devops/async-replication-initial-sync(?:[.]html|[.]md)?/?$
     to: /database-management/async-replication/initial-sync
   - from: /reference/ydb-cli/export-import/auth-s3(?:[.]html|[.]md)?/?$
@@ -726,8 +728,10 @@ en:
     to: /database-management/async-replication/management
   - from: /concepts/async-replication-overview(?:[.]html|[.]md)?/?$
     to: /database-management/async-replication/index
-  - from: /concepts/async-replication(?:[.]html|[.]md)?/?$
-    to: /database-management/async-replication/principles
+  - from: /concepts/asynchronous-replication(?:[.]html|[.]md)?/?$
+    to: /concepts/async-replication
+  - from: /database-management/async-replication/principles(?:[.]html|[.]md)?/?$
+    to: /concepts/async-replication
   - from: /devops/async-replication-initial-sync(?:[.]html|[.]md)?/?$
     to: /database-management/async-replication/initial-sync
   - from: /reference/ydb-cli/export-import/auth-s3(?:[.]html|[.]md)?/?$

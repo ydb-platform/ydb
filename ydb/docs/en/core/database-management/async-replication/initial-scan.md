@@ -6,7 +6,7 @@ For an existing table, prepare the connection and secret, then [start replicatio
 
 ## Prepare two databases
 
-Check that [asynchronous replication](principles.md#init) is available in your databases. Configure [CLI profiles](../../reference/ydb-cli/profile/index.md) named `source` and `target` for two test databases. In the target, prepare a [secret](../../yql/reference/syntax/create-secret.md) named `source_token` that contains the source account's token. Check the [permissions for the source account, the secret owner, and the replication owner](management.md#replication-permissions). This example also requires permission to create and write to a table in the source and read the replica in the target. Use the object names below in databases where those names are available.
+Check that [asynchronous replication](../../concepts/async-replication.md#init) is available in your databases. Configure [CLI profiles](../../reference/ydb-cli/profile/index.md) named `source` and `target` for two test databases. In the target, prepare a [secret](../../yql/reference/syntax/create-secret.md) named `source_token` that contains the source account's token. Check the [permissions for the source account, the secret owner, and the replication owner](management.md#replication-permissions). This example also requires permission to create and write to a table in the source and read the replica in the target. Use the object names below in databases where those names are available.
 
 ## Create the source table and write the first row
 

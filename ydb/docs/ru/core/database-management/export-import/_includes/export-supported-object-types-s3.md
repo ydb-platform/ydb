@@ -8,7 +8,7 @@
 - [полнотекстовый индекс](../../../concepts/glossary.md#fulltext-index);
 - [топик](../../../concepts/datamodel/topic.md) (только схема);
 - [представление (view)](../../../concepts/datamodel/view.md);
-- [асинхронная репликация](../../async-replication/principles.md);
+- [асинхронная репликация](../../../concepts/async-replication.md);
 - [трансфер](../../../concepts/transfer.md);
 - [внешний источник данных](../../../concepts/datamodel/external_data_source.md);
 - [внешняя таблица](../../../concepts/datamodel/external_table.md).

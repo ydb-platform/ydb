@@ -35,8 +35,6 @@ items:
   items:
   - name: "Обзор: назначение и сценарии применения"
     href: async-replication/index.md
-  - name: Принцип работы, согласованность и ограничения
-    href: async-replication/principles.md
   - name: Запуск репликации с первоначальным сканированием
     href: async-replication/initial-scan.md
   - name: Первоначальная синхронизация с помощью резервного копирования и восстановления

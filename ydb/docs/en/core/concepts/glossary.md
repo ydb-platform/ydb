@@ -375,7 +375,7 @@ A **backup chain** is an ordered sequence of [backups](#backup), starting with a
 
 ### Async replication instance {#async-replication-instance}
 
-An **async replication instance** is a named entity that stores [async replication](../database-management/async-replication/principles.md) settings (connection settings, list of replicated objects, etc.). It can also be used to obtain information about the state of async replication: [initial scan progress](../database-management/async-replication/principles.md#initial-scan), [lag](../database-management/async-replication/principles.md#replication-of-changes), [errors](../database-management/async-replication/principles.md#error-handling), etc.
+An **async replication instance** is a named entity that stores [async replication](async-replication.md) settings (connection settings, list of replicated objects, etc.). It can also be used to obtain information about the state of async replication: [initial scan progress](async-replication.md#initial-scan), [lag](async-replication.md#replication-of-changes), [errors](async-replication.md#error-handling), etc.
 
 #### Replicated object {#replicated-object}
 
@@ -772,7 +772,7 @@ In addition, there is a **root SchemeShard** that stores information about datab
 
 #### ReplicationController {#replication-controller}
 
-**ReplicationController** is a tablet responsible for the process of [asynchronous replication](../database-management/async-replication/principles.md).
+**ReplicationController** is a tablet responsible for the process of [asynchronous replication](async-replication.md).
 
 {% endif %}
 

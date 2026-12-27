@@ -50,7 +50,7 @@
 
 ## Восстановление после ошибки {#replication-overload}
 
-Если в описании экземпляра появилось поле `error`, прочитайте сообщение и устраните причину. Классы ошибок описаны в [концептуальной статье](principles.md#error-handling).
+Если в описании экземпляра появилось поле `error`, прочитайте сообщение и устраните причину. Классы ошибок описаны в [концептуальной статье](../../concepts/async-replication.md#error-handling).
 
 После устранения причины критичной ошибки асинхронную репликацию можно возобновить без удаления экземпляра. Сначала приостановите её, затем переведите в состояние `STANDBY`:
 
@@ -59,7 +59,7 @@ ALTER ASYNC REPLICATION my_replication SET (STATE = 'PAUSED');
 ALTER ASYNC REPLICATION my_replication SET (STATE = 'STANDBY');
 ```
 
-Убедитесь, что приостановка и обработка накопленных изменений укладываются во [период доступности изменений](principles.md#availability-period). Подробнее см. [ALTER ASYNC REPLICATION](../../yql/reference/syntax/alter-async-replication.md).
+Убедитесь, что приостановка и обработка накопленных изменений укладываются во [период доступности изменений](../../concepts/async-replication.md#availability-period). Подробнее см. [ALTER ASYNC REPLICATION](../../yql/reference/syntax/alter-async-replication.md).
 
 ## Завершение асинхронной репликации {#done}
 

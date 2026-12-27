@@ -375,7 +375,7 @@ JSON-индекс, как и [полнотекстовый индекс](#fullte
 
 ### Экземпляр асинхронной репликации {#async-replication-instance}
 
-**Экземпляр асинхронной репликации** — это именованная сущность, хранящая настройки [асинхронной репликации](../database-management/async-replication/principles.md) (настройки подключения, список реплицируемых объектов и т.д.). Также с его помощью можно получить информацию о состоянии асинхронной репликации: [прогресс первоначального сканирования](../database-management/async-replication/principles.md#initial-scan), [отставание](../database-management/async-replication/principles.md#replication-of-changes), [ошибки](../database-management/async-replication/principles.md#error-handling) и т.д.
+**Экземпляр асинхронной репликации** — это именованная сущность, хранящая настройки [асинхронной репликации](async-replication.md) (настройки подключения, список реплицируемых объектов и т.д.). Также с его помощью можно получить информацию о состоянии асинхронной репликации: [прогресс первоначального сканирования](async-replication.md#initial-scan), [отставание](async-replication.md#replication-of-changes), [ошибки](async-replication.md#error-handling) и т.д.
 
 #### Реплицируемый объект {#replicated-object}
 
@@ -772,7 +772,7 @@ SID идентифицирует индивидуального [пользов�
 
 #### ReplicationController {#replication-controller}
 
-**ReplicationController** — это таблетка, отвечающая за процесс [асинхронной репликации](../database-management/async-replication/principles.md).
+**ReplicationController** — это таблетка, отвечающая за процесс [асинхронной репликации](async-replication.md).
 
 {% endif %}
 

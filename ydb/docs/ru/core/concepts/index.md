@@ -19,7 +19,7 @@
 - [Time to Live (TTL) и вытеснение данных во внешнее хранилище](ttl.md)
 - [Сжатие данных в таблицах](compression.md)
 - [Ограничения базы данных](limits-ydb.md)
-- [Асинхронная репликация](asynchronous-replication.md)
+- [Асинхронная репликация](async-replication.md)
 - [Резервное копирование и восстановление](backup.md)
 - [Режим bridge](./bridge.md)
 - [Трансфер данных](./transfer.md)

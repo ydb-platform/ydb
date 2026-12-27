@@ -2416,10 +2416,12 @@ FROM `{table_name}`"""
     @pytest.mark.parametrize(
         "predicate, pushed_index, expected",
         [
-            pytest.param("foo.baz[1] = 42", "[1]", ["second"], id="indexed"),
-            pytest.param("foo.baz[1] = 42 OR ListLength(foo.baz) > 2", None, ["long", "second"], id="fallback"),
+            pytest.param("foo.baz[1] = 42", "[1]", ["offset", "second"], id="indexed"),
+            pytest.param("foo.baz[1] = 42 OR ListLength(foo.baz) > 2", None, ["long", "offset", "second"], id="fallback"),
             # A single use of ToIndexDict with index zero can be rewritten to ListHead.
             pytest.param("foo.baz[0] = 42", None, ["first", "short"], id="zero"),
+            pytest.param("foo.baz[idx] = 42", "[`idx`]", ["first", "second"], id="variable"),
+            pytest.param("foo.baz[idx + 1ul] = 42", "[(`idx` + 1)]", ["long", "offset"], id="expression"),
         ],
     )
     @pytest.mark.parametrize("kikimr", [{"enable_shared_reading_structured_json_parsing": True}], indirect=["kikimr"])
@@ -2440,7 +2442,7 @@ FROM `{table_name}`"""
             DO BEGIN
                 INSERT INTO {out}
                 SELECT UNWRAP(label) AS label FROM {inp}
-                WITH (FORMAT="json_each_row", SCHEMA=(foo Struct<baz: List<Int>?>, label String))
+                WITH (FORMAT="json_each_row", SCHEMA=(foo Struct<baz: List<Int>?>, idx Uint64, label String))
                 WHERE {predicate}
             END DO;
         """)
@@ -2454,12 +2456,13 @@ FROM `{table_name}`"""
                     assert "Filter (shared reading)" not in operator
 
             data = [
-                '{"foo":{"baz":[42,0]},"label":"first"}',
-                '{"foo":{"baz":[]},"label":"empty"}',
-                '{"foo":{},"label":"missing"}',
-                '{"foo":{"baz":[42]},"label":"short"}',
-                '{"foo":{"baz":[0,1,2]},"label":"long"}',
-                '{"foo":{"baz":[0,42]},"label":"second"}',
+                '{"foo":{"baz":[42,0]},"idx":0,"label":"first"}',
+                '{"foo":{"baz":[]},"idx":0,"label":"empty"}',
+                '{"foo":{},"idx":0,"label":"missing"}',
+                '{"foo":{"baz":[42]},"idx":1,"label":"short"}',
+                '{"foo":{"baz":[0,1,42]},"idx":1,"label":"long"}',
+                '{"foo":{"baz":[0,42]},"idx":0,"label":"offset"}',
+                '{"foo":{"baz":[0,42]},"idx":1,"label":"second"}',
             ]
             self.write_stream(data, endpoint=endpoint)
             assert self.read_stream(len(expected), topic_path=self.output_topic, endpoint=endpoint) == expected

@@ -79,7 +79,7 @@ Y_UNIT_TEST_SUITE(MatchPredicate) {
             NYql::NConnector::NApi::TPredicate{}));
     }
 
-    Y_UNIT_TEST(LookupComparisonsKeepRowGroup) {
+    Y_UNIT_TEST(UnsupportedExpressionsKeepRowGroup) {
         const auto stats = BuildTimestampStats(TInstant::MicroSeconds(10), TInstant::MicroSeconds(20));
         const TMap<TString, NYql::NGenericPushDown::TColumnStatistics> columns{ { "ts", stats } };
         const auto scalar = BuildPredicate(ComparisonPredicate("ts", "EQ", "TIMESTAMP", "int64_value: 2"));
@@ -92,8 +92,13 @@ Y_UNIT_TEST_SUITE(MatchPredicate) {
             UNIT_ASSERT_C(MatchPredicate(columns, predicate), predicate.DebugString());
             UNIT_ASSERT_C(MatchPredicate(columns, negated), negated.DebugString());
         };
-        for (const TString lookup : { "list_lookup", "dict_lookup" }) {
-            const TString expr = TStringBuilder() << lookup << " { collection { column: \"events\" } index { column: \"idx\" } }";
+        for (const TString expr : {
+                 R"(list_lookup { collection { column: "events" } index { column: "idx" } })",
+                 R"(dict_lookup { collection { column: "events" } index { column: "idx" } })",
+                 R"(json_value { json { column: "doc" } json_path { column: "path" } })",
+                 R"(json_query { json { column: "doc" } json_path { column: "path" } })",
+                 R"(json_exists { json { column: "doc" } json_path { column: "path" } })",
+             }) {
             auto predicate = scalar;
             auto* comparison = predicate.mutable_comparison();
             UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(expr, comparison->mutable_left_value()));

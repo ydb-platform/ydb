@@ -2,7 +2,6 @@
 #include <ydb/core/formats/arrow/special_keys.h>
 #include <ydb/core/tx/columnshard/columnshard_private_events.h>
 #include <ydb/core/tx/columnshard/common/blob.h>
-#include <ydb/core/tx/columnshard/data_accessor/cache_policy/dictionary.h>
 #include <ydb/core/tx/columnshard/data_accessor/cache_policy/policy.h>
 #include <ydb/core/tx/columnshard/data_accessor/manager.h>
 #include <ydb/core/tx/columnshard/data_accessor/request.h>
@@ -57,28 +56,6 @@ public:
     const TDataAccessorsResult& GetResult() const {
         return Result;
     }
-};
-
-class TTestDictionaryCallback: public TDictionaryCache::ICallback {
-private:
-    void DoOnResultReady(THashMap<TDictionaryCache::TAddress, TDictionaryCache::TObject>&& objects,
-        THashSet<TDictionaryCache::TAddress>&& removed,
-        NKikimr::NGeneralCache::NPublic::TErrorAddresses<TDictionaryCache::TPolicy>&& errors) override {
-        Objects = std::move(objects);
-        Removed = std::move(removed);
-        Errors = errors.GetErrors();
-        Finished = true;
-    }
-
-    bool DoIsAborted() const override {
-        return false;
-    }
-
-public:
-    THashMap<TDictionaryCache::TAddress, TDictionaryCache::TObject> Objects;
-    THashSet<TDictionaryCache::TAddress> Removed;
-    THashMap<TDictionaryCache::TAddress, TString> Errors;
-    bool Finished = false;
 };
 
 // Mock cache service that intercepts TEvAskData and responds with test data
@@ -151,9 +128,6 @@ TPortionInfo::TConstPtr MakeTestPortion(TInternalPathId pathId, ui64 portionId) 
 class TSubColumnsAccessorsTest {
 public:
     using TMetadata = NArrow::NAccessor::TSubColumnsAccessorData;
-    using TAddress = TDictionaryCache::TAddress;
-    using TValues = THashMap<TAddress, TString>;
-    using TEvDictionaryRequest = NColumnShard::TEvPrivate::TEvAskTabletDictionaryEntries;
 
     TTestBasicRuntime Runtime;
     NActors::TActorId Owner;
@@ -182,6 +156,16 @@ public:
         return record;
     }
 
+    static TColumnRecord MakeLoadedRecord(ui32 columnId, ui16 chunkId, const TString& key, const TString& other) {
+        auto record = MakeRecord(columnId, chunkId, 7, { 1 }, { 2 });
+        const auto data = std::dynamic_pointer_cast<TMetadata>(record.GetMeta().GetAdditionalAccessorData());
+        TMetadata::TPathNames names;
+        names.KeyPaths.emplace_back(std::make_shared<const TString>(key));
+        names.OtherPaths.emplace_back(std::make_shared<const TString>(other));
+        record.MutableMeta().SetAdditionalAccessorData(data->WithPathNames(std::move(names)));
+        return record;
+    }
+
     static std::shared_ptr<TPortionDataAccessor> MakeAccessor(ui64 pathId, ui64 portionId, const std::vector<TColumnRecord>& records) {
         const std::vector<TUnifiedBlobId> blobIds;
         const std::vector<TIndexChunk> indexes;
@@ -196,11 +180,8 @@ public:
         return *metadata;
     }
 
-    TAddress Address(ui64 pathId, ui32 columnId, ui64 dictionaryId, ui64 entityId) const {
-        return TAddress(Owner, { TInternalPathId::FromRawValue(pathId), columnId, dictionaryId }, entityId);
-    }
-
-    std::shared_ptr<TTestSubscriber> Ask(const std::vector<std::shared_ptr<TPortionDataAccessor>>& accessors) {
+    std::shared_ptr<TTestSubscriber> Ask(
+        const std::vector<std::shared_ptr<TPortionDataAccessor>>& accessors, const std::shared_ptr<TActorAccessorsManager>& manager = {}) {
         auto subscriber = std::make_shared<TTestSubscriber>();
         auto request = std::make_shared<TDataAccessorsRequest>(TPortionsMetadataCachePolicy::DefaultConsumer());
         request->RegisterSubscriber(subscriber);
@@ -208,31 +189,18 @@ public:
             request->AddPortion(accessor->GetPortionInfoPtr());
         }
         Runtime.RunCall([&] {
-            Manager->AskData(request);
+            (manager ? manager : Manager)->AskData(request);
             return true;
         });
         return subscriber;
     }
 
-    void ReplyPortions(std::vector<std::shared_ptr<TPortionDataAccessor>> accessors) {
-        auto event = Runtime.GrabEdgeEvent<NColumnShard::TEvPrivate::TEvAskTabletDataAccessors>(Owner, TDuration::Seconds(1));
+    void ReplyPortions(std::vector<std::shared_ptr<TPortionDataAccessor>> accessors, THashMap<TPortionAddress, TString> errors = {},
+        NActors::TActorId owner = {}) {
+        auto event = Runtime.GrabEdgeEvent<NColumnShard::TEvPrivate::TEvAskTabletDataAccessors>(owner ? owner : Owner, TDuration::Seconds(1));
         UNIT_ASSERT(event);
         Runtime.RunCall([&] {
-            event->Get()->GetCallback()->OnAccessorsFetched(std::move(accessors));
-            event.Reset();
-            return true;
-        });
-    }
-
-    void ReplyDictionary(const THashSet<TAddress>& addresses, TValues values, TValues errors = {}) {
-        auto event = Runtime.GrabEdgeEvent<TEvDictionaryRequest>(Owner, TDuration::Seconds(1));
-        UNIT_ASSERT(event);
-        UNIT_ASSERT_VALUES_EQUAL(event->Get()->GetAddresses().size(), addresses.size());
-        for (const auto& address : addresses) {
-            UNIT_ASSERT(event->Get()->GetAddresses().contains(address));
-        }
-        Runtime.RunCall([&] {
-            event->Get()->GetCallback()->OnFetched(std::move(values), std::move(errors));
+            event->Get()->GetCallback()->OnAccessorsFetched(std::move(accessors), std::move(errors));
             event.Reset();
             return true;
         });
@@ -248,127 +216,73 @@ public:
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TActorAccessorsManagerTests) {
-    Y_UNIT_TEST(ResolvesSubColumnsPathsBeforeDelivery) {
+    Y_UNIT_TEST(CachesFilledAccessorsAndInternsPathsAcrossShards) {
         TSubColumnsAccessorsTest test;
-        using TFixture = TSubColumnsAccessorsTest;
-        const auto first = test.MakeAccessor(10, 1, { test.MakeRecord(3, 0, 7, { 2, 1 }, { 3 }), test.MakeRecord(3, 1, 7, { 1 }, { 3 }),
-                                                        test.MakeRecord(3, 2, 8, { 1 }), test.MakeRecord(4, 0, 7, { 1 }) });
-        const auto second = test.MakeAccessor(10, 2, { test.MakeRecord(3, 0, 7, { 1 }, { 2 }) });
-        const auto third = test.MakeAccessor(11, 3, { test.MakeRecord(3, 0, 7, { 1 }) });
-        const std::vector originals{ first, second, third };
-        const auto fetched = test.Ask(originals);
-        test.ReplyPortions(originals);
-        UNIT_ASSERT(!fetched->IsFinished());
-        const auto a = test.Address(10, 3, 7, 1);
-        const auto z = test.Address(10, 3, 7, 2);
-        const auto other = test.Address(10, 3, 7, 3);
-        const auto otherDictionary = test.Address(10, 3, 8, 1);
-        const auto otherColumn = test.Address(10, 4, 7, 1);
-        const auto otherPath = test.Address(11, 3, 7, 1);
-        test.ReplyDictionary({ a, z, other, otherDictionary, otherColumn, otherPath },
-            { { a, "a" }, { z, "z" }, { other, "other" }, { otherDictionary, "dictionary" }, { otherColumn, "column" }, { otherPath, "path" } });
-        test.Wait(fetched);
-        UNIT_ASSERT(!fetched->GetResult().HasErrors());
-        UNIT_ASSERT_VALUES_EQUAL(fetched->GetResult().GetPortions().size(), originals.size());
-        const auto& portions = fetched->GetResult().GetPortions();
-        for (const auto& [id, accessor] : portions) {
-            for (size_t i = 0; i < accessor->GetRecordsVerified().size(); ++i) {
-                UNIT_ASSERT(test.GetMetadata(*accessor, i).GetPathNames());
-            }
-        }
-        const auto& paths = *test.GetMetadata(*portions.at(1), 0).GetPathNames();
-        UNIT_ASSERT_VALUES_EQUAL(paths.KeyPaths.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(paths.OtherPaths.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(*paths.KeyPaths.at(0), "z");
-        UNIT_ASSERT_VALUES_EQUAL(*paths.KeyPaths.at(1), "a");
-        UNIT_ASSERT_VALUES_EQUAL(*paths.OtherPaths.at(0), "other");
-        const auto& secondChunk = *test.GetMetadata(*portions.at(1), 1).GetPathNames();
-        UNIT_ASSERT(secondChunk.KeyPaths.at(0) == paths.KeyPaths.at(1));
-        UNIT_ASSERT(secondChunk.OtherPaths.at(0) == paths.OtherPaths.at(0));
-        UNIT_ASSERT_VALUES_EQUAL(*test.GetMetadata(*portions.at(1), 2).GetPathNames()->KeyPaths.at(0), "dictionary");
-        UNIT_ASSERT_VALUES_EQUAL(*test.GetMetadata(*portions.at(1), 3).GetPathNames()->KeyPaths.at(0), "column");
-        UNIT_ASSERT(test.GetMetadata(*portions.at(2), 0).GetPathNames()->KeyPaths.at(0) == paths.KeyPaths.at(1));
-        UNIT_ASSERT(test.GetMetadata(*portions.at(2), 0).GetPathNames()->OtherPaths.at(0) == paths.KeyPaths.at(0));
-        UNIT_ASSERT_VALUES_EQUAL(*test.GetMetadata(*portions.at(3), 0).GetPathNames()->KeyPaths.at(0), "path");
-        for (const auto& original : originals) {
-            const auto& enriched = portions.at(original->GetPortionInfo().GetPortionId());
-            UNIT_ASSERT(enriched != original);
-            for (size_t i = 0; i < original->GetRecordsVerified().size(); ++i) {
-                const auto& originalMeta = test.GetMetadata(*original, i);
-                const auto& enrichedMeta = test.GetMetadata(*enriched, i);
-                UNIT_ASSERT(!originalMeta.GetPathNames());
-                UNIT_ASSERT_VALUES_EQUAL(originalMeta.GetProto().SerializeAsString(), enrichedMeta.GetProto().SerializeAsString());
-            }
-        }
-        size_t dictionaryRequests = 0;
-        auto observer = test.Runtime.AddObserver<TFixture::TEvDictionaryRequest>([&](auto&) {
-            ++dictionaryRequests;
+        const auto secondOwner = test.Runtime.AllocateEdgeActor();
+        const auto secondManager = std::make_shared<TActorAccessorsManager>(secondOwner);
+        const TString bytes("\0a\xff", 3);
+        const auto first =
+            test.MakeAccessor(10, 1, { test.MakeLoadedRecord(3, 0, bytes, TString()), test.MakeLoadedRecord(3, 1, bytes, TString()) });
+        const auto second = test.MakeAccessor(11, 2, { test.MakeLoadedRecord(4, 0, bytes, TString()) });
+        ui32 requests = 0;
+        auto observer = test.Runtime.AddObserver<NColumnShard::TEvPrivate::TEvAskTabletDataAccessors>([&](auto&) {
+            ++requests;
         });
-        const auto cached = test.Ask(originals);
+        const auto firstResult = test.Ask({ first });
+        const auto secondResult = test.Ask({ second }, secondManager);
+        test.ReplyPortions({ first });
+        test.ReplyPortions({ second }, {}, secondOwner);
+        test.Wait(firstResult);
+        test.Wait(secondResult);
+        const auto& firstAccessor = firstResult->GetResult().GetPortions().at(1);
+        const auto& secondAccessor = secondResult->GetResult().GetPortions().at(2);
+        const auto& names = *test.GetMetadata(*firstAccessor, 0).GetPathNames();
+        const auto& sameChunk = *test.GetMetadata(*firstAccessor, 1).GetPathNames();
+        const auto& otherShard = *test.GetMetadata(*secondAccessor, 0).GetPathNames();
+        UNIT_ASSERT_VALUES_EQUAL(*names.KeyPaths.front(), bytes);
+        UNIT_ASSERT(names.OtherPaths.front()->empty());
+        UNIT_ASSERT(names.KeyPaths == sameChunk.KeyPaths);
+        UNIT_ASSERT(names.KeyPaths == otherShard.KeyPaths);
+        UNIT_ASSERT(names.OtherPaths == otherShard.OtherPaths);
+        UNIT_ASSERT(firstAccessor != first);
+        UNIT_ASSERT(names.KeyPaths.front() != test.GetMetadata(*first, 0).GetPathNames()->KeyPaths.front());
+        UNIT_ASSERT_VALUES_EQUAL(requests, 2);
+        const auto cached = test.Ask({ first });
         test.Wait(cached);
-        UNIT_ASSERT(!cached->GetResult().HasErrors());
-        UNIT_ASSERT_VALUES_EQUAL(dictionaryRequests, 0);
-        for (const auto& [id, accessor] : portions) {
-            const auto& hit = cached->GetResult().GetPortions().at(id);
-            for (size_t i = 0; i < accessor->GetRecordsVerified().size(); ++i) {
-                const auto& originalPaths = *test.GetMetadata(*accessor, i).GetPathNames();
-                UNIT_ASSERT(test.GetMetadata(*hit, i).GetPathNames());
-                const auto& cachedPaths = *test.GetMetadata(*hit, i).GetPathNames();
-                UNIT_ASSERT(originalPaths.KeyPaths == cachedPaths.KeyPaths);
-                UNIT_ASSERT(originalPaths.OtherPaths == cachedPaths.OtherPaths);
-            }
-        }
+        UNIT_ASSERT_VALUES_EQUAL(requests, 2);
+        UNIT_ASSERT(cached->GetResult().GetPortions().at(1) == firstAccessor);
     }
 
-    Y_UNIT_TEST(MissingSubColumnsPathPreventsPartialDelivery) {
+    Y_UNIT_TEST(FreshV2AccessorLoadsDictionaryBeforeCaching) {
         TSubColumnsAccessorsTest test;
-        const auto original = test.MakeAccessor(10, 1, { test.MakeRecord(3, 0, 7, { 1 }, { 2 }) });
-        const auto fetched = test.Ask({ original });
-        test.ReplyPortions({ original });
-        UNIT_ASSERT(!fetched->IsFinished());
-        const auto found = test.Address(10, 3, 7, 1);
-        const auto missing = test.Address(10, 3, 7, 2);
-        test.ReplyDictionary({ found, missing }, { { found, "a" } }, { { missing, "entry-not-found" } });
-        test.Wait(fetched);
-        UNIT_ASSERT(fetched->GetResult().HasErrors());
-        UNIT_ASSERT(fetched->GetResult().GetErrorMessage().Contains("entry-not-found"));
-        UNIT_ASSERT(fetched->GetResult().GetPortions().empty());
-        UNIT_ASSERT(!fetched->GetResult().HasRemovedData());
-        UNIT_ASSERT(!test.GetMetadata(*original, 0).GetPathNames());
-    }
-
-    Y_UNIT_TEST(EmptyAndInvalidSubColumnsReferencesCompleteWithoutDictionaryRequests) {
-        TSubColumnsAccessorsTest test;
-        size_t dictionaryRequests = 0;
-        auto observer = test.Runtime.AddObserver<TSubColumnsAccessorsTest::TEvDictionaryRequest>([&](auto&) {
-            ++dictionaryRequests;
+        const auto unresolved = test.MakeAccessor(10, 1, { test.MakeRecord(3, 0, 7, { 1 }, { 2 }) });
+        const auto loaded = test.MakeAccessor(10, 1, { test.MakeLoadedRecord(3, 0, "key", "other") });
+        test.Runtime.RunCall([&] {
+            test.Manager->AddPortion(unresolved);
+            return true;
         });
-        const auto emptyWithoutDictionary = test.MakeAccessor(10, 1, { test.MakeRecord(3, 0, 0, {}) });
-        const auto emptyWithDictionary = test.MakeAccessor(10, 2, { test.MakeRecord(3, 0, 7, {}) });
-        const auto invalidDictionary = test.MakeAccessor(10, 3, { test.MakeRecord(3, 0, 0, { 1 }) });
-        const auto invalidKey = test.MakeAccessor(10, 4, { test.MakeRecord(3, 0, 7, { 0 }) });
-        const auto invalidOther = test.MakeAccessor(10, 5, { test.MakeRecord(3, 0, 7, {}, { 0 }) });
-        const auto withoutAdditionalData = test.MakeAccessor(10, 6, { TColumnRecord::TTestInstanceBuilder::Build(3, 0, 0, 100, 1, 100) });
-        const std::vector originals{ emptyWithoutDictionary, emptyWithDictionary, invalidDictionary, invalidKey, invalidOther,
-            withoutAdditionalData };
-        const auto fetched = test.Ask(originals);
-        test.ReplyPortions(originals);
+        const auto fetched = test.Ask({ unresolved });
+        test.ReplyPortions({ loaded });
         test.Wait(fetched);
-        UNIT_ASSERT_VALUES_EQUAL(dictionaryRequests, 0);
-        UNIT_ASSERT(fetched->GetResult().HasErrors());
-        UNIT_ASSERT(fetched->GetResult().GetErrorMessage().Contains("Invalid SubColumns V2 dictionary reference"));
-        const auto& portions = fetched->GetResult().GetPortions();
-        UNIT_ASSERT_VALUES_EQUAL(portions.size(), 3);
-        UNIT_ASSERT(portions.at(6) == withoutAdditionalData);
-        for (const auto& original : { emptyWithoutDictionary, emptyWithDictionary }) {
-            const auto& enriched = portions.at(original->GetPortionInfo().GetPortionId());
-            const auto& metadata = test.GetMetadata(*enriched, 0);
-            UNIT_ASSERT(metadata.GetPathNames());
-            UNIT_ASSERT(metadata.GetPathNames()->KeyPaths.empty());
-            UNIT_ASSERT(metadata.GetPathNames()->OtherPaths.empty());
-            UNIT_ASSERT(!test.GetMetadata(*original, 0).GetPathNames());
-            UNIT_ASSERT_VALUES_EQUAL(metadata.GetProto().SerializeAsString(), test.GetMetadata(*original, 0).GetProto().SerializeAsString());
-        }
+        const auto& data = test.GetMetadata(*fetched->GetResult().GetPortions().at(1), 0);
+        UNIT_ASSERT_VALUES_EQUAL(*data.GetPathNames()->KeyPaths.front(), "key");
+        UNIT_ASSERT_VALUES_EQUAL(*data.GetPathNames()->OtherPaths.front(), "other");
+        UNIT_ASSERT(!test.GetMetadata(*unresolved, 0).GetPathNames());
+    }
+
+    Y_UNIT_TEST(ReportsAccessorErrorsAndRemovedPortions) {
+        TSubColumnsAccessorsTest test;
+        const auto good = test.MakeAccessor(10, 1, { test.MakeLoadedRecord(3, 0, "key", "other") });
+        const auto failed = test.MakeAccessor(11, 2, { test.MakeRecord(3, 0, 7, { 1 }) });
+        const auto removed = test.MakeAccessor(12, 3, {});
+        const auto fetched = test.Ask({ good, failed, removed });
+        test.ReplyPortions({ good }, { { failed->GetPortionInfo().GetAddress(), "Global dictionary has no entity 1" } });
+        test.Wait(fetched);
+        const auto& result = fetched->GetResult();
+        UNIT_ASSERT_VALUES_EQUAL(result.GetPortions().size(), 1);
+        UNIT_ASSERT(result.GetPortions().contains(1));
+        UNIT_ASSERT_STRING_CONTAINS(result.GetErrorMessage(), "Global dictionary has no entity 1");
+        UNIT_ASSERT(result.GetRemovedData().contains(TGlobalPortionAddress(test.Owner, removed->GetPortionInfo().GetAddress())));
     }
 
     Y_UNIT_TEST(RealCachePreservesPortionFlow) {
@@ -441,129 +355,6 @@ Y_UNIT_TEST_SUITE(TActorAccessorsManagerTests) {
         UNIT_ASSERT_VALUES_EQUAL(fetched->GetResult().GetPortions().size(), 1);
         UNIT_ASSERT(fetched->GetResult().GetPortions().at(portion->GetPortionId()) == accessor);
         UNIT_ASSERT(!fetched->GetResult().HasRemovedData());
-    }
-
-    Y_UNIT_TEST(RealCacheFetchesAndCachesDictionaryEntries) {
-        TTestBasicRuntime runtime;
-        TTester::Setup(runtime);
-        using TEvRequest = NColumnShard::TEvPrivate::TEvAskTabletDictionaryEntries;
-        using TAddress = TDictionaryCache::TAddress;
-        using TValues = THashMap<TAddress, TString>;
-        const auto firstOwner = runtime.AllocateEdgeActor();
-        const auto secondOwner = runtime.AllocateEdgeActor();
-        const NGlobalDictionary::TDictionaryAddress dictionary{ TInternalPathId::FromRawValue(10), 3, 7 };
-        const TAddress binary(firstOwner, dictionary, 1);
-        const TAddress otherBinary(secondOwner, dictionary, 1);
-        const TAddress empty(firstOwner, dictionary, 2);
-        const TAddress otherEmpty(secondOwner, dictionary, 2);
-        const TAddress failed(firstOwner, dictionary, 3);
-        const TAddress late(secondOwner, dictionary, 3);
-        const TString bytes("\0a\xff", 3);
-        std::vector<TEvRequest::TPtr> tabletRequests;
-        auto observer = runtime.AddObserver<TEvRequest>([&](auto& event) {
-            tabletRequests.emplace_back(std::move(event));
-        });
-        const auto ask = [&](THashSet<TAddress> addresses) {
-            auto callback = std::make_shared<TTestDictionaryCallback>();
-            runtime.RunCall([&] {
-                TDictionaryCache::AskObjects(TPortionsMetadataCachePolicy::DefaultConsumer(), std::move(addresses), callback);
-                return true;
-            });
-            return callback;
-        };
-        const auto wait = [&](const std::shared_ptr<TTestDictionaryCallback>& callback) {
-            runtime.WaitFor("dictionary cache response", [&] {
-                return callback->Finished;
-            }, TDuration::Seconds(1));
-        };
-        const auto takeRequest = [&](const NActors::TActorId owner, const THashSet<TAddress>& addresses) {
-            TEvRequest::TPtr event;
-            runtime.WaitFor("dictionary tablet request", [&] {
-                if (event) {
-                    return true;
-                }
-                for (auto& pending : tabletRequests) {
-                    if (pending && pending->Recipient == owner) {
-                        event = std::move(pending);
-                        return true;
-                    }
-                }
-                return false;
-            }, TDuration::Seconds(1));
-            UNIT_ASSERT(event);
-            UNIT_ASSERT_VALUES_EQUAL(event->Get()->GetAddresses().size(), addresses.size());
-            for (const auto& address : addresses) {
-                UNIT_ASSERT(event->Get()->GetAddresses().contains(address));
-            }
-            return event;
-        };
-        const auto reply = [&](const NActors::TActorId owner, const THashSet<TAddress>& addresses, TValues values, TValues errors) {
-            auto event = takeRequest(owner, addresses);
-            runtime.RunCall([&] {
-                event->Get()->GetCallback()->OnFetched(std::move(values), std::move(errors));
-                event.Reset();
-                return true;
-            });
-        };
-
-        const auto fetched = ask({ binary, otherBinary, empty, otherEmpty, failed });
-        reply(firstOwner, { binary, empty, failed }, { { binary, bytes }, { empty, TString() } }, { { failed, "entry-not-found" } });
-        reply(secondOwner, { otherBinary, otherEmpty }, { { otherBinary, bytes }, { otherEmpty, TString() } }, {});
-        wait(fetched);
-        UNIT_ASSERT_VALUES_EQUAL(tabletRequests.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(fetched->Objects.size(), 4);
-        UNIT_ASSERT_VALUES_EQUAL(*fetched->Objects.at(binary), bytes);
-        UNIT_ASSERT(fetched->Objects.at(binary) == fetched->Objects.at(otherBinary));
-        UNIT_ASSERT(fetched->Objects.at(empty)->empty());
-        UNIT_ASSERT(fetched->Objects.at(empty) == fetched->Objects.at(otherEmpty));
-        UNIT_ASSERT(fetched->Removed.empty());
-        UNIT_ASSERT_VALUES_EQUAL(fetched->Errors.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(fetched->Errors.at(failed), "entry-not-found");
-
-        const auto cached = ask({ binary, otherBinary, empty, otherEmpty });
-        wait(cached);
-        UNIT_ASSERT_VALUES_EQUAL(tabletRequests.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(cached->Objects.size(), 4);
-        for (const auto& address : { binary, otherBinary, empty, otherEmpty }) {
-            UNIT_ASSERT(cached->Objects.at(address) == fetched->Objects.at(address));
-        }
-        UNIT_ASSERT(cached->Removed.empty());
-        UNIT_ASSERT(cached->Errors.empty());
-
-        const auto retried = ask({ failed });
-        reply(firstOwner, { failed }, { { failed, "registered" } }, {});
-        wait(retried);
-        UNIT_ASSERT_VALUES_EQUAL(tabletRequests.size(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(retried->Objects.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(*retried->Objects.at(failed), "registered");
-        UNIT_ASSERT(retried->Removed.empty());
-        UNIT_ASSERT(retried->Errors.empty());
-
-        const auto interrupted = ask({ late });
-        auto lateRequest = takeRequest(secondOwner, { late });
-        runtime.RunCall([&] {
-            TGeneralCache::KillSource(secondOwner);
-            return true;
-        });
-        wait(interrupted);
-        UNIT_ASSERT(interrupted->Objects.empty());
-        UNIT_ASSERT(interrupted->Removed.empty());
-        UNIT_ASSERT_VALUES_EQUAL(interrupted->Errors.size(), 1);
-        UNIT_ASSERT(interrupted->Errors.contains(late));
-
-        const auto lateHit = std::make_shared<TTestDictionaryCallback>();
-        runtime.RunCall([&] {
-            lateRequest->Get()->GetCallback()->OnFetched({ { late, bytes } }, {});
-            lateRequest.Reset();
-            TDictionaryCache::AskObjects(TPortionsMetadataCachePolicy::DefaultConsumer(), { late }, lateHit);
-            return true;
-        });
-        wait(lateHit);
-        UNIT_ASSERT_VALUES_EQUAL(tabletRequests.size(), 4);
-        UNIT_ASSERT_VALUES_EQUAL(lateHit->Objects.size(), 1);
-        UNIT_ASSERT(lateHit->Objects.at(late) == fetched->Objects.at(binary));
-        UNIT_ASSERT(lateHit->Removed.empty());
-        UNIT_ASSERT(lateHit->Errors.empty());
     }
 
     Y_UNIT_TEST(AskDataHandlesNonEmptyRemovedAddresses) {

@@ -20,7 +20,9 @@ namespace NKikimr::NKqp {
 namespace {
 
 class TAccessorsProbe: public NOlap::NDataAccessorControl::IAccessorCallback {
-    void OnAccessorsFetched(std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>&& accessors) override {
+    void OnAccessorsFetched(
+        std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>&& accessors, THashMap<NOlap::TPortionAddress, TString>&& errors) override {
+        UNIT_ASSERT(errors.empty());
         Result = std::move(accessors);
     }
 
@@ -290,7 +292,7 @@ public:
                     result.V1Rows += record.GetMeta().GetRecordsCount();
                     continue;
                 }
-                UNIT_ASSERT(!metadata->GetPathNames());
+                UNIT_ASSERT(metadata->GetPathNames());
                 const auto& proto = metadata->GetProto();
                 UNIT_ASSERT(proto.GetDictionaryId());
                 const auto* bindings =
@@ -426,9 +428,9 @@ Y_UNIT_TEST_SUITE(KqpOlapSubColumnsV2) {
         UNIT_ASSERT(compacted.DictionaryIds == mixed.DictionaryIds);
         test.CheckDocuments();
 
-        ui32 dictionaryRequests = 0;
-        auto dictionaryObserver = test.Runtime.AddObserver<NColumnShard::TEvPrivate::TEvAskTabletDictionaryEntries>([&](auto&) {
-            ++dictionaryRequests;
+        ui32 accessorRequests = 0;
+        auto accessorObserver = test.Runtime.AddObserver<NColumnShard::TEvPrivate::TEvAskTabletDataAccessors>([&](auto&) {
+            ++accessorRequests;
         });
         test.Reboot();
         const auto persisted = test.ReadStoredFormats();
@@ -436,10 +438,10 @@ Y_UNIT_TEST_SUITE(KqpOlapSubColumnsV2) {
         UNIT_ASSERT_VALUES_EQUAL(persisted.V2Rows, 3);
         UNIT_ASSERT(persisted.DictionaryIds == compacted.DictionaryIds);
         test.CheckDocuments();
-        UNIT_ASSERT(dictionaryRequests);
-        const auto firstReadRequests = dictionaryRequests;
+        UNIT_ASSERT(accessorRequests);
+        const auto firstReadRequests = accessorRequests;
         test.CheckDocuments();
-        UNIT_ASSERT_VALUES_EQUAL(dictionaryRequests, firstReadRequests);
+        UNIT_ASSERT_VALUES_EQUAL(accessorRequests, firstReadRequests);
     }
 
     Y_UNIT_TEST(FormatVersionTransitionsRotateDictionary) {

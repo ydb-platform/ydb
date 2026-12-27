@@ -16,6 +16,7 @@
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/meta.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
 #include <ydb/core/tx/columnshard/test_helper/helper.h>
+#include <ydb/core/tx/columnshard/test_helper/portion_test_helper.h>
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/array/builder_primitive.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -244,9 +245,115 @@ struct TFixture {
     }
 };
 
+TColumnRecord StoredRecord(const ui16 chunk, const ui64 dictionaryId, const std::vector<ui64>& keys, const std::vector<ui64>& others = {}) {
+    NKikimrArrowAccessorProto::TSubColumnsAccessorData proto;
+    proto.SetDictionaryId(dictionaryId);
+    for (const auto id : keys) {
+        proto.AddKeySubColumns()->SetGlobalPathId(id);
+    }
+    for (const auto id : others) {
+        proto.AddOtherSubColumns()->SetGlobalPathId(id);
+    }
+    auto record = TColumnRecord::TTestInstanceBuilder::Build(JsonColumnId, chunk, 0, 100, 1, 100);
+    record.MutableMeta().SetAdditionalAccessorData(std::make_shared<TSubColumnsMetadata>(std::move(proto)));
+    return record;
+}
+
+std::shared_ptr<TPortionDataAccessor> StoredAccessor(const std::vector<TColumnRecord>& records) {
+    const std::vector<TUnifiedBlobId> blobs;
+    const std::vector<TIndexChunk> indexes;
+    return std::make_shared<TPortionDataAccessor>(
+        MakeTestCompactedPortion(TInternalPathId::FromRawValue(17), 1, 0, 0, 1, TSnapshot(1, 1), std::nullopt), blobs, records, indexes, false);
+}
+
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TSubColumnsPortionWriter) {
+    Y_UNIT_TEST(LoadsKeyAndOtherPathsIntoAccessor) {
+        TTestDb env;
+        env.Storage.Begin();
+        std::vector<ui64> ids;
+        AssertReady(NGlobalDictionary::TDb(env.Database()).RegisterValues({ TInternalPathId::FromRawValue(17), JsonColumnId, 7 },
+            { "other", "key", TString() }, {}, ids));
+        env.Storage.Commit();
+        auto accessor = StoredAccessor({ StoredRecord(0, 7, { 2, 3 }, { 1 }), StoredRecord(1, 7, { 1 }, { 2 }) });
+        const auto original = accessor;
+        env.Storage.Begin();
+        AssertReady(TDbWrapper(env.Database(), nullptr).LoadAccessorData(accessor));
+        UNIT_ASSERT(!env.Database().HasChanges());
+        env.Storage.Commit();
+        UNIT_ASSERT(accessor != original);
+        for (const auto& record : original->GetRecordsVerified()) {
+            UNIT_ASSERT(!std::dynamic_pointer_cast<TSubColumnsMetadata>(record.GetMeta().GetAdditionalAccessorData())->GetPathNames());
+        }
+        const auto first =
+            std::dynamic_pointer_cast<TSubColumnsMetadata>(accessor->GetRecordsVerified()[0].GetMeta().GetAdditionalAccessorData());
+        const auto second =
+            std::dynamic_pointer_cast<TSubColumnsMetadata>(accessor->GetRecordsVerified()[1].GetMeta().GetAdditionalAccessorData());
+        UNIT_ASSERT_VALUES_EQUAL(*first->GetPathNames()->KeyPaths[0], "key");
+        UNIT_ASSERT(first->GetPathNames()->KeyPaths[1]->empty());
+        UNIT_ASSERT_VALUES_EQUAL(*first->GetPathNames()->OtherPaths[0], "other");
+        UNIT_ASSERT_VALUES_EQUAL(*second->GetPathNames()->KeyPaths[0], "other");
+        UNIT_ASSERT_VALUES_EQUAL(*second->GetPathNames()->OtherPaths[0], "key");
+        for (size_t i = 0; i < original->GetRecordsVerified().size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(original->GetRecordsVerified()[i].GetMeta().SerializeToProto().SerializeAsString(),
+                accessor->GetRecordsVerified()[i].GetMeta().SerializeToProto().SerializeAsString());
+        }
+    }
+
+    Y_UNIT_TEST(DictionaryReadPageFaultLeavesAccessorUnchanged) {
+        TTestDb env;
+        env.Storage.Begin();
+        std::vector<ui64> ids;
+        AssertReady(
+            NGlobalDictionary::TDb(env.Database()).RegisterValues({ TInternalPathId::FromRawValue(17), JsonColumnId, 7 }, { "key" }, {}, ids));
+        env.Storage.Commit();
+        env.Storage.Snap(TSchema::DictionaryEntries::TableId).Compact(TSchema::DictionaryEntries::TableId);
+        auto accessor = StoredAccessor({ StoredRecord(0, 0, {}), StoredRecord(1, 7, { 1 }) });
+        const auto original = accessor;
+        NTable::NTest::TNoEnv pages(false, NTable::NTest::ELargeObjNeed::Has);
+        const NTable::TTxStamp stamp(1, 100);
+        env.Database().Begin(stamp, pages);
+        const auto loaded = TDbWrapper(env.Database(), nullptr).LoadAccessorData(accessor);
+        UNIT_ASSERT_C(loaded.IsSuccess(), loaded.GetErrorMessage());
+        UNIT_ASSERT(!*loaded);
+        UNIT_ASSERT(accessor == original);
+        UNIT_ASSERT(!env.Database().HasChanges());
+        env.Database().Commit(stamp, false);
+        env.Storage.Begin();
+        AssertReady(TDbWrapper(env.Database(), nullptr).LoadAccessorData(accessor));
+        env.Storage.Commit();
+        UNIT_ASSERT(accessor != original);
+        for (const auto& record : accessor->GetRecordsVerified()) {
+            UNIT_ASSERT(std::dynamic_pointer_cast<TSubColumnsMetadata>(record.GetMeta().GetAdditionalAccessorData())->GetPathNames());
+        }
+    }
+
+    Y_UNIT_TEST(DictionaryReadErrorsLeaveAccessorUnchanged) {
+        TTestDb env;
+        env.Storage.Begin();
+        std::vector<ui64> ids;
+        AssertReady(
+            NGlobalDictionary::TDb(env.Database()).RegisterValues({ TInternalPathId::FromRawValue(17), JsonColumnId, 7 }, { "key" }, {}, ids));
+        env.Storage.Commit();
+        for (const auto& record :
+            { StoredRecord(1, 7, { 0 }), StoredRecord(1, 0, { 1 }), StoredRecord(1, 8, { 1 }), StoredRecord(1, 7, { 2 }) }) {
+            auto accessor = StoredAccessor({ StoredRecord(0, 7, { 1 }), record });
+            const auto original = accessor;
+            env.Storage.Begin();
+            const auto loaded = TDbWrapper(env.Database(), nullptr).LoadAccessorData(accessor);
+            UNIT_ASSERT(loaded.IsFail());
+            UNIT_ASSERT(accessor == original);
+            UNIT_ASSERT(!env.Database().HasChanges());
+            env.Storage.Commit();
+        }
+        auto accessor = StoredAccessor({ StoredRecord(0, 0, {}), StoredRecord(1, 7, {}) });
+        env.Storage.Begin();
+        AssertReady(TDbWrapper(env.Database(), nullptr).LoadAccessorData(accessor));
+        UNIT_ASSERT(!env.Database().HasChanges());
+        env.Storage.Commit();
+    }
+
     Y_UNIT_TEST(BindsMetadataAndPreservesBlobsAndRanges) {
         TFixture fixture;
         TTestDb env;

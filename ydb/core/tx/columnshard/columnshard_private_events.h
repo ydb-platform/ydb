@@ -102,7 +102,6 @@ struct TEvPrivate {
         EvBackupExportReset,
 
         EvPassWriteGate,
-        EvAskTabletDictionaryEntries,
         EvEnd
     };
 
@@ -150,21 +149,6 @@ struct TEvPrivate {
         explicit TEvAskTabletDataAccessors(TPortions&& portions, const std::shared_ptr<NOlap::NDataAccessorControl::IAccessorCallback>& callback)
             : Portions(std::move(portions))
             , Callback(callback)
-        {
-        }
-    };
-
-    class TEvAskTabletDictionaryEntries
-        : public NActors::TEventLocal<TEvAskTabletDictionaryEntries, NColumnShard::TEvPrivate::EEv::EvAskTabletDictionaryEntries> {
-    private:
-        using TAddresses = THashSet<NOlap::NGeneralCache::TGlobalDictionaryEntryAddress>;
-        YDB_ACCESSOR_DEF(TAddresses, Addresses);
-        YDB_READONLY_DEF(std::shared_ptr<NOlap::NDataAccessorControl::IDictionaryEntriesCallback>, Callback);
-
-    public:
-        TEvAskTabletDictionaryEntries(TAddresses&& addresses, std::shared_ptr<NOlap::NDataAccessorControl::IDictionaryEntriesCallback> callback)
-            : Addresses(std::move(addresses))
-            , Callback(std::move(callback))
         {
         }
     };

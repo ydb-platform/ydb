@@ -5312,7 +5312,9 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
     // YDBBUGS-1375: cleanup has erased LocalDB metadata, but the portion is still in the granule.
     Y_UNIT_TEST(PortionMetadataRequestBetweenCleanupExecuteAndComplete) {
         class TAccessorsProbe: public NOlap::NDataAccessorControl::IAccessorCallback {
-            void OnAccessorsFetched(std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>&& accessors) override {
+            void OnAccessorsFetched(std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>>&& accessors,
+                THashMap<NOlap::TPortionAddress, TString>&& errors) override {
+                UNIT_ASSERT(errors.empty());
                 Result = std::move(accessors);
             }
 

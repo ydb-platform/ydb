@@ -30,7 +30,6 @@
 #include "engines/changes/cleanup_tables.h"
 #include "engines/changes/general_compaction.h"
 #include "engines/changes/ttl.h"
-#include "engines/global_dictionary.h"
 #include "hooks/abstract/abstract.h"
 #include "resource_subscriber/counters.h"
 #include "transactions/operators/ev_write/sync.h"
@@ -68,7 +67,6 @@
 #include <util/generic/object_counter.h>
 #include <util/generic/size_literals.h>
 
-#include <map>
 #include <mutex>
 
 #define YDB_LOG_THIS_FILE_COMPONENT TX_COLUMNSHARD
@@ -1560,80 +1558,14 @@ void TColumnShard::Handle(NOlap::NDataSharing::NEvents::TEvFinishedFromSource::T
     }
 };
 
-class TPortionConstructorV2 {
-private:
-    YDB_READONLY_DEF(NOlap::TPortionInfo::TConstPtr, PortionInfo);
-    std::optional<NOlap::TColumnChunkLoadContextV2> Records;
-    std::optional<std::vector<NOlap::TIndexChunkLoadContext>> Indexes;
-
-public:
-    TPortionConstructorV2(const NOlap::TPortionInfo::TConstPtr& portionInfo)
-        : PortionInfo(portionInfo)
-    {
-        YDB_LOG_VERIFY(PortionInfo);
-    }
-
-    void SetRecords(NOlap::TColumnChunkLoadContextV2&& records) {
-        YDB_LOG_VERIFY(!Records);
-        Records = std::move(records);
-    }
-
-    void SetIndexes(std::vector<NOlap::TIndexChunkLoadContext>&& indexes) {
-        YDB_LOG_VERIFY(!Indexes);
-        Indexes = std::move(indexes);
-    }
-
-    std::shared_ptr<NOlap::TPortionDataAccessor> BuildAccessor() {
-        YDB_LOG_VERIFY(PortionInfo);
-        YDB_LOG_VERIFY(Records,
-            {"portionId", PortionInfo->GetPortionId()},
-            {"pathId", PortionInfo->GetPathId()});
-        YDB_LOG_VERIFY(Indexes,
-            {"portionId", PortionInfo->GetPortionId()},
-            {"pathId", PortionInfo->GetPathId()});
-        return NOlap::TPortionAccessorConstructor::BuildForLoading(std::move(PortionInfo), Records->CreateBuildInfo(), std::move(*Indexes));
-    }
-};
-
-class TAccessorsParsingTask: public NConveyor::ITask {
-private:
-    std::shared_ptr<NOlap::NDataAccessorControl::IAccessorCallback> FetchCallback;
-    std::vector<TPortionConstructorV2> Portions;
-
-    virtual void DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) override {
-        TMemoryProfileGuard mpg("TAccessorsParsingTask::Execute");
-        std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>> accessors;
-        accessors.reserve(Portions.size());
-        for (auto&& i : Portions) {
-            accessors.emplace_back(i.BuildAccessor());
-        }
-        FetchCallback->OnAccessorsFetched(std::move(accessors));
-    }
-
-    virtual void DoOnCannotExecute(const TString& reason) override {
-        YDB_LOG_VERIFY(false,
-            {"cannotParseMetadataReason", reason});
-    }
-
-public:
-    virtual TString GetTaskClassIdentifier() const override {
-        return "ASKED_METADATA_PARSER";
-    }
-
-    TAccessorsParsingTask(
-        const std::shared_ptr<NOlap::NDataAccessorControl::IAccessorCallback>& callback, std::vector<TPortionConstructorV2>&& portions)
-        : FetchCallback(callback)
-        , Portions(std::move(portions))
-    {
-    }
-};
-
 class TTxAskPortionChunks: public TTransactionBase<TColumnShard> {
 private:
     using TBase = TTransactionBase<TColumnShard>;
     std::shared_ptr<NOlap::NDataAccessorControl::IAccessorCallback> FetchCallback;
     THashMap<TInternalPathId, NOlap::NDataAccessorControl::TPortionsByConsumer> PortionsByPath;
     TInstant StartTime;
+    std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>> Accessors;
+    THashMap<NOlap::TPortionAddress, TString> Errors;
 
     bool Precharge(NIceDb::TNiceDb& db) const {
         // Request pages for the whole batch before decoding any portion metadata.
@@ -1675,7 +1607,10 @@ public:
         }
 
         // Partial metadata must not survive retries: cleanup can remove a portion between attempts.
-        std::vector<TPortionConstructorV2> constructors;
+        std::vector<std::shared_ptr<NOlap::TPortionDataAccessor>> accessors;
+        THashMap<NOlap::TPortionAddress, TString> errors;
+        NOlap::TDbWrapper dbWrapper(txc.DB, nullptr);
+        bool ready = true;
         TBlobGroupSelector selector(Self->Info());
         YDB_LOG_CREATE_CONTEXT(
             {"event", "TTxAskPortionChunks::Execute"});
@@ -1693,34 +1628,39 @@ public:
                     {"size", c.second.GetPortionsCount()});
                 for (auto&& portion : c.second.GetPortions(*granule)) {
                     const ui64 p = portion->GetPortionId();
-                    auto& constructor = constructors.emplace_back(portion);
+                    std::optional<NOlap::TColumnChunkLoadContextV2> records;
+                    std::vector<NOlap::TIndexChunkLoadContext> indexes;
                     {
                         auto rowset = db.Table<NColumnShard::Schema::IndexColumnsV2>().Key(i.first.GetRawValue(), p).Select();
                         if (!rowset.IsReady()) {
                             return false;
                         }
-                        YDB_LOG_VERIFY(!rowset.EndOfSet(),
+                        YDB_LOG_ENSURE(!rowset.EndOfSet(),
                             {"pathId", i.first},
                             {"portionId", p},
                             {"debug", portion->DebugString(true)});
-                        NOlap::TColumnChunkLoadContextV2 info(rowset, selector);
-                        constructor.SetRecords(std::move(info));
+                        records.emplace(rowset, selector);
                     }
-                    if (!portion->GetSchema(Self->GetIndexAs<NOlap::TColumnEngineForLogs>().GetVersionedIndex())->GetIndexesCount()) {
-                        constructor.SetIndexes({});
-                    } else {
+                    if (portion->GetSchema(Self->GetIndexAs<NOlap::TColumnEngineForLogs>().GetVersionedIndex())->GetIndexesCount()) {
                         auto rowset = db.Table<NColumnShard::Schema::IndexIndexes>().Prefix(i.first.GetRawValue(), p).Select();
                         if (!rowset.IsReady()) {
                             return false;
                         }
-                        std::vector<NOlap::TIndexChunkLoadContext> indexes;
                         while (!rowset.EndOfSet()) {
                             indexes.emplace_back(NOlap::TIndexChunkLoadContext(rowset, &selector));
                             if (!rowset.Next()) {
                                 return false;
                             }
                         }
-                        constructor.SetIndexes(std::move(indexes));
+                    }
+                    auto accessor = NOlap::TPortionAccessorConstructor::BuildForLoading(portion, records->CreateBuildInfo(), std::move(indexes));
+                    const auto loaded = dbWrapper.LoadAccessorData(accessor);
+                    if (loaded.IsFail()) {
+                        errors.emplace(portion->GetAddress(), loaded.GetErrorMessage());
+                    } else if (!*loaded) {
+                        ready = false;
+                    } else {
+                        accessors.emplace_back(std::move(accessor));
                     }
                 }
             }
@@ -1728,8 +1668,11 @@ public:
 
         YDB_LOG_TRACE_COMP(NKikimrServices::TX_COLUMNSHARD, "Dump stage",
             {"stage", "finished"});
-        NConveyorComposite::TScanServiceOperator::SendTaskToExecute(
-            std::make_shared<TAccessorsParsingTask>(FetchCallback, std::move(constructors)), 0);
+        if (!ready) {
+            return false;
+        }
+        Accessors = std::move(accessors);
+        Errors = std::move(errors);
         TDuration transactionTime = TInstant::Now() - startTransactionTime;
         TDuration totalTime = TInstant::Now() - StartTime;
         LWPROBE(TxAskPortionChunks, Self->TabletID(), transactionTime, totalTime, PortionsByPath.size());
@@ -1737,6 +1680,7 @@ public:
     }
 
     void Complete(const TActorContext& /*ctx*/) override {
+        FetchCallback->OnAccessorsFetched(std::move(Accessors), std::move(Errors));
     }
 
     TTxType GetTxType() const override {
@@ -1746,92 +1690,6 @@ public:
 
 void TColumnShard::Handle(NColumnShard::TEvPrivate::TEvAskTabletDataAccessors::TPtr& ev, const TActorContext& /*ctx*/) {
     Execute(new TTxAskPortionChunks(this, ev->Get()->GetCallback(), std::move(ev->Get()->DetachPortions())));
-}
-
-class TTxAskDictionaryEntries: public TTransactionBase<TColumnShard> {
-private:
-    using TBase = TTransactionBase<TColumnShard>;
-    using TAddress = NOlap::NGeneralCache::TGlobalDictionaryEntryAddress;
-    using TValues = THashMap<TAddress, TString>;
-    using TErrors = THashMap<TAddress, TString>;
-
-    const THashSet<TAddress> Addresses;
-    std::shared_ptr<NOlap::NDataAccessorControl::IDictionaryEntriesCallback> Callback;
-    TValues Values;
-    TErrors Errors;
-
-public:
-    TTxAskDictionaryEntries(
-        TColumnShard* self, THashSet<TAddress>&& addresses, std::shared_ptr<NOlap::NDataAccessorControl::IDictionaryEntriesCallback> callback)
-        : TBase(self)
-        , Addresses(std::move(addresses))
-        , Callback(std::move(callback))
-    {
-    }
-
-    bool Execute(TTransactionContext& txc, const TActorContext&) override {
-        TValues values;
-        TErrors errors;
-        std::map<NOlap::NGlobalDictionary::TDictionaryAddress, std::vector<TAddress>> groups;
-        for (const auto& address : Addresses) {
-            if (address.GetTabletActorId() != Self->SelfId()) {
-                errors.emplace(address, "Invalid global dictionary cache address");
-                continue;
-            }
-            const auto& dictionary = address.GetDictionaryAddress();
-            if (!dictionary.IsValid() || !address.GetEntityId()) {
-                errors.emplace(address, "Global dictionary address and entity ID must be nonzero");
-                continue;
-            }
-            groups[dictionary].emplace_back(address);
-        }
-        NOlap::NGlobalDictionary::TDb db(txc.DB);
-        bool ready = true;
-        for (const auto& [dictionary, addresses] : groups) {
-            std::vector<ui64> ids;
-            ids.reserve(addresses.size());
-            for (const auto& address : addresses) {
-                ids.emplace_back(address.GetEntityId());
-            }
-            std::optional<NOlap::NGlobalDictionary::TDictionaryInfo> info;
-            const bool headerReady = db.LoadDictionary(dictionary, info);
-            std::vector<std::optional<TString>> loaded;
-            const bool valuesReady = db.LoadValues(dictionary, ids, loaded);
-            ready &= headerReady && valuesReady;
-            if (!headerReady || !valuesReady) {
-                continue;
-            }
-            for (size_t i = 0; i < addresses.size(); ++i) {
-                if (!info) {
-                    errors.emplace(addresses[i], TStringBuilder() << "Global dictionary " << dictionary.DictionaryId << " is missing");
-                } else if (!loaded[i]) {
-                    errors.emplace(
-                        addresses[i], TStringBuilder() << "Global dictionary " << dictionary.DictionaryId << " has no entity " << ids[i]);
-                } else {
-                    values.emplace(addresses[i], std::move(*loaded[i]));
-                }
-            }
-        }
-        if (!ready) {
-            return false;
-        }
-        Values = std::move(values);
-        Errors = std::move(errors);
-        return true;
-    }
-
-    void Complete(const TActorContext&) override {
-        auto callback = std::move(Callback);
-        callback->OnFetched(std::move(Values), std::move(Errors));
-    }
-
-    TTxType GetTxType() const override {
-        return TXTYPE_ASK_PORTION_METADATA;
-    }
-};
-
-void TColumnShard::Handle(NColumnShard::TEvPrivate::TEvAskTabletDictionaryEntries::TPtr& ev, const TActorContext&) {
-    Execute(new TTxAskDictionaryEntries(this, std::move(ev->Get()->DetachAddresses()), ev->Get()->GetCallback()));
 }
 
 void TColumnShard::Handle(NColumnShard::TEvPrivate::TEvAskColumnData::TPtr& ev, const TActorContext& /*ctx*/) {
@@ -2107,7 +1965,6 @@ STFUNC(TColumnShard::StateWork) {
         HFunc(NOlap::NDataSharing::NEvents::TEvAckFinishToSource, Handle);
         HFunc(NOlap::NDataSharing::NEvents::TEvAckFinishFromInitiator, Handle);
         HFunc(NColumnShard::TEvPrivate::TEvAskTabletDataAccessors, Handle);
-        HFunc(NColumnShard::TEvPrivate::TEvAskTabletDictionaryEntries, Handle);
         HFunc(NColumnShard::TEvPrivate::TEvAskColumnData, Handle);
         HFunc(TEvTxProxySchemeCache::TEvWatchNotifyUpdated, Handle);
         HFunc(TEvTxProxySchemeCache::TEvWatchNotifyUnavailable, Handle);
@@ -2143,7 +2000,6 @@ void TColumnShard::Enqueue(STFUNC_SIG) {
         HFunc(TEvPrivate::TEvTieringModified, HandleInit);
         HFunc(TEvPrivate::TEvNormalizerResult, Handle);
         HFunc(TEvPrivate::TEvAskTabletDataAccessors, Handle);
-        HFunc(TEvPrivate::TEvAskTabletDictionaryEntries, Handle);
         HFunc(TEvTxProxySchemeCache::TEvWatchNotifyUpdated, Handle);
         HFunc(TEvTxProxySchemeCache::TEvWatchNotifyUnavailable, Handle);
         HFunc(TEvColumnShard::TEvNotifyTxCompletion, Handle);

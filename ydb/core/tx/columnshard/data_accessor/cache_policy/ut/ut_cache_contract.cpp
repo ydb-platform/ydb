@@ -11,24 +11,44 @@
 namespace NKikimr::NOlap::NGeneralCache {
 namespace {
 
-using TAddress = TAccessorCacheAddress;
+using TAddress = TGlobalPortionAddress;
 using TObject = TAccessorCacheObject;
 
 static_assert(!std::is_default_constructible_v<TAddress>);
 static_assert(!std::is_default_constructible_v<TObject>);
-static_assert(!std::is_convertible_v<TGlobalPortionAddress, TAddress>);
-static_assert(!std::is_convertible_v<TGlobalDictionaryEntryAddress, TAddress>);
 static_assert(!std::is_constructible_v<TAddress, ui64>);
 static_assert(!std::is_constructible_v<TObject, TString>);
 static_assert(!std::is_constructible_v<TObject, std::shared_ptr<ui64>>);
 
 TAddress Portion(const NActors::TActorId owner, const ui64 path = 10, const ui64 portion = 20) {
-    return TAddress(TGlobalPortionAddress(owner, TPortionAddress(TInternalPathId::FromRawValue(path), portion)));
+    return TAddress(owner, TPortionAddress(TInternalPathId::FromRawValue(path), portion));
 }
 
-TAddress Dictionary(
-    const NActors::TActorId owner, const ui64 path = 10, const ui32 column = 3, const ui64 dictionary = 7, const ui64 entity = 20) {
-    return TAddress(TGlobalDictionaryEntryAddress(owner, { TInternalPathId::FromRawValue(path), column, dictionary }, entity));
+std::shared_ptr<TPortionDataAccessor> MakeAccessor(const std::optional<TString>& path = std::nullopt) {
+    const std::vector<TUnifiedBlobId> blobs;
+    const std::vector<TIndexChunk> indexes;
+    std::vector<TColumnRecord> records;
+    if (path) {
+        NKikimrArrowAccessorProto::TSubColumnsAccessorData proto;
+        proto.SetDictionaryId(1);
+        proto.AddKeySubColumns()->SetGlobalPathId(1);
+        NArrow::NAccessor::TSubColumnsAccessorData::TPathNames names;
+        TString value = *path;
+        value.reserve(path->capacity());
+        names.KeyPaths.emplace_back(std::make_shared<const TString>(std::move(value)));
+        auto record = TColumnRecord::TTestInstanceBuilder::Build(3, 0, 0, 100, 1, 100);
+        record.MutableMeta().SetAdditionalAccessorData(
+            std::make_shared<NArrow::NAccessor::TSubColumnsAccessorData>(std::move(proto), std::move(names)));
+        records.emplace_back(std::move(record));
+    }
+    return std::make_shared<TPortionDataAccessor>(nullptr, blobs, records, indexes, false);
+}
+
+std::shared_ptr<const TString> Path(const TObject& object) {
+    const auto& record = object.GetPortionAccessorVerified()->GetRecordsVerified().front();
+    const auto data = std::dynamic_pointer_cast<NArrow::NAccessor::TSubColumnsAccessorData>(record.GetMeta().GetAdditionalAccessorData());
+    UNIT_ASSERT(data && data->GetPathNames());
+    return data->GetPathNames()->KeyPaths.front();
 }
 
 struct TConstantHash {
@@ -49,9 +69,7 @@ Y_UNIT_TEST_SUITE(TAccessorCacheContract) {
     Y_UNIT_TEST(IdentityRemainsDistinctEvenWhenHashesCollide) {
         const NActors::TActorId owner(1, 100);
         const NActors::TActorId otherOwner(1, 101);
-        const std::vector<TAddress> addresses = { Portion(owner), Portion(otherOwner), Portion(owner, 11), Portion(owner, 10, 21),
-            Dictionary(owner), Dictionary(otherOwner), Dictionary(owner, 11), Dictionary(owner, 10, 4), Dictionary(owner, 10, 3, 8),
-            Dictionary(owner, 10, 3, 7, 21) };
+        const std::vector<TAddress> addresses = { Portion(owner), Portion(otherOwner), Portion(owner, 11), Portion(owner, 10, 21) };
         THashMap<TAddress, size_t, TConstantHash> colliding;
         THashMap<TAddress, size_t> regular;
         for (size_t i = 0; i < addresses.size(); ++i) {
@@ -68,35 +86,27 @@ Y_UNIT_TEST_SUITE(TAccessorCacheContract) {
         }
     }
 
-    Y_UNIT_TEST(TypedAddressesPreserveOwnerAndLocalIdentity) {
+    Y_UNIT_TEST(AddressesPreserveOwnerAndLocalIdentity) {
         const NActors::TActorId owner(2, 300);
-        const TGlobalPortionAddress portion(owner, TPortionAddress(TInternalPathId::FromRawValue(10), 20));
-        const TGlobalDictionaryEntryAddress dictionary(owner, { TInternalPathId::FromRawValue(10), 3, 7 }, 20);
-        const TAddress portionAddress(portion);
-        const TAddress dictionaryAddress(dictionary);
-        UNIT_ASSERT(portionAddress.IsPortion() && !portionAddress.IsDictionaryEntry());
-        UNIT_ASSERT(dictionaryAddress.IsDictionaryEntry() && !dictionaryAddress.IsPortion());
-        UNIT_ASSERT(portionAddress.GetPortionAddressVerified() == portion);
-        UNIT_ASSERT(dictionaryAddress.GetDictionaryEntryAddressVerified() == dictionary);
-        UNIT_ASSERT(portionAddress.GetTabletActorId() == owner);
-        UNIT_ASSERT(dictionaryAddress.GetTabletActorId() == owner);
+        const TAddress address(owner, TPortionAddress(TInternalPathId::FromRawValue(10), 20));
+        UNIT_ASSERT(address.GetTabletActorId() == owner);
+        UNIT_ASSERT(address.GetPathId() == TInternalPathId::FromRawValue(10));
+        UNIT_ASSERT_VALUES_EQUAL(address.GetPortionId(), 20);
     }
 
     Y_UNIT_TEST(PayloadsPreserveTypedOwnershipAndBinaryValues) {
-        const auto portion = std::make_shared<TPortionDataAccessor>(TPortionDataAccessor::BuildEmpty());
+        const auto portion = MakeAccessor();
         const TObject accessor(portion);
-        UNIT_ASSERT(accessor.IsPortion() && !accessor.IsDictionaryEntry());
         UNIT_ASSERT(accessor.GetPortionAccessorVerified() == portion);
         NActors::TTestActorRuntimeBase runtime;
         runtime.Initialize();
         runtime.RunCall([&] {
             const auto interner = std::make_shared<TDictionaryStringInterner>(NActors::TActivationContext::AsActorContext().SelfID);
             for (const TString& bytes : { TString(), TString("\0a\xff", 3) }) {
-                const TObject original(bytes, interner);
+                const TObject original(MakeAccessor(bytes), interner);
                 const TObject copy = original;
-                UNIT_ASSERT(copy.IsDictionaryEntry() && !copy.IsPortion());
-                const auto value = copy.InternDictionaryValue();
-                UNIT_ASSERT(original.InternDictionaryValue() == value);
+                const auto value = Path(copy);
+                UNIT_ASSERT(Path(original) == value);
                 UNIT_ASSERT_VALUES_EQUAL(*value, bytes);
             }
             return true;
@@ -110,12 +120,12 @@ Y_UNIT_TEST_SUITE(TAccessorCacheContract) {
         runtime.RunCall([&] {
             const NActors::TActorId owner(3, 400);
             const auto interner = std::make_shared<TDictionaryStringInterner>(NActors::TActivationContext::AsActorContext().SelfID);
-            const auto portion = std::make_shared<TPortionDataAccessor>(TPortionDataAccessor::BuildEmpty());
+            const auto portion = MakeAccessor();
             const TString bytes(128, 'x');
             TString reserved = bytes;
             reserved.reserve(4096);
-            TObject first(bytes, interner);
-            TObject second(std::move(reserved), interner);
+            TObject first(MakeAccessor(bytes), interner);
+            TObject second(MakeAccessor(reserved), interner);
             const ui64 portionSize = TObject(portion).GetMemorySize();
             const ui64 firstSize = first.GetMemorySize();
             const ui64 secondSize = second.GetMemorySize();
@@ -125,17 +135,17 @@ Y_UNIT_TEST_SUITE(TAccessorCacheContract) {
             {
                 TLRUCache<TAddress, TObject, TNoopDelete, TMemorySize> cache(portionSize + secondSize);
                 UNIT_ASSERT(cache.Insert(Portion(owner), TObject(portion)));
-                UNIT_ASSERT(cache.Insert(Dictionary(owner), std::move(first)));
+                UNIT_ASSERT(cache.Insert(Portion(owner, 10, 21), std::move(first)));
                 UNIT_ASSERT_VALUES_EQUAL(cache.TotalSize(), portionSize + firstSize);
-                const auto heldResult = cache.Find(Dictionary(owner)).Value();
-                lifetime = heldResult.InternDictionaryValue();
-                UNIT_ASSERT(second.InternDictionaryValue() == heldResult.InternDictionaryValue());
+                const auto heldResult = cache.Find(Portion(owner, 10, 21)).Value();
+                lifetime = Path(heldResult);
+                UNIT_ASSERT(Path(second) == Path(heldResult));
                 UNIT_ASSERT_VALUES_EQUAL(heldResult.GetMemorySize(), firstSize);
                 UNIT_ASSERT_VALUES_EQUAL(second.GetMemorySize(), secondSize);
                 UNIT_ASSERT_VALUES_EQUAL(cache.TotalSize(), portionSize + firstSize);
                 UNIT_ASSERT(cache.Find(Portion(owner)) != cache.End());
-                UNIT_ASSERT(cache.Insert(Dictionary(owner, 10, 3, 7, 21), std::move(second)));
-                UNIT_ASSERT(cache.Find(Dictionary(owner)) == cache.End());
+                UNIT_ASSERT(cache.Insert(Portion(owner, 10, 22), std::move(second)));
+                UNIT_ASSERT(cache.Find(Portion(owner, 10, 21)) == cache.End());
                 UNIT_ASSERT(cache.Find(Portion(owner)) != cache.End());
                 UNIT_ASSERT_VALUES_EQUAL(cache.Size(), 2);
                 UNIT_ASSERT_VALUES_EQUAL(cache.TotalSize(), portionSize + secondSize);
@@ -144,7 +154,7 @@ Y_UNIT_TEST_SUITE(TAccessorCacheContract) {
                 UNIT_ASSERT_VALUES_EQUAL(cache.TotalSize(), 0);
                 UNIT_ASSERT_VALUES_EQUAL(cache.Size(), 0);
                 UNIT_ASSERT(!lifetime.expired());
-                UNIT_ASSERT_VALUES_EQUAL(*heldResult.InternDictionaryValue(), bytes);
+                UNIT_ASSERT_VALUES_EQUAL(*Path(heldResult), bytes);
             }
             UNIT_ASSERT(lifetime.expired());
             return true;

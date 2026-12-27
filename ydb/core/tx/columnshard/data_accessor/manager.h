@@ -59,30 +59,11 @@ private:
 
     void DoAskData(const std::shared_ptr<TDataAccessorsRequest>& request) override;
 
-    virtual void DoAddPortion(const std::shared_ptr<TPortionDataAccessor>& accessor) override {
-        THashMap<NGeneralCache::TAccessorCacheAddress, NGeneralCache::TAccessorCacheObject> add;
-        THashSet<NGeneralCache::TAccessorCacheAddress> remove;
-        NGeneralCache::TAccessorCacheAddress address(
-            NGeneralCache::TGlobalPortionAddress(GetTabletActorId(), accessor->GetPortionInfo().GetAddress()));
-        add.emplace(std::move(address), NGeneralCache::TAccessorCacheObject(accessor));
-        NKikimr::NGeneralCache::TServiceOperator<NGeneralCache::TPortionsMetadataCachePolicy>::ModifyObjects(
-            GetTabletActorId(), std::move(add), std::move(remove));
-    }
-
-    virtual void DoRemovePortion(const TPortionInfo::TConstPtr& portion) override {
-        THashMap<NGeneralCache::TAccessorCacheAddress, NGeneralCache::TAccessorCacheObject> add;
-        THashSet<NGeneralCache::TAccessorCacheAddress> remove;
-        remove.emplace(NGeneralCache::TAccessorCacheAddress(NGeneralCache::TGlobalPortionAddress(GetTabletActorId(), portion->GetAddress())));
-        NKikimr::NGeneralCache::TServiceOperator<NGeneralCache::TPortionsMetadataCachePolicy>::ModifyObjects(
-            GetTabletActorId(), std::move(add), std::move(remove));
-    }
+    void DoAddPortion(const std::shared_ptr<TPortionDataAccessor>& accessor) override;
+    void DoRemovePortion(const TPortionInfo::TConstPtr& portion) override;
 
 public:
-    TActorAccessorsManager(const NActors::TActorId& tabletActorId)
-        : TBase(tabletActorId)
-    {
-        YDB_LOG_VERIFY(!!tabletActorId);
-    }
+    explicit TActorAccessorsManager(const NActors::TActorId& tabletActorId);
 };
 
 }   // namespace NKikimr::NOlap::NDataAccessorControl

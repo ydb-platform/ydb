@@ -619,6 +619,32 @@ Y_UNIT_TEST_SUITE_F(PushdownTest, TPushdownFixture) {
         UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), "((`flags`)[0] AND `enabled`)");
     }
 
+    Y_UNIT_TEST(DictLookupPushdown) {
+        const TPosition pos;
+        const TCoArgument row(Ctx.NewArgument(pos, "row"));
+        const auto dict = Ctx.NewCallable(pos, "Member", { row.Ptr(), Ctx.NewAtom(pos, "flags") });
+        const auto key = Ctx.NewCallable(pos, "String", { Ctx.NewAtom(pos, "active") });
+        const TExprBase lookup(Ctx.NewCallable(pos, "Lookup", { dict, key }));
+        NPq::TCommonPushdownSettings settings;
+        NPushdown::TPredicateNode predicate(lookup);
+        NPushdown::CollectPredicates(Ctx, lookup, predicate, row, lookup, settings);
+        UNIT_ASSERT(predicate.CanBePushed);
+
+        NConnector::NApi::TPredicate proto;
+        TStringBuilder error;
+        UNIT_ASSERT_C(SerializeFilterPredicate(Ctx, lookup, row, &proto, error), error);
+        const auto& expr = proto.bool_expression().value();
+        UNIT_ASSERT(expr.has_dict_lookup());
+        UNIT_ASSERT_STRINGS_EQUAL(expr.dict_lookup().collection().column(), "flags");
+        const auto& index = expr.dict_lookup().index().typed_value();
+        UNIT_ASSERT(index.type().type_id() == Ydb::Type::STRING);
+        UNIT_ASSERT_STRINGS_EQUAL(index.value().bytes_value(), "active");
+        UNIT_ASSERT_STRINGS_EQUAL(FormatPredicate(proto), R"sql((`flags`)["active"])sql");
+
+        settings.Enable(NPushdown::TSettings::EFeatureFlag::ListOperators, false);
+        UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, row, lookup, settings));
+    }
+
     Y_UNIT_TEST(UnsupportedLookupsStayLocal) {
         const TPosition pos;
         const TCoArgument row(Ctx.NewArgument(pos, "row"));
@@ -626,12 +652,15 @@ Y_UNIT_TEST_SUITE_F(PushdownTest, TPushdownFixture) {
         const auto collection = Ctx.NewCallable(pos, "ToIndexDict", { items });
         const auto length = Ctx.NewCallable(pos, "Length", { items });
         const TExprBase unsupportedIndex(Ctx.NewCallable(pos, "Lookup", { collection, length }));
-        const auto key = Ctx.NewCallable(pos, "Uint64", { Ctx.NewAtom(pos, "1") });
         const auto dict = Ctx.NewCallable(pos, "Member", { row.Ptr(), Ctx.NewAtom(pos, "dict") });
-        const TExprBase dictLookup(Ctx.NewCallable(pos, "Lookup", { dict, key }));
+        const TExprBase unsupportedKey(Ctx.NewCallable(pos, "Lookup", { dict, length }));
+        const auto key = Ctx.NewCallable(pos, "String", { Ctx.NewAtom(pos, "key") });
+        const auto asDict = Ctx.NewCallable(pos, "AsDict", { Ctx.NewList(pos, { key, length }) });
+        const TExprBase unsupportedDict(Ctx.NewCallable(pos, "Lookup", { asDict, key }));
         const NPq::TCommonPushdownSettings settings;
         UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, row, unsupportedIndex, settings));
-        UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, row, dictLookup, settings));
+        UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, row, unsupportedKey, settings));
+        UNIT_ASSERT(!NPushdown::TestExprForPushdown(Ctx, row, unsupportedDict, settings));
     }
 
     Y_UNIT_TEST(LikePushdownPreservesNullForFoldedPattern) {

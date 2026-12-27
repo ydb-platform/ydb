@@ -66,6 +66,7 @@ ydb/core/kqp/ut/indexes/hybrid unittest.[*/*] chunk
 ydb/core/kqp/ut/indexes/prefixed_vector KqpPrefixedVectorIndexes.PrefixedVectorIndexInsertNewPrefixWithOverlap+Covered
 ydb/core/kqp/ut/indexes/prefixed_vector unittest.[*/*] chunk
 ydb/core/kqp/ut/indexes/vector KqpHnswIndexes.HnswRankedCosineScoreTransportMatchesGenericReads+SimilarityIndex-SimilarityOrder
+ydb/core/kqp/ut/indexes/vector KqpHnswIndexes.HnswRankedCosineScoreTransportMatchesGenericReads-SimilarityIndex+SimilarityOrder
 ydb/core/kqp/ut/indexes/vector KqpHnswIndexes.HnswRankedCosineScoreTransportMatchesGenericReads-SimilarityIndex-SimilarityOrder
 ydb/core/kqp/ut/indexes/vector KqpVectorIndexes.OrderByCosineDistanceNotNullableLevel3WithOverlap-EnableIndexStreamWrite
 ydb/core/kqp/ut/indexes/vector KqpVectorIndexes.OrderByCosineLevel2+Nullable+UseSimilarity
@@ -115,6 +116,7 @@ ydb/core/kqp/ut/rbo/fallback KqpRboGeneratedSourcesFallback.CompileTimeDefaultsP
 ydb/core/kqp/ut/rbo/fallback KqpRboGeneratedSourcesFallback.StoredSourceDuplicateKeysAndInsertConflictAreAtomic-NewRbo
 ydb/core/kqp/ut/rbo/fallback KqpRboYql.GroupedDistinctFallsBackForDiscardedStruct+ColumnStore
 ydb/core/kqp/ut/rbo/fallback KqpRboYql.GroupedDistinctFallsBackForDiscardedStruct-ColumnStore
+ydb/core/kqp/ut/rbo/fallback KqpRboYql.RowTableFallbackPreservesTempTables
 ydb/core/kqp/ut/rbo/fallback KqpRboYql.SysViewNodes+NewRbo
 ydb/core/kqp/ut/rbo/fallback KqpRboYql.SysViewNodes-NewRbo
 ydb/core/kqp/ut/rbo/join_order KqpJoinOrderNewRbo.TPCDS
@@ -190,6 +192,7 @@ ydb/core/kqp/ut/view TCreateAndDropViewTest.DropViewIfExists
 ydb/core/kqp/ut/view TSelectFromViewTest.LeftJoinViewsWithNoMatch
 ydb/core/load_test/ut GroupWriteTest.WriteHardRateDispatcher
 ydb/core/load_test/ut unittest.[*/*] chunk
+ydb/core/mind/hive/ut THiveTest.TestShrinkStoragePoolWithReboots
 ydb/core/mind/hive/ut THiveTestWithTenants.TestDrain
 ydb/core/mon/ut MessageBusHttp.RejectsInvalidJsonAndKeepsServingRequests
 ydb/core/mon/ut unittest.sole chunk
@@ -202,6 +205,7 @@ ydb/core/statistics/aggregator/ut AnalyzeStatistics.AnalyzeDroppedColumnFencesCa
 ydb/core/statistics/database/ut StatisticsSaveLoad.OlderTraversalCannotOverwriteOrDeleteNewStatistics
 ydb/core/statistics/service/ut ColumnStatistics.ManyColumns
 ydb/core/statistics/service/ut unittest.[*/*] chunk
+ydb/core/transfer/ut/column_table Transfer_ColumnTable.BigBatchSize_Remote
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranuleStrKey_PKString
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranuleStrKey_PKUtf8
 ydb/core/tx/columnshard/ut_rw TColumnShardTestReadWrite.CompactionSplitGranule_PKInt32
@@ -257,6 +261,7 @@ ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.JoinBeforeTra
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncImport.JoinDuringIndexBuild
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.BlockedJoinBackoffSurvivesReboot
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.BlockedJoinInBackoffDoesNotForceWalks
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.BlockedJoinIsForgottenWhenSourceIsDroppedDuringCleanup
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.BuildingIndexIssueNeverFailsTableTarget
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.CreateCompletionKeepsFailedSiblingBackoff
 ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncLateJoin.DoneAfterRebootDropsOwnDstOfPathlessAlter
@@ -361,6 +366,7 @@ ydb/core/tx/replication/controller/ut_schema_sync unittest.[*/*] chunk
 ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.AlterAddVirtualColumnOnTtlDependency-DisableTtl-true
 ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.AlterCannotAddStoredGeneratedColumnWithoutBackfill
 ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.AlterDependencyNotNullAllowedAfterDropGenerated
+ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.VirtualGeneratedColumnFeatureFlags-0-0-0-1
 ydb/core/tx/schemeshard/ut_generated_columns TSchemeShardGeneratedColumnsTest.VirtualGeneratedColumnFeatureFlags-1-0-0-0
 ydb/core/tx/schemeshard/ut_generated_columns unittest.sole chunk
 ydb/core/tx/schemeshard/ut_index_build unittest.[*/*] chunk

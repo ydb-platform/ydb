@@ -56,7 +56,10 @@ public:
 
         const auto& source = config.GetSrcConnectionParams();
         const bool supportsMirroring = !source.HasStaticCredentials() && !source.HasIamCredentials() && !source.HasCaCert();
-        config.SetReplicateChangefeeds(config.HasSpecific() && config.GetInitialScan() && cdcEnabled && supportsMirroring);
+        config.SetReplicateChangefeeds(config.HasSpecific()
+            && cdcEnabled
+            && supportsMirroring
+            && config.GetInitialScan());
 
         const auto initialState = InitialReplicationState(config);
 

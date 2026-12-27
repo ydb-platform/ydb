@@ -121,8 +121,8 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         TEvPipeCache::TEvForward::TPtr lateWrite;
         if (scenario == EOverloadedStreamWriteScenario::LateWriteResult) {
             // A broken pipe can cause a resend while the first attempt's result is still in transit.
-            runtime.Send(new IEventHandle(writer, rejected->GetRecipientRewrite(),
-                new TEvPipeCache::TEvDeliveryProblem(shard, /* notDelivered */ false)));
+            runtime.Send(IEventHandle::Create(writer, rejected->GetRecipientRewrite(),
+                NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(shard, /* notDelivered */ false)));
             runtime.WaitFor("retry after delivery problem", [&] { return !writes.empty() || future.IsReady(); }, TDuration::Seconds(30));
             UNIT_ASSERT_VALUES_EQUAL(writes.size(), 1u);
             UNIT_ASSERT_VALUES_EQUAL(writes.front()->Get()->TabletId, shard);
@@ -2523,9 +2523,9 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             // The reroute is complete: the removed shard is erased from the write
             // controller. Inject the late events for it.
             const TActorId writeActorId = wire.WriteActorIdSnapshot();
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                 writeActorId, writeActorId,
-                new TEvPipeCache::TEvDeliveryProblem(splitShard, /* notDelivered */ true)));
+                NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(splitShard, /* notDelivered */ true)));
             auto lateError = NEvents::TDataEvents::TEvWriteResult::BuildError(
                 splitShard, 0, NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR,
                 "late result for a shard removed by a reroute");
@@ -5182,9 +5182,9 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
             // The reroute is complete: the removed shard is erased from the write
             // actor's controller and TxManager state. Inject the late events for it.
-            runtime.Send(new IEventHandle(
+            runtime.Send(IEventHandle::Create(
                 writeActorId, writeActorId,
-                new TEvPipeCache::TEvDeliveryProblem(splitShard, /* notDelivered */ true)));
+                NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(splitShard, /* notDelivered */ true)));
             auto lateError = NEvents::TDataEvents::TEvWriteResult::BuildError(
                 splitShard, 0, NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR,
                 "late result for a shard removed by a reroute");

@@ -5,6 +5,7 @@ RECURSE(
     federated_query
     http_proxy
     kqp
+    long_tx_service
     run
     service_initializer
     version

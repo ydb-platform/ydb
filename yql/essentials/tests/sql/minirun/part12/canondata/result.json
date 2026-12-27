@@ -660,6 +660,20 @@
             "uri": "https://{canondata_backend}/1871002/823b4e2e15a7a8ffed8970857e4108936aa90584/resource.tar.gz#test.test_expr-replace_member-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[expr-struct_merge_modes-default_new-Debug]": [
+        {
+            "checksum": "bd56e39a8dfa963fd42b99e5289ebeff",
+            "size": 928,
+            "uri": "https://{canondata_backend}/1781765/aeb1c19f239a3462804bc2f9e8bf3571a1424a4c/resource.tar.gz#test.test_expr-struct_merge_modes-default_new-Debug_/opt.yql"
+        }
+    ],
+    "test.test[expr-struct_merge_modes-default_new-Results]": [
+        {
+            "checksum": "dc21fd461195fb5440899e94473875a7",
+            "size": 12126,
+            "uri": "https://{canondata_backend}/1781765/aeb1c19f239a3462804bc2f9e8bf3571a1424a4c/resource.tar.gz#test.test_expr-struct_merge_modes-default_new-Results_/results.txt"
+        }
+    ],
     "test.test[expr-to_hashed_dict_vartuple_key-default.txt-Debug]": [
         {
             "checksum": "853effdf19df95342858976228ebcefb",
@@ -1124,9 +1138,9 @@
     ],
     "test.test[select-distinct_empty_struct-rollback_2026_03-Debug]": [
         {
-            "checksum": "70ae932c19d1f5cf3cb8928219ce28fe",
-            "size": 1822,
-            "uri": "https://{canondata_backend}/1809005/5efe843b27d6fa44e8b3898a891a66e227439a4a/resource.tar.gz#test.test_select-distinct_empty_struct-rollback_2026_03-Debug_/opt.yql"
+            "checksum": "62781ba316f73108f481f11a9194aba7",
+            "size": 1827,
+            "uri": "https://{canondata_backend}/1817427/bc711b2a0d95e9f61384d3a760845bd14b6c992d/resource.tar.gz#test.test_select-distinct_empty_struct-rollback_2026_03-Debug_/opt.yql"
         }
     ],
     "test.test[select-distinct_empty_struct-rollback_2026_03-Results]": [

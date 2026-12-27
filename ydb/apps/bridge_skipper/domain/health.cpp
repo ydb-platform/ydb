@@ -328,8 +328,14 @@ THealthEvaluation EvaluatePiles(
         fallbackFrom = std::max(fallbackFrom, *state.RolesChangedAt + params.BscWarmup);
     }
 
-    std::vector<const TSelfCheckReply*> bsc;
-    std::vector<const TSelfCheckReply*> fallback;
+    struct TObservation {
+        const TSelfCheckReply* Reply;
+        bool New;
+    };
+    std::vector<TObservation> bsc;
+    std::vector<TObservation> fallback;
+    std::optional<TMonotonic> bscReturn;
+    bool newTruncatedBsc = false;
     for (const auto& reply : replies.SelfChecks) {
         const auto* endpoint = FindEndpoint(replies, reply.Endpoint);
         // Identity comes from the latest reply's pile (IsEndpointValid). A
@@ -339,23 +345,33 @@ THealthEvaluation EvaluatePiles(
         {
             continue;
         }
-        (reply.Classification.Mode == ESelfCheckMode::Bsc ? bsc : fallback).push_back(&reply);
+        const auto mode = reply.Classification.Mode;
+        const auto previous = state.EndpointSelfChecks.find(reply.Endpoint);
+        const bool first = previous == state.EndpointSelfChecks.end();
+        const bool isNew = first || previous->second.SentAt != reply.SentAt || previous->second.Mode != mode;
+        if (mode == ESelfCheckMode::Bsc) {
+            // The first BSC replies after a restart can be clean by omission (Ov 3.2.5).
+            if (!first && previous->second.Mode == ESelfCheckMode::Fallback) {
+                bscReturn = std::max(bscReturn.value_or(reply.SentAt), reply.SentAt);
+            }
+            newTruncatedBsc |= isNew && reply.Classification.Truncated;
+            bsc.push_back({&reply, isNew});
+        } else {
+            fallback.push_back({&reply, isNew});
+        }
+        state.EndpointSelfChecks.insert_or_assign(reply.Endpoint, THealthState::TObservedSelfCheck{mode, reply.SentAt});
         evaluation.ValidUntil = std::min(evaluation.ValidUntil, reply.SentAt + params.EvidenceTtl);
     }
     // A fresh fallback reply from the BSC host says BSC is unavailable now.
     const auto& bscHost = promoted ? promoted : primary;
     bool hostFallback = false;
-    for (const auto* reply : fallback) {
-        hostFallback |= FindEndpoint(replies, reply->Endpoint)->Pile == bscHost;
-    }
-    // The first BSC replies after a restart can be clean by omission (Ov 3.2.5).
-    bool modeSwitch = false;
-    for (const auto* reply : bsc) {
-        const auto it = state.EndpointModes.find(reply->Endpoint);
-        modeSwitch |= it != state.EndpointModes.end() && it->second == ESelfCheckMode::Fallback;
-    }
-    if (modeSwitch) {
-        state.CleanSince.clear();
+    bool newHostFallback = false;
+    bool newFallback = false;
+    for (const auto& [reply, isNew] : fallback) {
+        const bool fromHost = FindEndpoint(replies, reply->Endpoint)->Pile == bscHost;
+        hostFallback |= fromHost;
+        newHostFallback |= fromHost && isNew;
+        newFallback |= isNew;
     }
     evaluation.BscAvailable = !bsc.empty();
     for (const auto& reply : replies.Connectivity) {
@@ -366,8 +382,24 @@ THealthEvaluation EvaluatePiles(
         }
     }
 
+    // These observations invalidate older clean replies for every pile,
+    // including those that have not reached stage two yet.
+    const bool fallbackOnly = bsc.empty() && !fallback.empty();
+    const bool resetAll = newHostFallback || newTruncatedBsc
+        || (fallbackOnly && (!state.FallbackOnly || newFallback));
+    // With no fresh replies, retain the previous mode across the gap.
+    if (!bsc.empty() || !fallback.empty()) {
+        state.FallbackOnly = fallbackOnly;
+    }
     std::set<TString> keptPiles;
     for (const auto& [pile, pileState] : view.Piles) {
+        if (resetAll) {
+            state.CleanEvidenceFrom[pile] = now;
+        } else if (bscReturn) {
+            // The returning BSC reply can seed the window, but older sends cannot.
+            auto& from = state.CleanEvidenceFrom[pile];
+            from = std::max(from, *bscReturn);
+        }
         auto participation = IsParticipating(pile, pileState, evaluation.Connectivity);
         TMonotonic participationAt = pileState == EPileState::NotSynchronized ? TMonotonic{} : view.SentAt;
         if (pileState == EPileState::NotSynchronized && participation) {
@@ -383,7 +415,8 @@ THealthEvaluation EvaluatePiles(
         }
         // B7: BSC assesses only stage-2 parts, so a part for a NOT_SYNCHRONIZED pile proves stage 2.
         if (pileState == EPileState::NotSynchronized) {
-            for (const auto* reply : bsc) {
+            for (const auto& observation : bsc) {
+                const auto* reply = observation.Reply;
                 if (Part(*reply, pile)) {
                     if (!participation.value_or(false)) {
                         participation = true;
@@ -407,7 +440,8 @@ THealthEvaluation EvaluatePiles(
         bool allFallbackRed = true;
         bool allStorageFailed = true;
         TMonotonic newestFallback;
-        for (const auto* reply : fallback) {
+        for (const auto& observation : fallback) {
+            const auto* reply = observation.Reply;
             const auto& responder = FindEndpoint(replies, reply->Endpoint)->Pile;
             verdict.FallbackRed |= Part(*reply, pile).has_value();
             verdict.OwnFallback |= responder == pile && reply->ResponderPile == pile
@@ -439,19 +473,34 @@ THealthEvaluation EvaluatePiles(
         bool allRedOrReplicating = !bsc.empty();
         bool anyReplicating = false;
         bool clean = !bsc.empty() && !hostFallback && participation.value_or(false);
+        bool newConflict = false;
         TMonotonic newestBsc;
-        for (const auto* reply : bsc) {
+        for (const auto& [reply, isNew] : bsc) {
             const auto part = Part(*reply, pile);
             allRed &= part == EPart::RedPart;
             allRedOrReplicating &= part == EPart::RedPart || part == EPart::ReplicatingPart;
             anyReplicating |= part == EPart::ReplicatingPart;
-            clean &= !part && !reply->Classification.Truncated;
+            const bool cleanPart = !part && !reply->Classification.Truncated;
+            clean &= cleanPart;
+            newConflict |= isNew && part.has_value();
             newestBsc = std::max(newestBsc, reply->SentAt);
         }
-        // Cached replies from the previous BSC placement can still establish a
-        // negative verdict, but cannot seed or advance the new clean window.
-        clean &= !state.RolesChangedAt || newestBsc >= *state.RolesChangedAt;
-        if (clean) {
+        const bool hasEvidence = !bsc.empty() || !fallback.empty();
+        // Cached conflicts still veto health, but only a new conflict or the
+        // first interruption of an existing window sets a new boundary.
+        if (newConflict || (!clean && hasEvidence && state.CleanSince.contains(pile))) {
+            state.CleanEvidenceFrom[pile] = now;
+        }
+        // Check for an interruption before discarding the old window:
+        // a cached host fallback can reappear in the same evaluation as a BSC return.
+        if (bscReturn) {
+            state.CleanSince.erase(pile);
+        }
+        const auto cleanFrom = state.CleanEvidenceFrom.find(pile);
+        const bool eligibleClean = clean
+            && (cleanFrom == state.CleanEvidenceFrom.end() || newestBsc >= cleanFrom->second)
+            && (!state.RolesChangedAt || newestBsc >= *state.RolesChangedAt);
+        if (eligibleClean) {
             keptPiles.insert(pile);
             const auto [it, inserted] = state.CleanSince.try_emplace(pile);
             auto& window = it->second;
@@ -460,7 +509,9 @@ THealthEvaluation EvaluatePiles(
             } else {
                 window.NewestSentAt = std::max(window.NewestSentAt, newestBsc);
             }
-        } else if (bsc.empty() && fallback.empty() && participation.value_or(false)) {
+        } else if (clean || (!hasEvidence && participation.value_or(false))) {
+            // Older clean replies cannot advance the window. Keep it until
+            // eligible evidence returns and check the gap against the TTL.
             keptPiles.insert(pile);
         } else {
             state.CleanSince.erase(pile);
@@ -493,7 +544,9 @@ THealthEvaluation EvaluatePiles(
             verdict.Verdict = EPileVerdict::Replicating;
             verdict.NewestEvidenceSentAt = newestBsc;
             verdict.Reasons.push_back("BSC-mode group parts are RED or replication-only");
-        } else if (clean && state.CleanSince.at(pile).NewestSentAt - state.CleanSince.at(pile).Since >= params.BscWarmup) {
+        } else if (eligibleClean
+            && state.CleanSince.at(pile).NewestSentAt - state.CleanSince.at(pile).Since >= params.BscWarmup)
+        {
             verdict.Verdict = EPileVerdict::Healthy;
             verdict.NewestEvidenceSentAt = newestBsc;
             verdict.Reasons.push_back("BSC-mode replies are continuously clean after warm-up");
@@ -501,21 +554,18 @@ THealthEvaluation EvaluatePiles(
             verdict.NewestEvidenceSentAt = newestBsc;
             verdict.Reasons.push_back(pileState == EPileState::Suspended
                 ? "Suspended pile has no conclusive Lost evidence"
-                : clean ? "BSC cleanliness warm-up is incomplete" : "No conclusive BSC or connectivity verdict");
+                : eligibleClean ? "BSC cleanliness warm-up is incomplete" : "No conclusive BSC or connectivity verdict");
         }
     }
+    std::erase_if(state.CleanEvidenceFrom, [&](const auto& entry) {
+        return !view.Piles.contains(entry.first);
+    });
     for (auto it = state.CleanSince.begin(); it != state.CleanSince.end();) {
         if (!keptPiles.contains(it->first)) {
             it = state.CleanSince.erase(it);
         } else {
             ++it;
         }
-    }
-    for (const auto* reply : bsc) {
-        state.EndpointModes[reply->Endpoint] = ESelfCheckMode::Bsc;
-    }
-    for (const auto* reply : fallback) {
-        state.EndpointModes[reply->Endpoint] = ESelfCheckMode::Fallback;
     }
     return evaluation;
 }

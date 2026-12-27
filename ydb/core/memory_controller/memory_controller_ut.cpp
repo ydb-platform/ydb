@@ -80,12 +80,12 @@ struct TControllerFixture {
     }
 
     TIntrusivePtr<IMemoryConsumer> Register(TActorId registrant, EMemoryConsumerKind kind, bool demandOnly = false) {
-        Runtime.Send(new IEventHandle(MemoryController, registrant, new TEvConsumerRegister(kind, demandOnly)));
+        Runtime.Send(IEventHandle::Create(MemoryController, registrant, NActors::NewEvent<TEvConsumerRegister>(kind, demandOnly)));
         return Runtime.GrabEdgeEvent<TEvConsumerRegistered>(registrant)->Get()->Consumer;
     }
 
     TIntrusivePtr<IMemoryConsumer> RegisterMemTable(TActorId owner, ui32 table) {
-        Runtime.Send(new IEventHandle(MemoryController, owner, new TEvMemTableRegister(table)));
+        Runtime.Send(IEventHandle::Create(MemoryController, owner, NActors::NewEvent<TEvMemTableRegister>(table)));
         return Runtime.GrabEdgeEvent<TEvMemTableRegistered>(owner)->Get()->Consumer;
     }
 
@@ -169,7 +169,7 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateWork);
-        Send(Controller, new TEvConsumerRegister(Kind));
+        Send(Controller, NActors::NewEvent<TEvConsumerRegister>(Kind));
     }
 
     STFUNC(StateWork) {
@@ -574,7 +574,7 @@ Y_UNIT_TEST_TWIN(ResourceBroker, EnableComputeSchedulerMemory) {
     // (see TKqpResourceManager), its limit is still the one of the query execution; the query execution is taken out of
     // the activities limit
     runtime.SimulateSleep(TDuration::Seconds(2));
-    runtime.Send(new IEventHandle(MakeResourceBrokerID(), sender, new TEvResourceBroker::TEvConfigRequest(NLocalDb::KqpResourceManagerQueue)));
+    runtime.Send(IEventHandle::Create(MakeResourceBrokerID(), sender, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>(NLocalDb::KqpResourceManagerQueue)));
     auto config = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(sender);
     UNIT_ASSERT_VALUES_EQUAL(config->Get()->QueueConfig->GetLimit().GetMemory(), 150_MB);
     UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/QueryExecution/Limit")->Val(), 150_MB);
@@ -582,13 +582,13 @@ Y_UNIT_TEST_TWIN(ResourceBroker, EnableComputeSchedulerMemory) {
         EnableComputeSchedulerMemory ? 300_MB - 150_MB : 300_MB);
 
     runtime.SimulateSleep(TDuration::Seconds(2));
-    runtime.Send(new IEventHandle(MakeResourceBrokerID(), senderSubscriber, new TEvResourceBroker::TEvConfigRequest(NLocalDb::KqpResourceManagerQueue, /*subscribe=*/ true)));
+    runtime.Send(IEventHandle::Create(MakeResourceBrokerID(), senderSubscriber, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>(NLocalDb::KqpResourceManagerQueue, /*subscribe=*/ true)));
     config = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(senderSubscriber);
     UNIT_ASSERT_VALUES_EQUAL(config->Get()->QueueConfig->GetLimit().GetMemory(), 150_MB);
 
     server->ProcessMemoryInfo->CGroupLimit = 500_MB;
     runtime.SimulateSleep(TDuration::Seconds(2));
-    runtime.Send(new IEventHandle(MakeResourceBrokerID(), sender, new TEvResourceBroker::TEvConfigRequest(NLocalDb::KqpResourceManagerQueue)));
+    runtime.Send(IEventHandle::Create(MakeResourceBrokerID(), sender, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>(NLocalDb::KqpResourceManagerQueue)));
     config = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(sender);
     UNIT_ASSERT_VALUES_EQUAL(config->Get()->QueueConfig->GetLimit().GetMemory(), 75_MB);
     UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/QueryExecution/Limit")->Val(), 75_MB);
@@ -599,7 +599,7 @@ Y_UNIT_TEST_TWIN(ResourceBroker, EnableComputeSchedulerMemory) {
     UNIT_ASSERT_VALUES_EQUAL(config->Get()->QueueConfig->GetLimit().GetMemory(), 75_MB);
 
     // ensure that other settings are not affected:
-    runtime.Send(new IEventHandle(MakeResourceBrokerID(), sender, new TEvResourceBroker::TEvConfigRequest("queue_cs_scan_read")));
+    runtime.Send(IEventHandle::Create(MakeResourceBrokerID(), sender, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>("queue_cs_scan_read")));
     config = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(sender);
     UNIT_ASSERT_VALUES_EQUAL(config->Get()->QueueConfig->GetLimit().GetCpu(), 3);
     UNIT_ASSERT_VALUES_EQUAL(config->Get()->QueueConfig->GetLimit().GetMemory(), 13_MB);
@@ -681,7 +681,7 @@ Y_UNIT_TEST_TWIN(ResourceBroker_ConfigLimit, EnableComputeSchedulerMemory) {
     // With the memory in the compute scheduler the explicit limit of the queue of the queries is kept for the services
     // other than the queries, but it doesn't override the limit of the query execution anymore
     runtime.SimulateSleep(TDuration::Seconds(2));
-    runtime.Send(new IEventHandle(MakeResourceBrokerID(), sender, new TEvResourceBroker::TEvConfigRequest(NLocalDb::KqpResourceManagerQueue)));
+    runtime.Send(IEventHandle::Create(MakeResourceBrokerID(), sender, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>(NLocalDb::KqpResourceManagerQueue)));
     auto config = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(handle);
     UNIT_ASSERT_VALUES_EQUAL(config->QueueConfig->GetLimit().GetMemory(), 999_MB);
     UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/QueryExecution/Limit")->Val(),
@@ -690,7 +690,7 @@ Y_UNIT_TEST_TWIN(ResourceBroker_ConfigLimit, EnableComputeSchedulerMemory) {
 
     server->ProcessMemoryInfo->CGroupLimit = 200_MB;
     runtime.SimulateSleep(TDuration::Seconds(2));
-    runtime.Send(new IEventHandle(MakeResourceBrokerID(), sender, new TEvResourceBroker::TEvConfigRequest(NLocalDb::KqpResourceManagerQueue)));
+    runtime.Send(IEventHandle::Create(MakeResourceBrokerID(), sender, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>(NLocalDb::KqpResourceManagerQueue)));
     config = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(handle);
     UNIT_ASSERT_VALUES_EQUAL(config->QueueConfig->GetLimit().GetMemory(), 999_MB);
     UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/QueryExecution/Limit")->Val(),
@@ -698,7 +698,7 @@ Y_UNIT_TEST_TWIN(ResourceBroker_ConfigLimit, EnableComputeSchedulerMemory) {
     UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Stats/ActivitiesLimitBytes")->Val(), 1000_MB);
 
     // ensure that other settings are not affected:
-    runtime.Send(new IEventHandle(MakeResourceBrokerID(), sender, new TEvResourceBroker::TEvConfigRequest("queue_cs_scan_read")));
+    runtime.Send(IEventHandle::Create(MakeResourceBrokerID(), sender, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>("queue_cs_scan_read")));
     config = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(handle);
     UNIT_ASSERT_VALUES_EQUAL(config->QueueConfig->GetLimit().GetCpu(), 3);
     UNIT_ASSERT_VALUES_EQUAL(config->QueueConfig->GetLimit().GetMemory(), 13_MB);
@@ -726,7 +726,7 @@ Y_UNIT_TEST(ResourceBroker_ConfigCS) {
     runtime.SimulateSleep(TDuration::Seconds(2));
 
     auto checkMemoryLimit = [&](const TString& queueName, const double coeff) {
-        runtime.Send(new IEventHandle(MakeResourceBrokerID(), sender, new TEvResourceBroker::TEvConfigRequest(queueName)));
+        runtime.Send(IEventHandle::Create(MakeResourceBrokerID(), sender, NActors::NewEvent<TEvResourceBroker::TEvConfigRequest>(queueName)));
         auto config = runtime.GrabEdgeEvent<TEvResourceBroker::TEvConfigResponse>(handle);
         UNIT_ASSERT_DOUBLES_EQUAL_C(
             static_cast<double>(config->QueueConfig->GetLimit().GetMemory()),
@@ -914,7 +914,7 @@ Y_UNIT_TEST(ConsumerReportDegradedCoefficient) {
 
     const TActorId sender = fixture.Runtime.AllocateEdgeActor();
     auto sharedCacheConsumer = fixture.Register(sender, EMemoryConsumerKind::SharedCache);
-    fixture.Runtime.Send(new IEventHandle(fixture.MemoryController, sender, new TEvMemTableRegister(1)));
+    fixture.Runtime.Send(IEventHandle::Create(fixture.MemoryController, sender, NActors::NewEvent<TEvMemTableRegister>(1)));
     auto memTableConsumer = fixture.Runtime.GrabEdgeEvent<TEvMemTableRegistered>(sender)->Get()->Consumer;
     sharedCacheConsumer->SetConsumption(30_MB);
     memTableConsumer->SetConsumption(7_MB);
@@ -1086,15 +1086,15 @@ Y_UNIT_TEST(ReclaimUsesRealSharedCachePassiveBytesOnNextTick) {
         GetServiceCounters(fixture.CountersRoot, "tablets")->GetSubgroup("type", "S_CACHE"));
 
     const auto reader = runtime.AllocateEdgeActor();
-    auto saved = MakeHolder<TEvSaveCompactedPages>(collection);
+    auto saved = NActors::MakeEventUnique<TEvSaveCompactedPages>(collection);
     auto page = MakeIntrusive<TPage>(
         location.Offset, location.Size, location.Type, location.Crc32, nullptr);
     page->ProvideBody(TSharedData::Copy(body.data(), body.size()));
     saved->Pages.push_back(std::move(page));
-    runtime.Send(new IEventHandle(cacheActor, reader, saved.Release()));
-    runtime.Send(new IEventHandle(
+    runtime.Send(IEventHandle::Create(cacheActor, reader, saved.release()));
+    runtime.Send(IEventHandle::Create(
         cacheActor, reader,
-        new TEvRequest(NTabletFlatExecutor::NBlockIO::EPriority::Fast, collection, { location })));
+        NActors::NewEvent<TEvRequest>(NTabletFlatExecutor::NBlockIO::EPriority::Fast, collection, TVector<NKikimr::NTable::NPage::TPageLocation>{ location })));
     // Keep the reply alive across both ticks so eviction leaves the body in the passive tier.
     const auto reply = runtime.GrabEdgeEvent<TEvResult>(reader, timeout);
     UNIT_ASSERT(reply);
@@ -1104,22 +1104,22 @@ Y_UNIT_TEST(ReclaimUsesRealSharedCachePassiveBytesOnNextTick) {
     UNIT_ASSERT_VALUES_EQUAL(counters.UsedBytes->Val(), cacheUsed);
 
     const auto peerActor = runtime.AllocateEdgeActor();
-    runtime.Send(new IEventHandle(
+    runtime.Send(IEventHandle::Create(
         fixture.MemoryController, peerActor,
-        new TEvConsumerRegister(EMemoryConsumerKind::SharedCache, true)));
+        NActors::NewEvent<TEvConsumerRegister>(EMemoryConsumerKind::SharedCache, true)));
     const auto peerRegistered = runtime.GrabEdgeEvent<TEvConsumerRegistered>(peerActor, timeout);
     UNIT_ASSERT(peerRegistered);
     peerRegistered->Get()->Consumer->SetReport({ .Demand = cacheUsed });
     const auto memTableOwner = runtime.AllocateEdgeActor();
     runtime.Send(
-        new IEventHandle(fixture.MemoryController, memTableOwner, new TEvMemTableRegister(1)));
+        IEventHandle::Create(fixture.MemoryController, memTableOwner, NActors::NewEvent<TEvMemTableRegister>(1)));
     const auto memTableRegistered =
         runtime.GrabEdgeEvent<TEvMemTableRegistered>(memTableOwner, timeout);
     UNIT_ASSERT(memTableRegistered);
     memTableRegistered->Get()->Consumer->SetConsumption(32_KB);
     fixture.Provider->ProcessMemoryInfo.AllocatedMemory = cacheUsed + 32_KB;
     const auto wakeController = [&] {
-        runtime.Send(new IEventHandle(fixture.MemoryController, reader, new TEvents::TEvWakeup()));
+        runtime.Send(IEventHandle::Create(fixture.MemoryController, reader, NActors::NewEvent<TEvents::TEvWakeup>()));
     };
 
     wakeController();
@@ -1663,7 +1663,7 @@ Y_UNIT_TEST(ConsumerKindSumsRegistrants) {
     UNIT_ASSERT_VALUES_EQUAL(fixture.Runtime.GrabEdgeEvent<TEvConsumerLimit>(second)->Get()->LimitBytes, 25_MB);
 
     // The unregistered entry leaves the sum and the survivor gets the whole limit back
-    fixture.Runtime.Send(new IEventHandle(fixture.MemoryController, second, new TEvConsumerUnregister(EMemoryConsumerKind::SharedCache)));
+    fixture.Runtime.Send(IEventHandle::Create(fixture.MemoryController, second, NActors::NewEvent<TEvConsumerUnregister>(EMemoryConsumerKind::SharedCache)));
     fixture.Tick();
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Consumption"), 10_MB);
     // Skip the queued pre-unregister limits; every tick keeps producing one, so the drain must be bounded
@@ -1712,12 +1712,12 @@ Y_UNIT_TEST(ConsumerUnregisterDropsAccounting) {
 
     // A stale unregister from an actor that no longer owns the kind changes nothing
     const TActorId stranger = fixture.Runtime.AllocateEdgeActor();
-    fixture.Runtime.Send(new IEventHandle(fixture.MemoryController, stranger, new TEvConsumerUnregister(EMemoryConsumerKind::SharedCache)));
+    fixture.Runtime.Send(IEventHandle::Create(fixture.MemoryController, stranger, NActors::NewEvent<TEvConsumerUnregister>(EMemoryConsumerKind::SharedCache)));
     fixture.Tick();
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ConsumersConsumption"), 30_MB);
 
     // The owner's unregister takes its bytes out of the accounting and zeroes the gauges of the removed kind
-    fixture.Runtime.Send(new IEventHandle(fixture.MemoryController, owner, new TEvConsumerUnregister(EMemoryConsumerKind::SharedCache)));
+    fixture.Runtime.Send(IEventHandle::Create(fixture.MemoryController, owner, NActors::NewEvent<TEvConsumerUnregister>(EMemoryConsumerKind::SharedCache)));
     fixture.Tick();
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ConsumersConsumption"), 0);
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Consumption"), 0);

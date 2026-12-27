@@ -14,6 +14,7 @@ SRCS(
     describes_ut.cpp
     graph_cmp_ut.cpp
     metrics_ut.cpp
+    mlp_partition_selector_ut.cpp
     mlp_ut.cpp
     partition_scale_manager_graph_cmp_ut.cpp
     partition_scale_manager_ut.cpp
@@ -21,6 +22,7 @@ SRCS(
     scale_and_mirror_ut.cpp
     sdk_balancing_ut.cpp
     write_partition_ut.cpp
+    ymq_quotas_ut.cpp
 )
 
 PEERDIR(

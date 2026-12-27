@@ -14,6 +14,7 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/common_helper.h>
 #include <ydb/core/testlib/cs_helper.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
@@ -5690,6 +5691,140 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 
     Y_UNIT_TEST_TWIN(BuildingUniqIndexAllowsTableModificationsSql, EnableIndexStreamWrite) {
         BuildingUniqIndexAllowsTableModifications(true, true, EnableIndexStreamWrite);
+    }
+
+    void CheckOnlineUniqueIndexUpsertBeforeValidation(bool pagedLookup) {
+        using NYdb::NQuery::TTxControl;
+        TKikimrRunner kikimr(TKikimrRunnerWithPauseIndexBuild::MakeSettings(
+            true /* onlineUnique */, true /* enableIndexStreamWrite */));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetQueryClient();
+        auto execute = [&](const TString& query, const TTxControl& tx) {
+            return kikimr.RunCall([&] { return client.ExecuteQuery(query, tx).ExtractValueSync(); });
+        };
+
+        AssertSuccessResult(execute(R"sql(
+            CREATE TABLE `/Root/TestTable` (
+                id Int64 NOT NULL,
+                c2 Int64,
+                c5 Bool NOT NULL DEFAULT True,
+                PRIMARY KEY (id)
+            );
+        )sql", TTxControl::NoTx()));
+        AssertSuccessResult(execute(R"sql(
+            INSERT INTO `/Root/TestTable` (id, c2, c5) VALUES (1, 10, True), (2, 20, True);
+        )sql", TTxControl::BeginTx().CommitTx()));
+
+        // Pause after the index exposes both (True, 1) and (True, 2), before validation rejects it.
+        NActors::TBlockEvents<TEvDataShard::TEvValidateUniqueIndexRequest> validation(runtime);
+        auto build = kikimr.RunInThreadPool([&] {
+            return client.ExecuteQuery(R"sql(
+                ALTER TABLE `/Root/TestTable`
+                ADD INDEX uniq_c5 GLOBAL UNIQUE SYNC ON (c5) COVER (c2);
+            )sql", TTxControl::NoTx());
+        });
+        runtime.WaitFor("unique index validation", [&] {
+            return !validation.empty() || build.HasValue() || build.HasException();
+        }, TDuration::Seconds(30));
+        if (validation.empty()) {
+            const auto result = runtime.WaitFuture(build);
+            UNIT_FAIL("Index build finished before validation: " << result.GetStatus() << " " << result.GetIssues().ToString());
+        }
+
+        // Only the index lookup reads a range. Leave the main-table point lookup unchanged.
+        NActors::TActorId reader;
+        ui64 readId = 0;
+        bool sawLastProcessedKey = false;
+        auto reads = runtime.AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
+            if (pagedLookup && !ev->Get()->Ranges.empty()) {
+                reader = ev->Sender;
+                readId = ev->Get()->Record.GetReadId();
+                ev->Get()->Record.SetMaxRows(1);
+            }
+        });
+        auto results = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (ev->GetRecipientRewrite() == reader && record.GetReadId() == readId && record.HasContinuationToken()) {
+                NKikimrTxDataShard::TReadContinuationToken token;
+                UNIT_ASSERT(token.ParseFromString(record.GetContinuationToken()));
+                sawLastProcessedKey |= token.HasLastProcessedKey();
+            }
+        });
+
+        const auto upsert = execute(R"sql(
+            UPSERT INTO `/Root/TestTable` (id, c2) VALUES (3, 30);
+        )sql", TTxControl::BeginTx().CommitTx());
+        reads.Remove();
+        results.Remove();
+        validation.Stop().Unblock();
+        const auto result = runtime.WaitFuture(build);
+
+        if (pagedLookup) {
+            UNIT_ASSERT_C(sawLastProcessedKey, "Expected the index lookup to stop inside the c5=True range");
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(upsert.GetStatus(), EStatus::PRECONDITION_FAILED, upsert.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(upsert.GetIssues().ToString(), "Conflict with existing key.");
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Duplicate key found");
+    }
+
+    Y_UNIT_TEST(OnlineUniqueIndexUpsertWithDuplicateDefaultBeforeValidation) {
+        CheckOnlineUniqueIndexUpsertBeforeValidation(false);
+    }
+
+    Y_UNIT_TEST(OnlineUniqueIndexUpsertWithPagedLookupBeforeValidation) {
+        CheckOnlineUniqueIndexUpsertBeforeValidation(true);
+    }
+
+    Y_UNIT_TEST_TWIN(UpsertAbortsWhenIndexMetadataDisappears, MissingImplTable) {
+        using NYdb::NQuery::TTxControl;
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+
+        TKikimrRunner kikimr(TKikimrRunnerWithPauseIndexBuild::MakeSettings(
+            true /* onlineUnique */, true /* enableIndexStreamWrite */));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetQueryClient();
+
+        auto sessionResult = kikimr.RunCall([&] { return client.GetSession().ExtractValueSync(); });
+        AssertSuccessResult(sessionResult);
+        auto session = sessionResult.GetSession();
+        auto execute = [&](const TString& query, const TTxControl& tx) {
+            return kikimr.RunCall([&] { return session.ExecuteQuery(query, tx).ExtractValueSync(); });
+        };
+
+        AssertSuccessResult(execute(R"sql(
+            CREATE TABLE `/Root/TestTable` (
+                id Int64 NOT NULL,
+                value Int64,
+                PRIMARY KEY (id),
+                INDEX idx GLOBAL UNIQUE SYNC ON (value)
+            );
+        )sql", TTxControl::NoTx()));
+
+        const auto missingPath = SplitPath(MissingImplTable
+            ? "/Root/TestTable/idx/indexImplTable" : "/Root/TestTable/idx");
+        bool injected = false;
+        auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& ev) {
+            auto& result = *ev->Get()->Request;
+            for (auto& entry : result.ResultSet) {
+                if (entry.Status == TNavigate::EStatus::Ok && entry.Path == missingPath) {
+                    entry.Status = TNavigate::EStatus::PathErrorUnknown;
+                    entry.Kind = TNavigate::KindUnknown;
+                    ++result.ErrorCount;
+                    injected = true;
+                }
+            }
+        });
+
+        const TString upsert = "UPSERT INTO `/Root/TestTable` (id, value) VALUES (1, 10);";
+        const auto result = execute(upsert, TTxControl::BeginTx().CommitTx());
+        observer.Remove();
+        UNIT_ASSERT(injected);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::ABORTED, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Index implementation table disappeared");
+
+        AssertSuccessResult(execute("ALTER TABLE `/Root/TestTable` DROP INDEX idx;", TTxControl::NoTx()));
+        AssertSuccessResult(execute(upsert, TTxControl::BeginTx().CommitTx()));
     }
 
     Y_UNIT_TEST(OnlineUniqueValidationFailureCleansUpAndAllowsRetry) {

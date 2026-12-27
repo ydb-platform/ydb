@@ -697,6 +697,20 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
             newCard = 0.2 * effectiveLeft * effectiveRight;
         }
 
+        /* Under the containment assumption an inner equi-join cannot emit fewer rows than its smaller */
+        if (newCard < std::min(leftStats.Nrows, rightStats.Nrows)) {
+            const double rawLeft = leftStats.Type == EStatisticsType::ManyManyJoin ? leftStats.Nrows : effectiveLeft;
+            const double rawRight = rightStats.Type == EStatisticsType::ManyManyJoin ? rightStats.Nrows : effectiveRight;
+
+            if (lhsUniqueVals.Defined() && rhsUniqueVals.Defined()) {
+                newCard = rawLeft * rawRight / std::max(std::max(lhsUniqueVals.GetRef(), rhsUniqueVals.GetRef()), 1.0);
+            } else if (lhsUniqueVals.Defined()) {
+                newCard = rawRight * (rawLeft / std::max(lhsUniqueVals.GetRef(), 1.0));
+            } else if (rhsUniqueVals.Defined()) {
+                newCard = rawLeft * (rawRight / std::max(rhsUniqueVals.GetRef(), 1.0));
+            }
+        }
+
         selectivity = std::min(1.0, newCard / std::max((leftStats.Nrows * rightStats.Nrows), 1.0));
 
         newByteSize = ComputeBothSidesByteSize(newCard, leftStats, rightStats, commonJoinKeys);

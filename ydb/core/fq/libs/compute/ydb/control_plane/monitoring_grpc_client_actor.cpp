@@ -64,11 +64,11 @@ public:
     )
 
     void Handle(TEvYdbCompute::TEvCpuLoadRequest::TPtr& ev) {
-        auto forwardRequest = std::make_unique<TEvPrivate::TEvSelfCheckRequest>();
+        auto forwardRequest = NActors::MakeEventUnique<TEvPrivate::TEvSelfCheckRequest>();
         forwardRequest->Request.set_return_verbose_status(true);
         SetYdbRequestToken(*forwardRequest, CredentialsProvider->GetAuthInfo());
-        TEvPrivate::TEvSelfCheckRequest::TPtr forwardEvent =
-            (NActors::TEventHandle<TEvPrivate::TEvSelfCheckRequest>*)new IEventHandle(SelfId(), SelfId(), forwardRequest.release(), 0, Cookie);
+        auto forwardEvent = IEventHandle::Downcast<TEvPrivate::TEvSelfCheckRequest>(
+            IEventHandle::Create(SelfId(), SelfId(), forwardRequest.release(), 0, Cookie));
         MakeCall<TSelfCheckGrpcRequest>(std::move(forwardEvent));
         Requests[Cookie++] = ev;
     }
@@ -84,7 +84,7 @@ public:
         auto request = it->second;
         Requests.erase(it);
 
-        auto forwardResponse = std::make_unique<TEvYdbCompute::TEvCpuLoadResponse>();
+        auto forwardResponse = NActors::MakeEventUnique<TEvYdbCompute::TEvCpuLoadResponse>();
         if (!status.Ok()) {
             forwardResponse->Issues.AddIssue("GrpcCode: " + ToString(status.GRpcStatusCode));
             forwardResponse->Issues.AddIssue("Message: " + status.Msg);

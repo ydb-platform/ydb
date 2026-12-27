@@ -68,6 +68,8 @@ struct TKqpStreamLookupSettings {
     static constexpr TStringBuf VectorTopLimitSettingName = "VectorTopLimit";
     static constexpr TStringBuf VectorTopTargetSettingName = "VectorTopTarget";
     static constexpr TStringBuf VectorTopDistinctSettingName = "VectorTopDistinct";
+    static constexpr TStringBuf KeepRowsOrderSettingName = "KeepRowsOrder";
+    static constexpr TStringBuf MaxRowsProcessingSettingName = "MaxRowsProcessing";
 
     // stream lookup strategy types
     static constexpr std::string_view LookupStrategyName = "LookupRows"sv;
@@ -78,6 +80,10 @@ struct TKqpStreamLookupSettings {
 
     TMaybe<ui32> AllowNullKeysPrefixSize;
     bool LookupJoinUniqueKeys = false;
+    // The join lookup must emit its result in the order of its input rows. Set only where a plan relies on it.
+    bool KeepRowsOrder = false;
+    // Input rows per fetch for this lookup instead of the node-wide MaxRowsProcessingStreamLookup.
+    TMaybe<ui64> MaxRowsProcessing;
     EStreamLookupStrategyType Strategy = EStreamLookupStrategyType::Unspecified;
 
     // VectorTopColumn must be a fixed string, but Target and Limit may be calculated in runtime

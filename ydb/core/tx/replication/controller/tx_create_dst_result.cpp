@@ -104,7 +104,7 @@ public:
                 target->SetDstState(TReplication::EDstState::Alter);
             } else if (Replication->GetDesiredState() == TReplication::EState::Done) {
                 target->SetDstState(TReplication::EDstState::Alter);
-            } else if (Ev->Get()->PreparingCdc) {
+            } else if (Ev->Get()->PreparingCdc && Replication->GetDesiredState() != TReplication::EState::Paused) {
                 target->SetDstState(TReplication::EDstState::PreparingCdc);
             } else if (Ev->Get()->WaitingImport) {
                 if (Replication->GetDesiredState() == TReplication::EState::Paused) {

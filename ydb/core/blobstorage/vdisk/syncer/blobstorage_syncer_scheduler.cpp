@@ -296,6 +296,9 @@ namespace NKikimr {
             const TMonotonic monotonicNow = ctx.Monotonic();
             for (auto &x : *SyncerData->Neighbors) {
                 if (!x.Myself) {
+                    if (x.Get().PeerSyncState.SyncState != TSyncState()) {
+                        SyncerContext->VCtx->SetPeerFenced(x.OrderNumber); // may have been committed by the lost data recovery
+                    }
                     x.Get().PeerSyncState.SchTimeMonotonic = monotonicNow;
                     Y_DEBUG_ABORT_UNLESS(x.Get().PeerSyncState.LastSyncStatus != TSyncStatusVal::Running);
                     if (auto it = RecoveredPeers.find(x.OrderNumber); it != RecoveredPeers.end()) {
@@ -353,6 +356,9 @@ namespace NKikimr {
             const bool good = NSyncer::TPeerSyncState::Good(peerSyncState.LastSyncStatus);
             if (fullRecovery && !good) {
                 FullSyncRequested.insert(peerOrderNumber);
+            }
+            if (good && peerSyncState.SyncState != TSyncState()) {
+                SyncerContext->VCtx->SetPeerFenced(peerOrderNumber);
             }
             TDuration interval;
             if (fullRecovery && good) {

@@ -20,8 +20,8 @@
 #include "yson_parser.h"
 
 #include <yt/yt/client/formats/parser.h>
-#include <yt/yt/client/formats/versioned_writer.h>
 #include <yt/yt/client/formats/schemaful_writer.h>
+#include <yt/yt/client/formats/versioned_writer.h>
 
 #include <yt/yt/client/table_client/name_table.h>
 #include <yt/yt/client/table_client/table_consumer.h>
@@ -203,57 +203,36 @@ std::unique_ptr<IFlushableYsonConsumer> CreateConsumerForFormat(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-template <class TWriter, class TConsumerAdapter>
-TIntrusivePtr<TWriter> CreateAdaptedWriterForYson(
-    const IAttributeDictionary& attributes,
+template <class TEncoder>
+TIntrusivePtr<IFormatWriter<typename TEncoder::TRow>> CreateAdaptedWriter(
+    const TFormat& format,
     TTableSchemaPtr schema,
     IAsyncOutputStreamPtr output)
 {
-    auto config = ConvertTo<TYsonFormatConfigPtr>(&attributes);
-    return New<TConsumerAdapter>(std::move(output), std::move(schema), [=] (IZeroCopyOutput* buffer) {
-        if (config->Format == EYsonFormat::Binary) {
-            return std::unique_ptr<IFlushableYsonConsumer>(new TBufferedBinaryYsonWriter(
-                buffer,
-                EYsonType::ListFragment,
-                true));
-        } else {
-            return std::unique_ptr<IFlushableYsonConsumer>(new TBufferedYsonWriter(
-                buffer,
-                config->Format,
-                EYsonType::ListFragment));
-        }
+    return CreateAsyncFormatWriter<typename TEncoder::TRow>(std::move(output), [&] (TBlobOutput* buffer) {
+        return std::make_unique<TEncoder>(
+            buffer,
+            std::move(schema),
+            CreateConsumerForFormat(format, EDataType::Tabular, buffer));
     });
 }
 
-template <class TWriter, class TConsumerAdapter>
-TIntrusivePtr<TWriter> CreateAdaptedWriterForJson(
-    const IAttributeDictionary& attributes,
-    TTableSchemaPtr schema,
-    IAsyncOutputStreamPtr output)
-{
-    auto config = ConvertTo<TJsonFormatConfigPtr>(&attributes);
-    return New<TConsumerAdapter>(std::move(output), std::move(schema), [&] (IOutputStream* buffer) {
-        return CreateJsonConsumer(buffer, EYsonType::ListFragment, config);
-    });
-}
-
-IUnversionedRowsetWriterPtr CreateSchemafulWriterForFormat(
+ISchemafulFormatWriterPtr CreateSchemafulWriterForFormat(
     const TFormat& format,
     TTableSchemaPtr schema,
     IAsyncOutputStreamPtr output)
 {
     switch (format.GetType()) {
         case EFormatType::Yson:
-            return CreateAdaptedWriterForYson<IUnversionedRowsetWriter, TSchemafulWriter>(format.Attributes(), std::move(schema), std::move(output));
         case EFormatType::Json:
-            return CreateAdaptedWriterForJson<IUnversionedRowsetWriter, TSchemafulWriter>(format.Attributes(), std::move(schema), std::move(output));
+            return CreateAdaptedWriter<TSchemafulEncoder>(format, std::move(schema), std::move(output));
         case EFormatType::SchemafulDsv:
             return CreateSchemafulWriterForSchemafulDsv(format.Attributes(), std::move(schema), std::move(output));
         case EFormatType::WebJson: {
             auto webJsonFormatConfig = ConvertTo<TWebJsonFormatConfigPtr>(&format.Attributes());
             webJsonFormatConfig->SkipSystemColumns = false;
 
-            return CreateWriterForWebJson(
+            return CreateSchemafulWriterForWebJson(
                 std::move(webJsonFormatConfig),
                 TNameTable::FromSchema(*schema),
                 {schema},
@@ -267,16 +246,15 @@ IUnversionedRowsetWriterPtr CreateSchemafulWriterForFormat(
 
 ////////////////////////////////////////////////////////////////////////////////
 
-IVersionedWriterPtr CreateVersionedWriterForFormat(
+IVersionedFormatWriterPtr CreateVersionedWriterForFormat(
     const TFormat& format,
     NTableClient::TTableSchemaPtr schema,
     NConcurrency::IAsyncOutputStreamPtr output)
 {
     switch (format.GetType()) {
         case EFormatType::Yson:
-            return CreateAdaptedWriterForYson<IVersionedWriter, TVersionedWriter>(format.Attributes(), std::move(schema), std::move(output));
         case EFormatType::Json:
-            return CreateAdaptedWriterForJson<IVersionedWriter, TVersionedWriter>(format.Attributes(), std::move(schema), std::move(output));
+            return CreateAdaptedWriter<TVersionedEncoder>(format, std::move(schema), std::move(output));
         default:
             THROW_ERROR_EXCEPTION("Unsupported output format %Qlv", format.GetType());
     }

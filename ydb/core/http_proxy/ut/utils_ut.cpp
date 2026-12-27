@@ -588,6 +588,29 @@ Y_UNIT_TEST_SUITE(DatabasePathFromRequestUrl) {
         UNIT_ASSERT_VALUES_EQUAL(QueueUrlPathFromRequestTarget(wire), "/v1/5//Root/7//Root/q/16/ydb-sqs-consumer");
     }
 
+    Y_UNIT_TEST(CollapsedSlashes) {
+        constexpr TStringBuf relativeTopic = "/v1/16/Root/federation/5/topic/8/consumer?Action=SendMessage";
+        UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(relativeTopic), "/Root/federation");
+        UNIT_ASSERT_VALUES_EQUAL(QueueUrlPathFromRequestTarget(relativeTopic), "/v1/16//Root/federation/5/topic/8/consumer");
+
+        constexpr TStringBuf absoluteTopic = "/v1/5/Root/7/Root/q/16/ydb-sqs-consumer";
+        UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(absoluteTopic), "/Root");
+        UNIT_ASSERT_VALUES_EQUAL(QueueUrlPathFromRequestTarget(absoluteTopic), "/v1/5//Root/7//Root/q/16/ydb-sqs-consumer");
+
+        // The consumer is the literal "%2Fc", not the Java SDK escape.
+        constexpr TStringBuf literalEscape = "/v1/5/Root/1/q/4/%2Fc";
+        UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(literalEscape), "/Root");
+        UNIT_ASSERT_VALUES_EQUAL(QueueUrlPathFromRequestTarget(literalEscape), "/v1/5//Root/1/q/4/%2Fc");
+
+        // Data Streams still reads the same path as a database.
+        UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(absoluteTopic, false), absoluteTopic);
+
+        // The length does not match, so this is not a queue target.
+        constexpr TStringBuf wrongLength = "/v1/6/Root/1/q/1/c";
+        UNIT_ASSERT_VALUES_EQUAL(ParseDatabasePathFromRequestUrl(wrongLength), wrongLength);
+        UNIT_ASSERT(QueueUrlPathFromRequestTarget(wrongLength).empty());
+    }
+
     Y_UNIT_TEST(LiteralPercentInFieldIsNotDecoded) {
         // Four literal bytes. Decoding first would turn them into "c1".
         constexpr TStringBuf path = "/v1/5//Root/1/q/4/c%31";

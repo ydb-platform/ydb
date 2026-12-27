@@ -1,3 +1,5 @@
+* Fixed an unnecessary copy of typed rows in `TTableClient::BulkUpsert` when retries are enabled and the rows use the arena supplied in `TBulkUpsertSettings`.
+
 * Fixed a deadlock when a session wait timed out and its callback called `GetSession` on the same `TQueryClient`.
 
 * Fixed `TCmsClient::RemoveDatabase` reporting `Unknown database` after successfully removing the database used for the connection.

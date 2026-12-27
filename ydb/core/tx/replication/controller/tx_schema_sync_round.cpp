@@ -56,6 +56,12 @@ public:
         const auto now = ctx.Now();
         Now = now;
         Replication->FinishSchemaRound(ctx.Monotonic(), result.Success);
+        if (result.SourceMismatch) {
+            Replication->RevokeSourceVerified();
+        }
+        if (!result.Success && Replication->GetDesiredState() == TReplication::EState::Done) {
+            Replication->SetSourceCheckFailed();
+        }
 
         if (result.Success && result.RegisteredCdc) {
             Replication->GetSchemaSync().RegisteredCdc = result.RegisteredCdc;
@@ -66,6 +72,9 @@ public:
         if (Replication->GetState() != TReplication::EState::Ready
             && Replication->GetState() != TReplication::EState::Paused)
         {
+            if (result.Success) {
+                Replication->SetSourceVerified();
+            }
             return true;
         }
 
@@ -93,6 +102,8 @@ public:
             return true;
         }
 
+        Replication->SetSourceVerified();
+
         if (result.LastScanCheck) {
             Replication->SetScanCheckCursor(result.LastScanCheck);
         }
@@ -105,6 +116,10 @@ public:
 
         if (result.Walked) {
             state.CdcJoinPending = false;
+            if (!state.SourceDatabaseIdentity) {
+                state.SourceDatabaseIdentity = result.SourceDatabaseIdentity;
+            }
+            state.SourceRootIdentities.insert(result.SourceRootIdentities.begin(), result.SourceRootIdentities.end());
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
             if (SetNotReplicatedObjects(state, result.NotReplicatedObjects)) {

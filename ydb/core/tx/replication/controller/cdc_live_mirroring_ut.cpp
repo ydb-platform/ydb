@@ -110,14 +110,14 @@ class TLiveCdcMirror {
         }, query);
     }
 
-    void WaitForState(NKikimrReplication::TReplicationState::StateCase state, const TString& expectedIssue = {}) {
-        const auto controllerId = DescribeReplication(Destination).GetControllerId();
-        const auto pathId = Destination.GetPathId("/Root/replication");
+    static void WaitForState(TEnv<>& env, NKikimrReplication::TReplicationState::StateCase state, const TString& expectedIssue = {}) {
+        const auto controllerId = DescribeReplication(env).GetControllerId();
+        const auto pathId = env.GetPathId("/Root/replication");
 
-        WaitForReplication(Destination, [&] {
+        WaitForReplication(env, [&] {
             auto request = MakeHolder<TEvController::TEvDescribeReplication>();
             pathId.ToProto(request->Record.MutablePathId());
-            const auto result = Destination.Send<TEvController::TEvDescribeReplicationResult>(controllerId, std::move(request));
+            const auto result = env.Send<TEvController::TEvDescribeReplicationResult>(controllerId, std::move(request));
             const auto& record = result->Get()->Record;
             UNIT_ASSERT(record.GetStatus() == NKikimrReplication::TEvDescribeReplicationResult::SUCCESS);
             if (record.GetState().HasError()) {
@@ -133,6 +133,10 @@ class TLiveCdcMirror {
             }
             return record.GetState().GetStateCase() == state;
         }, "replication controller state");
+    }
+
+    void WaitForState(NKikimrReplication::TReplicationState::StateCase state, const TString& expectedIssue = {}) {
+        WaitForState(Destination, state, expectedIssue);
     }
 
     void CheckOffsets(ui64 end) {
@@ -216,13 +220,13 @@ public:
         UNIT_ASSERT(!DescribeReplication(env).GetManagesChangefeeds());
     }
 
-    static void ResumeBeforeParentAttachment() {
+    static void ResumeBeforeParentAttachment(bool waitForPause) {
         TEnv<> env(CdcReplicationFlags(), true, ERuntimeMode::Simulated);
         SetupSource(env);
         auto& runtime = env.GetRuntime();
         ui32 blocked = 0;
         auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
-            if (blocked == 2) {
+            if (blocked == 2 || (blocked && waitForPause)) {
                 return;
             }
             const auto* result = GetPrivateEvent<TEvPrivate::TEvCreateDstResult>(*ev);
@@ -234,7 +238,11 @@ public:
         env.RunCall([&] { CreateReplication(env, env.GetEndpoint()); });
         WaitForReplication(env, [&] { return blocked == 1; }, "initial parent attachment");
         Pause(env);
-        WaitForReplication(env, [&] { return blocked == 2; }, "parent attachment while paused");
+        if (waitForPause) {
+            WaitForState(env, NKikimrReplication::TReplicationState::kPaused);
+        } else {
+            WaitForReplication(env, [&] { return blocked == 2; }, "parent attachment while paused");
+        }
         Resume(env);
 
         WaitForRow(env, 1, 10);
@@ -602,8 +610,8 @@ Y_UNIT_TEST_SUITE(CdcLiveMirroring) {
         TLiveCdcMirror::RediscoverAfterRegisteredFeedDisappears();
     }
 
-    Y_UNIT_TEST(ResumeBeforeParentAttachment) {
-        TLiveCdcMirror::ResumeBeforeParentAttachment();
+    Y_UNIT_TEST_TWIN(ResumeBeforeParentAttachment, WaitForPause) {
+        TLiveCdcMirror::ResumeBeforeParentAttachment(WaitForPause);
     }
 
     Y_UNIT_TEST(DeferredDoneDuringMirrorStart) {

@@ -1271,6 +1271,10 @@ void THive::Handle(TEvents::TEvUndelivered::TPtr &ev) {
         {"senderId", ev->Sender},
         {"eventType", ev->Get()->SourceType});
     switch (ev->Get()->SourceType) {
+    case NConsole::TEvConfigsDispatcher::EvGetConfigRequest:
+        // Some runtimes do not install a local ConfigsDispatcher.
+        StartLoading();
+        break;
     case TEvLocal::EvBootTablet: {
         auto it = BootAttempts.find(ev->Cookie);
         if (it != BootAttempts.end() && it->second.Local == ev->Sender) {
@@ -1364,14 +1368,21 @@ void THive::OnActivateExecutor(const TActorContext&) {
     ResourceProfiles = AppData()->ResourceProfiles ? AppData()->ResourceProfiles : new TResourceProfiles;
     BuildLocalConfig();
     ClusterConfig = AppData()->HiveConfig;
-    SpreadNeighbours = ClusterConfig.GetSpreadNeighbours();
     NodeBrokerEpoch = TDuration::MicroSeconds(NKikimrNodeBroker::TConfig().GetEpochDuration());
-    Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
-        NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(std::initializer_list<ui32>{NKikimrConsole::TConfigItem::HiveConfigItem, NKikimrConsole::TConfigItem::NodeBrokerConfigItem}));
-    Execute(CreateInitScheme());
+    const TVector<ui32> configKinds{NKikimrConsole::TConfigItem::HiveConfigItem, NKikimrConsole::TConfigItem::NodeBrokerConfigItem};
+    const TActorId dispatcher = NConsole::MakeConfigsDispatcherID(SelfId().NodeId());
+    Send(dispatcher, NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvGetConfigRequest>(configKinds), IEventHandle::FlagTrackDelivery);
+    Send(dispatcher, NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(configKinds));
     if (!ResponsivenessPinger) {
         ResponsivenessPinger = new TTabletResponsivenessPinger(TabletCounters->Simple()[NHive::COUNTER_RESPONSE_TIME_USEC], TDuration::Seconds(1));
         ResponsivenessActorID = RegisterWithSameMailbox(ResponsivenessPinger);
+    }
+}
+
+void THive::StartLoading() {
+    if (std::exchange(WaitingForStartupConfig, false)) {
+        SpreadNeighbours = ClusterConfig.GetSpreadNeighbours();
+        Execute(CreateInitScheme());
     }
 }
 
@@ -3086,6 +3097,20 @@ void THive::Handle(TEvHive::TEvInitiateTabletExternalBoot::TPtr& ev) {
     Execute(CreateStartTablet(TFullTabletId(tabletId, 0), ev->Sender, ev->Cookie, /* external */ true));
 }
 
+void THive::Handle(NConsole::TEvConfigsDispatcher::TEvGetConfigResponse::TPtr& ev) {
+    if (!WaitingForStartupConfig) {
+        return;
+    }
+    const auto& config = *ev->Get()->Config;
+    if (config.HasHiveConfig()) {
+        ClusterConfig = config.GetHiveConfig();
+    }
+    if (config.HasNodeBrokerConfig()) {
+        NodeBrokerEpoch = TDuration::MicroSeconds(config.GetNodeBrokerConfig().GetEpochDuration());
+    }
+    StartLoading();
+}
+
 void THive::Handle(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev) {
     const NKikimrConsole::TConfigNotificationRequest& record = ev->Get()->Record;
     ClusterConfig = record.GetConfig().GetHiveConfig();
@@ -4525,6 +4550,8 @@ void THive::EnqueueStoragePoolResult(STATEFN_SIG) {
 
 STFUNC(THive::StateInit) {
     switch (ev->GetTypeRewrite()) {
+        hFunc(NConsole::TEvConfigsDispatcher::TEvGetConfigResponse, Handle);
+        hFunc(TEvents::TEvUndelivered, Handle);
         hFunc(TEvInterconnect::TEvNodesInfo, Handle);
         hFunc(TEvPrivate::TEvProcessBootQueue, HandleInit);
         hFunc(TEvPrivate::TEvProcessPileDrains, HandleInit);

@@ -125,6 +125,20 @@ void TShardDataStats::CommitInsertedPortionOnExecute(const NOlap::TPortionInfo& 
     }
 }
 
+void TShardDataStats::TruncateTableOnExecute(const TInternalPathId pathId) {
+    if (auto it = Granules.find(pathId); it != Granules.end()) {
+        it->second.MoveActiveToRemoved(Total);
+    }
+    if (auto it = Essentials.find(pathId); it != Essentials.end()) {
+        for (auto& [storageId, stats] : it->second) {
+            if (stats.GetRows()) {
+                stats.ClearRows();
+                StorageStatsToPersist.emplace(pathId, storageId);
+            }
+        }
+    }
+}
+
 void TShardDataStats::AddPortionOnLoad(const std::shared_ptr<NOlap::TPortionInfo>& portion) {
     const auto group = GetPortionGroup(*portion);
     AddToGroup(*portion, group);

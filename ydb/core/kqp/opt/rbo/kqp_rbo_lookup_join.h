@@ -4,6 +4,8 @@
 
 namespace NKikimr::NKqp {
 
+std::optional<TExpression> BuildFetchedRowFilter(const TOpRead& read, TOpFilter* filter, TUdfDeterminism& udfs, bool& supported);
+
 // A table which a lookup join probes instead of the right side read: the read table itself, or the main
 // table or an index the read is redirected to.
 struct TLookupJoinTarget {
@@ -49,7 +51,7 @@ std::optional<THashSet<TString>> GetLookupJoinKeyColumns(const TOpRead& read, co
                                                          const TInfoUnitRegistry& registry);
 
 // Chooses a table to probe for the read: the one whose key has the longest prefix of point prefix columns
-// followed by join keys. A non-covering index of the read table can be chosen for an inner join only.
+// followed by join keys. A non-covering index can serve inner and left joins via a second lookup.
 // CBO and the rewrite rule both use it, so the rule can rewrite every lookup join the CBO chose.
 // readColumns are the physical columns the read produces; callers name them from whatever they have
 // at hand - the unit registry in the rewrite rule, the column lineage in the CBO.
@@ -70,7 +72,7 @@ struct TLookupPointsContext {
 // With pointsCtx, the points of the winner's prefix are built before it is taken. A prediction which does not hold, for
 // example more points than the limit, drops the winner and the next best target is taken instead.
 std::optional<TLookupJoinTarget> ChooseLookupJoinTarget(const TOpRead& read, const TVector<TString>& readColumns,
-                                                        const THashSet<TString>& joinKeyColumns, bool innerJoin,
+                                                        const THashSet<TString>& joinKeyColumns, EJoinKind joinKind,
                                                         const NOpt::TKqpOptimizeContext& kqpCtx,
                                                         const NYql::TTypeAnnotationContext* typeCtx,
                                                         const TLookupPointsContext* pointsCtx = nullptr);

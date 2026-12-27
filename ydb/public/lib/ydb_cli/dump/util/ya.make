@@ -11,6 +11,7 @@ SRCS(
 
 PEERDIR(
     library/cpp/protobuf/util
+    ydb/library/sql_identifier
     ydb/public/lib/ydb_cli/common
     ydb/public/lib/ydb_cli/dump/util/compatibility
     ydb/public/sdk/cpp/src/client/cms
@@ -20,6 +21,7 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/types/status
     yql/essentials/parser/proto_ast/gen/v1_antlr4
     yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4
+    yql/essentials/public/escaping
     yql/essentials/public/udf
     yql/essentials/sql/settings
     yql/essentials/sql/v1/format

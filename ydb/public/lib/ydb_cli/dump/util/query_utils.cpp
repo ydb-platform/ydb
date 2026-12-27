@@ -1,5 +1,7 @@
 #include "query_utils.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
+
 #include <yql/essentials/parser/proto_ast/gen/v1_antlr4/SQLv1Antlr4Lexer.h>
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 #include <yql/essentials/sql/settings/translation_settings.h>
@@ -9,14 +11,19 @@
 #include <yql/essentials/sql/v1/lexer/antlr4_ansi/lexer.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4/proto_parser.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4_ansi/proto_parser.h>
+#include <yql/essentials/public/escaping/escaping.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 
 #include <library/cpp/protobuf/util/simple_reflection.h>
 
+#include <util/charset/utf8.h>
 #include <util/folder/pathsplit.h>
+#include <util/generic/algorithm.h>
+#include <util/generic/is_in.h>
 #include <util/stream/str.h>
 #include <util/string/builder.h>
 #include <util/string/strip.h>
+#include <util/string/subst.h>
 
 #include <re2/re2.h>
 
@@ -257,7 +264,92 @@ TString GetDatabase(const TString& query) {
     return GetToken(query, R"(-- database: ")");
 }
 
-TVector<TSecretSetting> GetSecretSettings(const TString& query) {
+namespace {
+
+bool IsObjectReference(TStringBuf name) {
+    return name == "DATA_SOURCE" || name.EndsWith("_SECRET_NAME") || name.EndsWith("_SECRET_PATH");
+}
+
+void ReadSetting(const NProtoBuf::Message& entry, const TString& query, const TVector<TString>& names,
+    TVector<TQueryStringSetting>& settings, NYql::TIssues& issues)
+{
+    TVector<const TToken*> tokens;
+    VisitAllFields(entry, [&](const NProtoBuf::Message& field) {
+        if (const auto* token = dynamic_cast<const TToken*>(&field)) {
+            tokens.push_back(token);
+        }
+        return true;
+    });
+
+    if (tokens.empty() || !IsIn(names, tokens.front()->GetValue())) {
+        return;
+    }
+    const auto& name = tokens.front()->GetValue();
+    const auto& token = *tokens.back();
+    const TStringBuf literal = token.GetValue();
+    if (tokens.size() != 3 || (!literal.StartsWith('\'') && !literal.StartsWith('"'))) {
+        issues.AddIssue(TStringBuilder() << "Expected a string literal for " << name);
+        return;
+    }
+
+    TStringStream decoded;
+    size_t readBytes = 0;
+    const auto status = NYql::UnescapeArbitraryAtom(literal.SubStr(1), literal.front(), &decoded, &readBytes);
+    if (status != NYql::EUnescapeResult::OK || readBytes + 1 != literal.size()) {
+        issues.AddIssue(TStringBuilder() << "Invalid string literal for " << name);
+        return;
+    }
+    // ANTLR counts Unicode code points within a line. TString::replace takes byte offsets.
+    TStringBuf line = query;
+    line.SkipPrefix("\xEF\xBB\xBF");
+    for (size_t i = 1; i < token.GetLine(); ++i) {
+        line.NextTok('\n');
+    }
+    const size_t offset = query.size() - line.size() + SubstrUTF8(line, 0, token.GetColumn()).size();
+    if (TStringBuf(query).SubStr(offset, literal.size()) != literal) {
+        issues.AddIssue(TStringBuilder() << "Cannot locate the string literal for " << name);
+        return;
+    }
+    settings.push_back({name, decoded.Str(), offset, literal.size()});
+}
+
+} // namespace
+
+TVector<TQueryStringSetting> GetQueryStringSettings(
+    const TString& query,
+    const TVector<TString>& names,
+    NYql::TIssues& issues)
+{
+    TRule_sql_query ast;
+    if (!SqlToProtoAst(query, ast, issues)) {
+        return {};
+    }
+
+    TVector<TQueryStringSetting> settings;
+    VisitAllFields(ast, [&](const NProtoBuf::Message& stmt) {
+        if (!dynamic_cast<const TRule_create_external_data_source_stmt*>(&stmt)
+            && !dynamic_cast<const TRule_create_table_stmt*>(&stmt))
+        {
+            return true;
+        }
+
+        VisitAllFields(stmt, [&](const NProtoBuf::Message& field) {
+            if (dynamic_cast<const TRule_table_settings_entry*>(&field)) {
+                ReadSetting(field, query, names, settings, issues);
+                return false;
+            }
+            return true;
+        });
+        return false;
+    });
+    if (!issues.Empty()) {
+        return {};
+    }
+    SortBy(settings, [](const auto& setting) { return setting.Offset; });
+    return settings;
+}
+
+const TVector<TString>& GetSecretSettingNames() {
     static const TVector<TString> SECRET_SETTING_NAMES = [] {
         static const TVector<TString> settings = {
             "TOKEN_SECRET",
@@ -275,8 +367,12 @@ TVector<TSecretSetting> GetSecretSettings(const TString& query) {
         return result;
     }();
 
-    TVector<TSecretSetting> result;
-    for (const auto& settingName : SECRET_SETTING_NAMES) {
+    return SECRET_SETTING_NAMES;
+}
+
+TVector<TQueryStringSetting> GetSecretSettings(const TString& query) {
+    TVector<TQueryStringSetting> result;
+    for (const auto& settingName : GetSecretSettingNames()) {
         auto secretSettingValue = GetToken(query, settingName + " = '");
         if (!secretSettingValue) {
             continue;
@@ -284,7 +380,7 @@ TVector<TSecretSetting> GetSecretSettings(const TString& query) {
         if (secretSettingValue.EndsWith("'")) {
             secretSettingValue.resize(secretSettingValue.size() - 1);
         }
-        result.push_back(TSecretSetting{
+        result.push_back(TQueryStringSetting{
             .Name = settingName,
             .Value = secretSettingValue,
         });
@@ -382,9 +478,38 @@ bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::str
     return false;
 }
 
+bool RewriteExternalObjectName(TString& query, std::string_view pattern, const std::string& dbPath, NYql::TIssues& issues) {
+    // The pattern already supplies backticks. Escape the replacement for RE2 as well.
+    const auto identifier = NKikimr::QuoteYqlIdentifier(dbPath);
+    auto replacement = identifier.substr(1, identifier.size() - 2);
+    SubstGlobal(replacement, "\\", "\\\\");
+    return RewriteCreateQuery(query, pattern, std::string(replacement), issues);
+}
+
+TString EscapeSqlString(TStringBuf value) {
+    TString escaped;
+    if (IsUtf<StrictUTF8::Yes>(value) && !AnyOf(value, [](unsigned char ch) { return ch < ' ' || ch == 0x7f; })) {
+        // Keep printable UTF-8 and double quotes readable by older restore clients.
+        escaped = TString(value);
+        SubstGlobal(escaped, "\\", "\\\\");
+    } else {
+        TStringStream quoted;
+        NYql::EscapeArbitraryAtom(value, '"', &quoted);
+        escaped = quoted.Str().substr(1, quoted.Str().size() - 2);
+        SubstGlobal(escaped, "\\\"", "\"");
+    }
+    SubstGlobal(escaped, "'", "\\'");
+    return escaped;
+}
+
 std::string KeyValueToString(std::string_view key, std::string_view value) {
-    // indented to follow the default YQL formatting
-    return std::format("  {} = '{}'", key, value);
+    auto escaped = EscapeSqlString(value);
+    if (IsObjectReference(key)) {
+        // Old restore clients pass references through RE2 replacement syntax.
+        // Make them reject an unsupported escape instead of losing a backslash.
+        SubstGlobal(escaped, R"(\\)", R"(\x5C)");
+    }
+    return std::format("  {} = '{}'", key, escaped.c_str());
 }
 
 bool IsSchemaSecret(TStringBuf secretName) {
@@ -392,7 +517,7 @@ bool IsSchemaSecret(TStringBuf secretName) {
 }
 
 void RewriteSecretSettings(
-    TVector<TSecretSetting>& secretSettings,
+    TVector<TQueryStringSetting>& secretSettings,
     const TString& database,
     const TString& dbRestoreRoot)
 {
@@ -403,9 +528,25 @@ void RewriteSecretSettings(
     }
 }
 
+bool RewriteQuerySettings(
+    TString& query,
+    const TVector<TQueryStringSetting>& settings,
+    NYql::TIssues& issues)
+{
+    // Replace from right to left to preserve the offsets of the remaining literals.
+    for (auto it = settings.rbegin(); it != settings.rend(); ++it) {
+        if (it->Length < 2 || it->Offset > query.size() || it->Length > query.size() - it->Offset) {
+            issues.AddIssue(TStringBuilder() << "Invalid string literal range for " << it->Name);
+            return false;
+        }
+        query.replace(it->Offset, it->Length, "'" + EscapeSqlString(it->Value) + "'");
+    }
+    return true;
+}
+
 bool RewriteQuerySecrets(
     TString& query,
-    TVector<TSecretSetting>& secretSettings,
+    TVector<TQueryStringSetting>& secretSettings,
     NYql::TIssues issues)
 {
     for (auto& secretSetting : secretSettings) {

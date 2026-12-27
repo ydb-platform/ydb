@@ -1,7 +1,10 @@
 #include "external_data_source_utils.h"
 #include "query_utils.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
+
+#include <yql/essentials/public/issue/yql_issue.h>
 
 #include <util/string/join.h>
 
@@ -25,14 +28,14 @@ TString BuildCreateExternalDataSourceQuery(
 {
     return std::format(
         "-- database: \"{}\"\n"
-        "CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `{}`\n"
+        "CREATE EXTERNAL DATA SOURCE IF NOT EXISTS {}\n"
         "WITH (\n"
         "{},\n"
         "{}"
         "{}\n"
         ");",
         db.c_str(),
-        description.self().name().c_str(),
+        NKikimr::QuoteYqlIdentifier(description.self().name()).c_str(),
         KeyValueToString("SOURCE_TYPE", description.source_type()),
         KeyValueToString("LOCATION", description.location()),
         description.properties().empty()
@@ -47,19 +50,30 @@ bool RewriteCreateExternalDataSourceQueryNoSecrets(
     const TString& dbPath,
     NYql::TIssues& issues)
 {
-    return RewriteCreateQuery(query, "CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `{}`", dbPath, issues);
+    return RewriteExternalObjectName(query, "CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `{}`", dbPath, issues);
 }
 
 bool RewriteCreateExternalDataSourceQuery(
     TString& query,
     const TString& dbRestoreRoot,
     const TString& dbPath,
-    NYql::TIssues& issues)
+    NYql::TIssues& issues,
+    TVector<TString>* secrets)
 {
-    if (!RewriteQuerySecretsNoCheck(query, dbRestoreRoot, issues)) {
+    if (!RewriteCreateExternalDataSourceQueryNoSecrets(query, dbPath, issues)) {
         return false;
     }
-    return RewriteCreateExternalDataSourceQueryNoSecrets(query, dbPath, issues);
+    auto settings = GetQueryStringSettings(query, GetSecretSettingNames(), issues);
+    if (!issues.Empty()) {
+        return false;
+    }
+    RewriteSecretSettings(settings, GetDatabase(query), dbRestoreRoot);
+    if (secrets) {
+        for (const auto& setting : settings) {
+            secrets->push_back(setting.Value);
+        }
+    }
+    return RewriteQuerySettings(query, settings, issues);
 }
 
 }

@@ -1,26 +1,11 @@
 #pragma once
 
-#include "../kqp_opt_join_tree_node.h"
+#include "../kqp_opt_join_actions.h"
 
 #include <concepts>
 #include <ranges>
 
 namespace NKikimr::NKqp {
-
-// An absent Exchange defers the decision to materialization. An exchange
-// with both flags clear explicitly reuses both inputs.
-struct TJoinActions {
-    std::optional<TJoinExchange> Exchange;
-    // On cost ties prefer plans that use the primary edge throughout.
-    bool Alternative = false;
-
-    bool ShuffleLeft() const { return Exchange && Exchange->Left; }
-    bool ShuffleRight() const { return Exchange && Exchange->Right; }
-
-    void Apply(TJoinOptimizerNodeInternal& node) const {
-        node.Exchange = Exchange;
-    }
-};
 
 // A bound rule can reject a child before pairing (Accepts). Here Covers(a, b)
 // only promises that a can replace b for this input of this algorithm.

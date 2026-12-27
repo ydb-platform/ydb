@@ -5,20 +5,26 @@ items:
     href: export-import/index.md
   - name: Файловая структура выгрузки
     href: export-import/file-structure.md
-  - name: Выгрузка в файловую систему
-    href: export-import/tools-dump.md
-  - name: Загрузка из файловой системы
-    href: export-import/tools-restore.md
-  - name: Соединение и аутентификация с S3
-    href: export-import/auth-s3.md
-  - name: Выгрузка в S3
-    href: export-import/export-s3.md
-  - name: Загрузка из S3
-    href: export-import/import-s3.md
-  - name: Выгрузка в NFS
-    href: export-import/export-nfs.md
-  - name: Загрузка из NFS
-    href: export-import/import-nfs.md
+  - name: Файловая система клиента
+    items:
+    - name: Выгрузка в файловую систему
+      href: export-import/tools-dump.md
+    - name: Загрузка из файловой системы
+      href: export-import/tools-restore.md
+  - name: S3-совместимое хранилище
+    items:
+    - name: Соединение и аутентификация с S3
+      href: export-import/auth-s3.md
+    - name: Выгрузка в S3
+      href: export-import/export-s3.md
+    - name: Загрузка из S3
+      href: export-import/import-s3.md
+  - name: Сетевая файловая система (NFS)
+    items:
+    - name: Выгрузка в NFS
+      href: export-import/export-nfs.md
+    - name: Загрузка из NFS
+      href: export-import/import-nfs.md
   - name: Импорт данных из файла в существующую таблицу
     href: export-import/import-file.md
 - name: Асинхронная репликация
